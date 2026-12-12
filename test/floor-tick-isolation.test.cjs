@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Snip 2026-11-21: idle agents stood frozen at their seats. Character.ts cannot
+ * Snip 2026-11-21: idle Pokemon stood frozen at their seats. Character.ts cannot
  * stay still after startWandering(), so their update() had stopped running: either
  * one character's update() threw (aborting the frame loop for every later
  * character) or the floor ticker never restarted after a pause. Neither left a
@@ -36,15 +36,15 @@ test('a per-frame throw is logged once per interval with a suppressed count, not
   const lines = [];
   const report = createRateLimitedReporter((line) => lines.push(line), { intervalMs: 30_000, now: () => now });
   const err = new Error('boom');
-  for (let i = 0; i < 600; i++) { report('character maple', err); now += 16; }
+  for (let i = 0; i < 600; i++) { report('character pikachu', err); now += 16; }
   assert.equal(lines.length, 1);
-  assert.match(lines[0], /^\[floor\] character maple threw: .*boom/);
+  assert.match(lines[0], /^\[floor\] character pikachu threw: .*boom/);
   now = 31_000;
-  report('character maple', err);
+  report('character pikachu', err);
   assert.equal(lines.length, 2);
   assert.match(lines[1], /\(\d+ more since last report\)/);
   // a different source is reported on its own clock
-  report('character hazel', err);
+  report('character grookey', err);
   assert.equal(lines.length, 3);
 });
 

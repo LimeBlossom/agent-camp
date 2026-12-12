@@ -16,7 +16,7 @@ const imgs = (blocks) => blocks.flatMap((b) => b.spans).filter((s) => s.kind ===
 
 test('a markdown image becomes an img span with its alt and path', () => {
   const blocks = parsePhoneMarkdown('Which icon set?\n\n![compare sheet](/home/x/research/compare.png)');
-  assert.deepEqual(imgs(blocks), [{ kind: 'img', src: '/home/x/research/compare.png', alt: 'compare sheet' }]);
+  assert.deepEqual(imgs(blocks), [{ kind: 'img', src: '/home/x/research/compare.png', alt: 'compare sheet', caption: 'compare sheet' }]);
   assert.equal(blocks.length, 2);
 });
 
@@ -60,7 +60,7 @@ test('the page embeds the parser and runs it standalone', () => {
   const end = PHONE_PAGE.indexOf(');\n  function spanNode');
   assert.ok(start >= 0 && end > start, 'parser source embedded in the page');
   const embedded = new Function(`return ${PHONE_PAGE.slice(start + 'var parseMarkdown = '.length, end + 1)};`)();
-  assert.deepEqual(imgs(embedded('![a](/p/q.png)')), [{ kind: 'img', src: '/p/q.png', alt: 'a' }]);
+  assert.deepEqual(imgs(embedded('![a](/p/q.png)')), [{ kind: 'img', src: '/p/q.png', alt: 'a', caption: 'a' }]);
 });
 
 test('videos render as video spans, by markdown or backticked path', () => {
@@ -122,9 +122,9 @@ test('questionNode: renders exactly ONE <img> when carrying the same image path 
   const q = [
     '**Open this card on your phone: does the picture below show?**',
     '',
-    '![test picture](/home/user/HarnessAgents/hive/research/alpha-bottom-bar-centreline/before_after_medium.png)',
+    '![test picture](/home/user/HarnessAgents/hive/research/wwr-bottom-bar-centreline/before_after_medium.png)',
     '',
-    '`/home/user/HarnessAgents/hive/research/alpha-bottom-bar-centreline/before_after_medium.png`',
+    '`/home/user/HarnessAgents/hive/research/wwr-bottom-bar-centreline/before_after_medium.png`',
     '',
     '- `shows`: card pictures work, I close this',
     '- `broken`: say what you see instead',
@@ -137,7 +137,7 @@ test('questionNode: renders exactly ONE <img> when carrying the same image path 
   const codes = box.all((n) => n.tagName === 'CODE');
   const codeTexts = codes.map((c) => c.textContent);
   assert.ok(
-    codeTexts.includes('/home/user/HarnessAgents/hive/research/alpha-bottom-bar-centreline/before_after_medium.png'),
+    codeTexts.includes('/home/user/HarnessAgents/hive/research/wwr-bottom-bar-centreline/before_after_medium.png'),
     'the backticked copy stays as text (copyable path)'
   );
 });
@@ -153,7 +153,7 @@ test('questionNode: a backticked image path with no markdown twin still renders 
 test('parsePhoneMarkdown: a backticked image path with a markdown twin stays code, keeping only one image span', () => {
   const p = '/home/user/shots/example.png';
   const blocks = parsePhoneMarkdown(`![screenshot](${p})\n\n\`${p}\``);
-  assert.deepEqual(imgs(blocks), [{ kind: 'img', src: p, alt: 'screenshot' }]);
+  assert.deepEqual(imgs(blocks), [{ kind: 'img', src: p, alt: 'screenshot', caption: 'screenshot' }]);
   const codes = blocks.flatMap((b) => b.spans).filter((s) => s.kind === 'code');
   assert.deepEqual(codes, [{ kind: 'code', text: p }]);
 });

@@ -83,7 +83,7 @@ test('getDropFolders adds a custom lane after the seeds, which stay present', ()
   const custom = {
     dir: 'custom-lane',
     match: '*.txt',
-    to: 'cedar',
+    to: 'charmander',
     mode: 'perFile',
     everyMs: 15_000,
     pauseDuringClosingTime: false
@@ -128,8 +128,8 @@ test('matchesPattern matches file extensions and globs, respecting exclusions an
 
 test('interpolateTemplate replaces {{var}} and ${var} placeholders', () => {
   const tpl = 'vault-inbox: {{count}} pending in ${dir} for {{keeper}}';
-  const res = interpolateTemplate(tpl, { count: 5, dir: '/tmp/vault', keeper: 'maple' });
-  assert.equal(res, 'vault-inbox: 5 pending in /tmp/vault for maple');
+  const res = interpolateTemplate(tpl, { count: 5, dir: '/tmp/vault', keeper: 'pikachu' });
+  assert.equal(res, 'vault-inbox: 5 pending in /tmp/vault for pikachu');
 });
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -141,7 +141,7 @@ test('count mode: notifies keeper once with count when pending files exist, leav
   try {
     const vaultDir = path.join(hiveRoot, 'vault-inbox');
     fs.mkdirSync(vaultDir, { recursive: true });
-    fs.writeFileSync(path.join(vaultDir, 'KEEPER'), 'quince-mvnvoaig\n');
+    fs.writeFileSync(path.join(vaultDir, 'KEEPER'), 'quaxly-mvnvoaig\n');
     fs.writeFileSync(path.join(vaultDir, 'README.md'), '# Vault inbox readme\n');
     fs.writeFileSync(path.join(vaultDir, '20261029T080000Z-note1.md'), '# Note 1\n');
     fs.writeFileSync(path.join(vaultDir, '20261029T080100Z-note2.md'), '# Note 2\n');
@@ -154,7 +154,7 @@ test('count mode: notifies keeper once with count when pending files exist, leav
       hiveRoot,
       folder: vaultConfig,
       deliver: (msg) => sent.push(msg),
-      isAgentKnown: (id) => id === 'quince-mvnvoaig',
+      isAgentKnown: (id) => id === 'quaxly-mvnvoaig',
       now: 1_000_000,
       state
     });
@@ -163,7 +163,7 @@ test('count mode: notifies keeper once with count when pending files exist, leav
     assert.equal(res.filesFound, 2, 'README.md must be excluded, finding exactly 2 pending notes');
     assert.equal(res.messagesSent, 1, 'Exactly one summary message should be sent');
     assert.equal(sent.length, 1);
-    assert.equal(sent[0].to, 'quince-mvnvoaig');
+    assert.equal(sent[0].to, 'quaxly-mvnvoaig');
     assert.equal(sent[0].act, 'inform');
     assert.match(sent[0].subject, /vault-inbox: 2 pending/);
     assert.match(sent[0].body, /2 entries wait in/);
@@ -183,7 +183,7 @@ test('count mode: does nothing when no pending files exist or keeper is missing/
   try {
     const vaultDir = path.join(hiveRoot, 'vault-inbox');
     fs.mkdirSync(vaultDir, { recursive: true });
-    fs.writeFileSync(path.join(vaultDir, 'KEEPER'), 'quince-mvnvoaig\n');
+    fs.writeFileSync(path.join(vaultDir, 'KEEPER'), 'quaxly-mvnvoaig\n');
     fs.writeFileSync(path.join(vaultDir, 'README.md'), '# Readme only\n');
 
     const vaultConfig = DEFAULT_DROP_FOLDERS.find((f) => f.dir === 'vault-inbox');
@@ -192,7 +192,7 @@ test('count mode: does nothing when no pending files exist or keeper is missing/
       hiveRoot,
       folder: vaultConfig,
       deliver: (msg) => sent.push(msg),
-      isAgentKnown: (id) => id === 'quince-mvnvoaig'
+      isAgentKnown: (id) => id === 'quaxly-mvnvoaig'
     });
 
     assert.equal(res.messagesSent, 0);
@@ -222,7 +222,7 @@ test('count mode: throttles renudge within renudgeMs, then renudges once renudge
   try {
     const vaultDir = path.join(hiveRoot, 'vault-inbox');
     fs.mkdirSync(vaultDir, { recursive: true });
-    fs.writeFileSync(path.join(vaultDir, 'KEEPER'), 'quince-mvnvoaig\n');
+    fs.writeFileSync(path.join(vaultDir, 'KEEPER'), 'quaxly-mvnvoaig\n');
     fs.writeFileSync(path.join(vaultDir, 'note1.md'), '# Note 1\n');
 
     const vaultConfig = DEFAULT_DROP_FOLDERS.find((f) => f.dir === 'vault-inbox');
@@ -285,13 +285,13 @@ test('perFile mode: drains each JSON file into a message and moves it to .done',
     const p1 = {
       title: 'Fix drop folder polling',
       description: 'Make it scriptable from config',
-      project: 'Camp',
+      project: 'PokeCamp',
       source: '/media/programming/test'
     };
     const p2 = {
       title: 'Add second feature',
       description: 'Another proposal',
-      project: 'Camp',
+      project: 'PokeCamp',
       priority: 'high',
       source: '/media/programming/test2'
     };
@@ -315,7 +315,7 @@ test('perFile mode: drains each JSON file into a message and moves it to .done',
     assert.equal(sent[0].to, 'boss');
     assert.equal(sent[0].act, 'propose');
     assert.match(sent[0].subject, /Fix drop folder polling/);
-    assert.match(sent[0].body, /Camp/);
+    assert.match(sent[0].body, /PokeCamp/);
     assert.match(sent[0].body, /Make it scriptable from config/);
 
     // Files must be moved to .done
@@ -349,7 +349,7 @@ test('perFile mode: moves malformed files to .failed and retries when deliver th
     // 2. Valid JSON file
     fs.writeFileSync(
       path.join(propDir, 'valid.json'),
-      JSON.stringify({ title: 'T', description: 'D', project: 'Camp' }),
+      JSON.stringify({ title: 'T', description: 'D', project: 'PokeCamp' }),
       'utf8'
     );
 
@@ -397,7 +397,7 @@ test('pauseDuringClosingTime suppresses drop folder processing when closing time
   try {
     const vaultDir = path.join(hiveRoot, 'vault-inbox');
     fs.mkdirSync(vaultDir, { recursive: true });
-    fs.writeFileSync(path.join(vaultDir, 'KEEPER'), 'quince-mvnvoaig\n');
+    fs.writeFileSync(path.join(vaultDir, 'KEEPER'), 'quaxly-mvnvoaig\n');
     fs.writeFileSync(path.join(vaultDir, 'note.md'), '# Note\n');
 
     const vaultConfig = DEFAULT_DROP_FOLDERS.find((f) => f.dir === 'vault-inbox');
@@ -483,14 +483,14 @@ test('DropFolderWatcher ticks all configured drop folders on invocation', () => 
   try {
     const vaultDir = path.join(hiveRoot, 'vault-inbox');
     fs.mkdirSync(vaultDir, { recursive: true });
-    fs.writeFileSync(path.join(vaultDir, 'KEEPER'), 'quince-mvnvoaig\n');
+    fs.writeFileSync(path.join(vaultDir, 'KEEPER'), 'quaxly-mvnvoaig\n');
     fs.writeFileSync(path.join(vaultDir, 'note.md'), '# Note\n');
 
     const propDir = path.join(hiveRoot, 'card-proposals');
     fs.mkdirSync(propDir, { recursive: true });
     fs.writeFileSync(
       path.join(propDir, 'prop.json'),
-      JSON.stringify({ title: 'Task', description: 'Desc', project: 'Camp' }),
+      JSON.stringify({ title: 'Task', description: 'Desc', project: 'PokeCamp' }),
       'utf8'
     );
 

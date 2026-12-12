@@ -1,14 +1,13 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { PixelPanel } from './PixelPanel';
 import { PixelBadge, StatusKind } from './PixelBadge';
 import { useHasTerminalDraft } from './terminalPool';
 import { SpritePortrait } from './SpritePortrait';
-import { RealtimeMichaelToggle } from './RealtimeMichaelToggle';
-import { CostHud } from '@/realtime/CostHud';
 import { AccentColorName } from '@/design/tokens';
 import { AgentNameEditor } from './AgentNameEditor';
-import { tileInfoLine } from './agentCurrentCard';
+import { tileInfoLine } from '@shared/agentCurrentCard';
+import { agentJobsAlertLine, agentJobsBadge, agentJobsClockMs, agentJobsInfoLine, agentJobsTooltip, type AgentJob, type AgentJobKillNotice } from '@shared/agentJobsView';
 
 export interface AgentCardProps {
   name: string;
@@ -24,6 +23,16 @@ export interface AgentCardProps {
   description?: string;
   toolsBlocked?: boolean;
   halted?: boolean;
+  /** One-click clear for a halted tile (card 2298). */
+  onClearHalt?: () => void;
+  /** Live background jobs running under this agent's PTY tree (card 2282). */
+  jobs?: AgentJob[];
+  /** Latest runaway-guard kill notice for this tile (card 2339). */
+  jobKillNotice?: AgentJobKillNotice;
+  /** Why the last Clear jobs failed; shown in place of the runaway notice (card 2339). */
+  jobClearError?: string;
+  /** One-click kill for every background job started by this agent (card 2339). */
+  onClearJobs?: () => void;
   action?: string;
   /** Context gauge: 0..8 segments filled (session context ÷ context limit). */
   progress?: number;
@@ -56,6 +65,18 @@ export interface AgentCardProps {
   /** The live session's model (shared/modelLabel.ts tileModelLine), e.g. "Opus 5.5";
    *  empty for a dormant agent or one between cards. */
   modelLabel?: string;
+  /** The gauge has no feed (an Agent SDK worker has no terminal): its tooltip says n/a instead of waiting for activity. */
+  contextNa?: boolean;
+  /** Replaces the status badge text (an Agent SDK worker reads "SDK · streaming", not a bare status). */
+  badgeLabel?: string;
+  /** The badge's tooltip: the full state when badgeLabel is a short form. */
+  badgeTitle?: string;
+  /** Why the agent is stopped while it owns a doing card (stoppedWhy); replaces the context line. */
+  stoppedWhy?: string;
+  /** The one-click ways to clear it; shown with stoppedWhy. */
+  onStoppedFix?: (action: 'nudge' | 'restart') => void;
+  /** "Interrupted 17:42 CST by Boss (killed 2)" (shared/agentInterruptView.ts); shown in the note row while it lasts. */
+  interruptLine?: string;
 }
 
 const fmtK = (n: number): string => `${Math.round(n / 1000)}k`;
@@ -68,13 +89,22 @@ const fmtBig = (n: number): string =>
  * and a slim gauge pinned to the bottom edge. Nothing overlaps anything.
  */
 export function AgentCard({
-  name, character, accent, status, ptyId, project, description, toolsBlocked, halted, action, progress = 0,
+  name, character, accent, status, ptyId, project, description, toolsBlocked, halted, onClearHalt, jobs, jobKillNotice, jobClearError, onClearJobs, action, progress = 0,
   contextTokens, contextLimit, loadContextRead, selected, isGod, onClick, onRename,
-  doingCount = 0, cardName, onTaskNoteClick, draggable, note, onEditNote, modelLabel
+  doingCount = 0, cardName, onTaskNoteClick, draggable, note, onEditNote, modelLabel, contextNa, badgeLabel, badgeTitle, stoppedWhy, onStoppedFix, interruptLine
 }: AgentCardProps) {
   const { t } = useTranslation();
   const [hover, setHover] = useState(false);
   const [contextRead, setContextRead] = useState<{ tokens: number; calls: number } | null>(null);
+  // Re-render on the job clock so the elapsed text ticks between job polls.
+  const [now, setNow] = useState(() => Date.now());
+  const jobClockMs = agentJobsClockMs(jobs);
+  useEffect(() => {
+    if (jobClockMs === null) return;
+    setNow(Date.now());
+    const iv = setInterval(() => setNow(Date.now()), jobClockMs);
+    return () => clearInterval(iv);
+  }, [jobClockMs]);
   const typing = useHasTerminalDraft(ptyId);
   // IDENTITY and SELECTION are two different things, and conflating them is why
   // selecting Michael appeared to do nothing.
@@ -104,7 +134,7 @@ export function AgentCard({
       : `var(--cth-${accent})`;
   const gaugeTitle = contextTokens !== undefined && contextLimit
     ? t('agentCard.contextTitle', { used: fmtK(contextTokens), limit: fmtK(contextLimit), pct: Math.round((contextTokens / contextLimit) * 100) })
-    : t('agentCard.contextGaugeTitle');
+    : contextNa ? t('agentCard.contextNaTitle') : t('agentCard.contextGaugeTitle');
   const gaugeTooltip = contextRead
     ? `${gaugeTitle}\n${t('agentCard.contextReadTitle', { read: fmtBig(contextRead.tokens), calls: contextRead.calls.toLocaleString() })}`
     : gaugeTitle;
@@ -149,7 +179,14 @@ export function AgentCard({
     : halted && !midStep ? 'stopped'
     : toolsBlocked ? 'toolsBlocked'
     : status;
-  const infoLine = tileInfoLine({ status, action, cardName, description, project });
+  const jobInfoLine = agentJobsInfoLine({ status, halted, stoppedWhy, jobs, now });
+  const jobBadge = agentJobsBadge({ status, halted, jobs, now });
+  const effectiveBadgeLabel = badgeLabel ?? jobBadge?.label;
+  const effectiveBadgeTitle = badgeTitle ?? jobBadge?.title;
+  const infoLine = jobInfoLine ?? stoppedWhy ?? tileInfoLine({ status, action, cardName, description, project });
+  const infoTitle = jobInfoLine && jobs?.length
+    ? agentJobsTooltip(jobs, now)
+    : `${description?.trim() ? `${description.trim()} · ` : ''}${project}${action && status !== 'idle' ? ` · ${action}` : ''}`;
   const noteFirstLine = (note ?? '').split('\n').find((l) => l.trim()) ?? '';
   // Shrinks before the note's 48px floor, so a long model name never hides the note.
   const modelChip = modelLabel ? (
@@ -163,6 +200,39 @@ export function AgentCard({
     >{modelLabel}</span>
   ) : null;
   const chips = modelChip;
+  const clearHaltButton = halted && onClearHalt ? (
+    <span
+      role="button"
+      tabIndex={0}
+      onClick={(e) => { e.stopPropagation(); onClearHalt(); }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); e.preventDefault(); onClearHalt(); }
+      }}
+      title={t('agentCard.clearHaltTip', { defaultValue: 'Clear stopped flag so this agent can continue' })}
+      style={{
+        flexShrink: 0, fontSize: 10, lineHeight: '14px', padding: '0 4px', cursor: 'pointer',
+        color: 'var(--cth-ink-900)', background: 'var(--cth-paper-100)',
+        boxShadow: 'inset 0 0 0 1px var(--cth-coral)'
+      }}
+    >{t('agentCard.clearHalt', { defaultValue: 'Clear' })}</span>
+  ) : null;
+  const clearJobsButton = jobs && jobs.length > 0 && onClearJobs ? (
+    <span
+      role="button"
+      tabIndex={0}
+      onClick={(e) => { e.stopPropagation(); onClearJobs(); }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); e.preventDefault(); onClearJobs(); }
+      }}
+      title={t('agentCard.clearJobsTip', { defaultValue: 'Kill all background jobs started by this agent' })}
+      style={{
+        flexShrink: 0, fontSize: 10, lineHeight: '14px', padding: '0 4px', cursor: 'pointer',
+        color: 'var(--cth-ink-900)', background: 'var(--cth-paper-100)',
+        boxShadow: 'inset 0 0 0 1px var(--cth-coral)'
+      }}
+    >{t('agentCard.clearJobs', { defaultValue: 'Clear jobs' })}</span>
+  ) : null;
+  const jobAlertLine = agentJobsAlertLine(jobKillNotice, jobClearError);
 
   return (
     <div
@@ -241,9 +311,9 @@ export function AgentCard({
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, justifyContent: 'space-between', minWidth: 0 }}>
               <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0, flex: 1 }}>
                 {onRename ? (
-                  <AgentNameEditor name={name} onCommit={onRename} uppercase />
+                  <AgentNameEditor name={name} onCommit={onRename} uppercase markName />
                 ) : (
-                  <span style={{
+                  <span data-agent-name="1" style={{
                     fontFamily: 'var(--cth-font-display)',
                     fontSize: 'var(--cth-text-display-sm)',
                     lineHeight: 'var(--cth-lh-display-sm)',
@@ -263,12 +333,12 @@ export function AgentCard({
                   it was allowed to shrink, the browser resolved the overflow by
                   eating the NAME instead. Truncation should land on the longest,
                   most redundant thing, not on the identity. */}
-              <PixelBadge status={badgeStatus} style={{ flexShrink: 0 }} />
+              <PixelBadge status={badgeStatus} label={effectiveBadgeLabel} title={effectiveBadgeTitle} style={{ flexShrink: 0 }} />
             </div>
 
             {/* Context line: action while working, description while idle. */}
             <div
-              title={`${description?.trim() ? `${description.trim()} · ` : ''}${project}${action && status !== 'idle' ? ` · ${action}` : ''}`}
+              title={infoTitle}
               style={{
                 fontSize: 11, lineHeight: '14px',
                 color: 'var(--cth-ink-500)',
@@ -291,8 +361,8 @@ export function AgentCard({
                 }}
                 onClick={(e) => e.stopPropagation()}
               >
-                <RealtimeMichaelToggle />
-                <CostHud compact />
+                {clearHaltButton}
+                {clearJobsButton}
                 {chips}
               </div>
             ) : (
@@ -300,7 +370,25 @@ export function AgentCard({
                 onClick={(e) => e.stopPropagation()}
                 style={{ display: 'flex', alignItems: 'center', gap: 4, minWidth: 0, minHeight: 14 }}
               >
-                {noteFirstLine ? (
+                {interruptLine ? (
+                  <span
+                    title={interruptLine}
+                    style={{
+                      flex: 1, minWidth: chips ? 48 : 0, fontSize: 10.5, lineHeight: '14px',
+                      color: 'var(--cth-ink-700)', fontWeight: 600,
+                      whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis'
+                    }}
+                  >{interruptLine}</span>
+                ) : jobAlertLine ? (
+                  <span
+                    title={jobAlertLine}
+                    style={{
+                      flex: 1, minWidth: chips ? 48 : 0, fontSize: 10.5, lineHeight: '14px',
+                      color: 'var(--cth-coral)', fontWeight: 600,
+                      whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis'
+                    }}
+                  >{jobAlertLine}</span>
+                ) : noteFirstLine ? (
                   <span
                     title={note}
                     style={{
@@ -310,6 +398,20 @@ export function AgentCard({
                     }}
                   >{noteFirstLine}</span>
                 ) : <span style={{ flex: 1 }} />}
+                {clearHaltButton}
+                {clearJobsButton}
+                {stoppedWhy && onStoppedFix && (['nudge', 'restart'] as const).map((action) => (
+                  <span
+                    key={action}
+                    role="button"
+                    tabIndex={0}
+                    onClick={(e) => { e.stopPropagation(); onStoppedFix(action); }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') { e.stopPropagation(); e.preventDefault(); onStoppedFix(action); }
+                    }}
+                    style={{ flexShrink: 0, fontSize: 10, lineHeight: '14px', padding: '0 4px', cursor: 'pointer', color: 'var(--cth-ink-900)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)' }}
+                  >{action === 'nudge' ? t('agentCard.stoppedNudge', { defaultValue: 'Nudge' }) : t('agentCard.stoppedRestart', { defaultValue: 'Restart' })}</span>
+                ))}
                 {chips}
                 {onEditNote && (
                   <span

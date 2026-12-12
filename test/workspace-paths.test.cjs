@@ -28,14 +28,15 @@ test('a launch-environment root is kept over config', () => {
   assert.equal(wp.exportWorkspaceRoot({ workspaceRoot: '/from/config' }, env, '/from/launch'), '/from/launch');
   assert.equal(env.MD_WORKSPACE_ROOT, '/from/launch');
   assert.equal(wp.exportWorkspaceRoot({ workspaceRoot: '/from/config' }, env, undefined), '/from/config');
+  assert.equal(wp.exportWorkspaceRoot({ workspaceRoot: '/from/config' }, env), '/from/config');
 });
 
 test('scratch and stray dirs hang off the workspace root unless their own variable is set', () => {
   const env = { MD_WORKSPACE_ROOT: '/w' };
   assert.equal(wp.hiveScratchRoot(env), '/w/.hive-scratch');
-  assert.deepEqual(wp.strayWatchDirs([], env), ['/w']);
-  assert.deepEqual(wp.strayWatchDirs(['/w/games/a', '/w/games/jams/b', '/elsewhere/c'], env), ['/w', '/w/games', '/w/games/jams']);
-  assert.equal(wp.hiveScratchRoot({ MD_WORKSPACE_ROOT: '/w', MD_HIVE_SCRATCH_ROOT: '/s' }), '/s');
+  assert.deepEqual(wp.strayWatchDirs(env), ['/w', '/w/GameDev', '/w/GameDev/_Game Jams']);
+  const set = { MD_WORKSPACE_ROOT: '/w', MD_HIVE_SCRATCH_ROOT: '/s' };
+  assert.equal(wp.hiveScratchRoot(set), '/s');
 });
 
 test('no tracked source names this machine\'s home or mount folders', () => {
@@ -56,4 +57,55 @@ test('no tracked source names this machine\'s home or mount folders', () => {
     if (fs.existsSync(path.join(root, d))) walk(path.join(root, d));
   }
   assert.deepEqual(offenders, [], 'put machine paths in config or the environment, not in code');
+});
+
+const REPOS = ['/w/GameDev/GravityTactics', '/w/GameDev/_Game Jams/HoverboardHostile', ''];
+
+test('a cwd at or inside a merge target is found; a parent or a sibling is not', () => {
+  assert.equal(wp.mergeTargetHolding('/w/GameDev/GravityTactics', REPOS), '/w/GameDev/GravityTactics');
+  assert.equal(wp.mergeTargetHolding('/w/GameDev/GravityTactics/Assets/', REPOS), '/w/GameDev/GravityTactics');
+  assert.equal(wp.mergeTargetHolding('/w/GameDev', REPOS), null);
+  assert.equal(wp.mergeTargetHolding('/w/GameDev/GravityTactics-bulbasaur', REPOS), null);
+  assert.equal(wp.mergeTargetHolding('/anywhere', ['']), null);
+});
+
+test('spawn refuses a worker cwd inside a merge target, never the Boss', () => {
+  const refusal = wp.workerCwdRefusal({ id: 'grookey', isGod: false }, '/w/GameDev/GravityTactics', REPOS);
+  assert.match(refusal, /GravityTactics/);
+  assert.equal(wp.workerCwdRefusal({ id: 'god', isGod: true }, '/w/GameDev/GravityTactics', REPOS), null);
+  assert.equal(wp.workerCwdRefusal({ id: 'grookey' }, '/w/.hive-scratch/grookey', REPOS), null);
+});
+
+test('a worker recorded in a merge target moves to its scratch folder; the Boss and others stay', () => {
+  const opts = { repos: REPOS, scratchRoot: '/w/.hive-scratch', bossId: 'god' };
+  assert.deepEqual(wp.migrateWorkerCwd({ id: 'grookey', cwd: '/w/GameDev/GravityTactics', name: 'G' }, opts),
+    { id: 'grookey', cwd: '/w/.hive-scratch/grookey', name: 'G' });
+  const boss = { id: 'god', cwd: '/w/GameDev/GravityTactics' };
+  assert.equal(wp.migrateWorkerCwd(boss, opts), boss);
+  const flagged = { id: 'x', isGod: true, cwd: '/w/GameDev/GravityTactics' };
+  assert.equal(wp.migrateWorkerCwd(flagged, opts), flagged);
+  const vault = { id: 'fennekin', cwd: '/w/Vault' };
+  assert.equal(wp.migrateWorkerCwd(vault, opts), vault);
+});
+
+test('the registry migration moves every worker in a merge target and reports who moved', () => {
+  const reg = { godId: 'god', agents: {
+    god: { cwd: '/w/GameDev/GravityTactics' },
+    grookey: { cwd: '/w/GameDev/GravityTactics', role: 'worker' },
+    snivy: { cwd: '/w/Vault' }
+  } };
+  const r = wp.migrateRegistryWorkerCwds(reg, { repos: REPOS, scratchRoot: '/w/.hive-scratch' });
+  assert.deepEqual(r.moved, ['grookey']);
+  assert.equal(r.registry.agents.grookey.cwd, '/w/.hive-scratch/grookey');
+  assert.equal(r.registry.agents.grookey.role, 'worker');
+  assert.equal(r.registry.agents.god.cwd, '/w/GameDev/GravityTactics');
+  assert.equal(r.registry.agents.snivy.cwd, '/w/Vault');
+});
+
+test('spawnAgentCore runs the worker cwd refusal after worktree isolation', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const core = src.slice(src.indexOf('async function spawnAgentCore('));
+  const isolate = core.indexOf('opts.isolate === true');
+  const refusal = core.indexOf('workerCwdRefusal(');
+  assert.ok(isolate > 0 && refusal > isolate, 'workerCwdRefusal must run after the isolation block');
 });

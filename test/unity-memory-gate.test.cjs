@@ -18,7 +18,7 @@ const {
   UNITY_MAX_MEM_PSI_AVG10_DEFAULT
 } = loadTs('src/main/unityBroker.ts');
 
-const linuxOnly = { skip: process.platform !== 'linux', timeout: 10_000 };
+const linuxOnly = { skip: process.platform !== 'linux' };
 
 function tmp(prefix) { return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix))); }
 
@@ -220,11 +220,12 @@ test('a threshold of 0 disables that signal', linuxOnly, async (t) => {
   assert.equal(out.status, 'done');
 });
 
-test('config exposes the two thresholds, and main passes them to the broker', () => {
-  const cfg = fs.readFileSync(path.join(__dirname, '../src/main/config.ts'), 'utf8');
-  assert.match(cfg, /unityMinMemAvailableGb\?: number/);
-  assert.match(cfg, /unityMaxMemPressureAvg10\?: number/);
-  const main = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
-  assert.match(main, /minMemAvailableGb: \(\) => readConfig\(\)\.unityMinMemAvailableGb/);
-  assert.match(main, /maxMemPressureAvg10: \(\) => readConfig\(\)\.unityMaxMemPressureAvg10/);
+test('the two memory thresholds reach the broker from the live config', () => {
+  const { unityBrokerConfigDeps } = loadTs('src/main/unityBrokerConfig.ts');
+  let cfg = { unityMinMemAvailableGb: 6, unityMaxMemPressureAvg10: 25 };
+  const deps = unityBrokerConfigDeps(() => cfg);
+  assert.equal(deps.minMemAvailableGb(), 6);
+  assert.equal(deps.maxMemPressureAvg10(), 25);
+  cfg = { ...cfg, unityMinMemAvailableGb: 8 };
+  assert.equal(deps.minMemAvailableGb(), 8);
 });

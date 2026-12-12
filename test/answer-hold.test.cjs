@@ -18,6 +18,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const filedDigest = require('../test-support/boss-digest.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -66,7 +67,9 @@ test('1: answer for a busy assignee is held, not delivered; the Boss gets it wit
   assert.match(String(card('c').notes), /answer held: w1 busy on other/);
   assert.equal(hive.inbox('w1').length, 0, 'the busy agent is not mailed');
   assert.equal(fresh.length, 0);
-  const boss = hive.inbox('god-1');
+  // Card 2396 (Boss ruling Q2): the harness held the answer, so the Boss reads it as a digest line, not an inbox wake.
+  assert.equal(hive.inbox('god-1').length, 0);
+  const boss = filedDigest(hive, 'god-1');
   assert.equal(boss.length, 1);
   assert.match(boss[0].body, /B/);
   assert.match(boss[0].body, /held/i);
@@ -81,6 +84,22 @@ test('1b: live with only a todo card, or a doing card of another agent, is not b
   ]);
   assert.deepEqual(f.hive.routeHumanAnswer('c', 'A or B?', 'B'), { assignee: 'w1', boss: false });
   assert.equal(f.card('c').heldAnswer, undefined);
+});
+
+test('1c: a sent-back pool card on a busy worker is re-queued to the pool like any other (card 2409)', async (t) => {
+  const { hive, card, logs } = await floor(t, { cards: { assignment: 'pool', sendBacks: 1 } });
+  hive.routeHumanAnswer('c', 'A or B?', 'B');
+  assert.equal(card('c').heldAnswer, undefined);
+  assert.equal(logs('pool-requeue').length, 1);
+  assert.equal(logs('human-answer-held').length, 0);
+});
+
+test('1d: the same busy worker\'s pool card with no sendBacks is re-queued to the pool', async (t) => {
+  const { hive, card, logs } = await floor(t, { cards: { assignment: 'pool' } });
+  hive.routeHumanAnswer('c', 'A or B?', 'B');
+  assert.equal(card('c').heldAnswer, undefined);
+  assert.equal(logs('pool-requeue').length, 1);
+  assert.equal(logs('human-answer-held').length, 0);
 });
 
 test('2: a dormant assignee gets the card todo and the mail; no session-end hook is needed', async (t) => {
@@ -102,10 +121,12 @@ test('2b: a live idle assignee is handed to the fresh-start hook once, with the 
   assert.equal(hive.inbox('w1').length, 1);
 });
 
-test('3: finishing the doing card (blocked) releases the held answer to a fresh session', async (t) => {
+test('3: finishing the doing card (done to the Boss, merge review) releases the held answer to a fresh session', async (t) => {
   const { hive, send, card, fresh, logs } = await floor(t);
   hive.routeHumanAnswer('c', 'A or B?', 'B');
-  patchOther(send, 'blocked');
+  hive.writeTasks(hive.tasks().tasks.map((x) => (x.id === 'other' ? { ...x, brief: 'b', steps: [{ title: 'work', kind: 'code' }] } : x)));
+  send('w1', { to: 'boss', act: 'done', subject: 'other done', body: 'finished', cardId: 'other' });
+  assert.ok(card('other').review, 'the done parks the card in merge review');
   assert.equal(card('c').status, 'todo');
   assert.equal(card('c').heldAnswer, undefined);
   assert.deepEqual(fresh, [['w1', 'c']]);

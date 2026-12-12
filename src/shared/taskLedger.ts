@@ -62,6 +62,7 @@ export function mergeTaskLedger(existing: unknown, incoming: unknown): unknown[]
     const id = idOf(entry);
     if (!id) return entry;
     const prior = byId.get(id);
+    if (entry === prior) return prior;
     return prior ? { ...prior, ...(entry as RawTask) } : entry;
   });
 }
@@ -86,22 +87,58 @@ export function patchTaskInLedger(
   return list.map((entry) => (idOf(entry) === id ? { ...(entry as RawTask), ...patch } : entry));
 }
 
-function isOpenAsk(entry: unknown): entry is RawTask {
+export function isOpenAsk(entry: unknown): entry is RawTask {
   return isRawTask(entry) && typeof entry.q === 'string' && !entry.a && !entry.dismissedAt;
+}
+
+/** True when a card carries an open ask for Lime in humanQA. */
+export function hasOpenAsk(card: { humanQA?: unknown }): boolean {
+  return Array.isArray(card.humanQA) && card.humanQA.some(isOpenAsk);
+}
+
+/** The answered entry a stale open copy of the same question is settled by: same q, answered at or after the copy was asked. */
+function settledTwin(qa: unknown[], copy: RawTask): RawTask | undefined {
+  const asked = Date.parse(copy.askedAt as string);
+  let best: RawTask | undefined;
+  for (const f of qa) {
+    if (!isRawTask(f) || f === copy || f.q !== copy.q || !f.a || typeof f.answeredAt !== 'string') continue;
+    if (Date.parse(f.answeredAt) >= asked && (!best || Date.parse(f.answeredAt) > Date.parse(best.answeredAt as string))) best = f;
+  }
+  return best;
+}
+
+/**
+ * Answer `target` with `fields` (identity match). With `copies`, every other OPEN entry with the same
+ * question text takes the same answer: an identical copy is the same question, so Lime's answer covers it.
+ */
+export function answerOpenAsks<T extends { q?: unknown }>(qa: T[], target: T, fields: Record<string, unknown>, copies: boolean): T[] {
+  return qa.map((e) => {
+    if (e === target) return { ...e, ...fields };
+    return copies && isOpenAsk(e) && e.q === target.q ? { ...e, ...fields } : e;
+  });
 }
 
 /**
  * A card holds at most ONE open ask (no answer, not dismissed): the last one in its
  * humanQA list. Every earlier open ask is dismissed, never answered, with
  * `supersededBy` set to the newest ask's askedAt, so it stays in the card's history.
- * Returns the same card object when nothing changes, plus how many asks it retired.
+ * An open copy of a question that an identical, later-answered copy already answered is
+ * settled with that answer (the ASK ME copies bug, card task-20261206203718-2126).
+ * Returns the same card object when nothing changes, plus how many asks it retired or settled.
  */
 export function retireSupersededAsks<T>(card: T, now: string): { card: T; retired: number } {
   if (!isRawTask(card) || !Array.isArray(card.humanQA)) return { card, retired: 0 };
-  const qa = card.humanQA as unknown[];
+  let settled = 0;
+  const qa = (card.humanQA as unknown[]).map((e) => {
+    if (!isOpenAsk(e) || typeof e.askedAt !== 'string') return e;
+    const twin = settledTwin(card.humanQA as unknown[], e);
+    if (!twin) return e;
+    settled++;
+    return { ...e, a: twin.a, answeredAt: twin.answeredAt };
+  });
   let newest = -1;
   for (let i = qa.length - 1; i >= 0; i--) if (isOpenAsk(qa[i])) { newest = i; break; }
-  if (newest < 0) return { card, retired: 0 };
+  if (newest < 0) return settled ? { card: { ...card, humanQA: qa } as T, retired: settled } : { card, retired: 0 };
   const by = (qa[newest] as RawTask).askedAt;
   const supersededBy = typeof by === 'string' && by ? by : now;
   let retired = 0;
@@ -110,5 +147,6 @@ export function retireSupersededAsks<T>(card: T, now: string): { card: T; retire
     retired++;
     return { ...e, dismissedAt: now, supersededBy };
   });
-  return retired ? { card: { ...card, humanQA: next } as T, retired } : { card, retired: 0 };
+  const total = retired + settled;
+  return total ? { card: { ...card, humanQA: next } as T, retired: total } : { card, retired: 0 };
 }

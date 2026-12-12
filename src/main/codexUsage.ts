@@ -14,6 +14,70 @@ import type { AgentUsageSample } from './usage';
 import { recentDateDirs, sessionRoots } from './codexLimits';
 
 export interface CodexActivity { input: number; output: number; cacheRead: number; ts: number; lastTool: string | null }
+export interface CodexContextReading { tokens: number; limit: number; atMs: number }
+
+/** Current-window accounting and the completed turn that produced it, if visible in the tail. */
+export function codexContextState(text: string, truncated = false) {
+  let reading: CodexContextReading | null = null;
+  let readingBelongsToTurn = false;
+  // Only the first boundary in a clipped suffix can have lost its start.
+  // A sample before that completion is in the same turn unless a boundary
+  // or reset intervenes. An intact file must prove its start explicitly.
+  let mayHaveClippedStart = truncated;
+  let turn: { id: string; startedAt: number; completedAt?: number } | null = null;
+  for (const line of text.split('\n')) {
+    if (!/"(?:session_meta|token_count|task_started|turn_started|user_message|task_complete|turn_complete|turn_aborted|compacted|context_compacted)"/.test(line)) continue;
+    let row;
+    try { row = JSON.parse(line); } catch { continue; }
+    const atMs = Date.parse(row.timestamp);
+    if (!Number.isFinite(atMs)) continue;
+    const p = row.payload;
+    if (row.type === 'session_meta') mayHaveClippedStart = false;
+    if (row.type === 'compacted' || (row.type === 'event_msg' && p?.type === 'context_compacted')) {
+      mayHaveClippedStart = false;
+      reading = null;
+      continue;
+    }
+    if (row.type !== 'event_msg') continue;
+    if (p?.type === 'task_started' || p?.type === 'turn_started') {
+      mayHaveClippedStart = false;
+      if (!turn || p.turn_id !== turn.id) {
+        turn = typeof p.turn_id === 'string' ? { id: p.turn_id, startedAt: atMs } : null;
+        readingBelongsToTurn = false;
+      }
+    } else if (p?.type === 'task_complete' || p?.type === 'turn_complete') {
+      if (mayHaveClippedStart && reading && typeof p.turn_id === 'string') {
+        turn = { id: p.turn_id, startedAt: reading.atMs };
+      }
+      mayHaveClippedStart = false;
+      if (turn?.id !== p.turn_id) turn = null;
+      if (turn && turn.completedAt === undefined) turn.completedAt = atMs;
+    } else if (p?.type === 'turn_aborted' || p?.type === 'user_message') {
+      mayHaveClippedStart = false;
+      if (p.type === 'turn_aborted' || turn?.completedAt !== undefined) turn = null;
+    } else if (p?.type === 'token_count' && p.info) {
+      // last_token_usage.input_tokens already includes the cache hit. A zero
+      // last-call count after compaction is a reset, and quota-only rows have no info.
+      const tokens = p.info.last_token_usage?.input_tokens;
+      const limit = p.info.model_context_window;
+      reading = Number.isSafeInteger(tokens) && tokens > 0 && Number.isSafeInteger(limit) && limit > 0
+        ? { tokens, limit, atMs }
+        : null;
+      readingBelongsToTurn = mayHaveClippedStart || (!!turn && turn.completedAt === undefined);
+    }
+  }
+  const completedAt = turn?.completedAt;
+  return {
+    reading,
+    completedAt: readingBelongsToTurn && reading && turn && completedAt !== undefined
+      && reading.atMs >= turn.startedAt && reading.atMs <= completedAt ? completedAt : null
+  };
+}
+
+export function codexContextFromTail(text: string, sinceMs = 0): CodexContextReading | null {
+  const { reading } = codexContextState(text);
+  return reading && reading.atMs >= sinceMs ? reading : null;
+}
 
 const TAIL_BYTES = 512 * 1024;
 const SESSION_ID = /^[0-9a-f-]{36}$/i;
@@ -71,10 +135,15 @@ function readTail(path: string): { text: string; mtime: number } | null {
   } catch { return null; }
 }
 
-export function codexActivity(sessionId: string | undefined, roots: string[], nowMs = Date.now()): CodexActivity | null {
+/** The last TAIL_BYTES of a session's rollout, or null when it cannot be read. */
+export function codexRolloutTail(sessionId: string | undefined, roots: string[], nowMs = Date.now()): { text: string; mtime: number } | null {
   if (!sessionId) return null;
   const path = codexRolloutPath(sessionId, roots, nowMs);
-  const tail = path ? readTail(path) : null;
+  return path ? readTail(path) : null;
+}
+
+export function codexActivity(sessionId: string | undefined, roots: string[], nowMs = Date.now()): CodexActivity | null {
+  const tail = codexRolloutTail(sessionId, roots, nowMs);
   return tail ? codexActivityFromTail(tail.text, tail.mtime) : null;
 }
 

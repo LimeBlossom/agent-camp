@@ -1,5 +1,7 @@
 'use strict';
 
+require('../test-support/fixture-identity.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -55,7 +57,7 @@ test('claudeDigest joins one message\'s text blocks and pairs tool results', () 
 });
 
 const base = {
-  agentName: 'Hazel', from: 'codex/default', to: 'claude/default',
+  agentName: 'Grookey', from: 'codex/default', to: 'claude/default',
   resetAtMs: Date.parse('2026-10-02T06:08:00.000Z'), nowMs: Date.parse('2026-10-02T05:41:00.000Z'),
   cards: [{ id: 't1', title: 'Dust plume', status: 'doing', notes: 'pylon impact' }],
   repos: [{ path: '/repo', status: ' M Assets/Plume.cs\n?? Assets/New.cs\n', diffStat: ' Assets/Plume.cs | 12 ++++\n 1 file changed\n' }]
@@ -63,11 +65,12 @@ const base = {
 
 test('the note carries cards, git sections and history, oldest first', () => {
   const note = buildHandoff({ ...base, digest: codexDigest(ROLLOUT) });
-  assert.match(note, /# Handoff for Hazel/);
+  assert.match(note, /# Handoff for Grookey/);
   assert.match(note, /ran on codex\/default .*; this one runs on claude\/default/);
-  assert.match(note, /`t1` doing: Dust plume\n  notes: pylon impact/);
-  assert.match(note, /## Git: \/repo\n`git status --short`:\n```\n M Assets\/Plume.cs\n\?\? Assets\/New.cs\n```/);
-  assert.match(note, /`git diff --stat`:\n```\n Assets\/Plume.cs \| 12 \+\+\+\+\n 1 file changed\n```/);
+  assert.match(note, /`t1` doing: Dust plume\n/);
+  assert.doesNotMatch(note, /pylon impact|notes:/);
+  assert.match(note, /## Git: \/repo\n2 dirty files\n/);
+  assert.doesNotMatch(note, /Assets\/New\.cs|1 file changed|`git status --short`:|`git diff --stat`:/);
   assert.ok(note.indexOf('I will read the card first.') < note.indexOf('Adding the debris burst'));
   assert.ok(note.indexOf('$ cat my-tasks.md') < note.indexOf('$ git status --short'));
 });
@@ -96,7 +99,7 @@ test('the redactor runs over history', () => {
 test('a handoff is consumed once: the next start prompt carries it, the one after does not', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'handoff-'));
   try {
-    fs.writeFileSync(path.join(dir, 'handoff.md'), '# Handoff for Hazel\nlast step: plume');
+    fs.writeFileSync(path.join(dir, 'handoff.md'), '# Handoff for Grookey\nlast step: plume');
     const first = takeHandoff(dir);
     assert.match(first, /last step: plume/);
     assert.equal(fs.existsSync(path.join(dir, 'handoff.md')), false);
@@ -105,7 +108,7 @@ test('a handoff is consumed once: the next start prompt carries it, the one afte
     const work = { isGod: false, memoryPath: '/a/memory.md', archivePath: '/a/memory-archive.md', memoryChars: 10, myTasksPath: '/a/my-tasks.md', tasksPath: '/h/tasks.json', inboxDir: '/a/inbox', tasks: [{ id: 't1', title: 'Dust plume', status: 'doing' }], messages: [] };
     const prompt = startPromptText({ ...work, handoff: first });
     assert.match(prompt, /You are continuing work another session started/);
-    assert.match(prompt, /<handoff>\n# Handoff for Hazel\nlast step: plume\n<\/handoff>/);
+    assert.match(prompt, /<handoff>\n# Handoff for Grookey\nlast step: plume\n<\/handoff>/);
     assert.match(prompt, /check `git status` and `git diff`/);
     assert.ok(prompt.indexOf('<handoff>') < prompt.indexOf('Read /a/memory.md'));
     assert.doesNotMatch(startPromptText(work), /handoff/);
@@ -158,10 +161,10 @@ test('a handoff for an agent with no session log carries its cards, mail, memory
       card('c-doing', 'doing', { notes: 'first step\nsecond step\nthird step\nfourth step' }),
       card('c-todo', 'todo'),
       card('c-own', 'blocked', { notes: 'started\nbuild fails on step 2; fixing it myself' }),
-      card('c-answered', 'blocked', { notes: 'awaiting boss merge; ASK ME sent', updatedAt: '2026-11-02T13:00:05.000Z', humanQA: [{ q: 'Bigger font?', askedAt: '2026-11-02T12:00:00.000Z', a: 'Make the font bigger and retry', answeredAt: '2026-11-02T13:00:00.000Z' }] }),
-      card('c-human', 'blocked', { notes: 'asked the human', humanQA: [{ q: 'Which colour?', askedAt: '2026-11-02T12:00:00.000Z' }] }),
-      card('c-merge', 'blocked', { notes: 'awaiting boss merge' }),
-      card('c-approved', 'blocked', { notes: 'awaiting boss merge', updatedAt: '2026-11-02T13:00:00.000Z', humanQA: [{ q: 'Ship?', askedAt: '2026-11-02T12:00:00.000Z', a: 'approved', answeredAt: '2026-11-02T13:00:00.000Z' }] }),
+      card('c-answered', 'blocked', { review: { requestedAt: '2026-11-02T12:00:00.000Z' }, notes: 'awaiting boss merge; ASK ME sent', updatedAt: '2026-11-02T13:00:05.000Z', humanQA: [{ q: 'Bigger font?', askedAt: '2026-11-02T12:00:00.000Z', a: 'Make the font bigger and retry', answeredAt: '2026-11-02T13:00:00.000Z' }] }),
+      card('c-lime', 'blocked', { notes: 'asked Lime', humanQA: [{ q: 'Which colour?', askedAt: '2026-11-02T12:00:00.000Z' }] }),
+      card('c-merge', 'blocked', { review: { requestedAt: '2026-11-02T12:00:00.000Z' }, notes: 'awaiting boss merge' }),
+      card('c-approved', 'blocked', { review: { requestedAt: '2026-11-02T12:00:00.000Z' }, notes: 'awaiting boss merge', updatedAt: '2026-11-02T13:00:00.000Z', humanQA: [{ q: 'Ship?', askedAt: '2026-11-02T12:00:00.000Z', a: 'approved', answeredAt: '2026-11-02T13:00:00.000Z' }] }),
       card('c-backlog', 'blocked', { notes: 'fixing', backloggedAt: '2026-11-01T00:00:00.000Z' }),
       card('c-dep', 'blocked', { notes: 'fixing', dependsOn: ['other-card'] }),
       card('c-finished', 'done'),
@@ -173,8 +176,6 @@ test('a handoff for an agent with no session log carries its cards, mail, memory
     fs.mkdirSync(repo, { recursive: true });
     sh(tmp, 'init', '-q', '--bare', origin);
     sh(repo, 'init', '-q', '-b', 'fx/strike');
-    sh(repo, 'config', 'user.email', 'fx@example.com');
-    sh(repo, 'config', 'user.name', 'Fixture');
     fs.writeFileSync(path.join(repo, 'a.txt'), 'one\n');
     sh(repo, 'add', 'a.txt');
     sh(repo, 'commit', '-q', '-m', 'Pushed base');
@@ -198,13 +199,14 @@ test('a handoff for an agent with no session log carries its cards, mail, memory
     assert.doesNotMatch(note, /None recorded/);
     assert.match(note, /Individual quota reached for Gemini 4 Argon/);
     assert.match(note, /antigravity \(agy\) keeps no session log/);
-    assert.match(note, /`c-doing` doing: Title of c-doing\n  notes: .*second step.*fourth step/);
-    assert.doesNotMatch(note, /first step/);
+    assert.match(note, /`c-doing` doing: Title of c-doing\n/);
+    assert.doesNotMatch(note, /first step|fourth step|notes:/);
     assert.match(note, /`c-todo` todo: Title of c-todo/);
-    assert.match(note, /`c-own` blocked: Title of c-own\n  yours because: .*build fails on step 2/);
-    assert.match(note, /`c-answered` blocked: .*\n  yours because: The human answered your ask: Make the font bigger and retry/);
-    for (const hidden of ['c-human', 'c-merge', 'c-approved', 'c-backlog', 'c-dep', 'c-finished', 'other-card']) assert.doesNotMatch(note, new RegExp(`\`${hidden}\``));
-    assert.match(note, /5 blocked cards waiting on others, not shown\./);
+    assert.match(note, /`c-own` blocked: Title of c-own\n  yours because: blocked with no open dependency, open ask or merge wait recorded; read it with `hive-card c-own`/);
+    assert.doesNotMatch(note, /build fails on step 2/);
+    assert.match(note, /`c-answered` blocked: .*\n  yours because: Lime answered your ask: Make the font bigger and retry/);
+    for (const hidden of ['c-lime', 'c-merge', 'c-approved', 'c-backlog', 'c-dep', 'c-finished', 'other-card']) assert.doesNotMatch(note, new RegExp(`\`${hidden}\``));
+    assert.match(note, /4 blocked cards waiting on others, not shown\./);
     assert.ok(note.indexOf('`c-doing`') < note.indexOf('`c-todo`') && note.indexOf('`c-todo`') < note.indexOf('`c-own`'));
     assert.match(note, /from boss, request: Rebase the strike branch\n  Rebase onto master 5a64cd63/);
     assert.match(note, /to boss, done: Strike rebased, HEAD 4a1ecd2b/);
@@ -213,7 +215,8 @@ test('a handoff for an agent with no session log carries its cards, mail, memory
     assert.match(note, new RegExp(`${path.join(agentDir, 'memory.md').replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}`));
     assert.match(note, new RegExp(`## Git: ${repo.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&')}\nbranch fx/strike`));
     assert.match(note, /1 commit not pushed to origin\/fx\/strike:\n.*Unpushed strike fix/);
-    assert.match(note, / M a\.txt\n\?\? new\.txt/);
+    assert.match(note, /\b2 dirty files\b/);
+    assert.doesNotMatch(note, /new\.txt/, 'dirty files are counted, not listed');
     assert.doesNotMatch(note, /not-a-repo/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

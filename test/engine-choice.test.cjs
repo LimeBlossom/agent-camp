@@ -23,8 +23,10 @@ test('a full engine is skipped and named in the reason', () => {
   assert.match(c.reason, /skipped agy 85% used/);
 });
 
-test('an engine with no reading counts as having room', () => {
-  assert.equal(chooseEngine(['codex', 'claude'], { claude: 0 }, all).engine.id, 'codex');
+test('a metered engine with known room beats an earlier engine with no reading', () => {
+  const c = chooseEngine(['codex', 'claude'], { claude: 0 }, all);
+  assert.equal(c.engine.id, 'claude');
+  assert.match(c.reason, /skipped codex no reading/);
 });
 
 test('when everything is full the least used engine is taken', () => {
@@ -74,8 +76,11 @@ test('balance: a full entry is skipped even when it is first', () => {
   assert.match(r.reason, /skipped codex 85% used/);
 });
 
-test('balance: entries without a reading are never compared, so order decides', () => {
-  assert.equal(balanceEngines([cand(undefined, 'grok/default'), cand('claude')], { claude: { percent: 0 } }, NOW).index, 0);
+test('balance: a metered entry with known room beats an earlier entry without a reading; with no readings, order decides', () => {
+  const r = balanceEngines([cand(undefined, 'grok/default'), cand('claude')], { claude: { percent: 0 } }, NOW);
+  assert.equal(r.index, 1);
+  assert.match(r.reason, /skipped grok\/default no reading/);
+  assert.equal(balanceEngines([cand(undefined, 'grok/default'), cand(undefined, 'kimi/default')], {}, NOW).index, 0);
 });
 
 test('balance: when every entry is full the one that resets soonest wins', () => {
@@ -251,30 +256,28 @@ test('engineFor maps agy models onto their pools', () => {
   assert.equal(engineFor('antigravity'), 'agy');
   assert.equal(engineFor('antigravity', 'Gemini 3.1 Pro (High)'), 'agy');
   assert.equal(engineFor('antigravity', 'Claude Opus 4.6 (Thinking)'), 'agy-claude');
-  assert.equal(engineFor('antigravity', 'Gemini 4 Argon (Medium)'), 'agy-argon');
-  assert.equal(engineFor('antigravity', 'gemini-4-argon-medium'), 'agy-argon');
+  assert.equal(engineFor('antigravity', 'Gemini 4 Argon (Medium)'), 'agy');
+  assert.equal(engineFor('antigravity', 'gemini-4-argon-medium'), 'agy');
   assert.equal(engineFor('codex', 'gpt-6-luna'), 'codex');
   assert.equal(engineFor('grok'), undefined);
 });
 
-const plain = { unity: false, network: false, extraDirs: 0, isGod: false };
+const plain = { unity: false, extraDirs: 0, isGod: false };
 
 test('exclusion: agy is ruled out only by a stored sandbox level, since it runs unsandboxed', () => {
   const agy = { provider: 'antigravity' };
   assert.equal(entryExclusion(agy, plain), null);
-  assert.equal(entryExclusion(agy, { ...plain, unity: true, network: true, extraDirs: 2 }), null,
+  assert.equal(entryExclusion(agy, { ...plain, unity: true, extraDirs: 2 }), null,
     'no sandbox means no lost access');
   assert.match(entryExclusion(agy, { ...plain, codexSandbox: 'sandboxed' }), /runs without a sandbox; this agent has a sandbox level set/);
   assert.match(entryExclusion(agy, { ...plain, codexSandbox: 'full' }), /sandbox level set/);
 });
 
-test('exclusion: Claude keeps Unity, extra folders and network but not the Codex full level', () => {
+test('exclusion: Claude keeps Unity and extra folders but not the Codex full level', () => {
   const claude = { provider: 'claude', model: 'claude-opus-4-8' };
   assert.equal(entryExclusion(claude, { ...plain, unity: true, extraDirs: 1, codexSandbox: 'sandboxed' }), null);
-  assert.equal(entryExclusion(claude, { ...plain, network: true }), null, 'Claude Code is not network-sandboxed by default');
   assert.match(entryExclusion(claude, { ...plain, codexSandbox: 'full' }), /Codex-only/);
-  assert.match(entryExclusion(claude, { ...plain, network: true, codexSandbox: 'full' }), /Codex-only/);
-  assert.equal(entryExclusion({ provider: 'codex' }, { ...plain, unity: true, network: true, extraDirs: 3, codexSandbox: 'full' }), null);
+  assert.equal(entryExclusion({ provider: 'codex' }, { ...plain, unity: true, extraDirs: 3, codexSandbox: 'full' }), null);
 });
 
 test('exclusion: the Boss only runs where it can drain hive mail', () => {
@@ -422,7 +425,7 @@ test('reset soon: a near-reset engine that is full does not win', () => {
 });
 
 test('reset soon: the 2026-10-23 19:08Z pick spends Claude\'s last 6% instead of Codex at 3x pace', () => {
-  // engine-ledger agent-pick rows 1792780112937 (Birch) and 1792780288831 (Cedar) took
+  // engine-ledger agent-pick rows 1792780112937 (Bulbasaur) and 1792780288831 (Charmander) took
   // codex at 44% of 7d, pace 308%, and skipped claude at 94% of 7d, pace 95%, no lockout.
   // Elapsed shares are recovered from those percent/pace pairs.
   const readings = {
@@ -437,7 +440,7 @@ test('reset soon: the 2026-10-23 19:08Z pick spends Claude\'s last 6% instead of
   const r = balanceEngines(ladder, readings, NOW);
   assert.equal(r.index, 2);
   assert.match(r.reason, /^claude\/claude-opus-5-5 94% of 7d, pace 95%, no lockout, resets in ~1\.8h; preferred codex\/gpt-6\.1-sol 44% of 7d, pace 308%, lockout ~4\.7d: 2\.8%\/h left unused at reset against 0\.0%\/h; skipped antigravity\/claude-opus-5-5-medium 99% of 7d/);
-  // Cedar's ladder also lists agy, 79% resetting in ~7 h with ~18% left unused (2.5%/h).
+  // Charmander's ladder also lists agy, 79% resetting in ~7 h with ~18% left unused (2.5%/h).
   const c = balanceEngines([...ladder, cand('agy', 'antigravity/Gemini 3.8 Flash (High)')], readings, NOW);
   assert.equal(c.index, 2);
 });
@@ -482,24 +485,105 @@ test('reset soon: an engine at 86% with reset in 1h is picked via spendBeforeRes
   assert.match(c.reason, /^agy 86% of 7d, pace 87%, no lockout, resets in ~1\.0h/);
 });
 
-test('Argon is scored on its own spent pool, not the Gemini pool', () => {
-  const { parseAgyQuota, agyPoolWindows } = loadTs('src/main/agyQuotaParse.ts');
-  const text = require('node:fs').readFileSync(require('node:path').join(__dirname, 'fixtures', 'agy-quota-argon.screen.txt'), 'utf8');
-  const q = parseAgyQuota(text, NOW);
-  const pool = (label) => agyPoolWindows(q.pools.find((p) => p.label === label), NOW);
-  const readings = { agy: readEngine(pool('gem'), NOW), 'agy-argon': readEngine(pool('argon'), NOW), 'agy-claude': readEngine(pool('claude'), NOW) };
-  assert.equal(readings['agy-argon'].percent, 100);
-  assert.equal(readings['agy-argon'].roomAtMs, NOW + (50 * 60 + 6) * 60_000);
-  const r = balanceEngines([cand('agy-argon', 'antigravity/Gemini 4 Argon (Medium)'), cand('agy', 'antigravity/Gemini 3.8 Flash')], readings, NOW);
-  assert.equal(r.index, 1);
-  assert.match(r.reason, /skipped antigravity\/Gemini 4 Argon \(Medium\) 100% of 7d/);
-  assert.deepEqual(parseEngineList(['agy-argon']), [], 'a spawn request cannot name Argon');
+test('agy-argon, the retired Argon pool, names agy in a request list', () => {
+  assert.deepEqual(parseEngineList(['agy-argon']), ['agy']);
 });
-
 
 test('engineFor maps the new Antigravity aliases to the observed quota pools', () => {
   assert.equal(engineFor('antigravity', 'gemini-4-neon-xhigh'), 'agy');
   assert.equal(engineFor('antigravity', 'gemini-4-hydrogen-xhigh'), 'agy');
   assert.equal(engineFor('antigravity', 'gemini-pro-orchestrator-neon'), 'agy');
-  assert.equal(engineFor('antigravity', 'gemini-pro-orchestrator-g1-pro'), 'agy-argon');
+  assert.equal(engineFor('antigravity', 'gemini-pro-orchestrator-argon'), 'agy');
+  // A saved use of the old Orchestrator Argon id meters on agy.
+  assert.equal(engineFor('antigravity', 'gemini-pro-orchestrator-g1-pro'), 'agy');
+  // Carbon is catalogued only: no quota mapping of its own yet.
+  assert.equal(engineFor('antigravity', 'gemini-pro-orchestrator'), 'agy');
+  assert.equal(engineFor('antigravity', 'Gemini 4 Carbon (High)'), 'agy');
+});
+
+// Unknown quota readings (e.g. failing quota probe -> undefined):
+// deprioritize behind metered candidates with known headroom, never sort as 0% in all-full fallback.
+test('unknown reading: metered candidate with known room beats earlier unknown-reading candidate', () => {
+  const ch = chooseEngine(['agy', 'codex'], { codex: 30 }, all);
+  assert.equal(ch.engine.id, 'codex');
+  assert.match(ch.reason, /skipped agy no reading/);
+
+  const capped = chooseEngine(['agy@50', 'codex'], { codex: 30 }, all);
+  assert.equal(capped.engine.id, 'codex', 'a cap on an unread engine does not lock it in ahead of known room');
+  assert.match(capped.reason, /skipped agy no reading/);
+
+  const bal = balanceEngines([cand('claude'), cand('agy'), cand('codex')], { claude: { percent: 90 }, codex: { percent: 30 } }, NOW);
+  assert.equal(bal.index, 2);
+  assert.ok(!bal.full);
+  assert.match(bal.reason, /skipped .*agy no reading/);
+
+  const lim = limitSwitchPick([cand('agy'), cand('codex')], { codex: { percent: 30 } }, NOW);
+  assert.equal(lim.index, 1);
+  assert.ok(!lim.full);
+  assert.match(lim.reason, /skipped agy no reading/);
+});
+
+test('unknown reading: usable as fallback when all metered candidates are 100%-spent or blocked (ahead of local and spent)', () => {
+  const ch = chooseEngine(['claude', 'codex', 'agy'], { claude: 100, codex: 100 }, all);
+  assert.equal(ch.engine.id, 'agy');
+
+  const spentReadings = {
+    claude: { percent: 100, roomAtMs: NOW + 60_000 },
+    codex: { percent: 100, roomAtMs: NOW + 120_000 }
+  };
+  assert.equal(balanceEngines([cand('claude'), cand('codex'), cand('agy')], spentReadings, NOW).index, 2);
+  assert.equal(limitSwitchPick([cand('claude'), cand('codex'), cand('agy')], spentReadings, NOW).index, 2);
+
+  const localCand = cand('local', 'local/triage');
+  const withBlockedAndLocal = [cand('claude'), { ...cand('codex'), blocked: true }, cand('agy'), localCand];
+  const readings = { claude: { percent: 100 }, codex: { percent: 10 } };
+  assert.equal(balanceEngines(withBlockedAndLocal, readings, NOW).index, 2, 'unknown beats local and 100%-spent');
+  assert.equal(limitSwitchPick(withBlockedAndLocal, readings, NOW).index, 2, 'limitSwitchPick: unknown beats local and 100%-spent');
+});
+
+test('unknown reading: all-full fallback (least-used and soonest-reset) does not sort undefined as 0% ahead of <100% metered', () => {
+  const ch = chooseEngine(['agy', 'codex'], { codex: 90 }, all);
+  assert.equal(ch.engine.id, 'codex', 'chooseEngine least-used prefers 90% metered over unknown');
+
+  const lim = limitSwitchPick([cand('agy'), cand('codex')], { codex: { percent: 90 } }, NOW);
+  assert.equal(lim.index, 1, 'limitSwitchPick least-used prefers 90% metered over unknown');
+
+  const balNoReset = balanceEngines([cand('agy'), cand('codex')], { codex: { percent: 90 } }, NOW);
+  assert.equal(balNoReset.index, 1, 'balanceEngines soonest-reset tie-breaker prefers 90% metered over unknown');
+
+  const balWithReset = balanceEngines([cand('agy'), cand('codex')], { codex: { percent: 90, roomAtMs: NOW + 3_600_000 } }, NOW);
+  assert.equal(balWithReset.index, 1, 'balanceEngines soonest-reset prefers metered with roomAtMs over unknown');
+});
+
+test('unknown reading: fresh boot ignores stale local candidates and preserves supported preference order', () => {
+  assert.equal(chooseEngine(['agy', 'codex', 'claude'], {}, all).engine.id, 'agy');
+
+  const bal = balanceEngines([cand('claude'), cand('codex'), cand('agy')], {}, NOW);
+  assert.equal(bal.index, 0);
+  assert.ok(!bal.full, 'fresh boot with no readings is not an all-full fallback');
+
+  const lim = limitSwitchPick([cand('claude'), cand('codex'), cand('agy')], {}, NOW);
+  assert.equal(lim.index, 0);
+  assert.ok(!lim.full);
+
+  const localFirst = [cand('local', 'local/triage'), cand('claude'), cand('codex')];
+  const balLocal = balanceEngines(localFirst, {}, NOW);
+  assert.equal(balLocal.index, 1, 'stale local candidates are discarded');
+  assert.ok(!balLocal.full);
+});
+
+test('unknown reading: stale local candidates never enter quota fallback', () => {
+  const localFirst = [cand('local', 'local/triage'), cand('claude'), cand('codex')];
+  const allFull = { claude: { percent: 90 }, codex: { percent: 92 } };
+  const bal = balanceEngines(localFirst, allFull, NOW);
+  assert.equal(bal.index, 1);
+  assert.equal(bal.full, true);
+
+  const lim = limitSwitchPick(localFirst, allFull, NOW);
+  assert.equal(lim.index, 1);
+  assert.equal(lim.full, true);
+
+  const withUnknown = [cand('local', 'local/triage'), cand('claude'), cand('agy')];
+  assert.notEqual(balanceEngines(withUnknown, { claude: { percent: 90 } }, NOW).index, 0, 'stale local is not selected');
+  assert.equal(chooseEngine(['local', 'agy'], {}, all).engine.id, 'agy');
 });

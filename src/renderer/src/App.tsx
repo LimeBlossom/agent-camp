@@ -17,12 +17,13 @@ import { MichaelBooting } from '@/components/MichaelBooting';
 import { OnboardingWizard } from '@/components/OnboardingWizard';
 import { HivePicker } from '@/components/HivePicker';
 import { QuitWarningModal, type ClosingTimeState } from '@/components/QuitWarningModal';
-import { CompletionToast } from '@/realtime/CompletionToast';
+import { RestartPendingBanner, RestartWhenIdleButton, ShutdownWhenIdleButton } from '@/components/RestartPendingBanner';
 import { UpdateToast } from '@/components/UpdateToast';
 import { MediaNotice } from '@/media/MediaNotice';
 import { UpdateBadge } from '@/components/UpdateBadge';
 import { ClaudeLimitsChip } from '@/components/ClaudeLimitsChip';
 import { CodexLimitsChip } from '@/components/CodexLimitsChip';
+import { ProjectFocusSelect } from '@/components/ProjectFocusSelect';
 import { AgyQuotaChip } from '@/components/AgyQuotaChip';
 import { useAppTheme, toggleAppTheme } from '@/design/theme';
 import { SettingsModal, type Section as SettingsSection } from '@/components/SettingsModal';
@@ -35,6 +36,7 @@ import { FullscreenTerminal } from '@/components/FullscreenTerminal';
 import { TaskDetailOverlay } from '@/components/TaskDetailOverlay';
 import { IdePanel } from '@/ide/IdePanel';
 import { useHoldOptionToTalk } from '@/freeflow/holdOption';
+import { useGamingMode } from '@/hooks/useGamingMode';
 import { branding } from './branding';
 import { useDesktopPublisher, useLastReplies } from '@/desktop/mirror';
 
@@ -132,12 +134,6 @@ export function App() {
       useStore.getState().setWebhookTriggers(withTriggers.webhookTriggers ?? []);
       useStore.getState().setOrgTrigger(withTriggers.orgTrigger ?? DEFAULT_ORG_TRIGGER);
     });
-    // Mirror BYOK OpenAI key presence (boolean only; the key never leaves main) so the
-    // Realtime Michael voice toggle can gate on it. Lives in the secret broker, not
-    // config — so fetch it rather than derive from c.
-    window.cth.realtimeHasOpenAiKey().then(has => {
-      if (!cancelled) useStore.getState().setHasOpenAiKey(has);
-    });
     return () => { cancelled = true; };
   }, []);
 
@@ -152,6 +148,9 @@ export function App() {
 
   // Quit warning subscription
   useEffect(() => window.cth.onCloseRequested((info) => setQuitWarn(info)), []);
+
+  // Gaming mode subscription: pause the office scene render loop while a Steam game runs.
+  useGamingMode();
 
   // Shareable hires: a validated manifest arriving via the munderdifflin://
   // deep link (or file import) pre-fills the Add-Agent modal. Never spawns by itself.
@@ -284,9 +283,6 @@ export function App() {
       width: '100vw', height: '100vh',
       overflow: 'hidden'
     }}>
-      {/* rt-12: global fixed-overlay toast for voice-Michael completions ("Oscar
-          finished X"). Self-positions bottom-right; renders null until one arrives. */}
-      <CompletionToast />
       {/* v0.3.4: background-update toast ("restart to update"); renders null until
           main's updater pushes a status. */}
       <UpdateToast />
@@ -317,6 +313,7 @@ export function App() {
         <ClaudeLimitsChip />
         <CodexLimitsChip />
         <AgyQuotaChip />
+        <ProjectFocusSelect />
         <span style={{
           fontFamily: 'var(--cth-font-ui)',
           fontSize: 13,
@@ -349,6 +346,8 @@ export function App() {
             color: 'var(--cth-ink-900)', fontSize: 13, lineHeight: 1
           }}
         ><Icon name="web" /></button>
+        <RestartWhenIdleButton />
+        <ShutdownWhenIdleButton />
         <button
           className="cth-titlebar-nodrag cth-tip"
           onClick={() => void window.cth.desktopEnter()}
@@ -440,6 +439,7 @@ export function App() {
         </button>
 
       </div>
+      <RestartPendingBanner />
 
       <div style={{
         flex: 1, minHeight: 0,

@@ -8,15 +8,14 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { mergeRepos } = require('../test-support/merge-repos.cjs');
 
 const {
   extractVerbatimTestLine,
   parseDirtyPaths,
   evaluateAndExecuteFfMerge,
   handleHarnessFfMerge,
-  resolveRepo,
-  extractBranchName
+  resolveRepoKind,
+  typedMergeBranch
 } = loadTs('src/main/harnessFfMerge.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -53,6 +52,9 @@ function makeRepos(t) {
   return { tmp, mainRepo, wt };
 }
 
+/** Card 3987: green Camp suite evidence for the (target tip, worker branch head) pair of a makeRepos floor. */
+const gtGreen = (repo, target = 'master') => ({ repo, base: git('-C', repo, 'rev-parse', target), candidate: git('-C', repo, 'rev-parse', 'worker/feature-1'), result: { ok: true, line: 'wwr gate green' } });
+
 // ─── GATE 1 TESTS: Fast-forward check (git fetch first) ──────────────────────
 
 test('Gate 1: passes when branch cleanly fast-forwards onto current master', (t) => {
@@ -61,9 +63,11 @@ test('Gate 1: passes when branch cleanly fast-forwards onto current master', (t)
 
   const outcome = evaluateAndExecuteFfMerge({
     repo: mainRepo,
-    target: 'master',
+    kind: 'GT',
     branch: 'worker/feature-1',
     worktree: wt,
+    // Card 3987: a WWR merge lands only on Camp's own suite evidence for this exact pair.
+    campSuite: gtGreen(mainRepo),
     text: 'SpiderTests verbatim: Passed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31, Duration: 75 ms'
   });
 
@@ -84,9 +88,11 @@ test('Gate 1: fails when target has diverged/moved (cannot fast-forward)', (t) =
 
   const outcome = evaluateAndExecuteFfMerge({
     repo: mainRepo,
-    target: 'master',
+    kind: 'GT',
     branch: 'worker/feature-1',
     worktree: wt,
+    // Card 3987: a WWR merge lands only on Camp's own suite evidence for this exact pair.
+    campSuite: gtGreen(mainRepo),
     text: 'SpiderTests verbatim: Passed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31'
   });
 
@@ -103,7 +109,7 @@ test('Gate 1: fails when git fetch fails (e.g. non-existent branch)', (t) => {
   const { mainRepo, wt } = makeRepos(t);
   const outcome = evaluateAndExecuteFfMerge({
     repo: mainRepo,
-    target: 'master',
+    kind: 'GT',
     branch: 'worker/non-existent-branch',
     worktree: wt,
     text: 'SpiderTests verbatim: Passed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31'
@@ -116,7 +122,7 @@ test('Gate 1: fails when git fetch fails (e.g. non-existent branch)', (t) => {
   }
 });
 
-// ─── GATE 2 TESTS: Touches none of the human's uncommitted/dirty files ───────────
+// ─── GATE 2 TESTS: Touches none of Lime's uncommitted/dirty files ───────────
 
 test('Gate 2: fails when incoming branch touches a modified dirty file in main tree', (t) => {
   const { mainRepo, wt } = makeRepos(t);
@@ -127,7 +133,7 @@ test('Gate 2: fails when incoming branch touches a modified dirty file in main t
 
   const outcome = evaluateAndExecuteFfMerge({
     repo: mainRepo,
-    target: 'master',
+    kind: 'GT',
     branch: 'worker/feature-1',
     worktree: wt,
     text: 'Passed! - Failed: 0, Passed: 10'
@@ -149,7 +155,7 @@ test('Gate 2: fails when incoming branch touches an untracked file in main tree'
 
   const outcome = evaluateAndExecuteFfMerge({
     repo: mainRepo,
-    target: 'master',
+    kind: 'GT',
     branch: 'worker/feature-1',
     worktree: wt,
     text: 'Passed! - Failed: 0, Passed: 10'
@@ -162,18 +168,20 @@ test('Gate 2: fails when incoming branch touches an untracked file in main tree'
   }
 });
 
-test('Gate 2: passes when main tree has dirty files, but incoming branch touches none of them (Gamma rule)', (t) => {
+test('Gate 2: passes when main tree has dirty files, but incoming branch touches none of them (HoHo rule)', (t) => {
   const { mainRepo, wt } = makeRepos(t);
-  // Main tree has dirty files (like Gamma's dirty settings / assets)
+  // Main tree has dirty files (like HoHo's dirty settings / assets)
   put(mainRepo, 'Assets/Settings/PC_RPAsset.asset', 'dirty settings');
   put(mainRepo, 'play notes', 'untracked play notes');
   // Worker branch only touches src/feature.txt (already committed in makeRepos)
 
   const outcome = evaluateAndExecuteFfMerge({
     repo: mainRepo,
-    target: 'master',
+    kind: 'GT',
     branch: 'worker/feature-1',
     worktree: wt,
+    // Card 3987: a WWR merge lands only on Camp's own suite evidence for this exact pair.
+    campSuite: gtGreen(mainRepo),
     text: 'Verbatim output: THRUSTERS REMOVAL ALL PASS'
   });
 
@@ -205,9 +213,11 @@ test('Gate 2: parseDirtyPaths handles quotes and renames correctly', () => {
 
 test('Gate 3: fails when done message has no test result line', (t) => {
   const { mainRepo, wt } = makeRepos(t);
+  // Card 3987: HoHo keeps worker-test-line gating (target main); a GT done now queues Camp's suite instead.
+  git('-C', mainRepo, 'branch', '-m', 'master', 'main');
   const outcome = evaluateAndExecuteFfMerge({
     repo: mainRepo,
-    target: 'master',
+    kind: 'HoHo',
     branch: 'worker/feature-1',
     worktree: wt,
     text: 'Finished the task. Please review and merge.'
@@ -222,9 +232,11 @@ test('Gate 3: fails when done message has no test result line', (t) => {
 
 test('Gate 3: fails when tests reported failure', (t) => {
   const { mainRepo, wt } = makeRepos(t);
+  // Card 3987: HoHo keeps worker-test-line gating (target main); a GT done now queues Camp's suite instead.
+  git('-C', mainRepo, 'branch', '-m', 'master', 'main');
   const outcome = evaluateAndExecuteFfMerge({
     repo: mainRepo,
-    target: 'master',
+    kind: 'HoHo',
     branch: 'worker/feature-1',
     worktree: wt,
     text: 'SpiderTests verbatim: Passed!  - Failed:     2, Passed:    29, Skipped:     0, Total:    31'
@@ -264,10 +276,10 @@ test('Gate 3: recognizes diverse real-world passing test lines', () => {
 
 // ─── Gate 3: the LAST test result in a report decides ───────────────────────
 
-const HAZEL_REPORT = "Branch hazel/alpha-dup-kit-leak, head 647b1063 (worktree Beta-gear3b, base master ba862532). Fix: GearKits.KitFor now treats a present GearInstance as authoritative.\n\nTests (Core.Tests/GearKitsDuplicateUpgradeTests.cs): red first, 'Failed: 4, Passed: 1, Total: 5'; after fix 'dotnet test --filter FullyQualifiedName~GearKits: Passed 51/51, 114 ms' and 'filter Gear|Roster|RunSerializer|Kit: Passed! Failed 0, Passed 458, 12 s'.\nCoverage map: 1 upgraded original -> clean duplicate.";
+const GROOKEY_REPORT = "Branch grookey/wwr-dup-kit-leak, head 647b1063 (worktree GT-gear3b, base master ba862532). Fix: GearKits.KitFor now treats a present GearInstance as authoritative.\n\nTests (Core.Tests/GearKitsDuplicateUpgradeTests.cs): red first, 'Failed: 4, Passed: 1, Total: 5'; after fix 'dotnet test --filter FullyQualifiedName~GearKits: Passed 51/51, 114 ms' and 'filter Gear|Roster|RunSerializer|Kit: Passed! Failed 0, Passed 458, 12 s'.\nCoverage map: 1 upgraded original -> clean duplicate.";
 
-test('Gate 3: an intentional red-first run followed by a green final run passes (real Hazel report, 647b1063)', () => {
-  const r = extractVerbatimTestLine(HAZEL_REPORT);
+test('Gate 3: an intentional red-first run followed by a green final run passes (real Grookey report, 647b1063)', () => {
+  const r = extractVerbatimTestLine(GROOKEY_REPORT);
   assert.equal(r.ok, true, r.reason);
   assert.match(r.line, /Passed! Failed 0, Passed 458/);
 });
@@ -300,7 +312,7 @@ test('Gate 3: node --test summary counts, green and red', () => {
 });
 
 // Boss-close text (brief + notes + result) carries no "Verbatim:" label, so the summary itself must be recognised.
-const STRIP_CONTRACT_CLOSE = "Branch hazel/alpha-strip-contract-test head a53f02cc0. Tools/SplatSprites/tools/test_strip_contract.py + strips.py.\nCoverage: step 1 test file; step 2 KNOWN list with card ids, nothing skipped silently; step 3 'Ran 4 tests in 7.133s OK'. Limit: the goblin coverage prefix hides new alpha regressions.";
+const STRIP_CONTRACT_CLOSE = "Branch grookey/wwr-strip-contract-test head a53f02cc0. Tools/SplatSprites/tools/test_strip_contract.py + strips.py.\nCoverage: step 1 test file; step 2 KNOWN list with card ids, nothing skipped silently; step 3 'Ran 4 tests in 7.133s OK'. Limit: the goblin coverage prefix hides new alpha regressions.";
 const FELT_REGISTRY_CLOSE = 'Coverage: step 1-2 felt.js + 9 scenes; step 3 gate: node --test 12/12, bakehash 1869 configs STATE IDENTICAL and PLAN IDENTICAL (negative control 1869/1869 differ), 60/60 real renders identical;';
 
 test('Gate 3: Python unittest summaries, green and red', () => {
@@ -331,24 +343,29 @@ test('Gate 3: a bare "node --test N/N" count, green and red', () => {
 
 // ─── REPO & BRANCH EXTRACTION TESTS ─────────────────────────────────────────
 
-test('resolveRepo identifies Beta vs Gamma from card project and text', () => {
-  const repos = mergeRepos({ beta: '/r/beta', gamma: '/r/gamma', camp: '/r/camp' });
-  const proj = (card, text) => resolveRepo(card, text, repos)?.project ?? null;
-  assert.equal(proj({ project: 'Alpha' }, ''), 'BetaGame');
-  assert.equal(proj({ project: 'BetaGame' }, ''), 'BetaGame');
-  assert.equal(proj({ project: 'GammaGame' }, ''), 'GammaGame');
-  assert.equal(proj({ project: 'Gamma' }, ''), 'GammaGame');
-  assert.equal(proj(null, 'Fixed enemy in Beta Alpha Game'), 'BetaGame');
-  assert.equal(proj(null, 'Fixed thrusters on Gamma level'), 'GammaGame');
-  assert.equal(proj({ project: 'Camp' }, ''), 'Camp');
-  assert.equal(proj(null, 'Beta and Gamma both touched'), null);
+test('resolveRepoKind identifies GT vs HoHo from card project and text', () => {
+  assert.equal(resolveRepoKind({ project: 'WWR' }, ''), 'GT');
+  assert.equal(resolveRepoKind({ project: 'GravityTactics' }, ''), 'GT');
+  assert.equal(resolveRepoKind({ project: 'HoverboardHostile' }, ''), 'HoHo');
+  assert.equal(resolveRepoKind({ project: 'HoHo' }, ''), 'HoHo');
+  assert.equal(resolveRepoKind(null, 'Fixed enemy in GT Whenever We Rise'), 'GT');
+  assert.equal(resolveRepoKind(null, 'Fixed thrusters on HoHo level'), 'HoHo');
+  assert.equal(resolveRepoKind({ project: 'PokeCamp' }, ''), 'Camp');
 });
 
-test('extractBranchName extracts branch from card or text patterns', () => {
-  assert.equal(extractBranchName({ branch: 'cedar/alpha-poison-clip' }, ''), 'cedar/alpha-poison-clip');
-  assert.equal(extractBranchName(null, 'Branch `hazel/gamma-thrusters-card-weak`, commit `32f4e36`'), 'hazel/gamma-thrusters-card-weak');
-  assert.equal(extractBranchName(null, 'alpha-enemy-spider done: branch worker/alpha-impact-debris @ cf6b81f9'), 'worker/alpha-impact-debris');
-  assert.equal(extractBranchName(null, 'Rebased cedar/alpha-enemy-spider onto master 399c62ba'), 'cedar/alpha-enemy-spider');
+test('typedMergeBranch takes the card\'s typed branch only and ignores prose', (t) => {
+  const { mainRepo } = makeRepos(t);
+  git('-C', mainRepo, 'branch', 'charmander/wwr-poison-clip');
+  const typed = typedMergeBranch(mainRepo, { id: 'wwr-task-1', branch: 'charmander/wwr-poison-clip', brief: 'Branch worker/feature-1' }, 'w1', undefined);
+  assert.equal(typed, 'charmander/wwr-poison-clip');
+  // A branch named only in prose (brief, notes or a done text) is no merge source.
+  assert.equal(typedMergeBranch(mainRepo, { id: 'wwr-task-1', brief: 'Branch worker/feature-1', notes: 'branch worker/feature-1' }, 'w1', undefined), null);
+  assert.equal(typedMergeBranch(mainRepo, null, 'w1', undefined), null);
+  const done = { to: 'boss', act: 'done', subject: 'wwr-task-1 done', body: 'Branch worker/feature-1\nPassed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31' };
+  const cardNoBranch = { id: 'wwr-task-1', project: 'WWR', assignee: 'w1', status: 'doing', steps: [{ title: 'work', kind: 'code' }] };
+  const out = handleHarnessFfMerge('w1', done, [cardNoBranch], { repos: { GT: mainRepo, HoHo: mainRepo } });
+  assert.equal(out.refused, true, JSON.stringify(out));
+  assert.match(out.reason, /no typed branch/);
 });
 
 // ─── INTEGRATION TESTS VIA HIVEMANAGER: auto-merge vs decline ───────────────
@@ -364,18 +381,22 @@ test('through outbox: successful auto-merge fast-forwards main tree, logs auto-m
   await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
 
+  // Card 3987: a WWR merge waits on Camp's suite; stub it green.
+  hive.gtSuiteRunner = async () => ({ ok: true, line: 'wwr gate green' });
   hive.setFfMergeDeps({
-    repos: mergeRepos({ beta: mainRepo, gamma: mainRepo })
+    repos: { GT: mainRepo, HoHo: mainRepo }
   });
 
   hive.writeTasks([
     {
-      id: 'alpha-task-1',
-      title: 'Fix Alpha spider',
+      id: 'wwr-task-1',
+      title: 'Fix WWR spider',
       assignee: 'w1',
       status: 'doing',
-      project: 'Alpha',
-      brief: 'Alpha spider fixed'
+      project: 'WWR',
+      brief: 'WWR spider fixed',
+      branch: 'worker/feature-1',
+      steps: [{ title: 'work', kind: 'code' }]
     }
   ]);
 
@@ -385,20 +406,21 @@ test('through outbox: successful auto-merge fast-forwards main tree, logs auto-m
     JSON.stringify({
       to: 'boss',
       act: 'done',
-      subject: 'alpha-task-1 done',
+      subject: 'wwr-task-1 done',
       body: 'Branch worker/feature-1 (worktree ' + wt + ')\nSpiderTests verbatim: Passed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31'
     })
   );
 
-  hive.routeOnce();
+  await hive.routeSettled();
+  await hive.campSuiteQueue; await hive.routeSettled(); await hive.flushWrites();
 
   // 1. Repo was fast-forwarded
   const headAfter = git('-C', mainRepo, 'rev-parse', 'HEAD');
   assert.notEqual(headAfter, headBefore);
 
-  // 2. Card stays blocked awaiting boss merge
-  const card = hive.tasks().tasks.find((x) => x.id === 'alpha-task-1');
-  assert.equal(card.status, 'blocked');
+  // 2. Card stays in boss-review awaiting boss merge
+  const card = hive.tasks().tasks.find((x) => x.id === 'wwr-task-1');
+  assert.ok(card.review);
 
   // 3. Log event kind: 'auto-merge' was logged
   const logs = hive.logTail(100);
@@ -407,17 +429,19 @@ test('through outbox: successful auto-merge fast-forwards main tree, logs auto-m
   assert.equal(mergeEvent.ok, true);
   assert.equal(mergeEvent.branch, 'worker/feature-1');
   assert.equal(mergeEvent.head, headAfter);
-  assert.equal(mergeEvent.id, 'alpha-task-1');
+  assert.equal(mergeEvent.id, 'wwr-task-1');
 
-  // 4. No decline mail in worker inbox
-  assert.equal(hive.inbox('w1').length, 0);
+  // 4. No decline mail: the one harness mail is the merge-time paperwork notice, since the fixture card has no coverage or tokens
+  assert.deepEqual(hive.inbox('w1').map((m) => m.subject), ['wwr-task-1 is merged but not closed']);
 });
 
-test('through outbox: decline logs auto-merge-decline, mails worker to rebuild, card stays blocked', async (t) => {
+test('through outbox: decline logs auto-merge-decline and moves the card back to todo with the rebuild note', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-auto-decline-'));
   t.after(() => rmTree(home));
 
   const { mainRepo, wt } = makeRepos(t);
+  // Card 3987: HoHo (target main) keeps the worker-test-line gate; a diverged GT target is rebased by Camp's suite instead.
+  git('-C', mainRepo, 'branch', '-m', 'master', 'main');
   // Cause Gate 1 failure by committing to master (diverged)
   commit(mainRepo, 'diverged.txt', 'diverged');
   const headBefore = git('-C', mainRepo, 'rev-parse', 'HEAD');
@@ -427,17 +451,19 @@ test('through outbox: decline logs auto-merge-decline, mails worker to rebuild, 
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
 
   hive.setFfMergeDeps({
-    repos: mergeRepos({ beta: mainRepo, gamma: mainRepo })
+    repos: { GT: mainRepo, HoHo: mainRepo }
   });
 
   hive.writeTasks([
     {
-      id: 'alpha-task-2',
-      title: 'Fix Alpha combo',
+      id: 'wwr-task-2',
+      title: 'Fix HoHo combo',
       assignee: 'w1',
       status: 'doing',
-      project: 'Alpha',
-      brief: 'Alpha combo work'
+      project: 'HoHo',
+      brief: 'HoHo combo work',
+      branch: 'worker/feature-1',
+      steps: [{ title: 'work', kind: 'code' }]
     }
   ]);
 
@@ -447,19 +473,20 @@ test('through outbox: decline logs auto-merge-decline, mails worker to rebuild, 
     JSON.stringify({
       to: 'boss',
       act: 'done',
-      subject: 'alpha-task-2 done',
+      subject: 'wwr-task-2 done',
       body: 'Branch worker/feature-1 (worktree ' + wt + ')\nSpiderTests verbatim: Passed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31'
     })
   );
 
-  hive.routeOnce();
+  await hive.routeSettled();
 
   // 1. Repo was NOT changed
   assert.equal(git('-C', mainRepo, 'rev-parse', 'HEAD'), headBefore);
 
-  // 2. Card stays blocked awaiting boss merge
-  const card = hive.tasks().tasks.find((x) => x.id === 'alpha-task-2');
-  assert.equal(card.status, 'blocked');
+  // 2. Card 2478: the decline is a card move: back to todo for the worker, out of review
+  const card = hive.tasks().tasks.find((x) => x.id === 'wwr-task-2');
+  assert.equal(card.status, 'todo');
+  assert.equal(card.review, undefined);
 
   // 3. Log event kind: 'auto-merge-decline' was logged
   const logs = hive.logTail(100);
@@ -467,18 +494,14 @@ test('through outbox: decline logs auto-merge-decline, mails worker to rebuild, 
   assert.ok(declineEvent, 'auto-merge-decline event must be in log');
   assert.equal(declineEvent.ok, false);
   assert.equal(declineEvent.branch, 'worker/feature-1');
-  assert.equal(declineEvent.id, 'alpha-task-2');
+  assert.equal(declineEvent.id, 'wwr-task-2');
 
-  // 4. Worker received mail to rebuild on top of master
-  const workerInbox = hive.inbox('w1');
-  assert.equal(workerInbox.length, 1);
-  const mail = workerInbox[0];
-  assert.equal(mail.act, 'request');
-  assert.match(mail.subject, /rebuild on top of master and report again/i);
-  assert.match(mail.body, /could not be fast-forward merged.*rebuild on top of master and report again/i);
+  // 4. The card, not mail, tells the worker to rebuild on top of master
+  assert.equal(hive.inbox('w1').length, 0);
+  assert.match(String(card.notes), /could not be fast-forward merged.*rebuild on top of main and report again/i);
 });
 
-test('non-Beta / non-Gamma tasks are ignored without auto-merge or decline', async (t) => {
+test('non-GT / non-HoHo tasks are ignored without auto-merge or decline', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-auto-ignore-'));
   t.after(() => rmTree(home));
 
@@ -492,8 +515,10 @@ test('non-Beta / non-Gamma tasks are ignored without auto-merge or decline', asy
       title: 'Camp UI polish',
       assignee: 'w1',
       status: 'doing',
-      project: 'Camp',
-      brief: 'Camp UI done'
+      project: 'PokeCamp',
+      brief: 'Camp UI done',
+      steps: [{ title: 'work', kind: 'code' }],
+      tokens: { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'worker', reason: 'no change in wakes' }
     }
   ]);
 
@@ -508,7 +533,7 @@ test('non-Beta / non-Gamma tasks are ignored without auto-merge or decline', asy
     })
   );
 
-  hive.routeOnce();
+  await hive.routeSettled();
 
   // No auto-merge or decline logs
   const logs = hive.logTail(100);
@@ -522,7 +547,7 @@ test('non-Beta / non-Gamma tasks are ignored without auto-merge or decline', asy
 const nunitRun = (result, failed, passed = 8 - failed) =>
   `<test-run id="2" testcasecount="8" result="${result}" total="8" passed="${passed}" failed="${failed}" inconclusive="0" skipped="0" asserts="0" engine-version="3.5.0.0" start-time="2026-11-13 19:03:58Z">`;
 
-test('Gate 3: an NUnit <test-run result="Passed" failed="0"> line passes (Cedar alpha-gear-3c-implement)', () => {
+test('Gate 3: an NUnit <test-run result="Passed" failed="0"> line passes (Charmander wwr-gear-3c-implement)', () => {
   const r = extractVerbatimTestLine(`Unity EditMode run, results.xml:\n${nunitRun('Passed', 0)}`);
   assert.equal(r.ok, true, r.reason);
   assert.match(r.line, /<test-run id="2".*result="Passed"/);

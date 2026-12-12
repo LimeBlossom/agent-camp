@@ -1,6 +1,6 @@
-/** Capabilities a card's work needs (The human, 2026-11-21: the work sets an agent's workspace,
+/** Capabilities a card's work needs (Lime, 2026-11-21: the work sets an agent's workspace,
  *  not a per-agent flag). Any of an agent's cards that is not done grants its needs. */
-export const CARD_NEEDS = ['unity', 'network'] as const;
+export const CARD_NEEDS = ['unity', 'network', 'chrome'] as const;
 export type CardNeed = typeof CARD_NEEDS[number];
 
 export function isCardNeed(v: unknown): v is CardNeed {
@@ -9,6 +9,18 @@ export function isCardNeed(v: unknown): v is CardNeed {
 
 export function isCardNeeds(v: unknown): v is CardNeed[] {
   return Array.isArray(v) && v.every(isCardNeed);
+}
+
+/** A worker's configured needs: the known capabilities, and each entry that is not one (named, so the caller can log it). */
+export function workerNeeds(raw: unknown): { needs: CardNeed[]; bad: string[] } {
+  if (raw === undefined || raw === null) return { needs: [], bad: [] };
+  if (!Array.isArray(raw)) return { needs: [], bad: [String(raw)] };
+  const needs: CardNeed[] = [];
+  const bad: string[] = [];
+  for (const v of raw) {
+    if (isCardNeed(v)) { if (!needs.includes(v)) needs.push(v); } else bad.push(String(v));
+  }
+  return { needs, bad };
 }
 
 export interface CardNeedsOf {
@@ -26,4 +38,10 @@ export function cardNeedsOf(tasks: readonly unknown[], agentId: string): CardNee
     for (const n of c.needs) if (isCardNeed(n) && !cards[n].includes(String(c.id))) cards[n].push(String(c.id));
   }
   return { needs: CARD_NEEDS.filter((n) => cards[n].length > 0), cards };
+}
+
+/** The Claude launch for Chrome: Code Mode off (Claude in Chrome is unavailable inside it) and `--chrome`. The Boss always
+ *  gets it; a worker only while it holds an open card tagged needs:["chrome"]. Others get nothing and keep Code Mode. */
+export function chromeLaunch(isBoss: boolean, cardNeedsChrome: boolean): { flag: boolean; env: Record<string, string> } {
+  return isBoss || cardNeedsChrome ? { flag: true, env: { CLAUDE_CODE_EXPERIMENTAL_CODE_MODE: '0' } } : { flag: false, env: {} };
 }

@@ -1,12 +1,38 @@
+/** The note the harness appends when a worker's done parks its card: merge review runs, then the
+ *  harness merges. Waiting state lives in the card's typed `review` field; this text is for people. */
+export const MERGE_WAIT_NOTE = 'done reported: merge review, then harness merge (auto: done message)';
+
+/** The note prefix when the harness hands a done to the Boss for a hand merge (held, or the merge failed). */
+export const HAND_MERGE_NOTE = 'held for a Boss hand merge';
+
+const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** A waiting line markCardMerged rewrites to "merged <sha> into <target>": the current note, or the
+ *  phrase older cards still carry. Anchored, so 'awaiting review, will merge later' is untouched (card 1847). */
+export const MERGE_WAIT_LINE = new RegExp(`${escapeRe(MERGE_WAIT_NOTE)}|${escapeRe(HAND_MERGE_NOTE)}\\b|\\bawaiting (?:boss )?merge\\b(?:\\s*\\(auto: done message\\))?`, 'i');
+
 export const AWAITING_MERGE = /awaiting\b.*?\bmerge/i;
 const NOT_AWAITING = /\b(?:not|no longer)\s+awaiting\b/i;
 
-/** True when the card's latest note (last array entry, or last non-empty line of a
- *  string) says it waits on the Boss to merge. Earlier notes are superseded. */
+/** Legacy read for the one-time blocked-card migration only: true when the card's latest note
+ *  (last array entry, or last non-empty line of a string) says it waits on a merge. Live state
+ *  reads the typed `review` field instead (card 2397). */
 export function latestNoteAwaitingMerge(notes: unknown): boolean {
   const entries = Array.isArray(notes)
     ? notes.filter((n): n is string => typeof n === 'string')
     : typeof notes === 'string' ? notes.split('\n') : [];
   const last = entries.map((l) => l.trim()).filter(Boolean).pop() ?? '';
   return AWAITING_MERGE.test(last) && !NOT_AWAITING.test(last);
+}
+
+/** True when the card's open review records that the harness already merged its branch (the close is still to come). */
+export function reviewMerged(card: unknown): boolean {
+  const m = inReview(card) ? (card as { review: { merged?: unknown } }).review.merged : undefined;
+  return !!m && typeof m === 'object';
+}
+
+/** True when a card carries a typed merge review (set by the harness on a worker's done). */
+export function inReview(card: unknown): boolean {
+  const r = (card as { review?: unknown } | null)?.review;
+  return !!r && typeof r === 'object' && !Array.isArray(r);
 }

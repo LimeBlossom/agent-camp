@@ -4,8 +4,13 @@
  * read allowlist below is the whole of what this module touches:
  *   X11:    xprop -root _NET_CLIENT_LIST_STACKING, xwininfo -id, xprop -id
  *   /proc:  <pid>/comm and <pid>/cmdline only
- *   logs:   Unity -> ~/.config/unity3d/Editor.log; Camp -> <userData>/renderer.log
+ *   logs:   Unity -> ~/.config/unity3d/Editor.log; Unity player -> the one
+ *           ~/.config/unity3d/<company>/<product>/Player.log whose product
+ *           names the window class or executable; Camp -> <userData>/renderer.log
  *           and <hive>/log.jsonl; anything else -> journalctl --user _PID=<pid>
+ *   level data: every plain file in the CampSnip folder the game publishes:
+ *           editor -> <unityProject>/Temp/CampSnip, player -> the folder
+ *           holding its Player.log (persistentDataPath/CampSnip)
  * Secrets are masked and anything naming a private folder is withheld before
  * the result leaves this module, because it goes onto a card agents read.
  */
@@ -24,10 +29,21 @@ export interface SnipWindow {
 
 export type SnipAppKind = 'unity' | 'camp' | 'other';
 
+export interface SnipLevelFile {
+  name: string;
+  text: string;
+  /** File mtime, ISO. */
+  modifiedAt: string;
+  stale: boolean;
+}
+
+export interface SnipLevelData { dir: string; missing: boolean; files: SnipLevelFile[] }
+
 export interface SnipContext {
   window: SnipWindow;
   kind: SnipAppKind;
   unityProject?: string;
+  levelData?: SnipLevelData;
   logs: Array<{ source: string; text: string }>;
   errors: string[];
 }
@@ -35,15 +51,25 @@ export interface SnipContext {
 export interface SnipContextDeps {
   run: (cmd: string, args: string[]) => Promise<string>;
   readText: (path: string) => string | null | Promise<string | null>;
+  /** Entry names of one directory; empty when it is missing. Used only under ~/.config/unity3d. */
+  listDir: (path: string) => string[] | Promise<string[]>;
   campPid: number;
   home: string;
   userData: string;
   hiveRoot: string | null;
+  /** File mtime in ms, null when the file is gone. Called only for files that exist. */
+  modifiedMs: (path: string) => number | null;
+  now: () => number;
 }
 
 export const SNIP_LOG_MAX_LINES = 200;
 export const SNIP_LOG_MAX_BYTES = 32 * 1024;
 export const SNIP_CMDLINE_MAX = 2000;
+/** Folder a Unity game publishes its open level into; the contract with the game side. */
+export const SNIP_PUBLISH_DIR = 'CampSnip';
+/** A published file not rewritten for this long was probably left by an earlier session. */
+export const SNIP_LEVEL_DATA_STALE_MS = 30 * 60 * 1000;
+export const SNIP_LEVEL_DATA_MAX_BYTES = 1024 * 1024;
 
 /** Folders whose names never reach a card, matched anywhere in a line. */
 export const PRIVATE_PATH_PREFIXES: readonly string[] = [
@@ -105,12 +131,15 @@ export function unityProjectPath(args: readonly string[]): string | null {
   return i >= 0 && i + 1 < args.length ? args[i + 1] : null;
 }
 
-const CAMP_CLASSES = new Set(['munder-difflin', 'camp']);
+/** Unity Hub editors run as `unityhub-unity-editor-<version>`, so their WM_CLASS is never plain `Unity`. */
+const UNITY_HUB_EDITOR_CLASS_PREFIX = 'unityhub-unity-editor';
+
+const CAMP_CLASSES = new Set(['munder-difflin', 'poke-camp', 'poke camp', 'pokecamp']);
 
 export function classifyApp(app: { pid?: number; wmClass?: string[]; processName?: string }, campPid: number): SnipAppKind {
   const classes = (app.wmClass ?? []).map((c) => c.toLowerCase());
   if (app.pid === campPid || classes.some((c) => CAMP_CLASSES.has(c))) return 'camp';
-  if (classes.includes('unity') || app.processName === 'Unity') return 'unity';
+  if (classes.includes('unity') || app.processName === 'Unity' || classes.some((c) => c.startsWith(UNITY_HUB_EDITOR_CLASS_PREFIX))) return 'unity';
   return 'other';
 }
 
@@ -155,9 +184,68 @@ export function tailText(text: string, maxLines: number, maxBytes: number): stri
   return out;
 }
 
+const PLAYER_LOG = 'Player.log';
+const productKey = (name: string): string => name.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+/** Names a window offers for its Unity product: WM_CLASS parts, then the executable's file name. */
+function playerNames(wmClass: readonly string[] | undefined, args: readonly string[]): string[] {
+  const exe = (args[0] ?? '').split('/').pop()?.replace(/\.(x86_64|x86|exe)$/i, '') ?? '';
+  return [...(wmClass ?? []), exe].map(productKey).filter(Boolean);
+}
+
+/** `~/.config/unity3d/<company>/<product>/Player.log` for the product the window names, or null. */
+async function findPlayerLog(deps: SnipContextDeps, names: readonly string[]): Promise<{ path: string; source: string } | null> {
+  if (!names.length) return null;
+  const root = `${deps.home}/.config/unity3d`;
+  for (const company of await deps.listDir(root)) {
+    for (const product of await deps.listDir(`${root}/${company}`)) {
+      if (names.includes(productKey(product))) {
+        const rel = `~/.config/unity3d/${company}/${product}/${PLAYER_LOG}`;
+        return { path: `${root}/${company}/${product}/${PLAYER_LOG}`, source: rel };
+      }
+    }
+  }
+  return null;
+}
+
 const clean = (text: string): string => withholdPrivate(redactSecrets(text));
 const capChars = (text: string, max: number): string => (text.length <= max ? text : `${text.slice(0, max - 3)}...`);
 const errText = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+const isPlainFileName = (name: string): boolean => !!name && name !== '.' && name !== '..' && !/[\\/\0]/.test(name);
+
+/** Every plain file in the game's publish folder, verbatim. Never throws; problems go to `errors`. */
+async function readLevelData(deps: SnipContextDeps, dir: string, errors: string[]): Promise<SnipLevelData> {
+  const data: SnipLevelData = { dir, files: [], missing: true };
+  let names: string[];
+  try {
+    names = await deps.listDir(dir);
+  } catch (e) {
+    errors.push(`${SNIP_PUBLISH_DIR}: ${errText(e)}`);
+    return data;
+  }
+  for (const name of names.filter(isPlainFileName)) {
+    const path = `${dir}/${name}`;
+    try {
+      const text = await deps.readText(path);
+      if (text === null) continue;
+      if (Buffer.byteLength(text, 'utf8') > SNIP_LEVEL_DATA_MAX_BYTES) {
+        errors.push(`${SNIP_PUBLISH_DIR}/${name}: too large to copy (over ${SNIP_LEVEL_DATA_MAX_BYTES} bytes)`);
+        continue;
+      }
+      const mtime = deps.modifiedMs(path);
+      data.files.push({
+        name, text,
+        modifiedAt: new Date(mtime ?? deps.now()).toISOString(),
+        stale: mtime !== null && deps.now() - mtime > SNIP_LEVEL_DATA_STALE_MS
+      });
+    } catch (e) {
+      errors.push(`${SNIP_PUBLISH_DIR}/${name}: ${errText(e)}`);
+    }
+  }
+  data.missing = data.files.length === 0;
+  return data;
+}
 
 /** All managed windows with their geometry, topmost first. Empty when X11 cannot be read. */
 export async function windowStack(deps: Pick<SnipContextDeps, 'run'>): Promise<StackWindow[]> {
@@ -224,13 +312,21 @@ export async function collectSnipContext(stack: readonly StackWindow[], rect: Re
   if (processName) window.processName = processName;
   if (args.length) window.cmdline = capChars(clean(args.join(' ')), SNIP_CMDLINE_MAX);
 
-  const ctx: SnipContext = { window, kind, logs: [], errors };
+  let playerLog: { path: string; source: string } | null = null;
+  if (kind === 'other') {
+    try { playerLog = await findPlayerLog(deps, playerNames(props.wmClass, args)); } catch (e) { errors.push(`unity3d: ${errText(e)}`); }
+  }
+  const ctx: SnipContext = { window, kind: playerLog ? 'unity' : kind, logs: [], errors };
   const add = (log: { source: string; text: string } | null): void => { if (log) ctx.logs.push(log); };
 
   if (kind === 'unity') {
     const project = unityProjectPath(args);
     if (project) ctx.unityProject = project;
     add(await readLog(deps, `${deps.home}/.config/unity3d/Editor.log`, '~/.config/unity3d/Editor.log', errors));
+    if (project) ctx.levelData = await readLevelData(deps, `${project}/Temp/${SNIP_PUBLISH_DIR}`, errors);
+  } else if (playerLog) {
+    add(await readLog(deps, playerLog.path, playerLog.source, errors));
+    ctx.levelData = await readLevelData(deps, `${playerLog.path.slice(0, playerLog.path.lastIndexOf('/'))}/${SNIP_PUBLISH_DIR}`, errors);
   } else if (kind === 'camp') {
     add(await readLog(deps, `${deps.userData}/renderer.log`, `${deps.userData}/renderer.log`, errors));
     if (deps.hiveRoot) add(await readLog(deps, `${deps.hiveRoot}/log.jsonl`, `${deps.hiveRoot}/log.jsonl`, errors));

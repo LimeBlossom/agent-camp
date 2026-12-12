@@ -19,6 +19,10 @@ function factory() {
 const plain = value => JSON.parse(JSON.stringify(value));
 const script = expr => `module.exports = (...args) => (${expr});`;
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+// Test seam (ruleHooks.ts RuleHookRuntime): no vm timeout at all, so a load or run under CPU
+// contention cannot be classified as a rule timeout. Used where the test is about the script.
+const UNTIMED = { runInContext: (script, ctx) => script.runInContext(ctx), isStarved: () => false };
+const STARVED_ATTEMPTS = 3; // matches ruleHooks.ts
 async function eventually(check) {
   const deadline = Date.now() + 15000;
   do {
@@ -40,7 +44,7 @@ async function fixture(t, files = {}, options = {}) {
     policy: (...args) => { calls.push(args); return { ok: true, data: 'builtin' }; },
     other: () => ({ ok: true, data: 'other-default' })
   };
-  const host = await create({ rulesDir, defaults, onError: event => errors.push(event), debounceMs: 10 });
+  const host = await create({ rulesDir, defaults, onError: event => errors.push(event), debounceMs: 10, runtime: options.runtime });
   t.after(() => host.close());
   return { host, root, rulesDir, put, errors, calls };
 }
@@ -53,7 +57,7 @@ function diagnostic(f, hook, phase) {
 }
 
 test('loads a named hook and forwards multiple POJO arguments', async t => {
-  const f = await fixture(t, { 'policy.js': script('({ok: false, reason: args[0].id + ":" + args[1].status})') });
+  const f = await fixture(t, { 'policy.js': script('({ok: false, reason: args[0].id + ":" + args[1].status})') }, { runtime: UNTIMED });
   assert.deepEqual(plain(f.host.run('policy', { id: 'card' }, { status: 'doing' })), { ok: false, reason: 'card:doing' });
   assert.equal(f.calls.length, 0);
   assert.equal(f.errors.length, 0);
@@ -253,34 +257,79 @@ test('watched edit that lands during a long host stall is picked up afterwards',
 });
 
 test('host stalled during a run is not a rule timeout: no builtin fallback', async t => {
-  const f = await fixture(t, { 'policy.js': `module.exports = () => { ${stallUntil(110)} return {ok:true,data:"ran"}; };` });
+  const f = await fixture(t, { 'policy.js': `module.exports = () => { ${stallUntil(110)} return {ok:true,data:"ran"}; };` }, { runtime: UNTIMED });
   assert.equal(f.host.run('policy').data, 'ran');
   assert.equal(f.calls.length, 0);
   assert.deepEqual(f.errors, []);
 });
 
-// Outer process deadline makes a broken timeout assertion fail instead of hanging node --test.
+// A run whose every vm attempt is classified as host starvation: the rule is not blamed.
+const STARVED_RUNTIME = {
+  runInContext(script, ctx, timeoutMs) {
+    if (ctx.__args) {
+      const err = new Error(`Script execution timed out after ${timeoutMs}ms`);
+      err.code = 'ERR_SCRIPT_EXECUTION_TIMEOUT';
+      throw err;
+    }
+    return script.runInContext(ctx, { timeout: timeoutMs });
+  },
+  isStarved: () => true
+};
+
+test('a run starved on every attempt returns builtin with one host-stall event, not a rule-error', async t => {
+  const f = await fixture(t, { 'policy.js': script('({ok:false,reason:"custom"})') }, { runtime: STARVED_RUNTIME });
+  assert.equal(f.host.run('policy').data, 'builtin');
+  const stalls = f.errors.filter(e => e.type === 'rule-host-stalled');
+  assert.equal(stalls.length, 1, JSON.stringify(f.errors));
+  assert.equal(stalls[0].hook, 'policy');
+  assert.equal(stalls[0].phase, 'run');
+  assert.equal(stalls[0].attempts, STARVED_ATTEMPTS);
+  assert.equal(f.errors.filter(e => e.type === 'rule-error').length, 0);
+  assert.equal(f.calls.length, 1);
+});
+
+test('a run that really loops is still a rule-error, never a host stall', async t => {
+  const f = await fixture(t, { 'policy.js': 'module.exports = () => { while(true){} };' }, { runtime: { isStarved: () => false } });
+  assert.equal(f.host.run('policy').data, 'builtin');
+  assert.equal(f.errors.filter(e => e.type === 'rule-host-stalled').length, 0);
+  diagnostic(f, 'policy', 'run');
+});
+
+// The assertions here are on outcomes (builtin fallback, a timeout rule-error, the other hook
+// alive), not on elapsed time. Under heavy CPU contention the child is slow at every step: the
+// TypeScript loader alone took 26s once under 6x-nproc stress, and one run() of a looping rule
+// took 35s. The ceiling bounds the polling loop and the watchdog only catches a child that
+// never exits, so both sit well above that observed starvation.
+const LOOP_CEILING_MS = 180000;
+const LOOP_WATCHDOG_MS = 240000;
 for (const phase of ['load', 'run']) test(`50ms default bounds infinite ${phase} loop and host remains usable`, () => {
   factory();
   const program = `
     const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
     const assert = require('node:assert/strict');
     const create = require(${JSON.stringify(path.join(__dirname, '..', 'test-support', 'load-ts.cjs'))})('src/main/ruleHooks.ts').createRuleHookHost;
+    const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     (async () => {
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-rule-timeout-'));
       let host;
       try {
         fs.writeFileSync(path.join(dir, 'policy.js'), ${JSON.stringify(phase === 'load' ? 'while(true){}' : 'module.exports = () => { while(true){} };')});
         const errors = [], started = performance.now();
-        host = await create({rulesDir:dir, defaults:{policy:()=>({ok:true,data:'builtin'}),other:()=>({ok:true,data:'alive'})},onError:e=>errors.push(e)});
-        assert.equal(host.run('policy').data, 'builtin');
-        assert.ok(performance.now()-started < 1000, '50ms budget exceeded generous 1s ceiling');
+        host = await create({rulesDir:dir, defaults:{policy:()=>({ok:true,data:'builtin'}),other:()=>({ok:true,data:'alive'})}, onError:e=>errors.push(e)});
+        const timedOut = () => errors.some(e=>e.type==='rule-error' && e.phase===${JSON.stringify(phase)} && /timeout|timed out/i.test(e.message));
+        let result;
+        do {
+          result = host.run('policy');
+          if (result.data === 'builtin' && timedOut()) break;
+          await sleep(15);
+        } while (performance.now() - started < ${LOOP_CEILING_MS});
+        assert.equal(result.data, 'builtin');
+        assert.ok(timedOut(), 'timeout rule-error reported within ${LOOP_CEILING_MS}ms');
         assert.equal(host.run('other').data, 'alive');
-        assert.ok(errors.some(e=>e.type==='rule-error' && e.phase===${JSON.stringify(phase)} && /timeout|timed out/i.test(e.message)));
       } finally { if(host) host.close(); fs.rmSync(dir,{recursive:true,force:true}); }
     })().catch(e=>{console.error(e);process.exitCode=1;});
   `;
-  const result = spawnSync(process.execPath, ['-e', program], { encoding: 'utf8', timeout: 4000 });
+  const result = spawnSync(process.execPath, ['-e', program], { encoding: 'utf8', timeout: LOOP_WATCHDOG_MS });
   assert.equal(result.error, undefined, `child watchdog fired: ${result.error}`);
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });

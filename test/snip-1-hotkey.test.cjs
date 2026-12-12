@@ -29,7 +29,7 @@ function fakeShortcuts({ refuse = [], throwOn = {} } = {}) {
   };
 }
 
-test('the default is Shift+F12, which clashes with nothing known in Cinnamon or Unity', () => {
+test('the default is Shift+F12 (Lime 11-21), which clashes with nothing known in Cinnamon or Unity', () => {
   assert.equal(DEFAULT_SNIP_HOTKEY, 'Shift+F12');
   assert.ok(!DEFAULT_SNIP_HOTKEY.includes('Super'), "Cinnamon's menu takes the bare Super key, so no Super combo reaches a global grab");
   assert.equal(shortcutClash(DEFAULT_SNIP_HOTKEY), null);

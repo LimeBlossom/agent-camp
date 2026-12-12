@@ -158,3 +158,17 @@ test('preserves existing config files with unsafe JSON root shapes', () => {
   assert.equal(fs.readFileSync(settingsPath, 'utf8'), 'null\n');
   assert.equal(fs.readFileSync(projectConfigPath, 'utf8'), '["keep"]\n');
 });
+
+test('a cwd reached through a symlink is trusted under the realpath Claude resolves it to', () => {
+  const real = path.join(home, 'mnt', 'real-workspace', 'research', 'folder');
+  fs.mkdirSync(real, { recursive: true });
+  const link = path.join(home, 'link-to-workspace');
+  fs.symlinkSync(path.join(home, 'mnt', 'real-workspace'), link);
+  const viaLink = path.join(link, 'research', 'folder');
+
+  ensureClaudePermissionsAccepted(viaLink);
+
+  const projects = JSON.parse(fs.readFileSync(projectConfigPath, 'utf8')).projects;
+  assert.equal(projects[fs.realpathSync(viaLink)]?.hasTrustDialogAccepted, true);
+  assert.equal(projects[viaLink]?.hasTrustDialogAccepted, true);
+});

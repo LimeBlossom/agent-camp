@@ -10,13 +10,14 @@ const { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, readFileSync,
 const { join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
 
 const { jailPlan, jailArgv, withJail, isJailed, JAIL_BWRAP } = loadTs('src/main/agentJail.ts');
 
-const ID = 'quince-test01';
+const ID = 'quaxly-test01';
 
 function fixture() {
-  const base = realpathSync(mkdtempSync('/var/tmp/agent-jail-test-'));
+  const base = realpathSync(mkdtempSync(join(jailFixtureRoot(), 'agent-jail-test-')));
   const home = join(base, 'home');
   const project = join(base, 'projects', 'Game');
   const hive = join(base, 'hive');
@@ -37,7 +38,7 @@ function fixture() {
 function planFor(f, over = {}) {
   return jailPlan({
     provider: 'antigravity', agentId: ID, home: f.home, agentDir: f.agentDir, hiveRoot: f.hive,
-    scratchRoot: f.scratchRoot, cwd: f.project, extraWritable: [], runtimeDirs: [], ...over
+    scratchRoot: f.scratchRoot, cwd: f.project, extraWritable: [], runtimeDirs: [], mainTrees: [], ...over
   });
 }
 
@@ -68,7 +69,7 @@ test('a cwd inside the agent scratch folder gets its git dirs so it can commit',
     const r = planFor(f, { cwd: join(f.scratchRoot, ID, 'wt2') });
     assert.equal(r.ok, true, r.error);
     assert.ok(r.plan.writable.includes(join(f.project, '.git')), 'common git dir writable');
-    if (existsSync(JAIL_BWRAP)) {
+    if (!liveJailSkip(JAILED, existsSync(JAIL_BWRAP))) {
       const wt = join(f.scratchRoot, ID, 'wt2');
       const res = spawnSync(JAIL_BWRAP, jailArgv(r.plan, ['/bin/sh', '-c',
         `echo y > '${wt}/new.txt' && git -C '${wt}' add new.txt && git -C '${wt}' -c user.name=t -c user.email=t@t commit -q -m jailed`]), { encoding: 'utf8' });
@@ -112,9 +113,9 @@ test('withJail wraps the resolved file in bwrap; no plan leaves it untouched', (
 });
 
 test('config: sandboxedAgents unset jails nobody; it names agents one by one', () => {
-  assert.equal(isJailed({ sandboxedAgents: ['quince-mulcpt5f'] }, 'quince-mulcpt5f'), true);
-  assert.equal(isJailed({ sandboxedAgents: ['quince-mulcpt5f'] }, 'willow-x'), false);
-  assert.equal(isJailed({}, 'quince-mulcpt5f'), false);
+  assert.equal(isJailed({ sandboxedAgents: ['quaxly-mulcpt5f'] }, 'quaxly-mulcpt5f'), true);
+  assert.equal(isJailed({ sandboxedAgents: ['quaxly-mulcpt5f'] }, 'snivy-x'), false);
+  assert.equal(isJailed({}, 'quaxly-mulcpt5f'), false);
 });
 
 const haveBwrap = existsSync(JAIL_BWRAP);
@@ -123,7 +124,7 @@ function runJailed(f, plan, script) {
   return spawnSync(JAIL_BWRAP, jailArgv(plan, ['/bin/sh', '-c', script]).slice(0), { encoding: 'utf8' });
 }
 
-test('live: reads work, scratch and own-folder writes work, hive-root, project and home writes fail, ssh keys hidden', { skip: !haveBwrap && 'no bwrap' }, () => {
+test('live: reads work, scratch and own-folder writes work, hive-root, project and home writes fail, ssh keys hidden', { skip: liveJailSkip(JAILED, haveBwrap) }, () => {
   const f = fixture();
   try {
     const r = planFor(f);
@@ -154,7 +155,7 @@ test('live: reads work, scratch and own-folder writes work, hive-root, project a
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('live: a Unity request written in the jail reaches the broker outside, and results come back in', { skip: !haveBwrap && 'no bwrap' }, () => {
+test('live: a Unity request written in the jail reaches the broker outside, and results come back in', { skip: liveJailSkip(JAILED, haveBwrap) }, () => {
   const f = fixture();
   try {
     const r = planFor(f);

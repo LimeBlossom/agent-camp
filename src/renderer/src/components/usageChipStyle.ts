@@ -1,5 +1,13 @@
 import type { CSSProperties } from 'react';
 
+/** Color a quota window by the percentage that remains, from healthy to urgent. */
+export function usageColorForRemaining(remaining: number): string {
+  if (remaining <= 10) return 'var(--cth-quota-red)';
+  if (remaining <= 25) return 'var(--cth-quota-orange)';
+  if (remaining <= 50) return 'var(--cth-quota-yellow)';
+  return 'var(--cth-quota-green)';
+}
+
 /** Compact reset-credit expiry shared by the Claude and Codex title-bar chips. */
 export function formatResetUseBy(expiresAt: number | undefined): string {
   if (!expiresAt) return '';

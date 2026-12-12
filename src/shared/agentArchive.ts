@@ -23,17 +23,17 @@ export interface ArchiveRoster {
   known(id: string): boolean;
   isGod(id: string): boolean;
   isArchived(id: string): boolean;
-  /** Ids of the agent's todo and doing cards. */
+  /** Ids of the agent's unfinished cards, including blocked work that still needs a handoff. */
   openCards(id: string): string[];
 }
 
 interface CardLike { id?: unknown; assignee?: unknown; status?: unknown }
 
-/** Ids of the todo and doing cards assigned to `agentId`. */
+/** Ids of unfinished cards assigned to `agentId`. */
 export function openCardsFor(agentId: string, tasks: readonly CardLike[] | undefined | null): string[] {
   if (!Array.isArray(tasks)) return [];
   return tasks
-    .filter((t) => t && t.assignee === agentId && (t.status === 'todo' || t.status === 'doing') && typeof t.id === 'string')
+    .filter((t) => t && t.assignee === agentId && (t.status === 'todo' || t.status === 'doing' || t.status === 'blocked') && typeof t.id === 'string')
     .map((t) => t.id as string);
 }
 
@@ -50,4 +50,18 @@ export function validateArchiveRequest(sender: string, body: unknown, roster: Ar
   if (open.length) return { ok: false, error: `${agentId} still has open cards: ${open.join(', ')} (reassign or finish them first)` };
   const reason = typeof b.reason === 'string' ? b.reason.trim() : '';
   return { ok: true, request: { agentId, ...(reason ? { reason } : {}) } };
+}
+
+/** The harness act a queued unarchive carries. */
+export const UNARCHIVE_AGENT_ACT = 'unarchive-agent';
+
+/** Whether `sender` may restore archived `body.agentId`. Pure; same check at the tool and the router. */
+export function validateUnarchiveRequest(sender: string, body: unknown, roster: Pick<ArchiveRoster, 'godId' | 'known' | 'isGod' | 'isArchived'>): ArchiveCheck {
+  if (!sender || (sender !== roster.godId && !roster.isGod(sender))) return { ok: false, error: 'only the Boss may unarchive an agent (forbidden)' };
+  const b = body && typeof body === 'object' ? body as Record<string, unknown> : {};
+  const agentId = typeof b.agentId === 'string' ? b.agentId.trim() : '';
+  if (!AGENT_ID.test(agentId)) return { ok: false, error: `invalid agentId "${String(b.agentId ?? '')}"` };
+  if (!roster.known(agentId)) return { ok: false, error: `unknown agent "${agentId}" (not in the registry)` };
+  if (!roster.isArchived(agentId)) return { ok: false, error: `${agentId} is not archived` };
+  return { ok: true, request: { agentId } };
 }

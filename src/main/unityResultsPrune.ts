@@ -1,6 +1,6 @@
 /**
  * Daily cleanup of Unity broker results: a run folder under any `unity-results` dir whose
- * newest file is older than the cutoff is deleted. Results are kept 7 days.
+ * newest file is older than the cutoff is deleted. Lime 2026-10-14: keep 7 days.
  *
  * Only direct children of a folder literally named `unity-results` are ever removed, and a
  * symlinked child is skipped. Age is the newest mtime anywhere inside the run, so a run an

@@ -77,9 +77,9 @@ function costLedgerLine(agent, session, input, output, cacheRead, cacheCreation,
 
 test('parseCodexRollout extracts session tokens and model from single-turn rollout', () => {
   const text = codexRollout(1, { model: 'gpt-6-luna', sessionId: 'sess-codex-1' });
-  const rec = parseCodexRollout(text, 'birch');
+  const rec = parseCodexRollout(text, 'bulbasaur');
   assert.ok(rec);
-  assert.equal(rec.agentId, 'birch');
+  assert.equal(rec.agentId, 'bulbasaur');
   assert.equal(rec.sessionId, 'sess-codex-1');
   assert.equal(rec.engine, 'codex');
   assert.equal(rec.model, 'gpt-6-luna');
@@ -94,7 +94,7 @@ test('parseCodexRollout extracts session tokens and model from single-turn rollo
 test('parseCodexRollout multi-turn uses the latest cumulative snapshot', () => {
   // 3 turns: turn 1 = 10000 in, turn 2 = 20000 in, turn 3 = 30000 in
   const text = codexRollout(3, { model: 'gpt-6.1-sol', sessionId: 'sess-codex-2' });
-  const rec = parseCodexRollout(text, 'quince');
+  const rec = parseCodexRollout(text, 'quaxly');
   assert.ok(rec);
   assert.equal(rec.input, 30000);
   assert.equal(rec.output, 600);
@@ -129,7 +129,7 @@ test('parseCodexRollout detects model from thread_settings_applied event', () =>
     })
   ].join('\n');
 
-  const rec = parseCodexRollout(text, 'pine');
+  const rec = parseCodexRollout(text, 'piplup');
   assert.ok(rec);
   assert.equal(rec.model, 'gpt-6-astra');
   assert.equal(rec.totalTokens, 5150);
@@ -137,20 +137,20 @@ test('parseCodexRollout detects model from thread_settings_applied event', () =>
 
 test('parseCodexRollout returns null for rollout without token_count', () => {
   const text = JSON.stringify({ type: 'session_meta', payload: { id: 'empty' } });
-  assert.equal(parseCodexRollout(text, 'quince'), null);
+  assert.equal(parseCodexRollout(text, 'quaxly'), null);
 });
 
 test('parseCodexRollout skips malformed JSON lines cleanly', () => {
   const text = 'not json\n{bad\n' + codexRollout(1);
-  const rec = parseCodexRollout(text, 'willow');
+  const rec = parseCodexRollout(text, 'snivy');
   assert.ok(rec);
   assert.equal(rec.input, 10000);
 });
 
 test('ingestAgyUsage maps conversation totals to an agy UsageRecord', () => {
   const totals = { input: 255817, output: 14473, cacheRead: 2092086 };
-  const rec = ingestAgyUsage('hazel', totals, { sessionId: 'agy-conv-1' });
-  assert.equal(rec.agentId, 'hazel');
+  const rec = ingestAgyUsage('grookey', totals, { sessionId: 'agy-conv-1' });
+  assert.equal(rec.agentId, 'grookey');
   assert.equal(rec.sessionId, 'agy-conv-1');
   assert.equal(rec.engine, 'agy');
   assert.equal(rec.input, 255817);
@@ -166,8 +166,8 @@ test('ingestAgyUsage classifies pool-specific engines by model', () => {
   const claudePool = ingestAgyUsage('a1', totals, { model: 'claude-opus-5-5-high' });
   assert.equal(claudePool.engine, 'agy-claude');
 
-  const argonPool = ingestAgyUsage('a2', totals, { model: 'gemini-4-argon-medium' });
-  assert.equal(argonPool.engine, 'agy-argon');
+  const argonModel = ingestAgyUsage('a2', totals, { model: 'gemini-4-argon-medium' });
+  assert.equal(argonModel.engine, 'agy');
 
   const flashDefault = ingestAgyUsage('a3', totals, { model: 'gemini-3.8-flash-high' });
   assert.equal(flashDefault.engine, 'agy');
@@ -204,32 +204,32 @@ test('summarizeUsageLedger aggregates per agent, per engine', () => {
   const codexText1 = codexRollout(1, { model: 'gpt-6-luna', sessionId: 'c-1' }); // in 10000, out 200, cache 5000, total 10200
   const codexText2 = codexRollout(2, { model: 'gpt-6-luna', sessionId: 'c-2' }); // in 20000, out 400, cache 10000, total 20400
   const claudeText = [
-    costLedgerLine('quince', 'cl-1', 5000, 500, 40000, 10000, 0.50),
+    costLedgerLine('quaxly', 'cl-1', 5000, 500, 40000, 10000, 0.50),
     costLedgerLine('god', 'cl-2', 2000, 200, 15000, 3000, 0.20)
   ].join('\n');
 
   const rows = summarizeUsageLedger({
     codexRollouts: [
-      { agentId: 'birch', text: codexText1 },
-      { agentId: 'birch', text: codexText2 }, // 2nd session for birch
-      { agentId: 'quince', text: codexText1 } // quince also ran codex
+      { agentId: 'bulbasaur', text: codexText1 },
+      { agentId: 'bulbasaur', text: codexText2 }, // 2nd session for bulbasaur
+      { agentId: 'quaxly', text: codexText1 } // quaxly also ran codex
     ],
     agyConversations: [
-      { agentId: 'hazel', totals: { input: 50000, output: 2000, cacheRead: 100000 } }
+      { agentId: 'grookey', totals: { input: 50000, output: 2000, cacheRead: 100000 } }
     ],
     costLedgerText: claudeText
   });
 
   // Expected rows:
-  // - birch (codex): in 30000, out 600, cacheRead 15000, cacheCreation 0, total 30600
-  // - quince (codex): in 10000, out 200, cacheRead 5000, cacheCreation 0, total 10200
-  // - quince (claude): in 5000, out 500, cacheRead 40000, cacheCreation 10000, total 55500, usd 0.50
-  // - hazel (agy): in 50000, out 2000, cacheRead 100000, cacheCreation 0, total 152000
+  // - bulbasaur (codex): in 30000, out 600, cacheRead 15000, cacheCreation 0, total 30600
+  // - quaxly (codex): in 10000, out 200, cacheRead 5000, cacheCreation 0, total 10200
+  // - quaxly (claude): in 5000, out 500, cacheRead 40000, cacheCreation 10000, total 55500, usd 0.50
+  // - grookey (agy): in 50000, out 2000, cacheRead 100000, cacheCreation 0, total 152000
   // - god (claude): in 2000, out 200, cacheRead 15000, cacheCreation 3000, total 20200, usd 0.20
 
   assert.equal(rows.length, 5);
 
-  const bulbaCodex = rows.find((r) => r.agentId === 'birch' && r.engine === 'codex');
+  const bulbaCodex = rows.find((r) => r.agentId === 'bulbasaur' && r.engine === 'codex');
   assert.ok(bulbaCodex);
   assert.equal(bulbaCodex.input, 30000);
   assert.equal(bulbaCodex.output, 600);
@@ -238,19 +238,19 @@ test('summarizeUsageLedger aggregates per agent, per engine', () => {
   assert.equal(bulbaCodex.totalTokens, 30600);
   assert.equal(bulbaCodex.usd, null);
 
-  const quinceCodex = rows.find((r) => r.agentId === 'quince' && r.engine === 'codex');
-  assert.ok(quinceCodex);
-  assert.equal(quinceCodex.totalTokens, 10200);
+  const quaxlyCodex = rows.find((r) => r.agentId === 'quaxly' && r.engine === 'codex');
+  assert.ok(quaxlyCodex);
+  assert.equal(quaxlyCodex.totalTokens, 10200);
 
-  const quinceClaude = rows.find((r) => r.agentId === 'quince' && r.engine === 'claude');
-  assert.ok(quinceClaude);
-  assert.equal(quinceClaude.input, 5000);
-  assert.equal(quinceClaude.cacheCreation, 10000);
-  assert.equal(quinceClaude.usd, 0.50);
+  const quaxlyClaude = rows.find((r) => r.agentId === 'quaxly' && r.engine === 'claude');
+  assert.ok(quaxlyClaude);
+  assert.equal(quaxlyClaude.input, 5000);
+  assert.equal(quaxlyClaude.cacheCreation, 10000);
+  assert.equal(quaxlyClaude.usd, 0.50);
 
-  const hazelAgy = rows.find((r) => r.agentId === 'hazel' && r.engine === 'agy');
-  assert.ok(hazelAgy);
-  assert.equal(hazelAgy.totalTokens, 152000);
+  const grookeyAgy = rows.find((r) => r.agentId === 'grookey' && r.engine === 'agy');
+  assert.ok(grookeyAgy);
+  assert.equal(grookeyAgy.totalTokens, 152000);
 
   // Rows sorted by totalTokens descending
   for (let i = 0; i < rows.length - 1; i++) {
@@ -265,7 +265,7 @@ test('usageLedgerTable renders empty case', () => {
 test('usageLedgerTable formats markdown table with columns and formatted numbers', () => {
   const rows = [
     {
-      agentId: 'hazel',
+      agentId: 'grookey',
       engine: 'agy',
       input: 50000,
       output: 2000,
@@ -289,6 +289,6 @@ test('usageLedgerTable formats markdown table with columns and formatted numbers
   const table = usageLedgerTable(rows);
   assert.match(table, /\| Agent \| Engine \| Input \| Output \| Cache Read \| Cache Write \| Total Tokens \| Cost \(USD\) \|/);
   assert.match(table, /\|---\|---\|---\|---\|---\|---\|---\|---\|/);
-  assert.match(table, /\| hazel \| agy \| 50,000 \| 2,000 \| 100,000 \| 0 \| 152,000 \| - \|/);
+  assert.match(table, /\| grookey \| agy \| 50,000 \| 2,000 \| 100,000 \| 0 \| 152,000 \| - \|/);
   assert.match(table, /\| god \| claude \| 1,247 \| 861 \| 111,104 \| 56,760 \| 169,972 \| \$0\.49 \|/);
 });

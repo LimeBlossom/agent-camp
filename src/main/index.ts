@@ -1,4 +1,9 @@
-import { setStallSink } from './stallProbeInstall';
+import { agentStamp } from './agentTime';
+import { setMergeEvalEntry } from './mergeEvalHost';
+import { installProbeQuitKill } from './mcpProbe';
+import { setStallSink, stallProbe } from './stallProbeInstall';
+import { installMainProfiler } from './mainProfiler';
+import { FleetInputs } from './fleetInputs';
 import { app, BrowserWindow, clipboard, dialog, globalShortcut, ipcMain, Menu, nativeImage, powerMonitor, powerSaveBlocker, screen, shell, Notification } from 'electron';
 import { SNIP_DEFAULTS_VERSION, migratedSnipHotkey, snipHotkeyOf } from '../shared/snip';
 import { keepRendererConsoleLine } from '../shared/rendererLog';
@@ -8,92 +13,155 @@ import { createSnipSession, type SnipOutcome } from './snipSession';
 import { createSnipWindows, snipContextDeps, snipSessionDeps } from './snip';
 import { fileSnipCard } from './snipCard';
 import { enqueueToPrimary, isDesktopSender, publishedState, registerDesktopMode } from './desktop';
+import { capturePage } from './pageCapture';
+import { openCaptureWindow } from './pageCaptureWindow';
 import { brandTitle, installedThemePacks, readThemePackAsset, scanThemePacks, setInstalledThemePacks, themePacksDir, type InstalledThemePack } from './themePacks';
 import { loadRendererView } from './campRenderer';
 import { attachRendererRecovery } from './rendererRecovery';
+import { launchAppImageAfterExit } from './campAppImageLaunch';
 import { CampBuildQueue } from './campBuildQueue';
-import { CampRestartController, readCampBuildSha, readCampRestartArgs, recordCampRestartStartup, type PreparedWatchdog, type RestartResult, type WatchdogRequest } from './campRestart';
-import { beginCampActivity, campActivityInProgress, campBuildLocked } from './campActivity';
+import { relaunchCamp } from './campRelaunch';
+import { CampRestartController, campRestartPrecheck, finishCampShutdown, readCampBuildSha, readCampRestartArgs, recordCampRestartStartup, weeklyModelCheckPaths, type CampRestartRequest, type PreparedWatchdog, type RestartResult, type WatchdogRequest } from './campRestart';
+import { spawnedForFromRequest, spawnWorkerId } from '../shared/spawnedWorkers';
+import { admitSpawn, HeldStarts } from './spawnGate';
+import { RestartPending, SpawnTracker, ToolCallTracker, clearRestartPendingAtStart, floorWork, withRunningSdkWakes, maintenanceReasons, holdsDormantWake, restartPendingRefusal, spawnHeldByRestart, type FloorLive, type FloorWork, type RestartPendingKind, type RestartPendingState } from './restartPending';
+import { rosterHasAgent } from './rosterHasAgent';
+import { beginCampActivity, campActivityHolders, campBuildLocked } from './campActivity';
 import { newPhoneToken, startPhoneServer } from './phone';
 import { actionSince } from './agentActionClock';
 import { createFeedbackCardPayload, dismissFeedbackReport, listFeedbackReports, saveFeedbackNote, type FeedbackReport } from '../shared/feedbackBoard';
 import { createPromptSubmitWatch, pressEnterUntilSubmitted, SUBMIT_CONFIRM_MS } from '../shared/promptSubmit';
-import { isEffortLevel, type EffortLevel } from '../shared/effort';
-import { difficultyEffort, ledgerEffort, engineOrderFor, isDifficulty, DIFFICULTIES, type Difficulty } from '../shared/difficulty';
+import { launchEffort, ledgerEffort, type EffortLevel } from '../shared/effort';
+import { queueHoldLogEntry } from '../shared/queueHold';
+import { engineOrderFor, isDifficulty, DIFFICULTIES, type Difficulty } from '../shared/difficulty';
 import { applyCodexNetwork, applyCodexSandbox, codexSandboxLevelFor } from '../shared/codexSandbox';
-import { exportWorkspaceRoot, hiveScratchRoot, strayWatchDirs } from './workspacePaths';
-import { loadMergeRepos } from './hiveProjects';
-import { exportHumanName } from './humanName';
-import { UnityBroker, earlyoomJournalArgs, stopAllUnityDisplays } from './unityBroker';
-import { isJailed, jailAvailable, jailSupports, JAIL_PROVIDERS, jailPlan, installJailNet, jailLoopbackPorts, JAIL_NET_SOCK, JAIL_PROXY_PORT, PROVIDER_NET_HOSTS, reportJailDeny } from './agentJail';
+import { campRepo, exportWorkspaceRoot, hiveScratchRoot, mergeRepos, strayWatchDirs, workerCwdRefusal } from './workspacePaths';
+import { CreditsJobBroker } from './creditsJob';
+import { CreditsLedger, sdkCreditQuotaBlocked, type CreditsLedgerState } from './creditsLedger';
+import { AgentSdkWorkerEngine } from './agentSdkWorker';
+import { sdkWakeRequestFor } from './bossWakeRequest';
+import { agentSdkReceiptStore } from './agentSdkReceiptStore';
+import { AgentSdkScheduler, type BossSdkGate, bossSdkGateOf, bossSpawnHoldFor, fleetActivityFor, routeSdkAgentSpawn, sdkAgentSpawnDeps, SDK_AGENT_MODEL_CHOICE, SDK_AGENT_SPAWN_REFUSAL, sdkWakeActivity, sdkWakeModelFor, SDK_WAKE_STALL_MS } from './agentSdkScheduler';
+import { sdkEnrolledFor, sdkStateSnapshot } from '../shared/sdkAgentView';
+import { SessionCostMeter, creditsSpendFromLog } from './sdkSessionCost';
+import { appendCappedLog } from './paneLog';
+import { CreditsCardRunner, type CreditsCardRecord } from './creditsCardRunner';
+import { projectEntry, projectRepos } from './projects';
+import { readProjectFocus, validateProjectFocus, writeProjectFocus } from './projectFocus';
+import { reviewAuthorOf } from './reviewAuthor';
+import { MergeReviewer, MERGE_REVIEW_CARD, type MergeReviewState, type MergeReviewVerdicts } from './mergeReview';
+import { archiveMergeReviewFiles } from './mergeReviewArchive';
+import { STALE_REVIEW_HOURS, takeNewStaleReviews } from './staleReviewWaits';
+import { UnityBroker, assetsForProject, earlyoomJournalArgs, stopAllUnityDisplays } from './unityBroker';
+import { RestartResumer, type RestartResumeRow, type ResumeLiveAgent } from './restartResume';
+import { BootResume, resultKickoff, transcriptFound as bootTranscriptFound, type LedgerRow } from './bootResume';
+import { createGamingModeMonitor } from './gamingMode';
+import { exploreCard, runHelperCommand } from './cardExploration';
+import { HELPER_READ_GUIDANCE, claudeWorkerHelperPlan, planHelperCandidatesFromWalk, helperRunCapabilityReason, type HelperMode, type HelperPlan } from './claudeHelper';
+import { CODEX_INSPECTION_MODELS, codexInspectionReady } from './codexHelperInspection';
+import { JobRunner } from './jobRunner';
+import { inJobScope, killJobScope } from './agentScope';
+import { isJailed, jailArgv, jailAllowsWorktreeGit, jailAvailable, jailSupports, JAIL_PROVIDERS, jailPlan, installJailNet, jailLoopbackPorts, JAIL_NET_SOCK, JAIL_PROXY_PORT, PROVIDER_NET_HOSTS, reportJailDeny, type JailPlan, type JailProfile } from './agentJail';
+import { bossJailOn, bossJailRefusal, bossLoopbackPorts, bossNetHosts, bossProxyHooks, gitRemoteUrls } from './bossJail';
+import { runBossPush } from './bossPush';
 import { JailRefusals, jailRefusalNotice } from './jailRefusals';
-import { startJailProxy } from './jailProxy';
+import { JailProxyRegistry, probeJailProxy, type JailProxyConfig, type JailProxyConnectFailInfo, type JailProxyHandle, type JailProxyOptions } from './jailProxy';
+import { JailProxyHost } from './jailProxyHost';
 import { DropFolderWatcher, getDropFolders } from './dropFolders';
-import { applyAskAnswers } from './askRelay';
+import { applyAskAnswers, rejectionMail } from './askRelay';
 import { UNITY_RESULTS_PRUNE_EVERY_MS, pruneUnityResults, unityResultsDirs } from './unityResultsPrune';
 import { CrashTracker, crashNotice } from './crashRevive';
-import { execFile, spawn } from 'node:child_process';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { runPublicSync, createPublicSyncDeps } from './publicSync';
 import {
-  rmSync, existsSync, readFileSync, readdirSync, statSync, cpSync, writeFileSync, appendFileSync,
-  unlinkSync, mkdirSync, renameSync, createWriteStream, copyFileSync, openSync, readSync, closeSync, realpathSync
+  mkdtempSync, rmSync, existsSync, readFileSync, readdirSync, statSync, cpSync, writeFileSync, appendFileSync,
+  unlinkSync, mkdirSync, renameSync, createWriteStream, copyFileSync, openSync, readSync, closeSync
 } from 'node:fs';
 import { open as openAsync, realpath, stat as statAsync } from 'node:fs/promises';
 import { fileOpenRoute } from '../shared/fileOpenRoute';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { join, resolve, sep, basename, dirname, isAbsolute } from 'node:path';
 import { homedir } from 'node:os';
+import { Session as InspectorSession } from 'node:inspector';
 import { request as httpsRequest } from 'node:https';
 import { PtyManager, type SpawnOptions } from './pty';
+import { SpawnStallWatch } from './spawnStall';
+import { POOL_LAUNCH_ENV, PoolStartupLifecycle, type PoolSpawnRecord, type PoolStartupRecord } from './poolStartupLifecycle';
 import { resolveCommand as resolveCliCommand, isSafeCommandName, userShellPath } from './shellEnv';
 import { initAutoUpdater, abortPendingRestart } from './updater';
 import { initClaudeLimits, readClaudeLimits, readClaudeResetGrants, ClaudeResetGrantNotices } from './claudeLimits';
-import { initCodexLimits, recentDateDirs, CodexResetCreditNotices, type CodexLimits } from './codexLimits';
+import { initCodexLimits, recentDateDirs, sessionRoots, CodexResetCreditNotices, type CodexLimits } from './codexLimits';
 import { initAgyQuota, readLastAgyQuota } from './agyQuota';
 import { formatAllLimits } from '../shared/engineLimits';
 import { AgyRefusalStore, noticeKey } from './agyRefusals';
 import { readAgyRefusals } from './agyRefusalDb';
-import { NoProgressWatch, noProgressReason } from './quotaWatch';
+import { AgyTrustWatch, agyTrustStartup, startupHasUsage, CODEX_TRUST_STALL_REASON, NoProgressWatch, NO_PROGRESS_MS, IDLE_NO_PROGRESS_MS, noProgressMail, BossStallGate, noProgressReason, noProgressReasonFor, noProgressPendingWork, noProgressQuotaBlocked, HOLD_LABELS, SwitchHoldClock, isQuotaHold, type HoldReason } from './quotaWatch';
+import { drainCampFailures } from './campFailureDrop';
+import { StallLadder, appendCardNote, releaseNote, answeredWithoutWork, stallGate, type LadderNudge, createCampFailureFiler, createStallNudgeHandler, createStallActs, deliverStallNudge, releaseStalledCards, restartStalledAgent, runStallLadderBeat, unstartedTodoCardIds, type StallRow } from './stallLadder';
+import { fleetEngineFields, fleetLiveEntry, fleetHoldReason, fleetSessionEntry, sdkWakeEntry, type SdkWakeRecord } from './fleetEngine';
 import { AgyRefusalTerminal } from './agyRefusalTerminal';
 import { agyPoolWindows, bindingRemaining, type AgyQuota } from './agyQuotaParse';
-import { escalationLedger, pickAgentEntry, pickByTier } from './tierPick';
-import { TIERS, TIER_LABEL, agentTierOf, cardEscalation, isTier, needsTierMigration, parseModelTiers, planTierMigration, resolveAgentWalk, validateModelTiers, withTopTier, type AgentWalk, type Escalation, type Tier } from '../shared/modelTiers';
+import { hardStepEntry, hardStepEntryHasRoom, pickAgentEntry, pickByTier, walkGroupOf } from './tierPick';
+import { HARD_MODEL_WAIT, TIERS, TIER_LABEL, agentTierOf, cardWalkFields, isTier, needsTierMigration, parseModelTiers, planTierMigration, resolveAgentWalk, validateModelTiers, withTopTier, type AgentWalk, type Escalation, type Tier } from '../shared/modelTiers';
 import { isWorkKind, workKindError, type WorkKind } from '../shared/workKind';
 import { applyReservations, parseReservations } from '../shared/reservations';
 import { ReservationExpiryNotices } from './reservationExpiry';
 import { isWeakModel } from '../shared/modelStrength';
 import { modelCatalogWarnings, resolveNamedModel } from '../shared/modelCatalogCheck';
-import { chooseEngine, getEngines, getEngineThresholds, engineFor, FIVE_HOURS_MS, limitSwitchPick, lockoutText, engineRefId, parseEngineList, readEngine, SEVEN_DAYS_MS, type EngineId, type EngineReadings, type EngineUsage, type UsageWindow } from './engineChoice';
+import { LOCAL_ENTRY, LOCAL_MODEL, localMcpConfig, checkLocalEngine, createLocalHealth, isLocalModel, isLocalModelFailure, isLocalOnlyAgent, isResidentAgent, localOnlyLaunchDecision, localOnlyRecipe, localProfileForAgent, localSpawnArgs, localSpawnEnv, residentCompactionDecision, retiredLocalWorkerRefusal, shouldTriggerResidentCompaction } from './localEngine';
+import { buildSwitchChoices } from './switchChoices';
+import { LOCAL_MODEL_LABEL } from '../shared/localModel';
+import { SpawnParking } from './spawnParking';
+import { EngineOutages, FirstTurnWatch, FIRST_TURN_MS } from './engineOutage';
+import { chooseSpawnEngine, defaultEnginesForKind, KIND_ENGINES, imageMakingSpawnError, getEngines, getEngineThresholds, engineFor, FIVE_HOURS_MS, limitSwitchPick, lockoutText, engineRefId, parseEngineList, readEngine, SEVEN_DAYS_MS, type EngineId, type EngineReadings, type EngineUsage, type UsageWindow } from './engineChoice';
 import { cleanModelList, entryExclusion, entryLabel, sameEntry, type AgentBalancerPatch, type AgentBalancerState, type AgentModelEntry, type AgentPlacement } from '../shared/modelBalance';
+import { parseModelEntry } from '../shared/modelEntry';
 import { gatherUsageLedger, userUsageHomes } from './usageLedger';
 import { createModelSwitcher } from './modelSwitch';
-import { createTestsCheckpoint } from './testsCheckpoint';
+import { createTestsCheckpoint, onlyTestFiles } from './testsCheckpoint';
+import { branchChangedFiles } from './approvedMerge';
+import { createCheckpointMail, restartVerdict } from './restartGuard';
+import { claudeFallback, createAgentPicker } from './agentPick';
+import { switchLogRow } from './modelPick';
+import { wakeModeBatch } from './wakeModeBatch';
+import { createStepBoundary } from './stepBoundary';
+import { createDesignReview } from './designReview';
+import { currentStep, reservedPinError, type CurrentStep } from '../shared/cardSteps';
 import modelCatalogData from '../shared/modelCatalog.json';
 import { formatAgentUsage7d } from '../shared/usageFormat';
 import { liveModelAllowed, liveModelFromLog, sessionModel } from '../shared/liveModel';
 import { applyExhaustion, claudeLimitHit, clearExhaustion, codexLimitHit, createCapacityRestoredEvent, hitUntil, isCapacityRestored, isExhausted, limitDecision, LimitLockNotices, noteExhaustion, spentUntil, RESUME_GRACE_MS, type Exhaustion, type ExhaustionMap, type LimitHit } from './providerLimits';
 import { buildHandoff, claudeDigest, codexDigest, repoHints, type BoardCard } from './handoff';
 import { gatherHandoff, logGapReason } from './handoffGather';
-import { advanceHoldClock, canResumeLimitWait, idleOutsideHold, limitResumeText, type HoldClock, type LimitWait, type LimitWaits } from '../shared/limitHold';
+import { LimitWaitTable, resolveLiveLimitStep } from './limitWaitTable';
+import { advanceHoldClock, canResumeLimitWait, idleOutsideHold, limitResumeText, restoredNoticeDue, type HoldClock, type LimitWait, type LimitWaits } from '../shared/limitHold';
 import { ledgerSummaryMarkdown, summarizeLedger } from './engineLedger';
-import { RealtimeFloorWatcher } from './realtimeFloorWatcher';
 import {
-  configPath, readConfig, writeConfig, setAgentTokenCap, resetConfig, onConfigWritten, startConfigWatcher, ensureHarnessHome, ensureClaudePermissionsAccepted,
+  configPath, readConfig, readConfigField, writeConfig, stampMissionFired, setAgentTokenCap, resetConfig, onConfigWritten, startConfigWatcher, ensureHarnessHome, ensureClaudePermissionsAccepted, ensureAgyWorkspaceTrust,
   modelForRole, OPS_STANDUP_MISSION, HEARTBEAT_MISSION, ENGINE_LEDGER_REVIEW_MISSION, COMPACT_MAINTENANCE_MISSION, type HarnessConfig, type ScheduledMission
 } from './config';
 import { listDir, readFileText, readFileBinary, writeFileText, statAbs, expandTilde } from './fs';
 import { normalizeWeekly, weeklyDelayMs } from '../shared/weeklySchedule';
 import {
   getBranch, getStatus, getLog, getBranches, getAheadBehind, isRepo, getDiff, mainRepoRoot,
-  addWorktree, removeWorktree, worktreeHasUnintegratedWork, worktreeIsGcSafe,
+  addWorktree, removeWorktree, removeWorktreeUnlessDirty, worktreeHasUnintegratedWork, worktreeIsGcSafe,
   getLogGraph, getCommitFiles, getFileAtRev, compareRefs, listWorktrees, checkoutRef
 } from './git';
 import { linkWorktreeDeps, unlinkWorktreeDeps } from './worktreeDeps';
 import { worktreeRoot } from './worktreeRoot';
 import { createAgentRestarter } from './agentRestart';
+import { createAgentInterrupter, parseProcStat, FREEZE_ACTOR, type ProcRow } from './agentInterrupt';
+import { createAgentJobManager } from './agentJobs';
+import type { AgentJob, AgentJobClearResult, AgentJobKillNotice } from '../shared/agentJobsView';
 import { isAlive, hardKillTree, KILL_GRACE_MS } from './procKill';
-import { HiveManager, redactSecrets, type AgentMeta, type HiveMessage, type HiveTask } from './hive';
-import { HookServer } from './hooks';
-import { CircuitBreaker, type BreakerInput } from './breaker';
+import { makePoolOwnerFence } from './poolOwnerFence';
+import { FOCUS_BACKFILL_DELAY_MS, HiveManager, redactSecrets, type AgentMeta, type HiveMessage, type HiveTask } from './hive';
+import { CardContextError } from './cardClone';
+import { BACKEND_KEY_ENV, backendKeyEnvFor, providerKeyRef, setBackendKey } from './backendKeys';
+import { CreditsOnlyNotices, CreditsOnlyRouteError, creditsOnlyClaudeEnv, creditsOnlySpawnCheck, isCreditsOnly, sameEngine, type EngineEntry } from './creditsOnly';
+import { HookServer, bossPushScope } from './hooks';
+import { nativeImageResizer } from './contextSavers';
+import { CircuitBreaker, breakerMail, type BreakerInput } from './breaker';
 import { armLive, liveTimings, stopLive, syncTimers, type ActiveTimers } from './timings';
 import type { UsageProvider } from './usage';
 import { MemoryManager } from './memory';
@@ -108,7 +176,7 @@ import {
   type WebhookDispatch, type WebhookEndpointRef, type WebhookInbound, type WebhookTaskStatus
 } from './webhook';
 import {
-  classifyInboundKind, isAutoAllowed,
+  classifyInboundKind, contextRuleOf, isAutoAllowed,
   DEFAULT_CONTEXT_TRIGGER, DEFAULT_ORG_TRIGGER, DEFAULT_TRIGGER_MODE, DEFAULT_WEBHOOK_SCHEMA,
   type ContextRule, type ContextTriggerConfig, type InboundKind, type OrgTriggerConfig,
   type TriggerHistoryEntry, type TriggerMode, type WebhookTrigger
@@ -117,32 +185,38 @@ import {
   appendTriggerHistory, clearTriggerHistory, listTriggerHistory, updateTriggerHistory
 } from './triggerHistory';
 import { transcribeWithGroq, DEFAULT_GROQ_MODEL } from './freeflow';
-import { registerRealtimeIpc } from './realtime';
-import { registerRealtimeActionIpc } from './realtimeActions';
-import { initCompletionWatcher } from './realtimeCompletionWatcher';
-import type { TaskCard, InboxMessage } from './realtimeCompletionWatcher';
 import { TelemetryCollector } from './telemetry';
 import { CostLedgerTotals } from './costLifetime';
+import { SdkCostTotals } from './sdkCostTotals';
+import { confirmedClaudeInference } from './claudeInferenceEvidence';
 import { analytics, isRendererMessageSurface } from './analytics';
 import type { SpawnFailReason } from './analytics';
 import { IntegrationBroker } from './integrationBroker';
 import * as integrations from './integrations';
 import { validateBaseUrl, buildAuthHeaders, resolveUpstreamUrl, secretRefFor, INTEGRATION_TEMPLATES } from '../shared/integrations';
 import { RosterStore, rosterBackupDir, startRosterWatcher } from './roster';
-import { buildWorkerLaunch, workerContextEnv } from './workerLaunch';
-import { ControlRegistry } from './control';
+import { buildWorkerLaunch, contextLaunch } from './workerLaunch';
+import { ControlRegistry, type ControlWork } from './control';
+import { sessionWorkOf } from '../shared/openCards';
 import { WorkerWakeWatchdog, WORKER_WAKE_IDLE_MS, type WorkerWakeFacts } from './workerWake';
-import { TodoNudger, closingTimeParkable, openCards, todoNudgeEligible, todoNudgeText, ignoredTodoNudgeBody, type NudgeCard, type TodoNudgeFacts } from './todoNudge';
-import { bossCompactResumeText, inboxNudgeText } from '../shared/hiveNudge';
+import { StuckEscalator, ladderPendingAfterHold } from './stuckEscalation';
+import { TodoNudger, deliverResidentTodoNudge, openCards, cardSetKey, cardStartRefusal, todoNudgeEligible, todoNudgeText, ignoredTodoNudgeBody, isTerminalUserInput, type NudgeCard, type TodoNudgeFacts } from './todoNudge';
+import { bossCompactResumeText, inboxNudgeText, liveWakeIds } from '../shared/hiveNudge';
 import { getMessageRoute } from './messageRoutes';
 import { BUNDLED_MESSAGE_TEMPLATES, renderMessageTemplate } from './messageTemplates';
-import { dormantWakeReason, planDormancy, rosterIdsOf, tasksOf } from '../shared/dormantWake';
+import { type WakeTask, dormantWakeReason, putPickedFirst, sessionCards, mailWakesAgent, ownedStartCards, planDormancy, rosterIdsOf, startPromptText, startTaskOf, tasksOf } from '../shared/dormantWake';
+import { reportSpawnOutcome, restoreDormancyAfterRefusedSpawn } from './spawnWiring';
+import { unityBrokerConfigDeps } from './unityBrokerConfig';
+import { brokerEditModeRunner, setGtEditModeRunner } from './gtMergeSuite';
 import { resolveGodName } from '../shared/godIdentity';
 import { fetchHireManifest, readHireManifestFiles } from './hire';
 import { parseHireDeepLink, type HireManifest } from '../shared/hire';
-import { ClosingTimeController, type WorkerStatus } from './closingTime';
-import { agyUsageSample } from './agyUsage';
-import { codexUsageSample } from './codexUsage';
+import { ClosingTimeController, nothingToSave, type WorkerStatus } from './closingTime';
+import { agyConversationDb, agyUsageSample } from './agyUsage';
+import { AgyContextDedupe } from './agyContextDedupe';
+import { codexContextState, codexRolloutTail, codexUsageSample, type CodexContextReading } from './codexUsage';
+import { hasExactBossBudget, passesContextPressure, type BossCodexCompactDue } from '../shared/contextPressure';
+import { CodexPollGuard } from './codexPollGuard';
 import {
   argsWithAutoModeFlag,
   buildSpawnCommand,
@@ -159,11 +233,23 @@ import { toolCatalog, type ToolStatus } from '../shared/toolCatalog';
 import { listLocalSkills, loadCatalog, installSkill, uninstallSkill, type LocalSkill } from './skills';
 import { loadHero } from './hero';
 import { loadRuntimeModelCatalog, loadRuntimeModelCatalogWithAgy } from './runtimeModelCatalog';
-import { runOpsStandup, stalledAgents, standupProblems, type StandupMark } from './standupGate';
-import { scanLeftovers, formatLeftovers, triageLeftovers } from './leftovers';
-import { scanStrayFiles, formatStrayFiles } from './strayFiles';
+import { runOpsStandup, stalledAgents, standupProblems, standupSweepDeps, type StandupMark } from './standupGate';
+import { diagnosePoolNoProposal, planPoolClaim, PoolStallWatch, settlePoolPass, StartInFlightWatch, workerOnlyWaitsOnLime, type PoolState } from './poolAssignment';
+import { workerNeeds } from '../shared/cardNeeds';
+/** `worker:need` pairs already logged as unknown, so each pool pass logs a bad worker config once. */
+const warnedBadWorkerNeeds = new Set<string>();
+import { poolOwnerBlocker } from '../shared/poolOwnerSettled';
+import { agentSwitchedOff } from '../shared/agentOff';
+import { refusedGateResult, spawnRefusalReason } from './spawnGateResult';
+import { liveSessionOwners, otherLiveSession, poolClaimReleasePatch, poolWakeRefusal, PoolWakeRetry, poolWorkerOnHold, releasableClaimCards, settlePooledSpawn } from './poolWakeRetry';
+import { queuedPoolCard } from '../shared/poolCard';
+import { isOpenAsk } from '../shared/taskLedger';
+import { runStandupScanOffMain } from './standupScan';
 import { DEFAULT_PRIORITY } from '../shared/taskPriority';
+import { buildBacklogCard, isBacklogged, type BacklogAddResult } from '../shared/backlog';
+import { getValidProjects } from './campTools';
 
+const LAUNCH_WORKSPACE_ROOT = process.env.MD_WORKSPACE_ROOT;
 const isDev = !!process.env.ELECTRON_RENDERER_URL;
 
 registerDesktopMode({ rendererUrl: isDev ? process.env.ELECTRON_RENDERER_URL : undefined });
@@ -187,6 +273,63 @@ for (const stream of [process.stdout, process.stderr]) {
 }
 
 const ptyManager = new PtyManager();
+const POOL_STARTUP_OBSERVATION_MS = 60_000;
+const poolStartupLifecycle = new PoolStartupLifecycle({ observationMs: POOL_STARTUP_OBSERVATION_MS });
+const poolStartupTimers = new Map<string, ReturnType<typeof setTimeout>>();
+/** Engines that did not answer (card 2410): held per worker after a failed session, for all while agy's probe says it is down. */
+const engineOutages = new EngineOutages({ log: (row) => { try { hive.appendLog(row as never); } catch { /* best-effort */ } } });
+const firstTurnWatch = new FirstTurnWatch();
+/** A spawned agent that never fires SessionStart: evidence, one restart, then a Boss mail (main/spawnStall.ts). */
+const spawnStallWatch = new SpawnStallWatch({
+  now: () => Date.now(),
+  schedule: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return () => clearTimeout(t); },
+  isLive: (agentId, ptyId) => ptyForAgent(agentId) === ptyId,
+  saveEvidence: (e) => {
+    const root = hive.root();
+    if (!root) throw new Error('no hive root');
+    const proc = ptyManager.list().find((p) => p.id === e.ptyId);
+    const lines = [
+      `agent ${e.agentId} pty ${e.ptyId} card ${e.card || 'none'} stall #${e.attempt}`,
+      `spawned ${agentStamp(e.spawnedAt)} stalled ${agentStamp(e.stalledAt)}`,
+      proc ? `process: pid ${proc.pid} alive=${isAlive(proc.pid)} lastOutputAt ${proc.lastOutputAt ? agentStamp(proc.lastOutputAt) : 'never'} hasOutput=${proc.hasOutput}` : 'process: no PTY session (already exited)',
+      '', '--- scrollback (raw, last bytes) ---', ptyManager.scrollback(e.ptyId) ?? '(none)'
+    ];
+    const file = join(root, 'agents', e.agentId, `spawn-stall-${e.stalledAt}.txt`);
+    writeFileSync(file, lines.join('\n'), 'utf8');
+    return file;
+  },
+  log: (row) => hive.appendLog(row as never),
+  // A CLI that never reached SessionStart is an engine failure: the restart lands on another engine (card 2410).
+  restart: (agentId, reason) => engineFailed(agentId, currentEngineOf(agentId), reason),
+  mailBoss: (agentId, subject, body) => hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false }, 'harness')
+});
+function logPoolStartup(record: PoolStartupRecord): void {
+  try { hive.appendLog({ ...record, kind: `pool-startup-${record.kind}` }); }
+  catch { console.warn('[pool-startup] diagnostic log append failed'); }
+}
+function clearPoolStartupTimer(ptyId: string): void {
+  const timer = poolStartupTimers.get(ptyId);
+  if (timer) clearTimeout(timer);
+  poolStartupTimers.delete(ptyId);
+}
+function armPoolStartupTimer(launch: PoolSpawnRecord, delayMs: number): void {
+  const timer = setTimeout(() => {
+    if (poolStartupTimers.get(launch.ptyId) !== timer) return;
+    const record = poolStartupLifecycle.expire({
+      agentId: launch.agentId, claimId: launch.claimId, ptyId: launch.ptyId, launchId: launch.launchId, at: Date.now()
+    });
+    if (record) {
+      poolStartupTimers.delete(launch.ptyId);
+      logPoolStartup(record);
+    } else if (poolStartupLifecycle.hasPending(launch)) {
+      armPoolStartupTimer(launch, Math.max(1, launch.at + POOL_STARTUP_OBSERVATION_MS - Date.now()));
+    } else {
+      poolStartupTimers.delete(launch.ptyId);
+    }
+  }, delayMs);
+  timer.unref?.();
+  poolStartupTimers.set(launch.ptyId, timer);
+}
 
 /** Live PTY id → its hive agent id, recorded at spawn. The pty:kill handler only
  *  gets the PTY id, so this lets a closed tab archive the right registry agent. */
@@ -198,21 +341,28 @@ const ptyToAgent = new Map<string, string>();
  *  no user click. Cleared the moment it's consumed, so it can never loop installs. */
 const pendingInstallRelaunch = new Map<string, { opts: AgentSpawnOptions; owner: Electron.WebContents | null; bin: string; rung: string }>();
 const hive = new HiveManager(
-  () => readConfig().harnessHome,
+  () => readConfigField('harnessHome'),
   (channel, payload) => {
     const wc = liveWebContents();
     if (!wc) return false;
     try { wc.send(channel, payload); return true; } catch { return false; }
   }
 );
+hive.freezeCachedReads = !app.isPackaged;
+// No repo map here: this runs before the workspace root is known, and the hive reads each merge repo from projects.json.
+hive.setFfMergeDeps({ localOnlyAgents: () => readConfig().localOnlyAgents ?? [] });
+// Card 3045: the router's merge evaluation and merge preflights run in this child entry, built beside index.js.
+setMergeEvalEntry(join(__dirname, 'mergeEvalChild.js'));
 hive.setUserConfigHome(homedir());
-hive.setEngines(() => readConfig().engines);
 // #7C — operator control state (pause/gate/steer/halt), read by the HookServer
 // when deciding hook returns.
-const control = new ControlRegistry();
+const control = new ControlRegistry(ev => hive.appendLog(ev));
 control.onChange((agentId, s) => {
-  try { mainWindow?.webContents.send('control:changed', { agentId, paused: s.paused, halted: s.halted }); } catch { /* window tore down */ }
+  try { liveWebContents()?.send('control:changed', { agentId, paused: s.paused, halted: s.halted, version: s.version }); } catch { /* window tore down */ }
 });
+/** The card (and pool claim) an agent's session runs now: a halt remembers it, a session start compares against it. */
+const sessionWork = (agentId: string, cardId?: string): ControlWork =>
+  sessionWorkOf(agentId, tasksOf(hive.tasks()) as Array<NudgeCard & { claimId?: string }>, cardId);
 // Stage 7A — the live observability tap. Receives Claude Code's first-party OTel
 // over loopback OTLP/JSON and exposes the locked usage-provider seam. resolveCwd
 // lets the transcript fallback find an agent's cwd from the hive registry.
@@ -244,9 +394,10 @@ const liveTimers: ActiveTimers = {};
 // Feed the breaker's api_error-storm trip from Oscar's OTel api_error spans —
 // Jim's one breaker input with no on-branch source (telemetry.onApiError seam).
 telemetry.onApiError((agentId) => breaker.recordError(agentId));
-// Shared roster on disk — created early so HookServer can re-read standing goals
-// on every UserPromptSubmit (Edit Agent saves land here via persistAgents).
-const roster = new RosterStore(() => readConfig().harnessHome);
+// Shared roster on disk (Edit Agent saves land here via persistAgents).
+const roster = new RosterStore(() => readConfig().harnessHome, () => ({
+  repos: Object.values(mergeRepos(hive.root())), scratchRoot: hiveScratchRoot(), bossId: hive.registry().godId
+}));
 let configWatcher: { close: () => void } | null = null;
 let rosterWatcher: { close: () => void } | null = null;
 let watchedRosterHome: string | null = null;
@@ -261,22 +412,27 @@ function watchRosterHome(): void {
     }
   }) : null;
 }
-function standingGoalFromRoster(agentId: string): string | null {
-  const snap = roster.read();
-  if (!snap || !Array.isArray(snap.agents)) return null;
-  for (const entry of snap.agents) {
-    if (!entry || typeof entry !== 'object') continue;
-    const a = entry as { id?: unknown; goal?: unknown };
-    if (a.id !== agentId) continue;
-    return typeof a.goal === 'string' && a.goal.trim() ? a.goal.trim() : null;
-  }
-  return null;
-}
 // Worker inbox-wake watchdog (#151): finds idle workers with undrained inbox mail
 // and types the same guarded nudge the renderer would have (so a throttled
 // background window can't leave a worker parked on an unread inbox forever).
 // HookServer feeds it the hook stream so a permission/HITL prompt blocks nudges.
 const workerWake = new WorkerWakeWatchdog();
+/** Open tool calls per agent, from the hook stream: a restart never lands mid-call. */
+const toolCalls = new ToolCallTracker();
+/** Spawns in flight (fetch, worktree add): no restart lands mid-checkout. */
+const spawns = new SpawnTracker();
+/** Starts the restart hold refused; replayed once the hold lifts without a restart. */
+const heldStarts = new HeldStarts<AgentSpawnOptions, Electron.WebContents>();
+/** The restart-pending switch: new work waits, then Camp restarts once the floor is idle. */
+const restartPending = new RestartPending({
+  root: () => hive.root(),
+  fire: (by, kind) => kind === 'shutdown' ? shutdownCampNow(by, {}, true) : restartCampNow(hive.registry().godId ?? 'harness', {}, true),
+  released: () => { replayHeldStarts(); todoNudger.cardsChanged(); },
+  mailBoss: (subject, body) => mailCampBoss(subject, body),
+  fileFailure: fileCampFailureCard,
+  log: (event) => hive.appendLog(event),
+  changed: (state) => sendRestartPending(state)
+});
 const todoNudger = new TodoNudger({
   facts: (agentId) => {
     try { return todoNudgeFacts(agentId); } catch (e) { console.error('[todo-nudge] facts failed:', e); return { eligible: false, hasMail: false, cards: [] }; }
@@ -284,7 +440,31 @@ const todoNudger = new TodoNudger({
   nudge: (agentId, cards) => sendTodoNudge(agentId, cards),
   ignored: (agentId, cards) => reportIgnoredTodoNudge(agentId, cards),
   close: (agentId, cards) => proposeCardClose(agentId, cards),
-  refused: (agentId, reason) => recordCardCloseRefusal(agentId, reason)
+  refused: (agentId, reason) => recordCardCloseRefusal(agentId, reason),
+  newWorkHeld: () => restartPending.isOn()
+});
+/** Card 2401: the third todo nudge for an unchanged card set mails the Boss once and holds that set's nudges. */
+const STUCK_ESCALATION_FILE = 'stuck-escalation.json';
+function stuckEscalationPath(): string | null {
+  const root = hive.root();
+  return root ? join(root, STUCK_ESCALATION_FILE) : null;
+}
+const stuckEscalator = new StuckEscalator({
+  send: (msg) => hive.send(msg, 'harness'),
+  log: (row) => hive.appendLog(row),
+  name: (agentId) => hive.registry().agents[agentId]?.name ?? agentId,
+  store: {
+    read: () => {
+      const p = stuckEscalationPath();
+      return p && existsSync(p) ? JSON.parse(readFileSync(p, 'utf8')) as unknown : undefined;
+    },
+    write: (state) => {
+      const p = stuckEscalationPath();
+      if (!p) return;
+      writeFileSync(p + '.tmp', JSON.stringify(state));
+      renameSync(p + '.tmp', p);
+    }
+  }
 });
 // HookServer needs BOTH: Oscar's control registry (HITL pause/gate/steer/halt via
 // hook returns) AND Jim's breaker (feed recordToolUse on each PostToolUse).
@@ -296,15 +476,43 @@ const hookServer = new HookServer(
   () => readConfig(),
   control,
   breaker,
-  standingGoalFromRoster,
-  (agentId, event, message, source) => {
+  (agentId, event, message, source, sessionId, launchId, tool, call) => {
+    const live = agentId ? liveSessions.get(agentId) : undefined;
+    if (event === 'SessionStart' && agentId) {
+      spawnStallWatch.sessionStarted(agentId);
+      const ptyId = ptyForAgent(agentId);
+      if (ptyId) {
+        const record = poolStartupLifecycle.sessionStart({ agentId, ptyId, launchId, sessionId, at: Date.now() });
+        if (record) { clearPoolStartupTimer(ptyId); logPoolStartup(record); }
+      }
+    }
+    if (event === 'SessionStart' && live?.provider === 'codex' && sessionId) live.codexThread = sessionId;
     if (event === 'UserPromptSubmit' && agentId) promptSubmits.notify(agentId);
+    if (event === 'Stop' && agentId && typeof message === 'string') stuckEscalator.replied(agentId, message);
     workerWake.noteHook(agentId, event, message);
     todoNudger.noteHook(agentId, event, message, source);
-    if (event === 'Stop') scheduleLimitBeat();
-    if (event === 'PostCompact' && agentId && hive.isGod(agentId)) sendBossCompactResume(agentId);
-  }
+    toolCalls.note(agentId, event, tool, Date.now(), call);
+    if (agentId && event === 'PostToolUse') hive.noteToolCall(agentId);
+    if (agentId) bootResume.noteHookEvent(agentId);
+    checkRestartPending();
+    if (event === 'Stop') {
+      scheduleLimitBeat();
+      if (agentId) maybeTriggerResidentCompaction(agentId);
+      if (agentId && liveSessions.get(agentId)?.provider === 'codex' && hive.isGod(agentId)) {
+        // Codex writes task_complete after the Stop hook returns. The fleet
+        // beat also checks the rollout if that write takes longer.
+        setTimeout(() => pollCodexSession(agentId), CODEX_STOP_WRITE_GRACE_MS);
+      }
+    }
+    if (agentId && (event === 'PreCompact' || event === 'PostCompact') && hive.isGod(agentId)) {
+      if (liveSessions.get(agentId)?.provider === 'codex') noteBossCodexCompact(agentId, event, sessionId);
+      else if (event === 'PostCompact') sendBossCompactResume(agentId);
+    }
+  },
+  (id) => liveSessions.get(id)?.provider === 'codex' ? readCodexContext(id) : readAgyContext(id),
+  { plan: campHelperPlan, refusal: noteCampHelperRefusal, usage: (agentId, usage) => hive.appendHelperLedger(agentId, usage) }
 );
+hive.setExplorer((card, cwd) => exploreCard({ card, cwd, run: runHelperCommand }));
 const memory = new MemoryManager(
   () => readConfig().harnessHome,
   () => { const c = readConfig(); return { enabled: c.semanticMemory !== false, model: c.embeddingModel ?? 'minilm' }; }
@@ -395,18 +603,6 @@ const integrationBroker = new IntegrationBroker({
   getSecret: integrations.getSecret
 });
 
-/** BYOK backend model-providers whose API keys the non-Claude CLI engines
- *  (OpenCode/Crush/pi/qwen) read from standard env vars. Keys are stored
- *  WRITE-ONLY in the same encrypted secret broker as integrations, under
- *  `apikey:<backend>`, and materialized MAIN-ONLY at spawn (never over IPC). */
-const BACKEND_KEY_ENV: Record<string, string> = {
-  anthropic: 'ANTHROPIC_API_KEY',
-  openai: 'OPENAI_API_KEY',
-  google: 'GEMINI_API_KEY',
-  openrouter: 'OPENROUTER_API_KEY',
-  groq: 'GROQ_API_KEY'
-};
-const providerKeyRef = (backend: string): string => `apikey:${backend}`;
 
 /** A worker worktree that teardown PRESERVED because it held unintegrated work.
  *  Tracked so the GC sweep can reclaim it (+ its scratch dir) once the work lands
@@ -446,7 +642,7 @@ const preservedWorktrees = new Map<string, PreservedWorktree>();
  * `dormant` (a close for a new card, a limit switch) marks the agent dormant instead of archived and leaves
  * its worktree on disk, the state an agent is in after an app quit.
  */
-function teardownPty(id: string, opts: { dormant?: boolean } = {}): void {
+function teardownPty(id: string, opts: { dormant?: boolean; exited?: boolean } = {}): void {
   // Ephemeral-worker flag, read BEFORE the cleanup below deletes the entry. All
   // worker deaths (done-release, idle/token reap, manual stop, crash) funnel
   // through here, so this is the one place their floor card gets archived
@@ -459,9 +655,14 @@ function teardownPty(id: string, opts: { dormant?: boolean } = {}): void {
   // 1) Archive the agent — retained + flagged; only live-PTY agents are active.
   const agentId = ptyToAgent.get(id);
   if (agentId) {
+    // Plain stop leaves background jobs running (B), marked orphaned so the
+    // tile keeps showing them and the runaway guard tracks their ceiling (card 2339).
+    try { agentJobManager.markSessionEnded(agentId); } catch { /* best-effort */ }
     ptyToAgent.delete(id);
     // Drop watchdog state so a dead agent can't get nudged or leak its grace.
     try { workerWake.forget(agentId, id); } catch { /* best-effort */ }
+    toolCalls.forget(agentId);
+    checkRestartPending();
     // Drop breaker state so a dead agent can't leak/zombie a tripped level.
     try { breaker.forget(agentId); } catch { /* best-effort */ }
     // A replacement using this id needs a new usage counter, not the dead PTY's.
@@ -471,12 +672,23 @@ function teardownPty(id: string, opts: { dormant?: boolean } = {}): void {
     try { hive.stopProxyBridge(agentId); } catch (e) { console.error('[hive] stopProxyBridge failed:', e); }
     try { stopAgentJailProxy(agentId, id); } catch (e) { console.error('[agentJail] stopping the jail proxy failed:', e); }
     todoNudger.forget(agentId);
+    hookServer.lostSends.forget(agentId);
+    agyTrustWatch.clear(agentId);
     liveSessions.delete(agentId);
+    confirmedModels.delete(agentId);
+    { const ss = ptyRunSessions.get(agentId) ?? []; ptyRunSessions.delete(agentId); for (const s of new Set(ss)) hive.closePtyModelRun(s, new Date().toISOString()); }
+    codexContextReadings.delete(agentId);
+    bossCodexDraftPtys.delete(id);
     refusalTerminals.get(id)?.dispose();
     refusalTerminals.delete(id);
     if (hive.enabled()) {
       if (opts.dormant) hive.setDormancy({ dormant: [agentId], archived: [] });
-      else try { hive.setArchived(agentId, true); } catch (e) { console.error('[hive] setArchived failed:', e); }
+      else try { opts.exited ? hive.archiveOnExit(agentId) : hive.setArchived(agentId, true); } catch (e) { console.error('[hive] setArchived failed:', e); }
+    }
+    // The floor follows main: a session ended the dormant way leaves it for the
+    // restorable list, so its next card or mail wakes it.
+    if (opts.dormant) {
+      try { liveWebContents()?.send('hive:agentDormant', { agentId, ptyId: id }); } catch { /* window gone */ }
     }
   }
   // 2) Remove the isolated worktree, if any. Non-blocking; errors are logged.
@@ -499,8 +711,8 @@ function teardownPty(id: string, opts: { dormant?: boolean } = {}): void {
       liveWorkers.delete(id);
       void finalizeWorkerWorktree(wtPath, origCwd, worker);
     } else {
-      void removeWorktree(origCwd, wtPath)
-        .then(r => { if (!r.ok) console.error('[worktree] removeWorktree failed:', r.error); })
+      void removeWorktreeUnlessDirty(origCwd, wtPath)
+        .then(r => { if (!r.ok) console.error(r.kept ? `[worktree] kept ${wtPath}: uncommitted files` : '[worktree] removeWorktree failed:', r.error); })
         .catch(e => console.error('[worktree] removeWorktree threw:', e));
     }
   }
@@ -611,6 +823,13 @@ function removeWorkerScratch(workerId: string): void {
 // relaunch carries `noAutoInstall`, so the installer can never fire (let alone loop) a
 // second time — a binary that's somehow still missing just spawns and exits normally.
 ptyManager.setExitHandler((id, exitCode, info) => {
+  const exitingAgent = ptyToAgent.get(id);
+  if (exitingAgent) {
+    const record = poolStartupLifecycle.exited({ agentId: exitingAgent, ptyId: id, exitCode: exitCode ?? -1, signal: info?.signal ?? 0, at: Date.now() });
+    if (record) { clearPoolStartupTimer(id); logPoolStartup(record); }
+    if (exitingAgent) spawnStallWatch.exited(exitingAgent, id);
+    void bootResume.noteExit(exitingAgent);
+  }
   // Record an ABNORMAL death before teardown — teardownPty drops the
   // pty->agent mapping, so after it runs we can no longer say WHOSE process
   // died. Only abnormal exits are recorded (recordAgentExit returns early on a
@@ -647,7 +866,7 @@ ptyManager.setExitHandler((id, exitCode, info) => {
     // Non-zero exit = install failed; leave its honest manual-fix message on screen.
     analytics.track('agent_install_finished', { provider, rung: pending.rung, outcome: 'install_failed' });
   }
-  teardownPty(id);
+  teardownPty(id, { exited: true });
 });
 
 /** Keep the system from suspending the harness while agents are running.
@@ -736,7 +955,8 @@ function syncMissions(): void {
         // Gate on `kind!=='compact'` ALONE — that already excludes the compact mission;
         // we deliberately do NOT add `&& m.body`, so other (dispatch) missions keep
         // their prior behaviour, including the historical empty-body send (Pam N1).
-        if (m.kind !== 'compact' && hive.enabled()) {
+        if (m.kind === 'engine-ledger') { if (hive.enabled()) fileEngineLedgerAsk(); }
+        else if (m.kind !== 'compact' && hive.enabled()) {
           if (m.id === OPS_STANDUP_MISSION.id) sendOpsStandup(m);
           else hive.send({ to: m.to, act: 'request', subject: m.label, body: m.body }, 'scheduler');
         }
@@ -753,11 +973,9 @@ function syncMissions(): void {
         if (m.autoCompact || m.kind === 'compact') {
           emitContextTrigger('compact', contextRule('compact'));
         }
-        const current = readConfig().missions ?? [];
-        const next = current.map((x) =>
-          x.id === m.id ? { ...x, lastFiredAt: Date.now() } : x
-        );
-        writeConfig({ missions: next });
+        // A stamp, not a settings save: writeConfig's listeners ran a pool pass inside
+        // this timer and the config watcher rebuilt every schedule (card 2421).
+        stampMissionFired(m.id, Date.now());
         // Let the SCHEDULES panel refresh its "last fired" without a reload (#2.3).
         try { liveWebContents()?.send('missions:updated'); } catch { /* window gone */ }
       } catch (e) {
@@ -772,7 +990,7 @@ function syncMissions(): void {
       //
       // `justFired` is a spin guard, not a nicety. weeklyDelayMs returns 0 for a
       // slot that was missed and not yet run, and it learns "already run" from
-      // the persisted lastFiredAt — so if fire()'s writeConfig ever failed, the
+      // the persisted lastFiredAt, so if fire()'s stamp ever failed, the
       // next computation would return 0 again, forever. Passing `now` as the
       // last-fired floor after a fire makes the catch-up branch unreachable, so
       // the worst case is a lost stamp rather than a hot loop.
@@ -801,50 +1019,62 @@ function syncMissions(): void {
 
 const STANDUP_MARK_KV_KEY = 'missions.opsStandup.lastDelivered';
 
-const STRAY_BASELINE_FILE = 'stray-baseline.json';
-
-/** The standup waits for the leftover scan (git plus `du`, seconds to a minute) and
- *  goes out without the section when the scan fails. */
+/** The standup's scan (git plus `du` over every worktree, the ledger, the vault) runs in a
+ *  child process so Camp's main thread stays free; the child also removes finished scratch
+ *  worktrees, reclaims idle Unity caches and holds idle scratch. The standup goes out without
+ *  the section when the scan fails. */
 function sendOpsStandup(m: ScheduledMission): void {
-  const roots = [...(readConfig().registeredRepos ?? []), join(homedir(), 'src')];
-  const agentNames = Object.values(hive.registry().agents ?? {}).map((a) => a.name ?? '');
   const hiveRoot = hive.root();
-  let copiesSinceMs: number | undefined;
-  try { copiesSinceMs = hiveRoot ? statSync(hiveRoot).birthtimeMs || undefined : undefined; } catch { /* lists every copy */ }
-  let safeLeftovers = 0;
-  const ledger = hive.tasks() as { tasks?: unknown[] } | null;
-  const agents = Object.entries(hive.registry().agents ?? {}).map(([id, a]) => ({ id, cwd: a.cwd }));
-  const leftovers = scanLeftovers(roots, agentNames, { copiesSinceMs, tasks: Array.isArray(ledger?.tasks) ? ledger.tasks : [], agents })
-    .then((list) => { safeLeftovers = triageLeftovers(list, Date.now()).safe.length; return formatLeftovers(list, homedir()); })
-    .catch((e) => { console.error('[standup] leftover scan', e); return null; });
-  const baselineFile = hiveRoot ? join(hiveRoot, STRAY_BASELINE_FILE) : null;
-  const strays = baselineFile
-    ? scanStrayFiles(strayWatchDirs(loadMergeRepos(hiveRoot).map((r) => r.path)), baselineFile, agentNames)
-      .then((list) => formatStrayFiles(list, baselineFile))
-      .catch((e) => { console.error('[standup] stray-files scan', e); return null; })
-    : Promise.resolve(null);
-  void Promise.all([leftovers, strays])
-    .then(([l, st]) => sendOpsStandupWith(m, [l, st].filter(Boolean).join('\n\n') || null, safeLeftovers > 0 || !!st));
+  if (!hiveRoot) { sendOpsStandupWith(m, null, false, null); return; }
+  const input = {
+    hiveRoot, registeredRepos: readConfig().registeredRepos ?? [], scratchRoot: hiveScratchRoot(), home: homedir(), strayDirs: strayWatchDirs()
+  };
+  const log = (e: Record<string, unknown>): void => { try { hive.appendLog(e); } catch { /* best-effort */ } };
+  void runStandupScanOffMain(input, log, { script: join(__dirname, 'standupScanChild.js') }).then(
+    (r) => sendOpsStandupWith(m, r.leftovers, r.cleanup, r.head),
+    (e) => { console.error('[standup] scan', e); sendOpsStandupWith(m, null, false, null); }
+  );
+}
+
+/** Log rows read for each card's last done to the Boss (the standup's awaiting-merge rule looks back an hour). */
+const STANDUP_DONE_LOG_ROWS = 4000;
+
+/** Each card's latest done delivered to the Boss, by log row time. */
+function lastDoneToBossTimes(rows: unknown[], godId: string): Map<string, number> {
+  const out = new Map<string, number>();
+  for (const raw of rows) {
+    const e = raw as { kind?: unknown; act?: unknown; cardId?: unknown; ts?: unknown; delivered?: unknown };
+    if (e.kind !== 'message' || e.act !== 'done' || typeof e.cardId !== 'string' || typeof e.ts !== 'number') continue;
+    if (!Array.isArray(e.delivered) || !e.delivered.includes(godId)) continue;
+    if (e.ts > (out.get(e.cardId) ?? 0)) out.set(e.cardId, e.ts);
+  }
+  return out;
 }
 
 /** `cleanup` is set when the tail lists something the Boss can act on now: a leftover
- *  safe to remove or a stray file. Stale leftovers alone never wake the Boss. */
-function sendOpsStandupWith(m: ScheduledMission, leftovers: string | null, cleanup = !!leftovers): void {
+ *  safe to remove or a stray file. Stale leftovers alone never wake the Boss. `head`
+ *  (the scratch clean-up, led by work not on the remote) goes above the body. */
+function sendOpsStandupWith(m: ScheduledMission, leftovers: string | null, cleanup = !!leftovers, head: string | null = null): void {
   const tail = leftovers ? `\n\n${leftovers}` : '';
+  const top = head ? `${head}\n\n` : '';
+  const godId = hive.registry().godId ?? 'god';
+  const doneAt = lastDoneToBossTimes(hive.logTail(STANDUP_DONE_LOG_ROWS), godId);
   runOpsStandup({
     mark: () => persist.getKv<StandupMark>(STANDUP_MARK_KV_KEY) ?? null,
     saveMark: (mark) => persist.setKv(STANDUP_MARK_KV_KEY, mark),
     tasks: () => hive.tasks(),
     logTail: (n) => hive.logTail(n),
-    godId: hive.registry().godId ?? 'god',
+    godId,
     systemSenders: SYSTEM_SENDERS,
-    send: (note) => hive.send({ to: m.to, act: 'request', subject: m.label, body: (note ? `${m.body}\n\n${note}` : m.body) + tail }, 'scheduler'),
+    send: (note) => hive.send({ to: m.to, act: 'request', subject: m.label, body: top + (note ? `${m.body}\n\n${note}` : m.body) + tail }, 'scheduler'),
     appendLog: (e) => hive.appendLog(e),
     now: () => Date.now(),
     usage: () => engineWindows(),
     exhausted: () => Object.keys(exhaustedEngines()),
-    problems: () => [...standupProblems(hive.fleet(), hive.tasks(), liveTimings().stallAfterMs / 1000), ...(cleanup ? ['leftover or stray files to clean (listed below)'] : [])],
-    ack: (note) => { hive.fileHandled({ to: 'god', act: 'inform', subject: `${m.label} (quiet, filed)`, body: note }, hive.registry().godId ?? 'god', 'scheduler'); }
+    problems: () => standupProblems(hive.fleet(), hive.tasks(), liveTimings().stallAfterMs / 1000, Date.now(), unityBroker.activeRuns(), { lastDoneToBossAt: (id) => doneAt.get(id) }),
+    // Card 2396: the sweep is the harness's; on a quiet floor runOpsStandup sends a report the Boss has not had as one digest line.
+    ...standupSweepDeps({ label: m.label, godId, head, leftovers, cleanup, send: (msg) => hive.send(msg, 'scheduler') }),
+    ack: (note) => hive.fileHandled({ to: 'god', act: 'inform', subject: `${m.label} (quiet, filed)`, body: note }, godId, 'scheduler')
   });
 }
 
@@ -904,7 +1134,7 @@ function stampContextRun(action: 'compact' | 'clear'): number {
 /** The live rule for one half, deep-filled. `readConfig` already fills both
  *  halves, so the default is only a belt-and-braces fallback. */
 function contextRule(action: 'compact' | 'clear'): ContextRule {
-  return readConfig().contextTrigger?.[action] ?? DEFAULT_CONTEXT_TRIGGER[action];
+  return contextRuleOf(readConfig(), action);
 }
 
 /** Clear and forget both context timers (setTimeout + setInterval handles). */
@@ -921,12 +1151,12 @@ function clearContextTimers(): void {
  *  Both callers funnel through here — the legacy per-mission `autoCompact` flag
  *  and the context trigger's own timer — so there is exactly one path from main
  *  to the renderer for each action. */
-function emitContextTrigger(action: 'compact' | 'clear', rule: ContextRule): void {
-  try { liveWebContents()?.send('trigger:context', { action, rule }); } catch { /* window gone */ }
+function emitContextTrigger(action: 'compact' | 'clear', rule: ContextRule, agentId?: string): void {
+  try { liveWebContents()?.send('trigger:context', { action, rule, ...(agentId ? { agentId } : {}) }); } catch { /* window gone */ }
   // TRANSITIONAL ALIAS: the renderer still carries the pre-Triggers
   // `mission:autoCompact` listener as a fallback. Both fire for compact until
   // every consumer has moved to `trigger:context`; then this line goes.
-  if (action === 'compact') {
+  if (action === 'compact' && !agentId) {
     try { liveWebContents()?.send('mission:autoCompact'); } catch { /* window gone */ }
   }
 }
@@ -988,6 +1218,7 @@ function syncDormancyWithRoster(boot: boolean): void {
     });
     if (!plan.dormant.length && !plan.archived.length) return;
     hive.setDormancy(plan);
+    schedulePoolPass();
     console.log('[dormancy] dormant:', plan.dormant.join(', ') || '-', 'archived:', plan.archived.join(', ') || '-');
   } catch (e) {
     console.error('[dormancy] sync failed:', e);
@@ -1016,6 +1247,16 @@ function ensureDefaultMissions(): void {
     writeConfig({
       missions: has ? missions : [...missions, { ...ENGINE_LEDGER_REVIEW_MISSION, lastFiredAt: Date.now() }],
       engineLedgerReviewSeeded: true
+    });
+  }
+  // Card 2235: an older seeded copy woke the Boss with a body; Camp now files the ask itself.
+  const ledgerMissions = readConfig().missions ?? [];
+  if (ledgerMissions.some((m) => m.id === ENGINE_LEDGER_REVIEW_MISSION.id && m.kind !== 'engine-ledger')) {
+    writeConfig({
+      missions: ledgerMissions.map((m) => {
+        if (m.id !== ENGINE_LEDGER_REVIEW_MISSION.id || m.kind === 'engine-ledger') return m;
+        return { ...m, to: '', body: '', kind: 'engine-ledger' as const };
+      })
     });
   }
   // Seed the built-in heartbeat (Lane A #1) once. Shipped DISABLED, so it just
@@ -1175,7 +1416,8 @@ function lastCoordinationAt(agentId: string): number {
 function lastWorkAt(agentId: string): number {
   const cwd = hive.registry().agents[agentId]?.cwd;
   if (!cwd) return 0;
-  const times: number[] = [0];
+  // A headless SDK wake streaming output is progress: it has no PTY or transcript for the watchdog to read.
+  const times: number[] = [agentSdkScheduler.lastStreamAt(agentId) ?? 0];
   const pushMtime = (p: string): void => { try { times.push(statSync(p).mtimeMs); } catch { /* missing */ } };
   pushMtime(cwd);
   const git = join(cwd, '.git');
@@ -1237,15 +1479,21 @@ function looksStuck(windowMs: number): boolean {
  *  #6.2). A few hundred tokens at most. */
 function buildHeartbeatDigest(quietMs: number, actionable = 0): string {
   const reg = hive.registry();
-  const active = Object.entries(reg.agents).filter(([id, a]) => !a.archived && !a.dormant && id !== reg.godId);
+  const active = Object.entries(reg.agents).filter(([id, a]) => !a.archived && (!a.dormant || agentSdkScheduler.isRunning(id)) && id !== reg.godId);
   const names = active.map(([, a]) => a.name).join(', ') || '—';
-  const dormant = Object.entries(reg.agents).filter(([id, a]) => a.dormant && !a.archived && id !== reg.godId);
+  const dormant = Object.entries(reg.agents).filter(([id, a]) => a.dormant && !a.archived && !agentSdkScheduler.isRunning(id) && id !== reg.godId);
   const boardHead = hive.board().split('\n').slice(0, 10).join('\n').trim();
   const log = hive.logTail(8).map((e) => { try { return JSON.stringify(e); } catch { return ''; } }).filter(Boolean).join('\n');
   const withInbox = active.filter(([id]) => hive.inbox(id).length > 0).map(([, a]) => a.name);
   // When real agent/human mail is waiting, lead with an explicit call-to-action
   // instead of the "quiet" line — this beat fired BECAUSE of unread actionable
   // inbox, not because the floor went quiet, and god must read it now.
+  let staleReviewLines: string[] = [];
+  try {
+    const root = hive.root();
+    const ids = root ? takeNewStaleReviews(root, ((hive.tasks() as { tasks?: unknown[] }).tasks ?? []), Date.now()) : [];
+    if (ids.length) staleReviewLines = ['', `Boss-review waits over ${STALE_REVIEW_HOURS}h (listed once): ${ids.join(', ')}.`];
+  } catch { /* the digest never fails on this */ }
   const header = actionable > 0
     ? `Floor heartbeat — ${actionable} actionable inbox message(s) awaiting you (worker/human mail). Drain your inbox NOW and act on them.`
     : `Floor heartbeat — quiet ~${Math.round(quietMs / 60000)}m.`;
@@ -1260,6 +1508,7 @@ function buildHeartbeatDigest(quietMs: number, actionable = 0): string {
     '',
     'Recent log:',
     log || '(none)',
+    ...staleReviewLines,
     '',
     'Re-engage anyone stalled or blocked and keep the board accurate — or rest if the work is genuinely done.'
   ].join('\n');
@@ -1306,6 +1555,8 @@ function breakerToast(title: string, body: string): void {
  *  emit each BreakerState on control:breakerState (Seam 2), and enforce any
  *  escalation. God is in the LEDGER (cost visibility) but NOT the breaker inputs
  *  (the heartbeat manages god; we never auto-steer/kill the orchestrator). */
+const confirmedInferenceSessions = new Set<string>();
+
 function runBreakerBeat(progressWindowMs: number): void {
   if (!hive.enabled()) return;
   const reg = hive.registry();
@@ -1331,7 +1582,25 @@ function runBreakerBeat(progressWindowMs: number): void {
     // (2,417 dupes observed). A truthy sessionId is set only by a live session
     // (aggregateLive picks the most-recent live session id), so this gates on
     // "is there a live session" without changing any live-agent behavior.
-    if (sample?.sessionId) hive.appendCostLedger(sample); // ledger covers everyone incl. god
+    if (sample?.sessionId) {
+      hive.appendCostLedger(sample); // ledger covers everyone incl. god
+      bootResume.noteCostRow({ agent_id: sample.agentId, session_id: sample.sessionId, ts: sample.ts, input: sample.input, output: sample.output, cache_read: sample.cacheRead, cache_creation: sample.cacheCreation });
+      const inference = confirmedClaudeInference(sample);
+      const inferenceKey = inference ? `${sample.agentId}\0${sample.sessionId}\0${sample.model}` : '';
+      if (inference && !confirmedInferenceSessions.has(inferenceKey)) {
+        confirmedInferenceSessions.add(inferenceKey);
+        hive.appendLog(inference as Parameters<typeof hive.appendLog>[0]);
+      }
+      if (inference) {
+        confirmedModels.set(id, sample.model!);
+        const launched = spawnedEffort.get(id);
+        // Every beat: openPtyModelRun is a no-op while the run is open on the card, and moves the run when the card, session or model changed.
+        if (hive.openPtyModelRun({ agentId: sample.agentId, sessionId: sample.sessionId!, model: sample.model!, ...(launched && launched !== 'default' ? { effort: launched } : {}), start: new Date().toISOString() })) {
+          const known = ptyRunSessions.get(id) ?? [];
+          if (!known.includes(sample.sessionId)) ptyRunSessions.set(id, [...known, sample.sessionId]);
+        }
+      }
+    }
     // Second source for the resume key. recordSession() is otherwise reachable
     // ONLY from the hook shim, so any window where hooks don't land leaves the
     // registry with no sessionId and "Restart & Continue" refuses to continue —
@@ -1365,11 +1634,9 @@ function runBreakerBeat(progressWindowMs: number): void {
     const name = reg.agents[d.state.agentId]?.name ?? d.state.agentId;
     const reason = d.state.reason;
     if (d.action === 'steer') {
-      hive.send({ to: d.state.agentId, act: 'request', subject: 'Circuit breaker: steer',
-        body: `Automated guardrail: ${reason}. Re-check your approach — if you're looping or stuck, STOP repeating, summarize what you've tried, and ask the Boss for direction.` }, 'breaker');
+      hive.send({ to: d.state.agentId, ...breakerMail('steer', reason) }, 'breaker');
     } else if (d.action === 'constrain') {
-      hive.send({ to: d.state.agentId, act: 'request', subject: 'Circuit breaker: constrain',
-        body: `Automated guardrail escalated: ${reason}. Stop active work now: switch to read-only/plan, write a short plan of your next step, and send it to the Boss for sign-off BEFORE running more tools.` }, 'breaker');
+      hive.send({ to: d.state.agentId, ...breakerMail('constrain', reason) }, 'breaker');
       breakerToast(`${name} constrained`, reason);
     } else if (d.action === 'stop') {
       const ptyId = ptyForAgent(d.state.agentId);
@@ -1387,10 +1654,18 @@ const costTotals = new CostLedgerTotals();
 /** Build + write the live fleet snapshot Michael reads (`<hive>/fleet.json`).
  *  Always-on (independent of the heartbeat) since `claude agents` can't see the
  *  hive's sibling sessions. PII-free; never throws (called from a timer). */
+const agyContextDedupe = new AgyContextDedupe();
+const fleetInputs = new FleetInputs({
+  root: () => hive.root(),
+  readRegistry: () => hive.registry(),
+  readTasks: () => hive.tasks(),
+  countInbox: (id) => hive.inboxBacklog(id),
+  inboxDir: (id) => join(hive.root() ?? '', 'agents', id, 'inbox')
+});
 function writeFleetSnapshot(): void {
   if (!hive.enabled()) return;
   try {
-    const reg = hive.registry();
+    const reg = fleetInputs.registry<ReturnType<typeof hive.registry>>();
     const snap = telemetry.snapshot();
     const usageById = new Map(snap.usage.map((u) => [u.agentId, u]));
     const now = Date.now();
@@ -1400,24 +1675,46 @@ function writeFleetSnapshot(): void {
     ensureRefusalsLoaded();
     const rosterViews = limitRosterAgents();
     const views = [...rosterViews.live, ...rosterViews.dormant];
+    const livePids = livePtyIds();
     const exhaustion = exhaustedEngines(now);
-    const agents = Object.entries(reg.agents)
+    const poolClaims = new Map(tasksOf(fleetInputs.tasks())
+      .filter((card) => card.assignment === 'pool' && card.status === 'todo' && card.claimId && card.assignee)
+      .map((card) => [card.assignee, card.id]));
+    // Timed by step (card 1917): a stall row names the part of the snapshot that ran long.
+    const agents = stallProbe.timed('fleet:agents', () => Object.entries(reg.agents)
       .filter(([, a]) => !a.archived)
       .map(([id, a]) => {
         const view = views.find((v) => v.id === id);
         const current = view?.current ?? { provider: a.provider ?? 'claude' };
         const ladder = view ? agentWalk(view, now, false).walk.map((w) => w.entry) : [current];
-        const refusal = current.provider === 'antigravity' ? (current.model ? agyRefusals.active(current.model, now) : agyRefusals.forAgent(id, undefined, now)) : undefined;
-        const wait = limitWaits.get(id);
-        const engine = engineFor(current.provider, current.model);
-        const blocked = !!refusal || !!wait || !!pendingSwitches.get(id) || (!!engine && isExhausted(exhaustion, engine, now));
-        const u = usageById.get(id) ?? offTranscriptUsage(id, a.provider, a.sessionId);
+        // A running headless wake, else the live PTY session (its inference-confirmed model), else the roster (fleetEngine.ts).
+        const liveSession = liveSessions.get(id);
+        const sessionEntry = fleetSessionEntry(current, liveSession ? { spawned: liveSession.spawned, confirmedModel: confirmedModels.get(id) } : undefined);
+        const wake = sdkWakeEntries.get(id);
+        const wakeRunning = agentSdkScheduler.isRunning(id);
+        const live = fleetLiveEntry(wake, current, wakeRunning, sessionEntry);
+        const rawRefusal = live.entry.provider === 'antigravity' ? (live.entry.model ? agyRefusals.active(live.entry.model, now) : agyRefusals.forAgent(id, undefined, now)) : undefined;
+        const wait = live.onWake ? undefined : limitWaits.get(id);
+        const engine = engineFor(live.entry.provider, live.entry.model);
+        const refusalEngine = rawRefusal ? (engineFor('antigravity', rawRefusal.model) ?? engine) : engine;
+        const refusal = rawRefusal && (!refusalEngine || (restoredAt.get(refusalEngine) ?? 0) < rawRefusal.atMs) ? rawRefusal : undefined;
+        const hold = holdReasonFor(id, live.entry, now, exhaustion, live.onWake);
+        const blocked = isQuotaHold(hold);
+        switchHoldClock.observe(id, checkpointRestarts.has(id) || pendingSwitches.has(id), now);
+        const isAgy = a.provider === 'antigravity';
+        const agy = isAgy ? agyUsageSample(id, a.provider, a.sessionId, current.model) : undefined;
+        const u = isAgy ? agy : usageById.get(id) ?? offTranscriptUsage(id, a.provider, a.sessionId);
+        const ctx = a.dormant ? undefined : agyContextWindow(agy);
+        agyContextDedupe.maybeSend(id, ctx, liveWebContents());
+        checkCodexPolls(id, a.provider, a.sessionId);
         const spans = snap.spans[id] ?? [];
         const tokens = u ? u.input + u.output + u.cacheRead + u.cacheCreation : 0;
         // `usd` is LIFETIME (reset-corrected). Until the first fold completes we
         // fall back to the session figure rather than publishing a cold $0.
         const lifetime = costTotals.usdFor(id);
         const sessionUsd = u ? Number(u.usd.toFixed(4)) : 0;
+        const poolClaim = poolClaims.get(id);
+        const poolControl = poolClaim ? control.snapshot(id) : undefined;
         return {
           id,
           name: a.name,
@@ -1426,29 +1723,46 @@ function writeFleetSnapshot(): void {
           isGod: !!a.isGod,
           breaker: breaker.levelFor(id),
           tokens,
+          ...(!a.dormant ? { contextUsed: agy?.contextUsed, contextLimit: agy?.contextLimit } : {}),
           usd: lifetime === null ? sessionUsd : Number(lifetime.toFixed(4)),
           sessionUsd,
           lastTool: spans.length ? spans[spans.length - 1].tool : (u as { lastTool?: string | null } | undefined)?.lastTool ?? null,
-          lastActiveSecAgo: u ? Math.round((now - u.ts) / 1000) : null,
-          activityUnknown: activityUnknown(a.provider, u),
-          inboxBacklog: hive.inboxBacklog(id),
+          ...fleetActivityFor(id, a.provider, u, now, agentSdkScheduler),
+          inboxBacklog: fleetInputs.inboxBacklog(id),
+          // Card 2396: the standup names the Boss's unread mail only once it has waited past the hour.
+          ...(a.isGod ? { inboxOldestSecAgo: hive.inboxOldestSecAgo(id, now) } : {}),
           onHold: !!a.onHold,
-          dormant: !!a.dormant,
+          ...(agentOffNow(id) ? { off: true } : {}),
+          // A live headless SDK wake is awake whatever the registry flag says; the flag returns to dormant when the wake ends.
+          dormant: !!a.dormant && !agentSdkScheduler.isRunning(id),
+          ...(agentSdkScheduler.isRunning(id) ? { sdkWake: sdkWakeActivity(agentSdkScheduler, id, now) } : {}),
+          ...(poolControl ? {
+            poolWakeTerminal: crashTracker.terminal(id) || hive.cloneRefusalHeld(id, poolClaim),
+            poolWakeWaiting: closingTime.isActive() || restartPending.isOn() || crashTracker.held(id, now) ||
+              poolControl.paused || poolControl.halted || poolControl.autoDeliveryPaused
+          } : {}),
           quotaBlocked: blocked,
-          engine: engine ?? null,
-          model: current.model ?? null,
+          ...(hold ? { hold, holdLabel: HOLD_LABELS[hold] } : {}),
+          ...(wait?.reason ? { waitReason: wait.reason } : {}),
+          ...fleetEngineFields(live.entry, current),
           ladder,
           resetAt: refusal?.resetAtMs ?? wait?.resetAtMs ?? (engine ? exhaustion[engine]?.untilMs : undefined) ?? null,
           seen: refusal?.seenAtMs ?? (engine ? limitHits.get(engine)?.atMs : undefined) ?? null,
           switchPending: pendingSwitches.has(id),
-          jailRefused: jailRefusals.get(id)
+          jailRefused: jailRefusals.get(id),
+          // False when an awake agent has no live pty and no running headless wake; the floor tool says 'no process'.
+          hasProcess: agentSdkScheduler.isRunning(id) || otherLiveSession(id, '', ptyToAgent, livePids)
         };
-      });
-    hive.writeFleetSnapshot({ ts: now, agents, hiveCommit: hive.commitHealth() });
+      }));
+    agyContextDedupe.prune(new Set(agents.map((a) => a.id)));
+    fleetInputs.prune(new Set(agents.map((a) => a.id)));
+    stallProbe.timed('fleet:write', () => hive.writeFleetSnapshot({ ts: now, agents, hiveCommit: hive.commitHealth() }));
     // Same 8s cadence; a no-op until tasks.json changes.
     hive.refreshTaskViews();
     pollCodexIdle();
     noteTasksChanged();
+    schedulePoolPass();
+    checkRestartPending();
   } catch (e) {
     console.error('[fleet] snapshot failed:', e);
   }
@@ -1476,8 +1790,7 @@ function armHeartbeat(m: ScheduledMission): void {
       } else if (looksStuck(quiet)) {
         next = Math.max(30_000, Math.round(base / 4)); // tighten when an agent is wedged
       }
-      const cur = readConfig().missions ?? [];
-      writeConfig({ missions: cur.map((x) => (x.id === m.id ? { ...x, lastFiredAt: Date.now() } : x)) });
+      stampMissionFired(m.id, Date.now());
       try { liveWebContents()?.send('missions:updated'); } catch { /* window gone */ }
     } catch (e) {
       console.error('[heartbeat]', e);
@@ -2483,17 +2796,13 @@ function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
 
   // Permission gate for the renderer (our own trusted, local content). The only
   // permission we constrain is microphone capture: it's allowed ONLY while a mic
-  // feature is actually live — Free Flow dictation (`freeflowEnabled`) OR a
-  // Realtime Michael voice session (`realtimeVoiceEnabled`, flipped on by the
-  // session at start() before getUserMedia, off at stop()). With both flags off,
-  // there's zero mic access even at the Electron layer. We deliberately do NOT
-  // gate on OpenAI-key presence: that key (`apikey:openai`) is shared with the CLI
-  // engines, so a CLI-only user must not have the mic gate opened. Every other
+  // feature is actually live — Free Flow dictation (`freeflowEnabled`). With the
+  // flag off, there's zero mic access even at the Electron layer. Every other
   // permission keeps the app's prior permissive behavior (e.g. clipboard for
   // xterm/editor copy must keep working).
   const micFeatureLive = (): boolean => {
     const cfg = readConfig();
-    return cfg.freeflowEnabled === true || cfg.realtimeVoiceEnabled === true;
+    return cfg.freeflowEnabled === true;
   };
   const ses = win.webContents.session;
   ses.setPermissionRequestHandler((_wc, permission, callback, details) => {
@@ -2579,6 +2888,9 @@ function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
   // so a later deep link would otherwise queue and sit until a full reload).
   win.webContents.on('did-start-navigation', (details) => {
     if (details.isMainFrame) rendererReadyForHires = false;
+  });
+  win.webContents.on('did-finish-load', () => {
+    if (!isFloor) agyContextDedupe.clear();
   });
 
   // A packaged build has no visible console: keep the prefixed lines (theme
@@ -2747,7 +3059,7 @@ function findCodexHomeForSession(sessionId: string, siblingsRoot: string): strin
 
 /** Spawn options shared by the `pty:spawn` IPC handler and the god-triggered
  *  ephemeral-worker watcher. */
-type AgentSpawnOptions = SpawnOptions & { hive?: AgentMeta; isolate?: boolean; difficulty?: Difficulty; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean };
+type AgentSpawnOptions = SpawnOptions & { userStart?: boolean; hive?: AgentMeta; isolate?: boolean; difficulty?: Difficulty; resume?: boolean; requireResume?: boolean; resumeSessionId?: string; provider?: AgentProvider; noAutoInstall?: boolean; poolClaimId?: string };
 
 /** Map a `ptyManager.spawn` failure string to the closed `agent_spawn_failed.reason`
  *  enum (analytics.ts). The two known strings come from PtyManager.spawn; anything
@@ -2775,30 +3087,48 @@ ipcMain.handle('pty:spawn', async (evt, opts: AgentSpawnOptions) => {
  *  it can ALSO be invoked by the god-triggered ephemeral-worker watcher (which has
  *  no renderer `evt`). `owner` is the window that should receive this PTY's output
  *  (null → the primary window). Behavior-identical to the prior inline handler. */
-/** The bubblewrap jail for a sandboxed agent (main/agentJail.ts). */
-function agentJail(id: string, provider: string, cwd: string): ReturnType<typeof jailPlan> {
+/** The bubblewrap jail for a sandboxed agent (main/agentJail.ts); the Boss takes profile 'boss' (card 2449),
+ *  the merge reviewer profile 'reviewer' with no registry extra folder (card 2932). */
+function agentJail(id: string, provider: string, cwd: string, localOnly: boolean, profile: JailProfile = 'worker', extra: string[] = []): ReturnType<typeof jailPlan> {
   const root = hive.root();
   if (!root) return { ok: false, error: 'the hive is off' };
   if (!jailAvailable()) return { ok: false, error: 'bubblewrap (/usr/bin/bwrap) is not available' };
   const scratchRoot = hiveScratchRoot();
   try { mkdirSync(join(scratchRoot, id), { recursive: true }); } catch { /* jailPlan reports it */ }
   const extraWritable = [
-    ...(hive.workspaceOf(id)?.extraDirs ?? []).map(expandTilde),
-    ...[memory.env().MEMPALACE_PALACE_PATH].filter((p): p is string => !!p)
+    ...(profile === 'reviewer' ? [] : (hive.workspaceOf(id)?.extraDirs ?? []).map(expandTilde)),
+    ...[memory.env().MEMPALACE_PALACE_PATH].filter((p): p is string => !!p),
+    ...extra
   ];
   // Outside the agent's own (writable) scratch folder, so the jail cannot swap the socket.
   const netDir = join(scratchRoot, '.jail-net', id);
   try { mkdirSync(netDir, { recursive: true }); installJailNet(netDir); } catch (e) { return { ok: false, error: `could not prepare the jail network: ${String(e)}` }; }
+  const boss = profile === 'boss';
+  const cfg = readConfig();
+  // The Boss reaches Camp's OTLP collector only; config jailLoopbackPorts is for workers.
+  const loopbackPorts = boss ? (localOnly ? [] : bossLoopbackPorts(hive.otelEndpoint()))
+    : jailLoopbackPorts(cfg.jailLoopbackPorts, provider, hive.otelEndpoint(), localOnly);
   const net = {
     dir: netDir,
     node: join(root, 'bin', 'hive-node'),
     proxyPort: JAIL_PROXY_PORT,
-    loopbackPorts: jailLoopbackPorts(readConfig().jailLoopbackPorts, provider, hive.otelEndpoint())
+    loopbackPorts,
+    privateRelay: true,
+    localInference: localOnly
   };
+  const merge = Object.values(mergeRepos(root));
   return jailPlan({
     provider, agentId: id, home: homedir(), agentDir: join(root, 'agents', id), hiveRoot: root, scratchRoot, cwd, extraWritable,
-    runtimeDirs: [dirname(process.execPath)], net
+    runtimeDirs: [dirname(process.execPath)], net,
+    mainTrees: boss ? [...new Set([...merge, ...bossPushScope(root, cfg).repos.map(expandTilde)])] : merge,
+    runtimeDir: userRuntimeDir(),
+    ...(profile !== 'worker' ? { profile } : {})
   });
+}
+
+/** The user's runtime dir (/run/user/<uid>), whose cc-usage folder every jail keeps. */
+function userRuntimeDir(): string | undefined {
+  return process.env.XDG_RUNTIME_DIR || (process.getuid ? `/run/user/${process.getuid()}` : undefined);
 }
 
 /** Jail refusals by agent id, shown on the fleet row (fleet.json `jailRefused`). */
@@ -2826,41 +3156,310 @@ function refuseUnjailableProvider(agentId: string, name: string | undefined, pro
 }
 
 /** Host proxies for jailed agents' network namespaces, by agent id. */
-const jailProxies = new Map<string, { proxy: { close(): void }; ptyId: string }>();
+const jailProxies = new JailProxyRegistry();
 
-async function startAgentJailProxy(id: string, ptyId: string, provider: string, netDir: string, loopbackPorts: number[]): Promise<string | null> {
-  jailProxies.get(id)?.proxy.close();
-  jailProxies.delete(id);
-  try {
-    const proxy = await startJailProxy({
-      sock: join(netDir, JAIL_NET_SOCK),
-      allow: () => [...(PROVIDER_NET_HOSTS[provider] ?? []), ...hookServer.jailAllow(id).allow],
-      loopbackPorts,
-      onDeny: (host) => {
-        const { taskId } = hookServer.jailAllow(id);
-        reportJailDeny(provider, host, {
-          log: (e) => hive.appendLog({ kind: 'net-deny', agentId: id, tool: 'jail-proxy', ...e, taskId }),
-          ask: (h) => hookServer.askBossForHost(id, h, taskId, 'a direct connection through the jail proxy')
-        });
-      }
-    });
-    jailProxies.set(id, { proxy, ptyId });
-    return null;
-  } catch (e) {
-    return `could not start the jail network proxy: ${String(e)}`;
+function agentInferenceInFlight(agentId: string): boolean {
+  return jailProxies.inFlight(agentId) > 0;
+}
+
+function canCompactAgent(agentId: string): boolean {
+  return residentCompactionDecision({
+    resident: isResidentAgent(readConfig(), agentId),
+    canCompact: todoNudger.canCompact(agentId),
+    inferenceInFlight: agentInferenceInFlight(agentId),
+    switching: pendingSwitches.has(agentId) || checkpointRestarts.has(agentId)
+  });
+}
+
+function maybeTriggerResidentCompaction(agentId: string): void {
+  const cfg = readConfig();
+  if (!isResidentAgent(cfg, agentId)) return;
+  const rule = contextRule('compact');
+  const ctx = hookServer.contextFor(agentId);
+  if (shouldTriggerResidentCompaction({
+    resident: true,
+    canCompact: todoNudger.canCompact(agentId),
+    inferenceInFlight: agentInferenceInFlight(agentId),
+    switching: pendingSwitches.has(agentId) || checkpointRestarts.has(agentId),
+    contextTokens: ctx?.tokens,
+    contextLimit: ctx?.limit,
+    model: agentLiveModel(agentId) ?? liveModelOf(agentId),
+    localOnly: isLocalOnlyAgent(cfg, agentId),
+    rule
+  })) {
+    emitContextTrigger('compact', rule, agentId);
   }
+}
+
+/** The jail proxies run in their own process, so a main-thread stall cannot cut a jailed agent's stream. */
+const jailProxyHost = new JailProxyHost({ script: join(__dirname, 'jailProxyChild.js'), log: (row) => hive.appendLog({ ...row }) });
+const startJailProxy = (o: JailProxyOptions): Promise<JailProxyHandle> => jailProxyHost.startJail(o);
+const startLocalInferenceProxy = (sock: string): Promise<JailProxyHandle> => jailProxyHost.startLocal(sock);
+
+function openAgentJailProxy(id: string, cfg: JailProxyConfig): Promise<JailProxyHandle> {
+  if (cfg.localOnly) return startLocalInferenceProxy(cfg.sock);
+  const onConnectFail = (info: JailProxyConnectFailInfo): void => {
+    hive.appendLog({
+      kind: 'jail-proxy-connect-fail',
+      agentId: id,
+      host: info.host,
+      port: info.port,
+      reason: info.reason,
+      durationMs: info.durationMs,
+      line: info.line
+    });
+  };
+  // The Boss's own list only: no card grant, no netAllowDefault (card 2449).
+  if (id === hive.registry().godId) {
+    return startJailProxy({
+      sock: cfg.sock,
+      loopbackPorts: cfg.loopbackPorts,
+      ...bossProxyHooks({
+        agentId: id,
+        provider: cfg.provider,
+        hosts: () => bossAllowList(cfg.provider),
+        command: () => hookServer.inFlightCommand(id),
+        log: (e) => hive.appendLog({ ...e })
+      }),
+      onConnectFail
+    });
+  }
+  return startJailProxy({
+    sock: cfg.sock,
+    allow: () => [...(PROVIDER_NET_HOSTS[cfg.provider] ?? []), ...hookServer.jailAllow(id).allow],
+    loopbackPorts: cfg.loopbackPorts,
+    onDeny: (host, details) => {
+      const { taskId } = hookServer.jailAllow(id);
+      reportJailDeny(cfg.provider, host, {
+        log: (e) => hive.appendLog({ kind: 'net-deny', agentId: id, tool: 'jail-proxy', ...e, taskId })
+      }, details);
+    },
+    onConnectFail
+  });
+}
+
+async function startAgentJailProxy(id: string, ptyId: string, provider: string, netDir: string, loopbackPorts: number[], localOnly = false): Promise<string | null> {
+  const sock = join(netDir, JAIL_NET_SOCK);
+  return jailProxies.start(id, { ptyId, sock, provider, netDir, loopbackPorts, localOnly }, (cfg) => openAgentJailProxy(id, cfg));
+}
+
+async function restartAgentJailProxy(id: string, expectedPtyId?: string): Promise<string | null> {
+  return jailProxies.restart(id, (cfg) => openAgentJailProxy(id, cfg), expectedPtyId);
+}
+
+/** Whether an agent spawns in the jail: a listed worker, the reviewer (card 2932), or the Boss while its jail is on (card 2449). */
+function spawnsJailed(cfg: ReturnType<typeof readConfig>, agentId: string): boolean {
+  return isJailed(cfg, agentId, hive.isReviewerAgent?.(agentId) ? agentId : hive.reviewerId()) || (agentId === hive.registry().godId && bossJailOn(cfg));
+}
+
+/** Push remotes are re-read at most this often; a Lime bossNetAllow edit applies on the next request. */
+const BOSS_PUSH_REMOTES_TTL_MS = 60_000;
+let bossPushRemotes: { at: number; remotes: string[]; owners: string[] } | null = null;
+
+/** The Boss jail allowlist (bossJail.ts), read per proxy request. */
+function bossAllowList(provider: string): string[] {
+  const cfg = readConfig();
+  const now = Date.now();
+  if (!bossPushRemotes || now - bossPushRemotes.at >= BOSS_PUSH_REMOTES_TTL_MS) {
+    const root = hive.root();
+    const scope = root ? bossPushScope(root, cfg) : { repos: [], owners: [] };
+    bossPushRemotes = { at: now, remotes: scope.repos.map(expandTilde).flatMap(gitRemoteUrls), owners: scope.owners };
+  }
+  return bossNetHosts({ provider, remotes: bossPushRemotes.remotes, owners: bossPushRemotes.owners, extra: cfg.bossNetAllow });
+}
+
+/** Jail one agent's spawn, or refuse it. A listed worker or a local-only agent gets the worker
+ *  jail; the Boss always gets its own profile (card 2449) unless Lime set bossJailEmergencyOff,
+ *  and is refused, never started unjailed, when that jail cannot be built. Null: go on. */
+async function applyAgentJail(opts: AgentSpawnOptions, provider: string, localOnly: boolean): Promise<{ ok: false; error: string } | null> {
+  opts.jail = undefined;
+  if (!opts.hive) return null;
+  const agentId = opts.hive.id;
+  if (opts.hive.isGod) {
+    if (!bossJailOn(readConfig())) {
+      console.error('[agentJail] the Boss starts unjailed: bossJailEmergencyOff is true in config.json');
+      hive.appendLog({ kind: 'boss-jail-off', agentId });
+      return null;
+    }
+    const refuse = (why: string): { ok: false; error: string } => {
+      const error = bossJailRefusal(why);
+      console.error(`[agentJail] refusing to spawn the Boss: ${error}`);
+      hive.appendLog({ kind: 'boss-jail-refused', agentId, error: why });
+      jailRefusals.refused(agentId, why, Date.now());
+      return { ok: false, error };
+    };
+    if (!jailSupports(provider)) return refuse(`the sandbox does not support provider "${provider}" yet`);
+    const jail = agentJail(agentId, provider, opts.cwd, localOnly, 'boss');
+    if (!jail.ok) return refuse(jail.error);
+    if (!jail.plan.net) return refuse('the Boss plan has no network namespace');
+    const err = await startAgentJailProxy(agentId, opts.id, provider, jail.plan.net.dir, jail.plan.net.loopbackPorts, localOnly);
+    if (err) return refuse(err);
+    opts.jail = jail.plan;
+    const live = liveSessions.get(agentId);
+    if (live) live.jail = jail.plan;
+    return null;
+  }
+  // The merge reviewer is always jailed read-only, listed in sandboxedAgents or not (card 2932).
+  const reviewer = hive.isReviewerAgent?.(agentId) === true || agentId === hive.reviewerId();
+  if (!localOnly && !reviewer && !isJailed(readConfig(), agentId)) return null;
+  if (!jailSupports(provider)) return refuseUnjailableProvider(agentId, opts.hive.name, provider);
+  const jail = agentJail(agentId, provider, opts.cwd, localOnly, reviewer ? 'reviewer' : 'worker');
+  if (!jail.ok) {
+    console.error(`[agentJail] refusing to spawn ${agentId}: ${jail.error}`);
+    hive.appendLog({ kind: 'agent-jail-refused', agentId, error: jail.error });
+    jailRefusals.refused(agentId, jail.error, Date.now());
+    return { ok: false, error: `Agent sandbox: ${jail.error}` };
+  }
+  if (jail.plan.net) {
+    const err = await startAgentJailProxy(agentId, opts.id, provider, jail.plan.net.dir, jail.plan.net.loopbackPorts, localOnly);
+    if (err) {
+      console.error(`[agentJail] refusing to spawn ${agentId}: ${err}`);
+      hive.appendLog({ kind: 'agent-jail-refused', agentId, error: err });
+      jailRefusals.refused(agentId, err, Date.now());
+      return { ok: false, error: `Agent sandbox: ${err}` };
+    }
+  }
+  opts.jail = jail.plan;
+  const liveSession = liveSessions.get(agentId);
+  if (liveSession) liveSession.jail = jail.plan;
+  return null;
 }
 
 /** Only the PTY that started the proxy stops it, so a late exit of a replaced PTY
  *  never cuts off its successor's network. */
 function stopAgentJailProxy(id: string, ptyId: string): void {
-  const entry = jailProxies.get(id);
-  if (!entry || entry.ptyId !== ptyId) return;
-  entry.proxy.close();
-  jailProxies.delete(id);
+  jailProxies.stop(id, ptyId);
 }
 
-async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<{ ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; seedPrompt?: string; kickoff?: string; startDelivered?: boolean }> {
+type AgentSpawnResult = { ok: boolean; held?: boolean; error?: string; refusalCode?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; seedPrompt?: string; kickoff?: string; startDelivered?: boolean; engine?: AgentModelEntry };
+
+/** The hold lifted: re-issue every start it refused, unless the agent is up by now. */
+function replayHeldStarts(): void {
+  for (const h of heldStarts.take((w) => !w.isDestroyed())) {
+    const id = h.opts.hive?.id;
+    if (id && ptyForAgent(id)) continue;
+    void spawnAgentCore(h.opts, h.owner).catch((e) => console.error('[restart-hold] replay failed:', e));
+  }
+}
+
+/** The one spawn-refused log site: a refusal repeated for the same agent and reason logs once (card 1887). */
+function logSpawnRefusal(agentId: string, reason: string): void {
+  // The SDK-agent refusal already wrote its own row in routeSdkAgentSpawn.
+  spawnStallWatch.refusedSpawn(agentId, reason, { audited: reason === SDK_AGENT_SPAWN_REFUSAL });
+}
+
+/** The single door every agent spawn comes through; counted in flight for the restart checks. */
+async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<AgentSpawnResult> {
+  // Every refused pooled spawn, whatever the path, releases its claim; a started one clears its hold (card 1898).
+  const res = await settlePooledSpawn(poolWakeRetry, opts, () => spawnAgentCoreRaw(opts, owner));
+  // A refusal the inner sites already logged is suppressed here by the same once-per-reason limit: one row per refusal.
+  const refusedId = opts.hive?.id ?? opts.id;
+  if (!res.ok) { const why = spawnRefusalReason(res); if (refusedId && why) logSpawnRefusal(refusedId, why); return res; }
+  const id = opts.hive?.id;
+  if (id) {
+    // The refusal is logged above; this reports only an accepted spawn (lime/local's PTY and SessionStart gates).
+    reportSpawnOutcome(spawnStallWatch, {
+      id, ok: true, hasPty: !!ptyForAgent(id), provider: hive.agentProvider?.(id) ?? opts.provider ?? 'claude', agentSpawnId: opts.id,
+      cardId: () => (nextOpenCard(id) as { id?: string } | undefined)?.id ?? '', spawnStallMs: () => liveTimings().spawnStallMs ?? 3 * 60_000
+    });
+  }
+  return res;
+}
+
+/** The counted door: every spawn that reaches the process, and every refusal before it, passes here. */
+async function spawnAgentCoreRaw(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<AgentSpawnResult> {
+  if (opts.hive) explicitWakeDispatches.delete(opts.hive.id);
+  const staleWake = poolWakeError(opts);
+  if (staleWake) return { ok: false, error: staleWake.reason, refusalCode: staleWake.code };
+  // Two Boss sessions must not share the inbox: a PTY Boss waits while its headless SDK wake runs.
+  const bossId = hive.registry().godId;
+  const gate = admitSpawn(opts, owner, {
+    state: () => restartPending.state(),
+    hasMail: (id) => hive.inbox(id).some(mailWakesAgent),
+    cards: (id) => openCards(id, tasksOf(hive.tasks()) as NudgeCard[]),
+    begin: (key) => spawns.begin(key),
+    held: heldStarts,
+    bossHold: bossSpawnHoldFor(bossId, (id) => agentSdkWorker.isActive(id))
+  });
+  if (!gate.release) return refusedGateResult(gate, opts.hive?.id, bossId, (row) => hive.appendLog(row));
+  const release = gate.release;
+  try {
+    const result = await spawnAgentProcess(opts, owner);
+    // A boot resume whose spawn never came up falls back like an engine exit.
+    if (!result.ok && opts.hive) void bootResume.noteExit(opts.hive.id);
+    // The session is up and its fresh start names the agent's first open card: that card is doing now.
+    if (result.ok && opts.hive) {
+      control.sessionStarted(opts.hive.id, sessionWork(opts.hive.id));
+      hive.startedSessionOn(opts.hive.id);
+    }
+    return result;
+  }
+  finally {
+    release();
+    if (opts.poolClaimId && opts.hive && !ptyForAgent(opts.hive.id)) {
+      const id = opts.hive.id;
+      restoreDormancyAfterRefusedSpawn({ pooled: true, id, hasPty: false, agent: hive.registry().agents[id], restorable: roster.read()?.restorable, setDormancy: (r) => hive.setDormancy(r) });
+      syncDormancyWithRoster(false);
+    }
+    checkRestartPending();
+  }
+}
+
+const CREDITS_ONLY_ANCHORS_KV = 'creditsOnly.anchors';
+/** Credits-only refusals already mailed to the Boss (one per agent and reason). */
+const creditsNotices = new CreditsOnlyNotices();
+
+/** Each credits-only agent's engine, set by its first spawn. */
+function creditsOnlyAnchors(): Record<string, EngineEntry> {
+  try { return persist.getKv<Record<string, EngineEntry>>(CREDITS_ONLY_ANCHORS_KV) ?? {}; } catch { return {}; }
+}
+
+function setCreditsOnlyAnchor(id: string, entry: EngineEntry): void {
+  const map = creditsOnlyAnchors();
+  const prev = map[id];
+  if (prev && prev.provider === entry.provider && prev.model === entry.model) return;
+  try { persist.setKv(CREDITS_ONLY_ANCHORS_KV, { ...map, [id]: entry }); } catch { /* DB best-effort */ }
+}
+
+/** The one engine a credits-only agent runs on (its anchor, else its roster engine); null for everyone else. */
+function creditsOnlyEntry(id: string): AgentModelEntry | null {
+  const cfg = readConfig();
+  if (!isCreditsOnly(cfg, id)) return null;
+  const anchor = creditsOnlyAnchors()[id];
+  if (anchor) return { provider: anchor.provider, ...(anchor.model ? { model: anchor.model } : {}) };
+  const snap = roster.read();
+  const rows = [...(Array.isArray(snap?.agents) ? snap.agents : []), ...(Array.isArray(snap?.restorable) ? snap.restorable : [])] as Array<{ id?: unknown; provider?: unknown; command?: unknown; model?: unknown; isGod?: unknown }>;
+  const row = rows.find((r) => r && r.id === id);
+  if (!row) return null;
+  if (row.isGod === true) return { provider: cfg.godProvider ?? 'claude', ...(cfg.godModel ? { model: cfg.godModel } : {}) };
+  const provider = inferAgentProvider(typeof row.command === 'string' ? row.command : undefined, typeof row.provider === 'string' ? row.provider as AgentProvider : undefined);
+  return { provider, ...(typeof row.model === 'string' && row.model ? { model: row.model } : {}) };
+}
+
+/** Why a pin to `entry` is refused for a credits-only agent, or null. */
+function creditsOnlyPinRefusal(id: string, entry: AgentModelEntry): string | null {
+  const fixed = creditsOnlyEntry(id);
+  if (!fixed || sameEngine(fixed, entry)) return null;
+  return `${hive.registry().agents[id]?.name ?? id} is credits-only: it stays on ${entryLabel(fixed)}, so a pin to ${entryLabel(entry)} is refused`;
+}
+
+/** agy stops at "Do you trust the contents of this project?" in a folder it has not seen, and an
+ *  agent's PTY may have no one to answer it. Every antigravity launch, hive or not, lists its launch
+ *  folder (and a hive agent's own scratch folder) as trusted before agy starts. */
+function preTrustAgyLaunch(provider: string, opts: { cwd: string; hive?: { id: string } }): void {
+  if (provider === 'antigravity') ensureAgyWorkspaceTrust([opts.cwd, ...(opts.hive ? [join(hiveScratchRoot(), opts.hive.id)] : [])]);
+}
+
+/** Whether the spawn's engine branch can attach a boot-resume session: the same checks it makes, run before ensureAgent. */
+function bootAttachable(provider: AgentProvider, sessionId: string, cwd: string): boolean {
+  if (isClaudeProvider(provider)) return seedSessionTranscript(cwd, sessionId);
+  const preset = providerPreset(provider);
+  if (preset.resumeFlag) return true;
+  const root = hive.root();
+  return !!preset.resumeSubcommand && !!root && findCodexHomeForSession(sessionId, join(root, 'agents')) !== null;
+}
+
+async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<AgentSpawnResult> {
   // ── cwd INGESTION — expand `~` exactly once, here ───────────────────────────
   // This is the single door every agent spawn comes through (`pty:spawn` IPC and
   // the god-triggered ephemeral-worker watcher), so it is where a user-typed
@@ -2875,10 +3474,71 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   // (claude/codex/grok/agy). Non-Claude providers skip every Claude-only spawn step
   // below. Persist the resolved provider onto opts (+ hive meta) so the registry
   // record and downstream provider-aware steps agree on one value.
-  const provider = inferAgentProvider(opts.command, opts.provider ?? opts.hive?.provider);
+  const cfgLaunch = readConfig();
+  const agentId = opts.hive?.id ?? opts.id;
+  if (cfgLaunch.godModelSelectionRequired && (opts.hive?.isGod === true
+    || hive.registry().agents[agentId]?.isGod === true || agentId === hive.registry().godId)) {
+    const error = 'The saved Boss model was retired and no hosted replacement was configured. Choose a supported model in AI Engines settings before starting the Boss.';
+    logSpawnRefusal(agentId, error);
+    return { ok: false, error };
+  }
+  const localOnly = isLocalOnlyAgent(cfgLaunch, agentId);
+  const requestedProvider = inferAgentProvider(opts.command, opts.provider ?? opts.hive?.provider);
+  const provider = localOnly ? LOCAL_ENTRY.provider : requestedProvider;
+  if (localOnly) {
+    if (!opts.hive || !hive.enabled()) return { ok: false, error: 'Local-only launch requires an active hive agent' };
+    const recipe = localOnlyRecipe({ ...opts, provider: requestedProvider }, hive.registry().agents[agentId]?.provider);
+    if (!recipe) {
+      const error = retiredLocalWorkerRefusal();
+      logSpawnRefusal(agentId, error);
+      return { ok: false, error };
+    }
+    Object.assign(opts, recipe, { shellScript: undefined });
+    const jailed = isJailed(cfgLaunch, agentId, hive.isReviewerAgent?.(agentId) ? agentId : hive.reviewerId()) && jailAvailable();
+    const decision = localOnlyLaunchDecision({
+      agentId, optedIn: true, jailed, provider, model: spawnModelArg(provider, opts.args),
+      ollamaHealthy: false
+    });
+    if (!decision.ok) {
+      logSpawnRefusal(agentId, decision.reason);
+      return { ok: false, error: `Local-only launch refused: ${decision.reason}` };
+    }
+    if (!ptyManager.isCommandAvailable(opts.command)) return { ok: false, error: 'Local-only launch requires a preinstalled Claude Code CLI' };
+  }
+  // An agent enrolled in the agent-sdk engine is woken headless by the scheduler on the Console key;
+  // a PTY here would run the CLI on the subscription, so it is refused and routed to the scheduler.
+  if ((cfgLaunch.agentSdkAgents ?? []).includes(agentId)) {
+    return routeSdkAgentSpawn(agentId, sdkAgentSpawnDeps(agentSdkScheduler, runAgentSdkBeat, (e) => hive.appendLog(e as never), sdkSpawnRefusalLogged));
+  }
+  const hardError = hardLaunchError(opts, provider);
+  if (hardError) return { ok: false, error: hardError };
   const claudeProvider = isClaudeProvider(provider);
   opts.provider = provider;
   if (opts.hive) opts.hive = { ...opts.hive, provider };
+  // Credits-only door: every spawn (pickers, phone pins, limit walks, dormant wakes,
+  // ephemeral requests) arrives here, so one check keeps the agent on its engine.
+  const creditsAgentId = opts.hive?.id ?? opts.id;
+  const creditsOnlyRun = isCreditsOnly(readConfig(), creditsAgentId);
+  // A credits-only Claude run bills the stored Console key; the local model bills nothing.
+  const needsConsoleKey = creditsOnlyRun && claudeProvider && !isLocalModel(spawnModelArg('claude', opts.args));
+  const creditsVerdict = creditsOnlySpawnCheck({
+    creditsOnly: creditsOnlyRun,
+    hiveEnabled: hive.enabled() && !!opts.hive,
+    anchor: creditsOnlyAnchors()[creditsAgentId] ?? null,
+    spawning: { provider, model: spawnModelArg(provider, opts.args) },
+    consoleKeyNeeded: needsConsoleKey,
+    consoleKeyStored: !!integrations.getSecret(providerKeyRef('anthropic'))
+  });
+  if (!creditsVerdict.ok) {
+    const reason = creditsVerdict.reason;
+    hive.appendLog({ kind: 'credits-only-refused', agentId: creditsAgentId, reason });
+    if (creditsNotices.first(creditsAgentId, reason)) {
+      hive.send({ to: 'god', act: 'inform', subject: `${hive.registry().agents[creditsAgentId]?.name ?? creditsAgentId}: credits-only spawn refused`, body: reason, requires_reply: false }, 'harness');
+    }
+    return { ok: false, error: reason };
+  }
+  if (creditsOnlyRun && creditsVerdict.anchor) setCreditsOnlyAnchor(creditsAgentId, creditsVerdict.anchor);
+  creditsNotices.clear(creditsAgentId);
   // Activation-funnel entry (v0.4.6): every spawn REQUEST, so (attempted − spawned)
   // measures the fallout the whole rebuild exists to see. Gated on !noAutoInstall so
   // the missing-CLI relaunch (the only re-entry, index.ts install-exit handler) does
@@ -2901,7 +3561,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   // isn't archived and no worktree is torn down) before the relaunch takes over.
   {
     const bin = opts.command.trim().split(/\s+/)[0] || opts.command;
-    if (bin && !opts.noAutoInstall && !ptyManager.isCommandAvailable(bin)) {
+    if (bin && !localOnly && !opts.noAutoInstall && !ptyManager.isCommandAvailable(bin)) {
       // The installer commands are `npm install -g …`. Probe for npm the same way
       // we probe for the engine CLI, so a no-Node machine gets the node-free rung
       // (or an honest manual hint) instead of watching `npm: not found` scroll by.
@@ -2993,6 +3653,16 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       console.error('[worktree] isolation failed:', e);
     }
   }
+  if (opts.hive) {
+    const own = join(hiveScratchRoot(), opts.hive.id);
+    if (resolve(opts.cwd) === own) { try { mkdirSync(own, { recursive: true }); } catch { /* the pty reports a missing cwd */ } }
+    const refusal = workerCwdRefusal(opts.hive, opts.cwd, Object.values(mergeRepos(hive.root())));
+    if (refusal) {
+      console.error(`[worker-cwd] ${refusal}`);
+      hive.appendLog({ kind: 'worker-cwd-refused', agentId: opts.hive.id, cwd: opts.cwd });
+      return { ok: false, error: refusal };
+    }
+  }
   // Proxy-tier CLIs (qwen/crush) route their LLM traffic through a loopback sidecar
   // whose UPSTREAM is read from the preset's bridge.baseUrlEnv inside hive.ensureAgent.
   // For the local-LLM path, feed the user's configured base URL as that upstream so the
@@ -3013,8 +3683,13 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   let seedPrompt: string | undefined;
   let kickoff: string | undefined;
   let startDelivered = false;
+  // Restart stage 1b: the first spawn after a Camp restart continues the recorded conversation
+  // when it still matches, decided before ensureAgent reads the start prompt (card 2418).
+  const bootTake = opts.hive && hive.enabled() ? await bootResume.take(opts.hive.id, { provider, doingCards: doingCardIds(opts.hive.id), attachable: (sid, cwd) => bootAttachable(provider, sid, cwd ?? opts.cwd) }) : null;
+  const bootSid = bootTake?.resume ? bootTake.sessionId : undefined;
   if (opts.hive && hive.enabled()) {
     try {
+      spawnEffort(opts.hive.id, provider);
       const inj = await hive.ensureAgent(
         { ...opts.hive, cwd: opts.cwd, provider },
         {
@@ -3028,7 +3703,6 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           // Windows floor. Empty when the KG is off (the line isn't emitted then).
           kgCliPath: knowledge.env().KG_CLI,
           theme: readConfig().terminalTheme ?? 'light',
-          effort: spawnEffort(opts.hive.id, provider, spawnModelArg(provider, opts.args), opts.resume !== true && !opts.resumeSessionId, opts.difficulty),
           // W3 — default-MCP consent state + the bundled skills source dir.
           mcpDefaults: readConfig().mcpDefaults,
           skillsDir: skillsResourceDir(),
@@ -3036,14 +3710,19 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
           // the OS sandbox must let it through (empty when memory is off).
           extraWritableDirs: [memory.env().MEMPALACE_PALACE_PATH].filter((p): p is string => !!p),
           sandbox: readConfig().agentSandbox === true,
-          disableBundledSkills: readConfig().workerDisableBundledSkills === true
+          disableBundledSkills: readConfig().workerDisableBundledSkills === true,
+          creditsOnly: isCreditsOnly(readConfig(), opts.hive.id),
+          consoleKeyHelper: needsConsoleKey,
+          ...(bootTake?.resume ? { resumePrompt: bootTake.prompt } : {})
         }
       );
       opts.args = [...(opts.args ?? []), ...inj.args];
+      // A worker starts in its card's clone or scratch folder, never its home folder's project.
+      if (inj.cwd) opts.cwd = inj.cwd;
       // Per-agent sandbox level (registry entry).
       if (provider === 'codex') {
         const cfg = readConfig();
-        const level = codexSandboxLevelFor({ jailed: isJailed(cfg, opts.hive.id), agentSandbox: cfg.agentSandbox === true, stored: hive.codexSandboxOf(opts.hive.id).level });
+        const level = codexSandboxLevelFor({ jailed: spawnsJailed(cfg, opts.hive.id), agentSandbox: cfg.agentSandbox === true, stored: hive.codexSandboxOf(opts.hive.id).level });
         opts.args = applyCodexNetwork(applyCodexSandbox(opts.args, level), level, hive.capabilitiesOf(opts.hive.id).network);
       }
       seedPrompt = inj.seedPrompt;
@@ -3057,7 +3736,19 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       // enterprise knowledge store (both no-ops / empty when their flags are off).
       opts.env = { ...(opts.env ?? {}), ...inj.env, ...memory.env(), ...knowledge.env() };
     } catch (e) {
-      // Hive provisioning is best-effort; never block a spawn on it.
+      // A card with no projects.json entry has nowhere right to start: refuse it loudly.
+      if (e instanceof CardContextError) {
+        console.error(`[hive] ${e.message}`);
+        logSpawnRefusal(opts.hive.id, e.message);
+        return { ok: false, error: e.message };
+      }
+      // A credits-only run that cannot be routed as required never spawns bare.
+      if (localOnly || e instanceof CreditsOnlyRouteError || isCreditsOnly(readConfig(), opts.hive.id)) {
+        const error = e instanceof Error ? e.message : String(e);
+        console.error(`[hive] ${localOnly ? 'local-only' : 'credits-only'} spawn refused: ${error}`);
+        return { ok: false, error };
+      }
+      // Other hive provisioning is best-effort; never block a spawn on it.
       console.error('[hive] ensureAgent failed:', e);
     }
   }
@@ -3120,7 +3811,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
     // actually present (already or after the copy); otherwise fall back to a fresh
     // session rather than launching a `--resume` against a missing id.
     const explicitSid = typeof opts.resumeSessionId === 'string' ? opts.resumeSessionId.trim() : '';
-    const sid = explicitSid || (opts.resume === true ? hive.lastSession(opts.hive.id) : undefined);
+    const sid = explicitSid || bootSid || (opts.resume === true ? hive.lastSession(opts.hive.id) : undefined);
     if (sid && !args.includes('--resume')) {
       if (seedSessionTranscript(opts.cwd, sid)) {
         args.push('--resume', sid);
@@ -3153,7 +3844,7 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
     // resumeSessionId was read ONLY in the Claude branch, so a Codex agent
     // silently ignored it and started a brand-new empty session.
     const typedSid = typeof opts.resumeSessionId === 'string' ? opts.resumeSessionId.trim() : '';
-    const sid = typedSid || (opts.resume === true ? hive.lastSession(opts.hive.id) : undefined);
+    const sid = typedSid || bootSid || (opts.resume === true ? hive.lastSession(opts.hive.id) : undefined);
     if (sid && rf) {
       const args = opts.args ?? [];
       if (!args.includes(rf)) { args.push(rf, sid); opts.args = args; didResume = true; }
@@ -3183,6 +3874,8 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
       }
     }
   }
+  // The transcript check passed at take() but the engine branch could not attach it: the line went to a fresh session.
+  if (bootSid && !didResume && opts.hive) hive.appendLog({ kind: 'restart-resume-attach-miss', level: 'error', agentId: opts.hive.id, provider, sessionId: bootSid });
   if (opts.requireResume === true && !didResume) {
     return {
       ok: false,
@@ -3194,12 +3887,19 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   // live terminal means active — ensureAgent above already cleared `archived`.
   if (opts.hive?.id) {
     ptyToAgent.set(opts.id, opts.hive.id);
-    liveSessions.set(opts.hive.id, { atMs: Date.now(), provider: opts.provider ?? 'claude', cwd: opts.cwd });
+    try { agentJobManager.markSessionStarted(opts.hive.id); } catch { /* best-effort */ }
+    const spawnedProvider = opts.provider ?? 'claude';
+    liveSessions.set(opts.hive.id, {
+      atMs: Date.now(), provider: spawnedProvider, cwd: opts.cwd, codexHome: opts.env?.CODEX_HOME,
+      spawned: { provider: spawnedProvider, model: spawnModelArg(spawnedProvider, opts.args) },
+    });
+    confirmedModels.delete(opts.hive.id);
     // Worker inbox-wake watchdog (#151): boot grace starts at spawn so the
     // initial orientation prompt is never mistaken for an idle agent.
     workerWake.noteSpawn(opts.id);
     try {
-      const cards = openCards(opts.hive.id, tasksOf(hive.tasks()) as NudgeCard[]);
+      // The session's one card is the one its start prompt names (card 2478), so the gate and the prompt agree.
+      const cards = putPickedFirst(openCards(opts.hive.id, tasksOf(hive.tasks()) as NudgeCard[]), hive.sessionCardOf(opts.hive.id));
       todoNudger.begin(opts.hive.id, cards.map((c) => String(c.id)), cards.filter((c) => c.status === 'doing').map((c) => String(c.id)));
     }
     catch { todoNudger.forget(opts.hive.id); }
@@ -3218,6 +3918,8 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   if (Object.keys(nonInteractiveEnv).length > 0) {
     opts.env = { ...(opts.env ?? {}), ...nonInteractiveEnv };
   }
+  if (opts.hive && claudeProvider) opts.env = { ...opts.env, DISABLE_AUTOUPDATER: '1' };
+  if (opts.hive && provider === 'antigravity') opts.env = { ...opts.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
   // ── BYOK keys + per-provider config for the non-Claude CLI engines (v0.3.1) ──
   // OpenCode / Crush / pi / qwen read BYOK API keys from standard env vars and, for
   // the local-LLM path, a per-provider base URL. Keys are write-only in the broker
@@ -3226,26 +3928,12 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   if (opts.hive && (provider === 'opencode' || provider === 'crush' || provider === 'pi' || provider === 'qwen')) {
     const cfg = readConfig();
     const extra: Record<string, string> = {};
-    // 1) BYOK keys — LEAST-PRIVILEGE (Pam/Jim NIT-2): inject ONLY the key for the
-    //    spawned model's provider prefix when we can identify it; fall back to all
-    //    stored keys when the model/prefix is unknown (default model, qwen slugs,
-    //    custom). Reduces the blast radius vs handing every CLI all keys.
+    // 1) BYOK keys, least privilege: only the key the spawned model's provider prefix
+    //    names; a model with no readable prefix gets none (backendKeys.ts).
     const modelIdx = (opts.args ?? []).indexOf('--model');
     const modelSlug = modelIdx >= 0 ? (opts.args?.[modelIdx + 1] ?? '') : '';
     const prefix = modelSlug.includes('/') ? modelSlug.split('/')[0].toLowerCase() : '';
-    const PREFIX_BACKEND: Record<string, string> = {
-      anthropic: 'anthropic', openai: 'openai', google: 'google', gemini: 'google', groq: 'groq', openrouter: 'openrouter'
-    };
-    const scoped = PREFIX_BACKEND[prefix];
-    const backends = scoped ? [scoped] : Object.keys(BACKEND_KEY_ENV);
-    for (const backend of backends) {
-      const key = integrations.getSecret(providerKeyRef(backend));
-      if (!key) continue;
-      extra[BACKEND_KEY_ENV[backend]] = key;
-      // OpenCode/AI-SDK's Google provider reads GOOGLE_GENERATIVE_AI_API_KEY, not
-      // GEMINI_API_KEY — inject both so google/* authenticates (Jim NIT #1).
-      if (backend === 'google') extra.GOOGLE_GENERATIVE_AI_API_KEY = key;
-    }
+    Object.assign(extra, backendKeyEnvFor(modelSlug, integrations.getSecret));
     // 2) Floor auto-state for pi's bundled extension auto-allow (guardrail #5): it
     //    only auto-approves tool calls when this is '1' (i.e. floor auto mode on).
     extra.HIVE_AUTO_APPROVE = cfg.autoMode ? '1' : '0';
@@ -3269,33 +3957,63 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
     }
     opts.env = { ...(opts.env ?? {}), ...extra };
   }
-  // Apply after model selection and hive injection so every launch path gets the worker cap.
-  opts.env = { ...(opts.env ?? {}), ...workerContextEnv(provider, opts.hive?.isGod, opts.hive?.id ?? opts.id) };
-  // A jailed agent that cannot be jailed is refused rather than spawned with full access.
-  opts.jail = undefined;
-  if (opts.hive && isJailed(readConfig(), opts.hive.id)) {
-    if (!jailSupports(provider)) return refuseUnjailableProvider(opts.hive.id, opts.hive.name, provider);
-    const jail = agentJail(opts.hive.id, provider, opts.cwd);
-    if (!jail.ok) {
-      console.error(`[agentJail] refusing to spawn ${opts.hive.id}: ${jail.error}`);
-      hive.appendLog({ kind: 'agent-jail-refused', agentId: opts.hive.id, error: jail.error });
-      jailRefusals.refused(opts.hive.id, jail.error, Date.now());
-      return { ok: false, error: `Agent sandbox: ${jail.error}` };
-    }
-    if (jail.plan.net) {
-      const err = await startAgentJailProxy(opts.hive.id, opts.id, provider, jail.plan.net.dir, jail.plan.net.loopbackPorts);
-      if (err) {
-        console.error(`[agentJail] refusing to spawn ${opts.hive.id}: ${err}`);
-        hive.appendLog({ kind: 'agent-jail-refused', agentId: opts.hive.id, error: err });
-        jailRefusals.refused(opts.hive.id, err, Date.now());
-        return { ok: false, error: `Agent sandbox: ${err}` };
-      }
-    }
-    opts.jail = jail.plan;
+  // Apply after model selection and hive injection so every launch path gets the worker cap,
+  // and the Boss's own CLI compacts at the Boss budget (the hourly /compact tick alone let it run past it).
+  Object.assign(opts, contextLaunch(opts, provider, contextRule('compact')));
+  if (localOnly !== isLocalOnlyAgent(readConfig(), agentId)) {
+    return { ok: false, error: 'Local-only policy changed during launch. Retry the launch.' };
   }
-  const res = ptyManager.spawn(opts, owner);
+  if (localOnly) {
+    opts.args = localSpawnArgs(opts.args ?? [], undefined, localProfileForAgent({ isGod: opts.hive?.isGod, localOnly: true }));
+    opts.env = { ...(opts.env ?? {}), ...localSpawnEnv(true) };
+  }
+  // A jailed agent that cannot be jailed is refused rather than spawned with full access.
+  const jailRefusal = await applyAgentJail(opts, provider, localOnly);
+  if (jailRefusal) return jailRefusal;
+  const retiredLocalLaunch = claudeProvider && isLocalModel(spawnModelArg('claude', opts.args));
+  if (retiredLocalLaunch) {
+    const error = 'The triage-local trial has ended; choose a supported engine.';
+    if (opts.hive) logSpawnRefusal(opts.hive.id, error);
+    return { ok: false, error };
+  }
+  // Last env layer: the Console key from the main-process broker, under the name the
+  // agent's apiKeyHelper prints, and no other credential. Never logged or mailed.
+  if (needsConsoleKey) {
+    opts.env = creditsOnlyClaudeEnv(opts.env, integrations.getSecret(providerKeyRef('anthropic')) ?? '');
+  }
+  // Provisioning can yield while the board, reservation or provider reading changes.
+  const finalHardError = hardLaunchError(opts, provider);
+  const poolRefusal = finalHardError ? undefined : poolWakeError(opts);
+  const launchError = finalHardError ?? poolRefusal?.reason;
+  if (launchError) {
+    if (opts.jail?.net && opts.hive) stopAgentJailProxy(opts.hive.id, opts.id);
+    return { ok: false, error: launchError, refusalCode: poolRefusal?.code };
+  }
+  // Register before the child can emit its first hook, so a fast SessionStart
+  // cannot outrun the lifecycle observer.
+  clearPoolStartupTimer(opts.id);
+  const poolSpawnRecord = opts.poolClaimId && opts.hive
+    ? poolStartupLifecycle.spawned({ agentId: opts.hive.id, claimId: opts.poolClaimId, ptyId: opts.id, spawnedAt: Date.now() })
+    : undefined;
+  if (poolSpawnRecord) opts.env = { ...opts.env, [POOL_LAUNCH_ENV]: poolSpawnRecord.launchId };
+  preTrustAgyLaunch(provider, opts);
+  const res = ptyManager.spawn({ ...opts, creditsOnly: creditsOnlyRun, localOnly }, owner);
+  if (poolSpawnRecord) {
+    if (res.ok) {
+      logPoolStartup(poolSpawnRecord);
+      if (poolStartupLifecycle.hasPending(poolSpawnRecord)) armPoolStartupTimer(poolSpawnRecord, POOL_STARTUP_OBSERVATION_MS);
+    } else {
+      const { agentId, claimId, ptyId } = poolSpawnRecord;
+      poolStartupLifecycle.discard(agentId, ptyId);
+      logPoolStartup(poolStartupLifecycle.spawnError({ agentId, claimId, reason: 'spawn_error', at: Date.now() }));
+    }
+  }
   if (!res.ok && opts.jail?.net && opts.hive) stopAgentJailProxy(opts.hive.id, opts.id);
-  if (res.ok && opts.hive) jailRefusals.spawned(opts.hive.id);
+  if (res.ok && opts.hive) {
+    jailRefusals.spawned(opts.hive.id);
+    if (limitWaits.get(opts.hive.id)?.reason) limitWaits.delete(opts.hive.id);
+  }
+  if (res.ok && opts.hive && bootSid) bootResume.launched(opts.hive.id);
   if (res.ok) analytics.track('agent_spawned', { provider });
   else analytics.track('agent_spawn_failed', { provider, reason: spawnFailReason(res.error) });
   syncKeepAwake(); // arm the power-save blocker while ≥1 agent PTY is alive (#18)
@@ -3306,12 +4024,21 @@ async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebConten
   const worktreePath = worktreePaths.get(opts.id);
   // `cwd` echoes back the TILDE-EXPANDED absolute path so the renderer's agent
   // record matches what the registry and the PTY actually used.
-  return { ...res, cwd: opts.cwd, ...(worktreePath ? { worktreePath } : {}), ...(resumeNotFound ? { resumeNotFound: true } : {}), ...(didResume ? { resumed: true } : {}), ...(seedPrompt ? { seedPrompt } : {}), ...(kickoff && !didResume ? { kickoff } : {}), ...(startDelivered ? { startDelivered } : {}) };
+  return { ...res, cwd: opts.cwd, ...(localOnly ? { engine: LOCAL_ENTRY } : {}), ...(worktreePath ? { worktreePath } : {}), ...(resumeNotFound ? { resumeNotFound: true } : {}), ...(didResume ? { resumed: true } : {}), ...(seedPrompt ? { seedPrompt } : {}), ...(resultKickoff({ kickoff, didResume, bootResumed: !!bootSid && didResume }) ? { kickoff } : {}), ...(startDelivered ? { startDelivered } : {}) };
 }
 ipcMain.handle('pty:write', (_evt, id: string, data: string) => {
   if (typeof id !== 'string' || typeof data !== 'string') return { ok: false, error: 'invalid args' };
-  todoNudger.noteInput(ptyToAgent.get(id), data);
-  return ptyManager.write(id, data);
+  const agentId = ptyToAgent.get(id);
+  todoNudger.noteInput(agentId, data);
+  const result = ptyManager.write(id, data);
+  if (result.ok && agentId && liveSessions.get(agentId)?.provider === 'codex'
+      && hive.isGod(agentId) && data && isTerminalUserInput(data)) {
+    // A Stop or renderer reload can arrive while someone is still typing.
+    // Keep only the fact that input is pending, and never edit the draft.
+    if (data === '\r' || data === '\n' || data === '\x15') bossCodexDraftPtys.delete(id);
+    else bossCodexDraftPtys.add(id);
+  }
+  return result;
 });
 ipcMain.handle('pty:resize', (_evt, id: string, cols: number, rows: number) => {
   if (typeof id !== 'string' || typeof cols !== 'number' || typeof rows !== 'number') return { ok: false, error: 'invalid args' };
@@ -3323,6 +4050,10 @@ ipcMain.handle('pty:redraw', (_evt, id: string) => {
 });
 ipcMain.handle('pty:kill', (_evt, id: string) => {
   if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
+  const agentId = ptyToAgent.get(id);
+  if (agentId) {
+    try { agentJobManager.markSessionEnded(agentId); } catch { /* best-effort */ }
+  }
   // Kill the process, then run the shared lifecycle teardown (archive the agent,
   // remove its isolated worktree, drop the maps). teardownPty is idempotent, so
   // node-pty firing onExit once the child actually dies is a harmless no-op.
@@ -3440,11 +4171,17 @@ ipcMain.handle('integrations:remove', (_evt, payload: unknown) => {
 // can SET a key and ASK whether one is set (boolean) — it can never read the
 // plaintext back. Keys are materialized MAIN-ONLY at spawn (spawnAgentCore). Base
 // URLs are non-secret and ride HarnessConfig.providerBaseUrls (normal config save).
+ipcMain.handle('credits:line', () => creditsLedger.line());
+ipcMain.handle('credits:setAnchor', (_evt, p: { balanceUsd?: unknown; expiresOn?: unknown }) =>
+  creditsLedger.setAnchor(Number(p?.balanceUsd), typeof p?.expiresOn === 'string' ? p.expiresOn : undefined));
+ipcMain.handle('creditsCard:run', (_evt, req: unknown) => creditsCardRunner.run(req));
+ipcMain.handle('creditsCard:status', (_evt, cardId?: unknown) =>
+  typeof cardId === 'string' && cardId.trim() ? creditsCardRunner.status(cardId.trim()) : creditsCardRunner.allStatuses());
 ipcMain.handle('providerKey:set', (_evt, payload: unknown) => {
   const p = (payload ?? {}) as { backend?: unknown; key?: unknown };
-  if (typeof p.backend !== 'string' || !(p.backend in BACKEND_KEY_ENV)) return { ok: false, error: 'unknown backend' };
-  if (typeof p.key !== 'string' || !p.key) return { ok: false, error: 'key required' };
-  return integrations.setSecret(providerKeyRef(p.backend), p.key);
+  if (typeof p.backend !== 'string') return { ok: false, error: 'unknown backend' };
+  if (typeof p.key !== 'string') return { ok: false, error: 'key required' };
+  return setBackendKey(integrations.setSecret, p.backend, p.key);
 });
 ipcMain.handle('providerKey:has', (_evt, backend: unknown) =>
   typeof backend === 'string' ? integrations.hasSecret(providerKeyRef(backend)) : false);
@@ -3523,8 +4260,7 @@ ipcMain.handle('config:update', (_evt, patch: Partial<HarnessConfig>) => {
     else patch = { ...patch, modelTiers: v.tiers };
   }
   const next = writeConfig(patch);
-  exportWorkspaceRoot(next);
-  exportHumanName(next);
+  exportWorkspaceRoot(next, process.env, LAUNCH_WORKSPACE_ROOT);
   // Live opt-in/out from Settings → Privacy (TELEMETRY.md).
   if (typeof patch?.telemetryEnabled === 'boolean') analytics.setEnabled(patch.telemetryEnabled);
   // Activation funnel (v0.4.6): onboarding just finished (false → true) — the top of
@@ -3542,6 +4278,48 @@ ipcMain.handle('config:update', (_evt, patch: Partial<HarnessConfig>) => {
     try { bootstrapHiveServices(); } catch (e) { console.error('[hive] bootstrap after onboarding:', e); }
   }
   return next;
+});
+/** Read-only: which agents run headless on the agent-sdk engine and which wakes are running now. */
+ipcMain.handle('agent-sdk:transcript', (_e, agentId: string) => agentSdkScheduler.transcriptOf(String(agentId)));
+ipcMain.handle('agent-sdk:state', () => sdkStateSnapshot(sdkEnrolledNow(), agentSdkScheduler, Date.now(), SDK_WAKE_STALL_MS));
+/** The user's Stop on a running or stalled headless wake: aborts the SDK run; the fleet row returns to idle. */
+ipcMain.handle('agent-sdk:stop', (_evt, agentId: unknown) => ({ ok: typeof agentId === 'string' && agentSdkScheduler.stop(agentId) }));
+ipcMain.handle('agent-sdk:create', async (_evt, raw: unknown) => {
+  const input = (raw && typeof raw === 'object' ? raw : {}) as { name?: unknown; cwd?: unknown; role?: unknown; capabilities?: unknown; model?: unknown };
+  if (typeof input.name !== 'string' || !input.name.trim() || typeof input.cwd !== 'string' || !input.cwd.trim()) {
+    return { ok: false, error: 'Enter an agent name and project folder.' };
+  }
+  if (!integrations.hasSecret(providerKeyRef('anthropic'))) {
+    return { ok: false, error: 'Add an Anthropic API key in Settings → Connections before creating an Agent SDK worker. No Claude Code subscription worker was created.' };
+  }
+  if (!hive.enabled()) return { ok: false, error: 'Enable the hive in Settings before creating an Agent SDK worker.' };
+  const requestedId = `${input.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-')}-${Date.now().toString(36)}`;
+  try {
+    const meta: AgentMeta = {
+      id: requestedId, name: input.name.trim(), provider: 'claude', cwd: input.cwd,
+      role: typeof input.role === 'string' ? input.role : undefined,
+      capabilities: Array.isArray(input.capabilities) ? input.capabilities.filter((v): v is string => typeof v === 'string') : undefined
+    };
+    await hive.ensureAgent(meta, {
+      mcpDefaults: readConfig().mcpDefaults,
+      campConfigPath: configPath()
+    });
+    const agentId = hive.registry().agents[requestedId]?.id ?? requestedId;
+    const current = readConfig();
+    const enrolled = current.agentSdkAgents ?? [];
+    writeConfig({
+      agentSdkAgents: [...enrolled, ...(enrolled.includes(agentId) ? [] : [agentId])],
+      ...(typeof input.model === 'string' && input.model.trim()
+        ? { agentSdkModels: { ...(current.agentSdkModels ?? {}), [agentId]: input.model.trim() } }
+        : {})
+    });
+    // The enrolled id is picked up by the existing agentSdkScheduler wake path.
+    runAgentSdkBeat();
+    return { ok: true, agentId, cwd: hive.registry().agents[agentId]?.cwd ?? input.cwd };
+  } catch (e) {
+    console.error('[agent-sdk] Add Agent enrollment failed:', e);
+    return { ok: false, error: `Agent SDK enrollment failed: ${e instanceof Error ? e.message : String(e)}. No subscription worker was started.` };
+  }
 });
 ipcMain.handle('config:setAgentTokenCap', (_evt, agentId: unknown, tokenCap: unknown) =>
   setAgentTokenCap(agentId, tokenCap)
@@ -3626,7 +4404,7 @@ ipcMain.handle('config:changeHome', async (_evt, payload: unknown) => {
   allowQuit = true;
   writeConfig({ harnessHome: newHome });
   try { ptyManager.killAll(); } catch (e) { console.error('[changeHome] killAll:', e); }
-  app.relaunch();
+  relaunchCamp({ appImage: process.env.APPIMAGE, args: process.argv.slice(1), pid: process.pid, app, launchAfterExit: launchAppImageAfterExit });
   app.exit(0);
   return { ok: true as const }; // unreachable (process exits) — typed for the renderer
 });
@@ -3807,7 +4585,7 @@ ipcMain.handle('git:checkout', async (_evt, cwd: unknown, ref: unknown, detach: 
 // IPC could resolve, so the read is `ipcMain.on` + `returnValue` — one blocking
 // round trip at boot, in exchange for the roster being correct on first paint
 // instead of flashing an empty floor and then filling in.
-// (`roster` itself is constructed earlier so HookServer can read standing goals.)
+// (`roster` itself is constructed earlier, beside the hook server.)
 ipcMain.on('roster:readSync', (evt) => { evt.returnValue = roster.read(); });
 ipcMain.on('config:homeSync', (evt) => { evt.returnValue = readConfig().harnessHome ?? null; });
 ipcMain.handle('roster:read', () => roster.read());
@@ -3922,11 +4700,35 @@ function ensurePhoneServer(): void {
   const started = startPhoneServer({
     pagePath: () => readConfig().campPhonePagePath,
     token: phoneToken,
+    saveBackendKey: (backend, key) => setBackendKey(integrations.setSecret, backend, key),
     state: phoneState,
     activity: (id) => ({ actionSince: actionSince(id), lastOutputAt: ptyManager.lastOutputAt(phonePty(id)) }),
+    sessionCard: (id) => liveSessionCard(id),
     transcript: (id) => ptyManager.scrollback(phonePty(id)),
+    sdk: () => sdkStateSnapshot(sdkEnrolledNow(), agentSdkScheduler, Date.now(), SDK_WAKE_STALL_MS),
+    transcriptGeometry: (id) => ptyManager.geometry(phonePty(id)),
+    sessionTranscript: (id) => {
+      const session = liveSessions.get(id);
+      if (!session) return null;
+      const { provider, cwd } = session;
+      const sid = hive.registry().agents[id]?.sessionId;
+      if (provider === 'antigravity') {
+        const path = sid && agyConversationDb(sid);
+        return path ? { provider, path } : null;
+      }
+      if (provider === 'codex' && !sid) return null;
+      const path = agentSessionLog(id, provider, cwd);
+      if (!path) return null;
+      // A replacement PTY may appear before its first hook updates the session id.
+      try { if (statSync(path).mtimeMs < session.atMs) return null; } catch { return null; }
+      if (provider === 'codex' || provider === 'claude') return { provider, path };
+      return null;
+    },
     tasks: () => hive.tasks(),
     patchTask: (id, patch) => hive.enabled() && hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>),
+    addTask: (card) => hive.enabled() && hive.addTask(card as unknown as HiveTask),
+    projects: () => getValidProjects(hive.root() ?? undefined),
+    godId: () => hive.registry().godId ?? 'god',
     markResultsSeen: () => (hive.enabled() ? hive.markResultsSeen() : 0),
     sendToGod: (subject, body) => { if (hive.enabled()) hive.send({ to: 'god', act: 'inform', subject, body }, 'human'); },
     routeAnswer: (taskId, q, a) => { if (hive.enabled()) hive.routeHumanAnswer(taskId, q, a); },
@@ -3951,11 +4753,21 @@ function ensurePhoneServer(): void {
       if (refresh) await runtimeModelCatalog();
       const a = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((x) => x.id === id);
       if (!a) return null;
-      const label = (e: AgentModelEntry) => ({ provider: e.provider, ...(e.model ? { model: e.model } : {}), label: entryLabel(e) });
+      const label = (e: AgentModelEntry) => ({
+        provider: e.provider, ...(e.model ? { model: e.model } : {}),
+        label: sameEntry(e, LOCAL_ENTRY) ? LOCAL_MODEL_LABEL : entryLabel(e)
+      });
       return { current: label(a.current), choices: switchChoices(id).map(label) };
     },
     switchModel: (id, entry, confirmBoss) => modelSwitcher.switchAgentModel(id, entry as AgentModelEntry, 'phone', { confirmBoss }),
     modelSwitching: (id) => modelSwitcher.status(id),
+    restartPending: () => restartPending.state(),
+    setRestartPending: (on, kind) => on
+      ? setRestartPending('lime', kind)
+      : (restartPending.cancel('lime') ? { ok: true } : { ok: false, error: 'No Camp restart or shutdown is pending.' }),
+    agentJobs: () => agentJobManager.sync(),
+    jobKillNotice: (id) => agentJobManager.getNotice(id),
+    clearAgentJobs: (id) => agentJobManager.clearJobs(id, { source: 'phone' }),
     agentTier: (id) => {
       const a = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((x) => x.id === id);
       if (!a) return null;
@@ -3971,80 +4783,74 @@ function ensurePhoneServer(): void {
 }
 ipcMain.handle('phone:link', () => (phoneUrl ? `${phoneUrl}#${phoneToken()}` : null));
 
-// Per-agent provider effort (see shared/effort.ts). Main owns it so every
-// spawn path picks it up in one place; the renderer only reads and sets it.
-const AGENT_EFFORT_KV = 'agent.effort';
-function effortMap(provider = 'claude'): Record<string, EffortLevel> {
-  try {
-    const m = persist.getKv(provider === 'codex' ? 'agent.codexEffort' : AGENT_EFFORT_KV);
-    return m && typeof m === 'object' ? m as Record<string, EffortLevel> : {};
-  } catch { return {}; }
-}
-function agentEffort(id: string, provider = 'claude'): EffortLevel | undefined {
-  if (provider !== 'claude' && provider !== 'codex') return undefined;
-  const e = effortMap(provider)[id];
-  return isEffortLevel(e) ? e : undefined;
-}
-/** Each agent's difficulty at its last fresh start, so a resumed session keeps the
- *  effort it was launched at rather than taking the cards open now. */
-const SESSION_DIFFICULTY_KV = 'agent.sessionDifficulty';
-function sessionDifficulties(): Record<string, Difficulty> {
-  try {
-    const m = persist.getKv(SESSION_DIFFICULTY_KV);
-    return m && typeof m === 'object' ? m as Record<string, Difficulty> : {};
-  } catch { return {}; }
-}
 /** The agent's next open card, the one a fresh start works on. */
 function forCardOf(agentId: string): { id: string; sendBacks?: number; escalation?: Escalation } | undefined {
-  const next = openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[])[0] as { id?: string; sendBacks?: number; difficulty?: unknown; escalation?: unknown } | undefined;
+  const next = sessionCard(agentId) as (NudgeCard & { id?: string; sendBacks?: number; escalation?: unknown }) | undefined;
   if (!next?.id) return undefined;
-  const escalation = cardEscalation(next);
+  const { escalation } = cardWalkFields(next);
   return { id: next.id, sendBacks: next.sendBacks, ...(escalation ? { escalation } : {}) };
 }
-/** The card the fresh start prompt will name first owns this session's difficulty. */
+/** The current step of the card the fresh start prompt will name first owns this
+ *  session's difficulty: the step's own, else the card's. */
 function cardDifficulty(agentId: string): Difficulty | undefined {
-  const next = openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[])[0];
-  return isDifficulty(next?.difficulty) ? next.difficulty : undefined;
+  return cardWalkFields(sessionCard(agentId)).difficulty;
 }
-/** The card the fresh start prompt will name first owns this session's work kind. */
-function cardKind(agentId: string): WorkKind | undefined {
-  const next = openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[])[0];
-  return isWorkKind(next?.kind) ? next.kind : undefined;
+/** The card the fresh start prompt will name first. */
+function nextOpenCard(agentId: string): NudgeCard | undefined {
+  return openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[])[0];
 }
-/** Effort for a spawn: a fresh one takes `requested` (a spawn-request's) or the agent's
- *  next open card and records it; a resume reuses what its fresh start recorded. */
-function spawnEffort(id: string, provider: string, model: string | undefined, fresh: boolean, requested?: Difficulty): EffortLevel | undefined {
-  const level = spawnEffortUnrecorded(id, provider, model, fresh, requested);
-  spawnedEffort.set(id, level ?? 'default');
+/** The card this session is woken to work: the first one its start prompt names, so the model
+ *  pick and the prompt read one card (card 2271). Undefined when only mail woke it. */
+function sessionCard(agentId: string): NudgeCard | undefined {
+  return sessionCards(agentId, tasksOf(hive.tasks()) as Array<NudgeCard & WakeTask>, hive.inbox(agentId))[0];
+}
+/** The card a running session was started on: a live terminal's start-prompt card, or a running SDK
+ *  wake's card. An ended session has none, so the floor falls back to sessionCards (card 2279). */
+function liveSessionCard(agentId: string): string | undefined {
+  if (ptyForAgent(agentId)) return hive.sessionCardOf(agentId);
+  return agentSdkScheduler.isRunning(agentId) ? (agentSdkScheduler.progressOf(agentId)?.cardId ?? undefined) : undefined;
+}
+function liveSessionCardMap(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const id of new Set([...Object.keys(hive.sessionCardMap()), ...sdkEnrolledNow()])) {
+    const card = liveSessionCard(id);
+    if (card) out[id] = card;
+  }
+  return out;
+}
+/** That card's current step owns this session's work kind; null with no open card. */
+function cardStep(agentId: string): CurrentStep | null {
+  const next = sessionCard(agentId);
+  return next ? currentStep(next) : null;
+}
+/** The effort a spawn launches at, the value hive writes into the session's settings and argv;
+ *  recorded for the ledger rows written after the spawn. */
+function spawnEffort(id: string, provider: string): EffortLevel | undefined {
+  const level = launchEffort(provider);
+  spawnedEffort.set(id, ledgerEffort(provider));
   return level;
 }
 /** The effort each session last launched at, for the ledger rows written after the spawn. */
 const spawnedEffort = new Map<string, string>();
-function spawnEffortUnrecorded(id: string, provider: string, model: string | undefined, fresh: boolean, requested?: Difficulty): EffortLevel | undefined {
-  const own = agentEffort(id, provider);
-  const map = sessionDifficulties();
-  if (!fresh) return difficultyEffort(map[id], provider, model, own);
-  const d = requested ?? cardDifficulty(id);
-  if (map[id] !== d) {
-    if (d) map[id] = d; else delete map[id];
-    try { persist.setKv(SESSION_DIFFICULTY_KV, map); } catch { /* DB best-effort */ }
-  }
-  return difficultyEffort(d, provider, model, own);
-}
+/** The live session whose run is open on a card, per agent; closed when its PTY is torn down. */
+const ptyRunSessions = new Map<string, string[]>();
 /** The model a spawn's argv selects, through the provider's model flag. */
+/** Writes the camp-only copy of the launch's MCP file beside it; undefined when it has none. */
+function writeLocalMcpConfig(args: readonly string[]): string | undefined {
+  const src = args.find((a) => a.startsWith('--mcp-config='))?.slice('--mcp-config='.length);
+  if (!src) return undefined;
+  try {
+    const out = join(dirname(src), 'mcp.local.json');
+    writeFileSync(out, JSON.stringify(localMcpConfig(JSON.parse(readFileSync(src, 'utf8')))));
+    return out;
+  } catch { return undefined; }
+}
+
 function spawnModelArg(provider: string, args: readonly string[] | undefined): string | undefined {
   const flag = providerPreset(provider as AgentProvider).modelFlag;
   const at = flag && args ? args.indexOf(flag) : -1;
   return at >= 0 ? args?.[at + 1] : undefined;
 }
-ipcMain.handle('agent:getEfforts', (_evt, provider = 'claude') => effortMap(provider));
-ipcMain.handle('agent:setEffort', (_evt, id: unknown, effort: unknown, provider = 'claude') => {
-  if (typeof id !== 'string' || !id) return false;
-  if (provider !== 'claude' && provider !== 'codex') return false;
-  const map = effortMap(provider);
-  if (isEffortLevel(effort)) map[id] = effort; else delete map[id];
-  try { persist.setKv(provider === 'codex' ? 'agent.codexEffort' : AGENT_EFFORT_KV, map); return true; } catch { return false; }
-});
 
 ipcMain.handle('roster:write', (evt, snap: unknown) => {
   if (isDesktopSender(evt.sender)) return { ok: true, skipped: 'desktop mirror' };
@@ -4070,8 +4876,8 @@ ipcMain.handle('hive:getWorkspace', (_evt, id: unknown) =>
 ipcMain.handle('hive:setWorkspace', (evt, id: unknown, patch: unknown) => {
   if (isDesktopSender(evt.sender)) return { ok: false, error: 'Edit the workspace from the main window' };
   if (typeof id !== 'string' || !id || !patch || typeof patch !== 'object') return { ok: false, error: 'Invalid workspace request' };
-  const p = patch as { cwd?: unknown; extraDirs?: unknown; unity?: unknown; network?: unknown; mcp?: unknown };
-  return hive.setWorkspace(id, { cwd: p.cwd, extraDirs: p.extraDirs, unity: p.unity, network: p.network, mcp: p.mcp });
+  const p = patch as { cwd?: unknown; extraDirs?: unknown; unity?: unknown; mcp?: unknown };
+  return hive.setWorkspace(id, { cwd: p.cwd, extraDirs: p.extraDirs, unity: p.unity, mcp: p.mcp });
 });
 ipcMain.handle('hive:getCodexSandbox', (_evt, id: unknown) =>
   typeof id === 'string' && id ? hive.codexSandboxOf(id) : null);
@@ -4084,10 +4890,73 @@ ipcMain.handle('hive:setAgentHold', (_evt, id: unknown, hold: unknown) => {
 });
 ipcMain.handle('hive:board', () => hive.board());
 ipcMain.handle('hive:tasks', () => hive.tasks());
+ipcMain.handle('hive:tasksSince', (_evt, knownVersion: unknown) => hive.tasksSince(knownVersion));
+/** Each live session's card (the model pick's card), for the floor's "working on" strip (card 2273). */
+ipcMain.handle('hive:sessionCards', () => liveSessionCardMap());
+/** Startup delay before adopting jobs a previous Camp process left running, off the boot path. */
+const AGENT_JOB_ADOPT_DELAY_MS = 10_000;
+/** Tracks live & surviving orphaned background jobs, manual clear, and runaway guard (card 2282 + card 2339). */
+const agentJobManager = createAgentJobManager({
+  liveRoots: () => {
+    const roots = new Map<string, number>();
+    for (const p of ptyManager.list()) {
+      const agentId = ptyToAgent.get(p.id);
+      if (agentId && p.pid) roots.set(agentId, p.pid);
+    }
+    return roots;
+  },
+  cardForAgent: (agentId) => liveSessionCard(agentId) ?? null,
+  appendLog: (ev) => {
+    if (hive.enabled()) hive.appendLog(ev as unknown as Record<string, unknown>);
+  },
+  // The shared card-note primitive: one synchronous read and write of the current ledger.
+  noteCard: (cardId, note) => {
+    if (hive.enabled()) hive.appendCardNote(cardId, note);
+  },
+  onKillNotice: (notice) => {
+    liveWebContents()?.send('hive:agentJobKilled', notice);
+  }
+});
+const agentJobRunawayTimer = setInterval(() => {
+  void agentJobManager.sweepRunaways().catch(() => { /* best-effort */ });
+}, 30_000);
+agentJobRunawayTimer.unref?.();
+// Jobs that outlived the previous Camp process show on their tiles and are on the guard's clock again.
+const agentJobAdoptTimer = setTimeout(() => {
+  try { agentJobManager.adoptOrphans(); } catch { /* best-effort */ }
+}, AGENT_JOB_ADOPT_DELAY_MS);
+agentJobAdoptTimer.unref?.();
+
+/** Live & orphaned background jobs per agent (card 2282 + card 2339). Single /proc snapshot per poll. */
+ipcMain.handle('hive:agentJobs', (): Record<string, AgentJob[]> => {
+  if (process.platform !== 'linux') return {};
+  return agentJobManager.sync();
+});
+/** Each agent's current runaway-guard notice; tiles drop a notice main has dropped (card 2339). */
+ipcMain.handle('hive:agentJobNotices', (): Record<string, AgentJobKillNotice> => agentJobManager.listNotices());
+/** Manually kill all background jobs started by `agentId` (card 2339). */
+ipcMain.handle('hive:clearAgentJobs', async (_evt, agentId: unknown): Promise<AgentJobClearResult> => {
+  if (typeof agentId !== 'string' || !agentId) {
+    return { ok: false, agentId: '', killed: false, pids: [], command: '', reason: 'invalid agentId', error: 'invalid agentId' };
+  }
+  return agentJobManager.clearJobs(agentId, { source: 'desktop' });
+});
+// Card 2396: the Boss's FYI lines for the inbox nudge being typed. A peek: the renderer hands back
+// the lines it typed once the nudge is acknowledged, and only those leave the digest.
+ipcMain.handle('hive:bossDigest', () => hive.bossDigest());
+ipcMain.handle('hive:bossDigestDelivered', (_evt, lines: unknown) => {
+  if (!Array.isArray(lines) || !lines.every((l) => typeof l === 'string')) return;
+  const taken = hive.takeBossDigest(lines);
+  if (taken.length) hive.appendLog({ kind: 'boss-digest-taken', lines: taken.length });
+});
 ipcMain.handle('hive:bossNudgeDelivered', (_evt, agentId: unknown, ids: unknown) => {
   if (agentId !== 'god' || !Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) return;
   const messageIds = [...new Set(ids)];
   hive.appendLog({ kind: 'boss-inbox-nudge', agentId, messageCount: messageIds.length, messageIds });
+});
+ipcMain.handle('hive:queueHold', (_evt, agentId: unknown, hold: unknown, detail: unknown) => {
+  const entry = queueHoldLogEntry(agentId, hold, detail);
+  if (entry) hive.appendLog(entry);
 });
 ipcMain.handle('hive:log', (_evt, n: unknown) => hive.logTail(typeof n === 'number' ? n : 200));
 ipcMain.handle('hive:memory', (_evt, id: unknown) => (typeof id === 'string' ? hive.memory(id) : ''));
@@ -4097,10 +4966,13 @@ ipcMain.handle('hive:inbox', (_evt, id: unknown) => (typeof id === 'string' ? hi
 // it returns through useRestoreTeam, so the restore spawn recipe and worktree
 // handling apply. Every claimed file leaves the queue: .done/ when handed over
 // or already live, .failed/ (with an `error` field) when it names no worker.
+const EXPLICIT_WAKE_DISPATCH_MS = 60_000;
+const explicitWakeDispatches = new Map<string, number>();
 ipcMain.handle('hive:takeWakeRequests', (evt): Array<{ id: string; reason?: string }> => {
   const root = hive.root();
   // Left queued: a worker woken now would only be told to stop. The next poll after closing time takes them.
-  if (!root || isDesktopSender(evt.sender) || closingTime.isActive()) return [];
+  // Left queued while a restart is pending, like closing time: they start after it.
+  if (!root || isDesktopSender(evt.sender) || closingTime.isActive() || restartPending.isOn()) return [];
   const dir = join(root, 'wake-requests');
   let files: string[];
   try { files = readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return []; }
@@ -4134,18 +5006,14 @@ ipcMain.handle('hive:takeWakeRequests', (evt): Array<{ id: string; reason?: stri
     if (error || ptyForAgent(id)) continue;
     crashTracker.clear(id);
     jailRefusals.release(id);
+    hive.releaseCloneHold(id);
     const reason = typeof body.reason === 'string' ? body.reason.slice(0, 500) : undefined;
     hive.noteWakeReason(id, reason);
+    explicitWakeDispatches.set(id, Date.now() + EXPLICIT_WAKE_DISPATCH_MS);
     out.push({ id, ...(reason ? { reason } : {}) });
   }
   return out;
 });
-// Voice read-layer: recent message CONTENT (inbox/outbox bodies), REDACTED
-// main-side by hive.voiceMessages(). The renderer/voice layer never sees a raw
-// body — secrets are stripped here, before the result crosses IPC.
-ipcMain.handle('hive:messages', (_evt, opts: unknown) =>
-  hive.voiceMessages(opts && typeof opts === 'object' ? (opts as Parameters<typeof hive.voiceMessages>[0]) : {})
-);
 ipcMain.handle('hive:send', (_evt, partial: Partial<HiveMessage>, from: unknown) => {
   if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   const sender = typeof from === 'string' ? from : 'system';
@@ -4172,9 +5040,22 @@ ipcMain.handle('hive:resultReply', (_evt, cardId: unknown, resultAt: unknown, re
   return routed;
 });
 ipcMain.handle('hive:resultFollowUp', (_evt, cardId: unknown, resultAt: unknown, note: unknown) => {
-  if (typeof cardId !== 'string' || typeof resultAt !== 'string' || (note !== undefined && typeof note !== 'string')) return { ok: false, error: 'invalid follow-up' };
+  if (typeof cardId !== 'string' || typeof resultAt !== 'string' || typeof note !== 'string') return { ok: false, error: 'invalid follow-up' };
   if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
-  return hive.followUpFromResult(cardId, resultAt, note ?? '');
+  return hive.followUpFromResult(cardId, resultAt, note);
+});
+ipcMain.handle('hive:projects', () => [...getValidProjects(hive.root() ?? undefined)]);
+ipcMain.handle('hive:addBacklogItem', (_evt, input: unknown): BacklogAddResult => {
+  if (!hive.enabled()) return { ok: false, code: 'addError' };
+  const built = buildBacklogCard(input, {
+    validProjects: getValidProjects(hive.root() ?? undefined),
+    godId: hive.registry().godId ?? 'god',
+  });
+  if (!built.ok) return { ok: false, code: built.code };
+  if (!hive.addTask(built.card as unknown as HiveTask)) {
+    return { ok: false, code: 'addError' };
+  }
+  return { ok: true, id: built.card.id };
 });
 ipcMain.handle('hive:addTask', (_evt, task: unknown) => {
   if (!task || typeof task !== 'object' || Array.isArray(task)
@@ -4189,7 +5070,8 @@ ipcMain.handle('hive:patchTask', (_evt, id: unknown, patch: unknown) => {
     return { ok: false, error: 'invalid task patch' };
   }
   if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
-  return { ok: hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>) };
+  // Lime's own edit: freezing a doing card here interrupts its assignee.
+  return { ok: hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>, { actor: 'lime' }) };
 });
 ipcMain.handle('hive:markResultsSeen', () => {
   if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
@@ -4205,7 +5087,7 @@ ipcMain.handle('hive:setArchived', (_evt, id: unknown, archived: unknown) => {
   if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
   hive.setArchived(id, archived === true);
   // The renderer's archive handler moves the agent off the live or dormant list, so mail cannot wake it.
-  if (archived === true) { try { liveWebContents()?.send('hive:agentArchived', { id }); } catch { /* window torn down */ } }
+  try { liveWebContents()?.send(archived === true ? 'hive:agentArchived' : 'hive:agentUnarchived', { id }); } catch { /* window torn down */ }
   return { ok: true };
 });
 ipcMain.handle('hive:patchAgentRole', (_evt, id: unknown, role: unknown) => {
@@ -4225,7 +5107,7 @@ ipcMain.handle('hero:payload', async (_evt, force: unknown) =>
 /** Each distinct catalog error is logged once, not on every picker open. */
 const loggedCatalogErrors = new Set<string>();
 function runtimeCatalogSources() {
-  const repo = process.env.CAMP_REPO_PATH;
+  const repo = campRepo(hive.root());
   return {
     baked: modelCatalogData,
     catalogPath: repo ? join(repo, 'src', 'shared', 'modelCatalog.json') : null,
@@ -4245,7 +5127,7 @@ let agyModelsInFlight: Promise<string> | null = null;
 function readAgyModels(): Promise<string> {
   agyModelsInFlight ??= new Promise<string>((resolve, reject) => {
     execFile(resolveCliCommand('agy'), ['models'], {
-      env: { ...process.env, PATH: userShellPath() },
+      env: { ...process.env, PATH: userShellPath(), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
       encoding: 'utf8',
       windowsHide: true,
       timeout: 5000,
@@ -4497,6 +5379,7 @@ function teardownAndQuit(): void {
   try { stopSlackServer(); } catch (e) { console.error('[quit] slack.stop:', e); }
   try { stopWebhookServer(); } catch (e) { console.error('[quit] webhook.stop:', e); }
   try { memory.stop(); } catch (e) { console.error('[quit] memory.stop:', e); }
+  try { hive.stopMcpProbes(); } catch (e) { console.error('[quit] stopMcpProbes:', e); }
   try { reflector.stop(); } catch (e) { console.error('[quit] reflector.stop:', e); }
   try { persist.close(); } catch (e) { console.error('[quit] persist.close:', e); }
   try { hive.stopAllProxyBridges(); } catch (e) { console.error('[quit] stopAllProxyBridges:', e); }
@@ -4549,19 +5432,72 @@ const closingTime = new ClosingTimeController(
   }
 );
 
-/** MD_CAMP_INSTALL_DIR, else the folder of the `current.AppImage` launcher this app runs
- *  from, else ~/.local/share/camp. */
-function deriveCampInstallDir(env: NodeJS.ProcessEnv = process.env): string {
-  if (env.MD_CAMP_INSTALL_DIR) return env.MD_CAMP_INSTALL_DIR;
-  if (env.APPIMAGE && basename(env.APPIMAGE) === 'current.AppImage') return dirname(env.APPIMAGE);
-  return join(homedir(), '.local', 'share', 'camp');
-}
-const campInstallDir = deriveCampInstallDir();
-let campShutdown: { complete: () => Promise<RestartResult>; cancel: () => void } | undefined;
+const campInstallDir = join(homedir(), '.local', 'share', 'pokecamp');
+let campShutdown: { label: 'restart' | 'shutdown'; complete: () => Promise<RestartResult>; cancel: () => void } | undefined;
 
-function mailCampBoss(subject: string, body: string): void {
-  hive.send({ to: 'boss', act: 'inform', subject, body }, 'harness');
+function mailCampBoss(subject: string, body: string, opts?: { digest?: boolean }): void {
+  hive.send({ to: 'boss', act: 'inform', subject, body, ...(opts?.digest ? { digest: true } : {}) }, 'harness');
 }
+
+/** A Camp build or restart failure is a pool card (card 2233), so the Boss is not woken for it. A refused add falls back to mail. */
+const campFailureFiler = createCampFailureFiler({
+  addTask: (card) => hive.addTask(card as unknown as HiveTask),
+  mailBoss: mailCampBoss,
+  priority: DEFAULT_PRIORITY
+});
+function fileCampFailureCard(subject: string, body: string): void {
+  campFailureFiler(subject, body);
+}
+
+/** The restart watchdog runs outside Camp and leaves its outcomes under <hive>/camp-failures (card 2284).
+ *  Drained at start and on a beat: a rolled-back Camp is already up when the watchdog reports. */
+const CAMP_FAILURE_DRAIN_MS = 30_000;
+let campFailureDrainTimer: ReturnType<typeof setInterval> | null = null;
+function drainCampFailureDrops(): void {
+  const root = hive.root();
+  if (!hive.enabled() || !root) return;
+  try { drainCampFailures(root, fileCampFailureCard); } catch (e) { console.error('[camp-failures] drain failed:', e); }
+}
+
+/** Stall ladder rungs (card 2233): each one is a log row, so the digest can count what Camp did. */
+function logStallRung(agentId: string, rung: 'nudge' | 'restart' | 'restart-skipped' | 'release' | 'escalate' | 'proxy-restart', extra: Record<string, unknown> = {}): void {
+  hive.appendLog({ kind: 'stall-ladder', agentId, rung, ...extra });
+}
+
+/** Rung 1: the guarded todo nudge for pending cards and the inbox nudge for pending mail, typed into a live session. */
+function nudgeStalled(agentId: string, reason: string, work: { taskIds: string[]; messageIds: string[] }): Promise<boolean> {
+  return deliverStallNudge(agentId, reason, work, {
+    pty: ptyForAgent,
+    todoCards: (id, taskIds) => todoNudger.nudgeCards(id, (tasksOf(hive.tasks()) as unknown as NudgeCard[]).filter((c) => taskIds.includes(String(c.id)))),
+    sendTodo: (id, cards) => sendTodoNudge(id, cards, { ladder: true }),
+    sendInbox: (pty, id, ids) => nudgeWorker(pty, id, ids, hive.registry().agents[id]?.provider === 'codex'),
+    log: (id, rung, extra) => logStallRung(id, rung, extra),
+    logUndelivered: (id, extra) => hive.appendLog({ kind: 'stall-nudge-undelivered', agentId: id, ...extra })
+  });
+}
+
+/** Rung 2: a forced restart, handing the agent's card on to a fresh session. */
+function restartStalled(agentId: string, reason: string): boolean {
+  return restartStalledAgent(
+    agentId, reason, hive.registry().godId ?? undefined,
+    (god, opts) => agentRestarter.restart(god, opts),
+    (id, rung, extra) => logStallRung(id, rung, extra),
+    (e) => console.error('[stall-ladder] restart failed:', e)
+  );
+}
+
+/** Rung 3: returns the agent's unstarted todo cards to the pool. A doing card stays with its owner. */
+function releaseStalled(agentId: string, ids: string[]): void {
+  releaseStalledCards(
+    agentId, ids,
+    (id, patch) => hive.patchTask(id, patch as Partial<HiveTask>),
+    (id, rung, extra) => logStallRung(id, rung, extra),
+    poolClaimReleasePatch,
+    releaseNote(agentId, agentStamp(Date.now()), stallLadder.rungsRun(agentId).filter((r) => r !== 'release')),
+    (id, note) => appendCardNote(tasksOf(hive.tasks()) as unknown as { id?: string; notes?: unknown }[], id, note, (cid, patch) => hive.patchTask(cid, patch as Partial<HiveTask>))
+  );
+}
+
 
 function cancelCampShutdown(): void {
   const shutdown = campShutdown;
@@ -4572,16 +5508,12 @@ function cancelCampShutdown(): void {
 function finishClosingTime(): void {
   const shutdown = campShutdown;
   if (!shutdown) { if (!allowQuit) teardownAndQuit(); return; }
-  const fail = (error: string) => {
-    if (campShutdown !== shutdown) return;
+  void finishCampShutdown(shutdown, () => campShutdown === shutdown, (error) => {
     cancelCampShutdown();
     closingTime.cancel(true);
-    mailCampBoss('Camp restart aborted', error);
-  };
-  void shutdown.complete().then((result) => {
-    if (result.ok || campShutdown !== shutdown) return;
-    fail(result.error);
-  }, (error) => fail(String(error)));
+    mailCampBoss(`Camp ${shutdown.label} aborted`, error);
+    restartPending.cancel('harness', 'restart aborted');
+  });
 }
 
 function startCampRestartWatchdog(request: WatchdogRequest, root: string): Promise<PreparedWatchdog> {
@@ -4606,46 +5538,139 @@ function startCampRestartWatchdog(request: WatchdogRequest, root: string): Promi
       child.on('error', (error) => console.error('[camp-restart] watchdog:', error));
       child.unref();
       resolve({
-        arm: (fallback) => { child.send(fallback ? 'fallback' : 'native'); },
+        arm: () => { child.send('launch'); },
         cancel: () => { child.kill(); }
       });
     });
   });
 }
 
+function campMaintenanceBlockers(root: string, more: { spawning?: readonly string[]; wrapUp?: boolean } = {}): string[] {
+  const autobuild = campBuildQueue?.isBuilding() ? 'queue' : campBuildLocked(campInstallDir) ? 'lock' : null;
+  const built = campBuildQueue?.status();
+  const autobuildDetail = built?.state === 'building' && built.sha ? `${built.sha.slice(0, 8)} building for ${Math.round((built.ageMs ?? 0) / 1000)}s` : undefined;
+  return maintenanceReasons({ mergesBy: campActivityHolders(root, 'merge'), autobuild, autobuildDetail, spawning: more.spawning ?? [], wrapUp: more.wrapUp === true });
+}
+
+/** Between turns: a Stop, or, holding no doing card, an idle Notification (todoNudge.ts). */
+function agentAtRest(agentId: string, tasks: readonly NudgeCard[] = tasksOf(hive.tasks()) as NudgeCard[]): boolean {
+  return todoNudger.atRest(agentId, tasks.some((t) => t?.status === 'doing' && t.assignee === agentId && !isBacklogged(t)));
+}
+
+hive.setBossPushHook((request) => {
+  const root = hive.root();
+  if (!root) return { ok: false, error: 'no hive root' };
+  const scope = bossPushScope(root, readConfig());
+  return runBossPush(request, { repos: scope.repos.map(expandTilde), owners: scope.owners });
+});
+
 hive.setRestartCampHook((sender, request) => {
+  if (request.cancel) return restartPending.cancel(sender) ? { ok: true } : { ok: false, error: 'No Camp restart is pending.' };
+  if (request.when === 'idle') return setRestartPending(sender);
+  return restartCampNow(sender, request);
+});
+
+/** Who blocks a restart or shutdown by being mid-step: every live worker that is not at rest, except `sender`
+ *  and the agents in `skip` (they resume in place after a restart). */
+function campWorkerBlockers(sender: string, skip: ReadonlySet<string> = new Set()): string[] {
+  const tasks = tasksOf(hive.tasks()) as NudgeCard[];
+  const activeWorkers = ptyManager.list().flatMap(({ id, pid }) => {
+    const agent = ptyToAgent.get(id);
+    if (!agent || agent === sender || skip.has(agent) || !pid || !isAlive(pid) || agentAtRest(agent, tasks)) return [];
+    return [agent];
+  });
+  return [...new Set(activeWorkers)].map((id) => `${id} is mid-step.`);
+}
+
+/** Each live PTY agent as the restart resume record sees it. */
+function resumeLiveAgents(): ResumeLiveAgent[] {
+  const tasks = tasksOf(hive.tasks()) as Array<{ id: string }>;
+  return ptyManager.list().flatMap(({ id, pid }) => {
+    const agentId = ptyToAgent.get(id);
+    const s = agentId ? liveSessions.get(agentId) : undefined;
+    if (!agentId || !s || !pid || !isAlive(pid)) return [];
+    const cardId = liveSessionCard(agentId) ?? null;
+    const card = cardId ? tasks.find((t) => t.id === cardId) : undefined;
+    return [{ agentId, engine: s.provider, cwd: s.cwd, sessionId: hive.lastSession(agentId) ?? null, model: liveModelOf(agentId) ?? null, cardId, step: card ? currentStep(card as never).number : null }];
+  });
+}
+
+const restartResumer = new RestartResumer({
+  root: () => hive.root(),
+  bossId: () => hive.registry().godId ?? null,
+  live: () => resumeLiveAgents(),
+  openCalls: (nowMs) => toolCalls.calls(nowMs),
+  unityAgents: () => unityBroker.activeRuns().map((r) => r.agentId),
+  log: (e) => hive.appendLog(e)
+});
+
+/** The doing cards an agent holds now, for the boot resume's card check. */
+function doingCardIds(agentId: string): string[] {
+  return (tasksOf(hive.tasks()) as Array<{ id?: unknown; assignee?: unknown; status?: unknown }>)
+    .filter((t) => t.assignee === agentId && t.status === 'doing' && typeof t.id === 'string')
+    .map((t) => t.id as string);
+}
+
+/** How much of cost-ledger.jsonl the first resumed turn reads for the session's last row before the restart. */
+const BOOT_RESUME_LEDGER_TAIL_BYTES = 4 * 1024 * 1024;
+
+function costLedgerTail(): LedgerRow[] {
+  const root = hive.root();
+  const text = root ? readTailText(join(root, 'cost-ledger.jsonl'), BOOT_RESUME_LEDGER_TAIL_BYTES) ?? '' : '';
+  const rows: LedgerRow[] = [];
+  for (const line of text.split('\n')) {
+    try { const r = JSON.parse(line) as LedgerRow; if (r && typeof r.agent_id === 'string' && typeof r.ts === 'number') rows.push(r); } catch { /* partial first line */ }
+  }
+  return rows;
+}
+
+/** A restart fallback starts fresh from a handoff.md; one already waiting is kept. */
+async function ensureRestartHandoff(agentId: string, record: RestartResumeRow): Promise<void> {
+  const root = hive.root();
+  if (!root || existsSync(join(root, 'agents', agentId, 'handoff.md'))) return;
+  const label = entryLabel({ provider: record.engine as AgentProvider, ...(record.model ? { model: record.model } : {}) });
+  await writeHandoff({ id: agentId, name: hive.registry().agents[agentId]?.name ?? agentId }, label, label, undefined, 'restart', { provider: record.engine as AgentProvider, cwd: record.cwd });
+}
+
+const bootResume = new BootResume({
+  get root() { return hive.root(); },
+  get sha() { return readCampBuildSha(app.getAppPath()) ?? null; },
+  now: () => Date.now(),
+  log: (row) => hive.appendLog(row as Parameters<typeof hive.appendLog>[0]),
+  transcriptFound: (engine, sid) => bootTranscriptFound(engine, sid, { home: homedir(), hiveRoot: hive.root() ?? '' }),
+  ensureHandoff: ensureRestartHandoff,
+  readLedger: costLedgerTail,
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>)
+});
+
+/** Wrap up and restart on current.AppImage; `sender` itself never counts as mid-step. */
+function restartCampNow(sender: string, request: CampRestartRequest, floorIdle = false): RestartResult | Promise<RestartResult> {
   const root = hive.root();
   if (!root || allowQuit || closingTime.isActive()) return { ok: false, error: 'Camp is already closing.' };
-  const maintenanceBlockers = (): string[] => {
-    const reasons: string[] = [];
-    if (campActivityInProgress(root, 'merge')) reasons.push('A merge is in progress.');
-    if (campBuildQueue?.isBuilding() || campBuildLocked(campInstallDir)) reasons.push('An autobuild is in progress.');
-    return reasons;
-  };
+  const maintenanceBlockers = (): string[] => campMaintenanceBlockers(root, { spawning: spawns.active() });
+  const weekly = weeklyModelCheckPaths();
+  const resumable = restartResumer.resumable();
   const controller = new CampRestartController({
     platform: process.platform, packaged: app.isPackaged, appImage: process.env.APPIMAGE,
     installDir: campInstallDir, oldSha: readCampBuildSha(app.getAppPath()), args: process.argv.slice(1),
-    getBlockers: () => {
-      const activeWorkers = ptyManager.list().flatMap(({ id, pid }) => {
-        const agent = ptyToAgent.get(id);
-        if (!agent || agent === sender || !pid || !isAlive(pid) || todoNudger.isIdle(agent)) return [];
-        return [agent];
-      });
-      return [...new Set(activeWorkers)].map((id) => `${id} is mid-step.`).concat(maintenanceBlockers());
-    },
-    relaunch: (params) => app.relaunch(params),
+    weeklyModelCheck: floorIdle && existsSync(weekly.pending) && existsSync(weekly.launcher),
+    getBlockers: () => campWorkerBlockers(sender, resumable).concat(maintenanceBlockers()),
     startWatchdog: (payload) => startCampRestartWatchdog(payload, root),
     teardownAndQuit,
+    drain: (requestedAtMs, isCancelled) => restartResumer.drain(requestedAtMs, isCancelled),
+    writeResumeRecord: (meta) => { restartResumer.write(meta); },
     beginShutdown: (complete, cancel) => {
       const release = beginCampActivity(root, 'restart');
       try {
         const blockers = request.force ? [] : maintenanceBlockers();
         if (blockers.length) { release(); return { ok: false, error: blockers.join(' ') }; }
         todoNudger.cancelAll();
-        const result = closingTime.start('restart');
+        const result = closingTime.start('restart', { resumable });
         if (!result.ok) { release(); return { ok: false, error: result.error ?? 'Wrap-up could not start.' }; }
         process.once('exit', release);
         campShutdown = {
+          label: 'restart',
           complete: async () => {
             const blockers = request.force ? [] : maintenanceBlockers();
             return blockers.length ? { ok: false, error: blockers.join(' ') } : complete();
@@ -4657,7 +5682,138 @@ hive.setRestartCampHook((sender, request) => {
     }
   });
   return controller.request(request);
+}
+
+/** Wrap up and quit Camp: the restart's wrap-up, then teardown, and no second process starts. Same blockers and
+ *  release as a restart; a shutdown needs no AppImage, so nothing is prechecked. */
+function shutdownCampNow(sender: string, request: CampRestartRequest, floorIdle = false): RestartResult {
+  const root = hive.root();
+  if (!root || allowQuit || closingTime.isActive()) return { ok: false, error: 'Camp is already closing.' };
+  const maintenanceBlockers = (): string[] => campMaintenanceBlockers(root, { spawning: spawns.active() });
+  const blockers = request.force ? [] : [...campWorkerBlockers(sender), ...maintenanceBlockers()];
+  if (blockers.length) return { ok: false, error: blockers.join(' ') };
+  const release = beginCampActivity(root, 'restart');
+  todoNudger.cancelAll();
+  const started = closingTime.start('shutdown');
+  if (!started.ok) { release(); return { ok: false, error: started.error ?? 'Wrap-up could not start.' }; }
+  process.once('exit', release);
+  campShutdown = {
+    label: 'shutdown',
+    complete: async () => {
+      const late = request.force ? [] : maintenanceBlockers();
+      if (late.length) return { ok: false, error: late.join(' ') };
+      hive.appendLog({ kind: 'camp-shutdown', by: sender, floorIdle });
+      teardownAndQuit();
+      return { ok: true };
+    },
+    cancel: () => { process.removeListener('exit', release); release(); }
+  };
+  return { ok: true };
+}
+
+function setRestartPending(by: string, kind: RestartPendingKind = 'restart'): RestartResult {
+  if (!hive.root() || allowQuit || closingTime.isActive()) return { ok: false, error: 'Camp is already closing.' };
+  if (kind === 'restart') {
+    const ready = campRestartPrecheck({
+      platform: process.platform, packaged: app.isPackaged, appImage: process.env.APPIMAGE,
+      installDir: campInstallDir, oldSha: readCampBuildSha(app.getAppPath())
+    });
+    if (!ready.ok) return ready;
+  }
+  const set = restartPending.set(by, tasksOf(hive.tasks()) as NudgeCard[], currentFloorWork(), kind);
+  return set.ok ? { ok: true } : set;
+}
+
+/** Who is still working, for the idle check and the banner. Maintenance is read only
+ *  once nobody is: the autobuild lock check spawns flock. */
+function currentFloorWork(): FloorWork {
+  const root = hive.root();
+  const reg = hive.registry();
+  const tasks = tasksOf(hive.tasks()) as NudgeCard[];
+  const now = Date.now();
+  const ptyLive: FloorLive[] = ptyManager.list().flatMap(({ id, pid, lastOutputAt }) => {
+    const agentId = ptyToAgent.get(id);
+    return agentId && pid && isAlive(pid)
+      ? [{ agentId, idle: agentAtRest(agentId, tasks), quietMs: todoNudger.quietMs(agentId, now), outputQuietMs: Math.max(0, now - lastOutputAt) }]
+      : [];
+  });
+  // A headless SDK wake in flight is a turn in progress, though it has no PTY.
+  const live = withRunningSdkWakes(ptyLive, Object.keys(reg.agents), (id) => agentSdkScheduler.isRunning(id));
+  // An idle agent is between turns, so a count its engine never closed is stale.
+  const busy = new Set(live.filter((l) => !l.idle).map((l) => l.agentId));
+  const inToolCall = toolCalls.calls(now).filter((c) => busy.has(c.agentId));
+  const work = floorWork({
+    live, bossId: reg.godId ?? null, tasks, agents: reg.agents, inToolCall, unityRuns: unityBroker.activeRuns(), maintenance: []
+  });
+  if (work.working.length || work.inToolCall.length) return work;
+  let maintenance: string[];
+  try {
+    maintenance = root ? campMaintenanceBlockers(root, { spawning: spawns.active(), wrapUp: closingTime.isActive() }) : ['No hive root.'];
+  } catch (e) { maintenance = [String(e)]; }
+  return { ...work, maintenance };
+}
+
+/** A pending restart ends the sessions of agents parked at their prompt with only todo cards;
+ *  their cards start after the restart. */
+function parkQuietSessions(work: FloorWork): void {
+  for (const agentId of work.parked ?? []) {
+    const ptyId = ptyForAgent(agentId);
+    if (!ptyId) continue;
+    try { ptyManager.kill(ptyId); } catch { /* already gone */ }
+    teardownPty(ptyId, { dormant: true });
+    hive.appendLog({ kind: 'restart-pending-parked', agentId });
+  }
+}
+
+const RESTART_PENDING_CHECK_MS = 1_000;
+const RESTART_PENDING_RECHECK_MS = 15_000;
+let restartPendingTimer: ReturnType<typeof setTimeout> | undefined;
+/** Hook events come in bursts and each check reads tasks.json: coalesce them. */
+function checkRestartPending(): void {
+  if (!restartPending.isOn() || restartPendingTimer) return;
+  restartPendingTimer = setTimeout(() => {
+    restartPendingTimer = undefined;
+    try { const work = currentFloorWork(); parkQuietSessions(work); restartPending.check(work); } catch (e) { console.error('[restart-pending] check failed:', e); }
+    // A quiet agent sends no hook event: look again until it parks or the restart fires.
+    if (restartPending.isOn() && !restartPending.state()?.firedAt) restartPendingTimer = setTimeout(() => { restartPendingTimer = undefined; checkRestartPending(); }, RESTART_PENDING_RECHECK_MS);
+  }, RESTART_PENDING_CHECK_MS);
+}
+
+function sendRestartPending(state: RestartPendingState | null): void {
+  for (const w of allWindows) {
+    try { if (!w.isDestroyed()) w.webContents.send('hive:restartPending', state); } catch { /* window closing */ }
+  }
+}
+
+ipcMain.handle('hive:restartPending', () => restartPending.state());
+/** The tile's control for an agent that stopped holding a doing card with no done: nudge it, or restart it. */
+ipcMain.handle('hive:stoppedAgentFix', async (_evt, agentId: unknown, action: unknown): Promise<{ ok: boolean; error?: string }> => {
+  if (typeof agentId !== 'string' || !hive.registry().agents[agentId]) return { ok: false, error: 'unknown agent' };
+  if (action === 'nudge') {
+    const cards = todoNudger.nudgeCards(agentId, openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[]));
+    if (!cards.length) return { ok: false, error: 'no open card this session may work: restart it for a fresh session' };
+    return (await sendTodoNudge(agentId, cards, { manual: true })) ? { ok: true } : { ok: false, error: 'the nudge could not be queued' };
+  }
+  if (action === 'restart') {
+    const god = hive.registry().godId;
+    if (!god) return { ok: false, error: 'no Boss to restart it' };
+    const res = await agentRestarter.restart(god, { agentId, reason: 'stopped with a doing card and no done (agent tile)', force: true });
+    return res.ok ? { ok: true } : { ok: false, error: res.error ?? 'restart refused' };
+  }
+  return { ok: false, error: 'invalid action' };
 });
+/** Lime's switch in the floor view: true holds new work and restarts once idle, false cancels. */
+ipcMain.handle('hive:setRestartPending', (_evt, on: unknown, kind: unknown): RestartResult => {
+  if (on === true) return setRestartPending('lime', kind === 'shutdown' ? 'shutdown' : 'restart');
+  if (on === false) return restartPending.cancel('lime') ? { ok: true } : { ok: false, error: 'No Camp restart is pending.' };
+  return { ok: false, error: 'invalid' };
+});
+
+function outboxHasUnsent(id: string): boolean {
+  const root = hive.root();
+  if (!root) return false;
+  try { return readdirSync(join(root, 'agents', id, 'outbox')).some((f) => f.endsWith('.json')); } catch { return false; }
+}
 
 /** Whether a worker can still answer the wrap-up brief. Frozen = mid-turn (not at its
  *  prompt) yet silent past the stall window; STALLED = the standup's stalled rule. */
@@ -4667,7 +5823,7 @@ function closingWorkerStatus(id: string): WorkerStatus {
   const ptyId = ptyForAgent(id);
   const pid = ptyId ? ptyManager.list().find((p) => p.id === ptyId)?.pid : undefined;
   const session = liveSessions.get(id);
-  const observation = { silentSecAgo, provider: session?.provider };
+  const observation = { silentSecAgo, provider: session?.provider, idle: todoNudger.isIdle(id), unsentOutbox: outboxHasUnsent(id) };
   if (!session || !pid || !isAlive(pid)) return { canAnswer: false, dead: true, reason: 'no live process', ...observation };
   const cwd = session.cwd ? statSync(session.cwd, { throwIfNoEntry: false }) : undefined;
   if (!cwd?.isDirectory()) return { canAnswer: false, dead: true, reason: 'invalid working directory (cwd)', ...observation };
@@ -4681,25 +5837,58 @@ ipcMain.handle('app:closeWithoutWorkers', (_evt, ids: unknown) => {
   if (!Array.isArray(ids)) return;
   closingTime.closeWithout(ids.filter((x): x is string => typeof x === 'string'));
 });
-hive.setRoutedObserver((msg, targets) => {
+hive.setDoneReportedObserver((agentId) => {
+  todoNudger.noteDone(agentId);
+});
+hive.setRoutedObserver((msg, targets, meta) => {
   closingTime.onRouted(msg, targets);
+  const godId = hive.registry().godId;
+  if (godId) stuckEscalator.routed(msg, targets, godId);
   if (msg.from) {
-    if (msg.act === 'done') todoNudger.noteDone(msg.from);
-    else todoNudger.noteWork(msg.from);
+    if (msg.act === 'done') {
+      if (!meta?.doneAlreadyReported) todoNudger.noteDone(msg.from);
+    } else {
+      todoNudger.noteWork(msg.from);
+    }
   }
 });
 // Broadcasts reach only these agents (plus dormant ones on an includeDormant opt-in).
-hive.setLiveAgentSource(() => [...new Set(ptyToAgent.values())]);
+hive.setLiveAgentSource(() => liveSessionOwners(ptyToAgent, livePtyIds()));
+hive.setAgentIdleSource((id) => todoNudger.isIdle(id));
+hive.setAgentAtRestSource((id) => agentAtRest(id));
 hive.setClosingTimeSource(() => closingTime.isActive());
+hive.setPoolWorkerUnavailableSource((id) => limitHeld(id) || control.snapshot(id).paused || control.snapshot(id).halted);
+hive.setPoolWorkerConfigSource((id) => readConfig().poolAssignment?.workers?.[id]);
+hive.setPoolWorkerNeedsSource((id) => readConfig().poolAssignment?.workers?.[id]?.needs ?? (readConfig().poolAssignment?.workers?.[id] ? [] : undefined));
+hive.setPoolWorkerCountSource(() => Object.keys(readConfig().poolAssignment?.workers ?? {}).length);
+hive.setPoolOwnerRestartSource((id) => checkpointRestarts.has(id) || pendingSwitches.get(id)?.manual === true);
+hive.setPoolOwnerFence(makePoolOwnerFence({
+  isPaused: (id) => control.snapshot(id).paused || control.snapshot(id).halted,
+  ptyForAgent,
+  kill: (ptyId) => ptyManager.kill(ptyId),
+  teardownDormant: (ptyId) => teardownPty(ptyId, { dormant: true })
+}));
 hive.setModelTiersSource(() => parseModelTiers(readConfig().modelTiers));
+hive.setCurrentEntrySource((id) => switchAgentView(id)?.current);
 hive.setApprovedMergeDeps({ cleanup: () => readConfig().harnessMergeCleanup === true });
+hive.setCardPatchedObserver((sender, cardId) => stuckEscalator.cardPatched(sender, cardId));
 hive.setCardPatchGate((sender, cardId, patch, ledger) => {
+  const held = restartPendingRefusal(restartPending.state(), cardId, patch, tasksOf(ledger) as NudgeCard[]);
+  if (held) {
+    hive.appendLog({ kind: 'card-start-refused', agentId: sender, card: cardId, reason: 'restart-pending' });
+    return held;
+  }
   const f = todoNudgeFacts(sender);
-  if (!f.eligible || !f.canClose) return null;
+  if (!f.eligible) return null;
+  if (f.resident) {
+    todoNudger.mayWork(sender, cardId, openCards(sender, tasksOf(ledger) as NudgeCard[]));
+    return null;
+  }
+  if (!f.canClose) return null;
   const allowed = todoNudger.mayWork(sender, cardId, openCards(sender, tasksOf(ledger) as NudgeCard[]));
   if (allowed || patch.status !== 'doing') return null;
   hive.appendLog({ kind: 'card-start-refused', agentId: sender, card: cardId });
-  return `${cardId} starts in a fresh session. Do not work on it here: move any card still in doing on as usual, then end your turn. The harness closes this session and starts you fresh on ${cardId}. If you are reading this in that fresh session, ignore it.`;
+  return cardStartRefusal(cardId, openCards(sender, tasksOf(ledger) as NudgeCard[]).filter((c) => c.status === 'doing' && String(c.id) !== cardId).map((c) => String(c.id)));
 });
 ipcMain.handle('app:startClosingTime', async () => {
   todoNudger.cancelAll();
@@ -4707,14 +5896,19 @@ ipcMain.handle('app:startClosingTime', async () => {
   return closingTime.start();
 });
 
-/** Closing time puts idle workers with no open card to sleep before the Boss's brief,
- *  so none spends a turn on its last card's context only to ACK. The renderer answers
+/** Closing time puts workers with nothing to save (closingTime.ts) to sleep before the
+ *  Boss's brief, so none spends a turn on its last card's context only to ACK. The renderer answers
  *  each request; one it refuses (a draft or queued message) gets the brief as usual. */
 const pendingIdleParks = new Map<string, (parked: boolean) => void>();
 const IDLE_PARK_WAIT_MS = 3_000;
 
 function idleParkable(agentId: string): boolean {
-  return todoNudger.isIdle(agentId) && closingTimeParkable(todoNudgeFacts(agentId), true);
+  const f = todoNudgeFacts(agentId);
+  return f.eligible && !!f.canClose && nothingToSave({
+    idle: todoNudger.isIdle(agentId),
+    doingCards: f.cards.filter((c) => c.status === 'doing').length,
+    unsentOutbox: !!f.hasWork
+  });
 }
 
 async function parkIdleWorkers(): Promise<string[]> {
@@ -4743,17 +5937,285 @@ ipcMain.handle('hive:idlePark', (evt, agentId: unknown, refuse: unknown): boolea
 });
 ipcMain.handle('app:cancelClosingTime', () => {
   if (closingTime.cancel()) {
-    const wasRestarting = Boolean(campShutdown);
+    const wrapUpLabel = campShutdown?.label;
     cancelCampShutdown();
-    if (wasRestarting) mailCampBoss('Camp restart cancelled', 'The operator cancelled wrap-up.');
+    if (wrapUpLabel) mailCampBoss(`Camp ${wrapUpLabel} cancelled`, 'The operator cancelled wrap-up.');
+    restartPending.cancel('lime', 'wrap-up cancelled');
   }
 });
+let wakeTasksCache: { key: string; tasks: NudgeCard[] } | null = null;
+function wakeModeTasks(): NudgeCard[] {
+  const root = hive.root();
+  if (!root) return [];
+  let key = `${root}:missing`;
+  try {
+    const s = statSync(join(root, 'tasks.json'));
+    key = `${root}:${s.mtimeMs}:${s.size}:${s.ino}`;
+  } catch { /* missing */ }
+  if (wakeTasksCache?.key === key) return wakeTasksCache.tasks;
+  const tasks = tasksOf(hive.tasks()) as NudgeCard[];
+  wakeTasksCache = { key, tasks };
+  return tasks;
+}
+
 /** closingTime's wake mode, plus 'skip' while a worker closes for a new card first. */
 function wakeModeFor(agentId: string): ReturnType<typeof closingTime.wakeMode> {
   const mode = closingTime.wakeMode(agentId);
+  if (mode === 'normal' && restartPending.isOn() && holdsDormantWake(restartPending.state(), {
+    live: !!ptyForAgent(agentId),
+    hasMail: hive.inbox(agentId).some(mailWakesAgent),
+    cards: openCards(agentId, wakeModeTasks())
+  })) return 'skip';
+  const cardId = mode === 'normal' ? forCardOf(agentId)?.id : undefined;
   if (mode === 'normal' && crashTracker.held(agentId)) return 'skip';
-  if (mode === 'normal' && jailRefusals.held(agentId, forCardOf(agentId)?.id)) return 'skip';
+  if (mode === 'normal' && jailRefusals.held(agentId, cardId)) return 'skip';
+  if (mode === 'normal' && hive.cloneRefusalHeld(agentId, cardId)) return 'skip';
   return mode === 'normal' && todoNudger.holdMail(agentId) ? 'skip' : mode;
+}
+
+let poolPassScheduled = false;
+const poolStallWatch = new PoolStallWatch();
+const poolStartWatch = new StartInFlightWatch((message) => {
+  console.warn(`[pool] ${message}`);
+  hive.appendLog({ kind: 'pool-start-deadline', message });
+});
+
+function schedulePoolPass(): void {
+  if (poolPassScheduled) return;
+  poolPassScheduled = true;
+  queueMicrotask(() => {
+    poolPassScheduled = false;
+    try { runPoolPass(); } catch (error) { console.error('[pool] assignment pass failed:', error); }
+  });
+}
+
+/** Ids of the ptys with a running process, as ptyManager sees them. */
+function livePtyIds(): Set<string> {
+  return new Set(ptyManager.list().map((p) => p.id));
+}
+
+function poolOwnerHasSession(id: string): boolean {
+  const dispatchedUntil = explicitWakeDispatches.get(id) ?? 0;
+  return otherLiveSession(id, '', ptyToAgent, livePtyIds()) || liveSessions.has(id) || spawns.active().includes(id) || toolCalls.active().includes(id) ||
+    pendingInstallRelaunch.has(id) || limitHeld(id) || pendingCardCloses.has(id) || Date.now() < dispatchedUntil;
+}
+
+/** Why a pooled launch is refused now: the words for the log and the typed code the claim handling reads (card 1910). */
+function poolWakeError(opts: AgentSpawnOptions): { reason: string; code: string } | undefined {
+  if (opts.poolClaimId === undefined) return;
+  const id = opts.hive?.id;
+  if (!id) return { reason: 'Pooled wake needs a registered worker.', code: 'other' };
+  const a = hive.registry().agents[id];
+  const snap = control.snapshot(id);
+  const next = nextOpenCard(id) as HiveTask | undefined;
+  const refusal = poolWakeRefusal({
+    agentKnown: !!a, archived: a?.archived, inRestorable: rosterIdsOf(roster.read()?.restorable).includes(id),
+    hasPty: otherLiveSession(id, opts.id, ptyToAgent, livePtyIds()), closing: closingTime.isActive(), restartPending: restartPending.isOn(),
+    onHold: !!a?.onHold, paused: snap.paused, halted: snap.halted, autoDeliveryPaused: snap.autoDeliveryPaused,
+    limitHeld: limitHeld(id), breakerLevel: breaker.levelFor(id), wakeMode: wakeModeFor(id),
+    nextAssignment: next?.assignment, nextClaimMatches: !!next && next.claimId === opts.poolClaimId,
+    nextHeldAnswer: !!next?.heldAnswer, nextBacklogged: !!next?.backloggedAt, nextSuperseded: !!next?.supersededBy,
+    nextOpenAsk: Array.isArray(next?.humanQA) && next.humanQA.some(isOpenAsk)
+  });
+  if (refusal) return { reason: `The pooled wake is no longer ready (${refusal.reason}). Camp will check again on its next wake pass.`, code: refusal.code };
+}
+
+/** Refused pooled wakes (cards 1895, 1898): the claim goes back to the pool, and the hold and the retry
+ *  pass follow only when a release happened. */
+const poolWakeRetry = new PoolWakeRetry({
+  now: () => Date.now(),
+  schedule: (fn, ms) => { setTimeout(fn, ms); },
+  retry: () => schedulePoolPass(),
+  // A live session of the agent, not a pty whose process has already exited (card 1910).
+  hasSession: (agentId) => otherLiveSession(agentId, '', ptyToAgent, livePtyIds()),
+  releaseClaim: (agentId, claimId) => {
+    // A small-lane batch (card 2195) shares one claim id: every card of it goes back, not just the first found.
+    const cards = releasableClaimCards(tasksOf(hive.tasks()) as HiveTask[], agentId, claimId);
+    for (const card of cards) {
+      hive.patchTask(String(card.id), poolClaimReleasePatch() as Partial<HiveTask>);
+      hive.appendLog({ kind: 'pool-claim-released', agentId, card: String(card.id) });
+    }
+    return cards.length > 0;
+  },
+  sdkSessionLive: (agentId, claimId) => {
+    if (!agentSdkScheduler.isRunning(agentId)) return false;
+    const batch = (tasksOf(hive.tasks()) as HiveTask[]).filter((t) => t.claimId === claimId);
+    if (!batch.length) return false;
+    return batch.some((card) => card.status === 'doing' || agentSdkScheduler.wakeCardsOf(agentId).includes(String(card.id)));
+  },
+  sdkRefused: (agentId, sinceMs) => {
+    const f = agentSdkScheduler.lastWakeFailure(agentId);
+    return !!f && f.exit === 'refused' && (f.at >= sinceMs || agentSdkScheduler.holdRemainingMs(agentId) > 0);
+  }
+});
+
+hive.onPoolLedgerChange(schedulePoolPass);
+
+const PROJECT_FOCUS_POLL_MS = 5_000;
+const FOCUS_SET_BY_LIME = 'lime';
+let lastProjectFocus: string | null | undefined;
+
+/** Logs a focus change (from the window or the Boss tool) and re-runs the pool so it applies at once. */
+function syncProjectFocus(): void {
+  const root = hive.root();
+  if (!root) return;
+  const focus = readProjectFocus(root);
+  if (lastProjectFocus !== undefined && focus !== lastProjectFocus) {
+    hive.appendLog({ kind: 'project-focus', project: focus, previous: lastProjectFocus });
+    schedulePoolPass();
+  }
+  lastProjectFocus = focus;
+}
+
+ipcMain.handle('projectFocus:get', (): { focus: string | null; projects: string[] } => {
+  const root = hive.root();
+  return { focus: root ? readProjectFocus(root) : null, projects: [...getValidProjects(root ?? undefined)] };
+});
+ipcMain.handle('projectFocus:set', (_evt, project: unknown): { ok: boolean; error?: string } => {
+  const root = hive.root();
+  if (!root) return { ok: false, error: 'no hive root' };
+  const check = validateProjectFocus(project, getValidProjects(root));
+  if (!check.ok) return check;
+  writeProjectFocus(root, check.project, FOCUS_SET_BY_LIME);
+  syncProjectFocus();
+  return { ok: true };
+});
+setInterval(syncProjectFocus, PROJECT_FOCUS_POLL_MS).unref();
+// A worker's done is matched to the card its headless wake ran on (card 1899).
+hive.setWakeCardsOf((id, atMs) => agentSdkScheduler.wakeCardsAt(id, atMs));
+// Releasing an unstarted card: a quota-blocked owner (limitHeld) has no session and will not run it, so it is settled (card 1864).
+hive.setAgentOff((id) => agentOffNow(id));
+hive.setOwnerQuotaBlocked((id) => {
+  const { live, dormant } = limitRosterAgents();
+  const entry = [...live, ...dormant].find((a) => a.id === id)?.current;
+  if (sdkCreditQuotaBlocked(isAgentSdkAgent(id), creditsLedger)) return true;
+  return !!entry && !pendingSwitches.has(id) && !checkpointRestarts.has(id) && quotaBlockedFor(id, entry, Date.now(), exhaustedEngines(Date.now()));
+});
+hive.setPoolOwnerSettled((id) => {
+  if (agentOffNow(id)) return true;
+  const agent = hive.registry().agents[id];
+  const root = hive.root();
+  if (!root) return 'the hive root is not set';
+  if (!agent) return 'the owner is not a registered agent';
+  const dispatchedUntil = explicitWakeDispatches.get(id) ?? 0;
+  return poolOwnerBlocker({
+    dormant: !!agent.dormant,
+    liveSession: !!ptyForAgent(id) || liveSessions.has(id) || spawns.active().includes(id) || toolCalls.active().includes(id) ||
+      pendingInstallRelaunch.has(id) || pendingCardCloses.has(id) || Date.now() < dispatchedUntil,
+    wakeQueued: existsSync(join(root, 'wake-requests', `${id}.json`)),
+    mailWakes: hive.inbox(id).some(mailWakesAgent)
+  });
+});
+
+function runPoolPass(): void {
+  const root = hive.root();
+  const cfg = readConfig();
+  const settings = cfg.poolAssignment;
+  if (!root) {
+    poolStallWatch.reset();
+    return;
+  }
+  hive.reclaimUnavailablePoolCards();
+  void hive.liftDirtyWaits().catch((e) => console.error('[pool] lifting dirty-worktree waits failed:', e));
+  const cards = tasksOf(hive.tasks()) as HiveTask[];
+  const queued = cards.filter((card) => card.status === 'todo' && queuedPoolCard(card));
+  if (!queued.length) {
+    poolStallWatch.reset();
+    return;
+  }
+  const reg = hive.registry();
+  poolWakeRetry.prune((id) => !!reg.agents[id] && !reg.agents[id].archived);
+  const rosterSnapshot = roster.read();
+  const rosterWorkers = limitRosterAgents();
+  const restorable = new Map(rosterWorkers.dormant.map((view) => [view.id, view]));
+  const liveViews = new Map(rosterWorkers.live.map((view) => [view.id, view]));
+  const rosterLive = new Set(rosterWorkers.live.map((view) => view.id));
+  const keepRunning = new Set([...rosterSnapshot?.agents ?? [], ...rosterSnapshot?.restorable ?? []]
+    .flatMap((row) => {
+      const agent = row as { id?: unknown; keepRunning?: unknown } | null;
+      return agent?.keepRunning === true && typeof agent.id === 'string' ? [agent.id] : [];
+    }));
+  const now = Date.now();
+  const exhaustion = exhaustedEngines(now);
+  const readings = engineReadings(now);
+  const thresholds = getEngineThresholds(cfg);
+  const state: PoolState = {
+    focus: readProjectFocus(root),
+    closingTime: allowQuit || closingTime.isActive(),
+    restartPending: restartPending.isOn(),
+    warn: (line) => console.warn(`[pool] ${line}`),
+    workers: Object.entries(settings?.workers ?? {}).flatMap(([id, access]) => {
+      const agent = reg.agents[id];
+      const bad = workerNeeds(access?.needs).bad;
+      for (const b of bad) {
+        const key = `${id}:${b}`;
+        if (!warnedBadWorkerNeeds.has(key)) { warnedBadWorkerNeeds.add(key); console.warn(`[pool] worker ${id} config needs "${b}": only unity, network and chrome are known; ignored`); }
+      }
+      const view = restorable.get(id) ?? liveViews.get(id);
+      // An SDK worker has no PTY roster row: the SDK scheduler wakes it from its todo cards.
+      const sdk = isAgentSdkAgent(id);
+      if (!agent || agent.archived || agent.isGod || id === reg.godId || agent.isAssistant || view?.pinned ||
+          keepRunning.has(id) || (!sdk && !view) || !Array.isArray(access?.kinds) ||
+          !Array.isArray(access?.projects)) return [];
+      const controlState = control.snapshot(id);
+      const pendingWake = existsSync(join(root, 'wake-requests', `${id}.json`));
+      const sdkRunning = sdk && agentSdkScheduler.isRunning(id);
+      const sdkReserveHeld = sdk && creditsLedger.reserveRefusal('sdk-wake') !== null;
+      const idleLive = !sdk && !agent.dormant && !!liveViews.get(id) && todoNudger.isIdleForPool(id, now, workerOnlyWaitsOnLime(id, cards)) && !!todoNudgeFacts(id).canClose;
+      const dispatchedUntil = explicitWakeDispatches.get(id) ?? 0;
+      const startPending = poolStartWatch.observe(id, pendingWake || spawns.active().includes(id) || toolCalls.active().includes(id) ||
+        pendingInstallRelaunch.has(id) || pendingCardCloses.has(id) || Date.now() < dispatchedUntil, now);
+      const transitionInFlight = startPending || limitHeld(id);
+      return [{
+        id, role: agent.role, kinds: access.kinds, projects: access.projects,
+        needs: workerNeeds(access.needs).needs,
+        dormant: agent.dormant === true && !sdkRunning, restorable: true,
+        live: sdk ? sdkRunning : rosterLive.has(id),
+        idle: idleLive,
+        startInFlight: idleLive ? transitionInFlight : (startPending || otherLiveSession(id, '', ptyToAgent, livePtyIds()) || liveSessions.has(id) || limitHeld(id) || sdkRunning),
+        wakingMail: hive.inbox(id).some(mailWakesAgent),
+        onHold: sdkReserveHeld || poolWorkerOnHold({
+          agentOnHold: !!agent.onHold, paused: controlState.paused, halted: controlState.halted,
+          autoDeliveryPaused: controlState.autoDeliveryPaused, breakerLevel: breaker.levelFor(id),
+          wakeMode: wakeModeFor(id), held: poolWakeRetry.isHeld(id)
+        }),
+        quotaHeld: limitHeld(id)
+      }];
+    }),
+    canLaunch: (worker, card) => {
+      if (!projectEntry(root, String(card.project)).ok || jailRefusals.held(worker.id, card.id) ||
+          hive.cloneRefusalHeld(worker.id, card.id)) return false;
+      // The SDK scheduler holds its own gates (closing, limits, pause) and picks its model per wake.
+      if (isAgentSdkAgent(worker.id)) return true;
+      const view = restorable.get(worker.id) ?? liveViews.get(worker.id);
+      if (!view) return false;
+      const walk = agentWalk(view, now, true, currentStep(card));
+      if (isLocalOnlyAgent(cfg, worker.id)) {
+        return false;
+      }
+      const cardEng = typeof card.engine === 'string' && card.engine.trim() ? parseModelEntry(card.engine) : null;
+      const why = exclusionFor(worker.id, false);
+      const pick = pickAgentEntry({
+        walk, readings, nowMs: now, thresholds, pin: view.pin,
+        cardEngine: cardEng?.ok ? cardEng.entry : null,
+        candidateOf: (entry) => {
+          const candidate = candidateFor(entry, worker.id);
+          return { ...candidate, blocked: candidate.blocked || isExhausted(exhaustion, candidate.engine, now) ||
+            !!why(entry) };
+        }
+      });
+      return !!pick.entry && !pick.quotaBlocked && !isExhausted(exhaustion, engineFor(pick.entry.provider, pick.entry.model), now);
+    }
+  };
+  const proposal = planPoolClaim(cards, state);
+  settlePoolPass({
+    cards, state, proposal, queuedCount: queued.length, now, watch: poolStallWatch,
+    claim: (card, assignee, st) => hive.claimPoolTask(card, assignee, st),
+    promoteIdle: (assignee, onlyWaitsOnLime) => todoNudger.promoteIdleForPool(assignee, now, onlyWaitsOnLime),
+    log: (entry) => hive.appendLog(entry as Parameters<typeof hive.appendLog>[0]),
+    warn: (m) => console.warn(m),
+    noteTasksChanged
+  });
 }
 
 /** A model change from the panel starts a fresh session; leave it the same handoff note a
@@ -4765,12 +6227,22 @@ ipcMain.handle('hive:switchHandoff', async (_evt, id: unknown, from: unknown, to
   return true;
 });
 
+// Card snip-20261207-151431: the queued renderer nudge claims its ids from the same ledger as the watchdog.
+ipcMain.handle('hive:claim-nudge-ids', (_evt, agentId: unknown, ids: unknown, closing: unknown): string[] => {
+  if (typeof agentId !== 'string' || !Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) return [];
+  return hive.claimNudgeIds(agentId, ids, closing === true);
+});
 ipcMain.handle('hive:wakeMode', (_evt, id: unknown) => (typeof id === 'string' ? wakeModeFor(id) : 'normal'));
+// One batched read per renderer tick (card 1896): the nudge loop and the dormant wakes ask once, not once per agent.
+ipcMain.handle('hive:wakeModes', (_evt, ids: unknown) => wakeModeBatch(ids, (id) => wakeModeFor(id)));
 
 /** The renderer could not start a worker a wake request named: refile it under .failed/ with
  *  the reason, so the Boss sees a refusal instead of a .done that started nothing. */
-ipcMain.handle('hive:wakeRequestFailed', (_evt, id: unknown, reason: unknown) =>
-  typeof id === 'string' && hive.failWakeRequest(id, typeof reason === 'string' ? reason : 'the worker could not be started'));
+ipcMain.handle('hive:wakeRequestFailed', (_evt, id: unknown, reason: unknown) => {
+  if (typeof id !== 'string') return false;
+  explicitWakeDispatches.delete(id);
+  return hive.failWakeRequest(id, typeof reason === 'string' ? reason : 'the worker could not be started');
+});
 
 // ─── IPC: full reset (wipe data + config, relaunch into onboarding) ──────────
 ipcMain.handle('app:resetAll', () => {
@@ -4807,7 +6279,7 @@ ipcMain.handle('app:resetAll', () => {
   // Back to first-run defaults, then relaunch clean so all in-memory services
   // re-bootstrap from scratch and the renderer lands on onboarding.
   resetConfig();
-  app.relaunch();
+  relaunchCamp({ appImage: process.env.APPIMAGE, args: process.argv.slice(1), pid: process.pid, app, launchAfterExit: launchAppImageAfterExit });
   app.exit(0);
 });
 
@@ -4823,6 +6295,7 @@ ipcMain.handle('hive:agentUsage', (_evt, cwd: unknown) =>
 // (re)started session zeroes the gauge instead of leaving a stale value up.
 ipcMain.handle('hive:agentContext', (_evt, agentId: unknown) => {
   if (typeof agentId !== 'string') return null;
+  if (liveSessions.get(agentId)?.provider === 'codex') return readCodexContext(agentId);
   const tp = hookServer.transcriptPath(agentId);
   if (!tp) return null;
   return readContextTokens(tp) ?? 0;
@@ -4835,55 +6308,6 @@ ipcMain.handle('hive:agentContextRead', (_evt, agentId: unknown) => {
   const tp = hookServer.transcriptPath(agentId);
   if (!tp) return null;
   return readContextReadSince(tp, Date.now() - CONTEXT_READ_WINDOW_MS);
-});
-
-// A consolidated, NON-SENSITIVE per-agent directory for the voice read-layer
-// (Realtime Michael's get_agent_detail / list_agents). One read that joins
-// everything the office-floor sidebar + telemetry know per agent: the registry
-// record (name/role/provider/cwd/status/archived/isGod/isAssistant/sessionId/
-// cwdValid), live token + breaker + last-tool telemetry, and the current context
-// window fill. Includes ARCHIVED agents (unlike the heartbeat's fleet.json, which
-// is live-only) so Michael can speak to inactive agents — their cwd and memory
-// stay reachable. PII-free: no secrets, env, or API keys ever leave main; cost is
-// carried as tokens (+ a usd field the voice layer deliberately never speaks).
-ipcMain.handle('hive:agentDirectory', () => {
-  if (!hive.enabled()) return { godId: null, agents: [] };
-  const reg = hive.registry();
-  const snap = telemetry.snapshot();
-  const usageById = new Map(snap.usage.map((u) => [u.agentId, u]));
-  const now = Date.now();
-  const agents = Object.entries(reg.agents).map(([id, a]) => {
-    const u = usageById.get(id) ?? offTranscriptUsage(id, a.provider, a.sessionId);
-    const spans = snap.spans[id] ?? [];
-    const tokens = u ? u.input + u.output + u.cacheRead + u.cacheCreation : 0;
-    const ctx = hookServer.contextFor(id);
-    return {
-      id,
-      name: a.name,
-      role: a.role ?? (a.isGod ? 'orchestrator' : 'agent'),
-      provider: a.provider ?? 'claude',
-      model: u?.model ?? null,
-      status: a.status ?? 'idle',
-      cwd: a.cwd ?? null,
-      cwdValid: a.cwdValid ?? null,
-      archived: !!a.archived,
-      isGod: !!a.isGod,
-      isAssistant: !!a.isAssistant,
-      sessionId: a.sessionId ?? null,
-      hasMemory: hive.hasMemory(id),
-      inboxBacklog: hive.inboxBacklog(id),
-      breaker: breaker.levelFor(id),
-      tokens,
-      usd: u ? Number(u.usd.toFixed(4)) : 0,
-      lastTool: spans.length ? spans[spans.length - 1].tool : (u as { lastTool?: string | null } | undefined)?.lastTool ?? null,
-      lastActiveSecAgo: u ? Math.round((now - u.ts) / 1000) : null,
-      activityUnknown: activityUnknown(a.provider, u),
-      contextTokens: ctx?.tokens ?? null,
-      contextLimit: ctx?.limit ?? null,
-      contextPct: ctx && ctx.limit > 0 ? Math.round((ctx.tokens / ctx.limit) * 100) : null
-    };
-  });
-  return { godId: reg.godId, agents };
 });
 
 // ─── IPC: live telemetry (the OTel collector — the locked usage-provider seam) ─
@@ -4942,7 +6366,7 @@ ipcMain.handle('control:steer', (_evt, agentId: unknown, text: unknown) => {
 });
 ipcMain.handle('control:halt', (_evt, agentId: unknown) => {
   if (typeof agentId !== 'string') return null;
-  control.halt(agentId);
+  control.halt(agentId, 'operator', sessionWork(agentId));
   return control.snapshot(agentId);
 });
 ipcMain.handle('control:unhalt', (_evt, agentId: unknown) => {
@@ -4952,6 +6376,8 @@ ipcMain.handle('control:unhalt', (_evt, agentId: unknown) => {
 });
 ipcMain.handle('control:snapshot', (_evt, agentId: unknown) =>
   typeof agentId === 'string' ? control.snapshot(agentId) : null);
+ipcMain.handle('control:flagsSnapshot', (_evt, ids: unknown) =>
+  Array.isArray(ids) ? control.flagsSnapshot(ids.filter((id): id is string => typeof id === 'string')) : null);
 
 // ─── IPC: scheduled missions (recurring auto-dispatch) ──────────────────────
 ipcMain.handle('missions:list', () => readConfig().missions ?? []);
@@ -5421,138 +6847,7 @@ ipcMain.handle('freeflow:transcribe', async (_evt, arg: unknown) => {
   return out;
 });
 
-// ─── IPC: Realtime Michael (voice orchestrator — ephemeral token mint, rt-1) ──
-// MAIN owns the BYOK OpenAI key (encrypted broker, apikey:openai) and mints a
-// short-lived EPHEMERAL client secret; the real key never crosses IPC. All wiring
-// lives in ./realtime so this stays a single registration line.
-registerRealtimeIpc();
-
-// ─── IPC: Realtime Michael voice ACTIONS (rt-5, Phase 2) ─────────────────────
-// Thin adapters over the SAME main fns the god PTY already uses. ALL of the safety
-// spine — soft-vs-destructive tiering, the two-step verbal echo-back confirm, the
-// distinct-token rule, the hard allowlist (kill-god / mass-ops forbidden), and the
-// michael-voice attribution — lives in ./realtimeActions. This site only injects
-// the existing functions; it adds NO new orchestration logic.
-// ─── IPC: Realtime Michael completion watcher (rt-12, Phase 2) ───────────────
-// Jim's net-new engine (realtimeCompletionWatcher.ts) detects a voice-dispatched
-// task finishing (card→done OR a done-reply in michael-voice's inbox) and EMITS it;
-// I own the seam — inject the hive read deps, push completions to the live session
-// (so Michael speaks them unprompted), and bridge waitFor / queue-drain over IPC.
-const completionWatcher = initCompletionWatcher({
-  readTasks: () => { const t = hive.tasks() as { tasks?: TaskCard[] }; return Array.isArray(t?.tasks) ? t.tasks : []; },
-  // Voice dispatches go out as from:michael-voice, so assignee done-replies land here.
-  readInbox: () => {
-    // Voice dispatches go out from:michael-voice, so done-replies normally land in its
-    // inbox — but an assignee may address god out of habit. Merge both inboxes (de-dupe
-    // by id) so a god-addressed completion isn't missed; the detector filters by sender.
-    try {
-      const mv = hive.inbox('michael-voice') as unknown as InboxMessage[];
-      const godId = hive.registry().godId;
-      const god = godId ? (hive.inbox(godId) as unknown as InboxMessage[]) : [];
-      const seen = new Set<string>();
-      return [...mv, ...god].filter((m) => !!m?.id && !seen.has(m.id) && seen.add(m.id) !== undefined);
-    } catch {
-      return [];
-    }
-  },
-  onNotify: (evt) => {
-    try {
-      if (!Notification.isSupported()) return;
-      const reg = hive.registry();
-      const title = resolveGodName(reg.agents[reg.godId ?? 'god']?.name);
-      new Notification({ title, body: evt.summary }).show();
-    } catch { /* best-effort */ }
-  }
-});
-
-registerRealtimeActionIpc({
-  hiveEnabled: () => hive.enabled(),
-  hiveSend: (partial, from) => hive.send(partial, from),
-  hiveTasks: () => hive.tasks(),
-  hiveAddTask: (task) => hive.addTask(task as HiveTask),
-  hivePatchTask: (id, patch) => hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>),
-  hiveDeleteTask: (id) => hive.deleteTask(id),
-  hiveRegistry: () => hive.registry(),
-  hiveLog: (event) => hive.appendLog(event),
-  controlPause: (id, on) => control.pause(id, on),
-  controlSteer: (id, text) => control.steer(id, text),
-  controlHalt: (id) => control.halt(id),
-  controlSnapshot: (id) => control.snapshot(id),
-  killAgent: (id) => {
-    const r = ptyManager.kill(id);
-    teardownPty(id);
-    // A voice (MAIN-initiated) kill: the renderer never removed the card itself
-    // (unlike a UI kill), so tell the floor to archive it. Mirrors hive:agentSpawned.
-    try { liveWebContents()?.send('hive:agentArchived', { id }); } catch { /* window torn down */ }
-    return r;
-  },
-  spawnAgent: async (opts) => {
-    const o = opts as AgentSpawnOptions;
-    const res = await spawnAgentCore(o, null);
-    // The renderer roster is only mutated by renderer-initiated hires (AddAgentModal),
-    // so a MAIN-initiated spawn is invisible on the floor until we broadcast it. The
-    // renderer (useHive) builds the Agent card from this descriptor; addAgent is
-    // idempotent so a renderer-initiated hire is never double-carded.
-    if (res.ok) {
-      try {
-        liveWebContents()?.send('hive:agentSpawned', {
-          id: o.id,
-          name: o.hive?.name ?? o.id,
-          provider: o.provider ?? o.hive?.provider ?? 'claude',
-          cwd: res.worktreePath ?? o.cwd,
-          command: o.command,
-          role: o.hive?.role,
-          worktreePath: res.worktreePath
-        });
-      } catch { /* window torn down */ }
-    }
-    return res;
-  },
-  listMissions: () => readConfig().missions ?? [],
-  // The spec carries lastFiredAt through from listMissions(), so a wholesale write
-  // preserves the scheduler's stamps; edit_schedule is deliberate + rare.
-  saveMissions: (missions) => { writeConfig({ missions }); },
-  // rt-12: register each voice dispatch so the watcher can detect its completion.
-  trackDispatch: (d) => { try { completionWatcher.track({ ...d, kind: 'dispatch' }); } catch { /* watcher unavailable */ } },
-  // ── v0.3.4 full-control extensions ──
-  controlResume: (id) => control.resume(id),
-  controlAutoDelivery: (id, paused) => control.pauseAutoDelivery(id, paused),
-  controlGateTool: (id, toolName, on) => control.gateTool(id, toolName, on),
-  setArchived: (id, archived) => {
-    if (!hive.enabled()) return { ok: false, error: 'hive disabled' };
-    hive.setArchived(id, archived);
-    try { liveWebContents()?.send(archived ? 'hive:agentArchived' : 'hive:agentSpawned', { id }); } catch { /* window gone */ }
-    return { ok: true };
-  },
-  // clear_context: hand the text to the renderer's queue so delivery rides every
-  // existing gate (idle-only, boot grace, draft/picker safety).
-  enqueueToAgent: (id, text) => {
-    try { liveWebContents()?.send('realtime:enqueue', { agentId: id, text }); } catch { /* window gone */ }
-  },
-  getConfigValue: (key) => (readConfig() as unknown as Record<string, unknown>)[key],
-  patchConfig: (patch) => { writeConfig(patch as Partial<HarnessConfig>); }
-});
-
-// rt-12 seam: push detected completions to the live floor; bridge live-flag, queue
-// drain (closed-session warm-start), and wait_for over IPC. Then start polling.
-completionWatcher.onCompletion((evt) => { try { liveWebContents()?.send('realtime:completion', evt); } catch { /* window gone */ } });
-// v0.3.4: the floor delta watcher shares the session-live flag — while a voice
-// session is open it pushes coalesced floor updates the renderer injects as
-// silent conversation items (snapshot-at-connect + append-only deltas).
-const floorWatcher = new RealtimeFloorWatcher({
-  enabled: () => hive.enabled(),
-  registry: () => hive.registry(),
-  tasks: () => hive.tasks(),
-  ptys: () => ptyManager.list().map((p) => ({ id: p.id, lastOutputAt: p.lastOutputAt })),
-  push: (text) => { try { liveWebContents()?.send('realtime:floorDelta', { text }); } catch { /* window gone */ } }
-});
-floorWatcher.start();
-ipcMain.handle('realtime:setSessionLive', (_e, live: unknown) => {
-  completionWatcher.setSessionLive(live === true);
-  floorWatcher.setSessionLive(live === true);
-  return { ok: true };
-});
-// v0.3.4: app self-knowledge for the voice get_app_info tool — version + the
+// v0.3.4: app self-knowledge for Settings — version + the
 // newest CHANGELOG sections. Read-only; ships CHANGELOG.md with the app.
 ipcMain.handle('app:info', () => {
   let changelog = '';
@@ -5564,12 +6859,7 @@ ipcMain.handle('app:info', () => {
     : '';
   return { version: app.getVersion(), changelog: top };
 });
-ipcMain.handle('realtime:drainCompletions', () => completionWatcher.drainQueuedCompletions());
-ipcMain.handle('realtime:waitFor', (_e, taskId: unknown, timeoutMs: unknown) =>
-  typeof taskId === 'string'
-    ? completionWatcher.waitFor(taskId, typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : 120_000)
-    : Promise.resolve({ timedOut: true as const, taskId: '' }));
-completionWatcher.start();
+
 
 // ─── god-triggered ephemeral Slack workers ──────────────────────────────────
 // god drops a spawn-request JSON into HIVE_ROOT/spawn-requests/; MAIN polls that
@@ -5595,6 +6885,9 @@ interface SpawnRequest {
   slack?: { channel: string; thread_ts: string };     // reply target + where failures surface
   isolate?: boolean;                                   // default true (fresh worktree)
   tokenCap?: number;                                   // optional per-worker token cap (advisory P1)
+  /** Card(s) this worker exists for (card 2009): archived when the last one closes. */
+  cardId?: string;
+  cards?: string[];
   // Appearance on the office floor. Both optional and both validated renderer-side
   // against the real cast and accent lists, so a bad value degrades to the default
   // rather than breaking the card.
@@ -5615,6 +6908,8 @@ interface SpawnRequest {
   /** WORK_KINDS (shared/workKind.ts): a reserved engine is
    *  dropped from `engines` unless this is one of its kinds. */
   kind?: WorkKind;
+  /** Overrides the image-making-on-Claude refusal (engineChoice.ts imageMakingSpawnError). */
+  kindReason?: string;
 }
 
 /** One line per temporary-worker start and end in HIVE_ROOT/engine-ledger.jsonl, so
@@ -5636,6 +6931,16 @@ function readEngineLedger(): string {
 }
 
 ipcMain.handle('app:homeDir', () => homedir());
+ipcMain.handle('app:getGamingMode', () => gamingModeMonitor.isActive());
+
+/** Card 2235: the weekly engine ledger ask, written by Camp from the ledger and live readings. */
+function fileEngineLedgerAsk(): void {
+  const now = Date.now();
+  const cfg = readConfig();
+  const table = getEngines(cfg);
+  const ladder = KIND_ENGINES.code.map((id) => ({ id, provider: table[id]?.provider, model: table[id]?.model }));
+  hive.fileEngineLedgerAsk(readEngineLedger(), now, { readings: engineReadings(now, cfg), ladder });
+}
 
 ipcMain.handle('engineLedger:summary', () => {
   const text = readEngineLedger();
@@ -5654,10 +6959,10 @@ let readCodexLimits: () => CodexLimits | null = () => null;
 let readAgyQuota: () => AgyQuota | null = () => null;
 
 /** The /quota panel pool each agy engine draws on (AgyPool.label). */
-const AGY_POOL: Partial<Record<EngineId, string>> = { agy: 'gem', 'agy-claude': 'claude', 'agy-argon': 'argon' };
+const AGY_POOL: Partial<Record<EngineId, string>> = { agy: 'gem', 'agy-claude': 'claude' };
 
 /** Each engine's usage windows with their lengths: Claude's 5h/7d, Codex's 5h/weekly, and
- *  agy's three pools (Gemini for `agy`, Claude and GPT for `agy-claude`, Argon for `agy-argon`). */
+ *  agy's two pools (Gemini for `agy`, Claude and GPT for `agy-claude`). */
 function engineWindows(): Record<EngineId, Array<UsageWindow | undefined>> {
   const claude = readClaudeLimits();
   const codex = readCodexLimits();
@@ -5680,7 +6985,8 @@ function engineWindows(): Record<EngineId, Array<UsageWindow | undefined>> {
     codex: [sec(codex?.fiveHour, codexLen(codex?.fiveHour), codex?.updatedAt), sec(codex?.weekly, codexLen(codex?.weekly), codex?.updatedAt)],
     agy: agy('agy'),
     'agy-claude': agy('agy-claude'),
-    'agy-argon': agy('agy-argon')
+    // Credits-metered (CreditsLedger), no subscription window.
+    'agent-sdk': []
   };
 }
 
@@ -5737,17 +7043,19 @@ function engineLockout(r: EngineReadings): Partial<Record<EngineId, string>> {
 
 /** Why an agent cannot run an entry (its registry settings, or the CLI is not installed), or null. */
 function exclusionFor(agentId: string, isGod: boolean): (e: AgentModelEntry) => string | null {
+  const cfg = readConfig();
+  const localOnly = isLocalOnlyAgent(cfg, agentId);
   const ws = hive.workspaceOf(agentId);
   const sb = hive.codexSandboxOf(agentId);
   const placement: AgentPlacement = {
     unity: ws?.unity === true,
-    network: ws?.network === true,
     extraDirs: ws?.extraDirs.length ?? 0,
-    codexSandbox: sb.stored && readConfig().agentSandbox === true ? sb.level : undefined,
+    codexSandbox: sb.stored && cfg.agentSandbox === true ? sb.level : undefined,
     isGod,
-    ...(isJailed(readConfig(), agentId) ? { jailProviders: JAIL_PROVIDERS } : {})
+    ...(spawnsJailed(cfg, agentId) ? { jailProviders: JAIL_PROVIDERS } : {})
   };
-  return (e) => entryExclusion(e, placement)
+  return (e) => (localOnly ? 'the local-only trial has ended; explicitly clear this stale worker policy'
+    : isLocalModel(e.model) ? 'the triage-local trial has ended' : entryExclusion(e, placement))
     ?? (ptyManager.isCommandAvailable(providerPreset(e.provider).defaultCommand) ? null : `${providerPreset(e.provider).defaultCommand} is not installed`);
 }
 
@@ -5768,58 +7076,209 @@ function allowedModelEntries(agentId: string, isGod: boolean, models: AgentModel
 /** An agent's tier walk for a fresh start (shared/modelTiers.ts): its card's difficulty
  *  (the Boss ignores it) and kind, the camp reservations, and what it cannot run. Without
  *  `forCard` it is the normal-card walk fleet.json and the Edit Agent modal show. */
-function agentWalk(a: { id: string; isGod: boolean; tier: Tier }, nowMs: number, forCard = true): AgentWalk & { difficulty?: Difficulty } {
+function agentWalk(a: { id: string; isGod: boolean; tier: Tier }, nowMs: number, forCard = true, step: CurrentStep | null = forCard ? cardStep(a.id) : null): AgentWalk {
   const cfg = readConfig();
-  const difficulty = forCard && !a.isGod ? cardDifficulty(a.id) : undefined;
-  const escalation = difficulty === 'hard' ? forCardOf(a.id)?.escalation : undefined;
+  // The card's difficulty and escalation both shape a worker's walk; the Boss ignores both.
+  // An escalation applies at any difficulty (shared/modelTiers.ts cardEscalation).
+  const onCard = forCard && !a.isGod;
+  const difficulty = onCard ? step?.difficulty : undefined;
+  if (isLocalOnlyAgent(cfg, a.id)) {
+    return { tiers: [a.tier], walk: [], excluded: [{ entry: LOCAL_ENTRY, tier: a.tier, reason: 'retired local-only trial; choose a supported engine explicitly' }], notes: [], reservedAway: [] };
+  }
+  const escalation = onCard ? forCardOf(a.id)?.escalation : undefined;
   const walk = resolveAgentWalk({
     tiers: parseModelTiers(cfg.modelTiers),
     agentTier: a.tier,
+    isGod: a.isGod,
     difficulty,
     ...(escalation ? { escalation } : {}),
     nowMs,
     exclusion: exclusionFor(a.id, a.isGod),
-    ...(forCard ? { reservations: parseReservations(cfg.reservations), kind: cardKind(a.id) } : {})
+    ...(cfg.artProvider ? { artProvider: cfg.artProvider } : {}),
+    ...(forCard ? { reservations: parseReservations(cfg.reservations), kind: step?.kind } : {})
   });
-  return { ...walk, ...(difficulty ? { difficulty } : {}) };
+  return walk;
 }
 
-/** A persistent agent's fresh-start pick over its tier walk (main/tierPick.ts): a usable
- *  pin, else the first walked tier with room, else a wait until the next reset.
- *  Every call is logged to engine-ledger.jsonl. */
+// Helper refusals affect helper launches only. The parent PTY's turn and quota
+// restoration flow continue to use their own observations.
+const helperRefusedUntil = new Map<EngineId, number>();
+
+function campHelperPlan(agentId: string, mode: HelperMode): HelperPlan {
+  const cfg = readConfig();
+  const session = liveSessions.get(agentId);
+  if (!session) return { candidates: [], reasonCodes: ['session_unavailable'] };
+  if (isCreditsOnly(cfg, agentId)) return { candidates: [], reasonCodes: ['credits_only'] };
+  const hasBwrap = process.platform !== 'linux' || ptyManager.isCommandAvailable('bwrap');
+  const hasSocat = process.platform !== 'linux' || ptyManager.isCommandAvailable('socat');
+  const claudeCanRun = mode === 'read' || process.platform === 'darwin'
+    || (process.platform === 'linux' && hasBwrap && hasSocat);
+  if (isLocalOnlyAgent(cfg, agentId) || session.jail?.net?.localInference === true) return { candidates: [], reasonCodes: ['local_only'] };
+  if (isClaudeProvider(session.provider) && !hive.isGod(agentId)) {
+    // A Claude worker's helper is pinned to a cheap model by step kind: its own model would save nothing per token (card 2479).
+    const pinned = claudeWorkerHelperPlan(cardStep(agentId)?.kind);
+    const engine = engineFor('claude', pinned.candidates[0]?.model);
+    const now = Date.now();
+    if (!claudeCanRun || !ptyManager.isCommandAvailable('claude') || !engine || isExhausted(exhaustedEngines(now), engine, now) || (helperRefusedUntil.get(engine) ?? 0) > now) {
+      return { candidates: [], reasonCodes: ['claude_unavailable'] };
+    }
+    return pinned;
+  }
+  if (session.provider !== 'codex' || (isJailed(cfg, agentId, hive.isReviewerAgent?.(agentId) ? agentId : hive.reviewerId()) && !session.jail?.net)) return { candidates: [], reasonCodes: ['agent_ineligible'] };
+  const view = limitRosterAgents().live.find((v) => v.id === agentId);
+  if (!view) return { candidates: [], reasonCodes: ['agent_ineligible'] };
+  const now = Date.now();
+  const walk = agentWalk(view, now);
+  if (walk.blocked) return { candidates: [], reasonCodes: ['walk_blocked'] };
+  const readings = engineReadings(now, cfg);
+  const exhaustion = exhaustedEngines(now);
+  const codexCommand = mode === 'read' && session.jail?.net
+    ? ptyManager.commandPath('codex') : null;
+  let codexReadReady: boolean | undefined;
+  const claudeCli = ptyManager.isCommandAvailable('claude');
+  const unavailable: 'available' | 'cli_missing' | 'quota_or_policy' = !claudeCli ? 'cli_missing' : 'quota_or_policy';
+  const plan = planHelperCandidatesFromWalk(walk.walk, {
+    mode,
+    codexReadReady: !!codexCommand,
+    codexNetworkJailAvailable: !!session.jail?.net,
+    codexCommandAvailable: !!codexCommand,
+    claudeRunReady: claudeCanRun,
+    codexModelSupported: walk.walk.some(({ entry }) => entry.provider === 'codex' && !!entry.model && CODEX_INSPECTION_MODELS.includes(entry.model)),
+    availability: { claude: unavailable },
+    isAvailable: (entry) => {
+      if (entry.provider === 'claude' && (!claudeCanRun || !claudeCli)) return false;
+      const engine = engineFor(entry.provider, entry.model);
+      if (!engine || isExhausted(exhaustion, engine, now) || refusedEntry(entry, now, agentId)
+          || (helperRefusedUntil.get(engine) ?? 0) > now) return false;
+      const used = readings[engine]?.percent ?? 0;
+      if (used >= Math.min(100, entry.maxPercent ?? 100)) return false;
+      if (entry.provider !== 'codex') return true;
+      if (!codexCommand || !entry.model || !CODEX_INSPECTION_MODELS.includes(entry.model)) return false;
+      codexReadReady ??= codexInspectionReady(codexCommand, session.codexHome);
+      return codexReadReady;
+    }
+  });
+  const candidates = plan.candidates;
+  if (candidates.length > 0) return { candidates, reasonCodes: plan.reasonCodes, ...(codexReadReady && codexCommand ? { codexCommand } : {}) };
+  const reason = mode === 'run'
+    ? helperRunCapabilityReason({ platform: process.platform, hasBwrap, hasSocat })
+    : HELPER_READ_GUIDANCE;
+  return { candidates, reason, reasonCodes: plan.reasonCodes };
+}
+
+function noteCampHelperRefusal(agentId: string, provider: string | undefined, model: string | undefined, message: string | undefined, resetAtMs: number | undefined): void {
+  if (provider !== 'claude') return;
+  if (message !== 'weekly limit' && message !== 'usage limit') return;
+  if (liveSessions.get(agentId)?.provider !== 'codex' || isLocalOnlyAgent(readConfig(), agentId)) return;
+  const engine = engineFor(provider, model);
+  if (!engine) return;
+  const atMs = Date.now();
+  const validReset = typeof resetAtMs === 'number' && resetAtMs > atMs && resetAtMs <= atMs + SEVEN_DAYS_MS ? resetAtMs : undefined;
+  helperRefusedUntil.set(engine, Math.max(helperRefusedUntil.get(engine) ?? 0, hitUntil({ atMs, message, resetAtMs: validReset })));
+}
+
+/** The retired triage-local trial is never eligible, including stale persisted pins. */
+const localDown = (e: AgentModelEntry): boolean => isLocalModel(e.model);
+
+/** Whether an agent's pin to `e` still has room: not ruled out, refused, exhausted or held after an engine failure. */
+function pinUsable(agentId: string, isGod: boolean, e: AgentModelEntry, nowMs = Date.now(), exhaustion?: ExhaustionMap): boolean {
+  const engine = engineFor(e.provider, e.model);
+  return !localDown(e) && !exclusionFor(agentId, isGod)(e) && !refusedEntry(e, nowMs, agentId) && !isExhausted(exhaustion ?? exhaustedEngines(nowMs), engine, nowMs)
+    && !engineOutages.blocks(agentId, engine, nowMs);
+}
+
+const isGodAgent = (id: string): boolean => id === hive.registry().godId || !!hive.registry().agents[id]?.isGod;
+
+function workerTierForCurrent(current: AgentModelEntry | undefined) {
+  return agentTierOf(undefined, parseModelTiers(readConfig().modelTiers), current);
+}
+
+/** Final authority for restore, direct restart/resume and main-initiated worker spawns.
+ *  Validate the CLI argv against the current card without consuming a pin or repicking. */
+function hardLaunchError(opts: AgentSpawnOptions, provider: AgentProvider): string | undefined {
+  const id = opts.hive?.id;
+  if (!id || isGodAgent(id) || cardDifficulty(id) !== 'hard') return;
+  const current = { provider, model: spawnModelArg(provider, opts.args) };
+  const now = Date.now();
+  const walk = agentWalk({ id, isGod: false, tier: 'strong' }, now);
+  const entry = hardStepEntry(walk, current);
+  if (!entry) return `${HARD_MODEL_WAIT}. ${entryLabel(current)} is ineligible${walk.blocked ? `: ${walk.blocked}` : ''}.`;
+  const readings = engineReadings(now);
+  const c = candidateFor(entry, id);
+  if (isExhausted(exhaustedEngines(now), c.engine, now) || !hardStepEntryHasRoom({ candidateOf: () => c, readings }, entry)) {
+    return `${HARD_MODEL_WAIT}. ${entryLabel(entry)} has no quota available.`;
+  }
+}
+
+/** Fresh-start picks over the tier walk for the next card's current step (main/agentPick.ts);
+ *  one pick holds across card hops. Every call is logged to engine-ledger.jsonl. */
+const agentPicker = createAgentPicker({
+  now: () => Date.now(),
+  nextCard: (id) => sessionCard(id),
+  walk: (id, step, _card, req) => {
+    const view = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((v) => v.id === id);
+    const cfg = readConfig();
+    const tier: Tier = req.isGod
+      ? (isTier(cfg.godTier) ? cfg.godTier : 'strong')
+      : (view?.tier ?? workerTierForCurrent(req.current));
+    return agentWalk({ id, isGod: req.isGod, tier }, Date.now(), true, step);
+  },
+  // A pin sticks while its entry has room and is not refused; it applies again after a reset.
+  pin: (id) => modelSwitcher.pinned(id, (e) => pinUsable(id, isGodAgent(id), e)),
+  usable: (id, e) => pinUsable(id, isGodAgent(id), e),
+  fallback: (id) => claudeFallbackFor(id, isGodAgent(id)),
+  limitTarget: (id) => { const t = limitTargets.get(id); return t && Date.now() - t.atMs < LIMIT_TARGET_TTL_MS ? t.entry : null; },
+  readings: () => engineReadings(),
+  candidateOf: (id, e) => candidateFor(e, id),
+  thresholds: () => getEngineThresholds(readConfig()),
+  ledger: appendEngineLedger,
+  log: (row) => {
+    const sessionId = hive.registry().agents[String(row.agentId)]?.sessionId;
+    hive.appendLog({ ...row, ...(sessionId ? { sessionId } : {}) } as Parameters<typeof hive.appendLog>[0]);
+  },
+  reportPin: (id, text) => hive.send({ to: 'god', act: 'inform', subject: `${hive.registry().agents[id]?.name ?? id}: pin ignored for the current step`, body: text, requires_reply: false }, 'harness'),
+  reportSwitchLoop: (id, text) => hive.send({ to: 'god', act: 'inform', subject: `${hive.registry().agents[id]?.name ?? id}: model switch is looping`, body: text, requires_reply: false }, 'harness'),
+  fixedEntry: (id) => creditsOnlyEntry(id),
+  ledgerExtras: (id, entry, walk) => {
+    const readings = engineReadings();
+    const difficulty = walk.difficulty;
+    const view = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((v) => v.id === id);
+    const card = forCardOf(id);
+    return {
+      tier: view?.tier, difficulty, usage: engineUsage(), pace: enginePace(readings), lockout: engineLockout(readings),
+      effort: entry ? ledgerEffort(entry.provider) : undefined,
+      ...(card ? { sendBacks: card.sendBacks ?? 0 } : {})
+    };
+  }
+});
+
 ipcMain.handle('engine:chooseForAgent', (_evt, req: unknown) => {
   const r = (req ?? {}) as { agentId?: unknown; isGod?: unknown; current?: unknown };
   if (typeof r.agentId !== 'string' || !r.agentId) return null;
   const agentId = r.agentId;
+  if (isLocalOnlyAgent(readConfig(), agentId)) {
+    return { entry: null, quotaBlocked: false, reason: 'the local-only trial has ended; explicitly clear this stale worker policy', excluded: [] };
+  }
+  // A headless agent-sdk worker picks its model at each SDK wake (sdkWakeModelOf); no fresh-start pick here.
+  if (isAgentSdkAgent(agentId)) return SDK_AGENT_MODEL_CHOICE;
   const view = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((v) => v.id === agentId);
   const current = cleanModelList([r.current])[0] ?? view?.current;
   const isGod = view?.isGod ?? r.isGod === true;
-  const tier = view?.tier ?? agentTierOf(undefined, parseModelTiers(readConfig().modelTiers), current);
-  const readings = engineReadings();
-  const nowMs = Date.now();
-  const walk = agentWalk({ id: agentId, isGod, tier }, nowMs);
-  // A pin sticks while its entry has room and is not refused; it applies again after a reset.
-  const pin = modelSwitcher.pinnedEntry(agentId, (e) =>
-    !exclusionFor(agentId, isGod)(e) && !refusedEntry(e, nowMs, agentId) && !isExhausted(exhaustedEngines(nowMs), engineFor(e.provider, e.model), nowMs));
-  const pick = pickAgentEntry({
-    walk, readings, nowMs, pin, thresholds: getEngineThresholds(readConfig()),
-    candidateOf: (e) => candidateFor(e, agentId)
-  });
-  const excluded = walk.excluded.map((x) => ({ entry: x.entry, reason: x.reason }));
-  const difficulty = walk.difficulty;
-  const card = forCardOf(agentId);
-  appendEngineLedger({
-    kind: 'agent-pick', agentId, chosen: pick.entry ? entryLabel(pick.entry) : null,
-    previous: current ? entryLabel(current) : undefined,
-    changed: !!pick.entry && !!current && !sameEntry(pick.entry, current),
-    reason: pick.reason, tier, pickedTier: pick.tier,
-    excluded: excluded.length ? excluded.map((x) => `${entryLabel(x.entry)}: ${x.reason}`) : undefined,
-    difficulty, usage: engineUsage(), pace: enginePace(readings), lockout: engineLockout(readings),
-    effort: pick.entry ? ledgerEffort(difficulty, pick.entry.provider, pick.entry.model, agentEffort(agentId, pick.entry.provider)) : undefined,
-    ...(card ? { card: card.id, sendBacks: card.sendBacks ?? 0 } : {}),
-    ...escalationLedger(walk, pick)
-  });
-  return { entry: pick.entry, quotaBlocked: pick.quotaBlocked, reason: difficulty ? `${difficulty} card; ${pick.reason}` : pick.reason, excluded };
+  // A session waiting to resume after a Camp restart keeps the engine that recorded it (card 2418).
+  const recorded = bootResume.pending(agentId);
+  if (recorded) {
+    if (!ptyForAgent(agentId)) hive.notePickedCard(agentId, sessionCard(agentId)?.id);
+    const entry: AgentModelEntry = current && current.provider === recorded.engine
+      ? current
+      : { provider: recorded.engine as AgentProvider, ...(recorded.model ? { model: recorded.model } : {}) };
+    return { entry, quotaBlocked: false, reason: 'resuming its session after the Camp restart', excluded: [] };
+  }
+  const pick = agentPicker.choose({ agentId, isGod, current, live: !!ptyForAgent(agentId) });
+  // The start prompt names this card first, so the model and the session work the same card (card 2271).
+  if (!ptyForAgent(agentId)) hive.notePickedCard(agentId, sessionCard(agentId)?.id);
+  const difficulty = pick.walk.difficulty;
+  if (difficulty === 'hard' && pick.quotaBlocked && !ptyForAgent(agentId)) holdDormantHardStep(agentId, current?.provider);
+  return { entry: pick.entry, quotaBlocked: pick.quotaBlocked, reason: difficulty ? `${difficulty} card; ${pick.reason}` : pick.reason, excluded: pick.excluded };
 });
 
 // Provider usage limits: hold, hand off and switch.
@@ -5834,15 +7293,83 @@ const agyRefusals = new AgyRefusalStore();
 function offTranscriptUsage(id: string, provider: string | undefined, sessionId: string | undefined) {
   return agyUsageSample(id, provider, sessionId) ?? codexUsageSample(id, provider, sessionId, hive.root());
 }
+
+function agyContextWindow(usage: ReturnType<typeof agyUsageSample>) {
+  if (usage?.contextUsed === undefined || usage.contextLimit === undefined) return undefined;
+  return { tokens: usage.contextUsed, limit: usage.contextLimit, ts: usage.ts };
+}
+
+/** Read the current registry session on demand for the roster and pressure checks. */
+function readAgyContext(id: string) {
+  if (liveSessions.get(id)?.provider !== 'antigravity') return undefined;
+  const a = hive.registry().agents[id];
+  if (a?.provider !== 'antigravity' || a.archived || a.dormant || !a.sessionId) return null;
+  const raw = a.isGod
+    ? readConfig().godModel
+    : roster.read()?.agents.find((x): x is { id?: unknown; model?: unknown } => !!x && typeof x === 'object' && (x as { id?: unknown }).id === id)?.model;
+  const model = typeof raw === 'string' && raw ? raw : undefined;
+  return agyContextWindow(agyUsageSample(id, a.provider, a.sessionId, model)) ?? null;
+}
+const codexPollGuard = new CodexPollGuard();
+/** Codex polls never reach PreToolUse, so a run of empty write_stdin / wait calls is read
+ *  off the rollout and the worker is steered at its next hooked tool call. */
+function checkCodexPolls(id: string, provider: string | undefined, sessionId: string | undefined): void {
+  if (provider !== 'codex') return;
+  const tail = codexRolloutTail(sessionId, sessionRoots(join(homedir(), '.codex'), hive.root()));
+  const hit = tail ? codexPollGuard.check(id, tail.text) : null;
+  if (!hit) return;
+  hive.appendLog({ kind: 'codex-poll-streak', agentId: id, sessionId, streak: hit.streak });
+  control.steer(id, hit.message);
+}
 /** Codex with no readable rollout: the activity signal is missing, not absent. */
-function activityUnknown(provider: string | undefined, u: unknown): boolean { return provider === 'codex' && !u; }
 const noProgressWatch = new NoProgressWatch();
+const stallLadder = new StallLadder({ rungMs: NO_PROGRESS_MS });
+/** The pending set each idle worker was last ladder-nudged for: the short idle window fires once per set, then the usual one. */
+const idleStallNudged = new Map<string, string>();
+/** The last ladder nudge per agent, and the wait key the Boss was last told about, so a worker that answers with no work is not nudged every window. */
+const ladderNudges = new Map<string, LadderNudge>();
+const quietWaitTold = new Map<string, string>();
+/** Card 2396: the Boss's stall notices, so a repeat within one stuck spell is logged, not mailed. */
+const bossStallGate = new BossStallGate();
+const agyTrustWatch = new AgyTrustWatch();
 const modelActivity = new Map<string, { tokens: number; at: number }>();
 function modelActivityAt(id: string, tokens: number, now: number): number {
   const prev = modelActivity.get(id);
+  // A fresh session starts at 0 tokens; resetting from non-zero to 0 is not model progress.
+  if (prev && tokens === 0) {
+    if (prev.tokens !== 0) modelActivity.set(id, { tokens: 0, at: prev.at });
+    return prev.at;
+  }
   if (!prev || prev.tokens !== tokens) { modelActivity.set(id, { tokens, at: now }); return now; }
   return prev.at;
 }
+const stallNudgeHandler = createStallNudgeHandler({
+  getProxy: (agentId) => jailProxies.get(agentId),
+  probe: (sock) => probeJailProxy(sock),
+  restartProxy: (agentId, expectedPtyId) => restartAgentJailProxy(agentId, expectedPtyId),
+  readState: (agentId) => {
+    const now = Date.now();
+    const reg = hive.registry();
+    const agent = reg.agents[agentId];
+    const { live } = limitRosterAgents();
+    const isLive = live.some((x) => x.id === agentId);
+    const paused = Boolean(agent?.onHold) || closingTime.isActive();
+    const tasks = tasksOf(hive.tasks());
+    const pending = paused ? null : noProgressPendingWork(agentId, tasks, hive.inbox(agentId), unityBroker.waitingCardIds(agentId));
+    const pendingKey = pending ? [...pending.taskIds, ...pending.messageIds].join(',') : '';
+    const waitKey = pending ? `${pendingKey}|${cardSetKey((tasks as unknown as NudgeCard[]).filter((t) => pending.taskIds.includes(String(t?.id))))}` : '';
+    const usage = telemetry.snapshot().usage.find((u) => u.agentId === agentId)
+      ?? offTranscriptUsage(agentId, agent?.provider, agent?.sessionId);
+    const workAt = lastWorkAt(agentId);
+    const activityAt = Math.max(workAt, modelActivityAt(agentId, usage ? usage.input + usage.output + usage.cacheRead + usage.cacheCreation : 0, now));
+    return { live: isLive, pending, pendingKey, waitKey, activityAt, workAt, now };
+  },
+  recordIdleNudged: (agentId, pendingKey) => { idleStallNudged.set(agentId, pendingKey); },
+  recordLadderNudge: (agentId, record) => { ladderNudges.set(agentId, record); },
+  sendNudge: (agentId, reason, pending) => nudgeStalled(agentId, reason, pending),
+  logProxyRestart: (agentId, d) => { logStallRung(agentId, 'proxy-restart', d); },
+  onError: (_agentId, err) => { console.error('[stall-ladder] proxy health-check failed:', err); }
+});
 const refusalTerminals = new Map<string, AgyRefusalTerminal>();
 
 let refusalHydratedRoot: string | null = null;
@@ -5869,19 +7396,39 @@ function refusedEntry(e: AgentModelEntry, now = Date.now(), agentId?: string): b
   const agyRef = e.provider === 'antigravity'
     ? (e.model ? agyRefusals.active(e.model, now) : agentId ? agyRefusals.forAgent(agentId, undefined, now) : undefined)
     : undefined;
-  const agyActive = agyRef && (!engine || (restoredAt.get(engine) ?? 0) < agyRef.atMs);
-  return (engine && limitHits.has(engine)) === true || !!agyActive;
+  const agyEngine = agyRef ? (engineFor('antigravity', agyRef.model) ?? engine) : engine;
+  const agyActive = agyRef && (!agyEngine || (restoredAt.get(agyEngine) ?? 0) < agyRef.atMs);
+  const trustFailed = e.provider === 'antigravity' && !!agentId && agyTrustWatch.isFailed(agentId, now);
+  return (engine && limitHits.has(engine)) === true || !!agyActive || trustFailed;
+}
+
+/** The agent's current engine and whether a refusal for that entry stands, for restoredNoticeDue. */
+function currentForNotice(id: string, now: number): { engine: string | undefined; refused: boolean } | undefined {
+  const { live, dormant } = limitRosterAgents();
+  const entry = [...live, ...dormant].find((a) => a.id === id)?.current;
+  return entry ? { engine: engineFor(entry.provider, entry.model), refused: refusedEntry(entry, now, id) } : undefined;
 }
 
 function candidateFor(e: AgentModelEntry, agentId: string) {
-  return { engine: engineFor(e.provider, e.model), label: entryLabel(e), blocked: refusedEntry(e, Date.now(), agentId), ...(e.maxPercent !== undefined ? { maxPercent: e.maxPercent } : {}) };
+  const engine = engineFor(e.provider, e.model);
+  const now = Date.now();
+  return { engine, label: entryLabel(e), blocked: refusedEntry(e, now, agentId) || engineOutages.blocks(agentId, engine, now), ...(e.maxPercent !== undefined ? { maxPercent: e.maxPercent } : {}) };
 }
 
 /** Each live agent's session: when its PTY started, on which CLI, in which folder. A
  *  refusal logged before `atMs` belongs to an earlier session. */
-const liveSessions = new Map<string, { atMs: number; provider: AgentProvider; cwd: string }>();
+const liveSessions = new Map<string, { atMs: number; provider: AgentProvider; cwd: string; codexHome?: string; codexThread?: string; jail?: JailPlan; spawned?: AgentModelEntry }>();
+/** Card 2485: the model each agent's live PTY session was confirmed on by inference; cleared at spawn and teardown. */
+const confirmedModels = new Map<string, string>();
 /** Agents held at a spent limit with nowhere to move (dormant ones included). */
-const limitWaits = new Map<string, LimitWait & { engine: EngineId; resumeAtMs?: number; refused: boolean; atMs?: number; capacityRestored?: boolean }>();
+const limitWaits = new LimitWaitTable<LimitWait & { engine?: EngineId; resumeAtMs?: number; refused: boolean; atMs?: number; capacityRestored?: boolean }>((waits) => {
+  try { liveWebContents()?.send('hive:limitWaits', waits); } catch { /* window torn down */ }
+});
+
+/** Re-evaluated against the entire eligible walk on each limit beat. */
+function holdDormantHardStep(agentId: string, provider?: string): void {
+  limitWaits.set(agentId, { provider: provider ?? 'unknown', refused: false, reason: HARD_MODEL_WAIT });
+}
 /** The one toast per hold telling the human an agent is locked; kept in step with limitWaits. */
 const limitLockNotices = new LimitLockNotices(() => !!readConfig().notifications, breakerToast);
 /** Expiry alerts for earned Codex reset credits before they expire. */
@@ -5897,7 +7444,16 @@ const reservationExpiryNotices = new ReservationExpiryNotices(
   (keys) => { try { persist.setKv(RESERVATION_EXPIRY_KV, keys); } catch { /* DB best-effort */ } }
 );
 /** Agents proposed to the renderer for a limit switch, with what main expects them to move to. */
-const pendingSwitches = new Map<string, { from: string; to: string; resetAtMs?: number; proposedAt: number; manual?: boolean }>();
+const switchHoldClock = new SwitchHoldClock();
+const pendingSwitches = new Map<string, { from: string; to: string; toEntry?: AgentModelEntry; resetAtMs?: number; proposedAt: number; manual?: boolean }>();
+/** Where a limit switch just sent an agent: its next fresh pick keeps this when the walk has no room. */
+const limitTargets = new Map<string, { entry: AgentModelEntry; atMs: number }>();
+const LIMIT_TARGET_TTL_MS = 5 * 60_000;
+/** Claude entries an agent may use when its own walk has no room (agentPick claudeFallback), minus what cannot run for it. */
+function claudeFallbackFor(agentId: string, isGod: boolean): AgentModelEntry[] {
+  const out = exclusionFor(agentId, isGod);
+  return claudeFallback(parseModelTiers(readConfig().modelTiers)).filter((e) => !out(e));
+}
 /** Session-log tails already parsed, by path; re-read only when size or mtime changes. */
 const limitLogCache = new Map<string, { size: number; mtimeMs: number; hit: LimitHit | null }>();
 const LIMIT_TAIL_BYTES = 128 * 1024;
@@ -5911,24 +7467,28 @@ let limitStopTimer: ReturnType<typeof setTimeout> | null = null;
 function switchChoices(agentId: string): AgentModelEntry[] {
   const a = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((x) => x.id === agentId);
   if (!a) return [];
+  if (isLocalOnlyAgent(readConfig(), agentId)) return [];
   const known: AgentModelEntry[] = [];
   const providers = { ...modelCatalogData.providers, ...(loadRuntimeModelCatalog(runtimeCatalogSources(), lastAgyModelOutput)?.providers ?? {}) } as Record<string, Array<{ id?: string }>>;
   for (const [provider, models] of Object.entries(providers)) {
     for (const m of models) known.push({ provider: provider as AgentModelEntry['provider'], ...(m.id ? { model: m.id } : {}) });
   }
   const tiers = parseModelTiers(readConfig().modelTiers);
-  const { allowed } = allowedModelEntries(agentId, a.isGod, [...TIERS.flatMap((t) => tiers[t]), a.current, ...known]);
-  return cleanModelList(allowed);
+  return buildSwitchChoices({
+    isBoss: a.isGod, tiers: TIERS.flatMap((t) => tiers[t]), current: a.current, catalog: known,
+    allowed: (entries) => allowedModelEntries(agentId, a.isGod, entries).allowed
+  });
 }
 
-/** Store `entry` as the agent's engine and its persisted pin, and tell the open windows. */
-function persistModelChoice(id: string, entry: AgentModelEntry): void {
+/** Store `entry` as the agent's engine, with `pin` its persisted pin or absent to keep the
+ *  one it has, and tell the open windows. */
+function persistAgentEntry(id: string, entry: AgentModelEntry, pin?: AgentModelEntry): void {
   const isGod = id === (hive.registry().godId ?? 'god') || hive.registry().agents[id]?.isGod === true;
   const cfg = readConfig();
   const command = buildSpawnCommand({ defaultCommand: cfg.defaultCommand, autoMode: cfg.autoMode !== false }, entry.model, entry.provider);
   const view = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((v) => v.id === id);
   const effectiveLadder = view ? agentWalk(view, Date.now(), false).walk.map((w) => w.entry) : [entry];
-  const patch: AgentBalancerPatch = { id, isGod, provider: entry.provider, model: entry.model, command, engineChanged: true, pin: entry, effectiveLadder };
+  const patch: AgentBalancerPatch = { id, isGod, provider: entry.provider, model: entry.model, command, engineChanged: true, ...(pin ? { pin } : {}), effectiveLadder };
   applyBalancerPatches([patch]);
   for (const w of allWindows) {
     if (!w.isDestroyed() && !w.webContents.isDestroyed()) {
@@ -5937,11 +7497,17 @@ function persistModelChoice(id: string, entry: AgentModelEntry): void {
   }
 }
 
-/** Clear an agent's model pin, so its next fresh start follows its tier walk. Edit Agent and the phone both call this. */
-function clearAgentPin(agentId: string): boolean {
+/** Lime's own switch (phone or desktop, through modelSwitch): engine and persisted pin. */
+function persistPin(id: string, entry: AgentModelEntry): void { persistAgentEntry(id, entry, entry); }
+
+/** Clear an agent's model pin (in-memory, roster.json, and godPin for Boss) with no-op detection. */
+function clearAgentPinDetailed(agentId: string): { ok: true; cleared: boolean; previousPin?: AgentModelEntry } | { ok: false; error: string } {
   const view = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((v) => v.id === agentId);
-  if (!view) return false;
+  if (!view) return { ok: false, error: `unknown agent "${agentId}" (not found on the floor)` };
+  const previousPin = view.pin ?? modelSwitcher.pinnedEntry(agentId, () => true) ?? undefined;
+  if (!previousPin) return { ok: true, cleared: false };
   modelSwitcher.clearPin(agentId);
+  agentPicker.forget(agentId);
   const patch: AgentBalancerPatch = {
     id: agentId, isGod: view.isGod, provider: view.current.provider, model: view.current.model, engineChanged: false, pin: null,
     effectiveLadder: agentWalk(view, Date.now(), false).walk.map((w) => w.entry)
@@ -5952,7 +7518,12 @@ function clearAgentPin(agentId: string): boolean {
       try { w.webContents.send('hive:agentConfigChanged', { patches: [patch] }); } catch { /* window gone */ }
     }
   }
-  return true;
+  return { ok: true, cleared: true, previousPin };
+}
+
+/** Clear an agent's model pin, so its next fresh start follows its tier walk. Edit Agent, the phone, and clear_pin all call this. */
+function clearAgentPin(agentId: string): boolean {
+  return clearAgentPinDetailed(agentId).ok;
 }
 
 ipcMain.handle('engine:clearPin', (_evt, agentId: unknown): boolean => {
@@ -5960,10 +7531,10 @@ ipcMain.handle('engine:clearPin', (_evt, agentId: unknown): boolean => {
   return clearAgentPin(agentId);
 });
 
-ipcMain.handle('engine:pinModel', async (_evt, agentId: unknown, entry: unknown): Promise<{ ok: boolean; error?: string }> => {
+ipcMain.handle('engine:pinModel', async (_evt, agentId: unknown, entry: unknown): Promise<{ ok: boolean; error?: string; noop?: boolean }> => {
   if (typeof agentId !== 'string' || !agentId || typeof entry !== 'object' || !entry) return { ok: false, error: 'bad request' };
   const r = await modelSwitcher.switchAgentModel(agentId, entry as AgentModelEntry, 'desktop', { confirmBoss: true });
-  return r.ok ? { ok: true } : { ok: false, error: r.error };
+  return r.ok ? { ok: true, noop: r.noop } : { ok: false, error: r.error };
 });
 
 /** How long a restarted agent has to show a live terminal again. */
@@ -5985,21 +7556,32 @@ const modelSwitcher = createModelSwitcher({
   now: () => Date.now(),
   agent: switchAgentView,
   quiet: (id) => { const ptyId = ptyForAgent(id); return !!ptyId && Date.now() - (ptyManager.lastOutputAt(ptyId) ?? 0) >= WORKER_WAKE_IDLE_MS; },
+  atRest: (id) => agentAtRest(id),
   closing: () => closingTime.isActive(),
   choices: switchChoices,
-  persist: (id, entry) => persistModelChoice(id, entry),
+  persistPin: (id, entry) => persistPin(id, entry),
+  persistEngine: (id, entry) => persistAgentEntry(id, entry),
   storedPin: (id) => [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((v) => v.id === id)?.pin ?? null,
-  restart: async (id, from, to) => {
+  restart: async (id, from, to, why) => {
     const a = limitRosterAgents().live.find((x) => x.id === id);
     if (!a || !ptyForAgent(id) || closingTime.isActive()) return false;
     limitWaits.delete(id);
     pendingSwitches.set(id, { from, to, proposedAt: Date.now(), manual: true });
-    await writeHandoff(a, from, to, undefined, checkpointRestarts.has(id) ? 'checkpoint' : 'manual');
+    await writeHandoff(a, from, why?.repick ? '' : to, undefined, why?.reason === 'step' ? 'step' : checkpointRestarts.has(id) ? 'checkpoint' : 'manual');
     try { liveWebContents()?.send('hive:limitSwitchDue', { agentId: id, isGod: a.isGod }); } catch { /* window torn down */ }
     console.log('[model] proposing switch', id, from, '->', to);
     return true;
   },
-  ledger: appendEngineLedger
+  ledger: appendEngineLedger,
+  pinRefusal: (id, entry) => {
+    const credits = creditsOnlyPinRefusal(id, entry);
+    if (credits) return credits;
+    const next = nextOpenCard(id);
+    return reservedPinError({
+      entry, agent: hive.registry().agents[id]?.name ?? id, cardId: next?.id, step: next ? currentStep(next) : null,
+      reservations: parseReservations(readConfig().reservations), nowMs: Date.now()
+    }) ?? null;
+  }
 });
 
 /** Keep automation off `id` while a checkpoint restart is queued or in flight; nothing is queued when it came back applied or refused. */
@@ -6009,6 +7591,9 @@ async function holdForRestart<T extends { ok: boolean; state?: string }>(id: str
   if (!r.ok || r.state === 'applied') checkpointRestarts.delete(id);
   return r;
 }
+
+/** The checkpoint's "implement now" mail waits here until the agent's restart has run. */
+const checkpointMail = createCheckpointMail((cardId) => hive.sendCheckpointMail(cardId));
 
 /** Red tests committed by a senior that implements the same card: write the handoff, restart fresh on its current model. */
 const testsCheckpoint = createTestsCheckpoint({
@@ -6022,12 +7607,36 @@ const testsCheckpoint = createTestsCheckpoint({
     if (v) await writeHandoff(v, entryLabel(v.current), entryLabel(v.current), undefined, 'checkpoint');
   },
   settle: (cardId, note) => hive.settleTestsCheckpoint(cardId, note),
+  holdsFix: async (ready) => !onlyTestFiles(branchChangedFiles(ready.worktree, ready.branch, ready.head)),
+  holdMail: (id, cardId) => checkpointMail.hold(id, cardId),
+  releaseMail: (id) => checkpointMail.release(id),
+  tell: (id, cardId, body) => { hive.send({ to: id, act: 'inform', subject: `${cardId}: no restart, continue the card`, body, requires_reply: false }, 'harness'); },
   switcher: {
-    freshRestart: (id, reason) => holdForRestart(id, modelSwitcher.freshRestart(id, reason))
+    freshRestart: (id, reason, opts) => holdForRestart(id, modelSwitcher.freshRestart(id, reason, opts))
   },
   ledger: (event) => { try { hive.appendLog(event as Parameters<typeof hive.appendLog>[0]); } catch { /* log unavailable */ } }
 });
 hive.setTestsReadyObserver((sender, cardId, ready) => { void testsCheckpoint.onSignal(sender, cardId, ready); });
+/** A stepDone moved a card onto a step that needs a fresh engine pick. */
+const stepBoundary = createStepBoundary({
+  agent: switchAgentView,
+  needsHardRepick: (id) => {
+    const a = limitRosterAgents().live.find((v) => v.id === id);
+    if (!a) return true;
+    const model = agentLiveModel(id) ?? a.current.model;
+    return !hardStepEntry(agentWalk(a, Date.now()), { ...a.current, model });
+  },
+  writeHandoff: async (id) => {
+    const v = switchAgentView(id);
+    if (v) await writeHandoff(v, entryLabel(v.current), '', undefined, 'step');
+  },
+  announce: (id, _cardId, text) => hive.send({ to: id, act: 'inform', subject: 'Step boundary: your next session takes the next step', body: text, requires_reply: false }, 'harness'),
+  switcher: {
+    freshRestart: (id, reason, opts) => holdForRestart(id, modelSwitcher.freshRestart(id, reason, opts))
+  },
+  ledger: appendEngineLedger
+});
+hive.setStepObserver((sender, cardId, from, to) => { void stepBoundary.onStepAdvance(sender, cardId, from, to); });
 /** Boss-requested restart of a hung agent: handoff, kill the process tree, wake a fresh session on its card. */
 const agentRestarter = createAgentRestarter({
   now: () => Date.now(),
@@ -6039,19 +7648,28 @@ const agentRestarter = createAgentRestarter({
     const row = ((hive.fleet() as { agents?: Array<{ id?: string; lastActiveSecAgo?: number | null }> } | null)?.agents ?? []).find((a) => a.id === id);
     const secAgo = typeof row?.lastActiveSecAgo === 'number' ? row.lastActiveSecAgo : undefined;
     const view = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((x) => x.id === id);
-    const walk = view ? agentWalk(view, Date.now()).walk.map((w) => w.entry) : [];
-    return { id: v.id, isGod: v.isGod, current: v.current, ladder: walk.length ? walk : [v.current], ...(secAgo !== undefined ? { lastActivityAt: Date.now() - secAgo * 1000 } : {}) };
+    const now = Date.now();
+    // An engine held for this agent (card 2410) is off its restart ladder, so a restart lands on one that answers.
+    const walk = view ? agentWalk(view, now).walk.map((w) => w.entry).filter((e) => !engineOutages.blocks(id, engineFor(e.provider, e.model), now)) : [];
+    return { id: v.id, isGod: v.isGod, current: v.current, ladder: walk.length ? walk : [v.current], dormant: !v.live, ...(secAgo !== undefined ? { lastActivityAt: Date.now() - secAgo * 1000 } : {}) };
   },
   currentCard: (id) => {
-    const mine = (tasksOf(hive.tasks()) as Array<{ id: string; status?: string; assignee?: string; title?: string; brief?: string; backloggedAt?: unknown }>)
-      .filter((t) => t.assignee === id && !t.backloggedAt && (t.status === 'doing' || t.status === 'todo'));
-    const card = mine.find((t) => t.status === 'doing') ?? mine[0];
-    return card ? { id: card.id, status: card.status, title: card.title, brief: card.brief } : null;
+    const card = sessionCard(id) as { id?: string; status?: string; title?: string; brief?: string } | undefined;
+    return card?.id ? { id: card.id, status: card.status, title: card.title, brief: card.brief } : null;
   },
   choices: switchChoices,
   blocked: (id, force) => {
     if (closingTime.isActive()) return 'closing time is running; restart after the wrap-up';
-    if (pendingSwitches.has(id) || checkpointRestarts.has(id)) return `a model switch for ${id} is already in flight`;
+    if (pendingSwitches.has(id) || checkpointRestarts.has(id)) {
+      switchHoldClock.observe(id, true, Date.now());
+      if (!switchHoldClock.stale(id, Date.now())) return `a model switch for ${id} is already in flight`;
+      // Stuck past the bound: report it failed, clear it, and let the restart go ahead.
+      console.error('[model] switch for', id, 'never finished; clearing it so the agent can restart');
+      pendingSwitches.delete(id);
+      checkpointRestarts.delete(id);
+      modelSwitcher.completed(id);
+      switchHoldClock.clear(id);
+    }
     if (limitWaits.has(id) && !force) return `${id} is held at a usage limit, not hung; pass force:true to restart anyway`;
     return null;
   },
@@ -6080,6 +7698,7 @@ const agentRestarter = createAgentRestarter({
     modelSwitcher.completed(id);
     if (!ptyId) return true;
     const pid = ptyManager.list().find((p) => p.id === ptyId)?.pid;
+    try { agentJobManager.markSessionEnded(id); } catch { /* best-effort */ }
     ptyManager.kill(ptyId);
     teardownPty(ptyId, { dormant: true });
     if (typeof pid === 'number') {
@@ -6093,33 +7712,67 @@ const agentRestarter = createAgentRestarter({
   startFresh: async (id, model, cardId) => {
     const v = switchAgentView(id);
     if (!v) return false;
-    if (!sameEntry(v.current, model)) {
-      persistModelChoice(id, model);
-      modelSwitcher.pin(id, model);
-    }
+    if (!sameEntry(v.current, model)) modelSwitcher.restartOn(id, model);
     const a = limitRosterAgents().live.find((x) => x.id === id) ?? limitRosterAgents().dormant.find((x) => x.id === id);
     liveWebContents()?.send('hive:agentRestartDue', { agentId: id, cardId, isGod: !!a?.isGod });
     const deadline = Date.now() + RESTART_WAKE_TIMEOUT_MS;
+    const since = Date.now();
     while (Date.now() < deadline) {
       if (ptyForAgent(id)) return true;
+      const refusal = spawnStallWatch.lastRefusal(id, since);
+      if (refusal) return { error: refusal };
       await new Promise((r) => setTimeout(r, 500));
     }
-    return false;
+    return { error: `no session appeared within ${RESTART_WAKE_TIMEOUT_MS / 1000}s and no spawn refusal was recorded; the wake may not have reached the floor` };
   },
   appendLog: (e) => hive.appendLog(e),
   noteCard: (cardId, note) => hive.appendCardNote(cardId, note)
 });
 hive.setRestartAgentHook((sender, body) => agentRestarter.restart(sender, body));
 hive.setArchiveAgentGuard((id) => ([...ptyToAgent.values()].includes(id) ? 'it has a live terminal session (close its tab to archive it)' : null));
-hive.setFreshStartHook((agentId) => {
+hive.setClearPinHook((_sender, req) => clearAgentPinDetailed(req.agentId));
+// capture-page (card 2340): the phone page rendered offscreen in-process; the token stays in main.
+hive.setCapturePageHook(async (req) => {
+  const hiveRoot = hive.root();
+  if (!hiveRoot) return { ok: false, error: 'the hive is not enabled' };
+  ensurePhoneServer();
+  return capturePage(req, { pageUrl: () => phoneUrl, token: phoneToken, hiveRoot, openWindow: openCaptureWindow, log: (line) => console.info(line) });
+});
+// A rework message and a send-back task-patch can land in one tick: the first restart wins.
+// Claimed before the handoff write so the TodoNudger (limitHeld) cannot close it meanwhile.
+hive.setFreshStartHook((agentId, _cardId, repick = true) => {
+  if (checkpointRestarts.has(agentId)) return;
+  checkpointRestarts.add(agentId);
   void (async () => {
     try {
       const v = switchAgentView(agentId);
       if (v) await writeHandoff(v, entryLabel(v.current), entryLabel(v.current), undefined, 'checkpoint');
-      await holdForRestart(agentId, modelSwitcher.freshRestart(agentId, 'checkpoint'));
-    } catch (e) { console.error('[answer-hold] fresh restart failed:', e); }
+      await holdForRestart(agentId, modelSwitcher.freshRestart(agentId, 'checkpoint', { repick }));
+    } catch (e) {
+      checkpointRestarts.delete(agentId);
+      console.error('[answer-hold] fresh restart failed:', e);
+    }
   })();
 });
+
+/** The one hold an agent is under, as the fleet row and the no-progress notice both report it.
+ *  `onWake` marks an entry a running headless wake runs on (fleetEngine.ts fleetHoldReason). */
+function holdReasonFor(id: string, current: AgentModelEntry, now: number, exhaustion: ExhaustionMap, onWake = false): HoldReason | null {
+  ensureRefusalsLoaded();
+  const engine = engineFor(current.provider, current.model);
+  const rawRefusal = current.provider === 'antigravity' ? (current.model ? agyRefusals.active(current.model, now) : agyRefusals.forAgent(id, undefined, now)) : undefined;
+  const refusalEngine = rawRefusal ? (engineFor('antigravity', rawRefusal.model) ?? engine) : engine;
+  const agyRefused = !!(rawRefusal && (!refusalEngine || (restoredAt.get(refusalEngine) ?? 0) < rawRefusal.atMs));
+  return fleetHoldReason({
+    id, checkpointRestarts, limitWaits, pendingSwitches, engine, engineLimitHits: limitHits, agyRefused,
+    engineExhausted: !!engine && isExhausted(exhaustion, engine, now)
+  }, onWake);
+}
+
+/** Whether an agent is under a real provider limit; Camp's own switching does not count. */
+function quotaBlockedFor(id: string, current: AgentModelEntry, now: number, exhaustion: ExhaustionMap, onWake = false): boolean {
+  return isQuotaHold(holdReasonFor(id, current, now, exhaustion, onWake));
+}
 
 /** True while nothing automatic may be typed into `agentId`: it waits at a limit or is
  *  about to be switched off one. */
@@ -6128,13 +7781,20 @@ function limitHeld(agentId: string): boolean {
 }
 
 function readTailText(path: string, maxBytes: number): string | null {
+  return readTailSnapshot(path, maxBytes)?.text ?? null;
+}
+
+function readTailSnapshot(path: string, maxBytes: number): { text: string; truncated: boolean } | null {
   try {
     const st = statSync(path);
     const len = Math.min(st.size, maxBytes);
     const buf = Buffer.alloc(len);
     const fd = openSync(path, 'r');
-    try { readSync(fd, buf, 0, len, st.size - len); } finally { closeSync(fd); }
-    return buf.toString('utf8');
+    try {
+      const offset = st.size - len;
+      const bytesRead = readSync(fd, buf, 0, len, offset);
+      return { text: buf.toString('utf8', 0, bytesRead), truncated: offset > 0 };
+    } finally { closeSync(fd); }
   } catch { return null; }
 }
 
@@ -6288,19 +7948,20 @@ function limitRosterAgents(): { live: LimitAgentView[]; dormant: LimitAgentView[
       ? (cfg.godProvider ?? 'claude')
       : inferAgentProvider(typeof a.command === 'string' ? a.command : undefined, typeof a.provider === 'string' ? a.provider as AgentProvider : undefined);
     const model = isGod ? cfg.godModel : typeof a.model === 'string' && a.model ? a.model : undefined;
-    const current: AgentModelEntry = { provider, ...(model ? { model } : {}) };
+    const fixed = creditsOnlyEntry(a.id);
+    const current: AgentModelEntry = fixed ?? { provider, ...(model ? { model } : {}) };
     const tier = agentTierOf(isGod ? cfg.godTier : a.tier, tiers, current);
     const pin = cleanModelList([isGod ? cfg.godPin : a.pin])[0];
-    const walk = resolveAgentWalk({ tiers, agentTier: tier, nowMs: 0 }).walk.map((w) => w.entry);
+    const walk = resolveAgentWalk({ tiers, agentTier: tier, isGod, nowMs: 0, ...(cfg.artProvider ? { artProvider: cfg.artProvider } : {}) }).walk.map((w) => w.entry);
     return {
       id: a.id,
       name: typeof a.name === 'string' ? a.name : a.id,
       isGod,
-      pinned: a.isAssistant === true,
+      pinned: a.isAssistant === true || !!fixed,
       current,
       tier,
       ...(pin ? { pin } : {}),
-      walk: walk.length ? walk : [current]
+      walk: fixed ? [fixed] : walk.length ? walk : [current]
     };
   };
   const pick = (list: unknown): LimitAgentView[] => (Array.isArray(list) ? list.map(view).filter((v): v is LimitAgentView => !!v) : []);
@@ -6406,11 +8067,10 @@ hive.setAgentBalancerAdapter({
         onRoster: true,
         placement: {
           unity: ws?.unity === true,
-          network: ws?.network === true,
           extraDirs: ws?.extraDirs.length ?? 0,
           codexSandbox: sb.stored && cfg.agentSandbox === true ? sb.level : undefined,
           isGod: v.isGod,
-          ...(isJailed(cfg, v.id) ? { jailProviders: JAIL_PROVIDERS } : {})
+          ...(spawnsJailed(cfg, v.id) ? { jailProviders: JAIL_PROVIDERS } : {})
         }
       };
     }
@@ -6429,11 +8089,10 @@ hive.setAgentBalancerAdapter({
         onRoster: true,
         placement: {
           unity: ws?.unity === true,
-          network: ws?.network === true,
           extraDirs: ws?.extraDirs.length ?? 0,
           codexSandbox: sb.stored && cfg.agentSandbox === true ? sb.level : undefined,
           isGod: true,
-          ...(isJailed(cfg, godId) ? { jailProviders: JAIL_PROVIDERS } : {})
+          ...(spawnsJailed(cfg, godId) ? { jailProviders: JAIL_PROVIDERS } : {})
         }
       };
     }
@@ -6445,10 +8104,11 @@ hive.setAgentBalancerAdapter({
 /** Write agents/<id>/handoff.md from the old session's log, the agent's cards, mail and
  *  memory, and its worktrees' git state. Best-effort: a note that cannot be written leaves
  *  the switch to go ahead without one. */
-async function writeHandoff(a: Pick<LimitAgentView, 'id' | 'name'>, from: string, to: string, resetAtMs: number | undefined, reason: 'limit' | 'manual' | 'checkpoint' = 'limit'): Promise<void> {
+async function writeHandoff(a: Pick<LimitAgentView, 'id' | 'name'>, from: string, to: string, resetAtMs: number | undefined, reason: 'limit' | 'manual' | 'checkpoint' | 'step' | 'restart' = 'limit', session?: { provider: AgentProvider; cwd: string }): Promise<void> {
   const root = hive.root();
   if (!root) return;
-  const s = liveSessions.get(a.id);
+  // After a Camp restart no session is live yet; the resume record names the one that ran.
+  const s = liveSessions.get(a.id) ?? session;
   const path = s ? agentSessionLog(a.id, s.provider, s.cwd) : null;
   const text = path ? readTailText(path, HANDOFF_LOG_BYTES) ?? '' : '';
   const digest = !text ? { messages: [], tools: [] } : s?.provider === 'codex' ? codexDigest(text) : claudeDigest(text);
@@ -6465,12 +8125,6 @@ async function writeHandoff(a: Pick<LimitAgentView, 'id' | 'name'>, from: string
     }, undefined, redactSecrets);
     writeFileSync(join(root, 'agents', a.id, 'handoff.md'), note, 'utf8');
   } catch (e) { console.error('[limit] handoff write failed:', e); }
-}
-
-function pushLimitWaits(): void {
-  const waits: LimitWaits = {};
-  for (const [id, w] of limitWaits) waits[id] = { provider: w.provider, ...(w.resetAtMs !== undefined ? { resetAtMs: w.resetAtMs } : {}) };
-  try { liveWebContents()?.send('hive:limitWaits', waits); } catch { /* window torn down */ }
 }
 
 /**
@@ -6491,6 +8145,63 @@ async function runLimitBeat(): Promise<void> {
   if (!hive.enabled() || limitBeatRunning) return;
   limitBeatRunning = true;
   try { await limitBeat(); await modelSwitcher.tick(); } finally { limitBeatRunning = false; }
+}
+
+/** The roster engine an agent runs on now. */
+function currentEngineOf(agentId: string): EngineId | undefined {
+  const { live, dormant } = limitRosterAgents();
+  const entry = [...live, ...dormant].find((a) => a.id === agentId)?.current;
+  return entry ? engineFor(entry.provider, entry.model) : undefined;
+}
+
+/** Card 2410: `engine` never answered `agentId`'s session. Hold it for that worker and restart onto the next engine
+ *  on its walk; no nudge, and the stall ladder starts over on the new session. */
+function engineFailed(agentId: string, engine: string | undefined, reason: string, nowMs = Date.now()): void {
+  if (engine) engineOutages.workerFailed(agentId, engine, reason, nowMs);
+  stallLadder.clear(agentId);
+  const god = hive.registry().godId;
+  if (!god) return;
+  void agentRestarter.restart(god, { agentId, reason: `${engine ?? 'its engine'} did not answer: ${reason}`, force: true })
+    .catch((e: unknown) => console.error('[engine-outage] restart failed:', e));
+}
+
+/** Card 2410: a live worker with a card whose session gave no model output in its first FIRST_TURN_MS is an engine
+ *  failure, settled before the stall ladder's nudge. Activity is token growth only: harness writes at spawn move the
+ *  folder mtimes lastWorkAt reads. With every other engine on its walk held, the ladder keeps the session instead. */
+function checkFirstTurns(live: readonly LimitAgentView[], now: number): void {
+  const reg = hive.registry();
+  let tasks: ReturnType<typeof tasksOf> | undefined;
+  for (const a of live) {
+    const session = liveSessions.get(a.id);
+    if (!session || a.isGod || firstTurnWatch.settled(a.id, session.atMs)) continue;
+    if (reg.agents[a.id]?.onHold || closingTime.isActive() || (readConfig().agentSdkAgents ?? []).includes(a.id)) continue;
+    const provider = reg.agents[a.id]?.provider;
+    const usage = telemetry.snapshot().usage.find((u) => u.agentId === a.id)
+      ?? offTranscriptUsage(a.id, provider, reg.agents[a.id]?.sessionId);
+    // An off-transcript sample older than this session belongs to the last one.
+    const fresh = usage && startupHasUsage(provider, usage, session) ? usage : undefined;
+    const tokens = fresh ? fresh.input + fresh.output + fresh.cacheRead + fresh.cacheCreation : 0;
+    const engine = engineFor(a.current.provider, a.current.model);
+    const verdict = firstTurnWatch.check(a.id, {
+      sessionAtMs: session.atMs,
+      activityAt: tokens > 0 ? modelActivityAt(a.id, tokens, now) : 0,
+      nowMs: now,
+      isBoss: false,
+      // Read only at the window.
+      get pending() { return (noProgressPendingWork(a.id, tasks ??= tasksOf(hive.tasks()), hive.inbox(a.id), unityBroker.waitingCardIds(a.id))?.taskIds.length ?? 0) > 0; },
+      get quotaBlocked() { return limitWaits.has(a.id) || pendingSwitches.has(a.id) || quotaBlockedFor(a.id, a.current, now, exhaustedEngines(now)); }
+    });
+    if (verdict === 'answered') { if (engine) engineOutages.answered(engine, now); continue; }
+    if (verdict !== 'failed') continue;
+    const reason = `no model output in its first ${FIRST_TURN_MS / 60_000} min`;
+    const elsewhere = agentWalk(a, now).walk.some((w) => {
+      const other = engineFor(w.entry.provider, w.entry.model);
+      return other !== engine && !engineOutages.blocks(a.id, other, now);
+    });
+    if (elsewhere) { engineFailed(a.id, engine, reason, now); continue; }
+    if (engine) engineOutages.workerFailed(a.id, engine, reason, now);
+    hive.appendLog({ kind: 'first-turn-failed', agentId: a.id, engine, restart: false, why: 'every other engine on its walk is held' } as never);
+  }
 }
 
 async function limitBeat(): Promise<void> {
@@ -6522,7 +8233,7 @@ async function limitBeat(): Promise<void> {
   let beatTasks: ReturnType<typeof tasksOf> | null = null;
   const hasWork = (id: string): boolean => dormantWakeReason(id, beatTasks ??= tasksOf(hive.tasks()), hive.inbox(id)) !== null;
 
-  const ALL_ENGINES: EngineId[] = ['codex', 'claude', 'agy', 'agy-claude', 'agy-argon'];
+  const ALL_ENGINES: EngineId[] = ['codex', 'claude', 'agy', 'agy-claude'];
   const windows = engineWindows();
   const codexLimits = readCodexLimits();
   const ordinaryUsageAllowed = codexLimits?.ordinaryUsageAllowed;
@@ -6543,14 +8254,17 @@ async function limitBeat(): Promise<void> {
     previouslyExhausted.set(engine, Math.max(previouslyExhausted.get(engine) ?? 0, ex.atMs));
   }
 
+  const allActiveAgyRefusals = agyRefusals.activeRecords(now);
   for (const engine of ALL_ENGINES) {
     const activeWaits = [...limitWaits.values()].filter((w) => w.engine === engine && !w.capacityRestored);
-    const wasExhausted = previouslyExhausted.has(engine) || limitHits.has(engine) || activeWaits.length > 0;
+    const activeRefusals = allActiveAgyRefusals.filter((r) => engineFor('antigravity', r.model) === engine && r.atMs > (restoredAt.get(engine) ?? 0));
+    const wasExhausted = previouslyExhausted.has(engine) || limitHits.has(engine) || activeWaits.length > 0 || activeRefusals.length > 0;
     if (!wasExhausted) continue;
     const exhaustedAtMs = Math.max(
       previouslyExhausted.get(engine) ?? 0,
       limitHits.get(engine)?.atMs ?? 0,
-      ...activeWaits.filter((w) => typeof w.atMs === 'number').map((w) => w.atMs!)
+      ...activeWaits.filter((w) => typeof w.atMs === 'number').map((w) => w.atMs!),
+      ...activeRefusals.map((r) => r.atMs)
     );
     if (isCapacityRestored(engine, windows[engine], { ordinaryUsageAllowed, wasExhausted: true, exhaustedAtMs })) {
       const sampleAtMs = windows[engine]?.find((w) => w && typeof w.sampleAtMs === 'number')?.sampleAtMs ?? now;
@@ -6564,7 +8278,7 @@ async function limitBeat(): Promise<void> {
         if (!closingTime.isActive() && canResumeLimitWait(w, { capacityRestored: true, nowMs: now, resumeAtMs: w.resumeAtMs })) {
           wokenAgents.push(id);
           limitWaits.delete(id);
-          if (ptyForAgent(id) && (w.refused || hasWork(id))) {
+          if (ptyForAgent(id) && (w.refused || hasWork(id)) && restoredNoticeDue(w, currentForNotice(id, now))) {
             hive.appendLog({ kind: 'limit-resume', agentId: id, provider: w.provider });
             try { liveWebContents()?.send('hive:limitResume', { agentId: id, text: limitResumeText(w.provider, 'capacity-restored') }); } catch { /* window torn down */ }
           }
@@ -6581,29 +8295,51 @@ async function limitBeat(): Promise<void> {
   const map = exhaustedEngines(now, windows);
   const readings = engineReadings(now);
   const { live, dormant } = limitRosterAgents();
-  const before = JSON.stringify([...limitWaits.entries()]);
   const seen = new Set<string>();
   const thresholds = getEngineThresholds(readConfig());
   /** The agent's walk for its card, as entries and the tier group of each ('reserved' for a reserved one). */
-  const walkOf = (a: LimitAgentView): { list: AgentModelEntry[]; groups: string[] } => {
-    const w = a.pinned ? null : agentWalk(a, now);
-    if (!w?.walk.length) return { list: [a.current], groups: [a.tier] };
-    return { list: w.walk.map((x) => x.entry), groups: w.walk.map((x) => (x.preferred ? 'reserved' : x.tier)) };
+  const walkOf = (a: LimitAgentView, w = a.pinned ? null : agentWalk(a, now)): { list: AgentModelEntry[]; groups: string[] } => {
+    if (w?.difficulty === 'hard') {
+      const eligible = w.walk.filter((x) => hardStepEntry(w, x.entry));
+      return { list: eligible.map((x) => x.entry), groups: eligible.map((x) => x.preferred ? 'reserved' : x.tier) };
+    }
+    const own = !w?.walk.length ? { list: [a.current], groups: [a.tier as string] } : { list: w.walk.map((x) => x.entry), groups: w.walk.map((x) => walkGroupOf(w, x)) };
+    // Claude entries off the walk last: while one has room the agent is not held at a limit.
+    // The local model ranks after them: it is the Boss's last resort, taken only when Claude is full too.
+    const isLocal = (e: AgentModelEntry): boolean => e.provider === 'claude' && isLocalModel(e.model);
+    const locals = own.list.filter(isLocal);
+    if (locals.length) { own.groups = own.groups.filter((_, i) => !isLocal(own.list[i])); own.list = own.list.filter((e) => !isLocal(e)); }
+    if (!a.pinned) for (const e of claudeFallbackFor(a.id, a.isGod)) if (!own.list.some((o) => sameEntry(o, e))) { own.list.push(e); own.groups.push('fallback'); }
+    for (const e of locals) { own.list.push(e); own.groups.push('fallback'); }
+    return own;
   };
-  const decide = (a: LimitAgentView, canSwitch: boolean) => {
-    const { list, groups } = walkOf(a);
-    const cands = list.map((e) => candidateFor(e, a.id));
+  const decide = (a: LimitAgentView, mayLeave: boolean) => {
+    // A credits-only or local-only agent never leaves its engine: it waits at the limit.
+    const cfg = readConfig();
+    const creditsOnly = isCreditsOnly(cfg, a.id);
+    const canSwitch = mayLeave && !creditsOnly;
+    const allowSwitch = canSwitch && !isLocalOnlyAgent(cfg, a.id);
+    const walk = a.pinned ? null : agentWalk(a, now);
+    const { list, groups } = walkOf(a, walk);
+    const cands = list.map((e) => {
+      const c = candidateFor(e, a.id);
+      return walk?.difficulty === 'hard' && isExhausted(map, c.engine, now) ? { ...c, blocked: true } : c;
+    });
     const pick = pickByTier(groups, cands, (l) => limitSwitchPick(l, readings, now, { thresholds }));
     const current = engineFor(a.current.provider, a.current.model);
+    // A worker parked on agy's folder-trust prompt is an engine failure: move it like a refusal.
+    const trustFail = a.current.provider === 'antigravity' ? agyTrustWatch.failure(a.id, now) : undefined;
     const rawNamed = a.current.provider === 'antigravity' ? (a.current.model ? agyRefusals.active(a.current.model, now) : agyRefusals.forAgent(a.id, undefined, now)) : undefined;
-    const named = rawNamed && (!current || (restoredAt.get(current) ?? 0) < rawNamed.atMs) ? rawNamed : undefined;
-    if (named && current) previouslyExhausted.set(current, Math.max(previouslyExhausted.get(current) ?? 0, named.atMs));
-    const decision = named && !isExhausted(map, current, now)
-      ? canSwitch && pick && !cands[pick.index].blocked
+    const namedEngine = rawNamed ? (engineFor('antigravity', rawNamed.model) ?? current) : current;
+    const named = rawNamed && (!namedEngine || (restoredAt.get(namedEngine) ?? 0) < rawNamed.atMs) ? rawNamed : undefined;
+    if (named && namedEngine) previouslyExhausted.set(namedEngine, Math.max(previouslyExhausted.get(namedEngine) ?? 0, named.atMs));
+    const blockedUntil = named ? hitUntil(named) : trustFail?.untilMs;
+    const decision = blockedUntil !== undefined && !isExhausted(map, current, now)
+      ? allowSwitch && pick && !cands[pick.index].blocked
         ? { kind: 'switch' as const, index: pick.index }
-        : { kind: 'wait' as const, untilMs: hitUntil(named) }
-      : limitDecision(current, cands, pick, map, now, canSwitch);
-    return { current, decision, list, until: named ? hitUntil(named) : current ? map[current]?.untilMs : undefined, atMs: named?.atMs ?? (current ? (limitHits.get(current)?.atMs ?? previouslyExhausted.get(current)) : undefined) };
+        : { kind: 'wait' as const, untilMs: blockedUntil }
+      : limitDecision(current, cands, pick, map, now, allowSwitch, creditsOnly);
+    return { current, decision, list, until: blockedUntil ?? (current ? map[current]?.untilMs : undefined), atMs: named?.atMs ?? (current ? (limitHits.get(current)?.atMs ?? previouslyExhausted.get(current)) : undefined) };
   };
   // `locked`: no entry on the list has room, so only the reset frees it. The other holds
   // wait for a quiet terminal or for work, then switch, and are not worth a toast.
@@ -6638,6 +8374,10 @@ async function limitBeat(): Promise<void> {
     const ptyId = ptyForAgent(a.id);
     if (!ptyId) continue;
     seen.add(a.id);
+    if (isLocalOnlyAgent(readConfig(), a.id)) {
+      limitWaits.delete(a.id);
+      continue;
+    }
     if (pendingSwitches.has(a.id)) {
       const p = pendingSwitches.get(a.id)!;
       if (p.manual || now - p.proposedAt < SWITCH_REPROPOSE_MS) continue;
@@ -6646,30 +8386,55 @@ async function limitBeat(): Promise<void> {
     const r = reg.agents[a.id];
     const canSwitch = !a.pinned && !liveWorkers.has(ptyId) && !r?.onHold;
     const { current, decision, list, until, atMs } = decide(a, canSwitch);
-    if (decision.kind === 'ok') continue;
-    if (decision.kind === 'wait') { hold(a, current!, decision.untilMs, true, atMs); continue; }
-    // A meter at 100% with the agent idle and nothing to do: hold it rather than start a
-    // fresh session for no work.
-    if (!refused.has(a.id) && !hasWork(a.id)) { hold(a, current!, until, false, atMs); continue; }
-    // Never cut a turn that is still producing output; a refused turn goes quiet at once.
-    const quiet = now - (ptyManager.lastOutputAt(ptyId) ?? 0) >= WORKER_WAKE_IDLE_MS;
-    if (!quiet || closingTime.isActive()) { hold(a, current!, until, false, atMs); continue; }
+    // Parked on the trust prompt, the worker has no turn to lose and its screen never goes quiet for long.
+    const trustFailed = a.current.provider === 'antigravity' && agyTrustWatch.isFailed(a.id, now);
+    const step = resolveLiveLimitStep({
+      decisionKind: decision.kind,
+      current,
+      existingWait: limitWaits.get(a.id),
+      closingTimeActive: closingTime.isActive(),
+      refused: refused.has(a.id) || trustFailed,
+      hasWork: hasWork(a.id),
+      quiet: trustFailed || now - (ptyManager.lastOutputAt(ptyId) ?? 0) >= WORKER_WAKE_IDLE_MS
+    });
+    if (step.clearWait) limitWaits.delete(a.id);
+    if (step.action === 'continue') continue;
+    if (step.action === 'hold') {
+      hold(a, current!, step.hard ? (decision as { kind: 'wait'; untilMs: number }).untilMs : until, step.hard, atMs);
+      continue;
+    }
+    if (step.action !== 'switch' || decision.kind !== 'switch') continue;
     const to = entryLabel(list[decision.index]);
     const from = entryLabel(a.current);
     const resetAtMs = until;
     limitWaits.delete(a.id);
-    pendingSwitches.set(a.id, { from, to, resetAtMs, proposedAt: now });
+    pendingSwitches.set(a.id, { from, to, toEntry: list[decision.index], resetAtMs, proposedAt: now });
     await writeHandoff(a, from, to, resetAtMs);
     try { liveWebContents()?.send('hive:limitSwitchDue', { agentId: a.id, isGod: a.isGod }); } catch { /* window torn down */ }
     console.log('[limit] proposing switch', a.id, from, '->', to);
   }
   for (const a of dormant) {
     seen.add(a.id);
-    const { list } = walkOf(a);
+    if (isLocalOnlyAgent(readConfig(), a.id) && cardDifficulty(a.id) !== 'hard') {
+      limitWaits.delete(a.id);
+      continue;
+    }
+    const walk = a.pinned ? null : agentWalk(a, now);
+    if (walk?.difficulty === 'hard') {
+      const pick = pickAgentEntry({ walk, readings, nowMs: now, thresholds, candidateOf: (e) => {
+        const c = candidateFor(e, a.id);
+        return isExhausted(map, c.engine, now) ? { ...c, blocked: true } : c;
+      } });
+      if (pick.quotaBlocked) holdDormantHardStep(a.id, a.current.provider);
+      else if (!closingTime.isActive()) limitWaits.delete(a.id);
+      continue;
+    }
+    if (limitWaits.get(a.id)?.reason) limitWaits.delete(a.id);
+    const { list } = walkOf(a, walk);
     const engines = list.map((e) => engineFor(e.provider, e.model));
     if (list.every((entry, i) => isExhausted(map, engines[i], now) || refusedEntry(entry, now, a.id))) {
       const soonest = Math.min(...list.map((entry, i) => Math.max(map[engines[i]!]?.untilMs ?? 0,
-        entry.provider === 'antigravity' ? hitUntil((entry.model ? agyRefusals.active(entry.model, now) : agyRefusals.forAgent(a.id, undefined, now)) ?? { atMs: 0, message: '' }) : 0)));
+        entry.provider === 'antigravity' ? Math.max(hitUntil((entry.model ? agyRefusals.active(entry.model, now) : agyRefusals.forAgent(a.id, undefined, now)) ?? { atMs: 0, message: '' }), agyTrustWatch.failure(a.id, now)?.untilMs ?? 0) : 0)));
       hold(a, engines[0]!, soonest, true);
     } else if (!closingTime.isActive() && limitWaits.has(a.id)) {
       const w = limitWaits.get(a.id)!;
@@ -6681,12 +8446,13 @@ async function limitBeat(): Promise<void> {
   }
   for (const [id, w] of limitWaits) {
     if (!seen.has(id)) { limitWaits.delete(id); continue; }
+    if (!w.engine) continue;
     const entry = [...live, ...dormant].find((a) => a.id === id)?.current;
     if ((entry && refusedEntry(entry, now, id)) || isExhausted(map, w.engine, now) || !canResumeLimitWait(w, { capacityRestored: w.capacityRestored === true, nowMs: now, resumeAtMs: w.resumeAtMs })) continue;
     // A resume restarts the agent's work; the wait stays until closing time ends or is cancelled.
     if (closingTime.isActive()) continue;
     limitWaits.delete(id);
-    if (ptyForAgent(id) && (w.refused || hasWork(id))) {
+    if (ptyForAgent(id) && (w.refused || hasWork(id)) && restoredNoticeDue(w, currentForNotice(id, now))) {
       hive.appendLog({ kind: 'limit-resume', agentId: id, provider: w.provider });
       try { liveWebContents()?.send('hive:limitResume', { agentId: id, text: limitResumeText(w.provider, w.capacityRestored ? 'capacity-restored' : undefined) }); } catch { /* window torn down */ }
     }
@@ -6699,33 +8465,111 @@ async function limitBeat(): Promise<void> {
     if (inbox && (existsSync(join(inbox, `${id}.json`)) || existsSync(join(inbox, '.done', `${id}.json`)))) {
       agyRefusals.markNotified(r); continue;
     }
-    hive.send({ id, to: 'boss', act: 'inform', subject: `Quota refusal: ${r.agentId}`,
-      body: `${r.agentId}: antigravity/${r.model} refused work (${r.errorId}); resets ${new Date(hitUntil(r)).toISOString()}. Source: ${r.source}; first seen ${new Date(r.seenAtMs).toISOString()}; switch pending: ${pendingSwitches.has(r.agentId)}.`,
+    hive.send({ id, to: 'boss', act: 'inform', digest: true, subject: `Quota refusal: ${r.agentId}`,
+      body: `${r.agentId}: antigravity/${r.model} refused work (${r.errorId}); resets ${agentStamp(hitUntil(r))}. Source: ${r.source}; first seen ${agentStamp(r.seenAtMs)}; switch pending: ${pendingSwitches.has(r.agentId)}.`,
       requires_reply: false }, 'harness');
     agyRefusals.markNotified(r);
   }
-  for (const a of [...live, ...dormant]) {
-    const paused = reg.agents[a.id]?.onHold || closingTime.isActive();
-    const usage = telemetry.snapshot().usage.find((u) => u.agentId === a.id)
-      ?? offTranscriptUsage(a.id, reg.agents[a.id]?.provider, reg.agents[a.id]?.sessionId);
-    const activity = Math.max(lastWorkAt(a.id), modelActivityAt(a.id, usage ? usage.input + usage.output + usage.cacheRead + usage.cacheCreation : 0, now), liveSessions.get(a.id)?.atMs ?? 0);
-    if (noProgressWatch.check(a.id, !paused && hasWork(a.id), activity, now)) {
-      hive.send({ to: 'boss', act: 'inform', subject: `No model progress: ${a.name}`,
-        body: `${a.id} has pending work and ${noProgressReason(reg.agents[a.id]?.provider, !!usage)} for 10 minutes. Quota blocked: ${limitHeld(a.id) || refusedEntry(a.current, now, a.id)}; switch pending: ${pendingSwitches.has(a.id)}. Inspect fleet.json and the agent's inbox.`, requires_reply: false }, 'harness');
+  // Per-beat stall ladder (stallLadder.ts, card 2233). Rows are built one agent at a time, so an agent's facts are read
+  // only when the loop reaches it, and the reason and the rung's work are built only when the watch fires.
+  function* stallRows(): Generator<StallRow<NonNullable<ReturnType<typeof noProgressPendingWork>>>> {
+    for (const a of [...live, ...dormant]) {
+      const paused = reg.agents[a.id]?.onHold || closingTime.isActive();
+      const provider = reg.agents[a.id]?.provider;
+      const session = liveSessions.get(a.id);
+      const usage = telemetry.snapshot().usage.find((u) => u.agentId === a.id)
+        ?? offTranscriptUsage(a.id, provider, reg.agents[a.id]?.sessionId);
+      const workActivity = Math.max(lastWorkAt(a.id), modelActivityAt(a.id, usage ? usage.input + usage.output + usage.cacheRead + usage.cacheCreation : 0, now));
+      // session.atMs gives a fresh normal session a startup window while ok, but must not reset an active stall episode after restart.
+      const activity = stallLadder.state(a.id) === 'ok' ? Math.max(workActivity, session?.atMs ?? 0) : workActivity;
+      const found = paused ? null : noProgressPendingWork(a.id, beatTasks ??= tasksOf(hive.tasks()), hive.inbox(a.id), unityBroker.waitingCardIds(a.id));
+      // A card set the Boss was told is stuck gets no rungs until it changes or the Boss acts (card 2401).
+      const pending = found && ladderPendingAfterHold(found, stuckEscalator.holds(a.id, openCards(a.id, beatTasks as unknown as NudgeCard[])));
+      const pendingKey = pending ? [...pending.taskIds, ...pending.messageIds].join(',') : '';
+      const waitKey = pending ? `${pendingKey}|${cardSetKey((beatTasks as unknown as NudgeCard[]).filter((t) => pending.taskIds.includes(String(t?.id))))}` : '';
+      const lastActivityAt = (): number => { const q = todoNudger.quietMs(a.id, now); return q === null ? 0 : now - q; };
+      const { quiet, ladderPending, idleFirst } = stallGate({
+        pending, isBoss: !!a.isGod, live: live.includes(a), nudgedKey: idleStallNudged.get(a.id), pendingKey,
+        atRest: () => agentAtRest(a.id, beatTasks as unknown as NudgeCard[]),
+        answered: () => answeredWithoutWork(ladderNudges.get(a.id), waitKey, lastActivityAt(), lastWorkAt(a.id), true),
+      });
+      if (quiet && pending && quietWaitTold.get(a.id) !== waitKey) {
+        quietWaitTold.set(a.id, waitKey);
+        const name = reg.agents[a.id]?.name ?? a.id;
+        hive.appendLog({ kind: 'stall-quiet-waiting', agentId: a.id, cards: pending.taskIds, messages: pending.messageIds });
+        hive.send({ to: 'boss', act: 'inform', subject: `${name} answered its nudge with no work: its cards wait on something`, body: `${name} (${a.id}) ran a turn after the stall nudge and changed nothing on ${pending.taskIds.join(', ') || 'its mail'}. Camp stops nudging it for these until they change. Tell it to park each card with waitingOn (restart, card or date), hold it with dependsOn or an ask, answer it, or reassign it.`, requires_reply: false }, 'harness');
+      }
+      const sdkEnrolled = (): boolean => (readConfig().agentSdkAgents ?? []).includes(a.id);
+      const quotaBlocked = (): boolean => noProgressQuotaBlocked(sdkEnrolled(), quotaBlockedFor(a.id, a.current, now, exhaustedEngines(now)));
+      yield {
+        id: a.id,
+        pending: ladderPending,
+        activity,
+        ...(idleFirst ? { thresholdMs: IDLE_NO_PROGRESS_MS } : {}),
+        live: live.includes(a),
+        isBoss: a.isGod === true,
+        // Read only when the watch fires, so a healthy agent pays nothing for it.
+        get quotaBlocked() { return quotaBlocked(); },
+        // An enrolled headless SDK agent is described by its own wake alone (a failed wake, or its stream). A healthy
+        // stream is no stall: the ladder clears and the watch's one-shot is released.
+        reason: () => {
+          let startup: Parameters<typeof noProgressReason>[2];
+          const hasUsage = startupHasUsage(provider, usage, session);
+          if (provider === 'antigravity') { const t = agyTrustStartup(agyTrustWatch, a.id, hasUsage, session); if (t && ptyForAgent(a.id)) startup = t; }
+          if (!hasUsage && session?.provider === 'codex' && session.codexHome && ptyForAgent(a.id)) {
+            const rollout = agentSessionLog(a.id, 'codex', session.cwd);
+            let hasRollout = false;
+            try {
+              if (rollout) {
+                const st = statSync(rollout);
+                hasRollout = st.size > 0 && st.mtimeMs >= session.atMs;
+              }
+            } catch { /* rollout disappeared */ }
+            startup = { codexHome: session.codexHome, spawnedAt: session.atMs, now, hasRollout };
+          }
+          const enrolled = sdkEnrolled();
+          return noProgressReasonFor({
+            enrolled, reserveHeld: enrolled && creditsLedger.reserveRefusal('sdk-wake') !== null,
+            provider, hasUsage, startup,
+            last: agentSdkScheduler.lastWakeFailure(a.id), givenUp: agentSdkScheduler.givenUp(a.id), activityAt: activity,
+            wake: sdkWakeActivity(agentSdkScheduler, a.id, now), now, stallMs: SDK_WAKE_STALL_MS
+          });
+        },
+        unstarted: () => unstartedTodoCardIds(a.id, beatTasks ??= tasksOf(hive.tasks()), new Set(unityBroker.waitingCardIds(a.id))),
+        act: createStallActs(a.id, {
+          nudger: stallNudgeHandler,
+          restart: restartStalled,
+          release: releaseStalled,
+          escalate: (_id, reason, work) => {
+            if (reason === CODEX_TRUST_STALL_REASON) hive.appendLog({ kind: 'codex-onboarding-stall', agentId: a.id, reason });
+            logStallRung(a.id, 'escalate', { reason });
+            // Card 2396 (Boss ruling Q1): the Boss's own stall notice wakes it once per stuck spell and pending set.
+            if (a.isGod) {
+              const gate = bossStallGate.check(a.id, work, activity, now);
+              if (!gate.due) { hive.appendLog({ kind: 'boss-stall-repeat', agentId: a.id, reason, pending: gate.key }); return; }
+            }
+            hive.send(noProgressMail(a, { reason, quotaBlocked: quotaBlocked(), switchPending: pendingSwitches.has(a.id), pending: work }), 'harness');
+          }
+        })
+      };
     }
   }
+    checkFirstTurns(live, now);
+  runStallLadderBeat(noProgressWatch, stallLadder, now, stallRows());
   limitLockNotices.keepOnly(limitWaits.keys());
-  if (JSON.stringify([...limitWaits.entries()]) !== before) pushLimitWaits();
 }
 
 // The DB reader supplies absolute timestamps even when terminal frames were missed.
-ptyManager.setOutputObserver((ptyId, data) => {
+ptyManager.setOutputObserver((ptyId, data, tail) => {
   const agentId = ptyToAgent.get(ptyId);
-  if (!agentId || liveSessions.get(agentId)?.provider !== 'antigravity') return;
+  const session = agentId ? liveSessions.get(agentId) : undefined;
+  if (!agentId || session?.provider !== 'antigravity') return;
   let terminal = refusalTerminals.get(ptyId);
   if (!terminal) { terminal = new AgyRefusalTerminal(); refusalTerminals.set(ptyId, terminal); }
   const geometry = ptyManager.geometry(ptyId);
   if (geometry) terminal.resize(geometry.cols, geometry.rows);
+  const launchAt = session.atMs;
+  const launchCwd = session.cwd;
   terminal.write(data, (r) => {
     if (ptyToAgent.get(ptyId) !== agentId) return;
     const model = liveModelOf(agentId);
@@ -6735,8 +8579,19 @@ ptyManager.setOutputObserver((ptyId, data) => {
       agyRefusals.terminal(agentId, model, r, Date.now());
       scheduleLimitBeat(500);
     } catch (e) { console.error('[limit] terminal refusal failed:', e); }
+  }, (screen) => {
+    if (ptyToAgent.get(ptyId) !== agentId || liveSessions.get(agentId)?.atMs !== launchAt) return;
+    noteAgyTrustScreen(agentId, screen, launchCwd, launchAt);
   });
 });
+
+/** A rendered screen of a live agy launch. The trust prompt is an engine failure: log it once per
+ *  launch and run the limit beat now, which moves the worker off agy instead of leaving it idle. */
+function noteAgyTrustScreen(agentId: string, screen: string, launchCwd: string, launchAt: number): void {
+  if (!agyTrustWatch.observe(agentId, screen, launchCwd, launchAt)) return;
+  hive.appendLog({ kind: 'agy-folder-trust-stall', agentId, cwd: launchCwd, engineFailure: true });
+  scheduleLimitBeat(500);
+}
 
 function scheduleLimitBeat(delayMs = 1500): void {
   if (limitStopTimer) return;
@@ -6753,34 +8608,47 @@ function liveModelOf(agentId: string): string | undefined {
     ?? agyRefusals.forAgent(agentId, undefined, Date.now())?.model;
 }
 
-ipcMain.handle('hive:limitWaits', (): LimitWaits => {
-  const out: LimitWaits = {};
-  for (const [id, w] of limitWaits) out[id] = { provider: w.provider, ...(w.resetAtMs !== undefined ? { resetAtMs: w.resetAtMs } : {}) };
-  return out;
-});
+ipcMain.handle('hive:limitWaits', (): LimitWaits => limitWaits.snapshot());
 
 /** The renderer carries out a proposed limit switch: main ends the session the dormant
  *  way (worktree kept, registry dormant), and the renderer moves the card to the
  *  restorable list and wakes it, which balances it onto the new engine. */
-ipcMain.handle('hive:limitSwitch', (evt, agentId: unknown): { ok: boolean; error?: string } => {
+ipcMain.handle('hive:limitSwitch', (evt, agentId: unknown): { ok: boolean; wake?: boolean; error?: string } => {
   if (typeof agentId !== 'string' || isDesktopSender(evt.sender)) return { ok: false, error: 'invalid' };
   const p = pendingSwitches.get(agentId);
   const ptyId = ptyForAgent(agentId);
   if (!p || !ptyId) return { ok: false, error: 'no switch pending' };
   if (closingTime.isActive()) return { ok: false, error: 'wrap-up' };
   pendingSwitches.delete(agentId);
+  if (p.toEntry) limitTargets.set(agentId, { entry: p.toEntry, atMs: Date.now() });
   ptyManager.kill(ptyId);
   teardownPty(ptyId, { dormant: true });
-  hive.appendLog({ kind: p.manual ? 'model-switch' : 'limit-switch', agentId, from: p.from, to: p.to, resetAt: p.resetAtMs ? new Date(p.resetAtMs).toISOString() : undefined });
+  const verdict = restartVerdict(agentId, p, nextOpenCard(agentId)?.id, hive.registry().godId);
+  if (!verdict.run) {
+    hive.appendLog(verdict.logRow as Parameters<typeof hive.appendLog>[0]);
+    console.log('[model] restart cancelled', agentId, verdict.reason);
+    checkpointMail.drop(agentId);
+    modelSwitcher.completed(agentId);
+    checkpointRestarts.delete(agentId);
+    // The session is already closed dormant; only the wake is cancelled.
+    return { ok: true, wake: false, error: verdict.reason };
+  }
+  const switchRow = switchLogRow(p, agentId);
+  if (switchRow) hive.appendLog(switchRow as Parameters<typeof hive.appendLog>[0]);
   console.log(p.manual ? '[model] switched' : '[limit] switched', agentId, p.from, '->', p.to);
   modelSwitcher.completed(agentId);
   checkpointRestarts.delete(agentId);
+  checkpointMail.release(agentId);
   return { ok: true };
 });
 
 /** Polling cadence — matches the hive router. */
 /** Re-entrancy guard so a slow tick (await spawn / git checks) never overlaps. */
 let workerTickRunning = false;
+/** Automatic hard-card requests stay queued while their eligible models are unavailable. */
+const hardSpawnRetryAt = new Map<string, number>();
+const HARD_SPAWN_RETRY_MS = 60_000;
+const spawnParking = new SpawnParking();
 
 /** HIVE_ROOT/spawn-requests — the queue dir god drops requests into. */
 function spawnRequestsDir(): string | null {
@@ -6846,11 +8714,14 @@ function workerSignaledDone(workerId: string, spawnedAt: number): boolean {
  *  registered (for done-scan / reaping / safe teardown) and dispatched its
  *  objective via the standard inbox path. */
 async function processSpawnRequest(filePath: string): Promise<void> {
+  const retryAt = hardSpawnRetryAt.get(filePath);
+  if (retryAt !== undefined && Date.now() < retryAt) return;
   let raw: SpawnRequest;
   try {
     raw = JSON.parse(readFileSync(filePath, 'utf8')) as SpawnRequest;
   } catch (e) {
     console.error('[worker] unparseable spawn-request:', filePath, e);
+    hardSpawnRetryAt.delete(filePath);
     informGod('[worker spawn rejected] unparseable request', `Could not parse spawn-request ${basename(filePath)} — ${String(e)}`);
     archiveRequest(filePath, '.failed');
     return;
@@ -6858,17 +8729,20 @@ async function processSpawnRequest(filePath: string): Promise<void> {
   const slack = raw.slack && typeof raw.slack.channel === 'string' && typeof raw.slack.thread_ts === 'string'
     ? { channel: raw.slack.channel, thread_ts: raw.slack.thread_ts } : undefined;
   const fail = (reason: string): void => {
+    hardSpawnRetryAt.delete(filePath);
+    spawnParking.forget(filePath);
     informGod(`[worker spawn rejected] ${reason}`, `Spawn-request ${basename(filePath)} rejected: ${reason}.`, slack);
     archiveRequest(filePath, '.failed');
   };
 
   const objective = typeof raw.objective === 'string' ? raw.objective.trim() : '';
   if (!objective) { fail('missing "objective"'); return; }
+  const spawnedFor = spawnedForFromRequest(raw);
+  if (!spawnedFor.ok) { fail(spawnedFor.reason); return; }
 
-  const reqId = (typeof raw.id === 'string' && raw.id.trim() ? raw.id.trim() : basename(filePath).replace(/\.json$/i, ''))
-    .replace(/[^A-Za-z0-9._-]/g, '-');
-  const workerId = `worker-${reqId}`;
-  if (liveWorkers.has(workerId)) { fail(`worker "${workerId}" already running`); return; }
+  const spawnId = spawnWorkerId(raw, basename(filePath).replace(/\.json$/i, ''), (id) => liveWorkers.has(id));
+  if (!spawnId.ok) { fail(spawnId.reason); return; }
+  const { workerId, reqId } = spawnId;
 
   // Worker request files are hand/LLM-authored, so `~/…` shows up here too — expand
   // before the existence check (Node reads `~` literally).
@@ -6881,25 +8755,66 @@ async function processSpawnRequest(filePath: string): Promise<void> {
   const cfgSpawn = readConfig();
   let engineNote = '';
   if (raw.difficulty !== undefined && !isDifficulty(raw.difficulty)) { fail(`"difficulty" must be one of ${DIFFICULTIES.join(', ')}`); return; }
-  const difficulty = raw.difficulty;
+  const card = nextOpenCard(workerId);
+  const { difficulty: stepDifficulty, step } = cardWalkFields(card);
+  const hard = stepDifficulty === 'hard';
+  const difficulty = hard ? stepDifficulty : raw.difficulty;
   if (raw.kind !== undefined && !isWorkKind(raw.kind)) { fail(`"kind": ${workKindError(raw.kind)}`); return; }
+  // Card 2235: Camp, not the Boss, picks the engines from the work kind; a named list or CLI still wins,
+  // and a hard card keeps the tier walk Lime configured.
+  if (!hard && raw.engines === undefined && !raw.command && !raw.provider) raw.engines = defaultEnginesForKind(raw.kind);
+  const imageErr = imageMakingSpawnError({ ...raw, defaultCommand: cfgSpawn.defaultCommand });
+  if (imageErr) { fail(imageErr); return; }
   const engineTable = getEngines(cfgSpawn);
   const difficultyOrder = engineOrderFor(parseEngineList(raw.engines), difficulty, (ref) => isWeakModel(engineTable[engineRefId(ref)]?.model));
-  const reservedEngines = applyReservations(difficultyOrder, parseReservations(cfgSpawn.reservations), raw.kind, Date.now(), (ref) => engineTable[engineRefId(ref)]);
-  if (reservedEngines.blocked && !raw.command && !raw.provider) { fail(`no engine is free for this request: ${reservedEngines.blocked}`); return; }
-  if (raw.command || raw.provider) {
+  const now = Date.now();
+  const reservedEngines = applyReservations(difficultyOrder, parseReservations(cfgSpawn.reservations), hard ? step?.kind : raw.kind, now, (ref) => engineTable[engineRefId(ref)]);
+  if (!hard && reservedEngines.blocked && !raw.command && !raw.provider) { fail(`no engine is free for this request: ${reservedEngines.blocked}`); return; }
+  if (!hard && (raw.command || raw.provider)) {
     const named = applyReservations([{ provider: inferAgentProvider(raw.command, raw.provider), model: raw.model }], parseReservations(cfgSpawn.reservations), raw.kind, Date.now());
     if (named.blocked) { fail(`the named provider is reserved: ${named.blocked}`); return; }
   }
   const engines = reservedEngines.list;
-  if (engines.length && !raw.command && !raw.provider) {
-    const pick = chooseEngine(engines, engineReadings(Date.now(), cfgSpawn), (p) => ptyManager.isCommandAvailable(providerPreset(p).defaultCommand), (e) => refusedEntry({ provider: e.provider, model: raw.model ?? e.model }), { engines: cfgSpawn.engines, thresholds: getEngineThresholds(cfgSpawn) });
-    if (!pick) { fail(`none of the requested engines (${engines.map(engineRefId).join(', ')}) is installed and free of known refusals`); return; }
+  if (hard && !raw.command && !raw.provider) {
+    const walk = agentWalk({ id: workerId, isGod: false, tier: 'strong' }, now);
+    const requested = engines.map((r) => engineTable[engineRefId(r)]);
+    const allowed = walk.walk.filter(({ entry }) => (!raw.model || raw.model === entry.model)
+      && (!difficultyOrder.length || requested.some((e) => e && sameEntry({ provider: e.provider, model: raw.model ?? e.model }, entry))));
+    const exhausted = exhaustedEngines(now);
+    const pick = pickAgentEntry({
+      walk: { ...walk, walk: allowed }, readings: engineReadings(now, cfgSpawn), nowMs: now,
+      thresholds: getEngineThresholds(cfgSpawn),
+      candidateOf: (e) => {
+        const c = candidateFor(e, workerId);
+        return isExhausted(exhausted, c.engine, now) ? { ...c, blocked: true } : c;
+      }
+    });
+    if (!pick.entry) {
+      if (retryAt === undefined) hive.appendLog({ kind: 'worker-hard-model-wait', agentId: workerId, reason: pick.reason });
+      hardSpawnRetryAt.set(filePath, now + HARD_SPAWN_RETRY_MS);
+      return;
+    }
+    raw.provider = pick.entry.provider;
+    raw.command = providerPreset(pick.entry.provider).defaultCommand;
+    raw.model = pick.entry.model;
+    engineNote = pick.reason;
+  } else if (engines.length && !raw.command && !raw.provider) {
+    const chosen = chooseSpawnEngine(engines, engineReadings(Date.now(), cfgSpawn), (p) => ptyManager.isCommandAvailable(providerPreset(p).defaultCommand), (e) => refusedEntry({ provider: e.provider, model: raw.model ?? e.model }), { engines: cfgSpawn.engines, thresholds: getEngineThresholds(cfgSpawn) });
+    if ('error' in chosen) { fail(chosen.error); return; }
+    if ('wait' in chosen) {
+      hardSpawnRetryAt.set(filePath, Date.now() + HARD_SPAWN_RETRY_MS);
+      if (spawnParking.park(filePath)) informGod(`[worker spawn parked] ${basename(filePath)} waits for engine capacity`, `Spawn-request ${basename(filePath)} is parked: ${chosen.wait}. It starts on its own when usage drops under the request's cap; no resubmit needed.`, slack);
+      return;
+    }
+    const pick = chosen.choice;
+    if (spawnParking.started(filePath)) informGod(`[worker spawn started] ${basename(filePath)} got capacity`, `Spawn-request ${basename(filePath)} was parked and is starting on engine ${pick.engine.id}.`, slack);
+    // agent-sdk is blocked inside chooseSpawnEngine; engines like ['agent-sdk', 'claude'] fall through.
     raw.provider = pick.engine.provider;
     raw.command = providerPreset(pick.engine.provider).defaultCommand;
     if (pick.engine.model && !raw.model) raw.model = pick.engine.model;
     engineNote = `engine ${pick.engine.id}: ${pick.reason}${reservedEngines.notes.length ? `; ${reservedEngines.notes.join('; ')}` : ''}`;
   }
+  hardSpawnRetryAt.delete(filePath);
   const namedModel = resolveNamedModel(inferAgentProvider(raw.command, raw.provider), raw.model);
   raw.model = namedModel.model;
   const modelNote = namedModel.note ?? '';
@@ -6993,6 +8908,7 @@ async function processSpawnRequest(filePath: string): Promise<void> {
     ? raw.tokenCap : undefined;
   const effort = spawnedEffort.get(workerId) ?? 'default';
   liveWorkers.set(workerId, { workerId, reqId, name: meta.name, slack, baseBranch, spawnedAt: Date.now(), tokenCap, difficulty, effort });
+  if (spawnedFor.cards.length) hive.recordSpawnedFor(workerId, spawnedFor.cards);
   appendEngineLedger({
     kind: 'start', workerId, objective: objective.slice(0, 200),
     provider: raw.provider ?? inferAgentProvider(launch.command), model: raw.model,
@@ -7016,7 +8932,7 @@ async function processSpawnRequest(filePath: string): Promise<void> {
 
   const spawnNotes = [engineNote, modelNote].filter(Boolean).join('; ');
   console.log(`[worker] spawned ${workerId} (cwd=${cwd}, base=${baseBranch}${slack ? ', slack' : ''}${spawnNotes ? `, ${spawnNotes}` : ''})`);
-  if (spawnNotes) informGod(`[worker spawned] ${meta.name} on ${raw.provider}`, `${workerId}: ${spawnNotes}.`, slack);
+  informGod(`[worker spawned] ${workerId} (${meta.name}) on ${raw.provider}`, `${workerId}${spawnNotes ? `: ${spawnNotes}` : ''}.`, slack);
   archiveRequest(filePath, '.done');
 }
 
@@ -7163,10 +9079,14 @@ async function ephemeralWorkerTick(): Promise<void> {
     //     Declining also means declining to CONSUME. A request dropped in while
     //     this is off stays in the queue and runs when it is turned on, rather
     //     than being eaten and failed for a reason god never asked about.
-    const dir = readConfig().orchestratorMaySpawn ? spawnRequestsDir() : null;
+    const dir = readConfig().orchestratorMaySpawn && !restartPending.isOn() ? spawnRequestsDir() : null;
     if (dir && existsSync(dir)) {
       let files: string[] = [];
       try { files = readdirSync(dir).filter(f => f.endsWith('.json')).sort(); } catch { /* dir vanished */ }
+      if (hardSpawnRetryAt.size) {
+        const paths = new Set(files.map((f) => join(dir, f)));
+        for (const path of hardSpawnRetryAt.keys()) if (!paths.has(path)) { hardSpawnRetryAt.delete(path); spawnParking.forget(path); }
+      }
       for (const f of files) {
         if (liveWorkers.size >= maxWorkers) break;
         await processSpawnRequest(join(dir, f));
@@ -7211,7 +9131,7 @@ function startDropFolderWatcher(): void {
 }
 
 // ─── Relayed ASK ME answers ─────────────────────────────────────────────────
-// answer_ask on the camp-propose MCP queues into <hive>/ask-answers/; this applies
+// answer_ask on the camp-propose or camp MCP queues into <hive>/ask-answers/; this applies
 // each one through the same patchTask + routeHumanAnswer path as hive:humanAnswer.
 const ASK_RELAY_POLL_MS = 5_000;
 function askRelayTick(): void {
@@ -7223,10 +9143,7 @@ function askRelayTick(): void {
       patchTask: (id, patch) => hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>),
       routeAnswer: (id, q, a) => { hive.routeHumanAnswer(id, q, a); },
       reject: (relay, reason) => {
-        hive.send({
-          to: 'boss', act: 'inform', subject: `Relayed ASK ME answer not applied: ${relay.cardId}`,
-          body: `A session outside the hive (${relay.source || 'unknown folder'}) relayed the human's answer through camp-propose answer_ask, but ${reason}.\nQ: ${relay.q}\nA: ${relay.answer}\nApply it by hand if it still holds.`
-        }, 'harness');
+        hive.send({ to: 'boss', act: 'inform', ...rejectionMail(relay, reason) }, 'harness');
       }
     });
   } catch (e) {
@@ -7240,24 +9157,553 @@ function askRelayTick(): void {
 const unityBroker = new UnityBroker({
   hiveRoot: () => hive.root(),
   agent: (id) => hive.brokerAgent(id),
-  notify: (id, subject, body) => {
-    hive.send({ to: id, act: 'inform', subject, body, requires_reply: false }, 'unity-broker');
+  notify: (id, subject, body, opts) => {
+    hive.send({ to: id, act: 'inform', subject, body, requires_reply: false, ...(opts?.progress ? { progress: true } : {}) }, 'unity-broker');
   },
   log: (event) => hive.appendLog(event),
-  editorRoot: () => readConfig().unityEditorRoot,
-  maxConcurrent: () => readConfig().unityMaxConcurrent,
-  minMemAvailableGb: () => readConfig().unityMinMemAvailableGb,
-  maxMemPressureAvg10: () => readConfig().unityMaxMemPressureAvg10,
-  agentCooldownSec: () => readConfig().unityAgentCooldownSec,
+  card: (id) => hive.cardRecord(id),
+  jobStarted: (agentId, cardId, reqId) => hive.markJobWaiting(cardId, agentId, `Unity request ${reqId} queued; the result lands on this card`),
+  jobResult: (agentId, cardId, entry, move) => hive.recordJobResult({ agentId, cardId, entry, move }),
+  recordUnityWait: (id) => hive.recordUnityWait(id),
+  activeCardsOf: (id) => hive.activeCardsOf(id),
+  ...unityBrokerConfigDeps(readConfig),
+  gitignoredAssets: (project) => assetsForProject(readConfig().unityGitignoredAssets, project),
   resultsRoot: () => hiveScratchRoot(),
+  gamingMode: () => gamingModeMonitor.isActive(),
   earlyoomJournal: (sinceMs) => new Promise<string>((resolve, reject) => {
     execFile('journalctl', earlyoomJournalArgs(sinceMs),
       { maxBuffer: 4 * 1024 * 1024, timeout: 10_000 }, (err, stdout) => (err ? reject(err) : resolve(stdout)));
   })
 });
+// Card 3987: the WWR merge gate's EditMode lane runs through the broker's system queue, under its slot limit.
+setGtEditModeRunner(brokerEditModeRunner(() => hive.root(), { cancel: (reqId) => unityBroker.cancelPreflight(reqId) }), hiveScratchRoot());
+
+const gamingModeMonitor = createGamingModeMonitor({
+  onChange: (active) => {
+    void unityBroker.setGamingMode(active);
+    for (const w of BrowserWindow.getAllWindows()) {
+      try { if (!w.isDestroyed() && !w.webContents.isDestroyed()) w.webContents.send('app:gamingMode', active); } catch { /* window gone */ }
+    }
+  }
+});
+const creditsLedgerPath = (): string => join(app.getPath('userData'), 'credits-ledger.json');
+/** Every credits-usage row in log.jsonl as the spend it adds, read once to seed the ledger. */
+function loggedCreditsUsage(): Array<{ ts: number; costUsd: number }> {
+  const parsed: Array<Record<string, unknown>> = [];
+  let text = '';
+  try { text = readFileSync(join(hive.root() ?? '', 'log.jsonl'), 'utf8'); } catch { return []; }
+  for (const line of text.split('\n')) {
+    if (!line.includes('"credits-usage"')) continue;
+    try { parsed.push(JSON.parse(line) as Record<string, unknown>); } catch { /* torn line */ }
+  }
+  return creditsSpendFromLog(parsed);
+}
+const creditsLedger = new CreditsLedger({
+  load: () => { try { return JSON.parse(readFileSync(creditsLedgerPath(), 'utf8')) as CreditsLedgerState; } catch { return null; } },
+  save: (s) => { try { writeFileSync(creditsLedgerPath(), JSON.stringify(s)); } catch { /* retried at the next change */ } },
+  usageRows: loggedCreditsUsage,
+  now: () => Date.now(),
+  notifyBoss: (subject, body, opts) => { hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false, ...(opts?.digest ? { digest: true } : {}) }, 'credits-ledger'); },
+  reservedFor: () => readConfig().creditsReservedFor
+});
+const creditsJobBroker = new CreditsJobBroker({
+  hiveRoot: () => hive.root() ?? '',
+  agent: (id) => { const w = hive.workspaceOf(id); return w ? { cwd: w.cwd, extraDirs: w.extraDirs } : null; },
+  allowed: (id) => Array.isArray(readConfig().creditsJobAgents) && readConfig().creditsJobAgents!.includes(id),
+  getKey: () => integrations.getSecret(providerKeyRef('anthropic')),
+  notify: (id, subject, body) => { hive.send({ to: id, act: 'inform', subject, body, requires_reply: false }, 'credits-job'); },
+  log: (event) => hive.appendLog(event),
+  resultsRoot: () => hiveScratchRoot(),
+  ledger: () => creditsLedger
+});
+const creditsCardRunner = new CreditsCardRunner({
+  getCard: (cardId) => {
+    const list = (hive.tasks() as { tasks?: CreditsCardRecord[] }).tasks ?? [];
+    return list.find((t) => t?.id === cardId) ?? null;
+  },
+  patchCard: (cardId, patch) => hive.patchTask(cardId, patch as never),
+  hasKey: () => integrations.hasSecret(providerKeyRef('anthropic')),
+  ledgerRefusal: () => creditsLedger.refusalFor('credits-card'),
+  allowedRoots: () => {
+    const root = hive.root() ?? '';
+    const reg = hive.registry();
+    const agentDirs = Object.values(reg.agents ?? {}).flatMap((a) => [a.cwd, ...(a.extraDirs ?? [])]);
+    return [hiveScratchRoot(), ...(root ? projectRepos(root) : []), ...agentDirs].filter(Boolean);
+  },
+  mergeTargets: () => {
+    const root = hive.root() ?? '';
+    return root ? projectRepos(root) : [];
+  },
+  resolveDefaultCwd: (card, mode) => {
+    if (card.assignee) {
+      const ws = hive.workspaceOf(card.assignee);
+      if (ws?.cwd) return ws.cwd;
+    }
+    const root = hive.root() ?? '';
+    if (mode === 'readonly' && root && card.project) {
+      const entry = projectEntry(root, card.project);
+      if (entry.ok && entry.entry.repo) return entry.entry.repo;
+    }
+    return null;
+  },
+  runnerScript: () => app.isPackaged
+    ? join(process.resourcesPath, 'credits-card-runner.mjs')
+    : join(app.getAppPath(), 'resources', 'credits-card-runner.mjs'),
+  sdkDir: () => readConfig().mergeReviewSdkDir || MERGE_REVIEW_DEFAULT_SDK_DIR,
+  scratchRoot: () => hiveScratchRoot(),
+  runCamp: (script, args, timeoutSec, jobId) =>
+    creditsJobBroker.runCamp(script, args, timeoutSec, jobId),
+  notifyBoss: (subject, body) => { hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false }, 'credits-card-runner'); },
+  log: (event) => hive.appendLog(event),
+  onStatusChange: (status) => {
+    for (const w of allWindows) {
+      if (w.isDestroyed() || w.webContents.isDestroyed()) continue;
+      w.webContents.send('creditsCard:status', status);
+    }
+  }
+});
+hive.setCreditsCardHook((_sender, req, onStarted) => creditsCardRunner.run(req, onStarted));
+// Resumed SDK sessions report cumulative cost per result row; this meter turns rows into deltas, with its
+// baselines persisted across restarts and seeded (read-only) from earlier credits-usage log rows.
+// Settled spend per headless worker, summed over its finished wakes and kept across restarts (the PTY total's counterpart).
+const sdkCostTotalsPath = (): string => join(hiveScratchRoot(), 'agent-sdk-cost-totals.json');
+const sdkCostTotals = new SdkCostTotals({
+  load: () => { try { return JSON.parse(readFileSync(sdkCostTotalsPath(), 'utf8')) as Record<string, number>; } catch { return {}; } },
+  save: (t) => {
+    const tmp = `${sdkCostTotalsPath()}.${process.pid}.tmp`;
+    mkdirSync(dirname(sdkCostTotalsPath()), { recursive: true });
+    writeFileSync(tmp, JSON.stringify(t), { mode: 0o600 });
+    renameSync(tmp, sdkCostTotalsPath());
+  }
+});
+const sdkCostBaselinePath = (): string => join(hiveScratchRoot(), 'agent-sdk-cost-baselines.json');
+const sdkCostMeter = new SessionCostMeter({
+  load: () => { try { return JSON.parse(readFileSync(sdkCostBaselinePath(), 'utf8')) as Record<string, number>; } catch { return {}; } },
+  save: (b) => {
+    // Write a sibling temp file and rename it over the target, so a crash never leaves a half-written baseline file.
+    const tmp = `${sdkCostBaselinePath()}.${process.pid}.tmp`;
+    mkdirSync(dirname(sdkCostBaselinePath()), { recursive: true });
+    writeFileSync(tmp, JSON.stringify(b), { mode: 0o600 });
+    renameSync(tmp, sdkCostBaselinePath());
+  }
+});
+let sdkCostSeeded = false;
+function seedSdkCostMeter(): void {
+  if (sdkCostSeeded || !hive.enabled()) return;
+  sdkCostSeeded = true;
+  try { sdkCostMeter.seedFromLog(hive.logTail(20000) as Array<Record<string, unknown>>); } catch { /* baselines then start at zero */ }
+}
+// The agent-sdk worker engine (main/agentSdkWorker.ts): a wake runs headless on the Console key only.
+// Opt-in: nothing calls wake() unless an agent's `engines` list names "agent-sdk".
+/** An agent-sdk worker's persistent HOME (its session store); holds no login. */
+function sdkAgentHome(id: string): string {
+  return join(hiveScratchRoot(), 'agent-sdk-homes', id.replace(/[^A-Za-z0-9._-]/g, '_'));
+}
+
+/** The worker jail for one agent-sdk wake (card 3122): the PTY worker's plan plus the SDK home,
+ *  and its proxy for the wake. An agent outside sandboxedAgents gets no plan; a jail that cannot
+ *  be built refuses the wake, as it refuses a PTY spawn. */
+async function sdkWakeJail(id: string, cwd: string): Promise<{ ok: true; plan?: JailPlan; release: () => void } | { ok: false; error: string }> {
+  const reviewer = hive.isReviewerAgent(id);
+  if (!reviewer && !isJailed(readConfig(), id)) return { ok: true, release: () => {} };
+  const refuse = (error: string): { ok: false; error: string } => {
+    console.error(`[agentJail] refusing the agent-sdk wake of ${id}: ${error}`);
+    hive.appendLog({ kind: 'agent-jail-refused', agentId: id, engine: 'agent-sdk', error });
+    jailRefusals.refused(id, error, Date.now());
+    return { ok: false, error };
+  };
+  const home = sdkAgentHome(id);
+  try { mkdirSync(home, { recursive: true }); } catch (e) { return refuse(`could not create the agent-sdk home ${home}: ${String(e)}`); }
+  const jail = agentJail(id, SDK_JAIL_PROVIDER, cwd, false, reviewer ? 'reviewer' : 'worker', [home]);
+  if (!jail.ok) return refuse(jail.error);
+  const owner = `agent-sdk-${id}-${Date.now()}`;
+  if (jail.plan.net) {
+    const err = await startAgentJailProxy(id, owner, SDK_JAIL_PROVIDER, jail.plan.net.dir, jail.plan.net.loopbackPorts);
+    if (err) return refuse(err);
+  }
+  return { ok: true, plan: jail.plan, release: () => stopAgentJailProxy(id, owner) };
+}
+
+/** The agent-sdk engine runs Claude Code, so its jail takes the claude provider's state and hosts. */
+const SDK_JAIL_PROVIDER = 'claude';
+
+export const agentSdkWorker = new AgentSdkWorkerEngine({
+  hasKey: () => integrations.hasSecret(providerKeyRef('anthropic')),
+  runnerScript: () => app.isPackaged
+    ? join(process.resourcesPath, 'agent-sdk-worker-runner.mjs')
+    : join(app.getAppPath(), 'resources', 'agent-sdk-worker-runner.mjs'),
+  sdkDir: () => readConfig().mergeReviewSdkDir || MERGE_REVIEW_DEFAULT_SDK_DIR,
+  agentHome: sdkAgentHome,
+  jail: sdkWakeJail,
+  scratchRoot: () => hiveScratchRoot(),
+  runCamp: (script, args, timeoutSec, jobId, opts) => { seedSdkCostMeter(); return creditsJobBroker.runCamp(script, args, timeoutSec, jobId, { ...opts, kind: 'sdk-wake', cumulativeSessions: sdkCostMeter }); },
+  reserveRefusal: () => creditsLedger.reserveRefusal('sdk-wake'),
+  writePayload: (file, json) => { mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, json, { mode: 0o600 }); },
+  removePayload: (file) => rmSync(file, { force: true }),
+  getSession: (id) => hive.lastSession(id),
+  recordSession: (id, sid) => hive.recordSession(id, sid),
+  event: (id, ev) => agentSdkScheduler.noteEvent(id, ev),
+  pane: (id, text) => {
+    agentSdkScheduler.noteStream(id);
+    sendAgentSdkPane(id, text);
+    const dir = join(hiveScratchRoot(), 'agent-sdk-panes');
+    try { mkdirSync(dir, { recursive: true }); appendCappedLog(join(dir, `${id.replace(/[^A-Za-z0-9._-]/g, '_')}.log`), text); } catch { /* pane is best-effort */ }
+  },
+  log: (event) => hive.appendLog(event),
+  onRun: (r) => hive.recordCardModelRun(r),
+  hasMoreWork: (id) => dormantWakeReason(id, tasksOf(hive.tasks()), hive.inbox(id)) !== null,
+  started: (id, cardId) => {
+    control.sessionStarted(id, sessionWork(id, cardId));
+    hive.startedSessionOn(id, cardId);
+  },
+  setDormant: (id) => hive.setDormancy({ dormant: [id], archived: [] }),
+  defaults: () => {
+    const c = readConfig();
+    return { maxBudgetUsd: c.agentSdkMaxBudgetUsd, maxTurns: c.agentSdkMaxTurns };
+  }
+});
+/** Whether nothing can launch this agent now: archived or unregistered, an SDK worker whose wake the credits refuse, or a PTY agent with no session (card 2113). */
+function agentOffNow(id: string): boolean {
+  const agent = hive.registry().agents[id];
+  const sdk = isAgentSdkAgent(id);
+  return agentSwitchedOff({
+    registered: !!agent, archived: !!agent?.archived, sdkEnrolled: sdk,
+    sdkWakeRefused: sdk && creditsLedger.refusalFor('sdk-wake') !== null,
+    hasSession: !sdk && rosterHasAgent(roster.read(), id)
+  });
+}
+/** Agents enrolled in the headless agent-sdk engine: only those named in config, never inferred. */
+function isAgentSdkAgent(id: string): boolean {
+  return (readConfig().agentSdkAgents ?? []).includes(id);
+}
+/** Stream pane text to the agent's xterm over its pty:data channel (no PTY exists; the renderer pane just listens). */
+function sendAgentSdkPane(id: string, text: string): void {
+  const wc = liveWebContents();
+  if (!wc) return;
+  try { wc.send(`pty:data:${id}`, text.replace(/\r?\n/g, '\r\n')); } catch { /* window torn down */ }
+}
+const sdkModelPickErrorsLogged = new Set<string>();
+/** Agents whose refused PTY spawn has its one audit row this app run. */
+const sdkSpawnRefusalLogged = new Set<string>();
+/** The last headless wake each agent ran (its entry and the roster at its start), read by the fleet row (fleetEngine.ts). */
+const sdkWakeEntries = new Map<string, SdkWakeRecord>();
+/** The roster's entry for an agent, as the fleet row reads it: the PTY session it was last spawned or switched onto. */
+function rosterEntryOf(agentId: string): AgentModelEntry {
+  const r = limitRosterAgents();
+  const view = [...r.live, ...r.dormant].find((v) => v.id === agentId);
+  return view?.current ?? { provider: hive.registry().agents[agentId]?.provider ?? 'claude' };
+}
+/** The headless wake's model (main/agentSdkScheduler.ts sdkWakeModelFor), wired to the live roster and picker. */
+function sdkWakeModelOf(agentId: string): string | undefined {
+  const cfg = readConfig();
+  const rosterAtStart = rosterEntryOf(agentId);
+  const model = sdkWakeModelFor(agentId, {
+    configured: (id) => cfg.agentSdkModels?.[id],
+    localOnly: (id) => isLocalOnlyAgent(cfg, id),
+    roster: () => { const r = limitRosterAgents(); return [...r.live, ...r.dormant]; },
+    choose: (req) => agentPicker.choose(req),
+    onError: (id, e) => {
+      if (sdkModelPickErrorsLogged.has(id)) return;
+      sdkModelPickErrorsLogged.add(id);
+      hive.appendLog({ kind: 'agent-sdk-pick-error', agentId: id, error: e instanceof Error ? e.message : String(e) });
+    }
+  });
+  sdkWakeEntries.set(agentId, { entry: sdkWakeEntry(model), rosterAtStart });
+  return model;
+}
+const agentSdkScheduler = new AgentSdkScheduler({
+  enrolled: () => (readConfig().agentSdkAgents ?? []).filter((id) => hive.registry().agents[id] && !hive.registry().agents[id].archived),
+  modelOf: (id) => sdkWakeModelOf(id),
+  held: (id) => closingTime.isActive() || limitHeld(id) || control.snapshot(id).paused || control.snapshot(id).halted,
+  costs: sdkCostTotals,
+  reserveRefusal: () => creditsLedger.reserveRefusal('sdk-wake'),
+  cwdOf: (id) => {
+    const cwd = hive.registry().agents[id]?.cwd;
+    return cwd && existsSync(cwd) ? cwd : undefined;
+  },
+  tasks: () => tasksOf(hive.tasks()),
+  inbox: (id) => hive.inbox(id) as never,
+  stateVersion: (boss) => {
+    const root = hive.root();
+    if (!root) return '';
+    const mtime = (p: string): number => { try { return statSync(p).mtimeMs; } catch { return 0; } };
+    const cfg = readConfig();
+    const enrolled = (cfg.agentSdkAgents ?? []).filter((id) => hive.registry().agents[id] && !hive.registry().agents[id].archived);
+    if (boss) enrolled.push(boss.id);
+    const parts = [
+      String(mtime(join(root, 'tasks.json'))),
+      boss ? `${boss.id}:${boss.exhausted}:${boss.ptyLive}` : '',
+      ...enrolled.map((id) => `${id}:${mtime(join(root, 'agents', id, 'inbox'))}`)
+    ];
+    return parts.join('|');
+  },
+  workScope: () => hive.root() ?? '',
+  ...agentSdkReceiptStore(join(app.getPath('userData'), 'agent-sdk-receipts')),
+  prompt: (id, pick, { tasks, messages, retry }) => {
+    const root = hive.root() ?? '';
+    const dir = join(root, 'agents', id);
+    const retryNote = retry.length ? `\n\n[RETRY] Your last wake ended without sending done; finish the card ${retry.join(', ')} (send its done once it is finished, or park it with waitingOn restart, card or date once it waits on something outside you).` : '';
+    return startPromptText({
+      isGod: pick.boss === true, memoryPath: join(dir, 'memory.md'), archivePath: join(dir, 'memory-archive.md'), memoryChars: 0,
+      myTasksPath: join(dir, 'my-tasks.md'), tasksPath: join(root, 'tasks.json'), inboxDir: join(dir, 'inbox'),
+      tasks: tasks.map((t) => startTaskOf(t)),
+      messages: messages.map((m) => ({ ...m, id: String(m.id ?? '?') })),
+      hiveRoot: root,
+      owned: ownedStartCards(id, tasksOf(hive.tasks()) as Array<NudgeCard & WakeTask>)
+    }) + `\n\n[WAKE] This is a ${pick.kind} wake on the headless agent-sdk engine. Report steps and outbox mail through the hive CLI as usual, then stop when the work is done.` + retryNote;
+  },
+  wake: (req) => agentSdkWorker.wake(sdkWakeRequestFor(req, {
+    systemPrompt: (id) => hive.bossSystemPrompt(id),
+    mcpServers: (id) => hive.bossMcpServers(id, { campMcpServerPath: readConfig().campMcpServerPath, campConfigPath: configPath() }),
+    compactRule: () => contextRule('compact')
+  })),
+  bossSdk: () => bossSdkGate(),
+  giveUp: ({ agentId, cardId, attempts, lastError }) => {
+    const errText = lastError ? `last wake error: ${lastError}` : 'no wake error';
+    const note = `${new Date().toISOString()} harness: given up after ${attempts} unfinished headless wakes; ${errText}`;
+    if (!hive.blockCardWithNote(cardId, note, { assignee: agentId, statuses: ['todo', 'doing'] })) return;
+    if (agentId === hive.registry().godId) {
+      hive.appendLog({ kind: 'agent-sdk-boss-giveup', agentId, cardId, attempts, lastError: lastError || 'no wake error' });
+      return;
+    }
+    hive.send({ to: 'boss', act: 'inform', subject: `SDK worker gave up on ${cardId}`,
+      body: `${agentId} ended ${attempts} headless wakes without finishing card ${cardId}; Camp set it blocked and stopped waking it. ${lastError ? `Last wake error: ${lastError}.` : 'No wake error.'} Re-scope, raise the per-wake budget, or reassign it.`,
+      requires_reply: false } as never, 'harness');
+  },
+  pane: sendAgentSdkPane,
+  log: (event) => hive.appendLog(event),
+  onRefused: (agentId) => { poolWakeRetry.sdkRefused(agentId); }
+});
+
+/** Host process table for commandPids: pid, ppid and process group from /proc. Empty off Linux. */
+function readProcTable(): ProcRow[] {
+  const rows: ProcRow[] = [];
+  let pids: string[];
+  try { pids = readdirSync('/proc').filter((d) => /^\d+$/.test(d)); } catch { return rows; }
+  for (const d of pids) {
+    try {
+      const row = parseProcStat(Number(d), readFileSync(`/proc/${d}/stat`, 'utf8'));
+      if (row) rows.push(row);
+    } catch { /* exited between readdir and read */ }
+  }
+  return rows;
+}
+
+/** Text to Enter, as nudgeWorker types it. */
+const INTERRUPT_TYPE_TO_ENTER_MS = 140;
+/** Fewer Enter retries than a fresh-session nudge: the TUI is already up, and the Boss's tool waits on the answer. */
+const INTERRUPT_EXTRA_PRESSES = 2;
+const INTERRUPT_MAX_WAIT_MS = 8_000;
+
+/** Type an interrupt prompt into an agent's PTY; true once its engine confirms the submit (or, for one with no submit hook, once Enter went in). */
+async function typeInterruptPrompt(agentId: string, ptyId: string, text: string): Promise<boolean> {
+  const provider = hive.registry().agents[agentId]?.provider;
+  const wrote = ptyManager.write(ptyId, provider === 'codex' ? `\x1b[200~${text}\x1b[201~` : text);
+  if (!wrote.ok) return false;
+  await new Promise((r) => setTimeout(r, INTERRUPT_TYPE_TO_ENTER_MS));
+  const pressEnter = async (): Promise<void> => {
+    const submitted = ptyManager.write(ptyId, '\r');
+    if (!submitted.ok) throw new Error(submitted.error ?? `pty write failed: ${ptyId}`);
+  };
+  const acknowledges = provider === undefined || provider === 'claude' || provider === 'codex' || provider === 'gemini' || provider === 'antigravity';
+  if (!acknowledges) { await pressEnter(); return true; }
+  return pressEnterUntilSubmitted(pressEnter, () => promptSubmits.arm(agentId), SUBMIT_CONFIRM_MS, INTERRUPT_EXTRA_PRESSES, INTERRUPT_MAX_WAIT_MS);
+}
+
+/** Boss interrupt and freeze orders (card task-20261207-boss-interrupt): Esc, optional kill of the agent's own commands, the message as its next prompt. */
+const agentInterrupter = createAgentInterrupter({
+  now: () => Date.now(),
+  bossId: () => hive.registry().godId ?? null,
+  agent: (id) => {
+    const reg = hive.registry();
+    const a = reg.agents[id];
+    return a && !a.archived ? { id, isGod: a.isGod === true || id === reg.godId, provider: a.provider } : null;
+  },
+  session: (id) => {
+    const ptyId = ptyForAgent(id);
+    const pid = ptyId ? ptyManager.list().find((p) => p.id === ptyId)?.pid : undefined;
+    if (!ptyId || !pid || !isAlive(pid)) return null;
+    return { ptyId, pid, midTurn: !agentAtRest(id) };
+  },
+  sdk: { isRunning: (id) => agentSdkScheduler.isRunning(id), stop: (id) => agentSdkScheduler.stop(id) },
+  writePty: (ptyId, data) => ptyManager.write(ptyId, data).ok,
+  submitPrompt: typeInterruptPrompt,
+  procs: readProcTable,
+  kill: (pid, signal) => { process.kill(pid, signal); },
+  isAlive,
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  holdDelivery: (id, on) => control.holdForInterrupt(id, on),
+  deliverMail: (id, subject, body) => { hive.send({ to: id, act: 'inform', subject, body, requires_reply: false }, 'harness'); },
+  appendLog: (e) => hive.appendLog(e),
+  notify: (agentId, info) => {
+    const reg = hive.registry();
+    const byName = info.by === reg.godId ? 'Boss' : info.by === FREEZE_ACTOR ? 'Camp' : (reg.agents[info.by]?.name ?? info.by);
+    try { liveWebContents()?.send('hive:agentInterrupted', { agentId, ...info, byName }); } catch { /* window gone */ }
+  }
+});
+hive.setInterruptAgentHook((sender, body) => agentInterrupter.interrupt(sender, body));
+hive.setFreezeInterruptHook((order) => {
+  void agentInterrupter.freeze(order).then((r) => { if (!r.ok) console.warn(`[freeze] ${order.agentId} not interrupted: ${r.error}`); });
+});
+/** The Boss's headless fallback gate: exhausted once no PTY rung of its walk is usable; ptyLive while its PTY session runs. */
+function bossSdkGate(): BossSdkGate | undefined {
+  const godId = hive.registry().godId;
+  if (!godId) return undefined;
+  const now = Date.now();
+  const cfg = readConfig();
+  // The headless agent-sdk Boss has no jail: held while the Boss jail is on (card 2449).
+  if (bossJailOn(cfg)) return undefined;
+  const walk = agentWalk({ id: godId, isGod: true, tier: 'strong' }, now, false).walk.map((w) => w.entry);
+  // The PTY engines with a usable walk entry; the shared ladder function decides the SDK fallback from them.
+  const usable = new Set<string>();
+  const exhaustion = exhaustedEngines(now);
+  for (const e of walk) {
+    const id = engineFor(e.provider, e.model);
+    if (id && pinUsable(godId, true, e, now, exhaustion)) usable.add(id);
+  }
+  // A PTY Boss still spawning has no session yet, but it is live for the inbox: no headless wake may start beside it (card 1904).
+  return bossSdkGateOf({
+    id: godId,
+    ladder: cfg.bossLadder ?? [],
+    usable,
+    installed: (p) => ptyManager.isCommandAvailable(providerPreset(p).defaultCommand),
+    options: { engines: cfg.engines, thresholds: getEngineThresholds(cfg) },
+    ptyLive: !!ptyForAgent(godId),
+    spawning: spawns.active().includes(godId)
+  });
+}
+/** The ids the SDK state publishes now: the configured workers, plus the Boss while its headless wake runs. */
+function sdkEnrolledNow(): string[] {
+  const godId = hive.registry().godId;
+  return sdkEnrolledFor(readConfig().agentSdkAgents ?? [], godId ?? undefined, !!godId && agentSdkWorker.isActive(godId));
+}
+function runAgentSdkBeat(): void {
+  if (!hive.enabled()) return;
+  void agentSdkScheduler.tick().catch((e) => console.error('[agent-sdk beat]', e));
+}
+// Second-opinion review of each merge on the promo credit (main/mergeReview.ts), until it expires.
+const MERGE_REVIEW_TIMEOUT_SEC = 900;
+const MERGE_REVIEW_MAX_BUDGET_USD = 0.5;
+const MERGE_REVIEW_DEFAULT_SDK_DIR = join(homedir(), '.hive-scratch', 'credits-probe');
+const mergeReviewStatePath = (): string => join(app.getPath('userData'), 'merge-review.json');
+function mergeReviewGit(cwd: string, args: string[]): string {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+}
+const mergeReviewer = new MergeReviewer({
+  repos: () => {
+    const merge = mergeRepos(hive.root());
+    return [merge.Camp, merge.GT, ...(readConfig().mergeReviewRepos ?? [])].filter(Boolean);
+  },
+  enabled: () => !!integrations.getSecret(providerKeyRef('anthropic')),
+  creditLeft: () => `~$${creditsLedger.remaining().toFixed(2)} (estimate, list price)`,
+  creditRefusal: () => creditsLedger.refusalFor('merge-review'),
+  now: () => Date.now(),
+  git: mergeReviewGit,
+  runReview: async (job) => {
+    const tree = mkdtempSync(join(hiveScratchRoot(), 'merge-review-'));
+    try {
+      mkdirSync(tree, { recursive: true });
+      archiveMergeReviewFiles({
+        repo: job.repo,
+        base: job.base,
+        head: job.head,
+        changedFiles: job.changedFiles,
+        dest: tree,
+        runGit: (args, options) => execFileSync('git', args, options),
+        runArchive: (args, options) => execFileSync('bash', [
+          '-e', '-o', 'pipefail', '-c',
+          'git archive "$1" -- "${@:3}" | tar -x -C "$2"',
+          'merge-review-archive', args[2], options.dest, ...args.slice(4)
+        ], { cwd: options.cwd, env: { ...process.env, ...options.env }, maxBuffer: 64 * 1024 * 1024 })
+      });
+      const metadataDir = join(tree, '.merge-review');
+      mkdirSync(metadataDir, { recursive: true });
+      writeFileSync(join(metadataDir, 'COMMIT.diff'), job.diff);
+      writeFileSync(join(metadataDir, 'CHANGED_FILES.txt'), job.changedFiles.join('\n'));
+      if (job.card) writeFileSync(join(metadataDir, 'CARD.md'), job.card);
+      const script = app.isPackaged ? join(process.resourcesPath, 'merge-review.mjs') : join(app.getAppPath(), 'resources', 'merge-review.mjs');
+      return await creditsJobBroker.runCamp(script, [tree, readConfig().mergeReviewSdkDir || MERGE_REVIEW_DEFAULT_SDK_DIR, String(MERGE_REVIEW_MAX_BUDGET_USD)], MERGE_REVIEW_TIMEOUT_SEC, `merge-review-${job.head.slice(0, 9)}`, hive.mergeReviewRunOptions(job.cardId));
+    } finally { rmSync(tree, { recursive: true, force: true }); }
+  },
+  notifyBoss: (subject, body) => { hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false }, 'merge-review'); },
+  log: (event) => hive.appendLog(event),
+  postResult: (text) => {
+    const card = (hive.tasks() as { tasks?: Array<{ id?: string; results?: unknown[] }> }).tasks?.find((t) => t?.id === MERGE_REVIEW_CARD);
+    hive.patchTask(MERGE_REVIEW_CARD, { results: [...(Array.isArray(card?.results) ? card!.results! : []), { text, label: 'check', at: new Date().toISOString() }] } as never);
+  },
+  verdicts: () => { try { return JSON.parse(readFileSync(join(hive.root() ?? '', 'merge-review-verdicts.json'), 'utf8')) as MergeReviewVerdicts; } catch { return {}; } },
+  authorOf: (q) => reviewAuthorOf((hive.tasks() as { tasks?: unknown }).tasks, q),
+  cardInfo: (id) => { const c = (hive.tasks() as { tasks?: Array<{ id?: string; status?: string; project?: string }> }).tasks?.find((t) => t?.id === id); return c ? { status: c.status, project: c.project } : undefined; },
+  reviewHistory: () => readFileSync(join(hive.root() ?? '', 'log.jsonl'), 'utf8').split('\n').filter((l) => l.includes('"kind":"merge-review"')).flatMap((l) => {
+    try {
+      const e = JSON.parse(l) as { kind?: string; ts?: number; repo?: string; head?: string; ok?: boolean; findings?: number; costUsd?: number; cardId?: string; assignee?: string };
+      return e.kind === 'merge-review' && e.head && e.repo ? [{ repo: e.repo, head: e.head, at: e.ts ?? 0, ok: !!e.ok, findings: e.findings ?? 0, costUsd: e.costUsd ?? 0, cardId: e.cardId, assignee: e.assignee }] : [];
+    } catch { return []; }
+  }),
+  publishFindings: (f) => { writeFileSync(join(hive.root() ?? '', 'merge-review-scorecard.json'), JSON.stringify(f, null, 1)); },
+  findingsLanded: (f) => hive.recordLandedFindings(f),
+  loadState: () => { try { return JSON.parse(readFileSync(mergeReviewStatePath(), 'utf8')) as MergeReviewState; } catch { return {}; } },
+  saveState: (s) => { try { writeFileSync(mergeReviewStatePath(), JSON.stringify(s)); } catch { /* retried at the next review */ } }
+});
+hive.setMergeListener((m) => { void mergeReviewer.onMerged(m); });
+// Card 2228: the design step's table goes to the same reviewer with a design prompt; no Boss turn.
+const designReview = createDesignReview({
+  now: () => Date.now(),
+  card: (id) => ((hive.tasks() as { tasks?: Array<Record<string, unknown>> }).tasks ?? []).find((t) => t?.id === id) ?? null,
+  runReview: async (job) => {
+    if (!integrations.getSecret(providerKeyRef('anthropic'))) return { ok: false, stdout: 'no Anthropic API key for the reviewer' };
+    const tree = mkdtempSync(join(hiveScratchRoot(), 'design-review-'));
+    try {
+      const metadataDir = join(tree, '.merge-review');
+      mkdirSync(metadataDir, { recursive: true });
+      writeFileSync(join(metadataDir, 'PROMPT.md'), job.prompt);
+      writeFileSync(join(metadataDir, 'CARD.md'), job.brief);
+      const script = app.isPackaged ? join(process.resourcesPath, 'merge-review.mjs') : join(app.getAppPath(), 'resources', 'merge-review.mjs');
+      return await creditsJobBroker.runCamp(script, [tree, readConfig().mergeReviewSdkDir || MERGE_REVIEW_DEFAULT_SDK_DIR, String(MERGE_REVIEW_MAX_BUDGET_USD)], MERGE_REVIEW_TIMEOUT_SEC, `design-review-${job.cardId}`, hive.mergeReviewRunOptions(job.cardId));
+    } finally { rmSync(tree, { recursive: true, force: true }); }
+  },
+  patchCard: (id, fields) => { hive.patchTask(id, fields as never, { actor: 'harness' }); },
+  sendBack: (cardId, agentId, subject, body) => hive.sendDesignBack(cardId, agentId, subject, body),
+  fileFollowUp: (cardId, findings) => hive.followUpFromDesignReview(cardId, findings),
+  advance: (agentId, cardId, from, to) => stepBoundary.onStepAdvance(agentId, cardId, from, to),
+  tell: (agentId, _cardId, text) => { hive.send({ to: agentId, act: 'inform', subject: 'Design review did not run', body: text, requires_reply: false }, 'harness'); },
+  notifyBoss: (subject, body) => { hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false }, 'design-review'); },
+  ledger: (row) => { try { hive.appendLog(row as Parameters<typeof hive.appendLog>[0]); } catch { /* log unavailable */ } }
+});
+hive.setDesignReviewObserver((cardId) => { void designReview.run(cardId).catch((e) => console.error('[design-review]', e)); });
+hive.setMergeReviewer(mergeReviewer);
+function startCreditsJobBroker(): void {
+  if (liveTimers.creditsJobTimer || !hive.enabled()) return;
+  armLive(liveTimers, 'creditsJobTimer', () => { void creditsJobBroker.tick(); void mergeReviewer.tickReport(); });
+  // Card 2441: a done waiting on its merge review or a replayed accept when the app stopped picks up again.
+  void hive.resumeReviewWaits();
+  void designReview.resumePending(((hive.tasks() as { tasks?: unknown[] }).tasks ?? [])).catch((e) => console.error('[design-review resume]', e));
+}
+// Card 2493: long jobs (request_job) run here, in the agent's jail, never inside a worker's session.
+const jobRunner = new JobRunner({
+  hiveRoot: () => hive.root(),
+  agentCwd: (id) => expandTilde(hive.workspaceOf(id)?.cwd ?? homedir()),
+  wrap: (agentId, argv, cwd) => {
+    const jail = agentJail(agentId, hive.agentProvider(agentId), cwd, false, hive.isReviewerAgent(agentId) ? 'reviewer' : 'worker');
+    if (!jail.ok) throw new Error(jail.error);
+    const full = jailArgv(jail.plan, argv);
+    return { file: full[0], args: full.slice(1) };
+  },
+  card: (id) => hive.cardRecord(id),
+  activeCardsOf: (id) => hive.activeCardsOf(id),
+  jobStarted: (agentId, cardId, jobId) => hive.markJobWaiting(cardId, agentId, `job ${jobId} queued; the result lands on this card`),
+  jobResult: (agentId, cardId, entry, move) => hive.recordJobResult({ agentId, cardId, entry, move }),
+  notify: (id, subject, body) => { hive.send({ to: id, act: 'inform', subject, body, requires_reply: false }, 'job-runner'); },
+  log: (event) => hive.appendLog(event),
+  maxConcurrent: () => readConfig().unityMaxConcurrent,
+  scope: inJobScope,
+  killScope: killJobScope
+});
+
 function startUnityBroker(): void {
   if (liveTimers.unityBrokerTimer || !hive.enabled() || process.platform !== 'linux') return;
-  armLive(liveTimers, 'unityBrokerTimer', () => { void unityBroker.tick(); });
+  armLive(liveTimers, 'unityBrokerTimer', () => { void unityBroker.tick(); void jobRunner.tick(); });
+  void jobRunner.recover();
   setTimeout(pruneOldUnityResults, UNITY_RESULTS_PRUNE_FIRST_DELAY_MS);
   setInterval(pruneOldUnityResults, UNITY_RESULTS_PRUNE_EVERY_MS);
 }
@@ -7355,28 +9801,24 @@ ipcMain.handle('workers:stop', (_evt, workerId: string): { ok: boolean; error?: 
 
 let campBuildPoll: NodeJS.Timeout | undefined;
 let campBuildQueue: CampBuildQueue | undefined;
-
-/** The branch of the projects.json entry whose repo is `repo`, else CAMP_BRANCH. */
-function campRepoBranch(repo: string): string | undefined {
-  const real = (p: string): string => { try { return realpathSync(p); } catch { return p; } };
-  const hit = loadMergeRepos(hive.root()).find((r) => real(r.path) === real(repo));
-  return hit?.branch ?? process.env.CAMP_BRANCH ?? undefined;
-}
+let campRepoMissingReported = false;
 
 function startCampBuildQueue(): void {
-  const repo = process.env.CAMP_REPO_PATH;
-  if (campBuildPoll || process.platform !== 'linux' || !app.isPackaged || !repo) return;
-  const branch = campRepoBranch(repo);
-  if (!branch) {
-    console.warn('[camp-build] no integration branch: give the Camp repo a projects.json entry with "repo" and "branch", or set CAMP_BRANCH');
+  if (campBuildPoll || process.platform !== 'linux' || !app.isPackaged) return;
+  const repo = campRepo(hive.root());
+  if (!repo) {
+    // A packaged Camp with no PokeCamp repo never builds: say so to the Boss, once per launch.
+    if (!campRepoMissingReported) {
+      campRepoMissingReported = true;
+      fileCampFailureCard('Camp build queue not started: no PokeCamp repo', `projects.json has no PokeCamp entry with a repo, so the build queue and the model catalog have no Camp repo to read. Set PokeCamp.repo in projects.json.`);
+    }
     return;
   }
   const queue = new CampBuildQueue({
     repo,
-    branch,
     installDir: campInstallDir,
     log: (event) => hive.appendLog(event),
-    mailBoss: (subject, body) => { hive.send({ to: 'boss', act: 'inform', subject, body }, 'harness'); }
+    mailBoss: fileCampFailureCard
   });
   campBuildQueue = queue;
   const poll = (): void => {
@@ -7407,6 +9849,10 @@ function logCampStartup(restart?: typeof campStartupRestart): void {
   const modelWarnings = modelCatalogWarnings(readConfig());
   if (modelWarnings.length) hive.appendLog({ kind: 'model-catalog-warning', warnings: modelWarnings });
   if (restart) hive.flushWritesSync();
+  setTimeout(() => {
+    const filled = hive.backfillFocusOnStartup();
+    if (filled) hive.appendLog({ kind: 'focus-backfill', cards: filled });
+  }, FOCUS_BACKFILL_DELAY_MS);
 }
 
 function bootstrapHiveServices(): void {
@@ -7417,6 +9863,8 @@ function bootstrapHiveServices(): void {
   // builder reads this, so an agent spawned earlier would never learn it.
   hive.setRuntimeInfo({ version: app.getVersion(), packaged: app.isPackaged, appPath: app.getAppPath() });
   hive.setOrchestratorMaySpawn(readConfig().orchestratorMaySpawn === true);
+  // Restart stage 1b: read the resume record before anything spawns (card 2418).
+  bootResume.load();
   // An app-start marker in the event log. log.jsonl had twelve event kinds and
   // none of them meant "the app restarted", so a relaunch, and more importantly a
   // switch between a packaged build and a local one, was invisible to every agent
@@ -7425,16 +9873,45 @@ function bootstrapHiveServices(): void {
   // Finder-launched app does not.
   if (!campStartupRestart) logCampStartup();
   else hive.sweepAllInboxesStaleWrapup();
+  const hiveRoot = hive.root();
+  if (hiveRoot && !restartPending.isOn() && clearRestartPendingAtStart(hiveRoot)) {
+    hive.appendLog({ kind: 'restart-pending-cleared', by: 'harness', reason: 'app-start' });
+  }
   setStallSink((r) => hive.appendLog({ ...r }));
+  // A heartbeat gap starts a sampling profile of the main thread for the minute after it; installed once per probe (card 2281).
+  installMainProfiler(stallProbe, {
+    openSession: () => { const s = new InspectorSession(); s.connect(); return s; },
+    now: () => Date.now(),
+    dir: () => join(app.getPath('userData'), 'main-profiles'),
+    log: (row) => hive.appendLog({ ...row }),
+    schedule: (fn, ms) => { setTimeout(() => { void fn(); }, ms); }
+  });
   control.replaceAutoDeliveryPauses(readConfig().autoDeliveryPausedAgents ?? []);
   unparkAfterClosingTime();
+  releaseWorkerWaits(true);
+  try { hive.clearStaleBaseChecks(); } catch (e) { console.error('[base-check] stale clear failed:', e); }
   try { hive.retireSupersededAsks(); } catch (e) { console.error('[retire-asks] failed:', e); }
+  try { hive.dropInertNetworkFlags(); } catch (e) { console.error('[network-flag] migration failed:', e); }
+  try { hive.migrateWorkerCwds(Object.values(mergeRepos(hive.root()))); } catch (e) { console.error('[worker-cwd] migration failed:', e); }
   try {
     const r = hive.moveNoticesToResults();
     if (r.error) console.error('[notices-to-results]', r.error);
     else if (r.moved.length || r.skipped.length) console.log(`[notices-to-results] moved ${r.moved.length}, skipped ${r.skipped.length}${r.backup ? `, backup ${r.backup}` : ''}`);
   } catch (e) { console.error('[notices-to-results] failed:', e); }
+  try {
+    const r = hive.migrateBlockedCardsToWaitingOn();
+    if (r.migrated.length) console.log(`[blocked-migration] typed ${r.migrated.length} legacy blocked card(s), ${r.unexplained.length} to boss triage`);
+  } catch (e) { console.error('[blocked-migration] failed:', e); }
+  try {
+    const migrated = hive.migrateBackloggedDoingCards();
+    if (migrated.length) console.log(`[backlogged-doing-migration] moved ${migrated.length} backlogged doing card(s) to todo: ${migrated.join(', ')}`);
+  } catch (e) { console.error('[backlogged-doing-migration] failed:', e); }
+  try {
+    const cleared = hive.clearStaleReviewHolds();
+    if (cleared.length) console.log(`[stale-review-holds] cleared ${cleared.length} unassigned pool card hold(s): ${cleared.join(', ')}`);
+  } catch (e) { console.error('[stale-review-holds] failed:', e); }
   try { hive.autoUnblockDependents(); } catch (e) { console.error('[auto-unblock] startup failed:', e); }
+  try { const swept = hive.sweepOpenAskCards(); if (swept.length) console.log(`[open-ask-sweep] blocked ${swept.length} card(s) with an open Lime ask: ${swept.join(', ')}`); } catch (e) { console.error('[open-ask-sweep] failed:', e); }
   syncDormancyWithRoster(true); // roster agents sleep until they have work; stale entries archive
   try { mkdirSync(join(hive.root()!, 'wake-requests'), { recursive: true }); } catch { /* no hive root yet */ }
   hive.startRouter();
@@ -7442,7 +9919,9 @@ function bootstrapHiveServices(): void {
   startEphemeralWorkerWatcher(); // poll HIVE_ROOT/spawn-requests → ephemeral workers
   startDropFolderWatcher(); // config-declared drop folders → mail (vault-inbox, card-proposals, ...)
   setInterval(askRelayTick, ASK_RELAY_POLL_MS).unref();
+  startCreditsJobBroker(); // poll agents/<id>/credits-requests → node scripts on the Console key
   startUnityBroker(); // poll agents/<id>/unity-requests → batch Unity runs
+  gamingModeMonitor.start();
   // Phase 2: the loopback secret broker. Bind it BEFORE workers spawn so each spawn can
   // be granted a capability token + the broker URL in its env. Loopback-only, idempotent.
   void integrationBroker.start().then((r) => {
@@ -7457,6 +9936,7 @@ function bootstrapHiveServices(): void {
   // finish long after the operator switched the public surface back off, and its
   // reply still belongs in the history.
   if ((readConfig().webhookTriggers ?? []).length > 0) startWebhookDoneObserver();
+  hookServer.setImagePreviewDeps({ resize: nativeImageResizer(nativeImage) });
   hookServer.start();
   // Bind the telemetry collector BEFORE the renderer spawns any agent, then point
   // the hive at it so every subsequent spawn is instrumented. Best-effort — a bind
@@ -7472,6 +9952,15 @@ function bootstrapHiveServices(): void {
   armAlwaysOnBeats();
 }
 
+/** Lifts the worker parks that ended (card 2400): restart parks at this app start, date and card parks on the
+ *  worker-wake beat. The released cards are open again, so the next wake beat starts their workers. */
+function releaseWorkerWaits(appStart: boolean): void {
+  try {
+    const released = hive.releaseWorkerWaits({ now: new Date().toISOString(), appStart });
+    if (released.length) console.log(`[worker-wait] released ${released.length} park(s): ${released.join(', ')}`);
+  } catch (e) { console.error('[worker-wait] release failed:', e); }
+}
+
 /** Closing time parks open cards as blocked; reopening the floor puts them back to todo
  *  so their workers wake, and tells the Boss which ones. */
 function unparkAfterClosingTime(): void {
@@ -7479,8 +9968,8 @@ function unparkAfterClosingTime(): void {
     const restored = hive.unparkClosingTimeCards();
     if (!restored.length) return;
     hive.send({
-      to: getMessageRoute('wrapUp', readConfig(), isKnownAgent), act: 'inform', subject: 'Wrap-up over: parked cards are back to todo',
-      body: `These cards were parked as blocked at wrap-up and are todo again, so their workers start on them: ${restored.join(', ')}. Cards that got a new human question while parked stay blocked.`
+      to: getMessageRoute('wrapUp', readConfig(), isKnownAgent), act: 'inform', digest: true, subject: 'Wrap-up over: parked cards are back to todo',
+      body: `These cards were parked as blocked at wrap-up and are todo again, so their workers start on them: ${restored.join(', ')}. Cards that still wait on Lime (an open question), on an unfinished dependency or in the Backlog stay blocked.`
     }, 'harness');
   } catch (e) { console.error('[unpark] failed:', e); }
 }
@@ -7489,13 +9978,15 @@ function unparkAfterClosingTime(): void {
  *  own nudge cooldown so a throttled window is caught within ~15s of a stall. */
 const WORKER_WAKE_POLL_MS = 15_000;
 let workerWakeTimer: ReturnType<typeof setInterval> | null = null;
+let agentSdkWakeTimer: ReturnType<typeof setInterval> | null = null;
 
 /** Type the renderer's guarded nudge into one worker's PTY — text first, Enter a
  *  tick later (the exact submitToPty pattern: a single-chunk write would land the
  *  "\r" inside the input box and never submit). With `confirm` the Enter is repeated until
  *  a UserPromptSubmit hook proves the prompt went in (a TUI still loading swallows it).
  *  Best-effort + never throws. */
-async function nudgeWorker(ptyId: string, agentId: string, ids: string[] = [], bracketed = false, closing = false, confirm = false): Promise<void> {
+/** True once the nudge text reached the pty. */
+async function nudgeWorker(ptyId: string, agentId: string, ids: string[] = [], bracketed = false, closing = false, confirm = false): Promise<boolean> {
   // Same text the renderer queues (#187's inboxNudgeText), so the two wake paths
   // produce byte-identical nudges: the queue's one-pending rule recognises either
   // via isInboxNudge, and a watchdog nudge names its ids so the agent can still
@@ -7504,17 +9995,18 @@ async function nudgeWorker(ptyId: string, agentId: string, ids: string[] = [], b
   // it gets the bracketed-paste form (the renderer's submitToPty does the same).
   const text = inboxNudgeText(ids, 'worker', closing);
   const wrote = ptyManager.write(ptyId, bracketed ? `\x1b[200~${text}\x1b[201~` : text);
-  if (!wrote.ok) { console.warn(`[worker-wake] write failed for ${ptyId}: ${wrote.error}`); return; }
+  if (!wrote.ok) { console.warn(`[worker-wake] write failed for ${ptyId}: ${wrote.error}`); return false; }
   await new Promise((r) => setTimeout(r, 140));
   const pressEnter = async (): Promise<void> => {
     const submitted = ptyManager.write(ptyId, '\r');
     if (!submitted.ok) throw new Error(submitted.error ?? `pty write failed: ${ptyId}`);
   };
   try {
-    if (!confirm) { await pressEnter(); return; }
+    if (!confirm) { await pressEnter(); return true; }
     const ok = await pressEnterUntilSubmitted(pressEnter, () => promptSubmits.arm(agentId), SUBMIT_CONFIRM_MS);
     if (!ok) console.warn(`[worker-wake] no UserPromptSubmit from ${agentId} after repeated Enter; nudge may be sitting unsent`);
   } catch (e) { console.warn(`[worker-wake] submit failed for ${ptyId}:`, e); }
+  return true;
 }
 
 /** Main-process inbox-wake beat (issue #151, fix A): the renderer's idle nudge
@@ -7542,10 +10034,11 @@ function runWorkerWakeBeat(): void {
       isGod: agentId === reg.godId,
       ptyId,
       lastOutputAt: ptyManager.lastOutputAt(ptyId) ?? 0,
-      inboxIds: hive.inbox(agentId).map((message) => message.id).filter(Boolean),
+      inboxIds: liveWakeIds(hive.inbox(agentId)),
       autoDeliveryPaused: snap.autoDeliveryPaused,
       paused: snap.paused,
       halted: snap.halted,
+      interruptPending: snap.interruptPending,
       wakeMode: closingTime.wakeMode(agentId)
     });
   }
@@ -7555,10 +10048,13 @@ function runWorkerWakeBeat(): void {
     // Re-read at delivery time, not from the facts snapshot: the agent may have
     // drained the mail during the beat, and a nudge naming ids it already filed
     // is the exact staleness #187 exists to stop.
-    const ids = hive.inbox(agentId).map((m) => m.id).filter(Boolean);
-    if (!ids.length) { console.log(`[worker-wake] ${agentId} drained before delivery, skipping`); continue; }
+    const live = liveWakeIds(hive.inbox(agentId));
+    if (!live.length) { console.log(`[worker-wake] ${agentId} drained before delivery, skipping`); continue; }
     const mode = wakeModeFor(agentId);
     if (mode === 'skip') { console.log(`[worker-wake] ${agentId} acked closing time or is closing for a new card, not waking`); continue; }
+    // Card snip-20261207-151431: the renderer nudge or the start message may already have named these.
+    const ids = hive.claimNudgeIds(agentId, live, mode === 'closing');
+    if (!ids.length) { console.log(`[worker-wake] ${agentId} was already told about its pending mail, skipping`); continue; }
     console.log(`[worker-wake] nudging ${agentId} on ${ptyId} (${ids.length} pending${mode === 'closing' ? ', closing time' : ''})`);
     const provider = reg.agents[agentId]?.provider;
     // Same UserPromptSubmit-capable engines as submitToPty in useHive.ts; an unset
@@ -7581,6 +10077,12 @@ function keepRunningIds(): Set<string> {
 
 /** Next-card nudge eligibility, read when the check scheduled at Stop runs. A limit
  *  hold set by the Stop's own limit beat lands before then. */
+/** The nudge fact for a worker whose guard-denied command lost an outbox send. */
+function lostSendFact(agentId: string, ledger: NudgeCard[]): { lostSend?: string } {
+  const lostSend = hookServer.lostSends.lostFor(agentId, openCards(agentId, ledger));
+  return lostSend ? { lostSend } : {};
+}
+
 function todoNudgeFacts(agentId: string): TodoNudgeFacts {
   const reg = hive.registry();
   const a = reg.agents[agentId];
@@ -7639,27 +10141,169 @@ function todoNudgeFacts(agentId: string): TodoNudgeFacts {
   if (session && root) {
     try { memoryUpdated = statSync(join(root, 'agents', agentId, 'memory.md')).mtimeMs >= session.atMs; } catch { /* no handoff yet */ }
   }
+  const resident = isResidentAgent(readConfig(), agentId);
   return {
     eligible,
-    hasMail: hive.inbox(agentId).length > 0,
+    hasMail: hive.inbox(agentId).some(mailWakesAgent),
     cards: openCards(agentId, ledger),
+    ...lostSendFact(agentId, ledger),
     finishedCards: ledger.filter((c) => c.assignee === agentId && (c.status === 'blocked' || c.status === 'done')),
     memoryUpdated,
-    canClose: !!ptyId && !liveWorkers.has(ptyId) && !keepRunningIds().has(agentId),
+    resident,
+    canClose: !!ptyId && !liveWorkers.has(ptyId) && !keepRunningIds().has(agentId) && !resident,
     ...(hasWork ? { hasWork } : {}),
     ...(lastWorkAt !== undefined ? { lastWorkAt } : {})
   };
 }
 
+const CODEX_STOP_WRITE_GRACE_MS = 300;
+const CODEX_CONTEXT_TAIL_BYTES = 256 * 1024;
+// A lease spans several renderer drain ticks. A lost or refused offer is
+// retried by the existing fleet beat after expiry, never in an IPC loop.
+const CODEX_COMPACT_OFFER_MS = 16_000;
+const CODEX_COMPACT_ACK_WAIT_MS = 10_000;
+const bossCodexCompactAcks = createPromptSubmitWatch();
+const bossCodexDraftPtys = new Set<string>();
+const codexContextReadings = new Map<string, { sessionId: string; launchAt: number; reading: CodexContextReading }>();
+let bossCodexCompactOfferId = 0;
+let bossCodexCompactOffer: { due: BossCodexCompactDue; launchAt: number; consumed: boolean } | undefined;
+let bossCodexCompactAttempt: (BossCodexCompactDue & {
+  launchAt: number;
+  phase: 'submitted' | 'accepted' | 'completed' | 'unconfirmed';
+}) | undefined;
+
+function readCodexContext(agentId: string) {
+  const sample = codexContextReadings.get(agentId);
+  const session = liveSessions.get(agentId);
+  if (!sample || sample.launchAt !== session?.atMs || sample.sessionId !== session.codexThread
+      || sample.sessionId !== hive.registry().agents[agentId]?.sessionId) return null;
+  const { tokens, limit, atMs } = sample.reading;
+  return { tokens, limit, ts: atMs };
+}
+
+function liveCodexRollout(agentId: string) {
+  const session = liveSessions.get(agentId);
+  const ptyId = ptyForAgent(agentId);
+  const sessionId = hive.registry().agents[agentId]?.sessionId;
+  if (session?.provider !== 'codex' || !ptyId || !sessionId || session.codexThread !== sessionId) return null;
+  const path = agentSessionLog(agentId, 'codex', session.cwd);
+  // A summarizer or a previous launch can also write rollouts in this home.
+  if (!path?.endsWith(`-${sessionId}.jsonl`)) return null;
+  const tail = readTailSnapshot(path, CODEX_CONTEXT_TAIL_BYTES);
+  return tail?.text ? { ...tail, ptyId, sessionId, launchAt: session.atMs } : null;
+}
+
+type CodexBoundary = Omit<BossCodexCompactDue, 'offerId' | 'expiresAt'>;
+
+function sameCodexThread(a: CodexBoundary | undefined, b: CodexBoundary) {
+  return a?.agentId === b.agentId && a.ptyId === b.ptyId && a.sessionId === b.sessionId;
+}
+
+function alreadySubmittedCodexBoundary(boundary: CodexBoundary) {
+  const attempt = bossCodexCompactAttempt;
+  return attempt && sameCodexThread(attempt, boundary) && attempt.completedAt >= boundary.completedAt;
+}
+
+function bossCodexCompactKey(offer: BossCodexCompactDue): string {
+  return JSON.stringify([offer.ptyId, offer.sessionId, offer.completedAt]);
+}
+
+function bossCodexCompactEligible(agentId: string, rollout: NonNullable<ReturnType<typeof liveCodexRollout>>, state: ReturnType<typeof codexContextState>) {
+  const { reading, completedAt } = state;
+  const rule = contextRule('compact');
+  return agentId === hive.registry().godId && rule.enabled && hasExactBossBudget(rule)
+    && reading && completedAt !== null && reading.atMs >= rollout.launchAt
+    && passesContextPressure({ isGod: true, contextTokens: reading.tokens, contextLimit: reading.limit }, rule);
+}
+
+function bossCodexPromptFree(agentId: string, ptyId: string) {
+  const snap = control.snapshot(agentId);
+  const agent = hive.registry().agents[agentId];
+  return !bossCodexDraftPtys.has(ptyId) && !snap.paused && !snap.halted && !snap.autoDeliveryPaused && !agent?.onHold
+    && !limitHeld(agentId) && !closingTime.isActive() && !restartPending.isOn();
+}
+
+function pollCodexSession(agentId: string): void {
+  const rollout = liveCodexRollout(agentId);
+  if (!rollout) {
+    codexContextReadings.delete(agentId);
+    return;
+  }
+  todoNudger.noteSession(agentId, rollout.text);
+  const state = codexContextState(rollout.text, rollout.truncated);
+  if (state.reading) {
+    codexContextReadings.set(agentId, { sessionId: rollout.sessionId, launchAt: rollout.launchAt, reading: state.reading });
+  } else {
+    codexContextReadings.delete(agentId);
+  }
+  if (state.completedAt === null || !bossCodexCompactEligible(agentId, rollout, state)
+      || !todoNudger.canCompact(agentId) || !bossCodexPromptFree(agentId, rollout.ptyId)) return;
+  const { ptyId, sessionId } = rollout;
+  const boundary = { agentId, ptyId, sessionId, completedAt: state.completedAt };
+  const previous = bossCodexCompactOffer?.due;
+  const now = Date.now();
+  if (alreadySubmittedCodexBoundary(boundary)
+      || (previous && sameCodexThread(previous, boundary) && previous.completedAt === boundary.completedAt
+          && bossCodexCompactOffer?.launchAt === rollout.launchAt && now < previous.expiresAt)) return;
+  const wc = liveWebContents();
+  if (!wc) return;
+  const due = { ...boundary, offerId: ++bossCodexCompactOfferId, expiresAt: now + CODEX_COMPACT_OFFER_MS };
+  try { wc.send('hive:bossCodexCompactDue', due); } catch { return; }
+  bossCodexCompactOffer = { due, launchAt: rollout.launchAt, consumed: false };
+}
+
 function pollCodexIdle(): void {
   for (const [agentId, session] of liveSessions) {
-    if (session.provider !== 'codex' || !ptyForAgent(agentId)) continue;
-    const path = agentSessionLog(agentId, 'codex', session.cwd);
-    const sid = hive.registry().agents[agentId]?.sessionId;
-    // A summarizer or a previous session can also write rollouts in this home.
-    if (!path || !sid || !path.endsWith(`-${sid}.jsonl`)) continue;
-    const text = readTailText(path, 256 * 1024);
-    if (text) todoNudger.noteSession(agentId, text);
+    if (session.provider === 'codex') pollCodexSession(agentId);
+  }
+}
+
+// The renderer grants its idle/empty-prompt check immediately before this call.
+// Recheck the live rollout and operator holds in main before writing any bytes.
+ipcMain.handle('hive:bossCodexCompact', async (evt, offerId: unknown): Promise<void> => {
+  const lease = bossCodexCompactOffer;
+  if (evt.sender !== liveWebContents() || !lease || lease.consumed || lease.due.offerId !== offerId
+      || Date.now() >= lease.due.expiresAt) return;
+  lease.consumed = true;
+  const offer = lease.due;
+  const { agentId, ptyId, sessionId, completedAt } = offer;
+  if (alreadySubmittedCodexBoundary(offer) || !bossCodexPromptFree(agentId, ptyId) || !todoNudger.canCompact(agentId)) return;
+  const rollout = liveCodexRollout(agentId);
+  if (rollout?.ptyId !== ptyId || rollout.sessionId !== sessionId || rollout.launchAt !== lease.launchAt) return;
+  const state = codexContextState(rollout.text, rollout.truncated);
+  if (state.completedAt !== completedAt || !bossCodexCompactEligible(agentId, rollout, state)) return;
+  // The bracketed single-line paste and Enter are one PTY write. Another
+  // input handler cannot put keystrokes between them, and there is no partial
+  // draft to clear when an eligibility check refuses the offer.
+  const payload = '\x1b[200~/compact\x1b[201~';
+  if (!ptyManager.write(ptyId, payload + '\r').ok) return;
+  todoNudger.noteInput(agentId, payload);
+  const attempt: NonNullable<typeof bossCodexCompactAttempt> = { ...offer, launchAt: rollout.launchAt, phase: 'submitted' };
+  bossCodexCompactAttempt = attempt;
+  // Hook IPC cannot run until this handler yields.
+  const waitForCompact = bossCodexCompactAcks.arm(bossCodexCompactKey(attempt));
+  hive.appendLog({ kind: 'boss-codex-compact-submitted', ...offer, tokens: state.reading?.tokens, limit: state.reading?.limit });
+  if (!(await waitForCompact(CODEX_COMPACT_ACK_WAIT_MS)) && attempt.phase === 'submitted') {
+    attempt.phase = 'unconfirmed';
+    hive.appendLog({ kind: 'boss-codex-compact-unconfirmed', ...offer });
+  }
+});
+
+function noteBossCodexCompact(agentId: string, event: 'PreCompact' | 'PostCompact', sessionId?: string): void {
+  const attempt = bossCodexCompactAttempt;
+  const live = liveSessions.get(agentId);
+  if (!attempt || attempt.agentId !== agentId || attempt.sessionId !== sessionId
+      || attempt.ptyId !== ptyForAgent(agentId) || live?.codexThread !== sessionId || live?.atMs !== attempt.launchAt
+      || hive.registry().agents[agentId]?.sessionId !== sessionId) return;
+  const { ptyId, completedAt } = attempt;
+  if (event === 'PreCompact' && (attempt.phase === 'submitted' || attempt.phase === 'unconfirmed')) {
+    attempt.phase = 'accepted';
+    bossCodexCompactAcks.notify(bossCodexCompactKey(attempt));
+    hive.appendLog({ kind: 'boss-codex-compact-accepted', agentId, ptyId, sessionId, completedAt });
+  } else if (event === 'PostCompact' && ['submitted', 'unconfirmed', 'accepted'].includes(attempt.phase)) {
+    attempt.phase = 'completed';
+    bossCodexCompactAcks.notify(bossCodexCompactKey(attempt));
+    hive.appendLog({ kind: 'boss-codex-compact-completed', agentId, ptyId, sessionId, completedAt });
   }
 }
 
@@ -7700,13 +10344,56 @@ function sendBossCompactResume(agentId: string): void {
 }
 
 /** Queued through the renderer like a limit resume, so a draft or a queued message
- *  ahead of it is respected. */
-function sendTodoNudge(agentId: string, cards: NudgeCard[]): boolean {
+ *  ahead of it is respected. Resident workers prepare their next card's clone/branch
+ *  before receiving the in-session nudge, and fall back to a clean restart if the next
+ *  card's repo `.git` dir is outside the live PTY's writable jail mounts. */
+/** opts.manual: Lime's tile nudge, which a stuck hold (card 2401) does not stop.
+ *  opts.ladder: the stall ladder counts a nudge only when text was typed, so a hold answers false. */
+function sendTodoNudge(agentId: string, cards: NudgeCard[], opts: { manual?: boolean; ladder?: boolean } = {}): boolean | Promise<boolean> {
+  // Keyed on every open card, not the passed subset, so TodoNudger (all open) and the ladder (pending only) count one set.
+  const open = openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[]);
+  // True, so TodoNudger latches the held set instead of retrying it every minute; the ladder gets false, nothing was typed.
+  if (!opts.manual && stuckEscalator.holds(agentId, open)) return !opts.ladder;
   const wc = liveWebContents();
   const root = hive.root();
   if (!wc || !root) return false;
-  try { wc.send('hive:todoNudge', { agentId, text: todoNudgeText(cards, join(root, 'agents', agentId, 'outbox')) }); } catch { return false; }
+  const outboxDir = join(root, 'agents', agentId, 'outbox');
+  const lostSend = hookServer.lostSends.lostFor(agentId, cards);
+  if (isResidentAgent(readConfig(), agentId)) {
+    return deliverResidentTodoNudge({
+      agentId,
+      cards,
+      outboxDir,
+      lostSend,
+      prepareCard: () => hive.prepareResidentCard(agentId),
+      isAliveAndIdle: () => !!ptyForAgent(agentId) && todoNudger.isIdle(agentId),
+      jailAllowsCwd: (cwd) => jailAllowsWorktreeGit(liveSessions.get(agentId)?.jail, cwd),
+      remountRestart: async (cwd) => {
+        if (checkpointRestarts.has(agentId)) return;
+        hive.appendLog({ kind: 'resident-jail-remount', agentId, cwd, cards: cards.map((c) => String(c.id)) });
+        checkpointRestarts.add(agentId);
+        try {
+          const v = switchAgentView(agentId);
+          if (v) await writeHandoff(v, entryLabel(v.current), entryLabel(v.current), undefined, 'checkpoint');
+          await holdForRestart(agentId, modelSwitcher.freshRestart(agentId, 'jail-remount', { repick: false }));
+        } catch (e) {
+          checkpointRestarts.delete(agentId);
+          console.error('[resident-jail-remount] fresh restart failed:', e);
+        }
+      },
+      sendNudge: (text) => {
+        const liveWc = liveWebContents();
+        if (!liveWc) return false;
+        try { liveWc.send('hive:todoNudge', { agentId, text }); } catch { return false; }
+        hive.appendLog({ kind: 'todo-nudge', agentId, cards: cards.map((c) => String(c.id)) });
+        stuckEscalator.nudged(agentId, open);
+        return true;
+      }
+    });
+  }
+  try { wc.send('hive:todoNudge', { agentId, text: todoNudgeText(cards, outboxDir, { lostSend }) }); } catch { return false; }
   hive.appendLog({ kind: 'todo-nudge', agentId, cards: cards.map((c) => String(c.id)) });
+  stuckEscalator.nudged(agentId, open);
   return true;
 }
 
@@ -7739,6 +10426,11 @@ ipcMain.handle('hive:cardCloseRefuse', (evt, agentId: unknown, reason: unknown):
   refuseCardClose(agentId, typeof reason === 'string' && allowed.includes(reason) ? reason : 'renderer-refused');
 });
 
+ipcMain.handle('hive:queueCleared', (evt, agentId: unknown): void => {
+  if (typeof agentId !== 'string' || isDesktopSender(evt.sender)) return;
+  todoNudger.queueCleared(agentId);
+});
+
 /** The renderer accepts a card-close proposal. Read again: a turn, input, a hold or a
  *  card set to "doing" since the proposal keeps the session. */
 ipcMain.handle('hive:cardClose', (evt, agentId: unknown): { ok: boolean; error?: string; wake?: boolean } => {
@@ -7752,13 +10444,19 @@ ipcMain.handle('hive:cardClose', (evt, agentId: unknown): { ok: boolean; error?:
   if (!f.canClose) return refuseCardClose(agentId, 'session-cannot-close');
   if (!todoNudger.shouldClose(agentId, f)) return refuseCardClose(agentId, 'no-card-boundary');
   const reason = todoNudger.finished(agentId, f) ? 'card-finished' : 'new-card-while-idle';
-  const wake = f.cards.length > 0 || f.hasMail;
+  const wake = (f.cards.length > 0 || f.hasMail) && !holdsDormantWake(restartPending.state(), { live: false, hasMail: f.hasMail, cards: f.cards });
+  if (!f.cards.length) agentPicker.forget(agentId);
   pendingCardCloses.delete(agentId);
   ptyManager.kill(ptyId);
   teardownPty(ptyId, { dormant: true });
   hive.appendLog({ kind: 'card-close', agentId, reason, next: f.cards.map((c) => String(c.id)) });
   console.log('[card-close]', agentId, reason, wake ? 'waking fresh' : 'parked');
   return { ok: true, wake };
+});
+
+ipcMain.handle('hive:canCompact', (evt, agentId: unknown): boolean => {
+  if (typeof agentId !== 'string' || isDesktopSender(evt.sender)) return false;
+  return canCompactAgent(agentId);
 });
 
 /** Before mail is typed into a worker: is its live session on a model its list allows?
@@ -7803,14 +10501,38 @@ ipcMain.handle('hive:liveModels', (): Record<string, string> => {
  *  Guarded (clear-then-set) so a re-bootstrap (changeHome recovery) OR a
  *  powerMonitor resume can't stack duplicate timers — these are setInterval
  *  handles that freeze during true system sleep and must be re-armed on wake. */
+/** Public sync (card 2230): a cheap rev-parse each hour; the day gate inside runPublicSync limits it to one attempt a day. */
+const PUBLIC_SYNC_BEAT_MS = 60 * 60_000;
+let publicSyncTimer: ReturnType<typeof setInterval> | null = null;
+function runPublicSyncBeat(): void {
+  const root = hive.root();
+  const repo = mergeRepos(root).Camp;
+  if (!hive.enabled() || !root || !repo) return;
+  try {
+    runPublicSync(createPublicSyncDeps({
+      repo, exportScript: join(repo, 'scripts', 'public-export.sh'), stateFile: join(root, 'public-sync.json'),
+      fileCard: fileCampFailureCard, log: (row) => hive.appendLog(row as never)
+    }));
+  } catch (e) { console.error('[public-sync]', e); }
+}
+
 function armAlwaysOnBeats(): void {
   writeFleetSnapshot();
+  if (publicSyncTimer) clearInterval(publicSyncTimer);
+  publicSyncTimer = setInterval(runPublicSyncBeat, PUBLIC_SYNC_BEAT_MS);
+  setTimeout(runPublicSyncBeat, 60_000);
   armLive(liveTimers, 'fleetTimer', writeFleetSnapshot);
   armLive(liveTimers, 'breakerBeatTimer', () => { try { runBreakerBeat(liveTimings().breakerProgressToolWindowMs); } catch (e) { console.error('[breaker beat]', e); } });
   if (workerWakeTimer) clearInterval(workerWakeTimer);
-  workerWakeTimer = setInterval(() => { try { runWorkerWakeBeat(); } catch (e) { console.error('[worker-wake beat]', e); } }, WORKER_WAKE_POLL_MS);
+  workerWakeTimer = setInterval(() => { releaseWorkerWaits(false); try { runWorkerWakeBeat(); } catch (e) { console.error('[worker-wake beat]', e); } }, WORKER_WAKE_POLL_MS);
+  if (agentSdkWakeTimer) clearInterval(agentSdkWakeTimer);
+  agentSdkWakeTimer = setInterval(runAgentSdkBeat, WORKER_WAKE_POLL_MS);
+  runAgentSdkBeat();
   runWorkerWakeBeat(); // catch-up on arm — power-resume re-arms and drains the backlog
   armLive(liveTimers, 'limitTimer', () => { void runLimitBeat().catch((e) => console.error('[limit beat]', e)); });
+  if (campFailureDrainTimer) clearInterval(campFailureDrainTimer);
+  campFailureDrainTimer = setInterval(drainCampFailureDrops, CAMP_FAILURE_DRAIN_MS);
+  drainCampFailureDrops();
 }
 
 /** Wall-clock instant we last observed the machine suspend or lock, so a resume
@@ -7895,22 +10617,12 @@ function onSystemResume(reason: string): void {
 }
 
 app.whenReady().then(() => {
-  const startConfig = readConfig();
-  exportWorkspaceRoot(startConfig);
-  exportHumanName(startConfig);
+  exportWorkspaceRoot(readConfig(), process.env, LAUNCH_WORKSPACE_ROOT);
   if (!gotInstanceLock) return;
   rescanThemePacks();
   try { migrateModelTiers(); } catch (e) { console.error('[model-tiers] migration failed:', e); }
   ensurePhoneServer();
   armLive(liveTimers, 'phoneServerTimer', ensurePhoneServer);
-  // Realtime Michael mic-gate hygiene (rt-8 / Pam rt-10 nit): the voice session
-  // opens the mic permission gate by persisting realtimeVoiceEnabled=true and
-  // closes it on disconnect — but a hard crash/reload mid-session skips that
-  // teardown, leaving the flag stuck true so the gate would boot PRE-OPEN with no
-  // live session. Force it closed at startup (a real session re-opens it via
-  // setMicGate(true)); macOS TCC stays a second gate regardless.
-  if (readConfig().realtimeVoiceEnabled) writeConfig({ realtimeVoiceEnabled: false });
-
   // Anonymous product analytics (PostHog) — the full contract lives in
   // TELEMETRY.md. No-op unless a build-time key was injected (official releases
   // only), and gated on DO_NOT_TRACK + the telemetryEnabled config (opt-out).
@@ -7940,7 +10652,10 @@ app.whenReady().then(() => {
   initAutoUpdater(() => liveWebContents());
   initClaudeLimits();
   readCodexLimits = initCodexLimits(() => hive.root(), (e) => { try { hive.appendLog(e); } catch { /* best-effort */ } });
-  readAgyQuota = initAgyQuota(() => [readConfig().harnessHome, hive.root()], (e) => { try { hive.appendLog(e); } catch { /* best-effort */ } });
+  readAgyQuota = initAgyQuota(() => [readConfig().harnessHome, hive.root()], (e) => {
+    try { hive.appendLog(e); } catch { /* best-effort */ }
+    if (e.kind === 'agy-quota-probe') engineOutages.agyProbe(e, Date.now());
+  });
   // Bootstrap the hive (if harnessHome is configured) and start the message router.
   bootstrapHiveServices();
   armSnipHotkey();
@@ -8006,9 +10721,17 @@ app.on('before-quit', (e) => {
   }
 });
 
+// Chromium turns SIGTERM into app.quit(), which before-quit cancels while agents run, so Camp
+// hung until SIGKILL and every agent outlived it. A handler set once ready replaces Chromium's
+// (one set earlier never fires). once: a second signal still exits if teardown hangs.
+app.whenReady().then(() => {
+  for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(sig, () => teardownAndQuit());
+});
+
 // Every window loads the config once at start-up, so tell them all when a
 // setting is saved — a floor left out would keep showing what it opened with.
 onConfigWritten((config) => {
+  schedulePoolPass();
   for (const w of allWindows) {
     if (w.isDestroyed() || w.webContents.isDestroyed()) continue;
     w.webContents.send('config:changed', config);
@@ -8039,9 +10762,11 @@ app.on('window-all-closed', () => {
 // run and the flush has finished or timed out, so an unconditional exit is
 // exactly what's left to do.
 // will-quit flushes the queued hive writes; this catches an exit that skipped it.
-process.on('exit', () => hive.flushWritesSync());
+installProbeQuitKill(app, process, () => hive.flushWritesSync());
 let analyticsFlushed = false;
 app.on('will-quit', (e) => {
+  jobRunner.killAll();
+  gamingModeMonitor.stop();
   globalShortcut.unregisterAll();
   if (analyticsFlushed) return;
   analyticsFlushed = true;

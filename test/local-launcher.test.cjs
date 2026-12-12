@@ -22,7 +22,7 @@ function runLocalBuild(args, env) {
 test('the local launcher follows the current AppImage and returns while it runs detached', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-launcher-'))
   const bin = path.join(home, '.local/bin')
-  const share = path.join(home, '.local/share/camp')
+  const share = path.join(home, '.local/share/pokecamp')
   const ready = path.join(home, 'ready')
   const released = path.join(home, 'release')
   const finished = path.join(home, 'finished')

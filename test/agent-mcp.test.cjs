@@ -49,6 +49,18 @@ test('a table inherited from the user config, with subtables, is replaced or rem
   assert.deepEqual(codexMcpServerNames(on).sort(), ['blender', 'other']);
 });
 
+test('a session server replaces its inherited entry and keeps other servers', () => {
+  const user = '[mcp_servers."camp"]\ncommand = "old"\n\n[mcp_servers.camp.env]\nSTALE = "1"\n\n[mcp_servers.other]\ncommand = "other"\n';
+  const session = { camp: { command: '/path with spaces/electron', args: ['campMcpServer.js'], env: { AGENT_ID: 'god' } } };
+  const config = setCodexMcpServers(user, ['blender'], session);
+  assert.doesNotMatch(config, /"old"|STALE/);
+  assert.match(config, /^\[mcp_servers\.other\]\ncommand = "other"$/m);
+  assert.ok(config.includes(BLENDER));
+  assert.match(config, /^\[mcp_servers\.camp\]\ncommand = "\/path with spaces\/electron"\nargs = \["campMcpServer\.js"\]$/m);
+  assert.match(config, /^\[mcp_servers\.camp\.env\]\nAGENT_ID = "god"$/m);
+  assert.equal(setCodexMcpServers(config, ['blender'], session), config);
+});
+
 test('codexWebSearchMode reads the top-level key only', () => {
   assert.equal(codexWebSearchMode('model = "x"\n'), null);
   assert.equal(codexWebSearchMode('web_search = "live"\n[t]\n'), 'live');

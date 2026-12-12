@@ -10,7 +10,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 
-const { TodoNudger, openCards, cardSetKey, todoNudgeText, todoNudgeEligible, ignoredTodoNudgeBody, closingTimeParkable } = loadTs('src/main/todoNudge.ts');
+const { TodoNudger, openCards, cardSetKey, todoNudgeText, todoNudgeEligible, ignoredTodoNudgeBody } = loadTs('src/main/todoNudge.ts');
 
 function fakeScheduler() {
   let seq = 0;
@@ -106,7 +106,7 @@ test('a changed card set re-arms the nudge and the ignored report', () => {
   h.stop();
   h.stop();
   assert.equal(h.ignored.length, 1);
-  h.state.ledger = [card('a', 'blocked', { notes: 'waiting on the human' }), card('b')];
+  h.state.ledger = [card('a', 'blocked', { notes: 'waiting on Lime' }), card('b')];
   h.stop();
   assert.deepEqual(h.nudges.map((n) => n.cards), [['a', 'b'], ['b']]);
   h.stop();
@@ -182,22 +182,21 @@ test('order: doing first, then priority, then oldest; other agents and statuses 
     card('live', 'doing', { priority: 'low' }),
     card('stuck', 'blocked'),
     card('finished', 'done'),
-    { ...card('theirs'), assignee: 'pine' }
+    { ...card('theirs'), assignee: 'piplup' }
   ];
   assert.deepEqual(openCards('bulba', ledger).map((c) => c.id), ['live', 'high', 'old-none', 'new-none', 'old-low']);
 });
 
-test('nudge text names the cards and tells the worker to block through a task-patch, not a tasks.json write', () => {
+test('nudge text names the cards and tells the worker to patch through task-patch, not a tasks.json write', () => {
   const text = todoNudgeText([card('jam-sphere-imago-devkit', 'todo', { title: 'Imago devkit' }), card('jam-sphere-pause-volume')], '/hive/agents/bulba/outbox');
   assert.match(text, /`jam-sphere-imago-devkit` \(todo\): Imago devkit/);
   assert.match(text, /`jam-sphere-pause-volume` \(todo\)/);
   assert.match(text, /Start the first one now/);
-  assert.match(text, /set its status to "blocked" with a one-line reason/);
-  assert.match(text, /message boss/);
+  assert.match(text, /If it waits on a pick from Lime, message boss the decision/);
+  assert.match(text, /do not set status "blocked"/);
   assert.match(text, /end your turn: each card starts in its own fresh session/);
   assert.match(text, /tasks\.json is read-only for agents/);
-  assert.match(text, /into \/hive\/agents\/bulba\/outbox/);
-  assert.match(text, /"act":"task-patch","body":\{"id":"<id>","status":"blocked","notesAppend":"BLOCKED: <reason>"\}/);
+  assert.match(text, /patch_my_card/);
   assert.doesNotMatch(text, /\bjq\b|\bmv\b|> "\$F|tasks\.json"/);
 });
 
@@ -208,7 +207,7 @@ function closeHarness({ canClose = true, closeOk = true, hasMail = false, ledger
   const nudges = [];
   const closes = [];
   const nudger = new TodoNudger({
-    facts: (id) => ({ eligible: state.eligible, hasMail: state.hasMail, canClose: state.canClose, cards: openCards(id, state.ledger), finishedCards: state.ledger.filter(c => c.assignee === id), memoryUpdated: state.memoryUpdated }),
+    facts: (id) => ({ eligible: state.eligible, hasMail: state.hasMail, canClose: state.canClose, cards: openCards(id, state.ledger), finishedCards: state.ledger.filter(c => c.assignee === id), memoryUpdated: state.memoryUpdated, resident: state.resident }),
     nudge: (id, cards) => { nudges.push(cards.map((c) => c.id)); return true; },
     ignored: () => {},
     close: (id, cards) => { closes.push(cards.map((c) => c.id)); return state.closeOk; },
@@ -245,7 +244,7 @@ test('a card set to blocked or handed to someone else also moves the agent on', 
   assert.equal(blocked.closes.length, 1);
   const moved = closeHarness();
   moved.nudger.begin('bulba', ['a', 'b']);
-  moved.state.ledger = [{ ...card('a'), assignee: 'pine' }, card('b')];
+  moved.state.ledger = [{ ...card('a'), assignee: 'piplup' }, card('b')];
   moved.stop();
   assert.equal(moved.closes.length, 1);
 });
@@ -257,17 +256,18 @@ test('a fresh session that has not touched its cards is nudged, never closed, so
   h.stop();
   h.nudger.cardsChanged();
   assert.deepEqual(h.closes, []);
-  assert.equal(h.nudges.length, 1);
+  assert.deepEqual(h.nudges, [['a']], 'card 2478: the nudge names only the card the session was started for');
 });
 
-test('a "doing" card the session worked keeps the session: it is work in progress', () => {
+test('a "doing" card the session was started for keeps the session, and no NEXT CARD is typed into it', () => {
   const h = closeHarness();
   h.nudger.begin('bulba', ['a', 'b']);
-  assert.equal(h.nudger.mayWork('bulba', 'b', h.state.ledger), true, 'started for b, a still open');
-  h.state.ledger = [card('a', 'done'), card('b', 'doing'), card('c')];
+  assert.equal(h.nudger.mayWork('bulba', 'b', h.state.ledger), false, 'card 2478: a session works only the card it was started for');
+  assert.equal(h.nudger.mayWork('bulba', 'a', h.state.ledger), true);
+  h.state.ledger = [card('a', 'doing'), card('b'), card('c')];
   h.stop();
   assert.deepEqual(h.closes, []);
-  assert.equal(h.nudges.length, 1);
+  assert.deepEqual(h.nudges, []);
 });
 
 test('a card someone else set to "doing" starts fresh like a todo card', () => {
@@ -285,6 +285,7 @@ test('a card the session was begun on as doing counts as its own', () => {
   h.nudger.begin('bulba', ['a', 'b'], ['a']);
   h.stop();
   assert.deepEqual(h.closes, []);
+  assert.deepEqual(h.nudges, []);
 });
 
 test('mayWork: a worker cannot chain onto a card its session was not started for', () => {
@@ -292,7 +293,7 @@ test('mayWork: a worker cannot chain onto a card its session was not started for
   h.nudger.begin('bulba', ['a']);
   assert.equal(h.nudger.mayWork('bulba', 'a', [card('a')]), true);
   assert.equal(h.nudger.mayWork('bulba', 'c', [card('a'), card('c')]), false, 'a new card mid-session');
-  assert.equal(h.nudger.mayWork('bulba', 'a', [card('c')]), true, 'rework on a card it worked, after it left the open set');
+  assert.equal(h.nudger.mayWork('bulba', 'a', [card('c')]), false, 'card 2478: a card that left the open set comes back in a fresh session');
 });
 
 test('mayWork: once a card it was started for leaves, the other start cards need a fresh session too', () => {
@@ -321,7 +322,7 @@ test('mail arriving in the seconds after a Stop is still held for a new card', (
   assert.deepEqual(h.closes, [['c']]);
 });
 
-test('no close for a worker that may not be closed or is not eligible; a refused close falls back to the nudge', () => {
+test('no close for a worker that may not be closed or is not eligible; a failed close retries instead of nudging onto a fresh-session card', () => {
   const pinned = closeHarness({ canClose: false });
   pinned.nudger.begin('bulba', ['a', 'b']);
   pinned.state.ledger = [card('a', 'done'), card('b')];
@@ -339,7 +340,10 @@ test('no close for a worker that may not be closed or is not eligible; a refused
   refused.state.ledger = [card('a', 'done'), card('b')];
   refused.stop();
   assert.equal(refused.closes.length, 1);
-  assert.deepEqual(refused.nudges, [['b']]);
+  assert.deepEqual(refused.nudges, []);
+  refused.clock.flush();
+  assert.equal(refused.closes.length, 2, 'failed close schedules a retry on the close path');
+  assert.deepEqual(refused.nudges, []);
 });
 
 test('unread mail does not hold back a close: the fresh start lists the mail', () => {
@@ -431,7 +435,7 @@ function retryHarness() {
   return { clock, state, nudger, closes, nudges, refusals, delays, reports };
 }
 
-test('refusal releases close, retries after a minute, then reminds once', () => {
+test('refusal releases close, retries after a minute, and never falls back to nudging onto a fresh-session card', () => {
   const h = retryHarness();
   assert.equal(h.nudger.closeStands('bulba'), true);
   h.nudger.closeRefused('bulba', 'draft');
@@ -442,10 +446,11 @@ test('refusal releases close, retries after a minute, then reminds once', () => 
   h.clock.flush();
   assert.equal(h.closes.length, 2);
   h.nudger.closeRefused('bulba', 'draft');
-  assert.deepEqual(h.nudges, ['bulba']);
+  assert.deepEqual(h.nudges, []);
   assert.deepEqual(h.refusals, ['draft', 'draft']);
   h.nudger.cardsChanged();
-  assert.equal(h.nudges.length, 1);
+  assert.equal(h.nudges.length, 0);
+  assert.equal(h.closes.length, 2);
   h.state.cards = [card('another')];
   h.nudger.cardsChanged();
   assert.equal(h.closes.length, 3, 'new cards receive their own close attempts');
@@ -459,7 +464,9 @@ test('unanswered proposals time out rather than leaving a permanent pending clos
   h.clock.flush();
   assert.equal(h.closes.length, 2);
   h.clock.flush();
-  assert.equal(h.nudges.length, 1);
+  assert.deepEqual(h.refusals, ['renderer-timeout', 'renderer-timeout']);
+  assert.equal(h.nudger.closeStands('bulba'), false);
+  assert.equal(h.nudges.length, 0);
 });
 
 test('a turn or hold prevents a retry from interrupting work', () => {
@@ -512,9 +519,11 @@ test('Codex completion restores idle after a missed Stop, but never overrides ne
 
 test('card edits after a reminder do not report it ignored before the next turn ends', () => {
   const h = retryHarness();
-  h.nudger.closeRefused('bulba', 'draft');
+  h.state.canClose = false;
+  h.nudger.begin('bulba', ['new']);
+  h.nudger.noteHook('bulba', 'Stop');
   h.clock.flush();
-  h.nudger.closeRefused('bulba', 'draft');
+  assert.equal(h.nudges.length, 1);
   h.nudger.cardsChanged();
   assert.equal(h.reports.length, 0);
   h.nudger.noteHook('bulba', 'Stop');
@@ -524,10 +533,12 @@ test('card edits after a reminder do not report it ignored before the next turn 
 
 test('failed reminder delivery retries while idle and stops after successful delivery', () => {
   const h = retryHarness();
-  h.nudger.closeRefused('bulba', 'draft');
-  h.clock.flush();
+  h.state.canClose = false;
   h.state.deliveryAvailable = false;
-  h.nudger.closeRefused('bulba', 'draft');
+  h.nudger.begin('bulba', ['new']);
+  h.nudger.noteHook('bulba', 'Stop');
+  h.clock.flush();
+  assert.equal(h.nudges.length, 1);
   assert.equal(h.clock.size(), 1);
   h.state.deliveryAvailable = true;
   h.clock.flush();
@@ -627,16 +638,6 @@ test('alert body states each card real status instead of always todo', () => {
 });
 
 
-test('closing time parks only an idle, closeable worker with nothing open', () => {
-  const base = { eligible: true, canClose: true, hasMail: false, cards: [] };
-  assert.equal(closingTimeParkable(base, true), true);
-  assert.equal(closingTimeParkable(base, false), false, 'mid-turn: it gets the brief');
-  assert.equal(closingTimeParkable({ ...base, cards: [card('a', 'doing')] }, true), false, 'an open card: it parks its own work');
-  assert.equal(closingTimeParkable({ ...base, hasMail: true }, true), false);
-  assert.equal(closingTimeParkable({ ...base, hasWork: true }, true), false);
-  assert.equal(closingTimeParkable({ ...base, canClose: false }, true), false, 'keep-running or spawn-request worker');
-  assert.equal(closingTimeParkable({ ...base, eligible: false }, true), false);
-});
 
 function idleAfterBlockedCard() {
   const h = closeHarness({ ledger: [card('a', 'doing')] });
@@ -756,7 +757,7 @@ function completedHarness() {
   const h = closeHarness({ ledger: [card('a', 'doing')] });
   h.nudger.begin('bulba', ['a'], ['a']);
   h.state.memoryUpdated = true;
-  h.state.ledger = [card('a', 'blocked', { notes: 'awaiting boss merge', brief: 'branch abc; verified' })];
+  h.state.ledger = [card('a', 'blocked', { review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge', brief: 'branch abc; verified' })];
   return h;
 }
 
@@ -771,6 +772,51 @@ test('last-card done waits for Stop, then proposes a close with no next card', (
   assert.equal(h.nudger.closeStands('bulba'), true);
   h.nudger.noteHook('bulba', 'PreToolUse');
   assert.equal(h.nudger.closeStands('bulba'), false, 'new activity withdraws the close');
+});
+
+test('resident worker stays idle after its final handoff and receives the next card on the same session', () => {
+  const h = completedHarness();
+  h.state.resident = true;
+  h.nudger.noteDone('bulba');
+  h.stop();
+  assert.equal(h.nudger.isIdle('bulba'), true);
+  assert.deepEqual(h.closes, [], 'the final handoff leaves the PTY up');
+  assert.deepEqual(h.nudges, [], 'idle alone does not start a turn');
+
+  h.state.ledger.push(card('b'));
+  h.nudger.cardsChanged();
+  assert.deepEqual(h.closes, []);
+  assert.deepEqual(h.nudges, [['b']]);
+  assert.equal(h.nudger.mayWork('bulba', 'b', openCards('bulba', h.state.ledger)), true);
+});
+
+test('mail during a resident card boundary can use the same PTY', () => {
+  const h = completedHarness();
+  h.state.resident = true;
+  h.state.ledger.push(card('b'));
+  h.state.hasMail = true;
+  h.nudger.noteHook('bulba', 'Stop');
+  assert.equal(h.nudger.holdMail('bulba'), false);
+  h.clock.flush();
+  assert.deepEqual(h.closes, []);
+  assert.deepEqual(h.nudges, [], 'mail owns the wake');
+});
+
+test('resident compaction requires a real turn boundary and waits for in-flight compaction', () => {
+  const h = closeHarness({ ledger: [card('a', 'doing')] });
+  h.state.resident = true;
+  h.nudger.begin('bulba', ['a'], ['a']);
+  assert.equal(h.nudger.canCompact('bulba'), false, 'session start is not a Stop');
+
+  h.stop();
+  assert.equal(h.nudger.canCompact('bulba'), true, 'idle between turns on the current card');
+  h.nudger.noteInput('bulba', COMPACT);
+  assert.equal(h.nudger.canCompact('bulba'), false, 'another request cannot join the first');
+  h.nudger.noteHook('bulba', 'PostCompact');
+  assert.equal(h.nudger.canCompact('bulba'), true);
+
+  h.nudger.noteHook('bulba', 'UserPromptSubmit');
+  assert.equal(h.nudger.canCompact('bulba'), false, 'silence during a turn is insufficient');
 });
 
 test('done arriving after Stop still queues last-card close', () => {
@@ -789,7 +835,7 @@ test('last-card handoff requires report, brief, memory and completion status', (
     if (missing !== 'report') h.nudger.noteDone('bulba');
     if (missing === 'brief') h.state.ledger[0].brief = '  ';
     if (missing === 'memory') h.state.memoryUpdated = false;
-    if (missing === 'status') h.state.ledger[0].notes = 'waiting on human';
+    if (missing === 'status') delete h.state.ledger[0].review;
     if (missing === 'worked') h.nudger.begin('bulba', ['a']);
     if (missing === 'eligible') h.state.eligible = false;
     if (missing === 'closeable') h.state.canClose = false;
@@ -809,6 +855,7 @@ test('doing work prevents last-card close, and a revived card withdraws eligibil
   h.stop();
   assert.deepEqual(h.closes, [[]]);
   h.state.ledger[0].status = 'doing';
+  delete h.state.ledger[0].review;
   assert.equal(h.nudger.shouldClose('bulba'), false);
 });
 
@@ -834,4 +881,80 @@ test('done card, delayed ledger handoff, mail holding and retry use the same clo
   assert.equal(h.nudger.closeRefused('bulba', 'draft'), true);
   h.clock.flush();
   assert.deepEqual(h.closes, [[], []]);
+});
+
+test('rebase after queued-message close refusals and AUTO-MERGED inform still closes cleanly for next todo card', () => {
+  const h = closeHarness({ ledger: [card('a', 'doing'), card('b', 'todo')] });
+  h.nudger.begin('bulba', ['a', 'b'], ['a']);
+  h.state.memoryUpdated = true;
+  h.state.ledger = [card('a', 'blocked', { review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge', brief: 'branch abc' }), card('b', 'todo')];
+  h.state.hasMail = true; // rebase request from auto-merge-decline
+  h.nudger.noteDone('bulba');
+  h.stop();
+  assert.deepEqual(h.closes, [['b']]);
+  assert.equal(h.nudger.closeRefused('bulba', 'queued-message'), true);
+  h.clock.flush();
+  assert.deepEqual(h.closes, [['b'], ['b']]);
+  assert.equal(h.nudger.closeRefused('bulba', 'queued-message'), true);
+  // Agent handles rebase request, sends second done, receives AUTO-MERGED inform, and finishes its turn.
+  h.nudger.noteHook('bulba', 'PreInvocation');
+  h.nudger.noteHook('bulba', 'PreToolUse');
+  h.nudger.noteWork('bulba');
+  h.state.ledger = [card('a', 'done', { review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge', brief: 'branch abc' }), card('b', 'todo')];
+  h.nudger.noteDone('bulba');
+  h.state.hasMail = false;
+  h.stop();
+  assert.deepEqual(h.closes, [['b'], ['b'], ['b']], 'must re-propose fresh-session close when idle after rebase/auto-merge');
+  assert.deepEqual(h.nudges, [], 'must never nudge old session onto next todo card');
+});
+
+test('todo-nudge never nudges an existing session onto a new todo card that requires a fresh session', () => {
+  const h = closeHarness({ ledger: [card('a', 'doing'), card('b', 'todo')] });
+  h.nudger.begin('bulba', ['a', 'b'], ['a']);
+  h.state.ledger = [card('a', 'done'), card('b', 'todo')];
+  h.stop();
+  assert.deepEqual(h.closes, [['b']]);
+  h.nudger.closeRefused('bulba', 'queued-message');
+  h.clock.flush();
+  h.nudger.closeRefused('bulba', 'queued-message');
+  assert.deepEqual(h.nudges, [], 'exhausted close refusals must not fall back to nudging old session onto a fresh-session card');
+  h.nudger.cardsChanged();
+  assert.deepEqual(h.nudges, [], 'cardsChanged must not nudge old session onto a fresh-session card');
+  h.stop();
+  assert.deepEqual(h.nudges, [], 'subsequent Stop must defer to close path, never todo-nudge');
+  assert.equal(h.closes.length >= 3, true, 'subsequent Stop still attempts fresh-session close');
+});
+
+test('after card-start-refused, session closes cleanly when idle instead of staying stuck in old context', () => {
+  const h = closeHarness({ ledger: [card('a', 'doing'), card('b', 'todo')] });
+  h.nudger.begin('bulba', ['a', 'b'], ['a']);
+  h.state.memoryUpdated = true;
+  h.state.ledger = [card('a', 'done', { review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge', brief: 'branch abc' }), card('b', 'todo')];
+  h.stop();
+  h.nudger.closeRefused('bulba', 'queued-message');
+  h.clock.flush();
+  h.nudger.closeRefused('bulba', 'queued-message');
+  // Agent tries to start b in the old session and gets refused.
+  h.nudger.noteHook('bulba', 'PreToolUse');
+  assert.equal(h.nudger.mayWork('bulba', 'b', openCards('bulba', h.state.ledger)), false);
+  h.stop();
+  assert.deepEqual(h.closes.at(-1), ['b'], 'Stop after card-start-refused must propose close');
+  assert.equal(h.closes.length, 3);
+  assert.deepEqual(h.nudges, []);
+});
+
+test('card-start-refused while already idle schedules a fresh-session close without waiting for another Stop', () => {
+  const h = closeHarness({ ledger: [card('a', 'doing'), card('b', 'todo')] });
+  h.nudger.begin('bulba', ['a', 'b'], ['a']);
+  h.state.ledger = [card('a', 'done'), card('b', 'todo')];
+  h.stop();
+  h.nudger.closeRefused('bulba', 'queued-message');
+  h.clock.flush();
+  h.nudger.closeRefused('bulba', 'queued-message');
+  assert.equal(h.nudger.isIdle('bulba'), true);
+  assert.equal(h.nudger.mayWork('bulba', 'b', openCards('bulba', h.state.ledger)), false);
+  h.clock.flush();
+  assert.equal(h.closes.length, 3, 'idle refusal must re-arm close without needing another Stop');
+  assert.deepEqual(h.closes.at(-1), ['b']);
+  assert.deepEqual(h.nudges, []);
 });

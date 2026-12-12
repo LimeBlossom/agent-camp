@@ -26,6 +26,7 @@
 | **Animal Crossing: New Leaf / NH** | Villager characters, soft palette, friendly copy, dialog boxes |
 | **Earthbound / Mother 3** | Status windows, multi-layer panel borders, vibrant flat colors |
 | **Stardew Valley** | Font choice, tile floors, sprite proportions |
+| **Pokémon B/W & X/Y** | Clean info panels, summary screens |
 | **Mario Kart 8 (HUD only)** | Coin/timer chips, vibrant accents on neutral backgrounds |
 | **Undertale** | Terminal-style typography for system feedback |
 | **Stardew Concerned Ape sprites** | Walk cycles, station design |
@@ -70,7 +71,7 @@ Saturated and warm. Each avatar gets one — the strip badge, the agent's chat s
 | `mint-light` | `#B4E5BD` | |
 | `sky` | `#4ECDC4` | Wind Waker ocean |
 | `sky-light` | `#A8E6E0` | |
-| `lemon` | `#FFD93D` | Maple |
+| `lemon` | `#FFD93D` | Pikachu |
 | `lemon-light` | `#FFEC99` | |
 | `lilac` | `#B197FC` | Psychic-type |
 | `lilac-light` | `#D6C5FF` | |

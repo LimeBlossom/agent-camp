@@ -131,9 +131,9 @@ test('CONTROL: baseline getTimings falls back to DEFAULT_TIMINGS for existing ke
 test('CONTROL: baseline LimitLockNotices deduplicates notifications by id', () => {
   const toasts = [];
   const notices = new LimitLockNotices(() => true, (title, body) => toasts.push({ title, body }));
-  notices.held('agent-1', 'Elm', 'codex', 1800000000);
+  notices.held('agent-1', 'Fuecoco', 'codex', 1800000000);
   assert.equal(toasts.length, 1);
-  notices.held('agent-1', 'Elm', 'codex', 1800000000);
+  notices.held('agent-1', 'Fuecoco', 'codex', 1800000000);
   assert.equal(toasts.length, 1, 'must dedup held notices for the same agent');
 });
 

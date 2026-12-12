@@ -150,7 +150,9 @@ test('oversized incomplete frame is rejected without routing a payload', async (
     kind: 'hook-frame-rejected',
     reason: 'frame-too-large',
     bytes: MAX_HOOK_FRAME_BYTES + 1,
-    limit: MAX_HOOK_FRAME_BYTES
+    limit: MAX_HOOK_FRAME_BYTES,
+    agentId: null,
+    event: null
   }]);
 });
 
@@ -179,6 +181,8 @@ test('payload one byte above the limit is rejected', async (t) => {
     kind: 'hook-frame-rejected',
     reason: 'frame-too-large',
     bytes: MAX_HOOK_FRAME_BYTES + 1,
-    limit: MAX_HOOK_FRAME_BYTES
+    limit: MAX_HOOK_FRAME_BYTES,
+    agentId: null,
+    event: null
   }]);
 });

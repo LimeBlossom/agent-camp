@@ -23,6 +23,9 @@ import { useFleetTelemetry } from '@/hooks/useTelemetry';
 import { COMMAND_GROUPS } from '@shared/claudeCommands';
 import { roleForHiveSpawn } from '@shared/agentRole';
 import { useStore, triggerHistoryVisible, type Agent } from '@/store/store';
+import { entryExclusion, entryLabel } from '@shared/modelBalance';
+import { parseModelTiers, resolveAgentWalk } from '@shared/modelTiers';
+import { tierEntryText } from './ModelTiersEditor';
 import { usePtyParser } from '@/hooks/usePtyParser';
 import {
   buildSpawnCommand,
@@ -41,12 +44,14 @@ import {
 import { useRestoreTeam } from '@/hooks/useRestoreTeam';
 import { useRetireAgent } from '@/hooks/useRetireAgent';
 import { canReceiveInbox } from '@shared/agentProvider';
-import { effortLevelsFor, isEffortLevel } from '@shared/effort';
 import { isComposingKey } from '@shared/imeGuard';
 import { agentModelLabel } from '@shared/modelLabel';
+import type { AgentModelEntry } from '@shared/modelEntry';
 import { useRtl } from '@/i18n/useDirection';
 import { FeedbackPanel } from './FeedbackPanel';
 import { useLiveModelCatalog } from '@/hooks/useLiveModelCatalog';
+import { useSdkState } from '@/hooks/useSdkState';
+import { bossHeadless, sdkAgentView } from '../../../shared/sdkAgentView';
 
 /** Michael's control surface. Shown instead of the plain terminal/files panel
  *  when the god agent is selected: terminal + queue, the floor roster (with
@@ -101,6 +106,8 @@ const TABS: { key: CCTab; labelKey: string; icon: Parameters<typeof Icon>[0]['na
 export function CommandCenterPanel({ agent, fullscreen = false }: { agent: Agent; fullscreen?: boolean }) {
   useLiveModelCatalog();
   const { t } = useTranslation();
+  // The Boss while its headless SDK wake runs: no PTY, so the terminal and its input are off.
+  const headlessBoss = bossHeadless(agent.isGod, sdkAgentView(agent.id, useSdkState()));
   const [tab, setTab] = useState<CCTab>('terminal');
   // The trigger-history ledger has nothing to say until an outside party can
   // reach us, so its tab appears only once an org key or a webhook exists. This
@@ -344,6 +351,8 @@ export function CommandCenterPanel({ agent, fullscreen = false }: { agent: Agent
         {tab === 'terminal' && (
           isFullscreenedHere ? (
             <Centered>{t('commandCenter.terminalFullscreen')}</Centered>
+          ) : headlessBoss ? (
+            <Centered>{t('sdkAgent.bossHeadlessTitle')}</Centered>
           ) : agent.ptyId ? (
             <>
               <div style={{ flex: 1, minHeight: 0, display: 'flex' }}>
@@ -396,11 +405,16 @@ export function CommandCenterPanel({ agent, fullscreen = false }: { agent: Agent
 
 // ─── Floor tab — roster, model, dispatch, dirs, assistant ────────────────────
 
+function bossEngineOf(a: Agent): AgentProvider { return inferAgentProvider(a.command, a.provider); }
+
 function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
   const { t } = useTranslation();
   const rtl = useRtl();
   const agents = useStore((s) => s.agents);
-  const godName = agents.find((a) => a.isGod)?.name ?? 'the orchestrator';
+  const restorableAgents = useStore((s) => s.restorableAgents);
+  const boss = agents.find((a) => a.isGod);
+  const bossId = boss?.id;
+  const godName = boss?.name ?? 'the orchestrator';
   const select = useStore((s) => s.select);
   const updateAgent = useStore((s) => s.updateAgent);
   const toolCounts = useStore((s) => s.toolCounts);
@@ -417,13 +431,6 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
   const [engineProvider, setEngineProvider] = useState<AgentProvider>('claude');
   const [engineModel, setEngineModel] = useState<string | undefined>(undefined);
   const [restartErrors, setRestartErrors] = useState<Record<string, string>>({});
-  // Provider-specific effort applies at spawn; keep both choices across engine switches.
-  const [efforts, setEfforts] = useState<Record<string, string>>({});
-  useEffect(() => {
-    void Promise.all(['claude', 'codex'].map(async (p) =>
-      Object.entries(await window.cth.getAgentEfforts(p as 'claude' | 'codex')).map(([id, e]) => [`${p}:${id}`, e])))
-      .then((maps) => setEfforts(Object.fromEntries(maps.flat()))).catch(() => {});
-  }, []);
   // The harness's own default model (Settings → default model). Michael and every
   // new agent spawn on this, so the picker marks it — otherwise the only entry
   // reading "default" was the CLI's, which is a different thing entirely.
@@ -437,16 +444,26 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
   const [issuesLoading, setIssuesLoading] = useState(false);
   const [issuesError, setIssuesError] = useState<string | null>(null);
 
+  // The Boss's pin and tiers live in config; stay current when the pin IPC rewrites it.
+  const [bossCfg, setBossCfg] = useState<HarnessConfig | null>(null);
+  useEffect(() => {
+    void window.cth.getConfig().then(setBossCfg).catch(() => setBossCfg(null));
+    const off = window.cth.onConfigChanged?.(setBossCfg);
+    return () => { off?.(); };
+  }, []);
+
   useEffect(() => {
     window.cth.getConfig().then((c) => {
       setRepos(c.registeredRepos ?? []);
       setTokenCap(c.costCapTokens);
       setAgentTokenCaps(c.agentTokenCaps ?? {});
+      const staleLocalChoice = c.godProvider === 'claude' && c.godModel === 'triage-local';
       setEngineProvider(c.godProvider ?? 'claude');
-      setEngineModel(c.godModel);
+      setEngineModel(staleLocalChoice ? undefined : c.godModel);
       setDefaultModel(c.defaultModel);
     }).catch(() => { /* noop */ });
   }, []);
+
 
   // Seed the dispatch box from a task-card "assign" (keyed on seq so repeat
   // assigns re-prefill). seq === 0 is the untouched initial state — skip it.
@@ -568,6 +585,7 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
         role: roleForHiveSpawn(a)
       };
       const res = await window.cth.spawnPty({
+        userStart: true,
         id: a.ptyId,
         cwd: a.cwd,
         command: exe,
@@ -586,8 +604,11 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
       }
       // A fresh session waits for its start prompt (cards, pending mail, the Boss's boot,
       // the handoff note); launch and restore-team type it, so this path must too.
-      if (!resume && res.kickoff) useStore.getState().enqueueMessage(a.id, res.kickoff);
+      // Main drops the kickoff of a plain resume; a boot resume (card 2418) keeps its one line.
+      if (res.kickoff) useStore.getState().enqueueMessage(a.id, res.kickoff);
       if (res.ok) {
+        const launched = res.engine ?? { provider, model };
+        const launchedCommand = res.engine ? buildSpawnCommand(cfg, launched.model, launched.provider) : command;
         // Record the model even on a resume. A same-provider model change now
         // RESUMES the session (that is the point — you keep the conversation and
         // just swap the model), so "resume ⇒ the model is unchanged" stopped
@@ -597,18 +618,16 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
         // selected model above, so on a genuine no-change restart this is a no-op.
         const patch = resume
           ? {
-              command: command.trim(),
-              provider,
-              model,
+              command: launchedCommand.trim(),
+              ...launched,
               status: 'idle' as const,
               action: 'continuing…'
             }
           : {
-              command: command.trim(),
-              provider,
-              model,
+              command: launchedCommand.trim(),
+              ...launched,
               status: 'idle' as const,
-              action: provider === previousProvider ? 'restarting…' : `switching to ${providerPreset(provider).label}…`
+              action: launched.provider === previousProvider ? 'restarting…' : `switching to ${providerPreset(launched.provider).label}…`
             };
         updateAgent(a.id, patch);
       }
@@ -622,6 +641,42 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
     }
   };
 
+  const applyBossEngine = async (a: Agent) => {
+    const currentEngine = bossEngineOf(a);
+    if (engineProvider !== currentEngine &&
+        !window.confirm(t('commandCenter.confirmRestartEngine', { name: a.name }))) {
+      return;
+    }
+
+    setRestarting(a.id);
+    setRestartErrors((errors) => ({ ...errors, [a.id]: '' }));
+    try {
+      {
+        const cfg = await window.cth.getConfig();
+        if (cfg.godPin?.provider === 'claude' && cfg.godPin.model === 'triage-local') {
+          if (!(await window.cth.clearAgentPin(a.id))) throw new Error('Could not clear the Ollama pin.');
+        }
+        // Picking an engine here is a pin: it persists godPin and restarts at the Boss's next quiet point.
+        const r = await window.cth.pinAgentModel(a.id, { provider: engineProvider, ...(engineModel ? { model: engineModel } : {}) });
+        if (!r.ok) throw new Error(r.error ?? 'pin refused');
+      }
+    } catch (error) {
+      setRestartErrors((errors) => ({
+        ...errors,
+        [a.id]: error instanceof Error ? error.message : String(error)
+      }));
+    } finally {
+      setRestarting(null);
+    }
+  };
+
+  const dispatchOwners: Array<{ id: string; name: string }> = [
+    ...agents.filter((a) => !a.isGod),
+    ...restorableAgents
+      .filter((a) => !a.isGod && !a.isAssistant && !agents.some((live) => live.id === a.id))
+      .map((a) => ({ id: a.id, name: a.name })),
+  ];
+
   // ALL human dispatch flows through the god — never directly into a worker's
   // inbox. Direct dispatch bypassed the orchestrator's whole job: no 4-part
   // contract, no card in tasks.json, no board awareness — and the old
@@ -630,7 +685,7 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
   const dispatch = async () => {
     const body = dispatchText.trim();
     if (!body) return;
-    const suggested = dispatchTo ? agents.find((a) => a.id === dispatchTo) : undefined;
+    const suggested = dispatchTo ? dispatchOwners.find((a) => a.id === dispatchTo) : undefined;
     const full = suggested
       ? `${body}\n\n${t('commandCenter.dispatchSuggestion', { name: suggested.name, id: suggested.id })}`
       : body;
@@ -720,7 +775,7 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
           </span>
           <Select value={dispatchTo} onChange={setDispatchTo}>
             <option value="">{t('commandCenter.michaelDecides', { godName })}</option>
-            {agents.filter((a) => !a.isGod).map((a) => (
+            {dispatchOwners.map((a) => (
               <option key={a.id} value={a.id}>{a.name}</option>
             ))}
           </Select>
@@ -939,37 +994,59 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
               </>}
             </div>
             )}
-            {(agentProvider === 'claude' || agentProvider === 'codex') && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <span style={{ fontSize: 11, color: 'var(--cth-ink-500)', flexShrink: 0 }}>{t('commandCenter.effort')}</span>
-                <Select
-                  value={efforts[`${agentProvider}:${a.id}`] ?? ''}
-                  disabled={restarting === a.id}
-                  onChange={(value) => {
-                    const next = isEffortLevel(value) ? value : null;
-                    void window.cth.setAgentEffort(a.id, next, agentProvider).then((ok) => {
-                      if (!ok) return;
-                      setEfforts((m) => {
-                        const copy = { ...m };
-                        if (next) copy[`${agentProvider}:${a.id}`] = next; else delete copy[`${agentProvider}:${a.id}`];
-                        return copy;
-                      });
-                      // Effort is read at spawn, so apply it the way a model switch does.
-                      void restartWithModel(a, a.model, { resume: true, resumeOptional: true });
-                    });
-                  }}
-                >
-                  <option value="">{t('commandCenter.effortDefault')}</option>
-                  {effortLevelsFor(agentProvider, a.model).map((e) => <option key={e} value={e}>{e}</option>)}
-                </Select>
-                <span style={{ fontSize: 11, color: 'var(--cth-ink-500)' }}>{t('commandCenter.effortRestarts')}</span>
-              </div>
-            )}
             {restartErrors[a.id] && (
               <div style={{ fontSize: 11, color: 'var(--cth-coral)' }}>
                 {restartErrors[a.id]}
               </div>
             )}
+            {a.isGod && (() => {
+              const godPin: AgentModelEntry | undefined = bossCfg?.godPin;
+              const placement = { unity: false, extraDirs: 0, isGod: true };
+              const bossPin = godPin;
+              const bossTiers = parseModelTiers(bossCfg?.modelTiers);
+              const bossWalk = resolveAgentWalk({ isGod: true, tiers: bossTiers, agentTier: bossCfg?.godTier ?? 'medium', nowMs: 0, exclusion: (e) => entryExclusion(e, placement) });
+              const pinChoices: AgentModelEntry[] = [];
+              for (const tr of bossWalk.tiers) {
+                const entries = tr === 'strong' && bossWalk.mediumFallback ? [bossWalk.mediumFallback] : bossTiers[tr];
+                for (const e of entries) {
+                  if (entryExclusion(e, placement)) continue;
+                  if (pinChoices.some((c) => c.provider === e.provider && c.model === e.model)) continue;
+                  pinChoices.push(e);
+                }
+              }
+              const pinKey = (e: AgentModelEntry) => `${e.provider}:${e.model ?? ''}`;
+              const pinExclusion = bossPin ? entryExclusion(bossPin, placement) : undefined;
+              const showErr = (msg: string) => setRestartErrors((errors) => ({ ...errors, [a.id]: msg }));
+              return (
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }} data-testid="boss-pin">
+                  <span style={{ fontSize: 11, color: 'var(--cth-ink-500)', flexShrink: 0 }}>Pin</span>
+                  {bossPin && (
+                    <>
+                      <span style={{ fontSize: 12, color: 'var(--cth-ink-900)', overflowWrap: 'anywhere' }}>
+                        {tierEntryText(bossPin)}
+                        {pinExclusion && <span style={{ color: 'var(--cth-coral)' }}> (not used: {pinExclusion})</span>}
+                      </span>
+                      <PixelButton variant="secondary" size="sm" title={`Clear the pin on ${entryLabel(bossPin)}`} onClick={() => { showErr(''); void window.cth.clearAgentPin(a.id); }}>clear pin</PixelButton>
+                    </>
+                  )}
+                  <select
+                    value=""
+                    disabled={pinChoices.length === 0}
+                    onChange={(e) => {
+                      const choice = pinChoices.find((c) => pinKey(c) === e.target.value);
+                      if (!choice) return;
+                      showErr('');
+                      void window.cth.pinAgentModel(a.id, { provider: choice.provider, ...(choice.model ? { model: choice.model } : {}) })
+                        .then((r) => { if (!r.ok) showErr(r.error ?? 'pin refused'); });
+                    }}
+                    style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, padding: '2px 4px', background: 'var(--cth-cream-100)', color: 'var(--cth-ink-900)', border: 'none', boxShadow: 'inset 0 0 0 1px var(--cth-ink-100)' }}
+                  >
+                    <option value="">{bossPin ? 'pin another…' : 'none: pin a model…'}</option>
+                    {pinChoices.map((c) => <option key={pinKey(c)} value={pinKey(c)}>{tierEntryText(c)}</option>)}
+                  </select>
+                </div>
+              );
+            })()}
             {a.isGod && (
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 <span style={{ fontSize: 11, color: 'var(--cth-ink-500)', flexShrink: 0 }}>{t('commandCenter.engine')}</span>
@@ -990,26 +1067,19 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
                   ))}
                 </Select>
                 <Select
-                  value={engineModel ?? ''}
-                  disabled={restarting === a.id}
-                  onChange={(v) => setEngineModel(v || undefined)}
-                >
-                  {modelsForProvider(engineProvider).map((m) => (
-                    <option key={m.label} value={m.id ?? ''} title={m.title}>{m.label}</option>
-                  ))}
-                </Select>
+                    value={engineModel ?? ''}
+                    disabled={restarting === a.id}
+                    onChange={(v) => setEngineModel(v || undefined)}
+                  >
+                    {modelsForProvider(engineProvider).map((m) => (
+                      <option key={m.label} value={m.id ?? ''} title={m.title}>{m.label}</option>
+                    ))}
+                  </Select>
                 <PixelButton
                   variant="secondary"
                   size="sm"
                   disabled={restarting === a.id}
-                  onClick={async () => {
-                    const currentProvider = inferAgentProvider(a.command, a.provider);
-                    if (engineProvider !== currentProvider) {
-                      if (!window.confirm(t('commandCenter.confirmRestartEngine', { name: a.name }))) return;
-                    }
-                    await window.cth.updateConfig({ godProvider: engineProvider, godModel: engineModel });
-                    await restartWithModel(a, engineModel, { provider: engineProvider, resume: false });
-                  }}
+                  onClick={() => applyBossEngine(a)}
                 >
                   {restarting === a.id ? t('common.restarting') : t('commandCenter.apply')}
                 </PixelButton>

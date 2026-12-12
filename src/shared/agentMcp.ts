@@ -43,16 +43,22 @@ function tableHeader(line: string): string[] | null {
   return m[1].split(/\.(?=(?:[^"]*"[^"]*")*[^"]*$)/).map((p) => p.trim().replace(/^"(.*)"$/, '$1'));
 }
 
-/** The worker config.toml with each catalog server's `[mcp_servers.<id>]` table (and its
- *  subtables) replaced by ours when `enabled` lists it, and removed when it does not. A
- *  table inherited from the user's config.toml is replaced too, since TOML forbids it twice. */
-export function setCodexMcpServers(cfg: string, enabled: readonly AgentMcpId[]): string {
+type StdioMcpEntry = { command: string; args: string[]; env: Record<string, string> };
+
+/** Project enabled catalog servers and session-specific servers into the agent's config.
+ *  Replace their inherited tables and subtables so each configured server is defined once. */
+export function setCodexMcpServers(
+  cfg: string,
+  enabled: readonly AgentMcpId[],
+  sessionServers: Record<string, StdioMcpEntry> = {}
+): string {
   const lines = cfg.split('\n');
   const kept: string[] = [];
   let dropping = false;
   for (const line of lines) {
     const h = tableHeader(line);
-    if (h) dropping = h[0] === 'mcp_servers' && h.length >= 2 && (AGENT_MCP_IDS as string[]).includes(h[1]);
+    if (h) dropping = h[0] === 'mcp_servers' && h.length >= 2
+      && ((AGENT_MCP_IDS as string[]).includes(h[1]) || Object.hasOwn(sessionServers, h[1]));
     if (!dropping) kept.push(line);
   }
   let out = kept.join('\n');
@@ -60,6 +66,18 @@ export function setCodexMcpServers(cfg: string, enabled: readonly AgentMcpId[]):
     const s = AGENT_MCP_SERVERS[id];
     return `[mcp_servers.${tomlKey(id)}]\ncommand = ${JSON.stringify(s.command)}\nargs = ${JSON.stringify(s.args)}\nstartup_timeout_sec = ${s.startupTimeoutSec}`;
   });
+  for (const [id, server] of Object.entries(sessionServers)) {
+    const name = `mcp_servers.${tomlKey(id)}`;
+    const env = Object.entries(server.env).map(([key, value]) => `${tomlKey(key)} = ${JSON.stringify(value)}`);
+    tables.push([
+      `[${name}]`,
+      `command = ${JSON.stringify(server.command)}`,
+      `args = ${JSON.stringify(server.args)}`,
+      '',
+      `[${name}.env]`,
+      ...env
+    ].join('\n'));
+  }
   if (!tables.length) return out;
   const sep = out === '' || out.endsWith('\n') ? '' : '\n';
   out = `${out}${sep}\n${tables.join('\n\n')}\n`;

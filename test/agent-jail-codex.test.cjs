@@ -12,16 +12,17 @@ const { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, readFileSync,
 const { join, dirname } = require('node:path');
 const { spawnSync, execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
 
 const { jailPlan, jailArgv, JAIL_BWRAP, JAIL_PROVIDERS, jailSupports, PROVIDER_NET_HOSTS } = loadTs('src/main/agentJail.ts');
 const { startJailProxy } = loadTs('src/main/jailProxy.ts');
 const { codexSandboxLevelFor } = loadTs('src/shared/codexSandbox.ts');
 
-const ID = 'pine-test01';
+const ID = 'piplup-test01';
 const HIVE_ID = 'f776f7793822';
 
 function fixture() {
-  const base = realpathSync(mkdtempSync('/var/tmp/agent-jail-codex-test-'));
+  const base = realpathSync(mkdtempSync(join(jailFixtureRoot(), 'agent-jail-codex-test-')));
   const home = join(base, 'home');
   const userCodex = join(home, '.codex');
   const hive = join(base, 'hive');
@@ -48,7 +49,7 @@ function fixture() {
 function planFor(f, over = {}) {
   return jailPlan({
     provider: 'codex', agentId: ID, home: f.home, agentDir: f.agentDir, hiveRoot: f.hive,
-    scratchRoot: f.scratchRoot, cwd: f.agentDir, extraWritable: [], runtimeDirs: [], ...over
+    scratchRoot: f.scratchRoot, cwd: f.agentDir, extraWritable: [], runtimeDirs: [], mainTrees: [], ...over
   });
 }
 
@@ -102,9 +103,10 @@ test('codex: a missing CODEX_HOME plans without the linked binds', () => {
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('codex: the proxy lets the CLI reach ChatGPT and OpenAI', () => {
+test('codex: the proxy lets the CLI reach ChatGPT and OpenAI, and keeps oaiusercontent.com denied', () => {
   const hosts = PROVIDER_NET_HOSTS.codex;
   assert.ok(Array.isArray(hosts) && hosts.includes('chatgpt.com') && hosts.includes('openai.com'));
+  assert.ok(!hosts.some((h) => h === 'oaiusercontent.com' || h.endsWith('.oaiusercontent.com')));
 });
 
 test('codex: a jailed agent runs danger-full-access, since bwrap is the boundary', () => {
@@ -115,12 +117,12 @@ test('codex: a jailed agent runs danger-full-access, since bwrap is the boundary
   assert.equal(codexSandboxLevelFor({ jailed: false, agentSandbox: false, stored: 'sandboxed' }), 'full');
 });
 
-test('proxy: telemetry hosts stay denied when a broader provider domain is allowed', async (t) => {
-  const dir = realpathSync(mkdtempSync('/var/tmp/agent-jail-codex-proxy-'));
+test('proxy: telemetry stays denied under a broader allowed domain and reports the CONNECT target and port', async (t) => {
+  const dir = realpathSync(mkdtempSync(join(jailFixtureRoot(), 'agent-jail-codex-proxy-')));
   const denied = [];
   const proxy = await startJailProxy({
     sock: join(dir, 'proxy.sock'), allow: () => ['chatgpt.com'], loopbackPorts: [],
-    onDeny: (h) => denied.push(h), connectTo: () => ({ host: '127.0.0.1', port: 9 })
+    onDeny: (host, details) => denied.push({ host, ...details }), connectTo: () => ({ host: '127.0.0.1', port: 9 })
   });
   t.after(() => { proxy.close(); rmSync(dir, { recursive: true, force: true }); });
   const reply = await new Promise((res, rej) => {
@@ -130,15 +132,27 @@ test('proxy: telemetry hosts stay denied when a broader provider domain is allow
     c.on('end', () => res(out));
     c.on('close', () => res(out));
     c.on('error', rej);
-    c.write('CONNECT ab.chatgpt.com:443 HTTP/1.1\r\nHost: ab.chatgpt.com:443\r\n\r\n');
+    c.write('CONNECT ab.chatgpt.com:8443 HTTP/1.1\r\nHost: ab.chatgpt.com:8443\r\n\r\n');
   });
   assert.match(reply, /^HTTP\/1\.[01] 403/);
-  assert.deepEqual(denied, ['ab.chatgpt.com']);
+  assert.deepEqual(denied, [{ host: 'ab.chatgpt.com', method: 'CONNECT', connectTarget: 'ab.chatgpt.com:8443', port: 8443 }]);
+
+  const httpReply = await new Promise((res, rej) => {
+    const c = net.createConnection(join(dir, 'proxy.sock'));
+    let out = '';
+    c.on('data', (d) => { out += d; });
+    c.on('end', () => res(out));
+    c.on('close', () => res(out));
+    c.on('error', rej);
+    c.write('GET http://example.org:8080/hello HTTP/1.1\r\nHost: example.org:8080\r\n\r\n');
+  });
+  assert.match(httpReply, /^HTTP\/1\.[01] 403/);
+  assert.deepEqual(denied[1], { host: 'example.org', method: 'GET', port: 8080 });
 });
 
 const haveBwrap = existsSync(JAIL_BWRAP);
 
-test('live codex: CODEX_HOME, linked sessions and login write; config and the rest of ~/.codex do not', { skip: !haveBwrap && 'no bwrap' }, () => {
+test('live codex: CODEX_HOME, linked sessions and login write; config and the rest of ~/.codex do not', { skip: liveJailSkip(JAILED, haveBwrap) }, () => {
   const f = fixture();
   try {
     const r = planFor(f);
@@ -163,12 +177,10 @@ test('live codex: CODEX_HOME, linked sessions and login write; config and the re
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
-function codexBin() {
-  try { return execFileSync('/bin/sh', ['-c', 'command -v codex'], { encoding: 'utf8' }).trim() || null; } catch { return null; }
-}
-const codex = codexBin();
+// This test exists to start the real codex, so it skips the test-support stub on purpose.
+const codex = loadTs.realCommandOnPurpose('codex');
 
-test('live codex: the CLI starts in the jail with its own home writable', { skip: (!haveBwrap && 'no bwrap') || (!codex && 'no codex CLI') }, () => {
+test('live codex: the CLI starts in the jail with its own home writable', { skip: liveJailSkip(JAILED, haveBwrap) || (!codex && 'no codex CLI') }, () => {
   const f = fixture();
   try {
     const r = planFor(f, { runtimeDirs: [dirname(process.execPath)] });

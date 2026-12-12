@@ -4,9 +4,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 
-const { hardestOpenDifficulty, engineOrderFor, difficultyEffort, ledgerEffort, isDifficulty } = loadTs('src/shared/difficulty.ts');
+const { hardestOpenDifficulty, engineOrderFor, isDifficulty } = loadTs('src/shared/difficulty.ts');
 const { tierWalk } = loadTs('src/shared/modelTiers.ts');
-const { capEffort } = loadTs('src/shared/effort.ts');
+const { CAMP_EFFORT, launchEffort, ledgerEffort } = loadTs('src/shared/effort.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { summarizeLedger } = loadTs('src/main/engineLedger.ts');
 
@@ -18,7 +18,7 @@ test('the hardest open card wins; done, blocked, unset and other agents\' cards 
     card('b', 'doing', { difficulty: 'normal' }),
     card('c', 'done', { difficulty: 'hard' }),
     card('d', 'blocked', { difficulty: 'hard' }),
-    card('e', 'todo', { difficulty: 'hard', assignee: 'hazel' }),
+    card('e', 'todo', { difficulty: 'hard', assignee: 'grookey' }),
     card('f', 'todo'),
     card('g', 'todo', { difficulty: 'bogus' })
   ];
@@ -36,25 +36,19 @@ test('spawn engines keep the request order; hard only sends weak engines to the 
   assert.deepEqual(engineOrderFor(engines, undefined), engines);
 });
 
-test('effort: easy is medium, hard is xhigh without lowering a higher own setting, normal keeps own', () => {
-  assert.equal(difficultyEffort('easy', 'claude', undefined, 'high'), 'medium');
-  assert.equal(difficultyEffort('hard', 'claude', undefined, 'high'), 'xhigh');
-  assert.equal(difficultyEffort('hard', 'claude', undefined, 'max'), 'max');
-  assert.equal(difficultyEffort('normal', 'claude', undefined, 'low'), 'low');
-  assert.equal(difficultyEffort(undefined, 'codex', 'gpt-6.1-sol', 'low'), 'low');
-  assert.equal(difficultyEffort('hard', 'codex', 'gpt-6.1-sol', undefined), 'medium');
-  assert.equal(difficultyEffort('hard', 'antigravity', undefined, undefined), undefined, 'agy takes no effort');
+test('every Claude and Codex session launches at medium; agy carries effort in its slug and passes none', () => {
+  assert.equal(CAMP_EFFORT, 'medium');
+  assert.equal(launchEffort('claude'), 'medium');
+  assert.equal(launchEffort('codex'), 'medium');
+  assert.equal(launchEffort('antigravity'), undefined);
+  assert.equal(ledgerEffort('claude'), 'medium');
+  assert.equal(ledgerEffort('codex'), 'medium');
+  assert.equal(ledgerEffort('antigravity'), 'default');
 });
 
-test('codex never runs above medium: an agent-level high, xhigh or max clamps down', () => {
-  for (const own of ['high', 'xhigh', 'max']) {
-    for (const d of [undefined, 'normal', 'hard']) assert.equal(difficultyEffort(d, 'codex', 'gpt-6.1-sol', own), 'medium', `${d} ${own}`);
-    assert.equal(capEffort('codex', own), 'medium');
-    assert.equal(capEffort('claude', own), own, 'claude is not capped');
-  }
-  assert.equal(difficultyEffort('easy', 'codex', 'gpt-6.1-sol', 'xhigh'), 'medium');
-  assert.equal(capEffort('codex', 'low'), 'low');
-  assert.equal(capEffort('codex', undefined), undefined);
+test('difficulty no longer maps to an effort', () => {
+  assert.equal(loadTs('src/shared/difficulty.ts').difficultyEffort, undefined);
+  assert.equal(loadTs('src/shared/difficulty.ts').DIFFICULTY_EFFORT, undefined);
 });
 
 test('the Boss may set or clear difficulty; a worker may not; a bad value is refused', () => {
@@ -87,13 +81,15 @@ test('fresh session difficulty follows the next card, including priority and doi
   const vm = require('node:vm');
   const { openCards } = loadTs('src/main/todoNudge.ts');
   const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
-  const fn = source.match(/function cardDifficulty\(agentId: string\): Difficulty \| undefined \{[\s\S]*?\n\}/)[0];
+  const fn = ['cardDifficulty(agentId: string): Difficulty | undefined', 'nextOpenCard(agentId: string): NudgeCard | undefined', 'sessionCard(agentId: string): NudgeCard | undefined']
+    .map((sig) => source.match(new RegExp(`function ${sig.replace(/[()|]/g, '\\$&')} \\{[\\s\\S]*?\\n\\}`))[0]).join('\n');
   let ledger = [card('easy-first', 'todo', { priority: 'high', difficulty: 'easy' }), card('hard-later', 'todo', { priority: 'low', difficulty: 'hard' })];
-  const ctx = { openCards, isDifficulty, tasksOf: x => x, hive: { tasks: () => ledger } };
+  const { cardWalkFields } = loadTs('src/shared/modelTiers.ts');
+  const { sessionCards } = loadTs('src/shared/dormantWake.ts');
+  const ctx = { openCards, cardWalkFields, sessionCards, tasksOf: x => x, hive: { tasks: () => ledger, inbox: () => [] } };
   vm.createContext(ctx);
   vm.runInContext(ts.transpileModule(fn, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
   assert.equal(ctx.cardDifficulty('bulb'), 'easy');
-  assert.equal(difficultyEffort(ctx.cardDifficulty('bulb'), 'claude', undefined, 'high'), 'medium');
   assert.deepEqual(tierWalk('strong', ctx.cardDifficulty('bulb')), ['light', 'medium', 'strong']);
   ledger[1].status = 'doing';
   assert.equal(ctx.cardDifficulty('bulb'), 'hard');
@@ -102,10 +98,20 @@ test('fresh session difficulty follows the next card, including priority and doi
   assert.equal(ctx.cardDifficulty('bulb'), undefined, 'later cards cannot override an unset current card');
 });
 
-test('ledgerEffort records the capped level: hard is medium on Codex, xhigh on Claude, default when none', () => {
-  assert.equal(ledgerEffort('hard', 'codex', undefined, undefined), 'medium');
-  assert.equal(ledgerEffort('hard', 'claude', undefined, undefined), 'xhigh');
-  assert.equal(ledgerEffort('hard', 'codex', undefined, 'max'), 'medium');
-  assert.equal(ledgerEffort(undefined, 'claude', undefined, undefined), 'default');
-  assert.equal(ledgerEffort('normal', 'claude', undefined, 'high'), 'high');
+test('the Boss on a hard card launches at medium and the ledger records what the launch used', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const ts = require('typescript');
+  const vm = require('node:vm');
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const fn = source.match(/function spawnEffort\(id: string, provider: string\): EffortLevel \| undefined \{[\s\S]*?\n\}/)[0];
+  const decl = "const spawnedEffort = new Map<string, string>();";
+  assert.ok(source.includes(decl));
+  const ctx = { launchEffort, ledgerEffort };
+  vm.createContext(ctx);
+  vm.runInContext(ts.transpileModule(decl + '\n' + fn + '\nthis.spawnEffort = spawnEffort; this.spawnedEffort = spawnedEffort;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
+  assert.equal(ctx.spawnEffort('god', 'claude'), 'medium');
+  assert.equal(ctx.spawnedEffort.get('god'), 'medium', 'a hard card used to record "default" while launching xhigh');
+  assert.equal(ctx.spawnEffort('w1', 'antigravity'), undefined);
+  assert.equal(ctx.spawnedEffort.get('w1'), 'default');
 });

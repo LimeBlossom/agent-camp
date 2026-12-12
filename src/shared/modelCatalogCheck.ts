@@ -15,7 +15,7 @@ const DATA = catalog as unknown as CatalogData;
 const ONE_M = '[1m]';
 const EFFORT = /-(xhigh|high|medium|low)$/;
 
-/** agy accepts both `Gemini 4 Argon (Medium)` and `gemini-4-argon-medium`; compare in slug form. */
+/** agy accepts both `Gemini 4 Neon (Medium)` and `gemini-4-neon-medium`; compare in slug form. */
 function slugForm(id: string): string {
   const s = id.trim();
   if (!/[ ()]/.test(s)) return s.toLowerCase();
@@ -57,10 +57,27 @@ export function isCatalogModel(provider: string, model: string): boolean {
   return catalogRow(provider, model) !== undefined;
 }
 
+/** agy carries the effort in the slug, and every Camp agent runs at medium (Lime, 2026-12-08):
+ *  a slug at another effort moves to the same model's medium slug when the catalog has one. */
+function atMediumEffort(provider: string, model: string): string {
+  if (provider !== 'antigravity') return model;
+  const p = parts(model);
+  if (!p.effort || p.effort === 'medium') return model;
+  const slug = `${p.family}-medium${p.oneM ? ONE_M : ''}`;
+  const row = catalogRow(provider, slug);
+  return row === undefined ? model : p.label ? row : slug;
+}
+
 /** A retired model's current successor, keeping its effort, 1M window and form where the
- *  catalog offers them; anything else is returned unchanged. */
+ *  catalog offers them, then moved to medium effort on agy; anything else is returned unchanged. */
 export function migrateModel(provider: string, model: string | undefined): string | undefined {
-  if (!model || !isRetiredModel(provider, model)) return model;
+  if (!model) return model;
+  const successor = migrateRetired(provider, model);
+  return atMediumEffort(provider, successor);
+}
+
+function migrateRetired(provider: string, model: string): string {
+  if (!isRetiredModel(provider, model)) return model;
   const p = parts(model);
   const next = retiredFor(provider)![p.family];
   const slug = p.effort ? `${next}-${p.effort}` : next;

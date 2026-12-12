@@ -1,14 +1,22 @@
 'use strict';
 
+require('../test-support/fixture-identity.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
-const asar = require('@electron/asar');
+// The swap tests pack real asar archives, so they need the repo's node_modules linked into this worktree.
+let asar;
+try { asar = require('@electron/asar'); } catch (e) {
+  if (e.code !== 'MODULE_NOT_FOUND') throw e;
+  throw new Error('camp-autobuild.test.cjs needs node_modules linked into this worktree (@electron/asar not found); link the repo\'s node_modules and rerun', { cause: e });
+}
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { stageCampSuite, completeCampMerge } = require('../test-support/camp-merge-suite.cjs');
 
 const { mergeBranch } = loadTs('src/main/campTools.ts');
 const { evaluateAndExecuteFfMerge } = loadTs('src/main/harnessFfMerge.ts');
@@ -31,26 +39,25 @@ function fixture(t) {
   fs.mkdirSync(repo);
   fs.mkdirSync(path.join(stage, 'dist-next'), { recursive: true });
   fs.mkdirSync(builds, { recursive: true });
-  git(repo, 'init', '-b', 'integration');
-  git(repo, 'config', 'user.name', 'Test');
-  git(repo, 'config', 'user.email', 'test@example.com');
+  git(repo, 'init', '-b', 'lime/local');
+  stageCampSuite(repo);
   git(repo, 'commit', '--allow-empty', '-m', 'base');
   git(repo, 'worktree', 'add', '-b', 'worker', worktree);
   const base = git(repo, 'rev-parse', 'HEAD');
-  const image = sha => path.join(builds, 'Camp-' + sha + '.AppImage');
+  const image = sha => path.join(builds, 'PokeCamp-' + sha + '.AppImage');
   fs.writeFileSync(image(base), 'last good package');
   fs.symlinkSync(image(base), launcher);
   return { repo, worktree, stage, installDir, builds, launcher, image, base };
 }
 
-function advance({ repo, worktree }, via) {
+async function advance({ repo, worktree }, via) {
   git(worktree, 'commit', '--allow-empty', '-m', via);
   const options = { repo, worktree, branch: 'worker' };
   const result = via === 'boss'
-    ? mergeBranch({ ...options, target: 'integration' })
-    : evaluateAndExecuteFfMerge({ ...options, target: 'integration', text: '# tests 1\n# pass 1\n# fail 0' });
+    ? mergeBranch({ ...options, target: 'lime/local' })
+    : await completeCampMerge((campSuite) => evaluateAndExecuteFfMerge({ ...options, kind: 'Camp', text: '', campSuite }));
   assert.equal(result.ok, true, JSON.stringify(result));
-  return git(repo, 'rev-parse', 'refs/heads/integration');
+  return git(repo, 'rev-parse', 'refs/heads/lime/local');
 }
 
 function queue(f, packageTip) {
@@ -58,7 +65,7 @@ function queue(f, packageTip) {
   const events = [];
   const mail = [];
   const buildQueue = new CampBuildQueue({
-    repo: f.repo, branch: 'integration', installDir: f.installDir, settleMs,
+    repo: f.repo, installDir: f.installDir, settleMs,
     packageTip, log: event => events.push(event),
     mailBoss: (subject, body) => mail.push({ subject, body })
   });
@@ -72,7 +79,7 @@ async function stageImage(f, embeddedSha) {
   const archive = path.join(f.stage, 'fixture.asar');
   await asar.createPackage(payload, archive);
   // Emulate the AppImage runtime's extraction mode. Any launch attempt fails.
-  fs.writeFileSync(path.join(f.stage, 'dist-next', 'Camp.AppImage'), [
+  fs.writeFileSync(path.join(f.stage, 'dist-next', 'PokeCamp.AppImage'), [
     '#!/bin/sh',
     'set -eu',
     'test "$1" = --appimage-extract',
@@ -102,7 +109,7 @@ test('a Boss merge queues one build and logs the packaged tip and path', async t
     return f.image(sha);
   });
   await buildQueue.poll(0);
-  const tip = advance(f, 'boss');
+  const tip = await advance(f, 'boss');
   await buildQueue.poll(1);
   await buildQueue.poll(settleMs + 1);
   await buildQueue.poll(2 * settleMs);
@@ -118,9 +125,9 @@ test('quick Boss and worker auto-ff merges produce one build of the newest tip',
     return f.image(sha);
   });
   await buildQueue.poll(0);
-  advance(f, 'boss');
+  await advance(f, 'boss');
   await buildQueue.poll(1);
-  const tip = advance(f, 'worker');
+  const tip = await advance(f, 'worker');
   await buildQueue.poll(2);
   await buildQueue.poll(settleMs + 1);
   assert.deepEqual(calls, []);
@@ -136,7 +143,7 @@ test('a failed package keeps the launcher and logs and mails the build failure o
     throw new Error('fixture compiler failure');
   });
   await buildQueue.poll(0);
-  const tip = advance(f, 'boss');
+  const tip = await advance(f, 'boss');
   await buildQueue.poll(1);
   await buildQueue.poll(settleMs + 1);
   await buildQueue.poll(2 * settleMs);
@@ -151,7 +158,7 @@ test('a failed package keeps the launcher and logs and mails the build failure o
 
 test('swap rejects a mismatched asar without repointing or pruning', async t => {
   const f = fixture(t);
-  const tip = advance(f, 'boss');
+  const tip = await advance(f, 'boss');
   const old = ['1', '2', '3'].map(digit => f.image(digit.repeat(40)));
   for (const file of old) fs.writeFileSync(file, 'old package');
   const result = swap(f, tip, await stageImage(f, f.base));
@@ -163,7 +170,7 @@ test('swap rejects a mismatched asar without repointing or pruning', async t => 
 
 test('verified swap repoints the launcher and retains rollback among three packages', async t => {
   const f = fixture(t);
-  const tip = advance(f, 'worker');
+  const tip = await advance(f, 'worker');
   const old = ['1', '2', '3'].map(digit => f.image(digit.repeat(40)));
   for (const file of old) fs.writeFileSync(file, 'old package');
   const unrelated = path.join(f.builds, 'other.AppImage');
@@ -172,18 +179,93 @@ test('verified swap repoints the launcher and retains rollback among three packa
   assert.equal(result.status, 0, result.stderr);
   assert.equal(fs.readlinkSync(f.launcher), f.image(tip));
   assert.equal(fs.readFileSync(f.image(f.base), 'utf8'), 'last good package');
-  assert.equal(fs.readdirSync(f.builds).filter(name => name.startsWith('Camp-')).length, 3);
+  assert.equal(fs.readdirSync(f.builds).filter(name => name.startsWith('PokeCamp-')).length, 3);
   assert.ok(fs.existsSync(unrelated));
 });
 
-test('a build superseded by a merge leaves the launcher on the last good package', async t => {
+test('a build a merge moved past still installs: lime/local contains it', async t => {
   const f = fixture(t);
-  const stale = advance(f, 'boss');
+  const built = await advance(f, 'boss');
+  const archive = await stageImage(f, built);
+  await advance(f, 'worker');
+  const result = swap(f, built, archive, { MD_CAMP_EXPECT_REPO: f.repo });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readlinkSync(f.launcher), f.image(built));
+});
+
+test('a build lime/local no longer contains leaves the launcher on the last good package', async t => {
+  const f = fixture(t);
+  const stale = await advance(f, 'boss');
   const archive = await stageImage(f, stale);
-  advance(f, 'worker');
-  const result = swap(f, stale, archive, { MD_CAMP_EXPECT_REPO: f.repo, MD_CAMP_BRANCH: 'integration' });
+  git(f.repo, 'update-ref', 'refs/heads/lime/local', f.base);
+  const result = swap(f, stale, archive, { MD_CAMP_EXPECT_REPO: f.repo });
   assert.equal(result.status, 75, result.stderr);
   assert.equal(fs.readlinkSync(f.launcher), f.image(f.base));
   assert.deepEqual(fs.readdirSync(f.builds), [path.basename(f.image(f.base))]);
   assert.ok(!fs.readdirSync(f.installDir).some(file => file.startsWith('.swap.')));
+});
+
+test('a lime/local move made by hand outside any harness merge produces one build; the same tip is not built again', async t => {
+  const f = fixture(t);
+  const calls = [];
+  const { buildQueue, events } = queue(f, async sha => {
+    calls.push(sha);
+    fs.writeFileSync(f.image(sha), 'package');
+    fs.rmSync(f.launcher);
+    fs.symlinkSync(f.image(sha), f.launcher);
+    return f.image(sha);
+  });
+  await buildQueue.poll(0);
+  git(f.worktree, 'commit', '--allow-empty', '-m', 'by hand');
+  git(f.repo, 'merge', '--ff-only', 'worker');
+  const tip = git(f.repo, 'rev-parse', 'refs/heads/lime/local');
+  await buildQueue.poll(1);
+  await buildQueue.poll(settleMs + 1);
+  await buildQueue.poll(5 * settleMs);
+  await buildQueue.poll(9 * settleMs);
+  assert.deepEqual(calls, [tip]);
+  assert.equal(events.filter(e => e.kind === 'build-done').length, 1);
+});
+
+test('autobuild refuses an INSTALL_DIR ending in builds instead of nesting builds/builds', t => {
+  const f = fixture(t);
+  const sha = f.base;
+  const res = spawnSync('bash', [buildScript, 'autobuild', f.repo, sha, f.builds], { encoding: 'utf8' });
+  assert.equal(res.status, 2, res.stderr);
+  assert.match(res.stderr, /builds/);
+  assert.equal(fs.existsSync(path.join(f.builds, 'builds')), false);
+  assert.equal(fs.readlinkSync(f.launcher), f.image(f.base));
+});
+
+test('autobuild resolves a short SHA to the full commit and builds it', t => {
+  const f = fixture(t);
+  git(f.worktree, 'commit', '--allow-empty', '-m', 'short sha tip');
+  git(f.repo, 'merge', '--ff-only', 'worker');
+  const tip = git(f.repo, 'rev-parse', 'refs/heads/lime/local');
+  const bin = path.join(path.dirname(f.repo), 'bin');
+  const marker = path.join(path.dirname(f.repo), 'npm-ran');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'npm'), '#!/bin/sh\necho "$PWD" > "$FAKE_NPM_MARK"\nexit 9\n', { mode: 0o755 });
+  const res = spawnSync('bash', [buildScript, 'autobuild', f.repo, tip.slice(0, 9), f.installDir], {
+    encoding: 'utf8',
+    env: { ...process.env, PATH: bin + path.delimiter + process.env.PATH, TMPDIR: path.dirname(f.repo), FAKE_NPM_MARK: marker }
+  });
+  assert.equal(res.status, 9, res.stderr);
+  assert.ok(fs.existsSync(marker), 'the short SHA never reached the build step');
+  assert.equal(fs.readlinkSync(f.launcher), f.image(f.base));
+});
+
+test('autobuild says why it refuses a SHA that matches no commit, instead of exiting silently', t => {
+  const f = fixture(t);
+  const res = spawnSync('bash', [buildScript, 'autobuild', f.repo, '1234567', f.installDir], { encoding: 'utf8' });
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /1234567/);
+  assert.equal(fs.readlinkSync(f.launcher), f.image(f.base));
+});
+
+test('autobuild says why it refuses a SHA that is not hex, instead of exiting silently', t => {
+  const f = fixture(t);
+  const res = spawnSync('bash', [buildScript, 'autobuild', f.repo, 'lime/local', f.installDir], { encoding: 'utf8' });
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /lime\/local/);
 });

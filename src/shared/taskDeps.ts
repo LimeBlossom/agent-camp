@@ -1,5 +1,5 @@
 /**
- * Dependency resolution and validation for Camp tasks.
+ * Dependency resolution and validation for Poke Camp tasks.
  *
  * Rules:
  * - A card whose dependsOn contains any card not done must not wake or start its assignee.
@@ -15,6 +15,8 @@ export interface TaskLike {
   status?: string;
   assignee?: string;
   dependsOn?: string[];
+  /** A worker's card park (shared/waitingOn.ts): an edge like dependsOn for cycle detection. */
+  workerWait?: { kind?: string; id?: string };
 }
 
 export interface DependencyValidation {
@@ -64,15 +66,22 @@ export function validateDependencies(
 
   // 3. Cycle detection
   // Build adjacency list: node -> array of dependency IDs
+  // A worker park is an edge only while the parked card and its target are both open (same rule as cardWaitTargets).
+  const openIds = new Set<string>();
+  for (const t of allTasks) if (t && typeof t.id === 'string' && t.status !== 'done') openIds.add(t.id);
+  const parkEdge = (t: { id?: unknown; status?: unknown; workerWait?: { kind?: unknown; id?: unknown } } | undefined): string[] => {
+    const w = t?.workerWait;
+    return t && t.status !== 'done' && w?.kind === 'card' && typeof w.id === 'string' && openIds.has(w.id) ? [w.id] : [];
+  };
   const adj = new Map<string, string[]>();
   for (const t of allTasks) {
     if (t && typeof t.id === 'string') {
-      adj.set(t.id, Array.isArray(t.dependsOn) ? [...t.dependsOn] : []);
+      adj.set(t.id, [...(Array.isArray(t.dependsOn) ? t.dependsOn : []), ...parkEdge(t)]);
     }
   }
 
   if (taskId) {
-    adj.set(taskId, [...dependsOn]);
+    adj.set(taskId, [...dependsOn, ...parkEdge(allTasks.find((x) => x && x.id === taskId))]);
   }
 
   const visited = new Set<string>();
@@ -133,22 +142,33 @@ export function getUnmetDependencies(
     return [];
   }
 
-  const taskMap = new Map<string, TaskLike>();
-  for (const t of allTasks) {
-    if (t && typeof t.id === 'string') {
-      taskMap.set(t.id, t);
-    }
-  }
-
   const unmet: string[] = [];
   for (const depId of task.dependsOn) {
-    const depTask = taskMap.get(depId);
+    const depTask = ledgerIndex(allTasks).get(depId);
     if (!depTask || depTask.status !== 'done') {
       unmet.push(depId);
     }
   }
 
   return unmet;
+}
+
+/** id -> card for one ledger array. The ledger reader hands back the same array until tasks.json
+ *  changes, so keying on the array makes a write the invalidation: one build per ledger version,
+ *  not one per card per caller. A card's status is read live off the indexed object; an array that
+ *  grew or shrank in place is rebuilt (length check). Counted so a test can see a bypass. */
+const ledgerIndexes = new WeakMap<readonly TaskLike[], { length: number; byId: Map<string, TaskLike> }>();
+export const ledgerIndexStats = { builds: 0 };
+function ledgerIndex(allTasks: readonly TaskLike[]): Map<string, TaskLike> {
+  const hit = ledgerIndexes.get(allTasks);
+  if (hit && hit.length === allTasks.length) return hit.byId;
+  const byId = new Map<string, TaskLike>();
+  for (const t of allTasks) {
+    if (t && typeof t.id === 'string') byId.set(t.id, t);
+  }
+  ledgerIndexStats.builds++;
+  ledgerIndexes.set(allTasks, { length: allTasks.length, byId });
+  return byId;
 }
 
 /**

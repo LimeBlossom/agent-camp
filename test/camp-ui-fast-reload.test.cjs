@@ -262,6 +262,8 @@ test('PTY survival: live PTY session remains active in ptyManager across window 
   assert.equal(writeRes.ok, true, 'write to surviving PTY must succeed');
 });
 
+const PTY_EXIT_WAIT_MS = 10000;
+const PTY_EXIT_POLL_MS = 20;
 test('PTY teardown isolation: killByOwner only targets closed window, not surviving sessions', async (t) => {
   const mgr = new PtyManager();
   const wc1 = { id: 1, isDestroyed: () => false, send: () => {} };
@@ -282,8 +284,13 @@ test('PTY teardown isolation: killByOwner only targets closed window, not surviv
   // Close wc1:
   mgr.killByOwner(wc1);
 
-  // Allow asynchronous process kill to complete
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  // killByOwner signals the process; the session leaves the map only when node-pty's
+  // onExit runs (that is where teardown lives). A fixed sleep raced that exit under
+  // full-suite load, so wait for the exit itself, bounded by a generous deadline.
+  const deadline = Date.now() + PTY_EXIT_WAIT_MS;
+  while (mgr.list().some((s) => s.id === 'pty-1') && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, PTY_EXIT_POLL_MS));
+  }
 
   // wc2's session must survive
   const remaining = mgr.list();

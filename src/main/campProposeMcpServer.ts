@@ -1,5 +1,5 @@
 /**
- * Stdio MCP server that lets ordinary Claude Code sessions propose Camp cards
+ * Stdio MCP server that lets ordinary Claude Code sessions propose Poke Camp cards
  * (cardProposals.ts). Runs under plain node from the user MCP config, so it must not import
  * electron. HIVE_ROOT names the hive; the session's cwd is recorded as the proposal's source.
  * Newline-delimited JSON-RPC.

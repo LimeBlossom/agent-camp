@@ -5,16 +5,10 @@
  */
 import { useEffect, useState } from 'react';
 import type { CodexLimits } from '../../../preload';
-import { formatResetUseBy, usageChipStyle } from './usageChipStyle';
+import { formatResetUseBy, usageChipStyle, usageColorForRemaining } from './usageChipStyle';
 
 const POLL_MS = 30_000;
 type Bucket = NonNullable<CodexLimits['fiveHour']>;
-
-function colourFor(percent: number): string {
-  if (percent >= 90) return 'var(--cth-danger)';
-  if (percent >= 75) return 'var(--cth-warn)';
-  return 'var(--cth-ink-500)';
-}
 
 /** "45m", "2h 10m", "3d 4h". */
 function span(ms: number): string {
@@ -41,7 +35,7 @@ function Segment({ label, bucket }: { label: string; bucket?: Bucket }) {
   const pct = Math.round(bucket.percent);
   const reset = untilReset(bucket);
   return (
-    <span style={{ color: colourFor(pct) }}>
+    <span style={{ color: usageColorForRemaining(100 - pct) }}>
       {label} {pct}%
       {reset && <span style={{ color: 'var(--cth-ink-500)' }}> ({reset})</span>}
     </span>

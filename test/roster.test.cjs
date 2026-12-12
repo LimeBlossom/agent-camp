@@ -190,3 +190,19 @@ test('queues and selection round-trip, and a bad queues field degrades to empty'
   assert.deepEqual(coerced.queues, {});
   assert.equal(coerced.selectedId, null);
 });
+
+test('reading the roster moves a worker out of a merge target into its scratch folder', (t) => {
+  const home = tmpHome();
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const gt = path.join(home, 'GameDev', 'GravityTactics');
+  fs.writeFileSync(rosterPath(home), JSON.stringify(snapshot(
+    [{ id: 'god', isGod: true, cwd: gt }, { id: 'froakie', cwd: gt }],
+    { restorable: [{ id: 'grookey', cwd: path.join(gt, 'Assets') }], archived: [{ id: 'old', cwd: gt }] }
+  )));
+  const store = new RosterStore(() => home, () => ({ repos: [gt], scratchRoot: path.join(home, 'scratch') }));
+  const r = store.read();
+  assert.equal(r.agents[0].cwd, gt);
+  assert.equal(r.agents[1].cwd, path.join(home, 'scratch', 'froakie'));
+  assert.equal(r.restorable[0].cwd, path.join(home, 'scratch', 'grookey'));
+  assert.equal(r.archived[0].cwd, path.join(home, 'scratch', 'old'));
+});

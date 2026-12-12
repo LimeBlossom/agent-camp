@@ -1,7 +1,7 @@
 'use strict';
 
-// camp-model-top-tier: a "top" tier above strong that only a hard card
-// reaches, after a quality send-back or when its assignee escalates. Fable effort caps at high.
+// camp-model-top-tier (Lime 2026-11-21): a "top" tier above strong that only a hard card
+// reaches, after a quality send-back or when its assignee escalates.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -12,8 +12,6 @@ const {
   resolveAgentWalk, agentTierOf, planTierMigration, withTopTier, cardEscalation
 } = loadTs('src/shared/modelTiers.ts');
 const { pickAgentEntry, escalationLedger } = loadTs('src/main/tierPick.ts');
-const { difficultyEffort, ledgerEffort } = loadTs('src/shared/difficulty.ts');
-const { FABLE_MAX_EFFORT } = loadTs('src/shared/effort.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 
 const NOW = Date.parse('2026-11-21T12:00:00Z');
@@ -46,10 +44,8 @@ test('a stored config without top parses and validates with an empty top list', 
   const v = validateModelTiers(old);
   assert.equal(v.ok, true);
   assert.deepEqual(v.tiers.top, []);
-  const both = validateModelTiers({ top: [FABLE], strong: [FABLE] });
-  assert.equal(both.ok, false);
-  assert.match(both.reason, /in both top and strong/);
-  assert.deepEqual(parseModelTiers({ top: [FABLE], strong: [FABLE, OPUS] }).strong, [OPUS], 'a model in top and strong keeps top');
+  assert.equal(validateModelTiers({ top: [FABLE], strong: [FABLE] }).ok, true);
+  assert.deepEqual(parseModelTiers({ top: [FABLE], strong: [FABLE, OPUS] }).strong, [FABLE, OPUS], 'a model in top and strong stays in both');
 });
 
 test('the config migration gives an existing modelTiers an empty top list and leaves the rest alone', () => {
@@ -74,11 +70,11 @@ test('an agent never sits on top: a stored top or a top engine reads as strong',
 
 // Step 2: the escalation walk.
 
-test('a hard card walks strong down without top; escalated, it starts on top', () => {
-  assert.deepEqual(tierWalk('medium', 'hard'), ['strong', 'medium', 'light']);
-  assert.deepEqual(tierWalk('strong', 'hard'), ['strong', 'medium', 'light']);
-  assert.deepEqual(tierWalk('medium', 'hard', SEND_BACK), ['top', 'strong', 'medium', 'light']);
-  assert.deepEqual(tierWalk('light', 'hard', SELF), ['top', 'strong', 'medium', 'light']);
+test('a hard card walks strong; escalated to top, it falls back only to strong', () => {
+  assert.deepEqual(tierWalk('medium', 'hard'), ['strong']);
+  assert.deepEqual(tierWalk('strong', 'hard'), ['strong']);
+  assert.deepEqual(tierWalk('medium', 'hard', SEND_BACK), ['top', 'strong']);
+  assert.deepEqual(tierWalk('light', 'hard', SELF), ['top', 'strong']);
 });
 
 test('no walk without escalation ever includes top, whatever the difficulty or agent tier', () => {
@@ -90,23 +86,24 @@ test('no walk without escalation ever includes top, whatever the difficulty or a
   assert.deepEqual(tierWalk('strong', 'easy'), ['light', 'medium', 'strong']);
 });
 
-test('cardEscalation: only a hard card escalates, by send-back or by its assignee', () => {
+test('cardEscalation: only an explicit escalation with a reason escalates', () => {
   assert.equal(cardEscalation({ difficulty: 'hard' }), undefined);
   assert.equal(cardEscalation({ difficulty: 'hard', sendBacks: 0 }), undefined);
-  assert.deepEqual(cardEscalation({ difficulty: 'hard', sendBacks: 2 }), { reason: 'send-back', detail: '2 send-backs' });
-  assert.deepEqual(cardEscalation({ difficulty: 'hard', sendBacks: 1 }), { reason: 'send-back', detail: '1 send-back' });
+  assert.equal(cardEscalation({ difficulty: 'hard', sendBacks: 2 }), undefined, 'a count alone never escalates');
+  assert.deepEqual(cardEscalation({ difficulty: 'hard', sendBacks: 1, escalation: { reason: 'wrong approach', source: 'send-back', by: 'god', at: 'x', step: 1 } }), { reason: 'send-back', detail: 'wrong approach' });
   assert.deepEqual(
-    cardEscalation({ difficulty: 'hard', escalation: { reason: 'needs a proof Opus keeps fumbling', by: 'birch', at: 'x' } }),
+    cardEscalation({ difficulty: 'hard', escalation: { reason: 'needs a proof Opus keeps fumbling', by: 'bulbasaur', at: 'x', step: 1 } }),
     { reason: 'self', detail: 'needs a proof Opus keeps fumbling' }
   );
-  assert.equal(cardEscalation({ difficulty: 'hard', sendBacks: 1, escalation: { reason: 'r', by: 'b', at: 'x' } }).reason, 'send-back', 'a send-back is named first');
+  assert.equal(cardEscalation({ difficulty: 'hard', sendBacks: 1, escalation: { reason: 'r', by: 'b', at: 'x', step: 1 } }).reason, 'self', 'a worker escalation stays self after a send-back');
+  assert.equal(cardEscalation({ difficulty: 'hard', escalation: { reason: 'old', by: 'god', at: 'x', source: 'send-back' } }), undefined, 'a step-less legacy escalation has expired');
   assert.equal(cardEscalation({ difficulty: 'normal', sendBacks: 3 }), undefined);
-  assert.equal(cardEscalation({ sendBacks: 3, escalation: { reason: 'r' } }), undefined);
+  assert.equal(cardEscalation({ sendBacks: 3, escalation: { reason: ' ' } }), undefined);
 });
 
 test('an escalated hard card picks Fable first, then Astra, then falls to strong', () => {
   const walk = resolveAgentWalk({ tiers: LISTS, agentTier: 'medium', difficulty: 'hard', escalation: SEND_BACK, nowMs: NOW });
-  assert.deepEqual(models(walk), ['claude-fable-5-2', 'gpt-6.2-astra', 'claude-opus-5-5', 'gpt-6.2-sol', 'claude-sonnet-5-5', 'Gemini 3.8 Flash (High)']);
+  assert.deepEqual(models(walk), ['claude-fable-5-2', 'gpt-6.2-astra', 'claude-opus-5-5', 'gpt-6.2-sol']);
   assert.deepEqual(walk.escalated, SEND_BACK);
   const p = pickAgentEntry({ walk, candidateOf: cand, readings: {}, nowMs: NOW });
   assert.equal(p.entry.model, 'claude-fable-5-2');
@@ -128,18 +125,13 @@ test('an unescalated hard card never reaches top, not even when strong is full',
 
 test('widening for an agent that can run nothing on its walk never adds top', () => {
   const walk = resolveAgentWalk({
-    tiers: LISTS, agentTier: 'light', difficulty: 'easy', nowMs: NOW,
+    // The Boss on light: a worker's walk already covers every agent tier, so only the Boss can widen.
+    tiers: LISTS, agentTier: 'light', isGod: true, nowMs: NOW,
     exclusion: (e) => (e.provider === 'antigravity' ? 'no agy' : null)
   });
   assert.ok(walk.widened);
   assert.ok(!walk.tiers.includes('top'));
   assert.ok(!models(walk).some((m) => m === 'claude-fable-5-2' || m === 'gpt-6.2-astra'));
-});
-
-test('escalation passed for a non-hard card is ignored by the walk', () => {
-  const walk = resolveAgentWalk({ tiers: LISTS, agentTier: 'medium', difficulty: 'normal', escalation: SEND_BACK, nowMs: NOW });
-  assert.ok(!walk.tiers.includes('top'));
-  assert.equal(walk.escalated, undefined);
 });
 
 // Step 5: the agent-pick ledger row says when top was used because of escalation, and why.
@@ -154,49 +146,42 @@ test('escalationLedger names the reason only when the pick landed on top', () =>
   assert.deepEqual(escalationLedger(plain, pickAgentEntry({ walk: plain, candidateOf: cand, readings: {}, nowMs: NOW })), {});
 });
 
-// Step 4: Fable runs at high at most.
-
-test('Fable is capped at high effort; other Claude models keep xhigh on hard cards', () => {
-  assert.equal(FABLE_MAX_EFFORT, 'high');
-  assert.equal(difficultyEffort('hard', 'claude', 'claude-fable-5-2', undefined), 'high');
-  assert.equal(difficultyEffort('hard', 'claude', 'claude-fable-5-2', 'max'), 'high');
-  assert.equal(difficultyEffort(undefined, 'claude', 'claude-fable-5-2', 'xhigh'), 'high');
-  assert.equal(difficultyEffort('normal', 'claude', 'claude-fable-5-2', 'low'), 'low');
-  assert.equal(difficultyEffort('easy', 'claude', 'claude-fable-5-2', 'max'), 'medium');
-  assert.equal(difficultyEffort('hard', 'claude', 'claude-opus-5-5', undefined), 'xhigh');
-  assert.equal(ledgerEffort('hard', 'claude', 'claude-fable-5-2', 'max'), 'high');
-});
-
 // Step 3: a worker escalates its own hard card, with a reason the Boss sees.
 
-const card = (extra = {}) => ({ id: 'c', title: 'T', status: 'doing', assignee: 'birch', dependsOn: [], difficulty: 'hard', ...extra });
-const worker = (tasks, body) => planTaskMessage({ act: 'task-patch', body, sender: 'birch', isBoss: false, tasks, now: '2026-11-21T12:00:00Z' });
+const card = (extra = {}) => ({ id: 'c', title: 'T', status: 'doing', assignee: 'bulbasaur', dependsOn: [], difficulty: 'hard', ...extra });
+const worker = (tasks, body) => planTaskMessage({ act: 'task-patch', body, sender: 'bulbasaur', isBoss: false, tasks, now: '2026-11-21T12:00:00Z' });
 
 test('a worker escalates its hard card: the card records who, when and why, and the notes say so', () => {
   const p = worker([card({ notes: 'earlier' })], { id: 'c', escalate: { reason: 'the solver needs a proof Opus keeps fumbling' } });
   assert.equal(p.ok, true, p.reason);
-  assert.deepEqual(p.patch.escalation, { reason: 'the solver needs a proof Opus keeps fumbling', by: 'birch', at: '2026-11-21T12:00:00Z' });
-  assert.deepEqual(p.patch.escalationHistory, [{ who: 'birch', when: '2026-11-21T12:00:00Z', reason: 'the solver needs a proof Opus keeps fumbling' }]);
+  assert.deepEqual(p.patch.escalation, { reason: 'the solver needs a proof Opus keeps fumbling', by: 'bulbasaur', at: '2026-11-21T12:00:00Z', step: 1 });
+  assert.deepEqual(p.patch.escalationHistory, [{ who: 'bulbasaur', when: '2026-11-21T12:00:00Z', reason: 'the solver needs a proof Opus keeps fumbling' }]);
   assert.match(p.patch.notes, /^earlier\n.*escalated to top.*the solver needs a proof Opus keeps fumbling/);
   assert.equal('escalate' in p.patch, false, 'the request field is not stored raw');
   assert.deepEqual(cardEscalation({ ...card(), ...p.patch }), { reason: 'self', detail: 'the solver needs a proof Opus keeps fumbling' });
 });
 
-test('escalation needs a reason and a hard card', () => {
+test('escalation needs a reason', () => {
   const none = worker([card()], { id: 'c', escalate: { reason: '  ' } });
   assert.equal(none.ok, false);
   assert.match(none.reason, /escalate needs a reason/);
   const bare = worker([card()], { id: 'c', escalate: true });
   assert.equal(bare.ok, false);
-  const normal = worker([card({ difficulty: 'normal' })], { id: 'c', escalate: { reason: 'hard' } });
-  assert.equal(normal.ok, false);
-  assert.match(normal.reason, /only a hard card escalates/);
 });
 
 test('a second escalation appends to the history', () => {
-  const prior = { reason: 'first', by: 'birch', at: 'a' };
-  const p = worker([card({ escalation: prior, escalationHistory: [{ who: 'birch', when: 'a', reason: 'first' }] })], { id: 'c', escalate: { reason: 'second' } });
+  const prior = { reason: 'first', by: 'bulbasaur', at: 'a' };
+  const p = worker([card({ escalation: prior, escalationHistory: [{ who: 'bulbasaur', when: 'a', reason: 'first' }] })], { id: 'c', escalate: { reason: 'second' } });
   assert.equal(p.ok, true, p.reason);
   assert.equal(p.patch.escalationHistory.length, 2);
   assert.equal(p.patch.escalation.reason, 'second');
+});
+
+test('a model in top and strong runs once on a walk, at its first place', () => {
+  const ASTRA = { provider: 'codex', model: 'gpt-6.2-astra' };
+  const tiers = parseModelTiers({ top: [ASTRA, FABLE], strong: [FABLE, OPUS], medium: [], light: [] });
+  const hard = resolveAgentWalk({ tiers, agentTier: 'medium', difficulty: 'hard', nowMs: NOW });
+  assert.deepEqual(hard.walk.map((w) => w.entry.model), ['claude-fable-5-2', 'claude-opus-5-5']);
+  const escalated = resolveAgentWalk({ tiers, agentTier: 'medium', difficulty: 'hard', escalation: SEND_BACK, nowMs: NOW });
+  assert.deepEqual(escalated.walk.map((w) => w.entry.model), ['gpt-6.2-astra', 'claude-fable-5-2', 'claude-opus-5-5']);
 });

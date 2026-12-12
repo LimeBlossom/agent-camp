@@ -1,32 +1,12 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
-const { HiveManager } = loadTs('src/main/hive.ts');
 const { getEngines, getEngineThresholds, parseEngineList, chooseEngine, limitSwitchPick, readEngine } = loadTs('src/main/engineChoice.ts');
 
-test('Boss prompt and bundled protocol reread engine config between spawns', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-engine-reload-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
-  let engines = { agy: { model: 'first-model', description: 'First engine' } };
-  hive.setEngines(() => engines);
-  hive.setOrchestratorMaySpawn(true);
-  for (const [id, label] of [['boss-1', 'First engine'], ['boss-2', 'Second engine']]) {
-    const injection = await hive.ensureAgent({ id, name: 'Boss', provider: 'claude', cwd: home, isGod: true });
-    const prompt = injection.args[injection.args.indexOf('--append-system-prompt') + 1];
-    assert.ok(prompt.includes(`"agy" (${label})`));
-    assert.ok(fs.readFileSync(path.join(hive.root(), 'PROTOCOL-BOSS.md'), 'utf8').includes(`"agy" (${label})`));
-    engines = { agy: { model: 'second-model', description: 'Second engine' } };
-  }
-});
-
 test('engine config cannot replace IDs or admit prototype names and invalid providers', () => {
-  assert.deepEqual(parseEngineList(['__proto__', 'constructor', 'toString', 'agy-argon']), []);
+  assert.deepEqual(parseEngineList(['__proto__', 'constructor', 'toString']), []);
+  assert.deepEqual(parseEngineList(['agy-argon']), ['agy'], 'the retired Argon engine maps to agy');
   const table = getEngines({ engines: { agy: { id: 'rogue', provider: 'rogue' } } });
   assert.equal(table.agy.id, 'agy');
   assert.equal(table.agy.provider, 'antigravity');

@@ -1,11 +1,27 @@
 /**
  * A card's priority. tasks.json stores only these words: openCards ranks by them, and a
- * number on disk used to rank as medium whatever it meant.
+ * number on disk used to rank as medium whatever it meant. "next" outranks high and is
+ * set only at Lime's request; no number ever reads as it.
  */
-export const TASK_PRIORITIES = ['high', 'medium', 'low'] as const;
+export const TASK_PRIORITIES = ['next', 'high', 'medium', 'low'] as const;
 export type TaskPriority = (typeof TASK_PRIORITIES)[number];
 
 export const DEFAULT_PRIORITY: TaskPriority = 'medium';
+
+/** The levels a worker may name. */
+export const AGENT_PRIORITIES: readonly TaskPriority[] = TASK_PRIORITIES.filter((p) => p !== 'next');
+
+export const NEXT_PRIORITY_REFUSAL = `priority "next" is set only at Lime's request, by Lime, the Boss or a card proposal; use ${AGENT_PRIORITIES.join(', ')}`;
+
+export function isNextPriority(p: unknown): boolean {
+  return typeof p === 'string' && p.trim().toLowerCase() === 'next';
+}
+
+/** The level a card the harness files from another card takes: next does not carry over. */
+export function inheritedPriority(p: unknown): TaskPriority {
+  const level = priorityLevel(p);
+  return level === 'next' ? 'high' : level;
+}
 
 const HIGH_FROM = 4;
 const LOW_UP_TO = 2;
@@ -25,16 +41,23 @@ export function priorityLevel(p: unknown): TaskPriority {
   return DEFAULT_PRIORITY;
 }
 
-/** Sort key: high first. */
+/** Sort key: next first, then high. */
 export function priorityRank(p: unknown): number {
   return TASK_PRIORITIES.indexOf(priorityLevel(p));
 }
 
 const MIN_DOTS = 1;
 const MAX_DOTS = 5;
-const DOTS: Record<TaskPriority, number> = { high: MAX_DOTS, medium: 3, low: MIN_DOTS };
+/** One dot past the 1-5 scale: only the word "next" reaches it. */
+export const NEXT_DOTS = MAX_DOTS + 1;
+const DOTS: Record<TaskPriority, number> = { next: NEXT_DOTS, high: MAX_DOTS, medium: 3, low: MIN_DOTS };
 
-/** Dots on the kanban's 1 (lowest) to 5 (highest) scale. A number keeps its own count. */
+/** The level a dot count on the kanban stands for. */
+export function priorityOfDots(dots: number): TaskPriority {
+  return dots >= NEXT_DOTS ? 'next' : priorityLevel(dots);
+}
+
+/** Dots on the kanban's 1 (lowest) to 5 (highest) scale, 6 for next. A number keeps its own count. */
 export function priorityDots(p: unknown): number {
   if (typeof p === 'number' && Number.isFinite(p)) return Math.max(MIN_DOTS, Math.min(MAX_DOTS, Math.round(p)));
   return DOTS[priorityLevel(p)];

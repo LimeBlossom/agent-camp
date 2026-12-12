@@ -5,6 +5,7 @@
 // `codex app-server` query fails, and says why in its tooltip.
 
 const test = require('node:test');
+const { after } = test;
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -54,8 +55,14 @@ const titleOf = (html) => (html.match(/title="([^"]*)"/) || [])[1] || '';
 
 const NOW = Date.parse('2026-11-16T18:00:00Z');
 
+const limitsJsonRuntimes = [];
+after(() => {
+  for (const dir of limitsJsonRuntimes) fs.rmSync(dir, { recursive: true, force: true });
+});
+
 function withLimitsJson(body) {
   const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'md-resets-detail-'));
+  limitsJsonRuntimes.push(runtime);
   const dir = path.join(runtime, 'cc-usage');
   fs.mkdirSync(dir);
   const p = path.join(dir, 'limits.json');
@@ -230,11 +237,29 @@ test('after an app-server failure the reader keeps the last known reset credits 
   assert.equal(first.appServerError, undefined);
 
   fail = true;
+  // A rollout written after the last good app-server reading wins the fallback.
+  const newer = JSON.parse(fs.readFileSync(path.join(user, 'sessions', recentDateDirs(now)[0], 'rollout-a.jsonl'), 'utf8'));
+  newer.timestamp = new Date(Date.now() + 60_000).toISOString();
+  fs.writeFileSync(path.join(user, 'sessions', recentDateDirs(now)[0], 'rollout-b.jsonl'), JSON.stringify(newer) + '\n');
   const second = await reader.readWithAppServer(now + 60_000);
   assert.equal(second.fiveHour.percent, 55, 'usage still comes from the rollouts');
   assert.equal(second.credits.availableCount, 2, 'last known credits survive the failure');
   assert.ok(second.creditsAt, 'carried credits are stamped with when they were read');
   assert.match(second.appServerError, /ENOENT/);
+});
+
+test('an app-server reading whose window reset time has passed reads 0, not the stale percent', async (t) => {
+  const now = Date.parse('2026-10-01T12:00:00Z');
+  const user = rolloutHome(t, now);
+  const reader = new CodexLimitsReader(user, () => null, { spawnFn: () => new FakeAppServer() });
+  const before = await reader.readWithAppServer(now);
+  const resetAt = Math.max(before.fiveHour.resetsAt, before.weekly.resetsAt) * 1000;
+  assert.ok(before.fiveHour.percent > 0 || before.weekly.percent > 0, 'fixture has usage to go stale');
+  const after = await reader.readWithAppServer(resetAt + 1000);
+  for (const b of [after.fiveHour, after.weekly]) {
+    assert.equal(b.percent, 0);
+    assert.equal(b.reset, true);
+  }
 });
 
 test('an app-server failure with no earlier reading leaves credits unknown, with the reason', async (t) => {

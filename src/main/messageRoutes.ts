@@ -1,11 +1,11 @@
 import type { HarnessConfig } from './config';
 
 /**
- * Message routing map for Camp engine notices and automated dispatches.
+ * Message routing map for Poke Camp engine notices and automated dispatches.
  *
  * All route keys are optional; when omitted or set to 'god', they resolve to
  * the god/orchestrator agent ID on the floor (e.g. 'god' or 'michael-xxx').
- * Configured recipients can be agent IDs (e.g. 'birch', 'quince') or
+ * Configured recipients can be agent IDs (e.g. 'bulbasaur', 'quaxly') or
  * aliases ('god', 'boss', 'human').
  */
 export interface MessageRoutesConfig {

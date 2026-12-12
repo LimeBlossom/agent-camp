@@ -15,7 +15,8 @@ const {
   UNITY_MACHINE_INSTANCE_LIMIT
 } = loadTs('src/main/unityBroker.ts');
 
-const linuxOnly = { skip: process.platform !== 'linux', timeout: 10_000 };
+const WAIT_RAN_CEILING_MS = 60_000;
+const linuxOnly = { skip: process.platform !== 'linux' };
 
 function tmp(prefix) { return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix))); }
 
@@ -56,6 +57,9 @@ function harness(t, deps = {}) {
     startDisplay: async () => ({ display: 42, socket: '/nonexistent/X42', stop: async () => {} }),
     now: () => clock.now,
     unityProcesses: () => [],
+    // Pinned so a loaded or low-memory test machine cannot defer a run the test expects to start.
+    readMeminfo: () => 'MemAvailable:   67108864 kB\n',
+    readMemoryPressure: () => 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n',
     ...deps
   });
   let n = 0;
@@ -66,7 +70,10 @@ function harness(t, deps = {}) {
   };
   const ranCount = () => (fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8').trim().split('\n').length : 0);
   const waitRan = async (k) => {
-    for (let i = 0; i < 200 && ranCount() < k; i++) await new Promise((r) => setTimeout(r, 10));
+    // Spawning the stand-in Unity takes seconds on a loaded machine (full suite, load 30+); wait for
+    // the marker itself, with a ceiling only to turn a real hang into a failure.
+    const deadline = Date.now() + WAIT_RAN_CEILING_MS;
+    while (ranCount() < k && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
     assert.equal(ranCount(), k, `${k} Unity runs started`);
   };
   const letGo = () => fs.writeFileSync(release, '');
@@ -113,7 +120,7 @@ test('the cap is read at each request, so a config change applies with no restar
 });
 
 test('Unity already running on the machine (the editor included) defers a run that would make 4', linuxOnly, async (t) => {
-  const procs = { list: [{ pid: 100, projectPath: '/home/user/GameA' }, { pid: 101, projectPath: '/other/agent/proj' }] };
+  const procs = { list: [{ pid: 100, projectPath: '/lime/WWR' }, { pid: 101, projectPath: '/other/agent/proj' }] };
   const h = harness(t, { agentCooldownSec: () => 0, unityProcesses: () => procs.list });
   const p1 = h.broker.handle('a1', h.request('a1', h.projects[0]));
   await h.waitRan(1);
@@ -129,7 +136,7 @@ test('Unity already running on the machine (the editor included) defers a run th
 });
 
 test('with one outside Unity the machine limit still allows both agent slots', linuxOnly, async (t) => {
-  const h = harness(t, { agentCooldownSec: () => 0, unityProcesses: () => [{ pid: 100, projectPath: '/home/user/GameA' }] });
+  const h = harness(t, { agentCooldownSec: () => 0, unityProcesses: () => [{ pid: 100, projectPath: '/lime/WWR' }] });
   const p1 = h.broker.handle('a1', h.request('a1', h.projects[0]));
   const p2 = h.broker.handle('a2', h.request('a2', h.projects[1]));
   await h.waitRan(2);
@@ -145,6 +152,7 @@ test('a second request from the same agent inside the cooldown defers, naming th
   assert.equal(first.result.ok, true);
   h.clock.now += 100_000;
   const f2 = h.request('a1', h.projects[1]);
+  h.request('a3', h.projects[3]); // another agent is waiting, so the cooldown holds
   const second = await h.broker.handle('a1', f2);
   assert.equal(second.status, 'deferred');
   assert.match(second.reason, /cooldown/);
@@ -158,11 +166,105 @@ test('a second request from the same agent inside the cooldown defers, naming th
   assert.equal(third.result.ok, true);
 });
 
+test('the cooldown is skipped when nobody else is waiting and a slot is free', linuxOnly, async (t) => {
+  const h = harness(t);
+  h.letGo();
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).result.ok, true);
+  h.clock.now += 10_000;
+  const second = await h.broker.handle('a1', h.request('a1', h.projects[1]));
+  assert.equal(second.status, 'done');
+  assert.equal(second.result.ok, true);
+});
+
+test('a queued preflight request keeps the cooldown; a claimed one does not', linuxOnly, async (t) => {
+  const h = harness(t);
+  h.letGo();
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).result.ok, true);
+  h.clock.now += 10_000;
+  const pre = path.join(h.hive, 'unity-preflight', 'requests');
+  fs.mkdirSync(path.join(pre, '.running'), { recursive: true });
+  fs.writeFileSync(path.join(pre, '.running', 'r1.json'), '{}');
+  fs.writeFileSync(path.join(pre, 'r2.json'), '{}');
+  const held = await h.broker.handle('a1', h.request('a1', h.projects[1]));
+  assert.equal(held.status, 'deferred');
+  assert.match(held.reason, /cooldown/);
+  fs.rmSync(path.join(pre, 'r2.json'));
+  const ok = await h.broker.handle('a1', h.request('a1', h.projects[1]));
+  assert.equal(ok.result.ok, true);
+});
+
+test('another agent whose only request is claimed into .running/ is not waiting, so the cooldown is skipped', linuxOnly, async (t) => {
+  const h = harness(t);
+  h.letGo();
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).result.ok, true);
+  const running = path.join(h.hive, 'agents', 'a2', 'unity-requests', '.running');
+  fs.mkdirSync(running, { recursive: true });
+  fs.writeFileSync(path.join(running, 'r99.json'), JSON.stringify({ project: h.projects[2], args: ['-quit'] }));
+  h.clock.now += 10_000;
+  const second = await h.broker.handle('a1', h.request('a1', h.projects[1]));
+  assert.equal(second.status, 'done');
+  assert.equal(second.result.ok, true);
+});
+
+test('a missing or empty unity-requests dir on other agents does not throw or hold the cooldown', linuxOnly, async (t) => {
+  const h = harness(t);
+  h.letGo();
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).result.ok, true);
+  fs.rmSync(path.join(h.hive, 'agents', 'a2', 'unity-requests'), { recursive: true });
+  fs.rmSync(path.join(h.hive, 'agents', 'a3'), { recursive: true });
+  fs.writeFileSync(path.join(h.hive, 'agents', 'stray-file'), '');
+  h.clock.now += 10_000;
+  const second = await h.broker.handle('a1', h.request('a1', h.projects[1]));
+  assert.equal(second.status, 'done');
+  assert.equal(second.result.ok, true);
+});
+
+test('another agent with a queued request keeps the cooldown even if it also has a run in .running/', linuxOnly, async (t) => {
+  const h = harness(t);
+  h.letGo();
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).result.ok, true);
+  fs.mkdirSync(path.join(h.hive, 'agents', 'a2', 'unity-requests', '.running'), { recursive: true });
+  h.request('a2', h.projects[2]);
+  h.clock.now += 10_000;
+  const second = await h.broker.handle('a1', h.request('a1', h.projects[1]));
+  assert.equal(second.status, 'deferred');
+  assert.match(second.reason, /cooldown/);
+});
+
+test('the cooldown is kept when memory is short, even with nobody waiting', linuxOnly, async (t) => {
+  let low = false;
+  const h = harness(t, { readMeminfo: () => (low ? 'MemAvailable:   1048576 kB\n' : 'MemAvailable:   67108864 kB\n') });
+  h.letGo();
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).result.ok, true);
+  h.clock.now += 10_000;
+  low = true;
+  const second = await h.broker.handle('a1', h.request('a1', h.projects[1]));
+  assert.equal(second.status, 'deferred');
+  assert.match(second.reason, /cooldown/);
+});
+
+test('an unreadable agents dir does not hold the cooldown (fails open)', linuxOnly, async (t) => {
+  const h = harness(t);
+  h.letGo();
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).result.ok, true);
+  h.clock.now += 10_000;
+  const f2 = h.request('a1', h.projects[1]);
+  h.request('a3', h.projects[3]);
+  for (const a of ['a2', 'a3', 'a4']) {
+    const dir = path.join(h.hive, 'agents', a, 'unity-requests');
+    fs.rmSync(dir, { recursive: true });
+    fs.writeFileSync(dir, 'not a dir');
+  }
+  const second = await h.broker.handle('a1', f2);
+  assert.equal(second.status, 'done');
+});
+
 test('a deferred request tells its agent once, not on every tick', linuxOnly, async (t) => {
   const h = harness(t);
   h.letGo();
   await h.broker.handle('a1', h.request('a1', h.projects[0]));
   const before = h.notes.length;
+  h.request('a3', h.projects[3]);
   const f2 = h.request('a1', h.projects[1]);
   await h.broker.handle('a1', f2);
   await h.broker.handle('a1', f2);
@@ -208,11 +310,9 @@ test('PROTOCOL.md tells workers to batch tests into one Unity run and not rerun 
   assert.match(proto, /passing/i);
 });
 
-test('config exposes unityMaxConcurrent and unityAgentCooldownSec, and main passes them to the broker', () => {
-  const cfg = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'config.ts'), 'utf8');
-  assert.match(cfg, /unityMaxConcurrent\?: number/);
-  assert.match(cfg, /unityAgentCooldownSec\?: number/);
-  const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
-  assert.match(main, /maxConcurrent: \(\) => readConfig\(\)\.unityMaxConcurrent/);
-  assert.match(main, /agentCooldownSec: \(\) => readConfig\(\)\.unityAgentCooldownSec/);
+test('unityMaxConcurrent and unityAgentCooldownSec reach the broker from the live config', () => {
+  const { unityBrokerConfigDeps } = loadTs('src/main/unityBrokerConfig.ts');
+  const deps = unityBrokerConfigDeps(() => ({ unityMaxConcurrent: 3, unityAgentCooldownSec: 120 }));
+  assert.equal(deps.maxConcurrent(), 3);
+  assert.equal(deps.agentCooldownSec(), 120);
 });

@@ -21,9 +21,12 @@ import {
 import type { Tile, Facing, ErrandKind, ErrandSpot } from './themeRegistry';
 import { boardLayout, boardStandTiles } from './boardLayout';
 import { pickFresh } from './freshPick';
-import { floorAgentsOf } from './floorAgents';
+import { floorAgentsOf, setFloorSdkState, subscribeFloorSdk } from './floorAgents';
+import { useSdkState } from '@/hooks/useSdkState';
 import { updateEachIsolated, createRateLimitedReporter } from './tickIsolation';
 import { createTickerPauseGate, isFloorPaused } from './tickerPause';
+import { withoutBacklog } from '@shared/backlog';
+import { DESK_NOTE_STEP, deskNoteSlots, floorStatusOf } from '@shared/deskNotes';
 
 // The map, tileset atlases, desk-claim order, errand spots, coffee-economy
 // tiles, prop anchors, monitor gids and palette all come from the active
@@ -197,6 +200,9 @@ export function OfficeFloor() {
   // The active office theme (store mirror of config.officeTheme). Changing it
   // tears down and rebuilds the whole scene on the new map/cast (see deps below).
   const officeTheme = useStore((s) => s.officeTheme);
+  // Headless Agent SDK workers have no PTY: the floor draws them from this polled snapshot (floorAgents.ts).
+  const sdkState = useSdkState();
+  useEffect(() => { setFloorSdkState(sdkState); }, [sdkState]);
 
   // Is the floor actually on screen? A fullscreen terminal or file editor covers
   // it completely, and a hidden window shows nothing at all — but the Pixi ticker
@@ -224,13 +230,14 @@ export function OfficeFloor() {
   // than teleporting every character across the map.
   const fullscreenAgentId = useStore((s) => s.fullscreenAgentId);
   const ideOpen = useStore((s) => s.ideOpen);
+  const gamingMode = useStore((s) => s.gamingMode);
   const [docHidden, setDocHidden] = useState(() => document.hidden);
   useEffect(() => {
     const onVis = () => setDocHidden(document.hidden);
     document.addEventListener('visibilitychange', onVis);
     return () => document.removeEventListener('visibilitychange', onVis);
   }, []);
-  const paused = isFloorPaused({ fullscreenAgentId, ideOpen, docHidden });
+  const paused = isFloorPaused({ fullscreenAgentId, ideOpen, docHidden, gamingMode });
   const pauseGateRef = useRef(createTickerPauseGate());
   useEffect(() => { pauseGateRef.current.setPaused(paused); }, [paused]);
 
@@ -1321,26 +1328,33 @@ export function OfficeFloor() {
         // doing → taken off the wall: pin it to the assignee's desk. Without a
         // resolvable desk (no assignee / not on the floor) it falls back onto
         // the TODO board as a blue note, so nothing ever silently disappears.
+        const deskCards = new Map<string, number>();
         for (const t of tasks) {
           if (t.status === 'done') { done++; continue; }
           if (t.status !== 'doing') continue;
           const rt = t.assignee ? runtimes.get(t.assignee) : undefined;
           if (!rt) { todoNotes.push('doing'); continue; }
-          const desk = rt.character.getDeskTile();
-          let g = deskNoteG.get(t.assignee!);
-          if (!g) {
-            g = new Graphics();
-            g.eventMode = 'none';
-            g.position.set((desk.x - 1) * tsB + 3, (desk.y - 1) * tsB + 8);
-            g.zIndex = desk.y * tsB - 1;
-            charLayer.addChild(g);
-            deskNoteG.set(t.assignee!, g);
+          deskCards.set(t.assignee!, (deskCards.get(t.assignee!) ?? 0) + 1);
+        }
+        // Each desk shows its live cards up to the cap, the rest as a pile.
+        for (const [assignee, count] of deskCards) {
+          const desk = runtimes.get(assignee)!.character.getDeskTile();
+          const g = new Graphics();
+          g.eventMode = 'none';
+          g.position.set((desk.x - 1) * tsB + 3, (desk.y - 1) * tsB + 8);
+          g.zIndex = desk.y * tsB - 1;
+          charLayer.addChild(g);
+          deskNoteG.set(assignee, g);
+          const slots = deskNoteSlots(count);
+          for (const s of slots.notes) {
+            g.rect(s.x, s.y, 5, 4).fill(NOTE_COLORS.doing);
+            g.rect(s.x + 2, s.y, 1, 1).fill(0x4a3b52);
           }
-          // stack multiple taken notes side by side on the same desk
-          const idx = (g as any).__count ?? 0;
-          (g as any).__count = idx + 1;
-          g.rect(idx * 7, -(idx % 2), 5, 4).fill(NOTE_COLORS.doing);
-          g.rect(idx * 7 + 2, -(idx % 2), 1, 1).fill(0x4a3b52);
+          if (slots.pile) {
+            const px = slots.notes.length * DESK_NOTE_STEP;
+            g.rect(px, 1, 5, 4).fill(0xe8e0c8);
+            g.rect(px + 1, 0, 5, 4).fill(0xf2eddc);
+          }
         }
         const sprites = boardSprites && propTex;
         const ax = BOARD_LAYOUT.archiveX;
@@ -1581,8 +1595,8 @@ export function OfficeFloor() {
       let firstPoll = true;
       const pollTaskBoard = async (): Promise<void> => {
         try {
-          const raw = await window.cth.hiveTasks() as { tasks?: Array<{ id?: string; title?: string; nickname?: string; status?: string; assignee?: string; humanQA?: Array<{ q?: string; a?: string }> }> } | null;
-          const arr = (raw && Array.isArray(raw.tasks)) ? raw.tasks : [];
+          const raw = await window.cth.hiveTasks() as { tasks?: Array<{ id?: string; backloggedAt?: string; title?: string; nickname?: string; status?: string; assignee?: string; humanQA?: Array<{ q?: string; a?: string }> }> } | null;
+          const arr = withoutBacklog((raw && Array.isArray(raw.tasks)) ? raw.tasks : []);
           // Latest task per agent: one in progress wins, else the last one done.
           recentTask.clear();
           for (const t of arr) {
@@ -1596,9 +1610,10 @@ export function OfficeFloor() {
               });
             }
           }
+          const statusOf = floorStatusOf(arr);
           const ledger: LedgerTask[] = arr.map((t, i) => ({
             id: typeof t?.id === 'string' && t.id ? t.id : `idx-${i}`,
-            status: String(t?.status ?? 'todo'),
+            status: statusOf(t ?? {}),
             assignee: typeof t?.assignee === 'string' && t.assignee ? t.assignee : undefined
           }));
           // tasks waiting on the HUMAN feed the ASK ME board's note count
@@ -1877,6 +1892,8 @@ export function OfficeFloor() {
       };
 
       syncAgents();
+      // A new SDK snapshot redraws the floor; the first one may land after the initial draw.
+      const unsubscribeSdk = subscribeFloorSdk(syncAgents);
 
       let lastSelected: string | null = useStore.getState().selectedId;
       const unsubscribe = useStore.subscribe((s, prev) => {
@@ -1890,7 +1907,7 @@ export function OfficeFloor() {
           }
         }
       });
-      (app as any).__unsub = () => { unsubscribe(); offDesktopStyle(); };
+      (app as any).__unsub = () => { unsubscribe(); unsubscribeSdk(); offDesktopStyle(); };
 
       // Fly an envelope from a sender's desk to each recipient when the hive
       // routes a message. Endpoints are snapshotted at spawn, so the paper flies

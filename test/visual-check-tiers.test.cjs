@@ -1,6 +1,6 @@
 'use strict';
 
-// A worker's standing rules carry the three visual-check tiers;
+// Lime 11-22: a worker's standing rules carry the three visual-check tiers;
 // the Boss (who dispatches, never checks frames) and the prep assistant do not.
 
 const test = require('node:test');
@@ -28,7 +28,8 @@ test('a worker prompt carries the three visual-check tiers', (t) => {
   assert.ok(line, 'worker prompt has a VISUAL CHECKS line');
   assert.match(line, /\(1\) measurable.*script guard that exits 1/);
   assert.match(line, /\(2\) factual yes\/no.*Read the image.*own subagent.*not route through Camp.*codex/);
-  assert.match(line, /\(3\) taste.*Willow/);
+  assert.match(line, /\(3\) taste.*Snivy/);
+  assert.match(line, /your own stills\/videos.*crop tight for phone.*final paths in your done/);
 });
 
 test('the Boss and the prep assistant prompts do not carry it', (t) => {
@@ -48,11 +49,11 @@ test('the visual-check line is overridable like the other sections', (t) => {
   assert.match(p, /^VISUAL CHECKS for W: custom\.$/m);
 });
 
-test('the Boss-facing kind guide and spawn prose point at the tiers instead of sending a yes/no check to Willow', () => {
+test('the Boss-facing kind guide and spawn prose point at the tiers instead of sending a yes/no check to Snivy', () => {
   const { WORK_KIND_GUIDE } = loadTs('src/shared/workKind.ts');
-  const { formatEnginePromptProse, DEFAULT_ENGINES } = loadTs('src/main/engineChoice.ts');
-  for (const text of [WORK_KIND_GUIDE, formatEnginePromptProse(DEFAULT_ENGINES)]) {
-    assert.match(text, /VISUAL CHECKS tiers: a script guard first, its own eyes or subagent next, Willow only for taste/);
-    assert.doesNotMatch(text, /vision subagent or Willow/);
+  const { SPAWN_KIND_PROSE } = loadTs('src/main/engineChoice.ts');
+  for (const text of [WORK_KIND_GUIDE, SPAWN_KIND_PROSE]) {
+    assert.match(text, /VISUAL CHECKS tiers: a script guard first, its own eyes or subagent next, Snivy only for taste/);
+    assert.doesNotMatch(text, /vision subagent or Snivy/);
   }
 });

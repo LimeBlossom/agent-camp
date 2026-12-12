@@ -123,7 +123,7 @@ export const DEFAULT_COMPACTION_FOCUS =
  *  Boss's work is the delegations in flight, and a summary that drops them leaves it
  *  unaware anyone is waiting on it. */
 export const BOSS_COMPACTION_FOCUS =
-  'As the Boss, also keep every delegation in flight (which agent, which card, what you are waiting on from them), every review or integration you owe a worker, every ASK ME card awaiting the human, and any task you were partway through.';
+  'As the Boss, also keep every delegation in flight (which agent, which card, what you are waiting on from them), every review or integration you owe a worker, every ASK ME card awaiting Lime, and any task you were partway through.';
 
 export function bossCompactionFocus(message: string): string {
   return [message.trim(), BOSS_COMPACTION_FOCUS].filter(Boolean).join(' ');
@@ -158,6 +158,11 @@ export const DEFAULT_CONTEXT_TRIGGER: ContextTriggerConfig = {
     message: ''
   }
 };
+
+/** The live context rule for one action: the configured one, else the default. */
+export function contextRuleOf(cfg: { contextTrigger?: ContextTriggerConfig }, action: 'compact' | 'clear'): ContextRule {
+  return cfg.contextTrigger?.[action] ?? DEFAULT_CONTEXT_TRIGGER[action];
+}
 
 /* ──────────────────────────── webhook triggers ───────────────────────────── */
 

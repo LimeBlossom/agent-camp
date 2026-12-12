@@ -12,20 +12,20 @@ const { startPhoneServer } = loadTs('src/main/phone.ts');
 const { unbacklogPatch, unbacklogMailBody } = loadTs('src/shared/backlog.ts');
 
 const shelved = () => ({
-  id: 'shelved', title: 'Later card', project: 'Alpha', assignee: 'worker',
+  id: 'shelved', title: 'Later card', project: 'WWR', assignee: 'worker',
   status: 'blocked', backloggedAt: '2026-10-30T12:00:00Z',
   description: 'Read the full deferred plan.',
   humanQA: [{ q: 'Which approach should we use?' }],
 });
 
 // Capture the real HTTP handler without opening the production port or requiring Tailscale.
-function phone(tasks = [shelved()], patchOk = true) {
+function phone(tasks = [shelved()], patchOk = true, extra = {}) {
   let handler;
   const originalCreate = http.createServer, originalInterfaces = os.networkInterfaces;
   const patches = [], mail = [];
   const deps = {
     token: () => 'secret',
-    state: () => ({ agents: [{ id: 'worker', name: 'Elm' }] }),
+    state: () => ({ agents: [{ id: 'worker', name: 'Fuecoco' }] }),
     tasks: () => ({ tasks }),
     patchTask: (id, patch) => {
       patches.push({ id, patch });
@@ -33,7 +33,7 @@ function phone(tasks = [shelved()], patchOk = true) {
       return patchOk;
     },
     sendToGod: (subject, body) => mail.push({ subject, body }),
-    enqueue: () => false, roots: () => [],
+    enqueue: () => false, roots: () => [], ...extra,
   };
   try {
     os.networkInterfaces = () => ({ tailscale0: [{ family: 'IPv4', address: '100.64.0.1', internal: false }] });
@@ -219,8 +219,8 @@ test('phone navigation opens a Backlog list with title, project and assignee', a
   const p = await page(phone());
   p.openBacklog();
   assert.match(p.main.textContent, /Later card/);
-  assert.match(p.main.textContent, /Alpha/);
-  assert.match(p.main.textContent, /Elm/);
+  assert.match(p.main.textContent, /WWR/);
+  assert.match(p.main.textContent, /Fuecoco/);
 });
 
 test('phone backlog card exposes its description and open question for reading', async () => {
@@ -278,7 +278,7 @@ test('phone can shelve an open ASK ME card and informs the Boss', async () => {
   const { body } = await p.request('/api/backlog', { taskId: 'ask' });
   assert.equal(body.ok, true);
   assert.equal(p.patches.length, 1);
-  assert.equal(p.patches[0].patch.status, 'blocked');
+  assert.ok(p.patches[0].patch.backloggedAt);
   assert.ok(Date.parse(p.patches[0].patch.backloggedAt) > 0);
   assert.equal(p.mail[0].subject, 'BACKLOG: "Ask card"');
   const state = (await p.request('/api/state')).body;
@@ -293,4 +293,42 @@ test('shelving refuses cards without an open question, already shelved ones, and
   }
   assert.equal((await p.request('/api/backlog', { taskId: 'plain' }, 'wrong')).status, 401);
   assert.deepEqual(p.patches, []);
+});
+
+function addPhone(tasks = [], addOk = true) {
+  const added = [];
+  const p = phone(tasks, true, { addTask: (c) => { added.push(c); return addOk; }, projects: () => ['WWR', 'PokeCamp'], godId: () => 'boss-1' });
+  return { p, added };
+}
+
+test('phone add creates a shelved card for the Boss in a valid project', async () => {
+  const { p, added } = addPhone();
+  const r = await p.request('/api/backlog-add', { title: '  Try X  ', details: 'why', project: 'WWR' });
+  assert.equal(r.body.ok, true);
+  assert.equal(added.length, 1);
+  const c = added[0];
+  assert.equal(c.title, 'Try X'); assert.equal(c.description, 'why');
+  assert.equal(c.status, 'todo'); assert.ok(c.backloggedAt); assert.equal(c.assignee, 'boss-1'); assert.equal(c.project, 'WWR');
+  assert.ok(Date.parse(c.backloggedAt)); assert.equal(c.id, r.body.id);
+  assert.equal(p.mail.length, 0, 'wakes nobody');
+});
+
+test('phone add refuses a blank title, an unknown project and a bad token', async () => {
+  const { p, added } = addPhone();
+  assert.equal((await p.request('/api/backlog-add', { title: ' ', project: 'WWR' })).body.ok, false);
+  assert.equal((await p.request('/api/backlog-add', { title: 'x', project: 'Nope' })).body.ok, false);
+  assert.equal((await p.request('/api/backlog-add', { title: 'x', project: 'WWR' }, 'bad')).status, 401);
+  assert.equal(added.length, 0);
+});
+
+test('phone add reports a failed write and state publishes the project list', async () => {
+  const { p } = addPhone([], false);
+  const r = await p.request('/api/backlog-add', { title: 'x', project: 'WWR' });
+  assert.equal(r.body.ok, false); assert.ok(r.body.error);
+  assert.deepEqual((await p.request('/api/state')).body.projects, ['WWR', 'PokeCamp']);
+});
+
+test('phone page has the add row with its draft kept for the reload guard', () => {
+  assert.match(PHONE_PAGE, /\/api\/backlog-add/);
+  assert.match(PHONE_PAGE, /drafts\['bladd:title'\]/);
 });

@@ -1,15 +1,22 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AgentCard } from './AgentCard';
 import { PixelButton } from './PixelButton';
 import { Icon } from './Icon';
 import { useStore, type Agent } from '@/store/store';
 import { inferAgentProvider, providerPreset, type HarnessConfig } from '@/store/config';
-import { tileModelLine } from '@shared/modelLabel';
+import { shortModelName, tileModelLine } from '@shared/modelLabel';
+import { HARD_MODEL_WAIT } from '@shared/modelTiers';
 import { sameModel } from '@shared/liveModel';
 import { useRestoreTeam } from '@/hooks/useRestoreTeam';
+import { useAgentInterrupts } from '@/hooks/useAgentInterrupts';
+import { interruptTileLine } from '@shared/agentInterruptView';
+import { clearAgentJobsFromTile } from '@shared/agentJobsView';
+import { agentJobsTileApi, agentJobsTileStore } from '@/hooks/agentJobsTiles';
+import { useSdkState } from '@/hooks/useSdkState';
+import { bossHeadless, sdkAgentView, sdkCardStatus, sdkContextOf, sdkRowFacts, sdkRowLine } from '../../../shared/sdkAgentView';
 import { useRtl } from '@/i18n/useDirection';
-import { currentCard } from './agentCurrentCard';
+import { cardTagsFor, isWorking, stoppedWhy, type CardTag } from '@shared/agentCurrentCard';
 
 export interface AgentStripProps {
   /** Needed to rebuild a spawn command when a restorable agent predates the
@@ -18,6 +25,7 @@ export interface AgentStripProps {
 }
 
 export function AgentStrip({ config }: AgentStripProps) {
+  const { interrupts, now: interruptNow } = useAgentInterrupts();
   const { t } = useTranslation();
   const rtl = useRtl();
   const [usage7d, setUsage7d] = useState<Record<string, string>>({});
@@ -28,6 +36,15 @@ export function AgentStrip({ config }: AgentStripProps) {
     const timer = setInterval(pull, 60_000);
     return () => { alive = false; clearInterval(timer); };
   }, []);
+  const sdkState = useSdkState();
+  // A headless SDK wake's badge: SDK, stalled, or working (none for an agent that is not an SDK worker).
+  const sdkBadgeLabel = (sdk: ReturnType<typeof sdkAgentView>): string | undefined =>
+    !sdk.isSdk || sdk.status !== 'working' ? undefined : sdk.stalled ? t('sdkAgent.stalled') : t('sdkAgent.working');
+  // The strip card's row is too narrow for those long labels beside a name: it shows "SDK" and keeps the full state in the tooltip.
+  const sdkShortBadge = (label: string | undefined): string | undefined => (label ? t('sdkAgent.badge') : undefined);
+  /** The hover title shared by live and dormant cards: provider, model, 7-day usage. */
+  const agentTitle = (a: Agent): string =>
+    `${providerPreset(inferAgentProvider(a.command, a.provider)).label} · ${a.liveModel ?? a.model ?? 'default model'}${a.liveModel && a.model && !sameModel(a.liveModel, a.model) ? ` (launched as ${a.model})` : ''}${usage7d[a.id] ? `\n7d: ${usage7d[a.id]}` : ''}`;
   const agents = useStore(s => s.agents);
   const restorableAgents = useStore(s => s.restorableAgents);
   const selectedId = useStore(s => s.selectedId);
@@ -69,123 +86,43 @@ export function AgentStrip({ config }: AgentStripProps) {
   // strip clips overflow and the compact cards have no room for an inline box.
   const [noteEditId, setNoteEditId] = useState<string | null>(null);
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
-  // Each worker's actively-DOING ledger tasks, polled from hive/tasks.json —
-  // rendered as a sticky note on the avatar card (click → task detail).
-  const [doingByAgent, setDoingByAgent] = useState<Record<string, string[]>>({});
-  const [cardNameByAgent, setCardNameByAgent] = useState<Record<string, string>>({});
+  // Each worker's card tag (the card its live session was started on, else its first session card),
+  // polled from hive/tasks.json and rendered as a sticky note on the avatar card (click -> task detail).
+  const agentsRef = useRef(agents);
+  agentsRef.current = agents;
+  const [tasks, setTasks] = useState<ReadonlyArray<Record<string, unknown>>>([]);
+  const [sessionCards, setSessionCards] = useState<Record<string, string>>({});
   useEffect(() => {
     let cancelled = false;
     const poll = async () => {
       try {
-        const raw = await window.cth.hiveTasks() as { tasks?: Array<{ id?: string; status?: string; assignee?: string }> } | null;
+        const raw = await window.cth.hiveTasks() as { tasks?: unknown } | null;
         if (cancelled) return;
-        const map: Record<string, string[]> = {};
-        for (const t of (raw && Array.isArray(raw.tasks)) ? raw.tasks : []) {
-          if (t?.status === 'doing' && typeof t.assignee === 'string' && t.assignee && typeof t.id === 'string') {
-            (map[t.assignee] = map[t.assignee] ?? []).push(t.id);
-          }
-        }
-        setDoingByAgent(map);
-        const names: Record<string, string> = {};
-        const all = (raw && Array.isArray(raw.tasks)) ? raw.tasks : [];
-        for (const agentId of Object.keys(map)) {
-          const c = currentCard(all, agentId);
-          if (c) names[agentId] = c.nickname || c.title;
-        }
-        setCardNameByAgent(names);
+        setTasks(raw && Array.isArray(raw.tasks) ? raw.tasks as Array<Record<string, unknown>> : []);
+        const cards = await window.cth.hiveSessionCards();
+        if (!cancelled) setSessionCards(cards ?? {});
       } catch { /* keep last good */ }
     };
     void poll();
     const iv = setInterval(() => { void poll(); }, 5000);
     return () => { cancelled = true; clearInterval(iv); };
   }, []);
+  // Live and dormant (SDK) workers go through one pick; an SDK wake counts as working while its wake runs.
+  const tagSubjects = [
+    ...agents.map((a) => ({ id: a.id, status: a.status, sessionCardId: sessionCards[a.id] })),
+    ...restorableAgents.filter((a) => !a.isGod && !a.isAssistant).map((a) => ({ id: a.id, status: sdkAgentView(a.id, sdkState).status, sessionCardId: sessionCards[a.id] }))
+  ];
+  const subjectsRef = useRef(tagSubjects);
+  subjectsRef.current = tagSubjects;
+  // Recomputed on a status change too, so a worker's tag appears the moment its turn starts.
+  const workingKey = tagSubjects.map((a) => `${a.id}:${isWorking(a.status) ? 1 : 0}:${a.sessionCardId ?? ''}`).join('|');
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- subjects via ref; only a working flip matters
+  const tagByAgent = useMemo<Record<string, CardTag>>(() => cardTagsFor(tasks, subjectsRef.current), [tasks, workingKey]);
 
-  return (
-    <div style={{
-      display: 'flex',
-      gap: 12,
-      padding: '14px 16px',
-      overflowX: 'auto',
-      overflowY: 'hidden',
-      borderTop: '1px solid var(--cth-ink-300)',
-      background: 'var(--cth-cream-200)',
-      // Tall enough for the god card to stand proud of the row (it's taller and
-      // rides a drop shadow) plus the hover-lift on every card, without clipping.
-      height: 112,
-      minHeight: 112,
-      alignItems: 'center'
-    }}>
-      {agents.map(a => (
-        // Draggable wrapper: reorder the roster by dragging one card onto another.
-        // Native HTML5 DnD (no dep). A plain click still selects — a drag only
-        // starts on movement — so AgentCard's onClick is unaffected.
-        <div
-          key={a.id}
-          ref={(el) => { cardRefs.current[a.id] = el; }}
-          draggable
-          onDragStart={(e) => { setDragId(a.id); e.dataTransfer.effectAllowed = 'move'; }}
-          onDragOver={(e) => {
-            if (!dragId || dragId === a.id) return;
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'move';
-            if (overId !== a.id) setOverId(a.id);
-          }}
-          onDragLeave={() => { if (overId === a.id) setOverId(null); }}
-          onDrop={(e) => {
-            e.preventDefault();
-            if (dragId && dragId !== a.id) reorderAgents(dragId, a.id);
-            setDragId(null);
-            setOverId(null);
-          }}
-          onDragEnd={() => { setDragId(null); setOverId(null); }}
-          title={`${providerPreset(inferAgentProvider(a.command, a.provider)).label} · ${a.liveModel ?? a.model ?? 'default model'}${a.liveModel && a.model && !sameModel(a.liveModel, a.model) ? ` (launched as ${a.model})` : ''}${usage7d[a.id] ? `\n7d: ${usage7d[a.id]}` : ''}`}
-          style={{
-            position: 'relative',
-            flexShrink: 0,
-            cursor: 'grab',
-            opacity: dragId === a.id ? 0.4 : 1,
-            // Insertion-line cue on the hovered drop target.
-            boxShadow: overId === a.id && dragId && dragId !== a.id
-              ? 'inset 3px 0 0 0 var(--cth-ink-900)'
-              : 'none',
-            transition: 'opacity 120ms ease'
-          }}
-        >
-          <AgentCard
-            draggable
-            name={a.name}
-            character={a.character}
-            accent={a.accent}
-            status={a.status}
-            ptyId={a.ptyId}
-            project={a.project}
-            description={a.description}
-            toolsBlocked={a.toolsBlocked}
-            halted={a.halted}
-            action={a.action}
-            progress={a.progress}
-            contextTokens={a.contextTokens}
-            contextLimit={a.contextLimit}
-            loadContextRead={() => window.cth.agentContextRead(a.id)}
-            selected={a.id === selectedId}
-            isGod={a.isGod}
-            onClick={() => select(a.id)}
-            onRename={(name) => renameAgent(a.id, name)}
-            doingCount={doingByAgent[a.id]?.length ?? 0}
-            cardName={cardNameByAgent[a.id]}
-            onTaskNoteClick={() => {
-              const first = doingByAgent[a.id]?.[0];
-              if (first) openTaskDetail(first);
-            }}
-            note={a.note}
-            onEditNote={a.isGod ? undefined : () => setNoteEditId(a.id)}
-            modelLabel={tileModelLine(a.ptyId, a.liveModel)}
-          />
-          {/* The note itself lives INSIDE the card (its own row above the gauge).
-              This is the transient EDITOR: a fixed popover ABOVE the card —
-              the compact card has no room for an inline box, and the strip
-              clips overflow. ✎ opens it; Esc / ✕ / click-away closes. */}
-          {noteEditId === a.id && !dragId && (() => {
+  /** The note editor popover for one card, live or dormant. */
+  const renderNoteEditor = (a: Agent) => {
+    if (noteEditId !== a.id || dragId) return null;
+          
             const rect = cardRefs.current[a.id]?.getBoundingClientRect();
             if (!rect) return null;
             const width = 280;
@@ -254,33 +191,165 @@ export function AgentStrip({ config }: AgentStripProps) {
                 </div>
               </>
             );
-          })()}
+  };
+
+  return (
+    <div style={{
+      display: 'flex',
+      gap: 12,
+      padding: '14px 16px',
+      overflowX: 'auto',
+      overflowY: 'hidden',
+      borderTop: '1px solid var(--cth-ink-300)',
+      background: 'var(--cth-cream-200)',
+      // Tall enough for the god card to stand proud of the row (it's taller and
+      // rides a drop shadow) plus the hover-lift on every card, without clipping.
+      height: 112,
+      minHeight: 112,
+      alignItems: 'center'
+    }}>
+      {agents.map(a => {
+        // One SDK view per card: the status, the badge and the row line all read it.
+        const sdk = sdkAgentView(a.id, sdkState);
+        const sdkLabel = bossHeadless(a.isGod, sdk) ? t('sdkAgent.bossHeadlessTitle') : sdkBadgeLabel(sdk);
+        return (
+        // Draggable wrapper: reorder the roster by dragging one card onto another.
+        // Native HTML5 DnD (no dep). A plain click still selects — a drag only
+        // starts on movement — so AgentCard's onClick is unaffected.
+        <div
+          key={a.id}
+          ref={(el) => { cardRefs.current[a.id] = el; }}
+          draggable
+          onDragStart={(e) => { setDragId(a.id); e.dataTransfer.effectAllowed = 'move'; }}
+          onDragOver={(e) => {
+            if (!dragId || dragId === a.id) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            if (overId !== a.id) setOverId(a.id);
+          }}
+          onDragLeave={() => { if (overId === a.id) setOverId(null); }}
+          onDrop={(e) => {
+            e.preventDefault();
+            if (dragId && dragId !== a.id) reorderAgents(dragId, a.id);
+            setDragId(null);
+            setOverId(null);
+          }}
+          onDragEnd={() => { setDragId(null); setOverId(null); }}
+          title={agentTitle(a)}
+          style={{
+            position: 'relative',
+            flexShrink: 0,
+            cursor: 'grab',
+            opacity: dragId === a.id ? 0.4 : 1,
+            // Insertion-line cue on the hovered drop target.
+            boxShadow: overId === a.id && dragId && dragId !== a.id
+              ? 'inset 3px 0 0 0 var(--cth-ink-900)'
+              : 'none',
+            transition: 'opacity 120ms ease'
+          }}
+        >
+          <AgentCard
+            draggable
+            name={a.name}
+            character={a.character}
+            accent={a.accent}
+            status={sdkCardStatus(a.status, sdk)}
+            badgeLabel={sdkShortBadge(sdkLabel)}
+            badgeTitle={sdkLabel}
+            ptyId={a.ptyId}
+            project={a.project}
+            description={a.description}
+            toolsBlocked={a.toolsBlocked}
+            halted={a.halted}
+            onClearHalt={() => { void window.cth.controlUnhalt(a.id); }}
+            jobs={a.jobs}
+            jobKillNotice={a.jobKillNotice}
+            jobClearError={a.jobClearError}
+            onClearJobs={() => { void clearAgentJobsFromTile(agentJobsTileApi, agentJobsTileStore, a.id); }}
+            action={a.action}
+            progress={a.progress}
+            contextTokens={a.contextTokens}
+            contextLimit={a.contextLimit}
+            loadContextRead={() => window.cth.agentContextRead(a.id)}
+            selected={a.id === selectedId}
+            isGod={a.isGod}
+            onClick={() => select(a.id)}
+            onRename={(name) => renameAgent(a.id, name)}
+            doingCount={tagByAgent[a.id]?.ids.length ?? 0}
+            cardName={tagByAgent[a.id]?.name}
+            onTaskNoteClick={() => {
+              const first = tagByAgent[a.id]?.ids[0];
+              if (first) openTaskDetail(first);
+            }}
+            note={a.note}
+            onEditNote={a.isGod ? undefined : () => setNoteEditId(a.id)}
+            modelLabel={tileModelLine(a.ptyId, a.liveModel)}
+            stoppedWhy={a.isGod ? undefined : stoppedWhy({ status: a.status, tasks, agentId: a.id }) ?? undefined}
+            onStoppedFix={(action) => { void window.cth.stoppedAgentFix(a.id, action); }}
+            interruptLine={interruptTileLine(interrupts[a.id], interruptNow)}
+          />
+          {/* The note itself lives INSIDE the card (its own row above the gauge).
+              This is the transient EDITOR: a fixed popover ABOVE the card —
+              the compact card has no room for an inline box, and the strip
+              clips overflow. ✎ opens it; Esc / ✕ / click-away closes. */}
+          {renderNoteEditor(a)}
         </div>
-      ))}
+        );
+      })}
       {/* Dormant agents: on the roster, not started, and not drawn on the floor, so
           this is where they show. A click selects one like any card; the side
           panel (DormantAgentPanel) is where it can be started by hand. */}
-      {restorableAgents.filter((a) => !a.isGod && !a.isAssistant).map((a) => (
+      {restorableAgents.filter((a) => !a.isGod && !a.isAssistant).map((a) => {
+        // An Agent SDK worker has no PTY: a running wake shows as working, a cleared one as dormant, both badged SDK.
+        const sdk = sdkAgentView(a.id, sdkState);
+        const sdkCtx = sdk.isSdk ? sdkContextOf(a.id, sdkState) : null;
+        const sdkLabel = !sdk.isSdk ? undefined : sdk.status === 'dormant' ? t('sdkAgent.idle') : sdk.stalled ? t('sdkAgent.stalled') : t('sdkAgent.working');
+        return (
         <div
           key={`dormant-${a.id}`}
-          title={t('agentStrip.dormantCardTip', { name: a.name })}
-          style={{ flexShrink: 0, opacity: restoreBusy ? 0.45 : 0.7 }}
+          ref={(el) => { cardRefs.current[a.id] = el; }}
+          title={a.action === HARD_MODEL_WAIT ? a.action : `${t('agentStrip.dormantCardTip', { name: a.name })}\n${agentTitle(a)}`}
+          style={{ flexShrink: 0, opacity: restoreBusy ? 0.45 : sdk.status === 'working' ? 1 : 0.7 }}
         >
           <AgentCard
             name={a.name}
             character={a.character}
             accent={a.accent}
-            status="dormant"
+            status={sdk.status}
+            badgeLabel={sdkShortBadge(sdkLabel)}
+            badgeTitle={sdkLabel}
             project={a.project}
             description={a.description}
-            action={t('agentStrip.dormantInfo')}
-            progress={0}
+            jobs={a.jobs}
+            jobKillNotice={a.jobKillNotice}
+            jobClearError={a.jobClearError}
+            onClearJobs={() => { void clearAgentJobsFromTile(agentJobsTileApi, agentJobsTileStore, a.id); }}
+            action={a.action === HARD_MODEL_WAIT ? a.action : sdk.isSdk ? (sdkRowLine(sdkRowFacts(a.id, sdkState)) || t('sdkAgent.headlessTitle')) : t('agentStrip.dormantInfo')}
+            progress={sdkCtx?.progress ?? 0}
+            contextTokens={sdkCtx?.tokens}
+            contextLimit={sdkCtx?.limit}
             selected={a.id === selectedId}
             onClick={() => select(a.id)}
+            doingCount={tagByAgent[a.id]?.ids.length ?? 0}
+            cardName={tagByAgent[a.id]?.name}
+            onTaskNoteClick={() => {
+              const first = tagByAgent[a.id]?.ids[0];
+              if (first) openTaskDetail(first);
+            }}
             note={a.note}
+            onEditNote={() => setNoteEditId(a.id)}
+            modelLabel={a.model ? shortModelName(a.model) : undefined}
+            contextNa={sdk.isSdk && !sdkCtx}
           />
+          {sdk.isSdk && sdk.status === 'working' && (
+            <PixelButton variant="secondary" size="sm" onClick={() => { void window.cth.agentSdkStop(a.id); }}>
+              <span className="cth-tip cth-tip-wrap" data-tip={t('sdkAgent.stopTip', { name: a.name })}>{t('sdkAgent.stop')}</span>
+            </PixelButton>
+          )}
+          {renderNoteEditor(a)}
         </div>
-      ))}
+        );
+      })}
       <PixelButton
         variant="secondary"
         size="lg"

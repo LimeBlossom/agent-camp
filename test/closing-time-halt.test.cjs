@@ -25,7 +25,7 @@ function floor(t) {
   return { control, ct, sent };
 }
 
-test('cancellation supersedes already delivered shutdown steers for every notified agent', (t) => {
+test('cancellation supersedes already delivered shutdown steers for every notified agent', async (t) => {
   const { control, ct, sent } = floor(t);
   ct.start();
   for (const id of ['god', 'dev1', 'dev2']) assert.match(control.takeSteer(id), /WRAP UP/);
@@ -38,7 +38,7 @@ test('cancellation supersedes already delivered shutdown steers for every notifi
   assert.equal(sent.at(-1).subject, 'WRAP-UP CANCELLED');
 });
 
-test('cancellation replaces pending shutdown steers without lifting operator controls', (t) => {
+test('cancellation replaces pending shutdown steers without lifting operator controls', async (t) => {
   const { control, ct } = floor(t);
   ct.start();
   control.pause('dev1', true);
@@ -53,7 +53,7 @@ test('cancellation replaces pending shutdown steers without lifting operator con
   assert.equal(control.shouldHalt('dev2'), true);
 });
 
-test('inactive cancellation is a no-op and a later shutdown still requires worker ACKs', (t) => {
+test('inactive cancellation is a no-op and a later shutdown still requires worker ACKs', async (t) => {
   const { control, ct, sent } = floor(t);
   ct.cancel();
   assert.equal(sent.length, 0);
@@ -68,7 +68,7 @@ test('inactive cancellation is a no-op and a later shutdown still requires worke
   assert.equal(ct.isActive(), true, 'premature completion cannot shut down the floor');
 });
 
-test('closing time withdraws halts so every live agent can pack up', () => {
+test('closing time withdraws halts so every live agent can pack up', async () => {
   const control = new ControlRegistry();
   control.halt('god');
   control.halt('dev1');
@@ -85,7 +85,7 @@ test('closing time withdraws halts so every live agent can pack up', () => {
   ct.cancel();
 });
 
-test('delivered cancellation uses the same hook additionalContext as shutdown', (t) => {
+test('delivered cancellation uses the same hook additionalContext as shutdown', async (t) => {
   const electron = require.resolve('electron');
   require.cache[electron] = { id: electron, filename: electron, loaded: true,
     exports: { Notification: class { static isSupported() { return false; } } } };
@@ -94,18 +94,18 @@ test('delivered cancellation uses the same hook additionalContext as shutdown', 
   const hooks = new HookServer({ isGod: () => false, appendLog() {} }, () => null,
     () => ({ notifications: false }), control);
   ct.start();
-  const order = hooks.handle({ agent_id: 'dev1', hook_event_name: 'PostToolUse' });
+  const order = await hooks.handle({ agent_id: 'dev1', hook_event_name: 'PostToolUse' });
   assert.match(order.hookSpecificOutput.additionalContext, /office is shutting down/);
   ct.cancel();
   for (const hook_event_name of ['PostToolUse', 'UserPromptSubmit']) {
     const agent_id = hook_event_name === 'PostToolUse' ? 'dev1' : 'dev2';
-    const result = hooks.handle({ agent_id, hook_event_name });
+    const result = await hooks.handle({ agent_id, hook_event_name });
     assert.equal(result.hookSpecificOutput.hookEventName, hook_event_name);
     assert.match(result.hookSpecificOutput.additionalContext, /WRAP-UP CANCELLED.*supersedes/);
   }
 });
 
-test('a worker held at a spent usage limit is excused from the ACK', () => {
+test('a worker held at a spent usage limit is excused from the ACK', async () => {
   const sent = [];
   const hive = {
     registry: () => ({ godId: 'god', agents: { god: { isGod: true }, dev1: {}, dev2: {} } }),
@@ -115,7 +115,7 @@ test('a worker held at a spent usage limit is excused from the ACK', () => {
   let concluded = false;
   const ct = new ClosingTimeController(hive, () => ['god', 'dev1', 'dev2'], () => null, () => { concluded = true; }, undefined, (id) => held.has(id));
   ct.start();
-  assert.match(sent[0].body, /dev2\) \[out of usage quota: cannot answer, do not wait for it\]/);
+  assert.match(sent[0].body, /dev2\) \[out of usage quota: excused, do not wait for it\]/);
   assert.doesNotMatch(sent[0].body, /dev1\) \[out of usage quota/);
   ct.onRouted({ from: 'dev1', subject: 'CLOSING-TIME-ACK' }, ['god']);
   ct.onRouted({ from: 'god', subject: 'CLOSING-TIME-COMPLETE' }, ['human']);

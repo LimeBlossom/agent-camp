@@ -28,26 +28,19 @@ export const BUNDLED_MESSAGE_TEMPLATES: Readonly<Record<Exclude<MessageTemplateK
     'The preserved worktree for {{workerId}} is now integrated ({{detail}}), so it and its scratch dir were garbage-collected.\nWorktree: {{wtPath}}',
 
   unityPrompt:
-    'UNITY (batch only): you cannot run Unity yourself; the harness runs it for you in batch mode with the GPU, never a window. ' +
-    'Write ONE JSON file to {{requestsFile}}: {"project": "<Unity project inside your folder or extra folders>", ' +
-    '"executeMethod": "Namespace.Class.Method", "args": [], "env": {}, "timeoutSec": 600}. Only "project" is required. ' +
-    '"args" may hold only -runTests, -testPlatform <v>, -testFilter <v>, -testCategory <v>, -assemblyNames <v>, ' +
-    '-testResults [<file name>], -buildTarget <v>, -nographics, -quit; the harness adds -batchmode, -projectPath, ' +
-    '-logFile and -force-vulkan (Unity runs on a private hidden display, where only Vulkan reaches the GPU), ' +
-    'and anything else rejects the request. Pass -quit with executeMethod unless your method exits Unity itself ' +
-    '(never with -runTests), or the run sits until timeoutSec (default 600, max 3600). "env" keys are UPPER_CASE; ' +
-    'LD_*, PATH, HOME, DISPLAY, XAUTHORITY, UNITY_* and BWRAP* are refused. One run per project at a time, ' +
-    'at most 2 agent runs at once and one start per agent every 5 minutes (extra requests wait in the queue), so batch ' +
-    'all tests for a change into one run and never rerun a passing result; ' +
-    'and a project already open in another Unity is refused, as is a Library hardlinked to another tree: ' +
-    'seed a worktree Library with cp -a --reflink=auto, never cp -al. When it ends you get an inbox message; results are in ' +
-    '{{resultsFile}}: result.json {ok, exitCode, reason, durationSec, logPath, outputs}, unity.log, and whatever ' +
-    'your method wrote to the folder named by the MD_UNITY_OUT environment variable. Outside the project and that ' +
-    "folder, writes are refused. Each run gets its own copy of the game's PlayerPrefs, seeded from the user's and " +
-    'discarded after, so runs never share settings and need no save window. Screenshots: ScreenCapture returns null ' +
-    'in batch mode, so a capture method must call PlayModeWindow.SetCustomRenderingResolution before ' +
-    'EditorApplication.EnterPlaymode, switch root Screen Space - Overlay canvases to Screen Space - Camera for ' +
-    'the shot, then render a Camera into a RenderTexture and ReadPixels it.'
+    'UNITY: harness only; batch/GPU, no window. JSON {{requestsFile}}: ' +
+    '{"project":"<agent/extra-dir project>","executeMethod":"Namespace.Class.Method","args":[],"env":{},"timeoutSec":600} (required). ' +
+    'args: -runTests/-quit; -testPlatform/-testFilter/-testCategory/-assemblyNames/-buildTarget <v>; ' +
+    '-testResults [<file>]. Harness adds -batchmode, -projectPath, -logFile, -force-vulkan (Vulkan-only GPU); reject others. ' +
+    'executeMethod needs -quit unless it exits Unity; never with -runTests. timeoutSec: 600 default, 3600 max. ' +
+    'Env: uppercase keys only; ban LD_*, PATH, HOME, DISPLAY, XAUTHORITY, UNITY_*, BWRAP*. ' +
+    'Queue: 1 run/project, max 2 concurrent, 1 start/agent/5 min; extras wait. Group each change\'s tests; never rerun a pass. ' +
+    'Reject open projects and cross-tree hardlinked Libraries. Seed worktree Library: ' +
+    'cp -a --reflink=auto, never cp -al. Then end your turn: the result lands on your card (jobResults) and a fresh session starts on it; never wait or poll. Result: result.json ' +
+    '{ok, exitCode, reason, durationSec, logPath, outputs}, unity.log and MD_UNITY_OUT. Writes only in project/MD_UNITY_OUT. ' +
+    'PlayerPrefs: copy user values per run; discard after. Screenshots (ScreenCapture null in batch): ' +
+    'PlayModeWindow.SetCustomRenderingResolution precedes EditorApplication.EnterPlaymode; switch root canvases ' +
+    'Screen Space - Overlay to Screen Space - Camera; render Camera to RenderTexture and ReadPixels.'
 });
 
 type TemplateValues = Record<string, string | number | undefined | null>;

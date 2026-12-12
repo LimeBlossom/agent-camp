@@ -17,26 +17,26 @@ const ERR = 'the agent sandbox does not support provider "codex" yet';
 
 function state(jailRefused) {
   return {
-    fleet: { agents: [{ id: 'spruce', name: 'Spruce', isGod: false, dormant: false, breaker: 'healthy', lastActiveSecAgo: 60, inboxBacklog: 0, ...(jailRefused ? { jailRefused } : {}) }] },
+    fleet: { agents: [{ id: 'scorbunny', name: 'Scorbunny', isGod: false, dormant: false, breaker: 'healthy', lastActiveSecAgo: 60, inboxBacklog: 0, ...(jailRefused ? { jailRefused } : {}) }] },
     tasks: { tasks: [] }
   };
 }
 
 test('refusals: recorded per agent, cleared by a later successful spawn', () => {
   const r = new JailRefusals();
-  assert.equal(r.get('spruce'), null);
-  r.refused('spruce', ERR, 1000);
-  assert.deepEqual(r.get('spruce'), { error: ERR, at: 1000 });
-  r.refused('spruce', ERR, 2000);
-  assert.equal(r.get('spruce').at, 2000, 'the latest refusal wins');
-  r.spawned('spruce');
-  assert.equal(r.get('spruce'), null);
+  assert.equal(r.get('scorbunny'), null);
+  r.refused('scorbunny', ERR, 1000);
+  assert.deepEqual(r.get('scorbunny'), { error: ERR, at: 1000 });
+  r.refused('scorbunny', ERR, 2000);
+  assert.equal(r.get('scorbunny').at, 2000, 'the latest refusal wins');
+  r.spawned('scorbunny');
+  assert.equal(r.get('scorbunny'), null);
 });
 
 test('standup names a jail-refused agent and the reason', () => {
   const { fleet, tasks } = state({ error: ERR, at: 1000 });
   const report = standupProblems(fleet, tasks).join('\n');
-  assert.match(report, /spruce/);
+  assert.match(report, /scorbunny/);
   assert.match(report, /sandbox refused/i);
   assert.match(report, /codex/);
 });
@@ -54,5 +54,5 @@ test('floor tool shows a jail-refused agent as down', t => {
   fs.writeFileSync(path.join(root, 'tasks.json'), JSON.stringify(tasks));
   const result = floorSummary({ hiveRoot: root });
   assert.equal(result.ok, true);
-  assert.match(result.summary.split('\n').find(line => line.includes('[spruce]')), /sandbox refused/i);
+  assert.match(result.summary.split('\n').find(line => line.includes('[scorbunny]')), /sandbox refused/i);
 });

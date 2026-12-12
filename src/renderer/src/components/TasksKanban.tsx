@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isBacklogged } from '@shared/backlog';
+import { kanbanColumns, type KanbanStatus } from '@shared/kanbanColumns';
 import { cardNickname } from '@shared/cardNickname';
-import { priorityDots } from '@shared/taskPriority';
+import { modelsLabel, type CardModelRun } from '@shared/cardModels';
+import { focusLabel, focusTitle, type CardFocus } from '@shared/focusedTime';
+import { NEXT_DOTS, priorityDots, priorityLevel, priorityOfDots } from '@shared/taskPriority';
+import type { TaskPriority } from '@shared/taskPriority';
+import { stepLabel, stepsView } from '@shared/cardSteps';
 import { useTranslation } from 'react-i18next';
 import { PixelPanel } from './PixelPanel';
 import { PixelButton } from './PixelButton';
@@ -11,6 +16,16 @@ import { useStore } from '@/store/store';
 import { MarkdownPreview } from '@/markdown/MarkdownPreview';
 import { useRtl } from '@/i18n/useDirection';
 import { useCardFiles } from './cardFiles';
+import { OpenAskAnswer } from './OpenAskAnswer';
+import { CardRelations } from './CardRelations';
+import { CreditsCardRunControl } from './CreditsCardRunControl';
+import { relatedIds } from '@shared/cardRelations';
+import {
+  POOL_ASSIGNEE, clearFilters, columnCountLabel, isFilterActive,
+  loadTasksView, saveTasksView, viewTasks, waitingReasons, waitingCountsOver, WAITING_ON, toggleGroup, activeGroupValue, type FilterGroup, type TasksSort, type TasksView, type WaitingOn,
+  boardProjectCounts, settleProjectFilter
+} from '@shared/tasksFilter';
+import { ProjectChip } from './AskMeTab';
 
 /** A card on the task kanban. Mirrors HiveTask in the main/preload process —
  *  re-declared locally so the renderer doesn't reach into the preload package
@@ -18,6 +33,8 @@ import { useCardFiles } from './cardFiles';
 export interface HumanQA {
   q: string;
   a?: string;
+  /** A backend key slot (apikey:<backend>): only the phone's masked field or Settings > Backend keys answers it. */
+  secret?: string;
   askedAt?: string;
   answeredAt?: string;
   /** Set when the human dismisses the ask from the ASK ME board WITHOUT
@@ -26,32 +43,59 @@ export interface HumanQA {
   dismissedAt?: string;
   /** askedAt of the newer ask that retired this one (set together with dismissedAt). */
   supersededBy?: string;
-  /** "camp-propose" when an outside Claude session relayed the answer (askRelay.ts); unset when the human typed it in Camp. */
+  /** "camp-propose" when an outside Claude session relayed the answer, "boss-chat" when the Boss recorded one Lime gave in its chat (askRelay.ts); unset when Lime typed it in Camp. */
   via?: string;
   /** Folder of the session that relayed it. */
   relayedFrom?: string;
+  /** Agent id that asked (the task-patch sender). */
+  askedBy?: string;
+  /** "yes_no" or the option labels the ask offered. */
+  answers?: 'yes_no' | string[];
 }
 
 export interface HiveTask {
+  /** Which model ran each worker session on this card (harness-recorded). */
+  models?: CardModelRun[];
+  /** Focused clock time per model (card 2393). */
+  focus?: CardFocus;
   id: string;
   title: string;
   nickname?: string;
   description?: string;
   brief?: string;
   assignee?: string;
+  assignment?: 'pool';
   status: 'todo' | 'doing' | 'blocked' | 'done';
   dependsOn: string[];
+  related?: string[];
+  supersededBy?: string;
   priority: number;
   createdAt: string;
-  /** Short project name ("SphereSurvivors", "Alpha", "Delta"), for the ASK ME filter. */
+  /** Short project name ("SphereSurvivors", "WWR", "CCT"), for the ASK ME filter. */
   project?: string;
   /** First-class human feedback: the god appends {q} when a card needs the
    *  human; the ASK ME view fills in {a}. Full history stays on the card. */
   humanQA?: HumanQA[];
-  /** Set while the human has the card shelved in the Backlog (shared/backlog.ts). */
+  /** Set while Lime has the card shelved in the Backlog (shared/backlog.ts). */
   backloggedAt?: string;
+  review?: { head?: string; requestedAt?: string };
+  parkedAt?: string;
+  bossTriage?: { at?: string; reason?: string };
+  unityBroker?: unknown;
+  /** A worker's park (restart, card or date); computeWaitingOn derives the Blocked column from it. */
+  workerWait?: unknown;
+  openBrokerRequest?: boolean;
+  /** Done awaiting the Boss's verification run: computeWaitingOn and doneAwaitsBoss read it. */
+  verifying?: { branch: string; since: string };
+  /** A pending merge approval; kept loose like main/phone.ts. doneAwaitsBoss and mergeAsk read it. */
+  approveAction?: unknown;
   difficulty?: 'easy' | 'normal' | 'hard';
   sendBacks?: number;
+  /** Work kind, ordered steps, finished steps and the tests signal: the inputs of shared/cardSteps.ts. */
+  kind?: string;
+  steps?: unknown;
+  stepsDone?: unknown;
+  testsReady?: unknown;
   /** Files saved with the card; a hotkey snip's image is kind 'snip' (main/snipCard.ts). */
   attachments?: Array<{ kind: string; path: string }>;
 }
@@ -67,17 +111,18 @@ export function openQuestion(t: HiveTask): HumanQA | undefined {
   return undefined;
 }
 
-/** Waiting on the human = blocked with an unanswered question on the card, and
+/** Waiting on the human = non-done with an unanswered question on the card, and
  *  not shelved in the Backlog. */
 export function waitsOnHuman(t: HiveTask): boolean {
-  return t.status === 'blocked' && !!openQuestion(t) && !isBacklogged(t);
+  return t.status !== 'done' && !!openQuestion(t) && !isBacklogged(t);
 }
 
 type Status = HiveTask['status'];
 
-const COLUMNS: { key: Status; labelKey: string; accent: string }[] = [
+const COLUMNS: { key: KanbanStatus; labelKey: string; accent: string }[] = [
   { key: 'todo',    labelKey: 'kanban.colTodo',    accent: 'var(--cth-sky)' },
   { key: 'doing',   labelKey: 'kanban.colDoing',   accent: 'var(--cth-lemon)' },
+  { key: 'review',  labelKey: 'kanban.colReview',  accent: 'var(--cth-lilac)' },
   { key: 'blocked', labelKey: 'kanban.colBlocked', accent: 'var(--cth-coral)' },
   { key: 'done',    labelKey: 'kanban.colDone',    accent: 'var(--cth-mint)' }
 ];
@@ -111,10 +156,15 @@ export function parseTasks(raw: unknown): HiveTask[] {
       title: typeof t.title === 'string' ? t.title : '(untitled)',
       nickname: typeof t.nickname === 'string' && t.nickname.trim() ? t.nickname.trim() : undefined,
       description: typeof t.description === 'string' ? t.description : undefined,
+      ...(Array.isArray(t.models) && t.models.length ? { models: t.models.filter((m): m is CardModelRun => !!m && typeof m === 'object' && typeof (m as CardModelRun).model === 'string') } : {}),
+      ...(focusLabel(t.focus) ? { focus: t.focus as CardFocus } : {}),
       assignee: typeof t.assignee === 'string' ? t.assignee : undefined,
+      ...(t.assignment === 'pool' ? { assignment: 'pool' as const } : {}),
       status: (['todo', 'doing', 'blocked', 'done'] as const).includes(t.status as Status)
         ? (t.status as Status) : 'todo',
       dependsOn: Array.isArray(t.dependsOn) ? t.dependsOn.filter((d): d is string => typeof d === 'string') : [],
+      related: Array.isArray(t.related) ? relatedIds(t.related) : undefined,
+      supersededBy: typeof t.supersededBy === 'string' ? t.supersededBy : undefined,
       priority: priorityDots(t.priority),
       createdAt: typeof t.createdAt === 'string' ? t.createdAt : new Date().toISOString(),
       humanQA: Array.isArray(t.humanQA)
@@ -131,6 +181,21 @@ export function parseTasks(raw: unknown): HiveTask[] {
             supersededBy: typeof e.supersededBy === 'string' ? e.supersededBy : undefined
           }))
         : undefined,
+      // Shelved in the Backlog: kanbanColumns and waitsOnHuman read it, so it must survive the parse.
+      backloggedAt: typeof t.backloggedAt === 'string' && t.backloggedAt ? t.backloggedAt : undefined,
+      ...(t.review && typeof t.review === 'object' ? { review: t.review as HiveTask['review'] } : {}),
+      ...(typeof t.parkedAt === 'string' && t.parkedAt ? { parkedAt: t.parkedAt } : {}),
+      ...(t.bossTriage && typeof t.bossTriage === 'object' ? { bossTriage: t.bossTriage as HiveTask['bossTriage'] } : {}),
+      ...(t.unityBroker !== undefined ? { unityBroker: t.unityBroker } : {}),
+      ...(t.workerWait && typeof t.workerWait === 'object' ? { workerWait: t.workerWait } : {}),
+      ...(typeof t.openBrokerRequest === 'boolean' ? { openBrokerRequest: t.openBrokerRequest } : {}),
+      ...(t.verifying && typeof t.verifying === 'object'
+        ? { verifying: t.verifying as HiveTask['verifying'] } : {}),
+      ...(t.approveAction && typeof t.approveAction === 'object' ? { approveAction: t.approveAction } : {}),
+      kind: typeof t.kind === 'string' ? t.kind : undefined,
+      steps: Array.isArray(t.steps) ? t.steps : undefined,
+      stepsDone: Array.isArray(t.stepsDone) ? t.stepsDone : undefined,
+      testsReady: t.testsReady && typeof t.testsReady === 'object' ? t.testsReady : undefined,
       attachments: Array.isArray(t.attachments)
         ? (t.attachments as unknown[])
           .filter((a): a is { kind: string; path: string } => !!a && typeof a === 'object'
@@ -150,6 +215,14 @@ export function TasksKanban() {
   const { t } = useTranslation();
   const agents = useStore((s) => s.agents);
   const [tasks, setTasks] = useState<HiveTask[]>([]);
+  const [tasksLoaded, setTasksLoaded] = useState(false);
+  // The real projects (projects.json): the only chips the project filter offers.
+  const [validProjects, setValidProjects] = useState<string[]>([]);
+  useEffect(() => { window.cth.hiveProjects().then(setValidProjects).catch(() => { /* no chips until it loads */ }); }, []);
+  const board = kanbanColumns(tasks);
+  // The filter bar and sort, kept per viewer across panel close and app restart.
+  const [view, setView] = useState<TasksView>(() => loadTasksView(viewStorage()));
+  const commitView = (next: TasksView) => { setView(next); saveTasksView(viewStorage(), next); };
   // Detail view: cards show just the title — clicking one opens the full
   // breakdown as an APP-WIDE overlay over the office floor (see
   // TaskDetailOverlay) — the content grows (contracts, deps, human Q&A), so it
@@ -158,7 +231,7 @@ export function TasksKanban() {
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
 
   const refresh = useCallback(async () => {
-    try { setTasks(parseTasks(await window.cth.hiveTasks())); } catch { /* keep last good */ }
+    try { setTasks(parseTasks(await window.cth.hiveTasks())); setTasksLoaded(true); } catch { /* keep last good */ }
   }, []);
 
   // Dismiss a card off the board (human-initiated). The kanban is otherwise the
@@ -190,6 +263,35 @@ export function TasksKanban() {
         ?? id)
       : undefined;
 
+  // Filter options come from the cards on the board (Backlog cards are not listed here).
+  const onBoard = board.columns.flatMap((c) => c.cards);
+  const filterActive = isFilterActive(view);
+  // Reasons read the whole ledger (an unfinished dependency may sit in another column or be done).
+  const reasons = waitingReasons(tasks);
+  const waitCounts = waitingCountsOver(onBoard, reasons);
+  const columns = board.columns.map((c) => ({ key: c.key, all: c.cards, shown: viewTasks(c.cards, view, reasons) }));
+  const shownTotal = columns.reduce((n, c) => n + c.shown.length, 0);
+  const projects = boardProjectCounts(onBoard, validProjects);
+  // Once the real projects have loaded, a saved project that is no longer offered is dropped so the board is not empty.
+  useEffect(() => {
+    const next = settleProjectFilter(view, { projects: validProjects.length > 0, tasks: tasksLoaded }, projects);
+    if (next !== view) commitView(next);
+  });
+  const poolCount = onBoard.filter((t) => !t.assignee).length;
+  const assigneeCount = (id: string) => onBoard.filter((t) => t.assignee === id).length;
+  const priorityCount = (level: TaskPriority) => onBoard.filter((t) => priorityLevel(t.priority) === level).length;
+  // A group's header value: its selection, or "all" while it holds none.
+  const groupValue = (group: FilterGroup): string => {
+    const value = activeGroupValue(view, group);
+    if (value === null) return t('askMe.allProjects');
+    if (group === 'assignee') return value === POOL_ASSIGNEE ? t('kanban.pool') : (nameFor(value) ?? value);
+    if (group === 'waiting') return t(`kanban.waiting_${value}`);
+    if (group === 'priority') return t(PRIORITY_CHIPS.find((c) => c.level === value)?.key ?? 'kanban.priorityLow');
+    return value;
+  };
+  const assigneeIds = [...new Set(onBoard.map((t) => t.assignee).filter((a): a is string => !!a))]
+    .sort((a, b) => assigneeCount(b) - assigneeCount(a) || (nameFor(a) ?? a).localeCompare(nameFor(b) ?? b));
+
   return (
     <div style={{ flex: 1, minHeight: 0, display: 'flex', flexDirection: 'column', background: 'var(--cth-paper-200)', position: 'relative' }}>
       {/* Toolbar — read-only: the god is the ledger's writer. New work enters
@@ -200,11 +302,84 @@ export function TasksKanban() {
         borderBottom: '1px solid var(--cth-ink-300)'
       }}>
         <span style={{ fontFamily: 'var(--cth-font-display)', fontSize: 9, color: 'var(--cth-ink-500)' }}>
-          {t('kanban.count', { count: tasks.length })}
+          {filterActive
+            ? t('kanban.countFiltered', { shown: shownTotal, count: board.total })
+            : t('kanban.count', { count: board.total })}
         </span>
         <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--cth-ink-300)' }}>
           {t('kanban.newWorkHint')}
         </span>
+      </div>
+
+      {/* Filter bar: project, assignee, priority, search and sort. The filters combine (AND). */}
+      <div style={{
+        display: 'flex', flexDirection: 'column', gap: 6, padding: '6px 10px', flexShrink: 0,
+        borderBottom: '1px solid var(--cth-ink-300)'
+      }}>
+        <FilterGroupBlock label={t('kanban.filterProject')} value={groupValue('project')} open={view.open.project}
+          onToggle={() => commitView(toggleGroup(view, 'project'))}>
+          <ProjectChip label={t('askMe.allProjects')} count={onBoard.length} on={!view.project}
+            onClick={() => commitView({ ...view, project: null })} />
+          {projects.map((p) => (
+            <ProjectChip key={p.project} label={p.project} count={p.count} on={view.project === p.project}
+              onClick={() => commitView({ ...view, project: p.project })} />
+          ))}
+        </FilterGroupBlock>
+        <FilterGroupBlock label={t('kanban.filterAssignee')} value={groupValue('assignee')} open={view.open.assignee}
+          onToggle={() => commitView(toggleGroup(view, 'assignee'))}>
+          <ProjectChip label={t('askMe.allProjects')} count={onBoard.length} on={!view.assignee}
+            onClick={() => commitView({ ...view, assignee: null })} />
+          <ProjectChip label={t('kanban.pool')} count={poolCount} on={view.assignee === POOL_ASSIGNEE}
+            onClick={() => commitView({ ...view, assignee: POOL_ASSIGNEE })} />
+          {assigneeIds.map((id) => (
+            <ProjectChip key={id} label={nameFor(id) ?? id} count={assigneeCount(id)} on={view.assignee === id}
+              onClick={() => commitView({ ...view, assignee: id })} />
+          ))}
+        </FilterGroupBlock>
+        <FilterGroupBlock label={t('kanban.filterPriority')} value={groupValue('priority')} open={view.open.priority}
+          onToggle={() => commitView(toggleGroup(view, 'priority'))}>
+          <ProjectChip label={t('askMe.allProjects')} count={onBoard.length} on={view.priority === null}
+            onClick={() => commitView({ ...view, priority: null })} />
+          {PRIORITY_CHIPS.map(({ level, key }) => (
+            <ProjectChip key={level} label={t(key)} count={priorityCount(level)}
+              on={view.priority === level} onClick={() => commitView({ ...view, priority: level })} />
+          ))}
+        </FilterGroupBlock>
+        <FilterGroupBlock label={t('kanban.filterWaiting')} value={groupValue('waiting')} open={view.open.waiting}
+          onToggle={() => commitView(toggleGroup(view, 'waiting'))}>
+          <ProjectChip label={t('askMe.allProjects')} count={onBoard.length} on={view.waiting === null}
+            onClick={() => commitView({ ...view, waiting: null })} />
+          {WAITING_ON.map((w) => (
+            <ProjectChip key={w} label={t(`kanban.waiting_${w}`)} count={waitCounts[w]}
+              on={view.waiting === w} onClick={() => commitView({ ...view, waiting: w })} />
+          ))}
+        </FilterGroupBlock>
+        <FilterRow label={t('kanban.filterSearch')}>
+          <input
+            value={view.query}
+            onChange={(e) => commitView({ ...view, query: e.target.value })}
+            placeholder={t('kanban.searchPlaceholder')}
+            aria-label={t('kanban.filterSearch')}
+            style={{ ...inputStyle, flex: '1 1 200px', width: 'auto', minWidth: 0 }}
+          />
+          <select
+            value={view.sort}
+            onChange={(e) => commitView({ ...view, sort: e.target.value as TasksSort })}
+            aria-label={t('kanban.sortLabel')}
+            style={{
+              padding: '4px 6px', background: 'var(--cth-paper-100)', border: 'none',
+              boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)', fontFamily: 'var(--cth-font-ui)',
+              fontSize: 12, color: 'var(--cth-ink-900)', cursor: 'pointer'
+            }}
+          >
+            <option value="default">{t('kanban.sortDefault')}</option>
+            <option value="newest">{t('kanban.sortNewest')}</option>
+            <option value="oldest">{t('kanban.sortOldest')}</option>
+          </select>
+          <PixelButton variant="ghost" size="sm" disabled={!filterActive} onClick={() => commitView(clearFilters(view))}>
+            {t('kanban.clearFilters')}
+          </PixelButton>
+        </FilterRow>
       </div>
 
       {/* Columns */}
@@ -212,7 +387,9 @@ export function TasksKanban() {
         flex: 1, minHeight: 0, display: 'flex', gap: 8, padding: 10, overflowX: 'auto'
       }}>
         {COLUMNS.map((col) => {
-          const cards = tasks.filter((t) => t.status === col.key);
+          const colView = columns.find((c) => c.key === col.key);
+          const cards = colView?.shown ?? [];
+          const total = colView?.all.length ?? 0;
           return (
             <div key={col.key} style={{
               flex: '1 1 0', minWidth: 170, display: 'flex', flexDirection: 'column',
@@ -224,7 +401,7 @@ export function TasksKanban() {
                 fontFamily: 'var(--cth-font-display)', fontSize: 9, color: 'var(--cth-ink-900)'
               }}>
                 {t(col.labelKey)}
-                <span style={{ marginLeft: 'auto', fontSize: 11, fontFamily: 'var(--cth-font-ui)' }}>{cards.length}</span>
+                <span style={{ marginLeft: 'auto', fontSize: 11, fontFamily: 'var(--cth-font-ui)' }}>{columnCountLabel(cards.length, total, filterActive)}</span>
               </div>
               <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
                 {cards.length === 0 && (
@@ -236,6 +413,7 @@ export function TasksKanban() {
                     task={t}
                     accent={col.accent}
                     assigneeName={nameFor(t.assignee)}
+                    waiting={reasons.get(t.id) ?? null}
                     onOpen={() => openTaskDetail(t.id)}
                     onDismiss={() => dismissTask(t.id)}
                   />
@@ -249,14 +427,55 @@ export function TasksKanban() {
   );
 }
 
+/** One collapsible filter group: a header row with its label and selection, and its chips when open. */
+function FilterGroupBlock({ label, value, open, onToggle, children }: {
+  label: string; value: string; open: boolean; onToggle: () => void; children: React.ReactNode;
+}) {
+  return (
+    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={onToggle}
+        style={{
+          alignSelf: 'flex-start', display: 'flex', alignItems: 'center', gap: 6, padding: 0,
+          border: 'none', background: 'transparent', cursor: 'pointer',
+          fontFamily: 'var(--cth-font-ui)', fontSize: 12, color: 'var(--cth-ink-900)'
+        }}
+      >
+        <span style={{ fontFamily: 'var(--cth-font-display)', fontSize: 8, color: 'var(--cth-ink-500)' }}>{label}</span>
+        <span>{value}</span>
+        <span aria-hidden="true" style={{ color: 'var(--cth-ink-500)' }}>{open ? '▾' : '▸'}</span>
+      </button>
+      {open && <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>{children}</div>}
+    </div>
+  );
+}
+
+/** One labelled row of the filter bar; the chips wrap onto the next line on a narrow panel. */
+function FilterRow({ label, children }: { label: string; children: React.ReactNode }) {
+  return (
+    <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+      <span style={{ fontFamily: 'var(--cth-font-display)', fontSize: 8, color: 'var(--cth-ink-500)', minWidth: 64 }}>{label}</span>
+      {children}
+    </div>
+  );
+}
+
+/** The per-viewer view store; null when the renderer has no localStorage. */
+function viewStorage(): Storage | null {
+  try { return window.localStorage; } catch { return null; }
+}
+
 // ─── Card ────────────────────────────────────────────────────────────────────
 // Deliberately minimal — a colored status edge, the task id, the title, a
 // whisper of an assignee. Everything else (the full contract, deps, controls)
 // lives in the detail view a click away: a kanban card can carry little more
 // than a title.
 
-function TaskCard({ task, accent, assigneeName, onOpen, onDismiss }: {
+function TaskCard({ task, accent, assigneeName, waiting, onOpen, onDismiss }: {
   task: HiveTask;
+  waiting: WaitingOn | null;
   accent: string;
   assigneeName?: string;
   onOpen: () => void;
@@ -294,9 +513,14 @@ function TaskCard({ task, accent, assigneeName, onOpen, onDismiss }: {
             display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden'
           }}>{task.title}</span>
           <span style={{ fontSize: 9, color: 'var(--cth-ink-500)' }}>{task.difficulty ?? 'normal'} · send-backs {task.sendBacks ?? 0}</span>
-          {assigneeName && (
+          {waiting && (
+            <span data-waiting={waiting} title={t('kanban.waitingBadgeTitle')} style={{ alignSelf: 'flex-start', fontSize: 9, padding: '1px 4px', fontFamily: 'var(--cth-font-display)', background: waiting === 'lime' ? 'var(--cth-lilac)' : 'var(--cth-paper-200)', color: 'var(--cth-ink-900)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)' }}>
+              {t(`kanban.waiting_${waiting}`)}
+            </span>
+          )}
+          {(assigneeName || (task.assignment === 'pool' && !task.assignee)) && (
             <span style={{ fontSize: 10, color: 'var(--cth-ink-500)', fontFamily: 'var(--cth-font-display)' }}>
-              {assigneeName.toUpperCase()}
+              {(assigneeName ?? t('kanban.pool')).toUpperCase()}
             </span>
           )}
         </span>
@@ -328,6 +552,14 @@ function TaskCard({ task, accent, assigneeName, onOpen, onDismiss }: {
 }
 
 // ─── Detail view ─────────────────────────────────────────────────────────────
+/** The priority filter's chips, highest first. Level words, never the dot number. */
+const PRIORITY_CHIPS = [
+  { level: 'next', key: 'kanban.priorityNext' },
+  { level: 'high', key: 'kanban.priorityHigh' },
+  { level: 'medium', key: 'kanban.priorityMedium' },
+  { level: 'low', key: 'kanban.priorityLow' }
+] as const;
+
 // The full breakdown of one task: status, assignee, priority, the complete
 // description (the god writes 4-part dispatch contracts in there — preserved
 // line by line), dependencies resolved to their titles, the human Q&A trail,
@@ -354,6 +586,7 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
     .map((id) => all.find((t) => t.id === id))
     .filter((t): t is HiveTask => !!t);
   const created = new Date(task.createdAt);
+  const steps = stepsView(task);
   return (
     <div
       onClick={onClose}
@@ -394,8 +627,13 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
               }}>{t(col.labelKey)}</span>
               {assigneeName
                 ? <PixelBadge status="working" label={assigneeName} />
-                : <span style={{ fontSize: 11, color: 'var(--cth-ink-300)' }}>{t('kanban.unassigned')}</span>}
-              <PriorityDots level={Math.max(1, Math.min(5, task.priority))} />
+                : <span style={{ fontSize: 11, color: 'var(--cth-ink-300)' }}>{t(task.assignment === 'pool' && !task.assignee ? 'kanban.pool' : 'kanban.unassigned')}</span>}
+              <PriorityDots level={Math.max(1, Math.min(NEXT_DOTS, task.priority))} />
+              <select aria-label={t('kanban.filterPriority')} value={priorityOfDots(task.priority)}
+                onChange={(e) => { void window.cth.hivePatchTask(task.id, { priority: e.target.value as TaskPriority }); }}
+                style={{ ...inputStyle, width: 'auto', padding: '1px 4px', fontSize: 11 }}>
+                {PRIORITY_CHIPS.map(({ level, key }) => <option key={level} value={level}>{t(key)}</option>)}
+              </select>
               <span style={{ marginLeft: 'auto', fontSize: 10, color: 'var(--cth-ink-500)', fontFamily: 'var(--cth-font-display)' }}>
                 {isNaN(created.getTime()) ? '' : created.toLocaleString()}
               </span>
@@ -410,6 +648,20 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
             }} dir={rtl ? 'auto' : undefined}>
               {task.description?.trim() || <span style={{ color: 'var(--cth-ink-300)' }}>{t('kanban.noDescription')}</span>}
             </div>
+
+            <CardRelations task={task} all={all} />
+
+            {task.models && task.models.length > 0 && (
+              <div data-testid="card-models" style={{ fontFamily: 'var(--cth-font-mono)', fontSize: 12, color: 'var(--cth-ink-700)' }}>
+                {t('kanban.modelsLabel')}: {modelsLabel(task.models)}
+              </div>
+            )}
+
+            {focusLabel(task.focus) && (
+              <div data-testid="card-focus" title={focusTitle(task.focus)} style={{ fontFamily: 'var(--cth-font-mono)', fontSize: 12, color: 'var(--cth-ink-700)', cursor: 'help' }}>
+                {t('kanban.focusLabel')}: {focusLabel(task.focus)}
+              </div>
+            )}
 
             {/* A hotkey snip: the image itself, since the description only holds its path */}
             {task.attachments?.filter((a) => a.kind === 'snip').map((a) => (
@@ -449,15 +701,33 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
                           <MarkdownPreview source={e.a} variant="card" />
                         </div>
                       </div>
-                    ) : (
-                      <div style={{ fontSize: 11, color: 'var(--cth-coral)', fontFamily: 'var(--cth-font-display)' }}>
-                        {t('kanban.awaitingAnswer')}
-                      </div>
+                    ) : !e.dismissedAt && (
+                      <OpenAskAnswer task={task} open={e} />
                     )}
                   </div>
                 ))}
               </div>
             )}
+
+            {/* Steps, the current one marked: the assignee's engine follows its kind */}
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div style={{ fontFamily: 'var(--cth-font-display)', fontSize: 8, color: 'var(--cth-ink-500)' }}>
+                {t('kanban.steps')}
+              </div>
+              {steps.map((st) => (
+                <div key={st.number} style={{
+                  display: 'flex', alignItems: 'center', gap: 6, padding: '3px 6px',
+                  background: st.state === 'current' ? 'var(--cth-lemon)' : 'var(--cth-cream-200)',
+                  boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)',
+                  fontSize: 12, color: st.state === 'todo' ? 'var(--cth-ink-500)' : 'var(--cth-ink-900)',
+                  textDecoration: st.state === 'done' ? 'line-through' : undefined
+                }}>
+                  <span style={{ fontFamily: 'var(--cth-font-display)', fontSize: 8, flexShrink: 0 }}>{st.state === 'current' ? '>' : st.state === 'done' ? 'x' : ' '}</span>
+                  <span>{stepLabel({ ...st, total: steps.length })}</span>
+                  {st.difficulty && <span style={{ fontSize: 9, color: 'var(--cth-ink-500)' }}>{st.difficulty}</span>}
+                </div>
+              ))}
+            </div>
 
             {/* Dependencies, resolved to titles */}
             {deps.length > 0 && (
@@ -481,6 +751,9 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
               </div>
             )}
 
+            {/* Promo credits runner */}
+            <CreditsCardRunControl cardId={task.id} />
+
             {/* Controls */}
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <select
@@ -492,7 +765,7 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
                   fontSize: 12, color: 'var(--cth-ink-900)', cursor: 'pointer'
                 }}
               >
-                {COLUMNS.map((c) => (<option key={c.key} value={c.key}>{t(c.labelKey).toLowerCase()}</option>))}
+                {COLUMNS.filter((c): c is typeof c & { key: Status } => c.key !== 'review').map((c) => (<option key={c.key} value={c.key}>{t(c.labelKey).toLowerCase()}</option>))}
               </select>
               <PixelButton variant="secondary" size="sm" onClick={onAssign}>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
@@ -511,10 +784,10 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
 function PriorityDots({ level }: { level: number }) {
   const { t } = useTranslation();
   // 1 = lowest, 5 = highest. Warmer fill as priority climbs.
-  const color = level >= 4 ? 'var(--cth-coral)' : level === 3 ? 'var(--cth-lemon)' : 'var(--cth-mint)';
+  const color = level > 5 ? 'var(--cth-lilac)' : level >= 4 ? 'var(--cth-coral)' : level === 3 ? 'var(--cth-lemon)' : 'var(--cth-mint)';
   return (
-    <span title={t('kanban.priority', { level })} style={{ display: 'inline-flex', gap: 1, flexShrink: 0, marginTop: 2 }}>
-      {[1, 2, 3, 4, 5].map((i) => (
+    <span title={level > 5 ? t('kanban.priorityNext') : t('kanban.priority', { level })} style={{ display: 'inline-flex', gap: 1, flexShrink: 0, marginTop: 2 }}>
+      {Array.from({ length: Math.max(5, level) }, (_, i) => i + 1).map((i) => (
         <span key={i} style={{
           width: 4, height: 8,
           background: i <= level ? color : 'var(--cth-cream-200)',

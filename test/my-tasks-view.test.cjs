@@ -31,8 +31,8 @@ const ledger = [
   card('new-none', 'todo', { createdAt: '2026-10-02T08:00:00Z' }),
   card('high', 'todo', { priority: 'high', createdAt: '2026-10-02T09:00:00Z' }),
   card('live', 'doing', { priority: 'low' }),
-  { ...card('dep-open'), assignee: 'pine' },
-  { ...card('dep-done', 'done'), assignee: 'pine' },
+  { ...card('dep-open'), assignee: 'piplup' },
+  { ...card('dep-done', 'done'), assignee: 'piplup' },
   card('finished', 'done')
 ];
 
@@ -61,7 +61,7 @@ test('a card waiting on an undone dependency names only the undone ones', () => 
 test('the Boss view lists every open card in the same order, with assignees', () => {
   const body = renderTaskView({ tasks: ledger, agentId: 'god', isBoss: true, tasksPath: '/hive/tasks.json' });
   assert.deepEqual(listed(body), ['live', 'high', 'dep-open', 'new-none', 'old-low', 'waits', 'stuck']);
-  assert.match(body, /`dep-open` todo @pine/);
+  assert.match(body, /`dep-open` todo @piplup/);
 });
 
 test('a numeric priority is read on the kanban 1 to 5 scale', () => {
@@ -102,6 +102,6 @@ test('the harness writes my-tasks.md in nudge order with priorities', async (t) 
   hive.writeTasks(ledger);
   hive.refreshTaskViews(true);
   const body = fs.readFileSync(path.join(hive.agentDir('bulba'), 'my-tasks.md'), 'utf8');
-  assert.deepEqual(listed(body), ['live', 'high', 'new-none', 'old-low', 'waits', 'stuck']);
+  assert.deepEqual(listed(body), ['live', 'high', 'new-none', 'old-low', 'waits', 'stuck'], 'a dependency wait is todo waiting on a dep, before blocked');
   assert.match(body, /\[high;/);
 });

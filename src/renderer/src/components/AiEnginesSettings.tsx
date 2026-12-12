@@ -62,15 +62,20 @@ const linkStyle: CSSProperties = { color: 'var(--cth-ink-900)', textDecoration: 
 
 export function AiEnginesSettings({ config }: { config: HarnessConfig }) {
   const { t } = useTranslation();
-  // Keep the global "OpenAI key present" signal (boolean only) live so the Talk
-  // button's missing-key warning clears the instant the user saves their OpenAI key
-  // here — without it the gate only refreshes on next app start. apikey:openai is
-  // the same key the Realtime mint reads; saving/clearing it flips the gate.
-  const setHasOpenAiKey = useStore((s) => s.setHasOpenAiKey);
   // Which backends already have a key stored (boolean only — never the value).
   const [hasKey, setHasKey] = useState<Record<string, boolean>>({});
   const [draftKey, setDraftKey] = useState<Record<string, string>>({});
   const [note, setNote] = useState<Record<string, string>>({});
+  // Promo credit estimate under the Anthropic key: Lime's Billing reading re-anchors it.
+  const [creditsLine, setCreditsLine] = useState('');
+  const [creditsBalance, setCreditsBalance] = useState('');
+  const [creditsExpiry, setCreditsExpiry] = useState('');
+  useEffect(() => { void window.cth.creditsLine().then(setCreditsLine).catch(() => undefined); }, []);
+  const saveCredits = async () => {
+    const r = await window.cth.creditsSetAnchor({ balanceUsd: Number(creditsBalance.replace('$', '')), expiresOn: creditsExpiry.trim() || undefined });
+    if (r.ok) { setCreditsBalance(''); setCreditsExpiry(''); setCreditsLine(await window.cth.creditsLine()); }
+    else setNote((s) => ({ ...s, anthropic: r.error ?? t('aiEngines.failed') }));
+  };
   // Base-URL + default-model drafts, seeded from config.
   const [baseUrls, setBaseUrls] = useState<Partial<Record<AgentProvider, string>>>(
     config.providerBaseUrls ?? {}
@@ -101,8 +106,6 @@ export function AiEnginesSettings({ config }: { config: HarnessConfig }) {
         setHasKey((s) => ({ ...s, [backend]: true }));
         setDraftKey((s) => ({ ...s, [backend]: '' }));
         setNote((s) => ({ ...s, [backend]: t('aiEngines.saved') }));
-        // OpenAI key gates Talk — mirror presence to the store so the warning clears now.
-        if (backend === 'openai') setHasOpenAiKey(true);
       } else setNote((s) => ({ ...s, [backend]: r.error ?? t('aiEngines.failed') }));
     } catch (e) { setNote((s) => ({ ...s, [backend]: e instanceof Error ? e.message : String(e) })); }
   };
@@ -111,8 +114,6 @@ export function AiEnginesSettings({ config }: { config: HarnessConfig }) {
       await window.cth.providerKeyClear(backend);
       setHasKey((s) => ({ ...s, [backend]: false }));
       setNote((s) => ({ ...s, [backend]: t('aiEngines.cleared') }));
-      // OpenAI key gates Talk — clearing it disables Talk; reflect that immediately.
-      if (backend === 'openai') setHasOpenAiKey(false);
     } catch { /* noop */ }
   };
 
@@ -159,6 +160,18 @@ export function AiEnginesSettings({ config }: { config: HarnessConfig }) {
               )}
             </div>
             {note[b.id] && <div style={{ fontSize: 11, color: 'var(--cth-ink-500)' }}>{note[b.id]}</div>}
+            {b.id === 'anthropic' && creditsLine && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                <div style={{ fontSize: 11, color: 'var(--cth-ink-700)' }}>{creditsLine}</div>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  <input type="text" inputMode="decimal" placeholder={t('aiEngines.creditsBalancePlaceholder')} value={creditsBalance}
+                    onChange={(e) => setCreditsBalance(e.target.value)} style={inputStyle} />
+                  <input type="text" placeholder={t('aiEngines.creditsExpiryPlaceholder')} value={creditsExpiry}
+                    onChange={(e) => setCreditsExpiry(e.target.value)} style={inputStyle} />
+                  <PixelButton variant="secondary" size="sm" onClick={() => void saveCredits()}>{t('aiEngines.creditsSetReading')}</PixelButton>
+                </div>
+              </div>
+            )}
           </div>
         ))}
       </div>

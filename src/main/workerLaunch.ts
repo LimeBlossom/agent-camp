@@ -5,6 +5,8 @@
  */
 import { type AgentProvider, autoModeFlagForProvider, hasAutoModeStance, inferAgentProvider, normalizeAgentProvider, providerPreset } from '../shared/agentProvider';
 import { tokenizeCommand } from '../shared/commandLine';
+import { hasExactBossBudget } from '../shared/contextPressure';
+import type { ContextRule } from '../shared/triggers';
 
 export interface WorkerLaunch {
   /** The executable name alone — what the PTY layer resolves and spawns. */
@@ -19,6 +21,44 @@ export interface WorkerLaunch {
 export function workerContextEnv(provider: AgentProvider, isGod = false, agentId?: string): Record<string, string> {
   if (provider !== 'claude' || isGod || agentId === 'god') return {};
   return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000' };
+}
+
+/** Claude Code auto-compacts this many tokens below CLAUDE_CODE_AUTO_COMPACT_WINDOW: the
+ *  "Autocompact buffer" `/context` shows on 2.1.339 (workers on 250000 compact at ~217k). */
+export const CLAUDE_AUTOCOMPACT_BUFFER_TOKENS = 33_000;
+/** Claude Code treats a smaller CLAUDE_CODE_AUTO_COMPACT_WINDOW as this minimum (and warns). */
+export const CLAUDE_MIN_AUTO_COMPACT_WINDOW = 100_000;
+
+/** The Claude auto-compact window that makes the CLI compact at the Boss budget
+ *  (contextTrigger.compact.bossMinContextTokens), or undefined when the rule is off or has none. */
+export function bossAutoCompactWindow(rule: ContextRule | undefined): number | undefined {
+  if (!rule?.enabled || !hasExactBossBudget(rule)) return undefined;
+  return Math.max(Math.round(rule.bossMinContextTokens! + CLAUDE_AUTOCOMPACT_BUFFER_TOKENS), CLAUDE_MIN_AUTO_COMPACT_WINDOW);
+}
+
+/** What a Boss launch adds so its own CLI compacts at the Boss budget. The hourly /compact
+ *  trigger only checks the budget on its tick, so without this the Boss grows past it between ticks. */
+export function bossCompactLaunch(provider: AgentProvider, rule: ContextRule | undefined): { env: Record<string, string>; args: string[] } {
+  const window = bossAutoCompactWindow(rule);
+  if (window === undefined) return { env: {}, args: [] };
+  if (provider === 'claude') return { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(window) }, args: [] };
+  if (provider === 'codex') return { env: {}, args: ['-c', `model_auto_compact_token_limit=${Math.round(rule!.bossMinContextTokens!)}`] };
+  return { env: {}, args: [] };
+}
+
+/** The context-window launch settings for one spawn, merged onto its env and argv: the worker
+ *  cap for a Claude worker, and for the Boss the launch that compacts at the Boss budget.
+ *  Codex reads `-c` as a root option, so the Boss argv goes before any prompt or subcommand. */
+export function contextLaunch(
+  opts: { env?: Record<string, string>; args?: string[]; id?: string; hive?: { isGod?: boolean; id?: string } },
+  provider: AgentProvider,
+  compactRule: ContextRule | undefined
+): { env: Record<string, string>; args: string[] } {
+  const env = { ...(opts.env ?? {}), ...workerContextEnv(provider, opts.hive?.isGod, opts.hive?.id ?? opts.id) };
+  const args = opts.args ?? [];
+  if (!opts.hive?.isGod) return { env, args };
+  const boss = bossCompactLaunch(provider, compactRule);
+  return { env: { ...env, ...boss.env }, args: [...boss.args, ...args] };
 }
 
 export function buildWorkerLaunch(opts: {

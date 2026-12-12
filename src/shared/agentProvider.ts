@@ -15,7 +15,9 @@
 import type { CmdGroup } from './claudeCommands';
 import { COMMAND_GROUPS as CLAUDE_COMMAND_GROUPS } from './claudeCommands';
 import { CODEX_COMMAND_GROUPS } from './codexCommands';
+import { tokenizeCommand } from './commandLine';
 import { GROK_COMMAND_GROUPS } from './grokCommands';
+import providerInstallCommands from './providerInstallCommands.json';
 
 // NOTE: 'claw' (claw-code) was removed as a selectable provider — its upstream is
 // an unmaintained "museum exhibit" repo, not a production CLI. Re-add a supported
@@ -184,7 +186,7 @@ export const AGENT_PROVIDER_PRESETS: AgentProviderPreset[] = [
     recommendedOrchestratorModel: 'claude-opus-5-5[1m]',
     resumeFlag: '--resume',
     // Official Claude Code install (npm global). Used by the missing-CLI auto-install.
-    installCommand: 'npm install -g @anthropic-ai/claude-code',
+    installCommand: providerInstallCommands.claude,
     // Anthropic's official native installer — a standalone binary, no node/npm.
     // The only rung of the ladder that works on a machine with no Node at all.
     nativeInstallCommand: {
@@ -241,7 +243,7 @@ export const AGENT_PROVIDER_PRESETS: AgentProviderPreset[] = [
     resumeFlag: undefined,
     resumeSubcommand: 'resume',
     // Official OpenAI Codex CLI install (npm global). Used by the missing-CLI auto-install.
-    installCommand: 'npm install -g @openai/codex',
+    installCommand: providerInstallCommands.codex,
     docsUrl: 'https://github.com/openai/codex'
   },
   {
@@ -318,7 +320,8 @@ export const AGENT_PROVIDER_PRESETS: AgentProviderPreset[] = [
     hookBridge: 'agy', // installAgyHooks() → ~/.gemini/.../hooks.json (translating shim)
     canReceiveInbox: true, // via the agy-hook bridge (Stop→drain); verified agy honors hook decisions
     initialPromptFlag: '-i', // agy --prompt-interactive: orient the session, then continue
-    recommendedOrchestratorModel: 'Gemini 4 Argon (High)', // agy takes the display-name label
+    recommendedOrchestratorModel: 'gemini-pro-orchestrator-neon',
+    // The weekly check uses the shared `agy update` command. It requires an existing binary.
     resumeFlag: '--conversation' // agy: resume a previous conversation by ID
   },
   {
@@ -621,7 +624,7 @@ export function canReceiveInbox(provider: AgentProvider | undefined): boolean {
 
 /** The bare executable from a command string ('agy --model x' → 'agy'). */
 function commandBinary(command: string | undefined): string {
-  const first = (command ?? '').trim().split(/\s+/)[0] ?? '';
+  const [first = ''] = tokenizeCommand(command ?? '');
   // strip a path + extension so 'C:\...\agy.exe' and '/usr/bin/claude' both map
   const leaf = first.split(/[\\/]/).pop() ?? first;
   return leaf.replace(/\.(exe|cmd|bat|ps1)$/i, '').toLowerCase();
@@ -668,23 +671,26 @@ export function defaultCommandForProvider(provider: AgentProvider, fallback = ''
 }
 
 /** Build the command line to feed into spawnPty, honoring the provider's flags,
- *  autoMode, and an optional per-agent model override. Claude keeps the user's
- *  configured `defaultCommand`; other providers use their preset binary so the
- *  app works without Claude installed. */
+ *  autoMode, and an optional per-agent model override. Claude accepts a configured
+ *  Claude binary or wrapper. A default for another known provider can be left
+ *  over after a Boss engine switch, so use the Claude preset in that case. */
 export function buildSpawnCommand(
   config: { defaultCommand?: string; autoMode?: boolean },
   model?: string,
   provider: AgentProvider = inferAgentProvider(config.defaultCommand)
 ): string {
   const preset = providerPreset(provider);
-  const base =
-    provider === 'claude'
-      ? config.defaultCommand || preset.defaultCommand
-      : provider === 'custom'
-        ? config.defaultCommand || ''
-        : preset.defaultCommand;
+  const defaultProvider = inferAgentProvider(config.defaultCommand);
+  const useDefault = provider === 'custom' || (
+    provider === 'claude' && (defaultProvider === 'claude' || defaultProvider === 'custom')
+  );
+  const base = useDefault ? config.defaultCommand || preset.defaultCommand : preset.defaultCommand;
   let cmd = base;
   if (preset.supportsModel && model && preset.modelFlag) {
+    // A default command that already names a model (card 1915) keeps only the picked one: two --model
+    // flags leave the first, the stale model, to run.
+    const flag = preset.modelFlag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    cmd = cmd.replace(new RegExp(`\\s+${flag}(?:\\s+(?:"[^"]*"|\\S+))?`, 'g'), '');
     const m = /\s/.test(model) ? `"${model}"` : model;
     cmd = `${cmd} ${preset.modelFlag} ${m}`;
   }

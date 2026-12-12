@@ -96,11 +96,6 @@ test('formatAgyQuota formats multi-pool quotas and converts remaining to used', 
         fiveHour: { remaining: 0, note: 'Refreshes in 4h 18m' },
         weekly: { remaining: 61, note: 'Refreshes in 6d 14h' },
       },
-      {
-        name: 'Argon',
-        label: 'argon',
-        weekly: { remaining: 0, note: 'Refreshes in 2d 2h' },
-      },
     ],
   };
 
@@ -121,12 +116,6 @@ test('formatAgyQuota formats multi-pool quotas and converts remaining to used', 
         segments: [
           { label: '5h', percent: 100, reset: '4h 18m' },
           { label: 'wk', percent: 39, reset: '6d 14h' },
-        ],
-      },
-      {
-        label: 'argon',
-        segments: [
-          { label: 'wk', percent: 100, reset: '2d 2h' },
         ],
       },
     ],
@@ -274,19 +263,13 @@ test('phone page renders usage limits on floor tab with correct color classes', 
             { label: 'wk', percent: 39, reset: '6d 14h' },
           ],
         },
-        {
-          label: 'argon',
-          segments: [
-            { label: 'wk', percent: 95, reset: '2d 2h' },
-          ],
-        },
       ],
     },
   ];
 
   const state1 = {
     live: true, asks: [], board: [],
-    agents: [{ id: 'a1', name: 'Maple', status: 'idle', isGod: true }],
+    agents: [{ id: 'a1', name: 'Pikachu', status: 'idle', isGod: true }],
     limits: sampleLimits,
   };
 
@@ -310,16 +293,14 @@ test('phone page renders usage limits on floor tab with correct color classes', 
   const warnSpans = chips[1].all((n) => n.className && n.className.includes('lwarn'));
   assert.equal(warnSpans.length, 1, '80% gets lwarn class');
 
-  // Verify Agy chip content and danger color (100% and 95%)
+  // Verify Agy chip content and danger color (100%)
   assert.ok(chips[2].textContent.includes('agy'));
   assert.ok(chips[2].textContent.includes('gem'));
   assert.ok(chips[2].textContent.includes('5h 0%'));
   assert.ok(chips[2].textContent.includes('claude'));
   assert.ok(chips[2].textContent.includes('5h 100% (4h 18m)'));
-  assert.ok(chips[2].textContent.includes('argon'));
-  assert.ok(chips[2].textContent.includes('wk 95% (2d 2h)'));
   const dangerSpans = chips[2].all((n) => n.className && n.className.includes('ldanger'));
-  assert.equal(dangerSpans.length, 2, '100% and 95% get ldanger class');
+  assert.equal(dangerSpans.length, 1, '100% gets ldanger class');
 
   // Verify node reuse across unchanged polls
   await p.poll();

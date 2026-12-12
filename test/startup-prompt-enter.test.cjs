@@ -8,7 +8,7 @@ const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
 const { createPromptSubmitWatch, pressEnterUntilSubmitted } = loadTs('src/shared/promptSubmit.ts');
 const { ptyPayload } = loadTs('src/renderer/src/hooks/queueDelivery.ts');
-const { inboxNudgeText } = loadTs('src/shared/hiveNudge.ts');
+const { inboxNudgeText, liveWakeIds } = loadTs('src/shared/hiveNudge.ts');
 
 const read = (name) => fs.readFileSync(path.resolve(__dirname, '..', name), 'utf8');
 const renderer = read('src/renderer/src/hooks/useHive.ts');
@@ -32,7 +32,7 @@ function functions(source, names, bindings) {
 
 function harness(provider, confirmAt, { stale = false, foreignAt = 0 } = {}) {
   const watch = createPromptSubmitWatch();
-  const agentId = 'cedar-test';
+  const agentId = 'charmander-test';
   const ptyId = 'agent-test';
   const writes = [];
   const warnings = [];
@@ -76,10 +76,12 @@ function harness(provider, confirmAt, { stale = false, foreignAt = 0 } = {}) {
   let wakeDelivery;
   const beat = functions(main, ['runWorkerWakeBeat'], {
     console: bindings.console,
+    liveWakeIds,
     hive: {
       enabled: () => true,
       registry: () => ({ godId: 'god', agents: { [agentId]: { provider } } }),
-      inbox: () => [{ id: 'unread-1' }]
+      inbox: () => [{ id: 'unread-1' }],
+      claimNudgeIds: (_agentId, ids) => ids
     },
     limitHeld: () => false,
     ptyForAgent: () => ptyId,
@@ -137,15 +139,15 @@ for (const route of ['renderer', 'watchdog']) {
 // These routes converge on the tested renderer sender. Keep argv-start distinct:
 // it already starts a turn and must not acquire a second typed START prompt.
 test('startup Boss orientation and worker seed use the serialized renderer sender', () => {
-  assert.match(renderer, /if \(res\.seedPrompt\) await submitToPty\(GOD_PTY, res\.seedPrompt, godProvider\)/);
-  assert.match(renderer, /if \(res\.kickoff\) await submitToPty\(GOD_PTY, res\.kickoff, godProvider\)/);
-  assert.match(renderer, /else if \(!res\.startDelivered\) await submitToPty/);
-  assert.match(renderer, /submitToPty\(\s*ptyId,\s*withStandingGoal\(live, seed\),\s*inferAgentProvider\(live\.command, live\.provider\)/);
+  // The order (seed, then kickoff, else the orientation unless on argv) is bossBootPrompts' (test/restart-boot-resume.test.cjs).
+  assert.match(renderer, /bossBootPrompts\(\{ resumed: resumedGod, kickoff: res\.kickoff, seedPrompt: res\.seedPrompt, startDelivered: res\.startDelivered/);
+  assert.match(renderer, /for \(const prompt of prompts\) \{[\s\S]*?await submitToPty\(GOD_PTY, prompt, godProvider\)/);
+  assert.match(renderer, /submitToPty\(\s*ptyId,\s*seed,\s*inferAgentProvider\(live\.command, live\.provider\)/);
 });
 
 test('restore and restart kickoff enter the queue, whose delivery uses submitToPty', () => {
   assert.match(read('src/renderer/src/hooks/useRestoreTeam.ts'), /if \(kickoff\) useStore\.getState\(\)\.enqueueMessage\(restoredAgent\.id, kickoff\)/);
-  assert.match(read('src/renderer/src/components/CommandCenterPanel.tsx'), /if \(!resume && res\.kickoff\) useStore\.getState\(\)\.enqueueMessage\(a\.id, res\.kickoff\)/);
+  assert.match(read('src/renderer/src/components/CommandCenterPanel.tsx'), /if \(res\.kickoff\) useStore\.getState\(\)\.enqueueMessage\(a\.id, res\.kickoff\)/);
   assert.match(renderer, /deliverWithAcknowledgement\([\s\S]*?\(\) => submitToPty\(/);
 });
 

@@ -18,7 +18,7 @@ export function modelStrength(model: string | undefined): ModelStrength {
   return 'neutral';
 }
 
-/** Sonnet, Flash, Luna, Haiku and the like: a hard card must not land on these while a
+/** Sonnet, Flash, Hydrogen, Luna, Haiku and the like: a hard card must not land on these while a
  *  strong entry has room. */
 export function isWeakModel(model: string | undefined): boolean {
   const s = modelStrength(model);

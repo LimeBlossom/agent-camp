@@ -29,7 +29,7 @@ test('launchAppImage passes no fd above 2 to the launched build', async t => {
   `;
   const parent = spawn(ELECTRON, ['-e', driver], {
     cwd: path.join(__dirname, '..'),
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1', TMPDIR: dir },
     stdio: ['ignore', 'inherit', 'inherit']
   });
   const code = await new Promise((resolve) => parent.once('exit', resolve));

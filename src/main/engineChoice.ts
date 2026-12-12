@@ -5,13 +5,13 @@
  * (chooseEngine). A persistent agent's fresh start balances over its own model list
  * (balanceEngines). Pure, so test/engine-choice.test.cjs can pin both.
  */
-import { isAgentProvider, type AgentProvider } from '../shared/agentProvider';
+import { inferAgentProvider, isAgentProvider, type AgentProvider } from '../shared/agentProvider';
 import { isMaxPercent } from '../shared/modelBalance';
-import { VISUAL_CHECK_POINTER, WORK_KINDS } from '../shared/workKind';
+import { VISUAL_CHECK_POINTER, WORK_KINDS, imageMakingEngineError, isWorkKind, type WorkKind } from '../shared/workKind';
 
 /** An engine a request can name: which CLI runs it, and on which model when that is
  *  what separates it from another engine on the same CLI. agy has a quota pool each for
- *  Gemini, for Claude and GPT, and for Gemini 4 Argon, so each is a separate engine. */
+ *  Gemini and for Claude and GPT, so each is a separate engine. */
 export interface Engine {
   id: EngineId;
   provider: AgentProvider;
@@ -19,17 +19,19 @@ export interface Engine {
   description?: string;
 }
 
-export type EngineId = 'agy' | 'agy-claude' | 'agy-argon' | 'codex' | 'claude';
+export type EngineId = 'agy' | 'agy-claude' | 'codex' | 'claude' | 'agent-sdk';
 
 export const DEFAULT_ENGINES: Record<EngineId, Engine> = {
-  // Pinned: agy 1.4.0 made Gemini 4 Argon its default, and the cheap tier must not
+  // Pinned: agy changes its own default model between releases, and the cheap tier must not
   // follow agy's default onto a model nobody has tested or budgeted.
-  agy: { id: 'agy', provider: 'antigravity', model: 'gemini-3.8-flash-high', description: 'Gemini Flash' },
+  agy: { id: 'agy', provider: 'antigravity', model: 'gemini-4-hydrogen-high', description: 'Gemini Hydrogen' },
   'agy-claude': { id: 'agy-claude', provider: 'antigravity', model: 'claude-opus-5-5-high', description: "Claude Opus 5.5 on agy's separate quota" },
-  // Metered for persistent agents on Argon; not in ALIASES, so a spawn request cannot name it.
-  'agy-argon': { id: 'agy-argon', provider: 'antigravity', model: 'gemini-4-argon-medium' },
   codex: { id: 'codex', provider: 'codex' },
-  claude: { id: 'claude', provider: 'claude' }
+  claude: { id: 'claude', provider: 'claude' },
+  // Headless Agent SDK wake runner billed only to the Console key (agentSdkWorker.ts). Opt-in: it is
+  // never in PROMPT_ENGINE_ORDER or a default list, only picked when a request/agent names it, and it
+  // has no subscription meter (CreditsLedger bounds it), so engineFor() never maps a CLI to it.
+  'agent-sdk': { id: 'agent-sdk', provider: 'claude', model: 'claude-sonnet-5-5', description: 'Agent SDK on promo/API credits (CAMP_CONSOLE_KEY only)' }
 };
 
 export const ENGINES = DEFAULT_ENGINES;
@@ -77,33 +79,44 @@ export function getEngineThresholds(config: EngineConfig = {}): EngineThresholds
   return result;
 }
 
-/** The order the Boss prompt teaches: Claude first for code work, Codex next, then agy
- *  (Flash) for easy or bulk work. The names in the prose follow it too. */
-export const PROMPT_ENGINE_ORDER: EngineId[] = ['claude', 'codex', 'agy-claude', 'agy'];
+/** Camp's engine order per work kind, used when a spawn request names no engines, command or
+ *  provider (card 2235: the Boss no longer picks). Code, judgment, writing, design and neural-net never go to Codex
+ *  (Lime 11-19); art kinds keep the Codex-first walk, which Codex reserves quota for. */
+const CLAUDE_FIRST: EngineId[] = ['claude', 'agy-claude', 'agy'];
+const CODEX_FIRST: EngineId[] = ['codex', 'claude', 'agy-claude', 'agy'];
+export const KIND_ENGINES: Record<WorkKind, readonly EngineId[]> = {
+  code: CLAUDE_FIRST,
+  research: CLAUDE_FIRST,
+  writing: CLAUDE_FIRST,
+  design: CLAUDE_FIRST,
+  'neural-net': CLAUDE_FIRST,
+  coverage: CLAUDE_FIRST,
+  splat: CODEX_FIRST,
+  'visual-judgment': CODEX_FIRST,
+  'image-making': CODEX_FIRST,
+  video: CODEX_FIRST
+};
 
-export function formatEnginePromptProse(engines = DEFAULT_ENGINES, wrap = false): string {
-  const names = PROMPT_ENGINE_ORDER.map((id) => `"${id}"${engines[id]?.description ? ` (${engines[id].description})` : ''}`);
-  return `\`engines\` is optional, instead of command/provider: the engines this task may run on, in order
-of preference, from ${names.slice(0, -1).join(', ')}${wrap ? '\n' : ' '}and ${names[names.length - 1]}. The harness takes the first with usage room and tells you which. Claude first for code
-work: default to ${JSON.stringify(PROMPT_ENGINE_ORDER)}, where a compile, a test run or a file that must
-exist shows whether it worked; agy (Flash) is for easy or bulk work. Put "codex" first for visual judging
-and image generation, which Codex keeps a reserve for (cap it, e.g. "codex@50"), but only when the worker's
-own judgment of a look or the images it makes are the deliverable: a visual check is code, so code whose
-one look step is a yes/no check is code work, and ${VISUAL_CHECK_POINTER}. Research, design and other
-judgment calls go on a named \`provider\` instead. \`difficulty\` (easy|normal|hard) sets the worker's effort;
-hard keeps your order but takes Flash only when nothing stronger has room. \`kind\`
-(${WORK_KINDS.join('|')}) says what the work is, on a card and on a spawn request. The human can reserve an engine's
-quota for some kinds until a date; the camp drops a reserved engine for any other kind, and for work with no kind,
-and moves it first for the kinds it is reserved for. Do not list a reserved engine to get around that, and
-code work should not list "codex".`;
+/** The engines a spawn of this kind walks; an absent or unknown kind is code. */
+export function defaultEnginesForKind(kind: unknown): EngineId[] {
+  return [...(isWorkKind(kind) ? KIND_ENGINES[kind] : KIND_ENGINES.code)];
 }
+
+/** What the Boss reads about engines: Camp picks them, so only kind and difficulty are taught. */
+export const SPAWN_KIND_PROSE = `Camp picks the engine from \`kind\` (${WORK_KINDS.join('|')}): code, research, writing, design and neural-net
+never run on Codex; art kinds start on Codex, but only when the worker's own judgment of a look or the images it
+makes are the deliverable: a visual check is code, and ${VISUAL_CHECK_POINTER}. \`difficulty\` (easy|normal|hard)
+picks the model tier. Name \`provider\` only to override; Lime's engine reservations still apply.`;
 
 const ALIASES: Record<string, EngineId> = {
   agy: 'agy',
   antigravity: 'agy',
   'agy-claude': 'agy-claude',
+  // The retired Argon pool: an old config or request that names it runs on agy.
+  'agy-argon': 'agy',
   codex: 'codex',
-  claude: 'claude'
+  claude: 'claude',
+  'agent-sdk': 'agent-sdk'
 };
 
 /** An engine at or past this share of its tighter usage window is skipped. */
@@ -160,11 +173,13 @@ export function parseEngineList(raw: unknown): EngineRef[] {
   return out;
 }
 
-/** The first listed engine that is installed and has room, unless a later one with room
- *  ranks ahead on the reset-soon or lockout rule (see balanceEngines). An engine with no reading
- *  counts as having room, since a missing meter is far more often a fresh session than
- *  an exhausted one. When every installed engine is full, the least-used one is taken
- *  rather than failing the worker. Null when no installed engine is free of an explicit refusal. */
+/** The first listed engine that is installed and has known room, unless a later metered one
+ *  with room ranks ahead on the reset-soon or lockout rule (see balanceEngines). An engine
+ *  with no reading is deprioritized behind metered engines with known room, but stays usable
+ *  as a fallback ahead of 100%-spent engines (and when no engine has a reading, preference
+ *  order decides). When every installed metered engine is full, the least-used live one is
+ *  taken rather than failing the worker. Null when no installed engine is free of an explicit
+ *  refusal. */
 export function chooseEngine(
   engines: ReadonlyArray<EngineRef | string>,
   usage: EngineUsageOrReadings,
@@ -189,6 +204,82 @@ export function chooseEngine(
   const pick = pickCandidate(usable.map((ref) => ({ engine: engineRefId(ref), label: engineRefId(ref), ...(typeof ref === 'object' ? { maxPercent: ref.maxPercent } : {}) })), readings, { margin: Infinity, whenFull: 'least-used' }, 0, getEngineThresholds({ engineThresholds: options.thresholds }));
   if (!pick) return null;
   return { engine: table[engineRefId(usable[pick.index])], reason: pick.reason };
+}
+
+/** An ephemeral spawn's engine pick. `agent-sdk` has no CLI to launch (a PTY worker would run on the
+ *  subscription), so it is always blocked here and lists like ['agent-sdk', 'claude'] fall through to
+ *  the next entry. It runs only for agents enrolled in `agentSdkAgents`, woken by the scheduler. */
+export function chooseSpawnEngine(
+  engines: ReadonlyArray<EngineRef | string>,
+  usage: EngineUsageOrReadings,
+  installed: (p: AgentProvider) => boolean,
+  refused: (engine: Engine) => boolean,
+  options: EngineOptions = {}
+): { choice: EngineChoice } | { wait: string } | { error: string } {
+  const blocked = (e: Engine): boolean => e.id === 'agent-sdk' || refused(e);
+  const choice = chooseEngine(engines, usage, installed, blocked, options);
+  const table = getEngines({ engines: options.engines });
+  const refs = engines.flatMap((e) => (typeof e === 'string' && !e.includes('@') ? [e as EngineId] : parseEngineList([e])));
+  // pickCandidate falls back to the least used engine when all are full, which would spawn past a
+  // request's own maxPercent; the request's cap is its word, so a pick over it waits instead.
+  const overCap = (id: string): boolean => {
+    const ref = refs.find((r) => engineRefId(r) === id);
+    const cap = typeof ref === 'object' ? ref.maxPercent : undefined;
+    const u = (usage as Record<string, unknown>)[id];
+    const percent = typeof u === 'number' ? u : (u as { percent?: number } | undefined)?.percent;
+    return cap !== undefined && percent !== undefined && percent >= cap;
+  };
+  if (choice && !overCap(choice.engine.id)) return { choice };
+  // Installed and unrefused but over its cap: only quota stands in the way, so the request waits.
+  const waitingOn = refs.map(engineRefId).filter((id) => Object.hasOwn(table, id) && installed(table[id].provider) && !blocked(table[id]));
+  if (waitingOn.length) return { wait: `engine capacity: ${waitingOn.join(', ')} installed but at its usage cap` };
+  const ids = engines.map((e) => (typeof e === 'string' && !e.includes('@') ? e : engineRefId(parseEngineList([e])[0] ?? (e as EngineRef))));
+  const sdkNote = ids.includes('agent-sdk')
+    ? "; 'agent-sdk' cannot be spawned as an ephemeral worker: it runs enrolled agents headless via config.agentSdkAgents, so list another engine as a fallback"
+    : '';
+  return { error: `none of the requested engines (${ids.join(', ')}) is installed and free of known refusals${sdkNote}` };
+}
+
+/** The Boss's engine pick (Pikachu). Its PTY rungs are tried first, exactly as chooseEngine ranks them; the
+ *  headless 'agent-sdk' rung is taken only once every PTY rung is blocked (installed, refused or spent). A ladder
+ *  with no PTY rung has nothing to fall back from, so it is an error. `sdkFallback` marks the SDK pick so the
+ *  caller can run the wake headless as the Boss. */
+export function chooseBossEngine(
+  engines: ReadonlyArray<EngineRef | string>,
+  usage: EngineUsageOrReadings,
+  installed: (p: AgentProvider) => boolean,
+  refused: (engine: Engine) => boolean,
+  options: EngineOptions = {}
+): { choice: EngineChoice; sdkFallback: boolean } | { error: string } {
+  const refs = engines.flatMap((e) => (typeof e === 'string' && !e.includes('@') ? [e as EngineId] : parseEngineList([e])));
+  const ptyRefs = refs.filter((ref) => engineRefId(ref) !== 'agent-sdk');
+  const sdkListed = ptyRefs.length !== refs.length;
+  if (!ptyRefs.length) {
+    return { error: "the Boss ladder has no PTY engine ('agent-sdk' is only a fallback behind one of claude, codex or agy)" };
+  }
+  const pty = chooseEngine(ptyRefs, usage, installed, refused, options);
+  if (pty) return { choice: pty, sdkFallback: false };
+  if (sdkListed) {
+    // The SDK runs on the Console key and needs no CLI, so the install check does not apply to it.
+    const sdk = chooseEngine(refs.filter((ref) => engineRefId(ref) === 'agent-sdk'), usage, () => true, refused, options);
+    if (sdk) return { choice: sdk, sdkFallback: true };
+  }
+  return { error: `every PTY engine on the Boss ladder (${ptyRefs.map(engineRefId).join(', ')}) is not installed, refused or spent` };
+}
+
+/** The Boss's headless fallback decision, shared by the live gate (index.ts bossSdkGate) and its tests. `ladder` is the
+ *  Boss's engine list from config; `usable` holds the PTY engines with at least one usable walk entry. The Boss is
+ *  exhausted only when its ladder lists 'agent-sdk' and every PTY rung is blocked. The SDK rung never counts as a PTY
+ *  rung, so an agent-sdk entry in `usable` changes nothing. */
+export function bossFallbackState(input: {
+  ladder: ReadonlyArray<string>;
+  usable: ReadonlySet<string>;
+  installed: (p: AgentProvider) => boolean;
+  options?: EngineOptions;
+}): { exhausted: boolean } {
+  const refused = (e: Engine) => e.id !== 'agent-sdk' && !input.usable.has(e.id);
+  const picked = chooseBossEngine([...input.ladder], {}, input.installed, refused, input.options ?? {});
+  return { exhausted: 'sdkFallback' in picked && picked.sdkFallback };
 }
 
 /** A window that resets within this long counts as empty: it will have room again before
@@ -226,7 +317,7 @@ export interface UsageWindow {
 /** An engine as the balancer sees it: percent used of its tighter window after the
  *  reset-soon discount, and, when it is full, when it next has room. `pace` and
  *  `lockoutMs` come from its longest window (the 7d), which decides who gets work:
- *  Running out of a week matters more than of the next 5 hours. A
+ *  Lime 2026-10-23, running out of a week matters more than of the next 5 hours. A
  *  shorter window only stops an engine, through `percent` at ENGINE_FULL_PERCENT. With
  *  no window of known length, pace and lockout are the worst among its windows. They
  *  only order candidates that have room, while skipping, the all-full fallbacks and
@@ -325,7 +416,7 @@ export function projectedLockoutMs(w: UsageWindow, nowMs: number): number {
 export const LOCKOUT_TIE_MS = 3_600_000;
 
 /** A ranking window longer than this that resets within it puts its engine on the
- *  use-it-or-lose-it rule (see pickCandidate): an engine close to its
+ *  use-it-or-lose-it rule (see pickCandidate): Lime 2026-10-23, an engine close to its
  *  reset is prioritised, since its unused room is lost at the reset. Such a window at
  *  ENGINE_FULL_PERCENT or more does not skip the engine while it is projected not to
  *  lock out (see EngineReading.spendBeforeReset). */
@@ -346,12 +437,11 @@ export function windowName(lengthMs: number | undefined): string | undefined {
 }
 
 /** Which usage meter backs a provider + model, or undefined for a CLI with no meter.
- *  agy's Claude and GPT models draw on its second pool, and Gemini 4 Argon on its own. */
+ *  agy's Claude and GPT models draw on its second pool. */
 export function engineFor(provider: AgentProvider, model?: string): EngineId | undefined {
-  if (provider === 'claude') return 'claude';
+  if (provider === 'claude') return model === 'triage-local' ? undefined : 'claude';
   if (provider === 'codex') return 'codex';
   if (provider === 'antigravity') {
-    if (model === 'gemini-pro-orchestrator-g1-pro' || (model && /argon/i.test(model))) return 'agy-argon';
     return model && /claude|gpt/i.test(model) ? 'agy-claude' : 'agy';
   }
   return undefined;
@@ -427,17 +517,22 @@ function pickCandidate(
   };
   const hasRoom = (i: number): boolean => {
     const u = used(i);
+    if (u === undefined) return false;
     const e = cands[i].engine;
     const cap = cands[i].maxPercent;
-    if (cap !== undefined) return u === undefined || u < cap;
-    return u === undefined || u < thresholds.fullPercent || (!!e && !!readings[e]?.spendBeforeReset && u < 100);
+    if (cap !== undefined) return u < cap;
+    return u < thresholds.fullPercent || (!!e && !!readings[e]?.spendBeforeReset && u < 100);
   };
   const skipped: string[] = [];
   let best = -1;
   let switched = '';
   let switchedFrom = -1;
   const skippedIdx: number[] = [];
+  const unreadIdx: number[] = [];
   for (let i = 0; i < cands.length; i++) {
+    if (!cands[i].blocked) {
+      if (used(i) === undefined) unreadIdx.push(i);
+    }
     if (cands[i].blocked || !hasRoom(i)) { skipped.push(describeReading(cands[i], readings)); skippedIdx.push(i); continue; }
     if (best < 0) { best = i; continue; }
     // An entry under its own cap stays preferred: the cap is how a ladder says "use this first until X".
@@ -477,18 +572,29 @@ function pickCandidate(
     const also = rest.length ? `; also ${rest.map((i) => describeReading(cands[i], readings)).join(', ')}` : '';
     return { index: best, reason: `${describeReading(cands[best], readings)}${switched}${why}${also}` };
   }
+  // Fresh boot (no candidate has a meter reading yet): preserve preference order.
+  if (unreadIdx.length && unreadIdx.length === cands.filter((c) => !c.blocked).length) {
+    const pick = unreadIdx[0];
+    const blockedSkipped = cands.map((_, i) => i).filter((i) => cands[i].blocked);
+    const why = blockedSkipped.length ? `; skipped ${blockedSkipped.map((i) => describeReading(cands[i], readings)).join(', ')}` : '';
+    const rest = cands.map((_, i) => i).filter((i) => i !== pick && !blockedSkipped.includes(i));
+    const also = rest.length ? `; also ${rest.map((i) => describeReading(cands[i], readings)).join(', ')}` : '';
+    return { index: pick, reason: `${describeReading(cands[pick], readings)}${why}${also}` };
+  }
   // A spent engine (100%, or forced there by applyExhaustion) would only refuse, so an
-  // entry merely past the configured cutoff beats it; it is taken only when all are spent.
+  // entry merely past the configured cutoff (or one with no reading) beats it; it is taken
+  // only when all are spent. Among live entries, metered <100% beats an unknown reading.
   const eligible = cands.map((_, i) => i).filter((i) => !cands[i].blocked);
   if (!eligible.length) return null;
   const live = eligible.filter((i) => (used(i) ?? 0) < 100);
   const order = live.length ? live : eligible;
+  const cmpNum = (a: number, b: number): number => (a === b ? 0 : a - b);
   if (policy.whenFull === 'least-used') {
-    order.sort((a, b) => (used(a) ?? 0) - (used(b) ?? 0));
+    order.sort((a, b) => cmpNum(used(a) ?? Infinity, used(b) ?? Infinity) || a - b);
     return { full: true, index: order[0], reason: `every listed engine is at ${thresholds.fullPercent}%+ (${skipped.join(', ')}); took the least used` };
   }
   const roomAt = (i: number): number => { const e = cands[i].engine; return (e ? readings[e]?.roomAtMs : undefined) ?? Infinity; };
-  order.sort((a, b) => roomAt(a) - roomAt(b) || (used(a) ?? 0) - (used(b) ?? 0) || a - b);
+  order.sort((a, b) => cmpNum(roomAt(a), roomAt(b)) || cmpNum(used(a) ?? Infinity, used(b) ?? Infinity) || a - b);
   const first = order[0];
   const when = Number.isFinite(roomAt(first)) ? ` (room in ${minutesUntil(roomAt(first), nowMs)})` : '';
   return { full: true, index: first, reason: `every entry is at ${thresholds.fullPercent}%+ (${skipped.join(', ')}); took the one that resets soonest${when}` };
@@ -496,9 +602,10 @@ function pickCandidate(
 
 /** A persistent agent's pick on a fresh start, from its ordered model list.
  *  The rule, in order:
- *  1. An entry whose meter is at ENGINE_FULL_PERCENT or more is skipped (no reading = room),
- *     unless its ranking window is spendBeforeReset.
- *     A window resetting within RESET_SOON_MS already reads 0% (see readEngine).
+ *  1. An entry whose meter is at ENGINE_FULL_PERCENT or more, or has no reading, is skipped
+ *     while any metered entry has known room, unless its ranking window is spendBeforeReset.
+ *     A window resetting within RESET_SOON_MS already reads 0% (see readEngine). When no
+ *     non-local entry has a reading (fresh boot), preference order decides.
  *  2. Among the rest, when either of two entries has a ranking window resetting within
  *     RESET_PRIORITY_MS, the one projected to leave more unused percent per hour left
  *     before its reset wins (use it or lose it; an entry at or over pace, or with no such
@@ -509,9 +616,10 @@ function pickCandidate(
  *     less, or, with lockouts within LOCKOUT_TIE_MS of each other, its pace (projected
  *     percent at reset, see projectedPercent) is at least HEADROOM_MARGIN points lower;
  *     then that one does. The walk repeats against the new pick, so both are always
- *     measured from the current winner. Two entries with no reading are never compared.
- *  4. When every entry is full, the one whose full windows reset soonest wins, among
- *     the entries not at 100% when there are any.
+ *     measured from the current winner.
+ *  4. When no metered entry has room, the one whose full windows reset soonest wins, among
+ *     the entries not at 100% when there are any (with metered <100% ahead of unread entries,
+ *     and both ahead of 100%-spent entries).
  *  Explicitly blocked entries are excluded, even from the all-full fallback. */
 export function balanceEngines(
   cands: readonly Candidate[],
@@ -520,7 +628,11 @@ export function balanceEngines(
   options: EngineOptions = {}
 ): { index: number; reason: string; full?: boolean } | null {
   const thresholds = getEngineThresholds({ engineThresholds: options.thresholds });
-  return pickCandidate(cands, readings, { margin: thresholds.headroomMargin, whenFull: 'soonest-reset' }, nowMs, thresholds);
+  const eligible = cands.map((candidate, index) => ({ candidate, index }))
+    .filter(({ candidate }) => (candidate.engine as string | undefined) !== 'local');
+  const pick = pickCandidate(eligible.map(({ candidate }) => candidate), readings,
+    { margin: thresholds.headroomMargin, whenFull: 'soonest-reset' }, nowMs, thresholds);
+  return pick ? { ...pick, index: eligible[pick.index].index } : null;
 }
 
 /** Where a live agent moves when its engine is spent: the balancer's pick among entries
@@ -534,11 +646,27 @@ export function limitSwitchPick(
   options: EngineOptions = {}
 ): { index: number; reason: string; full?: boolean } | null {
   const thresholds = getEngineThresholds({ engineThresholds: options.thresholds });
-  return pickCandidate(cands, readings, { margin: thresholds.headroomMargin, whenFull: 'least-used' }, nowMs, thresholds);
+  const eligible = cands.map((candidate, index) => ({ candidate, index }))
+    .filter(({ candidate }) => (candidate.engine as string | undefined) !== 'local');
+  const pick = pickCandidate(eligible.map(({ candidate }) => candidate), readings,
+    { margin: thresholds.headroomMargin, whenFull: 'least-used' }, nowMs, thresholds);
+  return pick ? { ...pick, index: eligible[pick.index].index } : null;
 }
 
 /** The tighter of two windows, as percent used. */
 export function tighter(...percents: Array<number | undefined>): number | undefined {
   const vals = percents.filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
   return vals.length ? Math.max(...vals) : undefined;
+}
+
+/** Why a spawn request of kind image-making would start on a Claude engine, or undefined. The
+ *  first listed engine decides; with no list, the named provider or command (else defaultCommand). */
+export function imageMakingSpawnError(req: { kind?: unknown; engines?: unknown; provider?: unknown; command?: unknown; kindReason?: unknown; defaultCommand?: string }): string | undefined {
+  if (req.kind !== 'image-making') return undefined;
+  const first = parseEngineList(req.engines)[0];
+  const command = typeof req.command === 'string' && req.command.trim() ? req.command : undefined;
+  const claude = first !== undefined && !command && !req.provider
+    ? engineRefId(first) === 'claude' || engineRefId(first) === 'agy-claude'
+    : inferAgentProvider(command ?? (req.provider ? undefined : req.defaultCommand ?? 'claude'), req.provider) === 'claude';
+  return imageMakingEngineError({ kind: req.kind, claude, kindReason: req.kindReason, who: 'this spawn request' });
 }

@@ -16,7 +16,17 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentUsageSample } from './usage';
 
-export interface AgyTotals { input: number; output: number; cacheRead: number; ts: number }
+export interface AgyTotals { input: number; output: number; cacheRead: number; ts: number; contextUsed?: number }
+
+const GEMINI_4_CONTEXT_WINDOW = 1_000_000;
+const CLAUDE_CONTEXT_WINDOW = 200_000;
+
+function agyContextLimit(model: string | undefined): number | undefined {
+  const id = (model ?? '').trim().toLowerCase().replace(/\s+/g, '-');
+  if (/^gemini-4-(neon|hydrogen|carbon)(-|$)/.test(id)) return GEMINI_4_CONTEXT_WINDOW;
+  if (/^claude(-|$)/.test(id)) return CLAUDE_CONTEXT_WINDOW;
+  return undefined;
+}
 
 function varint(b: Uint8Array, i: number): [number, number] {
   let r = 0, mul = 1;
@@ -73,25 +83,30 @@ export function agyConversationDb(conversationId: string, root = join(homedir(),
   return /^[0-9a-f-]{36}$/i.test(conversationId) ? join(root, 'conversations', `${conversationId}.db`) : null;
 }
 
-const cache = new Map<string, { mtime: number; totals: AgyTotals }>();
+const cache = new Map<string, { stamp: string; totals: AgyTotals }>();
 
-/** Totals for one conversation db, re-read only when the file changes. */
+/** Totals and latest context for one conversation, refreshed on DB or WAL writes. */
 export function readAgyTotals(dbPath: string): AgyTotals | null {
-  let mtime: number;
-  try { mtime = statSync(dbPath).mtimeMs; } catch { return null; }
-  const hit = cache.get(dbPath);
-  if (hit && hit.mtime === mtime) return hit.totals;
   let db: Database.Database | null = null;
   try {
+    const main = statSync(dbPath);
+    const wal = statSync(`${dbPath}-wal`, { throwIfNoEntry: false });
+    const stamp = `${main.ino}:${main.mtimeMs}:${main.size}/${wal?.ino}:${wal?.mtimeMs}:${wal?.size}`;
+    const hit = cache.get(dbPath);
+    if (hit?.stamp === stamp) return hit.totals;
     // agy holds the file open while it runs; a read-only handle does not block it.
     db = new Database(dbPath, { readonly: true, fileMustExist: true });
-    const totals: AgyTotals = { input: 0, output: 0, cacheRead: 0, ts: mtime };
-    for (const row of db.prepare('SELECT data FROM gen_metadata').iterate() as Iterable<{ data: Buffer | null }>) {
+    const totals: AgyTotals = { input: 0, output: 0, cacheRead: 0, ts: Math.max(main.mtimeMs, wal?.mtimeMs ?? 0) };
+    // gen_metadata.idx aliases rowid, so a smaller post-compaction call can
+    // replace the previous reading while cumulative usage keeps increasing.
+    for (const row of db.prepare('SELECT data FROM gen_metadata ORDER BY rowid').iterate() as Iterable<{ data: Buffer | null }>) {
       if (!row.data) continue;
       const u = usageFromGenMetadata(row.data);
       totals.input += u.input; totals.output += u.output; totals.cacheRead += u.cacheRead;
+      const context = u.input + u.cacheRead;
+      if (context > 0) totals.contextUsed = context;
     }
-    cache.set(dbPath, { mtime, totals });
+    cache.set(dbPath, { stamp, totals });
     return totals;
   } catch {
     return null;
@@ -102,10 +117,14 @@ export function readAgyTotals(dbPath: string): AgyTotals | null {
 
 /** A usage sample for an Antigravity agent, or undefined when it has no readable conversation.
  *  `usd` is 0: agy runs on a flat subscription, so there is no per-token price to report. */
-export function agyUsageSample(agentId: string, provider: string | undefined, sessionId: string | undefined): AgentUsageSample | undefined {
+export function agyUsageSample(agentId: string, provider: string | undefined, sessionId: string | undefined, model?: string, root?: string): AgentUsageSample | undefined {
   if (provider !== 'antigravity' || !sessionId) return undefined;
-  const path = agyConversationDb(sessionId);
+  const path = agyConversationDb(sessionId, root);
   const t = path ? readAgyTotals(path) : null;
   if (!t) return undefined;
-  return { agentId, sessionId, ts: t.ts, input: t.input, output: t.output, cacheRead: t.cacheRead, cacheCreation: 0, model: null, usd: 0 };
+  return {
+    agentId, sessionId, ts: t.ts, input: t.input, output: t.output, cacheRead: t.cacheRead,
+    cacheCreation: 0, model: model?.replace(/\[[^\]]*\]$/, '').trim() || null, usd: 0,
+    contextUsed: t.contextUsed, contextLimit: agyContextLimit(model)
+  };
 }

@@ -7,6 +7,8 @@ const http = require('node:http');
 const os = require('node:os');
 const loadTs = require('../test-support/load-ts.cjs');
 const { startPhoneServer } = loadTs('src/main/phone.ts');
+const { buildSwitchChoices } = loadTs('src/main/switchChoices.ts');
+const localEngine = loadTs('src/main/localEngine.ts');
 
 const OPUS = { provider: 'claude', model: 'claude-opus-4-8', label: 'claude/claude-opus-4-8' };
 const SONNET = { provider: 'claude', model: 'claude-sonnet-4-6', label: 'claude/claude-sonnet-4-6' };
@@ -18,7 +20,7 @@ function phone(extra = {}) {
   const deps = {
     token: () => 'secret',
     state: () => ({
-      agents: [{ id: 'worker', name: 'Elm', model: 'claude-sonnet-4-6' }, { id: 'boss', name: 'Boss', isGod: true }],
+      agents: [{ id: 'worker', name: 'Fuecoco', model: 'claude-sonnet-4-6' }, { id: 'boss', name: 'Boss', isGod: true }],
       restorableAgents: [{ id: 'sleeper', name: 'Zzz' }]
     }),
     tasks: () => ({ tasks: [] }), patchTask: () => true, sendToGod() {}, enqueue: () => false, roots: () => [],
@@ -130,4 +132,89 @@ test('opening the phone picker refreshes its list for the following switch', asy
   const switched = await p.request('/api/agent-model', { id: 'worker', provider: gemini.provider, model: gemini.model });
   assert.equal(switched.status, 200);
   assert.deepEqual(refreshes, [['worker', true], ['worker', undefined]]);
+});
+
+test('Boss phone choices exclude the retired local trial even when Ollama is healthy', async () => {
+  const premium = { provider: 'claude', model: 'claude-opus-4-8', label: 'Claude Opus 4.8' };
+  const local = { provider: 'claude', model: 'triage-local', label: 'Local (Ollama: triage-local)' };
+  const choices = buildSwitchChoices({
+    agentId: 'boss', isBoss: true, ollamaHealthy: true,
+    tiers: [premium], current: SONNET, catalog: [],
+    allowed: (entries) => entries
+  });
+  const p = phone({
+    state: () => ({ agents: [{ id: 'boss', name: 'Boss', isGod: true }] }),
+    modelChoices: () => ({
+      current: SONNET,
+      choices: choices.map((e) => ({ ...e, label: e.model === local.model ? local.label : e.label }))
+    })
+  });
+  const got = await p.request('/api/agent-model?id=boss');
+  assert.equal(got.status, 200);
+  assert.equal(got.body.choices.some((e) => e.provider === local.provider && e.model === local.model), false);
+  assert.ok(got.body.choices.some((e) => e.provider === premium.provider && e.model === premium.model));
+});
+
+test('phone rejects a stale direct switch request for the retired triage-local model', async () => {
+  const local = { provider: 'claude', model: 'triage-local', label: 'Local (Ollama: triage-local)' };
+  const choices = buildSwitchChoices({
+    agentId: 'boss', isBoss: true, ollamaHealthy: true,
+    tiers: [OPUS], current: SONNET, catalog: [], allowed: (entries) => entries
+  });
+  const p = phone({
+    state: () => ({ agents: [{ id: 'boss', name: 'Boss', isGod: true }] }),
+    modelChoices: () => ({ current: SONNET, choices }),
+    switchModel: async (id, entry, confirmBoss) => {
+      p.calls.push({ id, entry, confirmBoss });
+      return { ok: true, state: 'pending' };
+    }
+  });
+  const result = await p.request('/api/agent-model', { id: 'boss', ...local, confirmBoss: true });
+  assert.equal(result.status, 400);
+  assert.deepEqual(p.calls, []);
+});
+
+test('local Ollama choice is absent when unhealthy and is never offered to workers', () => {
+  const local = { provider: 'claude', model: 'triage-local' };
+  const base = { tiers: [OPUS, local], current: local, catalog: [local], allowed: (entries) => entries };
+  for (const input of [
+    { agentId: 'boss', isBoss: true, ollamaHealthy: false },
+    { agentId: 'worker', isBoss: false, ollamaHealthy: true }
+  ]) {
+    const choices = buildSwitchChoices({ ...base, ...input });
+    assert.equal(choices.some((e) => e.model === 'triage-local'), false);
+  }
+});
+
+test('an unhealthy Boss may still display its current local model without offering it as a choice', async () => {
+  const local = { provider: 'claude', model: 'triage-local', label: 'Local (Ollama: triage-local)' };
+  const health = localEngine.createLocalHealth(() => {});
+  health.record({ ok: true });
+  health.requestFailed('Claude reported triage-local unavailable');
+  const choices = buildSwitchChoices({
+    agentId: 'boss', isBoss: true, ollamaHealthy: health.usable(),
+    tiers: [SONNET, OPUS, local], current: local, catalog: [local], allowed: (entries) => entries
+  });
+  const p = phone({
+    state: () => ({ agents: [{ id: 'boss', name: 'Boss', isGod: true }] }),
+    modelChoices: () => ({ current: local, choices })
+  });
+  const result = await p.request('/api/agent-model?id=boss');
+  assert.deepEqual(result.body.current, local, 'the actual current model remains visible');
+  assert.equal(result.body.choices.some((entry) => entry.model === local.model), false);
+  assert.ok(result.body.choices.some((entry) => entry.model === SONNET.model), 'an existing local session still offers recovery to a premium model');
+  const switched = await p.request('/api/agent-model', { id: 'boss', ...SONNET, confirmBoss: true });
+  assert.equal(switched.status, 200);
+  assert.equal(p.calls[0].entry.model, SONNET.model);
+});
+
+test('Boss local switch without confirmation is refused before the switch path', async () => {
+  const local = { provider: 'claude', model: 'triage-local' };
+  const p = phone({
+    state: () => ({ agents: [{ id: 'boss', name: 'Boss', isGod: true }] }),
+    modelChoices: () => ({ current: SONNET, choices: [SONNET, local] })
+  });
+  const refused = await p.request('/api/agent-model', { id: 'boss', ...local });
+  assert.equal(refused.status, 403);
+  assert.equal(p.calls.length, 0);
 });

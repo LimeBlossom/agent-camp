@@ -123,7 +123,7 @@ test('a missing Codex models cache is silent (no Codex installed); a malformed o
 test('an Antigravity model appears on reopen and existing display-name IDs stay unique', async () => {
   const { loadRuntimeModelCatalogWithAgy } = loadTs('src/main/runtimeModelCatalog.ts');
   const errors = [];
-  let output = 'gemini-4-argon-medium\tGemini 4 Argon (Medium)\r\n';
+  let output = 'gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\r\n';
   globalThis.cth = {
     modelCatalog: async () => ({
       catalog: await loadRuntimeModelCatalogWithAgy({
@@ -144,8 +144,8 @@ test('an Antigravity model appears on reopen and existing display-name IDs stay 
   });
   const switchCatalog = loadRuntimeModelCatalog({ baked, log: (m) => errors.push(m) }, output);
   assert.deepEqual(switchCatalog.providers.antigravity.map((m) => m.id), models().map((m) => m.id));
-  assert.ok(models().some((m) => m.id === 'Gemini 4 Argon (Medium)'));
-  assert.ok(!models().some((m) => m.id === 'gemini-4-argon-medium'));
+  assert.ok(models().some((m) => m.id === 'Gemini 4 Carbon (Medium)'));
+  assert.ok(!models().some((m) => m.id === 'gemini-4-carbon-medium'));
   assert.deepEqual(errors, []);
 
   output += 'invalid line\n';

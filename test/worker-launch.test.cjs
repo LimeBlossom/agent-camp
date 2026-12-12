@@ -106,7 +106,7 @@ test('main and renderer split with the SAME tokenizer (shared module)', () => {
 });
 
 test('a provider with no command launches that provider\'s CLI, not the default claude', () => {
-  // hive/spawn-requests/.done/alpha-crystal-bite.json: provider codex, no command,
+  // hive/spawn-requests/.done/wwr-crystal-bite.json: provider codex, no command,
   // spawned /home/…/claude -a never … → "error: unknown option '-a'".
   const l = launch({ requestProvider: 'codex', defaultCommand: '/home/u/.local/bin/claude', autoMode: true });
   assert.equal(l.bin, 'codex');

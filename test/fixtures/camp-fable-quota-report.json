@@ -1,0 +1,17 @@
+{
+  "from": "2026-11-20",
+  "to": "2026-11-20",
+  "timezone": "America/Chicago",
+  "quotaHistory": [
+    { "observedAt": "2026-11-20T16:00:00.000Z", "response": "ok", "meters": { "fiveHour": { "percent": 18 }, "sevenDay": { "percent": 64 }, "sevenDayFable": { "percent": 9 } } }
+  ],
+  "events": [
+    { "ts": "2026-11-20T16:01:00.000Z", "kind": "model-pick", "agentId": "agent-a", "card": "card-a", "chosen": "claude/claude-fable-5-2", "tier": "top", "assignmentReason": "escalation", "sessionId": "session-a" },
+    { "ts": "2026-11-20T16:04:00.000Z", "kind": "model-pick", "agentId": "agent-b", "card": "card-b", "chosen": "claude/claude-opus-5-5", "tier": "strong", "assignmentReason": "manual-pick", "sessionId": "session-b" },
+    { "ts": "2026-11-20T16:06:00.000Z", "kind": "inference-confirmed", "agentId": "agent-a", "sessionId": "session-a", "model": "claude-fable-5-2", "funding": "subscription" }
+  ],
+  "usage": [
+    { "ts": "2026-11-20T16:03:00.000Z", "agent_id": "agent-a", "session_id": "session-a", "model": "claude-fable-5-2", "input": 100, "output": 20, "usd": 0 },
+    { "ts": "2026-11-20T16:07:00.000Z", "agent_id": "agent-a", "session_id": "session-a", "model": "claude-fable-5-2", "input": 100, "output": 35, "usd": 0 }
+  ]
+}

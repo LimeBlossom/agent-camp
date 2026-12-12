@@ -24,8 +24,6 @@ const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
-process.env.HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'md-card-needs-home-'));
-
 const electron = require.resolve('electron');
 require.cache[electron] = {
   id: electron, filename: electron, loaded: true,
@@ -38,13 +36,13 @@ const { renderTaskView } = loadTs('src/main/taskViews.ts');
 const { createCard, patchCard } = loadTs('src/main/campTools.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 
-const card = (id, status, extra = {}) => ({ id, title: `T ${id}`, status, assignee: 'a1', dependsOn: [], ...extra });
+const card = (id, status, extra = {}) => ({ id, title: `T ${id}`, status, assignee: 'a1', project: 'Studio', dependsOn: [], ...extra });
 const NOW = '2026-11-21T16:00:00Z';
 const plan = (body, isBoss = true, tasks = [card('c', 'todo')], act = 'task-patch') =>
   planTaskMessage({ act, body, sender: isBoss ? 'god' : 'a1', isBoss, tasks, now: NOW });
 
-test('CARD_NEEDS names unity and network, and isCardNeeds checks a list of them', () => {
-  assert.deepEqual([...CARD_NEEDS].sort(), ['network', 'unity']);
+test('CARD_NEEDS names unity, network and chrome, and isCardNeeds checks a list of them', () => {
+  assert.deepEqual([...CARD_NEEDS].sort(), ['chrome', 'network', 'unity']);
   assert.equal(isCardNeeds(['unity']), true);
   assert.equal(isCardNeeds(['unity', 'network']), true);
   assert.equal(isCardNeeds([]), true);
@@ -71,7 +69,7 @@ test('the Boss sets needs on patch and create; a bad value or a worker is refuse
   const emptied = plan({ id: 'c', needs: [] }, true, [card('c', 'todo', { needs: ['unity'] })]);
   assert.ok('needs' in emptied.patch && emptied.patch.needs === undefined, '[] clears too');
 
-  const created = plan({ id: 'n', title: 'New', assignee: 'a1', project: 'General', needs: ['unity'] }, true, [], 'task-create');
+  const created = plan({ id: 'n', title: 'New', assignee: 'a1', project: 'PokeCamp', needs: ['unity'] }, true, [], 'task-create');
   assert.equal(created.ok, true, created.reason);
   assert.deepEqual(created.card.needs, ['unity']);
 });
@@ -86,9 +84,9 @@ test('cardNeedsOf unions the needs of the agent\'s cards that are not done', () 
     'junk',
     card('bad', 'todo', { needs: 'unity' })
   ];
-  assert.deepEqual(cardNeedsOf(tasks, 'a1'), { needs: ['unity'], cards: { unity: ['u'], network: [] } });
-  assert.deepEqual(cardNeedsOf(tasks, 'other'), { needs: ['network'], cards: { unity: [], network: ['o'] } });
-  assert.deepEqual(cardNeedsOf(tasks, 'nobody'), { needs: [], cards: { unity: [], network: [] } });
+  assert.deepEqual(cardNeedsOf(tasks, 'a1'), { needs: ['unity'], cards: { unity: ['u'], network: [], chrome: [] } });
+  assert.deepEqual(cardNeedsOf(tasks, 'other'), { needs: ['network'], cards: { unity: [], network: ['o'], chrome: [] } });
+  assert.deepEqual(cardNeedsOf(tasks, 'nobody'), { needs: [], cards: { unity: [], network: [], chrome: [] } });
 });
 
 test('the task view line shows a card\'s needs', () => {
@@ -104,7 +102,7 @@ test('create_card and patch_card pass needs through, and refuse a bad value', ()
   const writeFileFn = (p, c) => writes.push(c);
   const hiveRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'md-card-needs-tools-'));
   try {
-    const c = createCard({ hiveRoot, title: 'T', assignee: 'a1', project: 'General', needs: ['unity'], outboxDir: hiveRoot, writeFileFn });
+    const c = createCard({ hiveRoot, title: 'T', assignee: 'a1', project: 'PokeCamp', needs: ['unity'], outboxDir: hiveRoot, writeFileFn });
     assert.equal(c.ok, true, c.error);
     assert.deepEqual(c.createPayload.body.needs, ['unity']);
     const p = patchCard({ hiveRoot, id: 'x', needs: ['network'], outboxDir: hiveRoot, writeFileFn });
@@ -122,6 +120,8 @@ async function hiveWith(t, agentFlags = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-card-needs-'));
   t.after(() => rmTree(home));
   const hive = new HiveManager(() => home);
+  fs.mkdirSync(hive.root(), { recursive: true });
+  fs.writeFileSync(path.join(hive.root(), 'projects.json'), JSON.stringify([{ name: 'Studio', repo: null }]));
   await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'claude', cwd: home });
   if (Object.keys(agentFlags).length) hive.setWorkspace('a1', agentFlags);
   return { home, hive };
@@ -134,7 +134,7 @@ function prompt(hive, home) {
 
 test('an open card that needs unity grants it; finishing the card revokes it', async (t) => {
   const { home, hive } = await hiveWith(t);
-  assert.deepEqual(hive.capabilitiesOf('a1'), { unity: false, network: false, from: { unity: [], network: [] } });
+  assert.deepEqual(hive.capabilitiesOf('a1'), { unity: false, network: false, chrome: false, from: { unity: [], network: [], chrome: [] } });
   assert.equal(hive.brokerAgent('a1').unity, false, 'broker refuses with no card');
   assert.doesNotMatch(prompt(hive, home), /unity-requests/);
 
@@ -164,11 +164,29 @@ test('a card that needs network grants network; the registry flags stay an overr
   hive.writeTasks([card('n', 'blocked', { needs: ['network'] })]);
   assert.equal(hive.capabilitiesOf('a1').network, true);
   assert.deepEqual(hive.capabilitiesOf('a1').from.network, ['card n']);
-  assert.equal(hive.workspaceOf('a1').network, false, 'the stored flag is untouched by a card');
+  assert.equal(hive.workspaceOf('a1').network, true, 'placement follows the card, not a stored flag');
 
   const o = await hiveWith(t, { unity: true, network: true });
   const caps = o.hive.capabilitiesOf('a1');
   assert.equal(caps.unity, true);
-  assert.equal(caps.network, true);
+  assert.equal(caps.network, false, 'a stale registry network flag grants nothing');
+  assert.deepEqual(caps.from.network, []);
   assert.deepEqual(caps.from.unity, ['agent override']);
+});
+
+test('card needs are the only source of network: a stale registry flag neither grants it nor shows in placement', async (t) => {
+  const { hive } = await hiveWith(t, { network: true });
+  assert.equal(hive.capabilitiesOf('a1').network, false);
+  assert.equal(hive.workspaceOf('a1').network, false, 'placement reads the card-derived value');
+  hive.writeTasks([card('n', 'doing', { needs: ['network'] })]);
+  assert.equal(hive.capabilitiesOf('a1').network, true);
+  assert.equal(hive.workspaceOf('a1').network, true, 'placement follows the open card');
+});
+
+// ---- 9d0813002#3. Worker config needs are validated on read, not trusted -------------------------------
+
+test('9d0813002#3: a worker config needs list keeps the known capabilities and names each bad entry', () => {
+  const { workerNeeds } = loadTs('src/shared/cardNeeds.ts');
+  assert.deepEqual(workerNeeds(['unity', 'Unity', 'network', 42]), { needs: ['unity', 'network'], bad: ['Unity', '42'] });
+  assert.deepEqual(workerNeeds(undefined), { needs: [], bad: [] });
 });

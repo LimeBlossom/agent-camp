@@ -9,6 +9,7 @@ const {
   isAgentProvider,
   providerPreset
 } = loadTs('src/shared/agentProvider.ts');
+const { tokenizeCommand } = loadTs('src/shared/commandLine.ts');
 const {
   buildSpawnCommand,
   decodeProviderModel,
@@ -79,6 +80,30 @@ test('provider commands use matching models and equivalent bypass modes', () => 
     buildSpawnCommand(autoConfig, 'pro', 'gemini'),
     'gemini --model pro --approval-mode=yolo'
   );
+});
+
+test('Claude launch preserves a configured Claude executable and additional flags', () => {
+  const config = { defaultCommand: '/opt/claude/bin/claude --verbose', autoMode: false };
+  assert.equal(
+    buildSpawnCommand(config, 'claude-sonnet-5', 'claude'),
+    '/opt/claude/bin/claude --verbose --model claude-sonnet-5'
+  );
+});
+
+test('Claude launch preserves a quoted Claude executable path with spaces and its flags', () => {
+  const config = { defaultCommand: '"/opt/CLI Tools/bin/claude" --verbose', autoMode: true };
+  assert.deepEqual(tokenizeCommand(buildSpawnCommand(config, 'claude-sonnet-5', 'claude')), [
+    '/opt/CLI Tools/bin/claude', '--verbose', '--model', 'claude-sonnet-5',
+    '--permission-mode', 'bypassPermissions'
+  ]);
+});
+
+test('an explicit Claude launch preserves a configured wrapper and its arguments', () => {
+  const config = { defaultCommand: 'claude-wrapper --profile "Lime Studio"', autoMode: true };
+  assert.deepEqual(tokenizeCommand(buildSpawnCommand(config, 'claude-sonnet-5', 'claude')), [
+    'claude-wrapper', '--profile', 'Lime Studio', '--model', 'claude-sonnet-5',
+    '--permission-mode', 'bypassPermissions'
+  ]);
 });
 
 test('model picker options stay provider-specific', () => {

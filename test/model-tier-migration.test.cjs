@@ -17,16 +17,16 @@ const FABLE = c('claude-fable-5-2');
 const LIVE = {
   god: { provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, SONNET, agy('claude-opus-5-5-high'), codex('gpt-6.2-sol')] },
   agents: [
-    { id: 'pine', provider: 'antigravity', model: 'Gemini 3.8 Flash (Medium)', models: [SONNET, codex('gpt-6-luna'), agy('Gemini 3.8 Flash (Medium)')] },
-    { id: 'spruce', provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, SONNET, agy('Gemini 4 Argon (Medium)'), codex('gpt-6.2-sol')] },
-    { id: 'birch', provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, agy('claude-opus-5-5-medium')] },
-    { id: 'hazel', provider: 'claude', model: 'claude-sonnet-5-5', models: [SONNET, agy('claude-sonnet-5-5-medium')] },
-    { id: 'fir', provider: 'claude', model: 'claude-sonnet-5-5', models: [agy('claude-sonnet-5-5-medium'), SONNET] },
-    { id: 'cypress', provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, SONNET] },
-    { id: 'quince', provider: 'antigravity', model: 'Gemini 3.8 Flash (High)', models: [agy('Gemini 3.8 Flash (High)'), codex('gpt-6-luna')] },
-    { id: 'willow', provider: 'claude', model: 'claude-opus-5-5', models: [agy('Gemini 4 Argon (Medium)'), OPUS] },
-    { id: 'cedar', provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, agy('claude-opus-5-5-medium'), agy('Gemini 4 Argon (Medium)')] },
-    { id: 'elm', provider: 'antigravity', model: 'Gemini 3.8 Flash (Medium)', models: [SONNET, codex('gpt-6.2-sol'), agy('Gemini 3.8 Flash (Medium)')] }
+    { id: 'piplup', provider: 'antigravity', model: 'Gemini 3.8 Flash (Medium)', models: [SONNET, codex('gpt-6-luna'), agy('Gemini 3.8 Flash (Medium)')] },
+    { id: 'scorbunny', provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, SONNET, agy('Gemini 4 Argon (Medium)'), codex('gpt-6.2-sol')] },
+    { id: 'bulbasaur', provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, agy('claude-opus-5-5-medium')] },
+    { id: 'grookey', provider: 'claude', model: 'claude-sonnet-5-5', models: [SONNET, agy('claude-sonnet-5-5-medium')] },
+    { id: 'fennekin', provider: 'claude', model: 'claude-sonnet-5-5', models: [agy('claude-sonnet-5-5-medium'), SONNET] },
+    { id: 'chikorita', provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, SONNET] },
+    { id: 'quaxly', provider: 'antigravity', model: 'Gemini 3.8 Flash (High)', models: [agy('Gemini 3.8 Flash (High)'), codex('gpt-6-luna')] },
+    { id: 'snivy', provider: 'claude', model: 'claude-opus-5-5', models: [agy('Gemini 4 Argon (Medium)'), OPUS] },
+    { id: 'charmander', provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, agy('claude-opus-5-5-medium'), agy('Gemini 4 Argon (Medium)')] },
+    { id: 'fuecoco', provider: 'antigravity', model: 'Gemini 3.8 Flash (Medium)', models: [SONNET, codex('gpt-6.2-sol'), agy('Gemini 3.8 Flash (Medium)')] }
   ]
 };
 
@@ -52,8 +52,8 @@ test('the live fleet migrates to one list per tier, ordered by how agents ranked
 test('each agent takes the tier of its ladder\'s first entry; the Boss gets godTier', () => {
   const { agentTiers, godTier } = planTierMigration(LIVE);
   assert.deepEqual(agentTiers, {
-    pine: 'medium', spruce: 'strong', birch: 'strong', hazel: 'medium', fir: 'medium',
-    cypress: 'strong', quince: 'light', willow: 'strong', cedar: 'strong', elm: 'medium'
+    piplup: 'medium', scorbunny: 'strong', bulbasaur: 'strong', grookey: 'medium', fennekin: 'medium',
+    chikorita: 'strong', quaxly: 'light', snivy: 'strong', charmander: 'strong', fuecoco: 'medium'
   });
   assert.equal(godTier, 'strong');
 });

@@ -1,32 +1,48 @@
 import { accessSync, constants, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 
 export const RESTART_CAMP_ACT = 'restart-camp';
-const PACKAGE = /^Camp-([a-f0-9]{40})\.AppImage$/;
+const PACKAGE = /^PokeCamp-([a-f0-9]{40})\.AppImage$/;
 const SHA = /^[a-f0-9]{40}$/;
 const TOKEN_ARG = '--camp-restart-token=';
 const OLD_SHA_ARG = '--camp-restart-old-sha=';
 const EXPECTED_SHA_ARG = '--camp-restart-expected-sha=';
 const ROLLBACK_ARG = '--camp-restart-rollback';
+const WEEKLY_MODEL_CHECK_ARG = '--camp-restart-weekly-model-check';
+
+export function weeklyModelCheckPaths(home = homedir()): { launcher: string; pending: string } {
+  return {
+    launcher: join(home, '.claude', 'bin', 'camp-weekly-model-check', 'run.sh'),
+    pending: join(home, '.claude', 'state', 'camp-weekly-model-check', 'pending.json')
+  };
+}
 
 type Result = { ok: true } | { ok: false; error: string };
-export type CampRestartRequest = { force?: boolean };
+/** when 'idle' sets the restart-pending switch (restartPending.ts); cancel clears it. */
+export type CampRestartRequest = { force?: boolean; when?: 'now' | 'idle'; cancel?: boolean };
 export type RestartResult = Result;
-type MailBoss = (subject: string, body: string) => void;
+type MailBoss = (subject: string, body: string, opts?: { digest?: boolean }) => void;
 
 export function validateCampRestart(sender: string, godId: string | null, body: unknown):
   { ok: true; request: CampRestartRequest } | { ok: false; error: string } {
   if (!godId || sender !== godId) return { ok: false, error: 'Only the Boss may restart Camp.' };
   if (body === undefined) return { ok: true, request: {} };
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, error: 'Expected a restart request object.' };
-  const { force } = body as Record<string, unknown>;
+  const { force, when, cancel } = body as Record<string, unknown>;
   if (force !== undefined && typeof force !== 'boolean') return { ok: false, error: 'force must be a boolean.' };
-  return { ok: true, request: force === undefined ? {} : { force } };
+  if (when !== undefined && when !== 'now' && when !== 'idle') return { ok: false, error: 'when must be "now" or "idle".' };
+  if (cancel !== undefined && typeof cancel !== 'boolean') return { ok: false, error: 'cancel must be a boolean.' };
+  if (when === 'idle' && force !== undefined) return { ok: false, error: 'force does not apply to a restart that waits for the floor to go idle.' };
+  if (cancel && (when !== undefined || force !== undefined)) return { ok: false, error: 'cancel takes no other field.' };
+  if (cancel) return { ok: true, request: { cancel: true } };
+  return { ok: true, request: { ...(when === undefined ? {} : { when }), ...(force === undefined ? {} : { force }) } };
 }
 
 function restartArgument(arg: string): boolean {
-  return arg === ROLLBACK_ARG || [TOKEN_ARG, OLD_SHA_ARG, EXPECTED_SHA_ARG].some((prefix) => arg.startsWith(prefix));
+  return arg === ROLLBACK_ARG || arg === WEEKLY_MODEL_CHECK_ARG ||
+    [TOKEN_ARG, OLD_SHA_ARG, EXPECTED_SHA_ARG].some((prefix) => arg.startsWith(prefix));
 }
 
 /** Chromium rewrites its browser process title into one space-joined string,
@@ -44,13 +60,18 @@ export function readCampBuildSha(appPath: string): string | undefined {
   return undefined;
 }
 
-export function readCampRestartArgs(args: string[]): { token: string; oldSha: string; expectedSha: string; rollback: boolean } | undefined {
+export function readCampRestartArgs(args: string[]): {
+  token: string; oldSha: string; expectedSha: string; rollback: boolean; weeklyModelCheck?: true;
+} | undefined {
   const value = (prefix: string): string => args.find((arg) => arg.startsWith(prefix))?.slice(prefix.length) ?? '';
   const token = value(TOKEN_ARG);
   const oldSha = value(OLD_SHA_ARG);
   const expectedSha = value(EXPECTED_SHA_ARG);
   if (/^[a-f0-9-]{36}$/.test(token) && SHA.test(oldSha) && SHA.test(expectedSha)) {
-    return { token, oldSha, expectedSha, rollback: args.includes(ROLLBACK_ARG) };
+    return {
+      token, oldSha, expectedSha, rollback: args.includes(ROLLBACK_ARG),
+      ...(args.includes(WEEKLY_MODEL_CHECK_ARG) ? { weeklyModelCheck: true } : {})
+    };
   }
   return undefined;
 }
@@ -64,14 +85,19 @@ export interface WatchdogRequest {
   rollbackArgs: string[];
   rollbackSha: string;
   rollbackToken: string;
+  weeklyModelCheck?: boolean;
 }
 
 export interface PreparedWatchdog {
-  arm(launchOnExit: boolean): void;
+  arm(): void;
   cancel(): void;
 }
 
 interface RestartOptions {
+  /** Waits for long tool calls to end (capped); runs after closing time, before the watchdog. */
+  drain?: (requestedAtMs: number, isCancelled: () => boolean) => Promise<unknown>;
+  /** Writes hive/restart-resume.json for the next boot; a failure never blocks the restart. */
+  writeResumeRecord?: (meta: { restartToken: string; fromSha: string; toSha: string }) => void;
   platform: string;
   packaged: boolean;
   appImage?: string;
@@ -79,8 +105,8 @@ interface RestartOptions {
   oldSha?: string;
   args: string[];
   getBlockers: () => string[];
-  relaunch: (params: { execPath: string; args: string[] }) => unknown;
   startWatchdog: (request: WatchdogRequest) => PreparedWatchdog | Promise<PreparedWatchdog>;
+  weeklyModelCheck?: boolean;
   teardownAndQuit: () => void;
   beginShutdown?: (complete: () => Promise<Result>, cancel: () => void) => Result;
 }
@@ -95,6 +121,45 @@ function managedImage(path: string, builds: string): { path: string; sha: string
   return { path: image, sha, modifiedAt: stat.mtimeMs };
 }
 
+/** current.AppImage and the image a failed start rolls back to (the running build's, else the newest other). */
+function resolveImages(installDir: string, oldSha: string): { target: ReturnType<typeof managedImage>; rollback: ReturnType<typeof managedImage> } {
+  const builds = realpathSync(join(installDir, 'builds'));
+  const target = managedImage(join(installDir, 'current.AppImage'), builds);
+  const candidates = readdirSync(builds).filter((name) => PACKAGE.test(name)).flatMap((name) => {
+    try {
+      const entry = managedImage(join(builds, name), builds);
+      return entry.sha === target.sha ? [] : [entry];
+    } catch { return []; }
+  });
+  const rollback = candidates.find((entry) => entry.sha === oldSha) ??
+    candidates.sort((a, b) => b.modifiedAt - a.modifiedAt)[0];
+  if (!rollback) throw new Error('No previous managed AppImage is available for rollback.');
+  return { target, rollback };
+}
+
+/** Everything a restart needs before any wrap-up: a packaged Linux AppImage with an embedded
+ *  build SHA, a managed current.AppImage and a rollback image. The restart-pending switch runs
+ *  it up front, so a long hold never ends in a refusal it could have given at once. */
+export function campRestartPrecheck(opts: Pick<RestartOptions, 'platform' | 'packaged' | 'appImage' | 'installDir' | 'oldSha'>): Result {
+  if (!opts.packaged) return { ok: false, error: 'Cannot relaunch a dev build.' };
+  if (opts.platform !== 'linux' || !opts.appImage) return { ok: false, error: 'Restart requires a Linux AppImage.' };
+  if (!opts.oldSha || !SHA.test(opts.oldSha)) return { ok: false, error: 'The running AppImage has no embedded build SHA.' };
+  try {
+    resolveImages(opts.installDir, opts.oldSha);
+  } catch (error) {
+    return { ok: false, error: String(error) };
+  }
+  return { ok: true };
+}
+
+/** The wrap-up ended: run the restart. A refusal or a throw aborts it, unless a later
+ *  shutdown has replaced this one. */
+export async function finishCampShutdown(shutdown: { complete: () => Promise<Result> }, isCurrent: () => boolean, abort: (error: string) => void): Promise<void> {
+  let result: Result;
+  try { result = await shutdown.complete(); } catch (error) { result = { ok: false, error: String(error) }; }
+  if (!result.ok && isCurrent()) abort(result.error);
+}
+
 export class CampRestartController {
   private pending = false;
 
@@ -103,57 +168,46 @@ export class CampRestartController {
   async request(request: CampRestartRequest): Promise<Result> {
     const opts = this.options;
     if (this.pending) return { ok: false, error: 'A Camp restart is already pending.' };
-    if (!opts.packaged) return { ok: false, error: 'Cannot relaunch a dev build.' };
-    if (opts.platform !== 'linux' || !opts.appImage) return { ok: false, error: 'Restart requires a Linux AppImage.' };
-    const oldSha = opts.oldSha;
-    if (!oldSha || !SHA.test(oldSha)) return { ok: false, error: 'The running AppImage has no embedded build SHA.' };
+    const precheck = campRestartPrecheck(opts);
+    if (!precheck.ok) return precheck;
+    const oldSha = opts.oldSha as string;
     const blockers = request.force ? [] : opts.getBlockers();
     if (blockers.length) return { ok: false, error: blockers.join(' ') };
-
     const execPath = join(opts.installDir, 'current.AppImage');
-    const resolveImages = () => {
-      const builds = realpathSync(join(opts.installDir, 'builds'));
-      const target = managedImage(execPath, builds);
-      const candidates = readdirSync(builds).filter((name) => PACKAGE.test(name)).flatMap((name) => {
-        try {
-          const entry = managedImage(join(builds, name), builds);
-          return entry.sha === target.sha ? [] : [entry];
-        } catch { return []; }
-      });
-      const rollback = candidates.find((entry) => entry.sha === oldSha) ??
-        candidates.sort((a, b) => b.modifiedAt - a.modifiedAt)[0];
-      if (!rollback) throw new Error('No previous managed AppImage is available for rollback.');
-      return { target, rollback };
-    };
-    try {
-      resolveImages();
-    } catch (error) {
-      return { ok: false, error: String(error) };
-    }
 
     this.pending = true;
+    const requestedAtMs = Date.now();
     let cancelled = false;
     const cancel = () => { cancelled = true; this.pending = false; };
     const complete = async (): Promise<Result> => {
       let watchdog: PreparedWatchdog | undefined;
       try {
-        const { target, rollback } = resolveImages();
+        if (opts.drain) {
+          await opts.drain(requestedAtMs, () => cancelled);
+          if (cancelled) return { ok: false, error: 'Camp restart cancelled.' };
+        }
+        const { target, rollback } = resolveImages(opts.installDir, oldSha);
         const token = randomUUID();
         const rollbackToken = randomUUID();
         const baseArgs = opts.args.filter((arg) => !restartArgument(arg) && !arg.startsWith('munderdifflin://'));
         const args = [...baseArgs, TOKEN_ARG + token, OLD_SHA_ARG + oldSha, EXPECTED_SHA_ARG + target.sha];
+        if (opts.weeklyModelCheck) args.push(WEEKLY_MODEL_CHECK_ARG);
         const rollbackArgs = [...baseArgs, TOKEN_ARG + rollbackToken, OLD_SHA_ARG + oldSha, EXPECTED_SHA_ARG + rollback.sha, ROLLBACK_ARG];
         watchdog = await opts.startWatchdog({
           token, execPath, rollbackPath: rollback.path, expectedSha: target.sha, args, rollbackArgs,
+          ...(opts.weeklyModelCheck ? { weeklyModelCheck: true } : {}),
           rollbackSha: rollback.sha, rollbackToken
         });
         if (cancelled) {
           watchdog.cancel();
           return { ok: false, error: 'Camp restart cancelled.' };
         }
-        let launchOnExit = false;
-        try { launchOnExit = opts.relaunch({ execPath, args }) === false; } catch { launchOnExit = true; }
-        watchdog.arm(launchOnExit);
+        try {
+          opts.writeResumeRecord?.({ restartToken: token, fromSha: oldSha, toSha: target.sha });
+        } catch (error) {
+          console.error('[restart] resume record:', error);
+        }
+        watchdog.arm();
         opts.teardownAndQuit();
         return { ok: true };
       } catch (error) {
@@ -178,58 +232,80 @@ export class CampRestartController {
 export function recordCampRestartStartup(options: {
   appStart: Record<string, unknown>;
   sha?: string;
-  restart?: { token: string; oldSha: string; expectedSha?: string; rollback?: boolean };
+  restart?: { token: string; oldSha: string; expectedSha?: string; rollback?: boolean; weeklyModelCheck?: boolean };
   log: (event: Record<string, unknown>) => void;
   mailBoss: MailBoss;
 }): void {
   const { appStart, sha, restart, log, mailBoss } = options;
   const proved = restart && sha && (!restart.expectedSha || restart.expectedSha === sha);
   log({ ...appStart, ...(sha ? { sha } : {}), ...(proved ? { restartToken: restart.token } : {}) });
-  if (proved && !restart.rollback) mailBoss('Camp restarted', `Build ${restart.oldSha.slice(0, 8)} -> ${sha.slice(0, 8)}.`);
+  if (proved && !restart.rollback && !restart.weeklyModelCheck) {
+    mailBoss('Camp restarted', `Build ${restart.oldSha.slice(0, 8)} -> ${sha.slice(0, 8)}.`, { digest: true });
+  }
 }
 
 interface WatchdogOptions extends Pick<WatchdogRequest, 'token' | 'execPath' | 'rollbackPath' | 'expectedSha'> {
-  launchOnExit: boolean;
   timeoutMs: number;
   waitForOldExit: () => Promise<void>;
-  launch: (path: string) => Promise<void>;
-  tryFallback?: () => Promise<Record<string, unknown>[]>;
+  beforeLaunch?: () => Promise<void>;
+  launch: (path: string) => Promise<{ describe(): string; dispose?(): void } | void>;
   stopReplacement: () => Promise<void>;
   verifyRollback?: () => Promise<boolean>;
   readStartupEvents: () => Record<string, unknown>[];
   now: () => number;
   wait: () => Promise<void>;
-  mailBoss: MailBoss;
+  /** Each outcome becomes a pool card in the running Camp (card 2284). */
+  fileFailure: MailBoss;
 }
 
+/** A rollback launched on the 12-08 restart took 102 s to log app-start on a loaded machine. */
+export const CAMP_READY_TIMEOUT_MS = 180_000;
+
 export async function runCampRestartWatchdog(options: WatchdogOptions): Promise<void> {
-  const { token, execPath, rollbackPath, expectedSha, mailBoss } = options;
+  const { token, execPath, rollbackPath, expectedSha, fileFailure } = options;
   try {
     await options.waitForOldExit();
   } catch (error) {
-    mailBoss('Camp restart did not complete', String(error));
+    fileFailure('Camp restart did not complete', String(error));
     return;
   }
   try {
+    await options.beforeLaunch?.();
+  } catch (error) {
+    try { fileFailure('Weekly CLI maintenance did not complete', String(error)); }
+    catch { /* relaunch even if the outcome cannot be delivered */ }
+  }
+  let replacementReport: { describe(): string; dispose?(): void } | undefined;
+  let launched = false;
+  try {
     const matches = (event: Record<string, unknown>) =>
       event?.kind === 'app-start' && event.restartToken === token && event.sha === expectedSha;
-    if (options.launchOnExit) await options.launch(execPath);
-    else if ((await options.tryFallback?.())?.some(matches)) return;
+    replacementReport = await options.launch(execPath) ?? undefined;
+    launched = true;
     const deadline = options.now() + options.timeoutMs;
     while (options.now() < deadline) {
-      if (options.readStartupEvents().some(matches)) return;
+      if (options.readStartupEvents().some(matches)) { replacementReport?.dispose?.(); return; }
       await options.wait();
     }
-  } catch { /* launch failure also rolls back */ }
+  } catch (error) {
+    const real = replacementReport;
+    replacementReport = launched && real
+      ? { describe: () => `${real.describe()}; then watching for startup threw: ${String(error)}`, dispose: () => real.dispose?.() }
+      : { describe: () => `launch threw: ${String(error)}` };
+  }
 
+  let rollbackReport: { dispose?(): void } | undefined;
   try {
     await options.stopReplacement();
-    await options.launch(rollbackPath);
+    rollbackReport = await options.launch(rollbackPath) ?? undefined;
     const verified = await options.verifyRollback?.();
     const detail = verified === false ? ' Startup could not be confirmed.' : '';
     const subject = verified === false ? 'Camp rollback startup unconfirmed' : 'Camp restart rolled back';
-    mailBoss(subject, `Build ${expectedSha.slice(0, 8)} did not start. Launched ${basename(rollbackPath)}.${detail}`);
+    fileFailure(subject, `Build ${expectedSha.slice(0, 8)} did not start (${replacementReport?.describe() ?? execPath}). Launched ${basename(rollbackPath)}.${detail}`);
   } catch (error) {
-    mailBoss('Camp rollback failed', `Build ${expectedSha.slice(0, 8)} did not start. ${String(error)}`);
+    fileFailure('Camp rollback failed', `Build ${expectedSha.slice(0, 8)} did not start. ${String(error)}`);
+  } finally {
+    try { replacementReport?.dispose?.(); } catch { /* best effort */ }
+    try { rollbackReport?.dispose?.(); } catch { /* best effort */ }
   }
 }

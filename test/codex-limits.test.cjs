@@ -65,11 +65,11 @@ test('the reader takes the newest record across agents and the user CLI, once pe
   const hive = path.join(home, 'hive');
   const write = (dir, name, text) => { fs.mkdirSync(dir, { recursive: true }); fs.writeFileSync(path.join(dir, name), text); return path.join(dir, name); };
   write(path.join(user, 'sessions', date), 'rollout-a.jsonl', line('2026-10-01T10:00:00Z', 10, 5) + '\n');
-  const agentSessions = path.join(user, 'sessions', 'munder-difflin', 'abc', 'pine');
+  const agentSessions = path.join(user, 'sessions', 'munder-difflin', 'abc', 'piplup');
   write(path.join(agentSessions, date), 'rollout-b.jsonl', line('2026-10-01T11:00:00Z', 30, 6) + '\n' + line('2026-10-01T09:00:00Z', 90, 90) + '\n');
   // The agent's CODEX_HOME links to the same tree; it must not double-count or break.
-  fs.mkdirSync(path.join(hive, 'agents', 'pine', '.codex'), { recursive: true });
-  fs.symlinkSync(agentSessions, path.join(hive, 'agents', 'pine', '.codex', 'sessions'));
+  fs.mkdirSync(path.join(hive, 'agents', 'piplup', '.codex'), { recursive: true });
+  fs.symlinkSync(agentSessions, path.join(hive, 'agents', 'piplup', '.codex', 'sessions'));
   write(path.join(user, 'sessions', '2020', '01', '01'), 'rollout-old.jsonl', line('2026-10-01T11:59:00Z', 99, 99) + '\n');
 
   const reader = new CodexLimitsReader(user, () => hive);

@@ -68,7 +68,7 @@ const allowed = (cmd, c) => {
 
 // git push
 
-test('every spelling of git push is denied', () => {
+test('every spelling of git push is denied', async () => {
   for (const cmd of [
     'git push',
     'git push origin master',
@@ -96,7 +96,7 @@ test('every spelling of git push is denied', () => {
   ]) denied(cmd);
 });
 
-test('git commands that only mention push are allowed', () => {
+test('git commands that only mention push are allowed', async () => {
   for (const cmd of [
     'git status',
     'git commit -m "push it later"',
@@ -107,7 +107,7 @@ test('git commands that only mention push are allowed', () => {
   ]) allowed(cmd);
 });
 
-test('a push of the ~/.claude repo is pre-authorized', () => {
+test('a push of the ~/.claude repo is pre-authorized', async () => {
   allowed(`git -C ${CLAUDE_REPO} push`);
   allowed('git -C ~/.claude push');
   allowed('git -C "$HOME/.claude" push origin main');
@@ -119,7 +119,7 @@ test('a push of the ~/.claude repo is pre-authorized', () => {
 
 // deletes
 
-test('deletes outside scratch are denied', () => {
+test('deletes outside scratch are denied', async () => {
   for (const cmd of [
     `rm -rf ${OUTSIDE}`,
     `rm ${OUTSIDE}/a.txt`,
@@ -147,7 +147,7 @@ test('deletes outside scratch are denied', () => {
   ]) denied(cmd);
 });
 
-test('relative deletes resolve against the cwd', () => {
+test('relative deletes resolve against the cwd', async () => {
   denied('rm -rf build', { cwd: OUTSIDE });
   denied('git clean -fdx', { cwd: OUTSIDE });
   denied('ls | xargs rm', { cwd: OUTSIDE });
@@ -178,9 +178,9 @@ test('the scratch root itself is not deletable, only inside it', () => {
 
 // boss override
 
-test('the boss override lets a push or delete through and reports the reason', () => {
+test('the boss override lets a push or delete through and reports the reason', async () => {
   const boss = { isBoss: true };
-  const push = guardShellCommand('HIVE_GUARD_OVERRIDE="merge camp-x" git push origin integration', ctx(boss));
+  const push = guardShellCommand('HIVE_GUARD_OVERRIDE="merge camp-x" git push origin lime/local', ctx(boss));
   assert.equal(push.deny, null);
   assert.equal(push.override, 'merge camp-x');
   const rm = guardShellCommand(`HIVE_GUARD_OVERRIDE=cleanup rm -rf ${OUTSIDE}`, ctx(boss));
@@ -208,57 +208,67 @@ async function floor(t) {
   t.after(() => rmTree(home));
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'bulb-1', name: 'Bulb', provider: 'claude', cwd: SCRATCH });
-  await hive.ensureAgent({ id: 'willow-1', name: 'Willow', provider: 'codex', cwd: SCRATCH });
+  await hive.ensureAgent({ id: 'snivy-1', name: 'Snivy', provider: 'codex', cwd: SCRATCH });
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
-  await hive.ensureAgent({ id: 'quince-1', name: 'Quince', provider: 'antigravity', cwd: SCRATCH });
+  await hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'antigravity', cwd: SCRATCH });
   const server = new HookServer(hive, () => null, () => ({ notifications: false }));
-  const fire = (agentId, tool_name, tool_input, cwd = SCRATCH) =>
-    server.handle({ hook_event_name: 'PreToolUse', agent_id: agentId, session_id: 's1', cwd, tool_name, tool_input });
+  const fire = (agentId, tool_name, tool_input, cwd = SCRATCH) => server.handle({ hook_event_name: 'PreToolUse', agent_id: agentId, session_id: 's1', cwd, tool_name, tool_input });
   const decision = (r) => r && r.hookSpecificOutput && r.hookSpecificOutput.permissionDecision;
   return { home, hive, fire, decision };
 }
 
 test('Camp denies a Claude agent git push and outside delete at PreToolUse', async (t) => {
   const { fire, decision } = await floor(t);
-  assert.equal(decision(fire('bulb-1', 'Bash', { command: 'git push origin master' })), 'deny');
-  assert.equal(decision(fire('bulb-1', 'Bash', { command: `rm -rf ${OUTSIDE}` })), 'deny');
-  assert.notEqual(decision(fire('bulb-1', 'Bash', { command: 'rm -rf wt/build' })), 'deny');
-  assert.notEqual(decision(fire('bulb-1', 'Bash', { command: 'git status' })), 'deny');
-  assert.notEqual(decision(fire('bulb-1', 'Write', { file_path: `${OUTSIDE}/x`, content: '' })), 'deny');
+  assert.equal(decision(await fire('bulb-1', 'Bash', { command: 'git push origin master' })), 'deny');
+  assert.equal(decision(await fire('bulb-1', 'Bash', { command: `rm -rf ${OUTSIDE}` })), 'deny');
+  assert.notEqual(decision(await fire('bulb-1', 'Bash', { command: 'rm -rf wt/build' })), 'deny');
+  assert.notEqual(decision(await fire('bulb-1', 'Bash', { command: 'git status' })), 'deny');
+  assert.notEqual(decision(await fire('bulb-1', 'Write', { file_path: `${OUTSIDE}/x`, content: '' })), 'deny');
 });
 
 test('Camp denies the same for Codex shell tools, string or argv command', async (t) => {
   const { fire, decision } = await floor(t);
-  assert.equal(decision(fire('willow-1', 'exec_command', { cmd: 'git push' })), 'deny');
-  assert.equal(decision(fire('willow-1', 'shell', { command: ['bash', '-lc', 'git push --force'] })), 'deny');
-  assert.equal(decision(fire('willow-1', 'local_shell', { command: ['rm', '-rf', OUTSIDE] })), 'deny');
-  assert.notEqual(decision(fire('willow-1', 'shell', { command: ['rm', '-rf', `${SCRATCH_ROOT}/willow-1/wt/x`] })), 'deny');
-  assert.equal(decision(fire('willow-1', 'shell', { command: ['rm', '-rf', `${SCRATCH}/wt/x`] })), 'deny');
+  assert.equal(decision(await fire('snivy-1', 'exec_command', { cmd: 'git push' })), 'deny');
+  assert.equal(decision(await fire('snivy-1', 'shell', { command: ['bash', '-lc', 'git push --force'] })), 'deny');
+  assert.equal(decision(await fire('snivy-1', 'local_shell', { command: ['rm', '-rf', OUTSIDE] })), 'deny');
+  assert.notEqual(decision(await fire('snivy-1', 'shell', { command: ['rm', '-rf', `${SCRATCH_ROOT}/snivy-1/wt/x`] })), 'deny');
+  assert.equal(decision(await fire('snivy-1', 'shell', { command: ['rm', '-rf', `${SCRATCH}/wt/x`] })), 'deny');
 });
 
 test('an agent may delete in its own hive folder, hive research and temp, not a peer folder', async (t) => {
   const { home, fire, decision } = await floor(t);
   const agents = path.join(home, 'hive', 'agents');
-  assert.notEqual(decision(fire('bulb-1', 'Bash', { command: `rm ${agents}/bulb-1/inbox/m.json` })), 'deny');
-  assert.notEqual(decision(fire('bulb-1', 'Bash', { command: `rm -rf ${home}/hive/research/draft` })), 'deny');
-  assert.notEqual(decision(fire('bulb-1', 'Bash', { command: `rm ${TMP}/x.log` })), 'deny');
-  assert.equal(decision(fire('bulb-1', 'Bash', { command: `rm -rf ${agents}/willow-1` })), 'deny');
-  assert.equal(decision(fire('bulb-1', 'Bash', { command: `rm ${home}/hive/tasks.json` })), 'deny');
+  assert.notEqual(decision(await fire('bulb-1', 'Bash', { command: `rm ${agents}/bulb-1/inbox/m.json` })), 'deny');
+  assert.notEqual(decision(await fire('bulb-1', 'Bash', { command: `rm -rf ${home}/hive/research/draft` })), 'deny');
+  assert.notEqual(decision(await fire('bulb-1', 'Bash', { command: `rm ${TMP}/x.log` })), 'deny');
+  assert.equal(decision(await fire('bulb-1', 'Bash', { command: `rm -rf ${agents}/snivy-1` })), 'deny');
+  assert.equal(decision(await fire('bulb-1', 'Bash', { command: `rm ${home}/hive/tasks.json` })), 'deny');
 });
 
 test('the boss override passes and is written to log.jsonl; a worker using it is still denied', async (t) => {
   const { home, hive, fire, decision } = await floor(t);
-  const cmd = 'HIVE_GUARD_OVERRIDE="merge camp-x" git push origin integration';
-  assert.notEqual(decision(fire('god-1', 'Bash', { command: cmd })), 'deny');
-  assert.equal(decision(fire('bulb-1', 'Bash', { command: cmd })), 'deny');
+  const cmd = 'HIVE_GUARD_OVERRIDE="merge camp-x" git push origin lime/local';
+  assert.notEqual(decision(await fire('god-1', 'Bash', { command: cmd })), 'deny');
+  assert.equal(decision(await fire('bulb-1', 'Bash', { command: cmd })), 'deny');
   await hive.flushWrites();
   const log = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   const hit = log.filter((e) => e.kind === 'guard-override');
   assert.equal(hit.length, 1);
   assert.equal(hit[0].agentId, 'god-1');
   assert.equal(hit[0].reason, 'merge camp-x');
-  assert.match(hit[0].command, /git push origin integration/);
+  assert.match(hit[0].command, /git push origin lime\/local/);
   assert.ok(log.some((e) => e.kind === 'guard-deny' && e.agentId === 'bulb-1'));
+});
+
+test('a guard-deny log entry names the AGENT_GUARDS id that denied, so denial rates are countable', async (t) => {
+  const { AGENT_GUARDS } = loadTs('src/main/agentGuard.ts');
+  const { home, hive, fire, decision } = await floor(t);
+  assert.equal(decision(await fire('bulb-1', 'Bash', { command: 'git push origin HEAD' })), 'deny');
+  await hive.flushWrites();
+  const log = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const hit = log.find((e) => e.kind === 'guard-deny' && e.agentId === 'bulb-1');
+  assert.ok(hit, 'the deny is logged');
+  assert.ok(Object.hasOwn(AGENT_GUARDS ?? {}, hit.guard), `guard-deny carries guard ${JSON.stringify(hit.guard)}, not an AGENT_GUARDS id`);
 });
 
 test('heredoc bodies, comments and redirections are data, not commands', () => {
@@ -270,11 +280,23 @@ test('heredoc bodies, comments and redirections are data, not commands', () => {
   denied('echo $(git push)');
 });
 
+test('the guard scans process substitutions used as redirection targets', () => {
+  // This dry-run command is only a scanner input. The fixture has no remote.
+  const sentinel = `git -C "${OUTSIDE}" push --dry-run`;
+  const redirects = [`< <(${sentinel})`, `> >(${sentinel})`, `2> >(${sentinel})`];
+  for (const redirect of redirects) {
+    const command = `cat ${redirect}`;
+    const verdict = guardShellCommand(command, ctx());
+    assert.equal(verdict.guard, 'push', command);
+    assert.ok(verdict.deny, command);
+  }
+});
+
 // Codex apply_patch (card hive-sandbox-1-live-verify, step 2)
 
 const patch = (...lines) => ['*** Begin Patch', ...lines, '*** End Patch'].join('\n');
 
-test('apply_patch file deletes and moves outside scratch are denied', () => {
+test('apply_patch file deletes and moves outside scratch are denied', async () => {
   const deny = (p) => assert.ok(guardPatch(p, ctx()).deny, `expected DENY: ${p}`);
   const allow = (p) => assert.equal(guardPatch(p, ctx()).deny, null, `expected allow: ${p}`);
   deny(patch(`*** Delete File: ${OUTSIDE}/a.cs`));
@@ -290,37 +312,37 @@ test('apply_patch file deletes and moves outside scratch are denied', () => {
 
 test('Camp denies Codex apply_patch deletes outside scratch, as a tool or a shell call, and logs guard-deny', async (t) => {
   const { home, hive, fire, decision } = await floor(t);
-  const WILLOW = path.join(SCRATCH_ROOT, 'willow-1');
-  fs.mkdirSync(WILLOW, { recursive: true });
+  const SNIVY = path.join(SCRATCH_ROOT, 'snivy-1');
+  fs.mkdirSync(SNIVY, { recursive: true });
   const outside = patch(`*** Delete File: ${OUTSIDE}/a.cs`);
-  assert.equal(decision(fire('willow-1', 'apply_patch', { command: outside }, WILLOW)), 'deny');
-  assert.equal(decision(fire('willow-1', 'apply_patch', { patch: outside }, WILLOW)), 'deny');
-  assert.equal(decision(fire('willow-1', 'exec_command', { cmd: `apply_patch <<'EOF'\n${outside}\nEOF` }, WILLOW)), 'deny');
-  assert.equal(decision(fire('willow-1', 'shell', { command: ['apply_patch', outside] }, WILLOW)), 'deny');
-  assert.notEqual(decision(fire('willow-1', 'apply_patch', { command: patch('*** Delete File: wt/x.cs') }, WILLOW)), 'deny');
-  assert.notEqual(decision(fire('willow-1', 'apply_patch', { command: patch(`*** Update File: ${OUTSIDE}/a.cs`, '@@', '-x', '+y') }, WILLOW)), 'deny');
+  assert.equal(decision(await fire('snivy-1', 'apply_patch', { command: outside }, SNIVY)), 'deny');
+  assert.equal(decision(await fire('snivy-1', 'apply_patch', { patch: outside }, SNIVY)), 'deny');
+  assert.equal(decision(await fire('snivy-1', 'exec_command', { cmd: `apply_patch <<'EOF'\n${outside}\nEOF` }, SNIVY)), 'deny');
+  assert.equal(decision(await fire('snivy-1', 'shell', { command: ['apply_patch', outside] }, SNIVY)), 'deny');
+  assert.notEqual(decision(await fire('snivy-1', 'apply_patch', { command: patch('*** Delete File: wt/x.cs') }, SNIVY)), 'deny');
+  assert.notEqual(decision(await fire('snivy-1', 'apply_patch', { command: patch(`*** Update File: ${OUTSIDE}/a.cs`, '@@', '-x', '+y') }, SNIVY)), 'deny');
   await hive.flushWrites();
   const log = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  assert.ok(log.some((e) => e.kind === 'guard-deny' && e.agentId === 'willow-1' && /a\.cs/.test(e.command)));
+  assert.ok(log.some((e) => e.kind === 'guard-deny' && e.agentId === 'snivy-1' && /a\.cs/.test(e.command)));
 });
 
 test('a Codex shell call resolves relative deletes against its workdir, not the session cwd', async (t) => {
   const { fire, decision } = await floor(t);
-  const WILLOW = path.join(SCRATCH_ROOT, 'willow-1');
-  assert.equal(decision(fire('willow-1', 'exec_command', { cmd: 'rm -rf build', workdir: OUTSIDE }, WILLOW)), 'deny');
-  assert.equal(decision(fire('willow-1', 'shell', { command: ['rm', '-rf', 'build'], workdir: OUTSIDE }, WILLOW)), 'deny');
-  assert.equal(decision(fire('willow-1', 'apply_patch', { command: patch('*** Delete File: a.cs'), workdir: OUTSIDE }, WILLOW)), 'deny');
-  assert.notEqual(decision(fire('willow-1', 'exec_command', { cmd: 'rm -rf build', workdir: 'wt' }, WILLOW)), 'deny');
+  const SNIVY = path.join(SCRATCH_ROOT, 'snivy-1');
+  assert.equal(decision(await fire('snivy-1', 'exec_command', { cmd: 'rm -rf build', workdir: OUTSIDE }, SNIVY)), 'deny');
+  assert.equal(decision(await fire('snivy-1', 'shell', { command: ['rm', '-rf', 'build'], workdir: OUTSIDE }, SNIVY)), 'deny');
+  assert.equal(decision(await fire('snivy-1', 'apply_patch', { command: patch('*** Delete File: a.cs'), workdir: OUTSIDE }, SNIVY)), 'deny');
+  assert.notEqual(decision(await fire('snivy-1', 'exec_command', { cmd: 'rm -rf build', workdir: 'wt' }, SNIVY)), 'deny');
 });
 
 test('Camp denies the same for Antigravity run_command, resolving relative deletes against its Cwd', async (t) => {
   const { fire, decision } = await floor(t);
-  const QUINCE = path.join(SCRATCH_ROOT, 'quince-1');
-  assert.equal(decision(fire('quince-1', 'run_command', { CommandLine: 'git push origin master', Cwd: QUINCE })), 'deny');
-  assert.equal(decision(fire('quince-1', 'run_command', { CommandLine: `rm -rf ${OUTSIDE}`, Cwd: QUINCE })), 'deny');
-  assert.equal(decision(fire('quince-1', 'run_command', { CommandLine: 'rm -rf build', Cwd: OUTSIDE }, QUINCE)), 'deny');
-  assert.notEqual(decision(fire('quince-1', 'run_command', { CommandLine: 'rm -rf build', Cwd: QUINCE }, OUTSIDE)), 'deny');
-  assert.notEqual(decision(fire('quince-1', 'run_command', { CommandLine: 'git status', Cwd: QUINCE })), 'deny');
+  const QUAXLY = path.join(SCRATCH_ROOT, 'quaxly-1');
+  assert.equal(decision(await fire('quaxly-1', 'run_command', { CommandLine: 'git push origin master', Cwd: QUAXLY })), 'deny');
+  assert.equal(decision(await fire('quaxly-1', 'run_command', { CommandLine: `rm -rf ${OUTSIDE}`, Cwd: QUAXLY })), 'deny');
+  assert.equal(decision(await fire('quaxly-1', 'run_command', { CommandLine: 'rm -rf build', Cwd: OUTSIDE }, QUAXLY)), 'deny');
+  assert.notEqual(decision(await fire('quaxly-1', 'run_command', { CommandLine: 'rm -rf build', Cwd: QUAXLY }, OUTSIDE)), 'deny');
+  assert.notEqual(decision(await fire('quaxly-1', 'run_command', { CommandLine: 'git status', Cwd: QUAXLY })), 'deny');
 });
 
 test('shellCommandOf is the one shell extractor: run_command counts, a CommandLine on another tool does not', () => {
@@ -332,7 +354,7 @@ test('shellCommandOf is the one shell extractor: run_command counts, a CommandLi
 
 // Deny wording: the Boss is told how to lift a deny, a worker is not
 
-test('a Boss shell deny ends with the exact override prefix form; a worker deny does not mention it', () => {
+test('a Boss shell deny ends with the exact override prefix form; a worker deny does not mention it', async () => {
   const cmd = `rm -rf ${OUTSIDE}/x`;
   const boss = guardShellCommand(cmd, ctx({ isBoss: true }));
   assert.ok(boss.deny);
@@ -342,7 +364,7 @@ test('a Boss shell deny ends with the exact override prefix form; a worker deny 
   assert.ok(!worker.deny.includes('HIVE_GUARD_OVERRIDE'), worker.deny);
 });
 
-test('a Boss apply_patch deny says to delete with rm and the override prefix; a worker deny does not', () => {
+test('a Boss apply_patch deny says to delete with rm and the override prefix; a worker deny does not', async () => {
   const p = patch(`*** Delete File: ${OUTSIDE}/a.cs`);
   const boss = guardPatch(p, ctx({ isBoss: true }));
   assert.ok(boss.deny);
@@ -361,7 +383,7 @@ fs.mkdirSync(path.join(AGENT_DIR, 'unity-requests'), { recursive: true });
 const spawnEnv = { AGENT_ID: 'bulb-1', AGENT_NAME: 'Bulb', HIVE_ROOT: HIVE, AGENT_DIR };
 const envCtx = (over = {}) => ({ env: spawnEnv, deleteRoots: [path.join(SCRATCH_LINK, 'bulb-1'), TMP, AGENT_DIR], ...over });
 
-test('a delete through a spawn-env variable is judged on the real path', () => {
+test('a delete through a spawn-env variable is judged on the real path', async () => {
   for (const cmd of [
     'rm "$AGENT_DIR/unity-requests/.jail-canary.tmp"',
     'rm -f ${AGENT_DIR}/unity-requests/x.tmp',
@@ -379,12 +401,12 @@ test('a delete through a spawn-env variable is judged on the real path', () => {
   }
 });
 
-test('an unknown variable in a delete target is refused by name', () => {
+test('an unknown variable in a delete target is refused by name', async () => {
   const v = guardShellCommand('rm -rf "$NOPE/unity-requests/x.tmp"', ctx(envCtx()));
   assert.ok(v.deny && v.deny.includes('$NOPE'), v.deny);
 });
 
-test('a spawn-env variable the command itself rebinds is not trusted', () => {
+test('a spawn-env variable the command itself rebinds is not trusted', async () => {
   for (const cmd of [
     'AGENT_DIR=/; rm -rf "$AGENT_DIR"',
     'export AGENT_DIR=/etc; rm -rf "$AGENT_DIR"/x',
@@ -395,4 +417,31 @@ test('a spawn-env variable the command itself rebinds is not trusted', () => {
     'eval "$(cat f)"; rm -rf "$AGENT_DIR"/x',
     '. ./vars.sh && rm -rf "$AGENT_DIR"/x'
   ]) denied(cmd, envCtx());
+});
+
+test('rm of COMMIT_MSG_TMP directly in a git dir is allowed; nothing else there is', async () => {
+  const gd = path.join(OUTSIDE, 'repo', '.git');
+  const wt = path.join(gd, 'worktrees', 'x');
+  for (const d of [path.join(gd, 'objects'), wt]) fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(gd, 'HEAD'), 'ref: refs/heads/main\n');
+  fs.writeFileSync(path.join(wt, 'HEAD'), 'x\n');
+  fs.writeFileSync(path.join(wt, 'commondir'), '../..\n');
+  fs.writeFileSync(path.join(gd, 'index'), '');
+  for (const d of [gd, wt]) fs.writeFileSync(path.join(d, 'COMMIT_MSG_TMP'), 'm');
+  allowed(`rm ${gd}/COMMIT_MSG_TMP`);
+  allowed(`rm -f ${gd}/COMMIT_MSG_TMP`);
+  allowed(`rm ${wt}/COMMIT_MSG_TMP`);
+  denied(`rm ${gd}/index`);
+  denied(`rm -f ${wt}/HEAD`);
+  denied(`rm ${gd}/COMMIT_MSG_TMP ${gd}/index`);
+  denied(`rm -rf ${gd}`);
+  denied(`rm ${gd}/COMMIT_MSG_*`);
+  const victim = path.join(OUTSIDE, 'victim');
+  fs.writeFileSync(victim, 'v');
+  const link = path.join(wt, 'COMMIT_MSG_TMP');
+  fs.rmSync(link);
+  fs.symlinkSync(victim, link);
+  denied(`rm ${link}`);
+  fs.writeFileSync(path.join(OUTSIDE, 'COMMIT_MSG_TMP'), 'm');
+  denied(`rm ${OUTSIDE}/COMMIT_MSG_TMP`);
 });

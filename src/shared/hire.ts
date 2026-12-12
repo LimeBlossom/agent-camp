@@ -2,7 +2,7 @@
  * Shareable "hires" — portable agent role templates (manifest spec v1).
  *
  * A hire manifest is a small JSON document that describes a role-configured
- * agent (name, provider, model, flags, goal, budget) so it can be shared as a
+ * agent (name, provider, model, flags, budget) so it can be shared as a
  * file or hosted in a community gallery and imported with one click via the
  * `munderdifflin://hire?src=<https-url>` deep link or an in-app file picker.
  *
@@ -47,8 +47,6 @@ export interface HireManifest {
   name: string;
   /** One-line role, e.g. "Documentation writer" — lands in identity.md + card. */
   description?: string;
-  /** The standing goal/mission text pre-filled into the goal field. */
-  goal?: string;
   /** Office cast sprite id (e.g. 'pam'); unknown values fall back to default. */
   character?: string;
   /** Accent color name (e.g. 'mint'); unknown values fall back to default. */
@@ -106,7 +104,7 @@ const FLAG_RE = /^[A-Za-z0-9._\/=:,@+-]{1,100}$/;
  *  on Windows a `.cmd`/`.bat` provider shim routes the command through cmd.exe,
  *  where an unquoted `&`/`|`/`^`/`<`/`>`/`(`/`)` would chain a second command.
  *  Real model ids/labels only need letters, digits, spaces, and a little
- *  punctuation: `claude-sonnet-5-5[1m]`, `Gemini 4 Argon (High)`. No quotes,
+ *  punctuation: `claude-sonnet-5-5[1m]`, `Gemini 4 Neon (High)`. No quotes,
  *  backticks, `$`, `;`, `&`, `|`, `^`, `<`, `>`, `%`, `!`. (The command field
  *  stays editable, so a legitimate exotic value can still be typed by hand.) */
 const MODEL_RE = /^[A-Za-z0-9 ._()[\]\/:@+-]{1,80}$/;
@@ -166,6 +164,18 @@ function capped(v: unknown, max: number, field: string, errors: string[], requir
   return t || undefined;
 }
 
+/** Folds a retired Standing Goal into a description, capped at HIRE_DESCRIPTION_MAX (shared with the roster fold). */
+export function foldGoalIntoDescription(description: string | undefined, goal: unknown): string | undefined {
+  const text = typeof goal === 'string' ? goal.trim() : '';
+  const base = description?.trim() ?? '';
+  if (!text) return base || undefined;
+  const folded = base ? `${base}: ${text}` : text;
+  return folded.length > HIRE_DESCRIPTION_MAX ? `${folded.slice(0, HIRE_DESCRIPTION_MAX - 1).trimEnd()}…` : folded;
+}
+
+/** Longest description a hire manifest or a folded old goal may carry. */
+export const HIRE_DESCRIPTION_MAX = 200;
+
 /** Validate an untrusted parsed JSON value into a HireManifest. Pure; no I/O. */
 export function validateHireManifest(raw: unknown): HireValidation {
   const errors: string[] = [];
@@ -179,8 +189,7 @@ export function validateHireManifest(raw: unknown): HireValidation {
   }
 
   const name = capped(o.name, 40, 'name', errors, true);
-  const description = capped(o.description, 200, 'description', errors);
-  const goal = capped(o.goal, 4000, 'goal', errors);
+  const description = foldGoalIntoDescription(capped(o.description, HIRE_DESCRIPTION_MAX, 'description', errors), o.goal);
   const character = capped(o.character, 24, 'character', errors)?.toLowerCase();
   const accent = capped(o.accent, 24, 'accent', errors)?.toLowerCase();
   const model = capped(o.model, 80, 'model', errors);
@@ -313,7 +322,7 @@ export function validateHireManifest(raw: unknown): HireValidation {
     ok: true,
     errors: [],
     consentRequired: consentRequired.length > 0 ? consentRequired : undefined,
-    manifest: { spec: HIRE_SPEC_V1, name, description, goal, character, accent, provider, model, commandFlags, capabilities, isolate, tokenCap, author, homepage, skills, mcpServers }
+    manifest: { spec: HIRE_SPEC_V1, name, description, character, accent, provider, model, commandFlags, capabilities, isolate, tokenCap, author, homepage, skills, mcpServers }
   };
 }
 

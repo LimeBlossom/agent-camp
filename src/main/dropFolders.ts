@@ -6,6 +6,8 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { HiveMessage } from './hive';
+import { PROPOSAL_WHEN } from './proposalWhen';
+import { TASK_PRIORITIES } from '../shared/taskPriority';
 
 export type DropFolderMode = 'count' | 'perFile';
 
@@ -36,6 +38,10 @@ export interface DropFolderConfig {
   act?: string;
   /** perFile JSON lanes: fields a file must carry as non-empty strings, else it moves to .failed */
   requireFields?: string[];
+  /** perFile JSON lanes: fields whose value must be one of these strings; any other value is blanked, so its template line drops */
+  valueSets?: Record<string, readonly string[]>;
+  /** perFile lanes: the mail field that carries the file name (e.g. proposalFile), so a reader can act on it */
+  fileField?: string;
   /** Removes the lane with this dir, seeded or not */
   disabled?: boolean;
 }
@@ -89,6 +95,7 @@ export const DEFAULT_DROP_FOLDERS: readonly DropFolderConfig[] = [
       'A Claude session outside the hive proposes a card. Create it with create_card (you pick the assignee), fold it into an existing card, or drop it. Nothing replies to the proposer.',
       '',
       'Project: {{project}}',
+      'Timing: {{when}}. When it is "backlog", create the card with fromProposal "{{filename}}" and the harness shelves it in the Backlog itself.',
       'Suggested priority: {{priority}}',
       'From session in: {{source}}',
       '',
@@ -96,7 +103,9 @@ export const DEFAULT_DROP_FOLDERS: readonly DropFolderConfig[] = [
     ].join('\n'),
     everyMs: 60_000,
     mode: 'perFile',
+    fileField: 'proposalFile',
     requireFields: ['title', 'description'],
+    valueSets: { when: PROPOSAL_WHEN, priority: TASK_PRIORITIES },
     pauseDuringClosingTime: true,
     act: 'propose'
   }
@@ -226,6 +235,9 @@ export function processDropFolder(options: ProcessDropFolderOptions): DropFolder
           if (typeof parsed[field] !== 'string' || !(parsed[field] as string).trim()) throw new Error(`missing ${field}`);
         }
         Object.assign(vars, parsed);
+        for (const [field, allowed] of Object.entries(folder.valueSets ?? {})) {
+          if (!allowed.includes(String(vars[field]))) vars[field] = '';
+        }
       } catch {
         moveInto(dir, '.failed', f);
         failed.push(f);
@@ -233,10 +245,12 @@ export function processDropFolder(options: ProcessDropFolderOptions): DropFolder
       }
     }
     try {
+      const typed = folder.fileField ? { [folder.fileField]: f } as Partial<HiveMessage> : {};
       deliver({
         to, act: act as HiveMessage['act'], requires_reply: false,
         subject: interpolateTemplate(subject, vars),
-        body: interpolateTemplate(body, vars, true)
+        body: interpolateTemplate(body, vars, true),
+        ...typed
       }, source);
     } catch { continue; }
     moveInto(dir, '.done', f);

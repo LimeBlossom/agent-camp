@@ -82,7 +82,7 @@ function fixture() {
   commit(gone, 'm.txt');
   execFileSync('git', ['clone', '-q', gone, path.join(root, 'AAA-orphan')]);
   fs.rmSync(gone, { recursive: true, force: true });
-  unity(path.join(root, 'Jams', 'maple-probe'), 'Probe');
+  unity(path.join(root, 'Jams', 'pikachu-probe'), 'Probe');
   unity(path.join(root, 'Jams', 'OriginalJam'), 'OriginalJam');
   return root;
 }
@@ -96,22 +96,22 @@ const deps = (now = Date.now()) => ({
   now: () => now
 });
 
-test('findProjects finds main repos and non-git Unity projects, not worktrees', () => {
+test('findProjects finds main repos and non-git Unity projects, not worktrees', async () => {
   const root = fixture();
-  const found = findProjects([root]);
+  const found = await findProjects([root]);
   assert.deepEqual(found.repos.map((p) => path.basename(p)), ['AAA-orphan', 'Game', 'Game-clone']);
-  assert.deepEqual(found.unity.map((p) => path.basename(p)), ['OriginalJam', 'maple-probe', 'copy-of-game']);
+  assert.deepEqual(found.unity.map((p) => path.basename(p)), ['OriginalJam', 'pikachu-probe', 'copy-of-game']);
 });
 
 test('scanLeftovers lists merged-clean and idle worktrees, clones and Unity copies only', async () => {
   const root = fixture();
-  const list = await scanLeftovers([root], ['Maple', 'Delta Status Scout'], {}, deps());
+  const list = await scanLeftovers([root], ['Pikachu', 'CCT Status Scout'], {}, deps());
   const got = list.map((l) => `${l.kind} ${path.basename(l.path)} ${l.reason}`).sort();
   assert.deepEqual(got, [
     'clone AAA-orphan orphan',
     'clone Game-clone merged',
     'copy copy-of-game copy',
-    'copy maple-probe copy',
+    'copy pikachu-probe copy',
     'worktree Game-done merged',
     'worktree Game-stale idle'
   ]);
@@ -126,9 +126,9 @@ test('scanLeftovers skips Unity copies untouched since before the hive existed',
   const root = fixture();
   const old = path.join(root, 'copy-of-game');
   for (const p of [old, path.join(old, 'Assets'), path.join(old, 'ProjectSettings'), path.join(old, 'ProjectSettings', 'ProjectSettings.asset')]) fs.utimesSync(p, OLD, OLD);
-  const list = await scanLeftovers([root], ['Maple'], { copiesSinceMs: Date.now() - DAY }, deps());
+  const list = await scanLeftovers([root], ['Pikachu'], { copiesSinceMs: Date.now() - DAY }, deps());
   const copies = list.filter((l) => l.kind === 'copy').map((l) => path.basename(l.path));
-  assert.deepEqual(copies, ['maple-probe']);
+  assert.deepEqual(copies, ['pikachu-probe']);
 });
 
 test('a Unity copy names the tracked repo as its twin, not a clone of it', async () => {
@@ -142,7 +142,7 @@ test('scanLeftovers never modifies the folders it reports', async () => {
   const snap = () => execFileSync('find', [root, '-not', '-path', '*/.git/*'], { encoding: 'utf8' }).split('\n').sort().join('\n');
   const before = snap();
   const indexBefore = fs.statSync(path.join(git(path.join(root, 'Game-stale'), 'rev-parse', '--absolute-git-dir'), 'index')).mtimeMs;
-  await scanLeftovers([root], ['Maple']);
+  await scanLeftovers([root], ['Pikachu']);
   assert.equal(snap(), before);
   assert.equal(fs.statSync(path.join(git(path.join(root, 'Game-stale'), 'rev-parse', '--absolute-git-dir'), 'index')).mtimeMs, indexBefore);
 });
@@ -174,4 +174,18 @@ test('triageLeftovers: a merged worktree touched within a day, a merged clone an
   const { safe, stale } = triageLeftovers([wt, fresh, clone, copy], NOW);
   assert.deepEqual(safe.map((l) => l.path), ['/a']);
   assert.deepEqual(stale.map((l) => l.path), ['/b', '/c', '/d']);
+});
+
+test('formatLeftovers suggests a remove that git accepts for a worktree holding submodules', () => {
+  const NOW = Date.UTC(2026, 10, 6);
+  const wt = fs.mkdtempSync(path.join(os.tmpdir(), 'lo-sub-'));
+  try {
+    fs.writeFileSync(path.join(wt, '.gitmodules'), '');
+    const subs = { kind: 'worktree', path: wt, of: '/home/u/src/x', branch: 'b', reason: 'merged', into: 'main', lastTouchedMs: Date.UTC(2026, 9, 1), sizeBytes: 2e9, audit: { ok: true, issues: [] } };
+    const text = formatLeftovers([subs], '/home/u', NOW);
+    assert.match(text, /worktree remove --force /);
+    assert.match(text, /has submodules: confirm their commits are on a remote first/);
+  } finally {
+    fs.rmSync(wt, { recursive: true, force: true });
+  }
 });

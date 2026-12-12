@@ -1,0 +1,265 @@
+/**
+ * Resolves a real rebase conflict at the merge gate (Electron-free; git, the agent runner and the clock are injected).
+ *
+ * The gate's own rebase of a worker branch onto its target stopped with unmerged paths. Here the same rebase is replayed on a
+ * scratch worktree: for each stop a resolver subagent (Read/Grep/Glob/Edit, no shell) edits the conflicted files, the harness
+ * checks what it did and continues the rebase, and a read-only reviewer subagent then judges the resolution. Anything short of a
+ * parsed {ok: true} verdict is a failure, and the caller falls back to sending the card back. The worker's own checkout and ref
+ * are never touched; the result has the shape of a scratch rebase (candidate + rebasedFrom).
+ */
+import { execFile } from 'node:child_process';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { CampSuitePlan } from './campMergeSuite';
+import { runHelperCommand } from './cardExploration';
+import { claudeHelperArgv, helperConclusion, type HelperRun } from './claudeHelper';
+import type { GateResolution } from './gateResolution';
+import { cleanGitEnv } from './suiteNode';
+
+/** Conflicts in a large file need judgment: both roles run on the strongest model. */
+export const GATE_RESOLVER_MODEL = 'claude-opus-5-5';
+export const GATE_REVIEWER_MODEL = 'claude-opus-5-5';
+/** Commits of one branch the gate will resolve a stop for; a longer branch goes back to its worker. */
+export const GATE_CONFLICT_MAX_ROUNDS = 8;
+export const GATE_RESOLVER_TIMEOUT_MS = 10 * 60_000;
+export const GATE_REVIEWER_TIMEOUT_MS = 5 * 60_000;
+/** The whole resolution, checked between rounds; each agent run is also bounded on its own. */
+export const GATE_CONFLICT_TOTAL_MS = 30 * 60_000;
+/** After an abort, how long to wait for the killed run to settle. */
+const AGENT_KILL_GRACE_MS = 5_000;
+/** Longest diff or listing pasted into a prompt: the argv is one string, and the agent can Read the rest. */
+const PROMPT_SECTION_MAX_CHARS = 24_000;
+const TARGET_COMMITS_SHOWN = 15;
+const VERDICT_WHY_MAX_CHARS = 600;
+const GIT_MAX_BUFFER = 64 * 1024 * 1024;
+const REASON_MAX_CHARS = 400;
+
+export interface GitResult { status: number; stdout: string; stderr: string }
+export type GateGit = (cwd: string, args: string[], input?: string) => Promise<GitResult>;
+
+export type GateAgentRole = 'resolver' | 'reviewer';
+export interface GateAgentRequest { role: GateAgentRole; model: string; prompt: string; cwd: string; timeoutMs: number }
+export type GateAgentReply = { ok: true; text: string } | { ok: false; reason: string };
+export type GateAgent = (request: GateAgentRequest) => Promise<GateAgentReply>;
+
+export interface GateConflictDeps {
+  git: GateGit;
+  agent: GateAgent;
+  now: () => number;
+}
+
+export interface GateConflictInput {
+  repo: string;
+  target: string;
+  branch: string;
+  /** The target tip the rebase goes onto. */
+  base: string;
+  /** The worker tip being rebased. */
+  original: string;
+}
+
+export type GateConflictOutcome =
+  | { ok: true; plan: CampSuitePlan; rounds: number; durationMs: number }
+  | { ok: false; reason: string; files: string[]; rounds: number; durationMs: number };
+
+/** Runs git without blocking the main thread; rebases never open an editor. */
+export const asyncGit: GateGit = (cwd, args, input) => new Promise((resolve) => {
+  const env = { ...cleanGitEnv(), GIT_EDITOR: 'true', GIT_SEQUENCE_EDITOR: 'true', GIT_TERMINAL_PROMPT: '0' };
+  const child = execFile('git', ['-C', cwd, ...args], { env, encoding: 'utf8', maxBuffer: GIT_MAX_BUFFER }, (error, stdout, stderr) => {
+    const code = (error as { code?: unknown } | null)?.code;
+    resolve({ status: error ? (typeof code === 'number' ? code : 1) : 0, stdout: stdout ?? '', stderr: stderr || (error ? error.message : '') });
+  });
+  child.stdin?.end(input);
+});
+
+/** The gate's agents on the claude CLI (the subscription): Camp's own helper runner, no MCP, no hooks. Never throws. */
+export function claudeGateAgent(run: HelperRun = runHelperCommand): GateAgent {
+  return async ({ role, model, prompt, cwd, timeoutMs }) => {
+    let argv;
+    try {
+      argv = claudeHelperArgv({ task: prompt, model, ...(role === 'resolver' ? { mode: 'edit' as const, editRoot: realpathSync(cwd) } : { mode: 'read' as const }) });
+    } catch (error) {
+      return { ok: false, reason: `could not build the ${role} command: ${(error instanceof Error ? error.message : String(error)).slice(0, REASON_MAX_CHARS)}` };
+    }
+    const abort = new AbortController();
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    const after = (ms: number): Promise<null> => new Promise((resolve) => { timers.push(setTimeout(() => resolve(null), ms)); });
+    try {
+      const running = run(argv, cwd, { signal: abort.signal });
+      running.catch(() => undefined);
+      const out = await Promise.race([running, after(timeoutMs)]);
+      if (!out) {
+        abort.abort();
+        await Promise.race([running.catch(() => null), after(AGENT_KILL_GRACE_MS)]);
+        return { ok: false, reason: `the ${role} timed out after ${Math.round(timeoutMs / 60_000)} min` };
+      }
+      const conclusion = helperConclusion(out.stdout);
+      if (out.code !== 0 || !conclusion.ok) return { ok: false, reason: `the ${role} did not finish (claude exit ${out.code ?? 'by signal'}): ${conclusion.text.slice(0, REASON_MAX_CHARS)}` };
+      return { ok: true, text: conclusion.text };
+    } catch (error) {
+      return { ok: false, reason: `the claude CLI could not run the ${role}: ${(error instanceof Error ? error.message : String(error)).slice(0, REASON_MAX_CHARS)}` };
+    } finally {
+      for (const timer of timers) clearTimeout(timer);
+    }
+  };
+}
+
+/** Lines that open or close a conflict hunk. */
+const MARKER_LINE = /^(?:<{7}|>{7})(?: |$)/gm;
+export function markerLineCount(text: string): number {
+  return text.match(MARKER_LINE)?.length ?? 0;
+}
+
+/** A conflict kind the resolver can fix by editing: both sides changed or both added the file. */
+const EDITABLE_CONFLICTS: ReadonlySet<string> = new Set(['UU', 'AA']);
+
+/** Unmerged paths of a stopped rebase with their two-letter status. */
+export async function unmergedPaths(git: GateGit, tree: string): Promise<Array<{ path: string; code: string }>> {
+  const res = await git(tree, ['status', '--porcelain=v1', '-z']);
+  if (res.status !== 0) return [];
+  const out: Array<{ path: string; code: string }> = [];
+  const entries = res.stdout.split('\0');
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry.length < 4) continue;
+    const code = entry.slice(0, 2);
+    if (code === 'DD' || code.includes('U') || code === 'AA') out.push({ path: entry.slice(3), code });
+    if (code[0] === 'R' || code[0] === 'C') i++;
+  }
+  return out;
+}
+
+const cap = (text: string, max = PROMPT_SECTION_MAX_CHARS): string => (text.length > max ? `${text.slice(0, max)}\n[cut at ${max} characters]` : text);
+const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim().slice(0, REASON_MAX_CHARS);
+
+export function resolverPrompt(o: { files: string[]; commit: string; targetCommits: string; branch: string; target: string }): string {
+  return [
+    `You are resolving a git rebase conflict in a scratch copy of a repository. Branch ${o.branch} is being rebased onto ${o.target}; the commit being applied is: ${o.commit}`,
+    `These files hold unresolved conflict markers (<<<<<<<, =======, >>>>>>>), and only these:\n${o.files.map((f) => `- ${f}`).join('\n')}`,
+    `Commits on ${o.target} since the branch forked that touched them:\n${o.targetCommits || '(none listed)'}`,
+    'For each file: Read it, work out what the branch change intends and what the target change intends, and Edit the file so it carries both, with every conflict marker removed. Keep the surrounding code as it is.',
+    'Rules: edit ONLY the files listed above. Do not create, delete or edit any other file. You have no shell: do not run git or tests. When every marker is gone, reply with one short sentence saying what you kept from each side.'
+  ].join('\n\n');
+}
+
+export function reviewerPrompt(o: { files: string[]; branch: string; target: string; branchChange: string; targetChange: string; resolution: string }): string {
+  return [
+    `You are a read-only reviewer of a merge-conflict resolution. Branch ${o.branch} was rebased onto ${o.target} and these files conflicted:\n${o.files.map((f) => `- ${f}`).join('\n')}`,
+    `The branch's original change to those files:\n${cap(o.branchChange) || '(empty)'}`,
+    `The target's change to those files since the fork:\n${cap(o.targetChange) || '(empty)'}`,
+    `The resolved result, as a diff of the target against the resolved branch for those files:\n${cap(o.resolution) || '(empty)'}`,
+    'The resolved files are in your working folder: Read them as needed. Decide whether the resolution keeps the intent of BOTH changes, leaves no conflict marker, drops nothing either side added, and stays coherent code. You cannot run anything; judge from the text.',
+    'End your reply with exactly one final line of this form and nothing after it: VERDICT: {"ok": true, "why": "<one sentence>"} or VERDICT: {"ok": false, "why": "<what is wrong>"}'
+  ].join('\n\n');
+}
+
+/** The reviewer's verdict from the last VERDICT line of its reply; null for anything else (missing, malformed, extra keys). */
+export function parseVerdict(text: string): { ok: boolean; why: string } | null {
+  const lines = text.split('\n').map((l) => l.trim()).filter((l) => l.startsWith('VERDICT:'));
+  const last = lines[lines.length - 1];
+  if (!last) return null;
+  let data: unknown;
+  try { data = JSON.parse(last.slice('VERDICT:'.length).trim()); } catch { return null; }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const { ok, why, ...extra } = data as Record<string, unknown>;
+  if (typeof ok !== 'boolean' || typeof why !== 'string' || !why.trim() || Object.keys(extra).length) return null;
+  return { ok, why: why.trim().slice(0, VERDICT_WHY_MAX_CHARS) };
+}
+
+const REBASE_ARGS = ['rebase', '--no-autostash', '--no-update-refs', '--rebase-merges', '--no-autosquash', '--no-fork-point'];
+
+/** Resolves the conflict of rebasing `original` onto `base` on a scratch worktree, with a reviewed resolution or a reason it failed. */
+export async function resolveGateConflict(input: GateConflictInput, deps: GateConflictDeps): Promise<GateConflictOutcome> {
+  const { repo, target, branch, base, original } = input;
+  const { git, agent, now } = deps;
+  const startedAt = now();
+  let rounds = 0;
+  let conflicted: string[] = [];
+  const fail = (reason: string): GateConflictOutcome => ({ ok: false, reason, files: conflicted, rounds, durationMs: now() - startedAt });
+  const scratch = mkdtempSync(join(tmpdir(), 'camp-gate-conflict-'));
+  const tree = join(scratch, 'tree');
+  try {
+    const add = await git(repo, ['worktree', 'add', '--quiet', '--detach', tree, original]);
+    if (add.status !== 0) return fail(`could not open a scratch worktree at the branch tip: ${oneLine(add.stderr || add.stdout)}`);
+    const fork = (await git(repo, ['merge-base', base, original])).stdout.trim();
+    if (!fork) return fail('could not find where the branch forks from its target');
+
+    let step = await git(tree, [...REBASE_ARGS, base]);
+    const touched = new Set<string>();
+    while (step.status !== 0) {
+      if (now() - startedAt > GATE_CONFLICT_TOTAL_MS) return fail(`the resolution passed its ${GATE_CONFLICT_TOTAL_MS / 60_000} min bound`);
+      if (rounds >= GATE_CONFLICT_MAX_ROUNDS) return fail(`the branch has more than ${GATE_CONFLICT_MAX_ROUNDS} conflicting commits`);
+      rounds++;
+      const stop = await unmergedPaths(git, tree);
+      if (!stop.length) return fail(`the rebase stopped without a conflict to resolve: ${oneLine(step.stderr || step.stdout)}`);
+      conflicted = stop.map((s) => s.path);
+      const hard = stop.find((s) => !EDITABLE_CONFLICTS.has(s.code));
+      if (hard) return fail(`${hard.path} conflicts as ${hard.code} (a delete or rename), which an edit cannot resolve`);
+
+      const applying = (await git(tree, ['log', '-1', '--format=%h %s', 'REBASE_HEAD'])).stdout.trim() || 'unknown';
+      const onTarget = await git(repo, ['log', `-${TARGET_COMMITS_SHOWN}`, '--format=%h %s', `${fork}..${base}`, '--', ...conflicted]);
+      const markersAtStop = new Map<string, number>();
+      for (const file of conflicted) {
+        let most = 0;
+        for (const stage of [1, 2, 3]) {
+          const shown = await git(tree, ['show', `:${stage}:${file}`]);
+          if (shown.status === 0) most = Math.max(most, markerLineCount(shown.stdout));
+        }
+        markersAtStop.set(file, most);
+      }
+
+      const resolver = await agent({
+        role: 'resolver', model: GATE_RESOLVER_MODEL, cwd: tree, timeoutMs: GATE_RESOLVER_TIMEOUT_MS,
+        prompt: resolverPrompt({ files: conflicted, commit: applying, targetCommits: onTarget.stdout.trim(), branch, target })
+      });
+      if (!resolver.ok) return fail(resolver.reason);
+
+      // The harness, not the agent, decides what counts as resolved.
+      const allowed = new Set(conflicted);
+      const changed = (await git(tree, ['diff', '--name-only', '-z'])).stdout.split('\0').filter(Boolean);
+      const created = (await git(tree, ['ls-files', '--others', '-z'])).stdout.split('\0').filter(Boolean);
+      const outside = [...changed, ...created].filter((f) => !allowed.has(f));
+      if (outside.length) return fail(`the resolver changed files outside the conflict: ${outside.slice(0, 5).join(', ')}`);
+      for (const file of conflicted) {
+        let text: string;
+        try { text = await readFile(join(tree, file), 'utf8'); } catch { return fail(`${file} is missing after the resolver ran`); }
+        if (markerLineCount(text) > (markersAtStop.get(file) ?? 0)) return fail(`${file} still has conflict markers after the resolver ran`);
+      }
+      const staged = await git(tree, ['add', '--', ...conflicted]);
+      if (staged.status !== 0) return fail(`could not stage the resolved files: ${oneLine(staged.stderr || staged.stdout)}`);
+      for (const file of conflicted) touched.add(file);
+      step = await git(tree, ['-c', 'core.editor=true', 'rebase', '--continue']);
+    }
+
+    const resolvedTip = (await git(tree, ['rev-parse', 'HEAD'])).stdout.trim();
+    if (!resolvedTip || (await git(repo, ['merge-base', '--is-ancestor', base, resolvedTip])).status !== 0) return fail('could not verify the resolved branch against its target');
+    const files = [...touched];
+    if (!files.length) return { ok: true, plan: { repo, base, candidate: resolvedTip, rebasedFrom: original }, rounds, durationMs: now() - startedAt };
+    conflicted = files;
+
+    const [branchChange, targetChange, resolution] = await Promise.all([
+      git(repo, ['diff', fork, original, '--', ...files]),
+      git(repo, ['diff', fork, base, '--', ...files]),
+      git(repo, ['diff', base, resolvedTip, '--', ...files])
+    ]);
+    const review = await agent({
+      role: 'reviewer', model: GATE_REVIEWER_MODEL, cwd: tree, timeoutMs: GATE_REVIEWER_TIMEOUT_MS,
+      prompt: reviewerPrompt({ files, branch, target, branchChange: branchChange.stdout, targetChange: targetChange.stdout, resolution: resolution.stdout })
+    });
+    if (!review.ok) return fail(`the resolution review did not run: ${review.reason}`);
+    const verdict = parseVerdict(review.text);
+    if (!verdict) return fail('the resolution review ended with no readable verdict');
+    if (!verdict.ok) return fail(`the resolution review rejected it: ${verdict.why}`);
+    const record: GateResolution = {
+      resolved: resolvedTip, original, base, target, branch, files,
+      verdict: { ok: true, why: verdict.why }, resolvedAt: new Date(now()).toISOString()
+    };
+    return { ok: true, plan: { repo, base, candidate: resolvedTip, rebasedFrom: original, resolution: record }, rounds, durationMs: now() - startedAt };
+  } finally {
+    await git(repo, ['worktree', 'remove', '--force', tree]);
+    rmSync(scratch, { recursive: true, force: true });
+    await git(repo, ['worktree', 'prune']);
+  }
+}

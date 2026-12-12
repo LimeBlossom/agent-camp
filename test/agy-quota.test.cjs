@@ -89,32 +89,8 @@ test('a pool whose weekly limit is spent shows no 5-hour bar and still parses', 
   assert.equal(q.pools.find((p) => p.label === 'gem').fiveHour.remaining, 89.54);
 });
 
-// Layout rebuilt from the panel as read on 2026-10-22 00:45Z (agy 1.4): numbers and headings
-// as agy printed them, bar widths and the Gemini 5-hour note filled in.
-test('agy 1.4 Argon section parses as its own weekly-only pool', () => {
-  const at = 1_792_630_000_000;
-  const text = fixture('quota-argon');
-  assert.equal(classifyAgyScreen(text), 'quota');
-  const q = parseAgyQuota(text, at);
-  assert.deepEqual(q.pools.map((p) => p.label), ['gem', 'claude', 'argon']);
-  const argon = q.pools[2];
-  assert.deepEqual(argon, { name: 'GEMINI 4 ARGON', label: 'argon', weekly: { remaining: 0, note: 'Refreshes in 50h 6m' } });
-  assert.deepEqual(agyPoolWindows(argon, at), [undefined, { percent: 100, resetsAtMs: at + (50 * 60 + 6) * 60_000, lengthMs: 7 * 86_400_000 }]);
-  assert.equal(q.pools[0].weekly.remaining, 89.36);
-});
-
-test('agy prints REMAINING; the windows carry percent USED', () => {
-  const at = 1_792_630_000_000;
-  const claude = parseAgyQuota(fixture('quota-argon'), at).pools.find((p) => p.label === 'claude');
-  assert.deepEqual(claude.fiveHour, { remaining: 100, note: 'Quota available' });
-  const [fiveHour, weekly] = agyPoolWindows(claude, at);
-  assert.equal(fiveHour.percent, 0);
-  assert.equal(Math.round(weekly.percent * 100) / 100, 75.34);
-});
-
-test('a panel cut before the Argon section still reads its two model pools', () => {
-  const text = fixture('quota-argon');
-  const q = parseAgyQuota(text.slice(0, text.indexOf('GEMINI 4 ARGON')), 1);
+test('the live panel has two pools, GEMINI MODELS and CLAUDE AND GPT MODELS, and no Argon pool', () => {
+  const q = parseAgyQuota(fixture('quota'), 1);
   assert.deepEqual(q.pools.map((p) => p.label), ['gem', 'claude']);
 });
 
@@ -172,4 +148,52 @@ test('agy pool windows feed readEngine with resetsAtMs so spendBeforeReset fires
   assert.equal(reading.spendBeforeReset, true);
   assert.equal(reading.resetInMs, 3_600_000);
   assert.equal(reading.lockoutMs, 0);
+});
+
+test('each captured agy 1.5.23 screen is recognised without false-ready on sign-in', () => {
+  assert.equal(classifyAgyScreen(fixture('1.5.23-ready')), 'ready');
+  assert.equal(classifyAgyScreen(fixture('1.5.23-ready-banner')), 'ready');
+  assert.equal(
+    classifyAgyScreen(fixture('1.5.23-ready-banner').replace(
+      '> Auto mode: Ask anything, @ to mention, / for workflows',
+      '> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)'
+    )),
+    'ready'
+  );
+  assert.equal(classifyAgyScreen(fixture('1.5.23-menu-quota')), 'menu-quota');
+  assert.equal(classifyAgyScreen(fixture('1.5.23-menu-exit')), 'menu-exit');
+  assert.equal(classifyAgyScreen(fixture('1.5.23-quota')), 'quota');
+  assert.equal(
+    classifyAgyScreen('Welcome to the Antigravity CLI. You are currently not signed in.\n\n ⣽  Signing in...\nOrchestrator (Neon) │ ctx 0% ░░░░░░'),
+    'unknown'
+  );
+});
+
+test('the agy 1.5.23 /quota panel parses both pools and 3-part refresh durations', () => {
+  const at = 1_800_000_000_000;
+  const q = parseAgyQuota(fixture('1.5.23-quota'), at);
+  assert.deepEqual(q, {
+    at,
+    pools: [
+      {
+        name: 'GEMINI MODELS',
+        label: 'gem',
+        weekly: { remaining: 33.17, note: 'Refreshes in 5d 1h 23m' },
+        fiveHour: { remaining: 87.6, note: 'Refreshes in 4h 10m' }
+      },
+      {
+        name: 'CLAUDE AND GPT MODELS',
+        label: 'claude',
+        weekly: { remaining: 0, note: 'Refreshes in 5d 5h 35m' }
+      }
+    ]
+  });
+  assert.ok(!JSON.stringify(q).includes('@'), 'no account email is carried');
+  const [gem5h, gemWk] = agyPoolWindows(q.pools[0], at);
+  assert.equal(gem5h.resetsAtMs, at + (4 * 60 + 10) * 60_000);
+  assert.equal(gemWk.resetsAtMs, at + ((5 * 24 + 1) * 60 + 23) * 60_000);
+  const [claude5h, claudeWk] = agyPoolWindows(q.pools[1], at);
+  assert.equal(claude5h, undefined);
+  assert.equal(claudeWk.percent, 100);
+  assert.equal(claudeWk.resetsAtMs, at + ((5 * 24 + 5) * 60 + 35) * 60_000);
 });

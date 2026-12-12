@@ -393,8 +393,10 @@ export class TelemetryCollector {
     if (ring.length > SPAN_RING_CAP) ring.splice(0, ring.length - SPAN_RING_CAP);
   }
 
-  /** Sum an agent's live sessions into one cumulative sample (sessionId/model =
-   *  the most recently active session). Null if the agent has no live data. */
+  /** Sum an agent's live sessions into one cumulative sample. Model and timestamp
+   *  come from the most recently active session; sessionId comes from the hive
+   *  registry when available, since overlapping stale sessions may still export
+   *  metrics after a resume. Null if the agent has no live data. */
   private aggregateLive(agentId: string): AgentUsageSample | null {
     const set = this.agentSessions.get(agentId);
     if (!set || set.size === 0) return null;
@@ -411,6 +413,8 @@ export class TelemetryCollector {
       out.usd += a.usd;
       if (a.ts >= out.ts) { out.ts = a.ts; out.sessionId = sid; out.model = a.model; }
     }
+    const registrySessionId = this.resolveSessionId?.(agentId);
+    if (registrySessionId && set.has(registrySessionId)) out.sessionId = registrySessionId;
     return out;
   }
 

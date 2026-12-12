@@ -5,8 +5,10 @@
  *
  * The layering rule, bottom to top:
  *   1. the inherited environment, minus the parent Claude session's identity
+ *      and any model-provider auth or endpoint
  *   2. the app's own defaults (PATH, terminal identity, locale)
  *   3. per-agent values (`opts.env`) — always win, even over the strip below
+ *      (except backend selectors and subscription login on restricted agents)
  */
 
 /**
@@ -43,12 +45,33 @@ const CLAUDE_CONFIG_KEEP = new Set([
   'CLAUDE_CODE_USE_VERTEX'
 ]);
 
+/**
+ * Model-provider auth and endpoints the parent happens to carry. An agent's engine
+ * gets the one key or base URL it needs through layer 3, set on purpose at spawn
+ * (BYOK keys, the local engine's ANTHROPIC_*); anything inherited would put a key
+ * the agent was never meant to hold, or a route nobody chose, into a tool-capable
+ * shell. Every ANTHROPIC_* name goes (headers can carry auth too); for the other
+ * providers, their key, token and base-URL names.
+ */
+/**
+ * Backend switches (Bedrock, Vertex, Foundry, and whatever joins them).
+ * Strip these when Camp has selected an exclusive backend, including Ollama.
+ */
+const BACKEND_SWITCH_RE = /^CLAUDE_CODE_USE_/;
+
+/** The subscription login excluded for launches with an exclusive backend. */
+const SUBSCRIPTION_AUTH = 'CLAUDE_CODE_OAUTH_TOKEN';
+
+export const PROVIDER_AUTH_RE = /^(ANTHROPIC_.+|(OPENAI|AZURE_OPENAI|GEMINI|GOOGLE|GOOGLE_GENERATIVE_AI|OPENROUTER|GROQ|XAI|MISTRAL|DEEPSEEK|TOGETHER|FIREWORKS|DASHSCOPE)_(API_KEY|AUTH_TOKEN|BASE_URL|API_BASE))$/;
+
 export function buildPtyEnv(
   parentEnv: NodeJS.ProcessEnv,
   userPath: string,
   agentEnv?: Record<string, string>,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  opts: { creditsOnly?: boolean; localOnly?: boolean } = {}
 ): Record<string, string> {
+  const restrictedBackend = opts.creditsOnly === true || opts.localOnly === true || agentEnv?.CLAUDE_LOCAL === '1';
   // Layer 1 — inherit, minus the parent session's Claude identity. Only this
   // layer is stripped: a marker set deliberately via `agentEnv` below survives,
   // so per-agent environment overrides (and future per-agent env features)
@@ -57,7 +80,14 @@ export function buildPtyEnv(
   for (const [k, v] of Object.entries(parentEnv)) {
     if (v === undefined) continue;
     if (CLAUDE_MARKER_RE.test(k) && !CLAUDE_CONFIG_KEEP.has(k)) continue;
+    if (PROVIDER_AUTH_RE.test(k)) continue;
+    if (restrictedBackend && (BACKEND_SWITCH_RE.test(k) || k === SUBSCRIPTION_AUTH)) continue;
     inherited[k] = v;
+  }
+  const perAgent: Record<string, string> = {};
+  for (const [k, v] of Object.entries(agentEnv ?? {})) {
+    if (restrictedBackend && (BACKEND_SWITCH_RE.test(k) || k === SUBSCRIPTION_AUTH)) continue;
+    perAgent[k] = v;
   }
   return {
     ...inherited,
@@ -85,6 +115,6 @@ export function buildPtyEnv(
             parentEnv.LC_ALL ?? parentEnv.LC_CTYPE ?? parentEnv.LANG ?? 'en_US.UTF-8'
         }),
     // Per-agent hive identity (AGENT_ID, HIVE_ROOT, …) when provided.
-    ...(agentEnv ?? {})
+    ...perAgent
   };
 }

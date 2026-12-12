@@ -114,8 +114,9 @@ test('Boss exemption works with either role metadata or canonical agent id', () 
 test('the shared spawn boundary enforces the cap after config and engine model selection', () => {
   const src = fs.readFileSync(require('node:path').join(__dirname, '../src/main/index.ts'), 'utf8');
   const core = src.slice(src.indexOf('async function spawnAgentCore('), src.indexOf("ipcMain.handle('pty:write'"));
-  const policy = core.indexOf('...workerContextEnv(provider, opts.hive?.isGod, opts.hive?.id ?? opts.id)');
+  const policy = core.indexOf("Object.assign(opts, contextLaunch(opts, provider, contextRule('compact')))");
+  assert.ok(policy > 0, 'spawnAgentCore applies contextLaunch (workerLaunch.ts), which adds the worker cap');
   assert.ok(policy > core.indexOf("args.push('--model', m)"));
   assert.ok(policy > core.indexOf('...inj.env'));
-  assert.ok(policy < core.indexOf('ptyManager.spawn(opts, owner)'));
+  assert.ok(policy < core.indexOf('ptyManager.spawn({ ...opts, creditsOnly: creditsOnlyRun, localOnly }, owner)'));
 });

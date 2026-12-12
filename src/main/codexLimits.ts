@@ -55,6 +55,7 @@ export interface CodexLimits {
 }
 
 export const CODEX_APP_SERVER_METHODS: readonly string[] = ['initialize', 'account/rateLimits/read'];
+export const CODEX_APP_SERVER_TIMEOUT_MS = 30_000;
 
 export function isAllowedAppServerMethod(method: string): boolean {
   return (CODEX_APP_SERVER_METHODS as readonly string[]).includes(method);
@@ -227,7 +228,7 @@ export function parseAppServerRateLimits(payload: unknown, nowMs?: number): Code
 export async function queryCodexAppServer(
   options: QueryCodexAppServerOptions = {}
 ): Promise<CodexLimits | null> {
-  const timeoutMs = options.timeoutMs ?? 10_000;
+  const timeoutMs = options.timeoutMs ?? CODEX_APP_SERVER_TIMEOUT_MS;
   const codexBin = options.codexBin || process.env.CODEX_BIN || 'codex';
   const spawnFn = options.spawnFn || ((cmd, args, opts) => spawn(cmd, args, opts));
 
@@ -328,6 +329,7 @@ export async function queryCodexAppServer(
           if (!sentRead) {
             sentRead = true;
             try {
+              child.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'initialized' }) + '\n');
               const req = JSON.stringify({
                 jsonrpc: '2.0',
                 id: 2,
@@ -364,7 +366,7 @@ export async function queryCodexAppServer(
         method: 'initialize',
         params: {
           clientInfo: {
-            name: 'Camp',
+            name: 'PokeCamp',
             version: '1.0.0'
           }
         }
@@ -446,6 +448,8 @@ export class CodexLimitsReader {
   private readonly seen = new Map<string, { size: number; mtime: number; reading: CodexLimits | null }>();
   private lastCredits: { credits: CodexResetCredits; at: number } | null = null;
   private lastFailure: string | null = null;
+  /** The last good app-server reading; a later fallback must not go back to an older rollout line. */
+  private lastApp: CodexLimits | null = null;
 
   constructor(
     private readonly userCodexHome: string,
@@ -462,7 +466,10 @@ export class CodexLimitsReader {
       if (appLimits) {
         this.lastFailure = null;
         if (appLimits.credits) this.lastCredits = { credits: appLimits.credits, at: appLimits.updatedAt };
-        return appLimits;
+        this.lastApp = appLimits;
+        // The server can hand back a window it has not rolled over yet (its resetsAt is already
+        // past), which would show the pre-reset percent until the next real reading.
+        return withResets(appLimits, nowMs);
       }
     } catch (e) {
       reason = (e as Error)?.message ?? String(e);
@@ -471,8 +478,9 @@ export class CodexLimitsReader {
       this.lastFailure = reason;
       try { this.options.onFailure?.(reason); } catch { /* logging is best-effort */ }
     }
-    const rollout = this.read(nowMs);
-    if (!rollout) return null;
+    const newest = newestOf([this.read(nowMs), this.lastApp]);
+    if (!newest) return null;
+    const rollout = withResets(newest, nowMs);
     return {
       ...rollout,
       appServerError: reason,

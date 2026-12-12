@@ -45,8 +45,9 @@ test('through the outbox: a reply moves the answered mail to inbox/.done and lea
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
-  const q = hive.send({ to: 'w1', act: 'query', subject: 'status?' }, 'god-1');
-  const other = hive.send({ to: 'w1', act: 'request', subject: 'other job' }, 'god-1');
+  // Card 2478: the Boss mails a worker only informs; work goes on a card.
+  const q = hive.send({ to: 'w1', act: 'inform', subject: 'status?' }, 'god-1');
+  const other = hive.send({ to: 'w1', act: 'inform', subject: 'other job' }, 'god-1');
   const dir = path.join(home, 'hive', 'agents', 'w1');
   fs.writeFileSync(path.join(dir, 'outbox', 'r.json'), JSON.stringify({ to: 'boss', act: 'inform', subject: 'fine', in_reply_to: q.id }));
   hive.routeOnce();
@@ -61,8 +62,8 @@ test('through the outbox: explicit in_reply_to in a shared conversation archives
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
-  const q1 = hive.send({ to: 'w1', act: 'query', subject: 'first query', conversation: 'c-shared' }, 'god-1');
-  const q2 = hive.send({ to: 'w1', act: 'query', subject: 'second query', conversation: 'c-shared' }, 'god-1');
+  const q1 = hive.send({ to: 'w1', act: 'inform', subject: 'first query', conversation: 'c-shared' }, 'god-1');
+  const q2 = hive.send({ to: 'w1', act: 'inform', subject: 'second query', conversation: 'c-shared' }, 'god-1');
   const dir = path.join(home, 'hive', 'agents', 'w1');
   fs.writeFileSync(
     path.join(dir, 'outbox', 'r.json'),

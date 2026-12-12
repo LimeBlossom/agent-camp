@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Camp: harness message routes and notice text become data.
+ * Poke Camp: harness message routes and notice text become data.
  *
  * Contract:
  * 1. Recipients are hard-coded in index.ts: informGod sends to god (9 callers),
@@ -125,7 +125,7 @@ test('resolveRecipient and resolveRouteRecipient map aliases ("god", "boss", "hu
   assert.equal(resolveRecipient('god', godId), 'michael-01');
   assert.equal(resolveRecipient('boss', godId), 'michael-01');
   assert.equal(resolveRecipient('human', godId), 'michael-01');
-  assert.equal(resolveRecipient('worker-quince', godId), 'worker-quince');
+  assert.equal(resolveRecipient('worker-quaxly', godId), 'worker-quaxly');
 
   const config = { routes: { workerLifecycle: 'boss', webhook: 'custom-worker' } };
   assert.equal(resolveRouteRecipient('workerLifecycle', config, godId), 'michael-01');
@@ -275,14 +275,14 @@ test('loadMessageTemplate interpolates placeholders when <hive>/prompts/messages
   );
 
   const rendered = loadMessageTemplate(hiveRoot, 'workerReapedTokenCap', {
-    workerId: 'birch',
+    workerId: 'bulbasaur',
     used: '150,000',
     tokenCap: '100,000'
   });
 
   assert.equal(
     rendered,
-    'ALERT: Agent birch hit token limit (used: 150,000, cap: 100,000). Check branch immediately!'
+    'ALERT: Agent bulbasaur hit token limit (used: 150,000, cap: 100,000). Check branch immediately!'
   );
 });
 
@@ -294,13 +294,13 @@ test('renderMessageTemplate returns interpolated override when file exists, and 
   const fallback = 'Default fallback for {{workerId}} with {{used}} tokens.';
 
   // When template file is absent -> uses fallback with interpolated placeholders
-  const defaultRendered = renderMessageTemplate(hiveRoot, 'customNotice', { workerId: 'elm', used: 5000 }, fallback);
-  assert.equal(defaultRendered, 'Default fallback for elm with 5000 tokens.');
+  const defaultRendered = renderMessageTemplate(hiveRoot, 'customNotice', { workerId: 'fuecoco', used: 5000 }, fallback);
+  assert.equal(defaultRendered, 'Default fallback for fuecoco with 5000 tokens.');
 
   // When template file is present -> overrides fallback
   fs.writeFileSync(path.join(msgDir, 'customNotice.md'), 'Custom override: {{workerId}} used {{used}}!', 'utf8');
-  const customRendered = renderMessageTemplate(hiveRoot, 'customNotice', { workerId: 'elm', used: 5000 }, fallback);
-  assert.equal(customRendered, 'Custom override: elm used 5000!');
+  const customRendered = renderMessageTemplate(hiveRoot, 'customNotice', { workerId: 'fuecoco', used: 5000 }, fallback);
+  assert.equal(customRendered, 'Custom override: fuecoco used 5000!');
 });
 
 test('HiveManager exposes loadMessageTemplate reading from <hiveRoot>/prompts/messages/', (t) => {
@@ -379,7 +379,7 @@ test('unityPromptText in unityBroker.ts falls back cleanly to bundled text when 
   const rendered = unityPromptText('/agents/w/unity-requests', '/scratch/results', hiveRoot);
   assert.match(
     rendered,
-    /^UNITY \(batch only\): you cannot run Unity yourself; the harness runs it for you/,
+    /^UNITY: harness only; batch\/GPU, no window\. JSON \/agents\/w\/unity-requests\/<id>\.json:/,
     'unityPromptText must fall back to bundled prompt when template is missing'
   );
 });

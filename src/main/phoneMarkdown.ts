@@ -8,7 +8,7 @@
 
 export type PhoneSpan =
   | { kind: 'text' | 'b' | 'code'; text: string }
-  | { kind: 'img' | 'video' | 'audio'; src: string; alt: string }
+  | { kind: 'img' | 'video' | 'audio'; src: string; alt: string; caption?: string }
   | { kind: 'br' };
 
 export interface PhoneBlock {
@@ -42,7 +42,12 @@ export function parsePhoneMarkdown(source: string): PhoneBlock[] {
         var src = (m[2] !== undefined ? m[2] : m[3]).trim();
         // The page's CSP only loads images from itself, so a remote URL stays readable text.
         if (REMOTE.test(src)) out.push({ kind: 'text', text: m[0] });
-        else out.push({ kind: VIDEO_EXT.test(src) ? 'video' : AUDIO_EXT.test(src) ? 'audio' : 'img', src: src, alt: m[1] || src });
+        else {
+          var kind: 'img' | 'video' | 'audio' = VIDEO_EXT.test(src) ? 'video' : AUDIO_EXT.test(src) ? 'audio' : 'img';
+          // A written alt text is the picture's label (A vs B), shown under it (card 2220).
+          var label = m[1].trim();
+          out.push(kind === 'img' && label ? { kind: kind, src: src, alt: label, caption: label } : { kind: kind, src: src, alt: m[1] || src });
+        }
       } else if (m[4] !== undefined) {
         var code = m[4].trim();
         var media = !/\s/.test(code) && !REMOTE.test(code) && !pictured[code];
@@ -93,4 +98,27 @@ export function parsePhoneMarkdown(source: string): PhoneBlock[] {
     else { para = { kind: 'p', spans: inline(line) }; blocks.push(para); }
   }
   return blocks;
+}
+
+/** The phone page's node for an image span: a plain IMG, or the IMG with its label as a
+ *  visible caption under it when the markdown gave one (card 2220). Embedded in the page
+ *  by source like parsePhoneMarkdown, so it stays self-contained. */
+export function phoneMediaNode(
+  s: { src: string; alt: string; caption?: string },
+  doc: { createElement(tag: string): any },
+  url: string
+): any {
+  var img = doc.createElement('img');
+  img.loading = 'lazy';
+  img.alt = s.alt;
+  img.src = url;
+  if (!s.caption) return img;
+  var fig = doc.createElement('span');
+  fig.className = 'fig';
+  fig.appendChild(img);
+  var cap = doc.createElement('span');
+  cap.className = 'cap';
+  cap.textContent = s.caption;
+  fig.appendChild(cap);
+  return fig;
 }

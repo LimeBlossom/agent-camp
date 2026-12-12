@@ -6,17 +6,17 @@
  *
  * The screen is captured BEFORE any overlay exists, so the frozen image never
  * shows Camp's own windows, and the overlays draw that image rather than being
- * transparent: what the human drags over is exactly what gets cropped.
+ * transparent: what Lime drags over is exactly what gets cropped.
  */
 import { BrowserWindow, desktopCapturer, ipcMain, nativeImage, screen, type NativeImage, type WebContents } from 'electron';
 import { execFile } from 'node:child_process';
-import { closeSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
-import { join } from 'node:path';
+import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import { loadRendererView } from './campRenderer';
 import { brandTitle } from './themePacks';
 import { centeredBounds, cropRect, displaySlices, globalRect, virtualDesktopSize, type Rect, type SnipDisplay } from '../shared/snip';
-import { collectSnipContext, windowStack, type SnipContext, type SnipContextDeps } from './snipContext';
-import type { SnipSessionDeps } from './snipSession';
+import { SNIP_LEVEL_DATA_MAX_BYTES, SNIP_PUBLISH_DIR, collectSnipContext, windowStack, type SnipContext, type SnipContextDeps } from './snipContext';
+import type { NoteResult, SnipSessionDeps } from './snipSession';
 
 const NOTE_SIZE = { width: 520, height: 420 };
 const RUN_TIMEOUT_MS = 3000;
@@ -40,16 +40,17 @@ function runBuffer(cmd: string, args: string[]): Promise<Buffer> {
   });
 }
 
-/** A /proc file whole; any other file only its last LOG_READ_MAX_BYTES. A missing file is null. */
+/** A /proc file or a published level file whole (one byte past the cap shows it is too big); any other file only its last LOG_READ_MAX_BYTES. A missing file is null. */
 function readText(path: string): string | null {
   try {
     if (path.startsWith('/proc/')) return readFileSync(path, 'utf8');
     const fd = openSync(path, 'r');
     try {
       const size = fstatSync(fd).size;
-      const len = Math.min(size, LOG_READ_MAX_BYTES);
+      const published = dirname(path).split('/').pop() === SNIP_PUBLISH_DIR;
+      const len = Math.min(size, published ? SNIP_LEVEL_DATA_MAX_BYTES + 1 : LOG_READ_MAX_BYTES);
       const buf = Buffer.alloc(len);
-      readSync(fd, buf, 0, len, size - len);
+      readSync(fd, buf, 0, len, published ? 0 : size - len);
       return buf.toString('utf8');
     } finally {
       closeSync(fd);
@@ -58,6 +59,11 @@ function readText(path: string): string | null {
     if ((e as NodeJS.ErrnoException).code === 'ENOENT') return null;
     throw e;
   }
+}
+
+/** Entry names of one directory; a missing one is empty. */
+function listDir(path: string): string[] {
+  try { return readdirSync(path); } catch { return []; }
 }
 
 const toSnipDisplay = (d: Electron.Display): SnipDisplay => ({ id: d.id, bounds: d.bounds, scaleFactor: d.scaleFactor });
@@ -115,7 +121,7 @@ export function createSnipWindows(opts: SnipWindowsOptions) {
   let overlays: Overlay[] = [];
   let finishRegion: ((r: { rect: Rect; png: Buffer; display: SnipDisplay } | null) => void) | null = null;
   let note: NoteWindow | null = null;
-  let finishNote: ((text: string | null) => void) | null = null;
+  let finishNote: ((result: NoteResult | null) => void) | null = null;
   let lastDisplay: Electron.Display | null = null;
 
   const overlayOf = (wc: WebContents): Overlay | undefined => overlays.find((o) => !o.win.isDestroyed() && o.win.webContents === wc);
@@ -150,13 +156,13 @@ export function createSnipWindows(opts: SnipWindowsOptions) {
     done?.(result);
   };
 
-  const endNote = (text: string | null): void => {
+  const endNote = (result: NoteResult | null): void => {
     const done = finishNote;
     finishNote = null;
     const closing = note;
     note = null;
     if (closing && !closing.win.isDestroyed()) closing.win.destroy();
-    done?.(text);
+    done?.(result);
   };
 
   ipcMain.handle('snip:overlayImage', (evt) => overlayOf(evt.sender)?.backdrop ?? null);
@@ -171,7 +177,9 @@ export function createSnipWindows(opts: SnipWindowsOptions) {
   });
   ipcMain.on('snip:cancel', (evt) => { if (overlayOf(evt.sender)) endRegion(null); });
   ipcMain.handle('snip:noteInit', (evt) => (isNote(evt.sender) && note ? { image: note.image, app: note.app } : null));
-  ipcMain.on('snip:noteSubmit', (evt, text: unknown) => { if (isNote(evt.sender)) endNote(typeof text === 'string' ? text : ''); });
+  ipcMain.on('snip:noteSubmit', (evt, text: unknown, mode: unknown) => {
+    if (isNote(evt.sender)) endNote({ note: typeof text === 'string' ? text : '', mode: mode === 'backlog' ? 'backlog' : 'start' });
+  });
   ipcMain.on('snip:noteDiscard', (evt) => { if (isNote(evt.sender)) endNote(null); });
 
   async function pickRegion(): Promise<{ rect: Rect; png: Buffer } | null> {
@@ -212,11 +220,11 @@ export function createSnipWindows(opts: SnipWindowsOptions) {
     return { rect: result.rect, png: result.png };
   }
 
-  async function askNote(png: Buffer, context: SnipContext): Promise<string | null> {
+  async function askNote(png: Buffer, context: SnipContext): Promise<NoteResult | null> {
     if (note) endNote(null);
     const area = (lastDisplay ?? screen.getPrimaryDisplay()).workArea;
     const app = context.window.title || context.window.processName || 'screen';
-    return new Promise<string | null>((resolve) => {
+    return new Promise<NoteResult | null>((resolve) => {
       finishNote = resolve;
       const win = makeWindow('snipNote', {
         ...centeredBounds(area, NOTE_SIZE),
@@ -235,7 +243,8 @@ export function createSnipWindows(opts: SnipWindowsOptions) {
 
 /** The real X11, /proc and file access behind the session's context step. */
 export function snipContextDeps(campPid: number, home: string, userData: string, hiveRoot: string | null): SnipContextDeps {
-  return { run, readText, campPid, home, userData, hiveRoot };
+  const modifiedMs = (path: string): number | null => { try { return statSync(path).mtimeMs; } catch { return null; } };
+  return { run, readText, listDir, campPid, home, userData, hiveRoot, modifiedMs, now: Date.now };
 }
 
 export function snipSessionDeps(

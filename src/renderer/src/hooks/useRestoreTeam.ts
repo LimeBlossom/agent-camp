@@ -25,7 +25,7 @@ const listeners = new Set<() => void>();
  *  entry of its model list. */
 let lastConfig: HarnessConfig | null = null;
 /** Wakes asked for while a restore was running; drained when it finishes. */
-const pendingWakes = new Set<string>();
+const pendingWakes = new Map<string, string | undefined>();
 /** Last wake attempt per agent. A failed spawn leaves the agent restorable and
  *  the has-work poll keeps seeing its work, so without this it respawns every tick. */
 const wakeStamps = new Map<string, number>();
@@ -56,9 +56,12 @@ export interface RestoreTeamState {
 /** Respawn restorable workers (all of them, or just `onlyIds`) with their
  *  ORIGINAL agent id, cwd, model and command — the hive workspace (memory.md,
  *  inbox, registry entry) reattaches by itself, no memory transplant needed. */
-async function restoreAgents(onlyIds?: string[]): Promise<void> {
+async function restoreAgents(onlyIds?: string[], poolClaims?: ReadonlyMap<string, string | undefined>): Promise<void> {
   if (restoring) {
-    for (const id of onlyIds ?? []) pendingWakes.add(id);
+    for (const id of onlyIds ?? []) {
+      const claim = poolClaims?.get(id);
+      if (!claim || !pendingWakes.has(id)) pendingWakes.set(id, claim);
+    }
     return;
   }
   restoring = true;
@@ -71,6 +74,7 @@ async function restoreAgents(onlyIds?: string[]): Promise<void> {
   // couldn't spawn anything looked like a dead button.
   let restored = 0;
   let alreadyLive = 0;
+  let held = 0;
   // Main's start prompt for agents that wait to be typed to (Claude); others got it on argv.
   const kickoffs = new Map<string, string>();
   const failures: string[] = [];
@@ -142,15 +146,20 @@ async function restoreAgents(onlyIds?: string[]): Promise<void> {
           // wake and burned the Codex 5-hour limit. Continuity is tasks, ASK ME,
           // memory.md and inbox, which reattach by agent id.
           resume: false,
+          poolClaimId: poolClaims?.get(a.id),
           hive: { id: a.id, name: a.name, provider, cwd, role: roleForHiveSpawn(a) }
         });
         if (res.ok) {
           restored++;
           if (res.kickoff) kickoffs.set(a.id, res.kickoff);
+          const launched = res.engine ?? engine;
           return {
               ...a,
-              provider,
-              ...(engine.note ? { model: engine.model, command } : {}),
+              provider: launched.provider,
+              ...(res.engine || engine.note ? {
+                model: launched.model,
+                command: res.engine && lastConfig ? buildSpawnCommand(lastConfig, launched.model, launched.provider) : command
+              } : {}),
               ptyId,
               archived: false,
               status: 'idle',
@@ -174,6 +183,9 @@ async function restoreAgents(onlyIds?: string[]): Promise<void> {
           // the restorable list rather than reporting a phantom failure.
           alreadyLive++;
           useStore.getState().removeRestorableAgent(a.id);
+        } else if (res.held) {
+          // Boss PTY spawn is held while its headless SDK wake runs; leave it restorable without alarming.
+          held++;
         } else {
           // Leave it restorable so the user can retry — but record WHY so the
           // outcome is shown on the floor, not buried in the devtools console.
@@ -206,13 +218,14 @@ async function restoreAgents(onlyIds?: string[]): Promise<void> {
     const parts: string[] = [];
     if (restored) parts.push(`restored ${restored}`);
     if (alreadyLive) parts.push(`${alreadyLive} already live`);
+    if (held) parts.push(`${held} held while SDK Boss runs (not retried automatically: restore again once its wake ends)`);
     if (failures.length) parts.push(`${failures.length} failed — ${failures.join('; ')}`);
     note = parts.length ? parts.join(' · ') : 'nothing to restore';
     emit();
     if (pendingWakes.size) {
-      const next = [...pendingWakes];
+      const next = new Map(pendingWakes);
       pendingWakes.clear();
-      void restoreAgents(next);
+      void restoreAgents([...next.keys()], next);
     }
   }
 }
@@ -224,13 +237,13 @@ async function restoreAgents(onlyIds?: string[]): Promise<void> {
  * main's business: the spawn reads the agent's cards, mail, any Boss reason and any
  * handoff note.
  */
-export function wakeDormantAgent(id: string, config: HarnessConfig | null | undefined, force = false): boolean {
+export function wakeDormantAgent(id: string, config: HarnessConfig | null | undefined, force = false, poolClaimId?: string): boolean {
   if (config) lastConfig = config;
   if (!useStore.getState().restorableAgents.some((a) => a.id === id)) return false;
   const now = Date.now();
   if (!force && now - (wakeStamps.get(id) ?? 0) < WAKE_RETRY_MS) return false;
   wakeStamps.set(id, now);
-  void restoreAgents([id]);
+  void restoreAgents([id], poolClaimId ? new Map([[id, poolClaimId]]) : undefined);
   return true;
 }
 

@@ -6,7 +6,12 @@
  * testable on its own, the way `broadcast.ts` is.
  */
 
-import { isBlockedByDeps } from './taskDeps';
+import { jobResultLines } from './jobResults';
+import { isProgressOnly } from './hiveNudge';
+import { startPacketText, type StartPacket } from './startPacket';
+import { isBacklogged } from './backlog';
+import { openCards, sortOpenCards, type OpenCard } from './openCards';
+import { computeWaitingOn, isCardBlocked, waitLabel } from './waitingOn';
 
 /** The subset of a tasks.json card the rule reads. */
 export interface WakeTask {
@@ -14,12 +19,29 @@ export interface WakeTask {
   assignee?: string;
   status?: string;
   dependsOn?: string[];
+  assignment?: string;
+  claimId?: string;
+  backloggedAt?: unknown;
+  humanQA?: unknown;
 }
 
 /** The subset of an inbox message the rule reads. */
 export interface WakeMessage {
   id?: string;
   to?: string;
+  from?: string;
+  act?: string;
+  wake?: boolean;
+  progress?: boolean;
+  subject?: string;
+  in_reply_to?: string | null;
+}
+
+/** Whether one inbox message is work that starts a sleeping agent. Harness mail that only
+ *  reports (an AUTO-MERGED inform, a done) waits for the next real wake unless it is flagged `wake`. */
+export function mailWakesAgent(m: WakeMessage): boolean {
+  if (m.to === 'broadcast' || isProgressOnly(m)) return false;
+  return !(m.from === 'harness' && (m.act === 'inform' || m.act === 'done') && !m.wake);
 }
 
 export interface WakeReason {
@@ -46,6 +68,11 @@ export function tasksOf(ledger: unknown): WakeTask[] {
 /**
  * Why `agentId` has work, or null when it has none and should stay asleep.
  *
+ * A card waiting on anyone (Backlog, an ASK ME, a dependency, Boss review, a verify, the Unity broker,
+ * closing time, Boss triage: shared/waitingOn.ts) is not work. The session pick (openCards) drops the same
+ * cards, so nothing wakes an agent onto a card its start prompt cannot name (snip-20261208-163448).
+ * A worker's park (card 2400) is one of those waits.
+ *
  * `inbox` is the agent's unread mail (files directly in `inbox/`, not
  * `inbox/.done/`). A broadcast does not count: one reaches a dormant agent's disk
  * only when sent with `includeDormant`, and it is a floor-wide notice, not work
@@ -57,12 +84,58 @@ export function dormantWakeReason(
   inbox: readonly WakeMessage[]
 ): WakeReason | null {
   const taskIds = tasks
-    .filter((t) => t.assignee === agentId && WORKING_STATUSES.has(String(t.status)) && !isBlockedByDeps(t, tasks))
+    .filter((t) => t.assignee === agentId && WORKING_STATUSES.has(String(t.status)) && !isCardBlocked(t, tasks))
     .map((t) => String(t.id ?? '?'));
   const messageIds = inbox
-    .filter((m) => m.to !== 'broadcast')
+    .filter(mailWakesAgent)
     .map((m) => String(m.id ?? '?'));
   return taskIds.length || messageIds.length ? { taskIds, messageIds } : null;
+}
+
+/**
+ * The cards a fresh session is woken to work, in work order: the agent's open cards that
+ * count as work (not backlogged, not waiting on an ASK ME). The start prompt names the
+ * first one and the model pick reads its difficulty and step from the same one, so the
+ * two cannot differ (card 2271). Empty when only mail woke the agent.
+ */
+export function sessionCards<T extends OpenCard & WakeTask>(agentId: string, tasks: readonly T[], mail: readonly WakeMessage[] = []): T[] {
+  const ids = new Set(dormantWakeReason(agentId, tasks, [])?.taskIds ?? []);
+  const cards = openCards(agentId, tasks).filter((t) => ids.has(String(t.id ?? '?')));
+  return putPickedFirst(cards, mailedCardId(cards, mail));
+}
+
+/** The card a waking mail is about: its subject or in_reply_to carries the card id. The first
+ *  mail (oldest first) naming a card in `cards` wins; undefined when none does (card 2273). */
+export function mailedCardId(cards: readonly { id?: string }[], mail: readonly WakeMessage[]): string | undefined {
+  for (const m of mail) {
+    if (!mailWakesAgent({ ...m, to: m.to ?? '' })) continue;
+    const hit = cards.find((c) => c.id && ((m.subject ?? '').includes(c.id) || m.in_reply_to === c.id));
+    if (hit) return hit.id;
+  }
+  return undefined;
+}
+
+/** `cards` with the one the model pick was made for moved to the front; unchanged when it is not among them. */
+export function putPickedFirst<T extends { id?: string }>(cards: readonly T[], pickedId: string | undefined): T[] {
+  const at = pickedId ? cards.findIndex((c) => c.id === pickedId) : -1;
+  return at <= 0 ? [...cards] : [cards[at], ...cards.slice(0, at), ...cards.slice(at + 1)];
+}
+
+/**
+ * What a Boss wake request does with an agent. Main's PTY list decides whether a floor
+ * session is live: a floor entry whose terminal main no longer runs (a crash, or a
+ * dormant close the floor missed) is put to sleep first, then woken.
+ */
+export function wakeRequestPlan(w: {
+  floorPtyId: string | undefined;
+  livePtyIds: readonly string[];
+  restorable: boolean;
+}): { sleepFirst: boolean } | { refuse: string } {
+  if (w.floorPtyId !== undefined) {
+    if (w.livePtyIds.includes(w.floorPtyId)) return { refuse: 'the worker is on the floor with a live terminal' };
+    return { sleepFirst: true };
+  }
+  return w.restorable ? { sleepFirst: false } : { refuse: 'the worker is not on this floor' };
 }
 
 /**
@@ -94,8 +167,53 @@ export interface StartTask {
   id: string;
   title?: string;
   status?: string;
+  project?: string;
   description?: string;
   brief?: string;
+  /** The Boss's own note lines on the card, newest last (bookkeeping notes are never here). */
+  bossNotes?: string[];
+  /** Card 2493: the start-prompt lines of the card's newest long-job results. */
+  jobResults?: string[];
+}
+
+/** How many of a card's Boss note lines the start prompt shows: the newest. */
+export const START_BOSS_NOTES_SHOWN = 3;
+/** The most characters of one Boss note line the start prompt shows (the rest is in my-tasks.md). */
+export const BOSS_NOTE_LINE_CHARS = 300;
+
+/** The start-prompt view of one card (both wake routes build it here). Only the Boss's note lines
+ *  pass through; the card's harness-written notes stay out of the prompt. */
+export function startTaskOf(card: object): StartTask {
+  const c = card as { id?: unknown; title?: unknown; status?: unknown; project?: unknown; description?: unknown; brief?: unknown; bossNotes?: unknown; jobResults?: unknown };
+  const str = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+  const lines = Array.isArray(c.bossNotes)
+    ? c.bossNotes
+      .map((n) => (typeof n === 'string' ? n : str((n as { text?: unknown } | null)?.text) ?? ''))
+      .filter((s) => s.trim())
+      .slice(-START_BOSS_NOTES_SHOWN)
+    : [];
+  const jobLines = jobResultLines(c.jobResults);
+  return {
+    id: String(c.id ?? '?'),
+    title: str(c.title),
+    status: str(c.status),
+    project: str(c.project),
+    description: str(c.description),
+    brief: str(c.brief),
+    bossNotes: lines.length ? lines : undefined,
+    jobResults: jobLines.length ? jobLines : undefined
+  };
+}
+
+/** One of the agent's open cards with what it waits on (empty when it is workable). */
+export interface OwnedStartTask extends StartTask {
+  waitingOn: readonly string[];
+}
+
+/** The agent's todo/doing cards that are not shelved, in work order, each with its waits. */
+export function ownedStartCards<T extends OpenCard & WakeTask>(agentId: string, tasks: readonly T[]): OwnedStartTask[] {
+  const mine = tasks.filter((t) => t.assignee === agentId && WORKING_STATUSES.has(String(t.status)) && !isBacklogged(t));
+  return sortOpenCards(mine, tasks).map((t) => ({ ...startTaskOf(t), waitingOn: computeWaitingOn(t, tasks).map(waitLabel) }));
 }
 
 /** One pending inbox message, as the start prompt names it. */
@@ -123,9 +241,13 @@ export interface StartWork {
   handoff?: string;
   /** Root of the hive directory, for loading message template overrides from <hive>/prompts/messages/. */
   hiveRoot?: string;
+  /** The agent's open cards (ownedStartCards). An empty pick lists the workable ones, or names what the rest wait on. */
+  owned?: readonly OwnedStartTask[];
+  /** Card 2492: what Camp already knows about the first card; a worker's start carries it (never the Boss's). */
+  packet?: StartPacket;
 }
 
-const MAX_LISTED = 12;
+export const START_WORK_LIST_LIMIT = 12;
 const clip = (s: string | undefined, n: number): string => {
   const t = (s ?? '').replace(/\s+/g, ' ').trim();
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
@@ -162,25 +284,37 @@ export function startPromptText(w: StartWork): string {
   }) ?? bundled;
 }
 
+/** The ids of the messages a start prompt lists by name (the rest are only counted). */
+export function startNamedMessageIds(messages: readonly { id: string }[]): string[] {
+  return messages.slice(0, START_WORK_LIST_LIMIT).map((m) => m.id);
+}
+
 function bundledStartPromptText(w: StartWork): string {
   const steps: string[] = [];
   const archive = memoryArchiveStep(w.memoryPath, w.archivePath, w.memoryChars);
   if (archive) steps.push(archive);
-  if (w.handoff) {
-    steps.push(`You are continuing work another session started; it stopped when its provider's usage limit ran out. Here is where it left off, as the harness recorded it:\n<handoff>\n${w.handoff.trim()}\n</handoff>\nThat session may have left uncommitted changes: check \`git status\` and \`git diff\` in the repo before editing anything, and build on its work rather than redoing it.`);
+  const packet = !w.isGod && w.packet ? w.packet : undefined;
+  if (w.handoff && !packet) {
+    steps.push(`You are continuing work another session started; its first lines say why it stopped. Here is where it left off, as the harness recorded it:\n<handoff>\n${w.handoff.trim()}\n</handoff>\nThat session may have left uncommitted changes: check \`git status\` and \`git diff\` in the repo before editing anything, and build on its work rather than redoing it.`);
   }
   steps.push(`Read ${w.memoryPath}.`);
+  const owned = w.owned ?? [];
+  // An empty pick never hides a card the agent can work: it falls back to the workable owned cards.
+  const pick = w.tasks.length ? w.tasks : owned.filter((c) => !c.waitingOn.length);
+  // Card 2478: a worker's session is for one card, so its start names only that one; the Boss sees them all.
+  const tasks = w.isGod ? pick : pick.slice(0, 1);
   const work: string[] = [];
   if (w.bossReason) work.push(`- The Boss woke you: ${clip(w.bossReason, 300)}`);
-  for (const t of w.tasks.slice(0, MAX_LISTED)) {
+  for (const t of tasks.slice(0, START_WORK_LIST_LIMIT)) {
     work.push(`- Task \`${t.id}\`${t.status ? ` (${t.status})` : ''}: ${clip(t.title, 120)}`);
   }
-  for (const m of w.messages.slice(0, MAX_LISTED)) {
+  const named = new Set(startNamedMessageIds(w.messages));
+  for (const m of w.messages.filter((x) => named.has(x.id))) {
     work.push(`- Message \`${m.id}.json\` in ${w.inboxDir}${m.from ? ` from ${m.from}` : ''}: ${clip(m.subject, 120)}`);
   }
-  const more = Math.max(0, w.tasks.length - MAX_LISTED) + Math.max(0, w.messages.length - MAX_LISTED);
+  const more = Math.max(0, tasks.length - START_WORK_LIST_LIMIT) + Math.max(0, w.messages.length - START_WORK_LIST_LIMIT);
   if (more) work.push(`- and ${more} more (see your inbox directory and ${w.myTasksPath}).`);
-  const cardHelp = `Your open cards are summarised in ${w.myTasksPath}; read one card in full with \`jq '.tasks[] | select(.id=="<id>")' "${w.tasksPath}"\`.`;
+  const cardHelp = packet ? 'Your card, brief, handoff, notes, new informs and branch state are in the START PACKET below, so do not read them again.' : `Your open cards are summarised in ${w.myTasksPath}; read one card with \`hive-card <id>\` (add --full for the whole JSON from ${w.tasksPath}).`;
   if (w.isGod) {
     steps.push(work.length
       ? `Handle what is pending for you:\n${work.join('\n')}`
@@ -188,20 +322,32 @@ function bundledStartPromptText(w: StartWork): string {
     steps.push(`The LIVE ROSTER line in your context is the floor's state. Do not read board.md, tasks.json, fleet.json, registry.json, COMMANDS.md or PROTOCOL-BOSS.md now; open them with jq or grep (never in full) when a message or heartbeat needs them. ${w.myTasksPath} lists every open card in a few lines.`);
     steps.push('Then wait for the next message.');
   } else if (work.length) {
-    steps.push(`Your work, by id (read only these, not the rest of your inbox):\n${work.join('\n')}`);
-    const first = w.tasks[0];
+    steps.push(packet ? `Your work, by id:\n${work.join('\n')}` : `Your work, by id (read only these, not the rest of your inbox):\n${work.join('\n')}`);
+    const first = tasks[0];
     const startWith = first ? `Start with \`${first.id}\`, the first card above${first.status === 'doing' ? ' (it is already "doing": continue it)' : ''}; work one card at a time. ` : '';
-    steps.push(`${startWith}${cardHelp} Set a card to "doing" when you start it with a task-patch message (your prompt, rule 5); never write tasks.json. After handling a message, move its file into inbox/.done/.`);
+    steps.push(`${startWith}${cardHelp} Set a card to "doing" when you start it with patch_my_card; never write tasks.json. After handling a message, move its file into inbox/.done/.`);
+    if (first && packet) steps.push(startPacketText(packet));
     if (first) {
-      if (first.description?.trim()) {
+      if (first.description?.trim() && !packet) {
         steps.push(`Card \`${first.id}\` description:\n${first.description.trim()}`);
       }
-      if (first.brief?.trim()) {
+      if (first.brief?.trim() && !packet) {
         steps.push(`Card \`${first.id}\` handoff brief:\n${first.brief.trim()}`);
       }
+      if (first.project === 'PokeCamp') {
+        steps.push('Include a "Token cost" section in your done message or testsReady handoff brief covering added or removed model turns, wakes, mails, nudges, prompt or tool-description text, who pays (Boss/Opus, worker, Lime’s phone), how often, and "net: lower|same|higher" with one reason. A higher net needs Lime’s approval on the card. The harness derives net, adds and removes from your diff and stores them on the card; send payer and reason (patch_my_card tokens {net, adds, removes, payer, reason}, or the tokens field of finish_card) before your done only when your diff adds or removes session starts, wakes, mails or nudges (anywhere, not only in wake/nudge/mail files). A done on a diff without such code is never refused for tokens.');
+      }
+    }
+    for (const t of tasks.slice(0, START_WORK_LIST_LIMIT)) {
+      if (t.bossNotes?.length) steps.push(`From the Boss on card \`${t.id}\` (its newest notes):\n${t.bossNotes.map((n) => `- ${clip(n, BOSS_NOTE_LINE_CHARS)}`).join('\n')}`);
+      if (t.jobResults?.length) steps.push(`Job results on card \`${t.id}\` (newest last; the full output is at each path):\n${t.jobResults.join('\n')}`);
     }
   } else {
-    steps.push('Nothing is assigned to you yet. Reply "ready" in one line and wait; do not read any other file until a message arrives.');
+    const waiting = owned.filter((c) => c.waitingOn.length).slice(0, START_WORK_LIST_LIMIT);
+    const wait = 'Reply "ready" in one line and wait; do not read any other file until a message arrives.';
+    steps.push(waiting.length
+      ? `Your open cards all wait on someone else: ${waiting.map((c) => `\`${c.id}\` (waiting on ${c.waitingOn.join(', ')})`).join('; ')}. Do not work them now. ${wait}`
+      : `Nothing is assigned to you yet. ${wait}`);
   }
   return [`START (${w.isGod ? 'boss boot' : 'your work'}):`, ...steps.map((s, i) => `${i + 1}. ${s}`)].join('\n');
 }
@@ -251,6 +397,20 @@ export function planDormancy(
     else if (a.dormant && !opts.rosterIds.has(id)) archived.push(id);
   }
   return { dormant, archived };
+}
+
+/**
+ * A pooled spawn registers the agent (dormant:false) before its late recheck can refuse it. With no PTY
+ * behind it planDormancy would leave it as "mid-spawn" forever (live 2026-12-05: Bulbasaur, claim 1879,
+ * marked live with a claimed card and never re-woken), so a refused spawn puts it back to dormant.
+ */
+export function agentsToRestoreAfterRefusedSpawn(
+  id: string,
+  agent: { dormant?: boolean; archived?: boolean; isGod?: boolean } | undefined,
+  opts: { live: boolean; restorable: boolean }
+): { dormant: string[]; archived: string[] } {
+  const stuck = !!agent && !agent.isGod && !agent.dormant && !agent.archived && !opts.live && opts.restorable;
+  return { dormant: stuck ? [id] : [], archived: [] };
 }
 
 /** Agent ids out of a roster snapshot's opaque agent lists. */

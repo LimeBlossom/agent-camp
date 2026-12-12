@@ -112,8 +112,8 @@ test('a confirmed submit takes one Enter', async () => {
   const watch = createPromptSubmitWatch();
   let presses = 0;
   const ok = await pressEnterUntilSubmitted(
-    async () => { presses++; watch.notify('maple'); },
-    () => watch.arm('maple'),
+    async () => { presses++; watch.notify('pikachu'); },
+    () => watch.arm('pikachu'),
     50
   );
   assert.equal(ok, true);
@@ -124,8 +124,8 @@ test('a swallowed Enter is pressed again, and the second one confirms', async ()
   const watch = createPromptSubmitWatch();
   let presses = 0;
   const ok = await pressEnterUntilSubmitted(
-    async () => { presses++; if (presses === 2) setTimeout(() => watch.notify('maple'), 5); },
-    () => watch.arm('maple'),
+    async () => { presses++; if (presses === 2) setTimeout(() => watch.notify('pikachu'), 5); },
+    () => watch.arm('pikachu'),
     50
   );
   assert.equal(ok, true);
@@ -135,7 +135,7 @@ test('a swallowed Enter is pressed again, and the second one confirms', async ()
 test('no confirmation at all stops after the retries and reports unconfirmed', async () => {
   const watch = createPromptSubmitWatch();
   let presses = 0;
-  const ok = await pressEnterUntilSubmitted(async () => { presses++; }, () => watch.arm('maple'), 5, 4, 10);
+  const ok = await pressEnterUntilSubmitted(async () => { presses++; }, () => watch.arm('pikachu'), 5, 4, 10);
   assert.equal(ok, false);
   assert.equal(presses, 5);
 });
@@ -145,8 +145,8 @@ test('an Enter swallowed three times is still pressed until one confirms', async
   const watch = createPromptSubmitWatch();
   let presses = 0;
   const ok = await pressEnterUntilSubmitted(
-    async () => { presses++; if (presses === 4) setTimeout(() => watch.notify('maple'), 2); },
-    () => watch.arm('maple'),
+    async () => { presses++; if (presses === 4) setTimeout(() => watch.notify('pikachu'), 2); },
+    () => watch.arm('pikachu'),
     5,
     4,
     10
@@ -163,15 +163,15 @@ test('the wait doubles between presses up to the cap', async () => {
 
 test('another agent submitting does not confirm this one', async () => {
   const watch = createPromptSubmitWatch();
-  const wait = watch.arm('maple');
-  watch.notify('birch');
+  const wait = watch.arm('pikachu');
+  watch.notify('bulbasaur');
   assert.equal(await wait(20), false);
 });
 
 test('a submit from before the Enter was armed does not count', async () => {
   const watch = createPromptSubmitWatch();
-  watch.notify('maple');
-  const wait = watch.arm('maple');
+  watch.notify('pikachu');
+  const wait = watch.arm('pikachu');
   assert.equal(await wait(20), false);
 });
 
@@ -214,4 +214,14 @@ test('the main-process nudge shares the renderer retry helpers from @shared', ()
   const shared = loadTs('src/shared/promptSubmit.ts');
   assert.equal(shared.pressEnterUntilSubmitted, pressEnterUntilSubmitted);
   assert.equal(shared.createPromptSubmitWatch, createPromptSubmitWatch);
+});
+
+// 2026-11-29: a resume note queued for charmander's Claude session at 03:42 was typed
+// into its fresh Codex session at 05:41, telling it "your claude capacity" was back.
+test('a message queued for one PTY is dropped once the agent is on another', () => {
+  const { checkSession } = loadTs('src/renderer/src/hooks/queueDelivery.ts');
+  assert.equal(checkSession({ forPtyId: 'p1' }, 'p1'), 'send');
+  assert.equal(checkSession({ forPtyId: 'p1' }, 'p2'), 'drop');
+  assert.equal(checkSession({ forPtyId: 'p1' }, undefined), 'drop');
+  assert.equal(checkSession({}, 'p2'), 'send');
 });

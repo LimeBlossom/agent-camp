@@ -33,7 +33,6 @@ export function isAgentConfigAct(act: unknown): act is AgentConfigAct {
 /** The registry settings that decide where an agent can safely run. */
 export interface AgentPlacement {
   unity: boolean;
-  network: boolean;
   extraDirs: number;
   /** The stored Codex sandbox level; undefined when never set. */
   codexSandbox?: 'sandboxed' | 'full';
@@ -116,7 +115,7 @@ export type AgentConfigPlan =
 
 const ALLOWED_CONFIG_FIELDS = new Set(['id', 'ids', 'tier', 'provider', 'model']);
 
-export const LADDER_REFUSAL = 'per-agent ladders were replaced by camp model tiers; send "tier" (strong, medium or light)';
+export const LADDER_REFUSAL = 'per-agent ladders were replaced by camp model tiers; a worker has no tier (its card\'s difficulty sets it); only the Boss takes "tier"';
 
 function parseBodyObject(body: unknown): Record<string, unknown> | null {
   if (body && typeof body === 'object' && !Array.isArray(body)) return body as Record<string, unknown>;
@@ -183,9 +182,15 @@ export function planAgentConfigMessage(m: AgentConfigInput): AgentConfigPlan {
     return { ok: false, id: firstId, reason: 'nothing to change (send "tier", "provider", or "model")' };
   }
   if (hasTier && (!isTier(b.tier) || b.tier === 'top')) {
-    return { ok: false, id: firstId, reason: `tier must be one of ${AGENT_TIERS.join(', ')} (top is reached only by escalating a hard card)` };
+    return { ok: false, id: firstId, reason: `tier must be one of ${AGENT_TIERS.join(', ')} (top is reached only by escalating a card)` };
   }
   const parsedTier = hasTier ? (b.tier as Tier) : undefined;
+  if (hasTier) {
+    const notBoss = targetIds.find((id) => !m.agents[id]?.isGod);
+    if (notBoss !== undefined && m.agents[notBoss]) {
+      return { ok: false, id: notBoss, reason: `${notBoss} has no tier of its own: a card's difficulty sets the tier (easy light, normal medium, hard strong); only the Boss has a tier` };
+    }
+  }
 
   let parsedProvider: AgentProvider | undefined;
   let parsedModel: string | undefined;
@@ -241,7 +246,7 @@ export function planAgentConfigMessage(m: AgentConfigInput): AgentConfigPlan {
     const tiers = m.tiers;
     const agentTier = parsedTier ?? (tiers ? agentTierOf(agent.tier, tiers, primaryEntry) : agent.tier);
     const walk = tiers && agentTier
-      ? resolveAgentWalk({ tiers, agentTier, nowMs: 0, exclusion: (e) => entryExclusion(e, agent.placement) }).walk.map((w) => w.entry)
+      ? resolveAgentWalk({ tiers, agentTier, isGod: agent.isGod, nowMs: 0, exclusion: (e) => entryExclusion(e, agent.placement) }).walk.map((w) => w.entry)
       : [];
     const engineChanged = hasProvider || hasModel;
     const command = engineChanged

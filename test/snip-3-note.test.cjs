@@ -2,7 +2,7 @@
 
 // camp-snip-to-card step 3: right after the snip, one small Camp window with the
 // preview and a note field. Enter submits, Esc discards, and it only ever opens
-// from the human's own keypress.
+// from Lime's own keypress.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');

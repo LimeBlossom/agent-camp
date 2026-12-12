@@ -74,3 +74,58 @@ test('logTail sees an event appended this tick, before it reaches disk', async (
   await hive.flushWrites();
   assert.deepEqual(hive.logTail(2).map((e) => e.kind), ['probe-a', 'probe-b']);
 });
+
+test('a read during an append that already landed, whole or in part, holds each line once', async (t) => {
+  const p = path.join(tmpDir(t), 'log.jsonl');
+  fs.writeFileSync(p, 'R\n');
+  let release;
+  const q = new AppendQueue((file, text) => new Promise((resolve) => { release = (bytes) => { fs.appendFileSync(file, text.slice(0, bytes)); resolve(); }; }));
+  const read = () => q.withUnwritten(p, fs.readFileSync(p, 'utf8'), fs.statSync(p).size);
+  q.append(p, 'R\nS\n');
+  assert.equal(read(), 'R\nR\nS\n', 'nothing landed: the identical line on disk is a different row and stays');
+  fs.appendFileSync(p, 'R\nS'); // the write in flight lands all but its last byte
+  assert.equal(read(), 'R\nR\nS\n', 'part landed: the landed part is not read twice');
+  q.append(p, 'T\n');
+  assert.equal(read(), 'R\nR\nS\nT\n', 'a line queued behind the write follows it once');
+  release(0);
+  await new Promise((r) => setTimeout(r, 0));
+  release(Infinity);
+  await q.flush();
+  assert.equal(read(), fs.readFileSync(p, 'utf8'));
+});
+
+test('LatestWriter does not rewrite a file whose content is already on disk (card 1917)', async (t) => {
+  const dir = tmpDir(t);
+  const p = path.join(dir, 'fleet.json');
+  const calls = [];
+  const w = new LatestWriter((file, content) => { calls.push(file); return fs.promises.writeFile(file, content, 'utf8'); });
+  w.write(p, '{"a":1}');
+  await w.flush();
+  w.write(p, '{"a":1}');
+  w.write(p, '{"a":1}');
+  await w.flush();
+  assert.equal(calls.length, 1, 'an unchanged snapshot costs no write');
+  w.write(p, '{"a":2}');
+  await w.flush();
+  assert.equal(calls.length, 2);
+  assert.equal(fs.readFileSync(p, 'utf8'), '{"a":2}');
+});
+
+test('card 1981: an identical snapshot restores a deleted or externally changed file', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-latest-restore-'));
+  try {
+    const f = path.join(dir, 'state.json');
+    const w = new LatestWriter();
+    w.write(f, 'one');
+    await w.flush();
+    fs.rmSync(f);
+    w.write(f, 'one');
+    await w.flush();
+    assert.equal(fs.readFileSync(f, 'utf8'), 'one', 'a deleted file is written again');
+    fs.writeFileSync(f, 'edited');
+    fs.utimesSync(f, new Date(0), new Date(1000));
+    w.write(f, 'one');
+    await w.flush();
+    assert.equal(fs.readFileSync(f, 'utf8'), 'one', 'an externally changed file is restored');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

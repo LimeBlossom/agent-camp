@@ -88,7 +88,7 @@ function phone(extra = {}) {
   const cleared = [];
   const deps = {
     token: () => 'secret',
-    state: () => ({ agents: [{ id: 'worker', name: 'Elm' }, { id: 'plain', name: 'Plain' }, { id: 'boss', name: 'Boss', isGod: true }] }),
+    state: () => ({ agents: [{ id: 'worker', name: 'Fuecoco' }, { id: 'plain', name: 'Plain' }, { id: 'boss', name: 'Boss', isGod: true }] }),
     tasks: () => ({ tasks: [] }), patchTask: () => true, sendToGod() {}, enqueue: () => false, roots: () => [],
     agentTier: (id) => (id === 'worker' ? { tier: 'Strong', pin: { ...PIN, unused: 'needs Unity' } } : id === 'plain' ? { tier: 'Light' } : null),
     clearPin: (id) => { cleared.push(id); return id === 'worker'; },

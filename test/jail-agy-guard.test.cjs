@@ -34,7 +34,7 @@ const CASES = [
   ['git status', false, 'unrelated git']
 ];
 
-test('agyGuardDeny matches the agy-guard.sh case table', () => {
+test('agyGuardDeny matches the agy-guard.sh case table', async () => {
   for (const [cmd, deny, label] of CASES) {
     assert.equal(agyGuardDeny(cmd) !== null, deny, label);
   }
@@ -49,13 +49,12 @@ async function floor(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'jail-agy-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const hive = new HiveManager(() => home);
-  await hive.ensureAgent({ id: 'quince-1', name: 'Quince', provider: 'antigravity', cwd: home });
+  await hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'antigravity', cwd: home });
   await hive.ensureAgent({ id: 'bulb-1', name: 'Bulb', provider: 'claude', cwd: home });
-  hive.writeTasks([{ id: 'res-1', title: 'research', status: 'doing', assignee: 'quince-1' }]);
-  const config = { notifications: false, sandboxedAgents: ['quince-1'] };
+  hive.writeTasks([{ id: 'res-1', title: 'research', status: 'doing', assignee: 'quaxly-1' }]);
+  const config = { notifications: false, sandboxedAgents: ['quaxly-1'] };
   const server = new HookServer(hive, () => null, () => config);
-  const fire = (agentId, tool_name, tool_input) =>
-    server.handle({ hook_event_name: 'PreToolUse', agent_id: agentId, session_id: 's1', cwd: home, tool_name, tool_input });
+  const fire = (agentId, tool_name, tool_input) => server.handle({ hook_event_name: 'PreToolUse', agent_id: agentId, session_id: 's1', cwd: home, tool_name, tool_input });
   const decision = (r) => r && r.hookSpecificOutput && r.hookSpecificOutput.permissionDecision;
   const reason = (r) => r && r.hookSpecificOutput && r.hookSpecificOutput.permissionDecisionReason;
   const log = async () => {
@@ -68,25 +67,25 @@ async function floor(t) {
 
 test('a jailed agent running raw agy -p through run_command is refused and guard-deny is logged', async (t) => {
   const { fire, decision, reason, log } = await floor(t);
-  const r = fire('quince-1', 'run_command', { CommandLine: "agy -p 'summarise the page'", Cwd: '/tmp' });
+  const r = await fire('quaxly-1', 'run_command', { CommandLine: "agy -p 'summarise the page'", Cwd: '/tmp' });
   assert.equal(decision(r), 'deny');
   assert.match(reason(r), /Use agy-ask/);
-  assert.ok((await log()).some((e) => e.kind === 'guard-deny' && e.agentId === 'quince-1' && /agy -p/.test(e.command)));
+  assert.ok((await log()).some((e) => e.kind === 'guard-deny' && e.agentId === 'quaxly-1' && /agy -p/.test(e.command)));
 });
 
 test('a jailed agent selecting gemini-3.1-pro through agy-ask is refused; plain agy-ask runs', async (t) => {
   const { fire, decision } = await floor(t);
-  assert.equal(decision(fire('quince-1', 'run_command', { CommandLine: "agy-ask 'x' --model gemini-3.1-pro-high" })), 'deny');
-  assert.notEqual(decision(fire('quince-1', 'run_command', { CommandLine: "agy-ask 'what is X'" })), 'deny');
-  assert.notEqual(decision(fire('quince-1', 'run_command', { CommandLine: 'agy models' })), 'deny');
+  assert.equal(decision(await fire('quaxly-1', 'run_command', { CommandLine: "agy-ask 'x' --model gemini-3.1-pro-high" })), 'deny');
+  assert.notEqual(decision(await fire('quaxly-1', 'run_command', { CommandLine: "agy-ask 'what is X'" })), 'deny');
+  assert.notEqual(decision(await fire('quaxly-1', 'run_command', { CommandLine: 'agy models' })), 'deny');
 });
 
 test('a jailed agent on a Bash-style shell tool is refused too', async (t) => {
   const { fire, decision } = await floor(t);
-  assert.equal(decision(fire('quince-1', 'Bash', { command: "cd /tmp && agy --print 'x'" })), 'deny');
+  assert.equal(decision(await fire('quaxly-1', 'Bash', { command: "cd /tmp && agy --print 'x'" })), 'deny');
 });
 
 test('an agent outside the jail list is left to its own engine hooks', async (t) => {
   const { fire, decision } = await floor(t);
-  assert.notEqual(decision(fire('bulb-1', 'Bash', { command: "agy -p 'x'" })), 'deny');
+  assert.notEqual(decision(await fire('bulb-1', 'Bash', { command: "agy -p 'x'" })), 'deny');
 });

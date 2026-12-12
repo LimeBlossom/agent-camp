@@ -14,17 +14,19 @@ const http = require('node:http');
 const { join, dirname } = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
 
 const { jailPlan, jailArgv, JAIL_BWRAP, installJailNet, PROVIDER_NET_HOSTS } = loadTs('src/main/agentJail.ts');
 const { startJailProxy } = loadTs('src/main/jailProxy.ts');
+const { startLocalInferenceProxy } = loadTs('src/main/localInferenceProxy.ts');
 
-const ID = 'quince-test01';
-const OTHER = 'willow-test02';
+const ID = 'quaxly-test01';
+const OTHER = 'snivy-test02';
 const haveBwrap = fs.existsSync(JAIL_BWRAP);
 const LEDGER = ['tasks.json', 'board.md', 'fleet.json', 'registry.json', 'unity-hold.json', 'results-migration.json'];
 
 function fixture() {
-  const base = fs.realpathSync(fs.mkdtempSync('/var/tmp/jail-ledger-test-'));
+  const base = fs.realpathSync(fs.mkdtempSync(join(jailFixtureRoot(), 'jail-ledger-test-')));
   const home = join(base, 'home');
   const hive = join(base, 'hive');
   const agentDir = join(hive, 'agents', ID);
@@ -43,7 +45,7 @@ function fixture() {
 function planFor(f, over = {}) {
   return jailPlan({
     provider: 'antigravity', agentId: ID, home: f.home, agentDir: f.agentDir, hiveRoot: f.hive,
-    scratchRoot: f.scratchRoot, cwd: f.agentDir, extraWritable: [], runtimeDirs: [f.runtime], ...over
+    scratchRoot: f.scratchRoot, cwd: f.agentDir, extraWritable: [], runtimeDirs: [f.runtime], mainTrees: [], ...over
   });
 }
 
@@ -85,7 +87,7 @@ test('missing research or vault-inbox folders are simply not bound', () => {
   } finally { fs.rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('live: ledger files, other agents and new hive-root files are read-only; own folder, research, vault-inbox writable', { skip: !haveBwrap && 'no bwrap' }, () => {
+test('live: ledger files, other agents and new hive-root files are read-only; own folder, research, vault-inbox writable', { skip: liveJailSkip(JAILED, haveBwrap) }, () => {
   const f = fixture();
   try {
     const r = planFor(f);
@@ -113,7 +115,7 @@ test('live: ledger files, other agents and new hive-root files are read-only; ow
   } finally { fs.rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('live: a harness atomic rewrite of tasks.json is visible in the jail (no stale file bind)', { skip: !haveBwrap && 'no bwrap' }, async () => {
+test('live: a harness atomic rewrite of tasks.json is visible in the jail (no stale file bind)', { skip: liveJailSkip(JAILED, haveBwrap) }, async () => {
   const f = fixture();
   try {
     const r = planFor(f);
@@ -133,7 +135,7 @@ test('live: a harness atomic rewrite of tasks.json is visible in the jail (no st
   } finally { fs.rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('live: the hook socket in the read-only hive root still accepts connections', { skip: !haveBwrap && 'no bwrap' }, async () => {
+test('live: the hook socket in the read-only hive root still accepts connections', { skip: liveJailSkip(JAILED, haveBwrap) }, async () => {
   const f = fixture();
   const sock = join(f.hive, 'hooks.sock');
   let got = '';
@@ -163,7 +165,7 @@ test('the app runtime the hook launcher execs is bound read-only; a missing one 
   } finally { fs.rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('live: a runtime under /tmp (the AppImage mount) is visible past the jail tmpfs', { skip: !haveBwrap && 'no bwrap' }, () => {
+test('live: a runtime under /tmp (the AppImage mount) is visible past the jail tmpfs', { skip: liveJailSkip(JAILED, haveBwrap) }, () => {
   const f = fixture();
   const tmpRuntime = fs.realpathSync(fs.mkdtempSync(join(os.tmpdir(), '.mount_jailtest-')));
   try {
@@ -219,7 +221,7 @@ async function netFixture(t, { loopbackPorts = [] } = {}) {
   return { f, plan: r.plan, upPort, denied };
 }
 
-test('live: the jail cannot reach the host network directly', { skip: !haveBwrap && 'no bwrap' }, async (t) => {
+test('live: the jail cannot reach the host network directly', { skip: liveJailSkip(JAILED, haveBwrap) }, async (t) => {
   const { plan, upPort } = await netFixture(t);
   const x = await shAsync(plan, `curl -sS --noproxy '*' -m 3 http://127.0.0.1:${upPort}/`);
   assert.notEqual(x.status, 0, `direct loopback reached the host: ${x.stdout}`);
@@ -227,7 +229,7 @@ test('live: the jail cannot reach the host network directly', { skip: !haveBwrap
   assert.notEqual(y.status, 0, 'direct internet reached');
 });
 
-test('live: an allowed host goes through the proxy, plain HTTP and CONNECT', { skip: !haveBwrap && 'no bwrap' }, async (t) => {
+test('live: an allowed host goes through the proxy, plain HTTP and CONNECT', { skip: liveJailSkip(JAILED, haveBwrap) }, async (t) => {
   const { plan, denied } = await netFixture(t);
   const x = await shAsync(plan, 'curl -sS -m 5 http://allowed.test/a');
   assert.equal(x.status, 0, x.stderr);
@@ -238,7 +240,7 @@ test('live: an allowed host goes through the proxy, plain HTTP and CONNECT', { s
   assert.deepEqual(denied, []);
 });
 
-test('live: a host off the allowlist is refused with 403 and reported', { skip: !haveBwrap && 'no bwrap' }, async (t) => {
+test('live: a host off the allowlist is refused with 403 and reported', { skip: liveJailSkip(JAILED, haveBwrap) }, async (t) => {
   const { plan, denied } = await netFixture(t);
   const x = await shAsync(plan, 'curl -s -o /dev/null -w "%{http_code}" -m 5 http://evil.test/');
   assert.equal(x.stdout, '403');
@@ -247,7 +249,7 @@ test('live: a host off the allowlist is refused with 403 and reported', { skip: 
   assert.deepEqual(denied, ['evil.test', 'evil2.test']);
 });
 
-test('live: listed loopback ports are forwarded to the host; others are not', { skip: !haveBwrap && 'no bwrap' }, async (t) => {
+test('live: listed loopback ports are forwarded to the host; others are not', { skip: liveJailSkip(JAILED, haveBwrap) }, async (t) => {
   const svc = http.createServer((req, res) => res.end('blender-mcp'));
   await new Promise((res) => svc.listen(0, '127.0.0.1', res));
   const port = svc.address().port;
@@ -260,7 +262,7 @@ test('live: listed loopback ports are forwarded to the host; others are not', { 
   assert.notEqual(y.status, 0, 'an unlisted loopback port is not reachable through the proxy');
 });
 
-test('live: the forwarder passes the command exit code through and fails closed without the proxy', { skip: !haveBwrap && 'no bwrap' }, async (t) => {
+test('live: the forwarder passes the command exit code through and fails closed without the proxy', { skip: liveJailSkip(JAILED, haveBwrap) }, async (t) => {
   const { plan, f } = await netFixture(t);
   const x = await shAsync(plan, 'exit 7');
   assert.equal(x.status, 7);
@@ -302,7 +304,7 @@ test('a missing net dir refuses the jail rather than letting bwrap fail at spawn
   } finally { fs.rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('live: a jail whose net dir sits under a symlinked scratch root starts and runs its command', { skip: !haveBwrap && 'no bwrap' }, async (t) => {
+test('live: a jail whose net dir sits under a symlinked scratch root starts and runs its command', { skip: liveJailSkip(JAILED, haveBwrap) }, async (t) => {
   const f = fixture();
   t.after(() => fs.rmSync(f.base, { recursive: true, force: true }));
   const s = linkedScratch(f);
@@ -313,4 +315,31 @@ test('live: a jail whose net dir sits under a symlinked scratch root starts and 
   assert.equal(r.ok, true, r.error);
   const x = await shAsync(r.plan, 'exit 7');
   assert.equal(x.status, 7, x.stderr);
+});
+
+test('live: local inference reaches the disposable upstream and the jail hides sibling sockets', { skip: liveJailSkip(JAILED, haveBwrap) }, async (t) => {
+  const f = fixture();
+  t.after(() => fs.rmSync(f.base, { recursive: true, force: true }));
+  const dir = join(f.scratchRoot, '.jail-net', ID);
+  const sibling = join(f.scratchRoot, '.jail-net', OTHER);
+  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(sibling);
+  const siblingProxy = await startJailProxy({ sock: join(sibling, 'proxy.sock'), allow: () => [], loopbackPorts: [], onDeny: () => {} });
+  t.after(() => siblingProxy.close());
+  installJailNet(dir);
+  const upstream = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => res.end(req.url));
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  t.after(() => upstream.close());
+  const proxy = await startLocalInferenceProxy(join(dir, 'proxy.sock'), new URL('http://127.0.0.1:' + upstream.address().port));
+  t.after(() => proxy.close());
+  const r = planFor(f, { provider: 'claude', runtimeDirs: [f.runtime, dirname(process.execPath)],
+    net: { dir, node: process.execPath, proxyPort: 18080, loopbackPorts: [], privateRelay: true, localInference: true } });
+  assert.equal(r.ok, true, r.error);
+  const x = await shAsync(r.plan, `test ! -S "${join(sibling, 'proxy.sock')}" &&
+    curl --max-time 5 -fsS -d '{"model":"triage-local"}' http://127.0.0.1:11434/v1/messages`);
+  assert.equal(x.status, 0, x.stderr);
+  assert.equal(x.stdout, '/v1/messages');
 });

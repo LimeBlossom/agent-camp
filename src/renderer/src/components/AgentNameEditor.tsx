@@ -7,6 +7,8 @@ export interface AgentNameEditorProps {
   /** Cards render names in their established all-caps display style. */
   uppercase?: boolean;
   fontSize?: number | string;
+  /** Put the [data-agent-name] measurement marker on the name text (the still guard reads it). */
+  markName?: boolean;
 }
 
 /** Inline display-name editor shared by the floor card and agent detail header. */
@@ -14,7 +16,8 @@ export function AgentNameEditor({
   name,
   onCommit,
   uppercase = false,
-  fontSize = 'var(--cth-text-display-sm)'
+  fontSize = 'var(--cth-text-display-sm)',
+  markName = false
 }: AgentNameEditorProps) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(name);
@@ -99,6 +102,7 @@ export function AgentNameEditor({
   return (
     <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3, minWidth: 0, flex: 1 }}>
       <span
+        data-agent-name={markName ? '1' : undefined}
         onDoubleClick={(event) => { event.stopPropagation(); beginEditing(); }}
         title={`${name} — double-click to rename`}
         style={{

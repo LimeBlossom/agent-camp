@@ -22,13 +22,24 @@ export interface RetireAgentDeps {
 /** Resolves true when the agent was retired, false when the user cancelled. */
 export async function retireAgent(target: RetireAgentTarget, deps: RetireAgentDeps): Promise<boolean> {
   let open: string[] = [];
+  let tasksLoaded = false;
   try {
-    open = openCardsFor(target.id, ((await deps.hiveTasks()) as { tasks?: [] } | null)?.tasks);
-  } catch { /* confirm without the card list */ }
+    const response = await deps.hiveTasks() as { tasks?: unknown } | null;
+    if (!Array.isArray(response?.tasks)) throw new Error('Task list is unavailable');
+    open = openCardsFor(target.id, response.tasks);
+    tasksLoaded = true;
+  } catch { /* report that retirement is unavailable until assigned work can be checked */ }
+  if (!tasksLoaded) {
+    deps.confirm(deps.t('commandCenter.retireTasksUnavailable', { name: target.name }));
+    return false;
+  }
   const prompt = open.length
     ? deps.t('commandCenter.retireConfirmOpenCards', { name: target.name, cards: open.join(', ') })
     : deps.t('commandCenter.retireConfirm', { name: target.name });
   if (!deps.confirm(prompt)) return false;
+  // Retiring with assigned work strands it on an archived agent. The confirmation
+  // names every unfinished card so the user can review and reassign or finish it.
+  if (open.length) return false;
   await deps.hiveSetArchived(target.id, true);
   // Updating the store now moves or clears the selection without waiting for the next hive snapshot.
   deps.archiveAgent(target.id);

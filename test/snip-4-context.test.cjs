@@ -18,9 +18,9 @@ const {
 } = ctxMod;
 
 const PRIVATE = PRIVATE_PATH_PREFIXES[0];
-const HOME = '/home/user';
-const USER_DATA = '/home/user/.config/munder-difflin';
-const HIVE = '/home/user/HarnessAgents/hive';
+const HOME = '/home/lime';
+const USER_DATA = '/home/lime/.config/munder-difflin';
+const HIVE = '/home/lime/HarnessAgents/hive';
 const CAMP_PID = 4242;
 
 test('the stacking list parses bottom to top', () => {
@@ -46,13 +46,13 @@ test('xwininfo gives the window geometry and whether it is on screen', () => {
 
 test('window properties: UTF-8 title with escaped quotes, both WM_CLASS parts, PID', () => {
   const out = [
-    '_NET_WM_NAME(UTF8_STRING) = "Main - BetaGame - Unity 6 \\"dev\\" <Vulkan>"',
+    '_NET_WM_NAME(UTF8_STRING) = "Main - GravityTactics - Unity 6 \\"dev\\" <Vulkan>"',
     'WM_NAME(STRING) = "fallback"',
     'WM_CLASS(STRING) = "Unity", "Unity"',
     '_NET_WM_PID(CARDINAL) = 1667901'
   ].join('\n');
   assert.deepEqual(parseWindowProps(out), {
-    title: 'Main - BetaGame - Unity 6 "dev" <Vulkan>', wmClass: ['Unity', 'Unity'], pid: 1667901
+    title: 'Main - GravityTactics - Unity 6 "dev" <Vulkan>', wmClass: ['Unity', 'Unity'], pid: 1667901
   });
   assert.deepEqual(parseWindowProps('WM_NAME(STRING) = "xterm"\n_NET_WM_PID:  not found.\n'), { title: 'xterm' });
 });
@@ -71,7 +71,7 @@ test('the window under the snip is the topmost visible one holding its centre', 
 });
 
 test('the Unity project comes from -projectPath in any case', () => {
-  assert.equal(unityProjectPath(['/opt/Unity/Editor/Unity', '-projectpath', '/g/BetaGame', '-useHub']), '/g/BetaGame');
+  assert.equal(unityProjectPath(['/opt/Unity/Editor/Unity', '-projectpath', '/g/GravityTactics', '-useHub']), '/g/GravityTactics');
   assert.equal(unityProjectPath(['Unity', '-projectPath', '/g/HH']), '/g/HH');
   assert.equal(unityProjectPath(['Unity', '-batchmode']), null);
 });
@@ -121,8 +121,9 @@ test('log tails are capped by lines and by bytes', () => {
 
 // --- collection, with X11, /proc, files and journalctl all faked ------------
 
-function fakeHost({ props, procs = {}, files = {}, journal = '', failRun = {} }) {
+function fakeHost({ props, procs = {}, files = {}, dirs = {}, journal = '', failRun = {} }) {
   const reads = [];
+  const lists = [];
   const runs = [];
   const deps = {
     campPid: CAMP_PID, home: HOME, userData: USER_DATA, hiveRoot: HIVE,
@@ -139,9 +140,10 @@ function fakeHost({ props, procs = {}, files = {}, journal = '', failRun = {} })
       if (cmd === 'journalctl') return journal;
       throw new Error(`unexpected command ${cmd}`);
     },
+    listDir: (p) => { lists.push(p); return dirs[p] ?? []; },
     readText: (p) => { reads.push(p); return Object.hasOwn(files, p) ? files[p] : Object.hasOwn(procs, p) ? procs[p] : null; }
   };
-  return { deps, reads, runs };
+  return { deps, reads, runs, lists };
 }
 
 const RECT = { x: 100, y: 100, width: 300, height: 200 };
@@ -156,27 +158,122 @@ test('a Unity snip carries the window facts, the project path and the Editor.log
   const pid = 31337;
   const editorLog = `${HOME}/.config/unity3d/Editor.log`;
   const { deps, reads } = fakeHost({
-    props: `_NET_WM_NAME(UTF8_STRING) = "Main - BetaGame - Unity"\nWM_CLASS(STRING) = "Unity", "Unity"\n_NET_WM_PID(CARDINAL) = ${pid}\n`,
+    props: `_NET_WM_NAME(UTF8_STRING) = "Main - GravityTactics - Unity"\nWM_CLASS(STRING) = "Unity", "Unity"\n_NET_WM_PID(CARDINAL) = ${pid}\n`,
     procs: {
       [`/proc/${pid}/comm`]: 'Unity\n',
-      [`/proc/${pid}/cmdline`]: ['/opt/Unity/Editor/Unity', '-projectpath', '/g/BetaGame', '-licensingToken=SECRETVALUE1234'].join('\0') + '\0'
+      [`/proc/${pid}/cmdline`]: ['/opt/Unity/Editor/Unity', '-projectpath', '/g/GravityTactics', '-licensingToken=SECRETVALUE1234'].join('\0') + '\0'
     },
     files: { [editorLog]: 'compile ok\nNullReferenceException at Foo.cs:12\n' }
   });
   const stack = await windowStack(deps);
   const ctx = await collectSnipContext(stack, RECT, deps);
   assert.equal(ctx.kind, 'unity');
-  assert.equal(ctx.window.title, 'Main - BetaGame - Unity');
+  assert.equal(ctx.window.title, 'Main - GravityTactics - Unity');
   assert.deepEqual(ctx.window.wmClass, ['Unity', 'Unity']);
   assert.equal(ctx.window.pid, pid);
   assert.equal(ctx.window.processName, 'Unity');
-  assert.match(ctx.window.cmdline, /-projectpath \/g\/BetaGame/);
+  assert.match(ctx.window.cmdline, /-projectpath \/g\/GravityTactics/);
   assert.ok(!ctx.window.cmdline.includes('SECRETVALUE1234'), 'a token in the command line leaked');
-  assert.equal(ctx.unityProject, '/g/BetaGame');
+  assert.equal(ctx.unityProject, '/g/GravityTactics');
   assert.equal(ctx.logs.length, 1);
   assert.match(ctx.logs[0].source, /Editor\.log/);
   assert.match(ctx.logs[0].text, /NullReferenceException/);
   assert.deepEqual(new Set(reads), new Set([`/proc/${pid}/comm`, `/proc/${pid}/cmdline`, editorLog]));
+});
+
+test('a Unity Hub editor window (unityhub-unity-editor-*) gets Editor.log, never journalctl', async () => {
+  const pid = 986048;
+  const editorLog = `${HOME}/.config/unity3d/Editor.log`;
+  const { deps, runs } = fakeHost({
+    props: `_NET_WM_NAME(UTF8_STRING) = "Unity - ChillSeekers - CreativeLevel"\nWM_CLASS(STRING) = "unityhub-unity-editor-2022.3.62f3", "Unityhub-unity-editor-2022.3.62f3"\n_NET_WM_PID(CARDINAL) = ${pid}\n`,
+    procs: {
+      [`/proc/${pid}/comm`]: 'unityhub-unity-\n',
+      [`/proc/${pid}/cmdline`]: ['/h/Editor/unityhub-unity-editor-2022.3.62f3', '-projectpath', '/g/ChillSeekers'].join('\0') + '\0'
+    },
+    files: { [editorLog]: 'loaded level ABC123\n' },
+    failRun: { journalctl: 'Command failed' }
+  });
+  const ctx = await collectSnipContext(await windowStack(deps), RECT, deps);
+  assert.equal(ctx.kind, 'unity');
+  assert.equal(ctx.unityProject, '/g/ChillSeekers');
+  assert.match(ctx.logs[0].source, /Editor\.log/);
+  assert.match(ctx.logs[0].text, /ABC123/);
+  assert.ok(!runs.some((r) => r[0] === 'journalctl'), 'journalctl ran for a Unity editor');
+  assert.deepEqual(ctx.errors, []);
+});
+
+test('a Unity player window gets the tail of its Player.log, matched by product name', async () => {
+  const pid = 5150;
+  const base = `${HOME}/.config/unity3d`;
+  const log = `${base}/Test Studio/Gravity Tactics/Player.log`;
+  const { deps, reads, runs } = fakeHost({
+    props: `_NET_WM_NAME(UTF8_STRING) = "Gravity Tactics"\nWM_CLASS(STRING) = "Gravity Tactics", "Gravity Tactics"\n_NET_WM_PID(CARDINAL) = ${pid}\n`,
+    procs: {
+      [`/proc/${pid}/comm`]: 'GravityTactics.\n',
+      [`/proc/${pid}/cmdline`]: ['/g/build/GravityTactics.x86_64', '-screen-fullscreen', '0'].join('\0') + '\0'
+    },
+    dirs: {
+      [base]: ['Test Studio', 'Other Co'],
+      [`${base}/Test Studio`]: ['Gravity Tactics', 'Other Game'],
+      [`${base}/Other Co`]: ['Unrelated']
+    },
+    files: {
+      [log]: 'Initialize engine\nNullReferenceException in Battle.Tick\n',
+      [`${base}/Test Studio/Other Game/Player.log`]: 'WRONG GAME\n'
+    },
+    failRun: { journalctl: 'Command failed' }
+  });
+  const ctx = await collectSnipContext(await windowStack(deps), RECT, deps);
+  assert.equal(ctx.kind, 'unity');
+  assert.equal(ctx.logs.length, 1);
+  assert.match(ctx.logs[0].source, /Gravity Tactics\/Player\.log/);
+  assert.match(ctx.logs[0].text, /NullReferenceException/);
+  assert.ok(!runs.some((r) => r[0] === 'journalctl'), 'journalctl ran for a Unity player');
+  assert.deepEqual(new Set(reads), new Set([`/proc/${pid}/comm`, `/proc/${pid}/cmdline`, log]));
+});
+
+test('a player is matched by its executable name when WM_CLASS is generic', async () => {
+  const pid = 77;
+  const base = `${HOME}/.config/unity3d`;
+  const log = `${base}/Co/GravityTactics/Player.log`;
+  const { deps } = fakeHost({
+    props: `_NET_WM_NAME(UTF8_STRING) = "x"\nWM_CLASS(STRING) = "steam_app_1", "Steam_app_1"\n_NET_WM_PID(CARDINAL) = ${pid}\n`,
+    procs: { [`/proc/${pid}/comm`]: 'GravityTactics.\n', [`/proc/${pid}/cmdline`]: '/g/GravityTactics.x86_64\0' },
+    dirs: { [base]: ['Co'], [`${base}/Co`]: ['GravityTactics'] },
+    files: { [log]: 'exe match\n' }
+  });
+  const ctx = await collectSnipContext(await windowStack(deps), RECT, deps);
+  assert.match(ctx.logs.map((l) => l.text).join(), /exe match/);
+});
+
+test('a non-Unity window never has the unity3d folder read, even when a product name collides with nothing', async () => {
+  const pid = 9;
+  const base = `${HOME}/.config/unity3d`;
+  const { deps, reads } = fakeHost({
+    props: `WM_CLASS(STRING) = "xterm", "XTerm"\n_NET_WM_PID(CARDINAL) = ${pid}\n`,
+    procs: { [`/proc/${pid}/comm`]: 'xterm\n', [`/proc/${pid}/cmdline`]: 'xterm\0' },
+    dirs: { [base]: ['Co'], [`${base}/Co`]: ['Game'] },
+    files: { [`${base}/Co/Game/Player.log`]: 'secret game\n' },
+    journal: '-- No entries --\n'
+  });
+  const ctx = await collectSnipContext(await windowStack(deps), RECT, deps);
+  assert.deepEqual(ctx.logs, []);
+  assert.ok(!reads.some((p) => p.includes('unity3d')));
+});
+
+test('a Player.log tail is masked and withholds private folders like every other log', async () => {
+  const pid = 5;
+  const base = `${HOME}/.config/unity3d`;
+  const { deps } = fakeHost({
+    props: `WM_CLASS(STRING) = "Game", "Game"\n_NET_WM_PID(CARDINAL) = ${pid}\n`,
+    procs: { [`/proc/${pid}/comm`]: 'Game\n', [`/proc/${pid}/cmdline`]: 'Game\0' },
+    dirs: { [base]: ['Co'], [`${base}/Co`]: ['Game'] },
+    files: { [`${base}/Co/Game/Player.log`]: `token=ABCDEF123456\nload /x/${PRIVATE}/y.png\nok\n` }
+  });
+  const ctx = await collectSnipContext(await windowStack(deps), RECT, deps);
+  const t = ctx.logs[0].text;
+  assert.ok(!t.includes('ABCDEF123456') && !t.includes(PRIVATE));
+  assert.match(t, /ok/);
 });
 
 test('a Camp snip carries its own renderer log and the hive log', async () => {

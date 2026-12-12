@@ -22,9 +22,6 @@ import { McpDefaultsSettings } from './McpDefaultsSettings';
 import { IntegrationsRegistry } from './IntegrationsRegistry';
 import { AiEnginesSettings } from './AiEnginesSettings';
 import { ModelTiersEditor } from './ModelTiersEditor';
-import { REALTIME_MODEL } from '@shared/realtimePricing';
-import { RealtimeDevicePicker } from '@/realtime/DevicePicker';
-import { CostHud } from '@/realtime/CostHud';
 import {
   isArabicTerminalEnabled,
   isArabicTerminalFollowingLanguage,
@@ -526,29 +523,6 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   // --- Free Flow (voice dictation → message queue) ---
   const setFreeflowEnabledStore = useStore((s) => s.setFreeflowEnabled);
   const setHasGroqKeyStore = useStore((s) => s.setHasGroqKey);
-  // Talk (Realtime Michael) is gated on the OpenAI key — read the live presence
-  // boolean so the Realtime Michael section can show its enabled/disabled status.
-  const hasOpenAiKey = useStore((s) => s.hasOpenAiKey);
-  // Voice-tab entry for the SAME broker slot Agents & Models writes (apikey:openai).
-  // Mirroring presence into the store on save is what makes the Talk button light up
-  // immediately instead of on next launch.
-  const setHasOpenAiKey = useStore((s) => s.setHasOpenAiKey);
-  const [openAiVoiceKey, setOpenAiVoiceKey] = useState('');
-  const [openAiVoiceNote, setOpenAiVoiceNote] = useState('');
-  const saveOpenAiVoiceKey = async (): Promise<void> => {
-    const key = openAiVoiceKey.trim();
-    if (!key) return;
-    try {
-      const r = await window.cth.providerKeySet({ backend: 'openai', key });
-      if (r.ok) {
-        setOpenAiVoiceKey('');
-        setHasOpenAiKey(true);
-        setOpenAiVoiceNote(t('settings.voice.keySavedNote'));
-      } else setOpenAiVoiceNote(r.error ?? t('settings.voice.couldNotSave'));
-    } catch (e) {
-      setOpenAiVoiceNote(e instanceof Error ? e.message : String(e));
-    }
-  };
   // v0.3.4 fix: the config default is ON ('now on by default', 0.2.7) — seeding
   // with `?? false` displayed OFF while the feature was actually running.
   const [freeflowEnabled, setFreeflowEnabled] = useState(config.freeflowEnabled !== false);
@@ -557,11 +531,6 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   const [showGroqKey, setShowGroqKey] = useState(false);
   const [freeflowBusy, setFreeflowBusy] = useState(false);
   const [freeflowNote, setFreeflowNote] = useState('');
-  // rt-9 idle-tunable: realtime voice idle auto-disconnect window (ms); 0 = never.
-  const [idleDisconnectMs, setIdleDisconnectMs] = useState<number>(
-    (config as HarnessConfig).realtimeIdleDisconnectMs ?? 180_000
-  );
-
   // Re-seed every editable field from the on-disk config when the modal opens.
   // App's `config` prop is loaded once and never refreshed after a save, so
   // without this the saved budget / velocity / slack values show blank on reopen.
@@ -584,7 +553,6 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
       setFreeflowEnabled(cc.freeflowEnabled !== false);
       setGroqKey(cc.groqApiKey ?? '');
       setFreeflowModel(cc.freeflowModel ?? 'whisper-large-v3-turbo');
-      setIdleDisconnectMs((c as HarnessConfig).realtimeIdleDisconnectMs ?? 180_000);
     }).catch(() => { /* keep prop-seeded values */ });
     window.cth.kgStatus().then((s) => { if (alive) setKgDocCount(s.docCount); })
       .catch(() => { /* status unavailable */ });
@@ -1977,7 +1945,7 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                     </>
                   )}
 
-                  {/* VOICE — Free Flow dictation + Realtime Michael (v0.3.4: its own tab) */}
+                  {/* VOICE — Free Flow dictation (v0.3.4: its own tab) */}
                   {activeSection === 'Voice' && (
                     <>
                       {/* Free Flow (voice dictation) */}
@@ -2052,106 +2020,6 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                         )}
                       </div>
 
-                      <div style={sectionRule} />
-
-                      {/* Realtime Michael — voice device selection (rt-8) */}
-                      <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                        <div style={sectionHeadTight}>
-                          {t('settings.voice.realtime')}
-                        </div>
-                        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                          <span style={{ fontSize: 13, lineHeight: '20px', color: 'var(--cth-ink-900)' }}>
-                            {t('settings.voice.voiceChat', { godName })}
-                          </span>
-                          <span style={{ fontSize: 12, lineHeight: '16px', color: 'var(--cth-ink-500)' }}>
-                            {t('settings.voice.voiceChatDesc', { godName })}
-                          </span>
-                        </div>
-
-                        {/* OpenAI Realtime key — settable HERE, not just described here.
-                            This is where someone looking for voice actually lands (the Talk
-                            button deep-links to it), so sending them to another tab to type
-                            the key was a dead end dressed up as documentation. Same broker
-                            slot as Agents & Models (apikey:openai) — one key, two doorways,
-                            and saving in either flips the same gate. The value never leaves
-                            main; only the presence boolean comes back. */}
-                        <div style={{
-                          display: 'flex', flexDirection: 'column', gap: 8,
-                          padding: 10,
-                          background: 'var(--cth-paper-100)',
-                          boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)'
-                        }}>
-                          <span style={sectionHeadFlush}>
-                            {t('settings.voice.openaiKey')}
-                          </span>
-                          <span style={{ fontSize: 12, lineHeight: '17px', color: 'var(--cth-ink-700)' }}>
-                            {t('settings.voice.openaiKeyDesc1', { godName, model: REALTIME_MODEL })}
-                          </span>
-                          <span style={{ fontSize: 12, lineHeight: '17px', color: 'var(--cth-ink-700)' }}>
-                            {t('settings.voice.openaiKeyDesc2')}
-                          </span>
-                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-                            <input
-                              type="password"
-                              value={openAiVoiceKey}
-                              onChange={(e) => setOpenAiVoiceKey(e.target.value)}
-                              onKeyDown={(e) => { if (isComposingKey(e)) return; if (e.key === 'Enter') void saveOpenAiVoiceKey(); }}
-                              placeholder={hasOpenAiKey ? t('settings.voice.keyPlaceholderSaved') : 'sk-…'}
-                              style={{ ...slackInputStyle, flex: 1, fontFamily: 'var(--cth-font-mono)' }}
-                            />
-                            <PixelButton
-                              variant="secondary"
-                              size="sm"
-                              onClick={() => void saveOpenAiVoiceKey()}
-                              disabled={!openAiVoiceKey.trim()}
-                            >
-                              {t('settings.voice.save')}
-                            </PixelButton>
-                          </div>
-                          <span style={{
-                            display: 'inline-flex', alignItems: 'center', gap: 6,
-                            fontSize: 12, lineHeight: '16px',
-                            color: hasOpenAiKey ? 'var(--cth-ink-900)' : 'var(--cth-ink-500)'
-                          }}>
-                            <span aria-hidden style={{
-                              width: 8, height: 8, flexShrink: 0,
-                              background: hasOpenAiKey ? 'var(--cth-mint)' : 'var(--cth-ink-300)',
-                              boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)'
-                            }} />
-                            {openAiVoiceNote || (hasOpenAiKey
-                              ? t('settings.voice.keySaved', { godName })
-                              : t('settings.voice.noKey', { godName }))}
-                          </span>
-                        </div>
-
-                        <RealtimeDevicePicker />
-                        <CostHud />
-                        {/* rt-9 idle-tunable: how long an idle voice session stays open before
-                            it auto-closes. The spend cap remains the real runaway guard. */}
-                        <label style={{ display: 'flex', flexDirection: 'column', gap: 4, width: 280 }}>
-                          <span style={slackLabelStyle}>{t('settings.voice.idleDisconnect')}</span>
-                          <select
-                            value={String(idleDisconnectMs)}
-                            onChange={(e) => {
-                              const v = Number(e.target.value);
-                              setIdleDisconnectMs(v);
-                              stage({ realtimeIdleDisconnectMs: v } as Partial<HarnessConfig>);
-                            }}
-                            style={{ ...slackInputStyle, fontFamily: 'var(--cth-font-mono)' }}
-                          >
-                            <option value="30000">{t('settings.voice.30s')}</option>
-                            <option value="60000">{t('settings.voice.1m')}</option>
-                            <option value="120000">{t('settings.voice.2m')}</option>
-                            <option value="180000">{t('settings.voice.3m')}</option>
-                            <option value="300000">{t('settings.voice.5m')}</option>
-                            <option value="600000">{t('settings.voice.10m')}</option>
-                            <option value="0">{t('settings.voice.never')}</option>
-                          </select>
-                          <span style={{ fontSize: 12, lineHeight: '16px', color: 'var(--cth-ink-500)' }}>
-                            {t('settings.voice.idleDisconnectDesc')}
-                          </span>
-                        </label>
-                      </div>
                     </>
                   )}
 

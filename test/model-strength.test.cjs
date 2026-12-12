@@ -6,7 +6,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 
 const { modelStrength, isWeakModel } = loadTs('src/shared/modelStrength.ts');
 const { engineOrderFor } = loadTs('src/shared/difficulty.ts');
-const { formatEnginePromptProse, DEFAULT_ENGINES } = loadTs('src/main/engineChoice.ts');
+const { defaultEnginesForKind, SPAWN_KIND_PROSE } = loadTs('src/main/engineChoice.ts');
 
 test('strength comes from the catalog data: Opus strong, Sonnet and Flash weak', () => {
   assert.equal(modelStrength('claude-opus-5-5'), 'strong');
@@ -19,17 +19,11 @@ test('strength comes from the catalog data: Opus strong, Sonnet and Flash weak',
   assert.equal(isWeakModel(undefined), false);
 });
 
-test('the taught spawn default is Claude first, Codex next, agy for easy or bulk work', () => {
-  const prose = formatEnginePromptProse(DEFAULT_ENGINES);
-  assert.match(prose, /\["claude","codex","agy-claude","agy"\]/);
-  assert.doesNotMatch(prose, /cheapest\s+first/);
-  assert.match(prose, /Claude first/i);
-  assert.match(prose, /visual judging/i);
-  assert.match(prose, /image generation/i);
-  assert.match(prose, /visual-judgment\|image-making/);
-  assert.match(prose, /a visual check is code/i);
-  assert.match(prose, /VISUAL CHECKS tiers: a script guard first, its own eyes or subagent next, Willow only for taste/);
-  assert.ok(prose.indexOf('"claude"') < prose.indexOf('"agy"'), 'claude is named before agy');
+test('the Camp spawn default is Claude first for code, Codex first for art, agy last', () => {
+  assert.deepEqual(defaultEnginesForKind('code'), ['claude', 'agy-claude', 'agy']);
+  assert.equal(defaultEnginesForKind('image-making')[0], 'codex');
+  assert.match(SPAWN_KIND_PROSE, /a visual check is code/i);
+  assert.match(SPAWN_KIND_PROSE, /VISUAL CHECKS tiers: a script guard first, its own eyes or subagent next, Snivy only for taste/);
 });
 
 test('hard spawn engines keep Claude-first order and push weak engines to the back', () => {

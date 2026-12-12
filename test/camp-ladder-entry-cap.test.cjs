@@ -1,9 +1,9 @@
 'use strict';
 
 /**
- * Camp: per-entry usage cap on ladders and spawn requests (camp-ladder-entry-cap).
+ * Poke Camp: per-entry usage cap on ladders and spawn requests (camp-ladder-entry-cap).
  *
- * the human ruling 10-31 (ruling-codex-first): Codex is our best visual judge and image
+ * Lime ruling 10-31 (ruling-codex-first): Codex is our best visual judge and image
  * generator, so for CODE it should be used first but only until its weekly meter
  * reaches 50%; above that it must stay free for visual work.
  *

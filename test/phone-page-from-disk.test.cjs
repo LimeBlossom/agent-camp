@@ -72,30 +72,33 @@ test('a request after a file edit serves the new page', async () => {
   assert.ok(second.headers['content-security-policy'], 'the CSP header stays on a disk page');
 });
 
+// The server stamps its build id into the served page; undo it to compare with the bundled string.
+const unstamp = (html) => html.replace(/var BUILD = '[^']*'/, "var BUILD = '__PHONE_BUILD__'");
+
 test('a missing file serves the bundled page', async () => {
   const get = serve(() => path.join(tmp, 'does-not-exist.html'));
   const r = await get();
   assert.equal(r.status, 200);
-  assert.equal(r.body, PHONE_PAGE);
+  assert.equal(unstamp(r.body), PHONE_PAGE);
 });
 
 test('a directory serves the bundled page', async () => {
   const get = serve(() => tmp);
-  assert.equal((await get()).body, PHONE_PAGE);
+  assert.equal(unstamp((await get()).body), PHONE_PAGE);
 });
 
 test('a relative path serves the bundled page', async () => {
   const file = path.join(tmp, 'rel.html');
   fs.writeFileSync(file, 'x');
   const get = serve(() => path.relative(process.cwd(), file));
-  assert.equal((await get()).body, PHONE_PAGE);
+  assert.equal(unstamp((await get()).body), PHONE_PAGE);
 });
 
 test('an unset path serves the bundled page', async () => {
   const get = serve(() => undefined);
-  assert.equal((await get()).body, PHONE_PAGE);
+  assert.equal(unstamp((await get()).body), PHONE_PAGE);
   const get2 = serve(undefined);
-  assert.equal((await get2()).body, PHONE_PAGE);
+  assert.equal(unstamp((await get2()).body), PHONE_PAGE);
 });
 
 test('the page treats a 404 from /api as a missing route, not as offline', () => {

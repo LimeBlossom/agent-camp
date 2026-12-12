@@ -1,6 +1,6 @@
 'use strict';
 
-// A card shows the human at most ONE open ask, its newest. Re-asking used to append
+// A card shows Lime at most ONE open ask, its newest. Re-asking used to append
 // beside the old question, so one card filled ASK ME with every ask it ever made.
 
 const test = require('node:test');
@@ -12,25 +12,25 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
-const { askHuman } = loadTs('src/main/campTools.ts');
+const { askLime } = loadTs('src/main/campTools.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 
 const NOW = '2026-11-21T04:00:00.000Z';
 // The predicate both ASK ME (AskMeTab.openAsks) and the phone (openQuestions) list by.
 const openAsks = (card) => (card.humanQA ?? []).filter((e) => e && typeof e.q === 'string' && !e.a && !e.dismissedAt);
 
-const card = (id, humanQA, extra = {}) => ({ id, title: id, status: 'blocked', assignee: 'hazel', dependsOn: [], priority: 'medium', humanQA, ...extra });
+const card = (id, humanQA, extra = {}) => ({ id, title: id, status: 'blocked', assignee: 'grookey', dependsOn: [], priority: 'medium', humanQA, ...extra });
 const history = () => [
   { q: 'old one', askedAt: '2026-10-01T00:00:00.000Z' },
   { q: 'answered', askedAt: '2026-10-02T00:00:00.000Z', a: 'yes', answeredAt: '2026-10-02T01:00:00.000Z' },
-  { q: 'dismissed by the human', askedAt: '2026-10-03T00:00:00.000Z', dismissedAt: '2026-10-03T02:00:00.000Z' },
+  { q: 'dismissed by Lime', askedAt: '2026-10-03T00:00:00.000Z', dismissedAt: '2026-10-03T02:00:00.000Z' },
   { q: 'old two', askedAt: '2026-10-04T00:00:00.000Z' }
 ];
 const patchAsk = (cards, body, sender = 'god') =>
   planTaskMessage({ act: 'task-patch', body, sender, isBoss: sender === 'god', tasks: cards, now: NOW, closingTime: false });
 
 test('humanQAAppend retires every earlier open ask on the card, keeping them in history unanswered', () => {
-  const plan = patchAsk([card('c', history())], { id: 'c', humanQAAppend: { q: 'newest' } });
+  const plan = patchAsk([card('c', history())], { id: 'c', humanQAAppend: { q: 'newest', answers: 'yes_no' } });
   assert.equal(plan.ok, true, plan.reason);
   const qa = plan.patch.humanQA;
   assert.equal(qa.length, 5, 'history kept: nothing removed');
@@ -41,13 +41,13 @@ test('humanQAAppend retires every earlier open ask on the card, keeping them in 
     assert.equal(qa[i].a, undefined, 'never fabricates an answer');
   }
   assert.deepEqual(qa[1], history()[1], 'an answered ask is untouched');
-  assert.deepEqual(qa[2], history()[2], 'an ask the human dismissed keeps its own dismissal');
+  assert.deepEqual(qa[2], history()[2], 'an ask Lime dismissed keeps its own dismissal');
 });
 
-test('ask_human on a card with an open ask leaves one open ask, the new one', () => {
+test('ask_lime on a card with an open ask leaves one open ask, the new one', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-supersede-ask-'));
   try {
-    const res = askHuman({ hiveRoot: path.join(dir, 'hive'), agentId: 'god', cardId: 'c', kind: 'decision', answers: 'yes_no', questionMd: '**Ship it?**', outboxDir: dir });
+    const res = askLime({ hiveRoot: path.join(dir, 'hive'), agentId: 'god', cardId: 'c', kind: 'decision', answers: 'yes_no', questionMd: '**Ship it?**', outboxDir: dir });
     assert.equal(res.ok, true, res.error);
     const plan = patchAsk([card('c', history())], res.patchPayload.body);
     assert.equal(plan.ok, true, plan.reason);

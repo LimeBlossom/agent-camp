@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Camp: prompt sections overridable one at a time; how-to text moves into PROTOCOL files.
+ * Poke Camp: prompt sections overridable one at a time; how-to text moves into PROTOCOL files.
  *
  * Contract:
  * 1. <hive>/prompts/sections/<key>.md overrides one named section
@@ -69,7 +69,7 @@ test('loadPromptSection loads and interpolates section template when present', (
   assert.equal(typeof hive.loadPromptSection, 'function', 'hive.loadPromptSection must be defined');
 
   const loaded = hive.loadPromptSection('guardrailsLine', {
-    name: 'Maple',
+    name: 'Pikachu',
     id: 'pika-1',
     dir: '/hive/agents/pika-1',
     root: hiveRoot
@@ -77,7 +77,7 @@ test('loadPromptSection loads and interpolates section template when present', (
 
   assert.equal(
     loaded,
-    `Guardrails: custom safety circuit for Maple (id: pika-1) in /hive/agents/pika-1 at ${hiveRoot}.`
+    `Guardrails: custom safety circuit for Pikachu (id: pika-1) in /hive/agents/pika-1 at ${hiveRoot}.`
   );
 });
 
@@ -103,11 +103,11 @@ test('section override replaces only its own section and preserves all other bun
     'utf8'
   );
 
-  const meta = { id: 'worker-1', name: 'Birch', provider: 'claude', cwd: hiveRoot, isGod: false };
+  const meta = { id: 'worker-1', name: 'Bulbasaur', provider: 'claude', cwd: hiveRoot, isGod: false };
   const prompt = promptForAgent(hive, meta);
 
   // Custom guardrails text is present
-  assert.match(prompt, /Guardrails: custom strict safety circuit breaker for Birch\./);
+  assert.match(prompt, /Guardrails: custom strict safety circuit breaker for Bulbasaur\./);
 
   // Bundled default guardrails text is replaced
   assert.doesNotMatch(prompt, /Guardrails: a circuit breaker watches the floor — a "Circuit breaker: steer\/constrain"/);
@@ -166,7 +166,7 @@ test('vaultLine section override is gated on presence of vault-inbox directory i
     'utf8'
   );
 
-  const meta = { id: 'worker-1', name: 'Cedar', provider: 'claude', cwd: hiveRoot, isGod: false };
+  const meta = { id: 'worker-1', name: 'Charmander', provider: 'claude', cwd: hiveRoot, isGod: false };
 
   // Condition FALSE: vault-inbox does NOT exist
   const promptWithoutVault = promptForAgent(hive, meta);
@@ -181,7 +181,7 @@ test('vaultLine section override is gated on presence of vault-inbox directory i
   const promptWithVault = promptForAgent(hive, meta);
   assert.match(
     promptWithVault,
-    /VAULT INBOX: custom vault filing instructions for Cedar at /,
+    /VAULT INBOX: custom vault filing instructions for Charmander at /,
     'vaultLine override must be emitted when vault-inbox directory exists'
   );
 });
@@ -199,7 +199,7 @@ test('spawnQueueLine section override is gated on isGod and orchestratorMaySpawn
     'utf8'
   );
 
-  const workerMeta = { id: 'worker-1', name: 'Alder', provider: 'claude', cwd: hiveRoot, isGod: false };
+  const workerMeta = { id: 'worker-1', name: 'Squirtle', provider: 'claude', cwd: hiveRoot, isGod: false };
   const bossMeta = { id: 'god-1', name: 'Michael', provider: 'claude', cwd: hiveRoot, isGod: true };
 
   // 1. Worker agent with toggle ON: should NOT get spawnQueueLine
@@ -235,7 +235,7 @@ test('godLine section override is gated on isGod', (t) => {
     'utf8'
   );
 
-  const workerMeta = { id: 'worker-1', name: 'Ash', provider: 'claude', cwd: hiveRoot, isGod: false };
+  const workerMeta = { id: 'worker-1', name: 'Eevee', provider: 'claude', cwd: hiveRoot, isGod: false };
   const bossMeta = { id: 'god-1', name: 'Michael', provider: 'claude', cwd: hiveRoot, isGod: true };
 
   const workerPrompt = promptForAgent(hive, workerMeta);
@@ -258,12 +258,12 @@ test('placeholders (name, id, dir, root, tools) are fully substituted in section
     'utf8'
   );
 
-  const meta = { id: 'agent-42', name: 'Larch', provider: 'claude', cwd: hiveRoot, isGod: false };
+  const meta = { id: 'agent-42', name: 'Gengar', provider: 'claude', cwd: hiveRoot, isGod: false };
   const toolsLine = 'TOOLS YOU HAVE: shadow-ball, curse';
   const prompt = promptForAgent(hive, meta, { toolsLine });
 
   const agentDir = path.join(hiveRoot, 'agents', 'agent-42');
-  const expectedLine = `Guardrails for Larch [id=agent-42] in dir=${agentDir} under root=${hiveRoot} with tools=${toolsLine}. Repeat: Larch is safe.`;
+  const expectedLine = `Guardrails for Gengar [id=agent-42] in dir=${agentDir} under root=${hiveRoot} with tools=${toolsLine}. Repeat: Gengar is safe.`;
 
   assert.ok(prompt.includes(expectedLine), `expected prompt to contain substituted line: ${expectedLine}`);
   assert.doesNotMatch(prompt, /\{\{(name|id|dir|root|tools)\}\}/, 'no placeholder syntax must remain');
@@ -287,11 +287,11 @@ test('multiple section overrides can coexist independently', (t) => {
     'utf8'
   );
 
-  const meta = { id: 'worker-2', name: 'Oak', provider: 'claude', cwd: hiveRoot, isGod: false };
+  const meta = { id: 'worker-2', name: 'Snorlax', provider: 'claude', cwd: hiveRoot, isGod: false };
   const prompt = promptForAgent(hive, meta);
 
-  assert.match(prompt, /CUSTOM GUARDRAILS: Safe boundaries for Oak\./);
-  assert.match(prompt, /CUSTOM LEDGER: Kanban instructions for Oak in /);
+  assert.match(prompt, /CUSTOM GUARDRAILS: Safe boundaries for Snorlax\./);
+  assert.match(prompt, /CUSTOM LEDGER: Kanban instructions for Snorlax in /);
 
   // Other sections fall back to bundled text
   assert.match(prompt, /HIVE PROTOCOL: follow it every task\./);
@@ -367,11 +367,20 @@ test('bundled vaultLine and spawnQueueLine are concise pointers, with detailed h
     'PROTOCOL.md must reference vault-inbox/README.md shape'
   );
 
-  // PROTOCOL-BOSS.md must contain the full worker spawn schema and engine list
+  // PROTOCOL-BOSS.md carries the spawn schema; Camp picks engines from kind (card 2235)
   const protocolBossMd = fs.readFileSync(path.join(hiveRoot, 'PROTOCOL-BOSS.md'), 'utf8');
   assert.match(protocolBossMd, /## Spawning a worker/i, 'PROTOCOL-BOSS.md must have Spawning a worker section');
   assert.match(protocolBossMd, /"objective"/, 'PROTOCOL-BOSS.md must document objective parameter');
-  assert.match(protocolBossMd, /"engines"/, 'PROTOCOL-BOSS.md must document engines parameter');
-  assert.match(protocolBossMd, /claude.*codex.*agy/, 'PROTOCOL-BOSS.md must document available engines list');
+  assert.doesNotMatch(protocolBossMd, /"engines"/, 'the Boss no longer picks engines');
+  assert.match(protocolBossMd, /Camp picks the engine from `kind`/, 'PROTOCOL-BOSS.md must say Camp picks the engine');
   assert.match(protocolBossMd, /"difficulty"/, 'PROTOCOL-BOSS.md must document difficulty parameter');
+});
+
+// Merge-review follow-up 5e48f44e8#4: the Boss prompt says the harness records Lime's approval, never the Boss.
+test('the Boss prompt never tells the Boss to record Lime\'s approval', (t) => {
+  const { hive } = createTempHive(t);
+  const bossMeta = { id: 'god-1', name: 'Michael', provider: 'claude', cwd: hive.root(), isGod: true };
+  const prompt = promptForAgent(hive, bossMeta);
+  assert.doesNotMatch(prompt, /record Lime.s approval on the card/);
+  assert.doesNotMatch(prompt, /which only the Boss records/);
 });

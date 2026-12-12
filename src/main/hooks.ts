@@ -11,9 +11,9 @@
  * Runs in the Electron main process.
  */
 import { createServer, type Server } from 'node:net';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { Notification, type WebContents } from 'electron';
 import type { HiveManager } from './hive';
 import type { HarnessConfig } from './config';
@@ -24,21 +24,44 @@ import { validateHookEvent } from '../shared/hookEvents';
 import { toolDetail } from '../shared/toolDetail';
 import { readLastAssistantText } from './transcript';
 import { noteLiveRateLimits } from './claudeLimits';
-import { guardPatch, guardShellCommand, patchTextOf, shellCommandOf, toolWorkdirOf } from './agentGuard';
+import { ghGithubLogins, guardPatch, guardShellCommand, patchTextOf, shellCommandOf, shellTimeoutMs, toolWorkdirOf } from './agentGuard';
+import type { ToolCallStart } from './restartPending';
+import { projectRepos } from './projects';
 import { hiveScratchRoot } from './workspacePaths';
 import { isJailed } from './agentJail';
-import { netDecision } from './netAllow';
+import { AGY_JUDGE_NET_HOSTS, bossWebDecision, netDecision } from './netAllow';
+import { isArtWorkKind } from '../shared/workKind';
+import { bossCompactResumeText } from '../shared/hiveNudge';
+import { isCompactionCommand } from '../shared/providerAutomation';
 import { agyGuardDeny } from './agyGuard';
 import { blenderGuardDeny } from './blenderGuard';
+import { protectedKeeperFiledCopies, verifiedKeeperOriginals } from './vaultKeeper';
+import { memoryWriteConflict } from './hiveSendReceipt';
+import { memoryInPlaceEditDeny, memoryWriteEnded, memoryWriteStarted } from './memoryGuard';
+import { checkBossStopGuard } from './bossStopGuard';
+import { LostSendWatch, denyReasonFor } from './lostSend';
+import { runStudioHooks, type StudioHookOptions } from './studioHooks';
+import type { HelperMode, HelperPlan } from './claudeHelper';
+import { capSpillRead, discardShimSaves, excerptToolOutput, ImagePreviews, TOOL_OUTPUT_DIR, type ImageResize } from './contextSavers';
+import { cutHidesCommand, MAX_HOOK_FRAME_BYTES } from './hookFrame';
 
-/** Maximum JSON payload bytes in one newline-delimited hook frame. */
-const MAX_HOOK_FRAME_BYTES = 256 * 1024;
+/** Bytes of a rejected frame searched for the sender's agent id and event name. */
+const REJECTED_FRAME_PREFIX_BYTES = 4096;
+const AGY_ADVISORY_TTL_MS = 5 * 60_000;
+const MAX_AGY_ADVISORY_SESSIONS = 64;
+const MAX_AGY_ADVISORIES_PER_SESSION = 8;
 
+/** Every field here is one a shim may send: hookFrame.ts HOOK_PAYLOAD_FIELDS must list the same names. */
 interface HookPayload {
   hook_event_name?: string;
   agent_id?: string | null;
+  provider?: string;
+  helper_mode?: HelperMode;
+  reset_at_ms?: number;
   session_id?: string;
+  pool_launch_id?: string;
   transcript_path?: string;
+  last_assistant_message?: string;
   /** Status-line payloads only: the session's live context accounting. */
   context_window?: { total_input_tokens?: number; context_window_size?: number };
   /** Status-line payloads only: account-wide 5h/7d usage, null on some sessions. */
@@ -46,6 +69,12 @@ interface HookPayload {
   cwd?: string;
   tool_name?: string;
   tool_input?: unknown;
+  /** PostToolUse only: what the tool returned (REPL {code,result,stdout,stderr}, Bash {stdout,stderr,isImage,...}). */
+  tool_response?: unknown;
+  /** "toolu_..." for a model call, "repl_..." for a call made inside a REPL script. */
+  tool_use_id?: string;
+  /** The Claude session's scratchpad folder, where cut outputs and image previews are written. */
+  scratchpad_dir?: string;
   stop_hook_active?: boolean;
   prompt?: string;
   source?: string;
@@ -60,35 +89,93 @@ interface HookPayload {
   output?: number;
   cache_read?: number;
   cache_creation?: number;
+  /** Set by the shim when the frame was over MAX_HOOK_FRAME_BYTES: the paths it cut or dropped ("tool_response", "tool_input.content"). */
+  truncated?: string[];
+  saved_output?: Record<string, { file?: string; chars?: number; lines?: number }>;
+}
+
+/** The agent id and event name in the first bytes of a frame (shims send them first). */
+function frameSender(prefix: Buffer): { agentId: string | null; event: string | null } {
+  const head = prefix.subarray(0, REJECTED_FRAME_PREFIX_BYTES).toString('utf8');
+  const field = (name: string): string | null => {
+    const m = new RegExp(`"${name}"\\s*:\\s*"([^"\\\\]{1,128})"`).exec(head);
+    return m ? m[1] : null;
+  };
+  return { agentId: field('agent_id'), event: field('hook_event_name') };
+}
+
+/** What the restart banner needs from a call as it opens: what it does and, for a shell call, when it returns at the latest. */
+function toolCallStart(tool: string | undefined, input: unknown): ToolCallStart {
+  const detail = toolDetail(tool, input);
+  const timeoutMs = shellTimeoutMs(tool, input);
+  return { ...(detail ? { detail } : {}), ...(timeoutMs !== undefined ? { timeoutMs } : {}) };
+}
+
+/** Tools whose file_path write is an intended edit of that file. */
+const FILE_WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit']);
+/** True when a Write/Edit/MultiEdit call targets the agent's own memory.md. */
+function writesOwnMemory(tool: string | undefined, input: unknown, cwd: string | undefined | null, agentDir: string): boolean {
+  if (!tool || !FILE_WRITE_TOOLS.has(tool)) return false;
+  const raw = (input as { file_path?: unknown } | null | undefined)?.file_path;
+  if (typeof raw !== 'string' || !raw) return false;
+  const target = isAbsolute(raw) ? raw : cwd ? resolve(cwd, raw) : null;
+  return target === join(agentDir, 'memory.md');
 }
 
 /** Per-agent spacing of hook-event log lines for the high-rate tool events. */
 export const HOOK_EVENT_LOG_INTERVAL_MS = 60_000;
 const THROTTLED_HOOK_EVENTS = new Set(['PreToolUse', 'PostToolUse', 'PostToolUseFailure', 'CostSample']);
 
+type ContextWindow = { tokens: number; limit: number; ts: number };
+
+const MAX_CONSECUTIVE_ASK_BLOCKS = 3;
+/** The CLIs' own ask-the-user tools: Codex 0.172 request_user_input(_async) and agy 1.5.24
+ *  ask_question. No flag or config key removes them, but both CLIs' PreToolUse hooks fire
+ *  for them and honour a deny (probed live). */
+const BOSS_DENIED_ASK_TOOLS = new Set(['request_user_input', 'request_user_input_async', 'ask_question']);
+const BOSS_ASK_TOOL_DENY_REASON = 'Denied by Camp: the Boss does not ask Lime through this tool. '
+  + 'Put the question on the ASK ME board with ask_lime instead.';
+
+/** Repos the Boss may push from and the GitHub owners it may push to. The Bash push guard and
+ *  the Boss jail allowlist (card 2449) read this one scope. */
+export function bossPushScope(root: string, cfg: HarnessConfig | null | undefined): { repos: string[]; owners: string[] } {
+  const repos = [...new Set([
+    ...projectRepos(root),
+    ...(Array.isArray(cfg?.registeredRepos) ? cfg.registeredRepos : []),
+    ...(Array.isArray(cfg?.mergeReviewRepos) ? cfg.mergeReviewRepos : [])
+  ].filter((r): r is string => typeof r === 'string' && r.length > 0))];
+  const owners = Array.isArray(cfg?.bossPushOwners) ? cfg.bossPushOwners : ghGithubLogins(homedir());
+  return { repos, owners };
+}
+
 export class HookServer {
+  /** Consecutive bossAskMeGuard Stop blocks per agent (loop-breaker). */
+  private bossAskBlocks = new Map<string, number>();
+  /** Agents whose outbox-writing command a guard denied (lostSend.ts). */
+  readonly lostSends = new LostSendWatch();
+  /** Budgets handed to every studio hook run; a test on a starved machine widens them so a slow hook is not dropped. */
+  studioHookOptions: StudioHookOptions = {};
+  private codexBossResume: { agentId: string; sessionId: string } | null = null;
   /** agent|event → when its last hook-event line was written and how many were skipped since. */
   private hookEventLogged = new Map<string, { ts: number; suppressed: number }>();
   private server: Server | null = null;
+  // PreToolUse cannot return context without changing Antigravity's permission decision.
+  private agyAdvisories = new Map<string, { expiresAt: number; messages: Set<string> }>();
   /** agentId → the live session's transcript file, learned from hook payloads.
    *  Lets the harness read per-agent telemetry (e.g. current context size)
    *  even when several agents share one cwd. */
   private transcriptPaths = new Map<string, string>();
+  /** Each agent's tool call in flight, from PreToolUse to its end (the Boss's net-deny log names it). */
+  private inFlight = new Map<string, string>();
   /** agentId → the latest context-window accounting from the statusLine shim
    *  (current tokens + the REAL window size — 200k vs 1M, which nothing else
    *  exposes). The renderer already gets this pushed live on `hive:contextUpdate`;
    *  we also retain the last value here so a main-side read (the voice read-layer's
    *  get_agent_detail / list_agents) can report "how full is each agent's context"
    *  without depending on a renderer round-trip. */
-  private contextById = new Map<string, { tokens: number; limit: number; ts: number }>();
-  /** The goal last delivered to each agent's current session. Goals are durable
-   *  roster state, so repeating an unchanged multi-kilobyte briefing on every
-   *  prompt only bloats the transcript. One entry per agent is sufficient: an
-   *  agent has one live session, and a new session id replaces the old entry. */
-  /** agent|host|task triples already asked of boss, so a page of links sends one ask per host. */
-  private netAsked = new Set<string>();
-  private deliveredGoalByAgent = new Map<string, { sessionId: string | null; goal: string | null }>();
-
+  private contextById = new Map<string, ContextWindow>();
+  /** Claude workers' image previews; null until setImagePreviewDeps wires a resizer. */
+  private imagePreviews: ImagePreviews | null = null;
   constructor(
     private hive: HiveManager,
     private getWebContents: () => WebContents | null,
@@ -98,13 +185,18 @@ export class HookServer {
     /** Circuit breaker (Lane A #6.6b) — fed the hook-derived signals (session id,
      *  repeated identical tool calls). Optional so the server still runs without it. */
     private breaker?: CircuitBreaker,
-    /** Standing goal text for an agent (from the durable roster). Optional so
-     *  tests can omit it; when set, injected at session start and when changed. */
-    private getStandingGoal?: (agentId: string) => string | null,
-    /** Optional observer of every hook boundary (agentId, event, message, source). The
+    /** Optional observer of every hook boundary. The
      *  worker inbox-wake watchdog (workerWake.ts) feeds on this to learn when an
      *  agent is parked on a permission/HITL prompt so it never types into it. */
-    private onEvent?: (agentId: string | undefined, event: string, message: string | undefined, source?: string) => void
+    private onEvent?: (agentId: string | undefined, event: string, message: string | undefined, source?: string, sessionId?: string, poolLaunchId?: string, tool?: string, call?: ToolCallStart) => void,
+    /** undefined uses status-line data, null means the provider has no reading yet. */
+    private readContext?: (agentId: string) => ContextWindow | null | undefined,
+    private helper?: {
+      plan: (agentId: string, mode: HelperMode) => HelperPlan;
+      refusal: (agentId: string, provider: string | undefined, model: string | undefined, message: string | undefined, resetAtMs: number | undefined) => void;
+      /** One helper run's spend, for the cost ledger under the agent's card (card 2479). */
+      usage?: (agentId: string, usage: { model: string; input: number; output: number; cacheRead: number; cacheCreation: number }) => void;
+    }
   ) {}
 
   start(): void {
@@ -115,16 +207,21 @@ export class HookServer {
 
     this.server = createServer((conn) => {
       let pending = Buffer.alloc(0);
+      let handled = false;
       const rejectOversizedFrame = (bytes: number): void => {
+        const { agentId, event } = frameSender(pending);
         this.hive.appendLog({
           kind: 'hook-frame-rejected',
           reason: 'frame-too-large',
           bytes,
           limit: MAX_HOOK_FRAME_BYTES,
+          agentId,
+          event,
         });
         conn.destroy();
       };
-      conn.on('data', (chunk) => {
+      conn.on('data', async (chunk) => {
+        if (handled) return;
         pending = Buffer.concat([pending, chunk]);
         const nl = pending.indexOf(0x0a);
         if (nl === -1) {
@@ -138,12 +235,14 @@ export class HookServer {
         }
         // Hook shims send one newline-delimited request per connection and stop writing.
         // conn.end() below closes the connection after that single frame is handled.
+        handled = true;
         const frame = pending.subarray(0, nl).toString('utf8');
+        pending = Buffer.alloc(0);
         let payload: HookPayload = {};
         try { payload = JSON.parse(frame); } catch { /* ignore */ }
         let res: unknown = {};
-        try { res = this.handle(payload); } catch { res = {}; }
-        conn.end(JSON.stringify(res ?? {}));
+        try { res = await this.handle(payload); } catch { res = {}; }
+        if (!conn.destroyed) conn.end(JSON.stringify(res ?? {}));
       });
       conn.on('error', () => { /* shim hung up — ignore */ });
     });
@@ -154,6 +253,8 @@ export class HookServer {
   stop(): void {
     try { this.server?.close(); } catch { /* noop */ }
     this.server = null;
+    this.agyAdvisories.clear();
+    this.codexBossResume = null;
     const sock = this.hive.sockPath();
     try { if (sock && existsSync(sock)) rmSync(sock); } catch { /* noop */ }
   }
@@ -163,10 +264,10 @@ export class HookServer {
     return this.transcriptPaths.get(agentId);
   }
 
-  /** The latest context-window accounting for an agent (current tokens + the real
-   *  window size), or undefined if no statusLine tick has fired for it yet. */
-  contextFor(agentId: string): { tokens: number; limit: number; ts: number } | undefined {
-    return this.contextById.get(agentId);
+  /** The latest measured context-window occupancy, when available. */
+  contextFor(agentId: string): ContextWindow | undefined {
+    const reading = this.readContext?.(agentId);
+    return reading === undefined ? this.contextById.get(agentId) : reading ?? undefined;
   }
 
   /** PreToolUse deny output from the agent guard, or null to carry on. */
@@ -180,15 +281,39 @@ export class HookServer {
     const workdir = toolWorkdirOf(p.tool_input);
     const cwd = workdir === null ? p.cwd ?? null
       : isAbsolute(workdir) ? workdir : p.cwd ? resolve(p.cwd, workdir) : null;
+    const isBoss = this.hive.isGod(agentId);
+    const cfg = isBoss ? this.getConfig() : null;
+    const pushScope = isBoss ? bossPushScope(root, cfg) : null;
+    const bossPushRepos = pushScope?.repos;
+    const bossPushOwners = pushScope?.owners;
     const ctx = {
       cwd,
       home: homedir(),
       // The path variables Hive.spawn gives every agent's shell.
       env: { AGENT_ID: agentId, HIVE_ROOT: root, AGENT_DIR: join(root, 'agents', agentId) },
       deleteRoots: [join(hiveScratchRoot(), agentId), join(root, 'agents', agentId), join(root, 'research'), tmpdir()],
+      deleteFiles: verifiedKeeperOriginals(agentId, root),
+      noOverwriteFiles: protectedKeeperFiledCopies(root),
       pushRepos: [join(homedir(), '.claude')],
-      isBoss: this.hive.isGod(agentId)
+      bossPushRepos,
+      bossPushOwners,
+      isBoss
     };
+    const memoryDeny = shell !== null ? memoryInPlaceEditDeny(shell) : null;
+    if (memoryDeny) {
+      this.hive.appendLog({ kind: 'guard-deny', agentId, command, reason: memoryDeny, guard: 'memory-inplace' });
+      return this.denied(agentId, command, memoryDeny);
+    }
+    const possibleMemoryEdit = command.includes('memory.md') && /(?:>>?|\btee\b|\bsed\s+-i\b|apply_patch|\*\*\* (?:Update|Add) File:)/.test(command);
+    const conflict = possibleMemoryEdit ? memoryWriteConflict(command, ctx.env.AGENT_DIR, () => {
+      try { return readFileSync(join(root, 'log.jsonl'), 'utf8'); }
+      catch { return ''; }
+    }) : null;
+    if (conflict) {
+      const reason = `Denied by Camp: memory edit says send ${conflict.id} failed, but the delivery log contradicts it: ${JSON.stringify(conflict.row)}`;
+      this.hive.appendLog({ kind: 'guard-deny', agentId, command, reason, guard: 'memory-send-claim' });
+      return this.denied(agentId, command, reason);
+    }
     let verdict = shell !== null ? guardShellCommand(shell, ctx) : guardPatch(command, ctx);
     // Codex also runs apply_patch as a shell call, the patch in a heredoc or argv.
     if (!verdict.deny && shell !== null && /\bapply_patch\b/.test(shell) && shell.includes('*** Begin Patch')) {
@@ -198,20 +323,83 @@ export class HookServer {
       this.hive.appendLog({ kind: 'guard-override', agentId, command, reason: verdict.override });
     }
     if (!verdict.deny) return null;
-    this.hive.appendLog({ kind: 'guard-deny', agentId, command, reason: verdict.deny });
+    this.hive.appendLog({ kind: 'guard-deny', agentId, command, reason: verdict.deny, guard: verdict.guard ?? null });
+    return this.denied(agentId, command, verdict.deny);
+  }
+
+  /** The PreToolUse deny answer; a command that wrote outbox files also says they were not sent, and the loss is remembered for the agent's Stop. */
+  private denied(agentId: string, command: string, reason: string): unknown {
+    this.lostSends.note(agentId, command, Date.now());
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: denyReasonFor(reason, command) } };
+  }
+
+  /** A shell command or patch the shim had to cut to fit the frame: the guard cannot see all of it, so deny. */
+  private truncatedCommandDecisionFor(p: HookPayload): unknown {
+    if (!cutHidesCommand(p.tool_name, p.truncated)) return null;
     return {
       hookSpecificOutput: {
         hookEventName: 'PreToolUse',
         permissionDecision: 'deny',
-        permissionDecisionReason: verdict.deny
+        permissionDecisionReason: `Denied by Camp: this command is over Camp's ${MAX_HOOK_FRAME_BYTES}-byte hook limit, so the guard could not check all of it. Write the long part to a file first and run a short command.`
       }
     };
+  }
+
+  /** PreToolUse deny for the Boss calling a CLI's own ask-the-user tool: the Boss asks
+   *  Lime on the ASK ME board through ask_lime. Workers are not affected. */
+  private bossAskToolDecisionFor(agentId: string, p: HookPayload): unknown {
+    if (typeof p.tool_name !== 'string' || !BOSS_DENIED_ASK_TOOLS.has(p.tool_name)) return null;
+    if (!this.hive.isGod(agentId)) return null;
+    const reason = BOSS_ASK_TOOL_DENY_REASON;
+    this.hive.appendLog({ kind: 'guard-deny', agentId, tool: p.tool_name, reason, guard: 'boss-ask-tool' });
+    return {
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason }
+    };
+  }
+
+  /** PreToolUse deny for the Boss reading the web (card 2448): web tools and shell network tools. Runs before
+   *  the guard, so HIVE_GUARD_OVERRIDE never reaches it. Workers are not affected. */
+  private bossWebDecisionFor(agentId: string, p: HookPayload): unknown {
+    if (!this.hive.isGod(agentId)) return null;
+    const reason = bossWebDecision(p.tool_name, p.tool_input);
+    if (!reason) return null;
+    this.hive.appendLog({ kind: 'guard-deny', agentId, tool: p.tool_name, reason, guard: 'boss-web' });
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+  }
+
+  /** Card 2396: the Boss writing a task-patch or task-create into its outbox that the harness would refuse is
+   *  denied in the same turn with the reason, instead of a refusal mail that wakes it later. An edit with a
+   *  receiptId came from patch_card/create_card, whose receipt already answers in-turn. */
+  private bossTaskEditDecisionFor(agentId: string, p: HookPayload): unknown {
+    if (p.tool_name !== 'Write' || !this.hive.isGod(agentId)) return null;
+    const root = this.hive.root();
+    const input = p.tool_input as { file_path?: unknown; content?: unknown } | null | undefined;
+    if (!root || typeof input?.file_path !== 'string' || typeof input.content !== 'string') return null;
+    // A relative path is the tool's, so it is placed against the payload cwd (as guardDecision does), never Camp's own.
+    const filePath = isAbsolute(input.file_path) ? input.file_path : p.cwd ? resolve(p.cwd, input.file_path) : null;
+    if (filePath === null || dirname(resolve(filePath)) !== resolve(root, 'agents', agentId, 'outbox')) return null;
+    let parsed: unknown;
+    try { parsed = JSON.parse(input.content); } catch { return null; }
+    if (!parsed || typeof parsed !== 'object') return null;
+    const msg = parsed as { to?: unknown; act?: unknown; body?: unknown; receiptId?: unknown };
+    if (msg.to !== 'harness' || (msg.act !== 'task-patch' && msg.act !== 'task-create') || msg.receiptId !== undefined) return null;
+    const preview = this.hive.previewTaskMessage(agentId, msg.act, msg.body);
+    if (preview.ok) return null;
+    const tool = msg.act === 'task-create' ? 'create_card' : 'patch_card';
+    const reason = `The harness would refuse this ${msg.act}: ${preview.reason ?? 'refused'}. Fix it and write it again, or send it with ${tool}.`;
+    this.hive.appendLog({ kind: 'guard-deny', agentId, tool: p.tool_name, reason, guard: 'boss-task-edit' });
+    return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } };
+  }
+
+  /** The merge reviewer, always jailed (card 2932); test hives may lack the method. */
+  private reviewerId(): string | undefined {
+    return this.hive.reviewerId?.();
   }
 
   /** PreToolUse deny for a jailed agent's raw `agy -p` or gemini-3.1-pro (main/agyGuard.ts),
    *  or `flatpak run org.blender.Blender` (main/blenderGuard.ts). */
   private jailShellDecisionFor(agentId: string, p: HookPayload): unknown {
-    if (!isJailed(this.getConfig(), agentId)) return null;
+    if (!isJailed(this.getConfig(), agentId, this.hive.isReviewerAgent?.(agentId) ? agentId : this.reviewerId())) return null;
     const command = shellCommandOf(p.tool_name, p.tool_input);
     const deny = command === null ? null : agyGuardDeny(command) ?? blenderGuardDeny(command);
     if (deny === null) return null;
@@ -224,50 +412,73 @@ export class HookServer {
   /** PreToolUse deny for a jailed agent fetching a host off its card's allowlist
    *  (main/netAllow.ts). The list is read per call, so a grant applies at once. */
   private netDecisionFor(agentId: string, p: HookPayload): unknown {
-    if (!isJailed(this.getConfig(), agentId)) return null;
+    if (!isJailed(this.getConfig(), agentId, this.hive.isReviewerAgent?.(agentId) ? agentId : this.reviewerId())) return null;
     const { allow, taskId } = this.jailAllow(agentId);
     const d = netDecision({ toolName: p.tool_name, input: p.tool_input, allow, taskId });
     if (!d.deny) return null;
     this.hive.appendLog({ kind: 'net-deny', agentId, tool: p.tool_name, hosts: d.blocked, taskId });
-    for (const host of d.blocked) this.askBossForHost(agentId, host, taskId, `tool ${p.tool_name ?? 'unknown'}`);
     return {
       hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: d.deny }
     };
   }
 
-  /** A jailed agent's allowlist: config.netAllowDefault plus its doing cards' netAllow. */
+  /** Wires the image resizer behind Claude workers' image previews (Electron nativeImage in production). */
+  setImagePreviewDeps(deps: { resize: ImageResize }): void {
+    this.imagePreviews = new ImagePreviews(deps);
+  }
+
+  /** The command of an agent's tool call in flight (its last PreToolUse), or undefined between calls. */
+  inFlightCommand(agentId: string): string | undefined {
+    return this.inFlight.get(agentId);
+  }
+
+  /** A jailed agent's allowlist: config.netAllowDefault, the judge hosts on an art card,
+   *  and its doing cards' netAllow. */
   jailAllow(agentId: string): { allow: string[]; taskId: string } {
     const cfg = this.getConfig();
-    const ledger = this.hive.tasks() as { tasks?: Array<{ id?: unknown; status?: unknown; assignee?: unknown; netAllow?: unknown }> };
+    const ledger = this.hive.tasks() as { tasks?: Array<{ id?: unknown; status?: unknown; assignee?: unknown; netAllow?: unknown; kind?: unknown }> };
     const doing = (ledger.tasks ?? []).filter((t) => t.status === 'doing' && t.assignee === agentId && typeof t.id === 'string');
     const allow = [
       ...(Array.isArray(cfg.netAllowDefault) ? cfg.netAllowDefault : []),
+      ...(doing.some((t) => isArtWorkKind(t.kind)) ? AGY_JUDGE_NET_HOSTS : []),
       ...doing.flatMap((t) => Array.isArray(t.netAllow) ? t.netAllow.filter((h): h is string => typeof h === 'string') : [])
     ];
     const taskId = doing.length ? doing.map((t) => t.id as string).join(', ') : '(no doing card)';
     return { allow, taskId };
   }
 
-  /** One boss request per agent, host and task. `via` names the tool or the jail proxy. */
-  askBossForHost(agentId: string, host: string, taskId: string, via: string): void {
-    const key = `${agentId}|${host}|${taskId}`;
-    if (this.netAsked.has(key)) return;
-    this.netAsked.add(key);
-    this.hive.send({
-      to: 'boss',
-      act: 'request',
-      subject: `Net allow: ${host} for ${taskId}`,
-      body: `${agentId} tried to reach ${host} (${via}) on task ${taskId}, and it is not on the card's allowlist. `
-        + `To grant it, task-patch ${taskId} with netAllow including "${host}" (a domain also covers its subdomains). Otherwise no action is needed.`
-    }, 'harness');
-  }
-
-  private handle(p: HookPayload): unknown {
+  private async handle(p: HookPayload): Promise<unknown> {
     const agentId = p.agent_id ?? undefined;
     const event = p.hook_event_name ?? 'Unknown';
-    this.onEvent?.(agentId, event, p.message, p.source);
+    if (event === 'HelperCandidates') return agentId && this.helper ? this.helper.plan(agentId, p.helper_mode === 'run' ? 'run' : 'read') : { candidates: [] };
+    if (event === 'HelperUsage') {
+      if (agentId) this.helper?.usage?.(agentId, { model: p.model ?? '', input: p.input ?? 0, output: p.output ?? 0, cacheRead: p.cache_read ?? 0, cacheCreation: p.cache_creation ?? 0 });
+      return {};
+    }
+    if (event === 'HelperRefusal') {
+      if (agentId) this.helper?.refusal(agentId, p.provider, p.model, p.message, p.reset_at_ms);
+      return {};
+    }
+    const poolLaunchId = event === 'SessionStart' && typeof p.pool_launch_id === 'string' ? p.pool_launch_id : undefined;
+    this.onEvent?.(agentId, event, p.message ?? (event === 'Stop' ? p.last_assistant_message : undefined), p.source, p.session_id, poolLaunchId, p.tool_name, event === 'PreToolUse' ? toolCallStart(p.tool_name, p.tool_input) : undefined);
     if (agentId && typeof p.transcript_path === 'string' && p.transcript_path) {
       this.transcriptPaths.set(agentId, p.transcript_path);
+    }
+    if (agentId && event === 'PreToolUse') {
+      const command = shellCommandOf(p.tool_name, p.tool_input) ?? p.tool_name;
+      if (command) this.inFlight.set(agentId, command); else this.inFlight.delete(agentId);
+    } else if (agentId && (event === 'PostToolUse' || event === 'PostToolUseFailure' || event === 'Stop' || event === 'SessionStart')) {
+      this.inFlight.delete(agentId);
+    }
+    // A Write/Edit of the agent's own memory.md is an intended change: the backstop holds off while it runs
+    // and takes its result as the new last-good copy (card 2204).
+    if (agentId && p.tool_name && FILE_WRITE_TOOLS.has(p.tool_name)
+        && (event === 'PreToolUse' || event === 'PostToolUse' || event === 'PostToolUseFailure')) {
+      const hiveRoot = this.hive.root();
+      const agentDir = hiveRoot ? join(hiveRoot, 'agents', agentId) : null;
+      if (agentDir && writesOwnMemory(p.tool_name, p.tool_input, p.cwd, agentDir)) {
+        if (event === 'PreToolUse') memoryWriteStarted(agentDir); else memoryWriteEnded(agentDir);
+      }
     }
 
     // Status-line payloads carry the session's EXACT context accounting —
@@ -301,6 +512,9 @@ export class HookServer {
       return {};
     }
     this.logHookEvent(agentId, event);
+    if (Array.isArray(p.truncated) && p.truncated.length) {
+      this.hive.appendLog({ kind: 'hook-frame-truncated', agentId: agentId ?? null, event, tool: p.tool_name ?? null, fields: p.truncated });
+    }
 
     // 7C.3 — a graceful operator HALT overrides everything (incl. the inbox
     // drain below): stop the agent CLEANLY at this hook boundary rather than
@@ -371,9 +585,43 @@ export class HookServer {
       this.breaker?.recordCompactEnd(agentId);
     }
 
+    if (agentId && (event === 'UserPromptSubmit' || event === 'PreToolUse'
+      || event === 'PostToolUse' || event === 'PostToolUseFailure')) {
+      this.bossAskBlocks.delete(agentId);
+    }
+
     if ((event === 'Stop' || event === 'SubagentStop') && agentId) {
       // Respect any upstream Stop hook that already re-entered this boundary.
       if (p.stop_hook_active) { this.emit(agentId, event, p); return {}; }
+      if (event === 'Stop' && this.hive.isGod(agentId)) {
+        const block = checkBossStopGuard({
+          hiveRoot: this.hive.root(),
+          transcriptPath: p.transcript_path,
+          lastAssistantMessage: p.last_assistant_message
+        });
+        if (block) {
+          // Loop-breaker: a false positive must not trap the Boss forever.
+          const n = (this.bossAskBlocks.get(agentId) ?? 0) + 1;
+          const continuationLimit = block.continuationLimit ?? MAX_CONSECUTIVE_ASK_BLOCKS;
+          if (n <= continuationLimit) {
+            this.bossAskBlocks.set(agentId, n);
+            this.emit(agentId, event, p, true);
+            return block;
+          }
+          this.bossAskBlocks.delete(agentId);
+          console.warn(`[hooks] bossAskMeGuard: releasing ${agentId} after ${continuationLimit} consecutive blocks`);
+        } else {
+          this.bossAskBlocks.delete(agentId);
+        }
+      }
+      const stopProvider = this.hive.agentProvider?.(agentId) ?? p.provider ?? 'claude';
+      if (event === 'Stop' && stopProvider !== 'claude') {
+        const studioStop = await runStudioHooks('Stop', p, this.studioHookOptions);
+        if (studioStop?.decision === 'block') {
+          this.emit(agentId, event, p, true);
+          return studioStop.response;
+        }
+      }
       // Never turn unread hive mail into a forced continuation at Stop. That old
       // path bypassed terminal-draft/HITL safety and could spend credits while a
       // user was answering a question. Inbox files remain durable; the renderer
@@ -403,12 +651,52 @@ export class HookServer {
       }
     }
 
+    const agySession = p.provider === 'antigravity' && agentId && p.session_id
+      ? JSON.stringify([agentId, p.session_id]) : null;
+    if (event === 'PreInvocation' && agySession) {
+      const pending = this.agyAdvisories.get(agySession);
+      this.agyAdvisories.delete(agySession);
+      if (pending && pending.expiresAt > Date.now()) {
+        this.emit(agentId, event, p);
+        return { hookSpecificOutput: { hookEventName: event, additionalContext: [...pending.messages].join('\n\n') } };
+      }
+    }
+
     // Hard denies (hive-sandbox-1): no git push, no delete outside the agent's own
     // scratch, hive folder, hive research or temp. Covers Codex too: its shell
     // tools reach this same server through the cth-hook shim.
+    if (event === 'PreToolUse' && !agentId) discardShimSaves(p.saved_output);
     if (event === 'PreToolUse' && agentId) {
-      const denied = this.guardDecision(agentId, p) ?? this.jailShellDecisionFor(agentId, p) ?? this.netDecisionFor(agentId, p);
+      const denied = this.truncatedCommandDecisionFor(p) ?? this.bossAskToolDecisionFor(agentId, p) ?? this.bossWebDecisionFor(agentId, p) ?? this.bossTaskEditDecisionFor(agentId, p) ?? this.guardDecision(agentId, p) ?? this.jailShellDecisionFor(agentId, p) ?? this.netDecisionFor(agentId, p);
       if (denied) { this.emit(agentId, event, p); return denied; }
+      const provider = this.hive.agentProvider?.(agentId) ?? p.provider ?? 'claude';
+      if (provider !== 'claude' || this.hive.isGod(agentId)) discardShimSaves(p.saved_output);
+      if (provider !== 'claude') {
+        const studio = await runStudioHooks('PreToolUse', { ...p, engine: provider }, this.studioHookOptions);
+        if (studio?.decision === 'deny') {
+          this.hive.appendLog({ kind: 'guard-deny', agentId, tool: p.tool_name, reason: studio.reason, guard: studio.script ?? null });
+          this.emit(agentId, event, p);
+          return studio.response;
+        }
+        if (studio?.decision === 'context') {
+          this.emit(agentId, event, p);
+          if (p.provider === 'antigravity') {
+            if (agySession && studio.additionalContext) this.deferAgyAdvisory(agySession, studio.additionalContext);
+            return {};
+          }
+          return studio.response;
+        }
+      }
+      // A Claude worker's first Read of a large image gets a scaled preview (card 2395).
+      if (provider === 'claude' && p.tool_name === 'Read' && !this.hive.isGod(agentId)) {
+        const preview = this.imagePreviews?.decide(p) ?? capSpillRead(p);
+        if (preview) {
+          this.emit(agentId, event, p);
+          // No permissionDecision: updatedInput swaps the path on its own, and deny rules and
+          // other hooks' denies still apply (checked live on claude 2.1.339, card 2395 r4).
+          return { hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput: preview.updatedInput, additionalContext: preview.additionalContext } };
+        }
+      }
     }
 
     // 7C.2 — mid-run steering: inject queued operator guidance as context on the
@@ -420,6 +708,21 @@ export class HookServer {
       steer = this.control.takeSteer(agentId) ?? null;
     }
 
+    let studioPostContext: string | null = null;
+    // A Claude worker's long REPL or Bash output part reaches it as head + tail + file path (card 2395).
+    let updatedToolOutput: Record<string, unknown> | null = null;
+    if (event === 'PostToolUse' && !agentId) discardShimSaves(p.saved_output);
+    if (event === 'PostToolUse' && agentId) {
+      const provider = this.hive.agentProvider?.(agentId) ?? p.provider ?? 'claude';
+      if (provider !== 'claude' || this.hive.isGod(agentId)) discardShimSaves(p.saved_output);
+      if (provider !== 'claude') {
+        const studio = await runStudioHooks('PostToolUse', p, this.studioHookOptions);
+        if (studio?.additionalContext) studioPostContext = studio.additionalContext;
+      } else if (!this.hive.isGod(agentId)) {
+        updatedToolOutput = excerptToolOutput(p, { fallbackDir: join(tmpdir(), TOOL_OUTPUT_DIR, agentId.replace(/[^A-Za-z0-9_-]/g, '_')) });
+      }
+    }
+
     // Keep god's roster CURRENT. fleet.json is always fresh on disk, but god's
     // context is not: after a restart it resumes a transcript describing the old
     // floor and messages agents that are long gone. Push the live roster in as
@@ -428,46 +731,37 @@ export class HookServer {
     // God-only and one line — every other agent is unaffected.
     const wantsRoster = (event === 'SessionStart' || event === 'UserPromptSubmit')
       && !!agentId && this.hive.isGod(agentId);
-    // Hand the roster the LIVE context-window occupancy (contextById) so each
+    // Hand the roster the LIVE context-window occupancy so each
     // agent line can carry a `ctx NN%` — god then sees whose context is nearly
     // full when it routes work, instead of guessing from cumulative token spend.
     const roster = wantsRoster
       ? this.hive.rosterContext((id) => this.contextFor(id))
       : null;
 
-    // Standing goal (hire Briefing) — durable roster field, re-read every cycle so
-    // an Edit Agent save is picked up on the next UserPromptSubmit without
-    // restarting the worker. Deliver it once at SessionStart, then only when its
-    // value changes; repeating an unchanged briefing on every prompt can make it
-    // one of the largest elements in a long transcript. Kept out of
-    // --append-system-prompt (volatile-free cache invariant); lives on the live
-    // hook channel instead.
-    const wantsGoal = (event === 'SessionStart' || event === 'UserPromptSubmit') && !!agentId;
-    const goalRaw = wantsGoal ? (this.getStandingGoal?.(agentId) ?? null) : null;
-    let goal: string | null = null;
-    if (wantsGoal) {
-      const sessionId = p.session_id ?? null;
-      const delivered = this.deliveredGoalByAgent.get(agentId);
-      const newSession = !delivered || delivered.sessionId !== sessionId;
-      const changed = !!delivered && delivered.sessionId === sessionId && delivered.goal !== goalRaw;
-      if (event === 'SessionStart' || newSession || changed) {
-        this.deliveredGoalByAgent.set(agentId, { sessionId, goal: goalRaw });
-        if (goalRaw) {
-          goal = `<goal>\n${goalRaw}\n</goal>`;
-        } else if (changed && delivered?.goal) {
-          // Silence would leave the old briefing alive in the model's context.
-          // Explicitly revoke it when the operator clears the durable field.
-          goal = '<goal>\n[Cleared by the operator. Stop following the previous standing goal.]\n</goal>';
+    let compactResume: string | null = null;
+    if (agentId && p.session_id && this.hive.isGod(agentId)
+        && (this.hive.agentProvider?.(agentId) ?? p.provider) === 'codex') {
+      if (event === 'PostCompact') {
+        this.codexBossResume = { agentId, sessionId: p.session_id };
+      } else if (event === 'UserPromptSubmit' && p.prompt?.trim() && !isCompactionCommand(p.prompt)
+          && this.codexBossResume?.agentId === agentId && this.codexBossResume.sessionId === p.session_id) {
+        const root = this.hive.root();
+        if (root) {
+          compactResume = bossCompactResumeText(join(root, 'agents', agentId));
+          this.codexBossResume = null;
+          this.hive.appendLog({ kind: 'compact-resume', agentId, delivery: 'next-prompt' });
         }
       }
     }
 
-    if (steer || roster || goal) {
+    if (steer || roster || studioPostContext || compactResume || updatedToolOutput) {
       this.emit(agentId, event, p);
+      const additionalContext = [roster, steer, studioPostContext, compactResume].filter(Boolean).join('\n\n');
       return {
         hookSpecificOutput: {
           hookEventName: event,
-          additionalContext: [roster, goal, steer].filter(Boolean).join('\n\n')
+          ...(additionalContext ? { additionalContext } : {}),
+          ...(updatedToolOutput ? { updatedToolOutput } : {})
         }
       };
     }
@@ -487,6 +781,20 @@ export class HookServer {
     // Forward everything else to the renderer so avatars reflect real activity.
     this.emit(agentId, event, p);
     return {};
+  }
+
+  private deferAgyAdvisory(session: string, message: string): void {
+    const now = Date.now();
+    const pending = this.agyAdvisories.get(session);
+    const messages = pending && pending.expiresAt > now ? pending.messages : new Set<string>();
+    if (messages.size < MAX_AGY_ADVISORIES_PER_SESSION) messages.add(message);
+    // Refresh insertion order so an abandoned conversation is evicted first.
+    this.agyAdvisories.delete(session);
+    this.agyAdvisories.set(session, { expiresAt: now + AGY_ADVISORY_TTL_MS, messages });
+    if (this.agyAdvisories.size > MAX_AGY_ADVISORY_SESSIONS) {
+      const oldest = this.agyAdvisories.keys().next();
+      if (!oldest.done) this.agyAdvisories.delete(oldest.value);
+    }
   }
 
   /** Fire a native desktop notification — gated on the user's `notifications`

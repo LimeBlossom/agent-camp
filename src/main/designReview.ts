@@ -1,0 +1,170 @@
+/**
+ * Card 2228: Camp's review of a design step's table. A design stepDone records designReview pending (taskPatch.ts);
+ * this runs the merge-review reviewer on the table with a design prompt, then finishes the step and advances to tests
+ * on a clean review, or sends the step back to the worker on a blocking finding. No Boss turn on either path.
+ */
+import { spawnSync } from 'node:child_process';
+import { parseReview } from './mergeReview';
+import { branchChangedFiles } from './approvedMerge';
+import { cardSteps, currentStep, type CurrentStep } from '../shared/cardSteps';
+import type { DesignRow } from '../shared/designTable';
+
+type Raw = Record<string, unknown>;
+const isRaw = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/** Card 3437: `round` counts the reviews of this design (1 when absent, as stored before 3437); priorFindings and
+ *  priorRows are the previous round's, so the reviewer can tell a gap it could have seen from one on a new row.
+ *  followUp names the card the harness filed for findings outside this card's scope. */
+export interface DesignReviewState { state: 'pending' | 'passed' | 'blocking' | 'failed'; step: number; rows: DesignRow[]; summary?: string; requestedAt: string; at?: string; findings?: string[]; reason?: string; round?: number; priorFindings?: string[]; priorRows?: DesignRow[]; followUp?: string }
+export interface DesignReviewJob { cardId: string; prompt: string; brief: string; rows: DesignRow[] }
+
+export interface DesignReviewDeps {
+  now: () => number;
+  card: (id: string) => Raw | null;
+  runReview: (job: DesignReviewJob) => Promise<{ ok: boolean; stdout: string }>;
+  patchCard: (id: string, fields: Raw) => void;
+  /** Sends the step back to the worker like a merge-review send-back. */
+  sendBack: (cardId: string, agentId: string, subject: string, body: string) => { ok: boolean; reason?: string };
+  advance: (agentId: string, cardId: string, from: CurrentStep, to: CurrentStep) => Promise<unknown> | void;
+  tell: (agentId: string, cardId: string, text: string) => void;
+  notifyBoss: (subject: string, body: string) => void;
+  ledger: (row: Raw) => void;
+  /** Files one follow-up card holding the findings outside this card's scope. */
+  fileFollowUp: (cardId: string, findings: string[]) => { ok: boolean; cardId?: string; reason?: string };
+}
+
+/** Card 3437: the last round in which a "new" finding (on a row or path the previous table did not have) still
+ *  sends the design back; from the next round it goes to the follow-up card, so the review converges. */
+export const DESIGN_NEW_SCOPE_LAST_ROUND = 2;
+
+const BRIEF_CAP_CHARS = 20_000;
+const FINDINGS_SHOWN = 10;
+
+const tableOf = (rows: readonly DesignRow[]): string =>
+  ['| State | Path | Test |', '|---|---|---|', ...rows.map((r) => `| ${r.state} | ${r.path} | ${r.test} |`)].join('\n');
+
+export function designReviewPrompt(cardId: string, brief: string, rows: readonly DesignRow[], prior: { round?: number; priorFindings?: readonly string[]; priorRows?: readonly DesignRow[] } = {}): string {
+  const round = prior.round ?? 1;
+  const previous = round > 1 ? [
+    '', `Previous round's findings:`, ...(prior.priorFindings ?? []).map((f, i) => `${i + 1}. ${f}`),
+    '', `Previous round's table:`, tableOf(prior.priorRows ?? []),
+  ] : [];
+  return [
+    `Review the design table of card ${cardId} before any test is written (round ${round} of this design's review). The card adds stored state or a lifecycle path; the table lists each state it stores, every path that reads or clears it, and the test that will cover that path.`,
+    'Judge the rows against the paths the fix changes. Blocking findings: a missing path (a way the state is set, read or cleared that has no row, especially the declined, failed, escalated, reassigned, closed and infra-unknown paths, and a Camp restart); state that can outlive what it was computed for (a stored value still trusted after the input it was computed from changed); a path with no test, or a test name that would not exercise the path.',
+    'Wording, naming and rows that are fine are not findings. The working directory may hold no code; judge the table and the brief.',
+    `Give every finding a "scope" field: "fix" for a gap on a path the fix changes that the previous round's table already had (or any gap in round 1 that is not outside); "new" for a gap on a row or path the previous round's table did not have; "outside" for a path the card's fix does not change. Outside findings, and new ones after round ${DESIGN_NEW_SCOPE_LAST_ROUND}, go to a follow-up card instead of back to the worker.`,
+    '', 'Table:', tableOf(rows), ...previous, '', 'Card brief:', brief.slice(0, BRIEF_CAP_CHARS),
+  ].join('\n');
+}
+
+export function createDesignReview(deps: DesignReviewDeps) {
+  const running = new Set<string>();
+
+  async function run(cardId: string): Promise<void> {
+    if (running.has(cardId)) return;
+    const c = deps.card(cardId);
+    const dr = c && isRaw(c.designReview) ? (c.designReview as unknown as DesignReviewState) : undefined;
+    if (!c || !dr || dr.state !== 'pending' || c.status === 'done') return;
+    running.add(cardId);
+    try { await review(cardId, c, dr); } finally { running.delete(cardId); }
+  }
+
+  async function review(cardId: string, c: Raw, dr: DesignReviewState): Promise<void> {
+    const assignee = String(c.assignee ?? '');
+    const brief = typeof c.brief === 'string' ? c.brief : '';
+    let out: { ok: boolean; stdout: string } | undefined;
+    let error = '';
+    try { out = await deps.runReview({ cardId, prompt: designReviewPrompt(cardId, brief, dr.rows, dr), brief, rows: dr.rows }); }
+    catch (e) { error = (e as Error)?.message ?? String(e); }
+    const at = new Date(deps.now()).toISOString();
+    const cur = deps.card(cardId);
+    const curDr = cur && isRaw(cur.designReview) ? (cur.designReview as unknown as DesignReviewState) : undefined;
+    // The worker sent a new table while this one ran: the newer review owns the card.
+    if (!cur || !curDr || curDr.requestedAt !== dr.requestedAt || curDr.state !== 'pending') {
+      deps.ledger({ kind: 'design-review-discarded', card: cardId, why: 'replaced' });
+      return;
+    }
+    if (cur.status === 'done' || String(cur.assignee ?? '') !== assignee) {
+      // Nobody is waiting on this result; a new assignee sends the design stepDone again.
+      deps.patchCard(cardId, { designReview: { ...dr, state: 'failed', at, reason: cur.status === 'done' ? 'the card closed while the review ran' : 'the card was reassigned while the review ran' } });
+      deps.ledger({ kind: 'design-review-discarded', card: cardId, why: cur.status === 'done' ? 'closed' : 'reassigned' });
+      return;
+    }
+    const parsed = out?.ok ? parseReview(out.stdout) : undefined;
+    if (!out?.ok || !parsed || !parsed.text) {
+      const reason = error || (out ? `the reviewer ended without a review: ${out.stdout.slice(0, 200)}` : 'the reviewer did not run');
+      deps.patchCard(cardId, { designReview: { ...dr, state: 'failed', at, reason } });
+      deps.tell(assignee, cardId, `The design review of ${cardId} could not run (${reason}). Send the design stepDone again to queue a new review.`);
+      deps.ledger({ kind: 'design-review', card: cardId, state: 'failed', reason });
+      return;
+    }
+    const round = dr.round ?? 1;
+    const blockingItems = parsed.items.filter((i) => i.severity === 'blocking');
+    const deferred = (i: { scope?: string }) => i.scope === 'outside' || (i.scope === 'new' && round > DESIGN_NEW_SCOPE_LAST_ROUND);
+    const blocking = blockingItems.filter((i) => !deferred(i)).map((i) => i.text);
+    const toFollow = blockingItems.filter(deferred).map((i) => i.text);
+    const followUp = toFollow.length ? fileFollowUp(cardId, toFollow) : undefined;
+    const withFollow = followUp ? { followUp } : {};
+    if (blocking.length) {
+      deps.patchCard(cardId, { designReview: { ...dr, state: 'blocking', at, findings: blocking, ...withFollow } });
+      const subject = `Design review: ${cardId} needs changes`;
+      const body = `Camp's design review found gaps in the design table of ${cardId}. Fix the table in the brief (briefAppend a revised State | Path | Test table), then send the design stepDone again:\n${blocking.slice(0, FINDINGS_SHOWN).map((t, i) => `${i + 1}. ${t}`).join('\n')}${followUp ? `\nFindings outside this card's scope went to follow-up card ${followUp}; add no rows for them.` : ''}`;
+      const sent = deps.sendBack(cardId, assignee, subject, body);
+      if (!sent.ok) {
+        deps.patchCard(cardId, { designReview: { ...dr, state: 'blocking', at, findings: blocking, ...withFollow, reason: `send-back refused: ${sent.reason ?? 'unknown'}` } });
+        deps.notifyBoss(`Design review send-back refused on ${cardId}`, `The design review of ${cardId} has blocking findings, but sending the step back to ${assignee} was refused (${sent.reason ?? 'unknown'}), so nothing moves the card:\n${blocking.slice(0, FINDINGS_SHOWN).join('\n')}`);
+      }
+      deps.ledger({ kind: 'design-review', card: cardId, state: 'blocking', findings: blocking.length, sentBack: sent.ok });
+      return;
+    }
+    const before = cur;
+    const steps = cardSteps(before);
+    const step = steps[dr.step - 1];
+    const prior = Array.isArray(before.stepsDone) ? before.stepsDone : [];
+    const stepsDone = [...prior, { step: dr.step, title: step?.title ?? 'design', ...(step?.kind ? { kind: step.kind } : {}), summary: dr.summary ?? 'design table reviewed', by: 'harness', at }];
+    const from = currentStep(before);
+    deps.patchCard(cardId, { designReview: { ...dr, state: 'passed', at, ...withFollow }, stepsDone });
+    deps.ledger({ kind: 'design-review', card: cardId, state: 'passed', ...withFollow });
+    const after = deps.card(cardId) ?? { ...before, stepsDone };
+    const to = currentStep(after);
+    if (to.number !== from.number) await deps.advance(assignee, cardId, from, to);
+  }
+
+  /** The follow-up card's id, or undefined when filing was refused (the Boss then gets the findings). */
+  function fileFollowUp(cardId: string, findings: string[]): string | undefined {
+    let r: { ok: boolean; cardId?: string; reason?: string };
+    try { r = deps.fileFollowUp(cardId, findings); } catch (e) { r = { ok: false, reason: (e as Error)?.message ?? String(e) }; }
+    if (r.ok && r.cardId) return r.cardId;
+    deps.notifyBoss(`Design review follow-up not filed for ${cardId}`, `The design review of ${cardId} found gaps outside its scope, but filing the follow-up card was refused (${r.reason ?? 'unknown'}). File them yourself:\n${findings.slice(0, FINDINGS_SHOWN).map((t, i) => `${i + 1}. ${t}`).join('\n')}`);
+    deps.ledger({ kind: 'design-review-followup-refused', card: cardId, reason: r.reason ?? 'unknown', findings: findings.length });
+    return undefined;
+  }
+
+  /** Reviews a Camp restart left pending. */
+  async function resumePending(cards: readonly unknown[]): Promise<void> {
+    for (const c of cards) {
+      if (isRaw(c) && isRaw(c.designReview) && c.designReview.state === 'pending' && c.status !== 'done' && typeof c.id === 'string') await run(c.id);
+    }
+  }
+
+  return { run, resumePending };
+}
+
+export type DesignReview = ReturnType<typeof createDesignReview>;
+
+const TEST_FILE = /(^|\/)(test|tests|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
+const TEST_TITLE = /\b(?:test|it|describe)(?:\.\w+)?\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
+
+/** The test titles in the test files the branch changes, read at `head`; undefined when git cannot say. */
+export function branchTestTitles(worktree: string, branch: string, head: string): string[] | undefined {
+  let files: string[];
+  try { files = branchChangedFiles(worktree, branch, head); } catch { return undefined; }
+  const titles: string[] = [];
+  for (const f of files.filter((p) => TEST_FILE.test(p))) {
+    const r = spawnSync('git', ['show', `${head}:${f}`], { cwd: worktree, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (r.status !== 0) continue; // deleted at head
+    for (const m of r.stdout.matchAll(TEST_TITLE)) titles.push(m[2]);
+  }
+  return titles;
+}

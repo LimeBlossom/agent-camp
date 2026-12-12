@@ -327,6 +327,13 @@ canvas, img, svg { image-rendering: pixelated; image-rendering: crisp-edges; }
   box-shadow: inset 0 0 0 1px var(--cth-ink-100);
   border-radius: 2px;
 }
+/* An image's written alt text, shown under it as its label (card 2220): an A/B
+   decision is unanswerable when the options are only told apart by alt text. */
+.cth-md-preview .cth-md-figure { display: block; margin: 0.6em 0; }
+.cth-md-preview .cth-md-figure .cth-md-image { margin: 0; }
+.cth-md-preview .cth-md-caption {
+  display: block; margin-top: 0.3em; font-weight: 600; color: var(--cth-ink-500);
+}
 .cth-md-preview .cth-md-img {
   display: inline-block; padding: 2px 8px; font-size: 12px;
   background: var(--cth-cream-200); box-shadow: inset 0 0 0 1px var(--cth-ink-100);

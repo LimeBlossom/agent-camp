@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * TDD Contract & Failing Tests: dependsOn enforcement for Camp tasks.
+ * TDD Contract & Failing Tests: dependsOn enforcement for Poke Camp tasks.
  *
  * Card: camp-depends-on-enforce
  *
@@ -24,8 +24,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-delete process.env.HIVE_ROOT; // validate projects against the bundled list, not the ambient hive
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const rmTree = require('../test-support/rm-tree.cjs');
 
 // Load module contracts
 const {
@@ -45,7 +48,7 @@ const card = (id, status = 'todo', extra = {}) => ({
   id,
   title: `Task ${id}`,
   status,
-  assignee: 'willow',
+  assignee: 'snivy',
   dependsOn: [],
   ...extra
 });
@@ -179,7 +182,7 @@ test('task-create: refuses unknown dependency IDs', () => {
   const tasks = [card('existing', 'done')];
   const body = {
     title: 'New card',
-    assignee: 'willow',
+    assignee: 'snivy',
     dependsOn: ['ghost-task']
   };
   const plan = planTaskMessage({
@@ -201,7 +204,7 @@ test('task-create: refuses dependency cycle', () => {
   const body = {
     id: 'task-b',
     title: 'Task B',
-    assignee: 'willow',
+    assignee: 'snivy',
     dependsOn: ['task-a']
   };
   const plan = planTaskMessage({
@@ -220,8 +223,8 @@ test('task-create: accepts valid dependencies and preserves todo status for auto
   const tasks = [card('proposal', 'doing')];
   const body = {
     id: 'mockup',
-    title: 'Alpha mound mockup',
-    assignee: 'willow',
+    title: 'WWR mound mockup',
+    assignee: 'snivy',
     dependsOn: ['proposal'],
     status: 'todo'
   };
@@ -275,14 +278,14 @@ test('task-patch: refuses invalid dependency changes (missing ID and cycle)', ()
 test('task-patch: refuses moving to doing while dependencies are not done', () => {
   const tasks = [
     card('proposal', 'todo'),
-    card('mockup', 'todo', { assignee: 'willow', dependsOn: ['proposal'] })
+    card('mockup', 'todo', { assignee: 'snivy', dependsOn: ['proposal'] })
   ];
 
   // Worker attempt refused
   const workerPlan = planTaskMessage({
     act: 'task-patch',
     body: { id: 'mockup', status: 'doing' },
-    sender: 'willow',
+    sender: 'snivy',
     isBoss: false,
     tasks,
     now: '2026-11-05T12:00:00Z'
@@ -305,12 +308,12 @@ test('task-patch: refuses moving to doing while dependencies are not done', () =
   // When proposal is marked done, worker can move to doing
   const tasksDone = [
     card('proposal', 'done'),
-    card('mockup', 'todo', { assignee: 'willow', dependsOn: ['proposal'] })
+    card('mockup', 'todo', { assignee: 'snivy', dependsOn: ['proposal'] })
   ];
   const okPlan = planTaskMessage({
     act: 'task-patch',
     body: { id: 'mockup', status: 'doing' },
-    sender: 'willow',
+    sender: 'snivy',
     isBoss: false,
     tasks: tasksDone,
     now: '2026-11-05T12:00:00Z'
@@ -323,31 +326,31 @@ test('task-patch: refuses moving to doing while dependencies are not done', () =
 
 test('dormantWakeReason: suppresses wake when todo card has open dependencies', () => {
   const tasks = [
-    card('proposal', 'doing', { assignee: 'hazel' }),
-    card('mockup', 'todo', { assignee: 'willow', dependsOn: ['proposal'] })
+    card('proposal', 'doing', { assignee: 'grookey' }),
+    card('mockup', 'todo', { assignee: 'snivy', dependsOn: ['proposal'] })
   ];
 
-  // Willow must NOT wake because mockup depends on unfinished proposal
-  const reasonBefore = dormantWakeReason('willow', tasks, []);
+  // Snivy must NOT wake because mockup depends on unfinished proposal
+  const reasonBefore = dormantWakeReason('snivy', tasks, []);
   assert.equal(reasonBefore, null, 'dormant agent must stay asleep when dependencies are open');
 
-  // Once proposal is done, Willow auto-wakes on mockup without card status mutation
+  // Once proposal is done, Snivy auto-wakes on mockup without card status mutation
   const tasksAfter = [
-    card('proposal', 'done', { assignee: 'hazel' }),
-    card('mockup', 'todo', { assignee: 'willow', dependsOn: ['proposal'] })
+    card('proposal', 'done', { assignee: 'grookey' }),
+    card('mockup', 'todo', { assignee: 'snivy', dependsOn: ['proposal'] })
   ];
-  const reasonAfter = dormantWakeReason('willow', tasksAfter, []);
+  const reasonAfter = dormantWakeReason('snivy', tasksAfter, []);
   assert.deepEqual(reasonAfter, { taskIds: ['mockup'], messageIds: [] }, 'auto-releases to wake once deps reach done');
 });
 
 test('dormantWakeReason: wakes only on unblocked cards when agent has multiple cards', () => {
   const tasks = [
-    card('dep', 'todo', { assignee: 'hazel' }),
-    card('blocked-task', 'todo', { assignee: 'willow', dependsOn: ['dep'] }),
-    card('free-task', 'todo', { assignee: 'willow', dependsOn: [] })
+    card('dep', 'todo', { assignee: 'grookey' }),
+    card('blocked-task', 'todo', { assignee: 'snivy', dependsOn: ['dep'] }),
+    card('free-task', 'todo', { assignee: 'snivy', dependsOn: [] })
   ];
 
-  const reason = dormantWakeReason('willow', tasks, []);
+  const reason = dormantWakeReason('snivy', tasks, []);
   assert.deepEqual(reason, { taskIds: ['free-task'], messageIds: [] }, 'includes only tasks with satisfied dependencies');
 });
 
@@ -355,43 +358,50 @@ test('dormantWakeReason: wakes only on unblocked cards when agent has multiple c
 
 test('openCards: excludes cards with open dependencies from next-card dispatch', () => {
   const tasks = [
-    card('proposal', 'doing', { assignee: 'hazel' }),
-    card('mockup', 'todo', { assignee: 'willow', dependsOn: ['proposal'], priority: 'high' }),
-    card('unrelated', 'todo', { assignee: 'willow', dependsOn: [], priority: 'low' })
+    card('proposal', 'doing', { assignee: 'grookey' }),
+    card('mockup', 'todo', { assignee: 'snivy', dependsOn: ['proposal'], priority: 'high' }),
+    card('unrelated', 'todo', { assignee: 'snivy', dependsOn: [], priority: 'low' })
   ];
 
   // mockup is higher priority, but blocked by deps; openCards must skip it and return unrelated
-  const openBefore = openCards('willow', tasks);
+  const openBefore = openCards('snivy', tasks);
   assert.deepEqual(openBefore.map((c) => c.id), ['unrelated']);
 
   // Once proposal is done, mockup is immediately open and takes top priority
   const tasksAfter = [
-    card('proposal', 'done', { assignee: 'hazel' }),
-    card('mockup', 'todo', { assignee: 'willow', dependsOn: ['proposal'], priority: 'high' }),
-    card('unrelated', 'todo', { assignee: 'willow', dependsOn: [], priority: 'low' })
+    card('proposal', 'done', { assignee: 'grookey' }),
+    card('mockup', 'todo', { assignee: 'snivy', dependsOn: ['proposal'], priority: 'high' }),
+    card('unrelated', 'todo', { assignee: 'snivy', dependsOn: [], priority: 'low' })
   ];
-  const openAfter = openCards('willow', tasksAfter);
+  const openAfter = openCards('snivy', tasksAfter);
   assert.deepEqual(openAfter.map((c) => c.id), ['mockup', 'unrelated']);
 });
 
 test('openCards: returns empty list when all assigned cards are waiting on dependencies', () => {
   const tasks = [
-    card('upstream', 'doing', { assignee: 'hazel' }),
-    card('downstream', 'todo', { assignee: 'willow', dependsOn: ['upstream'] })
+    card('upstream', 'doing', { assignee: 'grookey' }),
+    card('downstream', 'todo', { assignee: 'snivy', dependsOn: ['upstream'] })
   ];
-  const open = openCards('willow', tasks);
+  const open = openCards('snivy', tasks);
   assert.deepEqual(open, [], 'agent has no actionable work and should not start downstream');
 });
 
 // ── 8. campTools createCard Wiring ──────────────────────────────────────────
 
-test('createCard: forwards dependsOn array in task-create outbox payload', () => {
+test('createCard: forwards dependsOn array in task-create outbox payload', (t) => {
+  // createCard validates dependsOn against the hive's tasks.json, so the dependency must exist there.
+  const hiveRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'depends-on-hive-'));
+  t.after(() => rmTree(hiveRoot));
+  fs.writeFileSync(path.join(hiveRoot, 'tasks.json'), JSON.stringify({ tasks: [{ id: 'proposal-123', status: 'done', dependsOn: [] }] }));
+  const outboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'depends-on-out-'));
+  t.after(() => rmTree(outboxDir));
   const res = createCard({
-    title: 'Alpha Mound Mockup',
-    assignee: 'willow',
-    project: 'General',
+    title: 'WWR Mound Mockup',
+    assignee: 'snivy',
+    project: 'PokeCamp',
     dependsOn: ['proposal-123'],
-    outboxDir: '/tmp'
+    hiveRoot,
+    outboxDir
   });
   assert.equal(res.ok, true);
   assert.deepEqual(res.createPayload.body.dependsOn, ['proposal-123']);

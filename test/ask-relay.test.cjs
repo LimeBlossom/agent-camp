@@ -16,7 +16,7 @@ const OPEN_Q = 'Did the earlyoom sudo changes land?';
 function cards() {
   return [
     {
-      id: 'host-earlyoom-tune', title: 'Tune earlyoom', status: 'blocked', assignee: 'cedar-x',
+      id: 'host-earlyoom-tune', title: 'Tune earlyoom', status: 'blocked', assignee: 'charmander-x',
       humanQA: [
         { q: 'Old question', a: 'old answer', askedAt: '2026-11-20T00:00:00.000Z', answeredAt: '2026-11-20T01:00:00.000Z' },
         { q: OPEN_Q, askedAt: '2026-11-24T10:00:00.000Z' }

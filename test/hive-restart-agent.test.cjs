@@ -27,7 +27,7 @@ async function rig(t) {
 
 test('harness routes Boss restart to main with authenticated sender and unchanged options', async t => {
   const { calls, send } = await rig(t);
-  const body = { agentId: 'worker', reason: 'hung', force: true, model: { provider: 'codex', model: 'gpt-5.4' } };
+  const body = { agentId: 'worker', reason: 'hung', force: true };
   send('chief', body);
   assert.deepEqual(calls, [{ sender: 'chief', body }]);
 });

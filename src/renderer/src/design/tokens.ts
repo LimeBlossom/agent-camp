@@ -34,6 +34,11 @@ export const colors = {
     peach: 0xd99168,
     peachLight: 0xf3daca
   },
+  // Quota chip text colors are tuned per theme and stay local to quota labels.
+  quotaText: {
+    light: { green: 0x28643d, yellow: 0x715200, orange: 0x9a4d15, red: 0xa52a26 },
+    dark: { green: 0x74c096, yellow: 0xcfaa57, orange: 0xdfa57f, red: 0xe08c82 }
+  },
   status: {
     idle: 0xa199ab,
     thinking: 0x4f9faf,

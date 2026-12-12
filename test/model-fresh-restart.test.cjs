@@ -16,7 +16,8 @@ function rig(over = {}) {
     quiet: () => s.quiet,
     closing: () => s.closing,
     choices: () => [SONNET, OPUS],
-    persist: (id, entry) => s.persisted.push({ id, entry }),
+    persistPin: (id, entry) => s.persisted.push({ id, entry }),
+    persistEngine: () => {},
     restart: async (id, from, to) => { s.restarts.push({ id, from, to }); return true; },
     ledger: (ev) => s.ledger.push(ev)
   });

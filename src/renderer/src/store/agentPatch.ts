@@ -37,6 +37,7 @@ interface RunState {
   carrying?: unknown;
   lastPrompt?: string;
   currentStation?: string;
+  jobs?: unknown;
 }
 
 /**
@@ -47,6 +48,6 @@ interface RunState {
 export function clearRunStateForExitedPty<T extends RunState>(agents: T[], ptyId: string): T[] {
   if (!agents.some((a) => a.ptyId === ptyId)) return agents;
   return agents.map((a) => a.ptyId === ptyId
-    ? { ...a, status: 'idle', action: '', carrying: undefined, lastPrompt: undefined, currentStation: 'desk' }
+    ? { ...a, status: 'idle', action: '', carrying: undefined, lastPrompt: undefined, currentStation: 'desk', jobs: undefined }
     : a);
 }

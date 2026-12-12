@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 
-const { currentCard } = loadTs('src/renderer/src/components/agentCurrentCard.ts');
+const { currentCard } = loadTs('src/shared/agentCurrentCard.ts');
 
 test('only the agent\'s doing cards count', () => {
   const tasks = [
@@ -38,11 +38,11 @@ test('a card with no title shows its id as title and derives nickname', () => {
 
 test('card nickname is preferred over derived title', () => {
   const tasks = [
-    { id: 'card-1', title: 'Alpha: very long title that would get cut off', nickname: 'Short Nick', status: 'doing', assignee: 'a' }
+    { id: 'card-1', title: 'WWR: very long title that would get cut off', nickname: 'Short Nick', status: 'doing', assignee: 'a' }
   ];
   assert.deepEqual(currentCard(tasks, 'a'), {
     id: 'card-1',
-    title: 'Alpha: very long title that would get cut off',
+    title: 'WWR: very long title that would get cut off',
     nickname: 'Short Nick',
     more: 0
   });
@@ -50,20 +50,20 @@ test('card nickname is preferred over derived title', () => {
 
 test('card nickname is auto-derived from full title when unset', () => {
   const tasks = [
-    { id: 'card-2', title: 'Camp: queue input box lags typing while running', status: 'doing', assignee: 'a' }
+    { id: 'card-2', title: 'Poke Camp: queue input box lags typing while running', status: 'doing', assignee: 'a' }
   ];
   assert.deepEqual(currentCard(tasks, 'a'), {
     id: 'card-2',
-    title: 'Camp: queue input box lags typing while running',
+    title: 'Poke Camp: queue input box lags typing while running',
     nickname: 'Queue input box',
     more: 0
   });
 });
 
-const { tileInfoLine } = loadTs('src/renderer/src/components/agentCurrentCard.ts');
+const { tileInfoLine } = loadTs('src/shared/agentCurrentCard.ts');
 
 test('a working tile with a doing card shows the card nickname, not the shell line', () => {
-  assert.equal(tileInfoLine({ status: 'working', action: 'running set -eu H=/home/u', cardName: 'Agent tile card', description: 'd', project: 'p' }), 'Agent tile card');
+  assert.equal(tileInfoLine({ status: 'working', action: 'running set -eu H=/home/lim', cardName: 'Agent tile card', description: 'd', project: 'p' }), 'Agent tile card');
 });
 
 test('a working tile with no card falls back to the current line', () => {

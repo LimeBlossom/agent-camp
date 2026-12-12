@@ -1,5 +1,5 @@
-/* AUTO-GENERATED from models.json by scripts/build-data.py — do not edit.
-   Update models.json (or run build-data.py --sync-models), then rebuild. */
+/* AUTO-GENERATED from models.json by scripts/build-data.py - do not edit.
+   Update models.json, then rebuild. */
 window.HIRE_MODELS = {
   "updated": "2026-11-19",
   "claude": [
@@ -21,7 +21,8 @@ window.HIRE_MODELS = {
     "gemini-4-hydrogen-medium",
     "gemini-4-hydrogen-low",
     "gemini-pro-orchestrator-neon",
-    "gemini-pro-orchestrator-g1-pro",
+    "gemini-pro-orchestrator",
+    "gemini-pro-orchestrator-argon",
     "gemini-4-argon-high",
     "gemini-4-argon-medium",
     "gemini-4-argon-low",

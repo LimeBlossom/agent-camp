@@ -97,3 +97,27 @@ test('the Camp autobuild runs at background priority too', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/campBuildQueue.ts'), 'utf8');
   assert.match(src, /inBackgroundPriority\('bash'/);
 });
+
+test('inBackgroundPriority carries the nice and ionice prefix and keeps the command argv intact', () => {
+  const { inBackgroundPriority } = loadTs('src/main/agentScope.ts');
+  const r = inBackgroundPriority('/bin/x', ['a', 'b c']);
+  const tools = backgroundPriorityTools();
+  if (!tools.nice && !tools.ionice) return;
+  const nice = r.file === tools.nice ? r : null;
+  assert.deepEqual(r, wrapForBackgroundPriority('/bin/x', ['a', 'b c'], tools));
+  if (nice) assert.deepEqual(r.args.slice(0, 2), ['-n', String(BACKGROUND_PRIORITY.nice)]);
+  assert.deepEqual(r.args.slice(-3), ['/bin/x', 'a', 'b c']);
+});
+
+test('every Camp batch spawn (merge suite, preflight node suite, typecheck, test command, Codex inspection) goes through inBackgroundPriority', () => {
+  const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
+  const suite = read('src/main/campMergeSuite.ts');
+  assert.match(suite, /inBackgroundPriority\(node, args\)/);
+  assert.doesNotMatch(suite, /exec\(node,/);
+  const pre = read('src/main/mergePreflight.ts');
+  assert.match(pre, /inBackgroundPriority\(node, \[script/);
+  assert.match(pre, /inBackgroundPriority\('sh', \['-c', 'npm run typecheck'\]\)/);
+  assert.match(pre, /inBackgroundPriority\('sh', \['-c', testCommand\]\)/);
+  assert.doesNotMatch(pre, /spawnSync\(node,|spawnSync\('sh'/);
+  assert.match(read('src/main/codexHelperInspection.ts'), /inBackgroundPriority\(o\.command, o\.args\)/);
+});

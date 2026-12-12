@@ -21,6 +21,8 @@ export type StatusKind =
 export interface PixelBadgeProps {
   status: StatusKind;
   label?: string;
+  /** Tooltip, when given (none otherwise). A card shows a short label and keeps the full state here. */
+  title?: string;
   style?: CSSProperties;
 }
 
@@ -61,12 +63,14 @@ const labelKeyByStatus: Record<StatusKind, string> = {
   dormant:      'badge.dormant'
 };
 
-export function PixelBadge({ status, label, style }: PixelBadgeProps) {
+export function PixelBadge({ status, label, title, style }: PixelBadgeProps) {
   const { t } = useTranslation();
   const key = labelKeyByStatus[status];
   const text = label ?? (key ? t(key) : status);
   return (
     <span
+      data-badge="1"
+      title={title}
       style={{
         display: 'inline-flex',
         alignItems: 'center',

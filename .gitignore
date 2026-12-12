@@ -1,10 +1,15 @@
 node_modules/
 node_modules
+
+# Python bytecode from running a tool's unittest; the harness parked it as leftover work
+__pycache__/
+*.pyc
 out/
 dist/
 dist-next*/
 .DS_Store
 *.log
+!test/fixtures/**/*.log
 .vite/
 .env
 .env.local

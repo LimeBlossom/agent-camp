@@ -29,6 +29,16 @@ function workerLine(w: ClosingTimeWorker): string {
   return parts.length ? `${w.name} (${parts.join(', ')})` : w.name;
 }
 
+/** "close without <every waited name>" can outrun the dialog: let it wrap inside the
+ *  row and grow taller instead of painting past the panel edge. */
+const MD_BUTTON_HEIGHT = 32;
+const WRAPPED_LINE_HEIGHT = 18;
+const WRAPPED_PAD_Y = (MD_BUTTON_HEIGHT - WRAPPED_LINE_HEIGHT) / 2;
+const WRAPPING_LABEL = {
+  whiteSpace: 'normal', height: 'auto', minHeight: MD_BUTTON_HEIGHT, maxWidth: '100%', flexShrink: 1,
+  textAlign: 'center', lineHeight: `${WRAPPED_LINE_HEIGHT}px`, paddingTop: WRAPPED_PAD_Y, paddingBottom: WRAPPED_PAD_Y
+} as const;
+
 export interface QuitWarningModalProps {
   ptyCount: number;
   /** Non-null while the closing-time protocol runs — switches the dialog into
@@ -124,7 +134,7 @@ export function QuitWarningModal({ ptyCount, closing, onCancel, onConfirm, onClo
                 }}>
                   {closing!.total > 0
                     ? `${closing!.acked} / ${closing!.total} WORKERS CONFIRMED${closing!.acked >= closing!.total ? ' — WAITING FOR THE ORCHESTRATOR' : ''}`
-                    : 'NO WORKERS ON THE FLOOR — WAITING FOR THE ORCHESTRATOR'}
+                    : `${excused.length > 0 ? 'NO WORKERS TO WAIT ON' : 'NO WORKERS ON THE FLOOR'} — WAITING FOR THE ORCHESTRATOR`}
                   {missing.length > 0 && (
                     <div style={{ marginTop: 6, fontFamily: 'var(--cth-font-body, inherit)' }}>
                       {closing!.phase === 'started' || closing!.phase === 'progress' ? 'Waiting on' : 'No confirmation from'}: {missing.map(workerLine).join(', ')}
@@ -137,14 +147,14 @@ export function QuitWarningModal({ ptyCount, closing, onCancel, onConfirm, onClo
                   )}
                 </div>
 
-                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
                   {closing!.phase !== 'complete' && (
                     <>
                       <PixelButton variant="secondary" size="md" onClick={onCancel} disabled={busy}>
                         cancel — back to work
                       </PixelButton>
                       {missing.length > 0 && onCloseWithout && (
-                        <PixelButton variant="secondary" size="md" onClick={() => onCloseWithout(missing.map((worker) => worker.id))} disabled={busy}>
+                        <PixelButton variant="secondary" size="md" onClick={() => onCloseWithout(missing.map((worker) => worker.id))} disabled={busy} style={WRAPPING_LABEL}>
                           close without {missing.map((worker) => worker.name).join(', ')}
                         </PixelButton>
                       )}

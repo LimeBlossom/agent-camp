@@ -8,7 +8,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { mergeRepos } = require('../test-support/merge-repos.cjs');
+const { stageCampSuite } = require('../test-support/camp-merge-suite.cjs');
 
 const { planTaskMessage, taskCardHowToBoss } = loadTs('src/main/taskPatch.ts');
 const { handleHarnessFfMerge } = loadTs('src/main/harnessFfMerge.ts');
@@ -37,19 +37,20 @@ function makeCampFloor(t) {
   fs.mkdirSync(repo, { recursive: true });
   fs.mkdirSync(builds, { recursive: true });
 
-  git(repo, 'init', '-q', '-b', 'integration');
+  git(repo, 'init', '-q', '-b', 'lime/local');
+  stageCampSuite(repo);
   fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n');
   git(repo, 'add', 'base.txt');
   git(repo, 'commit', '-qm', 'base');
   const base = git(repo, 'rev-parse', 'HEAD');
 
-  git(repo, 'worktree', 'add', '-q', '-b', 'birch/camp-restart-close-inherited-fds', wt, 'integration');
+  git(repo, 'worktree', 'add', '-q', '-b', 'bulbasaur/camp-restart-close-inherited-fds', wt, 'lime/local');
   fs.writeFileSync(path.join(wt, 'fix.txt'), 'bash shim close fds\n');
   git(wt, 'add', 'fix.txt');
   git(wt, 'commit', '-qm', 'fix: close fds');
   const branchTip = git(wt, 'rev-parse', 'HEAD');
 
-  const image = (sha) => path.join(builds, `Camp-${sha}.AppImage`);
+  const image = (sha) => path.join(builds, `PokeCamp-${sha}.AppImage`);
   fs.writeFileSync(image(base), 'installed package');
   fs.symlinkSync(image(base), launcher);
 
@@ -60,22 +61,22 @@ test('a done patch carrying merge:false leaves the target branch untouched and t
   const f = makeCampFloor(t);
   const hive = new HiveManager(() => f.home);
   await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: f.home, isGod: true });
-  await hive.ensureAgent({ id: 'birch', name: 'Birch', provider: 'claude', cwd: f.home });
-  hive.setFfMergeDeps({ repos: mergeRepos({ camp: f.repo }) });
+  await hive.ensureAgent({ id: 'bulbasaur', name: 'Bulbasaur', provider: 'claude', cwd: f.home });
+  hive.setFfMergeDeps({ repos: { Camp: f.repo } });
 
   hive.writeTasks([
     {
       id: 'camp-restart-close-inherited-fds',
       title: 'Camp restart watchdog: close inherited fds',
-      assignee: 'birch',
+      assignee: 'bulbasaur',
       status: 'blocked',
-      project: 'Camp',
+      project: 'PokeCamp',
       dependsOn: [],
       createdAt: '2026-11-19T20:20:29.318Z',
-      brief: `Branch birch/camp-restart-close-inherited-fds @ ${f.branchTip} (worktree ${f.wt}), base integration ${f.base}.`,
-      notes: '11-19 birch: ready; awaiting boss merge',
+      brief: `Branch bulbasaur/camp-restart-close-inherited-fds @ ${f.branchTip} (worktree ${f.wt}), base lime/local ${f.base}.`,
+      notes: '11-19 bulbasaur: ready; awaiting boss merge',
       testsReady: {
-        branch: 'birch/camp-restart-close-inherited-fds',
+        branch: 'bulbasaur/camp-restart-close-inherited-fds',
         worktree: f.wt,
         head: f.branchTip,
         then: 'implement',
@@ -89,7 +90,6 @@ test('a done patch carrying merge:false leaves the target branch untouched and t
   const buildEvents = [];
   const buildQueue = new CampBuildQueue({
     repo: f.repo,
-    branch: 'integration',
     installDir: f.installDir,
     settleMs: 1000,
     packageTip: async (sha) => {
@@ -114,14 +114,14 @@ test('a done patch carrying merge:false leaves the target branch untouched and t
   assert.equal(patchRes.ok, true, patchRes.error);
   assert.equal(patchRes.patchPayload.body.merge, false);
 
-  const workerOutbox = path.join(f.home, 'hive', 'agents', 'birch', 'outbox');
+  const workerOutbox = path.join(f.home, 'hive', 'agents', 'bulbasaur', 'outbox');
   fs.writeFileSync(
     path.join(workerOutbox, 'done.json'),
     JSON.stringify({
       to: 'boss',
       act: 'done',
       subject: 'camp-restart-close-inherited-fds done',
-      body: `Branch birch/camp-restart-close-inherited-fds (worktree ${f.wt})\n# tests 42\n# pass 42\n# fail 0`
+      body: `Branch bulbasaur/camp-restart-close-inherited-fds (worktree ${f.wt})\n# tests 42\n# pass 42\n# fail 0`
     })
   );
 
@@ -132,8 +132,8 @@ test('a done patch carrying merge:false leaves the target branch untouched and t
   assert.equal(closed.status, 'done');
   assert.equal(closed.merge, false);
 
-  // Target branch integration is untouched
-  assert.equal(git(f.repo, 'rev-parse', 'refs/heads/integration'), f.base);
+  // Target branch lime/local is untouched
+  assert.equal(git(f.repo, 'rev-parse', 'refs/heads/lime/local'), f.base);
 
   // A subsequent late worker done re-report also skips without merging
   fs.writeFileSync(
@@ -142,12 +142,12 @@ test('a done patch carrying merge:false leaves the target branch untouched and t
       to: 'boss',
       act: 'done',
       subject: 'camp-restart-close-inherited-fds re-report',
-      body: `Branch birch/camp-restart-close-inherited-fds (worktree ${f.wt})\n# tests 42\n# pass 42\n# fail 0`
+      body: `Branch bulbasaur/camp-restart-close-inherited-fds (worktree ${f.wt})\n# tests 42\n# pass 42\n# fail 0`
     })
   );
   hive.routeOnce();
-  assert.equal(git(f.repo, 'rev-parse', 'refs/heads/integration'), f.base);
-  assert.equal(hive.inbox('birch').length, 0, 'no retry/rebase mail sent');
+  assert.equal(git(f.repo, 'rev-parse', 'refs/heads/lime/local'), f.base);
+  assert.equal(hive.inbox('bulbasaur').length, 0, 'no retry/rebase mail sent');
 
   // Autobuild queue polls across settle window and triggers no build
   await buildQueue.poll(500);
@@ -161,20 +161,20 @@ test('a done patch without merge:false auto-merges the card branch from its brie
   const f = makeCampFloor(t);
   const hive = new HiveManager(() => f.home);
   await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: f.home, isGod: true });
-  await hive.ensureAgent({ id: 'birch', name: 'Birch', provider: 'claude', cwd: f.home });
-  hive.setFfMergeDeps({ repos: mergeRepos({ camp: f.repo }) });
+  await hive.ensureAgent({ id: 'bulbasaur', name: 'Bulbasaur', provider: 'claude', cwd: f.home });
+  hive.setFfMergeDeps({ repos: { Camp: f.repo } });
 
   hive.writeTasks([
     {
       id: 'camp-restart-close-inherited-fds',
       title: 'Camp restart watchdog: close inherited fds',
-      assignee: 'birch',
+      assignee: 'bulbasaur',
       status: 'blocked',
-      project: 'Camp',
+      project: 'PokeCamp',
       dependsOn: [],
       createdAt: '2026-11-19T20:20:29.318Z',
-      brief: `Branch birch/camp-restart-close-inherited-fds @ ${f.branchTip} (worktree ${f.wt}), base integration ${f.base}.\n# tests 42\n# pass 42\n# fail 0`,
-      notes: '11-19 birch: ready (# tests 42 / # pass 42 / # fail 0); awaiting boss merge'
+      brief: `Branch bulbasaur/camp-restart-close-inherited-fds @ ${f.branchTip} (worktree ${f.wt}), base lime/local ${f.base}.\n# tests 42\n# pass 42\n# fail 0`,
+      notes: '11-19 bulbasaur: ready (# tests 42 / # pass 42 / # fail 0); awaiting boss merge'
     }
   ]);
 
@@ -183,12 +183,13 @@ test('a done patch without merge:false auto-merges the card branch from its brie
     hiveRoot: path.join(f.home, 'hive'),
     id: 'camp-restart-close-inherited-fds',
     status: 'done',
-    result: 'Merged as hygiene.',
+    tokens: { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'boss', reason: 'fixture' },
     outboxDir: bossOutbox
   });
   hive.routeOnce();
 
-  assert.equal(git(f.repo, 'rev-parse', 'refs/heads/integration'), f.branchTip);
+  await hive.campSuiteQueue;
+  assert.equal(git(f.repo, 'rev-parse', 'refs/heads/lime/local'), f.branchTip);
 });
 
 test('handleHarnessFfMerge skips a card with merge:false even while open', (t) => {
@@ -196,24 +197,24 @@ test('handleHarnessFfMerge skips a card with merge:false even while open', (t) =
   const card = {
     id: 'camp-restart-close-inherited-fds',
     title: 'Camp restart',
-    assignee: 'birch',
+    assignee: 'bulbasaur',
     status: 'blocked',
-    project: 'Camp',
+    project: 'PokeCamp',
     merge: false,
-    brief: `Branch birch/camp-restart-close-inherited-fds (worktree ${f.wt})`
+    brief: `Branch bulbasaur/camp-restart-close-inherited-fds (worktree ${f.wt})`
   };
   const msg = {
     act: 'done',
     to: 'boss',
     subject: 'camp-restart-close-inherited-fds done',
-    body: `Branch birch/camp-restart-close-inherited-fds (worktree ${f.wt})\n# tests 42\n# pass 42\n# fail 0`
+    body: `Branch bulbasaur/camp-restart-close-inherited-fds (worktree ${f.wt})\n# tests 42\n# pass 42\n# fail 0`
   };
-  const out = handleHarnessFfMerge('birch', msg, [card], { repos: mergeRepos({ camp: f.repo }) });
+  const out = handleHarnessFfMerge('bulbasaur', msg, [card], { repos: { Camp: f.repo } });
   assert.ok(out);
   assert.equal(out.ok, false);
   assert.equal(out.skipped, true);
   assert.match(out.reason, /dropped|merge:\s*false|unmerged/i);
-  assert.equal(git(f.repo, 'rev-parse', 'refs/heads/integration'), f.base);
+  assert.equal(git(f.repo, 'rev-parse', 'refs/heads/lime/local'), f.base);
 });
 
 test('planTaskMessage validates merge field: boolean for Boss only, clears approveAction on merge:false', () => {
@@ -227,7 +228,7 @@ test('planTaskMessage validates merge field: boolean for Boss only, clears appro
       repo: '/r',
       worktree: '/w',
       branch: 'w1/b',
-      target: 'integration',
+      target: 'lime/local',
       head: '0123456789abcdef0123456789abcdef01234567'
     },
     testsReady: {
@@ -286,6 +287,7 @@ test('patch_card tool schema, handler, and PROTOCOL-BOSS.md document merge:false
 
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-drop-docs-'));
   t.after(() => rmTree(tmp));
+  fs.writeFileSync(path.join(tmp, 'tasks.json'), JSON.stringify({ tasks: [{ id: 'c1', title: 'C', assignee: 'w1', status: 'blocked', project: 'PokeCamp', dependsOn: [] }] }));
   const outboxDir = path.join(tmp, 'outbox');
   fs.mkdirSync(outboxDir, { recursive: true });
 

@@ -54,6 +54,9 @@ export default defineConfig({
     plugins: [externalizeDepsPlugin(), copyMainSidecars()],
     define: defineMain,
     build: {
+      // reviewVerdictRules.cjs is bundled into each chunk that imports it (card 1953): a require() would
+      // resolve beside the chunk that makes it, and the MCP server chunks live in chunks/ with no copy.
+      commonjsOptions: { include: [/node_modules/, /reviewVerdictRules\.cjs$/] },
       rollupOptions: {
         output: {
           manualChunks(id) {
@@ -67,8 +70,16 @@ export default defineConfig({
           // The Boss's camp-tools MCP server: a separate process, so its own entry.
           campMcpServer: resolve(__dirname, 'src/main/campMcpServer.ts'),
           campRestartWatchdog: resolve(__dirname, 'src/main/campRestartWatchdog.ts'),
+          // The hourly standup's scan: forked under ELECTRON_RUN_AS_NODE, so no electron imports.
+          standupScanChild: resolve(__dirname, 'src/main/standupScanChild.ts'),
+          // The jail proxies: spawned under ELECTRON_RUN_AS_NODE, off the main thread, so no electron imports.
+          jailProxyChild: resolve(__dirname, 'src/main/jailProxyChild.ts'),
+          // The router's merge evaluation (card 3045): forked under ELECTRON_RUN_AS_NODE, so no electron imports.
+          mergeEvalChild: resolve(__dirname, 'src/main/mergeEvalChild.ts'),
           // Outside sessions' propose-only MCP; runs under plain node, so no electron imports.
-          campProposeMcpServer: resolve(__dirname, 'src/main/campProposeMcpServer.ts')
+          campProposeMcpServer: resolve(__dirname, 'src/main/campProposeMcpServer.ts'),
+          // A Codex agent's Claude helper (camp_helper in its config.toml).
+          claudeHelperMcpServer: resolve(__dirname, 'src/main/claudeHelperMcpServer.ts')
         }
       }
     }

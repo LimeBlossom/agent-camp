@@ -1,0 +1,104 @@
+'use strict';
+
+// Card 3456: the gate reruns only the failing files once; a green rerun passes and leaves a suite-flake row,
+// a persistent failure still goes to the baseline compare, and a must-pass file is never rerun or excused.
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const loadTs = require('../test-support/load-ts.cjs');
+
+const { runCampMergeSuite, clearBaselineRuns } = loadTs('src/main/campMergeSuite.ts');
+
+const fail = (file, name, mustPass = false) => ({
+  key: JSON.stringify([file, [name]]), label: file + ': ' + name, comparable: true, mustPass
+});
+const run = (failures) => ({ tests: 5, failed: failures.length, failures });
+
+function gate(candidateFailures, rerunFailures, baseFailures = []) {
+  clearBaselineRuns();
+  const calls = { snapshots: [], reruns: [], flakes: [] };
+  const options = {
+    runSnapshot: async (repo, head) => {
+      calls.snapshots.push(head);
+      return run(head === 'base' ? baseFailures : candidateFailures);
+    },
+    rerunFiles: async (repo, head, files) => {
+      calls.reruns.push(files);
+      return run(rerunFailures);
+    },
+    onSuiteFlake: (flake) => calls.flakes.push(flake)
+  };
+  return { calls, go: () => runCampMergeSuite({ repo: '/r', candidate: 'cand', base: 'base' }, options) };
+}
+
+test('a flaky-then-pass file merges and writes a flake row, ignoring the base run', async () => {
+  const g = gate([fail('test/a.test.cjs', 'x')], []);
+  const result = await g.go();
+  assert.equal(result.ok, true);
+  assert.deepEqual(g.calls.reruns, [['test/a.test.cjs']]);
+  assert.deepEqual(g.calls.flakes, [{ file: 'test/a.test.cjs', test: 'x' }]);
+  assert.equal(g.calls.snapshots[0], 'cand');
+});
+
+test('a persistent failure still declines through the baseline compare', async () => {
+  const f = fail('test/a.test.cjs', 'x');
+  const g = gate([f], [f]);
+  const result = await g.go();
+  assert.equal(result.ok, false);
+  assert.deepEqual(g.calls.snapshots, ['cand', 'base']);
+  assert.deepEqual(g.calls.flakes, []);
+});
+
+test('a must-pass file is never rerun or excused', async () => {
+  const must = fail('test/camp-mcp-server-load.test.cjs', 'loads', true);
+  const g = gate([must, fail('test/a.test.cjs', 'x')], []);
+  const result = await g.go();
+  assert.equal(result.ok, false);
+  assert.deepEqual(g.calls.reruns, [['test/a.test.cjs']]);
+  assert.deepEqual(g.calls.flakes, [{ file: 'test/a.test.cjs', test: 'x' }]);
+  assert.deepEqual(result.failing, [must.label]);
+});
+
+test('a rerun that crashes the file declines: a crash is not a green rerun', async () => {
+  const f = fail('test/a.test.cjs', 'x');
+  const crash = { key: JSON.stringify(['test/a.test.cjs', ['test/a.test.cjs']]), label: 'test/a.test.cjs (test file exited)', comparable: false, mustPass: false };
+  const g = gate([f], [crash], [f]);
+  await g.go();
+  assert.deepEqual(g.calls.flakes, []);
+  assert.deepEqual(g.calls.snapshots, ['cand', 'base']);
+  assert.equal((await gate([f], [crash], []).go()).ok, false);
+});
+
+test('a rerun that reports no tests excuses nothing', async () => {
+  const f = fail('test/a.test.cjs', 'x');
+  clearBaselineRuns();
+  const flakes = [];
+  await runCampMergeSuite({ repo: '/r', candidate: 'cand', base: 'base' }, {
+    runSnapshot: async () => run([f]),
+    rerunFiles: async () => ({ tests: 0, failed: 0, failures: [] }),
+    onSuiteFlake: (x) => flakes.push(x)
+  });
+  assert.deepEqual(flakes, []);
+});
+
+test('a throwing rerun falls through to the baseline compare', async () => {
+  clearBaselineRuns();
+  const f = fail('test/a.test.cjs', 'x');
+  const snapshots = [];
+  const result = await runCampMergeSuite({ repo: '/r', candidate: 'cand', base: 'base' }, {
+    runSnapshot: async (repo, head) => { snapshots.push(head); return run([f]); },
+    rerunFiles: async () => { throw new Error('boom'); }
+  });
+  assert.equal(result.ok, true, 'the base fails the same test');
+  assert.deepEqual(snapshots, ['cand', 'base']);
+});
+
+test('the post-review re-suite refreshes evidence and logs flakes (moved head or target)', () => {
+  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
+  const lines = src.split('\n').filter((l) => l.includes('runCampMergeSuite(fresh'));
+  assert.equal(lines.length, 1, 'the post-review re-suite site exists');
+  for (const l of lines) {
+    assert.match(l, /evidence = /, 'the re-suite result replaces the stale evidence');
+    assert.match(l, /onSuiteFlake/, 'the re-suite logs its flakes');
+  }
+});

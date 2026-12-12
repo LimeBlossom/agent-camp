@@ -9,14 +9,15 @@ const { mkdtempSync, mkdirSync, existsSync, rmSync, realpathSync } = require('no
 const { join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
 
 const { jailPlan, jailArgv, JAIL_BWRAP } = loadTs('src/main/agentJail.ts');
 
-const ID = 'quince-test01';
+const ID = 'quaxly-test01';
 const haveBwrap = existsSync(JAIL_BWRAP) && spawnSync(JAIL_BWRAP, ['--ro-bind', '/', '/', 'true']).status === 0;
 
 function fixture({ withLogDir = true } = {}) {
-  const base = realpathSync(mkdtempSync('/var/tmp/agy-ask-log-test-'));
+  const base = realpathSync(mkdtempSync(join(jailFixtureRoot(), 'agy-ask-log-test-')));
   const home = join(base, 'home');
   const hive = join(base, 'hive');
   const agentDir = join(hive, 'agents', ID);
@@ -30,7 +31,7 @@ function fixture({ withLogDir = true } = {}) {
 function planFor(f) {
   return jailPlan({
     provider: 'antigravity', agentId: ID, home: f.home, agentDir: f.agentDir, hiveRoot: f.hive,
-    scratchRoot: f.scratchRoot, cwd: f.agentDir, extraWritable: [], runtimeDirs: []
+    scratchRoot: f.scratchRoot, cwd: f.agentDir, extraWritable: [], runtimeDirs: [], mainTrees: []
   });
 }
 
@@ -56,7 +57,7 @@ test('a missing agy-ask folder is created so the bind exists on the first run', 
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
 
-test('live: the jail appends usage.log but cannot write a sibling under ~/.local/share', { skip: !haveBwrap && 'no bwrap' }, () => {
+test('live: the jail appends usage.log but cannot write a sibling under ~/.local/share', { skip: liveJailSkip(JAILED, haveBwrap) }, () => {
   const f = fixture();
   try {
     const r = planFor(f);

@@ -62,8 +62,8 @@ test('file candidates: path-shaped tokens only, tried under every root', () => {
   assert.deepEqual(fileCandidatesUnderRoots(ROOTS, '/etc/passwd.x'), []);
   assert.deepEqual(fileCandidatesUnderRoots(ROOTS, '/home/me/hive/agents/p/sprites/v4/'), ['/home/me/hive/agents/p/sprites/v4']);
   assert.deepEqual(fileCandidatesUnderRoots(ROOTS, '/etc/ssh/'), []);
-  assert.deepEqual(fileCandidatesUnderRoots(ROOTS, '/home/me/repo/Business/Alpha Content Pipeline.md'),
-    ['/home/me/repo/Business/Alpha Content Pipeline.md']);
+  assert.deepEqual(fileCandidatesUnderRoots(ROOTS, '/home/me/repo/Business/WWR Content Pipeline.md'),
+    ['/home/me/repo/Business/WWR Content Pipeline.md']);
   for (const prose of ['npm test', 'foo.md', 'a/b', 'https://x.io/a.md', 'set(Shape)', 'git add a/b.md', '/etc/my file.md']) {
     assert.deepEqual(fileCandidatesUnderRoots(ROOTS, prose), [], prose);
   }

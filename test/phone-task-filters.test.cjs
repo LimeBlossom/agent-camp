@@ -8,6 +8,9 @@ const loadTs = require('../test-support/load-ts.cjs');
 const { PHONE_PAGE } = loadTs('src/main/phonePage.ts');
 const SCRIPT = PHONE_PAGE.slice(PHONE_PAGE.indexOf('<script>') + 8, PHONE_PAGE.indexOf('</script>'));
 
+// The server applies the Tasks view to the board on each poll (card 2048); see test-support/phone-tasks-serve.cjs.
+const { serveState } = require('../test-support/phone-tasks-serve.cjs');
+
 class MockNode {
   constructor(tag) {
     this.tagName = tag;
@@ -74,7 +77,7 @@ function text(t) {
   return n;
 }
 
-function createPhonePage(states, initialStorage = {}) {
+function createPhonePage(states, initialStorage = {}, search = '', gate = null) {
   const body = new MockNode('BODY');
   const byId = {};
   for (const id of ['stamp', 'main', 'askBadge']) {
@@ -86,6 +89,7 @@ function createPhonePage(states, initialStorage = {}) {
     b.dataset.tab = t;
   }
   let polls = 0, timer = null;
+  const urls = [];
   const storage = Object.assign({}, initialStorage);
 
   const document = {
@@ -103,7 +107,7 @@ function createPhonePage(states, initialStorage = {}) {
 
   const ctx = {
     document,
-    location: { hash: '#test-tok', pathname: '/' },
+    location: { hash: '#test-tok', pathname: '/', search },
     history: { replaceState() {} },
     localStorage: {
       getItem: (k) => (k in storage ? storage[k] : null),
@@ -111,12 +115,16 @@ function createPhonePage(states, initialStorage = {}) {
       removeItem: (k) => { delete storage[k]; },
     },
     window: { scrollY: 0, scrollTo() {} },
-    fetch: () => Promise.resolve({
-      status: 200,
-      json: () => Promise.resolve(states[Math.min(polls++, states.length - 1)]),
-    }),
+    fetch: (u) => {
+      urls.push(u);
+      const held = gate && gate(u, urls.length - 1);
+      return Promise.resolve(held).then(() => ({
+        status: 200,
+        json: () => Promise.resolve(serveState(states[Math.min(polls++, states.length - 1)], u)),
+      }));
+    },
     setInterval(fn) { timer = fn; },
-    Date, JSON, Object, Array, String, Math,
+    Date, JSON, Object, Array, String, Math, URLSearchParams,
   };
 
   vm.runInNewContext(SCRIPT, ctx);
@@ -125,6 +133,7 @@ function createPhonePage(states, initialStorage = {}) {
   return {
     main: byId.main,
     storage,
+    urls,
     async poll() { timer(); await tick(); await tick(); },
     tab(t) {
       const btn = nav.children.find((b) => b.dataset.tab === t);
@@ -139,16 +148,16 @@ function createPhonePage(states, initialStorage = {}) {
   };
 }
 
-async function boot(states, initialStorage) {
-  const p = createPhonePage(states, initialStorage);
+async function boot(states, initialStorage, search, gate) {
+  const p = createPhonePage(states, initialStorage, search, gate);
   await new Promise((r) => setImmediate(r));
   await new Promise((r) => setImmediate(r));
   return p;
 }
 
-function makeBoard(count, projects = ['Alpha', 'Studio', 'SphereSurvivors']) {
+function makeBoard(count, projects = ['WWR', 'Studio', 'SphereSurvivors']) {
   const statuses = ['doing', 'blocked', 'todo', 'done'];
-  const assignees = ['cedar-mv1d931e', 'birch-001', 'alder-007', ''];
+  const assignees = ['charmander-mv1d931e', 'bulbasaur-001', 'squirtle-007', ''];
   const board = [];
   for (let i = 0; i < count; i++) {
     const proj = projects[i % projects.length];
@@ -166,9 +175,9 @@ function makeBoard(count, projects = ['Alpha', 'Studio', 'SphereSurvivors']) {
 }
 
 const sampleAgents = [
-  { id: 'cedar-mv1d931e', name: 'Cedar', status: 'working' },
-  { id: 'birch-001', name: 'Birch', status: 'idle' },
-  { id: 'alder-007', name: 'Alder', status: 'waiting' },
+  { id: 'charmander-mv1d931e', name: 'Charmander', status: 'working' },
+  { id: 'bulbasaur-001', name: 'Bulbasaur', status: 'idle' },
+  { id: 'squirtle-007', name: 'Squirtle', status: 'waiting' },
 ];
 
 test('renders tasks tab with status chips, project & assignee dropdowns, and initial paged list', async () => {
@@ -180,13 +189,13 @@ test('renders tasks tab with status chips, project & assignee dropdowns, and ini
 
   // Verify status chips
   const chips = p.statusChips();
-  assert.equal(chips.length, 5); // All, doing, blocked, todo, done
+  assert.equal(chips.length, 6); // All, doing, review, blocked, todo, done
   assert.match(chips[0].textContent, /All 12/);
   assert.ok(chips[0].className.includes('on'));
 
   // Verify dropdowns
   const selects = p.selects();
-  assert.equal(selects.length, 2); // Project, Assignee
+  assert.equal(selects.length, 3); // Project, Assignee, Priority (card 2048)
   const [projSel, assigneeSel] = selects;
   assert.equal(projSel.getAttribute('aria-label'), 'Filter by project');
   assert.equal(assigneeSel.getAttribute('aria-label'), 'Filter by assignee');
@@ -247,11 +256,11 @@ test('supports 100+ cards board across multiple pages (20 cards per page) with p
 
 test('status filter toggles by clicking status chips and updates active state and counts', async () => {
   const board = [
-    { id: '1', title: 'Task 1', status: 'doing', assignee: 'cedar-mv1d931e', project: 'Alpha' },
-    { id: '2', title: 'Task 2', status: 'doing', assignee: 'cedar-mv1d931e', project: 'Alpha' },
-    { id: '3', title: 'Task 3', status: 'blocked', assignee: 'birch-001', project: 'Studio' },
+    { id: '1', title: 'Task 1', status: 'doing', assignee: 'charmander-mv1d931e', project: 'WWR' },
+    { id: '2', title: 'Task 2', status: 'doing', assignee: 'charmander-mv1d931e', project: 'WWR' },
+    { id: '3', title: 'Task 3', status: 'blocked', assignee: 'bulbasaur-001', project: 'Studio' },
     { id: '4', title: 'Task 4', status: 'todo', assignee: '', project: 'Studio' },
-    { id: '5', title: 'Task 5', status: 'done', assignee: 'cedar-mv1d931e', project: 'Alpha' },
+    { id: '5', title: 'Task 5', status: 'done', assignee: 'charmander-mv1d931e', project: 'WWR' },
   ];
   const state = { live: true, agents: sampleAgents, asks: [], board };
   const p = await boot([state]);
@@ -278,7 +287,7 @@ test('status filter toggles by clicking status chips and updates active state an
 
 test('project filter dropdown filters tasks by project and resets to page 1', async () => {
   const board = [
-    ...makeBoard(40, ['Alpha']),
+    ...makeBoard(40, ['WWR']),
     ...makeBoard(10, ['Studio']),
   ];
   const state = { live: true, agents: sampleAgents, asks: [], board };
@@ -295,6 +304,7 @@ test('project filter dropdown filters tasks by project and resets to page 1', as
   const [projSel] = p.selects();
   projSel.value = 'Studio';
   projSel.onchange();
+  await p.poll();
 
   assert.equal(p.storage['md-phone-taskProject'], 'Studio');
   assert.equal(p.taskRows().length, 10);
@@ -303,9 +313,9 @@ test('project filter dropdown filters tasks by project and resets to page 1', as
 
 test('assignee filter dropdown filters tasks by assignee and resolves agent names', async () => {
   const board = [
-    { id: '1', title: 'Task 1', status: 'todo', assignee: 'cedar-mv1d931e', project: 'Alpha' },
-    { id: '2', title: 'Task 2', status: 'doing', assignee: 'cedar-mv1d931e', project: 'Alpha' },
-    { id: '3', title: 'Task 3', status: 'blocked', assignee: 'birch-001', project: 'Studio' },
+    { id: '1', title: 'Task 1', status: 'todo', assignee: 'charmander-mv1d931e', project: 'WWR' },
+    { id: '2', title: 'Task 2', status: 'doing', assignee: 'charmander-mv1d931e', project: 'WWR' },
+    { id: '3', title: 'Task 3', status: 'blocked', assignee: 'bulbasaur-001', project: 'Studio' },
     { id: '4', title: 'Task 4', status: 'todo', assignee: '', project: 'Studio' },
   ];
   const state = { live: true, agents: sampleAgents, asks: [], board };
@@ -313,45 +323,49 @@ test('assignee filter dropdown filters tasks by assignee and resolves agent name
   p.tab('tasks');
 
   const [, assigneeSel] = p.selects();
-  // Check that Cedar name is rendered in option
+  // Check that Charmander name is rendered in option
   const optTexts = assigneeSel.childNodes.map((c) => c.textContent);
-  assert.ok(optTexts.some((t) => t.includes('Cedar (2)')));
+  assert.ok(optTexts.some((t) => t.includes('Charmander (2)')));
   assert.ok(optTexts.some((t) => t.includes('Unassigned (1)')));
 
-  // Filter by Cedar
-  assigneeSel.value = 'cedar-mv1d931e';
+  // Filter by Charmander
+  assigneeSel.value = 'charmander-mv1d931e';
   assigneeSel.onchange();
-  assert.equal(p.storage['md-phone-taskAssignee'], 'cedar-mv1d931e');
+  await p.poll();
+  assert.equal(p.storage['md-phone-taskAssignee'], 'charmander-mv1d931e');
   assert.equal(p.taskRows().length, 2);
 
   // Filter by unassigned
   assigneeSel.value = 'unassigned';
   assigneeSel.onchange();
+  await p.poll();
   assert.equal(p.taskRows().length, 1);
   assert.match(p.taskRows()[0].textContent, /Task 4/);
 });
 
 test('multiple filters combine and can be cleared with clear all button', async () => {
   const board = [
-    { id: '1', title: 'Task 1', status: 'doing', assignee: 'cedar-mv1d931e', project: 'Alpha' },
-    { id: '2', title: 'Task 2', status: 'todo', assignee: 'cedar-mv1d931e', project: 'Alpha' },
-    { id: '3', title: 'Task 3', status: 'doing', assignee: 'birch-001', project: 'Alpha' },
-    { id: '4', title: 'Task 4', status: 'doing', assignee: 'cedar-mv1d931e', project: 'Studio' },
+    { id: '1', title: 'Task 1', status: 'doing', assignee: 'charmander-mv1d931e', project: 'WWR' },
+    { id: '2', title: 'Task 2', status: 'todo', assignee: 'charmander-mv1d931e', project: 'WWR' },
+    { id: '3', title: 'Task 3', status: 'doing', assignee: 'bulbasaur-001', project: 'WWR' },
+    { id: '4', title: 'Task 4', status: 'doing', assignee: 'charmander-mv1d931e', project: 'Studio' },
   ];
   const state = { live: true, agents: sampleAgents, asks: [], board };
   const p = await boot([state]);
   p.tab('tasks');
 
-  // Filter Project = Alpha, Status = doing, Assignee = cedar-mv1d931e
+  // Filter Project = WWR, Status = doing, Assignee = charmander-mv1d931e
   const [projSel, assigneeSel] = p.selects();
-  projSel.value = 'Alpha';
+  projSel.value = 'WWR';
   projSel.onchange();
+  await p.poll();
 
   const doingChip = p.statusChips().find((c) => c.textContent.includes('doing'));
   doingChip.click();
 
-  assigneeSel.value = 'cedar-mv1d931e';
+  assigneeSel.value = 'charmander-mv1d931e';
   assigneeSel.onchange();
+  await p.poll();
 
   // Intersection: exactly Task 1 matches
   assert.equal(p.taskRows().length, 1);
@@ -361,6 +375,7 @@ test('multiple filters combine and can be cleared with clear all button', async 
   const clear = p.clearBtn();
   assert.ok(clear);
   clear.click();
+  await p.poll();
 
   // All 4 tasks visible again, storage cleared
   assert.equal(p.taskRows().length, 4);
@@ -400,4 +415,167 @@ test('polling with unchanged tasks preserves DOM node references (node reuse)', 
 
   assert.equal(afterRows[0], beforeRows[0], 'task row nodes preserved across polls');
   assert.equal(afterSelects[0], beforeSelects[0], 'filter select nodes preserved across polls');
+});
+
+// card 2048: the Tasks view's priority and search controls, Newest / Oldest sort, the N of M count, and the
+// view it sends with each poll. The server applies the filter; these fixtures stand in for its answer.
+const tasksViewOf = (url) => JSON.parse(new URL(url, 'http://localhost').searchParams.get('tv') || 'null');
+const selectNamed = (p, label) => p.selects().find((s) => s.getAttribute('aria-label') === label);
+const inputNamed = (p, label) => p.main.all((n) => n.tagName === 'INPUT' && n.getAttribute('aria-label') === label)[0];
+const sortButton = (p, id) => p.main.all((n) => n.tagName === 'BUTTON' && n.dataset.sort === id)[0];
+const emptyOptions = { projects: [], assignees: [], priorities: { high: 4, medium: 4, low: 4 } };
+
+test('the Tasks view has project, assignee and priority selects, a search box, and Newest / Oldest sort', async () => {
+  const state = { live: true, agents: sampleAgents, asks: [], board: makeBoard(12), boardTotal: 12, taskOptions: emptyOptions };
+  const p = await boot([state]);
+  p.tab('tasks');
+  const labels = p.selects().map((s) => s.getAttribute('aria-label'));
+  assert.deepEqual(labels, ['Filter by project', 'Filter by assignee', 'Filter by priority']);
+  assert.ok(inputNamed(p, 'Search tasks'), 'a search box');
+  assert.ok(sortButton(p, 'newest') && sortButton(p, 'oldest'), 'Newest and Oldest sort buttons');
+});
+
+test('each poll sends the chosen priority, search and sort as the tv view', async () => {
+  const state = { live: true, agents: sampleAgents, asks: [], board: makeBoard(12), boardTotal: 12, taskOptions: emptyOptions };
+  const p = await boot([state]);
+  p.tab('tasks');
+  const pri = selectNamed(p, 'Filter by priority');
+  pri.value = 'high'; pri.onchange({ target: pri });
+  const search = inputNamed(p, 'Search tasks');
+  search.value = 'lobby'; search.onchange({ target: search });
+  const newest = sortButton(p, 'newest');
+  newest.onclick({ target: newest });
+  await p.poll();
+  const view = tasksViewOf(p.urls[p.urls.length - 1]);
+  assert.equal(view.priority, 'high');
+  assert.equal(view.query, 'lobby');
+  assert.equal(view.sort, 'newest');
+  assert.equal(view.project, null);
+});
+
+test('while a filter is on the Tasks view says N of M; unfiltered it shows no count', async () => {
+  const board = makeBoard(12).map((t, i) => ({ ...t, priority: i < 3 ? 'high' : 'low' }));
+  const state = { live: true, agents: sampleAgents, asks: [], board };
+  const p = await boot([state]);
+  p.tab('tasks');
+  assert.doesNotMatch(p.main.textContent, /\d+ of 12 tasks/);
+  const pri = selectNamed(p, 'Filter by priority');
+  pri.value = 'high'; pri.onchange({ target: pri });
+  await p.poll();
+  assert.match(p.main.textContent, /3 of 12 tasks/);
+  assert.equal(p.taskRows().length, 3);
+});
+
+test('priority and search choices are kept on the phone and restored on the next load', async () => {
+  const state = { live: true, agents: sampleAgents, asks: [], board: makeBoard(12), boardTotal: 12, taskOptions: emptyOptions };
+  const p = await boot([state]);
+  p.tab('tasks');
+  const pri = selectNamed(p, 'Filter by priority');
+  pri.value = 'low'; pri.onchange({ target: pri });
+  const search = inputNamed(p, 'Search tasks');
+  search.value = 'lobby'; search.onchange({ target: search });
+  assert.equal(p.storage['md-phone-taskPriority'], 'low');
+  assert.equal(p.storage['md-phone-taskQuery'], 'lobby');
+  const again = await boot([state], p.storage);
+  again.tab('tasks');
+  assert.equal(selectNamed(again, 'Filter by priority').value, 'low');
+  assert.equal(inputNamed(again, 'Search tasks').value, 'lobby');
+});
+
+// capture-page stills: the page applies ?waiting= from the URL (only URL emission is tested elsewhere).
+test('a waiting URL param selects that chip and is sent in the tv view', async () => {
+  const state = { live: true, agents: sampleAgents, asks: [], board: makeBoard(12), boardTotal: 12, taskOptions: emptyOptions };
+  const p = await boot([state], {}, '?tab=tasks&waiting=lime');
+  assert.equal(tasksViewOf(p.urls[p.urls.length - 1]).waiting, 'lime');
+  const on = p.main.all((n) => n.tagName === 'BUTTON' && n.className.includes('wchip') && n.className.includes('on'));
+  assert.equal(on.length, 1);
+  assert.match(on[0].textContent, /^Lime/);
+});
+
+test('a waiting URL param overrides the stored chip, and an invalid one clears it', async () => {
+  const state = { live: true, agents: sampleAgents, asks: [], board: makeBoard(12), boardTotal: 12, taskOptions: emptyOptions };
+  const over = await boot([state], { 'md-phone-taskWaiting': 'worker' }, '?tab=tasks&waiting=card');
+  assert.equal(tasksViewOf(over.urls[over.urls.length - 1]).waiting, 'card');
+  const bad = await boot([state], { 'md-phone-taskWaiting': 'worker' }, '?tab=tasks&waiting=bogus');
+  assert.equal(tasksViewOf(bad.urls[bad.urls.length - 1]).waiting, null);
+});
+
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((a, b) => { resolve = a; reject = b; });
+  return { promise, resolve, reject };
+}
+const settle = async () => { for (let i = 0; i < 4; i++) await new Promise((r) => setImmediate(r)); };
+const highBoard = () => makeBoard(12).map((t, i) => ({ ...t, priority: i < 3 ? 'high' : 'low' }));
+
+test('after a filter change the list and N of M count wait for the server reply instead of showing stale rows', async () => {
+  const gates = [];
+  const p = await boot([{ live: true, agents: sampleAgents, asks: [], board: highBoard() }], {}, '', (u, i) => {
+    if (i === 0) return undefined;
+    const d = deferred(); gates.push(d); return d.promise;
+  });
+  p.tab('tasks');
+  assert.equal(p.taskRows().length, 12);
+  const pri = selectNamed(p, 'Filter by priority');
+  pri.value = 'high'; pri.onchange({ target: pri });
+  await settle();
+  assert.equal(p.taskRows().length, 0, 'the old unfiltered rows are not shown under the new filter');
+  assert.doesNotMatch(p.main.textContent, /\d+ of \d+ tasks/);
+  gates[0].resolve();
+  await settle();
+  assert.equal(p.taskRows().length, 3);
+  assert.match(p.main.textContent, /3 of 12 tasks/);
+});
+
+test('a failed fetch after a filter change does not leave the stale list standing', async () => {
+  const gates = [];
+  const p = await boot([{ live: true, agents: sampleAgents, asks: [], board: highBoard() }], {}, '', (u, i) => {
+    if (i === 0) return undefined;
+    const d = deferred(); gates.push(d); return d.promise;
+  });
+  p.tab('tasks');
+  const pri = selectNamed(p, 'Filter by priority');
+  pri.value = 'high'; pri.onchange({ target: pri });
+  gates[0].reject(new Error('offline'));
+  await settle();
+  assert.equal(p.taskRows().length, 0);
+  assert.doesNotMatch(p.main.textContent, /12 of 12 tasks/);
+});
+
+test('a slow poll sent with the old view cannot revert the list after the new-filter reply', async () => {
+  const gates = [];
+  const p = await boot([{ live: true, agents: sampleAgents, asks: [], board: highBoard() }], {}, '', (u, i) => {
+    if (i === 0) return undefined;
+    const d = deferred(); gates.push(d); return d.promise;
+  });
+  p.tab('tasks');
+  await p.poll(); // sent with the unfiltered view, held
+  const pri = selectNamed(p, 'Filter by priority');
+  pri.value = 'high'; pri.onchange({ target: pri }); // sent with the new view, held
+  await settle();
+  gates[1].resolve();
+  await settle();
+  assert.equal(p.taskRows().length, 3);
+  gates[0].resolve();
+  await settle();
+  assert.equal(p.taskRows().length, 3, 'the old-view reply is dropped');
+  assert.match(p.main.textContent, /3 of 12 tasks/);
+});
+
+test('a poll that changes the counts keeps the search box element, its typed text and focus', async () => {
+  const a = { live: true, agents: sampleAgents, asks: [], board: makeBoard(12) };
+  const b = { live: true, agents: sampleAgents, asks: [], board: makeBoard(13) };
+  const p = await boot([a, b]);
+  p.tab('tasks');
+  const search = inputNamed(p, 'Search tasks');
+  search.value = 'lob';
+  await p.poll();
+  assert.match(p.main.textContent, /All 13/, 'the poll did bring the new counts');
+  assert.equal(inputNamed(p, 'Search tasks'), search, 'same element');
+  assert.equal(search.parentNode && inputNamed(p, 'Search tasks').value, 'lob');
+});
+
+test('the fixture keeps the Other project when a task sets project: undefined', () => {
+  const out = serveState({ board: [{ id: 'x', status: 'todo', project: undefined }] }, '/api/state?tv=' + encodeURIComponent('{}'));
+  assert.equal(out.board[0].project, 'Other');
 });

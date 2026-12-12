@@ -19,11 +19,30 @@ export interface RuleErrorEvent {
   message: string;
 }
 
+// A run that the host (not the rule) starved on every vm attempt: the rule is not blamed.
+export interface RuleHostStalledEvent {
+  type: 'rule-host-stalled';
+  hook: string;
+  file: string;
+  phase: 'run';
+  attempts: number;
+}
+
+export type RuleHookEvent = RuleErrorEvent | RuleHostStalledEvent;
+
+// Seam for tests: the vm call and the starvation verdict. Partial options merge with the default.
+export interface RuleHookRuntime {
+  runInContext(script: vm.Script, ctx: vm.Context, timeoutMs: number): unknown;
+  // A vm timeout that spent cpuMs of CPU time is starvation when this is true.
+  isStarved(cpuMs: number): boolean;
+}
+
 export interface RuleHookHostOptions {
   rulesDir: string;
   defaults: Record<string, RuleFn>;
-  onError?: (event: RuleErrorEvent) => void;
+  onError?: (event: RuleHookEvent) => void;
   debounceMs?: number;
+  runtime?: Partial<RuleHookRuntime>;
 }
 
 export interface RuleHookHost {
@@ -52,9 +71,20 @@ const STARVED_ATTEMPTS = 3;
 const STARVED_RELOAD_MS = 250;
 const STARVED_RELOADS = 10;
 
-class HostStalledError extends Error {}
+class HostStalledError extends Error {
+  readonly attempts: number;
+  constructor(message: string, attempts: number) {
+    super(message);
+    this.attempts = attempts;
+  }
+}
 
-function runUnlessLooping<T>(step: () => T): T {
+const defaultRuntime: RuleHookRuntime = {
+  runInContext: (script, ctx, timeoutMs) => script.runInContext(ctx, { timeout: timeoutMs }),
+  isStarved: cpuMs => cpuMs < STARVED_CPU_MS
+};
+
+function runUnlessLooping<T>(runtime: RuleHookRuntime, step: () => T): T {
   for (let attempt = 1; ; attempt++) {
     const cpuBefore = process.cpuUsage();
     try {
@@ -62,8 +92,8 @@ function runUnlessLooping<T>(step: () => T): T {
     } catch (err: any) {
       if (err?.code !== 'ERR_SCRIPT_EXECUTION_TIMEOUT') throw err;
       const used = process.cpuUsage(cpuBefore);
-      if ((used.user + used.system) / 1000 >= STARVED_CPU_MS) throw err;
-      if (attempt >= STARVED_ATTEMPTS) throw new HostStalledError(err.message);
+      if (!runtime.isStarved((used.user + used.system) / 1000)) throw err;
+      if (attempt >= STARVED_ATTEMPTS) throw new HostStalledError(err.message, attempt);
     }
   }
 }
@@ -114,16 +144,16 @@ function createHookContext(): {
   return { ctx, runScript, runnerFn };
 }
 
-function executeHook(loaded: LoadedHook, args: any[]): any {
-  return runUnlessLooping(() => executeHookOnce(loaded, args));
+function executeHook(runtime: RuleHookRuntime, loaded: LoadedHook, args: any[]): any {
+  return runUnlessLooping(runtime, () => executeHookOnce(runtime, loaded, args));
 }
 
-function executeHookOnce(loaded: LoadedHook, args: any[]): any {
+function executeHookOnce(runtime: RuleHookRuntime, loaded: LoadedHook, args: any[]): any {
   loaded.ctx.__runnerFn = loaded.runnerFn;
   loaded.ctx.__activeFn = loaded.fn;
   loaded.ctx.__args = args;
   try {
-    return loaded.runScript.runInContext(loaded.ctx, { timeout: VM_TIMEOUT_MS });
+    return runtime.runInContext(loaded.runScript, loaded.ctx, VM_TIMEOUT_MS);
   } finally {
     delete loaded.ctx.__runnerFn;
     delete loaded.ctx.__activeFn;
@@ -133,6 +163,7 @@ function executeHookOnce(loaded: LoadedHook, args: any[]): any {
 
 export function createRuleHookHost(options: RuleHookHostOptions): RuleHookHost {
   const { rulesDir, defaults, onError, debounceMs = 100 } = options;
+  const runtime: RuleHookRuntime = { ...defaultRuntime, ...options.runtime };
   const states = new Map<string, HookState>();
   const stalledReloads = new Map<string, { timer: ReturnType<typeof setTimeout>; count: number }>();
   let closed = false;
@@ -166,9 +197,9 @@ export function createRuleHookHost(options: RuleHookHostOptions): RuleHookHost {
     let loaded: ReturnType<typeof createHookContext>;
     try {
       // Each attempt gets a fresh context: a stalled one may have half-run its top level.
-      loaded = runUnlessLooping(() => {
+      loaded = runUnlessLooping(runtime, () => {
         const attempt = createHookContext();
-        new vm.Script(code, { filename: filePath }).runInContext(attempt.ctx, { timeout: VM_TIMEOUT_MS });
+        runtime.runInContext(new vm.Script(code, { filename: filePath }), attempt.ctx, VM_TIMEOUT_MS);
         return attempt;
       });
       if (typeof loaded.ctx.module.exports !== 'function') {
@@ -239,11 +270,15 @@ export function createRuleHookHost(options: RuleHookHostOptions): RuleHookHost {
       const filePath = join(rulesDir, `${name}.js`);
 
       try {
-        const result = executeHook(state.current, args);
+        const result = executeHook(runtime, state.current, args);
         state.current.exercised = true;
         state.lastGood = state.current;
         return result;
       } catch (err: any) {
+        if (err instanceof HostStalledError) {
+          onError?.({ type: 'rule-host-stalled', hook: name, file: filePath, phase: 'run', attempts: err.attempts });
+          return defaultFn ? defaultFn(...args) : undefined;
+        }
         onError?.({
           type: 'rule-error',
           hook: name,
@@ -254,7 +289,7 @@ export function createRuleHookHost(options: RuleHookHostOptions): RuleHookHost {
 
         if (state.lastGood && state.lastGood !== state.current) {
           try {
-            const fallbackResult = executeHook(state.lastGood, args);
+            const fallbackResult = executeHook(runtime, state.lastGood, args);
             state.current = state.lastGood;
             return fallbackResult;
           } catch {

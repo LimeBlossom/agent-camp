@@ -36,7 +36,7 @@ import type { WakeMode } from '../shared/hiveNudge';
 
 /** The exact nudge the renderer's inbox-wake loop would have typed. */
 export const WORKER_WAKE_NUDGE =
-  'You have new hive inbox message(s) — read your inbox, act on them now, and move handled ones to inbox/.done/. Act autonomously; only message the Boss ("to":"boss") if you genuinely need a decision.';
+  'You have new hive inbox message(s) — read your inbox, act on them now, and file handled ones with `hive-ack <id>...` (one command files several at once). Act autonomously; only message the Boss ("to":"boss") if you genuinely need a decision.';
 
 /** No PTY output for this long = genuinely idle (renderer QUIESCE_IDLE_MS). */
 export const WORKER_WAKE_IDLE_MS = 12_000;
@@ -85,6 +85,8 @@ export interface WorkerWakeFacts {
   autoDeliveryPaused: boolean;
   paused: boolean;
   halted: boolean;
+  /** A Boss interrupt is typing its prompt into this worker. */
+  interruptPending?: boolean;
   /** ClosingTimeController.wakeMode; 'skip' = ACKed during closing time, never woken. */
   wakeMode?: WakeMode;
 }
@@ -140,7 +142,7 @@ export class WorkerWakeWatchdog {
       const mode = f.wakeMode ?? 'normal';
       if (mode === 'skip') continue;
       if (mode === 'normal' && this.announcedClosing.delete(f.agentId)) this.announcedInboxIds.delete(f.agentId);
-      if (f.autoDeliveryPaused || f.paused || f.halted) continue;
+      if (f.autoDeliveryPaused || f.paused || f.halted || f.interruptPending) continue;
       if (f.lastOutputAt <= 0) continue; // never produced output → still booting
       if (now - f.lastOutputAt < WORKER_WAKE_IDLE_MS) continue; // mid-turn
       const spawned = this.spawnedAt.get(f.ptyId) ?? 0;

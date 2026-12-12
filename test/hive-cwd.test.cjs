@@ -62,3 +62,22 @@ test('cwdValidity repairs a "~" left in an older registry', async (t) => {
   assert.equal(hive.cwdValidity('relative/path').valid, false,
     'a relative path is still an error, not silently resolved');
 });
+
+test('a card start refreshes an invalid registry cwd to the folder it placed, and leaves a valid one alone', async (t) => {
+  const home = tmpHome();
+  t.after(() => rmTree(home));
+  const hive = new HiveManager(() => home);
+  const clone = path.join(home, 'clone');
+  fs.mkdirSync(clone);
+  const other = path.join(home, 'other');
+  fs.mkdirSync(other);
+
+  await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'claude', cwd: path.join(home, 'gone') });
+  assert.equal(registryOf(home).agents.a1.cwdValid, false);
+  hive.refreshInvalidCwd(path.join(home, 'hive'), 'a1', clone);
+  assert.equal(registryOf(home).agents.a1.cwd, clone);
+  assert.equal(registryOf(home).agents.a1.cwdValid, true);
+
+  hive.refreshInvalidCwd(path.join(home, 'hive'), 'a1', other);
+  assert.equal(registryOf(home).agents.a1.cwd, clone, 'a valid cwd is the Boss\'s to set');
+});

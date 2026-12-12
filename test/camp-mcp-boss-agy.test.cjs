@@ -1,5 +1,5 @@
 'use strict';
-// The Boss's camp tools (ask_human, create_card, merge, restart_camp) reach it only as an MCP
+// The Boss's camp tools (ask_lime, create_card, merge, restart_camp) reach it only as an MCP
 // server. Claude gets it from a per-agent --mcp-config file; agy has no such flag and reads
 // MCP servers from ONE per-user file, so a Boss handed to agy booted with only `blender`
 // (2026-11-24) and could not run the floor. These cover the agy registration and the
@@ -70,7 +70,7 @@ test('an agy Boss is told it has the camp tools', async (t) => {
 test('an agy worker spawn does not register camp', async (t) => {
   const { hiveHome, mcpConfig, hive } = fixture(t);
   hive.setUserConfigHome(os.homedir());
-  await hive.ensureAgent({ id: 'quince-1', name: 'Quince', provider: 'antigravity', cwd: hiveHome });
+  await hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'antigravity', cwd: hiveHome });
   assert.equal(readServers(mcpConfig).camp, undefined);
 });
 
@@ -79,7 +79,7 @@ test('an agy worker spawned after the Boss is not told it has the camp tools', a
   hive.setUserConfigHome(os.homedir());
   await hive.ensureAgent({ id: 'god', name: 'Michael', isGod: true, provider: 'antigravity', cwd: hiveHome });
   assert.ok(readServers(mcpConfig).camp);
-  const inj = await hive.ensureAgent({ id: 'quince-1', name: 'Quince', provider: 'antigravity', cwd: hiveHome });
+  const inj = await hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'antigravity', cwd: hiveHome });
   assert.doesNotMatch(promptOf(inj), /MCP servers:[^\n]*\bcamp\b/);
 });
 
@@ -97,7 +97,7 @@ test('a Boss whose camp server never checks in is logged as camp-mcp-missing and
   hive.emit = (ch, payload) => { if (ch === 'hive:degraded') raised.push(payload); };
   hive.setCampMcpCheckDelayMs(30);
   await hive.ensureAgent({ id: 'god', name: 'Michael', isGod: true, provider: 'antigravity', cwd: hiveHome });
-  await new Promise((r) => setTimeout(r, 120));
+  for (let i = 0; i < 300 && !logKinds(hiveHome).some((e) => e.kind === 'camp-mcp-missing'); i++) await new Promise((r) => setTimeout(r, 20));
   const missing = logKinds(hiveHome).filter((e) => e.kind === 'camp-mcp-missing');
   assert.equal(missing.length, 1, 'exactly one camp-mcp-missing log line');
   assert.equal(missing[0].agentId, 'god');
@@ -107,6 +107,7 @@ test('a Boss whose camp server never checks in is logged as camp-mcp-missing and
   const inbox = path.join(hiveHome, 'hive', 'agents', 'god', 'inbox');
   const mail = fs.readdirSync(inbox).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(fs.readFileSync(path.join(inbox, f), 'utf8')));
   assert.ok(mail.some((m) => /camp MCP server missing/.test(m.subject)), 'the Boss is told in its inbox');
+  assert.ok(mail.some((m) => /camp MCP server missing/.test(m.subject) && m.action_required === true), 'the missing-tool notice requires a recorded disposition');
 });
 
 test('a Boss whose camp server checked in after the spawn is healthy', async (t) => {
@@ -139,7 +140,7 @@ test('a check-in left over from an earlier session does not count for a new spaw
 test('workers get no camp health check', async (t) => {
   const { hiveHome, hive } = fixture(t);
   hive.setCampMcpCheckDelayMs(20);
-  await hive.ensureAgent({ id: 'quince-1', name: 'Quince', provider: 'claude', cwd: hiveHome });
+  await hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'claude', cwd: hiveHome });
   await new Promise((r) => setTimeout(r, 80));
   assert.deepEqual(logKinds(hiveHome).filter((e) => e.kind === 'camp-mcp-missing'), []);
 });

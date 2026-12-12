@@ -14,8 +14,8 @@ const { PHONE_PAGE } = loadTs('src/main/phonePage.ts');
 const { startPhoneServer } = loadTs('src/main/phone.ts');
 
 const worker = (patch = {}) => ({
-  id: 'elm',
-  name: 'Elm',
+  id: 'fuecoco',
+  name: 'Fuecoco',
   status: 'working',
   provider: 'codex',
   command: 'codex',
@@ -154,13 +154,13 @@ async function page(server) {
 test('phone floor: renders each agent 7-day tokens per engine line on its card', async () => {
   const server = phone([
     worker({
-      id: 'elm',
-      name: 'Elm',
+      id: 'fuecoco',
+      name: 'Fuecoco',
       usage7dLine: '1.5M agy · 250k codex'
     }),
     worker({
-      id: 'quince',
-      name: 'Quince',
+      id: 'quaxly',
+      name: 'Quaxly',
       usage7dLine: '45k claude'
     }),
     worker({
@@ -171,17 +171,17 @@ test('phone floor: renders each agent 7-day tokens per engine line on its card',
   ]);
 
   const p = await page(server);
-  const elmCard = p.card('Elm');
-  const quinceCard = p.card('Quince');
+  const fuecocoCard = p.card('Fuecoco');
+  const quaxlyCard = p.card('Quaxly');
   const pawnCard = p.card('Pawn');
 
   assert.ok(
-    elmCard.textContent.includes('1.5M agy · 250k codex'),
-    `Elm card must render 7-day tokens per engine line; got ${JSON.stringify(elmCard.textContent)}`
+    fuecocoCard.textContent.includes('1.5M agy · 250k codex'),
+    `Fuecoco card must render 7-day tokens per engine line; got ${JSON.stringify(fuecocoCard.textContent)}`
   );
   assert.ok(
-    quinceCard.textContent.includes('45k claude'),
-    `Quince card must render 7-day tokens per engine line; got ${JSON.stringify(quinceCard.textContent)}`
+    quaxlyCard.textContent.includes('45k claude'),
+    `Quaxly card must render 7-day tokens per engine line; got ${JSON.stringify(quaxlyCard.textContent)}`
   );
   assert.ok(
     !pawnCard.textContent.includes('7d') && !pawnCard.textContent.includes('codex') && !pawnCard.textContent.includes('agy'),
@@ -191,17 +191,17 @@ test('phone floor: renders each agent 7-day tokens per engine line on its card',
 
 test('phone floor: updates 7-day tokens per engine line on poll when usage changes', async () => {
   const server = phone([
-    worker({ id: 'elm', name: 'Elm', usage7dLine: '12k codex' })
+    worker({ id: 'fuecoco', name: 'Fuecoco', usage7dLine: '12k codex' })
   ]);
   const p = await page(server);
-  assert.ok(p.card('Elm').textContent.includes('12k codex'));
+  assert.ok(p.card('Fuecoco').textContent.includes('12k codex'));
 
   server.setAgents([
-    worker({ id: 'elm', name: 'Elm', usage7dLine: '150k codex · 50k agy' })
+    worker({ id: 'fuecoco', name: 'Fuecoco', usage7dLine: '150k codex · 50k agy' })
   ]);
   await p.poll();
 
-  const text = p.card('Elm').textContent;
+  const text = p.card('Fuecoco').textContent;
   assert.ok(text.includes('150k codex · 50k agy'), `must reflect updated tokens; got ${JSON.stringify(text)}`);
   assert.ok(!text.includes('12k codex'), 'stale token line must disappear');
 });

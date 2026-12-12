@@ -58,13 +58,15 @@ test('a worker gets --strict-mcp-config and disallows Artifact and unused intera
   assert.equal(inj.args[disIdx + 1], 'Artifact,SendFeedback,AskUserQuestion,ScheduleWakeup,ReportFindings');
 });
 
-test('the Boss carries --strict-mcp-config and --chrome but not --disallowed-tools', async () => {
+test('the Boss carries --strict-mcp-config and --chrome and disallows AskUserQuestion', async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-boss-args-'));
   const hive = new HiveManager(() => home);
   const inj = await hive.ensureAgent({ id: 'god-1', name: 'Michael', isGod: true, provider: 'claude', cwd: home }, {});
   assert.ok(inj.args.includes('--strict-mcp-config'), 'boss must carry --strict-mcp-config');
   assert.ok(inj.args.includes('--chrome'), 'boss must carry --chrome');
-  assert.equal(inj.args.includes('--disallowed-tools'), false, 'boss must not disallow tools');
+  const disIdx = inj.args.indexOf('--disallowed-tools');
+  assert.ok(disIdx >= 0, 'boss must carry --disallowed-tools');
+  assert.equal(inj.args[disIdx + 1], 'AskUserQuestion,WebFetch,WebSearch', 'boss must disallow AskUserQuestion: questions go to ask_lime, Lime cannot answer the tool from his phone');
 });
 
 test('a worker with disableBundledSkills does not populate .claude/skills', async () => {

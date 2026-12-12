@@ -19,11 +19,11 @@ const { PALACE_SCOPE } = loadTs('src/main/palaceScope.ts');
 const MINED = [
   'memory.md',
   'memory-archive.md',
-  'alpha-unrewarded-action-gear.md',
+  'wwr-unrewarded-action-gear.md',
   'research/camp-search/report.md',
   'research/deep/nested/notes.md',
   'research/memory-search/memory-findings.md',
-  'reviews/alpha-dialog/verdict.md'
+  'reviews/wwr-dialog/verdict.md'
 ];
 const NOT_MINED = [
   'transcript.jsonl',
@@ -45,7 +45,7 @@ const NOT_MINED = [
   'memory.pre-dinos-20261112T145028Z.md',
   'memory-checkpoint-1791130451338359043.md',
   'research/memory-before-story-block-20261006T093949578929.md',
-  'reviews/alpha-dialog/memory-before-6c5eef.md',
+  'reviews/wwr-dialog/memory-before-6c5eef.md',
   'research/title-3d-backup/notes.md',
   'reviews/task-backups/old.md',
   'jam-sphere-art/README.md',
@@ -98,7 +98,7 @@ test('staging copies exactly the mined files at their relative paths and drops s
   };
   walk(stage, '');
   assert.deepEqual(staged.sort(), [...MINED].sort());
-  assert.equal(fs.readFileSync(path.join(stage, 'reviews/alpha-dialog/verdict.md'), 'utf8'), '# reviews/alpha-dialog/verdict.md\n');
+  assert.equal(fs.readFileSync(path.join(stage, 'reviews/wwr-dialog/verdict.md'), 'utf8'), '# reviews/wwr-dialog/verdict.md\n');
 });
 
 test('the change signature moves when a mined note changes and ignores unmined files', (t) => {

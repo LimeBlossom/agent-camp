@@ -12,6 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { blenderGuardDeny } = loadTs('src/main/blenderGuard.ts');
@@ -35,7 +36,7 @@ const CASES = [
   ['git status', false, 'unrelated']
 ];
 
-test('blenderGuardDeny refuses flatpak run of Blender and names hive-blender', () => {
+test('blenderGuardDeny refuses flatpak run of Blender and names hive-blender', async () => {
   for (const [cmd, deny, label] of CASES) assert.equal(blenderGuardDeny(cmd) !== null, deny, label);
   assert.match(blenderGuardDeny('flatpak run org.blender.Blender -b'), /hive-blender/);
 });
@@ -59,11 +60,11 @@ test('a jailed agent running flatpak run org.blender.Blender is refused and guar
   });
   const out = (r) => (r && r.hookSpecificOutput) || {};
 
-  const r = fire('char-1', 'flatpak run org.blender.Blender -b --version');
+  const r = await fire('char-1', 'flatpak run org.blender.Blender -b --version');
   assert.equal(out(r).permissionDecision, 'deny');
   assert.match(out(r).permissionDecisionReason, /hive-blender/);
-  assert.notEqual(out(fire('char-1', 'hive-blender -b --version')).permissionDecision, 'deny');
-  assert.notEqual(out(fire('bulb-1', 'flatpak run org.blender.Blender -b')).permissionDecision, 'deny',
+  assert.notEqual(out(await fire('char-1', 'hive-blender -b --version')).permissionDecision, 'deny');
+  assert.notEqual(out(await fire('bulb-1', 'flatpak run org.blender.Blender -b')).permissionDecision, 'deny',
     'an agent outside the jail can still use flatpak run');
 
   await hive.flushWrites();
@@ -116,13 +117,13 @@ const flatpakLoc = spawnSync('flatpak', ['info', '--show-location', 'org.blender
 const haveBlender = flatpakLoc.status === 0 && fs.existsSync(path.join(flatpakLoc.stdout.trim(), 'files', 'blender', 'blender'));
 const bwrapWorks = fs.existsSync(JAIL_BWRAP) && spawnSync(JAIL_BWRAP, ['--ro-bind', '/', '/', '--dev-bind', '/dev', '/dev', '--proc', '/proc', 'true']).status === 0;
 
-test('live: in the jail flatpak run fails and hive-blender starts Blender', { skip: (!bwrapWorks && 'bwrap unusable here (nested jail?)') || (!haveBlender && 'no Blender flatpak'), timeout: 120000 }, async (t) => {
-  const { home, hive, root } = await hiveIn(t, 'hive-blender-live-', '/var/tmp');
+test('live: in the jail flatpak run fails and hive-blender starts Blender', { skip: liveJailSkip(JAILED, bwrapWorks) || (!haveBlender && 'no Blender flatpak'), timeout: 120000 }, async (t) => {
+  const { home, hive, root } = await hiveIn(t, 'hive-blender-live-', jailFixtureRoot());
   const scratchRoot = path.join(home, 'scratch');
   fs.mkdirSync(path.join(scratchRoot, 'char-1'), { recursive: true });
   const r = jailPlan({
     provider: 'claude', agentId: 'char-1', home: os.homedir(), agentDir: path.join(root, 'agents', 'char-1'), hiveRoot: root,
-    scratchRoot, cwd: path.join(scratchRoot, 'char-1'), extraWritable: [], runtimeDirs: []
+    scratchRoot, cwd: path.join(scratchRoot, 'char-1'), extraWritable: [], runtimeDirs: [], mainTrees: []
   });
   assert.equal(r.ok, true, r.error);
   const jailed = (cmd) => spawnSync(JAIL_BWRAP, jailArgv(r.plan, ['/bin/sh', '-c', cmd]), { encoding: 'utf8', timeout: 90000 });

@@ -3,6 +3,7 @@
  * its recent mail, its memory file and the git state of its worktrees. The session log
  * can be empty (agy keeps none), so these are what tell the next session where things stand.
  */
+import { agentStamp } from './agentTime';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
@@ -76,23 +77,26 @@ async function worktreeDirs(scratchRoot: string, agentId: string): Promise<strin
 }
 
 /** Git state of the agent's worktrees, dirty or unpushed ones first, then by newest HEAD. */
-export async function gatherRepos(dirs: string[], fallbackDir?: string): Promise<HandoffRepo[]> {
+export async function gatherRepos(dirs: string[], fallbackDir?: string, exclude: string[] = []): Promise<HandoffRepo[]> {
   const seen = new Set<string>();
+  for (const dir of exclude) {
+    const top = (await git(dir, ['rev-parse', '--show-toplevel'])).trim();
+    if (top) seen.add(top);
+  }
   const found: Array<{ repo: HandoffRepo; busy: boolean; headAt: number }> = [];
   const visit = async (dir: string): Promise<void> => {
     const top = (await git(dir, ['rev-parse', '--show-toplevel'])).trim();
     if (!top || seen.has(top)) return;
     seen.add(top);
-    const [branch, head, headAt, status, diffStat, pushed] = await Promise.all([
+    const [branch, head, headAt, status, pushed] = await Promise.all([
       git(top, ['rev-parse', '--abbrev-ref', 'HEAD']),
       git(top, ['log', '-1', '--format=%h %s']),
       git(top, ['log', '-1', '--format=%ct']),
       git(top, ['status', '--short']),
-      git(top, ['diff', '--stat']),
       unpushed(top)
     ]);
     found.push({
-      repo: { path: top, status, diffStat, branch: branch.trim() || undefined, head: head.trim() || undefined, unpushed: pushed },
+      repo: { path: top, status, branch: branch.trim() || undefined, head: head.trim() || undefined, unpushed: pushed },
       busy: !!status.trim() || pushed.commits.length > 0,
       headAt: Number(headAt.trim()) || 0
     });
@@ -141,7 +145,7 @@ async function memoryLine(agentDir: string): Promise<string> {
   const path = join(agentDir, 'memory.md');
   try {
     const s = await stat(path);
-    return `Read ${path} before acting: your own digest (${s.size} chars, last written ${new Date(s.mtimeMs).toISOString()}).`;
+    return `Read ${path} before acting: your own digest (${s.size} chars, last written ${agentStamp(s.mtimeMs)}).`;
   } catch {
     return `No memory file at ${path} yet.`;
   }
@@ -155,7 +159,8 @@ export async function gatherHandoff(input: GatherInput): Promise<Gathered> {
     memoryLine(agentDir),
     worktreeDirs(input.scratchRoot, input.agentId)
   ]);
-  const repos = await gatherRepos([...worktrees, ...(input.extraDirs ?? [])], input.fallbackDir);
+  // The hive repo's status is every agent's churn, never this card's state.
+  const repos = await gatherRepos([...worktrees, ...(input.extraDirs ?? [])], input.fallbackDir, [input.hiveRoot]);
   return { cards, hiddenBlocked, mail, memory, repos };
 }
 

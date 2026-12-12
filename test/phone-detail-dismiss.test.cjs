@@ -14,7 +14,7 @@ const { startPhoneServer, serveFile, audioMimeForPath, videoMimeForPath } = load
 const { parsePhoneMarkdown } = loadTs('src/main/phoneMarkdown.ts');
 
 const asked = () => ({
-  id: 'asked', title: 'Pick one', project: 'Alpha', assignee: 'worker', status: 'blocked',
+  id: 'asked', title: 'Pick one', project: 'WWR', assignee: 'worker', status: 'blocked',
   description: 'The plan.', notes: 'Boss notes here.', result: '', dependsOn: ['other'],
   createdAt: '2026-11-01T00:00:00Z', updatedAt: '2026-11-02T00:00:00Z',
   humanQA: [
@@ -30,7 +30,7 @@ function phone(tasks, patchOk = true) {
   const patches = [], mail = [];
   const deps = {
     token: () => 'secret',
-    state: () => ({ agents: [{ id: 'worker', name: 'Elm' }] }),
+    state: () => ({ agents: [{ id: 'worker', name: 'Fuecoco' }] }),
     tasks: () => ({ tasks }),
     patchTask: (id, patch) => {
       patches.push({ id, patch });

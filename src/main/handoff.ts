@@ -9,9 +9,10 @@
  * test/handoff.test.cjs pins them.
  */
 
+import { agentClock, agentStamp } from './agentTime';
 import { isBacklogged } from '../shared/backlog';
-import { APPROVAL_ANSWER, AWAITING_MERGE } from './taskPatch';
-import { humanWords } from './humanName';
+import { APPROVAL_ANSWER } from './taskPatch';
+import { inReview } from './mergeNote';
 
 export const HANDOFF_CAP = 6000;
 const MAX_MESSAGES = 4;
@@ -20,8 +21,6 @@ const MESSAGE_CHARS = 600;
 const CALL_CHARS = 200;
 const RESULT_CHARS = 160;
 const MIN_TOOLS = 3;
-const NOTE_LINES = 3;
-const NOTE_CHARS = 400;
 const WHY_CHARS = 300;
 const MAIL_SUBJECT_CHARS = 160;
 const MAIL_BODY_CHARS = 300;
@@ -29,7 +28,8 @@ const MIN_MAIL = 2;
 const MAX_UNPUSHED = 5;
 /** An answer this close to the card's last update is the last thing that happened on it. */
 const FRESH_ANSWER_MS = 5 * 60_000;
-const waitsOn = (): RegExp => new RegExp(`\\b(?:awaiting|waiting (?:on|for)|waits (?:on|for)|blocked on)\\s+(?:the boss|boss|${humanWords()})\\b`, 'i');
+/** A note saying the card waits on a person. A merge wait is read from the typed review, not from "awaiting boss merge" (card 2397). */
+const WAITS_ON = /\b(?:awaiting|waiting (?:on|for)|waits (?:on|for)|blocked on)\s+(?:lime|the boss|boss|the human)\b(?!\s+merge\b)/i;
 
 export interface ToolStep {
   call: string;
@@ -47,15 +47,14 @@ export interface HandoffCard {
   id: string;
   title?: string;
   status?: string;
-  notes?: string;
   /** On a blocked card: what the agent can do on it. */
   why?: string;
 }
 
 export interface HandoffRepo {
   path: string;
+  /** `git status --short`, counted, never listed. */
   status: string;
-  diffStat: string;
   branch?: string;
   /** Short hash and subject of HEAD. */
   head?: string;
@@ -84,6 +83,7 @@ export interface BoardCard {
   backloggedAt?: unknown;
   dependsOn?: unknown;
   updatedAt?: unknown;
+  review?: unknown;
 }
 
 export interface HandoffInput {
@@ -91,12 +91,12 @@ export interface HandoffInput {
   from: string;
   to?: string;
   resetAtMs?: number;
-  /** Why the session ended: its usage limit (default) or the human switching models. */
-  reason?: 'limit' | 'manual' | 'checkpoint';
+  /** Why the session ended: its usage limit (default), the human switching models, or a Camp restart it could not resume across. */
+  reason?: 'limit' | 'manual' | 'checkpoint' | 'step' | 'restart';
   nowMs: number;
   digest: SessionDigest;
   cards: HandoffCard[];
-  /** Blocked cards left out because they only wait on the human or another agent. */
+  /** Blocked cards left out because they only wait on Lime or another agent. */
   hiddenBlocked?: number;
   repos: HandoffRepo[];
   mail?: HandoffMail[];
@@ -110,7 +110,6 @@ export interface HandoffInput {
 
 const oneLine = (s: string): string => s.replace(/\s+/g, ' ').trim();
 const clip = (s: string, n: number): string => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
-const clipStart = (s: string, n: number): string => (s.length > n ? `…${s.slice(s.length - n + 1)}` : s);
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
 
 function parse(line: string): Record<string, unknown> | null {
@@ -249,10 +248,10 @@ function noteLines(card: BoardCard): string[] {
 }
 
 /**
- * What the agent can do on a blocked card, or null when the card only waits on the human
+ * Why a blocked card is the agent's to act on, or null when the card only waits on Lime
  * (backlog, an open ask, a note saying so) or on another agent (a dependency still
- * open, the Boss's merge). A fresh answer from the human that is not an approval is the
- * agent's to act on even when the card's last note says it awaits a merge.
+ * open, a merge review). A fresh answer from Lime that is not an approval is the
+ * agent's to act on even when the card is in merge review.
  */
 export function blockedWork(card: BoardCard, byId: ReadonlyMap<string, BoardCard>): string | null {
   if (isBacklogged(card)) return null;
@@ -263,51 +262,53 @@ export function blockedWork(card: BoardCard, byId: ReadonlyMap<string, BoardCard
   const ask = asks[asks.length - 1];
   if (ask && !str(ask.a).trim()) return null;
   if (ask && !APPROVAL_ANSWER.test(str(ask.a)) && !(Date.parse(str(card.updatedAt)) - Date.parse(str(ask.answeredAt)) > FRESH_ANSWER_MS)) {
-    return `The human answered your ask: ${clip(oneLine(str(ask.a)), WHY_CHARS)}`;
+    return `Lime answered your ask: ${clip(oneLine(str(ask.a)), WHY_CHARS)}`;
   }
   const last = noteLines(card).at(-1) ?? '';
-  if (AWAITING_MERGE.test(last) || waitsOn().test(last)) return null;
-  return last ? `its last note is a step of yours: ${clip(last, WHY_CHARS)}` : 'blocked with no note or ask saying what it waits on';
+  if (inReview(card) || WAITS_ON.test(last)) return null;
+  // The note itself is history (a resolved freeze, a parked wrap-up); `hive-card` reads it when the agent wants it.
+  return `blocked with no open dependency, open ask or merge wait recorded; read it with \`hive-card ${str(card.id)}\``;
 }
 
-/** The agent's cards for the note: doing and todo in full, then the blocked ones it can
- *  act on, each with the last lines of its notes; the other blocked ones are counted. */
+/** The agent's cards for the note: doing and todo, then the blocked ones it can act on
+ *  with what it can do there; the other blocked ones are counted. A card's notes log is
+ *  history for people and the Boss (hive-card reads it), and the start prompt carries the
+ *  current card's brief, so neither is copied here. */
 export function pickCards(tasks: readonly BoardCard[], agentId: string): { cards: HandoffCard[]; hiddenBlocked: number } {
   const byId = new Map(tasks.map((t) => [String(t.id), t]));
   const cards: HandoffCard[] = [];
   let hiddenBlocked = 0;
   for (const status of ['doing', 'todo', 'blocked']) {
     for (const t of tasks) {
-      if (t.assignee !== agentId || t.status !== status) continue;
+      if (t.assignee !== agentId || t.status !== status || isBacklogged(t)) continue;
       const why = status === 'blocked' ? blockedWork(t, byId) : undefined;
       if (why === null) { hiddenBlocked++; continue; }
-      const notes = noteLines(t).slice(-NOTE_LINES).join(' | ');
-      cards.push({ id: String(t.id ?? '?'), title: str(t.title) || undefined, status, ...(notes ? { notes } : {}), ...(why ? { why } : {}) });
+      cards.push({ id: String(t.id ?? '?'), title: str(t.title) || undefined, status, ...(why ? { why } : {}) });
     }
   }
   return { cards, hiddenBlocked };
 }
 
+/** The handoff without its "## Open cards" section: a worker's start packet already names its card and my-tasks.md lists the rest. */
+export function withoutOpenCards(handoff: string): string {
+  return handoff.replace(/^## Open cards\n[\s\S]*?(?=^## |(?![\s\S]))/m, '').replace(/\n{3,}/g, '\n\n');
+}
+
 function clock(ms: number): string {
-  return new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+  return agentClock(ms);
 }
 
 function stamp(ms: number): string {
-  return `${new Date(ms).toISOString().slice(0, 16).replace('T', ' ')}Z`;
+  return agentStamp(ms);
 }
 
 function renderRepo(r: HandoffRepo): string {
-  // Only blank lines go: the leading column of `--short` is the index state.
-  const lines = (t: string): string[] => t.split('\n').filter((l) => l.trim());
-  const status = lines(r.status);
-  const stat = lines(r.diffStat);
-  const statusText = status.length ? [...status.slice(0, 12), ...(status.length > 12 ? [`… ${status.length - 12} more`] : [])].join('\n') : '(clean)';
-  const statText = stat.length ? [...(stat.length > 8 ? ['…'] : []), ...stat.slice(-8)].join('\n') : '(no unstaged changes)';
+  const dirty = r.status.split('\n').filter((l) => l.trim()).length;
   const where = r.branch ? `branch ${r.branch}${r.head ? `, HEAD ${clip(r.head, 120)}` : ''}\n` : '';
   const pushed = r.unpushed
     ? `${r.unpushed.label}${r.unpushed.commits.length ? `:\n${r.unpushed.commits.slice(0, MAX_UNPUSHED).map((c) => clip(c, 120)).join('\n')}` : ''}\n`
     : '';
-  return `## Git: ${r.path}\n${where}${pushed}\`git status --short\`:\n\`\`\`\n${statusText}\n\`\`\`\n\`git diff --stat\`:\n\`\`\`\n${statText}\n\`\`\``;
+  return `## Git: ${r.path}\n${where}${pushed}${dirty ? `${dirty} dirty file${dirty === 1 ? '' : 's'}` : 'clean'}\n`;
 }
 
 /**
@@ -319,22 +320,25 @@ function renderRepo(r: HandoffRepo): string {
 export function buildHandoff(input: HandoffInput, cap = HANDOFF_CAP, redact: (s: string) => string = (s) => s): string {
   const stopped = input.reason === 'checkpoint'
     ? 'was stopped at the tests-to-implementation checkpoint: the failing tests are committed and this session implements them'
+    : input.reason === 'step'
+    ? "was stopped at a step boundary: the card's next step is of another kind, so this session's engine was picked for that step"
     : input.reason === 'manual'
     ? 'was stopped when the human switched models'
+    : input.reason === 'restart'
+    ? 'was stopped when Camp restarted, and could not be resumed in place'
     : `stopped at its usage limit${input.resetAtMs ? ` (resets ${clock(input.resetAtMs)})` : ''}`;
   const head = [
     `# Handoff for ${input.agentName}`,
     '',
-    `Written by the harness ${new Date(input.nowMs).toISOString()}. The previous session ran on ${input.from} and ${stopped}${input.to ? `; this one runs on ${input.to}` : ''}. Nothing below was summarised by a model: the harness read it from the card board, your folders, your worktrees and the end of that session's log.`,
+    `Written by the harness ${agentStamp(input.nowMs)}. The previous session ran on ${input.from} and ${stopped}${input.to ? `; this one runs on ${input.to}` : ''}. Nothing below was summarised by a model: the harness read it from the card board, your folders, your worktrees and the end of that session's log.`,
     ...(input.stopDetail ? ['', `The provider's stop message: ${clip(oneLine(redact(input.stopDetail)), WHY_CHARS)}`] : [])
   ].join('\n');
   const hidden = input.hiddenBlocked ?? 0;
   const cards = [
     '## Open cards',
-    ...(input.cards.length ? input.cards.map((c) => {
-      const notes = c.notes ? clipStart(oneLine(c.notes), NOTE_CHARS) : '';
-      return `- \`${c.id}\` ${c.status ?? ''}: ${clip(oneLine(c.title ?? ''), 160)}${c.why ? `\n  yours because: ${c.why}` : ''}${notes ? `\n  notes: ${notes}` : ''}`;
-    }) : [hidden ? '_None you can act on._' : '_None._']),
+    ...(input.cards.length ? input.cards.map((c) =>
+      `- \`${c.id}\` ${c.status ?? ''}: ${clip(oneLine(c.title ?? ''), 160)}${c.why ? `\n  yours because: ${c.why}` : ''}`
+    ) : [hidden ? '_None you can act on._' : '_None._']),
     ...(hidden ? [`${hidden} blocked card${hidden === 1 ? '' : 's'} waiting on others, not shown.`] : [])
   ].join('\n');
   const memory = input.memory ? `## Memory\n${input.memory}` : '';

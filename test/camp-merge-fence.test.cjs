@@ -1,12 +1,13 @@
 'use strict';
 
+require('../test-support/fixture-identity.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-delete process.env.HIVE_ROOT; // validate projects against the bundled list, not the ambient hive
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
@@ -41,13 +42,9 @@ function setupRepos(tmpDir) {
   const worktreeDir = path.join(tmpDir, 'worktree');
   fs.mkdirSync(repoDir, { recursive: true });
   git('init', '-b', 'main', repoDir);
-  git('-C', repoDir, 'config', 'user.name', 'Tester');
-  git('-C', repoDir, 'config', 'user.email', 'tester@example.com');
   commitFile(repoDir, 'init.txt', 'initial commit');
 
   git('-C', repoDir, 'worktree', 'add', '-b', 'feature', worktreeDir, 'main');
-  git('-C', worktreeDir, 'config', 'user.name', 'Tester');
-  git('-C', worktreeDir, 'config', 'user.email', 'tester@example.com');
 
   return { repoDir, worktreeDir };
 }
@@ -326,8 +323,8 @@ test('card schema/validation: bad fence value is refused by patch_card and creat
     // Non-array fence on createCard
     const resCreateBad = createCard({
       title: 'New Task',
-      assignee: 'quince-mvnvoaig',
-      project: 'General',
+      assignee: 'quaxly-mvnvoaig',
+      project: 'PokeCamp',
       fence: 'not-an-array',
       outboxDir
     });
@@ -337,8 +334,8 @@ test('card schema/validation: bad fence value is refused by patch_card and creat
     // Valid fence on createCard succeeds
     const resCreateValid = createCard({
       title: 'New Task',
-      assignee: 'quince-mvnvoaig',
-      project: 'General',
+      assignee: 'quaxly-mvnvoaig',
+      project: 'PokeCamp',
       fence: ['src/main/campTools.ts'],
       outboxDir
     });
@@ -354,7 +351,7 @@ test('card schema/validation: bad fence value is refused by patch_card and creat
 // ─────────────────────────────────────────────────────────────────────────────
 
 test('taskPatch: planTaskMessage validates fence and refuses non-list of non-empty strings', () => {
-  const tasks = [{ id: 'card-1', title: 'Existing card', assignee: 'quince-mvnvoaig', status: 'todo' }];
+  const tasks = [{ id: 'card-1', title: 'Existing card', assignee: 'quaxly-mvnvoaig', status: 'todo' }];
   const now = '2026-10-29T00:00:00.000Z';
 
   // Bad fence in task-patch from Boss
@@ -396,7 +393,7 @@ test('taskPatch: planTaskMessage validates fence and refuses non-list of non-emp
   // Bad fence in task-create from Boss
   const planBadCreate = planTaskMessage({
     act: 'task-create',
-    body: { id: 'card-new', title: 'New', assignee: 'quince-mvnvoaig', fence: [123] },
+    body: { id: 'card-new', title: 'New', assignee: 'quaxly-mvnvoaig', fence: [123] },
     sender: 'boss',
     isBoss: true,
     tasks,
@@ -408,7 +405,7 @@ test('taskPatch: planTaskMessage validates fence and refuses non-list of non-emp
   // Valid fence in task-create from Boss
   const planValidCreate = planTaskMessage({
     act: 'task-create',
-    body: { id: 'card-new', title: 'New', assignee: 'quince-mvnvoaig', fence: ['src/**'] },
+    body: { id: 'card-new', title: 'New', assignee: 'quaxly-mvnvoaig', fence: ['src/**'] },
     sender: 'boss',
     isBoss: true,
     tasks,

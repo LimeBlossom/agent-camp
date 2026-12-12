@@ -5,6 +5,9 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const loadTs = require('../test-support/load-ts.cjs');
+const { holdsDormantWake, restartPendingRefusal } = loadTs('src/main/restartPending.ts');
+const restartPendingOff = { state: () => null, isOn: () => false };
 
 function mainHandler({ cards = [], hasMail = false, idle = true, boundary = true, eligible = true, canClose = true } = {}) {
   const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
@@ -12,6 +15,7 @@ function mainHandler({ cards = [], hasMail = false, idle = true, boundary = true
   const snippet = source.slice(start, source.indexOf('\n});', start) + 4);
   let handler;
   const kills = [];
+  const forgets = [];
   const ctx = {
     ipcMain: { handle: (_name, fn) => { handler = fn; } },
     isDesktopSender: () => false, ptyForAgent: () => 'pty',
@@ -20,11 +24,13 @@ function mainHandler({ cards = [], hasMail = false, idle = true, boundary = true
     todoNudgeFacts: () => ({ eligible, canClose, cards, hasMail }),
     todoNudger: { closeStands: () => idle, shouldClose: () => boundary, finished: () => true },
     ptyManager: { kill: id => kills.push(id) }, teardownPty: () => {},
-    hive: { appendLog: () => {} }, console: { log: () => {} }
+    hive: { appendLog: () => {} }, console: { log: () => {} },
+    agentPicker: { forget: (id) => forgets.push(id) },
+    holdsDormantWake, restartPending: restartPendingOff
   };
   vm.createContext(ctx);
   vm.runInContext(ts.transpileModule(snippet, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
-  return { result: handler({ sender: {} }, 'worker'), kills };
+  return { result: handler({ sender: {} }, 'worker'), kills, forgets };
 }
 
 test('accepted last-card close parks; open work or unread mail requests a fresh wake', () => {
@@ -34,6 +40,12 @@ test('accepted last-card close parks; open work or unread mail requests a fresh 
     assert.equal(h.result.wake, wake);
     assert.deepEqual(h.kills, ['pty']);
   }
+});
+
+test('a close with no next card forgets the session pick; a card hop keeps it', () => {
+  assert.deepEqual(mainHandler({}).forgets, ['worker']);
+  assert.deepEqual(mainHandler({ hasMail: true }).forgets, ['worker'], 'mail alone is no card to keep the pick for');
+  assert.deepEqual(mainHandler({ cards: [{ id: 'next', status: 'todo' }] }).forgets, []);
 });
 
 test('main revalidates idle, handoff, eligibility and closeability before killing', () => {
@@ -68,4 +80,74 @@ test('renderer honors parked result and preserves queued-message/draft guards', 
     if (draft || queue.length) assert.deepEqual(calls, [['refuse', draft ? 'draft' : 'queued-message']]);
     else assert.deepEqual(calls, [['close'], ['sleep', wake], ...(wake ? [['wake']] : [])]);
   }
+});
+
+test('setCardPatchGate card-start-refused guarantees fresh-session close on idle even after prior close refusals', () => {
+  const { TodoNudger, openCards, cardStartRefusal } = loadTs('src/main/todoNudge.ts');
+  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const start = source.indexOf('hive.setCardPatchGate(');
+  const snippet = source.slice(start, source.indexOf('\n});', start) + 4);
+  let seq = 0;
+  const pending = new Map();
+  const scheduler = {
+    set: (fn) => { const h = ++seq; pending.set(h, fn); return h; },
+    clear: (h) => { pending.delete(h); }
+  };
+  const flush = () => { for (const [h, fn] of [...pending]) { pending.delete(h); fn(); } };
+  const ledger = [
+    { id: 'old-card', assignee: 'worker', status: 'done', notes: 'awaiting boss merge', brief: 'merged' },
+    { id: 'next-card', assignee: 'worker', status: 'todo' }
+  ];
+  const closes = [];
+  const nudges = [];
+  const logs = [];
+  const facts = (id) => ({
+    eligible: true,
+    hasMail: false,
+    canClose: true,
+    cards: openCards(id, ledger),
+    finishedCards: ledger.filter((c) => c.assignee === id && (c.status === 'done' || c.status === 'blocked')),
+    memoryUpdated: true
+  });
+  const todoNudger = new TodoNudger({
+    facts,
+    nudge: (_id, cards) => { nudges.push(cards.map((c) => c.id)); return true; },
+    ignored: () => {},
+    close: (_id, cards) => { closes.push(cards.map((c) => c.id)); return true; },
+    scheduler
+  });
+  let gate;
+  const ctx = {
+    hive: {
+      setCardPatchGate: (fn) => { gate = fn; },
+      appendLog: (entry) => logs.push(entry)
+    },
+    todoNudgeFacts: facts,
+    todoNudger,
+    openCards,
+    cardStartRefusal,
+    tasksOf: (l) => l,
+    restartPendingRefusal, restartPending: restartPendingOff
+  };
+  vm.createContext(ctx);
+  vm.runInContext(ts.transpileModule(snippet, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
+
+  todoNudger.begin('worker', ['old-card', 'next-card'], ['old-card']);
+  todoNudger.noteHook('worker', 'Stop');
+  flush();
+  todoNudger.closeRefused('worker', 'queued-message');
+  flush();
+  todoNudger.closeRefused('worker', 'queued-message');
+  assert.equal(closes.length, 2);
+
+  todoNudger.noteHook('worker', 'PreToolUse');
+  const refusal = gate('worker', 'next-card', { status: 'doing' }, ledger);
+  assert.match(String(refusal), /starts in a fresh session/);
+  assert.equal(logs.some((e) => e.kind === 'card-start-refused' && e.card === 'next-card'), true);
+
+  todoNudger.noteHook('worker', 'Stop');
+  flush();
+  assert.equal(closes.length, 3, 'session must propose close after card-start-refused and Stop');
+  assert.deepEqual(closes.at(-1), ['next-card']);
+  assert.deepEqual(nudges, [], 'must never nudge old session onto next-card');
 });

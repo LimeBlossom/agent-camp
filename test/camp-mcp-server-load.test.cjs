@@ -135,7 +135,7 @@ test('built campMcpServer.js answers initialize + tools/list under Electron ELEC
   const list = res.responses.find((r) => r.id === 2);
   assert.ok(list && list.result && Array.isArray(list.result.tools), `tools/list failed: ${JSON.stringify(list)}`);
   const names = new Set(list.result.tools.map((t) => t.name));
-  for (const requiredTool of ['ask_human', 'create_card', 'merge', 'restart_camp', 'restart_agent', 'floor']) {
+  for (const requiredTool of ['ask_lime', 'create_card', 'merge', 'restart_camp', 'restart_agent', 'floor']) {
     assert.ok(names.has(requiredTool), `tools/list missing expected Boss tool: ${requiredTool}`);
   }
 });
@@ -173,7 +173,7 @@ test('built campMcpServer.js reads custom timings from CAMP_CONFIG_PATH without 
     fs.writeFileSync(cfgFile, JSON.stringify({ timings: { stallAfterMs: 10_000 } }), 'utf8');
     fs.writeFileSync(
       path.join(customHive, 'tasks.json'),
-      JSON.stringify({ tasks: [{ id: 'stall-card', status: 'doing', assignee: 'worker-1', project: 'Camp', title: 'Stall check' }] }),
+      JSON.stringify({ tasks: [{ id: 'stall-card', status: 'doing', assignee: 'worker-1', project: 'PokeCamp', title: 'Stall check' }] }),
       'utf8'
     );
     fs.writeFileSync(
@@ -235,7 +235,7 @@ test('built campMcpServer.js answers from inside an asar archive', async () => {
     );
     assert.equal(res.code, 0, `campMcpServer crashed from asar (code=${res.code}):\n${res.stderr}`);
     const list = res.responses.find((r) => r.id === 2);
-    assert.ok(list?.result?.tools?.some((t) => t.name === 'ask_human'), `tools/list from asar: ${res.stdout}\n${res.stderr}`);
+    assert.ok(list?.result?.tools?.some((t) => t.name === 'ask_lime'), `tools/list from asar: ${res.stdout}\n${res.stderr}`);
   } finally {
     rmTree(packDir);
   }
@@ -247,7 +247,7 @@ test('built campMcpServer.js offers no tools to an agy session that is not the B
   const res = await runMcpSession(
     process.execPath,
     [builtServerPath],
-    { ...process.env, HIVE_ROOT: hiveDir, AGENT_ID: 'quince-1', CAMP_BOSS_ID: 'god-test' },
+    { ...process.env, HIVE_ROOT: hiveDir, AGENT_ID: 'quaxly-1', CAMP_BOSS_ID: 'god-test' },
     [
       { id: 1, method: 'initialize', params: {} },
       { id: 2, method: 'tools/list', params: {} },
@@ -257,7 +257,7 @@ test('built campMcpServer.js offers no tools to an agy session that is not the B
   assert.equal(res.code, 0, res.stderr);
   assert.deepEqual(res.responses.find((r) => r.id === 2).result.tools, []);
   assert.equal(res.responses.find((r) => r.id === 3).result.isError, true);
-  assert.equal(fs.existsSync(path.join(hiveDir, 'agents', 'quince-1', 'camp-mcp.json')), false);
+  assert.equal(fs.existsSync(path.join(hiveDir, 'agents', 'quaxly-1', 'camp-mcp.json')), false);
 });
 
 test('built campMcpServer.js offers no tools to a personal agy session with no AGENT_ID', async () => {

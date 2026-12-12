@@ -77,7 +77,7 @@ function phoneServer(tasks) {
   const originalCreate = http.createServer, originalInterfaces = os.networkInterfaces;
   const deps = {
     token: () => 'secret',
-    state: () => ({ agents: [{ id: 'w1', name: 'Elm' }] }),
+    state: () => ({ agents: [{ id: 'w1', name: 'Fuecoco' }] }),
     tasks: () => ({ tasks }),
     patchTask: () => true,
     sendToGod: () => {},
@@ -198,7 +198,7 @@ test('phone Ask Me tab renders question askedAt as local time plus relative ago'
     live: true,
     asks: [{ id: 't1', title: 'Restart Camp', assignee: 'w1', project: 'Camp', q: 'Restart now?', askedAt }],
     board: [],
-    agents: [{ id: 'w1', name: 'Elm' }]
+    agents: [{ id: 'w1', name: 'Fuecoco' }]
   };
 
   const p = phonePage([state]);
@@ -226,7 +226,7 @@ test('phone Ask Me tab: when a card has several asks, each shows its own time', 
       { id: 't-multi', title: 'Multi Ask', assignee: 'w1', project: 'Camp', q: 'Second question?', askedAt: t2 }
     ],
     board: [],
-    agents: [{ id: 'w1', name: 'Elm' }]
+    agents: [{ id: 'w1', name: 'Fuecoco' }]
   };
 
   const p = phonePage([state]);
@@ -254,7 +254,7 @@ test('phone Task Detail renders each question askedAt with local time and relati
     live: true,
     asks: [{ id: 't1', title: 'Card 1', assignee: 'w1', project: 'Camp', q: 'Open question?', askedAt: t2 }],
     board: [],
-    agents: [{ id: 'w1', name: 'Elm' }]
+    agents: [{ id: 'w1', name: 'Fuecoco' }]
   };
   const detail = {
     ok: true,
@@ -282,6 +282,31 @@ test('phone Task Detail renders each question askedAt with local time and relati
   assert.ok(detailText.includes(localTime2), `open Q&A shows local time "${localTime2}"`);
   assert.match(detailText, /\b5\s*h\s*ago\b/i, 'earlier Q&A shows "5h ago"');
   assert.match(detailText, /\b1\s*h\s*ago\b/i, 'open Q&A shows "1h ago"');
+});
+
+test('phone ASK ME and task detail render related card context from the live ledger', async () => {
+  const tasks = [
+    {
+      id: 'source', title: 'Source', status: 'blocked', related: ['peer'],
+      humanQA: [{ q: 'Which folders?' }]
+    },
+    { id: 'peer', title: 'Earlier inventory', status: 'done', related: ['source'], supersededBy: 'source' }
+  ];
+  const server = phoneServer(tasks);
+  const state = await server.request('/api/state');
+  const source = await server.request('/api/task?id=source');
+  const peer = await server.request('/api/task?id=peer');
+  assert.ok(peer.body.task.relations.includes('Superseded by source'));
+
+  const p = phonePage([state.body], { source: source.body });
+  await p.tick();
+  p.tab('ask');
+  await p.tick();
+  const text = 'Related: peer (done, open ask no, Earlier inventory)';
+  assert.ok(p.text().includes(text));
+  p.all('tlink')[0].onclick();
+  await p.tick();
+  assert.ok(p.text().includes(text));
 });
 
 // ── Point 4: Desktop ASK ME board card renders askedAt (local time + x h ago) ──
@@ -326,7 +351,7 @@ test('phone Ask Me tab handles missing or unparseable askedAt defensively withou
       { id: 't-bad-2', title: 'Garbage Time', assignee: 'w1', project: 'Camp', q: 'Bad timestamp?', askedAt: 'not-a-date' }
     ],
     board: [],
-    agents: [{ id: 'w1', name: 'Elm' }]
+    agents: [{ id: 'w1', name: 'Fuecoco' }]
   };
 
   const p = phonePage([state]);

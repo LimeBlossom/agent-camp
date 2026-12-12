@@ -1,5 +1,5 @@
 [Unit]
-Description=Camp UI: CPU and IO priority over agent work, protected memory
+Description=Poke Camp UI: CPU and IO priority over agent work, protected memory
 
 [Slice]
 CPUWeight=1000

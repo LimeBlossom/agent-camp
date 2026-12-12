@@ -1,0 +1,46 @@
+
+      ▄▀▀▄        Antigravity CLI 1.5.23
+     ▀▀▀▀▀▀       <redacted> (Google AI Pro)
+    ▀▀▀▀▀▀▀▀      Orchestrator (Neon)
+   ▄▀▀    ▀▀▄     ~/project
+  ▄▀▀      ▀▀▄
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+> 
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+└ Models & Quota
+
+  Account: <redacted>
+
+GEMINI MODELS
+  Models within this group: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen, Orchestrator (Neon), Orchestrator (Carbon
+
+  Weekly Limit Remaining
+    [█████████████████░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 33.17%
+    Refreshes in 5d 1h 23m
+
+  Five Hour Limit Remaining
+    [████████████████████████████████████████████░░░░░░] 87.60%
+    Refreshes in 4h 10m
+
+
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus 5.5, Claude Sonnet 5.5
+
+  Weekly Limit Remaining
+    [░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░] 0.00%
+    Refreshes in 5d 5h 35m
+
+  Five Hour Limit Remaining
+    Disabled: You have hit your weekly limit, the 5-hour limit does not currently apply. Your weekly limit will fully re
+
+
+  │Within each group, models share a weekly limit and a 5-hour limit. Quota is
+  │consumed proportionally to the cost of the tokens. Thus, limits will last
+  │longer with shorter tasks or using more cost-effective models. The 5-hour
+  │limit smooths out aggregate demand to fairly distribute global capacity
+  │across all users, while your weekly limit is tied directly to your individual
+  │tier.
+
+  ↑/↓ Scroll · pgup/pgdown Page · ctrl+end Bottom · ctrl+home Top · esc Close
+Orchestrator (Neon) │ ctx 0% ░░░░░░ │ gemini-5h 88% (4h10m) · 3p-wk 0% (5d5h) · gemini-wk 33% (5d1h)

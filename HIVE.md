@@ -163,6 +163,39 @@ michael`, flagged `isGod`. It is an ordinary `claude` process — the *intellige
 Its escalation policy (what counts as "critical") lives in its system prompt and
 is the primary control surface — tune the prompt, not the code.
 
+### Worker pool
+
+The Boss can create generic code or research with `assignment: "pool"` and
+omit `assignee`. An optional `preferredAssignee` breaks a tie when that worker
+is ready. Pin a queued card by setting `assignment: "manual"` and `assignee` in
+one edit. A claim keeps its owner through tests and implementation.
+
+The operator can add this setting to Camp's `config.json`:
+
+```json
+{
+  "poolAssignment": {
+    "authorizedPokeCampCardId": "boss-approved-canary-id",
+    "workers": {
+      "worker-id": { "kinds": ["code", "research"], "projects": ["PokeCamp"] }
+    }
+  }
+}
+```
+
+- To run the packaged canary, get the Boss's serial-slot release, allowlist an
+  eligible dormant worker and authorize the exact PokeCamp card ID. Create the
+  card through `create_card` with pool assignment. Check the ledger for one
+  persisted owner and claim ID while todo, then verify that the ordinary wake
+  starts the same worker on the card. Hold the authorization through its
+  checkpoint and handoff. Check the serial slot again before authorizing
+  another canary.
+
+When a wake is interrupted, Camp retries with the persisted owner. The Boss
+can release a claimed todo with `assignment: "pool"` after checking that the
+worker is settled and launch and work have yet to start. Use the normal
+manual handoff for work with progress.
+
 ---
 
 ## 7. Phased plan

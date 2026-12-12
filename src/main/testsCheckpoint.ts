@@ -2,13 +2,24 @@
  * Tests-to-implementation checkpoint. A senior that wrote the failing tests and will
  * implement the same card declares `testsReady` with then:"implement" (taskPatch.ts).
  * The harness writes the agent's handoff and restarts it fresh on the card, on its
- * current model. Nothing asks the human: an engine switch happens only when its tier walk finds
- * the current engine out of quota. Pure over `CheckpointDeps`.
+ * current model, unless the step after the tests is of another kind (shared/cardSteps.ts):
+ * then the fresh start re-picks, so an art step reaches the engine reserved for art.
+ * Nothing asks Lime. Pure over `CheckpointDeps`.
  */
 import type { AgentModelEntry } from '../shared/modelBalance';
+import { cardSteps, currentStep, isCoverageCard, isTestsStep, stepLabel, type StepsCard } from '../shared/cardSteps';
 import type { SwitchResult } from './modelSwitch';
+import { isTestsOnlyRole } from '../shared/agentRole';
 
-export interface TestsReady { branch: string; worktree: string; head: string; then: string }
+export interface TestsReady { branch: string; worktree: string; head: string; then: string; uncovered?: unknown }
+
+/** Whether the declaration names every non-tests step of the card uncovered, so no failing test exists to implement against. */
+function coversNoStep(card: StepsCard, ready: TestsReady): boolean {
+  if (!Array.isArray(ready.uncovered) || !ready.uncovered.length) return false;
+  const named = new Set(ready.uncovered.map((e) => (e as { step?: unknown } | null)?.step));
+  const work = cardSteps(card).filter((s) => !isTestsStep(s)).length;
+  return work > 0 && Array.from({ length: work }, (_, i) => i + 1).every((n) => named.has(n));
+}
 
 export interface CheckpointAgentView {
   id: string;
@@ -22,35 +33,85 @@ export interface CheckpointAgentView {
 
 export interface CheckpointDeps {
   agent(id: string): CheckpointAgentView | null;
-  card(id: string): { id: string; assignee?: string; testsCheckpoint?: unknown } | null;
+  card(id: string): ({ id: string; assignee?: string; testsCheckpoint?: unknown } & StepsCard) | null;
   /** Write agents/<id>/handoff.md from the session that is ending. */
   writeHandoff(agentId: string, ready: TestsReady): Promise<void>;
-  /** Mark the card's checkpoint done, record `note` on it and tell its assignee to implement. */
+  /** Mark the card's checkpoint done and record `note` on it. Sends nothing. */
   settle(cardId: string, note: string): void;
+  /** Keep the "implement now" mail back until `agentId`'s restart is carried out. */
+  holdMail(agentId: string, cardId: string): void;
+  /** Send the "implement now" mail held for `agentId` (no restart is coming, or it already happened). */
+  releaseMail(agentId: string): void;
+  /** Mail the worker: it declared testsReady expecting a fresh session, so without word it ends its turn and waits. */
+  tell(agentId: string, cardId: string, body: string): void;
+  /** Whether the testsReady head already holds the fix (it changes non-test source). Optional; a throw means restart. */
+  holdsFix?(ready: TestsReady): Promise<boolean>;
   switcher: {
-    freshRestart(agentId: string, reason: string): Promise<SwitchResult>;
+    freshRestart(agentId: string, reason: string, opts?: { repick?: boolean }): Promise<SwitchResult>;
   };
   ledger(event: Record<string, unknown>): void;
 }
 
+const TEST_PATH = /(^|\/)(tests?|test-support|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$|Tests?\.cs$/;
+
+/** True when every changed file is a test file (also true for no files: nothing changed holds no fix). */
+export function onlyTestFiles(files: readonly string[]): boolean {
+  return files.every((f) => TEST_PATH.test(f));
+}
+
+export const ALL_UNCOVERED_CONTINUE = 'No restart is coming: your testsReady names every step uncovered, so there is no implement session. Continue the card in this session now, through to your done message.';
+
+export const COVERAGE_CONTINUE = 'No restart is coming: this is a coverage step, its tests already pass on the base and there is no code to implement. Continue the card in this session now, through to your done message.';
+
 export function createTestsCheckpoint(deps: CheckpointDeps) {
   /** Whether a testsReady declaration from `agentId` on `cardId` starts the checkpoint. */
-  function eligible(agentId: string, cardId: string, ready: TestsReady): CheckpointAgentView | null {
+  function eligible(agentId: string, cardId: string, ready: TestsReady) {
     if (ready.then !== 'implement') return null;
     const a = deps.agent(agentId);
-    if (!a || a.isGod || !a.live || /unit test/i.test(a.role ?? '')) return null;
+    if (!a || a.isGod || !a.live || isTestsOnlyRole(a.role)) return null;
     const card = deps.card(cardId);
     if (!card || card.assignee !== agentId || card.testsCheckpoint !== undefined) return null;
-    return a;
+    return { a, card };
   }
 
   async function onSignal(agentId: string, cardId: string, ready: TestsReady): Promise<{ fired: boolean }> {
-    const a = eligible(agentId, cardId, ready);
-    if (!a) return { fired: false };
+    const hit = eligible(agentId, cardId, ready);
+    if (!hit) return { fired: false };
+    const { a, card } = hit;
+    if (isCoverageCard(card)) {
+      // Coverage tests describe shipped behaviour and pass on the base: there is nothing to implement, so no restart.
+      deps.settle(cardId, `Checkpoint: testsReady head ${ready.head.slice(0, 8)} is a coverage step (tests for shipped behaviour); no implement session. The worker continues on the card.`);
+      deps.ledger({ kind: 'tests-checkpoint', phase: 'coverage', agentId, cardId, branch: ready.branch, head: ready.head });
+      deps.tell(agentId, cardId, COVERAGE_CONTINUE);
+      return { fired: false };
+    }
+    if (coversNoStep(card, ready)) {
+      deps.settle(cardId, `Checkpoint: testsReady head ${ready.head.slice(0, 8)} declares every step uncovered; no implement session. The worker continues on the card.`);
+      deps.ledger({ kind: 'tests-checkpoint', phase: 'all-uncovered', agentId, cardId, branch: ready.branch, head: ready.head });
+      deps.tell(agentId, cardId, ALL_UNCOVERED_CONTINUE);
+      return { fired: false };
+    }
+    // Tests and fix in one commit: the work is finished. Settle so it never repeats; no restart, handoff or mail,
+    // so the worker's own done reaches the Boss and the worker is free for the pool.
+    let fixed = false;
+    try { fixed = (await deps.holdsFix?.(ready)) === true; } catch { /* unknown: restart as before */ }
+    if (fixed) {
+      deps.settle(cardId, `Checkpoint: testsReady head ${ready.head.slice(0, 8)} already holds the fix; no implement session. The card goes to review on the worker's done.`);
+      deps.ledger({ kind: 'tests-checkpoint', phase: 'fix-in-head', agentId, cardId, branch: ready.branch, head: ready.head });
+      return { fired: false };
+    }
+    const before = currentStep({ ...card, testsReady: undefined });
+    const after = currentStep({ ...card, testsReady: ready });
+    const repick = after.kind !== undefined && after.kind !== before.kind;
     try { await deps.writeHandoff(agentId, ready); } catch { /* a missing note must not stop the checkpoint */ }
-    const note = `Checkpoint: failing tests committed; implementing on ${a.name}'s current model in a fresh session.`;
+    const note = repick
+      ? `Checkpoint: failing tests committed; ${stepLabel(after)} starts in a fresh session on the engine its kind picks.`
+      : `Checkpoint: failing tests committed; implementing on ${a.name}'s current model in a fresh session.`;
     deps.settle(cardId, note);
-    await deps.switcher.freshRestart(agentId, 'checkpoint');
+    // The mail goes to the fresh session only: held until the restart runs, never read by this one.
+    deps.holdMail(agentId, cardId);
+    const r = await deps.switcher.freshRestart(agentId, 'checkpoint', repick ? { repick: true } : undefined);
+    if (!r.ok || r.state === 'applied') deps.releaseMail(agentId);
     deps.ledger({ kind: 'tests-checkpoint', phase: 'restarted', agentId, cardId, branch: ready.branch, head: ready.head });
     return { fired: true };
   }

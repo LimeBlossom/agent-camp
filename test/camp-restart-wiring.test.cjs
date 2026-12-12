@@ -16,9 +16,13 @@ const C = { provider: 'claude', model: 'c' };
 
 function hiveRig(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-restart-wire-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const hive = new HiveManager(() => dir);
   hive.ensureHive();
+  // The hive writes log.jsonl, snapshots and git commits asynchronously. Drain them before the folder
+  // goes, so no late write re-creates a file inside it while it is being removed (ENOTEMPTY on rmdir).
+  t.after(async () => {
+    try { await hive.flushCommits(); } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+  });
   return hive;
 }
 

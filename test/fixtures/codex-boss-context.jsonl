@@ -1,0 +1,4 @@
+{"timestamp":"2026-12-01T15:19:00.000Z","type":"session_meta","payload":{"id":"00000000-0000-4000-8000-000000000001","cwd":"/fixture"}}
+{"timestamp":"2026-12-01T15:20:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"fixture-turn","model_context_window":475000}}
+{"timestamp":"2026-12-01T15:20:55.615Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":3636108,"cached_input_tokens":3611136,"output_tokens":18000,"total_tokens":3654108},"last_token_usage":{"input_tokens":169320,"cached_input_tokens":168000,"output_tokens":228,"total_tokens":169548},"model_context_window":475000}}}
+{"timestamp":"2026-12-01T15:20:55.932Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"fixture-turn"}}

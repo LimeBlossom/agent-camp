@@ -1,5 +1,6 @@
 import { appendFileSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { join } from 'node:path';
+import { snapshotMemory } from './memoryGuard';
 import { MEMORY_DIGEST_CAP } from '../shared/dormantWake';
 
 const DATED = /^## +(\d{4}-\d{2}-\d{2})/;
@@ -139,5 +140,6 @@ export function trimMemoryFile(agentDir: string, today: string, cap = MEMORY_DIG
   const tmp = `${memPath}.trim-tmp`;
   writeFileSync(tmp, r.keep, 'utf8');
   renameSync(tmp, memPath);
+  snapshotMemory(agentDir);
   return r.moved.length;
 }

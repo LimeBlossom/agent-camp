@@ -1,16 +1,15 @@
 import { launchAppImage } from './campAppImageLaunch';
-import { randomUUID } from 'node:crypto';
-import { appendFileSync, closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { isCampRestartReplacement, runCampRestartWatchdog, type WatchdogRequest } from './campRestart';
+import { CAMP_READY_TIMEOUT_MS as READY_TIMEOUT_MS, isCampRestartReplacement, runCampRestartWatchdog, weeklyModelCheckPaths, type WatchdogRequest } from './campRestart';
 import { processIdentity } from './campActivity';
-import type { HiveMessage } from './hive';
+import { deliverWatchdogOutcome } from './campFailureDrop';
 
-const READY_TIMEOUT_MS = 60_000;
-const NATIVE_LAUNCH_GRACE_MS = 5_000;
 const POLL_MS = 250;
+const CLI_MAINTENANCE_TIMEOUT_MS = 7 * 60_000;
 
 function replacements(token: string): Map<number, string> {
   const result = new Map<number, string>();
@@ -60,30 +59,10 @@ function startupReader(logPath: string): () => Record<string, unknown>[] {
   };
 }
 
-function deliverWatchdogOutcome(root: string, subject: string, body: string): void {
-  const log = join(root, 'log.jsonl');
-  const report = (event: Record<string, unknown>) => appendFileSync(log, JSON.stringify({ ts: Date.now(), ...event }) + '\n');
-  report({ kind: 'camp-restart-watchdog', subject, body });
-
-  const { godId } = JSON.parse(readFileSync(join(root, 'registry.json'), 'utf8')) as { godId?: unknown };
-  if (typeof godId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(godId)) return;
-  const createdAt = new Date().toISOString();
-  const id = `${createdAt.replace(/[:.]/g, '-')}-${randomUUID()}`;
-  const message: HiveMessage = {
-    id, conversation: `conv-${randomUUID()}`, from: 'harness', to: 'boss', act: 'inform', subject, body,
-    in_reply_to: null, hops: 0, created_at: createdAt, requires_reply: false, needs_human: false
-  };
-  const path = join(root, 'agents', godId, 'inbox', `${id}.json`);
-  writeFileSync(`${path}.tmp`, JSON.stringify(message, null, 2), { flag: 'wx' });
-  renameSync(`${path}.tmp`, path);
-  report({ kind: 'message', id, from: message.from, to: message.to, act: message.act, subject, delivered: [godId] });
-}
-
-async function run(request: WatchdogRequest, root: string, oldPid: number, oldIdentity: string, launchOnExit: boolean, readStartupEvents: () => Record<string, unknown>[]): Promise<void> {
+async function run(request: WatchdogRequest, root: string, oldPid: number, oldIdentity: string, readStartupEvents: () => Record<string, unknown>[]): Promise<void> {
   const wait = () => delay(POLL_MS);
   await runCampRestartWatchdog({
     ...request,
-    launchOnExit,
     timeoutMs: READY_TIMEOUT_MS,
     waitForOldExit: async () => {
       const deadline = performance.now() + 20_000;
@@ -92,17 +71,13 @@ async function run(request: WatchdogRequest, root: string, oldPid: number, oldId
         await wait();
       }
     },
+    beforeLaunch: request.weeklyModelCheck ? () => new Promise<void>((resolve, reject) => {
+      execFile(weeklyModelCheckPaths().launcher, ['apply'], {
+        env: { ...process.env, HIVE_ROOT: root },
+        timeout: CLI_MAINTENANCE_TIMEOUT_MS,
+      }, error => error ? reject(new Error(`Weekly checker exited before filing its result (${error.code ?? error.signal}).`)) : resolve());
+    }) : undefined,
     launch: (path) => launchAppImage(path, path === request.execPath ? request.args : request.rollbackArgs),
-    tryFallback: async () => {
-      await delay(NATIVE_LAUNCH_GRACE_MS);
-      if (replacements(request.token).size === 0) {
-        // A startup proof read here must remain visible to the main proof loop.
-        const events = readStartupEvents();
-        if (events.some((event) => event?.kind === 'app-start' && event.restartToken === request.token && event.sha === request.expectedSha)) return events;
-        await launchAppImage(request.execPath, request.args);
-      }
-      return [];
-    },
     stopReplacement: async () => {
       for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
         for (const [pid, started] of replacements(request.token)) {
@@ -128,7 +103,7 @@ async function run(request: WatchdogRequest, root: string, oldPid: number, oldId
     readStartupEvents,
     now: () => performance.now(),
     wait,
-    mailBoss: (subject, body) => deliverWatchdogOutcome(root, subject, body)
+    fileFailure: (subject, body) => deliverWatchdogOutcome(root, subject, body)
   });
 }
 
@@ -140,8 +115,8 @@ if (process.send && config && root && pid) {
   const readStartupEvents = startupReader(join(root, 'log.jsonl'));
   process.once('message', (message) => {
     process.disconnect?.();
-    if (message === 'native' || message === 'fallback') {
-      void run(request, root, Number(pid), oldIdentity, message === 'fallback', readStartupEvents)
+    if (message === 'launch') {
+      void run(request, root, Number(pid), oldIdentity, readStartupEvents)
         .catch((error) => { console.error(`Camp watchdog for ${basename(request.execPath)}:`, error); process.exitCode = 1; });
     }
   });

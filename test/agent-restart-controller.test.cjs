@@ -69,18 +69,13 @@ test('success emits agent-restart who/reason/old/new model and annotates current
   assert.match(s.notes[0].note, /Silent for three hours/);
 });
 
-test('explicit named model overrides ladder successor', async () => {
-  const { s, restart } = rig();
-  assert.equal((await restart({ model: NAMED })).ok, true);
-  assert.deepEqual(s.calls.find(c => c[0] === 'start')[2], NAMED);
-});
 
 for (const [label, body, sender, change] of [
   ['worker spoofing Boss', { force: true, who: 'chief' }, 'worker', {}],
   ['Boss target with force', { agentId: 'chief', force: true }, 'chief', {}],
   ['unknown target', { agentId: 'absent' }, 'chief', {}],
   ['blank reason', { reason: ' ' }, 'chief', {}],
-  ['unavailable model', { model: { provider: 'codex', model: 'missing' } }, 'chief', {}],
+  ['any named model', { model: NAMED }, 'chief', {}],
   ['missing current card', {}, 'chief', { card: null }],
   ['recent session activity', {}, 'chief', { age: 60_000 }],
   ['unknown session activity', {}, 'chief', { age: null }]

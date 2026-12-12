@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { UsageWindow } from './engineChoice';
 import { DEFAULT_TIMINGS, liveTimings } from './timings';
-import { latestNoteAwaitingMerge } from './mergeNote';
+import { inReview, reviewMerged } from './mergeNote';
+import { isCardBlocked } from '../shared/waitingOn';
+import { queuedPoolCard } from '../shared/poolCard';
+import { tasksOf } from '../shared/dormantWake';
 
 /** One usage window as a delivered standup saw it. `window` is the engine's first
  *  (5-hour) or second (weekly) window. */
@@ -19,9 +22,12 @@ export interface StandupMark {
   tasks: string;
   /** Fingerprint of the problem list that standup delivered, order-independent. */
   problems?: string;
+  poolIncidents?: Array<[claim: string, cause: string]>;
   usage?: UsageSnap[];
   /** Engines out of quota at the time: a limit hit or a meter at 100%. */
   exhausted?: string[];
+  /** Card 2396: fingerprint of the last sweep report the Boss got, in a sent standup or as a digest line. */
+  sweep?: string;
 }
 
 /** A window above this much used at the last standup sends the next one once it refreshes. */
@@ -95,20 +101,6 @@ function isBossMessage(
     || (Array.isArray(e.delivered) && e.delivered.includes(godId));
 }
 
-export function hasFreshBossMail(
-  log: unknown[],
-  markAt: number,
-  godId: string,
-  systemSenders: ReadonlySet<string>
-): boolean {
-  for (const raw of log) {
-    const e = raw as { ts?: unknown; kind?: unknown; from?: unknown; to?: unknown; delivered?: unknown };
-    if (typeof e.ts !== 'number' || e.ts <= markAt || typeof e.kind !== 'string') continue;
-    if (isBossMessage(e, godId, systemSenders)) return true;
-  }
-  return false;
-}
-
 /** Why the floor changed since `mark`, or null when nothing did. `log` is the tail of
  *  log.jsonl, oldest first; when even its oldest entry is after the mark, the tail may
  *  have cut events off, so that counts as a change. `systemSenders` are the scheduler's
@@ -137,13 +129,28 @@ export function standupChange(
 /** A working agent quiet this long with a doing card or unread mail counts as stalled. */
 export const STANDUP_STALL_SEC = DEFAULT_TIMINGS.stallAfterMs / 1000;
 
-interface FleetRow { id?: unknown; name?: unknown; isGod?: unknown; dormant?: unknown; onHold?: unknown; breaker?: unknown; lastActiveSecAgo?: unknown; inboxBacklog?: unknown; jailRefused?: unknown }
+/** Card 2396: the Boss's inbox batch nudge delivers its mail within minutes, so unread Boss mail is a
+ *  standup problem only once the oldest has waited this long (it rode no nudge). */
+export const BOSS_UNREAD_STALE_SEC = 60 * 60;
+
+/** Card 2396 (Boss ruling Q4): an awaiting-merge card whose done reached the Boss this recently was just
+ *  read; the standup names it once it has sat longer. */
+export const AWAITING_MERGE_FRESH_MS = 60 * 60_000;
+
+export interface StandupProblemOptions {
+  /** When the card's latest done reached the Boss (ms), from log.jsonl; undefined when none is on record. */
+  lastDoneToBossAt?: (cardId: string) => number | undefined;
+}
+
+interface FleetRow { id?: unknown; name?: unknown; isGod?: unknown; dormant?: unknown; onHold?: unknown; quotaBlocked?: unknown; breaker?: unknown; lastActiveSecAgo?: unknown; inboxBacklog?: unknown; inboxOldestSecAgo?: unknown; jailRefused?: unknown; poolWakeTerminal?: unknown; poolWakeWaiting?: unknown }
+
+const POOL_INCIDENT = 'pool claim for ';
 
 /** What a standup would need the Boss for, one line each; empty means a quiet floor.
  *  Counts: a tripped breaker, a doing card whose assignee is missing, dormant or quiet
  *  past `stallSec`, an open card with no assignee, unread mail on a quiet agent.
  *  Blocked cards are waiting on someone by declaration and never count. */
-export function standupProblems(fleetRaw: unknown, tasksRaw: unknown, stallSec = STANDUP_STALL_SEC): string[] {
+export function standupProblems(fleetRaw: unknown, tasksRaw: unknown, stallSec = STANDUP_STALL_SEC, now = Date.now(), unityRuns: ReadonlyArray<{ id: string; ageSec: number; timeoutSec: number }> = [], opts: StandupProblemOptions = {}): string[] {
   const fleet: FleetRow[] = fleetRaw && typeof fleetRaw === 'object' && Array.isArray((fleetRaw as { agents?: unknown }).agents)
     ? (fleetRaw as { agents: FleetRow[] }).agents.filter((a) => a && typeof a.id === 'string') : [];
   const tasks = tasksRaw && typeof tasksRaw === 'object' && Array.isArray((tasksRaw as { tasks?: unknown }).tasks)
@@ -151,11 +158,16 @@ export function standupProblems(fleetRaw: unknown, tasksRaw: unknown, stallSec =
   const byId = new Map(fleet.map((a) => [a.id as string, a]));
   const quiet = (a: FleetRow): boolean => typeof a.lastActiveSecAgo === 'number' && a.lastActiveSecAgo > stallSec;
   const out: string[] = [];
+  for (const r of unityRuns) {
+    if (r.ageSec > r.timeoutSec + 60) out.push(`Unity run ${r.id} has held the slot ${Math.round(r.ageSec / 60)} min, past its ${r.timeoutSec}s timeout (the kill failed or the run is orphaned): kill its process group and tell the requester to resubmit`);
+  }
   for (const a of fleet) {
     if (a.dormant || a.onHold) continue;
     if (a.isGod) {
-      if (typeof a.inboxBacklog === 'number' && a.inboxBacklog > 0) {
-        out.push(`${a.id as string}: ${a.inboxBacklog} unread`);
+      // An unknown age keeps the old safety net: the line is named.
+      const oldest = typeof a.inboxOldestSecAgo === 'number' ? a.inboxOldestSecAgo : null;
+      if (typeof a.inboxBacklog === 'number' && a.inboxBacklog > 0 && (oldest === null || oldest > BOSS_UNREAD_STALE_SEC)) {
+        out.push(`${a.id as string}: ${a.inboxBacklog} unread${oldest === null ? '' : `, oldest ${Math.round(oldest / 60)} min`}`);
       }
       continue;
     }
@@ -167,15 +179,29 @@ export function standupProblems(fleetRaw: unknown, tasksRaw: unknown, stallSec =
   const stalledSeen = new Set<string>();
   for (const t of tasks) {
     if (t.backloggedAt) continue;
-    if (t.status === 'blocked' && latestNoteAwaitingMerge(t.notes)) {
+    if (t.status !== 'done' && inReview(t) && !reviewMerged(t)) {
       if (latestHumanQAOpen(t)) continue;
-      out.push(`${t.id as string}: awaiting boss merge`);
+      const doneAt = opts.lastDoneToBossAt?.(t.id as string);
+      if (typeof doneAt === 'number' && now - doneAt < AWAITING_MERGE_FRESH_MS) continue;
+      out.push(`${t.id as string}: in review, not merged`);
       continue;
     }
-    if (t.status !== 'todo' && t.status !== 'doing') continue;
+    if ((t.status !== 'todo' && t.status !== 'doing') || isCardBlocked(t, tasks)) continue;
     const who = typeof t.assignee === 'string' && t.assignee ? t.assignee : '';
-    if (!who) { out.push(`${t.id as string}: ${t.status as string} with no assignee`); continue; }
+    if (!who) {
+      if (t.status !== 'todo' || !queuedPoolCard(t)) out.push(`${t.id as string}: ${t.status as string} with no assignee`);
+      continue;
+    }
     const a = byId.get(who);
+    if (t.assignment === 'pool' && t.status === 'todo' && typeof t.claimId === 'string' && typeof t.claimedAt === 'string') {
+      const jail = a?.jailRefused as { permanent?: boolean; card?: string } | null | undefined;
+      const cause = !a ? 'owner left the floor'
+        : a.poolWakeTerminal || (jail?.permanent && (!jail.card || jail.card === t.id)) ? 'terminal wake refusal'
+          : !a.onHold && !a.quotaBlocked && !a.poolWakeWaiting && now - Date.parse(t.claimedAt) > stallSec * 1000
+            ? 'still todo after the stall interval' : undefined;
+      if (cause) out.push(`${t.id}: ${POOL_INCIDENT}${who}, ${cause}`);
+      continue;
+    }
     if (!a) {
       out.push(`${t.id as string}: ${t.status as string}, assignee ${who} not on the floor`);
       continue;
@@ -200,14 +226,14 @@ export function stalledAgents(fleetRaw: unknown, tasksRaw: unknown, stallSec = S
   const out = new Map<string, string>();
   for (const a of fleet) {
     if (a.isGod || a.dormant || a.onHold || typeof a.lastActiveSecAgo !== 'number' || a.lastActiveSecAgo <= stallSec) continue;
-    const mine = tasks.filter((t) => t && typeof t.id === 'string' && t.assignee === a.id && !t.backloggedAt && (t.status === 'doing' || t.status === 'todo'));
+    const mine = tasks.filter((t) => t && typeof t.id === 'string' && t.assignee === a.id && !t.backloggedAt && !isCardBlocked(t, tasks) && (t.status === 'doing' || t.status === 'todo'));
     const card = mine.find((t) => t.status === 'doing') ?? mine[0];
     if (card) out.set(a.id as string, card.id as string);
   }
   return out;
 }
 
-/** True when the card's newest humanQA entry has no answer: it waits on the human, not on a merge. */
+/** True when the card's newest humanQA entry has no answer: it waits on Lime, not on a merge. */
 function latestHumanQAOpen(t: Record<string, unknown>): boolean {
   if (!Array.isArray(t.humanQA) || !t.humanQA.length) return false;
   const last = t.humanQA[t.humanQA.length - 1] as { a?: unknown } | null;
@@ -240,6 +266,23 @@ export interface OpsStandupDeps {
   problems?(): string[];
   /** File a quiet standup where the Boss can read it later, without waking it. */
   ack?(note: string): void;
+  /** Card 2396: the harness's leftover and worktree sweep report when it lists something to act on, else null.
+   *  A sent standup carries it in its body; a quiet one hands a report the Boss has not had to `digestSweep`. */
+  sweep?: string | null;
+  /** Send a sweep report as one Boss digest line. */
+  digestSweep?(report: string): void;
+}
+
+/** A sweep report sent to the Boss as one digest line (hive.send takes it as given). */
+export interface SweepDigestMessage { to: string; act: 'inform'; subject: string; body: string; digest: true }
+
+/** Card 2396: the sweep half of runOpsStandup's deps, as the hourly standup builds them. The report is `head` (the
+ *  scratch clean-up) above `leftovers` (the leftover and stray-file list), and exists only when `cleanup` says the list
+ *  has something to act on now or a head is set; stale leftovers alone are no report. `digestSweep` mails a report
+ *  to the Boss as one digest line under the standup's `label`. */
+export function standupSweepDeps(a: { label: string; godId: string; head: string | null; leftovers: string | null; cleanup: boolean; send(msg: SweepDigestMessage): void }): Pick<OpsStandupDeps, 'sweep' | 'digestSweep'> {
+  const sweep = a.cleanup || a.head ? [a.head, a.leftovers].filter(Boolean).join('\n\n') || null : null;
+  return { sweep, digestSweep: (report) => a.send({ to: a.godId, act: 'inform', subject: `${a.label}: sweep report`, body: report, digest: true }) };
 }
 
 /** Send the ops standup only when the floor moved since the last one delivered: a card
@@ -253,7 +296,8 @@ export function runOpsStandup(d: OpsStandupDeps): boolean {
   try { mark = d.mark(); } catch { /* sends, as with no mark */ }
   const at = d.now();
   const timings = liveTimings();
-  const tasksFp = standupTaskFingerprint(d.tasks());
+  const tasks = d.tasks();
+  const tasksFp = standupTaskFingerprint(tasks);
   let usage: UsageSnap[] | undefined;
   let exhausted: string[] | undefined;
   try {
@@ -265,22 +309,45 @@ export function runOpsStandup(d: OpsStandupDeps): boolean {
   const change = standupChange(mark, tasksFp, logTail, d.godId, d.systemSenders, timings.standupLogTail);
   let problems: string[] | null = null;
   try { problems = d.problems ? d.problems() : null; } catch { problems = null; }
+  const activeClaims = new Map<string, string>(tasksOf(tasks).flatMap((card) => {
+    const t = card as typeof card & { assignment?: string; claimId?: string };
+    return t.assignment === 'pool' && t.status === 'todo' && t.claimId
+      ? [[`${t.id}: ${POOL_INCIDENT}`, JSON.stringify([t.id, t.claimId, t.assignee])] as const] : [];
+  }));
+  const activeKeys = new Set(activeClaims.values());
+  const incidents = new Map((mark?.poolIncidents ?? []).filter(([key]) => activeKeys.has(key)));
+  let newIncident = false;
+  if (problems) problems = problems.filter((problem) => {
+    const separator = problem.indexOf(': ');
+    const key = activeClaims.get(problem.slice(0, separator + 2) + POOL_INCIDENT);
+    if (!key || !problem.slice(separator + 2).startsWith(POOL_INCIDENT)) return true;
+    if (incidents.get(key) === problem) return false;
+    incidents.set(key, problem);
+    newIncident = true;
+    return true;
+  });
   const hasProblems = !!(problems && problems.length > 0);
   const problemsFp = problemsFingerprint(problems);
   const sameProblems = !hasProblems || (!!mark && mark.problems === problemsFp);
-  if (!change && !refreshed.length && sameProblems && mark) {
+  const reason = refreshed.join('; ');
+  // The sweep the Boss last got lives in the persisted mark, so a Camp restart does not repeat it.
+  const sweepFp = d.sweep ? createHash('sha1').update(d.sweep).digest('hex').slice(0, 16) : '';
+  let sweepMark = mark?.sweep;
+  const saveMark = (): void => {
+    try {
+      d.saveMark({ at, tasks: tasksFp, ...(problemsFp ? { problems: problemsFp } : {}), ...(usage ? { usage } : {}), ...(exhausted ? { exhausted } : {}), ...(incidents.size ? { poolIncidents: [...incidents] } : {}), ...(sweepMark ? { sweep: sweepMark } : {}) });
+    } catch { /* the next standup sends */ }
+  };
+  if (!change && !refreshed.length && sameProblems && !newIncident && mark) {
+    if (incidents.size !== (mark.poolIncidents?.length ?? 0)) saveMark();
     d.appendLog({ kind: 'standup-skipped', since: mark.at });
     return false;
   }
-  const reason = refreshed.join('; ');
-  const freshBossMail = hasFreshBossMail(logTail, mark ? mark.at : 0, d.godId, d.systemSenders);
-  const saveMark = (): void => {
-    try {
-      d.saveMark({ at, tasks: tasksFp, ...(problemsFp ? { problems: problemsFp } : {}), ...(usage ? { usage } : {}), ...(exhausted ? { exhausted } : {}) });
-    } catch { /* the next standup sends */ }
-  };
-  if (d.ack && problems && !problems.length && !reason && !freshBossMail) {
+  if (d.ack && problems && !problems.length && !reason) {
     const why = change ?? 'first standup';
+    if (d.sweep && sweepFp !== mark?.sweep && d.digestSweep) {
+      try { d.digestSweep(d.sweep); sweepMark = sweepFp; } catch { /* the next quiet hour sends it */ }
+    }
     try { d.ack(`Quiet standup (changed: ${why}): nothing stalled, no stuck card. Filed by the harness; no action needed.`); } catch { /* logged below */ }
     d.appendLog({ kind: 'standup-acked', 'standup-reason': why });
     saveMark();
@@ -291,6 +358,7 @@ export function runOpsStandup(d: OpsStandupDeps): boolean {
     problems && problems.length ? `Needs you:\n${problems.map((p) => `- ${p}`).join('\n')}` : ''
   ].filter(Boolean);
   d.send(notes.length ? notes.join('\n\n') : undefined);
+  if (sweepFp) sweepMark = sweepFp;
   if (reason) d.appendLog({ kind: 'standup-sent', 'standup-reason': reason });
   saveMark();
   return true;

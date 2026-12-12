@@ -1,5 +1,5 @@
 /**
- * Results: what the human should see but never has to answer (answers to their own
+ * Results: what Lime should see but never has to answer (answers to his own
  * questions, final checks that passed). They live on the card as `results[]`,
  * apart from `humanQA`, so ASK ME lists only decisions that block work.
  */
@@ -7,7 +7,7 @@
 export const ASK_KINDS = ['decision', 'result'] as const;
 export type AskKind = (typeof ASK_KINDS)[number];
 
-/** `answer`: the reply to a question the human asked. `check`: a final check that passed. */
+/** `answer`: the reply to a question Lime asked. `check`: a final check that passed. */
 export const RESULT_LABELS = ['answer', 'check'] as const;
 export type ResultLabel = (typeof RESULT_LABELS)[number];
 
@@ -73,7 +73,7 @@ export function unseenResultCount(tasks: readonly unknown[]): number {
   return resultsFeed(tasks).filter((r) => !r.seen).length;
 }
 
-/** Wording that hands the human a call to make. A result never asks; a question goes to humanQAAppend. */
+/** Wording that hands Lime a call to make. A result never asks; a question goes to humanQAAppend. */
 const QUESTION_SHAPES: readonly RegExp[] = [
   /\bsay so if\b/i,
   /\b(?:let me know|tell me|shout) if\b/i,

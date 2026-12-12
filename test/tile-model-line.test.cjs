@@ -45,10 +45,9 @@ function loadAgentCard() {
     if (name === './SpritePortrait') return { SpritePortrait: () => null };
     if (name === './AgentNameEditor') return { AgentNameEditor: () => null };
     if (name === './PixelPanel') return { PixelPanel: ({ children }) => React.createElement('div', null, children) };
-    if (name === './RealtimeMichaelToggle') return { RealtimeMichaelToggle: () => null };
-    if (name.includes('CostHud')) return { CostHud: () => null };
     if (name === './terminalPool') return { useHasTerminalDraft: () => false };
-    if (name === './agentCurrentCard') return loadTs('src/renderer/src/components/agentCurrentCard.ts');
+    if (name === '@shared/agentCurrentCard') return loadTs('src/shared/agentCurrentCard.ts');
+    if (name === '@shared/agentJobsView') return loadTs('src/shared/agentJobsView.ts');
     if (name === '@/store/store') return { useStore: () => ({}) };
     return {};
   };
@@ -56,7 +55,7 @@ function loadAgentCard() {
   return mod.exports.AgentCard;
 }
 
-const base = { name: 'Fir', character: 'fir', accent: 'red', status: 'idle', project: 'Vault', description: 'Vault Keeper' };
+const base = { name: 'Fennekin', character: 'fennekin', accent: 'red', status: 'idle', project: 'Vault', description: 'Vault Keeper' };
 
 test('agent tile: sub-line is the model, and the token count is gone from it', () => {
   const AgentCard = loadAgentCard();
@@ -80,5 +79,6 @@ test('agent strip: tile gets the live-session line; tokens move to the hover', (
   const src = fs.readFileSync('src/renderer/src/components/AgentStrip.tsx', 'utf8');
   assert.match(src, /modelLabel=\{tileModelLine\(a\.ptyId, a\.liveModel\)\}/);
   assert.doesNotMatch(src, /usage7dLine=\{/, 'the card no longer takes the token line');
-  assert.match(src, /title=\{[^\n]*usage7d\[a\.id\]/, 'the 7-day tokens stay on the tile hover');
+  assert.match(src, /const agentTitle = [^\n]*\n[^\n]*usage7d\[a\.id\]/, 'the 7-day tokens stay on the tile hover');
+  assert.match(src, /title=\{agentTitle\(a\)\}/);
 });

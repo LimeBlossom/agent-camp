@@ -44,11 +44,11 @@ test('control: hitUntil falls back to atMs + UNKNOWN_RESET_MS when resetAtMs is 
 });
 
 test('control: deliveryHeldByLimit holds queued messages unless released manually', () => {
-  const waits = { 'elm': { provider: 'codex', resetAtMs: 2_000_000 } };
-  assert.equal(deliveryHeldByLimit(waits, 'elm', false), true);
-  assert.equal(deliveryHeldByLimit(waits, 'elm', undefined), true);
-  assert.equal(deliveryHeldByLimit(waits, 'elm', true), false);
-  assert.equal(deliveryHeldByLimit(waits, 'maple', false), false);
+  const waits = { 'fuecoco': { provider: 'codex', resetAtMs: 2_000_000 } };
+  assert.equal(deliveryHeldByLimit(waits, 'fuecoco', false), true);
+  assert.equal(deliveryHeldByLimit(waits, 'fuecoco', undefined), true);
+  assert.equal(deliveryHeldByLimit(waits, 'fuecoco', true), false);
+  assert.equal(deliveryHeldByLimit(waits, 'pikachu', false), false);
 });
 
 test('control: spentUntil returns undefined when all windows are under 100%', () => {
@@ -145,7 +145,7 @@ test('claude: capacity restored is rejected when windows are unknown or empty', 
   assert.equal(isCapacityRestored('claude', undefined, { wasExhausted: true }), false);
 });
 
-// --- Intentional failing tests: Antigravity (agy, agy-claude, agy-argon) capacity restored ---
+// --- Intentional failing tests: Antigravity (agy, agy-claude) capacity restored ---
 
 test('agy: capacity restored when pool shows remaining quota > 0% (percent under 100%)', () => {
   assert.equal(typeof isCapacityRestored, 'function');
@@ -170,7 +170,7 @@ test('agy: capacity restored is rejected when pool is at 0% remaining (100% used
 test('agy: capacity restored is rejected when pool data is missing or empty', () => {
   assert.equal(typeof isCapacityRestored, 'function');
   assert.equal(isCapacityRestored('agy', [], { wasExhausted: true }), false);
-  assert.equal(isCapacityRestored('agy-argon', undefined, { wasExhausted: true }), false);
+  assert.equal(isCapacityRestored('agy-claude', undefined, { wasExhausted: true }), false);
 });
 
 // --- Intentional failing tests: Reset time edge cases & guardrails ---
@@ -187,9 +187,9 @@ test('guardrail: a passed reset time alone is NOT proof of restoration', () => {
   assert.equal(isCapacityRestored('codex', windowsFree, { ordinaryUsageAllowed: false, wasExhausted: true }), false);
   assert.equal(isCapacityRestored('codex', windowsFree, { ordinaryUsageAllowed: undefined, wasExhausted: true }), false);
 
-  // Stated reset time passed, but agy pool stayed out past reset (e.g. board entry Cedar stall)
+  // Stated reset time passed, but agy pool stayed out past reset (e.g. board entry Charmander stall)
   const agyStillZero = [{ percent: 100, resetsAtMs: nowMs - 5000 }];
-  assert.equal(isCapacityRestored('agy-argon', agyStillZero, { wasExhausted: true }), false);
+  assert.equal(isCapacityRestored('agy-claude', agyStillZero, { wasExhausted: true }), false);
 });
 
 test('early reset: restoration fires before UNKNOWN_RESET_MS (1h) expires when capacity returns', () => {
@@ -315,13 +315,13 @@ test('event structure: createCapacityRestoredEvent formats valid telemetry/log r
   const atMs = 1_700_000_000_000;
   const evt = createCapacityRestoredEvent('codex', atMs, {
     ordinaryUsageAllowed: true,
-    wokenAgents: ['elm-mvnvoaig', 'cedar-mv1d931e']
+    wokenAgents: ['fuecoco-mvnvoaig', 'charmander-mv1d931e']
   });
   assert.equal(evt.kind, 'capacity-restored');
   assert.equal(evt.engine, 'codex');
   assert.equal(evt.atMs, atMs);
   assert.equal(evt.ordinaryUsageAllowed, true);
-  assert.deepEqual(evt.wokenAgents, ['elm-mvnvoaig', 'cedar-mv1d931e']);
+  assert.deepEqual(evt.wokenAgents, ['fuecoco-mvnvoaig', 'charmander-mv1d931e']);
 });
 
 // --- Boss QA gap tests: non-finite percent, freshness proof, and actual limitBeat wiring ---
@@ -332,7 +332,7 @@ test('guardrail: isCapacityRestored rejects non-finite percent (NaN, Infinity) w
   assert.equal(isCapacityRestored('claude', [{ percent: -Infinity }], { wasExhausted: true }), false);
   assert.equal(isCapacityRestored('claude', [{ percent: 25 }, { percent: NaN }], { wasExhausted: true }), false);
   assert.equal(isCapacityRestored('claude', [undefined, { percent: 25 }], { wasExhausted: true }), true);
-  assert.equal(isCapacityRestored('agy-argon', [undefined, { percent: 14 }], { wasExhausted: true }), true);
+  assert.equal(isCapacityRestored('agy-claude', [undefined, { percent: 14 }], { wasExhausted: true }), true);
 });
 
 test('freshness: isCapacityRestored requires sample newer than exhaustion/refusal and rejects stale or unknown samples', () => {
@@ -383,9 +383,10 @@ function createLimitBeatHarness(overrides = {}) {
   const engineChoice = loadTs('src/main/engineChoice.ts');
   const agyQuotaParse = loadTs('src/main/agyQuotaParse.ts');
   const tierPick = loadTs('src/main/tierPick.ts');
+  const { noProgressPendingWork } = loadTs('src/main/quotaWatch.ts');
   const source = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
   const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
-  const fnNames = ['engineWindows', 'exhaustedEngines', 'engineReadings', 'refusedEntry', 'candidateFor', 'pushLimitWaits', 'limitBeat'];
+  const fnNames = ['engineWindows', 'exhaustedEngines', 'engineReadings', 'refusedEntry', 'currentForNotice', 'candidateFor', 'holdDormantHardStep', 'limitBeat'];
   const bodies = fnNames.map((name) => {
     const node = ast.statements.find((n) => ts.isFunctionDeclaration(n) && n.name?.text === name);
     assert.ok(node, `production function ${name} exists in src/main/index.ts`);
@@ -399,7 +400,6 @@ function createLimitBeatHarness(overrides = {}) {
   let closingActive = overrides.closingActive ?? false;
   const agentHits = new Map(Object.entries(overrides.agentHits ?? {}));
   const logged = [];
-  const ipcSent = [];
 
   const limitHits = new Map();
   const previouslyExhausted = new Map();
@@ -408,10 +408,12 @@ function createLimitBeatHarness(overrides = {}) {
     previouslyExhausted.add = (k) => previouslyExhausted.set(k, now);
   }
   const restoredAt = new Map();
-  const limitWaits = new Map();
+  const ipcSent = [];
+  // Wired as in production: every change publishes the renderer's view.
+  const limitWaits = new (loadTs('src/main/limitWaitTable.ts').LimitWaitTable)((waits) => ipcSent.push({ channel: 'hive:limitWaits', payload: waits }));
   const pendingSwitches = new Map();
-  const ptyToAgent = new Map([['pty-elm', 'elm']]);
-  const liveSessions = new Map([['elm', { atMs: 1_700_000_000_000, provider: 'codex', cwd: '/tmp' }]]);
+  const ptyToAgent = new Map(overrides.roster?.dormant.length ? [] : [['pty-fuecoco', 'fuecoco']]);
+  const liveSessions = new Map([['fuecoco', { atMs: 1_700_000_000_000, provider: 'codex', cwd: '/tmp' }]]);
   const liveWorkers = new Set();
 
   class MockDate extends Date {
@@ -420,7 +422,7 @@ function createLimitBeatHarness(overrides = {}) {
 
   const bindings = {
     Date: MockDate,
-    AGY_POOL: { agy: 'gem', 'agy-claude': 'claude', 'agy-argon': 'argon' },
+    AGY_POOL: { agy: 'gem', 'agy-claude': 'claude' },
     FIVE_HOURS_MS: engineChoice.FIVE_HOURS_MS,
     SEVEN_DAYS_MS: engineChoice.SEVEN_DAYS_MS,
     readEngine: engineChoice.readEngine,
@@ -440,6 +442,7 @@ function createLimitBeatHarness(overrides = {}) {
     UNKNOWN_RESET_MS: providerLimits.UNKNOWN_RESET_MS,
     canResumeLimitWait: limitHold.canResumeLimitWait,
     limitResumeText: limitHold.limitResumeText,
+    restoredNoticeDue: limitHold.restoredNoticeDue,
     readClaudeLimits: () => claudeSample,
     readCodexLimits: () => codexSample,
     readAgyQuota: () => agySample,
@@ -453,17 +456,19 @@ function createLimitBeatHarness(overrides = {}) {
     liveWorkers,
     ensureRefusalsLoaded: () => {},
     refreshAgyRefusals: () => {},
+    agyTrustWatch: overrides.agyTrustWatch ?? { isFailed: () => false, failure: () => undefined },
     agyRefusals: {
       active: () => undefined,
       forAgent: () => undefined,
+      activeRecords: () => [],
       pendingNotices: () => [],
       markNotified: () => {}
     },
     agentLimitHitAsync: async (id) => agentHits.get(id) ?? null,
     liveModelOf: () => 'gpt-5',
     hive: {
-      registry: () => ({ godId: 'god', agents: { elm: { name: 'Elm', provider: 'codex' } } }),
-      tasks: () => ({ tasks: [{ id: 'card-1', assignee: 'elm', status: 'doing' }] }),
+      registry: () => ({ godId: 'god', agents: { fuecoco: { name: 'Fuecoco', provider: 'codex' } } }),
+      tasks: () => ({ tasks: [{ id: 'card-1', assignee: 'fuecoco', status: 'doing' }] }),
       inbox: () => [],
       appendLog: (evt) => logged.push(evt),
       root: () => null,
@@ -472,15 +477,15 @@ function createLimitBeatHarness(overrides = {}) {
     tasksOf: (t) => t.tasks ?? [],
     dormantWakeReason: () => 'doing-card',
     closingTime: { isActive: () => closingActive },
-    ptyForAgent: (id) => (id === 'elm' ? 'pty-elm' : null),
-    ptyManager: { lastOutputAt: () => 0 },
+    ptyForAgent: (id) => ptyToAgent.get('pty-fuecoco') === id ? 'pty-fuecoco' : null,
+    ptyManager: { lastOutputAt: overrides.lastOutputAt ?? (() => 0) },
     WORKER_WAKE_IDLE_MS: 1000,
     SWITCH_REPROPOSE_MS: 60_000,
     liveWebContents: () => ({ send: (channel, payload) => ipcSent.push({ channel, payload }) }),
-    limitRosterAgents: () => ({
+    limitRosterAgents: () => overrides.roster ?? ({
       live: [{
-        id: 'elm',
-        name: 'Elm',
+        id: 'fuecoco',
+        name: 'Fuecoco',
         isGod: false,
         pinned: false,
         current: { provider: 'codex', model: 'gpt-5' },
@@ -489,8 +494,13 @@ function createLimitBeatHarness(overrides = {}) {
       }],
       dormant: []
     }),
-    agentWalk: (a) => ({ tiers: [a.tier], walk: a.walk.map((entry) => ({ entry, tier: a.tier })), excluded: [], notes: [] }),
+    agentWalk: overrides.agentWalk ?? ((a) => ({ tiers: [a.tier], walk: a.walk.map((entry) => ({ entry, tier: a.tier })), excluded: [], notes: [] })),
     pickByTier: tierPick.pickByTier,
+    walkGroupOf: tierPick.walkGroupOf,
+    pickAgentEntry: tierPick.pickAgentEntry,
+    hardStepEntry: tierPick.hardStepEntry,
+    isLocalModel: loadTs('src/main/localEngine.ts').isLocalModel,
+    HARD_MODEL_WAIT: loadTs('src/shared/modelTiers.ts').HARD_MODEL_WAIT,
     entryLabel: (e) => `${e.provider}/${e.model ?? 'default'}`,
     writeHandoff: async () => {},
     limitLockNotices: new providerLimits.LimitLockNotices(() => false, () => {}),
@@ -500,16 +510,45 @@ function createLimitBeatHarness(overrides = {}) {
     offTranscriptUsage: () => undefined,
     readClaudeResetGrants: () => undefined,
     claudeResetGrantNotices: { check: () => {} },
-    readConfig: () => ({}),
+    readConfig: () => ({ localOnlyAgents: overrides.localOnlyAgents }),
+    isLocalOnlyAgent: loadTs('src/main/localEngine.ts').isLocalOnlyAgent,
+    cardDifficulty: () => null,
+    isCreditsOnly: loadTs('src/main/creditsOnly.ts').isCreditsOnly,
     noticeKey: () => 'k',
     existsSync: () => false,
     join: (...parts) => parts.join('/'),
     noProgressWatch: { check: () => false },
+    runStallLadderBeat: loadTs('src/main/stallLadder.ts').runStallLadderBeat,
+    createStallActs: loadTs('src/main/stallLadder.ts').createStallActs,
+    stallNudgeHandler: { nudge: async () => 'skipped' },
+    restartStalled: () => {},
+    releaseStalled: () => {},
+    stallLadder: new (loadTs('src/main/stallLadder.ts').StallLadder)({ rungMs: 10 * 60_000 }),
+    idleStallNudged: new Map(),
+    ladderNudges: new Map(),
+    quietWaitTold: new Map(),
+    cardSetKey: loadTs('src/main/todoNudge.ts').cardSetKey,
+    answeredWithoutWork: loadTs('src/main/stallLadder.ts').answeredWithoutWork,
+    agentAtRest: () => false,
+    IDLE_NO_PROGRESS_MS: 2 * 60_000,
+    unstartedTodoCardIds: loadTs('src/main/stallLadder.ts').unstartedTodoCardIds,
+    stallGate: loadTs('src/main/stallLadder.ts').stallGate,
+    noProgressPendingWork,
+    ladderPendingAfterHold: loadTs('src/main/stuckEscalation.ts').ladderPendingAfterHold,
+    stuckEscalator: { holds: () => false },
+    openCards: loadTs('src/main/todoNudge.ts').openCards,
+    unityBroker: { waitingCardIds: () => new Set() },
     telemetry: { snapshot: () => ({ usage: [] }) },
     agyUsageSample: () => undefined,
     lastWorkAt: () => now,
     modelActivityAt: () => now,
+    claudeFallbackFor: () => overrides.fallback ?? [],
+    sameEntry: loadTs('src/shared/modelEntry.ts').sameEntry,
+    resolveLiveLimitStep: loadTs('src/main/limitWaitTable.ts').resolveLiveLimitStep,
     limitHeld: (id) => limitWaits.has(id) || pendingSwitches.has(id),
+    // Card 2410: engine holds read by candidateFor; the first-turn check runs at the top-level, outside these cases.
+    engineOutages: new (loadTs('src/main/engineOutage.ts').EngineOutages)({ log: () => {} }),
+    checkFirstTurns: () => {},
     console: { log: () => {}, error: () => {}, warn: () => {} }
   };
 
@@ -524,6 +563,7 @@ function createLimitBeatHarness(overrides = {}) {
     previouslyExhausted,
     restoredAt,
     limitWaits,
+    pendingSwitches,
     logged,
     ipcSent,
     setNow: (ms) => { now = ms; },
@@ -534,6 +574,125 @@ function createLimitBeatHarness(overrides = {}) {
     setClosingActive: (active) => { closingActive = active; }
   };
 }
+
+test('live limit beat holds hard work through repeated spent samples and releases it when Sol returns', async () => {
+  const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
+  const sol = { provider: 'codex', model: 'gpt-6.2-sol' };
+  const sonnet = { provider: 'claude', model: 'claude-sonnet-5-5' };
+  const now = 1_700_000_060_000;
+  const h = createLimitBeatHarness({
+    now,
+    codexSample: {
+      updatedAt: now,
+      fiveHour: { percent: 100, windowMinutes: 300, resetsAt: (now + 3_600_000) / 1000 },
+      ordinaryUsageAllowed: false
+    },
+    roster: {
+      live: [{ id: 'fuecoco', name: 'Fuecoco', isGod: false, pinned: false, current: sol, tier: 'strong' }],
+      dormant: []
+    },
+    agentWalk: () => resolveAgentWalk({
+      tiers: { top: [], strong: [sol], medium: [], light: [] },
+      agentTier: 'strong', difficulty: 'hard', kind: 'code', nowMs: now
+    }),
+    fallback: [sonnet]
+  });
+  await h.limitBeat();
+  assert.equal(h.ipcSent.some((m) => m.channel === 'hive:limitSwitchDue'), false);
+  assert.equal(h.limitWaits.has('fuecoco'), true);
+  const heldUpdates = h.ipcSent.filter((m) => m.channel === 'hive:limitWaits').length;
+  h.setNow(now + 10_000);
+  await h.limitBeat();
+  assert.equal(h.ipcSent.some((m) => m.channel === 'hive:limitSwitchDue'), false);
+  assert.equal(h.ipcSent.filter((m) => m.channel === 'hive:limitWaits').length, heldUpdates);
+
+  h.setNow(now + 20_000);
+  h.setCodexSample({
+    updatedAt: now + 20_000,
+    fiveHour: { percent: 12, windowMinutes: 300, resetsAt: (now + 3_600_000) / 1000 },
+    ordinaryUsageAllowed: true
+  });
+  await h.limitBeat();
+  assert.equal(h.limitWaits.has('fuecoco'), false);
+});
+
+test('dormant hard work publishes one hold with an empty walk and releases it when an eligible model appears', async () => {
+  const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
+  const sol = { provider: 'codex', model: 'gpt-6.2-sol' };
+  const sonnet = { provider: 'claude', model: 'claude-sonnet-5-5' };
+  const now = 1_700_000_060_000;
+  let strong = [];
+  const h = createLimitBeatHarness({
+    now,
+    roster: {
+      live: [],
+      dormant: [{ id: 'fuecoco', name: 'Fuecoco', isGod: false, pinned: false, current: sonnet, tier: 'medium' }]
+    },
+    agentWalk: () => resolveAgentWalk({
+      tiers: { top: [], strong, medium: [sonnet], light: [] },
+      agentTier: 'medium', difficulty: 'hard', kind: 'code', nowMs: now
+    }),
+    fallback: [sonnet]
+  });
+  const views = () => h.ipcSent.filter((m) => m.channel === 'hive:limitWaits').map((m) => m.payload);
+  await h.limitBeat();
+  h.setNow(now + 10_000);
+  await h.limitBeat();
+  assert.equal(views().length, 1);
+  assert.match(views()[0].fuecoco.reason, /eligible strong or top model/);
+
+  strong = [sol];
+  h.setNow(now + 20_000);
+  await h.limitBeat();
+  assert.equal(h.limitWaits.has('fuecoco'), false);
+  assert.deepEqual(views().at(-1), {});
+  assert.equal(h.ipcSent.some((m) => m.channel === 'hive:limitResume' || m.channel === 'hive:limitSwitchDue'), false);
+});
+
+test('a dormant Medium worker can leave its Claude limit hold when Sol has room', async () => {
+  const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
+  const sol = { provider: 'codex', model: 'gpt-6.2-sol' };
+  const sonnet = { provider: 'claude', model: 'claude-sonnet-5-5' };
+  const haiku = { provider: 'claude', model: 'claude-haiku-4-5' };
+  const now = 1_700_000_060_000;
+  let strong = [];
+  const h = createLimitBeatHarness({
+    now,
+    claudeSample: { updatedAt: now, fiveHour: { percent: 100, resetsAt: (now + 3_600_000) / 1000 } },
+    roster: {
+      live: [],
+      dormant: [{ id: 'fuecoco', name: 'Fuecoco', isGod: false, pinned: false, current: sonnet, tier: 'medium' }]
+    },
+    agentWalk: (a) => resolveAgentWalk({
+      tiers: { top: [], strong, medium: [sonnet], light: [haiku] },
+      agentTier: a.tier, nowMs: now
+    })
+  });
+  await h.limitBeat();
+  assert.equal(h.limitWaits.has('fuecoco'), true);
+
+  strong = [sol];
+  h.setNow(now + 20_000);
+  await h.limitBeat();
+  assert.equal(h.limitWaits.has('fuecoco'), false);
+});
+
+test('a dormant local-only worker leaves a stale Codex hold without a remote switch', async () => {
+  const now = 1_700_000_060_000;
+  const h = createLimitBeatHarness({
+    now,
+    localOnlyAgents: ['fuecoco'],
+    roster: {
+      live: [],
+      dormant: [{ id: 'fuecoco', name: 'Fuecoco', isGod: false, pinned: true, current: { provider: 'codex', model: 'gpt-6.2-sol' }, tier: 'medium' }]
+    },
+    agentWalk: () => { throw new Error('local-only worker must skip the provider quota walk'); }
+  });
+  h.limitWaits.set('fuecoco', { provider: 'codex', engine: 'codex', resetAtMs: now + 60_000, refused: true });
+  await h.limitBeat();
+  assert.equal(h.limitWaits.has('fuecoco'), false);
+  assert.equal(h.ipcSent.some((m) => m.channel === 'hive:limitSwitchDue'), false);
+});
 
 test('limitBeat wiring: pre-refusal cached sample under 100% is rejected and cannot delete limitHits or wake held agent', async () => {
   const refusalAtMs = 1_700_000_050_000;
@@ -548,20 +707,20 @@ test('limitBeat wiring: pre-refusal cached sample under 100% is rejected and can
       ordinaryUsageAllowed: true
     },
     agentHits: {
-      elm: { atMs: refusalAtMs, resetAtMs, message: "You've hit your usage limit." }
+      fuecoco: { atMs: refusalAtMs, resetAtMs, message: "You've hit your usage limit." }
     }
   });
 
   await h.limitBeat();
   assert.equal(h.limitHits.has('codex'), true, 'pre-refusal cached sample must not delete limitHits on first beat');
-  assert.equal(h.limitWaits.has('elm'), true, 'agent must be placed in limitWaits');
+  assert.equal(h.limitWaits.has('fuecoco'), true, 'agent must be placed in limitWaits');
   assert.equal(h.logged.some((e) => e.kind === 'capacity-restored'), false, 'must not emit capacity-restored from stale sample');
 
   // Second beat with same stale pre-refusal sample must also keep limitHits and limitWaits intact
   h.setNow(refusalAtMs + 20_000);
   await h.limitBeat();
   assert.equal(h.limitHits.has('codex'), true, 'pre-refusal cached sample must not delete limitHits on second beat');
-  assert.equal(h.limitWaits.has('elm'), true, 'agent must remain in limitWaits');
+  assert.equal(h.limitWaits.has('fuecoco'), true, 'agent must remain in limitWaits');
   assert.equal(h.logged.some((e) => e.kind === 'capacity-restored'), false);
   assert.equal(h.ipcSent.some((m) => m.channel === 'hive:limitResume'), false);
 });
@@ -577,12 +736,12 @@ test('limitBeat wiring: newer post-refusal sample is accepted once and not re-em
       ordinaryUsageAllowed: true
     },
     agentHits: {
-      elm: { atMs: refusalAtMs, resetAtMs, message: "You've hit your usage limit." }
+      fuecoco: { atMs: refusalAtMs, resetAtMs, message: "You've hit your usage limit." }
     }
   });
 
   await h.limitBeat();
-  assert.equal(h.limitWaits.has('elm'), true);
+  assert.equal(h.limitWaits.has('fuecoco'), true);
 
   // Fresh provider sample arrives 30s AFTER the refusal, before resetAtMs
   h.setNow(refusalAtMs + 35_000);
@@ -595,10 +754,14 @@ test('limitBeat wiring: newer post-refusal sample is accepted once and not re-em
 
   await h.limitBeat();
   assert.equal(h.limitHits.has('codex'), false, 'fresh sample clears limitHits');
-  assert.equal(h.limitWaits.has('elm'), false, 'fresh sample wakes held agent immediately');
+  assert.equal(h.limitWaits.has('fuecoco'), false, 'fresh sample wakes held agent immediately');
+  const views = h.ipcSent.filter((m) => m.channel === 'hive:limitWaits');
+  assert.ok(views.length >= 2, 'the renderer heard the hold and then the release');
+  assert.deepEqual(views.at(-1).payload, {}, 'the renderer drain no longer holds the woken agent');
+  assert.equal(limitHold.deliveryHeldByLimit(views.at(-1).payload, 'fuecoco', false), false);
   const restoredEvents = h.logged.filter((e) => e.kind === 'capacity-restored');
   assert.equal(restoredEvents.length, 1);
-  assert.deepEqual(restoredEvents[0].wokenAgents, ['elm']);
+  assert.deepEqual(restoredEvents[0].wokenAgents, ['fuecoco']);
   const resumes = h.ipcSent.filter((m) => m.channel === 'hive:limitResume');
   assert.equal(resumes.length, 1);
   assert.match(resumes[0].payload.text, /capacity has been restored/);
@@ -607,7 +770,7 @@ test('limitBeat wiring: newer post-refusal sample is accepted once and not re-em
   h.setNow(refusalAtMs + 50_000);
   await h.limitBeat();
   assert.equal(h.limitHits.has('codex'), false, 'superseded refusal must not re-add limitHits');
-  assert.equal(h.limitWaits.has('elm'), false);
+  assert.equal(h.limitWaits.has('fuecoco'), false);
   assert.equal(h.logged.filter((e) => e.kind === 'capacity-restored').length, 1, 'capacity-restored emitted only once');
   assert.equal(h.ipcSent.filter((m) => m.channel === 'hive:limitResume').length, 1, 'hive:limitResume sent only once');
 });
@@ -623,12 +786,12 @@ test('limitBeat wiring: hold and grace timers passing alone without fresh restor
       ordinaryUsageAllowed: true
     },
     agentHits: {
-      elm: { atMs: refusalAtMs, resetAtMs, message: "You've hit your usage limit." }
+      fuecoco: { atMs: refusalAtMs, resetAtMs, message: "You've hit your usage limit." }
     }
   });
 
   await h.limitBeat();
-  assert.equal(h.limitWaits.has('elm'), true);
+  assert.equal(h.limitWaits.has('fuecoco'), true);
 
   // Advance clock past both resetAtMs AND resumeAtMs (resetAtMs + RESUME_GRACE_MS), with no fresh confirmed sample
   h.setNow(resetAtMs + RESUME_GRACE_MS + 30_000);
@@ -640,7 +803,7 @@ test('limitBeat wiring: hold and grace timers passing alone without fresh restor
   });
   await h.limitBeat();
   assert.equal(h.limitHits.has('codex'), true, 'timers expiring alone must not delete limitHits');
-  assert.equal(h.limitWaits.has('elm'), true, 'timers expiring alone must not release limitWaits without capacity restoration');
+  assert.equal(h.limitWaits.has('fuecoco'), true, 'timers expiring alone must not release limitWaits without capacity restoration');
   assert.equal(h.logged.some((e) => e.kind === 'capacity-restored'), false);
   assert.equal(h.logged.some((e) => e.kind === 'limit-resume'), false);
   assert.equal(h.ipcSent.some((m) => m.channel === 'hive:limitResume'), false);
@@ -658,12 +821,12 @@ test('limitBeat wiring: closing-time retains limit hold when capacity restores u
       ordinaryUsageAllowed: true
     },
     agentHits: {
-      elm: { atMs: refusalAtMs, resetAtMs, message: "You've hit your usage limit." }
+      fuecoco: { atMs: refusalAtMs, resetAtMs, message: "You've hit your usage limit." }
     }
   });
 
   await h.limitBeat();
-  assert.equal(h.limitWaits.has('elm'), true);
+  assert.equal(h.limitWaits.has('fuecoco'), true);
 
   // Fresh sample arrives while closingTime is active
   h.setNow(refusalAtMs + 20_000);
@@ -673,22 +836,82 @@ test('limitBeat wiring: closing-time retains limit hold when capacity restores u
     ordinaryUsageAllowed: true
   });
   await h.limitBeat();
-  assert.equal(h.limitWaits.has('elm'), true, 'agent must stay held in limitWaits during closing time');
+  assert.equal(h.limitWaits.has('fuecoco'), true, 'agent must stay held in limitWaits during closing time');
   assert.equal(h.ipcSent.some((m) => m.channel === 'hive:limitResume'), false, 'must not resume during closing time');
   assert.equal(h.logged.filter((e) => e.kind === 'capacity-restored').length, 1);
 
   // Subsequent beat during closing time must not re-emit capacity-restored
   h.setNow(refusalAtMs + 30_000);
   await h.limitBeat();
-  assert.equal(h.limitWaits.has('elm'), true);
+  assert.equal(h.limitWaits.has('fuecoco'), true);
   assert.equal(h.logged.filter((e) => e.kind === 'capacity-restored').length, 1, 'no duplicate event during closing time');
 
   // Once closing time is cancelled/ended, next beat resumes the held agent immediately (before resetAtMs)
   h.setClosingActive(false);
   h.setNow(refusalAtMs + 40_000);
   await h.limitBeat();
-  assert.equal(h.limitWaits.has('elm'), false, 'agent released once closing time ends');
+  assert.equal(h.limitWaits.has('fuecoco'), false, 'agent released once closing time ends');
   const resumes = h.ipcSent.filter((m) => m.channel === 'hive:limitResume');
   assert.equal(resumes.length, 1);
   assert.match(resumes[0].payload.text, /capacity has been restored/);
+});
+
+// Card snip-20261208-161052: a worker parked on agy's folder-trust prompt is an engine failure.
+// These run the production limitBeat and refusedEntry with a real AgyTrustWatch.
+const TRUST_NOW = 1_700_000_060_000;
+const TRUST_AGY = { provider: 'antigravity', model: 'gemini-4-neon-medium' };
+const TRUST_CODEX = { provider: 'codex', model: 'gpt-5' };
+const TRUST_SCREEN = fs.readFileSync(path.join(__dirname, 'fixtures', 'agy-trust.screen.txt'), 'utf8');
+
+function trustFailedWatch() {
+  const { AgyTrustWatch } = loadTs('src/main/quotaWatch.ts');
+  const watch = new AgyTrustWatch();
+  assert.equal(watch.observe('fuecoco', TRUST_SCREEN, '/srv/w/fuecoco', 1_700_000_000_000, TRUST_NOW - 1_000), true);
+  return watch;
+}
+
+function trustHarness(watch, walk) {
+  return createLimitBeatHarness({
+    now: TRUST_NOW,
+    codexSample: { updatedAt: TRUST_NOW, fiveHour: { percent: 10, windowMinutes: 300, resetsAt: (TRUST_NOW + 3_600_000) / 1000 }, ordinaryUsageAllowed: true },
+    roster: { live: [{ id: 'fuecoco', name: 'Fuecoco', isGod: false, pinned: false, current: TRUST_AGY, tier: 'medium', walk }], dormant: [] },
+    agyTrustWatch: watch,
+    // The prompt's footer repaints, so the terminal never reads as quiet.
+    lastOutputAt: () => TRUST_NOW
+  });
+}
+
+test('agy trust backstop: limitBeat switches a trust-failed agy worker off agy at once, busy terminal or not', async () => {
+  const h = trustHarness(trustFailedWatch(), [TRUST_AGY, TRUST_CODEX]);
+  await h.limitBeat();
+  assert.ok(h.ipcSent.some((m) => m.channel === 'hive:limitSwitchDue' && m.payload.agentId === 'fuecoco'), 'the renderer is told to restart the worker');
+  assert.deepEqual(h.pendingSwitches.get('fuecoco')?.toEntry, TRUST_CODEX);
+});
+
+test('agy trust backstop control: the same agy worker with no trust failure stays put', async () => {
+  const { AgyTrustWatch } = loadTs('src/main/quotaWatch.ts');
+  const h = trustHarness(new AgyTrustWatch(), [TRUST_AGY, TRUST_CODEX]);
+  await h.limitBeat();
+  assert.equal(h.ipcSent.some((m) => m.channel === 'hive:limitSwitchDue'), false);
+  assert.equal(h.pendingSwitches.has('fuecoco'), false);
+});
+
+test('agy trust backstop: with no other engine the worker is held until the trust hold ends, not left idle', async () => {
+  const watch = trustFailedWatch();
+  const until = watch.failure('fuecoco', TRUST_NOW).untilMs;
+  const h = trustHarness(watch, [TRUST_AGY]);
+  await h.limitBeat();
+  assert.equal(h.ipcSent.some((m) => m.channel === 'hive:limitSwitchDue'), false);
+  assert.equal(h.limitWaits.get('fuecoco')?.engine, 'agy');
+  assert.equal(h.limitWaits.get('fuecoco')?.resetAtMs, until);
+});
+
+test('agy trust backstop: refusedEntry refuses agy only for the failed worker and only until the hold ends', () => {
+  const watch = trustFailedWatch();
+  const until = watch.failure('fuecoco', TRUST_NOW).untilMs;
+  const h = trustHarness(watch, [TRUST_AGY, TRUST_CODEX]);
+  assert.equal(h.refusedEntry(TRUST_AGY, TRUST_NOW, 'fuecoco'), true);
+  assert.equal(h.refusedEntry(TRUST_AGY, TRUST_NOW, 'sprigatito'), false);
+  assert.equal(h.refusedEntry(TRUST_CODEX, TRUST_NOW, 'fuecoco'), false);
+  assert.equal(h.refusedEntry(TRUST_AGY, until, 'fuecoco'), false);
 });

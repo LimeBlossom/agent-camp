@@ -35,9 +35,9 @@ The ladder in Village collides with player character and locks movement.
 `;
 
 test('parseReportMarkdown extracts title, description, timestamp, and metadata fields', () => {
-  const report = parseReportMarkdown(SAMPLE_REPORT_MD, '1298765432109876543', 'Alpha');
+  const report = parseReportMarkdown(SAMPLE_REPORT_MD, '1298765432109876543', 'WWR');
   assert.equal(report.id, '1298765432109876543');
-  assert.equal(report.game, 'Alpha');
+  assert.equal(report.game, 'WWR');
   assert.equal(report.title, 'Bug ***');
   assert.equal(report.scene, 'Village');
   assert.equal(report.run, '42');
@@ -50,15 +50,15 @@ test('parseReportMarkdown extracts title, description, timestamp, and metadata f
 test('listFeedbackReports discovers reports in game folders and detects attachments and handled state', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-feedback-test-'));
   try {
-    const alphaDir = path.join(tmpDir, 'alpha');
-    const rep1Dir = path.join(alphaDir, '1298765432109876543');
+    const wwrDir = path.join(tmpDir, 'wwr');
+    const rep1Dir = path.join(wwrDir, '1298765432109876543');
     fs.mkdirSync(rep1Dir, { recursive: true });
     fs.writeFileSync(path.join(rep1Dir, 'report.md'), SAMPLE_REPORT_MD, 'utf8');
     fs.writeFileSync(path.join(rep1Dir, 'screenshot.png'), Buffer.from('fake-png'));
     fs.writeFileSync(path.join(rep1Dir, 'recent.log'), 'recent log text', 'utf8');
 
     // Handled report
-    const rep2Dir = path.join(alphaDir, 'handled_report');
+    const rep2Dir = path.join(wwrDir, 'handled_report');
     fs.mkdirSync(rep2Dir, { recursive: true });
     fs.writeFileSync(path.join(rep2Dir, 'report.md'), SAMPLE_REPORT_MD, 'utf8');
     fs.writeFileSync(path.join(rep2Dir, '.handled'), JSON.stringify({ handledAt: '2026-10-26T01:25:00Z' }), 'utf8');
@@ -66,7 +66,7 @@ test('listFeedbackReports discovers reports in game folders and detects attachme
     const reports = listFeedbackReports(tmpDir);
     assert.equal(reports.length, 1, 'Should only return unhandled active reports');
     assert.equal(reports[0].id, '1298765432109876543');
-    assert.equal(reports[0].game.toUpperCase(), 'ALPHA');
+    assert.equal(reports[0].game.toUpperCase(), 'WWR');
     assert.ok(reports[0].screenshotPath && reports[0].screenshotPath.endsWith('screenshot.png'));
     assert.ok(reports[0].logPath && reports[0].logPath.endsWith('recent.log'));
     assert.equal(reports[0].handled, false);
@@ -78,7 +78,7 @@ test('listFeedbackReports discovers reports in game folders and detects attachme
 test('dismissFeedbackReport writes .handled marker so report is ignored', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-feedback-dismiss-'));
   try {
-    const repDir = path.join(tmpDir, 'alpha', '1298765432109876543');
+    const repDir = path.join(tmpDir, 'wwr', '1298765432109876543');
     fs.mkdirSync(repDir, { recursive: true });
     fs.writeFileSync(path.join(repDir, 'report.md'), SAMPLE_REPORT_MD, 'utf8');
 
@@ -95,7 +95,7 @@ test('dismissFeedbackReport writes .handled marker so report is ignored', () => 
 test('createFeedbackCardPayload constructs task card referencing report folder and summary', () => {
   const report = {
     id: '1298765432109876543',
-    game: 'Alpha',
+    game: 'WWR',
     title: 'Bug ***',
     text: 'The ladder in Village collides with player character and locks movement.',
     scene: 'Village',
@@ -103,16 +103,16 @@ test('createFeedbackCardPayload constructs task card referencing report folder a
     seed: '987654321',
     version: '0.4.6',
     time: '2026-10-26T01:23:45.678000+00:00',
-    screenshotPath: 'hive/feedback/alpha/1298765432109876543/screenshot.png',
-    logPath: 'hive/feedback/alpha/1298765432109876543/recent.log'
+    screenshotPath: 'hive/feedback/wwr/1298765432109876543/screenshot.png',
+    logPath: 'hive/feedback/wwr/1298765432109876543/recent.log'
   };
 
-  const payload = createFeedbackCardPayload(report, 'quince-mvnvoaig');
-  assert.equal(payload.project, 'Alpha');
-  assert.equal(payload.assignee, 'quince-mvnvoaig');
+  const payload = createFeedbackCardPayload(report, 'quaxly-mvnvoaig');
+  assert.equal(payload.project, 'WWR');
+  assert.equal(payload.assignee, 'quaxly-mvnvoaig');
   assert.equal(payload.status, 'todo');
   assert.ok(payload.title.includes('Bug ***'), 'Card title must include report title');
-  assert.ok(payload.description.includes('hive/feedback/alpha/1298765432109876543'), 'Description must cite report folder');
+  assert.ok(payload.description.includes('hive/feedback/wwr/1298765432109876543'), 'Description must cite report folder');
   assert.ok(payload.description.includes('The ladder in Village collides'), 'Description must cite report text');
 });
 
@@ -155,20 +155,20 @@ test('phone view snapshot and picker include dormant floor agents', () => {
   assert.match(phoneSrc, /restorableAgents|fleet/i, 'phone.ts snapshot must include dormant floor agents (restorableAgents or fleet) for the agent picker');
 });
 
-// ── Point 3: the human note box, survival on reload, card the human says line ───────────
+// ── Point 3: Lime note box, survival on reload, card Lime says line ───────────
 
-test('desktop FeedbackPanel and phone feedbackCard provide a text box for the human thoughts / what to do', () => {
+test('desktop FeedbackPanel and phone feedbackCard provide a text box for Lime thoughts / what to do', () => {
   const panelSrc = fs.readFileSync(path.join(__dirname, '..', 'src/renderer/src/components/FeedbackPanel.tsx'), 'utf8');
-  assert.match(panelSrc, /<textarea|<input[^>]+type=['"]text['"]/, 'Desktop FeedbackPanel must render a text box for the human thoughts');
+  assert.match(panelSrc, /<textarea|<input[^>]+type=['"]text['"]/, 'Desktop FeedbackPanel must render a text box for Lime thoughts');
 
-  assert.match(PHONE_PAGE, /textarea|placeholder.*thoughts|fb-note/i, 'Phone feedback card must render a text box for the human thoughts');
+  assert.match(PHONE_PAGE, /textarea|placeholder.*thoughts|fb-note/i, 'Phone feedback card must render a text box for Lime thoughts');
 });
 
-test('saveFeedbackNote persists the human thoughts to report folder and survives reload via listFeedbackReports', () => {
+test('saveFeedbackNote persists Lime thoughts to report folder and survives reload via listFeedbackReports', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-feedback-note-'));
   try {
-    const alphaDir = path.join(tmpDir, 'alpha');
-    const repDir = path.join(alphaDir, '1298765432109876543');
+    const wwrDir = path.join(tmpDir, 'wwr');
+    const repDir = path.join(wwrDir, '1298765432109876543');
     fs.mkdirSync(repDir, { recursive: true });
     fs.writeFileSync(path.join(repDir, 'report.md'), SAMPLE_REPORT_MD, 'utf8');
 
@@ -183,10 +183,10 @@ test('saveFeedbackNote persists the human thoughts to report folder and survives
   }
 });
 
-test('createFeedbackCardPayload includes the human thoughts under a "The human says:" line', () => {
+test('createFeedbackCardPayload includes Lime thoughts under a "Lime says:" line', () => {
   const report = {
     id: '1298765432109876543',
-    game: 'Alpha',
+    game: 'WWR',
     title: 'Bug ***',
     text: 'The ladder in Village collides with player character and locks movement.',
     scene: 'Village',
@@ -194,31 +194,31 @@ test('createFeedbackCardPayload includes the human thoughts under a "The human s
     seed: '987654321',
     version: '0.4.6',
     time: '2026-10-26T01:23:45.678000+00:00',
-    screenshotPath: 'hive/feedback/alpha/1298765432109876543/screenshot.png',
-    logPath: 'hive/feedback/alpha/1298765432109876543/recent.log'
+    screenshotPath: 'hive/feedback/wwr/1298765432109876543/screenshot.png',
+    logPath: 'hive/feedback/wwr/1298765432109876543/recent.log'
   };
 
-  const payloadWithNote = createFeedbackCardPayload(report, 'quince-mvnvoaig', 'Check ladder collider in village');
-  assert.equal(payloadWithNote.assignee, 'quince-mvnvoaig');
-  assert.match(payloadWithNote.description, /The human says:\s*\n.*Check ladder collider in village/,
-    'Description must contain the human says: followed by the human note');
+  const payloadWithNote = createFeedbackCardPayload(report, 'quaxly-mvnvoaig', 'Check ladder collider in village');
+  assert.equal(payloadWithNote.assignee, 'quaxly-mvnvoaig');
+  assert.match(payloadWithNote.description, /Lime says:\s*\n.*Check ladder collider in village/,
+    'Description must contain Lime says: followed by Lime note');
 
-  const payloadWithoutNote = createFeedbackCardPayload(report, 'quince-mvnvoaig');
-  assert.doesNotMatch(payloadWithoutNote.description, /The human says:/,
-    'Description must not contain the human says: when no note provided');
+  const payloadWithoutNote = createFeedbackCardPayload(report, 'quaxly-mvnvoaig');
+  assert.doesNotMatch(payloadWithoutNote.description, /Lime says:/,
+    'Description must not contain Lime says: when no note provided');
 });
 
-test('Boss decides with the human text creates card for the Boss with the human says line in description', () => {
+test('Boss decides with Lime text creates card for the Boss with Lime says line in description', () => {
   const report = {
     id: '1298765432109876543',
-    game: 'Alpha',
+    game: 'WWR',
     title: 'Bug ***',
     text: 'The ladder in Village collides with player character and locks movement.'
   };
 
   const payload = createFeedbackCardPayload(report, 'boss', 'Boss please triage this collision');
   assert.equal(payload.assignee, 'boss', 'Assignee should be boss');
-  assert.match(payload.description, /The human says:\s*\n.*Boss please triage this collision/,
-    'Card for Boss must include the human says line with the human text');
+  assert.match(payload.description, /Lime says:\s*\n.*Boss please triage this collision/,
+    'Card for Boss must include Lime says line with Lime text');
 });
 

@@ -67,7 +67,6 @@ test('API keys still save immediately: there is no staged value to hold', () => 
   // key cannot participate in a staged form.
   const engines = read('src/renderer/src/components/AiEnginesSettings.tsx');
   assert.match(engines, /saveKey\(/, 'the per-provider key save was removed');
-  assert.match(MODAL, /saveOpenAiVoiceKey/, 'the voice key save was folded into saveAll');
 });
 
 test('Free Flow still saves immediately: it arms a global hotkey', () => {

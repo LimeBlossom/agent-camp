@@ -1,6 +1,6 @@
 'use strict';
 
-/** GPT-6.2 Sol replaces GPT-6.1 Sol: the picker, the Codex
+/** GPT-6.2 Sol replaces GPT-6.1 Sol (Lime, 2026-11-18): the picker, the Codex
  *  default, the effort menu, and every saved selection a running hive carries
  *  (worker roster, restorable workers, the Boss's config). Archived workers are
  *  history and keep the model they ran on. */
@@ -20,8 +20,6 @@ const { readConfig, writeConfig } = loadTs('src/main/config.ts');
 const { RosterStore } = loadTs('src/main/roster.ts');
 const { providerPreset } = loadTs('src/shared/agentProvider.ts');
 const { buildSpawnCommand, modelsForProvider } = loadTs('src/renderer/src/store/config.ts');
-const { effortLevelsFor, capEffort } = loadTs('src/shared/effort.ts');
-const { difficultyEffort } = loadTs('src/shared/difficulty.ts');
 const { migrateModelList } = loadTs('src/shared/modelMigration.ts');
 
 const OLD = 'gpt-6.1-sol';
@@ -48,26 +46,13 @@ test('the recommended Codex orchestrator model is GPT-6.2 Sol', () => {
   assert.equal(providerPreset('codex').recommendedOrchestratorModel, NEW);
 });
 
-test('GPT-6.2 Sol offers every effort GPT-6.1 Sol did, max included, and never none', () => {
-  const levels = effortLevelsFor('codex', NEW);
-  assert.deepEqual(levels, effortLevelsFor('codex', OLD));
-  assert.ok(levels.includes('max'));
-  assert.ok(!levels.includes('none'));
-  assert.equal(capEffort('codex', 'medium'), 'medium');
-  for (const d of [undefined, 'easy', 'normal', 'hard']) {
-    for (const own of [undefined, 'low', 'medium', 'max']) {
-      assert.equal(difficultyEffort(d, 'codex', NEW, own), difficultyEffort(d, 'codex', OLD, own), `${d} ${own}`);
-    }
-  }
-});
-
 function tmpHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'md-sol62-roster-'));
 }
 
 function solAgent(extra = {}) {
   return {
-    id: 'w1', name: 'Elm', provider: 'codex', model: OLD, effort: 'medium',
+    id: 'w1', name: 'Fuecoco', provider: 'codex', model: OLD, effort: 'medium',
     command: `codex --model ${OLD} -a never -s workspace-write`,
     models: [{ provider: 'claude', model: 'claude-opus-5-5' }, { provider: 'codex', model: OLD, maxPercent: 80 }],
     note: 'keep me', ...extra
@@ -108,7 +93,7 @@ test('restorable workers migrate too, and a ladder holding both Sols keeps the f
       { provider: 'claude', model: 'claude-opus-5-5', maxPercent: 60 },
       { provider: 'codex', model: OLD, maxPercent: 70 },
       { provider: 'codex', model: NEW, maxPercent: 90 },
-      { provider: 'antigravity', model: 'claude-opus-5-5-high', maxPercent: 85 }
+      { provider: 'antigravity', model: 'claude-opus-5-5-medium', maxPercent: 85 }
     ]
   });
   rosterWith(home, { restorable: [solAgent(), newThenOld, oldThenNew] });
@@ -123,7 +108,7 @@ test('restorable workers migrate too, and a ladder holding both Sols keeps the f
   assert.deepEqual(r3.models, [
     { provider: 'claude', model: 'claude-opus-5-5', maxPercent: 60 },
     { provider: 'codex', model: NEW, maxPercent: 70 },
-    { provider: 'antigravity', model: 'claude-opus-5-5-high', maxPercent: 85 }
+    { provider: 'antigravity', model: 'claude-opus-5-5-medium', maxPercent: 85 }
   ]);
   assert.deepEqual(
     migrateModelList([{ provider: 'codex', model: OLD, maxPercent: 70 }, { provider: 'codex', model: NEW, maxPercent: 90 }]),
@@ -150,7 +135,7 @@ test('other engines and other Codex models are untouched, and the migration is i
   const others = [
     { id: 'c', provider: 'claude', model: 'claude-opus-5-5', command: 'claude --model claude-opus-5-5' },
     { id: 'l', provider: 'codex', model: 'gpt-6-luna', command: 'codex --model gpt-6-luna -a never', models: [{ provider: 'codex', model: 'gpt-6.2-astra' }] },
-    { id: 'g', provider: 'antigravity', model: 'claude-opus-5-5-high', models: [{ provider: 'antigravity', model: 'Gemini 4 Argon (High)' }] }
+    { id: 'g', provider: 'antigravity', model: 'claude-opus-5-5-medium', models: [{ provider: 'antigravity', model: 'Gemini 4 Carbon (Medium)' }] }
   ];
   rosterWith(home, { agents: [...others, solAgent()] });
   const store = new RosterStore(() => home);
@@ -168,7 +153,7 @@ test('the Boss saved on GPT-6.1 Sol loads on GPT-6.2 Sol, Claude rungs kept, ide
     defaultCommand: `codex --model ${OLD} -a never -s workspace-write`,
     godModels: [
       { provider: 'claude', model: 'claude-opus-5-5' },
-      { provider: 'antigravity', model: 'claude-opus-5-5-high' },
+      { provider: 'antigravity', model: 'claude-opus-5-5-medium' },
       { provider: 'codex', model: OLD }
     ]
   }));
@@ -177,7 +162,7 @@ test('the Boss saved on GPT-6.1 Sol loads on GPT-6.2 Sol, Claude rungs kept, ide
   assert.equal(cfg.defaultCommand, `codex --model ${NEW} -a never -s workspace-write`);
   assert.deepEqual(cfg.godModels, [
     { provider: 'claude', model: 'claude-opus-5-5' },
-    { provider: 'antigravity', model: 'claude-opus-5-5-high' },
+    { provider: 'antigravity', model: 'claude-opus-5-5-medium' },
     { provider: 'codex', model: NEW }
   ]);
   writeConfig({});
@@ -241,7 +226,7 @@ test('an old install with no roster.json migrates active Sol 6.1 workers from lo
   const others = [
     { id: 'c', name: 'ClaudeWorker', provider: 'claude', model: 'claude-opus-5-5', command: 'claude --model claude-opus-5-5' },
     { id: 'l', name: 'LunaWorker', provider: 'codex', model: 'gpt-6-luna', command: 'codex --model gpt-6-luna -a never', models: [{ provider: 'codex', model: 'gpt-6.2-astra', maxPercent: 75 }] },
-    { id: 'g', name: 'AgyWorker', provider: 'antigravity', model: 'claude-opus-5-5-high', models: [{ provider: 'antigravity', model: 'Gemini 4 Argon (High)', maxPercent: 85 }] }
+    { id: 'g', name: 'AgyWorker', provider: 'antigravity', model: 'claude-opus-5-5-medium', models: [{ provider: 'antigravity', model: 'Gemini 4 Carbon (Medium)', maxPercent: 85 }] }
   ];
   const archivedSol = solAgent({ id: 'arch-1' });
 
@@ -303,7 +288,7 @@ test('an old install with no roster.json migrates restorable Sol 6.1 workers fro
       { provider: 'claude', model: 'claude-opus-5-5', maxPercent: 60 },
       { provider: 'codex', model: OLD, maxPercent: 70 },
       { provider: 'codex', model: NEW, maxPercent: 90 },
-      { provider: 'antigravity', model: 'claude-opus-5-5-high', maxPercent: 85 }
+      { provider: 'antigravity', model: 'claude-opus-5-5-medium', maxPercent: 85 }
     ]
   });
   const archivedSol = solAgent({ id: 'arch-1' });
@@ -329,7 +314,7 @@ test('an old install with no roster.json migrates restorable Sol 6.1 workers fro
   assert.deepEqual(r3.models, [
     { provider: 'claude', model: 'claude-opus-5-5', maxPercent: 60 },
     { provider: 'codex', model: NEW, maxPercent: 70 },
-    { provider: 'antigravity', model: 'claude-opus-5-5-high', maxPercent: 85 }
+    { provider: 'antigravity', model: 'claude-opus-5-5-medium', maxPercent: 85 }
   ]);
 
   const seededOnDisk = JSON.parse(fs.readFileSync(path.join(home, 'roster.json'), 'utf8'));

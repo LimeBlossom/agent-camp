@@ -30,7 +30,6 @@ import {
   providerPreset,
   isClaudeProvider
 } from '@/store/config';
-import { useRtl } from '@/i18n/useDirection';
 import { useLiveModelCatalog } from '@/hooks/useLiveModelCatalog';
 
 const ACCENTS: AccentColorName[] = ['coral', 'mint', 'sky', 'lemon', 'lilac', 'peach'];
@@ -49,35 +48,30 @@ const ossGroupHead: CSSProperties = {
 };
 const ossLink: CSSProperties = { color: 'var(--cth-ink-900)', textDecoration: 'underline', cursor: 'pointer' };
 
-// One-click briefing templates — fill Description + Goal with a sharp, ready-to-run
+// One-click briefing templates — fill Description with a sharp, ready-to-run
 // role so a user isn't staring at a blank field (item 7). The template BRIEFINGS
 // stay English (they become agent prompts — see the i18n report); only the
 // picker labels are translated.
-const DESCRIPTION_TEMPLATES: { labelKey: string; description: string; goal: string }[] = [
+const DESCRIPTION_TEMPLATES: { labelKey: string; description: string }[] = [
   {
     labelKey: 'addAgent.templatesHint.repoJanitor.label',
-    description: 'keeps the codebase tidy and healthy',
-    goal: 'Continuously hunt for dead code, lint errors, flaky tests, and small safe refactors. Fix the safe ones and leave a note for anything risky. Never change behavior without flagging it.'
+    description: 'keeps the codebase tidy and healthy'
   },
   {
     labelKey: 'addAgent.templatesHint.docsWriter.label',
-    description: 'keeps docs in sync with the code',
-    goal: 'Watch for code changes that outdate the README and docs, then update them. Write for newcomers and prefer concrete examples over prose.'
+    description: 'keeps docs in sync with the code'
   },
   {
     labelKey: 'addAgent.templatesHint.bugTriager.label',
-    description: 'investigates and root-causes bugs',
-    goal: 'For each reported issue: reproduce it, find the root cause, then propose a minimal fix with evidence. No fixes without a confirmed root cause.'
+    description: 'investigates and root-causes bugs'
   },
   {
     labelKey: 'addAgent.templatesHint.researchAssistant.label',
-    description: 'gathers and summarizes information',
-    goal: 'Research the questions you are given across multiple sources, verify the key claims, and return a concise, cited summary.'
+    description: 'gathers and summarizes information'
   },
   {
     labelKey: 'addAgent.templatesHint.releaseManager.label',
-    description: 'prepares and ships releases',
-    goal: 'Track what has shipped since the last release, update the changelog and version, and draft clear release notes.'
+    description: 'prepares and ships releases'
   }
 ];
 
@@ -87,7 +81,7 @@ const DESCRIPTION_TEMPLATES: { labelKey: string; description: string; goal: stri
 // (src/shared/hire.ts) — provider allowlist is claude | codex | antigravity | cursor.
 const HIRE_PROMPT = `You are designing a "hire" — a ready-to-spawn AI agent for Munder Difflin, an app that runs a team of CLI coding agents. Output ONE JSON object (a hire manifest) and nothing else.
 
-Make the agent genuinely useful: give it a sharp role, a concrete standing goal, and a description that makes it behave like an expert operator of its CLI engine (Claude Code, Codex, or Antigravity/Gemini). It should know how to use the terminal, read and edit files, run and inspect commands, lean on available skills and MCP tools, keep notes in memory, and work autonomously toward its goal without hand-holding.
+Make the agent genuinely useful: give it a sharp role and a description that makes it behave like an expert operator of its CLI engine (Claude Code, Codex, or Antigravity/Gemini). It should know how to use the terminal, read and edit files, run and inspect commands, lean on available skills and MCP tools, keep notes in memory, and work autonomously without hand-holding.
 
 Return EXACTLY this shape (omit optional fields you don't need; keep the spec string verbatim):
 
@@ -95,7 +89,6 @@ Return EXACTLY this shape (omit optional fields you don't need; keep the spec st
   "spec": "munder-difflin/hire@1",
   "name": "Jim",
   "description": "one-line role — what this agent is for",
-  "goal": "standing directive injected on every prompt — specific and outcome-oriented",
   "provider": "claude",
   "model": "claude-opus-5-5[1m]",
   "capabilities": ["code-review", "docs"],
@@ -105,9 +98,9 @@ Return EXACTLY this shape (omit optional fields you don't need; keep the spec st
 }
 
 Rules:
-- "provider" MUST be one of: cursor | claude | codex | antigravity. "model" must be a real model id for that provider (e.g. gpt-5.6-luna-high, claude-opus-5-5[1m], gpt-6.2-sol, "Gemini 4 Argon (High)").
+- "provider" MUST be one of: cursor | claude | codex | antigravity. "model" must be a real model id for that provider (e.g. gpt-5.6-luna-high, claude-opus-5-5[1m], gpt-6.2-sol, "Gemini 4 Neon (High)").
 - Do NOT include shell commands or any flags beyond these fields.
-- Make "description" + "goal" concrete enough that the agent knows exactly what to do on its first turn.
+- Make "description" concrete enough that the agent knows exactly what to do on its first turn.
 
 --- ADD YOUR DETAILS BELOW (the AI should use these) ---
 Role / what I want this agent to do:
@@ -147,7 +140,6 @@ export interface AddAgentModalProps {
 export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModalProps) {
   useLiveModelCatalog();
   const { t: tr } = useTranslation();
-  const rtl = useRtl();
   const addAgent = useStore(s => s.addAgent);
   // Deep links and file batches share one FIFO. The head alone seeds the form;
   // every item still requires an explicit spawn or skip.
@@ -203,6 +195,7 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
   const [model, setModel] = useState<string | undefined>(
     pendingHire ? pendingHire.model : initialModel
   );
+  const [agentSdk, setAgentSdk] = useState(false);
   const [command, setCommand] = useState(
     pendingHire ? hireCommand(pendingHire) : buildSpawnCommand(config, initialModel, initialProvider)
   );
@@ -221,6 +214,7 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
   // user's typed command rather than blanking it.
   const pickProvider = (id: AgentProvider) => {
     setProvider(id);
+    if (!isClaudeProvider(id)) setAgentSdk(false);
     // Seed the model: Claude from the global defaultModel; other engines from the
     // per-engine default set in Settings → AI Engines (providerDefaultModels), else
     // the CLI default. This is what makes that Settings field live (Dwight NIT-1).
@@ -238,7 +232,6 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
     setCommand(buildSpawnCommand(config, nextModel, id));
   };
   const preset = providerPreset(provider);
-  const [goal, setGoal] = useState(pendingHire?.goal ?? '');
   const [isolate, setIsolate] = useState(pendingHire?.isolate ?? false);
   // #2 — optional Claude session id to continue. When set, the spawn seeds that
   // session's transcript into the cwd's project dir and launches `--resume`.
@@ -347,10 +340,10 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
     setCharacter(m.character ? knownCharacter(m.character) : (characterForName(m.name ?? '') ?? knownCharacter(undefined)));
     setAccent(knownAccent(m.accent));
     setProvider(m.provider ?? initialProvider);
+    setAgentSdk(false);
     setModel(m.model);
     setCommand(hireCommand(m));
     setDescription(m.description ?? 'a fresh harness');
-    setGoal(m.goal ?? '');
     setIsolate(m.isolate ?? false);
     setResumeSessionId('');
     setFolderNote(undefined);
@@ -398,16 +391,56 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
     // the offending section as we surface the error — the field is never hidden.
     if (!name.trim()) { setError(tr('addAgent.errName')); setSection('identity'); return; }
     if (!cwd) { setError(tr('addAgent.errFolder')); setSection('workspace'); return; }
-    if (!command.trim()) { setError(tr('addAgent.errCommand')); setSection('engine'); return; }
+    if (agentSdk && !isClaudeProvider(provider)) { setError(tr('addAgent.sdkClaudeOnly')); setSection('engine'); return; }
+    if (!agentSdk && !command.trim()) { setError(tr('addAgent.errCommand')); setSection('engine'); return; }
 
     setBusy(true);
     const id = uniqueId(name);
+    if (agentSdk) {
+      try {
+        const sdkCreateRes = await window.cth.createAgentSdk({
+          name: name.trim(), cwd, role: description.trim() || undefined,
+          capabilities: hireMeta?.capabilities, model
+        });
+        if (!sdkCreateRes.ok) {
+          setError(sdkCreateRes.error ?? tr('addAgent.sdkCreateFailed'));
+          setBusy(false);
+          return;
+        }
+        if (!sdkCreateRes.agentId) {
+          setError(tr('addAgent.sdkCreateFailed'));
+          setBusy(false);
+          return;
+        }
+        const agentId = sdkCreateRes.agentId;
+        addAgent({
+          id: agentId, name: name.trim(), character, accent,
+          description: description.trim() || 'a fresh harness', project: basename(cwd),
+          tmuxTarget: '', cwd: sdkCreateRes.cwd || cwd, status: 'idle',
+          action: 'starting up', progress: 0, currentStation: 'desk',
+          // No ptyId: an SDK worker has no terminal, so the panel must not mount or kill one (1882).
+          command: 'Agent SDK', provider, model,
+          recentTextTs: Date.now()
+        });
+        if (hireMeta?.tokenCap) {
+          const updated = await window.cth.setAgentTokenCap(agentId, hireMeta.tokenCap);
+          onConfigChange?.(updated);
+        }
+        setBusy(false);
+        if (pendingHire) advanceHireReview(); else onClose();
+      } catch (e) {
+        setError(e instanceof Error ? e.message : tr('addAgent.sdkCreateFailed'));
+        setBusy(false);
+      }
+      return;
+    }
     const ptyId = `pty-${id}`;
     // Split the editable command field into argv-style pieces for node-pty.
-    // Quote-aware so an agy model label like "Gemini 4 Argon (High)" (or any
+    // Quote-aware so an agy model label like "Gemini 4 Neon (High)" (or any
     // auto-mode flags appended to the command) stays one argument.
     const [exe, ...args] = tokenizeCommand(command.trim());
     const spawnRes = await window.cth.spawnPty({
+      userStart: true,
       id: ptyId,
       cwd,
       command: exe,
@@ -463,7 +496,6 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
       project: basename(projectCwd),
       tmuxTarget: '',
       cwd: spawnedCwd,
-      goal: goal.trim() || undefined,
       status: 'idle',
       action: resuming && spawnRes.resumeNotFound ? 'session not found — fresh start' : 'starting up',
       progress: 0,
@@ -916,6 +948,14 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
                       </div>
                     </Row>
 
+                    {isClaudeProvider(provider) && <Row label={tr('addAgent.execution')}>
+                      <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12, color: 'var(--cth-ink-900)' }}>
+                        <input type="checkbox" checked={agentSdk} onChange={(e) => setAgentSdk(e.target.checked)} />
+                        <span>{tr('addAgent.agentSdk')}</span>
+                      </label>
+                      {agentSdk && <span style={{ fontSize: 12, color: 'var(--cth-ink-700)' }}>{tr('addAgent.agentSdkBilling')}</span>}
+                    </Row>}
+
                     {preset.supportsModel && <Row label={tr('addAgent.model')}>
                       <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         {(() => {
@@ -1044,8 +1084,8 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
                         {DESCRIPTION_TEMPLATES.map((t) => (
                           <button
                             key={t.labelKey}
-                            onClick={() => { setDescription(t.description); setGoal(t.goal); }}
-                            title={t.goal}
+                            onClick={() => setDescription(t.description)}
+                            title={t.description}
                             style={{
                               padding: '3px 8px 1px',
                               background: 'var(--cth-cream-100)',
@@ -1066,17 +1106,6 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
                         onChange={(e) => setDescription(e.target.value)}
                         placeholder={tr('addAgent.descriptionPlaceholder')}
                         style={inputStyle}
-                      />
-                    </Row>
-
-                    <Row label={tr('addAgent.goal')}>
-                      <textarea
-                        dir={rtl ? 'auto' : undefined}
-                        value={goal}
-                        onChange={(e) => setGoal(e.target.value)}
-                        placeholder={tr('addAgent.goalPlaceholder')}
-                        rows={2}
-                        style={{ ...inputStyle, fontFamily: 'var(--cth-font-ui)', resize: 'none' }}
                       />
                     </Row>
                   </>

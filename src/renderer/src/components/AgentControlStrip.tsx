@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { PixelButton } from './PixelButton';
 import { AgentHoldButton } from './AgentHoldButton';
 import { isComposingKey } from '@shared/imeGuard';
+import { ControlVersionGate } from '@/store/liveControl';
 
 /**
  * Operator control for one agent (#7C.1-7C.3) — pause (deny tools at the next
@@ -42,8 +43,18 @@ export function AgentControlStrip({ agentId }: { agentId: string }) {
 
   useEffect(() => {
     let alive = true;
-    window.cth.controlSnapshot(agentId).then((s) => { if (alive && s) setSnap(s); }).catch(() => { /* none */ });
-    return () => { alive = false; };
+    // The newer of the snapshot reply and a control:changed event wins, whichever lands last.
+    const gate = new ControlVersionGate();
+    window.cth.controlSnapshot(agentId).then((s) => {
+      if (alive && s && gate.acceptSnapshot(agentId, s.version)) setSnap(s);
+    }).catch(() => { /* none */ });
+    const unsub = window.cth.onControlChanged((ev) => {
+      if (!alive || ev.agentId !== agentId || !gate.acceptEvent(agentId, ev.version)) return;
+      setSnap((prev) => prev
+        ? { ...prev, paused: ev.paused, halted: ev.halted }
+        : { paused: ev.paused, halted: ev.halted, autoDeliveryPaused: false, gatedTools: [], pendingSteers: 0 });
+    });
+    return () => { alive = false; unsub(); };
   }, [agentId]);
 
   const flash = (m: string) => {

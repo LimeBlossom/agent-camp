@@ -1,5 +1,5 @@
 /**
- * One snip from hotkey to card: read the window stack, let the human drag a region,
+ * One snip from hotkey to card: read the window stack, let Lime drag a region,
  * collect the context under it, ask for a note, file. Electron-free; the
  * windows and X11 come in as `deps`. One snip at a time: a press while one is
  * open does nothing.
@@ -8,14 +8,17 @@ import type { Rect } from '../shared/snip';
 import type { SnipContext, StackWindow } from './snipContext';
 import type { FileSnipResult, SnipInput } from './snipCard';
 
+export type SnipMode = 'start' | 'backlog';
+export interface NoteResult { note: string; mode: SnipMode }
+
 export interface SnipSessionDeps {
   /** Read BEFORE the overlay opens, or the overlay is the window under the snip. */
   stack: () => Promise<StackWindow[]>;
   /** The dragged region in global pixels and its PNG, or null on Esc. */
   pickRegion: () => Promise<{ rect: Rect; png: Buffer } | null>;
   context: (stack: StackWindow[], rect: Rect) => Promise<SnipContext>;
-  /** The note, or null when the human discards the snip. */
-  askNote: (png: Buffer, context: SnipContext) => Promise<string | null>;
+  /** The note and where it goes, or null when Lime discards the snip. A bare string means start now. */
+  askNote: (png: Buffer, context: SnipContext) => Promise<NoteResult | string | null>;
   file: (input: SnipInput) => FileSnipResult | Promise<FileSnipResult>;
   log: (line: string) => void;
   now: () => Date;
@@ -36,9 +39,10 @@ export function createSnipSession(deps: SnipSessionDeps) {
     const region = await deps.pickRegion();
     if (!region) return { status: 'cancelled', at: 'region' };
     const context = await deps.context(stack, region.rect);
-    const note = await deps.askNote(region.png, context);
-    if (note === null) return { status: 'cancelled', at: 'note' };
-    const out = await deps.file({ note, png: region.png, context, now });
+    const asked = await deps.askNote(region.png, context);
+    if (asked === null) return { status: 'cancelled', at: 'note' };
+    const { note, mode } = typeof asked === 'string' ? { note: asked, mode: 'start' as const } : asked;
+    const out = await deps.file({ note, mode, png: region.png, context, now });
     if (!out.ok) throw new Error(out.error);
     return { status: 'filed', cardId: out.cardId };
   }

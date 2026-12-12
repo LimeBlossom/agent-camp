@@ -8,15 +8,24 @@ import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } 
 import { basename, dirname, join } from 'node:path';
 import type { HiveManager, HiveTask } from './hive';
 import { DEFAULT_PRIORITY } from '../shared/taskPriority';
+import { backlogPatch } from '../shared/backlog';
 import { snipTitle } from '../shared/snip';
 import { getValidProjects } from './campTools';
-import { namesProject, readHiveProjects, type HiveProject } from './hiveProjects';
 import type { SnipContext } from './snipContext';
 
 export const SNIP_ATTACH_DIR = 'card-attachments';
+export const SNIP_LEVEL_DIR = 'level-data';
 
-/** Names Camp's own window files under: its board project is named or aliased one of these. */
-const CAMP_NAMES = ['Camp', 'munder-difflin'];
+/** Folder names that are not the project's name on the board. */
+const PROJECT_ALIASES: Record<string, string> = {
+  gravitytactics: 'WWR',
+  wheneverwerise: 'WWR',
+  cardcaptortactics: 'CCT',
+  munderdifflin: 'PokeCamp'
+};
+const FALLBACK_PROJECT = 'Studio';
+
+const norm = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 const pad = (n: number): string => String(n).padStart(2, '0');
 
 /** `snip-YYYYMMDD-HHMMSS`, UTC. */
@@ -40,31 +49,30 @@ function repoRoot(dir: string): string | null {
   }
 }
 
-/** The board project a snip most likely belongs to, matched by name or alias (projects.json);
- *  else the project marked `fallback`, else the first. */
-export function guessSnipProject(ctx: SnipContext, projects: readonly (string | HiveProject)[]): string {
-  const list: HiveProject[] = projects.map((p) => typeof p === 'string' ? { name: p, aliases: [], mentions: [] } : p);
-  const valid = (name: string): string | null => list.find((p) => namesProject(p, name))?.name ?? null;
-  const fallback = list.find((p) => p.fallback)?.name ?? list[0]?.name ?? 'General';
-  if (ctx.kind === 'camp') return CAMP_NAMES.map(valid).find(Boolean) ?? fallback;
+/** The board project a snip most likely belongs to; always one of `validProjects` when Studio is. */
+export function guessSnipProject(ctx: SnipContext, validProjects: readonly string[]): string {
+  const valid = (name: string): string | null => validProjects.find((p) => norm(p) === norm(name)) ?? null;
+  const fallback = valid(FALLBACK_PROJECT) ?? validProjects[0] ?? FALLBACK_PROJECT;
+  if (ctx.kind === 'camp') return valid('PokeCamp') ?? fallback;
   if (ctx.kind === 'unity' && ctx.unityProject) {
-    return valid(basename(repoRoot(ctx.unityProject) ?? ctx.unityProject)) ?? fallback;
+    const name = basename(repoRoot(ctx.unityProject) ?? ctx.unityProject);
+    return valid(PROJECT_ALIASES[norm(name)] ?? name) ?? fallback;
   }
   return fallback;
 }
 
-export interface SnipInput { note: string; png: Buffer; context: SnipContext; now: Date }
+export interface SnipInput { note: string; png: Buffer; context: SnipContext; now: Date; /** 'backlog' files the card shelved and mails no one; default 'start'. */ mode?: 'start' | 'backlog' }
 
 export interface FileSnipOptions {
-  validProjects?: readonly (string | HiveProject)[];
-  guessProject?: (ctx: SnipContext, projects: readonly (string | HiveProject)[]) => string;
+  validProjects?: readonly string[];
+  guessProject?: (ctx: SnipContext, validProjects: readonly string[]) => string;
   /** Who gets the routing inform: the `snip` message route, the boss by default. */
   to?: string;
 }
 
 export type FileSnipResult = { ok: true; cardId: string } | { ok: false; error: string };
 
-export type SnipAttachment = { kind: 'snip' | 'context' | 'logs'; path: string };
+export type SnipAttachment = { kind: 'snip' | 'context' | 'logs' | 'level-data'; path: string };
 
 function appLabel(ctx: SnipContext): string {
   const w = ctx.window;
@@ -78,14 +86,21 @@ function appLine(ctx: SnipContext): string {
   return `App: ${appLabel(ctx)}${facts ? ` (${facts})` : ''}`;
 }
 
+function levelLines(ctx: SnipContext, dir: string): string[] {
+  const data = ctx.levelData;
+  if (!data) return [];
+  if (data.missing) return [`Level data: no level data published in ${data.dir}`];
+  const stale = data.files.filter((f) => f.stale).map((f) => f.name);
+  return [`Level data: ${join(dir, SNIP_LEVEL_DIR)}${stale.length ? ` (stale, not rewritten recently: ${stale.join(', ')})` : ''}`];
+}
+
 export function fileSnipCard(hive: HiveManager, input: SnipInput, opts: FileSnipOptions = {}): FileSnipResult {
   const root = hive.root();
   if (!root) return { ok: false, error: 'no hive to file into: set the harness home in Camp settings' };
 
-  const projects: readonly (string | HiveProject)[] = opts.validProjects ?? readHiveProjects(root) ?? getValidProjects(root);
-  const validProjects = projects.map((p) => typeof p === 'string' ? p : p.name);
-  const guessed = (opts.guessProject ?? guessSnipProject)(input.context, projects);
-  const project = validProjects.includes(guessed) ? guessed : guessSnipProject({ ...input.context, kind: 'other' }, projects);
+  const validProjects = opts.validProjects ?? getValidProjects(root);
+  const guessed = (opts.guessProject ?? guessSnipProject)(input.context, validProjects);
+  const project = validProjects.includes(guessed) ? guessed : guessSnipProject({ ...input.context, kind: 'other' }, validProjects);
 
   const ledger = hive.tasks() as { tasks?: HiveTask[] };
   const taken = new Set((Array.isArray(ledger?.tasks) ? ledger.tasks : []).map((t) => t?.id));
@@ -98,10 +113,24 @@ export function fileSnipCard(hive: HiveManager, input: SnipInput, opts: FileSnip
     { kind: 'snip', path: join(dir, 'snip.png') },
     { kind: 'context', path: join(dir, 'context.json') }
   ];
+  let levelContext: unknown = input.context;
   try {
     mkdirSync(dir, { recursive: true });
     writeFileSync(attachments[0].path, input.png);
-    writeFileSync(attachments[1].path, `${JSON.stringify(input.context, null, 2)}\n`);
+    if (input.context.levelData) {
+      const folder = join(dir, SNIP_LEVEL_DIR);
+      const saved: Array<Record<string, unknown>> = [];
+      for (const f of input.context.levelData.files) {
+        if (!f.name || f.name === '.' || f.name === '..' || f.name !== basename(f.name) || /[\\/\0]/.test(f.name)) continue;
+        mkdirSync(folder, { recursive: true });
+        const path = join(folder, f.name);
+        writeFileSync(path, f.text);
+        attachments.push({ kind: 'level-data', path });
+        saved.push({ name: f.name, bytes: Buffer.byteLength(f.text), modifiedAt: f.modifiedAt, stale: f.stale, saved: `${SNIP_LEVEL_DIR}/${f.name}` });
+      }
+      levelContext = { ...input.context, levelData: { dir: input.context.levelData.dir, missing: input.context.levelData.missing, files: saved } };
+    }
+    writeFileSync(attachments[1].path, `${JSON.stringify(levelContext, null, 2)}\n`);
     if (input.context.logs.length) {
       const logs = join(dir, 'logs.txt');
       writeFileSync(logs, input.context.logs.map((l) => `== ${l.source} ==\n${l.text.replace(/\n*$/, '\n')}`).join('\n'));
@@ -120,14 +149,17 @@ export function fileSnipCard(hive: HiveManager, input: SnipInput, opts: FileSnip
     ...(input.context.unityProject ? [`Unity project: ${input.context.unityProject}`] : []),
     `Context: ${attachments[1].path}`,
     ...(attachments[2] ? [`Logs: ${attachments[2].path}`] : []),
+    ...levelLines(input.context, dir),
     ...(input.context.errors.length ? [`Not captured: ${input.context.errors.join('; ')}`] : [])
   ].filter(Boolean).join('\n\n');
 
+  const shelved = input.mode === 'backlog';
   const card = {
     id, title, description,
     assignee: hive.registry().godId ?? 'god',
     project,
     status: 'todo',
+    ...(shelved ? backlogPatch(input.now.toISOString()) : {}),
     dependsOn: [],
     priority: DEFAULT_PRIORITY,
     createdAt: input.now.toISOString(),
@@ -138,11 +170,13 @@ export function fileSnipCard(hive: HiveManager, input: SnipInput, opts: FileSnip
     return { ok: false, error: `could not add card ${id} to tasks.json` };
   }
 
+  if (shelved) return { ok: true, cardId: id };
+
   hive.send({
     to: opts.to ?? 'god',
     act: 'inform',
     subject: `Snip filed as ${id}: ${title}`,
-    body: `The human filed ${id} with the snip hotkey from ${appLabel(input.context)}. It is yours for now, project guessed as ${project}. `
+    body: `Lime filed ${id} with the snip hotkey from ${appLabel(input.context)}. It is yours for now, project guessed as ${project}. `
       + 'Set its project, assignee and priority, then route it. '
       + `Snip, context and logs: ${dir}`
   }, 'snip');

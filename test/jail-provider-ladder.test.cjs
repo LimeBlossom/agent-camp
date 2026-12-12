@@ -22,7 +22,7 @@ const ASTRA = { provider: 'codex', model: 'gpt-6.2-astra' };
 const LUNA = { provider: 'codex', model: 'gpt-6-luna' };
 const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
 const CODEX_FOR_ART = [{ provider: 'codex', kinds: ['splat', 'visual-judgment', 'image-making'], until: '2026-11-26T00:00:00Z' }];
-const plain = { unity: false, network: false, extraDirs: 0, isGod: false };
+const plain = { unity: false, extraDirs: 0, isGod: false };
 const jailed = { ...plain, jailProviders: ['claude', 'antigravity'] };
 const cand = (e) => ({ engine: e.model, label: `${e.provider}/${e.model}` });
 
@@ -41,7 +41,7 @@ test('exclusion: a jailed agent cannot run a provider the jail does not support'
 test('a reservation for the card kind does not put an unrunnable engine first for a jailed agent', () => {
   const walk = resolveAgentWalk({
     tiers: { strong: [ASTRA, OPUS], medium: [SONNET], light: [LUNA] },
-    agentTier: 'strong', nowMs: NOW, reservations: CODEX_FOR_ART, kind: 'image-making',
+    agentTier: 'strong', difficulty: 'hard', nowMs: NOW, reservations: CODEX_FOR_ART, kind: 'image-making',
     exclusion: (e) => entryExclusion(e, jailed)
   });
   assert.equal(walk.walk.some((w) => w.entry.provider === 'codex'), false);
@@ -85,13 +85,13 @@ test('a successful spawn or a Boss wake request releases the hold', () => {
 });
 
 test('the Boss notice names the agent, the card, the provider and what to do', () => {
-  const n = jailRefusalNotice('Birch', 'birch-x', 'the agent sandbox does not support provider "codex" yet', 'alpha-vi028');
-  assert.match(n.subject, /Birch/);
-  assert.match(n.body, /alpha-vi028/);
+  const n = jailRefusalNotice('Bulbasaur', 'bulbasaur-x', 'the agent sandbox does not support provider "codex" yet', 'wwr-vi028');
+  assert.match(n.subject, /Bulbasaur/);
+  assert.match(n.body, /wwr-vi028/);
   assert.match(n.body, /codex/);
   assert.match(n.body, /blocked/);
   assert.match(n.body, /wake request|ladder/);
-  const none = jailRefusalNotice('Birch', 'birch-x', 'no codex', undefined);
+  const none = jailRefusalNotice('Bulbasaur', 'bulbasaur-x', 'no codex', undefined);
   assert.doesNotMatch(none.body, /undefined/);
 });
 

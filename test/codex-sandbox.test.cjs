@@ -103,22 +103,22 @@ test('config.toml table: toggling off rewrites a stale true, once, inside the ri
 });
 
 test('mergeHookTrust gives one agent the approvals another agent already holds', () => {
-  const hazel = [
+  const grookey = [
     '[[hooks.Stop]]', '[[hooks.Stop.hooks]]', 'command = "x"', '',
     '[hooks.state]', '',
-    '[hooks.state."/a/hazel/.codex/config.toml:stop:0:0"]', 'trusted_hash = "sha256:aaa"', '',
-    '[hooks.state."/a/hazel/.codex/config.toml:session_start:1:0"]', 'trusted_hash = "sha256:bbb"', '',
+    '[hooks.state."/a/grookey/.codex/config.toml:stop:0:0"]', 'trusted_hash = "sha256:aaa"', '',
+    '[hooks.state."/a/grookey/.codex/config.toml:session_start:1:0"]', 'trusted_hash = "sha256:bbb"', '',
     '[sandbox_workspace_write]', 'network_access = true', ''
   ].join('\n');
   const next = '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ncommand = "x"\n';
-  const out = mergeHookTrust([{ text: hazel, mtimeMs: 1 }], '/a/pine/.codex/config.toml', next);
+  const out = mergeHookTrust([{ text: grookey, mtimeMs: 1 }], '/a/piplup/.codex/config.toml', next);
   assert.ok(out.startsWith(next));
-  assert.match(out, /\[hooks\.state\."\/a\/pine\/\.codex\/config\.toml:stop:0:0"\]\ntrusted_hash = "sha256:aaa"/);
-  assert.match(out, /\[hooks\.state\."\/a\/pine\/\.codex\/config\.toml:session_start:1:0"\]\ntrusted_hash = "sha256:bbb"/);
-  assert.doesNotMatch(out, /hazel/);
+  assert.match(out, /\[hooks\.state\."\/a\/piplup\/\.codex\/config\.toml:stop:0:0"\]\ntrusted_hash = "sha256:aaa"/);
+  assert.match(out, /\[hooks\.state\."\/a\/piplup\/\.codex\/config\.toml:session_start:1:0"\]\ntrusted_hash = "sha256:bbb"/);
+  assert.doesNotMatch(out, /grookey/);
   assert.doesNotMatch(out, /sandbox_workspace_write/);
   // Repeated spawns add nothing: the agent's own file is one of the sources next time.
-  assert.equal(mergeHookTrust([{ text: hazel, mtimeMs: 1 }, { text: out, mtimeMs: 2 }], '/a/pine/.codex/config.toml', out), out);
+  assert.equal(mergeHookTrust([{ text: grookey, mtimeMs: 1 }, { text: out, mtimeMs: 2 }], '/a/piplup/.codex/config.toml', out), out);
 });
 
 test('mergeHookTrust takes the newest approval when agents disagree on a slot', () => {

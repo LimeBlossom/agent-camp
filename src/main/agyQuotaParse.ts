@@ -1,6 +1,6 @@
 /**
- * Reading agy's (Antigravity CLI 1.2.14) TUI as rendered text: which screen it is on, and
- * the quota pools its /quota panel shows (agy 1.4 adds a weekly-only GEMINI 4 ARGON pool). Pure, so the fixtures in test/fixtures can
+ * Reading agy's (Antigravity CLI 1.2–1.5) TUI as rendered text: which screen it is on, and
+ * the quota pools its /quota panel shows. Pure, so the fixtures in test/fixtures can
  * pin it. The panel's "Account:" line is never read.
  */
 
@@ -16,9 +16,9 @@ export interface AgyWindow {
 }
 
 export interface AgyPool {
-  /** The panel's group heading, e.g. "GEMINI MODELS", "CLAUDE AND GPT MODELS", "GEMINI 4 ARGON". */
+  /** The panel's group heading, e.g. "GEMINI MODELS", "CLAUDE AND GPT MODELS". */
   name: string;
-  /** Short chip label: "gem", "claude" or "argon". */
+  /** Short chip label: "gem" or "claude". */
   label: string;
   weekly?: AgyWindow;
   fiveHour?: AgyWindow;
@@ -33,20 +33,35 @@ export interface AgyQuota {
 /** The highlighted row of agy's slash-command menu is the one starting with ">". */
 const MENU_QUOTA = /^\s*>\s+\/(usage|quota)\b.*quota usage/im;
 const MENU_EXIT = /^\s*>\s+\/(exit|quit)\b.*Exit the CLI/im;
-/** A pool heading: "GEMINI MODELS", "CLAUDE AND GPT MODELS", or a model's own pool, "GEMINI 4 ARGON". */
-const POOL_HEADING = /^[A-Z][A-Z0-9 ]*(?:MODELS|ARGON)$/;
+/** A pool heading: "GEMINI MODELS" or "CLAUDE AND GPT MODELS". */
+const POOL_HEADING = /^[A-Z][A-Z0-9 ]*MODELS$/;
+
+/** Box-drawing a prompt line may sit in. */
+const AGY_FRAME = '[\\s│┃|]*';
+/** agy's startup folder-trust prompt, matched on whole lines so a quoted mention in ordinary output
+ *  never counts. 1.5 asks about "this project" and offers "> Yes, I trust this folder"
+ *  (test/fixtures/agy-trust.screen.txt); earlier builds asked about "this folder" and offered
+ *  "1. Yes, trust this folder". */
+const AGY_TRUST_QUESTION = new RegExp(`^${AGY_FRAME}Do you trust the contents of this (?:folder|project)\\?${AGY_FRAME}$`, 'm');
+const AGY_TRUST_OPTION = new RegExp(`^${AGY_FRAME}(?:[>❯›]\\s*)?(?:1\\.\\s+)?Yes, (?:I )?trust this folder`, 'm');
+
+/** Whether a rendered agy screen is the folder-trust prompt itself. */
+export function isAgyTrustPrompt(text: string): boolean {
+  return AGY_TRUST_QUESTION.test(text) && AGY_TRUST_OPTION.test(text);
+}
 
 export function classifyAgyScreen(text: string): AgyScreen {
   if (/Weekly Limit Remaining/.test(text) && /^[A-Z][A-Z ]*MODELS\s*$/m.test(text)) return 'quota';
   if (MENU_QUOTA.test(text)) return 'menu-quota';
   if (MENU_EXIT.test(text)) return 'menu-exit';
   if (/Do you trust the contents/i.test(text)) return 'trust';
-  if (/Antigravity CLI \d/.test(text) && /^>\s*$/m.test(text) && /\? for shortcuts/.test(text)) return 'ready';
+  const hasReadyPrompt = /^>\s*(?:$|[^\n]*\bAsk anything\b|\S+\s+mode:\s)/m.test(text);
+  const hasReadyFooter = /\? for shortcuts/.test(text) || /│\s*ctx \d+%/.test(text);
+  if (/Antigravity CLI \d/.test(text) && hasReadyPrompt && hasReadyFooter) return 'ready';
   return 'unknown';
 }
 
 function labelFor(name: string): string {
-  if (/ARGON/i.test(name)) return 'argon';
   if (/GEMINI/i.test(name)) return 'gem';
   if (/CLAUDE/i.test(name)) return 'claude';
   return name.split(/\s+/)[0].toLowerCase();
@@ -66,7 +81,6 @@ export function parseAgyQuota(text: string, at: number): AgyQuota | null {
       continue;
     }
     if (!pool) continue;
-    // The Argon pool names its one bar after the model: "Gemini 4 Argon Weekly Limit".
     if (/^(?:.+ )?Weekly Limit(?: Remaining)?$/i.test(line)) { window = 'weekly'; continue; }
     if (/^(?:.+ )?Five Hour Limit(?: Remaining)?$/i.test(line)) { window = 'fiveHour'; continue; }
     if (!window) continue;

@@ -1,6 +1,6 @@
 'use strict';
 
-// ASK ME holds only decisions that block work on the human's answer. Answers to the human's own
+// ASK ME holds only decisions that block work on Lime's answer. Answers to Lime's own
 // questions and passed final checks go to a Results feed that needs no reply.
 
 const test = require('node:test');
@@ -14,30 +14,30 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
-const { askHuman, CAMP_MCP_TOOLS, handleCampMcpCall } = loadTs('src/main/campTools.ts');
+const { askLime, CAMP_MCP_TOOLS, handleCampMcpCall } = loadTs('src/main/campTools.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { resultsFeed, unseenResultCount } = (() => { try { return loadTs('src/shared/resultsFeed.ts'); } catch { return {}; } })();
 const { startPhoneServer } = loadTs('src/main/phone.ts');
 
 const NOW = '2026-11-21T05:00:00.000Z';
 const openAsks = (card) => (card.humanQA ?? []).filter((e) => e && typeof e.q === 'string' && !e.a && !e.dismissedAt);
-const card = (id, extra = {}) => ({ id, title: `Title ${id}`, status: 'doing', assignee: 'hazel', dependsOn: [], priority: 'medium', project: 'Camp', ...extra });
+const card = (id, extra = {}) => ({ id, title: `Title ${id}`, status: 'doing', assignee: 'grookey', dependsOn: [], priority: 'medium', project: 'PokeCamp', ...extra });
 const patch = (cards, body, sender = 'god') =>
   planTaskMessage({ act: 'task-patch', body, sender, isBoss: sender === 'god', tasks: cards, now: NOW, closingTime: false });
 
 function ask(t, opts) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-results-ask-'));
   t.after(() => rmTree(dir));
-  return askHuman({ hiveRoot: path.join(dir, 'hive'), agentId: 'god', cardId: 'c', outboxDir: dir, resolveHeadFn: () => 'abcdef1234567890', ...opts });
+  return askLime({ hiveRoot: path.join(dir, 'hive'), agentId: 'god', cardId: 'c', outboxDir: dir, resolveHeadFn: () => 'abcdef1234567890', ...opts });
 }
 
-// 1. ask_human takes a required kind.
+// 1. ask_lime takes a required kind.
 
-test('ask_human refuses a call with no kind, and the MCP schema requires it', (t) => {
+test('ask_lime refuses a call with no kind, and the MCP schema requires it', (t) => {
   const res = ask(t, { questionMd: '**Ship it?**', answers: 'yes_no' });
   assert.equal(res.ok, false);
   assert.match(res.error, /kind/);
-  for (const name of ['ask_human', 'ask_human']) {
+  for (const name of ['ask_lime', 'ask_human']) {
     const tool = CAMP_MCP_TOOLS.find((x) => x.name === name);
     assert.ok(tool.inputSchema.required.includes('kind'), `${name} requires kind`);
     assert.deepEqual([...tool.inputSchema.properties.kind.enum].sort(), ['decision', 'result']);
@@ -61,20 +61,20 @@ test('a decision must be answerable: options named in the question, or yes/no', 
 
   const ab = ask(t, { kind: 'decision', questionMd: '**Pick one**\n- **A.** red\n- **B.** blue', answers: ['A', 'B'] });
   assert.equal(ab.ok, true, ab.error);
-  assert.equal(ab.patchPayload.body.status, 'blocked', 'a decision blocks the card');
+  assert.equal(ab.patchPayload.body.status, undefined, 'blocked is derived from humanQAAppend, not stored');
   assert.ok(ab.patchPayload.body.humanQAAppend);
   assert.equal(ab.patchPayload.body.resultsAppend, undefined);
 
   const yn = ask(t, { kind: 'decision', questionMd: '**Ship it?**', answers: 'yes_no' });
   assert.equal(yn.ok, true, yn.error);
-  assert.equal(yn.patchPayload.body.status, 'blocked');
+  assert.equal(yn.patchPayload.body.status, undefined);
 });
 
 test('merge sign-off (on_approve) stays a decision and is answerable as approve/reject', (t) => {
   const onApprove = { type: 'merge', repo: '/r', worktree: '/w', branch: 'b', target: 'main' };
   const ok = ask(t, { kind: 'decision', questionMd: '**Merge b?**', onApprove });
   assert.equal(ok.ok, true, ok.error);
-  assert.equal(ok.patchPayload.body.status, 'blocked');
+  assert.equal(ok.patchPayload.body.status, undefined);
   assert.ok(ok.patchPayload.body.approveAction);
 
   const asResult = ask(t, { kind: 'result', label: 'check', questionMd: '**Merged b.**', onApprove });
@@ -103,13 +103,13 @@ test('the MCP handler passes kind, answers and label through', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-results-mcp-'));
   try {
     const ctx = { hiveRoot: path.join(dir, 'hive'), agentId: 'god', outboxDir: dir };
-    const r = handleCampMcpCall('ask_human', { card_id: 'c', kind: 'result', label: 'check', question_md: '**Passed: try it in the editor.**' }, ctx);
+    const r = handleCampMcpCall('ask_lime', { card_id: 'c', kind: 'result', label: 'check', question_md: '**Passed: try it in the editor.**' }, ctx);
     assert.equal(r.isError, undefined, r.content[0].text);
-    const d = handleCampMcpCall('ask_human', { card_id: 'c', kind: 'decision', answers: ['A', 'B'], question_md: '**Pick**\n- **A.** x\n- **B.** y' }, ctx);
+    const d = handleCampMcpCall('ask_lime', { card_id: 'c', kind: 'decision', answers: ['A', 'B'], question_md: '**Pick**\n- **A.** x\n- **B.** y' }, ctx);
     assert.equal(d.isError, undefined, d.content[0].text);
     const files = fs.readdirSync(dir).filter((f) => f.endsWith('.json')).sort().map((f) => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')).body);
     assert.equal(files[0].resultsAppend.label, 'check');
-    assert.equal(files[1].status, 'blocked');
+    assert.equal(files[1].status, undefined);
   } finally { rmTree(dir); }
 });
 
@@ -130,13 +130,13 @@ test('resultsAppend is validated and boss-only, like humanQAAppend', () => {
   assert.equal(patch(cards, { id: 'c', resultsAppend: { text: '' , label: 'check' } }).ok, false);
   assert.equal(patch(cards, { id: 'c', resultsAppend: { text: 'x', label: 'note' } }).ok, false);
   assert.equal(patch(cards, { id: 'c', resultsAppend: 'x' }).ok, false);
-  assert.equal(patch(cards, { id: 'c', resultsAppend: { text: 'x', label: 'answer' } }, 'hazel').ok, false, 'a worker reports to the boss, not to the human');
+  assert.equal(patch(cards, { id: 'c', resultsAppend: { text: 'x', label: 'answer' } }, 'grookey').ok, false, 'a worker reports to the boss, not to Lime');
 });
 
 test('a decision asked after results still supersedes only earlier decisions', () => {
   const qa = [{ q: 'old decision', askedAt: '2026-11-19T00:00:00.000Z' }];
   const results = [{ text: 'a result', label: 'answer', at: '2026-11-20T00:00:00.000Z' }];
-  const plan = patch([card('c', { status: 'blocked', humanQA: qa, results })], { id: 'c', status: 'blocked', humanQAAppend: { q: 'new decision' } });
+  const plan = patch([card('c', { status: 'todo', humanQA: qa, results })], { id: 'c', humanQAAppend: { q: 'new decision', answers: 'yes_no' } });
   assert.equal(plan.ok, true, plan.reason);
   assert.deepEqual(openAsks({ humanQA: plan.patch.humanQA }).map((e) => e.q), ['new decision']);
   assert.equal(plan.patch.results, undefined, 'results untouched');
@@ -175,7 +175,7 @@ test('resultsFeed lists every result newest first with its card, and counts the 
   ];
   const feed = resultsFeed(tasks);
   assert.deepEqual(feed.map((r) => r.text), ['r2', 'r1', 'r0']);
-  assert.deepEqual(feed[0], { cardId: 'b', title: 'Title b', project: 'Camp', text: 'r2', label: 'answer', at: '2026-11-21T00:00:00.000Z', seen: false });
+  assert.deepEqual(feed[0], { cardId: 'b', title: 'Title b', project: 'PokeCamp', text: 'r2', label: 'answer', at: '2026-11-21T00:00:00.000Z', seen: false });
   assert.equal(feed[2].seen, true);
   assert.equal(unseenResultCount(tasks), 2);
   assert.ok(!feed.some((r) => r.text === 'a decision'), 'decisions never appear');

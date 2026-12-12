@@ -1,7 +1,7 @@
 'use strict';
 
 // camp-jail-provider-claude: a Claude worker in sandboxedAgents runs jailed, with its
-// session state writable and the config the human's unjailed sessions load kept read-only.
+// session state writable and the config Lime's unjailed sessions load kept read-only.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -9,14 +9,15 @@ const { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, readFileSync,
 const { join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
 
 const { jailPlan, jailArgv, JAIL_BWRAP, PROVIDER_NET_HOSTS } = loadTs('src/main/agentJail.ts');
 
-const ID = 'spruce-test01';
+const ID = 'scorbunny-test01';
 const STATE = ['projects', 'todos', 'shell-snapshots', 'statsig', 'session-env', 'sessions', 'file-history', 'plans', 'debug', 'paste-cache'];
 
 function fixture({ withState = true } = {}) {
-  const base = realpathSync(mkdtempSync('/var/tmp/agent-jail-claude-test-'));
+  const base = realpathSync(mkdtempSync(join(jailFixtureRoot(), 'agent-jail-claude-test-')));
   const home = join(base, 'home');
   const claude = join(home, '.claude');
   const hive = join(base, 'hive');
@@ -34,8 +35,8 @@ function fixture({ withState = true } = {}) {
   writeFileSync(join(claude, '.credentials.json'), '{}');
   writeFileSync(join(home, '.claude.json'), '{"projects":{}}');
   if (withState) {
-    mkdirSync(join(claude, 'projects', '-home-user-Vault', 'memory'), { recursive: true });
-    writeFileSync(join(claude, 'projects', '-home-user-Vault', 'memory', 'MEMORY.md'), '# index');
+    mkdirSync(join(claude, 'projects', '-home-lime-Vault', 'memory'), { recursive: true });
+    writeFileSync(join(claude, 'projects', '-home-lime-Vault', 'memory', 'MEMORY.md'), '# index');
   }
   return { base, home, claude, hive, agentDir, scratchRoot, project };
 }
@@ -43,7 +44,7 @@ function fixture({ withState = true } = {}) {
 function planFor(f) {
   return jailPlan({
     provider: 'claude', agentId: ID, home: f.home, agentDir: f.agentDir, hiveRoot: f.hive,
-    scratchRoot: f.scratchRoot, cwd: f.project, extraWritable: [], runtimeDirs: []
+    scratchRoot: f.scratchRoot, cwd: f.project, extraWritable: [], runtimeDirs: [], mainTrees: []
   });
 }
 
@@ -57,7 +58,7 @@ test('claude: the plan is ok with session state writable and config, hooks and r
     for (const d of [f.claude, f.home, join(f.claude, 'hooks'), join(f.claude, 'rules'), join(f.claude, 'plugins')]) {
       assert.ok(!w.some((x) => x === d), `${d} not writable`);
     }
-    assert.ok(r.plan.readOnly.includes(join(f.claude, 'projects', '-home-user-Vault', 'memory')), 'auto-memory the unjailed sessions load stays read-only');
+    assert.ok(r.plan.readOnly.includes(join(f.claude, 'projects', '-home-lime-Vault', 'memory')), 'auto-memory the unjailed sessions load stays read-only');
     assert.ok(!w.some((x) => x.endsWith('.claude.json') || x.endsWith('settings.json') || x.endsWith('CLAUDE.md')), 'no config file is bound writable');
   } finally { rmSync(f.base, { recursive: true, force: true }); }
 });
@@ -81,7 +82,7 @@ test('claude: the proxy lets the CLI reach Anthropic', () => {
 
 const haveBwrap = existsSync(JAIL_BWRAP);
 
-test('live claude: state writes work; settings, hooks, rules, CLAUDE.md, credentials and ~/.claude.json stay read-only', { skip: !haveBwrap && 'no bwrap' }, () => {
+test('live claude: state writes work; settings, hooks, rules, CLAUDE.md, credentials and ~/.claude.json stay read-only', { skip: liveJailSkip(JAILED, haveBwrap) }, () => {
   const f = fixture();
   try {
     const r = planFor(f);
@@ -90,9 +91,9 @@ test('live claude: state writes work; settings, hooks, rules, CLAUDE.md, credent
     const ok = (script) => { const res = run(script); assert.equal(res.status, 0, `${script}\n${res.stderr}`); };
     const fails = (script) => assert.notEqual(run(script).status, 0, `${script} should fail`);
     for (const d of STATE) ok(`touch '${f.claude}/${d}/x.jsonl'`);
-    ok(`touch '${f.claude}/projects/-home-user-Vault/s.jsonl'`);
-    fails(`echo x >> '${f.claude}/projects/-home-user-Vault/memory/MEMORY.md'`);
-    fails(`touch '${f.claude}/projects/-home-user-Vault/memory/injected.md'`);
+    ok(`touch '${f.claude}/projects/-home-lime-Vault/s.jsonl'`);
+    fails(`echo x >> '${f.claude}/projects/-home-lime-Vault/memory/MEMORY.md'`);
+    fails(`touch '${f.claude}/projects/-home-lime-Vault/memory/injected.md'`);
     ok(`cat '${f.claude}/settings.json' '${f.home}/.claude.json' > /dev/null`);
     fails(`echo '{}' > '${f.claude}/settings.json'`);
     fails(`touch '${f.claude}/settings.local.json'`);

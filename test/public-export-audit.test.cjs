@@ -1,5 +1,7 @@
 'use strict';
 
+require('../test-support/fixture-identity.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -66,8 +68,6 @@ test('public-export.sh fails when the archived tree contains a denylisted identi
     const outDir = path.join(dir, 'out');
     fs.mkdirSync(srcRepo);
     execFileSync('git', ['-C', srcRepo, 'init', '-q', '-b', 'main']);
-    execFileSync('git', ['-C', srcRepo, 'config', 'user.name', 'Test']);
-    execFileSync('git', ['-C', srcRepo, 'config', 'user.email', 'test@example.com']);
     fs.writeFileSync(path.join(srcRepo, 'note.txt'), `Host is ${rot13(DENYLIST_ROT13[0])}\n`);
     execFileSync('git', ['-C', srcRepo, 'add', 'note.txt']);
     execFileSync('git', ['-C', srcRepo, 'commit', '-q', '-m', 'seed']);

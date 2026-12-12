@@ -2,10 +2,11 @@ import type { Reservation } from '../shared/reservations';
 import type { EngineConfig } from './engineChoice';
 import type { BossInboxNudgeConfig } from '../shared/bossInboxBatch';
 import { setTimingsConfigReader, type TimingsConfig } from './timings';
+import { invalidateAgentTimeZone, setAgentTimeZoneReader } from './agentTime';
 import { app } from 'electron';
 import { watchFiles } from './watchFiles';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import { homedir } from 'node:os';
 import {
   autoModeFlagForProvider,
@@ -21,7 +22,8 @@ import type { IntegrationRecord } from '../shared/integrations';
 import type { AgentModelEntry } from '../shared/modelBalance';
 import type { ModelTiers, Tier } from '../shared/modelTiers';
 import { migrateModelCommand, migrateModelList } from '../shared/modelMigration';
-import { migrateModel } from '../shared/modelCatalogCheck';
+import { isCatalogModel, migrateModel } from '../shared/modelCatalogCheck';
+import { LOCAL_MODEL } from '../shared/localModel';
 import {
   DEFAULT_CONTEXT_TRIGGER,
   DEFAULT_ORG_TRIGGER,
@@ -63,7 +65,7 @@ export interface ScheduledMission {
    *  e.g. the ops standup). 'heartbeat' (Lane A #1) is a context-aware beat: it
    *  observes live floor state, re-engages a quiet god, and ticks the circuit
    *  breaker — armed with an adaptive cadence, not a fixed setInterval. */
-  kind?: 'dispatch' | 'heartbeat' | 'compact';
+  kind?: 'dispatch' | 'heartbeat' | 'compact' | 'engine-ledger';
   /** Heartbeat only: a floor is "quiet" when no tracked signal (log.jsonl mtime,
    *  inbox/outbox mtimes, any PTY output) has moved in this many ms. Default
    *  ~5 min. NOT derived from registry.status (which never transitions in main). */
@@ -79,14 +81,11 @@ export const OPS_STANDUP_MISSION: ScheduledMission = {
   intervalMs: 3_600_000,
   to: 'god',
   body:
-    'Hourly ops standup. Review every agent: who is doing what, and confirm each ' +
-    'is still running (not stalled or idle-stale). Check the task board — are ' +
-    'in-flight tasks on track, and is anything blocked or unowned? Flag stale ' +
-    'agents and at-risk tasks, and keep the board accurate. (As part of this ' +
-    "standup each working agent is asked to summarise its current task and the " +
-    'next step, then compact and resume from the same point — so terminal ' +
-    'contexts stay bounded without losing work. The compaction is queued and ' +
-    'runs when an agent is idle, so it never interrupts work mid-step.)',
+    'Hourly ops digest. Camp handles stalled agents itself (stall ladder: a nudge, a ' +
+    'fresh session, then release of unstarted cards), so do not chase stalled agents. ' +
+    'Read the stall-ladder rows in the log since the last digest, name any escalation ' +
+    '(an agent Camp could not recover) and any card left blocked, and act only on those. ' +
+    'The compaction is queued and runs when an agent is idle, so it never interrupts work mid-step.',
   enabled: true
   // NO autoCompact. Compaction belongs to contextTrigger.compact and nothing else.
   // This flag used to live here as well, which meant a default install asked for
@@ -106,21 +105,17 @@ export const OPS_STANDUP_MISSION: ScheduledMission = {
  *  explicitly in the Command Center once they want active re-engagement.
  *  `intervalMs` is the normal-cadence base; the scheduler derives a tighter beat
  *  when an agent looks stuck and a slower one right after a re-engage. */
-/** Weekly nudge to put the engine ledger in front of the human, so the engine-ladder
- *  experiment gets judged from data. Seeded once (engineLedgerReviewSeeded). */
+/** Weekly engine ledger ask, so the engine-ladder experiment gets judged from data. Camp
+ *  writes it itself (engineLedgerAsk) with no Boss wake (card 2235). Seeded once
+ *  (engineLedgerReviewSeeded); an older seeded copy with a Boss body is migrated by id. */
 export const ENGINE_LEDGER_REVIEW_MISSION: ScheduledMission = {
   id: 'engine-ledger-review',
   label: 'Weekly engine ledger review',
   intervalMs: 7 * 86_400_000,
-  to: 'god',
-  body:
-    'Weekly engine ledger review. Read engine-ledger-summary.md in the hive root (it ' +
-    'shows which engine each temporary worker ran on and how it ended, for the last 7 ' +
-    'days and all time). Put it on an ASK ME card for the human: one bold line naming ' +
-    'what stands out (an engine whose workers keep getting reaped, one never picked, ' +
-    'one that is always full), the last-7-days table, and the question whether to ' +
-    'change the engine order or the 85% cutoff. If no temporary workers ran this ' +
-    'week, say so in one line instead of asking.',
+  // Camp-handled like 'compact': no target and no prompt, so no Boss wake.
+  to: '',
+  body: '',
+  kind: 'engine-ledger',
   enabled: true
 };
 
@@ -130,9 +125,9 @@ export const HEARTBEAT_MISSION: ScheduledMission = {
   intervalMs: 120_000,
   to: 'god',
   body:
-    'Floor heartbeat: the team has gone quiet. Review the digest in your inbox, ' +
-    're-engage anyone stalled or blocked, and keep the board accurate — or rest ' +
-    'if the work is genuinely done.',
+    'Floor heartbeat digest: Camp re-engages stalled agents itself. Read the digest in ' +
+    'your inbox and act only on what Camp could not fix (an escalation or a blocked card), ' +
+    'or rest if the work is genuinely done.',
   enabled: false,
   kind: 'heartbeat',
   quietThresholdMs: 300_000
@@ -202,6 +197,11 @@ export interface KnowledgeGraphConfig {
 }
 
 export interface HarnessConfig {
+  /** IANA zone every agent-facing time is rendered in (e.g. America/Chicago). Unset = America/Chicago. */
+  timeZone?: string;
+  /** Operator-owned worker pool settings. Omitted settings use the defaults. */
+  poolAssignment?: {
+    workers?: Record<string, { kinds: Array<'code' | 'research' | 'neural-net'>; projects: string[]; needs?: Array<'unity' | 'network' | 'chrome'> }>;  };
   /** Has the user completed the first-run onboarding? */
   onboardingComplete: boolean;
   /** Self-identified audience picked on the first onboarding screen. Drives the
@@ -221,9 +221,6 @@ export interface HarnessConfig {
    *  the default merge repos. Null derives it from harnessHome's real parent folder;
    *  MD_WORKSPACE_ROOT in the launch environment wins over both. */
   workspaceRoot?: string | null;
-  /** The name card notes use for the human who answers ASK ME ("awaiting <name>"); notes
-   *  saying "the human" match either way. */
-  humanName?: string | null;
   /** Folders the user registered during onboarding (used as quick-picks). */
   registeredRepos: string[];
   /** When true, new agents are spawned with --permission-mode bypassPermissions. */
@@ -234,13 +231,47 @@ export interface HarnessConfig {
   /** Agent ids whose whole CLI process runs in the bubblewrap jail (main/agentJail.ts).
    *  Unset or empty: nobody. */
   sandboxedAgents?: string[];
+  /** Agents permitted to run only on the local Ollama alias inside the jail. */
+  localOnlyAgents?: string[];
+  /** Agents opted in to stay resident on one warm PTY across idle and card boundaries,
+   *  compacting in place at safe turn boundaries instead of closing between cards. */
+  residentAgents?: string[];
+  /** Agent ids that run credits-only (main/creditsOnly.ts): refused rather than routed
+   *  direct when the telemetry proxy fails, and never switched to another engine at a limit. */
+  creditsOnlyAgents?: string[];
+  /** Agents allowed to run credits jobs (main/creditsJob.ts): node scripts billed to the stored Console key. Unset or empty: nobody. */
+  creditsJobAgents?: string[];
+  /** Keeps the promo credit for one kind of spend. "merge-review": SDK worker wakes and credits card/job runs are refused while set; merge reviews still run. Unset: nothing is reserved. */
+  creditsReservedFor?: 'merge-review';
+  /** Extra repo paths beyond Camp and WWR (GravityTactics), which are always watched, whose merges get a credits second-opinion review (main/mergeReview.ts). */
+  mergeReviewRepos?: string[];
+  /** GitHub owner logins (case-insensitive) the Boss may push to without `HIVE_GUARD_OVERRIDE`
+   *  for managed repos; when unset, derived from `gh` CLI GitHub auth (`hosts.yml`). */
+  bossPushOwners?: string[];
+  /** Extra hosts the Boss's jail proxy passes, each matched exactly (card 2449). Lime only:
+   *  no camp tool, card field or agent-config message sets it. */
+  bossNetAllow?: string[];
+  /** Emergency only: true starts the Boss unjailed (logged as boss-jail-off on every spawn). */
+  bossJailEmergencyOff?: boolean;
+  /** Folder with node_modules/@anthropic-ai/claude-agent-sdk for tools/merge-review.mjs. */
+  mergeReviewSdkDir?: string;
+  /** Per-wake caps for the opt-in `agent-sdk` worker engine (agentSdkWorker.ts). */
+  agentSdkMaxBudgetUsd?: number;
+  agentSdkMaxTurns?: number;
+  /** Agent ids that run headless on the `agent-sdk` engine (woken by main/agentSdkScheduler.ts, no PTY). Opt-in only. */
+  agentSdkAgents?: string[];
+  /** The Boss's engine ladder, in order, for its headless fallback. The Boss falls back to 'agent-sdk' only when this
+   *  list names it (after the PTY engines); unset means the Boss never goes headless. */
+  bossLadder?: string[];
+  /** Explicit Claude model selected for each Add Agent Agent SDK worker. */
+  agentSdkModels?: Record<string, string>;
   /** Hosts every jailed agent may fetch, on top of its doing card's netAllow (main/netAllow.ts). */
   netAllowDefault?: string[];
   /** Host loopback ports a jailed agent can reach from its own network namespace
    *  (main/agentJail.ts), e.g. 9876 for Blender MCP. Default none. */
   jailLoopbackPorts?: number[];
   /** Hide the skills bundled with Claude Code from Claude hive workers (not the Boss).
-   *  On by default; applies at each worker's next spawn. */
+   *  On by default (Lime 10-25); applies at each worker's next spawn. */
   workerDisableBundledSkills?: boolean;
   /** May the orchestrator ("Michael") spin up agents on its own?
    *
@@ -254,14 +285,19 @@ export interface HarnessConfig {
   orchestratorMaySpawn: boolean;
   /** Where Unity Hub installs editors, for the Unity broker. Unset = ~/Unity/Hub/Editor. */
   unityEditorRoot?: string;
-  /** Agent Unity runs at once (2, so the human's own editor makes 3). Unset = 2. */
+  /** Agent Unity runs at once (Lime 11-21: 2, so his editor makes 3). Unset = 2. */
   unityMaxConcurrent?: number;
   /** Unity broker holds new runs below this MemAvailable in GB; 0 disables. Unset = 8. */
   unityMinMemAvailableGb?: number;
   /** Unity broker holds new runs above this memory PSI some avg10; 0 disables. Unset = 10. */
   unityMaxMemPressureAvg10?: number;
+  /** Minutes without log, console or Library activity before a Unity run is killed as hung; 0 disables. Unset = 15 (45 for -runTests). */
+  unityStallMinutes?: number;
   /** Seconds between one agent's Unity run starts. Unset = 300. */
   unityAgentCooldownSec?: number;
+  /** Gitignored folders a worker checkout lacks, per repo: origin is the checkout's remote.origin.url, source the main
+   *  checkout the folders are read from (read-only), folders paths inside the project. Unset = none. */
+  unityGitignoredAssets?: Array<{ origin: string; source: string; folders: string[] }>;
   /** The command we run when spawning a new agent. */
   defaultCommand: string;
   /** Default model for newly spawned agents (e.g. 'claude-sonnet-5-5[1m]'); unset = CLI default. */
@@ -273,15 +309,22 @@ export interface HarnessConfig {
   /** The model GOD runs on. Unset falls back to the provider preset's
    *  `recommendedOrchestratorModel`, then MODEL_GOD. Default 'claude-opus-5-5'. */
   godModel?: string;
+  /** Set when the retired Boss model had no saved hosted recovery choice. */
+  godModelSelectionRequired?: boolean;
+  /** Internal migration state: true only when the retired triage-local Boss
+   *  selection was removed and an explicit replacement is still required. */
+  retiredLocalBossSelectionRequired?: boolean;
   /** Retired: the Boss's old per-agent ladder, read once by the tier migration. */
   godModels?: AgentModelEntry[];
-  /** Camp-wide model tiers (shared/modelTiers.ts), set by the human in Settings > AI Engines;
+  /** Camp-wide model tiers (shared/modelTiers.ts), set by Lime in Settings > AI Engines;
    *  the Boss cannot edit them. */
   modelTiers?: ModelTiers;
   /** The Boss's camp tier; unset reads as the tier holding its current engine. */
   godTier?: Tier;
   /** The Boss's persisted pin. */
   godPin?: AgentModelEntry;
+  /** Art kinds run on this provider only and it runs art kinds only; null lifts the pin. */
+  artProvider?: string | null;
   /** Per-server consent state for the default MCP bundle, keyed by catalog id.
    *  Seeded from MCP_CATALOG (safe-readonly ON, write/secret OFF); the user flips
    *  these in Settings. A server is wired into an agent only when enabled here. */
@@ -371,9 +414,9 @@ export interface HarnessConfig {
    *  AC). Default OFF: the honest default is "survive sleep + catch up once on
    *  resume" (see the powerMonitor 'resume' handler), not "stay awake". */
   strongKeepalive?: boolean;
-  /** After the harness merges a branch the human approved (ask_human on_approve), remove the
+  /** After the harness merges a branch Lime approved (ask_lime on_approve), remove the
    *  worker's worktree when it is clean, merged and inside that worker's own scratch,
-   *  and ask the worker to delete its own non-git scratch. Default ON;
+   *  and ask the worker to delete its own non-git scratch. Default ON (Lime 2026-11-20);
    *  an explicit false in config.json keeps it off. */
   harnessMergeCleanup?: boolean;
   /** Auto-update from GitHub releases (v0.3.4). Default ON. Packaged builds
@@ -457,19 +500,6 @@ export interface HarnessConfig {
   /** SNIP_DEFAULTS_VERSION once replaced snip defaults were rewritten (shared/snip.ts migratedSnipHotkey). */
   snipDefaultsVersion?: number;
 
-  // ─── Realtime Michael (premium speech-to-speech voice orchestrator) ─────────
-  /** True ONLY while a Realtime Michael voice session is live: the renderer
-   *  session flips this on at start() (before getUserMedia) and off at stop().
-   *  The main-process mic permission gate reads it so the Electron media
-   *  permission is open EXACTLY while the voice loop holds the mic — never just
-   *  because an OpenAI key exists (that key is shared with the CLI engines).
-   *  Default off; absence ⇒ mic denied, mirroring `freeflowEnabled`. */
-  realtimeVoiceEnabled?: boolean;
-  /** How long (ms) a realtime voice session may sit with no voice activity before
-   *  it auto-disconnects (the rt-9 idle guard). Default 180000 (3 min). 0 = never
-   *  auto-disconnect on idle — the spend cap remains the runaway guard. The user
-   *  tunes this in Settings → Realtime Michael. */
-  realtimeIdleDisconnectMs?: number;
 
   // ─── Generic inbound webhook + status API (LEGACY, single-endpoint) ─────────
   // Superseded by `webhookTriggers`, which allows many endpoints over one server
@@ -536,6 +566,7 @@ export interface HarnessConfig {
 
 const DEFAULTS: HarnessConfig = {
   onboardingComplete: false,
+  artProvider: 'codex',
   harnessHome: null,
   recentHives: [],
   registeredRepos: [],
@@ -577,8 +608,6 @@ const DEFAULTS: HarnessConfig = {
   freeflowEnabled: true,
   groqApiKey: undefined,
   freeflowModel: 'whisper-large-v3-turbo',
-  realtimeVoiceEnabled: false,
-  realtimeIdleDisconnectMs: 180_000,
   webhookEnabled: false,
   webhookSecret: undefined,
   webhookPort: undefined,
@@ -751,8 +780,35 @@ function cleanSnapshotDefaultsV1(parsed: Record<string, unknown>): Record<string
 
 const lastGoodConfigs = new Map<string, HarnessConfig>();
 
+/** Parsed-and-migrated config per file version (path + mtime + size + inode): readConfig is called per tick
+ *  from many places, and a config write (ours or the user's) changes the key. Each call gets its own clone. */
+let configCache: { key: string; config: HarnessConfig } | null = null;
+
+/** One field of the config without cloning the rest of it, for a reader that runs many times a tick (the hive root). */
+export function readConfigField<K extends keyof HarnessConfig>(field: K): HarnessConfig[K] {
+  const p = configPath();
+  try {
+    const s = statSync(p);
+    if (configCache?.key === `${p}:${s.mtimeMs}:${s.size}:${s.ino}`) return structuredClone(configCache.config[field]);
+  } catch { /* readConfig handles the missing file */ }
+  return readConfig()[field];
+}
+
 export function readConfig(): HarnessConfig {
   const p = configPath();
+  let key = '';
+  try { const s = statSync(p); key = `${p}:${s.mtimeMs}:${s.size}:${s.ino}`; } catch { configCache = null; }
+  if (key && configCache?.key === key) return structuredClone(configCache.config);
+  const config = readConfigFromDisk(p);
+  if (key && configKeyStillCurrent(p, key)) configCache = { key, config: structuredClone(config) };
+  return config;
+}
+
+function configKeyStillCurrent(p: string, key: string): boolean {
+  try { const s = statSync(p); return key === `${p}:${s.mtimeMs}:${s.size}:${s.ino}`; } catch { return false; }
+}
+
+function readConfigFromDisk(p: string): HarnessConfig {
   // No file yet = a first run with nothing to migrate; the defaults ARE the
   // post-migration shape. Deliberately does not persist — a bare read must not
   // conjure a config.json before onboarding has written one.
@@ -772,19 +828,47 @@ export function readConfig(): HarnessConfig {
 }
 
 setTimingsConfigReader(readConfig);
+setAgentTimeZoneReader(() => readConfig().timeZone);
 
-/** The Boss's engine and the tiers moved off retired models (shared/modelMigration);
- *  persisted by the next writeConfig. defaultModel is left alone: it is reported by
- *  modelCatalogWarnings and the human picks its replacement. */
+/** Remove retired model selections on config reads without rewriting history. Boss
+ *  recovery candidates and default-model recovery must match their effective provider. */
 function migrateRetiredModels(cfg: HarnessConfig): HarnessConfig {
-  cfg.godModel = migrateModel(cfg.godProvider ?? 'claude', cfg.godModel);
+  const effectiveGodProvider = cfg.godProvider ?? 'claude';
+  const staleBossModel = effectiveGodProvider === 'claude' && cfg.godModel === LOCAL_MODEL;
+  cfg.godModel = migrateModel(effectiveGodProvider, cfg.godModel);
   cfg.godModels = migrateModelList(cfg.godModels);
+  const isRetiredLocal = (provider: string | undefined, model: string | undefined): boolean => provider === 'claude' && model === LOCAL_MODEL;
+  if (cfg.godModels) cfg.godModels = cfg.godModels.filter((entry) => !isRetiredLocal(entry?.provider, entry?.model));
+  if (cfg.godPin && isRetiredLocal(cfg.godPin.provider, cfg.godPin.model)) cfg.godPin = undefined;
   if (cfg.modelTiers && typeof cfg.modelTiers === 'object') {
     for (const tier of Object.keys(cfg.modelTiers) as (keyof typeof cfg.modelTiers)[]) {
       cfg.modelTiers[tier] = migrateModelList(cfg.modelTiers[tier]);
+      cfg.modelTiers[tier] = cfg.modelTiers[tier]?.filter((entry) => !isRetiredLocal(entry?.provider, entry?.model));
     }
   }
-  cfg.defaultCommand = migrateModelCommand(cfg.defaultCommand) ?? cfg.defaultCommand;
+  if (staleBossModel) cfg.retiredLocalBossSelectionRequired = true;
+  if (cfg.retiredLocalBossSelectionRequired) {
+    const currentChoiceIsSupported = typeof cfg.godModel === 'string' && isCatalogModel(effectiveGodProvider, cfg.godModel);
+    const configured = currentChoiceIsSupported ? { model: cfg.godModel } : cfg.godModels?.find((entry) => entry.provider === effectiveGodProvider
+      && !!entry.model && isCatalogModel(effectiveGodProvider, entry.model));
+    cfg.godModel = configured?.model;
+    cfg.godModelSelectionRequired = !configured;
+    if (configured) cfg.retiredLocalBossSelectionRequired = false;
+  } else if (typeof cfg.godModel === 'string' && isCatalogModel(effectiveGodProvider, cfg.godModel)) {
+    // Older builds set this public flag for unrelated provider changes. A
+    // supported persisted selection is already explicit, so discard that stale
+    // refusal without changing the chosen model.
+    cfg.godModelSelectionRequired = false;
+  }
+  const defaultProvider = inferAgentProvider(cfg.defaultCommand);
+  if (cfg.defaultModel === LOCAL_MODEL) {
+    const configured = (['top', 'strong', 'medium', 'light'] as const)
+      .flatMap((tier) => cfg.modelTiers?.[tier] ?? [])
+      .find((entry) => entry.provider === defaultProvider && !!entry.model && isCatalogModel(defaultProvider, entry.model));
+    cfg.defaultModel = configured?.model;
+  }
+  const cleanCommand = migrateModelCommand(cfg.defaultCommand) ?? cfg.defaultCommand;
+  cfg.defaultCommand = cleanCommand.replace(/\s+(?:--model|-m)(?:=|\s+)['"]?triage-local['"]?(?=\s|$)/g, '');
   return cfg;
 }
 
@@ -837,6 +921,7 @@ function persistConfig(next: HarnessConfig): HarnessConfig {
     if (!(key in DEFAULTS) || !sameValue(v, DEFAULTS[key])) onDisk[k] = v;
   }
   writeFileSync(p, JSON.stringify(onDisk, null, 2), 'utf8');
+  invalidateAgentTimeZone();
   // Saving one setting stores only that setting, so fill the rest back in first:
   // subscribers must see the same complete config a read gives them, never a
   // half-filled one. Skip the migration — it saves in its own right, and has
@@ -851,9 +936,73 @@ function persistConfig(next: HarnessConfig): HarnessConfig {
   return next;
 }
 
+/** Recent mission stamps in write order: the file text each replaced and the text it wrote.
+ *  The config watcher skips a change that is an unbroken chain of these stamps on top of what
+ *  it last loaded, so two stamps inside one debounce window still reload nothing. */
+const quietStamps: Array<{ before: string; after: string }> = [];
+/** More stamps than one debounce window can hold; older ones are dropped. */
+const QUIET_STAMP_CHAIN_MAX = 64;
+
+/** True when `now` is reached from `loaded` by following recorded stamps, each one starting
+ *  from the text the previous one wrote. A settings edit anywhere in between breaks the chain. */
+function isStampChain(loaded: string | null, now: string | null): boolean {
+  if (loaded === null || now === null || loaded === now) return false;
+  let at = loaded;
+  for (let i = 0; i < quietStamps.length; i++) {
+    const next = quietStamps.find((s) => s.before === at);
+    if (!next) return false;
+    at = next.after;
+    if (at === now) return true;
+  }
+  return false;
+}
+
+/** Records a mission's last fire. This is scheduler run state, not a setting: no
+ *  onConfigWritten listener runs (their pool pass ran inside the mission timer, card 2421)
+ *  and the config watcher does not reload for it. The file's other keys are left alone, and
+ *  an unknown id, a missing file or a file that does not parse writes nothing. */
+export function stampMissionFired(id: string, at: number): void {
+  const p = configPath();
+  let before: string;
+  let stored: Record<string, unknown>;
+  try {
+    before = readFileSync(p, 'utf8');
+    const parsed: unknown = JSON.parse(before);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    stored = parsed as Record<string, unknown>;
+  } catch { return; }
+  const missions = readConfig().missions ?? [];
+  if (!missions.some((m) => m.id === id)) return;
+  stored.missions = missions.map((m) => (m.id === id ? { ...m, lastFiredAt: at } : m));
+  const after = JSON.stringify(stored, null, 2);
+  writeFileSync(p, after, 'utf8');
+  quietStamps.push({ before, after });
+  if (quietStamps.length > QUIET_STAMP_CHAIN_MAX) quietStamps.shift();
+  // The last-good copy must carry the stamp too, or a fallback after a bad write restores an
+  // old lastFiredAt and refires the mission. Set directly: persistConfig would run listeners.
+  const good = lastGoodConfigs.get(p);
+  if (good) good.missions = (good.missions ?? []).map((m) => (m.id === id ? { ...m, lastFiredAt: at } : m));
+}
+
 export function writeConfig(patch: Partial<HarnessConfig>): HarnessConfig {
   const current = readConfig();
   const next: HarnessConfig = { ...current, ...patch };
+  if (patch.godModel !== undefined || patch.godProvider !== undefined) {
+    const provider = next.godProvider ?? 'claude';
+    const hasSupportedChoice = typeof next.godModel === 'string'
+      && !(provider === 'claude' && next.godModel === LOCAL_MODEL)
+      && isCatalogModel(provider, next.godModel);
+    if (hasSupportedChoice) {
+      next.godModelSelectionRequired = false;
+      next.retiredLocalBossSelectionRequired = false;
+    } else if (provider === 'claude' && next.godModel === LOCAL_MODEL) {
+      next.godModel = undefined;
+      next.godModelSelectionRequired = true;
+      next.retiredLocalBossSelectionRequired = true;
+    } else if (next.retiredLocalBossSelectionRequired) {
+      next.godModelSelectionRequired = true;
+    }
+  }
   // Project INGESTION — a registered repo is typed by hand ("~/dev/foo") as often
   // as it is picked from the folder dialog. Expand `~` here so the persisted list
   // (and therefore every agent's default cwd) is ABSOLUTE; Node's fs/spawn treat
@@ -1007,6 +1156,14 @@ function ensureClaudeGlobalPermissions(home: string): void {
 type ClaudeProjectConfig = Record<string, unknown> & { hasTrustDialogAccepted?: boolean };
 type ClaudeConfig = Record<string, unknown> & { projects?: Record<string, ClaudeProjectConfig> };
 
+/** Claude Code looks the folder up by its resolved path, so a cwd reached through a
+ *  symlink must be trusted under both spellings. */
+function trustedCwdForms(cwd: string): string[] {
+  let real = cwd;
+  try { real = realpathSync(cwd); } catch { /* missing dir: trust the path as given */ }
+  return real === cwd ? [cwd] : [cwd, real];
+}
+
 function ensureClaudeProjectTrust(home: string, cwd: string): void {
   const p = join(home, '.claude.json');
   try {
@@ -1016,14 +1173,75 @@ function ensureClaudeProjectTrust(home: string, cwd: string): void {
       if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return;
       c = parsed as ClaudeConfig;
     }
-    if (c.projects?.[cwd]?.hasTrustDialogAccepted !== true) {
-      c.projects = c.projects ?? {};
-      c.projects[cwd] = { ...(c.projects[cwd] ?? {}), hasTrustDialogAccepted: true };
+    const untrusted = trustedCwdForms(cwd).filter((f) => c.projects?.[f]?.hasTrustDialogAccepted !== true);
+    if (untrusted.length > 0) {
+      const projects = c.projects ?? {};
+      for (const f of untrusted) projects[f] = { ...(projects[f] ?? {}), hasTrustDialogAccepted: true };
+      c.projects = projects;
       writeFileSync(p, JSON.stringify(c, null, 2), 'utf8');
     }
   } catch (error) {
     console.warn(
       `[config] Could not safely update Claude config at ${p}:`,
+      error instanceof Error ? error.message : String(error),
+    );
+  }
+}
+
+/** agy (Antigravity CLI) keeps the folders it trusts in this file's `trustedWorkspaces` list. */
+function agySettingsPath(home: string): string {
+  return join(home, '.gemini', 'antigravity-cli', 'settings.json');
+}
+
+/** Trusting a folder trusts everything below it, so `/`, $HOME and any folder holding $HOME
+ *  would be a blanket trust of the user's files. */
+function holdsHome(forms: string[], homeForms: string[]): boolean {
+  return forms.some((f) => homeForms.some((h) => h === f || h.startsWith(f.endsWith(sep) ? f : f + sep)));
+}
+
+/** agy asks "Do you trust the contents of this project?" in a folder it has not seen, and no one
+ *  answers a worker's PTY, so Camp lists the worker's own folders as trusted before agy starts.
+ *  Each folder is trusted under its given and resolved spellings; an existing list is only added
+ *  to, and a settings file Camp cannot read safely is left exactly as it is. */
+export function ensureAgyWorkspaceTrust(dirs: ReadonlyArray<string | null | undefined>, home?: string): void {
+  if (home === undefined) {
+    try { home = homedir(); } catch { return; }
+  }
+  if (!home) return;
+  const homeForms = trustedCwdForms(resolvePath(home));
+  const wanted: string[] = [];
+  for (const dir of dirs) {
+    if (!dir || !isAbsolute(dir)) continue;
+    const forms = trustedCwdForms(resolvePath(dir));
+    if (holdsHome(forms, homeForms)) {
+      console.warn(`[config] Not adding ${dir} to agy's trusted folders: it holds the whole home folder`);
+      continue;
+    }
+    for (const f of forms) if (!wanted.includes(f)) wanted.push(f);
+  }
+  if (wanted.length === 0) return;
+  const p = agySettingsPath(home);
+  const tmp = `${p}.camp-${process.pid}.tmp`;
+  try {
+    let s: Record<string, unknown> = {};
+    if (existsSync(p)) {
+      const parsed: unknown = JSON.parse(readFileSync(p, 'utf8'));
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a JSON object');
+      s = parsed as Record<string, unknown>;
+    }
+    const trusted = s.trustedWorkspaces ?? [];
+    if (!Array.isArray(trusted)) throw new Error('trustedWorkspaces is not a list');
+    const missing = wanted.filter((f) => !trusted.includes(f));
+    if (missing.length === 0) return;
+    s.trustedWorkspaces = [...trusted, ...missing];
+    mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+    // agy reads this file at every start: a rename never lets it see half a file.
+    writeFileSync(tmp, JSON.stringify(s, null, 2), { encoding: 'utf8', mode: 0o600 });
+    renameSync(tmp, p);
+  } catch (error) {
+    try { rmSync(tmp, { force: true }); } catch { /* nothing was written */ }
+    console.warn(
+      `[config] Could not safely update agy settings at ${p}:`,
       error instanceof Error ? error.message : String(error),
     );
   }
@@ -1070,6 +1288,14 @@ export function startConfigWatcher(
   const path = configPath();
   mkdirSync(dirname(path), { recursive: true });
   readConfig(); // Seed the fallback before an external editor can truncate the file.
-  return watchFiles([path], () => options?.onReload?.(readConfig()), options?.debounceMs);
+  const text = (): string | null => { try { return readFileSync(path, 'utf8'); } catch { return null; } };
+  let loaded = text();
+  return watchFiles([path], () => {
+    const now = text();
+    const stampOnly = isStampChain(loaded, now);
+    loaded = now;
+    if (stampOnly) return;
+    invalidateAgentTimeZone(); options?.onReload?.(readConfig());
+  }, options?.debounceMs);
 }
 

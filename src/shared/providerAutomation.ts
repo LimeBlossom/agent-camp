@@ -195,6 +195,18 @@ export function isCompactionCommand(text: string): boolean {
   return COMPACT_VERBS.has(text.trim().split(/\s+/)[0]);
 }
 
+/** Delivery/scheduling gate for compaction commands: fails closed when the main-process
+ *  bridge is missing or rejects, while non-compaction text passes through. */
+export async function allowCompactionDelivery(
+  text: string,
+  agentId: string,
+  canCompact: ((id: string) => Promise<boolean>) | undefined
+): Promise<boolean> {
+  if (!isCompactionCommand(text)) return true;
+  if (!canCompact) return false;
+  try { return (await canCompact(agentId)) === true; } catch { return false; }
+}
+
 /**
  * The context-clearing command to type, or null when nothing typed can reach
  * this provider.

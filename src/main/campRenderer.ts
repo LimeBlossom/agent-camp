@@ -19,7 +19,7 @@ export type RendererTarget =
   | { type: 'file'; path: string; options?: { query?: Record<string, string> } };
 
 /**
- * Resolve the index.html path to load for Camp's desktop renderer.
+ * Resolve the index.html path to load for Poke Camp's desktop renderer.
  *
  * Precedence:
  * 1. customPath argument (if passed)

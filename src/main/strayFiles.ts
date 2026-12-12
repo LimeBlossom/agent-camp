@@ -98,5 +98,5 @@ export function formatStrayFiles(list: StrayEntry[], baselineFile: string): stri
     `- ${e.isDir ? 'dir' : 'file'} \`${e.path}\`: ${size(e.sizeBytes)}, modified ${new Date(e.mtimeMs).toISOString().slice(0, 10)}, likely owner ${e.owner ?? 'unknown'}`);
   const rest = list.length - REPORT_MAX_LINES;
   if (rest > 0) lines.push(`- and ${rest} more`);
-  return `Stray files (${list.length}; report only, nothing was moved). Agent files belong under ${HIVE_SCRATCH_NAME}/<agent-id>/; ask the owner to move each there. If one is the human's, add its name to \`${baselineFile}\`:\n${lines.join('\n')}`;
+  return `Stray files (${list.length}; report only, nothing was moved). Agent files belong under ${HIVE_SCRATCH_NAME}/<agent-id>/; ask the owner to move each there. If one is Lime's, add its name to \`${baselineFile}\`:\n${lines.join('\n')}`;
 }

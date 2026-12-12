@@ -12,6 +12,7 @@ import { disposeTerminal } from './terminalPool';
 import { SidebarTabs } from './SidebarTabs';
 import { ThreadsPanel } from './ThreadsPanel';
 import { ToolWaterfall } from './ToolWaterfall';
+import { SdkTranscriptView } from './SdkTranscriptView';
 import { AgentControlStrip } from './AgentControlStrip';
 import { EditAgentModal } from './EditAgentModal';
 import { GitTab } from './GitTab';
@@ -20,9 +21,12 @@ import { AgentNameEditor } from './AgentNameEditor';
 import { useStore, type Agent } from '@/store/store';
 import { inferAgentProvider, providerPreset, type HarnessConfig } from '@/store/config';
 import { agentModelLabel } from '@shared/modelLabel';
-import { currentCard, type CurrentCard } from './agentCurrentCard';
+import { AgentCardLink, useAgentCard } from './AgentCardLink';
+import { isWorking } from '@shared/agentCurrentCard';
 import { usePtyParser } from '@/hooks/usePtyParser';
 import { useRestoreTeam } from '@/hooks/useRestoreTeam';
+import { useSdkState } from '@/hooks/useSdkState';
+import { sdkAgentView, sdkRowFacts, sdkRowLine } from '../../../shared/sdkAgentView';
 import { useRetireAgent } from '@/hooks/useRetireAgent';
 import { useRtl } from '@/i18n/useDirection';
 
@@ -35,6 +39,7 @@ export function AgentDetailPanel({ agent }: AgentDetailPanelProps) {
   const [openTerminalState, setOpenTerminalState] = useState<'idle' | 'opening' | 'ok' | 'error'>('idle');
   const [openTerminalError, setOpenTerminalError] = useState<string | undefined>();
   const [editOpen, setEditOpen] = useState(false);
+  const agentCard = useAgentCard(agent.id, isWorking(agent.status));
 
   /**
    * THE HEADER STRIP HAS TO GIVE SOMETHING UP WHEN THE SIDEBAR IS DRAGGED IN.
@@ -188,6 +193,7 @@ export function AgentDetailPanel({ agent }: AgentDetailPanelProps) {
               fontSize: 12, color: 'var(--cth-ink-500)',
               whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis'
             }}>{agent.project}</span>
+            <AgentCardLink card={agentCard} onOpen={(id) => useStore.getState().openTaskDetail(id)} />
           </div>
         </div>
         <PixelButton variant="secondary" size="sm" onClick={() => setEditOpen(true)}>
@@ -250,8 +256,6 @@ export function AgentDetailPanel({ agent }: AgentDetailPanelProps) {
 
       {/* #7C — operator control (pause / halt / steer) for live agents */}
       {isReal && <AgentControlStrip agentId={agent.id} />}
-
-      <CurrentCardStrip agentId={agent.id} />
 
       {/* Tabs */}
       <SidebarTabs current={sidebarTab} accent={agent.accent} onChange={setSidebarTab} />
@@ -326,6 +330,10 @@ export function DormantAgentPanel({ agent, config }: { agent: Agent; config?: Ha
   const [editOpen, setEditOpen] = useState(false);
   const { restoring, restoreTeam } = useRestoreTeam(config);
   const { retire } = useRetireAgent();
+  const sdkState = useSdkState();
+  const sdk = sdkAgentView(agent.id, sdkState);
+  const agentCard = useAgentCard(agent.id, isWorking(sdk.status));
+  const sdkRow = sdkRowLine(sdkRowFacts(agent.id, sdkState));
   const engine = `${providerPreset(inferAgentProvider(agent.command, agent.provider)).label} · ${agent.model ?? t('agentDetail.defaultModel')}`;
 
   return (
@@ -363,13 +371,19 @@ export function DormantAgentPanel({ agent, config }: { agent: Agent; config?: Ha
             display: 'flex', gap: 6, alignItems: 'center', marginTop: 1,
             minWidth: 0, overflow: 'hidden'
           }}>
-            <PixelBadge status="dormant" />
+            <PixelBadge status={sdk.status} label={!sdk.isSdk ? undefined : sdk.status === 'dormant' ? t('sdkAgent.idle') : sdk.stalled ? t('sdkAgent.stalled') : t('sdkAgent.working')} />
             <span style={{
               fontSize: 12, color: 'var(--cth-ink-500)',
               whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis'
             }}>{agent.project}</span>
+            <AgentCardLink card={agentCard} onOpen={(id) => useStore.getState().openTaskDetail(id)} />
           </div>
         </div>
+        {sdk.isSdk && sdk.status === 'working' && (
+          <PixelButton variant="secondary" size="sm" onClick={() => { void window.cth.agentSdkStop(agent.id); }}>
+            <span className="cth-tip cth-tip-wrap" data-tip={t('sdkAgent.stopTip', { name: agent.name })}>{t('sdkAgent.stop')}</span>
+          </PixelButton>
+        )}
         <PixelButton variant="secondary" size="sm" onClick={() => setEditOpen(true)}>
           <span
             className="cth-tip cth-tip-wrap"
@@ -389,7 +403,7 @@ export function DormantAgentPanel({ agent, config }: { agent: Agent; config?: Ha
             {t('commandCenter.retire')}
           </span>
         </PixelButton>
-        <PixelButton
+        {!sdk.isSdk && <PixelButton
           variant="primary"
           size="sm"
           onClick={() => { void restoreTeam(agent.id); }}
@@ -402,7 +416,7 @@ export function DormantAgentPanel({ agent, config }: { agent: Agent; config?: Ha
           >
             <Icon name="play" />{restoring ? t('agentDetail.starting') : t('agentDetail.start')}
           </span>
-        </PixelButton>
+        </PixelButton>}
       </div>
 
       <div style={{
@@ -410,7 +424,22 @@ export function DormantAgentPanel({ agent, config }: { agent: Agent; config?: Ha
         padding: 16, display: 'flex', flexDirection: 'column', gap: 12,
         background: 'var(--cth-paper-200)'
       }}>
-        <div>
+        {sdk.isSdk && (
+          <div role="status">
+            <div style={{ fontFamily: 'var(--cth-font-display)', fontSize: 10, lineHeight: '14px', color: 'var(--cth-ink-500)' }}>{t('sdkAgent.headlessTitle').toUpperCase()}</div>
+            <p style={{ margin: '6px 0 0', fontSize: 13, color: 'var(--cth-ink-700)' }}>
+              {t('sdkAgent.headlessDesc', { name: agent.name })}{sdk.queued > 0 ? ` (+${sdk.queued} queued)` : ''}
+            </p>
+            {sdkRow && <p style={{ margin: '4px 0 0', fontSize: 13, color: 'var(--cth-ink-700)' }}>{sdkRow}</p>}
+          </div>
+        )}
+        {sdk.isSdk && (
+          <div>
+            <ThreadsPanel agentId={agent.id} />
+          </div>
+        )}
+        {sdk.isSdk && <SdkTranscriptView agentId={agent.id} active={isWorking(sdk.status)} />}
+        {!sdk.isSdk && <div>
           <div style={{
             fontFamily: 'var(--cth-font-display)', fontSize: 10, lineHeight: '14px',
             color: 'var(--cth-ink-500)'
@@ -418,7 +447,7 @@ export function DormantAgentPanel({ agent, config }: { agent: Agent; config?: Ha
           <p style={{ margin: '6px 0 0', fontSize: 13, color: 'var(--cth-ink-700)' }}>
             {t('agentDetail.dormantDesc', { name: agent.name })}
           </p>
-        </div>
+        </div>}
         <DormantField label={t('agentDetail.engine')}>{engine}</DormantField>
         {agent.description && (
           <DormantField label={t('agentDetail.role')}>{agent.description}</DormantField>
@@ -464,44 +493,6 @@ function DormantField({ label, children }: { label: string; children: React.Reac
         {children}
       </div>
     </div>
-  );
-}
-
-const CARD_POLL_MS = 5000;
-
-/** The card this agent is on; nothing when it holds no `doing` card. Click opens the card. */
-function CurrentCardStrip({ agentId }: { agentId: string }) {
-  const [card, setCard] = useState<CurrentCard | null>(null);
-  useEffect(() => {
-    let alive = true;
-    const refresh = async (): Promise<void> => {
-      try {
-        const raw = await window.cth.hiveTasks() as { tasks?: unknown } | null;
-        const tasks = Array.isArray(raw?.tasks) ? raw.tasks as Array<Record<string, unknown>> : [];
-        if (alive) setCard(currentCard(tasks, agentId));
-      } catch { /* keep last good */ }
-    };
-    void refresh();
-    const timer = setInterval(() => { void refresh(); }, CARD_POLL_MS);
-    return () => { alive = false; clearInterval(timer); };
-  }, [agentId]);
-  if (!card) return null;
-  return (
-    <button
-      type="button"
-      onClick={() => useStore.getState().openTaskDetail(card.id)}
-      title={card.title}
-      style={{
-        display: 'flex', alignItems: 'center', gap: 6, width: '100%', textAlign: 'left',
-        border: 'none', cursor: 'pointer', padding: '3px 8px', flexShrink: 0,
-        background: 'var(--cth-paper-200)', borderBottom: '1px solid var(--cth-ink-100)',
-        fontSize: 12, color: 'var(--cth-ink-900)', minWidth: 0
-      }}
-    >
-      <span style={{ fontFamily: 'var(--cth-font-display)', fontSize: 8, color: 'var(--cth-ink-500)', flexShrink: 0 }}>ON</span>
-      <span style={{ flex: 1, minWidth: 0, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{card.nickname || card.title}</span>
-      {card.more > 0 && <span style={{ color: 'var(--cth-ink-500)', flexShrink: 0 }}>+{card.more}</span>}
-    </button>
   );
 }
 

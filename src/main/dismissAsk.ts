@@ -7,8 +7,8 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { type HarnessFfMergeDeps } from './harnessFfMerge';
-import { loadMergeRepos } from './hiveProjects';
+import { INTEGRATION_BRANCH, type HarnessFfMergeDeps, type SupportedRepoKind } from './harnessFfMerge';
+import { mergeRepos } from './workspacePaths';
 
 type Ask = { q?: unknown; a?: unknown; askedAt?: unknown; dismissedAt?: unknown; supersededBy?: unknown; movedToResultsAt?: unknown };
 /** The card fields this module reads. No index signature: HiveTask is an interface and would not satisfy one. */
@@ -51,11 +51,11 @@ export function looseEnds(card: CardLike, deps: { repos?: HarnessFfMergeDeps['re
   const id = String(card.id ?? '');
   const out: LooseEnds = { branches: [], worktrees: [], folders: [] };
   const declared = (card.testsReady as { branch?: unknown; worktree?: unknown } | undefined) ?? {};
-  const repos = deps.repos ?? loadMergeRepos(deps.hiveRoot);
-  for (const spec of repos) {
-    const repo = spec.path;
+  const repos = deps.repos ?? mergeRepos(deps.hiveRoot);
+  for (const kind of Object.keys(repos) as SupportedRepoKind[]) {
+    const repo = repos[kind];
     if (!repo || !existsSync(repo)) continue;
-    const target = spec.branch;
+    const target = INTEGRATION_BRANCH[kind];
     const listed = git(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']);
     if (listed.status !== 0) continue;
     const names = listed.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
@@ -87,7 +87,7 @@ export function looseEnds(card: CardLike, deps: { repos?: HarnessFfMergeDeps['re
 
 export function dismissMailBody(card: { id: string; title?: string; assignee?: string }, ask: { q?: unknown }, ends: LooseEnds): string {
   const lines = [
-    `The human dismissed the ASK ME question on card ${card.id} ("${card.title ?? card.id}", assignee ${card.assignee || 'none'}) without answering it:`,
+    `Lime dismissed the ASK ME question on card ${card.id} ("${card.title ?? card.id}", assignee ${card.assignee || 'none'}) without answering it:`,
     `  Q: ${String(ask.q ?? '')}`,
     'The card is still open and blocked; the harness has not closed it or removed anything.',
   ];

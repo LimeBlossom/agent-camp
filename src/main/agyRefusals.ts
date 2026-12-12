@@ -88,6 +88,11 @@ export class AgyRefusalStore {
       .sort((a, b) => b.atMs - a.atMs)[0];
   }
 
+  /** All refusal records whose hold has not yet reached reset time at `now`. */
+  activeRecords(now: number): ModelRefusal[] {
+    return [...this.records.values()].filter((r) => hitUntil(r) > now);
+  }
+
   pendingNotices(): ModelRefusal[] {
     return [...this.records.values()].filter((r) => !this.notices.has(`${noticeKey(r)}:${r.source}`));
   }

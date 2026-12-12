@@ -32,8 +32,7 @@ const {
   DEFAULT_ENGINES,
   DEFAULT_ENGINE_THRESHOLDS,
   getEngines,
-  getEngineThresholds,
-  formatEnginePromptProse
+  getEngineThresholds
 } = loadTs('src/main/engineChoice.ts');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -156,9 +155,10 @@ test('getEngines falls back to DEFAULT_ENGINES when config key is absent or empt
   const fromEmpty = getEngines({});
 
   assert.ok(fromUndefined.agy, 'agy engine must exist in defaults');
-  assert.equal(fromUndefined.agy.model, 'gemini-3.8-flash-high', 'default agy model must be gemini-3.8-flash-high');
+  assert.equal(fromUndefined.agy.model, 'gemini-4-hydrogen-high', 'default agy model must be gemini-4-hydrogen-high');
   assert.equal(fromUndefined['agy-claude'].model, 'claude-opus-5-5-high', 'default agy-claude model must be claude-opus-5-5-high');
-  assert.equal(fromUndefined['agy-argon'].model, 'gemini-4-argon-medium', 'default agy-argon model must be gemini-4-argon-medium');
+  assert.equal(fromUndefined['agy-argon'], undefined, 'the retired agy-argon engine is gone');
+  assert.deepEqual(getEngines({ engines: { 'agy-argon': { model: 'x' } } }), fromUndefined, 'a config naming agy-argon loads and changes nothing');
   assert.equal(fromUndefined.codex.provider, 'codex');
   assert.equal(fromUndefined.claude.provider, 'claude');
 
@@ -210,7 +210,7 @@ test('parseEngineList refuses unknown engine IDs and preserves allowlist aliases
 test('getEngines ignores or refuses unknown engine keys in config', () => {
   const invalidCfg = {
     engines: {
-      agy: { model: 'gemini-3.8-flash-high' },
+      agy: { model: 'gemini-4-hydrogen-high' },
       'malicious-cli': { provider: 'unknown', model: 'evil' }
     }
   };
@@ -231,43 +231,11 @@ test('chooseEngine returns null when requested engines contain only unknown IDs'
 // 4. Prompt text matches config
 // ─────────────────────────────────────────────────────────────────────────────
 
-test('formatEnginePromptProse generates spawn queue engine description and default list from engine data', () => {
-  assert.equal(typeof formatEnginePromptProse, 'function', 'formatEnginePromptProse must be exported as a function');
-
-  const defaultProse = formatEnginePromptProse();
-  assert.match(defaultProse, /"agy" \(Gemini Flash\)/, 'default prose must describe agy');
-  assert.match(defaultProse, /"agy-claude" \(Claude Opus 5\.5 on agy's separate quota\)/, 'default prose must describe agy-claude');
-  assert.match(defaultProse, /"claude"[\s\S]*"codex"[\s\S]*and "agy"/, 'default prose must name claude first and agy last');
-  assert.match(defaultProse, /\["claude","codex","agy-claude","agy"\]/, 'default prose must include array');
-
-  // Custom engine descriptions in config
-  const customEngines = {
-    agy: { id: 'agy', provider: 'antigravity', model: 'gemini-3.8-flash-fast', description: 'Gemini 3.8 Flash' },
-    'agy-claude': { id: 'agy-claude', provider: 'antigravity', model: 'claude-opus-5-5-high', description: 'Claude Opus 5.5 Fast' },
-    codex: { id: 'codex', provider: 'codex' },
-    claude: { id: 'claude', provider: 'claude' }
-  };
-
-  const customProse = formatEnginePromptProse(customEngines);
-  assert.match(customProse, /"agy" \(Gemini 3\.8 Flash\)/, 'custom prose must reflect custom agy description');
-  assert.match(customProse, /"agy-claude" \(Claude Opus 5\.5 Fast\)/, 'custom prose must reflect custom agy-claude description');
-});
-
-test('HiveManager identityPrompt generates spawn queue prompt matching configured engines', async (t) => {
+test('HiveManager identityPrompt leaves engine choice to Camp (card 2235)', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-camp-prompt-test-'));
   t.after(() => rmTree(home));
 
   const hive = new HiveManager(() => home);
-  assert.equal(typeof hive.setEngines, 'function', 'hive.setEngines must be available on HiveManager');
-
-  const customEngines = {
-    agy: { id: 'agy', provider: 'antigravity', model: 'gemini-2.5-pro', description: 'Gemini 2.5 Pro' },
-    'agy-claude': { id: 'agy-claude', provider: 'antigravity', model: 'claude-opus-5-5', description: 'Opus 5.5' },
-    codex: { id: 'codex', provider: 'codex' },
-    claude: { id: 'claude', provider: 'claude' }
-  };
-
-  hive.setEngines(customEngines);
   hive.setOrchestratorMaySpawn(true);
 
   const inj = await hive.ensureAgent(
@@ -276,6 +244,5 @@ test('HiveManager identityPrompt generates spawn queue prompt matching configure
 
   const prompt = promptOf(inj);
   assert.match(prompt, /SPAWNING A WORKER:/, 'Prompt must include SPAWNING A WORKER section');
-  assert.match(prompt, /"agy" \(Gemini 2\.5 Pro\)/, 'Spawn queue prompt must reflect configured agy description');
-  assert.match(prompt, /"agy-claude" \(Opus 5\.5\)/, 'Spawn queue prompt must reflect configured agy-claude description');
+  assert.doesNotMatch(prompt, /Gemini|"agy-claude"/, 'the Boss no longer picks engines, so the prompt lists none');
 });

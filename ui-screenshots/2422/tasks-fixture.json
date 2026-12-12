@@ -1,0 +1,99 @@
+{
+  "tasks": [
+    {
+      "id": "task-20261201-fx1",
+      "title": "Pick the save-slot migration path",
+      "status": "blocked",
+      "assignee": "",
+      "project": "PokeCamp",
+      "priority": "medium",
+      "createdAt": "2026-12-01T00:00:00.000Z",
+      "updatedAt": "2026-12-01T00:00:00.000Z",
+      "humanQA": [
+        {
+          "q": "Should the migration keep the legacy save slots readable for one more release, or drop them now and show a one-time notice to players whose saves are older than v0.3? Dropping them saves about 400 lines of loader code but strands anyone who skipped two updates.",
+          "askedAt": "2026-12-05T12:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "id": "task-20261202-fx2",
+      "title": "Approve the Steam capsule art (oldest ask)",
+      "status": "blocked",
+      "assignee": "",
+      "project": "WWR",
+      "priority": "medium",
+      "createdAt": "2026-12-01T00:00:00.000Z",
+      "updatedAt": "2026-12-01T00:00:00.000Z",
+      "humanQA": [
+        {
+          "q": "The capsule is in art/capsule-v3.png. Ship it as is, or hold for the darker background variant?",
+          "askedAt": "2026-12-02T09:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "id": "task-20261203-fx3",
+      "title": "Newest ask: confirm the phone token rotation",
+      "status": "blocked",
+      "assignee": "",
+      "project": "PokeCamp",
+      "priority": "medium",
+      "createdAt": "2026-12-01T00:00:00.000Z",
+      "updatedAt": "2026-12-01T00:00:00.000Z",
+      "humanQA": [
+        {
+          "q": "Rotate the phone token every 30 days, or only when you press Reset? Rotation logs out every paired phone.",
+          "askedAt": "2026-12-09T13:30:00.000Z"
+        }
+      ]
+    },
+    {
+      "id": "task-20261204-fx4",
+      "title": "Playtest the tutorial on a real device",
+      "status": "blocked",
+      "assignee": "",
+      "project": "WWR",
+      "priority": "medium",
+      "createdAt": "2026-12-01T00:00:00.000Z",
+      "updatedAt": "2026-12-01T00:00:00.000Z",
+      "humanQA": [
+        {
+          "q": "Should the migration keep the legacy save slots readable for one more release, or drop them now and show a one-time notice to players whose saves are older than v0.3? Dropping them saves about 400 lines of loader code but strands anyone who skipped two updates.",
+          "askedAt": "2026-12-07T18:00:00.000Z"
+        }
+      ]
+    },
+    {
+      "id": "task-20261205-fx5",
+      "title": "Undated ask from a hand-edited card",
+      "status": "blocked",
+      "assignee": "",
+      "project": "PokeCamp",
+      "priority": "medium",
+      "createdAt": "2026-12-01T00:00:00.000Z",
+      "updatedAt": "2026-12-01T00:00:00.000Z",
+      "humanQA": [
+        {
+          "q": "This entry has no askedAt, so it sorts last in both orders."
+        }
+      ]
+    },
+    {
+      "id": "task-20261206-fx6",
+      "title": "Choose the default theme pack",
+      "status": "blocked",
+      "assignee": "",
+      "project": "PokeCamp",
+      "priority": "medium",
+      "createdAt": "2026-12-01T00:00:00.000Z",
+      "updatedAt": "2026-12-01T00:00:00.000Z",
+      "humanQA": [
+        {
+          "q": "Classic or Night for new installs?",
+          "askedAt": "2026-12-08T08:15:00.000Z"
+        }
+      ]
+    }
+  ]
+}

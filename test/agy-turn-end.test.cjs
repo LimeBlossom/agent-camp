@@ -42,7 +42,7 @@ function fakeScheduler() {
   };
 }
 
-const AGENT = 'spruce';
+const AGENT = 'scorbunny';
 
 test('the fixture is two turns: one Stop per turn and several invocations in the second', () => {
   const events = agyTimeline().map((e) => e.event);

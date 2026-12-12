@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const filedDigest = require('../test-support/boss-digest.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { CAMP_MCP_TOOLS, handleCampMcpCall } = loadTs('src/main/campTools.ts');
@@ -82,7 +83,8 @@ test('router tells the Boss when main refuses a restart from a dev build', async
   assert.ok(!response.isError, response.content[0].text);
   hive.setRestartCampHook(() => ({ ok: false, error: 'Cannot relaunch a dev build' }));
   hive.routeOnce();
-  assert.ok(hive.inbox('chief').some(msg => msg.act === 'inform' &&
+  // Card 2396 (Boss ruling Q5): the refusal is a digest line the Boss reads on its next wake.
+  assert.ok(filedDigest(hive, 'chief').some(msg => msg.act === 'inform' &&
     /cannot relaunch a dev build/i.test(msg.subject + ' ' + msg.body)));
 });
 
@@ -104,11 +106,11 @@ test('wrap-up started by the router preserves card edits from the same outbox pa
 function restartFixture(t, overrides = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-restart-images-'));
   t.after(() => rmTree(root));
-  const installDir = path.join(root, '.local/share/camp');
+  const installDir = path.join(root, '.local/share/pokecamp');
   const builds = path.join(installDir, 'builds');
   const launcher = path.join(installDir, 'current.AppImage');
-  const oldImage = path.join(builds, `Camp-${OLD_SHA}.AppImage`);
-  const newImage = path.join(builds, `Camp-${NEW_SHA}.AppImage`);
+  const oldImage = path.join(builds, `PokeCamp-${OLD_SHA}.AppImage`);
+  const newImage = path.join(builds, `PokeCamp-${NEW_SHA}.AppImage`);
   fs.mkdirSync(builds, { recursive: true });
   for (const image of [oldImage, newImage]) fs.writeFileSync(image, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
   fs.symlinkSync(oldImage, launcher);
@@ -124,7 +126,7 @@ function restartFixture(t, overrides = {}) {
     getBlockers: () => [],
     relaunch: params => calls.push(['relaunch', params]),
     startWatchdog: request => ({
-      arm(launchOnExit) { calls.push(['watchdog', { ...request, launchOnExit }]); },
+      arm() { calls.push(['watchdog', request]); },
       cancel() { calls.push(['watchdog cancelled']); },
     }),
     teardownAndQuit: () => calls.push(['quit']),
@@ -140,47 +142,37 @@ function restartFixture(t, overrides = {}) {
   return { controller, calls, repoint, launcher, oldImage, newImage };
 }
 
-test('relaunch follows current.AppImage after repointing and uses graceful teardown once', async t => {
+// Electron's app.relaunch starts its helper with PR_SET_NO_NEW_PRIVS, so the
+// AppImage it runs cannot use setuid fusermount and the runtime pops a
+// "Cannot mount AppImage" notification. Only the watchdog launches Camp.
+test('restart hands current.AppImage to the watchdog, never to Electron relaunch, and tears down once', async t => {
   const { controller, repoint, calls, launcher, oldImage } = restartFixture(t);
   repoint();
   assert.equal((await controller.request({})).ok, true);
-  const relaunches = calls.filter(([action]) => action === 'relaunch');
-  assert.equal(relaunches.length, 1);
-  const { execPath, args } = relaunches[0][1];
+  assert.deepEqual(calls.filter(([action]) => action === 'relaunch'), []);
+  const watchdogs = calls.filter(([action]) => action === 'watchdog');
+  assert.equal(watchdogs.length, 1);
+  const { execPath, args, rollbackPath } = watchdogs[0][1];
   assert.equal(execPath, launcher);
   assert.notEqual(execPath, oldImage);
+  assert.equal(rollbackPath, oldImage);
   assert.ok(args.includes('argument with spaces'));
-  assert.deepEqual(calls.at(-1), ['quit']);
+  assert.deepEqual(calls.map(([action]) => action), ['watchdog', 'quit']);
   const duplicate = await controller.request({ force: true });
   assert.equal(duplicate.ok, false);
   assert.equal(calls.filter(([action]) => action === 'quit').length, 1);
 });
 
-test('a synchronously unavailable Electron relaunch hands launch to the watchdog before quitting', async t => {
-  const { controller, repoint, calls, launcher, oldImage } = restartFixture(t, {
-    relaunch: () => { throw new Error('relaunch unavailable'); },
-  });
-  repoint();
-  assert.equal((await controller.request({})).ok, true);
-  const watchdog = calls.find(([action]) => action === 'watchdog')?.[1];
-  assert.equal(watchdog?.launchOnExit, true);
-  assert.equal(watchdog.execPath, launcher);
-  assert.equal(watchdog.rollbackPath, oldImage);
-  assert.deepEqual(calls.at(-1), ['quit']);
-});
-
-test('Electron returning false selects detached launch after shared wrap-up completes', async t => {
+test('the watchdog is armed only after shared wrap-up completes', async t => {
   let finish;
   const { controller, repoint, calls } = restartFixture(t, {
-    relaunch: () => false,
     beginShutdown: complete => { finish = complete; return { ok: true }; },
   });
   repoint();
   assert.equal((await controller.request({})).ok, true);
   assert.deepEqual(calls, []);
   assert.equal((await finish()).ok, true);
-  assert.equal(calls[0][1].launchOnExit, true);
-  assert.deepEqual(calls.at(-1), ['quit']);
+  assert.deepEqual(calls.map(([action]) => action), ['watchdog', 'quit']);
 });
 
 test('a cancelled wrap-up never arms a relaunch, even while a watchdog is starting', async t => {
@@ -269,14 +261,13 @@ function watchdogFixture() {
   let now = 0;
   const token = 'restart-test-token';
   const execPath = '/fixture/current.AppImage';
-  const rollbackPath = `/fixture/builds/Camp-${OLD_SHA}.AppImage`;
+  const rollbackPath = `/fixture/builds/PokeCamp-${OLD_SHA}.AppImage`;
   const proof = { kind: 'app-start', restartToken: token, sha: NEW_SHA };
   const options = {
     token,
     execPath,
     rollbackPath,
     expectedSha: NEW_SHA,
-    launchOnExit: false,
     timeoutMs: 20,
     waitForOldExit: async () => calls.push('old exited'),
     launch: async executable => calls.push(executable),
@@ -284,23 +275,38 @@ function watchdogFixture() {
     readStartupEvents: () => [proof],
     now: () => now,
     wait: async () => { now += 10; },
-    mailBoss: (subject, body) => calls.push(['mail', subject, body]),
+    fileFailure: (subject, body) => calls.push(['mail', subject, body]),
   };
   return { options, calls, proof };
 }
 
-test('watchdog waits for old Camp to exit before it launches the fallback and accepts matching startup proof', async () => {
-  const { runCampRestartWatchdog } = loadTs('src/main/campRestart.ts');
-  const { options, calls } = watchdogFixture();
-  await runCampRestartWatchdog({ ...options, launchOnExit: true });
-  assert.deepEqual(calls, ['old exited', options.execPath]);
-});
-
-test('watchdog does not launch a second copy when Electron relaunch succeeds', async () => {
+test('watchdog waits for old Camp to exit, launches current.AppImage once and accepts matching startup proof', async () => {
   const { runCampRestartWatchdog } = loadTs('src/main/campRestart.ts');
   const { options, calls } = watchdogFixture();
   await runCampRestartWatchdog(options);
-  assert.deepEqual(calls, ['old exited']);
+  assert.deepEqual(calls, ['old exited', options.execPath]);
+});
+
+test('the restart watchdog finishes CLI maintenance after shutdown and before launching Camp', async () => {
+  const { runCampRestartWatchdog } = loadTs('src/main/campRestart.ts');
+  const { options, calls } = watchdogFixture();
+  await runCampRestartWatchdog({
+    ...options,
+    beforeLaunch: async () => { calls.push('CLI maintenance'); },
+  });
+  assert.deepEqual(calls, ['old exited', 'CLI maintenance', options.execPath]);
+});
+
+test('the restart watchdog launches Camp even when CLI maintenance fails', async () => {
+  const { runCampRestartWatchdog } = loadTs('src/main/campRestart.ts');
+  const { options, calls } = watchdogFixture();
+  await runCampRestartWatchdog({
+    ...options,
+    beforeLaunch: async () => { throw new Error('maintenance fixture failure'); },
+  });
+  assert.equal(calls[0], 'old exited');
+  assert.match(calls[1].join(' '), /maintenance fixture failure/);
+  assert.equal(calls[2], options.execPath);
 });
 
 test('watchdog ignores stale or wrong-build startup and rolls back once after the timeout', async () => {
@@ -313,17 +319,17 @@ test('watchdog ignores stale or wrong-build startup and rolls back once after th
       { ...proof, sha: OLD_SHA },
     ],
   });
-  assert.deepEqual(calls.slice(0, 3), ['old exited', 'stop replacement', options.rollbackPath]);
-  assert.equal(calls.length, 4);
-  assert.equal(calls[3][0], 'mail');
-  assert.match(calls[3].slice(1).join(' '), /roll(ed)? back|rollback/i);
+  assert.deepEqual(calls.slice(0, 4), ['old exited', options.execPath, 'stop replacement', options.rollbackPath]);
+  assert.equal(calls.length, 5);
+  assert.equal(calls[4][0], 'mail');
+  assert.match(calls[4].slice(1).join(' '), /roll(ed)? back|rollback/i);
 });
 
 test('watchdog recognises the replacement after Chromium rewrites its process title', () => {
   const { isCampRestartReplacement } = loadTs('src/main/campRestart.ts');
   const token = '0f9e324f-454d-4f6d-8453-a5caeff64990';
   const args = ['--no-sandbox', `--camp-restart-token=${token}`, `--camp-restart-old-sha=${OLD_SHA}`];
-  const launcher = ['/home/u/.local/share/camp/builds/Camp-x.AppImage', ...args].join('\0') + '\0';
+  const launcher = ['/home/u/.local/share/pokecamp/builds/PokeCamp-x.AppImage', ...args].join('\0') + '\0';
   const retitled = ['/tmp/.mount_abc/munder-difflin', ...args].join(' ') + '\0';
   assert.equal(isCampRestartReplacement(launcher, token), true, 'NUL-separated launcher argv');
   assert.equal(isCampRestartReplacement(retitled, token), true, 'the Electron main process after its title rewrite');

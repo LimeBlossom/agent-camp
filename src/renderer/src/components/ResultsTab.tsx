@@ -11,7 +11,7 @@ import { AnswerBox } from './AnswerBox';
 const POLL_MS = 5000;
 
 /**
- * RESULTS: what the human should see but never has to answer (answers to their own
+ * RESULTS: what Lime should see but never has to answer (answers to his own
  * questions, final checks that passed), newest first. Opening the tab marks
  * everything listed as seen; entries that arrive while it is open stay marked
  * new until the next open.
@@ -25,7 +25,8 @@ export function ResultsTab() {
   // Drafts share the ASK ME store so a half-typed reply survives a tab switch.
   const drafts = useStore((s) => s.answerDrafts);
   const setAnswerDraft = useStore((s) => s.setAnswerDraft);
-  const [open, setOpen] = useState<Set<string>>(() => new Set());
+  // Which box is open under each entry: a reply, or the note for a follow-up card.
+  const [open, setOpen] = useState<Record<string, 'reply' | 'followUp'>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState<Record<string, string>>({});
 
@@ -50,11 +51,9 @@ export function ResultsTab() {
   };
 
   const keyOf = (r: ResultFeedItem) => `result:${r.cardId}|${r.at}`;
-  const toggle = (k: string) => setOpen((prev) => {
-    const next = new Set(prev);
-    if (next.has(k)) next.delete(k); else next.add(k);
-    return next;
-  });
+  const followUpKeyOf = (r: ResultFeedItem) => `followUp:${r.cardId}|${r.at}`;
+  const openBox = (k: string, box: 'reply' | 'followUp') => setOpen((prev) => ({ ...prev, [k]: box }));
+  const closeBox = (k: string) => setOpen((prev) => { const next = { ...prev }; delete next[k]; return next; });
 
   const sendReply = async (r: ResultFeedItem) => {
     const k = keyOf(r);
@@ -66,7 +65,7 @@ export function ResultsTab() {
       if (!res.ok) throw new Error(res.error ?? 'reply failed');
       setAnswerDraft(k, '');
       setStatus((s) => ({ ...s, [k]: t('results.sent') }));
-      setOpen((prev) => { const next = new Set(prev); next.delete(k); return next; });
+      closeBox(k);
       await refresh();
     } catch (e) { setStatus((s) => ({ ...s, [k]: e instanceof Error ? e.message : String(e) })); }
     setBusy(null);
@@ -74,13 +73,15 @@ export function ResultsTab() {
 
   const followUp = async (r: ResultFeedItem) => {
     const k = keyOf(r);
-    if (busy) return;
+    const note = (drafts[followUpKeyOf(r)] ?? '').trim();
+    if (!note || busy) return;
     setBusy(k);
     try {
-      const res = await window.cth.hiveResultFollowUp(r.cardId, r.at, drafts[k] ?? '');
+      const res = await window.cth.hiveResultFollowUp(r.cardId, r.at, note);
       if (!res.ok || !res.cardId) throw new Error(res.error ?? 'follow-up failed');
-      setAnswerDraft(k, '');
+      setAnswerDraft(followUpKeyOf(r), '');
       setStatus((s) => ({ ...s, [k]: t('results.followUpFiled', { id: res.cardId }) }));
+      closeBox(k);
       await refresh();
     } catch (e) { setStatus((s) => ({ ...s, [k]: e instanceof Error ? e.message : String(e) })); }
     setBusy(null);
@@ -114,24 +115,40 @@ export function ResultsTab() {
           </div>
           <div style={{ padding: '6px 9px' }}><MarkdownPreview source={r.text} variant="card" {...filesFor(r)} /></div>
           <div style={{ padding: '0 9px 7px', display: 'flex', flexDirection: 'column', gap: 6 }}>
-            {open.has(keyOf(r)) ? (
+            {open[keyOf(r)] === 'reply' ? (
               <AnswerBox
                 value={drafts[keyOf(r)] ?? ''}
                 onChange={(text) => setAnswerDraft(keyOf(r), text)}
                 onSend={() => void sendReply(r)}
+                onCancel={() => closeBox(keyOf(r))}
                 busy={busy === keyOf(r)}
                 placeholder={t('results.replyPlaceholder')}
                 sendLabel={t('results.send')}
                 busyLabel={t('results.sending')}
                 autoFocus
               >
-                <button onClick={() => void followUp(r)} disabled={!!busy} title={t('results.followUpTitle')} style={linkButton}>{t('results.followUp')}</button>
+                <button onClick={() => openBox(keyOf(r), 'followUp')} disabled={!!busy} title={t('results.followUpTitle')} style={linkButton}>{t('results.followUp')}</button>
+                {status[keyOf(r)] && <span style={{ fontSize: 11, color: 'var(--cth-ink-500)' }}>{status[keyOf(r)]}</span>}
+              </AnswerBox>
+            ) : open[keyOf(r)] === 'followUp' ? (
+              <AnswerBox
+                value={drafts[followUpKeyOf(r)] ?? ''}
+                onChange={(text) => setAnswerDraft(followUpKeyOf(r), text)}
+                onSend={() => void followUp(r)}
+                onCancel={() => closeBox(keyOf(r))}
+                busy={busy === keyOf(r)}
+                placeholder={t('results.followUpPlaceholder')}
+                sendLabel={t('results.followUpSend')}
+                busyLabel={t('results.sending')}
+                autoFocus
+              >
+                <button onClick={() => closeBox(keyOf(r))} disabled={!!busy} style={linkButton}>{t('results.cancel')}</button>
                 {status[keyOf(r)] && <span style={{ fontSize: 11, color: 'var(--cth-ink-500)' }}>{status[keyOf(r)]}</span>}
               </AnswerBox>
             ) : (
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-                <button onClick={() => toggle(keyOf(r))} title={t('results.replyTitle')} style={linkButton}>{t('results.reply')}</button>
-                <button onClick={() => void followUp(r)} disabled={!!busy} title={t('results.followUpTitle')} style={linkButton}>{t('results.followUp')}</button>
+                <button onClick={() => openBox(keyOf(r), 'reply')} title={t('results.replyTitle')} style={linkButton}>{t('results.reply')}</button>
+                <button onClick={() => openBox(keyOf(r), 'followUp')} disabled={!!busy} title={t('results.followUpTitle')} style={linkButton}>{t('results.followUp')}</button>
                 {status[keyOf(r)] && <span style={{ fontSize: 11, color: 'var(--cth-ink-500)' }}>{status[keyOf(r)]}</span>}
               </div>
             )}

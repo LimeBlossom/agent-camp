@@ -5,8 +5,6 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-// The bundled-fallback cases need an empty hive root to mean "no hive", not the ambient one.
-delete process.env.HIVE_ROOT;
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
@@ -47,7 +45,7 @@ test('getValidProjects loads projects from <hive>/projects.json when present', (
   assert.equal(typeof getValidProjects, 'function', 'getValidProjects must be exported as a function');
   const { dir, hiveRoot } = tmpHive();
   try {
-    const customProjects = ['GammaGame', 'CustomApp', 'Camp', 'SpecialOps'];
+    const customProjects = ['HoverboardHostile', 'CustomApp', 'PokeCamp', 'SpecialOps'];
     fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify(customProjects, null, 2), 'utf8');
 
     const result = getValidProjects(hiveRoot);
@@ -110,12 +108,12 @@ test('getValidProjects falls back to bundled VALID_PROJECTS when projects.json i
 test('createCard accepts added project from <hive>/projects.json and refuses unknown project', () => {
   const { dir, hiveRoot, outboxDir } = tmpHive();
   try {
-    fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify(['CustomApp', 'Camp']), 'utf8');
+    fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify(['CustomApp', 'PokeCamp']), 'utf8');
 
     // Added project: accepted
     const resAdded = createCard({
       title: 'Setup CustomApp pipeline',
-      assignee: 'quince-mvnvoaig',
+      assignee: 'quaxly-mvnvoaig',
       project: 'CustomApp',
       hiveRoot,
       outboxDir
@@ -125,19 +123,19 @@ test('createCard accepts added project from <hive>/projects.json and refuses unk
 
     // Bundled project not in projects.json: refused when file is present
     const resOmitted = createCard({
-      title: 'Touch GammaGame',
-      assignee: 'quince-mvnvoaig',
-      project: 'GammaGame',
+      title: 'Touch HoverboardHostile',
+      assignee: 'quaxly-mvnvoaig',
+      project: 'HoverboardHostile',
       hiveRoot,
       outboxDir
     });
     assert.equal(resOmitted.ok, false, 'Project not in projects.json must be refused');
-    assert.match(resOmitted.error, /GammaGame.*Must be one of/i);
+    assert.match(resOmitted.error, /HoverboardHostile.*Must be one of/i);
 
     // Completely unknown project: refused
     const resUnknown = createCard({
       title: 'Mystery task',
-      assignee: 'quince-mvnvoaig',
+      assignee: 'quaxly-mvnvoaig',
       project: 'UnknownProject',
       hiveRoot,
       outboxDir
@@ -154,9 +152,9 @@ test('createCard falls back to bundled VALID_PROJECTS when projects.json is miss
   try {
     // Missing file: bundled accepted, unknown refused
     const resMissingBundled = createCard({
-      title: 'General task',
-      assignee: 'quince-mvnvoaig',
-      project: 'General',
+      title: 'PokeCamp task',
+      assignee: 'quaxly-mvnvoaig',
+      project: 'PokeCamp',
       hiveRoot,
       outboxDir
     });
@@ -164,7 +162,7 @@ test('createCard falls back to bundled VALID_PROJECTS when projects.json is miss
 
     const resMissingCustom = createCard({
       title: 'Custom task',
-      assignee: 'quince-mvnvoaig',
+      assignee: 'quaxly-mvnvoaig',
       project: 'CustomApp',
       hiveRoot,
       outboxDir
@@ -174,9 +172,9 @@ test('createCard falls back to bundled VALID_PROJECTS when projects.json is miss
     // Malformed file: bundled accepted, custom refused
     fs.writeFileSync(path.join(hiveRoot, 'projects.json'), '{ broken json', 'utf8');
     const resMalformedBundled = createCard({
-      title: 'General task with malformed projects.json',
-      assignee: 'quince-mvnvoaig',
-      project: 'General',
+      title: 'PokeCamp task with malformed projects.json',
+      assignee: 'quaxly-mvnvoaig',
+      project: 'PokeCamp',
       hiveRoot,
       outboxDir
     });
@@ -184,7 +182,7 @@ test('createCard falls back to bundled VALID_PROJECTS when projects.json is miss
 
     const resMalformedCustom = createCard({
       title: 'Custom task with malformed projects.json',
-      assignee: 'quince-mvnvoaig',
+      assignee: 'quaxly-mvnvoaig',
       project: 'CustomApp',
       hiveRoot,
       outboxDir
@@ -202,7 +200,7 @@ test('createCard falls back to bundled VALID_PROJECTS when projects.json is miss
 test('patchCard validates project against <hive>/projects.json and falls back on missing/malformed', () => {
   const { dir, hiveRoot, outboxDir } = tmpHive();
   try {
-    fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify(['CustomApp', 'Camp']), 'utf8');
+    fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify(['CustomApp', 'PokeCamp']), 'utf8');
 
     // Added project: accepted
     const resAdded = patchCard({
@@ -217,18 +215,18 @@ test('patchCard validates project against <hive>/projects.json and falls back on
     // Project not in projects.json: refused
     const resOmitted = patchCard({
       id: 'card-001',
-      project: 'GammaGame',
+      project: 'HoverboardHostile',
       hiveRoot,
       outboxDir
     });
     assert.equal(resOmitted.ok, false);
-    assert.match(resOmitted.error, /GammaGame.*Must be one of/i);
+    assert.match(resOmitted.error, /HoverboardHostile.*Must be one of/i);
 
     // Corrupt file: falls back to bundled VALID_PROJECTS
     fs.writeFileSync(path.join(hiveRoot, 'projects.json'), 'not json', 'utf8');
     const resFallback = patchCard({
       id: 'card-001',
-      project: 'General',
+      project: 'PokeCamp',
       hiveRoot,
       outboxDir
     });
@@ -250,16 +248,16 @@ test('patchCard validates project against <hive>/projects.json and falls back on
 // 4. dispatchTask: validates project against <hive>/projects.json
 // ─────────────────────────────────────────────────────────────────────────────
 
-test('dispatchTask validates project against <hive>/projects.json and falls back on missing/malformed', () => {
+test('dispatchTask validates project against <hive>/projects.json entries and refuses on missing/malformed', () => {
   const { dir, hiveRoot, outboxDir } = tmpHive();
   try {
-    fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify(['CustomApp', 'Camp']), 'utf8');
+    fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify([{ name: 'CustomApp', repo: '/r/custom' }, { name: 'PokeCamp', repo: '/r/camp' }]), 'utf8');
 
     // Dispatched existing card with string ID + project
     const resStringCard = dispatchTask({
       card: 'card-100',
       project: 'CustomApp',
-      assignee: 'quince-mvnvoaig',
+      assignee: 'quaxly-mvnvoaig',
       contract: '## Contract\n- OBJECTIVE: x\n- OUTPUT: y\n- TOOLS: z\n- BOUNDARIES: w',
       hiveRoot,
       outboxDir
@@ -269,7 +267,7 @@ test('dispatchTask validates project against <hive>/projects.json and falls back
     // Dispatched new card with object + project
     const resNewCard = dispatchTask({
       card: { id: 'card-200', title: 'New project card', project: 'CustomApp' },
-      assignee: 'quince-mvnvoaig',
+      assignee: 'quaxly-mvnvoaig',
       contract: '## Contract\n- OBJECTIVE: x\n- OUTPUT: y\n- TOOLS: z\n- BOUNDARIES: w',
       hiveRoot,
       outboxDir
@@ -280,7 +278,7 @@ test('dispatchTask validates project against <hive>/projects.json and falls back
     const resUnknown = dispatchTask({
       card: 'card-100',
       project: 'UnknownProject',
-      assignee: 'quince-mvnvoaig',
+      assignee: 'quaxly-mvnvoaig',
       contract: 'test',
       hiveRoot,
       outboxDir
@@ -288,17 +286,18 @@ test('dispatchTask validates project against <hive>/projects.json and falls back
     assert.equal(resUnknown.ok, false);
     assert.match(resUnknown.error, /UnknownProject.*Must be one of/i);
 
-    // Malformed projects.json falls back to bundled
+    // Malformed projects.json: the bundled names carry no repo, so dispatch fails loudly
     fs.writeFileSync(path.join(hiveRoot, 'projects.json'), '[ invalid', 'utf8');
     const resFallback = dispatchTask({
       card: 'card-100',
-      project: 'General',
-      assignee: 'quince-mvnvoaig',
+      project: 'WWR',
+      assignee: 'quaxly-mvnvoaig',
       contract: 'test',
       hiveRoot,
       outboxDir
     });
-    assert.equal(resFallback.ok, true, 'Should fall back to bundled projects and accept General');
+    assert.equal(resFallback.ok, false, 'no entry for WWR, so no fallback to the home folder');
+    assert.match(resFallback.error, /projects\.json/);
   } finally {
     rmTree(dir);
   }
@@ -311,13 +310,14 @@ test('dispatchTask validates project against <hive>/projects.json and falls back
 test('writeProposal validates project against <hive>/projects.json and falls back on missing/malformed', () => {
   const { dir, hiveRoot } = tmpHive();
   try {
-    fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify(['CustomApp', 'Camp']), 'utf8');
+    fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify(['CustomApp', 'PokeCamp']), 'utf8');
 
     // Added project: accepted
     const resAdded = writeProposal(hiveRoot, {
       title: 'Add widget to CustomApp',
       description: 'Needed for customer workflow',
-      project: 'CustomApp'
+      project: 'CustomApp',
+      when: 'now'
     }, '/src/test');
     assert.equal(resAdded.ok, true, `Expected writeProposal to accept CustomApp: ${resAdded.error}`);
 
@@ -325,7 +325,8 @@ test('writeProposal validates project against <hive>/projects.json and falls bac
     const resUnknown = writeProposal(hiveRoot, {
       title: 'Task for unknown',
       description: 'Desc',
-      project: 'UnknownProject'
+      project: 'UnknownProject',
+      when: 'now'
     }, '/src/test');
     assert.equal(resAdded.ok, true);
     assert.equal(resUnknown.ok, false);
@@ -334,16 +335,18 @@ test('writeProposal validates project against <hive>/projects.json and falls bac
     // Malformed projects.json falls back to bundled VALID_PROJECTS
     fs.writeFileSync(path.join(hiveRoot, 'projects.json'), '{ broken', 'utf8');
     const resFallback = writeProposal(hiveRoot, {
-      title: 'General proposal with malformed file',
+      title: 'PokeCamp proposal with malformed file',
       description: 'Desc',
-      project: 'General'
+      project: 'PokeCamp',
+      when: 'now'
     }, '/src/test');
-    assert.equal(resFallback.ok, true, 'Should fall back to bundled projects and accept General');
+    assert.equal(resFallback.ok, true, 'Should fall back to bundled projects and accept PokeCamp');
 
     const resFallbackCustom = writeProposal(hiveRoot, {
       title: 'Custom proposal with malformed file',
       description: 'Desc',
-      project: 'CustomApp'
+      project: 'CustomApp',
+      when: 'now'
     }, '/src/test');
     assert.equal(resFallbackCustom.ok, false, 'CustomApp should be refused when falling back to bundled');
   } finally {
@@ -358,12 +361,12 @@ test('writeProposal validates project against <hive>/projects.json and falls bac
 test('handleCampMcpCall uses context.hiveRoot for project validation on create_card and patch_card', () => {
   const { dir, hiveRoot, outboxDir } = tmpHive();
   try {
-    fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify(['CustomApp', 'Camp']), 'utf8');
+    fs.writeFileSync(path.join(hiveRoot, 'projects.json'), JSON.stringify(['CustomApp', 'PokeCamp']), 'utf8');
 
     // create_card through MCP call with CustomApp
     const mcpCreate = handleCampMcpCall('create_card', {
       title: 'Created via MCP call',
-      assignee: 'quince-mvnvoaig',
+      assignee: 'quaxly-mvnvoaig',
       project: 'CustomApp'
     }, { hiveRoot, agentId: 'boss', outboxDir });
     assert.equal(mcpCreate.isError, undefined, `Expected create_card via MCP to succeed: ${mcpCreate.content?.[0]?.text}`);
@@ -371,7 +374,7 @@ test('handleCampMcpCall uses context.hiveRoot for project validation on create_c
     // create_card through MCP call with unknown project
     const mcpCreateUnknown = handleCampMcpCall('create_card', {
       title: 'Created via MCP call unknown',
-      assignee: 'quince-mvnvoaig',
+      assignee: 'quaxly-mvnvoaig',
       project: 'UnknownProject'
     }, { hiveRoot, agentId: 'boss', outboxDir });
     assert.equal(mcpCreateUnknown.isError, true);
@@ -456,7 +459,7 @@ test('operations respect process.env.HIVE_ROOT when hiveRoot option is omitted',
     // createCard without explicit hiveRoot option
     const resCreate = createCard({
       title: 'Created using env HIVE_ROOT',
-      assignee: 'quince-mvnvoaig',
+      assignee: 'quaxly-mvnvoaig',
       project: 'EnvProject',
       outboxDir
     });
@@ -507,7 +510,7 @@ test('PROTOCOL_BOSS_MD in hive.ts points to projects.json instead of repeating h
   // Must not hardcode the old compiled list of project names
   assert.doesNotMatch(
     protoBoss,
-    /GammaGame, Alpha, DeltaGame, Camp/,
+    /HoverboardHostile, WWR, ChillSeekers, PokeCamp/,
     'PROTOCOL_BOSS_MD must not contain the hardcoded list of projects'
   );
 });

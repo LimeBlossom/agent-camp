@@ -20,8 +20,8 @@ test('difficulty review query returns done cards with at least two send-backs be
   ]).map((card) => card.id), ['eligible']);
 });
 
-test('a human answered blocked card reopening increments sendBacks and stores answer', () => {
+test('a human answered blocked card reopening counts no send-back (only rework or a done reopen does)', () => {
   const p = run({ id: 'x', status: 'blocked', humanQA: [{ q: 'Which?', a: 'The second option', answeredAt: '2026-11-02T11:00:00Z' }] }, { id: 'x', status: 'doing' });
-  assert.equal(p.patch.sendBacks, 1);
-  assert.deepEqual(p.patch.sendBackHistory, [{ answer: 'The second option', when: '2026-11-02T11:00:00Z' }]);
+  assert.equal(p.patch.sendBacks, undefined);
+  assert.equal(p.patch.sendBackHistory, undefined);
 });

@@ -16,12 +16,17 @@ import {
 import { DEFAULT_ORG_TRIGGER, type OrgTriggerConfig, type WebhookTrigger } from '@shared/triggers';
 import { isCompactionCommand } from '@shared/providerAutomation';
 import { preferredAgentRole } from '@shared/agentRole';
-import { isInboxNudge } from '@shared/hiveNudge';
+import { isInboxNudge, isWorkStartPrompt } from '@shared/hiveNudge';
+import { insertIndexFor } from '@shared/queueTurnGate';
+import type { QueueHold } from '@shared/queueHold';
+import type { AgentJob, AgentJobKillNotice } from '@shared/agentJobsView';
 import { migrateAgentModels } from '@shared/modelMigration';
 import { refocusAfterRemoval, focusOnLoad, restoreFocus } from './focusMode';
 import { chooseRosterSource } from './rosterSource';
 import { clearRunStateForExitedPty, patchAgentById } from './agentPatch';
 import { archiveFromLists } from './archiveLists';
+import { sleepFromLists, type SleepOptions } from './sleepLists';
+import { withoutLiveControl } from './liveControl';
 
 export type ToolKind =
   | 'Read' | 'Edit' | 'Write' | 'Bash' | 'WebFetch' | 'WebSearch'
@@ -55,7 +60,6 @@ export interface Agent {
   /** legacy field — populated only for the seeded mock agents */
   tmuxTarget: string;
   cwd: string;
-  goal?: string;
   /** User-authored private note shown and edited from the roster-card hover. */
   note?: string;
   status: StatusKind;
@@ -63,6 +67,12 @@ export interface Agent {
   toolsBlocked?: boolean;
   /** "stop after this step" is set and not withdrawn. Live only. */
   halted?: boolean;
+  /** Live background jobs running under this agent's PTY process tree (card 2282). Not persisted. */
+  jobs?: AgentJob[];
+  /** Latest runaway-guard kill notice for this agent tile (card 2339). Not persisted. */
+  jobKillNotice?: AgentJobKillNotice;
+  /** Why the last Clear jobs from this tile failed (card 2339). Not persisted. */
+  jobClearError?: string;
   action: string;
   progress: number;
   currentStation?: StationKind;
@@ -170,6 +180,8 @@ export interface QueuedMessage {
    *  from, and delivering it afterwards costs a full turn to discover nothing is
    *  there. Declarative (a string, not a closure) so it survives persistQueues. */
   precondition?: 'inbox-nonempty';
+  /** The PTY this text was written for; the drain drops it on any other (checkSession). */
+  forPtyId?: string;
     /** Token count captured when a /compact was enqueued for this agent, carried
    *  through to the point of successful delivery so the "already compacted at
    *  N tokens" latch (see useHive) can be written there instead of at enqueue
@@ -218,6 +230,8 @@ interface State {
    *  is open. Toggled from the title-bar IDE button; a global feature surface,
    *  independent of the per-agent sidebar Files/Git tabs. */
   ideOpen: boolean;
+  /** True while a Steam game scope (app-steam-app*.scope) is active; pauses the office scene render loop. */
+  gamingMode: boolean;
   /** WHICH agent the IDE was opened FOR — set by whoever opens it.
    *
    *  The IDE used to infer its workspace purely from `selectedId`, which is a
@@ -236,6 +250,9 @@ interface State {
    *  Lets the user keep "talking" to a busy agent: messages park here and are
    *  drained to the terminal one-by-one once the agent is free. */
   messageQueues: Record<string, QueuedMessage[]>;
+  /** The gate that last held each agent's queue head in the drain (absent once it sends). */
+  queueHolds: Record<string, QueueHold>;
+  setQueueHold: (agentId: string, hold: QueueHold | undefined) => void;
   /** Per-agent tool-call count this session — a lightweight activity/usage proxy
    *  shown in the command center (interactive sessions don't expose billed $). */
   toolCounts: Record<string, number>;
@@ -261,7 +278,7 @@ interface State {
   /** Put a live agent back to sleep after main shut its PTY down (a new card, a limit
    *  switch): onto the restorable (dormant) list, recipe kept, so a wake starts it
    *  fresh. `rewaking` keeps it on the floor until that wake lands. */
-  sleepAgent: (id: string, opts?: { rewaking?: boolean }) => void;
+  sleepAgent: (id: string, opts?: SleepOptions) => void;
   /** The CLI on `ptyId` exited: drop its live run state (volatile only, not persisted). */
   ptyExited: (ptyId: string) => void;
   /** Permanently forget an archived agent (drops the renderer entry only; the
@@ -304,12 +321,6 @@ interface State {
    *  by Settings on save. */
   hasGroqKey: boolean;
   setHasGroqKey: (has: boolean) => void;
-  /** Mirror of BYOK OpenAI key presence (boolean only — the key lives in the main
-   *  secret broker, never the store). Gates the Realtime Michael voice toggle the
-   *  way hasGroqKey gates the Free Flow mic. Set by App on load via
-   *  window.cth.realtimeHasOpenAiKey(). */
-  hasOpenAiKey: boolean;
-  setHasOpenAiKey: (has: boolean) => void;
   /** Mirror of the active office theme (set by App on config load + by Settings
    *  on switch). OfficeFloor depends on this and rebuilds the scene on change. */
   officeTheme: ThemeId;
@@ -334,7 +345,7 @@ interface State {
   /** Park a message for an agent. Returns nothing; the flush loop delivers it.
    *  `meta.instruction`, when set, is what gets typed into the PTY instead of
    *  `text` (UI/card surfaces still show `text`). */
-    enqueueMessage: (agentId: string, text: string, meta?: { slack?: { channel: string; thread_ts: string }; instruction?: string; precondition?: QueuedMessage['precondition']; compactUsed?: number }) => void;
+    enqueueMessage: (agentId: string, text: string, meta?: { slack?: { channel: string; thread_ts: string }; instruction?: string; precondition?: QueuedMessage['precondition']; compactUsed?: number; forPtyId?: string }) => void;
   /** Drop a single queued message (user removed it, or it was just delivered). */
   removeQueuedMessage: (agentId: string, messageId: string) => void;
   /** "Send now" while floor auto-delivery is paused: marks the message manual
@@ -367,6 +378,7 @@ interface State {
    *  show; omit it only when the caller truly has no specific agent (the IDE
    *  then falls back to the selection and says so in its title). */
   setIdeOpen: (open: boolean, agentId?: string | null) => void;
+  setGamingMode: (active: boolean) => void;
   setIdeInitialFile: (path: string | null) => void;
   setSidebarWidth: (px: number) => void;
   setSidebarTab: (tab: SidebarTab) => void;
@@ -390,7 +402,7 @@ const LS_FOCUS_MODE = 'cth.prefersFocusMode';
 // Fields that are large or transient — not worth persisting across reloads.
 // contextTokens/contextLimit describe a LIVE session; persisting them showed a
 // dead session's context gauge after a restart until the poll caught up.
-type PersistedAgent = Omit<Agent, 'recentAssistantText' | 'recentTextTs' | 'blockReason' | 'contextTokens' | 'contextLimit' | 'liveModel' | 'seedPrompt' | 'toolsBlocked' | 'halted'>;
+type PersistedAgent = Omit<Agent, 'recentAssistantText' | 'recentTextTs' | 'blockReason' | 'contextTokens' | 'contextLimit' | 'liveModel' | 'seedPrompt' | 'toolsBlocked' | 'halted' | 'jobs' | 'jobKillNotice'>;
 
 // ─── The roster mirror ──────────────────────────────────────────────────────
 //
@@ -477,9 +489,9 @@ try {
 } catch { /* not a browser context (unit tests) */ }
 
 function slimAgents(agents: Agent[]): PersistedAgent[] {
-  return agents.map(({ recentAssistantText, recentTextTs, blockReason, contextTokens, contextLimit, liveModel, seedPrompt, ...rest }) => {
-    void recentAssistantText; void recentTextTs; void blockReason; void contextTokens; void contextLimit; void liveModel; void seedPrompt;
-    return rest;
+  return agents.map(({ recentAssistantText, recentTextTs, blockReason, contextTokens, contextLimit, liveModel, seedPrompt, jobs, jobKillNotice, ...rest }) => {
+    void recentAssistantText; void recentTextTs; void blockReason; void contextTokens; void contextLimit; void liveModel; void seedPrompt; void jobs; void jobKillNotice;
+    return withoutLiveControl(rest);
   });
 }
 
@@ -501,7 +513,7 @@ function persistAgents(agents: Agent[], selectedId: string | null): void {
 const VOLATILE_AGENT_FIELDS = new Set<keyof Agent>([
   'status', 'action', 'progress', 'currentStation', 'carrying',
   'recentAssistantText', 'recentTextTs', 'blockReason',
-  'contextTokens', 'contextLimit', 'liveModel', 'lastPrompt'
+  'contextTokens', 'contextLimit', 'liveModel', 'lastPrompt', 'jobs', 'jobKillNotice'
 ]);
 
 function touchesDurableAgentField(patch: Partial<Agent>): boolean {
@@ -515,13 +527,13 @@ function persistedSlice(
   key: string,
   fromFile: unknown[] | undefined
 ): PersistedAgent[] {
-  if (useFileRoster) return Array.isArray(fromFile) ? (fromFile as PersistedAgent[]) : [];
+  if (useFileRoster) return Array.isArray(fromFile) ? (fromFile as PersistedAgent[]).map(withoutLiveControl) : [];
   if (!useLocalFallback) return [];
   try {
     const raw = window.localStorage.getItem(key);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as PersistedAgent[]) : [];
+    return Array.isArray(parsed) ? (parsed as PersistedAgent[]).map(withoutLiveControl) : [];
   } catch {
     return [];
   }
@@ -577,9 +589,9 @@ function persistRestorable(restorable: Agent[]): void {
   // Keeps contextTokens/contextLimit, unlike the other two: a restorable entry
   // is a spawn recipe for a session that has not been re-entered yet, so its
   // last known context size is still meaningful.
-  const slim: PersistedAgent[] = restorable.map(({ recentAssistantText, recentTextTs, blockReason, seedPrompt, ...rest }) => {
-    void recentAssistantText; void recentTextTs; void blockReason; void seedPrompt;
-    return rest;
+  const slim: PersistedAgent[] = restorable.map(({ recentAssistantText, recentTextTs, blockReason, seedPrompt, jobs, jobKillNotice, ...rest }) => {
+    void recentAssistantText; void recentTextTs; void blockReason; void seedPrompt; void jobs; void jobKillNotice;
+    return withoutLiveControl(rest);
   });
   try {
     window.localStorage.setItem(LS_RESTORABLE, JSON.stringify(slim));
@@ -721,11 +733,20 @@ export const useStore = create<State>((set, get) => ({
   prefersFocusMode: initialPrefersFocusMode,
   ideInitialFile: null,
   ideOpen: false,
+  gamingMode: false,
   ideAgentId: null,
   sidebarWidth: initialSidebarWidth,
   sidebarTab: initialSidebarTab,
   godStatus: 'booting',
   messageQueues: initialQueues,
+  queueHolds: {},
+  setQueueHold: (agentId, hold) =>
+    set((s) => {
+      // The drain re-runs on every store change, so an unchanged hold must not write.
+      if (s.queueHolds[agentId] === hold) return s;
+      const { [agentId]: _old, ...rest } = s.queueHolds;
+      return { queueHolds: hold ? { ...rest, [agentId]: hold } : rest };
+    }),
   toolCounts: {},
   bumpToolCount: (id) =>
     set((s) => ({ toolCounts: { ...s.toolCounts, [id]: (s.toolCounts[id] ?? 0) + 1 } })),
@@ -898,25 +919,19 @@ export const useStore = create<State>((set, get) => ({
     }),
   sleepAgent: (id, opts) =>
     set((s) => {
-      const target = s.agents.find((a) => a.id === id);
-      if (!target) return s;
-      const agents = s.agents.filter((a) => a.id !== id);
-      const sleeping: Agent = {
-        ...target,
-        rewaking: opts?.rewaking ? true : undefined,
-        status: 'idle',
-        action: 'dormant',
-        carrying: undefined,
-        currentStation: undefined,
-        seedPrompt: undefined
-      };
-      const restorableAgents = [...s.restorableAgents.filter((a) => a.id !== id), sleeping];
+      const next = sleepFromLists(s, id, opts);
+      if (!next) return s;
+      const { agents, restorableAgents, queueHolds } = next;
+      if (agents === s.agents) {
+        persistRestorable(restorableAgents);
+        return { restorableAgents };
+      }
       const { [id]: _feedGone, ...feeds } = s.feeds;
       const selectedId = s.selectedId === id ? (agents[0]?.id ?? null) : s.selectedId;
       const fullscreenAgentId = refocusAfterRemoval(s.fullscreenAgentId, agents, selectedId);
       persistAgents(agents, selectedId);
       persistRestorable(restorableAgents);
-      return { agents, restorableAgents, feeds, selectedId, fullscreenAgentId };
+      return { agents, restorableAgents, queueHolds, feeds, selectedId, fullscreenAgentId };
     }),
   removeArchivedAgent: (id) =>
     set((s) => {
@@ -973,8 +988,6 @@ export const useStore = create<State>((set, get) => ({
   setFreeflowEnabled: (on) => set({ freeflowEnabled: on }),
   hasGroqKey: false,
   setHasGroqKey: (has) => set({ hasGroqKey: has }),
-  hasOpenAiKey: false,
-  setHasOpenAiKey: (has) => set({ hasOpenAiKey: has }),
   officeTheme: 'office',
   setOfficeTheme: (theme) => set({ officeTheme: theme }),
   webhookTriggers: [],
@@ -1020,9 +1033,11 @@ export const useStore = create<State>((set, get) => ({
         ...(meta?.slack ? { slack: meta.slack } : {}),
         ...(meta?.instruction ? { instruction: meta.instruction } : {}),
         ...(meta?.precondition ? { precondition: meta.precondition } : {}),
+        ...(meta?.forPtyId ? { forPtyId: meta.forPtyId } : {}),
         ...(meta?.compactUsed !== undefined ? { compactUsed: meta.compactUsed } : {})
       };
-      const messageQueues = { ...s.messageQueues, [agentId]: [...(s.messageQueues[agentId] ?? []), msg] };
+      const at = insertIndexFor(queued, trimmed, (t) => isInboxNudge(t) || isWorkStartPrompt(t));
+      const messageQueues = { ...s.messageQueues, [agentId]: [...queued.slice(0, at), msg, ...queued.slice(at)] };
       persistQueues(messageQueues);
       return { messageQueues };
     }),
@@ -1118,6 +1133,7 @@ export const useStore = create<State>((set, get) => ({
   // one left behind would silently win over the selection on the next open from
   // a caller that passes nothing.
   setIdeOpen: (open, agentId) => set({ ideOpen: open, ideAgentId: open ? (agentId ?? null) : null }),
+  setGamingMode: (gamingMode) => set({ gamingMode }),
   setIdeInitialFile: (path) => set({ ideInitialFile: path }),
   setSidebarWidth: (px) => {
     const clamped = Math.min(1200, Math.max(320, Math.round(px)));

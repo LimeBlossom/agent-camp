@@ -55,6 +55,17 @@ export function canDeliverToAgent(
   return ptyQuietMs !== null && ptyQuietMs >= quiesceMs;
 }
 
+/** Which control gate holds queued mail: an interrupt typing its prompt holds everything,
+ *  even a manual "send now"; a paused floor holds all but a manual send. */
+export function queueHoldReason(
+  control: { interruptPending?: boolean; autoDeliveryPaused?: boolean } | null | undefined,
+  manual: boolean
+): 'interrupt' | 'paused' | null {
+  if (control?.interruptPending) return 'interrupt';
+  if (control?.autoDeliveryPaused && !manual) return 'paused';
+  return null;
+}
+
 /** The subset of a QueuedMessage this module needs. Kept structural so the
  *  gate is testable without dragging the store (and zustand) into the test. */
 export interface DeliveryGateMessage {
@@ -62,6 +73,13 @@ export interface DeliveryGateMessage {
 }
 
 export type PreconditionVerdict = 'send' | 'drop';
+
+/** A message written for one CLI session (`forPtyId`) is dropped once the agent runs
+ *  on another: a respawn or engine switch starts fresh, and the text named the old one. */
+export function checkSession(message: { forPtyId?: string }, currentPtyId: string | undefined): PreconditionVerdict {
+  if (message.forPtyId === undefined) return 'send';
+  return message.forPtyId === currentPtyId ? 'send' : 'drop';
+}
 
 /** Re-check a queued message's delivery-time precondition, immediately before it
  *  is typed into a PTY.

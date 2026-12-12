@@ -72,3 +72,10 @@ test('closing time makes any fresh mail due at once, informs included', () => {
   assert.equal(b.inspect([ack], 0).due, false);
   assert.deepEqual(b.inspect([ack], 0, undefined, { closing: true }), { due: true, ids: ['ack'] });
 });
+test('mail the harness marked wake is due at once whatever its act, and covers the passive mail beside it', () => {
+  const refusal = { ...mail('r', 'inform', 'harness'), wake: true };
+  assert.deepEqual(new BossInboxBatch().inspect([mail('p', 'inform'), refusal], 0), { due: true, ids: ['p', 'r'] });
+  assert.equal(new BossInboxBatch().inspect([refusal], 0, { immediateActs: [], immediateSenders: [] }).due, true,
+    'a config that empties the immediate lists cannot silence it');
+  assert.equal(new BossInboxBatch().inspect([{ ...mail('n', 'inform', 'harness'), wake: false }], 0).due, false);
+});

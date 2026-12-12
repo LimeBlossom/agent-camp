@@ -8,7 +8,6 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { mergeRepos } = require('../test-support/merge-repos.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { newlyDismissedAsks, dismissMailBody } = loadTs('src/main/dismissAsk.ts');
@@ -24,7 +23,7 @@ async function floor(t, card = {}) {
   t.after(() => rmTree(home));
   const repo = path.join(home, 'repo');
   fs.mkdirSync(repo);
-  git(repo, 'init', '-q', '-b', 'integration');
+  git(repo, 'init', '-q', '-b', 'lime/local');
   fs.writeFileSync(path.join(repo, 'a.txt'), 'a');
   git(repo, 'add', '.');
   git(repo, 'commit', '-q', '-m', 'base');
@@ -34,7 +33,7 @@ async function floor(t, card = {}) {
   git(wt, 'add', '.');
   git(wt, 'commit', '-q', '-m', 'work');
   const hive = new HiveManager(() => home);
-  hive.setFfMergeDeps({ repos: mergeRepos({ camp: repo }) });
+  hive.setFfMergeDeps({ repos: { Camp: repo } });
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   const shots = path.join(home, 'shots-dismiss');

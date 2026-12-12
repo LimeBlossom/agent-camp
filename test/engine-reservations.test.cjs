@@ -5,7 +5,7 @@ const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 
 const { WORK_KINDS, isWorkKind, workKindError } = loadTs('src/shared/workKind.ts');
-const { applyReservations, parseReservations, reservationKey, expiredReservations } = loadTs('src/shared/reservations.ts');
+const { applyReservations, describeReservation, parseReservations, reservationKey, expiredReservations } = loadTs('src/shared/reservations.ts');
 const { pickAgentEntry } = loadTs('src/main/tierPick.ts');
 const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 const { ReservationExpiryNotices } = loadTs('src/main/reservationExpiry.ts');
@@ -19,7 +19,8 @@ const ladder = [{ provider: 'codex', model: 'gpt-6.2-astra' }, { provider: 'clau
 const run = (entries, reservations, kind, now = NOW) => applyReservations(entries, reservations, kind, now);
 
 test('work kinds are a closed set with a guard', () => {
-  assert.deepEqual([...WORK_KINDS], ['code', 'visual-judgment', 'image-making', 'video', 'splat', 'research']);
+  assert.deepEqual([...WORK_KINDS], ['code', 'visual-judgment', 'image-making', 'video', 'splat', 'research', 'writing', 'design', 'neural-net', 'coverage']);
+  assert.equal(isWorkKind('writing'), true);
   assert.equal(isWorkKind('splat'), true);
   assert.equal(isWorkKind('bogus'), false);
   assert.equal(isWorkKind(undefined), false);
@@ -97,18 +98,6 @@ test('a reservation with no valid kind still reserves the engine for nobody', ()
   assert.deepEqual(run(ladder, out, 'splat').list, [ladder[1]]);
 });
 
-test('a pin beats a reservation that blocks the whole walk', () => {
-  const walk = resolveAgentWalk({
-    tiers: { strong: [ladder[0]], medium: [], light: [] }, agentTier: 'strong', nowMs: NOW,
-    reservations: [codexRes()], kind: 'code'
-  });
-  assert.ok(walk.blocked, 'the reservation leaves nothing on the walk');
-  const pick = pickAgentEntry({ walk, candidateOf: (e) => ({ engine: e.provider, label: e.model }), readings: {}, nowMs: NOW, pin: ladder[0] });
-  assert.deepEqual(pick.entry, ladder[0]);
-  assert.equal(pick.quotaBlocked, false);
-  assert.match(pick.reason, /pinned/);
-});
-
 test('expiredReservations returns only those past until', () => {
   const live = codexRes();
   const dead = codexRes({ until: PAST, model: 'm' });
@@ -172,4 +161,22 @@ test('the retired "visual" kind is refused with the split spelled out, never res
   const r = planTaskMessage({ act: 'task-patch', body: { id: 'a', kind: 'visual' }, sender: 'god', isBoss: true, tasks, now: 'n' });
   assert.equal(r.ok, false);
   assert.match(r.reason, /a visual check is code/i);
+});
+
+test('an antigravity reservation for writing keeps agy for writing and drops it for everything else', () => {
+  const agyLadder = [{ provider: 'antigravity', model: 'gemini-4-neon-medium' }, { provider: 'claude', model: 'claude-opus-5-5' }];
+  const res = parseReservations([{ provider: 'antigravity', kinds: ['writing'], until: UNTIL }]);
+  assert.deepEqual(res[0].kinds, ['writing']);
+  assert.deepEqual(run(agyLadder, res, 'writing').list, agyLadder);
+  for (const kind of ['code', 'research', undefined]) {
+    assert.deepEqual(run(agyLadder, res, kind).list, [agyLadder[1]], String(kind));
+  }
+  assert.equal(describeReservation(res[0]), 'antigravity reserved until 2026-11-26 for writing');
+});
+
+test('the Boss card tools and spawn prompt explain writing as non-art', () => {
+  const { WORK_KIND_GUIDE, ART_WORK_KINDS, workKindError } = loadTs('src/shared/workKind.ts');
+  assert.match(WORK_KIND_GUIDE, /writing is player text/);
+  assert.equal(ART_WORK_KINDS.includes('writing'), false);
+  assert.equal(workKindError('writing'), undefined);
 });

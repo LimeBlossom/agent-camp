@@ -271,6 +271,16 @@ export async function removeWorktree(
   return { ok: false, error: res.error };
 }
 
+/** Removes a worktree only when it has no uncommitted or untracked files; a dirty (or unreadable)
+ *  one is kept, never force-removed, and `kept` says so. */
+export async function removeWorktreeUnlessDirty(
+  cwd: string, wtPath: string
+): Promise<{ ok: boolean; kept?: boolean; error?: string }> {
+  const status = await runGit(wtPath, ['status', '--porcelain']);
+  if (!status.ok || status.stdout.trim().length > 0) return { ok: false, kept: true, error: `${wtPath} has uncommitted files; kept` };
+  return removeWorktree(cwd, wtPath);
+}
+
 /** Does this worktree hold work that must NOT be auto-discarded? `keep` is true if
  *  the working tree is dirty (uncommitted/untracked changes) OR the branch has
  *  commits the base branch doesn't (un-integrated / would-be-PR commits). Ephemeral
@@ -311,32 +321,59 @@ export async function worktreeHasUnintegratedWork(
  *        plain merge, robust even after base advances) OR `git diff base HEAD`
  *        being empty (base's tree equals HEAD's tree: catches a SQUASH merge,
  *        which leaves the original commits unreachable so the ahead-count alone
- *        would never clear).
+ *        would never clear) OR merging HEAD into base changing nothing (a squash
+ *        that landed before base moved on).
  *
  *  Fails SAFE in every other case: a dirty tree, un-integrated commits, OR any
  *  git query we can't run all yield `gc: false` (keep the worktree). This is the
- *  stronger sibling of `worktreeHasUnintegratedWork` — that gate decides whether
+ *  stronger sibling of `worktreeHasUnintegratedWork` - that gate decides whether
  *  to PRESERVE at teardown; this one decides whether a preserved worktree may now
- *  be reclaimed. */
+ *  be reclaimed. `git` runs in the worktree; the leftover scan passes its own.
+ *  `onlyNoise` answers whether a dirty tree holds nothing but regenerable changes. */
 export async function worktreeIsGcSafe(
-  wtPath: string, baseBranch: string
+  wtPath: string, baseBranch: string, git: GitRunner = runnerIn(wtPath), onlyNoise?: () => Promise<boolean>
 ): Promise<{ gc: boolean; detail: string }> {
-  // (1) Clean tree?
-  const status = await runGit(wtPath, ['status', '--porcelain']);
-  if (!status.ok) return { gc: false, detail: 'status query failed' };
-  if (status.stdout.trim().length > 0) return { gc: false, detail: 'working tree dirty' };
-  // (2a) HEAD fully reachable from base (ahead == 0)?
-  const rl = await runGit(wtPath, ['rev-list', '--count', `${baseBranch}..HEAD`]);
-  if (rl.ok) {
-    const n = parseInt(rl.stdout.trim(), 10);
-    if (Number.isFinite(n) && n === 0) return { gc: true, detail: `clean + 0 commits ahead of ${baseBranch}` };
-  }
-  // (2b) base tree identical to HEAD tree (squash-merge / equivalent content)?
-  // `git diff --quiet <base> HEAD` → exit 0 (ok) means NO differences.
-  const diff = await runGit(wtPath, ['diff', '--quiet', baseBranch, 'HEAD']);
-  if (diff.ok) return { gc: true, detail: `clean + tree identical to ${baseBranch} (integrated/squashed)` };
-  // Either there are real un-integrated commits, or a query failed → keep.
-  return { gc: false, detail: `clean but content not yet in ${baseBranch}` };
+  const status = await git(['status', '--porcelain']);
+  if (status === null) return { gc: false, detail: 'status query failed' };
+  if (status.trim().length > 0 && !(await onlyNoise?.())) return { gc: false, detail: 'working tree dirty' };
+  const integrated = await integratedInto(git, baseBranch);
+  return integrated.ok
+    ? { gc: true, detail: `clean + ${integrated.detail}` }
+    : { gc: false, detail: `clean but content not yet in ${baseBranch}` };
+}
+
+/** git with `args`: stdout, or null when it exits non-zero. */
+export type GitRunner = (args: string[]) => Promise<string | null>;
+
+const runnerIn = (cwd: string): GitRunner => async (args) => {
+  const r = await runGit(cwd, args);
+  return r.ok ? r.stdout : null;
+};
+
+/** Whether HEAD's content is already in `base`: reachable from it, the same tree, or
+ *  merging HEAD into base would change nothing. A failed query counts as not integrated. */
+export async function integratedInto(git: GitRunner, base: string): Promise<{ ok: boolean; detail: string }> {
+  const ahead = await git(['rev-list', '--count', `${base}..HEAD`]);
+  if (ahead !== null && parseInt(ahead.trim(), 10) === 0) return { ok: true, detail: `0 commits ahead of ${base}` };
+  // `diff --quiet` exits 0 only when the trees match.
+  if ((await git(['diff', '--quiet', base, 'HEAD'])) !== null) return { ok: true, detail: `tree identical to ${base} (integrated/squashed)` };
+  const mergedTree = (await git(['merge-tree', '--write-tree', base, 'HEAD']))?.split('\n')[0]?.trim();
+  const baseTree = (await git(['rev-parse', `${base}^{tree}`]))?.trim();
+  if (mergedTree && baseTree && mergedTree === baseTree) return { ok: true, detail: `merging into ${base} changes nothing (squash landed)` };
+  if (await patchesContainedIn(git, base)) return { ok: true, detail: `every commit's patch is already in ${base} (copied onto another branch that landed)` };
+  return { ok: false, detail: `content not yet in ${base}` };
+}
+
+/** Whether every commit of HEAD that `base` lacks has a patch-identical commit in `base`
+ *  (`git cherry` marks each '-'): a tests-first handoff copied onto the implementer's
+ *  branch. A merge commit has no single patch, so any one counts as not contained. */
+export async function patchesContainedIn(git: GitRunner, base: string): Promise<boolean> {
+  const merges = await git(['rev-list', '--count', '--merges', `${base}..HEAD`]);
+  if (merges === null || parseInt(merges.trim(), 10) !== 0) return false;
+  const cherry = await git(['cherry', base, 'HEAD']);
+  if (cherry === null) return false;
+  const lines = cherry.split('\n').map((l) => l.trim()).filter(Boolean);
+  return lines.length > 0 && lines.every((l) => l.startsWith('- '));
 }
 
 // ─── v0.3.4: history / compare / checkout plumbing (git visualization) ───────

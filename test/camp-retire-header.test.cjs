@@ -40,7 +40,7 @@ test('step 2: useRetireAgent module exists at src/renderer/src/hooks/useRetireAg
   assert.ok(hasHook || hasHelper, 'useRetireAgent.ts must export useRetireAgent or retireAgent');
 });
 
-test('step 1 & 2: retire flow prompts with open cards list and archives on confirm', async () => {
+test('retire flow lists open cards and refuses until they are reassigned or finished', async () => {
   const hookPath = path.join(ROOT, 'src/renderer/src/hooks/useRetireAgent.ts');
   assert.ok(fs.existsSync(hookPath), 'src/renderer/src/hooks/useRetireAgent.ts must exist');
   const mod = loadTs('src/renderer/src/hooks/useRetireAgent.ts');
@@ -99,7 +99,7 @@ test('step 1 & 2: retire flow prompts with open cards list and archives on confi
         archiveAgent: mockArchiveAgent
       }
     );
-    assert.equal(res, true);
+    assert.equal(res, false);
   } else {
     // If exposed as hook only, invoke with mocked global/window
     const prevWindow = global.window;
@@ -117,17 +117,19 @@ test('step 1 & 2: retire flow prompts with open cards list and archives on confi
   }
 
   assert.equal(confirmPrompt, expectedPrompt, 'Confirm dialog must include agent name and open cards');
-  assert.equal(archivedId, 'sprout-id', 'window.cth.hiveSetArchived must be called with agent id and true');
-  assert.equal(storeArchivedId, 'sprout-id', 'store archiveAgent must be called to update renderer state');
+  assert.equal(archivedId, null, 'open cards must be reassigned or finished before archive');
+  assert.equal(storeArchivedId, null, 'renderer state must not archive an agent with open cards');
 });
 
-test('step 1 & 2: retire flow prompts with standard confirm when no cards are open', async () => {
+test('retire flow includes blocked cards in its review prompt', async () => {
   const hookPath = path.join(ROOT, 'src/renderer/src/hooks/useRetireAgent.ts');
   assert.ok(fs.existsSync(hookPath), 'src/renderer/src/hooks/useRetireAgent.ts must exist');
   const mod = loadTs('src/renderer/src/hooks/useRetireAgent.ts');
 
   const en = JSON.parse(read('src/renderer/src/i18n/locales/en.json'));
-  const expectedPrompt = en.commandCenter.retireConfirm.replace('{{name}}', 'DormantBee');
+  const expectedPrompt = en.commandCenter.retireConfirmOpenCards
+    .replaceAll('{{name}}', 'DormantBee')
+    .replace('{{cards}}', 'card-blocked');
 
   let confirmPrompt = null;
   let archivedId = null;
@@ -154,6 +156,11 @@ test('step 1 & 2: retire flow prompts with standard confirm when no cards are op
     if (key === 'commandCenter.retireConfirm') {
       return en.commandCenter.retireConfirm.replace('{{name}}', opts?.name ?? '');
     }
+    if (key === 'commandCenter.retireConfirmOpenCards') {
+      return en.commandCenter.retireConfirmOpenCards
+        .replaceAll('{{name}}', opts?.name ?? '')
+        .replace('{{cards}}', opts?.cards ?? '');
+    }
     return key;
   };
 
@@ -168,7 +175,7 @@ test('step 1 & 2: retire flow prompts with standard confirm when no cards are op
         archiveAgent: () => {}
       }
     );
-    assert.equal(res, true);
+    assert.equal(res, false);
   } else {
     const prevWindow = global.window;
     global.window = { cth: mockCth, confirm: mockConfirm };
@@ -180,17 +187,17 @@ test('step 1 & 2: retire flow prompts with standard confirm when no cards are op
     }
   }
 
-  assert.equal(confirmPrompt, expectedPrompt, 'Confirm dialog must use standard retireConfirm without open cards');
-  assert.equal(archivedId, 'dormant-bee');
+  assert.equal(confirmPrompt, expectedPrompt, 'Blocked cards must be named for review');
+  assert.equal(archivedId, null, 'blocked work must be reassigned or completed before retirement');
 });
 
-test('step 1 & 2: retire flow falls back gracefully when hiveTasks fails', async () => {
+test('retire flow refuses when hiveTasks fails so unreviewed work cannot be stranded', async () => {
   const hookPath = path.join(ROOT, 'src/renderer/src/hooks/useRetireAgent.ts');
   assert.ok(fs.existsSync(hookPath), 'src/renderer/src/hooks/useRetireAgent.ts must exist');
   const mod = loadTs('src/renderer/src/hooks/useRetireAgent.ts');
 
   const en = JSON.parse(read('src/renderer/src/i18n/locales/en.json'));
-  const expectedPrompt = en.commandCenter.retireConfirm.replace('{{name}}', 'OfflineAgent');
+  const expectedPrompt = en.commandCenter.retireTasksUnavailable.replace('{{name}}', 'OfflineAgent');
 
   let confirmPrompt = null;
   let archivedId = null;
@@ -207,6 +214,9 @@ test('step 1 & 2: retire flow falls back gracefully when hiveTasks fails', async
     if (key === 'commandCenter.retireConfirm') {
       return en.commandCenter.retireConfirm.replace('{{name}}', opts?.name ?? '');
     }
+    if (key === 'commandCenter.retireTasksUnavailable') {
+      return en.commandCenter.retireTasksUnavailable.replace('{{name}}', opts?.name ?? '');
+    }
     return key;
   };
 
@@ -221,7 +231,7 @@ test('step 1 & 2: retire flow falls back gracefully when hiveTasks fails', async
         archiveAgent: () => {}
       }
     );
-    assert.equal(res, true);
+    assert.equal(res, false);
   } else {
     const prevWindow = global.window;
     global.window = {
@@ -236,8 +246,8 @@ test('step 1 & 2: retire flow falls back gracefully when hiveTasks fails', async
     }
   }
 
-  assert.equal(confirmPrompt, expectedPrompt, 'Falls back to standard confirm prompt without open cards list on error');
-  assert.equal(archivedId, 'offline-id');
+  assert.equal(confirmPrompt, expectedPrompt, 'Explains that task list access is required before retirement');
+  assert.equal(archivedId, null, 'must not archive when task status cannot be checked');
 });
 
 test('step 1 & 2: retire cancels cleanly when user declines confirmation', async () => {

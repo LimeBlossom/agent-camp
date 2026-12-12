@@ -34,6 +34,18 @@ export function preferredAgentRole(
   return isGod ? 'orchestrator (boss)' : 'agent';
 }
 
+/** The role a tests-only writer carries ("Unit Test Developer"): its tests go to another implementer. */
+export function isTestsOnlyRole(role: string | undefined | null): boolean {
+  return /unit test/i.test(role ?? '');
+}
+
+export type TestsThen = 'implement' | 'handoff';
+
+/** The `then` of a testsReady, derived from the sender's role (card 2172): an implementer continues on its own card ("implement"); a tests-only writer hands off ("handoff"). */
+export function testsReadyThen(role: string | undefined | null): TestsThen {
+  return isTestsOnlyRole(role) ? 'handoff' : 'implement';
+}
+
 /** Role to send on spawn/restart. Omit a transient roster caption so the hive
  *  registry can keep the last real hire role. */
 export function roleForHiveSpawn(agent: {

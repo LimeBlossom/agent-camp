@@ -62,7 +62,7 @@ const normName = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]/g, ''
  *  - an absolute path in a task's text resolves to the repo holding it;
  *  - a task's `project` label matches a repo that is a direct child of a project dir
  *    by name, ignoring case and punctuation ("SphereSurvivors" finds Sphere-Survivors/).
- * Labels that name no folder (e.g. "Alpha" for BetaGame) resolve to nothing.
+ * Labels that name no folder (e.g. "WWR" for GravityTactics) resolve to nothing.
  */
 export function taskRepoRoots(tasks: Array<{ text: string; project?: string }>, projectDirs: string[]): string[] {
   const roots = projectDirs.map((d) => resolve(d));

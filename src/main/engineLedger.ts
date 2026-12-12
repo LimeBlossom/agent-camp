@@ -4,6 +4,8 @@
  * it; index.ts writes the result to engine-ledger-summary.md and the workers tab shows it.
  */
 
+import { ENGINE_FULL_PERCENT } from './engineChoice';
+
 export interface EngineLedgerRow {
   /** Engine label: provider, model when set, whether the ladder or a name picked it, and
    *  the request's difficulty when it had one. */
@@ -88,4 +90,63 @@ export function ledgerSummaryMarkdown(text: string, nowMs: number): string {
     ledgerTable(all),
     ''
   ].join('\n');
+}
+
+/** An engine whose workers get reaped this often, over at least REAPED_MIN_RUNS runs, stands out. */
+const REAPED_MIN_RUNS = 3;
+const REAPED_SHARE = 0.5;
+const WEEK_MS = 7 * 86_400_000;
+
+export interface EngineLedgerAskInput {
+  /** Usage percent per engine id now, or an EngineReading-shaped {percent}. */
+  readings?: Record<string, number | { percent?: number } | undefined>;
+  /** A previous engine-ledger ask is still unanswered. */
+  openAskExists?: boolean;
+  /** The engines the default walk offers, each with its provider and model for matching ledger rows. */
+  ladder?: readonly (string | { id: string; provider?: string; model?: string })[];
+}
+
+export type EngineLedgerAsk =
+  | { action: 'skip' }
+  | { action: 'result'; questionMd: string }
+  | { action: 'decision'; questionMd: string; answers: string[] };
+
+/** The weekly engine ask Camp files itself (card 2235): skip while the last one is open, a
+ *  one-line result for an empty week, a decision when something stands out, else a result. */
+export function engineLedgerAsk(text: string, nowMs: number, input: EngineLedgerAskInput = {}): EngineLedgerAsk {
+  if (input.openAskExists) return { action: 'skip' };
+  const week = summarizeLedger(text, nowMs - WEEK_MS);
+  if (!week.length) return { action: 'result', questionMd: 'No temporary workers ran this week.' };
+  const table = ledgerTable(week);
+  const standout = standsOut(week, input);
+  if (!standout) return { action: 'result', questionMd: `**Nothing stands out.**\n\n${table}` };
+  return {
+    action: 'decision',
+    questionMd: `**${standout}**\n\n${table}\n\nChange the engine order or the ${ENGINE_FULL_PERCENT}% cutoff? Keep or Change.`,
+    answers: ['Keep', 'Change']
+  };
+}
+
+function standsOut(week: readonly EngineLedgerRow[], input: EngineLedgerAskInput): string | null {
+  for (const r of week) {
+    const reaped = Object.entries(r.outcomes).filter(([o]) => o.startsWith('reaped')).reduce((n, [, c]) => n + c, 0);
+    if (r.runs >= REAPED_MIN_RUNS && reaped / r.runs >= REAPED_SHARE) return `${r.engine}: ${reaped} of ${r.runs} workers were reaped this week.`;
+  }
+  for (const l of input.ladder ?? []) {
+    const e = typeof l === 'string' ? { id: l } : l;
+    const runs = week.filter((r) => rowIsEngine(r.engine, e)).reduce((n, r) => n + r.runs, 0);
+    if (!runs) return `${e.id} is in the default order but ran no workers this week.`;
+  }
+  for (const [id, v] of Object.entries(input.readings ?? {})) {
+    const pct = typeof v === 'number' ? v : v?.percent;
+    if (typeof pct === 'number' && pct >= ENGINE_FULL_PERCENT) return `${id} is at ${Math.round(pct)}% of its usage now.`;
+  }
+  return null;
+}
+
+/** A row's label starts with its provider and carries "(model)" when the start named one. */
+function rowIsEngine(label: string, e: { id: string; provider?: string; model?: string }): boolean {
+  const provider = e.provider ?? e.id;
+  if (!label.startsWith(`${provider} `) && !label.startsWith(`${provider}(`)) return false;
+  return !e.model || label.includes(`(${e.model})`);
 }

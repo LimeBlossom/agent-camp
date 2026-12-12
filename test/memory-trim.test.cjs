@@ -12,13 +12,16 @@ const { spawnSync } = require('node:child_process');
 const { trimMemoryDigest, trimMemoryFile } = loadTs('src/main/memoryTrim.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 
-test('H2-first oversized digest terminates within a bounded child process', () => {
+test('H2-first oversized digest terminates within a bounded child process', async () => {
+  // spawnSync times the child from the loop's cached clock. This file's top-level loadTs of hive.ts blocks the loop for
+  // seconds under a loaded full suite, so a 30 s timeout fired after ~2 s (card 1924). Let the loop refresh its clock first.
+  await new Promise((resolve) => setImmediate(resolve));
   const child = spawnSync(process.execPath, ['-e', `
     const { trimMemoryDigest } = require(${JSON.stringify(path.join(__dirname, '..', 'test-support', 'load-ts.cjs'))})('src/main/memoryTrim.ts');
     const original = '## Rules\\n' + 'x'.repeat(8000);
     const result = trimMemoryDigest(original, 8000);
     process.stdout.write(JSON.stringify({ original, result }));
-  `], { timeout: 2000, killSignal: 'SIGKILL', encoding: 'utf8', maxBuffer: 128 * 1024 });
+  `], { timeout: 60_000, killSignal: 'SIGKILL', encoding: 'utf8', maxBuffer: 128 * 1024 });
   assert.equal(child.error, undefined, `child must finish rather than hang: ${child.error?.message}; stderr: ${child.stderr}`);
   assert.equal(child.status, 0, child.stderr);
   const { original, result } = JSON.parse(child.stdout);

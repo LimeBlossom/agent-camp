@@ -7,8 +7,8 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const filedDigest = require('../test-support/boss-digest.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { mergeRepos } = require('../test-support/merge-repos.cjs');
 
 const {
   runOpsStandup,
@@ -16,7 +16,7 @@ const {
   standupTaskFingerprint
 } = loadTs('src/main/standupGate.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
-const { AWAITING_MERGE } = loadTs('src/main/taskPatch.ts');
+const { AWAITING_MERGE } = loadTs('src/main/mergeNote.ts');
 
 const git = (...args) => {
   const r = spawnSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], {
@@ -264,18 +264,22 @@ test('Item 3: after successful auto-merge, card notes replaces awaiting boss mer
   await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
 
+  // Card 3987: a WWR merge waits on Camp's suite; stub it green.
+  hive.gtSuiteRunner = async () => ({ ok: true, line: 'wwr gate green' });
   hive.setFfMergeDeps({
-    repos: mergeRepos({ beta: mainRepo, gamma: mainRepo })
+    repos: { GT: mainRepo, HoHo: mainRepo }
   });
 
   hive.writeTasks([
     {
-      id: 'alpha-task-merge-notes',
-      title: 'Fix Alpha spider',
+      id: 'wwr-task-merge-notes',
+      title: 'Fix WWR spider',
       assignee: 'w1',
       status: 'doing',
-      project: 'Alpha',
-      brief: 'Alpha spider fixed'
+      project: 'WWR',
+      brief: 'WWR spider fixed',
+      branch: 'worker/feature-1',
+      steps: [{ title: 'work', kind: 'code' }]
     }
   ]);
 
@@ -285,21 +289,22 @@ test('Item 3: after successful auto-merge, card notes replaces awaiting boss mer
     JSON.stringify({
       to: 'boss',
       act: 'done',
-      subject: 'alpha-task-merge-notes done',
+      subject: 'wwr-task-merge-notes done',
       body: 'Branch worker/feature-1 (worktree ' + wt + ')\nSpiderTests verbatim: Passed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31'
     })
   );
 
-  hive.routeOnce();
+  await hive.routeSettled();
+  await hive.campSuiteQueue; await hive.routeSettled(); await hive.flushWrites();
 
   // 1. Main repo fast-forwarded
   const headAfter = git('-C', mainRepo, 'rev-parse', 'HEAD');
   assert.notEqual(headAfter, headBefore);
 
-  // 2. Card is blocked
-  const card = hive.tasks().tasks.find((x) => x.id === 'alpha-task-merge-notes');
+  // 2. Card is no longer awaiting merge (still open for Boss close, not blocked)
+  const card = hive.tasks().tasks.find((x) => x.id === 'wwr-task-merge-notes');
   assert.ok(card, 'card must exist');
-  assert.equal(card.status, 'blocked');
+  assert.notEqual(card.status, 'done');
 
   // 3. 'awaiting boss merge' note is replaced by 'merged <sha> into <target>'
   assert.equal(AWAITING_MERGE.test(card.notes ?? ''), false, `card notes should not contain 'awaiting boss merge', got: ${card.notes}`);
@@ -310,7 +315,7 @@ test('Item 3: after successful auto-merge, card notes replaces awaiting boss mer
   // 4. Card no longer counts in standupProblems merge backlog
   const fleet = { agents: [{ id: 'god', isGod: true }, { id: 'w1' }] };
   const problems = standupProblems(fleet, hive.tasks());
-  assert.equal(problems.some((p) => p.includes('alpha-task-merge-notes')), false, 'merged card must not count in standupProblems');
+  assert.equal(problems.some((p) => p.includes('wwr-task-merge-notes')), false, 'merged card must not count in standupProblems');
 });
 
 test('Item 3: auto-merge replaces existing worker awaiting-boss-merge notes and preserves other lines', async (t) => {
@@ -324,19 +329,23 @@ test('Item 3: auto-merge replaces existing worker awaiting-boss-merge notes and 
   await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
 
+  // Card 3987: a WWR merge waits on Camp's suite; stub it green.
+  hive.gtSuiteRunner = async () => ({ ok: true, line: 'wwr gate green' });
   hive.setFfMergeDeps({
-    repos: mergeRepos({ beta: mainRepo, gamma: mainRepo })
+    repos: { GT: mainRepo, HoHo: mainRepo }
   });
 
   hive.writeTasks([
     {
-      id: 'alpha-task-preserve',
+      id: 'wwr-task-preserve',
       title: 'Fix spider preserve notes',
       assignee: 'w1',
       status: 'blocked',
       notes: '11-19 w1: tests passing 10/10\nawaiting boss merge',
-      project: 'Alpha',
-      brief: 'Alpha spider fixed'
+      project: 'WWR',
+      brief: 'WWR spider fixed',
+      branch: 'worker/feature-1',
+      steps: [{ title: 'work', kind: 'code' }]
     }
   ]);
 
@@ -346,17 +355,18 @@ test('Item 3: auto-merge replaces existing worker awaiting-boss-merge notes and 
     JSON.stringify({
       to: 'boss',
       act: 'done',
-      subject: 'alpha-task-preserve done',
+      subject: 'wwr-task-preserve done',
       body: 'Branch worker/feature-1 (worktree ' + wt + ')\nSpiderTests verbatim: Passed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31'
     })
   );
 
-  hive.routeOnce();
+  await hive.routeSettled();
+  await hive.campSuiteQueue; await hive.routeSettled(); await hive.flushWrites();
 
   const headAfter = git('-C', mainRepo, 'rev-parse', 'HEAD');
   assert.notEqual(headAfter, headBefore);
 
-  const card = hive.tasks().tasks.find((x) => x.id === 'alpha-task-preserve');
+  const card = hive.tasks().tasks.find((x) => x.id === 'wwr-task-preserve');
   assert.ok(card);
   assert.equal(AWAITING_MERGE.test(card.notes ?? ''), false);
   assert.match(String(card.notes ?? ''), /tests passing 10\/10/);
@@ -372,7 +382,7 @@ test('Item 4: standupProblems excludes blocked cards awaiting merge if latest hu
       {
         id: 'card-unanswered',
         status: 'blocked',
-        notes: 'worker finished; awaiting boss merge',
+        review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'worker finished; awaiting boss merge',
         assignee: 'w1',
         humanQA: [
           { q: 'Should this be merged into staging or master?', askedAt: '2026-11-19T20:00:00Z' }
@@ -381,7 +391,7 @@ test('Item 4: standupProblems excludes blocked cards awaiting merge if latest hu
       {
         id: 'card-answered',
         status: 'blocked',
-        notes: 'worker finished; awaiting boss merge',
+        review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'worker finished; awaiting boss merge',
         assignee: 'w1',
         humanQA: [
           { q: 'Approve merge?', askedAt: '2026-11-19T20:00:00Z', a: 'approved', answeredAt: '2026-11-19T20:30:00Z' }
@@ -390,7 +400,7 @@ test('Item 4: standupProblems excludes blocked cards awaiting merge if latest hu
       {
         id: 'card-no-qa',
         status: 'blocked',
-        notes: 'awaiting boss merge',
+        review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge',
         assignee: 'w1'
       }
     ]
@@ -398,8 +408,8 @@ test('Item 4: standupProblems excludes blocked cards awaiting merge if latest hu
 
   const problems = standupProblems(fleet, tasks);
   assert.ok(!problems.some((p) => p.includes('card-unanswered')), 'card with unanswered humanQA must NOT count as awaiting boss merge in standupProblems');
-  assert.ok(problems.some((p) => p.includes('card-answered') && p.includes('awaiting boss merge')), 'card with answered humanQA MUST count as awaiting boss merge');
-  assert.ok(problems.some((p) => p.includes('card-no-qa') && p.includes('awaiting boss merge')), 'card with no humanQA MUST count as awaiting boss merge');
+  assert.ok(problems.some((p) => p.includes('card-answered') && p.includes('in review, not merged')), 'card with answered humanQA MUST count as awaiting boss merge');
+  assert.ok(problems.some((p) => p.includes('card-no-qa') && p.includes('in review, not merged')), 'card with no humanQA MUST count as awaiting boss merge');
 });
 
 test('Item 4: standupProblems follows the latest humanQA entry when multiple entries exist', () => {
@@ -409,7 +419,7 @@ test('Item 4: standupProblems follows the latest humanQA entry when multiple ent
       {
         id: 'c-multi-unanswered',
         status: 'blocked',
-        notes: 'awaiting boss merge',
+        review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge',
         humanQA: [
           { q: 'First question?', a: 'first answer', answeredAt: '2026-11-19T19:00:00Z' },
           { q: 'Follow-up question?', askedAt: '2026-11-19T20:00:00Z' }
@@ -418,7 +428,7 @@ test('Item 4: standupProblems follows the latest humanQA entry when multiple ent
       {
         id: 'c-multi-answered',
         status: 'blocked',
-        notes: 'awaiting boss merge',
+        review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge',
         humanQA: [
           { q: 'First question?', askedAt: '2026-11-19T18:00:00Z' },
           { q: 'Second question?', a: 'second answer', answeredAt: '2026-11-19T20:00:00Z' }
@@ -428,6 +438,73 @@ test('Item 4: standupProblems follows the latest humanQA entry when multiple ent
   };
 
   const problems = standupProblems(fleet, tasks);
-  assert.ok(!problems.some((p) => p.includes('c-multi-unanswered')), 'latest unanswered question must count as waiting on the human, not merge backlog');
-  assert.ok(problems.some((p) => p.includes('c-multi-answered') && p.includes('awaiting boss merge')), 'latest answered question counts as awaiting boss merge');
+  assert.ok(!problems.some((p) => p.includes('c-multi-unanswered')), 'latest unanswered question must count as waiting on Lime, not merge backlog');
+  assert.ok(problems.some((p) => p.includes('c-multi-answered') && p.includes('in review, not merged')), 'latest answered question counts as awaiting boss merge');
+});
+
+test('Item 3b: a successful auto-merge tells the Boss the sha and target, so a merged card never reads as unmerged', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-auto-merge-boss-'));
+  t.after(() => rmTree(home));
+
+  const { mainRepo, wt } = makeRepos(t);
+  const headBefore = git('-C', mainRepo, 'rev-parse', 'HEAD');
+
+  const hive = new HiveManager(() => home);
+  await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
+  await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
+  // Card 3987: a WWR merge waits on Camp's suite; stub it green.
+  hive.gtSuiteRunner = async () => ({ ok: true, line: 'wwr gate green' });
+  hive.setFfMergeDeps({ repos: { GT: mainRepo, HoHo: mainRepo } });
+  hive.writeTasks([{ id: 'wwr-task-boss-notice', title: 'Fix WWR spider', assignee: 'w1', status: 'doing', project: 'WWR', brief: 'WWR spider fixed',
+      branch: 'worker/feature-1',
+      steps: [{ title: 'work', kind: 'code' }] }]);
+
+  const out = path.join(home, 'hive', 'agents', 'w1', 'outbox');
+  fs.writeFileSync(path.join(out, 'done.json'), JSON.stringify({
+    to: 'boss',
+    act: 'done',
+    subject: 'wwr-task-boss-notice done',
+    body: 'Branch worker/feature-1 (worktree ' + wt + ')\nSpiderTests verbatim: Passed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31'
+  }));
+  await hive.routeSettled();
+  await hive.campSuiteQueue; await hive.routeSettled(); await hive.flushWrites();
+
+  const headAfter = git('-C', mainRepo, 'rev-parse', 'HEAD');
+  assert.notEqual(headAfter, headBefore, 'the auto-merge advanced the target');
+  const shortSha = headAfter.slice(0, 8);
+  // Card 2396: the card's close waits on the worker's paperwork, so the notice is a digest line, filed in inbox/.done.
+  const notice = [...hive.inbox('god'), ...filedDigest(hive, 'god')].find((m) => /auto-merged/i.test(m.subject ?? '') && (m.subject ?? '').includes('wwr-task-boss-notice'));
+  assert.ok(notice, `the Boss got no auto-merged notice; inbox: ${JSON.stringify(hive.inbox('god').map((m) => m.subject))}`);
+  // Card 1847: the short sha and the exact target are each checked; an alternation would pass on either one alone.
+  const body = String(notice.body ?? '');
+  assert.ok(body.includes(headAfter), `the notice names the full merged sha ${headAfter}: ${body}`);
+  assert.ok(body.includes(shortSha), `the notice names the short sha ${shortSha}: ${body}`);
+  assert.match(body, /merged into master\b/, 'the notice names the exact target master');
+});
+
+test('Item 3c: a card whose notes already say awaiting boss merge is rewritten to merged when the auto-merge lands, whatever its status', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-auto-merge-notes2-'));
+  t.after(() => rmTree(home));
+  const { mainRepo, wt } = makeRepos(t);
+  const hive = new HiveManager(() => home);
+  await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
+  await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
+  // Card 3987: a WWR merge waits on Camp's suite; stub it green.
+  hive.gtSuiteRunner = async () => ({ ok: true, line: 'wwr gate green' });
+  hive.setFfMergeDeps({ repos: { GT: mainRepo, HoHo: mainRepo } });
+  hive.writeTasks([{ id: 'wwr-task-notes-open', title: 'Fix WWR spider', assignee: 'w1', status: 'doing', project: 'WWR', brief: 'WWR spider fixed',
+      branch: 'worker/feature-1',
+      steps: [{ title: 'work', kind: 'code' }], notes: 'worker progress: awaiting boss merge' }]);
+  const out = path.join(home, 'hive', 'agents', 'w1', 'outbox');
+  fs.writeFileSync(path.join(out, 'done.json'), JSON.stringify({
+    to: 'boss',
+    act: 'done',
+    subject: 'wwr-task-notes-open done',
+    body: 'Branch worker/feature-1 (worktree ' + wt + ')\nSpiderTests verbatim: Passed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31'
+  }));
+  await hive.routeSettled();
+  await hive.campSuiteQueue; await hive.routeSettled(); await hive.flushWrites();
+  const card = hive.tasks().tasks.find((x) => x.id === 'wwr-task-notes-open');
+  assert.doesNotMatch(String(card.notes ?? ''), /awaiting\b.*?\bmerge/i, `stale awaiting note survived the merge: ${card.notes}`);
+  assert.match(String(card.notes ?? ''), /merged\s+[0-9a-f]{8}\s+into\s+master/i);
 });

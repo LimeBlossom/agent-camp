@@ -1,0 +1,111 @@
+import { cardSteps, stepsError } from './cardSteps';
+import type { OpenCard } from './openCards';
+
+export interface PoolCard extends OpenCard {
+  assignment?: unknown;
+  preferredAssignee?: unknown;
+  claimId?: unknown;
+  claimedAt?: unknown;
+  claimStartedAt?: unknown;
+  project?: unknown;
+  kind?: unknown;
+  lane?: unknown;
+  engine?: unknown;
+  steps?: unknown;
+  needs?: unknown;
+  netAllow?: unknown;
+  approvalRequired?: unknown;
+  approveAction?: unknown;
+  reviewPassed?: unknown;
+  humanQA?: unknown;
+  heldAnswer?: unknown;
+  backloggedAt?: unknown;
+  supersededBy?: unknown;
+}
+
+export type PoolKind = 'code' | 'research' | 'neural-net';
+const generic = (kind: unknown): kind is PoolKind => kind === 'code' || kind === 'research' || kind === 'neural-net';
+
+/** A step with no kind is the default 'work' step and counts as code, like a card with no kind. */
+export const stepKind = (step: { kind?: unknown }): unknown => step.kind ?? 'code';
+
+export function poolKinds(card: PoolCard): PoolKind[] {
+  if (card.kind != null && !generic(card.kind)) return [];
+  if (card.steps != null && stepsError(card.steps)) return [];
+  const kinds = cardSteps(card).map(stepKind);
+  return kinds.every(generic) ? kinds : [];
+}
+
+/** `closing` is a patch that closes the card (status done) or supersedes it: the card leaves the pool's work, so the
+ *  manual-assignment rule does not apply to it (card 3064). The project and kind checks still do. */
+export function poolWorkError(card: PoolCard, closing = false): string | undefined {
+  if (typeof card.project !== 'string' || !card.project.trim()) return 'A pool card needs a project.';
+  if (!poolKinds(card).length) return 'Pool cards require generic code, research or neural-net across all steps.';
+  // approvalRequired and needs do not keep a card out of the pool (card 1838): approvalRequired only holds the
+  // merge for Lime, and needs are matched to a worker's capability list. A branch someone already owns
+  // (approveAction, reviewPassed) and host lists (netAllow) stay a manual choice.
+  if (!closing && (card.approveAction || card.reviewPassed ||
+      (card.needs != null && !Array.isArray(card.needs)) ||
+      (card.netAllow != null && (!Array.isArray(card.netAllow) || card.netAllow.length)))) {
+    return 'Cards with an approve action, a passed review or a network allow list need manual assignment.';
+  }
+}
+
+const REQUEUE_NOTE = /re-queued to pool: (\S+) (?:not free|unavailable)/g;
+
+/** The worker a card last sat with: its assignee, else the last "re-queued to pool: X" note, else its preferred assignee. */
+export function previousAssignee(card: PoolCard & { notes?: unknown }): string {
+  if (typeof card.assignee === 'string' && card.assignee) return card.assignee;
+  const notes = typeof card.notes === 'string' ? [...card.notes.matchAll(REQUEUE_NOTE)] : [];
+  if (notes.length) return notes[notes.length - 1][1];
+  return typeof card.preferredAssignee === 'string' ? card.preferredAssignee : '';
+}
+
+/** A card with a step kind that is not generic (video, visual-judgment, ...) needs a chosen worker, not the pool. */
+export function needsChosenWorker(card: PoolCard): boolean {
+  if (card.steps != null && stepsError(card.steps)) return false;
+  if (card.kind != null && !generic(card.kind) && typeof card.kind === 'string') return true;
+  return cardSteps(card).some((step) => !generic(stepKind(step)));
+}
+
+/** The capabilities a worker is configured for; undefined when the worker is not modelled (a manual assignee outside the pool config). */
+export type WorkerNeedsLookup = (id: string) => readonly string[] | undefined;
+
+/** False only when the worker is modelled and lacks a capability (unity, network, chrome) the card needs. */
+function workerHasNeeds(card: PoolCard, id: string, lookup?: WorkerNeedsLookup): boolean {
+  const have = lookup?.(id);
+  return have === undefined || poolNeeds(card).every((n) => have.includes(n));
+}
+
+/** The refusal's fix: the non-generic step kinds, the eligible assignees (previous assignee first) and a corrected patch. */
+export function poolRefusalFix(card: PoolCard & { notes?: unknown }, workers: readonly string[], bossId?: string, workerNeeds?: WorkerNeedsLookup): string {
+  const kinds = [...new Set(cardSteps(card).map(stepKind).filter((k) => !generic(k)))];
+  const prev = previousAssignee(card);
+  const list = [...new Set([prev, ...workers].filter((id) => id && id !== bossId && workerHasNeeds(card, id, workerNeeds)))];
+  const steps = `Steps of kind ${kinds.join(', ') || 'other'} cannot be pool work: assign a worker directly.`;
+  if (!list.length) {
+    const needs = poolNeeds(card);
+    return ` ${steps} No worker is eligible${needs.length ? `: none is configured with the needs of this card (${needs.join(', ')})` : ''}; ask Lime to configure one.`;
+  }
+  const patch = JSON.stringify({ id: card.id, assignment: 'manual', assignee: list[0] });
+  return ` ${steps} Eligible assignees, previous assignee first: ${list.join(', ')}. Corrected patch: ${patch}`;
+}
+
+/** The capabilities (unity, network) a pool card needs; a worker must list every one to claim it. */
+export function poolNeeds(card: PoolCard): string[] {
+  return Array.isArray(card.needs) ? card.needs.filter((n): n is string => typeof n === 'string') : [];
+}
+
+/** A card whose done waits on the Boss or Lime is not pool work: every automatic pool path leaves it on its assignee
+ *  with its wait (card 2428). The waits are a Boss review (card.review, kept after an auto-merge until the Boss closes
+ *  the card), the Camp merge gate (card.verifying) and a merge ask (card.approveAction). merges[] alone does not
+ *  count: it keeps every earlier round's merge, so a card sent back after a merge (a rework or a Boss todo/doing patch
+ *  clears review) or a later step of a multi-step card is ordinary work again. */
+export function doneAwaitsBoss(card: { review?: unknown; verifying?: unknown; approveAction?: unknown }): boolean {
+  return !!card.review || !!card.verifying || !!card.approveAction;
+}
+
+export function queuedPoolCard(card: PoolCard): boolean {
+  return card.assignment === 'pool' && !!card.id && (card.assignee === undefined || card.assignee === '') &&
+    !card.claimId && !card.claimedAt && !card.claimStartedAt && !poolWorkError(card);
+}

@@ -3,7 +3,7 @@
  *
  * Read-only sources:
  *   - `catalogPath`: the repo's own src/shared/modelCatalog.json (under
- *     CAMP_REPO_PATH). It is the same file a build bakes in, so one edit is live
+ *     the PokeCamp repo in projects.json). It is the same file a build bakes in, so one edit is live
  *     now and baked into the next build, with no second copy to drift.
  *   - `codexModelsPath`: Codex's ~/.codex/models_cache.json. Only `slug` and
  *     `display_name` of rows with `visibility: "list"` are used; a slug the codex

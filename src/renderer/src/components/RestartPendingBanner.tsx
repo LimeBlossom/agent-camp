@@ -1,0 +1,87 @@
+import { useEffect, useState } from 'react';
+import { PixelButton } from './PixelButton';
+import type { RestartPendingState } from '../../../preload';
+import { restartPendingStatus } from '../../../shared/restartPendingStatus';
+
+function useRestartPending(): RestartPendingState | null {
+  const [state, setState] = useState<RestartPendingState | null>(null);
+  useEffect(() => {
+    let live = true;
+    void window.cth.restartPending?.().then((s) => { if (live) setState(s); });
+    const off = window.cth.onRestartPending?.((s) => setState(s));
+    return () => { live = false; off?.(); };
+  }, []);
+  return state;
+}
+
+/** Shown under the title bar while a Camp restart or shutdown waits for the floor to go idle. */
+export function RestartPendingBanner() {
+  const state = useRestartPending();
+  const [error, setError] = useState<string | null>(null);
+  if (!state) return null;
+  const shutdown = state.kind === 'shutdown';
+  const status = restartPendingStatus(state);
+  return (
+    <div role="status" style={{
+      background: 'var(--cth-coral-light)',
+      boxShadow: 'inset 0 0 0 1.5px var(--cth-ink-500), inset 0 0 0 4px var(--cth-coral)',
+      padding: '8px 12px',
+      display: 'flex', alignItems: 'center', gap: 12,
+      color: 'var(--cth-ink-900)'
+    }}>
+      <span style={{ fontFamily: 'var(--cth-font-display)', fontSize: 8, lineHeight: '12px', textTransform: 'uppercase', whiteSpace: 'nowrap' }}>
+        {shutdown ? 'Shutdown pending' : 'Restart pending'}
+      </span>
+      <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 13, lineHeight: '18px', flex: 1, minWidth: 0 }}>
+        New work is held. {status}{error ? ` ${error}` : ''}
+      </span>
+      {!state.firedAt && (
+        <PixelButton variant="secondary" size="sm" onClick={() => {
+          void window.cth.setRestartPending(false).then((r) => setError(r.ok ? null : r.error ?? 'Cancel failed.'));
+        }}>
+          {shutdown ? 'Cancel shutdown' : 'Cancel restart'}
+        </PixelButton>
+      )}
+    </div>
+  );
+}
+
+/** Title-bar control: hold new work and restart Camp once every agent is at a stop. */
+export function RestartWhenIdleButton() {
+  return <IdleSwitchButton kind="restart" />;
+}
+
+/** Title-bar control: hold new work and shut Camp down once every agent is at a stop. Asks first. */
+export function ShutdownWhenIdleButton() {
+  return <IdleSwitchButton kind="shutdown" />;
+}
+
+const SHUTDOWN_CONFIRM = 'Shut Camp down once no agent is working? New work is held until then, and Camp quits instead of restarting.';
+
+function IdleSwitchButton({ kind }: { kind: 'restart' | 'shutdown' }) {
+  const state = useRestartPending();
+  const label = kind === 'shutdown' ? 'Shut down when idle' : 'Restart when idle';
+  const idleTip = kind === 'shutdown' ? 'Shut Camp down once no agent is working' : 'Restart Camp once no agent is working';
+  const [tip, setTip] = useState(idleTip);
+  if (state) return null;
+  return (
+    <button
+      className="cth-titlebar-nodrag cth-tip"
+      onClick={() => {
+        if (kind === 'shutdown' && !window.confirm(SHUTDOWN_CONFIRM)) return;
+        void window.cth.setRestartPending(true, kind).then((r) => { if (!r.ok) setTip(r.error ?? 'Unavailable'); });
+      }}
+      onMouseLeave={() => setTip(idleTip)}
+      data-tip={tip}
+      aria-label={label}
+      style={{
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+        height: 28, padding: '0 8px',
+        background: 'var(--cth-paper-100)',
+        boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)',
+        border: 'none', borderRadius: 2, cursor: 'pointer',
+        color: 'var(--cth-ink-900)', fontFamily: 'var(--cth-font-ui)', fontSize: 13, lineHeight: 1
+      }}
+    >{label}</button>
+  );
+}

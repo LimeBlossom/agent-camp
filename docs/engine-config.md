@@ -1,6 +1,6 @@
 # Engine configuration
 
-The human can set `engines` and `engineThresholds` in Electron's user-data `config.json`.
+Lime can set `engines` and `engineThresholds` in Electron's user-data `config.json`.
 These fields are optional; omitted engine entries and fields keep their defaults.
 The spawn queue reads current config for every request. Boss prompt and bundled
 protocol generation read the same engine table on each spawn. Normal protocol
@@ -11,8 +11,8 @@ the Boss prompt also includes the current engine descriptions.
 {
   "engines": {
     "agy": {
-      "model": "gemini-3.8-flash-high",
-      "description": "Gemini Flash"
+      "model": "gemini-4-hydrogen-high",
+      "description": "Gemini Hydrogen"
     }
   },
   "engineThresholds": {

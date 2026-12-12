@@ -24,6 +24,7 @@ import { isArabicTerminalEnabled } from '@/terminal/arabicSetting';
 import {
   classifyPathToken, isPathToken, pathTokenMatcher, stripPathToken, type PathAction
 } from '@shared/terminalPaths';
+import { cardIdTerminalLinks } from '@shared/terminalCardIds';
 import {
   createTerminalRecoveryState,
   normalizePtyChunk,
@@ -159,6 +160,7 @@ export function acquireTerminal(ptyId: string, theme?: ThemeMap, fontSize = 14):
   term.loadAddon(new Unicode11Addon());
   term.unicode.activeVersion = '11';
   registerMarkdownLinkProvider(term, ptyId);
+  registerCardIdLinkProvider(term);
   // NOTE: don't open() yet — xterm needs its host connected to the document to
   // measure correctly. We open on first attach (see attachTerminal).
 
@@ -510,12 +512,18 @@ function releasePickerBlock(entry: TerminalEntry): void {
  * The composer shows this instead of claiming it is sending. */
 export function terminalAutomationBlockFor(
   ptyId: string | undefined,
-  now = Date.now()
+  now = Date.now(),
+  keepInputHolds = false
 ): TerminalAutomationBlock {
   if (!ptyId) return null;
   const entry = pool.get(ptyId);
   if (!entry) return null;
-  return terminalAutomationBlock(automationStateOf(entry, now), now);
+  const state = automationStateOf(entry, now);
+  if (keepInputHolds) {
+    if (state.pickerOpen) return 'picker';
+    if (state.inputDirty) return 'draft';
+  }
+  return terminalAutomationBlock(state, now);
 }
 
 /** Wipe the TUI prompt's current line and re-arm automation. Ctrl-U is the
@@ -940,6 +948,7 @@ interface MdStoreShape {
   getState: () => {
     agents: Array<{ ptyId?: string; cwd: string }>;
     openFileInIde: (absPath: string) => void;
+    openTaskDetail: (id: string) => void;
     ptyExited: (ptyId: string) => void;
   };
 }
@@ -1010,6 +1019,44 @@ function registerMarkdownLinkProvider(term: Terminal, ptyId: string): void {
           });
         }
         callback(links && links.length ? links : undefined);
+      }
+    });
+  } catch { /* proposed API unavailable — feature silently off */ }
+}
+
+// Card ids in output open the card's detail. The id set is the ledger's, fetched
+// at most every CARD_IDS_TTL_MS while lines are being hovered.
+const CARD_IDS_TTL_MS = 10_000;
+let cardIds: ReadonlySet<string> = new Set();
+let cardIdsFetchedAt = 0;
+let cardIdsInFlight: Promise<ReadonlySet<string>> | null = null;
+
+function knownCardIds(): Promise<ReadonlySet<string>> {
+  if (Date.now() - cardIdsFetchedAt < CARD_IDS_TTL_MS) return Promise.resolve(cardIds);
+  cardIdsInFlight ??= window.cth.hiveTasks()
+    .then((raw) => {
+      const tasks = (raw as { tasks?: Array<{ id?: unknown }> } | null)?.tasks;
+      if (Array.isArray(tasks)) {
+        cardIds = new Set(tasks.map((t) => t?.id).filter((id): id is string => typeof id === 'string'));
+      }
+      return cardIds;
+    })
+    .catch(() => cardIds)
+    .finally(() => { cardIdsFetchedAt = Date.now(); cardIdsInFlight = null; });
+  return cardIdsInFlight;
+}
+
+function registerCardIdLinkProvider(term: Terminal): void {
+  try {
+    term.registerLinkProvider({
+      provideLinks(bufferLineNumber, callback) {
+        const line = term.buffer.active.getLine(bufferLineNumber - 1);
+        const text = line ? line.translateToString(true) : '';
+        if (!text.includes('-')) { callback(undefined); return; }
+        void knownCardIds().then((ids) => {
+          const links = cardIdTerminalLinks(text, bufferLineNumber, ids, (id) => storeApi?.getState().openTaskDetail(id));
+          callback(links.length ? links : undefined);
+        });
       }
     });
   } catch { /* proposed API unavailable — feature silently off */ }

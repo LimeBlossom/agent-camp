@@ -13,9 +13,73 @@ import { delimiter, join } from 'path';
  */
 export const AGENT_SLICE = 'agents.slice';
 
+/**
+ * Per-scope caps under the shared slice. Without them one agent's runaway (a self-exec loop
+ * reached 3082 processes and 21 GB on 2026-12-08) fills the slice past its MemoryHigh, and the
+ * kernel then throttles every agent in it, the Boss and its hooks included.
+ * memoryHigh sits below the slice's 18G MemoryHigh so the runaway scope is throttled alone.
+ */
+export const AGENT_SCOPE_LIMITS = {
+  tasksMax: 4096,
+  memoryHigh: '8G',
+  memoryMax: '10G'
+} as const;
+
 /** The systemd-run prefix, before the agent's own file and args. */
 export function agentScopePrefix(slice = AGENT_SLICE): string[] {
-  return ['--user', '--scope', '--quiet', '--collect', `--slice=${slice}`, '--'];
+  return [
+    '--user', '--scope', '--quiet', '--collect', `--slice=${slice}`,
+    `--property=TasksMax=${AGENT_SCOPE_LIMITS.tasksMax}`,
+    `--property=MemoryHigh=${AGENT_SCOPE_LIMITS.memoryHigh}`,
+    `--property=MemoryMax=${AGENT_SCOPE_LIMITS.memoryMax}`,
+    '--'
+  ];
+}
+
+export const UNITY_GAMING_LIMITS = {
+  cpuQuota: '150%',
+  memoryHigh: '6G',
+  cpuWeight: '10'
+} as const;
+
+/** Properties applied to a live or newly spawned Unity scope during gaming mode, or cleared when it ends. */
+export function unityGamingProperties(gamingMode: boolean): string[] {
+  return gamingMode
+    ? [
+        `CPUQuota=${UNITY_GAMING_LIMITS.cpuQuota}`,
+        `MemoryHigh=${UNITY_GAMING_LIMITS.memoryHigh}`,
+        `CPUWeight=${UNITY_GAMING_LIMITS.cpuWeight}`
+      ]
+    : ['CPUQuota=', 'MemoryHigh=', 'CPUWeight=100'];
+}
+
+/** Named systemd-run prefix for a Unity broker run; bounds CPU/memory only while gamingMode is active. */
+export function unityScopePrefix(unit: string, gamingMode: boolean, slice = AGENT_SLICE): string[] {
+  const props = gamingMode ? unityGamingProperties(true).map((p) => `--property=${p}`) : [];
+  return ['--user', '--scope', '--quiet', '--collect', `--slice=${slice}`, `--unit=${unit}`, ...props, '--'];
+}
+
+/** Unit name (without `.scope`) of the scope a Camp-run job lives in; derivable, so a restarted Camp can kill what it left. */
+export function jobScopeUnit(agentId: string, jobId: string): string {
+  return `camp-job-${agentId}-${jobId}`.replace(/[^A-Za-z0-9:_.\\-]/g, '-');
+}
+
+/** The scope of a Camp-run job: named so it can be killed whole, capped like an agent, never inheriting Camp's cgroup. */
+export function jobScopePrefix(unit: string, slice = AGENT_SLICE): string[] {
+  return agentScopePrefix(slice).flatMap((a) => (a === '--' ? [`--unit=${unit}`, '--'] : [a]));
+}
+
+/** Run (file, args) in a named job scope at background priority; null when scopes are unavailable. */
+export function inJobScope(unit: string, file: string, args: string[]): { file: string; args: string[] } | null {
+  if (!agentScopeAvailable()) return null;
+  const inner = wrapForBackgroundPriority(file, args, backgroundPriorityTools());
+  return { file: 'systemd-run', args: [...jobScopePrefix(unit), inner.file, ...inner.args] };
+}
+
+/** SIGKILL every process in the job's scope, reparented or setsid'd ones included. A no-op when the scope is gone. */
+export function killJobScope(unit: string): void {
+  if (process.platform !== 'linux') return;
+  try { spawnSync('systemctl', ['--user', 'kill', '--signal=SIGKILL', `${unit}.scope`], { timeout: 5000, stdio: 'ignore' }); } catch { /* no systemd */ }
 }
 
 /** Rewrite (file, args) to run inside an agent scope; unchanged when `enabled` is false. */
@@ -47,7 +111,7 @@ export function agentScopeAvailable(): boolean {
 }
 
 /**
- * CPU and IO priority for every agent and hive job, so the human's games, editor and desktop
+ * CPU and IO priority for every agent and hive job, so Lime's games, editor and desktop
  * win contention while idle cores still go to agents. Set at spawn because `ulimit -e`
  * is 0 on a typical Linux host: an unprivileged process can lower priority but never raise it.
  * `nice` is relative (an agent's own children land at 19); ioClass 2 = best-effort,
@@ -112,4 +176,13 @@ export function inBackgroundPriority(file: string, args: string[]): { file: stri
 /** Agent scope plus background priority, with the live probes. */
 export function inAgentScope(file: string, args: string[]): { file: string; args: string[] } {
   return wrapAgentCommand(file, args, { scope: agentScopeAvailable(), tools: backgroundPriorityTools() });
+}
+
+/** Named Unity scope plus background priority, with optional gaming-mode cgroup bounds. */
+export function inUnityScope(
+  unit: string, gamingMode: boolean, file: string, args: string[]
+): { file: string; args: string[]; scoped: boolean } {
+  const inner = wrapForBackgroundPriority(file, args, backgroundPriorityTools());
+  if (!agentScopeAvailable()) return { ...inner, scoped: false };
+  return { file: 'systemd-run', args: [...unityScopePrefix(unit, gamingMode), inner.file, ...inner.args], scoped: true };
 }

@@ -32,7 +32,9 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, 
 import { join } from 'node:path';
 import { watchFiles } from './watchFiles';
 import { reconcileDormantLaunch } from '../shared/dormantLaunch';
+import { foldGoalIntoDescription } from '../shared/hire';
 import { migrateAgentModels } from '../shared/modelMigration';
+import { migrateWorkerCwd, type WorkerCwdPolicy } from './workspacePaths';
 
 /** What the renderer mirrors to disk. The inner agent shape is deliberately
  *  opaque here — the renderer's store owns it, and repeating it would mean
@@ -68,6 +70,18 @@ function isSnapshot(v: unknown): v is RosterSnapshot {
   return Array.isArray(s.agents) && Array.isArray(s.archived) && Array.isArray(s.restorable);
 }
 
+/** Lime 12-01: the Standing Goal is gone. A row that still carries one folds the
+ *  text into its description so nothing silently vanishes; the next roster write
+ *  persists the folded row without the goal key. */
+export function foldStandingGoal<T>(entry: T): T {
+  if (!entry || typeof entry !== 'object' || !('goal' in entry)) return entry;
+  const { goal, ...rest } = entry as Record<string, unknown>;
+  const text = typeof goal === 'string' ? goal.trim() : '';
+  if (!text) return rest as T;
+  const description = typeof rest.description === 'string' ? rest.description : undefined;
+  return { ...rest, description: foldGoalIntoDescription(description, text) } as T;
+}
+
 function entryCount(s: RosterSnapshot): number {
   return s.agents.length + s.archived.length + s.restorable.length;
 }
@@ -92,7 +106,11 @@ export class RosterStore {
    *  the first — a backup folder that quietly loses backups is worse than none. */
   private backupSeq = 0;
 
-  constructor(private readonly getHome: () => string | null) {}
+  /** `cwdPolicy` moves a worker recorded inside a merge target to its scratch folder on read. */
+  constructor(
+    private readonly getHome: () => string | null,
+    private readonly cwdPolicy?: () => WorkerCwdPolicy
+  ) {}
 
   private home(): string | null {
     try { return this.getHome(); } catch { return null; }
@@ -108,13 +126,15 @@ export class RosterStore {
       const p = rosterPath(home);
       if (!existsSync(p)) return null;
       const parsed = JSON.parse(readFileSync(p, 'utf8'));
-      return isSnapshot(parsed)
-        ? {
-            ...parsed,
-            agents: parsed.agents.map(migrateAgentModels),
-            restorable: parsed.restorable.map((r) => reconcileDormantLaunch(migrateAgentModels(r)))
-          }
-        : null;
+      if (!isSnapshot(parsed)) return null;
+      const policy = this.cwdPolicy?.();
+      const cwd = <T,>(e: T): T => (policy ? migrateWorkerCwd(e, policy) : e);
+      return {
+        ...parsed,
+        agents: parsed.agents.map((a) => cwd(migrateAgentModels(foldStandingGoal(a)))),
+        archived: parsed.archived.map((a) => cwd(foldStandingGoal(a))),
+        restorable: parsed.restorable.map((r) => reconcileDormantLaunch(cwd(migrateAgentModels(foldStandingGoal(r)))))
+      };
     } catch {
       return null;
     }

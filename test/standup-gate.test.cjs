@@ -159,7 +159,7 @@ const { standupProblems } = loadTs('src/main/standupGate.ts');
 
 for (const boardChanged of [false, true]) {
   for (const address of ['boss', 'god', 'broadcast']) {
-    test(`Boss mail vetoes quiet ack despite stale zero-backlog fleet (${address}, board changed: ${boardChanged})`, () => {
+    test(`fresh Boss mail alone no longer vetoes the quiet ack: the inbox nudge delivers it (${address}, board changed: ${boardChanged})`, () => {
       const { state, run, tick } = floor();
       run();
       tick();
@@ -177,14 +177,14 @@ for (const boardChanged of [false, true]) {
         send: (note) => sent.push(note), appendLog: (e) => state.logged.push(e),
         now: () => state.now, problems: () => standupProblems(fleet, tasks), ack: (note) => acks.push(note)
       });
-      assert.deepEqual({ result, sent: sent.length, acked: acks.length }, { result: true, sent: 1, acked: 0 },
-        'fresh Boss mail must wake even when a stale snapshot reports a quiet floor or task changes mask the mail reason');
-      assert.equal(state.logged.some((e) => e.kind === 'standup-acked'), false);
+      assert.deepEqual({ result, sent: sent.length, acked: acks.length }, { result: false, sent: 0, acked: 1 },
+        'card 2396: the Boss batch nudge wakes the Boss for its own mail; the standup only files a quiet floor');
+      assert.equal(state.logged.some((e) => e.kind === 'standup-acked'), true);
     });
   }
 }
 
-test('pending Boss backlog wakes on a later unchanged floor even when the mail event is behind an ack mark', () => {
+test('Boss mail unread over an hour wakes on a later unchanged floor even when the mail event is behind an ack mark', () => {
   const tasks = { tasks: [] };
   const fleet = { agents: [{ id: 'god', isGod: true, inboxBacklog: 0, lastActiveSecAgo: 60 }] };
   let mark = { at: T0, tasks: 'older task fingerprint' };
@@ -204,7 +204,8 @@ test('pending Boss backlog wakes on a later unchanged floor even when the mail e
   assert.equal(mark.at, now);
   now += HOUR;
   fleet.agents[0].inboxBacklog = 1;
-  assert.equal(go(), true, 'pending mail must be checked before skipping an unchanged floor');
+  fleet.agents[0].inboxOldestSecAgo = 2 * HOUR / 1000;
+  assert.equal(go(), true, 'mail stuck past an hour must be checked before skipping an unchanged floor');
   assert.equal(sent.length, 1);
   assert.equal(acks.length, 1, 'pending mail must not produce another quiet ack');
   assert.match(sent[0], /Needs you:[\s\S]*god: 1 unread/);
@@ -266,22 +267,22 @@ test('a changed floor with no problems is filed, not sent; a problem sends with 
   assert.match(state.notes.at(-1), /Needs you:\n- d: todo with no assignee/);
 });
 
-test('standupProblems detects todo assignee missing from fleet, Boss pending mail, and awaiting-boss-merge cards', () => {
+test('standupProblems detects todo assignee missing from fleet, Boss mail unread over an hour, and awaiting-boss-merge cards', () => {
   const fleet = { agents: [
-    { id: 'god', isGod: true, breaker: 'healthy', lastActiveSecAgo: 3600, inboxBacklog: 2 },
+    { id: 'god', isGod: true, breaker: 'healthy', lastActiveSecAgo: 3600, inboxBacklog: 2, inboxOldestSecAgo: 7200 },
     { id: 'w1', breaker: 'healthy', lastActiveSecAgo: 60, inboxBacklog: 0 }
   ] };
   const tasks = { tasks: [
     { id: 't1', status: 'todo', assignee: 'ghost' },
-    { id: 't2', status: 'blocked', notes: 'awaiting boss merge', assignee: 'w1' }
+    { id: 't2', status: 'blocked', review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge', assignee: 'w1' }
   ] };
   const problems = standupProblems(fleet, tasks);
   assert.ok(problems.some((p) => p.includes('t1') && (p.includes('ghost') || p.includes('not on the floor'))), 'todo assignee missing from fleet must be named');
-  assert.ok(problems.some((p) => (p.includes('god') || p.includes('Boss')) && p.includes('unread')), 'Boss pending mail must be named');
-  assert.ok(problems.some((p) => p.includes('t2') && p.includes('awaiting boss merge')), 'awaiting-boss-merge card must be named');
+  assert.ok(problems.some((p) => (p.includes('god') || p.includes('Boss')) && p.includes('unread')), 'Boss mail unread over an hour must be named');
+  assert.ok(problems.some((p) => p.includes('t2') && p.includes('in review, not merged')), 'awaiting-boss-merge card must be named');
 });
 
-test('runOpsStandup wakes Boss when todo assignee is missing, Boss has pending mail, or cards await merge', () => {
+test('runOpsStandup wakes Boss when todo assignee is missing, Boss mail is unread over an hour, or cards await merge', () => {
   const fleetWith = (agentOverrides = []) => ({
     agents: [
       { id: 'god', isGod: true, breaker: 'healthy', lastActiveSecAgo: 60, inboxBacklog: 0, ...agentOverrides.find((a) => a.id === 'god') },
@@ -311,11 +312,11 @@ test('runOpsStandup wakes Boss when todo assignee is missing, Boss has pending m
     assert.equal(acked, false);
   }
 
-  // Test 2: Boss pending mail wakes Boss
+  // Test 2: Boss mail unread over an hour wakes Boss
   {
     let sent = false;
     let acked = false;
-    const fleet = fleetWith([{ id: 'god', inboxBacklog: 3, lastActiveSecAgo: 3600 }]);
+    const fleet = fleetWith([{ id: 'god', inboxBacklog: 3, inboxOldestSecAgo: 7200, lastActiveSecAgo: 3600 }]);
     const run = () => runOpsStandup({
       mark: () => ({ at: T0 - 3600000, tasks: '' }),
       saveMark: () => {},
@@ -329,7 +330,7 @@ test('runOpsStandup wakes Boss when todo assignee is missing, Boss has pending m
       problems: () => standupProblems(fleet, { tasks: [] }),
       ack: () => { acked = true; }
     });
-    assert.equal(run(), true, 'Boss pending mail must wake Boss');
+    assert.equal(run(), true, 'Boss mail unread over an hour must wake Boss');
     assert.equal(sent, true);
     assert.equal(acked, false);
   }
@@ -338,7 +339,7 @@ test('runOpsStandup wakes Boss when todo assignee is missing, Boss has pending m
   {
     let sent = false;
     let acked = false;
-    const tasks = { tasks: [{ id: 'm1', status: 'blocked', notes: 'awaiting boss merge', assignee: 'w1' }] };
+    const tasks = { tasks: [{ id: 'm1', status: 'blocked', review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge', assignee: 'w1' }] };
     const run = () => runOpsStandup({
       mark: () => ({ at: T0 - 3600000, tasks: '' }),
       saveMark: () => {},

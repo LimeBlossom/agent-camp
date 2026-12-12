@@ -1,7 +1,7 @@
 /** Words that mean an answer redirects the work rather than settling the question:
  *  a scope change (add, drop, stop, instead, backlog, reassign) or a model or provider
  *  pick. A match sends the answer to the Boss as well as the assignee. */
-export const SCOPE_OR_MODEL = /\b(?:scope|instead|also|add|drop|cancel|stop|don'?t|do not|backlog|shelve|park|reassign|another agent|priority|split|merge|model|provider|opus|sonnet|haiku|fable|codex|gemini|gpt|agy|antigravity)\b/i;
+export const SCOPE_OR_MODEL = /\b(?:scope|instead|also|add|drop|cancel|stop|don'?t|do not|backlog|shelve|park|reassign|another agent|priority|split|merge|model|provider|opus|sonnet|haiku|fable|astra|sol|neon|codex|gemini|gpt|agy|antigravity)\b/i;
 
 /** An answer this long is a brief, not a pick, so the Boss reads it too. */
 export const LONG_ANSWER_CHARS = 400;
@@ -13,7 +13,7 @@ export function answerNeedsBoss(a: string): boolean {
 /** The assignee's mail for an answered ASK on its card. */
 export function assigneeAnswerBody(task: { id: string; title?: string }, q: string, a: string, unblocked: boolean): string {
   return [
-    `The human answered the open question on your card ${task.id} ("${task.title ?? ''}"):`,
+    `Lime answered the open question on your card ${task.id} ("${task.title ?? ''}"):`,
     `Q: ${q}`,
     `A: ${a}`,
     unblocked

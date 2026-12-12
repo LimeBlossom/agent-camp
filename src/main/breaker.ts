@@ -409,3 +409,10 @@ export class CircuitBreaker {
     return { tripping: false, reason: '' };
   }
 }
+
+/** The mail a steer or constrain sends. An inform about the current card (card 2478): work never arrives by mail. */
+export function breakerMail(action: 'steer' | 'constrain', reason: string): { act: 'inform'; subject: string; body: string } {
+  return action === 'steer'
+    ? { act: 'inform', subject: 'Circuit breaker: steer', body: `Automated guardrail: ${reason}. Re-check your approach: if you're looping or stuck, STOP repeating, summarize what you've tried, and ask the Boss for direction.` }
+    : { act: 'inform', subject: 'Circuit breaker: constrain', body: `Automated guardrail escalated: ${reason}. Stop active work now: switch to read-only/plan, write a short plan of your next step, and send it to the Boss for sign-off BEFORE running more tools.` };
+}

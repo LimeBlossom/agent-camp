@@ -1,5 +1,5 @@
 /**
- * Formatting utilities for multi-engine token usage across Camp floor views (phone and desktop).
+ * Formatting utilities for multi-engine token usage across Poke Camp floor views (phone and desktop).
  */
 
 import type { UsageLedgerRow } from '../main/usageLedger';

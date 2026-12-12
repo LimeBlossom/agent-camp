@@ -11,7 +11,7 @@
  *  - Parses recognized `Current session:` and `Current week:` lines.
  *  - Ignores other models (e.g. `Current week (Fable):`).
  *  - Strips ANSI escape sequences.
- *  - Treats ambiguous reset dates as unavailable (resetsAt: undefined).
+ *  - Reads printed reset times ("Nov 11, 11:59pm (zone)") as local wall-clock times.
  *  - Fails visibly (throws Error) on unknown or malformed output.
  *  - Triggers fallback when cache is stale or missing.
  *  - Does NOT spawn when cache or live rate_limits are fresh.
@@ -204,12 +204,12 @@ test('parseClaudeUsageOutput supports alternative weekly section header without 
   assert.equal(parsed.sevenDay?.percent, 45);
 });
 
-test('parseClaudeUsageOutput treats ambiguous reset dates as unavailable (resetsAt undefined)', () => {
-  assert.equal(typeof parseClaudeUsageOutput, 'function', 'parseClaudeUsageOutput must be exported');
-  // Live fixture has reset dates like "Nov 11, 11:59pm (America/Chicago)" which lack year and standard format
-  const parsed = parseClaudeUsageOutput(liveFixture);
-  assert.equal(parsed.fiveHour?.resetsAt, undefined, 'ambiguous date should treat resetsAt as unavailable');
-  assert.equal(parsed.sevenDay?.resetsAt, undefined, 'ambiguous date should treat resetsAt as unavailable');
+test('parseClaudeUsageOutput reads printed reset times as local wall-clock times', () => {
+  // Live fixture prints "Nov 11, 11:59pm (America/Chicago)": no year, so the nearest one to `now`.
+  const now = new Date(2026, 10, 11, 12, 0).getTime();
+  const parsed = parseClaudeUsageOutput(liveFixture, now);
+  assert.equal(parsed.fiveHour?.resetsAt, new Date(2026, 10, 11, 23, 59).getTime() / 1000);
+  assert.equal(parsed.sevenDay?.resetsAt, new Date(2026, 10, 13, 14, 59).getTime() / 1000);
 });
 
 test('parseClaudeUsageOutput parses unambiguous ISO reset timestamps when present', () => {

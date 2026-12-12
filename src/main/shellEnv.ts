@@ -1,5 +1,5 @@
 import { existsSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 
 // These helpers mirror the resolution logic in pty.ts. They exist separately so
 // headless child processes can launch `claude` with the same PATH the user's
@@ -36,22 +36,40 @@ export function captureFromLoginShell(script: string): string | null {
   return value;
 }
 
+const SHELL_FENCE = '__MD_SHELL_FENCE__';
+const SHELL_CAPTURE_TIMEOUT_MS = 3000;
+const shellCaptureArgs = (script: string): [string, string[]] =>
+  [process.env.SHELL ?? '/bin/zsh', ['-ilc', `printf %s ${SHELL_FENCE}; ${script}; printf %s ${SHELL_FENCE}`]];
+
+function fencedOutput(out: string): string | null {
+  const start = out.indexOf(SHELL_FENCE);
+  const end = out.lastIndexOf(SHELL_FENCE);
+  if (start < 0 || end <= start) return null;
+  return out.slice(start + SHELL_FENCE.length, end);
+}
+
 function captureFromLoginShellUncached(script: string): string | null {
-  const mark = '__MD_SHELL_FENCE__';
   try {
-    const res = spawnSync(
-      process.env.SHELL ?? '/bin/zsh',
-      ['-ilc', `printf %s ${mark}; ${script}; printf %s ${mark}`],
-      { encoding: 'utf8', timeout: 3000 }
-    );
-    const out = res.stdout ?? '';
-    const start = out.indexOf(mark);
-    const end = out.lastIndexOf(mark);
-    if (start < 0 || end <= start) return null;
-    return out.slice(start + mark.length, end);
+    const [shell, args] = shellCaptureArgs(script);
+    const res = spawnSync(shell, args, { encoding: 'utf8', timeout: SHELL_CAPTURE_TIMEOUT_MS });
+    return fencedOutput(res.stdout ?? '');
   } catch {
     return null;
   }
+}
+
+/** captureFromLoginShell without blocking the caller's thread (card 3045); shares its cache. */
+export function captureFromLoginShellAsync(script: string): Promise<string | null> {
+  const cached = shellCapture.get(script);
+  if (cached !== undefined) return Promise.resolve(cached);
+  const [shell, args] = shellCaptureArgs(script);
+  return new Promise((resolve) => {
+    execFile(shell, args, { encoding: 'utf8', timeout: SHELL_CAPTURE_TIMEOUT_MS }, (_e, stdout) => {
+      const value = fencedOutput(stdout ?? '');
+      if (value !== null) shellCapture.set(script, value);
+      resolve(value);
+    });
+  });
 }
 
 /** The user's interactive-shell PATH, queried once and cached for the session. */
@@ -62,11 +80,26 @@ export function userShellPath(): string {
     cachedPath = process.env.PATH || '';
     return cachedPath;
   }
-  const shellPath = captureFromLoginShell('printf %s "$PATH"')?.trim();
-  // A PATH is a single colon-joined line. Anything multi-line is rc-file noise
-  // that slipped the fence — fall back rather than hand the agent a corrupt
-  // PATH it would carry into every subprocess it spawns.
-  cachedPath = shellPath && !shellPath.includes('\n') ? shellPath : process.env.PATH || '';
+  cachedPath = shellPathFrom(captureFromLoginShell(USER_PATH_SCRIPT));
+  return cachedPath;
+}
+
+const USER_PATH_SCRIPT = 'printf %s "$PATH"';
+
+// A PATH is a single colon-joined line. Anything multi-line is rc-file noise
+// that slipped the fence — fall back rather than hand the agent a corrupt
+// PATH it would carry into every subprocess it spawns.
+function shellPathFrom(captured: string | null): string {
+  const shellPath = captured?.trim();
+  return shellPath && !shellPath.includes('\n') ? shellPath : process.env.PATH || '';
+}
+
+/** userShellPath without blocking the caller's thread (card 3045); fills the same cache. */
+export async function userShellPathAsync(): Promise<string> {
+  if (cachedPath !== null) return cachedPath;
+  if (process.platform === 'win32') return userShellPath();
+  const captured = await captureFromLoginShellAsync(USER_PATH_SCRIPT);
+  cachedPath ??= shellPathFrom(captured);
   return cachedPath;
 }
 
@@ -89,6 +122,9 @@ export function resolveCommand(command: string): string {
   // Not a plain command name → nothing to resolve. Returned unchanged so the
   // caller's spawn ENOENTs it, and no shell ever sees it.
   if (!isSafeCommandName(command)) return command;
+  // test-support/load-ts.cjs sets this, so a test never starts a real CLI.
+  const testDir = process.env.MD_TEST_COMMAND_DIR;
+  if (testDir && existsSync(`${testDir}/${command}`)) return `${testDir}/${command}`;
   if (process.platform === 'win32') {
     // `where` is the Windows equivalent of `which`. No `shell:true`: the command
     // is already proven metacharacter-free above, and running `where` directly
@@ -116,13 +152,22 @@ export function resolveCommand(command: string): string {
     const path = which.trim().split('\n').map((l) => l.trim()).filter(Boolean).pop();
     if (path && existsSync(path)) return path;
   }
-  const candidates = [
-    `/opt/homebrew/bin/${command}`,
-    `/usr/local/bin/${command}`,
-    `${process.env.HOME ?? ''}/.local/bin/${command}`,
-    `${process.env.HOME ?? ''}/.claude/local/${command}`,
-    `${process.env.HOME ?? ''}/.volta/bin/${command}`
-  ];
-  for (const c of candidates) if (existsSync(c)) return c;
+  for (const dir of fallbackCommandDirs()) {
+    const c = `${dir}/${command}`;
+    if (existsSync(c)) return c;
+  }
   return command;
+}
+
+/** The fixed install dirs a bare command is looked for in when the PATH lookup misses (Unix). Shared
+ *  with the suite runner's node search, so both look in the same places. */
+export function fallbackCommandDirs(): string[] {
+  const home = process.env.HOME ?? '';
+  return [
+    '/opt/homebrew/bin',
+    '/usr/local/bin',
+    `${home}/.local/bin`,
+    `${home}/.claude/local`,
+    `${home}/.volta/bin`
+  ];
 }

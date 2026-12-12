@@ -4,11 +4,12 @@ import { isComposingKey } from '@shared/imeGuard';
 import { useRtl } from '@/i18n/useDirection';
 
 /** The reply box under an ASK ME question or a Results entry: a textarea that sends on
- *  Ctrl/Cmd+Enter, the send button, and any extra controls after it in the same row. */
-export function AnswerBox({ value, onChange, onSend, busy, placeholder, sendLabel, busyLabel, autoFocus, children }: {
+ *  Ctrl/Cmd+Enter (Esc calls onCancel when given), the send button, and any extra controls after it in the same row. */
+export function AnswerBox({ value, onChange, onSend, onCancel, busy, placeholder, sendLabel, busyLabel, autoFocus, children }: {
   value: string;
   onChange: (text: string) => void;
   onSend: () => void;
+  onCancel?: () => void;
   busy: boolean;
   placeholder: string;
   sendLabel: string;
@@ -24,7 +25,7 @@ export function AnswerBox({ value, onChange, onSend, busy, placeholder, sendLabe
         value={value}
         autoFocus={autoFocus}
         onChange={(e) => onChange(e.target.value)}
-        onKeyDown={(e) => { if (isComposingKey(e)) return; if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) onSend(); }}
+        onKeyDown={(e) => { if (isComposingKey(e)) return; if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) onSend(); else if (e.key === 'Escape' && onCancel) { e.preventDefault(); onCancel(); } }}
         rows={3}
         placeholder={placeholder}
         style={{

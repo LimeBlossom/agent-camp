@@ -7,13 +7,13 @@ const loadTs = require('../test-support/load-ts.cjs');
 const { taskSeedLine } = loadTs('src/renderer/src/scene/office/cafeteriaLines.ts');
 
 test('taskSeedLine uses clean short nicknames without ellipsis', () => {
-  const line = taskSeedLine('Alpha: mana vein pulses move like a Game of Life, not a travelling wave', true, 0);
+  const line = taskSeedLine('WWR: mana vein pulses move like a Game of Life, not a travelling wave', true, 0);
   assert.match(line, /“Mana vein pulses”/);
   assert.doesNotMatch(line, /…|\.\.\./);
 });
 
 test('taskSeedLine uses explicit card nickname when provided', () => {
-  const line = taskSeedLine({ nickname: 'Vein life', title: 'Alpha: mana vein pulses move' }, false, 1);
+  const line = taskSeedLine({ nickname: 'Vein life', title: 'WWR: mana vein pulses move' }, false, 1);
   assert.match(line, /“Vein life”/);
   assert.doesNotMatch(line, /…|\.\.\./);
 });

@@ -41,7 +41,7 @@ export interface ScheduledMission {
   enabled: boolean;
   autoCompact?: boolean;
   lastFiredAt?: number;
-  kind?: 'dispatch' | 'heartbeat' | 'compact';
+  kind?: 'dispatch' | 'heartbeat' | 'compact' | 'engine-ledger';
   quietThresholdMs?: number;
 }
 
@@ -125,9 +125,6 @@ export interface HarnessConfig {
   freeflowModel?: string;
   /** Global snip-to-card shortcut; unset = Super+Shift+S, '' = off. */
   snipHotkey?: string;
-  /** Realtime voice idle auto-disconnect (ms); default 180000 (3 min), 0 = never.
-   *  Tuned in Settings → Realtime Michael; the cost cap stays the runaway guard. */
-  realtimeIdleDisconnectMs?: number;
   costCapUsd?: number;
   /** Hard total-token ceiling across active agents (the user-facing budget). */
   costCapTokens?: number;
@@ -135,6 +132,10 @@ export interface HarnessConfig {
    *  for that agent's meter and trips the breaker for it alone. */
   agentTokenCaps?: Record<string, number>;
   autoDeliveryPausedAgents?: string[];
+  /** Opt-in local-only worker ids (mirrors src/main/config.ts). */
+  localOnlyAgents?: string[];
+  /** Opt-in resident worker ids (mirrors src/main/config.ts). */
+  residentAgents?: string[];
   maxTurns?: number;
   circuitBreaker?: CircuitBreakerConfig;
   timings?: Record<string, number>;

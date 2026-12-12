@@ -43,7 +43,7 @@ function fixture(t) {
 
 test('a hive not given the user home never writes the per-user agy or grok hooks', async (t) => {
   const { home, hive } = fixture(t);
-  await hive.ensureAgent({ id: 'quince-1', name: 'Quince', provider: 'antigravity', cwd: home });
+  await hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'antigravity', cwd: home });
   hive.installAgyHooks();
   hive.installGrokHooks();
   for (const f of userFiles(home)) assert.equal(fs.existsSync(f), false, `${f} was written by a hive that does not own it`);
@@ -52,7 +52,7 @@ test('a hive not given the user home never writes the per-user agy or grok hooks
 test('the hive given the user home writes agy hooks whose commands all exist', async (t) => {
   const { home, hive } = fixture(t);
   hive.setUserConfigHome(home);
-  await hive.ensureAgent({ id: 'quince-1', name: 'Quince', provider: 'antigravity', cwd: home });
+  await hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'antigravity', cwd: home });
   hive.installAgyHooks();
   for (const f of userFiles(home).slice(0, 2)) {
     const group = JSON.parse(fs.readFileSync(f, 'utf8'))['munder-hive'];
@@ -66,11 +66,11 @@ test('an agy agent whose Stop hook arrives reads as idle, and its next turn as m
     facts: () => ({ eligible: false, hasMail: false, cards: [] }),
     nudge: () => {}, ignored: () => {}, close: () => {}
   });
-  nudger.noteHook('quince-1', 'PreToolUse');
-  assert.equal(nudger.isIdle('quince-1'), false);
-  nudger.noteHook('quince-1', 'Stop');
-  assert.equal(nudger.isIdle('quince-1'), true);
-  nudger.noteHook('quince-1', 'PreInvocation');
-  assert.equal(nudger.isIdle('quince-1'), false);
+  nudger.noteHook('quaxly-1', 'PreToolUse');
+  assert.equal(nudger.isIdle('quaxly-1'), false);
+  nudger.noteHook('quaxly-1', 'Stop');
+  assert.equal(nudger.isIdle('quaxly-1'), true);
+  nudger.noteHook('quaxly-1', 'PreInvocation');
+  assert.equal(nudger.isIdle('quaxly-1'), false);
   nudger.cancelAll();
 });

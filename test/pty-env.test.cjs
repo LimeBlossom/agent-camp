@@ -69,9 +69,9 @@ test('operator configuration sharing the prefix survives: config dir, auth, back
 });
 
 test('names that merely start with CLAUDE are not the prefix and survive', () => {
-  const env = buildPtyEnv({ CLAUDES_HOUSE: 'blue', ANTHROPIC_API_KEY: 'k' }, '/bin', undefined, 'darwin');
+  const env = buildPtyEnv({ CLAUDES_HOUSE: 'blue', CLAUDIA: 'k' }, '/bin', undefined, 'darwin');
   assert.equal(env.CLAUDES_HOUSE, 'blue');
-  assert.equal(env.ANTHROPIC_API_KEY, 'k');
+  assert.equal(env.CLAUDIA, 'k');
 });
 
 test('per-agent env wins over the strip AND over the defaults', () => {

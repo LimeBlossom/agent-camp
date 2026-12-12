@@ -9,8 +9,10 @@
  * a command substitution, an unreadable `cd`) it treats as outside, so the
  * failure mode is a false deny, never a silent pass.
  */
-import { existsSync, realpathSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { existsSync, lstatSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
+import { enclosingRepo } from './gitDirs';
 
 export interface GuardContext {
   cwd: string | null;
@@ -18,14 +20,48 @@ export interface GuardContext {
   /** The variables the agent's shell was spawned with; `$NAME` in a command expands from these. */
   env: Record<string, string>;
   deleteRoots: string[];
+  /** Exact, individually authorized files that may be deleted outside the normal roots. */
+  deleteFiles?: string[];
+  /** Exact filed paths that `mv` must never overwrite (e.g. verified vault-inbox `.done/` copies). */
+  noOverwriteFiles?: string[];
   pushRepos: string[];
+  /** Managed repo roots the Boss (`isBoss`) may push without `HIVE_GUARD_OVERRIDE` when
+   *  non-force and every resolved push URL belongs to `bossPushOwners`. */
+  bossPushRepos?: string[];
+  /** Approved GitHub owner logins for routine Boss pushes (case-insensitive; default `[]`). */
+  bossPushOwners?: string[];
   isBoss: boolean;
 }
 
 export interface GuardVerdict {
   deny: string | null;
   override: string | null;
+  /** The AGENT_GUARDS id that denied; absent on allow. */
+  guard?: GuardId | null;
 }
+
+export type GuardId = 'push' | 'delete-outside' | 'delete-unresolved' | 'shell-script';
+
+/** Every way this guard denies. `promptLine` is the rule a worker's core carries while the guard
+ *  fires often enough (contextPack.ts); `reason` attributes a log entry written before entries named their guard. */
+export const AGENT_GUARDS: Record<GuardId, { promptLine: string; reason: RegExp }> = {
+  push: {
+    promptLine: 'Never git push: commit on your branch and Camp pushes the target after the merge.',
+    reason: /git push is denied/
+  },
+  'delete-outside': {
+    promptLine: 'Delete only inside your scratch folder, your agent folder, hive research/ and the temp dir; any other delete is denied.',
+    reason: /is outside this agent's scratch/
+  },
+  'delete-unresolved': {
+    promptLine: 'Give rm literal paths: a target built from a variable the guard cannot expand, $(...) or backticks is denied.',
+    reason: /cannot resolve delete target/
+  },
+  'shell-script': {
+    promptLine: 'Pass bash -c a literal script, never a variable: a script the guard cannot read is denied.',
+    reason: /cannot read the script passed to/
+  }
+};
 
 export const OVERRIDE_VAR = 'HIVE_GUARD_OVERRIDE';
 
@@ -42,19 +78,53 @@ interface Word {
   glob: number;
   /** Index in text where quoting or expansion first began (assignment detection). */
   special: number;
+  /** First unresolved expansion in the text, excluding the opening quote. */
+  unresolvedAt?: number;
+  /** Shell expansion may change the number or spelling of argv words beyond this parse. */
+  uncertainArgv?: boolean;
 }
 
 interface Parsed {
   segments: Word[][];
-  /** Bodies of $(...), `...` and <(...): scripts that run too. */
+  /** Bodies of $(...), `...`, <(...) and >(...): scripts that run too. */
   subs: string[];
 }
 
+/** Commands that may share a script with a routine Boss push: none can edit a repo's config or remotes. */
+const INERT_COMMANDS = new Set(['cd', 'head', 'tail', 'wc', 'hive-ack']);
+const INERT_GIT = new Set(['fetch', 'status', 'log', 'show', 'diff', 'rev-parse', 'rev-list']);
+/** Stderr merges and discards, which write no file. */
+const HARMLESS_REDIRECTS = /(?:\d?>&\d|\d?>\s*\/dev\/null)(?=\s|$|[;&|)])/g;
+/** Any other redirect could overwrite a file such as .git/config. */
+const WRITES_FILES = /[<>]/;
+/** Long options of the inert git commands that write a file (`diff --output=`) or run a program (`fetch --upload-pack=`),
+ *  matched by prefix because git accepts unambiguous abbreviations. */
+const GIT_ACTIVE_OPTION = /^--(ou|up|rec|ex)/;
 const SEPARATORS = new Set([';', '&', '|', '(', ')']);
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 const WRAPPERS = new Set(['sudo', 'command', 'nice', 'nohup', 'time', 'exec', 'builtin', 'ionice', 'chrt', 'stdbuf']);
 const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done']);
 const DELETERS = new Set(['rm', 'unlink', 'rmdir', 'shred']);
+const MV_SHORT_NO_ARG = new Set(['b', 'f', 'i', 'n', 'T', 'u', 'v', 'Z']);
+const MV_LONG_NO_ARG = new Set([
+  '--backup',
+  '--context',
+  '--debug',
+  '--force',
+  '--help',
+  '--interactive',
+  '--no-clobber',
+  '--no-target-directory',
+  '--strip-trailing-slashes',
+  '--update',
+  '--verbose',
+  '--version'
+]);
+const MV_LONG_OPT_EQ = new Set(['--backup', '--update']);
+const MV_LONG_REQ_ARG = new Set(['--suffix', '--target-directory']);
+// A leading bracket list of literal characters only. Ranges, negation and classes
+// are excluded so a match cannot begin with a dash under any locale.
+const MV_NON_OPTION_GLOB_PREFIX = /^\[[a-zA-Z0-9_]+\]/;
 /** git global options that take a separate argument. */
 const GIT_ARG_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--exec-path', '--config-env', '--super-prefix']);
 const XARGS_ARG_OPTS = new Set(['-I', '-n', '-P', '-L', '-d', '-s', '-E', '-a', '--max-args', '--max-procs', '--delimiter', '--arg-file']);
@@ -89,7 +159,7 @@ function varScope(command: string, home: string, env: Record<string, string>): V
   return { home, trusted, rebound };
 }
 
-/** Reads `$(...)` / `<(...)` starting after the opening paren; returns [body, indexAfterClose]. */
+/** Reads a substitution starting after the opening paren; returns [body, indexAfterClose]. */
 function readBalanced(s: string, i: number): [string, number] {
   let depth = 1;
   const start = i;
@@ -122,14 +192,20 @@ function parse(script: string, vars: VarScope): Parsed {
   const endWord = (): void => { if (w) seg.push(w); w = null; };
   const endSeg = (): void => { endWord(); if (seg.length) segments.push(seg); seg = []; };
 
-  const expand = (x: Word): void => {
+  const unresolved = (x: Word): void => {
+    x.unresolved = true;
+    x.unresolvedAt ??= x.text.length;
+  };
+  const expand = (x: Word, quoted: boolean): void => {
     // At s[i] === '$'.
     mark(x);
     const n = script[i + 1];
+    if (!quoted && (n === "'" || n === '"')) x.uncertainArgv = true;
     if (n === '(') {
       const [body, after] = readBalanced(script, i + 2);
       subs.push(body);
-      x.unresolved = true;
+      unresolved(x);
+      if (!quoted) x.uncertainArgv = true;
       i = after;
       return;
     }
@@ -145,10 +221,11 @@ function parse(script: string, vars: VarScope): Parsed {
       name = m[1];
       j += name.length;
     }
+    if (!quoted || !IDENT.test(name)) x.uncertainArgv = true;
     const value = vars.trusted.get(name);
     if (value !== undefined) x.text += value;
     else {
-      x.unresolved = true;
+      unresolved(x);
       if (IDENT.test(name)) {
         x.unknown ??= vars.rebound.has(name) ? `$${name} is reassigned by the command` : `$${name} is not set in this agent's environment`;
       }
@@ -199,11 +276,11 @@ function parse(script: string, vars: VarScope): Parsed {
       while (i < script.length && script[i] !== '"') {
         const d = script[i];
         if (d === '\\' && '$`"\\\n'.includes(script[i + 1] ?? '')) { x.text += script[i + 1] === '\n' ? '' : script[i + 1]; i += 2; continue; }
-        if (d === '$') { expand(x); continue; }
+        if (d === '$') { expand(x, true); continue; }
         if (d === '`') {
           const j = script.indexOf('`', i + 1);
           subs.push(script.slice(i + 1, j < 0 ? script.length : j));
-          x.unresolved = true;
+          unresolved(x);
           i = j < 0 ? script.length : j + 1;
           continue;
         }
@@ -213,19 +290,25 @@ function parse(script: string, vars: VarScope): Parsed {
       i++;
       continue;
     }
-    if (c === '$') { expand(begin()); continue; }
+    if (c === '$') { expand(begin(), false); continue; }
     if (c === '`') {
       const x = begin(); mark(x);
       const j = script.indexOf('`', i + 1);
       subs.push(script.slice(i + 1, j < 0 ? script.length : j));
-      x.unresolved = true;
+      unresolved(x);
+      x.uncertainArgv = true;
       i = j < 0 ? script.length : j + 1;
       continue;
     }
     if (c === '<' || c === '>' || (c === '&' && script[i + 1] === '>')) {
-      if (c === '<' && script[i + 1] === '(') {
+      if (c !== '&' && script[i + 1] === '(') {
         const [body, after] = readBalanced(script, i + 2);
         subs.push(body);
+        // Process substitution contributes an argv word, unlike redirection.
+        const x = begin();
+        mark(x);
+        unresolved(x);
+        x.uncertainArgv = true;
         i = after;
         continue;
       }
@@ -236,6 +319,11 @@ function parse(script: string, vars: VarScope): Parsed {
       let op = '';
       while (i < script.length && '<>&|-'.includes(script[i])) { op += script[i]; i++; }
       while (script[i] === ' ' || script[i] === '\t') i++;
+      if ((script[i] === '<' || script[i] === '>') && script[i + 1] === '(') {
+        const [body, after] = readBalanced(script, i + 2);
+        subs.push(body);
+        i = after;
+      }
       const hereStart = i;
       while (i < script.length && !' \t\n;&|()<>'.includes(script[i])) i++;
       if (op === '<<' || op === '<<-') {
@@ -250,6 +338,7 @@ function parse(script: string, vars: VarScope): Parsed {
       continue;
     }
     const x = begin();
+    if (c === '{' || (c === '~' && x.text === '' && x.special === Infinity && /[\w+-]/.test(script[i + 1] ?? ''))) x.uncertainArgv = true;
     if ((c === '*' || c === '?' || c === '[') && x.glob < 0) x.glob = x.text.length;
     if (c === '~' && x.text === '' && x.special === Infinity && (i + 1 >= script.length || '/ \t\n;&|)'.includes(script[i + 1]))) {
       x.text += vars.home;
@@ -288,21 +377,241 @@ function canonical(p: string, keepLeaf = false): string {
   return tail.length ? join(real, ...tail) : real;
 }
 
+const COMMIT_MSG_TMP = 'COMMIT_MSG_TMP';
+
+/** The commit rule's temp message file: a regular file (not a link) named COMMIT_MSG_TMP directly in a git dir. */
+function isCommitMsgTmpInGitDir(p: string): boolean {
+  if (basename(p) !== COMMIT_MSG_TMP) return false;
+  try {
+    if (!lstatSync(p).isFile()) return false;
+    const dir = dirname(p);
+    const kind = (name: string): 'file' | 'dir' | null => {
+      try {
+        const st = lstatSync(join(dir, name));
+        return st.isFile() ? 'file' : st.isDirectory() ? 'dir' : null;
+      } catch { return null; }
+    };
+    return kind('HEAD') === 'file' && (kind('objects') === 'dir' || kind('commondir') === 'file');
+  } catch { return false; }
+}
+
 function within(p: string, root: string, allowEqual: boolean): boolean {
   if (p === root) return allowEqual;
   return p.startsWith(root.endsWith(sep) ? root : root + sep);
 }
 
-interface Violation { reason: string }
+/** GitHub account logins configured in `gh` CLI (`$GH_CONFIG_DIR/hosts.yml` or `~/.config/gh/hosts.yml`). */
+export function ghGithubLogins(home: string, env: Record<string, string | undefined> = process.env): string[] {
+  const cfgDir = env.GH_CONFIG_DIR?.trim() ? resolve(env.GH_CONFIG_DIR.trim()) : join(home, '.config', 'gh');
+  let text: string;
+  try { text = readFileSync(join(cfgDir, 'hosts.yml'), 'utf8'); } catch { return []; }
+  const out = new Set<string>();
+  let inGithub = false;
+  let inUsers = false;
+  let usersIndent = -1;
+  let userEntryIndent = -1;
+  for (const raw of text.split(/\r?\n/)) {
+    if (!raw.trim() || raw.trimStart().startsWith('#')) continue;
+    const leading = /^([ \t]*)/.exec(raw)![1];
+    if (leading.includes('\t')) return [];
+    const indent = leading.length;
+    const line = raw.trim();
+    if (indent === 0) {
+      if (line.startsWith('-')) return [];
+      inGithub = /^github\.com\s*:/.test(line);
+      inUsers = false;
+      usersIndent = -1;
+      userEntryIndent = -1;
+      continue;
+    }
+    if (!inGithub) continue;
+    if (inUsers && indent <= usersIndent) {
+      inUsers = false;
+      usersIndent = -1;
+      userEntryIndent = -1;
+    }
+    if (inUsers) {
+      if (line.startsWith('-')) return [];
+      if (userEntryIndent === -1) userEntryIndent = indent;
+      if (indent < userEntryIndent) return [];
+      if (indent > userEntryIndent) continue;
+      const m = /^['"]?([A-Za-z0-9-]+)['"]?\s*:/.exec(line);
+      if (!m) return [];
+      out.add(m[1]);
+      continue;
+    }
+    if (/^users\s*:/.test(line)) {
+      if (!/^users\s*:\s*(?:#.*)?$/.test(line)) return [];
+      inUsers = true;
+      usersIndent = indent;
+      userEntryIndent = -1;
+      continue;
+    }
+    const um = /^user\s*:\s*['"]?([A-Za-z0-9-]+)['"]?$/.exec(line);
+    if (um) out.add(um[1]);
+  }
+  return [...out];
+}
+
+const SAFE_PUSH_FLAGS = new Set([
+  '--all', '--branches', '--tags', '--follow-tags', '--dry-run', '--porcelain',
+  '--atomic', '--no-atomic', '--thin', '--no-thin', '--quiet', '--verbose', '--set-upstream',
+  '--progress', '--no-progress', '--no-verify', '--verify', '--ipv4', '--ipv6',
+  '--signed', '--no-signed', '--no-force', '--no-force-with-lease', '--no-force-if-includes',
+  '--no-recurse-submodules'
+]);
+const SAFE_PUSH_SHORT_FLAGS = new Set(['q', 'v', 'u', 'n', '4', '6']);
+
+/** Runs `git` against a specific repository without inheriting ambient GIT_* overrides. */
+function runGit(gitArgs: string[], args: string[]): string | null {
+  const env = { ...process.env };
+  for (const k of ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT']) delete env[k];
+  try {
+    return execFileSync('git', [...gitArgs, ...args], { encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'ignore'] });
+  } catch {
+    return null;
+  }
+}
+
+/** True only for a clean GitHub HTTPS or SSH URL whose owner belongs to `owners`. */
+function isApprovedGithubUrl(rawUrl: string, owners: Set<string>): boolean {
+  if (!rawUrl || rawUrl.trim() !== rawUrl || /[\s?#\\%\x00-\x1f]/.test(rawUrl)) return false;
+  if (!rawUrl.includes('://')) {
+    const m = /^git@github\.com:([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(rawUrl);
+    if (!m) return false;
+    return owners.has(m[1].toLowerCase()) && m[2] !== '.' && m[2] !== '..';
+  }
+  let u: URL;
+  try { u = new URL(rawUrl); } catch { return false; }
+  if (u.protocol !== 'https:' && u.protocol !== 'ssh:') return false;
+  if (u.hostname.toLowerCase() !== 'github.com' || u.port || u.search || u.hash || u.password) return false;
+  if (u.protocol === 'ssh:' && u.username && u.username !== 'git') return false;
+  if (u.protocol === 'https:' && u.username) return false;
+  const m = /^\/([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/.exec(u.pathname);
+  if (!m) return false;
+  return owners.has(m[1].toLowerCase()) && m[2] !== '.' && m[2] !== '..';
+}
+
+interface ParsedPushArgs {
+  repoOpts: string[];
+  pos: string[];
+}
+
+/** Parses `git push` flags strictly for routine Boss pushes; returns null on force flags, unresolved expansions, or unknown options. */
+function parsePushArgs(args: Word[]): ParsedPushArgs | null {
+  const repoOpts: string[] = [];
+  const pos: string[] = [];
+  let dashdash = false;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a.unresolved) return null;
+    const t = a.text;
+    if (dashdash || !t.startsWith('-') || t === '-') {
+      pos.push(t);
+      continue;
+    }
+    if (t === '--') { dashdash = true; continue; }
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      const opt = eq > 0 ? t.slice(0, eq) : t;
+      const inline = eq > 0 ? t.slice(eq + 1) : null;
+      if (opt === '--repo') {
+        const val = inline ?? (i + 1 < args.length && !args[i + 1].unresolved ? args[++i].text : null);
+        if (!val) return null;
+        repoOpts.push(val);
+        continue;
+      }
+      if (opt === '--push-option') {
+        if (inline === null) {
+          if (i + 1 >= args.length || args[i + 1].unresolved) return null;
+          i++;
+        }
+        continue;
+      }
+      if (SAFE_PUSH_FLAGS.has(t)) continue;
+      if (opt === '--signed' && inline !== null && /^(true|false|if-asked)$/.test(inline)) continue;
+      if (opt === '--recurse-submodules' && inline !== null && /^(check|on-demand|only|no)$/.test(inline)) continue;
+      return null;
+    }
+    for (let k = 1; k < t.length; k++) {
+      const ch = t[k];
+      if (ch === 'o') {
+        if (k + 1 >= t.length) {
+          if (i + 1 >= args.length || args[i + 1].unresolved) return null;
+          i++;
+        }
+        break;
+      }
+      if (!SAFE_PUSH_SHORT_FLAGS.has(ch)) return null;
+    }
+  }
+  return { repoOpts, pos };
+}
+
+function looksLikeRemoteTarget(arg: string, repoRoot: string, remotes: Set<string>): boolean {
+  if (remotes.has(arg)) return true;
+  if (arg.includes('://') || arg.startsWith('/') || arg.startsWith('.') || arg.startsWith('~')) return true;
+  if (/^(?:[^/]+@[^/:]+:|(?:localhost|[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+):)/.test(arg)) return true;
+  const candidate = resolve(repoRoot, arg);
+  return existsSync(join(candidate, 'HEAD')) || existsSync(join(candidate, '.git'));
+}
+
+function resolveImplicitRemote(gitArgs: string[]): string {
+  const branch = runGit(gitArgs, ['symbolic-ref', '--quiet', '--short', 'HEAD'])?.trim() || '';
+  if (branch) {
+    const pr = runGit(gitArgs, ['config', '--get', `branch.${branch}.pushRemote`])?.trim();
+    if (pr) return pr;
+  }
+  const pd = runGit(gitArgs, ['config', '--get', 'remote.pushDefault'])?.trim();
+  if (pd) return pd;
+  if (branch) {
+    const r = runGit(gitArgs, ['config', '--get', `branch.${branch}.remote`])?.trim();
+    if (r) return r;
+  }
+  return 'origin';
+}
+
+function verifyPushDestination(gitArgs: string[], dest: string | null, remotes: Set<string>, owners: Set<string>): boolean {
+  const remoteName = dest === null ? resolveImplicitRemote(gitArgs) : (remotes.has(dest) ? dest : null);
+  if (remoteName !== null) {
+    if (!remotes.has(remoteName)) return false;
+    if (runGit(gitArgs, ['config', '--bool', '--get', `remote.${remoteName}.mirror`])?.trim() === 'true') return false;
+    const pushSpecs = runGit(gitArgs, ['config', '--get-all', `remote.${remoteName}.push`]);
+    if (pushSpecs && pushSpecs.split('\n').some((l) => l.trim().startsWith('+'))) return false;
+    const urlsRaw = runGit(gitArgs, ['remote', 'get-url', '--push', '--all', remoteName]);
+    if (!urlsRaw) return false;
+    const urls = urlsRaw.split('\n').map((l) => l.trim()).filter(Boolean);
+    return urls.length > 0 && urls.every((u) => isApprovedGithubUrl(u, owners));
+  }
+  if (!dest || !isApprovedGithubUrl(dest, owners)) return false;
+  const rewrites = runGit(gitArgs, ['config', '--get-regexp', '^url\\..*\\.(push)?insteadof$']);
+  if (rewrites) {
+    for (const line of rewrites.split('\n')) {
+      const m = /^url\.(.+)\.(?:push)?insteadof\s+(.+)$/.exec(line.trim());
+      if (m && dest.startsWith(m[2]) && !isApprovedGithubUrl(m[1] + dest.slice(m[2].length), owners)) return false;
+    }
+  }
+  return true;
+}
+
+interface Violation { reason: string; guard: GuardId }
 
 class Analyzer {
   private roots: string[];
+  private deleteFiles: string[];
+  private noOverwriteFiles: string[];
   private pushRepos: string[];
+  private bossPushRepos: string[];
+  private bossPushOwners: Set<string>;
   private vars: VarScope;
   constructor(private ctx: GuardContext, command = '') {
     this.vars = varScope(command, ctx.home, ctx.env);
     this.roots = ctx.deleteRoots.map((r) => canonical(r));
+    this.deleteFiles = (ctx.deleteFiles ?? []).map((r) => canonical(r));
+    this.noOverwriteFiles = (ctx.noOverwriteFiles ?? []).map((r) => canonical(r, true));
     this.pushRepos = ctx.pushRepos.map((r) => canonical(r));
+    this.bossPushRepos = (ctx.bossPushRepos ?? []).map((r) => canonical(r));
+    this.bossPushOwners = new Set((ctx.bossPushOwners ?? []).map((o) => o.toLowerCase()));
   }
 
   /** Absolute path for a word, or null when it cannot be known. */
@@ -322,38 +631,366 @@ class Analyzer {
       inside = true;
     }
     const abs = this.pathOf(raw, cwd);
-    if (!abs) return { reason: `cannot resolve delete target "${x.text}"${x.unknown ? ` (${x.unknown})` : ''}` };
+    if (!abs) return { guard: 'delete-unresolved', reason: `cannot resolve delete target "${x.text}"${x.unknown ? ` (${x.unknown})` : ''}` };
     const real = canonical(abs, !inside && !x.text.endsWith('/'));
-    if (this.roots.some((r) => within(real, r, inside))) return null;
-    return { reason: `delete of ${real} is outside this agent's scratch` };
+    if (this.roots.some((r) => within(real, r, inside)) || (!inside && this.deleteFiles.includes(real))) return null;
+    if (!inside && x.glob < 0 && isCommitMsgTmpInGitDir(real)) return null;
+    return { guard: 'delete-outside', reason: `delete of ${real} is outside this agent's scratch` };
   }
 
   checkFileDelete(path: string, cwd: string | null): Violation | null {
     return this.checkDelete({ text: path, unresolved: false, glob: -1, special: Infinity }, cwd, false);
   }
 
-  private checkPush(repoDir: string | null): Violation | null {
-    if (repoDir) {
-      const real = canonical(repoDir);
+  private sliceWord(w: Word, offset: number): Word {
+    return {
+      text: w.text.slice(offset),
+      unresolved: w.unresolved,
+      unknown: w.unknown,
+      uncertainArgv: w.uncertainArgv,
+      glob: w.glob >= offset ? w.glob - offset : -1,
+      special: w.special === Infinity ? Infinity : Math.max(0, w.special - offset)
+    };
+  }
+
+  private checkMoveOverwrite(args: Word[], cwd: string | null, push: (v: Violation | null) => void): void {
+    if (this.noOverwriteFiles.length === 0) return;
+    const deny = (reason: string): void => push({ guard: 'delete-outside', reason });
+    const stableOptionArg = (w: Word): boolean => !w.uncertainArgv && w.glob < 0;
+    let dashdash = false;
+    let targetDir: Word | null = null;
+    let noTargetDir = false;
+    let optionsAfterOperand = false;
+    const pos: Word[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const word = args[i];
+      const t = word.text;
+      const unresolvedAt = word.unresolvedAt ?? Infinity;
+      if (!dashdash && word.uncertainArgv) {
+        return deny(`ambiguous mv argument "${t}" before "--" when verified vault-inbox .done copies exist; pass a literal argument or quote expansions`);
+      }
+      if (!dashdash && t === '-' && word.unresolved && unresolvedAt > 0) {
+        return deny('unrecognized or ambiguous mv option "-" when verified vault-inbox .done copies exist; use a full supported option name');
+      }
+      if (!dashdash && pos.length > 0 && t.startsWith('-') && t !== '-') optionsAfterOperand = true;
+      if (!dashdash && t === '--' && !word.unresolved && word.glob < 0) { dashdash = true; continue; }
+      if (!dashdash && t.startsWith('--')) {
+        const eq = t.indexOf('=');
+        const optName = eq >= 0 ? t.slice(0, eq) : t;
+        const optSpellUncertain = word.glob >= 0 || (word.unresolved && (eq < 0 || unresolvedAt <= eq));
+        if (!optSpellUncertain && MV_LONG_REQ_ARG.has(optName)) {
+          const argWord = eq >= 0 ? this.sliceWord(word, eq + 1) : (args[++i] ?? null);
+          if (!argWord) {
+            push({
+              guard: 'delete-outside',
+              reason: `mv option "${optName}" is missing its argument when verified vault-inbox .done copies exist; use a full supported option name`
+            });
+            return;
+          }
+          if (!stableOptionArg(argWord)) return deny(`cannot verify mv argument for "${optName}"; pass a literal argument`);
+          if (optName === '--target-directory') targetDir = argWord;
+          continue;
+        }
+        if (!optSpellUncertain && (eq >= 0 ? MV_LONG_OPT_EQ.has(optName) : MV_LONG_NO_ARG.has(optName))) {
+          if (optName === '--no-target-directory') noTargetDir = true;
+          continue;
+        }
+        push({
+          guard: 'delete-outside',
+          reason: `unrecognized or ambiguous mv option "${optName}" when verified vault-inbox .done copies exist; use a full supported option name`
+        });
+        return;
+      }
+      if (!dashdash && t.startsWith('-') && t.length > 1) {
+        if (word.glob >= 0) return deny(`cannot verify mv option "${t}"; use a literal option`);
+        let consumedArg = false;
+        for (let c = 1; c < t.length; c++) {
+          if (unresolvedAt <= c) {
+            push({
+              guard: 'delete-outside',
+              reason: `unrecognized or ambiguous mv option "${t}" when verified vault-inbox .done copies exist; use a full supported option name`
+            });
+            return;
+          }
+          const ch = t[c];
+          if (ch === 't' || ch === 'S') {
+            if (c + 1 === t.length && word.unresolved) {
+              return deny(`cannot tell whether mv option "-${ch}" has an attached argument; pass a literal option or a separate argument`);
+            }
+            const argWord = c + 1 < t.length
+              ? this.sliceWord(word, c + 1)
+              : (args[++i] ?? null);
+            if (!argWord) {
+              push({
+                guard: 'delete-outside',
+                reason: `mv option "-${ch}" is missing its argument when verified vault-inbox .done copies exist; use a full supported option name`
+              });
+              return;
+            }
+            if (!stableOptionArg(argWord)) return deny(`cannot verify mv argument for "-${ch}"; pass a literal argument`);
+            if (ch === 't') targetDir = argWord;
+            consumedArg = true;
+            break;
+          }
+          if (ch === 'T') noTargetDir = true;
+          if (MV_SHORT_NO_ARG.has(ch)) continue;
+          push({
+            guard: 'delete-outside',
+            reason: `unrecognized or ambiguous mv option "-${ch}" when verified vault-inbox .done copies exist; use a full supported option name`
+          });
+          return;
+        }
+        if (!consumedArg && word.unresolved) {
+          push({
+            guard: 'delete-outside',
+            reason: `unrecognized or ambiguous mv option "${t}" when verified vault-inbox .done copies exist; use a full supported option name`
+          });
+          return;
+        }
+        continue;
+      }
+      // The first character survives quoted scalar expansion. A leading glob
+      // needs an explicit non-dash character list to prove the same property.
+      const bracketPrefix = word.glob === 0 ? MV_NON_OPTION_GLOB_PREFIX.exec(t)?.[0] : undefined;
+      if (!dashdash && (unresolvedAt === 0 || (word.glob === 0 && (!bracketPrefix || unresolvedAt < bracketPrefix.length)))) {
+        push({
+          guard: 'delete-outside',
+          reason: `ambiguous mv argument "${t}" before "--" when verified vault-inbox .done copies exist; pass a literal path or place "--" before operands`
+        });
+        return;
+      }
+      pos.push(word);
+    }
+
+    // GNU getopt permutes options by default and stops at the first operand in
+    // POSIX mode. A later option or -- can become a source or the destination.
+    if (optionsAfterOperand) return deny('cannot verify mv option ordering; place options and "--" before the operands');
+    if (targetDir && noTargetDir) return deny('mv combines target-directory and no-target-directory options; use only one');
+    let sources: Word[];
+    let destWord: Word;
+    let destIsDir: boolean;
+    if (targetDir !== null) {
+      if (pos.length === 0) return;
+      sources = pos;
+      destWord = targetDir;
+      destIsDir = true;
+    } else if (pos.length >= 2) {
+      sources = pos.slice(0, -1);
+      destWord = pos[pos.length - 1];
+      // Globs can disappear. Use the destination itself, since a multi-source
+      // invocation can become a one-source rename onto a protected file.
+      destIsDir = !noTargetDir && destWord.text.endsWith('/');
+    } else {
+      if (pos.some((w) => w.glob >= 0 || w.uncertainArgv)) {
+        return deny('cannot verify mv destination from an expanded operand; pass a literal destination path');
+      }
+      return;
+    }
+
+    if (destWord.glob >= 0 || destWord.uncertainArgv) {
+      push({
+        guard: 'delete-outside',
+        reason: `cannot verify move destination "${destWord.text}" against protected vault-inbox .done copies; pass a literal destination path`
+      });
+      return;
+    }
+
+    let destAbs = destWord.text && !destWord.unresolved
+      ? (isAbsolute(destWord.text) ? destWord.text : cwd && `${cwd}${sep}${destWord.text}`)
+      : null;
+    if (!destAbs) {
+      push({
+        guard: 'delete-outside',
+        reason: `cannot resolve move destination "${destWord.text}"${destWord.unknown ? ` (${destWord.unknown})` : ''} against protected vault-inbox .done copies; pass a literal destination path`
+      });
+      return;
+    }
+
+    // Resolve a traversed parent in filesystem order. Lexically collapsing
+    // `..` before following a symlink can point at a different directory.
+    if (destAbs.split(sep).includes('..')) {
+      try {
+        const leaf = basename(destAbs);
+        destAbs = leaf === '..'
+          ? realpathSync.native(destAbs)
+          : join(realpathSync.native(dirname(destAbs)), leaf);
+      } catch {
+        return deny(`cannot resolve move destination "${destWord.text}"; pass a literal path with a resolvable parent`);
+      }
+    }
+    if (!noTargetDir && !destIsDir) {
+      const probed = canonical(destAbs);
+      try { destIsDir = existsSync(probed) && lstatSync(probed).isDirectory(); } catch { destIsDir = false; }
+    }
+    const realDest = canonical(destAbs, !destIsDir);
+    if (!destIsDir) {
+      if (this.noOverwriteFiles.includes(realDest)) {
+        push({
+          guard: 'delete-outside',
+          reason: `moving onto verified filed copy ${realDest} would overwrite its keeper disposition; remove the verified pending original with rm instead`
+        });
+      }
+      return;
+    }
+
+    if (!this.noOverwriteFiles.some((f) => dirname(f) === realDest)) return;
+
+    for (const src of sources) {
+      if (src.glob >= 0 || src.uncertainArgv) {
+        push({
+          guard: 'delete-outside',
+          reason: `cannot verify move source "${src.text}" into protected ${realDest}; pass a literal source path`
+        });
+        continue;
+      }
+      const srcAbs = this.pathOf(src, cwd);
+      if (!srcAbs) {
+        push({
+          guard: 'delete-outside',
+          reason: `cannot resolve move source "${src.text}"${src.unknown ? ` (${src.unknown})` : ''} into protected ${realDest}; pass a literal source path`
+        });
+        continue;
+      }
+      const candidate = canonical(join(realDest, basename(srcAbs)), true);
+      if (this.noOverwriteFiles.includes(candidate)) {
+        push({
+          guard: 'delete-outside',
+          reason: `moving onto verified filed copy ${candidate} would overwrite its keeper disposition; remove the verified pending original with rm instead`
+        });
+      }
+    }
+  }
+
+  private isRoutineBossPush(
+    pushRepo: string | null,
+    gitDir: string | null,
+    literalPush: boolean,
+    pushArgs: Word[],
+    configs: Word[]
+  ): boolean {
+    if (!this.ctx.isBoss || !this.bossPushRepos.length || !literalPush) return false;
+    if (configs.length > 0) return false;
+    const parsed = parsePushArgs(pushArgs);
+    if (!parsed) return false;
+
+    let repoRoot: string | null = null;
+    let gitArgs: string[];
+    if (gitDir !== null) {
+      const realGitDir = canonical(gitDir);
+      if (!existsSync(realGitDir) || basename(realGitDir) !== '.git') return false;
+      repoRoot = dirname(realGitDir);
+      if (!this.bossPushRepos.includes(repoRoot)) return false;
+      gitArgs = ['--git-dir', realGitDir];
+    } else {
+      if (!pushRepo || !existsSync(pushRepo)) return false;
+      const root = enclosingRepo(canonical(pushRepo));
+      if (!root) return false;
+      repoRoot = canonical(root);
+      if (!this.bossPushRepos.includes(repoRoot)) return false;
+      gitArgs = ['-C', repoRoot];
+    }
+
+    const remotesRaw = runGit(gitArgs, ['remote']);
+    if (remotesRaw === null) return false;
+    const remotes = new Set(remotesRaw.split('\n').map((l) => l.trim()).filter(Boolean));
+
+    const { repoOpts, pos } = parsed;
+    const dests: Array<string | null> = [];
+    let refspecs: string[] = [];
+    if (repoOpts.length > 0) {
+      for (const r of repoOpts) dests.push(r);
+      if (pos.length > 0 && looksLikeRemoteTarget(pos[0], repoRoot, remotes)) {
+        dests.push(pos[0]);
+        refspecs = pos.slice(1);
+      } else {
+        refspecs = pos;
+      }
+    } else if (pos.length > 0) {
+      dests.push(pos[0]);
+      refspecs = pos.slice(1);
+    } else {
+      dests.push(null);
+    }
+
+    if (pos.length > 0 && (pos[0].startsWith('+') || pos[0].startsWith(':'))) return false;
+    if (refspecs.some((r) => r.startsWith('+') || r.startsWith(':'))) return false;
+    return dests.every((d) => verifyPushDestination(gitArgs, d, remotes, this.bossPushOwners));
+  }
+
+  private checkPush(
+    pushRepo: string | null,
+    gitDir: string | null,
+    literalPush: boolean,
+    pushArgs: Word[],
+    configs: Word[]
+  ): Violation | null {
+    const repoTarget = gitDir ? dirname(canonical(gitDir)) : pushRepo;
+    if (repoTarget) {
+      const real = canonical(repoTarget);
       if (this.pushRepos.some((r) => within(real, r, true))) return null;
     }
-    return { reason: 'git push is denied for agents; the boss pushes after review' };
+    if (this.isRoutineBossPush(pushRepo, gitDir, literalPush, pushArgs, configs)) return null;
+    return { guard: 'push', reason: 'git push is denied for agents; the boss pushes after review' };
+  }
+
+  /** A segment that cannot change what a later push does: `cd`, a read-only
+   *  git command with no config override, or a text trimmer. */
+  private isInertSegment(words: Word[]): boolean {
+    let k = 0;
+    while (k < words.length && isAssignment(words[k])) {
+      if (/^GIT_/.test(words[k].text)) return false;
+      k++;
+    }
+    // A standalone assignment persists in the shell (HOME=, XDG_CONFIG_HOME= redirect git config), so it is never inert.
+    if (k >= words.length) return false;
+    if (words[k].unresolved) return false;
+    // Bare names only: a path-qualified command can be an agent-written script (card 2119).
+    const name = words[k].text;
+    if (name.includes('/')) return false;
+    if (name !== 'git') return INERT_COMMANDS.has(name);
+    let j = k + 1;
+    while (j < words.length && words[j].text === '-C' && words[j + 1]) j += 2;
+    const sub = words[j];
+    if (!sub || sub.unresolved || !INERT_GIT.has(sub.text)) return false;
+    return !words.slice(j + 1).some((word) => word.unresolved || GIT_ACTIVE_OPTION.test(word.text));
   }
 
   /** Violations of one script, starting in cwd. */
-  run(script: string, cwd: string | null, inheritedOverride: string | null, out: Array<{ v: Violation; override: string | null }>): void {
+  run(
+    script: string,
+    cwd: string | null,
+    inheritedOverride: string | null,
+    out: Array<{ v: Violation; override: string | null }>,
+    allowRoutineBossPush = true
+  ): void {
     const { segments, subs } = parse(script, this.vars);
-    for (const sub of subs) this.run(sub, cwd, inheritedOverride, out);
-    for (const segment of segments) cwd = this.segment(segment, cwd, inheritedOverride, out);
+    const canRoutine = allowRoutineBossPush && subs.length === 0;
+    for (const sub of subs) this.run(sub, cwd, inheritedOverride, out, false);
+    // A routine push is the only command in its script that is not inert (card 2119).
+    const live = canRoutine && !WRITES_FILES.test(script.replace(HARMLESS_REDIRECTS, ''))
+      ? segments.map((_, i) => i).filter((i) => !this.isInertSegment(segments[i]))
+      : [];
+    for (let i = 0; i < segments.length; i++) {
+      const segCanRoutine = live.length === 1 && live[0] === i;
+      cwd = this.segment(segments[i], cwd, inheritedOverride, out, segCanRoutine);
+    }
   }
 
   /** Checks one simple command; returns the cwd for the next one. */
-  private segment(words: Word[], cwd: string | null, inherited: string | null, out: Array<{ v: Violation; override: string | null }>): string | null {
+  private segment(
+    words: Word[],
+    cwd: string | null,
+    inherited: string | null,
+    out: Array<{ v: Violation; override: string | null }>,
+    allowRoutineBossPush = true
+  ): string | null {
     let k = 0;
     let override = inherited;
+    let hasEnvPrefix = false;
     const push = (v: Violation | null): void => { if (v) out.push({ v, override }); };
     for (;;) {
       while (k < words.length && isAssignment(words[k])) {
+        hasEnvPrefix = true;
         const t = words[k].text;
         if (t.startsWith(`${OVERRIDE_VAR}=`)) override = words[k].unresolved ? null : t.slice(OVERRIDE_VAR.length + 1).trim() || null;
         k++;
@@ -367,6 +1004,7 @@ class Analyzer {
         continue;
       }
       if (name === 'env') {
+        hasEnvPrefix = true;
         k++;
         while (k < words.length && words[k].text.startsWith('-')) k++;
         continue;
@@ -391,12 +1029,13 @@ class Analyzer {
     if (SHELLS.has(name)) {
       const ci = args.findIndex((a) => /^-[a-z]*c[a-z]*$/.test(a.text));
       if (ci >= 0 && args[ci + 1]) {
-        if (args[ci + 1].unresolved) push({ reason: `cannot read the script passed to ${name} -c` });
-        else this.run(args[ci + 1].text, cwd, override, out);
+        if (args[ci + 1].unresolved) push({ guard: 'shell-script', reason: `cannot read the script passed to ${name} -c` });
+        else this.run(args[ci + 1].text, cwd, override, out, false);
       }
       return cwd;
     }
-    if (name === 'git') { this.git(args, cwd, push); return cwd; }
+    if (name === 'mv') { this.checkMoveOverwrite(args, cwd, push); return cwd; }
+    if (name === 'git') { this.git(args, cwd, push, allowRoutineBossPush && !hasEnvPrefix); return cwd; }
     if (DELETERS.has(name)) {
       let dashdash = false;
       for (const a of args) {
@@ -431,40 +1070,77 @@ class Analyzer {
     return cwd;
   }
 
-  private git(args: Word[], cwd: string | null, push: (v: Violation | null) => void): void {
-    let repo = cwd;
+  private git(
+    args: Word[],
+    cwd: string | null,
+    push: (v: Violation | null) => void,
+    allowRoutineBossPush = true
+  ): void {
+    let pushRepo = cwd;
+    let workTree = cwd;
     let gitDir: string | null = null;
     const aliases = new Map<string, string>();
+    const configs: Word[] = [];
+    let hasUnresolvedGlobal = false;
     let j = 0;
     while (j < args.length && args[j].text.startsWith('-')) {
       const a = args[j];
+      if (a.unresolved) hasUnresolvedGlobal = true;
+      if (a.text.startsWith('-C') && a.text.length > 2) {
+        pushRepo = this.pathOf({ ...a, text: a.text.slice(2) }, pushRepo);
+        workTree = pushRepo;
+        j++;
+        continue;
+      }
+      if (a.text.startsWith('-c') && a.text.length > 2) {
+        const val: Word = { ...a, text: a.text.slice(2) };
+        configs.push(val);
+        const m = /^alias\.([^=]+)=(.*)$/s.exec(val.text);
+        if (m) aliases.set(m[1], m[2]);
+        j++;
+        continue;
+      }
+      if (a.text === '--bare') hasUnresolvedGlobal = true;
       const eq = a.text.indexOf('=');
       const opt = a.text.startsWith('--') && eq > 0 ? a.text.slice(0, eq) : a.text;
       const inline = a.text.startsWith('--') && eq > 0;
       if (!GIT_ARG_OPTS.has(opt)) { j++; continue; }
       const val: Word | undefined = inline ? { ...a, text: a.text.slice(eq + 1) } : args[j + 1];
       j += inline ? 1 : 2;
-      if (!val) break;
-      if (opt === '-C') repo = this.pathOf(val, repo);
-      else if (opt === '--git-dir') gitDir = this.pathOf(val, repo);
-      else if (opt === '--work-tree') repo = this.pathOf(val, repo);
-      else if (opt === '-c') {
+      if (!val) { hasUnresolvedGlobal = true; break; }
+      if (val.unresolved) hasUnresolvedGlobal = true;
+      if (opt === '-C') {
+        pushRepo = this.pathOf(val, pushRepo);
+        workTree = pushRepo;
+      } else if (opt === '--git-dir') {
+        gitDir = this.pathOf(val, pushRepo);
+      } else if (opt === '--work-tree') {
+        workTree = this.pathOf(val, workTree);
+      } else if (opt === '-c') {
+        configs.push(val);
         const m = /^alias\.([^=]+)=(.*)$/s.exec(val.text);
         if (m) aliases.set(m[1], m[2]);
+      } else if (opt === '--config-env') {
+        configs.push(val);
       }
     }
-    const sub = args[j]?.text;
+    const subWord = args[j];
+    const sub = subWord?.text;
     if (!sub) return;
     const alias = aliases.get(sub);
     const pushes = sub === 'push' || sub === 'send-pack' || (alias !== undefined && /\b(push|send-pack)\b/.test(alias));
-    if (pushes) { push(this.checkPush(gitDir ? dirname(gitDir) : repo)); return; }
+    if (pushes) {
+      const literalPush = allowRoutineBossPush && sub === 'push' && !subWord.unresolved && alias === undefined && !hasUnresolvedGlobal;
+      push(this.checkPush(pushRepo, gitDir, literalPush, args.slice(j + 1), configs));
+      return;
+    }
     if (sub === 'clean') {
       const rest = args.slice(j + 1);
       const dd = rest.findIndex((a) => a.text === '--');
       const specs = (dd >= 0 ? rest.slice(dd + 1) : rest.filter((a) => !a.text.startsWith('-')));
-      const base: Word = { text: repo ?? '', unresolved: repo === null, glob: -1, special: Infinity };
+      const base: Word = { text: workTree ?? '', unresolved: workTree === null, glob: -1, special: Infinity };
       if (!specs.length) push(this.checkDelete(base, cwd, true));
-      for (const s of specs) push(this.checkDelete(s, repo, true));
+      for (const s of specs) push(this.checkDelete(s, workTree, true));
     }
   }
 }
@@ -476,7 +1152,7 @@ export function guardShellCommand(command: string, ctx: GuardContext): GuardVerd
   for (const f of found) {
     if (ctx.isBoss && f.override) { override ??= f.override; continue; }
     const lift = ctx.isBoss ? ` Lead the command with ${OVERRIDE_VAR}="<reason>" to lift this (the reason is logged).` : '';
-    return { deny: `Denied by Camp's agent guard: ${f.v.reason}.${lift}`, override: null };
+    return { deny: `Denied by Camp's agent guard: ${f.v.reason}.${lift}`, override: null, guard: f.v.guard };
   }
   return { deny: null, override };
 }
@@ -505,7 +1181,7 @@ export function guardPatch(patch: string, ctx: GuardContext): GuardVerdict {
     const v = analyzer.checkFileDelete(path, ctx.cwd);
     if (v) {
       const lift = ctx.isBoss ? ` Delete it with rm instead, led by ${OVERRIDE_VAR}="<reason>" (the reason is logged).` : '';
-      return { deny: `Denied by Camp's agent guard: ${v.reason}.${lift}`, override: null };
+      return { deny: `Denied by Camp's agent guard: ${v.reason}.${lift}`, override: null, guard: v.guard };
     }
   }
   return { deny: null, override: null };
@@ -524,6 +1200,14 @@ export function patchTextOf(toolName: string | undefined, input: unknown): strin
   const o = input as { command?: unknown; patch?: unknown; input?: unknown };
   const body = [o.command, o.patch, o.input].find((v) => typeof v === 'string');
   return typeof body === 'string' ? body : null;
+}
+
+/** A shell call's declared timeout in ms (Claude Bash `timeout`, Codex `timeout_ms`): the call returns by then. */
+export function shellTimeoutMs(toolName: string | undefined, input: unknown): number | undefined {
+  if (!toolName || !SHELL_TOOL_NAMES.includes(toolName) || !input || typeof input !== 'object') return undefined;
+  const o = input as { timeout?: unknown; timeout_ms?: unknown };
+  const ms = o.timeout ?? o.timeout_ms;
+  return typeof ms === 'number' && Number.isFinite(ms) && ms > 0 ? ms : undefined;
 }
 
 /** A shell tool input as one command string, or null when it is not one. */

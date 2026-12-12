@@ -9,6 +9,7 @@ import { useStore } from '@/store/store';
 import { parse } from '@/components/AskMeTab';
 import { waitsOnHuman } from '@/components/TasksKanban';
 import { useDesktopMirror } from './mirror';
+import { useGamingMode } from '@/hooks/useGamingMode';
 import { DesktopWalkers, stripHeightFor, type ShapeRect } from './DesktopWalkers';
 
 const POLL_MS = 5000;
@@ -17,6 +18,7 @@ const SCALES = [2, 3, 1];
 
 export function DesktopStrip() {
   useDesktopMirror();
+  useGamingMode();
   const [waiting, setWaiting] = useState(0);
   const [askOpen, setAskOpen] = useState(false);
   const [talkOpen, setTalkOpen] = useState(false);
@@ -48,7 +50,7 @@ export function DesktopStrip() {
       try {
         open = parse(await window.cth.hiveTasks()).filter(waitsOnHuman).length;
       } catch { return; }
-      // Never opens on its own (The human): the coral count on the ? button is the signal.
+      // Never opens on its own (Lime): the coral count on the ? button is the signal.
       setWaiting(open);
       if (open === 0) showAsk(false);
     };

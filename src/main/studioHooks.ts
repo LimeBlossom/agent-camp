@@ -1,0 +1,656 @@
+/**
+ * Provider-agnostic studio hook dispatcher for HookServer.
+ *
+ * Non-Claude providers (Antigravity, Codex, Grok, etc.) do not read
+ * ~/.claude/settings.json natively. This module normalizes provider-specific
+ * tool payloads into canonical Claude Code shapes and executes allowlisted
+ * studio safety/discipline hooks from $CLAUDE_CONFIG_DIR/settings.json
+ * (fallback ~/.claude/settings.json) with bounded timeouts and fail-safe
+ * semantics.
+ *
+ * Claude Code sessions already execute ~/.claude/settings.json natively, so
+ * HookServer skips this dispatcher when provider === 'claude'.
+ */
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+
+export type StudioHookEvent = 'PreToolUse' | 'PostToolUse' | 'Stop';
+
+export interface StudioHookInput {
+  hook_event_name?: string;
+  /** The calling agent's provider. Engine-aware hooks (test-scope-check.sh) read it. */
+  engine?: string;
+  cwd?: string;
+  session_id?: string;
+  transcript_path?: string;
+  last_assistant_message?: string;
+  stop_hook_active?: boolean;
+  tool_name?: string;
+  tool_input?: unknown;
+}
+
+export interface CanonicalHookPayload {
+  hook_event_name: StudioHookEvent;
+  engine?: string;
+  cwd?: string;
+  session_id?: string;
+  transcript_path?: string;
+  last_assistant_message?: string;
+  stop_hook_active?: boolean;
+  tool_name?: string;
+  tool_input?: Record<string, unknown>;
+}
+
+export interface StudioHookResult {
+  decision: 'deny' | 'block' | 'context';
+  script?: string;
+  reason?: string;
+  additionalContext?: string;
+  response: Record<string, unknown>;
+}
+
+export interface StudioHookOptions {
+  perHookTimeoutMs?: number;
+  totalBudgetMs?: number;
+}
+
+/**
+ * Studio safety & discipline hooks allowed to run through HookServer for
+ * non-Claude providers. Personal-machine lifecycle scripts (config-sync,
+ * vault-sync, usage-hard-stop, unpushed-guard, chrome-reminder) and context
+ * injectors (inject-*) are deliberately excluded.
+ */
+export const STUDIO_HOOK_ALLOWLIST: Record<StudioHookEvent, readonly string[]> = {
+  PreToolUse: [
+    'private-path-guard.py',
+    'credential-dump-guard.py',
+    'vault-write-reminder.sh',
+    'no-em-dashes.sh',
+    'safe-data-ops-check.sh',
+    'test-scope-check.sh',
+    'capture-check.sh',
+    'pgrep-self-match-guard.py',
+    'git-guard.sh',
+    'agy-guard.sh',
+    'imago-guard.sh',
+    'read-guard.py'
+  ],
+  PostToolUse: [
+    'memory-checklist.sh'
+  ],
+  Stop: []
+};
+
+const SHELL_TOOL_NAMES = new Set([
+  'Bash',
+  'bash',
+  'shell',
+  'local_shell',
+  'exec_command',
+  'container.exec',
+  'unified_exec',
+  'run_command',
+  'execute_command'
+]);
+
+const WRITE_TOOL_NAMES = new Set([
+  'write_file',
+  'write_to_file',
+  'create_file'
+]);
+
+const EDIT_TOOL_NAMES = new Set([
+  'edit_file',
+  'replace_file_content',
+  'multi_replace_file_content'
+]);
+
+const READ_TOOL_NAMES = new Set([
+  'read_file',
+  'view_file'
+]);
+
+const GREP_TOOL_NAMES = new Set([
+  'grep_search'
+]);
+
+const GLOB_TOOL_NAMES = new Set([
+  'find_by_name',
+  'list_dir'
+]);
+
+const DEFAULT_PER_HOOK_TIMEOUT_MS = 2500;
+const DEFAULT_TOTAL_BUDGET_MS = 4000;
+
+interface RegisteredHook {
+  matcher: string;
+  command: string;
+  script: string;
+}
+
+interface SettingsCacheEntry {
+  path: string;
+  mtimeMs: number;
+  size: number;
+  hooksByEvent: Record<StudioHookEvent, RegisteredHook[]>;
+}
+
+let settingsCache: SettingsCacheEntry | null = null;
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function firstString(...values: unknown[]): string | undefined {
+  for (const v of values) {
+    if (typeof v === 'string' && v.length > 0) return v;
+  }
+  return undefined;
+}
+
+function commandString(cmd: unknown): string {
+  if (typeof cmd === 'string') return cmd;
+  if (Array.isArray(cmd)) {
+    // ["bash", "-lc", "<script>"] is how Codex spells most shell calls.
+    if (cmd.length >= 3 && /(^|\/)(ba|z)?sh$/.test(String(cmd[0])) && /^-l?c$/.test(String(cmd[1]))) {
+      return String(cmd[2]);
+    }
+    return cmd.map(String).join(' ');
+  }
+  return '';
+}
+
+interface PatchFileEntry {
+  op: 'add' | 'update' | 'delete';
+  path: string;
+  moveTo?: string;
+  added: string[];
+  removed: string[];
+}
+
+function parseApplyPatch(text: string): PatchFileEntry[] {
+  const files: PatchFileEntry[] = [];
+  let cur: PatchFileEntry | null = null;
+  for (const rawLine of String(text || '').split('\n')) {
+    const line = rawLine.replace(/\r$/, '');
+    const m = /^\*\*\* (Add|Update|Delete) File: (.+)$/.exec(line);
+    if (m) {
+      cur = {
+        op: m[1].toLowerCase() as 'add' | 'update' | 'delete',
+        path: m[2].trim(),
+        added: [],
+        removed: []
+      };
+      files.push(cur);
+      continue;
+    }
+    const mv = /^\*\*\* Move to: (.+)$/.exec(line);
+    if (mv && cur) {
+      cur.moveTo = mv[1].trim();
+      continue;
+    }
+    if (!cur || line.startsWith('***') || line.startsWith('@@')) continue;
+    if (line.startsWith('+')) cur.added.push(line.slice(1));
+    else if (line.startsWith('-')) cur.removed.push(line.slice(1));
+  }
+  return files;
+}
+
+function resolveMaybeRelative(filePath: string, cwd?: string): string {
+  if (!filePath || isAbsolute(filePath) || !cwd) return filePath;
+  return resolve(cwd, filePath);
+}
+
+/**
+ * Normalize a provider-specific hook payload into one or more canonical
+ * Claude Code-shaped payloads ready for studio hook scripts.
+ */
+export function normalizeToolCalls(
+  event: StudioHookEvent,
+  payload: StudioHookInput
+): CanonicalHookPayload[] {
+  const base: Omit<CanonicalHookPayload, 'tool_name' | 'tool_input'> = {
+    hook_event_name: event,
+    ...(payload.engine ? { engine: payload.engine } : {}),
+    ...(payload.cwd ? { cwd: payload.cwd } : {}),
+    ...(payload.session_id ? { session_id: payload.session_id } : {}),
+    ...(payload.transcript_path ? { transcript_path: payload.transcript_path } : {}),
+    ...(payload.last_assistant_message ? { last_assistant_message: payload.last_assistant_message } : {}),
+    ...(payload.stop_hook_active !== undefined ? { stop_hook_active: payload.stop_hook_active } : {})
+  };
+
+  if (event === 'Stop') return [base];
+
+  const toolName = typeof payload.tool_name === 'string' ? payload.tool_name : '';
+  const raw = asRecord(payload.tool_input);
+
+  if (toolName === 'apply_patch') {
+    const patchText = typeof payload.tool_input === 'string'
+      ? payload.tool_input
+      : (firstString(raw.command, raw.patch, raw.input) ?? '');
+    const entries = parseApplyPatch(patchText);
+    if (entries.length === 0) {
+      return [{
+        ...base,
+        tool_name: 'Edit',
+        tool_input: {
+          file_path: '',
+          old_string: '',
+          new_string: patchText
+        }
+      }];
+    }
+    const out: CanonicalHookPayload[] = [];
+    for (const entry of entries) {
+      const filePath = resolveMaybeRelative(entry.path, payload.cwd);
+      if (entry.moveTo) {
+        const destPath = resolveMaybeRelative(entry.moveTo, payload.cwd);
+        out.push({
+          ...base,
+          tool_name: 'Edit',
+          tool_input: {
+            file_path: filePath,
+            old_string: entry.removed.join('\n'),
+            new_string: ''
+          }
+        });
+        out.push({
+          ...base,
+          tool_name: 'Edit',
+          tool_input: {
+            file_path: destPath,
+            old_string: '',
+            new_string: entry.added.join('\n')
+          }
+        });
+        continue;
+      }
+      if (entry.op === 'add') {
+        out.push({
+          ...base,
+          tool_name: 'Write',
+          tool_input: { file_path: filePath, content: entry.added.join('\n') }
+        });
+      } else {
+        out.push({
+          ...base,
+          tool_name: 'Edit',
+          tool_input: {
+            file_path: filePath,
+            old_string: entry.removed.join('\n'),
+            new_string: entry.op === 'delete' ? '' : entry.added.join('\n')
+          }
+        });
+      }
+    }
+    return out;
+  }
+
+  if (SHELL_TOOL_NAMES.has(toolName)) {
+    const cmd = commandString(raw.CommandLine ?? raw.command ?? raw.cmd);
+    return [{
+      ...base,
+      tool_name: 'Bash',
+      tool_input: { ...raw, command: cmd }
+    }];
+  }
+
+  if (WRITE_TOOL_NAMES.has(toolName)) {
+    const filePath = firstString(raw.file_path, raw.Path, raw.TargetFile, raw.path) ?? '';
+    const content = typeof raw.content === 'string' ? raw.content
+      : typeof raw.Content === 'string' ? raw.Content
+      : typeof raw.CodeContent === 'string' ? raw.CodeContent
+      : '';
+    return [{
+      ...base,
+      tool_name: 'Write',
+      tool_input: { ...raw, file_path: filePath, content }
+    }];
+  }
+
+  if (EDIT_TOOL_NAMES.has(toolName)) {
+    const filePath = firstString(raw.file_path, raw.Path, raw.TargetFile, raw.path) ?? '';
+    if (Array.isArray(raw.ReplacementChunks) && raw.ReplacementChunks.length > 0) {
+      return raw.ReplacementChunks.map((chunk) => {
+        const c = asRecord(chunk);
+        return {
+          ...base,
+          tool_name: 'Edit',
+          tool_input: {
+            ...raw,
+            file_path: filePath,
+            old_string: typeof c.TargetContent === 'string' ? c.TargetContent : '',
+            new_string: typeof c.ReplacementContent === 'string' ? c.ReplacementContent : ''
+          }
+        };
+      });
+    }
+    const oldString = typeof raw.old_string === 'string' ? raw.old_string
+      : typeof raw.Target === 'string' ? raw.Target
+      : typeof raw.TargetContent === 'string' ? raw.TargetContent
+      : '';
+    const newString = typeof raw.new_string === 'string' ? raw.new_string
+      : typeof raw.Replacement === 'string' ? raw.Replacement
+      : typeof raw.ReplacementContent === 'string' ? raw.ReplacementContent
+      : '';
+    return [{
+      ...base,
+      tool_name: 'Edit',
+      tool_input: { ...raw, file_path: filePath, old_string: oldString, new_string: newString }
+    }];
+  }
+
+  if (READ_TOOL_NAMES.has(toolName)) {
+    const filePath = firstString(raw.file_path, raw.Path, raw.AbsolutePath, raw.path) ?? '';
+    const startLine = typeof raw.StartLine === 'number' ? raw.StartLine : undefined;
+    const endLine = typeof raw.EndLine === 'number' ? raw.EndLine : undefined;
+    const offset = typeof raw.offset === 'number' ? raw.offset : startLine;
+    const limit = typeof raw.limit === 'number'
+      ? raw.limit
+      : (startLine !== undefined && endLine !== undefined
+        ? Math.max(1, endLine - startLine + 1)
+        : endLine);
+    return [{
+      ...base,
+      tool_name: 'Read',
+      tool_input: {
+        ...raw,
+        file_path: filePath,
+        ...(offset !== undefined ? { offset } : {}),
+        ...(limit !== undefined ? { limit } : {})
+      }
+    }];
+  }
+
+  if (GREP_TOOL_NAMES.has(toolName)) {
+    const searchPath = firstString(raw.path, raw.SearchPath);
+    const pattern = firstString(raw.pattern, raw.Query);
+    return [{
+      ...base,
+      tool_name: 'Grep',
+      tool_input: {
+        ...raw,
+        ...(searchPath !== undefined ? { path: searchPath } : {}),
+        ...(pattern !== undefined ? { pattern } : {})
+      }
+    }];
+  }
+
+  if (GLOB_TOOL_NAMES.has(toolName)) {
+    const searchPath = firstString(raw.path, raw.SearchDirectory, raw.DirectoryPath);
+    const pattern = firstString(raw.pattern, raw.Pattern);
+    return [{
+      ...base,
+      tool_name: 'Glob',
+      tool_input: {
+        ...raw,
+        ...(searchPath !== undefined ? { path: searchPath } : {}),
+        ...(pattern !== undefined ? { pattern } : {})
+      }
+    }];
+  }
+
+  return [{
+    ...base,
+    tool_name: toolName,
+    tool_input: raw
+  }];
+}
+
+export function studioHookScriptName(command: string): string | null {
+  const m = /([A-Za-z0-9_.-]+\.(?:sh|py))\b/.exec(command);
+  return m ? m[1] : null;
+}
+
+function matcherMatches(matcher: string, toolName: string | undefined): boolean {
+  if (!matcher || matcher === '*') return true;
+  if (!toolName) return false;
+  try {
+    return new RegExp(`^(?:${matcher})$`).test(toolName);
+  } catch {
+    return false;
+  }
+}
+
+function claudeSettingsPath(): string {
+  const dir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
+  return join(dir, 'settings.json');
+}
+
+function loadAllowlistedHooks(): Record<StudioHookEvent, RegisteredHook[]> {
+  const empty: Record<StudioHookEvent, RegisteredHook[]> = {
+    PreToolUse: [],
+    PostToolUse: [],
+    Stop: []
+  };
+  const filePath = claudeSettingsPath();
+  let st;
+  try {
+    st = statSync(filePath);
+  } catch {
+    return empty;
+  }
+  if (settingsCache && settingsCache.path === filePath
+    && settingsCache.mtimeMs === st.mtimeMs && settingsCache.size === st.size) {
+    return settingsCache.hooksByEvent;
+  }
+
+  let parsed: { hooks?: Record<string, unknown> } | null = null;
+  try {
+    parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+  } catch {
+    return empty;
+  }
+
+  const hooksRoot = parsed?.hooks && typeof parsed.hooks === 'object' ? parsed.hooks : {};
+  const hooksByEvent: Record<StudioHookEvent, RegisteredHook[]> = {
+    PreToolUse: [],
+    PostToolUse: [],
+    Stop: []
+  };
+
+  for (const event of ['PreToolUse', 'PostToolUse', 'Stop'] as StudioHookEvent[]) {
+    const allow = new Set(STUDIO_HOOK_ALLOWLIST[event]);
+    if (allow.size === 0) continue;
+    const groups = Array.isArray(hooksRoot[event]) ? (hooksRoot[event] as unknown[]) : [];
+    for (const g of groups) {
+      const group = asRecord(g);
+      const matcher = typeof group.matcher === 'string' ? group.matcher : '';
+      const list = Array.isArray(group.hooks) ? group.hooks : [];
+      for (const h of list) {
+        const entry = asRecord(h);
+        if (entry.type !== 'command' || typeof entry.command !== 'string') continue;
+        const script = studioHookScriptName(entry.command);
+        if (!script || !allow.has(script)) continue;
+        hooksByEvent[event].push({ matcher, command: entry.command, script });
+      }
+    }
+  }
+
+  settingsCache = {
+    path: filePath,
+    mtimeMs: st.mtimeMs,
+    size: st.size,
+    hooksByEvent
+  };
+  return hooksByEvent;
+}
+
+function parseHookStdout(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    // Some scripts may print a diagnostic line before the final JSON line.
+    const lines = trimmed.split('\n').map((l) => l.trim()).filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const parsed = JSON.parse(lines[i]);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+      } catch { /* keep scanning */ }
+    }
+    return null;
+  }
+}
+
+export interface StudioHookWarnInfo {
+  event: StudioHookEvent;
+  script: string;
+  reason: 'timeout' | 'error' | 'budget';
+  detail?: string;
+}
+
+export interface StudioHookOptions {
+  perHookTimeoutMs?: number;
+  totalBudgetMs?: number;
+  onWarn?: (info: StudioHookWarnInfo) => void;
+}
+
+function defaultWarn(info: StudioHookWarnInfo): void {
+  console.warn(`[studioHooks] ${info.event} ${info.script} ${info.reason}${info.detail ? `: ${info.detail}` : ''}`);
+}
+
+function execHookAsync(
+  command: string,
+  stdinText: string,
+  timeoutMs: number,
+  cwd?: string
+): Promise<{ stdout: string; timedOut?: boolean; error?: string }> {
+  return new Promise((resolvePromise) => {
+    const child = execFile(
+      'bash',
+      ['-c', command],
+      {
+        encoding: 'utf8',
+        timeout: timeoutMs,
+        maxBuffer: 1024 * 1024,
+        ...(cwd ? { cwd } : {}),
+        env: process.env
+      },
+      (err, stdout) => {
+        if (err) {
+          const timedOut = Boolean((err as { killed?: boolean }).killed || (err as { signal?: string }).signal === 'SIGTERM');
+          resolvePromise({ stdout: '', timedOut, error: err.message });
+          return;
+        }
+        resolvePromise({ stdout: typeof stdout === 'string' ? stdout : String(stdout ?? '') });
+      }
+    );
+    child.stdin?.on('error', () => { /* ignore EPIPE if hook exits before reading all stdin */ });
+    child.stdin?.end(stdinText);
+  });
+}
+
+/**
+ * Dispatch allowlisted studio hooks for one HookServer event on a non-Claude
+ * provider. Returns a deny/block/context result, or null for a silent allow.
+ */
+export async function runStudioHooks(
+  event: StudioHookEvent,
+  payload: StudioHookInput,
+  opts: StudioHookOptions = {}
+): Promise<StudioHookResult | null> {
+  if (process.platform === 'win32') return null;
+
+  const hooks = loadAllowlistedHooks()[event];
+  if (!hooks || hooks.length === 0) return null;
+
+  const calls = normalizeToolCalls(event, payload);
+  if (calls.length === 0) return null;
+
+  const perHookTimeoutMs = opts.perHookTimeoutMs ?? DEFAULT_PER_HOOK_TIMEOUT_MS;
+  const totalBudgetMs = opts.totalBudgetMs ?? DEFAULT_TOTAL_BUDGET_MS;
+  const warn = opts.onWarn ?? defaultWarn;
+  const contexts: string[] = [];
+
+  for (const call of calls) {
+    const deadline = Date.now() + totalBudgetMs;
+    const validCwd = call.cwd && existsSync(call.cwd) ? call.cwd : undefined;
+    const stdinText = JSON.stringify(call);
+
+    for (const h of hooks) {
+      if (event !== 'Stop' && !matcherMatches(h.matcher, call.tool_name)) continue;
+      const remaining = deadline - Date.now();
+      if (remaining <= 50) {
+        warn({ event, script: h.script, reason: 'budget', detail: `remaining=${remaining}ms` });
+        break;
+      }
+
+      const res = await execHookAsync(h.command, stdinText, Math.min(perHookTimeoutMs, remaining), validCwd);
+      if (res.error) {
+        warn({
+          event,
+          script: h.script,
+          reason: res.timedOut ? 'timeout' : 'error',
+          detail: res.error
+        });
+        continue;
+      }
+      const stdout = res.stdout;
+
+      const out = parseHookStdout(stdout);
+      if (!out) continue;
+
+      const specific = asRecord(out.hookSpecificOutput);
+      if (specific.permissionDecision === 'deny') {
+        const reason = typeof specific.permissionDecisionReason === 'string' && specific.permissionDecisionReason.length > 0
+          ? specific.permissionDecisionReason
+          : `Denied by studio hook ${h.script}`;
+        return {
+          decision: 'deny',
+          script: h.script,
+          reason,
+          response: {
+            hookSpecificOutput: {
+              hookEventName: event,
+              permissionDecision: 'deny',
+              permissionDecisionReason: reason
+            }
+          }
+        };
+      }
+
+      if (out.decision === 'block') {
+        const reason = typeof out.reason === 'string' && out.reason.length > 0
+          ? out.reason
+          : `Blocked by studio hook ${h.script}`;
+        return {
+          decision: 'block',
+          script: h.script,
+          reason,
+          response: { decision: 'block', reason }
+        };
+      }
+
+      if (typeof specific.additionalContext === 'string' && specific.additionalContext.trim().length > 0) {
+        contexts.push(specific.additionalContext);
+      }
+    }
+  }
+
+  if (contexts.length > 0) {
+    const additionalContext = contexts.join('\n\n');
+    return {
+      decision: 'context',
+      additionalContext,
+      response: {
+        hookSpecificOutput: {
+          hookEventName: event,
+          additionalContext
+        }
+      }
+    };
+  }
+
+  return null;
+}

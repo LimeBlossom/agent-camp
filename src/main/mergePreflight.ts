@@ -1,8 +1,21 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type SpawnSyncOptions } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { MergeEvalHost } from './mergeEvalHost';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { inBackgroundPriority } from './agentScope';
+import { openSuiteTmp, leakDetail, realLeakNote } from './suiteTmp';
+import { cleanGitEnv, STRIPPED_GIT_ENV_VARS, suiteNode } from './suiteNode';
+import { acquireWorktreeDepsSync } from './worktreeDeps';
+import { execGit } from './asyncGitReads';
+import { runThroughWorktreeRace } from './gitWorktreeRace';
+import { suiteIncompleteReason, TODO_DIRECTIVE } from './suiteCompletion';
 
 export interface PreflightOptions {
   repo: string;
-  worktree: string;
+  /** The worker's worktree; omit it for a branch with none (preflight then makes and removes its own). */
+  worktree?: string;
   branch: string;
   target: string;
   /** Shell command run in the worktree; exit 0 passes. */
@@ -10,12 +23,30 @@ export interface PreflightOptions {
   /** Accept a merge with no test run (the check reports skip instead of fail). */
   skipTests?: boolean;
   testTimeoutSec?: number;
+  /** Run the standard Node suite (`node --test test/*.test.cjs`) in the worktree, detached with stdin
+   *  closed and the timeout enforced on the whole process group; the full TAP goes to a file and the
+   *  check reports totals, failed test names with a concise error, and that path. testCommand wins. */
+  nodeSuite?: boolean;
+  /** Called once per failing file a green rerun excused, so the caller can log it. */
+  onSuiteFlake?: (flake: { file: string; test: string }) => void;
+  /** Run only these test files with the node suite, instead of every test/*.test.cjs: paths relative to the worktree,
+   *  each an existing test/*.test.cjs file. Implies nodeSuite. A name that is not such a file fails the check and nothing runs. */
+  nodeSuiteFiles?: string[];
+  /** Hive root for queuing Unity broker preflight runs (release-compile check). */
+  hiveRoot?: string;
+  /** Poll interval in ms when waiting for a Unity broker preflight result. */
+  releaseCompilePollMs?: number;
+  /** Timeout in seconds for the Unity broker release-compile run. */
+  releaseCompileTimeoutSec?: number;
 }
 
 export interface PreflightCheck {
-  name: 'clean-tree' | 'fast-forward' | 'tests' | 'no-stray-files';
+  /** clean-tree is the target repo; worktree is the worker's tree (broken, edited or untracked). */
+  name: 'clean-tree' | 'worktree' | 'worktree-tip' | 'fast-forward' | 'tests' | 'typecheck' | 'release-compile' | 'no-stray-files' | 'trailers' | 'test-env';
   status: 'pass' | 'fail' | 'skip';
   detail: string;
+  /** worktree only: git status itself fails there, as opposed to edits or untracked files. */
+  broken?: boolean;
 }
 
 export interface PreflightResult {
@@ -26,6 +57,11 @@ export interface PreflightResult {
 }
 
 export const DEFAULT_TEST_TIMEOUT_SEC = 900;
+/** The repo's typecheck script (`npm run typecheck`) gets this long; a tsc run is far shorter than a test suite. */
+export const TYPECHECK_TIMEOUT_SEC = 300;
+export const DEFAULT_RELEASE_COMPILE_TIMEOUT_SEC = 600;
+const RELEASE_COMPILE_POLL_MS = 250;
+const RELEASE_COMPILE_SCRIPT = path.join('scripts', 'check-release-compile.sh');
 const OUTPUT_TAIL_CHARS = 1500;
 
 /** Added files that are scratch output rather than source: editor and merge leftovers,
@@ -36,63 +72,881 @@ export function strayPaths(paths: readonly string[]): string[] {
   return paths.filter((p) => STRAY_PATH.test(p));
 }
 
-const git = (cwd: string, args: string[]) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+/** A Co-Authored-By trailer that names Claude or Anthropic: Lime's rule is no AI co-author in any repo. */
+const AI_CO_AUTHOR = /^\s*co-authored-by:.*\b(?:claude|anthropic)\b/i;
+
+/** The AI co-author trailer lines in one commit message, trimmed. */
+export function aiCoAuthorTrailers(message: string): string[] {
+  return message.split('\n').filter((l) => AI_CO_AUTHOR.test(l)).map((l) => l.trim());
+}
+
+export type GitRun = (cwd: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
+
+/** Commits in `range` whose message carries an AI co-author trailer; null when git cannot list them. */
+export function aiTrailerCommits(repo: string, range: string, run: GitRun): Array<{ sha: string; trailers: string[] }> | null {
+  const log = run(repo, ['log', '--format=%H%x1f%B%x1e', range]);
+  if (log.status !== 0) return null;
+  const hits: Array<{ sha: string; trailers: string[] }> = [];
+  for (const rec of log.stdout.split('\x1e')) {
+    const sep = rec.indexOf('\x1f');
+    if (sep < 0) continue;
+    const trailers = aiCoAuthorTrailers(rec.slice(sep + 1));
+    if (trailers.length) hits.push({ sha: rec.slice(0, sep).trim(), trailers });
+  }
+  return hits;
+}
+
+const MAX_FAILURES_LISTED = 5;
+const ERROR_CHARS = 160;
+
+/** Totals and failed tests from node's TAP output: `# tests/pass/fail` lines, top-level `not ok`
+ *  lines, and the first line of each failure's `error:` block. */
+export function summarizeTap(tap: string): { tests?: number; pass?: number; fail?: number; ok: number; failed: string[]; failedFiles: string[]; unlocated: number } {
+  const num = (k: string) => { const m = new RegExp(`^# ${k} (\\d+)`, 'm').exec(tap); return m ? Number(m[1]) : undefined; };
+  const rows = tap.split('\n');
+  const kept: Array<{ line: number; text: string }> = [];
+  // Failed entries wait here until a line at a shallower indent shows whether a parent aggregates them. A null
+  // text marks a pure aggregate (only "N subtests failed"): it hides nothing but tells its ancestors they are aggregates too.
+  let pending: Array<{ indent: number; line: number; text: string | null }> = [];
+  let ok = 0;
+  const failedFiles = new Set<string>();
+  let unlocated = 0;
+  for (let i = 0; i < rows.length; i++) {
+    const m = /^(\s*)(not )?ok (\d+) - (.*)$/.exec(rows[i]);
+    if (!m) continue;
+    const indent = m[1].length;
+    const children = pending.filter((p) => p.indent > indent);
+    pending = pending.filter((p) => p.indent <= indent);
+    for (const c of children) if (c.text !== null) kept.push({ line: c.line, text: c.text });
+    // A todo test that fails is node's expected failure, not a failed test; its children still count.
+    if (!m[2] || TODO_DIRECTIVE.test(m[4])) { if (indent === 0) ok++; continue; }
+    let err = '';
+    let failureType = '';
+    let location = '';
+    for (let j = i + 1; j < rows.length && !/^\s*(not )?ok \d+ |^\s*# /.test(rows[j]); j++) {
+      const loc = /^\s+location: '(.*):\d+:\d+'\s*$/.exec(rows[j]);
+      if (loc && !location) location = loc[1];
+      const f = /^\s+failureType: '?([A-Za-z]+)'?/.exec(rows[j]);
+      if (f) failureType = f[1];
+      const e = /^\s+error: (.*)$/.exec(rows[j]);
+      if (e && !err) err = /^\|-?$/.test(e[1].trim()) ? (rows[j + 1] ?? '').trim() : e[1].trim().replace(/^'|'$/g, '');
+    }
+    // A parent that only reports "N subtests failed" is the aggregate of its children at any depth; a parent with its own
+    // failure (a hook, a thrown error) is a distinct failure and stays listed.
+    if (location) failedFiles.add(location); else unlocated++;
+    const aggregate = children.length > 0 && (failureType === 'subtestsFailed' || /^\d+ subtests? failed$/.test(err));
+    pending.push({ indent, line: i, text: aggregate ? null : `not ok ${m[3]} - ${m[4]}${err ? `: ${err.slice(0, ERROR_CHARS)}` : ''}` });
+  }
+  for (const p of pending) if (p.text !== null) kept.push({ line: p.line, text: p.text });
+  kept.sort((x, y) => x.line - y.line);
+  return { tests: num('tests'), pass: num('pass'), fail: num('fail'), ok, failed: kept.map((k) => k.text), failedFiles: [...failedFiles], unlocated };
+}
+
+export const NODE_SUITE_MAX_TIMEOUT_SEC = 3600;
+const TAP_READ_CAP = 32 * 1024 * 1024;
+
+/** A finite positive timeout, else the default; never above the cap. */
+export function boundedSuiteTimeoutSec(v: unknown): number {
+  return typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.min(v, NODE_SUITE_MAX_TIMEOUT_SEC) : DEFAULT_TEST_TIMEOUT_SEC;
+}
+
+const failCheck = (detail: string): PreflightCheck => ({ name: 'tests', status: 'fail', detail });
+
+/** The TAP, or its last TAP_READ_CAP bytes when larger (totals print last). */
+function readTap(file: string): string {
+  const size = fs.statSync(file).size;
+  if (size <= TAP_READ_CAP) return fs.readFileSync(file, 'utf8');
+  const fd = fs.openSync(file, 'r');
+  try {
+    const buf = Buffer.alloc(TAP_READ_CAP);
+    fs.readSync(fd, buf, 0, TAP_READ_CAP, size - TAP_READ_CAP);
+    return buf.toString('utf8');
+  } finally { fs.closeSync(fd); }
+}
+
+/** Runs inside the live supervisor process. The supervisor is the leader of its own process group (the caller
+ *  starts it with setsid) and stays alive until it has killed that group, so the group id it signals always
+ *  belongs to it: the numeric id is never used after its leader is gone. It enforces the timeout itself and
+ *  records the outcome in a status file the caller reads. */
+const SUPERVISOR_SOURCE = `'use strict';
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const [, , timeoutMs, cwd, tapFile, statusFile, ...files] = process.argv;
+const out = fs.openSync(tapFile, 'wx', 0o600);
+const env = { ...process.env };
+delete env.NODE_TEST_CONTEXT;
+for (const k of ${JSON.stringify(STRIPPED_GIT_ENV_VARS)}) delete env[k];
+let timedOut = false;
+// Containment if this supervisor is killed without cleaning up: a watchdog in the same group holds the read end of
+// a pipe whose write end only this process has. EOF means we are gone; it then signals the group. The watchdog is a
+// live member of the group, so the kernel cannot reuse that group id for anything else while it signals.
+const dog = spawn(process.execPath, ['-e', "process.stdin.resume(); process.stdin.on('end', () => { try { process.kill(-Number(process.argv[1]), 'SIGKILL'); } catch {} process.exit(0); });", String(process.pid)], { stdio: ['pipe', 'ignore', 'ignore'] });
+dog.unref(); dog.stdin.unref();
+dog.on('error', () => {});
+const preload = process.env.CAMP_SUITE_REQUIRE ? ['--require', process.env.CAMP_SUITE_REQUIRE] : [];
+delete env.CAMP_SUITE_REQUIRE;
+const child = spawn(process.execPath, [...preload, '--test', '--test-reporter=tap', ...files], { cwd, env, stdio: ['ignore', out, out] });
+const finish = (status, signal) => {
+  try { fs.writeFileSync(statusFile, JSON.stringify({ status, signal, timedOut }), { mode: 0o600 }); } catch {}
+  // Last act: kill everything left in this process group, then the supervisor itself.
+  try { process.kill(-process.pid, 'SIGKILL'); } catch {}
+  process.exit(0);
+};
+const timer = setTimeout(() => { timedOut = true; try { child.kill('SIGKILL'); } catch {} }, Number(timeoutMs));
+child.on('close', (status, signal) => { clearTimeout(timer); finish(status, signal); });
+child.on('error', (e) => { clearTimeout(timer); try { fs.writeFileSync(statusFile, JSON.stringify({ error: e.message })); } catch {} process.exit(0); });
+process.on('SIGTERM', () => { timedOut = true; try { child.kill('SIGKILL'); } catch {} });
+`;
+
+/** Every suite run's private folder (TAP, supervisor, per-run TMPDIR) lives under one entry of the temp root, so the
+ *  root does not grow a folder per run; runs older than a day are pruned when the next one starts. */
+const PREFLIGHT_RUNS_DIR = 'camp-preflight';
+const PREFLIGHT_RUN_KEEP_MS = 24 * 60 * 60 * 1000;
+function makeRunDir(): string {
+  const root = path.join(os.tmpdir(), PREFLIGHT_RUNS_DIR);
+  fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+  const cutoff = Date.now() - PREFLIGHT_RUN_KEEP_MS;
+  for (const name of fs.readdirSync(root)) {
+    try { if (fs.statSync(path.join(root, name)).mtimeMs < cutoff) fs.rmSync(path.join(root, name), { recursive: true, force: true }); } catch { /* another run owns it */ }
+  }
+  return fs.mkdtempSync(path.join(root, 'run-'));
+}
+
+const isRegularFile = (p: string): boolean => { try { return fs.statSync(p).isFile(); } catch { return false; } };
+
+/** The named test files of a scoped run, as paths relative to the worktree. A name counts only when it is a file under
+ *  test/ ending in .test.cjs (no escape from the worktree); every other name comes back in `unknown`, not dropped. */
+export function selectSuiteFiles(worktree: string, selected: readonly string[]): { files: string[]; unknown: string[] } {
+  const files: string[] = [];
+  const unknown: string[] = [];
+  for (const entry of selected) {
+    const rel = path.posix.normalize(String(entry).replace(/\\/g, '/'));
+    if (rel.startsWith('test/') && rel.endsWith('.test.cjs') && isRegularFile(path.join(worktree, rel))) {
+      if (!files.includes(rel)) files.push(rel);
+    } else {
+      unknown.push(String(entry));
+    }
+  }
+  return { files, unknown };
+}
+
+/** The standard Node suite as one bounded run under a live supervisor: stdin is /dev/null and output goes
+ *  straight to a TAP file in a fresh private directory this function creates (the caller never picks the
+ *  destination). The supervisor owns the process group and the timeout; this function only waits for it
+ *  (with a backstop that stops the unreaped supervisor itself) and never signals a group. Residual: if the
+ *  supervisor is SIGKILLed, a same-group watchdog (pipe EOF) cleans the group up; if the watchdog is killed too,
+ *  or the OS reaps the supervisor and the watchdog together, nothing is left to clean the group, and the
+ *  caller still does not signal by pid/group (ownership cannot be proven from outside). Every setup,
+ *  spawn and read error comes back as a failed check. */
+/** Failing test files of a run whose only problem is failing tests (no timeout, leak or incomplete report), keyed by the
+ *  run's check; absent for any other failure, so a rerun can never hide those. */
+const rerunnableFiles = new WeakMap<PreflightCheck, string[]>();
+
+function runNodeSuiteOnce(worktree: string, timeoutSecIn: unknown, fixedDirs: readonly string[] | undefined, only?: readonly string[], selected?: readonly string[]): PreflightCheck {
+  const timeoutSec = boundedSuiteTimeoutSec(timeoutSecIn);
+  let tap = '';
+  try {
+    let files: string[];
+    if (only) files = [...only];
+    else if (selected === undefined) {
+      const dir = path.join(worktree, 'test');
+      files = fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.test.cjs')).sort().map((f) => path.join('test', f)) : [];
+      if (!files.length) return failCheck(`node suite: no test/*.test.cjs files in ${worktree}`);
+    } else {
+      if (!selected.length) return failCheck('node suite: nodeSuiteFiles names no files, so nothing ran');
+      const picked = selectSuiteFiles(worktree, selected);
+      if (picked.unknown.length) return failCheck(`node suite: not run, unknown test file(s) in ${worktree}: ${picked.unknown.join(', ')} (each must be an existing test/*.test.cjs file)`);
+      files = picked.files;
+    }
+    const label = selected === undefined || only ? 'node suite' : `node suite (${files.join(', ')})`;
+    let node: string;
+    try { node = suiteNode(fixedDirs); } catch (e) { return failCheck(e instanceof Error ? e.message : String(e)); }
+    const own = makeRunDir();
+    const suiteTmp = openSuiteTmp(own, worktree, os.tmpdir(), [PREFLIGHT_RUNS_DIR]);
+    tap = path.join(own, 'suite.tap');
+    const statusFile = path.join(own, 'status.json');
+    const script = path.join(own, 'supervisor.cjs');
+    fs.writeFileSync(script, SUPERVISOR_SOURCE, { mode: 0o600 });
+    const env = cleanGitEnv();
+    delete env.NODE_TEST_CONTEXT;
+    env.TMPDIR = suiteTmp.dir;
+    if (suiteTmp.nodeArgs.length) env.CAMP_SUITE_REQUIRE = suiteTmp.nodeArgs[1];
+    const lowRun = inBackgroundPriority(node, [script, String(timeoutSec * 1000), worktree, tap, statusFile, ...files]);
+    const run = spawnSync(lowRun.file, lowRun.args,
+      { cwd: worktree, env, stdio: 'ignore', detached: true, timeout: (timeoutSec + 15) * 1000, killSignal: 'SIGKILL' } as SpawnSyncOptions); // detached works in spawnSync but is missing from its typings
+    let st: { status?: number | null; signal?: string | null; timedOut?: boolean; error?: string } | undefined;
+    try { st = JSON.parse(fs.readFileSync(statusFile, 'utf8')); } catch { /* no result */ }
+    const finished = suiteTmp.finish();
+    const leak = leakDetail(finished);
+    const note = realLeakNote(finished);
+    const sum = summarizeTap(fs.existsSync(tap) ? readTap(tap) : '');
+    const extra = sum.failed.length > MAX_FAILURES_LISTED ? `\n(+${sum.failed.length - MAX_FAILURES_LISTED} more in the TAP)` : '';
+    const failedText = sum.failed.length ? `\n${sum.failed.slice(0, MAX_FAILURES_LISTED).join('\n')}${extra}` : '';
+    const log = `\nTAP: ${tap}`;
+    if (!st) return failCheck(`node suite ended without a result from its supervisor (${run.error ? run.error.message : `exit ${run.status}`})${failedText}${log}`);
+    if (st.error) return failCheck(`node suite could not run: ${st.error}${log}`);
+    if (st.timedOut) return failCheck(`node suite timed out after ${timeoutSec}s (${sum.ok} ok, ${sum.failed.length} not ok so far)${failedText}${log}`);
+    const incomplete = suiteIncompleteReason({
+      totals: sum.tests === undefined ? undefined : { tests: sum.tests, failed: sum.fail ?? 0 },
+      exitStatus: st.status ?? null,
+      signal: st.signal,
+      timedOut: st.timedOut,
+      failures: sum.failed.length
+    });
+    if (incomplete) return failCheck(`node suite did not report a complete suite: ${incomplete}${failedText}${log}`);
+    const check: PreflightCheck = { name: 'tests', status: st.status === 0 && !leak ? 'pass' : 'fail', detail: `${label}: ${sum.tests} tests, ${sum.pass} pass, ${sum.fail} fail${leak ? `\n${leak}` : ''}${note ? `\n${note}` : ''}${failedText}${log}` };
+    if (check.status === 'fail' && !leak && sum.failed.length && sum.unlocated === 0 && sum.failedFiles.length) {
+      const rel = sum.failedFiles.map((p) => path.relative(worktree, p));
+      if (rel.every((p) => p && !p.startsWith('..') && !path.isAbsolute(p))) rerunnableFiles.set(check, rel);
+    }
+    return check;
+  } catch (e) {
+    return failCheck(`node suite could not run: ${e instanceof Error ? e.message : String(e)}${tap ? `\nTAP: ${tap}` : ''}`);
+  }
+}
+
+/** A failed file's name and the first failed-test line under it, for the flake note. */
+const FLAKE_NOTE_LIMIT = 5;
+
+/** The node suite once; if only tests failed, the failing files run once more. Green on the rerun passes the check and
+ *  names every excused file in its detail (and to `onFlake`), so a flake never passes unseen. A first run that timed
+ *  out, leaked or reported incompletely is never rerun, and a rerun that fails keeps the first run's failure. */
+export function runNodeSuite(worktree: string, timeoutSecIn?: unknown, fixedDirs?: readonly string[], onFlake?: (flake: { file: string; test: string }) => void, now: () => number = Date.now, selected?: readonly string[]): PreflightCheck {
+  const budgetSec = boundedSuiteTimeoutSec(timeoutSecIn);
+  const startedAt = now();
+  const first = runNodeSuiteOnce(worktree, budgetSec, fixedDirs, undefined, selected);
+  const files = rerunnableFiles.get(first);
+  if (!files) return first;
+  // One budget covers both runs: the rerun gets what the first left, and an exhausted budget skips it rather than
+  // falling back to a fresh default.
+  const leftSec = budgetSec - (now() - startedAt) / 1000;
+  if (leftSec <= 0) return { ...first, detail: `${first.detail}\nrerun of ${files.length} failing file(s) skipped: the ${budgetSec}s budget is spent` };
+  const again = runNodeSuiteOnce(worktree, leftSec, fixedDirs, files);
+  if (again.status !== 'pass') return { ...first, detail: `${first.detail}\nrerun of ${files.length} failing file(s) also failed: ${again.detail.split('\n')[0]}` };
+  const failedLines = first.detail.split('\n').filter((l) => l.startsWith('not ok ')).slice(0, FLAKE_NOTE_LIMIT);
+  for (const file of files) onFlake?.({ file, test: failedLines.join('; ') });
+  return { name: 'tests', status: 'pass', detail: `node suite flaked, green on a rerun of ${files.join(', ')}; first run: ${first.detail}` };
+}
+
+const git = (cwd: string, args: string[]) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: cleanGitEnv() });
 const lines = (s: string): string[] => s.split('\n').map((l) => l.trimEnd()).filter(Boolean);
 
-/** Read-only checks before a `merge`: both trees clean, the target fast-forwards to the
+/** Tests run in the worker's worktree, so that worktree must be at the branch tip: a worktree on another branch, or
+ *  detached at another commit, would test the wrong code (green or red). A tip that could not be read is a failure too. */
+export function tipCheck(worktree: string, branch: string, tip: string): PreflightCheck {
+  if (!tip) return { name: 'worktree-tip', status: 'fail', detail: `could not read the tip of ${branch}, so the tests cannot be pinned to it` };
+  const head = git(worktree, ['rev-parse', '--verify', '-q', 'HEAD^{commit}']).stdout.trim();
+  if (head === tip) return { name: 'worktree-tip', status: 'pass', detail: `worker worktree is at the tip of ${branch}` };
+  const on = git(worktree, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim() || 'detached HEAD';
+  return { name: 'worktree-tip', status: 'fail', detail: `worktree is on ${on} at ${head || 'an unreadable commit'}, not ${branch} at ${tip}` };
+}
+
+/** The worker's tree: git status runs there (a submodule whose `.git` names a pruned gitdir
+ *  makes it die), with no tracked changes and no untracked files. */
+export function worktreeCheck(worktree: string): PreflightCheck {
+  const st = git(worktree, ['status', '--porcelain']);
+  if (st.status !== 0) {
+    const why = (st.stderr || st.stdout).trim();
+    const sub = /not a git repository: (.+?)\/\.\.\//.exec(why)?.[1];
+    return { name: 'worktree', status: 'fail', broken: true, detail: `worker worktree ${worktree} is broken${sub ? ` (submodule ${sub} points at a missing gitdir; node tools/worktree-submodule-doctor.cjs <repo> relinks it)` : ''}: git status failed: ${why}` };
+  }
+  const problems = lines(st.stdout).map((l) => l.startsWith('??') ? `untracked: ${l.slice(3)}` : `changed: ${l.trim()}`);
+  return problems.length
+    ? { name: 'worktree', status: 'fail', detail: `worker worktree ${worktree}: ${problems.slice(0, 20).join('; ')}` }
+    : { name: 'worktree', status: 'pass', detail: 'worker worktree is clean with no untracked files' };
+}
+
+/** The repo's own `typecheck` script when the worktree declares one, else null. A repo that declares none gets no check. */
+export function typecheckScript(worktree: string): string | null {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(worktree, 'package.json'), 'utf8')) as { scripts?: Record<string, unknown> };
+    const script = pkg.scripts?.typecheck;
+    return typeof script === 'string' && script.trim() ? 'typecheck' : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The repo's own `scripts/check-release-compile.sh` when the worktree declares it, else null. */
+export function releaseCompileScript(worktree: string): string | null {
+  try {
+    return fs.existsSync(path.join(worktree, RELEASE_COMPILE_SCRIPT)) ? RELEASE_COMPILE_SCRIPT : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `npm run typecheck` in the worker's tree, with the repo's node_modules linked in as the tests get them. Runs on every
+ *  preflight that finds the script, whatever testCommand says, so a merge cannot land a branch that does not compile. */
+export function typecheckChecks(repo: string, worktree: string): PreflightCheck[] {
+  return withWorktreeDeps(repo, worktree, () => {
+    const typecheckRun = inBackgroundPriority('sh', ['-c', 'npm run typecheck']);
+    const run = spawnSync(typecheckRun.file, typecheckRun.args, { cwd: worktree, env: cleanGitEnv(), encoding: 'utf8', timeout: TYPECHECK_TIMEOUT_SEC * 1000, maxBuffer: 64 * 1024 * 1024 });
+    const tail = `${run.stdout ?? ''}${run.stderr ?? ''}`.trim().slice(-OUTPUT_TAIL_CHARS);
+    return [run.error
+      ? { name: 'typecheck' as const, status: 'fail' as const, detail: `npm run typecheck: ${run.error.message}\n${tail}` }
+      : { name: 'typecheck' as const, status: run.status === 0 ? 'pass' as const : 'fail' as const, detail: `npm run typecheck exited ${run.status}\n${tail}` }];
+  });
+}
+
+/** `npm run typecheck` in a worktree as a child the caller does not wait on; the timeout kills its process group. */
+function typecheckRunAsync(worktree: string): Promise<PreflightCheck> {
+  return new Promise((resolve) => {
+    let tail = '';
+    let settled = false;
+    const finish = (check: PreflightCheck): void => { if (!settled) { settled = true; resolve(check); } };
+    const keep = (b: Buffer): void => { tail = (tail + b.toString('utf8')).slice(-OUTPUT_TAIL_CHARS); };
+    const run = inBackgroundPriority('sh', ['-c', 'npm run typecheck']);
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(run.file, run.args, { cwd: worktree, env: cleanGitEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+    } catch (e) {
+      finish({ name: 'typecheck', status: 'fail', detail: `npm run typecheck: ${e instanceof Error ? e.message : String(e)}` });
+      return;
+    }
+    const timer = setTimeout(() => { try { if (child.pid) process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ } }, TYPECHECK_TIMEOUT_SEC * 1000);
+    child.stdout?.on('data', keep);
+    child.stderr?.on('data', keep);
+    child.on('error', (e) => { clearTimeout(timer); finish({ name: 'typecheck', status: 'fail', detail: `npm run typecheck: ${e.message}\n${tail.trim()}` }); });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      finish({ name: 'typecheck', status: code === 0 ? 'pass' : 'fail', detail: `npm run typecheck exited ${code ?? signal}\n${tail.trim()}` });
+    });
+  });
+}
+
+/** A worker's done refusal when its declared worktree does not typecheck: the same `npm run typecheck` the merge preflight
+ *  runs, against the repo that owns the worktree, as a child the caller does not wait on. Null when the tree typechecks or
+ *  the repo has no typecheck script. */
+export async function doneTypecheckRefusalAsync(worktree: string): Promise<string | null> {
+  if (typecheckScript(worktree) === null) return null;
+  // Card 3045: the router starts this check, so its git runs as an async child too.
+  const common = await execGit(worktree, ['rev-parse', '--path-format=absolute', '--git-common-dir'], cleanGitEnv());
+  if (common.status !== 0 || !common.stdout.trim()) return `typecheck could not find the repo of worker worktree ${worktree}: ${(common.stderr || common.stdout).trim()}`;
+  const repo = path.dirname(common.stdout.trim());
+  const link = acquireWorktreeDepsSync(repo, worktree);
+  const checks: PreflightCheck[] = link.ok ? [] : [{ name: 'test-env', status: 'fail', detail: `could not link ${path.join(repo, 'node_modules')} into ${worktree}: ${link.error}` }];
+  try {
+    checks.push(await typecheckRunAsync(worktree));
+  } finally {
+    if (link.ok) {
+      const gone = link.release();
+      if (!gone.ok) checks.push({ name: 'test-env', status: 'fail', detail: `could not remove the node_modules link in ${worktree}, so it stays there after this run: ${gone.error}` });
+    }
+  }
+  const failed = checks.filter((c) => c.status === 'fail');
+  return failed.length ? `typecheck failed in ${worktree}: ${failed.map((c) => c.detail).join('\n')}` : null;
+}
+
+export type DoneTypecheckVerdict = { pending: true } | { pending: false; refusal: string | null };
+
+/** Settled typecheck results kept for reuse; the oldest goes first past this many worktree heads. */
+const DONE_TYPECHECK_CACHE_MAX = 256;
+
+/** Done typechecks running at once; the rest queue, since a restart re-checks every held done together. */
+export const DONE_TYPECHECK_CONCURRENCY = 3;
+
+/** The router's done typechecks, one background run per worktree head. take() answers pending until that run settles,
+ *  then the refusal (null when the tree typechecks) for every done at that head, without running tsc again. */
+export class DoneTypechecks {
+  private readonly runs = new Map<string, { settled: boolean; refusal: string | null; done: Promise<void> }>();
+  private readonly queued: Array<() => void> = [];
+  private running = 0;
+
+  constructor(
+    private readonly check: (worktree: string) => Promise<string | null> = doneTypecheckRefusalAsync,
+    private readonly hasScript: (worktree: string) => boolean = (w) => typecheckScript(w) !== null,
+    private readonly maxRunning = DONE_TYPECHECK_CONCURRENCY
+  ) {}
+
+  take(worktree: string, head: string): DoneTypecheckVerdict {
+    if (!this.hasScript(worktree)) return { pending: false, refusal: null };
+    const key = `${worktree}\0${head}`;
+    const run = this.runs.get(key);
+    if (!run) {
+      let markDone: () => void = () => {};
+      const entry = { settled: false, refusal: null as string | null, done: new Promise<void>((r) => { markDone = r; }) };
+      this.runs.set(key, entry);
+      this.evict();
+      this.queued.push(() => {
+        this.running++;
+        let started: Promise<string | null>;
+        try { started = this.check(worktree); } catch (e) { started = Promise.reject(e); }
+        started.then(
+          (refusal) => { entry.refusal = refusal; },
+          (e) => { entry.refusal = `typecheck could not run in ${worktree}: ${e instanceof Error ? e.message : String(e)}`; }
+        ).finally(() => { entry.settled = true; markDone(); this.running--; this.pump(); });
+      });
+      this.pump();
+      return { pending: true };
+    }
+    if (!run.settled) return { pending: true };
+    return { pending: false, refusal: run.refusal };
+  }
+
+  /** True while a run for this worktree head is still going; a head never asked about is not pending. */
+  isPending(worktree: string, head: string): boolean {
+    const run = this.runs.get(`${worktree}\0${head}`);
+    return !!run && !run.settled;
+  }
+
+  /** One promise per run not settled yet, queued ones included; each resolves when its run settles. */
+  inFlight(): Promise<void>[] {
+    return [...this.runs.values()].filter((r) => !r.settled).map((r) => r.done);
+  }
+
+  private pump(): void {
+    while (this.running < this.maxRunning && this.queued.length) this.queued.shift()!();
+  }
+
+  private evict(): void {
+    for (const [key, run] of this.runs) {
+      if (this.runs.size <= DONE_TYPECHECK_CACHE_MAX) return;
+      if (run.settled) this.runs.delete(key);
+    }
+  }
+}
+
+/** The node suite as preflight's checks. A worktree with no node_modules gets the repo's for the run, linked the way
+ *  workers get theirs, and the link is removed after, only if this run made it, so the tree ends as it started. With
+ *  no node_modules in the repo or the worktree, one test-env check names the missing folder and the suite does not run
+ *  (otherwise every test fails on its first require). A worktree's own node_modules is used as it is. */
+export function nodeSuiteChecks(repo: string, worktree: string, timeoutSec?: unknown, onSuiteFlake?: (flake: { file: string; test: string }) => void, selected?: readonly string[]): PreflightCheck[] {
+  const repoDeps = path.join(repo, 'node_modules');
+  const worktreeDeps = path.join(worktree, 'node_modules');
+  if (!fs.existsSync(repoDeps) && !fs.existsSync(worktreeDeps) && !isLink(worktreeDeps)) {
+    return [{ name: 'test-env', status: 'fail', detail: `${repoDeps} is missing and worker worktree ${worktree} has no node_modules either, so the node suite cannot load its dependencies; run npm install in ${repo} first` }];
+  }
+  return withWorktreeDeps(repo, worktree, () => [runNodeSuite(worktree, timeoutSec, undefined, onSuiteFlake, undefined, selected)]);
+}
+
+/** Run `run` with the repo's node_modules linked into the worktree, then give the link back (only if this run made
+ *  it). A failed link or a failed removal is reported as its own test-env check, and `run` still happens, so its real
+ *  result is not lost. */
+function withWorktreeDeps(repo: string, worktree: string, run: () => PreflightCheck[]): PreflightCheck[] {
+  const link = acquireWorktreeDepsSync(repo, worktree);
+  const checks: PreflightCheck[] = link.ok ? [] : [{ name: 'test-env', status: 'fail', detail: `could not link ${path.join(repo, 'node_modules')} into ${worktree}: ${link.error}` }];
+  try {
+    checks.push(...run());
+  } finally {
+    if (link.ok) {
+      const gone = link.release();
+      if (!gone.ok) checks.push({ name: 'test-env', status: 'fail', detail: `could not remove the node_modules link in ${worktree}, so it stays there after this run: ${gone.error}` });
+    }
+  }
+  return checks;
+}
+
+const isLink = (p: string): boolean => { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
+
+/** A branch with no worktree of its own: a detached worktree at its tip in a fresh temp folder, so the checks
+ *  run on the branch's files and never see the main checkout's untracked clutter. `remove` deletes it with git
+ *  (never a hand unlink), so the caller needs no delete permission; the repo's node_modules link goes with it. */
+export function makeSnapshotWorktree(repo: string, branch: string): { dir: string; remove: () => void } | { error: string } {
+  const ref = branch.startsWith('refs/') ? branch : `refs/heads/${branch}`;
+  const tip = git(repo, ['rev-parse', '--verify', '-q', `${ref}^{commit}`]);
+  if (tip.status !== 0 || !tip.stdout.trim()) return { error: `no worktree was given and branch ${branch} does not exist in ${repo}` };
+  let parent: string;
+  try { parent = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-preflight-wt-')); } catch (e) { return { error: `could not make a temp folder for the branch worktree: ${e instanceof Error ? e.message : String(e)}` }; }
+  const dir = path.join(parent, 'snapshot');
+  const add = git(repo, ['worktree', 'add', '--quiet', '--detach', dir, tip.stdout.trim()]);
+  if (add.status !== 0) {
+    fs.rmSync(parent, { recursive: true, force: true });
+    return { error: `git worktree add for ${branch} failed: ${(add.stderr || add.stdout).trim()}` };
+  }
+  return {
+    dir,
+    remove: () => {
+      git(repo, ['worktree', 'remove', '--force', dir]);
+      git(repo, ['worktree', 'prune']);
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
+  };
+}
+
+export function resolveTargetRef(target: string): { ref: string; branch: string } {
+  if (target.startsWith('refs/heads/')) {
+    return { ref: target, branch: target.slice('refs/heads/'.length) };
+  }
+  return { ref: `refs/heads/${target}`, branch: target };
+}
+
+/** Read-only checks before a `merge`: both trees clean (target repo and worker worktree checked separately), the target fast-forwards to the
  *  branch, the tests pass in the worktree, and the branch adds no stray files. Only
  *  `git fetch` writes (FETCH_HEAD), as `merge` itself does. */
+/** True when the given worktree has moved on to another named branch while `branch` still exists in the repo: the pinned
+ *  tip is then merged from a snapshot of the repo, as with no worktree, rather than refused. A detached or older HEAD stays refused. */
+function worktreeMovedToOtherBranch(o: PreflightOptions): boolean {
+  if (!o.worktree || !o.repo || !o.branch) return false;
+  const ref = o.branch.startsWith('refs/') ? o.branch : `refs/heads/${o.branch}`;
+  if (git(o.repo, ['rev-parse', '--verify', '-q', `${ref}^{commit}`]).status !== 0) return false;
+  const on = git(o.worktree, ['symbolic-ref', '-q', 'HEAD']).stdout.trim();
+  return on !== '' && on !== ref;
+}
+
 export function mergePreflight(o: PreflightOptions): PreflightResult {
+  if (worktreeMovedToOtherBranch(o)) return mergePreflight({ ...o, worktree: undefined });
+  if (!o.worktree && o.repo && o.branch) {
+    const snap = makeSnapshotWorktree(o.repo, o.branch);
+    if ('error' in snap) return { ok: false, verdict: 'fail', checks: [], error: snap.error };
+    try { return mergePreflight({ ...o, worktree: snap.dir }); } finally { snap.remove(); }
+  }
   if (!o.repo || !o.worktree || !o.branch || !o.target) {
-    return { ok: false, verdict: 'fail', checks: [], error: 'repo, worktree, branch, and target are all required.' };
+    return { ok: false, verdict: 'fail', checks: [], error: 'repo, branch, and target are required (worktree is optional).' };
   }
   const checks: PreflightCheck[] = [];
 
   const repoDirty = git(o.repo, ['status', '--porcelain', '--untracked-files=no']);
-  const wtStatus = git(o.worktree, ['status', '--porcelain']);
-  if (repoDirty.status !== 0 || wtStatus.status !== 0) {
-    checks.push({ name: 'clean-tree', status: 'fail', detail: `git status failed: ${(repoDirty.stderr || wtStatus.stderr).trim()}` });
-  } else {
-    const repoLines = lines(repoDirty.stdout);
-    const wtTracked = lines(wtStatus.stdout).filter((l) => !l.startsWith('??'));
-    const problems = [
-      ...repoLines.map((l) => `target repo: ${l.trim()}`),
-      ...wtTracked.map((l) => `worktree: ${l.trim()}`)
-    ];
-    checks.push(problems.length
-      ? { name: 'clean-tree', status: 'fail', detail: problems.slice(0, 20).join('; ') }
-      : { name: 'clean-tree', status: 'pass', detail: 'no tracked changes in the target repo or the worktree' });
-  }
+  checks.push(repoDirty.status !== 0
+    ? { name: 'clean-tree', status: 'fail', detail: `git status failed in the target repo: ${repoDirty.stderr.trim()}` }
+    : lines(repoDirty.stdout).length
+      ? { name: 'clean-tree', status: 'fail', detail: lines(repoDirty.stdout).slice(0, 20).map((l) => `target repo: ${l.trim()}`).join('; ') }
+      : { name: 'clean-tree', status: 'pass', detail: 'no tracked changes in the target repo' });
+  checks.push(worktreeCheck(o.worktree));
 
-  const fetch = git(o.repo, ['fetch', o.worktree, o.branch]);
+  // A worker worktree shares the repo's refs, so a worktree git cannot open still has its branch here.
+  const { repo, worktree, branch } = o;
+  let fetch = runThroughWorktreeRace(() => git(repo, ['fetch', worktree, branch]));
+  if (fetch.status !== 0 && git(o.repo, ['rev-parse', '--verify', '-q', `refs/heads/${o.branch}`]).status === 0) fetch = runThroughWorktreeRace(() => git(o.repo, ['fetch', '.', `refs/heads/${o.branch}`]));
   let added: string[] = [];
+  const { ref: targetRef } = resolveTargetRef(o.target);
   if (fetch.status !== 0) {
     checks.push({ name: 'fast-forward', status: 'fail', detail: `git fetch failed: ${(fetch.stderr || fetch.stdout).trim()}` });
   } else {
-    const ff = git(o.repo, ['merge-base', '--is-ancestor', o.target, 'FETCH_HEAD']);
-    const ahead = git(o.repo, ['rev-list', '--count', `${o.target}..FETCH_HEAD`]).stdout.trim();
+    const ff = git(o.repo, ['merge-base', '--is-ancestor', targetRef, 'FETCH_HEAD']);
+    const ahead = git(o.repo, ['rev-list', '--count', `${targetRef}..FETCH_HEAD`]).stdout.trim();
     checks.push(ff.status === 0
       ? { name: 'fast-forward', status: 'pass', detail: `${o.target} fast-forwards by ${ahead} commit(s)` }
       : { name: 'fast-forward', status: 'fail', detail: `${o.target} has moved past the branch base; rebase ${o.branch} onto ${o.target} (merge would cherry-pick ${ahead} commit(s))` });
-    added = lines(git(o.repo, ['diff', '--name-only', '--diff-filter=A', `${o.target}...FETCH_HEAD`]).stdout);
+    added = lines(git(o.repo, ['diff', '--name-only', '--diff-filter=A', `${targetRef}...FETCH_HEAD`]).stdout);
+    const hits = aiTrailerCommits(o.repo, `${targetRef}..FETCH_HEAD`, git);
+    checks.push(hits === null
+      ? { name: 'trailers', status: 'fail', detail: `git log failed listing ${o.branch} commits for co-author trailers` }
+      : hits.length
+        ? { name: 'trailers', status: 'fail', detail: hits.map((h) => `${h.sha.slice(0, 8)} ${h.trailers.join(' | ')}`).join('; ') }
+        : { name: 'trailers', status: 'pass', detail: 'no AI co-author trailer on the branch commits' });
   }
 
-  if (o.testCommand) {
-    const run = spawnSync('sh', ['-c', o.testCommand], { cwd: o.worktree, encoding: 'utf8', timeout: (o.testTimeoutSec ?? DEFAULT_TEST_TIMEOUT_SEC) * 1000, maxBuffer: 64 * 1024 * 1024 });
-    const tail = `${run.stdout ?? ''}${run.stderr ?? ''}`.trim().slice(-OUTPUT_TAIL_CHARS);
-    if (run.error) checks.push({ name: 'tests', status: 'fail', detail: `${o.testCommand}: ${run.error.message}\n${tail}` });
-    else checks.push({ name: 'tests', status: run.status === 0 ? 'pass' : 'fail', detail: `${o.testCommand} exited ${run.status}\n${tail}` });
+  // Tests, typecheck, and release-compile run in the worker's tree, so it must be at the tip.
+  const suite = Boolean(o.nodeSuite) || o.nodeSuiteFiles !== undefined;
+  const runsTests = Boolean(o.testCommand) || suite;
+  const hasTypecheck = typecheckScript(o.worktree) !== null;
+  const hasReleaseCompile = releaseCompileScript(o.worktree) !== null;
+  const pinned = runsTests || hasTypecheck || hasReleaseCompile ? tipCheck(o.worktree, o.branch, fetch.status === 0 ? git(o.repo, ['rev-parse', '--verify', '-q', 'FETCH_HEAD^{commit}']).stdout.trim() : '') : null;
+  if (pinned) checks.push(pinned);
+
+  if (hasTypecheck) {
+    checks.push(...(pinned?.status === 'fail'
+      ? [{ name: 'typecheck' as const, status: 'fail' as const, detail: 'not run: the worktree is not at the branch tip (see worktree-tip)' }]
+      : typecheckChecks(o.repo, o.worktree)));
+  }
+
+  if (runsTests && pinned?.status === 'fail') {
+    checks.push({ name: 'tests', status: 'fail', detail: 'not run: the worktree is not at the branch tip (see worktree-tip)' });
+  } else if (o.testCommand) {
+    const testCommand = o.testCommand;
+    checks.push(...withWorktreeDeps(o.repo, o.worktree, () => {
+      const testRun = inBackgroundPriority('sh', ['-c', testCommand]);
+      const run = spawnSync(testRun.file, testRun.args, { cwd: o.worktree, env: cleanGitEnv(), encoding: 'utf8', timeout: (o.testTimeoutSec ?? DEFAULT_TEST_TIMEOUT_SEC) * 1000, maxBuffer: 64 * 1024 * 1024 });
+      const tail = `${run.stdout ?? ''}${run.stderr ?? ''}`.trim().slice(-OUTPUT_TAIL_CHARS);
+      return [run.error
+        ? { name: 'tests', status: 'fail' as const, detail: `${testCommand}: ${run.error.message}\n${tail}` }
+        : { name: 'tests', status: run.status === 0 ? 'pass' as const : 'fail' as const, detail: `${testCommand} exited ${run.status}\n${tail}` }];
+    }));
+  } else if (suite) {
+    checks.push(...nodeSuiteChecks(o.repo, o.worktree, o.testTimeoutSec, o.onSuiteFlake, o.nodeSuiteFiles));
   } else {
     checks.push({ name: 'tests', status: o.skipTests ? 'skip' : 'fail', detail: o.skipTests ? 'skipped by request' : 'no testCommand given (pass skipTests to accept that)' });
   }
 
-  const untracked = wtStatus.status === 0 ? lines(wtStatus.stdout).filter((l) => l.startsWith('??')).map((l) => l.slice(3)) : [];
   const strayAdded = strayPaths(added);
-  const stray = [...strayAdded.map((p) => `added: ${p}`), ...untracked.map((p) => `untracked in worktree: ${p}`)];
-  checks.push(stray.length
-    ? { name: 'no-stray-files', status: 'fail', detail: stray.slice(0, 20).join('; ') }
-    : { name: 'no-stray-files', status: 'pass', detail: `${added.length} added file(s), none stray; worktree has no untracked files` });
+  checks.push(strayAdded.length
+    ? { name: 'no-stray-files', status: 'fail', detail: strayAdded.slice(0, 20).map((p) => `added: ${p}`).join('; ') }
+    : { name: 'no-stray-files', status: 'pass', detail: `${added.length} added file(s), none stray` });
 
   const ok = checks.every((c) => c.status !== 'fail');
   return { ok, verdict: ok ? 'pass' : 'fail', checks };
+}
+
+function releaseCompileErrorLines(logPath: string | null | undefined): string {
+  if (!logPath) return '';
+  try {
+    const raw = fs.readFileSync(logPath, 'utf8');
+    // Library/PackageCache errors are editor-only package noise (e.g. pixel-perfect's URP converter); the broker run
+    // still passes with them, so they never name why a run failed.
+    const matched = lines(raw).filter((l) => /error CS\d+|RELEASE_COMPILE:/.test(l) && !l.startsWith('Library/PackageCache/'));
+    if (matched.length) return matched.slice(0, 20).join('\n');
+    return raw.trim().slice(-OUTPUT_TAIL_CHARS);
+  } catch {
+    return '';
+  }
+}
+
+/** Package sources Unity must download or clone into Library/PackageCache; builtin, embedded and local need nothing. */
+const CACHED_PACKAGE_SOURCES = new Set(['git', 'registry']);
+
+/** Unity in the jail has no network, so a downloaded package (git or registry in Packages/packages-lock.json) cannot
+ *  resolve into a throwaway project's empty Library, and a cold resolve eats the compile timeout. Copy the host
+ *  repo's already-resolved Library/PackageCache entries for those packages in (reflink where the filesystem allows).
+ *  Returns the folder names copied; never throws. */
+export function seedPackageCache(repo: string, worktree: string): string[] {
+  const seeded: string[] = [];
+  try {
+    const lock = JSON.parse(fs.readFileSync(path.join(worktree, 'Packages', 'packages-lock.json'), 'utf8')) as { dependencies?: Record<string, { source?: string }> };
+    const gitNames = Object.entries(lock.dependencies ?? {}).filter(([, v]) => CACHED_PACKAGE_SOURCES.has(String(v?.source))).map(([k]) => k);
+    const hostCache = path.join(repo, 'Library', 'PackageCache');
+    const wtCache = path.join(worktree, 'Library', 'PackageCache');
+    if (!gitNames.length || !fs.existsSync(hostCache) || path.resolve(hostCache) === path.resolve(wtCache)) return seeded;
+    for (const entry of fs.readdirSync(hostCache)) {
+      if (!gitNames.some((n) => entry.startsWith(n + '@')) || fs.existsSync(path.join(wtCache, entry))) continue;
+      fs.mkdirSync(wtCache, { recursive: true });
+      const cp = spawnSync('cp', ['-a', '--reflink=auto', path.join(hostCache, entry), path.join(wtCache, entry)], { encoding: 'utf8' });
+      if (cp.status === 0) seeded.push(entry);
+    }
+  } catch { /* no lock file or unreadable cache: Unity resolves (or fails) as before */ }
+  return seeded;
+}
+
+/** Asset Store plugins (e.g. Assets/Demigiant) are gitignored, so a throwaway worktree lacks them and the compile fails
+ *  with CS0246. Link every ignored entry under Assets/ that the main checkout has and the worktree lacks, derived from
+ *  git, not a list. An entry is collapsed to its shallowest ancestor absent from the worktree (nothing tracked lives
+ *  there). Same filesystem: one batched hardlink copy (cp -al) per parent dir; otherwise a symlink per entry. No bytes
+ *  are copied either way. Returns the relative paths linked; never throws. */
+export function seedIgnoredAssets(repo: string, worktree: string): string[] {
+  const seeded: string[] = [];
+  try {
+    const ls = spawnSync('git', ['-C', repo, 'ls-files', '--others', '--ignored', '--exclude-standard', '--directory', '--', 'Assets'], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+    if (ls.status !== 0 || path.resolve(repo) === path.resolve(worktree)) return seeded;
+    const targets = new Set<string>();
+    for (const raw of ls.stdout.split('\n')) {
+      const rel = raw.trim().replace(/\/$/, '');
+      if (!rel.startsWith('Assets/')) continue;
+      const parts = rel.split('/');
+      let cur = '';
+      for (const part of parts) {
+        cur = cur ? cur + '/' + part : part;
+        if (!fs.existsSync(path.join(worktree, cur))) { targets.add(cur); break; }
+      }
+    }
+    const sameFs = fs.statSync(repo).dev === fs.statSync(worktree).dev;
+    const byParent = new Map<string, string[]>();
+    for (const rel of targets) {
+      if (!fs.existsSync(path.join(repo, rel))) continue;
+      const parent = path.dirname(rel);
+      byParent.set(parent, [...(byParent.get(parent) ?? []), rel]);
+    }
+    for (const [parent, rels] of byParent) {
+      fs.mkdirSync(path.join(worktree, parent), { recursive: true });
+      if (sameFs) {
+        const cp = spawnSync('cp', ['-al', '-t', path.join(worktree, parent), ...rels.map((r) => path.join(repo, r))], { encoding: 'utf8' });
+        if (cp.status === 0) { seeded.push(...rels); continue; }
+      }
+      for (const rel of rels) {
+        try { fs.symlinkSync(path.join(repo, rel), path.join(worktree, rel)); seeded.push(rel); } catch { /* skip: compile reports it */ }
+      }
+    }
+  } catch { /* not a git repo or unreadable: the compile reports what is missing */ }
+  return seeded;
+}
+
+/** File kinds a player-script compile needs. Everything else under Assets/ (art, audio, scenes, prefabs) is only
+ *  import work: a fresh Library over the full tree ran past the 600 s timeout on GravityTactics (card 2085). */
+const COMPILE_ASSET_EXT = new Set(['.cs', '.asmdef', '.asmref', '.dll', '.rsp']);
+
+/** Copy the Assets/ files a script compile needs (plus their .meta and their folders' .meta, which carry the GUIDs
+ *  asmdefs reference) from `src` to `dest`, following symlinks. Returns whether anything under `src` was kept. */
+function copyCompileAssets(src: string, dest: string): boolean {
+  let kept = false;
+  for (const name of fs.readdirSync(src)) {
+    if (name.endsWith('.meta')) continue;
+    const from = path.join(src, name);
+    const st = fs.statSync(from);
+    if (st.isDirectory()) {
+      fs.mkdirSync(path.join(dest, name), { recursive: true });
+      if (copyCompileAssets(from, path.join(dest, name))) {
+        kept = true;
+        if (fs.existsSync(from + '.meta')) fs.copyFileSync(from + '.meta', path.join(dest, name + '.meta'));
+      } else fs.rmSync(path.join(dest, name), { recursive: true, force: true });
+    } else if (COMPILE_ASSET_EXT.has(path.extname(name).toLowerCase())) {
+      fs.copyFileSync(from, path.join(dest, name));
+      if (fs.existsSync(from + '.meta')) fs.copyFileSync(from + '.meta', path.join(dest, name + '.meta'));
+      kept = true;
+    }
+  }
+  return kept;
+}
+
+/** A throwaway Unity project holding only what the player-script compile reads: Packages/, ProjectSettings/ and the
+ *  script files of Assets/. Unity opens it with an empty Library and imports a few MB, not the whole asset tree.
+ *  Null when it cannot be built (the caller then compiles the worktree itself). */
+export function buildCompileProject(worktree: string, parentDir: string = os.tmpdir()): string | null {
+  let dir: string | null = null;
+  try {
+    fs.mkdirSync(parentDir, { recursive: true });
+    dir = fs.mkdtempSync(path.join(parentDir, 'camp-release-compile-'));
+    for (const sub of ['Packages', 'ProjectSettings']) {
+      if (fs.existsSync(path.join(worktree, sub))) fs.cpSync(path.join(worktree, sub), path.join(dir, sub), { recursive: true, dereference: true });
+    }
+    fs.mkdirSync(path.join(dir, 'Assets'), { recursive: true });
+    if (fs.existsSync(path.join(worktree, 'Assets'))) copyCompileAssets(path.join(worktree, 'Assets'), path.join(dir, 'Assets'));
+    return dir;
+  } catch {
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    return null;
+  }
+}
+
+/** A broker "project ... does not exist" means the preflight's own temp project was gone: a setup error, not a compile result. */
+export function releaseCompileFailDetail(reason: string, errLines: string): string {
+  if (/^project .+ does not exist$/.test(reason)) {
+    return `release-compile setup error (not a compile failure): ${reason}; the temporary compile project was missing when the broker ran it. Re-run merge_preflight.`;
+  }
+  return errLines ? `${reason}\n${errLines}` : reason;
+}
+
+function hashCompileTree(root: string, sub: string, h: ReturnType<typeof createHash>, assetsOnly: boolean): void {
+  const dir = path.join(root, sub);
+  if (!fs.existsSync(dir)) return;
+  for (const name of fs.readdirSync(dir).sort()) {
+    const rel = path.join(sub, name);
+    const from = path.join(root, rel);
+    if (fs.statSync(from).isDirectory()) { hashCompileTree(root, rel, h, assetsOnly); continue; }
+    const ext = path.extname(name).toLowerCase();
+    const base = ext === '.meta' ? path.extname(name.slice(0, -5)).toLowerCase() : ext;
+    if (assetsOnly && !COMPILE_ASSET_EXT.has(base)) continue;
+    h.update(rel + '\0').update(fs.readFileSync(from)).update('\0');
+  }
+}
+
+/** Hash of every file the player-script compile reads (the buildCompileProject set). Null when it cannot be read. */
+export function compileInputKey(worktree: string): string | null {
+  try {
+    const h = createHash('sha256');
+    hashCompileTree(worktree, 'Packages', h, false);
+    hashCompileTree(worktree, 'ProjectSettings', h, false);
+    hashCompileTree(worktree, 'Assets', h, true);
+    return h.digest('hex');
+  } catch { return null; }
+}
+
+function compileCacheFile(hiveRoot: string, key: string): string {
+  return path.join(hiveRoot, 'unity-preflight', 'compile-cache', key + '.json');
+}
+
+async function runReleaseCompileCheck(o: PreflightOptions): Promise<PreflightCheck> {
+  // Seed gitignored plugin assets first: they are compile inputs the key must cover.
+  if (o.hiveRoot && o.repo && o.worktree) seedIgnoredAssets(o.repo, o.worktree);
+  const key = o.hiveRoot && o.worktree ? compileInputKey(o.worktree) : null;
+  if (key && o.hiveRoot) {
+    const cacheFile = compileCacheFile(o.hiveRoot, key);
+    try {
+      const hit = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) as { status?: string; detail?: string };
+      if (hit.status === 'pass') return { name: 'release-compile', status: 'pass', detail: `cached pass for unchanged compile inputs (${key.slice(0, 12)}): ${hit.detail ?? ''}` };
+    } catch { /* no usable cache entry */ }
+    const res = await compileUncached(o);
+    if (res.status === 'pass') {
+      try {
+        fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+        fs.writeFileSync(cacheFile, JSON.stringify({ status: 'pass', detail: res.detail, at: Date.now() }));
+      } catch { /* an unwritable cache only costs the next compile */ }
+    }
+    return res;
+  }
+  return compileUncached(o);
+}
+
+async function compileUncached(o: PreflightOptions): Promise<PreflightCheck> {
+  if (o.hiveRoot && o.repo && o.worktree) {
+    // Under the hive root, not /tmp: the preflight can run in a sandbox whose /tmp the broker does not see.
+    const project = buildCompileProject(o.worktree, path.join(o.hiveRoot, 'unity-preflight', 'projects'));
+    try { return await runReleaseCompileOn(o, project ?? o.worktree); }
+    finally { if (project) fs.rmSync(project, { recursive: true, force: true }); }
+  }
+  return runReleaseCompileOn(o, o.worktree);
+}
+
+async function runReleaseCompileOn(o: PreflightOptions, project: string | undefined): Promise<PreflightCheck> {
+  if (!o.hiveRoot) {
+    return { name: 'release-compile', status: 'fail', detail: 'release-compile check could not run: hiveRoot is not configured' };
+  }
+  const timeoutSec = typeof o.releaseCompileTimeoutSec === 'number' && Number.isFinite(o.releaseCompileTimeoutSec) && o.releaseCompileTimeoutSec > 0
+    ? o.releaseCompileTimeoutSec
+    : DEFAULT_RELEASE_COMPILE_TIMEOUT_SEC;
+  const pollMs = typeof o.releaseCompilePollMs === 'number' && o.releaseCompilePollMs > 0 ? o.releaseCompilePollMs : RELEASE_COMPILE_POLL_MS;
+  const reqId = `pf-${Date.now()}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`;
+  const requestsDir = path.join(o.hiveRoot, 'unity-preflight', 'requests');
+  const reqPath = path.join(requestsDir, `${reqId}.json`);
+  const tmpPath = path.join(requestsDir, `.${reqId}.tmp.${process.pid}`);
+  const resultPath = path.join(o.hiveRoot, 'unity-preflight', 'results', reqId, 'result.json');
+
+  if (project && !fs.existsSync(project)) {
+    return { name: 'release-compile', status: 'fail', detail: releaseCompileFailDetail(`project ${project} does not exist`, '') };
+  }
+  fs.mkdirSync(requestsDir, { recursive: true });
+  if (o.repo && project) seedPackageCache(o.repo, project);
+  fs.writeFileSync(tmpPath, JSON.stringify({
+    project,
+    executeMethod: 'ReleaseCompileCheck.Run',
+    args: ['-quit', '-buildTarget', 'WebGL'],
+    timeoutSec
+  }, null, 2) + '\n', 'utf8');
+  fs.renameSync(tmpPath, reqPath);
+
+  const deadline = Date.now() + timeoutSec * 1000 + 30_000;
+  for (;;) {
+    try {
+      if (fs.existsSync(resultPath)) {
+        const res = JSON.parse(fs.readFileSync(resultPath, 'utf8')) as {
+          ok?: boolean; exitCode?: number | null; reason?: string; durationSec?: number; logPath?: string | null;
+        };
+        if (res.ok) {
+          return { name: 'release-compile', status: 'pass', detail: `ReleaseCompileCheck.Run passed in ${res.durationSec ?? 0}s` };
+        }
+        const unityLog = res.logPath && fs.existsSync(res.logPath) ? res.logPath : null;
+        // Unity never started (sandbox failure): the only evidence is the console log beside result.json.
+        const errLines = releaseCompileErrorLines(unityLog ?? path.join(path.dirname(resultPath), 'console.log'));
+        const head = res.reason ?? `ReleaseCompileCheck.Run failed (exit ${res.exitCode ?? 'null'})`;
+        return { name: 'release-compile', status: 'fail', detail: releaseCompileFailDetail(head, errLines) };
+      }
+    } catch { /* retry on next poll if result.json was not ready */ }
+    if (Date.now() >= deadline) {
+      try { fs.unlinkSync(reqPath); } catch { /* already claimed */ }
+      return { name: 'release-compile', status: 'fail', detail: `ReleaseCompileCheck.Run timed out after ${timeoutSec}s waiting for Unity broker result` };
+    }
+    await new Promise((resolve) => setTimeout(resolve, pollMs));
+  }
+}
+
+/** mergePreflight plus the Unity broker release-compile check when scripts/check-release-compile.sh exists, run where
+ *  it is called: the merge evaluation child calls it (mergePreflightAsync), since its git, typecheck and suite wait. */
+export async function mergePreflightInPlace(o: PreflightOptions): Promise<PreflightResult> {
+  if (worktreeMovedToOtherBranch(o)) return mergePreflightInPlace({ ...o, worktree: undefined });
+  if (!o.worktree && o.repo && o.branch) {
+    const snap = makeSnapshotWorktree(o.repo, o.branch);
+    if ('error' in snap) return { ok: false, verdict: 'fail', checks: [], error: snap.error };
+    try { return await mergePreflightInPlace({ ...o, worktree: snap.dir }); } finally { snap.remove(); }
+  }
+  const base = mergePreflight(o);
+  if (base.error || !o.worktree || releaseCompileScript(o.worktree) === null) return base;
+  const tip = base.checks.find((c) => c.name === 'worktree-tip');
+  const check = tip?.status === 'fail'
+    ? { name: 'release-compile' as const, status: 'fail' as const, detail: 'not run: the worktree is not at the branch tip (see worktree-tip)' }
+    : await runReleaseCompileCheck(o);
+  const checks = [...base.checks, check];
+  const ok = checks.every((c) => c.status !== 'fail');
+  return { ok, verdict: ok ? 'pass' : 'fail', checks };
+}
+
+/** Card 3045: preflights get their own child, so a suite of up to NODE_SUITE_MAX_TIMEOUT_SEC never holds the router's
+ *  merge evaluations queued behind it. */
+const preflightChild = new MergeEvalHost();
+
+const childFailed = (e: unknown): PreflightResult =>
+  ({ ok: false, verdict: 'fail', checks: [], error: `merge preflight child failed: ${e instanceof Error ? e.message.split('\n')[0] : String(e)}` });
+
+/** mergePreflight (with the release-compile check) in a child process: nothing here waits on Camp's main thread. In
+ *  place only when there is no child entry to run. */
+export async function mergePreflightAsync(o: PreflightOptions): Promise<PreflightResult> {
+  if (!preflightChild.available()) return mergePreflightInPlace(o);
+  try { return await preflightChild.preflight(o); } catch (e) { return childFailed(e); }
 }

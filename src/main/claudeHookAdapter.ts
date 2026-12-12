@@ -3,7 +3,7 @@
  *  config.toml registers. ~/.claude is only read, never written. */
 
 /** Claude SessionStart hooks a Codex hive agent gets: the machine identity only. The other
- *  context hooks (vault listing, backlog, global memory index, Beta architecture) add ~23k
+ *  context hooks (vault listing, backlog, global memory index, GT architecture) add ~23k
  *  chars to every agent's first call; an agent reads what its task needs instead.
  *  vault-sync.sh and config-sync.sh have side effects and must never run per spawn. */
 export const PORTED_SESSION_START = ['inject-machine-identity.sh'];
@@ -127,7 +127,9 @@ function translate(payload) {
   const name = payload && payload.tool_name;
   const input = (payload && payload.tool_input) || {};
   const cwd = (payload && payload.cwd) || process.cwd();
-  const base = Object.assign({}, payload, { hook_event_name: 'PreToolUse' });
+  // engine tells engine-aware hooks (test-scope-check.sh) which agent is calling, so a denial
+  // offers only the options that engine has. Claude payloads omit it, and the hook reads that as claude.
+  const base = Object.assign({}, payload, { hook_event_name: 'PreToolUse', engine: 'codex' });
   if (SHELL_TOOLS.indexOf(name) >= 0) {
     const command = commandString(input.command !== undefined ? input.command : input.cmd);
     return command ? [Object.assign({}, base, { tool_name: 'Bash', tool_input: { command: command } })] : [];

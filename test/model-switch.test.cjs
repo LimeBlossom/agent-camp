@@ -13,7 +13,7 @@ const CODEX = { provider: 'codex', model: 'gpt-5.4' };
 function rig(over = {}) {
   const s = {
     t: 1_000_000, quiet: true, closing: false, live: true,
-    agent: { id: 'worker', name: 'Elm', isGod: false, current: SONNET, walk: [SONNET, OPUS] },
+    agent: { id: 'worker', name: 'Fuecoco', isGod: false, current: SONNET, walk: [SONNET, OPUS] },
     persisted: [], ledger: [], restarts: [], restartOk: true,
     ...over
   };
@@ -23,7 +23,8 @@ function rig(over = {}) {
     quiet: () => s.quiet,
     closing: () => s.closing,
     choices: () => [SONNET, OPUS, CODEX],
-    persist: (id, entry) => { s.persisted.push({ id, entry }); },
+    persistPin: (id, entry) => { s.persisted.push({ id, entry }); },
+    persistEngine: () => {},
     storedPin: (id) => s.storedPins?.[id] ?? null,
     restart: async (id, from, to) => { s.restarts.push({ id, from, to }); return s.restartOk; },
     ledger: (ev) => s.ledger.push(ev)
@@ -40,6 +41,20 @@ test('a quiet live agent is switched at once: persisted, restarted, in flight', 
   assert.equal(sw.status('worker').state, 'switching');
   sw.completed('worker');
   assert.equal(sw.status('worker'), null);
+});
+
+test('the confirmed Boss can switch between hosted models through the manual switch path', async () => {
+  const boss = rig({ agent: { id: 'boss', name: 'Boss', isGod: true, current: SONNET, walk: [SONNET, OPUS] } });
+  const sw = createModelSwitcher({
+    agent: (id) => id === 'boss' ? { ...boss.s.agent, live: true, current: boss.s.agent.current, walk: [SONNET, OPUS] } : null,
+    choices: () => [SONNET, OPUS], quiet: () => true, closing: () => false, now: () => 0,
+    persistPin: (...x) => boss.s.persisted.push({ entry: x[1] }), persistEngine() {}, ledger() {},
+    restart: async (id, from, to) => { boss.s.restarts.push({ id, from, to }); return true; }
+  });
+  const switched = await sw.switchAgentModel('boss', OPUS, 'phone', { confirmBoss: true });
+  assert.equal(switched.state, 'switching');
+  assert.deepEqual(boss.s.persisted.map((row) => row.entry), [OPUS]);
+  assert.deepEqual(boss.s.restarts.map((row) => row.to), ['claude/claude-opus-4-8']);
 });
 
 test('a busy terminal queues the switch as pending and applies it at the next quiet tick', async () => {
@@ -124,8 +139,8 @@ test('the switch sticks: the next balancer pick keeps it even when a later entry
   const ladder = [OPUS, SONNET];
   const cands = ladder.map((e) => ({ engine: e === OPUS ? 'codex' : 'claude', label: e.model }));
   const readings = {
-    codex: { used: 60, pace: 95, lockoutMs: 5 * 3_600_000 },
-    claude: { used: 5, pace: 10, lockoutMs: 0 }
+    codex: { percent: 60, pace: 95, lockoutMs: 5 * 3_600_000 },
+    claude: { percent: 5, pace: 10, lockoutMs: 0 }
   };
   const bare = balanceEngines(cands, readings, 1_000_000);
   assert.notEqual(bare && bare.index, 0, 'precondition: without a pin the balancer prefers the other entry');

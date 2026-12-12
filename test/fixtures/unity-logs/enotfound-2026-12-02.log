@@ -1,0 +1,212 @@
+Unity Editor version:    6000.6.4f1 (12bfff696524)
+Branch:                  6000.6/staging
+Build type:              Release
+Batch mode:              YES
+System name:             Linux
+Distro version:          #30~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Fri Aug  7 13:27:52 UTC 2
+Kernel version:          7.0.0-30-generic
+Architecture:            x86_64
+Available memory:        47877 MB
+Date:                    2026-12-02T15:51:10Z
+VBCSCompilerPreWarmer: watching VBCSCompiler (PID 37)
+VBCSCompilerPreWarmer: pre-warm launched (dotnet PID 39)
+VBCSCompiler prewarm took 7.40 ms
+[Licensing::Module] Trying to connect to existing licensing client channel...
+[Licensing::IpcConnector] Channel LicenseClient-user doesn't exist
+[Licensing::Module] Successfully launched the LicensingClient (PId: 42)
+Selected window backend: (null) 
+[Licensing::IpcConnector] Successfully connected to: "LicenseClient-user" at "2026-12-02T15:51:10.832254Z"
+[SignatureVerifier] Application signature verification not supported on this platform.
+Desktop is 1920 x 1080 @ 60 Hz
+Initialize udev device monitor.
+
+COMMAND LINE ARGUMENTS:
+/home/user/Unity/Hub/Editor/6000.6.4f1/Editor/Unity
+-batchmode
+-force-vulkan
+-projectPath
+/home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey
+-logFile
+/home/user/.hive-scratch/grookey-muh33iy6/unity-results/hoho-lava-play-camera-remaining-4/unity.log
+-executeMethod
+SphereSurvivors.EditorTools.LavaRemainingPlayCameraCapture.Run
+Successfully changed project path to: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey
+/home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey
+[Licensing::Client] Handshaking with LicensingClient:
+  Version:                 1.18.3+d7ffd15
+  Session Id:              00000000000000000000000000000000
+  Correlation Id:          00000000000000000000000000000000
+  External correlation Id: 0
+  Machine Id:              REDACTED
+[Licensing::Module] Successfully connected to LicensingClient on channel: "LicenseClient-user" (connect: 0.16s, validation: 0.03s, handshake: 0.00s)
+[Licensing::IpcConnector] Successfully connected to: "LicenseClient-user-notifications" at "2026-12-02T15:51:10.863187Z"
+[Licensing::Module] Connected to LicensingClient (PId: 42, launch time: 0.00, total connection time: 0.19s)
+[Licensing::Module] Error: Access token is unavailable; failed to update
+[Licensing::Client] Successfully resolved entitlement details
+[Licensing::Module] License group:
+  Id: 1568791-UnityPersXXXX
+  Product: Unity Personal
+  Type: Assigned
+  Expiration: Unlimited
+[Licensing::Client] Successfully updated license, isAsync: True, time: 0.01
+[Licensing::Client] Successfully resolved entitlement details
+[Licensing::Module] Licensing Background thread has ended after 0.22s
+GetLocalIP: Error during connect: Network is unreachable
+[UnityMemory] Configuration Parameters - Can be set up in boot.config
+    "memorysetup-temp-allocator-size-gi-baking-worker=262144"
+    "memorysetup-temp-allocator-size-gi-baking-worker=262144"
+    "memorysetup-temp-allocator-size-gi-baking-worker=262144"
+    "memorysetup-temp-allocator-size-gi-baking-worker=262144"
+    "memorysetup-temp-allocator-size-gi-baking-worker=262144"
+    "memorysetup-temp-allocator-size-nav-mesh-worker=65536"
+    "memorysetup-temp-allocator-size-audio-worker=65536"
+    "memorysetup-temp-allocator-size-cloud-worker=32768"
+    "memorysetup-temp-allocator-size-preload-manager=33554432"
+    "memorysetup-remapper-allocator-initial-capacity=32768"
+    "memorysetup-temp-allocator-size-gfx=262144"
+    "memorysetup-allocator-temp-initial-block-size-main=262144"
+    "memorysetup-allocator-temp-initial-block-size-worker=262144"
+    "memorysetup-temp-allocator-size-background-worker=32768"
+    "memorysetup-temp-allocator-size-job-worker=262144"
+    "memorysetup-bucket-allocator-granularity=16"
+    "memorysetup-bucket-allocator-bucket-count=8"
+    "memorysetup-bucket-allocator-block-size=33554432"
+    "memorysetup-bucket-allocator-block-count=8"
+    "memorysetup-main-allocator-block-size=16777216"
+    "memorysetup-thread-allocator-block-size=16777216"
+    "memorysetup-main-allocator-mimalloc-enabled=1"
+    "memorysetup-gfx-main-allocator-block-size=16777216"
+    "memorysetup-gfx-thread-allocator-block-size=16777216"
+    "memorysetup-cache-allocator-block-size=4194304"
+    "memorysetup-typetree-allocator-block-size=2097152"
+    "memorysetup-profiler-bucket-allocator-granularity=16"
+    "memorysetup-profiler-bucket-allocator-bucket-count=8"
+    "memorysetup-profiler-bucket-allocator-block-size=33554432"
+    "memorysetup-profiler-bucket-allocator-block-count=8"
+    "memorysetup-profiler-allocator-block-size=16777216"
+    "memorysetup-profiler-editor-allocator-block-size=1048576"
+    "memorysetup-temp-allocator-size-main=16777216"
+    "memorysetup-job-temp-allocator-block-size=2097152"
+    "memorysetup-job-temp-allocator-block-size-background=1048576"
+    "memorysetup-job-temp-allocator-reduction-small-platforms=262144"
+Logging is directed to a specific file, skipping project log.
+Player connection [127624607975872]  Target information:
+
+Player connection [127624607975872] Host joined multi-casting on [225.0.0.222:54997]...
+Player connection [127624607975872] Host joined alternative multi-casting on [225.0.0.222:34997]...
+Input System module state changed to: Initialized.
+[Physics::Module] Initialized fallback backend.
+[Physics::Module] Id: 0xdecafbad
+Initialising UDS system complete:
+  - System type: Client
+  - Resource namespace: 18b8cb9761bb07640e08a809baa2624f
+  - Shared memory size: 1073741824
+  - Command buffer id: 1052624
+  - Command buffer size: 8192
+  - Hashmap size: 4194304
+  - Service connected: false
+[Package Manager] Connected to IPC stream "Upm-2" after 0.0 seconds.
+[Licensing::Client] Successfully resolved entitlement details
+Library Redirect Path: Library/
+Launching Unity Data Store - /home/user/Unity/Hub/Editor/6000.6.4f1-x86_64/Editor/Data/Tools/Unity.DataStore 
+Unity Data Store artifact dir = Library/DataStore, working dir = /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-GrookeyFMOD failed to initialize the output device.: "Error initializing output device. " (60)
+Forced to initialize FMOD to to the device driver's system output rate 48000, this may impact performance and/or give inconsistent experiences compared to selected sample rate 48000
+FMOD failed to initialize the output device.: "Error initializing output device. " (60)
+FMOD initialized on nosound output
+Package Manager log level set to [2]
+[Package Manager] Restoring resolved packages state from cache
+[Licensing::Client] Successfully resolved entitlement details
+[Package Manager] Registered 64 packages:
+  Packages from [https://packages.unity.com]:
+    com.unity.ai.navigation@2.0.14 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.ai.navigation@134dd6a3b97b)
+    com.unity.collab-proxy@2.13.6 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.collab-proxy@4628d2ba6ea4)
+    com.unity.ide.visualstudio@2.0.26 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.ide.visualstudio@a99d56dec63f)
+    com.unity.inputsystem@1.20.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.inputsystem@7a4e1a2a8194)
+    com.unity.visualscripting@1.9.12 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.visualscripting@4edfcc09512f)
+    com.unity.xr.core-utils@2.6.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.xr.core-utils@a8b900321199)
+    com.unity.xr.legacyinputhelpers@3.0.1 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.xr.legacyinputhelpers@3f62d634f63b)
+    com.unity.xr.management@4.7.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.xr.management@2ad85c7dd480)
+    com.unity.searcher@4.9.5 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.searcher@a463122f2c00)
+    com.unity.profiling.core@1.0.3 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.profiling.core@8a49f7027d06)
+    com.unity.nuget.mono-cecil@1.11.6 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.nuget.mono-cecil@ecb9724e46ff)
+  Built-in packages:
+    com.unity.multiplayer.center@2.0.1 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.multiplayer.center@5d9b40807a7d)
+    com.unity.render-pipelines.universal@17.6.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.render-pipelines.universal@c6775e9427cb)
+    com.unity.test-framework@1.8.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.test-framework@33f8a1e9aefd)
+    com.unity.timeline@6.6.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.timeline@9cd41035b3ab)
+    com.unity.ugui@2.6.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.ugui@88d0d51315d3)
+    com.unity.modules.accessibility@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.accessibility)
+    com.unity.modules.adaptiveperformance@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.adaptiveperformance)
+    com.unity.modules.ai@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.ai)
+    com.unity.modules.androidjni@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.androidjni)
+    com.unity.modules.animation@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.animation)
+    com.unity.modules.assetbundle@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.assetbundle)
+    com.unity.modules.audio@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.audio)
+    com.unity.modules.cloth@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.cloth)
+    com.unity.modules.director@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.director)
+    com.unity.modules.imageconversion@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.imageconversion)
+    com.unity.modules.imgui@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.imgui)
+    com.unity.modules.jsonserialize@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.jsonserialize)
+    com.unity.modules.particlesystem@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.particlesystem)
+    com.unity.modules.physics@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.physics)
+    com.unity.modules.physics2d@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.physics2d)
+    com.unity.modules.physicscore2d@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.physicscore2d)
+    com.unity.modules.screencapture@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.screencapture)
+    com.unity.modules.terrain@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.terrain)
+    com.unity.modules.terrainphysics@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.terrainphysics)
+    com.unity.modules.tetgen@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.tetgen)
+    com.unity.modules.tilemap@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.tilemap)
+    com.unity.modules.timelinefoundation@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.timelinefoundation)
+    com.unity.modules.ui@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.ui)
+    com.unity.modules.uielements@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.uielements)
+    com.unity.modules.umbra@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.umbra)
+    com.unity.modules.unityanalytics@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.unityanalytics)
+    com.unity.modules.unitywebrequest@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.unitywebrequest)
+    com.unity.modules.unitywebrequestassetbundle@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.unitywebrequestassetbundle)
+    com.unity.modules.unitywebrequestaudio@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.unitywebrequestaudio)
+    com.unity.modules.unitywebrequesttexture@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.unitywebrequesttexture)
+    com.unity.modules.unitywebrequestwww@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.unitywebrequestwww)
+    com.unity.modules.vectorgraphics@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.vectorgraphics)
+    com.unity.modules.vehicles@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.vehicles)
+    com.unity.modules.video@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.video)
+    com.unity.modules.wind@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.wind)
+    com.unity.modules.xr@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.xr)
+    com.unity.modules.subsystems@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.subsystems)
+    com.unity.modules.hierarchycore@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.modules.hierarchycore)
+    com.unity.ext.nunit@2.1.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.ext.nunit@508b95ff9afe)
+    com.unity.render-pipelines.core@17.6.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.render-pipelines.core@514690c4e8b0)
+    com.unity.shadergraph@17.6.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.shadergraph@03900dfca927)
+    com.unity.render-pipelines.universal-config@17.6.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.render-pipelines.universal-config@b1357eef5cd3)
+    com.unity.graph-authoring@1.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.graph-authoring@f8926ccf2c8f)
+    com.unity.burst@2.0.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.burst@c3ed5b778d56)
+    com.unity.collections@6.6.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.collections@431b1d558060)
+    com.unity.test-framework.performance@6.6.0 (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Library/PackageCache/com.unity.test-framework.performance@530c2523cea5)
+  Embedded packages:
+    com.iam1337.extosc@file:/home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Packages/com.iam1337.extosc (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Packages/com.iam1337.extosc)
+    com.valvesoftware.unity.openvr@file:/home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Packages/com.valvesoftware.unity.openvr (location: /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Packages/com.valvesoftware.unity.openvr)
+[Subsystems] Looking for new subsystems at path /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Packages/com.valvesoftware.unity.openvr
+[Subsystems] Novel subsystem found at Packages/com.valvesoftware.unity.openvr/Runtime/UnitySubsystemsManifest.json
+[Subsystems] Discovering subsystems at path /home/user/Unity/Hub/Editor/6000.6.4f1-x86_64/Editor/Data/Resources/UnitySubsystems
+[Subsystems] Discovering subsystems at path /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Assets
+[Subsystems] Discovering subsystems at path /home/user/.hive-scratch/grookey-muh33iy6/HoverboardHostile-Grookey/Packages/com.valvesoftware.unity.openvr
+[Subsystems] No descriptors matched for  examples in Packages/com.valvesoftware.unity.openvr/Runtime/UnitySubsystemsManifest.json.
+[Subsystems] 1 'inputs' descriptors matched in Packages/com.valvesoftware.unity.openvr/Runtime/UnitySubsystemsManifest.json
+[Subsystems] 1 'displays' descriptors matched in Packages/com.valvesoftware.unity.openvr/Runtime/UnitySubsystemsManifest.json
+[Subsystems] No descriptors matched for  meshings in Packages/com.valvesoftware.unity.openvr/Runtime/UnitySubsystemsManifest.json.
+[Package Manager] Done registering packages in 0.00 seconds
+[Package Manager] Done resolving packages in 0.46 seconds
+[Licensing::Client] Successfully resolved entitlement details
+An error occurred while resolving packages:
+  Project has invalid dependencies:
+    com.unity.ide.rider: Cannot connect to 'packages.unity.com' (error code: ENOTFOUND). Check your internet connection and verify that your environment firewall policies allow connection to this host name. If your system is behind a proxy, verify your proxy environment variables (HTTP_PROXY and HTTPS_PROXY) are properly set.
+    com.unity.sdk.linux-x86_64: Cannot connect to 'packages.unity.com' (error code: ENOTFOUND). Check your internet connection and verify that your environment firewall policies allow connection to this host name. If your system is behind a proxy, verify your proxy environment variables (HTTP_PROXY and HTTPS_PROXY) are properly set.
+    com.unity.toolchain.linux-x86_64-linux: Cannot connect to 'packages.unity.com' (error code: ENOTFOUND). Check your internet connection and verify that your environment firewall policies allow connection to this host name. If your system is behind a proxy, verify your proxy environment variables (HTTP_PROXY and HTTPS_PROXY) are properly set.
+  Package com.unity.sdk.linux-x86_64@1.1.0 has invalid dependencies or related test packages:
+    com.unity.sysroot.base (dependency): Cannot connect to 'packages.unity.com' (error code: ENOTFOUND). Check your internet connection and verify that your environment firewall policies allow connection to this host name. If your system is behind a proxy, verify your proxy environment variables (HTTP_PROXY and HTTPS_PROXY) are properly set.
+  Package com.unity.toolchain.linux-x86_64-linux@1.1.0 has invalid dependencies or related test packages:
+    com.unity.sysroot.base (dependency): Cannot connect to 'packages.unity.com' (error code: ENOTFOUND). Check your internet connection and verify that your environment firewall policies allow connection to this host name. If your system is behind a proxy, verify your proxy environment variables (HTTP_PROXY and HTTPS_PROXY) are properly set.
+[ExitDontLaunchBugReporter] Exiting without the bug reporter. Application will exit with return code 1
+
+SDL leaked 2 allocations
+Turn on UNITY_SDL_ALLOCATION_TRACKING for detailed information.
+VBCSCompilerPreWarmer: requested VBCSCompiler shutdown

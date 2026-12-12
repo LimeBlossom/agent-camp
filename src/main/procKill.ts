@@ -93,6 +93,48 @@ export function shouldSweep(
  *  against a snapshot taken here, so a recycled pgid is never group-killed
  *  (see shouldSweep). The timer is unref'd so it can never keep the app
  *  alive during quit. */
+/** How long a quit waits for agent trees to leave on SIGTERM before SIGKILL. */
+export const QUIT_REAP_GRACE_MS = 3_000;
+
+const groupAlive = (pgid: number): boolean => { try { process.kill(-pgid, 0); return true; } catch { return false; } };
+
+/** The groups among pgids with a member that is not a zombie: kill(-pgid, 0)
+ *  still finds a group whose dead members the parent has not reaped yet. */
+function groupsWithLiveMembers(pgids: readonly number[]): Set<number> {
+  const want = new Set(pgids);
+  const r = spawnSync('ps', ['-axo', 'pgid=,stat='], { timeout: 2_000 });
+  if (r.error || r.status !== 0) return new Set(pgids.filter(groupAlive));
+  const out = new Set<number>();
+  for (const line of String(r.stdout ?? '').split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\S+)/);
+    if (m && want.has(Number(m[1])) && !m[2].startsWith('Z')) out.add(Number(m[1]));
+  }
+  return out;
+}
+
+/** POSIX quit-time reap, blocking: the app exits straight after, so ensureKilled's
+ *  unref'd timer never fires and a session that ignores the pty's SIGHUP outlives
+ *  the app. SIGTERMs each group, waits up to graceMs for them to empty, then
+ *  SIGKILLs any group that still holds an original member (see shouldSweep). */
+export function reapTreesNow(pids: readonly number[], graceMs = QUIT_REAP_GRACE_MS): void {
+  if (process.platform === 'win32') return;
+  const live = pids.filter((p) => Number.isInteger(p) && p > 0 && groupAlive(p));
+  const before = new Map(live.map((p) => [p, groupMembers(p)] as const));
+  for (const p of live) {
+    try { process.kill(-p, 'SIGTERM'); } catch { try { process.kill(p, 'SIGTERM'); } catch { /* gone */ } }
+  }
+  const deadline = Date.now() + graceMs;
+  const tick = new Int32Array(new SharedArrayBuffer(4));
+  let left = groupsWithLiveMembers(live);
+  while (Date.now() < deadline && left.size > 0) {
+    Atomics.wait(tick, 0, 0, 100);
+    left = groupsWithLiveMembers([...left]);
+  }
+  for (const p of left) {
+    if (shouldSweep(before.get(p) ?? null, groupMembers(p))) hardKillTree(p);
+  }
+}
+
 export function ensureKilled(pid: number | undefined, graceMs = KILL_GRACE_MS): void {
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return;
   if (process.platform === 'win32') {

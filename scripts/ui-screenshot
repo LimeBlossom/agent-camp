@@ -1,0 +1,502 @@
+#!/usr/bin/env node
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const BUILD_STAMP_NAME = 'build-stamp.txt';
+const BUILD_TIMEOUT_MS = 10 * 60 * 1000;
+const UNVERIFIED_STAMP = 'unverified';
+// Names the capture's temp dir in the environment of every process the capture starts, so
+// a child that outlives Electron (the app's detached MCP probes) can be found and killed.
+const RUN_MARKER_ENV = 'CAMP_UI_SHOT_RUN';
+const REAP_TIMEOUT_MS = 5000;
+const REAP_POLL_MS = 20;
+const REAP_QUIET_POLLS = 3;
+
+const SETTINGS_SECTIONS = [
+  'General',
+  'Prerequisites',
+  'Agents & Models',
+  'Autonomy & Budgets',
+  'Connections',
+  'Voice',
+  'Memory & Knowledge',
+];
+
+function canonicalSettingsSection(raw) {
+  if (!raw) return 'General';
+  const needle = raw.trim().toLowerCase();
+  const match = SETTINGS_SECTIONS.find((s) => s.toLowerCase() === needle);
+  return match || raw.trim();
+}
+
+function viewToFilename(view) {
+  if (view === 'main') return 'main.png';
+  if (view.startsWith('settings:')) {
+    const tab = view.slice('settings:'.length).trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+    return tab ? `settings-${tab}.png` : 'settings.png';
+  }
+  const slug = view.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+  return `${slug || 'view'}.png`;
+}
+
+// Identifies the src/ state a build was made from: the tree hash of HEAD:src, or null
+// when src/ has uncommitted edits or the app is not a git checkout (no build can be trusted).
+function srcStateKey(appRoot) {
+  const head = spawnSync('git', ['rev-parse', 'HEAD:src'], { cwd: appRoot, encoding: 'utf8' });
+  if (head.status !== 0) return null;
+  const dirty = spawnSync('git', ['status', '--porcelain', '--', 'src'], { cwd: appRoot, encoding: 'utf8' });
+  if (dirty.status !== 0 || dirty.stdout.trim() !== '') return null;
+  return head.stdout.trim();
+}
+
+function stampPath(appRoot) {
+  return path.join(appRoot, 'out', BUILD_STAMP_NAME);
+}
+
+// Rebuilds out/ when its stamp does not match the current src/ state, so a capture can never
+// show code older than HEAD. With --no-rebuild a stale build is refused instead.
+function ensureBuildCurrent(opts) {
+  const key = srcStateKey(opts.appRoot);
+  const stamp = fs.existsSync(stampPath(opts.appRoot)) ? fs.readFileSync(stampPath(opts.appRoot), 'utf8').trim() : null;
+  if (key && stamp === key && fs.existsSync(path.join(opts.appRoot, 'out', 'main', 'index.js'))) {
+    return;
+  }
+  if (opts.noRebuild) {
+    throw new Error(
+      `Built main entry in ${opts.appRoot} is stale or unverified (its out/ build does not match the current src/). ` +
+        'Run npm run build there, or drop --no-rebuild to let ui-screenshot rebuild it.'
+    );
+  }
+  const res = spawnSync('npm', ['run', 'build'], {
+    cwd: opts.appRoot,
+    encoding: 'utf8',
+    timeout: BUILD_TIMEOUT_MS,
+  });
+  if (res.error) throw res.error;
+  if (res.status !== 0) {
+    const detail = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
+    throw new Error(`npm run build failed in ${opts.appRoot} (exit ${res.status}):\n${detail}`);
+  }
+  fs.writeFileSync(stampPath(opts.appRoot), key || UNVERIFIED_STAMP);
+}
+
+function parseArgs(argv) {
+  const opts = {
+    outDir: path.resolve(process.cwd(), 'ui-screenshots'),
+    views: [],
+    appRoot: path.resolve(__dirname, '..'),
+    width: null,
+    height: null,
+    waitMs: 1200,
+    timeoutMs: 35000,
+    noRebuild: false,
+    help: false,
+    tasksFixture: null,
+    tasksView: null,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '-h' || arg === '--help') {
+      opts.help = true;
+    } else if (arg === '--out' && argv[i + 1]) {
+      opts.outDir = path.resolve(argv[++i]);
+    } else if (arg === '--view' && argv[i + 1]) {
+      opts.views.push(argv[++i]);
+    } else if (arg === '--app' && argv[i + 1]) {
+      opts.appRoot = path.resolve(argv[++i]);
+    } else if (arg === '--width' && argv[i + 1]) {
+      opts.width = Number(argv[++i]) || 1440;
+    } else if (arg === '--height' && argv[i + 1]) {
+      opts.height = Number(argv[++i]) || 900;
+    } else if (arg === '--wait' && argv[i + 1]) {
+      opts.waitMs = Number(argv[++i]) || 1200;
+    } else if (arg === '--tasks-fixture' && argv[i + 1]) {
+      opts.tasksFixture = path.resolve(argv[++i]);
+    } else if (arg === '--tasks-view' && argv[i + 1]) {
+      opts.tasksView = JSON.parse(argv[++i]);
+    } else if (arg === '--no-rebuild') {
+      opts.noRebuild = true;
+    } else if (arg === '--timeout' && argv[i + 1]) {
+      opts.timeoutMs = Number(argv[++i]) || 35000;
+    } else {
+      throw new Error(`Unknown or incomplete argument: ${arg}`);
+    }
+  }
+
+  if (opts.views.length === 0) {
+    opts.views.push('main');
+  }
+  return opts;
+}
+
+// Pids of live processes whose environment names this run's temp dir. Linux only: other
+// platforms return null and the caller says so.
+function runPids(runDir) {
+  if (!fs.existsSync('/proc/self/environ')) return null;
+  const marker = `${RUN_MARKER_ENV}=${runDir}`;
+  const pids = [];
+  for (const entry of fs.readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    let environ;
+    try {
+      environ = fs.readFileSync(path.join('/proc', entry, 'environ'), 'latin1');
+    } catch {
+      continue; // exited between the listing and the read
+    }
+    if (environ.split('\0').includes(marker)) pids.push(Number(entry));
+  }
+  return pids;
+}
+
+// Kills whatever the capture left running under this run's temp dir, and waits until none
+// of it is alive, so the dir can be removed. A survivor that will not die is an error.
+// Every poll kills what it finds, so a process forked or tagged after an earlier scan
+// is reaped too.
+function reapRunProcesses(runDir) {
+  let alive = runPids(runDir);
+  if (alive === null) {
+    process.stderr.write('ui-screenshot: cannot find leftover processes on this platform; they are not reaped\n');
+    return;
+  }
+  const deadline = Date.now() + REAP_TIMEOUT_MS;
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  // One quiet poll is not enough: a parent killed this poll can leave a child that shows next.
+  let quietPolls = 0;
+  while (quietPolls < REAP_QUIET_POLLS && Date.now() < deadline) {
+    for (const pid of alive) {
+      try {
+        process.kill(pid, 'SIGKILL');
+      } catch (err) {
+        if (err.code !== 'ESRCH') throw err;
+      }
+    }
+    Atomics.wait(pause, 0, 0, REAP_POLL_MS);
+    alive = runPids(runDir);
+    quietPolls = alive.length === 0 ? quietPolls + 1 : 0;
+  }
+  if (alive.length > 0) {
+    throw new Error(`processes started by the capture are still alive after SIGKILL: ${alive.join(', ')}`);
+  }
+}
+
+function runLauncher() {
+  const opts = parseArgs(process.argv.slice(2));
+  if (opts.help) {
+    process.stdout.write(
+      'Usage: ui-screenshot [--out <dir>] [--view main] [--view settings:<tab>] [--view tasks] [--view ask[:newest|oldest]] [--app <repo-root>] [--width 1440] [--height 900] [--no-rebuild] [--tasks-fixture <file>] [--tasks-view <json>]\n'
+    );
+    return;
+  }
+
+  ensureBuildCurrent(opts);
+
+  const electronBin = [
+    path.join(opts.appRoot, 'node_modules', '.bin', 'electron'),
+    path.join(__dirname, '..', 'node_modules', '.bin', 'electron'),
+  ].find((p) => fs.existsSync(p));
+  if (!electronBin) {
+    throw new Error('Electron binary not found in node_modules/.bin/electron');
+  }
+
+  fs.mkdirSync(opts.outDir, { recursive: true });
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-ui-shot-'));
+  try {
+    const userDataDir = path.join(tmpRoot, 'userData');
+    const hiveDir = path.join(tmpRoot, 'hive');
+    const xdgRuntimeDir = path.join(tmpRoot, 'xdg-runtime');
+    const xdgConfigDir = path.join(tmpRoot, 'xdg-config');
+    const xdgCacheDir = path.join(tmpRoot, 'xdg-cache');
+
+    fs.mkdirSync(userDataDir, { recursive: true });
+    fs.mkdirSync(path.join(hiveDir, 'agents'), { recursive: true });
+    fs.mkdirSync(xdgRuntimeDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(xdgConfigDir, { recursive: true });
+    fs.mkdirSync(xdgCacheDir, { recursive: true });
+
+    fs.writeFileSync(path.join(hiveDir, 'tasks.json'),
+      opts.tasksFixture ? fs.readFileSync(opts.tasksFixture, 'utf8') : JSON.stringify({ tasks: [] }, null, 2));
+    fs.writeFileSync(path.join(hiveDir, 'board.md'), '# Board\n');
+    fs.writeFileSync(
+      path.join(userDataDir, 'config.json'),
+      JSON.stringify(
+        {
+          onboardingComplete: true,
+          autoOpenHive: true,
+          harnessHome: tmpRoot,
+          skipUpdateCheck: true,
+          analyticsEnabled: false,
+        },
+        null,
+        2
+      )
+    );
+
+    const env = { ...process.env };
+    delete env.ELECTRON_RUN_AS_NODE;
+    delete env.DISPLAY;
+    delete env.WAYLAND_DISPLAY;
+    env.XDG_RUNTIME_DIR = xdgRuntimeDir;
+    env.XDG_CONFIG_HOME = xdgConfigDir;
+    env.XDG_CACHE_HOME = xdgCacheDir;
+    env.HIVE_ROOT = hiveDir;
+    env[RUN_MARKER_ENV] = tmpRoot;
+    env.CAMP_UI_SHOT_CHILD = '1';
+    env.CAMP_UI_SHOT_OPTS = JSON.stringify({
+      appRoot: opts.appRoot,
+      outDir: opts.outDir,
+      views: opts.views,
+      width: opts.width,
+      height: opts.height,
+      waitMs: opts.waitMs,
+      tasksView: opts.tasksView,
+    });
+
+    const args = [
+      '--ozone-platform=headless',
+      '--disable-gpu',
+      '--no-sandbox',
+      '--disable-dev-shm-usage',
+      `--user-data-dir=${userDataDir}`,
+      __filename,
+    ];
+
+    const res = spawnSync(electronBin, args, {
+      cwd: opts.appRoot,
+      env,
+      encoding: 'utf8',
+      timeout: opts.timeoutMs,
+    });
+
+    if (res.error) {
+      throw res.error;
+    }
+    if (res.status !== 0) {
+      const detail = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
+      throw new Error(`Electron screenshot child exited with ${res.status}${detail ? `:\n${detail}` : ''}`);
+    }
+  } finally {
+    reapRunProcesses(tmpRoot);
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+}
+
+function runElectronChild() {
+  const Module = require('node:module');
+  const childProcess = require('node:child_process');
+  const opts = JSON.parse(process.env.CAMP_UI_SHOT_OPTS);
+
+  // Interactive bash (-ilc) blocks on TTY/job control inside headless Electron and ignores SIGTERM.
+  const origSpawnSync = childProcess.spawnSync;
+  childProcess.spawnSync = function patchedSpawnSync(cmd, args, spawnOpts) {
+    if (Array.isArray(args) && args[0] === '-ilc') {
+      const nextArgs = ['-lc', ...args.slice(1)];
+      return origSpawnSync.call(this, cmd, nextArgs, spawnOpts);
+    }
+    return origSpawnSync.call(this, cmd, args, spawnOpts);
+  };
+
+  const trackedWindows = [];
+  const origLoad = Module._load;
+  let wrappedElectron = null;
+
+  Module._load = function patchedLoad(request, parent, isMain) {
+    const loaded = origLoad.call(this, request, parent, isMain);
+    if (request !== 'electron') return loaded;
+    if (wrappedElectron) return wrappedElectron;
+
+    const RealBrowserWindow = loaded.BrowserWindow;
+    class HeadlessBrowserWindow extends RealBrowserWindow {
+      constructor(bwOpts = {}) {
+        const merged = {
+          ...bwOpts,
+          // An explicit --width/--height wins over the app's own size; otherwise the app's size stands.
+          width: opts.width || bwOpts.width || 1440,
+          height: opts.height || bwOpts.height || 900,
+          show: false,
+          webPreferences: {
+            ...(bwOpts.webPreferences || {}),
+            offscreen: true,
+          },
+        };
+        super(merged);
+        trackedWindows.push(this);
+      }
+
+      show() {
+        // Keep headless offscreen window hidden.
+      }
+    }
+
+    const wrappedApp = new Proxy(loaded.app, {
+      get(target, prop) {
+        if (prop === 'requestSingleInstanceLock') {
+          return () => true;
+        }
+        const val = Reflect.get(target, prop);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+
+    wrappedElectron = new Proxy(loaded, {
+      get(target, prop) {
+        if (prop === 'BrowserWindow') return HeadlessBrowserWindow;
+        if (prop === 'app') return wrappedApp;
+        return Reflect.get(target, prop);
+      },
+    });
+    return wrappedElectron;
+  };
+
+  const electron = require('electron');
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  async function waitForMainWindow() {
+    const deadline = Date.now() + 25000;
+    while (Date.now() < deadline) {
+      const win = trackedWindows.find((w) => !w.isDestroyed());
+      if (win) {
+        if (win.webContents.isLoading()) {
+          await new Promise((resolve) => {
+            win.webContents.once('did-finish-load', resolve);
+            setTimeout(resolve, 10000);
+          });
+        }
+        return win;
+      }
+      await sleep(50);
+    }
+    throw new Error('Timed out waiting for BrowserWindow');
+  }
+
+  async function waitForRenderedApp(win) {
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      const ready = await win.webContents
+        .executeJavaScript(
+          `(() => {
+            const root = document.getElementById('root');
+            return Boolean(root && root.children.length > 0);
+          })()`
+        )
+        .catch(() => false);
+      if (ready) break;
+      await sleep(100);
+    }
+    await sleep(opts.waitMs);
+  }
+
+  async function captureStablePng(win) {
+    await win.webContents.executeJavaScript(
+      `new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))`
+    );
+    await sleep(150);
+    const img = await win.webContents.capturePage();
+    return img.toPNG();
+  }
+
+  electron.app.whenReady().then(async () => {
+    try {
+      const win = await waitForMainWindow();
+      await waitForRenderedApp(win);
+
+      for (const view of opts.views) {
+        if (view === 'main') {
+          // Close Settings modal if a prior view opened it.
+          await win.webContents.executeJavaScript(
+            `(() => {
+              const closeBtn = document.querySelector('[aria-label="Close settings"], [data-testid="settings-close"]');
+              if (closeBtn) closeBtn.click();
+            })()`
+          ).catch(() => {});
+          await sleep(200);
+        } else if (view === 'settings' || view.startsWith('settings:')) {
+          const rawSection = view.startsWith('settings:') ? view.slice('settings:'.length) : 'General';
+          const section = canonicalSettingsSection(rawSection);
+          await win.webContents.executeJavaScript(
+            `window.dispatchEvent(new CustomEvent('cth:open-settings', { detail: { section: ${JSON.stringify(section)} } }));`
+          );
+          await sleep(350);
+        } else if (view === 'tasks') {
+          // Opens the Command Center's tasks tab; a --tasks-view preset is written first, so the
+          // panel mounts with it (the same key TasksKanban reads on mount).
+          const preset = opts.tasksView
+            ? `localStorage.setItem('cth.tasksView', ${JSON.stringify(JSON.stringify(opts.tasksView))});`
+            : '';
+          // The tab bar appears once the god agent is seated, so poll for it (up to 30 s).
+          const opened = await win.webContents.executeJavaScript(
+            `new Promise((resolve) => {
+              ${preset}
+              let ticks = 0;
+              const find = () => [...document.querySelectorAll('button')].find((b) => b.textContent.trim().toLowerCase() === 'tasks');
+              const tick = () => {
+                const tab = find();
+                if (tab) { tab.click(); resolve(true); return; }
+                if (++ticks > 60) { resolve(false); return; }
+                setTimeout(tick, 500);
+              };
+              tick();
+            })`
+          );
+          if (!opened) throw new Error('The Command Center tasks tab never appeared');
+          await sleep(700);
+        } else if (view === 'ask' || view.startsWith('ask:')) {
+          // Opens the Command Center's ASK ME tab; ask:newest / ask:oldest then clicks that sort chip.
+          const sort = view.startsWith('ask:') ? view.slice('ask:'.length).trim().toLowerCase() : '';
+          const opened = await win.webContents.executeJavaScript(
+            `new Promise((resolve) => {
+              let ticks = 0;
+              const find = (text) => [...document.querySelectorAll('button')].find((b) => b.textContent.trim().toLowerCase().startsWith(text));
+              const tick = () => {
+                const tab = find('ask me');
+                if (tab) { tab.click(); resolve(true); return; }
+                if (++ticks > 60) { resolve(false); return; }
+                setTimeout(tick, 500);
+              };
+              tick();
+            })`
+          );
+          if (!opened) throw new Error('The Command Center ASK ME tab never appeared');
+          await sleep(700);
+          if (sort) {
+            const picked = await win.webContents.executeJavaScript(
+              `(() => { const b = [...document.querySelectorAll('button[aria-pressed]')].find((x) => x.textContent.trim().toLowerCase() === ${JSON.stringify(sort + ' first')}); if (b) b.click(); return !!b; })()`
+            );
+            if (!picked) throw new Error(`ASK ME has no "${sort} first" sort chip`);
+            await sleep(500);
+          }
+        } else {
+          throw new Error(`Unsupported view: ${view}`);
+        }
+
+        const png = await captureStablePng(win);
+        const outPath = path.join(opts.outDir, viewToFilename(view));
+        fs.writeFileSync(outPath, png);
+      }
+
+      electron.app.exit(0);
+    } catch (err) {
+      process.stderr.write(`${err && err.stack ? err.stack : String(err)}\n`);
+      electron.app.exit(1);
+    }
+  });
+
+  // Boot the built Camp main process.
+  require(path.join(opts.appRoot, 'out', 'main', 'index.js'));
+}
+
+if (process.env.CAMP_UI_SHOT_CHILD === '1') {
+  runElectronChild();
+} else {
+  try {
+    runLauncher();
+  } catch (err) {
+    process.stderr.write(`${err && err.stack ? err.stack : String(err)}\n`);
+    process.exit(1);
+  }
+}

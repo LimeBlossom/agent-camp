@@ -17,15 +17,7 @@ const root = path.join(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
 
 const { guessSnipProject, snipCardId, fileSnipCard, SNIP_ATTACH_DIR } = loadTs('src/main/snipCard.ts');
-
-const proj = (name, extra = {}) => ({ name, aliases: [], mentions: [], ...extra });
-const PROJECTS = [
-  proj('Alpha', { aliases: ['BetaGame'] }),
-  proj('GammaGame'),
-  proj('DoggosInDungeon'),
-  proj('Camp', { aliases: ['munder-difflin'] }),
-  proj('Studio', { fallback: true })
-];
+const { VALID_PROJECTS } = loadTs('src/main/campTools.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 
 function tmp(t, prefix) {
@@ -40,30 +32,28 @@ const unity = (projectPath) => ({ window: { title: 'Unity' }, kind: 'unity', uni
 
 test('a Unity project maps to its game, through aliases, worktrees and subfolders', (t) => {
   const base = tmp(t, 'md-snip-proj-');
-  const gt = repo(path.join(base, 'GameDev/BetaGame'));
-  const hh = repo(path.join(base, 'GameDev/_Game Jams/GammaGame'));
+  const gt = repo(path.join(base, 'GameDev/GravityTactics'));
+  const hh = repo(path.join(base, 'GameDev/_Game Jams/HoverboardHostile'));
   const doggos = repo(path.join(base, 'GameDev/DoggosInDungeon'));
   fs.mkdirSync(path.join(doggos, 'UnityProject'), { recursive: true });
-  const wt = path.join(base, 'scratch/Beta-cedar');
+  const wt = path.join(base, 'scratch/GT-charmander');
   fs.mkdirSync(wt, { recursive: true });
-  fs.mkdirSync(path.join(gt, '.git/worktrees/Beta-cedar'), { recursive: true });
-  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(gt, '.git/worktrees/Beta-cedar')}\n`);
+  fs.mkdirSync(path.join(gt, '.git/worktrees/GT-charmander'), { recursive: true });
+  fs.writeFileSync(path.join(wt, '.git'), `gitdir: ${path.join(gt, '.git/worktrees/GT-charmander')}\n`);
 
-  assert.equal(guessSnipProject(unity(gt), PROJECTS), 'Alpha');
-  assert.equal(guessSnipProject(unity(wt), PROJECTS), 'Alpha', 'a worktree is its main repo');
-  assert.equal(guessSnipProject(unity(hh), PROJECTS), 'GammaGame');
-  assert.equal(guessSnipProject(unity(path.join(doggos, 'UnityProject')), PROJECTS), 'DoggosInDungeon');
-  assert.equal(guessSnipProject(unity(repo(path.join(base, 'GameDev/MysteryJam'))), PROJECTS), 'Studio');
+  assert.equal(guessSnipProject(unity(gt), VALID_PROJECTS), 'WWR');
+  assert.equal(guessSnipProject(unity(wt), VALID_PROJECTS), 'WWR', 'a worktree is its main repo');
+  assert.equal(guessSnipProject(unity(hh), VALID_PROJECTS), 'HoverboardHostile');
+  assert.equal(guessSnipProject(unity(path.join(doggos, 'UnityProject')), VALID_PROJECTS), 'DoggosInDungeon');
+  assert.equal(guessSnipProject(unity(repo(path.join(base, 'GameDev/MysteryJam'))), VALID_PROJECTS), 'Studio');
 });
 
-test('Camp is Camp, anything else is Studio, and a guess outside the valid list falls back to Studio', (t) => {
-  const gt = repo(path.join(tmp(t, 'md-snip-proj2-'), 'BetaGame'));
-  assert.equal(guessSnipProject({ window: {}, kind: 'camp', logs: [], errors: [] }, PROJECTS), 'Camp');
-  assert.equal(guessSnipProject({ window: {}, kind: 'other', logs: [], errors: [] }, PROJECTS), 'Studio');
-  assert.equal(guessSnipProject(unity(gt), [proj('Camp'), proj('Studio', { fallback: true })]), 'Studio');
-  assert.equal(guessSnipProject(unity(gt), ['Camp', 'Studio']), 'Camp', 'with no fallback flag the first project is the fallback');
-  assert.equal(guessSnipProject(unity(gt), []), 'General', 'with no projects at all the fallback is General');
-  assert.ok(!PROJECTS.some((p) => p.name === 'Inbox'), 'there is no Inbox project to fall back to');
+test('Camp is PokeCamp, anything else is Studio, and a guess outside the valid list falls back to Studio', (t) => {
+  const gt = repo(path.join(tmp(t, 'md-snip-proj2-'), 'GravityTactics'));
+  assert.equal(guessSnipProject({ window: {}, kind: 'camp', logs: [], errors: [] }, VALID_PROJECTS), 'PokeCamp');
+  assert.equal(guessSnipProject({ window: {}, kind: 'other', logs: [], errors: [] }, VALID_PROJECTS), 'Studio');
+  assert.equal(guessSnipProject(unity(gt), ['PokeCamp', 'Studio']), 'Studio');
+  assert.ok(!VALID_PROJECTS.includes('Inbox'), 'there is no Inbox project to fall back to');
 });
 
 test('card ids are the snip time, UTC, to the second', () => {
@@ -78,9 +68,9 @@ async function floor(t) {
 }
 
 const CONTEXT = {
-  window: { id: '0x2', title: 'Main - BetaGame - Unity', wmClass: ['Unity', 'Unity'], pid: 31337, processName: 'Unity', cmdline: 'Unity -projectpath /g/BetaGame' },
+  window: { id: '0x2', title: 'Main - GravityTactics - Unity', wmClass: ['Unity', 'Unity'], pid: 31337, processName: 'Unity', cmdline: 'Unity -projectpath /g/GravityTactics' },
   kind: 'unity',
-  unityProject: '/g/BetaGame',
+  unityProject: '/g/GravityTactics',
   logs: [{ source: '~/.config/unity3d/Editor.log', text: 'NullReferenceException at Foo.cs:12' }],
   errors: []
 };
@@ -88,28 +78,28 @@ const SNIP = { note: 'Save button does nothing\n\nClicked it twice in the gear m
 
 test('filing writes the attachments and a todo card for the boss', async (t) => {
   const { hive } = await floor(t);
-  const out = fileSnipCard(hive, SNIP, { validProjects: PROJECTS, guessProject: () => 'Alpha' });
+  const out = fileSnipCard(hive, SNIP, { validProjects: VALID_PROJECTS, guessProject: () => 'WWR' });
   assert.equal(out.ok, true, out.error);
   assert.equal(out.cardId, 'snip-20261119-201502');
 
   const dir = path.join(hive.root(), SNIP_ATTACH_DIR, out.cardId);
   assert.equal(fs.readFileSync(path.join(dir, 'snip.png'), 'utf8'), 'PNGDATA');
   const ctx = JSON.parse(fs.readFileSync(path.join(dir, 'context.json'), 'utf8'));
-  assert.equal(ctx.window.title, 'Main - BetaGame - Unity');
+  assert.equal(ctx.window.title, 'Main - GravityTactics - Unity');
   assert.match(fs.readFileSync(path.join(dir, 'logs.txt'), 'utf8'), /Editor\.log[\s\S]*NullReferenceException/);
 
   const card = hive.tasks().tasks.find((c) => c.id === out.cardId);
   assert.ok(card, 'no card in tasks.json');
   assert.equal(card.assignee, 'god-1');
   assert.equal(card.status, 'todo');
-  assert.equal(card.project, 'Alpha');
+  assert.equal(card.project, 'WWR');
   assert.equal(card.priority, 'medium');
   assert.equal(card.title, 'Save button does nothing');
   assert.deepEqual(card.dependsOn, []);
   assert.ok(!Number.isNaN(Date.parse(card.createdAt)));
   assert.ok(card.description.includes(`![snip](${path.join(dir, 'snip.png')})`), 'the snip is not embedded');
   assert.match(card.description, /Clicked it twice in the gear menu\./, 'the full note is not in the description');
-  assert.match(card.description, /Main - BetaGame - Unity/, 'the app is not named');
+  assert.match(card.description, /Main - GravityTactics - Unity/, 'the app is not named');
   assert.match(card.description, /pid 31337/);
   assert.ok(card.description.includes(path.join(dir, 'context.json')));
   assert.ok(card.description.includes(path.join(dir, 'logs.txt')));
@@ -122,7 +112,7 @@ test('filing writes the attachments and a todo card for the boss', async (t) => 
 
 test('the boss gets an inform to categorize and route, even while dormant', async (t) => {
   const { hive } = await floor(t);
-  const out = fileSnipCard(hive, SNIP, { validProjects: PROJECTS });
+  const out = fileSnipCard(hive, SNIP, { validProjects: VALID_PROJECTS });
   const mail = hive.inbox('god-1');
   assert.equal(mail.length, 1);
   assert.equal(mail[0].act, 'inform');
@@ -134,23 +124,23 @@ test('the boss gets an inform to categorize and route, even while dormant', asyn
 
 test('the project on the card is the guess from the context when none is injected', async (t) => {
   const { hive } = await floor(t);
-  const out = fileSnipCard(hive, { ...SNIP, context: { ...CONTEXT, kind: 'camp', unityProject: undefined } }, { validProjects: PROJECTS });
-  assert.equal(hive.tasks().tasks.find((c) => c.id === out.cardId).project, 'Camp');
+  const out = fileSnipCard(hive, { ...SNIP, context: { ...CONTEXT, kind: 'camp', unityProject: undefined } }, { validProjects: VALID_PROJECTS });
+  assert.equal(hive.tasks().tasks.find((c) => c.id === out.cardId).project, 'PokeCamp');
 });
 
 test('an empty note still files, titled after the app; no logs means no logs file', async (t) => {
   const { hive } = await floor(t);
-  const out = fileSnipCard(hive, { ...SNIP, note: '  ', context: { ...CONTEXT, logs: [] } }, { validProjects: PROJECTS });
+  const out = fileSnipCard(hive, { ...SNIP, note: '  ', context: { ...CONTEXT, logs: [] } }, { validProjects: VALID_PROJECTS });
   const card = hive.tasks().tasks.find((c) => c.id === out.cardId);
-  assert.match(card.title, /Main - BetaGame - Unity/);
+  assert.match(card.title, /Main - GravityTactics - Unity/);
   assert.equal(fs.existsSync(path.join(hive.root(), SNIP_ATTACH_DIR, out.cardId, 'logs.txt')), false);
   assert.deepEqual(card.attachments.map((a) => a.kind), ['snip', 'context']);
 });
 
 test('two snips in the same second become two cards', async (t) => {
   const { hive } = await floor(t);
-  const a = fileSnipCard(hive, SNIP, { validProjects: PROJECTS });
-  const b = fileSnipCard(hive, SNIP, { validProjects: PROJECTS });
+  const a = fileSnipCard(hive, SNIP, { validProjects: VALID_PROJECTS });
+  const b = fileSnipCard(hive, SNIP, { validProjects: VALID_PROJECTS });
   assert.equal(a.ok && b.ok, true);
   assert.notEqual(a.cardId, b.cardId);
   assert.equal(hive.tasks().tasks.filter((c) => c.id.startsWith('snip-20261119-201502')).length, 2);
@@ -158,7 +148,7 @@ test('two snips in the same second become two cards', async (t) => {
 
 test('with no hive there is nothing to file into, and nothing is written', (t) => {
   const hive = new HiveManager(() => null);
-  const out = fileSnipCard(hive, SNIP, { validProjects: PROJECTS });
+  const out = fileSnipCard(hive, SNIP, { validProjects: VALID_PROJECTS });
   assert.equal(out.ok, false);
   assert.match(out.error, /hive/i);
 });

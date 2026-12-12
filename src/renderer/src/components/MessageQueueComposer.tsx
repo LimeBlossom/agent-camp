@@ -10,6 +10,7 @@ import { freeflowRecorder, useFreeflow } from '@/freeflow/recorder';
 import { useTerminalFontSize } from './terminalFontSize';
 import { isComposingKey } from '@shared/imeGuard';
 import { useRtl } from '@/i18n/useDirection';
+import { queueHoldKey } from '@shared/queueHold';
 
 const EMPTY_QUEUE: QueuedMessage[] = [];
 
@@ -172,6 +173,8 @@ export function MessageQueueComposer({ agent }: MessageQueueComposerProps) {
   // Without saying so — and without the per-row "send now" override — messages
   // look permanently stuck with no explanation and no escape hatch.
   const deliveryPaused = useDeliveryPaused(agent.id, queue.length > 0);
+  // The gate the drain last stopped at, so a hold the polls above cannot see is named too.
+  const drainHold = useStore((st) => st.queueHolds[agent.id]);
 
   const statusHint = queue.length === 0
     ? null
@@ -185,6 +188,8 @@ export function MessageQueueComposer({ agent }: MessageQueueComposerProps) {
     ? t('queueComposer.busyQueued', { name: agent.name, count: queue.length })
     : deliveryPaused && !queue[0]?.manual
     ? t('queueComposer.heldFloor')
+    : drainHold && drainHold !== 'busy' && drainHold !== 'cooldown'
+    ? t(queueHoldKey(drainHold), { name: agent.name })
     : t('queueComposer.sendingOneByOne', { name: agent.name });
 
   return (
@@ -587,7 +592,7 @@ function FreeFlowButton({ agentId, hasGroqKey }: { agentId: string; hasGroqKey: 
     : transcribing ? t('queueComposer.transcribing')
     : t('queueComposer.ffTitle');
 
-  /** Same placement rule as RealtimeMichaelToggle's hint: prefer above (the
+  /** Placement rule for this hint: prefer above (the
    *  composer sits low in the panel), flip below only when there is no room, and
    *  clamp both axes so it can never hang off an edge. */
   const toggleHint = (e: ReactMouseEvent): void => {
@@ -722,7 +727,7 @@ function FreeFlowButton({ agentId, hasGroqKey }: { agentId: string; hasGroqKey: 
                   fontFamily: 'var(--cth-font-ui)', fontSize: 11, lineHeight: '15px',
                   color: 'var(--cth-ink-900)', textDecoration: 'underline'
                 }}
-              >				{t('realtimeToggle.setItUpNow')}</button>
+              >				{t('settings.voice.setItUpNow')}</button>
             </div>,
             document.body
           )}

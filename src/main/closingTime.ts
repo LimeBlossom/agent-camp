@@ -26,6 +26,7 @@
 import type { WebContents } from 'electron';
 import type { HiveManager, HiveMessage } from './hive';
 import type { ControlRegistry } from './control';
+import { isBacklogged } from '../shared/backlog';
 import type { WakeMode } from '../shared/hiveNudge';
 import { liveTimings } from './timings';
 
@@ -59,6 +60,25 @@ export interface WorkerStatus {
   frozen?: boolean;
   dead?: boolean;
   stalled?: boolean;
+  /** At its prompt, not mid-turn. */
+  idle?: boolean;
+  /** Its outbox holds mail the hive has not delivered yet. */
+  unsentOutbox?: boolean;
+}
+
+/** What the wrap-up reads to judge whether a worker holds state worth an ACK. */
+export interface WrapUpWorkState {
+  idle: boolean;
+  doingCards: number;
+  unsentOutbox: boolean;
+}
+
+export const NOTHING_TO_SAVE_REASON = 'idle, no doing card';
+
+/** A worker at its prompt with no doing card and nothing in its outbox has no state
+ *  to save, so the wrap-up does not wait on its ACK. */
+export function nothingToSave(s: WrapUpWorkState): boolean {
+  return s.idle && s.doingCards === 0 && !s.unsentOutbox;
 }
 
 export interface ClosingTimeDeps {
@@ -97,7 +117,14 @@ const ACK_RE = /(?:CLOSING[-_\s]*TIME|WRAP[-_\s]*UP)[-_\s]*ACK/i;
 const COMPLETE_RE = /(?:CLOSING[-_\s]*TIME|WRAP[-_\s]*UP)[-_\s]*COMPLETE/i;
 
 export const SHUTDOWN_ORDER_RE = /^\s*(?:CLOSING[-_\s]*TIME|WRAP[-_\s]*UP)\b/i;
-export const SHUTDOWN_REPORT_RE = /(?:CLOSING[-_\s]*TIME|WRAP[-_\s]*UP)[-_\s]*(?:ACK|COMPLETE)|CANCEL(?:LED)?/i;
+/** A report starts with its name. An order may name WRAP-UP-ACK later in its subject ("WRAP UP: ... reply WRAP-UP-ACK"); that is still an order. */
+export const SHUTDOWN_REPORT_RE = /^\s*(?:CLOSING[-_\s]*TIME|WRAP[-_\s]*UP)[-_\s]*(?:ACK|COMPLETE)|CANCEL(?:LED)?/i;
+
+const WRAP_UP_ACK_START_RE = /^\s*(?:CLOSING[-_\s]*TIME|WRAP[-_\s]*UP)[-_\s]*ACK\b/i;
+/** A subject that opens as a worker's WRAP-UP-ACK: it reports parked work, never a finished card. */
+export function isWrapUpAck(subject: unknown): boolean {
+  return typeof subject === 'string' && WRAP_UP_ACK_START_RE.test(subject);
+}
 
 export function isShutdownOrder(msg: HiveMessage): boolean {
   if (!msg || typeof msg !== 'object') return false;
@@ -107,6 +134,9 @@ export function isShutdownOrder(msg: HiveMessage): boolean {
   if (SHUTDOWN_REPORT_RE.test(msg.subject)) return false;
   return SHUTDOWN_ORDER_RE.test(msg.subject);
 }
+
+/** The steer every reachable worker that cannot resume gets when closing time starts. */
+const WORKER_WRAP_UP_STEER = 'WRAP UP: the office is shutting down. Finish your current step but do NOT start new work. Park or commit your work-in-progress safely, append your current state + concrete next steps to your memory.md, then reply to the Boss ("to":"boss") with a message whose subject is exactly "WRAP-UP-ACK".';
 
 export class ClosingTimeController {
   private active = false;
@@ -118,6 +148,7 @@ export class ClosingTimeController {
   /** Workers counted done without an ACK, with the reason shown in the dialog. */
   private excused = new Map<string, MissingWorkerInfo>();
   private concluded = false;
+  private resumable = new Set<string>();
   private timeoutTimer: NodeJS.Timeout | null = null;
   private teardownTimer: NodeJS.Timeout | null = null;
 
@@ -169,7 +200,7 @@ export class ClosingTimeController {
   /** How an inbox wake may reach `id` right now. An ACKed worker is not woken: it
    *  has packed up, and any mail it would read is work the floor is closing on. */
   wakeMode(id: string): WakeMode {
-    if (!this.active) return 'normal';
+    if (!this.active || this.resumable.has(id)) return 'normal';
     return this.isAcked(id) ? 'skip' : 'closing';
   }
 
@@ -184,10 +215,18 @@ export class ClosingTimeController {
     }
     if (known?.canAnswer === false && known.dead) return known;
     if (!known?.provider && agent?.cwdValid === false) return { ...known, canAnswer: false, dead: true, reason: 'invalid working directory (cwd)' };
-    const provider = known?.provider ?? agent?.provider;
-    if (provider && provider !== 'claude') return { ...known, canAnswer: false, reason: `${provider} cannot use the wrap-up hooks` };
     if (raw === true) return { canAnswer: false, reason: 'out of usage quota' };
+    if (known?.canAnswer !== false && nothingToSave({ idle: !!known?.idle, doingCards: this.doingCards(id), unsentOutbox: !!known?.unsentOutbox })) {
+      return { ...known, canAnswer: false, reason: NOTHING_TO_SAVE_REASON };
+    }
     return known ?? { canAnswer: true };
+  }
+
+  private doingCards(id: string): number {
+    try {
+      const tasks = (this.hive.tasks?.() as { tasks?: Array<Record<string, unknown>> } | null)?.tasks ?? [];
+      return tasks.filter((t) => t?.assignee === id && t.status === 'doing' && !isBacklogged(t)).length;
+    } catch { return 0; }
   }
 
   private nameOf(id: string): string {
@@ -248,7 +287,7 @@ export class ClosingTimeController {
 
   /** Kick off the protocol. Returns an error string when the floor cannot run
    *  it (no live god agent) so the UI can fall back to the hard quit. */
-  start(reason: 'quit' | 'restart' = 'quit'): { ok: boolean; error?: string } {
+  start(reason: 'quit' | 'restart' | 'shutdown' = 'quit', opts: { resumable?: Iterable<string> } = {}): { ok: boolean; error?: string } {
     if (this.active) {
       // Re-pressed while running (e.g. from the timeout view): keep waiting.
       this.emitState('progress');
@@ -257,6 +296,7 @@ export class ClosingTimeController {
     const reg = this.hive.registry();
     this.godId = reg.godId ?? 'god';
     const live = new Set(this.getLiveAgentIds());
+    this.resumable = new Set(opts.resumable ?? []);
     if (!reg.agents[this.godId] || !live.has(this.godId)) {
       return { ok: false, error: 'No orchestrator is running — wrap-up needs the Boss to collect the reports.' };
     }
@@ -266,7 +306,7 @@ export class ClosingTimeController {
     this.workers = new Set(
       [...live].filter((id) => {
         const a = reg.agents[id];
-        return id !== this.godId && !!a && !a.isGod && !a.archived && !a.isAssistant;
+        return id !== this.godId && !!a && !a.isGod && !a.archived && !a.isAssistant && !this.resumable.has(id);
       })
     );
     // A non-live worker still holding an open card is waited on by nobody, but its
@@ -278,7 +318,7 @@ export class ClosingTimeController {
         if (typeof id !== 'string' || live.has(id) || id === this.godId) continue;
         const a = reg.agents[id];
         if (!a || a.isGod || a.archived || a.isAssistant) continue;
-        if (t.status === 'doing' || t.status === 'todo') this.workers.add(id);
+        if ((t.status === 'doing' || t.status === 'todo') && !isBacklogged(t)) this.workers.add(id);
       }
     } catch { /* best-effort */ }
     this.acked = new Set();
@@ -296,10 +336,25 @@ export class ClosingTimeController {
     } catch { /* best-effort */ }
 
     this.excuseUnanswerable();
+    if (this.resumable.size) {
+      try { this.hive.appendLog({ kind: 'closing-time-resumable', agentIds: [...this.resumable] }); } catch { /* best-effort */ }
+    }
+    if (this.resumable.has(this.godId)) {
+      // The Boss resumes in place after the restart: it gets no brief and collects no ACKs. Only the
+      // workers that cannot resume wrap up, and the harness counts their ACKs itself.
+      for (const id of [...this.workers].filter((w) => !this.excused.has(w))) {
+        this.control?.unhalt(id);
+        this.control?.steer(id, WORKER_WRAP_UP_STEER);
+      }
+      if (this.answerablePending().length === 0) { this.conclude(); return { ok: true }; }
+      this.armTimeout();
+      this.emitState('started');
+      return { ok: true };
+    }
     const names = [...this.workers]
       .map((id) => {
         const s = this.statusOf(id, live);
-        const note = this.excused.has(id) ? ` [${s.reason ?? 'unavailable'}: cannot answer, do not wait for it]` : '';
+        const note = this.excused.has(id) ? ` [${s.reason ?? 'unavailable'}: excused, do not wait for it]` : '';
         return `${reg.agents[id]?.name ?? id} (${id})${note}`;
       })
       .join(', ') || '(none — the floor is just you)';
@@ -309,9 +364,9 @@ export class ClosingTimeController {
       act: 'request',
       subject: 'WRAP UP — run the shutdown protocol now',
       body: [
-        `${reason === 'restart' ? 'The Boss requested a Camp restart' : 'The human pressed "wrap up"'}. Run this shutdown protocol now, before anything else:`,
+        `${reason === 'restart' ? 'The Boss requested a Camp restart' : reason === 'shutdown' ? 'Camp is shutting down' : 'The human pressed "wrap up"'}. Run this shutdown protocol now, before anything else:`,
         '',
-        `1. BROADCAST wrap-up to the team (message with "to":"broadcast"). Current workers: ${names}.`,
+        this.resumable.size ? `1. Message each worker listed here directly (not a broadcast: the others resume in place after the restart). Current workers: ${names}.` : `1. BROADCAST wrap-up to the team (an inform with "to":"broadcast"). Current workers: ${names}.`,
         '   Tell each worker to immediately: park or commit any work-in-progress safely, append its current state + concrete next steps to its memory.md, and then reply to you with a message whose subject is exactly "WRAP-UP-ACK".',
         '2. WAIT for ACKs from workers who can answer. The harness records any missing ACKs at the deadline and closes.',
         '3. Save your own state: update board.md and append your shift summary to your memory.md.',
@@ -337,10 +392,7 @@ export class ClosingTimeController {
     for (const id of reachable) this.control?.unhalt(id);
     this.control?.steer(this.godId,
       'WRAP UP was pressed by the human: pause your current work at the next sensible point and drain your inbox NOW — a shutdown brief is waiting there. Coordinate the floor shutdown before anything else.');
-    for (const id of reachable) {
-      this.control?.steer(id,
-        'WRAP UP — the office is shutting down. Finish your current step but do NOT start new work. Park or commit your work-in-progress safely, append your current state + concrete next steps to your memory.md, then reply to the Boss ("to":"boss") with a message whose subject is exactly "WRAP-UP-ACK".');
-    }
+    for (const id of reachable) this.control?.steer(id, WORKER_WRAP_UP_STEER);
 
     this.armTimeout();
     this.emitState('started');
@@ -394,6 +446,7 @@ export class ClosingTimeController {
         this.acked.add(msg.from);
         this.emitState('progress');
       }
+      if (this.resumable.has(this.godId) && this.answerablePending().length === 0) this.conclude();
       return;
     }
     // The god concluding. COMPLETE is only honored from the god itself — a
@@ -462,8 +515,13 @@ export class ClosingTimeController {
       const s = this.statusOf(id, live);
       return { id, name: this.nameOf(id), silentSecAgo: s.silentSecAgo, reason: s.canAnswer ? (s.reason ? `${s.reason}, no WRAP-UP-ACK yet` : 'no WRAP-UP-ACK yet') : s.reason };
     });
+    // Confirmed of those waited on: excused workers sit in `acked` but count on neither side.
     const ev: ClosingTimeEvent = {
-      phase, acked: this.acked.size, total: this.workers.size, missing, excused: [...this.excused.values()]
+      phase,
+      acked: this.acked.size - this.excused.size,
+      total: this.workers.size - this.excused.size,
+      missing,
+      excused: [...this.excused.values()]
     };
     try { this.getWebContents()?.send('app:closingTime', ev); } catch { /* window tore down */ }
   }

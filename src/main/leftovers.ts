@@ -1,7 +1,10 @@
 import { execFile } from 'node:child_process';
 import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
+import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
-import { IGNORED_DIRS_ARGS, IGNORED_FILES_ARGS, agentsWithCwdUnder, isRegenerable, openCardsReferencing, processCwdsUnder, quoteNames, splitZ } from './worktreeCloseout';
+import { integratedInto, worktreeIsGcSafe } from './git';
+import { realChanges } from './unityNoise';
+import { IGNORED_DIRS_ARGS, IGNORED_FILES_ARGS, NonCacheFiles, agentsWithCwdUnder, openCardsReferencing, outermostEntries, processCwdsUnder, quoteNames, splitZ } from './worktreeCloseout';
 
 /** A folder the hive probably left behind. `worktree` is a linked git worktree,
  *  `clone` a second checkout of another repo found in the scan, `copy` a Unity
@@ -23,6 +26,18 @@ export interface Leftover {
   /** The closeout safety audit of a merged worktree. Missing means not audited, which
    *  never counts as safe. */
   audit?: { ok: boolean; issues: string[] };
+  /** Worktrees only. The commit checked out. */
+  head?: string;
+  /** Worktrees only: the remote its repo integrates through. */
+  remote?: string;
+  /** Worktrees only: HEAD's content is on `remote` as last fetched (its branch there at
+   *  HEAD, HEAD already in the default branch, or no commit outside the tracking refs).
+   *  False when nothing of `remote` was ever fetched. */
+  pushed?: boolean;
+  /** Worktrees only: commits on HEAD that no tracking ref of `remote` has; null when unknown. */
+  unpushed?: number | null;
+  /** Worktrees only: uncommitted or untracked files. */
+  dirty?: boolean;
 }
 
 export const LEFTOVER_IDLE_DAYS = 7;
@@ -80,26 +95,41 @@ function productName(p: string): string | null {
 
 interface Found { repos: string[]; unity: string[] }
 
+/** A folder to scan, SCAN_DEPTH deep unless it says otherwise. */
+export type ScanRoot = string | { path: string; depth: number };
+
+const isDirAsync = async (p: string): Promise<boolean> => { try { return (await stat(p)).isDirectory(); } catch { return false; } };
+const existsAsync = async (p: string): Promise<boolean> => { try { await lstat(p); return true; } catch { return false; } };
+
 /** Main git repos (a `.git` directory, not a worktree's `.git` file) and non-git Unity
- *  projects at most SCAN_DEPTH below each root. Neither is descended into. */
-export function findProjects(roots: string[]): Found {
-  const repos = new Set<string>();
-  const unity = new Set<string>();
-  const walk = (dir: string, depth: number): void => {
-    if (isDir(join(dir, '.git'))) { repos.add(dir); return; }
-    if (existsSync(join(dir, '.git'))) return;
-    if (isUnityProject(dir)) { unity.add(dir); return; }
-    if (depth >= SCAN_DEPTH) return;
+ *  projects at most the root's depth below it. Neither is descended into. A folder
+ *  reached through two roots (a symlinked spelling) is listed once. Async throughout: it
+ *  runs on Camp's main process, where a sync walk of the scratch root froze Camp for 201 s. */
+export async function findProjects(roots: ScanRoot[]): Promise<Found> {
+  const repos = new Map<string, string>();
+  const unity = new Map<string, string>();
+  const add = async (m: Map<string, string>, dir: string): Promise<void> => {
+    const key = await realpath(dir).catch(() => dir);
+    if (!m.has(key)) m.set(key, dir);
+  };
+  const walk = async (dir: string, depth: number, max: number): Promise<void> => {
+    if (await isDirAsync(join(dir, '.git'))) return add(repos, dir);
+    if (await existsAsync(join(dir, '.git'))) return;
+    if (await isDirAsync(join(dir, 'Assets')) && await isDirAsync(join(dir, 'ProjectSettings'))) return add(unity, dir);
+    if (depth >= max) return;
     let names: string[];
-    try { names = readdirSync(dir); } catch { return; }
+    try { names = await readdir(dir); } catch { return; }
     for (const n of names) {
       if (n.startsWith('.') || SKIP_DIRS.has(n)) continue;
       const child = join(dir, n);
-      if (isDir(child)) walk(child, depth + 1);
+      if (await isDirAsync(child)) await walk(child, depth + 1, max);
     }
   };
-  for (const r of roots) if (isDir(r)) walk(resolve(r), 0);
-  return { repos: [...repos].sort(), unity: [...unity].sort() };
+  for (const r of roots) {
+    const p = typeof r === 'string' ? r : r.path;
+    if (await isDirAsync(p)) await walk(resolve(p), 0, typeof r === 'string' ? SCAN_DEPTH : r.depth);
+  }
+  return { repos: [...repos.values()].sort(), unity: [...unity.values()].sort() };
 }
 
 interface WorktreeEntry { path: string; head: string; branch?: string }
@@ -123,21 +153,70 @@ async function lastTouched(d: LeftoverDeps, path: string): Promise<number> {
   return Math.max(ct, gitDir ? mtime(join(gitDir, 'index')) : 0);
 }
 
-async function isClean(d: LeftoverDeps, path: string): Promise<boolean> {
-  const out = await d.git(path, ['status', '--porcelain']);
-  return out !== null && out.trim() === '';
+/** The branch `repo` integrates into, from local state only (a fetch can hang or need
+ *  credentials): the main checkout's upstream remote, else origin, and that remote's
+ *  recorded HEAD, else the upstream branch itself. Null when neither is recorded. */
+export async function defaultBranch(d: LeftoverDeps, repo: string): Promise<{ remote: string; branch: string } | null> {
+  const mainBranch = parseWorktrees((await d.git(repo, ['worktree', 'list', '--porcelain'])) ?? '')[0]?.branch;
+  const config = async (key: string): Promise<string> => (await d.git(repo, ['config', '--get', key]))?.trim() ?? '';
+  const upstream = mainBranch ? await config(`branch.${mainBranch}.remote`) : '';
+  const remote = upstream && upstream !== '.' ? upstream : 'origin';
+  const head = (await d.git(repo, ['symbolic-ref', '--short', `refs/remotes/${remote}/HEAD`]))?.trim();
+  if (head?.startsWith(`${remote}/`)) return { remote, branch: head.slice(remote.length + 1) };
+  const merge = remote === upstream ? await config(`branch.${mainBranch}.merge`) : '';
+  return merge.startsWith('refs/heads/') ? { remote, branch: merge.slice('refs/heads/'.length) } : null;
 }
 
-/** 'merged' when `head` is already in `mainRef` of `repo` and the tree is clean,
+/** The remote's branches as last fetched (its tracking refs). Null when none are recorded. */
+interface RemoteState { remote: string; heads: Map<string, string>; defaultSha?: string }
+
+async function remoteState(d: LeftoverDeps, repo: string, def: { remote: string; branch: string }): Promise<RemoteState | null> {
+  const prefix = `refs/remotes/${def.remote}/`;
+  const out = await d.git(repo, ['for-each-ref', '--format=%(objectname) %(refname)', prefix]);
+  if (out === null) return null;
+  const heads = new Map<string, string>();
+  for (const line of out.split('\n')) {
+    const [sha, ref] = line.trim().split(' ');
+    const name = ref?.startsWith(prefix) ? ref.slice(prefix.length) : '';
+    if (sha && name && name !== 'HEAD') heads.set(name, sha);
+  }
+  if (!heads.size) return null;
+  return { remote: def.remote, heads, ...(heads.has(def.branch) ? { defaultSha: heads.get(def.branch)! } : {}) };
+}
+
+/** Whether a worktree's HEAD is on the remote as last fetched: its branch there at HEAD,
+ *  HEAD already in the default branch, or no commit of HEAD outside the tracking refs. */
+async function pushState(d: LeftoverDeps, path: string, head: string, branch: string | undefined, rs: RemoteState | null): Promise<{ pushed: boolean; unpushed: number | null }> {
+  if (!rs) return { pushed: false, unpushed: null };
+  if (branch && rs.heads.get(branch) === head) return { pushed: true, unpushed: 0 };
+  const git = (args: string[]) => d.git(path, args);
+  if (rs.defaultSha && (await integratedInto(git, rs.defaultSha)).ok) return { pushed: true, unpushed: 0 };
+  const tips = [...new Set(rs.heads.values())];
+  const n = await git(['rev-list', '--count', 'HEAD', ...(tips.length ? ['--not', ...tips] : [])]);
+  const count = n === null ? NaN : parseInt(n.trim(), 10);
+  if (!Number.isFinite(count)) return { pushed: false, unpushed: null };
+  return { pushed: count === 0, unpushed: count };
+}
+
+/** No changes except regenerable Unity noise (see unityNoise.ts). */
+export async function isClean(d: LeftoverDeps, path: string): Promise<boolean> {
+  const real = await realChanges(path, (args) => d.git(path, args));
+  return real !== null && real.length === 0;
+}
+
+/** 'merged' when the tree is clean and its content is already in `mainRef` (for a
+ *  linked worktree, which shares refs with `repo`, a squash that landed counts too),
  *  'idle' when untouched for LEFTOVER_IDLE_DAYS, else null. */
-async function judge(d: LeftoverDeps, repo: string, mainRef: string, path: string, head: string, touched: number): Promise<'merged' | 'idle' | null> {
-  const merged = (await d.git(repo, ['merge-base', '--is-ancestor', head, mainRef])) !== null;
-  if (merged && await isClean(d, path)) return 'merged';
+async function judge(d: LeftoverDeps, repo: string, mainRef: string, path: string, head: string, touched: number, linked: boolean): Promise<'merged' | 'idle' | null> {
+  const merged = linked
+    ? (await worktreeIsGcSafe(path, mainRef, (args) => d.git(path, args), () => isClean(d, path))).gc
+    : (await d.git(repo, ['merge-base', '--is-ancestor', head, mainRef])) !== null && await isClean(d, path);
+  if (merged) return 'merged';
   return d.now() - touched >= LEFTOVER_IDLE_DAYS * DAY_MS ? 'idle' : null;
 }
 
 /** The same checks the post-merge closeout makes, minus the git ones `judge` already did. */
-async function auditWorktree(d: LeftoverDeps, path: string, opts: ScanOptions): Promise<{ ok: boolean; issues: string[] }> {
+export async function auditWorktree(d: LeftoverDeps, path: string, opts: ScanOptions): Promise<{ ok: boolean; issues: string[] }> {
   const issues: string[] = [];
   const agents = agentsWithCwdUnder(path, opts.agents ?? []);
   if (agents.length) issues.push(`agent ${agents.join(', ')} has its cwd in it`);
@@ -149,14 +228,12 @@ async function auditWorktree(d: LeftoverDeps, path: string, opts: ScanOptions): 
   const top = await d.git(path, IGNORED_DIRS_ARGS);
   if (top === null) issues.push('git could not list its ignored files');
   else {
-    const files: string[] = [];
-    for (const entry of splitZ(top)) {
-      if (isRegenerable(entry)) continue;
-      if (!entry.endsWith('/')) { files.push(entry); continue; }
-      const inner = await d.git(path, IGNORED_FILES_ARGS(entry));
-      const kept = inner === null ? [entry] : splitZ(inner).filter((f) => !isRegenerable(f));
-      files.push(...(kept.length ? kept : [entry]));
+    const acc = new NonCacheFiles(path);
+    for (const entry of outermostEntries(top)) {
+      if (acc.add(entry)) continue;
+      acc.addFolder(entry, await d.git(path, IGNORED_FILES_ARGS(entry)));
     }
+    const files = acc.files();
     if (files.length) issues.push(`ignored files that are not caches: ${quoteNames(files)}`);
   }
   return { ok: issues.length === 0, issues };
@@ -184,13 +261,13 @@ function hasAgentName(name: string, agentNames: string[]): boolean {
  *  matched, case-insensitively, inside folder names. A Unity copy last touched before
  *  `copiesSinceMs` (the hive's birth) is the human's own and is not listed. */
 export async function scanLeftovers(
-  roots: string[],
+  roots: ScanRoot[],
   agentNames: string[],
   opts: ScanOptions = {},
   d: LeftoverDeps = realLeftoverDeps
 ): Promise<Leftover[]> {
   const names = agentNames.map((n) => n.toLowerCase()).filter((n) => /^[a-z]{4,}$/.test(n));
-  const { repos, unity } = findProjects(roots);
+  const { repos, unity } = await findProjects(roots);
   const out: Leftover[] = [];
 
   const mainOf = new Map<string, string>();
@@ -199,14 +276,26 @@ export async function scanLeftovers(
     const wts = parseWorktrees((await d.git(repo, ['worktree', 'list', '--porcelain'])) ?? '');
     const main = wts[0];
     if (!main) continue;
-    mainOf.set(repo, main.branch ?? main.head);
+    const def = await defaultBranch(d, repo);
+    const local = def && (await d.git(repo, ['rev-parse', '--verify', '-q', `refs/heads/${def.branch}`])) !== null;
+    const mainRef = def ? (local ? def.branch : `${def.remote}/${def.branch}`) : main.branch ?? main.head;
+    mainOf.set(repo, mainRef);
     const remote = (await d.git(repo, ['remote', 'get-url', 'origin']))?.trim();
     if (remote) remoteOf.set(repo, remote);
-    for (const wt of wts.slice(1)) {
-      if (!isDir(wt.path)) continue;
+    const linked = wts.slice(1).filter((wt) => isDir(wt.path));
+    const rs = def && linked.length ? await remoteState(d, repo, def) : null;
+    for (const wt of linked) {
       const touched = await lastTouched(d, wt.path);
-      const reason = await judge(d, repo, mainOf.get(repo)!, wt.path, wt.head, touched);
-      if (reason) out.push({ kind: 'worktree', path: wt.path, of: repo, ...(wt.branch ? { branch: wt.branch } : {}), ...(reason === 'merged' ? { into: mainOf.get(repo)!, audit: await auditWorktree(d, wt.path, opts) } : {}), reason, lastTouchedMs: touched, sizeBytes: null });
+      const reason = await judge(d, repo, mainRef, wt.path, wt.head, touched, true);
+      if (!reason) continue;
+      const push = await pushState(d, wt.path, wt.head, wt.branch, rs);
+      out.push({
+        kind: 'worktree', path: wt.path, of: repo, ...(wt.branch ? { branch: wt.branch } : {}),
+        ...(reason === 'merged' ? { into: mainRef, audit: await auditWorktree(d, wt.path, opts) } : {}),
+        reason, lastTouchedMs: touched, sizeBytes: null,
+        head: wt.head, ...(def ? { remote: def.remote } : {}), pushed: push.pushed, unpushed: push.unpushed,
+        dirty: reason === 'merged' ? false : !(await isClean(d, wt.path))
+      });
     }
   }
 
@@ -233,7 +322,7 @@ export async function scanLeftovers(
     const branch = (await d.git(repo, ['branch', '--show-current']))?.trim();
     const touched = await lastTouched(d, repo);
     const into = mainOf.get(original) ?? 'HEAD';
-    const reason = await judge(d, original, into, repo, head, touched);
+    const reason = await judge(d, original, into, repo, head, touched, false);
     if (reason) out.push({ kind: 'clone', path: repo, of: original, ...(branch ? { branch } : {}), ...(reason === 'merged' ? { into } : {}), reason, lastTouchedMs: touched, sizeBytes: null });
   }
 
@@ -298,8 +387,13 @@ export function formatLeftovers(list: Leftover[], home: string, nowMs = Date.now
   if (!list.length) return null;
   const tilde = (p: string): string => (home && p.startsWith(home + '/') ? `~${p.slice(home.length)}` : p);
   const { safe, needsAudit, stale } = triageLeftovers(list, nowMs);
-  const lines = safe.slice(0, REPORT_MAX_LINES).map((l) =>
-    `- \`${tilde(l.path)}\`${l.branch ? ` [${l.branch}]` : ''} of ${basename(l.of)}: merged into ${l.into ?? 'main'}, clean, ${gb(l.sizeBytes)}, last touched ${day(l.lastTouchedMs)}. \`git -C ${tilde(l.of)} worktree remove ${tilde(l.path)}\``);
+  const lines = safe.slice(0, REPORT_MAX_LINES).map((l) => {
+    // git refuses a plain remove of a tree holding submodules; --force is what works, and it
+    // deletes their unpushed commits too, so the note says to confirm they are pushed first.
+    const subs = existsSync(join(l.path, '.gitmodules'));
+    const cmd = `git -C ${tilde(l.of)} worktree remove ${subs ? '--force ' : ''}${tilde(l.path)}`;
+    return `- \`${tilde(l.path)}\`${l.branch ? ` [${l.branch}]` : ''} of ${basename(l.of)}: merged into ${l.into ?? 'main'}, clean, ${gb(l.sizeBytes)}, last touched ${day(l.lastTouchedMs)}. \`${cmd}\`${subs ? ' (has submodules: confirm their commits are on a remote first)' : ''}`;
+  });
   const rest = safe.slice(REPORT_MAX_LINES);
   if (rest.length) lines.push(`- and ${rest.length} more (${gb(rest.reduce((s, l) => s + (l.sizeBytes ?? 0), 0))})`);
   const staleLine = stale.length

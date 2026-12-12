@@ -52,7 +52,7 @@ export function applyCodexSandbox(args: string[], level: CodexSandboxLevel): str
 
 /** Sets a top-level TOML key (before the file's first table): an existing assignment is
  *  rewritten in place, otherwise the line is prepended. A stale value is never kept. */
-export function setTopLevelTomlKey(cfg: string, key: string, value: string | boolean): string {
+export function setTopLevelTomlKey(cfg: string, key: string, value: string | boolean | string[]): string {
   const line = `${key} = ${typeof value === 'boolean' ? String(value) : JSON.stringify(value)}`;
   const lines = cfg.split('\n');
   const firstTable = lines.findIndex((l) => /^\s*\[/.test(l));

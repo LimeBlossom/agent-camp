@@ -23,14 +23,14 @@ const TRAILING_STOP_WORDS = new Set([
 /**
  * Drop common project or issue prefixes:
  * - "[Project] Title" or "(Project) Title"
- * - "Project: Title" or "Alpha junk tower: Title" or "Delta phase 1: Title"
+ * - "Project: Title" or "WWR junk tower: Title" or "CCT phase 1: Title"
  */
 export function stripProjectPrefix(title: string): string {
   let s = title.trim();
-  // Strip bracketed tag at start: "[Studio] foo" or "(Alpha) foo"
+  // Strip bracketed tag at start: "[Studio] foo" or "(WWR) foo"
   s = s.replace(/^[\[(][^\])]+[\])]\s*/, '');
   // Strip prefix ending with a colon or dash followed by whitespace:
-  // "Alpha: foo", "Delta phase 1: foo", "Gamma VR: foo", "Follow-up: foo"
+  // "WWR: foo", "CCT phase 1: foo", "HoHo VR: foo", "Follow-up: foo"
   const m = s.match(/^[A-Za-z0-9+._/ -]+?[:–—]\s+(.*)$/);
   if (m && m[1] && m[1].trim()) {
     s = m[1].trim();

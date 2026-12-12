@@ -11,6 +11,8 @@ export interface LimitWait {
   provider: string;
   /** When the provider takes work again; undefined when no reset time is known. */
   resetAtMs?: number;
+  /** Why an agent is held when there is no single provider reset to show. */
+  reason?: string;
 }
 
 export type LimitWaits = Record<string, LimitWait>;
@@ -27,6 +29,15 @@ export function limitResumeText(provider: string, reason?: string): string {
     return `Your ${provider} capacity has been restored. Continue the work you were doing when it ran out: check your open card(s) and \`git status\` first, then carry on.`;
   }
   return `Your ${provider} usage limit has reset. Continue the work you were doing when it ran out: check your open card(s) and \`git status\` first, then carry on.`;
+}
+
+/** Whether the resume notice may be typed into an agent whose wait on `wait.engine` ended.
+ *  Not when the agent now runs another engine, or when a refusal for its current entry still stands. */
+export function restoredNoticeDue(
+  wait: { engine?: string },
+  current: { engine: string | undefined; refused: boolean } | undefined
+): boolean {
+  return !!wait.engine && !!current && current.engine === wait.engine && !current.refused;
 }
 
 /**

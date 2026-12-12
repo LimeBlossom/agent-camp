@@ -10,16 +10,21 @@
  * loopback proxy port (and listed loopback ports) to main's jailProxy.ts over a unix
  * socket. The Unity broker runs in main and reads requests from the agent folder.
  *
- * Only agents named in config.sandboxedAgents are jailed. A provider with no entry in
- * PROVIDER_STATE is refused, so a jailed agent is never silently spawned unjailed.
+ * Agents named in config.sandboxedAgents are jailed, and the Boss always is, with profile
+ * 'boss' and its own allowlist (bossJail.ts). A provider with no entry in PROVIDER_STATE is
+ * refused, so a jailed agent is never silently spawned unjailed.
  */
-import { existsSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { join, relative, isAbsolute } from 'node:path';
+import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { gitDirsOf } from './gitDirs';
+import { LOCAL_LOOPBACK_PORT } from './localEngine';
 
 export const JAIL_BWRAP = '/usr/bin/bwrap';
 
 /** Home-relative folders a CLI writes while it runs, and its files that must stay read-only. */
+const CLAUDE_WRITABLE = ['projects', 'todos', 'shell-snapshots', 'statsig', 'session-env', 'sessions', 'file-history', 'plans', 'debug', 'paste-cache']
+  .map((d) => `.claude/${d}`);
+
 const PROVIDER_STATE: Record<string, {
   writable: string[];
   readOnly: string[];
@@ -34,8 +39,7 @@ const PROVIDER_STATE: Record<string, {
   // ~/.claude itself, its config, hooks, plugins and ~/.claude.json stay read-only; a save
   // of ~/.claude.json fails its lock and is skipped, and main pre-writes project trust.
   claude: {
-    writable: ['projects', 'todos', 'shell-snapshots', 'statsig', 'session-env', 'sessions', 'file-history', 'plans', 'debug', 'paste-cache']
-      .map((d) => `.claude/${d}`),
+    writable: CLAUDE_WRITABLE,
     readOnly: [],
     // The updater's host is not reachable from the jail, so each spawn would ask the Boss.
     env: { DISABLE_AUTOUPDATER: '1' }
@@ -49,8 +53,9 @@ const PROVIDER_STATE: Record<string, {
   // folders and auth.json link into ~/.codex; the login must save a token refresh, or the
   // rotated refresh token is lost for every Codex session. config.toml holds the hooks and
   // the user's PreToolUse guards, and main rewrites it each spawn.
+  // Its Claude helper (camp_helper MCP) writes Claude's session state.
   codex: {
-    writable: [],
+    writable: CLAUDE_WRITABLE,
     readOnly: [],
     agentLinks: ['.codex/sessions', '.codex/archived_sessions', '.codex/auth.json'],
     linkRoot: '.codex',
@@ -64,19 +69,22 @@ export const PROVIDER_NET_HOSTS: Record<string, string[]> = {
   // Measured 2026-11-22: api. and mcp-proxy.anthropic.com; Datadog intake is left denied.
   claude: ['anthropic.com'],
   // chatgpt.com/backend-api (ChatGPT login), auth.openai.com (token refresh), api.openai.com.
-  codex: ['chatgpt.com', 'openai.com']
+  // anthropic.com for its Claude helper.
+  codex: ['chatgpt.com', 'openai.com', 'anthropic.com']
 };
 
-/** Hosts a CLI dials on every spawn that stay denied without asking the Boss to grant them. */
+/** Hosts a CLI dials on every spawn that stay denied and logged as quiet. */
 export const PROVIDER_QUIET_DENY: Record<string, string[]> = {
   // Log intakes and the auto-updater (the jail's ~/.claude is read-only, so it cannot update).
-  claude: ['datadoghq.com', 'browser-intake-us5-datadoghq.com', 'registry.npmjs.org', 'downloads.claude.ai']
+  claude: ['datadoghq.com', 'browser-intake-us5-datadoghq.com', 'registry.npmjs.org', 'downloads.claude.ai', 'play.googleapis.com'],
+  // Image output hosts Codex dials on spawn; image generation routes to the image worker.
+  codex: ['oaiusercontent.com', 'play.googleapis.com']
 };
 
-/** Background telemetry any CLI emits, whatever the provider. Still denied (403) and logged;
- *  only the Boss mail is skipped. Exact host or subdomain match, so add the narrowest host
- *  that is purely telemetry; never a domain that also serves an API (chatgpt.com, nuget.org). */
-export const QUIET_DENY_TELEMETRY: string[] = ['ab.chatgpt.com', 'mobile.events.data.microsoft.com'];
+/** Background telemetry any CLI emits, whatever the provider. Still denied (403) and logged as quiet.
+ *  Exact host or subdomain match, so add the narrowest host that is purely telemetry;
+ *  never a domain that also serves an API (chatgpt.com, nuget.org). */
+export const QUIET_DENY_TELEMETRY: string[] = ['ab.chatgpt.com', 'mobile.events.data.microsoft.com', 'cdp.cloud.unity3d.com', 'config.uca.cloud.unity3d.com', 'public-cdn.cloud.unity3d.com'];
 
 /** Telemetry hosts are denied even under an allowed parent domain (ab.chatgpt.com). */
 export function telemetryHost(host: string): boolean {
@@ -84,19 +92,30 @@ export function telemetryHost(host: string): boolean {
   return QUIET_DENY_TELEMETRY.some((e) => h === e || h.endsWith(`.${e}`));
 }
 
-function quietDenied(provider: string, host: string): boolean {
+/** Hosts denied without a log line for workers, and logged as quiet for the Boss. */
+export function quietDenied(provider: string, host: string): boolean {
   const h = host.toLowerCase().replace(/\.$/, '');
   return telemetryHost(h) || (PROVIDER_QUIET_DENY[provider] ?? []).some((e) => h === e || h.endsWith(`.${e}`));
 }
 
-/** What the jail proxy does with a denied host: always logs it, asks the Boss unless quiet. */
-export function reportJailDeny(provider: string, host: string, deps: {
-  log: (entry: { hosts: string[]; quiet?: true }) => void;
-  ask: (host: string) => void;
-}): void {
-  if (quietDenied(provider, host)) { deps.log({ hosts: [host], quiet: true }); return; }
-  deps.log({ hosts: [host] });
-  deps.ask(host);
+export interface JailProxyDenyDetails {
+  method: string;
+  connectTarget?: string;
+  port: number;
+}
+
+/** Routine known background traffic stays denied but does not fill the hive log.
+ *  Unexpected denied hosts are logged for investigation; none mail the Boss. */
+export function reportJailDeny(
+  provider: string,
+  host: string,
+  deps: {
+    log: (entry: { hosts: string[] } & Partial<JailProxyDenyDetails>) => void;
+    ask?: (host: string) => void;
+  },
+  details?: JailProxyDenyDetails
+): void {
+  if (!quietDenied(provider, host)) deps.log({ hosts: [host], ...details });
 }
 
 /** Auto-memory folders Claude sessions outside the jail load; writable projects/ must not
@@ -111,7 +130,8 @@ function claudeMemoryDirs(home: string): string[] {
 /** Loopback ports the jail forwards: the configured ones, plus Camp's telemetry collector
  *  for Claude, whose OTLP export dials 127.0.0.1 directly (NO_PROXY) and would otherwise
  *  hit the jail's empty network namespace. */
-export function jailLoopbackPorts(configured: unknown, provider: string, otelEndpoint: string | null): number[] {
+export function jailLoopbackPorts(configured: unknown, provider: string, otelEndpoint: string | null, localOnly = false): number[] {
+  if (localOnly) return [];
   const ports = Array.isArray(configured) ? configured.filter((n): n is number => Number.isInteger(n) && n > 0 && n < 65536) : [];
   if (provider === 'claude' && otelEndpoint) {
     try {
@@ -133,6 +153,35 @@ const HOME_TOOL_STATE = ['.local/share/agy-ask'];
 /** Home-relative paths covered by an empty tmpfs. */
 const HIDDEN_HOME = ['.ssh'];
 
+/** A worker (the default), the Boss (card 2449) or the merge reviewer (card 2932). */
+export type JailProfile = 'worker' | 'boss' | 'reviewer';
+
+/** Hardening of both profiles (cards 2449 and 2505): the jail reaches no host socket or file that runs code outside it. */
+export interface JailHardening {
+  /** An empty /run: the D-Bus session and system buses, the systemd user manager and resolved
+   *  start or resolve things outside the jail. The runtime dir's RUNTIME_KEEP folders come back. */
+  hideRun: boolean;
+  /** Every git dir's hooks and config read-only, since unjailed git runs them. */
+  readOnlyGitMeta: boolean;
+  /** A private ~/.claude/shell-snapshots, since each unjailed Claude session sources its snapshot. */
+  privateShellSnapshots: boolean;
+}
+
+const PROFILE_HARDENING: Record<JailProfile, JailHardening> = {
+  worker: { hideRun: true, readOnlyGitMeta: true, privateShellSnapshots: true },
+  boss: { hideRun: true, readOnlyGitMeta: true, privateShellSnapshots: true },
+  reviewer: { hideRun: true, readOnlyGitMeta: true, privateShellSnapshots: true }
+};
+
+/** With the git config read-only, git's implicit upstream tracking (worktree add -b, checkout -b, branch from a remote ref) would fail
+ *  writing branch.<name>.merge; the jail's own git is told not to track. Explicit -t, --set-upstream-to and push -u still need the config. */
+const NO_AUTO_TRACK_ENV: Record<string, string> = {
+  GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'branch.autoSetupMerge', GIT_CONFIG_VALUE_0: 'false'
+};
+
+/** Runtime-dir folders bound back writable over a hidden /run: cc-usage is the JSON Camp's limits reader parses. */
+const RUNTIME_KEEP = ['cc-usage'];
+
 export interface JailNet {
   /** Holds proxy.sock and jail-net.cjs; bound read-only into the jail. */
   dir: string;
@@ -141,13 +190,23 @@ export interface JailNet {
   proxyPort: number;
   /** Host loopback ports reachable from inside (e.g. Blender MCP). */
   loopbackPorts: number[];
+  /** Hide sibling agents' relay sockets before exposing this agent's own directory. */
+  privateRelay?: boolean;
+  /** Connect the jail's Ollama port to the scoped HTTP server instead of a TCP proxy. */
+  localInference?: boolean;
 }
 
 export interface JailPlan {
   writable: string[];
   /** Laid read-only over a writable folder, after the writable binds. */
   readOnly: string[];
+  /** Git dirs of read-only main trees, bound writable again after readOnly so worktrees commit. */
+  gitOver: string[];
+  /** Laid read-only after gitOver: git hooks and config (JailHardening.readOnlyGitMeta). */
+  gitMetaReadOnly?: string[];
   hidden: string[];
+  /** Bound writable again after the hidden tmpfs mounts (RUNTIME_KEEP under a hidden /run). */
+  reveal?: string[];
   cwd: string;
   env: Record<string, string>;
   net?: JailNet;
@@ -158,7 +217,9 @@ export const JAIL_PROVIDERS: readonly string[] = Object.keys(PROVIDER_STATE);
 
 export function jailSupports(provider: string): boolean { return Object.hasOwn(PROVIDER_STATE, provider); }
 
-export function isJailed(cfg: { sandboxedAgents?: string[] }, agentId: string): boolean {
+/** Listed in sandboxedAgents, or the merge reviewer, which is always jailed (card 2932). */
+export function isJailed(cfg: { sandboxedAgents?: string[] }, agentId: string, reviewerId?: string): boolean {
+  if (reviewerId && agentId === reviewerId) return true;
   return Array.isArray(cfg.sandboxedAgents) && cfg.sandboxedAgents.includes(agentId);
 }
 
@@ -169,6 +230,81 @@ function real(p: string): string | null {
 function inside(child: string, parent: string): boolean {
   const r = relative(parent, child);
   return r === '' || (!r.startsWith('..') && !isAbsolute(r));
+}
+
+/** A path the Boss can name itself (projects.json, its registry extra folders) must never open
+ *  home or an ancestor of it, a home dot-folder (~/.claude is a repo, ~/.config holds systemd
+ *  units) or hive/bin, since unjailed code runs from each. */
+function opensHomeOrBin(p: string, home: string, hiveBin: string | null): boolean {
+  const h = real(home) ?? home;
+  if (inside(h, p)) return true;
+  if (inside(p, h) && relative(h, p).split(sep)[0].startsWith('.')) return true;
+  return !!hiveBin && inside(p, hiveBin);
+}
+
+/** Every git dir under `g`'s modules/ folder (submodules, nested ones too, names with slashes), found by
+ *  walking for a HEAD file rather than by a fixed depth. */
+function moduleGitDirs(g: string, seen: Set<string>): string[] {
+  const out: string[] = [];
+  const walk = (d: string): void => {
+    let entries: import('node:fs').Dirent[];
+    try { entries = readdirSync(d, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      const p = real(join(d, e.name));
+      if (!p || seen.has(p)) continue;
+      if (existsSync(join(p, 'HEAD'))) {
+        seen.add(p);
+        out.push(p);
+        out.push(...moduleGitDirs(p, seen));
+      } else walk(p);
+    }
+  };
+  walk(join(g, 'modules'));
+  return out;
+}
+
+/** Test seam: runs after the worktree git dirs are listed and before they are bound, so a test can remove one. */
+export const jailRaceHooks: { afterWorktreeListing?: (gitDirs: string[]) => void } = {};
+
+/** Hooks and config of each git dir behind `trees`, its submodule git dirs and its linked worktrees' git
+ *  dirs (with their submodules); a missing hooks folder is created so it can be bound. A git dir whose
+ *  hooks or config cannot be bound is an error: the jail then refuses to spawn. */
+function gitMetaOf(trees: string[]): { paths: string[]; error?: string } {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const roots = new Set(trees.flatMap((t) => gitDirsOf(t)).map(real).filter((g): g is string => !!g));
+  const all: string[] = [];
+  for (const g of roots) {
+    seen.add(g);
+    all.push(g, ...moduleGitDirs(g, seen));
+    let wts: string[] = [];
+    try { wts = readdirSync(join(g, 'worktrees')); } catch { /* no linked worktrees */ }
+    for (const w of wts) {
+      const wg = real(join(g, 'worktrees', w));
+      if (wg && !seen.has(wg)) { seen.add(wg); all.push(wg, ...moduleGitDirs(wg, seen)); }
+    }
+  }
+  jailRaceHooks.afterWorktreeListing?.(all);
+  for (const g of all) {
+    if (!existsSync(g)) continue; // a short-lived worktree removed since the listing has nothing left to bind
+    // A linked worktree's own git dir: its common dir, listed too, holds hooks and config.
+    if (existsSync(join(g, 'commondir'))) continue;
+    // Not recursive: a git dir removed since the exists check must stay gone, and mkdir then fails ENOENT.
+    try { mkdirSync(join(g, 'hooks')); } catch { /* exists already, or gone: judged below */ }
+    // Both binds are collected first: a git dir removed meanwhile contributes neither, not a stale hooks bind.
+    const bound: string[] = [];
+    let failed = '';
+    for (const name of ['hooks', 'config']) {
+      let r: string | null = null;
+      try { r = real(join(g, name)); if (r && name === 'hooks' && !statSync(r).isDirectory()) r = null; } catch { r = null; }
+      if (!r) { failed = name; break; }
+      bound.push(r);
+    }
+    if (!failed) out.push(...bound);
+    else if (existsSync(g)) return { paths: [], error: `the git ${failed} of ${g} cannot be made read-only in the agent sandbox` };
+  }
+  return { paths: out };
 }
 
 /** What the jail binds for one agent. Paths are resolved to their real location, since
@@ -185,15 +321,31 @@ export function jailPlan(o: {
   extraWritable: string[];
   /** Folders the hook launcher needs (the app runtime); refused when one is missing. */
   runtimeDirs: string[];
+  /** Main working trees the harness merges into (mergeRepos, from projects.json). Workers edit them only
+   *  through a worktree, so each is read-only even inside a writable extra folder. */
+  mainTrees: string[];
   net?: JailNet;
+  /** 'boss': the hive root, the whole scratch root and each main tree writable (card 2449).
+   *  'reviewer': only its agent folder, scratch and CLI state; no hive research, no git dir (card 2932). */
+  profile?: JailProfile;
+  /** Over the profile's hardening. */
+  hardening?: Partial<JailHardening>;
+  /** The user runtime dir (/run/user/<uid>), whose RUNTIME_KEEP folders survive hideRun. */
+  runtimeDir?: string;
 }): { ok: true; plan: JailPlan } | { ok: false; error: string } {
   const state = PROVIDER_STATE[o.provider];
   if (!state) return { ok: false, error: `the agent sandbox does not support provider "${o.provider}" yet` };
+  const boss = o.profile === 'boss';
+  const reviewer = o.profile === 'reviewer';
+  const harden: JailHardening = { ...PROFILE_HARDENING[o.profile ?? 'worker'], ...(o.hardening ?? {}) };
+  if (boss && !o.net) return { ok: false, error: 'the Boss sandbox needs its own network namespace, and no jail network was planned' };
   const scratch = real(join(o.scratchRoot, o.agentId));
   if (!scratch) return { ok: false, error: `the agent's scratch folder ${join(o.scratchRoot, o.agentId)} does not exist` };
   const agentDir = real(o.agentDir);
   if (!agentDir) return { ok: false, error: `${o.agentDir} does not exist` };
-  if (!real(o.hiveRoot)) return { ok: false, error: `${o.hiveRoot} does not exist` };
+  const hiveRoot = real(o.hiveRoot);
+  if (!hiveRoot) return { ok: false, error: `${o.hiveRoot} does not exist` };
+  const hiveBin = real(join(o.hiveRoot, 'bin'));
   const runtime: string[] = [];
   for (const d of o.runtimeDirs) {
     const r = real(d);
@@ -201,14 +353,28 @@ export function jailPlan(o: {
     runtime.push(r);
   }
   const writable: string[] = [agentDir, scratch];
-  for (const d of HIVE_WRITABLE) { const r = real(join(o.hiveRoot, d)); if (r) writable.push(r); }
+  if (boss) {
+    const scratchRoot = real(o.scratchRoot);
+    if (scratchRoot) writable.push(scratchRoot);
+    writable.push(hiveRoot);
+  }
+  if (!reviewer) for (const d of HIVE_WRITABLE) { const r = real(join(o.hiveRoot, d)); if (r) writable.push(r); }
   const cwd = real(o.cwd) ?? o.cwd;
-  // A worktree in the scratch folder commits through the main repo's git dir.
-  if (inside(cwd, scratch)) for (const g of gitDirsOf(cwd)) { const r = real(g); if (r) writable.push(r); }
+  // A worktree in the scratch folder commits through the main repo's git dir. The reviewer
+  // tests a branch in a shared clone inside its scratch instead.
+  if (inside(cwd, scratch) && !reviewer) for (const g of gitDirsOf(cwd)) { const r = real(g); if (r) writable.push(r); }
   for (const p of [...state.writable, ...HOME_TOOL_STATE]) { try { mkdirSync(join(o.home, p), { recursive: true }); } catch { /* dropped below */ } }
-  for (const d of [...[...state.writable, ...HOME_TOOL_STATE].map((p) => join(o.home, p)), ...o.extraWritable]) {
+  for (const d of [...state.writable, ...HOME_TOOL_STATE].map((p) => join(o.home, p))) {
     const r = real(d);
     if (r) writable.push(r);
+  }
+  const treesReal = o.mainTrees.filter((t) => t).map(real).filter((t): t is string => !!t);
+  for (const d of o.extraWritable) {
+    const r = real(d);
+    if (!r || (boss && opensHomeOrBin(r, o.home, hiveBin))) continue;
+    // The reviewer never gets a folder that holds or sits in a repo.
+    if (reviewer && treesReal.some((t) => inside(t, r) || inside(r, t))) continue;
+    writable.push(r);
   }
   const linkRoot = state.linkRoot ? real(join(o.home, state.linkRoot)) : null;
   if (linkRoot) {
@@ -221,9 +387,35 @@ export function jailPlan(o: {
     ...(o.provider === 'claude' ? claudeMemoryDirs(o.home) : []),
     ...(state.agentReadOnly ?? []).map((p) => join(agentDir, p))
   ];
+  const trees = treesReal;
+  // A worker reads main trees and commits through their git dirs; the Boss merges into them.
+  const mainTrees = boss ? [] : trees.filter((t) => !inside(agentDir, t) && !inside(scratch, t));
+  const bossTrees = boss ? trees.filter((t) => !opensHomeOrBin(t, o.home, hiveBin)) : [];
+  for (const t of bossTrees) {
+    writable.push(t);
+    for (const g of gitDirsOf(t)) { const r = real(g); if (r) writable.push(r); }
+  }
+  const gitOver = reviewer ? [] : mainTrees.flatMap((t) => gitDirsOf(t)).map(real).filter((p): p is string => !!p);
+  const gitMeta = harden.readOnlyGitMeta
+    ? gitMetaOf([hiveRoot, ...mainTrees, ...bossTrees, ...(inside(cwd, scratch) ? [cwd] : [])])
+    : { paths: [] as string[] };
+  if (gitMeta.error) return { ok: false, error: gitMeta.error };
+  const gitMetaReadOnly = gitMeta.paths;
   const readOnly = [...[join(o.hiveRoot, 'bin'), ...state.readOnly.map((p) => join(o.home, p)), ...providerRo]
-    .map(real).filter((p): p is string => !!p), ...runtime];
+    .map(real).filter((p): p is string => !!p), ...runtime, ...mainTrees];
   const hidden = HIDDEN_HOME.map((p) => real(join(o.home, p))).filter((p): p is string => !!p);
+  if (harden.privateShellSnapshots) { const r = real(join(o.home, '.claude', 'shell-snapshots')); if (r) hidden.push(r); }
+  const reveal: string[] = [];
+  if (harden.hideRun) {
+    const run = real('/run');
+    if (run) hidden.push(run);
+    for (const k of o.runtimeDir ? RUNTIME_KEEP : []) {
+      const p = join(o.runtimeDir as string, k);
+      try { mkdirSync(p, { recursive: true }); } catch { /* dropped below */ }
+      const r = real(p);
+      if (r) reveal.push(r);
+    }
+  }
   let net: JailNet | undefined;
   if (o.net) {
     const dir = real(o.net.dir);
@@ -232,7 +424,34 @@ export function jailPlan(o: {
   }
   // Parents first: a later bind of a parent would cover a bind made inside it.
   const ordered = [...new Set(writable)].sort((a, b) => a.length - b.length);
-  return { ok: true, plan: { writable: ordered, readOnly, hidden, cwd: o.cwd, env: state.env ?? {}, ...(net ? { net } : {}) } };
+  return {
+    ok: true,
+    plan: {
+      writable: ordered, readOnly, gitOver, hidden, cwd: o.cwd, env: { ...(state.env ?? {}), ...(gitMetaReadOnly.length ? NO_AUTO_TRACK_ENV : {}) },
+      ...(gitMetaReadOnly.length ? { gitMetaReadOnly } : {}),
+      ...(reveal.length ? { reveal } : {}),
+      ...(net ? { net } : {})
+    }
+  };
+}
+
+/** Whether a live jail plan already mounts every git dir required by `cwd` writable
+ *  (and not shadowed read-only). Used before handing a resident worker a card in
+ *  another repo so it restarts cleanly instead of working with a read-only `.git`. */
+export function jailAllowsWorktreeGit(
+  plan: Pick<JailPlan, 'writable' | 'readOnly' | 'gitOver'> | undefined,
+  cwd: string
+): boolean {
+  if (!plan) return true;
+  const dirs = gitDirsOf(cwd).map((d) => real(d) ?? d);
+  if (!dirs.length) return true;
+  const writable = plan.writable.map((d) => real(d) ?? d);
+  const readOnly = plan.readOnly.map((d) => real(d) ?? d);
+  const gitOver = (plan.gitOver ?? []).map((d) => real(d) ?? d);
+  return dirs.every((g) => {
+    if (gitOver.some((d) => inside(g, d))) return true;
+    return writable.some((d) => inside(g, d)) && !readOnly.some((r) => inside(g, r));
+  });
 }
 
 /** The proxy port inside the jail's own network namespace, so it never collides. */
@@ -243,7 +462,8 @@ export const JAIL_NET_SOCK = 'proxy.sock';
 export function jailArgv(plan: JailPlan, command: string[]): string[] {
   const net = plan.net;
   const cmd = net
-    ? [net.node, join(net.dir, JAIL_NET_SCRIPT), join(net.dir, JAIL_NET_SOCK), String(net.proxyPort), net.loopbackPorts.join(','), '--', ...command]
+    ? [net.node, join(net.dir, JAIL_NET_SCRIPT), join(net.dir, JAIL_NET_SOCK), String(net.proxyPort),
+      net.localInference ? 'inference' : net.loopbackPorts.join(','), '--', ...command]
     : command;
   return [
     '--ro-bind', '/', '/',
@@ -251,10 +471,16 @@ export function jailArgv(plan: JailPlan, command: string[]): string[] {
     '--tmpfs', '/dev/shm',
     '--proc', '/proc',
     '--tmpfs', '/tmp',
+    '--setenv', 'TMPDIR', '/tmp',
     ...plan.writable.flatMap((d) => ['--bind', d, d]),
     ...plan.readOnly.flatMap((d) => ['--ro-bind', d, d]),
+    ...(plan.gitOver ?? []).flatMap((d) => ['--bind', d, d]),
+    ...(plan.gitMetaReadOnly ?? []).flatMap((d) => ['--ro-bind', d, d]),
     ...plan.hidden.flatMap((d) => ['--tmpfs', d]),
+    ...(plan.reveal ?? []).flatMap((d) => ['--bind', d, d]),
+    ...(net?.privateRelay ? ['--tmpfs', dirname(net.dir)] : []),
     ...(net ? ['--ro-bind', net.dir, net.dir, '--unshare-net'] : []),
+    '--setenv', 'HIVE_JAIL', '1',
     ...Object.entries(plan.env ?? {}).flatMap(([k, v]) => ['--setenv', k, v]),
     '--unshare-pid',
     '--die-with-parent',
@@ -291,36 +517,114 @@ const [sock, portArg, portsArg, sep, ...cmd] = process.argv.slice(2);
 if (sep !== '--' || !cmd.length) { console.error('jail-net: bad argv'); process.exit(1); }
 const proxyPort = Number(portArg);
 const ports = portsArg ? portsArg.split(',').map(Number).filter((n) => n > 0) : [];
-function pipeTo(c, preface) {
+const connectTimeoutMs = Math.max(0, Number(process.env.JAIL_NET_CONNECT_TIMEOUT_MS) || 18000);
+function parseTarget(buf) {
+  const s = buf.toString('latin1', 0, Math.min(buf.length, 512));
+  const m = /^CONNECT\\s+([^\\s]+)|^[A-Z]+\\s+https?:\\/\\/([^/\\s]+)/.exec(s);
+  return m ? (m[1] || m[2]) : '';
+}
+function pipeTo(c, preface, raw) {
+  const startedAt = Date.now();
+  let target = preface ? parseTarget(Buffer.from(preface, 'latin1')) : '';
+  let settled = false;
+  let clientClosed = false;
+  let clientEnded = false;
+  let logged = false;
+  let pending = [];
   const up = net.createConnection(sock);
-  up.on('error', () => c.destroy());
-  c.on('error', () => up.destroy());
-  if (!preface) { c.pipe(up); up.pipe(c); return; }
-  up.write(preface);
-  let head = Buffer.alloc(0);
-  const onData = (d) => {
-    head = Buffer.concat([head, d]);
-    const end = head.indexOf('\\r\\n\\r\\n');
-    if (end < 0) return;
-    up.removeListener('data', onData);
-    if (!/^HTTP\\/1\\.[01] 200/.test(head.toString('latin1'))) { c.destroy(); up.destroy(); return; }
-    const rest = head.subarray(end + 4);
-    if (rest.length) c.write(rest);
-    c.pipe(up); up.pipe(c);
+  const clearTimer = () => { if (timer) { clearTimeout(timer); timer = null; } };
+  const failConnect = (reason) => {
+    if (logged) return;
+    logged = true;
+    settled = true;
+    clearTimer();
+    const ms = Math.max(0, Date.now() - startedAt);
+    console.error('jail-net: connect failed ' + (target || sock) + ' (' + reason + ') after ' + ms + 'ms');
+    if (!c.destroyed) c.destroy();
+    if (!up.destroyed) up.destroy();
   };
-  up.on('data', onData);
+  // On timeout, defer the log one turn so client bytes already received are read (and name the target) first.
+  const onTimeout = () => setImmediate(() => { if (!settled && !clientClosed) failConnect('timeout'); });
+  let timer = connectTimeoutMs > 0 ? setTimeout(onTimeout, connectTimeoutMs) : null;
+  if (timer && timer.unref) timer.unref();
+  const onEarlyData = (d) => {
+    if (!target) target = parseTarget(d);
+    pending.push(d);
+  };
+  const onEarlyEnd = () => { clientEnded = true; };
+  if (!preface) {
+    c.on('data', onEarlyData);
+    c.once('end', onEarlyEnd);
+  }
+  up.on('error', (e) => {
+    if (!settled && !clientClosed) failConnect((e && (e.code || e.message)) || 'error');
+    else if (!c.destroyed) c.destroy();
+  });
+  up.on('close', () => {
+    if (!settled && !clientClosed) failConnect('closed before response');
+    else { clearTimer(); if (!c.destroyed) c.destroy(); }
+  });
+  c.on('error', () => { clientClosed = true; clearTimer(); up.destroy(); });
+  c.on('close', () => { clientClosed = true; clearTimer(); up.destroy(); });
+  up.once('connect', () => {
+    if (logged || c.destroyed) { clearTimer(); up.destroy(); return; }
+    if (!preface) {
+      c.removeListener('data', onEarlyData);
+      c.removeListener('end', onEarlyEnd);
+      // In raw inference mode, Ollama's first token can exceed connectTimeoutMs; in HTTP proxy mode,
+      // keep the timer armed until the proxy sends its first response byte so an accept-but-hung proxy times out and logs.
+      if (raw) { settled = true; clearTimer(); }
+      else up.once('data', () => { settled = true; clearTimer(); });
+      // The upstream can connect before the client's request arrives; name the target from it then too.
+      if (!target) c.once('data', (d) => { if (!target) target = parseTarget(d); });
+      for (const chunk of pending) up.write(chunk);
+      pending = [];
+      if (clientEnded || c.readableEnded) up.end();
+      else c.pipe(up);
+      up.pipe(c);
+      return;
+    }
+    up.write(preface);
+    let head = Buffer.alloc(0);
+    const onData = (d) => {
+      head = Buffer.concat([head, d]);
+      const end = head.indexOf('\\r\\n\\r\\n');
+      if (end < 0) return;
+      up.removeListener('data', onData);
+      const statusLine = head.subarray(0, head.indexOf('\\r\\n')).toString('latin1').trim();
+      if (!/^HTTP\\/1\\.[01] 200\\b/.test(statusLine)) {
+        failConnect(statusLine || 'bad response');
+        return;
+      }
+      settled = true;
+      clearTimer();
+      const rest = head.subarray(end + 4);
+      if (rest.length) c.write(rest);
+      c.pipe(up); up.pipe(c);
+    };
+    up.on('data', onData);
+  });
 }
 function listen(port, onConn) {
   return new Promise((ok, fail) => {
-    const s = net.createServer(onConn);
-    s.once('error', fail);
-    s.listen(port, '127.0.0.1', () => ok(s));
+    const s = net.createServer({ allowHalfOpen: true }, onConn);
+    const onStartErr = (e) => fail(e);
+    s.once('error', onStartErr);
+    s.listen(port, '127.0.0.1', () => {
+      s.removeListener('error', onStartErr);
+      s.on('error', (e) => console.error('jail-net: server error ' + ((e && e.message) || e)));
+      ok(s);
+    });
   });
 }
 (async () => {
   try {
-    await listen(proxyPort, (c) => pipeTo(c));
-    for (const p of ports) await listen(p, (c) => pipeTo(c, 'CONNECT 127.0.0.1:' + p + ' HTTP/1.1\\r\\nHost: 127.0.0.1:' + p + '\\r\\n\\r\\n'));
+    if (portsArg === 'inference') {
+      await listen(${LOCAL_LOOPBACK_PORT}, (c) => pipeTo(c, '', true));
+    } else {
+      await listen(proxyPort, (c) => pipeTo(c));
+      for (const p of ports) await listen(p, (c) => pipeTo(c, 'CONNECT 127.0.0.1:' + p + ' HTTP/1.1\\r\\nHost: 127.0.0.1:' + p + '\\r\\n\\r\\n'));
+    }
   } catch (e) { console.error('jail-net: ' + e.message); process.exit(1); }
   const proxy = 'http://127.0.0.1:' + proxyPort;
   const env = { ...process.env, HTTP_PROXY: proxy, HTTPS_PROXY: proxy, http_proxy: proxy, https_proxy: proxy,

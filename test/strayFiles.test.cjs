@@ -30,29 +30,29 @@ const deps = {
 test('first scan seeds the baseline and reports nothing; later scans report only new entries', async () => {
   const root = tmp();
   const watched = path.join(root, 'Programming');
-  fs.mkdirSync(path.join(watched, 'HumanProject'), { recursive: true });
-  fs.writeFileSync(path.join(watched, 'notes.txt'), 'x');
+  fs.mkdirSync(path.join(watched, 'LimeProject'), { recursive: true });
+  fs.writeFileSync(path.join(watched, 'notes.txt'), 'lime');
   const baseline = path.join(root, 'hive', 'stray-baseline.json');
 
-  assert.deepEqual(await scanStrayFiles([watched], baseline, ['Maple'], deps), []);
-  assert.deepEqual(readStrayBaseline(baseline), { [watched]: ['HumanProject', 'notes.txt'] });
+  assert.deepEqual(await scanStrayFiles([watched], baseline, ['Pikachu'], deps), []);
+  assert.deepEqual(readStrayBaseline(baseline), { [watched]: ['LimeProject', 'notes.txt'] });
 
-  fs.mkdirSync(path.join(watched, 'maple-probe'));
+  fs.mkdirSync(path.join(watched, 'pikachu-probe'));
   fs.writeFileSync(path.join(watched, 'diskcheck.txt'), 'x'.repeat(1234));
   fs.mkdirSync(path.join(watched, '.hive-scratch'));
   const repo = path.join(watched, 'GameCopy');
   fs.mkdirSync(repo);
-  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'birch/try-thing']);
+  execFileSync('git', ['-C', repo, 'init', '-q', '-b', 'bulbasaur/try-thing']);
 
-  const list = await scanStrayFiles([watched], baseline, ['Maple', 'Birch'], deps);
+  const list = await scanStrayFiles([watched], baseline, ['Pikachu', 'Bulbasaur'], deps);
   const got = list.map((e) => `${path.basename(e.path)} ${e.isDir ? 'dir' : 'file'} ${e.sizeBytes} ${e.owner}`).sort();
   assert.deepEqual(got, [
-    'GameCopy dir 2000000000 birch',
+    'GameCopy dir 2000000000 bulbasaur',
     'diskcheck.txt file 1234 null',
-    'maple-probe dir 2000000000 maple'
+    'pikachu-probe dir 2000000000 pikachu'
   ]);
-  assert.deepEqual(readStrayBaseline(baseline), { [watched]: ['HumanProject', 'notes.txt'] }, 'a later scan never rewrites the baseline');
-  assert.ok(fs.existsSync(path.join(watched, 'maple-probe')), 'report only');
+  assert.deepEqual(readStrayBaseline(baseline), { [watched]: ['LimeProject', 'notes.txt'] }, 'a later scan never rewrites the baseline');
+  assert.ok(fs.existsSync(path.join(watched, 'pikachu-probe')), 'report only');
 });
 
 test('a folder added to the watch list later gets its own baseline without dropping the others', async () => {
@@ -72,11 +72,11 @@ test('a folder added to the watch list later gets its own baseline without dropp
 test('formatStrayFiles is null when empty and names size, mtime and owner', () => {
   assert.equal(formatStrayFiles([], '/hive/stray-baseline.json'), null);
   const text = formatStrayFiles([
-    { path: '/P/x', isDir: true, sizeBytes: 3e9, mtimeMs: Date.UTC(2026, 9, 17), owner: 'maple' },
+    { path: '/P/x', isDir: true, sizeBytes: 3e9, mtimeMs: Date.UTC(2026, 9, 17), owner: 'pikachu' },
     { path: '/P/y.txt', isDir: false, sizeBytes: 5e5, mtimeMs: Date.UTC(2026, 9, 16), owner: null }
   ], '/hive/stray-baseline.json');
   assert.match(text, /^Stray files \(2; report only, nothing was moved\)/);
   assert.match(text, /`\/hive\/stray-baseline\.json`/);
-  assert.match(text, /- dir `\/P\/x`: 3\.0 GB, modified 2026-10-17, likely owner maple/);
+  assert.match(text, /- dir `\/P\/x`: 3\.0 GB, modified 2026-10-17, likely owner pikachu/);
   assert.match(text, /- file `\/P\/y\.txt`: 0\.5 MB, modified 2026-10-16, likely owner unknown/);
 });

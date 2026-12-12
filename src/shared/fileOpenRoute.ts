@@ -14,7 +14,7 @@ const SYSTEM_OPEN_EXTS = new Set([
 ]);
 
 /** Pictures and videos a click opens in the system's default app rather than an in-app
- *  viewer (The human's ruling 2026-10-11). SVG stays out: the IDE shows it as source and picture. */
+ *  viewer (Lime's ruling 2026-10-11). SVG stays out: the IDE shows it as source and picture. */
 const EXTERNAL_MEDIA_EXTS = new Set([
   'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'avif',
   'mp4', 'webm', 'mov', 'mkv'

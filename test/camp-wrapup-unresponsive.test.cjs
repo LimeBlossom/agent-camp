@@ -2,10 +2,10 @@
 
 /**
  * Camp: wrap-up always finishes when a worker can't answer.
- * Evidence 2026-11-16: wrap-up started 11:17:53Z, Cedar (frozen) and
- * worker-alpha-crystal-bite (no live process) never acked; the Boss WRAP-UP-COMPLETE
+ * Evidence 2026-11-16: wrap-up started 11:17:53Z, Charmander (frozen) and
+ * worker-wwr-crystal-bite (no live process) never acked; the Boss WRAP-UP-COMPLETE
  * was rejected ('workers still missing'); the dialog sat at 0/2 for over an hour
- * until the human cancelled at 12:28:46 and closed the app by hand, losing both
+ * until Lime cancelled at 12:28:46 and closed the app by hand, losing both
  * workers' unsaved state.
  *
  * Work steps:
@@ -50,9 +50,9 @@ async function createFloorRig(t, options = {}) {
   const godMeta = { id: bossId, name: 'Boss', provider: 'claude', cwd: dir, isGod: true };
   const agents = options.agents ?? [
     godMeta,
-    { id: 'responsive', name: 'Birch', provider: 'claude', cwd: dir },
-    { id: 'cedar', name: 'Cedar', provider: 'claude', cwd: dir },
-    { id: 'worker-alpha-crystal-bite', name: 'CrystalBite', provider: 'claude', cwd: dir }
+    { id: 'responsive', name: 'Bulbasaur', provider: 'claude', cwd: dir },
+    { id: 'charmander', name: 'Charmander', provider: 'claude', cwd: dir },
+    { id: 'worker-wwr-crystal-bite', name: 'CrystalBite', provider: 'claude', cwd: dir }
   ];
 
   for (const a of agents) {
@@ -61,8 +61,8 @@ async function createFloorRig(t, options = {}) {
 
   const initialTasks = options.tasks ?? [
     { id: 'card-responsive', title: 'Responsive work', assignee: 'responsive', status: 'doing', dependsOn: [] },
-    { id: 'card-cedar', title: 'Frozen work', assignee: 'cedar', status: 'doing', dependsOn: [] },
-    { id: 'card-crystal-bite', title: 'Dead process work', assignee: 'worker-alpha-crystal-bite', status: 'doing', dependsOn: [] }
+    { id: 'card-charmander', title: 'Frozen work', assignee: 'charmander', status: 'doing', dependsOn: [] },
+    { id: 'card-crystal-bite', title: 'Dead process work', assignee: 'worker-wwr-crystal-bite', status: 'doing', dependsOn: [] }
   ];
   hive.writeTasks(initialTasks);
 
@@ -70,12 +70,12 @@ async function createFloorRig(t, options = {}) {
   const events = [];
   let concluded = false;
 
-  const liveAgentIds = options.liveAgentIds ?? (() => ['boss', 'responsive', 'cedar']); // 'worker-alpha-crystal-bite' has no live process
+  const liveAgentIds = options.liveAgentIds ?? (() => ['boss', 'responsive', 'charmander']); // 'worker-wwr-crystal-bite' has no live process
   const workerStatus = options.workerStatus ?? ((id) => {
-    if (id === 'worker-alpha-crystal-bite') {
+    if (id === 'worker-wwr-crystal-bite') {
       return { canAnswer: false, reason: 'no live process', dead: true, silentSecAgo: 7200 };
     }
-    if (id === 'cedar') {
+    if (id === 'charmander') {
       return { canAnswer: false, reason: 'frozen', frozen: true, silentSecAgo: 3600 };
     }
     if (id === 'stalled-worker') {
@@ -127,29 +127,30 @@ test('Step 1: workers that cannot answer (no live process, frozen, STALLED) are 
   const result = ct.start();
   assert.equal(result.ok, true, 'closing time must start');
 
-  // CrystalBite has no live process; Cedar is frozen.
+  // CrystalBite has no live process; Charmander is frozen.
   // 1) The harness must park their cards as blocked with parkedFrom recorded
   const currentCards = cards();
   const deadCard = currentCards.find((c) => c.id === 'card-crystal-bite');
-  const frozenCard = currentCards.find((c) => c.id === 'card-cedar');
+  const frozenCard = currentCards.find((c) => c.id === 'card-charmander');
   const responsiveCard = currentCards.find((c) => c.id === 'card-responsive');
 
-  assert.equal(deadCard.status, 'blocked', 'worker with no live process must have card parked blocked');
+  assert.ok(deadCard.parkedAt, 'worker with no live process must have card parked');
   assert.equal(deadCard.parkedFrom, 'doing', 'parkedFrom must preserve original status');
-  assert.equal(frozenCard.status, 'blocked', 'frozen worker must have card parked blocked');
+  assert.ok(frozenCard.parkedAt, 'frozen worker must have card parked');
   assert.equal(frozenCard.parkedFrom, 'doing', 'parkedFrom must preserve original status');
   assert.equal(responsiveCard.status, 'doing', 'responsive worker card remains doing until it packs up');
 
   // 2) The harness counts unresponsive workers done immediately so wrap-up is not held
-  assert.equal(ct.isAcked('worker-alpha-crystal-bite'), true, 'dead worker is counted done');
-  assert.equal(ct.isAcked('cedar'), true, 'frozen worker is counted done');
+  assert.equal(ct.isAcked('worker-wwr-crystal-bite'), true, 'dead worker is counted done');
+  assert.equal(ct.isAcked('charmander'), true, 'frozen worker is counted done');
   assert.equal(ct.isAcked('responsive'), false, 'responsive worker still needs to ACK');
 
   // 3) Progress event reflects that only the responsive worker is pending
   const latestEvent = events.at(-1);
   assert.ok(latestEvent, 'progress event must be emitted');
-  assert.equal(latestEvent.acked, 2, '2 unresponsive workers counted done');
-  assert.equal(latestEvent.total, 3, 'total 3 workers');
+  assert.equal(latestEvent.excused.length, 2, '2 unresponsive workers counted done');
+  assert.equal(latestEvent.acked, 0, 'excused workers are not counted as confirmations');
+  assert.equal(latestEvent.total, 1, 'only the responsive worker is waited on');
 });
 
 test('Step 1: transcript snapshot / handoff is saved for unresponsive workers', async (t) => {
@@ -162,7 +163,7 @@ test('Step 1: transcript snapshot / handoff is saved for unresponsive workers', 
 
   rig.ct.start();
   assert.ok(
-    snapshotSaved.includes('worker-alpha-crystal-bite') && snapshotSaved.includes('cedar'),
+    snapshotSaved.includes('worker-wwr-crystal-bite') && snapshotSaved.includes('charmander'),
     'transcript snapshot must be saved for unresponsive workers'
   );
 });
@@ -182,7 +183,7 @@ test('Step 2: ClosingTimeEvent includes missing worker names, silence duration, 
   const missing = startedEvent.missing;
   assert.equal(missing.length, 1);
   assert.equal(missing[0].id, 'responsive');
-  assert.equal(missing[0].name, 'Birch');
+  assert.equal(missing[0].name, 'Bulbasaur');
   assert.equal(typeof missing[0].silentSecAgo, 'number');
   assert.ok(missing[0].reason, 'missing worker must carry reason why it is pending');
 });
@@ -192,17 +193,17 @@ test('Step 2: formatMissingWorker and describeMissingWorkers format duration and
   assert.equal(typeof describeMissingWorkers, 'function', 'describeMissingWorkers helper must exist');
 
   const formatted = formatMissingWorker({
-    id: 'cedar',
-    name: 'Cedar',
+    id: 'charmander',
+    name: 'Charmander',
     silentSecAgo: 3600,
     reason: 'frozen'
   });
-  assert.match(formatted, /Cedar/, 'names worker');
+  assert.match(formatted, /Charmander/, 'names worker');
   assert.match(formatted, /60 min|1 hr|3600s/i, 'names silence duration');
   assert.match(formatted, /frozen/i, 'names reason');
 
   const deadFormatted = formatMissingWorker({
-    id: 'worker-alpha-crystal-bite',
+    id: 'worker-wwr-crystal-bite',
     name: 'CrystalBite',
     silentSecAgo: 7200,
     reason: 'no live process'
@@ -211,10 +212,10 @@ test('Step 2: formatMissingWorker and describeMissingWorkers format duration and
   assert.match(deadFormatted, /no live process/i);
 
   const summary = describeMissingWorkers([
-    { id: 'cedar', name: 'Cedar', silentSecAgo: 3600, reason: 'frozen' },
-    { id: 'worker-alpha-crystal-bite', name: 'CrystalBite', silentSecAgo: 7200, reason: 'no live process' }
+    { id: 'charmander', name: 'Charmander', silentSecAgo: 3600, reason: 'frozen' },
+    { id: 'worker-wwr-crystal-bite', name: 'CrystalBite', silentSecAgo: 7200, reason: 'no live process' }
   ]);
-  assert.match(summary, /Cedar/);
+  assert.match(summary, /Charmander/);
   assert.match(summary, /CrystalBite/);
 });
 
@@ -235,16 +236,16 @@ test('Step 3: closeWithout parks missing workers cards and concludes wrap-up', a
 
   // No one has acked yet
   assert.equal(ct.isAcked('responsive'), false);
-  assert.equal(ct.isAcked('cedar'), false);
+  assert.equal(ct.isAcked('charmander'), false);
 
-  // Invoke closeWithout for cedar and worker-alpha-crystal-bite
-  ct.closeWithout(['cedar', 'worker-alpha-crystal-bite']);
+  // Invoke closeWithout for charmander and worker-wwr-crystal-bite
+  ct.closeWithout(['charmander', 'worker-wwr-crystal-bite']);
 
   const currentCards = cards();
-  assert.equal(currentCards.find((c) => c.id === 'card-cedar').status, 'blocked', 'card parked');
-  assert.equal(currentCards.find((c) => c.id === 'card-crystal-bite').status, 'blocked', 'card parked');
-  assert.equal(ct.isAcked('cedar'), true, 'excused worker counted done');
-  assert.equal(ct.isAcked('worker-alpha-crystal-bite'), true, 'excused worker counted done');
+  assert.ok(currentCards.find((c) => c.id === 'card-charmander').parkedAt, 'card parked');
+  assert.ok(currentCards.find((c) => c.id === 'card-crystal-bite').parkedAt, 'card parked');
+  assert.equal(ct.isAcked('charmander'), true, 'excused worker counted done');
+  assert.equal(ct.isAcked('worker-wwr-crystal-bite'), true, 'excused worker counted done');
 
   // Responsive worker sends ACK -> wrap up concludes cleanly
   ct.onRouted({ from: 'responsive', subject: 'WRAP-UP-ACK' }, ['boss']);
@@ -264,8 +265,8 @@ test('Step 4: Boss WRAP-UP-COMPLETE overrides missing acks for workers known fro
   const rig = await createFloorRig(t, {
     // Both unresponsive workers start in roster but simulate not auto-marked at start
     workerStatus: (id) => {
-      if (id === 'cedar') return { canAnswer: false, reason: 'frozen', frozen: true, silentSecAgo: 3600 };
-      if (id === 'worker-alpha-crystal-bite') return { canAnswer: false, reason: 'no live process', dead: true, silentSecAgo: 7200 };
+      if (id === 'charmander') return { canAnswer: false, reason: 'frozen', frozen: true, silentSecAgo: 3600 };
+      if (id === 'worker-wwr-crystal-bite') return { canAnswer: false, reason: 'no live process', dead: true, silentSecAgo: 7200 };
       return { canAnswer: true, reason: 'active', silentSecAgo: 0 };
     }
   });
@@ -275,20 +276,20 @@ test('Step 4: Boss WRAP-UP-COMPLETE overrides missing acks for workers known fro
   // Responsive worker acks
   ct.onRouted({ from: 'responsive', subject: 'WRAP-UP-ACK' }, ['boss']);
 
-  // Boss sends WRAP-UP-COMPLETE even though cedar and crystal-bite never sent WRAP-UP-ACK
+  // Boss sends WRAP-UP-COMPLETE even though charmander and crystal-bite never sent WRAP-UP-ACK
   ct.onRouted({ from: 'boss', subject: 'WRAP-UP-COMPLETE' }, ['human']);
 
   // Should NOT be refused; it overrides missing acks for known frozen/dead workers
   assert.equal(getConcluded(), true, 'Boss WRAP-UP-COMPLETE overrides frozen/dead workers');
   const currentCards = cards();
-  assert.equal(currentCards.find((c) => c.id === 'card-cedar').status, 'blocked', 'card parked on override');
-  assert.equal(currentCards.find((c) => c.id === 'card-crystal-bite').status, 'blocked', 'card parked on override');
+  assert.ok(currentCards.find((c) => c.id === 'card-charmander').parkedAt, 'card parked on override');
+  assert.ok(currentCards.find((c) => c.id === 'card-crystal-bite').parkedAt, 'card parked on override');
 });
 
 test('Step 4: Boss WRAP-UP-COMPLETE is REJECTED if any responsive worker has not acked', async (t) => {
   const rig = await createFloorRig(t, {
     workerStatus: (id) => {
-      if (id === 'cedar') return { canAnswer: false, reason: 'frozen', frozen: true, silentSecAgo: 3600 };
+      if (id === 'charmander') return { canAnswer: false, reason: 'frozen', frozen: true, silentSecAgo: 3600 };
       return { canAnswer: true, reason: 'active', silentSecAgo: 5 }; // 'responsive' is healthy
     }
   });
@@ -301,7 +302,7 @@ test('Step 4: Boss WRAP-UP-COMPLETE is REJECTED if any responsive worker has not
   assert.equal(getConcluded(), false, 'WRAP-UP-COMPLETE must be rejected while responsive worker has not acked');
   const bossInbox = hive.inbox('boss');
   assert.ok(
-    bossInbox.some((m) => m.subject.includes('conclusion rejected') && m.body.includes('Birch')),
+    bossInbox.some((m) => m.subject.includes('conclusion rejected') && m.body.includes('Bulbasaur')),
     'refusal message must name the responsive worker'
   );
 });
@@ -313,8 +314,8 @@ test('Done when: wrap-up with one frozen and one dead worker closes on its own w
 
   const rig = await createFloorRig(t, {
     workerStatus: (id) => {
-      if (id === 'cedar') return { canAnswer: false, reason: 'frozen', frozen: true, silentSecAgo: 3600 };
-      if (id === 'worker-alpha-crystal-bite') return { canAnswer: false, reason: 'no live process', dead: true, silentSecAgo: 7200 };
+      if (id === 'charmander') return { canAnswer: false, reason: 'frozen', frozen: true, silentSecAgo: 3600 };
+      if (id === 'worker-wwr-crystal-bite') return { canAnswer: false, reason: 'no live process', dead: true, silentSecAgo: 7200 };
       return { canAnswer: true, reason: 'active', silentSecAgo: 0 };
     }
   });
@@ -326,7 +327,7 @@ test('Done when: wrap-up with one frozen and one dead worker closes on its own w
   ct.onRouted({ from: 'responsive', subject: 'WRAP-UP-ACK' }, ['boss']);
   assert.equal(cards().find((c) => c.id === 'card-responsive').status, 'doing', 'responsive card not disrupted');
 
-  // Cedar and CrystalBite cannot answer. Bounded wait timeout elapses.
+  // Charmander and CrystalBite cannot answer. Bounded wait timeout elapses.
   if (t.mock?.timers) {
     t.mock.timers.tick(DEFAULT_TIMINGS.closingTimeoutMs + 1000);
   } else {
@@ -335,7 +336,7 @@ test('Done when: wrap-up with one frozen and one dead worker closes on its own w
 
   // Wrap-up closes on its own within the bounded wait
   assert.equal(getConcluded(), true, 'wrap-up must close on its own within bounded wait');
-  assert.equal(cards().find((c) => c.id === 'card-cedar').status, 'blocked', 'frozen card parked blocked');
-  assert.equal(cards().find((c) => c.id === 'card-crystal-bite').status, 'blocked', 'dead card parked blocked');
+  assert.ok(cards().find((c) => c.id === 'card-charmander').parkedAt, 'frozen card parked');
+  assert.ok(cards().find((c) => c.id === 'card-crystal-bite').parkedAt, 'dead card parked');
   assert.equal(cards().find((c) => c.id === 'card-responsive').status, 'doing', 'nothing from responsive worker lost');
 });

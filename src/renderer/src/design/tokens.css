@@ -26,6 +26,12 @@
   --cth-lilac: #9482D3;       --cth-lilac-light: #E0DAF2;
   --cth-peach: #D99168;       --cth-peach-light: #F3DACA;
 
+  /* Quota labels need text contrast while retaining their status hues. */
+  --cth-quota-green:  #28643D;
+  --cth-quota-yellow: #715200;
+  --cth-quota-orange: #9A4D15;
+  --cth-quota-red:    #A52A26;
+
   /* Status — same recalibration; hue meanings unchanged */
   --cth-status-idle:     #A199AB;
   --cth-status-thinking: #4F9FAF;
@@ -144,6 +150,12 @@
   --cth-coral: #E08C82;       --cth-mint:  #74C096;
   --cth-sky:   #6FB3C4;       --cth-lemon: #CFAA57;
   --cth-lilac: #A896E3;       --cth-peach: #DFA57F;
+
+  /* Quota label counterparts measured against the dark chip surface. */
+  --cth-quota-green:  #74C096;
+  --cth-quota-yellow: #CFAA57;
+  --cth-quota-orange: #DFA57F;
+  --cth-quota-red:    #E08C82;
 
   /* Accent "-light" fills double as chip/selection backgrounds — deep muted
      versions so light text (ink-900) stays readable on top. */

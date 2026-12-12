@@ -121,7 +121,7 @@ test('a dormant agent gets direct mail on disk, no broadcast unless opted in, an
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-dormant-'));
   t.after(() => rmTree(home));
   const hive = new HiveManager(() => home);
-  await hive.ensureAgent({ id: 'god', name: 'Maple', provider: 'claude', cwd: home, isGod: true });
+  await hive.ensureAgent({ id: 'god', name: 'Pikachu', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'pam', name: 'Pam', provider: 'claude', cwd: home });
 
   hive.setDormancy({ dormant: ['pam'], archived: [] });
@@ -142,7 +142,7 @@ test('a dormant agent gets direct mail on disk, no broadcast unless opted in, an
   hive.writeFleetSnapshot({
     ts: Date.now(),
     agents: [
-      { id: 'god', name: 'Maple', isGod: true, lastActiveSecAgo: 3 },
+      { id: 'god', name: 'Pikachu', isGod: true, lastActiveSecAgo: 3 },
       { id: 'pam', name: 'Pam', role: 'artist', dormant: true, inboxBacklog: 2 }
     ]
   });
@@ -169,9 +169,9 @@ const base = {
 
 test('a woken worker is handed its cards and mail by id, not told to read everything', () => {
   const text = startPromptText({ ...base,
-    tasks: [{ id: 'alpha-1', title: 'Fix lights', status: 'todo' }],
+    tasks: [{ id: 'wwr-1', title: 'Fix lights', status: 'todo' }],
     messages: [{ id: 'm-1', from: 'god', subject: 'GO' }] });
-  assert.match(text, /Task `alpha-1` \(todo\): Fix lights/);
+  assert.match(text, /Task `wwr-1` \(todo\): Fix lights/);
   assert.match(text, /Message `m-1\.json` in \/h\/a\/inbox from god: GO/);
   assert.match(text, /not the rest of your inbox/);
   assert.doesNotMatch(text, /EVERY file|PROTOCOL\.md|archive/i);
@@ -203,26 +203,29 @@ test('a Codex spawn carries its work on argv; a Claude spawn returns it as the k
   const hive = new HiveManager(() => home);
   hive.ensureHive();
   const root = path.join(home, 'hive');
+  fs.writeFileSync(path.join(root, 'projects.json'), JSON.stringify([{ name: 'Studio', repo: null }]));
   fs.writeFileSync(path.join(root, 'tasks.json'), JSON.stringify({ tasks: [
-    { id: 'c1', title: 'Codex card', status: 'doing', assignee: 'cx' },
-    { id: 'c2', title: 'Old card', status: 'done', assignee: 'cx' },
-    { id: 'k1', title: 'Claude card', status: 'todo', assignee: 'kl', description: 'Do the thing', brief: 'Prior work on branch b1' }
+    { id: 'c1', title: 'Codex card', status: 'doing', assignee: 'cx', project: 'Studio' },
+    { id: 'c2', title: 'Old card', status: 'done', assignee: 'cx', project: 'Studio' },
+    { id: 'k1', title: 'Claude card', status: 'todo', assignee: 'kl', project: 'Studio', description: 'Do the thing', brief: 'Prior work on branch b1' }
   ] }));
   const cx = await hive.ensureAgent({ id: 'cx', name: 'Cx', provider: 'codex', cwd: home });
   const argv = cx.args[cx.args.length - 1];
-  assert.match(argv, /HIVE PROTOCOL/);
+  // The protocol lasts the session in AGENTS.md; argv carries only the work.
+  assert.match(fs.readFileSync(path.join(root, 'agents', 'cx', '.codex', 'AGENTS.md'), 'utf8'), /HIVE PROTOCOL/);
+  assert.doesNotMatch(argv, /HIVE PROTOCOL/);
   assert.match(argv, /Task `c1` \(doing\): Codex card/);
   assert.equal(cx.kickoff, undefined);
   assert.equal(cx.startDelivered, true);
   const view = fs.readFileSync(path.join(root, 'agents', 'cx', 'my-tasks.md'), 'utf8');
-  assert.match(view, /`c1` doing: Codex card/);
+  assert.match(view, /`c1` doing \[Studio\]: Codex card/);
   assert.match(view, /1 done card\(s\) not listed/);
-  assert.doesNotMatch(view, /k1|c2/);
+  assert.doesNotMatch(view, /`k1`|`c2`/);
 
   const kl = await hive.ensureAgent({ id: 'kl', name: 'Kl', provider: 'claude', cwd: home });
   assert.match(kl.kickoff, /Task `k1` \(todo\): Claude card/);
-  assert.match(kl.kickoff, /Card `k1` description:\nDo the thing/);
-  assert.match(kl.kickoff, /Card `k1` handoff brief:\nPrior work on branch b1/);
+  assert.match(kl.kickoff, /## description\nDo the thing/);
+  assert.match(kl.kickoff, /Brief:\nPrior work on branch b1/);
   const sys = kl.args[kl.args.indexOf('--append-system-prompt') + 1];
   assert.doesNotMatch(sys, /k1/, 'the system prompt stays volatile-free');
 
@@ -293,10 +296,10 @@ test('run-state for a dormant agent is dropped, and a live agent still takes the
 });
 
 test('a worker\'s start names the card to start with, and says to continue one already "doing"', () => {
-  const todo = startPromptText({ ...base, tasks: [{ id: 'alpha-2', title: 'Next', status: 'todo' }, { id: 'alpha-3', title: 'Later', status: 'todo' }] });
-  assert.match(todo, /Start with `alpha-2`, the first card above; work one card at a time\./);
-  const doing = startPromptText({ ...base, tasks: [{ id: 'alpha-1', title: 'Half done', status: 'doing' }] });
-  assert.match(doing, /Start with `alpha-1`, the first card above \(it is already "doing": continue it\)/);
+  const todo = startPromptText({ ...base, tasks: [{ id: 'wwr-2', title: 'Next', status: 'todo' }, { id: 'wwr-3', title: 'Later', status: 'todo' }] });
+  assert.match(todo, /Start with `wwr-2`, the first card above; work one card at a time\./);
+  const doing = startPromptText({ ...base, tasks: [{ id: 'wwr-1', title: 'Half done', status: 'doing' }] });
+  assert.match(doing, /Start with `wwr-1`, the first card above \(it is already "doing": continue it\)/);
   assert.doesNotMatch(startPromptText({ ...base, messages: [{ id: 'm-1', subject: 'hi' }] }), /Start with/);
 });
 
@@ -313,4 +316,15 @@ test('a worker\'s start includes the card description and brief for its starting
   });
   assert.match(text, /Card `task-1` description:\nImplement hidden brief on cards/);
   assert.match(text, /Card `task-1` handoff brief:\nPrevious attempt explored taskPatch\.ts/);
+});
+
+test('only a starting PokeCamp card adds the worker token review instruction', () => {
+  const camp = { id: 'camp', project: 'PokeCamp' };
+  const other = { id: 'other', project: 'WWR' };
+  const text = startPromptText({ ...base, tasks: [camp, other] });
+  assert.match(text, /"Token cost" section in your done message or testsReady handoff brief/);
+  assert.match(text, /who pays.*how often.*net: lower\|same\|higher/);
+  assert.match(text, /patch_my_card tokens \{net, adds, removes, payer, reason\}/);
+  assert.match(text, /A done on a diff without such code is never refused for tokens/);
+  assert.doesNotMatch(startPromptText({ ...base, tasks: [other, camp] }), /Token cost/);
 });

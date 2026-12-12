@@ -1,19 +1,39 @@
 import { execFile, spawn } from 'node:child_process';
 import { access, readlink } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
+import { loadavg, cpus } from 'node:os';
 import { promisify } from 'node:util';
 import { inBackgroundPriority } from './agentScope';
 
 const exec = promisify(execFile);
-const packageName = /^Camp-([a-f0-9]{40})\.AppImage$/;
+const target = 'refs/heads/lime/local';
+const gitTimeoutMs = 30_000;
+const defaultBuildTimeoutMs = 15 * 60_000;
+const exitTipMoved = 75;
+const exitAlreadyInstalled = 76;
+const killGraceMs = 5_000;
+/** A killed build is retried once the one-minute load per core is at or below this. */
+const retryLoadPerCore = 1;
+/** A killed build is retried after this long even if the box stays loaded. */
+const defaultRetryMaxWaitMs = 30 * 60_000;
+
+/** A build killed at its time bound: the box was likely too loaded, so it is worth one retry. */
+export class BuildTimeoutError extends Error {}
+const packageName = /^PokeCamp-([a-f0-9]{40})\.AppImage$/;
 
 type Options = {
   repo: string;
-  /** The Camp repo's integration branch; its tip is what gets packaged. */
-  branch: string;
   installDir: string;
   settleMs?: number;
-  packageTip?: (sha: string) => Promise<string | null>;
+  /** Bound on one build; on expiry its process group is killed and the build fails loudly. */
+  buildTimeoutMs?: number;
+  /** One-minute load per core; a bound-killed build waits for it to drop before its one retry. */
+  loadPerCore?: () => number;
+  /** Longest a bound-killed build waits for the load to drop before retrying anyway. */
+  retryMaxWaitMs?: number;
+  /** Source of the build script for a sha; defaults to local-build.sh at that commit. */
+  buildScript?: (sha: string) => Promise<string>;
+  packageTip?: (sha: string, handle: { cancel: () => void; cancelled: boolean }) => Promise<string | null>;
   log: (event: Record<string, unknown>) => void;
   mailBoss: (subject: string, body: string) => void;
 };
@@ -21,48 +41,105 @@ type Options = {
 export class CampBuildQueue {
   private pending: { sha: string; since: number } | undefined;
   private attempted: string | undefined;
-  private building = false;
+  /** The tip whose build was killed at the bound and awaits its single retry. */
+  private retry: { sha: string; since: number } | undefined;
+  private polling = false;
+  private building: { sha: string; since: number; cancel: () => void; cancelled: boolean } | undefined;
   private readonly packageTip: NonNullable<Options['packageTip']>;
 
   constructor(private readonly options: Options) {
-    this.packageTip = options.packageTip ?? ((sha) => this.build(sha));
+    this.packageTip = options.packageTip ?? ((sha, handle) => this.build(sha, handle));
   }
 
+  /** True only while a package is being built; a settling or idle tip is not a build. */
   isBuilding(): boolean {
-    return this.building;
+    return this.building !== undefined;
+  }
+
+  /** What the queue holds: a build in flight, a tip waiting to settle, or nothing. */
+  status(now = Date.now()): { state: 'idle' | 'queued' | 'building'; sha?: string; ageMs?: number } {
+    if (this.building) return { state: 'building', sha: this.building.sha, ageMs: now - this.building.since };
+    if (this.pending && (this.pending.sha !== this.attempted || this.retry?.sha === this.pending.sha)) return { state: 'queued', sha: this.pending.sha, ageMs: now - this.pending.since };
+    return { state: 'idle' };
   }
 
   async poll(now = Date.now()): Promise<void> {
-    if (this.building) return;
-    this.building = true;
+    if (this.polling) {
+      await this.cancelStaleBuild();
+      return;
+    }
+    this.polling = true;
     try {
       const sha = await this.readTip();
       if (sha !== this.pending?.sha) {
         this.pending = sha ? { sha, since: now } : undefined;
         this.attempted = undefined;
+        this.retry = undefined;
       }
-      if (!this.pending || this.pending.sha === this.attempted) return;
+      if (!this.pending) return;
+      const retrying = this.retry?.sha === this.pending.sha && this.attempted === this.pending.sha;
+      if (this.pending.sha === this.attempted && !(retrying && this.retryDue(now))) return;
       if (now - this.pending.since < (this.options.settleMs ?? 10_000)) return;
       const tip = this.pending.sha;
+      const isRetry = retrying;
       this.attempted = tip;
+      if (isRetry) this.retry = undefined;
       try {
         if (await this.installedSha() === tip) return;
-        const path = await this.packageTip(tip);
+        const building = { sha: tip, since: now, cancel: () => undefined, cancelled: false };
+        this.building = building;
+        const path = await this.packageTip(tip, building);
         if (path) this.options.log({ kind: 'build-done', sha: tip, path });
       } catch (error) {
+        if (error instanceof BuildTimeoutError && !isRetry) {
+          this.retry = { sha: tip, since: now };
+          this.options.log({ kind: 'build-retry-scheduled', sha: tip, tail: String(error.message).slice(-8192) });
+          return;
+        }
         const tail = String(error instanceof Error ? error.message : error).slice(-8192);
         this.options.log({ kind: 'build-error', sha: tip, tail });
-        this.options.mailBoss(`Camp build failed at ${tip.slice(0, 8)}`,
+        this.options.mailBoss(`Poke Camp build failed at ${tip.slice(0, 8)}`,
           `Build of ${tip} failed. The launcher keeps its last good package.\n\n${tail}`);
       }
     } finally {
-      this.building = false;
+      this.building = undefined;
+      this.polling = false;
+    }
+  }
+
+  private retryDue(now: number): boolean {
+    const retry = this.retry;
+    if (!retry) return false;
+    if (now - retry.since >= (this.options.retryMaxWaitMs ?? defaultRetryMaxWaitMs)) return true;
+    const load = this.options.loadPerCore ?? (() => loadavg()[0] / Math.max(1, cpus().length));
+    return load() <= retryLoadPerCore;
+  }
+
+  /** A build in flight is thrown away only when lime/local no longer contains it (a rewind); a build a merge moved
+   *  past still finishes and installs, then the next poll builds the new tip. */
+  private async cancelStaleBuild(): Promise<void> {
+    const building = this.building;
+    if (!building || building.cancelled) return;
+    const tip = await this.readTip();
+    if (!tip || tip === building.sha || this.building !== building) return;
+    if (await this.tipContains(building.sha)) return;
+    if (this.building !== building || building.cancelled) return;
+    building.cancelled = true;
+    building.cancel();
+  }
+
+  private async tipContains(sha: string): Promise<boolean> {
+    try {
+      await exec('git', ['-C', this.options.repo, 'merge-base', '--is-ancestor', sha, target], { timeout: gitTimeoutMs });
+      return true;
+    } catch {
+      return false;
     }
   }
 
   private async readTip(): Promise<string | undefined> {
     try {
-      const { stdout } = await exec('git', ['-C', this.options.repo, 'rev-parse', '--verify', `refs/heads/${this.options.branch}`]);
+      const { stdout } = await exec('git', ['-C', this.options.repo, 'rev-parse', '--verify', target], { timeout: gitTimeoutMs });
       const sha = stdout.trim();
       return /^[a-f0-9]{40}$/.test(sha) ? sha : undefined;
     } catch {
@@ -81,29 +158,51 @@ export class CampBuildQueue {
     }
   }
 
-  private async build(sha: string): Promise<string | null> {
-    const { repo, installDir, branch } = this.options;
-    const { stdout: script } = await exec('git', ['-C', repo, 'show', `${sha}:local-build.sh`]);
+  private async build(sha: string, handle: { cancel: () => void; cancelled: boolean }): Promise<string | null> {
+    const { repo, installDir } = this.options;
+    const script = this.options.buildScript
+      ? await this.options.buildScript(sha)
+      : (await exec('git', ['-C', repo, 'show', `${sha}:local-build.sh`], { timeout: gitTimeoutMs })).stdout;
+    const timeoutMs = this.options.buildTimeoutMs ?? defaultBuildTimeoutMs;
     const status = await new Promise<number | null>((resolve, reject) => {
-      const run = inBackgroundPriority('bash', ['-s', '--', 'autobuild', repo, sha, installDir, branch]);
+      const run = inBackgroundPriority('bash', ['-s', '--', 'autobuild', repo, sha, installDir]);
       const child = spawn(run.file, run.args, {
         stdio: ['pipe', 'pipe', 'pipe'],
-        env: { ...process.env, MD_DRY: '' }
+        detached: true,
+        env: { ...process.env, MD_DRY: '', TUNNELMOLE_TELEMETRY: '0' }
       });
+      let timedOut = false;
+      const killGroup = (signal: NodeJS.Signals): void => {
+        try { if (child.pid) process.kill(-child.pid, signal); } catch { /* group already gone */ }
+      };
+      const stop = (): void => {
+        killGroup('SIGTERM');
+        setTimeout(() => killGroup('SIGKILL'), killGraceMs).unref();
+      };
+      handle.cancel = stop;
+      const timer = setTimeout(() => { timedOut = true; stop(); }, timeoutMs);
       let tail = '';
       const collect = (chunk: Buffer): void => { tail = (tail + chunk.toString()).slice(-8192); };
       child.stdout.on('data', collect);
       child.stderr.on('data', collect);
-      child.on('error', reject);
+      child.on('error', (error) => { clearTimeout(timer); reject(error); });
       child.stdin.on('error', (error: NodeJS.ErrnoException) => {
         if (error.code !== 'EPIPE') reject(error);
       });
       child.on('close', (code, signal) => {
-        if (code === 0 || code === 75) resolve(code);
+        clearTimeout(timer);
+        killGroup('SIGKILL');
+        if (handle.cancelled) resolve(exitTipMoved);
+        else if (timedOut) reject(new BuildTimeoutError(`local-build.sh exceeded the ${Math.round(timeoutMs / 1000)}s build bound and was killed\n${tail}`));
+        else if (code === 0 || code === exitTipMoved || code === exitAlreadyInstalled) resolve(code);
         else reject(new Error(`local-build.sh exited with ${code ?? signal}\n${tail}`));
       });
       child.stdin.end(script);
     });
-    return status === 75 ? null : join(installDir, 'builds', `Camp-${sha}.AppImage`);
+    if (status === exitTipMoved || status === exitAlreadyInstalled) {
+      this.options.log({ kind: 'build-skipped', sha, reason: status === exitTipMoved ? 'tip moved' : 'already installed' });
+      return null;
+    }
+    return join(installDir, 'builds', `PokeCamp-${sha}.AppImage`);
   }
 }

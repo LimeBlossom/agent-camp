@@ -118,10 +118,10 @@ test('switch decision: nothing else, another model on the same meter, or everyth
 });
 
 test('nudge suppression: a held agent gets nothing automatic, only a "send now" message', () => {
-  const waits = { hazel: { provider: 'codex', resetAtMs: 1 } };
-  assert.equal(deliveryHeldByLimit(waits, 'hazel', undefined), true);
-  assert.equal(deliveryHeldByLimit(waits, 'hazel', false), true);
-  assert.equal(deliveryHeldByLimit(waits, 'hazel', true), false);
+  const waits = { grookey: { provider: 'codex', resetAtMs: 1 } };
+  assert.equal(deliveryHeldByLimit(waits, 'grookey', undefined), true);
+  assert.equal(deliveryHeldByLimit(waits, 'grookey', false), true);
+  assert.equal(deliveryHeldByLimit(waits, 'grookey', true), false);
   assert.equal(deliveryHeldByLimit(waits, 'other', undefined), false);
   assert.match(limitResumeText('codex'), /codex usage limit has reset/);
 });
@@ -146,7 +146,7 @@ test('agy refusal: a half-printed line, or the text quoted without the warning s
   assert.equal(noId.resetInMs, undefined);
 });
 
-test('Birch on agy-claude with [codex, agy-claude]: the spent panel switches it to codex at 49%', () => {
+test('Bulbasaur on agy-claude with [codex, agy-claude]: the spent panel switches it to codex at 49%', () => {
   const now = 1_790_000_000_000;
   const q = parseAgyQuota(fixture('agy-quota-exhausted.screen.txt'), now);
   const windows = agyPoolWindows(q.pools.find((p) => p.label === 'claude'), now);
@@ -167,7 +167,7 @@ test('the same switch follows from a terminal refusal alone, before any probe', 
   const r = agyRefusal(AGY_PTY);
   const hit = { atMs: now, message: r.message, resetAtMs: now + r.resetInMs };
   const map = {};
-  noteExhaustion(map, 'agy-claude', hitUntil(hit), 'birch', now);
+  noteExhaustion(map, 'agy-claude', hitUntil(hit), 'bulbasaur', now);
   const cands = [{ engine: 'codex', label: 'codex/gpt-6.1-sol' }, { engine: 'agy-claude', label: 'antigravity/Claude Opus 4.6 (Thinking)' }];
   const readings = applyExhaustion({ codex: { percent: 49 }, 'agy-claude': { percent: 3 } }, map, now);
   assert.deepEqual(limitDecision('agy-claude', cands, balanceEngines(cands, readings, now), map, now), { kind: 'switch', index: 0 });

@@ -4,8 +4,6 @@
 
 # Munder Difflin
 
-> **Fork notice.** This is a fork of [Munder Difflin](https://github.com/chaitanyagiri/munder-difflin) by Chaitanya Giri, published under the same MIT License (see `LICENSE`). Upstream owns the original project, art credits (`LICENSE-ASSETS`) and the release and download links below; this repository adds a multi-agent hive harness on top.
-
 ### Agent harness to run an office of your clones
 
 <p>

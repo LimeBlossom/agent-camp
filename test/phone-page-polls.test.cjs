@@ -1,7 +1,7 @@
 'use strict';
 
 // The phone page polls /api/state every 4s. A poll that changed only something off
-// screen (an agent's action while the human reads ASK ME) must not rebuild the cards they are
+// screen (an agent's action while Lime reads ASK ME) must not rebuild the cards he is
 // looking at: a rebuilt <video> stops playing and a rebuilt <img> has no height until
 // it reloads, so the page jumps.
 
@@ -68,6 +68,7 @@ function page(states) {
     main: byId.main,
     async poll() { timer(); await tick(); await tick(); },
     tab(t) { nav.onclick({ target: { closest: () => nav.children.find((b) => b.dataset.tab === t) } }); },
+    cards: () => byId.main.children.filter((n) => n.className === 'card'),
     replies: () => byId.main.all((n) => n.className === 'reply'),
     videos: () => byId.main.all((n) => n.tagName === 'VIDEO'),
   };
@@ -95,7 +96,7 @@ test('a poll that only changes an agent action keeps the ASK ME video element', 
   const [before] = p.videos();
   assert.ok(before, 'the ask renders a video');
   await p.poll();
-  assert.equal(p.main.children.length, 2);
+  assert.equal(p.cards().length, 2);
   assert.equal(p.videos()[0], before, 'same <video> node, so it keeps playing');
 });
 
@@ -103,13 +104,13 @@ test('a new ask is added without rebuilding the cards already on screen', async 
   const asks = [ask('t1', '![clip](/x/a.mp4)')];
   const p = await run([state('x', asks), state('x', [...asks, ask('t3', 'New one?')])]);
   p.tab('ask');
-  const [card] = p.main.children;
+  const [card] = p.cards();
   const video = p.videos()[0];
   await p.poll();
-  assert.equal(p.main.children.length, 2);
-  assert.equal(p.main.children[0], card);
+  assert.equal(p.cards().length, 2);
+  assert.equal(p.cards()[0], card);
   assert.equal(p.videos()[0], video);
-  assert.match(p.main.children[1].textContent, /Card t3/);
+  assert.match(p.cards()[1].textContent, /Card t3/);
 });
 
 test('an answered ask leaves the page and the others stay put', async () => {
@@ -118,7 +119,7 @@ test('an answered ask leaves the page and the others stay put', async () => {
   p.tab('ask');
   const video = p.videos()[0];
   await p.poll();
-  assert.equal(p.main.children.length, 1);
+  assert.equal(p.cards().length, 1);
   assert.equal(p.videos()[0], video);
 });
 

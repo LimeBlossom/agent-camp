@@ -1,0 +1,84 @@
+/** Card-start exploration (card 2479): a throwaway cheap-model helper reads what the card points at and its findings go on the card. */
+import { spawn } from 'node:child_process';
+import { claudeHelperArgv, helperModelForKind, helperStreamOf, type HelperRun, type HelperUsage } from './claudeHelper';
+
+/** Heads the findings on the card's brief; its presence means the card was already explored. */
+export const EXPLORATION_MARKER = 'EXPLORATION (throwaway helper, findings only):';
+/** The longest findings kept on a card; the worker re-reads them every turn. */
+export const EXPLORATION_MAX_CHARS = 4000;
+/** A helper run past this is dropped: the worker starts without findings rather than waiting. */
+export const EXPLORATION_TIMEOUT_MS = 180_000;
+
+/** Runs the helper's claude CLI from Camp's main process, read-only (claudeHelperArgv denies every write tool). */
+export const runHelperCommand: HelperRun = (argv, cwd, opts) => new Promise((resolve, reject) => {
+  const env: NodeJS.ProcessEnv = { ...process.env, DISABLE_AUTOUPDATER: '1' };
+  delete env.ELECTRON_RUN_AS_NODE; delete env.HIVE_SOCK; delete env.CAMP_HOOK_SOCK;
+  const child = spawn(argv.command, argv.args, { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
+  let stdout = '';
+  child.stdout.on('data', (d) => { stdout += String(d); });
+  child.on('error', reject);
+  child.on('close', (code) => resolve({ code, stdout }));
+  const kill = () => { try { child.kill('SIGKILL'); } catch { /* already gone */ } };
+  if (opts?.signal?.aborted) kill();
+  else opts?.signal?.addEventListener('abort', kill, { once: true });
+});
+
+export interface ExplorationCard { id: string; title?: string; description?: string; brief?: string; notes?: string; kind?: string }
+
+/** One card note per failed or timed-out helper run; the notes count the attempts across fresh sessions. */
+export const EXPLORATION_FAILED_NOTE = 'exploration helper failed or timed out';
+/** Helper runs a card gets in all: the first plus one retry, then it starts without exploration. */
+export const EXPLORATION_MAX_ATTEMPTS = 2;
+
+export function explorationFailures(notes: string | undefined): number {
+  return (notes ?? '').split(EXPLORATION_FAILED_NOTE).length - 1;
+}
+
+export function needsExploration(card: ExplorationCard): boolean {
+  return !(card.brief ?? '').includes(EXPLORATION_MARKER) && explorationFailures(card.notes) < EXPLORATION_MAX_ATTEMPTS;
+}
+
+export function explorationTask(card: ExplorationCard): string {
+  const part = (label: string, v?: string) => (v?.trim() ? `\n${label}:\n${v.trim().slice(0, 3000)}` : '');
+  return [
+    'You are a read-only exploration helper for a worker about to start a card. Read the files, prior attempts and history the card points at (code, tests, git log of the files involved) and report ONLY findings the worker needs to start: the files and functions that matter with file:line, how they connect, existing tests, prior attempts or traps. No plan, no code changes, under 3000 characters.',
+    `Card ${card.id}: ${card.title ?? ''}`,
+    part('Description', card.description), part('Brief', card.brief), part('Notes', card.notes)
+  ].join('\n');
+}
+
+export interface ExplorationResult { text: string; model: string; usage?: HelperUsage }
+
+/** After the timeout kills the child, how long to wait for its buffered stdout before giving up on its spend. */
+export const EXPLORATION_KILL_GRACE_MS = 5000;
+
+/** Run the helper; null when it fails with no spend, empty text (with its spend) when it fails or times out. Never throws. */
+export async function exploreCard(o: { card: ExplorationCard; cwd: string; run: HelperRun; timeoutMs?: number }): Promise<ExplorationResult | null> {
+  const model = helperModelForKind(o.card.kind);
+  const argv = claudeHelperArgv({ task: explorationTask(o.card), model, mode: 'read', stream: true });
+  const timers: ReturnType<typeof setTimeout>[] = [];
+  const after = (ms: number) => new Promise<null>((resolve) => { timers.push(setTimeout(() => resolve(null), ms)); });
+  const ac = new AbortController();
+  try {
+    const running = o.run(argv, o.cwd, { signal: ac.signal });
+    running.catch(() => undefined);
+    let out = await Promise.race([running, after(o.timeoutMs ?? EXPLORATION_TIMEOUT_MS)]);
+    if (!out) {
+      // Timed out: kill the child and ledger the turns its stream shows; a zero row still records the killed run.
+      ac.abort();
+      const partial = await Promise.race([running.catch(() => null), after(EXPLORATION_KILL_GRACE_MS)]);
+      const spent = partial ? helperStreamOf(partial.stdout, model).usage : undefined;
+      return { text: '', model, usage: { ...(spent ?? { model, input: 0, output: 0, cacheRead: 0, cacheCreation: 0, usd: 0 }), timedOut: true } };
+    }
+    const { usage, conclusion } = helperStreamOf(out.stdout, model);
+    if (out.code !== 0 || !conclusion.ok) return usage ? { text: '', model, usage } : null;
+    return { text: conclusion.text.trim().slice(0, EXPLORATION_MAX_CHARS), model, usage };
+  } catch { return null; }
+  finally { for (const t of timers) clearTimeout(t); }
+}
+
+/** The card brief after the findings are appended. */
+export function briefWithFindings(brief: string | undefined, text: string): string {
+  const prior = (brief ?? '').trim();
+  return `${prior ? `${prior}\n\n` : ''}${EXPLORATION_MARKER}\n${text}`;
+}

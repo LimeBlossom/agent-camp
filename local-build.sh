@@ -3,10 +3,16 @@
 # MD_CAMP_INSTALL_DIR is set, or rotate the legacy dist directories.
 set -euo pipefail
 
-# Without MD_CAMP_BRANCH (an older app passes no branch) the tip check is skipped.
+# No build waits on a third-party telemetry server (tunnelmole's postinstall POSTs with no timeout).
+export TUNNELMOLE_TELEMETRY=0
+
 tip_is_current() {
-  [ -z "${MD_CAMP_BRANCH:-}" ] ||
-    [ "$(git -C "$MD_CAMP_EXPECT_REPO" rev-parse --verify "refs/heads/$MD_CAMP_BRANCH")" = "$MD_BUILD_SHA" ]
+  [ "$(git -C "$MD_CAMP_EXPECT_REPO" rev-parse --verify refs/heads/lime/local)" = "$MD_BUILD_SHA" ]
+}
+
+# A finished build installs while lime/local still contains it: merges land faster than a loaded box builds.
+tip_contains_build() {
+  git -C "$MD_CAMP_EXPECT_REPO" merge-base --is-ancestor "$MD_BUILD_SHA" refs/heads/lime/local
 }
 
 managed_swap() (
@@ -40,7 +46,7 @@ if (asar.extractFile(archive, 'out/camp-build-sha').toString().trim() !== sha) {
 }
 JS
 
-  image="$install/builds/Camp-$sha.AppImage"
+  image="$install/builds/PokeCamp-$sha.AppImage"
   current="$install/current.AppImage"
   previous=$(realpath -e -- "$current" 2>/dev/null || true)
   if [ -e "$current" ] && [ ! -L "$current" ]; then
@@ -48,7 +54,7 @@ JS
     return 2
   fi
   ln -s -- "$image" "$swap_work/current.AppImage"
-  if [ -n "${MD_CAMP_EXPECT_REPO:-}" ] && ! tip_is_current; then
+  if [ -n "${MD_CAMP_EXPECT_REPO:-}" ] && ! tip_contains_build; then
     return 75
   fi
   mv -Tf -- "$swap_work/image.AppImage" "$image"
@@ -61,7 +67,7 @@ JS
   # Protect the previous launcher target even when it is older than other builds.
   while IFS= read -r -d '' file; do
     name=${file##*/}
-    [[ $name =~ ^Camp-[a-f0-9]{40}\.AppImage$ ]] || continue
+    [[ $name =~ ^PokeCamp-[a-f0-9]{40}\.AppImage$ ]] || continue
     [ "$file" != "$image" ] && [ "$file" != "$previous" ] || continue
     if [ "$keep" -lt 3 ]; then
       keep=$((keep + 1))
@@ -73,21 +79,26 @@ JS
 )
 
 autobuild() {
-  [ "$#" -eq 3 ] || [ "$#" -eq 4 ] || { echo "usage: local-build.sh autobuild REPO SHA INSTALL_DIR [BRANCH]" >&2; exit 2; }
-  export MD_CAMP_EXPECT_REPO=$1 MD_BUILD_SHA=$2 MD_CAMP_INSTALL_DIR=$3 MD_CAMP_BRANCH=${4:-}
-  [[ $MD_BUILD_SHA =~ ^[a-f0-9]{40}$ ]] || exit 2
+  [ "$#" -eq 3 ] || { echo "usage: local-build.sh autobuild REPO SHA INSTALL_DIR" >&2; exit 2; }
+  export MD_CAMP_EXPECT_REPO=$1 MD_BUILD_SHA=$2 MD_CAMP_INSTALL_DIR=$3
+  # INSTALL_DIR is the repo-level install root (the script appends builds/); <root>/builds would nest builds/builds.
+  [ "$(basename -- "${3%/}")" != builds ] || { echo "local-build: INSTALL_DIR must be the install root, not its builds/ folder: $3" >&2; exit 2; }
+  [[ $MD_BUILD_SHA =~ ^[a-f0-9]{4,40}$ ]] || { echo "local-build: SHA must be 4-40 lowercase hex digits: $MD_BUILD_SHA" >&2; exit 2; }
   mkdir -p -- "$MD_CAMP_INSTALL_DIR"
   export MD_CAMP_INSTALL_DIR
   MD_CAMP_INSTALL_DIR=$(realpath -- "$MD_CAMP_INSTALL_DIR")
   MD_CAMP_EXPECT_REPO=$(realpath -- "$MD_CAMP_EXPECT_REPO")
+  MD_BUILD_SHA=$(git -C "$MD_CAMP_EXPECT_REPO" rev-parse --verify --quiet "$MD_BUILD_SHA^{commit}") ||
+    { echo "local-build: no commit in $MD_CAMP_EXPECT_REPO matches SHA $2" >&2; exit 2; }
+  export MD_BUILD_SHA
   exec 9>"$MD_CAMP_INSTALL_DIR/.build.lock"
   flock 9
   tip_is_current || exit 75
   local current
   current=$(realpath -e -- "$MD_CAMP_INSTALL_DIR/current.AppImage" 2>/dev/null || true)
-  [ "$current" != "$MD_CAMP_INSTALL_DIR/builds/Camp-$MD_BUILD_SHA.AppImage" ] || exit 75
+  [ "$current" != "$MD_CAMP_INSTALL_DIR/builds/PokeCamp-$MD_BUILD_SHA.AppImage" ] || exit 76
 
-  MD_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/camp-build.XXXXXXXX")
+  MD_ROOT=$(mktemp -d "${TMPDIR:-/tmp}/pokecamp-build.XXXXXXXX")
   export MD_ROOT MD_CAMP_LOCK_HELD=1
   trap 'rm -rf -- "$MD_ROOT"' EXIT
   git -C "$MD_CAMP_EXPECT_REPO" archive "$MD_BUILD_SHA" | tar -x -C "$MD_ROOT"
@@ -99,7 +110,7 @@ autobuild() {
 
 running() {
   [ -n "${MD_RUNNING:-}" ] && return $((1 - MD_RUNNING))
-  pgrep -f '[.]mount_[^/]*/(munder-difflin|camp)' >/dev/null
+  pgrep -f '[.]mount_[^/]*/(munder-difflin|poke-camp)' >/dev/null
 }
 
 if [ "${1:-}" = autobuild ]; then
@@ -121,7 +132,7 @@ case ${1:-} in
     run() { if [ -n "${MD_DRY:-}" ]; then echo "$*"; else "$@"; fi; }
     config=(--config electron-builder.local.yml)
     if [ -n "${MD_BUILD_SHA:-}" ]; then
-      [[ $MD_BUILD_SHA =~ ^[a-f0-9]{40}$ ]] || exit 2
+      [[ $MD_BUILD_SHA =~ ^[a-f0-9]{40}$ ]] || { echo "local-build: build SHA must be the full 40-character commit: $MD_BUILD_SHA" >&2; exit 2; }
       config=(--config electron-builder.camp.yml)
     fi
     run npm run typecheck

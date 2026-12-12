@@ -1,5 +1,7 @@
 'use strict';
 
+require('../test-support/fixture-identity.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -9,15 +11,10 @@ const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
-// Project validation reads <hive>/projects.json; give it a known board instead of the ambient hive.
-const projectsHive = fs.mkdtempSync(path.join(os.tmpdir(), 'md-mcp-projects-'));
-fs.writeFileSync(path.join(projectsHive, 'projects.json'), JSON.stringify(['Camp', 'Alpha', 'GammaGame']));
-process.env.HIVE_ROOT = projectsHive;
-process.on('exit', () => rmTree(projectsHive));
-
 const {
-  validateAskHumanQuestion,
+  validateAskLimeQuestion,
   copyAndEmbedImages,
+  askLime,
   askHuman,
   createCard,
   patchCard,
@@ -30,7 +27,7 @@ const {
   handleCampMcpCall
 } = loadTs('src/main/campTools.ts');
 
-test('validateAskHumanQuestion refuses an ask that points at media elsewhere', () => {
+test('validateAskLimeQuestion refuses an ask that points at media elsewhere', () => {
   const pointers = [
     'Stills and video are in the previous question on this card.',
     'See the earlier question for the clip.',
@@ -38,46 +35,219 @@ test('validateAskHumanQuestion refuses an ask that points at media elsewhere', (
     'Look at the last ask for the video.'
   ];
   for (const p of pointers) {
-    const res = validateAskHumanQuestion(`**Which look?**\n\n${p}\n\n- A\n- B`);
+    const res = validateAskLimeQuestion(`**Which look?**\n\n${p}\n\n- A\n- B`);
     assert.equal(res.valid, false, p);
     assert.match(res.error, /embed/i);
   }
-  const own = validateAskHumanQuestion('**Which look?**\n\nSame as the previous question.\n\n![a](/x/a.png)');
+  const own = validateAskLimeQuestion('**Which look?**\n\nSame as the previous question.\n\n![a](/x/a.png)');
   assert.equal(own.valid, true);
-  const withMedia = validateAskHumanQuestion('**Which look?**\n\nSee the previous question.', true);
+  const withMedia = validateAskLimeQuestion('**Which look?**\n\nSee the previous question.', true);
   assert.equal(withMedia.valid, true);
-  const plain = validateAskHumanQuestion('**Pick one?**\n\nThe above plan is fine.');
+  const plain = validateAskLimeQuestion('**Pick one?**\n\nThe above plan is fine.');
   assert.equal(plain.valid, true);
 });
 
-test('validateAskHumanQuestion enforces bold first sentence and under ~700 char length', () => {
+test('validateAskLimeQuestion enforces bold first sentence and under ~700 char length', () => {
   // Valid ask
   const validAsk = '**Which button color should we use for the primary CTA?**\n\n- Option A: Coral (`#FF6B6B`)\n- Option B: Amber (`#F59E0B`)';
-  const res1 = validateAskHumanQuestion(validAsk);
+  const res1 = validateAskLimeQuestion(validAsk);
   assert.equal(res1.valid, true);
 
   // Missing bold opener
   const noBold = 'Which button color should we use for the primary CTA?\n\n- Option A: Coral';
-  const res2 = validateAskHumanQuestion(noBold);
+  const res2 = validateAskLimeQuestion(noBold);
   assert.equal(res2.valid, false);
   assert.match(res2.error, /bold/i, 'Error must indicate first sentence must be bold');
 
   // Too long (> 700 chars)
   const longAsk = '**Which approach do you prefer?**\n\n' + 'A'.repeat(750);
-  const res3 = validateAskHumanQuestion(longAsk);
+  const res3 = validateAskLimeQuestion(longAsk);
   assert.equal(res3.valid, false);
   assert.match(res3.error, /700|too long|short/i, 'Error must indicate ask is too long');
 
   // Empty question
-  const emptyRes = validateAskHumanQuestion('   ');
+  const emptyRes = validateAskLimeQuestion('   ');
   assert.equal(emptyRes.valid, false);
+});
+
+test('validateAskLimeQuestion refuses a gap line and names it, so the worker fixes it', () => {
+  const gaps = [
+    'Not checked: the merged build on Android.',
+    '- Not verified: the fix on the phone layout',
+    '**Untested:** the migration path for old saves.',
+    '1. Untested: the empty-state copy',
+    '* **Not checked**: whether the tooltip clips at 4K'
+  ];
+  for (const line of gaps) {
+    const q = `**Merge the branch?**\n\nTests pass.\n\n${line}\n\n- Merge\n- Hold`;
+    const res = validateAskLimeQuestion(q);
+    assert.equal(res.valid, false, line);
+    assert.match(res.error, /unchecked gap/i, line);
+    assert.ok(res.error.includes(line.trim()), `error must name the line: ${line}`);
+    assert.match(res.error, /worker/i, line);
+  }
+  const mid = validateAskLimeQuestion('**Merge the branch?**\n\nThe build was not checked on Android.\n\n- Merge\n- Hold');
+  assert.equal(mid.valid, true, 'a gap word mid-sentence is prose, not a gap line');
+});
+
+test('validateAskLimeQuestion allows a gap only Lime can check, when it carries a reason', () => {
+  const escaped = validateAskLimeQuestion('**Keep the new hue?**\n\nOnly Lime can check: whether the teal reads as calm on his monitor.\n\n- Keep\n- Revert');
+  assert.equal(escaped.valid, true);
+  const bulleted = validateAskLimeQuestion('**Keep the new hue?**\n\n- **Only Lime can check:** the teal on his own display.\n\n- Keep\n- Revert');
+  assert.equal(bulleted.valid, true);
+  const noReason = validateAskLimeQuestion('**Keep the new hue?**\n\nOnly Lime can check:\n\n- Keep\n- Revert');
+  assert.equal(noReason.valid, false, 'the escape needs a reason after the colon');
+  assert.match(noReason.error, /reason/i);
+});
+
+const ASK_OPTS = '\n\n- Keep\n- Hold';
+
+test('gap label behind a prefix is still refused (blockquote, checkbox, emoji, italics, numbered)', () => {
+  const lines = [
+    '> Not checked: Android build.',
+    '- [ ] Not checked: Android build.',
+    '- [x] Untested: Android build.',
+    'Still not checked: Android build.',
+    'Gap - not checked: Android build.',
+    '⚠️ Not checked: Android build.',
+    '_Not checked: Android build._',
+    '*Not checked: Android build.*',
+    '- __Not checked:__ Android build.',
+    '1) Not checked: Android build.',
+    '2. > Untested: Android build.'
+  ];
+  for (const line of lines) {
+    const res = validateAskLimeQuestion(`**Merge?**\n\n${line}${ASK_OPTS}`);
+    assert.equal(res.valid, false, line);
+    assert.match(res.error, /unchecked gap/i, line);
+  }
+  const repro = validateAskLimeQuestion('**Merge?**\n\n> Not checked: Android build.\n\n- Merge\n- Hold');
+  assert.equal(repro.valid, false, 'the blockquote gap that used to pass');
+});
+
+test('gap label: the colon after the phrase, inside or outside bold, is what makes it a gap', () => {
+  const lines = [
+    '**Not checked:** Android build.',
+    '**Not checked**: Android build.',
+    '**Untested**: Android build.',
+    '__Untested__: Android build.'
+  ];
+  for (const line of lines) {
+    const res = validateAskLimeQuestion(`**Merge?**\n\n${line}${ASK_OPTS}`);
+    assert.equal(res.valid, false, line);
+    assert.match(res.error, /unchecked gap/i, line);
+  }
+});
+
+test('gap words that open an ordinary sentence are prose, not a gap label', () => {
+  const prose = [
+    'Untested code paths were removed.',
+    '- Untested, merge anyway',
+    '- Still untested paths were removed.',
+    'Not checked out the branch yet, so the diff stands.',
+    'Not verified against the old save file on device.',
+    'Gap analysis: the merge is clean.'
+  ];
+  for (const line of prose) {
+    const res = validateAskLimeQuestion(`**Merge?**\n\n${line}${ASK_OPTS}`);
+    assert.equal(res.valid, true, line);
+  }
+});
+
+test('lines inside a fenced code block are not scanned', () => {
+  const backtick = validateAskLimeQuestion('**Show the log?**\n\n```\nNot checked: this is a log line\n```\n\n- Show\n- Hide');
+  assert.equal(backtick.valid, true, 'a gap-shaped line inside ``` is code, not a claim');
+  const tilde = validateAskLimeQuestion('**Show the log?**\n\n~~~text\nUntested: fixture row\n~~~\n\n- Show\n- Hide');
+  assert.equal(tilde.valid, true, 'a gap-shaped line inside ~~~ is code too');
+  const after = validateAskLimeQuestion('**Merge?**\n\n```\nlog\n```\n\nNot checked: Android build.\n\n- Merge\n- Hold');
+  assert.equal(after.valid, false, 'a gap after the fence is still refused');
+  const escapeInFence = validateAskLimeQuestion('**Show the log?**\n\n```\nOnly Lime can check:\n```\n\n- Show\n- Hide');
+  assert.equal(escapeInFence.valid, true, 'an escape-shaped line inside a fence needs no reason');
+});
+
+test('escape colon placement matches the gap colon: inside or outside the bold', () => {
+  const ok = [
+    '**Only Lime can check**: the teal on his monitor.',
+    '**Only Lime can check:** the teal on his monitor.',
+    '- **Only Lime can check**: the teal on his monitor.',
+    '__Only Lime can check__: the teal on his monitor.',
+    '1) **Only Lime can check**: the teal on his monitor.'
+  ];
+  for (const line of ok) {
+    assert.equal(validateAskLimeQuestion(`**Keep the hue?**\n\n${line}${ASK_OPTS}`).valid, true, line);
+  }
+  const noReason = [
+    '**Only Lime can check**:',
+    '**Only Lime can check:**',
+    '__Only Lime can check:__',
+    '1) **Only Lime can check**:'
+  ];
+  for (const line of noReason) {
+    const res = validateAskLimeQuestion(`**Keep the hue?**\n\n${line}${ASK_OPTS}`);
+    assert.equal(res.valid, false, line);
+    assert.match(res.error, /reason/i, line);
+  }
+});
+
+test('escape reason must sit on the escape line (decided: a reason on the next line is refused)', () => {
+  const sameLine = validateAskLimeQuestion('**Keep the hue?**\n\nOnly Lime can check: the teal on his monitor.' + ASK_OPTS);
+  assert.equal(sameLine.valid, true);
+  const nextLine = validateAskLimeQuestion('**Keep the hue?**\n\nOnly Lime can check:\nthe teal on his monitor.' + ASK_OPTS);
+  assert.equal(nextLine.valid, false, 'the label line carries its reason; a following line does not count');
+  assert.match(nextLine.error, /reason/i);
+});
+
+test('CRLF line endings are scanned the same as LF', () => {
+  const gap = validateAskLimeQuestion('**Merge?**\r\n\r\nNot checked: Android build.\r\n\r\n- Merge\r\n- Hold');
+  assert.equal(gap.valid, false);
+  assert.match(gap.error, /unchecked gap/i);
+  const escaped = validateAskLimeQuestion('**Keep the hue?**\r\n\r\nOnly Lime can check: the teal on his monitor.\r\n\r\n- Keep\r\n- Hold');
+  assert.equal(escaped.valid, true);
+  const noReason = validateAskLimeQuestion('**Keep the hue?**\r\n\r\nOnly Lime can check:\r\n\r\n- Keep\r\n- Hold');
+  assert.equal(noReason.valid, false);
+  assert.match(noReason.error, /reason/i);
+});
+
+test('a gap next to a valid escape is still refused, and named', () => {
+  const q = '**Keep the hue?**\n\nOnly Lime can check: the teal on his monitor.\n\nNot checked: the Android build.\n\n- Keep\n- Revert';
+  const res = validateAskLimeQuestion(q);
+  assert.equal(res.valid, false);
+  assert.match(res.error, /unchecked gap/i);
+  assert.ok(res.error.includes('Not checked: the Android build.'));
+});
+
+test('__bold__ markers around the escape and the gap label', () => {
+  assert.equal(validateAskLimeQuestion('**Keep the hue?**\n\n__Only Lime can check__: the teal.' + ASK_OPTS).valid, true);
+  const noReason = validateAskLimeQuestion('**Keep the hue?**\n\n__Only Lime can check:__' + ASK_OPTS);
+  assert.equal(noReason.valid, false);
+  assert.match(noReason.error, /reason/i);
+  const gap = validateAskLimeQuestion('**Merge?**\n\n- __Not checked__: Android build.' + ASK_OPTS);
+  assert.equal(gap.valid, false);
+  assert.match(gap.error, /unchecked gap/i);
+});
+
+test('numbered 1) lists: a gap is refused, an escape with a reason passes, prose passes', () => {
+  assert.equal(validateAskLimeQuestion('**Merge?**\n\n1) Not checked: Android build.' + ASK_OPTS).valid, false);
+  assert.equal(validateAskLimeQuestion('**Keep the hue?**\n\n1) **Only Lime can check**: the teal.' + ASK_OPTS).valid, true);
+  assert.equal(validateAskLimeQuestion('**Merge?**\n\n1) Untested code paths were removed.' + ASK_OPTS).valid, true);
+});
+
+test('createCard refuses a question_md with a gap line too', () => {
+  const res = createCard({
+    title: 'Merge?', assignee: 'charmander-xyz', project: 'PokeCamp',
+    questionMd: '**Merge the branch?**\n\nNot checked: the save migration.\n\n- Merge\n- Hold',
+    answers: ['Merge', 'Hold'],
+    outboxDir: '/tmp/no-outbox', writeFileFn: () => {}
+  });
+  assert.equal(res.ok, false);
+  assert.match(res.error, /unchecked gap/i);
 });
 
 test('copyAndEmbedImages copies files to hive/agents/<id>/shots and embeds markdown images and backticked video paths', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-camp-tools-'));
   try {
     const hiveRoot = path.join(tmpDir, 'hive');
-    const agentId = 'quince-mvnvoaig';
+    const agentId = 'quaxly-mvnvoaig';
     const shotsDir = path.join(hiveRoot, 'agents', agentId, 'shots');
 
     // Create a dummy source screenshot and video
@@ -115,11 +285,44 @@ test('copyAndEmbedImages copies files to hive/agents/<id>/shots and embeds markd
   }
 });
 
-test('askHuman generates status: blocked and humanQAAppend task-patch with images and videos', () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-ask-human-'));
+test('copyAndEmbedImages keeps each attachment\'s bytes when basenames collide, in one call and across calls', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-shot-collide-'));
   try {
     const hiveRoot = path.join(tmpDir, 'hive');
-    const agentId = 'quince-mvnvoaig';
+    const agentId = 'astra-test';
+    const write = (dir, name, bytes) => { fs.mkdirSync(path.join(tmpDir, dir), { recursive: true }); const p = path.join(tmpDir, dir, name); fs.writeFileSync(p, bytes); return p; };
+    const a = write('research-a', 'form-before-after.png', 'astra-bytes');
+    const b = write('research-b', 'form-before-after.png', 'charmander-bytes');
+    const va = write('research-a', 'clip.mp4', 'video-a');
+    const vb = write('research-b', 'clip.mp4', 'video-b');
+    const embedded = (md) => [...md.matchAll(/!\[[^\]]*\]\(([^)]+)\)|`([^`]+)`/g)].map((m) => m[1] ?? m[2]);
+
+    const first = copyAndEmbedImages({ hiveRoot, agentId, questionMd: '**Which?**', images: [a, b], videos: [va, vb] });
+    const paths = embedded(first.formattedMd);
+    assert.equal(paths.length, 4);
+    assert.equal(new Set(paths).size, 4, 'each attachment must get its own file');
+    assert.deepEqual(paths.map((p) => fs.readFileSync(p, 'utf8')), ['astra-bytes', 'charmander-bytes', 'video-a', 'video-b']);
+
+    // A later ask reuses the name with new bytes: the open ask's shot must survive.
+    const c = write('research-c', 'form-before-after.png', 'third-bytes');
+    const second = copyAndEmbedImages({ hiveRoot, agentId, questionMd: '**Again?**', images: [c] });
+    const [p3] = embedded(second.formattedMd);
+    assert.equal(fs.readFileSync(p3, 'utf8'), 'third-bytes');
+    assert.deepEqual(paths.map((p) => fs.readFileSync(p, 'utf8')), ['astra-bytes', 'charmander-bytes', 'video-a', 'video-b'], 'an older ask\'s shots must not be overwritten');
+
+    // Re-asking with the identical file reuses its shot rather than piling up copies.
+    const again = copyAndEmbedImages({ hiveRoot, agentId, questionMd: '**Once more?**', images: [a] });
+    assert.deepEqual(embedded(again.formattedMd), [paths[0]]);
+  } finally {
+    rmTree(tmpDir);
+  }
+});
+
+test('askLime generates status: blocked and humanQAAppend task-patch with images and videos', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-ask-lime-'));
+  try {
+    const hiveRoot = path.join(tmpDir, 'hive');
+    const agentId = 'quaxly-mvnvoaig';
     const outboxDir = path.join(tmpDir, 'outbox');
     fs.mkdirSync(outboxDir, { recursive: true });
 
@@ -129,7 +332,7 @@ test('askHuman generates status: blocked and humanQAAppend task-patch with image
     fs.writeFileSync(srcVideo, Buffer.from('fake-video-mp4'));
 
     const question = '**Should the overlay darken the background?**\n\n- Option 1: 50% black\n- Option 2: 70% blur';
-    const res = askHuman({
+    const res = askLime({
       kind: 'decision',
       answers: ['Option 1', 'Option 2'],
       hiveRoot,
@@ -146,7 +349,7 @@ test('askHuman generates status: blocked and humanQAAppend task-patch with image
     assert.equal(res.patchPayload.to, 'harness');
     assert.equal(res.patchPayload.act, 'task-patch');
     assert.equal(res.patchPayload.body.id, 'camp-feedback-board');
-    assert.equal(res.patchPayload.body.status, 'blocked');
+    assert.equal(res.patchPayload.body.status, undefined);
     assert.ok(res.patchPayload.body.humanQAAppend, 'Must set humanQAAppend');
     assert.ok(res.patchPayload.body.humanQAAppend.q.includes('overlay.png'), 'Question must embed image');
     assert.ok(res.patchPayload.body.humanQAAppend.q.includes('`' + path.join(hiveRoot, 'agents', agentId, 'shots', 'preview.mp4') + '`'), 'Question must embed backticked video');
@@ -155,7 +358,7 @@ test('askHuman generates status: blocked and humanQAAppend task-patch with image
     assert.ok(res.outboxPath && fs.existsSync(res.outboxPath), 'Outbox patch file must be written');
     const written = JSON.parse(fs.readFileSync(res.outboxPath, 'utf8'));
     assert.equal(written.body.id, 'camp-feedback-board');
-    assert.equal(written.body.status, 'blocked');
+    assert.equal(written.body.status, undefined);
   } finally {
     rmTree(tmpDir);
   }
@@ -170,7 +373,7 @@ test('createCard enforces required assignee and valid project from VALID_PROJECT
     // Missing assignee
     const missingAssignee = createCard({
       title: 'Fix health bar jitter',
-      project: 'Camp',
+      project: 'PokeCamp',
       outboxDir
     });
     assert.equal(missingAssignee.ok, false);
@@ -179,7 +382,7 @@ test('createCard enforces required assignee and valid project from VALID_PROJECT
     // Missing project
     const missingProject = createCard({
       title: 'Fix health bar jitter',
-      assignee: 'cedar-xyz',
+      assignee: 'charmander-xyz',
       outboxDir
     });
     assert.equal(missingProject.ok, false);
@@ -189,7 +392,7 @@ test('createCard enforces required assignee and valid project from VALID_PROJECT
     const invalidProject = createCard({
       title: 'Fix health bar jitter',
       project: 'InvalidProjectName',
-      assignee: 'cedar-xyz',
+      assignee: 'charmander-xyz',
       outboxDir
     });
     assert.equal(invalidProject.ok, false);
@@ -199,9 +402,9 @@ test('createCard enforces required assignee and valid project from VALID_PROJECT
     const res = createCard({
       title: 'Fix health bar jitter on boss encounter',
       description: 'Clamp interpolation delta time when frame rate drops',
-      project: 'Camp',
+      project: 'PokeCamp',
       priority: 'high',
-      assignee: 'cedar-xyz',
+      assignee: 'charmander-xyz',
       difficulty: 'normal',
       outboxDir
     });
@@ -211,8 +414,8 @@ test('createCard enforces required assignee and valid project from VALID_PROJECT
     assert.equal(res.createPayload.to, 'harness');
     assert.equal(res.createPayload.act, 'task-create');
     assert.equal(res.createPayload.body.title, 'Fix health bar jitter on boss encounter');
-    assert.equal(res.createPayload.body.project, 'Camp');
-    assert.equal(res.createPayload.body.assignee, 'cedar-xyz');
+    assert.equal(res.createPayload.body.project, 'PokeCamp');
+    assert.equal(res.createPayload.body.assignee, 'charmander-xyz');
     assert.equal(res.createPayload.body.priority, 'high');
 
     assert.ok(res.outboxPath && fs.existsSync(res.outboxPath), 'Outbox create file must be written');
@@ -237,7 +440,7 @@ test('patchCard validates project and prevents clearing assignee', () => {
 
     // Invalid project
     const invalidProj = patchCard({
-      id: 'gamma-123',
+      id: 'hoho-123',
       project: 'BadProject',
       outboxDir
     });
@@ -246,7 +449,7 @@ test('patchCard validates project and prevents clearing assignee', () => {
 
     // Clearing assignee
     const clearedAssignee = patchCard({
-      id: 'gamma-123',
+      id: 'hoho-123',
       assignee: '',
       outboxDir
     });
@@ -255,18 +458,18 @@ test('patchCard validates project and prevents clearing assignee', () => {
 
     // Valid patch
     const res = patchCard({
-      id: 'gamma-123',
+      id: 'hoho-123',
       status: 'doing',
-      project: 'GammaGame',
+      project: 'HoverboardHostile',
       notesAppend: 'Investigating jump curves',
       outboxDir
     });
     assert.equal(res.ok, true);
     assert.equal(res.patchPayload.to, 'harness');
     assert.equal(res.patchPayload.act, 'task-patch');
-    assert.equal(res.patchPayload.body.id, 'gamma-123');
+    assert.equal(res.patchPayload.body.id, 'hoho-123');
     assert.equal(res.patchPayload.body.status, 'doing');
-    assert.equal(res.patchPayload.body.project, 'GammaGame');
+    assert.equal(res.patchPayload.body.project, 'HoverboardHostile');
     assert.equal(res.patchPayload.body.notesAppend, 'Investigating jump curves');
     assert.ok(res.outboxPath && fs.existsSync(res.outboxPath));
   } finally {
@@ -279,6 +482,7 @@ test('dispatchTask writes contract into card description/brief and sends NO dire
   try {
     const outboxDir = path.join(tmpDir, 'outbox');
     fs.mkdirSync(outboxDir, { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'projects.json'), JSON.stringify([{ name: 'WWR', repo: null }, { name: 'PokeCamp', repo: null }]));
 
     const contractObj = {
       objective: 'Add pulse bloom',
@@ -291,15 +495,16 @@ test('dispatchTask writes contract into card description/brief and sends NO dire
     const newCard = {
       id: 'mana-vein-bloom',
       title: 'Add pulse bloom to mana veins',
-      project: 'Alpha',
+      project: 'WWR',
       priority: 'medium'
     };
 
     const res = dispatchTask({
       card: newCard,
-      assignee: 'cedar-xyz',
+      assignee: 'charmander-xyz',
       contract: contractObj,
-      project: 'Alpha',
+      project: 'WWR',
+      hiveRoot: tmpDir,
       outboxDir
     });
 
@@ -310,8 +515,8 @@ test('dispatchTask writes contract into card description/brief and sends NO dire
     assert.equal(res.actions[0].kind, 'create');
     assert.equal(res.actions[0].payload.to, 'harness');
     assert.equal(res.actions[0].payload.act, 'task-create');
-    assert.equal(res.actions[0].payload.body.assignee, 'cedar-xyz');
-    assert.equal(res.actions[0].payload.body.project, 'Alpha');
+    assert.equal(res.actions[0].payload.body.assignee, 'charmander-xyz');
+    assert.equal(res.actions[0].payload.body.project, 'WWR');
     assert.ok(res.actions[0].payload.body.brief.includes('OBJECTIVE'), 'brief must contain contract');
     assert.ok(res.actions[0].payload.body.description.includes('OBJECTIVE'), 'description must contain contract');
 
@@ -324,16 +529,17 @@ test('dispatchTask writes contract into card description/brief and sends NO dire
     // Dispatch existing card ID
     const res2 = dispatchTask({
       card: 'existing-card-456',
-      assignee: 'birch-abc',
+      assignee: 'bulbasaur-abc',
       contract: '(1) OBJECTIVE: Rebake maps\n(2) OUTPUT: Prefabs\n(3) TOOLS: Unity\n(4) BOUNDARIES: No scene edits',
-      project: 'Camp',
+      project: 'PokeCamp',
+      hiveRoot: tmpDir,
       outboxDir
     });
     assert.equal(res2.ok, true);
     assert.equal(res2.actions.length, 1);
     assert.equal(res2.actions[0].kind, 'patch');
     assert.equal(res2.actions[0].payload.act, 'task-patch');
-    assert.equal(res2.actions[0].payload.body.assignee, 'birch-abc');
+    assert.equal(res2.actions[0].payload.body.assignee, 'bulbasaur-abc');
     assert.equal(res2.actions[0].payload.body.brief, '(1) OBJECTIVE: Rebake maps\n(2) OUTPUT: Prefabs\n(3) TOOLS: Unity\n(4) BOUNDARIES: No scene edits');
   } finally {
     rmTree(tmpDir);
@@ -362,14 +568,14 @@ test('sendMsg writes outbox JSON, refuses "scheduler", and refuses reply to info
     fs.writeFileSync(path.join(inboxDoneDir, 'done-msg-2.json'), JSON.stringify({
       id: 'done-msg-2',
       act: 'done',
-      from: 'quince-mvnvoaig',
+      from: 'quaxly-mvnvoaig',
       subject: 'tests done',
       body: 'commit 12345'
     }));
     fs.writeFileSync(path.join(inboxDir, 'request-msg-3.json'), JSON.stringify({
       id: 'request-msg-3',
       act: 'request',
-      from: 'birch-abc',
+      from: 'bulbasaur-abc',
       subject: 'clarification needed',
       body: 'which prefab to bake?'
     }));
@@ -405,7 +611,7 @@ test('sendMsg writes outbox JSON, refuses "scheduler", and refuses reply to info
 
     // 3. Refuse reply to done
     const resDone = sendMsg({
-      to: 'quince-mvnvoaig',
+      to: 'quaxly-mvnvoaig',
       act: 'inform',
       subject: 'Re: tests done',
       body: 'acknowledged',
@@ -420,7 +626,7 @@ test('sendMsg writes outbox JSON, refuses "scheduler", and refuses reply to info
 
     // 4. Valid reply to request
     const resValid = sendMsg({
-      to: 'birch-abc',
+      to: 'bulbasaur-abc',
       act: 'inform',
       subject: 'Re: clarification needed',
       body: 'Bake Prefab A',
@@ -431,7 +637,7 @@ test('sendMsg writes outbox JSON, refuses "scheduler", and refuses reply to info
       inboxDir
     });
     assert.equal(resValid.ok, true);
-    assert.equal(resValid.payload.to, 'birch-abc');
+    assert.equal(resValid.payload.to, 'bulbasaur-abc');
     assert.equal(resValid.payload.in_reply_to, 'request-msg-3');
     assert.ok(resValid.outboxPath && fs.existsSync(resValid.outboxPath));
   } finally {
@@ -445,22 +651,22 @@ test('floorSummary returns compact roster and open cards in a few hundred tokens
     const hiveRoot = tmpDir;
     fs.writeFileSync(path.join(hiveRoot, 'fleet.json'), JSON.stringify({
       agents: [
-        { id: 'god', name: 'Maple', role: 'orchestrator (boss)', status: 'idle', dormant: false, model: 'claude-opus-5-5[1m]', breaker: 'healthy', inboxBacklog: 1 },
-        { id: 'worker-1', name: 'Cedar', role: 'gameplay code', status: 'busy', dormant: false, model: 'codex', breaker: 'healthy', inboxBacklog: 0 },
-        { id: 'worker-2', name: 'Birch', role: 'level design', status: 'idle', dormant: true, model: 'claude-haiku', breaker: 'healthy', inboxBacklog: 0 }
+        { id: 'god', name: 'Pikachu', role: 'orchestrator (boss)', status: 'idle', dormant: false, model: 'claude-opus-5-5[1m]', breaker: 'healthy', inboxBacklog: 1 },
+        { id: 'worker-1', name: 'Charmander', role: 'gameplay code', status: 'busy', dormant: false, model: 'codex', breaker: 'healthy', inboxBacklog: 0 },
+        { id: 'worker-2', name: 'Bulbasaur', role: 'level design', status: 'idle', dormant: true, model: 'claude-haiku', breaker: 'healthy', inboxBacklog: 0 }
       ]
     }));
     fs.writeFileSync(path.join(hiveRoot, 'registry.json'), JSON.stringify({
       agents: {
-        god: { id: 'god', name: 'Maple', role: 'orchestrator (boss)' },
-        'worker-1': { id: 'worker-1', name: 'Cedar', role: 'gameplay code' },
-        'worker-2': { id: 'worker-2', name: 'Birch', role: 'level design' }
+        god: { id: 'god', name: 'Pikachu', role: 'orchestrator (boss)' },
+        'worker-1': { id: 'worker-1', name: 'Charmander', role: 'gameplay code' },
+        'worker-2': { id: 'worker-2', name: 'Bulbasaur', role: 'level design' }
       }
     }));
     fs.writeFileSync(path.join(hiveRoot, 'tasks.json'), JSON.stringify({
       tasks: [
-        { id: 'card-1', title: 'Fix bug', status: 'doing', project: 'Camp', assignee: 'worker-1' },
-        { id: 'card-2', title: 'Add feature', status: 'todo', project: 'Alpha', assignee: 'worker-2' },
+        { id: 'card-1', title: 'Fix bug', status: 'doing', project: 'PokeCamp', assignee: 'worker-1' },
+        { id: 'card-2', title: 'Add feature', status: 'todo', project: 'WWR', assignee: 'worker-2' },
         { id: 'card-3', title: 'Old completed task', status: 'done', project: 'Studio', assignee: 'worker-1' }
       ]
     }));
@@ -468,9 +674,9 @@ test('floorSummary returns compact roster and open cards in a few hundred tokens
     const res = floorSummary({ hiveRoot });
     assert.equal(res.ok, true);
     assert.ok(typeof res.summary === 'string');
-    assert.ok(res.summary.includes('Maple'));
-    assert.ok(res.summary.includes('Cedar'));
-    assert.ok(res.summary.includes('Birch'));
+    assert.ok(res.summary.includes('Pikachu'));
+    assert.ok(res.summary.includes('Charmander'));
+    assert.ok(res.summary.includes('Bulbasaur'));
     assert.ok(res.summary.includes('card-1'));
     assert.ok(res.summary.includes('card-2'));
     assert.ok(!res.summary.includes('Old completed task'), 'Must not list done tasks');
@@ -490,16 +696,12 @@ test('mergeBranch merges worktree into target via ff-only or cherry-pick, refusi
 
     // Initialize main repo with initial commit
     spawnSync('git', ['init', '-b', 'main', repoDir], { encoding: 'utf8' });
-    spawnSync('git', ['-C', repoDir, 'config', 'user.name', 'Test User']);
-    spawnSync('git', ['-C', repoDir, 'config', 'user.email', 'test@example.com']);
     fs.writeFileSync(path.join(repoDir, 'fileA.txt'), 'version 1');
     spawnSync('git', ['-C', repoDir, 'add', 'fileA.txt']);
     spawnSync('git', ['-C', repoDir, 'commit', '-m', 'initial commit']);
 
     // Clone or create worktree branch
     spawnSync('git', ['clone', repoDir, worktreeDir], { encoding: 'utf8' });
-    spawnSync('git', ['-C', worktreeDir, 'config', 'user.name', 'Worker User']);
-    spawnSync('git', ['-C', worktreeDir, 'config', 'user.email', 'worker@example.com']);
     spawnSync('git', ['-C', worktreeDir, 'checkout', '-b', 'feature-branch']);
 
     // 1. Worker commits a change
@@ -561,7 +763,7 @@ test('mergeBranch merges worktree into target via ff-only or cherry-pick, refusi
   }
 });
 
-test('mergeBranch pushes the target to its upstream and reports a rejected push without undoing the merge', () => {
+test('mergeBranch pushes the target to its upstream and keeps the merge when the push is rejected (card 2232)', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-merge-push-'));
   const git = (...args) => spawnSync('git', args, { encoding: 'utf8' });
   const commit = (dir, file, text) => {
@@ -594,7 +796,7 @@ test('mergeBranch pushes the target to its upstream and reports a rejected push 
     commit(worktreeDir, 'fileC.txt', 'C');
 
     const rejected = mergeBranch({ repo: repoDir, worktree: worktreeDir, branch: 'feature', target: 'main' });
-    assert.equal(rejected.ok, true);
+    assert.equal(rejected.ok, true, 'the merge stands');
     assert.equal(rejected.push, 'failed');
     assert.ok(rejected.pushError);
     assert.equal(git('-C', repoDir, 'rev-parse', 'main').stdout.trim(), rejected.newHead);
@@ -607,6 +809,7 @@ test('mergeBranch pushes the target to its upstream and reports a rejected push 
 test('CAMP_MCP_TOOLS exposes every tool with correct schemas', () => {
   const toolNames = CAMP_MCP_TOOLS.map((t) => t.name).sort();
   const expectedTools = [
+    'ask_lime',
     'ask_human',
     'create_card',
     'patch_card',
@@ -616,18 +819,28 @@ test('CAMP_MCP_TOOLS exposes every tool with correct schemas', () => {
     'merge',
     'merge_preflight',
     'swap_screenshots',
+    'unarchive_agent',
     'who',
     'restart_agent',
+    'interrupt_agent',
     'restart_camp',
     'archive_agent',
-    'unity_hold'
+    'clear_pin',
+    'run_credits_card',
+    'capture_page',
+    'unity_hold',
+    'set_focus',
+    'answer_ask',
+    'push_branch'
   ].sort();
   assert.deepEqual(toolNames, expectedTools);
 
   const createCardTool = CAMP_MCP_TOOLS.find((t) => t.name === 'create_card');
-  assert.ok(createCardTool.inputSchema.required.includes('title'));
-  assert.ok(createCardTool.inputSchema.required.includes('assignee'));
-  assert.ok(createCardTool.inputSchema.required.includes('project'));
+  assert.deepEqual(createCardTool.inputSchema.required, ['title', 'project']);
+  assert.deepEqual(createCardTool.inputSchema.anyOf, [
+    { required: ['assignee'] },
+    { required: ['assignment'], properties: { assignment: { const: 'pool' } } }
+  ]);
 
   const patchCardTool = CAMP_MCP_TOOLS.find((t) => t.name === 'patch_card');
   assert.deepEqual(patchCardTool.inputSchema.required, ['id']);
@@ -636,7 +849,7 @@ test('CAMP_MCP_TOOLS exposes every tool with correct schemas', () => {
   assert.deepEqual(sendTool.inputSchema.required.sort(), ['to', 'act', 'subject', 'body'].sort());
 
   const mergeTool = CAMP_MCP_TOOLS.find((t) => t.name === 'merge');
-  assert.deepEqual(mergeTool.inputSchema.required.sort(), ['repo', 'worktree', 'branch', 'target'].sort());
+  assert.deepEqual(mergeTool.inputSchema.required.sort(), ['repo', 'branch', 'target'].sort());
 });
 
 test('handleCampMcpCall dispatches to all tools correctly', () => {
@@ -645,16 +858,14 @@ test('handleCampMcpCall dispatches to all tools correctly', () => {
     const hiveRoot = path.join(tmpDir, 'hive');
     const outboxDir = path.join(tmpDir, 'outbox');
     fs.mkdirSync(outboxDir, { recursive: true });
-    fs.mkdirSync(hiveRoot, { recursive: true });
-    fs.copyFileSync(path.join(projectsHive, 'projects.json'), path.join(hiveRoot, 'projects.json'));
 
     const context = { hiveRoot, agentId: 'god', outboxDir };
 
     // create_card
     const createResp = handleCampMcpCall('create_card', {
       title: 'MCP card title',
-      assignee: 'quince-mvnvoaig',
-      project: 'Camp'
+      assignee: 'quaxly-mvnvoaig',
+      project: 'PokeCamp'
     }, context);
     assert.equal(createResp.isError, undefined);
     assert.equal(JSON.parse(createResp.content[0].text).ok, true);
@@ -697,7 +908,7 @@ function mediaAsk(extra) {
   const hiveRoot = path.join(dir, 'hive');
   fs.mkdirSync(path.join(hiveRoot, 'research', 'c1'), { recursive: true });
   const base = { hiveRoot, agentId: 'a-1', cardId: 'c1', kind: 'decision', answers: 'yes_no', outboxDir: path.join(dir, 'out') };
-  return { dir, hiveRoot, run: (o) => askHuman({ ...base, ...extra, ...o }) };
+  return { dir, hiveRoot, run: (o) => askLime({ ...base, ...extra, ...o }) };
 }
 
 test('an ask embedding a video from research/ is copied into card-attachments/<card>/ and relinked', () => {

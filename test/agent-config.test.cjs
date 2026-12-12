@@ -27,7 +27,7 @@ function baseAgents() {
       onRoster: true,
       provider: 'claude',
       model: 'claude-opus-4-7',
-      placement: { unity: false, network: false, extraDirs: 0, isGod: true }
+      placement: { unity: false, extraDirs: 0, isGod: true }
     },
     'worker-1': {
       id: 'worker-1',
@@ -35,7 +35,7 @@ function baseAgents() {
       onRoster: true,
       provider: 'claude',
       model: 'claude-sonnet-4-6',
-      placement: { unity: false, network: false, extraDirs: 0, isGod: false }
+      placement: { unity: false, extraDirs: 0, isGod: false }
     },
     'worker-2': {
       id: 'worker-2',
@@ -43,7 +43,7 @@ function baseAgents() {
       onRoster: true,
       provider: 'codex',
       model: 'gpt-5.4',
-      placement: { unity: false, network: false, extraDirs: 0, codexSandbox: 'sandboxed', isGod: false }
+      placement: { unity: false, extraDirs: 0, codexSandbox: 'sandboxed', isGod: false }
     }
   };
 }
@@ -74,18 +74,17 @@ const TIERS = {
 test('planAgentConfigMessage validates tier, bulk ids, provider and entryExclusion rules', () => {
   const agents = baseAgents();
 
-  const strong = planAgentConfigMessage({ isBoss: true, agents, tiers: TIERS, body: { id: 'worker-1', tier: 'strong' } });
-  assert.equal(strong.ok, true);
-  assert.equal(strong.patches.length, 1);
-  assert.equal(strong.patches[0].engineChanged, false);
-  assert.deepEqual(strong.patches[0].effectiveLadder.map((e) => e.model), [
-    'claude-opus-5-5', 'Gemini 4 Argon (Medium)', 'claude-sonnet-5-5', 'Gemini 3.8 Flash (High)', 'gpt-6-luna'
-  ]);
-
-  // worker-2 has a sandbox level, so its walk leaves out the agy entries
-  const sandboxed = planAgentConfigMessage({ isBoss: true, agents, tiers: TIERS, body: { id: 'worker-2', tier: 'strong' } });
-  assert.equal(sandboxed.ok, true);
-  assert.deepEqual(sandboxed.patches[0].effectiveLadder.map((e) => e.model), ['claude-opus-5-5', 'claude-sonnet-5-5', 'gpt-6-luna']);
+  // A worker has no tier: the request is refused, saying difficulty sets it.
+  for (const id of ['worker-1', 'worker-2']) {
+    const refused = planAgentConfigMessage({ isBoss: true, agents, tiers: TIERS, body: { id, tier: 'strong' } });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.id, id);
+    assert.match(refused.reason, /no tier of its own: a card's difficulty sets the tier \(easy light, normal medium, hard strong\)/);
+  }
+  // The Boss keeps its tier.
+  const bossTier = planAgentConfigMessage({ isBoss: true, agents, tiers: TIERS, body: { id: 'god-1', tier: 'medium' } });
+  assert.equal(bossTier.ok, true);
+  assert.equal(bossTier.patches[0].tier, 'medium');
 
   // A stored tier is kept when only the engine changes
   const engine = planAgentConfigMessage({
@@ -96,11 +95,11 @@ test('planAgentConfigMessage validates tier, bulk ids, provider and entryExclusi
   assert.equal(engine.patches[0].tier, undefined);
   assert.equal(engine.patches[0].engineChanged, true);
   assert.match(engine.patches[0].command, /^codex/);
-  assert.deepEqual(engine.patches[0].effectiveLadder.map((e) => e.model), ['Gemini 3.8 Flash (High)', 'gpt-6-luna']);
+  assert.deepEqual(engine.patches[0].effectiveLadder.map((e) => e.model), ['claude-sonnet-5-5', 'Gemini 3.8 Flash (High)', 'gpt-6-luna', 'claude-opus-5-5', 'Gemini 4 Argon (Medium)']);
 
-  const okBulk = planAgentConfigMessage({ isBoss: true, agents, tiers: TIERS, body: { ids: ['worker-1', 'worker-2'], tier: 'medium' } });
-  assert.equal(okBulk.ok, true);
-  assert.deepEqual(okBulk.ids, ['worker-1', 'worker-2']);
+  const badBulk = planAgentConfigMessage({ isBoss: true, agents, tiers: TIERS, body: { ids: ['god-1', 'worker-2'], tier: 'medium' } });
+  assert.equal(badBulk.ok, false);
+  assert.equal(badBulk.id, 'worker-2');
 
   const excludedAgy = planAgentConfigMessage({ isBoss: true, agents, tiers: TIERS, body: { id: 'worker-2', provider: 'agy', model: 'gemini-3-flash' } });
   assert.equal(excludedAgy.ok, false);
@@ -134,8 +133,8 @@ test('HiveManager routes Boss agent-config outbox message to RosterStore, fleet.
   );
   hive.setModelTiersSource(() => TIERS);
   await hive.ensureAgent({ id: 'god-1', name: 'Oak', provider: 'claude', cwd: home, isGod: true });
-  await hive.ensureAgent({ id: 'worker-1', name: 'Birch', provider: 'claude', cwd: home });
-  await hive.ensureAgent({ id: 'worker-2', name: 'Alder', provider: 'codex', cwd: home });
+  await hive.ensureAgent({ id: 'worker-1', name: 'Bulbasaur', provider: 'claude', cwd: home });
+  await hive.ensureAgent({ id: 'worker-2', name: 'Squirtle', provider: 'codex', cwd: home });
   hive.setCodexSandbox('worker-2', 'sandboxed');
 
   const roster = new RosterStore(() => home);
@@ -144,11 +143,11 @@ test('HiveManager routes Boss agent-config outbox message to RosterStore, fleet.
     savedAt: new Date(0).toISOString(),
     agents: [
       { id: 'god-1', name: 'Oak', provider: 'claude', model: 'claude-opus-5-5', command: 'claude --model claude-opus-5-5', isGod: true },
-      { id: 'worker-1', name: 'Birch', provider: 'claude', model: 'claude-sonnet-5-5', command: 'claude --model claude-sonnet-5-5', tier: 'medium' }
+      { id: 'worker-1', name: 'Bulbasaur', provider: 'claude', model: 'claude-sonnet-5-5', command: 'claude --model claude-sonnet-5-5', tier: 'medium' }
     ],
     archived: [],
     restorable: [
-      { id: 'worker-2', name: 'Alder', provider: 'codex', model: 'gpt-6-luna', command: 'codex --model gpt-6-luna' }
+      { id: 'worker-2', name: 'Squirtle', provider: 'codex', model: 'gpt-6-luna', command: 'codex --model gpt-6-luna' }
     ],
     queues: {},
     selectedId: 'god-1'
@@ -159,8 +158,8 @@ test('HiveManager routes Boss agent-config outbox message to RosterStore, fleet.
     ts: Date.now(),
     agents: [
       { id: 'god-1', name: 'Oak', model: 'claude-opus-5-5', ladder: [{ provider: 'claude', model: 'claude-opus-5-5' }] },
-      { id: 'worker-1', name: 'Birch', model: 'claude-sonnet-5-5', ladder: [{ provider: 'claude', model: 'claude-sonnet-5-5' }] },
-      { id: 'worker-2', name: 'Alder', model: 'gpt-6-luna', ladder: [{ provider: 'codex', model: 'gpt-6-luna' }] }
+      { id: 'worker-1', name: 'Bulbasaur', model: 'claude-sonnet-5-5', ladder: [{ provider: 'claude', model: 'claude-sonnet-5-5' }] },
+      { id: 'worker-2', name: 'Squirtle', model: 'gpt-6-luna', ladder: [{ provider: 'codex', model: 'gpt-6-luna' }] }
     ]
   });
 
@@ -170,18 +169,21 @@ test('HiveManager routes Boss agent-config outbox message to RosterStore, fleet.
     return hive.routeOnce();
   };
 
-  // 1) Boss moves worker-1 to the light tier
+  // 1) Boss asks for a worker tier -> refused with the reason in the Boss's inbox, nothing stored
   assert.equal(sendOutbox('god-1', { to: 'harness', act: 'agent-config', body: { id: 'worker-1', tier: 'light' } }), 1);
-  const lightWalk = [{ provider: 'antigravity', model: 'Gemini 3.8 Flash (High)' }, { provider: 'codex', model: 'gpt-6-luna' }];
-
   const w1 = roster.read().agents.find((a) => a.id === 'worker-1');
-  assert.equal(w1.tier, 'light');
+  assert.equal(w1.tier, 'medium');
   assert.equal('models' in w1, false);
+  assert.equal(emitted.find((e) => e.channel === 'hive:agentConfigChanged'), undefined);
+  const refusal = hive.inbox('god-1');
+  assert.equal(refusal.length, 1);
+  assert.match(refusal[0].subject, /agent-config refused for worker-1:.*a card's difficulty sets the tier/);
+  for (const f of fs.readdirSync(path.join(root, 'agents', 'god-1', 'inbox'))) if (f.endsWith('.json')) fs.unlinkSync(path.join(root, 'agents', 'god-1', 'inbox', f));
 
   // A fresh RosterStore (simulating a renderer before its first non-empty write)
   // still has its empty-first-write guard armed after a main-side patchAgents write.
   const freshStore = new RosterStore(() => home);
-  freshStore.patchAgents([{ id: 'worker-1', patch: { tier: 'light' } }]);
+  freshStore.patchAgents([{ id: 'worker-1', patch: { description: 'x' } }]);
   const emptyAttempt = freshStore.write({
     version: 1,
     savedAt: new Date().toISOString(),
@@ -193,18 +195,7 @@ test('HiveManager routes Boss agent-config outbox message to RosterStore, fleet.
   });
   assert.equal(emptyAttempt.ok, false);
   assert.equal(emptyAttempt.skipped, 'empty-first-write');
-
-  const cfgEvt = emitted.find((e) => e.channel === 'hive:agentConfigChanged');
-  assert.ok(cfgEvt, 'expected hive:agentConfigChanged IPC event');
-  assert.equal(cfgEvt.payload.patches.length, 1);
-  assert.equal(cfgEvt.payload.patches[0].id, 'worker-1');
-  assert.equal(cfgEvt.payload.patches[0].tier, 'light');
-
-  const fleet = hive.readFleet(root);
-  const w1Fleet = fleet.agents.find((a) => a.id === 'worker-1');
-  assert.deepEqual(w1Fleet.ladder, lightWalk);
-  assert.equal(w1Fleet.tier, 'light');
-  assert.equal(hive.inbox('god-1').length, 0, 'successful agent-config sends no refusal mail');
+  assert.equal(hive.inbox('god-1').length, 0);
 
   // 2) Worker attempts to send agent-config -> refused with mail in worker's inbox
   sendOutbox('worker-1', { to: 'harness', act: 'agent-config', body: { id: 'worker-1', tier: 'strong' } });
@@ -235,21 +226,16 @@ test('agent-config sets a camp model tier; per-agent ladders are refused with a 
     medium: [{ provider: 'claude', model: 'claude-sonnet-5-5' }],
     light: [{ provider: 'antigravity', model: 'Gemini 3.8 Flash (High)' }]
   };
-  const ok = planAgentConfigMessage({ isBoss: true, agents, tiers, body: { id: 'worker-1', tier: 'light' } });
+  const ok = planAgentConfigMessage({ isBoss: true, agents, tiers, body: { id: 'god-1', tier: 'light' } });
   assert.equal(ok.ok, true);
   assert.equal(ok.patches[0].tier, 'light');
-  assert.deepEqual(ok.patches[0].effectiveLadder, [{ provider: 'antigravity', model: 'Gemini 3.8 Flash (High)' }]);
-
-  const bulk = planAgentConfigMessage({ isBoss: true, agents, tiers, body: { ids: ['worker-1', 'boss'], tier: 'strong' } });
-  assert.equal(bulk.ok, true);
-  assert.deepEqual(bulk.patches.map((p) => p.tier), ['strong', 'strong']);
 
   for (const key of ['ladder', 'models']) {
     const refused = planAgentConfigMessage({ isBoss: true, agents, tiers, body: { id: 'worker-1', [key]: ['claude/claude-opus-5-5'] } });
     assert.equal(refused.ok, false);
-    assert.match(refused.reason, /per-agent ladders were replaced by camp model tiers; send "tier"/);
+    assert.match(refused.reason, /per-agent ladders were replaced by camp model tiers; a worker has no tier .*only the Boss takes "tier"/);
   }
-  const bad = planAgentConfigMessage({ isBoss: true, agents, tiers, body: { id: 'worker-1', tier: 'ultra' } });
+  const bad = planAgentConfigMessage({ isBoss: true, agents, tiers, body: { id: 'god-1', tier: 'ultra' } });
   assert.equal(bad.ok, false);
   assert.match(bad.reason, /tier must be one of strong, medium, light/);
 });

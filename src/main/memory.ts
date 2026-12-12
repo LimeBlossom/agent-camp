@@ -21,6 +21,8 @@ import { ensureKilled } from './procKill';
 import { quarantineDirsToReap, quarantineStampMs, nextMineDelayMs } from './palaceReap';
 import { ensurePalaceScope, isMempalaceArgv } from './palaceScope';
 import { noteSignature, stageNoteFiles } from './palaceInputs';
+import { ChildTracker } from './childTracker';
+import { compactPalaceIfDue, COMPACT_INTERVAL_MS } from './palaceCompact';
 
 export type EmbeddingModel = 'minilm' | 'embeddinggemma';
 
@@ -103,6 +105,8 @@ export class MemoryManager {
   private lastMined = new Map<string, string>();
   /** Set once ensurePalaceScope reports the palace in scope; never re-checked. */
   private scopeReady = false;
+  /** Wall time of the last palace compaction attempt (0 = none this run). */
+  private lastCompactMs = 0;
 
   constructor(
     private getHome: () => string | null,
@@ -229,8 +233,12 @@ export class MemoryManager {
     this.startMineLoop();
   }
 
+  /** Mine and compaction children; ended on stop() so quitting orphans nothing. */
+  private readonly children = new ChildTracker();
+
   stop(): void {
     this.mineStopped = true;
+    this.children.killAll();
     if (this.mineTimer) { clearTimeout(this.mineTimer); this.mineTimer = null; }
   }
 
@@ -307,6 +315,11 @@ export class MemoryManager {
         this.lastMined.set(id, sig);
         await this.mineAgent(agentDir, join(home, 'palace-stage', id), id); // one writer at a time
       }
+      const nowMs = Date.now();
+      if (nowMs - this.lastCompactMs >= COMPACT_INTERVAL_MS && !this.mempalaceLive()) {
+        this.lastCompactMs = nowMs; // this run's retry gate; the cross-launch record is written on success
+        await compactPalaceIfDue(home, nowMs, undefined, (c) => this.children.track(c)); // child process: keeps the main thread free
+      }
     } finally {
       this.mining = false;
     }
@@ -373,8 +386,9 @@ export class MemoryManager {
       // stdin closed (mempalace can prompt); mempalace dedups so re-mining is safe.
       const run = inAgentScope(bin, ['mine', stageDir, '--wing', id, '--agent', id]);
       const proc = spawn(run.file, run.args, {
-        env: this.childEnv(), stdio: ['ignore', 'ignore', 'pipe']
+        env: this.childEnv(), stdio: ['ignore', 'ignore', 'pipe'], detached: true
       });
+      this.children.track(proc);
       let err = '';
       proc.stderr?.on('data', (d) => { err += d.toString(); });
       // Hard ceiling: a wedged mine used to hold its PID forever AND leave

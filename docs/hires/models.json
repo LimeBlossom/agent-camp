@@ -1,5 +1,5 @@
 {
-  "_comment": "Source of truth for model suggestions on the site. Update by hand or run: python3 scripts/build-data.py --sync-models (scrapes upstream's config.ts and merges). Manifests may use ANY model string - these are suggestions, not validation.",
+  "_comment": "Source of truth for model suggestions on the site. Edit this file by hand, then run python3 scripts/build-data.py. Manifests may use ANY model string - these are suggestions, not validation.",
   "updated": "2026-11-19",
   "claude": [
     "claude-opus-4-8",
@@ -20,7 +20,8 @@
     "gemini-4-hydrogen-medium",
     "gemini-4-hydrogen-low",
     "gemini-pro-orchestrator-neon",
-    "gemini-pro-orchestrator-g1-pro",
+    "gemini-pro-orchestrator",
+    "gemini-pro-orchestrator-argon",
     "gemini-4-argon-high",
     "gemini-4-argon-medium",
     "gemini-4-argon-low",

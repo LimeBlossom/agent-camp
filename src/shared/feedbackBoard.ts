@@ -18,7 +18,7 @@ export interface FeedbackReport {
   time?: string;
   screenshotPath?: string;
   logPath?: string;
-  /** the human's thoughts or instructions saved with the report. */
+  /** Lime's thoughts or instructions saved with the report. */
   note?: string;
   /** The report's folder on disk. */
   dir?: string;
@@ -44,7 +44,7 @@ const META_LINE = /^-\s+\*\*([^*:]+?):?\*\*:?\s*(.*)$/;
 /** Parses the report.md the puller writes: an H1 title, optional free text, a
  *  `- **Key**: value` metadata list, and an Attachments list. The description is
  *  either a "## Description" section or the text between the title and the metadata. */
-export function parseReportMarkdown(rawMarkdown: string, msgId: string, game = 'Alpha'): FeedbackReport {
+export function parseReportMarkdown(rawMarkdown: string, msgId: string, game = 'WWR'): FeedbackReport {
   const meta: Record<string, string> = {};
   const loose: string[] = [];
   const described: string[] = [];
@@ -106,7 +106,7 @@ export function dismissFeedbackReport(reportDir: string, note: Record<string, un
   } catch { return false; }
 }
 
-/** Saves the human's thoughts/actions with the report folder so it survives a reload. */
+/** Saves Lime's thoughts/actions with the report folder so it survives a reload. */
 export function saveFeedbackNote(reportDir: string, note: string): boolean {
   try {
     fs.writeFileSync(path.join(reportDir, NOTE_FILE), note, 'utf8');
@@ -116,8 +116,8 @@ export function saveFeedbackNote(reportDir: string, note: string): boolean {
 
 /** The kanban card for a report. The description cites the report folder so the
  *  assignee can open the screenshot and log; an empty assignee leaves it for the Boss.
- *  the human's thoughts or instructions (humanNote) are placed under a 'The human says:' line. */
-export function createFeedbackCardPayload(report: FeedbackReport, assignee: string, humanNote?: string): FeedbackCardPayload {
+ *  Lime's thoughts or instructions (limeNote) are placed under a 'Lime says:' line. */
+export function createFeedbackCardPayload(report: FeedbackReport, assignee: string, limeNote?: string): FeedbackCardPayload {
   const folder = report.dir ?? report.screenshotPath ?? report.logPath;
   const reportFolder = folder ? (report.dir ? folder : path.dirname(folder)).replace(/\\/g, '/') : `hive/feedback/${report.game.toLowerCase()}/${report.id}`;
   const facts = [
@@ -133,7 +133,7 @@ export function createFeedbackCardPayload(report: FeedbackReport, assignee: stri
     assignee,
     status: 'todo',
     description: [
-      humanNote?.trim() && `The human says:\n${humanNote.trim()}`,
+      limeNote?.trim() && `Lime says:\n${limeNote.trim()}`,
       report.text,
       facts && `(${facts})`,
       `Report folder: ${reportFolder} (report.md${report.screenshotPath ? ', screenshot.png' : ''}${report.logPath ? ', recent.log' : ''})`

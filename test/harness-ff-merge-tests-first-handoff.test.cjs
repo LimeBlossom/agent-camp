@@ -1,6 +1,6 @@
 'use strict';
 
-// Tests-first handoff (alpha-vi024, 11-25): Elm commits red tests on elm/<card>,
+// Tests-first handoff (wwr-vi024, 11-25): Fuecoco commits red tests on fuecoco/<card>,
 // declares testsReady, the Boss reassigns the card to an implementer, who commits the fix
 // on that same branch. The implementer's done and the Boss's close must merge it, and a
 // close whose merge is skipped must reach the Boss instead of leaving the card silently done.
@@ -13,19 +13,19 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { mergeRepos } = require('../test-support/merge-repos.cjs');
+const { stageCampSuite, completeCampMerge } = require('../test-support/camp-merge-suite.cjs');
 
 const { handleHarnessFfMerge } = loadTs('src/main/harnessFfMerge.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { patchCard } = loadTs('src/main/campTools.ts');
 
 const CARD = 'camp-handoff-fix';
-const BRANCH = `elm/${CARD}`;
-const TESTER = 'elm-mvnvoaig';
-const IMPLEMENTER = 'hazel-muh33iy6';
+const BRANCH = `fuecoco/${CARD}`;
+const TESTER = 'fuecoco-mvnvoaig';
+const IMPLEMENTER = 'grookey-muh33iy6';
 const roster = [
-  { id: TESTER, name: 'Elm' },
-  { id: IMPLEMENTER, name: 'Hazel' }
+  { id: TESTER, name: 'Fuecoco' },
+  { id: IMPLEMENTER, name: 'Grookey' }
 ];
 
 function git(repo, ...args) {
@@ -38,16 +38,17 @@ function commit(dir, rel, text) {
   return git(dir, 'rev-parse', 'HEAD');
 }
 
-/** Camp repo on integration; the tester's branch holds red tests, then the implementer's fix. */
+/** Camp repo on lime/local; the tester's branch holds red tests, then the implementer's fix. */
 function makeFloor(t, { fixed = true, branch = BRANCH } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-tests-first-'));
   t.after(() => rmTree(root));
   const repo = path.join(root, 'camp');
   const wt = path.join(root, 'tester-wt');
   fs.mkdirSync(repo);
-  git(repo, 'init', '-q', '-b', 'integration');
+  git(repo, 'init', '-q', '-b', 'lime/local');
+  stageCampSuite(repo);
   const base = commit(repo, 'base.txt', 'base\n');
-  git(repo, 'worktree', 'add', '-q', '-b', branch, wt, 'integration');
+  git(repo, 'worktree', 'add', '-q', '-b', branch, wt, 'lime/local');
   const testsHead = commit(wt, 'red.test.cjs', 'red\n');
   const tip = fixed ? commit(wt, 'fix.txt', 'fix\n') : testsHead;
   return { root, repo, wt, base, testsHead, tip };
@@ -58,12 +59,12 @@ const handoffCard = (f, over = {}) => ({
   title: 'Camp: handoff fix',
   assignee: IMPLEMENTER,
   status: 'blocked',
-  project: 'Camp',
+  project: 'PokeCamp', tokens: { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'boss', reason: 'fixture' }, 
   dependsOn: [],
   createdAt: '2026-11-25T03:00:00.000Z',
   brief: `Fix on ${BRANCH} @ ${f.tip} (worktree ${f.wt}).\n# fail 0`,
-  notes: '11-25 hazel: fix committed; awaiting boss merge',
-  testsReady: { branch: BRANCH, worktree: f.wt, head: f.testsHead, then: 'handoff', uncovered: 'none', declaredAt: '2026-11-25T02:00:00.000Z' },
+  notes: '11-25 grookey: fix committed; awaiting boss merge',
+  testsReady: { branch: BRANCH, worktree: f.wt, head: f.testsHead, then: 'handoff', uncovered: [], declaredAt: '2026-11-25T02:00:00.000Z' },
   ...over
 });
 const implementerDone = (f) => ({
@@ -73,20 +74,22 @@ const implementerDone = (f) => ({
   body: `Fix committed on ${BRANCH} @ ${f.tip} (worktree ${f.wt}).\n# fail 0`
 });
 
-test("the implementer's done merges the tester's branch named by the card's testsReady", (t) => {
+test("the implementer's done merges the tester's branch named by the card's testsReady", async (t) => {
   const f = makeFloor(t);
-  const out = handleHarnessFfMerge(IMPLEMENTER, implementerDone(f), [handoffCard(f)], { repos: mergeRepos({ camp: f.repo }) }, roster);
+  const out = await completeCampMerge((evidence) => handleHarnessFfMerge(IMPLEMENTER, implementerDone(f), [handoffCard(f)], { repos: { Camp: f.repo } }, roster, false, evidence));
   assert.equal(out?.ok, true, JSON.stringify(out));
-  assert.equal(git(f.repo, 'rev-parse', 'integration'), f.tip);
+  assert.equal(git(f.repo, 'rev-parse', 'lime/local'), f.tip);
 });
 
 test('another worker branch the card never declared still does not merge', (t) => {
-  const f = makeFloor(t, { branch: `elm/other-card` });
+  const f = makeFloor(t, { branch: `fuecoco/other-card` });
   const card = handoffCard(f, { brief: 'b', testsReady: { ...handoffCard(f).testsReady, branch: BRANCH } });
-  const msg = { ...implementerDone(f), body: `Reviewed elm/other-card (worktree ${f.wt}).\n# fail 0` };
-  const out = handleHarnessFfMerge(IMPLEMENTER, msg, [card], { repos: mergeRepos({ camp: f.repo }) }, roster);
-  assert.ok(out === null || out.skipped === true, JSON.stringify(out));
-  assert.equal(git(f.repo, 'rev-parse', 'integration'), f.base);
+  const msg = { ...implementerDone(f), body: `Reviewed fuecoco/other-card (worktree ${f.wt}).\n# fail 0` };
+  const out = handleHarnessFfMerge(IMPLEMENTER, msg, [card], { repos: { Camp: f.repo } }, roster);
+  // The card's declared testsReady branch is missing, so the done is refused with that reason (never a silent drop, card 2025).
+  assert.equal(out?.refused, true, JSON.stringify(out));
+  assert.match(out.reason, new RegExp(BRANCH.replace(/[.*+?^${}()|[\]\\\/]/g, '\\$&')));
+  assert.equal(git(f.repo, 'rev-parse', 'lime/local'), f.base);
 });
 
 async function hiveWith(t, f, card) {
@@ -95,14 +98,14 @@ async function hiveWith(t, f, card) {
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   for (const a of roster) await hive.ensureAgent({ ...a, provider: 'claude', cwd: home });
-  hive.setFfMergeDeps({ repos: mergeRepos({ camp: f.repo }) });
+  hive.setFfMergeDeps({ repos: { Camp: f.repo } });
   hive.writeTasks([card]);
   const close = () => {
     const res = patchCard({
       hiveRoot: path.join(home, 'hive'),
       id: CARD,
       status: 'done',
-      result: 'Fix verified.',
+      tokens: { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'boss', reason: 'fixture' },
       outboxDir: path.join(home, 'hive', 'agents', 'god', 'outbox')
     });
     assert.equal(res.ok, true, res.error);
@@ -117,9 +120,10 @@ test('the Boss closing a tests-first handoff card merges the implementer fix', a
   const f = makeFloor(t);
   const h = await hiveWith(t, f, handoffCard(f));
   h.close();
+  await h.hive.campSuiteQueue;
   const rows = h.rows();
   assert.ok(rows.some((r) => r.kind === 'auto-merge' && r.ok), JSON.stringify(rows));
-  assert.equal(git(f.repo, 'rev-parse', 'integration'), f.tip);
+  assert.equal(git(f.repo, 'rev-parse', 'lime/local'), f.tip);
 });
 
 test('a close whose merge is skipped mails the Boss with the branch and reason', async (t) => {
@@ -133,7 +137,7 @@ test('a close whose merge is skipped mails the Boss with the branch and reason',
   assert.match(mail[0].subject, new RegExp(CARD));
   assert.match(`${mail[0].subject}\n${mail[0].body}`, new RegExp(BRANCH.replace('/', '\\/')));
   assert.match(mail[0].body, /tests-first handoff/);
-  assert.equal(git(f.repo, 'rev-parse', 'integration'), f.base);
+  assert.equal(git(f.repo, 'rev-parse', 'lime/local'), f.base);
 });
 
 test('a close skipped because the Boss already merged by hand mails nobody', async (t) => {

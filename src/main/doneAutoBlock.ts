@@ -1,9 +1,8 @@
-import { latestNoteAwaitingMerge } from './mergeNote';
-
-type Raw = Record<string, unknown>;
+import { inReview, MERGE_WAIT_NOTE, reviewMerged } from './mergeNote';
+import { resolveDoneCard } from './doneCard';
 
 /** The note the harness appends when it parks a card on a worker's done message. */
-export const AUTO_BLOCK_NOTE = 'awaiting boss merge (auto: done message)';
+export const AUTO_BLOCK_NOTE = MERGE_WAIT_NOTE;
 
 export interface DoneMessageLike {
   act?: unknown;
@@ -11,37 +10,34 @@ export interface DoneMessageLike {
   subject?: unknown;
   body?: unknown;
   conversation?: unknown;
+  cardId?: unknown;
 }
 
-const isRaw = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
 const hasText = (v: unknown): boolean => typeof v === 'string' && v.trim().length > 0;
 
-/** True when `id` appears in `text` as a whole card id, not as part of a longer one. */
-function mentions(text: string, id: string): boolean {
-  let at = text.indexOf(id);
-  while (at >= 0) {
-    const before = at === 0 ? '' : text[at - 1];
-    const after = text[at + id.length] ?? '';
-    if (!/[A-Za-z0-9_-]/.test(before) && !/[A-Za-z0-9_-]/.test(after)) return true;
-    at = text.indexOf(id, at + 1);
-  }
-  return false;
-}
+const isOpenCardOf = (t: unknown, sender: string): boolean => {
+  const c = t as { assignee?: unknown; status?: unknown } | null;
+  return !!c && typeof c === 'object' && c.assignee === sender && (c.status === 'todo' || c.status === 'doing');
+};
 
-/** The task-patch body that parks a worker's card after its done message to the Boss,
- *  or null when nothing should change. The card is the sender's open card the message
- *  names (subject, body or conversation), else its only `doing` card. A card without a
- *  brief, or already blocked or done, is left alone: the brief rule and the Boss's
- *  own close stay exactly as they are. */
-export function doneAutoBlockPatch(sender: string, msg: DoneMessageLike, tasks: readonly unknown[], isBossTarget: (to: string) => boolean): { id: string; status: 'blocked'; notesAppend: string } | null {
+export type DoneAutoBlock = { id: string; notesAppend: string } | { unresolved: string };
+
+/** The task-patch body that parks a worker's card in Boss review after its done message
+ *  to the Boss, `{ unresolved }` when the message names none of the sender's cards (the
+ *  harness never guesses the current card), or null when nothing should change. The card
+ *  comes from resolveDoneCard, the same resolver auto-merge uses; `wakeCardIds` are the
+ *  cards the sender's headless wake ran on. A named card without a brief, or not
+ *  todo/doing, or already in an unmerged review, is left alone; a done on a card whose review records a merge re-parks it, which clears that merge. A sender with no todo or doing
+ *  card has nothing this could block, so its done is never unresolved. */
+export function doneAutoBlockPatch(sender: string, msg: DoneMessageLike, tasks: readonly unknown[], isBossTarget: (to: string) => boolean, wakeCardIds: readonly string[]): DoneAutoBlock | null {
   if (msg.act !== 'done' || typeof msg.to !== 'string' || !isBossTarget(msg.to)) return null;
-  const mine = tasks.filter((t): t is Raw => isRaw(t) && typeof t.id === 'string' && t.assignee === sender);
-  const open = mine.filter((t) => t.status === 'doing' || t.status === 'todo');
-  const text = [msg.subject, msg.body, msg.conversation].filter((v): v is string => typeof v === 'string').join('\n');
-  const named = open.filter((t) => mentions(text, t.id as string));
-  const doing = open.filter((t) => t.status === 'doing');
-  const card = named.length === 1 ? named[0] : named.length === 0 && doing.length === 1 ? doing[0] : null;
-  if (!card || !hasText(card.brief)) return null;
-  if (latestNoteAwaitingMerge(card.notes)) return null;
-  return { id: card.id as string, status: 'blocked', notesAppend: AUTO_BLOCK_NOTE };
+  if (!tasks.some((t) => isOpenCardOf(t, sender))) return null;
+  const r = resolveDoneCard(sender, msg, tasks, wakeCardIds);
+  if (!r.card) return { unresolved: r.reason };
+  const card = r.card;
+  if (card.status !== 'doing' && card.status !== 'todo') return null;
+  if (!hasText(card.brief)) return null;
+  // A merged review is stale once the worker reports done again: re-park so review restarts without `merged` (the park rewrites review whole).
+  if (inReview(card) && !reviewMerged(card)) return null;
+  return { id: card.id as string, notesAppend: AUTO_BLOCK_NOTE };
 }

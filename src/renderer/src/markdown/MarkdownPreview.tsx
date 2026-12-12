@@ -173,13 +173,15 @@ export const MarkdownPreview = memo(function MarkdownPreview({
       const found = roots ? imageCandidatesUnderRoots(roots, s) : [];
       const vids = roots && !found.length ? videoCandidatesUnderRoots(roots, s) : [];
       if (vids.length) return <MdVideo root={vids[0].root} rel={vids[0].rel} next={vids.slice(1)} alt={alt} src={s} />;
-      if (found.length) return <MdImage root={found[0].root} rel={found[0].rel} next={found.slice(1)} alt={alt} src={s} />;
+      // A written alt text labels the picture under it, so option A and B read apart (card 2220).
+      const caption = alt?.trim() || undefined;
+      if (found.length) return <MdImage root={found[0].root} rel={found[0].rel} next={found.slice(1)} alt={alt} src={s} caption={caption} />;
       // Remote images stay unloaded (the CSP forbids them, and loading them
       // would tell a document's author it was opened); offer the browser instead.
       if (roots && isRemoteImage(s)) return <ImageChip alt={alt} src={s} onOpen={() => void window.cth.openExternal?.(s!)} />;
       const rel = imageRoot ? resolveLocalImageRel(baseRel, s) : null;
       if (!imageRoot || !rel) return <ImageChip alt={alt} src={s} />;
-      return <MdImage root={imageRoot} rel={rel} alt={alt} src={s} />;
+      return <MdImage root={imageRoot} rel={rel} alt={alt} src={s} caption={caption} />;
     }
   }), [rootsKey, baseRel, imageRoot, onOpenMarkdownLink, onOpenFile]);
   return (
@@ -230,18 +232,18 @@ function MdVideo({ root, rel, next, alt, src }: {
  *  Falls back to the chip on any failure so a stale path in a report degrades to
  *  the old behaviour instead of a broken-image glyph. Blob lifetime (create AND
  *  revoke) belongs to the hook. */
-function MdImage({ root, rel, next, alt, src }: {
-  root: string; rel: string; next?: { root: string; rel: string }[]; alt?: string; src?: string;
+function MdImage({ root, rel, next, alt, src, caption }: {
+  root: string; rel: string; next?: { root: string; rel: string }[]; alt?: string; src?: string; caption?: string;
 }) {
   const img = useWorkspaceImage(root, rel);
   const [decodeFailed, setDecodeFailed] = useState(false);
   if (img.status === 'loading') return <ImageChip alt={alt} src={src} note="loading" />;
   if (img.status === 'error' && next?.length) {
-    return <MdImage root={next[0].root} rel={next[0].rel} next={next.slice(1)} alt={alt} src={src} />;
+    return <MdImage root={next[0].root} rel={next[0].rel} next={next.slice(1)} alt={alt} src={src} caption={caption} />;
   }
   if (img.status === 'error') return <ImageChip alt={alt} src={src} note={img.error} />;
   if (decodeFailed) return <ImageChip alt={alt} src={src} note="could not decode" />;
-  return (
+  const image = (
     <img
       className="cth-md-image"
       src={img.url}
@@ -251,5 +253,12 @@ function MdImage({ root, rel, next, alt, src }: {
       onClick={() => void openMediaExternally(`${root}/${rel}`)}
       style={{ cursor: 'pointer' }}
     />
+  );
+  if (!caption) return image;
+  return (
+    <span className="cth-md-figure">
+      {image}
+      <span className="cth-md-caption">{caption}</span>
+    </span>
   );
 }

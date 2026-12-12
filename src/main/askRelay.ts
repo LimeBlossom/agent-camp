@@ -1,23 +1,32 @@
 /**
- * ASK ME answers relayed by Claude sessions outside the hive. answer_ask on the camp-propose
- * MCP (cardProposals.ts) checks the card and drops one JSON file into <hive>/ask-answers/;
+ * ASK ME answers relayed by Claude sessions outside the hive (answer_ask on the camp-propose
+ * MCP, cardProposals.ts) or by the Boss from its own chat (answer_ask on the camp MCP,
+ * campTools.ts). Either checks the card and drops one JSON file into <hive>/ask-answers/;
  * main applies it with the same patchTask + routeHumanAnswer path the desktop ASK ME uses,
  * so the harness stays the only writer of tasks.json. Runs under plain node: no electron.
  */
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { answerOpenAsks } from '../shared/taskLedger';
+import { approveAsked } from '../shared/approveAsked';
+import { classifyApproveAnswer } from './approvedMerge';
 
 export const ASK_ANSWERS_DIR = 'ask-answers';
-/** Provenance on a relayed humanQA entry, so the Boss can tell it from one the human typed in the UI. */
+/** Provenance on a relayed humanQA entry, so the Boss can tell it from one Lime typed in the UI. */
 export const RELAY_VIA = 'camp-propose';
+/** Provenance on an answer Lime gave in the Boss chat, recorded by the Boss. */
+export const BOSS_CHAT_VIA = 'boss-chat';
+export type RelayVia = typeof RELAY_VIA | typeof BOSS_CHAT_VIA;
+const toVia = (v: unknown): RelayVia => (v === BOSS_CHAT_VIA ? BOSS_CHAT_VIA : RELAY_VIA);
 
 type Raw = Record<string, unknown>;
 interface QA { q: string; a?: unknown; dismissedAt?: unknown; askedAt?: unknown; [k: string]: unknown }
 
 export interface OpenAsk { cardId: string; title: string; status: string; assignee: string; question: string; askedAt?: string }
 
-export interface RelayedAnswer { cardId: string; q: string; answer: string; via: string; source: string; relayedAt: string }
+/** `askedAt` names the one entry answer_ask targets; without it the answer is the card's open ASK ME and its identical copies. */
+export interface RelayedAnswer { cardId: string; q: string; answer: string; via: RelayVia; source: string; relayedAt: string; askedAt?: string }
 
 export interface ApplyDeps {
   tasks: () => unknown;
@@ -39,14 +48,21 @@ function readLedger(hiveRoot: string): Raw[] {
   return cardsOf(JSON.parse(fs.readFileSync(path.join(hiveRoot, 'tasks.json'), 'utf8')));
 }
 
+const isOpenEntry = (e: unknown): e is QA => isRaw(e) && typeof e.q === 'string' && !e.a && !e.dismissedAt;
+
 /** The ASK ME definition (TasksKanban.openQuestion): the latest entry neither answered nor dismissed. */
 function openQuestion(card: Raw): QA | undefined {
   const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
   for (let i = qa.length - 1; i >= 0; i--) {
-    const e = qa[i] as QA;
-    if (isRaw(e) && typeof e.q === 'string' && !e.a && !e.dismissedAt) return e;
+    if (isOpenEntry(qa[i])) return qa[i] as QA;
   }
   return undefined;
+}
+
+/** The open entry asked at `askedAt`, for an answer aimed at one copy of a question. */
+function openAt(card: Raw, askedAt: string): QA | undefined {
+  const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
+  return qa.find((e): e is QA => isOpenEntry(e) && e.askedAt === askedAt);
 }
 
 export function listOpenAsks(hiveRoot: string): OpenAsk[] {
@@ -68,18 +84,27 @@ export function writeAskAnswer(
   hiveRoot: string,
   args: Raw,
   source: string,
-  now = new Date()
+  now = new Date(),
+  via: RelayVia = RELAY_VIA
 ): { ok: boolean; cardId?: string; question?: string; path?: string; error?: string } {
   const cardId = str(args.cardId);
   const answer = str(args.answer);
+  const askedAt = str(args.askedAt);
   if (!cardId) return { ok: false, error: 'cardId is required' };
   if (!answer) return { ok: false, error: 'answer is required' };
   if (!hiveRoot || !fs.existsSync(hiveRoot)) return { ok: false, error: `hive root not found: ${hiveRoot || '(HIVE_ROOT unset)'}` };
   const card = readLedger(hiveRoot).find((t) => t.id === cardId);
   if (!card) return { ok: false, error: `unknown card id: ${cardId}` };
-  const open = openQuestion(card);
+  if (askedAt) {
+    const target = openAt(card, askedAt);
+    if (!target) return { ok: false, error: `card ${cardId} has no open ASK ME asked at ${askedAt} (list_open_asks shows the askedAt of each open ask)` };
+  }
+  const open = askedAt ? openAt(card, askedAt) : openQuestion(card);
   if (!open) return { ok: false, error: `card ${cardId} has no open ASK ME` };
-  const relay: RelayedAnswer = { cardId, q: open.q, answer, via: RELAY_VIA, source, relayedAt: now.toISOString() };
+  if (via === BOSS_CHAT_VIA && !approveAsked(card, open.q) && classifyApproveAnswer(answer) === 'approve') {
+    return { ok: false, error: `card ${cardId}: its open ASK ME is not an approve or tokens ask, so an approval word records nothing; answer with the choice or text the question asked for` };
+  }
+  const relay: RelayedAnswer = { cardId, q: open.q, answer, via, source, relayedAt: now.toISOString(), ...(askedAt ? { askedAt } : {}) };
   const dir = path.join(hiveRoot, ASK_ANSWERS_DIR);
   fs.mkdirSync(dir, { recursive: true });
   relaySeq = (relaySeq + 1) % 1_000_000;
@@ -104,13 +129,13 @@ export function applyAskAnswers(hiveRoot: string, deps: ApplyDeps): number {
     try {
       const raw = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) as Raw;
       if (!str(raw.cardId) || typeof raw.q !== 'string' || !str(raw.answer)) throw new Error('malformed');
-      relay = { cardId: str(raw.cardId), q: raw.q, answer: str(raw.answer), via: RELAY_VIA, source: str(raw.source), relayedAt: str(raw.relayedAt) };
+      relay = { cardId: str(raw.cardId), q: raw.q, answer: str(raw.answer), via: toVia(raw.via), source: str(raw.source), relayedAt: str(raw.relayedAt), ...(str(raw.askedAt) ? { askedAt: str(raw.askedAt) } : {}) };
     } catch {
       moveTo(dir, '.failed', f);
       continue;
     }
     const card = cardsOf(deps.tasks()).find((t) => t.id === relay.cardId);
-    const open = card && openQuestion(card);
+    const open = card && (relay.askedAt ? openAt(card, relay.askedAt) : openQuestion(card));
     // Re-located by text, as the phone and desktop do, so an answer never lands on a question swapped in since it was queued.
     if (!card || !open || open.q !== relay.q) {
       deps.reject(relay, card ? 'the question is no longer open (answered, dismissed or replaced since it was relayed)' : 'the card no longer exists');
@@ -118,11 +143,23 @@ export function applyAskAnswers(hiveRoot: string, deps: ApplyDeps): number {
       continue;
     }
     const answeredAt = new Date().toISOString();
-    const qa = (card.humanQA as unknown[]).map((e) => (e === open ? { ...open, a: relay.answer, answeredAt, via: RELAY_VIA, relayedFrom: relay.source } : e));
+    // An untargeted answer settles identical open copies of the question; a targeted one answers only its entry.
+    const qa = answerOpenAsks(card.humanQA as QA[], open, { a: relay.answer, answeredAt, via: relay.via, relayedFrom: relay.source }, !relay.askedAt);
     if (!deps.patchTask(relay.cardId, { humanQA: qa })) continue;
     moveTo(dir, '.done', f);
     deps.routeAnswer(relay.cardId, relay.q, relay.answer);
     applied++;
   }
   return applied;
+}
+
+/** The Boss's notice for a queued answer that could not land. */
+export function rejectionMail(relay: RelayedAnswer, reason: string): { subject: string; body: string } {
+  const from = relay.via === BOSS_CHAT_VIA
+    ? `You recorded Lime's chat answer with answer_ask`
+    : `A session outside the hive (${relay.source || 'unknown folder'}) relayed Lime's answer through camp-propose answer_ask`;
+  return {
+    subject: `Relayed ASK ME answer not applied: ${relay.cardId}`,
+    body: `${from}, but ${reason}.\nQ: ${relay.q}\nA: ${relay.answer}\nApply it by hand if it still holds.`
+  };
 }

@@ -6,7 +6,7 @@ const RAW_PRINT = /(^|[;&|(])\s*agy\s+[^;|&\n]*(-p\s|--print|--prompt)/m;
 const PRO_MODEL = /(^|[;&|(])\s*agy(-ask)?\s+[^;|&\n]*--model\s+[^;|&\n]*gemini-3\.1-pro/m;
 
 const RAW_PRINT_REASON = "Use agy-ask, not raw 'agy -p'. Raw print mode returns status SUCCESS with an EMPTY response when a tool is soft-denied, so a failed call looks like a successful one. ~/.local/bin/agy-ask fences the prompt to read_url, forces JSON, exits 3 on the empty-success trap, flags truncation, and logs context cost to ~/.local/share/agy-ask/usage.log. Run: agy-ask 'your prompt' [--model M] [--allow-shell]. See memory reference_agy_fetch_delegate.";
-const PRO_MODEL_REASON = 'Do not select gemini-3.1-pro on agy. Verified 2026-09-08: it returned 6 YouTube video IDs of which 5 were HTTP 404, attaching REAL titles and view counts to invented IDs and labelling every row VERIFIED. 3.1-pro is an older generation than 3.8-flash, not a stronger one. Omit --model to get the 3.8 Flash default, which got the same task right. See memory feedback_gemini_fabricates_identifiers.';
+const PRO_MODEL_REASON = 'Do not select gemini-3.1-pro on agy. Verified 2026-09-08: it returned 6 YouTube video IDs of which 5 were HTTP 404, attaching REAL titles and view counts to invented IDs and labelling every row VERIFIED. 3.1-pro is a retired older generation, not a stronger one. Go through agy-ask, which picks a current Gemini 4 model from the live agy models list. See memory feedback_gemini_fabricates_identifiers.';
 
 /** The deny reason for a shell command line, or null when it may run. */
 export function agyGuardDeny(command: string): string | null {

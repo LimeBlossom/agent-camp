@@ -1,7 +1,7 @@
 /**
  * Boss-only restart of a hung agent session: write the handoff, end the process tree,
- * start a fresh session on the same card with the next model on the agent's tier walk (or
- * a named one). The request is validated twice with the same function: where the Boss
+ * start a fresh session on the same card with the next model on the agent's tier walk.
+ * There is no named-model option: the model is Lime's choice (ruling 2026-11-26). The request is validated twice with the same function: where the Boss
  * queues it (camp MCP tool) and where the harness receives it (hive outbox router), so
  * a raw outbox file cannot skip the checks. Pure over `RestartDeps`.
  */
@@ -17,7 +17,6 @@ export interface RestartRequest {
   agentId: string;
   reason: string;
   force: boolean;
-  model?: AgentModelEntry;
 }
 
 export type RestartCheck = { ok: true; request: RestartRequest } | { ok: false; error: string };
@@ -41,15 +40,8 @@ export function validateRestartRequest(sender: string, body: unknown, roster: Re
   const reason = typeof b.reason === 'string' ? b.reason.trim() : '';
   if (!reason) return { ok: false, error: 'reason is required: say why the session is being restarted' };
   if (b.force !== undefined && typeof b.force !== 'boolean') return { ok: false, error: 'force must be a boolean' };
-  let model: AgentModelEntry | undefined;
-  if (b.model !== undefined) {
-    const m = b.model as Record<string, unknown> | null;
-    if (!m || typeof m !== 'object' || typeof m.provider !== 'string' || !m.provider || (m.model !== undefined && typeof m.model !== 'string')) {
-      return { ok: false, error: 'model must be {provider, model}' };
-    }
-    model = b.model as AgentModelEntry;
-  }
-  return { ok: true, request: { agentId, reason, force: b.force === true, ...(model ? { model } : {}) } };
+  if (b.model !== undefined) return { ok: false, error: 'model is not accepted: a restart takes the next entry on the tier walk, and choosing a model is Lime\'s' };
+  return { ok: true, request: { agentId, reason, force: b.force === true } };
 }
 
 export interface RestartAgentView {
@@ -60,6 +52,8 @@ export interface RestartAgentView {
   ladder: AgentModelEntry[];
   /** Epoch ms of the session's last activity; absent when unknown. */
   lastActivityAt?: number;
+  /** No live session: nothing is running that a restart could interrupt. */
+  dormant?: boolean;
 }
 
 export interface RestartCard { id: string; status?: string; title?: string; brief?: string }
@@ -78,7 +72,7 @@ export interface RestartDeps {
   /** Sessions active within this long are refused without `force`. */
   recentActivityMs(): number;
   agent(id: string): RestartAgentView | null;
-  /** The card the fresh session will work: the agent's doing card, else its first todo. */
+  /** The card the fresh session will work: the first card its start prompt names (sessionCards). */
   currentCard(id: string): RestartCard | null;
   /** Entries the agent can launch on. */
   choices(id: string): AgentModelEntry[];
@@ -89,7 +83,7 @@ export interface RestartDeps {
   /** End the session and its whole process tree; resolves once it is gone. */
   stopTree(id: string): Promise<boolean>;
   /** Start a fresh session on `model` working `cardId`; resolves once it is up. */
-  startFresh(id: string, model: AgentModelEntry, cardId: string): Promise<boolean>;
+  startFresh(id: string, model: AgentModelEntry, cardId: string): Promise<boolean | { error: string }>;
   appendLog(event: Record<string, unknown>): void;
   noteCard(cardId: string, note: string): void;
 }
@@ -130,16 +124,9 @@ export function createAgentRestarter(deps: RestartDeps) {
     const card = deps.currentCard(agentId);
     if (!card) return { ok: false, error: `${agentId} has no open doing or todo card to restart on` };
     const launchable = deps.choices(agentId);
-    let target: AgentModelEntry;
-    if (check.request.model) {
-      const named = launchable.find((e) => sameEntry(e, check.request.model!));
-      if (!named) return { ok: false, error: `${entryLabel(check.request.model)} is not available for ${agentId}` };
-      target = named;
-    } else {
-      target = nextRestartModel(agent.current, agent.ladder, launchable);
-      if (!launchable.some((e) => sameEntry(e, target))) return { ok: false, error: `no launchable model for ${agentId}` };
-    }
-    if (!force) {
+    const target = nextRestartModel(agent.current, agent.ladder, launchable);
+    if (!launchable.some((e) => sameEntry(e, target))) return { ok: false, error: `no launchable model for ${agentId}` };
+    if (!force && !agent.dormant) {
       const at = agent.lastActivityAt;
       if (typeof at !== 'number') return { ok: false, error: `${agentId} has unknown session activity; pass force:true to restart anyway` };
       const quietMs = deps.now() - at;
@@ -158,7 +145,11 @@ export function createAgentRestarter(deps: RestartDeps) {
         if (!(await deps.stopTree(agentId))) return { ok: false, error: `could not stop ${agentId}'s session` };
       } catch (e) { return { ok: false, error: `could not stop ${agentId}'s session: ${message(e)}` }; }
       try {
-        if (!(await deps.startFresh(agentId, target, card.id))) return { ok: false, error: `${agentId}'s old session is stopped but the fresh one did not start` };
+        const started = await deps.startFresh(agentId, target, card.id);
+        if (!started || typeof started === 'object') {
+          const why = started && typeof started === 'object' ? started.error : '';
+          return { ok: false, error: why ? `${agentId}'s old session is stopped but the fresh one did not start: ${why}` : `${agentId}'s old session is stopped but the fresh one did not start (no reason given)` };
+        }
       } catch (e) { return { ok: false, error: `${agentId}'s old session is stopped but the fresh one did not start: ${message(e)}` }; }
       const warnings: string[] = [];
       try {

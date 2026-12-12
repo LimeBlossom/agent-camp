@@ -1,4 +1,5 @@
 'use strict';
+const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -7,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 
+const { setAgentTimeZoneReader } = loadTs('src/main/agentTime.ts');
 const { UnityBroker, unityHoldReason, UNITY_HOLD_FILE } = loadTs('src/main/unityBroker.ts');
 const { CAMP_MCP_TOOLS, handleCampMcpCall } = loadTs('src/main/campTools.ts');
 
@@ -35,7 +37,7 @@ function harness(t) {
   fs.writeFileSync(bin, `#!/bin/sh\necho ran >> "${marker}"\nexit 0\n`, { mode: 0o755 });
   const notes = [];
   const logs = [];
-  const broker = new UnityBroker({
+  const broker = new UnityBroker(withFixedMemory({
     hiveRoot: () => hive,
     agent: (id) => (id === 'a1' ? { unity: true, cwd: ws, extraDirs: [] } : null),
     notify: (id, subject, body) => notes.push({ id, subject, body }),
@@ -50,7 +52,7 @@ function harness(t) {
       displays.started++;
       return { display: 42, socket: '/nonexistent/X42', stop: async () => {} };
     }
-  });
+  }));
   const request = (name) => {
     const f = path.join(queue, name);
     fs.writeFileSync(f, JSON.stringify({ project: proj, args: ['-quit'] }));
@@ -67,21 +69,23 @@ test('the hold file lives at <hive>/unity-hold.json', () => {
 });
 
 test('a hold refuses the run: no Unity, a failed unity-run event, and an inform naming the hold', linuxOnly, async (t) => {
+  setAgentTimeZoneReader(() => 'America/Chicago');
+  t.after(() => setAgentTimeZoneReader(null));
   const h = harness(t);
-  h.hold({ reason: 'The human license review', since: '2026-11-21T01:37:00Z' });
+  h.hold({ reason: 'Lime license review', since: '2026-11-21T01:37:00Z' });
   const out = await h.broker.handle('a1', h.request('held.json'));
   assert.equal(out.status, 'done');
   assert.equal(out.result.ok, false);
-  assert.equal(out.result.reason, 'unity-hold: The human license review');
+  assert.equal(out.result.reason, 'unity-hold: Lime license review');
   assert.equal(h.ranCount(), 0, 'Unity never started');
   assert.equal(h.displays.started, 0, 'no private display either');
   assert.deepEqual(h.logs.map((e) => e.kind), ['unity-run'], 'no unity-run-start');
   assert.equal(h.logs[0].ok, false);
-  assert.equal(h.logs[0].reason, 'unity-hold: The human license review');
+  assert.equal(h.logs[0].reason, 'unity-hold: Lime license review');
   assert.equal(h.notes.length, 1);
   assert.equal(h.notes[0].id, 'a1');
-  assert.match(h.notes[0].body, /unity-hold: The human license review/);
-  assert.match(h.notes[0].body, /2026-11-21T01:37:00Z/, 'the inform says since when');
+  assert.match(h.notes[0].body, /unity-hold: Lime license review/);
+  assert.match(h.notes[0].body, /since 2026-11-20 19:37 CST;/, 'the inform says since when');
   assert.equal(fs.existsSync(path.join(h.queue, '.failed', 'held.json')), true);
 });
 

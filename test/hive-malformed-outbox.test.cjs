@@ -17,6 +17,13 @@ const rmTree = require('../test-support/rm-tree.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
+/** Age a file's mtime past the outbox settle window, as if its writer finished long ago. */
+function settled(file) {
+  const past = new Date(Date.now() - 60_000);
+  fs.utimesSync(file, past, past);
+  return file;
+}
+
 async function floor(t) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-malformed-outbox-'));
   t.after(() => rmTree(home));
@@ -95,7 +102,7 @@ test('literal CRLF inside a JSON string is repaired and preserved', async (t) =>
 test('irreparable structural JSON is logged and quarantined', async (t) => {
   const { hive, outbox } = await floor(t);
   const filename = 'structural.json';
-  writeOutbox(outbox, filename, '{"to":"god","body":');
+  settled(writeOutbox(outbox, filename, '{"to":"god","body":'));
 
   assert.equal(hive.routeOnce(), 0);
   assert.equal(hive.inbox('god-1').length, 0);
@@ -124,7 +131,7 @@ test('escaped quotes and backslashes keep their JSON semantics', async (t) => {
 
 test('an irreparable poison file does not block a valid file in the same pass', async (t) => {
   const { hive, outbox } = await floor(t);
-  writeOutbox(outbox, 'a-poison.json', '{"to":"god","body":');
+  settled(writeOutbox(outbox, 'a-poison.json', '{"to":"god","body":'));
   writeOutbox(outbox, 'b-good.json', JSON.stringify({ to: 'god', act: 'inform', body: 'still routed' }));
 
   assert.equal(hive.routeOnce(), 1);

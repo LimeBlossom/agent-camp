@@ -8,18 +8,19 @@ const { mkdtempSync, mkdirSync, rmSync, realpathSync, existsSync } = require('no
 const { join } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
 
 const { jailPlan, jailArgv, JAIL_BWRAP } = loadTs('src/main/agentJail.ts');
-const ID = 'hazel-test01';
+const ID = 'grookey-test01';
 
 function planFor(provider) {
-  const base = realpathSync(mkdtempSync('/var/tmp/jail-provider-env-test-'));
+  const base = realpathSync(mkdtempSync(join(jailFixtureRoot(), 'jail-provider-env-test-')));
   const home = join(base, 'home');
   const hive = join(base, 'hive');
   const agentDir = join(hive, 'agents', ID);
   const scratchRoot = join(base, 'scratch');
   for (const d of [join(hive, 'bin'), agentDir, join(scratchRoot, ID), home]) mkdirSync(d, { recursive: true });
-  const r = jailPlan({ provider, agentId: ID, home, agentDir, hiveRoot: hive, scratchRoot, cwd: base, extraWritable: [], runtimeDirs: [] });
+  const r = jailPlan({ provider, agentId: ID, home, agentDir, hiveRoot: hive, scratchRoot, cwd: base, extraWritable: [], runtimeDirs: [], mainTrees: [] });
   assert.equal(r.ok, true, r.error);
   return { base, plan: r.plan };
 }
@@ -44,7 +45,7 @@ test('antigravity: the jail sets no Claude env', () => {
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
-test('claude: the jailed process sees DISABLE_AUTOUPDATER=1', { skip: !existsSync(JAIL_BWRAP) && 'no bwrap' }, () => {
+test('claude: the jailed process sees DISABLE_AUTOUPDATER=1', { skip: liveJailSkip(JAILED, existsSync(JAIL_BWRAP)) }, () => {
   const { base, plan } = planFor('claude');
   try {
     const r = spawnSync(JAIL_BWRAP, jailArgv(plan, ['/bin/sh', '-c', 'printf %s "$DISABLE_AUTOUPDATER"']), { encoding: 'utf8' });

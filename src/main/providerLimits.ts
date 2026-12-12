@@ -317,6 +317,7 @@ export type LimitDecision =
  * counts as a way out when it draws on a different engine that is not exhausted
  * (another model on the same meter hits the same wall). `canSwitch` is false for an
  * agent that must keep its session (a temporary worker, one the human holds).
+ * `creditsOnly` pins the agent to its engine outright: it waits, never switches.
  */
 export function limitDecision(
   current: EngineId | undefined,
@@ -324,8 +325,10 @@ export function limitDecision(
   pick: { index: number } | null,
   map: ExhaustionMap,
   nowMs: number,
-  canSwitch = true
+  canSwitch = true,
+  creditsOnly = false
 ): LimitDecision {
+  if (creditsOnly) canSwitch = false;
   if (!isExhausted(map, current, nowMs)) return { kind: 'ok' };
   const alt = pick ? cands[pick.index] : undefined;
   if (canSwitch && pick && alt && alt.engine !== current && !isExhausted(map, alt.engine, nowMs)) {

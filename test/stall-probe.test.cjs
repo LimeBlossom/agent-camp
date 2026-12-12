@@ -35,10 +35,56 @@ test('a heartbeat gap nobody wrapped is reported; one a wrapped run explains is 
   assert.deepEqual(reports, []);
 });
 
+test('card 2040: a gap inside many short wrapped runs names the timer that ran', () => {
+  const { probe, reports, advance } = clockProbe();
+  advance(1000);
+  for (let i = 0; i < 10; i++) { probe.timed('timer:pollTick', () => advance(30)); probe.timed('ipc:fleet:x', () => advance(5)); }
+  probe.heartbeatGap(1000, 350);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].what, 'heartbeat');
+  assert.ok(reports[0].during.some((d) => /^timer:pollTick 10 runs 300ms$/.test(d)), JSON.stringify(reports[0]));
+  assert.equal(reports[0].why, undefined);
+});
+
 test('input lag: a key that waited is reported, a prompt one is not', () => {
   assert.equal(inputLagReport({ name: 'keydown', startTime: 0, processingStart: 8, processingEnd: 9, duration: 16 }), null);
   assert.deepEqual(
     inputLagReport({ name: 'keydown', startTime: 0, processingStart: 640, processingEnd: 642, duration: 656 }),
     { what: 'keydown', waitMs: 640, handleMs: 2 }
   );
+});
+
+test('card 1917: an unexplained heartbeat row says why no cause is named, and repeats inside 10s are folded into one row', () => {
+  const { probe, reports, advance } = clockProbe();
+  probe.heartbeatGap(0, 400);
+  assert.match(reports[0].why, /no timed run/);
+  advance(1000);
+  probe.heartbeatGap(1000, 300);
+  probe.heartbeatGap(1400, 300);
+  probe.heartbeatGap(1800, 300);
+  assert.equal(reports.length, 1, 'rate-limited: one row per 10s for the same what');
+  advance(11000);
+  probe.heartbeatGap(12000, 350);
+  assert.equal(reports.length, 2);
+  assert.equal(reports[1].repeats, 3, 'the suppressed count rides on the next row');
+});
+
+test('a short anonymous timer is named by its call site, not a bare "timeout"', () => {
+  const { probe, reports, advance } = clockProbe();
+  const realTimeout = globalThis.setTimeout;
+  const fired = [];
+  globalThis.setTimeout = (fn) => { fired.push(fn); return 0; };
+  try {
+    probe.install({ handle() {}, on() {} });
+    globalThis.setTimeout(() => advance(STALL_REPORT_MS + 5), 10);
+  } finally {
+    const wrappedTimeout = globalThis.setTimeout;
+    globalThis.setTimeout = realTimeout;
+    void wrappedTimeout;
+  }
+  fired.at(-1)();
+  const timer = reports.find((r) => r.what.startsWith('timer:'));
+  assert.ok(timer, 'the stall is reported');
+  assert.notEqual(timer.what, 'timer:timeout');
+  assert.match(timer.what, /stall-probe\.test\.cjs/);
 });

@@ -45,7 +45,7 @@ async function floor(t, onEvent) {
   t.after(() => rmTree(home));
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'jim-1', name: 'Jim', provider: 'claude', cwd: home });
-  const server = new HookServer(hive, () => null, () => CONFIG, undefined, undefined, undefined, onEvent);
+  const server = new HookServer(hive, () => null, () => CONFIG, undefined, undefined, onEvent);
   const fire = (payload) => server.handle({ agent_id: 'jim-1', session_id: 's1', ...payload });
   notifications.length = 0;
   return { home, hive, server, fire };
@@ -140,7 +140,7 @@ test('Boss PostCompact reaches the observer used for reorientation', async (t) =
   await hive.ensureAgent({ id: 'god', name: 'Boss', isGod: true, provider: 'claude', cwd: home });
   const { bossCompactResumeText, isWorkStartPrompt } = loadTs('src/shared/hiveNudge.ts');
   const resumes = [];
-  const server = new HookServer(hive, () => null, () => CONFIG, undefined, undefined, undefined,
+  const server = new HookServer(hive, () => null, () => CONFIG, undefined, undefined,
     (agentId, event) => {
       if (event === 'PostCompact' && agentId && hive.isGod(agentId)) {
         resumes.push(bossCompactResumeText('/hive/agents/' + agentId));
@@ -151,4 +151,26 @@ test('Boss PostCompact reaches the observer used for reorientation', async (t) =
   assert.equal(resumes.length, 1);
   assert.match(resumes[0], /my-tasks\.md/);
   assert.equal(isWorkStartPrompt(resumes[0]), true);
+});
+
+test('Codex Boss reorientation waits through an idle resume and joins one natural prompt on the same thread', async (t) => {
+  const { hive, home } = await floor(t);
+  await hive.ensureAgent({ id: 'god', name: 'Boss', isGod: true, provider: 'codex', cwd: home });
+  const events = [];
+  const server = new HookServer(hive, () => ({ send: (channel) => events.push(channel) }), () => CONFIG);
+  const fire = (hook_event_name, p = {}) => server.handle({
+    agent_id: 'god', session_id: 'thread-a', hook_event_name, ...p,
+  });
+  const prompt = { prompt: 'Continue the current card.' };
+  const normal = await fire('UserPromptSubmit', prompt);
+  const context = (response) => response?.hookSpecificOutput?.additionalContext ?? '';
+  const reorientation = /my-tasks\.md/;
+  assert.doesNotMatch(context(normal), reorientation);
+  assert.doesNotMatch(context(await fire('PostCompact')), reorientation);
+  assert.doesNotMatch(context(await fire('SessionStart', { source: 'resume' })), reorientation);
+  assert.doesNotMatch(context(await fire('UserPromptSubmit', { prompt: '/compact' })), reorientation);
+  assert.doesNotMatch(context(await fire('UserPromptSubmit', { ...prompt, session_id: 'thread-b' })), reorientation);
+  assert.match(context(await fire('UserPromptSubmit', prompt)), reorientation);
+  assert.deepEqual(await fire('UserPromptSubmit', prompt), normal);
+  assert.ok(!events.includes('hive:compactResume'), 'no standalone resume delivery');
 });

@@ -14,7 +14,7 @@ export const DEFAULT_BOSS_INBOX_NUDGE: BossInboxNudgeConfig = {
   passiveActs: ['inform']
 };
 
-type Mail = { id: string; from: string; act: string };
+type Mail = { id: string; from: string; act: string; wake?: boolean };
 
 /** Tracks receipt times, not message timestamps: externally supplied dates need not be trustworthy. */
 export class BossInboxBatch {
@@ -28,7 +28,7 @@ export class BossInboxBatch {
     const present = new Set(fresh.map((m) => m.id));
     for (const id of this.arrived.keys()) if (!present.has(id)) this.arrived.delete(id);
     for (const m of fresh) if (!this.arrived.has(m.id)) this.arrived.set(m.id, now);
-    const immediate = (m: Mail): boolean => opts?.closing === true || cfg.immediateSenders.includes(m.from) || cfg.immediateActs.includes(m.act);
+    const immediate = (m: Mail): boolean => opts?.closing === true || m.wake === true || cfg.immediateSenders.includes(m.from) || cfg.immediateActs.includes(m.act);
     const eligible = fresh.filter((m) => immediate(m) || !cfg.passiveActs.includes(m.act));
     if (!eligible.length) return { due: false, ids: [] };
     const times = eligible.map((m) => this.arrived.get(m.id)!);

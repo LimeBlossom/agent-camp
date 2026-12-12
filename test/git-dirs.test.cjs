@@ -61,7 +61,9 @@ test('repos directly inside the cwd count too', (t) => {
   const root = tmp();
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   repo(path.join(root, 'src', 'one'));
-  assert.deepEqual(agentGitDirs(path.join(root, 'src'), []), [path.join(root, 'src', 'one', '.git')]);
+  // Ceiling at root: without it the climb walks up to /tmp, so a stray /tmp/.git
+  // from another test would count as this agent's repo.
+  assert.deepEqual(agentGitDirs(path.join(root, 'src'), [], [], root), [path.join(root, 'src', 'one', '.git')]);
 });
 
 test('the home repo is never reached by climbing from below it', (t) => {
@@ -79,15 +81,15 @@ test('open tasks name repos by absolute path or by project label, inside the pro
   const outside = tmp();
   t.after(() => { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(outside, { recursive: true, force: true }); });
   repo(path.join(root, 'Sphere-Survivors'));
-  repo(path.join(root, 'BetaGame'));
-  fs.mkdirSync(path.join(root, 'BetaGame', 'Assets'), { recursive: true });
+  repo(path.join(root, 'GravityTactics'));
+  fs.mkdirSync(path.join(root, 'GravityTactics', 'Assets'), { recursive: true });
   repo(path.join(outside, 'Elsewhere'));
   const found = taskRepoRoots([
-    { text: `Fix lighting in ${path.join(root, 'BetaGame', 'Assets', 'Missing.cs')}.`, project: 'Alpha' },
+    { text: `Fix lighting in ${path.join(root, 'GravityTactics', 'Assets', 'Missing.cs')}.`, project: 'WWR' },
     { text: 'Port the shader', project: 'SphereSurvivors' },
     { text: `See ${path.join(outside, 'Elsewhere')}`, project: 'Studio' }
   ], [root]);
-  assert.deepEqual(found.sort(), [path.join(root, 'BetaGame'), path.join(root, 'Sphere-Survivors')].sort());
+  assert.deepEqual(found.sort(), [path.join(root, 'GravityTactics'), path.join(root, 'Sphere-Survivors')].sort());
 });
 
 test('a `_` grouping folder adds the repos directly inside it, one level only', (t) => {

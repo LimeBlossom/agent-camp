@@ -1,14 +1,15 @@
 /**
  * Camp-wide model tiers (config.json `modelTiers`): one ordered list each for top, strong,
- * medium and light models, set by the human. Each roster agent has a `tier` (the Boss:
+ * medium and light models, set by Lime. Each roster agent has a `tier` (the Boss:
  * config `godTier`) in place of its own model list; no agent sits on top. A card's
  * difficulty picks the tier a fresh session starts on; the walk then goes down the tiers,
- * and back up only as far as the agent's own tier. Top is walked only by an escalated hard
- * card. Pure, so the Edit Agent modal shows the walk main applies.
+ * and back up only as far as the agent's own tier. Escalations and art kinds can reach top.
+ * Pure, so the Edit Agent modal shows the walk main applies.
  */
 import { cleanModelList, entryLabel, parseModelEntry, sameEntry, type AgentModelEntry } from './modelEntry';
 import { modelStrength } from './modelStrength';
 import type { Difficulty } from './difficulty';
+import { currentStep, type CurrentStep, type StepsCard } from './cardSteps';
 import { applyReservations, isReservationActive, reservationCovers, type Reservation } from './reservations';
 import { isArtWorkKind, type WorkKind } from './workKind';
 
@@ -31,54 +32,100 @@ export function emptyTiers(): ModelTiers {
 const rank = (t: Tier): number => TIERS.indexOf(t);
 const asAgentTier = (t: Tier): AgentTier => (t === 'top' ? 'strong' : t);
 
-/** Why a hard card's next fresh session starts on top. */
+/** Why a card's next fresh session starts higher, and on which tier. */
 export interface Escalation {
   reason: 'send-back' | 'self';
   detail: string;
+  /** The tier the next session starts on; absent on escalations stored before
+   *  camp-escalate-one-tier, which start on top. */
+  tier?: Tier;
+  /** The model the failed round ran on. */
+  from?: string;
 }
 
-/** A hard card escalates after a send-back (named first) or when its assignee asked
- *  (card `escalation`, set by a worker task-patch `escalate`). Other cards never do. */
-export function cardEscalation(card: { difficulty?: unknown; sendBacks?: unknown; escalation?: unknown } | null | undefined): Escalation | undefined {
-  if (!card || card.difficulty !== 'hard') return undefined;
-  const n = typeof card.sendBacks === 'number' ? card.sendBacks : 0;
-  if (n >= 1) return { reason: 'send-back', detail: `${n} send-back${n === 1 ? '' : 's'}` };
-  const why = (card.escalation as { reason?: unknown } | undefined)?.reason;
-  if (typeof why === 'string' && why.trim()) return { reason: 'self', detail: why.trim() };
-  return undefined;
+/** Where an escalation moves a card: one tier above the model the failed round ran on,
+ *  capped at top; top when that model is unknown. `to` names the tier's first model. */
+export interface EscalationTarget { tier: Tier; from?: string; to: string }
+
+export function escalationTarget(tiers: ModelTiers, failed: AgentModelEntry | undefined): EscalationTarget {
+  const at = failed ? (tierOfEntry(tiers, failed) ?? defaultTierFor(failed.model)) : undefined;
+  const tier: Tier = at ? TIERS[Math.max(0, rank(at) - 1)] : 'top';
+  const first = (tiers[tier] ?? [])[0];
+  return { tier, ...(failed ? { from: failed.model ?? entryLabel(failed) } : {}), to: first ? (first.model ?? entryLabel(first)) : TIER_LABEL[tier] };
 }
 
-/** The tiers a fresh session tries, in order. Hard starts on strong, easy on light,
- *  anything else on the agent's own tier; then every tier below the start, then the
- *  tiers above it, nearest first, up to the higher of the start and the agent's tier.
- *  An escalated hard card or an art kind (splat, visual-judgment, image-making) puts
- *  top in front; nothing else ever walks top. */
-export function tierWalk(agentTier: Tier, difficulty?: Difficulty, escalation?: Escalation, kind?: WorkKind): Tier[] {
-  const own = asAgentTier(agentTier);
-  const start: AgentTier = difficulty === 'hard' ? 'strong' : difficulty === 'easy' ? 'light' : own;
+/** The card-notes line for an escalation. */
+export function escalationLine(by: string, reason: string, target: EscalationTarget, onSendBack = false): string {
+  return `escalated by ${by}${onSendBack ? ' on send-back' : ''}${target.from ? ` from ${target.from}` : ''} to ${target.to} (${TIER_LABEL[target.tier]}): ${reason}`;
+}
+
+/** A step escalates only through its card's `escalation` field: set by a rework sent
+ *  with escalate:{reason} (source 'send-back') or by its assignee's task-patch `escalate`,
+ *  on the step current then. It applies while that step is current, at any difficulty.
+ *  The send-back count never escalates. */
+export function cardEscalation(card: (StepsCard & { escalation?: unknown }) | null | undefined): Escalation | undefined {
+  if (!card) return undefined;
+  const e = card.escalation as { reason?: unknown; source?: unknown; tier?: unknown; from?: unknown; step?: unknown } | null | undefined;
+  const why = e?.reason;
+  if (typeof why !== 'string' || !why.trim()) return undefined;
+  // An escalation applies to the step it was sent on only. One stored before steps existed
+  // (no step) has expired: it never walks a card, and the next send-back or difficulty patch clears it.
+  if (typeof e?.step !== 'number' || e.step !== currentStep(card).number) return undefined;
+  return {
+    reason: e?.source === 'send-back' ? 'send-back' : 'self', detail: why.trim(),
+    ...(isTier(e?.tier) ? { tier: e.tier } : {}),
+    ...(typeof e?.from === 'string' && e.from ? { from: e.from } : {})
+  };
+}
+
+/** What a fresh session on `card` walks for: its current step, that step's difficulty
+ *  (its own, else the card's) and the escalation on it. The one place a card's
+ *  difficulty reaches the model pick. */
+export function cardWalkFields(card: (StepsCard & { escalation?: unknown }) | null | undefined): { step: CurrentStep | null; difficulty?: Difficulty; escalation?: Escalation } {
+  if (!card) return { step: null };
+  const step = currentStep(card);
+  const escalation = cardEscalation(card);
+  return { step, ...(step.difficulty ? { difficulty: step.difficulty } : {}), ...(escalation ? { escalation } : {}) };
+}
+
+/** The tiers a fresh session tries, in order. Hard requires strong or above. A worker has no tier
+ *  of its own (Lime 2026-12-04): its start is the difficulty alone, easy on light, normal or absent
+ *  on medium, hard on strong, and it walks back up to strong when the lower tiers are full. Only the
+ *  Boss (`isGod`) starts from its own tier (`godTier`) and never walks above it. After the start comes
+ *  every tier below it, then the tiers above it, nearest first, up to the ceiling.
+ *  An escalated card puts its escalation tier (top when unset) in front; an art kind
+ *  (splat, visual-judgment, image-making) puts top in front; nothing else ever walks top.
+ *  With artProvider set, resolveAgentWalk runs an art kind on that provider only, and that provider on art only. */
+export function tierWalk(agentTier: Tier, difficulty?: Difficulty, escalation?: Escalation, kind?: WorkKind, isGod = false): Tier[] {
+  const own: AgentTier = isGod ? asAgentTier(agentTier) : 'strong';
+  const start: AgentTier = difficulty === 'hard' ? 'strong' : difficulty === 'easy' ? 'light' : isGod ? own : 'medium';
   const s = rank(start);
   const ceiling = Math.min(s, rank(own));
   const walk = [...TIERS.slice(s), ...TIERS.slice(ceiling, s).reverse()];
-  return (difficulty === 'hard' && escalation) || isArtWorkKind(kind) ? ['top', ...walk] : walk;
+  const front: Tier | undefined = isArtWorkKind(kind) ? 'top' : escalation ? (escalation.tier ?? 'top') : undefined;
+  const order = front ? [front, ...walk.filter((t) => t !== front)] : walk;
+  return difficulty === 'hard' ? order.filter(aboveHardFloor) : order;
 }
 
-/** The stored tier lists as known entries. A model listed twice keeps its first place,
- *  strongest tier first; anything malformed is dropped. */
+const aboveHardFloor = (tier: Tier): boolean => rank(tier) <= rank('strong');
+
+export const HARD_MODEL_WAIT = 'Waiting for an eligible strong or top model for the hard step';
+
+/** The stored tier lists as known entries. A model may sit in several tiers; a repeat
+ *  inside one tier and anything malformed are dropped. */
 export function parseModelTiers(raw: unknown): ModelTiers {
   const out = emptyTiers();
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
-  const seen: AgentModelEntry[] = [];
   for (const t of TIERS) {
     for (const e of cleanModelList((raw as Record<string, unknown>)[t])) {
-      if (seen.some((s) => sameEntry(s, e))) continue;
-      seen.push(e);
+      if (out[t].some((s) => sameEntry(s, e))) continue;
       out[t].push(e);
     }
   }
   return out;
 }
 
-/** Whether tier lists may be saved: every entry valid, each model in one tier only. */
+/** Whether tier lists may be saved: every entry valid, no model twice in one tier. */
 export function validateModelTiers(raw: unknown): { ok: true; tiers: ModelTiers } | { ok: false; reason: string } {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { ok: false, reason: 'modelTiers must be { top, strong, medium, light }' };
   const out = emptyTiers();
@@ -89,8 +136,7 @@ export function validateModelTiers(raw: unknown): { ok: true; tiers: ModelTiers 
     for (const [i, item] of list.entries()) {
       const res = parseModelEntry(item);
       if (!res.ok) return { ok: false, reason: `${t} tier entry ${i + 1}: ${res.reason}` };
-      const dup = where.find((w) => sameEntry(w.entry, res.entry));
-      if (dup) return { ok: false, reason: `${entryLabel(res.entry)} is in both ${dup.tier} and ${t}` };
+      if (where.some((w) => w.tier === t && sameEntry(w.entry, res.entry))) return { ok: false, reason: `${entryLabel(res.entry)} is listed twice in ${t}` };
       where.push({ entry: res.entry, tier: t });
       out[t].push(res.entry);
     }
@@ -130,80 +176,128 @@ export interface WalkEntry {
 }
 
 export interface AgentWalk {
+  /** Effective difficulty of the step this walk is for. */
+  difficulty?: Difficulty;
   /** The tiers walked, in order, after any widening. */
   tiers: Tier[];
+  /** The sole Strong entry tried between Medium and Light on this walk, if configured. */
+  mediumFallback?: AgentModelEntry;
+  /** Index in `tiers` of the Strong step that holds only the Sol fallback (the other Strong step, later, holds the rest). */
+  solAt?: number;
   walk: WalkEntry[];
   /** Entries the agent's placement rules out. */
   excluded: Array<{ entry: AgentModelEntry; tier: Tier; reason: string }>;
   /** One line per reservation that excluded or preferred something. */
   notes: string[];
+  /** Active reservations that keep their engine from this card's kind; a pin on one is refused. */
+  reservedAway: Reservation[];
   /** Set when reservations left nothing to run. */
   blocked?: string;
-  /** Set when nothing on the walk could run the agent and further tiers were added. */
+  /** Set when nothing on the walk could run the Boss and further tiers were added; a worker's walk already covers every tier. */
   widened?: string;
-  /** Set when the walk starts on top because the card escalated. */
+  /** The escalation applied to this walk. */
   escalated?: Escalation;
 }
 
 export interface WalkInput {
   tiers: ModelTiers;
   agentTier: Tier;
+  isGod?: boolean;
   difficulty?: Difficulty;
-  /** The card's escalation (cardEscalation); walks top only on a hard card. */
+  /** The current step's escalation (cardEscalation). */
   escalation?: Escalation;
   nowMs: number;
   reservations?: readonly Reservation[];
   kind?: WorkKind;
   /** Why this agent cannot run an entry, or null when it can. */
   exclusion?: (e: AgentModelEntry) => string | null;
+  /** Art kinds run on this provider only, and it runs art kinds only (config artProvider, Lime 2026-12-11). */
+  artProvider?: string;
 }
 
 /** The agent's ordered entries for a fresh start: the tier walk, minus what its placement
  *  rules out, widened to the remaining tiers when that leaves nothing, then reservations
  *  applied over the walk (entries reserved for the card's kind first, from any tier). */
 export function resolveAgentWalk(input: WalkInput): AgentWalk {
-  const order = tierWalk(input.agentTier, input.difficulty, input.escalation, input.kind);
-  const escalated = input.difficulty === 'hard' && input.escalation ? input.escalation : undefined;
+  const art = isArtWorkKind(input.kind);
+  const pin = input.artProvider;
+  const kindRule = (e: AgentModelEntry): string | null =>
+    !pin || art === (e.provider === pin) ? null : art ? `${input.kind} work runs on ${pin} only` : `${pin} runs art work only`;
+  const exclusionOf = (e: AgentModelEntry): string | null => kindRule(e) ?? input.exclusion?.(e) ?? null;
+  const order = tierWalk(input.agentTier, input.difficulty, input.escalation, input.kind, !!input.isGod);
+  const hard = input.difficulty === 'hard';
+  const escalated = input.escalation;
   const excluded: AgentWalk['excluded'] = [];
-  const runnable = (tiers: readonly Tier[]): WalkEntry[] => tiers.flatMap((tier) => (input.tiers[tier] ?? []).flatMap((entry) => {
-    const why = input.exclusion?.(entry) ?? null;
+  const runnable = (tier: Tier, entries = input.tiers[tier] ?? []): WalkEntry[] => entries.flatMap((entry) => {
+    const why = exclusionOf(entry) ?? null;
     if (why) { excluded.push({ entry, tier, reason: why }); return []; }
     return [{ entry, tier }];
-  }));
+  });
   let walked = [...order];
-  let kept = runnable(order);
+  let kept = order.flatMap((tier) => runnable(tier));
   let widened: string | undefined;
-  const rest = [...AGENT_TIERS].reverse().filter((t) => !order.includes(t));
+  let mediumFallback: AgentModelEntry | undefined;
+  let solAt: number | undefined;
+  const rest = hard || !input.isGod ? [] : [...AGENT_TIERS].reverse().filter((t) => !order.includes(t));
   if (!kept.length && rest.length) {
-    kept = runnable(rest);
+    kept = rest.flatMap((tier) => runnable(tier));
     walked = [...order, ...rest];
     widened = `nothing in tier ${order.join(', ')} can run this agent; widened to ${rest.join(', ')}`;
+  } else if (!input.isGod && input.difficulty !== 'easy' && order[0] === 'medium') {
+    const sol = input.tiers.strong?.find((entry) => entry.provider === 'codex' && entry.model === 'gpt-6.2-sol');
+    // Only a Sol that survives the agent's exclusions gets its own step.
+    if (sol && !exclusionOf(sol)) {
+      mediumFallback = sol;
+      // Sol sits right after medium, ahead of light; a worker's later strong step must not list it twice.
+      walked.splice(1, 0, 'strong');
+      solAt = 1;
+      kept = kept.filter((w) => !(w.tier === 'strong' && w.entry.provider === mediumFallback!.provider && w.entry.model === mediumFallback!.model));
+      const afterMedium = kept.filter((entry) => entry.tier === 'medium').length;
+      kept.splice(afterMedium, 0, ...runnable('strong', [mediumFallback]));
+    }
   }
+
+  // A model listed in two tiers runs once, at its first place on the walk.
+  kept = kept.filter((w, i) => kept.findIndex((x) => sameEntry(x.entry, w.entry)) === i);
 
   const reservations = input.reservations ?? [];
   const nowMs = input.nowMs;
   const onWalk = applyReservations(kept, reservations, input.kind, nowMs, (w) => w.entry);
+  if (mediumFallback && !onWalk.list.some((w) => sameEntry(w.entry, mediumFallback!))) {
+    // A reservation took Sol off the walk: its step goes too.
+    walked.splice(solAt!, 1);
+    solAt = undefined;
+    mediumFallback = undefined;
+  }
   const active = reservations.filter((r) => isReservationActive(r, nowMs));
   const coveredForKind = (e: AgentModelEntry) => input.kind !== undefined && active.some((r) => reservationCovers(r, e));
   const everywhere = applyReservations(
-    TIERS.flatMap((tier) => (input.tiers[tier] ?? []).filter((entry) => !input.exclusion?.(entry)).map((entry) => ({ entry, tier }))),
+    TIERS.filter((tier) => !hard || aboveHardFloor(tier))
+      .flatMap((tier) => (input.tiers[tier] ?? []).filter((entry) => !exclusionOf(entry)).map((entry) => ({ entry, tier }))),
     reservations, input.kind, nowMs, (w) => w.entry
   );
   const preferred = everywhere.list.filter((w) => coveredForKind(w.entry)).map((w) => ({ ...w, preferred: true }));
   const walk = [...preferred, ...onWalk.list.filter((w) => !preferred.some((p) => sameEntry(p.entry, w.entry)))];
+  const kindBlocked = !walk.length && excluded.some((x) => kindRule(x.entry) !== null)
+    ? `nothing this agent can run is allowed for ${art ? input.kind : 'non-art'} work: art runs on ${pin} only and ${pin} runs art only`
+    : undefined;
   const notes = [...new Set([...onWalk.notes, ...everywhere.notes.filter((n) => / preferred for /.test(n))])];
   return {
+    ...(input.difficulty ? { difficulty: input.difficulty } : {}),
     tiers: walked,
+    ...(mediumFallback ? { mediumFallback } : {}),
+    ...(solAt !== undefined ? { solAt } : {}),
     walk,
     excluded,
     notes,
-    ...(!walk.length && onWalk.blocked ? { blocked: onWalk.blocked } : {}),
+    reservedAway: active.filter((r) => input.kind === undefined || !r.kinds.includes(input.kind)),
+    ...(kindBlocked ? { blocked: kindBlocked } : !walk.length && onWalk.blocked ? { blocked: onWalk.blocked } : {}),
     ...(widened ? { widened } : {}),
     ...(escalated ? { escalated } : {})
   };
 }
 
-/** Placed on the top tier by the migration. */
+/** Placed on the top tier by the migration (Lime 2026-11-21). */
 export const FABLE_ENTRY: AgentModelEntry = { provider: 'claude', model: 'claude-fable-5-2' };
 
 export interface MigrationAgent {
@@ -278,4 +372,9 @@ export function planTierMigration(input: { god?: Omit<MigrationAgent, 'id'>; age
   const agentTiers: Record<string, AgentTier> = {};
   for (const a of input.agents) if (!a.archived) agentTiers[a.id] = tierFor(a);
   return { tiers, agentTiers, ...(input.god ? { godTier: tierFor(input.god) } : {}) };
+}
+
+/** The name of the walk's `i`th tier step; the Sol-only Strong step reads "Strong (Sol fallback)" so it is not mistaken for the later Strong step. */
+export function walkStepLabel(walk: Pick<AgentWalk, 'tiers' | 'solAt'>, i: number): string {
+  return TIER_LABEL[walk.tiers[i]] + (walk.solAt === i ? ' (Sol fallback)' : '');
 }

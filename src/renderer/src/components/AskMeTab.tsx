@@ -4,14 +4,16 @@ import { PixelBadge } from './PixelBadge';
 import { useStore } from '@/store/store';
 import { MarkdownPreview } from '@/markdown/MarkdownPreview';
 import { type HiveTask, type HumanQA, openQuestion, waitsOnHuman } from './TasksKanban';
-import { compareByNewestAsk } from './askMeOrder';
-import { projectCounts, projectOf } from '@shared/askMeProject';
+import { askSortOrDefault, boardProjectCounts, DATE_SORTS, type DateSort, settleSavedProject, sortByDate } from '@shared/tasksFilter';
+import { type Difficulty, shownDifficulty } from '@shared/difficulty';
+import { hasMergeAction } from '@shared/mergeAsk';
 import { backlogMailBody, backlogPatch, dependentsTree } from '@shared/backlog';
 import { cardNickname } from '@shared/cardNickname';
 import { siblingRoots } from '@/markdown/mdLinks';
 import { useRtl } from '@/i18n/useDirection';
 import { useCardFiles } from './cardFiles';
-import { AnswerBox } from './AnswerBox';
+import { OpenAskAnswer } from './OpenAskAnswer';
+import { CardRelations } from './CardRelations';
 
 export { useCardFiles };
 
@@ -59,16 +61,18 @@ export function openAsks(t: HiveTask): HumanQA[] {
 }
 
 const PROJECT_KEY = 'cth.askMeProject';
+const ASK_SORT_KEY = 'cth.askMeSort';
+const SORT_KEYS: Record<DateSort, string> = { newest: 'kanban.sortNewest', oldest: 'kanban.sortOldest' };
 
-export function ProjectChip({ label, count, on, onClick }: { label: string; count: number; on: boolean; onClick: () => void }) {
+export function ProjectChip({ label, count, on, onClick }: { label: string; count?: number; on: boolean; onClick: () => void }) {
   return (
-    <button onClick={onClick} style={{
+    <button onClick={onClick} aria-pressed={on} style={{
       border: 'none', cursor: 'pointer', padding: '2px 8px 1px',
       fontFamily: 'var(--cth-font-ui)', fontSize: 12,
       background: on ? 'var(--cth-ink-900)' : 'var(--cth-cream-200)',
       color: on ? 'var(--cth-cream-100)' : 'var(--cth-ink-900)',
       boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)'
-    }}>{label} {count}</button>
+    }}>{count === undefined ? label : `${label} ${count}`}</button>
   );
 }
 
@@ -84,8 +88,15 @@ export function useProjectFilter(storageKey: string, cards: HiveTask[]) {
     setProjectState(p);
     try { if (p) window.localStorage.setItem(storageKey, p); else window.localStorage.removeItem(storageKey); } catch { /* per-viewer nicety only */ }
   };
-  const projects = projectCounts(cards);
-  const shown = project ? cards.filter((t) => projectOf(t) === project) : cards;
+  // The real projects (projects.json) are the only chips; title words never make one.
+  const [validProjects, setValidProjects] = useState<string[]>([]);
+  useEffect(() => { window.cth.hiveProjects().then(setValidProjects).catch(() => { /* no chips until it loads */ }); }, []);
+  const projects = boardProjectCounts(cards, validProjects);
+  // A saved project the real list no longer offers (an old "Other" or title word) would list nothing with no chip lit: drop it once the list loads.
+  useEffect(() => {
+    if (settleSavedProject(project, validProjects) !== project) setProject(null);
+  });
+  const shown = project ? cards.filter((t) => t.project === project) : cards;
   return { project, setProject, projects, shown };
 }
 
@@ -106,8 +117,21 @@ export function ProjectFilter({ filter, total }: { filter: ReturnType<typeof use
   );
 }
 
+/** Newest first / Oldest first, the phone's ASK ME sort row in the desktop's chips. */
+export function AskSortControl({ sort, onChange }: { sort: DateSort; onChange: (s: DateSort) => void }) {
+  const { t: translate } = useTranslation();
+  return (
+    <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+      <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, color: 'var(--cth-ink-500)' }}>{translate('askMe.sortLabel')}</span>
+      {DATE_SORTS.map((s) => (
+        <ProjectChip key={s} label={translate(SORT_KEYS[s])} on={sort === s} onClick={() => onChange(s)} />
+      ))}
+    </div>
+  );
+}
+
 /** The card header: title (opens the task detail), then the assignee badge, then `children` (actions). */
-export function CardHeader({ task, assignee, children }: { task: HiveTask; assignee?: string; children?: React.ReactNode }) {
+export function CardHeader({ task, assignee, difficulty, children }: { task: HiveTask; assignee?: string; difficulty?: Difficulty; children?: React.ReactNode }) {
   const { t: translate } = useTranslation();
   const openTaskDetail = useStore((s) => s.openTaskDetail);
   const nickname = cardNickname(task);
@@ -116,17 +140,20 @@ export function CardHeader({ task, assignee, children }: { task: HiveTask; assig
       display: 'flex', alignItems: 'center', gap: 8, padding: '6px 9px',
       background: 'var(--cth-lilac-light, #ece2f5)', boxShadow: 'inset 0 -1px 0 var(--cth-ink-700)'
     }}>
-      <button
-        onClick={() => openTaskDetail(task.id)}
-        title={task.title}
-        style={{
-          border: 'none', background: 'transparent', cursor: 'pointer', padding: 0, textAlign: 'left',
-          fontFamily: 'var(--cth-font-mono)', fontSize: 15, color: 'var(--cth-ink-900)',
-          flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'
-        }}
-      >
-        {nickname || task.title}
-      </button>
+      <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', gap: 6 }}>
+        <button
+          onClick={() => openTaskDetail(task.id)}
+          title={task.title}
+          style={{
+            border: 'none', background: 'transparent', cursor: 'pointer', padding: 0, textAlign: 'left',
+            fontFamily: 'var(--cth-font-mono)', fontSize: 15, color: 'var(--cth-ink-900)',
+            minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'
+          }}
+        >
+          {nickname || task.title}
+        </button>
+        {difficulty && <span style={{ flexShrink: 0, fontSize: 11, color: 'var(--cth-ink-500)' }}>{difficulty}</span>}
+      </div>
       {assignee && <PixelBadge status="blocked" label={assignee} />}
       {children}
     </div>
@@ -174,8 +201,6 @@ export function AskMeTab() {
   const [tasks, setTasks] = useState<HiveTask[]>([]);
   // Drafts live in the STORE (keyed by task id): switching tabs unmounts this
   // view, and a half-typed answer must survive the round trip.
-  const drafts = useStore((s) => s.answerDrafts);
-  const setAnswerDraft = useStore((s) => s.setAnswerDraft);
   const openTaskDetail = useStore((s) => s.openTaskDetail);
   const { rootsFor, openFile } = useCardFiles();
   const [sending, setSending] = useState<string | null>(null);
@@ -194,16 +219,17 @@ export function AskMeTab() {
   const nameFor = (id?: string): string | undefined =>
     id ? (agents.find((a) => a.id === id)?.name ?? restorable.find((a) => a.id === id)?.name ?? id) : undefined;
 
-  // Newest ask at the top, oldest at the bottom. Before this the board had no
-  // comparator at all, so a question's position was an accident of where its
-  // card sat in tasks.json. `filter` already returns a fresh array, so sorting
-  // in place never touches the store's own ordering. The ask each card is
-  // ranked by comes from openQuestion() — the same predicate waitsOnHuman uses
-  // — and only this OUTER list is sorted; a card's humanQA history stays
-  // chronological (see askMeOrder.ts).
-  const allWaiting = tasks
-    .filter(waitsOnHuman)
-    .sort((a, b) => compareByNewestAsk(openQuestion(a), openQuestion(b)));
+  // The phone's ASK ME order (card 2148): each card by its open ask (openQuestion, the predicate
+  // waitsOnHuman uses), newest or oldest first, undated last. Only this outer list is sorted; a
+  // card's humanQA history stays chronological.
+  const [askSort, setAskSortState] = useState<DateSort>(() => {
+    try { return askSortOrDefault(window.localStorage.getItem(ASK_SORT_KEY)); } catch { return 'newest'; }
+  });
+  const setAskSort = (s: DateSort): void => {
+    setAskSortState(s);
+    try { if (s === 'oldest') window.localStorage.setItem(ASK_SORT_KEY, s); else window.localStorage.removeItem(ASK_SORT_KEY); } catch { /* per-viewer nicety only */ }
+  };
+  const allWaiting = sortByDate(tasks.filter(waitsOnHuman), askSort, (t) => openQuestion(t)?.askedAt);
   const filter = useProjectFilter(PROJECT_KEY, allWaiting);
   const { project, shown: waiting } = filter;
 
@@ -218,35 +244,6 @@ export function AskMeTab() {
    * never land on a different question the god swapped in underneath us — in
    * that case nothing is written and the draft is kept.
    */
-
-  const sendAnswer = async (task: HiveTask) => {
-    const text = (drafts[task.id] ?? '').trim();
-    const open = openQuestion(task);
-    if (!text || !open || sending) return;
-    setSending(task.id);
-    try {
-      // 1) Document the answer ON the card.
-      const next = tasks.map((t) => {
-        if (t.id !== task.id) return t;
-        const qa = (t.humanQA ?? []).map((e) =>
-          e === open || (e.q === open.q && !e.a)
-            ? { ...e, a: text, answeredAt: new Date().toISOString() }
-            : e
-        );
-        return { ...t, humanQA: qa };
-      });
-      const updated = next.find((candidate) => candidate.id === task.id);
-      const result = updated
-        ? await window.cth.hivePatchTask(task.id, { humanQA: updated.humanQA })
-        : { ok: false };
-      if (!result.ok) throw new Error('task changed before answer could be saved');
-      setTasks(next);
-      // 2) The harness unblocks the card and mails the assignee (or the Boss).
-      await window.cth.hiveHumanAnswer(task.id, open.q, text);
-      setAnswerDraft(task.id, '');
-    } catch { /* leave the draft so the user can retry */ }
-    setSending(null);
-  };
 
   // Dismiss the open ask off the ASK ME board WITHOUT answering it. We mark the
   // open humanQA entry `dismissedAt` (no fabricated answer) so openQuestion()
@@ -278,7 +275,7 @@ export function AskMeTab() {
   };
 
   // Shelve the card in the Backlog. The open question stays on the card and
-  // returns to this board when the human brings the card back.
+  // returns to this board when Lime brings the card back.
   const sendToBacklog = async (task: HiveTask) => {
     if (sending === task.id) return;
     setSending(task.id);
@@ -302,6 +299,7 @@ export function AskMeTab() {
     // questions and answers. Display/badge bits keep their explicit faces.
     <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', background: 'var(--cth-paper-200)', padding: 10, display: 'flex', flexDirection: 'column', gap: 10, fontFamily: 'var(--cth-font-mono)' }}>
       <ProjectFilter filter={filter} total={allWaiting.length} />
+      {allWaiting.length > 0 && <AskSortControl sort={askSort} onChange={setAskSort} />}
       {waiting.length === 0 && project && allWaiting.length > 0 && (
         <div style={{ textAlign: 'center', padding: '24px 12px', color: 'var(--cth-ink-500)', fontSize: 12 }}>
           {translate('askMe.emptyProject', { project })}
@@ -323,7 +321,7 @@ export function AskMeTab() {
             background: 'var(--cth-paper-100)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-100)',
             display: 'flex', flexDirection: 'column'
           }}>
-            <CardHeader task={t} assignee={nameFor(t.assignee)}>
+            <CardHeader task={t} assignee={nameFor(t.assignee)} difficulty={shownDifficulty(t)}>
               <button
                 onClick={() => void sendToBacklog(t)}
                 disabled={sending === t.id}
@@ -357,6 +355,8 @@ export function AskMeTab() {
             </CardHeader>
 
             <div style={{ padding: 9, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <CardRelations task={t} all={tasks} />
+
               {/* The question, rendered as markdown. The god writes these with
                   emphasis, lists, `code` and links; as plain text the asterisks
                   and backticks were on screen literally. The card variant keeps
@@ -371,14 +371,12 @@ export function AskMeTab() {
                 </div>
               ))}
 
-              <AnswerBox
-                value={drafts[t.id] ?? ''}
-                onChange={(text) => setAnswerDraft(t.id, text)}
-                onSend={() => void sendAnswer(t)}
-                busy={sending === t.id}
-                placeholder={translate('askMe.answerPlaceholder')}
-                sendLabel={translate('askMe.respond')}
-                busyLabel={translate('askMe.sending')}
+              {openQuestion(t) && (
+              <OpenAskAnswer
+                task={t}
+                open={openQuestion(t)!}
+                merge={hasMergeAction(t, openQuestion(t))}
+                onAnswered={(humanQA) => setTasks((all) => all.map((x) => (x.id === t.id ? { ...x, humanQA } : x)))}
               >
                 {(t.humanQA?.filter((e) => e.a).length ?? 0) > 0 && (
                   <button
@@ -398,7 +396,8 @@ export function AskMeTab() {
                     })()}
                   </button>
                 )}
-              </AnswerBox>
+              </OpenAskAnswer>
+              )}
 
               <StuckList stuck={stuck} nameFor={nameFor} />
             </div>

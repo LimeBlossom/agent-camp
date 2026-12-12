@@ -173,7 +173,7 @@ test('every hook installer routes through the launcher — none left on bare nod
   }
 });
 
-test('Codex effort overrides inherited config per agent and default restores it (capped) on respawn', async (t) => {
+test('every Codex session launches at medium whatever the user config or an agent option says', async (t) => {
   const { home, harness } = isolatedHomes(t);
   fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
   const globalPath = path.join(home, '.codex/config.toml');
@@ -182,23 +182,26 @@ test('Codex effort overrides inherited config per agent and default restores it 
   const hive = new HiveManager(() => harness);
   hive.ensureHive();
   const dir = path.join(harness, 'hive/agents/a1');
-  const workerHome = hive.installCodexHooks(dir, 'a1', [], false, [], 'low');
+  const workerHome = hive.installCodexHooks(dir, 'a1');
   const read = () => fs.readFileSync(path.join(workerHome, 'config.toml'), 'utf8');
-  assert.match(read(), /^model_reasoning_effort = "low"$/m);
-  assert.equal((read().match(/^model_reasoning_effort\s*=/gm) || []).length, 1);
-  assert.equal(fs.readFileSync(globalPath, 'utf8'), inherited);
-  hive.installCodexHooks(dir, 'a1');
-  assert.match(read(), /^model_reasoning_effort = "medium"$/m, 'the inherited high is capped at medium');
-  hive.trustOwnCodexHooks = async () => {};
-  const injection = await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'codex', cwd: home }, { effort: 'low' });
-  assert.ok(injection.args.includes('model_reasoning_effort="low"'));
-  assert.match(read(), /^model_reasoning_effort = "low"$/m);
-  const second = hive.installCodexHooks(path.join(harness, 'hive/agents/a2'), 'a2', [], false, [], 'medium');
-  assert.match(fs.readFileSync(path.join(second, 'config.toml'), 'utf8'), /^model_reasoning_effort = "medium"$/m);
-  assert.match(read(), /^model_reasoning_effort = "low"$/m);
-  const capped = await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'codex', cwd: home }, { effort: 'xhigh' });
-  assert.ok(capped.args.includes('model_reasoning_effort="medium"'), 'an agent-level xhigh launches Codex at medium');
   assert.match(read(), /^model_reasoning_effort = "medium"$/m);
+  assert.equal((read().match(/^model_reasoning_effort\s*=/gm) || []).length, 1);
+  assert.equal(fs.readFileSync(globalPath, 'utf8'), inherited, 'the user config is never edited');
+  hive.trustOwnCodexHooks = async () => {};
+  const injection = await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'codex', cwd: home }, { effort: 'xhigh' });
+  assert.ok(injection.args.includes('model_reasoning_effort="medium"'), 'an effort option cannot raise Codex');
+  assert.match(read(), /^model_reasoning_effort = "medium"$/m);
+});
+
+test('every Claude session writes effortLevel medium into its settings, the Boss on a hard card included', async (t) => {
+  const home = tmpHome();
+  t.after(() => rmTree(home));
+  const hive = new HiveManager(() => home);
+  for (const [id, isGod] of [['a1', false], ['god', true]]) {
+    await hive.ensureAgent({ id, name: id, provider: 'claude', cwd: home, ...(isGod ? { isGod: true } : {}) }, { effort: 'xhigh', difficulty: 'hard' });
+    const settings = JSON.parse(fs.readFileSync(path.join(home, 'hive/agents', id, 'settings.json'), 'utf8'));
+    assert.equal(settings.effortLevel, 'medium', id);
+  }
 });
 
 test('Codex never inherits a user config effort above medium', (t) => {
@@ -225,7 +228,9 @@ test('Codex hook commands survive a hive path containing spaces', { skip: !POSIX
   const agentDir = path.join(harness, 'hive', 'agents', 'a1');
   const codexHome = hive.installCodexHooks(agentDir, 'a1');
   const config = fs.readFileSync(path.join(codexHome, 'config.toml'), 'utf8');
-  const commands = [...config.matchAll(/^command\s*=\s*(.+)$/gm)].map((m) => {
+  // The camp_helper MCP table carries a command too; only the hook tables count here.
+  const hooks = config.split(/^\[mcp_servers\./m)[0];
+  const commands = [...hooks.matchAll(/^command\s*=\s*(.+)$/gm)].map((m) => {
     const literal = m[1].trim();
     return literal.startsWith('"') ? JSON.parse(literal) : literal.slice(1, -1);
   });
@@ -527,12 +532,15 @@ test('agy hooks.json uses agy\'s shape: tool events grouped, the rest flat', (t)
   }
 });
 
-test('a Codex worker sees the user\'s AGENTS.md through its isolated CODEX_HOME', (t) => {
+test('the Codex Boss sees the user\'s AGENTS.md through its isolated CODEX_HOME', (t) => {
   const { home, harness } = isolatedHomes(t);
   fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
   fs.writeFileSync(path.join(home, '.codex', 'AGENTS.md'), 'house rules\n', 'utf8');
   const hive = new HiveManager(() => harness);
   hive.ensureHive();
+  const regPath = path.join(harness, 'hive', 'registry.json');
+  const reg = fs.existsSync(regPath) ? JSON.parse(fs.readFileSync(regPath, 'utf8')) : { agents: {} };
+  fs.writeFileSync(regPath, JSON.stringify({ ...reg, godId: 'a1', agents: { ...(reg.agents ?? {}), a1: { id: 'a1', name: 'Boss', isGod: true } } }));
   const agentDir = path.join(harness, 'hive', 'agents', 'a1');
 
   hive.installCodexHooks(agentDir, 'a1');

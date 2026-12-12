@@ -45,6 +45,10 @@ export interface AgentUsageSample {
   output: number;
   cacheRead: number;
   cacheCreation: number;
+  /** Input tokens in the latest measured model call, including cached input. */
+  contextUsed?: number;
+  /** Context window for the running model, when known. */
+  contextLimit?: number;
   /** Normalized base model id (no `[1m]` suffix), or null if unknown. */
   model: string | null;
   /** Claude-precomputed cost (live path) / transcript-fallback estimate (interim).

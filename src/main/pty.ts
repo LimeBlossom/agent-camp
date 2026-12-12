@@ -3,7 +3,7 @@ import type { WebContents } from 'electron';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { delimiter, join, win32 } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { ensureKilled, hardKillTree } from './procKill';
+import { ensureKilled, hardKillTree, reapTreesNow } from './procKill';
 import { expandTilde } from './fs';
 import { buildPtyEnv } from './ptyEnv';
 import { captureFromLoginShell, isSafeCommandName, userShellPath } from './shellEnv';
@@ -29,6 +29,18 @@ export function withHiveRuntimeFallback(path: string, hiveRoot?: string): string
   const entries = path.split(delimiter).filter(Boolean);
   if (entries.includes(dir)) return path; // re-spawn of a live agent
   return [...entries, dir].join(delimiter);
+}
+
+/** PREPEND `<HIVE_ROOT>/bin/search-log` (a `mempalace` shim that counts agents' searches, see
+ *  mempalaceSearchLog.ts). Prepended, unlike the runtime dir, because it must win over the real
+ *  `mempalace` on PATH; the shim then runs that real one. No-ops when the dir was never written. */
+export function withHiveSearchLog(path: string, hiveRoot?: string): string {
+  if (!hiveRoot) return path;
+  const dir = join(hiveRoot, 'bin', 'search-log');
+  if (process.platform === 'win32' || !existsSync(dir)) return path;
+  const entries = path.split(delimiter).filter(Boolean);
+  if (entries.includes(dir)) return path;
+  return [dir, ...entries].join(delimiter);
 }
 
 /** How much trailing PTY output to retain per session for crash diagnostics.
@@ -96,6 +108,10 @@ export interface SpawnOptions {
   shellScript?: string;
   /** Run inside this bubblewrap jail. Set only by spawnAgentCore. */
   jail?: JailPlan;
+  /** A credits-only agent (main/creditsOnly.ts): backend switches never reach its env. */
+  creditsOnly?: boolean;
+  /** A local-only worker uses the jail's scoped Ollama endpoint. */
+  localOnly?: boolean;
 }
 
 /**
@@ -585,10 +601,10 @@ export class PtyManager {
       // for the session (shellEnv.userShellPath, fenced against rc-file noise) —
       // the interactive-shell launch it replaces cost ~1s of main-thread freeze
       // on EVERY spawn.
-      const userPath = withHiveRuntimeFallback(
+      const userPath = withHiveSearchLog(withHiveRuntimeFallback(
         process.platform === 'win32' ? (process.env.PATH || '') : userShellPath(),
         opts.env?.HIVE_ROOT
-      );
+      ), opts.env?.HIVE_ROOT);
 
       // On Windows, .cmd/.bat files (and extensionless shims) cannot be executed
       // directly by CreateProcess — only .exe/.com can. Two ways out, in order of
@@ -693,7 +709,7 @@ export class PtyManager {
         // Inherited env minus the parent Claude session's identity markers,
         // then the app's defaults and locale, then per-agent values — see
         // ptyEnv.ts for why the strip exists and why it is prefix-based.
-        env: buildPtyEnv(process.env, userPath, opts.env)
+        env: buildPtyEnv(process.env, userPath, opts.env, process.platform, { creditsOnly: opts.creditsOnly === true, localOnly: opts.localOnly === true })
       });
 
       // Capture THIS session object so the proc's callbacks can tell whether the
@@ -856,9 +872,8 @@ export class PtyManager {
    *  the 4s grace — so the deferred `taskkill /T /F` never ran and agent trees
    *  survived the app. conpty's own kill is async and best-effort (and our
    *  conpty patch degrades a failed console enumeration to killing nothing),
-   *  so the synchronous sweep is the only reliable reaper at quit. POSIX keeps
-   *  the graceful path: closing the pty HUPs the foreground process group, so
-   *  trees die without us SIGKILLing mid-cleanup. */
+   *  so the synchronous sweep is the only reliable reaper at quit. POSIX is
+   *  synchronous too (reapTreesNow): a Claude session survives the pty's HUP. */
   killAll() {
     this.exitHandler = null;
     const sweepNow = process.platform === 'win32';
@@ -873,9 +888,9 @@ export class PtyManager {
         try { s.proc.kill(); } catch { /* noop */ }
       } else {
         try { s.proc.kill(); } catch { /* noop */ }
-        ensureKilled(pid);
       }
     }
+    if (!sweepNow) reapTreesNow([...this.sessions.values()].map((s) => s.proc.pid));
     this.sessions.clear();
   }
 }

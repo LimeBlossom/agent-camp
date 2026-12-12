@@ -24,6 +24,7 @@ const {
   readCodexAppServerLimits,
   CODEX_APP_SERVER_METHODS,
   CODEX_APP_SERVER_ARGS,
+  CODEX_APP_SERVER_TIMEOUT_MS,
   isAllowedAppServerMethod
 } = codexLimitsMod;
 
@@ -266,17 +267,25 @@ test('codex app-server spawn arguments match configuration allowlist', () => {
   ]);
 });
 
-test('app-server stream client sends initialize then account/rateLimits/read and parses result', async () => {
+test('app-server stream client completes initialization before reading rate limits', async () => {
   const query = queryCodexAppServer || readCodexAppServerLimits;
   assert.equal(typeof query, 'function', 'queryCodexAppServer or readCodexAppServerLimits must be exported');
   const fakeProc = new FakeAppServerProcess();
   const limits = await query({ spawnFn: () => fakeProc });
-  assert.equal(fakeProc.receivedRequests.length, 2);
+  assert.equal(fakeProc.receivedRequests.length, 3);
   assert.equal(fakeProc.receivedRequests[0].method, 'initialize');
-  assert.equal(fakeProc.receivedRequests[1].method, 'account/rateLimits/read');
+  assert.deepEqual(fakeProc.receivedRequests[1], {
+    jsonrpc: '2.0',
+    method: 'initialized'
+  });
+  assert.equal(fakeProc.receivedRequests[2].method, 'account/rateLimits/read');
   assert.equal(limits.fiveHour.percent, 28);
   assert.equal(limits.weekly.percent, 4);
   assert.equal(limits.credits.availableCount, 2);
+});
+
+test('app-server default timeout allows slow app-server startup', () => {
+  assert.equal(CODEX_APP_SERVER_TIMEOUT_MS, 30_000);
 });
 
 test('timeout kills hanging app-server child process and falls back to rollout tail', async () => {
@@ -304,10 +313,30 @@ test('CodexLimitsReader queries app-server and retains credits when successful',
   const reader = new CodexLimitsReader('/tmp', () => null, {
     spawnFn: () => new FakeAppServerProcess()
   });
-  const res = await reader.readWithAppServer();
+  const res = await reader.readWithAppServer(Date.parse('2026-11-01T00:00:00Z'));
   assert.ok(res);
   assert.equal(res.fiveHour.percent, 28);
   assert.equal(res.credits.availableCount, 2);
+});
+
+test('a failed app-server read does not fall back to a rollout line older than the last good reading', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-codex-limits-stale-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const now = 1794000000000; // before the fixture's resets, so withResets leaves 28 alone
+  const user = path.join(home, '.codex');
+  const rolloutDir = path.join(user, 'sessions', recentDateDirs(now)[0]);
+  fs.mkdirSync(rolloutDir, { recursive: true });
+  fs.writeFileSync(path.join(rolloutDir, 'rollout-a.jsonl'), rolloutLine(new Date(now - 3600_000).toISOString(), 100, 100) + '\n');
+  let failing = false;
+  const reader = new CodexLimitsReader(user, () => null, {
+    spawnFn: () => (failing ? new FailingSpawnProcess() : new FakeAppServerProcess())
+  });
+  const good = await reader.readWithAppServer(now);
+  assert.equal(good.fiveHour.percent, 28);
+  failing = true;
+  const later = await reader.readWithAppServer(now + 1000);
+  assert.equal(later.fiveHour.percent, 28, 'the older rollout 100% must not win');
+  assert.ok(later.appServerError);
 });
 
 test('CodexLimitsReader falls back to rollout tail when app-server fails or times out', async (t) => {

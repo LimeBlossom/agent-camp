@@ -1,0 +1,52 @@
+/**
+ * The design table of card 2228: a card that adds stored state or a lifecycle path carries, in its brief, a markdown
+ * table of each state it stores, every path that reads or clears it, and the test that covers that path. Camp reviews
+ * the table before the tests step, and the tests handoff must carry one test per row.
+ */
+export { isDesignStep } from './cardSteps';
+
+export interface DesignRow { state: string; path: string; test: string }
+
+const HEADER = ['state', 'path', 'test'];
+/** A row's test name must be at least this long once normalised: a shorter one matches almost any test title. */
+export const MIN_TEST_NAME_LENGTH = 8;
+const SEPARATOR = /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/;
+
+function cells(line: string): string[] {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').map((c) => c.trim());
+}
+
+const norm = (s: string): string => s.replace(/\s+/g, ' ').trim().toLowerCase();
+
+const unquote = (s: string): string => s.replace(/`/g, '').trim();
+
+/** The last State | Path | Test table in `text`; a row with no test is an error naming that row. */
+export function parseDesignTable(text: unknown): { rows: DesignRow[]; error?: undefined } | { rows?: undefined; error: string } {
+  const lines = typeof text === 'string' ? text.split('\n') : [];
+  let start = -1;
+  for (let i = 0; i + 1 < lines.length; i++) {
+    const head = cells(lines[i]).map((c) => c.toLowerCase());
+    if (lines[i].includes('|') && head.length === HEADER.length && head.every((c, k) => c === HEADER[k]) && SEPARATOR.test(lines[i + 1].trim())) start = i;
+  }
+  if (start < 0) return { error: 'no design table in the brief: add a markdown table with the columns State | Path | Test, one row per path that reads or clears each stored state' };
+  const rows: DesignRow[] = [];
+  for (let i = start + 2; i < lines.length && lines[i].trim().includes('|'); i++) {
+    const c = cells(lines[i]);
+    const [state = '', path = '', test = ''] = c.map(unquote);
+    if (!state && !path && !test) continue;
+    if (!test) return { error: `the design table row "${state} | ${path}" has no test: every path needs the test that covers it` };
+    if (norm(test).length < MIN_TEST_NAME_LENGTH) return { error: `the design table row "${state} | ${path}" names the test "${test}", which is too short to identify one test: use at least ${MIN_TEST_NAME_LENGTH} characters of the test title` };
+    rows.push({ state, path, test });
+  }
+  if (!rows.length) return { error: 'the design table has no rows' };
+  return { rows };
+}
+
+/** The rows no test title covers: a title covers a row when it contains the row's test name. */
+export function designRowsMissing(rows: readonly DesignRow[], titles: readonly string[]): DesignRow[] {
+  const have = titles.map(norm);
+  return rows.filter((r) => !have.some((t) => t.includes(norm(r.test))));
+}

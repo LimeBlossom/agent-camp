@@ -32,7 +32,7 @@ interface ScheduledMission {
   enabled: boolean;
   autoCompact?: boolean;
   lastFiredAt?: number;
-  kind?: 'dispatch' | 'heartbeat' | 'compact';
+  kind?: 'dispatch' | 'heartbeat' | 'compact' | 'engine-ledger';
   quietThresholdMs?: number;
   /** Day-of-week + time. Present ⇒ this replaces intervalMs (main/config.ts). */
   weekly?: { days: number[]; minute: number };

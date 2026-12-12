@@ -40,11 +40,11 @@ test('crashes outside the window are forgotten, and a wake request clears the ho
 });
 
 test('the boss notice says whether the worker restarts by itself', () => {
-  const revive = crashNotice('Hazel', 'g1', 2, 0, { revive: true, crashesInWindow: 1, backoffMs: 30_000 });
-  assert.equal(revive.subject, 'Agent Hazel crashed (exit code 2)');
+  const revive = crashNotice('Grookey', 'g1', 2, 0, { revive: true, crashesInWindow: 1, backoffMs: 30_000 });
+  assert.equal(revive.subject, 'Agent Grookey crashed (exit code 2)');
   assert.match(revive.body, /restarts on its next todo\/doing card or direct mail after 30 s/);
-  const stop = crashNotice('Hazel', 'g1', 0, 11, { revive: false, crashesInWindow: 3, backoffMs: Infinity });
-  assert.equal(stop.subject, 'Agent Hazel crashed (signal 11)');
+  const stop = crashNotice('Grookey', 'g1', 0, 11, { revive: false, crashesInWindow: 3, backoffMs: Infinity });
+  assert.equal(stop.subject, 'Agent Grookey crashed (signal 11)');
   assert.match(stop.body, /will NOT restart on its own.*wake-requests\/g1\.json/);
 });
 

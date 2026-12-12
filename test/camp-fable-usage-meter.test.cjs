@@ -22,7 +22,8 @@ require.cache[electron] = { id: electron, filename: electron, loaded: true, expo
 const {
   parseClaudeUsageOutput,
   readClaudeLimits,
-  readClaudeLimitsWithFallback
+  readClaudeLimitsWithFallback,
+  CLAUDE_USAGE_RETRY_MS
 } = loadTs('src/main/claudeLimits.ts');
 const { formatClaudeLimits, formatAllLimits } = loadTs('src/shared/engineLimits.ts');
 
@@ -168,7 +169,7 @@ test('chip tooltip carries the reset time for the fable meter (shared Segment)',
   assert.match(chip, /resets in \$\{reset\}/);
 });
 
-// Tests for card camp-phone-fable-missing:
+// Tests for card camp-phone-fable-missing (Lime 2026-11-16):
 // Suspect 1: Current claude /usage output has colon-less headers and multi-line meters
 test('parser reads Fable from real current claude /usage output (colon-less header and multi-line meter)', () => {
   const got = parseClaudeUsageOutput(multilineFixture, 1000);
@@ -250,3 +251,95 @@ test('readClaudeLimits borrows sevenDayFable after readClaudeLimitsWithFallback 
   assert.equal(got.sevenDayFable.percent, 22);
 });
 
+
+test('a disputed stale-endpoint reading is arbitrated by /usage instead of served', async () => {
+  const resets = '2026-12-11T21:00:00+00:00';
+  const resetsSec = Math.floor(Date.parse(resets) / 1000);
+  withCache([
+    ['limits.json', { seven_day: { utilization: 9, resets_at: resets } }, 3600],
+    ['s.json', { rate_limits: { seven_day: { used_percentage: 83, resets_at: resetsSec } } }, 5]
+  ]);
+  let spawned = 0;
+  const spawnFn = () => { spawned++; return new FakeClaudeProcess({ stdoutText: VERBATIM }); };
+  const got = await readClaudeLimitsWithFallback({ spawnFn, now: Date.now() });
+  assert.equal(spawned, 1);
+  assert.equal(got.sevenDay.percent, 7);
+});
+
+test('a disputed reading reuses the fresh /usage run across polls while the session file keeps rewriting', async () => {
+  const resets = '2026-12-11T21:00:00+00:00';
+  const resetsSec = Math.floor(Date.parse(resets) / 1000);
+  withCache([
+    ['limits.json', { seven_day: { utilization: 9, resets_at: resets } }, 3600],
+    ['s.json', { rate_limits: { seven_day: { used_percentage: 83, resets_at: resetsSec } } }, 5]
+  ]);
+  const sessionFile = path.join(process.env.XDG_RUNTIME_DIR, 'cc-usage', 's.json');
+  let spawned = 0;
+  const spawnFn = () => { spawned++; return new FakeClaudeProcess({ stdoutText: VERBATIM }); };
+  const base = Date.now();
+  for (let poll = 0; poll < 6; poll++) {
+    const at = base + poll * 20000;
+    fs.utimesSync(sessionFile, at / 1000, at / 1000);
+    const got = await readClaudeLimitsWithFallback({ spawnFn, now: at });
+    assert.equal(got.sevenDay.percent, 7);
+  }
+  assert.equal(spawned, 1);
+});
+
+// Fable is scoped to the endpoint reading that carried it: once a newer session file wins,
+// a stale endpoint's Fable figure is dropped rather than served beside fresher meters.
+const PINNED_NOW_MS = 1_700_000_000_000;
+const MIN_MS = 60_000;
+
+function withPinnedCache(files) {
+  const runtime = fs.mkdtempSync(path.join(os.tmpdir(), 'md-limits-fable-pinned-'));
+  const dir = path.join(runtime, 'cc-usage');
+  fs.mkdirSync(dir, { recursive: true });
+  for (const [name, body, mtimeMs] of files) {
+    const p = path.join(dir, name);
+    fs.writeFileSync(p, JSON.stringify(body));
+    fs.utimesSync(p, mtimeMs / 1000, mtimeMs / 1000);
+  }
+  process.env.XDG_RUNTIME_DIR = runtime;
+}
+
+const endpointWithFable = { five_hour: { utilization: 10 }, seven_day: { utilization: 20 }, seven_day_fable: { utilization: 33 } };
+const sessionNoFable = { rate_limits: { five_hour: { used_percentage: 12 }, seven_day: { used_percentage: 21 } } };
+
+test('a stale endpoint reading drops its Fable once a newer session file wins', () => {
+  withPinnedCache([
+    ['limits.json', endpointWithFable, PINNED_NOW_MS - 2 * 60 * MIN_MS],
+    ['sess-a.json', sessionNoFable, PINNED_NOW_MS - 1 * MIN_MS]
+  ]);
+  const got = readClaudeLimits(PINNED_NOW_MS);
+  assert.ok(got, 'limits should not be null');
+  assert.equal(got.sevenDay.percent, 21, 'the newer session figure wins');
+  assert.equal(got.sevenDayFable, undefined, 'stale endpoint Fable must not be served');
+});
+
+test('a fresh newest endpoint keeps its Fable', () => {
+  withPinnedCache([
+    ['limits.json', endpointWithFable, PINNED_NOW_MS - 1 * MIN_MS],
+    ['sess-a.json', sessionNoFable, PINNED_NOW_MS - 5 * MIN_MS]
+  ]);
+  const got = readClaudeLimits(PINNED_NOW_MS);
+  assert.equal(got.sevenDayFable.percent, 33);
+});
+
+test('a failed /usage run is not retried every poll while the reading stays disputed, then is after the retry window', async () => {
+  const resets = '2026-12-11T21:00:00+00:00';
+  const resetsSec = Math.floor(Date.parse(resets) / 1000);
+  withCache([
+    ['limits.json', { seven_day: { utilization: 9, resets_at: resets } }, 3600],
+    ['s.json', { rate_limits: { seven_day: { used_percentage: 83, resets_at: resetsSec } } }, 5]
+  ]);
+  let spawned = 0;
+  const failing = () => { spawned++; return new FakeClaudeProcess({ exitCode: 1 }); };
+  const base = Date.now();
+  for (let poll = 0; poll < 6; poll++) {
+    await readClaudeLimitsWithFallback({ spawnFn: failing, now: base + poll * 20000 });
+  }
+  assert.equal(spawned, 1);
+  await readClaudeLimitsWithFallback({ spawnFn: failing, now: base + CLAUDE_USAGE_RETRY_MS + 1000 });
+  assert.equal(spawned, 2);
+});

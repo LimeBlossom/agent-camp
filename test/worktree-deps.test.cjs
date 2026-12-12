@@ -1,5 +1,7 @@
 'use strict';
 
+require('../test-support/fixture-identity.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { execFileSync } = require('node:child_process');
@@ -18,8 +20,6 @@ function makeHarness() {
   const repo = path.join(home, 'repo');
   fs.mkdirSync(repo);
   git(repo, 'init', '-q', '-b', 'main');
-  git(repo, 'config', 'user.email', 'test@example.com');
-  git(repo, 'config', 'user.name', 'Test');
   fs.writeFileSync(path.join(repo, 'README.md'), 'base\n');
   git(repo, 'add', '-A');
   git(repo, 'commit', '-q', '-m', 'base');

@@ -1,0 +1,354 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+import { suiteRegressions, type CampSuitePlan, type CampSuiteResult, type SuiteFailure, type SuiteRun } from './campMergeSuite';
+import { cleanGitEnv } from './suiteNode';
+
+// Card 3987: Camp gates a WWR (GT) merge itself. On the candidate and on the base head it runs the Core fast suite,
+// reads the Unity compile errors and runs EditMode, then declines only the failures the base does not already have.
+
+/** The Core lane runs the fast suite: Slow diagnostics can run for over an hour and never gate a merge. */
+export const GT_CORE_FILTER = 'Category!=Slow';
+export const GT_CORE_PROJECT = 'Core.Tests/Core.Tests.csproj';
+
+export type GtLane = 'Core' | 'EditMode' | 'Compile';
+
+/** One committed snapshot of the WWR tree, gated. */
+export interface GtSnapshotRun {
+  compileErrors: string[];
+  core: SuiteRun;
+  editMode: SuiteRun;
+}
+
+export interface GtSuiteOptions {
+  /** Runs the three lanes on one committed snapshot; tests fake it. */
+  runSnapshot?: (repo: string, head: string, signal?: AbortSignal) => Promise<GtSnapshotRun>;
+  /** Aborts both runs (the gate job timed out). */
+  signal?: AbortSignal;
+}
+
+const failure = (lane: GtLane, name: string, message?: string): SuiteFailure => ({
+  key: JSON.stringify([lane, name]),
+  label: `${lane}: ${name}`,
+  comparable: true,
+  mustPass: false,
+  ...(message ? { message } : {})
+});
+
+const XML_ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
+function xmlText(s: string): string {
+  return s.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1').replace(/&(amp|lt|gt|quot|apos);/g, (_, e: string) => XML_ENTITIES[e]);
+}
+function attr(tag: string, name: string): string | undefined {
+  const m = new RegExp(`\\s${name}="([^"]*)"`).exec(tag);
+  return m ? xmlText(m[1]) : undefined;
+}
+const MESSAGE_MAX = 600;
+
+/** A Unity Test Framework results.xml (NUnit 3) as the EditMode lane. Throws when the file has no test-run totals. */
+export function parseNUnitResults(xml: string): SuiteRun {
+  const run = /<test-run\b[^>]*>/.exec(xml);
+  const total = run ? attr(run[0], 'total') : undefined;
+  const failedCount = run ? attr(run[0], 'failed') : undefined;
+  if (!run || total === undefined || failedCount === undefined) throw new Error('EditMode results have no <test-run> totals');
+  const tests = Number(total);
+  if (!Number.isSafeInteger(tests) || tests <= 0) throw new Error('EditMode ran no tests');
+  const failures: SuiteFailure[] = [];
+  for (const m of xml.matchAll(/<test-case\b([^>]*?)(\/>|>([\s\S]*?)<\/test-case>)/g)) {
+    if (attr(m[1], 'result') !== 'Failed') continue;
+    const name = attr(m[1], 'fullname') ?? attr(m[1], 'name') ?? '?';
+    const message = m[3] ? /<message>([\s\S]*?)<\/message>/.exec(m[3])?.[1] : undefined;
+    failures.push(failure('EditMode', name, message ? xmlText(message).trim().slice(0, MESSAGE_MAX) : undefined));
+  }
+  return { tests, failed: Number(failedCount), failures };
+}
+
+/** A dotnet test TRX as the Core lane. Throws when the file has no counters. */
+export function parseTrxResults(xml: string): SuiteRun {
+  const counters = /<Counters\b[^>]*>/.exec(xml);
+  const total = counters ? attr(counters[0], 'total') : undefined;
+  const failedCount = counters ? attr(counters[0], 'failed') : undefined;
+  if (!counters || total === undefined || failedCount === undefined) throw new Error('Core TRX has no <Counters> totals');
+  const tests = Number(total);
+  if (!Number.isSafeInteger(tests) || tests <= 0) throw new Error('Core ran no tests');
+  const failures: SuiteFailure[] = [];
+  for (const m of xml.matchAll(/<UnitTestResult\b([^>]*?)(\/>|>([\s\S]*?)<\/UnitTestResult>)/g)) {
+    if (attr(m[1], 'outcome') !== 'Failed') continue;
+    const message = m[3] ? /<Message>([\s\S]*?)<\/Message>/.exec(m[3])?.[1] : undefined;
+    failures.push(failure('Core', attr(m[1], 'testName') ?? '?', message ? xmlText(message).trim().slice(0, MESSAGE_MAX) : undefined));
+  }
+  return { tests, failed: Number(failedCount), failures };
+}
+
+/** C# compiler errors in a Unity log, each line verbatim and once. */
+export function unityCompileErrors(log: string): string[] {
+  const seen = new Set<string>();
+  for (const line of log.split('\n')) {
+    const trimmed = line.trim();
+    if (/: error CS\d+:/.test(trimmed)) seen.add(trimmed);
+  }
+  return [...seen];
+}
+
+function snapshotFailures(run: GtSnapshotRun): SuiteFailure[] {
+  return [...run.compileErrors.map((e) => failure('Compile', e)), ...run.core.failures, ...run.editMode.failures];
+}
+
+function laneSummary(run: GtSnapshotRun): string {
+  const compile = run.compileErrors.length ? `, ${run.compileErrors.length} compile errors` : '';
+  return `WWR gate: Core (${GT_CORE_FILTER}) ${run.core.tests} tests, ${run.core.failed} failed; EditMode ${run.editMode.tests} tests, ${run.editMode.failed} failed${compile}`;
+}
+
+const BASELINE_CACHE_SIZE = 8;
+const baselineRuns = new Map<string, Promise<GtSnapshotRun>>();
+
+/** A base head's gate result depends on that sha alone, so candidates against one base share one run. A failed run is
+ *  dropped so the next candidate retries it. */
+function baselineRun(repo: string, base: string, run: () => Promise<GtSnapshotRun>): Promise<GtSnapshotRun> {
+  const key = `${repo}\0${base}`;
+  const cached = baselineRuns.get(key);
+  if (cached) return cached;
+  const fresh = run();
+  baselineRuns.set(key, fresh);
+  fresh.catch(() => { if (baselineRuns.get(key) === fresh) baselineRuns.delete(key); });
+  while (baselineRuns.size > BASELINE_CACHE_SIZE) baselineRuns.delete(baselineRuns.keys().next().value as string);
+  return fresh;
+}
+
+export function clearGtBaselineRuns(): void {
+  baselineRuns.clear();
+}
+
+const firstLine = (error: unknown): string => (error instanceof Error ? error.message : String(error)).split('\n')[0];
+
+/** Gate one WWR candidate against its base head. Only a red candidate waits for the base run. */
+export async function runGtMergeSuite(plan: CampSuitePlan, options?: GtSuiteOptions): Promise<CampSuiteResult> {
+  const snapshot = options?.runSnapshot ?? defaultGtSnapshotRunner();
+  let revision = plan.candidate;
+  try {
+    const candidate = await snapshot(plan.repo, plan.candidate, options?.signal);
+    const failures = snapshotFailures(candidate);
+    if (failures.length === 0) return { ok: true, line: laneSummary(candidate) };
+    revision = plan.base;
+    const base = await baselineRun(plan.repo, plan.base, () => snapshot(plan.repo, plan.base, options?.signal));
+    const regressions = suiteRegressions(failures, snapshotFailures(base));
+    if (regressions.length === 0) {
+      revision = plan.candidate;
+      if (candidate.editMode.tests === 0) throw new Error('EditMode ran no tests because Unity compilation failed');
+      return { ok: true, line: `${laneSummary(candidate)} (also failing on target)` };
+    }
+    return {
+      ok: false,
+      reason: `WWR gate (Core fast, compile, EditMode) found regressions against ${plan.base.slice(0, 8)}:\n${regressions.map(({ label }) => `- ${label}`).join('\n')}`,
+      failing: regressions.map(({ label }) => label),
+      messages: regressions.flatMap(({ label, message }) => (message ? [{ label, message }] : []))
+    };
+  } catch (error) {
+    return { ok: false, reason: `WWR gate could not verify ${revision.slice(0, 8)}: ${firstLine(error)}`, failing: [] };
+  }
+}
+
+export interface GtBatchOutcome<T> {
+  accepted: T[];
+  declined: Array<{ item: T; result: CampSuiteResult }>;
+}
+
+/** Several queued GT dones run one gate on the combined candidate (queue order). Only a red gate bisects: each half is
+ *  tested on top of the dones already accepted, and a single red done is declined with its gate result. */
+export async function bisectGtBatch<T>(items: readonly T[], gate: (items: T[]) => Promise<CampSuiteResult>): Promise<GtBatchOutcome<T>> {
+  const accepted: T[] = [];
+  const declined: GtBatchOutcome<T>['declined'] = [];
+  const settle = async (group: T[]): Promise<void> => {
+    if (group.length === 0) return;
+    const result = await gate([...accepted, ...group]);
+    if (result.ok) { accepted.push(...group); return; }
+    if (group.length === 1) { declined.push({ item: group[0], result }); return; }
+    const mid = Math.ceil(group.length / 2);
+    await settle(group.slice(0, mid));
+    await settle(group.slice(mid));
+  };
+  if (items.length) await settle([...items]);
+  return { accepted, declined };
+}
+
+type GitCmd = (cwd: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
+const BATCH_COMMIT_IDENTITY = ['-c', 'user.name=Camp', '-c', 'user.email=camp@localhost'];
+
+/** The tree of a commit; the gate's verdict depends on it alone. */
+export function gtTreeOf(repo: string, commit: string, gitCmd: GitCmd): string | null {
+  const res = gitCmd(repo, ['rev-parse', '--verify', '--quiet', `${commit}^{tree}`]);
+  return res.status === 0 && res.stdout.trim() ? res.stdout.trim() : null;
+}
+
+/** The combined candidate of a batch: `tips` merged onto `base` in order, as an unreferenced commit (no ref or
+ *  checkout moves). A tip the chain fast-forwards to is used as it is. Null when a tip does not merge cleanly. */
+export function chainGtCandidate(repo: string, base: string, tips: readonly string[], gitCmd: GitCmd): { commit: string; tree: string } | null {
+  let head = base;
+  for (const tip of tips) {
+    if (gitCmd(repo, ['merge-base', '--is-ancestor', head, tip]).status === 0) { head = tip; continue; }
+    const merged = gitCmd(repo, ['merge-tree', '--write-tree', head, tip]);
+    const tree = merged.stdout.split('\n')[0].trim();
+    if (merged.status !== 0 || !tree) return null;
+    const commit = gitCmd(repo, [...BATCH_COMMIT_IDENTITY, 'commit-tree', tree, '-p', head, '-p', tip, '-m', 'WWR batch gate candidate']);
+    if (commit.status !== 0 || !commit.stdout.trim()) return null;
+    head = commit.stdout.trim();
+  }
+  const tree = gtTreeOf(repo, head, gitCmd);
+  return tree ? { commit: head, tree } : null;
+}
+
+export interface GtSnapshotDeps {
+  /** Runs EditMode on a project folder through the Unity broker (its slot limit, never -nographics) and writes the
+   *  NUnit results to resultsXml. Resolves the Unity log text; rejects when the broker refused or the run failed. */
+  runEditMode: (project: string, resultsXml: string, signal?: AbortSignal) => Promise<{ log: string }>;
+  /** Folder for scratch trees (default the OS temp dir). */
+  scratchRoot?: string;
+  /** Bound on the Core lane. */
+  coreTimeoutMs?: number;
+}
+
+const exec = promisify(execFile);
+const CORE_TIMEOUT_MS = 20 * 60_000;
+const OUTPUT_MAX_BUFFER = 64 * 1024 * 1024;
+
+let editModeRunner: GtSnapshotDeps['runEditMode'] | null = null;
+let snapshotScratchRoot: string | undefined;
+/** index.ts wires the Unity broker in; until then the EditMode lane cannot run and the gate cannot verify. */
+export function setGtEditModeRunner(run: GtSnapshotDeps['runEditMode'] | null, scratchRoot?: string): void {
+  editModeRunner = run;
+  snapshotScratchRoot = scratchRoot;
+}
+
+/** The broker's bound on the EditMode run itself, once it has started. */
+export const GT_EDITMODE_TIMEOUT_SEC = 3600;
+const BROKER_POLL_MS = 5_000;
+/** How long a request may sit unclaimed (the broker's slots or the project held) before the lane gives up. */
+const BROKER_CLAIM_WAIT_MS = 45 * 60_000;
+/** How long after the broker's own timeout a claimed run may still owe its result. */
+const BROKER_RESULT_GRACE_MS = 5 * 60_000;
+/** How long an abandoned, claimed run gets to die and report before the lane stops waiting for it. */
+const BROKER_CANCEL_SETTLE_MS = 2 * 60_000;
+
+export interface BrokerEditModeOptions {
+  pollMs?: number;
+  claimWaitMs?: number;
+  /** Wait for a result after the claim; default the run's own timeout plus a grace. */
+  resultWaitMs?: number;
+  cancelSettleMs?: number;
+  /** Stops the claimed run in the broker (UnityBroker.cancelPreflight); false while no Unity of it runs. */
+  cancel?: (reqId: string) => boolean;
+}
+const EDITMODE_RESULTS_NAME = 'editmode-results.xml';
+
+/** The EditMode lane through the Unity broker's system queue (<hive>/unity-preflight/requests), which holds the run
+ *  cap, the project lock and the memory gate like any agent run, and refuses -nographics. A red run still resolves:
+ *  the results and the log are what the gate compares; only a run that left neither rejects. */
+export function brokerEditModeRunner(hiveRoot: () => string | null, options: BrokerEditModeOptions = {}): GtSnapshotDeps['runEditMode'] {
+  const pollMs = options.pollMs ?? BROKER_POLL_MS;
+  const claimWaitMs = options.claimWaitMs ?? BROKER_CLAIM_WAIT_MS;
+  const resultWaitMs = options.resultWaitMs ?? GT_EDITMODE_TIMEOUT_SEC * 1000 + BROKER_RESULT_GRACE_MS;
+  const cancelSettleMs = options.cancelSettleMs ?? BROKER_CANCEL_SETTLE_MS;
+  const minutes = (ms: number): number => Math.max(1, Math.round(ms / 60_000));
+  return async (project, resultsXml, signal) => {
+    const root = hiveRoot();
+    if (!root) throw new Error('the hive is disabled, so the Unity broker cannot run EditMode');
+    const reqId = `gt-gate-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const requests = join(root, 'unity-preflight', 'requests');
+    const request = join(requests, `${reqId}.json`);
+    const resultsDir = join(root, 'unity-preflight', 'results', reqId);
+    await mkdir(requests, { recursive: true });
+    await writeFile(request, JSON.stringify({ project, args: ['-runTests', '-testPlatform', 'EditMode', '-testResults', EDITMODE_RESULTS_NAME], timeoutSec: GT_EDITMODE_TIMEOUT_SEC }, null, 2) + '\n');
+    const resultPath = join(resultsDir, 'result.json');
+    const queuedAt = Date.now();
+    let claimedAt: number | null = null;
+    let abandoned: { why: string; at: number } | null = null;
+    while (!existsSync(resultPath)) {
+      if (claimedAt === null && !existsSync(request)) claimedAt = Date.now();
+      if (!abandoned) {
+        const why = signal?.aborted ? 'the gate was cancelled'
+          : claimedAt === null && Date.now() - queuedAt > claimWaitMs ? `the Unity broker did not start it within ${minutes(claimWaitMs)} min`
+          : claimedAt !== null && Date.now() - claimedAt > resultWaitMs ? `the Unity broker reported no result within ${minutes(resultWaitMs)} min of starting it`
+          : null;
+        if (why) {
+          // Unclaimed, the request is withdrawn and the broker never starts it. A failed unlink means the broker holds it.
+          if (claimedAt === null && await unlink(request).then(() => true, () => false)) throw new Error(`EditMode run ${reqId} abandoned: ${why}`);
+          abandoned = { why, at: Date.now() };
+        }
+      }
+      if (abandoned) {
+        // Claimed: Unity is (or is about to be) running in the project folder. Stop it so its slot frees now, and wait
+        // for its result so the caller touches the folder only after Unity is gone.
+        options.cancel?.(reqId);
+        if (Date.now() - abandoned.at > cancelSettleMs) break;
+      }
+      await new Promise((r) => setTimeout(r, pollMs));
+    }
+    if (abandoned) throw new Error(`EditMode run ${reqId} abandoned: ${abandoned.why}`);
+    const result = JSON.parse(await readFile(resultPath, 'utf8')) as { ok?: boolean; reason?: string | null; logPath?: string | null };
+    const log = await readFile(result.logPath || join(resultsDir, 'unity.log'), 'utf8').catch(() => '');
+    const xml = (await readdir(resultsDir).catch(() => [] as string[])).includes(EDITMODE_RESULTS_NAME) ? join(resultsDir, EDITMODE_RESULTS_NAME) : null;
+    if (xml) await copyFile(xml, resultsXml);
+    if (!xml && !log) throw new Error(`Unity broker EditMode run ${reqId} failed: ${result.reason ?? 'no log and no results'}`);
+    return { log };
+  };
+}
+
+function defaultGtSnapshotRunner(): (repo: string, head: string, signal?: AbortSignal) => Promise<GtSnapshotRun> {
+  return (repo, head, signal) => {
+    if (!editModeRunner) return Promise.reject(new Error('no Unity broker is wired for the EditMode lane'));
+    return runGtSnapshot(repo, head, { runEditMode: editModeRunner, scratchRoot: snapshotScratchRoot }, signal);
+  };
+}
+
+const gateTreeQueues = new Map<string, Promise<unknown>>();
+
+/** Run the WWR gate on one committed snapshot, leaving the live checkout alone. Each repo has one persistent gate
+ *  worktree under the scratch root: every snapshot checks its head out there, so Unity imports the Library once and
+ *  later runs reuse it. The Library is copied from the repo only when the gate worktree is first made (a full copy
+ *  when the scratch root is on another disk). Snapshots of one repo run one at a time. */
+export function runGtSnapshot(repo: string, head: string, deps: GtSnapshotDeps, signal?: AbortSignal): Promise<GtSnapshotRun> {
+  const gateRoot = join(deps.scratchRoot ?? tmpdir(), 'md-gt-gate', createHash('sha1').update(repo).digest('hex').slice(0, 12));
+  const run = (gateTreeQueues.get(gateRoot) ?? Promise.resolve()).catch(() => undefined).then(() => gtSnapshotInTree(repo, head, gateRoot, deps, signal));
+  gateTreeQueues.set(gateRoot, run);
+  void run.catch(() => undefined).then(() => { if (gateTreeQueues.get(gateRoot) === run) gateTreeQueues.delete(gateRoot); });
+  return run;
+}
+
+async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, deps: GtSnapshotDeps, signal?: AbortSignal): Promise<GtSnapshotRun> {
+  if (signal?.aborted) throw new Error('the gate was cancelled');
+  const tree = join(gateRoot, 'tree');
+  const git = (cwd: string, args: string[]): Promise<unknown> => exec('git', ['-C', cwd, ...args], { env: cleanGitEnv(), signal, maxBuffer: OUTPUT_MAX_BUFFER });
+  await mkdir(gateRoot, { recursive: true });
+  if (existsSync(join(tree, '.git'))) {
+    await git(tree, ['checkout', '--force', '--detach', head]);
+    // Files an earlier head's run left untracked; ignored folders (Library) stay.
+    await git(tree, ['clean', '-fd']);
+  } else {
+    await rm(tree, { recursive: true, force: true });
+    await git(repo, ['worktree', 'prune']);
+    await git(repo, ['worktree', 'add', '--detach', tree, head]);
+    if (existsSync(join(repo, 'Library'))) await exec('cp', ['-a', '--reflink=auto', join(repo, 'Library'), join(tree, 'Library')], { signal });
+  }
+  const scratch = await mkdtemp(join(gateRoot, 'run-'));
+  try {
+    const trx = join(scratch, 'core.trx');
+    const coreRun = exec('dotnet', ['test', join(tree, GT_CORE_PROJECT), '--filter', GT_CORE_FILTER, '-v', 'q', '--logger', `trx;LogFileName=${trx}`], { cwd: tree, signal, timeout: deps.coreTimeoutMs ?? CORE_TIMEOUT_MS, maxBuffer: OUTPUT_MAX_BUFFER })
+      .catch((error: { code?: unknown }) => { if (typeof error?.code !== 'number') throw error; });
+    const resultsXml = join(scratch, 'editmode-results.xml');
+    const editRun = deps.runEditMode(tree, resultsXml, signal);
+    // Both lanes settle before the tree is released to the next snapshot, also when one of them failed.
+    const [coreDone, editDone] = await Promise.allSettled([coreRun, editRun]);
+    if (coreDone.status === 'rejected') throw coreDone.reason;
+    if (editDone.status === 'rejected') throw editDone.reason;
+    const core = parseTrxResults(await readFile(trx, 'utf8'));
+    const compileErrors = unityCompileErrors(editDone.value.log);
+    const editMode = compileErrors.length && !existsSync(resultsXml) ? { tests: 0, failed: 0, failures: [] } : parseNUnitResults(await readFile(resultsXml, 'utf8'));
+    return { compileErrors, core, editMode };
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+}

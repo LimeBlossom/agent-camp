@@ -1,4 +1,4 @@
-// Electron-vite builds without type-checking, so a tsc error otherwise reaches integration unseen.
+// Electron-vite builds without type-checking, so a tsc error otherwise reaches lime/local unseen.
 const test = require('node:test');
 const assert = require('node:assert');
 const { spawnSync } = require('node:child_process');

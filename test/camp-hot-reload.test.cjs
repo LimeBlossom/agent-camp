@@ -162,7 +162,7 @@ test('Item 2: injected prompt loads custom worker template from <hive>/prompts/ 
   fs.writeFileSync(path.join(promptsDir, 'worker.md'), customWorkerPrompt, 'utf8');
 
   const inj = await hive.ensureAgent(
-    { id: 'worker-tdd', name: 'Elm', isGod: false, provider: 'claude', cwd: dir },
+    { id: 'worker-tdd', name: 'Fuecoco', isGod: false, provider: 'claude', cwd: dir },
     {}
   );
 

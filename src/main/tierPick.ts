@@ -1,12 +1,16 @@
 /**
  * Picking an agent's engine over its tier walk (shared/modelTiers.ts resolveAgentWalk).
  * Each tier is balanced on its own with the usual rules (engineChoice.ts balanceEngines);
- * the walk leaves a tier only when no entry in it has room, and the reason names every
- * tier it left. Pure, so test/model-tiers.test.cjs can pin it.
+ * the walk usually leaves a tier when no entry has room. A Medium worker can also
+ * use its configured Strong Sol fallback when the Medium winner is near its cutoff.
+ * Pure, so test/model-tiers.test.cjs can pin it.
  */
-import { balanceEngines, describeReading, minutesUntil, type Candidate, type EngineReadings, type EngineThresholds } from './engineChoice';
-import { entryLabel, type AgentModelEntry } from '../shared/modelEntry';
-import type { AgentWalk, Escalation, Tier } from '../shared/modelTiers';
+import { balanceEngines, describeReading, getEngineThresholds, LOCKOUT_TIE_MS, minutesUntil, type Candidate, type EngineReadings, type EngineThresholds } from './engineChoice';
+import { entryLabel, sameEntry, type AgentModelEntry } from '../shared/modelEntry';
+import { HARD_MODEL_WAIT, type AgentWalk, type Escalation, type Tier } from '../shared/modelTiers';
+import { isLocalModel } from './localEngine';
+import { describeReservation, reservationCovers } from '../shared/reservations';
+import type { PinSource } from './modelSwitch';
 
 export interface TierPickInput {
   walk: AgentWalk;
@@ -15,14 +19,18 @@ export interface TierPickInput {
   readings: EngineReadings;
   nowMs: number;
   thresholds?: Partial<EngineThresholds>;
-  /** A pin the caller found usable; it wins while its entry is not refused. */
+  /** A pin the caller found usable; it wins while its entry is not refused or reserved away. */
   pin?: AgentModelEntry | null;
+  /** Where the pin came from, for the reason and the ledger. */
+  pinSource?: PinSource;
+  /** Lime's explicit model override on the card; wins first regardless of tier, balance, or pin. */
+  cardEngine?: AgentModelEntry | null;
 }
 
 export interface TierPick {
   entry: AgentModelEntry | null;
   tier?: Tier;
-  /** Index into walk.walk; -1 for a pin or no pick. */
+  /** Index into walk.walk; -1 for a pin, card engine, or no pick. */
   index: number;
   reason: string;
   /** Nothing on the walk can take work until a reset: the agent waits. */
@@ -30,55 +38,136 @@ export interface TierPick {
   /** Every tier was full and the soonest reset was taken. */
   full?: boolean;
   pinned?: boolean;
+  cardEngine?: boolean;
+  /** Where the pin came from, set whenever there was one, honoured or not. */
+  pinSource?: PinSource;
 }
 
-const groupOf = (w: { tier: Tier; preferred?: boolean }): string => (w.preferred ? 'reserved' : w.tier);
+const SOL_GROUP = 'strong (Sol fallback)';
+/** The group an entry of `walk` belongs to: reserved, its tier, or the Sol fallback's own step so two Strong groups never read alike. */
+export const walkGroupOf = (walk: Pick<AgentWalk, 'mediumFallback'>, w: { entry: AgentModelEntry; tier: Tier; preferred?: boolean }): string =>
+  w.preferred ? 'reserved' : w.tier === 'strong' && walk.mediumFallback && sameEntry(w.entry, walk.mediumFallback) ? SOL_GROUP : w.tier;
 const groupLabel = (g: string): string => (g === 'reserved' ? 'reserved' : `tier ${g}`);
+const MEDIUM_NEAR_CUTOFF_POINTS = 5;
+
+/** The runnable, reservation-filtered walk is authoritative for hard-step overrides. */
+export function hardStepEntry(walk: AgentWalk, entry: AgentModelEntry): AgentModelEntry | undefined {
+  if (!entry.model || (entry.provider === 'claude' && isLocalModel(entry.model))) return undefined;
+  return walk.walk.find((w) => sameEntry(w.entry, entry))?.entry;
+}
+
+export function hardStepEntryHasRoom(input: Pick<TierPickInput, 'candidateOf' | 'readings'>, entry: AgentModelEntry): boolean {
+  const c = input.candidateOf(entry);
+  return !c.blocked && (c.engine ? input.readings[c.engine]?.percent ?? 0 : 0) < (entry.maxPercent ?? 100);
+}
 
 /** Distinct groups in walk order, each with the indices that belong to it. */
 function groupsOf(groups: readonly string[]): Array<{ group: string; idx: number[] }> {
   const out: Array<{ group: string; idx: number[] }> = [];
   groups.forEach((g, i) => {
-    const hit = out.find((o) => o.group === g);
-    if (hit) hit.idx.push(i); else out.push({ group: g, idx: [i] });
+    // Contiguous runs only: a worker's Medium walk lists Sol right after medium and the rest of strong last.
+    const hit = out[out.length - 1];
+    if (hit && hit.group === g) hit.idx.push(i); else out.push({ group: g, idx: [i] });
   });
   return out;
 }
 
 /** A persistent agent's fresh-start pick. In order: a usable pin; the first group
- *  (reserved entries, then each walked tier) whose balancer finds room; when every entry
+ *  (reserved entries, then each walked tier) whose balancer finds room, with a measured
+ *  headroom comparison for the configured Medium-to-Sol fallback; when every entry
  *  is capped, spent or refused, a wait naming each tier's meters and the next room; else
  *  the entry past the soft cutoff whose room comes back first. */
 export function pickAgentEntry(input: TierPickInput): TierPick {
   const { walk, readings, nowMs } = input;
-  if (input.pin && !input.candidateOf(input.pin).blocked) {
-    const at = walk.walk.findIndex((w) => entryLabel(w.entry) === entryLabel(input.pin!));
-    return {
-      entry: input.pin, ...(at >= 0 ? { tier: walk.walk[at].tier } : {}), index: -1, pinned: true, quotaBlocked: false,
-      reason: `pinned to ${entryLabel(input.pin)}`
-    };
+  const src = input.pinSource ? ` (${input.pinSource})` : '';
+  const pinNote: string[] = [];
+  if (input.cardEngine) {
+    if (!input.candidateOf(input.cardEngine).blocked) {
+      const at = walk.walk.findIndex((w) => entryLabel(w.entry) === entryLabel(input.cardEngine!));
+      return {
+        entry: input.cardEngine, ...(at >= 0 ? { tier: walk.walk[at].tier } : {}), index: -1, cardEngine: true, quotaBlocked: false,
+        reason: `card engine ${entryLabel(input.cardEngine)}`
+      };
+    }
+    pinNote.push(`card engine ${entryLabel(input.cardEngine)} ignored: blocked`);
   }
-  if (walk.blocked) return { entry: null, index: -1, quotaBlocked: true, reason: `quota blocked: ${walk.blocked}` };
-  if (!walk.walk.length) return { entry: null, index: -1, quotaBlocked: false, reason: 'every entry is ruled out; keeping the current engine' };
+  if (input.pin) {
+    const reservedBy = walk.reservedAway.find((r) => reservationCovers(r, input.pin!));
+    const onHardWalk = walk.difficulty === 'hard' ? hardStepEntry(walk, input.pin) : undefined;
+    if (reservedBy) pinNote.push(`pin ${entryLabel(input.pin)}${src} ignored: ${describeReservation(reservedBy)}`);
+    else if (walk.difficulty === 'hard' && !onHardWalk) pinNote.push(`pin ${entryLabel(input.pin)}${src} ignored: ineligible for the hard step`);
+    else if (onHardWalk && !hardStepEntryHasRoom(input, onHardWalk)) pinNote.push(`pin ${entryLabel(input.pin)}${src} ignored: no available quota`);
+    else if (!input.candidateOf(input.pin).blocked) {
+      const at = walk.walk.findIndex((w) => entryLabel(w.entry) === entryLabel(input.pin!));
+      return {
+        entry: input.pin, ...(at >= 0 ? { tier: walk.walk[at].tier } : {}), index: -1, pinned: true, quotaBlocked: false,
+        ...(input.pinSource ? { pinSource: input.pinSource } : {}),
+        reason: `pinned to ${entryLabel(input.pin)}${src}`
+      };
+    }
+  }
+  const withPin = (p: TierPick): TierPick => (input.pin && input.pinSource ? { ...p, pinSource: input.pinSource } : p);
+  return withPin(walkPick(input, pinNote));
+}
+
+function mediumHeadroomIndex(input: TierPickInput, cands: readonly Candidate[], medium: number): number {
+  const { walk, readings, nowMs } = input;
+  const fallback = walk.mediumFallback;
+  const native = cands[medium];
+  if (!fallback || !native.engine || native.maxPercent !== undefined) return -1;
+
+  const thresholds = getEngineThresholds({ engineThresholds: input.thresholds });
+  const { percent: used, lockoutMs } = readings[native.engine] ?? {};
+  if (used === undefined || used < thresholds.fullPercent - MEDIUM_NEAR_CUTOFF_POINTS || lockoutMs === undefined) return -1;
+
+  const index = walk.walk.findIndex((w) => w.tier === 'strong' && !w.preferred && sameEntry(w.entry, fallback));
+  if (index < 0) return -1;
+  const sol = cands[index];
+  const { percent: solUsed, lockoutMs: solLockout } = sol.engine ? readings[sol.engine] ?? {} : {};
+  if (solUsed === undefined || solLockout === undefined || !(used - solUsed >= thresholds.headroomMargin)
+    || !(lockoutMs - solLockout >= LOCKOUT_TIE_MS)) return -1;
+
+  const pick = balanceEngines([sol], readings, nowMs, { thresholds });
+  return pick && !pick.full ? index : -1;
+}
+
+function walkPick(input: TierPickInput, pinNote: string[]): TierPick {
+  const { walk, readings, nowMs } = input;
+  if (walk.blocked) return {
+    entry: null, index: -1, quotaBlocked: true,
+    reason: [...pinNote, ...(walk.difficulty === 'hard' ? [HARD_MODEL_WAIT] : []), `quota blocked: ${walk.blocked}`].join('; ')
+  };
+  if (!walk.walk.length) return walk.difficulty === 'hard'
+    ? { entry: null, index: -1, quotaBlocked: true, reason: [...pinNote, HARD_MODEL_WAIT, 'no eligible model is configured or runnable'].join('; ') }
+    : { entry: null, index: -1, quotaBlocked: false, reason: 'every entry is ruled out; keeping the current engine' };
 
   const cands: Candidate[] = walk.walk.map((w) => ({
     ...input.candidateOf(w.entry),
+    ...(walk.difficulty === 'hard' && !hardStepEntry(walk, w.entry) ? { blocked: true } : {}),
     ...(w.entry.maxPercent !== undefined ? { maxPercent: w.entry.maxPercent } : {})
   }));
   const options = { thresholds: input.thresholds };
   const used = (i: number): number | undefined => { const e = cands[i].engine; return e ? readings[e]?.percent : undefined; };
   const prefix = [
-    ...(walk.escalated ? [`escalated to top (${walk.escalated.reason}: ${walk.escalated.detail})`] : []),
-    ...(walk.widened ? [walk.widened] : [])
+    ...(walk.escalated ? [`escalated to ${walk.escalated.tier ?? 'top'} (${walk.escalated.reason}: ${walk.escalated.detail})`] : []),
+    ...(walk.widened ? [walk.widened] : []),
+    ...pinNote
   ];
   const notes = walk.notes;
   const join = (parts: string[]) => [...prefix, ...parts, ...notes].join('; ');
   const left: string[] = [];
-  const groups = groupsOf(walk.walk.map(groupOf));
+  const groups = groupsOf(walk.walk.map((w) => walkGroupOf(walk, w)));
   for (const { group, idx } of groups) {
     const p = balanceEngines(idx.map((i) => cands[i]), readings, nowMs, options);
     if (p && !p.full) {
       const index = idx[p.index];
+      const sol = group === 'medium' ? mediumHeadroomIndex(input, cands, index) : -1;
+      if (sol >= 0) {
+        return {
+          entry: walk.walk[sol].entry, tier: walk.walk[sol].tier, index: sol, quotaBlocked: false,
+          reason: join([...left, `${groupLabel(SOL_GROUP)}: Medium headroom favored ${describeReading(cands[sol], readings)} over tier medium: ${p.reason}`])
+        };
+      }
       return { entry: walk.walk[index].entry, tier: walk.walk[index].tier, index, quotaBlocked: false, reason: join([...left, `${groupLabel(group)}: ${p.reason}`]) };
     }
     left.push(`${groupLabel(group)}: no entry has room (${idx.map((i) => describeReading(cands[i], readings)).join(', ')})`);
@@ -107,7 +196,7 @@ export function pickAgentEntry(input: TierPickInput): TierPick {
  *  top, or which escalation fell back because top had no room. Empty otherwise. */
 export function escalationLedger(walk: AgentWalk, pick: TierPick): { escalation?: Escalation['reason']; escalationDetail?: string; escalatedFellBack?: Escalation['reason'] } {
   if (!walk.escalated) return {};
-  if (pick.tier === 'top') return { escalation: walk.escalated.reason, escalationDetail: walk.escalated.detail };
+  if (pick.tier === (walk.escalated.tier ?? 'top')) return { escalation: walk.escalated.reason, escalationDetail: walk.escalated.detail };
   return { escalatedFellBack: walk.escalated.reason };
 }
 

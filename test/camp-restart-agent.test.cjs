@@ -31,12 +31,12 @@ function floor(t) {
   return { call, queued };
 }
 
-test('restart_agent schema requires agentId/reason and exposes force and named model', () => {
+test('restart_agent schema requires agentId/reason and exposes force and no model', () => {
   const tool = CAMP_MCP_TOOLS.find(t => t.name === 'restart_agent');
   assert.ok(tool, 'Boss needs restart_agent in the MCP tool list');
   assert.deepEqual([...tool.inputSchema.required].sort(), ['agentId', 'reason']);
   assert.equal(tool.inputSchema.properties.force.type, 'boolean');
-  assert.ok(tool.inputSchema.properties.model);
+  assert.equal(tool.inputSchema.properties.model, undefined, 'choosing a model is Lime\'s');
 });
 
 test('Boss queues a restart with its reason for the harness, not ordinary mail', t => {
@@ -44,18 +44,16 @@ test('Boss queues a restart with its reason for the harness, not ordinary mail',
   const response = call({ agentId: 'worker', reason: 'Silent for three hours' });
   assert.notEqual(response.isError, true, response.content[0].text);
   assert.equal(queued().length, 1);
-  assert.deepEqual(queued()[0], {
+  assert.deepEqual((({ receiptId, ...m }) => (assert.match(receiptId, /^edit-/), m))(queued()[0]), {
     to: 'harness', act: 'restart-agent', body: { agentId: 'worker', reason: 'Silent for three hours' }
   });
 });
 
-test('force and explicit model survive MCP transport', t => {
+test('force survives MCP transport', t => {
   const { call, queued } = floor(t);
-  const model = { provider: 'codex', model: 'gpt-5.4' };
-  const response = call({ agentId: 'worker', reason: 'Recover hung provider', force: true, model });
+  const response = call({ agentId: 'worker', reason: 'Recover hung provider', force: true });
   assert.notEqual(response.isError, true, response.content[0].text);
   assert.equal(queued()[0].body.force, true);
-  assert.deepEqual(queued()[0].body.model, model);
 });
 
 for (const [label, args, caller, error] of [
@@ -64,7 +62,8 @@ for (const [label, args, caller, error] of [
   ['unknown agent', { agentId: 'missing', reason: 'hung' }, 'chief', /unknown|not found/i],
   ['blank reason', { agentId: 'worker', reason: '  ' }, 'chief', /reason/i],
   ['path escape', { agentId: '../worker', reason: 'hung' }, 'chief', /agent|invalid/i],
-  ['non-boolean force', { agentId: 'worker', reason: 'hung', force: 'true' }, 'chief', /force/i]
+  ['non-boolean force', { agentId: 'worker', reason: 'hung', force: 'true' }, 'chief', /force/i],
+  ['a named model', { agentId: 'worker', reason: 'hung', model: { provider: 'codex', model: 'gpt-5.4' } }, 'chief', /model/i]
 ]) {
   test(`MCP refuses ${label} without a queued action`, t => {
     const { call, queued } = floor(t);

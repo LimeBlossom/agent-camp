@@ -1,11 +1,11 @@
 /**
- * Engine usage limits formatting for Camp.
+ * Engine usage limits formatting for Poke Camp.
  *
  * Normalizes Claude, Codex, and Antigravity (agy) rate limits and quotas into a
  * shared shape for display on the phone page and desktop chips:
  *   - Claude: 5h and wk percent + resets-in
  *   - Codex: 5h and wk percent + resets-in
- *   - agy: gem, claude, and argon pools with 5h/wk percent + resets-in
+ *   - agy: gem and claude pools with 5h/wk percent + resets-in
  */
 import { refreshInMs } from './agyRefresh';
 import { isReservationActive, type Reservation } from './reservations';
@@ -17,7 +17,7 @@ export interface LimitSegment {
 }
 
 export interface LimitPool {
-  label: string; // 'gem' | 'claude' | 'argon'
+  label: string; // 'gem' | 'claude'
   segments: LimitSegment[];
 }
 
@@ -131,7 +131,7 @@ export function formatAgyQuota(quota: AgyQuotaInput | null | undefined, nowMs = 
   const pools: LimitPool[] = [];
   for (const p of quota.pools) {
     const segments: LimitSegment[] = [];
-    if (p.label !== 'argon' && p.fiveHour) {
+    if (p.fiveHour) {
       const resetMs = refreshInMs(p.fiveHour.note);
       const reset = resetMs ? formatDurationCompact(quota.at + resetMs - nowMs) : undefined;
       segments.push({

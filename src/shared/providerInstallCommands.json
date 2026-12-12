@@ -1,0 +1,5 @@
+{
+  "claude": "npm install -g @anthropic-ai/claude-code",
+  "codex": "npm install -g @openai/codex",
+  "antigravity": "agy update"
+}

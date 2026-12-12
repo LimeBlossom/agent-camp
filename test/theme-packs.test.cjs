@@ -10,10 +10,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const { resolveObjectURL } = require('node:buffer');
 const loadTs = require('../test-support/load-ts.cjs');
 const { writeFixturePack, manifest, pngSize, MEMBERS } = require('../test-support/theme-pack-fixture.cjs');
 
+const root = path.join(__dirname, '..');
 const main = () => loadTs('src/main/themePacks.ts');
 const renderer = () => loadTs('src/renderer/src/scene/office/themePacks.ts');
 const registry = () => loadTs('src/renderer/src/scene/office/themeRegistry.ts');
@@ -175,7 +177,7 @@ test('renderer: with no packs installed the floor is the office and branding is 
   const { getTheme, OFFICE_THEME } = registry();
   const result = await loadInstalledThemePacks(apiFor(path.join(tmpThemes(), 'missing')));
   assert.deepEqual(result.registered, []);
-  assert.equal(getTheme('sample-pack'), OFFICE_THEME, 'an uninstalled pack id falls back to the office');
+  assert.equal(getTheme('pokemon'), OFFICE_THEME, 'an uninstalled pack id falls back to the office');
   const b = branding().branding();
   assert.equal(b.title, 'Munder Difflin');
   assert.equal(b.logo, branding().DEFAULT_BRANDING.logo);
@@ -318,7 +320,7 @@ test('renderer: the theme picker lists built-in themes plus installed packs', as
     const { loadInstalledThemePacks, themeChoices } = renderer();
     const before = themeChoices().map((c) => c.id);
     assert.ok(before.includes('office'));
-    assert.ok(!before.includes('sample-pack'), 'no entry for an uninstalled pack');
+    assert.ok(!before.includes('pokemon'), 'no Pokemon entry without its pack');
     await loadInstalledThemePacks(apiFor(dir));
     const meadow = themeChoices().find((c) => c.id === 'meadow');
     assert.deepEqual(meadow, { id: 'meadow', label: 'Meadow', blurb: 'A placeholder camp for tests', built: true, swatch: '#7aa85a' });
@@ -346,4 +348,33 @@ test('renderer: camp break lines come from the pack, the office keeps its own', 
     const office = pickSoloLine('jim', 'coffee', 1);
     assert.ok(!allowed.has(office), 'no lines means the office pools');
   });
+});
+
+// ─── the repo itself ships no Pokemon theme ─────────────────────────────────
+
+test('repo: no Pokemon art, map, font, logo or tools are tracked', () => {
+  const files = execFileSync('git', ['ls-files', 'src', 'docs', 'tools', 'resources', 'build'], { cwd: root, encoding: 'utf8' })
+    .split('\n').filter(Boolean);
+  const offenders = files.filter((f) => /pokemon|poke-camp|pmd-sprites/i.test(f));
+  assert.deepEqual(offenders, []);
+});
+
+test('repo: branding sources carry no Poke Camp name and no Pikachu logo import', () => {
+  const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
+  for (const p of [
+    'src/renderer/index.html', 'src/renderer/src/i18n/locales/en.json', 'src/renderer/src/App.tsx',
+    'src/renderer/src/main.tsx', 'src/main/index.ts', 'src/main/desktop.ts', 'src/main/snip.ts', 'src/main/phonePage.ts',
+  ]) {
+    assert.doesNotMatch(read(p), /Poke Camp|poke-camp-logo/, p);
+  }
+});
+
+test('repo: no renderer source imports Pokemon theme code', () => {
+  let hits = '';
+  try {
+    hits = execFileSync('git', ['grep', '-nE', "from '[^']*pokemon|pokemonCast|POKEMON_", '--', 'src'], { cwd: root, encoding: 'utf8' });
+  } catch (e) {
+    if (e.status !== 1) throw e; // 1 = no match
+  }
+  assert.equal(hits, '');
 });

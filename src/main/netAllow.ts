@@ -3,15 +3,31 @@
  *
  * Checked at PreToolUse: every http(s) URL in a tool call's input must be on the
  * allowlist of the agent's doing card (plus config.netAllowDefault). Anything else is
- * denied with an "ask for it" reason, and the hook server mails boss a request.
+ * denied with instructions for the agent to request a grant from the Boss if truly needed.
  * This mediates tool calls only; a jailed process opening its own sockets is not stopped.
  */
+
+import { shellCommandOf } from './agentGuard';
 
 /** Tools that write files: a URL in their input is a citation, not a fetch. */
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'apply_patch']);
 const WRITE_TOOL_NAME = /write|edit|replace|create_file|patch/i;
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
+
+/** Hosts the Gemini judge (agy-ask) dials. Every art-kind card runs it, so its jail allows
+ *  them without a grant; exact hosts, never googleapis.com. */
+export const AGY_JUDGE_NET_HOSTS: readonly string[] = ['www.googleapis.com', 'daily-cloudcode-pa.googleapis.com', 'play.googleapis.com'];
+
+/** A shell command fetches only when it runs a network tool or opens a connection in code;
+ *  a URL that is only text (an XML namespace, an echo, a commit message) is not checked here.
+ *  The jail proxy still sees every real connection. */
+const NET_TOOL_RE = /(?:^|[\s;&|(`$/])(?:curl|wget|https?|xh|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|lftp|aria2c|yt-dlp|youtube-dl|agy-ask|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|git\s+(?:clone|fetch|pull|push|ls-remote))(?=$|[\s;&|)'"])/i;
+const NET_CALL_RE = /\b(?:urlopen|urlretrieve|requests\.(?:get|post|put|head|delete|patch|request|Session)|httpx|aiohttp|fetch\s*\(|https?\.(?:get|request)\s*\(|WebClient|HttpClient|create_connection)/;
+
+function shellFetches(command: string): boolean {
+  return NET_TOOL_RE.test(command) || NET_CALL_RE.test(command);
+}
 
 // Shell separators end a URL too: `curl https://github.com; echo` must yield github.com.
 const URL_RE = /\bhttps?:\/\/[^\s'"`<>()\\;|&,]+/gi;
@@ -20,7 +36,10 @@ export function hostAllowed(host: string, allow: readonly string[]): boolean {
   const h = host.toLowerCase().replace(/\.$/, '');
   if (LOOPBACK.has(h)) return true;
   return allow.some((entry) => {
-    const e = entry.trim().toLowerCase().replace(/^\*?\./, '');
+    const raw = entry.trim().toLowerCase();
+    // "=host" (the Boss allowlist): that host only, no subdomains.
+    if (raw.startsWith('=')) { const exact = raw.slice(1).replace(/\.$/, ''); return !!exact && h === exact; }
+    const e = raw.replace(/^\*?\./, '');
     return !!e && (h === e || h.endsWith(`.${e}`));
   });
 }
@@ -43,7 +62,9 @@ function scanUrls(toolName: string | undefined, input: unknown): { hosts: string
   let dynamic = 0;
   if (toolName && (WRITE_TOOLS.has(toolName) || WRITE_TOOL_NAME.test(toolName))) return { hosts, dynamic };
   const texts: string[] = [];
-  strings(input, texts);
+  const command = shellCommandOf(toolName, input);
+  if (command !== null) { if (shellFetches(command)) texts.push(command); }
+  else strings(input, texts);
   for (const t of texts) {
     dynamic += t.match(BACKTICK_HOST_RE)?.length ?? 0;
     for (const m of t.matchAll(URL_RE)) {
@@ -55,6 +76,26 @@ function scanUrls(toolName: string | undefined, input: unknown): { hosts: string
     }
   }
   return { hosts, dynamic };
+}
+
+/** The Boss's shell may push, fetch and pull (agentGuard verifies the push destination against
+ *  bossPushOwners); every other network tool, and git clone / ls-remote, is web access. */
+const BOSS_NET_TOOL_RE = new RegExp(NET_TOOL_RE.source.replace('|git\\s+(?:clone|fetch|pull|push|ls-remote)', '|git\\s+(?:clone|ls-remote)'), 'i');
+
+/** Web-reading tools by name, native or from an MCP server (mcp__<server>__<tool>). */
+const WEB_TOOL_NAME = /^(?:WebFetch|WebSearch|web_search|web_fetch|web_search_call)$|^mcp__.*(?:fetch|web[_-]?search|browse|scrape)/i;
+
+export const BOSS_WEB_DENY = 'Denied by Camp: the Boss has no web access, whatever the guard override (Lime ruling 2026-12-08: a prompt-injected Boss does far more damage than a worker). '
+  + 'Put the need on a worker card: a worker reads the page under that card\'s network allowlist and reports back, and you read only the report.';
+
+/** Deny reason when the Boss's tool call reads the web, else undefined. Loopback only is allowed. No override lifts it. */
+export function bossWebDecision(toolName: string | undefined, input: unknown): string | undefined {
+  if (toolName && WEB_TOOL_NAME.test(toolName)) return BOSS_WEB_DENY;
+  const command = shellCommandOf(toolName, input);
+  if (command === null || !(BOSS_NET_TOOL_RE.test(command) || NET_CALL_RE.test(command))) return undefined;
+  const { hosts, dynamic } = scanUrls(toolName, input);
+  const loopbackOnly = hosts.length > 0 && !dynamic && hosts.every((h) => LOOPBACK.has(h));
+  return loopbackOnly ? undefined : BOSS_WEB_DENY;
 }
 
 /** Literal hosts of the http(s) URLs in a tool call's input, lowercased, in order, deduped. */
@@ -70,7 +111,7 @@ export function netDecision(o: { toolName: string | undefined; input: unknown; a
   if (blocked.length) {
     const list = blocked.join(', ');
     reasons.push(`${list} ${blocked.length > 1 ? 'are' : 'is'} not on the network allowlist for task ${o.taskId}. `
-      + `Ask for it: the harness has sent boss a request naming ${list} and ${o.taskId}. `
+      + `If this card truly needs ${blocked.length > 1 ? 'these hosts' : 'the host'}, send the Boss a request naming the card, the host and why. `
       + 'Carry on without it until boss adds it to the card; do not try another route to the same host.');
   }
   if (dynamic) {

@@ -1,0 +1,4 @@
+Preparing Unity editor for -runTests (EditMode)
+Asset Pipeline Refresh (id=fixture): Total: 0.113 seconds - Initiated by RefreshV2(ForceSynchronousImport)
+Loaded scene 'Temp/__Backupscenes/0.backup'
+Test run completed. Exiting with code 2 (Failed). One or more tests failed.

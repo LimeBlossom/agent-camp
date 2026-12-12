@@ -37,7 +37,7 @@ function tmpHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'md-roster-inj-'));
 }
 
-async function floor(t, { steer } = {}) {
+async function floor(t, { steer, readContext } = {}) {
   const home = tmpHome();
   t.after(() => rmTree(home));
   const hive = new HiveManager(() => home);
@@ -47,7 +47,7 @@ async function floor(t, { steer } = {}) {
   const control = steer
     ? { takeSteer: (id) => (id === 'god-1' ? steer : null), shouldHalt: () => false, toolDecision: () => ({ deny: false }) }
     : undefined;
-  const server = new HookServer(hive, () => null, () => CONFIG, control, undefined);
+  const server = new HookServer(hive, () => null, () => CONFIG, control, undefined, undefined, readContext);
   const fire = (agent_id, hook_event_name, extra = {}) => server.handle({ agent_id, hook_event_name, session_id: 's1', ...extra });
   return { home, hive, server, fire };
 }
@@ -105,6 +105,21 @@ test('each agent line carries its live context-window occupancy (ctx NN%)', asyn
   // pam-1 never fired a Status tick — its line must NOT get ctx.
   assert.match(line, /pam-1[^;]*\(agent, no activity yet\)/, 'no ctx for an agent with no Status data');
   assert.ok(!line.includes('\n'), 'still a single compact line');
+});
+
+test('provider context reads refresh each prompt and coexist with status-line readings', async (t) => {
+  let agyReading = { tokens: 850_000, limit: 1_000_000, ts: Date.now() };
+  const { hive, fire } = await floor(t, { readContext: (id) => id === 'jim-1' ? agyReading : undefined });
+  snapshot(hive);
+  await fire('god-1', 'Status', { context_window: { total_input_tokens: 124_000, context_window_size: 200_000 } });
+  await fire('jim-1', 'Status', { context_window: { total_input_tokens: 190_000, context_window_size: 200_000 } });
+  const prompt = async () => context(await fire('god-1', 'UserPromptSubmit'));
+  assert.match(await prompt(), /god-1[^;]*ctx 62%/);
+  assert.match(await prompt(), /jim-1[^;]*ctx 85%/);
+  agyReading = { ...agyReading, tokens: 30_000 };
+  assert.match(await prompt(), /jim-1[^;]*ctx 3%/);
+  agyReading = null;
+  assert.doesNotMatch(await prompt(), /jim-1[^;]*ctx /);
 });
 
 test('renaming changes only the display name and reaches god immediately', async (t) => {

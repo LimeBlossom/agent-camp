@@ -1,5 +1,9 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
+import { createTasksFeed, type TasksReply } from '../shared/tasksFeed';
+import type { CardModelRun } from '../shared/cardModels';
+import type { CardFocus } from '../shared/focusedTime';
 import type { AgentProvider } from '../shared/agentProvider';
+import type { BacklogAddResult } from '../shared/backlog';
 import type { InstalledThemePack } from '../shared/themePack';
 import type { TaskPriority } from '../shared/taskPriority';
 import type { AgentModelEntry } from '../shared/modelBalance';
@@ -17,9 +21,13 @@ export type { CodexLimits } from '../main/codexLimits';
 import type { AgyQuota } from '../main/agyQuotaParse';
 export type { AgyQuota } from '../main/agyQuotaParse';
 import type { HireManifest } from '../shared/hire';
+import type { RestartPendingState } from '../main/restartPending';
+export type { RestartPendingState } from '../main/restartPending';
 export type { HireManifest } from '../shared/hire';
 import type { IntegrationRecord, IntegrationTemplate } from '../shared/integrations';
 export type { IntegrationRecord, IntegrationTemplate } from '../shared/integrations';
+import type { CreditsCardRunRequest, CreditsCardRunResult, CreditsCardRunStatus } from '../shared/creditsCardRun';
+export type { CreditsCardRunRequest, CreditsCardRunResult, CreditsCardRunStatus } from '../shared/creditsCardRun';
 import type { UpdateStatus } from '../shared/updateState';
 export type { UpdateStatus } from '../shared/updateState';
 import type { ToolStatus } from '../shared/toolCatalog';
@@ -29,6 +37,9 @@ export type { HeroPayload } from '../shared/heroPayload';
 import type { ModelCatalog } from '../shared/modelCatalogPayload';
 export type { ModelCatalog, CatalogModel } from '../shared/modelCatalogPayload';
 import type { HookEvent } from '../shared/hookEvents';
+import type { AgentJob, AgentJobClearResult, AgentJobKillNotice } from '../shared/agentJobsView';
+export type { AgentJob, AgentJobClearResult, AgentJobKillNotice } from '../shared/agentJobsView';
+import type { BossCodexCompactDue } from '../shared/contextPressure';
 export type { HookEvent } from '../shared/hookEvents';
 import type { LocalSkill, CatalogSkill } from '../main/skills';
 export type { LocalSkill, CatalogSkill } from '../main/skills';
@@ -89,25 +100,6 @@ export interface HiveMessage {
   created_at: string;
 }
 
-/** A hive message reshaped for the voice read-layer (`hive:messages`). `subject`
- *  and `body` are REDACTED in the main process before crossing this boundary —
- *  the renderer never receives a raw body or a secret. Mirror of `VoiceMessage`
- *  in src/main/hive.ts. */
-export interface VoiceMessage {
-  id: string;
-  conversation: string;
-  from: string;
-  to: string;
-  act: HiveMessage['act'];
-  subject: string;
-  body: string;
-  requires_reply: boolean;
-  direction: 'inbox' | 'outbox';
-  owner: string;
-  archived: boolean;
-  created_at: string;
-}
-
 export interface HiveRegistry {
   godId: string | null;
   /** `archived` agents have had their terminal closed — retained + flagged, not
@@ -120,43 +112,6 @@ export interface HiveRegistry {
   }>;
 }
 
-/** One row of the consolidated voice read-layer directory (`hive:agentDirectory`):
- *  everything the office-floor sidebar + telemetry know for an agent, joined into
- *  one PII-free record. Includes archived agents. */
-export interface AgentDirectoryEntry {
-  id: string;
-  name: string;
-  role: string;
-  provider: string;
-  /** Live model id (normalized), if any usage has been recorded — else null. */
-  model: string | null;
-  status: string;
-  cwd: string | null;
-  /** Whether `cwd` is an absolute, existing directory (spawn-usable). */
-  cwdValid: boolean | null;
-  archived: boolean;
-  isGod: boolean;
-  isAssistant: boolean;
-  sessionId: string | null;
-  /** Whether the agent has recorded non-trivial memory beyond the seed header. */
-  hasMemory: boolean;
-  inboxBacklog: number;
-  breaker: string;
-  tokens: number;
-  /** Aggregate spend; carried for completeness — the voice layer speaks tokens. */
-  usd: number;
-  lastTool: string | null;
-  lastActiveSecAgo: number | null;
-  contextTokens: number | null;
-  contextLimit: number | null;
-  contextPct: number | null;
-}
-
-export interface AgentDirectory {
-  godId: string | null;
-  agents: AgentDirectoryEntry[];
-}
-
 /** One question→answer exchange with the human, recorded ON the task card. */
 export interface HumanQA {
   q: string;
@@ -164,14 +119,22 @@ export interface HumanQA {
   askedAt?: string;
   answeredAt?: string;
   dismissedAt?: string;
-  /** "camp-propose" when an outside Claude session relayed the answer (askRelay.ts); unset when the human typed it in Camp. */
+  /** "camp-propose" when an outside Claude session relayed the answer, "boss-chat" when the Boss recorded one Lime gave in its chat (askRelay.ts); unset when Lime typed it in Camp. */
   via?: string;
   /** Folder of the session that relayed it. */
   relayedFrom?: string;
+  /** Agent id that asked (the task-patch sender). */
+  askedBy?: string;
+  /** "yes_no" or the option labels the ask offered. */
+  answers?: 'yes_no' | string[];
 }
 
 /** A card on the task kanban, persisted to hive/tasks.json. */
 export interface HiveTask {
+  /** Which model ran each worker session on this card (harness-recorded). */
+  models?: CardModelRun[];
+  /** Focused clock time per model (card 2393). */
+  focus?: CardFocus;
   id: string;
   title: string;
   nickname?: string;
@@ -192,7 +155,7 @@ export interface HiveTask {
   /** SHA-256 of the capability token for a generic-webhook-sourced task (drives
    *  the GET status lookup; the raw token is never persisted). */
   webhook?: { tokenHash: string };
-  /** Set while the human has the card shelved in the Backlog (shared/backlog.ts). */
+  /** Set while Lime has the card shelved in the Backlog (shared/backlog.ts). */
   backloggedAt?: string;
 }
 
@@ -224,9 +187,13 @@ export interface HiveTerminalHandoffEvent {
 }
 
 export interface SpawnPtyOptions {
+  /** A hire or manual respawn by the user: a pending restart does not hold it. */
+  userStart?: boolean;
   id: string;
   cwd: string;
   command: string;
+  /** Ownership observed by the automatic dormant wake poll. */
+  poolClaimId?: string;
   /** Which CLI to spawn; usually inferred from `command` in the main process. */
   provider?: AgentProvider;
   args?: string[];
@@ -262,7 +229,7 @@ export interface ScheduledMission {
   autoCompact?: boolean;
   lastFiredAt?: number;
   /** Mission flavor; 'heartbeat' (Lane A #1) is a context-aware adaptive beat. */
-  kind?: 'dispatch' | 'heartbeat' | 'compact';
+  kind?: 'dispatch' | 'heartbeat' | 'compact' | 'engine-ledger';
   /** Heartbeat only: floor-quiet threshold in ms. */
   quietThresholdMs?: number;
 }
@@ -336,13 +303,6 @@ export interface HarnessConfig {
   freeflowEnabled?: boolean;
   groqApiKey?: string;
   freeflowModel?: string;
-  /** Realtime Michael voice loop — true ONLY while a session holds the mic
-   *  (renderer session sets it at start()/stop()); the main mic permission gate
-   *  reads it. Default off. */
-  realtimeVoiceEnabled?: boolean;
-  /** Realtime voice idle auto-disconnect (ms); default 180000 (3 min), 0 = never.
-   *  Tuned in Settings → Realtime Michael; the cost cap stays the runaway guard. */
-  realtimeIdleDisconnectMs?: number;
   costCapUsd?: number;
   costCapTokens?: number;
   agentTokenCaps?: Record<string, number>;
@@ -537,6 +497,14 @@ export interface AgentControlSnapshot {
   autoDeliveryPaused: boolean;
   gatedTools: string[];
   pendingSteers: number;
+  /** ControlRegistry's change count at the read; the newer of a snapshot and a control:changed event wins. */
+  version?: number;
+}
+
+/** Tile flags for many agents, read at one ControlRegistry version. */
+export interface ControlFlagsSnapshot {
+  version: number;
+  agents: Record<string, { paused: boolean; halted: boolean }>;
 }
 
 /** Circuit-breaker state (Lane A #6 → this lane's avatars/meter). */
@@ -627,8 +595,17 @@ const api = {
   // ─── PTY ─────────────────────────────────────────────────────────────────
   /** `cwd` in the result is the TILDE-EXPANDED absolute path main actually spawned
    *  into — the renderer stores that, not the raw `~/…` the user typed. */
-  spawnPty: (opts: SpawnPtyOptions): Promise<{ ok: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; seedPrompt?: string; kickoff?: string; startDelivered?: boolean }> =>
+  spawnPty: (opts: SpawnPtyOptions): Promise<{ ok: boolean; held?: boolean; error?: string; cwd?: string; worktreePath?: string; resumeNotFound?: boolean; resumed?: boolean; seedPrompt?: string; kickoff?: string; startDelivered?: boolean; engine?: { provider: AgentProvider; model?: string } }> =>
     ipcRenderer.invoke('pty:spawn', opts),
+  /** Enrolled Agent SDK ids and the wakes running now (read-only). */
+  agentSdkState: (): Promise<import('../shared/sdkAgentView').SdkStateSnapshot> => ipcRenderer.invoke('agent-sdk:state'),
+  /** Stop an agent's running or stalled headless wake. */
+  agentSdkStop: (agentId: string): Promise<{ ok: boolean }> => ipcRenderer.invoke('agent-sdk:stop', agentId),
+  /** The displayable message stream of an Agent SDK worker's latest wake (bounded). */
+  agentSdkTranscript: (agentId: string): Promise<import('../shared/sdkTranscript').SdkTranscriptEntry[]> => ipcRenderer.invoke('agent-sdk:transcript', agentId),
+  /** Create an explicitly opted-in, headless Agent SDK worker. */
+  createAgentSdk: (opts: { name: string; cwd: string; role?: string; capabilities?: string[]; model?: string }): Promise<{ ok: boolean; error?: string; agentId?: string; cwd?: string }> =>
+    ipcRenderer.invoke('agent-sdk:create', opts),
   writePty: (id: string, data: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('pty:write', id, data),
   resizePty: (id: string, cols: number, rows: number): Promise<{ ok: boolean; error?: string }> =>
@@ -816,8 +793,17 @@ const api = {
   hiveSetAgentHold: (id: string, hold: boolean): Promise<{ ok: boolean; onHold?: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:setAgentHold', id, hold),
   hiveBoard: (): Promise<string> => ipcRenderer.invoke('hive:board'),
-  hiveTasks: (): Promise<unknown> => ipcRenderer.invoke('hive:tasks'),
+  hiveTasks: createTasksFeed((known) => ipcRenderer.invoke('hive:tasksSince', known) as Promise<TasksReply>),
+  hiveSessionCards: (): Promise<Record<string, string>> => ipcRenderer.invoke('hive:sessionCards'),
+  hiveAgentJobs: (): Promise<Record<string, AgentJob[]>> => ipcRenderer.invoke('hive:agentJobs'),
+  hiveClearAgentJobs: (agentId: string): Promise<AgentJobClearResult> => ipcRenderer.invoke('hive:clearAgentJobs', agentId),
+  hiveAgentJobNotices: (): Promise<Record<string, AgentJobKillNotice>> => ipcRenderer.invoke('hive:agentJobNotices'),
+  hiveQueueHold: (agentId: string, hold: string | null, detail: { status?: string; quietMs?: number; queued?: number }): Promise<void> => ipcRenderer.invoke('hive:queueHold', agentId, hold, detail),
   hiveBossNudgeDelivered: (agentId: string, ids: string[]): Promise<void> => ipcRenderer.invoke('hive:bossNudgeDelivered', agentId, ids),
+  /** Card 2396: the Boss's FYI digest lines since its last nudge (a peek; nothing is removed). */
+  hiveBossDigest: (): Promise<string[]> => ipcRenderer.invoke('hive:bossDigest'),
+  /** The digest lines a delivered Boss nudge typed; main removes exactly those. */
+  hiveBossDigestDelivered: (lines: string[]): Promise<void> => ipcRenderer.invoke('hive:bossDigestDelivered', lines),
   hiveLog: (n?: number): Promise<unknown[]> => ipcRenderer.invoke('hive:log', n ?? 200),
   hiveMemory: (id: string): Promise<string> => ipcRenderer.invoke('hive:memory', id),
   hiveInbox: (id: string): Promise<HiveMessage[]> => ipcRenderer.invoke('hive:inbox', id),
@@ -826,7 +812,10 @@ const api = {
    *  and returns the dormant ones for the renderer to spawn. */
   hiveTakeWakeRequests: (): Promise<Array<{ id: string; reason?: string }>> => ipcRenderer.invoke('hive:takeWakeRequests'),
   /** How an inbox wake may reach this agent: closing time gives 'closing' text, or 'skip' once it has ACKed. */
+  hiveClaimNudgeIds: (agentId: string, ids: string[], closing: boolean): Promise<string[]> => ipcRenderer.invoke('hive:claim-nudge-ids', agentId, ids, closing),
   hiveWakeMode: (id: string): Promise<'normal' | 'closing' | 'skip'> => ipcRenderer.invoke('hive:wakeMode', id),
+  /** Every listed agent's wake mode in one read (card 1896). Ids not answered are normal. */
+  hiveWakeModes: (ids: string[]): Promise<Record<string, 'normal' | 'closing' | 'skip'>> => ipcRenderer.invoke('hive:wakeModes', ids),
   /** A wake request this window could not act on: main refiles it under wake-requests/.failed. */
   hiveWakeRequestFailed: (id: string, reason: string): Promise<boolean> => ipcRenderer.invoke('hive:wakeRequestFailed', id, reason),
   /** A roster worker's CLI died on its own; the floor puts it back to sleep. */
@@ -834,6 +823,18 @@ const api = {
     const listener = (_e: IpcRendererEvent, payload: { agentId: string; ptyId: string }) => cb(payload);
     ipcRenderer.on('hive:agentCrashed', listener);
     return () => ipcRenderer.removeListener('hive:agentCrashed', listener);
+  },
+  /** A Boss or freeze interrupt reached an agent: its tile shows who and when. */
+  onAgentInterrupted: (cb: (e: { agentId: string; by: string; byName?: string; at: number; outcome: string; killedPids: number[] }) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, payload: { agentId: string; by: string; byName?: string; at: number; outcome: string; killedPids: number[] }) => cb(payload);
+    ipcRenderer.on('hive:agentInterrupted', listener);
+    return () => ipcRenderer.removeListener('hive:agentInterrupted', listener);
+  },
+  /** Main ended a worker's session the dormant way; the floor puts it to sleep. */
+  onHiveAgentDormant: (cb: (e: { agentId: string; ptyId: string }) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, payload: { agentId: string; ptyId: string }) => cb(payload);
+    ipcRenderer.on('hive:agentDormant', listener);
+    return () => ipcRenderer.removeListener('hive:agentDormant', listener);
   },
   hiveSwitchHandoff: (id: string, from: string, to: string): Promise<boolean> => ipcRenderer.invoke('hive:switchHandoff', id, from, to),
   /** Shut an idle worker down and mark it dormant; main re-checks that it is still
@@ -859,7 +860,7 @@ const api = {
     ipcRenderer.on('hive:agentRestartDue', listener);
     return () => ipcRenderer.removeListener('hive:agentRestartDue', listener);
   },
-  hiveLimitSwitch: (agentId: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('hive:limitSwitch', agentId),
+  hiveLimitSwitch: (agentId: string): Promise<{ ok: boolean; wake?: boolean; error?: string }> => ipcRenderer.invoke('hive:limitSwitch', agentId),
   /** Main found a worker at a card boundary; answer with hiveCardClose (main
    *  closes it), then sleep it on the floor and wake it fresh on that card. */
   onHiveCardCloseDue: (cb: (e: { agentId: string }) => void): (() => void) => {
@@ -868,6 +869,7 @@ const api = {
     return () => ipcRenderer.removeListener('hive:cardCloseDue', listener);
   },
   hiveCardCloseRefuse: (agentId: string, reason: string): Promise<void> => ipcRenderer.invoke('hive:cardCloseRefuse', agentId, reason),
+  hiveQueueCleared: (agentId: string): Promise<void> => ipcRenderer.invoke('hive:queueCleared', agentId),
   hiveCardClose: (agentId: string): Promise<{ ok: boolean; error?: string; wake?: boolean }> => ipcRenderer.invoke('hive:cardClose', agentId),
   /** Closing time: main asks to put an idle worker with no open card to sleep. Answer
    *  with hiveIdlePark, refuse=true while it holds a draft or a queued message. */
@@ -878,6 +880,13 @@ const api = {
   },
   hiveIdlePark: (agentId: string, refuse: boolean): Promise<boolean> => ipcRenderer.invoke('hive:idlePark', agentId, refuse),
   hiveModelCheck: (agentId: string): Promise<{ closed: boolean; live?: string }> => ipcRenderer.invoke('hive:modelCheck', agentId),
+  hiveCanCompact: (agentId: string): Promise<boolean> => ipcRenderer.invoke('hive:canCompact', agentId),
+  hiveBossCodexCompact: (offerId: number): Promise<void> => ipcRenderer.invoke('hive:bossCodexCompact', offerId),
+  onBossCodexCompactDue: (cb: (offer: BossCodexCompactDue) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, offer: BossCodexCompactDue) => cb(offer);
+    ipcRenderer.on('hive:bossCodexCompactDue', listener);
+    return () => ipcRenderer.removeListener('hive:bossCodexCompactDue', listener);
+  },
   hiveLiveModels: (): Promise<Record<string, string>> => ipcRenderer.invoke('hive:liveModels'),
   /** A held agent's provider has reset: queue `text` for it once. */
   onHiveLimitResume: (cb: (e: { agentId: string; text: string }) => void): (() => void) => {
@@ -897,15 +906,6 @@ const api = {
     ipcRenderer.on('hive:compactResume', listener);
     return () => ipcRenderer.removeListener('hive:compactResume', listener);
   },
-  /** Voice read-layer: recent message CONTENT (inbox/outbox bodies), REDACTED in
-   *  main. Pass { id } for one message, { agentId } to scope to one mailbox, or
-   *  {} for the whole floor. Backs Realtime Michael's get_messages. The renderer
-   *  never sees a raw body or a secret — stripping happens main-side. */
-  hiveMessages: (opts?: { agentId?: string; id?: string; limit?: number; includeArchived?: boolean }): Promise<VoiceMessage[]> =>
-    ipcRenderer.invoke('hive:messages', opts ?? {}),
-  /** Consolidated per-agent directory (registry + telemetry + context), incl.
-   *  archived agents. Backs Realtime Michael's get_agent_detail / list_agents. */
-  hiveAgentDirectory: (): Promise<AgentDirectory> => ipcRenderer.invoke('hive:agentDirectory'),
 
   // ─── Ephemeral workers (P4 — Slack-triggered isolated workers) ───────────
   /** Live ephemeral workers + worktrees preserved awaiting integration/GC. */
@@ -1010,11 +1010,18 @@ const api = {
    *  session's EXACT context-window size. Same pattern as onHiveHookEvent. */
   /** Pushed on every pause/halt change from the control strip or closing time. */
   onControlChanged: (
-    cb: (e: { agentId: string; paused: boolean; halted: boolean }) => void
+    cb: (e: { agentId: string; paused: boolean; halted: boolean; version: number }) => void
   ): (() => void) => {
-    const listener = (_e: IpcRendererEvent, payload: { agentId: string; paused: boolean; halted: boolean }) => cb(payload);
+    const listener = (_e: IpcRendererEvent, payload: { agentId: string; paused: boolean; halted: boolean; version: number }) => cb(payload);
     ipcRenderer.on('control:changed', listener);
     return () => ipcRenderer.removeListener('control:changed', listener);
+  },
+  onAgentJobKilled: (
+    cb: (notice: AgentJobKillNotice) => void
+  ): (() => void) => {
+    const listener = (_e: IpcRendererEvent, payload: AgentJobKillNotice) => cb(payload);
+    ipcRenderer.on('hive:agentJobKilled', listener);
+    return () => ipcRenderer.removeListener('hive:agentJobKilled', listener);
   },
   onHiveContextUpdate: (
     cb: (e: { agentId: string; tokens: number; limit: number }) => void
@@ -1055,6 +1062,12 @@ const api = {
     const listener = (_e: IpcRendererEvent, payload: { id: string }) => cb(payload);
     ipcRenderer.on('hive:agentArchived', listener);
     return () => ipcRenderer.removeListener('hive:agentArchived', listener);
+  },
+  /** Main un-archived an agent: the renderer moves it from the archived list to the restorable one. */
+  onHiveAgentUnarchived: (cb: (e: { id: string }) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, payload: { id: string }) => cb(payload);
+    ipcRenderer.on('hive:agentUnarchived', listener);
+    return () => ipcRenderer.removeListener('hive:agentUnarchived', listener);
   },
   /** Register a listener for terminal work-order handoffs (#53) — hive mail to a
    *  hookless provider that can't drain an inbox; the renderer types it into the
@@ -1143,6 +1156,19 @@ const api = {
     ipcRenderer.on('app:closingTime', listener);
     return () => ipcRenderer.removeListener('app:closingTime', listener);
   },
+  /** The agent tile's controls for a stopped agent that owns a doing card with no done. */
+  stoppedAgentFix: (agentId: string, action: 'nudge' | 'restart'): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('hive:stoppedAgentFix', agentId, action),
+  /** The restart-pending switch: null when off. */
+  restartPending: (): Promise<RestartPendingState | null> => ipcRenderer.invoke('hive:restartPending'),
+  /** true: hold new work and restart once the floor is idle; false: cancel and release it. */
+  setRestartPending: (on: boolean, kind?: 'restart' | 'shutdown'): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('hive:setRestartPending', on, kind),
+  onRestartPending: (cb: (state: RestartPendingState | null) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, state: RestartPendingState | null) => cb(state);
+    ipcRenderer.on('hive:restartPending', listener);
+    return () => ipcRenderer.removeListener('hive:restartPending', listener);
+  },
 
   // ─── Reset ─────────────────────────────────────────────────────────────────
   /** Wipe all hive data + the memory palace, reset config, and relaunch the app
@@ -1157,7 +1183,7 @@ const api = {
   /** Current context size (tokens) of an agent's live session, read from the
    *  last assistant message of its transcript. Null until the agent's hooks
    *  have fired at least once (the transcript path is learned from them). */
-  agentContext: (agentId: string): Promise<number | null> =>
+  agentContext: (agentId: string): Promise<number | { tokens: number; limit: number } | null> =>
     ipcRenderer.invoke('hive:agentContext', agentId),
   /** Context re-read by the agent's live session over the last 7 days: summed
    *  per-call context tokens and the call count. Null until its hooks fire. */
@@ -1218,6 +1244,9 @@ const api = {
   /** Read an agent's current control snapshot. */
   controlSnapshot: (agentId: string): Promise<AgentControlSnapshot | null> =>
     ipcRenderer.invoke('control:snapshot', agentId),
+  /** Read the tile flags of many agents in one call. */
+  controlFlagsSnapshot: (agentIds: string[]): Promise<ControlFlagsSnapshot | null> =>
+    ipcRenderer.invoke('control:flagsSnapshot', agentIds),
   /** Subscribe to gate/deny events (a tool was blocked); returns unsubscribe fn. */
   onApprovalRequest: (cb: (e: { agentId: string; tool?: string; reason?: string }) => void): (() => void) => {
     const listener = (_e: IpcRendererEvent, payload: { agentId: string; tool?: string; reason?: string }) => cb(payload);
@@ -1226,6 +1255,11 @@ const api = {
   },
 
   // ─── Task kanban (hive/tasks.json) ───────────────────────────────────────
+  /** Valid project names from `<hive>/projects.json` (or the bundled defaults). */
+  hiveProjects: (): Promise<string[]> => ipcRenderer.invoke('hive:projects'),
+  /** Create a new shelved Backlog card (blocked + backloggedAt, wakes nobody). */
+  hiveAddBacklogItem: (input: { title: string; details?: string; project: string }): Promise<BacklogAddResult> =>
+    ipcRenderer.invoke('hive:addBacklogItem', input),
   /** Atomically append one card against the latest main-process ledger. */
   hiveAddTask: (task: HiveTask): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:addTask', task),
@@ -1366,8 +1400,8 @@ const api = {
   /** Fires when a context rule comes due. `rule` rides along because main owns
    *  only the CADENCE — the renderer applies the per-agent pressure gate and
    *  queues the command for each agent that qualifies. */
-  onContextTrigger: (cb: (evt: { action: 'compact' | 'clear'; rule: ContextRule }) => void): (() => void) => {
-    const listener = (_e: IpcRendererEvent, payload: { action: 'compact' | 'clear'; rule: ContextRule }) => cb(payload);
+  onContextTrigger: (cb: (evt: { action: 'compact' | 'clear'; rule: ContextRule; agentId?: string }) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, payload: { action: 'compact' | 'clear'; rule: ContextRule; agentId?: string }) => cb(payload);
     ipcRenderer.on('trigger:context', listener);
     return () => ipcRenderer.removeListener('trigger:context', listener);
   },
@@ -1458,68 +1492,21 @@ const api = {
     ipcRenderer.invoke('providerKey:set', req),
   providerKeyHas: (backend: string): Promise<boolean> =>
     ipcRenderer.invoke('providerKey:has', backend),
+  // Promo credit estimate (main/creditsLedger.ts): the display line and Lime's Console Billing reading.
+  creditsLine: (): Promise<string> => ipcRenderer.invoke('credits:line'),
+  creditsSetAnchor: (req: { balanceUsd: number; expiresOn?: string }): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('credits:setAnchor', req),
+  creditsCardRun: (req: CreditsCardRunRequest): Promise<CreditsCardRunResult> =>
+    ipcRenderer.invoke('creditsCard:run', req),
+  creditsCardStatus: (cardId?: string): Promise<CreditsCardRunStatus | Record<string, CreditsCardRunStatus> | null> =>
+    ipcRenderer.invoke('creditsCard:status', cardId),
+  onCreditsCardStatus: (cb: (status: CreditsCardRunStatus) => void): (() => void) => {
+    const listener = (_evt: IpcRendererEvent, status: CreditsCardRunStatus): void => cb(status);
+    ipcRenderer.on('creditsCard:status', listener);
+    return () => ipcRenderer.removeListener('creditsCard:status', listener);
+  },
   providerKeyClear: (backend: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('providerKey:clear', backend),
-  // Realtime Michael (voice orchestrator) — MAIN mints a short-lived EPHEMERAL token
-  // from the BYOK OpenAI key; the real key NEVER crosses IPC. `realtimeHasOpenAiKey`
-  // is a presence boolean only (gates the voice toggle, like providerKeyHas).
-  realtimeHasOpenAiKey: (): Promise<boolean> =>
-    ipcRenderer.invoke('realtime:hasKey'),
-  realtimeMintToken: (
-    req?: { model?: string }
-  ): Promise<
-    | { ok: true; token: string; expiresAt: number | null; sessionConfig: { model: string } }
-    | { ok: false; error: string; code?: string }
-  > => ipcRenderer.invoke('realtime:mintToken', req ?? {}),
-  // rt-5 voice ACTIONS — the renderer holds NO policy; main (realtimeActions.ts) owns
-  // the tiering, two-step verbal confirm, hard allowlist, and michael-voice
-  // attribution. These just forward {verb,...args} and speak back `spoken`.
-  realtimeAction: (
-    payload: { verb: string } & Record<string, unknown>
-  ): Promise<{ ok: boolean; spoken: string; needsConfirm?: boolean }> =>
-    ipcRenderer.invoke('realtime:action', payload),
-  realtimeActionConfirm: (
-    req: { phrase: string }
-  ): Promise<{ ok: boolean; spoken: string; needsConfirm?: boolean }> =>
-    ipcRenderer.invoke('realtime:action:confirm', req),
-  realtimeActionCancel: (): Promise<{ ok: boolean; spoken: string; needsConfirm?: boolean }> =>
-    ipcRenderer.invoke('realtime:action:cancel'),
-  // rt-12 completion seam — a voice-dispatched task finished. `summary` is the
-  // human-speakable line Michael relays; the rest is context for a toast/log.
-  onRealtimeCompletion: (
-    cb: (evt: { correlationId: string; kind: string; targetAgentId: string; taskId?: string; summary: string; completedAt: number; objective?: string }) => void
-  ): (() => void) => {
-    const listener = (_e: IpcRendererEvent, payload: Parameters<typeof cb>[0]) => cb(payload);
-    ipcRenderer.on('realtime:completion', listener);
-    return () => ipcRenderer.removeListener('realtime:completion', listener);
-  },
-  /** Tell main whether a live voice session is open (drives queue-vs-push for completions). */
-  realtimeSetSessionLive: (live: boolean): Promise<{ ok: boolean }> =>
-    ipcRenderer.invoke('realtime:setSessionLive', live),
-  /** Drain completions that arrived while no session was open (warm-start catch-up). */
-  realtimeDrainCompletions: (): Promise<
-    { correlationId: string; kind: string; targetAgentId: string; taskId?: string; summary: string; completedAt: number; objective?: string }[]
-  > => ipcRenderer.invoke('realtime:drainCompletions'),
-  /** Block until a tracked task completes (or times out) — backs the wait_for tool. */
-  realtimeWaitFor: (
-    taskId: string,
-    timeoutMs?: number
-  ): Promise<{ summary: string; targetAgentId: string; taskId?: string } | { timedOut: true; taskId: string }> =>
-    ipcRenderer.invoke('realtime:waitFor', taskId, timeoutMs),
-  /** v0.3.4: coalesced floor deltas pushed while a voice session is live — the
-   *  renderer injects them into the conversation as silent items. */
-  onRealtimeFloorDelta: (cb: (evt: { text: string }) => void): (() => void) => {
-    const listener = (_e: IpcRendererEvent, payload: { text: string }) => cb(payload);
-    ipcRenderer.on('realtime:floorDelta', listener);
-    return () => ipcRenderer.removeListener('realtime:floorDelta', listener);
-  },
-  /** v0.3.4: main-staged queue insertions (voice clear_context) — the renderer
-   *  enqueues so delivery rides every existing safety gate. */
-  onRealtimeEnqueue: (cb: (evt: { agentId: string; text: string }) => void): (() => void) => {
-    const listener = (_e: IpcRendererEvent, payload: { agentId: string; text: string }) => cb(payload);
-    ipcRenderer.on('realtime:enqueue', listener);
-    return () => ipcRenderer.removeListener('realtime:enqueue', listener);
-  },
   /** v0.3.4: app self-knowledge — version + newest changelog sections. */
   appInfo: (): Promise<{ version: string; changelog: string }> =>
     ipcRenderer.invoke('app:info'),
@@ -1554,8 +1541,6 @@ const api = {
   feedbackDismiss: (reportId: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('feedback:dismiss', reportId),
   phoneLink: (): Promise<string | null> => ipcRenderer.invoke('phone:link'),
   /** Per-agent provider effort (unset = the CLI default); applies on the next spawn. */
-  getAgentEfforts: (provider: 'claude' | 'codex' = 'claude'): Promise<Record<string, string>> => ipcRenderer.invoke('agent:getEfforts', provider),
-  setAgentEffort: (id: string, effort: string | null, provider: 'claude' | 'codex' = 'claude'): Promise<boolean> => ipcRenderer.invoke('agent:setEffort', id, effort, provider),
   /** Per-agent Codex sandbox level on the registry entry (shared/codexSandbox.ts); applies on the next spawn. */
   getCodexSandbox: (id: string): Promise<{ level: string; extraDirs: string[]; stored?: boolean } | null> => ipcRenderer.invoke('hive:getCodexSandbox', id),
   setCodexSandbox: (id: string, level: string): Promise<{ ok: boolean; error?: string }> =>
@@ -1563,7 +1548,7 @@ const api = {
   /** Clear the agent's pin; its next fresh start follows its tier walk. */
   clearAgentPin: (agentId: string): Promise<boolean> => ipcRenderer.invoke('engine:clearPin', agentId),
   /** Pin the agent to one model entry the way the phone does: it switches now or at the next quiet moment. */
-  pinAgentModel: (agentId: string, entry: { provider: string; model?: string }): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('engine:pinModel', agentId, entry),
+  pinAgentModel: (agentId: string, entry: { provider: string; model?: string }): Promise<{ ok: boolean; error?: string; noop?: boolean }> => ipcRenderer.invoke('engine:pinModel', agentId, entry),
     /** Fresh-start pick over the agent's camp tier walk (main engine:chooseForAgent); null for a bad request. */
   chooseAgentModel: (req: { agentId: string; isGod: boolean; current: AgentModelEntry }): Promise<{
     entry: AgentModelEntry | null; quotaBlocked: boolean; reason: string; excluded: Array<{ entry: AgentModelEntry; reason: string }>
@@ -1572,7 +1557,7 @@ const api = {
   getWorkspace: (id: string): Promise<{ cwd: string; extraDirs: string[]; unity: boolean; network: boolean; mcp: AgentMcp } | null> =>
     ipcRenderer.invoke('hive:getWorkspace', id),
   /** Saves a workspace edit; `cwd` only when the main folder changed. Applies on the next spawn. */
-  setWorkspace: (id: string, patch: { cwd?: string; extraDirs: string[]; unity: boolean; network?: boolean; mcp?: AgentMcp }): Promise<{ ok: boolean; cwd?: string; error?: string }> =>
+  setWorkspace: (id: string, patch: { cwd?: string; extraDirs: string[]; unity: boolean; mcp?: AgentMcp }): Promise<{ ok: boolean; cwd?: string; error?: string }> =>
     ipcRenderer.invoke('hive:setWorkspace', id, patch),
 
   // ─── Snip to card ───────────────────────────────────────────────────────────
@@ -1586,7 +1571,7 @@ const api = {
   snipCancel: (): void => ipcRenderer.send('snip:cancel'),
   /** Snip note window: the snip and the app it was taken over. */
   snipNoteInit: (): Promise<{ image: string; app: string } | null> => ipcRenderer.invoke('snip:noteInit'),
-  snipNoteSubmit: (text: string): void => ipcRenderer.send('snip:noteSubmit', text),
+  snipNoteSubmit: (text: string, mode: 'start' | 'backlog'): void => ipcRenderer.send('snip:noteSubmit', text, mode),
   snipNoteDiscard: (): void => ipcRenderer.send('snip:noteDiscard'),
 
   // ─── Desktop mode ───────────────────────────────────────────────────────────
@@ -1681,7 +1666,16 @@ const api = {
   /** Newest Codex 5h / weekly reading across every Codex rollout, or null when there is none. */
   codexLimits: (): Promise<CodexLimits | null> => ipcRenderer.invoke('codexLimits:get'),
   homeDir: (): Promise<string> => ipcRenderer.invoke('app:homeDir'),
+  getGamingMode: (): Promise<boolean> => ipcRenderer.invoke('app:getGamingMode'),
+  onGamingMode: (cb: (active: boolean) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, active: boolean) => cb(active);
+    ipcRenderer.on('app:gamingMode', listener);
+    return () => ipcRenderer.removeListener('app:gamingMode', listener);
+  },
   engineLedger: (): Promise<{ week: EngineLedgerRow[]; all: EngineLedgerRow[] }> => ipcRenderer.invoke('engineLedger:summary'),
+  /** The project focus (pool picks its cards first) and the project names it can take. */
+  projectFocus: (): Promise<{ focus: string | null; projects: string[] }> => ipcRenderer.invoke('projectFocus:get'),
+  setProjectFocus: (project: string | null): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('projectFocus:set', project),
   /** Last agy /quota reading (a hidden throwaway agy, every 5 min), or null. */
   agyQuota: (): Promise<AgyQuota | null> => ipcRenderer.invoke('agyQuota:get'),
   /** Re-reads agy's quota now, at most once a minute; resolves with the latest reading. */

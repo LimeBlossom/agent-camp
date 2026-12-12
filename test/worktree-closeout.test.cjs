@@ -9,7 +9,6 @@ const { spawn, spawnSync, execFileSync } = require('node:child_process');
 const { once } = require('node:events');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { mergeRepos } = require('../test-support/merge-repos.cjs');
 const { cleanupMergedWorktree } = loadTs('src/main/approvedMerge.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { mergeBranch } = loadTs('src/main/campTools.ts');
@@ -76,6 +75,39 @@ for (const cache of ['Library', 'Temp', 'obj', 'bin', 'node_modules']) {
     assert.equal(git(f.repo, 'rev-parse', `refs/heads/${BRANCH}`), f.head);
   });
 }
+test('a symlinked node_modules permits plain removal, and the folder it points at survives', t => {
+  const f = fixture(t); f.merge();
+  put(f.repo, '.git/info/exclude', 'node_modules\n');
+  const shared = path.join(f.root, 'shared-modules'); put(shared, 'pkg/index.js', 'kept');
+  fs.symlinkSync(shared, path.join(f.wt, 'node_modules'), 'dir');
+  const r = cleanupMergedWorktree(f.opts);
+  assert.equal(r.removed, true, r.reason);
+  assert.equal(fs.readFileSync(path.join(shared, 'pkg/index.js'), 'utf8'), 'kept');
+});
+test('an ignored symlink with any other name is still named for an audit', t => {
+  const f = fixture(t); f.merge();
+  put(f.repo, '.git/info/exclude', 'notes\n');
+  fs.symlinkSync(path.join(f.root, 'elsewhere'), path.join(f.wt, 'notes'));
+  kept(f, cleanupMergedWorktree(f.opts), /ignored|audit/i);
+});
+test('a plain file named node_modules is still named for an audit', t => {
+  const f = fixture(t); f.merge();
+  put(f.repo, '.git/info/exclude', 'node_modules\n');
+  put(f.wt, 'node_modules', 'irreplaceable');
+  kept(f, cleanupMergedWorktree(f.opts), /ignored|audit/i);
+});
+test('the leftover audit treats a symlinked node_modules as a cache, and nothing else', async t => {
+  const f = fixture(t); f.merge();
+  put(f.repo, '.git/info/exclude', 'node_modules\nnotes\n');
+  fs.symlinkSync(path.join(f.root, 'shared-modules'), path.join(f.wt, 'node_modules'), 'dir');
+  const { auditWorktree, realLeftoverDeps } = loadTs('src/main/leftovers.ts');
+  assert.deepEqual(await auditWorktree(realLeftoverDeps, f.wt, {}), { ok: true, issues: [] });
+  fs.symlinkSync(path.join(f.root, 'elsewhere'), path.join(f.wt, 'notes'));
+  const a = await auditWorktree(realLeftoverDeps, f.wt, {});
+  assert.equal(a.ok, false);
+  assert.match(a.issues.join('; '), /"notes"/);
+  assert.doesNotMatch(a.issues.join('; '), /node_modules/);
+});
 test('a process cwd in a descendant prevents removal, even when git reports clean', async t => {
   const f = fixture(t); f.merge();
   const cwd = path.join(f.wt, 'empty'); fs.mkdirSync(cwd);
@@ -107,10 +139,12 @@ async function floor(t, f, { enabled = true, otherCwd } = {}) {
   await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   if (otherCwd) await hive.ensureAgent({ id: 'w2', name: 'Other', provider: 'claude', cwd: otherCwd });
+  // Card 3987: a WWR auto-merge waits on Camp's suite; stub it green.
+  hive.gtSuiteRunner = async () => ({ ok: true, line: 'wwr gate green' });
   hive.setApprovedMergeDeps({ scratchRoot: f.scratchRoot, cleanup: () => enabled });
-  hive.setFfMergeDeps({ repos: mergeRepos({ beta: f.repo, gamma: path.join(f.root, 'absent') }) });
+  hive.setFfMergeDeps({ repos: { GT: f.repo, HoHo: path.join(f.root, 'absent') } });
   const action = { type: 'merge', repo: f.repo, worktree: f.wt, branch: BRANCH, target: TARGET, head: f.head, q: QUESTION };
-  const card = { id: 'closeout-card', title: 'Feature', status: 'blocked', assignee: 'w1', project: 'Alpha', dependsOn: [], humanQA: [{ q: QUESTION }], approveAction: action };
+  const card = { id: 'closeout-card', title: 'Feature', status: 'blocked', assignee: 'w1', project: 'WWR', dependsOn: [], humanQA: [{ q: QUESTION }], approveAction: action };
   const approve = (extras = []) => {
     hive.writeTasks([{ ...card, humanQA: [{ q: QUESTION, a: 'good', answeredAt: new Date().toISOString() }] }, ...extras]);
     hive.routeHumanAnswer(card.id, QUESTION, 'good');
@@ -120,6 +154,14 @@ async function floor(t, f, { enabled = true, otherCwd } = {}) {
 function reported(hive, wt, reason) {
   const events = hive.logTail(100).filter(e => /cleanup|closeout/.test(e.kind) && JSON.stringify(e).includes(wt));
   assert.ok(events.some(e => reason.test(JSON.stringify(e))), 'structured closeout log contains path and reason');
+}
+// paperwork: the fixture card has no coverage or tokens, so a merge that leaves it open mails that notice once and nothing else.
+function loggedNotMailed(hive, wt, reason, paperwork = false) {
+  reported(hive, wt, reason);
+  assert.deepEqual(hive.inbox('w1').filter(m => m.from === 'harness').map(m => m.subject), paperwork ? ['closeout-card is merged but not closed'] : [], 'an auto-merge costs the worker no turn');
+}
+function reportedByMail(hive, wt, reason) {
+  reported(hive, wt, reason);
   const mail = [...hive.inbox('w1'), ...hive.inbox('god')];
   assert.ok(mail.some(m => m.body.includes(wt) && reason.test(m.body)), 'inbox reports the path and reason');
 }
@@ -128,7 +170,7 @@ test('approved merge uses agent cwd safety and reports its skip', async t => {
   const h = await floor(t, f, { otherCwd: f.wt }); h.approve();
   assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.head, 'merge still succeeds');
   assert.ok(fs.existsSync(f.wt), 'registered agent cwd is retained');
-  reported(h.hive, f.wt, /cwd|agent|in use/i);
+  reportedByMail(h.hive, f.wt, /cwd|agent|in use/i);
 });
 for (const status of ['todo', 'doing', 'blocked']) {
   for (const field of ['brief', 'testsReady', 'approveAction']) {
@@ -137,7 +179,7 @@ for (const status of ['todo', 'doing', 'blocked']) {
       const ref = field === 'brief' ? `Continue in ${f.wt}` : { worktree: f.wt, branch: BRANCH, head: f.head };
       h.approve([{ id: 'other-card', title: 'Continue', assignee: 'w2', status, [field]: ref }]);
       assert.ok(fs.existsSync(f.wt), 'open card reference retains the worktree');
-      reported(h.hive, f.wt, /other-card/);
+      reportedByMail(h.hive, f.wt, /other-card/);
     });
   }
 }
@@ -146,17 +188,17 @@ test('done card reference does not block approved cleanup; branch survives', asy
   h.approve([{ id: 'old-card', title: 'Past', assignee: 'w2', status: 'done', brief: f.wt }]);
   assert.equal(fs.existsSync(f.wt), false);
   assert.equal(git(f.repo, 'rev-parse', `refs/heads/${BRANCH}`), f.head);
-  reported(h.hive, f.wt, /removed|clean/i);
+  reportedByMail(h.hive, f.wt, /removed|clean/i);
 });
-test('disabled cleanup keeps the tree and reports the skip', async t => {
+test('disabled cleanup keeps the tree and logs the skip without a mail', async t => {
   const f = fixture(t); const h = await floor(t, f, { enabled: false }); h.approve();
   assert.ok(fs.existsSync(f.wt));
-  reported(h.hive, f.wt, /disabled|off/i);
+  loggedNotMailed(h.hive, f.wt, /disabled|off/i);
 });
 test('approved cleanup refusal reports ignored path without deleting it', async t => {
   const f = fixture(t); const h = await floor(t, f); put(f.wt, 'settings.secret'); h.approve();
   assert.ok(fs.existsSync(path.join(f.wt, 'settings.secret')));
-  reported(h.hive, f.wt, /settings\.secret/);
+  reportedByMail(h.hive, f.wt, /settings\.secret/);
 });
 test('ordinary merge invokes enabled shared closeout and returns the outcome', t => {
   const f = fixture(t);
@@ -170,12 +212,13 @@ test('ordinary merge invokes enabled shared closeout and returns the outcome', t
 });
 test('auto-merge invokes closeout, preserves an open-card reference, logs and reports it', async t => {
   const f = fixture(t); const h = await floor(t, f);
-  h.hive.writeTasks([{ id: 'closeout-card', title: 'Feature', assignee: 'w1', status: 'doing', project: 'Alpha', brief: f.wt }]);
+  h.hive.writeTasks([{ id: 'closeout-card', title: 'Feature', assignee: 'w1', status: 'doing', project: 'WWR', brief: f.wt, branch: BRANCH, steps: [{ title: 'work', kind: 'code' }] }]);
   put(path.join(h.home, 'hive/agents/w1/outbox'), 'done.json', JSON.stringify({ to: 'boss', act: 'done', subject: 'closeout-card done', body: `Branch ${BRANCH} (worktree ${f.wt})\nPassed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31` }));
-  h.hive.routeOnce();
+  await h.hive.routeSettled();
+  await h.hive.campSuiteQueue; await h.hive.routeSettled(); await h.hive.flushWrites();
   assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.head, 'auto merge actually ran');
   assert.ok(fs.existsSync(f.wt), 'blocked auto-merge card still references this tree');
-  reported(h.hive, f.wt, /closeout-card/);
+  loggedNotMailed(h.hive, f.wt, /closeout-card/, true);
 });
 
 async function scan(f) {
@@ -210,13 +253,14 @@ test('standup does not infer audit completion from clean git status and age alon
 
 test('auto-merge closes an owned tree when no open card references it', async t => {
   const f = fixture(t); const h = await floor(t, f);
-  h.hive.writeTasks([{ id: 'closeout-card', title: 'Feature', assignee: 'w1', status: 'doing', project: 'Alpha' }]);
+  h.hive.writeTasks([{ id: 'closeout-card', title: 'Feature', assignee: 'w1', status: 'doing', project: 'WWR', branch: BRANCH, steps: [{ title: 'work', kind: 'code' }] }]);
   put(path.join(h.home, 'hive/agents/w1/outbox'), 'done.json', JSON.stringify({ to: 'boss', act: 'done', subject: 'closeout-card done', body: `Branch ${BRANCH}\nPassed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31` }));
-  h.hive.routeOnce();
+  await h.hive.routeSettled();
+  await h.hive.campSuiteQueue; await h.hive.routeSettled(); await h.hive.flushWrites();
   assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.head);
   assert.equal(fs.existsSync(f.wt), false, 'auto merge closes the tree after the same safety audit');
   assert.equal(git(f.repo, 'rev-parse', `refs/heads/${BRANCH}`), f.head);
-  reported(h.hive, f.wt, /removed|clean/i);
+  loggedNotMailed(h.hive, f.wt, /removed|clean/i, true);
 });
 for (const scenario of ['ignored', 'ownership', 'disabled']) {
   test(`ordinary closeout reports ${scenario} skip without undoing merge`, t => {

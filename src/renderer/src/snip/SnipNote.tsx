@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { noteKeyAction } from '@shared/snip';
 import { PixelButton } from '@/components/PixelButton';
 
-/** The note for a snip: Enter files the card for the boss, Shift+Enter is a new line, Esc discards. */
+/** The note for a snip: Enter (or Start now) files the card for the boss, Backlog files it shelved, Shift+Enter is a new line, Esc discards. */
 export function SnipNote() {
   const { t } = useTranslation();
   const [init, setInit] = useState<{ image: string; app: string } | null>(null);
@@ -11,7 +11,7 @@ export function SnipNote() {
 
   useEffect(() => { void window.cth.snipNoteInit().then(setInit); }, []);
 
-  const submit = (): void => window.cth.snipNoteSubmit(text);
+  const submit = (mode: 'start' | 'backlog'): void => window.cth.snipNoteSubmit(text, mode);
   const discard = (): void => window.cth.snipNoteDiscard();
 
   return (
@@ -38,7 +38,7 @@ export function SnipNote() {
           const action = noteKeyAction(e);
           if (!action) return;
           e.preventDefault();
-          if (action === 'submit') submit();
+          if (action === 'submit') submit('start');
           else discard();
         }}
         style={{
@@ -48,7 +48,8 @@ export function SnipNote() {
       />
       <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
         <PixelButton variant="secondary" size="sm" onClick={discard}>{t('snip.discard')}</PixelButton>
-        <PixelButton variant="primary" size="sm" onClick={submit}>{t('snip.file')}</PixelButton>
+        <PixelButton variant="secondary" size="sm" onClick={() => submit('backlog')}>{t('snip.backlog')}</PixelButton>
+        <PixelButton variant="primary" size="sm" onClick={() => submit('start')}>{t('snip.startNow')}</PixelButton>
       </div>
     </div>
   );

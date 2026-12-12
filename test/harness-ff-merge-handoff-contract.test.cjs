@@ -8,7 +8,6 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { mergeRepos } = require('../test-support/merge-repos.cjs');
 
 const { handleHarnessFfMerge } = loadTs('src/main/harnessFfMerge.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
@@ -36,23 +35,27 @@ function makeRepos(t) {
   commit(mainRepo, 'base.txt', 'base');
   git('-C', mainRepo, 'worktree', 'add', '-q', '-b', 'worker/feature-1', wt, 'master');
   commit(wt, 'tests/red.txt', 'failing tests');
-  return { mainRepo, wt, deps: { repos: mergeRepos({ beta: mainRepo, gamma: mainRepo }) } };
+  return { mainRepo, wt, deps: { repos: { GT: mainRepo, HoHo: mainRepo } } };
 }
 
 const GREEN = 'Passed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31';
-// Real shape of Hazel's 647b1063 report: labelled red-first baseline, then the final green run.
+// Real shape of Grookey's 647b1063 report: labelled red-first baseline, then the final green run.
 const RED_FIRST_THEN_GREEN = `Red-first baseline (before fix): Failed!  - Failed:     4, Passed:     1, Skipped:     0, Total:     5\nFinal: ${GREEN}`;
 
-const card = (over) => ({ id: 'alpha-task-1', title: 'T', assignee: 'w1', status: 'blocked', project: 'Alpha', brief: 'b', ...over });
-const done = (body, subject = 'alpha-task-1 done') => ({ act: 'done', to: 'boss', subject, body });
+const card = (over) => ({ id: 'wwr-task-1', title: 'T', assignee: 'w1', status: 'blocked', project: 'WWR', brief: 'b', steps: [{ title: 'work', kind: 'code' }], ...over });
+// A worker's card that declares the branch its prose names (a merge handoff, not a critique).
+const wcard = (over) => card({ branch: 'worker/feature-1', ...over });
+const done = (body, subject = 'wwr-task-1 done') => ({ act: 'done', to: 'boss', subject, body });
 const head = (repo) => git('-C', repo, 'rev-parse', 'HEAD');
+/** Card 3987: green Camp suite evidence for the exact (target tip, worker head) pair; a WWR merge lands only on it. */
+const gtGreen = (repo, wt) => ({ repo, base: git('-C', repo, 'rev-parse', 'master'), candidate: head(wt), result: { ok: true, line: 'wwr gate green' } });
 
 // ─── (a) a report with no real branch is not a merge handoff ────────────────
 
 test('a read-only critique whose prose says "branch" is not a merge handoff', (t) => {
   const { mainRepo, deps } = makeRepos(t);
   const msg = done(
-    'alpha-task-1 done: design critique only, no code. The branch of the design that worries me is the shop loop; ' +
+    'wwr-task-1 done: design critique only, no code. The branch of the design that worries me is the shop loop; ' +
       'it relies on gear/3c balance. Verdict: rework the ladder. No tests (read-only review).'
   );
   assert.equal(handleHarnessFfMerge('w1', msg, [card()], deps), null);
@@ -89,7 +92,7 @@ test('implementation commits on top of a tests-first head still merge when the f
   const testsHead = head(wt);
   commit(wt, 'src/fix.txt', 'implementation');
   const c = card({ testsReady: { branch: 'worker/feature-1', worktree: wt, head: testsHead, then: 'implement' } });
-  const out = handleHarnessFfMerge('w1', done(`Branch worker/feature-1\n${RED_FIRST_THEN_GREEN}`), [c], deps);
+  const out = handleHarnessFfMerge('w1', done(`Branch worker/feature-1\n${RED_FIRST_THEN_GREEN}`), [c], deps, undefined, false, gtGreen(mainRepo, wt));
   assert.equal(out.ok, true);
   assert.equal(head(mainRepo), head(wt));
 });
@@ -101,7 +104,7 @@ test('a branch already integrated into master is skipped without claiming its te
   git('-C', mainRepo, 'merge', '-q', '--ff-only', 'worker/feature-1');
   const before = head(mainRepo);
   // Only a red baseline is quoted: integration is reported, not a pass.
-  const out = handleHarnessFfMerge('w1', done(`Branch worker/feature-1 (worktree ${wt})\nFailed!  - Failed:     4, Passed:     1`), [card()], deps);
+  const out = handleHarnessFfMerge('w1', done(`Branch worker/feature-1 (worktree ${wt})\nFailed!  - Failed:     4, Passed:     1`), [wcard()], deps);
   assert.equal(out.ok, false);
   assert.equal(out.skipped, true);
   assert.match(out.reason, /already integrated/i);
@@ -112,7 +115,7 @@ test('a branch already integrated into master is skipped without claiming its te
 test('a done report for a card the Boss already closed is skipped, even when the branch is not integrated', (t) => {
   const { mainRepo, wt, deps } = makeRepos(t);
   const before = head(mainRepo);
-  const out = handleHarnessFfMerge('w1', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`), [card({ status: 'done' })], deps);
+  const out = handleHarnessFfMerge('w1', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`), [wcard({ status: 'done' })], deps);
   assert.equal(out.ok, false);
   assert.equal(out.skipped, true);
   assert.match(out.reason, /closed|done/i);
@@ -121,8 +124,10 @@ test('a done report for a card the Boss already closed is skipped, even when the
 
 test('a genuine final failure on an open, unintegrated branch is still declined (gate 3)', (t) => {
   const { mainRepo, wt, deps } = makeRepos(t);
+  // Card 3987: HoHo (target main) keeps worker-test-line gating; a GT done now queues Camp's suite instead.
+  git('-C', mainRepo, 'branch', '-m', 'master', 'main');
   const before = head(mainRepo);
-  const out = handleHarnessFfMerge('w1', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}\nFinal: Failed!  - Failed:     2, Passed:     29`), [card()], deps);
+  const out = handleHarnessFfMerge('w1', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}\nFinal: Failed!  - Failed:     2, Passed:     29`), [wcard({ project: 'HoHo' })], deps);
   assert.equal(out.ok, false);
   assert.notEqual(out.skipped, true);
   assert.equal(out.gate, 3);
@@ -131,41 +136,45 @@ test('a genuine final failure on an open, unintegrated branch is still declined 
 
 // ─── through the outbox: no retry mail for skips or duplicates ──────────────
 
-async function hiveWith(t, deps, tasks) {
+async function hiveWith(t, deps, tasks, bossId = 'god') {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-ff-contract-hive-'));
   t.after(() => rmTree(home));
   const hive = new HiveManager(() => home);
-  await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
+  await hive.ensureAgent({ id: bossId, name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
+  // Card 3987: a WWR merge waits on Camp's suite; stub it green and settle the queue inside routeSettled.
+  hive.gtSuiteRunner = async () => ({ ok: true, line: 'wwr gate green' });
+  const settle = hive.routeSettled.bind(hive);
+  hive.routeSettled = async () => { const n = await settle(); await hive.campSuiteQueue; await settle(); await hive.flushWrites(); return n; };
   hive.setFfMergeDeps(deps);
   hive.writeTasks(tasks);
-  const out = path.join(home, 'hive', 'agents', 'w1', 'outbox');
-  const post = (name, msg) => fs.writeFileSync(path.join(out, name), JSON.stringify(msg));
+  const post = (name, msg, sender = 'w1') => fs.writeFileSync(path.join(home, 'hive', 'agents', sender, 'outbox', name), JSON.stringify(msg));
   return { hive, post };
 }
 
 test('through outbox: a duplicate done delivery merges once and sends no retry mail', async (t) => {
   const { mainRepo, wt, deps } = makeRepos(t);
-  const { hive, post } = await hiveWith(t, deps, [card({ status: 'doing' })]);
+  const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing' })]);
   const msg = done(`Branch worker/feature-1 (worktree ${wt})\n${RED_FIRST_THEN_GREEN}`);
   post('done1.json', msg);
-  hive.routeOnce();
+  await hive.routeSettled();
   assert.equal(head(mainRepo), head(wt));
   post('done2.json', msg);
-  hive.routeOnce();
+  await hive.routeSettled();
   const logs = hive.logTail(100);
   assert.equal(logs.filter((e) => e.kind === 'auto-merge').length, 1);
   assert.ok(!logs.some((e) => e.kind === 'auto-merge-decline'), 'duplicate must not be a decline');
   assert.ok(logs.some((e) => e.kind === 'auto-merge-skip'), 'duplicate is logged as a skip');
-  assert.equal(hive.inbox('w1').length, 0, 'no rebuild/retry mail');
+  // The fixture card has no coverage or tokens, so its one mail is the merge-time paperwork notice, sent once.
+  assert.deepEqual(hive.inbox('w1').map((m) => m.subject), ['wwr-task-1 is merged but not closed'], 'no rebuild/retry mail');
 });
 
 test('through outbox: a done report on a closed card sends no retry mail', async (t) => {
   const { mainRepo, wt, deps } = makeRepos(t);
   commit(mainRepo, 'moved.txt', 'master moved on');
-  const { hive, post } = await hiveWith(t, deps, [card({ status: 'done' })]);
+  const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'done' })]);
   post('late.json', done(`Branch worker/feature-1 (worktree ${wt})\nFailed!  - Failed:     4, Passed:     1`));
-  hive.routeOnce();
+  await hive.routeSettled();
   const logs = hive.logTail(100);
   assert.ok(!logs.some((e) => e.kind === 'auto-merge-decline'));
   assert.equal(hive.inbox('w1').length, 0);
@@ -173,12 +182,83 @@ test('through outbox: a done report on a closed card sends no retry mail', async
 
 test('through outbox: a read-only critique report sends no retry mail', async (t) => {
   const { deps } = makeRepos(t);
-  const { hive, post } = await hiveWith(t, deps, [card({ status: 'doing', id: 'alpha-gear-3c-critic' })]);
-  post('critique.json', done('alpha-gear-3c-critic done. Read-only critique on branch of the economy design: rework ladder. No code, no tests.', 'alpha-gear-3c-critic done'));
-  hive.routeOnce();
+  const { hive, post } = await hiveWith(t, deps, [card({ status: 'doing', id: 'wwr-gear-3c-critic' })]);
+  post('critique.json', done('wwr-gear-3c-critic done. Read-only critique on branch of the economy design: rework ladder. No code, no tests.', 'wwr-gear-3c-critic done'));
+  await hive.routeSettled();
   const logs = hive.logTail(100);
   assert.ok(!logs.some((e) => e.kind === 'auto-merge-decline'));
   assert.equal(hive.inbox('w1').length, 0);
+});
+
+test('through outbox: a required or open Lime approval holds a green handoff', async (t) => {
+  for (const fields of [
+    { humanQA: [{ q: 'Ready to merge?' }] },
+    { approvalRequired: true },
+    { steps: [{ title: 'Capture for review', kind: 'visual-judgment' }] }
+  ]) {
+    const { mainRepo, wt, deps } = makeRepos(t);
+    const before = head(mainRepo);
+    const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing', ...fields })]);
+    post('done.json', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`));
+    await hive.routeSettled();
+    assert.equal(head(mainRepo), before);
+    assert.notEqual(hive.tasks().tasks[0].status, 'done');
+    assert.ok(hive.logTail(100).some((e) => e.kind === 'auto-merge-decline' && e.reason === 'approval pending'));
+    assert.equal(hive.inbox('w1').length, 0);
+    const boss = hive.inbox('god');
+    assert.equal(boss.length, 1, 'the existing done message carries the reason');
+    assert.match(boss[0].body, /ask_lime.*on_approve/);
+  }
+});
+
+test('a recorded Lime approval covers the held branch head and lifts the approval hold (card 2157)', async (t) => {
+  const { mainRepo, wt, deps } = makeRepos(t);
+  const limeApproval = { head: head(wt), patchIds: [], answeredAt: '2026-12-07T00:24:08Z' };
+  const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing', approvalRequired: true, approvalHeldAt: '2026-12-07T00:00:00Z', limeApproval })]);
+  post('done.json', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`));
+  await hive.routeSettled();
+  assert.ok(!hive.logTail(100).some((e) => e.kind === 'auto-merge-decline' && e.reason === 'approval pending'));
+  assert.equal(head(mainRepo), head(wt));
+});
+
+test('a recorded Lime approval of another head does not lift the hold', async (t) => {
+  const { mainRepo, wt, deps } = makeRepos(t);
+  const before = head(mainRepo);
+  const limeApproval = { head: '0123456789abcdef0123456789abcdef01234567', patchIds: [], answeredAt: '2026-12-07T00:24:08Z' };
+  const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing', approvalRequired: true, limeApproval })]);
+  post('done.json', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`));
+  await hive.routeSettled();
+  assert.equal(head(mainRepo), before);
+  assert.ok(hive.logTail(100).some((e) => e.kind === 'auto-merge-decline' && e.reason === 'approval pending'));
+});
+
+test('through outbox: an ask queued behind a worker done still holds the branch', async (t) => {
+  const { mainRepo, wt, deps } = makeRepos(t);
+  const before = head(mainRepo);
+  const bossId = 'z-boss';
+  const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing' })], bossId);
+  post('done.json', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`));
+  post('ask.json', {
+    to: 'harness', act: 'task-patch',
+    body: { id: 'wwr-task-1', humanQAAppend: { q: 'Ready to merge?', answers: 'yes_no' } }
+  }, bossId);
+  await hive.routeSettled();
+  assert.equal(head(mainRepo), before);
+  assert.ok(hive.logTail(100).some((e) => e.kind === 'auto-merge-decline' && e.reason === 'approval pending'));
+});
+
+test('closing a card through patch_card cannot bypass an approval hold', async (t) => {
+  const { mainRepo, wt, deps } = makeRepos(t);
+  const before = head(mainRepo);
+  const { hive, post } = await hiveWith(t, deps, [card({ approvalRequired: true })]);
+  post('close.json', {
+    to: 'harness', act: 'task-patch',
+    body: { id: 'wwr-task-1', status: 'done', brief: `Branch worker/feature-1 (worktree ${wt})\n${GREEN}` }
+  }, 'god');
+  await hive.routeSettled();
+  assert.equal(head(mainRepo), before);
+  assert.notEqual(hive.tasks().tasks[0].status, 'done');
+  assert.match(hive.inbox('god')[0].subject, /approval pending/);
 });
 
 // ─── late worker status patches cannot reopen a Boss-closed card ────────────
@@ -186,13 +266,13 @@ test('through outbox: a read-only critique report sends no retry mail', async (t
 test('a worker cannot move a Boss-closed card back to blocked or doing', () => {
   const tasks = [card({ status: 'done' })];
   for (const status of ['blocked', 'doing', 'todo']) {
-    const plan = planTaskMessage({ act: 'task-patch', body: { id: 'alpha-task-1', status, notesAppend: 'awaiting boss merge' }, sender: 'w1', isBoss: false, tasks, now: 'n' });
+    const plan = planTaskMessage({ act: 'task-patch', body: { id: 'wwr-task-1', status, notesAppend: 'awaiting boss merge' }, sender: 'w1', isBoss: false, tasks, now: 'n' });
     assert.equal(plan.ok, false, `worker ${status} on a done card must be refused`);
     assert.match(plan.reason, /closed|done/i);
   }
-  const note = planTaskMessage({ act: 'task-patch', body: { id: 'alpha-task-1', notesAppend: 'fyi' }, sender: 'w1', isBoss: false, tasks, now: 'n' });
+  const note = planTaskMessage({ act: 'task-patch', body: { id: 'wwr-task-1', notesAppend: 'fyi' }, sender: 'w1', isBoss: false, tasks, now: 'n' });
   assert.equal(note.ok, true, 'a note on a closed card is still allowed');
-  const boss = planTaskMessage({ act: 'task-patch', body: { id: 'alpha-task-1', status: 'todo' }, sender: 'god', isBoss: true, tasks, now: 'n' });
+  const boss = planTaskMessage({ act: 'task-patch', body: { id: 'wwr-task-1', status: 'todo' }, sender: 'god', isBoss: true, tasks, now: 'n' });
   assert.equal(boss.ok, true, 'the Boss can still reopen');
 });
 
@@ -200,18 +280,18 @@ test('a worker cannot move a Boss-closed card back to blocked or doing', () => {
 
 test('review gates: open humanQA, art kind and a declared gate hold the merge; a plain code card still merges', (t) => {
   const cases = [
-    ['unanswered humanQA', { humanQA: [{ q: 'wording?' }] }, 'Branch worker/feature-1\n' + GREEN, /unanswered/],
+    ['unanswered humanQA', { humanQA: [{ q: 'wording?' }] }, 'Branch worker/feature-1\n' + GREEN, /approval pending/],
     ['answered humanQA merges', { humanQA: [{ q: 'x', a: 'ok' }] }, 'Branch worker/feature-1\n' + GREEN, null],
     ['art kind splat', { kind: 'splat' }, 'Branch worker/feature-1\n' + GREEN, /art kind/],
-    ['art kind visual-judgment', { kind: 'visual-judgment' }, 'Branch worker/feature-1\n' + GREEN, /art kind/],
-    ['declared Willow gate', {}, 'Branch worker/feature-1\n' + GREEN + '\nWillow taste gate requested; the human review ask after that', /pending review gate/],
-    ['awaiting the human in notes', { notes: ['awaiting the human wording'] }, 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
+    ['art kind visual-judgment', { kind: 'visual-judgment' }, 'Branch worker/feature-1\n' + GREEN, /approval pending/],
+    ['declared Snivy gate', {}, 'Branch worker/feature-1\n' + GREEN + '\nSnivy taste gate requested; Lime review ask after that', /pending review gate/],
+    ['awaiting Lime in notes', { notes: ['awaiting Lime wording'] }, 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
     ['plain code card', { kind: 'code' }, 'Branch worker/feature-1\n' + GREEN, null]
   ];
   for (const [name, over, body, held] of cases) {
     const { mainRepo, wt, deps } = makeRepos(t);
     const before = head(mainRepo);
-    const out = handleHarnessFfMerge('w1', done(body), [card(over)], deps);
+    const out = handleHarnessFfMerge('w1', done(body), [wcard(over)], deps, undefined, false, gtGreen(mainRepo, wt));
     if (held) {
       assert.equal(out.skipped, true, name);
       assert.equal(out.reviewGate, true, name);
@@ -226,7 +306,66 @@ test('review gates: open humanQA, art kind and a declared gate hold the merge; a
 
 test('review gates do not hold a Boss close', (t) => {
   const { mainRepo, wt, deps } = makeRepos(t);
-  const out = handleHarnessFfMerge('w1', done('Branch worker/feature-1\n' + GREEN), [card({ kind: 'splat' })], deps, undefined, true);
+  const out = handleHarnessFfMerge('w1', done('Branch worker/feature-1\n' + GREEN), [wcard({ kind: 'splat' })], deps, undefined, true, gtGreen(mainRepo, wt));
   assert.equal(out.ok, true);
   assert.equal(head(mainRepo), head(wt));
+});
+
+// ─── card 2190: rebased patch-id path and Boss re-hold ───────────────────────
+
+const { limeApprovalFor } = loadTs('src/main/approvedMerge.ts');
+
+// Lime approved the branch head, then master moved and the branch was rebased: a new head with the same patch ids.
+function approvedThenRebased(t) {
+  const r = makeRepos(t);
+  const approved = limeApprovalFor({ repo: r.mainRepo, target: 'master', head: head(r.wt) }, '2026-12-07T00:24:08Z');
+  commit(r.mainRepo, 'moved.txt', 'master moved');
+  git('-C', r.wt, 'rebase', '-q', 'master');
+  assert.notEqual(head(r.wt), approved.head, 'the rebase gave the branch a new head');
+  assert.ok(approved.patchIds.length > 0);
+  return { ...r, approved };
+}
+
+test('harness gate: a rebased head with the approved patch ids passes the approval hold', async (t) => {
+  const { mainRepo, wt, deps, approved } = approvedThenRebased(t);
+  const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing', approvalRequired: true, approvalHeldAt: '2026-12-07T00:00:00Z', limeApproval: approved })]);
+  post('done.json', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`));
+  await hive.routeSettled();
+  assert.ok(!hive.logTail(100).some((e) => e.kind === 'auto-merge-decline' && e.reason === 'approval pending'));
+  assert.equal(head(mainRepo), head(wt));
+});
+
+test('harness gate: a head with different patch ids stays held', async (t) => {
+  const { mainRepo, wt, deps, approved } = approvedThenRebased(t);
+  commit(wt, 'extra.txt', 'a commit Lime never saw');
+  const before = head(mainRepo);
+  const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing', approvalRequired: true, limeApproval: approved })]);
+  post('done.json', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`));
+  await hive.routeSettled();
+  assert.equal(head(mainRepo), before);
+  assert.ok(hive.logTail(100).some((e) => e.kind === 'auto-merge-decline' && e.reason === 'approval pending'));
+});
+
+test('harness gate: a hold set after Lime answered beats limeApproval, one set before does not', async (t) => {
+  for (const [heldAt, lifted] of [['2026-12-08T00:00:00Z', false], ['2026-12-06T00:00:00Z', true]]) {
+    const { mainRepo, wt, deps } = makeRepos(t);
+    const before = head(mainRepo);
+    const limeApproval = { head: head(wt), patchIds: [], answeredAt: '2026-12-07T00:24:08Z' };
+    const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing', approvalRequired: true, approvalHeldAt: heldAt, limeApproval })]);
+    post('done.json', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`));
+    await hive.routeSettled();
+    const declined = hive.logTail(100).some((e) => e.kind === 'auto-merge-decline' && e.reason === 'approval pending');
+    assert.equal(declined, !lifted, `hold set ${heldAt}`);
+    assert.equal(head(mainRepo) === before, !lifted);
+  }
+});
+
+test('patchTask stamps approvalHeldAt whenever a patch sets approvalRequired true, even on an already-held card', async (t) => {
+  const { deps } = makeRepos(t);
+  const { hive } = await hiveWith(t, deps, [wcard({ status: 'doing', approvalRequired: true })]);
+  hive.patchTask('wwr-task-1', { approvalRequired: true });
+  const stamp = hive.tasks().tasks[0].approvalHeldAt;
+  assert.ok(Date.parse(stamp) > 0, 'stamped');
+  hive.patchTask('wwr-task-1', { notes: 'unrelated' });
+  assert.equal(hive.tasks().tasks[0].approvalHeldAt, stamp, 'an unrelated patch keeps the stamp');
 });

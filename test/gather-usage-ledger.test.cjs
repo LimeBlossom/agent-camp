@@ -82,7 +82,7 @@ test('gatherUsageLedger: filters Claude cost-ledger to the 7-day window and dedu
     const lines = [
       // Old record from 10 days ago (outside 7-day window) -> MUST BE EXCLUDED
       JSON.stringify({
-        agent_id: 'maple',
+        agent_id: 'pikachu',
         session_id: 'sess-old',
         ts: nowMs - 10 * dayMs,
         input: 100000,
@@ -94,7 +94,7 @@ test('gatherUsageLedger: filters Claude cost-ledger to the 7-day window and dedu
       }),
       // Recent session snapshot 1 (2 days ago)
       JSON.stringify({
-        agent_id: 'maple',
+        agent_id: 'pikachu',
         session_id: 'sess-recent-1',
         ts: nowMs - 2 * dayMs,
         input: 10000,
@@ -106,7 +106,7 @@ test('gatherUsageLedger: filters Claude cost-ledger to the 7-day window and dedu
       }),
       // Recent session snapshot 2 (1 day ago, higher cumulative numbers -> wins for sess-recent-1)
       JSON.stringify({
-        agent_id: 'maple',
+        agent_id: 'pikachu',
         session_id: 'sess-recent-1',
         ts: nowMs - 1 * dayMs,
         input: 25000,
@@ -118,7 +118,7 @@ test('gatherUsageLedger: filters Claude cost-ledger to the 7-day window and dedu
       }),
       // Another agent inside 7-day window (3 days ago)
       JSON.stringify({
-        agent_id: 'birch',
+        agent_id: 'bulbasaur',
         session_id: 'sess-bulba-1',
         ts: nowMs - 3 * dayMs,
         input: 8000,
@@ -133,20 +133,20 @@ test('gatherUsageLedger: filters Claude cost-ledger to the 7-day window and dedu
 
     const rows = await gatherUsageLedger({ hiveRoot, ...emptyHomes(tmp), nowMs, days: 7 });
 
-    assert.equal(rows.length, 2, 'should only have rows for maple and birch');
-    const maple = rows.find((r) => r.agentId === 'maple');
-    const bulba = rows.find((r) => r.agentId === 'birch');
+    assert.equal(rows.length, 2, 'should only have rows for pikachu and bulbasaur');
+    const pikachu = rows.find((r) => r.agentId === 'pikachu');
+    const bulba = rows.find((r) => r.agentId === 'bulbasaur');
 
-    assert.ok(maple, 'maple must be present');
-    assert.equal(maple.engine, 'claude');
-    assert.equal(maple.input, 25000);
-    assert.equal(maple.output, 1200);
-    assert.equal(maple.cacheRead, 50000);
-    assert.equal(maple.cacheCreation, 200);
-    assert.equal(maple.totalTokens, 25000 + 1200 + 50000 + 200);
-    assert.equal(maple.usd, 0.35);
+    assert.ok(pikachu, 'pikachu must be present');
+    assert.equal(pikachu.engine, 'claude');
+    assert.equal(pikachu.input, 25000);
+    assert.equal(pikachu.output, 1200);
+    assert.equal(pikachu.cacheRead, 50000);
+    assert.equal(pikachu.cacheCreation, 200);
+    assert.equal(pikachu.totalTokens, 25000 + 1200 + 50000 + 200);
+    assert.equal(pikachu.usd, 0.35);
 
-    assert.ok(bulba, 'birch must be present');
+    assert.ok(bulba, 'bulbasaur must be present');
     assert.equal(bulba.engine, 'claude');
     assert.equal(bulba.input, 8000);
     assert.equal(bulba.output, 400);
@@ -160,7 +160,7 @@ test('gatherUsageLedger: gathers Codex rollouts per agent within 7-day window an
   try {
     const nowMs = 1730419200000; // 2026-10-31
     const hiveRoot = path.join(tmp, 'hive');
-    const agentDir = path.join(hiveRoot, 'agents', 'elm', '.codex', 'sessions');
+    const agentDir = path.join(hiveRoot, 'agents', 'fuecoco', '.codex', 'sessions');
 
     // 1. Recent rollout from 2 days ago (2026/10/29)
     const recentDir = path.join(agentDir, '2026', '10', '29');
@@ -169,7 +169,7 @@ test('gatherUsageLedger: gathers Codex rollouts per agent within 7-day window an
     fs.writeFileSync(
       recentPath,
       makeCodexRolloutContent({
-        agentId: 'elm',
+        agentId: 'fuecoco',
         sessionId: 'sess-recent-codex',
         model: 'gpt-6.1-sol',
         input: 15000,
@@ -187,7 +187,7 @@ test('gatherUsageLedger: gathers Codex rollouts per agent within 7-day window an
     fs.writeFileSync(
       oldPath,
       makeCodexRolloutContent({
-        agentId: 'elm',
+        agentId: 'fuecoco',
         sessionId: 'sess-old-codex',
         model: 'gpt-6.1-sol',
         input: 90000,
@@ -201,13 +201,13 @@ test('gatherUsageLedger: gathers Codex rollouts per agent within 7-day window an
     const rows = await gatherUsageLedger({ hiveRoot, ...emptyHomes(tmp), nowMs, days: 7 });
 
     assert.equal(rows.length, 1);
-    const elm = rows[0];
-    assert.equal(elm.agentId, 'elm');
-    assert.equal(elm.engine, 'codex');
-    assert.equal(elm.input, 15000);
-    assert.equal(elm.output, 800);
-    assert.equal(elm.cacheRead, 6000);
-    assert.equal(elm.totalTokens, 15800);
+    const fuecoco = rows[0];
+    assert.equal(fuecoco.agentId, 'fuecoco');
+    assert.equal(fuecoco.engine, 'codex');
+    assert.equal(fuecoco.input, 15000);
+    assert.equal(fuecoco.output, 800);
+    assert.equal(fuecoco.cacheRead, 6000);
+    assert.equal(fuecoco.totalTokens, 15800);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -240,8 +240,8 @@ test('gatherUsageLedger: gathers Antigravity databases mapped via log.jsonl with
 
     // 3. Write log.jsonl with session entries
     const logEntries = [
-      JSON.stringify({ ts: nowMs - 12 * dayMs, kind: 'session', agentId: 'spruce', sessionId: oldSessionId }),
-      JSON.stringify({ ts: nowMs - 3 * dayMs, kind: 'session', agentId: 'spruce', sessionId: recentSessionId })
+      JSON.stringify({ ts: nowMs - 12 * dayMs, kind: 'session', agentId: 'scorbunny', sessionId: oldSessionId }),
+      JSON.stringify({ ts: nowMs - 3 * dayMs, kind: 'session', agentId: 'scorbunny', sessionId: recentSessionId })
     ];
     fs.writeFileSync(path.join(hiveRoot, 'log.jsonl'), logEntries.join('\n') + '\n');
 
@@ -260,13 +260,13 @@ test('gatherUsageLedger: gathers Antigravity databases mapped via log.jsonl with
     });
 
     assert.equal(rows.length, 1);
-    const spruce = rows[0];
-    assert.equal(spruce.agentId, 'spruce');
-    assert.equal(spruce.engine, 'agy');
-    assert.equal(spruce.input, 42000);
-    assert.equal(spruce.output, 2100);
-    assert.equal(spruce.cacheRead, 15000);
-    assert.equal(spruce.totalTokens, 42000 + 2100 + 15000);
+    const scorbunny = rows[0];
+    assert.equal(scorbunny.agentId, 'scorbunny');
+    assert.equal(scorbunny.engine, 'agy');
+    assert.equal(scorbunny.input, 42000);
+    assert.equal(scorbunny.output, 2100);
+    assert.equal(scorbunny.cacheRead, 15000);
+    assert.equal(scorbunny.totalTokens, 42000 + 2100 + 15000);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -298,14 +298,14 @@ test('gatherUsageLedger: unifies multiple agents and engines, sorted by totalTok
       }) + '\n'
     );
 
-    // Agent 2 (elm): Codex rollout (total ~30k tokens)
-    const elmDir = path.join(hiveRoot, 'agents', 'elm', '.codex', 'sessions', '2026', '10', '30');
-    fs.mkdirSync(elmDir, { recursive: true });
+    // Agent 2 (fuecoco): Codex rollout (total ~30k tokens)
+    const fuecocoDir = path.join(hiveRoot, 'agents', 'fuecoco', '.codex', 'sessions', '2026', '10', '30');
+    fs.mkdirSync(fuecocoDir, { recursive: true });
     fs.writeFileSync(
-      path.join(elmDir, 'rollout-2026-10-30T12-00-00-sess-elm.jsonl'),
+      path.join(fuecocoDir, 'rollout-2026-10-30T12-00-00-sess-fuecoco.jsonl'),
       makeCodexRolloutContent({
-        agentId: 'elm',
-        sessionId: 'sess-elm',
+        agentId: 'fuecoco',
+        sessionId: 'sess-fuecoco',
         model: 'gpt-6.1-sol',
         input: 28000,
         output: 2000,
@@ -313,13 +313,13 @@ test('gatherUsageLedger: unifies multiple agents and engines, sorted by totalTok
       })
     );
 
-    // Agent 3 (spruce): Antigravity db (total ~200k tokens)
+    // Agent 3 (scorbunny): Antigravity db (total ~200k tokens)
     const agySessId = '01a19446-e50c-7fe0-a1cc-5bf1f1eda66b';
     const agyDbPath = path.join(agyHome, 'conversations', `${agySessId}.db`);
     fs.writeFileSync(agyDbPath, 'sqlite-dummy');
     fs.writeFileSync(
       path.join(hiveRoot, 'log.jsonl'),
-      JSON.stringify({ ts: nowMs - 2 * dayMs, kind: 'session', agentId: 'spruce', sessionId: agySessId }) + '\n'
+      JSON.stringify({ ts: nowMs - 2 * dayMs, kind: 'session', agentId: 'scorbunny', sessionId: agySessId }) + '\n'
     );
 
     const rows = await gatherUsageLedger({
@@ -332,8 +332,8 @@ test('gatherUsageLedger: unifies multiple agents and engines, sorted by totalTok
     });
 
     assert.equal(rows.length, 3);
-    // Busiest first: spruce (200k), god (100k), elm (30k)
-    assert.equal(rows[0].agentId, 'spruce');
+    // Busiest first: scorbunny (200k), god (100k), fuecoco (30k)
+    assert.equal(rows[0].agentId, 'scorbunny');
     assert.equal(rows[0].engine, 'agy');
     assert.equal(rows[0].totalTokens, 200000);
 
@@ -341,7 +341,7 @@ test('gatherUsageLedger: unifies multiple agents and engines, sorted by totalTok
     assert.equal(rows[1].engine, 'claude');
     assert.equal(rows[1].totalTokens, 100000);
 
-    assert.equal(rows[2].agentId, 'elm');
+    assert.equal(rows[2].agentId, 'fuecoco');
     assert.equal(rows[2].engine, 'codex');
     assert.equal(rows[2].totalTokens, 30000);
   } finally {

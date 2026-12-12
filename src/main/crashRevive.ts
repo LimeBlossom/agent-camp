@@ -37,6 +37,10 @@ export class CrashTracker {
     return until !== undefined && now < until;
   }
 
+  terminal(agentId: string): boolean {
+    return this.holdUntil.get(agentId) === Infinity;
+  }
+
   /** An explicit wake request overrides the cap and the backoff. */
   clear(agentId: string): void {
     this.crashes.delete(agentId);

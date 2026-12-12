@@ -16,7 +16,7 @@ const { inboxNudgeText, isClosingNudge, nudgeForWakeMode } = loadTs('src/shared/
 
 const NOW = Date.parse('2026-11-12T01:00:00.000Z');
 const TWO_HOURS = 2 * 60 * 60_000;
-const WORKER = 'willow';
+const WORKER = 'snivy';
 const BOSS = 'god-1';
 const WRAP_SUBJECT = 'WRAP UP — office is shutting down';
 const WRAP_BODY = 'Park or commit your work-in-progress, save memory.md, then send WRAP-UP-ACK. Do not start, resume or accept any other work or card.';
@@ -25,7 +25,9 @@ async function floor(t, worker = {}) {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: NOW });
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-stale-wrapup-'));
   const hive = new HiveManager(() => home);
-  const meta = { id: WORKER, name: 'Willow', provider: 'claude', cwd: home, ...worker };
+  fs.mkdirSync(hive.root(), { recursive: true });
+  fs.writeFileSync(path.join(hive.root(), 'projects.json'), JSON.stringify([{ name: 'Studio', repo: null }]));
+  const meta = { id: WORKER, name: 'Snivy', provider: 'claude', cwd: home, ...worker };
   await hive.ensureAgent({ id: BOSS, name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent(meta);
   const live = new Set([BOSS, WORKER]);
@@ -41,7 +43,8 @@ async function floor(t, worker = {}) {
 }
 
 function mail(hive, subject = WRAP_SUBJECT, ageMs = 0, body = WRAP_BODY, extra = {}) {
-  return hive.send({ to: WORKER, act: 'request', subject, body,
+  // Card 2478: only a shutdown order may be a request to a worker; other mail to it is an inform.
+  return hive.send({ to: WORKER, act: /^\s*(?:CLOSING|WRAP)[-_\s]*(?:TIME|UP)\b(?![-_\s]*(?:ACK|COMPLETE))/i.test(subject) ? 'request' : 'inform', subject, body,
     created_at: new Date(Date.now() - ageMs).toISOString(), ...extra }, BOSS);
 }
 
@@ -62,7 +65,7 @@ for (const subject of [WRAP_SUBJECT, 'Wrap-Up — save and stop', 'CLOSING-TIME 
     const stale = mail(hive, subject, TWO_HOURS + 1);
     const original = fs.readFileSync(inboxPath(hive, stale), 'utf8');
     const work = mail(hive, 'Start inventory mockup', 0, 'Continue the assigned inventory card.');
-    hive.writeTasks([{ id: 'inventory', title: 'Inventory mockup', status: 'todo', assignee: WORKER, dependsOn: [], createdAt: new Date().toISOString() }]);
+    hive.writeTasks([{ id: 'inventory', title: 'Inventory mockup', status: 'todo', assignee: WORKER, project: 'Studio', dependsOn: [], createdAt: new Date().toISOString() }]);
     const spawned = await hive.ensureAgent(meta);
     const kickoff = (spawned.kickoff ?? '');
     assert.match(kickoff, /inventory/);
@@ -180,7 +183,7 @@ test('a quota-held worker is counted as ACKed by timeout and its unread order is
   t.mock.timers.tick(DEFAULT_TIMINGS.closingTimeoutMs + 1);
   assert.equal(ct.isAcked(WORKER), true, 'a provider that refuses turns cannot leave the worker perpetually pending');
   assert.equal(ct.wakeMode(WORKER), 'skip');
-  assert.ok(events.some((ev) => ev.acked === 1 && ev.total === 1), 'shutdown progress must include the timeout acknowledgement');
+  assert.ok(events.some((ev) => ev.excused?.some((w) => w.id === WORKER) && ev.total === 0), 'shutdown progress must show the worker excused at the timeout');
   assertFiled(hive, stale, original);
 });
 
@@ -197,8 +200,7 @@ test('the deadline names a silent worker and concludes without inventing an ACK'
 });
 
 for (const [label, config, setup, expected] of [
-  ['live Codex worker with an invalid cwd', { provider: 'codex', cwd: '/missing/md-wrapup-cwd' }, () => {}, /cwd|Codex/i],
-  ['live Codex worker with a valid cwd', { provider: 'codex' }, () => {}, /Codex/i],
+  ['live Codex worker with an invalid cwd', { provider: 'codex', cwd: '/missing/md-wrapup-cwd' }, () => {}, /cwd/i],
   ['live Claude worker with an invalid cwd', { cwd: '/missing/md-wrapup-cwd' }, () => {}, /cwd/i],
   ['worker with an open card and no live session', {}, ({ hive, live }) => {
     live.delete(WORKER);

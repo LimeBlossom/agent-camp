@@ -9,6 +9,17 @@
  * itself just emptied.
  */
 
+/** A progress-only inform (the Unity broker's "request X is queued"): it lands in the inbox
+ *  for the record but wakes nobody; the terminal result that follows it does. */
+export function isProgressOnly(m: { act?: string; progress?: boolean }): boolean {
+  return m.progress === true && m.act === 'inform';
+}
+
+/** The inbox ids a live worker is woken for: everything but progress-only mail. */
+export function liveWakeIds(inbox: readonly { id?: string; act?: string; progress?: boolean }[]): string[] {
+  return inbox.filter((m) => !isProgressOnly(m)).map((m) => m.id).filter((id): id is string => typeof id === 'string' && id.length > 0);
+}
+
 /** The fixed head of every nudge; the ids that follow differ per nudge. */
 const NUDGE_HEAD = 'You have new hive inbox message(s)';
 
@@ -32,15 +43,35 @@ export type WakeMode = 'normal' | 'closing' | 'skip';
  * has a nudge suppressed by the one-pending rule below still finds its mail by
  * reading the directory, so the text must never invite it to stop at the ids.
  */
-export function inboxNudgeText(ids: string[], recipient: 'worker' | 'boss' = 'worker', closing = false): string {
+/** Card 2396: at most this many digest lines ride one Boss nudge; the newest are kept and the rest counted. */
+export const BOSS_DIGEST_NUDGE_LINES = 20;
+
+/** Card 2396: the digest lines one Boss nudge types, the newest up to the cap. Only these are marked
+ *  delivered, so older lines stay pending for the next nudge. */
+export function bossDigestNudgeLines(lines: readonly string[]): string[] {
+  return lines.slice(-BOSS_DIGEST_NUDGE_LINES);
+}
+
+/** The Boss's FYI lines as one line of text (a nudge is typed into a terminal, so it never carries a newline). */
+function digestBlock(lines: string[]): string {
+  const typed = bossDigestNudgeLines(lines);
+  // A quoted wrap-up marker would make a normal nudge read as a closing one and be rebuilt without these lines.
+  const kept = typed.map((l) => l.split(CLOSING_MARK).join(CLOSING_MARK.toLowerCase()).replace(/\s+/g, ' ').trim()).filter(Boolean);
+  if (!kept.length) return '';
+  const waiting = lines.length - typed.length;
+  return ` FYI since your last nudge (no action or ack needed): ${kept.map((l, i) => `[${i + 1}] ${l}`).join(' ')}${waiting > 0 ? ` (${waiting} more older lines follow in your next nudge; the full messages are in inbox/.done)` : ''}`;
+}
+
+export function inboxNudgeText(ids: string[], recipient: 'worker' | 'boss' = 'worker', closing = false, digest: string[] = []): string {
+  const fyi = recipient === 'boss' ? digestBlock(digest) : '';
   const named = ids.length ? ` — at least: ${ids.join(', ')}` : '';
-  if (closing) return `${NUDGE_HEAD}${named}. ${recipient === 'boss' ? BOSS_CLOSING : WORKER_CLOSING}`;
+  if (closing) return `${NUDGE_HEAD}${named}. ${recipient === 'boss' ? BOSS_CLOSING : WORKER_CLOSING}${fyi}`;
   // The boss IS god: telling it to "message god" told it to message itself. Its
   // escalation goes to the human instead.
   const escalate = recipient === 'boss'
     ? 'only ask the human (the ASK ME board) if you genuinely need a decision'
     : 'only message the Boss ("to":"boss") if you genuinely need a decision';
-  return `${NUDGE_HEAD}${named}. Read your inbox, act on what is pending there, and move handled ones to inbox/.done/. Your inbox directory is authoritative: work everything still pending in it, and if a named id is already in inbox/.done/ you handled it on an earlier turn and can ignore that one. Act autonomously; ${escalate}.`;
+  return `${NUDGE_HEAD}${named}. Read your inbox, act on what is pending there, and file routine messages with \`hive-ack <id>...\`. An action-required notice needs \`hive-ack <id> --action "recorded action or tracked recovery"\`. Your inbox directory is authoritative: work everything still pending in it, and if a named id is already in inbox/.done/ you handled it on an earlier turn and can ignore that one. Act autonomously; ${escalate}.${fyi}`;
 }
 
 /**

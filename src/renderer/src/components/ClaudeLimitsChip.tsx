@@ -5,15 +5,9 @@
  */
 import { useEffect, useState } from 'react';
 import type { ClaudeLimits } from '../../../preload';
-import { formatResetUseBy, usageChipStyle } from './usageChipStyle';
+import { formatResetUseBy, usageChipStyle, usageColorForRemaining } from './usageChipStyle';
 
 const POLL_MS = 30_000;
-
-function colourFor(percent: number): string {
-  if (percent >= 90) return 'var(--cth-danger)';
-  if (percent >= 75) return 'var(--cth-warn)';
-  return 'var(--cth-ink-500)';
-}
 
 /** Time until reset, compact: "45m", "2h 10m", "3d 4h". Empty when unknown. */
 function untilReset(resetsAt: number | undefined): string {
@@ -30,7 +24,7 @@ function Segment({ label, bucket }: { label: string; bucket?: { percent: number;
   const pct = Math.round(bucket.percent);
   const reset = untilReset(bucket.resetsAt);
   return (
-    <span title={reset ? `resets in ${reset}` : undefined} style={{ color: colourFor(pct) }}>
+    <span title={reset ? `resets in ${reset}` : undefined} style={{ color: usageColorForRemaining(100 - pct) }}>
       {label} {pct}%
       {reset && <span style={{ color: 'var(--cth-ink-500)' }}> ({reset})</span>}
     </span>

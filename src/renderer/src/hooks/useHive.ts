@@ -1,5 +1,7 @@
-import { passesContextPressure } from '../../../shared/contextPressure';
+import { hasExactBossBudget, passesContextPressure, type BossCodexCompactDue } from '../../../shared/contextPressure';
+import { BOSS_HOLD_GAVE_UP_NOTE, bossHoldRetryDelay } from '../../../shared/bossHoldRetry';
 import { BossInboxBatch } from '../../../shared/bossInboxBatch';
+import { bossBootPrompts } from '../../../shared/bossBoot';
 import { DEFAULT_PRIORITY } from '../../../shared/taskPriority';
 import { useEffect, useRef, useState } from 'react';
 import { useStore, type Agent, type QueuedMessage, type StationKind, type ToolKind } from '@/store/store';
@@ -13,6 +15,7 @@ import {
 } from '@/store/config';
 import { freshEngine } from './freshEngine';
 import {
+  allowCompactionDelivery,
   clearCommandForProvider,
   compactionCommandForProvider,
   remoteControlCommandForProvider,
@@ -20,17 +23,22 @@ import {
 } from '../../../shared/providerAutomation';
 import { DEFAULT_CONTEXT_TRIGGER, bossCompactionFocus, type ContextRule } from '../../../shared/triggers';
 import type { AgentProvider } from '../../../shared/agentProvider';
-import { bridgeOf, providerPreset } from '../../../shared/agentProvider';
 import { isDurableRole, preferredAgentRole, roleForHiveSpawn } from '../../../shared/agentRole';
-import { inboxNudgeText, isInboxNudge, isWorkStartPrompt, nudgeForWakeMode } from '../../../shared/hiveNudge';
-import { dormantWakeReason, tasksOf } from '../../../shared/dormantWake';
+import { bossDigestNudgeLines, inboxNudgeText, isInboxNudge, liveWakeIds, isProgressOnly, isWorkStartPrompt, nudgeForWakeMode } from '../../../shared/hiveNudge';
+import { dormantWakeReason, tasksOf, wakeRequestPlan } from '../../../shared/dormantWake';
+import { openCards } from '../../../shared/openCards';
 import { deliveryHeldByLimit, type LimitWaits } from '../../../shared/limitHold';
+import { queueHoldChanges, type QueueHold } from '../../../shared/queueHold';
+import { createDrainTurnGate } from '../../../shared/queueTurnGate';
 import i18n from '@/i18n';
 import { resolveGodName } from '../../../shared/godIdentity';
-import { acquireTerminal, disposeTerminal, resetTerminal, isTerminalAutomationSafe, isTerminalExited } from '@/components/terminalPool';
-import { canDeliverToAgent, deliverWithAcknowledgement, checkPrecondition, createPromptSubmitWatch, pressEnterUntilSubmitted, ptyPayload, runExclusive, SUBMIT_CONFIRM_MS } from './queueDelivery';
+import { acquireTerminal, disposeTerminal, resetTerminal, terminalAutomationBlockFor } from '@/components/terminalPool';
+import { canDeliverToAgent, queueHoldReason, deliverWithAcknowledgement, checkPrecondition, checkSession, createPromptSubmitWatch, pressEnterUntilSubmitted, ptyPayload, runExclusive, SUBMIT_CONFIRM_MS } from './queueDelivery';
 import { activeCast } from '@/scene/office/activeCast';
 import { wakeDormantAgent } from './useRestoreTeam';
+import { ControlVersionGate, controlSnapshotUpdates } from '@/store/liveControl';
+import { agentJobsPollMs, refreshAgentJobTiles } from '@shared/agentJobsView';
+import { agentJobsTileApi, agentJobsTileStore } from './agentJobsTiles';
 
 const GOD_ID = 'god';
 /** Accent palette for MAIN-spawned (voice-hired) agents — picked deterministically
@@ -57,26 +65,6 @@ const BOOT_GRACE_MS = 35_000;
 // long enough for the TUI to finish painting and surface any permission prompt.
 // submitToPty additionally waits for the terminal's readiness handshake.
 const SEED_BOOT_MS = 12_000;
-
-/** Hive-aware / hooks-bridge engines get standing goals via HookServer
- *  (SessionStart + UserPromptSubmit). Cursor and other no-hook engines need the
- *  goal prepended onto queued PTY deliveries so an Edit Agent save still lands
- *  on the next drain cycle without a restart. */
-function usesHookStandingGoal(agent: Agent): boolean {
-  const provider = inferAgentProvider(agent.command, agent.provider);
-  const preset = providerPreset(provider);
-  if (preset.hiveAware) return true;
-  return bridgeOf(provider)?.kind === 'hooks';
-}
-
-/** Prepend `<goal>…</goal>` for engines that cannot inject via hooks. Reads the
- *  live store field, so a just-saved goal is picked up on the next queue flush. */
-function withStandingGoal(agent: Agent, text: string): string {
-  const goal = agent.goal?.trim();
-  if (!goal || usesHookStandingGoal(agent)) return text;
-  if (text.includes('<goal>')) return text;
-  return `<goal>\n${goal}\n</goal>\n\n${text}`;
-}
 
 // The first thing Michael (god) is told on a fresh spawn — orient him and put
 // him to work running the floor. Kept terse and action-oriented.
@@ -277,6 +265,8 @@ export function useHive(config: HarnessConfig | null): void {
   const bossInboxBatch = useRef(new BossInboxBatch());
   const bossInboxConfig = useRef(config?.bossInboxNudge);
   bossInboxConfig.current = config?.bossInboxNudge;
+  const localOnlyAgentsRef = useRef(config?.localOnlyAgents);
+  localOnlyAgentsRef.current = config?.localOnlyAgents;
   // Agents whose last nudge was the closing-time text: when closing time ends
   // their seen ids are forgotten, so the mail they were told to leave is announced.
   const nudgedClosing = useRef<Set<string>>(new Set());
@@ -289,16 +279,16 @@ export function useHive(config: HarnessConfig | null): void {
   // 'working' (there's a short window where it still reads 'idle' right after we
   // type into it). One message per cooldown keeps delivery strictly one-by-one.
   const lastFlush = useRef<Record<string, number>>({});
-  // Queue-drain delivery tracking (#36): a message now stays IN the queue until
-  // its PTY write chain resolves, so `inFlightSends` (message ids mid-write)
-  // stops a store-update burst from double-sending the head, and `sendFailures`
-  // bounds retries — after MAX_SEND_ATTEMPTS failed writes the message is
-  // dropped WITH a console.warn instead of being silently destroyed.
-  const inFlightSends = useRef<Set<string>>(new Set());
-  const sendFailures = useRef<Record<string, number>>({});
+  // Card snip-20261207-142632: when an automated nudge was last typed, and when the agent was last seen working.
+  const turnGate = useRef(createDrainTurnGate((text) => isInboxNudge(text) || isWorkStartPrompt(text)));
+  // Queue-drain delivery tracking (#36) lives inside the drain effect: a message
+  // stays IN the queue until its PTY write chain resolves; `inFlight` (per agent)
+  // stops a store-update burst double-sending the head, and a local `sendFailures`
+  // bounds retries (MAX_SEND_ATTEMPTS, then dropped WITH a console.warn).
   // In-flight spawn guard so a re-render / StrictMode double-mount can't spawn
   // Michael twice (the window between the listPtys check and spawnPty is racy).
   const godSpawning = useRef(false);
+  const godHoldAttempts = useRef(0);
   // Bumped to respawn the Boss after a limit switch ended its session: effect #1
   // re-runs, finds no live PTY and boots a fresh one, which re-balances its engine.
   const [godEpoch, setGodEpoch] = useState(0);
@@ -386,6 +376,7 @@ export function useHive(config: HarnessConfig | null): void {
   useEffect(() => {
     if (!config?.onboardingComplete || !config.harnessHome) return;
     let cancelled = false;
+    let retryTimer: ReturnType<typeof setTimeout> | undefined;
     useStore.getState().setGodStatus('booting');
     const t = setTimeout(async () => {
       if (cancelled) return;
@@ -431,7 +422,20 @@ export function useHive(config: HarnessConfig | null): void {
         hive: { id: GOD_ID, name: godName, provider: godProvider, cwd: config.harnessHome!, isGod: true, role: 'orchestrator (boss)' }
       });
       if (cancelled) { godSpawning.current = false; return; }
-      if (!res.ok) { godSpawning.current = false; useStore.getState().setGodStatus('failed'); return; }
+      if (!res.ok) {
+        godSpawning.current = false;
+        if (res.held) {
+          // Keep godStatus='booting' while the Boss SDK wake runs and retry so the Boss terminal starts once it ends.
+          const delay = bossHoldRetryDelay(godHoldAttempts.current++);
+          if (delay === null) { useStore.getState().setGodStatus('failed'); console.warn(BOSS_HOLD_GAVE_UP_NOTE); return; }
+          useStore.getState().setGodStatus('booting');
+          retryTimer = setTimeout(() => { if (!cancelled) setGodEpoch((n) => n + 1); }, delay);
+          return;
+        }
+        useStore.getState().setGodStatus('failed');
+        return;
+      }
+      godHoldAttempts.current = 0;
       const god: Agent = {
         id: GOD_ID,
         name: godName,
@@ -474,19 +478,20 @@ export function useHive(config: HarnessConfig | null): void {
             // orientation prompt (fresh spawns only) is submitted next.
             await submitToPty(GOD_PTY, remoteCommand, godProvider, REMOTE_CONTROL_SETTLE_MS);
           }
-          if (!cancelled && !resumedGod) {
-            // A type-into-tui god (Crush) can't ride its hive protocol on argv, so the
-            // main process hands it back as seedPrompt — type it FIRST (identity), then
-            // the orientation kick. Serialized via writeChains so they can't jam. (ondev-b)
-            if (res.seedPrompt) await submitToPty(GOD_PTY, res.seedPrompt, godProvider);
-            if (res.kickoff) await submitToPty(GOD_PTY, res.kickoff, godProvider);
-            else if (!res.startDelivered) await submitToPty(GOD_PTY, INITIAL_GOD_PROMPT, godProvider);
+          // A type-into-tui god (Crush) can't ride its hive protocol on argv, so the
+          // main process hands it back as seedPrompt, typed FIRST (identity), then the
+          // orientation kick; a boot-resumed Boss gets only its resume line (card 2418).
+          // Serialized via writeChains so they can't jam. (ondev-b)
+          const prompts = bossBootPrompts({ resumed: resumedGod, kickoff: res.kickoff, seedPrompt: res.seedPrompt, startDelivered: res.startDelivered, initialPrompt: INITIAL_GOD_PROMPT });
+          for (const prompt of prompts) {
+            if (cancelled) break;
+            await submitToPty(GOD_PTY, prompt, godProvider);
           }
         } catch { /* PTY may have died during startup */ }
         finally { bootGraceUntil.current[GOD_ID] = 0; }
       })();
     }, 1200);
-    return () => { cancelled = true; clearTimeout(t); };
+    return () => { cancelled = true; clearTimeout(t); if (retryTimer) clearTimeout(retryTimer); };
   }, [config?.onboardingComplete, config?.harnessHome, godEpoch]);
 
   // Keep each card's model the one the session is really running, not the launch flag.
@@ -610,10 +615,20 @@ export function useHive(config: HarnessConfig | null): void {
         // The status line pushes exact numbers after every response (effect
         // 2d) — this transcript poll only backfills agents whose status line
         // hasn't fired yet (e.g. freshly restored, no response so far).
-        if (a.contextLimit !== undefined) continue;
+        const codex = inferAgentProvider(a.command, a.provider) === 'codex';
+        if (!codex && a.contextLimit !== undefined) continue;
         try {
           const ctx = await window.cth.agentContext(a.id);
-          if (ctx === null) continue;
+          const current = useStore.getState().agents.find((agent) => agent.id === a.id);
+          if (current?.ptyId !== a.ptyId) continue;
+          if (typeof ctx === 'object') {
+            if (ctx === null && !codex) continue;
+            const progress = ctx ? Math.max(0, Math.min(8, Math.round((ctx.tokens / ctx.limit) * 8))) : 0;
+            if (current?.contextTokens !== ctx?.tokens || current?.contextLimit !== ctx?.limit || current?.progress !== progress) {
+              updateAgent(a.id, { contextTokens: ctx?.tokens, contextLimit: ctx?.limit, progress });
+            }
+            continue;
+          }
           const hinted = /1m/i.test(a.model ?? '') ? 1_000_000 : 200_000;
           const limit = Math.max(hinted, ctx > 200_000 ? 1_000_000 : 0);
           const progress = Math.max(0, Math.min(8, Math.round((ctx / limit) * 8)));
@@ -626,9 +641,61 @@ export function useHive(config: HarnessConfig | null): void {
     return () => { clearTimeout(t); clearInterval(iv); };
   }, [config?.onboardingComplete]);
 
-  // 2c) Operator controls (block tools / stop after this step) for the card badge.
+  // 2c-jobs) Poll live background jobs under each agent's PTY process tree (card 2282)
+  //          so idle/stopped tiles show running child commands instead of bare "stopped".
   useEffect(() => {
-    return window.cth.onControlChanged(({ agentId, paused, halted }) => {
+    if (!config?.onboardingComplete) return;
+    let alive = true;
+    // Jobs and the runaway notice both follow main, so a notice main dropped on a new
+    // session or a clear leaves the tile too (card 2339).
+    const tiles = {
+      tiles: agentJobsTileStore.tiles,
+      update: (id: string, patch: Parameters<typeof agentJobsTileStore.update>[1]) => { if (alive) agentJobsTileStore.update(id, patch); }
+    };
+    const poll = async () => {
+      try {
+        await refreshAgentJobTiles(agentJobsTileApi, tiles);
+      } catch { /* ignore; try again next tick */ }
+    };
+    // Fast while any tile shows a job so a finished one leaves promptly; slow otherwise.
+    let t: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      await poll();
+      if (alive) t = setTimeout(() => { void tick(); }, agentJobsPollMs(agentJobsTileStore.tiles()));
+    };
+    t = setTimeout(() => { void tick(); }, 3000);
+    const offKilled = window.cth.onAgentJobKilled((notice) => {
+      if (!alive || !notice?.agentId) return;
+      useStore.getState().updateAgent(notice.agentId, { jobKillNotice: notice });
+      void poll();
+    });
+    return () => { alive = false; clearTimeout(t); offKilled(); };
+  }, [config?.onboardingComplete]);
+
+  // 2c) Operator controls (block tools / stop after this step) for the card badge.
+  //     Reconcile from ControlRegistry on mount/roster-change so a tile can never
+  //     drift from the main process after a reload or missed event.
+  //     One snapshot for all agents; a control:changed event newer than it wins.
+  const controlAgentIds = useStore((s) => s.agents.map((a) => a.id).join(','));
+  const controlGate = useRef(new ControlVersionGate());
+  useEffect(() => {
+    let alive = true;
+    const ids = controlAgentIds ? controlAgentIds.split(',') : [];
+    if (ids.length) {
+      void window.cth.controlFlagsSnapshot(ids).then((snap) => {
+        if (!alive || !snap) return;
+        const { agents, updateAgent } = useStore.getState();
+        for (const u of controlSnapshotUpdates(snap, controlGate.current, agents)) {
+          updateAgent(u.id, { toolsBlocked: u.toolsBlocked, halted: u.halted });
+        }
+      }).catch(() => { /* ignore */ });
+    }
+    return () => { alive = false; };
+  }, [controlAgentIds]);
+
+  useEffect(() => {
+    return window.cth.onControlChanged(({ agentId, paused, halted, version }) => {
+      if (!controlGate.current.acceptEvent(agentId, version)) return;
       useStore.getState().updateAgent(agentId, { toolsBlocked: paused, halted });
     });
   }, []);
@@ -732,11 +799,13 @@ export function useHive(config: HarnessConfig | null): void {
     if (!config?.onboardingComplete) return;
     const iv = setInterval(async () => {
       const agents = useStore.getState().agents.filter((a) => a.ptyId);
+      // One batched mode read for the whole tick (card 1896), not one main-thread read per agent.
+      const modes: Record<string, string> = agents.length ? await window.cth.hiveWakeModes(agents.map((a) => a.id)).catch(() => ({})) : {};
       for (const a of agents) {
         try {
           // An agent that ACKed closing time is not woken at all; its ids stay
           // unseen so they are announced once closing time ends.
-          const mode = await window.cth.hiveWakeMode(a.id).catch(() => 'normal' as const);
+          const mode = (modes[a.id] ?? 'normal') as 'normal' | 'closing' | 'skip';
           if (mode === 'skip') continue;
           if (mode === 'normal' && nudgedClosing.current.delete(a.id)) {
             delete nudged.current[a.id];
@@ -758,7 +827,7 @@ export function useHive(config: HarnessConfig | null): void {
           const seen = nudged.current[a.id] ?? (nudged.current[a.id] = new Set());
           const batch = a.isGod ? bossInboxBatch.current.inspect(inbox, Date.now(), bossInboxConfig.current, { closing: mode === 'closing' }) : undefined;
           const fresh = batch ? (batch.due ? inbox.filter((m) => batch.ids.includes(m.id)) : [])
-            : inbox.filter((m) => m.id && !seen.has(m.id));
+            : inbox.filter((m) => m.id && !seen.has(m.id) && !isProgressOnly(m));
           if (fresh.length) {
             // Name the ids: the nudge is queued now and typed whenever the agent
             // next goes idle, so it can arrive long after the agent drained and
@@ -803,19 +872,24 @@ export function useHive(config: HarnessConfig | null): void {
       if (closing) return;
       const requests = await window.cth.hiveTakeWakeRequests().catch(() => []);
       // Main keeps each reason for that agent's start prompt.
+      // Main's PTY list, not this window's terminal, says whether a session is live.
+      const livePtyIds = requests.length ? (await window.cth.listPtys().catch(() => null))?.map((p) => p.id) : [];
       for (const r of requests) {
-        // A worker whose CLI died still has its dead tab on the floor and is not dormant,
-        // so put it to sleep first; otherwise the request would start nothing.
-        const onFloor = useStore.getState().agents.find((x) => x.id === r.id);
-        if (onFloor?.ptyId && isTerminalExited(onFloor.ptyId)) {
-          disposeTerminal(onFloor.ptyId);
-          useStore.getState().sleepAgent(r.id);
-        }
-        if (!useStore.getState().restorableAgents.some((x) => x.id === r.id)) {
-          const why = onFloor ? 'the worker is on the floor with a live terminal' : 'the worker is not on this floor';
-          console.log('[dormant] wake request failed for', r.id, why);
-          void window.cth.hiveWakeRequestFailed?.(r.id, why).catch(() => {});
+        if (!livePtyIds) {
+          void window.cth.hiveWakeRequestFailed?.(r.id, 'could not read the live session list').catch(() => {});
           continue;
+        }
+        const st = useStore.getState();
+        const floorPtyId = st.agents.find((x) => x.id === r.id)?.ptyId;
+        const plan = wakeRequestPlan({ floorPtyId, livePtyIds, restorable: st.restorableAgents.some((x) => x.id === r.id) });
+        if ('refuse' in plan) {
+          console.log('[dormant] wake request failed for', r.id, plan.refuse);
+          void window.cth.hiveWakeRequestFailed?.(r.id, plan.refuse).catch(() => {});
+          continue;
+        }
+        if (plan.sleepFirst && floorPtyId) {
+          disposeTerminal(floorPtyId);
+          useStore.getState().sleepAgent(r.id, { ptyId: floorPtyId });
         }
         wakeDormantAgent(r.id, config, true);
       }
@@ -823,13 +897,19 @@ export function useHive(config: HarnessConfig | null): void {
       if (!dormant.length) return;
       try {
         const tasks = tasksOf(await window.cth.hiveTasks());
+        const due: Array<{ a: (typeof dormant)[number]; why: NonNullable<ReturnType<typeof dormantWakeReason>> }> = [];
         for (const a of dormant) {
           const inbox = await window.cth.hiveInbox(a.id).catch(() => []);
           const why = dormantWakeReason(a.id, tasks, inbox);
-          if (!why) continue;
-          // Main is authoritative: this window may have missed the closing-time event.
-          if (await window.cth.hiveWakeMode(a.id).catch(() => 'normal') !== 'normal') continue;
-          if (wakeDormantAgent(a.id, config)) {
+          if (why) due.push({ a, why });
+        }
+        // Main is authoritative: this window may have missed the closing-time event. One batched read for the due agents (card 1896).
+        const modes: Record<string, string> = due.length ? await window.cth.hiveWakeModes(due.map((d) => d.a.id)).catch(() => ({})) : {};
+        for (const { a, why } of due) {
+          if ((modes[a.id] ?? 'normal') !== 'normal') continue;
+          const next = openCards(a.id, tasks)[0];
+          const claim = next?.assignment === 'pool' && !why.messageIds.length ? next.claimId : undefined;
+          if (wakeDormantAgent(a.id, config, false, claim)) {
             console.log('[dormant] waking', a.id, why);
           }
         }
@@ -847,6 +927,15 @@ export function useHive(config: HarnessConfig | null): void {
       disposeTerminal(ptyId);
       useStore.getState().sleepAgent(agentId);
       console.log('[dormant] crashed, asleep until its next work', agentId);
+    });
+    // Main ended a session the dormant way (limit switch, model check, card close): the
+    // floor follows, keyed to that session so a newer one is never put to sleep.
+    const offDormant = window.cth.onHiveAgentDormant?.(({ agentId, ptyId }) => {
+      const a = useStore.getState().agents.find((x) => x.id === agentId);
+      if (!a || a.isGod || a.isAssistant || a.ptyId !== ptyId) return;
+      disposeTerminal(ptyId);
+      useStore.getState().sleepAgent(agentId, { ptyId });
+      console.log('[dormant] session closed, asleep until its next work', agentId);
     });
     const offCardClose = window.cth.onHiveCardCloseDue?.(async ({ agentId }) => {
       const refuse = (reason: string): void => { void window.cth.hiveCardCloseRefuse(agentId, reason).catch(() => {}); };
@@ -885,7 +974,7 @@ export function useHive(config: HarnessConfig | null): void {
       if (closing) return;
       const a = useStore.getState().agents.find((x) => x.id === agentId);
       if (!a?.ptyId) return;
-      const res = await window.cth.hiveLimitSwitch(a.id).catch(() => ({ ok: false }));
+      const res = await window.cth.hiveLimitSwitch(a.id).catch(() => ({ ok: false, wake: false }));
       if (!res.ok) return;
       disposeTerminal(a.ptyId);
       if (a.isGod) {
@@ -894,7 +983,8 @@ export function useHive(config: HarnessConfig | null): void {
         setGodEpoch((n) => n + 1);
       } else {
         useStore.getState().sleepAgent(a.id);
-        wakeDormantAgent(a.id, config, true);
+        // A cancelled restart closed the session dormant; its next card or mail wakes it.
+        if (res.wake !== false) wakeDormantAgent(a.id, config, true);
       }
       console.log('[limit] switched', a.id);
     });
@@ -909,7 +999,8 @@ export function useHive(config: HarnessConfig | null): void {
       console.log('[restart] woke', agentId);
     });
     const offResume = window.cth.onHiveLimitResume?.(({ agentId, text }) => {
-      useStore.getState().enqueueMessage(agentId, text);
+      const ptyId = useStore.getState().agents.find((x) => x.id === agentId)?.ptyId;
+      if (ptyId) useStore.getState().enqueueMessage(agentId, text, { forPtyId: ptyId });
     });
     const offTodo = window.cth.onHiveTodoNudge?.(({ agentId, text }) => {
       useStore.getState().enqueueMessage(agentId, text);
@@ -917,7 +1008,7 @@ export function useHive(config: HarnessConfig | null): void {
     const offCompactResume = window.cth.onHiveCompactResume?.(({ agentId, text }) => {
       useStore.getState().enqueueMessage(agentId, text);
     });
-    return () => { clearInterval(iv); offClosing?.(); offCardClose?.(); offIdlePark?.(); offCrashed?.(); offLimit?.(); offRestart?.(); offResume?.(); offTodo?.(); offCompactResume?.(); };
+    return () => { clearInterval(iv); offClosing?.(); offCardClose?.(); offIdlePark?.(); offCrashed?.(); offDormant?.(); offLimit?.(); offRestart?.(); offResume?.(); offTodo?.(); offCompactResume?.(); };
   }, [config?.onboardingComplete]);
 
   // 3c) Track the agents held at a spent usage limit, and say so on a live one's card.
@@ -932,15 +1023,28 @@ export function useHive(config: HarnessConfig | null): void {
         if (w) {
           const time = w.resetAtMs ? new Date(w.resetAtMs).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '';
           updateAgent(a.id, {
-            action: time
+            action: w.reason ?? (time
               ? i18n.t('agentControl.limitWaitingUntil', { provider: w.provider, time })
-              : i18n.t('agentControl.limitWaiting', { provider: w.provider })
+              : i18n.t('agentControl.limitWaiting', { provider: w.provider }))
           });
           labelled.add(a.id);
         } else if (labelled.delete(a.id)) {
           updateAgent(a.id, { action: 'idle' });
         }
       }
+      useStore.setState((s) => {
+        let changed = false;
+        const restorableAgents = s.restorableAgents.map((a) => {
+          const reason = waits[a.id]?.reason;
+          if (!reason && !labelled.delete(a.id)) return a;
+          if (reason) labelled.add(a.id);
+          const action = reason ?? 'idle';
+          if (action === a.action) return a;
+          changed = true;
+          return { ...a, action };
+        });
+        return changed ? { restorableAgents } : s;
+      });
     };
     void window.cth.hiveLimitWaits?.().then(apply).catch(() => { /* main not ready */ });
     return window.cth.onHiveLimitWaits?.(apply);
@@ -982,7 +1086,7 @@ export function useHive(config: HarnessConfig | null): void {
           }
           submitToPty(
             ptyId,
-            withStandingGoal(live, seed),
+            seed,
             inferAgentProvider(live.command, live.provider)
           )
             .catch(() => { /* pty may have died */ });
@@ -991,6 +1095,27 @@ export function useHive(config: HarnessConfig | null): void {
     }, 1500);
     return () => clearInterval(iv);
   }, [config?.onboardingComplete]);
+
+  // Every hold transition goes to log.jsonl, so a stalled queue names its gate.
+  useEffect(() => {
+    let prev = useStore.getState().queueHolds;
+    return useStore.subscribe((state) => {
+      const next = state.queueHolds;
+      if (next === prev) return;
+      const changes = queueHoldChanges(prev, next);
+      prev = next;
+      const now = Date.now();
+      for (const { agentId, hold } of changes) {
+        const agent = state.agents.find((a) => a.id === agentId);
+        const quietMs = agent?.ptyId ? ptyQuietMs(agent.ptyId, now) : null;
+        void window.cth.hiveQueueHold(agentId, hold, {
+          status: agent?.status,
+          quietMs: quietMs ?? undefined,
+          queued: state.messageQueues[agentId]?.length ?? 0
+        }).catch(() => { /* logging only */ });
+      }
+    });
+  }, []);
 
   // 4) Drain each agent's queued messages to its terminal, one at a time, the
   //    moment the agent goes idle. This is what lets the user keep sending
@@ -1005,7 +1130,7 @@ export function useHive(config: HarnessConfig | null): void {
     const MAX_SEND_ATTEMPTS = 3;
     const inFlight = new Set<string>();
     const sendFailures: Record<string, number> = {};
-
+    let bossCompactDue: BossCodexCompactDue | undefined;
 
     // Send the front of `srcId`'s queue into `target`'s pty (verbatim or wrapped),
     // gated on the target being idle, free of interactive menus, and off
@@ -1017,46 +1142,63 @@ export function useHive(config: HarnessConfig | null): void {
       target: Agent | undefined,
       wrap?: (m: QueuedMessage) => string
     ): Promise<{ sent: boolean; message?: QueuedMessage }> => {
-      const { messageQueues, removeQueuedMessage } = useStore.getState();
+      const { messageQueues, removeQueuedMessage, setQueueHold } = useStore.getState();
+      const dropQueuedMessage = (msgId: string): void => {
+        removeQueuedMessage(srcId, msgId);
+        if (!target?.isGod && !(useStore.getState().messageQueues[srcId]?.length)) {
+          void window.cth.hiveQueueCleared?.(srcId).catch(() => {});
+        }
+      };
       const next = messageQueues[srcId]?.[0];
       if (!next || !target?.ptyId) return { sent: false };
+      const held = (hold: QueueHold): { sent: false } => { setQueueHold(target.id, hold); return { sent: false }; };
       const now = Date.now();
+      turnGate.current.sample(target, now);
       // Idle, or breaker-pinned with a terminal that has genuinely gone quiet.
       // This gate is a don't-type-mid-stream safety check, so `manual` does NOT
       // bypass it — "send now" releases the auto-delivery PAUSE below, not this.
-      if (!canDeliverToAgent(target.status, ptyQuietMs(target.ptyId, now), QUIESCE_IDLE_MS)) {
-        return { sent: false };
-      }
+      if (!canDeliverToAgent(target.status, ptyQuietMs(target.ptyId, now), QUIESCE_IDLE_MS)) return held('busy');
       const control = await window.cth.controlSnapshot(target.id);
       // The pause gate holds everything EXCEPT messages the user explicitly
       // released with "send now" (m.manual) — otherwise a paused floor leaves
       // the queue with no escape hatch at all. Idle/draft/picker safety below
       // still applies to manual messages; only the pause is bypassed.
-      if (control?.autoDeliveryPaused && !next.manual) return { sent: false };
+      // An interrupt typing its prompt holds even a manual send: its message goes first.
+      const controlHold = queueHoldReason(control, !!next.manual);
+      if (controlHold) return held(controlHold);
       // Its provider would only refuse it; main sends one "continue" after the reset.
-      if (deliveryHeldByLimit(limitWaits.current, target.id, next.manual)) return { sent: false };
+      if (deliveryHeldByLimit(limitWaits.current, target.id, next.manual)) return held('limit');
       // Hold queued messages until the target finishes its boot sequence.
-      if ((bootGraceUntil.current[target.id] ?? 0) >= now) return { sent: false };
+      if ((bootGraceUntil.current[target.id] ?? 0) >= now) return held('boot');
       // The user owns the prompt: a draft they are writing, or a menu they
       // opened, holds delivery. Both blocks expire after half an hour, and when
       // one does we simply type after whatever is there — automation never
       // erases the user's text and never closes the user's menu.
-      if (!isTerminalAutomationSafe(target.ptyId, now)) return { sent: false };
-      if (now - (lastFlush.current[target.id] ?? 0) < FLUSH_COOLDOWN_MS) return { sent: false };
+      const block = terminalAutomationBlockFor(target.ptyId, now);
+      if (block) return held(block);
+      if (now - (lastFlush.current[target.id] ?? 0) < FLUSH_COOLDOWN_MS) return held('cooldown');
+      // A nudge only reads idle until its turn starts: nothing is typed behind it until that turn has run.
+      if (turnGate.current.holdFor(target.id, now)) return held('turn');
       // Last gate before we type: re-check the message's delivery-time
       // precondition. A queue item is decided at enqueue time and delivered an
       // arbitrary interval later, and the inbox nudge is only worth sending if
       // there is still something in the inbox — the agent routinely drains it in
       // the very turn the nudge was queued from. Stale ones are DROPPED, not
       // deferred, so they cannot park at the queue head and starve the rest.
-      if (await checkPrecondition(next, () => window.cth.hiveInbox(srcId)) === 'drop') {
-        removeQueuedMessage(srcId, next.id);
+      if (checkSession(next, target.ptyId) === 'drop' || await checkPrecondition(next, () => window.cth.hiveInbox(srcId)) === 'drop') {
+        dropQueuedMessage(next.id);
         return { sent: false };
       }
       // A nudge queued before closing time started (or ended) carries the wrong
       // text, and one for a worker that has since ACKed must not wake it.
       let text = next.instruction ?? next.text;
+      if (!(await allowCompactionDelivery(text, target.id, window.cth.hiveCanCompact))) {
+        return held('busy');
+      }
       let bossNudgeIds: string[] | undefined;
+      // Card 2396: the digest lines this nudge types; main removes them only once the nudge is acknowledged.
+      let bossDigestShown: string[] = [];
+      let bossDigest: string[] = [];
       if (isInboxNudge(next.text) || isWorkStartPrompt(next.text)) {
         const mode = await window.cth.hiveWakeMode(target.id).catch(() => 'normal' as const);
         const pending = target.isGod && isInboxNudge(next.text) || mode === 'closing'
@@ -1064,30 +1206,54 @@ export function useHive(config: HarnessConfig | null): void {
         if (target.isGod && isInboxNudge(next.text) && mode !== 'skip') {
           const batch = bossInboxBatch.current.inspect(pending, Date.now(), bossInboxConfig.current, { closing: mode === 'closing' });
           if (!batch.due) {
-            removeQueuedMessage(srcId, next.id);
-            return { sent: false };
+            dropQueuedMessage(next.id);
+            return held('bossBatch');
           }
           bossNudgeIds = batch.ids;
-          text = inboxNudgeText(batch.ids, 'boss', mode === 'closing');
+          // Card 2396: the FYI mail the harness filed for the Boss rides this nudge as digest lines.
+          const digest = await window.cth.hiveBossDigest().catch(() => [] as string[]);
+          bossDigest = digest;
+          text = inboxNudgeText(batch.ids, 'boss', mode === 'closing', digest);
+          bossDigestShown = bossDigestNudgeLines(digest);
         }
         const ids = pending.map((m) => m.id).filter(Boolean);
         const resolved = nudgeForWakeMode(text, mode, ids, target.isGod ? 'boss' : 'worker');
         if (resolved === null) {
-          removeQueuedMessage(srcId, next.id);
+          dropQueuedMessage(next.id);
           delete nudged.current[target.id];
           console.log('[closing-time] dropped queued', isInboxNudge(next.text) ? 'inbox nudge for acked' : 'work prompt for', target.id);
           return { sent: false };
         }
+        // A rebuilt nudge no longer carries the digest lines, so none are taken.
+        if (resolved !== text) bossDigestShown = [];
         text = resolved;
         // A worker whose session drifted off its allowed models is closed instead, and
         // its mail wakes it fresh on one; the fresh session reads its inbox itself.
         if (!target.isGod) {
           const check = await window.cth.hiveModelCheck(target.id).catch(() => ({ closed: false }));
           if (check.closed) {
-            removeQueuedMessage(srcId, next.id);
+            dropQueuedMessage(next.id);
             delete nudged.current[target.id];
             return { sent: false };
           }
+        }
+      }
+      // Card snip-20261207-151431: name only the ids no earlier nudge (watchdog or renderer)
+      // or the session's start message named; with none left, this nudge is a repeat.
+      if (isInboxNudge(next.text) && !wrap) {
+        const closing = (await window.cth.hiveWakeMode(target.id).catch(() => 'normal' as const)) === 'closing';
+        const ids = bossNudgeIds ?? liveWakeIds(await window.cth.hiveInbox(srcId));
+        if (useStore.getState().messageQueues[srcId]?.[0]?.id !== next.id) return { sent: false };
+        const claimed = await window.cth.hiveClaimNudgeIds(target.id, ids, closing).catch(() => ids);
+        if (!claimed.length) {
+          dropQueuedMessage(next.id);
+          if (bossNudgeIds) bossInboxBatch.current.acknowledge(bossNudgeIds);
+          console.log('[queue-drain] dropped repeat inbox nudge for', target.id);
+          return { sent: false };
+        }
+        if (claimed.length !== ids.length) {
+          text = inboxNudgeText(claimed, target.isGod ? 'boss' : 'worker', closing, bossDigest);
+          bossDigestShown = target.isGod ? bossDigestNudgeLines(bossDigest) : [];
         }
       }
       // The awaits above can outlast a whole delivery: if the head moved on,
@@ -1099,14 +1265,14 @@ export function useHive(config: HarnessConfig | null): void {
         // the PTY; UI/card surfaces continue to show the readable `text`.
         () => submitToPty(
           target.ptyId!,
-          withStandingGoal(
-            target,
-            wrap ? wrap(next) : text
-          ),
+          wrap ? wrap(next) : text,
           inferAgentProvider(target.command, target.provider)
         ),
         () => {
-          removeQueuedMessage(srcId, next.id);
+          // Stamped in the same step the nudge leaves the queue: a human message that joined
+          // behind it mid-write is head from this instant, and must already see the turn gate.
+          turnGate.current.delivered(target.id, next.text, Date.now());
+          dropQueuedMessage(next.id);
           // Zero the gauge on a DELIVERED /clear — the new session's context
           // isn't known until statusLine fires after the first post-clear
           // response, so leaving it at the old value shows a stale-full bar.
@@ -1120,9 +1286,11 @@ export function useHive(config: HarnessConfig | null): void {
         }
       );
       if (sent) {
+        setQueueHold(target.id, undefined);
         if (bossNudgeIds) {
           bossInboxBatch.current.acknowledge(bossNudgeIds);
           void window.cth.hiveBossNudgeDelivered(target.id, bossNudgeIds).catch(console.error);
+          if (bossDigestShown.length && !wrap) void window.cth.hiveBossDigestDelivered(bossDigestShown).catch(console.error);
         }
         delete sendFailures[next.id];
         return { sent: true, message: next };
@@ -1134,7 +1302,7 @@ export function useHive(config: HarnessConfig | null): void {
       sendFailures[next.id] = attempts;
       if (attempts >= MAX_SEND_ATTEMPTS) {
         delete sendFailures[next.id];
-        removeQueuedMessage(srcId, next.id);
+        dropQueuedMessage(next.id);
         console.warn(
           `[queue-drain] dropping message ${next.id} for ${target.id} after ${attempts} failed pty writes ` +
           `("${next.text.slice(0, 80)}${next.text.length > 80 ? '…' : ''}")`
@@ -1192,10 +1360,25 @@ export function useHive(config: HarnessConfig | null): void {
       const now = Date.now();
 
       for (const a of agents) {
+        turnGate.current.sample(a, now);
         // Same gate as dispatch() — this pre-filter runs first, so relaxing only
         // the one inside dispatch would have changed nothing.
         if (!a.ptyId || !canDeliverToAgent(a.status, ptyQuietMs(a.ptyId, now), QUIESCE_IDLE_MS)) continue;
-        if (!messageQueues[a.id]?.length) continue;
+        if (!messageQueues[a.id]?.length) {
+          const offer = bossCompactDue;
+          if (offer?.agentId !== a.id || offer.ptyId !== a.ptyId || now >= offer.expiresAt || !a.isGod || a.status !== 'idle'
+              || inferAgentProvider(a.command, a.provider) !== 'codex'
+              || deliveryHeldByLimit(limitWaits.current, a.id, false)
+              || (bootGraceUntil.current[a.id] ?? 0) >= now
+              || terminalAutomationBlockFor(a.ptyId, now, true)
+              || now - (lastFlush.current[a.id] ?? 0) < FLUSH_COOLDOWN_MS) continue;
+          void runExclusive(inFlight, a.id, async () => {
+            bossCompactDue = undefined;
+            lastFlush.current[a.id] = now;
+            await window.cth.hiveBossCodexCompact(offer.offerId);
+          }).catch(console.error);
+          continue;
+        }
                 void dispatch(a.id, a).then(({ sent, message }) => {
           if (sent && message?.slack) void ensureSlackCard(message);
           // Write the compact latch only once delivery genuinely happened — see
@@ -1215,9 +1398,13 @@ export function useHive(config: HarnessConfig | null): void {
       debounce = setTimeout(() => { debounce = null; flush(); }, 200);
     };
     const unsub = useStore.subscribe(schedule);
+    const offCompact = window.cth.onBossCodexCompactDue((offer) => {
+      bossCompactDue = offer;
+      schedule();
+    });
     const iv = setInterval(flush, 3000);
     schedule();
-    return () => { unsub(); if (debounce) clearTimeout(debounce); clearInterval(iv); };
+    return () => { unsub(); offCompact(); if (debounce) clearTimeout(debounce); clearInterval(iv); };
   }, [config?.onboardingComplete]);
 
   // 5) Pipe inbound Slack messages into Michael's queue. The main-process Slack
@@ -1321,6 +1508,9 @@ export function useHive(config: HarnessConfig | null): void {
     const offArchive = window.cth.onHiveAgentArchived?.((e) => {
       if (e?.id) useStore.getState().archiveAgent(e.id);
     });
+    const offUnarchive = window.cth.onHiveAgentUnarchived?.((e) => {
+      if (e?.id) useStore.getState().reopenArchivedAgent(e.id);
+    });
     const offAgentConfig = window.cth.onHiveAgentConfigChanged?.((e) => {
       if (!Array.isArray(e?.patches)) return;
       const { updateAgent } = useStore.getState();
@@ -1333,21 +1523,7 @@ export function useHive(config: HarnessConfig | null): void {
         });
       }
     });
-    return () => { offSpawn?.(); offArchive?.(); offAgentConfig?.(); };
-  }, [config?.onboardingComplete]);
-
-  // 5c) v0.3.4 voice bridge: main stages queue insertions (clear_context) and
-  //     pushes them here, so delivery rides EVERY existing gate — idle-only,
-  //     boot grace, draft/picker safety, auto-delivery pause. Main owns the
-  //     confirm policy; this is just the enqueue.
-  useEffect(() => {
-    if (!config?.onboardingComplete) return;
-    return window.cth.onRealtimeEnqueue?.((evt) => {
-      if (!evt?.agentId || typeof evt.text !== 'string' || !evt.text.trim()) return;
-      const { agents, enqueueMessage } = useStore.getState();
-      if (!agents.some((a) => a.id === evt.agentId)) return;
-      enqueueMessage(evt.agentId, evt.text.trim());
-    });
+    return () => { offSpawn?.(); offArchive?.(); offUnarchive?.(); offAgentConfig?.(); };
   }, [config?.onboardingComplete]);
 
   // 6) CONTEXT TRIGGERS (compact / clear). Main decides WHEN — cadence, and which
@@ -1360,11 +1536,12 @@ export function useHive(config: HarnessConfig | null): void {
   useEffect(() => {
     if (!config?.onboardingComplete) return;
 
-       const fire = (action: 'compact' | 'clear', rule: ContextRule): void => {
-      const { agents, messageQueues, enqueueMessage } = useStore.getState();
+    const fire = async (action: 'compact' | 'clear', rule: ContextRule, targetAgentId?: string, legacy = false): Promise<void> => {
+      const { agents, enqueueMessage } = useStore.getState();
       const now = Date.now();
       for (const a of agents) {
         if (!a.ptyId) continue;
+        if (targetAgentId && a.id !== targetAgentId) continue;
         // Gate #109-2: don't enqueue a context command for an agent that cannot
         // currently receive one (e.g. god 'blocked' on a human prompt). Enqueuing
         // anyway left a stuck /compact at the head of the queue that dedupe then
@@ -1373,43 +1550,33 @@ export function useHive(config: HarnessConfig | null): void {
         // command is never queued in a state the drain would refuse to deliver.
         if (!canDeliverToAgent(a.status, ptyQuietMs(a.ptyId, now), QUIESCE_IDLE_MS)) continue;
         const provider = inferAgentProvider(a.command, a.provider);
+        // Exact Codex Boss budgets use the completed-rollout boundary. The
+        // parameterless alias must never substitute the default percentage.
+        if (action === 'compact' && a.isGod && provider === 'codex' && (legacy || hasExactBossBudget(rule))) continue;
         const command = action === 'clear'
           ? clearCommandForProvider(provider, rule.message)
           : compactionCommandForProvider(provider, a.isGod ? bossCompactionFocus(rule.message) : rule.message);
         // No trustworthy command for this CLI (Crush's palette-only TUI, Copilot's
         // print mode, an unknown custom binary) — leave its terminal alone.
         if (!command) continue;
-        if (!passesContextPressure(a, rule)) continue;
+        const localOnly = Array.isArray(localOnlyAgentsRef.current) && localOnlyAgentsRef.current.includes(a.id);
+        if (!passesContextPressure({ ...a, localOnly }, rule)) continue;
+        if (action === 'compact' && !(await allowCompactionDelivery(command, a.id, window.cth.hiveCanCompact))) {
+          continue;
+        }
+        const live = useStore.getState();
+        const currentAgent = live.agents.find((x) => x.id === a.id);
+        if (!currentAgent?.ptyId || currentAgent.ptyId !== a.ptyId) continue;
         const verb = command.trimStart().split(/\s+/)[0];
-        const queued = messageQueues[a.id] ?? [];
+        const queued = live.messageQueues[a.id] ?? [];
         if (queued.some((m) => m.text.trimStart().startsWith(verb))) continue;
-        // The latch, compact only. `used` reaches this gate from Claude's status
-        // line, which only reports after an API call. A /compact on an agent that
-        // has done nothing since the last one makes no call at all — Claude refuses
-        // it locally with "Not enough messages to compact" — so the count stays
-        // byte-identical and the pressure gate passes on the same number the next
-        // cycle, and the next. Seen in the wild: /compact every hour for 15 straight
-        // hours at exactly 400958 tokens, then 11 more at exactly 221772, each a
-        // no-op the agent still had to read and answer. Higher thresholds make it
-        // rarer, not absent: any agent parked above its bar repeats forever.
-        //
-        // So remember the count at the last compact queued and skip while it is
-        // byte-identical. Deliberately equality and not "hasn't grown": the rule's
-        // thresholds own that decision, and an agent still above them deserves its
-        // /compact whether the count moved up or down. A frozen count is the one
-        // state those thresholds cannot reason about, because nothing they could do
-        // would ever change it. /clear needs no equivalent — the queue drain zeroes
-        // the store reading when it lands.
-               const used = a.contextTokens ?? 0;
+        const used = currentAgent.contextTokens ?? 0;
         if (action === 'compact' && lastCompactUsed.current[a.id] === used) continue;
-        // The latch is written at successful DELIVERY (see the flush() dispatch
-        // callback below), not here. Writing it at enqueue time recorded
-        // "already compacted at N tokens" for a compaction that might never
-        // actually happen — e.g. blocked by the gate just above, or a failed
-        // send — silently latching out every future attempt at that count.
-        // compactUsed rides on the queued message so the delivery site knows
-        // which count to latch.
-        enqueueMessage(a.id, command, action === 'compact' ? { compactUsed: used } : undefined);
+        enqueueMessage(
+          a.id,
+          command,
+          action === 'compact' ? { compactUsed: used, forPtyId: a.ptyId } : { forPtyId: a.ptyId }
+        );
       }
     };
 
@@ -1417,11 +1584,11 @@ export function useHive(config: HarnessConfig | null): void {
     // that emits it; access it defensively so this lands independently of that.
     const off = (window.cth as unknown as {
       onContextTrigger?: (
-        cb: (p: { action: 'compact' | 'clear'; rule: ContextRule }) => void
+        cb: (p: { action: 'compact' | 'clear'; rule: ContextRule; agentId?: string }) => void
       ) => () => void;
     }).onContextTrigger?.((p) => {
       if (!p?.rule) return;
-      fire(p.action === 'clear' ? 'clear' : 'compact', p.rule);
+      void fire(p.action === 'clear' ? 'clear' : 'compact', p.rule, p.agentId);
     });
 
     // LEGACY fallback: main still emits the old parameterless auto-compact until
@@ -1429,7 +1596,7 @@ export function useHive(config: HarnessConfig | null): void {
     // continuous across that landing. Harmless if both fire — the dedupe above
     // drops the duplicate.
     const offLegacy = window.cth.onAutoCompact(
-      () => fire('compact', DEFAULT_CONTEXT_TRIGGER.compact)
+      () => { void fire('compact', DEFAULT_CONTEXT_TRIGGER.compact, undefined, true); }
     );
 
     return () => { off?.(); offLegacy?.(); };
@@ -1448,6 +1615,9 @@ export function useHive(config: HarnessConfig | null): void {
     // Skip an id we revived (or are mid-reviving) within this window — coalesces
     // a resume + unlock that arrive back-to-back (main also coalesces on its side).
     const REVIVE_DEBOUNCE_MS = 8000;
+    let cancelled = false;
+    const retryTimers = new Map<string, ReturnType<typeof setTimeout>>();
+    const holdAttempts = new Map<string, number>();
 
     const revive = async (deadId: string): Promise<void> => {
       const now = Date.now();
@@ -1455,7 +1625,7 @@ export function useHive(config: HarnessConfig | null): void {
       reviving.current[deadId] = now; // claim BEFORE any await so re-entry can't double-spawn
       // Only respawn a PTY we actually own; never touch an unknown/healthy id.
       const a = useStore.getState().agents.find((x) => x.ptyId === deadId);
-      if (!a) return;
+      if (!a) { delete reviving.current[deadId]; return; } // the agent vanished: free the stamp so a later revive is not blocked
       try {
         const cfg = await window.cth.getConfig();
         // Isolated agents run inside their worktree (a.cwd is the base repo); re-enter
@@ -1497,8 +1667,36 @@ export function useHive(config: HarnessConfig | null): void {
           hive
         });
         if (res.ok) {
+          holdAttempts.delete(deadId);
           reviving.current[deadId] = Date.now(); // re-stamp so the debounce covers the spawn
-          useStore.getState().updateAgent(a.id, { status: 'idle', action: 'revived after sleep' });
+          const launched = res.engine;
+          useStore.getState().updateAgent(a.id, {
+            ...(launched ? { ...launched, command: buildSpawnCommand(cfg, launched.model, launched.provider) } : {}),
+            status: 'idle', action: 'revived after sleep'
+          });
+          // Main sends a kickoff only to a fresh session or a boot resume (resultKickoff).
+          if (launched && res.kickoff) useStore.getState().enqueueMessage(a.id, res.kickoff);
+        } else if (res.held) {
+          // Boss PTY respawn is held while its headless SDK wake runs; schedule a retry without logging a failure alarm.
+          const attempt = holdAttempts.get(deadId) ?? 0;
+          holdAttempts.set(deadId, attempt + 1);
+          const delay = bossHoldRetryDelay(attempt);
+          if (delay === null) {
+            // Bound spent: one visible notice on the tile, then stop; the debounce stamp clears so a later power:resume can try again.
+            holdAttempts.delete(deadId);
+            delete reviving.current[deadId];
+            useStore.getState().updateAgent(a.id, { action: BOSS_HOLD_GAVE_UP_NOTE });
+            return;
+          }
+          reviving.current[deadId] = Date.now();
+          const prev = retryTimers.get(deadId);
+          if (prev) clearTimeout(prev);
+          retryTimers.set(deadId, setTimeout(() => {
+            retryTimers.delete(deadId);
+            if (cancelled) return;
+            delete reviving.current[deadId];
+            void revive(deadId);
+          }, delay));
         } else {
           delete reviving.current[deadId]; // let a later power:resume retry it
           console.error('[autorevive] respawn failed for', a.id, res.error);
@@ -1509,10 +1707,16 @@ export function useHive(config: HarnessConfig | null): void {
       }
     };
 
-    return window.cth.onPowerResume?.((e) => {
+    const off = window.cth.onPowerResume?.((e) => {
       const dead = Array.isArray(e?.dead) ? e.dead : [];
       if (!dead.length) return; // healthy wake — nothing wedged, no-op
       for (const id of dead) void revive(id);
     });
+    return () => {
+      cancelled = true;
+      off?.();
+      for (const timer of retryTimers.values()) clearTimeout(timer);
+      retryTimers.clear();
+    };
   }, [config?.onboardingComplete]);
 }

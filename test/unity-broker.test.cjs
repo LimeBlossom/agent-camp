@@ -1,4 +1,5 @@
 'use strict';
+const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -31,9 +32,12 @@ const {
   resolveProjectInWorkspace,
   unityEditorFor,
   unityUserDirs,
+  unityLogProblem,
+  readLogTail,
   playerPrefsDir,
   unityResultsBase,
-  testRunProblem
+  testRunProblem,
+  UNITY_HELPER_REAP_SLACK_SEC
 } = loadTs('src/main/unityBroker.ts');
 
 function tmp(prefix) { return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix))); }
@@ -60,6 +64,23 @@ test('a project inside cwd or an extra folder is accepted as its real path', (t)
   assert.deepEqual(resolveProjectInWorkspace(path.join(ws, 'Game'), ws, []), { ok: true, value: path.join(ws, 'Game') });
   assert.deepEqual(resolveProjectInWorkspace('Game', ws, []), { ok: true, value: path.join(ws, 'Game') }, 'relative resolves against cwd');
   assert.deepEqual(resolveProjectInWorkspace(path.join(extra, 'Other'), ws, [extra]), { ok: true, value: path.join(extra, 'Other') });
+});
+
+test('a card clone under the agent scratch is accepted even when the registry cwd is stale; other paths stay refused', { skip: process.platform !== 'linux' }, async (t) => {
+  const scratch = tmp('md-unity-scratch-');
+  const stale = tmp('md-unity-stale-');
+  const outside = tmp('md-unity-out-');
+  t.after(() => { for (const d of [scratch, stale, outside]) fs.rmSync(d, { recursive: true, force: true }); });
+  const h = harness(t, { cwd: stale, resultsRoot: () => scratch });
+  const clone = unityProject(path.join(scratch, 'a1', 'ChillSeekers-clone'));
+  const ok = await h.broker.handle('a1', h.request('clone.json', { project: clone }));
+  assert.doesNotMatch(ok.result.reason ?? '', /outside this agent's workspace/);
+  assert.equal(ok.result.ok, true);
+  const bad = await h.broker.handle('a1', h.request('out.json', { project: unityProject(path.join(outside, 'Game')) }));
+  assert.equal(bad.result.ok, false);
+  assert.match(bad.result.reason, /outside this agent's workspace/);
+  const otherAgent = unityProject(path.join(scratch, 'a2', 'Game'));
+  assert.match((await h.broker.handle('a1', h.request('other.json', { project: otherAgent }))).result.reason, /outside this agent's workspace/);
 });
 
 test('a symlink out of the workspace, a ".." escape and a missing folder are refused', (t) => {
@@ -103,9 +124,9 @@ test('args: allowlisted flags pass, -testResults is forced into the results fold
   assert.deepEqual(buildUnityArgs(undefined, rd), { ok: true, value: [] });
   assert.deepEqual(
     buildUnityArgs(['-runTests', '-testPlatform', 'EditMode', '-testFilter', 'Foo.Bar', '-testCategory', 'Fast',
-      '-assemblyNames', 'Game.Tests', '-buildTarget', 'Linux64', '-nographics', '-quit'], rd).value,
+      '-assemblyNames', 'Game.Tests', '-buildTarget', 'Linux64', '-quit'], rd).value,
     ['-runTests', '-testPlatform', 'EditMode', '-testFilter', 'Foo.Bar', '-testCategory', 'Fast',
-      '-assemblyNames', 'Game.Tests', '-buildTarget', 'Linux64', '-nographics', '-quit']);
+      '-assemblyNames', 'Game.Tests', '-buildTarget', 'Linux64', '-quit']);
   assert.deepEqual(buildUnityArgs(['-testResults', '/etc/evil.xml'], rd).value, ['-testResults', path.join(rd, 'evil.xml')]);
   assert.deepEqual(buildUnityArgs(['-testResults', '../../x/../r.xml'], rd).value, ['-testResults', path.join(rd, 'r.xml')]);
   assert.deepEqual(buildUnityArgs(['-testResults', '-quit'], rd).value, ['-testResults', path.join(rd, 'test-results.xml'), '-quit']);
@@ -167,7 +188,8 @@ test('a running Unity on the project, or a lock file while Unity runs, makes the
   fs.mkdirSync(path.join(proj, 'Temp'));
   fs.writeFileSync(path.join(proj, 'Temp', 'UnityLockfile'), '');
   const other = [{ pid: 12, projectPath: '/other' }];
-  assert.match(projectBusyReason(proj, other), /UnityLockfile exists/);
+  assert.equal(projectBusyReason(proj, other), null, 'a stale lock beside an unrelated, identified Unity is not busy');
+  assert.match(projectBusyReason(proj, [{ pid: 14 }]), /UnityLockfile exists/, 'an unidentified Unity might hold it');
   assert.equal(projectBusyReason(proj, []), null, 'a stale lock with no Unity alive is not busy');
   assert.equal(fs.existsSync(path.join(proj, 'Temp', 'UnityLockfile')), true, 'the lock file is never deleted');
 });
@@ -179,13 +201,137 @@ test('bwrap argv binds only the project, results and Unity user dirs writable', 
   });
   const binds = [];
   for (let i = 0; i < argv.length; i++) if (argv[i] === '--bind') binds.push(argv[i + 1]);
-  assert.deepEqual(binds, ['/tmp/.X11-unix/X7', '/p', '/r', '/home/u/.config/unity3d', '/home/u/.local/share/unity3d', '/home/u/.cache/unity3d']);
+  assert.deepEqual(binds, ['/tmp/.X11-unix/X7', '/p', '/r', '/home/u/.config/unity3d', '/home/u/.local/share/unity3d', '/home/u/.cache/unity3d', '/home/u/.cache/Unity']);
   assert.deepEqual(argv.slice(0, 4), ['--ro-bind', '/', '/', '--dev']);
-  assert.ok(argv.includes('--die-with-parent'));
+  assert.ok(!argv.includes('--die-with-parent'), 'a run outlives a Camp restart; the next broker adopts it (card 2417)');
   assert.ok(argv.includes('--unshare-net'));
   assert.ok(!argv.includes('/tmp/.X11-unix'), 'never the whole socket directory');
   assert.deepEqual(argv.slice(argv.indexOf('--') + 1), ['/U', '-batchmode']);
   assert.equal(unityUserDirs('/home/u', false)[2], '/home/u/.cache');
+});
+
+test('the package cache ~/.cache/Unity is writable in the sandbox, not the whole ~/.cache', () => {
+  const argv = bwrapArgv({
+    project: '/p', resultsDir: '/r', userDirs: unityUserDirs('/home/u', true),
+    gpuNodes: [], x11Socket: null, unshareNet: true, command: ['/U']
+  });
+  const i = argv.indexOf('/home/u/.cache/Unity');
+  assert.deepEqual(argv.slice(i - 1, i + 2), ['--bind', '/home/u/.cache/Unity', '/home/u/.cache/Unity']);
+  assert.deepEqual(unityUserDirs('/home/u', true).filter((d) => d === '/home/u/.cache'), []);
+  assert.ok(argv.includes('--unshare-net'), 'the network namespace stays closed');
+});
+
+const LOG_FIXTURES = path.join(__dirname, 'fixtures', 'unity-logs');
+const fixtureLog = (name) => fs.readFileSync(path.join(LOG_FIXTURES, name), 'utf8');
+
+test('unityLogProblem: the EROFS package cache log names the cache path and is an environment failure', () => {
+  const p = unityLogProblem(fixtureLog('erofs-2026-12-02.log'));
+  assert.equal(p.environment, true);
+  assert.match(p.reason, /^package cache not writable: \/home\/user\/\.cache\/Unity\/upm\/db; packages cannot resolve in the sandbox/);
+  assert.ok(!p.reason.includes('\n'), 'one line');
+});
+
+test('unityLogProblem: a package resolve that hits EROFS on a cache outside ~/.cache/Unity is still the environment cache cause', () => {
+  const p = unityLogProblem('Failed to resolve packages: EROFS ... access /data/upm/db', 1);
+  assert.equal(p.environment, true);
+  assert.match(p.reason, /^package cache not writable: \/data\/upm\/db; packages cannot resolve in the sandbox$/);
+});
+
+test('unityLogProblem: the packages.unity.com ENOTFOUND log names the registry and is an environment failure', () => {
+  const p = unityLogProblem(fixtureLog('enotfound-2026-12-02.log'));
+  assert.equal(p.environment, true);
+  assert.match(p.reason, /^package registry unreachable: cannot connect to packages\.unity\.com \(ENOTFOUND\)/);
+});
+
+test('unityLogProblem: compile errors name the first three file:line errors and are not environment failures', () => {
+  const p = unityLogProblem(fixtureLog('cs-2026-12-02.log'));
+  assert.equal(p.environment, false);
+  assert.match(p.reason, /^compile errors: 9 total; first: Assets\/_Project\/Editor\/LavaRemainingPlayCameraCapture\.cs:172 error CS0103: The name 'Gait'/);
+  assert.equal(p.reason.split('; ').length >= 3, true);
+});
+
+test('unityLogProblem: benign sandbox noise and clean logs are not a cause', () => {
+  assert.equal(unityLogProblem('GetLocalIP: Error during connect: Network is unreachable\nmain menu loaded\n'), null);
+  assert.equal(unityLogProblem(''), null);
+});
+
+const EXIT_ONE_TAIL = '[ExitDontLaunchBugReporter] Exiting without the bug reporter. Application will exit with return code 1\n';
+
+test('unityLogProblem: an EROFS on a path outside the Unity package cache is not a sandbox cause', () => {
+  assert.equal(unityLogProblem(`Failed to resolve packages: EROFS: read-only file system, access '/tmp/x'\n${EXIT_ONE_TAIL}`, 1), null);
+});
+
+test('unityLogProblem: the Cache is unavailable line is a package cache failure wherever the cache is', () => {
+  const p = unityLogProblem(`Failed to resolve packages: Cache is unavailable: cannot write to cache directory [/var/cache/upm]\n${EXIT_ONE_TAIL}`, 1);
+  assert.equal(p.environment, true);
+  assert.match(p.reason, /^package cache not writable: \/var\/cache\/upm;/);
+});
+
+test('unityLogProblem: a Cannot connect line outside package resolution is not a sandbox cause', () => {
+  assert.equal(unityLogProblem(`Connecting: Cannot connect to 'localhost:5432' (error code: ECONNREFUSED)\n${EXIT_ONE_TAIL}`, 1), null);
+});
+
+test('unityLogProblem: a non-fatal package Cannot connect line does not hide the compile errors', () => {
+  const log = `  com.unity.ide.rider: Cannot connect to 'packages.unity.com' (error code: ENOTFOUND)\n${fixtureLog('cs-2026-12-02.log')}`;
+  const p = unityLogProblem(log, 1);
+  assert.equal(p.environment, false);
+  assert.match(p.reason, /^compile errors: 9 total; first: Assets\/_Project\/Editor\/LavaRemainingPlayCameraCapture\.cs:172 error CS0103/);
+});
+
+test('unityLogProblem: a run whose tests failed (exit 2) is not classified from a stale early cause', () => {
+  assert.equal(unityLogProblem(fixtureLog('erofs-2026-12-02.log'), 2), null);
+  assert.equal(unityLogProblem(fixtureLog('enotfound-2026-12-02.log'), 2), null);
+});
+
+test('unityLogProblem: no valid licence is a licence failure, not an environment failure', () => {
+  const p = unityLogProblem(`No valid Unity Editor license found for this machine\n${EXIT_ONE_TAIL}`, 1);
+  assert.equal(p.environment, false);
+  assert.match(p.reason, /^licence failure: /);
+});
+
+test('readLogTail: a log longer than the tail keeps only whole lines, so a cut line cannot match', (t) => {
+  const dir = tmp('md-unity-tail-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const f = path.join(dir, 'unity.log');
+  fs.writeFileSync(f, 'Failed to resolve packages: Cache is unavailable: cannot write to cache directory [/x]\n' + 'x'.repeat(9).concat('\n').repeat(120000));
+  const tail = readLogTail(f);
+  const lines = tail.split('\n').slice(0, -1);
+  assert.ok(lines.length > 0);
+  assert.ok(lines.every((l) => l === 'x'.repeat(9)), 'every kept line is whole');
+});
+
+test('readLogTail: a cause that falls before the tail is not reported, so the result is null', (t) => {
+  const dir = tmp('md-unity-tail-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const f = path.join(dir, 'unity.log');
+  fs.writeFileSync(f, `Failed to resolve packages: Cache is unavailable: cannot write to cache directory [/x]\n${'pad line\n'.repeat(80000)}${EXIT_ONE_TAIL}`);
+  assert.equal(unityLogProblem(readLogTail(f), 1), null);
+});
+
+test('readLogTail: a missing log reads as empty, so no cause is named', () => {
+  assert.equal(readLogTail(path.join(os.tmpdir(), 'md-no-such-unity-log.log')), '');
+});
+
+test('an environment failure tells the agent not to resubmit; a compile failure does not', { skip: process.platform !== 'linux' }, async (t) => {
+  const env = harness(t, { unityScript: `#!/bin/sh\ncat ${path.join(LOG_FIXTURES, 'erofs-2026-12-02.log')} > "$6"\nexit 1\n` });
+  await runTests(env, 'z7', ['-quit']);
+  const envNote = env.notes.find((n) => /unity\] z7|z7/.test(n.subject) || /z7/.test(n.body));
+  assert.ok(envNote, 'the agent is notified');
+  assert.match(envNote.body, /Sandbox environment failure, not a problem in your code: report it to the Boss; do not resubmit/);
+
+  const code = harness(t, { unityScript: `#!/bin/sh\ncat ${path.join(LOG_FIXTURES, 'cs-2026-12-02.log')} > "$6"\nexit 1\n` });
+  await runTests(code, 'z8', ['-quit']);
+  const codeNote = code.notes.find((n) => /z8/.test(n.subject) || /z8/.test(n.body));
+  assert.ok(codeNote, 'the agent is notified');
+  assert.doesNotMatch(codeNote.body, /Sandbox environment failure/);
+});
+
+test('a run whose log shows the EROFS cache failure reports that cause, marked environment', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: `#!/bin/sh\ncat ${path.join(LOG_FIXTURES, 'erofs-2026-12-02.log')} > "$6"\nexit 1\n` });
+  const r = await runTests(h, 'z6', ['-quit']);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /^package cache not writable/);
+  assert.equal(r.environment, true);
 });
 
 test('bwrap argv covers the sound-server sockets so Unity plays no audio', () => {
@@ -205,8 +351,10 @@ test('bwrap argv covers the sound-server sockets so Unity plays no audio', () =>
 
 // End-to-end through handle() with a stand-in bwrap (runs the command after `--`) and a
 // stand-in Unity, so the queue, results, archive, inbox and log paths run for real.
-function harness(t, { unity = true, unityScript, displayError, resultsRoot, journal } = {}) {
+function harness(t, { unity = true, unityScript, displayError, resultsRoot, journal, assets, cwd } = {}) {
   const displays = { started: 0, stopped: 0 };
+  const watched = [];
+  const reapAts = [];
   const home = tmp('md-unity-e2e-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const hive = path.join(home, 'hive');
@@ -221,9 +369,9 @@ function harness(t, { unity = true, unityScript, displayError, resultsRoot, jour
   fs.writeFileSync(bin, unityScript ?? '#!/bin/sh\necho "fake unity $* DISPLAY=$DISPLAY XAUTHORITY=$XAUTHORITY" > "$6"\necho png > "$MD_UNITY_OUT/shot.png"\nexit 0\n', { mode: 0o755 });
   const notes = [];
   const logs = [];
-  const broker = new UnityBroker({
+  const broker = new UnityBroker(withFixedMemory({
     hiveRoot: () => hive,
-    agent: (id) => (id === 'a1' ? { unity, cwd: ws, extraDirs: [] } : null),
+    agent: (id) => (id === 'a1' ? { unity, cwd: cwd ?? ws, extraDirs: [] } : null),
     notify: (id, subject, body) => notes.push({ id, subject, body }),
     log: (e) => logs.push(e),
     editorRoot: () => path.join(home, 'Editor'),
@@ -233,19 +381,20 @@ function harness(t, { unity = true, unityScript, displayError, resultsRoot, jour
     killGraceSec: 1,
     agentCooldownSec: () => 0,
     unityProcesses: () => [],
+    ...(assets ? { gitignoredAssets: () => assets } : {}),
     ...(journal ? { earlyoomJournal: journal } : {}),
     startDisplay: async () => {
       if (displayError) return { error: displayError };
       displays.started++;
-      return { display: 42, socket: '/nonexistent/X42', stop: async () => { displays.stopped++; } };
+      return { display: 42, socket: '/nonexistent/X42', stop: async () => { displays.stopped++; }, watch: (pgid, reapAtMs) => { watched.push(pgid); reapAts.push(reapAtMs); } };
     }
-  });
+  }));
   const request = (name, body) => {
     const f = path.join(queue, name);
     fs.writeFileSync(f, JSON.stringify(body));
     return f;
   };
-  return { home, hive, ws, proj, queue, broker, notes, logs, request, displays };
+  return { home, hive, ws, proj, queue, broker, notes, logs, request, displays, watched, reapAts };
 }
 
 test('a valid request runs, lists its outputs, archives to .done and tells the agent', { skip: process.platform !== 'linux' }, async (t) => {
@@ -268,6 +417,44 @@ test('a valid request runs, lists its outputs, archives to .done and tells the a
   assert.equal(h.notes[0].id, 'a1');
   assert.match(h.notes[0].body, /result\.json/);
   assert.deepEqual(h.logs.map((e) => e.kind), ['unity-run-start', 'unity-run']);
+});
+
+test('a run tells its display helper when to reap it without a Camp: owner start + timeout + the slack (card 2481)', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: '#!/bin/sh\ncut -d" " -f5 /proc/$$/stat > "$6"\nexit 0\n' });
+  const out = await h.broker.handle('a1', h.request('reap.json', { project: h.proj, args: ['-quit'], timeoutSec: 120 }));
+  assert.equal(out.status, 'done');
+  const owner = JSON.parse(fs.readFileSync(path.join(h.hive, 'agents', 'a1', 'unity-results', 'reap', 'owner.json'), 'utf8'));
+  assert.equal(owner.timeoutSec, 120);
+  assert.deepEqual(h.reapAts, [owner.startedMs + 120 * 1000 + UNITY_HELPER_REAP_SLACK_SEC * 1000],
+    'the helper reaps only after an adopting Camp would have timed the run out itself');
+});
+
+test('a run names its process group to its display and records its start, timeout and project in owner.json (card 2417)', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: '#!/bin/sh\ncut -d" " -f5 /proc/$$/stat > "$6"\nexit 0\n' });
+  const before = Date.now();
+  const out = await h.broker.handle('a1', h.request('own.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  const resDir = path.join(h.hive, 'agents', 'a1', 'unity-results', 'own');
+  const pgid = Number(fs.readFileSync(path.join(resDir, 'unity.log'), 'utf8').trim());
+  assert.deepEqual(h.watched, [pgid], 'the display helper keeps the display while this group lives');
+  const owner = JSON.parse(fs.readFileSync(path.join(resDir, 'owner.json'), 'utf8'));
+  assert.equal(owner.pid, process.pid);
+  assert.ok(owner.startedMs >= before && owner.startedMs <= Date.now(), JSON.stringify(owner));
+  assert.equal(owner.timeoutSec, 600);
+  assert.equal(owner.project, fs.realpathSync(h.proj));
+});
+
+test('a run with hundreds of frames sends a short notice; result.json keeps every output (card 2395)', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: '#!/bin/sh\nmkdir -p "$MD_UNITY_OUT/frames"\ni=0\nwhile [ $i -lt 300 ]; do echo png > "$MD_UNITY_OUT/frames/f$i.png"; i=$((i+1)); done\necho png > "$MD_UNITY_OUT/shot.png"\nexit 0\n' });
+  const out = await h.broker.handle('a1', h.request('many.json', { project: h.proj, executeMethod: 'ProbeUI.Run', args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  const result = JSON.parse(fs.readFileSync(out.resultPath, 'utf8'));
+  assert.equal(result.outputs.length, 301);
+  assert.equal(h.notes.length, 1);
+  const body = h.notes[0].body;
+  assert.match(body, /frames\/ \(300 files\)/);
+  assert.match(body, /shot\.png/);
+  assert.ok(body.length < 1500, `notice body is ${body.length} chars`);
 });
 
 test('Burst and ILPP pid files are cleared before a run and the run leaves none behind', { skip: process.platform !== 'linux' }, async (t) => {
@@ -336,6 +523,35 @@ test('a run past its timeout has its process group killed', { skip: process.plat
   assert.match(out.result.reason, /timed out after 1s/);
   assert.ok(Date.now() - started < 10000, 'the group died on SIGTERM, well before the sleeps');
   assert.deepEqual(h.displays, { started: 1, stopped: 1 }, 'the display goes down on timeout too');
+});
+
+const LOCKING_UNITY = '#!/bin/sh\nmkdir -p "$(dirname "$0")/x" 2>/dev/null\nfor a in "$@"; do [ "$p" = 1 ] && P="$a" && p=0; [ "$a" = -projectPath ] && p=1; done\nmkdir -p "$P/Temp" && : > "$P/Temp/UnityLockfile"\nsleep 30 &\nsleep 30\n';
+
+test('a timeout kill removes the Temp/UnityLockfile the killed Unity left, and the next run is not refused', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: LOCKING_UNITY });
+  const lock = path.join(h.proj, 'Temp', 'UnityLockfile');
+  const out = await h.broker.handle('a1', h.request('lock-timeout.json', { project: h.proj, timeoutSec: 1 }));
+  assert.match(out.result.reason, /timed out after 1s/);
+  assert.equal(fs.existsSync(lock), false, 'the lock file is gone after the kill');
+});
+
+test('a stall kill removes the Temp/UnityLockfile too', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: LOCKING_UNITY });
+  h.broker.deps.stallMinutes = () => 0.01;
+  h.broker.deps.stallCheckMs = () => 100;
+  const lock = path.join(h.proj, 'Temp', 'UnityLockfile');
+  const out = await h.broker.handle('a1', h.request('lock-stall.json', { project: h.proj, timeoutSec: 60 }));
+  assert.match(out.result.reason, /^stalled/);
+  assert.equal(fs.existsSync(lock), false, 'the lock file is gone after the stall kill');
+});
+
+test('a run that ends on its own leaves a lock file it did not own alone', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: '#!/bin/sh\nexit 0\n' });
+  fs.mkdirSync(path.join(h.proj, 'Temp'), { recursive: true });
+  const lock = path.join(h.proj, 'Temp', 'UnityLockfile');
+  fs.writeFileSync(lock, '');
+  await h.broker.handle('a1', h.request('lock-clean.json', { project: h.proj }));
+  assert.equal(fs.existsSync(lock), true, 'only a kill removes the lock');
 });
 
 test('a second request on a busy project waits in the queue', { skip: process.platform !== 'linux' }, async (t) => {
@@ -671,4 +887,458 @@ test('a broker-launched Unity (and so LightBaker under it) runs at the backgroun
   const io = fs.readFileSync(path.join(resDir, 'ionice.txt'), 'utf8').trim();
   if (io === 'none') { t.diagnostic('ionice unavailable; IO class not checked'); return; }
   assert.match(io, BACKGROUND_PRIORITY.ioClass === 3 ? /^idle/ : new RegExp(`^best-effort: prio ${BACKGROUND_PRIORITY.ioLevel}$`));
+});
+
+// A -runTests run that exits 2 after Unity finished its test run reports the failed counts
+// from its results XML, not "exited with code 2". An environment cause still wins when the run
+// did not finish its tests.
+const { testFailureReason } = loadTs('src/main/unityBroker.ts');
+const TESTS_FAILED_LOG = path.join(LOG_FIXTURES, 'tests-failed-2026-12-05.log');
+const TWO_FAILED_XML = fs.readFileSync(path.join(__dirname, 'fixtures', 'unity-results', 'editmode-two-failed.xml'), 'utf8');
+
+test('testFailureReason names the failed counts and the first failure from results.xml', () => {
+  const dir = tmp('tfr-');
+  fs.writeFileSync(path.join(dir, 'test-results.xml'), TWO_FAILED_XML);
+  assert.equal(testFailureReason(['-runTests', '-quit'], dir),
+    'tests failed: 2 of 3 (1 passed, 0 skipped); first: Ns.Cls.Fails: Expected: 1');
+});
+
+test('testFailureReason is null without a results.xml or without failures', () => {
+  const dir = tmp('tfr-none-');
+  assert.equal(testFailureReason(['-runTests'], dir), null);
+  fs.writeFileSync(path.join(dir, 'test-results.xml'), XML_HEAD + '<test-run total="2" passed="2" failed="0" skipped="0">');
+  assert.equal(testFailureReason(['-runTests'], dir), null);
+  assert.equal(testFailureReason(['-quit'], dir), null);
+});
+
+test('-runTests exiting 2 after its test run reports the failed counts, environment stays false', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: `#!/bin/sh\ncat ${TESTS_FAILED_LOG} > "$6"\ncp ${path.join(__dirname, 'fixtures', 'unity-results', 'editmode-two-failed.xml')} "$MD_UNITY_OUT/test-results.xml"\nexit 2\n` });
+  const r = await runTests(h, 'tf1', RUN_ARGS);
+  assert.equal(r.ok, false);
+  assert.equal(r.exitCode, 2);
+  assert.equal(r.reason, 'tests failed: 2 of 3 (1 passed, 0 skipped); first: Ns.Cls.Fails: Expected: 1', JSON.stringify(r));
+  assert.ok(!r.environment, 'a test failure is not an environment failure');
+});
+
+test('an environment cause still wins: a run that stopped before its tests names the cache', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: `#!/bin/sh\ncat ${path.join(LOG_FIXTURES, 'erofs-2026-12-02.log')} > "$6"\nexit 1\n` });
+  const r = await runTests(h, 'tf2', RUN_ARGS);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /package cache not writable/);
+  assert.equal(r.environment, true);
+});
+
+test('exit 2 without the completed-test line keeps the plain reason', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: `#!/bin/sh\ncat ${path.join(LOG_FIXTURES, 'erofs-2026-12-02.log')} > "$6"\ncp ${path.join(__dirname, 'fixtures', 'unity-results', 'editmode-two-failed.xml')} "$MD_UNITY_OUT/test-results.xml"\nexit 2\n` });
+  const r = await runTests(h, 'tf3', RUN_ARGS);
+  assert.match(r.reason, /Unity exited with code 2; see unity.log/);
+  assert.ok(!r.environment);
+});
+
+// A checkout lacking a listed gitignored folder: the run is refused by name when the main checkout lacks it too,
+// and when the main checkout has it the broker makes the mount point for the run and removes it after.
+test('a listed gitignored folder missing from the main checkout refuses the run by name', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { assets: { source: path.join(os.tmpdir(), 'no-such-main-checkout'), folders: ['Assets/Protofactor'] } });
+  const r = await runTests(h, 'ga1', ['-quit']);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /gitignored asset folder "Assets\/Protofactor" is missing from its main checkout/);
+  assert.equal(fs.existsSync(path.join(h.proj, 'Assets', 'Protofactor')), false, 'no mount point made for a refused run');
+});
+
+test('a listed gitignored folder the main checkout has is mounted for the run and its mount point removed after', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = path.join(tmp('gia-main-'), 'Main');
+  fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
+  fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.fbx.meta'), 'guid: 1\n');
+  // The stand-in bwrap binds nothing, so the broker's mount point is what the run can see: the script reports it.
+  const script = [
+    "#!/bin/sh",
+    "P=''; L=''; prev=''",
+    "for a in \"$@\"; do if [ \"$prev\" = \"-projectPath\" ]; then P=\"$a\"; fi; if [ \"$prev\" = \"-logFile\" ]; then L=\"$a\"; fi; prev=\"$a\"; done",
+    "if [ -d \"$P/Assets/Protofactor\" ]; then echo present > \"$L\"; else echo absent > \"$L\"; fi",
+    "exit 0", ""
+  ].join("\n");
+  const h = harness(t, { assets: { source: main, folders: ['Assets/Protofactor'] }, unityScript: script });
+  const r = await runTests(h, 'ga2', ['-quit']);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(fs.readFileSync(r.logPath, 'utf8').trim(), 'present', 'the run saw the folder');
+  assert.equal(fs.existsSync(path.join(h.proj, 'Assets', 'Protofactor')), false, 'the mount point is removed after the run');
+});
+
+test('a mount point folder the checkout already had (empty) is left in place after the run', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = path.join(tmp('gia-main-'), 'Main');
+  fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
+  fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.fbx.meta'), 'guid: 1\n');
+  const h = harness(t, { assets: { source: main, folders: ['Assets/Protofactor'] } });
+  fs.mkdirSync(path.join(h.proj, 'Assets', 'Protofactor'), { recursive: true });
+  const r = await runTests(h, 'ga3', ['-quit']);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(fs.existsSync(path.join(h.proj, 'Assets', 'Protofactor')), true, 'the checkout\'s own empty folder stays');
+});
+
+test('a mount point made before a later one fails to be made is removed again', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = path.join(tmp('gia-main-'), 'Main');
+  fs.mkdirSync(path.join(main, 'Assets', 'A'), { recursive: true });
+  fs.mkdirSync(path.join(main, 'Assets', 'B', 'C'), { recursive: true });
+  const h = harness(t, { assets: { source: main, folders: ['Assets/A', 'Assets/B/C'] } });
+  fs.mkdirSync(path.join(h.proj, 'Assets'), { recursive: true });
+  fs.writeFileSync(path.join(h.proj, 'Assets', 'B'), 'a file where a folder must go');
+  const r = await runTests(h, 'ga4', ['-quit']);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /could not mount the gitignored assets/);
+  assert.equal(fs.existsSync(path.join(h.proj, 'Assets', 'A')), false, 'the first mount point does not leak');
+});
+
+test('a listed gitignored folder is bound writable (--bind, not --ro-bind) so Unity can rewrite .meta files', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = path.join(tmp('gia-main-rw-'), 'Main');
+  fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
+  fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.fbx.meta'), 'guid: 1\n');
+  const h = harness(t, { assets: { source: main, folders: ['Assets/Protofactor'] } });
+  const argvLog = path.join(h.home, 'bwrap-argv.txt');
+  fs.writeFileSync(path.join(h.home, 'bwrap'),
+    `#!/bin/sh\nprintf '%s\\n' "$@" > "${argvLog}"\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n`,
+    { mode: 0o755 });
+  const r = await runTests(h, 'ga-rw', ['-quit']);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const argv = fs.readFileSync(argvLog, 'utf8').trim().split('\n');
+  const src = path.join(main, 'Assets', 'Protofactor');
+  const dst = path.join(h.proj, 'Assets', 'Protofactor');
+  const i = argv.indexOf(src);
+  assert.ok(i > 0, `expected ${src} in bwrap argv: ${argv.join(' ')}`);
+  assert.deepEqual(argv.slice(i - 1, i + 2), ['--bind', src, dst], 'gitignored asset folder must be bound writable (--bind)');
+});
+
+function multiCloneHarness(t, { unityScript, gitignoredAssets, unityProcesses }) {
+  const home = tmp('md-unity-multi-');
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const hive = path.join(home, 'hive');
+  const ws = path.join(home, 'ws');
+  fs.mkdirSync(ws, { recursive: true });
+  const bwrap = path.join(home, 'bwrap');
+  fs.writeFileSync(bwrap, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+  const bin = path.join(home, 'Editor', '6000.3.11f1', 'Editor', 'Unity');
+  fs.mkdirSync(path.dirname(bin), { recursive: true });
+  fs.writeFileSync(bin, unityScript ?? '#!/bin/sh\nsleep 0.4\nexit 0\n', { mode: 0o755 });
+  const notes = [];
+  const broker = new UnityBroker(withFixedMemory({
+    hiveRoot: () => hive,
+    agent: (id) => ({ unity: true, cwd: ws, extraDirs: [] }),
+    notify: (id, subject, body) => notes.push({ id, subject, body }),
+    log: () => {},
+    editorRoot: () => path.join(home, 'Editor'),
+    bwrapPath: bwrap,
+    home: path.join(home, 'userhome'),
+    killGraceSec: 1,
+    maxConcurrent: () => 2,
+    agentCooldownSec: () => 0,
+    unityProcesses: unityProcesses ?? (() => []),
+    gitignoredAssets,
+    startDisplay: async () => ({ display: 42, socket: '/nonexistent/X42', stop: async () => {} })
+  }));
+  const request = (agentId, name, body) => {
+    const q = path.join(hive, 'agents', agentId, 'unity-requests');
+    fs.mkdirSync(q, { recursive: true });
+    const f = path.join(q, name);
+    fs.writeFileSync(f, JSON.stringify(body));
+    return f;
+  };
+  const preflightRequest = (name, body) => {
+    const q = path.join(hive, 'unity-preflight', 'requests');
+    fs.mkdirSync(q, { recursive: true });
+    const f = path.join(q, name);
+    fs.writeFileSync(f, JSON.stringify(body));
+    return f;
+  };
+  return { home, hive, ws, broker, notes, request, preflightRequest };
+}
+
+test('two clones mounting gitignored assets from the same source are serialized; different sources still run together', { skip: process.platform !== 'linux' }, async (t) => {
+  const main1 = path.join(tmp('gia-src1-'), 'Main1');
+  const main2 = path.join(tmp('gia-src2-'), 'Main2');
+  fs.mkdirSync(path.join(main1, 'Assets', 'Protofactor'), { recursive: true });
+  fs.mkdirSync(path.join(main2, 'Assets', 'Protofactor'), { recursive: true });
+  fs.writeFileSync(path.join(main1, 'Assets', 'Protofactor', 'a.meta'), '1\n');
+  fs.writeFileSync(path.join(main2, 'Assets', 'Protofactor', 'b.meta'), '2\n');
+  const h = multiCloneHarness(t, {
+    gitignoredAssets: (p) => (p.endsWith('Clone3')
+      ? { source: main2, folders: ['Assets/Protofactor'] }
+      : { source: main1, folders: ['Assets/Protofactor'] })
+  });
+  const clone1 = unityProject(path.join(h.ws, 'Clone1'));
+  const clone2 = unityProject(path.join(h.ws, 'Clone2'));
+  const clone3 = unityProject(path.join(h.ws, 'Clone3'));
+
+  const run1 = h.broker.handle('a1', h.request('a1', 'r1.json', { project: clone1, args: ['-quit'] }));
+  const req2 = h.request('a2', 'r2.json', { project: clone2, args: ['-quit'] });
+  const deferred2 = await h.broker.handle('a2', req2);
+  assert.equal(deferred2.status, 'deferred', 'second clone sharing main1 must defer while clone1 runs');
+  assert.equal(fs.existsSync(req2), true, 'deferred request stays in queue');
+
+  const run3 = h.broker.handle('a3', h.request('a3', 'r3.json', { project: clone3, args: ['-quit'] }));
+  const [out1, out3] = await Promise.all([run1, run3]);
+  assert.equal(out1.status, 'done');
+  assert.equal(out1.result.ok, true, JSON.stringify(out1.result));
+  assert.equal(out3.status, 'done', 'clone3 with a different source runs concurrently');
+  assert.equal(out3.result.ok, true, JSON.stringify(out3.result));
+
+  const out2 = await h.broker.handle('a2', req2);
+  assert.equal(out2.status, 'done', 'clone2 starts once clone1 releases main1');
+  assert.equal(out2.result.ok, true, JSON.stringify(out2.result));
+});
+
+test('a run on the main checkout and a run on a clone mounting from it are serialized in both directions', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = multiCloneHarness(t, {
+    gitignoredAssets: (p) => ({ source: mainProj, folders: ['Assets/Protofactor'] })
+  });
+  const mainProj = unityProject(path.join(h.ws, 'Main'));
+  fs.mkdirSync(path.join(mainProj, 'Assets', 'Protofactor'), { recursive: true });
+  fs.writeFileSync(path.join(mainProj, 'Assets', 'Protofactor', 'a.meta'), '1\n');
+  const clone1 = unityProject(path.join(h.ws, 'Clone1'));
+
+  // Direction 1: clone holds mainProj as asset source -> direct run on mainProj defers.
+  const runClone = h.broker.handle('a1', h.request('a1', 'c1.json', { project: clone1, args: ['-quit'] }));
+  const reqMain = h.request('a2', 'm1.json', { project: mainProj, args: ['-quit'] });
+  const defMain = await h.broker.handle('a2', reqMain);
+  assert.equal(defMain.status, 'deferred', 'direct run on main must defer while clone mounts its assets');
+  await runClone;
+  const outMain = await h.broker.handle('a2', reqMain);
+  assert.equal(outMain.status, 'done');
+  assert.equal(outMain.result.ok, true, JSON.stringify(outMain.result));
+
+  // Direction 2: direct run on mainProj -> clone mounting from mainProj defers.
+  const runMain = h.broker.handle('a1', h.request('a1', 'm2.json', { project: mainProj, args: ['-quit'] }));
+  const reqClone = h.request('a2', 'c2.json', { project: clone1, args: ['-quit'] });
+  const defClone = await h.broker.handle('a2', reqClone);
+  assert.equal(defClone.status, 'deferred', 'clone mounting main must defer while main itself runs');
+  await runMain;
+  const outClone = await h.broker.handle('a2', reqClone);
+  assert.equal(outClone.status, 'done');
+  assert.equal(outClone.result.ok, true, JSON.stringify(outClone.result));
+});
+
+test('handlePreflight serializes on the same gitignored asset source and preserves pre-existing empty mount dirs', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = path.join(tmp('gia-pf-main-'), 'Main');
+  fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
+  fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.meta'), '1\n');
+  const h = multiCloneHarness(t, {
+    gitignoredAssets: () => ({ source: main, folders: ['Assets/Protofactor'] })
+  });
+  const clone1 = unityProject(path.join(h.ws, 'Clone1'));
+  const clone2 = unityProject(path.join(h.ws, 'Clone2'));
+  fs.mkdirSync(path.join(clone2, 'Assets', 'Protofactor'), { recursive: true });
+
+  const run1 = h.broker.handle('a1', h.request('a1', 'r1.json', { project: clone1, args: ['-quit'] }));
+  const pfReq = h.preflightRequest('pf1.json', { project: clone2, args: ['-quit'] });
+  const defPf = await h.broker.handlePreflight(pfReq);
+  assert.equal(defPf.status, 'deferred', 'preflight sharing main must defer while agent run holds main');
+  assert.equal(fs.existsSync(pfReq), true, 'deferred preflight request stays in queue');
+  await run1;
+
+  const outPf = await h.broker.handlePreflight(pfReq);
+  assert.equal(outPf.status, 'done');
+  assert.equal(outPf.result.ok, true, JSON.stringify(outPf.result));
+  assert.equal(fs.existsSync(path.join(clone2, 'Assets', 'Protofactor')), true, 'preflight must leave checkout-owned empty folder in place');
+});
+
+test('a preflight holding a gitignored asset source makes an agent run mounting from it wait until it ends (card 2349)', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = path.join(tmp('gia-pf-rev-'), 'Main');
+  fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
+  fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.meta'), '1\n');
+  const h = multiCloneHarness(t, { gitignoredAssets: () => ({ source: main, folders: ['Assets/Protofactor'] }) });
+  const clone1 = unityProject(path.join(h.ws, 'Clone1'));
+  const clone2 = unityProject(path.join(h.ws, 'Clone2'));
+
+  const pf = h.broker.handlePreflight(h.preflightRequest('pf1.json', { project: clone1, args: ['-quit'] }));
+  const req = h.request('a1', 'r1.json', { project: clone2, args: ['-quit'] });
+  const deferred = await h.broker.handle('a1', req);
+  assert.equal(deferred.status, 'deferred', 'agent run sharing main must defer while the preflight holds it');
+  assert.match(deferred.reason, /unity-preflight\/pf1/);
+  assert.equal(fs.existsSync(req), true, 'deferred request stays in queue');
+  const outPf = await pf;
+  assert.equal(outPf.status, 'done');
+
+  const out = await h.broker.handle('a1', req);
+  assert.equal(out.status, 'done', 'the agent run starts once the preflight releases main');
+  assert.equal(out.result.ok, true, JSON.stringify(out.result));
+});
+
+test('a clone run mounting from a source checkout that a Unity editor has open waits with a notice (card 2347)', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = path.join(tmp('gia-src-open-'), 'Main');
+  fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
+  fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.meta'), '1\n');
+  fs.mkdirSync(path.join(main, 'Temp'), { recursive: true });
+  fs.writeFileSync(path.join(main, 'Temp', 'UnityLockfile'), '');
+  let procs = [{ pid: 4242 }];
+  const h = multiCloneHarness(t, {
+    gitignoredAssets: () => ({ source: main, folders: ['Assets/Protofactor'] }),
+    unityProcesses: () => procs
+  });
+  const clone = unityProject(path.join(h.ws, 'Clone1'));
+  const req = h.request('a1', 'r1.json', { project: clone, args: ['-quit'] });
+
+  // A lock file in the source while some Unity runs: the source may be open in an editor.
+  const lockWait = await h.broker.handle('a1', req);
+  assert.equal(lockWait.status, 'deferred', JSON.stringify(lockWait));
+  assert.match(lockWait.reason, /UnityLockfile/);
+  assert.equal(fs.existsSync(req), true, 'deferred request stays in queue');
+  assert.equal(fs.existsSync(path.join(clone, 'Assets', 'Protofactor')), false, 'no mount point made while waiting');
+  assert.equal(h.notes.length, 1, 'the agent is told once why it waits');
+  assert.match(h.notes[0].body, /UnityLockfile/);
+
+  // An editor with the source open, lock file or not.
+  fs.rmSync(path.join(main, 'Temp', 'UnityLockfile'));
+  procs = [{ pid: 4243, projectPath: fs.realpathSync(main) }];
+  const editorWait = await h.broker.handle('a1', req);
+  assert.equal(editorWait.status, 'deferred', JSON.stringify(editorWait));
+  assert.match(editorWait.reason, /pid 4243/);
+
+  procs = [];
+  const out = await h.broker.handle('a1', req);
+  assert.equal(out.status, 'done', 'the run starts once the editor closes the source');
+  assert.equal(out.result.ok, true, JSON.stringify(out.result));
+});
+
+test('makeMountPoints: a mkdir that fails after making a parent leaves no folder the call made (card 2348)', (t) => {
+  const { makeMountPoints } = loadTs('src/main/unityBroker.ts');
+  const root = tmp('mmp-partial-');
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  // The parent is new; the leaf name is longer than NAME_MAX, so mkdir makes the parent and then fails.
+  const dst = path.join(root, 'Assets', 'New', 'x'.repeat(300));
+  assert.throws(() => makeMountPoints([{ src: '/unused', dst }]), /ENAMETOOLONG/);
+  assert.deepEqual(fs.readdirSync(root), [], 'no parent the failed call created is left behind');
+});
+
+// -nographics makes Unity run on a Null GPU device, so rendering tests fail (RenderTexture.Create failed). The broker
+// runs Unity on a private display with the GPU already, so the flag is refused, not forwarded.
+test('args: -nographics is refused with a reason that names the Null device, and never reaches Unity', () => {
+  const r = buildUnityArgs(['-runTests', '-nographics'], '/hive/agents/a/unity-results/r1');
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /-nographics/);
+  assert.match(r.reason, /Null/);
+  assert.match(r.reason, /private display/);
+});
+
+test('a -runTests request carrying -nographics is refused before Unity starts', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: '#!/bin/sh\ntouch "$MD_UNITY_OUT/ran"\nexit 0\n' });
+  const r = await runTests(h, 'ng1', ['-runTests', '-nographics', '-quit']);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /Null/);
+  assert.equal(fs.existsSync(path.join(h.home, 'ran')) || fs.existsSync(path.join(h.hive, 'agents', 'a1', 'unity-results', 'ng1', 'ran')), false, 'Unity ran');
+});
+
+test('the agent prompt no longer offers -nographics', () => {
+  assert.doesNotMatch(unityPromptText('/q', '/r'), /-nographics/);
+  assert.match(unityPromptText('/q', '/r'), /args: -runTests\/-quit/);
+});
+
+// PlayMode -runTests on com.unity.test-framework below 1.4 hangs silently (ChillSeekers, 1.1.33).
+// The broker refuses it up front and points at the executeMethod PlayMode harness instead.
+const { playModeRefusal } = loadTs('src/main/unityBroker.ts');
+function projectWithFramework({ lock, manifest }) {
+  const dir = tmp('pm-refusal-');
+  fs.mkdirSync(path.join(dir, 'Packages'));
+  if (lock !== undefined) {
+    fs.writeFileSync(path.join(dir, 'Packages', 'packages-lock.json'), JSON.stringify({ dependencies: { 'com.unity.test-framework': { version: lock } } }));
+  }
+  if (manifest !== undefined) {
+    fs.writeFileSync(path.join(dir, 'Packages', 'manifest.json'), JSON.stringify({ dependencies: { 'com.unity.test-framework': manifest } }));
+  }
+  return dir;
+}
+const PLAYMODE_RUN = ['-runTests', '-testPlatform', 'PlayMode', '-testResults', '/r/x.xml'];
+
+test('PlayMode -runTests on test-framework 1.1.33 is refused, naming the executeMethod harness', () => {
+  const p = projectWithFramework({ lock: '1.1.33' });
+  const reason = playModeRefusal(PLAYMODE_RUN, p);
+  assert.equal(typeof reason, 'string');
+  assert.match(reason, /1\.4/);
+  assert.match(reason, /1\.1\.33/);
+  assert.match(reason, /executeMethod/);
+  assert.match(reason, /PresentBoxPlayTests\.Run/);
+});
+
+test('PlayMode -runTests on test-framework 1.8.0 runs', () => {
+  assert.equal(playModeRefusal(PLAYMODE_RUN, projectWithFramework({ lock: '1.8.0' })), null);
+});
+
+test('EditMode -runTests on test-framework 1.1.33 still runs', () => {
+  const args = ['-runTests', '-testPlatform', 'EditMode', '-testResults', '/r/x.xml'];
+  assert.equal(playModeRefusal(args, projectWithFramework({ lock: '1.1.33' })), null);
+});
+
+test('a PlayMode request with no -runTests (executeMethod harness) on 1.1.33 runs', () => {
+  assert.equal(playModeRefusal(['-quit'], projectWithFramework({ lock: '1.1.33' })), null);
+});
+
+test('the manifest version is used when packages-lock.json is absent', () => {
+  assert.match(playModeRefusal(PLAYMODE_RUN, projectWithFramework({ manifest: '1.1.33' })), /1\.1\.33/);
+  assert.equal(playModeRefusal(PLAYMODE_RUN, projectWithFramework({ manifest: '1.4.0' })), null);
+});
+
+test('the lock file wins over a manifest range', () => {
+  assert.equal(playModeRefusal(PLAYMODE_RUN, projectWithFramework({ lock: '1.5.2', manifest: '1.1.0' })), null);
+});
+
+test('the -testPlatform value is matched without regard to case', () => {
+  const args = ['-runTests', '-testPlatform', 'playmode'];
+  assert.match(playModeRefusal(args, projectWithFramework({ lock: '1.1.33' })), /executeMethod/);
+});
+
+test('no test-framework entry or no package files: the broker does not refuse', () => {
+  assert.equal(playModeRefusal(PLAYMODE_RUN, projectWithFramework({})), null);
+  assert.equal(playModeRefusal(PLAYMODE_RUN, tmp('pm-refusal-none-')), null);
+});
+
+// The request path itself (handle) refuses PlayMode -runTests on test-framework below 1.4,
+// after buildUnityArgs and before the run is claimed: no Unity spawns and the reason is one line.
+function pinFramework(proj, version) {
+  fs.mkdirSync(path.join(proj, 'Packages'), { recursive: true });
+  fs.writeFileSync(path.join(proj, 'Packages', 'packages-lock.json'), JSON.stringify({ dependencies: { 'com.unity.test-framework': { version } } }));
+}
+const PLAYMODE_REQUEST_ARGS = ['-runTests', '-testPlatform', 'PlayMode', '-quit'];
+
+test('handle() refuses a PlayMode -runTests request on test-framework 1.1.33 before Unity spawns', { skip: process.platform !== 'linux' }, async (t) => {
+  const spawned = tmp('pm-handle-spawned-');
+  t.after(() => fs.rmSync(spawned, { recursive: true, force: true }));
+  const h = harness(t, { unityScript: `#!/bin/sh\ntouch "${spawned}/ran"\nexit 0\n` });
+  pinFramework(h.proj, '1.1.33');
+  const out = await h.broker.handle('a1', h.request('pm-old.json', { project: h.proj, args: PLAYMODE_REQUEST_ARGS }));
+  assert.equal(out.result.ok, false, JSON.stringify(out.result));
+  assert.match(out.result.reason, /1\.1\.33/);
+  assert.match(out.result.reason, /executeMethod/);
+  assert.doesNotMatch(out.result.reason, /\n/, 'the refusal is a single line');
+  assert.equal(out.result.exitCode, null);
+  assert.equal(out.result.logPath, null);
+  assert.equal(fs.existsSync(path.join(spawned, 'ran')), false, 'no Unity was spawned');
+  assert.equal(h.logs.some((e) => e.kind === 'unity-run-start'), false);
+  assert.equal(fs.existsSync(path.join(h.queue, '.failed', 'pm-old.json')), true);
+});
+
+test('handle() runs the same PlayMode -runTests request on test-framework 1.4.0 (control)', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = runTestsResult(t, XML_HEAD + '<test-run id="2" testcasecount="2" result="Passed" total="2" passed="2" failed="0">');
+  pinFramework(h.proj, '1.4.0');
+  const r = await runTests(h, 'pm-new', PLAYMODE_REQUEST_ARGS);
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.equal(r.reason, undefined);
+});
+
+// Card 3987: the WWR merge gate gives up on a claimed EditMode run; the broker stops it so the slot frees at once.
+test('cancelPreflight kills a running system run, frees its lock and reports it as cancelled', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: LOCKING_UNITY });
+  const q = path.join(h.hive, 'unity-preflight', 'requests');
+  fs.mkdirSync(q, { recursive: true });
+  const f = path.join(q, 'gate1.json');
+  fs.writeFileSync(f, JSON.stringify({ project: h.proj, args: ['-quit'], timeoutSec: 600 }));
+  assert.equal(h.broker.cancelPreflight('gate1'), false, 'nothing runs yet');
+  const started = Date.now();
+  const run = h.broker.handlePreflight(f);
+  const lock = path.join(h.proj, 'Temp', 'UnityLockfile');
+  while (!fs.existsSync(lock) && Date.now() - started < 10000) await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.broker.cancelPreflight('other'), false, 'another request id cancels nothing');
+  assert.equal(h.broker.cancelPreflight('gate1'), true);
+  const out = await run;
+  assert.equal(out.result.ok, false);
+  assert.match(out.result.reason, /^cancelled by its requester/);
+  assert.ok(Date.now() - started < 10000, 'the group died on the cancel, well before the sleeps or the timeout');
+  assert.equal(fs.existsSync(lock), false, 'the lock file the killed Unity left is gone');
+  assert.equal(h.broker.cancelPreflight('gate1'), false, 'a finished run has nothing to cancel');
 });

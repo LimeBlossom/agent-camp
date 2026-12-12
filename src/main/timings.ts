@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
 import type { HarnessConfig } from './config';
+import { SPAWN_STALL_DEFAULT_MIN } from './spawnStall';
 
 /**
- * Poll cadences and guardrail caps for the camp engine. The human-owned, read from
+ * Poll cadences and guardrail caps for the camp engine. Lime-owned, read from
  * config.json under `timings`. Every key is optional; an absent or invalid value
  * (non-number, NaN, below its minimum) falls back to the shipped default.
  *
@@ -41,6 +42,8 @@ export interface TimingsConfig {
   stallAfterMs?: number;
   /** restart_agent refuses a session active within this long unless force is set. */
   restartRecentActivityMs?: number;
+  /** A spawned PTY agent with no SessionStart this long is a stalled start: evidence saved, one restart, then a Boss mail. */
+  spawnStallMs?: number;
   /** Breaker: consecutive identical tool calls before steering. */
   repeatedToolLimit?: number;
   /** Breaker: consecutive api_error / retry events before steering. */
@@ -83,6 +86,7 @@ export const DEFAULT_TIMINGS: Readonly<ResolvedTimings> = Object.freeze({
   standupLogTail: 3000,
   stallAfterMs: 45 * 60_000,
   restartRecentActivityMs: 10 * 60_000,
+  spawnStallMs: SPAWN_STALL_DEFAULT_MIN * 60_000,
   repeatedToolLimit: 8,
   errorStormLimit: 5,
   tokenVelocityPerMin: 60_000,
@@ -110,6 +114,7 @@ const MINIMUM: Readonly<Record<TimingKey, number>> = {
   standupLogTail: 1,
   stallAfterMs: MIN_WINDOW_MS,
   restartRecentActivityMs: MIN_WINDOW_MS,
+  spawnStallMs: MIN_WINDOW_MS,
   repeatedToolLimit: 1,
   errorStormLimit: 1,
   tokenVelocityPerMin: 1,
@@ -148,6 +153,7 @@ const TIMER_PERIOD_KEY = {
   breakerBeatTimer: 'breakerBeatMs',
   workerWatchTimer: 'workerTickMs',
   unityBrokerTimer: 'workerTickMs',
+  creditsJobTimer: 'workerTickMs',
   limitTimer: 'limitPollMs',
   phoneServerTimer: 'phoneServerMs'
 } as const satisfies Record<string, TimingKey>;

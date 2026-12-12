@@ -6,7 +6,7 @@
 import { isComposingKey, type ComposingKeyEvent } from './imeGuard';
 
 /**
- * the human's pick (11-21). Free in Cinnamon and Unity. No Super combo can be the default:
+ * Lime's pick (11-21). Free in Cinnamon and Unity. No Super combo can be the default:
  * Cinnamon's menu binds the bare Super key, which swallows every Super combo before a global grab.
  */
 export const DEFAULT_SNIP_HOTKEY = 'Shift+F12';
@@ -14,7 +14,7 @@ export const DEFAULT_SNIP_HOTKEY = 'Shift+F12';
 /** Earlier defaults the desktop kills, rewritten to the current one only where it does (migratedSnipHotkey). */
 const DEAD_OLD_DEFAULT_SNIP_HOTKEYS: readonly string[] = ['Super+Shift+S'];
 
-/** Earlier defaults that still fire but were replaced by the human's pick: rewritten once, so choosing one again later sticks. */
+/** Earlier defaults that still fire but were replaced by Lime's pick: rewritten once, so choosing one again later sticks. */
 const REPLACED_OLD_DEFAULT_SNIP_HOTKEYS: readonly string[] = ['Ctrl+Alt+Shift+S'];
 
 /** Stored as config.snipDefaultsVersion once the replaced defaults have been rewritten. */

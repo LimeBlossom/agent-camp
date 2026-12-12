@@ -1,9 +1,9 @@
-# Reloading Camp data
+# Reloading Poke Camp data
 
 The packaged app needs one rebuild and relaunch to install this support. Changes
 to bundled main-process, preload, phone-page or hook-shim code still require a
 rebuild; renderer code can load from disk (below). These external files can then
-change while Camp is running:
+change while Poke Camp is running:
 
 | File or setting | When changes take effect |
 | --- | --- |
@@ -17,7 +17,7 @@ change while Camp is running:
 | Renderer build named by `campRendererDir` or `campRendererPath` (config), or `CAMP_RENDERER_DIR` / `CAMP_RENDERER_PATH` (env) | On Ctrl/Cmd+R in a floor window. A directory resolves to its `index.html`; a missing path uses the bundled renderer. Terminals stay alive, but each terminal keeps only its current screen: scrollback is lost. The preload script is always the bundled one. |
 
 Set `campMcpServerPath` in `config.json` to an absolute JavaScript file path, or
-set `CAMP_MCP_SERVER_PATH` in the environment that launches Camp. A configured
+set `CAMP_MCP_SERVER_PATH` in the environment that launches Poke Camp. A configured
 path takes precedence over the environment variable. A missing path or a directory
 falls back to the bundled `campMcpServer.js`. The external entry point must have
 its own required modules and dependencies available beside it.
@@ -43,7 +43,7 @@ visible. Roster watches follow the configured home and are closed on shutdown.
 
 ### What forces a rebuild today
 
-The 107 commits on the integration branch that touched `src/` between 2026-10-15 and
+The 107 commits on `lime/local` that touched `src/` between 2026-10-15 and
 2026-11-11, grouped by the areas each one touched:
 
 | Areas touched | Commits |
@@ -57,7 +57,7 @@ The 107 commits on the integration branch that touched `src/` between 2026-10-15
 92 of the 107 (86%) changed main-process code. The most-touched files in the
 main-only commits were `hive.ts` (20), `index.ts` (17), `campTools.ts` (10) and
 `config.ts` (6). `taskPatch.ts` appeared in 2. Three commits touched only the camp
-MCP files, which `campMcpServerPath` can already reload for the Boss. The human's
+MCP files, which `campMcpServerPath` can already reload for the Boss. Lime's
 `config.json` sets neither that key nor `campRendererDir`.
 
 Phone page and renderer reloads together reach at most 14 of the 107; rules
@@ -126,8 +126,9 @@ table above.
 **4. Hook shims from disk.** Low value.
 - `HOOK_SHIM`, `AGY_HOOK_SHIM`, `GEMINI_HOOK_SHIM`, `GROK_HOOK_SHIM` and
   `CLAUDE_HOOK_ADAPTER` are strings that `ensureHive()` writes to `<hive>/bin` on
-  boot, every spawn and every `writeTasks` (`hive.ts:866-874`). A hand edit
-  therefore lasts until the next spawn.
+  boot. Spawns and `writeTasks` rerun it only when the hive root changed or
+  `tasks.json`, `PROTOCOL.md` or `bin/` is missing, so a hand edit lasts until
+  the next app start.
 - An override directory checked at those write points would apply on the next
   spawn.
 - Risk: medium. Every agent runs the shim on every hook. A broken shim breaks hooks
@@ -182,7 +183,7 @@ It is self-contained, cannot touch an agent, and repeats a fallback pattern that
 is already proven. The renderer reload it pairs with already ships (see the
 table above).
 
-The human decides whether to fund 5a next. It is the only option that reaches the 86%
+Lime decides whether to fund 5a next. It is the only option that reaches the 86%
 of commits that touch main. Its cost is that a code-change restart costs each
 agent its current turn but not its card context, which bends the fresh-session
 rule for a restart in the middle of a card.
