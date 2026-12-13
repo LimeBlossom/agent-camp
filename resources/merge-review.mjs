@@ -32,7 +32,7 @@ const FINDINGS_SCHEMA = { type: 'object', additionalProperties: false, required:
     scope: { enum: ['fix', 'new', 'outside'] } } } } } };
 const diffPrompt = 'Review the change in .merge-review/COMMIT.diff. The working directory contains only changed files present at the merged head. ' +
   '.merge-review/CHANGED_FILES.txt lists changed paths, including deleted paths that have no file to read. ' +
-  'Read every available changed file for context, then output numbered findings and a one-line verdict. ' +
+  'Read every available changed file for context, then output your findings and a one-line verdict. ' +
   'When .merge-review/CARD.md exists, it is the card this change was made for: check each step it asks for against the diff. ' +
   'A step the diff does not do, or whose tests do not exercise the behaviour the step asks for (calling the changed code, not only matching its source text), is blocking; ' +
   'a step listed as declared without a test is not a finding for that reason alone.';

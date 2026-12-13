@@ -582,7 +582,7 @@ test('r3 3: a holder whose live session is on the branch\'s card is not released
   assert.equal(sh(theirs, 'rev-parse', '--abbrev-ref', 'HEAD'), 'fuec/wwr-t');
 });
 
-test('r3 3: a detached HEAD holding commits on no branch is not switched away', async (t) => {
+test('r3 3: a detached HEAD holding commits on no branch is saved on a rescue branch, then switched', async (t) => {
   const f = floor(t);
   f.setCards([codeCard()]);
   const made = await f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome });
@@ -592,8 +592,10 @@ test('r3 3: a detached HEAD holding commits on no branch is not switched away', 
   commitOn(first.cwd, 'Lost.cs', 'on no branch');
   const orphan = sh(first.cwd, 'rev-parse', 'HEAD');
   f.setCards([codeCard({ id: 'wwr-y' })]);
-  await assert.rejects(f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome }), /no branch/);
-  assert.equal(sh(first.cwd, 'rev-parse', 'HEAD'), orphan);
+  await f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome });
+  const rescue = sh(first.cwd, 'branch', '--list', '*/rescue-*', '--contains', orphan, '--format=%(refname:short)');
+  assert.match(rescue, /rescue-[0-9a-f]{7}$/);
+  assert.equal(sh(first.cwd, 'rev-parse', '--abbrev-ref', 'HEAD'), 'bulb/wwr-y');
 });
 
 test('r3 4: a registered worktree whose folder is gone does not block the card', async (t) => {

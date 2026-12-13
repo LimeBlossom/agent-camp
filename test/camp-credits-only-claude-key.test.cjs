@@ -24,6 +24,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const credits = loadTs('src/main/creditsOnly.ts');
 const { creditsOnlySpawnCheck, creditsOnlyClaudeEnv, CREDITS_KEY_ENV, creditsKeyHelper } = credits;
@@ -33,7 +34,7 @@ const { HiveManager } = loadTs('src/main/hive.ts');
 const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
 const FAKE_KEY = 'sk-ant-api03-test-only-not-a-real-key-0001';
 
-const INDEX = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+const INDEX = indexSource();
 function fnBody(name) {
   const start = INDEX.search(new RegExp(`\\n(async )?function ${name}\\(`));
   assert.ok(start >= 0, `${name} exists in index.ts`);

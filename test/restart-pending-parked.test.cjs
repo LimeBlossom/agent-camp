@@ -10,6 +10,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -86,7 +87,7 @@ test('TodoNudger reports how long an agent has been quiet', () => {
 });
 
 test('main ends parked sessions dormant while the switch is on', () => {
-  const src = fs.readFileSync('src/main/index.ts', 'utf8');
+  const src = indexSource();
   const at = src.indexOf('function currentFloorWork');
   const body = src.slice(at, src.indexOf('const RESTART_PENDING_CHECK_MS', at));
   assert.match(body, /quietMs/);

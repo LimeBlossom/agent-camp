@@ -100,6 +100,7 @@ export interface HarnessConfig {
   missions?: ScheduledMission[];
   opsStandupSeeded?: boolean;
   heartbeatSeeded?: boolean;
+  skillReviewSeeded?: boolean;
   notifications?: boolean;
   /** Opt-in "strong keep-alive": escalates the in-app power blocker to
    *  prevent-display-sleep so scheduled missions/terminals keep firing on time

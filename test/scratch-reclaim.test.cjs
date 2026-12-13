@@ -13,6 +13,7 @@ const path = require('node:path');
 const { spawnSync, execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { scanLeftovers, findProjects, defaultBranch, LEFTOVER_IDLE_DAYS, SAFE_QUIET_MS } = loadTs('src/main/leftovers.ts');
 const { worktreeIsGcSafe } = loadTs('src/main/git.ts');
@@ -588,7 +589,7 @@ test('the ops standup runs the reclaim and holding steps live, with vault citati
   assert.match(body, /SCRATCH_SCAN_DEPTH/);
   assert.doesNotMatch(body, /dryRun:\s*true/, 'the scheduled step is live; dry runs are for the review script');
   assert.match(body, /formatReclaim\(/);
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const standup = src.slice(src.indexOf('function sendOpsStandup('), src.indexOf('function sendOpsStandupWith('));
   assert.match(standup, /hiveScratchRoot\(\)/);
   assert.match(standup, /runStandupScanOffMain\(/, 'the scan runs in the standup child, off Camp\'s main thread');

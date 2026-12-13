@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { LimitWaitTable } = loadTs('src/main/limitWaitTable.ts');
 const { deliveryHeldByLimit } = loadTs('src/shared/limitHold.ts');
@@ -53,8 +54,8 @@ test('the renderer is told only when what it sees changes', () => {
 });
 
 test('main keeps limitWaits in the publishing table, with no hand-rolled push left to forget', () => {
-  const src = read('src/main/index.ts');
-  assert.match(src, /const limitWaits = new LimitWaitTable/);
+  const src = indexSource();
+  assert.match(src, /limitWaits = new LimitWaitTable/);
   assert.doesNotMatch(src, /pushLimitWaits\(/, 'every change publishes itself; a manual push is the bug class');
   const sends = src.match(/send\('hive:limitWaits'/g) ?? [];
   assert.equal(sends.length, 1, 'only the table publisher sends the limit-wait snapshot');

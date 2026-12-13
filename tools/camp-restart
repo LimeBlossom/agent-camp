@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Restart the managed Linux AppImage from the desktop session."""
+
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import uuid
+
+
+QUIT_TIMEOUT_SEC = 8
+GROUP_EXIT_TIMEOUT_SEC = 3
+CAMP_READY_TIMEOUT_SEC = 180
+PROBE_TIMEOUT_SEC = 1
+POLL_SEC = 0.2
+LOG_BLOCK_BYTES = 64 * 1024
+STDERR_TAIL_BYTES = 2000
+BUILD_NAME = re.compile(r"PokeCamp-([a-f0-9]{40})\.AppImage")
+UI_SLICE = "camp-ui.slice"
+TOKEN_FORMAT = re.compile(r"[a-f0-9]{32}")
+CAMP_EXE_NAMES = {"munder-difflin", "poke-camp"}
+
+
+def process_info(pid):
+    try:
+        stat = (Path("/proc") / str(pid) / "stat").read_text(errors="replace")
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    # comm is parenthesized and can itself contain spaces or parentheses.
+    state, _, pgid, session, *_ = stat.rsplit(")", 1)[1].split()
+    return state, int(pgid), int(session)
+
+
+def lock_pid(lock):
+    try:
+        host, pid = os.readlink(lock).rsplit("-", 1)
+    except FileNotFoundError:
+        return None
+    if host != socket.gethostname() or not pid.isdecimal() or int(pid) <= 1:
+        raise RuntimeError(f"Cannot identify the local Camp PID from {lock}")
+    return int(pid)
+
+
+def running_camp(lock, builds):
+    pid = lock_pid(lock)
+    info = process_info(pid) if pid else None
+    if info is None or info[0] == "Z":
+        return None
+    proc = Path("/proc") / str(pid)
+    try:
+        exe = Path(os.readlink(proc / "exe"))
+        env = (proc / "environ").read_bytes().split(b"\0")
+        image = next((Path(os.fsdecode(item[len(b"APPIMAGE="):])).resolve()
+                      for item in env if item.startswith(b"APPIMAGE=")), None)
+        uid = proc.stat().st_uid
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    # Camp may be one child below the AppImage runtime. Verify both its managed
+    # image and that the whole group is in a dedicated session before signaling.
+    _, pgid, session = info
+    try:
+        leader_exe = Path(os.readlink(Path("/proc") / str(pgid) / "exe"))
+    except FileNotFoundError:
+        leader_exe = exe  # The AppImage runtime can exit before its browser.
+    managed_runtime = leader_exe.parent == builds and BUILD_NAME.fullmatch(leader_exe.name.removesuffix(" (deleted)"))
+    if (uid != os.getuid() or exe.name not in CAMP_EXE_NAMES or image is None
+            or image.parent != builds or not BUILD_NAME.fullmatch(image.name)
+            or pgid <= 1 or pgid != session or pgid == os.getpgrp()
+            or (leader_exe != exe and not managed_runtime)):
+        raise RuntimeError(f"Refusing to signal PID {pid}: it is not an isolated managed Camp")
+    return pid, pgid
+
+
+def group_running(pgid):
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdecimal():
+            continue
+        info = process_info(int(entry.name))
+        if info and info[0] != "Z" and info[1:] == (pgid, pgid):
+            return True
+    return False
+
+
+def wait_until(check, seconds):
+    deadline = time.monotonic() + seconds
+    while (remaining := deadline - time.monotonic()) > 0:
+        if check(remaining):
+            return True
+        time.sleep(min(POLL_SEC, max(0, deadline - time.monotonic())))
+    return False
+
+
+def request_quit(path, pid, token):
+    # Publish an atomic request before signaling anything. The replacement also
+    # consumes it if the old browser was wedged before it could park the floor.
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".camp-quit-", delete=False) as file:
+        file.write(json.dumps({"pid": pid, "token": token}).encode())
+        temp = Path(file.name)
+    temp.replace(path)
+
+
+def stop_camp(request_path, pid, pgid, token):
+    request_quit(request_path, pid, token)
+    gone = lambda _: not group_running(pgid)
+    try:
+        if wait_until(gone, QUIT_TIMEOUT_SEC):
+            return
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            return
+        if not wait_until(gone, GROUP_EXIT_TIMEOUT_SEC):
+            raise RuntimeError(f"Camp process group {pgid} survived SIGKILL")
+    except BaseException:
+        # A failed stop leaves the old Camp running; a stale request must not park agents on a later start.
+        request_path.unlink(missing_ok=True)
+        raise
+
+
+def log_rows(path, deadline, blocks=None):
+    """Read newest complete rows first without loading the historical log."""
+    try:
+        with path.open("rb") as log:
+            position = log.seek(0, os.SEEK_END)
+            prefix = b""
+            while position and time.monotonic() < deadline and (blocks is None or blocks > 0):
+                size = min(position, LOG_BLOCK_BYTES)
+                position -= size
+                log.seek(position)
+                first, *lines = (log.read(size) + prefix).split(b"\n")
+                if position == 0:
+                    lines.insert(0, first)
+                prefix = first
+                for line in reversed(lines):
+                    try:
+                        row = json.loads(line)
+                        if isinstance(row, dict):
+                            yield row
+                    except (ValueError, UnicodeError):
+                        continue
+                if blocks is not None:
+                    blocks -= 1
+    except FileNotFoundError:
+        return
+
+
+def window_info(wid, timeout):
+    try:
+        args = ["xwininfo", "-root"] if wid is None else ["xwininfo", "-id", str(wid)]
+        return subprocess.run(args, env=dict(os.environ, LC_ALL="C"),
+                              capture_output=True, text=True, timeout=timeout, check=False)
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def await_start(log, lock, stderr, child, token, sha):
+    startup = None
+
+    def ready(remaining):
+        nonlocal startup
+        if startup is None:
+            startup = next((row for row in log_rows(log, time.monotonic() + remaining)
+                            if row.get("kind") == "app-start" and row.get("sha") == sha
+                            and row.get("externalRestartToken") == token), None)
+        if startup is None:
+            return False
+        pid, wid = startup.get("pid"), startup.get("windowId")
+        if type(pid) is not int or type(wid) is not int or wid <= 0 or lock_pid(lock) != pid:
+            return False
+        info = window_info(wid, min(remaining, PROBE_TIMEOUT_SEC))
+        return info is not None and info.returncode == 0 and "Map State: IsViewable" in info.stdout
+
+    child_exited = False
+
+    def done(remaining):
+        nonlocal child_exited
+        child_exited = child.poll() is not None and not group_running(child.pid)
+        return child_exited or ready(remaining)
+
+    if wait_until(done, CAMP_READY_TIMEOUT_SEC) and not child_exited:
+        print(f"up on build {sha}")
+        return
+    with stderr.open("rb") as file:
+        file.seek(max(0, file.seek(0, os.SEEK_END) - STDERR_TAIL_BYTES))
+        tail = file.read().decode(errors="replace").rstrip()
+    stall = next((row for row in log_rows(log, time.monotonic() + PROBE_TIMEOUT_SEC)
+                  if row.get("kind") == "main-stall"), None)
+    reason = f"launcher exited ({child.returncode})" if child_exited else f"timed out after {CAMP_READY_TIMEOUT_SEC}s"
+    missing = "without an app-start for this launch" if startup is None else "without a mapped Camp window"
+    raise RuntimeError(f"{reason} {missing} on build {sha}\nstderr tail ({stderr}):\n"
+                       f"{tail or '(empty)'}\nlast main-stall: {json.dumps(stall) if stall else '(none found)'}")
+
+
+def launch(launcher, repo, token, stderr):
+    env = dict(os.environ, CAMP_REPO_PATH=str(repo))
+    mount = env.get("APPDIR")
+    for key in ("APPIMAGE", "APPDIR", "ARGV0", "OWD", "ELECTRON_RUN_AS_NODE"):
+        env.pop(key, None)
+    if mount:
+        for key in ("PATH", "LD_LIBRARY_PATH", "XDG_DATA_DIRS", "GSETTINGS_SCHEMA_DIR"):
+            if key in env:
+                env[key] = ":".join(part for part in env[key].split(":")
+                                    if part != mount and not part.startswith(mount + "/"))
+    if re.search(r"^NoNewPrivs:\s+1$", Path("/proc/self/status").read_text(), re.M):
+        env["APPIMAGE_EXTRACT_AND_RUN"] = "1"
+    env["TMPDIR"] = os.environ.get("CAMP_TMPDIR", str(Path.home() / ".cache" / "camp-tmp"))
+    Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
+    # A scope execs the command in place, so the child pid stays the leader of the isolated group.
+    return subprocess.Popen(["systemd-run", "--user", "--scope", f"--slice={UI_SLICE}", "-q",
+                             launcher, f"--camp-external-restart={token}"], env=env, cwd=Path.home(),
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
+                            start_new_session=True)
+
+
+def restart(install, profile, repo):
+    launcher = install / "current.AppImage"
+    image = launcher.resolve(strict=True)
+    builds = (install / "builds").resolve(strict=True)
+    match = BUILD_NAME.fullmatch(image.name)
+    if image.parent != builds or not match or not image.is_file() or not os.access(image, os.X_OK):
+        raise RuntimeError(f"{launcher} does not point at an executable managed build")
+    sha = match[1]
+    # Older packages cannot recover the floor after a forced stop. The local
+    # builder verifies that the managed filename is the SHA embedded in ASAR.
+    compatible = subprocess.run(["git", "-C", repo, "cat-file", "-e", f"{sha}:src/main/campExternalRestart.ts"],
+                                capture_output=True, timeout=PROBE_TIMEOUT_SEC, check=False)
+    if compatible.returncode != 0:
+        raise RuntimeError(f"build {sha} does not support external restart recovery")
+    root = window_info(None, PROBE_TIMEOUT_SEC)
+    if root is None or root.returncode != 0:
+        raise RuntimeError("Cannot reach the X11 desktop to verify a mapped Camp window")
+    # Read only the configured home. The rest of config.json is private.
+    harness = json.loads((profile / "config.json").read_text()).get("harnessHome")
+    if not isinstance(harness, str) or not Path(harness).is_absolute():
+        raise RuntimeError("The Camp profile has no absolute harnessHome")
+    log = Path(harness) / "hive" / "log.jsonl"
+    lock = profile / "SingletonLock"
+    old = running_camp(lock, builds)
+    token = uuid.uuid4().hex
+    request_path = profile / "camp-external-restart.json"
+    if not old:
+        # A completed stop whose replacement died leaves its request pending; the retry must own it.
+        try:
+            pending = json.loads(request_path.read_text())
+            if isinstance(pending, dict) and type(pending.get("token")) is str \
+                    and TOKEN_FORMAT.fullmatch(pending["token"]):
+                token = pending["token"]
+        except (OSError, ValueError):
+            pass
+    with tempfile.NamedTemporaryFile(dir=install, prefix="camp-restart-stderr-", suffix=".log", delete=False) as stderr:
+        if old:
+            stop_camp(request_path, *old, token)
+        if running_camp(lock, builds):
+            raise RuntimeError("Another Camp instance acquired the lock during shutdown")
+        child = launch(launcher, repo, token, stderr)
+    await_start(log, lock, Path(stderr.name), child, token, sha)
+
+
+def main():
+    if len(sys.argv) != 1:
+        print("usage: camp-restart", file=sys.stderr)
+        return 2
+    home = Path.home()
+    install = home / ".local" / "share" / "pokecamp"
+    profile = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / "munder-difflin"
+    repo = Path(__file__).resolve().parent.parent
+    try:
+        with (install / ".external-restart.lock").open("a") as recovery_lock:
+            fcntl.flock(recovery_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (install / ".build.lock").open("a") as build_lock:
+                fcntl.flock(build_lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                restart(install, profile, repo)
+    except BlockingIOError:
+        print("camp-restart: another restart or AppImage build holds the lock", file=sys.stderr)
+        return 1
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+        print(f"camp-restart: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

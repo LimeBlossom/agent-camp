@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { AgentSdkScheduler } = loadTs('src/main/agentSdkScheduler.ts');
 const { AgentSdkWorkerEngine } = loadTs('src/main/agentSdkWorker.ts');
@@ -112,23 +113,32 @@ test('the credits job runner kills the child process when its signal aborts', as
   const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-stop-')));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const script = path.join(dir, 'hang.mjs');
-  fs.writeFileSync(script, 'setInterval(() => {}, 1000);');
+  fs.writeFileSync(script, "console.log('pid:' + process.pid); setInterval(() => {}, 1000);");
   const broker = new CreditsJobBroker({
     hiveRoot: () => dir, agent: () => null, allowed: () => false, getKey: () => 'sk-ant-x', notify: () => {}, log: () => {},
     resultsRoot: () => dir, parentEnv: () => ({ PATH: process.env.PATH })
   });
   const ac = new AbortController();
-  const p = broker.runCamp(script, [], 600, 'job', { signal: ac.signal });
-  setTimeout(() => ac.abort(), 300);
-  let giveUp;
-  const res = await Promise.race([p, new Promise((r) => { giveUp = setTimeout(() => r('hung'), STOP_WAIT_MS); })]).finally(() => clearTimeout(giveUp));
-  assert.notEqual(res, 'hung', 'the abort ended the child');
+  // Abort only once the child reports its pid, so the kill hits a running process however slow the host is.
+  let seen = '';
+  let pid = 0;
+  const p = broker.runCamp(script, [], 600, 'job', {
+    signal: ac.signal,
+    onData: (chunk) => {
+      seen += chunk;
+      const m = /pid:(\d+)/.exec(seen);
+      if (m && !pid) { pid = Number(m[1]); ac.abort(); }
+    }
+  });
+  const res = await p;
+  assert.ok(pid > 0, 'the child reported its pid before the abort');
   assert.equal(res.ok, false);
   assert.equal(res.aborted, true);
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'the child process is gone');
 });
 
 test('wiring: stop IPC, preload, detail panel and agent strip all offer Stop for a running SDK wake', () => {
-  assert.match(read('src/main/index.ts'), /ipcMain\.handle\('agent-sdk:stop'[\s\S]{0,200}agentSdkScheduler\.stop\(/);
+  assert.match(indexSource(), /ipcMain\.handle\('agent-sdk:stop'[\s\S]{0,200}agentSdkScheduler\.stop\(/);
   assert.match(read('src/preload/index.ts'), /agentSdkStop[\s\S]{0,120}agent-sdk:stop/);
   for (const rel of ['src/renderer/src/components/AgentDetailPanel.tsx', 'src/renderer/src/components/AgentStrip.tsx']) {
     const src = read(rel);

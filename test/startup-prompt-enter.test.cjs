@@ -6,13 +6,14 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { createPromptSubmitWatch, pressEnterUntilSubmitted } = loadTs('src/shared/promptSubmit.ts');
 const { ptyPayload } = loadTs('src/renderer/src/hooks/queueDelivery.ts');
 const { inboxNudgeText, liveWakeIds } = loadTs('src/shared/hiveNudge.ts');
 
 const read = (name) => fs.readFileSync(path.resolve(__dirname, '..', name), 'utf8');
 const renderer = read('src/renderer/src/hooks/useHive.ts');
-const main = read('src/main/index.ts');
+const main = indexSource();
 
 // Evaluate the real sender bodies without booting Electron/React. Only their
 // external services and delays are replaced; provider gates and call arguments

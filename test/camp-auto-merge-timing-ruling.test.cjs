@@ -407,27 +407,28 @@ test('14: malformed findings JSON fails closed (blocks)', async (t) => {
   assert.equal(res.blocking.length, 1);
 });
 
-test('15: numbered prose with no json block fails closed (blocks)', async (t) => {
+test('15: numbered prose with no json block is a reviewer error, never findings (5822)', async (t) => {
   const repos = makeRepos(t);
   const head = git('-C', repos.wt, 'rev-parse', 'HEAD');
-  const f = await setupFloor(t, repos, async () => ({ ok: true, stdout: 'REVIEW_BEGIN\n1. src/feature.txt:1 real bug\nVerdict: bad\nREVIEW_END\n' }));
+  const f = await setupFloor(t, repos, async () => ({ ok: true, stdout: 'REVIEW_BEGIN\n1. **Tests:** done. Covered.\n2. **Code:** done.\nVerdict: bad\nREVIEW_END\n' }));
   const res = await f.reviewer.reviewBranch({ repo: repos.repo, branch: BRANCH, head, base: TARGET });
-  assert.equal(res.blocking.length, 1);
-  assert.match(res.blocking[0].text, /real bug/);
+  assert.equal(res.ok, false);
+  assert.equal(res.blocking.length, 0);
+  assert.equal(res.findings.length, 0);
 });
 
-test('16: an empty findings block beside numbered prose findings blocks', async (t) => {
+test('16: an empty findings block beside numbered prose is authoritative: no findings (5822)', async (t) => {
   const repos = makeRepos(t);
   const head = git('-C', repos.wt, 'rev-parse', 'HEAD');
-  const f = await setupFloor(t, repos, async () => ({ ok: true, stdout: 'REVIEW_BEGIN\n1. src/feature.txt:1 real bug\n```json\n{"findings":[]}\n```\nREVIEW_END\n' }));
+  const f = await setupFloor(t, repos, async () => ({ ok: true, stdout: 'REVIEW_BEGIN\n1. **Tests:** done.\n```json\n{"findings":[]}\n```\nREVIEW_END\n' }));
   const res = await f.reviewer.reviewBranch({ repo: repos.repo, branch: BRANCH, head, base: TARGET });
-  assert.equal(res.blocking.length, 1);
+  assert.equal(res.blocking.length, 0);
 });
 
 test('16b: a lone "No defects found" numbered item is not a finding', async (t) => {
   const repos = makeRepos(t);
   const head = git('-C', repos.wt, 'rev-parse', 'HEAD');
-  for (const body of ['1. No defects found. The Victim = null path is guarded.', '1. No defects found. Guarded.\n```json\n{"findings":[]}\n```']) {
+  for (const body of ['1. No defects found. The Victim = null path is guarded.\n```json\n{"findings":[]}\n```', '1. No defects found. Guarded.\n```json\n{"findings":[]}\n```']) {
     const f = await setupFloor(t, repos, async () => ({ ok: true, stdout: 'REVIEW_BEGIN\n' + body + '\nREVIEW_END\n' }));
     const res = await f.reviewer.reviewBranch({ repo: repos.repo, branch: BRANCH, head, base: TARGET });
     assert.equal(res.ok, true);

@@ -10,6 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { hiveSource, indexSource } = require('../test-support/main-source.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { HookServer } = loadTs('src/main/hooks.ts');
@@ -221,15 +222,15 @@ const nearDigest = (text, needle, before = 250, after = 450) => {
 };
 
 test('wiring: the wrap-up-over notice, blocking findings sent back, and parked leftover work are sent as digest', () => {
-  assert.ok(nearDigest(srcOf('main/index.ts'), 'Wrap-up over: parked cards are back to todo'), 'Wrap-up over');
-  assert.ok(nearDigest(srcOf('main/hive.ts'), 'blocking merge review finding(s), ${requeued'), 'blocking findings sent back');
-  assert.ok(nearDigest(srcOf('main/hive.ts'), 'parked leftover work on'), 'parked leftover work');
+  assert.ok(nearDigest(indexSource(), 'Wrap-up over: parked cards are back to todo'), 'Wrap-up over');
+  assert.ok(nearDigest(hiveSource(), 'blocking merge review finding(s), ${requeued'), 'blocking findings sent back');
+  assert.ok(nearDigest(hiveSource(), 'parked leftover work on'), 'parked leftover work');
 });
 
 test('wiring: the Boss inbox nudge peeks at the digest, and main takes the typed lines only once delivery is acknowledged', () => {
   const preload = srcOf('preload/index.ts');
   assert.ok(preload.includes("'hive:bossDigest'") && preload.includes("'hive:bossDigestDelivered'"), 'preload exposes peek and take');
-  const main = srcOf('main/index.ts');
+  const main = indexSource();
   assert.ok(/ipcMain\.handle\('hive:bossDigest',[^\n]*bossDigest\(\)/.test(main), 'the peek handler only reads');
   assert.ok(!/ipcMain\.handle\('hive:bossDigest',[\s\S]{0,200}takeBossDigest\(/.test(main), 'the peek handler takes nothing');
   assert.ok(/ipcMain\.handle\('hive:bossDigestDelivered'[\s\S]{0,300}takeBossDigest\(/.test(main), 'the delivered handler takes the typed lines');
@@ -267,14 +268,14 @@ test('review r3: the sweep deps the hourly standup builds report only what can b
   assert.equal(lines.length, 1, 'one digest line');
   assert.match(lines[0], /Ops standup: sweep report/);
   assert.ok(filed('god').some((m) => m.digest === true && m.body === 'H\n\nL'), 'the full report is filed for the record');
-  const src = srcOf('main/index.ts');
+  const src = indexSource();
   const start = src.indexOf('function sendOpsStandupWith(');
   assert.ok(start >= 0 && src.slice(start, src.indexOf('\n}\n', start)).includes('...standupSweepDeps('), 'the hourly standup hands runOpsStandup these deps');
 });
 
 // ---- 5. The Boss's task edits: the wrong form cannot be sent ----
 
-test('an outbox task-create from the Boss accepts fromProposal, as create_card does, and shelves a backlog proposal', async (t) => {
+test('an outbox task-create from the Boss accepts fromProposal, as create_card does, and refuses a backlog proposal', async (t) => {
   const { home, hive, outbox, log } = await floor(t);
   const dir = path.join(home, 'hive', 'card-proposals');
   fs.mkdirSync(dir, { recursive: true });
@@ -289,9 +290,7 @@ test('an outbox task-create from the Boss accepts fromProposal, as create_card d
   const n2 = cards.find((c) => c.id === 'n2');
   assert.ok(n1, 'the now card exists');
   assert.equal(n1.backloggedAt, undefined);
-  assert.ok(n2 && n2.backloggedAt, 'the backlog proposal is born shelved');
-  assert.equal(hive.inbox('god').filter((m) => /refused/.test(m.subject)).length, 0, 'no refusal mail, so no wake');
-  assert.equal(log('task-patch').filter((e) => e.ok === false).length, 0);
+  assert.equal(n2, undefined, 'a backlog proposal is not shelved by the Boss, so no card');
 });
 
 test('previewTaskMessage answers what the harness would do with a task edit, without applying it or mailing', async (t) => {
@@ -358,7 +357,7 @@ test('review r1: the Boss stall gate re-arms once the Boss makes progress, even 
 });
 
 test('wiring: the Boss stall escalation mails only when the stall gate says so and logs a repeat otherwise', () => {
-  const src = srcOf('main/index.ts');
+  const src = indexSource();
   const i = src.indexOf('hive.send(noProgressMail(a,');
   assert.ok(i >= 0);
   const block = src.slice(i - 900, i + 300);
@@ -381,9 +380,9 @@ test('Q2: an answer the harness held for a busy worker is a digest line; an unro
 });
 
 test('wiring: Related card changed (Q3), Quota refusal and Camp restart refused (Q5) are sent as digest', () => {
-  assert.ok(nearDigest(srcOf('main/hive.ts'), 'subject: \u0060Related card changed: '), 'Related card changed');
-  assert.ok(nearDigest(srcOf('main/index.ts'), 'subject: \u0060Quota refusal: '), 'Quota refusal');
-  assert.ok(nearDigest(srcOf('main/hive.ts'), "subject: 'Camp restart refused'"), 'Camp restart refused');
+  assert.ok(nearDigest(hiveSource(), 'subject: \u0060Related card changed: '), 'Related card changed');
+  assert.ok(nearDigest(indexSource(), 'subject: \u0060Quota refusal: '), 'Quota refusal');
+  assert.ok(nearDigest(hiveSource(), "subject: 'Camp restart refused'"), 'Camp restart refused');
 });
 
 test('Q4: an awaiting-merge card whose done reached the Boss within the hour is not a standup problem; one sitting past the hour is', () => {
@@ -401,7 +400,7 @@ test('Q4: an awaiting-merge card whose done reached the Boss within the hour is 
 });
 
 test('wiring: the hourly standup passes each card\'s last done-to-Boss time from the log', () => {
-  const src = srcOf('main/index.ts');
+  const src = indexSource();
   const start = src.indexOf('function sendOpsStandupWith(');
   const body = src.slice(start, src.indexOf('\n}\n', start));
   assert.ok(/lastDoneToBossAt/.test(body));

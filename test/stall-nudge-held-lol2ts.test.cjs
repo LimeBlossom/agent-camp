@@ -7,8 +7,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { indexSource } = require('../test-support/main-source.cjs');
 
-const src = readFileSync(join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+const src = indexSource();
 
 test('sendTodoNudge answers false to the ladder on a hold, true to TodoNudger', () => {
   assert.match(src, /stuckEscalator\.holds\(agentId, open\)\) return !opts\.ladder;/);

@@ -12,6 +12,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const {
   spawnedForFromRequest,
@@ -163,5 +164,5 @@ test('planTaskMessage refuses another card for the spawned worker with the pool 
 });
 
 test('wiring: processSpawnRequest reads the recorded cards', () => {
-  assert.match(read('src/main/index.ts'), /spawnedForFromRequest\(/, 'processSpawnRequest reads the recorded cards');
+  assert.match(indexSource(), /spawnedForFromRequest\(/, 'processSpawnRequest reads the recorded cards');
 });

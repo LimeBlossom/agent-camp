@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const {
   getValidProjects,
@@ -492,8 +493,7 @@ test('operations respect process.env.HIVE_ROOT when hiveRoot option is omitted',
 // ─────────────────────────────────────────────────────────────────────────────
 
 test('PROTOCOL_BOSS_MD in hive.ts points to projects.json instead of repeating hardcoded list', () => {
-  const hiveTsPath = path.join(__dirname, '..', 'src', 'main', 'hive.ts');
-  const hiveTs = fs.readFileSync(hiveTsPath, 'utf8');
+  const hiveTs = hiveSource();
 
   // Match PROTOCOL_BOSS_MD constant block
   const match = hiveTs.match(/const PROTOCOL_BOSS_MD = `([\s\S]*?)`;/);

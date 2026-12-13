@@ -2,7 +2,7 @@
 
 export type TasksReply =
   | { version: string; unchanged: true }
-  | { version: string; unchanged?: false; ledger: unknown };
+  | { version: string; unchanged?: false; ledger: unknown; /** Card 5368: archived ids that are not live, for the kanban's count line. */ olderInArchive?: number };
 
 /** The ledger fetcher for one reader: remembers the last version and ledger, and sends the version with each poll. */
 export function createTasksFeed(since: (knownVersion: string | null) => Promise<TasksReply>): () => Promise<unknown> {

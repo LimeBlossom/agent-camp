@@ -9,6 +9,7 @@ const { EventEmitter } = require('node:events');
 const http = require('node:http');
 const os = require('node:os');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { startPhoneServer } = loadTs('src/main/phone.ts');
 
 const { PHONE_PAGE } = loadTs('src/main/phonePage.ts');
@@ -162,7 +163,7 @@ test('the opened agent shows its tier and pin, and Clear pin posts the agent id'
 });
 
 test('the phone and Edit Agent clear a pin through one camp function', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const ipc = src.slice(src.indexOf("ipcMain.handle('engine:clearPin'"));
   assert.match(ipc.slice(0, ipc.indexOf('});') + 3), /clearAgentPin\(agentId\)/);
   const phoneDeps = src.slice(src.indexOf('startPhoneServer({'));

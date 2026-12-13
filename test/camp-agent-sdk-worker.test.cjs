@@ -10,6 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const REPO = path.join(__dirname, '..');
 const RUNNER = path.join(REPO, 'resources', 'agent-sdk-worker-runner.mjs');
@@ -379,7 +380,7 @@ test('engine: fresh wake skips resume even with a tracked session', async () => 
 });
 
 test('index.ts wiring: opt-in enrollment, pane IPC, beat, and the no-PTY guards', () => {
-  const src = fs.readFileSync(path.join(REPO, 'src', 'main', 'index.ts'), 'utf8');
+  const src = indexSource();
   assert.match(src, /readConfig\(\)\.agentSdkAgents \?\? \[\]\)\.includes\(id\)/);
   assert.match(src, /wc\.send\(`pty:data:\$\{id\}`/);
   assert.match(src, /setInterval\(runAgentSdkBeat/);

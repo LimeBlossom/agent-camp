@@ -23,6 +23,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const REPO = path.join(__dirname, '..');
 const RUNNER = path.join(REPO, 'resources', 'agent-sdk-worker-runner.mjs');
@@ -139,7 +140,7 @@ test('with no compact rule configured, the Boss spawn follows the default rule',
 
 test('index.ts routes both launch paths through the helpers tested here', () => {
   // The behaviour is tested above by calling the helpers; this only pins that the two call sites use them.
-  const src = fs.readFileSync(path.join(REPO, 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   assert.match(src, /Object\.assign\(opts, contextLaunch\(opts, provider, contextRule\('compact'\)\)\)/);
   assert.match(src, /compactRule: \(\) => contextRule\('compact'\)/);
   assert.match(src, /return contextRuleOf\(readConfig\(\), action\)/);

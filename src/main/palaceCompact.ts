@@ -56,6 +56,15 @@ export async function compactPalace(palaceDir: string, minBytes = COMPACT_MIN_BY
   return { ran: true, before, after: statSync(file).size };
 }
 
+/**
+ * True when a compaction attempted at `lastMs` no longer holds back one at `nowMs`: a full
+ * interval has passed, or `lastMs` lies in the future (the clock rolled back), which would
+ * otherwise keep the gate shut until the clock caught up.
+ */
+export function compactIntervalElapsed(nowMs: number, lastMs: number): boolean {
+  return lastMs > nowMs || nowMs - lastMs >= COMPACT_INTERVAL_MS;
+}
+
 /** Camp's own record of the last successful compaction, beside the palace (never inside it). */
 export const COMPACT_RECORD_FILE = 'palace-compact.json';
 
@@ -69,14 +78,16 @@ export function readLastCompactMs(home: string): number {
 
 /**
  * Compacts at most once per COMPACT_INTERVAL_MS across Camp launches: the time of the last
- * successful run is persisted at `home`. A missing or corrupt record counts as due and is
+ * successful run is persisted at `home`. A missing, corrupt or future-dated record counts as due and is
  * rewritten by the next successful run. Returns null when not due.
  */
 export async function compactPalaceIfDue(
   home: string, nowMs: number, compact: (palaceDir: string) => Promise<CompactResult> = compactPalace,
   onSpawn?: (c: ChildProcess) => void
 ): Promise<CompactResult | null> {
-  if (nowMs - readLastCompactMs(home) < COMPACT_INTERVAL_MS) return null;
+  const last = readLastCompactMs(home);
+  // A record dated after now (clock rolled back) is untrustworthy: treat as due so the run rewrites it.
+  if (last <= nowMs && nowMs - last < COMPACT_INTERVAL_MS) return null;
   const r = compact === compactPalace
     ? await compactPalace(join(home, 'palace'), undefined, undefined, onSpawn)
     : await compact(join(home, 'palace'));

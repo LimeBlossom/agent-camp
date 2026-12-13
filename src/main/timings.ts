@@ -201,7 +201,9 @@ export type ActiveTimers = { -readonly [K in keyof typeof TIMER_PERIOD_KEY]?: Li
 export function armLive(timers: ActiveTimers, name: keyof ActiveTimers, fn: () => void, config?: Partial<HarnessConfig> | null): void {
   stopLive(timers, name);
   const periodMs = getTimings(config === undefined ? readConfigSafe() : config)[TIMER_PERIOD_KEY[name]];
-  timers[name] = { handle: setInterval(fn, periodMs), fn, periodMs };
+  // The stall probe labels an anonymous timer by its registering frame, which here is always armLive; name the tick after its timer instead.
+  const tick = Object.defineProperty(() => fn(), 'name', { value: String(name) });
+  timers[name] = { handle: setInterval(tick, periodMs), fn, periodMs };
 }
 
 export function stopLive(timers: ActiveTimers, name: keyof ActiveTimers): void {

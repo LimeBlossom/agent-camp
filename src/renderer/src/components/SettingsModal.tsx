@@ -225,6 +225,7 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   // ─── v0.3.4 redesign: settings that were onboarding-trapped or UI-less ────
   const cfgX = config as HarnessConfig & {
     strongKeepalive?: boolean; audience?: string; autoMode?: boolean;
+    claudePacer?: { enabled?: boolean; marginPoints?: number };
     defaultModel?: string; maxTurns?: number; semanticMemory?: boolean;
   };
   /**
@@ -272,6 +273,12 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
     const next = !keepAwake;
     setKeepAwake(next);
     stage({ strongKeepalive: next } as Partial<HarnessConfig>);
+  };
+  const [claudePacerOn, setClaudePacerOn] = useState<boolean>(cfgX.claudePacer?.enabled !== false);
+  const toggleClaudePacer = (): void => {
+    const next = !claudePacerOn;
+    setClaudePacerOn(next);
+    stage({ claudePacer: { ...cfgX.claudePacer, enabled: next } } as Partial<HarnessConfig>);
   };
   const [simpleMode, setSimpleMode] = useState<boolean>(cfgX.audience === 'non-technical');
   // Renderer-local, not part of HarnessConfig — it only changes how this window
@@ -1066,6 +1073,17 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                             </div>
                             <PixelButton variant={keepAwake ? 'primary' : 'secondary'} size="sm" onClick={toggleKeepAwake}>
                               {keepAwake ? t('common.on') : t('common.off')}
+                            </PixelButton>
+                          </div>
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
+                            <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+                              <span style={{ fontSize: 13, lineHeight: '20px', color: 'var(--cth-ink-900)' }}>{t('settings.general.claudePacer')}</span>
+                              <span style={{ fontSize: 12, lineHeight: '16px', color: 'var(--cth-ink-500)' }}>
+                                {t('settings.general.claudePacerDesc')}
+                              </span>
+                            </div>
+                            <PixelButton variant={claudePacerOn ? 'primary' : 'secondary'} size="sm" onClick={toggleClaudePacer}>
+                              {claudePacerOn ? t('common.on') : t('common.off')}
                             </PixelButton>
                           </div>
                           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>

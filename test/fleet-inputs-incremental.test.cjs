@@ -2,6 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { FleetInputs } = loadTs('src/main/fleetInputs.ts');
 
 function rig() {
@@ -25,7 +26,7 @@ test('card 2040: fleet:agents repeats no registry/tasks/inbox scan when no file 
 });
 
 test('card 2040: the fleet snapshot reads registry, tasks and inbox through FleetInputs', () => {
-  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '../src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const body = src.slice(src.indexOf('function writeFleetSnapshot(): void'), src.indexOf('function armHeartbeat'));
   assert.match(body, /fleetInputs\.registry/);
   assert.match(body, /fleetInputs\.tasks\(\)/);

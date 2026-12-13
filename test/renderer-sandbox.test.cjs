@@ -1,4 +1,5 @@
 'use strict';
+const { indexSource } = require('../test-support/main-source.cjs');
 
 /**
  * Pins the Electron renderer boundary on every application-created window.
@@ -26,7 +27,7 @@ function property(object, name) {
 }
 
 function browserWindowOptions() {
-  const text = fs.readFileSync(sourcePath, 'utf8');
+  const text = indexSource();
   const source = ts.createSourceFile(sourcePath, text, ts.ScriptTarget.Latest, true);
   const windows = [];
 

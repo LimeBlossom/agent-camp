@@ -20,6 +20,7 @@ function door({ ptyLive = false, spawnResult = { ok: true }, provider, restorabl
   const calls = { setDormancy: [], spawned: [], accepted: [], refused: [], sync: 0, released: 0 };
   const scope = {
     explicitWakeDispatches: new Map(),
+    externalRestartQuitting: false,
     poolWakeError: () => null,
     hive: {
       registry: () => ({ godId: 'boss', agents: { b: agent } }),

@@ -240,6 +240,21 @@ function stationForTool(tool: string): { station: StationKind; carry?: ToolKind 
  *   3. wakes idle agents that have unread inbox messages so collaboration
  *      doesn't stall while an agent sits at its prompt.
  */
+/** Card 4801: the row main rebuilt for an unarchived agent no list here holds. Its character and
+ *  accent go through the cast like a spawn's, so a blank or retired look still renders. */
+function castedUnarchiveEntry(id: string, entry: Record<string, unknown> | undefined): Agent | undefined {
+  const raw = entry as Partial<Agent> | undefined;
+  if (!raw || raw.id !== id) return undefined;
+  const cast = activeCast();
+  const castMember = (q?: string) =>
+    q ? cast.members.find((m) => m.name === q || m.displayName.toLowerCase() === q)?.name : undefined;
+  const character = castMember(raw.character?.trim().toLowerCase()) ?? castMember((raw.name || id).toLowerCase()) ?? cast.defaultCharacter;
+  let h = 0;
+  for (const ch of id) h = (h + ch.charCodeAt(0)) % SPAWN_ACCENTS.length;
+  const accent = SPAWN_ACCENTS.find((a) => a === raw.accent) ?? SPAWN_ACCENTS[h];
+  return { ...raw, character, accent } as Agent;
+}
+
 export function useHive(config: HarnessConfig | null): void {
   // Per-agent dedup for the inbox-wake nudge: every inbox message id we have
   // already nudged this agent about. A SET, not a high-water mark.
@@ -1509,7 +1524,7 @@ export function useHive(config: HarnessConfig | null): void {
       if (e?.id) useStore.getState().archiveAgent(e.id);
     });
     const offUnarchive = window.cth.onHiveAgentUnarchived?.((e) => {
-      if (e?.id) useStore.getState().reopenArchivedAgent(e.id);
+      if (e?.id) useStore.getState().reopenArchivedAgent(e.id, e.entry && castedUnarchiveEntry(e.id, e.entry));
     });
     const offAgentConfig = window.cth.onHiveAgentConfigChanged?.((e) => {
       if (!Array.isArray(e?.patches)) return;

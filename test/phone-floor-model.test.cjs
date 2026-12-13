@@ -158,6 +158,18 @@ const browser = process.env.PHONE_TEST_BROWSER || ['/usr/bin/google-chrome', '/u
 const BROWSER_ATTEMPT_MS = 10000;
 // The profile lives on tmpfs when there is one: Chrome's startup and shutdown fsyncs on the profile are
 // what stall under disk writeback, and a RAM-backed profile has no disk to wait on.
+// Chrome bundles a fontconfig whose cache format the system cache lacks, so a fresh XDG_CACHE_HOME makes every launch
+// rescan all installed fonts (disk-bound, unbounded under writeback). One cache shared across launches and runs fixes it;
+// /var/tmp (not TMPDIR, which run-suite points at a per-run folder; not HOME, read-only in the jail) outlives the suite run.
+// The first of these that is writable wins (the jail makes /var/tmp read-only; /dev/shm is tmpfs).
+function fontCacheDir() {
+  for (const root of ['/var/tmp', '/dev/shm', os.tmpdir()]) {
+    const dir = path.join(root, `phone-floor-model-chrome-${os.userInfo().uid}`);
+    try { fs.mkdirSync(dir, { recursive: true }); return dir; } catch { /* try the next root */ }
+  }
+  throw new Error('no writable directory for the shared font cache');
+}
+const FONT_CACHE_DIR = fontCacheDir();
 const PROFILE_ROOT = fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir();
 // --dump-dom prints the whole document and only then shuts Chrome down. That shutdown makes serial
 // fsyncs on the profile, and on the merge gate's disk-backed TMPDIR under suite load it outlasted
@@ -176,7 +188,7 @@ function launchBrowser(host, profile, opts = {}) {
   const bin = opts.browser || browser;
   const killWaitMs = opts.killWaitMs ?? BROWSER_KILL_WAIT_MS;
   return new Promise((resolve, reject) => {
-    const env = { ...process.env, HOME: profile, XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile };
+    const env = { ...process.env, HOME: profile, XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: FONT_CACHE_DIR };
     for (const key of ['DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR']) delete env[key];
     const child = spawn(bin, ['--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
       '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`,
@@ -217,6 +229,31 @@ test('launchBrowser fails clearly when the browser outlives the kill', async () 
     assert.ok(Date.now() - started < 5000, 'must reject within the bounded wait');
   } finally {
     if (child) try { process.kill(child.pid, 'SIGKILL'); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+// Chrome bundles its own fontconfig (cache format 11, while the system cache in /var/cache is format 9),
+// so a cache dir inside the per-launch profile makes every launch rescan every installed font: about
+// 400 font files read from disk, which stalled past BROWSER_ATTEMPT_MS on all four attempts under the
+// merge gate's IO load (stdout=0). Launches must share one font cache that outlives the profile.
+test('launchBrowser gives every launch the same font cache, outside its profile', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-cache-'));
+  const fake = path.join(dir, 'fake-browser.sh');
+  fs.writeFileSync(fake, '#!/bin/sh\necho "<html>$XDG_CACHE_HOME</html>"\n', { mode: 0o755 });
+  const cacheOf = (dom) => dom.trim().replace(/^<html>|<\/html>$/g, '');
+  try {
+    const profiles = [path.join(dir, 'chrome-a'), path.join(dir, 'chrome-b')];
+    const caches = [];
+    for (const profile of profiles) {
+      fs.mkdirSync(profile);
+      caches.push(cacheOf(await launchBrowser('/x/host.html', profile, { browser: fake })));
+    }
+    assert.ok(caches[0], 'the browser must get a cache dir');
+    assert.equal(caches[1], caches[0], 'both launches must share one font cache');
+    for (const profile of profiles) {
+      assert.ok(path.relative(profile, caches[0]).startsWith('..'), `cache ${caches[0]} must not live in profile ${profile}`);
+    }
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

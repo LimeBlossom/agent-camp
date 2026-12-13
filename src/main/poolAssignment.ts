@@ -3,7 +3,7 @@ import { isCardBlocked } from '../shared/waitingOn';
 import { currentStep } from '../shared/cardSteps';
 import { isCardNeed } from '../shared/cardNeeds';
 import { openCards, sortOpenCards } from '../shared/openCards';
-import { doneAwaitsBoss, poolKinds, poolNeeds, queuedPoolCard, stepKind, type PoolCard, type PoolKind } from '../shared/poolCard';
+import { doneAwaitsBoss, poolKinds, poolNeeds, poolWorkError, queuedPoolCard, stepKind, type PoolCard, type PoolKind } from '../shared/poolCard';
 import { isBlockedByDeps } from '../shared/taskDeps';
 import { hasOpenAsk } from '../shared/taskLedger';
 import { isTestsOnlyRole } from '../shared/agentRole';
@@ -248,6 +248,59 @@ export class PoolStallWatch {
   }
 }
 
+const waitingPoolCard = (c: PoolCard, cards: readonly PoolCard[]): boolean =>
+  c.status === 'todo' && c.assignment === 'pool' && !!c.id && !c.assignee && !c.supersededBy && !c.heldAnswer &&
+  !isBacklogged(c) && !isCardBlocked(c, cards) && !isWaitingOnLime(c);
+
+/** Unblocked todo pool cards the pool refuses outright (poolWorkError), which the claim queue never counts. */
+export const refusedPoolCount = (cards: readonly PoolCard[]): number =>
+  cards.filter((c) => c.status === 'todo' && c.assignment === 'pool' && !!poolWorkError(c) && waitingPoolCard(c, cards)).length;
+
+/** Why a pool card the claim pass cannot start is stuck, or null when it is not a stall cause (blocked, busy fit). */
+function stallCause(c: PoolCard, cards: readonly PoolCard[], workers: readonly PoolWorker[]): string | null {
+  if (!waitingPoolCard(c, cards)) return null;
+  const project = typeof c.project === 'string' && c.project ? c.project : 'no project';
+  const err = poolWorkError(c);
+  if (err) {
+    const held = c.approveAction ? 'an approve action' : c.reviewPassed ? 'a passed review' : c.netAllow != null ? 'a network allow list' : null;
+    return held ? `${project} cards with ${held}, which the pool never claims; assign them by hand` : `${project}: ${err}`;
+  }
+  if (!queuedPoolCard(c)) return null;
+  const unknown = poolNeeds(c).filter((n) => !isCardNeed(n));
+  if (unknown.length) return `cards needing ${unknown.join(', ')}, which is not a known need`;
+  if (workers.some((w) => workerFitsCard(w, c))) return null;
+  const missing = poolNeeds(c).find((n) => !workers.some((w) => w.needs?.includes(n)));
+  if (missing) return `cards needing ${missing}, which no pool worker has`;
+  if (!workers.some((w) => w.projects.includes(project))) return `cards in project ${project}, which no pool worker takes`;
+  return `${project} cards whose kinds and needs no single pool worker covers`;
+}
+
+/** The pool's todo cards it cannot start, grouped by cause, largest first, with a few card ids each. */
+export function poolStallCauses(cards: readonly PoolCard[], state: PoolState): string[] {
+  const groups = new Map<string, string[]>();
+  for (const c of cards) {
+    const cause = stallCause(c, cards, state.workers);
+    if (cause) groups.set(cause, [...(groups.get(cause) ?? []), c.id as string]);
+  }
+  return [...groups].sort((a, b) => b[1].length - a[1].length)
+    .map(([cause, ids]) => `${ids.length} ${cause} (${ids.slice(0, STALL_EXAMPLE_IDS).join(', ')}${ids.length > STALL_EXAMPLE_IDS ? ', ...' : ''})`);
+}
+
+const STALL_EXAMPLE_IDS = 3;
+/** A stall whose causes are unchanged mails the Boss again only after this long. */
+export const POOL_STALL_REMAIL_MS = 2 * 60 * 60_000;
+
+/** Mails the Boss a stall's causes when they changed or the last mail is older than POOL_STALL_REMAIL_MS. */
+export class PoolStallMail {
+  private last: { key: string; at: number } | null = null;
+  due(causes: readonly string[], now: number): boolean {
+    const key = causes.map((c) => c.replace(/^\d+ | \(.*\)$/g, '')).join('\n');
+    if (this.last && this.last.key === key && now - this.last.at < POOL_STALL_REMAIL_MS) return false;
+    this.last = { key, at: now };
+    return true;
+  }
+}
+
 export interface PoolPassOutcomeDeps<T extends PoolCard> {
   cards: readonly T[];
   state: PoolState;
@@ -260,6 +313,8 @@ export interface PoolPassOutcomeDeps<T extends PoolCard> {
   log: (entry: Record<string, unknown>) => void;
   warn: (message: string) => void;
   noteTasksChanged: () => void;
+  stallMail?: PoolStallMail;
+  mailBoss?: (subject: string, body: string) => void;
 }
 
 /** Everything runPoolPass does after planPoolClaim: claim, promote the claimed worker, and stall reporting. */
@@ -276,7 +331,7 @@ export function settlePoolPass<T extends PoolCard>(d: PoolPassOutcomeDeps<T>): b
   const reason = (): string => (diag ? (full ??= diagnosePoolNoProposal(d.cards, d.state)).reason : '');
   const idleWorkers = diag ? diag.workers.filter((w) => w.idle && !w.onHold && !w.quotaHeld && !w.busyCards).length : 0;
   const stallMsg = d.watch.check({
-    todoCount: diag ? diag.todoCount : d.queuedCount,
+    todoCount: diag ? diag.todoCount + refusedPoolCount(d.cards) : d.queuedCount,
     idleWorkers,
     reason,
     claimed,
@@ -284,7 +339,12 @@ export function settlePoolPass<T extends PoolCard>(d: PoolPassOutcomeDeps<T>): b
   });
   if (stallMsg) {
     d.warn(`[pool] ${stallMsg}`);
-    d.log({ kind: 'pool-stalled', message: stallMsg, todoCount: diag?.todoCount ?? d.queuedCount, idleWorkers, reason: reason() });
+    const causes = poolStallCauses(d.cards, d.state);
+    d.log({ kind: 'pool-stalled', message: stallMsg, todoCount: diag?.todoCount ?? d.queuedCount, idleWorkers, reason: reason(), ...(causes.length ? { causes } : {}) });
+    if (causes.length && d.mailBoss && d.stallMail?.due(causes, d.now)) {
+      d.mailBoss(`Pool stalled: ${idleWorkers} idle workers, no card they can claim`,
+        `For 15 minutes no pool worker could start a card. Todo pool cards it cannot start:\n${causes.map((c) => `- ${c}`).join('\n')}`);
+    }
   }
   return claimed;
 }

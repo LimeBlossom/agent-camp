@@ -240,9 +240,9 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
     conflicted = files;
 
     const [branchChange, targetChange, resolution] = await Promise.all([
-      git(repo, ['diff', fork, original, '--', ...files]),
-      git(repo, ['diff', fork, base, '--', ...files]),
-      git(repo, ['diff', base, resolvedTip, '--', ...files])
+      git(repo, ['diff', '--no-prefix', fork, original, '--', ...files]),
+      git(repo, ['diff', '--no-prefix', fork, base, '--', ...files]),
+      git(repo, ['diff', '--no-prefix', base, resolvedTip, '--', ...files])
     ]);
     const review = await agent({
       role: 'reviewer', model: GATE_REVIEWER_MODEL, cwd: tree, timeoutMs: GATE_REVIEWER_TIMEOUT_MS,

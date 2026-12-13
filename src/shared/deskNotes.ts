@@ -5,7 +5,7 @@ export const DESK_NOTE_CAP = 6;
 /** Horizontal step between desk notes, px. */
 export const DESK_NOTE_STEP = 7;
 
-/** Status the floor draws for a card: a raw-doing card the Tasks tab does not count as Doing (it waits on a worker, review or merge) is 'waiting' and draws nothing on a desk. */
+/** Status the floor draws for a card. A raw-doing card the Tasks tab does not count as Doing moves to the board its column names: blocked (waits on a worker or card) to the blocked cork, review (waits on the Boss) to the todo cork. Never dropped. */
 export function floorStatus(card: { status?: unknown }, allTasks: readonly unknown[]): string {
   return floorStatusOf(allTasks)(card);
 }
@@ -15,7 +15,9 @@ export function floorStatusOf(allTasks: readonly unknown[]): (card: { status?: u
   const column = cardColumnsOf(allTasks);
   return (card) => {
     const raw = String(card.status ?? 'todo');
-    return raw === 'doing' && column(card) !== 'doing' ? 'waiting' : raw;
+    if (raw !== 'doing') return raw;
+    const col = column(card);
+    return col === 'blocked' ? 'blocked' : col === 'review' ? 'todo' : raw;
   };
 }
 

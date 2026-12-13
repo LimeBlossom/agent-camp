@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { existsSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -700,7 +701,10 @@ export function evaluateAndExecuteFfMerge(opts: {
   if (gitCmd(repo, ['merge-base', '--is-ancestor', 'FETCH_HEAD', target]).status === 0) {
     const integrated = `${branch} is already integrated into ${target}`;
     const ahead = worktreeAheadOf(repo, worktree, target, gitCmd);
-    if (ahead) {
+    // The review approved exactly the worktree's head and it builds on the branch tip (a detached or lagging
+    // branch ref): that head is the work to merge, so the stale ref does not make it "integrated".
+    const reviewedAhead = Boolean(ahead && opts.expectedHead && ahead === opts.expectedHead);
+    if (ahead && !reviewedAhead) {
       return {
         ok: false,
         refused: true,
@@ -711,8 +715,10 @@ export function evaluateAndExecuteFfMerge(opts: {
         cardId: opts.cardId
       };
     }
-    const head = gitCmd(repo, ['rev-parse', 'FETCH_HEAD']).stdout.trim();
-    return { ok: false, skipped: true, repo, branch, target, reason: integrated, cardId: opts.cardId, alreadyMerged: true, worktree, head };
+    if (!reviewedAhead) {
+      const head = gitCmd(repo, ['rev-parse', 'FETCH_HEAD']).stdout.trim();
+      return { ok: false, skipped: true, repo, branch, target, reason: integrated, cardId: opts.cardId, alreadyMerged: true, worktree, head };
+    }
   }
   if (opts.closing && allPatchesOn(repo, target, gitCmd)) {
     return { ok: false, skipped: true, repo, branch, target, reason: `every commit of ${branch} is already on ${target} by patch-id`, cardId: opts.cardId, alreadyMerged: true };
@@ -1165,13 +1171,52 @@ function tipPatchesOnTarget(repo: string, target: string, head: string, gitCmd: 
   return lines.length > 0 && lines.every((l) => l.startsWith('- '));
 }
 
-/** True when the card's reviewPassed names this branch tip: the Boss reviewed exactly this head. */
+/** The ORDERED `git patch-id --verbatim` list of the commits in `target..tip` (a merge counts by its first-parent diff; empty diffs skipped), or
+ *  undefined for an empty range, an unresolved target or tip, or any git failure. Never throws. */
+function orderedPatchIds(repo: string, tip: string, target: string, gitCmd: typeof defaultGit): string[] | undefined {
+  try {
+    if (!repo || !target || !tip || !resolveCommit(repo, target, gitCmd) || !resolveCommit(repo, tip, gitCmd)) return undefined;
+    const revs = gitCmd(repo, ['rev-list', '--reverse', `${target}..${tip}`]);
+    if (revs.status !== 0) return undefined;
+    const ids: string[] = [];
+    for (const rev of revs.stdout.split('\n').map((l) => l.trim()).filter(Boolean)) {
+      // A merge commit's content is its diff against its first parent (an evil merge or a changed resolution changes the key).
+      // --binary hashes binary content, and --verbatim keeps whitespace: a whitespace-only or binary change is a new patch.
+      const diff = gitCmd(repo, ['show', '--format=', '-m', '--first-parent', '--binary', rev]);
+      if (diff.status !== 0) return undefined;
+      if (!diff.stdout.trim()) continue;
+      const id = gitCmd(repo, ['patch-id', '--verbatim'], diff.stdout);
+      const first = id.status === 0 ? id.stdout.trim().split(/\s+/)[0] : '';
+      if (!first) return undefined;
+      ids.push(first);
+    }
+    return ids.length ? ids : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Identity of a branch's patch set past its target: sha1 of the ordered patch-id list. A rebase onto a moved target keeps
+ *  it; a changed, added, dropped or reordered commit changes it. Undefined when it cannot be known. Never throws. */
+export function patchKeyOf(repo: string, tip: string, target: string, gitCmd: typeof defaultGit = defaultGit): string | undefined {
+  const ids = orderedPatchIds(repo, tip, target, gitCmd);
+  return ids ? createHash('sha1').update(ids.join('\n')).digest('hex') : undefined;
+}
+
+/** True when the card's reviewPassed names this branch tip: the Boss reviewed exactly this head, or (card 5585) the
+ *  tip carries the same ordered patches past the target as the accepted head did (a rebase), unless that head was declined. */
 function reviewPassedAt(card: Record<string, unknown> | null, tip: string, branch: string, gitCmd: typeof defaultGit, repo: string): boolean {
   const rp = card?.reviewPassed;
   if (!isRaw(rp) || typeof rp.head !== 'string') return false;
   if (typeof rp.branch === 'string' && rp.branch !== branch) return false;
   const head = resolveCommit(repo, rp.head, gitCmd);
-  return !!head && head === tip;
+  if (head && head === tip) return true;
+  if (typeof rp.branch !== 'string' || typeof rp.target !== 'string' || !head) return false;
+  const decline = card?.replayDecline;
+  if (isRaw(decline) && decline.head === rp.head) return false;
+  const accepted = orderedPatchIds(repo, head, rp.target, gitCmd);
+  const now = accepted && orderedPatchIds(repo, tip, rp.target, gitCmd);
+  return !!accepted && !!now && accepted.length === now.length && accepted.every((id, i) => id === now[i]);
 }
 
 /** True when the card's reviewPassed names its typed branch's tip right now (card 2182): a held done at that head can merge. */

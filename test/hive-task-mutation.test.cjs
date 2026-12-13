@@ -15,6 +15,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -88,7 +89,7 @@ test('patch refuses an unknown card without rewriting the ledger', (t) => {
 test('renderer task actions never send a whole stale ledger back to main', () => {
   const root = path.resolve(__dirname, '..');
   const preload = fs.readFileSync(path.join(root, 'src/preload/index.ts'), 'utf8');
-  const main = fs.readFileSync(path.join(root, 'src/main/index.ts'), 'utf8');
+  const main = indexSource();
   const sources = [
     'src/renderer/src/components/AskMeTab.tsx',
     'src/renderer/src/components/TaskDetailOverlay.tsx',
@@ -112,7 +113,7 @@ test('renderer task actions never send a whole stale ledger back to main', () =>
 
 test('webhook dispatch appends via atomic addTask, not a stale whole-ledger rewrite', () => {
   const root = path.resolve(__dirname, '..');
-  const main = fs.readFileSync(path.join(root, 'src/main/index.ts'), 'utf8');
+  const main = indexSource();
   const fn = main.slice(main.indexOf('function dispatchWebhookWork'),
     main.indexOf('function handleWebhookMessage'));
   // The card must be appended through hive.addTask(card) — which reads the LATEST

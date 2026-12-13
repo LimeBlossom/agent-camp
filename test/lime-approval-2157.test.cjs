@@ -64,23 +64,33 @@ test('a rebased head with the approved patch ids merges on the recorded approval
   assert.equal(res.ok, true, res.error);
 });
 
-test('a head with different patch ids is not covered by the recorded approval', (t) => {
+// Card 3961: a head with other patch ids is covered too (the approval belongs to the card), unless the token net moved
+// to higher since Lime approved; that keeps the 2157 refusal.
+test('a head with different patch ids is not covered once the token net moved to higher', (t) => {
   const f = fixture(t, {});
   commit(f.wt, 'c.txt', 'not approved\n');
-  f.write({ limeApproval: { head: f.approvedHead, patchIds: f.ids, answeredAt: '2026-12-07T00:24:08Z' } });
+  f.write({ tokens: { net: 'higher', adds: 'x', removes: 'x', payer: 'boss', reason: 'x' }, limeApproval: { head: f.approvedHead, patchIds: f.ids, answeredAt: '2026-12-07T00:24:08Z' } });
   const res = merge(f);
   assert.equal(res.ok, false);
   assert.match(res.error, /approval/i);
 });
 
-test('a head carrying the approved commits plus a new one names only the new commit in the refusal', (t) => {
+test('a held head carrying the approved commits plus a new one names only the new commit in the refusal', (t) => {
   const f = fixture(t, {});
   commit(f.wt, 'c.txt', 'not approved\n');
-  f.write({ limeApproval: { head: f.approvedHead, patchIds: f.ids, answeredAt: '2026-12-07T00:24:08Z' } });
+  f.write({ tokens: { net: 'higher', adds: 'x', removes: 'x', payer: 'boss', reason: 'x' }, limeApproval: { head: f.approvedHead, patchIds: f.ids, answeredAt: '2026-12-07T00:24:08Z' } });
   const res = merge(f);
   assert.equal(res.ok, false);
   assert.match(res.error, /ask her only about the new commit: [0-9a-f]{8} c\.txt\./);
   assert.doesNotMatch(res.error, /a\.txt|b\.txt/);
+});
+
+test('card 3961: a head with a new commit merges on the carried approval when nothing was flagged', (t) => {
+  const f = fixture(t, {});
+  commit(f.wt, 'c.txt', 'merge-review fix\n');
+  f.write({ limeApproval: { head: f.approvedHead, patchIds: f.ids, answeredAt: '2026-12-07T00:24:08Z' } });
+  const res = merge(f);
+  assert.equal(res.ok, true, res.error);
 });
 
 test('limeApprovalNewCommits is null for an exact match, a missing approval, or a branch that dropped an approved commit', (t) => {
@@ -108,11 +118,22 @@ test('the same extra commit without a recorded send-back still waits on Lime', (
   assert.equal(merge(f).ok, false);
 });
 
-test('a finding-fix head that dropped an approved commit is not covered', (t) => {
+// Card 3961: the approval belongs to the card, so a rework that dropped an approved commit still merges on it (the
+// merge review gates that head); only a move to a higher token net brings it back to Lime.
+test('a finding-fix head that dropped an approved commit merges on the carried approval', (t) => {
   const f = fixture(t, {});
   git('-C', f.wt, 'reset', '-q', '--hard', 'HEAD~1');
   commit(f.wt, 'fix.txt', 'fix\n');
   f.write({ limeApproval: { head: f.approvedHead, patchIds: f.ids, answeredAt: '2026-12-07T00:24:08Z', findingFixFrom: f.rebasedHead } });
+  const res = merge(f);
+  assert.equal(res.ok, true, res.error);
+});
+
+test('a finding-fix head that dropped an approved commit is not covered once the token net moved to higher', (t) => {
+  const f = fixture(t, {});
+  git('-C', f.wt, 'reset', '-q', '--hard', 'HEAD~1');
+  commit(f.wt, 'fix.txt', 'fix\n');
+  f.write({ tokens: { net: 'higher', adds: 'x', removes: 'x', payer: 'boss', reason: 'x' }, limeApproval: { head: f.approvedHead, patchIds: f.ids, answeredAt: '2026-12-07T00:24:08Z', findingFixFrom: f.rebasedHead } });
   assert.equal(merge(f).ok, false);
 });
 

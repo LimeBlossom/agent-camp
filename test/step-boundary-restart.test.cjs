@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource, indexSource } = require('../test-support/main-source.cjs');
 
 const { createModelSwitcher } = loadTs('src/main/modelSwitch.ts');
 const { createTestsCheckpoint } = loadTs('src/main/testsCheckpoint.ts');
@@ -142,9 +143,9 @@ test('the Boss and a sleeping agent are never restarted at a step boundary', asy
 });
 
 test('a landed stepDone reaches the step boundary', () => {
-  const hive = fs.readFileSync(path.join(__dirname, '..', 'src/main/hive.ts'), 'utf8');
+  const hive = hiveSource();
   assert.ok(/setStepObserver\(/.test(hive), 'hive.ts takes a step observer');
   assert.ok(/stepChange\(/.test(hive), 'hive.ts finds the step change with stepChange');
-  const main = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const main = indexSource();
   assert.ok(/hive\.setStepObserver\([^]*?stepBoundary\.onStepAdvance\(/.test(main), 'index.ts wires the observer to stepBoundary.onStepAdvance');
 });

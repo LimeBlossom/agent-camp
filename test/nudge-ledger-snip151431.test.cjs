@@ -2,6 +2,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource, indexSource } = require('../test-support/main-source.cjs');
 
 // Card snip-20261207-151431: the renderer's queued inbox nudge and the main-process
 // worker-wake watchdog each kept their own "already announced" set, so one new id woke
@@ -78,7 +79,7 @@ test('the ids a start message names are the messages it lists', () => {
 
 // Wiring: every inbox-nudge path asks the one ledger, and the spawn seeds it.
 test('the watchdog, the renderer delivery and the spawn all go through the ledger', () => {
-  const index = fs.readFileSync('src/main/index.ts', 'utf8');
+  const index = indexSource();
   const beat = index.slice(index.indexOf('function runWorkerWakeBeat'), index.indexOf('function keepRunningIds'));
   assert.match(beat, /hive\.claimNudgeIds\(/, 'the watchdog names only claimed ids');
   assert.match(index, /ipcMain\.handle\('hive:claim-nudge-ids'/);
@@ -86,6 +87,6 @@ test('the watchdog, the renderer delivery and the spawn all go through the ledge
   assert.match(preload, /hiveClaimNudgeIds:/);
   const useHive = fs.readFileSync('src/renderer/src/hooks/useHive.ts', 'utf8');
   assert.match(useHive, /window\.cth\.hiveClaimNudgeIds\(/, 'the queued nudge claims its ids at delivery');
-  const hive = fs.readFileSync('src/main/hive.ts', 'utf8');
+  const hive = hiveSource();
   assert.match(hive, /nudges\.startSession\(/, 'a spawn starts a fresh ledger seeded with the start message ids');
 });

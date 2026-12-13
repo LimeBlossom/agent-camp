@@ -8,9 +8,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { AgyTrustWatch } = loadTs('src/main/quotaWatch.ts');
-const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+const source = indexSource();
 const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
 const LIVE_PROMPT = fs.readFileSync(path.join(__dirname, 'fixtures', 'agy-trust.screen.txt'), 'utf8');
 const READY = fs.readFileSync(path.join(__dirname, 'fixtures', 'agy-ready.screen.txt'), 'utf8');

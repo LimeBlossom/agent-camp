@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const Module = require('node:module');
 const { DatabaseSync } = process.getBuiltinModule?.('node:sqlite') ?? {};
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { AgyRefusalTerminal } = loadTs('src/main/agyRefusalTerminal.ts');
 
 const originalLoad = Module._load;
@@ -314,7 +315,7 @@ test('trust prompt records an agent-scoped engine failure that survives teardown
 });
 
 test('index.ts backstop logs agy-folder-trust-stall, triggers limit beat, and blocks antigravity re-pick for that worker', () => {
-  const indexSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const indexSrc = indexSource();
 
   const stallIdx = indexSrc.indexOf("kind: 'agy-folder-trust-stall'");
   assert.ok(stallIdx > 0, 'index.ts must log agy-folder-trust-stall');

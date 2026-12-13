@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const {
   AgentSdkScheduler, AGENT_SDK_INCOMPLETE_RETRY_MS, AGENT_SDK_INCOMPLETE_MAX_RETRIES, COMPLETED_WORK_HISTORY_LIMIT,
   routeSdkAgentSpawn, sdkAgentSpawnDeps, SDK_AGENT_MODEL_CHOICE
@@ -329,7 +330,7 @@ test('the renderer fresh-start pick keeps the current engine on the SDK agent an
 });
 
 // index.ts keeps the model-choice short-circuit for SDK agents (a source check, as before).
-const main = readFileSync('src/main/index.ts', 'utf8');
+const main = indexSource();
 test('index.ts uses the model-choice constant for SDK agents', () => {
   assert.match(main, /if \(isAgentSdkAgent\(agentId\)\) return SDK_AGENT_MODEL_CHOICE;/);
 });

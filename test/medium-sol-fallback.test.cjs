@@ -1,4 +1,5 @@
 'use strict';
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -24,7 +25,7 @@ const SPENT = { percent: 100, roomAtMs: NOW + 60_000 };
 
 // Load the production walk wiring without starting Electron.
 const mainPath = path.join(__dirname, '../src/main/index.ts');
-const main = ts.createSourceFile(mainPath, fs.readFileSync(mainPath, 'utf8'), ts.ScriptTarget.Latest, true);
+const main = ts.createSourceFile(mainPath, indexSource(), ts.ScriptTarget.Latest, true);
 const walkSource = main.statements.find((n) => ts.isFunctionDeclaration(n) && n.name?.text === 'agentWalk');
 const walkJs = ts.transpileModule(walkSource.getText(main), {
   compilerOptions: { target: ts.ScriptTarget.ES2022 }

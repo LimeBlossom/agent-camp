@@ -36,3 +36,34 @@ export function archiveFromLists<T extends ArchivableAgent>(state: ArchiveLists<
   const archivedAgents = [...state.archivedAgents.filter((a) => a.id !== id), archivedEntry];
   return { agents, restorableAgents, archivedAgents };
 }
+
+/**
+ * Card 4801: dismissing a restorable row. An agent that was respawned onto `agents` just
+ * leaves `restorable`; any other lands in `archived`, so it never drops off every list.
+ * Null when `restorable` does not hold it.
+ */
+export function dismissFromLists<T extends ArchivableAgent>(state: ArchiveLists<T>, id: string): ArchiveLists<T> | null {
+  if (!state.restorableAgents.some((a) => a.id === id)) return null;
+  if (!state.agents.some((a) => a.id === id)) return archiveFromLists(state, id);
+  return { ...state, restorableAgents: state.restorableAgents.filter((a) => a.id !== id) };
+}
+
+/**
+ * Card 4801: reopening onto `restorable`. The archived entry wins (it keeps its look);
+ * otherwise `rebuilt` (the row main put on the roster) is adopted when no list holds the id.
+ * Null when there is nothing to do, so a row is never doubled.
+ */
+export function reopenFromLists<T extends ArchivableAgent>(state: ArchiveLists<T>, id: string, rebuilt?: T): ArchiveLists<T> | null {
+  const target = state.archivedAgents.find((a) => a.id === id);
+  if (target) {
+    const reopened = { ...target, archived: false, action: 'reopening' } as T;
+    return {
+      agents: state.agents,
+      archivedAgents: state.archivedAgents.filter((a) => a.id !== id),
+      restorableAgents: [...state.restorableAgents.filter((a) => a.id !== id), reopened]
+    };
+  }
+  if (!rebuilt || rebuilt.id !== id) return null;
+  if (state.agents.some((a) => a.id === id) || state.restorableAgents.some((a) => a.id === id)) return null;
+  return { ...state, restorableAgents: [...state.restorableAgents, { ...rebuilt, archived: false } as T] };
+}

@@ -43,6 +43,8 @@ import { LostSendWatch, denyReasonFor } from './lostSend';
 import { runStudioHooks, type StudioHookOptions } from './studioHooks';
 import type { HelperMode, HelperPlan } from './claudeHelper';
 import { capSpillRead, discardShimSaves, excerptToolOutput, ImagePreviews, TOOL_OUTPUT_DIR, type ImageResize } from './contextSavers';
+import { baseRefNotice, baseRefFailureText } from './baseRefNotice';
+import { projectBases } from './projects';
 import { cutHidesCommand, MAX_HOOK_FRAME_BYTES } from './hookFrame';
 
 /** Bytes of a rejected frame searched for the sender's agent id and event name. */
@@ -722,6 +724,13 @@ export class HookServer {
         updatedToolOutput = excerptToolOutput(p, { fallbackDir: join(tmpdir(), TOOL_OUTPUT_DIR, agentId.replace(/[^A-Za-z0-9_-]/g, '_')) });
       }
     }
+    // Card 3986: a worker whose git write to a project's base was refused by the jail is told the merge tool is the route.
+    let baseRefContext: string | null = null;
+    if ((event === 'PostToolUse' || event === 'PostToolUseFailure') && agentId && !this.hive.isGod(agentId) && !this.hive.isReviewerAgent?.(agentId)) {
+      const root = typeof this.hive.root === 'function' ? this.hive.root() : null;
+      const bases = root ? [...new Set(projectBases(root).map((b) => b.base))] : [];
+      if (bases.length) baseRefContext = baseRefNotice([baseRefFailureText(p), (p as { tool_name?: unknown }).tool_name === 'Bash' ? (p as { error?: unknown }).error : undefined], bases);
+    }
 
     // Keep god's roster CURRENT. fleet.json is always fresh on disk, but god's
     // context is not: after a restart it resumes a transcript describing the old
@@ -754,9 +763,9 @@ export class HookServer {
       }
     }
 
-    if (steer || roster || studioPostContext || compactResume || updatedToolOutput) {
+    if (steer || roster || studioPostContext || compactResume || updatedToolOutput || baseRefContext) {
       this.emit(agentId, event, p);
-      const additionalContext = [roster, steer, studioPostContext, compactResume].filter(Boolean).join('\n\n');
+      const additionalContext = [roster, steer, studioPostContext, baseRefContext, compactResume].filter(Boolean).join('\n\n');
       return {
         hookSpecificOutput: {
           hookEventName: event,

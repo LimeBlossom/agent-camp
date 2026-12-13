@@ -31,7 +31,7 @@ import { cardRelationError } from '../shared/cardRelations';
 import { ambiguousCardRefReason, resolveCardRef, resolveCardRefList } from '../shared/cardRef';
 import { doneAwaitsBoss, needsChosenWorker, poolRefusalFix, poolWorkError, type PoolCard, type WorkerNeedsLookup } from '../shared/poolCard';
 import { WORKER_WAIT_FORMS, computeWaitingOn, planWorkerWait, workerWaitOf, workerWaitShapeError } from '../shared/waitingOn';
-import { coverageError, keepApproval, noVideoReasonError, reviewVerdictsError, stripLimeApproval, tokensError, tokensHasApproval, tokensNetHigher, videoEvidenceError } from '../shared/closeFields';
+import { TESTS_READY_EVIDENCE_MAX_CHARS, coverageError, keepApproval, noVideoReasonError, reviewVerdictsError, stripLimeApproval, tokensError, tokensHasApproval, tokensNetHigher, videoEvidenceError } from '../shared/closeFields';
 import { statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 
@@ -66,7 +66,7 @@ const WORKER_PATCH = new Set(['id', 'status', 'notesAppend', 'result', 'nickname
 /** The video gate and review verdicts are the Boss's alone: a worker that could store them would pass its own close gate or judge findings on its own card. */
 const VIDEO_FIELDS = ['videoEvidence', 'noVideoReason'];
 /** The Boss may also re-plan a card. */
-const BOSS_PATCH = new Set([...WORKER_PATCH, ...VIDEO_FIELDS, 'title', 'description', 'bugFix', 'assignee', 'assignment', 'preferredAssignee', 'priority', 'project', 'dependsOn', 'notes', 'humanQAAppend', 'resultsAppend', 'difficulty', 'difficultyReason', 'engine', 'engineQuote', 'kind', 'kindReason', 'needs', 'backloggedAt', 'fence', 'netAllow', 'approveAction', 'reviewPassed', 'approvalRequired', 'merge', 'steps', 'tests', 'lane', 'related', 'supersededBy', 'reviewVerdicts', 'mergesAppend', 'dirtyWorktreeResolution', 'designRows']);
+const BOSS_PATCH = new Set([...WORKER_PATCH, ...VIDEO_FIELDS, 'title', 'description', 'bugFix', 'assignee', 'assignment', 'preferredAssignee', 'priority', 'project', 'dependsOn', 'notes', 'humanQAAppend', 'resultsAppend', 'difficulty', 'difficultyReason', 'engine', 'engineQuote', 'backlogQuote', 'kind', 'kindReason', 'needs', 'backloggedAt', 'fence', 'netAllow', 'approveAction', 'reviewPassed', 'approvalRequired', 'merge', 'steps', 'tests', 'lane', 'related', 'supersededBy', 'reviewVerdicts', 'mergesAppend', 'dirtyWorktreeResolution', 'designRows']);
 /** Every field a task-patch may carry (the Boss's set); the patch_card tool derives its schema check from this. */
 export const BOSS_PATCH_FIELDS: readonly string[] = [...BOSS_PATCH];
 const BOSS_CREATE = new Set([...BOSS_PATCH].filter((f) => f !== 'notesAppend' && f !== 'briefAppend' && f !== 'resultsAppend' && f !== 'mergesAppend' && f !== 'approveAction' && f !== 'reviewPassed' && f !== 'testsReady' && f !== 'stepDone' && f !== 'merge' && f !== 'waitingOn'));
@@ -277,6 +277,15 @@ export function limeYesOnCard(card: Raw): string | undefined {
   return `Lime answered Yes to "${String(last.q ?? '').slice(0, 60)}" on ${String(last.answeredAt ?? '').slice(0, 10)}`;
 }
 
+/** True when the quote is the text of one of the card's answered, undismissed humanQA entries (case- and spacing-insensitive, containing it). */
+function limeAnswerQuoted(card: Raw, quote: unknown): boolean {
+  const norm = (s: string) => s.replace(/\s+/g, ' ').trim().toLowerCase();
+  const q = typeof quote === 'string' ? norm(quote) : '';
+  if (!q) return false;
+  const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
+  return qa.some((e) => isRaw(e) && !e.dismissedAt && typeof e.a === 'string' && norm(e.a).includes(q));
+}
+
 /** The tokens field a close is judged on: the patch's own, else the one already on the card. */
 function closeTokens(card: Raw, b: Raw): unknown {
   return b.tokens !== undefined ? b.tokens : card.tokens;
@@ -450,6 +459,9 @@ function uncoveredRefusal(card: Raw, b: Raw, cards: Raw[]): string | undefined {
 }
 
 /** A shelved card must never wake its assignee, so todo/doing waits until the shelf mark is cleared. */
+const BACKLOG_QUOTE_REFUSAL = 'only Lime shelves a card: backloggedAt needs backlogQuote, the exact text of Lime\'s answer on that card (its humanQA) saying backlog; a new card has no answer yet, so create it now and shelve it once Lime says backlog';
+/** A backlog proposal cannot be turned into a shelved card by the Boss. */
+export const BACKLOG_PROPOSAL_REFUSAL = 'that proposal asks for the Backlog, and only Lime shelves a card: ask Lime on the ASK ME card whether to backlog it, create the card now with that ask, and patch backloggedAt with backlogQuote (his exact answer) once he says backlog';
 const BACKLOG_REFUSAL = 'this card is in the Backlog, so it cannot be moved to todo/doing; Lime brings it back from the Backlog tab, or the Boss sends "backloggedAt": null (with the new status) when Lime asks';
 
 const isRaw = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -464,8 +476,6 @@ function parseBody(body: unknown): Raw | null {
   } catch { return null; }
 }
 
-/** Card 2060: the most pasted-run text a tests-only testsReady may carry as its evidence. */
-const TESTS_READY_EVIDENCE_MAX_CHARS = 8000;
 const TESTS_READY_FORM = 'testsReady must be {"branch": "<branch>", "worktree": "<absolute path>", "head": "<commit sha>", "uncovered": [{"step": <number>, "why": "<text>"}] (or [] when every step has a test), "then"?: "implement"|"handoff"}';
 const SHA = /^[0-9a-f]{7,40}$/i;
 const REF = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]+$/;
@@ -575,6 +585,7 @@ function badField(b: Raw, allowBlocked = false): string | null {
     if (!parsed.ok) return parsed.reason;
   }
   if (b.engineQuote !== undefined && typeof b.engineQuote !== 'string') return 'engineQuote must be text';
+  if (b.backlogQuote !== undefined && typeof b.backlogQuote !== 'string') return 'backlogQuote must be text';
   if (b.kindReason !== undefined && typeof b.kindReason !== 'string') return 'kindReason must be text';
   if (b.merge !== undefined && typeof b.merge !== 'boolean') return 'merge must be a boolean';
   if (b.approvalRequired !== undefined && typeof b.approvalRequired !== 'boolean') return 'approvalRequired must be a boolean';
@@ -703,6 +714,7 @@ function withAppends(card: Raw, b: Raw, now: string, sender: string, fullHead?: 
   }
   delete out.difficultyReason;
   delete out.engineQuote;
+  delete out.backlogQuote;
   if (out.difficulty === null) out.difficulty = undefined;
   if (b.engine !== undefined) {
     const oldEngine = typeof card.engine === 'string' ? card.engine : null;
@@ -943,7 +955,7 @@ export function notCatchingBugReason(run: RedOnBaseResult): string {
   const reason = `testsReady refused: these tests do not catch the bug. Every new or changed test file (${run.files.join(', ')}) passes against the merge base's src, so none of them fails without your fix. Write a test that fails on the base, then send testsReady again. Run output (tail):\n${run.output}`;
   const landed = run.landed?.length ? `\nCommits on the base already name this card (${run.landed.join(', ')}): its fix may have landed while you worked. If so, do not rewrite the tests: send done saying "landed at ${run.landed[0]}" (the sha that landed it), and the harness routes it to the Boss as a close-as-landed, with no merge.` : '';
   if (!run.testsOnly) return `${reason}${landed}`;
-  return `${reason}${landed}\nYour diff changes only test files, so a pasted run is accepted in its place: send testsReady again with "evidence" set to the run of these tests against the old code (failing, or hung and killed), or with your fix reverted, as text.`;
+  return `${reason}${landed}\nYour diff changes only test files, so a pasted run is accepted in its place: send testsReady again with its evidence set to the run of these tests against the old code (failing, or hung and killed), or with your fix reverted, as text: finish_card's evidence field, or testsReady.evidence in a task patch.`;
 }
 
 /** A coverage step's tests describe shipped behaviour, so one that fails on the merge base is wrong (or not coverage): the reopen refuses it. */
@@ -974,8 +986,8 @@ export function redOnBaseReopen(card: { id: unknown; status?: unknown; testsRead
 }
 
 /** What a waitingOn park or unpark (card 2400) adds to the patch, or why it is refused. A worker parks its own open
- *  card (a doing card goes back to todo, so it holds no restart); waitingOn null lifts a park, from the worker or
- *  the Boss, only with a notesAppend saying what changed. A worker cannot start a card its park still holds. */
+ *  card, the Boss any open card (a doing card goes back to todo, so it holds no restart); waitingOn null lifts a park,
+ *  from the worker or the Boss, only with a notesAppend saying what changed. A worker cannot start a card its park still holds. */
 function planPark(card: Raw, b: Raw, m: TaskMessageInput, id: string, patch: Raw): Raw | string {
   const held = workerWaitOf(card);
   const passed = held?.kind === 'date' && Date.parse(m.now) >= Date.parse(held.until);
@@ -986,7 +998,6 @@ function planPark(card: Raw, b: Raw, m: TaskMessageInput, id: string, patch: Raw
     return { workerWait: undefined };
   }
   if (isRaw(b.waitingOn)) {
-    if (m.isBoss) return `waitingOn parks a card for its own worker; the Boss holds a card with dependsOn, backloggedAt or an ask, and lifts a worker's park with waitingOn null and a notesAppend`;
     if (card.status === 'done') return `waitingOn cannot park ${id}: it is done`;
     const wait = planWorkerWait(b.waitingOn, id, m.tasks, m.now);
     if (typeof wait === 'string') return wait;
@@ -1057,6 +1068,10 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   if (b.engine !== undefined && b.engine !== null && m.sender !== 'harness' && m.sender !== 'human' && !text(b.engineQuote)) {
     return { ok: false, id, reason: 'setting engine requires engineQuote: quote Lime\'s own words requesting that model' };
   }
+  if (text(b.backloggedAt) && m.sender !== 'harness' && m.sender !== 'human') {
+    const target = m.act === 'task-create' ? undefined : m.tasks.filter(isRaw).find((c) => c.id === id);
+    if (!target || !limeAnswerQuoted(target, b.backlogQuote)) return { ok: false, id, reason: BACKLOG_QUOTE_REFUSAL };
+  }
   if (b.testsReady === null && !m.isBoss) return { ok: false, id, reason: 'only the Boss clears testsReady' };
   const fields = Object.keys(b).filter((k) => k !== 'id');
   const cards = m.tasks.filter(isRaw);
@@ -1117,6 +1132,8 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   if (b.reviewPassed !== undefined && b.reviewPassed !== null) {
     const badReview = validateReviewPassed(b.reviewPassed, cardSteps({ ...card, ...b }));
     if (badReview) return { ok: false, id, reason: badReview };
+    // Card 5567: the review covers the step the card is on now, so a later step is never closed on it.
+    b = { ...b, reviewPassed: { ...(b.reviewPassed as object), step: currentStep({ ...card, ...b } as StepsCard).number } };
   }
   const relationErr = cardRelationError(cards, id, b.related, b.supersededBy);
   if (relationErr) return { ok: false, id, reason: relationErr };

@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 // ensureAgyWorkspaceTrust() writes below os.homedir(). Redirect both home vars
 // before loading config.ts so this test can never touch the user's real agy config.
@@ -142,7 +143,7 @@ test('preserves malformed or unsafe agy settings.json byte-for-byte', () => {
 });
 
 test('spawnPty pre-trusts antigravity worker folders before spawning PTY and does not loosen permissions or jail', () => {
-  const indexSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const indexSrc = indexSource();
   const jailSrc = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'agentJail.ts'), 'utf8');
 
   const trustCallIdx = indexSrc.indexOf('ensureAgyWorkspaceTrust(');

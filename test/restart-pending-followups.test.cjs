@@ -16,6 +16,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -103,7 +104,7 @@ test('f2: a spawn in flight is maintenance, so the floor is not idle mid-checkou
 });
 
 test('f2: main counts every spawn at its one door and both restart paths read the count', async () => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   // spawnAgentCore is the stall-watch wrapper; the counted door is spawnAgentCoreRaw (split in f6c967e0c).
   const wrapper = body(src, 'async function spawnAgentCore(');
   assert.match(wrapper, /spawnAgentCoreRaw\(/, 'the wrapper delegates to the counted door');
@@ -141,7 +142,7 @@ test('f4: the restart precheck refuses no embedded SHA and no rollback image, as
 });
 
 test('f4: setting the switch runs the restart precheck before it holds any work', async () => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   const set = body(src, 'function setRestartPending(');
   assert.match(set, /campRestartPrecheck\(/);
   assert.ok(set.indexOf('campRestartPrecheck(') < set.indexOf('restartPending.set('), 'refused before the hold, not after');
@@ -198,8 +199,8 @@ test('f6: the switch never restarts while any agent works, whatever else is idle
 });
 
 test('f6: the switch restarts through restart_camp\'s own blockers, never with force', () => {
-  const src = read('src/main/index.ts');
-  const fire = /fire: \(by, kind\) => (.+)\n/.exec(body(src, 'const restartPending = new RestartPending({', '\n});'))?.[1] ?? '';
+  const src = indexSource();
+  const fire = /fire: \(by, kind\) => (.+)\n/.exec(body(src, 'restartPending = new RestartPending({', '\n});'))?.[1] ?? '';
   assert.match(fire, /restartCampNow\(/);
   assert.doesNotMatch(fire, /force/);
 });
@@ -233,7 +234,7 @@ test('f6: a restart that aborts after wrap-up began reports the error once, unle
 });
 
 test('f6: an aborted restart after wrap-up clears the switch and releases the held work', async (t) => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   const finish = body(src, 'function finishClosingTime(');
   assert.match(finish, /finishCampShutdown\(/);
   assert.match(finish, /restartPending\.cancel\('harness', 'restart aborted'\)/);
@@ -274,7 +275,7 @@ test('f7: an agent with no doing card whose last hook is an idle Notification is
 });
 
 test('f7: restart_camp, the switch and the clone release share one at-rest check', () => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   // The worker at-rest check lives in campWorkerBlockers, which restart_camp and the shutdown both call.
   assert.match(body(src, 'function campWorkerBlockers('), /agentAtRest\(/);
   assert.match(body(src, 'function restartCampNow(', '\n  });\n'), /campWorkerBlockers\(/);

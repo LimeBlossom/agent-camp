@@ -176,6 +176,8 @@ export interface WalkEntry {
 }
 
 export interface AgentWalk {
+  /** The work kind of the step this walk is for. */
+  kind?: WorkKind;
   /** Effective difficulty of the step this walk is for. */
   difficulty?: Difficulty;
   /** The tiers walked, in order, after any widening. */
@@ -193,6 +195,8 @@ export interface AgentWalk {
   reservedAway: Reservation[];
   /** Set when reservations left nothing to run. */
   blocked?: string;
+  /** The kind has runnable reserved engines: the walk holds only those, and a full one waits (no Claude or other fallback). */
+  reservedOnly?: boolean;
   /** Set when nothing on the walk could run the Boss and further tiers were added; a worker's walk already covers every tier. */
   widened?: string;
   /** The escalation applied to this walk. */
@@ -213,6 +217,16 @@ export interface WalkInput {
   exclusion?: (e: AgentModelEntry) => string | null;
   /** Art kinds run on this provider only, and it runs art kinds only (config artProvider, Lime 2026-12-11). */
   artProvider?: string;
+}
+
+/** Whether a step of this kind may ever run on a Claude engine: image-making may not, so it waits for its reserved engines. */
+export function kindMayUseClaude(kind: WorkKind | undefined): boolean {
+  return kind !== 'image-making';
+}
+
+/** Whether a Claude fallback may be added after this walk: not for image-making, and not when the kind's reserved engines are all it may use. */
+export function walkMayFallToClaude(walk: Pick<AgentWalk, 'kind' | 'reservedOnly'> | null | undefined): boolean {
+  return kindMayUseClaude(walk?.kind) && !walk?.reservedOnly;
 }
 
 /** The agent's ordered entries for a fresh start: the tier walk, minus what its placement
@@ -277,17 +291,26 @@ export function resolveAgentWalk(input: WalkInput): AgentWalk {
     reservations, input.kind, nowMs, (w) => w.entry
   );
   const preferred = everywhere.list.filter((w) => coveredForKind(w.entry)).map((w) => ({ ...w, preferred: true }));
-  const walk = [...preferred, ...onWalk.list.filter((w) => !preferred.some((p) => sameEntry(p.entry, w.entry)))];
+  const ordered = [...preferred, ...onWalk.list.filter((w) => !preferred.some((p) => sameEntry(p.entry, w.entry)))];
+  // Image-making is made by a non-Claude generator (Lime 2026-11-28): a full Codex waits instead of handing the step to Claude.
+  // Barring Claude only makes sense while a non-Claude engine could still run the step; when the jail or pin leaves none, Claude stays so the card is not stranded.
+  const claudeBarred = input.kind !== undefined && !kindMayUseClaude(input.kind) && ordered.some((w) => w.entry.provider !== 'claude');
+  // A kind with runnable reserved engines never leaves them: a full one waits for its reset.
+  const reservedOnly = preferred.length > 0;
+  const walk = reservedOnly ? preferred : claudeBarred ? ordered.filter((w) => w.entry.provider !== 'claude') : ordered;
   const kindBlocked = !walk.length && excluded.some((x) => kindRule(x.entry) !== null)
     ? `nothing this agent can run is allowed for ${art ? input.kind : 'non-art'} work: art runs on ${pin} only and ${pin} runs art only`
     : undefined;
-  const notes = [...new Set([...onWalk.notes, ...everywhere.notes.filter((n) => / preferred for /.test(n))])];
+  const notes = [...new Set([...onWalk.notes, ...everywhere.notes.filter((n) => / preferred for /.test(n)),
+    ...((claudeBarred || reservedOnly) && walk.length < ordered.length ? [`kind ${input.kind}: only its reserved engines are on the walk; a full engine waits`] : [])])];
   return {
+    ...(input.kind ? { kind: input.kind } : {}),
     ...(input.difficulty ? { difficulty: input.difficulty } : {}),
     tiers: walked,
     ...(mediumFallback ? { mediumFallback } : {}),
     ...(solAt !== undefined ? { solAt } : {}),
     walk,
+    ...(reservedOnly ? { reservedOnly } : {}),
     excluded,
     notes,
     reservedAway: active.filter((r) => input.kind === undefined || !r.kinds.includes(input.kind)),

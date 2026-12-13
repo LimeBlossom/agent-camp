@@ -7,9 +7,10 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { CAMP_MCP_TOOLS } = loadTs('src/main/campTools.ts');
-const hiveTs = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
+const hiveTs = hiveSource();
 
 const docStart = hiveTs.indexOf('function protocolBossMarkdown');
 // Template-literal escapes (backslash before a backtick or quote) are dropped so the text reads as an agent sees it.

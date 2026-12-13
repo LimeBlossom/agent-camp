@@ -431,3 +431,13 @@ test('Item 13: runOpsStandup honours standupLogTail from live config on next run
   assert.equal(ran, true, 'a full tail newer than the mark must still run (overflow guard)');
   assert.equal(sent, true);
 });
+
+test('armLive names its interval callback after the timer, so a stall probe does not label every timer armLive', (t) => {
+  const timers = {};
+  let handed;
+  const orig = globalThis.setInterval;
+  globalThis.setInterval = (fn, ms) => { handed = fn; return orig(() => {}, 1e9); };
+  try { armLive(timers, 'fleetTimer', () => {}, { timings: { fleetSnapshotMs: 4_000 } }); } finally { globalThis.setInterval = orig; }
+  stopLive(timers, 'fleetTimer');
+  assert.equal(handed.name, 'fleetTimer');
+});

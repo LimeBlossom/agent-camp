@@ -7,6 +7,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
 const { SdkTranscriptBuffer, SDK_TRANSCRIPT_MAX_ENTRIES, SDK_TRANSCRIPT_TEXT_MAX } = loadTs('src/shared/sdkTranscript.ts');
 const { parseWorkerEvent } = loadTs('src/main/agentSdkWorker.ts');
@@ -250,7 +251,7 @@ test('zh-CN transcript strings are translated, not copies of the English', () =>
 });
 
 test('the transcript is wired: IPC handler, preload bridge, and the detail view renders it for an SDK worker', () => {
-  assert.match(read('src/main/index.ts'), /ipcMain\.handle\('agent-sdk:transcript'[^\n]*transcriptOf/);
+  assert.match(indexSource(), /ipcMain\.handle\('agent-sdk:transcript'[^\n]*transcriptOf/);
   assert.match(read('src/preload/index.ts'), /agentSdkTranscript[^\n]*'agent-sdk:transcript'/);
   assert.match(read('src/renderer/src/components/AgentDetailPanel.tsx'), /sdk\.isSdk[\s\S]*<SdkTranscriptView/);
   assert.match(read('src/renderer/src/components/SdkTranscriptView.tsx'), /agentSdkTranscript/);

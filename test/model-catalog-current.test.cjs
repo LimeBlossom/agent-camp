@@ -148,7 +148,7 @@ test('reading config moves the Boss and the tiers off retired models but leaves 
   const cfg = readConfig();
   assert.equal(cfg.defaultModel, 'claude-sonnet-5');
   assert.equal(cfg.godModel, 'claude-opus-5-5[1m]');
-  assert.deepEqual(cfg.modelTiers.strong, [{ provider: 'codex', model: 'gpt-6.2-astra' }]);
+  assert.deepEqual(cfg.modelTiers.strong, [{ provider: 'codex', model: 'gpt-6.3-astra' }]);
   assert.deepEqual(cfg.modelTiers.light, [{ provider: 'antigravity', model: 'gemini-4-hydrogen-medium' }]);
 });
 

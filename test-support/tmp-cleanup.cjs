@@ -7,10 +7,15 @@ const os = require('node:os');
 const path = require('node:path');
 
 const made = new Set();
+const LEDGER = process.env.CAMP_SUITE_TMP_LEDGER;
 const roots = () => [os.tmpdir(), '/tmp'].map((r) => path.resolve(r));
 const track = (dir) => {
   const abs = path.resolve(dir);
-  if (roots().some((r) => abs === r || abs.startsWith(r + path.sep))) made.add(abs);
+  if (roots().some((r) => abs === r || abs.startsWith(r + path.sep))) {
+    made.add(abs);
+    // A SIGKILLed process cannot run the exit handler below, so the run's owner removes what is recorded here.
+    if (LEDGER) { try { fs.appendFileSync(LEDGER, abs + '\n'); } catch { /* the leak check still reports it */ } }
+  }
   return dir;
 };
 

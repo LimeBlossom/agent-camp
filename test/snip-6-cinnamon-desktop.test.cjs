@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const root = path.join(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
@@ -112,8 +113,8 @@ test('the previous default Ctrl+Alt+Shift+S moves to Shift+F12 on any desktop', 
 });
 
 test('arming records the defaults version so the replaced-default move runs once', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
-  const arm = src.slice(src.indexOf('function armSnipHotkey'), src.indexOf("ipcMain.handle('snip:setHotkey'"));
+  const src = indexSource();
+  const arm = src.slice(src.indexOf('function armSnipHotkey'), src.indexOf('\n}\n', src.indexOf('function armSnipHotkey')));
   assert.match(arm, /writeConfig\(\{ snipDefaultsVersion: SNIP_DEFAULTS_VERSION \}\)/);
   assert.ok(arm.indexOf('migratedSnipHotkey') < arm.indexOf('snipDefaultsVersion: SNIP_DEFAULTS_VERSION'), 'migrate before stamping');
 });
@@ -121,7 +122,7 @@ test('arming records the defaults version so the replaced-default move runs once
 // --- wiring (source reads, the house pattern for main) ---
 
 test('main reads the Cinnamon spices, migrates the saved hotkey and arms with the desktop bindings', () => {
-  const index = read('src/main/index.ts');
+  const index = indexSource();
   assert.match(index, /readCinnamonBindings\(/, 'main never reads the spice keybindings');
   assert.match(index, /migratedSnipHotkey\(/, 'a saved old default is never migrated');
   const arms = index.split('\n').filter((l) => l.includes('snipHotkey.arm('));

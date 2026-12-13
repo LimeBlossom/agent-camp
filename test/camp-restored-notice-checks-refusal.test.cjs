@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { restoredNoticeDue } = loadTs('src/shared/limitHold.ts');
 
@@ -25,7 +26,7 @@ test('no notice when the agent is not on the roster or its engine is unknown', (
 });
 
 test('both production send sites gate the resume text on restoredNoticeDue', () => {
-  const lines = fs.readFileSync('src/main/index.ts', 'utf8').split('\n');
+  const lines = indexSource().split('\n');
   const at = lines.map((l, i) => (l.includes("send('hive:limitResume'") ? i : -1)).filter((i) => i >= 0);
   assert.equal(at.length, 2);
   for (const i of at) assert.match(lines.slice(Math.max(0, i - 3), i).join('\n'), /restoredNoticeDue\(/);

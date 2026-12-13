@@ -22,6 +22,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource, indexSource } = require('../test-support/main-source.cjs');
 
 globalThis.__POSTHOG_KEY__ = 'test-key';
 globalThis.__POSTHOG_HOST__ = 'https://example.invalid';
@@ -40,7 +41,7 @@ require.cache[posthogPath] = {
 const { Analytics, MESSAGE_SURFACES, isRendererMessageSurface } = loadTs('src/main/analytics.ts');
 
 const read = (rel) => fs.readFileSync(path.resolve(__dirname, '..', rel), 'utf8');
-const main = read('src/main/index.ts');
+const main = indexSource();
 const preload = read('src/preload/index.ts');
 const telemetryDoc = read('TELEMETRY.md');
 
@@ -245,7 +246,7 @@ test('only human hive messages are counted, never agent-to-agent traffic', () =>
   assert.match(main, /if \(sender === 'human'\) analytics\.trackMessageSent\('hive'\);/);
   // Counted at the IPC handler, which is the only place `from` exists; hive.send
   // itself is called all over main by agents.
-  const hive = read('src/main/hive.ts');
+  const hive = hiveSource();
   assert.ok(!hive.includes('trackMessageSent'), 'hive.ts must not count');
 });
 

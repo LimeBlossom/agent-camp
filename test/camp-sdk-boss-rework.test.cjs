@@ -13,6 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { bossFallbackState } = loadTs('src/main/engineChoice.ts');
 const { AgentSdkScheduler, bossPtySpawnHold, bossSdkGateFor } = loadTs('src/main/agentSdkScheduler.ts');
 const { sdkAgentView, sdkStateSnapshot, sdkEnrolledFor, bossHeadless } = loadTs('src/shared/sdkAgentView.ts');
@@ -83,7 +84,7 @@ test('the desktop strip and Command Center wire bossHeadless and bossHeadlessTit
 });
 
 test('index.ts publishes the Boss into the SDK state snapshot while its wake runs', () => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   assert.equal((src.match(/sdkStateSnapshot\(sdkEnrolledNow\(\)/g) || []).length, 2, 'both snapshot sites use the enrolled list that counts the Boss');
   assert.match(src, /sdkEnrolledFor\(readConfig\(\)\.agentSdkAgents \?\? \[\], godId \?\? undefined, /, 'the enrolled list adds the Boss while its wake runs');
 });

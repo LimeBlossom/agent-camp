@@ -15,7 +15,8 @@ const T0 = Date.parse('2026-12-02T00:00:00Z');
 
 function review(findings, cost = 0.07) {
   const text = findings.map((f, i) => `${i + 1}. ${f}`).join('\n') || 'No defects found.';
-  return `TOOL Read {}\nREVIEW_BEGIN\n${text}\nREVIEW_END\nCREDITS_USAGE ${JSON.stringify({ route: 'agent-sdk-review', cost_usd: cost, num_turns: 4 })}\n`;
+  const block = '```json\n' + JSON.stringify({ findings: findings.map((f) => ({ severity: 'blocking', text: f })) }) + '\n```';
+  return `TOOL Read {}\nREVIEW_BEGIN\n${text}\n${block}\nREVIEW_END\nCREDITS_USAGE ${JSON.stringify({ route: 'agent-sdk-review', cost_usd: cost, num_turns: 4 })}\n`;
 }
 
 function setup(over = {}) {
@@ -101,6 +102,14 @@ test('a merge into a watched repo runs one review and mails the findings to the 
   assert.ok(s.logs.some((e) => e.kind === 'merge-review' && e.findings === 1 && e.costUsd === 0.07));
 });
 
+test('the findings mail names the reviewer\'s review_verdict tool, not the repo script it cannot reach (card lowug8)', async () => {
+  const s = setup();
+  await s.r.onMerged(merged());
+  assert.equal(s.sent.length, 1);
+  assert.match(s.sent[0].body, /review_verdict/);
+  assert.doesNotMatch(s.sent[0].body, /merge-review-score\.cjs/);
+});
+
 test('an unwatched repo and a disabled switch skip the review; the old promo expiry date does not', async () => {
   const a = setup(); await a.r.onMerged(merged('c', '/repo/other')); assert.equal(a.jobs.length, 0);
   const b = setup({ enabled: () => false }); await b.r.onMerged(merged()); assert.equal(b.jobs.length, 0);
@@ -139,6 +148,31 @@ test('a billing error retires the reviews and tells the Boss once', async () => 
   await s.r.onMerged(merged('h2'));
   assert.equal(s.sent.filter((m) => /retired/i.test(m.subject)).length, 1);
   assert.equal(s.state().retired.includes('billing'), true);
+});
+
+test('a review that cannot run (billing error, 0 turns) is no verdict: nothing stored as failed, not retired, and a later run is judged', async () => {
+  let n = 0;
+  const s = setup({ runReview: async () => (n++ === 0 ? { ok: false, stdout: 'CREDITS_USAGE {"error":"billing_error: credit balance is too low"}' } : { ok: true, stdout: review([]) }) });
+  const o = { repo: '/repo/camp', branch: 'b', head: 'h9' };
+  const first = await s.r.reviewBranch(o);
+  assert.equal(first.infra, 'credit exhausted');
+  assert.deepEqual(s.r.reviewStatus('/repo/camp', 'h9'), { state: 'infra', reason: 'credit exhausted' });
+  assert.equal(s.state().reviews, undefined, 'no failed run is recorded');
+  assert.equal(s.state().retired, undefined, 'pre-merge reviews are not retired');
+  await s.r.reviewBranch(o);
+  assert.equal(s.r.reviewStatus('/repo/camp', 'h9').state, 'clean');
+});
+
+test('a run Camp refused (ledger spent) reads as unrunnable, not failed', async () => {
+  const s = setup({ runReview: async () => ({ ok: false, stdout: 'refused: promo credit is spent' }) });
+  await s.r.reviewBranch({ repo: '/repo/camp', branch: 'b', head: 'h8' });
+  assert.match(s.r.reviewStatus('/repo/camp', 'h8').reason, /refused/);
+});
+
+test('a failed run that did start (no refusal, no billing) is still a failed review', async () => {
+  const s = setup({ runReview: async () => ({ ok: false, stdout: 'crashed' }) });
+  await s.r.reviewBranch({ repo: '/repo/camp', branch: 'b', head: 'h7' });
+  assert.equal(s.r.reviewStatus('/repo/camp', 'h7').state, 'failed');
 });
 
 test('a successful review whose prose mentions credit balance and billing_error stays ok and does not retire', async () => {

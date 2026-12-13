@@ -159,6 +159,7 @@ export function parseTasks(raw: unknown): HiveTask[] {
       ...(Array.isArray(t.models) && t.models.length ? { models: t.models.filter((m): m is CardModelRun => !!m && typeof m === 'object' && typeof (m as CardModelRun).model === 'string') } : {}),
       ...(focusLabel(t.focus) ? { focus: t.focus as CardFocus } : {}),
       assignee: typeof t.assignee === 'string' ? t.assignee : undefined,
+      ...(typeof t.project === 'string' && t.project.trim() ? { project: t.project.trim() } : {}),
       ...(t.assignment === 'pool' ? { assignment: 'pool' as const } : {}),
       status: (['todo', 'doing', 'blocked', 'done'] as const).includes(t.status as Status)
         ? (t.status as Status) : 'todo',

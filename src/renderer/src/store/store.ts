@@ -24,7 +24,7 @@ import { migrateAgentModels } from '@shared/modelMigration';
 import { refocusAfterRemoval, focusOnLoad, restoreFocus } from './focusMode';
 import { chooseRosterSource } from './rosterSource';
 import { clearRunStateForExitedPty, patchAgentById } from './agentPatch';
-import { archiveFromLists } from './archiveLists';
+import { archiveFromLists, dismissFromLists, reopenFromLists } from './archiveLists';
 import { sleepFromLists, type SleepOptions } from './sleepLists';
 import { withoutLiveControl } from './liveControl';
 
@@ -286,9 +286,10 @@ interface State {
   removeArchivedAgent: (id: string) => void;
   /** Move an archived agent onto the restorable list, so restoreTeam respawns it
    *  under its original id (same memory, inbox and registry entry). */
-  reopenArchivedAgent: (id: string) => void;
+  /** `entry`: the row main rebuilt for an agent the renderer holds on no list (card 4801). */
+  reopenArchivedAgent(id: string, entry?: Agent): void;
   /** Drop one agent from the restorable list (it was respawned or dismissed). */
-  removeRestorableAgent: (id: string) => void;
+  removeRestorableAgent(id: string): void;
   reorderAgents: (fromId: string, toId: string) => void; // move agent fromId into toId's slot (AgentStrip drag-reorder) and persist the new order
   /** One-shot request to open a Command-Center tab (e.g. clicking the office
    *  task board → 'tasks'). `seq` makes repeated identical requests distinct. */
@@ -940,23 +941,23 @@ export const useStore = create<State>((set, get) => ({
       persistArchived(archivedAgents);
       return { archivedAgents };
     }),
-  reopenArchivedAgent: (id) =>
+  reopenArchivedAgent: (id, entry) =>
     set((s) => {
-      const target = s.archivedAgents.find((a) => a.id === id);
-      if (!target) return s;
-      const archivedAgents = s.archivedAgents.filter((a) => a.id !== id);
-      const reopened: Agent = { ...target, archived: false, action: 'reopening' };
-      const restorableAgents = [...s.restorableAgents.filter((a) => a.id !== id), reopened];
-      persistArchived(archivedAgents);
+      const next = reopenFromLists(s, id, entry);
+      if (!next) return s;
+      const { archivedAgents, restorableAgents } = next;
+      if (archivedAgents !== s.archivedAgents) persistArchived(archivedAgents);
       persistRestorable(restorableAgents);
       return { archivedAgents, restorableAgents };
     }),
   removeRestorableAgent: (id) =>
     set((s) => {
-      if (!s.restorableAgents.some((a) => a.id === id)) return s;
-      const restorableAgents = s.restorableAgents.filter((a) => a.id !== id);
+      const next = dismissFromLists(s, id);
+      if (!next) return s;
+      const { archivedAgents, restorableAgents } = next;
+      if (archivedAgents !== s.archivedAgents) persistArchived(archivedAgents);
       persistRestorable(restorableAgents);
-      return { restorableAgents };
+      return { archivedAgents, restorableAgents };
     }),
   reorderAgents: (fromId, toId) =>
     set((s) => {

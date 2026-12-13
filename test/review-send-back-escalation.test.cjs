@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { reviewEscalation, REVIEW_ESCALATE_AT } = loadTs('src/main/hive.ts');
 
@@ -20,7 +21,7 @@ test('the harness escalates from the third send-back; the Boss and workers decid
 });
 
 test('the rework plan uses the computed escalation for its target, note and card fields', () => {
-  const src = fs.readFileSync(path.join(__dirname, '../src/main/hive.ts'), 'utf8');
+  const src = hiveSource();
   assert.match(src, /const escalate = design \? undefined : msg\.escalate \|\| reviewEscalation\(sender, reviewSendBacks\);/);
   assert.match(src, /const target = escalate \? this\.escalationTargetFor\(assignee\) : undefined;/);
   assert.match(src, /if \(escalate\) \{\n\s+const reason = escalate\.reason\.trim\(\);/);

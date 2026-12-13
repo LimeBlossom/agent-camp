@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const {
   StallLadder, runStallLadderBeat, deliverStallNudge, createStallNudgeHandler, createStallActs,
   restartStalledAgent, releaseStalledCards
@@ -201,7 +202,7 @@ test('wiring: the quota getter sends a stall straight to the one escalation', as
 });
 
 test('index.ts builds its nudge from deliverStallNudge and its rung acts from createStallActs', () => {
-  const src = readFileSync(join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const src = indexSource();
   const nudge = src.slice(src.indexOf('function nudgeStalled('), src.indexOf('function restartStalled('));
   assert.match(nudge, /return deliverStallNudge\(/);
   assert.doesNotMatch(nudge, /logStallRung\(agentId, 'nudge'/, 'the nudge rung is logged by deliverStallNudge only when sent');

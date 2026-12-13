@@ -6,9 +6,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 // The constant is read from source so this test does not load hive.ts and Electron.
-const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
+const src = hiveSource();
 const literal = src.match(/export const HIVE_COMMIT_PATHSPECS: string\[\]\[\] = (\[[\s\S]*?\n\]);/)[1];
 const SPECS = JSON.parse(literal.replace(/'/g, '"'));
 

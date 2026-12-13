@@ -27,14 +27,18 @@ Prompt files replace the entire injected system prompt. Optional placeholders
 all other text stays literal. Task kickoff content is still delivered separately.
 Removing a prompt file restores the bundled prompt for the next spawn.
 
-`ensureHive()` refreshes `PROTOCOL.md`, `PROTOCOL-BOSS.md`, and `COMMANDS.md` only
-when missing or when their content matches the previously recorded bundle hash
+At boot, `ensureHive()` refreshes `PROTOCOL.md`, `PROTOCOL-BOSS.md`, and
+`COMMANDS.md` only when missing or when their content matches the previously recorded bundle hash
 in `<hive>/.bundled-protocol-hashes.json`. Edited files with a recorded bundle hash
-are preserved, and each skip appends a `protocol-file-kept` event with the file name
-to `log.jsonl`. On the first upgrade, files without recorded hashes are refreshed
+are preserved, and the first skip of each file content in a run appends a
+`protocol-file-kept` event with the file name to `log.jsonl` (repeat runs with the
+same content log nothing; editing the file again logs again). On the first upgrade, files without recorded hashes are refreshed
 from the bundle: the previous app overwrote them on every bootstrap. To restore a
 bundled protocol, keep a copy of the local file and remove it before the next
-bootstrap or spawn.
+bootstrap or spawn. A spawn reuses the boot bootstrap and re-runs `ensureHive()` only
+when the root changed or `tasks.json`, `PROTOCOL.md`, or `bin` is missing, so a removed
+`PROTOCOL.md` returns on the next spawn, while `PROTOCOL-BOSS.md` or `COMMANDS.md` return
+at the next boot (or with one of those three).
 
 File watches monitor parent directories, so atomic replacement saves remain
 visible. Roster watches follow the configured home and are closed on shutdown.

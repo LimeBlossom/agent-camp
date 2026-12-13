@@ -15,7 +15,7 @@ const rmTree = require('../test-support/rm-tree.cjs');
 
 const { resolveGateConflict, asyncGit } = loadTs('src/main/gateConflict.ts');
 const { gateResolutionsOf, withGateResolution, resolvedFromChain, GATE_RESOLUTIONS_KEPT } = loadTs('src/main/gateResolution.ts');
-const { limeApprovalCovers, limeApprovalFor, attemptApprovedMerge } = loadTs('src/main/approvedMerge.ts');
+const { limeApprovalCovers, limeApprovalCoverage, limeApprovalFor, attemptApprovedMerge } = loadTs('src/main/approvedMerge.ts');
 const { cardBranchIntegrated } = loadTs('src/main/harnessFfMerge.ts');
 
 const TARGET = 'lime/local';
@@ -65,13 +65,18 @@ const approvedCard = (f, extra = {}) => ({
   ...extra
 });
 
-test('the approval of the original head covers the resolved head only with the gate record', async (t) => {
+test('the approval of the original head reaches the resolved head through the gate record, and carries to it without one (3961)', async (t) => {
   const f = await resolvedRepo(t);
-  assert.equal(limeApprovalCovers(approvedCard(f), f.repo, TARGET, f.original), true);
-  assert.equal(limeApprovalCovers(approvedCard(f), f.repo, TARGET, f.resolved), false, 'the patch ids differ: a resolution is a new change');
-  assert.equal(limeApprovalCovers(approvedCard(f, { gateResolutions: [f.record] }), f.repo, TARGET, f.resolved), true);
+  assert.equal(limeApprovalCoverage(approvedCard(f), f.repo, TARGET, f.original), 'head');
+  assert.equal(limeApprovalCoverage(approvedCard(f, { gateResolutions: [f.record] }), f.repo, TARGET, f.resolved), 'rebase');
+  // Card 3961: Lime's good belongs to the card, so a resolved head is carried even without the record.
+  assert.equal(limeApprovalCoverage(approvedCard(f), f.repo, TARGET, f.resolved), 'carried', 'the patch ids differ, but the approval is the card\'s');
   const unrelated = { ...f.record, original: 'f'.repeat(40) };
-  assert.equal(limeApprovalCovers(approvedCard(f, { gateResolutions: [unrelated] }), f.repo, TARGET, f.resolved), false);
+  assert.equal(limeApprovalCoverage(approvedCard(f, { gateResolutions: [unrelated] }), f.repo, TARGET, f.resolved), 'carried');
+  // A net moved to higher ends the carry; the gate record still ties the resolved head to the approved one.
+  const higher = { tokens: { net: 'higher' } };
+  assert.equal(limeApprovalCovers(approvedCard(f, higher), f.repo, TARGET, f.resolved), false, 'net higher: no carry without the record');
+  assert.equal(limeApprovalCovers(approvedCard(f, { ...higher, gateResolutions: [f.record] }), f.repo, TARGET, f.resolved), true);
   assert.equal(limeApprovalCovers({ gateResolutions: [f.record] }, f.repo, TARGET, f.resolved), false, 'no approval, nothing to inherit');
 });
 

@@ -351,7 +351,7 @@ test('bwrap argv covers the sound-server sockets so Unity plays no audio', () =>
 
 // End-to-end through handle() with a stand-in bwrap (runs the command after `--`) and a
 // stand-in Unity, so the queue, results, archive, inbox and log paths run for real.
-function harness(t, { unity = true, unityScript, displayError, resultsRoot, journal, assets, cwd } = {}) {
+function harness(t, { unity = true, unityScript, displayError, resultsRoot, journal, assets, cwd, packageCacheSource } = {}) {
   const displays = { started: 0, stopped: 0 };
   const watched = [];
   const reapAts = [];
@@ -382,6 +382,7 @@ function harness(t, { unity = true, unityScript, displayError, resultsRoot, jour
     agentCooldownSec: () => 0,
     unityProcesses: () => [],
     ...(assets ? { gitignoredAssets: () => assets } : {}),
+    ...(packageCacheSource ? { packageCacheSource: () => packageCacheSource } : {}),
     ...(journal ? { earlyoomJournal: journal } : {}),
     startDisplay: async () => {
       if (displayError) return { error: displayError };
@@ -945,6 +946,24 @@ test('a listed gitignored folder missing from the main checkout refuses the run 
   assert.equal(fs.existsSync(path.join(h.proj, 'Assets', 'Protofactor')), false, 'no mount point made for a refused run');
 });
 
+// Real Unity deletes a tracked .meta whose asset is missing on import; this stand-in does the same, so a
+// run the broker let through on a checkout lacking its gitignored payload deletes tracked files.
+const ORPHAN_DELETING_UNITY = '#!/bin/sh\ncd "$4" && find Assets -name "*.meta" | while read m; do [ -e "${m%.meta}" ] || rm "$m"; done\necho ran > "$6"\nexit 0\n';
+test('a checkout whose tracked metas have no asset is refused before Unity can delete them', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: ORPHAN_DELETING_UNITY });
+  const { execFileSync } = require('node:child_process');
+  fs.mkdirSync(path.join(h.proj, 'Assets', 'Pack'), { recursive: true });
+  fs.writeFileSync(path.join(h.proj, '.gitignore'), 'Assets/Pack/*.png\n');
+  fs.writeFileSync(path.join(h.proj, 'Assets', 'Pack', 'a.png.meta'), 'guid: 1\n');
+  fs.writeFileSync(path.join(h.proj, 'Assets', 'Pack.meta'), 'guid: 2\n');
+  const g = (...a) => execFileSync('git', ['-C', h.proj, ...a], { encoding: 'utf8' });
+  g('init', '-q'); g('add', '-A'); g('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'metas only');
+  const r = await runTests(h, 'om1', ['-quit']);
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /1 tracked \.meta files? .*Assets\/Pack\/a\.png\.meta/);
+  assert.equal(g('status', '--porcelain'), '', 'no tracked file deleted');
+});
+
 test('a listed gitignored folder the main checkout has is mounted for the run and its mount point removed after', { skip: process.platform !== 'linux' }, async (t) => {
   const main = path.join(tmp('gia-main-'), 'Main');
   fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
@@ -1341,4 +1360,144 @@ test('cancelPreflight kills a running system run, frees its lock and reports it 
   assert.ok(Date.now() - started < 10000, 'the group died on the cancel, well before the sleeps or the timeout');
   assert.equal(fs.existsSync(lock), false, 'the lock file the killed Unity left is gone');
   assert.equal(h.broker.cancelPreflight('gate1'), false, 'a finished run has nothing to cancel');
+});
+
+// A worker worktree has no Library/PackageCache and the jail has no network, so Unity dies on packages.unity.com.
+// The broker copies the main checkout's resolved entries in before launch, never over what the worktree has.
+function packageCacheFixture(t) {
+  const main = tmp('md-pkgcache-main-');
+  t.after(() => fs.rmSync(main, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(main, 'Library', 'PackageCache', 'com.unity.2d.pixel-perfect@5.0.3'), { recursive: true });
+  fs.writeFileSync(path.join(main, 'Library', 'PackageCache', 'com.unity.2d.pixel-perfect@5.0.3', 'package.json'), 'main\n');
+  return main;
+}
+function lockPackages(proj) {
+  fs.mkdirSync(path.join(proj, 'Packages'), { recursive: true });
+  fs.writeFileSync(path.join(proj, 'Packages', 'packages-lock.json'), JSON.stringify({ dependencies: { 'com.unity.2d.pixel-perfect': { version: '5.0.3', source: 'registry' } } }));
+}
+const SEEN_SCRIPT = '#!/bin/sh\nif [ -f "$4/Library/PackageCache/com.unity.2d.pixel-perfect@5.0.3/package.json" ]; then echo seeded > "$MD_UNITY_OUT/seen.txt"; else echo missing > "$MD_UNITY_OUT/seen.txt"; fi\nexit 0\n';
+
+test('a run seeds the worktree missing Library/PackageCache from the main checkout before Unity launches', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = packageCacheFixture(t);
+  const h = harness(t, { packageCacheSource: main, unityScript: SEEN_SCRIPT });
+  lockPackages(h.proj);
+  const out = await h.broker.handle('a1', h.request('seed.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  const seen = fs.readFileSync(path.join(h.hive, 'agents', 'a1', 'unity-results', 'seed', 'seen.txt'), 'utf8').trim();
+  assert.equal(seen, 'seeded', 'the cache entry is in the worktree when Unity starts');
+});
+
+test('production path: a git worktree with no config entry is seeded from its main checkout', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = packageCacheFixture(t);
+  const sh = (cwd, ...a) => require('node:child_process').execFileSync('git', a, { cwd, stdio: 'pipe' });
+  sh(main, 'init', '-q'); sh(main, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'x');
+  const h = harness(t, { unityScript: SEEN_SCRIPT });
+  fs.rmSync(h.proj, { recursive: true, force: true });
+  sh(main, 'worktree', 'add', '-q', '--detach', h.proj);
+  unityProject(h.proj);
+  lockPackages(h.proj);
+  const out = await h.broker.handle('a1', h.request('wt.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  const rd = path.join(h.hive, 'agents', 'a1', 'unity-results', 'wt');
+  assert.ok(fs.existsSync(path.join(rd, 'seen.txt')), JSON.stringify(out) + fs.readdirSync(rd));
+  assert.equal(fs.readFileSync(path.join(h.hive, 'agents', 'a1', 'unity-results', 'wt', 'seen.txt'), 'utf8').trim(), 'seeded');
+});
+
+test('production path: with no packageCacheSource dep the gitignored-assets source seeds a plain checkout', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = packageCacheFixture(t);
+  const h = harness(t, { unityScript: SEEN_SCRIPT, assets: { source: main, folders: [] } });
+  lockPackages(h.proj);
+  const out = await h.broker.handle('a1', h.request('fb.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  assert.equal(fs.readFileSync(path.join(h.hive, 'agents', 'a1', 'unity-results', 'fb', 'seen.txt'), 'utf8').trim(), 'seeded');
+});
+
+test('a run never overwrites a PackageCache entry the worktree already has', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = packageCacheFixture(t);
+  const h = harness(t, { packageCacheSource: main });
+  lockPackages(h.proj);
+  const own = path.join(h.proj, 'Library', 'PackageCache', 'com.unity.2d.pixel-perfect@5.0.3');
+  fs.mkdirSync(own, { recursive: true });
+  fs.writeFileSync(path.join(own, 'package.json'), 'worktree\n');
+  const out = await h.broker.handle('a1', h.request('keep.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  assert.equal(fs.readFileSync(path.join(own, 'package.json'), 'utf8'), 'worktree\n');
+});
+
+// The symlink checks run before the copy; an agent can swap a link in while it runs, so the copy itself is jailed.
+test('the seed copy runs in bwrap with only the worktree writable', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = packageCacheFixture(t);
+  const h = harness(t, { packageCacheSource: main, unityScript: SEEN_SCRIPT });
+  lockPackages(h.proj);
+  const argLog = path.join(h.home, 'bwrap-calls');
+  fs.writeFileSync(path.join(h.home, 'bwrap'), `#!/bin/sh\nprintf '%s\\n' "$@" '=====' >> '${argLog}'\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n`, { mode: 0o755 });
+  const out = await h.broker.handle('a1', h.request('jail.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  const calls = fs.readFileSync(argLog, 'utf8').split('=====\n').map((c) => c.split('\n').filter(Boolean));
+  const seed = calls.find((c) => c.some((a) => a.includes('--reflink=auto')));
+  assert.ok(seed, 'the seed copy went through bwrap: ' + JSON.stringify(calls));
+  const pre = seed.slice(0, seed.indexOf('--'));
+  assert.deepEqual(pre.slice(pre.indexOf('--ro-bind'), pre.indexOf('--ro-bind') + 3), ['--ro-bind', '/', '/']);
+  const binds = pre.flatMap((a, i) => (a === '--bind' ? [pre[i + 1]] : []));
+  assert.deepEqual(binds, [h.proj], 'only the worktree is writable');
+  assert.equal(fs.readFileSync(path.join(h.hive, 'agents', 'a1', 'unity-results', 'jail', 'seen.txt'), 'utf8').trim(), 'seeded');
+});
+
+test('seeding time does not count against the run clock in owner.json', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = packageCacheFixture(t);
+  const h = harness(t, { packageCacheSource: main, unityScript: '#!/bin/sh\ncp "$MD_UNITY_OUT/owner.json" "$MD_UNITY_OUT/owner-at-launch.json"\nexit 0\n' });
+  lockPackages(h.proj);
+  const SEED_DELAY_SEC = 1;
+  fs.writeFileSync(path.join(h.home, 'bwrap'), `#!/bin/sh\ncase "$*" in *--reflink=auto*) sleep ${SEED_DELAY_SEC};; esac\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n`, { mode: 0o755 });
+  const before = Date.now();
+  const out = await h.broker.handle('a1', h.request('clock.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  const owner = JSON.parse(fs.readFileSync(path.join(h.hive, 'agents', 'a1', 'unity-results', 'clock', 'owner-at-launch.json'), 'utf8'));
+  assert.ok(owner.startedMs >= before + SEED_DELAY_SEC * 1000, `startedMs ${owner.startedMs - before}ms after the request, seeding took ${SEED_DELAY_SEC}s`);
+});
+
+test('a source with no PackageCache leaves the run alone', { skip: process.platform !== 'linux' }, async (t) => {
+  const empty = tmp('md-pkgcache-empty-');
+  t.after(() => fs.rmSync(empty, { recursive: true, force: true }));
+  const h = harness(t, { packageCacheSource: empty });
+  lockPackages(h.proj);
+  const out = await h.broker.handle('a1', h.request('none.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  assert.equal(fs.existsSync(path.join(h.proj, 'Library', 'PackageCache')), false);
+});
+
+test('production path: with no source dep and no git or assets source the run still launches unseeded', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: SEEN_SCRIPT });
+  lockPackages(h.proj);
+  const out = await h.broker.handle('a1', h.request('nosrc.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  assert.equal(fs.readFileSync(path.join(h.hive, 'agents', 'a1', 'unity-results', 'nosrc', 'seen.txt'), 'utf8').trim(), 'missing');
+});
+
+test('a worktree Library/PackageCache that is a symlink is not seeded through', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = packageCacheFixture(t);
+  const outside = tmp('md-pkgcache-outside-');
+  t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+  const h = harness(t, { packageCacheSource: main });
+  lockPackages(h.proj);
+  fs.mkdirSync(path.join(h.proj, 'Library'), { recursive: true });
+  fs.symlinkSync(outside, path.join(h.proj, 'Library', 'PackageCache'));
+  const out = await h.broker.handle('a1', h.request('link.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  assert.deepEqual(fs.readdirSync(outside), [], 'nothing was written outside the worktree');
+});
+
+test('a failing copy leaves no half package for later runs to skip', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = packageCacheFixture(t);
+  const bin = tmp('md-pkgcache-bin-');
+  t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+  // a cp that writes part of the package and then dies
+  fs.writeFileSync(path.join(bin, 'cp'), '#!/bin/sh\nfor last; do :; done\nmkdir -p "$last"; echo half > "$last/package.json"; exit 1\n', { mode: 0o755 });
+  const h = harness(t, { packageCacheSource: main });
+  lockPackages(h.proj);
+  const oldPath = process.env.PATH;
+  process.env.PATH = bin + path.delimiter + oldPath;
+  try { await h.broker.handle('a1', h.request('half.json', { project: h.proj, args: ['-quit'] })); } finally { process.env.PATH = oldPath; }
+  const cache = path.join(h.proj, 'Library', 'PackageCache');
+  assert.deepEqual(fs.existsSync(cache) ? fs.readdirSync(cache) : [], [], 'no partial entry or temp folder remains');
 });

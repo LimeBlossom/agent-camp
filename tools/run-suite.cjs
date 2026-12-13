@@ -18,7 +18,8 @@ const tapPath = path.join(os.tmpdir(), `camp-suite-${process.pid}.tap`);
 const tmp = openSuiteTmp(parent, root, os.tmpdir(), [path.basename(tapPath)]);
 const files = process.argv.slice(2);
 const reporters = ['--test-reporter=spec', '--test-reporter-destination=stdout', '--test-reporter=tap', `--test-reporter-destination=${tapPath}`];
-const POLL_MS = 500;
+// CAMP_SUITE_WATCHDOG_POLL_MS lets a test push the watchdog out of reach, to prove the wrapper's own signal handler does the cleanup.
+const POLL_MS = Number(process.env.CAMP_SUITE_WATCHDOG_POLL_MS) || 500;
 // A suite past this bound is killed (group SIGKILL, exit 124), so a hung or orphaned test cannot run for hours.
 const SUITE_TIMEOUT_SEC = Number(process.env.CAMP_SUITE_TIMEOUT_SEC) || 1800;
 // Tests run at background nice, never above the caller (Camp itself may run at a negative nice).
@@ -43,23 +44,38 @@ const timer = setInterval(() => {
 `;
 // A full run (no file args) takes the host suite lock the merge gate takes, so two full suites never overlap. A focused
 // run does not wait. The suite itself gets the lock switched off: this wrapper is its holder.
+// A signal during the wait aborts it: the wrapper cleans its folder and exits with the usual code instead of dying by signal.
+// Prepended, because load-ts has its own exit-on-signal listener that would otherwise end the process before this cleanup.
+const waitAbort = new AbortController();
+const SIGNAL_CODES = [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]];
+const waitHandlers = SIGNAL_CODES.map(([sig, code]) => [sig, () => { waitAbort.abort(); fs.rmSync(parent, { recursive: true, force: true }); process.exit(code); }]);
+for (const [sig, handler] of waitHandlers) process.prependListener(sig, handler);
 async function takeSuiteLock() {
   const env = { ...process.env, HOME: launchHome };
   if (files.length || !suiteLockFile(env)) return;
   const notice = setTimeout(() => console.error('waiting for the host suite lock: another full suite is running'), SUITE_LOCK_NOTICE_MS);
-  const lock = await acquireSuiteLock({ env });
+  const lock = await acquireSuiteLock({ env, signal: waitAbort.signal });
   clearTimeout(notice);
   if (!lock.held) console.error(`host suite lock not taken after ${Math.round(lock.waitedMs / 1000)} s: running beside another suite`);
 }
 takeSuiteLock().then(() => {
+for (const [sig, handler] of waitHandlers) process.removeListener(sig, handler);
 const child = spawn(process.execPath, [...tmp.nodeArgs, '--test', '--test-timeout=300000', ...reporters, ...(files.length ? files : fs.readdirSync(path.join(root, 'test')).filter((f) => f.endsWith('.test.cjs')).sort().map((f) => path.join('test', f)))],
-  { cwd: root, stdio: 'inherit', detached: true, env: { ...process.env, TMPDIR: tmp.dir, CAMP_SUITE_LOCK: SUITE_LOCK_OFF } });
+  { cwd: root, stdio: 'inherit', detached: true, env: { ...process.env, TMPDIR: tmp.dir, CAMP_SUITE_LOCK: SUITE_LOCK_OFF, ...tmp.env } });
 spawn(process.execPath, ['-e', watchdog, String(process.pid), String(child.pid), parent, tapPath, String(POLL_MS)], { detached: true, stdio: 'ignore' }).unref();
 function killGroup(sig) { try { process.kill(-child.pid, sig); } catch { /* group already gone */ } }
 let timedOut = false;
-const bound = setTimeout(() => { timedOut = true; console.error(`\nrun-suite: killed after ${SUITE_TIMEOUT_SEC}s (CAMP_SUITE_TIMEOUT_SEC)`); killGroup('SIGKILL'); }, SUITE_TIMEOUT_SEC * 1000);
+function killAtBound() { timedOut = true; console.error(`\nrun-suite: killed after ${SUITE_TIMEOUT_SEC}s (CAMP_SUITE_TIMEOUT_SEC)`); killGroup('SIGKILL'); }
+// Test seam: CAMP_SUITE_BOUND_START_FILE delays the clock until that file exists, so a test measures the bound from the moment its spec is running, not from process startup.
+const boundStartFile = process.env.CAMP_SUITE_BOUND_START_FILE;
+let bound = null;
+let startPoll = null;
+function armBound() { bound = setTimeout(killAtBound, SUITE_TIMEOUT_SEC * 1000); }
+if (boundStartFile) startPoll = setInterval(() => { if (fs.existsSync(boundStartFile)) { clearInterval(startPoll); startPoll = null; armBound(); } }, 20);
+else armBound();
 // Ctrl-C and a plain kill reach only the wrapper (the suite is in another group), so pass them on and leave with the usual code.
-for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) process.prependListener(sig, () => { // before load-ts's own SIGTERM exit, which would skip the note
+// prependListener: load-ts already exits on these signals with the same codes, and would otherwise run first and skip this cleanup.
+for (const [sig, code] of SIGNAL_CODES) process.prependListener(sig, () => {
   killGroup('SIGKILL');
   const finished = tmp.finish();
   fs.rmSync(parent, { recursive: true, force: true });
@@ -88,6 +104,7 @@ function failedTests(tap) {
 }
 child.on('close', (code) => {
   clearTimeout(bound);
+  clearInterval(startPoll);
   killGroup('SIGKILL');
   const status = timedOut ? 124 : code;
   let failed = [];

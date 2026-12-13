@@ -33,6 +33,7 @@ const UID = process.getuid();
 const haveBwrap = fs.existsSync(JAIL_BWRAP);
 
 const { effective } = require('../test-support/jail-mounts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 // ---- fixtures ----
 
@@ -413,7 +414,8 @@ test('agentJail builds the Boss jail: boss profile, OTLP-only loopback, push-sco
     dirname: (p) => p,
     userRuntimeDir: () => '/run/user/42',
     process,
-    jailPlan: (o) => { planned.push(o); return { ok: true, plan: {} }; }
+    jailPlan: (o) => { planned.push(o); return { ok: true, plan: {} }; },
+    projectBases: () => [{ repo: '/merge/game', base: 'master' }]
   };
   const { agentJail } = indexFns(['agentJail'], bindings);
   agentJail('god', 'claude', '/cwd', false, 'boss');
@@ -428,6 +430,9 @@ test('agentJail builds the Boss jail: boss profile, OTLP-only loopback, push-sco
   assert.equal(w.profile, undefined, 'a worker keeps the default profile');
   assert.deepEqual(w.net.loopbackPorts, [7777]);
   assert.deepEqual(w.mainTrees, ['/merge/game']);
+  // Card 3986: only the worker's jail pins the project base refs.
+  assert.equal(b.baseRefs, undefined);
+  assert.deepEqual(w.baseRefs, [{ repo: '/merge/game', base: 'master' }]);
 });
 
 test('no camp tool reads or writes the Boss allowlist or the jail escape', () => {
@@ -440,7 +445,7 @@ test('no camp tool reads or writes the Boss allowlist or the jail escape', () =>
 // ---- index.ts wiring, run from the source with stubs ----
 
 function indexFns(names, bindings) {
-  const src = fs.readFileSync(join(ROOT, 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const sf = ts.createSourceFile('index.ts', src, ts.ScriptTarget.ES2022, true);
   const found = new Map();
   for (const st of sf.statements) {

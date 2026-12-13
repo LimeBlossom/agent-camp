@@ -14,6 +14,7 @@ const Module = require('node:module');
 const { DatabaseSync } = process.getBuiltinModule?.('node:sqlite') ?? {};
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { codexUsageSample, codexActivityFromTail, codexRolloutPath } = loadTs('src/main/codexUsage.ts');
 // The bundled native SQLite module targets Electron's ABI. Use Node's SQLite
@@ -141,6 +142,6 @@ test('the no-progress notice names current Codex project trust errors when no ro
 });
 
 test('the roster says unknown rather than "no activity yet" for such a row', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/hive.ts'), 'utf8');
+  const src = hiveSource();
   assert.match(src, /a\.activityUnknown \? 'activity unknown' : 'no activity yet'/);
 });

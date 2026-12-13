@@ -10,7 +10,8 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 
-const { gitignoredAssetMounts, bwrapArgv, assetsForProject, makeMountPoints, removeMountPoints } = loadTs('src/main/unityBroker.ts');
+const { gitignoredAssetMounts, bwrapArgv, assetsForProject, makeMountPoints, removeMountPoints, orphanMetas } = loadTs('src/main/unityBroker.ts');
+const { execFileSync } = require('node:child_process');
 
 function tmp(prefix) { return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix))); }
 function withFiles(root, files) {
@@ -111,4 +112,44 @@ test('a loose-file mount gets an empty mount-point file, removed again with the 
   removeMountPoints(created, r.value);
   assert.equal(fs.existsSync(dst), false);
   assert.equal(fs.existsSync(path.join(checkout, 'Assets/_Derived/own.meta')), true);
+});
+
+// Card 1484: GravityTactics tracks only the .meta files of its paid packs, so a worker checkout holds each
+// pack's folders and metas but none of its assets (12939 orphan metas). Binding every missing asset one file at
+// a time is ~13k binds, past bwrap's argv limit; the broker binds the whole pack folder from main instead.
+function metaOnlyPack(t) {
+  const files = {
+    'Assets/Layer Lab/GUI.meta': 'guid: 2\n',
+    'Assets/Layer Lab/GUI/a.png.meta': 'guid: 3\n',
+    'Assets/Layer Lab/GUI/Prefabs.meta': 'guid: 4\n',
+    'Assets/Layer Lab/GUI/Prefabs/b.prefab.meta': 'guid: 5\n'
+  };
+  const main = withFiles(tmp('gia-gt-main-'), { ...files, 'Assets/Layer Lab/GUI/a.png': 'png', 'Assets/Layer Lab/GUI/Prefabs/b.prefab': 'prefab' });
+  const checkout = withFiles(tmp('gia-gt-clone-'), { ...files, 'Assets/Layer Lab.meta': 'guid: 1\n' });
+  execFileSync('git', ['-C', checkout, 'init', '-q']);
+  execFileSync('git', ['-C', checkout, 'add', '-A']);
+  execFileSync('git', ['-C', checkout, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'metas only']);
+  t.after(() => { fs.rmSync(main, { recursive: true, force: true }); fs.rmSync(checkout, { recursive: true, force: true }); });
+  return { main, checkout };
+}
+
+test('a listed pack the checkout holds as metas only is bound whole from main, not file by file', (t) => {
+  const { main, checkout } = metaOnlyPack(t);
+  const r = gitignoredAssetMounts(checkout, { source: main, folders: ['Assets/Layer Lab'] });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  assert.deepEqual(r.value, [{ src: path.join(main, 'Assets/Layer Lab'), dst: path.join(checkout, 'Assets/Layer Lab') }]);
+});
+
+test('with its meta-only pack mounted, a checkout has no orphan metas left for the guard to refuse', (t) => {
+  const { main, checkout } = metaOnlyPack(t);
+  assert.equal(orphanMetas(checkout, []).length, 2, 'unmounted, both asset metas are orphans');
+  const r = gitignoredAssetMounts(checkout, { source: main, folders: ['Assets/Layer Lab'] });
+  assert.deepEqual(orphanMetas(checkout, r.value), []);
+});
+
+test('a pack folder the checkout already has assets in still mounts only what is missing', () => {
+  const main = withFiles(tmp('gia-main-'), { 'Assets/P/a.png': 'png', 'Assets/P/a.png.meta': 'g', 'Assets/P/Sub/b.png': 'png', 'Assets/P/Sub/b.png.meta': 'g' });
+  const checkout = withFiles(tmp('gia-clone-'), { 'Assets/P/a.png': 'mine', 'Assets/P/a.png.meta': 'g', 'Assets/P/Sub/b.png.meta': 'g' });
+  const r = gitignoredAssetMounts(checkout, { source: main, folders: ['Assets/P'] });
+  assert.deepEqual(r.value, [{ src: path.join(main, 'Assets/P/Sub/b.png'), dst: path.join(checkout, 'Assets/P/Sub/b.png'), file: true }]);
 });

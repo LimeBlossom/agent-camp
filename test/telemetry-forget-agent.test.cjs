@@ -1,4 +1,5 @@
 'use strict';
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -91,7 +92,7 @@ test('forgetAgent keeps usage for other agents', async (t) => {
 
 test('teardown resets telemetry when it forgets breaker state', () => {
   const indexPath = require('node:path').join(__dirname, '..', 'src', 'main', 'index.ts');
-  const rawSource = require('node:fs').readFileSync(indexPath, 'utf8');
+  const rawSource = indexSource();
   const activeSource = rawSource
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .split('\n')

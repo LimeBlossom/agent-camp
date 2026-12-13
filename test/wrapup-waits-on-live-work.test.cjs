@@ -24,6 +24,7 @@ const ReactDOMServer = require('react-dom/server');
 globalThis.React = React;
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { ClosingTimeController, nothingToSave } = loadTs('src/main/closingTime.ts');
@@ -142,7 +143,7 @@ test('Step 3: at max content the button row wraps and the long button can wrap i
 });
 
 test('Step 1: the idle park before the brief uses the same rule', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   assert.match(src, /function idleParkable[\s\S]{0,400}nothingToSave\(/, 'idleParkable reads the closingTime rule');
   assert.match(src, /function closingWorkerStatus[\s\S]{0,2000}idle:\s*todoNudger\.isIdle\(id\)/, 'the worker status carries session idleness');
   assert.match(src, /function closingWorkerStatus[\s\S]{0,2000}unsentOutbox/, 'and whether its outbox holds unsent mail');

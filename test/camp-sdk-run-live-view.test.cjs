@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource, indexSource } = require('../test-support/main-source.cjs');
 const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
 const { AgentSdkScheduler, fleetActivity, fleetActivityFor, sdkWakeActivity, sdkWakeModel, sdkWakeModelFor, SDK_WAKE_STALL_MS } = loadTs('src/main/agentSdkScheduler.ts');
 const { sdkAgentView, sdkCardStatus, sdkStateSnapshot } = loadTs('src/shared/sdkAgentView.ts');
@@ -169,10 +170,10 @@ test('a local-only agent keeps its configured model and never touches the picker
 });
 
 test('the roster names a running or stalled headless wake, and index.ts wires the SDK model through the deps', () => {
-  const hive = read('src/main/hive.ts');
+  const hive = hiveSource();
   assert.match(hive, /headless wake STALLED/);
   assert.match(hive, /headless wake running/);
-  const index = read('src/main/index.ts');
+  const index = indexSource();
   assert.match(index, /sdkWakeModelFor\(agentId, \{/);
   assert.match(index, /choose: \(req\) => agentPicker\.choose\(req\)/);
   assert.match(index, /fleetActivityFor\(id, a\.provider, u, now, agentSdkScheduler\)/);

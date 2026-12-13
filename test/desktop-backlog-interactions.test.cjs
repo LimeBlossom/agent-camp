@@ -8,6 +8,7 @@ const path = require('node:path');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const read = (file) => fs.readFileSync(path.join(__dirname, '..', file), 'utf8');
 const backlog = loadTs('src/shared/backlog.ts');
@@ -17,7 +18,7 @@ const transpile = (source) => ts.transpileModule(source, {
 }).outputText;
 
 // Execute the real IPC registrations without booting Electron or the workers.
-const main = ts.createSourceFile('index.ts', read('src/main/index.ts'), ts.ScriptTarget.Latest, true);
+const main = ts.createSourceFile('index.ts', indexSource(), ts.ScriptTarget.Latest, true);
 const channels = new Set(['hive:projects', 'hive:addBacklogItem']);
 const registrations = main.statements.filter((statement) => {
   if (!ts.isExpressionStatement(statement) || !ts.isCallExpression(statement.expression)) return false;

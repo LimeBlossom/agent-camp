@@ -17,6 +17,16 @@ import { StringDecoder } from 'node:string_decoder';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative, isAbsolute, basename } from 'node:path';
 import { JAIL_BWRAP, withJail, type JailPlan } from './agentJail';
+/** Cards 1480/1454: a reply whose REVIEW block is a billing error and whose usage row says is_error (review prose quoting the text has is_error false). merge-review.mjs then throws the same error, so the exit code may be 1. */
+export function isCreditRefusalReply(out: string): boolean {
+  const block = /REVIEW_BEGIN\n([\s\S]*?)\nREVIEW_END/.exec(out);
+  if (!block || !isBillingError(block[1])) return false;
+  return out.split('\n').some((l) => {
+    if (!l.startsWith('CREDITS_USAGE ')) return false;
+    try { return (JSON.parse(l.slice('CREDITS_USAGE '.length)) as { is_error?: unknown }).is_error === true; } catch { return false; }
+  });
+}
+
 import { isBillingError, type CreditsLedger, type CreditsSpendKind } from './creditsLedger';
 
 export const CREDITS_JOB_KEY_ENV = 'CAMP_CONSOLE_KEY';
@@ -155,7 +165,7 @@ export class CreditsJobBroker {
   }
 
   /** Runs a Camp-owned node script on the stored key, outside any agent folder; returns the redacted stdout. */
-  async runCamp(script: string, args: string[], timeoutSec: number, jobId: string, opts: CampRunOptions = {}): Promise<{ ok: boolean; stdout: string; costUsd?: number; aborted?: boolean }> {
+  async runCamp(script: string, args: string[], timeoutSec: number, jobId: string, opts: CampRunOptions = {}): Promise<{ ok: boolean; stdout: string; costUsd?: number; aborted?: boolean; creditRefused?: boolean }> {
     const key = this.deps.getKey();
     if (!key) return { ok: false, stdout: 'no Console key is stored as apikey:anthropic' };
     const why = this.deps.ledger?.().refusal() ?? this.reserveRefusal(opts.kind ?? 'camp-job', opts.agentId ?? 'camp', jobId);
@@ -164,7 +174,9 @@ export class CreditsJobBroker {
     const metered = { costUsd: 0 };
     this.logUsage(out, opts.agentId ?? 'camp', jobId, opts.cumulativeSessions, metered, opts.kind === 'merge-review' ? { cardId: opts.cardId } : undefined);
     if (code !== 0 && isBillingError(out)) this.deps.ledger?.().exhaust(`camp job ${jobId} output reported a billing error`);
-    return { ok: !timedOut && !aborted && code === 0, stdout: out, ...(aborted ? { aborted: true } : {}), ...(opts.cumulativeSessions ? { costUsd: metered.costUsd } : {}) };
+    const creditRefused = !timedOut && !aborted && isCreditRefusalReply(out);
+    if (creditRefused) this.deps.ledger?.().exhaust(`camp job ${jobId} reply was a credit refusal`);
+    return { ok: !timedOut && !aborted && code === 0 && !creditRefused, ...(creditRefused ? { creditRefused: true } : {}), stdout: out, ...(aborted ? { aborted: true } : {}), ...(opts.cumulativeSessions ? { costUsd: metered.costUsd } : {}) };
   }
 
   /** The promo-credit reserve's refusal for a spend of this kind, logged with the job; null when the spend may run. */

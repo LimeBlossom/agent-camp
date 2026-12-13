@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const providerLimits = loadTs('src/main/providerLimits.ts');
 const limitHold = loadTs('src/shared/limitHold.ts');
@@ -384,7 +385,7 @@ function createLimitBeatHarness(overrides = {}) {
   const agyQuotaParse = loadTs('src/main/agyQuotaParse.ts');
   const tierPick = loadTs('src/main/tierPick.ts');
   const { noProgressPendingWork } = loadTs('src/main/quotaWatch.ts');
-  const source = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const source = indexSource();
   const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
   const fnNames = ['engineWindows', 'exhaustedEngines', 'engineReadings', 'refusedEntry', 'currentForNotice', 'candidateFor', 'holdDormantHardStep', 'limitBeat'];
   const bodies = fnNames.map((name) => {
@@ -412,6 +413,8 @@ function createLimitBeatHarness(overrides = {}) {
   // Wired as in production: every change publishes the renderer's view.
   const limitWaits = new (loadTs('src/main/limitWaitTable.ts').LimitWaitTable)((waits) => ipcSent.push({ channel: 'hive:limitWaits', payload: waits }));
   const pendingSwitches = new Map();
+  const checkpointRestarts = new Map();
+  const switcherCalls = [];
   const ptyToAgent = new Map(overrides.roster?.dormant.length ? [] : [['pty-fuecoco', 'fuecoco']]);
   const liveSessions = new Map([['fuecoco', { atMs: 1_700_000_000_000, provider: 'codex', cwd: '/tmp' }]]);
   const liveWorkers = new Set();
@@ -501,6 +504,7 @@ function createLimitBeatHarness(overrides = {}) {
     hardStepEntry: tierPick.hardStepEntry,
     isLocalModel: loadTs('src/main/localEngine.ts').isLocalModel,
     HARD_MODEL_WAIT: loadTs('src/shared/modelTiers.ts').HARD_MODEL_WAIT,
+    walkMayFallToClaude: loadTs('src/shared/modelTiers.ts').walkMayFallToClaude,
     entryLabel: (e) => `${e.provider}/${e.model ?? 'default'}`,
     writeHandoff: async () => {},
     limitLockNotices: new providerLimits.LimitLockNotices(() => false, () => {}),
@@ -546,6 +550,12 @@ function createLimitBeatHarness(overrides = {}) {
     sameEntry: loadTs('src/shared/modelEntry.ts').sameEntry,
     resolveLiveLimitStep: loadTs('src/main/limitWaitTable.ts').resolveLiveLimitStep,
     limitHeld: (id) => limitWaits.has(id) || pendingSwitches.has(id),
+    switchingHeld: (id) => pendingSwitches.has(id),
+    failedLimitSwitchPtys: new Set(),
+    switchHoldClock: new (loadTs('src/main/quotaWatch.ts').SwitchHoldClock)(),
+    checkpointRestarts,
+    modelSwitcher: { completed: (id) => switcherCalls.push(['completed', id]), failed: (id) => switcherCalls.push(['failed', id]) },
+    clearCheckpointRestart: (id) => { checkpointRestarts.delete(id); },
     // Card 2410: engine holds read by candidateFor; the first-turn check runs at the top-level, outside these cases.
     engineOutages: new (loadTs('src/main/engineOutage.ts').EngineOutages)({ log: () => {} }),
     checkFirstTurns: () => {},
@@ -564,6 +574,8 @@ function createLimitBeatHarness(overrides = {}) {
     restoredAt,
     limitWaits,
     pendingSwitches,
+    checkpointRestarts,
+    switcherCalls,
     logged,
     ipcSent,
     setNow: (ms) => { now = ms; },
@@ -914,4 +926,15 @@ test('agy trust backstop: refusedEntry refuses agy only for the failed worker an
   assert.equal(h.refusedEntry(TRUST_AGY, TRUST_NOW, 'sprigatito'), false);
   assert.equal(h.refusedEntry(TRUST_CODEX, TRUST_NOW, 'fuecoco'), false);
   assert.equal(h.refusedEntry(TRUST_AGY, until, 'fuecoco'), false);
+});
+
+test('limitBeat clears a pending switch whose agent has no PTY, with its checkpoint restart', async () => {
+  const now = 1_700_000_060_000;
+  const h = createLimitBeatHarness({ now, roster: { live: [], dormant: [] } });
+  h.pendingSwitches.set('ghost', { toEntry: { provider: 'claude', model: 'claude-sonnet-5-5' }, proposedAt: now });
+  h.checkpointRestarts.set('ghost', 1);
+  await h.limitBeat();
+  assert.equal(h.pendingSwitches.has('ghost'), false);
+  assert.equal(h.checkpointRestarts.has('ghost'), false);
+  assert.deepEqual(h.switcherCalls, [['completed', 'ghost']]);
 });

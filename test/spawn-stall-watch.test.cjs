@@ -6,6 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { SpawnStallWatch, SPAWN_STALL_DEFAULT_MIN } = loadTs('src/main/spawnStall.ts');
 
@@ -111,7 +112,7 @@ test('one refused spawn yields one spawn-refused row even when the same refusal 
 test('spawn-refused rows are written only by the limited refusedSpawn, never by a direct appendLog in index.ts', () => {
   const fs = require('node:fs');
   const path = require('node:path');
-  const index = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const index = indexSource();
   const watch = fs.readFileSync(path.join(__dirname, '..', 'src/main/spawnStall.ts'), 'utf8');
   assert.equal((index.match(/appendLog\(\{ kind: 'spawn-refused'/g) ?? []).length, 0);
   assert.equal((watch.match(/kind: 'spawn-refused'/g) ?? []).length, 1);
@@ -127,6 +128,6 @@ test('a refusal whose own site already wrote its audit row adds no second spawn-
 test('index.ts marks the SDK-agent refusal as audited, so one refused SDK spawn is one row', () => {
   const fs = require('node:fs');
   const path = require('node:path');
-  const index = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const index = indexSource();
   assert.match(index, /audited: reason === SDK_AGENT_SPAWN_REFUSAL/);
 });

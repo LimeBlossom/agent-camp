@@ -221,11 +221,11 @@ test('a recorded Lime approval covers the held branch head and lifts the approva
   assert.equal(head(mainRepo), head(wt));
 });
 
-test('a recorded Lime approval of another head does not lift the hold', async (t) => {
+test('a recorded Lime approval of another head does not lift the hold once the token net moved to higher (card 3961)', async (t) => {
   const { mainRepo, wt, deps } = makeRepos(t);
   const before = head(mainRepo);
   const limeApproval = { head: '0123456789abcdef0123456789abcdef01234567', patchIds: [], answeredAt: '2026-12-07T00:24:08Z' };
-  const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing', approvalRequired: true, limeApproval })]);
+  const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing', approvalRequired: true, limeApproval, tokens: { net: 'higher', adds: 'x', removes: 'x', payer: 'boss', reason: 'x' } })]);
   post('done.json', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`));
   await hive.routeSettled();
   assert.equal(head(mainRepo), before);

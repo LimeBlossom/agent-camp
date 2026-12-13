@@ -182,7 +182,9 @@ async function restoreAgents(onlyIds?: string[], poolClaims?: ReadonlyMap<string
           // by another path) — the agent isn't actually missing, so retire it from
           // the restorable list rather than reporting a phantom failure.
           alreadyLive++;
-          useStore.getState().removeRestorableAgent(a.id);
+          // Card 4801: only an agent already on the floor leaves restorable here. One whose PTY
+          // lives without a card stays restorable, or it drops off every list (09:17 CST 12-11).
+          if (useStore.getState().agents.some((x) => x.id === a.id)) useStore.getState().removeRestorableAgent(a.id);
         } else if (res.held) {
           // Boss PTY spawn is held while its headless SDK wake runs; leave it restorable without alarming.
           held++;

@@ -14,7 +14,8 @@
  * 'boss' and its own allowlist (bossJail.ts). A provider with no entry in PROVIDER_STATE is
  * refused, so a jailed agent is never silently spawned unjailed.
  */
-import { existsSync, mkdirSync, readdirSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { gitDirsOf } from './gitDirs';
 import { LOCAL_LOOPBACK_PORT } from './localEngine';
@@ -204,6 +205,12 @@ export interface JailPlan {
   gitOver: string[];
   /** Laid read-only after gitOver: git hooks and config (JailHardening.readOnlyGitMeta). */
   gitMetaReadOnly?: string[];
+  /** Card 3986, worker profile: the refs folders above each base ref, bound in place so none can be renamed away. */
+  baseRefPins?: string[];
+  /** Card 3986, worker profile: each project's base branch ref, laid read-only last, so only the merge tool outside moves it. */
+  baseRefsReadOnly?: string[];
+  /** Writable folders inside a read-only base ref folder: the worker's own branch folder. */
+  baseRefOwn?: string[];
   hidden: string[];
   /** Bound writable again after the hidden tmpfs mounts (RUNTIME_KEEP under a hidden /run). */
   reveal?: string[];
@@ -307,6 +314,81 @@ function gitMetaOf(trees: string[]): { paths: string[]; error?: string } {
   return { paths: out };
 }
 
+/** Card 3986: the base branch refs a jailed worker may not move. The folder that holds a base ref is bound read-only in
+ *  place, not the ref file: git (and the merge tool outside the jail) replaces a ref by rename, which detaches a bind
+ *  on the file in every namespace, whereas a folder mount survives renames inside it. The folders above it stay writable
+ *  (a mount point cannot be renamed or removed, so the worker cannot move the pinned folder aside). When the base sits
+ *  directly in refs/heads, that whole folder is read-only and only the worker's own branch folder (`own`, the agent
+ *  name) is bound writable inside it. A base held only in packed-refs is written loose first (same sha), since a
+ *  loose ref outranks packed-refs. A repo with no such branch is skipped. Each pinned folder gets a dot-file sentinel
+ *  (git skips dot entries when it reads loose refs): git outside removes a ref folder once it is empty (pack-refs --prune,
+ *  gc, branch -D), and removing a folder detaches the mounts on it in every namespace, so the sentinel keeps it non-empty. */
+/** Name of the file that keeps a pinned base-ref folder non-empty (see baseRefPinsOf). */
+export const JAIL_PIN_SENTINEL = '.jail-pin';
+
+/** First ref folder of each branch checked out in a linked worktree of gitDir that sits inside the scratch.
+ *  A card keeps its branch when it changes hands, so the holder may be on another agent's prefix (card 1465). */
+function scratchBranchDirs(gitDir: string, scratch: string | undefined): string[] {
+  if (!scratch) return [];
+  const out: string[] = [];
+  let names: string[] = [];
+  try { names = readdirSync(join(gitDir, 'worktrees')); } catch { return []; }
+  for (const n of names) {
+    try {
+      const wt = real(dirname(readFileSync(join(gitDir, 'worktrees', n, 'gitdir'), 'utf8').trim()));
+      if (!wt || !inside(wt, scratch)) continue;
+      const m = /^ref: refs\/heads\/([^/\s]+)\/\S/.exec(readFileSync(join(gitDir, 'worktrees', n, 'HEAD'), 'utf8'));
+      if (m && m[1] !== '.' && m[1] !== '..' && !out.includes(m[1])) out.push(m[1]);
+    } catch { /* a pruned or half-made worktree grants nothing */ }
+  }
+  return out;
+}
+
+function baseRefPinsOf(bases: Array<{ repo: string; base: string }>, ownDir: string, scratch?: string): { pins: string[]; refs: string[]; own: string[] } {
+  const pins: string[] = [];
+  const refs: string[] = [];
+  const own: string[] = [];
+  for (const { repo, base } of bases) {
+    if (!repo || !base || base.split('/').some((s) => !s || s === '.' || s === '..')) continue;
+    const common = spawnSync('git', ['-C', repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8' });
+    const gitDir = common.status === 0 ? real(common.stdout.trim()) : null;
+    if (!gitDir) continue;
+    const ref = join(gitDir, 'refs', 'heads', ...base.split('/'));
+    if (!existsSync(ref)) {
+      const sha = spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '-q', `refs/heads/${base}^{commit}`], { encoding: 'utf8' }).stdout.trim();
+      if (!/^[0-9a-f]{40,64}$/.test(sha)) continue;
+      try {
+        mkdirSync(dirname(ref), { recursive: true });
+        writeFileSync(`${ref}.jail-tmp`, `${sha}\n`);
+        renameSync(`${ref}.jail-tmp`, ref);
+      } catch { continue; }
+    }
+    const holder = real(dirname(ref));
+    if (!holder) continue;
+    const heads = join(gitDir, 'refs', 'heads');
+    for (let d = join(gitDir, 'refs'), parts = ['heads', ...base.split('/').slice(0, -1)]; parts.length; d = join(d, parts.shift() as string)) {
+      if (!pins.includes(d)) pins.push(d);
+    }
+    // pins now holds the folders above the holder (refs ... holder's parent): the holder itself is the read-only one.
+    const above = pins.filter((d) => d !== holder);
+    pins.length = 0;
+    pins.push(...above);
+    try { if (!existsSync(join(holder, JAIL_PIN_SENTINEL))) writeFileSync(join(holder, JAIL_PIN_SENTINEL), ''); } catch { /* the pin still holds until git empties the folder */ }
+    if (!refs.includes(holder)) refs.push(holder);
+    if (holder === heads) {
+      const dirs = [ownDir, ...scratchBranchDirs(gitDir, scratch)].filter((d) => d && !/[\/]/.test(d) && d !== '.' && d !== '..');
+      for (const d of dirs) {
+        const mine = join(heads, d);
+        try { mkdirSync(mine, { recursive: true }); } catch { /* skipped below */ }
+        const r = real(mine);
+        if (r && !own.includes(r)) own.push(r);
+      }
+    }
+  }
+  // Parents first, as the writable binds: a later bind of a parent would cover a pin made inside it.
+  return { pins: pins.sort((a, b) => a.length - b.length), refs, own };
+}
+
 /** What the jail binds for one agent. Paths are resolved to their real location, since
  *  bwrap mounts on the real path; missing read-only and hidden paths are dropped. */
 export function jailPlan(o: {
@@ -332,6 +414,8 @@ export function jailPlan(o: {
   hardening?: Partial<JailHardening>;
   /** The user runtime dir (/run/user/<uid>), whose RUNTIME_KEEP folders survive hideRun. */
   runtimeDir?: string;
+  /** Each project's repo and base branch (projects.json "base"); the worker profile cannot move them (card 3986). */
+  baseRefs?: Array<{ repo: string; base: string }>;
 }): { ok: true; plan: JailPlan } | { ok: false; error: string } {
   const state = PROVIDER_STATE[o.provider];
   if (!state) return { ok: false, error: `the agent sandbox does not support provider "${o.provider}" yet` };
@@ -422,6 +506,7 @@ export function jailPlan(o: {
     if (!dir) return { ok: false, error: `the jail network folder ${o.net.dir} does not exist` };
     net = { ...o.net, dir };
   }
+  const pins = !boss && !reviewer ? baseRefPinsOf((o.baseRefs ?? []).filter((b) => { const r = b.repo ? real(b.repo) : null; return !!r && treesReal.some((t) => inside(t, r)); }), o.agentId.replace(/-[a-z0-9]{6,10}$/, ''), scratch) : { pins: [], refs: [], own: [] };
   // Parents first: a later bind of a parent would cover a bind made inside it.
   const ordered = [...new Set(writable)].sort((a, b) => a.length - b.length);
   return {
@@ -429,6 +514,7 @@ export function jailPlan(o: {
     plan: {
       writable: ordered, readOnly, gitOver, hidden, cwd: o.cwd, env: { ...(state.env ?? {}), ...(gitMetaReadOnly.length ? NO_AUTO_TRACK_ENV : {}) },
       ...(gitMetaReadOnly.length ? { gitMetaReadOnly } : {}),
+      ...(pins.refs.length ? { baseRefPins: pins.pins, baseRefsReadOnly: pins.refs, ...(pins.own.length ? { baseRefOwn: pins.own } : {}) } : {}),
       ...(reveal.length ? { reveal } : {}),
       ...(net ? { net } : {})
     }
@@ -439,12 +525,13 @@ export function jailPlan(o: {
  *  (and not shadowed read-only). Used before handing a resident worker a card in
  *  another repo so it restarts cleanly instead of working with a read-only `.git`. */
 export function jailAllowsWorktreeGit(
-  plan: Pick<JailPlan, 'writable' | 'readOnly' | 'gitOver'> | undefined,
+  plan: Pick<JailPlan, 'writable' | 'readOnly' | 'gitOver' | 'baseRefsReadOnly' | 'baseRefOwn'> | undefined,
   cwd: string
 ): boolean {
   if (!plan) return true;
   const dirs = gitDirsOf(cwd).map((d) => real(d) ?? d);
   if (!dirs.length) return true;
+  if (!branchRefWritable(plan, cwd)) return false;
   const writable = plan.writable.map((d) => real(d) ?? d);
   const readOnly = plan.readOnly.map((d) => real(d) ?? d);
   const gitOver = (plan.gitOver ?? []).map((d) => real(d) ?? d);
@@ -452,6 +539,20 @@ export function jailAllowsWorktreeGit(
     if (gitOver.some((d) => inside(g, d))) return true;
     return writable.some((d) => inside(g, d)) && !readOnly.some((r) => inside(g, r));
   });
+}
+
+/** False when cwd's branch ref folder sits in a base-pinned read-only folder the plan does not grant back (card 1465). */
+function branchRefWritable(plan: Pick<JailPlan, 'baseRefsReadOnly' | 'baseRefOwn'>, cwd: string): boolean {
+  const ro = (plan.baseRefsReadOnly ?? []).map((d) => real(d) ?? d);
+  if (!ro.length) return true;
+  const head = spawnSync('git', ['-C', cwd, 'symbolic-ref', '-q', 'HEAD'], { encoding: 'utf8' });
+  const common = spawnSync('git', ['-C', cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8' });
+  const ref = head.status === 0 ? head.stdout.trim() : '';
+  const gitDir = common.status === 0 ? real(common.stdout.trim()) : null;
+  if (!ref.startsWith('refs/heads/') || !gitDir) return true;
+  const folder = dirname(join(gitDir, ...ref.split('/')));
+  const own = (plan.baseRefOwn ?? []).map((d) => real(d) ?? d);
+  return !ro.some((r) => inside(folder, r)) || own.some((d) => inside(folder, d));
 }
 
 /** The proxy port inside the jail's own network namespace, so it never collides. */
@@ -476,6 +577,9 @@ export function jailArgv(plan: JailPlan, command: string[]): string[] {
     ...plan.readOnly.flatMap((d) => ['--ro-bind', d, d]),
     ...(plan.gitOver ?? []).flatMap((d) => ['--bind', d, d]),
     ...(plan.gitMetaReadOnly ?? []).flatMap((d) => ['--ro-bind', d, d]),
+    ...(plan.baseRefPins ?? []).flatMap((d) => ['--bind', d, d]),
+    ...(plan.baseRefsReadOnly ?? []).flatMap((d) => ['--ro-bind', d, d]),
+    ...(plan.baseRefOwn ?? []).flatMap((d) => ['--bind', d, d]),
     ...plan.hidden.flatMap((d) => ['--tmpfs', d]),
     ...(plan.reveal ?? []).flatMap((d) => ['--bind', d, d]),
     ...(net?.privateRelay ? ['--tmpfs', dirname(net.dir)] : []),

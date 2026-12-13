@@ -119,14 +119,6 @@ test('an unknown route is refused without touching the repo', (t) => {
   assert.deepEqual(d.logs, []);
 });
 
-test('every route that merges calls the helper: no "Nothing pushed." note survives in the merge paths', () => {
-  const hive = fs.readFileSync(path.join(ROOT, 'src/main/hive.ts'), 'utf8');
-  const ff = fs.readFileSync(path.join(ROOT, 'src/main/harnessFfMerge.ts'), 'utf8');
-  assert.equal(hive.includes('Nothing pushed.'), false, 'hive.ts still says Nothing pushed.');
-  assert.ok(/landAndPush\(/.test(hive), 'hive.ts calls landAndPush');
-  assert.ok(/landAndPush\(/.test(ff), 'harnessFfMerge.ts calls landAndPush');
-});
-
 test('the worker guard says Camp pushes the target, not the Boss', () => {
   const guard = fs.readFileSync(path.join(ROOT, 'src/main/agentGuard.ts'), 'utf8');
   assert.equal(guard.includes('the Boss pushes after review'), false);

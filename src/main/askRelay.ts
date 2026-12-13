@@ -11,6 +11,7 @@ import * as path from 'node:path';
 import { answerOpenAsks } from '../shared/taskLedger';
 import { approveAsked } from '../shared/approveAsked';
 import { classifyApproveAnswer } from './approvedMerge';
+import { readArchive } from '../shared/doneArchiveRead';
 
 export const ASK_ANSWERS_DIR = 'ask-answers';
 /** Provenance on a relayed humanQA entry, so the Boss can tell it from one Lime typed in the UI. */
@@ -46,6 +47,11 @@ function cardsOf(raw: unknown): Raw[] {
 
 function readLedger(hiveRoot: string): Raw[] {
   return cardsOf(JSON.parse(fs.readFileSync(path.join(hiveRoot, 'tasks.json'), 'utf8')));
+}
+
+/** Card 5368: an ask answered from a stale view may name a card swept to tasks-archive.jsonl; patchTask restores it. */
+function archivedCard(hiveRoot: string, id: string): Raw | undefined {
+  return readArchive(hiveRoot).get(id);
 }
 
 const isOpenEntry = (e: unknown): e is QA => isRaw(e) && typeof e.q === 'string' && !e.a && !e.dismissedAt;
@@ -93,7 +99,7 @@ export function writeAskAnswer(
   if (!cardId) return { ok: false, error: 'cardId is required' };
   if (!answer) return { ok: false, error: 'answer is required' };
   if (!hiveRoot || !fs.existsSync(hiveRoot)) return { ok: false, error: `hive root not found: ${hiveRoot || '(HIVE_ROOT unset)'}` };
-  const card = readLedger(hiveRoot).find((t) => t.id === cardId);
+  const card = readLedger(hiveRoot).find((t) => t.id === cardId) ?? archivedCard(hiveRoot, cardId);
   if (!card) return { ok: false, error: `unknown card id: ${cardId}` };
   if (askedAt) {
     const target = openAt(card, askedAt);
@@ -134,7 +140,7 @@ export function applyAskAnswers(hiveRoot: string, deps: ApplyDeps): number {
       moveTo(dir, '.failed', f);
       continue;
     }
-    const card = cardsOf(deps.tasks()).find((t) => t.id === relay.cardId);
+    const card = cardsOf(deps.tasks()).find((t) => t.id === relay.cardId) ?? archivedCard(hiveRoot, relay.cardId);
     const open = card && (relay.askedAt ? openAt(card, relay.askedAt) : openQuestion(card));
     // Re-located by text, as the phone and desktop do, so an answer never lands on a question swapped in since it was queued.
     if (!card || !open || open.q !== relay.q) {

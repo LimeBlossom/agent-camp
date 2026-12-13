@@ -12,6 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const ROOT = path.join(__dirname, '..');
@@ -53,7 +54,7 @@ test('explicit retire paths still archive a dormant agent', async (t) => {
 });
 
 test('the PTY exit handler tears down as an exit, not as an explicit stop', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'src/main/index.ts'), 'utf8');
-  assert.match(src, /teardownPty\(id, \{ exited: true \}\);\n\}\);\n\n\/\*\* Keep the system from suspending/);
+  const src = indexSource();
+  assert.match(src, /teardownPty\(id, \{ exited: true \}\);\n\}\);/);
   assert.match(src, /hive\.archiveOnExit\(agentId\)/);
 });

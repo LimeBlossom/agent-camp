@@ -16,6 +16,7 @@ const React = require('react');
 const ReactDOMServer = require('react-dom/server');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = { id: electron, filename: electron, loaded: true, exports: { ipcMain: { handle() {} } } };
@@ -176,8 +177,8 @@ test('notifications off marks the grant seen without showing it', () => {
 });
 
 test('WIRING: the limit beat checks Claude grants alongside Codex credits', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
-  assert.match(src, /const\s+claudeResetGrantNotices\s*=\s*new\s+ClaudeResetGrantNotices\(/);
+  const src = indexSource();
+  assert.match(src, /claudeResetGrantNotices\s*=\s*new\s+ClaudeResetGrantNotices\(/);
   assert.match(src, /claudeResetGrantNotices\.check\(/);
 });
 

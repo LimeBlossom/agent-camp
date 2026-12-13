@@ -8,9 +8,10 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { HIVE_ARCHIVE_CJS } = loadTs('src/main/hiveArchive.ts');
-const hiveTs = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
+const hiveTs = hiveSource();
 
 function setup(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-archive-'));

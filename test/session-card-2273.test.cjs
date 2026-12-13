@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { sessionCards, mailedCardId } = loadTs('src/shared/dormantWake.ts');
 const { currentCard, cardTagsFor } = loadTs('src/shared/agentCurrentCard.ts');
@@ -41,7 +42,7 @@ test('the floor shows the session card while the agent works', () => {
 });
 
 test('model pick (index.ts sessionCard -> sessionCards with inbox) picks the mailed card like the prompt', () => {
-  const src = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const fnStart = src.indexOf('function sessionCard(');
   const fnBody = src.slice(fnStart, src.indexOf('\n}', fnStart));
   assert.match(fnBody, /sessionCards\(.*hive\.inbox\(agentId\)/, 'index.ts sessionCard passes inbox into sessionCards');

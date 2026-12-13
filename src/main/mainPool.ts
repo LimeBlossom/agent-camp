@@ -1,0 +1,1068 @@
+// Camp restart, wake modes and pool pass (split out of index.ts by card 4500)
+import { app, ipcMain, shell } from 'electron';
+import { isDesktopSender } from './desktop';
+import { launchAppImageAfterExit } from './campAppImageLaunch';
+import { relaunchCamp } from './campRelaunch';
+import { readCampBuildSha, type CampRestartRequest, type RestartResult, weeklyModelCheckPaths, CampRestartController, campRestartPrecheck } from './campRestart';
+import { type RestartPendingKind, type FloorWork, type FloorLive, withRunningSdkWakes, floorWork, type RestartPendingState, restartPendingRefusal, holdsDormantWake } from './restartPending';
+import { beginCampActivity } from './campActivity';
+import { sdkCreditQuotaBlocked } from './creditsLedger';
+import { projectEntry } from './projects';
+import { readProjectFocus, validateProjectFocus, writeProjectFocus } from './projectFocus';
+import { type ResumeLiveAgent, RestartResumer, type RestartResumeRow } from './restartResume';
+import { type LedgerRow, BootResume, transcriptFound as bootTranscriptFound } from './bootResume';
+import { existsSync, readdirSync, statSync, rmSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { homedir } from 'node:os';
+import { pickAgentEntry } from './tierPick';
+import { parseModelTiers } from '../shared/modelTiers';
+import { isLocalOnlyAgent } from './localEngine';
+import { getEngineThresholds, engineFor } from './engineChoice';
+import { entryLabel } from '../shared/modelBalance';
+import { parseModelEntry } from '../shared/modelEntry';
+import { wakeModeBatch } from './wakeModeBatch';
+import { currentStep } from '../shared/cardSteps';
+import { isExhausted } from './providerLimits';
+import { readConfig, resetConfig, writeConfig, type ScheduledMission, type HarnessConfig } from './config';
+import { isAlive } from './procKill';
+import { makePoolOwnerFence } from './poolOwnerFence';
+import type { HiveTask } from './hive';
+import { liveTimings } from './timings';
+import { readAgentUsage, readContextTokens, readContextReadSince } from './transcript';
+import { listIssues, listCIRuns } from './github';
+import { postSlackReply } from './slack';
+import { DEFAULT_CONTEXT_TRIGGER, type ContextTriggerConfig } from '../shared/triggers';
+import { analytics } from './analytics';
+import { type NudgeCard, openCards, cardStartRefusal } from './todoNudge';
+import { tasksOf, mailWakesAgent, rosterIdsOf } from '../shared/dormantWake';
+import { type WorkerStatus, nothingToSave } from './closingTime';
+import type { AgentProvider } from '../shared/agentProvider';
+import { stalledAgents } from './standupGate';
+import { PoolStallWatch, PoolStallMail, StartInFlightWatch, type PoolState, workerOnlyWaitsOnLime, planPoolClaim, settlePoolPass } from './poolAssignment';
+import { workerNeeds } from '../shared/cardNeeds';
+import { poolOwnerBlocker } from '../shared/poolOwnerSettled';
+import { liveSessionOwners, otherLiveSession, poolWakeRefusal, PoolWakeRetry, releasableClaimCards, poolClaimReleasePatch, poolWorkerOnHold } from './poolWakeRetry';
+import { queuedPoolCard } from '../shared/poolCard';
+import { isOpenAsk } from '../shared/taskLedger';
+import { claudePacerVerdict } from '../shared/claudePacer';
+import { getValidProjects } from './campTools';
+import { breaker, control, hive, hookServer, pendingInstallRelaunch, ptyManager, ptyToAgent, restartPending, roster, sessionWork, spawns, stuckEscalator, telemetry, todoNudger, toolCalls, warnedBadWorkerNeeds } from './mainBoot';
+import { allowQuit, allWindows, clearMissionTimers, integrationBroker, memory, persist, reflector, setAllowQuit, syncMissions, teardownPty } from './mainPty';
+import { clearContextTimers, crashTracker, liveWebContents, ptyForAgent, slackReplyScriptPath, syncContextTriggers } from './mainBeats';
+import { lastSlackUrl, slackServer, startSlackServer, stopSlackServer, stopWebhookDoneObserver } from './mainSlack';
+import { type AgentSpawnOptions, jailRefusals } from './mainSpawn';
+import { engineWindows, exhaustedEngines, explicitWakeDispatches, forCardOf, liveSessionCard, nextOpenCard, sanitizeContextRule } from './mainIpc';
+import { agentAtRest, campInstallDir, campMaintenanceBlockers, campShutdown, cancelCampShutdown, closingTime, mailCampBoss, setCampShutdown, startCampRestartWatchdog, teardownAndQuit } from './mainStall';
+import { agentRestarter, agentWalk, candidateFor, checkpointRestarts, engineReadings, exclusionFor, limitHeld, limitRosterAgents, limitWaits, liveSessions, pendingSwitches, quotaBlockedFor, readTailText, switchAgentView } from './mainEngine';
+import { liveModelOf, writeHandoff } from './mainLimits';
+import { agentOffNow, agentSdkScheduler, creditsLedger, isAgentSdkAgent, unityBroker } from './mainBrokers';
+import { stopEphemeralWorkerWatcher } from './mainServices';
+import { noteTasksChanged, pendingCardCloses, readCodexContext, sendTodoNudge, todoNudgeFacts } from './mainNudges';
+
+/** Who blocks a restart or shutdown by being mid-step: every live worker that is not at rest, except `sender`
+ *  and the agents in `skip` (they resume in place after a restart). */
+export function campWorkerBlockers(sender: string, skip: ReadonlySet<string> = new Set()): string[] {
+  const tasks = tasksOf(hive.tasks()) as NudgeCard[];
+  const activeWorkers = ptyManager.list().flatMap(({ id, pid }) => {
+    const agent = ptyToAgent.get(id);
+    if (!agent || agent === sender || skip.has(agent) || !pid || !isAlive(pid) || agentAtRest(agent, tasks)) return [];
+    return [agent];
+  });
+  return [...new Set(activeWorkers)].map((id) => `${id} is mid-step.`);
+}
+
+/** Each live PTY agent as the restart resume record sees it. */
+export function resumeLiveAgents(): ResumeLiveAgent[] {
+  const tasks = tasksOf(hive.tasks()) as Array<{ id: string }>;
+  return ptyManager.list().flatMap(({ id, pid }) => {
+    const agentId = ptyToAgent.get(id);
+    const s = agentId ? liveSessions.get(agentId) : undefined;
+    if (!agentId || !s || !pid || !isAlive(pid)) return [];
+    const cardId = liveSessionCard(agentId) ?? null;
+    const card = cardId ? tasks.find((t) => t.id === cardId) : undefined;
+    return [{ agentId, engine: s.provider, cwd: s.cwd, sessionId: hive.lastSession(agentId) ?? null, model: liveModelOf(agentId) ?? null, cardId, step: card ? currentStep(card as never).number : null }];
+  });
+}
+
+export let restartResumer!: RestartResumer;
+
+/** Load-time steps of index.ts, run in their original order (index.ts calls installPool). */
+export function installPool(): void {
+  restartResumer = new RestartResumer({
+    root: () => hive.root(),
+    bossId: () => hive.registry().godId ?? null,
+    live: () => resumeLiveAgents(),
+    openCalls: (nowMs) => toolCalls.calls(nowMs),
+    unityAgents: () => unityBroker.activeRuns().map((r) => r.agentId),
+    log: (e) => hive.appendLog(e)
+  });
+  bootResume = new BootResume({
+    get root() { return hive.root(); },
+    get sha() { return readCampBuildSha(app.getAppPath()) ?? null; },
+    now: () => Date.now(),
+    log: (row) => hive.appendLog(row as Parameters<typeof hive.appendLog>[0]),
+    transcriptFound: (engine, sid) => bootTranscriptFound(engine, sid, { home: homedir(), hiveRoot: hive.root() ?? '' }),
+    ensureHandoff: ensureRestartHandoff,
+    readLedger: costLedgerTail,
+    setTimer: (fn, ms) => setTimeout(fn, ms),
+    clearTimer: (h) => clearTimeout(h as ReturnType<typeof setTimeout>)
+  });
+
+  ipcMain.handle('hive:restartPending', () => restartPending.state());
+  /** The tile's control for an agent that stopped holding a doing card with no done: nudge it, or restart it. */
+  ipcMain.handle('hive:stoppedAgentFix', async (_evt, agentId: unknown, action: unknown): Promise<{ ok: boolean; error?: string }> => {
+    if (typeof agentId !== 'string' || !hive.registry().agents[agentId]) return { ok: false, error: 'unknown agent' };
+    if (action === 'nudge') {
+      const cards = todoNudger.nudgeCards(agentId, openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[]));
+      if (!cards.length) return { ok: false, error: 'no open card this session may work: restart it for a fresh session' };
+      return (await sendTodoNudge(agentId, cards, { manual: true })) ? { ok: true } : { ok: false, error: 'the nudge could not be queued' };
+    }
+    if (action === 'restart') {
+      const god = hive.registry().godId;
+      if (!god) return { ok: false, error: 'no Boss to restart it' };
+      const res = await agentRestarter.restart(god, { agentId, reason: 'stopped with a doing card and no done (agent tile)', force: true });
+      return res.ok ? { ok: true } : { ok: false, error: res.error ?? 'restart refused' };
+    }
+    return { ok: false, error: 'invalid action' };
+  });
+  /** Lime's switch in the floor view: true holds new work and restarts once idle, false cancels. */
+  ipcMain.handle('hive:setRestartPending', (_evt, on: unknown, kind: unknown): RestartResult => {
+    if (on === true) return setRestartPending('lime', kind === 'shutdown' ? 'shutdown' : 'restart');
+    if (on === false) return restartPending.cancel('lime') ? { ok: true } : { ok: false, error: 'No Camp restart is pending.' };
+    return { ok: false, error: 'invalid' };
+  });
+  ipcMain.handle('app:closeWithoutWorkers', (_evt, ids: unknown) => {
+    if (!Array.isArray(ids)) return;
+    closingTime.closeWithout(ids.filter((x): x is string => typeof x === 'string'));
+  });
+  hive.setDoneReportedObserver((agentId) => {
+    todoNudger.noteDone(agentId);
+  });
+  hive.setRoutedObserver((msg, targets, meta) => {
+    closingTime.onRouted(msg, targets);
+    const godId = hive.registry().godId;
+    if (godId) stuckEscalator.routed(msg, targets, godId);
+    if (msg.from) {
+      if (msg.act === 'done') {
+        if (!meta?.doneAlreadyReported) todoNudger.noteDone(msg.from);
+      } else {
+        todoNudger.noteWork(msg.from);
+      }
+    }
+  });
+  // Broadcasts reach only these agents (plus dormant ones on an includeDormant opt-in).
+  hive.setLiveAgentSource(() => liveSessionOwners(ptyToAgent, livePtyIds()));
+  hive.setAgentIdleSource((id) => todoNudger.isIdle(id));
+  hive.setAgentAtRestSource((id) => agentAtRest(id));
+  hive.setClosingTimeSource(() => closingTime.isActive());
+  hive.setPoolWorkerUnavailableSource((id) => limitHeld(id) || control.snapshot(id).paused || control.snapshot(id).halted);
+  hive.setPoolWorkerConfigSource((id) => readConfig().poolAssignment?.workers?.[id]);
+  hive.setPoolWorkerNeedsSource((id) => readConfig().poolAssignment?.workers?.[id]?.needs ?? (readConfig().poolAssignment?.workers?.[id] ? [] : undefined));
+  hive.setPoolWorkerCountSource(() => Object.keys(readConfig().poolAssignment?.workers ?? {}).length);
+  hive.setPoolOwnerRestartSource((id) => checkpointRestarts.has(id) || pendingSwitches.get(id)?.manual === true);
+  hive.setPoolOwnerFence(makePoolOwnerFence({
+    isPaused: (id) => control.snapshot(id).paused || control.snapshot(id).halted,
+    ptyForAgent,
+    kill: (ptyId) => ptyManager.kill(ptyId),
+    teardownDormant: (ptyId) => teardownPty(ptyId, { dormant: true })
+  }));
+  hive.setModelTiersSource(() => parseModelTiers(readConfig().modelTiers));
+  hive.setCurrentEntrySource((id) => switchAgentView(id)?.current);
+  hive.setApprovedMergeDeps({ cleanup: () => readConfig().harnessMergeCleanup === true });
+  hive.setCardPatchedObserver((sender, cardId) => stuckEscalator.cardPatched(sender, cardId));
+  hive.setCardPatchGate((sender, cardId, patch, ledger) => {
+    const held = restartPendingRefusal(restartPending.state(), cardId, patch, tasksOf(ledger) as NudgeCard[]);
+    if (held) {
+      hive.appendLog({ kind: 'card-start-refused', agentId: sender, card: cardId, reason: 'restart-pending' });
+      return held;
+    }
+    const f = todoNudgeFacts(sender);
+    if (!f.eligible) return null;
+    if (f.resident) {
+      todoNudger.mayWork(sender, cardId, openCards(sender, tasksOf(ledger) as NudgeCard[]));
+      return null;
+    }
+    if (!f.canClose) return null;
+    const allowed = todoNudger.mayWork(sender, cardId, openCards(sender, tasksOf(ledger) as NudgeCard[]));
+    if (allowed || patch.status !== 'doing') return null;
+    hive.appendLog({ kind: 'card-start-refused', agentId: sender, card: cardId });
+    return cardStartRefusal(cardId, openCards(sender, tasksOf(ledger) as NudgeCard[]).filter((c) => c.status === 'doing' && String(c.id) !== cardId).map((c) => String(c.id)));
+  });
+  ipcMain.handle('app:startClosingTime', async () => {
+    todoNudger.cancelAll();
+    if (!closingTime.isActive()) await parkIdleWorkers();
+    return closingTime.start();
+  });
+
+  ipcMain.handle('hive:idlePark', (evt, agentId: unknown, refuse: unknown): boolean => {
+    if (typeof agentId !== 'string' || isDesktopSender(evt.sender)) return false;
+    const done = pendingIdleParks.get(agentId);
+    if (!done) return false;
+    const ptyId = ptyForAgent(agentId);
+    if (refuse === true || !ptyId || !idleParkable(agentId)) { done(false); return false; }
+    ptyManager.kill(ptyId);
+    teardownPty(ptyId, { dormant: true });
+    hive.appendLog({ kind: 'closing-time-auto-ack', agentId });
+    done(true);
+    return true;
+  });
+  ipcMain.handle('app:cancelClosingTime', () => {
+    if (closingTime.cancel()) {
+      const wrapUpLabel = campShutdown?.label;
+      cancelCampShutdown();
+      if (wrapUpLabel) mailCampBoss(`Camp ${wrapUpLabel} cancelled`, 'The operator cancelled wrap-up.');
+      restartPending.cancel('lime', 'wrap-up cancelled');
+    }
+  });
+  poolStallWatch = new PoolStallWatch();
+  poolStallMail = new PoolStallMail();
+  poolStartWatch = new StartInFlightWatch((message) => {
+    console.warn(`[pool] ${message}`);
+    hive.appendLog({ kind: 'pool-start-deadline', message });
+  });
+  poolWakeRetry = new PoolWakeRetry({
+    now: () => Date.now(),
+    schedule: (fn, ms) => { setTimeout(fn, ms); },
+    retry: () => schedulePoolPass(),
+    // A live session of the agent, not a pty whose process has already exited (card 1910).
+    hasSession: (agentId) => otherLiveSession(agentId, '', ptyToAgent, livePtyIds()),
+    releaseClaim: (agentId, claimId) => {
+      // A small-lane batch (card 2195) shares one claim id: every card of it goes back, not just the first found.
+      const cards = releasableClaimCards(tasksOf(hive.tasks()) as HiveTask[], agentId, claimId);
+      for (const card of cards) {
+        hive.patchTask(String(card.id), poolClaimReleasePatch() as Partial<HiveTask>);
+        hive.appendLog({ kind: 'pool-claim-released', agentId, card: String(card.id) });
+      }
+      return cards.length > 0;
+    },
+    sdkSessionLive: (agentId, claimId) => {
+      if (!agentSdkScheduler.isRunning(agentId)) return false;
+      const batch = (tasksOf(hive.tasks()) as HiveTask[]).filter((t) => t.claimId === claimId);
+      if (!batch.length) return false;
+      return batch.some((card) => card.status === 'doing' || agentSdkScheduler.wakeCardsOf(agentId).includes(String(card.id)));
+    },
+    sdkRefused: (agentId, sinceMs) => {
+      const f = agentSdkScheduler.lastWakeFailure(agentId);
+      return !!f && f.exit === 'refused' && (f.at >= sinceMs || agentSdkScheduler.holdRemainingMs(agentId) > 0);
+    }
+  });
+
+  hive.onPoolLedgerChange(schedulePoolPass);
+
+  ipcMain.handle('projectFocus:get', (): { focus: string | null; projects: string[] } => {
+    const root = hive.root();
+    return { focus: root ? readProjectFocus(root) : null, projects: [...getValidProjects(root ?? undefined)] };
+  });
+  ipcMain.handle('projectFocus:set', (_evt, project: unknown): { ok: boolean; error?: string } => {
+    const root = hive.root();
+    if (!root) return { ok: false, error: 'no hive root' };
+    const check = validateProjectFocus(project, getValidProjects(root));
+    if (!check.ok) return check;
+    writeProjectFocus(root, check.project, FOCUS_SET_BY_LIME);
+    syncProjectFocus();
+    return { ok: true };
+  });
+  setInterval(syncProjectFocus, PROJECT_FOCUS_POLL_MS).unref();
+  // A worker's done is matched to the card its headless wake ran on (card 1899).
+  hive.setWakeCardsOf((id, atMs) => agentSdkScheduler.wakeCardsAt(id, atMs));
+  // Releasing an unstarted card: a quota-blocked owner (limitHeld) has no session and will not run it, so it is settled (card 1864).
+  hive.setAgentOff((id) => agentOffNow(id));
+  hive.setOwnerQuotaBlocked((id) => {
+    const { live, dormant } = limitRosterAgents();
+    const entry = [...live, ...dormant].find((a) => a.id === id)?.current;
+    if (sdkCreditQuotaBlocked(isAgentSdkAgent(id), creditsLedger)) return true;
+    return !!entry && !pendingSwitches.has(id) && !checkpointRestarts.has(id) && quotaBlockedFor(id, entry, Date.now(), exhaustedEngines(Date.now()));
+  });
+  hive.setPoolOwnerSettled((id) => {
+    if (agentOffNow(id)) return true;
+    const agent = hive.registry().agents[id];
+    const root = hive.root();
+    if (!root) return 'the hive root is not set';
+    if (!agent) return 'the owner is not a registered agent';
+    const dispatchedUntil = explicitWakeDispatches.get(id) ?? 0;
+    return poolOwnerBlocker({
+      dormant: !!agent.dormant,
+      liveSession: !!ptyForAgent(id) || liveSessions.has(id) || spawns.active().includes(id) || toolCalls.active().includes(id) ||
+        pendingInstallRelaunch.has(id) || pendingCardCloses.has(id) || Date.now() < dispatchedUntil,
+      wakeQueued: existsSync(join(root, 'wake-requests', `${id}.json`)),
+      mailWakes: hive.inbox(id).some(mailWakesAgent)
+    });
+  });
+
+  /** A model change from the panel starts a fresh session; leave it the same handoff note a
+   *  limit switch writes, so the work in flight carries over. Call before the old PTY dies. */
+  ipcMain.handle('hive:switchHandoff', async (_evt, id: unknown, from: unknown, to: unknown) => {
+    if (typeof id !== 'string' || typeof from !== 'string' || typeof to !== 'string') return false;
+    const name = hive.registry().agents[id]?.name ?? id;
+    await writeHandoff({ id, name }, from, to, undefined, 'manual');
+    return true;
+  });
+
+  // Card snip-20261207-151431: the queued renderer nudge claims its ids from the same ledger as the watchdog.
+  ipcMain.handle('hive:claim-nudge-ids', (_evt, agentId: unknown, ids: unknown, closing: unknown): string[] => {
+    if (typeof agentId !== 'string' || !Array.isArray(ids) || !ids.every((id) => typeof id === 'string')) return [];
+    return hive.claimNudgeIds(agentId, ids, closing === true);
+  });
+  ipcMain.handle('hive:wakeMode', (_evt, id: unknown) => (typeof id === 'string' ? wakeModeFor(id) : 'normal'));
+  // One batched read per renderer tick (card 1896): the nudge loop and the dormant wakes ask once, not once per agent.
+  ipcMain.handle('hive:wakeModes', (_evt, ids: unknown) => wakeModeBatch(ids, (id) => wakeModeFor(id)));
+
+  /** The renderer could not start a worker a wake request named: refile it under .failed/ with
+   *  the reason, so the Boss sees a refusal instead of a .done that started nothing. */
+  ipcMain.handle('hive:wakeRequestFailed', (_evt, id: unknown, reason: unknown) => {
+    if (typeof id !== 'string') return false;
+    explicitWakeDispatches.delete(id);
+    return hive.failWakeRequest(id, typeof reason === 'string' ? reason : 'the worker could not be started');
+  });
+
+  // ─── IPC: full reset (wipe data + config, relaunch into onboarding) ──────────
+  ipcMain.handle('app:resetAll', () => {
+    setAllowQuit(true);
+    // Tear everything down first so nothing writes back into the dirs we wipe.
+    try { clearMissionTimers(); } catch (e) { console.error('[reset] clearMissionTimers:', e); }
+    try { clearContextTimers(); } catch (e) { console.error('[reset] clearContextTimers:', e); }
+    try { stopWebhookDoneObserver(); } catch (e) { console.error('[reset] stopWebhookDoneObserver:', e); }
+    try { stopEphemeralWorkerWatcher(); } catch (e) { console.error('[reset] stopWorkerWatcher:', e); }
+    try { integrationBroker.stop(); } catch (e) { console.error('[reset] broker.stop:', e); }
+    try { hive.stopRouter(); } catch (e) { console.error('[reset] stopRouter:', e); }
+    try { hookServer.stop(); } catch (e) { console.error('[reset] hookServer.stop:', e); }
+    try { telemetry.stop(); } catch (e) { console.error('[reset] telemetry.stop:', e); }
+    try { stopSlackServer(); } catch (e) { console.error('[reset] slack.stop:', e); }
+    try { memory.stop(); } catch (e) { console.error('[reset] memory.stop:', e); }
+    try { reflector.stop(); } catch (e) { console.error('[reset] reflector.stop:', e); }
+    try { persist.close(); } catch (e) { console.error('[reset] persist.close:', e); }
+    try { ptyManager.killAll(); } catch (e) { console.error('[reset] killAll:', e); }
+    try { hive.removeExposedCodexData(); } catch (e) { console.error('[reset] removeExposedCodexData:', e); }
+    // Erase the hive (Michael's + every agent's memory, inboxes, tasks, board,
+    // git history) and the semantic-memory palace. Only these harness-created
+    // subdirs are removed — never the user's whole harnessHome folder.
+    for (const dir of [hive.root(), memory.palacePath()]) {
+      if (!dir) continue;
+      try { rmSync(dir, { recursive: true, force: true }); }
+      catch (e) { console.error('[reset] rm', dir, e); }
+    }
+    // The roster is the renderer's half of the same state, so it retires with the
+    // hive — archived into roster-backups/ rather than deleted, and cleared as the
+    // active file so re-selecting this folder later doesn't resurrect agents whose
+    // sessions and memory are gone.
+    try { roster.archive(); }
+    catch (e) { console.error('[reset] roster.archive:', e); }
+    // Back to first-run defaults, then relaunch clean so all in-memory services
+    // re-bootstrap from scratch and the renderer lands on onboarding.
+    resetConfig();
+    relaunchCamp({ appImage: process.env.APPIMAGE, args: process.argv.slice(1), pid: process.pid, app, launchAfterExit: launchAppImageAfterExit });
+    app.exit(0);
+  });
+
+  // ─── IPC: token telemetry (real usage + est. cost from CC transcripts) ───────
+  // Reconciler/fallback path: per-cwd transcript sum, now priced PER MODEL (cost
+  // bug #1 fixed in pricing.ts). Kept for back-compat with the existing UsageRow.
+  ipcMain.handle('hive:agentUsage', (_evt, cwd: unknown) =>
+    typeof cwd === 'string' ? readAgentUsage(cwd) : null);
+  // Current context size (tokens) of an agent's LIVE session — the transcript
+  // path is learned from the agent's hook payloads (SessionStart fires right at
+  // spawn), so this works even when several agents share one cwd. Null until the
+  // first hook fires; a known-but-empty transcript reads as 0 so a freshly
+  // (re)started session zeroes the gauge instead of leaving a stale value up.
+  ipcMain.handle('hive:agentContext', (_evt, agentId: unknown) => {
+    if (typeof agentId !== 'string') return null;
+    if (liveSessions.get(agentId)?.provider === 'codex') return readCodexContext(agentId);
+    const tp = hookServer.transcriptPath(agentId);
+    if (!tp) return null;
+    return readContextTokens(tp) ?? 0;
+  });
+  ipcMain.handle('hive:agentContextRead', (_evt, agentId: unknown) => {
+    if (typeof agentId !== 'string') return null;
+    const tp = hookServer.transcriptPath(agentId);
+    if (!tp) return null;
+    return readContextReadSince(tp, Date.now() - CONTEXT_READ_WINDOW_MS);
+  });
+
+  // ─── IPC: live telemetry (the OTel collector — the locked usage-provider seam) ─
+  // The fleet grid + span waterfall (#7B) read these; Lane A's breaker (#6)
+  // consumes getAgentUsage in-process via the provider, not over IPC.
+  ipcMain.handle('telemetry:usage', (_evt, agentId: unknown) =>
+    typeof agentId === 'string' ? telemetry.getAgentUsage(agentId) : null);
+  ipcMain.handle('telemetry:spans', (_evt, agentId: unknown) =>
+    typeof agentId === 'string' ? telemetry.getSpans(agentId) : []);
+  ipcMain.handle('telemetry:snapshot', () => telemetry.snapshot());
+
+  // ─── IPC: circuit-breaker state (Lane A #6 policy → this lane's avatars/meter) ─
+  // Lane A's breaker calls this with a BreakerState; we fan it out to the renderer
+  // on `control:breakerState`, where the avatar adapter gives it precedence over
+  // hook-derived status (#5C looping/zombie). Defined here so the channel exists
+  // before Jim's policy lands; he produces, this lane consumes.
+  ipcMain.handle('control:setBreakerState', (_evt, state: unknown) => {
+    try { liveWebContents()?.send('control:breakerState', state); } catch { /* window tore down */ }
+    return { ok: true };
+  });
+
+  // ─── IPC: operator control over agents (#7C.1–7C.3) ─────────────────────────
+  // All return the agent's fresh control snapshot so the UI can reflect state.
+  ipcMain.handle('control:pause', (_evt, agentId: unknown, on: unknown) => {
+    if (typeof agentId !== 'string') return null;
+    control.pause(agentId, on === true);
+    return control.snapshot(agentId);
+  });
+  ipcMain.handle('control:autoDelivery', (_evt, agentId: unknown, paused: unknown) => {
+    if (typeof agentId !== 'string') return null;
+    const on = paused === true;
+    control.pauseAutoDelivery(agentId, on);
+    const current = new Set(readConfig().autoDeliveryPausedAgents ?? []);
+    if (on) current.add(agentId); else current.delete(agentId);
+    writeConfig({ autoDeliveryPausedAgents: Array.from(current).sort() });
+    return control.snapshot(agentId);
+  });
+  ipcMain.handle('control:resume', (_evt, agentId: unknown) => {
+    if (typeof agentId !== 'string') return null;
+    control.resume(agentId);
+    return control.snapshot(agentId);
+  });
+  ipcMain.handle('control:gateTool', (_evt, agentId: unknown, tool: unknown, on: unknown) => {
+    if (typeof agentId !== 'string' || typeof tool !== 'string') return null;
+    control.gateTool(agentId, tool, on === true);
+    return control.snapshot(agentId);
+  });
+  ipcMain.handle('control:steer', (_evt, agentId: unknown, text: unknown) => {
+    if (typeof agentId !== 'string' || typeof text !== 'string') return null;
+    control.steer(agentId, text);
+    // A steer typed into the control strip is a human message. Counted HERE, at
+    // the IPC seam, and deliberately not inside control.steer(): closingTime and
+    // the voice action layer call that directly, and neither is a person typing.
+    analytics.trackMessageSent('steer');
+    return control.snapshot(agentId);
+  });
+  ipcMain.handle('control:halt', (_evt, agentId: unknown) => {
+    if (typeof agentId !== 'string') return null;
+    control.halt(agentId, 'operator', sessionWork(agentId));
+    return control.snapshot(agentId);
+  });
+  ipcMain.handle('control:unhalt', (_evt, agentId: unknown) => {
+    if (typeof agentId !== 'string') return null;
+    control.unhalt(agentId);
+    return control.snapshot(agentId);
+  });
+  ipcMain.handle('control:snapshot', (_evt, agentId: unknown) =>
+    typeof agentId === 'string' ? control.snapshot(agentId) : null);
+  ipcMain.handle('control:flagsSnapshot', (_evt, ids: unknown) =>
+    Array.isArray(ids) ? control.flagsSnapshot(ids.filter((id): id is string => typeof id === 'string')) : null);
+
+  // ─── IPC: scheduled missions (recurring auto-dispatch) ──────────────────────
+  ipcMain.handle('missions:list', () => readConfig().missions ?? []);
+  ipcMain.handle('missions:save', (_evt, missions) => {
+    // lastFiredAt is scheduler-owned. The renderer loads missions once and later
+    // sends back a STALE array, so a wholesale write would clobber every
+    // lastFiredAt the scheduler has stamped since. Merge by id and keep the newer
+    // lastFiredAt (almost always the persisted one) so the UI can never erase it.
+    const incoming = (Array.isArray(missions) ? missions : []) as ScheduledMission[];
+    const persistedById = new Map(
+      (readConfig().missions ?? []).map((m) => [m.id, m] as const)
+    );
+    const merged = incoming.map((m) => {
+      const prevLastFired = persistedById.get(m.id)?.lastFiredAt ?? 0;
+      const lastFiredAt = Math.max(m.lastFiredAt ?? 0, prevLastFired) || undefined;
+      return { ...m, lastFiredAt };
+    });
+    writeConfig({ missions: merged });
+    syncMissions();
+    return { ok: true };
+  });
+
+  // ─── IPC: full-text search across hive files (board, tasks, memory) ──────────
+  ipcMain.handle('hive:textSearch', (_evt, query: unknown) => {
+    if (typeof query !== 'string' || !query.trim()) return { ok: false, results: [] };
+    const root = hive.root();
+    if (!root) return { ok: false, results: [] };
+    const q = query.toLowerCase();
+    const results: Array<{ source: string; excerpt: string }> = [];
+    // Each target file is (path, readable label). agents/<id>/memory.md is expanded below.
+    const targets: Array<{ path: string; source: string }> = [
+      { path: join(root, 'board.md'), source: 'board.md' },
+      { path: join(root, 'tasks.json'), source: 'tasks.json' }
+    ];
+    const agentsDir = join(root, 'agents');
+    if (existsSync(agentsDir)) {
+      for (const id of readdirSync(agentsDir)) {
+        targets.push({ path: join(agentsDir, id, 'memory.md'), source: `${id}/memory.md` });
+      }
+    }
+    for (const { path, source } of targets) {
+      if (!existsSync(path)) continue;
+      let hits = 0;
+      for (const line of readFileSync(path, 'utf8').split('\n')) {
+        if (hits >= 3) break;
+        const idx = line.toLowerCase().indexOf(q);
+        if (idx === -1) continue;
+        // ~40 chars of context on either side of the match.
+        const excerpt = line.slice(Math.max(0, idx - 40), idx + q.length + 40).trim();
+        results.push({ source, excerpt });
+        hits++;
+      }
+    }
+    return { ok: true, results };
+  });
+
+  // ─── IPC: GitHub issue ingestion (gh CLI) ────────────────────────────────────
+  ipcMain.handle('github:issues', (_evt, cwd: unknown) =>
+    typeof cwd === 'string' ? listIssues(cwd) : { ok: false, error: 'no cwd' }
+  );
+
+  // ─── IPC: GitHub CI status watcher (gh CLI) ──────────────────────────────────
+  ipcMain.handle('github:ciRuns', (_evt, cwd: unknown) =>
+    typeof cwd === 'string' ? listCIRuns(cwd) : { ok: false, error: 'no cwd' }
+  );
+
+  // ─── IPC: desktop notifications toggle ──────────────────────────────────────
+  ipcMain.handle('app:setNotifications', (_evt, val) => writeConfig({ notifications: val === true }));
+
+  // ─── IPC: onboarding reliability — open Settings deep-link + login-item toggle ─
+  /** Open a System Settings deep-link (or https URL) in the OS default handler.
+   *  Restricted to Settings panes / https so the renderer can't shell arbitrary
+   *  schemes. macOS uses `x-apple.systempreferences:`, Windows uses `ms-settings:`
+   *  (Linux has no universal settings URI, so the renderer never sends one there).
+   *  Used by the onboarding "Permissions & reliability" step. */
+  ipcMain.handle('app:openExternal', async (_evt, url: unknown) => {
+    if (typeof url !== 'string' || !/^(x-apple\.systempreferences:|ms-settings:|https:\/\/)/.test(url)) {
+      return { ok: false, error: 'blocked url' };
+    }
+    await shell.openExternal(url);
+    return { ok: true };
+  });
+  /** Toggle macOS "Open at Login" — fully programmatic, no permission prompt.
+   *  Returns the resulting state so the renderer toggle reflects reality. */
+  ipcMain.handle('app:setLoginItem', (_evt, enabled: unknown) => {
+    app.setLoginItemSettings({ openAtLogin: enabled === true });
+    return app.getLoginItemSettings().openAtLogin;
+  });
+
+  // ─── IPC: Slack integration ─────────────────────────────────────────────────
+  ipcMain.handle('slack:start', () => startSlackServer());
+  /** Stop must survive a restart. Boot re-arms from `slackEnabled`, so stopping
+   *  without clearing it silently brought the server back on the next launch —
+   *  the user pressed Stop and Slack was live again.
+   *
+   *  Persist BEFORE tearing down. If the write throws (read-only volume, ENOSPC)
+   *  the server is still up and the UI stays truthful; the other order leaves a
+   *  dead server that still reads as Connected with the flag set, which is this
+   *  same bug again with no error to show for it.
+   *
+   *  Only this handler clears the flag. changeHome / quit / reset call
+   *  `stopSlackServer()` directly and must not: they are lifecycle, not a user
+   *  turning the integration off. (Start persists the flag from the renderer, in
+   *  `SettingsModal.startSlack`, not here.) */
+  ipcMain.handle('slack:stop', () => {
+    writeConfig({ slackEnabled: false });
+    stopSlackServer();
+    return { ok: true };
+  });
+  /** Current connection state + last Request URL — lets Settings hydrate the
+   *  "Connected" badge and re-show the persisted tunnel URL on reopen. */
+  ipcMain.handle('slack:status', () => ({ running: slackServer != null, url: lastSlackUrl }));
+  /** Absolute path to the bundled reply helper, for the prompt the office worker
+   *  runs to post its summary back in-thread. No secret crosses this boundary. */
+  ipcMain.handle('slack:replyScriptPath', () => slackReplyScriptPath());
+  /** Renderer's immediate "queued" ack into the triggering Slack thread. The bot
+   *  token stays in main — only channel/thread/text cross IPC. */
+  ipcMain.handle('slack:reply', (_evt, arg: unknown) => {
+    const p = (arg ?? {}) as { channel?: unknown; thread_ts?: unknown; text?: unknown };
+    const cfg = readConfig();
+    // CLAUSE-3 (human: "stop posting into Slack by default"): this is the ONLY
+    // app/voice-INITIATED proactive Slack post (the renderer's "queued" ack). It is
+    // OFF unless the user opts in via Settings → Slack. The Slack-ORIGIN done-reply
+    // round-trip (done-poller) and an agent's own direct /reply are NOT routed
+    // through here, so they are unaffected and always stay on.
+    if (!cfg.slackProactivePosting) return { ok: false, error: 'app-initiated Slack posting disabled (enable in Settings → Slack)' };
+    const botToken = cfg.slackBotToken;
+    if (!botToken) return { ok: false, error: 'no bot token' };
+    if (typeof p.channel !== 'string' || typeof p.thread_ts !== 'string' || typeof p.text !== 'string') {
+      return { ok: false, error: 'channel, thread_ts, text required' };
+    }
+    // CLAUSE-1 (fix-slack-integration): an app-initiated send must target an
+    // EXPLICIT thread — reject a blank/whitespace channel or thread rather than
+    // letting it fall through to an implicit destination (the channel root).
+    if (!p.channel.trim() || !p.thread_ts.trim()) {
+      return { ok: false, error: 'explicit channel + thread_ts required' };
+    }
+    return postSlackReply({ botToken, channel: p.channel, thread_ts: p.thread_ts, text: p.text });
+  });
+  ipcMain.handle('slack:setConfig', (_evt, patch: unknown) => {
+    const p = (patch ?? {}) as {
+      signingSecret?: unknown; botToken?: unknown; channelId?: unknown; port?: unknown; enabled?: unknown;
+      proactivePosting?: unknown;
+    };
+    const next: Partial<HarnessConfig> = {};
+    // Trim string fields; an emptied field clears back to undefined.
+    if (typeof p.signingSecret === 'string') next.slackSigningSecret = p.signingSecret.trim() || undefined;
+    if (typeof p.botToken === 'string') next.slackBotToken = p.botToken.trim() || undefined;
+    if (typeof p.channelId === 'string') next.slackChannelId = p.channelId.trim() || undefined;
+    if (typeof p.port === 'number' && Number.isFinite(p.port)) next.slackPort = p.port;
+    if (typeof p.enabled === 'boolean') next.slackEnabled = p.enabled;
+    if (typeof p.proactivePosting === 'boolean') next.slackProactivePosting = p.proactivePosting;
+    writeConfig(next);
+    // Reconcile the running server: disabling (or clearing the secret) stops it. We
+    // deliberately do NOT auto-(re)start here — the user presses Start in Settings
+    // to fetch the fresh (ephemeral) tunnel URL.
+    const cfg = readConfig();
+    if (!cfg.slackEnabled || !cfg.slackSigningSecret) stopSlackServer();
+    return { ok: true };
+  });
+
+  // ─── IPC: Triggers — context (auto-compact / auto-clear) ────────────────────
+  ipcMain.handle('triggers:getContext', () => readConfig().contextTrigger ?? DEFAULT_CONTEXT_TRIGGER);
+  ipcMain.handle('triggers:setContext', (_evt, arg: unknown) => {
+    const current = readConfig().contextTrigger ?? DEFAULT_CONTEXT_TRIGGER;
+    const p = (arg ?? {}) as Partial<ContextTriggerConfig>;
+    const next: ContextTriggerConfig = {
+      compact: sanitizeContextRule(p.compact, current.compact),
+      clear: sanitizeContextRule(p.clear, current.clear)
+    };
+    writeConfig({ contextTrigger: next });
+    // The timers ARE the setting — a cadence saved but not re-armed would keep
+    // firing on the old rhythm until the next boot.
+    syncContextTriggers();
+    return next;
+  });
+}
+
+/** The doing cards an agent holds now, for the boot resume's card check. */
+export function doingCardIds(agentId: string): string[] {
+  return (tasksOf(hive.tasks()) as Array<{ id?: unknown; assignee?: unknown; status?: unknown }>)
+    .filter((t) => t.assignee === agentId && t.status === 'doing' && typeof t.id === 'string')
+    .map((t) => t.id as string);
+}
+
+/** How much of cost-ledger.jsonl the first resumed turn reads for the session's last row before the restart. */
+export const BOOT_RESUME_LEDGER_TAIL_BYTES = 4 * 1024 * 1024;
+
+export function costLedgerTail(): LedgerRow[] {
+  const root = hive.root();
+  const text = root ? readTailText(join(root, 'cost-ledger.jsonl'), BOOT_RESUME_LEDGER_TAIL_BYTES) ?? '' : '';
+  const rows: LedgerRow[] = [];
+  for (const line of text.split('\n')) {
+    try { const r = JSON.parse(line) as LedgerRow; if (r && typeof r.agent_id === 'string' && typeof r.ts === 'number') rows.push(r); } catch { /* partial first line */ }
+  }
+  return rows;
+}
+
+/** A restart fallback starts fresh from a handoff.md; one already waiting is kept. */
+export async function ensureRestartHandoff(agentId: string, record: RestartResumeRow): Promise<void> {
+  const root = hive.root();
+  if (!root || existsSync(join(root, 'agents', agentId, 'handoff.md'))) return;
+  const label = entryLabel({ provider: record.engine as AgentProvider, ...(record.model ? { model: record.model } : {}) });
+  await writeHandoff({ id: agentId, name: hive.registry().agents[agentId]?.name ?? agentId }, label, label, undefined, 'restart', { provider: record.engine as AgentProvider, cwd: record.cwd });
+}
+
+export let bootResume!: BootResume;
+
+/** Wrap up and restart on current.AppImage; `sender` itself never counts as mid-step. */
+export function restartCampNow(sender: string, request: CampRestartRequest, floorIdle = false): RestartResult | Promise<RestartResult> {
+  const root = hive.root();
+  if (!root || allowQuit || closingTime.isActive()) return { ok: false, error: 'Camp is already closing.' };
+  const maintenanceBlockers = (): string[] => campMaintenanceBlockers(root, { spawning: spawns.active() });
+  const weekly = weeklyModelCheckPaths();
+  const resumable = restartResumer.resumable();
+  const controller = new CampRestartController({
+    platform: process.platform, packaged: app.isPackaged, appImage: process.env.APPIMAGE,
+    installDir: campInstallDir, oldSha: readCampBuildSha(app.getAppPath()), args: process.argv.slice(1),
+    weeklyModelCheck: floorIdle && existsSync(weekly.pending) && existsSync(weekly.launcher),
+    getBlockers: () => campWorkerBlockers(sender, resumable).concat(maintenanceBlockers()),
+    startWatchdog: (payload) => startCampRestartWatchdog(payload, root),
+    teardownAndQuit,
+    drain: (requestedAtMs, isCancelled) => restartResumer.drain(requestedAtMs, isCancelled),
+    writeResumeRecord: (meta) => { restartResumer.write(meta); },
+    beginShutdown: (complete, cancel) => {
+      const release = beginCampActivity(root, 'restart');
+      try {
+        const blockers = request.force ? [] : maintenanceBlockers();
+        if (blockers.length) { release(); return { ok: false, error: blockers.join(' ') }; }
+        todoNudger.cancelAll();
+        const result = closingTime.start('restart', { resumable });
+        if (!result.ok) { release(); return { ok: false, error: result.error ?? 'Wrap-up could not start.' }; }
+        process.once('exit', release);
+        setCampShutdown({
+          label: 'restart',
+          complete: async () => {
+            const blockers = request.force ? [] : maintenanceBlockers();
+            return blockers.length ? { ok: false, error: blockers.join(' ') } : complete();
+          },
+          cancel: () => { process.removeListener('exit', release); release(); cancel(); }
+        });
+        return { ok: true };
+      } catch (error) { release(); throw error; }
+    }
+  });
+  return controller.request(request);
+}
+
+/** Wrap up and quit Camp: the restart's wrap-up, then teardown, and no second process starts. Same blockers and
+ *  release as a restart; a shutdown needs no AppImage, so nothing is prechecked. */
+export function shutdownCampNow(sender: string, request: CampRestartRequest, floorIdle = false): RestartResult {
+  const root = hive.root();
+  if (!root || allowQuit || closingTime.isActive()) return { ok: false, error: 'Camp is already closing.' };
+  const maintenanceBlockers = (): string[] => campMaintenanceBlockers(root, { spawning: spawns.active() });
+  const blockers = request.force ? [] : [...campWorkerBlockers(sender), ...maintenanceBlockers()];
+  if (blockers.length) return { ok: false, error: blockers.join(' ') };
+  const release = beginCampActivity(root, 'restart');
+  todoNudger.cancelAll();
+  const started = closingTime.start('shutdown');
+  if (!started.ok) { release(); return { ok: false, error: started.error ?? 'Wrap-up could not start.' }; }
+  process.once('exit', release);
+  setCampShutdown({
+    label: 'shutdown',
+    complete: async () => {
+      const late = request.force ? [] : maintenanceBlockers();
+      if (late.length) return { ok: false, error: late.join(' ') };
+      hive.appendLog({ kind: 'camp-shutdown', by: sender, floorIdle });
+      teardownAndQuit();
+      return { ok: true };
+    },
+    cancel: () => { process.removeListener('exit', release); release(); }
+  });
+  return { ok: true };
+}
+
+export function setRestartPending(by: string, kind: RestartPendingKind = 'restart'): RestartResult {
+  if (!hive.root() || allowQuit || closingTime.isActive()) return { ok: false, error: 'Camp is already closing.' };
+  if (kind === 'restart') {
+    const ready = campRestartPrecheck({
+      platform: process.platform, packaged: app.isPackaged, appImage: process.env.APPIMAGE,
+      installDir: campInstallDir, oldSha: readCampBuildSha(app.getAppPath())
+    });
+    if (!ready.ok) return ready;
+  }
+  const set = restartPending.set(by, tasksOf(hive.tasks()) as NudgeCard[], currentFloorWork(), kind);
+  return set.ok ? { ok: true } : set;
+}
+
+/** Who is still working, for the idle check and the banner. Maintenance is read only
+ *  once nobody is: the autobuild lock check spawns flock. */
+export function currentFloorWork(): FloorWork {
+  const root = hive.root();
+  const reg = hive.registry();
+  const tasks = tasksOf(hive.tasks()) as NudgeCard[];
+  const now = Date.now();
+  const ptyLive: FloorLive[] = ptyManager.list().flatMap(({ id, pid, lastOutputAt }) => {
+    const agentId = ptyToAgent.get(id);
+    return agentId && pid && isAlive(pid)
+      ? [{ agentId, idle: agentAtRest(agentId, tasks), quietMs: todoNudger.quietMs(agentId, now), outputQuietMs: Math.max(0, now - lastOutputAt) }]
+      : [];
+  });
+  // A headless SDK wake in flight is a turn in progress, though it has no PTY.
+  const live = withRunningSdkWakes(ptyLive, Object.keys(reg.agents), (id) => agentSdkScheduler.isRunning(id));
+  // An idle agent is between turns, so a count its engine never closed is stale.
+  const busy = new Set(live.filter((l) => !l.idle).map((l) => l.agentId));
+  const inToolCall = toolCalls.calls(now).filter((c) => busy.has(c.agentId));
+  const work = floorWork({
+    live, bossId: reg.godId ?? null, tasks, agents: reg.agents, inToolCall, unityRuns: unityBroker.activeRuns(), maintenance: []
+  });
+  if (work.working.length || work.inToolCall.length) return work;
+  let maintenance: string[];
+  try {
+    maintenance = root ? campMaintenanceBlockers(root, { spawning: spawns.active(), wrapUp: closingTime.isActive() }) : ['No hive root.'];
+  } catch (e) { maintenance = [String(e)]; }
+  return { ...work, maintenance };
+}
+
+/** A pending restart ends the sessions of agents parked at their prompt with only todo cards;
+ *  their cards start after the restart. */
+export function parkQuietSessions(work: FloorWork): void {
+  for (const agentId of work.parked ?? []) {
+    const ptyId = ptyForAgent(agentId);
+    if (!ptyId) continue;
+    try { ptyManager.kill(ptyId); } catch { /* already gone */ }
+    teardownPty(ptyId, { dormant: true });
+    hive.appendLog({ kind: 'restart-pending-parked', agentId });
+  }
+}
+
+export const RESTART_PENDING_CHECK_MS = 1_000;
+export const RESTART_PENDING_RECHECK_MS = 15_000;
+export let restartPendingTimer: ReturnType<typeof setTimeout> | undefined;
+/** Hook events come in bursts and each check reads tasks.json: coalesce them. */
+export function checkRestartPending(): void {
+  if (!restartPending.isOn() || restartPendingTimer) return;
+  restartPendingTimer = setTimeout(() => {
+    restartPendingTimer = undefined;
+    try { const work = currentFloorWork(); parkQuietSessions(work); restartPending.check(work); } catch (e) { console.error('[restart-pending] check failed:', e); }
+    // A quiet agent sends no hook event: look again until it parks or the restart fires.
+    if (restartPending.isOn() && !restartPending.state()?.firedAt) restartPendingTimer = setTimeout(() => { restartPendingTimer = undefined; checkRestartPending(); }, RESTART_PENDING_RECHECK_MS);
+  }, RESTART_PENDING_CHECK_MS);
+}
+
+export function sendRestartPending(state: RestartPendingState | null): void {
+  for (const w of allWindows) {
+    try { if (!w.isDestroyed()) w.webContents.send('hive:restartPending', state); } catch { /* window closing */ }
+  }
+}
+
+export function outboxHasUnsent(id: string): boolean {
+  const root = hive.root();
+  if (!root) return false;
+  try { return readdirSync(join(root, 'agents', id, 'outbox')).some((f) => f.endsWith('.json')); } catch { return false; }
+}
+
+/** Whether a worker can still answer the wrap-up brief. Frozen = mid-turn (not at its
+ *  prompt) yet silent past the stall window; STALLED = the standup's stalled rule. */
+export function closingWorkerStatus(id: string): WorkerStatus {
+  const row = ((hive.fleet() as { agents?: Array<{ id?: string; lastActiveSecAgo?: number | null }> } | null)?.agents ?? []).find((a) => a.id === id);
+  const silentSecAgo = typeof row?.lastActiveSecAgo === 'number' ? row.lastActiveSecAgo : undefined;
+  const ptyId = ptyForAgent(id);
+  const pid = ptyId ? ptyManager.list().find((p) => p.id === ptyId)?.pid : undefined;
+  const session = liveSessions.get(id);
+  const observation = { silentSecAgo, provider: session?.provider, idle: todoNudger.isIdle(id), unsentOutbox: outboxHasUnsent(id) };
+  if (!session || !pid || !isAlive(pid)) return { canAnswer: false, dead: true, reason: 'no live process', ...observation };
+  const cwd = session.cwd ? statSync(session.cwd, { throwIfNoEntry: false }) : undefined;
+  if (!cwd?.isDirectory()) return { canAnswer: false, dead: true, reason: 'invalid working directory (cwd)', ...observation };
+  if (limitWaits.has(id)) return { canAnswer: false, reason: 'out of usage quota', ...observation };
+  const stallSec = liveTimings().stallAfterMs / 1000;
+  if (stalledAgents(hive.fleet(), hive.tasks(), stallSec).has(id)) return { canAnswer: false, stalled: true, reason: 'STALLED', ...observation };
+  if (silentSecAgo !== undefined && silentSecAgo > stallSec && !todoNudger.isIdle(id)) return { canAnswer: false, frozen: true, reason: 'frozen', ...observation };
+  return { canAnswer: true, ...observation };
+}
+
+/** Closing time puts workers with nothing to save (closingTime.ts) to sleep before the
+ *  Boss's brief, so none spends a turn on its last card's context only to ACK. The renderer answers
+ *  each request; one it refuses (a draft or queued message) gets the brief as usual. */
+export const pendingIdleParks = new Map<string, (parked: boolean) => void>();
+export const IDLE_PARK_WAIT_MS = 3_000;
+
+export function idleParkable(agentId: string): boolean {
+  const f = todoNudgeFacts(agentId);
+  return f.eligible && !!f.canClose && nothingToSave({
+    idle: todoNudger.isIdle(agentId),
+    doingCards: f.cards.filter((c) => c.status === 'doing').length,
+    unsentOutbox: !!f.hasWork
+  });
+}
+
+export async function parkIdleWorkers(): Promise<string[]> {
+  const wc = liveWebContents();
+  if (!wc) return [];
+  const ids = [...new Set(ptyToAgent.values())].filter(idleParkable);
+  const parked = await Promise.all(ids.map((agentId) => new Promise<boolean>((resolve) => {
+    const timer = setTimeout(() => { pendingIdleParks.delete(agentId); resolve(false); }, IDLE_PARK_WAIT_MS);
+    pendingIdleParks.set(agentId, (ok) => { clearTimeout(timer); pendingIdleParks.delete(agentId); resolve(ok); });
+    try { wc.send('hive:idleParkDue', { agentId }); } catch { pendingIdleParks.get(agentId)?.(false); }
+  })));
+  return ids.filter((_, i) => parked[i]);
+}
+export let wakeTasksCache: { key: string; tasks: NudgeCard[] } | null = null;
+export function wakeModeTasks(): NudgeCard[] {
+  const root = hive.root();
+  if (!root) return [];
+  let key = `${root}:missing`;
+  try {
+    const s = statSync(join(root, 'tasks.json'));
+    key = `${root}:${s.mtimeMs}:${s.size}:${s.ino}`;
+  } catch { /* missing */ }
+  if (wakeTasksCache?.key === key) return wakeTasksCache.tasks;
+  const tasks = tasksOf(hive.tasks()) as NudgeCard[];
+  wakeTasksCache = { key, tasks };
+  return tasks;
+}
+
+/** closingTime's wake mode, plus 'skip' while a worker closes for a new card first. */
+export function wakeModeFor(agentId: string): ReturnType<typeof closingTime.wakeMode> {
+  const mode = closingTime.wakeMode(agentId);
+  if (mode === 'normal' && restartPending.isOn() && holdsDormantWake(restartPending.state(), {
+    live: !!ptyForAgent(agentId),
+    hasMail: hive.inbox(agentId).some(mailWakesAgent),
+    cards: openCards(agentId, wakeModeTasks())
+  })) return 'skip';
+  const cardId = mode === 'normal' ? forCardOf(agentId)?.id : undefined;
+  if (mode === 'normal' && crashTracker.held(agentId)) return 'skip';
+  if (mode === 'normal' && jailRefusals.held(agentId, cardId)) return 'skip';
+  if (mode === 'normal' && hive.cloneRefusalHeld(agentId, cardId)) return 'skip';
+  return mode === 'normal' && todoNudger.holdMail(agentId) ? 'skip' : mode;
+}
+
+export let poolPassScheduled = false;
+export let poolStallWatch!: PoolStallWatch;
+export let poolStallMail!: PoolStallMail;
+export let poolStartWatch!: StartInFlightWatch;
+
+export function schedulePoolPass(): void {
+  if (poolPassScheduled) return;
+  poolPassScheduled = true;
+  queueMicrotask(() => {
+    poolPassScheduled = false;
+    try { runPoolPass(); } catch (error) { console.error('[pool] assignment pass failed:', error); }
+  });
+}
+
+/** Ids of the ptys with a running process, as ptyManager sees them. */
+export function livePtyIds(): Set<string> {
+  return new Set(ptyManager.list().map((p) => p.id));
+}
+
+export function poolOwnerHasSession(id: string): boolean {
+  const dispatchedUntil = explicitWakeDispatches.get(id) ?? 0;
+  return otherLiveSession(id, '', ptyToAgent, livePtyIds()) || liveSessions.has(id) || spawns.active().includes(id) || toolCalls.active().includes(id) ||
+    pendingInstallRelaunch.has(id) || limitHeld(id) || pendingCardCloses.has(id) || Date.now() < dispatchedUntil;
+}
+
+/** Why a pooled launch is refused now: the words for the log and the typed code the claim handling reads (card 1910). */
+export function poolWakeError(opts: AgentSpawnOptions): { reason: string; code: string } | undefined {
+  if (opts.poolClaimId === undefined) return;
+  const id = opts.hive?.id;
+  if (!id) return { reason: 'Pooled wake needs a registered worker.', code: 'other' };
+  const a = hive.registry().agents[id];
+  const snap = control.snapshot(id);
+  const next = nextOpenCard(id) as HiveTask | undefined;
+  const refusal = poolWakeRefusal({
+    agentKnown: !!a, archived: a?.archived, inRestorable: rosterIdsOf(roster.read()?.restorable).includes(id),
+    hasPty: otherLiveSession(id, opts.id, ptyToAgent, livePtyIds()), closing: closingTime.isActive(), restartPending: restartPending.isOn(),
+    onHold: !!a?.onHold, paused: snap.paused, halted: snap.halted, autoDeliveryPaused: snap.autoDeliveryPaused,
+    limitHeld: limitHeld(id), breakerLevel: breaker.levelFor(id), wakeMode: wakeModeFor(id),
+    nextAssignment: next?.assignment, nextClaimMatches: !!next && next.claimId === opts.poolClaimId,
+    nextHeldAnswer: !!next?.heldAnswer, nextBacklogged: !!next?.backloggedAt, nextSuperseded: !!next?.supersededBy,
+    nextOpenAsk: Array.isArray(next?.humanQA) && next.humanQA.some(isOpenAsk)
+  });
+  if (refusal) return { reason: `The pooled wake is no longer ready (${refusal.reason}). Camp will check again on its next wake pass.`, code: refusal.code };
+}
+
+/** Refused pooled wakes (cards 1895, 1898): the claim goes back to the pool, and the hold and the retry
+ *  pass follow only when a release happened. */
+export let poolWakeRetry!: PoolWakeRetry;
+
+export const PROJECT_FOCUS_POLL_MS = 5_000;
+export const FOCUS_SET_BY_LIME = 'lime';
+export let lastProjectFocus: string | null | undefined;
+
+/** Logs a focus change (from the window or the Boss tool) and re-runs the pool so it applies at once. */
+export function syncProjectFocus(): void {
+  const root = hive.root();
+  if (!root) return;
+  const focus = readProjectFocus(root);
+  if (lastProjectFocus !== undefined && focus !== lastProjectFocus) {
+    hive.appendLog({ kind: 'project-focus', project: focus, previous: lastProjectFocus });
+    schedulePoolPass();
+  }
+  lastProjectFocus = focus;
+}
+
+/** Last pacer state runPoolPass logged, so the log gets one row per change rather than one per pass. */
+let claudePacerHeld = false;
+
+export function runPoolPass(): void {
+  const root = hive.root();
+  const cfg = readConfig();
+  const settings = cfg.poolAssignment;
+  if (!root) {
+    poolStallWatch.reset();
+    return;
+  }
+  hive.reclaimUnavailablePoolCards();
+  void hive.liftDirtyWaits().catch((e) => console.error('[pool] lifting dirty-worktree waits failed:', e));
+  // Card 5567: a waiting pool card holding a passed review is closed (landed) or cleared before the pool plans (runs synchronously).
+  void hive.settleStalePassedReviews().catch((e) => console.error('[pool] settling passed reviews failed:', e));
+  const cards = tasksOf(hive.tasks()) as HiveTask[];
+  const queued = cards.filter((card) => card.status === 'todo' && queuedPoolCard(card));
+  if (!queued.length) {
+    poolStallWatch.reset();
+    return;
+  }
+  const reg = hive.registry();
+  poolWakeRetry.prune((id) => !!reg.agents[id] && !reg.agents[id].archived);
+  const rosterSnapshot = roster.read();
+  const rosterWorkers = limitRosterAgents();
+  const restorable = new Map(rosterWorkers.dormant.map((view) => [view.id, view]));
+  const liveViews = new Map(rosterWorkers.live.map((view) => [view.id, view]));
+  const rosterLive = new Set(rosterWorkers.live.map((view) => view.id));
+  const keepRunning = new Set([...rosterSnapshot?.agents ?? [], ...rosterSnapshot?.restorable ?? []]
+    .flatMap((row) => {
+      const agent = row as { id?: unknown; keepRunning?: unknown } | null;
+      return agent?.keepRunning === true && typeof agent.id === 'string' ? [agent.id] : [];
+    }));
+  const now = Date.now();
+  const exhaustion = exhaustedEngines(now);
+  const readings = engineReadings(now);
+  const thresholds = getEngineThresholds(cfg);
+  const weekly = engineWindows().claude[1];
+  const pacer = claudePacerVerdict(weekly ? { percent: weekly.percent, ...(weekly.resetsAtMs !== undefined ? { resetsAtMs: weekly.resetsAtMs } : {}) } : undefined, now, cfg.claudePacer);
+  if (pacer.hold !== claudePacerHeld) {
+    claudePacerHeld = pacer.hold;
+    hive.appendLog({ kind: 'claude-pacer', hold: pacer.hold, ...(weekly ? { percent: weekly.percent } : {}), ...(pacer.allowedPercent !== undefined ? { allowedPercent: Math.round(pacer.allowedPercent) } : {}), ...(pacer.reason ? { reason: pacer.reason } : {}) });
+  }
+  const state: PoolState = {
+    focus: readProjectFocus(root),
+    closingTime: allowQuit || closingTime.isActive(),
+    restartPending: restartPending.isOn(),
+    warn: (line) => console.warn(`[pool] ${line}`),
+    workers: Object.entries(settings?.workers ?? {}).flatMap(([id, access]) => {
+      const agent = reg.agents[id];
+      const bad = workerNeeds(access?.needs).bad;
+      for (const b of bad) {
+        const key = `${id}:${b}`;
+        if (!warnedBadWorkerNeeds.has(key)) { warnedBadWorkerNeeds.add(key); console.warn(`[pool] worker ${id} config needs "${b}": only unity, network and chrome are known; ignored`); }
+      }
+      const view = restorable.get(id) ?? liveViews.get(id);
+      // An SDK worker has no PTY roster row: the SDK scheduler wakes it from its todo cards.
+      const sdk = isAgentSdkAgent(id);
+      if (!agent || agent.archived || agent.isGod || id === reg.godId || agent.isAssistant || view?.pinned ||
+          keepRunning.has(id) || (!sdk && !view) || !Array.isArray(access?.kinds) ||
+          !Array.isArray(access?.projects)) return [];
+      const controlState = control.snapshot(id);
+      const pendingWake = existsSync(join(root, 'wake-requests', `${id}.json`));
+      const sdkRunning = sdk && agentSdkScheduler.isRunning(id);
+      const sdkReserveHeld = sdk && creditsLedger.reserveRefusal('sdk-wake') !== null;
+      const idleLive = !sdk && !agent.dormant && !!liveViews.get(id) && todoNudger.isIdleForPool(id, now, workerOnlyWaitsOnLime(id, cards)) && !!todoNudgeFacts(id).canClose;
+      const dispatchedUntil = explicitWakeDispatches.get(id) ?? 0;
+      const startPending = poolStartWatch.observe(id, pendingWake || spawns.active().includes(id) || toolCalls.active().includes(id) ||
+        pendingInstallRelaunch.has(id) || pendingCardCloses.has(id) || Date.now() < dispatchedUntil, now);
+      const transitionInFlight = startPending || limitHeld(id);
+      return [{
+        id, role: agent.role, kinds: access.kinds, projects: access.projects,
+        needs: workerNeeds(access.needs).needs,
+        dormant: agent.dormant === true && !sdkRunning, restorable: true,
+        live: sdk ? sdkRunning : rosterLive.has(id),
+        idle: idleLive,
+        startInFlight: idleLive ? transitionInFlight : (startPending || otherLiveSession(id, '', ptyToAgent, livePtyIds()) || liveSessions.has(id) || limitHeld(id) || sdkRunning),
+        wakingMail: hive.inbox(id).some(mailWakesAgent),
+        onHold: sdkReserveHeld || poolWorkerOnHold({
+          agentOnHold: !!agent.onHold, paused: controlState.paused, halted: controlState.halted,
+          autoDeliveryPaused: controlState.autoDeliveryPaused, breakerLevel: breaker.levelFor(id),
+          wakeMode: wakeModeFor(id), held: poolWakeRetry.isHeld(id)
+        }),
+        quotaHeld: limitHeld(id)
+      }];
+    }),
+    canLaunch: (worker, card) => {
+      if (!projectEntry(root, String(card.project)).ok || jailRefusals.held(worker.id, card.id) ||
+          hive.cloneRefusalHeld(worker.id, card.id)) return false;
+      // The SDK scheduler holds its own gates (closing, limits, pause) and picks its model per wake.
+      if (isAgentSdkAgent(worker.id)) return true;
+      const view = restorable.get(worker.id) ?? liveViews.get(worker.id);
+      if (!view) return false;
+      const walk = agentWalk(view, now, true, currentStep(card));
+      if (isLocalOnlyAgent(cfg, worker.id)) {
+        return false;
+      }
+      const cardEng = typeof card.engine === 'string' && card.engine.trim() ? parseModelEntry(card.engine) : null;
+      const why = exclusionFor(worker.id, false);
+      const pick = pickAgentEntry({
+        walk, readings, nowMs: now, thresholds, pin: view.pin,
+        cardEngine: cardEng?.ok ? cardEng.entry : null,
+        candidateOf: (entry) => {
+          const candidate = candidateFor(entry, worker.id);
+          return { ...candidate, blocked: candidate.blocked || isExhausted(exhaustion, candidate.engine, now) ||
+            !!why(entry) || (pacer.hold && candidate.engine === 'claude') };
+        }
+      });
+      return !!pick.entry && !pick.quotaBlocked && !isExhausted(exhaustion, engineFor(pick.entry.provider, pick.entry.model), now);
+    }
+  };
+  const proposal = planPoolClaim(cards, state);
+  settlePoolPass({
+    cards, state, proposal, queuedCount: queued.length, now, watch: poolStallWatch, stallMail: poolStallMail,
+    mailBoss: (subject, body) => mailCampBoss(subject, body),
+    claim: (card, assignee, st) => hive.claimPoolTask(card, assignee, st),
+    promoteIdle: (assignee, onlyWaitsOnLime) => todoNudger.promoteIdleForPool(assignee, now, onlyWaitsOnLime),
+    log: (entry) => hive.appendLog(entry as Parameters<typeof hive.appendLog>[0]),
+    warn: (m) => console.warn(m),
+    noteTasksChanged
+  });
+}
+// Context the agent's live session has re-read over the last 7 days, for the
+// card gauge's tooltip. Same transcript path as hive:agentContext.
+export const CONTEXT_READ_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;

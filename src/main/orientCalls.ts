@@ -12,6 +12,7 @@ const ORIENTING = [
   /\bhandoff\.md\b/,
   /\/inbox\b/,
   /\btasks\.json\b/,
+  /\btasks-archive\.jsonl\b/,
   /\bgit\s+(status|log|diff|branch|rev-list|rev-parse)\b/
 ];
 

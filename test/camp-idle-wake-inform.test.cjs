@@ -8,6 +8,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { dormantWakeReason, mailWakesAgent } = loadTs('src/shared/dormantWake.ts');
 
@@ -41,7 +42,7 @@ test('mailWakesAgent is the one predicate', () => {
 });
 
 test('the fresh-start hook defaults to re-picking and forwards explicit rework choices', () => {
-  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '../src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const hook = src.slice(src.indexOf('hive.setFreshStartHook('));
   const call = hook.slice(0, hook.indexOf('});')).match(/freshRestart\(agentId, 'checkpoint'[^)]*\)/);
   assert.ok(call, 'hook calls freshRestart');

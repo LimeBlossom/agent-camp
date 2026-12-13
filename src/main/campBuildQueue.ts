@@ -12,6 +12,9 @@ const defaultBuildTimeoutMs = 15 * 60_000;
 const exitTipMoved = 75;
 const exitAlreadyInstalled = 76;
 const killGraceMs = 5_000;
+const defaultRetryMs = 60_000;
+/** build() result for a tip the script found already installed: nothing to retry. */
+const installedResult = 'already-installed';
 /** A killed build is retried once the one-minute load per core is at or below this. */
 const retryLoadPerCore = 1;
 /** A killed build is retried after this long even if the box stays loaded. */
@@ -31,6 +34,8 @@ type Options = {
   loadPerCore?: () => number;
   /** Longest a bound-killed build waits for the load to drop before retrying anyway. */
   retryMaxWaitMs?: number;
+  /** A tip whose build was skipped because the tip moved is tried again after this long. */
+  retryMs?: number;
   /** Source of the build script for a sha; defaults to local-build.sh at that commit. */
   buildScript?: (sha: string) => Promise<string>;
   packageTip?: (sha: string, handle: { cancel: () => void; cancelled: boolean }) => Promise<string | null>;
@@ -43,6 +48,7 @@ export class CampBuildQueue {
   private attempted: string | undefined;
   /** The tip whose build was killed at the bound and awaits its single retry. */
   private retry: { sha: string; since: number } | undefined;
+  private skippedRetryAt: number | undefined;
   private polling = false;
   private building: { sha: string; since: number; cancel: () => void; cancelled: boolean } | undefined;
   private readonly packageTip: NonNullable<Options['packageTip']>;
@@ -75,21 +81,25 @@ export class CampBuildQueue {
         this.pending = sha ? { sha, since: now } : undefined;
         this.attempted = undefined;
         this.retry = undefined;
+        this.skippedRetryAt = undefined;
       }
       if (!this.pending) return;
       const retrying = this.retry?.sha === this.pending.sha && this.attempted === this.pending.sha;
-      if (this.pending.sha === this.attempted && !(retrying && this.retryDue(now))) return;
+      const skippedDue = this.skippedRetryAt !== undefined && now >= this.skippedRetryAt;
+      if (this.pending.sha === this.attempted && !(retrying && this.retryDue(now)) && !skippedDue) return;
       if (now - this.pending.since < (this.options.settleMs ?? 10_000)) return;
       const tip = this.pending.sha;
       const isRetry = retrying;
       this.attempted = tip;
+      this.skippedRetryAt = undefined;
       if (isRetry) this.retry = undefined;
       try {
         if (await this.installedSha() === tip) return;
         const building = { sha: tip, since: now, cancel: () => undefined, cancelled: false };
         this.building = building;
         const path = await this.packageTip(tip, building);
-        if (path) this.options.log({ kind: 'build-done', sha: tip, path });
+        if (path === null) this.skippedRetryAt = now + (this.options.retryMs ?? defaultRetryMs);
+        else if (path !== installedResult) this.options.log({ kind: 'build-done', sha: tip, path });
       } catch (error) {
         if (error instanceof BuildTimeoutError && !isRetry) {
           this.retry = { sha: tip, since: now };
@@ -201,7 +211,7 @@ export class CampBuildQueue {
     });
     if (status === exitTipMoved || status === exitAlreadyInstalled) {
       this.options.log({ kind: 'build-skipped', sha, reason: status === exitTipMoved ? 'tip moved' : 'already installed' });
-      return null;
+      return status === exitTipMoved ? null : installedResult;
     }
     return join(installDir, 'builds', `PokeCamp-${sha}.AppImage`);
   }

@@ -18,6 +18,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 
@@ -283,7 +284,7 @@ test('fake agent with idle session and live child reports running-job state; wit
 });
 
 test('main, preload, useHive, AgentStrip and AgentCard are wired for hive:agentJobs', () => {
-  const mainSrc = fs.readFileSync(path.join(ROOT, 'src/main/index.ts'), 'utf8');
+  const mainSrc = indexSource();
   const preloadSrc = fs.readFileSync(path.join(ROOT, 'src/preload/index.ts'), 'utf8');
   const useHiveSrc = fs.readFileSync(path.join(ROOT, 'src/renderer/src/hooks/useHive.ts'), 'utf8');
   const stripSrc = fs.readFileSync(path.join(ROOT, 'src/renderer/src/components/AgentStrip.tsx'), 'utf8');

@@ -227,3 +227,19 @@ test('board project chips are the real projects only, counted by the project fie
   ];
   assert.deepEqual(boardProjectCounts(cards, valid), [{ project: 'PokeCamp', count: 2 }, { project: 'WWR', count: 1 }]);
 });
+
+test('parseTasks keeps each card\'s project, so the project chips are counted from the cards', () => {
+  globalThis.window = { location: { search: '' }, localStorage: { getItem: () => null } };
+  let parseTasks;
+  try { parseTasks = loadTs('src/renderer/src/components/TasksKanban.tsx').parseTasks; } finally { delete globalThis.window; }
+  const { boardProjectCounts } = loadTs('src/shared/tasksFilter.ts');
+  const cards = parseTasks({ tasks: [
+    { id: 'a', title: 'A', status: 'todo', project: 'PokeCamp' },
+    { id: 'b', title: 'B', status: 'todo', project: ' PokeCamp ' },
+    { id: 'c', title: 'C', status: 'todo', project: 'WWR' },
+    { id: 'd', title: 'D', status: 'todo' }
+  ] });
+  assert.deepEqual(cards.map((c) => c.project), ['PokeCamp', 'PokeCamp', 'WWR', undefined]);
+  const chips = boardProjectCounts(cards, ['WWR', 'PokeCamp']);
+  assert.deepEqual(JSON.parse(JSON.stringify(chips)), [{ project: 'PokeCamp', count: 2 }, { project: 'WWR', count: 1 }]);
+});

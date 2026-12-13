@@ -7,6 +7,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { setAgentTimeZoneReader } = loadTs('src/main/agentTime.ts');
 const { UnityBroker, unityHoldReason, UNITY_HOLD_FILE } = loadTs('src/main/unityBroker.ts');
@@ -170,7 +171,7 @@ test('unity_hold refuses a worker, a set with no reason and an unknown action', 
 });
 
 test('PROTOCOL-BOSS.md names the unity_hold tool', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
+  const src = hiveSource();
   const boss = src.slice(src.indexOf('function protocolBossMarkdown'));
   assert.match(boss, /\\?`unity_hold\\?`/);
 });

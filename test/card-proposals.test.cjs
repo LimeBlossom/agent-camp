@@ -168,22 +168,16 @@ test('a backlog proposal mail carries its file as the typed proposalFile field, 
     const outboxDir = path.join(dir, 'outbox');
     fs.mkdirSync(outboxDir, { recursive: true });
     const made = createCard({ hiveRoot, title: valid.title, project: 'PokeCamp', assignment: 'pool', kind: 'code', fromProposal: sent[0].proposalFile, outboxDir });
-    assert.equal(made.ok, true, made.error);
-    assert.ok(made.createPayload.body.backloggedAt, 'a backlog proposal is shelved');
+    assert.equal(made.ok, false, 'the Boss cannot shelve at create: Lime owns the Backlog');
+    assert.match(made.error, /only Lime shelves/);
   } finally { rmTree(dir); }
 });
 
-test('a backlog proposal makes a card with backloggedAt that the pool skips', () => {
+test('a backlog proposal is refused at create, so no unshelved-by-Lime card appears', () => {
   const { dir, made } = draftFrom('backlog');
   try {
-    assert.equal(made.ok, true, made.error);
-    const plan = planned(made);
-    assert.equal(plan.ok, true, plan.reason);
-    assert.ok(plan.card.backloggedAt);
-    assert.equal(plan.card.status, 'todo');
-    assert.ok(plan.card.backloggedAt);
-    const state = { workers: [{ id: 'ada', dormant: true, restorable: true, kinds: ['code'], projects: ['PokeCamp'] }] };
-    assert.equal(planPoolClaim([plan.card], state), null);
+    assert.equal(made.ok, false);
+    assert.match(made.error, /only Lime shelves/);
   } finally { rmTree(dir); }
 });
 

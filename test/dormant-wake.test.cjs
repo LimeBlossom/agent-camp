@@ -94,6 +94,13 @@ test('after boot only settled states move, and live or mid-spawn agents are left
   assert.deepEqual(plan, { dormant: ['reopened'], archived: ['dismissed'] });
 });
 
+test('an unarchived agent absent from the roster stays dormant while held, and archives once released', () => {
+  const agents = { back: { dormant: true } };
+  const base = { godId: 'god', liveIds: none, boot: false, rosterIds: new Set(), restorableIds: new Set() };
+  assert.deepEqual(planDormancy(agents, base), { dormant: [], archived: ['back'] });
+  assert.deepEqual(planDormancy(agents, { ...base, heldIds: new Set(['back']) }), { dormant: [], archived: [] });
+});
+
 test('rosterIdsOf reads ids out of opaque roster entries', () => {
   assert.deepEqual(rosterIdsOf([{ id: 'a' }, { name: 'x' }, null, { id: '' }, { id: 'b' }]), ['a', 'b']);
   assert.deepEqual(rosterIdsOf(undefined), []);

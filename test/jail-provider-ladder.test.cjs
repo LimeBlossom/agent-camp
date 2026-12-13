@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { entryExclusion } = loadTs('src/shared/modelBalance.ts');
 const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
@@ -96,7 +97,7 @@ test('the Boss notice names the agent, the card, the provider and what to do', (
 });
 
 test('main wires the jail into engine choice, the wake mode and the spawn refusal', () => {
-  const src = readFileSync(join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const src = indexSource();
   const fn = (name) => { const i = src.indexOf(`function ${name}(`); assert.ok(i >= 0, name); return src.slice(i, src.indexOf('\n}\n', i)); };
   assert.match(fn('exclusionFor'), /jailProviders/);
   assert.match(fn('wakeModeFor'), /jailRefusals\.held\(/);

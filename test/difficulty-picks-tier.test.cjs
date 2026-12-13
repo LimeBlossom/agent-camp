@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 const { tierWalk, resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 
 const SEND_BACK = { reason: 'send-back', detail: 'more than minor' };
@@ -54,7 +55,7 @@ test('the Edit Agent modal previews the difficulty-driven walk and offers no wor
 
 test('prompt text states the new mapping', () => {
   const root = path.join(__dirname, '..');
-  const boss = fs.readFileSync(path.join(root, 'src/main/hive.ts'), 'utf8');
+  const boss = hiveSource();
   assert.match(boss, /easy on the light tier[^]*normal or absent on the medium tier[^]*no tier of its own/i);
 });
 

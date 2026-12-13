@@ -27,6 +27,8 @@ export interface WeeklySchedule {
   days: number[];
   /** Minutes since local midnight, 0..1439. */
   minute: number;
+  /** Only the first seven days of a month count, so `days:[1]` is "first Monday". */
+  firstOfMonth?: boolean;
 }
 
 export const WEEKDAY_LABELS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -52,7 +54,7 @@ export const WEEKLY_CATCHUP_MS = 6 * 60 * 60 * 1000;
  *  de-duplicated, so two schedules that mean the same thing compare equal. */
 export function normalizeWeekly(w: unknown): WeeklySchedule | null {
   if (!w || typeof w !== 'object') return null;
-  const raw = w as { days?: unknown; minute?: unknown };
+  const raw = w as { days?: unknown; minute?: unknown; firstOfMonth?: unknown };
   if (!Array.isArray(raw.days)) return null;
   const days = [...new Set(
     raw.days.filter((d): d is number => typeof d === 'number' && Number.isInteger(d) && d >= 0 && d <= 6)
@@ -60,7 +62,7 @@ export function normalizeWeekly(w: unknown): WeeklySchedule | null {
   if (days.length === 0) return null;
   const minute = raw.minute;
   if (typeof minute !== 'number' || !Number.isInteger(minute) || minute < 0 || minute > 1439) return null;
-  return { days, minute };
+  return raw.firstOfMonth === true ? { days, minute, firstOfMonth: true } : { days, minute };
 }
 
 /** "09:00". Zero-padded 24h, because a schedule an operator is reading back
@@ -76,6 +78,7 @@ export function formatWeekly(w: unknown): string {
   const n = normalizeWeekly(w);
   if (!n) return 'no days picked';
   const at = formatMinute(n.minute);
+  if (n.firstOfMonth) return `first ${n.days.map((d) => WEEKDAY_LABELS[d]).join(', ')} of the month at ${at}`;
   const key = n.days.join(',');
   if (key === '0,1,2,3,4,5,6') return `every day at ${at}`;
   if (key === '1,2,3,4,5') return `weekdays at ${at}`;
@@ -92,6 +95,14 @@ function slotAt(from: Date, offset: number, minute: number): Date {
   );
 }
 
+/** Days of look-ahead: a first-of-month slot can be a month away. */
+const SLOT_SEARCH_DAYS = 35;
+
+/** A candidate slot counts when its weekday is picked and, for a monthly schedule, it falls in days 1-7. */
+function slotMatches(n: { days: number[]; firstOfMonth?: boolean }, slot: Date): boolean {
+  return n.days.includes(slot.getDay()) && (!n.firstOfMonth || slot.getDate() <= 7);
+}
+
 /** The first matching slot STRICTLY after `nowMs`, or null if there are no days.
  *  Eight candidates is always enough: the worst case is one day a week whose
  *  slot has already passed today, which lands on offset 7. */
@@ -99,9 +110,9 @@ export function nextWeeklyFireMs(w: unknown, nowMs: number): number | null {
   const n = normalizeWeekly(w);
   if (!n) return null;
   const from = new Date(nowMs);
-  for (let offset = 0; offset <= 7; offset++) {
+  for (let offset = 0; offset <= SLOT_SEARCH_DAYS; offset++) {
     const slot = slotAt(from, offset, n.minute);
-    if (!n.days.includes(slot.getDay())) continue;
+    if (!slotMatches(n, slot)) continue;
     const t = slot.getTime();
     if (t > nowMs) return t;
   }
@@ -114,9 +125,9 @@ export function previousWeeklyFireMs(w: unknown, nowMs: number): number | null {
   const n = normalizeWeekly(w);
   if (!n) return null;
   const from = new Date(nowMs);
-  for (let offset = 0; offset >= -7; offset--) {
+  for (let offset = 0; offset >= -SLOT_SEARCH_DAYS; offset--) {
     const slot = slotAt(from, offset, n.minute);
-    if (!n.days.includes(slot.getDay())) continue;
+    if (!slotMatches(n, slot)) continue;
     const t = slot.getTime();
     if (t <= nowMs) return t;
   }

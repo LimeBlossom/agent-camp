@@ -24,6 +24,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource: readIndexSource } = require('../test-support/main-source.cjs');
 
 // Mock Electron app.getPath('userData') for config.ts tests
 const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-camp-routes-userdata-'));
@@ -56,7 +57,7 @@ const { unityPromptText } = loadTs('src/main/unityBroker.ts');
 const { startPromptText } = loadTs('src/shared/dormantWake.ts');
 const { readConfig, writeConfig } = loadTs('src/main/config.ts');
 
-const indexSource = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+const indexSource = readIndexSource();
 const activeIndexSource = indexSource
   .replace(/\/\*[\s\S]*?\*\//g, '')
   .split('\n')

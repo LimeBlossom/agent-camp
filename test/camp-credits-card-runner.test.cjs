@@ -13,6 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource, indexSource } = require('../test-support/main-source.cjs');
 
 const REPO = path.join(__dirname, '..');
 const RUNNER_SCRIPT = path.join(REPO, 'resources', 'credits-card-runner.mjs');
@@ -521,7 +522,7 @@ test('CreditsCardRunner calls onStarted at launch, before the run ends, and a su
 });
 
 test('hive.ts writes the run-credits-card receipt at launch (the started callback), not when the hook resolves', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/hive.ts'), 'utf8');
+  const src = hiveSource();
   const block = src.slice(src.indexOf('const started = () => {'), src.indexOf('private applyRestartCampMessage'));
   assert.match(block, /const started = \(\) => \{\s*launched = true;\s*this\.writeEditReceipt\(sender, receiptId, RUN_CREDITS_CARD_ACT/);
   assert.match(block, /hook\(sender, check\.request, started\)/);
@@ -558,7 +559,7 @@ test('Boss MCP tool run_credits_card validates inputs and writes run-credits-car
 });
 
 test('IPC, preload, packaging, and compact card UI wiring exist with zero polling loops', () => {
-  const mainSrc = fs.readFileSync(path.join(REPO, 'src/main/index.ts'), 'utf8');
+  const mainSrc = indexSource();
   const preloadSrc = fs.readFileSync(path.join(REPO, 'src/preload/index.ts'), 'utf8');
   const builderSrc = fs.readFileSync(path.join(REPO, 'electron-builder.yml'), 'utf8');
   const kanbanSrc = fs.readFileSync(path.join(REPO, 'src/renderer/src/components/TasksKanban.tsx'), 'utf8');

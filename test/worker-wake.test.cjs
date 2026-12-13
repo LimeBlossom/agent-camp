@@ -191,6 +191,6 @@ test('classifyHook: idle-waiting shapes are idle, other events are null', () => 
 
 test('the nudge text matches the renderer guardrail exactly', () => {
   // If the renderer's nudge wording ever changes, update WORKER_WAKE_NUDGE to match.
-  assert.equal(WORKER_WAKE_NUDGE.length > 100, true);
+  assert.equal(WORKER_WAKE_NUDGE.length < 160, true, 'short nudge, rules live in the protocol');
   assert.match(WORKER_WAKE_NUDGE, /read your inbox/i);
 });

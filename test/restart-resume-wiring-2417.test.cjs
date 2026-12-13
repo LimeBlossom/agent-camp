@@ -8,8 +8,9 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
+const { indexSource } = require('../test-support/main-source.cjs');
 
-const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+const source = indexSource();
 const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
 
 function fnNode(name) {

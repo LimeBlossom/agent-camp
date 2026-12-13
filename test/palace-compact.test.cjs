@@ -8,7 +8,7 @@ const { DatabaseSync } = process.getBuiltinModule?.('node:sqlite') ?? {};
 const loadTs = require('../test-support/load-ts.cjs');
 
 const mod = loadTs('src/main/palaceCompact.ts');
-const { compactPalace, compactPalaceIfDue, readLastCompactMs, COMPACT_RECORD_FILE } = mod;
+const { compactPalace, compactPalaceIfDue, readLastCompactMs, COMPACT_RECORD_FILE, compactIntervalElapsed, COMPACT_INTERVAL_MS } = mod;
 const skip = { skip: !DatabaseSync && 'SQLite fixture requires Node 22' };
 
 
@@ -103,6 +103,28 @@ test('a missing or corrupt record runs once and rewrites it', async () => {
     assert.strictEqual(readLastCompactMs(home), now);
     assert.strictEqual(await compactPalaceIfDue(home, now + HOUR, c), null);
   }
+});
+
+test('a future-dated record (clock rollback) is due and gets rewritten', async () => {
+  const now = Date.now();
+  const home = homeWithRecord(JSON.stringify({ lastCompactMs: now + 5 * HOUR }));
+  const c = fakeCompact(true);
+  await compactPalaceIfDue(home, now, c);
+  assert.strictEqual(c.calls.length, 1);
+  assert.strictEqual(readLastCompactMs(home), now);
+});
+
+test('the in-session compaction gate opens after an interval or a clock rollback', () => {
+  const now = Date.now();
+  assert.strictEqual(compactIntervalElapsed(now, 0), true, 'no attempt this run');
+  assert.strictEqual(compactIntervalElapsed(now, now - HOUR), false, 'attempted 1 h ago');
+  assert.strictEqual(compactIntervalElapsed(now, now - COMPACT_INTERVAL_MS), true, 'a full interval ago');
+  assert.strictEqual(compactIntervalElapsed(now, now + HOUR), true, 'clock rolled back past the last attempt');
+});
+
+test('the mine loop gates compaction with compactIntervalElapsed', () => {
+  const memory = fs.readFileSync(path.join(__dirname, '..', 'src/main/memory.ts'), 'utf8');
+  assert.match(memory, /compactIntervalElapsed\(nowMs, this\.lastCompactMs\)/);
 });
 
 test('a run that did not compact leaves no record', async () => {

@@ -18,6 +18,7 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 let failures = 0;
 function test(name, fn) {
@@ -30,7 +31,7 @@ function test(name, fn) {
   }
 }
 
-const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+const src = indexSource();
 
 /** The body of the `slack:stop` IPC handler, from the handle() call to the
  *  matching `});` that closes it. */

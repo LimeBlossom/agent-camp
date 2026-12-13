@@ -1,4 +1,5 @@
 'use strict';
+const { indexSource } = require('../test-support/main-source.cjs');
 
 // snip-20261123-193808: Camp went fully blank (cream window #FFF8E7) under memory
 // pressure when the renderer died without any render-process-gone / unresponsive
@@ -70,7 +71,7 @@ function createCreateWindowHarness(t) {
   const realHive = new HiveManager(() => hiveDir);
   realHive.ensureHive();
 
-  const source = fs.readFileSync(INDEX_PATH, 'utf8');
+  const source = indexSource();
   const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
   const fnNode = ast.statements.find((n) => ts.isFunctionDeclaration(n) && n.name?.text === 'createWindow');
   assert.ok(fnNode, 'createWindow must exist in src/main/index.ts');
@@ -358,7 +359,7 @@ test('createWindow in src/main/index.ts caps crash-loop reloads while still logg
 });
 
 test('src/main/index.ts logs child-process-gone events to log.jsonl', () => {
-  const src = fs.readFileSync(INDEX_PATH, 'utf8');
+  const src = indexSource();
   assert.ok(/app\.on\(\s*['"]child-process-gone['"]/.test(src), 'src/main/index.ts must handle child-process-gone');
   const idx = src.indexOf('child-process-gone');
   const slice = src.slice(idx, idx + 400);

@@ -30,6 +30,17 @@ export function isTaskPriority(p: unknown): p is TaskPriority {
   return typeof p === 'string' && (TASK_PRIORITIES as readonly string[]).includes(p);
 }
 
+/** A patched priority as tasks.json stores it: a known word, trimmed and lowercased, or
+ *  null when the value is not one (the caller refuses the patch). */
+export function readPriority(p: unknown): TaskPriority | null {
+  const word = typeof p === 'string' ? p.trim().toLowerCase() : p;
+  return isTaskPriority(word) ? word : null;
+}
+
+export function priorityError(): string {
+  return `priority must be one of ${TASK_PRIORITIES.join(', ')}`;
+}
+
 /** The level of any stored or incoming priority. A number is read on the kanban's
  *  1 (lowest) to 5 (highest) dot scale; anything unreadable is medium. */
 export function priorityLevel(p: unknown): TaskPriority {

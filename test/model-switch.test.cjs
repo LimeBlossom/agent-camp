@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { createModelSwitcher } = loadTs('src/main/modelSwitch.ts');
 const { balanceEngines } = loadTs('src/main/engineChoice.ts');
 
@@ -41,6 +42,17 @@ test('a quiet live agent is switched at once: persisted, restarted, in flight', 
   assert.equal(sw.status('worker').state, 'switching');
   sw.completed('worker');
   assert.equal(sw.status('worker'), null);
+});
+
+test('a timed-out checkpoint restart drops its retry and one-shot pin', async () => {
+  const { s, sw } = rig();
+  assert.equal((await sw.freshRestart('worker', 'checkpoint')).state, 'switching');
+  sw.failed('worker');
+  assert.equal(sw.status('worker'), null);
+  assert.equal(sw.pinned('worker', () => true), null);
+  s.t += 60 * 60_000;
+  await sw.tick();
+  assert.equal(s.restarts.length, 1);
 });
 
 test('the confirmed Boss can switch between hosted models through the manual switch path', async () => {
@@ -209,7 +221,7 @@ test('a desktop pin reaches the switcher with reason desktop, persists the roste
 
 test('engine:pinModel hands the entry to switchAgentModel as a desktop switch', () => {
   const fs = require('node:fs');
-  const src = fs.readFileSync(require('node:path').join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const at = src.indexOf("ipcMain.handle('engine:pinModel'");
   assert.ok(at > 0, 'handler is registered');
   const body = src.slice(at, src.indexOf('\n});', at));

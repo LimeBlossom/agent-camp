@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const picker = () => loadTs('src/main/agentPick.ts');
 const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
@@ -159,7 +160,7 @@ test('a stored codex pin ignored on a code step is reported to the boss once and
 });
 
 test('main picks through the agent picker, walks the current step, and forgets on idle and pin clears', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const at = src.indexOf("ipcMain.handle('engine:chooseForAgent'");
   assert.ok(at >= 0);
   const handler = src.slice(at, src.indexOf('\n});', at));

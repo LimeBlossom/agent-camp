@@ -13,6 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const steps = () => loadTs('src/shared/cardSteps.ts');
 const tiers = () => loadTs('src/shared/modelTiers.ts');
@@ -128,7 +129,7 @@ test('a step close re-picks for the next step: the session pick is not kept acro
 });
 
 test('the live fresh-start walk and effort read the step difficulty through cardWalkFields', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   assert.match(src, /cardWalkFields\(/, 'index.ts derives difficulty and escalation from the current step');
   assert.doesNotMatch(src, /isDifficulty\(next\?\.difficulty\)/, "the card's raw difficulty no longer picks the session");
 });

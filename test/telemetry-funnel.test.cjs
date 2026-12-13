@@ -12,6 +12,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 // Stub the build-time key + PostHog BEFORE analytics.ts loads, exactly like
 // update-applied.test.cjs, so the class runs end to end with no network or key.
@@ -80,7 +81,7 @@ test('the new events stay anonymous by construction', () => {
 
 // ── index.ts wires the funnel at the four spawn sites ─────────────────────────
 
-const main = fs.readFileSync(path.resolve(__dirname, '..', 'src/main/index.ts'), 'utf8');
+const main = indexSource();
 
 test('agent_spawn_attempted fires once per attempt, gated against the install relaunch', () => {
   assert.match(main, /if \(!opts\.noAutoInstall\) analytics\.track\('agent_spawn_attempted', \{ provider \}\);/);

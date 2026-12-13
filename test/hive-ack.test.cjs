@@ -13,6 +13,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { HookServer } = loadTs('src/main/hooks.ts');
@@ -96,12 +97,12 @@ test('Camp\'s agent guard lets hive-ack through', async (t) => {
   assert.notEqual(r && r.hookSpecificOutput && r.hookSpecificOutput.permissionDecision, 'deny');
 });
 
-test('the wake nudges and the protocol tell workers to ack with hive-ack', async (t) => {
-  assert.match(WORKER_WAKE_NUDGE, /hive-ack <id>/);
-  assert.match(inboxNudgeText(['m1']), /hive-ack <id>/);
+test('the wake nudges point at the protocol, which tells workers to ack with hive-ack', async (t) => {
+  assert.match(WORKER_WAKE_NUDGE, /PROTOCOL\.md/);
+  assert.match(inboxNudgeText(['m1']), /PROTOCOL\.md/);
   const h = await hiveIn(t);
   assert.match(fs.readFileSync(path.join(h.root, 'PROTOCOL.md'), 'utf8'), /hive-ack <id>/);
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
+  const src = hiveSource();
   const rule1 = src.split('\n').find((l) => l.includes('1. At the START of a task'));
   assert.match(rule1, /hive-ack <id>/, 'the start-of-task rule in every agent prompt names hive-ack');
 });

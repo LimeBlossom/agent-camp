@@ -13,6 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { fleetSessionEntry, fleetLiveEntry, fleetEngineFields, sdkWakeEntry } = loadTs('src/main/fleetEngine.ts');
 const { whoLookup } = loadTs('src/main/campTools.ts');
@@ -59,7 +60,7 @@ test('a running headless wake still wins; a live PTY session wins over an ended 
 });
 
 test('writeFleetSnapshot wires the live session into the row and the confirmed model is recorded', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const src = indexSource();
   const start = src.indexOf('function writeFleetSnapshot(');
   assert.ok(start >= 0);
   const body = src.slice(start, src.indexOf('\n}\n', start));

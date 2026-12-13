@@ -14,6 +14,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 let guardModule = {};
 try { guardModule = loadTs('src/main/codexPollGuard.ts'); } catch (e) { guardModule = { loadError: e }; }
@@ -114,7 +115,7 @@ test('the 11-29 ShellCharger rollout counts 47 polls (31 empty write_stdin, 16 w
 // --- wiring: the guard runs on the rollout Camp already tails, and it is loud ---
 
 test('index.ts runs the poll guard on Codex rollouts, logs the streak and steers the worker', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const src = indexSource();
   assert.match(src, /from '\.\/codexPollGuard'/);
   assert.match(src, /codexPollGuard\.check\(/);
   assert.match(src, /kind: 'codex-poll-streak'/);

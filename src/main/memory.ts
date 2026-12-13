@@ -22,7 +22,7 @@ import { quarantineDirsToReap, quarantineStampMs, nextMineDelayMs } from './pala
 import { ensurePalaceScope, isMempalaceArgv } from './palaceScope';
 import { noteSignature, stageNoteFiles } from './palaceInputs';
 import { ChildTracker } from './childTracker';
-import { compactPalaceIfDue, COMPACT_INTERVAL_MS } from './palaceCompact';
+import { compactPalaceIfDue, compactIntervalElapsed } from './palaceCompact';
 
 export type EmbeddingModel = 'minilm' | 'embeddinggemma';
 
@@ -316,7 +316,7 @@ export class MemoryManager {
         await this.mineAgent(agentDir, join(home, 'palace-stage', id), id); // one writer at a time
       }
       const nowMs = Date.now();
-      if (nowMs - this.lastCompactMs >= COMPACT_INTERVAL_MS && !this.mempalaceLive()) {
+      if (compactIntervalElapsed(nowMs, this.lastCompactMs) && !this.mempalaceLive()) {
         this.lastCompactMs = nowMs; // this run's retry gate; the cross-launch record is written on success
         await compactPalaceIfDue(home, nowMs, undefined, (c) => this.children.track(c)); // child process: keeps the main thread free
       }

@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource: readIndexSource } = require('../test-support/main-source.cjs');
 
 const { linkWorktreeDeps, unlinkWorktreeDeps } = loadTs('src/main/worktreeDeps.ts');
 const { removeWorktree } = loadTs('src/main/git.ts');
@@ -167,7 +168,7 @@ test('does not remove a worktree node_modules link to another directory', async 
 });
 
 test('wires dependency linking into successful isolated worktree creation', () => {
-  const indexSource = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const indexSource = readIndexSource();
   const activeSource = indexSource
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .split('\n')
@@ -183,7 +184,7 @@ test('wires dependency linking into successful isolated worktree creation', () =
 });
 
 test('removes linked dependencies before worker retention checks', () => {
-  const indexSource = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const indexSource = readIndexSource();
   const activeSource = indexSource
     .replace(/\/\*[\s\S]*?\*\//g, '')
     .split('\n')

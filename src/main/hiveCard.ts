@@ -54,12 +54,27 @@ function compact(t) {
   out.push('\\n(' + (omitted.length ? 'left out: ' + omitted.join(', ') + '. ' : '') + 'The whole card: hive-card ' + t.id + ' --full)');
   return out.filter((l) => l !== '').join('\\n');
 }
+// Card 5368: done cards older than a day live in tasks-archive.jsonl, one per line. Read only on a miss; the last
+// line per id wins, and an unparseable line (a torn tail) is skipped. A live card always wins.
+let archived = null;
+function fromArchive(id) {
+  if (archived === null) {
+    archived = new Map();
+    let text = '';
+    try { text = fs.readFileSync(path.join(root, 'tasks-archive.jsonl'), 'utf8'); } catch (e) { /* no archive yet */ }
+    for (const line of text.split('\\n')) {
+      if (!line) continue;
+      try { const c = JSON.parse(line); if (c && typeof c.id === 'string') archived.set(c.id, c); } catch (e) { /* torn line */ }
+    }
+  }
+  return archived.get(id);
+}
 const found = [];
 let missing = false;
 for (const id of ids) {
-  const t = tasks.find((x) => x && x.id === id);
+  const t = tasks.find((x) => x && x.id === id) || fromArchive(id);
   if (t) found.push(t);
-  else { process.stderr.write('hive-card: no card ' + id + ' in tasks.json\\n'); missing = true; }
+  else { process.stderr.write('hive-card: no card ' + id + ' in tasks.json or tasks-archive.jsonl\\n'); missing = true; }
 }
 if (full) { if (found.length) process.stdout.write(JSON.stringify(found.length === 1 && ids.length === 1 ? found[0] : found, null, 2) + '\\n'); }
 else process.stdout.write(found.map(compact).join('\\n\\n---\\n\\n') + (found.length ? '\\n' : ''));

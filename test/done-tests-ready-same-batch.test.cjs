@@ -88,8 +88,10 @@ test('recovery: a refused done is accepted once testsReady is declared and its b
   send('b-testsready.json', testsReadyPatch(r));
   hive.routeOnce();
   await hive.redOnBaseSettled();
+  // The checkpoint has settled: before that, a done at the tests-only head is refused (done-at-tests-step-no-review).
+  hive.settleTestsCheckpoint(CARD, 'Checkpoint: implementing.');
   send('c-done.json', done());
-  hive.routeOnce();
+  await hive.routeSettled();
   const card = hive.tasks().tasks.find((x) => x.id === CARD);
   assert.ok(card.review, 'the resent done parks the card in boss-review');
   assert.match(card.notes, /merge review, then harness merge/);

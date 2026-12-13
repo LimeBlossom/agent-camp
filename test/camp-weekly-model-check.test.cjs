@@ -126,6 +126,7 @@ function timerFixture(t) {
     run: overrides => checker().runWeekly({ ...options, ...overrides }),
     messages: () => fs.readdirSync(outbox).map(file => JSON.parse(fs.readFileSync(join(outbox, file)))),
     state: () => JSON.parse(fs.readFileSync(join(stateDir, 'state.json'))),
+    archive: text => fs.writeFileSync(join(root, 'tasks-archive.jsonl'), text),
   };
 }
 
@@ -175,4 +176,18 @@ test('an installer failure is reported and preserves the previous clean date', a
   assert.equal(cards.length, 1);
   assert.match(cards[0].body.description, /installer returned exit 1/);
   assert.equal(timer.state().retiredChecked, '2026-11-30');
+});
+
+test('card 5368: a weekly card already moved to tasks-archive.jsonl blocks a second task-create', async t => {
+  const scenario = async timer => {
+    await timer.run({ published: provider => provider === 'codex' ? '1.1.0' : '1.0.0' });
+    await timer.run({ mode: 'apply', install: update => update });
+    return timer.messages().filter(m => m.act === 'task-create');
+  };
+  const [first] = await scenario(timerFixture(t));
+  assert.ok(first, 'precondition: the scenario files a card');
+  const timer = timerFixture(t);
+  t.diagnostic('weekly card id ' + first.body.id);
+  timer.archive(JSON.stringify({ ...first.body, status: 'done', archivedAt: '2026-12-01T00:00:00.000Z' }) + '\n');
+  assert.deepEqual(await scenario(timer), []);
 });

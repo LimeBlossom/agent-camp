@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const {
   UnityBroker,
@@ -302,7 +303,7 @@ test('Unity asset import workers are not counted as editors', (t) => {
 });
 
 test('PROTOCOL.md tells workers to batch tests into one Unity run and not rerun a passing one', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
+  const src = hiveSource();
   const start = src.indexOf('const PROTOCOL_MD = `');
   const proto = src.slice(start, start + src.slice(start).search(/[^\\]`;/));
   assert.match(proto, /## Unity runs/);

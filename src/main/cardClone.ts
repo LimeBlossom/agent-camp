@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync 
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { ensureSubmodules, submoduleVerdict, type SubmoduleReport } from './worktreeSubmodules';
 import { resolveProjectInWorkspace } from './unityBroker';
+import { seedVendorDirs, vendorDirsForRepo } from './vendorDirs';
 import { PARK_COMMIT_SUBJECT } from '../shared/parkCommit';
 
 
@@ -236,6 +237,8 @@ export interface CloneRequest {
   queuedUnityRuns?: (agentId: string, worktree: string) => number;
   /** Boss resolution for a dead/archived holder's dirty worktree on this card. */
   dirtyResolution?: 'keep' | 'discard';
+  /** Gitignored vendor folders of the repo (projects.json) seeded into the worktree from the main checkout. */
+  vendorDirs?: string[];
   /** Test seam: awaited after a killed add's rollback, just before the check for a dir that a
    *  hook outliving the kill rebuilt. Production leaves it unset. */
   afterKilledRollback?: () => Promise<void>;
@@ -254,7 +257,8 @@ export function cardCloneRequest(p: {
   dirtyResolution?: 'keep' | 'discard';
 }): CloneRequest {
   const { hiveRoot, ...rest } = p;
-  return { ...rest, queuedUnityRuns: queuedRunsFor(hiveRoot) };
+  const vendorDirs = vendorDirsForRepo(hiveRoot, p.repo);
+  return { ...rest, queuedUnityRuns: queuedRunsFor(hiveRoot), ...(vendorDirs ? { vendorDirs } : {}) };
 }
 
 /** Says whether a submodule warning should be logged: once per key and message, again when the message
@@ -337,7 +341,18 @@ async function indexIsTarget(dir: string, target: string): Promise<boolean> {
 }
 
 /** Leftover work parked as one commit on the earlier card's branch before the next card started. */
+/** Hex digits of the commit in a rescue branch's name. */
+const RESCUE_SHA_LEN = 7;
+
 export interface ParkedWork { branch: string; sha: string; count: number }
+
+/** Commits a card start found on a detached HEAD that no branch held, now kept on `branch`. */
+export interface RescuedWork { branch: string; sha: string; message: string }
+
+/** The known card id a rescued commit's message names (the longest, so a short id inside a longer one loses), else null. */
+export function rescuedCardId(message: string, ids: readonly string[]): string | null {
+  return [...ids].sort((a, b) => b.length - a.length).find((id) => id && message.includes(id)) ?? null;
+}
 
 /** Commits every staged, unstaged and untracked (not ignored) file in `dir` to its current branch,
  *  hooks on. On failure the index goes back to exactly what it was; the files are never touched. */
@@ -359,7 +374,7 @@ async function parkLeftovers(dir: string, branch: string, count: number, next: s
  *  fetched base when new) after releasing it from any clean, idle holder in a scratch root.
  *  A refusal when none of that can be had safely, so the spawn fails rather than starting off the
  *  card's branch or taking a branch from under live or uncommitted work. */
-export async function ensureCardClone(given: CloneRequest): Promise<{ cwd: string; parked?: ParkedWork; warnings?: string[]; prior?: PriorAssignee } | CloneRefusal> {
+export async function ensureCardClone(given: CloneRequest): Promise<{ cwd: string; parked?: ParkedWork; rescued?: RescuedWork; warnings?: string[]; prior?: PriorAssignee } | CloneRefusal> {
   // Git records real paths (worktree gitdirs, module stores), so the folders this clone works in are
   // spelled by their real path too: a scratch root reached through a symlink must not leave links that
   // open from nowhere. The worktree's own folder is created later, so its parent is resolved.
@@ -372,8 +387,9 @@ export async function ensureCardClone(given: CloneRequest): Promise<{ cwd: strin
   const prior = await priorWork(o);
   if ('error' in prior) return prior;
   const got = await placeCardClone(o);
+  if ('cwd' in got) seedVendorDirs(o.repo, got.cwd, o.vendorDirs);
   if ('cwd' in got && !got.created) await upToBase(o, got.cwd);
-  return 'cwd' in got ? { cwd: got.cwd, ...(got.parked ? { parked: got.parked } : {}), ...(got.warnings ? { warnings: got.warnings } : {}), ...(prior.prior ? { prior: prior.prior } : {}) } : got;
+  return 'cwd' in got ? { cwd: got.cwd, ...(got.parked ? { parked: got.parked } : {}), ...(got.rescued ? { rescued: got.rescued } : {}), ...(got.warnings ? { warnings: got.warnings } : {}), ...(prior.prior ? { prior: prior.prior } : {}) } : got;
 }
 
 /** Another agent's worktree on a branch of this card (its id as a path segment), if any. */
@@ -503,7 +519,7 @@ async function recycleFolder(o: CloneRequest, list: string, repoTop: string): Pr
   }
 }
 
-async function placeCardClone(o: CloneRequest): Promise<{ cwd: string; created?: boolean; parked?: ParkedWork; warnings?: string[] } | CloneRefusal> {
+async function placeCardClone(o: CloneRequest): Promise<{ cwd: string; created?: boolean; parked?: ParkedWork; rescued?: RescuedWork; warnings?: string[] } | CloneRefusal> {
   const repoCommon = await git(o.repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   if (!repoCommon) return { error: `${o.repo} is not a git repo` };
   const same = async (d: string): Promise<boolean> => (await commonDir(d)) === real(repoCommon);
@@ -616,8 +632,15 @@ async function placeCardClone(o: CloneRequest): Promise<{ cwd: string; created?:
       if (!sha) return { ...dirty(o.dir, n, `could not park the ${n} uncommitted files in ${o.dir} on ${on} (git commit refused, a hook or identity), so ${o.branch} cannot start there; commit them on ${on} by hand`), hold: true };
       parked = { branch: on, sha, count: n };
     }
+    let rescued: RescuedWork | undefined;
     if (on === 'HEAD' && !await git(o.dir, ['for-each-ref', '--count=1', '--contains', 'HEAD', 'refs/heads', 'refs/remotes'])) {
-      return { error: `${o.dir} has a detached HEAD with commits on no branch; put them on a branch before ${o.branch} can start there` };
+      // Commits on no branch would be lost by the switch: keep them on a branch of their own first.
+      const sha = await git(o.dir, ['rev-parse', 'HEAD']);
+      const rescue = sha ? `${basename(o.own)}/rescue-${sha.slice(0, RESCUE_SHA_LEN)}` : '';
+      if (!sha || await git(o.dir, ['branch', '--force', rescue, sha]) === null) {
+        return { error: `${o.dir} has a detached HEAD with commits on no branch and they could not be saved on a rescue branch; put them on a branch before ${o.branch} can start there`, hold: true };
+      }
+      rescued = { branch: rescue, sha, message: (await git(o.dir, ['log', '-1', '--format=%B', sha])) ?? '' };
     }
     // --no-track: off origin/<base> git would set it as upstream, and a push hook would then
     // send card commits straight to the base unreviewed. --discard-changes only when the index
@@ -628,7 +651,7 @@ async function placeCardClone(o: CloneRequest): Promise<{ cwd: string; created?:
       const state = n > 0 && !finishing ? ` (${n} uncommitted files parked: no)` : '';
       return { error: withGit(`could not switch ${o.dir} to ${o.branch} off ${has ? o.branch : start}${state}`, sw.err) };
     }
-    return { cwd: real(o.dir), created: !has, ...(parked ? { parked } : {}), ...(warnings.length ? { warnings } : {}) };
+    return { cwd: real(o.dir), created: !has, ...(parked ? { parked } : {}), ...(rescued ? { rescued } : {}), ...(warnings.length ? { warnings } : {}) };
   }
   mkdirSync(dirname(o.dir), { recursive: true }); // o.dir itself is absent here, so a killed add below may remove it
   const has = await git(o.repo, ['rev-parse', '--verify', '--quiet', headRef(o.branch)]);

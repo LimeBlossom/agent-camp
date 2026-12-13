@@ -15,7 +15,7 @@ const ROOT = path.join(__dirname, '..');
 const LAYOUT_FILE = 'test/phone-floor-model.test.cjs';
 const LAYOUT_TEST = 'long model ID keeps name and status inside the phone row at narrow widths';
 const WIDTHS = [320, 390];
-// Above the layout test's three 20 s launch attempts, so a run that waits for the exit fails on its own
+// Above the layout test's four 10 s launch attempts, so a run that waits for the exit fails on its own
 // assertion first; only a run that never ends (dump read, browser left alive) reaches this cap.
 const CHILD_CAP_MS = 120000;
 // A fake that nothing kills still ends after this, so a failing run leaves no process behind.

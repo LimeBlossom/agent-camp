@@ -217,3 +217,30 @@ test('runHelperCommand kills the child when its signal aborts', async () => {
   assert.ok(Date.now() - started < 20000);
   assert.equal(out.code, null);
 });
+
+test('runHelperCommand removes its abort listener when the child exits or fails to spawn', async () => {
+  const { getEventListeners } = require('node:events');
+  const ac = new AbortController();
+  const out = await runHelperCommand({ command: process.execPath, args: ['-e', 'console.log("hi")'] }, os.tmpdir(), { signal: ac.signal });
+  assert.equal(out.code, 0);
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 0);
+  await assert.rejects(runHelperCommand({ command: path.join(os.tmpdir(), 'no-such-helper-binary'), args: [] }, os.tmpdir(), { signal: ac.signal }));
+  assert.equal(getEventListeners(ac.signal, 'abort').length, 0);
+});
+
+test('runHelperCommand kills the grandchildren too when its signal aborts', async () => {
+  const ac = new AbortController();
+  const grand = "require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore'})";
+  const script = `const g=${grand};process.stdout.write(String(g.pid));setTimeout(()=>{},60000)`;
+  const p = runHelperCommand({ command: process.execPath, args: ['-e', script] }, os.tmpdir(), { signal: ac.signal });
+  setTimeout(() => ac.abort(), 500);
+  const out = await p;
+  const pid = Number(out.stdout.trim());
+  assert.ok(pid > 0, out.stdout);
+  const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
+  const deadline = Date.now() + 5000;
+  while (alive() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
+  const survived = alive();
+  if (survived) process.kill(pid, 'SIGKILL');
+  assert.equal(survived, false, 'grandchild outlived the abort');
+});

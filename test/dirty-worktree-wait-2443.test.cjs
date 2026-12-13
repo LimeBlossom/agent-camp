@@ -26,6 +26,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const scratchRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'md-dirty-wait-scratch-'));
 process.env.MD_HIVE_SCRATCH_ROOT = scratchRoot;
@@ -189,7 +190,7 @@ test('discard removes the worktree, then the start clears the field', async (t) 
 });
 
 test('runPoolPass lifts dirty-worktree waits before it plans a claim', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const pass = src.slice(src.indexOf('function runPoolPass()'));
   assert.match(pass.slice(0, pass.indexOf('\n}\n')), /liftDirtyWaits\(/);
 });

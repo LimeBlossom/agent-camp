@@ -13,6 +13,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -137,7 +138,7 @@ test('ToolCallTracker names each open call and how long the oldest has been open
 });
 
 test('main feeds the floor the terminal quiet, the named open calls and the Unity runs', () => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   const body = src.slice(src.indexOf('function currentFloorWork'), src.indexOf('function parkQuietSessions'));
   assert.match(body, /outputQuietMs/);
   assert.match(body, /toolCalls\.calls\(/);

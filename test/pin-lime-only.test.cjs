@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { createModelSwitcher } = loadTs('src/main/modelSwitch.ts');
 const { validateRestartRequest } = loadTs('src/main/agentRestart.ts');
 
@@ -72,7 +73,7 @@ test('restart_agent no longer takes a model: the model is Lime\'s choice', () =>
 });
 
 test('main wires the pin writer only into the human switch path', () => {
-  const src = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const src = indexSource();
   assert.equal(/persistModelChoice\(/.test(src), false, 'the combined engine+pin writer is gone');
   const calls = src.match(/persistPin\(/g) ?? [];
   assert.equal(calls.length, 2, 'one definition and the modelSwitch deps wiring');

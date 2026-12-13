@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { wakeModeBatch, WAKE_MODE_BATCH_MAX } = loadTs('src/main/wakeModeBatch.ts');
 const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
@@ -44,7 +45,7 @@ test('the renderer reads wake modes through one batch per tick, not one call per
 });
 
 test('main registers the batch and the preload exposes it', () => {
-  const index = read('src/main/index.ts');
+  const index = indexSource();
   assert.match(index, /ipcMain\.handle\('hive:wakeModes', \(_evt, ids: unknown\) => wakeModeBatch\(ids, \(id\) => wakeModeFor\(id\)\)\)/);
   assert.match(read('src/preload/index.ts'), /hiveWakeModes: \(ids: string\[\]\): Promise<Record<string, 'normal' \| 'closing' \| 'skip'>> => ipcRenderer\.invoke\('hive:wakeModes', ids\)/);
 });

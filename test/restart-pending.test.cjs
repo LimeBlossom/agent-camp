@@ -13,6 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const {
   RESTART_PENDING_FILE,
@@ -364,8 +365,8 @@ const body = (src, start, end = '\n});') => {
 };
 
 test('main gates every start of new work on the switch', () => {
-  const src = read('src/main/index.ts');
-  assert.match(body(src, 'const todoNudger = new TodoNudger({', '\n});'), /newWorkHeld: \(\) => restartPending\.isOn\(\)/);
+  const src = indexSource();
+  assert.match(body(src, 'todoNudger = new TodoNudger({', '\n});'), /newWorkHeld: \(\) => restartPending\.isOn\(\)/);
   assert.match(body(src, 'function wakeModeFor(', '\n}'), /holdsDormantWake\(/);
   assert.match(body(src, "ipcMain.handle('hive:takeWakeRequests'"), /restartPending\.isOn\(\)/);
   assert.match(body(src, 'async function ephemeralWorkerTick(', '\n}\n'), /restartPending\.isOn\(\)/);
@@ -374,7 +375,7 @@ test('main gates every start of new work on the switch', () => {
 });
 
 test('main sets, cancels and fires the switch through the restart hook, and clears it at start', () => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   const hook = body(src, 'hive.setRestartCampHook(');
   assert.match(hook, /request\.when === 'idle'/);
   assert.match(hook, /request\.cancel/);

@@ -31,6 +31,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { watchFiles } from './watchFiles';
+import { rosterHasAgent } from './rosterHasAgent';
 import { reconcileDormantLaunch } from '../shared/dormantLaunch';
 import { foldGoalIntoDescription } from '../shared/hire';
 import { migrateAgentModels } from '../shared/modelMigration';
@@ -232,6 +233,21 @@ export class RosterStore {
   patchAgent(id: string, patch: Record<string, unknown>): { ok: boolean; found: boolean; error?: string } {
     const res = this.patchAgents([{ id, patch }]);
     return { ok: res.ok, found: res.updated.includes(id), error: res.error };
+  }
+
+  /**
+   * Card 4801: put `row` on `restorable` (dropping any `archived` row for the id) so an
+   * unarchived agent is on the floor before the next roster-write sync looks. Ok only once
+   * a re-read shows the id on agents or restorable; an id already there is left alone.
+   */
+  ensureRestorable(id: string, row: Record<string, unknown>): { ok: boolean; error?: string } {
+    const existing = this.read();
+    if (!existing) return { ok: false, error: 'no roster on disk' };
+    if (rosterHasAgent(existing, id)) return { ok: true };
+    const archived = existing.archived.filter((a) => (a as { id?: unknown })?.id !== id);
+    const res = this.write({ ...existing, archived, restorable: [...existing.restorable, row] }, { fromMain: true });
+    if (!res.ok) return { ok: false, error: res.error ?? res.skipped ?? 'write failed' };
+    return rosterHasAgent(this.read(), id) ? { ok: true } : { ok: false, error: 'the written roster does not list it' };
   }
 
   /**

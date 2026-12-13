@@ -14,7 +14,7 @@ import { isTestsOnlyRole } from '../shared/agentRole';
 export interface TestsReady { branch: string; worktree: string; head: string; then: string; uncovered?: unknown }
 
 /** Whether the declaration names every non-tests step of the card uncovered, so no failing test exists to implement against. */
-function coversNoStep(card: StepsCard, ready: TestsReady): boolean {
+export function coversNoStep(card: StepsCard, ready: TestsReady): boolean {
   if (!Array.isArray(ready.uncovered) || !ready.uncovered.length) return false;
   const named = new Set(ready.uncovered.map((e) => (e as { step?: unknown } | null)?.step));
   const work = cardSteps(card).filter((s) => !isTestsStep(s)).length;
@@ -44,7 +44,7 @@ export interface CheckpointDeps {
   releaseMail(agentId: string): void;
   /** Mail the worker: it declared testsReady expecting a fresh session, so without word it ends its turn and waits. */
   tell(agentId: string, cardId: string, body: string): void;
-  /** Whether the testsReady head already holds the fix (it changes non-test source). Optional; a throw means restart. */
+  /** Whether the testsReady head already holds the fix (see headHoldsFix: non-test source changed and the changed tests pass at the head). Optional; a throw means restart. */
   holdsFix?(ready: TestsReady): Promise<boolean>;
   switcher: {
     freshRestart(agentId: string, reason: string, opts?: { repick?: boolean }): Promise<SwitchResult>;
@@ -57,6 +57,21 @@ const TEST_PATH = /(^|\/)(tests?|test-support|__tests__)\/|\.(test|spec)\.[cm]?[
 /** True when every changed file is a test file (also true for no files: nothing changed holds no fix). */
 export function onlyTestFiles(files: readonly string[]): boolean {
   return files.every((f) => TEST_PATH.test(f));
+}
+
+/**
+ * Card loojw1: the head holds the fix only when the branch changes non-test files AND its changed tests pass at the
+ * head. A src diff alone is not enough (a carried commit from another card touches src while the tests stay red).
+ * A run that cannot run (null) or throws holds no fix, so the checkpoint fails closed to the implement restart.
+ */
+export async function headHoldsFix(ready: TestsReady, deps: { changedFiles(ready: TestsReady): string[]; redAtHead(ready: TestsReady): Promise<{ red: boolean } | null> }): Promise<boolean> {
+  try {
+    if (onlyTestFiles(deps.changedFiles(ready))) return false;
+    const run = await deps.redAtHead(ready);
+    return run !== null && run.red === false;
+  } catch {
+    return false;
+  }
 }
 
 export const ALL_UNCOVERED_CONTINUE = 'No restart is coming: your testsReady names every step uncovered, so there is no implement session. Continue the card in this session now, through to your done message.';
@@ -72,6 +87,15 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
     const card = deps.card(cardId);
     if (!card || card.assignee !== agentId || card.testsCheckpoint !== undefined) return null;
     return { a, card };
+  }
+
+  /** Whether the card is still the one this signal started on: open, same assignee, same testsReady head, checkpoint unsettled. Rechecked after every await. */
+  function stillCurrent(agentId: string, cardId: string, ready: TestsReady): boolean {
+    const card = deps.card(cardId) as ({ status?: string; testsReady?: { head?: string } } & ReturnType<CheckpointDeps['card']>) | null;
+    if (!card || card.assignee !== agentId || card.testsCheckpoint !== undefined) return false;
+    if (card.status === 'done') return false;
+    if (card.testsReady?.head !== undefined && card.testsReady.head !== ready.head) return false;
+    return true;
   }
 
   async function onSignal(agentId: string, cardId: string, ready: TestsReady): Promise<{ fired: boolean }> {
@@ -95,6 +119,7 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
     // so the worker's own done reaches the Boss and the worker is free for the pool.
     let fixed = false;
     try { fixed = (await deps.holdsFix?.(ready)) === true; } catch { /* unknown: restart as before */ }
+    if (!stillCurrent(agentId, cardId, ready)) return { fired: false };
     if (fixed) {
       deps.settle(cardId, `Checkpoint: testsReady head ${ready.head.slice(0, 8)} already holds the fix; no implement session. The card goes to review on the worker's done.`);
       deps.ledger({ kind: 'tests-checkpoint', phase: 'fix-in-head', agentId, cardId, branch: ready.branch, head: ready.head });
@@ -104,6 +129,7 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
     const after = currentStep({ ...card, testsReady: ready });
     const repick = after.kind !== undefined && after.kind !== before.kind;
     try { await deps.writeHandoff(agentId, ready); } catch { /* a missing note must not stop the checkpoint */ }
+    if (!stillCurrent(agentId, cardId, ready)) return { fired: false };
     const note = repick
       ? `Checkpoint: failing tests committed; ${stepLabel(after)} starts in a fresh session on the engine its kind picks.`
       : `Checkpoint: failing tests committed; implementing on ${a.name}'s current model in a fresh session.`;

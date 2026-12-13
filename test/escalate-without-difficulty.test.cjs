@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { cardWalkFields, resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 
@@ -47,7 +48,7 @@ test('the escalation reaches the walk through the agentWalk guard, not only when
   // agentWalk (src/main/index.ts) builds the walk. Its escalation gate must not be keyed on difficulty:
   // it applies to any non-Boss walk over a card (forCard), so the SDK wake picker (sdkWakeModelFor ->
   // agentPicker.walk -> agentWalk) gets it too.
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const source = indexSource();
   const body = source.match(/function agentWalk\([\s\S]*?\n\}\n/);
   assert.ok(body, 'agentWalk is defined in main');
   assert.doesNotMatch(body[0], /difficulty\s*\?\s*forCardOf/, 'the escalation is not gated on a difficulty');
@@ -56,7 +57,7 @@ test('the escalation reaches the walk through the agentWalk guard, not only when
 });
 
 test('the Boss walk never takes a card escalation', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const source = indexSource();
   const body = source.match(/function agentWalk\([\s\S]*?\n\}\n/)[0];
   assert.match(body, /const onCard = forCard && !a\.isGod;/, 'the Boss (isGod) is excluded from the escalation');
 });

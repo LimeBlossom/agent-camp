@@ -3,10 +3,11 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const modal = readFileSync('src/renderer/src/components/AddAgentModal.tsx', 'utf8');
 const preload = readFileSync('src/preload/index.ts', 'utf8');
-const main = readFileSync('src/main/index.ts', 'utf8');
+const main = indexSource();
 const english = JSON.parse(readFileSync('src/renderer/src/i18n/locales/en.json', 'utf8'));
 
 function functionBody(source, startText, endText) {

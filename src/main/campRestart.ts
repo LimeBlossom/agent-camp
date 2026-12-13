@@ -1,4 +1,4 @@
-import { accessSync, constants, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { accessSync, constants, readFileSync, readdirSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -244,6 +244,18 @@ export function recordCampRestartStartup(options: {
   }
 }
 
+/** Points the current.AppImage symlink at the rollback image, but only while it still names the failed build (card 3074). */
+export function repointFailedCurrent(currentPath: string, failedSha: string, rollbackPath: string): boolean {
+  const builds = dirname(realpathSync(rollbackPath));
+  const current = managedImage(currentPath, builds);
+  if (current.sha !== failedSha) return false;
+  const swap = `${currentPath}.repoint-${process.pid}`;
+  try { unlinkSync(swap); } catch { /* no stale swap link */ }
+  symlinkSync(realpathSync(rollbackPath), swap);
+  renameSync(swap, currentPath);
+  return true;
+}
+
 interface WatchdogOptions extends Pick<WatchdogRequest, 'token' | 'execPath' | 'rollbackPath' | 'expectedSha'> {
   timeoutMs: number;
   waitForOldExit: () => Promise<void>;
@@ -251,6 +263,8 @@ interface WatchdogOptions extends Pick<WatchdogRequest, 'token' | 'execPath' | '
   launch: (path: string) => Promise<{ describe(): string; dispose?(): void } | void>;
   stopReplacement: () => Promise<void>;
   verifyRollback?: () => Promise<boolean>;
+  /** Called once the rollback image has launched, so current.AppImage stops naming the failed build. */
+  repointCurrent?: () => void;
   readStartupEvents: () => Record<string, unknown>[];
   now: () => number;
   wait: () => Promise<void>;
@@ -298,6 +312,7 @@ export async function runCampRestartWatchdog(options: WatchdogOptions): Promise<
   try {
     await options.stopReplacement();
     rollbackReport = await options.launch(rollbackPath) ?? undefined;
+    try { options.repointCurrent?.(); } catch { /* the rollback is already running; the outcome still files */ }
     const verified = await options.verifyRollback?.();
     const detail = verified === false ? ' Startup could not be confirmed.' : '';
     const subject = verified === false ? 'Camp rollback startup unconfirmed' : 'Camp restart rolled back';

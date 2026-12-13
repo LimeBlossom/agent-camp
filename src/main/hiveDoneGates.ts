@@ -1,0 +1,732 @@
+// HiveManager: done gates (review passed, refuseDone*, piece-held and held dones).
+// Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
+import { type CleanupResult, cleanupMergedWorktree, handoffWorktreeOf } from './approvedMerge';
+import { GitReadPending, type GitReadResult } from './asyncGitReads';
+import { type ReviewPassed, type ReviewPassedAttempt, attemptReviewPassedMerge } from './reviewPassedMerge';
+import { type StepsCard, cardSteps, isCoverageCard } from '../shared/cardSteps';
+import { cardReviewPassedAtTip, deriveDoneTokens, resolveRepoKind, targetBranch, warmDoneRenders } from './harnessFfMerge';
+import { cardWithId, cardsAssignedTo, cardsRequeuedFrom, doneTypedCardId, mentionsCardId, resolveDoneCardCached, resolveHeldDoneCard } from './doneCard';
+import { coverageText, tokensReviewText } from '../shared/closeFields';
+import { coversNoStep, onlyTestFiles } from './testsCheckpoint';
+import { doneTestsReadyRefusal, landedClaim } from './doneTestsReady';
+import { doneTokensRefusal } from './doneTokens';
+import { existsSync, readFileSync, renameSync } from 'node:fs';
+import { fileHandledInbox } from './inboxFiling';
+import { gateResolutionsOf } from './gateResolution';
+import { hiveScratchRoot } from './workspacePaths';
+import { isBossMailTarget } from './bossMail';
+import { isTestsOnlyRole } from '../shared/agentRole';
+import { join } from 'node:path';
+import { landNote } from './mergeLandPush';
+import { messageNamesCard } from './redOnBase';
+import { planTaskMessage, sentBackWorkHead } from './taskPatch';
+import { spawnSync } from 'node:child_process';
+import { GIT_NO_DIR_STATUS, PIECE_HOLD_NOTE, PIECE_LABEL, type HeldDone, type HiveMessage, type HiveTask, type PieceHeldDone } from './hiveTypes';
+import type { HiveManager } from './hive';
+
+
+
+export function postMergeCloseout(this: HiveManager, o: { repo: string; worktree: string; branch: string; target: string; head: string; before?: string; review?: boolean; workerId: string; picked?: boolean }, kind: string, id: string | null): CleanupResult {
+  // `review: false`: the merge was already handed to the listener when it happened (a closing re-run of an earlier merge).
+  if (o.review !== false) {
+    try { this.mergeListener?.({ repo: o.repo, branch: o.branch, target: o.target, head: o.head, ...(o.before ? { before: o.before } : {}) }); } catch { /* a listener never blocks a merge */ }
+  }
+  if (id) this.recordCardMerge(id, { sha: o.head, repo: o.repo, target: o.target });
+  const ledger = this.ledgerBatch?.tasks ?? (this.tasks() as { tasks?: unknown[] })?.tasks ?? [];
+  const agents = Object.entries(this.registry().agents ?? {}).map(([aid, a]) => ({ id: aid, cwd: a.cwd }));
+  const cleanup = cleanupMergedWorktree({
+    ...o, enabled: this.approvedMergeDeps.cleanup?.() === true,
+    scratchRoot: this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot(), tasks: ledger, agents
+  });
+  this.appendLog({ kind, id, worktree: o.worktree, removed: cleanup.removed, reason: cleanup.reason });
+  // The card's tests-first handoff tree was copied onto this branch, never merged itself.
+  const card = id ? ledger.find((t) => (t as { id?: unknown } | null)?.id === id) : undefined;
+  const scratchRoot = this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot();
+  const handoff = cleanup.disabled ? null : handoffWorktreeOf(card, o.worktree, scratchRoot);
+  if (handoff) {
+    const h = cleanupMergedWorktree({
+      repo: o.repo, worktree: handoff.worktree, branch: handoff.branch, target: o.target, head: '', workerId: handoff.workerId,
+      enabled: true, handoff: true, scratchRoot, tasks: ledger, agents
+    });
+    this.appendLog({ kind: 'handoff-closeout', id, worktree: handoff.worktree, removed: h.removed, reason: h.reason });
+  }
+  return cleanup;
+}
+
+
+
+/** A worker's done after the harness asked it to rebase an approved branch: retry the
+ *  held merge for the card the done names (or the worker's only held card). */
+export function retryApprovedMergeOnDone(this: HiveManager, sender: string, msg: HiveMessage): void {
+  const reg = this.registry();
+  if (sender === reg.godId || reg.agents[sender]?.isGod) return;
+  this.openLedgerBatch();
+  const ledger = this.ledgerBatch?.tasks ?? [];
+  const held = ledger.filter((t): t is HiveTask =>
+    !!t && typeof t === 'object' && (t as HiveTask).assignee === sender && (t as HiveTask).status !== 'done' && !!(t as HiveTask).approveAction?.pendingRebase);
+  const card = resolveHeldDoneCard(msg, ledger, held);
+  const action = card?.approveAction;
+  if (!card || !action?.pendingRebase) return;
+  this.mergeApprovedCard(card, action, action.pendingRebase.answer);
+}
+
+
+
+/** A worker's done on a card whose review the Boss already passed: when the rebased branch
+ *  carries the same changes (patch ids) and the done quotes a green suite, merge and close it
+ *  with the Boss's Tokens/Coverage lines, log a row and tell the Boss in one line. Anything
+ *  else stays for a normal Boss review. */
+export function mergeReviewPassedOnDone(this: HiveManager, sender: string, msg: HiveMessage): void {
+  const reg = this.registry();
+  if (sender === reg.godId || reg.agents[sender]?.isGod || msg.act !== 'done') return;
+  const ledger = this.ledgerBatch?.tasks ?? this.readLedger() ?? [];
+  const held = ledger.filter((t): t is HiveTask =>
+    !!t && typeof t === 'object' && (t as HiveTask).assignee === sender && (t as HiveTask).status === 'blocked' && !!(t as HiveTask).reviewPassed);
+  const card = resolveHeldDoneCard(msg, ledger, held);
+  const rp = card?.reviewPassed;
+  if (!card || !rp) return;
+  const busy = this.approvedRuns.get(rp.repo);
+  if (busy) {
+    this.appendLog({ kind: 'review-passed-fallback', id: card.id, branch: rp.branch, reviewedHead: rp.head, reason: `${rp.target} is busy with the scoped tests for ${busy.cardId}` });
+    return;
+  }
+  const text = `${msg.subject ?? ''}\n${msg.body ?? ''}`;
+  const attempt = attemptReviewPassedMerge(rp, text, cardSteps(card), gateResolutionsOf(card));
+  if (attempt.kind === 'fallback') {
+    this.appendLog({ kind: 'review-passed-fallback', id: card.id, branch: rp.branch, reviewedHead: rp.head, reason: attempt.reason });
+    return;
+  }
+  if (attempt.kind === 'tests-pending') {
+    this.holdReviewPassedRun(card.id, rp, sender, attempt.done);
+    return;
+  }
+  this.finishReviewPassed(card.id, rp, sender, attempt);
+}
+
+
+
+/** A cherry-picked passed review: the repo is held while its tests run off the main thread; the outcome closes the card. */
+export function holdReviewPassedRun(this: HiveManager, cardId: string, rp: ReviewPassed, sender: string, done: Promise<ReviewPassedAttempt>): void {
+  const fallback = (reason: string): void => this.appendLog({ kind: 'review-passed-fallback', id: cardId, branch: rp.branch, reviewedHead: rp.head, reason });
+  const settled = done
+    .catch((e): ReviewPassedAttempt => ({ kind: 'fallback', reason: `the scoped test run could not finish: ${e instanceof Error ? e.message : String(e)}` }))
+    .then((attempt) => {
+      this.approvedRuns.delete(rp.repo);
+      try {
+        if (attempt.kind === 'merged') this.finishReviewPassed(cardId, rp, sender, attempt);
+        else if (attempt.kind === 'fallback') fallback(attempt.reason);
+      } catch (e) {
+        fallback(`settling the test run threw: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    });
+  this.approvedRuns.set(rp.repo, { cardId, settled });
+}
+
+
+
+/** A passed review's merge landed (at once, or after its cherry-picked tests): close the card and tell the Boss. */
+export function finishReviewPassed(this: HiveManager, cardId: string, rp: ReviewPassed, sender: string, attempt: Extract<ReviewPassedAttempt, { kind: 'merged' }>): void {
+  const reg = this.registry();
+  const ledger = this.ledgerBatch?.tasks ?? this.readLedger() ?? [];
+  const card = ledger.find((t) => (t as HiveTask | null)?.id === cardId) as HiveTask | undefined;
+  if (!card) return;
+  const godId = reg.godId ?? 'god';
+  const sha = attempt.head.slice(0, 8);
+  const landed = this.landPush('review-passed', rp.repo, rp.target, attempt.head, cardId, true);
+  const note = `Review passed at ${rp.head.slice(0, 8)}; the rebase changed nothing else (same patch ids), so the harness fast-forwarded ${rp.target} to ${sha} from ${rp.branch}. ${landNote(landed, rp.target)}`;
+  const result = [note, tokensReviewText(rp.tokens), ...(rp.coverage ?? []).map((c) => `Coverage ${c.step}: ${coverageText(c)}`)].filter((l): l is string => !!l && l.trim().length > 0).join('\n');
+  const p = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now: new Date().toISOString(), body: { id: card.id, status: 'done', result, notesAppend: note, ...(rp.tokens ? { tokens: rp.tokens } : {}), ...(rp.coverage ? { coverage: rp.coverage } : {}) } });
+  const closed = p.ok && p.kind === 'patch' && this.patchTask(card.id, { ...(p.patch as Partial<Omit<HiveTask, 'id'>>), reviewPassed: undefined });
+  this.flushDeferredAsks();
+  if (!closed) {
+    this.appendLog({ kind: 'review-passed-fallback', id: card.id, branch: rp.branch, reviewedHead: rp.head, reason: `merged to ${sha}, but the ledger refused to close the card${p.ok ? '' : `: ${p.reason}`}` });
+    this.send({ to: godId, act: 'inform', subject: `${card.id} merged to ${sha} but not closed`, body: `The harness fast-forwarded ${rp.target} to ${sha} on the passed review, but the ledger refused to close ${card.id}; close it yourself.` }, 'harness');
+    return;
+  }
+  this.appendLog({ kind: 'review-passed-merge', id: card.id, branch: rp.branch, target: rp.target, head: attempt.head, reviewedHead: rp.head, mode: attempt.mode });
+  this.postMergeCloseout({ repo: rp.repo, worktree: rp.worktree, branch: rp.branch, target: rp.target, head: attempt.head, before: attempt.before, workerId: sender, picked: attempt.picked }, 'review-passed-cleanup', card.id);
+  if (landed.state === 'push-failed') this.send({ to: godId, act: 'inform', subject: `${card.id} auto-merged: rebase-only after your passed review`, body: `${card.id}: ${rp.branch} @ ${sha} merged into ${rp.target} (review passed at ${rp.head.slice(0, 8)}, patch ids unchanged, suite green); card closed.` }, 'harness');
+}
+
+
+
+/** File the inbox mail `sender` just answered into inbox/.done. */
+export function fileRepliedInbox(this: HiveManager, sender: string, partial: Partial<HiveMessage>, to: string, atMs: number): void {
+  const godId = this.registry().godId ?? 'god';
+  const target = isBossMailTarget(to, godId) ? godId : to;
+  const moved = fileHandledInbox(this.agentDir(sender), { in_reply_to: partial.in_reply_to, conversation: partial.conversation, to: target, atMs });
+  if (moved.length) this.appendLog({ kind: 'inbox-auto-filed', agentId: sender, files: moved });
+}
+
+
+export function writtenAtOf(this: HiveManager, msg: HiveMessage): number {
+  const known = this.doneWrittenAtMs.get(msg);
+  if (known !== undefined) return known;
+  // A done that reached routing without an intake time: fall back to the message's own created_at (once, then remembered).
+  const created = typeof msg.created_at === 'string' ? Date.parse(msg.created_at) : NaN;
+  const at = Number.isFinite(created) ? created : Date.now();
+  this.appendLog({ kind: 'done-written-at-fallback', from: msg.from ?? null, to: msg.to ?? null, createdAt: msg.created_at ?? null, usedNow: !Number.isFinite(created) });
+  this.doneWrittenAtMs.set(msg, at);
+  return at;
+}
+
+
+export function wakeCardsForDone(this: HiveManager, sender: string, msg: HiveMessage, writtenAtMs: number): readonly string[] {
+  const known = this.doneWakeCards.get(msg);
+  if (known) return known;
+  const cards = [...(this.wakeCardsOf?.(sender, writtenAtMs) ?? [])];
+  const started = this.sessionCardIds.get(sender);
+  if (!cards.length && started && this.isOpenCard(started)) cards.push(started);
+  this.doneWakeCards.set(msg, cards);
+  return cards;
+}
+
+
+
+/** git -C cwd ...args: through gitReads inside a router step's scope, else in place (callers off the router). */
+export function gitRead(this: HiveManager, cwd: string, args: string[]): GitReadResult {
+  // git -C on a missing directory only fails: answer that without a child.
+  if (!existsSync(cwd)) return { status: GIT_NO_DIR_STATUS, stdout: '', stderr: `no such directory: ${cwd}` };
+  const scope = this.gitScope;
+  if (scope && !this.ffEvalInPlace()) {
+    try {
+      return this.gitReads.read(cwd, args, scope.notBefore, scope.wake);
+    } catch (e) {
+      if (!(e instanceof GitReadPending) || scope.onMiss === 'pend') throw e;
+    }
+  }
+  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+  return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+
+
+export function withGitScope<T>(this: HiveManager, scope: NonNullable<HiveManager['gitScope']>, fn: () => T): T {
+  const prior = this.gitScope;
+  this.gitScope = scope;
+  try { return fn(); } finally { this.gitScope = prior; }
+}
+
+
+
+/** Runs a router step whose git reads must be no older than notBefore. True when a read is still in flight: the
+ *  step did nothing and its done waits for the pass the read's answer starts. */
+export function gitPends(this: HiveManager, notBefore: number, fn: () => void, wake = true): boolean {
+  try {
+    this.withGitScope({ notBefore, onMiss: 'pend', wake }, fn);
+    return false;
+  } catch (e) {
+    if (e instanceof GitReadPending) return true;
+    throw e;
+  }
+}
+
+
+
+/** A router step after gitPends warmed its reads: answered from them, or read in place if they were dropped. */
+export function withGitReads<T>(this: HiveManager, notBefore: number, fn: () => T): T {
+  return this.withGitScope({ notBefore, onMiss: 'sync', wake: false }, fn);
+}
+
+
+
+export function isOpenCard(this: HiveManager, cardId: string): boolean {
+  const card = cardWithId(this.ledgerBatch?.tasks ?? this.readLedger() ?? [], cardId);
+  return card?.status === 'todo' || card?.status === 'doing';
+}
+
+
+
+/** The card a worker's done to the Boss resolves to is stamped on the delivered message as its typed cardId. */
+export function stampDoneCard(this: HiveManager, msg: HiveMessage, writtenAtMs: number): void {
+  const sender = msg.from;
+  const reg = this.registry();
+  if (msg.cardId || sender === reg.godId || reg.agents[sender]?.isGod || msg.act !== 'done') return;
+  if (typeof msg.to !== 'string' || !isBossMailTarget(msg.to, reg.godId ?? 'god')) return;
+  this.openLedgerBatch();
+  const r = resolveDoneCardCached(sender, msg as Parameters<typeof resolveDoneCardCached>[1], this.ledgerBatch?.tasks ?? [], this.wakeCardsForDone(sender, msg, writtenAtMs));
+  if (!r.card) return;
+  msg.cardId = String(r.card.id);
+  if (r.via !== 'typed') msg.cardBoundBy = r.via;
+}
+
+
+
+/** A worker's done on a PokeCamp card with no valid typed tokens is refused back to the worker at once: the
+ *  done is not routed to the Boss, the card is not parked, nothing merges. True when it refused the done. */
+export function refuseDoneWithoutTokens(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean | 'pending' {
+  const sender = msg.from;
+  const reg = this.registry();
+  if (sender === reg.godId || reg.agents[sender]?.isGod) return false;
+  this.openLedgerBatch();
+  const godId = reg.godId ?? 'god';
+  const isBossTarget = (to: string): boolean => isBossMailTarget(to, godId);
+  const wakeCards = this.wakeCardsForDone(sender, msg, writtenAtMs);
+  const tasks = this.ledgerBatch?.tasks ?? [];
+  const refusal = doneTokensRefusal(sender, msg, tasks, isBossTarget, wakeCards);
+  if (!refusal) return false;
+  // The harness prices the diff itself (card 2183); only wake, mail or nudge code, or an unmeasurable branch, needs the worker.
+  const roster = Object.entries(reg.agents).map(([id, a]) => ({ id, name: a.name }));
+  // A render the harness has not done yet runs in a child off the main thread; the done stays in the outbox until it is cached.
+  const warming = warmDoneRenders(sender, msg, tasks, this.ffRepoDeps(), roster, wakeCards);
+  if (warming) { void warming.catch(() => undefined); return 'pending'; }
+  const derived = deriveDoneTokens(sender, msg, tasks, this.ffRepoDeps(), roster, wakeCards);
+  if (derived) {
+    const higher = derived.net === 'higher';
+    this.patchTask(refusal.id, { tokens: derived, ...(higher ? { approvalRequired: true, netHigherHeld: true } : {}) } as Partial<Omit<HiveTask, 'id'>>);
+    this.appendLog({ kind: 'done-tokens-derived', from: sender, id: refusal.id, net: derived.net });
+    return false;
+  }
+  this.appendLog({ kind: 'done-refused-tokens', from: sender, id: refusal.id, reason: refusal.reason });
+  this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason: refusal.reason });
+  this.send({ to: sender, act: 'inform', subject: `Done held on ${refusal.id}: send the typed tokens`, body: `${refusal.reason}\n${PIECE_HOLD_NOTE}` }, 'harness');
+  this.holdDoneForPiece(refusal.id, 'tokens', { from: sender, full, archived });
+  renameSync(full, archived);
+  return true;
+}
+
+
+
+/** A newer done replaced an earlier held one: say so on the card, so a reader sees which done the replay used. A note that cannot be written never blocks the hold. */
+export function noteSupersededHeldDone(this: HiveManager, cardId: string, from: string, why: string): void {
+  try {
+    this.appendCardNote(cardId, `A newer done from ${from} replaced an earlier held done (${why}); only the newer one is replayed.`);
+  } catch (e) {
+    console.error(`[held-done] could not note the superseded done on ${cardId}:`, e);
+  }
+}
+
+
+
+/** The done is held for `cardId`'s missing piece; a newer done for the card replaces the one held. */
+export function holdDoneForPiece(this: HiveManager, cardId: string, piece: PieceHeldDone['piece'], done: HeldDone, head?: string): void {
+  this.loadPieceHeldDones();
+  const prior = this.pieceHeldDones.get(cardId);
+  if (prior) this.appendLog({ kind: 'held-done-superseded', id: cardId, from: prior.from, file: prior.archived });
+  if (prior) this.noteSupersededHeldDone(cardId, prior.from, `waiting on ${prior.piece}`);
+  this.pieceHeldDones.set(cardId, { ...done, piece, head });
+  this.savePieceHeldDones();
+  // A resent done on the same piece replaces the held one: the card already says it waits, so it is noted once.
+  if (prior?.piece !== piece) try { this.appendCardNote(cardId, `done held: waiting on ${PIECE_LABEL[piece]} from ${done.from}; replays itself when it lands`); } catch { /* the hold stands; the worker mail says it */ }
+}
+
+
+
+/** The worker was told not to resend a held done, so the holds outlive a Camp restart. */
+export function pieceHeldFile(this: HiveManager): string | null {
+  const root = this.root();
+  return root ? join(root, 'held-dones.json') : null;
+}
+
+
+
+export function loadPieceHeldDones(this: HiveManager): void {
+  if (this.pieceHeldLoaded) return;
+  this.pieceHeldLoaded = true;
+  const file = this.pieceHeldFile();
+  if (!file || !existsSync(file)) return;
+  try {
+    const saved = JSON.parse(readFileSync(file, 'utf8')) as Record<string, PieceHeldDone>;
+    for (const [cardId, held] of Object.entries(saved)) if (!this.pieceHeldDones.has(cardId)) this.pieceHeldDones.set(cardId, held);
+  } catch (e) {
+    this.appendLog({ kind: 'held-done-load-failed', file, reason: String(e) });
+  }
+}
+
+
+
+export function savePieceHeldDones(this: HiveManager): void {
+  const file = this.pieceHeldFile();
+  if (file) this.atomicWriteJson(file, Object.fromEntries(this.pieceHeldDones));
+}
+
+
+
+/** The live head of the work a card's done reports (shared with the status send-back in taskPatch). */
+export function cardWorkHead(this: HiveManager, card: HiveTask): string | undefined {
+  return sentBackWorkHead(card as unknown as Record<string, unknown>, (w, b) => this.worktreeHead(w, b)) ?? this.reviewMergeInfo(card).head;
+}
+
+
+
+/** Whether `head` is `sent` or an ancestor of it in the repo at `worktree`. */
+export function headAtOrBefore(this: HiveManager, worktree: string, head: string, sent: string): boolean {
+  if (head === sent) return true;
+  return this.gitRead(worktree, ['merge-base', '--is-ancestor', head, sent]).status === 0;
+}
+
+
+
+/** Card 2450: a worker's done at a head the Boss or reviewer already sent back (or an ancestor of it) cites no new
+ *  commits, so it is refused, not merged, with one mail naming the send-back. True when it refused the done. */
+export function refuseDoneAtSentBackWorkHead(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean {
+  const sender = msg.from;
+  const reg = this.registry();
+  if (sender === reg.godId || reg.agents[sender]?.isGod || msg.act !== 'done') return false;
+  this.openLedgerBatch();
+  const godId = reg.godId ?? 'god';
+  if (typeof msg.to !== 'string' || !isBossMailTarget(msg.to, godId)) return false;
+  const r = resolveDoneCardCached(sender, msg as Parameters<typeof resolveDoneCardCached>[1], this.ledgerBatch?.tasks ?? [], this.wakeCardsForDone(sender, msg, writtenAtMs));
+  const card = r.card as unknown as HiveTask | undefined;
+  const sent = card?.sentBackHead;
+  if (!card || !sent || card.merge === false || card.status === 'done') return false;
+  // A card with no testsReady/approveAction worktree still has its branch: find its worktree (or the repo) from that.
+  const recorded = card.testsReady?.worktree ?? (card.approveAction as { worktree?: unknown } | undefined)?.worktree;
+  const info = typeof recorded === 'string' ? {} : this.reviewMergeInfo(card);
+  const worktree = typeof recorded === 'string' ? recorded : info.worktree ?? info.repo;
+  if (!worktree) return false;
+  const recordedBranch = card.testsReady?.branch ?? (card.approveAction as { branch?: unknown } | undefined)?.branch;
+  const head = typeof recorded === 'string' ? this.worktreeHead(worktree, typeof recordedBranch === 'string' ? recordedBranch : undefined) : info.head ?? this.worktreeHead(worktree);
+  if (!head || !this.headAtOrBefore(worktree, head, sent.head)) return false;
+  const id = String(card.id);
+  const reason = `card ${id}: this head was sent back at ${sent.at}; send a done with the fixes. This done cites no commit past ${sent.head.slice(0, 9)}, so nothing was merged and the Boss was not told.`;
+  this.appendLog({ kind: 'done-refused-sent-back', from: sender, id, head, sentBackHead: sent.head, sentBackAt: sent.at, reason });
+  this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason });
+  this.send({ to: sender, act: 'inform', subject: `Done refused on ${id}: head was sent back`, body: reason }, 'harness');
+  renameSync(full, archived);
+  return true;
+}
+
+
+
+/**
+ * A done at the testsReady head while the tests-to-implement checkpoint has not settled: the card is still on its
+ * tests step, so no review opens on a red-by-design head. Mirrors the checkpoint's own eligibility, and lets through
+ * the cases it settles without a restart (all steps uncovered, the head commit holds the fix), whose done must route.
+ */
+export function refuseDoneAtTestsStep(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean {
+  const sender = msg.from;
+  const reg = this.registry();
+  const agent = reg.agents[sender];
+  if (sender === reg.godId || agent?.isGod || isTestsOnlyRole(agent?.role) || msg.act !== 'done') return false;
+  if (!this.ledgerBatch) {
+    const ledger = this.readLedger();
+    if (ledger) this.ledgerBatch = { tasks: structuredClone(ledger), dirty: false, source: ledger };
+  }
+  const godId = reg.godId ?? 'god';
+  if (typeof msg.to !== 'string' || !isBossMailTarget(msg.to, godId)) return false;
+  const r = resolveDoneCardCached(sender, msg as Parameters<typeof resolveDoneCardCached>[1], this.ledgerBatch?.tasks ?? [], this.wakeCardsForDone(sender, msg, writtenAtMs));
+  const card = r.card as unknown as HiveTask | undefined;
+  const ready = card?.testsReady;
+  if (!card || !ready || card.status === 'done' || card.merge === false) return false;
+  if (ready.then !== 'implement' || card.testsCheckpoint !== undefined || card.assignee !== sender) return false;
+  if (isCoverageCard(card as unknown as StepsCard) || coversNoStep(card as unknown as StepsCard, ready)) return false;
+  const head = this.worktreeHead(ready.worktree);
+  if (!head || head !== ready.head) return false;
+  const changed = this.gitRead(ready.worktree, ['diff', '--name-only', head + '^', head]);
+  if (changed.status !== 0 || !onlyTestFiles(changed.stdout.split('\n').map((l) => l.trim()).filter(Boolean))) return false;
+  const id = card.id;
+  const reason = `card ${id}: this done is refused because the card is still on its tests step (testsReady head ${head.slice(0, 8)}, checkpoint not settled), so no review opens on the failing tests. The checkpoint restarts you for the implement step; if it settles with no restart, send your done again.`;
+  this.appendLog({ kind: 'done-refused-tests-step', from: sender, id, head });
+  this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason });
+  const replayed = this.pieceReplayedFiles.delete(full);
+  if (!replayed) this.send({ to: sender, act: 'inform', subject: `Done refused on ${id}: still on the tests step`, body: reason }, 'harness');
+  renameSync(full, archived);
+  return true;
+}
+
+
+
+export function worktreeHead(this: HiveManager, worktree: string, branch?: string): string | undefined {
+  const r = this.gitRead(worktree, ['rev-parse', branch ? 'refs/heads/' + branch : 'HEAD']);
+  return r.status === 0 ? r.stdout.trim() : undefined;
+}
+
+
+
+/** Whether the piece a held done waits for is on the card now. A typecheck hold re-runs the check only on a new worktree head. */
+export function pieceLanded(this: HiveManager, held: PieceHeldDone, card: HiveTask, ledger: readonly unknown[]): boolean {
+  const godId = this.registry().godId ?? 'god';
+  const probe = { act: 'done', to: godId, subject: '', cardId: card.id };
+  const isBossTarget = (to: string): boolean => isBossMailTarget(to, godId);
+  if (held.piece === 'tokens') return !doneTokensRefusal(held.from, probe, ledger, isBossTarget, []);
+  if (held.piece === 'testsReady') return !doneTestsReadyRefusal(held.from, probe, ledger, isBossTarget, []);
+  const worktree = card.testsReady?.worktree;
+  if (typeof worktree !== 'string') return true;
+  const head = this.worktreeHead(worktree);
+  if (!head || head === held.head) return false;
+  const verdict = this.doneTypechecks.take(worktree, head);
+  if (verdict.pending) return false;
+  held.head = head;
+  return !verdict.refusal;
+}
+
+
+
+/** Card 2186: put back every held done whose piece has landed, as if the worker had just sent it. Returns how many. */
+export function replayPieceHeldDones(this: HiveManager): number {
+  this.loadPieceHeldDones();
+  if (!this.pieceHeldDones.size) return 0;
+  const ledger = this.readLedger();
+  if (!ledger) return 0;
+  let replayed = 0;
+  const before = this.pieceHeldDones.size;
+  for (const [cardId, held] of [...this.pieceHeldDones]) {
+    const card = cardWithId(ledger, cardId) as HiveTask | undefined;
+    if (!card || card.status === 'done' || card.merge === false) {
+      this.pieceHeldDones.delete(cardId);
+      this.appendLog({ kind: 'held-done-piece-dropped', id: cardId, from: held.from, file: held.archived });
+      continue;
+    }
+    // The head read runs as a child; an unchanged answer starts no extra pass (the interval's next pass reads it).
+    let landed = false as boolean;
+    if (this.gitPends(this.heldReadsSince, () => { landed = this.pieceLanded(held, card, ledger); }, false) || !landed) continue;
+    this.pieceHeldDones.delete(cardId);
+    try {
+      renameSync(held.archived, held.full);
+    } catch (e) {
+      this.appendLog({ kind: 'held-done-replay-failed', id: cardId, from: held.from, file: held.archived, reason: String(e) });
+      continue;
+    }
+    this.pieceReplayedFiles.add(held.full);
+    this.appendLog({ kind: 'held-done-piece-replayed', id: cardId, from: held.from, piece: held.piece });
+    try { this.appendCardNote(cardId, `held done replayed: ${PIECE_LABEL[held.piece]} landed`); } catch { /* the replayed done carries on */ }
+    replayed++;
+  }
+  if (this.pieceHeldDones.size !== before) this.savePieceHeldDones();
+  return replayed;
+}
+
+
+
+/** A worker's done to the Boss that matches none of its cards (no typed cardId, no card id in its subject, no wake card),
+ *  or points to two different cards (its branch or card number against the card it would bind, card 2398), is refused
+ *  back to the worker at once, naming the fix: the done is not routed, the card is not parked, nothing merges.
+ *  A sender with no open card has nothing to match, so its done is routed as before. True when it refused the done. */
+/** A done from the worker a send-back took a pool card from (card 2409) is refused: the card went back to the pool
+ *  and its fixes are the next holder's. True when it refused the done. */
+export function refuseDoneOnRequeuedCard(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, full: string, archived: string): boolean {
+  const sender = msg.from;
+  if (msg.act !== 'done') return false;
+  const tasks = (this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[];
+  const typed = doneTypedCardId(msg);
+  const subject = typeof msg.subject === 'string' ? msg.subject : '';
+  const card = (cardsRequeuedFrom(tasks, sender) as readonly unknown[] as readonly HiveTask[]).find((t) => t.assignee !== sender && t.status !== 'done'
+    && (typed !== undefined ? t.id === typed : mentionsCardId(subject, t.id)));
+  if (!card) return false;
+  const holder = card.assignee ? `${card.assignee} holds it now` : 'no worker has claimed it yet';
+  const reason = `card ${card.id} went back to the pool on a send-back and is no longer yours (${holder}); the fixes are in its brief for whoever holds it, so drop this done`;
+  this.appendLog({ kind: 'done-refused-requeued', from: sender, id: card.id, reason });
+  this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason });
+  this.send({ to: sender, act: 'inform', subject: `Done refused on ${card.id}: the card went back to the pool`, body: reason }, 'harness');
+  renameSync(full, archived);
+  return true;
+}
+
+
+
+export function refuseDoneWithoutCard(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean {
+  const sender = msg.from;
+  const reg = this.registry();
+  if (sender === reg.godId || reg.agents[sender]?.isGod || msg.act !== 'done') return false;
+  this.openLedgerBatch();
+  const godId = reg.godId ?? 'god';
+  const isBossTarget = (to: string): boolean => isBossMailTarget(to, godId);
+  if (typeof msg.to !== 'string' || !isBossTarget(msg.to)) return false;
+  const tasks = this.ledgerBatch?.tasks ?? [];
+  if (!cardsAssignedTo(tasks, sender).some((t) => t.status === 'todo' || t.status === 'doing')) return false;
+  const r = resolveDoneCardCached(sender, msg as Parameters<typeof resolveDoneCardCached>[1], tasks, this.wakeCardsForDone(sender, msg, writtenAtMs));
+  if (r.card) return false;
+  const conflict = 'conflict' in r && r.conflict === true;
+  this.appendLog({ kind: 'done-refused-no-card', from: sender, reason: r.reason, ...(conflict ? { conflict } : {}) });
+  this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason: r.reason });
+  this.send({ to: sender, act: 'inform', subject: conflict ? 'Done refused: it points to two different cards' : 'Done refused: it names no card', body: r.reason }, 'harness');
+  renameSync(full, archived);
+  return true;
+}
+
+
+
+/** Card 2345: a worker's done saying "landed at <sha>", where <sha> is on the card's target branch, closes the card as landed:
+ *  the card gets merge: false, which every later done check (tests-first, typecheck, tokens, merge) already skips, so the done
+ *  reaches the Boss instead of being held behind a testsReady the base check refused. An unverifiable claim changes nothing. */
+export function markLandedDone(this: HiveManager, msg: HiveMessage, writtenAtMs: number): void {
+  const sha = msg.act === 'done' ? landedClaim(msg) : undefined;
+  if (!sha) return;
+  const reg = this.registry();
+  if (msg.from === reg.godId || reg.agents[msg.from]?.isGod || typeof msg.to !== 'string' || !isBossMailTarget(msg.to, reg.godId ?? 'god')) return;
+  const tasks = this.ledgerBatch?.tasks ?? this.readLedger() ?? [];
+  const card = resolveDoneCardCached(msg.from, msg as Parameters<typeof resolveDoneCardCached>[1], tasks, this.wakeCardsForDone(msg.from, msg, writtenAtMs)).card as unknown as HiveTask | undefined;
+  if (!card || card.status === 'done' || card.merge === false) return;
+  const kind = resolveRepoKind(card as unknown as Record<string, unknown>, '');
+  const repo = kind ? this.ffRepoDeps()?.repos?.[kind] : undefined;
+  if (!kind || !repo) return;
+  const r = spawnSync('git', ['-C', repo, 'merge-base', '--is-ancestor', sha, `refs/heads/${targetBranch(kind)}`], { encoding: 'utf8' });
+  if (r.status !== 0) return;
+  // The claimed commit must name this card: a sha that is merely on the base closes nothing.
+  const body = spawnSync('git', ['-C', repo, 'log', '-1', '--format=%B', sha], { encoding: 'utf8' });
+  if (body.status !== 0 || !messageNamesCard(body.stdout, card.id)) return;
+  this.patchTask(card.id, { merge: false } as Partial<Omit<HiveTask, 'id'>>);
+  this.appendLog({ kind: 'done-landed', id: card.id, from: msg.from, sha });
+}
+
+
+
+/** A worker's done while its testsReady is still being run against the merge base is held; the harness delivers it when the check settles (card 2050). */
+export function refuseDoneDuringBaseCheck(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, full: string, archived: string): boolean {
+  // Card 2762: only the card the done names is held; a check hung on one card must not hold the worker's other cards.
+  const cardId = msg.cardId;
+  const hold = cardId ? this.baseCheckHold(msg.from, cardId) : null;
+  if (!hold || !cardId) return false;
+  const before = this.heldDones.get(cardId) ?? [];
+  const repeat = before.some((h) => h.from === msg.from);
+  this.heldDones.set(cardId, [...before, { from: msg.from, full, archived }]);
+  const body = `Your done on ${cardId} is held, not lost: its testsReady is still being run against the merge base. The harness delivers this done itself when the check settles red on an open card, so send nothing more for it. If the tests pass on the base you get "testsReady refused on ${cardId}" and the done is dropped.`;
+  this.appendLog({ kind: 'done-held-base-check', from: msg.from, id: cardId, ...(repeat ? { repeat } : {}) });
+  this.writeEditReceipt(msg.from, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: true, id: cardId, note: body });
+  const replayed = this.pieceReplayedFiles.delete(full);
+  if (!replayed && !repeat) this.send({ to: msg.from, act: 'inform', subject: `Done held on ${cardId}: testsReady is being checked against the merge base`, body }, 'harness');
+  renameSync(full, archived);
+  return true;
+}
+
+
+
+/** A worker's done on a card with a tests step and no testsReady is refused back to the worker at once: the done is
+ *  not routed to the Boss, the card is not parked, nothing merges. True when it refused the done. */
+export function refuseDoneWithoutTestsReady(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean {
+  const sender = msg.from;
+  const reg = this.registry();
+  if (sender === reg.godId || reg.agents[sender]?.isGod) return false;
+  this.openLedgerBatch();
+  const godId = reg.godId ?? 'god';
+  const isBossTarget = (to: string): boolean => isBossMailTarget(to, godId);
+  const refusal = doneTestsReadyRefusal(sender, msg, this.ledgerBatch?.tasks ?? [], isBossTarget, this.wakeCardsForDone(sender, msg, writtenAtMs));
+  if (!refusal) return false;
+  this.appendLog({ kind: 'done-refused-tests-ready', from: sender, id: refusal.id, reason: refusal.reason });
+  this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason: refusal.reason });
+  this.send({ to: sender, act: 'inform', subject: `Done held on ${refusal.id}: send testsReady`, body: `${refusal.reason}\n${PIECE_HOLD_NOTE}` }, 'harness');
+  this.holdDoneForPiece(refusal.id, 'testsReady', { from: sender, full, archived });
+  renameSync(full, archived);
+  return true;
+}
+
+
+
+/** A worker's done on a card whose declared worktree does not typecheck is refused back to the worker at once, with the
+ *  tsc output: the done is not routed to the Boss, the card is not parked, nothing merges. True when it refused the done. */
+export function refuseDoneOnTypeError(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean | 'pending' {
+  const sender = msg.from;
+  const reg = this.registry();
+  if (sender === reg.godId || reg.agents[sender]?.isGod || msg.act !== 'done') return false;
+  this.openLedgerBatch();
+  const godId = reg.godId ?? 'god';
+  const isBossTarget = (to: string): boolean => isBossMailTarget(to, godId);
+  if (typeof msg.to !== 'string' || !isBossTarget(msg.to)) return false;
+  const r = resolveDoneCardCached(sender, msg as Parameters<typeof resolveDoneCardCached>[1], this.ledgerBatch?.tasks ?? [], this.wakeCardsForDone(sender, msg, writtenAtMs));
+  if (!r.card || r.card.merge === false || r.card.status === 'done') return false;
+  const worktree = (r.card.testsReady as { worktree?: unknown } | undefined)?.worktree;
+  if (typeof worktree !== 'string') return false;
+  const head = this.worktreeHead(worktree);
+  const verdict = this.doneTypechecks.take(worktree, head ?? '');
+  if (verdict.pending) { this.typecheckWaits.set(full, { worktree, head: head ?? '' }); return 'pending'; }
+  this.typecheckWaits.delete(full);
+  const detail = verdict.refusal;
+  if (!detail) return false;
+  const id = String(r.card.id);
+  const reason = `card ${id}: this done is refused because the worktree ${worktree} does not typecheck, so nothing was merged or parked and the Boss was not told. Fix the type errors and commit.\n${detail}\n${PIECE_HOLD_NOTE}`;
+  this.appendLog({ kind: 'done-refused-typecheck', from: sender, id, reason });
+  this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason });
+  this.send({ to: sender, act: 'inform', subject: `Done held on ${id}: typecheck fails`, body: reason }, 'harness');
+  this.holdDoneForPiece(id, 'typecheck', { from: sender, full, archived }, head);
+  renameSync(full, archived);
+  return true;
+}
+
+
+
+/** The base check settled: the card loses its harness-check wait before the checkpoint reads it. */
+export function endBaseCheck(this: HiveManager, cardId: string): void {
+  this.redOnBasePending.delete(cardId);
+  this.patchTask(cardId, { baseCheck: undefined });
+}
+
+
+
+/** At a Camp start no base check is running, so a baseCheck left by the last run would hold its card forever. */
+export function clearStaleBaseChecks(this: HiveManager): string[] {
+  const ledger = this.readLedger() as HiveTask[] | null;
+  if (!ledger) return [];
+  const stale = ledger.filter((t) => t?.baseCheck && !this.redOnBasePending.has(t.id)).map((t) => t.id);
+  if (!stale.length) return [];
+  const ids = new Set(stale);
+  if (!this.writeTasks(ledger.map((t) => (ids.has(t?.id) ? { ...t, baseCheck: undefined } : t)))) return [];
+  this.appendLog({ kind: 'base-check-cleared', cards: stale });
+  return stale;
+}
+
+
+
+/** Card 2182: the Boss's reviewPassed names the tip of a card whose done is held awaiting that review: the done goes through the
+ *  merge path again as if the worker had resent it, so the Boss and the worker send nothing more. A reviewPassed at another head leaves it held. */
+export function replayReviewHeldDone(this: HiveManager, cardId: string): void {
+  const held = this.reviewHeldDones.get(cardId);
+  if (!held) return;
+  const card = (this.ledgerBatch?.tasks ?? this.readLedger() ?? []).find((t) => (t as HiveTask | null)?.id === cardId) as HiveTask | undefined;
+  if (!card || card.status === 'done' || !cardReviewPassedAtTip(card as unknown as Record<string, unknown>, this.ffRepoDeps())) return;
+  this.reviewHeldDones.delete(cardId);
+  try {
+    renameSync(held.archived, held.full);
+  } catch (e) {
+    this.appendLog({ kind: 'review-held-done-replay-failed', id: cardId, from: held.from, file: held.archived, reason: String(e) });
+    return;
+  }
+  this.replayedReviewDones.add(cardId);
+  this.appendLog({ kind: 'review-held-done-replayed', id: cardId, from: held.from });
+  setTimeout(() => this.routeOnce(), 0);
+}
+
+
+
+/** Card 2090 / held-done-autoaccept: the done held for a card is taken off the hold. */
+export function takeHeldDones(this: HiveManager, cardId: string): HeldDone[] {
+  const held = this.heldDones.get(cardId) ?? [];
+  this.heldDones.delete(cardId);
+  return held;
+}
+
+
+
+/** Card held-done-autoaccept: a done held during a base check is replayed as if it had just arrived when the check settles on a card still open at the same testsReady head. Only the newest held done for the card is replayed; the others stay archived. Otherwise it is dropped and its sender is mailed why. A green verdict that refused the testsReady drops them (see checkRedOnBase). `card` is undefined when the card is not on the board and null when the ledger could not be read. */
+export function replayHeldDones(this: HiveManager, held: HeldDone[], cardId: string, card: HiveTask | undefined | null, head: string): void {
+  if (held.length === 0) return;
+  const headChanged = (card?.testsReady as { head?: unknown } | undefined)?.head !== head;
+  if (card && card.status !== 'done' && !headChanged) {
+    const stale = held.filter((h) => card.assignee !== h.from);
+    if (stale.length > 0) {
+      this.dropHeldDones(stale, cardId, 'the card was reassigned while the check ran');
+      held = held.filter((h) => !stale.includes(h));
+      if (held.length === 0) return;
+    }
+    // Newest first: a rename that fails falls through to the next older done.
+    for (let i = held.length - 1; i >= 0; i--) {
+      const cand = held[i];
+      try {
+        renameSync(cand.archived, cand.full);
+      } catch (e) {
+        this.appendLog({ kind: 'held-done-replay-failed', id: cardId, from: cand.from, file: cand.archived, reason: String(e) });
+        console.error(`[held-done] could not replay the done for ${cardId} from ${cand.archived}:`, e);
+        continue;
+      }
+      for (const older of held.slice(0, i)) {
+        this.appendLog({ kind: 'held-done-superseded', id: cardId, from: older.from, file: older.archived });
+        this.noteSupersededHeldDone(cardId, older.from, 'held during a base check');
+      }
+      this.routeOnce();
+      return;
+    }
+    this.dropHeldDones(held, cardId, 'the held done could not be restored');
+    return;
+  }
+  const why = card === null ? 'the ledger could not be read' : !card ? 'the card is not on the board' : card.status === 'done' ? 'the card is done' : 'its testsReady changed while the check ran';
+  this.dropHeldDones(held, cardId, why);
+}
+
+
+
+/** Card held-done-autoaccept: the held dones of a card are dropped and each sender is mailed the reason once. */
+export function dropHeldDones(this: HiveManager, held: HeldDone[], cardId: string, why: string): void {
+  for (const from of new Set(held.map((h) => h.from))) {
+    this.send({ to: from, act: 'inform', subject: `held done dropped on ${cardId}: ${why}`, body: `Your done for ${cardId} was held while its testsReady was checked against the merge base, and the harness did not apply it: ${why}. Send done for ${cardId} again only if the card still needs it.` }, 'harness');
+  }
+}

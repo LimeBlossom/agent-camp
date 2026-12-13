@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { createAgentPicker, claudeFallback } = loadTs('src/main/agentPick.ts');
 const { HARD_MODEL_WAIT, cardWalkFields, resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 const { hardStepEntry, hardStepEntryHasRoom } = loadTs('src/main/tierPick.ts');
@@ -146,7 +147,7 @@ test('hard restart walks top after escalation, falls to strong, then waits for e
 });
 
 function mainFunction(name, bindings, extra = []) {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const source = indexSource();
   const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
   const functions = [name, ...extra].map((id) => (
     ast.statements.find((n) => ts.isFunctionDeclaration(n) && n.name?.text === id).getText(ast)

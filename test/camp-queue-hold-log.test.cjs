@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { QUEUE_HOLDS, queueHoldChanges, queueHoldLogEntry } = loadTs('src/shared/queueHold.ts');
 const { terminalAutomationBlock } = loadTs('src/renderer/src/components/terminalAutomation.ts');
@@ -52,6 +53,6 @@ test('the drain reports the specific terminal block and main appends hold transi
   assert.match(hive, /queueHoldChanges\(/);
   assert.match(hive, /hiveQueueHold\(/);
   assert.match(read('src/preload/index.ts'), /hiveQueueHold:[^\n]*'hive:queueHold'/);
-  const main = read('src/main/index.ts');
+  const main = indexSource();
   assert.match(main, /ipcMain\.handle\('hive:queueHold'[\s\S]{0,300}queueHoldLogEntry\([\s\S]{0,200}hive\.appendLog/);
 });

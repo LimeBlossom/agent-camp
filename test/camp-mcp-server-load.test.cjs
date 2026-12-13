@@ -285,3 +285,24 @@ test('built campMcpServer.js checks in for the Boss on initialize', async () => 
   assert.equal(rec.agentId, 'god-test');
   assert.ok(Date.parse(rec.at) >= before - 1000, `check-in time ${rec.at} predates the session`);
 });
+
+test('built campMcpServer.js lists review_verdict to a Code Reviewer worker and not to other workers', async () => {
+  fs.writeFileSync(path.join(hiveDir, 'registry.json'), JSON.stringify({
+    agents: { 'rev-1': { role: 'Code Reviewer' }, w1: { role: 'Developer' } }
+  }), 'utf8');
+  const namesFor = async (agentId) => {
+    const res = await runMcpSession(process.execPath, [builtServerPath],
+      { ...process.env, HIVE_ROOT: hiveDir, AGENT_ID: agentId, CAMP_ROLE: 'worker' },
+      [{ id: 1, method: 'initialize', params: {} }, { id: 2, method: 'tools/list', params: {} }]);
+    assert.equal(res.code, 0, res.stderr);
+    return res.responses.find((r) => r.id === 2).result.tools.map((t) => t.name);
+  };
+  const reviewer = await namesFor('rev-1');
+  const plain = await namesFor('w1');
+  const unregistered = await namesFor('nobody');
+  assert.ok(reviewer.includes('review_verdict'), `reviewer tools: ${reviewer}`);
+  assert.ok(reviewer.includes('finish_card'), 'reviewer keeps the shared worker tools');
+  assert.ok(plain.includes('finish_card'), `worker tools: ${plain}`);
+  assert.ok(!plain.includes('review_verdict'), 'non-reviewer worker must not see review_verdict');
+  assert.ok(!unregistered.includes('review_verdict'), 'unregistered worker must not see review_verdict');
+});

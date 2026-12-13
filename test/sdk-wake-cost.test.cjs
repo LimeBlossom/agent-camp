@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
 const { AgentSdkScheduler } = loadTs('src/main/agentSdkScheduler.ts');
@@ -132,7 +133,7 @@ test('SdkCostTotals ignores bad figures and loads lazily', () => {
 });
 
 test('the app persists the worker totals to the hive scratch folder and hands them to the scheduler', () => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   assert.match(src, /agent-sdk-cost-totals\.json/);
   assert.match(src, /costs: sdkCostTotals/);
 });

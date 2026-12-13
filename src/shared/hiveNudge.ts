@@ -66,12 +66,8 @@ export function inboxNudgeText(ids: string[], recipient: 'worker' | 'boss' = 'wo
   const fyi = recipient === 'boss' ? digestBlock(digest) : '';
   const named = ids.length ? ` — at least: ${ids.join(', ')}` : '';
   if (closing) return `${NUDGE_HEAD}${named}. ${recipient === 'boss' ? BOSS_CLOSING : WORKER_CLOSING}${fyi}`;
-  // The boss IS god: telling it to "message god" told it to message itself. Its
-  // escalation goes to the human instead.
-  const escalate = recipient === 'boss'
-    ? 'only ask the human (the ASK ME board) if you genuinely need a decision'
-    : 'only message the Boss ("to":"boss") if you genuinely need a decision';
-  return `${NUDGE_HEAD}${named}. Read your inbox, act on what is pending there, and file routine messages with \`hive-ack <id>...\`. An action-required notice needs \`hive-ack <id> --action "recorded action or tracked recovery"\`. Your inbox directory is authoritative: work everything still pending in it, and if a named id is already in inbox/.done/ you handled it on an earlier turn and can ignore that one. Act autonomously; ${escalate}.${fyi}`;
+  // The standing rules (ack usage, autonomy, escalation) live in the protocol files read at session start.
+  return `${NUDGE_HEAD}${named}. Work what is pending; ack per PROTOCOL.md.${fyi}`;
 }
 
 /**

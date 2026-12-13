@@ -24,6 +24,9 @@ const DIFF_CAP_CHARS = 400_000;
 const RECENT_REVIEWS_KEPT = 40;
 const FINDING_TEXT_CAP = 600;
 const RECENT_LINES_REPORTED = 10;
+/** A run Camp refused before it started (ledger spent, no key): creditsJob answers with this prefix. */
+const REFUSED_PATTERN = /^\s*refused\b/i;
+const INFRA_REASON_CAP = 200;
 const BILLING_PATTERN = /billing_error|credit balance|insufficient[_ ]credit/i;
 
 /** card: the card's brief (reviewCardBrief), so the reviewer can check each step against its tests. */
@@ -45,6 +48,7 @@ export function reviewCardBrief(card: (StepsCard & { id?: unknown; title?: unkno
     ...(result ? ['', '## Result', result] : [])].join('\n');
 }
 import { playerTextFinding } from './playerTextInspiration';
+import { NO_ENGINE_REASON } from './reviewRoute';
 export interface MergeReviewRecord { repo: string; head: string; at: number; ok: boolean; findings: number; costUsd: number; turns: number }
 export interface MergeReviewState {
   lastReviewed?: Record<string, string>;
@@ -64,9 +68,11 @@ export interface MergeReviewDeps {
   enabled: () => boolean;
   now: () => number;
   git: (cwd: string, args: string[]) => string;
-  runReview: (job: MergeReviewJob) => Promise<{ ok: boolean; stdout: string }>;
+  runReview: (job: MergeReviewJob) => Promise<{ ok: boolean; stdout: string; creditRefused?: boolean }>;
   /** Why the credit cannot pay for a review now (exhausted, reserved), or null. A refusal skips the review instead of failing it. */
   creditRefusal?: () => string | null;
+  /** Card 5365: a subscription engine that reviews while the credit is refused. engine() is its name, or null when none is available. */
+  fallback?: { engine: () => string | null; run: (job: MergeReviewJob, engine: string) => Promise<{ ok: boolean; stdout: string }> };
   /** Boss mail: each review's findings and the retirement notice. */
   notifyBoss: (subject: string, body: string) => void;
   /** Appends a report to the card's Results tab, where Lime reads it directly. */
@@ -116,10 +122,9 @@ function toItem(f: RawFinding): ReviewItem {
 }
 
 /** The reviewer ends with a fenced json block {"findings":[{"severity":"blocking|non-blocking","text":"..."}]}.
- *  Fails closed: a finding with a missing or unknown severity, an unparseable block, or numbered prose with no
- *  block at all counts as blocking, so a reviewer that drops the field cannot let a defect merge. */
+ *  Fails closed: a finding with a missing or unknown severity or an unparseable block counts as blocking. A review with
+ *  no block at all is a failed review (noBlock), never parsed from prose. */
 const REVIEW_FINDINGS_PREFIX = 'REVIEW_FINDINGS ';
-const NO_DEFECTS_ITEM = /^\d+[.)]\s+no\s+(?:\w+\s+)?(?:defects?|issues?|findings?|bugs?|problems?)\b/i;
 
 /** The SDK's schema-validated findings, a REVIEW_FINDINGS line beside the prose. Authoritative when well formed,
  *  empty list included: the prose then cannot add findings. Undefined (fall back to the prose) when absent or malformed. */
@@ -133,40 +138,29 @@ function structuredItems(stdout: string): ReviewItem[] | undefined {
   } catch { return undefined; }
 }
 
-function parseItems(text: string): ReviewItem[] {
+/** The last fenced json block's findings; undefined when the text has none. Prose is never parsed for findings: a
+ *  numbered line is as likely to be the reviewer's own step summary ("1. Tests: done") as a defect, so a review with
+ *  no block is a reviewer error (parseReview.noBlock), not a verdict. The block is authoritative, empty list included. */
+function parseItems(text: string): ReviewItem[] | undefined {
   const blocks = [...text.matchAll(/```json\s*\n([\s\S]*?)\n\s*```/g)];
   const last = blocks[blocks.length - 1];
-  if (last) {
-    try {
-      const parsed = JSON.parse(last[1]) as { findings?: unknown };
-      if (!Array.isArray(parsed?.findings)) throw new Error('no findings array');
-      const fromBlock: ReviewItem[] = parsed.findings.map(toItem);
-      if (fromBlock.length === 0) {
-        // An empty block beside numbered prose findings is a contradiction: believe the prose.
-        const prose = proseItems(text.slice(0, last.index));
-        if (prose.length > 0) return prose;
-      }
-      return fromBlock;
-    } catch {
-      return [{ text: `Review findings block was not valid JSON: ${text.slice(0, 300)}`, severity: 'blocking' }];
-    }
+  if (!last) return undefined;
+  try {
+    const parsed = JSON.parse(last[1]) as { findings?: unknown };
+    if (!Array.isArray(parsed?.findings)) throw new Error('no findings array');
+    return parsed.findings.map(toItem);
+  } catch {
+    return [{ text: `Review findings block was not valid JSON: ${text.slice(0, 300)}`, severity: 'blocking' }];
   }
-  return proseItems(text);
 }
 
-function proseItems(text: string): ReviewItem[] {
-  const raw: string[] = [];
-  for (const line of text.split('\n')) {
-    if (/^\s*\d+[.)]\s/.test(line)) raw.push(line.trim());
-    else if (raw.length && line.trim() && !/^verdict/i.test(line.trim())) raw[raw.length - 1] += ` ${line.trim()}`;
-  }
-  return raw.filter((t) => !NO_DEFECTS_ITEM.test(t)).map((t) => ({ text: t, severity: 'blocking' as const }));
-}
-
-export function parseReview(stdout: string): { text: string; findings: number; items: ReviewItem[]; costUsd: number; turns: number } {
+/** noBlock: the reviewer wrote prose but no findings block. It carries no findings; callers record the review as failed. */
+export function parseReview(stdout: string): { text: string; findings: number; items: ReviewItem[]; costUsd: number; turns: number; noBlock: boolean } {
   const m = stdout.match(/REVIEW_BEGIN\n([\s\S]*?)\nREVIEW_END/);
   const text = (m?.[1] ?? '').trim();
-  const items = structuredItems(stdout) ?? parseItems(text);
+  const found = structuredItems(stdout) ?? parseItems(text);
+  const noBlock = !found && text !== '';
+  const items = found ?? [];
   const findings = items.length;
   let costUsd = 0, turns = 0;
   for (const line of stdout.split('\n')) {
@@ -177,7 +171,7 @@ export function parseReview(stdout: string): { text: string; findings: number; i
       if (typeof u?.num_turns === 'number') turns += u.num_turns;
     } catch { /* not usage */ }
   }
-  return { text, findings, items, costUsd, turns };
+  return { text, findings, items, costUsd, turns, noBlock };
 }
 
 /** True when a verdict ends a finding's hold: false, fixed, or real, outside the card's scope (outOfScope) and tracked
@@ -194,6 +188,7 @@ const usd = (n: number): string => `$${n.toFixed(2)}`;
 /** What the reviewer knows of one head (see ReviewStatus in approvedMerge). */
 export type HeadReviewStatus =
   | { state: 'clean' | 'pending' | 'none' | 'failed' | 'unavailable' }
+  | { state: 'infra'; reason: string }
   | { state: 'blocking'; blocking: string[] };
 
 export class MergeReviewer {
@@ -202,6 +197,8 @@ export class MergeReviewer {
   private readonly inFlight = new Map<string, ReturnType<MergeReviewer['reviewBranchNow']>>();
   /** Heads whose review ended without a stored record (skipped), so a waiter is not left waiting for one. */
   private readonly skipped = new Set<string>();
+  /** Heads whose last review could not run at all (credit exhausted, refused): no verdict, so never a failed review. */
+  private readonly infra = new Map<string, string>();
 
   /** The review state of `head`: a run in flight is pending; a stored run is clean, failed, or blocking when a blocking
    *  finding of it is unresolved. A finding judged false or fixed, or real, out of scope and on a follow-up
@@ -211,9 +208,11 @@ export class MergeReviewer {
     if (this.inFlight.has(key)) return { state: 'pending' };
     const st = this.deps.loadState();
     const run = [...(st.reviews ?? [])].reverse().find((r) => r.repo === repo && r.head === head);
+    const down = this.infra.get(key);
+    if (down !== undefined) return { state: 'infra', reason: down };
     if (!run) return this.skipped.has(key) ? { state: 'unavailable' } : { state: 'none' };
     // A run that failed while the credit is refused cannot be retried, so it waits on nothing: same as a skip.
-    if (!run.ok) return this.deps.creditRefusal?.() ? { state: 'unavailable' } : { state: 'failed' };
+    if (!run.ok) return this.deps.creditRefusal?.() && !this.deps.fallback?.engine() ? { state: 'unavailable' } : { state: 'failed' };
     const v = this.deps.verdicts();
     const blocking = (st.findingList ?? [])
       .filter((f) => f.repo === repo && f.head === head && f.severity === 'blocking' && !resolvedVerdict(v[f.id]))
@@ -222,6 +221,12 @@ export class MergeReviewer {
   }
 
   constructor(private readonly deps: MergeReviewDeps) {}
+
+  /** Who reviews now: undefined when the credit pays, the fallback engine's name when it is refused, null when it is refused and no engine is available. */
+  private engineFor(): string | null | undefined {
+    if (!this.deps.creditRefusal?.()) return undefined;
+    return (this.deps.fallback && this.deps.fallback.engine()) || null;
+  }
 
   /** Queues a pre-merge review of a branch head; returns typed findings split by severity. Never throws. */
   reviewBranch(opts: { repo: string; branch: string; head: string; base?: string; card?: string; cardId?: string }): ReturnType<MergeReviewer['reviewBranchNow']> {
@@ -242,7 +247,7 @@ export class MergeReviewer {
   }
 
   private async reviewBranchNow(opts: { repo: string; branch: string; head: string; base?: string; card?: string; cardId?: string }): Promise<{
-    ok: boolean; skipped?: boolean; skipReason?: string; infra?: boolean; head: string;
+    ok: boolean; skipped?: boolean; skipReason?: string; infra?: boolean | string; head: string;
     findings: MergeReviewFinding[]; blocking: MergeReviewFinding[]; nonBlocking: MergeReviewFinding[]; text: string;
   }> {
     const d = this.deps;
@@ -267,26 +272,43 @@ export class MergeReviewer {
     let text = '';
     let items: Array<{ text: string; severity: MergeReviewSeverity }> = [];
     let billing = false;
+    let infraWhy = '';
     let commits = '';
     try { commits = d.git(opts.repo, ['log', '--format=%B', `${base}..${opts.head}`]); } catch { /* no commit text: the card alone is checked */ }
     const textFinding = gitFailed ? undefined : playerTextFinding({ repo: opts.repo, diff: preDiff, card: opts.card, commits });
-    if (!gitFailed && d.creditRefusal?.()) {
-      // A failed review holds a non-reviewer card for a hand merge; with no credit there is nothing to judge, so it is a skip.
-      d.log({ kind: 'merge-review-skipped', reason: 'no-credit', repo: opts.repo, head: opts.head, preMerge: true });
+    let engine = this.engineFor();
+    if (!gitFailed && engine === null) {
+      // No credit and no subscription engine: nothing can judge the branch, so it is a loud skip, not a failed review.
+      d.log({ kind: 'merge-review-skipped', level: 'error', reason: NO_ENGINE_REASON, repo: opts.repo, head: opts.head, preMerge: true });
       const found: MergeReviewFinding[] = textFinding ? [{ id: `${opts.head.slice(0, 9)}#1`, repo: opts.repo, head: opts.head, text: textFinding.slice(0, FINDING_TEXT_CAP), severity: 'blocking' }] : [];
       if (found.length) return { ok: true, head: opts.head, findings: found, blocking: found, nonBlocking: [], text: '' };
-      return { ok: true, skipped: true, skipReason: 'no-credit', head: opts.head, findings: [], blocking: [], nonBlocking: [], text: '' };
+      return { ok: true, skipped: true, skipReason: NO_ENGINE_REASON, head: opts.head, findings: [], blocking: [], nonBlocking: [], text: '' };
     }
     try {
       if (gitFailed) throw new Error('diff failed');
       const diff = preDiff.slice(0, DIFF_CAP_CHARS);
-      const out = await d.runReview({ repo: opts.repo, head: opts.head, base, diff, changedFiles, ...(opts.card ? { card: opts.card } : {}), ...(opts.cardId ? { cardId: opts.cardId } : {}) });
+      const job: MergeReviewJob = { repo: opts.repo, head: opts.head, base, diff, changedFiles, ...(opts.card ? { card: opts.card } : {}), ...(opts.cardId ? { cardId: opts.cardId } : {}) };
+      let out: { ok: boolean; stdout: string; creditRefused?: boolean } = engine ? await d.fallback!.run(job, engine) : await d.runReview(job);
+      // Card 1480: the credit reply was a refusal (exit 0, is_error): run it once on the subscription engine.
+      const alt = !engine && out.creditRefused ? d.fallback?.engine() : null;
+      if (alt) { engine = alt; out = await d.fallback!.run(job, alt); }
       const p = parseReview(out.stdout);
-      billing = !out.ok && BILLING_PATTERN.test(out.stdout.replace(/REVIEW_BEGIN\n[\s\S]*?\nREVIEW_END/, ''));
-      Object.assign(rec, { ok: out.ok && !billing && p.text !== '', findings: p.findings, costUsd: p.costUsd, turns: p.turns });
+      billing = !engine && !out.ok && BILLING_PATTERN.test(out.stdout.replace(/REVIEW_BEGIN\n[\s\S]*?\nREVIEW_END/, ''));
+      const bare = out.stdout.replace(/REVIEW_BEGIN\n[\s\S]*?\nREVIEW_END/, '');
+      if (!out.ok && p.turns === 0 && p.text === '') infraWhy = billing ? 'credit exhausted' : REFUSED_PATTERN.test(bare) ? bare.trim().slice(0, INFRA_REASON_CAP) : '';
+      Object.assign(rec, { ok: out.ok && !billing && p.text !== '' && !p.noBlock, findings: p.findings, costUsd: p.costUsd, turns: p.turns });
       text = p.text;
       items = p.items;
     } catch { /* recorded as a failed review below */ }
+    const key = `${opts.repo}\0${opts.head}`;
+    if (infraWhy && !textFinding) {
+      // No engine could run the review: that is no verdict on the branch. Nothing is stored as a failed run,
+      // the reviews are not retired, and the caller holds the merge and asks again later.
+      this.infra.set(key, infraWhy);
+      d.log({ kind: 'merge-review-infra', repo: opts.repo, head: opts.head, reason: infraWhy, preMerge: true });
+      return { ok: false, infra: infraWhy, head: opts.head, findings: [], blocking: [], nonBlocking: [], text: '' };
+    }
+    this.infra.delete(key);
     const author = this.authorFor({ head: opts.head, branch: opts.branch });
     const next = d.loadState();
     next.reviews = [...(next.reviews ?? []), rec].slice(-RECENT_REVIEWS_KEPT);
@@ -302,11 +324,9 @@ export class MergeReviewer {
     if (textFinding) { items = [...items, { text: textFinding, severity: 'blocking' }]; rec.findings++; t.findings++; }
     const fresh: MergeReviewFinding[] = rec.ok || textFinding ? items.map((item, i) => ({ id: `${short}#${i + 1}`, repo: opts.repo, head: opts.head, text: item.text.slice(0, FINDING_TEXT_CAP), severity: item.severity, ...(author ? { author } : {}) })) : [];
     next.findingList = [...(next.findingList ?? []), ...fresh].slice(-FINDINGS_KEPT);
-    if (billing) next.retired = 'billing error: the promo credit looks spent or invalid';
     d.saveState(next);
     try { d.publishFindings(next.findingList ?? []); } catch { /* the scorecard is a convenience */ }
-    d.log({ kind: 'merge-review', repo: opts.repo, head: opts.head, ok: rec.ok, findings: rec.findings, costUsd: rec.costUsd, turns: rec.turns, ...authorFields(author) });
-    if (billing) d.notifyBoss('merge review retired: billing error', `The credits review stopped itself: ${next.retired}. No more reviews will run.`);
+    d.log({ kind: 'merge-review', repo: opts.repo, head: opts.head, ok: rec.ok, findings: rec.findings, costUsd: rec.costUsd, turns: rec.turns, ...(engine ? { engine } : {}), ...authorFields(author) });
     return {
       ok: rec.ok,
       // No verdict (billing, a crash, a timeout, empty output): the review service failed, the branch was not judged.
@@ -341,7 +361,8 @@ export class MergeReviewer {
     const d = this.deps;
     if (!d.enabled() || !d.repos().includes(m.repo)) return;
     if (d.loadState().retired) return;
-    if (d.creditRefusal?.()) { d.log({ kind: 'merge-review-skipped', reason: 'no-credit', repo: m.repo, head: m.head }); return; }
+    let engine = this.engineFor();
+    if (engine === null) { d.log({ kind: 'merge-review-skipped', level: 'error', reason: NO_ENGINE_REASON, repo: m.repo, head: m.head }); return; }
     // The range is this merge only: old target head to new head. The last reviewed tip is not a base; it can
     // belong to an earlier merge and would widen this review to commits it never added.
     const base = m.before ?? `${m.head}~1`;
@@ -364,11 +385,15 @@ export class MergeReviewer {
     try {
       if (gitFailed) throw new Error('diff failed');
       const diff = preDiff.slice(0, DIFF_CAP_CHARS);
-      const out = await d.runReview({ repo: m.repo, head: m.head, base, diff, changedFiles });
+      const job: MergeReviewJob = { repo: m.repo, head: m.head, base, diff, changedFiles };
+      let out: { ok: boolean; stdout: string; creditRefused?: boolean } = engine ? await d.fallback!.run(job, engine) : await d.runReview(job);
+      // Card 1480: the credit reply was a refusal (exit 0, is_error): run it once on the subscription engine.
+      const alt = !engine && out.creditRefused ? d.fallback?.engine() : null;
+      if (alt) { engine = alt; out = await d.fallback!.run(job, alt); }
       const p = parseReview(out.stdout);
       // Only a failed run's own output (never the review prose between the markers) can be a billing error.
-      billing = !out.ok && BILLING_PATTERN.test(out.stdout.replace(/REVIEW_BEGIN\n[\s\S]*?\nREVIEW_END/, ''));
-      Object.assign(rec, { ok: out.ok && !billing && p.text !== '', findings: p.findings, costUsd: p.costUsd, turns: p.turns });
+      billing = !engine && !out.ok && BILLING_PATTERN.test(out.stdout.replace(/REVIEW_BEGIN\n[\s\S]*?\nREVIEW_END/, ''));
+      Object.assign(rec, { ok: out.ok && !billing && p.text !== '' && !p.noBlock, findings: p.findings, costUsd: p.costUsd, turns: p.turns });
       text = p.text;
       items = p.items;
     } catch { /* recorded as a failed review below */ }
@@ -391,11 +416,11 @@ export class MergeReviewer {
     try { d.publishFindings(next.findingList ?? []); } catch { /* the scorecard is a convenience */ }
     let sentBack: readonly string[] = [];
     if (fresh.length) { try { sentBack = d.findingsLanded?.(fresh) ?? []; } catch { /* the card view is a convenience */ } }
-    d.log({ kind: 'merge-review', repo: m.repo, head: m.head, ok: rec.ok, findings: rec.findings, costUsd: rec.costUsd, turns: rec.turns, ...authorFields(author) });
+    d.log({ kind: 'merge-review', repo: m.repo, head: m.head, ok: rec.ok, findings: rec.findings, costUsd: rec.costUsd, turns: rec.turns, ...(engine ? { engine } : {}), ...authorFields(author) });
     if (rec.ok) {
       d.notifyBoss(
         `merge review: ${rec.findings} finding(s) on ${m.head.slice(0, 9)} (${m.repo.split('/').pop()})`,
-        `${text}\n\nFinding ids: ${fresh.map((f) => f.id).join(', ') || 'none'} (set a verdict with tools/merge-review-score.cjs). Cost ${usd(rec.costUsd)}, ${rec.turns} turns. Read-only second opinion; confirm before acting.${sentBack.length ? `\nCamp sent ${sentBack.join(', ')} back to its worker for the blocking finding(s): judge them "fixed" once re-reviewed, no follow-up card.` : ''}`
+        `${text}\n\nFinding ids: ${fresh.map((f) => f.id).join(', ') || 'none'} (the reviewer sets a verdict with its review_verdict camp tool: finding, verdict real|false|fixed|unjudged). Cost ${usd(rec.costUsd)}, ${rec.turns} turns. Read-only second opinion; confirm before acting.${sentBack.length ? `\nCamp sent ${sentBack.join(', ')} back to its worker for the blocking finding(s): judge them "fixed" once re-reviewed, no follow-up card.` : ''}`
       );
     }
     if (billing) d.notifyBoss('merge review retired: billing error', `The credits review stopped itself: ${next.retired}. No more reviews will run.`);

@@ -7,6 +7,7 @@ const { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } = require(
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const {
   LOCAL_MODEL,
@@ -400,7 +401,7 @@ test('todoNudgeText reflects resident session semantics and prepared workspace w
 });
 
 test('main, preload and renderer wire resident residency, fail-closed compaction gate and card prep', () => {
-  const mainSrc = readFileSync(join(root, 'src/main/index.ts'), 'utf8');
+  const mainSrc = indexSource();
   const preloadSrc = readFileSync(join(root, 'src/preload/index.ts'), 'utf8');
   const useHiveSrc = readFileSync(join(root, 'src/renderer/src/hooks/useHive.ts'), 'utf8');
   const docsSrc = readFileSync(join(root, 'docs/per-card-sessions.md'), 'utf8');

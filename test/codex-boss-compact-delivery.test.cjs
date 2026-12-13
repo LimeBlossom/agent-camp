@@ -1,4 +1,5 @@
 'use strict';
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -24,7 +25,7 @@ function compile(source) {
 
 // Execute the Electron registration and the React queue effect with a fake
 // transport, while keeping their actual validation and dispatch logic.
-const main = parse('src/main/index.ts');
+const main = ts.createSourceFile('index.ts', indexSource(), ts.ScriptTarget.Latest, true);
 const statements = main.statements.map((node) => node.getText(main));
 const statement = (prefix) => {
   const match = statements.find((source) => source.startsWith(prefix));

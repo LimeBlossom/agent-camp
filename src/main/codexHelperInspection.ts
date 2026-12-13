@@ -24,7 +24,7 @@ export function codexInspectionConfig(modelCatalog: string): string[] {
 }
 
 export const CODEX_INSPECTION_VERSION = 'codex-cli 0.172.0';
-export const CODEX_INSPECTION_MODELS = ['gpt-6.2-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] as readonly string[];
+export const CODEX_INSPECTION_MODELS = ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-6.1-terra', 'gpt-6-luna'] as readonly string[];
 const IO_TIMEOUT_MS = 25 * 60_000;
 const MAX_FILE_BYTES = 128 * 1024;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;

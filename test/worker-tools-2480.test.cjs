@@ -13,6 +13,7 @@ const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
+const { TESTS_READY_EVIDENCE_MAX_CHARS } = loadTs('src/shared/closeFields.ts');
 const { finishCard, patchMyCard, informTool, handleWorkerToolCall, WORKER_MCP_TOOLS } = loadTs('src/main/workerTools.ts');
 const { taskPatchHowTo } = loadTs('src/main/taskPatch.ts');
 const { todoNudgeText, WAITING_CARD_LINE } = loadTs('src/main/todoNudge.ts');
@@ -53,7 +54,7 @@ function rig(t) {
   t.after(() => clearInterval(timer));
   const ctx = { hiveRoot: root, agentId: AGENT, cwd: repo };
   const files = () => fs.readdirSync(outbox).filter((f) => f.endsWith('.json'));
-  return { root, outbox, inbox, repo, ctx, seen, files };
+  return { root, outbox, inbox, repo, ctx, seen, files, stopHarness: () => clearInterval(timer) };
 }
 
 test('finish_card for card B from a worktree on card A branch refuses and sends nothing', async (t) => {
@@ -134,7 +135,7 @@ test('finish_card refuses a card that is not the worker\'s own', async (t) => {
 
 test('finish_card stops before the done when the harness refuses the brief patch', async (t) => {
   const r = rig(t);
-  r.outbox && fs.writeFileSync(path.join(r.outbox, '.receipts', 'never.json'), '{}');
+  r.stopHarness();
   const harness = setInterval(() => {
     for (const f of fs.readdirSync(r.outbox).filter((n) => n.includes('patch-'))) {
       const p = path.join(r.outbox, f);
@@ -236,4 +237,49 @@ test('call counts add across a card\'s sessions and a run with none adds nothing
   m = closeSessionRuns(m, 'b', 'z');
   assert.equal(cardCallCount(m), 5);
   assert.doesNotMatch(workedByLine(closeSessionRuns(runs, 'a', 'z')), /model calls/);
+});
+
+test('finish_card survives a tree with more than 10k deleted tracked files (git status output over 1 MiB)', async (t) => {
+  const r = rig(t);
+  const dir = path.join(r.repo, 'pack');
+  fs.mkdirSync(dir);
+  for (let i = 0; i < 11000; i++) fs.writeFileSync(path.join(dir, 'a-long-asset-name-padding-to-fill-the-buffer-'.repeat(3) + i + '.meta'), 'm');
+  git(r.repo, 'add', '.');
+  git(r.repo, 'commit', '-q', '-m', 'pack');
+  rmTree(dir);
+  fs.writeFileSync(path.join(r.repo, 'a.txt'), 'two\n');
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's', paths: ['a.txt'] }, r.ctx, fast);
+  assert.doesNotMatch(res.content[0].text, /git status failed/);
+});
+
+test('finish_card passes the tests-ready evidence through, trimmed', async (t) => {
+  const r = rig(t);
+  fs.writeFileSync(path.join(r.repo, 'a.txt'), 'two\n');
+  const run = '  not ok 1 - fails on base\n# fail 1\n  ';
+  const res = await finishCard({ cardId: CARD, brief: 'tests', summary: 'tests', paths: ['a.txt'], uncovered: [], evidence: run }, r.ctx, fast);
+  assert.ok(!res.isError, res.content[0].text);
+  assert.equal(r.seen[0].body.testsReady.evidence, run.trim());
+  assert.deepEqual(r.seen[0].body.testsReady.uncovered, []);
+});
+
+test('finish_card refuses evidence that is blank, over the harness limit, or sent without uncovered', async (t) => {
+  const r = rig(t);
+  fs.writeFileSync(path.join(r.repo, 'a.txt'), 'two\n');
+  const base = { cardId: CARD, brief: 'tests', summary: 'tests', paths: ['a.txt'] };
+  const blank = await finishCard({ ...base, uncovered: [], evidence: '   ' }, r.ctx, fast);
+  assert.ok(blank.isError);
+  assert.match(blank.content[0].text, /evidence must be the pasted run as text/);
+  const long = await finishCard({ ...base, uncovered: [], evidence: 'x'.repeat(TESTS_READY_EVIDENCE_MAX_CHARS + 1) }, r.ctx, fast);
+  assert.ok(long.isError);
+  assert.match(long.content[0].text, /at most 8000/);
+  const bare = await finishCard({ ...base, evidence: 'run' }, r.ctx, fast);
+  assert.ok(bare.isError);
+  assert.match(bare.content[0].text, /evidence goes with uncovered/);
+  assert.equal(r.seen.length, 0, 'nothing was sent');
+});
+
+test('every worker tool that takes testsReady declares evidence', () => {
+  const takers = WORKER_MCP_TOOLS.filter((tool) => JSON.stringify(tool.inputSchema).includes('"uncovered"') || JSON.stringify(tool.inputSchema).includes('"testsReady"'));
+  assert.ok(takers.length >= 1, 'finish_card takes testsReady');
+  for (const tool of takers) assert.ok(tool.inputSchema.properties.evidence, `${tool.name} takes testsReady but does not declare evidence`);
 });

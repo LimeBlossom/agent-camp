@@ -12,6 +12,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { currentCard, cardTagsFor } = loadTs('src/shared/agentCurrentCard.ts');
 const { sessionCards } = loadTs('src/shared/dormantWake.ts');
@@ -97,7 +98,7 @@ test('a working agent whose only card waits on review shows it as blocked, still
 });
 
 test('main feeds the floor only running sessions, and restarts name the session card', () => {
-  const src = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const live = src.slice(src.indexOf('function liveSessionCard('), src.indexOf('function liveSessionCardMap('));
   assert.match(live, /ptyForAgent\(agentId\)\) return hive\.sessionCardOf\(agentId\)/, 'a terminal session card only while the terminal is live');
   assert.match(live, /agentSdkScheduler\.isRunning\(agentId\)/, 'an SDK wake card only while the wake runs');

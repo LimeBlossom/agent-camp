@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { isShutdownOrder, isWrapUpAck } = loadTs('src/main/closingTime.ts');
 
@@ -41,6 +42,6 @@ test('a done that names a card or reports work is not an ack', () => {
 });
 
 test('hive.ts routes a done WRAP-UP-ACK as an inform, never into the done path', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/hive.ts'), 'utf8');
+  const source = hiveSource();
   assert.match(source, /if \(msg\.act === 'done' && isWrapUpAck\(msg\.subject\)\) msg\.act = 'inform';\s*\n\s*if \(msg\.act === 'done'\) \{/);
 });

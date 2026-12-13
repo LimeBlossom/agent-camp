@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource, indexSource } = require('../test-support/main-source.cjs');
 
 const { reviewCardBrief } = loadTs('src/main/mergeReview.ts');
 
@@ -28,10 +29,13 @@ test('no card, no brief', () => {
   assert.equal(reviewCardBrief({ title: 'no id' }), undefined);
 });
 
-test('both review callers pass the brief, the job writes CARD.md, and the reviewer prompt reads it', () => {
+test('every review caller passes the brief, the job writes CARD.md, and the reviewer prompt reads it', () => {
   const root = path.join(__dirname, '..');
-  const hive = fs.readFileSync(path.join(root, 'src/main/hive.ts'), 'utf8');
-  assert.equal((hive.match(/reviewBranch\(\{[^}]*card: reviewCardBrief\(/g) || []).length, 2);
-  assert.match(fs.readFileSync(path.join(root, 'src/main/index.ts'), 'utf8'), /if \(job\.card\) writeFileSync\(join\(metadataDir, 'CARD\.md'\), job\.card\)/);
+  const hive = hiveSource();
+  // The unrunnable-review retry and card 3961's held merge ask add callers; every caller passes the card brief.
+  const calls = (hive.match(/reviewBranch\(\{/g) || []).length;
+  assert.ok(calls >= 3);
+  assert.equal((hive.match(/reviewBranch\(\{[^}]*card: reviewCardBrief\(/g) || []).length, calls);
+  assert.match(indexSource(), /if \(job\.card\) writeFileSync\(join\(metadataDir, 'CARD\.md'\), job\.card\)/);
   assert.match(fs.readFileSync(path.join(root, 'resources/merge-review.mjs'), 'utf8'), /\.merge-review\/CARD\.md/);
 });

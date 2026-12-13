@@ -39,7 +39,7 @@ const commit = (dir, rel, text) => {
 const LINES = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
 const lines = (edits = {}) => LINES.map((l, i) => edits[i] ?? l).join('\n') + '\n';
 
-async function floor(t, onSuite) {
+async function floor(t, onSuite, report) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'md-gate-norestart-'));
   t.after(() => rmTree(tmp));
   const repo = path.join(tmp, 'main-repo');
@@ -60,8 +60,9 @@ async function floor(t, onSuite) {
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.setFfMergeDeps({ repos: { Camp: repo, GT: path.join(home, 'no-gt'), HoHo: path.join(home, 'no-hoho') }, scratchRoot: scratch });
   const runs = [];
-  hive.campSuiteRunner = async (plan) => {
+  hive.campSuiteRunner = async (plan, options) => {
     runs.push(plan);
+    if (report) options?.onSnapshotSetup?.({ repo: plan.repo, revision: plan.candidate, setupMs: report.setupMs });
     if (runs.length === 1) onSuite(repo, wt);
     return { ok: true, line: 'node --test test/*.test.cjs: 1 tests, 0 failed' };
   };
@@ -209,4 +210,59 @@ test('a base run another candidate still holds is not aborted when one job abort
   await first;
   assert.equal(started.filter((head) => head === 'shared').length, 1, 'both candidates shared one base run');
   assert.ok(!aborted.includes('shared'));
+});
+
+test('two real snapshots of one repo run in parallel and leave it clean with core.bare false', async (t) => {
+  const { runSnapshot, withRepoGitLock } = loadTs('src/main/campMergeSuite.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'md-gate-parsnap-'));
+  t.after(() => rmTree(tmp));
+  const repo = path.join(tmp, 'repo');
+  git('init', '-q', '-b', TARGET, repo);
+  commit(repo, 'test/ok.test.cjs', "require('node:test')('ok', () => {});\n");
+  const base = git('-C', repo, 'rev-parse', 'HEAD');
+  commit(repo, 'feature.txt', 'feature\n');
+  const head = git('-C', repo, 'rev-parse', 'HEAD');
+  const flips = [];
+  const setups = [];
+  const options = { onCoreBareRestored: (info) => flips.push(info), onSnapshotSetup: (info) => setups.push(info) };
+  const [a, b] = await Promise.all([
+    runSnapshot(process.execPath, repo, head, options),
+    runSnapshot(process.execPath, repo, base, { ...options, failOnLeak: false }),
+  ]);
+  assert.equal(a.failures.length, 0);
+  assert.equal(b.failures.length, 0);
+  assert.deepEqual(flips, []);
+  assert.deepEqual(setups.map((s) => s.revision).sort(), [base, head].sort(), 'each real snapshot reported its setup time');
+  for (const s of setups) assert.ok(Number.isFinite(s.setupMs) && s.setupMs >= 0);
+  assert.equal(git('-C', repo, 'config', '--bool', 'core.bare'), 'false');
+  assert.equal(git('-C', repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length, 1);
+  // git steps on one repo never overlap
+  let active = 0, peak = 0;
+  const step = async () => { active += 1; peak = Math.max(peak, active); await sleep(20); active -= 1; };
+  await Promise.all([withRepoGitLock(repo, step), withRepoGitLock(repo, step), withRepoGitLock(repo, step)]);
+  assert.equal(peak, 1);
+});
+
+test('a suite that flips core.bare and then crashes leaves the repo non-bare', async (t) => {
+  const { runSnapshot } = loadTs('src/main/campMergeSuite.ts');
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'md-gate-crash-'));
+  t.after(() => rmTree(tmp));
+  const repo = path.join(tmp, 'repo');
+  git('init', '-q', '-b', TARGET, repo);
+  commit(repo, 'test/ok.test.cjs', "require('node:test')('ok', () => {});\n");
+  const head = git('-C', repo, 'rev-parse', 'HEAD');
+  const fake = path.join(tmp, 'fake-node.sh');
+  fs.writeFileSync(fake, `#!/bin/sh\ngit -C '${repo}' config core.bare true\nexit 2\n`, { mode: 0o755 });
+  const flips = [];
+  await assert.rejects(runSnapshot(fake, repo, head, { onCoreBareRestored: (info) => flips.push(info) }));
+  assert.equal(git('-C', repo, 'config', '--bool', 'core.bare'), 'false');
+  assert.equal(flips.length, 1);
+  assert.equal(flips[0].restored, true);
+  assert.equal(git('-C', repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ')).length, 1);
+});
+
+test('suite-finished carries the snapshot setup time the runner reports', async (t) => {
+  const f = await floor(t, () => {}, { setupMs: 42 });
+  await waitFor(() => f.merged());
+  await waitFor(() => /"suite-finished"[^\n]*"snapshotSetupMs":42/.test(f.logText()), 10_000);
 });

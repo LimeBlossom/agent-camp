@@ -27,6 +27,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -166,7 +167,7 @@ test('the hook server hands main the call detail and declared timeout of a shell
 });
 
 test('main passes each call to the tracker and the floor gets the broker run start', () => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   assert.match(src, /toolCalls\.note\(agentId, event, tool, .*\bcall\);/);
   assert.match(read('src/main/hooks.ts'), /this\.onEvent\?\.\([^;]*p\.tool_name, [^;]*\)/);
   assert.match(read('src/renderer/src/components/RestartPendingBanner.tsx'), /restartPendingStatus\(state\)/);

@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { AgyRefusalStore } = loadTs('src/main/agyRefusals.ts');
 const { createAgentPicker } = loadTs('src/main/agentPick.ts');
@@ -32,7 +33,7 @@ function writePersistedRefusals(records) {
 }
 
 function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
-  const source = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const source = indexSource();
   const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
   const fnNames = [
     'engineWindows',
@@ -63,6 +64,8 @@ function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
     ipcSent.push({ channel: 'hive:limitWaits', payload: waits });
   });
   const pendingSwitches = new Map();
+  const checkpointRestarts = new Map();
+  const switcherCalls = [];
   const ptyToAgent = new Map();
   const liveSessions = new Map();
   const liveWorkers = new Set();
@@ -196,6 +199,12 @@ function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
     sameEntry,
     agentStamp,
     limitHeld: (id) => limitWaits.has(id) || pendingSwitches.has(id),
+    switchingHeld: (id) => pendingSwitches.has(id),
+    failedLimitSwitchPtys: new Set(),
+    switchHoldClock: new (loadTs('src/main/quotaWatch.ts').SwitchHoldClock)(),
+    checkpointRestarts,
+    modelSwitcher: { completed: (id) => switcherCalls.push(['completed', id]), failed: (id) => switcherCalls.push(['failed', id]) },
+    clearCheckpointRestart: (id) => { checkpointRestarts.delete(id); },
     // Card 2410: engine holds read by candidateFor; the first-turn check runs at the top-level, outside these cases.
     engineOutages: new (loadTs('src/main/engineOutage.ts').EngineOutages)({ log: () => {} }),
     checkFirstTurns: () => {},
@@ -240,6 +249,9 @@ function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
     previouslyExhausted,
     restoredAt,
     limitWaits,
+    pendingSwitches,
+    checkpointRestarts,
+    switcherCalls,
     agyRefusals,
     logged,
     sent,
@@ -519,4 +531,15 @@ test('per-engine timestamp scoping: restoring agy with sample between agy and ag
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('limitBeat clears a pending switch whose agent has no PTY, with its checkpoint restart', async () => {
+  const now = 1_796_058_042_267;
+  const h = createHarness({ now, agySample: makeAgyQuota(now - 30_000) });
+  h.pendingSwitches.set('ghost', { toEntry: { provider: 'claude', model: 'claude-sonnet-5-5' }, proposedAt: now });
+  h.checkpointRestarts.set('ghost', 1);
+  await h.limitBeat();
+  assert.equal(h.pendingSwitches.has('ghost'), false);
+  assert.equal(h.checkpointRestarts.has('ghost'), false);
+  assert.deepEqual(h.switcherCalls, [['completed', 'ghost']]);
 });

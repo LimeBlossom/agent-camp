@@ -1,5 +1,6 @@
 /** Card-start exploration (card 2479): a throwaway cheap-model helper reads what the card points at and its findings go on the card. */
 import { spawn } from 'node:child_process';
+import { SHORT_CACHE_ENV } from '../shared/claudeCacheEnv';
 import { claudeHelperArgv, helperModelForKind, helperStreamOf, type HelperRun, type HelperUsage } from './claudeHelper';
 
 /** Heads the findings on the card's brief; its presence means the card was already explored. */
@@ -9,16 +10,22 @@ export const EXPLORATION_MAX_CHARS = 4000;
 /** A helper run past this is dropped: the worker starts without findings rather than waiting. */
 export const EXPLORATION_TIMEOUT_MS = 180_000;
 
-/** Runs the helper's claude CLI from Camp's main process, read-only (claudeHelperArgv denies every write tool). */
+/** Runs the helper's claude CLI from Camp's main process, read-only (claudeHelperArgv denies every write tool).
+ *  The child leads its own process group so an abort kills the CLI's MCP servers and tool subprocesses too;
+ *  the group kill (process.kill(-pid)) is POSIX-only, and on Windows it falls back to killing the CLI. */
 export const runHelperCommand: HelperRun = (argv, cwd, opts) => new Promise((resolve, reject) => {
-  const env: NodeJS.ProcessEnv = { ...process.env, DISABLE_AUTOUPDATER: '1' };
+  const env: NodeJS.ProcessEnv = { ...process.env, DISABLE_AUTOUPDATER: '1', ...SHORT_CACHE_ENV };
   delete env.ELECTRON_RUN_AS_NODE; delete env.HIVE_SOCK; delete env.CAMP_HOOK_SOCK;
-  const child = spawn(argv.command, argv.args, { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
+  const child = spawn(argv.command, argv.args, { cwd, env, detached: true, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
   let stdout = '';
   child.stdout.on('data', (d) => { stdout += String(d); });
-  child.on('error', reject);
-  child.on('close', (code) => resolve({ code, stdout }));
-  const kill = () => { try { child.kill('SIGKILL'); } catch { /* already gone */ } };
+  const kill = () => {
+    try { process.kill(-(child.pid as number), 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
+  };
+  // { once: true } only drops the listener when the signal fires, so a child that ends first must remove it.
+  const unlisten = () => opts?.signal?.removeEventListener('abort', kill);
+  child.on('error', (err) => { unlisten(); reject(err); });
+  child.on('close', (code) => { unlisten(); resolve({ code, stdout }); });
   if (opts?.signal?.aborted) kill();
   else opts?.signal?.addEventListener('abort', kill, { once: true });
 });

@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { createTasksFeed } = loadTs('src/shared/tasksFeed.ts');
@@ -108,7 +109,7 @@ test('a poller sends its last version and reuses its ledger on an unchanged repl
 test('the preload hiveTasks and the main handler both use the versioned channel', () => {
   const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
   assert.match(read('src/preload/index.ts'), /hiveTasks: createTasksFeed\(.*'hive:tasksSince'/);
-  assert.match(read('src/main/index.ts'), /ipcMain\.handle\('hive:tasksSince'.*hive\.tasksSince/);
+  assert.match(indexSource(), /ipcMain\.handle\('hive:tasksSince'.*hive\.tasksSince/);
 });
 
 test('atomic rewrite with identical mtime and size still invalidates tasks() and tasksSince()', async (t) => {

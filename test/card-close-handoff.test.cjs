@@ -6,11 +6,12 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { holdsDormantWake, restartPendingRefusal } = loadTs('src/main/restartPending.ts');
 const restartPendingOff = { state: () => null, isOn: () => false };
 
 function mainHandler({ cards = [], hasMail = false, idle = true, boundary = true, eligible = true, canClose = true } = {}) {
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const source = indexSource();
   const start = source.indexOf("ipcMain.handle('hive:cardClose',");
   const snippet = source.slice(start, source.indexOf('\n});', start) + 4);
   let handler;
@@ -84,7 +85,7 @@ test('renderer honors parked result and preserves queued-message/draft guards', 
 
 test('setCardPatchGate card-start-refused guarantees fresh-session close on idle even after prior close refusals', () => {
   const { TodoNudger, openCards, cardStartRefusal } = loadTs('src/main/todoNudge.ts');
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const source = indexSource();
   const start = source.indexOf('hive.setCardPatchGate(');
   const snippet = source.slice(start, source.indexOf('\n});', start) + 4);
   let seq = 0;

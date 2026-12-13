@@ -18,6 +18,8 @@ export interface SuiteTmp {
   dir: string;
   /** Extra node args that load the cleanup preload, empty when the worktree does not carry it. */
   nodeArgs: string[];
+  /** Env for the suite's processes: names the ledger the preload records its mkdtemp folders in. */
+  env: Record<string, string>;
   /** Remove the per-run folder and report what a test left in it or in the real temp root. Both lists are empty
    *  when the worktree has no preload (an older branch), since its tests were never held to this. */
   finish(): { leaks: string[]; realLeaks: string[] };
@@ -31,11 +33,15 @@ export function openSuiteTmp(parent: string, worktree: string, realTmp: string =
   fs.mkdirSync(dir, { recursive: true });
   const preload = path.join(worktree, SUITE_TMP_PRELOAD);
   const held = fs.existsSync(preload);
+  const ledger = path.join(parent, 'tmp-ledger');
   const before = new Set(listing(realTmp));
   return {
     dir,
     nodeArgs: held ? ['--require', preload] : [],
+    env: held ? { CAMP_SUITE_TMP_LEDGER: ledger } : {},
     finish() {
+      reapRecorded(ledger, dir);
+      fs.rmSync(ledger, { force: true });
       const leaks = listing(dir).filter((n) => !TOOL_NOISE.test(n)).sort();
       fs.rmSync(dir, { recursive: true, force: true });
       if (!held) return { leaks: [], realLeaks: [] };
@@ -44,6 +50,17 @@ export function openSuiteTmp(parent: string, worktree: string, realTmp: string =
       return { leaks, realLeaks };
     }
   };
+}
+
+/** A process ended by a signal it cannot catch (SIGKILL from the runner's group kill, a timeout, the OOM killer) never runs the
+ *  preload's exit handler. Every folder the preload saw made with mkdtemp is in the ledger, so the run's owner finishes that
+ *  cleanup; a folder made without mkdtemp is not in the ledger and is still reported. */
+function reapRecorded(ledger: string, dir: string): void {
+  let text = '';
+  try { text = fs.readFileSync(ledger, 'utf8'); } catch { return; }
+  for (const line of text.split('\n')) {
+    if (line && path.dirname(line) === dir) fs.rmSync(line, { recursive: true, force: true });
+  }
 }
 
 const SHOWN = 8;

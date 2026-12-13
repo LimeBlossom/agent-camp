@@ -123,7 +123,11 @@ ROOT=${MD_ROOT:-$HOME/src/munder-difflin}
 cd "$ROOT"
 case ${1:-} in
   install-launcher)
-    install -D -m 755 tools/munder-difflin "$HOME/.local/bin/munder-difflin" ;;
+    install -D -m 755 tools/munder-difflin "$HOME/.local/bin/munder-difflin"
+    restart_link="$HOME/.local/bin/camp-restart"
+    restart_target="$PWD/tools/camp-restart"
+    ln -sfT -- "$restart_target" "$restart_link"
+    ;;
   launch)
     shift
     export CAMP_REPO_PATH="$PWD"

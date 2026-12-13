@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const steps = () => loadTs('src/shared/cardSteps.ts');
 const { createModelSwitcher } = loadTs('src/main/modelSwitch.ts');
@@ -74,7 +75,7 @@ test('a switch onto a refused pin stores nothing and returns the reason', async 
 });
 
 test('main checks every pin against the current step', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const at = src.indexOf('createModelSwitcher({');
   assert.ok(at >= 0);
   const deps = src.slice(at, src.indexOf('\n});', at));

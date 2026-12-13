@@ -60,6 +60,17 @@ done
 
   runLocalBuild(['install-launcher'], env)
   fs.accessSync(path.join(bin, 'munder-difflin'), fs.constants.X_OK)
+  assert.equal(fs.readlinkSync(path.join(bin, 'camp-restart')), path.join(root, 'tools/camp-restart'))
+  fs.accessSync(path.join(bin, 'camp-restart'), fs.constants.X_OK)
+  runLocalBuild(['install-launcher'], env)
+  assert.equal(fs.readlinkSync(path.join(bin, 'camp-restart')), path.join(root, 'tools/camp-restart'))
+  for (const stale of ['other-checkout', 'regular-file']) {
+    fs.rmSync(path.join(bin, 'camp-restart'))
+    if (stale === 'other-checkout') fs.symlinkSync(path.join(home, 'other/tools/camp-restart'), path.join(bin, 'camp-restart'))
+    else fs.writeFileSync(path.join(bin, 'camp-restart'), 'old copy\n')
+    runLocalBuild(['install-launcher'], env)
+    assert.equal(fs.readlinkSync(path.join(bin, 'camp-restart')), path.join(root, 'tools/camp-restart'), stale)
+  }
   const launch = runLocalBuild(['launch', 'argument with spaces'], env)
   assert.equal(launch.stdout, '')
   assert.equal(launch.stderr, '')

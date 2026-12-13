@@ -13,6 +13,7 @@ const path = require('node:path');
 const inspector = require('node:inspector');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const load = () => loadTs('src/main/mainProfiler.ts');
 
@@ -345,7 +346,7 @@ test('installing twice on one probe (a second hive bootstrap) leaves one listene
 });
 
 test('Camp installs the main profiler on stallProbe under userData/main-profiles', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const src = indexSource();
   assert.match(src, /installMainProfiler\(\s*stallProbe\s*,/);
   assert.match(src, /'main-profiles'/);
 });

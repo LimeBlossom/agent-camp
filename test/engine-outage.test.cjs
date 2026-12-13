@@ -15,6 +15,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource: readIndexSource } = require('../test-support/main-source.cjs');
 
 const { codexLimitHit, isExhausted } = loadTs('src/main/providerLimits.ts');
 const { codexActivityFromTail } = loadTs('src/main/codexUsage.ts');
@@ -119,13 +120,13 @@ test('EngineOutages: a first-turn failure holds that engine for that worker only
   assert.ok(ENGINE_FAILURE_HOLD_MS >= 15 * MIN, 'long enough to outlast a re-pick or two');
 });
 
-test('EngineOutages: a silent agy session holds every agy engine for the worker (one CLI behind both)', () => {
+test('EngineOutages: a silent agy session holds every agy engine, for all workers (one CLI behind both)', () => {
   const { EngineOutages } = outage();
   const o = new EngineOutages({ log: () => {} });
   o.workerFailed('grookey', 'agy', 'no model output in the first turn', T0);
   for (const e of ['agy', 'agy-claude']) assert.equal(o.blocks('grookey', e, T0 + MIN), true, e);
   assert.equal(o.blocks('grookey', 'codex', T0 + MIN), false);
-  assert.equal(o.blocks('quaxly', 'agy', T0 + MIN), false);
+  assert.equal(o.blocks('quaxly', 'agy', T0 + MIN), true, 'agy is one CLI: the failure holds it for every worker (test/engine-breaker.test.cjs)');
 });
 
 // ---- Work 3: a failed agy probe -----------------------------------------------------------------------------------
@@ -262,7 +263,7 @@ test('overnight replay: picks skip a down agy and a silent codex with why "hold"
 
 // ---- Wiring in src/main/index.ts ----------------------------------------------------------------------------------
 
-const indexSource = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+const indexSource = readIndexSource();
 const indexAst = ts.createSourceFile('index.ts', indexSource, ts.ScriptTarget.Latest, true);
 const fnNode = (name) => indexAst.statements.find((n) => ts.isFunctionDeclaration(n) && n.name?.text === name);
 function nodes(pred) {
@@ -362,7 +363,7 @@ test('index.ts: each agy probe outcome reaches the engine holds', () => {
 
 // ---- checkFirstTurns: which sessions, which activity source (index.ts body, run with stub bindings) ----------------
 
-function firstTurnHarness({ walk = ['codex', 'claude'], usage = undefined, held = false } = {}) {
+function firstTurnHarness({ walk = ['codex', 'claude'], usage = undefined, held = false, switching = false } = {}) {
   const { EngineOutages, FirstTurnWatch, FIRST_TURN_MS } = outage();
   const { startupHasUsage } = loadTs('src/main/quotaWatch.ts');
   const rows = [];
@@ -393,9 +394,8 @@ function firstTurnHarness({ walk = ['codex', 'claude'], usage = undefined, held 
     noProgressPendingWork: () => ({ taskIds: ['task-1'], messageIds: [] }),
     tasksOf: () => [],
     unityBroker: { waitingCardIds: () => new Set() },
-    limitWaits: new Map(held ? [['bulbasaur', {}]] : []),
-    pendingSwitches: new Map(),
-    quotaBlockedFor: () => false,
+    switchingHeld: (id) => switching && id === 'bulbasaur',
+    quotaBlockedFor: (id) => held && id === 'bulbasaur',
     exhaustedEngines: () => ({}),
     engineOutages,
     agentWalk: () => ({ walk: walk.map((e) => ({ entry: entries[e] })) }),
@@ -442,6 +442,10 @@ test('checkFirstTurns: a limit-held worker is left to the limit path; with no ot
   held.beat(T0 + held.FIRST_TURN_MS);
   assert.equal(held.restarts.length, 0);
   assert.equal(held.engineOutages.blocks('bulbasaur', 'codex', T0 + held.FIRST_TURN_MS), false);
+  const switching = firstTurnHarness({ switching: true });
+  switching.beat(T0 + switching.FIRST_TURN_MS);
+  assert.equal(switching.restarts.length, 0);
+  assert.equal(switching.engineOutages.blocks('bulbasaur', 'codex', T0 + switching.FIRST_TURN_MS), false);
   const alone = firstTurnHarness({ walk: ['codex'] });
   alone.beat(T0 + alone.FIRST_TURN_MS);
   assert.equal(alone.restarts.length, 0, 'a restart would land on the same engine');

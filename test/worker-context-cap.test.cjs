@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { buildWorkerLaunch, workerContextEnv } = loadTs('src/main/workerLaunch.ts');
 
@@ -112,8 +113,9 @@ test('Boss exemption works with either role metadata or canonical agent id', () 
 });
 
 test('the shared spawn boundary enforces the cap after config and engine model selection', () => {
-  const src = fs.readFileSync(require('node:path').join(__dirname, '../src/main/index.ts'), 'utf8');
-  const core = src.slice(src.indexOf('async function spawnAgentCore('), src.indexOf("ipcMain.handle('pty:write'"));
+  const src = indexSource();
+  const coreAt = src.indexOf('async function spawnAgentCore(');
+  const core = src.slice(coreAt, src.indexOf('\n}\n', src.indexOf('ptyManager.spawn({ ...opts, creditsOnly: creditsOnlyRun, localOnly }, owner)', coreAt)));
   const policy = core.indexOf("Object.assign(opts, contextLaunch(opts, provider, contextRule('compact')))");
   assert.ok(policy > 0, 'spawnAgentCore applies contextLaunch (workerLaunch.ts), which adds the worker cap');
   assert.ok(policy > core.indexOf("args.push('--model', m)"));

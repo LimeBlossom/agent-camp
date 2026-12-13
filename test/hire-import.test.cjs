@@ -6,6 +6,7 @@ const { mkdtempSync, readFileSync, writeFileSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { readHireManifestFiles } = loadTs('src/main/hire.ts');
 
@@ -47,7 +48,7 @@ test('batch errors identify the file without exposing its parent directory', () 
 });
 
 test('Electron picker and IPC validate the full selection rather than file zero', () => {
-  const source = readFileSync('src/main/index.ts', 'utf8');
+  const source = indexSource();
   const start = source.indexOf("ipcMain.handle('hire:openFile'");
   const end = source.indexOf('\n/**', start);
   const handler = source.slice(start, end);

@@ -13,6 +13,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { dormantWakeReason, wakeRequestPlan } = loadTs('src/shared/dormantWake.ts');
 const { sleepFromLists } = loadTs('src/renderer/src/store/sleepLists.ts');
@@ -96,7 +97,7 @@ test('restart_agent on a dormant agent does not ask for force over unknown sessi
 // ── wiring: every dormant teardown reaches the renderer ──────────────────────
 
 test('teardownPty tells the renderer when it ends a session the dormant way', () => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   const body = src.slice(src.indexOf('function teardownPty('), src.indexOf('// 2) Remove the isolated worktree'));
   assert.match(body, /if \(opts\.dormant\)[\s\S]*send\('hive:agentDormant', \{ agentId, ptyId: id \}\)/);
   assert.match(read('src/preload/index.ts'), /onHiveAgentDormant[\s\S]*'hive:agentDormant'/);
@@ -116,7 +117,7 @@ test('the wake-request loop asks main which sessions are live', () => {
 });
 
 test('a limit switch whose restart is cancelled still reports the session closed, without a wake', () => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   const handler = src.slice(src.indexOf("ipcMain.handle('hive:limitSwitch'"), src.indexOf('/** Polling cadence'));
   assert.match(handler, /if \(!verdict\.run\) \{[\s\S]*?return \{ ok: true, wake: false, error: verdict\.reason \};/);
   const hook = read('src/renderer/src/hooks/useHive.ts');
@@ -125,7 +126,7 @@ test('a limit switch whose restart is cancelled still reports the session closed
 });
 
 test('restart_agent tells the restarter when the agent has no live session', () => {
-  const src = read('src/main/index.ts');
-  const deps = src.slice(src.indexOf('const agentRestarter = createAgentRestarter({'), src.indexOf('currentCard: (id) =>', src.indexOf('const agentRestarter = createAgentRestarter({')));
+  const src = indexSource();
+  const deps = src.slice(src.indexOf('agentRestarter = createAgentRestarter({'), src.indexOf('currentCard: (id) =>', src.indexOf('agentRestarter = createAgentRestarter({')));
   assert.match(deps, /dormant: !v\.live/);
 });

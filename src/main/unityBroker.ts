@@ -17,6 +17,7 @@
  * inbox message.
  */
 import { agentStamp } from './agentTime';
+import { seedPackageCacheAsync, seedConfineArgv, mainCheckoutOf } from './packageCacheSeed';
 import { isCardBlocked } from '../shared/waitingOn';
 import type { JobResult } from '../shared/jobResults';
 import {
@@ -568,7 +569,7 @@ export function writeRunOwner(resultsDir: string, run?: RunOwnerInfo): void {
 export interface RunOwnerExtra { mounts?: AssetMount[]; createdMounts?: string[]; scopeUnit?: string }
 
 /** Merges `patch` into the run's owner.json; a missing or unreadable file is left alone. */
-export function updateRunOwner(resultsDir: string, patch: RunOwnerExtra): void {
+export function updateRunOwner(resultsDir: string, patch: RunOwnerExtra & { startedMs?: number }): void {
   try {
     const file = join(resultsDir, 'owner.json');
     const cur = JSON.parse(readFileSync(file, 'utf8'));
@@ -853,19 +854,76 @@ export function gitignoredAssetMounts(project: string, assets: GitignoredAssets 
   return { ok: true, value: out };
 }
 
+/** Unity owns the .meta files under these roots; a tracked .meta elsewhere (Tools/) is never imported. */
+const UNITY_META_ROOTS = /^(Assets|Packages)\//;
+const META_SUFFIX = '.meta';
+/** Orphan metas a refusal names before it gives the count alone. */
+const ORPHAN_METAS_NAMED = 3;
+/** git ls-files of a large Unity repo (27k paths) runs to a few MB. */
+const LS_FILES_MAX_BUFFER = 256 * 1024 * 1024;
+
+/** True when one of `mounts` gives the run `p`: a loose-file mount of it, or a folder mount whose source has it. */
+function mountedFor(p: string, mounts: AssetMount[]): boolean {
+  return mounts.some((m) => {
+    if (m.file) return m.dst === p;
+    const rel = relative(m.dst, p);
+    return !rel.startsWith('..') && !isAbsolute(rel) && existsSync(join(m.src, rel));
+  });
+}
+
+/** Tracked .meta files under Assets/ or Packages/ of `project` whose asset (file or folder) is neither in
+ *  the checkout nor given by `mounts`. Unity deletes each one on import ("A meta data file (.meta) exists
+ *  but its asset ... can't be found"). Empty when `project` is not a git checkout. */
+export function orphanMetas(project: string, mounts: AssetMount[]): string[] {
+  let listed: string;
+  try {
+    listed = execFileSync('git', ['-C', project, 'ls-files', '-z', '--', `*${META_SUFFIX}`], { encoding: 'utf8', maxBuffer: LS_FILES_MAX_BUFFER });
+  } catch { return []; }
+  const out: string[] = [];
+  for (const rel of listed.split('\0')) {
+    if (!rel.endsWith(META_SUFFIX) || !UNITY_META_ROOTS.test(rel)) continue;
+    const asset = join(project, rel.slice(0, -META_SUFFIX.length));
+    if (existsSync(asset) || mountedFor(asset, mounts)) continue;
+    out.push(rel);
+  }
+  return out;
+}
+
+/** Why a run on `project` would cost it tracked files, or null: its orphan metas, counted and the first named. */
+export function orphanMetaReason(project: string, mounts: AssetMount[]): string | null {
+  const orphans = orphanMetas(project, mounts);
+  if (orphans.length === 0) return null;
+  const named = orphans.slice(0, ORPHAN_METAS_NAMED).join(', ');
+  return `${orphans.length} tracked .meta files in ${project} have no asset (${named}${orphans.length > ORPHAN_METAS_NAMED ? ', ...' : ''}); Unity deletes a .meta whose asset is missing, so the run was refused. Give the checkout the gitignored folders holding those assets (unityGitignoredAssets for this repo's origin, or copy them in), then rerun`;
+}
+
 /** True when `p` is a directory with at least one entry; a file or a missing path is false. */
 function isNonEmptyDir(p: string): boolean {
   try { return statSync(p).isDirectory() && readdirSync(p).length > 0; } catch { return false; }
 }
 
+/** True when some file under `dir` is not a .meta; stops at the first one. */
+function hasNonMetaFile(dir: string): boolean {
+  let entries: Dirent[];
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+  for (const e of entries) {
+    if (e.isFile() && !e.name.endsWith('.meta')) return true;
+    if (e.isDirectory() && hasNonMetaFile(join(dir, e.name))) return true;
+  }
+  return false;
+}
+
 /** Mounts for `src` into `dst`: the whole folder when the checkout has none (or an empty one), else only the
  *  subfolders and loose files the checkout lacks, descending into those both have. A partly tracked folder keeps its tracked
  *  files and gains the gitignored subfolders (Assets/_Derived/Trees). */
-function missingFolderMounts(src: string, dst: string): AssetMount[] {
+function missingFolderMounts(src: string, dst: string, top = true): AssetMount[] {
   if (!existsSync(dst)) return [{ src, dst }];
   // A tracked file where main has a folder cannot be mounted over or read as a folder: leave it.
   if (!statSync(dst).isDirectory()) return [];
   if (readdirSync(dst).length === 0) return [{ src, dst }];
+  // A listed pack tracked as .meta only (GT's paid packs): one bind of main's whole folder, since one bind per
+  // asset runs to ~13k and overflows the bwrap argument list. Main's metas then show for that pack.
+  if (top && !hasNonMetaFile(dst) && hasNonMetaFile(src)) return [{ src, dst }];
   const out: AssetMount[] = [];
   let entries: Dirent[];
   try { entries = readdirSync(src, { withFileTypes: true }); } catch { return out; }
@@ -874,7 +932,7 @@ function missingFolderMounts(src: string, dst: string): AssetMount[] {
       if (e.isFile() && !existsSync(join(dst, e.name))) out.push({ src: join(src, e.name), dst: join(dst, e.name), file: true });
       continue;
     }
-    out.push(...missingFolderMounts(join(src, e.name), join(dst, e.name)));
+    out.push(...missingFolderMounts(join(src, e.name), join(dst, e.name), false));
   }
   return out;
 }
@@ -1180,6 +1238,8 @@ export interface BrokerDeps {
   unshareNet?: boolean;
   /** The gitignored asset folders a project's checkout needs from its main checkout; null when none. */
   gitignoredAssets?(project: string): GitignoredAssets | null;
+  /** The checkout whose Library/PackageCache seeds a run's project (the sandbox has no network); unset = the gitignored-assets source. */
+  packageCacheSource?(project: string): string | null;
   /** Agent runs at once; read at each request. Unset = UNITY_MAX_CONCURRENT_DEFAULT. */
   maxConcurrent?(): number | undefined;
   /** Seconds between one agent's run starts; read at each request. Unset = the default. */
@@ -1445,6 +1505,8 @@ export class UnityBroker {
     const plannedAssets = gitignoredAssetMounts(project.value, assets);
     if (!plannedAssets.ok) return reject(plannedAssets.reason);
     const assetMounts = plannedAssets.value;
+    const orphans = orphanMetaReason(project.value, assetMounts);
+    if (orphans) return reject(orphans);
     const assetSource = assetMounts.length > 0 && assets ? realAssetSource(assets.source) : null;
     const sourceBusy = this.assetSourceBusyReason(project.value, assetSource);
     if (sourceBusy) return Promise.resolve(this.deferWithNotice(agentId, reqId, filePath, sourceBusy));
@@ -1530,8 +1592,22 @@ export class UnityBroker {
     const command = unityCommand(editor.value.editor, project.value, logPath, method.value, args.value);
     this.deps.log({ kind: 'unity-run-start', agentId, reqId, project: project.value, unity: editor.value.version, executeMethod: method.value ?? null, timeoutSec });
     clearSandboxPidFiles(project.value);
-    const runStartMs = Date.now();
-    return this.run(bwrap, project.value, resultsDir, command, env.value, timeoutSec, assetMounts)
+    const seeding = (async () => { try {
+      // The worktree's own main checkout first, then the configured gitignored-assets source; seeding never overwrites, so a later source only fills gaps.
+      const sources = this.deps.packageCacheSource
+        ? [this.deps.packageCacheSource(project.value)]
+        : [mainCheckoutOf(project.value), this.deps.gitignoredAssets?.(project.value)?.source ?? null];
+      for (const source of sources) if (source) await seedPackageCacheAsync(source, project.value, seedConfineArgv(bwrap, project.value));
+    } catch { /* seeding is best effort; Unity resolves (or fails) as before */ } })();
+    let runStartMs = Date.now();
+    return seeding
+      .then(() => {
+        // Unity's clock starts now, not at the claim: a slow seed must not count against the helper reap, the adopted-run timeout or ageSec.
+        runStartMs = Date.now();
+        updateRunOwner(resultsDir, { startedMs: runStartMs });
+        this.runInfo.set(project.value, { id: `${agentId}/${reqId}`, agentId, startedMs: runStartMs, timeoutSec });
+        return this.run(bwrap, project.value, resultsDir, command, env.value, timeoutSec, assetMounts);
+      })
       .then(async (r) => {
         let problem = r.ok ? testRunProblem(args.value, resultsDir) : null;
         const ranTests = !!args.value?.includes('-runTests');
@@ -1607,6 +1683,8 @@ export class UnityBroker {
     const plannedAssets = gitignoredAssetMounts(projectReal, assets);
     if (!plannedAssets.ok) return reject(plannedAssets.reason);
     const assetMounts = plannedAssets.value;
+    const orphans = orphanMetaReason(projectReal, assetMounts);
+    if (orphans) return reject(orphans);
     const assetSource = assetMounts.length > 0 && assets ? realAssetSource(assets.source) : null;
     const sourceBusy = this.assetSourceBusyReason(projectReal, assetSource);
     if (sourceBusy) return Promise.resolve({ status: 'deferred', reason: sourceBusy });

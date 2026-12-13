@@ -16,6 +16,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 // Times render in the default zone (America/Chicago) unless a config names another.
 delete process.env.CAMP_CONFIG_PATH;
@@ -231,7 +232,7 @@ test('a session the engine cannot attach falls back before the start prompt is b
 });
 
 test('main probes the engine attach before ensureAgent, the same way each engine branch attaches', () => {
-  const index = src('src/main/index.ts');
+  const index = indexSource();
   const spawn = body(index, 'async function spawnAgentProcess(');
   const take = spawn.slice(spawn.indexOf('bootResume.take('), spawn.indexOf('hive.ensureAgent('));
   assert.match(take, /attachable/, 'take() is given the attach probe');
@@ -382,7 +383,7 @@ function body(text, header) {
 }
 
 test('main loads the record at boot and decides before the start prompt is built', () => {
-  const index = src('src/main/index.ts');
+  const index = indexSource();
   assert.match(body(index, 'function bootstrapHiveServices('), /bootResume\.load\(/);
   const spawn = body(index, 'async function spawnAgentProcess(');
   const take = spawn.indexOf('bootResume.take(');
@@ -394,7 +395,7 @@ test('main loads the record at boot and decides before the start prompt is built
 });
 
 test('main keeps a pending agent on its recorded engine and feeds exits, hooks and ledger rows to the boot ledger', () => {
-  const index = src('src/main/index.ts');
+  const index = indexSource();
   assert.match(body(index, "ipcMain.handle('engine:chooseForAgent'"), /bootResume\.pending\(/);
   assert.match(index, /bootResume\.noteExit\(/);
   assert.match(index, /bootResume\.noteHookEvent\(/);

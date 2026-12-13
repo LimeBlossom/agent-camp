@@ -1,4 +1,5 @@
 import type { Reservation } from '../shared/reservations';
+import type { PacerSettings } from '../shared/claudePacer';
 import type { EngineConfig } from './engineChoice';
 import type { BossInboxNudgeConfig } from '../shared/bossInboxBatch';
 import { setTimingsConfigReader, type TimingsConfig } from './timings';
@@ -46,7 +47,7 @@ export interface ScheduledMission {
    *  against the clock and a 24h one started at 15:00 fires at 15:00 forever.
    *  `intervalMs` is deliberately left on the record so switching back restores
    *  the cadence the user had. See shared/weeklySchedule.ts. */
-  weekly?: { days: number[]; minute: number };
+  weekly?: { days: number[]; minute: number; firstOfMonth?: boolean };
   to: string;
   body: string;
   enabled: boolean;
@@ -116,6 +117,19 @@ export const ENGINE_LEDGER_REVIEW_MISSION: ScheduledMission = {
   to: '',
   body: '',
   kind: 'engine-ledger',
+  enabled: true
+};
+
+/** Monthly skill review (first Monday, 09:00): the Boss gets the review contract and the skills
+ *  changed since the last fire. The body is built at fire time (skillReview.ts), so `body` is empty here.
+ *  Seeded once (skillReviewSeeded); a user delete sticks. */
+export const SKILL_REVIEW_MISSION: ScheduledMission = {
+  id: 'skill-review',
+  label: 'Monthly skill review',
+  intervalMs: 30 * 86_400_000,
+  weekly: { days: [1], minute: 9 * 60, firstOfMonth: true },
+  to: 'god',
+  body: '',
   enabled: true
 };
 
@@ -346,6 +360,8 @@ export interface HarnessConfig {
   heartbeatSeeded?: boolean;
   /** One-time guard for the weekly engine ledger review mission. */
   engineLedgerReviewSeeded?: boolean;
+  /** One-time guard for the monthly skill-review mission. */
+  skillReviewSeeded?: boolean;
   /** maint-1 guard for the dedicated auto-compact maintenance mission. UNLIKE the
    *  two above, this does NOT suppress re-add forever: once seeded (flag set), a
    *  later delete makes the mission reappear DISABLED on next boot (compaction is
@@ -382,6 +398,9 @@ export interface HarnessConfig {
   engineThresholds?: EngineConfig['engineThresholds'];
   /** Engine quota kept for some kinds of work until a date (shared/reservations.ts). */
   reservations?: Reservation[];
+  /** Weekly Claude pacer (shared/claudePacer.ts): pool cards do not start on Claude while the 7-day
+   *  meter runs ahead of an even spend. On unless `enabled` is false (Settings, General). */
+  claudePacer?: PacerSettings;
   /** Minutes an ephemeral worker may produce NO output before the reaper kills it
    *  — idle-based, never wall-clock, so an actively-working worker is never reaped.
    *  Default 20. */

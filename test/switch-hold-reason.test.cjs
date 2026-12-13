@@ -1,7 +1,10 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const path = require('node:path');
+const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { holdReason, quotaBlocked, isQuotaHold, SwitchHoldClock, STALE_SWITCH_MS, HOLD_LABELS } = loadTs('src/main/quotaWatch.ts');
 const { fleetHoldReason, fleetQuotaBlocked } = loadTs('src/main/fleetEngine.ts');
 
@@ -44,4 +47,80 @@ test('a switch held past the bound is stale; a fresh one and a cleared one are n
   assert.equal(c.stale('a', 9_000_000), false);
   c.observe('a', true, 3_000_000);
   assert.equal(c.stale('a', 3_000_001), false);
+});
+
+// Run the main-process beat and restart guard without booting Electron.
+function switchRecoveryRig() {
+  const source = indexSource();
+  const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
+  const functions = ['switchingHeld', 'holdCheckpointRestart', 'clearCheckpointRestart', 'expireSwitchHold', 'runLimitBeat'];
+  const bodies = functions.map((name) => ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === name).getText(ast));
+  const restarter = ast.statements.filter(ts.isVariableStatement).flatMap((node) => [...node.declarationList.declarations])
+    .find((node) => node.name.getText(ast) === 'agentRestarter');
+  const blocked = restarter.initializer.arguments[0].properties.find((node) => node.name?.getText(ast) === 'blocked').initializer;
+  const compiled = ts.transpileModule(`${bodies.join('\n')}\nconst blocked = ${blocked.getText(ast)};`, {
+    compilerOptions: { target: ts.ScriptTarget.ES2022 }
+  }).outputText;
+  const rows = [];
+  const failed = [];
+  const dropped = [];
+  const pendingSwitches = new Map();
+  const checkpointRestarts = new Map();
+  const switchHoldClock = new SwitchHoldClock();
+  let now = 1000;
+  const bindings = {
+    pendingSwitches, checkpointRestarts, switchHoldClock, HOLD_LABELS,
+    failedLimitSwitchPtys: new Set(), ptyForAgent: (id) => id,
+    Date: { now: () => now },
+    hive: { enabled: () => true, appendLog: (event) => rows.push(event) },
+    console: { error: () => {} },
+    modelSwitcher: { failed: (id) => failed.push(id) },
+    checkpointMail: { drop: (id) => dropped.push(id) },
+    closingTime: { isActive: () => false },
+    limitWaits: new Map(),
+    limitBeatRunning: true,
+  };
+  const rig = new Function(...Object.keys(bindings), compiled + '\nreturn { runLimitBeat, blocked, holdCheckpointRestart };')(...Object.values(bindings));
+  return {
+    ...rig, pendingSwitches, checkpointRestarts, rows, failed, dropped,
+    elapse: (ms) => { now += ms; },
+    propose: (id) => {
+      pendingSwitches.set(id, { manual: true, from: 'old', to: 'new' });
+      switchHoldClock.observe(id, true, now);
+    },
+  };
+}
+
+test('the limit beat reports and clears expired proposals and checkpoint holds even while a limit read is in progress', async () => {
+  const rig = switchRecoveryRig();
+  rig.propose('switch');
+  rig.holdCheckpointRestart('checkpoint');
+  rig.elapse(STALE_SWITCH_MS - 1);
+  rig.propose('fresh');
+  await rig.runLimitBeat();
+  assert.deepEqual(rig.rows, []);
+  rig.elapse(1);
+  await rig.runLimitBeat();
+  await rig.runLimitBeat();
+  assert.deepEqual(rig.rows.map(({ kind, agentId, hold }) => [kind, agentId, hold]), [
+    ['model-switch-failed', 'switch', 'model-switch'],
+    ['model-switch-failed', 'checkpoint', 'checkpoint-restart'],
+  ]);
+  assert.deepEqual([...rig.pendingSwitches.keys()], ['fresh']);
+  assert.equal(rig.checkpointRestarts.size, 0);
+  assert.deepEqual(rig.failed, ['switch', 'checkpoint']);
+  assert.deepEqual(rig.dropped, rig.failed);
+  assert.equal(rig.blocked('switch', false), null);
+});
+
+test('restart_agent clears a stale switch before the next limit beat and respects a fresh hold', () => {
+  const rig = switchRecoveryRig();
+  rig.propose('switch');
+  assert.match(rig.blocked('switch', false), /already in flight/);
+  rig.elapse(STALE_SWITCH_MS);
+  assert.equal(rig.blocked('switch', false), null);
+  assert.equal(rig.pendingSwitches.has('switch'), false);
+  assert.equal(rig.rows.length, 1);
+  rig.propose('switch');
+  assert.match(rig.blocked('switch', false), /already in flight/);
 });

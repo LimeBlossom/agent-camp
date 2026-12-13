@@ -8,6 +8,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { planPoolClaim, PoolStallWatch, settlePoolPass } = loadTs('src/main/poolAssignment.ts');
@@ -310,6 +311,6 @@ test('(d) case-5: done held in campSuiteOutbox counts as reported immediately (n
   assert.equal(queuedRows[1].position, 2);
 
   // Verify src/main/index.ts wires setDoneReportedObserver and guards routedObserver against double noteDone.
-  const indexSrc = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const indexSrc = indexSource();
   assert.match(indexSrc, /setDoneReportedObserver/);
 });

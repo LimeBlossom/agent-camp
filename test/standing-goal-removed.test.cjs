@@ -10,6 +10,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
 
@@ -55,7 +56,7 @@ test('a roster row that still carries a goal folds it into the description on re
 test('goal injection plumbing is deleted', () => {
   assert.ok(!read('src/main/hooks.ts').includes('getStandingGoal'), 'hooks.ts still injects a goal');
   assert.ok(!read('src/main/hooks.ts').includes('<goal>'), 'hooks.ts still builds a <goal> block');
-  assert.ok(!read('src/main/index.ts').includes('standingGoalFromRoster'), 'index.ts still reads goal from the roster');
+  assert.ok(!indexSource().includes('standingGoalFromRoster'), 'index.ts still reads goal from the roster');
   assert.ok(!read('src/renderer/src/hooks/useHive.ts').includes('withStandingGoal'), 'useHive still prepends a goal');
   assert.ok(!read('src/renderer/src/store/store.ts').match(/^\s*goal\?: string;/m), 'Agent still declares goal');
 });

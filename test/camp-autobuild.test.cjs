@@ -60,13 +60,13 @@ async function advance({ repo, worktree }, via) {
   return git(repo, 'rev-parse', 'refs/heads/lime/local');
 }
 
-function queue(f, packageTip) {
+function queue(f, packageTip, extra = {}) {
   const { CampBuildQueue } = loadTs('src/main/campBuildQueue.ts');
   const events = [];
   const mail = [];
   const buildQueue = new CampBuildQueue({
     repo: f.repo, installDir: f.installDir, settleMs,
-    packageTip, log: event => events.push(event),
+    packageTip, ...extra, log: event => events.push(event),
     mailBoss: (subject, body) => mail.push({ subject, body })
   });
   return { buildQueue, events, mail };
@@ -225,6 +225,42 @@ test('a lime/local move made by hand outside any harness merge produces one buil
   await buildQueue.poll(9 * settleMs);
   assert.deepEqual(calls, [tip]);
   assert.equal(events.filter(e => e.kind === 'build-done').length, 1);
+});
+
+test('a tip whose build was skipped is retried after the retry interval, not left unbuilt', async t => {
+  const f = fixture(t);
+  const calls = [];
+  const { buildQueue } = queue(f, async sha => {
+    calls.push(sha);
+    return calls.length === 1 ? null : f.image(sha);
+  }, { retryMs: 5 * settleMs });
+  await buildQueue.poll(0);
+  git(f.worktree, 'commit', '--allow-empty', '-m', 'by hand');
+  git(f.repo, 'merge', '--ff-only', 'worker');
+  const tip = git(f.repo, 'rev-parse', 'refs/heads/lime/local');
+  await buildQueue.poll(1);
+  await buildQueue.poll(settleMs + 1);
+  await buildQueue.poll(2 * settleMs);
+  assert.deepEqual(calls, [tip]);
+  await buildQueue.poll(7 * settleMs);
+  await buildQueue.poll(20 * settleMs);
+  assert.deepEqual(calls, [tip, tip]);
+});
+
+test('a tip the build script reports already installed (exit 76) is not retried', async t => {
+  const f = fixture(t);
+  const { buildQueue, events } = queue(f, undefined, {
+    retryMs: 5 * settleMs,
+    buildScript: async () => 'exit 76\n'
+  });
+  await buildQueue.poll(0);
+  git(f.worktree, 'commit', '--allow-empty', '-m', 'by hand');
+  git(f.repo, 'merge', '--ff-only', 'worker');
+  await buildQueue.poll(1);
+  await buildQueue.poll(settleMs + 1);
+  await buildQueue.poll(7 * settleMs);
+  await buildQueue.poll(20 * settleMs);
+  assert.equal(events.filter(e => e.kind === 'build-skipped').length, 1);
 });
 
 test('autobuild refuses an INSTALL_DIR ending in builds instead of nesting builds/builds', t => {

@@ -55,7 +55,11 @@ export interface AgentPlacement {
  *    setting that asks for containment, so only that rules it out.
  *  - The Boss also needs a CLI that can drain hive mail.
  */
+export const BOSS_NO_FABLE = 'Lime ruled the Boss never runs on Fable (2026-12-11)';
+export const isFableModel = (model: string | undefined): boolean => /fable/i.test(model ?? '');
+
 export function entryExclusion(e: AgentModelEntry, p: AgentPlacement): string | null {
+  if (p.isGod && isFableModel(e.model)) return BOSS_NO_FABLE;
   const preset = providerPreset(e.provider);
   if (p.jailProviders && !p.jailProviders.includes(e.provider)) return `the agent sandbox cannot run ${preset.label} yet`;
   if (p.isGod && !preset.canReceiveInbox) return `${preset.label} cannot drain hive mail, which the Boss needs`;

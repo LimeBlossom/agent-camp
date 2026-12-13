@@ -38,6 +38,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { planPoolClaim } = loadTs('src/main/poolAssignment.ts');
@@ -638,7 +639,7 @@ test('14a: the pool-owner fence kills the owner PTY then tears it down dormant; 
 });
 
 test('14: index.ts wires the unavailable source, the owner fence, and reclaim at the top of the pool pass', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const src = indexSource();
   assert.match(src, /hive\.setPoolWorkerUnavailableSource\(\(id\) => limitHeld\(id\) \|\| control\.snapshot\(id\)\.paused \|\| control\.snapshot\(id\)\.halted\)/);
   assert.match(src, /hive\.setPoolOwnerFence\(makePoolOwnerFence\(\{\s*isPaused: \(id\) => control\.snapshot\(id\)\.paused \|\| control\.snapshot\(id\)\.halted,[\s\S]*?ptyManager\.kill\(ptyId\)[\s\S]*?teardownPty\(ptyId, \{ dormant: true \}\)/);
   const pass = src.slice(src.indexOf('function runPoolPass'));

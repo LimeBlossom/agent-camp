@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource, indexSource } = require('../test-support/main-source.cjs');
 
 const { restartVerdict, createCheckpointMail } = loadTs('src/main/restartGuard.ts');
 const read = (rel) => readFileSync(join(__dirname, '..', rel), 'utf8');
@@ -42,14 +43,14 @@ test('the checkpoint mail is sent only on release, once, and never after a drop'
 });
 
 test('settling the checkpoint no longer mails; sendCheckpointMail does', () => {
-  const hive = read('src/main/hive.ts');
+  const hive = hiveSource();
   const settle = hive.slice(hive.indexOf('settleTestsCheckpoint(cardId'), hive.indexOf('sendCheckpointMail(cardId'));
   assert.ok(!settle.includes('CHECKPOINT passed'), 'settle must not send the mail');
   assert.ok(hive.includes('CHECKPOINT passed'));
 });
 
 test('the limitSwitch handler consults the verdict and releases the mail after the restart', () => {
-  const idx = read('src/main/index.ts');
+  const idx = indexSource();
   const h = idx.slice(idx.indexOf("ipcMain.handle('hive:limitSwitch'"));
   const body = h.slice(0, h.indexOf('\n});'));
   assert.ok(body.includes('restartVerdict('));

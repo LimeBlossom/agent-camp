@@ -14,8 +14,11 @@ import { setAppName } from './i18n';
 import { loadInstalledThemePacks } from './scene/office/themePacks';
 import { startInputLagProbe } from './perf/inputLagProbe';
 import { installRendererErrorForwarding } from './rendererErrors';
+import { installUiShotHook } from './uiShotHook';
+import { useStore } from './store/store';
 
 installRendererErrorForwarding(window);
+installUiShotHook(window, window.cth.uiShotChild === true, useStore);
 
 if (!desktopView && !snipView) startInputLagProbe((r) => window.cth.reportLag(r));
 

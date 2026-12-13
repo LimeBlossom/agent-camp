@@ -67,16 +67,6 @@ test('a card branch checked out nowhere reachable is refused, not answered with 
   assert.equal(r.seen.length, 0);
 });
 
-test('same branch name in the session repo and the card repo binds the card repo head', async (t) => {
-  const r = rig(t, (root) => ({ testsReady: { branch: 'pc/card', worktree: path.join(root, 'pc'), head: 'x' } }));
-  repo(path.join(r.root, 'gt2'), 'pc/card', 'gt2\n');
-  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's', uncovered: [] }, { ...r.ctx, cwd: path.join(r.root, 'gt2') }, fast);
-  assert.ok(!res.isError, res.content[0].text);
-  const tr = r.seen[0].body.testsReady;
-  assert.equal(tr.worktree, path.join(r.root, 'pc'));
-  assert.equal(tr.head, git(path.join(r.root, 'pc'), 'rev-parse', 'HEAD').stdout.trim());
-});
-
 test('a branch-only card whose branch name exists in the session repo too binds its project repo', async (t) => {
   const r = rig(t, () => ({ project: 'PC', branch: 'shared/name' }));
   git(path.join(r.root, 'gt'), 'checkout', '-q', '-b', 'shared/name');
@@ -89,33 +79,21 @@ test('a branch-only card whose branch name exists in the session repo too binds 
   assert.equal(tr.head, git(path.join(r.root, 'pc'), 'rev-parse', 'HEAD').stdout.trim());
 });
 
-test('a branch-only card binds its project repo, not a same-named branch in the session repo', async (t) => {
-  const r = rig(t, () => ({ branch: 'pc/card', project: 'PC' }));
-  fs.writeFileSync(path.join(r.root, 'projects.json'), JSON.stringify([{ name: 'PC', repo: path.join(r.root, 'pc') }]));
-  repo(path.join(r.root, 'gt2'), 'pc/card', 'gt2\n');
-  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's', uncovered: [] }, { ...r.ctx, cwd: path.join(r.root, 'gt2') }, fast);
-  assert.ok(!res.isError, res.content[0].text);
-  assert.equal(r.seen[0].body.testsReady.head, git(path.join(r.root, 'pc'), 'rev-parse', 'HEAD').stdout.trim());
-});
-
-test('a named but missing project repo refuses instead of falling back to a same-named branch in the session repo', async (t) => {
-  const r = rig(t, () => ({ branch: 'pc/card', project: 'PC' }));
-  const gone = path.join(r.root, 'unmounted', 'pc');
-  fs.writeFileSync(path.join(r.root, 'projects.json'), JSON.stringify([{ name: 'PC', repo: gone }]));
-  repo(path.join(r.root, 'gt2'), 'pc/card', 'gt2\n');
-  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's', uncovered: [] }, { ...r.ctx, cwd: path.join(r.root, 'gt2') }, fast);
-  assert.ok(res.isError);
-  assert.match(res.content[0].text, /unmounted/);
-  assert.equal(r.seen.length, 0);
-});
-
-test('a project missing from projects.json still binds the session repo, but the done says so', async (t) => {
+test('a project missing from projects.json is refused, even when the session repo holds the branch', async (t) => {
   const r = rig(t, () => ({ project: 'Nope', branch: 'gt/other' }));
   fs.writeFileSync(path.join(r.root, 'projects.json'), JSON.stringify([{ name: 'PC', repo: path.join(r.root, 'pc') }]));
   const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's', uncovered: [] }, r.ctx, fast);
-  assert.ok(!res.isError, res.content[0].text);
-  assert.match(res.content[0].text, /warning: project Nope's repo was not looked up \(Project "Nope" has no entry in projects\.json/);
-  assert.match(res.content[0].text, /bound .*gt from the session repo/);
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /project Nope's repo was not looked up \(Project "Nope" has no entry in projects\.json/);
+  assert.equal(r.seen.length, 0);
+});
+
+test('a card with a bad project and no branch is refused, not given the session cwd', async (t) => {
+  const r = rig(t, () => ({ project: 'Nope' }));
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, r.ctx, fast);
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /project Nope's repo was not looked up/);
+  assert.equal(r.seen.length, 0);
 });
 
 test('a refusal names the project repo it searched', async (t) => {
@@ -132,6 +110,45 @@ test('a refusal carries a failed project lookup', async (t) => {
   const r = rig(t, () => ({ project: 'Nope', branch: 'pc/missing' }));
   const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, r.ctx, fast);
   assert.equal(res.isError, true);
-  assert.match(res.content[0].text, /pc\/missing.*not checked out.*project Nope's repo was not looked up/);
+  assert.match(res.content[0].text, /project Nope's repo was not looked up/);
+  assert.equal(r.seen.length, 0);
+});
+
+test('a projects.json repo path that does not exist is refused, even when the session repo holds the branch', async (t) => {
+  const gone = path.join(os.tmpdir(), 'fc-wt-gone-' + process.pid, 'pc');
+  const r = rig(t, () => ({ project: 'PC', branch: 'gt/other' }));
+  fs.writeFileSync(path.join(r.root, 'projects.json'), JSON.stringify([{ name: 'PC', repo: gone }]));
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's', uncovered: [] }, r.ctx, fast);
+  assert.equal(res.isError, true);
+  assert.ok(res.content[0].text.includes(`project PC's repo ${gone} does not exist`), res.content[0].text);
+  assert.equal(r.seen.length, 0);
+});
+
+test('a projects.json repo path that is not a git repository is refused, even when the session repo holds the branch', async (t) => {
+  const r = rig(t, () => ({ project: 'PC', branch: 'gt/other' }));
+  fs.writeFileSync(path.join(r.root, 'projects.json'), JSON.stringify([{ name: 'PC', repo: r.root }]));
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's', uncovered: [] }, r.ctx, fast);
+  assert.equal(res.isError, true);
+  assert.ok(res.content[0].text.includes(`project PC's repo ${r.root} is not a git repository`), res.content[0].text);
+  assert.equal(r.seen.length, 0);
+});
+
+test('a refusal says the projects.json repo path does not exist', async (t) => {
+  const gone = path.join(os.tmpdir(), 'fc-wt-gone-' + process.pid, 'pc');
+  const r = rig(t, () => ({ project: 'PC', branch: 'pc/missing' }));
+  fs.writeFileSync(path.join(r.root, 'projects.json'), JSON.stringify([{ name: 'PC', repo: gone }]));
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, r.ctx, fast);
+  assert.equal(res.isError, true);
+  assert.ok(res.content[0].text.includes(`project PC's repo ${gone} does not exist`), res.content[0].text);
+  assert.equal(r.seen.length, 0);
+});
+
+test('a project card whose branch is only in the session repo is refused, not bound to the session worktree', async (t) => {
+  const r = rig(t, () => ({ project: 'PC', branch: 'gt/only' }));
+  git(path.join(r.root, 'gt'), 'checkout', '-q', '-b', 'gt/only');
+  fs.writeFileSync(path.join(r.root, 'projects.json'), JSON.stringify([{ name: 'PC', repo: path.join(r.root, 'pc') }]));
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, r.ctx, fast);
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /gt\/only.*not checked out in project PC's repo/);
   assert.equal(r.seen.length, 0);
 });

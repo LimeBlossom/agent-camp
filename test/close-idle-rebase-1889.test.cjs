@@ -13,6 +13,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { rebaseIdleWorkerBranch, closeMergeOutcome } = loadTs('src/main/harnessFfMerge.ts');
 
@@ -81,7 +82,7 @@ test('a declined queued outcome carries the cause and the reason, and a refusal 
 });
 
 test('hive.ts tries the idle rebase on a diverged close decline and writes the queued outcome to the card', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/hive.ts'), 'utf8');
+  const source = hiveSource();
   assert.match(source, /result\.cause === 'diverged'[\s\S]{0,400}rebaseIdleWorkerBranch\(/, 'the diverged decline rebases an idle worker first');
   assert.match(source, /const closeMerge = lateDecline \? closeMergeOutcome\(/, 'the queued outcome is built as a typed value');
   assert.match(source, /patchTask\(cardId, \{ closeMerge \}/, 'and written to the card as one field');

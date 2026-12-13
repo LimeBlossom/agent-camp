@@ -12,6 +12,7 @@ export type WaitingOnEntry =
   | { kind: 'card'; id: string }
   | { kind: 'restart'; why?: string }
   | { kind: 'date'; until: string }
+  | { kind: 'engine'; engine: WaitEngine }
   | { kind: 'lime'; askedAt: string }
   | { kind: 'boss-review'; head?: string; requestedAt: string }
   | { kind: 'review'; reviewer: string; head?: string; reviewCard?: string; requestedAt: string }
@@ -31,12 +32,17 @@ export type WaitingOnEntry =
 export type WorkerWait =
   | { kind: 'restart'; why?: string; at?: string }
   | { kind: 'card'; id: string; at?: string }
-  | { kind: 'date'; until: string; at?: string };
+  | { kind: 'date'; until: string; at?: string }
+  | { kind: 'engine'; engine: WaitEngine; at?: string };
+
+/** Engines an engine wait can name: those whose turns Camp reads (Antigravity's context reading). */
+export const WAIT_ENGINES = ['antigravity'] as const;
+export type WaitEngine = (typeof WAIT_ENGINES)[number];
 
 /** The park forms a worker may send, named in every refusal of one. */
-export const WORKER_WAIT_FORMS = 'waitingOn {"kind":"restart","why":"<what the restart brings>"} (released at the next Camp start), {"kind":"card","id":"<card-id>"} (an open card other than this one; released when it is done) or {"kind":"date","until":"<future ISO time>"} (released once it passes)';
+export const WORKER_WAIT_FORMS = 'waitingOn {"kind":"restart","why":"<what the restart brings>"} (released at the next Camp start), {"kind":"card","id":"<card-id>"} (an open card other than this one; released when it is done), {"kind":"date","until":"<future ISO time>"} (released once it passes) or {"kind":"engine","engine":"antigravity"} (released at the first Antigravity turn Camp reads after the park)';
 
-const WORKER_WAIT_KEYS: Record<WorkerWait['kind'], readonly string[]> = { restart: ['kind', 'why'], card: ['kind', 'id'], date: ['kind', 'until'] };
+const WORKER_WAIT_KEYS: Record<WorkerWait['kind'], readonly string[]> = { restart: ['kind', 'why'], card: ['kind', 'id'], date: ['kind', 'until'], engine: ['kind', 'engine'] };
 /** A date alone is UTC midnight; a time of day must name its zone, since Date.parse reads a zone-less time as the host's local time. */
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))?$/;
 const isoMs = (v: unknown): number => (typeof v === 'string' && ISO_TIME.test(v.trim()) ? Date.parse(v.trim()) : NaN);
@@ -45,12 +51,13 @@ const isoMs = (v: unknown): number => (typeof v === 'string' && ISO_TIME.test(v.
 export function workerWaitShapeError(v: unknown): string | null {
   if (!isRaw(v)) return `waitingOn must be "unity" or a park: ${WORKER_WAIT_FORMS}`;
   const kind = v.kind;
-  if (kind !== 'restart' && kind !== 'card' && kind !== 'date') return `waitingOn kind must be "restart", "card" or "date": ${WORKER_WAIT_FORMS}`;
+  if (kind !== 'restart' && kind !== 'card' && kind !== 'date' && kind !== 'engine') return `waitingOn kind must be "restart", "card", "date" or "engine": ${WORKER_WAIT_FORMS}`;
   const extra = Object.keys(v).filter((k) => !WORKER_WAIT_KEYS[kind].includes(k));
   if (extra.length) return `waitingOn ${kind} takes only ${WORKER_WAIT_KEYS[kind].join(', ')} (not ${extra.join(', ')}): ${WORKER_WAIT_FORMS}`;
   if (kind === 'restart' && v.why !== undefined && !hasText(v.why)) return 'waitingOn restart why must be non-empty text';
   if (kind === 'card' && !hasText(v.id)) return `waitingOn card needs the id of the card it waits on: ${WORKER_WAIT_FORMS}`;
   if (kind === 'date' && !Number.isFinite(isoMs(v.until))) return `waitingOn date until must be an ISO time with a zone, such as 2026-12-09T15:00:00Z or 2026-12-09T09:00:00-06:00: ${WORKER_WAIT_FORMS}`;
+  if (kind === 'engine' && !(WAIT_ENGINES as readonly unknown[]).includes(v.engine)) return `waitingOn engine must name one of ${WAIT_ENGINES.join(', ')}: ${WORKER_WAIT_FORMS}`;
   return null;
 }
 
@@ -132,6 +139,7 @@ function waitsIn(card: unknown, board: BoardIndex): WaitingOnEntry[] {
     waits.push({ kind: 'card', id: worker.id });
   }
   if (worker?.kind === 'date') waits.push({ kind: 'date', until: worker.until });
+  if (worker?.kind === 'engine') waits.push({ kind: 'engine', engine: worker.engine });
 
   if (Array.isArray(card.humanQA)) {
     for (const q of card.humanQA) {
@@ -213,6 +221,7 @@ export function waitLabel(w: WaitingOnEntry): string {
   if (w.kind === 'card') return `\`${w.id}\``;
   if (w.kind === 'resource') return w.name;
   if (w.kind === 'date') return `date ${w.until}`;
+  if (w.kind === 'engine') return `${w.engine} turn`;
   if (w.kind === 'harness-check') return `harness check ${w.check}`;
   if (w.kind === 'dirty-worktree') return w.mustAct === 'boss' ? 'dirty-worktree (Boss must record keep or discard)' : `dirty-worktree (${w.holder} must commit)`;
   return w.kind;
@@ -293,17 +302,22 @@ export function planWorkerWait(wait: Raw, cardId: string, allTasks: readonly unk
     if (loop) return `waitingOn card ${id} would close a wait cycle (${loop.join(' -> ')}): neither could ever finish, so park ${cardId} on what ${id} waits on instead, or ask the Boss`;
     return { kind: 'card', id, at: now };
   }
+  if (wait.kind === 'engine') return { kind: 'engine', engine: wait.engine as WaitEngine, at: now };
   const until = new Date(isoMs(wait.until)).toISOString();
   if (Date.parse(until) <= Date.parse(now)) return `waitingOn date ${String(wait.until)} has already passed: ${WORKER_WAIT_FORMS}`;
   return { kind: 'date', until, at: now };
 }
 
+/** Epoch ms of the latest turn Camp read from each engine. */
+export type EngineTurns = Readonly<Partial<Record<WaitEngine, number>>>;
+
 /** A worker wait the harness lifts, with the note that says what changed. */
 export interface WorkerWaitRelease { id: string; note: string }
 
-/** The worker waits that end now: every restart wait at a Camp start, a date wait once `now` reaches it, and a
- *  card wait once the named card is done or gone. Done cards are skipped; their wait no longer matters. */
-export function releaseWorkerWaitsPlan(allTasks: readonly unknown[], opts: { now: string; appStart?: boolean }): WorkerWaitRelease[] {
+/** The worker waits that end now: every restart wait at a Camp start, a date wait once `now` reaches it, a
+ *  card wait once the named card is done or gone, and an engine wait once `engineTurns` (epoch ms of each
+ *  engine's latest turn Camp read) passes the park. Done cards are skipped; their wait no longer matters. */
+export function releaseWorkerWaitsPlan(allTasks: readonly unknown[], opts: { now: string; appStart?: boolean; engineTurns?: EngineTurns }): WorkerWaitRelease[] {
   const cards = allTasks.filter(isRaw);
   const nowMs = Date.parse(opts.now);
   const out: WorkerWaitRelease[] = [];
@@ -313,6 +327,8 @@ export function releaseWorkerWaitsPlan(allTasks: readonly unknown[], opts: { now
     if (w.kind === 'restart' && opts.appStart) out.push({ id: c.id, note: `park released: Camp restarted, which this card waited on${hasText(w.why) ? ` (${w.why})` : ''}.` });
     if (w.kind === 'date' && Number.isFinite(nowMs) && nowMs >= Date.parse(w.until)) out.push({ id: c.id, note: `park released: the date it waited on (${w.until}) has passed.` });
     if (w.kind === 'card' && !cardOpen(w.id, cards)) out.push({ id: c.id, note: `park released: card ${w.id}, which this card waited on, is done.` });
+    const turn = w.kind === 'engine' ? opts.engineTurns?.[w.engine] : undefined;
+    if (w.kind === 'engine' && turn !== undefined && turn > (Date.parse(w.at ?? '') || 0)) out.push({ id: c.id, note: `park released: Camp read an ${w.engine} turn at ${new Date(turn).toISOString()}, which this card waited on.` });
   }
   return out;
 }

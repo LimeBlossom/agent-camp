@@ -682,30 +682,8 @@ function releaseCompileErrorLines(logPath: string | null | undefined): string {
   }
 }
 
-/** Package sources Unity must download or clone into Library/PackageCache; builtin, embedded and local need nothing. */
-const CACHED_PACKAGE_SOURCES = new Set(['git', 'registry']);
-
-/** Unity in the jail has no network, so a downloaded package (git or registry in Packages/packages-lock.json) cannot
- *  resolve into a throwaway project's empty Library, and a cold resolve eats the compile timeout. Copy the host
- *  repo's already-resolved Library/PackageCache entries for those packages in (reflink where the filesystem allows).
- *  Returns the folder names copied; never throws. */
-export function seedPackageCache(repo: string, worktree: string): string[] {
-  const seeded: string[] = [];
-  try {
-    const lock = JSON.parse(fs.readFileSync(path.join(worktree, 'Packages', 'packages-lock.json'), 'utf8')) as { dependencies?: Record<string, { source?: string }> };
-    const gitNames = Object.entries(lock.dependencies ?? {}).filter(([, v]) => CACHED_PACKAGE_SOURCES.has(String(v?.source))).map(([k]) => k);
-    const hostCache = path.join(repo, 'Library', 'PackageCache');
-    const wtCache = path.join(worktree, 'Library', 'PackageCache');
-    if (!gitNames.length || !fs.existsSync(hostCache) || path.resolve(hostCache) === path.resolve(wtCache)) return seeded;
-    for (const entry of fs.readdirSync(hostCache)) {
-      if (!gitNames.some((n) => entry.startsWith(n + '@')) || fs.existsSync(path.join(wtCache, entry))) continue;
-      fs.mkdirSync(wtCache, { recursive: true });
-      const cp = spawnSync('cp', ['-a', '--reflink=auto', path.join(hostCache, entry), path.join(wtCache, entry)], { encoding: 'utf8' });
-      if (cp.status === 0) seeded.push(entry);
-    }
-  } catch { /* no lock file or unreadable cache: Unity resolves (or fails) as before */ }
-  return seeded;
-}
+export { seedPackageCache } from './packageCacheSeed';
+import { seedPackageCache } from './packageCacheSeed';
 
 /** Asset Store plugins (e.g. Assets/Demigiant) are gitignored, so a throwaway worktree lacks them and the compile fails
  *  with CS0246. Link every ignored entry under Assets/ that the main checkout has and the worktree lacks, derived from

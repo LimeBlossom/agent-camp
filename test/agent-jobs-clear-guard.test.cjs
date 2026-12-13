@@ -32,6 +32,7 @@ const os = require('node:os');
 const vm = require('node:vm');
 const { spawn } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
 
@@ -1026,7 +1027,7 @@ test('phone server and page show running background jobs and Clear jobs control 
 // 10. Desktop main, preload, renderer wiring for Clear jobs & runaway guard
 // ---------------------------------------------------------------------------
 test('desktop main, preload, useHive, AgentStrip and AgentCard wire Clear jobs (live + dormant) and runaway guard', () => {
-  const mainSrc = fs.readFileSync(path.join(ROOT, 'src/main/index.ts'), 'utf8');
+  const mainSrc = indexSource();
   const preloadSrc = fs.readFileSync(path.join(ROOT, 'src/preload/index.ts'), 'utf8');
   const useHiveSrc = fs.readFileSync(path.join(ROOT, 'src/renderer/src/hooks/useHive.ts'), 'utf8');
   const stripSrc = fs.readFileSync(path.join(ROOT, 'src/renderer/src/components/AgentStrip.tsx'), 'utf8');

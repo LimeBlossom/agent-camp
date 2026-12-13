@@ -11,6 +11,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const nudge = () => loadTs('src/shared/hiveNudge.ts');
 const { mailWakesAgent, dormantWakeReason } = loadTs('src/shared/dormantWake.ts');
@@ -57,13 +58,13 @@ test('the broker sends its queued notice as progress and its result as a normal 
   const broker = src('src/main/unityBroker.ts');
   const defer = broker.slice(broker.indexOf('private deferWithNotice('));
   assert.match(defer.slice(0, defer.indexOf('\n  }\n')), /\{ progress: true \}/, 'deferWithNotice passes { progress: true }');
-  const index = src('src/main/index.ts');
-  const wiring = index.slice(index.indexOf('const unityBroker = new UnityBroker('));
+  const index = indexSource();
+  const wiring = index.slice(index.indexOf('unityBroker = new UnityBroker('));
   assert.match(wiring.slice(0, wiring.indexOf('log:')), /progress/, 'index.ts forwards the flag into hive.send');
 });
 
 test('both live wake paths skip progress-only mail', () => {
-  const index = src('src/main/index.ts');
+  const index = indexSource();
   const beat = index.slice(index.indexOf('function runWorkerWakeBeat('));
   assert.match(beat.slice(0, beat.indexOf('workerWake.decide(')), /inboxIds: liveWakeIds\(hive\.inbox\(agentId\)\)/);
   const hook = src('src/renderer/src/hooks/useHive.ts');

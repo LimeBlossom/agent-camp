@@ -19,6 +19,7 @@ const React = require('react');
 const ReactDOMServer = require('react-dom/server');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 // Mock electron ipcMain
 const electron = require.resolve('electron');
@@ -528,10 +529,10 @@ test('ITEM 3: CodexResetCreditNotices suppresses actionable reset expiry alert w
 // ─── Section E: Main Wiring Coverage ──────────────────────────────────────────
 
 test('WIRING: main limitBeat checks codexResetCreditNotices with latest codexLimits on limitPollMs beat', () => {
-  const indexSrc = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const indexSrc = indexSource();
   assert.match(
     indexSrc,
-    /const\s+codexResetCreditNotices\s*=\s*new\s+CodexResetCreditNotices\(/,
+    /codexResetCreditNotices\s*=\s*new\s+CodexResetCreditNotices\(/,
     'src/main/index.ts must instantiate codexResetCreditNotices'
   );
   assert.match(

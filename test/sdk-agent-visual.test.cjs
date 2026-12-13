@@ -6,6 +6,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { sdkAgentView, sdkStateSnapshot } = loadTs('src/shared/sdkAgentView.ts');
 const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
 
@@ -45,7 +46,7 @@ test('the main-side snapshot lists enrolled ids and only running wakes', () => {
 test('renderer wiring: strip card and detail pane use the view; main exposes the snapshot; i18n has the strings', () => {
   assert.match(read('src/renderer/src/components/AgentStrip.tsx'), /sdkAgentView/);
   assert.match(read('src/renderer/src/components/AgentDetailPanel.tsx'), /sdkAgentView/);
-  assert.match(read('src/main/index.ts'), /ipcMain\.handle\('agent-sdk:state'/);
+  assert.match(indexSource(), /ipcMain\.handle\('agent-sdk:state'/);
   assert.match(read('src/preload/index.ts'), /agent-sdk:state/);
   const en = JSON.parse(read('src/renderer/src/i18n/locales/en.json'));
   for (const k of ['badge', 'working', 'idle', 'headlessTitle', 'headlessDesc', 'stalled']) assert.ok(typeof en.sdkAgent?.[k] === 'string', k);

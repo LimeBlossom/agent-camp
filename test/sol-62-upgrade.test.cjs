@@ -32,7 +32,7 @@ test('the Codex picker offers GPT-6.2 Sol where GPT-6.1 Sol was, and keeps Astra
   assert.equal(ids[1], NEW, 'first real model after CLI default');
   assert.equal(modelsForProvider('codex')[1].label, 'GPT-6.2 Sol');
   assert.ok(!ids.includes(OLD), 'GPT-6.1 Sol is no longer offered');
-  for (const kept of ['gpt-6.2-astra', 'gpt-6.1-terra', 'gpt-6-luna']) assert.ok(ids.includes(kept), kept);
+  for (const kept of ['gpt-6.3-astra', 'gpt-6.1-terra', 'gpt-6-luna']) assert.ok(ids.includes(kept), kept);
 });
 
 test('both catalog copies agree on the Codex list', () => {
@@ -134,7 +134,7 @@ test('other engines and other Codex models are untouched, and the migration is i
   const home = tmpHome();
   const others = [
     { id: 'c', provider: 'claude', model: 'claude-opus-5-5', command: 'claude --model claude-opus-5-5' },
-    { id: 'l', provider: 'codex', model: 'gpt-6-luna', command: 'codex --model gpt-6-luna -a never', models: [{ provider: 'codex', model: 'gpt-6.2-astra' }] },
+    { id: 'l', provider: 'codex', model: 'gpt-6-luna', command: 'codex --model gpt-6-luna -a never', models: [{ provider: 'codex', model: 'gpt-6.3-astra' }] },
     { id: 'g', provider: 'antigravity', model: 'claude-opus-5-5-medium', models: [{ provider: 'antigravity', model: 'Gemini 4 Carbon (Medium)' }] }
   ];
   rosterWith(home, { agents: [...others, solAgent()] });
@@ -225,7 +225,7 @@ test('an old install with no roster.json migrates active Sol 6.1 workers from lo
 
   const others = [
     { id: 'c', name: 'ClaudeWorker', provider: 'claude', model: 'claude-opus-5-5', command: 'claude --model claude-opus-5-5' },
-    { id: 'l', name: 'LunaWorker', provider: 'codex', model: 'gpt-6-luna', command: 'codex --model gpt-6-luna -a never', models: [{ provider: 'codex', model: 'gpt-6.2-astra', maxPercent: 75 }] },
+    { id: 'l', name: 'LunaWorker', provider: 'codex', model: 'gpt-6-luna', command: 'codex --model gpt-6-luna -a never', models: [{ provider: 'codex', model: 'gpt-6.3-astra', maxPercent: 75 }] },
     { id: 'g', name: 'AgyWorker', provider: 'antigravity', model: 'claude-opus-5-5-medium', models: [{ provider: 'antigravity', model: 'Gemini 4 Carbon (Medium)', maxPercent: 85 }] }
   ];
   const archivedSol = solAgent({ id: 'arch-1' });

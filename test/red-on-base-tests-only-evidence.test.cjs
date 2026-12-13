@@ -63,7 +63,8 @@ test('a tests-only card whose base run is green with no evidence is reopened, an
   const r = redOnBaseReopen(card(), HEAD, TESTS_ONLY_GREEN);
   assert.ok(r);
   assert.match(r.reason, /these tests do not catch the bug/);
-  assert.match(r.reason, /"evidence"/);
+  assert.match(r.reason, /evidence/);
+  assert.match(r.reason, /finish_card's evidence field/);
 });
 
 test('a card that changes src is reopened even with evidence: the gate stays', () => {

@@ -4,7 +4,7 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, st
 import { performance } from 'node:perf_hooks';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CAMP_READY_TIMEOUT_MS as READY_TIMEOUT_MS, isCampRestartReplacement, runCampRestartWatchdog, weeklyModelCheckPaths, type WatchdogRequest } from './campRestart';
+import { CAMP_READY_TIMEOUT_MS as READY_TIMEOUT_MS, isCampRestartReplacement, repointFailedCurrent, runCampRestartWatchdog, weeklyModelCheckPaths, type WatchdogRequest } from './campRestart';
 import { processIdentity } from './campActivity';
 import { deliverWatchdogOutcome } from './campFailureDrop';
 
@@ -100,6 +100,7 @@ async function run(request: WatchdogRequest, root: string, oldPid: number, oldId
       }
       return false;
     },
+    repointCurrent: () => { repointFailedCurrent(request.execPath, request.expectedSha, request.rollbackPath); },
     readStartupEvents,
     now: () => performance.now(),
     wait,

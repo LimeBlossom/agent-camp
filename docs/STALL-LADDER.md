@@ -23,7 +23,7 @@ Any real work/model activity (`lastWorkAt`, `modelActivityAt`) newer than the st
 - **Agent busy on another card**: its activity advances, so the watch resets and the ladder never starts. A stall with a doing card never releases that card, only unstarted todo cards (rung 3).
 - **Dormant agent** (no live session): there is nothing to nudge, so rung 1 is skipped: the first action is the fresh wake (rung 2), then release.
 - **Undelivered nudge** (card 2289): when rung 1 types nothing (no pty, or the todo nudger withholds every card and there is no mail), the nudge rung is not spent: a `stall-nudge-undelivered` row is logged instead of the `nudge` rung and the restart runs at once.
-- **Held / closing time / on-hold / quota-blocked or switch pending**: pending is null (paused) or the reason names quota, so the ladder does not act (unchanged from today's mail skipping paused agents); quota-blocked stalls keep today's single Boss mail since a restart cannot fix them.
+- **Paused agents** include agents on hold, agents in closing time, and terminal agents with a switch or checkpoint restart pending. The ladder resumes after the hold clears. Usage limits keep the single Boss mail.
 - **Boss agent**: never restarted or released; keeps its self-addressed wake mail.
 
 ## Side effects (injected, so tests need no Electron)

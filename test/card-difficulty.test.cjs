@@ -3,6 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { hardestOpenDifficulty, engineOrderFor, isDifficulty } = loadTs('src/shared/difficulty.ts');
 const { tierWalk } = loadTs('src/shared/modelTiers.ts');
@@ -80,7 +81,7 @@ test('fresh session difficulty follows the next card, including priority and doi
   const ts = require('typescript');
   const vm = require('node:vm');
   const { openCards } = loadTs('src/main/todoNudge.ts');
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const source = indexSource();
   const fn = ['cardDifficulty(agentId: string): Difficulty | undefined', 'nextOpenCard(agentId: string): NudgeCard | undefined', 'sessionCard(agentId: string): NudgeCard | undefined']
     .map((sig) => source.match(new RegExp(`function ${sig.replace(/[()|]/g, '\\$&')} \\{[\\s\\S]*?\\n\\}`))[0]).join('\n');
   let ledger = [card('easy-first', 'todo', { priority: 'high', difficulty: 'easy' }), card('hard-later', 'todo', { priority: 'low', difficulty: 'hard' })];
@@ -103,7 +104,7 @@ test('the Boss on a hard card launches at medium and the ledger records what the
   const path = require('node:path');
   const ts = require('typescript');
   const vm = require('node:vm');
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const source = indexSource();
   const fn = source.match(/function spawnEffort\(id: string, provider: string\): EffortLevel \| undefined \{[\s\S]*?\n\}/)[0];
   const decl = "const spawnedEffort = new Map<string, string>();";
   assert.ok(source.includes(decl));

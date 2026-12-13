@@ -11,6 +11,7 @@ const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { renderableRepo, bossPromptGrows } = require('../test-support/renderable-repo.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { deriveDoneTokens, deriveDiffTokens, WAKE_CALL_NAMES } = loadTs('src/main/harnessFfMerge.ts');
 const { tokensError } = loadTs('src/shared/closeFields.ts');
@@ -112,7 +113,7 @@ test('neither the worker start prompt nor the Boss prompt tells anyone to retype
   const text = startPromptText({ isGod: false, memoryPath: '/h/a/memory.md', archivePath: '/h/a/memory-archive.md', memoryChars: 10, myTasksPath: '/h/a/my-tasks.md', tasksPath: '/h/tasks.json', inboxDir: '/h/a/inbox', messages: [], tasks: [{ id: 'c1', title: 'T', status: 'doing', project: 'PokeCamp' }] });
   assert.ok(!/Send the same figures as a typed field/.test(text), 'worker start prompt');
   assert.match(text, /payer and reason/);
-  const hiveSrc = fs.readFileSync(path.join(__dirname, '..', 'src/main/hive.ts'), 'utf8');
+  const hiveSrc = hiveSource();
   assert.ok(!/add a the typed tokens field/.test(hiveSrc), 'Boss prompt');
 });
 

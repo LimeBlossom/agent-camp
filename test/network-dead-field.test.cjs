@@ -10,6 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -57,7 +58,7 @@ test('the modal holds no network state and the setWorkspace IPC carries none', (
   assert.ok(!/\bnetwork\b|setNetwork/.test(modal), 'modal still touches network');
   const preload = fs.readFileSync(path.join(ROOT, 'src/preload/index.ts'), 'utf8');
   assert.ok(!/setWorkspace: \(id: string, patch: \{[^}]*network/.test(preload), 'setWorkspace patch type carries network');
-  const main = fs.readFileSync(path.join(ROOT, 'src/main/index.ts'), 'utf8');
+  const main = indexSource();
   assert.ok(!/network: p\.network/.test(main), 'IPC still forwards network');
   assert.ok(/dropInertNetworkFlags\(\)/.test(main), 'migration not run on load');
 });

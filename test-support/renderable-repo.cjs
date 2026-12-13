@@ -91,20 +91,22 @@ function replaceOnce(src, anchor, text, rel) {
 // Edits whose effect on the rendered prompts is known (card 2200). Each throws when its anchor is gone.
 
 const HIVE = 'src/main/hive.ts';
+/** The role prompt text moved here from hive.ts (card 4500). */
+const HIVE_PROMPTS = 'src/main/hivePrompts.ts';
 const DORMANT = 'src/shared/dormantWake.ts';
 const CAMP_TOOLS = 'src/main/campTools.ts';
-const ENV_LINE = '      `Env vars available to you: AGENT_ID, AGENT_NAME, HIVE_ROOT, AGENT_DIR.`';
+const ENV_LINE = '    `Env vars available to you: AGENT_ID, AGENT_NAME, HIVE_ROOT, AGENT_DIR.`';
 const READ_MEMORY = '  steps.push(`Read ${w.memoryPath}.`);';
 
 /** A multi-line template literal in the role prompt both Boss and worker get; every line is under 60 characters. */
-const bossPromptGrows = { [HIVE]: (s) => insertBefore(s, ENV_LINE, '      `Keep the queue short.\nRead each card once.\nReport in one line.\nThen end the turn.`,\n', HIVE) };
+const bossPromptGrows = { [HIVE_PROMPTS]: (s) => insertBefore(s, ENV_LINE, '    `Keep the queue short.\nRead each card once.\nReport in one line.\nThen end the turn.`,\n', HIVE_PROMPTS) };
 /** The same shape of literal in hive.ts that no prompt renders. */
 const deadTemplate = { [HIVE]: (s) => s + '\nexport const NOT_A_PROMPT_2200 = `Nothing renders this.\nIt is only a constant.\nNo model reads it.`;\n' };
 /** Short concatenated strings added to the worker start prompt. */
 const startPromptGrows = { [DORMANT]: (s) => insertBefore(s, READ_MEMORY, "  steps.push('Keep it short. ' +\n    'Read each card once. ' +\n    'Report in one line.');\n", DORMANT) };
 
 /** Growth reached only when a launch sets semanticMemory: the default flags render none of it. */
-const memoryLineGrows = { [HIVE]: (s) => replaceOnce(s, 'memory.md, memory-archive.md and your other', 'Keep each recall short. memory.md, memory-archive.md and your other', HIVE) };
+const memoryLineGrows = { [HIVE_PROMPTS]: (s) => replaceOnce(s, 'memory.md, memory-archive.md and your other', 'Keep each recall short. memory.md, memory-archive.md and your other', HIVE_PROMPTS) };
 /** Growth reached only by a wake that carries a handoff note: the sample card shape renders none of it. */
 const handoffGrows = { [DORMANT]: (s) => replaceOnce(s, 'That session may have left uncommitted changes:', 'Keep your first reply to one line. That session may have left uncommitted changes:', DORMANT) };
 /** Growth in the Boss idle line, reached only when no work is pending. */

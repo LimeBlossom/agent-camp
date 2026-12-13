@@ -10,6 +10,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 delete process.env.CAMP_REPO_PATH;
 const { campRepo } = loadTs('src/main/workspacePaths.ts');
@@ -39,7 +40,7 @@ test('campRepo ignores CAMP_REPO_PATH in the environment', (t) => {
 });
 
 test('index.ts no longer reads CAMP_REPO_PATH', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const src = indexSource();
   assert.equal(/process\.env\.CAMP_REPO_PATH/.test(src), false);
   assert.equal((src.match(/campRepo\(hive\.root\(\)\)/g) || []).length, 2);
 });

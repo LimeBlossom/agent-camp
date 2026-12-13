@@ -14,6 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { CAMP_MCP_TOOLS, handleCampMcpCall } = loadTs('src/main/campTools.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -238,7 +239,7 @@ test('router reports a clear no-op when agent is not pinned, and refuses unknown
 });
 
 test('src/main/index.ts wires hive.setClearPinHook through the same clearAgentPin path as /api/clear-pin', () => {
-  const src = fs.readFileSync(path.join(ROOT, 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   assert.match(src, /hive\.setClearPinHook\(/, 'index.ts must register hive.setClearPinHook');
   const hookCall = src.slice(src.indexOf('hive.setClearPinHook('), src.indexOf('hive.setClearPinHook(') + 300);
   assert.match(hookCall, /clearAgentPin/, 'setClearPinHook must route through the shared clearAgentPin helper');

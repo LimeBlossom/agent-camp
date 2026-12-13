@@ -9,9 +9,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const ROOT = path.join(__dirname, '..');
-const source = fs.readFileSync(path.join(ROOT, 'src/main/index.ts'), 'utf8');
+const source = indexSource();
 const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
 
 function fnJs(name) {
@@ -35,6 +36,7 @@ function missionContext(missions) {
     armHeartbeat() {},
     hive: { enabled: () => true, send: (msg) => { calls.sent.push(msg); } },
     OPS_STANDUP_MISSION: { id: 'ops-standup' },
+    SKILL_REVIEW_MISSION: { id: 'skill-review' },
     sendOpsStandup: (m) => { calls.standups.push(m.id); },
     emitContextTrigger() {},
     contextRule() { return {}; },

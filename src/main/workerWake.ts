@@ -36,7 +36,7 @@ import type { WakeMode } from '../shared/hiveNudge';
 
 /** The exact nudge the renderer's inbox-wake loop would have typed. */
 export const WORKER_WAKE_NUDGE =
-  'You have new hive inbox message(s) — read your inbox, act on them now, and file handled ones with `hive-ack <id>...` (one command files several at once). Act autonomously; only message the Boss ("to":"boss") if you genuinely need a decision.';
+  'You have new hive inbox message(s). Read your inbox and work what is pending; ack per PROTOCOL.md.';
 
 /** No PTY output for this long = genuinely idle (renderer QUIESCE_IDLE_MS). */
 export const WORKER_WAKE_IDLE_MS = 12_000;

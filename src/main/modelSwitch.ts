@@ -24,6 +24,8 @@ export interface SwitchAgentView {
 }
 
 export interface ModelSwitchDeps {
+  /** Why an entry may not run for this agent at all; null when it may. */
+  exclusion?(id: string, e: AgentModelEntry): string | null;
   now(): number;
   agent(id: string): SwitchAgentView | null;
   /** The terminal has stopped producing output. */
@@ -50,7 +52,7 @@ export interface ModelSwitchDeps {
 
 export type SwitchResult =
   | { ok: true; state: 'pending' | 'switching' | 'applied'; from: string; to: string; noop?: boolean }
-  | { ok: false; code: 'unknown-agent' | 'unknown-entry' | 'boss-unconfirmed' | 'reserved'; error: string };
+  | { ok: false; code: 'unknown-agent' | 'unknown-entry' | 'boss-unconfirmed' | 'reserved' | 'excluded'; error: string };
 
 export interface SwitchStatus { to: string; state: 'pending' | 'switching' }
 
@@ -109,6 +111,8 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
     const a = deps.agent(agentId);
     if (!a) return { ok: false, code: 'unknown-agent', error: 'unknown agent' };
     if (a.isGod && !opts.confirmBoss) return { ok: false, code: 'boss-unconfirmed', error: 'switching the Boss needs confirmation' };
+    const why = deps.exclusion?.(agentId, entry);
+    if (why) return { ok: false, code: 'excluded', error: `${entryLabel(entry)} is refused for ${a.name}: ${why}` };
     const chosen = deps.choices(agentId).find((e) => sameEntry(e, entry));
     if (!chosen) return { ok: false, code: 'unknown-entry', error: `${entryLabel(entry)} is not available for this agent` };
     const refused = deps.pinRefusal?.(agentId, chosen);
@@ -163,6 +167,12 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
   /** The restart happened (or the agent is gone): the switch is no longer in flight. */
   function completed(id: string): void { queue.delete(id); }
 
+  /** A timed-out restart has no fresh session to consume its one-shot pin. */
+  function failed(id: string): void {
+    completed(id);
+    if (oneShot.has(id)) clearPin(id);
+  }
+
   /** The entry pinned for `id` while `usable` says it has room, and where the pin came from.
    *  A session pin lapses when it has none, a fresh-restart pin after this call; the
    *  persisted one stays and applies again after its reset. */
@@ -190,7 +200,7 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
   /** Drop the session pin, as clearing the persisted one does. */
   function clearPin(id: string): void { pins.delete(id); oneShot.delete(id); }
 
-  return { switchAgentModel, freshRestart, tick, completed, status, pinned, pinnedEntry, restartOn, clearPin };
+  return { switchAgentModel, freshRestart, tick, completed, failed, status, pinned, pinnedEntry, restartOn, clearPin };
 }
 
 export type ModelSwitcher = ReturnType<typeof createModelSwitcher>;

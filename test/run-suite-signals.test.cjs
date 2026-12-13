@@ -1,4 +1,5 @@
 'use strict';
+// The watchdog is pushed out of reach (CAMP_SUITE_WATCHDOG_POLL_MS), so only the wrapper's own handler can do the cleanup.
 // SIGINT, SIGTERM and SIGHUP delivered to tools/run-suite.cjs must kill the suite group, remove the per-run tmp folder and exit 128+n.
 const test = require('node:test');
 const assert = require('node:assert');
@@ -37,7 +38,7 @@ test('hangs', async () => {
 `);
     let pids = [];
     t.after(() => { for (const p of pids) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } } fs.rmSync(dir, { recursive: true, force: true }); });
-    const wrapper = spawn(process.execPath, [wrapperPath, fixture], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, NODE_TEST_CONTEXT: undefined, TMPDIR: privateTmp } });
+    const wrapper = spawn(process.execPath, [wrapperPath, fixture], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, NODE_TEST_CONTEXT: undefined, TMPDIR: privateTmp, CAMP_SUITE_WATCHDOG_POLL_MS: '600000' } });
     let stderr = '';
     wrapper.stderr.on('data', (d) => { stderr += d; });
     const exited = new Promise((resolve) => wrapper.on('close', (c, s) => resolve({ c, s })));
@@ -45,11 +46,12 @@ test('hangs', async () => {
     pids = fs.readFileSync(pidFile, 'utf8').split(',').map(Number);
     assert.ok(pids.every(alive));
     assert.ok(fs.readdirSync(privateTmp).some((n) => n.startsWith('camp-suite-run-')), 'per-run folder should exist while running');
+    assert.ok(fs.readdirSync(privateTmp).some((n) => /^camp-suite-\d+\.tap$/.test(n)), 'TAP file should exist while running');
     wrapper.kill(sig);
     const res = await exited;
     assert.deepStrictEqual(res, { c: code, s: null });
     assert.ok(stderr.includes('note: new Camp-named entries in the real temp root') && stderr.includes(leakName), 'signal path should print the leak note: ' + stderr);
     await until(() => pids.every((p) => !alive(p)), 'test processes survived ' + sig + ': ' + pids);
-    assert.deepStrictEqual(fs.readdirSync(privateTmp).filter((n) => n.startsWith('camp-suite-run-')), []);
+    assert.deepStrictEqual(fs.readdirSync(privateTmp).filter((n) => n.startsWith('camp-suite-')), []);
   });
 }

@@ -9,6 +9,7 @@ const path = require('node:path');
 const { EventEmitter } = require('node:events');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const backlog = loadTs('src/shared/backlog.ts');
 const { DEFAULT_PRIORITY } = loadTs('src/shared/taskPriority.ts');
@@ -217,7 +218,7 @@ test('phone /api/backlog-add delegates to shared buildBacklogCard with full vali
 // (c) Desktop IPC and BacklogTab wiring
 
 test('main process and preload expose desktop backlog-add and valid projects IPC', () => {
-  const mainSrc = read('src/main/index.ts');
+  const mainSrc = indexSource();
   const preloadSrc = read('src/preload/index.ts');
 
   assert.match(mainSrc, /ipcMain\.handle\(\s*['"]hive:projects['"]/, 'main must handle hive:projects');

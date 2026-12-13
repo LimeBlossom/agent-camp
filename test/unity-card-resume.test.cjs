@@ -327,7 +327,9 @@ test('a card the worker blocked for another reason after filing is not resumed b
   await f.broker.handle('a1', f.request('unrelated.json', { args: ['-projectPath', '/etc'], cardId: 'c1' }));
   assert.equal(f.store.c1.status, 'doing', 'a card blocked for its own reason stays blocked');
   assert.equal(f.resumes.length, 0);
-  assert.doesNotMatch(f.notes.find((n) => n.id === 'a1').body, /c1/, 'the wake says nothing about the card');
+  // The body quotes its result path, which sits under a random temp dir; take that out before looking for the id.
+  const wake = f.notes.find((n) => n.id === 'a1').body.split(path.dirname(f.hive)).join('<home>');
+  assert.doesNotMatch(wake, /c1/, 'the wake says nothing about the card');
   f.clock.now += (UNITY_RESULT_BOSS_NOTICE_MIN_DEFAULT + 1) * MIN;
   await f.broker.tick();
   assert.deepEqual(bossNotes(f), [], 'no Unity notice for a card not waiting on Unity');

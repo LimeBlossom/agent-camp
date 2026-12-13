@@ -1,4 +1,5 @@
 'use strict';
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -132,7 +133,7 @@ test('helperCandidatesFromWalk leaves read unavailable when only general-shell p
   const walk = [
     { entry: { provider: 'claude', model: 'claude-sonnet-5-5' } },
     { entry: { provider: 'antigravity', model: 'gemini-3-pro' } },
-    { entry: { provider: 'codex', model: 'gpt-6.2-astra' } }
+    { entry: { provider: 'codex', model: 'gpt-6.3-astra' } }
   ];
   const exhausted = claudeHelper.helperCandidatesFromWalk(walk, {
     isAvailable: (e) => e.provider !== 'claude'
@@ -142,7 +143,7 @@ test('helperCandidatesFromWalk leaves read unavailable when only general-shell p
 
 test('read selects a verified Codex fallback from the eligible Camp walk', () => {
   const claude = { provider: 'claude', model: 'claude-sonnet-5-5' };
-  const codex = { provider: 'codex', model: 'gpt-6.2-astra' };
+  const codex = { provider: 'codex', model: 'gpt-6.3-astra' };
   const walk = [codex, claude].map((entry) => ({ entry }));
   const fallback = { ...codex, capability: 'inspection-v1' };
   const options = { mode: 'read', codexReadReady: true, isAvailable: () => true };
@@ -157,7 +158,7 @@ test('read selects a verified Codex fallback from the eligible Camp walk', () =>
 test('helper planner reports bounded per-gate exclusions and verified fallback eligibility', () => {
   const walk = [
     { entry: { provider: 'claude', model: 'claude-sonnet-5-5' } },
-    { entry: { provider: 'codex', model: 'gpt-6.2-astra' } },
+    { entry: { provider: 'codex', model: 'gpt-6.3-astra' } },
     { entry: { provider: 'antigravity', model: 'gemini-3-pro' } }
   ];
   const cases = [
@@ -182,7 +183,7 @@ test('helperCandidatesFromWalk enforces localOnly restriction', () => {
   assert.equal(typeof claudeHelper.helperCandidatesFromWalk, 'function');
   const walk = [
     { entry: { provider: 'claude', model: 'claude-sonnet-5-5' } },
-    { entry: { provider: 'codex', model: 'gpt-6.2-astra' } }
+    { entry: { provider: 'codex', model: 'gpt-6.3-astra' } }
   ];
   const localOk = claudeHelper.helperCandidatesFromWalk(walk, {
     localOnly: true,
@@ -216,7 +217,7 @@ test('Claude read mode registers only inspection tools and explicitly denies Bas
 test('helperCandidatesFromWalk filters Codex from run mode and reports capability limitation', () => {
   const walk = [
     { entry: { provider: 'claude', model: 'claude-sonnet-5-5' } },
-    { entry: { provider: 'codex', model: 'gpt-6.2-astra' } }
+    { entry: { provider: 'codex', model: 'gpt-6.3-astra' } }
   ];
   const runAll = claudeHelper.helperCandidatesFromWalk(walk, {
     isAvailable: () => true
@@ -238,7 +239,7 @@ test('handleHelperMcpCall filters Codex from run mode even if returned by a plan
       run: async (argv) => { launched.push(argv.command); return { code: 0, stdout: '' }; },
       cwd: '/w',
       resolvePlan: async () => ({
-        candidates: [{ provider: 'codex', model: 'gpt-6.2-astra', capability: 'inspection-v1' }]
+        candidates: [{ provider: 'codex', model: 'gpt-6.3-astra', capability: 'inspection-v1' }]
       })
     }
   );
@@ -291,7 +292,7 @@ test('read rejects a stale Codex-only plan before launching any process', async 
       run,
       cwd: '/w',
       resolvePlan: async () => ({
-        candidates: [{ provider: 'codex', model: 'gpt-6.2-astra' }]
+        candidates: [{ provider: 'codex', model: 'gpt-6.3-astra' }]
       })
     }
   );
@@ -319,7 +320,7 @@ test('request rejected after selection reports a weekly limit without launching 
       resolvePlan: async () => ({
         candidates: [
           { provider: 'claude', model: 'claude-sonnet-5-5' },
-          { provider: 'codex', model: 'gpt-6.2-astra' }
+          { provider: 'codex', model: 'gpt-6.3-astra' }
         ]
       }),
       onRefusal: async (candidate, reason) => {
@@ -354,7 +355,7 @@ test('does not replay on another provider after work may have run', async () => 
       resolvePlan: async () => ({
         candidates: [
           { provider: 'claude', model: 'claude-sonnet-5-5' },
-          { provider: 'codex', model: 'gpt-6.2-astra', capability: 'inspection-v1' }
+          { provider: 'codex', model: 'gpt-6.3-astra', capability: 'inspection-v1' }
         ]
       })
     }
@@ -370,7 +371,7 @@ test('pre-work refusal does not replay when the refreshed plan revokes eligibili
     resolvePlan: async () => ({
       candidates: ++plans === 1 ? [
         { provider: 'claude', model: 'claude-sonnet-5-5' },
-        { provider: 'codex', model: 'gpt-6.2-astra', capability: 'inspection-v1' }
+        { provider: 'codex', model: 'gpt-6.3-astra', capability: 'inspection-v1' }
       ] : []
     }),
     run: async () => ({
@@ -401,7 +402,7 @@ test('refreshed blocked fallback reports its current gate codes after Claude ref
     resolvePlan: async () => ++plans === 1
       ? { candidates: [
           { provider: 'claude', model: 'claude-sonnet-5-5' },
-          { provider: 'codex', model: 'gpt-6.2-astra', capability: 'inspection-v1' }
+          { provider: 'codex', model: 'gpt-6.3-astra', capability: 'inspection-v1' }
         ] }
       : { candidates: [], reasonCodes: ['walk_blocked'] },
     run: async () => ({ code: 1, stdout: JSON.stringify({ is_error: true, num_turns: 0, result: "You've hit your weekly limit" }) }),
@@ -427,7 +428,7 @@ test('quoted refusal phrases in successful or post-work helper output do not tri
       resolvePlan: async () => ({
         candidates: [
           { provider: 'claude', model: 'claude-sonnet-5-5' },
-          { provider: 'codex', model: 'gpt-6.2-astra' }
+          { provider: 'codex', model: 'gpt-6.3-astra' }
         ]
       }),
       onRefusal: async (c, r) => { refusals.push({ c, r }); }
@@ -447,7 +448,7 @@ test('quoted refusal phrases in successful or post-work helper output do not tri
       cwd: '/w',
       resolvePlan: async () => ({
         candidates: [
-          { provider: 'codex', model: 'gpt-6.2-astra' },
+          { provider: 'codex', model: 'gpt-6.3-astra' },
           { provider: 'claude', model: 'claude-sonnet-5-5' }
         ]
       }),
@@ -515,7 +516,7 @@ test('diagnostics redact credentials and do not retry', async () => {
       resolvePlan: async () => ({
         candidates: [
           { provider: 'claude', model: 'claude-sonnet-5-5' },
-          { provider: 'codex', model: 'gpt-6.2-astra' }
+          { provider: 'codex', model: 'gpt-6.3-astra' }
         ]
       })
     }
@@ -549,7 +550,7 @@ function responseTools(body) {
 // Load the production planner without starting Camp's desktop process.
 function loadCampHelperPlan(bindings) {
   const mainPath = path.join(repoRoot, 'src/main/index.ts');
-  const source = ts.createSourceFile(mainPath, fs.readFileSync(mainPath, 'utf8'), ts.ScriptTarget.Latest, true);
+  const source = ts.createSourceFile(mainPath, indexSource(), ts.ScriptTarget.Latest, true);
   const planner = source.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === 'campHelperPlan');
   const { outputText } = ts.transpileModule(planner.getText(source), {
     compilerOptions: { target: ts.ScriptTarget.ES2022 }
@@ -605,7 +606,7 @@ test('packaged helper enforces inspection and reports Camp socket failures', asy
   let claudeRefused = false;
   let codexEligible = true;
   let codexCommand = path.join(binDir, 'codex');
-  let codexModel = 'gpt-6.2-astra';
+  let codexModel = 'gpt-6.3-astra';
   let gatePlan;
   const hookServer = new HookServer({ sockPath: () => sockPath }, () => null, () => ({}),
     undefined, undefined, undefined, undefined, {
@@ -699,7 +700,7 @@ test('packaged helper enforces inspection and reports Camp socket failures', asy
     const agentId = 'turtwig-test';
     const walk = [
       { entry: { provider: 'claude', model: 'claude-sonnet-5-5' } },
-      { entry: { provider: 'codex', model: 'gpt-6.2-astra' } }
+      { entry: { provider: 'codex', model: 'gpt-6.3-astra' } }
     ];
     const productionPlan = ({ sessions, entries = walk, commandLookups = [], command = null, claudePercent = 100, missing = [] }) =>
       loadCampHelperPlan({
@@ -865,7 +866,7 @@ test('packaged helper enforces inspection and reports Camp socket failures', asy
     const runHook = new HookServer({ sockPath: () => runHookSock }, () => null, () => ({}),
       undefined, undefined, undefined, undefined, {
         plan: (_agentId, mode) => mode === 'run'
-          ? { candidates: [{ provider: 'codex', model: 'gpt-6.2-astra' }], reason: 'No eligible provider', reasonCodes: ['claude_run_sandbox_unavailable', 'codex_run_mode_unsupported'] }
+          ? { candidates: [{ provider: 'codex', model: 'gpt-6.3-astra' }], reason: 'No eligible provider', reasonCodes: ['claude_run_sandbox_unavailable', 'codex_run_mode_unsupported'] }
           : { candidates: [] },
         refusal: () => {}
       });

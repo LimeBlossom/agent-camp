@@ -22,10 +22,12 @@ export interface ReviewPassed {
   tokens?: TokensField;
   /** The Boss's typed coverage ({step, evidence} per numbered step), carried onto the closing card. */
   coverage?: CoverageEntry[];
+  /** The card step (1-based) the review passed on, stamped by the harness (card 5567): a later step is not covered. */
+  step?: number;
 }
 
 const TEXT_KEYS = ['tokens', 'coverage'] as const;
-const KEYS = new Set<string>(['repo', 'worktree', 'branch', 'target', 'head', ...TEXT_KEYS]);
+const KEYS = new Set<string>(['repo', 'worktree', 'branch', 'target', 'head', 'step', ...TEXT_KEYS]);
 
 /** Null when `v` is a usable passed-review record, else why not. */
 export function validateReviewPassed(v: unknown, steps: readonly CardStep[]): string | null {
@@ -33,6 +35,7 @@ export function validateReviewPassed(v: unknown, steps: readonly CardStep[]): st
   const r = v as Record<string, unknown>;
   const extra = Object.keys(r).filter((k) => !KEYS.has(k));
   if (extra.length) return `reviewPassed field not allowed: ${extra.join(', ')}`;
+  if (r.step !== undefined && !(Number.isInteger(r.step) && (r.step as number) >= 1 && (r.step as number) <= steps.length)) return `reviewPassed step must be a step number from 1 to ${steps.length}`;
   if (r.tokens !== undefined) { const e = tokensError(r.tokens); if (e) return `reviewPassed ${e}`; }
   if (r.coverage !== undefined) {
     const error = coverageError(r.coverage, steps.length, steps.map((step) => step.title));
@@ -61,7 +64,7 @@ export function attemptReviewPassedMerge(rp: ReviewPassed, doneText: string, ste
   if (!reviewed || !reviewed.length) return fallback(`could not read the reviewed commits at ${rp.head.slice(0, 8)}`);
   const action: ApproveAction = { type: 'merge', repo: rp.repo, worktree: rp.worktree, branch: rp.branch, target: rp.target, head: rp.head };
   const attempt = attemptApprovedMerge(action, reviewed, undefined, resolutions);
-  if (attempt.kind === 'review-wait' || attempt.kind === 'review-blocked') return fallback('the merge review holds this head'); // no lookup is passed here, so unreachable
+  if (attempt.kind === 'review-wait' || attempt.kind === 'review-blocked' || attempt.kind === 'review-unrunnable') return fallback('the merge review holds this head'); // no lookup is passed here, so unreachable
   if (attempt.kind === 'tests-pending') return { kind: 'tests-pending', done: attempt.done.then((a) => settleReviewPassed(a, rp)) };
   return settleReviewPassed(attempt, rp);
 }

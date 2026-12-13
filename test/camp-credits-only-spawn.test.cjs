@@ -16,6 +16,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { creditsOnlySpawnCheck, CreditsOnlyNotices, sameEngine } = loadTs('src/main/creditsOnly.ts');
 const { buildPtyEnv } = loadTs('src/main/ptyEnv.ts');
@@ -28,7 +29,7 @@ const LOCAL = { provider: 'claude', model: 'triage-local' };
 const LUNA = { provider: 'codex', model: 'gpt-6-luna' };
 const FLASH = { provider: 'antigravity', model: 'gemini-3.8-flash-high' };
 
-const INDEX = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+const INDEX = indexSource();
 /** The body of a top-level function in index.ts, up to the next top-level declaration. */
 function fnBody(name) {
   const start = INDEX.search(new RegExp(`\\n(async )?function ${name}\\(`));
@@ -125,7 +126,7 @@ test('the fresh-start picker keeps a credits-only agent on its fixed engine, pin
 });
 
 test('index wires the fixed engine into the picker', () => {
-  const picker = INDEX.slice(INDEX.indexOf('const agentPicker = createAgentPicker('), INDEX.indexOf("ipcMain.handle('engine:chooseForAgent'"));
+  const picker = INDEX.slice(INDEX.indexOf('agentPicker = createAgentPicker('), INDEX.indexOf("ipcMain.handle('engine:chooseForAgent'"));
   assert.match(picker, /fixedEntry: \(id\) => creditsOnlyEntry\(id\)/);
 });
 
@@ -139,7 +140,7 @@ test('the limit walk sees a credits-only agent as pinned to its fixed engine, li
 
 // (4)
 test('phone and desktop pins to another engine are refused for a credits-only agent', () => {
-  const sw = INDEX.slice(INDEX.indexOf('const modelSwitcher = createModelSwitcher('));
+  const sw = INDEX.slice(INDEX.indexOf('modelSwitcher = createModelSwitcher('));
   const refusal = sw.slice(sw.indexOf('pinRefusal:'), sw.indexOf('pinRefusal:') + 400);
   assert.match(refusal, /creditsOnlyPinRefusal\(id, entry\)/);
 });

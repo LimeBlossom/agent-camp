@@ -10,8 +10,9 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { stageCampSuite } = require('../test-support/camp-merge-suite.cjs');
 
-const { classifyApproveAnswer, approvedTestFiles, approveLeadNote, limeApprovalFor, limeApprovalCovers } = loadTs('src/main/approvedMerge.ts');
+const { classifyApproveAnswer, approvedTestFiles, approveLeadNote, limeApprovalFor, limeApprovalCovers, approvalNewCommitsNote } = loadTs('src/main/approvedMerge.ts');
 const { isCardBlocked } = loadTs('src/shared/waitingOn.ts');
 const { askLime } = loadTs('src/main/campTools.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
@@ -52,7 +53,7 @@ const commit = (dir, rel, text) => {
 
 /** Lime's main tree on lime/local with a pushed upstream, and a worker worktree inside
  *  the worker's own scratch folder carrying one commit. */
-function makeRepos(t, { worker = 'w1' } = {}) {
+function makeRepos(t, { worker = 'w1', campSuite = false } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'md-approved-merge-'));
   t.after(() => rmTree(tmp));
   const repo = path.join(tmp, 'main-repo');
@@ -60,6 +61,7 @@ function makeRepos(t, { worker = 'w1' } = {}) {
   const scratch = path.join(tmp, 'scratch');
   const wt = path.join(scratch, worker, 'MD-worker');
   git('init', '-q', '-b', TARGET, repo);
+  if (campSuite) stageCampSuite(repo);
   commit(repo, 'base.txt', 'base\n');
   git('init', '-q', '--bare', remote);
   git('-C', repo, 'remote', 'add', 'origin', remote);
@@ -71,13 +73,14 @@ function makeRepos(t, { worker = 'w1' } = {}) {
   return { tmp, repo, remote, scratch, wt, remoteHead, base: git('-C', repo, 'rev-parse', 'HEAD') };
 }
 
-async function floor(t, repos, { action = {}, card = {}, cleanup = false, rebaseTimeoutMs, live } = {}) {
+async function floor(t, repos, { action = {}, card = {}, cleanup = false, rebaseTimeoutMs, live, camp = false } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-approved-floor-'));
   t.after(() => rmTree(home));
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.setFfMergeDeps({ repos: { GT: path.join(home, 'no-gt'), HoHo: path.join(home, 'no-hoho') } });
+  if (camp) hive.setFfMergeDeps({ repos: { Camp: repos.repo } });
   hive.setApprovedMergeDeps({ scratchRoot: repos.scratch, cleanup: () => cleanup, ...(rebaseTimeoutMs ? { rebaseTimeoutMs } : {}) });
   const fresh = [];
   if (live) {
@@ -156,6 +159,16 @@ test('a lead-note whose rest starts with "not yet" or "do not merge" is a hold, 
     assert.equal(classifyApproveAnswer(a, true), 'ambiguous', a);
     assert.equal(approveLeadNote(a), null, a);
   }
+});
+
+test('a hold that is not at the start of the lead-note is still a hold, and an unrelated "don\'t" still approves', () => {
+  for (const a of ['merge, but not yet', "good, but don't merge this one", 'ok: fine but do not land it', 'approved, though do not ship it yet']) {
+    assert.equal(classifyApproveAnswer(a, true), 'ambiguous', a);
+    assert.equal(approveLeadNote(a), null, a);
+  }
+  // Controls: a note with a negation that is not a hold keeps the approval and its note.
+  assert.equal(classifyApproveAnswer("good, I don't see any issue", true), 'approve');
+  assert.equal(approveLeadNote("good, I don't see any issue"), "I don't see any issue");
 });
 
 test('a tokensAsk answer "Yes, but ..." is a change request, not an approve: the lead-word rule is merge asks only', () => {
@@ -968,10 +981,144 @@ test('a merge answer that leads with the approve word and carries a note merges,
 });
 
 // ── Pushing the landed target ───────────────────────────────────────────────
+function rejectPush(repos) {
+  fs.writeFileSync(path.join(repos.remote, 'hooks', 'pre-receive'), '#!/bin/sh\necho "rejected by test hook" >&2\nexit 1\n', { mode: 0o755 });
+}
+
+function assertPushFailure(f, route, head) {
+  const asks = f.get().humanQA.filter((item) => item.answers?.includes('Leave local'));
+  assert.equal(asks.length, 1);
+  assert.match(asks[0].q, /rejected by test hook/);
+  assert.deepEqual(f.hive.logTail(100).filter((e) => e.kind === 'land-push').map(({ route, head, state }) => ({ route, head, state })), [
+    { route, head, state: 'push-failed' }
+  ]);
+}
+
+for (const route of ['auto-merge', 'close', 'review-passed', 'held-done']) {
+  test(`${route} files one push-failure ASK ME after writing the card outcome`, async (t) => {
+    const repos = makeRepos(t, { campSuite: true });
+    rejectPush(repos);
+    const head = git('-C', repos.wt, 'rev-parse', 'HEAD');
+    const reviewPassed = { repo: repos.repo, worktree: repos.wt, branch: BRANCH, target: TARGET, head };
+    const brief = `Branch ${BRANCH} @ ${head} (worktree ${repos.wt}).`;
+    const f = await floor(t, repos, { camp: true, action: null, card: {
+      brief, humanQA: [], branch: BRANCH,
+      ...(route === 'review-passed' ? { reviewPassed } : {}),
+      ...(route === 'held-done' ? { status: 'doing', testsReady: { branch: BRANCH, worktree: repos.wt, head, then: 'handoff', uncovered: [], declaredAt: new Date().toISOString() } } : {})
+    } });
+    const bossPatch = async (body) => {
+      fs.writeFileSync(path.join(f.hive.root(), 'agents', 'god-1', 'outbox', 'card-patch.json'),
+        JSON.stringify({ to: 'harness', act: 'task-patch', body: { id: 'c', ...body } }));
+      await f.hive.routeSettled();
+    };
+    const doneText = `${brief}\n# tests 1\n# pass 1\n# fail 0`;
+    if (route === 'close') {
+      await bossPatch({ status: 'done', result: 'Boss approved the close', tokens: TOKENS_FIELD });
+    } else if (route === 'review-passed') {
+      f.hive.mergeReviewPassedOnDone('w1', f.hive.normalize({ to: 'boss', act: 'done', subject: 'c done', body: doneText }, 'w1'));
+      await f.idle();
+    } else {
+      await f.workerDone(doneText);
+      if (route === 'held-done') {
+        assert.equal(f.head(), repos.base, 'the done is held until Boss review');
+        await bossPatch({ reviewPassed });
+        await f.hive.routeSettled();
+      }
+    }
+    await f.hive.campSuiteQueue;
+    await f.hive.routeSettled();
+
+    assert.equal(f.head(), head);
+    assert.equal(repos.remoteHead(), repos.base);
+    // The plain auto-merge lands the branch and leaves the close to the Boss: its card write is the merge note.
+    if (route === 'auto-merge') assert.match(f.get().notes, /merged \w+ into lime\/local/);
+    else assert.equal(f.get().status, 'done');
+    if (route === 'close') {
+      assert.equal(f.get().closeMerge.state, 'merged');
+      assert.equal(f.get().result, 'Boss approved the close');
+    } else if (route === 'held-done' || route === 'review-passed') {
+      assert.match(f.get().result, /Push of .* failed/);
+    }
+    // The held done replays through the auto-merge, which already pushed: the close reuses that land, so one push.
+    assertPushFailure(f, route === 'held-done' ? 'auto-merge' : route, head);
+  });
+}
+
+test('a push failure asks again after Lime answers, including on the same head', async (t) => {
+  const repos = makeRepos(t);
+  rejectPush(repos);
+  const f = await floor(t, repos);
+  f.answer('good');
+  await f.idle();
+  const head = f.head();
+  const ask = () => f.hive.landPush('approved-merge', repos.repo, TARGET, head, 'c');
+  ask();
+  assert.equal(f.get().humanQA.length, 2, 'a repeated failure shares the open question');
+  const question = f.get().humanQA[1].q;
+  f.answer('Leave local', question);
+  ask();
+  assert.equal(f.get().humanQA.length, 3);
+  assert.equal(f.get().humanQA[1].a, 'Leave local');
+  assert.equal(f.get().humanQA[2].q, question);
+  assert.equal(f.get().humanQA[2].a, undefined);
+});
+
+test('a repeated push failure with no card, or a refused card patch, mails the Boss once', async (t) => {
+  const repos = makeRepos(t);
+  rejectPush(repos);
+  const f = await floor(t, repos, { action: null, card: { humanQA: [] } });
+  git('-C', repos.repo, 'merge', '--ff-only', BRANCH);
+  const head = f.head();
+  const pushMail = () => f.bossMail().filter((m) => m.subject === 'Push failed after a merge');
+  for (const cardId of [undefined, 'missing-card']) {
+    f.hive.landPush('merge-tool', repos.repo, TARGET, head, cardId);
+    f.hive.landPush('merge-tool', repos.repo, TARGET, head, cardId);
+  }
+  assert.equal(pushMail().length, 2, 'one mail for no card, one for the unknown card');
+  f.hive.patchTask = () => false;
+  f.hive.landPush('close', repos.repo, TARGET, head, 'c');
+  f.hive.landPush('close', repos.repo, TARGET, head, 'c');
+  assert.equal(pushMail().length, 3, 'the refused-patch fallback mails once');
+  assert.deepEqual(f.get().humanQA, []);
+});
+
+test('a push of an unrelated target does not re-mail a still-failing push with no card', async (t) => {
+  const repos = makeRepos(t);
+  fs.writeFileSync(path.join(repos.remote, 'hooks', 'pre-receive'),
+    `#!/bin/sh\nwhile read old new ref; do [ "$ref" = "refs/heads/${TARGET}" ] && { echo "rejected by test hook" >&2; exit 1; }; done\nexit 0\n`, { mode: 0o755 });
+  const f = await floor(t, repos, { action: null, card: { humanQA: [] } });
+  git('-C', repos.repo, 'merge', '--ff-only', BRANCH);
+  const head = f.head();
+  const pushMail = () => f.bossMail().filter((m) => m.subject === 'Push failed after a merge');
+  assert.equal(f.hive.landPush('merge-tool', repos.repo, TARGET, head).state, 'push-failed');
+  assert.equal(pushMail().length, 1);
+  git('-C', repos.repo, 'branch', 'other', head);
+  git('-C', repos.repo, 'push', '-u', 'origin', 'other');
+  assert.equal(f.hive.landPush('merge-tool', repos.repo, 'other', head).state, 'pushed');
+  assert.equal(f.hive.landPush('merge-tool', repos.repo, TARGET, head).state, 'push-failed');
+  assert.equal(pushMail().length, 1, 'the Boss is not mailed again for the still-failing target');
+});
+
+test('a rejected push queued before quit is filed once by a fresh router', async (t) => {
+  const repos = makeRepos(t);
+  rejectPush(repos);
+  const f = await floor(t, repos, { action: null, card: { humanQA: [] } });
+  git('-C', repos.repo, 'merge', '--ff-only', BRANCH);
+  const head = f.head();
+  assert.equal(f.hive.landPush('close', repos.repo, TARGET, head, 'c', true).state, 'push-failed');
+  assert.deepEqual(f.get().humanQA, []);
+  const restarted = new HiveManager(() => f.home);
+  restarted.startRouter();
+  restarted.stopRouter();
+  assertPushFailure(f, 'close', head);
+  restarted.startRouter();
+  restarted.stopRouter();
+  assertPushFailure(f, 'close', head);
+});
+
 test('an approved merge push is never forced and a rejected push is asked to Lime, leaving the target merged', async (t) => {
   const repos = makeRepos(t);
-  const hook = path.join(repos.remote, 'hooks', 'pre-receive');
-  fs.writeFileSync(hook, '#!/bin/sh\necho "rejected by test hook" >&2\nexit 1\n', { mode: 0o755 });
+  rejectPush(repos);
   const f = await floor(t, repos);
   const branchHead = git('-C', repos.wt, 'rev-parse', 'HEAD');
   assert.deepEqual(f.answer('good'), { assignee: 'w1', boss: false });
@@ -981,10 +1128,32 @@ test('an approved merge push is never forced and a rejected push is asked to Lim
   assert.equal(f.get().status, 'done');
   assert.equal(f.bossMail().length, 0, 'Camp asks Lime; the Boss is not mailed to push by hand');
   assert.match(f.get().result, /push failed/i);
-  const qa = JSON.stringify(f.get().humanQA ?? []); assert.match(qa, /rejected by test hook/, 'the ASK ME carries the push error');
-  for (const m of f.hive.inbox('w1')) assert.doesNotMatch(m.body, /push failed|pushed|rejected by test hook/i, 'the push failure goes to the Boss only');
-  assert.ok(f.hive.logTail(50).some((e) => e.kind === 'land-push' && e.id === 'c' && e.state === 'push-failed'));
+  assertPushFailure(f, 'approved-merge', branchHead);
+  for (const m of f.hive.inbox('w1')) assert.doesNotMatch(m.body, /push failed|pushed|rejected by test hook/i, 'Camp files the push failure as an ASK ME for Lime');
 });
+
+for (const upToDate of [false, true]) {
+  test(`approval after integration when the target is ${upToDate ? 'up to date' : 'ahead'}`, async (t) => {
+    const repos = makeRepos(t);
+    const f = await floor(t, repos);
+    // Integrate after the approval was requested, then advance the target past the approved head.
+    git('-C', repos.repo, 'merge', '--ff-only', BRANCH);
+    commit(repos.repo, 'later.txt', 'another change\n');
+    const head = f.head();
+    if (upToDate) git('-C', repos.repo, 'push', 'origin', TARGET);
+    const prePush = path.join(repos.repo, '.git', 'hooks', 'pre-push');
+    fs.writeFileSync(prePush, '#!/bin/sh\necho push >> "$0.pokes"\n', { mode: 0o755 });
+
+    f.answer('good');
+    await f.idle();
+
+    assert.equal(f.get().status, 'done');
+    assert.equal(repos.remoteHead(), head);
+    assert.equal(f.get().humanQA.length, 1, 'the original approval is the only question');
+    const calls = `${prePush}.pokes`;
+    assert.equal(fs.existsSync(calls) ? fs.readFileSync(calls, 'utf8') : '', upToDate ? '' : 'push\n');
+  });
+}
 
 test('an approved merge with no upstream pushes nothing and says so', async (t) => {
   const repos = makeRepos(t);
@@ -1435,13 +1604,44 @@ test('a review that lands is no longer pending by the time the caller of reviewB
   const r = new MergeReviewer({
     repos: () => ['/repo'], enabled: () => true, now: () => 1,
     git: (_cwd, args) => (args.includes('--name-only') ? 'a.ts\0' : 'diff'),
-    runReview: async () => ({ ok: true, stdout: 'REVIEW_BEGIN\nNo defects found.\nREVIEW_END\n' }),
+    runReview: async () => ({ ok: true, stdout: 'REVIEW_BEGIN\nNo defects found.\n```json\n{"findings":[]}\n```\nREVIEW_END\n' }),
     notifyBoss: () => {}, postResult: () => {}, verdicts: () => ({}), publishFindings: () => {}, log: () => {},
     loadState: () => stored, saveState: (s) => { stored = JSON.parse(JSON.stringify(s)); }
   });
   const seen = [];
   await r.reviewBranch({ repo: '/repo', branch: 'b', head: 'h1', base: 'base' }).then(() => seen.push(r.reviewStatus('/repo', 'h1').state));
   assert.deepEqual(seen, ['clean'], 'the first retry sees the landed review, not pending');
+});
+
+test('Lime-approved merge with a review that cannot run: held with a plain mail, retried, and lands once an engine runs it', async (t) => {
+  const repos = makeRepos(t);
+  const f = await floor(t, repos);
+  const tip = git('-C', repos.wt, 'rev-parse', 'HEAD');
+  const status = { [tip]: { state: 'infra', reason: 'credit exhausted' } };
+  const calls = [];
+  f.hive.setMergeReviewer({
+    reviewStatus: (_r, head) => status[head] || { state: 'none' },
+    reviewBranch: async (o) => { calls.push(o.head); return { ok: true, head: o.head, findings: [], blocking: [], nonBlocking: [], text: '' }; }
+  });
+  const before = f.head();
+  f.answer('good');
+  await f.idle();
+  assert.equal(f.head(), before, 'held, not merged');
+  assert.notEqual(f.get().status, 'done');
+  assert.ok(f.get().approveAction, 'the approval is kept');
+  assert.match(mailText(f), /review could not run: credit exhausted/);
+  assert.doesNotMatch(mailText(f), /review of .* failed/);
+  f.hive.retryUnrunnableReviews();
+  assert.equal(calls.length, 0, 'not before the retry interval');
+  f.hive.retryUnrunnableReviews(Date.now() + 6 * 60 * 1000);
+  await sleep(50); await f.idle();
+  assert.equal(f.bossMail().length, 1, 'still held (engine still down): no second mail');
+  status[tip] = { state: 'clean' };
+  f.hive.retryUnrunnableReviews(Date.now() + 20 * 60 * 1000);
+  await sleep(50); await f.idle();
+  assert.deepEqual(calls, [tip, tip]);
+  assert.equal(f.head(), tip, 'merged once the review could run');
+  assert.equal(f.get().status, 'done');
 });
 
 test('a review that settles with no record counts as failed: one review, one exception, no re-hold', async (t) => {
@@ -1595,3 +1795,92 @@ test('one answer mails the Boss once: review wait, then a conflicting target ask
   assert.equal(f.bossMail().length, 1, 'the rebase request does not mail the same answer again');
 });
 
+
+// ── Merge review states that are neither clean nor blocking ──────────────────
+
+test('approved with a failed merge review: nothing merges and the Boss gets one exception, no re-hold', async (t) => {
+  const repos = makeRepos(t);
+  const f = await floor(t, repos);
+  const tip = git('-C', repos.wt, 'rev-parse', 'HEAD');
+  const rv = fakeReviewer({ [tip]: { state: 'failed' } });
+  f.hive.setMergeReviewer(rv);
+  const before = f.head();
+  f.answer('good');
+  await f.idle();
+  assert.equal(f.head(), before, 'a failed review keeps the head out of the target');
+  assert.notEqual(f.get().status, 'done');
+  assert.equal(f.bossMail().length, 1, 'one exception mail, no waiting mail');
+  assert.match(mailText(f), /merge review of .* failed/);
+  assert.equal(rv.calls.length, 0, 'a failed review is not started again');
+});
+
+test('approved with the merge review unavailable: the merge lands without waiting', async (t) => {
+  const repos = makeRepos(t);
+  const f = await floor(t, repos);
+  const tip = git('-C', repos.wt, 'rev-parse', 'HEAD');
+  const rv = fakeReviewer({ [tip]: { state: 'unavailable' } });
+  f.hive.setMergeReviewer(rv);
+  f.answer('good');
+  await f.idle();
+  assert.equal(f.head(), tip, 'no review to wait for, so the approved head lands');
+  assert.equal(f.get().status, 'done');
+  assert.equal(rv.calls.length, 0, 'no review is started');
+});
+
+test('approvalNewCommitsNote names only the commits past what Lime approved, and is empty when nothing is new', (t) => {
+  const repos = makeRepos(t);
+  const rev = `refs/heads/${BRANCH}`;
+  const approved = git('-C', repos.wt, 'rev-parse', 'HEAD');
+  const card = { limeApproval: limeApprovalFor({ repo: repos.repo, target: TARGET, head: approved }, '2026-12-07T00:24:08Z') };
+  assert.equal(approvalNewCommitsNote(card, repos.repo, TARGET, rev), '', 'nothing new past the approved head');
+  commit(repos.wt, 'later.txt', 'a later fix\n');
+  const note = approvalNewCommitsNote(card, repos.repo, TARGET, rev);
+  assert.match(note, /Lime already approved the rest of this branch; ask her only about the new commit: /);
+  assert.equal(note.includes(approved.slice(0, 7)), false, 'the approved commit is not listed');
+  const later = git('-C', repos.wt, 'rev-parse', 'HEAD');
+  assert.ok(note.includes(later.slice(0, 7)), 'the new commit is listed');
+  assert.equal(note.includes(repos.base.slice(0, 7)), false, 'the base commit is not listed');
+  assert.equal(approvalNewCommitsNote({}, repos.repo, TARGET, rev), '', 'no approval, no note');
+});
+
+
+// ── Card 3961: the carried approval is recorded when a later head lands ──────
+
+const carriedRows = async (f) => {
+  await f.hive.flushWrites();
+  return fs.readFileSync(path.join(f.hive.root(), 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.kind === 'lime-approval-carried');
+};
+
+test('an auto-merge that lands a head past the one Lime approved logs lime-approval-carried and notes the card', async (t) => {
+  const repos = makeRepos(t);
+  const approved = git('-C', repos.wt, 'rev-parse', 'HEAD');
+  const f = await floor(t, repos, { action: null, card: { limeApproval: limeApprovalFor({ repo: repos.repo, target: TARGET, head: approved, branch: BRANCH }, '2026-12-07T00:24:08Z') } });
+  commit(repos.wt, 'later.txt', 'a later fix\n');
+  const later = git('-C', repos.wt, 'rev-parse', 'HEAD');
+  f.hive.recordAutoMergeSuccess('w1', 'god-1', { repo: repos.repo, branch: BRANCH, head: later, target: TARGET, testLine: 'ok', cardId: 'c' });
+  const rows = await carriedRows(f);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].id, 'c');
+  assert.equal(rows[0].approvedHead, approved);
+  assert.equal(rows[0].head, later);
+  assert.equal(rows[0].branch, BRANCH);
+  assert.equal(rows[0].target, TARGET);
+  const notes = String(f.get().notes);
+  assert.ok(notes.includes(`merged ${later.slice(0, 8)} on Lime's approval of ${approved.slice(0, 8)}, carried to the later head`), notes);
+});
+
+test('an auto-merge of exactly the approved head writes no carried-approval row or note', async (t) => {
+  const repos = makeRepos(t);
+  const approved = git('-C', repos.wt, 'rev-parse', 'HEAD');
+  const f = await floor(t, repos, { action: null, card: { limeApproval: limeApprovalFor({ repo: repos.repo, target: TARGET, head: approved, branch: BRANCH }, '2026-12-07T00:24:08Z') } });
+  f.hive.recordAutoMergeSuccess('w1', 'god-1', { repo: repos.repo, branch: BRANCH, head: approved, target: TARGET, testLine: 'ok', cardId: 'c' });
+  assert.equal((await carriedRows(f)).length, 0);
+  assert.equal(String(f.get().notes).includes('carried to the later head'), false);
+});
+
+test('an auto-merge on a card Lime never approved writes no carried-approval row', async (t) => {
+  const repos = makeRepos(t);
+  const f = await floor(t, repos, { action: null });
+  f.hive.recordAutoMergeSuccess('w1', 'god-1', { repo: repos.repo, branch: BRANCH, head: git('-C', repos.wt, 'rev-parse', 'HEAD'), target: TARGET, testLine: 'ok', cardId: 'c' });
+  assert.equal((await carriedRows(f)).length, 0);
+});

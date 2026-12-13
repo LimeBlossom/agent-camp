@@ -114,3 +114,20 @@ require('node:test')('hangs', async () => {
   freed.release();
   await until(() => !alive(pid), 'the suite survived the wrapper SIGKILL');
 });
+
+for (const [sig, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+  test(`${sig} while a full run waits for the host suite lock exits ${code} and leaves no run folder`, async (t) => {
+    const f = tree(t, marking);
+    const other = await acquireSuiteLock({ env: f.lockEnv });
+    t.after(() => other.release());
+    const run = f.start();
+    t.after(() => run.child.kill('SIGKILL'));
+    await until(() => /suite lock/i.test(run.out) || run.code !== undefined, 'the wrapper neither waited nor ended');
+    assert.equal(run.code, undefined, 'the full run ended without waiting: ' + run.out.slice(-400));
+    run.child.kill(sig);
+    await until(() => run.code !== undefined, 'the wrapper ignored ' + sig);
+    assert.equal(run.code, code, run.out.slice(-400));
+    assert.deepEqual(fs.readdirSync(path.join(f.dir, 'tmp')).filter((n) => n.startsWith('camp-suite-run-')), []);
+    assert.equal(fs.existsSync(f.marks), false, 'no test ran');
+  });
+}

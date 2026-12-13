@@ -7,6 +7,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { createAgentPicker } = loadTs('src/main/agentPick.ts');
 const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
@@ -97,6 +98,6 @@ test('a live session whose pick already matches its model behaves as before', ()
 test('the fresh-start IPC tells the picker whether the agent has a live session', () => {
   const fs = require('node:fs');
   const path = require('node:path');
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+  const source = indexSource();
   assert.match(source, /agentPicker\.choose\(\{ agentId, isGod, current, live: !!ptyForAgent\(agentId\) \}\)/);
 });

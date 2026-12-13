@@ -12,6 +12,7 @@ const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
 const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
 const { effective } = require('../test-support/jail-mounts.cjs');
+const { hiveSource, indexSource } = require('../test-support/main-source.cjs');
 
 const ROOT = join(__dirname, '..');
 const { jailPlan, jailArgv, isJailed, JAIL_BWRAP } = loadTs('src/main/agentJail.ts');
@@ -143,7 +144,7 @@ test('isJailed counts the reviewer named by reviewerIdOf, listed or not', () => 
 // ---- index.ts wiring, run from the source with stubs ----
 
 function indexFns(names, bindings) {
-  const src = fs.readFileSync(join(ROOT, 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   const sf = ts.createSourceFile('index.ts', src, ts.ScriptTarget.ES2022, true);
   const found = new Map();
   for (const st of sf.statements) {
@@ -236,6 +237,7 @@ test('agentJail: the reviewer gets no registry extra folder, only the memory pal
     bossPushScope: () => ({ repos: [] }),
     userRuntimeDir: () => undefined,
     jailPlan: (o) => { seen.push(o); return { ok: true, plan: {} }; },
+    projectBases: () => [],
     process: { execPath: '/app/camp' }
   });
   fns.agentJail(REVIEWER, 'claude', '/hive/agents/' + REVIEWER, false, 'reviewer');
@@ -254,8 +256,8 @@ test('hooks: the jailed-agent net and shell checks count the reviewer', () => {
 
 test('the Bash-parsing reviewer guard is gone; only the reviewer mail rule stays', () => {
   assert.equal(fs.existsSync(join(ROOT, 'src/main/reviewerGuard.ts')), false, 'reviewerGuard.ts is deleted');
-  for (const f of ['src/main/hooks.ts', 'src/main/hive.ts']) {
-    assert.ok(!fs.readFileSync(join(ROOT, f), 'utf8').includes('reviewerGuard'), f + ' no longer imports reviewerGuard');
+  for (const [f, text] of [['src/main/hooks.ts', fs.readFileSync(join(ROOT, 'src/main/hooks.ts'), 'utf8')], ['src/main/hive.ts', hiveSource()]]) {
+    assert.ok(!text.includes('reviewerGuard'), f + ' no longer imports reviewerGuard');
   }
   const { reviewerMailError } = loadTs('src/main/reviewerMail.ts');
   const boss = (id) => id === 'god-1';

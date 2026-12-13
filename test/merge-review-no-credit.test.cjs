@@ -20,7 +20,7 @@ function setup(refusal) {
       if (args[0] === 'diff' && args.includes('--name-only')) return 'src/a.ts\0';
       return args[0] === 'rev-parse' ? 'aaa111' : 'diff of ' + args.join(' ');
     },
-    runReview: async (job) => { jobs.push(job); return { ok: false, stdout: 'refused' }; },
+    runReview: async (job) => { jobs.push(job); return { ok: false, stdout: 'review crashed' }; },
     creditRefusal: () => refusal,
     notifyBoss: () => {},
     postResult: () => {},
@@ -38,11 +38,11 @@ test('pre-merge review with no credit is a skip: no run, no failed review, the c
   const rev = await r.reviewBranch({ repo: '/repo/camp', branch: 'w/b', head: 'bbb222', base: 'lime/local' });
   assert.equal(rev.ok, true);
   assert.equal(rev.skipped, true);
-  assert.equal(rev.skipReason, 'no-credit');
+  assert.equal(rev.skipReason, 'no-credit-no-engine');
   assert.equal(rev.infra, undefined);
   assert.equal(jobs.length, 0);
   assert.equal(state().totals, undefined, 'no review recorded');
-  assert.ok(logs.some((e) => e.kind === 'merge-review-skipped' && e.reason === 'no-credit'));
+  assert.ok(logs.some((e) => e.kind === 'merge-review-skipped' && e.reason === 'no-credit-no-engine'));
 });
 
 test('pre-merge review with credit still runs and a failed run is still a failure', async () => {
@@ -58,5 +58,5 @@ test('post-merge review with no credit runs nothing and records nothing', async 
   await r.onMerged({ repo: '/repo/camp', branch: 'b', target: 'lime/local', head: 'ccc333' });
   assert.equal(jobs.length, 0);
   assert.equal(state().totals, undefined);
-  assert.ok(logs.some((e) => e.kind === 'merge-review-skipped' && e.reason === 'no-credit'));
+  assert.ok(logs.some((e) => e.kind === 'merge-review-skipped' && e.reason === 'no-credit-no-engine'));
 });

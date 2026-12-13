@@ -29,9 +29,15 @@ test('a doing card waiting on a card draws no desk note; a clear one does', () =
   const waiting = { id: 'b', status: 'doing', dependsOn: ['a'] };
   const live = { id: 'c', status: 'doing' };
   const all = [dep, waiting, live];
-  assert.equal(floorStatus(waiting, all), 'waiting');
+  assert.equal(floorStatus(waiting, all), 'blocked');
   assert.equal(floorStatus(live, all), 'doing');
   assert.equal(floorStatus(dep, all), 'todo');
+});
+
+test('a raw-doing card parked on a worker draws on the blocked cork, never nowhere', () => {
+  const target = { id: 'w', status: 'todo' };
+  const parked = { id: 'p', status: 'doing', workerWait: { kind: 'card', id: 'w' } };
+  assert.equal(floorStatus(parked, [parked, target]), 'blocked');
 });
 
 test('OfficeFloor draws desk notes through the capped helper and the derived status', () => {

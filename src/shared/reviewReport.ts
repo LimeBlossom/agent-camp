@@ -138,20 +138,28 @@ export function reviewReportError(r: unknown, opts: { steps: number }): string |
     return undefined;
   }
   const coverage = Array.isArray(r.coverage) ? r.coverage : [];
+  const steps = coverageSteps(coverage);
   const missing: number[] = [];
   for (let step = 1; step <= opts.steps; step++) {
-    if (!coverage.some((c, i) => isObj(c) && coverageStep(c.step, i) === step && text(c.evidence))) missing.push(step);
+    if (!coverage.some((c, i) => isObj(c) && steps[i] === step && text(c.evidence))) missing.push(step);
   }
   if (missing.length) return `an accept needs coverage evidence for step${missing.length > 1 ? 's' : ''} ${missing.join(', ')} of ${opts.steps}`;
   return undefined;
 }
 
-/** The step number a coverage entry covers: a number, a label opening with the number ("1 code: tests"), else its
- *  position in the list (a reviewer that labels steps by name lists them in order). */
-function coverageStep(step: unknown, index: number): number {
-  if (typeof step === 'number') return step;
-  const lead = typeof step === 'string' ? /^\s*(\d+)(?!\d)/.exec(step) : null;
-  return lead ? Number(lead[1]) : index + 1;
+/** The step number each coverage entry covers: a number, a label opening with the number ("1 code: tests"), else its
+ *  place among the unnumbered entries (a reviewer that labels steps by name lists them in order), so a numbered entry
+ *  ahead of it does not shift it. Positional credit is kept on purpose (card loegpq): archived real verdicts label
+ *  steps by name only ("FireBoltCapture: reset in finally"), so rejecting or title-matching them would refuse genuine
+ *  accepts. Count and non-empty evidence still gate; titles are not compared. */
+function coverageSteps(coverage: unknown[]): number[] {
+  let unnumbered = 0;
+  return coverage.map((c) => {
+    const step = isObj(c) ? c.step : undefined;
+    if (typeof step === 'number') return step;
+    const lead = typeof step === 'string' ? /^\s*(\d+)(?!\d)/.exec(step) : null;
+    return lead ? Number(lead[1]) : ++unnumbered;
+  });
 }
 
 /** A report carried in a done's body (card 3393): a `REVIEW_JSON: {...}` line, a JSON object that is the report, or
@@ -173,6 +181,8 @@ export function parseReviewReport(msg: { review?: unknown; body?: unknown } | un
   const error = reviewReportError(r, opts);
   if (error) return { ok: false, error };
   const x = r as Raw;
-  const coverage = Array.isArray(x.coverage) ? (x.coverage as Raw[]).map((c, i) => ({ ...c, step: coverageStep(c?.step, i) })) : [];
+  const raw = Array.isArray(x.coverage) ? (x.coverage as Raw[]) : [];
+  const steps = coverageSteps(raw);
+  const coverage = raw.map((c, i) => ({ ...c, step: steps[i] }));
   return { ok: true, report: { ...(x as unknown as ReviewReport), leftovers: Array.isArray(x.leftovers) ? (x.leftovers as ReviewLeftover[]).map((l) => ({ title: l.title.trim(), scenario: l.scenario.trim() })) : [], coverage: coverage as unknown as ReviewReport['coverage'] } };
 }

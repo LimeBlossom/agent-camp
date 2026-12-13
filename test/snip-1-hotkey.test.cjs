@@ -8,6 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const root = path.join(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(root, p), 'utf8');
@@ -114,7 +115,7 @@ test('a clashing choice still registers, with the clash attached as a warning', 
 // --- wiring (source reads, the house pattern for main/preload/SettingsModal) ---
 
 test('main arms the configured hotkey at startup through the real globalShortcut', () => {
-  const index = read('src/main/index.ts');
+  const index = indexSource();
   assert.match(index, /createSnipHotkey\(\s*globalShortcut/, 'the hotkey is not built on globalShortcut');
   assert.match(index, /snipHotkeyOf\(readConfig\(\)\)/, 'startup does not read the configured hotkey');
   assert.match(index, /ipcMain\.handle\('snip:setHotkey'/, 'no IPC to change it');

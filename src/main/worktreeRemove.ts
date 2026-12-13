@@ -19,7 +19,7 @@ export interface GitRun {
 
 /** The real git runner: the same call the cleanups always made, with stderr kept. */
 export const spawnGit: GitRun = (cwd, args) => {
-  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
   return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? (r.error ? r.error.message : '') };
 };
 

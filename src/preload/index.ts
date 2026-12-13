@@ -280,6 +280,7 @@ export interface HarnessConfig {
   missions?: ScheduledMission[];
   opsStandupSeeded?: boolean;
   heartbeatSeeded?: boolean;
+  skillReviewSeeded?: boolean;
   notifications?: boolean;
   /** Opt-in strong keep-alive (prevent-display-sleep). Mirrors main + renderer
    *  HarnessConfig so updateConfig({ strongKeepalive }) is typed across the bridge. */
@@ -1064,8 +1065,8 @@ const api = {
     return () => ipcRenderer.removeListener('hive:agentArchived', listener);
   },
   /** Main un-archived an agent: the renderer moves it from the archived list to the restorable one. */
-  onHiveAgentUnarchived: (cb: (e: { id: string }) => void): (() => void) => {
-    const listener = (_e: IpcRendererEvent, payload: { id: string }) => cb(payload);
+  onHiveAgentUnarchived: (cb: (e: { id: string; entry?: Record<string, unknown> }) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, payload: { id: string; entry?: Record<string, unknown> }) => cb(payload);
     ipcRenderer.on('hive:agentUnarchived', listener);
     return () => ipcRenderer.removeListener('hive:agentUnarchived', listener);
   },
@@ -1540,7 +1541,6 @@ const api = {
   feedbackSaveNote: (reportId: string, note: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('feedback:saveNote', reportId, note),
   feedbackDismiss: (reportId: string): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('feedback:dismiss', reportId),
   phoneLink: (): Promise<string | null> => ipcRenderer.invoke('phone:link'),
-  /** Per-agent provider effort (unset = the CLI default); applies on the next spawn. */
   /** Per-agent Codex sandbox level on the registry entry (shared/codexSandbox.ts); applies on the next spawn. */
   getCodexSandbox: (id: string): Promise<{ level: string; extraDirs: string[]; stored?: boolean } | null> => ipcRenderer.invoke('hive:getCodexSandbox', id),
   setCodexSandbox: (id: string, level: string): Promise<{ ok: boolean; error?: string }> =>
@@ -1704,6 +1704,8 @@ const api = {
    *    await window.cth.updateSimulate({ state: 'downloaded' }) // restart-to-update toast
    *    await window.cth.updateSimulate({ drop: true })          // the centered release page
    *    await window.cth.updateSimulate({ notes: '<!-- drop -->…' }) // your own drop */
+  /** True only in a ui-screenshot capture child (CAMP_UI_SHOT_CHILD=1); gates the renderer's capture hook. */
+  uiShotChild: process.env.CAMP_UI_SHOT_CHILD === '1',
   updateSimulate: (opts?: {
     state?: 'downloaded' | 'available-manual';
     version?: string;

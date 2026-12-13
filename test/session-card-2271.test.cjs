@@ -5,6 +5,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { sessionCards, putPickedFirst, startPromptText } = loadTs('src/shared/dormantWake.ts');
 
@@ -36,7 +37,7 @@ test('a live agent with no wakeable card has no session card', () => {
 });
 
 test('the model pick, difficulty and step all read the session card', () => {
-  const src = fs.readFileSync('src/main/index.ts', 'utf8');
+  const src = indexSource();
   const fn = (name) => { const i = src.indexOf('function ' + name); return src.slice(i, src.indexOf('\n}', i)); };
   for (const n of ['cardDifficulty', 'cardStep', 'forCardOf']) assert.doesNotMatch(fn(n), /openCards\(|nextOpenCard\(/, n + ' must read the session card');
   assert.match(src, /hive\.notePickedCard\(agentId, sessionCard\(agentId\)\?\.id\)/);

@@ -97,12 +97,31 @@ function childEnv() {
   return env;
 }
 
-test('the broker test files pass when the host reports almost no free memory', () => {
+// Ids the broker fixtures use for cards, requests and agents. A fixture's paths sit under os.tmpdir(), and a wake body
+// quotes its result path, so an assertion that the body does not name card c1 failed whenever mkdtemp's random suffix
+// held "c1" (task-20261213021231-1481). The child's TMPDIR carries these ids on every run, so such a check fails at once.
+const FIXTURE_IDS = 'c1-c2-r1-r2-a1-a2';
+
+// The failing case's error line from the TAP block under each "not ok", so a red gate names the assertion.
+function failures(tap) {
+  const lines = tap.split('\n');
+  const out = [];
+  lines.forEach((l, i) => {
+    if (!/^\s*not ok \d+ - /.test(l)) return;
+    const err = lines.slice(i + 1, i + 12).find((x) => /^\s*error:/.test(x));
+    out.push(l.trim() + (err ? `\n  ${err.trim()}` : ''));
+  });
+  return out;
+}
+
+test('the broker test files pass when the host reports almost no free memory', (t) => {
+  const tmpdir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), `broker-${FIXTURE_IDS}-`));
+  t.after(() => fs.rmSync(tmpdir, { recursive: true, force: true }));
   const files = brokerTestFiles().map((f) => path.join('test', f));
   const r = spawnSync(process.execPath, ['--require', path.join(root, 'test-support', 'tmp-cleanup.cjs'), '--require', LOW_HOST_MEMORY, '--test', `--test-concurrency=${CONCURRENCY}`, '--test-reporter=tap', ...files], {
-    cwd: root, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, env: childEnv()
+    cwd: root, encoding: 'utf8', timeout: CHILD_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, env: { ...childEnv(), TMPDIR: tmpdir }
   });
-  const failed = (r.stdout || '').split('\n').filter((l) => /^\s*not ok \d+ - /.test(l)).map((l) => l.trim());
+  const failed = failures(r.stdout || '');
   assert.ok(failed.length > 0 || /^# pass [1-9]/m.test(r.stdout || ''), `the child ran no tests\n${(r.stdout || '').slice(-2000)}`);
   assert.equal(r.status, 0, `exit ${r.status} ${r.signal || ''}\n${failed.join('\n')}\n${(r.stderr || '').slice(-2000)}`);
 });

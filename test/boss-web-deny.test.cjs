@@ -60,6 +60,16 @@ test('loopback and git push stay allowed for the Boss', async (t) => {
   assert.equal(await denied('git fetch origin && git pull'), false);
   assert.equal(await denied('git status'), false);
   assert.equal(await denied('git clone ' + URL_), true);
+  assert.equal(await denied('git -C /tmp/d clone ' + URL_), true);
+  assert.equal(await denied('git -c http.proxy=x ls-remote ' + URL_), true);
+  assert.equal(await denied('git --git-dir=/x/.git ls-remote ' + URL_), true);
+  assert.equal(await denied('git -C "/my dir" clone ' + URL_), true);
+  assert.equal(await denied('git -C /tmp/d push origin main'), false);
+  assert.equal(await denied('git -c a=b fetch origin && git -C d pull'), false);
+  assert.equal(await denied("jq -n '{note: \"use http now\"}' > out.json"), false);
+  assert.equal(await denied("echo 'run curl later'"), false);
+  assert.equal(await denied("bash -c 'curl " + URL_ + "'"), true);
+  assert.equal(await denied("agy-ask 'q'"), true);
   assert.equal(await denied('git push origin x && curl ' + URL_), true);
 });
 

@@ -6,6 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { runCampMergeSuite, clearBaselineRuns } = loadTs('src/main/campMergeSuite.ts');
 
@@ -94,7 +95,7 @@ test('a throwing rerun falls through to the baseline compare', async () => {
 });
 
 test('the post-review re-suite refreshes evidence and logs flakes (moved head or target)', () => {
-  const src = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
+  const src = hiveSource();
   const lines = src.split('\n').filter((l) => l.includes('runCampMergeSuite(fresh'));
   assert.equal(lines.length, 1, 'the post-review re-suite site exists');
   for (const l of lines) {

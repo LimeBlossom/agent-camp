@@ -3,6 +3,9 @@ import { isAbsolute } from 'node:path';
 /** Typed Token cost and Coverage fields on a card's close (Lime 2026-12-05): the gates read these
  *  fields, never lines of free text. */
 
+/** Card 2060: the most pasted-run text a tests-only testsReady may carry as its evidence. */
+export const TESTS_READY_EVIDENCE_MAX_CHARS = 8000;
+
 export const TOKEN_NETS = ['lower', 'same', 'higher'] as const;
 export type TokenNet = (typeof TOKEN_NETS)[number];
 

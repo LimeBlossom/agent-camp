@@ -287,6 +287,8 @@
       "environment": "Environment",
       "keepAwake": "Keep Mac awake while agents run",
       "keepAwakeDesc": "Blocks display sleep so schedules and terminals keep firing on time. Costs battery — best on AC.",
+      "claudePacer": "Weekly Claude pacer",
+      "claudePacerDesc": "Holds new Claude cards while weekly usage runs ahead of an even spend across the week. In-flight work finishes; other engines keep working.",
       "simpleMode": "Explain things simply",
       "simpleModeDesc": "Agents brief you in plain language instead of engineering shorthand.",
       "notifications": "Notifications",

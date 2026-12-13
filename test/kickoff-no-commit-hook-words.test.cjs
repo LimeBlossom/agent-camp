@@ -116,3 +116,37 @@ test('a hiveRoot template without {{bundled}} drops card titles and bossReason; 
   withTemplate(null, (hiveRoot) => assert.equal(startPromptText({ ...work, hiveRoot }), bundled));
   withTemplate('Hi {{nope}}', (hiveRoot) => assert.equal(startPromptText({ ...work, hiveRoot }), bundled));
 });
+
+
+// START PACKET bodies: brief, handoff, notes, send-back history and inform bodies are user-authored, so the scan
+// uses realistic hook-word-free text (long enough to hit the cut marker) and proves Camp's own wrapper adds none.
+const longBody = (s) => (s + ' ').repeat(Math.ceil(3400 / (s.length + 1)));
+const fullPacket = {
+  ...realPacket,
+  brief: longBody('EXPLORATION: extend the scan test over the packet parts and the cut marker path.'),
+  briefPath: '/m/agent/start-packet.md',
+  handoff: longBody('Left off at step 2 after the review found the gap.'),
+  handoffPath: '/m/agent/handoff.md',
+  history: longBody('[12-10 23:20 CST] boss: review found leftover work.'),
+  historyPath: '/m/agent/history.md',
+  sendBackHistory: '- 12-10 20:52 CST: the scan missed the packet bodies',
+  sendBackHistoryPath: '/m/agent/sendback.md',
+  informs: Array.from({ length: 7 }, (_, i) => ({ id: `inform-${i}`, from: 'boss', subject: 'Review result', body: longBody('The review found nothing else to fix.') }))
+};
+
+test('START PACKET wrapper (brief, handoff, notes, send-back history, informs, cut marker, "and N more") adds no hook word', () => {
+  const text = startPromptText({ ...base, tasks: [realCard], packet: fullPacket, bossReason: realReason, handoff: 'H' });
+  for (const part of ['Brief:', 'Handoff from the last session:', 'Card notes (newest last):', 'Send-back history (newest last):', 'Unread informs about this card']) assert.ok(text.includes(part), part);
+  assert.match(text, /\[cut: \d+ more chars; all of it is in \/m\/agent\/start-packet\.md\]/);
+  assert.match(text, /and 2 more in the inbox directory/);
+  assert.equal(text.match(HOOK), null);
+});
+
+test('a hook word inside a packet body (brief, handoff, notes, inform) reaches the kickoff text', () => {
+  for (const key of ['brief', 'handoff', 'history']) {
+    const text = startPromptText({ ...base, tasks: [realCard], packet: { ...fullPacket, [key]: 'Please merge it.' } });
+    assert.match(text.match(HOOK)?.[0] ?? '', /merge/i, key);
+  }
+  const text = startPromptText({ ...base, tasks: [realCard], packet: { ...fullPacket, informs: [{ id: 'i', subject: 's', body: 'open a PR' }] } });
+  assert.match(text.match(HOOK)?.[0] ?? '', /pr/i);
+});

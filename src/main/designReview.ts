@@ -5,6 +5,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { parseReview } from './mergeReview';
+import { NO_REVIEW_ENGINE } from './subscriptionReview';
 import { branchChangedFiles } from './approvedMerge';
 import { cardSteps, currentStep, type CurrentStep } from '../shared/cardSteps';
 import type { DesignRow } from '../shared/designTable';
@@ -15,7 +16,7 @@ const isRaw = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.i
 /** Card 3437: `round` counts the reviews of this design (1 when absent, as stored before 3437); priorFindings and
  *  priorRows are the previous round's, so the reviewer can tell a gap it could have seen from one on a new row.
  *  followUp names the card the harness filed for findings outside this card's scope. */
-export interface DesignReviewState { state: 'pending' | 'passed' | 'blocking' | 'failed'; step: number; rows: DesignRow[]; summary?: string; requestedAt: string; at?: string; findings?: string[]; reason?: string; round?: number; priorFindings?: string[]; priorRows?: DesignRow[]; followUp?: string }
+export interface DesignReviewState { state: 'pending' | 'passed' | 'blocking' | 'failed'; step: number; rows: DesignRow[]; summary?: string; requestedAt: string; at?: string; findings?: string[]; reason?: string; round?: number; priorFindings?: string[]; priorRows?: DesignRow[]; followUp?: string; noEngine?: boolean }
 export interface DesignReviewJob { cardId: string; prompt: string; brief: string; rows: DesignRow[] }
 
 export interface DesignReviewDeps {
@@ -60,6 +61,8 @@ export function designReviewPrompt(cardId: string, brief: string, rows: readonly
 
 export function createDesignReview(deps: DesignReviewDeps) {
   const running = new Set<string>();
+  /** Cards whose no-engine failure already reached the Boss; a resend refuses again without another notice. */
+  const noEngineNotified = new Set<string>();
 
   async function run(cardId: string): Promise<void> {
     if (running.has(cardId)) return;
@@ -92,8 +95,21 @@ export function createDesignReview(deps: DesignReviewDeps) {
       return;
     }
     const parsed = out?.ok ? parseReview(out.stdout) : undefined;
-    if (!out?.ok || !parsed || !parsed.text) {
-      const reason = error || (out ? `the reviewer ended without a review: ${out.stdout.slice(0, 200)}` : 'the reviewer did not run');
+    if (out && !out.ok && out.stdout.startsWith(NO_REVIEW_ENGINE)) {
+      // Card 5561: credit refuses and no subscription engine is installed: one refusal, and the worker is told not to resend.
+      const reason = out.stdout.slice(0, 200);
+      deps.patchCard(cardId, { designReview: { ...dr, state: 'failed', at, reason, noEngine: true } });
+      deps.tell(assignee, cardId, `The design review of ${cardId} cannot run (${reason}). Do NOT send the design stepDone again: Camp told the Boss, and a resend only refuses again until an engine is available. Wait for the Boss.`);
+      if (!noEngineNotified.has(cardId)) {
+        noEngineNotified.add(cardId);
+        deps.notifyBoss(`Design review of ${cardId} has no engine`, `The design review of ${cardId} (${assignee}) did not run: ${reason}. Neither the Claude CLI nor Codex was found. The worker was told not to resend; Camp re-runs the review once an engine is available, or review the table by hand.`);
+      }
+      deps.ledger({ kind: 'design-review', card: cardId, state: 'failed', reason, noEngine: true, loud: true });
+      return;
+    }
+    noEngineNotified.delete(cardId);
+    if (!out?.ok || !parsed || !parsed.text || parsed.noBlock) {
+      const reason = error || (out ? `the reviewer ended without a review${parsed?.noBlock ? ' (no findings block)' : ''}: ${out.stdout.slice(0, 200)}` : 'the reviewer did not run');
       deps.patchCard(cardId, { designReview: { ...dr, state: 'failed', at, reason } });
       deps.tell(assignee, cardId, `The design review of ${cardId} could not run (${reason}). Send the design stepDone again to queue a new review.`);
       deps.ledger({ kind: 'design-review', card: cardId, state: 'failed', reason });
@@ -148,7 +164,20 @@ export function createDesignReview(deps: DesignReviewDeps) {
     }
   }
 
-  return { run, resumePending };
+  /** Card 5561: a review that failed for want of an engine goes back to pending once one is available. */
+  async function retryNoEngine(cards: readonly unknown[], engineAvailable: () => boolean): Promise<void> {
+    const stuck = cards.filter((c): c is Raw => isRaw(c) && isRaw(c.designReview) && c.designReview.state === 'failed' && c.designReview.noEngine === true && c.status !== 'done' && typeof c.id === 'string');
+    if (!stuck.length || !engineAvailable()) return;
+    for (const c of stuck) {
+      const dr = c.designReview as unknown as DesignReviewState;
+      const { noEngine: _n, reason: _r, at: _a, ...rest } = dr;
+      deps.patchCard(String(c.id), { designReview: { ...rest, state: 'pending' } });
+      deps.ledger({ kind: 'design-review-retry', card: c.id, why: 'engine available' });
+      await run(String(c.id));
+    }
+  }
+
+  return { run, resumePending, retryNoEngine };
 }
 
 export type DesignReview = ReturnType<typeof createDesignReview>;

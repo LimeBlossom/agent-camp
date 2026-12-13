@@ -76,7 +76,8 @@ test('phone state partitions shelved cards from the active board and ASK ME', as
   assert.equal(status, 200);
   assert.ok(Array.isArray(body.backlog), 'state must publish a separate backlog array');
   assert.deepEqual(body.backlog.map((t) => t.id), ['shelved']);
-  assert.deepEqual(body.board.map((t) => t.id), ['active', 'done', 'empty']);
+  // Order is the shared Tasks view's job; this test is only the partition.
+  assert.deepEqual(body.board.map((t) => t.id).sort(), ['active', 'done', 'empty']);
   assert.deepEqual(body.asks.map((t) => t.id), ['active']);
 });
 

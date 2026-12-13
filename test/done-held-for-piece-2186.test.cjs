@@ -75,7 +75,7 @@ test('a repeated hold on the same piece notes the card once, not per hold', asyn
   assert.equal(notes.length, 1);
 });
 
-function redRepo(t) {
+function redRepo(t, { withFix = false } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-held-piece-repo-'));
   t.after(() => rmTree(dir));
   const g = (...a) => { const r = spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8' }); if (r.status !== 0) throw new Error(r.stderr); return r.stdout.trim(); };
@@ -84,12 +84,14 @@ function redRepo(t) {
   g('add', '-A'); g('commit', '-q', '-m', 'base');
   g('checkout', '-q', '-b', 'w1/code-1');
   fs.writeFileSync(path.join(dir, 'test/new.test.cjs'), RED_TEST);
+  if (withFix) fs.writeFileSync(path.join(dir, 'src/v.cjs'), 'module.exports = () => 2;\n');
   g('add', '-A'); g('commit', '-q', '-m', 'red tests');
   return { dir, branch: 'w1/code-1', head: g('rev-parse', 'HEAD') };
 }
 
 test('a done without testsReady is held; the testsReady patch replays it with no second worker message', async (t) => {
-  const r = redRepo(t);
+  // The head holds the fix: a done at a tests-only head is the tests step and is refused (done-at-tests-step-no-review).
+  const r = redRepo(t, { withFix: true });
   const f = await floor(t, { id: 'code-1', kind: 'code' });
   f.send('a-done.json', f.done('code-1'));
   f.hive.routeOnce();

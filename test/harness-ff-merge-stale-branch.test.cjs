@@ -114,3 +114,11 @@ test('through outbox: a refused stale branch mails the Boss and logs auto-merge-
   assert.match(boss[0].body, /ahead/);
   assert.equal(hive.inbox('w1').filter((m) => /Rebuild/.test(m.subject ?? '')).length, 0, 'no rebuild mail to the worker');
 });
+
+test('a reviewed worktree head ahead of a lagging branch ref is merged, not reported already integrated', async (t) => {
+  const { repo, wt, fixHead, deps } = staleSetup(t, { newBranch: null });
+  const msg = doneMsg('Fixed the host parse (worktree ' + wt + ').\n' + GREEN);
+  const out = await completeCampMerge((evidence) => handleHarnessFfMerge('w1', msg, [card(wt)], deps, undefined, false, evidence, false, fixHead));
+  assert.equal(out.ok, true, 'expected a merge, got ' + JSON.stringify(out));
+  assert.equal(git('-C', repo, 'rev-parse', 'lime/local'), fixHead);
+});

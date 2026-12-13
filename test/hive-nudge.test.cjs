@@ -59,8 +59,7 @@ test('the nudge keeps the pending inbox authoritative, not the id list', () => {
   // A nudge suppressed by the one-pending rule leaves its ids unnamed, so an
   // agent that stopped at the list would miss that mail entirely.
   const text = inboxNudgeText(['msg-1']);
-  assert.match(text, /authoritative/);
-  assert.match(text, /inbox\/\.done\//);
+  assert.match(text, /Work what is pending/);
 });
 
 test('a nudge with no ids is still a well-formed nudge', () => {
@@ -71,9 +70,7 @@ test('a nudge with no ids is still a well-formed nudge', () => {
 
 test('the boss is told to escalate to the human, never to message god (itself)', () => {
   const boss = inboxNudgeText(['msg-1'], 'boss');
-  assert.match(boss, /ask the human \(the ASK ME board\)/);
   assert.doesNotMatch(boss, /message (the Boss|god)/i);
-  assert.match(inboxNudgeText(['msg-1']), /message the Boss \("to":"boss"\)/);
   assert.doesNotMatch(inboxNudgeText(['msg-1']), /god/);
   assert.equal(isInboxNudge(boss), true, 'still recognised by the one-pending rule');
 });
@@ -93,4 +90,40 @@ test('the Boss compaction focus keeps the rule message and adds the delegations'
   assert.equal(bossCompactionFocus('Keep X.'), `Keep X. ${BOSS_COMPACTION_FOCUS}`);
   assert.equal(bossCompactionFocus('  '), BOSS_COMPACTION_FOCUS);
   assert.doesNotMatch(BOSS_COMPACTION_FOCUS, /\n/);
+});
+
+test('the normal nudges stay short and carry no standing rules', () => {
+  const BUDGET = 120;
+  for (const who of ['worker', 'boss']) {
+    const text = inboxNudgeText([], who);
+    assert.ok(text.length <= BUDGET, who + ' nudge is ' + text.length + ' chars');
+    assert.doesNotMatch(text, /hive-ack <id>|--action|authoritative|autonomously/);
+  }
+});
+
+test('the moved rules are in the generated prompt and protocol files, and the Boss is never told to message the Boss', (t) => {
+  const fs = require('node:fs');
+  const os = require('node:os');
+  const path = require('node:path');
+  const { HiveManager, protocolBossMarkdown } = loadTs('src/main/hive.ts');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-nudge-rules-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const hive = new HiveManager(() => dir);
+  hive.ensureHive();
+  const root = hive.root();
+  const prompt = (meta) => hive.injectedPrompt(meta, path.join(root, 'agents', meta.id), root, false, false, undefined, '');
+  const worker = prompt({ id: 'w-1', name: 'W', isGod: false });
+  const boss = prompt({ id: 'god', name: 'Boss', isGod: true });
+  const protocol = fs.readFileSync(path.join(root, 'PROTOCOL.md'), 'utf8');
+  for (const doc of [worker, boss, protocol]) {
+    assert.match(doc, /inbox directory is authoritative/);
+    assert.match(doc, /already in inbox\/\.done\/ was handled/);
+    assert.match(doc, /Act autonomously/);
+    assert.match(doc, /hive-ack <id> --action/);
+  }
+  assert.match(worker, /message the Boss \("to":"boss"\)/);
+  assert.match(protocol, /message `boss`/);
+  assert.doesNotMatch(boss, /message the Boss/);
+  assert.match(boss, /ASK ME/);
+  assert.match(protocolBossMarkdown(), /Act autonomously, and only ask the human \(the ASK ME board\)/);
 });

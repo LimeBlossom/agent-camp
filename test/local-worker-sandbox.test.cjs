@@ -8,6 +8,7 @@ const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const local = loadTs('src/main/localEngine.ts');
 const jail = loadTs('src/main/agentJail.ts');
@@ -83,7 +84,7 @@ test('the final local worker environment removes hosted selectors and subscripti
 });
 
 test('stale local-only state is refused before hosted selection and absent from switch choices', () => {
-  const source = readFileSync(join(__dirname, '../src/main/index.ts'), 'utf8');
+  const source = indexSource();
   assert.match(source, /engine:chooseForAgent'[\s\S]*?the local-only trial has ended[\s\S]*?agentPicker\.choose\(/);
   assert.match(source, /return \{ tiers: \[a\.tier\], walk: \[\], excluded:[\s\S]*?retired local-only trial/);
   assert.match(source, /function switchChoices\([\s\S]*?isLocalOnlyAgent\(readConfig\(\), agentId\)\) return \[\]/);

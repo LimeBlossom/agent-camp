@@ -10,7 +10,7 @@
 import { isLocalModel } from './localEngine';
 import { currentStep, stepLabel, type CurrentStep, type StepsCard } from '../shared/cardSteps';
 import { entryLabel, parseModelEntry, sameEntry, type AgentModelEntry } from '../shared/modelEntry';
-import type { AgentWalk } from '../shared/modelTiers';
+import { walkMayFallToClaude, type AgentWalk } from '../shared/modelTiers';
 import { describeReservation, reservationCovers } from '../shared/reservations';
 import { balanceEngines, type Candidate, type EngineReadings, type EngineThresholds } from './engineChoice';
 import type { ModelTiers } from '../shared/modelTiers';
@@ -35,6 +35,8 @@ export interface AgentPickDeps {
   now(): number;
   /** The card the fresh start works on first. */
   nextCard(agentId: string): PickCard | undefined;
+  /** Why an entry may not run for this agent at all (the Boss never runs on Fable); null when it may. */
+  exclusion?(agentId: string, e: AgentModelEntry): string | null;
   walk(agentId: string, step: CurrentStep | null, card: PickCard | undefined, req: AgentPickRequest): AgentWalk;
   /** The agent's usable pin; called once per choose, since it consumes one-shot pins. */
   pin(agentId: string): { entry: AgentModelEntry; source: PinSource } | null;
@@ -181,7 +183,7 @@ export function createAgentPicker(deps: AgentPickDeps) {
 
     const memo = isGod ? undefined : memos.get(agentId);
     const hardMemo = hard && memo ? hardStepEntry(walk, memo.entry) : undefined;
-    if (memo && !pinApplies && memo.cardEngine === cardEngineLabel && memo.kind === step?.kind && memo.difficulty === step?.difficulty && memo.walkKey === key
+    if (memo && !pinApplies && (walkMayFallToClaude(walk) || memo.entry.provider !== 'claude') && memo.cardEngine === cardEngineLabel && memo.kind === step?.kind && memo.difficulty === step?.difficulty && memo.walkKey === key
       && !!current && sameEntry(memo.entry, current)
       && (hard ? !!hardMemo && hardStepEntryHasRoom({ candidateOf, readings }, hardMemo) : deps.usable(agentId, memo.entry))) {
       const reason = `${label}; kept this session's pick from ${memo.cardId ?? 'its first start'}`;
@@ -193,11 +195,13 @@ export function createAgentPicker(deps: AgentPickDeps) {
 
     let pick: TierPick = pickAgentEntry({
       walk, readings, nowMs: deps.now(), pin: pin?.entry ?? null, pinSource: pin?.source,
-      cardEngine, thresholds: deps.thresholds?.(), candidateOf
+      cardEngine, thresholds: deps.thresholds?.(), candidateOf,
+      cardEngineRefusal: cardEngine ? deps.exclusion?.(agentId, cardEngine) ?? undefined : undefined
     });
-    if (!hard && pick.quotaBlocked && !walk.blocked) pick = waitFallback(agentId, pick, walk, candidateOf);
+    const claudeOk = walkMayFallToClaude(walk);
+    if (!hard && claudeOk && pick.quotaBlocked && !walk.blocked) pick = waitFallback(agentId, pick, walk, candidateOf);
     // The local model ranks after the Claude fallback: it is kept only when no Claude entry has room either.
-    else if (!hard && pick.entry && isLocalEntry(pick.entry)) pick = claudeRoom(agentId, pick, walk, candidateOf) ?? pick;
+    else if (!hard && claudeOk && pick.entry && isLocalEntry(pick.entry)) pick = claudeRoom(agentId, pick, walk, candidateOf) ?? pick;
     // A live session keeps its model when the pick differs: the change is decided once per step and applies at the next fresh start.
     if (req.live && pick.entry && current && !pick.quotaBlocked && !sameEntry(pick.entry, current)) {
       const key = `${card?.id ?? ''}|${step?.kind ?? ''}|${step?.difficulty ?? ''}|${entryLabel(pick.entry)}`;
@@ -254,3 +258,18 @@ export function createAgentPicker(deps: AgentPickDeps) {
 }
 
 export type AgentPicker = ReturnType<typeof createAgentPicker>;
+
+/** The entry a session waiting to resume after a Camp restart comes back on, or null to fall through to the pick.
+ *  The Boss never resumes on a model its ruling refuses (a Fable recorded before the ruling). */
+export function restartResumeEntry(
+  recorded: { engine: string; model?: string | null } | null,
+  current: AgentModelEntry | undefined,
+  isGod: boolean,
+  refused: (e: AgentModelEntry) => unknown
+): AgentModelEntry | null {
+  if (!recorded) return null;
+  const entry: AgentModelEntry = current && current.provider === recorded.engine
+    ? current
+    : { provider: recorded.engine as AgentModelEntry['provider'], ...(recorded.model ? { model: recorded.model } : {}) };
+  return isGod && refused(entry) ? null : entry;
+}

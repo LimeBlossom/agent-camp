@@ -22,7 +22,14 @@ export const AGY_JUDGE_NET_HOSTS: readonly string[] = ['www.googleapis.com', 'da
 /** A shell command fetches only when it runs a network tool or opens a connection in code;
  *  a URL that is only text (an XML namespace, an echo, a commit message) is not checked here.
  *  The jail proxy still sees every real connection. */
-const NET_TOOL_RE = /(?:^|[\s;&|(`$/])(?:curl|wget|https?|xh|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|lftp|aria2c|yt-dlp|youtube-dl|agy-ask|Invoke-WebRequest|Invoke-RestMethod|iwr|irm|git\s+(?:clone|fetch|pull|push|ls-remote))(?=$|[\s;&|)'"])/i;
+/** git global options that may sit between `git` and its subcommand: -C <path>, -c <k=v>, --git-dir=, --work-tree=. */
+const GIT_ARG = '(?:"[^"]*"|\'[^\']*\'|\\S+)';
+const GIT_GLOBAL_OPTS = `(?:\\s+(?:-[Cc]\\s+${GIT_ARG}|--(?:git-dir|work-tree|namespace|exec-path|super-prefix|config-env)(?:=${GIT_ARG}|\\s+${GIT_ARG})|--?[\\w-]+))*`;
+const NET_TOOL_ALTS = 'curl|wget|https?|xh|nc|ncat|netcat|socat|telnet|ssh|scp|sftp|rsync|ftp|lftp|aria2c|yt-dlp|youtube-dl|agy-ask|Invoke-WebRequest|Invoke-RestMethod|iwr|irm';
+const GIT_NET_SUBS_ALL = 'clone|fetch|pull|push|ls-remote';
+const GIT_NET_SUBS_BOSS = 'clone|ls-remote';
+const netToolRe = (gitSubs: string): RegExp => new RegExp(`(?:^|[\\s;&|(\`$/])(?:${NET_TOOL_ALTS}|git${GIT_GLOBAL_OPTS}\\s+(?:${gitSubs}))(?=$|[\\s;&|)'"])`, 'i');
+const NET_TOOL_RE = netToolRe(GIT_NET_SUBS_ALL);
 const NET_CALL_RE = /\b(?:urlopen|urlretrieve|requests\.(?:get|post|put|head|delete|patch|request|Session)|httpx|aiohttp|fetch\s*\(|https?\.(?:get|request)\s*\(|WebClient|HttpClient|create_connection)/;
 
 function shellFetches(command: string): boolean {
@@ -80,7 +87,15 @@ function scanUrls(toolName: string | undefined, input: unknown): { hosts: string
 
 /** The Boss's shell may push, fetch and pull (agentGuard verifies the push destination against
  *  bossPushOwners); every other network tool, and git clone / ls-remote, is web access. */
-const BOSS_NET_TOOL_RE = new RegExp(NET_TOOL_RE.source.replace('|git\\s+(?:clone|fetch|pull|push|ls-remote)', '|git\\s+(?:clone|ls-remote)'), 'i');
+const BOSS_NET_TOOL_RE = netToolRe(GIT_NET_SUBS_BOSS);
+
+/** A quoted segment is text (a jq program, an echo) unless it runs a network tool in command
+ *  position (`bash -c 'curl ...'`). Only the Boss check strips it. */
+const QUOTED_RE = /"(?:[^"\\]|\\.)*"|'[^']*'/g;
+const QUOTED_RUNS_TOOL_RE = new RegExp(`(?:^["']\\s*|[;&|(]\\s*)(?:sudo\\s+)?(?:${NET_TOOL_ALTS}|git${GIT_GLOBAL_OPTS}\\s+(?:${GIT_NET_SUBS_BOSS}))(?=$|[\\s;&|)'"])`, 'i');
+function withoutQuotedText(command: string): string {
+  return command.replace(QUOTED_RE, (q) => (QUOTED_RUNS_TOOL_RE.test(q) ? ` ${q.slice(1, -1)} ` : '""'));
+}
 
 /** Web-reading tools by name, native or from an MCP server (mcp__<server>__<tool>). */
 const WEB_TOOL_NAME = /^(?:WebFetch|WebSearch|web_search|web_fetch|web_search_call)$|^mcp__.*(?:fetch|web[_-]?search|browse|scrape)/i;
@@ -92,7 +107,7 @@ export const BOSS_WEB_DENY = 'Denied by Camp: the Boss has no web access, whatev
 export function bossWebDecision(toolName: string | undefined, input: unknown): string | undefined {
   if (toolName && WEB_TOOL_NAME.test(toolName)) return BOSS_WEB_DENY;
   const command = shellCommandOf(toolName, input);
-  if (command === null || !(BOSS_NET_TOOL_RE.test(command) || NET_CALL_RE.test(command))) return undefined;
+  if (command === null || !(BOSS_NET_TOOL_RE.test(withoutQuotedText(command)) || NET_CALL_RE.test(command))) return undefined;
   const { hosts, dynamic } = scanUrls(toolName, input);
   const loopbackOnly = hosts.length > 0 && !dynamic && hosts.every((h) => LOOPBACK.has(h));
   return loopbackOnly ? undefined : BOSS_WEB_DENY;

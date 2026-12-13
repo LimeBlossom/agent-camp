@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { createAgentPicker } = loadTs('src/main/agentPick.ts');
 const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
@@ -45,8 +46,8 @@ function chooseFrom(current) {
 }
 
 test('Boss fresh-start picker wiring uses cfg.godTier instead of inferring from req.current', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
-  const block = source.match(/const agentPicker = createAgentPicker\(\{([\s\S]*?)\n\}\);/);
+  const source = indexSource();
+  const block = source.match(/agentPicker = createAgentPicker\(\{([\s\S]*?)\n\}\);/);
   assert.ok(block, 'main wires the agent picker');
   assert.match(block[1], /req\.isGod\s*\?\s*\(isTier\(cfg\.godTier\)\s*\?\s*cfg\.godTier\s*:\s*'strong'\)/,
     'Boss tier prefers configured godTier and safely defaults to strong when it is absent');
@@ -59,8 +60,8 @@ test('Boss fresh-start picker wiring uses cfg.godTier instead of inferring from 
 });
 
 test('Boss picker wiring supplies a tier even when there is no live or dormant roster view', () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
-  const block = source.match(/const agentPicker = createAgentPicker\(\{([\s\S]*?)\n\}\);/);
+  const source = indexSource();
+  const block = source.match(/agentPicker = createAgentPicker\(\{([\s\S]*?)\n\}\);/);
   assert.ok(block, 'main wires the agent picker');
   assert.match(block[1], /const cfg = readConfig\(\);[\s\S]*?const tier: Tier = req\.isGod[\s\S]*?agentWalk\(\{ id, isGod: req\.isGod, tier \}/,
     'the no-roster branch uses configured Boss tier or the strong default before agentWalk');

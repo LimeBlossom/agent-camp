@@ -10,11 +10,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const read = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
 
 test('the agent-folder ignore list keeps Codex homes out of git', () => {
-  const m = read('src/main/hive.ts').match(/const MINE_IGNORE_LINES = (\[[^\]]*\]);/);
+  const m = hiveSource().match(/const MINE_IGNORE_LINES = (\[[^\]]*\]);/);
   assert.ok(m, 'MINE_IGNORE_LINES not found in hive.ts');
   assert.ok(JSON.parse(m[1].replace(/'/g, '"')).includes('.codex/'));
 });

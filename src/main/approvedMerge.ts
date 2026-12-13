@@ -45,6 +45,11 @@ export interface LimeApproval {
   /** Set when the merge review sent the approved head back for blocking findings: the head that carried them. Commits
    *  added on top of the approved ones since then are the finding fix, and the approval still covers that head. */
   findingFixFrom?: string;
+  /** The card's token net when Lime approved (card 3961): a later move to higher no longer carries the approval. */
+  net?: string;
+  /** Where the approved merge goes: the approval carries to later heads of this card into this repo and target. */
+  repo?: string;
+  target?: string;
 }
 
 export interface ApproveAction {
@@ -214,6 +219,8 @@ export function classifyApproveAnswer(a: string, leadNote = false): ApproveClass
   if (!n) return 'ambiguous';
   if (APPROVE_WORDS.includes(n)) return 'approve';
   if (leadNote && approveLeadNote(a) !== null) return 'approve';
+  // A lead word with a separator whose note is a hold, a question or a negation (ok, yes included) is for the Boss, not a change request for the worker.
+  if (leadNote && APPROVE_LEAD_NOTE.test(a.trim())) return 'ambiguous';
   if (n.includes('?') || NEGATIVE.test(n)) return 'ambiguous';
   if (APPROVE_LEADS.some((w) => n.startsWith(w) && /^[\s,;:.!-]/.test(n.slice(w.length)))) return 'ambiguous';
   return 'change';
@@ -234,37 +241,66 @@ export function patchIds(repo: string, range: string): string[] | null {
   return ids.stdout.split('\n').map((l) => l.split(' ')[0]).filter(Boolean).sort();
 }
 
-/** The approval to record when Lime answers the merge ask `action`: the pinned head and the patch ids of its commits. */
-export function limeApprovalFor(action: { repo: string; target: string; head: string; branch?: string }, answeredAt: string): LimeApproval {
-  return { head: action.head, patchIds: patchIds(action.repo, `${action.target}..${action.head}`) ?? [], answeredAt, ...(action.branch ? { branch: shortBranch(action.branch) } : {}) };
+const shortBranch = (b: string): string => b.replace(/^refs\/heads\//, '');
+
+/** The approval to record when Lime answers the merge ask `action`: the pinned head and the patch ids of its commits,
+ *  the repo, target and branch it was for, and the card's token net at that moment. */
+export function limeApprovalFor(action: { repo: string; target: string; head: string; branch?: string }, answeredAt: string, net?: string): LimeApproval {
+  return {
+    head: action.head, patchIds: patchIds(action.repo, `${action.target}..${action.head}`) ?? [], answeredAt,
+    ...(net ? { net } : {}), repo: action.repo, target: action.target, ...(action.branch ? { branch: shortBranch(action.branch) } : {})
+  };
+}
+
+type ApprovalCard = { limeApproval?: unknown; tokens?: unknown; gateResolutions?: unknown } | null | undefined;
+
+/** Card 3961 (Lime 12-10: "If I say good on a merge, do not let it come back to ask me"): the approval belongs to the
+ *  card, so a later head (a merge-review fix, a send-back, a rebase) is covered too. It stops carrying only when the token
+ *  net moved to higher since (and that higher net has no approval of its own), or for another repo or target than the
+ *  one approved. A change that now does something materially different is the reviewer's needs_boss: nothing merges
+ *  on that verdict, and the Boss asks Lime again. */
+export function limeApprovalCarries(card: ApprovalCard, repo: string, target: string): boolean {
+  const a = card?.limeApproval;
+  if (!a || typeof a !== 'object') return false;
+  const rec = a as Partial<LimeApproval>;
+  if (typeof rec.repo === 'string' && rec.repo && path.resolve(rec.repo) !== path.resolve(repo)) return false;
+  if (typeof rec.target === 'string' && rec.target && rec.target !== target.replace(/^refs\/heads\//, '')) return false;
+  const t = card?.tokens && typeof card.tokens === 'object' ? card.tokens as { net?: unknown; limeApproval?: unknown } : undefined;
+  const higherNow = t?.net === 'higher' && !(typeof t.limeApproval === 'string' && t.limeApproval.trim());
+  return !(higherNow && rec.net !== 'higher');
 }
 
 /** True when the card's recorded Lime approval covers `rev` in `repo`: that is the approved head, or a head whose
  *  commits past `target` carry the same patch ids (a rebase or cherry-pick of what Lime approved), or a head the gate resolved
  *  a conflict on from such a head (card.gateResolutions, written only after the inline review passed it). */
-const shortBranch = (b: string): string => b.replace(/^refs\/heads\//, '');
+export function limeApprovalCovers(card: ApprovalCard, repo: string, target: string, rev: string, branch?: string): boolean {
+  return limeApprovalCoverage(card, repo, target, rev, branch) !== null;
+}
 
-export function limeApprovalCovers(card: { limeApproval?: unknown; gateResolutions?: unknown } | null | undefined, repo: string, target: string, rev: string, branch?: string): boolean {
+/** How the recorded approval covers `rev`: the approved head itself, a rebase of it (same patch ids) or a gate conflict
+ *  resolution of such a head, carried to a later head of the card (card 3961), or not at all. */
+export function limeApprovalCoverage(card: ApprovalCard, repo: string, target: string, rev: string, branch?: string): 'head' | 'rebase' | 'carried' | null {
   const a = card?.limeApproval;
-  if (!a || typeof a !== 'object') return false;
-  const { head, patchIds: ids, answeredAt, findingFixFrom, branch: approvedBranch } = a as Partial<LimeApproval>;
+  if (!a || typeof a !== 'object') return null;
+  const { head, patchIds: ids, answeredAt, branch: approvedBranch } = a as Partial<LimeApproval>;
   // A recorded branch must match the branch being merged; approvals without one (older records) and callers without a branch skip the check.
-  if (branch && typeof approvedBranch === 'string' && approvedBranch !== '' && shortBranch(branch) !== approvedBranch) return false;
+  if (branch && typeof approvedBranch === 'string' && approvedBranch !== '' && shortBranch(branch) !== approvedBranch) return null;
   // A hold set after Lime answered (the Boss re-held) is not hers to have lifted.
   // A hold with no stamp is a legacy one nobody can date; Lime's answer stamps it when she gives it (hive.ts), so an unstamped hold is not hers to lift.
   const heldAt = Date.parse(String((card as { approvalHeldAt?: unknown }).approvalHeldAt ?? ''));
-  if (!Number.isFinite(heldAt) || !(heldAt <= Date.parse(String(answeredAt ?? '')))) return false;
+  if (!Number.isFinite(heldAt) || !(heldAt <= Date.parse(String(answeredAt ?? '')))) return null;
   const tip = git(repo, ['rev-parse', '--verify', '-q', `${rev}^{commit}`]).stdout.trim();
-  if (!tip) return false;
-  const wanted = Array.isArray(ids) ? ids.map(String).sort().join() : '';
+  if (!tip) return null;
+  const wanted = Array.isArray(ids) && ids.length ? ids.map(String).sort().join() : '';
   for (const sha of [tip, ...resolvedFromChain(gateResolutionsOf(card), tip)]) {
-    if (typeof head === 'string' && SHA.test(head) && sha.toLowerCase().startsWith(head.toLowerCase())) return true;
+    if (typeof head === 'string' && SHA.test(head) && sha.toLowerCase().startsWith(head.toLowerCase())) return sha === tip ? 'head' : 'rebase';
     if (!wanted) continue;
     const now = patchIds(repo, `${target}..${sha}`);
-    if (now && now.join() === wanted) return true;
+    if (now && now.join() === wanted) return 'rebase';
   }
-  // The merge review sent the approved head back: the fix commits on top of it are covered, and the merge review gates the new tip.
-  return typeof findingFixFrom === 'string' && findingFixFrom !== '' && limeApprovalNewCommits(card, repo, target, tip) !== null;
+  // A later head of the card: not covered once the token net moved to higher, however the head got there.
+  if (!limeApprovalCarries(card, repo, target)) return null;
+  return 'carried';
 }
 
 /** The commits of `rev` past `target` that Lime's recorded approval does not cover, when every approved patch id is still
@@ -312,12 +348,15 @@ export type MergeAttempt = SettledAttempt | ReviewHold | { kind: 'tests-pending'
  *  `unavailable`: reviews are off, skipped or retired for this repo, so nothing can be waited for. */
 export type ReviewStatus =
   | { state: 'clean' | 'pending' | 'none' | 'failed' | 'unavailable' }
+  | { state: 'infra'; reason: string }
   | { state: 'blocking'; blocking: string[] };
 export type ReviewLookup = (head: string) => ReviewStatus;
 
 /** The approved head may not land yet: its merge review is not in (`wait`) or has unresolved blocking findings (`blocked`). */
 export type ReviewHold =
   | { kind: 'review-wait'; head: string; running: boolean }
+  /** No engine could run the review (credit exhausted, refused): no verdict, so the merge is held and the review asked again. */
+  | { kind: 'review-unrunnable'; head: string; reason: string }
   | { kind: 'review-blocked'; head: string; blocking: string[] };
 
 /** Whether the merge review lets `tip` land. A rebased tip with the pinned head's patch ids stands on the pinned head's
@@ -326,6 +365,7 @@ function reviewHold(action: ApproveAction, tip: string, review: ReviewLookup, re
   const own = review(tip);
   if (own.state === 'clean' || own.state === 'unavailable') return null;
   if (own.state === 'blocking') return { kind: 'review-blocked', head: tip, blocking: own.blocking };
+  if (own.state === 'infra') return { kind: 'review-unrunnable', head: tip, reason: own.reason };
   if (own.state === 'failed') return { kind: 'exception', reason: `the merge review of ${short(tip)} failed, so the harness did not land it` };
   // A head the gate resolved a conflict on stands on the review of the head it was resolved from.
   for (const from of resolvedFrom) {
@@ -662,10 +702,12 @@ export function handoffWorktreeOf(card: unknown, merged: string, scratchRoot: st
 }
 
 type CardRef = { id: string; title?: string };
+type ApprovedPushOutcome = PushOutcome | { push: 'up-to-date' };
 
 /** What happened to the push after an approved merge, for the card result and the mails. */
-export function pushedText(p: PushOutcome | undefined, target = 'the target'): string {
+export function pushedText(p: ApprovedPushOutcome | undefined, target = 'the target'): string {
   if (!p) return 'nothing was pushed';
+  if (p.push === 'up-to-date') return `${target} was already up to date with its upstream`;
   if (p.push === 'pushed') return `${target} was pushed to its upstream`;
   if (p.push === 'no-upstream') return `no upstream is set for ${target}, so nothing was pushed`;
   return `push failed, ${target} is merged locally but not pushed (never forced): ${p.pushError || 'no error text'}`;
@@ -676,8 +718,8 @@ export function mergedWorkerMailNeeded(cleanup?: CleanupResult, worktreeProblem?
   return !!worktreeProblem || (!!cleanup && !cleanup.disabled);
 }
 
-export function mergedWorkerBody(card: CardRef, action: ApproveAction, answer: string, head: string, cleanup?: CleanupResult, worktreeProblem?: WorktreeProblem, mode: 'fast-forward' | 'cherry-pick' = 'fast-forward', pushed?: PushOutcome): string {
-  // A failed push is the Boss's to handle (the worker has moved on and cannot push the target): the worker's mail leaves it out.
+export function mergedWorkerBody(card: CardRef, action: ApproveAction, answer: string, head: string, cleanup?: CleanupResult, worktreeProblem?: WorktreeProblem, mode: 'fast-forward' | 'cherry-pick' = 'fast-forward', pushed?: ApprovedPushOutcome): string {
+  // Camp files a failed push as an ASK ME for Lime, so the worker's mail leaves it out.
   const pushLine = pushed?.push === 'failed' ? '' : `; ${pushedText(pushed, action.target)}`;
   const how = mode === 'cherry-pick' ? `cherry-picked onto ${action.target} (now ${short(head)}) after ${action.target} moved, and its scoped tests passed` : `fast-forward to ${short(head)}`;
   const lines = [

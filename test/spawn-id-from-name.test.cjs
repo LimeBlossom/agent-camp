@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { spawnWorkerId } = loadTs('src/shared/spawnedWorkers.ts');
 
@@ -35,7 +36,7 @@ test('a name already live is refused, saying so', () => {
 });
 
 test('the spawn path uses it and the spawn notice states the id', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   assert.match(src, /spawnWorkerId\(raw, /);
   assert.match(src, /\[worker spawned\][^\n]*\$\{workerId\}/);
 });

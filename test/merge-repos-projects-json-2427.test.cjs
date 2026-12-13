@@ -1,4 +1,5 @@
 'use strict';
+const { indexSource } = require('../test-support/main-source.cjs');
 
 // Card 2427: the harness merges each project into the repo <hive>/projects.json names for it, never a
 // default built from GT_REPO_PATH, HOHO_REPO_PATH, MD_WORKSPACE_ROOT or the home folder. The packaged app
@@ -173,7 +174,7 @@ test('looseEnds finds a card branch in the projects.json repo when given only th
 test('index.ts wires merge deps without a repo map, so every merge reads projects.json', () => {
   const ts = require('typescript');
   const file = path.join(__dirname, '..', 'src', 'main', 'index.ts');
-  const src = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+  const src = ts.createSourceFile(file, indexSource(), ts.ScriptTarget.Latest, true);
   const calls = [];
   const visit = (n) => {
     if (ts.isCallExpression(n) && ts.isPropertyAccessExpression(n.expression) && n.expression.name.text === 'setFfMergeDeps') calls.push(n);

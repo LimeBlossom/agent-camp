@@ -25,6 +25,8 @@ export interface TierPickInput {
   pinSource?: PinSource;
   /** Lime's explicit model override on the card; wins first regardless of tier, balance, or pin. */
   cardEngine?: AgentModelEntry | null;
+  /** Set when the card engine may not run for this agent at all: it is skipped and the reason noted. */
+  cardEngineRefusal?: string;
 }
 
 export interface TierPick {
@@ -81,7 +83,9 @@ export function pickAgentEntry(input: TierPickInput): TierPick {
   const { walk, readings, nowMs } = input;
   const src = input.pinSource ? ` (${input.pinSource})` : '';
   const pinNote: string[] = [];
-  if (input.cardEngine) {
+  if (input.cardEngine && input.cardEngineRefusal) {
+    pinNote.push(`card engine ${entryLabel(input.cardEngine)} refused: ${input.cardEngineRefusal}`);
+  } else if (input.cardEngine) {
     if (!input.candidateOf(input.cardEngine).blocked) {
       const at = walk.walk.findIndex((w) => entryLabel(w.entry) === entryLabel(input.cardEngine!));
       return {

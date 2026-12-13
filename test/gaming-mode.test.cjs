@@ -7,6 +7,7 @@ const { EventEmitter } = require('node:events');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const ROOT = join(__dirname, '..');
 const readSrc = (rel) => readFileSync(join(ROOT, rel), 'utf8');
@@ -283,7 +284,7 @@ test('isFloorPaused pauses the office scene ticker during gamingMode and resumes
 });
 
 test('main -> preload -> store -> OfficeFloor/DesktopWalkers gamingMode wiring is connected', () => {
-  const mainIndex = readSrc('src/main/index.ts');
+  const mainIndex = indexSource();
   const preload = readSrc('src/preload/index.ts');
   const preloadDts = readSrc('src/preload/index.d.ts');
   const store = readSrc('src/renderer/src/store/store.ts');

@@ -20,6 +20,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { backendKeyEnvFor } = loadTs('src/main/backendKeys.ts');
 const { buildPtyEnv } = loadTs('src/main/ptyEnv.ts');
@@ -129,7 +130,7 @@ test('a credits-only agent whose proxy binds runs proxied as before', async (t) 
 });
 
 test('spawn refuses a credits-only run when the hive cannot route it, instead of spawning bare', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const src = indexSource();
   assert.match(src, /creditsOnly:\s*isCreditsOnly\(readConfig\(\), opts\.hive\.id\)/, 'spawn passes the credits-only flag to ensureAgent');
   assert.match(src, /e instanceof CreditsOnlyRouteError[\s\S]{0,300}return \{ ok: false, error(: e\.message)? \}/, 'spawn refuses on the route error');
 });
@@ -146,7 +147,7 @@ test('a credits-only agent at its limit waits; it is never switched to another e
 });
 
 test('the limit beat feeds credits-only into every switch it can make', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const src = indexSource();
   const decide = src.slice(src.indexOf('const decide = (a: LimitAgentView'), src.indexOf('const hold = (a: LimitAgentView'));
   assert.match(decide, /isCreditsOnly\(/, 'decide reads the credits-only list');
   assert.match(decide, /const canSwitch = mayLeave && !creditsOnly;/, 'every switch in decide reads a canSwitch that already excludes credits-only');

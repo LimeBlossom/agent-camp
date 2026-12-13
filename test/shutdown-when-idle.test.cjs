@@ -13,6 +13,7 @@ const path = require('node:path');
 const { readFileSync } = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { RestartPending, restartPendingRefusal, spawnHeldByRestart, restartPendingLines, RESTART_PENDING_FILE } = loadTs('src/main/restartPending.ts');
 const { restartPendingStatus } = loadTs('src/shared/restartPendingStatus.ts');
@@ -127,7 +128,7 @@ test('restartPendingBody validates the phone switch request', () => {
 });
 
 test('Camp wires the shutdown for the desktop and phone switch: the idle fire quits without relaunch, and the wrap-up is the closing-time one', () => {
-  const src = read('src/main/index.ts');
+  const src = indexSource();
   const hookAt = src.indexOf('hive.setRestartCampHook(');
   const hook = src.slice(hookAt, src.indexOf('\n});', hookAt));
   assert.doesNotMatch(hook, /shutdown/, 'the Boss hook has no shutdown path');

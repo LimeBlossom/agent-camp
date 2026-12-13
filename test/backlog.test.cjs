@@ -9,6 +9,7 @@ const { isCardBlocked } = loadTs('src/shared/waitingOn.ts');
 const { planTaskMessage, unparkPlan } = loadTs('src/main/taskPatch.ts');
 
 const card = (id, status, extra = {}) => ({ id, title: `T ${id}`, status, assignee: 'grookey', dependsOn: [], ...extra });
+const QA = [{ q: 'Now or later?', a: 'Backlog it', answers: 'yes_no', answeredAt: '2026-10-21T19:00:00Z' }];
 const bossPatch = (tasks, body) =>
   planTaskMessage({ act: 'task-patch', body, sender: 'god', isBoss: true, tasks, now: '2026-10-21T20:00:00Z' });
 
@@ -27,8 +28,8 @@ test('shelving blocks the card and bringing it back only clears the mark', () =>
 });
 
 test('the Boss can shelve a card, and null brings it back', () => {
-  const tasks = [card('a', 'doing')];
-  const shelve = bossPatch(tasks, { id: 'a', backloggedAt: '2026-10-21T19:00:00Z' });
+  const tasks = [card('a', 'doing', { humanQA: QA })];
+  const shelve = bossPatch(tasks, { id: 'a', backloggedAt: '2026-10-21T19:00:00Z', backlogQuote: 'Backlog it' });
   assert.equal(shelve.ok, true);
   assert.equal(shelve.patch.backloggedAt, '2026-10-21T19:00:00Z');
   const back = bossPatch([card('a', 'blocked', { backloggedAt: 'x' })], { id: 'a', backloggedAt: null });
@@ -54,7 +55,7 @@ test('reopening the floor never puts a shelved parked card back to todo', () => 
 });
 
 test('shelving derives blocked so the assignee is not woken', () => {
-  const plan = bossPatch([card('a', 'doing')], { id: 'a', backloggedAt: '2026-10-21T19:00:00Z' });
+  const plan = bossPatch([card('a', 'doing', { humanQA: QA })], { id: 'a', backloggedAt: '2026-10-21T19:00:00Z', backlogQuote: 'Backlog it' });
   assert.equal(plan.ok, true);
   assert.equal(isCardBlocked({ ...card('a', 'doing'), ...plan.patch }, []), true);
   const done = bossPatch([card('b', 'done')], { id: 'b', backloggedAt: '2026-10-21T19:00:00Z' });

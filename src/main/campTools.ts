@@ -51,9 +51,8 @@ import { imageReadabilityError } from './askImageReadability';
 import { WORK_KIND_GUIDE, WORK_KINDS, artCodeKindError, imageMakingEngineError } from '../shared/workKind';
 import { stepsError } from '../shared/cardSteps';
 import { DIFFICULTIES } from '../shared/difficulty';
-import { BOSS_PATCH_FIELDS } from './taskPatch';
+import { BOSS_PATCH_FIELDS, BACKLOG_PROPOSAL_REFUSAL } from './taskPatch';
 import { openBacklogProposals, proposalTitleKey, readProposalWhen } from './proposalWhen';
-import { backlogPatch } from '../shared/backlog';
 import { validateDependencies, type TaskLike } from '../shared/taskDeps';
 import { secretSlotBackend } from './backendKeys';
 import { cardRelationError } from '../shared/cardRelations';
@@ -73,6 +72,7 @@ export const VALID_PROJECTS = [
   'HoverboardHostile',
   'WWR',
   'ChillSeekers',
+  'ChillSeekersDemake',
   'PokeCamp',
   'Studio',
   'CCT',
@@ -233,7 +233,7 @@ export const CAMP_MCP_TOOLS: McpToolDefinition[] = [
         approvalRequired: APPROVAL_REQUIRED_SCHEMA,
         dependsOn: { type: 'array', items: { type: 'string' }, description: 'Ids of existing cards this card waits on; it does not start until they are done' },
         id: { type: 'string', description: 'Custom task ID' },
-        fromProposal: { type: 'string', description: "The proposalFile field of a Card proposal mail (also named in its body); a backlog proposal is born shelved (blocked + backloggedAt) by the harness" },
+        fromProposal: { type: 'string', description: "The proposalFile field of a Card proposal mail (also named in its body); a backlog proposal cannot be shelved by the Boss (Lime owns the Backlog): Camp refuses a create with backloggedAt, so create the card now, ask Lime, and patch backloggedAt with backlogQuote once he says backlog" },
         fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the work may touch; merge refuses changes outside them' },
         status: { type: 'string', enum: [...CREATE_STATUSES], description: 'todo (default; wakes the assignee unless waiting on dependsOn/humanQA/backlog), doing, or done' },
         question_md: { type: 'string', description: 'A decision for Lime, asked on the new card (same rules as ask_lime question_md); the card is born blocked until he answers' },
@@ -287,7 +287,8 @@ export const CAMP_MCP_TOOLS: McpToolDefinition[] = [
         merge: { type: 'boolean', description: 'false closes a dropped card unmerged' },
         humanQAAppend: { type: 'object', description: 'Add human QA entry' },
         dependsOn: { type: 'array', items: { type: 'string' }, description: 'Card dependencies' },
-        backloggedAt: { type: ['string', 'null'], description: 'ISO time or null to un-backlog' },
+        backloggedAt: { type: ['string', 'null'], description: 'ISO time to shelve (only when Lime said backlog on this card; requires backlogQuote), or null to un-backlog' },
+        backlogQuote: { type: 'string', description: 'Exact quote of Lime\'s answer on this card saying backlog; Camp refuses a shelve whose quote is not in the card\'s answers' },
         waitingOn: { type: 'null', description: 'Lift a park; needs notesAppend' },
         fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the work may touch; merge refuses changes outside them' },
         resultsAppend: { type: 'object', description: 'Add a Results tab entry: {text, label: "answer"|"check", images?, videos?}', properties: { text: { type: 'string' }, label: { type: 'string', enum: ['answer', 'check'] }, images: { type: 'array', items: { type: 'string' } }, videos: { type: 'array', items: { type: 'string' } } }, required: ['text', 'label'] },
@@ -1090,7 +1091,7 @@ export function createCard(typed: CreateCardOptions): CreateCardResult {
     if (!root) return { ok: false, error: 'fromProposal needs the hive root, and none is set (HIVE_ROOT unset)' };
     const when = readProposalWhen(root, opts.fromProposal.trim());
     if (!when) return { ok: false, error: `no card proposal ${opts.fromProposal.trim()}` };
-    if (when === 'backlog') Object.assign(body, backlogPatch(new Date().toISOString()));
+    if (when === 'backlog') return { ok: false, error: BACKLOG_PROPOSAL_REFUSAL };
   } else {
     // A Boss create_card that forgot fromProposal must not turn a backlog proposal's title into a now card.
     const now = new Date();

@@ -11,9 +11,11 @@ export type LandState = 'pushed' | 'no-upstream' | 'push-failed';
 export interface LandRequest { route: string; repo: string; target: string; head: string; cardId?: string }
 export interface LandDeps {
   /** Files an ASK ME decision for Lime. */
-  ask: (question: string, cardId?: string) => void;
-  log: (entry: { kind: 'land-push'; route: string; target: string; head: string; state: LandState; pushError?: string; id?: string }) => void;
+  ask: (question: string, cardId?: string, land?: LandScope) => void;
+  log: (entry: { kind: 'land-push'; route: string; repo: string; target: string; head: string; state: LandState; pushError?: string; id?: string }) => void;
 }
+/** The repo and target a push failure belongs to; a later push of the same pair clears its Boss-mail dedupe. */
+export interface LandScope { repo: string; target: string }
 export interface LandOutcome { state: LandState; pushError?: string }
 
 /** The note a merge route writes on the card in place of "Nothing pushed.". */
@@ -28,13 +30,13 @@ export function landAndPush(req: LandRequest, deps: LandDeps): LandOutcome {
   const pushed = pushTarget(req.repo, req.target);
   const state: LandState = pushed.push === 'failed' ? 'push-failed' : pushed.push;
   const out: LandOutcome = { state, ...(pushed.pushError ? { pushError: pushed.pushError } : {}) };
-  deps.log({ kind: 'land-push', route: req.route, target: req.target, head: req.head, state, ...(out.pushError ? { pushError: out.pushError } : {}), ...(req.cardId ? { id: req.cardId } : {}) });
+  deps.log({ kind: 'land-push', route: req.route, repo: req.repo, target: req.target, head: req.head, state, ...(out.pushError ? { pushError: out.pushError } : {}), ...(req.cardId ? { id: req.cardId } : {}) });
   if (state === 'push-failed') {
     deps.ask([
       `Camp merged ${req.head.slice(0, 8)} into ${req.target} (route ${req.route}${req.cardId ? `, card ${req.cardId}` : ''}) but the push failed, so the merge sits local only.`,
       '', 'Push error:', '', out.pushError ?? '', '',
       `The merge was kept and nothing was forced. Fix the upstream, then push ${req.target} yourself, or tell the Boss to.`
-    ].join('\n'), req.cardId);
+    ].join('\n'), req.cardId, { repo: req.repo, target: req.target });
   }
   return out;
 }

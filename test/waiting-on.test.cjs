@@ -220,13 +220,18 @@ test('bossTriage clears on real waits, todo/doing, or done; review clears on don
   assert.equal(cleared.ok, true);
   assert.equal(isCardBlocked({ ...held, ...cleared.patch }, []), false);
 
-  const triaged = { id: 'c2', status: 'todo', bossTriage: { at: '2026-12-06T18:00:00.000Z', reason: 'mystery' } };
+  const triaged = {
+    id: 'c2',
+    status: 'todo',
+    bossTriage: { at: '2026-12-06T18:00:00.000Z', reason: 'mystery' },
+    humanQA: [{ q: 'Backlog?', a: 'Backlog it' }],
+  };
   for (const body of [
     { id: 'c2', status: 'todo' },
     { id: 'c2', status: 'doing' },
     { id: 'c2', status: 'done', merge: false },
     { id: 'c2', humanQAAppend: { q: 'Approve?', answers: 'yes_no' } },
-    { id: 'c2', backloggedAt: '2026-12-06T18:05:00.000Z' },
+    { id: 'c2', backloggedAt: '2026-12-06T18:05:00.000Z', backlogQuote: 'Backlog it' },
     { id: 'c2', dependsOn: ['dep-1'] },
   ]) {
     const res = planTaskMessage({

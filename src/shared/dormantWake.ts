@@ -374,18 +374,19 @@ export interface DormancyCandidate {
  * At runtime only settled states move: an archived agent the human put back on
  * the restorable list becomes dormant, and a dormant agent dismissed from the
  * roster is archived. An entry that is neither archived nor dormant may be
- * mid-spawn (registered before its PTY is), so it is left alone.
+ * mid-spawn (registered before its PTY is), so it is left alone. `heldIds` are agents the
+ * Boss unarchived that the renderer roster has not picked up yet: they stay dormant, at boot too.
  */
 export function planDormancy(
   agents: Record<string, DormancyCandidate | undefined>,
-  opts: { godId: string | null; liveIds: ReadonlySet<string>; rosterIds: ReadonlySet<string>; restorableIds: ReadonlySet<string>; boot: boolean }
+  opts: { godId: string | null; liveIds: ReadonlySet<string>; rosterIds: ReadonlySet<string>; restorableIds: ReadonlySet<string>; boot: boolean; heldIds?: ReadonlySet<string> }
 ): { dormant: string[]; archived: string[] } {
   const dormant: string[] = [];
   const archived: string[] = [];
   for (const [id, a] of Object.entries(agents)) {
     if (!a || id === opts.godId || a.isGod || opts.liveIds.has(id)) continue;
     if (opts.boot) {
-      if (!a.isAssistant && opts.rosterIds.has(id)) {
+      if (!a.isAssistant && (opts.rosterIds.has(id) || opts.heldIds?.has(id))) {
         if (!a.dormant || a.archived) dormant.push(id);
       } else if (!a.archived || a.dormant) {
         archived.push(id);
@@ -394,7 +395,7 @@ export function planDormancy(
     }
     if (a.isAssistant) continue;
     if (a.archived && !a.dormant && opts.restorableIds.has(id)) dormant.push(id);
-    else if (a.dormant && !opts.rosterIds.has(id)) archived.push(id);
+    else if (a.dormant && !opts.rosterIds.has(id) && !opts.heldIds?.has(id)) archived.push(id);
   }
   return { dormant, archived };
 }

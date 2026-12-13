@@ -13,6 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT, openCardsFor, validateArchiveRequest } = loadTs('src/shared/agentArchive.ts');
@@ -97,6 +98,8 @@ async function hiveRig(t) {
   await hive.ensureAgent({ id: 'crystal-bite', name: 'Crystal Bite', provider: 'claude', cwd: home });
   await hive.ensureAgent({ id: 'busy', name: 'Busy', provider: 'claude', cwd: home });
   hive.writeTasks([{ id: 'card-a', title: 'A', assignee: 'busy', status: 'todo', dependsOn: [] }]);
+  // Card 4801: unarchive answers ok only once roster.json holds the agent, so the floor has a roster.
+  fs.writeFileSync(path.join(home, 'roster.json'), JSON.stringify({ version: 1, agents: [], archived: [], restorable: [] }), 'utf8');
   const root = path.join(home, 'hive');
   const send = (from, body, act = ARCHIVE_AGENT_ACT) => {
     const file = `${Date.now()}-${Math.random().toString(36).slice(2)}.json`;
@@ -148,6 +151,27 @@ test('an unarchived agent is dormant again and its todo card wakes it; archived 
     boot: false, godId: 'boss', liveIds: new Set(), rosterIds: new Set(['busy']), restorableIds: new Set(['busy'])
   });
   assert.deepEqual(plan, { dormant: [], archived: [] });
+});
+
+test('an unarchived agent absent from the roster stays dormant through roster syncs and a restart, until the roster lists it', async (t) => {
+  const { hive, send, reg } = await hiveRig(t);
+  const none = new Set();
+  const sync = (boot, ids = []) => {
+    const plan = hive.dormancyPlan({ rosterIds: new Set(ids), restorableIds: new Set(ids), liveIds: none, boot });
+    hive.setDormancy(plan);
+    return plan;
+  };
+  send('boss', { agentId: 'crystal-bite' }, ARCHIVE_AGENT_ACT);
+  send('boss', { agentId: 'crystal-bite' }, UNARCHIVE_AGENT_ACT);
+  sync(false);
+  sync(false, ['other']);
+  assert.ok(reg().agents['crystal-bite'].dormant && !reg().agents['crystal-bite'].archived, 'runtime sync keeps it dormant');
+  sync(true);
+  assert.ok(reg().agents['crystal-bite'].dormant && !reg().agents['crystal-bite'].archived, 'boot sync keeps it dormant');
+  sync(false, ['crystal-bite']);
+  assert.equal(reg().agents['crystal-bite'].unarchiveHold, undefined, 'the roster listing it releases the hold');
+  sync(false);
+  assert.equal(reg().agents['crystal-bite'].archived, true, 'a later dismissal archives it');
 });
 
 test('unarchive_agent tool queues for the harness and refuses a non-archived id', (t) => {
@@ -223,7 +247,7 @@ test('the dormant row has a confirmed Retire control that archives through main'
 });
 
 test('the setArchived IPC tells the renderer, so a dormant agent leaves its list', () => {
-  const index = read('src/main/index.ts');
+  const index = indexSource();
   const handler = index.slice(index.indexOf("ipcMain.handle('hive:setArchived'"), index.indexOf("ipcMain.handle('hive:patchAgentRole'"));
   assert.match(handler, /hive:agentArchived/);
   assert.match(handler, /hive:agentUnarchived/);
@@ -233,7 +257,7 @@ test('the setArchived IPC tells the renderer, so a dormant agent leaves its list
 
 test('the setArchived handler sends agentUnarchived on false and agentArchived on true (behaviour)', () => {
   const ts = require('typescript');
-  const index = read('src/main/index.ts');
+  const index = indexSource();
   const start = index.indexOf("ipcMain.handle('hive:setArchived'");
   const stmt = index.slice(start, index.indexOf("ipcMain.handle('hive:patchAgentRole'"));
   const sent = [];
@@ -252,13 +276,14 @@ test('the setArchived handler sends agentUnarchived on false and agentArchived o
 
 test('reopenArchivedAgent moves an archived agent back to the restorable list (behaviour)', () => {
   const store = read('src/renderer/src/store/store.ts');
-  const body = store.slice(store.indexOf('reopenArchivedAgent: (id) =>'), store.indexOf('removeRestorableAgent: (id) =>'));
+  const body = store.slice(store.indexOf('reopenArchivedAgent: (id, entry) =>'), store.indexOf('removeRestorableAgent: (id) =>'));
+  const { reopenFromLists } = loadTs('src/renderer/src/store/archiveLists.ts');
   const ts = require('typescript');
   const js = ts.transpileModule('const f = {' + body.replace(/,\s*$/, '') + '}; module.exports = f;', { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
-  let state = { archivedAgents: [{ id: 'x', archived: true }, { id: 'y', archived: true }], restorableAgents: [{ id: 'z' }] };
+  let state = { agents: [], archivedAgents: [{ id: 'x', archived: true }, { id: 'y', archived: true }], restorableAgents: [{ id: 'z' }] };
   const set = (fn) => { const r = fn(state); if (r !== state) state = { ...state, ...r }; };
   const mod = { exports: {} };
-  new Function('module', 'set', 'persistArchived', 'persistRestorable', js)(mod, set, () => {}, () => {});
+  new Function('module', 'set', 'persistArchived', 'persistRestorable', 'reopenFromLists', js)(mod, set, () => {}, () => {}, reopenFromLists);
   mod.exports.reopenArchivedAgent('x');
   assert.deepEqual(state.archivedAgents.map((a) => a.id), ['y']);
   assert.deepEqual(state.restorableAgents.map((a) => a.id), ['z', 'x']);

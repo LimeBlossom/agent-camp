@@ -7,11 +7,12 @@ const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 const { advanceHoldClock, idleOutsideHold } = loadTs('src/shared/limitHold.ts');
 const MIN = 60_000;
 
 // Run the shipped controller without starting Electron or touching real workers.
-const source = fs.readFileSync(path.join(__dirname, '../src/main/index.ts'), 'utf8');
+const source = indexSource();
 const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
 const tickNode = ast.statements.find(n => ts.isFunctionDeclaration(n) && n.name?.text === 'ephemeralWorkerTick');
 assert.ok(tickNode, 'production ephemeralWorkerTick must exist');

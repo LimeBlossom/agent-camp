@@ -83,7 +83,8 @@ const git = async (cwd: string, args: string[]) => {
  * evidence; every test passing means the tests do not catch the bug. Resolves null when the check cannot run (no
  * resolvable base, no test files changed, git failure): an unreadable setup never blocks a worker.
  */
-export async function redOnBase(worktree: string, head: string, knownBase?: string, cardId?: string): Promise<RedOnBaseResult | null> {
+/** The merge base of `head` over BASES (or knownBase) and the test files the branch added or changed since it; null when unreadable or none. */
+async function changedTests(worktree: string, head: string, knownBase?: string): Promise<{ base: string; files: string[] } | null> {
   // knownBase: the target tip before a merge (card 2195), when the merge base is no longer derivable from the target.
   let base: string | undefined = knownBase;
   for (const ref of knownBase ? [] : BASES) {
@@ -94,26 +95,58 @@ export async function redOnBase(worktree: string, head: string, knownBase?: stri
   const diff = await git(worktree, ['diff', '--name-only', '--diff-filter=AM', base, head]);
   if (!diff.ok) return null;
   const files = diff.stdout.split('\n').map((l) => l.trim()).filter((f) => TEST_FILE.test(f));
-  if (!files.length) return null;
-  // Every changed path, deletions included: one src path anywhere makes the diff a src change.
-  const changed = await git(worktree, ['diff', '--name-only', base, head]);
-  if (!changed.ok) return null;
-  const testsOnly = changed.stdout.split('\n').map((l) => l.trim()).filter(Boolean).every((f) => f.startsWith(TESTS_DIR));
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'red-on-base-'));
+  return files.length ? { base, files } : null;
+}
+
+/**
+ * Runs `files` with node --test in a temp detached worktree at `at`, after taking those files from `filesFrom` when
+ * given. A timeout is red; null when the worktree cannot be set up or node cannot spawn.
+ */
+async function runDetached(worktree: string, at: string, files: string[], prefix: string, filesFrom?: string): Promise<{ red: boolean; output: string } | null> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const wt = path.join(dir, 'wt');
   try {
-    if (!(await git(worktree, ['worktree', 'add', '--detach', wt, base])).ok) return null;
-    if (!(await git(wt, ['checkout', head, '--', ...files])).ok) return null;
+    if (!(await git(worktree, ['worktree', 'add', '--detach', wt, at])).ok) return null;
+    if (filesFrom && !(await git(wt, ['checkout', filesFrom, '--', ...files])).ok) return null;
     const modules = path.join(worktree, 'node_modules');
     if (fs.existsSync(modules) && !fs.existsSync(path.join(wt, 'node_modules'))) fs.symlinkSync(modules, path.join(wt, 'node_modules'), 'dir');
     const run = await exec(suiteNode(), ['--test', ...files], { cwd: wt, env: runEnv(), timeout: RUN_TIMEOUT_MS });
     // A timeout is red (the run did not pass); a spawn failure (no string-free exit code) means the check cannot run.
     if (run.error && !run.error.killed && typeof run.error.code !== 'number') return null;
-    const red = run.error !== null;
-    const landed = !red && cardId ? await landedOnBase(worktree, cardId) : [];
-    return { red, testsOnly, files, output: `${run.stdout}${run.stderr}`.slice(-OUTPUT_TAIL_CHARS), ...(landed.length ? { landed } : {}) };
+    return { red: run.error !== null, output: `${run.stdout}${run.stderr}`.slice(-OUTPUT_TAIL_CHARS) };
   } finally {
     await git(worktree, ['worktree', 'remove', '--force', wt]);
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* temp dir cleanup is best effort */ }
   }
+}
+
+/**
+ * Runs the branch's new or changed test files against the merge base's src, whatever the commit layout: a detached
+ * worktree at the merge base gets those files from `head`, then node --test runs them. Red (some fail) is the
+ * evidence; every test passing means the tests do not catch the bug. Resolves null when the check cannot run (no
+ * resolvable base, no test files changed, git failure): an unreadable setup never blocks a worker.
+ */
+export async function redOnBase(worktree: string, head: string, knownBase?: string, cardId?: string): Promise<RedOnBaseResult | null> {
+  const changedSet = await changedTests(worktree, head, knownBase);
+  if (!changedSet) return null;
+  const { base, files } = changedSet;
+  // Every changed path, deletions included: one src path anywhere makes the diff a src change.
+  const changed = await git(worktree, ['diff', '--name-only', base, head]);
+  if (!changed.ok) return null;
+  const testsOnly = changed.stdout.split('\n').map((l) => l.trim()).filter(Boolean).every((f) => f.startsWith(TESTS_DIR));
+  const run = await runDetached(worktree, base, files, 'red-on-base-', head);
+  if (!run) return null;
+  const landed = !run.red && cardId ? await landedOnBase(worktree, cardId) : [];
+  return { red: run.red, testsOnly, files, output: run.output, ...(landed.length ? { landed } : {}) };
+}
+
+/**
+ * Card loojw1: runs the branch's new or changed test files at the committed `head` itself (a detached worktree, so
+ * uncommitted worktree edits do not count). Green means the head already holds the fix. Null when the check cannot run.
+ */
+export async function redAtHead(worktree: string, head: string, knownBase?: string): Promise<{ red: boolean; files: string[]; output: string } | null> {
+  const changedSet = await changedTests(worktree, head, knownBase);
+  if (!changedSet) return null;
+  const run = await runDetached(worktree, head, changedSet.files, 'red-at-head-');
+  return run && { red: run.red, files: changedSet.files, output: run.output };
 }

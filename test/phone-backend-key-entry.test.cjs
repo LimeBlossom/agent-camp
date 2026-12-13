@@ -13,6 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const vm = require('node:vm');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const { PHONE_PAGE } = loadTs('src/main/phonePage.ts');
 const { startPhoneServer } = loadTs('src/main/phone.ts');
@@ -195,7 +196,7 @@ test('backend key store helper: shared by Settings and the phone, known slots on
   assert.equal(backendKeys.secretSlotBackend('apikey:anthropic'), 'anthropic');
   assert.equal(backendKeys.secretSlotBackend('apikey:nope'), null);
   assert.equal(backendKeys.secretSlotBackend('integration:github'), null);
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'index.ts'), 'utf8');
+  const src = indexSource();
   const handler = src.slice(src.indexOf("ipcMain.handle('providerKey:set'"), src.indexOf("ipcMain.handle('providerKey:has'"));
   assert.match(handler, /setBackendKey\(/, 'Settings > Backend keys writes through the same helper');
 });

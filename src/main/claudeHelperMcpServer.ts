@@ -12,6 +12,7 @@ import { createInterface } from 'node:readline';
 import { getHelperMcpTools, handleHelperMcpCall, HELPER_REASON_CODES, type HelperMode, type HelperPlan, type HelperRun } from './claudeHelper';
 import { runCodexInspection } from './codexHelperInspection';
 import { localSpawnEnv } from './localEngine';
+import { SHORT_CACHE_ENV } from '../shared/claudeCacheEnv';
 
 const PROTOCOL_VERSION = '2024-11-05';
 const HOOK_TIMEOUT_MS = 5_000;
@@ -30,7 +31,7 @@ const run: HelperRun = (argv, cwd) => new Promise((resolve, reject) => {
   delete env.ELECTRON_RUN_AS_NODE;
   delete env.HIVE_SOCK;
   delete env.CAMP_HOOK_SOCK;
-  if (argv.command === 'claude') env.DISABLE_AUTOUPDATER = '1';
+  if (argv.command === 'claude') Object.assign(env, { DISABLE_AUTOUPDATER: '1', ...SHORT_CACHE_ENV });
   const child = spawn(argv.command, argv.args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   child.stdout.on('data', (d) => { stdout += String(d); });

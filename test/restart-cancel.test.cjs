@@ -17,6 +17,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const read = (rel) => readFileSync(join(__dirname, '..', rel), 'utf8');
 
@@ -35,8 +36,8 @@ test('the restart handler waits for an outcome instead of assuming one', () => {
 });
 
 test('cancelling the quit warning is wired to the restart handler', () => {
-  const src = read('src/main/index.ts');
-  assert.ok(src.includes("import { initAutoUpdater, abortPendingRestart } from './updater';"),
+  const src = indexSource();
+  assert.match(src, /^import \{[^}]*\babortPendingRestart\b[^}]*\} from '\.\/updater';$/m,
     'index.ts must import the abort');
   const handler = src.slice(src.indexOf("ipcMain.handle('app:cancelClose'"));
   const body = handler.slice(0, handler.indexOf('\n});'));

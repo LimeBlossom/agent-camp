@@ -257,6 +257,18 @@ function reportLines(job) {
   });
 }
 
+/** Card 5368: ids in tasks-archive.jsonl (done cards swept out of tasks.json); a torn line is skipped. */
+function archivedIds(root) {
+  const ids = new Set();
+  let text = '';
+  try { text = fs.readFileSync(join(root, 'tasks-archive.jsonl'), 'utf8'); } catch { return ids; }
+  for (const line of text.split('\n')) {
+    if (!line) continue;
+    try { const card = JSON.parse(line); if (card && typeof card.id === 'string') ids.add(card.id); } catch { /* torn line */ }
+  }
+  return ids;
+}
+
 async function runWeekly({ mode, root, stateDir, now = new Date(), catalog, list = listModels,
   installed = installedVersion, published = publishedVersion, install = installUpdate }) {
   fs.mkdirSync(stateDir, { mode: 0o700, recursive: true });
@@ -273,7 +285,7 @@ async function runWeekly({ mode, root, stateDir, now = new Date(), catalog, list
   function finish(job) {
     const lines = reportLines(job);
     const id = 'camp-weekly-model-check-' + job.week;
-    if (lines.length && !readJson(join(root, 'tasks.json'), { tasks: [] }).tasks.some(task => task.id === id)) {
+    if (lines.length && !readJson(join(root, 'tasks.json'), { tasks: [] }).tasks.some(task => task.id === id) && !archivedIds(root).has(id)) {
       send(id, {
         to: 'harness', act: 'task-create', body: {
           id, title: 'Weekly model and CLI check · ' + job.week,

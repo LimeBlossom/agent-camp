@@ -9,7 +9,7 @@ import { DEFAULT_TEST_TIMEOUT_SEC } from './mergePreflight';
 import { cleanGitEnv, suiteNodeAsync } from './suiteNode';
 import { suiteIncompleteReason } from './suiteCompletion';
 import { acquireSuiteLock, SUITE_LOCK_OFF } from './suiteLock';
-import { leakDetail, openSuiteTmp, realLeakNote } from './suiteTmp';
+import { leakDetail, openSuiteTmp, realLeakNote, type SuiteTmp } from './suiteTmp';
 import { linkWorktreeDeps } from './worktreeDeps';
 import type { GateResolution } from './gateResolution';
 
@@ -96,14 +96,15 @@ export function parseRun(cwd: string, stdout: string, status: number): SuiteRun 
   return { tests: totals.tests, failed: totals.failed, failures };
 }
 
-async function runSuite(node: string, cwd: string, tmpDir: string, preload: string[], signal?: AbortSignal, files: readonly string[] = [SUITE_GLOB]): Promise<SuiteRun> {
+async function runSuite(node: string, cwd: string, suiteTmp: SuiteTmp, signal?: AbortSignal, files: readonly string[] = [SUITE_GLOB]): Promise<SuiteRun> {
   const env = cleanGitEnv();
   delete env.NODE_TEST_CONTEXT;
   delete env.NODE_OPTIONS;
-  env.TMPDIR = tmpDir;
+  env.TMPDIR = suiteTmp.dir;
+  Object.assign(env, suiteTmp.env);
   // This run is the lock's holder: a suite one of its tests starts must not wait on it.
   env.CAMP_SUITE_LOCK = SUITE_LOCK_OFF;
-  const args = [...preload, '--test', `--test-concurrency=${TEST_CONCURRENCY}`, `--test-reporter=${REPORTER}`, ...files];
+  const args = [...suiteTmp.nodeArgs, '--test', `--test-concurrency=${TEST_CONCURRENCY}`, `--test-reporter=${REPORTER}`, ...files];
   let stdout: string;
   let status = 0;
   let stderr: string;
@@ -207,7 +208,7 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
     options?.onSuiteLock?.({ held: lock.held, waitedMs: lock.waitedMs });
     const suiteTmp = openSuiteTmp(scratch, tree);
     let run: SuiteRun;
-    try { run = await runSuite(node, tree, suiteTmp.dir, suiteTmp.nodeArgs, signal, present); } finally {
+    try { run = await runSuite(node, tree, suiteTmp, signal, present); } finally {
       lock.release();
       const finished = suiteTmp.finish();
       leak = leakDetail(finished);
@@ -215,11 +216,15 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
       if (note) console.error(`[camp-merge-suite] ${note}`);
     }
     // A leak is the candidate's to fix, so it stops the merge; on the baseline run it is only logged.
+    // A suite that flips core.bare (outside any git step above) is caught here, while the tree still exists.
+    await withRepoGitLock(repo, () => restoreCoreBareIfFlipped(repo, head, bareBefore, options));
     if (leak && options?.failOnLeak !== false) throw new Error(leak);
     if (leak) console.error(`[camp-merge-suite] ${leak}`);
     return run;
   } finally {
     try {
+      // A suite or deps step that threw skipped the restore above; restore against the original value before the remove step reads it as "before".
+      if (added) await withRepoGitLock(repo, () => restoreCoreBareIfFlipped(repo, head, bareBefore, options));
       if (added) await guardedGitStep(repo, head, options, () => exec('git', ['-C', repo, 'worktree', 'remove', '--force', tree], { env: cleanGitEnv() }));
     } finally {
       try { await rmdir(scratch); } finally {

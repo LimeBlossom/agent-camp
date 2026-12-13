@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { runStallLadderBeat, StallLadder } = loadTs('src/main/stallLadder.ts');
 const { NoProgressWatch, NO_PROGRESS_MS, IDLE_NO_PROGRESS_MS } = loadTs('src/main/quotaWatch.ts');
@@ -62,7 +63,7 @@ test('a worker that answered a ladder nudge with no work on unchanged cards is w
 });
 
 test('a worker escalating its own card is restarted fresh on it; a real ladder nudge arms the answered-without-work gate', async () => {
-  const hive = fs.readFileSync(path.join(__dirname, '../src/main/hive.ts'), 'utf8');
+  const hive = hiveSource();
   assert.match(hive, /plan\.patch\.escalation && before\?\.assignee === sender && this\.isLive\(sender\)\) \{\n\s+this\.appendLog\(\{ kind: 'self-escalation-restart'[^\n]*\n\s+this\.startFresh\(sender, String\(plan\.id\), true\)/);
   assert.match(cardStartRefusal('c', ['a']), /cannot restart you while you hold cards in doing/);
   const ladderNudges = new Map(); const idle = new Map(); const sent = [];

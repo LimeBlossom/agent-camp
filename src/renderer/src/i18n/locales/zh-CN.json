@@ -287,6 +287,8 @@
       "environment": "环境",
       "keepAwake": "智能体运行时保持 Mac 唤醒",
       "keepAwakeDesc": "阻止显示屏休眠，让计划任务和终端准时触发。更耗电——最好接电源。",
+      "claudePacer": "Claude 每周配速",
+      "claudePacerDesc": "当每周用量超过全周均匀消耗的进度时，暂停新的 Claude 卡片。进行中的工作会完成，其他引擎继续工作。",
       "simpleMode": "用通俗方式解释",
       "simpleModeDesc": "智能体用日常语言而不是工程术语向你汇报。",
       "notifications": "通知",

@@ -188,7 +188,7 @@ function runLauncher() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     process.stdout.write(
-      'Usage: ui-screenshot [--out <dir>] [--view main] [--view settings:<tab>] [--view tasks] [--view ask[:newest|oldest]] [--app <repo-root>] [--width 1440] [--height 900] [--no-rebuild] [--tasks-fixture <file>] [--tasks-view <json>]\n'
+      'Usage: ui-screenshot [--out <dir>] [--view main] [--view settings:<tab>] [--view tasks] [--view ask[:newest|oldest]] [--view queue-hold[:hold]] [--view queue-released] [--app <repo-root>] [--width 1440] [--height 900] [--no-rebuild] [--tasks-fixture <file>] [--tasks-view <json>]\n'
     );
     return;
   }
@@ -470,6 +470,31 @@ function runElectronChild() {
             if (!picked) throw new Error(`ASK ME has no "${sort} first" sort chip`);
             await sleep(500);
           }
+        } else if (view === 'queue-hold' || view.startsWith('queue-hold:') || view === 'queue-released') {
+          // Seats a queued message on the first agent behind a pinned drain hold (default 'turn')
+          // through the capture-only window.__campUiShot hook, then selects that agent.
+          const hold = view.startsWith('queue-hold:') ? view.slice('queue-hold:'.length).trim() : 'turn';
+          const release = view === 'queue-released';
+          const seeded = await win.webContents.executeJavaScript(
+            `new Promise((resolve) => {
+              let ticks = 0;
+              const tick = () => {
+                const hook = window.__campUiShot;
+                const id = hook && hook.agentIds()[0];
+                if (id) {
+                  hook.holdQueue(id, 'Please look at the failing gate when you are done with this.', ${JSON.stringify(hold)});
+                  ${release ? 'setTimeout(() => hook.releaseHold(id), 500);' : ''}
+                  resolve(id);
+                  return;
+                }
+                if (++ticks > 60) { resolve(null); return; }
+                setTimeout(tick, 500);
+              };
+              tick();
+            })`
+          );
+          if (!seeded) throw new Error('The capture hook never saw a seated agent');
+          await sleep(release ? 1500 : 700);
         } else {
           throw new Error(`Unsupported view: ${view}`);
         }

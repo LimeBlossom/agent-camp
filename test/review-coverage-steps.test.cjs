@@ -53,3 +53,23 @@ test('the review card states the leftover bar', () => {
   assert.match(shape, /"leftovers": \[\{"title", "scenario"\}\]/);
   assert.match(shape, /neither a leftover nor a send-back reason/);
 });
+
+test('coverage labelled by name only is credited by list position (decision loegpq: real verdicts do this)', () => {
+  const named = [{ step: 'FireBoltCapture: reset', evidence: 'x' }, { step: 'ReplayRenderer: reset', evidence: 'y' }];
+  assert.equal(reviewReportError(accept(named), { steps: 2 }), undefined);
+  assert.equal(reviewReportError(accept(named), { steps: 3 }), 'an accept needs coverage evidence for step 3 of 3');
+  assert.equal(reviewReportError(accept([{ step: 'a', evidence: '' }, { step: 'b', evidence: 'y' }]), { steps: 2 }), 'an accept needs coverage evidence for step 1 of 2');
+});
+
+test('an unnumbered coverage label counts among the unnumbered entries, so a numbered entry ahead of it does not shift it', () => {
+  const cov = [{ step: '2 tests: unit', evidence: 'x' }, { step: 'implement: wiring', evidence: 'y' }];
+  assert.equal(reviewReportError(accept(cov), { steps: 2 }), undefined);
+  const parsed = parseReviewReport({ review: accept(cov) }, { steps: 2 });
+  assert.equal(parsed.ok, true);
+  assert.deepEqual(parsed.report.coverage.map((c) => c.step), [2, 1]);
+});
+
+test('a numbered entry ahead of an unnumbered one still leaves an uncovered step refused', () => {
+  const cov = [{ step: '1 tests', evidence: 'x' }, { step: 'implement: wiring', evidence: 'y' }];
+  assert.equal(reviewReportError(accept(cov), { steps: 2 }), 'an accept needs coverage evidence for step 2 of 2');
+});

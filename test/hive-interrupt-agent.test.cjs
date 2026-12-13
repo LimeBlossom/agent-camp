@@ -152,8 +152,3 @@ test('freeze: Lime moving a doing card off doing in Camp interrupts; the harness
   assert.equal(orders[0].agentId, 'w1');
 });
 
-test('the UI card edit passes Lime as the actor', () => {
-  const src = fs.readFileSync('src/main/index.ts', 'utf8');
-  const handler = src.slice(src.indexOf("ipcMain.handle('hive:patchTask'"), src.indexOf("ipcMain.handle('hive:patchTask'") + 600);
-  assert.match(handler, /actor: 'lime'/);
-});

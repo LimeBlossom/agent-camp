@@ -9,6 +9,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { indexSource } = require('../test-support/main-source.cjs');
 
 const REPO = path.join(__dirname, '..');
 const { chooseSpawnEngine } = loadTs('src/main/engineChoice.ts');
@@ -65,7 +66,7 @@ test('a request dropped while parked is forgotten, so a resubmit mails again', (
 });
 
 test('wiring: processSpawnRequest parks on wait and mails through the parking tracker', () => {
-  const src = fs.readFileSync(path.join(REPO, 'src/main/index.ts'), 'utf8');
+  const src = indexSource();
   assert.match(src, /'wait' in chosen/);
   assert.match(src, /spawnParking\.park\(filePath\)/);
   assert.match(src, /spawnParking\.started\(filePath\)/);
