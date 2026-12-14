@@ -24,7 +24,7 @@ import {
 import { DEFAULT_CONTEXT_TRIGGER, bossCompactionFocus, type ContextRule } from '../../../shared/triggers';
 import type { AgentProvider } from '../../../shared/agentProvider';
 import { isDurableRole, preferredAgentRole, roleForHiveSpawn } from '../../../shared/agentRole';
-import { bossDigestNudgeLines, inboxNudgeText, isInboxNudge, liveWakeIds, isProgressOnly, isWorkStartPrompt, nudgeForWakeMode } from '../../../shared/hiveNudge';
+import { inboxNudgeText, isInboxNudge, liveWakeIds, isProgressOnly, isWorkStartPrompt, nudgeForWakeMode } from '../../../shared/hiveNudge';
 import { dormantWakeReason, tasksOf, wakeRequestPlan } from '../../../shared/dormantWake';
 import { openCards } from '../../../shared/openCards';
 import { deliveryHeldByLimit, type LimitWaits } from '../../../shared/limitHold';
@@ -1229,7 +1229,7 @@ export function useHive(config: HarnessConfig | null): void {
           const digest = await window.cth.hiveBossDigest().catch(() => [] as string[]);
           bossDigest = digest;
           text = inboxNudgeText(batch.ids, 'boss', mode === 'closing', digest);
-          bossDigestShown = bossDigestNudgeLines(digest);
+          bossDigestShown = digest; // drained, not typed: the nudge carries no FYI block
         }
         const ids = pending.map((m) => m.id).filter(Boolean);
         const resolved = nudgeForWakeMode(text, mode, ids, target.isGod ? 'boss' : 'worker');
@@ -1268,7 +1268,7 @@ export function useHive(config: HarnessConfig | null): void {
         }
         if (claimed.length !== ids.length) {
           text = inboxNudgeText(claimed, target.isGod ? 'boss' : 'worker', closing, bossDigest);
-          bossDigestShown = target.isGod ? bossDigestNudgeLines(bossDigest) : [];
+          bossDigestShown = target.isGod ? bossDigest : [];
         }
       }
       // The awaits above can outlast a whole delivery: if the head moved on,

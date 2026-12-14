@@ -17,6 +17,7 @@ import * as path from 'node:path';
 import { mergePreflight, type PreflightCheck } from './mergePreflight';
 import type { PushOutcome } from './pushTarget';
 import { cleanGitEnv, suiteNode } from './suiteNode';
+import { classifyInfra, type InfraCause, type InfraHold } from './mergeInfraHold';
 import { gateResolutionsOf, resolvedFromChain, type GateResolution } from './gateResolution';
 import { describeChanges, realChangesSync } from './unityNoise';
 import { removeCleanWorktree } from './worktreeRemove';
@@ -66,6 +67,8 @@ export interface ApproveAction {
   /** The card's tokens (limeApproval stripped) when the ask was posted, or null when it had none. Lime approves these. */
   tokensAtAsk?: unknown;
   pendingRebase?: PendingRebase;
+  /** Card 5370: set while the merge waits for an infrastructure failure to clear; the scan retries it without a new ask. */
+  infraHold?: InfraHold;
 }
 
 /** The worker's tree at an approved merge: `broken` when git status fails there, else it only
@@ -77,8 +80,11 @@ export const MAX_REBASE_ROUNDS = 2;
 /** How long a rebase request waits for the worker's done before the Boss takes over. */
 export const APPROVED_REBASE_TIMEOUT_MS = 30 * 60 * 1000;
 
+/** Preflight checks whose failure is infrastructure, with their cause (card 5370). */
+const INFRA_CHECKS: Partial<Record<PreflightCheck['name'], InfraCause>> = { 'clean-tree': 'target-repo', 'worktree-tip': 'worktree', 'test-env': 'worktree' };
+
 const ASK_KEYS = ['type', 'repo', 'worktree', 'branch', 'target', 'head'] as const;
-const STORED_KEYS = new Set<string>([...ASK_KEYS, 'q', 'askedAt', 'tokensAtAsk', 'pendingRebase']);
+const STORED_KEYS = new Set<string>([...ASK_KEYS, 'q', 'askedAt', 'tokensAtAsk', 'pendingRebase', 'infraHold']);
 const SHA = /^[0-9a-f]{7,40}$/i;
 /** A ref name git will not read as an option or a range. */
 const REF = /^(?!-)(?!.*\.\.)[A-Za-z0-9._/-]+$/;
@@ -198,6 +204,12 @@ const NEGATIVE = /^(?:no|nope|nah|not|wait|hold|reject(?:ed)?|don'?t|do not|bad)
  *  Not the bare NEGATIVE words: a note may say "I don't see any issue". */
 const HOLD_IN_NOTE = /\b(?:wait(?:s|ed|ing)?|hold(?:s|ing)?|not yet|(?:don['’]?t|do not) (?:merge|ship|approve|land))\b(?!-)/;
 
+/** A "not ready" anywhere in a lead note, with at most one word between ("merge, it's not fully ready"), a stop aimed at
+ *  the merge ("stop the merge", "stop it", "stop here"), or a stop that ends the note ("please stop").
+ *  Not a stop with its own object ("also stop logging X"), "stopwatch", "stopped" or "not a blocker". */
+const NOT_READY_OR_STOP =
+  /\b(?:(?:not|(?:is|are|was|were)n['’]?t)(?: \S+)? ready\b|stop (?:(?:the )?(?:merg(?:e|ing)|ship(?:ping)?|land(?:ing)?)|it|here|now|this|that)\b|stop\W*$)|^stop\b(?:\W*$|[,;:.!-])/;
+
 const normAnswer = (a: string): string =>
   a.trim().toLowerCase().replace(/^[\s`'"*_]+/, '').replace(/[\s`'"*_.!]+$/, '').replace(/\s+/g, ' ');
 
@@ -208,6 +220,7 @@ export function approveLeadNote(a: string): string | null {
   if (!m) return null;
   const note = m[1].trim();
   if (!note || note.includes('?') || NEGATIVE.test(normAnswer(note.replace(/^\(+\s*/, ''))) || HOLD_IN_NOTE.test(normAnswer(note))) return null;
+  if (NOT_READY_OR_STOP.test(normAnswer(note.replace(/^\(+\s*/, '')))) return null;
   return note;
 }
 
@@ -337,7 +350,8 @@ export type SettledAttempt =
   | { kind: 'already-merged'; head: string; tip: string; worktreeProblem?: WorktreeProblem }
   /** `why` is why the harness could not land the commits itself (a conflict, a red test, a moved target); the worker gets it. */
   | { kind: 'needs-rebase'; approvedHead: string; patchIds: string[]; why: string }
-  | { kind: 'exception'; reason: string; checks?: PreflightCheck[] };
+  /** `infra`: the failure is the infrastructure's (card 5370), so Lime's approval is kept and the merge retried. */
+  | { kind: 'exception'; reason: string; checks?: PreflightCheck[]; infra?: InfraCause };
 
 /** The cherry-picked commits are on the target and their scoped tests are running off the main thread. `done`
  *  settles once the run ends: a green run is merged, a red one is put back and comes back as needs-rebase. The
@@ -361,12 +375,12 @@ export type ReviewHold =
 
 /** Whether the merge review lets `tip` land. A rebased tip with the pinned head's patch ids stands on the pinned head's
  *  review when that exists: clean lets it land, blocking findings block it. Null when it may land. */
-function reviewHold(action: ApproveAction, tip: string, review: ReviewLookup, repo: string, target: string, resolvedFrom: readonly string[] = []): ReviewHold | { kind: 'exception'; reason: string } | null {
+function reviewHold(action: ApproveAction, tip: string, review: ReviewLookup, repo: string, target: string, resolvedFrom: readonly string[] = []): ReviewHold | { kind: 'exception'; reason: string; infra?: InfraCause } | null {
   const own = review(tip);
   if (own.state === 'clean' || own.state === 'unavailable') return null;
   if (own.state === 'blocking') return { kind: 'review-blocked', head: tip, blocking: own.blocking };
   if (own.state === 'infra') return { kind: 'review-unrunnable', head: tip, reason: own.reason };
-  if (own.state === 'failed') return { kind: 'exception', reason: `the merge review of ${short(tip)} failed, so the harness did not land it` };
+  if (own.state === 'failed') return { kind: 'exception', reason: `the merge review of ${short(tip)} failed, so the harness did not land it`, infra: 'review-service' };
   // A head the gate resolved a conflict on stands on the review of the head it was resolved from.
   for (const from of resolvedFrom) {
     const earlier = review(from);
@@ -386,6 +400,12 @@ function reviewHold(action: ApproveAction, tip: string, review: ReviewLookup, re
   return { kind: 'review-wait', head: tip, running: own.state === 'pending' };
 }
 
+/** Preflight errors that are infrastructure: a host errno or git's index.lock. Anything else (a missing branch, a bad field) goes to the Boss now. */
+const PREFLIGHT_INFRA = /\b(?:ENOSPC|EACCES|EMFILE|ENOMEM|EIO|EROFS|EBUSY)\b|\bindex\.lock\b/;
+export const preflightIsInfra = (error: string): boolean => PREFLIGHT_INFRA.test(error);
+/** git fetch of a branch that is gone; any other fetch failure is held as fetch infra. */
+const BRANCH_GONE = /couldn't find remote ref/i;
+
 /** One merge attempt for an approved action: merge_preflight (no test run; the Boss
  *  reviewed the tests before asking), then `git merge --ff-only` of the fetched tip in
  *  the target repo. `expectPatchIds` is set on the retry after a rebase: the rebased
@@ -395,14 +415,16 @@ export function attemptApprovedMerge(action: ApproveAction, expectPatchIds?: str
   if (invalid) return { kind: 'exception', reason: invalid };
   const { repo, worktree, branch, target } = action;
   const current = git(repo, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
-  if (current !== target) return { kind: 'exception', reason: `the target repo is on ${current || 'a detached HEAD'}, not ${target}` };
+  if (current !== target) return { kind: 'exception', reason: `the target repo is on ${current || 'a detached HEAD'}, not ${target}`, infra: 'target-repo' };
 
   const pf = mergePreflight({ repo, worktree, branch, target, skipTests: true });
-  if (pf.error) return { kind: 'exception', reason: pf.error };
+  // Only a worktree-type preflight error is infrastructure; a missing branch or field goes to the Boss now.
+  if (pf.error) return { kind: 'exception', reason: pf.error, infra: preflightIsInfra(pf.error) ? classifyInfra('worktree', pf.error) : undefined };
   const ff = pf.checks.find((c) => c.name === 'fast-forward');
-  if (!ff || ff.detail.startsWith('git fetch failed')) return { kind: 'exception', reason: ff?.detail ?? 'fetch did not run', checks: pf.checks };
+  // A branch that is gone is not a fetch outage: it goes to the Boss now rather than waiting out the cap.
+  if (!ff || ff.detail.startsWith('git fetch failed')) return { kind: 'exception', reason: ff?.detail ?? 'fetch did not run', checks: pf.checks, infra: BRANCH_GONE.test(ff?.detail ?? '') ? undefined : classifyInfra('fetch', ff?.detail) };
   const tip = git(repo, ['rev-parse', '--verify', '-q', 'FETCH_HEAD^{commit}']).stdout.trim();
-  if (!tip) return { kind: 'exception', reason: `could not read the fetched tip of ${branch}`, checks: pf.checks };
+  if (!tip) return { kind: 'exception', reason: `could not read the fetched tip of ${branch}`, checks: pf.checks, infra: 'fetch' };
   const resolvedFrom = resolvedFromChain(resolutions, tip);
   const sameIds = (a: string[] | null, b: readonly string[]): boolean => !!a && a.join() === [...b].sort().join();
   if (!expectPatchIds && !tip.toLowerCase().startsWith(action.head.toLowerCase()) && !resolvedFrom.some((from) => from.startsWith(action.head.toLowerCase()))) {
@@ -431,7 +453,9 @@ export function attemptApprovedMerge(action: ApproveAction, expectPatchIds?: str
   const others = failing.filter((c) => c.name !== 'fast-forward');
   if (others.length) {
     const reason = others.map((c) => `${c.name}: ${c.detail}`).join('; ');
-    return { kind: 'exception', reason: worktreeProblem ? `${reason}. Separately, ${worktreeProblem.detail}` : reason, checks: pf.checks };
+    // A dirty target repo or a worktree the checks could not use is infrastructure; trailers or stray files are the worker's.
+    const infra = others.every((c) => INFRA_CHECKS[c.name]) ? classifyInfra(INFRA_CHECKS[others[0].name], reason) : undefined;
+    return { kind: 'exception', reason: worktreeProblem ? `${reason}. Separately, ${worktreeProblem.detail}` : reason, checks: pf.checks, ...(infra ? { infra } : {}) };
   }
   // A head resolved from one that carries the approved patch ids stands for them: its own ids are what the checks below expect.
   const expected = expectPatchIds && resolvedFrom.some((from) => sameIds(patchIds(repo, `${target}..${from}`), expectPatchIds))
@@ -447,7 +471,7 @@ export function attemptApprovedMerge(action: ApproveAction, expectPatchIds?: str
   }
   const before = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
   const merge = git(repo, ['merge', '--ff-only', tip]);
-  if (merge.status !== 0) return { kind: 'exception', reason: `fast-forward failed: ${(merge.stderr || merge.stdout).trim()}` };
+  if (merge.status !== 0) return { kind: 'exception', reason: `fast-forward failed: ${(merge.stderr || merge.stdout).trim()}`, infra: classifyInfra('git-race', merge.stderr || merge.stdout) };
   const head = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
   if (head !== tip) return { kind: 'exception', reason: `${target} is at ${short(head)} after the merge, expected ${short(tip)}` };
   return { kind: 'merged', head, before, mode: 'fast-forward', ...(worktreeProblem ? { worktreeProblem } : {}) };
@@ -470,28 +494,37 @@ export function approvedTestFiles(repo: string, base: string, tip: string): stri
 }
 
 /** The scoped tests on the target after a cherry-pick, as a child process: the main process keeps running while
- *  it goes. Resolves ok, or not ok with the tail of the output (or the spawn error, or a timeout). */
-function runApprovedTests(repo: string, files: string[]): Promise<{ ok: true } | { ok: false; detail: string }> {
+ *  it goes. Resolves ok, or not ok with the tail of the output (or the spawn error, or a timeout). A run that could
+ *  not start (no node, a spawn error) carries `infra`: that is the host's problem, not the worker's red test. */
+export function runApprovedTests(repo: string, files: string[], deps: { spawn?: typeof spawn; suiteNode?: () => string; timeoutMs?: number } = {}): Promise<{ ok: true } | { ok: false; detail: string; infra?: InfraCause }> {
   // No test file to run is not a red run: merge_preflight skips tests too, and a rebase request would only loop.
   if (!files.length) return Promise.resolve({ ok: true });
+  const timeoutMs = deps.timeoutMs ?? APPROVED_TEST_TIMEOUT_MS;
   let node: string;
-  try { node = suiteNode(); } catch (e) { return Promise.resolve({ ok: false, detail: e instanceof Error ? e.message : String(e) }); }
+  try { node = (deps.suiteNode ?? suiteNode)(); } catch (e) {
+    const detail = e instanceof Error ? e.message : String(e);
+    return Promise.resolve({ ok: false, detail, infra: classifyInfra('test-run', detail) });
+  }
   const env = cleanGitEnv();
   delete env.NODE_TEST_CONTEXT;
   return new Promise((resolve) => {
     let out = '';
     const keep = (chunk: Buffer | string) => { out = (out + String(chunk)).slice(-TEST_OUTPUT_KEEP_CHARS); };
     let timedOut = false;
-    const child = spawn(node, ['--test', ...files], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = (deps.spawn ?? spawn)(node, ['--test', ...files], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
     child.stdout?.on('data', keep);
     child.stderr?.on('data', keep);
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, APPROVED_TEST_TIMEOUT_MS);
-    child.on('error', (e) => { clearTimeout(timer); resolve({ ok: false, detail: e.message }); });
-    child.on('close', (code) => {
+    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
+    child.on('error', (e: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      const detail = e.message;
+      resolve({ ok: false, detail, infra: classifyInfra('test-run', `${e.code ?? ''} ${detail}`) });
+    });
+    child.on('close', (code: number | null) => {
       clearTimeout(timer);
       if (code === 0 && !timedOut) return resolve({ ok: true });
       const tail = out.trim().split('\n').slice(-TEST_TAIL_LINES).join('\n');
-      resolve({ ok: false, detail: timedOut ? `timed out after ${APPROVED_TEST_TIMEOUT_MS / 60000} min` : tail || `exited ${code}` });
+      resolve({ ok: false, detail: timedOut ? `timed out after ${Math.round(timeoutMs / 60000)} min` : tail || `exited ${code}` });
     });
   });
 }
@@ -523,13 +556,13 @@ function landByCherryPick(repo: string, target: string, tip: string, branch: str
   // An untracked file where the picks write would block them (and the fast-forward): the Boss hears it, as the picks did on the target.
   const touched = git(repo, ['diff', '--name-only', base, tip]).stdout.split('\n').map((s) => s.trim()).filter(Boolean);
   const untracked = touched.length ? git(repo, ['ls-files', '--others', '--', ...touched]).stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
-  if (untracked.length) return { kind: 'exception', reason: `cherry-pick onto ${target} failed, not a conflict: untracked ${untracked.join(', ')} would be overwritten` };
+  if (untracked.length) return { kind: 'exception', reason: `cherry-pick onto ${target} failed, not a conflict: untracked ${untracked.join(', ')} would be overwritten`, infra: 'target-repo' };
 
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-approved-'));
   const opened = git(repo, ['worktree', 'add', '--detach', scratch, start]);
   if (opened.status !== 0) {
     fs.rmSync(scratch, { recursive: true, force: true });
-    return { kind: 'exception', reason: `could not open a scratch worktree at ${short(start)} for ${branch}: ${(opened.stderr || opened.stdout).trim()}` };
+    return { kind: 'exception', reason: `could not open a scratch worktree at ${short(start)} for ${branch}: ${(opened.stderr || opened.stdout).trim()}`, infra: classifyInfra('worktree', opened.stderr || opened.stdout) };
   }
   // The scratch copy shares the repo's installed packages, so the scoped tests run as they would on the target.
   const nodeModules = path.join(repo, 'node_modules');
@@ -548,6 +581,8 @@ function landByCherryPick(repo: string, target: string, tip: string, branch: str
   // The picks exist only in the scratch copy; its scoped tests run in a child process and the caller gets a pending attempt.
   const done = runApprovedTests(scratch, approvedTestFiles(scratch, base, tip)).then((suite): SettledAttempt => {
     try {
+      // A run that could not start is the host's: the approval is kept and the merge retried (card 5370).
+      if (!suite.ok && suite.infra) return { kind: 'exception', reason: `the scoped tests could not run on ${target}: ${suite.detail}`, infra: suite.infra };
       if (!suite.ok) return { kind: 'needs-rebase', approvedHead: tip, patchIds: ids, why: `the scoped tests are red on ${target} with the commits applied: ${suite.detail}` };
       const picked = git(scratch, ['rev-parse', 'HEAD']).stdout.trim();
       const ff = git(repo, ['merge', '--ff-only', picked]);
@@ -555,7 +590,7 @@ function landByCherryPick(repo: string, target: string, tip: string, branch: str
         const now = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
         // The target moved on during the run, so the tested commits do not fit on top of it: the worker rebases them.
         if (now !== start) return { kind: 'needs-rebase', approvedHead: tip, patchIds: ids, why: `${target} moved to ${short(now)} while the scoped tests ran` };
-        return { kind: 'exception', reason: `fast-forward to the tested commits failed: ${(ff.stderr || ff.stdout).trim()}` };
+        return { kind: 'exception', reason: `fast-forward to the tested commits failed: ${(ff.stderr || ff.stdout).trim()}`, infra: classifyInfra('git-race', ff.stderr || ff.stdout) };
       }
       const head = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
       if (head !== picked) return { kind: 'exception', reason: `${target} is at ${short(head)} after the merge, expected ${short(picked)}` };

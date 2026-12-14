@@ -93,3 +93,14 @@ test('copyAndEmbedImages without the ask_lime flag (card results) does not refus
     assert.doesNotThrow(() => copyAndEmbedImages({ hiveRoot: path.join(dir, 'hive'), agentId: 'a', questionMd: 'x', images: [src] }));
   } finally { rmTree(dir); }
 });
+
+/** Header-only JPEG: SOI then a baseline SOF0 carrying the size. */
+function jpegHeader(w, h) {
+  const sof = Buffer.from([0xff, 0xc0, 0, 11, 8, h >> 8, h & 255, w >> 8, w & 255, 1, 1, 0x11, 0]);
+  return Buffer.concat([Buffer.from([0xff, 0xd8]), sof, Buffer.from([0xff, 0xd9])]);
+}
+
+test('JPEG gets the size rule but not upscale detection (PNG-only by decision; lossy blocks never match exactly)', () => {
+  assert.throws(() => attempt('phone.jpg', jpegHeader(390, 844)), (e) => /390x844/.test(e.message));
+  assert.doesNotThrow(() => attempt('upscaled.jpg', jpegHeader(1500, 1000)));
+});

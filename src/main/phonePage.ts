@@ -381,6 +381,30 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     if (m < 2880) return Math.floor(m / 60) + 'h';
     return Math.floor(m / 1440) + 'd';
   }
+  var prioBusy = false, prioError = '';
+  // Touch-sized priority picker (same four levels and effect as the desktop's).
+  function prioPicker(t) {
+    var box = el('div', 'prioPicker');
+    box.appendChild(el('h2', null, 'Priority'));
+    var row = el('div', 'pchips');
+    ['next', 'high', 'medium', 'low'].forEach(function (lv) {
+      var b = el('button', 'pchip' + ((t.priorityLevel || 'medium') === lv ? ' on' : ''), PRIORITY_LABEL[lv]);
+      b.style.minHeight = '44px';
+      b.disabled = prioBusy;
+      b.onclick = function () {
+        if (prioBusy || (t.priorityLevel || 'medium') === lv) return;
+        prioBusy = true; prioError = ''; render();
+        api('/api/priority', { id: t.id, priority: lv }).then(function (r) {
+          prioBusy = false;
+          if (r && r.ok) loadDetail(); else { prioError = (r && r.error) || 'Could not change priority.'; render(); }
+        }).catch(function () { prioBusy = false; prioError = 'Could not change priority.'; render(); });
+      };
+      row.appendChild(b);
+    });
+    box.appendChild(row);
+    if (prioError) box.appendChild(el('p', 'err', prioError));
+    return box;
+  }
   function renderDetail() {
     put('d:back', function () {
       var b = el('button', 'pchip back', '\u2190 Back');
@@ -390,7 +414,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     if (detailError) { put('d:err:' + detailError, function () { return el('p', 'err', detailError); }); return; }
     if (!detail) { put('d:loading', function () { return el('p', 'muted', 'Loading...'); }); return; }
     var t = detail;
-    put('d:card:' + JSON.stringify(t), function () {
+    put('d:card:' + JSON.stringify([t, prioBusy, prioError]), function () {
       var c = el('div', 'card');
       c.appendChild(el('div', 'name', t.title || t.id));
       var meta = el('div', 'task-meta');
@@ -406,6 +430,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
       if (t.updatedAt) when.push('Updated ' + fmtWhen(t.updatedAt));
       if (t.backloggedAt) when.push('Shelved ' + fmtWhen(t.backloggedAt));
       if (when.length) c.appendChild(el('div', 'muted', when.join(' \u00b7 ')));
+      c.appendChild(prioPicker(t));
       if (t.description) { c.appendChild(el('h2', null, 'Description')); c.appendChild(questionNode(t.description)); }
       if (t.models) c.appendChild(el('div', 'muted', 'Models: ' + t.models));
       if (t.focus) { var fo = el('div', 'muted', 'Focused: ' + t.focus + (t.focusByModel ? ' (' + t.focusByModel.split(String.fromCharCode(10)).join(', ') + ')' : '')); c.appendChild(fo); }

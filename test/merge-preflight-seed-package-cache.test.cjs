@@ -36,3 +36,23 @@ test('seedPackageCache copies git and registry entries, skips builtin and unlock
     assert.deepEqual(seedPackageCache(repo, proj), []);
   } finally { rmTree(root); }
 });
+
+test('seedPackageCache leaves no partial entry when a copy fails, and a later run repairs it', { skip: process.getuid && process.getuid() === 0 }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'seed-pkg-'));
+  const bad = path.join(root, 'repo', 'Library', 'PackageCache', 'com.example.gitpkg@abc123', 'locked.txt');
+  try {
+    const proj = path.join(root, 'proj');
+    fs.mkdirSync(path.join(proj, 'Packages'), { recursive: true });
+    fs.writeFileSync(path.join(proj, 'Packages', 'packages-lock.json'), JSON.stringify({ dependencies: { 'com.example.gitpkg': { source: 'git' } } }));
+    fs.mkdirSync(path.dirname(bad), { recursive: true });
+    fs.writeFileSync(path.join(path.dirname(bad), 'package.json'), '{}');
+    fs.writeFileSync(bad, 'x');
+    fs.chmodSync(bad, 0);
+    const wtCache = path.join(proj, 'Library', 'PackageCache');
+    assert.deepEqual(seedPackageCache(path.join(root, 'repo'), proj), []);
+    assert.deepEqual(fs.readdirSync(wtCache), []);
+    fs.chmodSync(bad, 0o644);
+    assert.deepEqual(seedPackageCache(path.join(root, 'repo'), proj), ['com.example.gitpkg@abc123']);
+    assert.ok(fs.existsSync(path.join(wtCache, 'com.example.gitpkg@abc123', 'locked.txt')));
+  } finally { try { fs.chmodSync(bad, 0o644); } catch {} rmTree(root); }
+});

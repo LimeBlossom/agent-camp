@@ -100,6 +100,27 @@ test('spawn checks credits-only at the single spawn door, before install, worktr
   assert.match(refuse, /return \{ ok: false, error/, 'no spawn');
 });
 
+test('a credits-only fixed engine the agent may not run on is not kept (the Boss on Fable)', () => {
+  const FABLE = { provider: 'claude', model: 'claude-fable-5-2' };
+  const tiers = { top: [], strong: [OPUS], medium: [], light: [] };
+  const p = createAgentPicker({
+    now: () => 0,
+    nextCard: () => ({ id: 'c1', title: 'c1', kind: 'code', status: 'todo', assignee: 'x', difficulty: 'normal' }),
+    walk: (_id, step) => ({ ...resolveAgentWalk({ tiers, agentTier: 'strong', nowMs: 0, kind: step?.kind }), difficulty: 'normal' }),
+    pin: () => null,
+    usable: () => true,
+    readings: () => ({}),
+    candidateOf: (_id, e) => ({ engine: e.provider, label: `${e.provider}/${e.model}` }),
+    ledger: () => {},
+    reportPin: () => {},
+    exclusion: (_id, e) => (/fable/.test(e.model) ? 'no fable' : null),
+    fixedEntry: () => FABLE
+  });
+  const r = p.choose({ agentId: 'god', isGod: true, current: OPUS });
+  assert.notEqual(r.entry.model, FABLE.model, 'the refused fixed engine is not returned');
+  assert.doesNotMatch(r.reason, /credits-only/);
+});
+
 // (2)
 test('the fresh-start picker keeps a credits-only agent on its fixed engine, pins and tiers unread', () => {
   const tiers = { top: [], strong: [LUNA, FLASH, OPUS], medium: [], light: [] };

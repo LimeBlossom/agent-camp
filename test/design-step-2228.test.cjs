@@ -76,6 +76,13 @@ test('the last design table in the brief is the one read, so an appended revisio
   assert.deepEqual(table().parseDesignTable(revised).rows.map((r) => r.test), ['release on failure']);
 });
 
+test('a plain revision without leading pipes or a separator row supersedes an earlier pipe table', () => {
+  const plain = `${TABLE}\n\nRound 2:\nState | Path | Test\nclaim | released on failure | \`release on failure\`\nclaim | cleared on done | \`clear on done\``;
+  assert.deepEqual(table().parseDesignTable(plain).rows.map((r) => r.test), ['release on failure', 'clear on done']);
+  const noPipesSep = `${TABLE}\n\nState | Path | Test\n--- | --- | ---\nclaim | released on failure | \`release on failure\``;
+  assert.deepEqual(table().parseDesignTable(noPipesSep).rows.map((r) => r.test), ['release on failure']);
+});
+
 const REV8 = '| State | Path | Test |\n|---|---|---|\n| claim | released on failure | `release on failure` |';
 
 test('a brief holding two tables stores the rows of the later one', () => {
@@ -192,7 +199,7 @@ function harness(cardOver = {}, reviewOut = CLEAN_OUT, depsOver = {}) {
   };
   return { r: review().createDesignReview({ ...deps, ...depsOver }), cards, calls };
 }
-const blockingOut = { ok: true, stdout: 'REVIEW_BEGIN\n\`\`\`json\n{"findings": [{"severity": "blocking", "text": "bossTriage has no path for an escalated card"}, {"severity": "non-blocking", "text": "name the ledger row"}]}\n\`\`\`\nREVIEW_END' };
+const blockingOut = { ok: true, stdout: 'REVIEW_BEGIN\n\`\`\`json\n{"findings": [{"severity": "blocking", "text": "bossTriage has no path for an escalated card", "scenario": "an escalated card keeps bossTriage set, so it never leaves the Boss lane"}, {"severity": "non-blocking", "text": "name the ledger row"}]}\n\`\`\`\nREVIEW_END' };
 
 test('the reviewer gets the table and a design prompt: missing paths, state that outlives its input, paths with no test', async () => {
   const { r, calls } = harness();

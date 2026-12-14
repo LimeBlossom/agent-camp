@@ -40,7 +40,7 @@ const worker = (body, cards) => patch().planTaskMessage({
 });
 
 const out = (findings) => ({ ok: true, stdout: `REVIEW_BEGIN\nFindings.\n\`\`\`json\n${JSON.stringify({ findings })}\n\`\`\`\nREVIEW_END` });
-const blocking = (text, scope) => ({ severity: 'blocking', text, ...(scope ? { scope } : {}) });
+const blocking = (text, scope) => ({ severity: 'blocking', text, scenario: `${text}: the card is left stuck`, ...(scope ? { scope } : {}) });
 
 function harness(round, reviewOut, depsOver = {}) {
   const rows = table().parseDesignTable(TABLE).rows;

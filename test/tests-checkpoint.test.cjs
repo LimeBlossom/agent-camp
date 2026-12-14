@@ -47,14 +47,14 @@ function rig(over = {}) {
     timeoutMs: () => s.timeout,
     agent: (id) => s.agents[id] ?? null,
     card: (id) => s.cards[id] ?? null,
-    writeHandoff: async (id) => { s.order.push('handoff'); s.handoffs.push(id); },
+    writeHandoff: async (id) => { s.order.push('handoff'); s.handoffs.push(id); if (s.handoffImpl) await s.handoffImpl(id); },
     postAsk: (cardId, q) => { s.order.push('ask'); s.asks.push({ cardId, q }); return s.askOk; },
     settle: (cardId, q, note) => { s.settled.push({ cardId, q, note }); },
-    holdMail: (id, cardId) => { s.order.push('hold'); s.held = { id, cardId }; },
+    holdMail: (id, cardId) => { s.order.push('hold'); s.held = { id, cardId }; if (s.holdImpl) s.holdImpl(); },
     releaseMail: (id) => { s.order.push('release'); s.released = id; },
     switcher: {
       switchAgentModel: async (id, entry, reason) => { s.order.push('switch'); s.switches.push({ id, entry, reason }); return { ok: true, state: 'switching' }; },
-      freshRestart: async (id, reason) => { s.order.push('fresh'); s.fresh.push({ id, reason }); return s.freshResult ?? { ok: true, state: 'switching' }; }
+      freshRestart: async (id, reason) => { s.order.push('fresh'); s.fresh.push({ id, reason }); if (s.freshImpl) return s.freshImpl(id); return s.freshResult ?? { ok: true, state: 'switching' }; }
     },
     ledger: (ev) => s.ledger.push(ev)
   });
@@ -188,7 +188,7 @@ function bossPrompt(t, agents) {
   const root = hive.root();
   for (const a of agents) {
     hive.ensureAgent({ id: a.id, name: a.name, role: a.role, provider: 'claude', cwd: root });
-    if (a.archived) hive.setArchived(a.id, true);
+    if (a.archived) hive.setArchived(a.id, true, { caller: 'card-close', reason: 'test fixture' });
   }
   return hive.injectedPrompt({ id: 'god', name: 'Boss', provider: 'claude', cwd: root, isGod: true }, path.join(root, 'agents', 'god'), root, false, false, undefined, '');
 }
@@ -237,4 +237,340 @@ test('the implement mail is held for a restart that is still pending, and releas
     assert.deepEqual(s.held, { id: 'charmander', cardId: 'c1' });
     assert.equal(s.released === 'charmander', releases, JSON.stringify(res));
   }
+});
+
+
+test('card 1183: repeat re-armed signals restart once and a later signal re-arms again', async () => {
+  const { s, cp } = rig();
+  const first = cp.onSignal('charmander', 'c1', READY);
+  const dup = await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(dup.fired, false, 'repeat while in flight is dropped');
+  await first;
+  assert.equal(s.fresh.length, 1, 'restarted once');
+  const again = await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(again.fired, true, 'key removed after the signal ended');
+});
+
+test('card 1183: a new head signal fires after the old one ends', async () => {
+  const { s, cp } = rig();
+  await cp.onSignal('charmander', 'c1', READY);
+  const r = await cp.onSignal('charmander', 'c1', { ...READY, head: 'ffffffffffff' });
+  assert.equal(r.fired, true);
+  assert.equal(s.fresh.length, 2);
+});
+
+test('card 1183: a restart that throws leaves no stale key so the next signal runs', async () => {
+  const { s, cp } = rig();
+  let boom = true;
+  const orig = s.freshResult;
+  Object.defineProperty(s, 'freshResult', { get() { if (boom) { boom = false; throw new Error('restart failed'); } return orig; } });
+  await assert.rejects(cp.onSignal('charmander', 'c1', READY), /restart failed/);
+  assert.equal(s.cards.c1.testsCheckpoint, undefined, 'settle stub leaves the card open');
+  const r = await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(r.fired, true, 'key was removed in finally');
+  assert.equal(s.handoffs.length, 2, 'second signal ran writeHandoff again');
+});
+
+test('card 1183: a restart that throws releases the held mail', async () => {
+  const { s, cp } = rig();
+  s.freshResult = undefined;
+  Object.defineProperty(s, 'freshResult', { get() { throw new Error('restart failed'); } });
+  await assert.rejects(cp.onSignal('charmander', 'c1', READY), /restart failed/);
+  assert.equal(s.released, 'charmander');
+});
+
+test('card 1183: a restart that is not ok releases the mail and leaves no stale key', async () => {
+  const { s, cp } = rig({ freshResult: { ok: false } });
+  assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, true);
+  assert.equal(s.released, 'charmander');
+  s.freshResult = { ok: true, state: 'switching' };
+  s.released = undefined;
+  assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, true, 'key removed');
+  assert.equal(s.handoffs.length, 2, 'second signal ran writeHandoff again (settle stub leaves the card open)');
+  assert.equal(s.cards.c1.testsCheckpoint, undefined);
+});
+
+test('card 1183: an old-head signal ending late does not lift the hold the new head needs', async () => {
+  const { s, cp } = rig();
+  let finishOld;
+  s.freshImpl = (id) => (s.fresh.length === 1
+    ? new Promise((r) => { finishOld = () => r({ ok: true, state: 'applied' }); })
+    : Promise.resolve({ ok: true, state: 'switching' }));
+  const old = cp.onSignal('charmander', 'c1', READY);
+  await new Promise((r) => setImmediate(r));
+  await cp.onSignal('charmander', 'c1', { ...READY, head: 'ffffffffffff' });
+  s.released = undefined;
+  finishOld();
+  await old;
+  assert.equal(s.released, undefined, 'the new head hold survives the old release');
+});
+
+test('card 1183: non-live assignee gets no restart and no leftover key', async () => {
+  const { s, cp } = rig();
+  s.agents.charmander.live = false;
+  assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, false);
+  s.agents.charmander.live = true;
+  assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, true, 'no stale key from the ineligible signal');
+});
+
+test('card 1183: a hold that throws partway releases the mail and leaves no stale key', async () => {
+  const { s, cp } = rig();
+  s.holdImpl = () => { throw new Error('hold half applied'); };
+  await assert.rejects(cp.onSignal('charmander', 'c1', READY), /hold half applied/);
+  assert.deepEqual(s.order.slice(-2), ['hold', 'release'], 'partial hold is released');
+  assert.equal(s.fresh.length, 0, 'no restart after a failed hold');
+  s.holdImpl = null;
+  assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, true, 'no stale key blocks the next signal');
+});
+
+test('card 1183: a hold that throws while another signal holds does not lift that hold', async () => {
+  const { s, cp } = rig();
+  s.cards.c2 = { id: 'c2', assignee: 'charmander' };
+  let finishB;
+  s.freshImpl = () => new Promise((r) => { finishB = () => r({ ok: true, state: 'switching' }); });
+  const b = cp.onSignal('charmander', 'c1', READY);
+  await new Promise((r) => setImmediate(r));
+  s.released = undefined;
+  s.holdImpl = () => { throw new Error('hold half applied'); };
+  await assert.rejects(cp.onSignal('charmander', 'c2', READY), /hold half applied/);
+  assert.equal(s.released, undefined, 'the live hold of the other signal survives');
+  s.holdImpl = null;
+  finishB();
+  await b;
+});
+
+for (const status of ['done', 'unknown']) {
+  test(`card 1183: a card made ${status} during the signal gets no hold and no restart`, async () => {
+    const { s, cp } = rig();
+    s.handoffImpl = () => { s.cards.c1.status = status; };
+    const r = await cp.onSignal('charmander', 'c1', READY);
+    assert.equal(r.fired, false);
+    assert.ok(!s.order.includes('hold') && !s.order.includes('release'), 'no hold or release');
+    assert.equal(s.fresh.length, 0, 'no restart');
+    assert.equal(s.settled.length, 0, 'not settled');
+  });
+}
+
+test('card 1183: a card made done during freshRestart is already restarted and its mail is released once the restart applies', async () => {
+  const { s, cp } = rig({ freshResult: { ok: true, state: 'applied' } });
+  s.freshImpl = () => { s.cards.c1.status = 'done'; return Promise.resolve({ ok: true, state: 'applied' }); };
+  const r = await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(r.fired, true);
+  assert.equal(s.released, 'charmander');
+});
+
+test('card 1183: a restart that throws deletes the holder entry so a later partial hold failure releases its mail', async () => {
+  const { s, cp } = rig();
+  let boom = true;
+  const orig = s.freshResult;
+  Object.defineProperty(s, 'freshResult', { get() { if (boom) { boom = false; throw new Error('restart failed'); } return orig; } });
+  await assert.rejects(cp.onSignal('charmander', 'c1', READY), /restart failed/);
+  s.released = undefined;
+  s.holdImpl = () => { throw new Error('hold half applied'); };
+  await assert.rejects(cp.onSignal('charmander', 'c1', { ...READY, head: 'ffffffffffff' }), /hold half applied/);
+  assert.equal(s.released, 'charmander', 'no stale holder entry: the partial hold is released');
+});
+
+test('card 1183: a restart that is not ok deletes the holder entry so a later partial hold failure releases its mail', async () => {
+  const { s, cp } = rig({ freshResult: { ok: false } });
+  await cp.onSignal('charmander', 'c1', READY);
+  s.released = undefined;
+  s.holdImpl = () => { throw new Error('hold half applied'); };
+  await assert.rejects(cp.onSignal('charmander', 'c1', { ...READY, head: 'ffffffffffff' }), /hold half applied/);
+  assert.equal(s.released, 'charmander', 'no stale holder entry: the partial hold is released');
+});
+
+test('card 1183: observe swallows a throwing restart, logs it, and leaves no stale key', async () => {
+  const { s, cp } = rig();
+  let boom = true;
+  const orig = s.freshResult;
+  Object.defineProperty(s, 'freshResult', { get() { if (boom) { boom = false; throw new Error('restart failed'); } return orig; } });
+  const unhandled = [];
+  const h = (e) => unhandled.push(e);
+  process.on('unhandledRejection', h);
+  await cp.observe('charmander', 'c1', READY);
+  await new Promise((r) => setImmediate(r));
+  process.off('unhandledRejection', h);
+  assert.deepEqual(unhandled, []);
+  const ev = s.ledger.find((e) => e.phase === 'signal-failed');
+  assert.ok(ev && /restart failed/.test(ev.error), JSON.stringify(s.ledger));
+  assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, true);
+});
+
+test('card 1183: the testsReady observer is wired through testsCheckpoint.observe, never a bare onSignal', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/mainEngine.ts'), 'utf8');
+  assert.match(src, /setTestsReadyObserver\([^\n]*testsCheckpoint\.observe\(/);
+  assert.doesNotMatch(src, /setTestsReadyObserver\([^\n]*onSignal/);
+});
+
+test('card 1183: a signal made stale before the hold takes no hold and calls neither holdMail nor releaseMail', async () => {
+  const { s, cp } = rig();
+  s.handoffImpl = () => { s.cards.c1.status = 'done'; };
+  const r = await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(r.fired, false);
+  assert.ok(!s.order.includes('hold'), 'holdMail not called');
+  assert.ok(!s.order.includes('release'), 'releaseMail not called');
+  assert.equal(s.fresh.length, 0, 'no restart');
+});
+
+test('card 1183: the new head release lifts its own hold and leaves no stale holder entry', async () => {
+  const { s, cp } = rig();
+  s.freshResult = { ok: true, state: 'applied' };
+  await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(s.released, 'charmander', 'normal path lifts its own hold');
+  s.released = undefined;
+  s.freshResult = { ok: false };
+  await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(s.released, 'charmander', 'a second signal holds and lifts again: the first left no stale entry');
+});
+
+test('card 1183: a checkpoint instance created after a Camp restart starts with no holder and holds and lifts normally', async () => {
+  const first = rig();
+  first.s.freshImpl = () => new Promise(() => {});
+  void first.cp.onSignal('charmander', 'c1', READY);
+  await new Promise((r) => setImmediate(r));
+  const { s, cp } = rig();
+  s.freshResult = { ok: true, state: 'applied' };
+  assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, true, 'the new instance is not blocked by the old in-memory state');
+  assert.equal(s.released, 'charmander', 'the new instance lifts its own hold');
+});
+
+test('card 1183: a card reassigned during the signal gets no hold and no restart for the old assignee', async () => {
+  const { s, cp } = rig();
+  s.agents.bulbasaur = { ...s.agents.charmander, id: 'bulbasaur', name: 'Bulbasaur' };
+  s.handoffImpl = () => { s.cards.c1.assignee = 'bulbasaur'; };
+  const r = await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(r.fired, false);
+  assert.ok(!s.order.includes('hold') && !s.order.includes('release'), 'no hold or release');
+  assert.equal(s.fresh.length, 0, 'no restart');
+  assert.equal(s.settled.length, 0, 'not settled');
+});
+
+for (const status of ['declined', 'failed', 'escalated', 'closed']) {
+  test(`card 1183: a card made ${status} during the signal gets no hold and no restart`, async () => {
+    const { s, cp } = rig();
+    s.handoffImpl = () => { s.cards.c1.status = status; };
+    const r = await cp.onSignal('charmander', 'c1', READY);
+    assert.equal(r.fired, false);
+    assert.ok(!s.order.includes('hold') && !s.order.includes('release'), 'no hold or release');
+    assert.equal(s.fresh.length, 0, 'no restart');
+  });
+}
+
+test('card 1183: a head change during writeHandoff gets no settle, no hold and no restart', async () => {
+  const { s, cp } = rig();
+  s.cards.c1.testsReady = { head: READY.head };
+  s.handoffImpl = () => { s.cards.c1.testsReady = { head: 'ffffffffffff' }; };
+  const r = await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(r.fired, false);
+  assert.equal(s.settled.length, 0, 'not settled');
+  assert.ok(!s.order.includes('hold') && !s.order.includes('release'), 'no hold or release');
+  assert.equal(s.fresh.length, 0, 'no restart');
+});
+
+test('card 1183: a checkpoint settled for the old assignee does not settle the reassigned card: the new assignee is restarted', async () => {
+  const { s, cp } = rig();
+  s.agents.bulbasaur = { ...s.agents.charmander, id: 'bulbasaur', name: 'Bulbasaur' };
+  s.cards.c1.assignee = 'bulbasaur';
+  s.cards.c1.testsCheckpoint = { state: 'done', assignee: 'charmander' };
+  const r = await cp.onSignal('bulbasaur', 'c1', READY);
+  assert.equal(r.fired, true);
+  assert.deepEqual(s.fresh.map((f) => f.id), ['bulbasaur']);
+});
+
+test('card 1183: a checkpoint settled for the current assignee still settles the card', async () => {
+  const { s, cp } = rig();
+  s.cards.c1.testsCheckpoint = { state: 'done', assignee: 'charmander' };
+  const r = await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(r.fired, false);
+  assert.equal(s.fresh.length, 0);
+});
+
+test('card 1183: settleTestsCheckpoint records the assignee it settled for', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
+  assert.match(src, /testsCheckpoint: \{ state: 'done', askedAt: now, resolvedAt: now, \.\.\.\(card\.assignee \? \{ assignee: card\.assignee \} : \{\}\) \}/);
+});
+
+test('card 1183: a card reassigned during freshRestart is already settled and restarted for the old assignee, and its mail is released', async () => {
+  const { s, cp } = rig();
+  s.freshImpl = async () => { s.cards.c1.assignee = 'bulbasaur'; return { ok: false, state: 'failed' }; };
+  const r = await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(r.fired, true);
+  assert.equal(s.settled.length, 1, 'settled once, before the restart');
+  assert.deepEqual(s.fresh.map((f) => f.id), ['charmander'], 'restart ran once, for the old assignee');
+  assert.equal(s.released, 'charmander', 'the old assignee mail is released, not held forever');
+});
+
+test('card 1183: a checkpoint instance created after a Camp restart between settle and restart does not restart a settled card', async () => {
+  const { s, cp } = rig();
+  s.cards.c1.testsCheckpoint = { settled: true };
+  const r = await cp.onSignal('charmander', 'c1', READY);
+  assert.equal(r.fired, false);
+  assert.equal(s.fresh.length, 0, 'a settled card is never restarted again');
+  assert.ok(!s.order.includes('hold'), 'no hold');
+});
+
+test('card 1183: an old-head signal whose handoff ends after the new head holds neither overwrites the holder nor lifts the mail', async () => {
+  const { s, cp } = rig();
+  const OLD = { ...READY, head: 'oldoldoldold' };
+  s.cards.c1.testsReady = { head: OLD.head };
+  let openOld;
+  s.handoffImpl = (id) => { if (s.handoffs.length === 1) return new Promise((r) => { openOld = r; }); };
+  const a = cp.onSignal('charmander', 'c1', OLD);
+  await new Promise((r) => setImmediate(r));
+  s.cards.c1.testsReady = { head: READY.head };
+  let finishB;
+  s.freshImpl = () => new Promise((r) => { finishB = () => r({ ok: true, state: 'applied' }); });
+  const b = cp.onSignal('charmander', 'c1', READY);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(s.held.id, 'charmander', 'B holds');
+  openOld();
+  assert.equal((await a).fired, false, 'A is stale');
+  assert.equal(s.released, undefined, 'A did not lift B hold');
+  finishB();
+  await b;
+  assert.equal(s.released, 'charmander', 'B release still lifts the mail (A never overwrote the holder key)');
+});
+
+for (const status of ['declined', 'failed', 'escalated', 'closed', 'unknown-status']) {
+  test('card 1183: a card made ' + status + ' during freshRestart already restarted, is not retried, and its mail is released', async () => {
+    const { s, cp } = rig();
+    s.freshImpl = async () => { s.cards.c1.status = status; return { ok: true, state: 'applied' }; };
+    const r = await cp.onSignal('charmander', 'c1', READY);
+    assert.equal(r.fired, true);
+    assert.equal(s.fresh.length, 1, 'restart ran once');
+    assert.equal(s.released, 'charmander', 'mail released');
+    s.released = undefined; s.cards.c1.status = 'doing';
+    const again = await cp.onSignal('charmander', 'c1', { ...READY, head: 'ffff00001111' });
+    assert.equal(again.fired, true, 'no stale holder or key blocks the next signal');
+    assert.equal(s.released, 'charmander', 'next signal holds and releases normally');
+  });
+}
+
+test('card 1183: an async holdMail cannot let an old-head signal overwrite the new head holder (holder is set right after the synchronous hold)', async () => {
+  const OLD = { ...READY, head: '0ld0ld0ld0ld' };
+  const { s, cp } = rig();
+  s.holdImpl = () => new Promise((r) => setTimeout(r, 5));
+  let openOld;
+  s.handoffImpl = () => { if (s.handoffs.length === 1) return new Promise((r) => { openOld = r; }); };
+  const a = cp.onSignal('charmander', 'c1', OLD);
+  await new Promise((r) => setImmediate(r));
+  s.cards.c1.testsReady = { head: READY.head };
+  let finishB;
+  s.freshImpl = () => new Promise((r) => { finishB = () => r({ ok: true, state: 'applied' }); });
+  const b = cp.onSignal('charmander', 'c1', READY);
+  await new Promise((r) => setImmediate(r));
+  openOld();
+  await a;
+  assert.equal(s.released, undefined, 'A did not lift B hold');
+  finishB();
+  await b;
+  assert.equal(s.released, 'charmander', 'B release lifts the mail; no hold is left behind');
+});
+
+test('card 1183: a Camp restart between settle and restart loses nothing: the handoff was written before settle, so the fresh start reads it', async () => {
+  const { s, cp } = rig();
+  s.holdImpl = () => { s.atHold = { handoffs: s.handoffs.length, settled: s.settled.length, fresh: s.fresh.length }; };
+  await cp.onSignal('charmander', 'c1', READY);
+  assert.deepEqual(s.atHold, { handoffs: 1, settled: 1, fresh: 0 }, 'handoff and settle precede the restart');
 });

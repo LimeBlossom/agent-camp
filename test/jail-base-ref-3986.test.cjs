@@ -217,3 +217,24 @@ test('a project repo outside the worker main trees keeps its refs read-only (not
     assert.equal(existsSync(join(other, '.git', 'refs', 'heads', 'master')), false, 'packed ref left alone');
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test('a base advanced between the packed read and the loose write is not rolled back', () => {
+  const f = fixture('master', { packed: true });
+  const shim = join(f.root, 'shim');
+  const realGit = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
+  mkdirSync(shim, { recursive: true });
+  // The shim answers rev-parse of the base, then advances the base as the merge tool would before the jail writes it.
+  writeFileSync(join(shim, 'git'), '#!/bin/sh\n' + realGit + ' "$@"; rc=$?\n' +
+    'case "$*" in *"rev-parse --verify -q refs/heads/master"*) ' + realGit + ' -C "' + f.main + '" update-ref refs/heads/master "$(' + realGit + ' -C "' + f.main + '" rev-parse side)";; esac\nexit $rc\n', { mode: 0o755 });
+  const oldPath = process.env.PATH;
+  try {
+    git(f.main, 'commit', '-q', '--allow-empty', '-m', 'second');
+    const newSha = git(f.main, 'rev-parse', 'side').stdout.trim();
+    const oldSha = git(f.main, 'rev-parse', 'master').stdout.trim();
+    assert.notEqual(newSha, oldSha);
+    process.env.PATH = shim + ':' + oldPath;
+    planFor(f);
+    process.env.PATH = oldPath;
+    assert.equal(git(f.main, 'rev-parse', 'master').stdout.trim(), newSha, 'base was advanced and must stay advanced');
+  } finally { process.env.PATH = oldPath; rmSync(f.root, { recursive: true, force: true }); }
+});

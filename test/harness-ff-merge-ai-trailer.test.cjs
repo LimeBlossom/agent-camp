@@ -50,3 +50,49 @@ test('ff-merge refuses a branch whose commit carries a Claude co-author trailer,
   assert.match(out.reason, /Co-Authored-By: Claude Sonnet 5\.5/);
   assert.equal(git('-C', repo, 'rev-parse', 'master'), master);
 });
+
+const realGit = (cwd, args) => {
+  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8' });
+  return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+};
+
+test('ff-merge still lists the commits when a concurrent fetch rewrites FETCH_HEAD after its own fetch', (t) => {
+  const { repo, sha } = repoWithTrailerCommit(t, 'Fix charger\n');
+  const gitCmd = (cwd, args) => {
+    const res = realGit(cwd, args);
+    // Another fetch in the shared repo opens FETCH_HEAD for writing: it is empty until that fetch writes its lines.
+    // Emptied right after the first FETCH_HEAD read (the pin): nothing after that may depend on re-reading it.
+    if (args.some((a) => /FETCH_HEAD/.test(a))) fs.writeFileSync(path.join(cwd, '.git', 'FETCH_HEAD'), '');
+    return res;
+  };
+  const out = evaluateAndExecuteFfMerge({ repo, kind: 'GT', branch: BRANCH, text: GREEN, worktree: repo, gitCmd });
+  assert.doesNotMatch(String(out.reason), /could not list/, JSON.stringify(out));
+  assert.ok(!out.refused && out.pendingSuite, JSON.stringify(out));
+  assert.equal(out.pendingSuite.candidate, sha);
+});
+
+test('ff-merge refusal for a failed commit listing quotes git stderr and exit code', (t) => {
+  const { repo } = repoWithTrailerCommit(t, 'Fix charger\n');
+  const gitCmd = (cwd, args) => args[0] === 'log'
+    ? { status: 128, stdout: '', stderr: 'fatal: unable to read tree deadbeef' }
+    : realGit(cwd, args);
+  const out = evaluateAndExecuteFfMerge({ repo, kind: 'GT', branch: BRANCH, text: GREEN, worktree: repo, gitCmd });
+  assert.equal(out.refused, true, JSON.stringify(out));
+  assert.match(out.reason, /exit 128/);
+  assert.match(out.reason, /fatal: unable to read tree deadbeef/);
+});
+
+test('ff-merge refusal for a failed commit listing on a diverged branch says it does not fast-forward', (t) => {
+  const { repo } = repoWithTrailerCommit(t, 'Fix charger\n');
+  git('-C', repo, 'switch', '-q', 'master');
+  fs.writeFileSync(path.join(repo, 'moved.txt'), 'moved');
+  git('-C', repo, 'add', 'moved.txt');
+  git('-C', repo, 'commit', '-qm', 'target moved');
+  const gitCmd = (cwd, args) => args[0] === 'log'
+    ? { status: 128, stdout: '', stderr: 'fatal: bad object' }
+    : realGit(cwd, args);
+  const out = evaluateAndExecuteFfMerge({ repo, kind: 'GT', branch: BRANCH, text: GREEN, worktree: repo, gitCmd });
+  assert.equal(out.refused, true, JSON.stringify(out));
+  assert.match(out.reason, /does not fast-forward/);
+  assert.match(out.reason, /fatal: bad object/);
+});

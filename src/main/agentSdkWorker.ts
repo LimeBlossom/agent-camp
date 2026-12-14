@@ -112,6 +112,8 @@ export interface AgentSdkWorkerDeps {
   /** The worker jail for this wake (card 3122): no plan for an agent outside sandboxedAgents; an
    *  error refuses the wake, which never runs unjailed. release() stops the jail's proxy. */
   jail?: (agentId: string, cwd: string) => Promise<{ ok: true; plan?: JailPlan; release: () => void } | { ok: false; error: string }>;
+  /** A wake that ran has ended, however it ended: its session's card state is dropped. */
+  sessionEnded?: (agentId: string) => void;
   defaults?: () => { maxBudgetUsd?: number; maxTurns?: number; model?: string; timeoutSec?: number };
   now?: () => number;
 }
@@ -329,6 +331,7 @@ export class AgentSdkWorkerEngine {
     } finally {
       this.active.delete(req.agentId);
       try { jail?.release(); } catch { /* the wake's result stands */ }
+      try { d.sessionEnded?.(req.agentId); } catch { /* bookkeeping never fails a wake */ }
     }
   }
 

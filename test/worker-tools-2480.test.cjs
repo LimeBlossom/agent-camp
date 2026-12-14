@@ -193,7 +193,7 @@ test('inform refuses a malformed message and queues a valid one as an inform', a
 });
 
 test('the worker tool list is finish_card, patch_my_card and inform, and an unknown name is refused', async (t) => {
-  assert.deepEqual(WORKER_MCP_TOOLS.map((x) => x.name), ['finish_card', 'patch_my_card', 'inform']);
+  assert.deepEqual(WORKER_MCP_TOOLS.map((x) => x.name), ['finish_card', 'patch_my_card', 'inform', 'swap_screenshots']);
   const r = rig(t);
   const res = await handleWorkerToolCall('merge', {}, r.ctx, fast);
   assert.equal(res.isError, true);
@@ -282,4 +282,22 @@ test('every worker tool that takes testsReady declares evidence', () => {
   const takers = WORKER_MCP_TOOLS.filter((tool) => JSON.stringify(tool.inputSchema).includes('"uncovered"') || JSON.stringify(tool.inputSchema).includes('"testsReady"'));
   assert.ok(takers.length >= 1, 'finish_card takes testsReady');
   for (const tool of takers) assert.ok(tool.inputSchema.properties.evidence, `${tool.name} takes testsReady but does not declare evidence`);
+});
+
+test('swap_screenshots swaps the images on the worker\'s own card and refuses another worker\'s', async (t) => {
+  const r = rig(t);
+  const shot = path.join(r.root, 'shot.png');
+  fs.writeFileSync(shot, 'old');
+  const fresh = path.join(r.root, 'fresh.png');
+  fs.writeFileSync(fresh, 'new');
+  fs.writeFileSync(path.join(r.root, 'tasks.json'), JSON.stringify({ tasks: [
+    { id: 'mine', assignee: r.ctx.agentId, humanQA: [{ q: 'look ![s](' + shot + ')' }] },
+    { id: 'theirs', assignee: 'someone-else', humanQA: [{ q: 'look ![s](' + shot + ')' }] }
+  ] }));
+  const refused = await handleWorkerToolCall('swap_screenshots', { card_id: 'theirs', images: [fresh] }, r.ctx, fast);
+  assert.equal(refused.isError, true);
+  assert.equal(fs.readFileSync(shot, 'utf8'), 'old');
+  const ok = await handleWorkerToolCall('swap_screenshots', { card_id: 'mine', images: [fresh] }, r.ctx, fast);
+  assert.ok(!ok.isError, ok.content[0].text);
+  assert.equal(fs.readFileSync(shot, 'utf8'), 'new');
 });

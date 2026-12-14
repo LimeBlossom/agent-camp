@@ -389,7 +389,7 @@ export function teardownAndQuit(): void {
 }
 
 export function parkExternalRestartAgents(ids: string[]): void {
-  hive.setDormancy({ dormant: ids, archived: [] });
+  hive.setDormancy({ dormant: ids, archived: [] }, { caller: 'teardown-dormant:external-restart', reason: 'parked for an external restart' });
   const { agents } = hive.registry();
   for (const id of ids) {
     if (!agents[id]?.dormant || agents[id].archived) throw new Error(`Could not park ${id} for restart.`);
@@ -405,7 +405,7 @@ export function quitForExternalRestart(): void {
     cancelCampShutdown();
     const sdkIds = Object.keys(hive.registry().agents).filter((id) => agentSdkWorker.isActive(id));
     parkExternalRestartAgents([...new Set([...ptyToAgent.values(), ...sdkIds])]);
-    for (const id of ptyToAgent.keys()) teardownPty(id, { dormant: true });
+    for (const id of ptyToAgent.keys()) teardownPty(id, { dormant: true, caller: 'teardown-dormant:external-restart', reason: 'parked for an external restart' });
     teardownAndQuit();
   } catch (error) {
     // The replacement can recover the floor from the request on disk.

@@ -79,7 +79,7 @@ test('entering dormant files an expired wrap-up before a future card wake', asyn
   const { hive } = await floor(t);
   const stale = mail(hive, WRAP_SUBJECT, TWO_HOURS + 1);
   const original = fs.readFileSync(inboxPath(hive, stale), 'utf8');
-  hive.setDormancy({ dormant: [WORKER], archived: [] });
+  hive.setDormancy({ dormant: [WORKER], archived: [] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' });
   assertFiled(hive, stale, original);
   assert.equal(dormantWakeReason(WORKER, [], hive.inbox(WORKER)), null, 'stale direct mail must not wake a sleeping worker');
 });
@@ -106,7 +106,7 @@ test('app restart expires even a one-minute-old shutdown request', async (t) => 
   // Mirrors bootstrap: runtime info and app-start precede dormancy sync/spawn.
   restarted.setRuntimeInfo({ version: '0.4.6', packaged: true });
   restarted.appendLog({ kind: 'app-start', version: '0.4.6', packaged: true });
-  restarted.setDormancy({ dormant: [WORKER], archived: [] });
+  restarted.setDormancy({ dormant: [WORKER], archived: [] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' });
   await restarted.ensureAgent(meta);
   assertFiled(restarted, stale, original);
   assert.deepEqual(restarted.inbox(WORKER).map((m) => m.id), [work.id]);
@@ -157,7 +157,7 @@ test('ordinary mail and protocol reports are never expired just for mentioning w
     mail(hive, 'WRAP-UP CANCELLED', TWO_HOURS + 1, 'Resume normal operation.', { act: 'inform' })
   ];
   const originals = messages.map((m) => fs.readFileSync(inboxPath(hive, m), 'utf8'));
-  hive.setDormancy({ dormant: [WORKER], archived: [] });
+  hive.setDormancy({ dormant: [WORKER], archived: [] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' });
   await hive.ensureAgent(meta);
   for (const [i, m] of messages.entries()) assert.equal(fs.readFileSync(inboxPath(hive, m), 'utf8'), originals[i]);
   assert.equal(hive.inbox(WORKER).length, messages.length);
@@ -206,7 +206,7 @@ for (const [label, config, setup, expected] of [
     live.delete(WORKER);
     hive.writeTasks([{ id: 'open', title: 'Open', status: 'doing', assignee: WORKER, dependsOn: [], createdAt: new Date().toISOString() }]);
   }, /no live process/i],
-  ['archived worker with a lingering live session', {}, ({ hive }) => hive.setDormancy({ dormant: [], archived: [WORKER] }), null],
+  ['archived worker with a lingering live session', {}, ({ hive }) => hive.setDormancy({ dormant: [], archived: [WORKER] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' }), null],
 ]) {
   test(`wrap-up can conclude immediately with ${label}`, async (t) => {
     const state = await floor(t, config);

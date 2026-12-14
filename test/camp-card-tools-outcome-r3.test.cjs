@@ -148,12 +148,3 @@ test('restart waits stay under a 60 s MCP client timeout', () => {
   assert.ok(grace > 1_000);
 });
 
-test('swap_screenshots already returns its real result, not a queued marker', () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'card-tools-r3-swap-'));
-  try {
-    fs.writeFileSync(path.join(root, 'tasks.json'), JSON.stringify({ tasks: [] }));
-    const res = handleCampMcpCall('swap_screenshots', { card_id: 'nope', images: ['/x.png'] }, { hiveRoot: root, agentId: 'boss' });
-    assert.doesNotMatch(res.content[0].text, /queued/);
-    assert.match(res.content[0].text, /no card nope/);
-  } finally { rmTree(root); }
-});

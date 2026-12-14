@@ -41,6 +41,20 @@ const CAP_STDERR = `exec 2> >(head -c ${STDERR_CAPTURE_BYTES} >&2; cat >/dev/nul
 // A second Camp exits on the single-instance lock while the old one lives.
 const WAIT_FOR_PID = 'pid=$1; shift; while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done; ';
 
+// Card 1146: the old AppImage runtime (parent of the old main) lingers with ppid 1 for days when
+// it does not follow its child out. After the main exits give it 5s, then TERM it, but only if
+// its cmdline still names the AppImage (the pid may have been reused).
+const REAP_RUNTIME = 'rt=$1; shift; img=$1; if [ "$rt" -gt 1 ]; then for i in $(seq 25); do kill -0 "$rt" 2>/dev/null || break; sleep 0.2; done; if kill -0 "$rt" 2>/dev/null && tr "\\0" " " < /proc/$rt/cmdline 2>/dev/null | grep -qF -- "$img"; then kill -TERM "$rt" 2>/dev/null; fi; fi; ';
+
+/** The AppImage runtime that parents this main process, or 0 when the parent is not one. */
+export function runtimePidToReap(image: string, ppid: number, readCmdline: (pid: number) => string = (p) => readFileSync(`/proc/${p}/cmdline`, 'utf8').split('\0').join(' ')): number {
+  try { return ppid > 1 && readCmdline(ppid).includes(image) ? ppid : 0; } catch { return 0; }
+}
+
+export function afterExitArgv(image: string, args: string[], pid: number, runtimePid: number): string[] {
+  return ['-c', WAIT_FOR_PID + REAP_RUNTIME + CLOSE_FDS + EXEC, 'camp-launch', String(pid), String(runtimePid), image, ...args];
+}
+
 function stderrTail(file: string): string {
   try {
     const size = statSync(file).size;
@@ -88,7 +102,7 @@ export function launchAppImage(path: string, args: string[]): Promise<LaunchRepo
 export function launchAppImageAfterExit(path: string, args: string[], pid: number): Promise<void> {
   return new Promise((resolve, reject) => {
     try { accessSync(path, constants.X_OK); } catch (error) { reject(error); return; }
-    const child = spawn('/bin/bash', ['-c', WAIT_FOR_PID + CLOSE_FDS + EXEC, 'camp-launch', String(pid), path, ...args], { detached: true, stdio: 'ignore', env: appImageEnv() });
+    const child = spawn('/bin/bash', afterExitArgv(path, args, pid, runtimePidToReap(path, process.ppid)), { detached: true, stdio: 'ignore', env: appImageEnv() });
     child.once('error', reject);
     child.once('spawn', () => { child.unref(); resolve(); });
   });

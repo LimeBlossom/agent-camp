@@ -35,7 +35,7 @@ import * as integrations from './integrations';
 import type { NudgeCard } from './todoNudge';
 import { dormantWakeReason, tasksOf, startPromptText, startTaskOf, ownedStartCards, type WakeTask } from '../shared/dormantWake';
 import { unityBrokerConfigDeps } from './unityBrokerConfig';
-import { setGtEditModeRunner, brokerEditModeRunner } from './gtMergeSuite';
+import { setGtEditModeRunner, brokerEditModeRunner, fileBrokerQueue } from './gtMergeSuite';
 import { agentSwitchedOff } from '../shared/agentOff';
 import { control, hive, promptSubmits, ptyManager, roster, sessionWork } from './mainBoot';
 import { allWindows } from './mainPty';
@@ -83,7 +83,7 @@ export function installBrokers(): void {
     })
   });
   // Card 3987: the WWR merge gate's EditMode lane runs through the broker's system queue, under its slot limit.
-  setGtEditModeRunner(brokerEditModeRunner(() => hive.root(), { cancel: (reqId) => unityBroker.cancelPreflight(reqId) }), hiveScratchRoot());
+  setGtEditModeRunner(brokerEditModeRunner(() => { const root = hive.root(); return root ? fileBrokerQueue(root) : null; }, { cancel: (reqId) => unityBroker.cancelPreflight(reqId) }), hiveScratchRoot());
   gamingModeMonitor = createGamingModeMonitor({
     onChange: (active) => {
       void unityBroker.setGamingMode(active);
@@ -205,7 +205,8 @@ export function installBrokers(): void {
       control.sessionStarted(id, sessionWork(id, cardId));
       hive.startedSessionOn(id, cardId);
     },
-    setDormant: (id) => hive.setDormancy({ dormant: [id], archived: [] }),
+    setDormant: (id) => hive.setDormancy({ dormant: [id], archived: [] }, { caller: 'sdk-worker:dormant', reason: 'SDK worker has no more work' }),
+    sessionEnded: (id) => hive.forgetSession(id),
     defaults: () => {
       const c = readConfig();
       return { maxBudgetUsd: c.agentSdkMaxBudgetUsd, maxTurns: c.agentSdkMaxTurns };

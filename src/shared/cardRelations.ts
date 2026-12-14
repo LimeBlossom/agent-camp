@@ -117,7 +117,9 @@ export function noteRelatedChanges(
   for (const source of linked) {
     const prior = previous.get(source.id);
     if (!prior) continue;
-    const changes: string[] = source.status !== prior.status && typeof source.status === 'string' ? [source.status] : [];
+    // todo/blocked/doing flips are wrap-up and restart park/unpark churn, never worth a note or a Boss mail.
+    const churn = new Set(['todo', 'blocked', 'doing']);
+    const changes: string[] = source.status !== prior.status && typeof source.status === 'string' && !churn.has(source.status) ? [source.status] : [];
     const openBefore = questions(prior.humanQA).filter(isOpen);
     for (const answer of questions(source.humanQA)) {
       if (typeof answer.a === 'string' && answer.a.trim() && openBefore.some((ask) => ask.q === answer.q && ask.askedAt === answer.askedAt)) {

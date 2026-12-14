@@ -7,7 +7,7 @@ import { type StepsCard, cardSteps, isCoverageCard } from '../shared/cardSteps';
 import { cardReviewPassedAtTip, deriveDoneTokens, resolveRepoKind, targetBranch, warmDoneRenders } from './harnessFfMerge';
 import { cardWithId, cardsAssignedTo, cardsRequeuedFrom, doneTypedCardId, mentionsCardId, resolveDoneCardCached, resolveHeldDoneCard } from './doneCard';
 import { coverageText, tokensReviewText } from '../shared/closeFields';
-import { coversNoStep, onlyTestFiles } from './testsCheckpoint';
+import { checkpointSettledFor, coversNoStep, onlyTestFiles } from './testsCheckpoint';
 import { doneTestsReadyRefusal, landedClaim } from './doneTestsReady';
 import { doneTokensRefusal } from './doneTokens';
 import { existsSync, readFileSync, renameSync } from 'node:fs';
@@ -409,7 +409,7 @@ export function refuseDoneAtTestsStep(this: HiveManager, msg: HiveMessage, parti
   const card = r.card as unknown as HiveTask | undefined;
   const ready = card?.testsReady;
   if (!card || !ready || card.status === 'done' || card.merge === false) return false;
-  if (ready.then !== 'implement' || card.testsCheckpoint !== undefined || card.assignee !== sender) return false;
+  if (ready.then !== 'implement' || checkpointSettledFor(card, sender) || card.assignee !== sender) return false;
   if (isCoverageCard(card as unknown as StepsCard) || coversNoStep(card as unknown as StepsCard, ready)) return false;
   const head = this.worktreeHead(ready.worktree);
   if (!head || head !== ready.head) return false;
@@ -418,6 +418,11 @@ export function refuseDoneAtTestsStep(this: HiveManager, msg: HiveMessage, parti
   const id = card.id;
   const reason = `card ${id}: this done is refused because the card is still on its tests step (testsReady head ${head.slice(0, 8)}, checkpoint not settled), so no review opens on the failing tests. The checkpoint restarts you for the implement step; if it settles with no restart, send your done again.`;
   this.appendLog({ kind: 'done-refused-tests-step', from: sender, id, head });
+  // Card 1183: a signal lost to pool churn never re-fires, so the refusal re-arms the checkpoint; onSignal restarts a live assignee.
+  if (card.status === 'todo' || card.status === 'doing' || card.status === 'blocked') {
+    // A throwing re-arm must not leave the done unanswered: the refusal receipt below still goes out.
+    try { this.notifyTestsReady(sender, id, ready); } catch (e) { this.appendLog({ kind: 'tests-step-rearm-failed', from: sender, id, error: String((e as Error)?.message ?? e) }); }
+  }
   this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason });
   const replayed = this.pieceReplayedFiles.delete(full);
   if (!replayed) this.send({ to: sender, act: 'inform', subject: `Done refused on ${id}: still on the tests step`, body: reason }, 'harness');
@@ -548,10 +553,12 @@ export function markLandedDone(this: HiveManager, msg: HiveMessage, writtenAtMs:
   const tasks = this.ledgerBatch?.tasks ?? this.readLedger() ?? [];
   const card = resolveDoneCardCached(msg.from, msg as Parameters<typeof resolveDoneCardCached>[1], tasks, this.wakeCardsForDone(msg.from, msg, writtenAtMs)).card as unknown as HiveTask | undefined;
   if (!card || card.status === 'done' || card.merge === false) return;
-  const kind = resolveRepoKind(card as unknown as Record<string, unknown>, '');
-  const repo = kind ? this.ffRepoDeps()?.repos?.[kind] : undefined;
-  if (!kind || !repo) return;
-  const r = spawnSync('git', ['-C', repo, 'merge-base', '--is-ancestor', sha, `refs/heads/${targetBranch(kind)}`], { encoding: 'utf8' });
+  const deps = this.ffRepoDeps();
+  const kind = resolveRepoKind(card as unknown as Record<string, unknown>, '', null, deps?.repos);
+  const repo = kind ? deps?.repos?.[kind] : undefined;
+  const target = kind ? targetBranch(kind, deps?.bases) : '';
+  if (!kind || !repo || !target) return;
+  const r = spawnSync('git', ['-C', repo, 'merge-base', '--is-ancestor', sha, `refs/heads/${target}`], { encoding: 'utf8' });
   if (r.status !== 0) return;
   // The claimed commit must name this card: a sha that is merely on the base closes nothing.
   const body = spawnSync('git', ['-C', repo, 'log', '-1', '--format=%B', sha], { encoding: 'utf8' });

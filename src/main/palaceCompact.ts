@@ -85,9 +85,8 @@ export async function compactPalaceIfDue(
   home: string, nowMs: number, compact: (palaceDir: string) => Promise<CompactResult> = compactPalace,
   onSpawn?: (c: ChildProcess) => void
 ): Promise<CompactResult | null> {
-  const last = readLastCompactMs(home);
-  // A record dated after now (clock rolled back) is untrustworthy: treat as due so the run rewrites it.
-  if (last <= nowMs && nowMs - last < COMPACT_INTERVAL_MS) return null;
+  // A record dated after now (clock rolled back) counts as due, so the run rewrites it.
+  if (!compactIntervalElapsed(nowMs, readLastCompactMs(home))) return null;
   const r = compact === compactPalace
     ? await compactPalace(join(home, 'palace'), undefined, undefined, onSpawn)
     : await compact(join(home, 'palace'));

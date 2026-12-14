@@ -14,6 +14,7 @@ import { branchCarries } from './cardClone';
 import { isReviewerRole } from '../shared/reviewReport';
 import { reviewVerdictsRequest, scorecardFindingIds } from './reviewVerdicts';
 import { projectEntry } from './projects';
+import { swapScreenshots } from './screenshotSwap';
 import { awaitQueuedEdit, sendMsg, type McpToolDefinition, type McpToolResponse } from './campTools';
 
 /** The one address a worker's done goes to. */
@@ -77,6 +78,18 @@ export const WORKER_MCP_TOOLS: McpToolDefinition[] = [
         body: { type: 'string' }
       },
       required: ['to', 'subject', 'body']
+    }
+  },
+  {
+    name: 'swap_screenshots',
+    description: 'Swap your card\'s ASK images for new shots (old kept as .prev-*)',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        card_id: { type: 'string' },
+        images: { type: 'array', items: { type: 'string' } }
+      },
+      required: ['card_id', 'images']
     }
   }
 ];
@@ -457,12 +470,21 @@ export async function reviewVerdictTool(args: Record<string, unknown>, ctx: Work
   return awaited('review_verdict', payload, file, opts);
 }
 
+function swapOwn(a: Record<string, unknown>, ctx: WorkerToolContext): McpToolResponse {
+  const cardId = str(a.card_id) ?? '';
+  const bad = ownCardError(ctx, cardId);
+  if (bad) return refuse(bad);
+  const r = swapScreenshots({ hiveRoot: ctx.hiveRoot, cardId, images: Array.isArray(a.images) ? a.images.map(String) : [] });
+  return { ...(r.ok ? {} : { isError: true }), content: [{ type: 'text', text: JSON.stringify(r) }] };
+}
+
 export async function handleWorkerToolCall(name: string, args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
   try {
     switch (name) {
       case 'finish_card': return await finishCard(args, ctx, opts);
       case 'patch_my_card': return await patchMyCard(args, ctx, opts);
       case 'inform': return await informTool(args, ctx, opts);
+      case 'swap_screenshots': return swapOwn(args, ctx);
       case 'review_verdict': return await reviewVerdictTool(args, ctx, opts);
       default: return refuse(`Unknown tool: ${name}`);
     }

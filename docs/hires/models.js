@@ -1,15 +1,14 @@
 /* AUTO-GENERATED from models.json by scripts/build-data.py - do not edit.
    Update models.json, then rebuild. */
 window.HIRE_MODELS = {
-  "updated": "2026-11-19",
+  "updated": "2026-12-12",
   "claude": [
-    "claude-opus-4-8",
-    "claude-opus-4-8[1m]",
-    "claude-sonnet-4-6",
-    "claude-haiku-4-5-20251001",
-    "claude-fable-5",
-    "claude-fable-5-1",
-    "claude-sonnet-4-6[1m]"
+    "claude-opus-5-5[1m]",
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+    "claude-sonnet-5-5[1m]",
+    "claude-sonnet-5-5",
+    "claude-haiku-5-5"
   ],
   "antigravity": [
     "gemini-4-neon-xhigh",
@@ -23,28 +22,20 @@ window.HIRE_MODELS = {
     "gemini-pro-orchestrator-neon",
     "gemini-pro-orchestrator",
     "gemini-pro-orchestrator-argon",
-    "gemini-4-argon-high",
-    "gemini-4-argon-medium",
-    "gemini-4-argon-low",
-    "gemini-3.8-flash-high",
-    "gemini-3.8-flash-medium",
-    "gemini-3.8-flash-low",
-    "Gemini 3.1 Pro (High)",
-    "Gemini 3.1 Pro (Low)",
-    "Gemini 3.7 Flash (High)",
-    "Gemini 3.7 Flash (Medium)",
-    "Gemini 3.7 Flash (Low)",
-    "Gemini 3.5 Flash (High)",
-    "Gemini 3.5 Flash (Medium)",
-    "Gemini 3.5 Flash (Low)",
-    "Claude Sonnet 4.6 (Thinking)",
-    "Claude Opus 4.6 (Thinking)",
-    "GPT-OSS 120B (Medium)"
+    "Gemini 4 Carbon (High)",
+    "Gemini 4 Carbon (Medium)",
+    "Gemini 4 Carbon (Low)",
+    "claude-opus-5-5-high",
+    "claude-opus-5-5-medium",
+    "claude-opus-5-5-low",
+    "claude-sonnet-5-5-high",
+    "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-low"
   ],
   "codex": [
-    "gpt-6-astra",
-    "gpt-5.6-sol",
-    "gpt-5.6-terra",
-    "gpt-5.6-luna"
+    "gpt-6.2-sol",
+    "gpt-6.3-astra",
+    "gpt-6.1-terra",
+    "gpt-6-luna"
   ]
 };

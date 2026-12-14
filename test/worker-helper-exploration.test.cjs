@@ -139,6 +139,26 @@ test('a note appended during a failing helper run survives the failure note', as
   });
 });
 
+test('a brief edit made during a successful helper run survives the findings', async () => {
+  await withHome(async (home) => {
+    const hive = new HiveManager(() => home);
+    await hive.ensureAgent({ id: 'w6', name: 'W6', provider: 'claude', cwd: home });
+    const tasksPath = path.join(home, 'hive', 'tasks.json');
+    fs.writeFileSync(tasksPath, JSON.stringify({ tasks: [{ id: 'card-b', title: 'Fix it', status: 'todo', assignee: 'w6', kind: 'code' }] }));
+    hive.setExplorer((card, cwd) => exploreCard({ card, cwd, run: async () => {
+      const j = JSON.parse(fs.readFileSync(tasksPath, 'utf8'));
+      j.tasks[0].brief = 'edited mid-run';
+      fs.writeFileSync(tasksPath, JSON.stringify(j));
+      return { code: 0, stdout: resultJson('the findings') };
+    } }));
+    const start = { text: 'old', input: { isGod: false, memoryPath: 'm', archivePath: 'a', memoryChars: 0, myTasksPath: 't', tasksPath: 'x', inboxDir: 'i', tasks: [{ id: 'card-b', title: 'Fix it' }], messages: [] } };
+    const out = await hive.withExploration({ id: 'w6', name: 'W6' }, start, home);
+    const card = JSON.parse(fs.readFileSync(tasksPath, 'utf8')).tasks[0];
+    assert.ok(card.brief.includes('edited mid-run') && card.brief.includes('the findings'), card.brief);
+    assert.ok(out.text.includes('edited mid-run') && out.text.includes('the findings'), out.text);
+  });
+});
+
 test('a helper usage report from a worker is ledgered against its doing card', async () => {
   await withHome(async (home) => {
     const hive = new HiveManager(() => home);

@@ -362,6 +362,50 @@ test('Codex rollouts remain isolated and are visible under the standard scan roo
   }
 });
 
+test('exposeCodexDataDirs is a no-op on a repeat call', (t) => {
+  const { home, harness } = isolatedHomes(t);
+  const hive = new HiveManager(() => harness);
+  hive.ensureHive();
+  const codexHome = path.join(harness, 'hive', 'agents', 'a1', '.codex');
+  const userHome = path.join(home, '.codex');
+  const kinds = ['sessions', 'archived_sessions'];
+  for (const kind of kinds) {
+    fs.mkdirSync(path.join(codexHome, kind), { recursive: true });
+    fs.writeFileSync(path.join(codexHome, kind, 'rollout.jsonl'), `${kind}\n`, 'utf8');
+  }
+  const errors = [];
+  t.mock.method(console, 'error', (...args) => { errors.push(args); });
+
+  hive.exposeCodexDataDirs(codexHome, userHome, 'a1');
+  assert.deepEqual(errors, [], 'the first exposure must not fail');
+  const snapshot = () => Object.fromEntries(kinds.map((kind) => {
+    const link = path.join(codexHome, kind);
+    const target = fs.realpathSync(link);
+    const linkStat = fs.lstatSync(link);
+    const targetStat = fs.statSync(target);
+    return [kind, {
+      isLink: linkStat.isSymbolicLink(),
+      linkIno: linkStat.ino,
+      linkMtime: linkStat.mtimeMs,
+      linkText: fs.readlinkSync(link),
+      target,
+      targetIno: targetStat.ino,
+      targetMtime: targetStat.mtimeMs,
+      entries: fs.readdirSync(target).sort()
+    }];
+  }));
+  const before = snapshot();
+  for (const kind of kinds) assert.equal(before[kind].isLink, true, `${kind} must be exposed by the first call`);
+
+  hive.exposeCodexDataDirs(codexHome, userHome, 'a1');
+
+  assert.deepEqual(errors, [], 'a repeat call must not log a failure');
+  assert.deepEqual(snapshot(), before, 'a repeat call must not rewrite the link or its target');
+  for (const kind of kinds) {
+    assert.equal(fs.readFileSync(path.join(codexHome, kind, 'rollout.jsonl'), 'utf8'), `${kind}\n`);
+  }
+});
+
 test('bootstrap exposes archived Codex agents without respawning them', (t) => {
   const { home, harness } = isolatedHomes(t);
   const root = path.join(harness, 'hive');

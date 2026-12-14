@@ -27,6 +27,8 @@ test('a failing test is named with its file in the final summary and the TAP pat
   assert.ok(summary.includes('flaky needle test'), summary);
   assert.ok(summary.includes(file), summary);
   assert.ok(!summary.includes('passes fine'), summary);
+  // Sibling tests run in parallel and may add their own temp entries; only the kept TAP must not be reported.
+  assert.ok(!/new Camp-named entries[^\n]*camp-suite-\d+\.tap/.test(out), out.slice(-800));
   const m = /full TAP: (\S+\.tap)/.exec(out);
   assert.ok(m, 'TAP path printed');
   assert.ok(fs.readFileSync(m[1], 'utf8').includes('not ok'));
@@ -40,4 +42,17 @@ test('a passing suite prints no failure summary', () => {
   const { r, out } = runFixture("require('node:test')('fine', () => {});\n");
   assert.strictEqual(r.status, 0, out.slice(-800));
   assert.ok(!out.includes('FAILED TESTS'));
+});
+
+test('a Camp-named entry new in the real temp root prints the note on stderr and still exits 0', (t) => {
+  const name = `camp-leaknote-${process.pid}-${Date.now()}`;
+  const real = path.join(os.tmpdir(), name);
+  t.after(() => fs.rmSync(real, { recursive: true, force: true }));
+  // The fixture runs with TMPDIR at the per-run folder, so it names the real root by its literal path.
+  const { r } = runFixture(`require('node:test')('bypasses TMPDIR', () => { require('node:fs').mkdirSync(${JSON.stringify(real)}); });\n`);
+  assert.strictEqual(r.status, 0, r.stderr.slice(-800));
+  const line = r.stderr.split('\n').find((l) => l.startsWith('note: new Camp-named entries in the real temp root during the run'));
+  assert.ok(line, r.stderr.slice(-800));
+  assert.ok(line.includes(name), line);
+  assert.ok(!r.stderr.includes('the suite leaked temp folders'), r.stderr.slice(-800));
 });

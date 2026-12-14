@@ -60,6 +60,24 @@ export function projectEntry(hiveRoot: string, name: string): ProjectEntryResult
   return { ok: false, error: `Project "${want}" has no entry in ${PROJECTS_FILE}; add {"name": "${want}", "repo": <path or null>}.` };
 }
 
+/** Every well-formed {name, repo} entry in projects.json (name trimmed, repo an absolute path or null, base trimmed when
+ *  set), in file order; [] when the file is missing or malformed. Bare names and malformed entries are left out. */
+export function projectEntries(hiveRoot: string): ProjectEntry[] {
+  const read = readProjects(hiveRoot);
+  if (!read.ok) return [];
+  const out: ProjectEntry[] = [];
+  for (const p of read.list) {
+    if (!p || typeof p !== 'object') continue;
+    const e = p as Record<string, unknown>;
+    if (typeof e.name !== 'string' || !e.name.trim() || !('repo' in e)) continue;
+    if (e.repo !== null && (typeof e.repo !== 'string' || !path.isAbsolute(e.repo))) continue;
+    const entry: ProjectEntry = { name: e.name.trim(), repo: e.repo as string | null };
+    if (typeof e.base === 'string' && e.base.trim()) entry.base = e.base.trim();
+    out.push(entry);
+  }
+  return out;
+}
+
 /** Names from projects.json, bare strings and entries alike, or undefined when the file is missing, malformed or empty. */
 export function projectNames(hiveRoot: string): string[] | undefined {
   const read = readProjects(hiveRoot);

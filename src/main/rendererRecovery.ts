@@ -5,10 +5,13 @@ export interface RenderProcessGoneDetailsLike {
 
 export interface RendererRecoveryWebContents {
   isDestroyed(): boolean;
+  isLoadingMainFrame?(): boolean;
+  forcefullyCrashRenderer?(): void;
   on(
     event: 'render-process-gone',
     listener: (event: unknown, details: RenderProcessGoneDetailsLike) => void
   ): unknown;
+  on(event: 'did-finish-load' | 'did-fail-load', listener: () => void): unknown;
 }
 
 export interface RendererRecoveryWindow {
@@ -25,10 +28,15 @@ export interface RendererRecoveryOptions {
   windowMs?: number;
   now?: () => number;
   windowRole?: string;
+  loadTimeoutMs?: number;
+  setTimer?: (fn: () => void, ms: number) => unknown;
+  clearTimer?: (timer: unknown) => void;
 }
 
 export const DEFAULT_MAX_RELOADS = 3;
 export const DEFAULT_WINDOW_MS = 5 * 60_000;
+/** A renderer still loading its main frame after this long is hung: unresponsive never fires before a page exists. */
+export const DEFAULT_LOAD_TIMEOUT_MS = 2 * 60_000;
 
 /**
  * Attach crash and hang recovery listeners to a BrowserWindow.
@@ -45,6 +53,29 @@ export function attachRendererRecovery(
   const now = opts.now ?? Date.now;
   const windowRole = opts.windowRole;
   const reloadTimestamps: number[] = [];
+  const loadTimeoutMs = opts.loadTimeoutMs ?? DEFAULT_LOAD_TIMEOUT_MS;
+  const setTimer = opts.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
+  const clearTimer = opts.clearTimer ?? ((t: unknown) => clearTimeout(t as ReturnType<typeof setTimeout>));
+  let loadTimer: unknown = null;
+
+  const disarmLoad = (): void => {
+    if (loadTimer !== null) clearTimer(loadTimer);
+    loadTimer = null;
+  };
+  // Killing the renderer routes through render-process-gone, which reloads under the same crash-loop cap.
+  const armLoad = (): void => {
+    disarmLoad();
+    const wc = win.webContents;
+    if (!wc.isLoadingMainFrame || !wc.forcefullyCrashRenderer) return;
+    loadTimer = setTimer(() => {
+      loadTimer = null;
+      if (win.isDestroyed() || wc.isDestroyed() || opts.isQuitting?.() || !wc.isLoadingMainFrame?.()) return;
+      try {
+        opts.log({ kind: 'renderer-load-stalled', ms: loadTimeoutMs, ...(windowRole ? { window: windowRole } : {}) });
+      } catch { /* best-effort logging */ }
+      try { wc.forcefullyCrashRenderer?.(); } catch { /* best-effort */ }
+    }, loadTimeoutMs);
+  };
 
   const prune = (ts: number): void => {
     const cutoff = ts - windowMs;
@@ -85,6 +116,7 @@ export function attachRendererRecovery(
       try {
         opts.reload();
       } catch { /* reload is best-effort */ }
+      armLoad();
     }
   };
 
@@ -97,4 +129,8 @@ export function attachRendererRecovery(
   win.on('unresponsive', () => {
     handleFailure('renderer-unresponsive', 'unresponsive', null, true);
   });
+
+  win.webContents.on('did-finish-load', disarmLoad);
+  win.webContents.on('did-fail-load', disarmLoad);
+  armLoad();
 }

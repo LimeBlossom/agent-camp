@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
@@ -155,15 +155,19 @@ export async function runGtMergeSuite(plan: CampSuitePlan, options?: GtSuiteOpti
 export interface GtBatchOutcome<T> {
   accepted: T[];
   declined: Array<{ item: T; result: CampSuiteResult }>;
+  /** Items the run budget ran out before judging; each one's own job decides it. */
+  unjudged: T[];
 }
 
 /** Several queued GT dones run one gate on the combined candidate (queue order). Only a red gate bisects: each half is
  *  tested on top of the dones already accepted, and a single red done is declined with its gate result. */
-export async function bisectGtBatch<T>(items: readonly T[], gate: (items: T[]) => Promise<CampSuiteResult>): Promise<GtBatchOutcome<T>> {
+export async function bisectGtBatch<T>(items: readonly T[], gate: (items: T[]) => Promise<CampSuiteResult>, budgetLeft: () => boolean = () => true): Promise<GtBatchOutcome<T>> {
   const accepted: T[] = [];
   const declined: GtBatchOutcome<T>['declined'] = [];
+  const unjudged: T[] = [];
   const settle = async (group: T[]): Promise<void> => {
     if (group.length === 0) return;
+    if (!budgetLeft()) { unjudged.push(...group); return; }
     const result = await gate([...accepted, ...group]);
     if (result.ok) { accepted.push(...group); return; }
     if (group.length === 1) { declined.push({ item: group[0], result }); return; }
@@ -172,7 +176,7 @@ export async function bisectGtBatch<T>(items: readonly T[], gate: (items: T[]) =
     await settle(group.slice(mid));
   };
   if (items.length) await settle([...items]);
-  return { accepted, declined };
+  return { accepted, declined, unjudged };
 }
 
 type GitCmd = (cwd: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
@@ -193,7 +197,7 @@ export function chainGtCandidate(repo: string, base: string, tips: readonly stri
     const merged = gitCmd(repo, ['merge-tree', '--write-tree', head, tip]);
     const tree = merged.stdout.split('\n')[0].trim();
     if (merged.status !== 0 || !tree) return null;
-    const commit = gitCmd(repo, [...BATCH_COMMIT_IDENTITY, 'commit-tree', tree, '-p', head, '-p', tip, '-m', 'WWR batch gate candidate']);
+    const commit = gitCmd(repo, [...BATCH_COMMIT_IDENTITY, 'commit-tree', tree, '-p', head, '-p', tip, '-m', 'Batch gate candidate']);
     if (commit.status !== 0 || !commit.stdout.trim()) return null;
     head = commit.stdout.trim();
   }
@@ -233,6 +237,52 @@ const BROKER_RESULT_GRACE_MS = 5 * 60_000;
 /** How long an abandoned, claimed run gets to die and report before the lane stops waiting for it. */
 const BROKER_CANCEL_SETTLE_MS = 2 * 60_000;
 
+/** The broker's system queue (<hive>/unity-preflight/requests) as the EditMode lane sees it. */
+export interface BrokerQueue {
+  submit(reqId: string, request: object): Promise<void>;
+  /** True while the request still sits in the queue, unclaimed. */
+  waiting(reqId: string): boolean;
+  /** Removes an unclaimed request; false when the broker already holds it. */
+  withdraw(reqId: string): Promise<boolean>;
+  reported(reqId: string): boolean;
+  /** The finished run: the broker's reason, its log ('' when none), and whether results XML was copied to resultsXml. */
+  collect(reqId: string, resultsXml: string): Promise<{ reason: string | null; log: string; xml: boolean }>;
+}
+
+export interface LaneClock {
+  now(): number;
+  sleep(ms: number): Promise<void>;
+}
+
+const realClock: LaneClock = { now: () => Date.now(), sleep: (ms) => new Promise((r) => setTimeout(r, ms)) };
+
+/** The queue on disk. A request lands under a name the broker skips and is renamed into place, so the broker never
+ *  reads a half-written one. */
+export function fileBrokerQueue(hiveRoot: string): BrokerQueue {
+  const requests = join(hiveRoot, 'unity-preflight', 'requests');
+  const request = (reqId: string): string => join(requests, `${reqId}.json`);
+  const resultsDir = (reqId: string): string => join(hiveRoot, 'unity-preflight', 'results', reqId);
+  return {
+    async submit(reqId, body) {
+      await mkdir(requests, { recursive: true });
+      const partial = `${request(reqId)}.partial`;
+      await writeFile(partial, JSON.stringify(body, null, 2) + '\n');
+      await rename(partial, request(reqId));
+    },
+    waiting: (reqId) => existsSync(request(reqId)),
+    withdraw: (reqId) => unlink(request(reqId)).then(() => true, () => false),
+    reported: (reqId) => existsSync(join(resultsDir(reqId), 'result.json')),
+    async collect(reqId, resultsXml) {
+      const dir = resultsDir(reqId);
+      const result = JSON.parse(await readFile(join(dir, 'result.json'), 'utf8')) as { reason?: string | null; logPath?: string | null };
+      const log = await readFile(result.logPath || join(dir, 'unity.log'), 'utf8').catch(() => '');
+      const xml = (await readdir(dir).catch(() => [] as string[])).includes(EDITMODE_RESULTS_NAME);
+      if (xml) await copyFile(join(dir, EDITMODE_RESULTS_NAME), resultsXml);
+      return { reason: result.reason ?? null, log, xml };
+    }
+  };
+}
+
 export interface BrokerEditModeOptions {
   pollMs?: number;
   claimWaitMs?: number;
@@ -241,58 +291,52 @@ export interface BrokerEditModeOptions {
   cancelSettleMs?: number;
   /** Stops the claimed run in the broker (UnityBroker.cancelPreflight); false while no Unity of it runs. */
   cancel?: (reqId: string) => boolean;
+  clock?: LaneClock;
 }
 const EDITMODE_RESULTS_NAME = 'editmode-results.xml';
 
-/** The EditMode lane through the Unity broker's system queue (<hive>/unity-preflight/requests), which holds the run
- *  cap, the project lock and the memory gate like any agent run, and refuses -nographics. A red run still resolves:
- *  the results and the log are what the gate compares; only a run that left neither rejects. */
-export function brokerEditModeRunner(hiveRoot: () => string | null, options: BrokerEditModeOptions = {}): GtSnapshotDeps['runEditMode'] {
+/** The EditMode lane through the Unity broker's system queue, which holds the run cap, the project lock and the memory
+ *  gate like any agent run, and refuses -nographics. A red run still resolves: the results and the log are what the
+ *  gate compares; only a run that left neither rejects. queue() is null while the hive is disabled. */
+export function brokerEditModeRunner(queue: () => BrokerQueue | null, options: BrokerEditModeOptions = {}): GtSnapshotDeps['runEditMode'] {
   const pollMs = options.pollMs ?? BROKER_POLL_MS;
   const claimWaitMs = options.claimWaitMs ?? BROKER_CLAIM_WAIT_MS;
   const resultWaitMs = options.resultWaitMs ?? GT_EDITMODE_TIMEOUT_SEC * 1000 + BROKER_RESULT_GRACE_MS;
   const cancelSettleMs = options.cancelSettleMs ?? BROKER_CANCEL_SETTLE_MS;
+  const clock = options.clock ?? realClock;
   const minutes = (ms: number): number => Math.max(1, Math.round(ms / 60_000));
   return async (project, resultsXml, signal) => {
-    const root = hiveRoot();
-    if (!root) throw new Error('the hive is disabled, so the Unity broker cannot run EditMode');
-    const reqId = `gt-gate-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const requests = join(root, 'unity-preflight', 'requests');
-    const request = join(requests, `${reqId}.json`);
-    const resultsDir = join(root, 'unity-preflight', 'results', reqId);
-    await mkdir(requests, { recursive: true });
-    await writeFile(request, JSON.stringify({ project, args: ['-runTests', '-testPlatform', 'EditMode', '-testResults', EDITMODE_RESULTS_NAME], timeoutSec: GT_EDITMODE_TIMEOUT_SEC }, null, 2) + '\n');
-    const resultPath = join(resultsDir, 'result.json');
-    const queuedAt = Date.now();
+    const q = queue();
+    if (!q) throw new Error('the hive is disabled, so the Unity broker cannot run EditMode');
+    const reqId = `gt-gate-${clock.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    await q.submit(reqId, { project, args: ['-runTests', '-testPlatform', 'EditMode', '-testResults', EDITMODE_RESULTS_NAME], timeoutSec: GT_EDITMODE_TIMEOUT_SEC });
+    const queuedAt = clock.now();
     let claimedAt: number | null = null;
     let abandoned: { why: string; at: number } | null = null;
-    while (!existsSync(resultPath)) {
-      if (claimedAt === null && !existsSync(request)) claimedAt = Date.now();
+    while (!q.reported(reqId)) {
+      if (claimedAt === null && !q.waiting(reqId)) claimedAt = clock.now();
       if (!abandoned) {
         const why = signal?.aborted ? 'the gate was cancelled'
-          : claimedAt === null && Date.now() - queuedAt > claimWaitMs ? `the Unity broker did not start it within ${minutes(claimWaitMs)} min`
-          : claimedAt !== null && Date.now() - claimedAt > resultWaitMs ? `the Unity broker reported no result within ${minutes(resultWaitMs)} min of starting it`
+          : claimedAt === null && clock.now() - queuedAt > claimWaitMs ? `the Unity broker did not start it within ${minutes(claimWaitMs)} min`
+          : claimedAt !== null && clock.now() - claimedAt > resultWaitMs ? `the Unity broker reported no result within ${minutes(resultWaitMs)} min of starting it`
           : null;
         if (why) {
-          // Unclaimed, the request is withdrawn and the broker never starts it. A failed unlink means the broker holds it.
-          if (claimedAt === null && await unlink(request).then(() => true, () => false)) throw new Error(`EditMode run ${reqId} abandoned: ${why}`);
-          abandoned = { why, at: Date.now() };
+          // Unclaimed, the request is withdrawn and the broker never starts it. A failed withdraw means the broker holds it.
+          if (claimedAt === null && await q.withdraw(reqId)) throw new Error(`EditMode run ${reqId} abandoned: ${why}`);
+          abandoned = { why, at: clock.now() };
         }
       }
       if (abandoned) {
         // Claimed: Unity is (or is about to be) running in the project folder. Stop it so its slot frees now, and wait
         // for its result so the caller touches the folder only after Unity is gone.
         options.cancel?.(reqId);
-        if (Date.now() - abandoned.at > cancelSettleMs) break;
+        if (clock.now() - abandoned.at > cancelSettleMs) break;
       }
-      await new Promise((r) => setTimeout(r, pollMs));
+      await clock.sleep(pollMs);
     }
     if (abandoned) throw new Error(`EditMode run ${reqId} abandoned: ${abandoned.why}`);
-    const result = JSON.parse(await readFile(resultPath, 'utf8')) as { ok?: boolean; reason?: string | null; logPath?: string | null };
-    const log = await readFile(result.logPath || join(resultsDir, 'unity.log'), 'utf8').catch(() => '');
-    const xml = (await readdir(resultsDir).catch(() => [] as string[])).includes(EDITMODE_RESULTS_NAME) ? join(resultsDir, EDITMODE_RESULTS_NAME) : null;
-    if (xml) await copyFile(xml, resultsXml);
-    if (!xml && !log) throw new Error(`Unity broker EditMode run ${reqId} failed: ${result.reason ?? 'no log and no results'}`);
+    const { reason, log, xml } = await q.collect(reqId, resultsXml);
+    if (!xml && !log) throw new Error(`Unity broker EditMode run ${reqId} failed: ${reason ?? 'no log and no results'}`);
     return { log };
   };
 }

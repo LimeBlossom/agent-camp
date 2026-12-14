@@ -458,7 +458,7 @@ export function installEngine(): void {
     },
     ledger: (event) => { try { hive.appendLog(event as Parameters<typeof hive.appendLog>[0]); } catch { /* log unavailable */ } }
   });
-  hive.setTestsReadyObserver((sender, cardId, ready) => { void testsCheckpoint.onSignal(sender, cardId, ready); });
+  hive.setTestsReadyObserver((sender, cardId, ready) => { void testsCheckpoint.observe(sender, cardId, ready); });
   stepBoundary = createStepBoundary({
     agent: switchAgentView,
     needsHardRepick: (id) => {
@@ -533,7 +533,7 @@ export function installEngine(): void {
       const pid = ptyManager.list().find((p) => p.id === ptyId)?.pid;
       try { agentJobManager.markSessionEnded(id); } catch { /* best-effort */ }
       ptyManager.kill(ptyId);
-      teardownPty(ptyId, { dormant: true });
+      teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:engine-switch', reason: 'engine switch parks the PTY' });
       if (typeof pid === 'number') {
         const deadline = Date.now() + KILL_GRACE_MS + 2_000;
         while (isAlive(pid) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));

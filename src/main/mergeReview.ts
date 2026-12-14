@@ -110,14 +110,17 @@ const SEVERITIES: readonly MergeReviewSeverity[] = ['blocking', 'non-blocking'];
 /** Card 3437: the design reviewer tags a finding's scope; an item with none counts as 'fix'. */
 export type ReviewScope = 'fix' | 'new' | 'outside';
 const SCOPES: readonly ReviewScope[] = ['fix', 'new', 'outside'];
-type ReviewItem = { text: string; severity: MergeReviewSeverity; scope?: ReviewScope };
-type RawFinding = { severity?: unknown; text?: unknown; scope?: unknown };
+/** scenario: the design reviewer's state and wrong outcome (designReview.ts drops a blocking finding without one).
+ *  malformed: the findings block did not parse; it blocks whatever the caller filters on. */
+type ReviewItem = { text: string; severity: MergeReviewSeverity; scope?: ReviewScope; scenario?: string; malformed?: true };
+type RawFinding = { severity?: unknown; text?: unknown; scope?: unknown; scenario?: unknown };
 
 function toItem(f: RawFinding): ReviewItem {
   return {
     text: typeof f?.text === 'string' && f.text.trim() ? f.text.trim() : JSON.stringify(f),
     severity: SEVERITIES.includes(f?.severity as MergeReviewSeverity) ? (f.severity as MergeReviewSeverity) : 'blocking',
     ...(SCOPES.includes(f?.scope as ReviewScope) ? { scope: f.scope as ReviewScope } : {}),
+    ...(typeof f?.scenario === 'string' && f.scenario.trim() ? { scenario: f.scenario.trim() } : {}),
   };
 }
 
@@ -150,7 +153,7 @@ function parseItems(text: string): ReviewItem[] | undefined {
     if (!Array.isArray(parsed?.findings)) throw new Error('no findings array');
     return parsed.findings.map(toItem);
   } catch {
-    return [{ text: `Review findings block was not valid JSON: ${text.slice(0, 300)}`, severity: 'blocking' }];
+    return [{ text: `Review findings block was not valid JSON: ${text.slice(0, 300)}`, severity: 'blocking', malformed: true }];
   }
 }
 
@@ -310,6 +313,9 @@ export class MergeReviewer {
     }
     this.infra.delete(key);
     const author = this.authorFor({ head: opts.head, branch: opts.branch });
+    // The text rule is deterministic, so it lands even when the model review failed. It counts in rec before
+    // totals and the ledger row are built, so every count agrees.
+    if (textFinding) { items = [...items, { text: textFinding, severity: 'blocking' }]; rec.findings++; }
     const next = d.loadState();
     next.reviews = [...(next.reviews ?? []), rec].slice(-RECENT_REVIEWS_KEPT);
     const t = next.totals ?? { reviews: 0, failed: 0, findings: 0, costUsd: 0 };
@@ -320,8 +326,6 @@ export class MergeReviewer {
     next.totals = t;
     next.ledger = [...(next.ledger ?? this.history()), ledgerRow(rec, author)];
     const short = opts.head.slice(0, 9);
-    // The text rule is deterministic, so it lands even when the model review failed.
-    if (textFinding) { items = [...items, { text: textFinding, severity: 'blocking' }]; rec.findings++; t.findings++; }
     const fresh: MergeReviewFinding[] = rec.ok || textFinding ? items.map((item, i) => ({ id: `${short}#${i + 1}`, repo: opts.repo, head: opts.head, text: item.text.slice(0, FINDING_TEXT_CAP), severity: item.severity, ...(author ? { author } : {}) })) : [];
     next.findingList = [...(next.findingList ?? []), ...fresh].slice(-FINDINGS_KEPT);
     d.saveState(next);

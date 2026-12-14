@@ -87,7 +87,7 @@ test('a tie goes to the reviewer seen longest ago', async (t) => {
 
 test('an archived reviewer gets no review card, even with the lighter load', async (t) => {
   const f = await floor(t, { cards: [src('a'), src('n'), rv('r1', 'sprig', 'a')] });
-  f.hive.setArchived('rowlet', true);
+  f.hive.setArchived('rowlet', true, { caller: 'card-close', reason: 'test fixture' });
   assert.equal(f.card(f.hive.openReviewCard('n', {})).assignee, 'sprig');
 });
 
@@ -107,7 +107,7 @@ test('a reviewer going archived returns its todo review cards to the other revie
   const cards = [src('a'), src('b'), rv('r1', 'sprig', 'a'), rv('r2', 'sprig', 'b', { status: 'doing' })];
   const f = await floor(t, { cards });
   f.hive.patchTask('a', { review: { by: 'sprig', requestedAt: 'x', stage: 'reviewer', reviewCard: 'r1' } });
-  f.hive.setArchived('sprig', true);
+  f.hive.setArchived('sprig', true, { caller: 'card-close', reason: 'test fixture' });
   assert.equal(f.card('r1').assignee, 'rowlet');
   assert.equal(f.card('a').review.by, 'rowlet');
   assert.equal(f.card('r2').assignee, 'sprig', 'a card the reviewer is already working stays');
@@ -129,7 +129,7 @@ test('the merge-review cost row goes to the reviewer that owns the card', async 
   f.setSeen('sprig', 1);
   f.setSeen('rowlet', 2);
   assert.equal(f.hive.mergeReviewRunOptions('m').agentId, 'sprig', 'no owner yet: the picked reviewer');
-  f.hive.setArchived('rowlet', true);
+  f.hive.setArchived('rowlet', true, { caller: 'card-close', reason: 'test fixture' });
   assert.equal(f.hive.mergeReviewRunOptions('n').agentId, 'sprig', 'an archived owner is not charged');
 });
 

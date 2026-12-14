@@ -395,3 +395,22 @@ test('hive test: loop run 3 times with a stubbed suite while lime/local moves be
   for (let run = 0; run < 2; run++) fl.hive.suiteRan('card-s', BRANCH, keyNow());
   assert.equal(fl.rows('suite-repeat').length, 1, 'a changed patch set restarts the count');
 });
+
+for (const [name, patch, back] of [
+  ['close', { status: 'done' }, { status: 'doing' }],
+  ['requeue', { status: 'todo' }, { status: 'doing' }],
+  ['reassign', { assignee: 'w2' }, {}],
+]) {
+  test(`test: 2 runs at key K, ${name}, 1 more run in the same process: runs is 1 and nothing logged`, async (t) => {
+    const f = await hiveFloor(t, [{ id: 'card-s', title: 'Suite', assignee: 'w1', status: 'doing', project: 'PokeCamp', dependsOn: [], createdAt: '2026-12-12T00:00:00.000Z' }]);
+    f.hive.suiteRan('card-s', BRANCH, 'key-a');
+    f.hive.suiteRan('card-s', BRANCH, 'key-a');
+    assert.equal(f.card('card-s').suiteRuns.runs, 2);
+    f.hive.patchTask('card-s', patch);
+    assert.equal(f.card('card-s').suiteRuns, undefined, 'cleared at the transition');
+    if (Object.keys(back).length) f.hive.patchTask('card-s', back);
+    f.hive.suiteRan('card-s', BRANCH, 'key-a');
+    assert.equal(f.rows('suite-repeat').length, 0, 'no early suite-repeat');
+    assert.equal(f.card('card-s').suiteRuns.runs, 1);
+  });
+}

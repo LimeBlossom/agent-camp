@@ -60,22 +60,25 @@ import { observeMemory } from './memoryGuard';
 import { retireSupersededAsks } from '../shared/taskLedger';
 import { runGtMergeSuite } from './gtMergeSuite';
 import { warnOnce } from './cardClone';
-import { CAMP_MCP_CHECK_DELAY_MS, CAMP_SUITE_JOB_BOUND_MS, GT_SUITE_JOB_BOUND_MS, MEMORY_OBSERVE_MS, RED_ON_BASE_DEADLINE_MS, writeIfChanged, type AgentMeta, type FfEvalRun, type HeldDone, type HiveMessage, type HiveTask, type PieceHeldDone, type Registry, type ReviewHeldDone } from './hiveTypes';
+import { BATCH_REVIEW_HOLD_MS, CAMP_MCP_CHECK_DELAY_MS, CAMP_SUITE_JOB_BOUND_MS, GT_SUITE_JOB_BOUND_MS, MEMORY_OBSERVE_MS, RED_ON_BASE_DEADLINE_MS, writeIfChanged, type AgentMeta, type FfEvalRun, type HeldDone, type HiveMessage, type HiveTask, type PieceHeldDone, type Registry, type ReviewHeldDone } from './hiveTypes';
 import * as hiveSetup from './hiveSetup';
 import * as hivePrompts from './hivePrompts';
 import * as hiveRouting from './hiveRouting';
 import * as hivePool from './hivePool';
 import * as hiveMerge from './hiveMerge';
+import * as hiveSuiteLanding from './hiveSuiteLanding';
+import * as hiveInfraHold from './hiveInfraHold';
 import * as hiveRework from './hiveRework';
 import * as hiveModelRuns from './hiveModelRuns';
 import * as hiveDoneGates from './hiveDoneGates';
 import * as hiveReview from './hiveReview';
 import * as hiveAutoMerge from './hiveAutoMerge';
+import * as hiveSizeSkip from './hiveSizeSkip';
 import * as hiveTaskMessages from './hiveTaskMessages';
 import * as hiveContext from './hiveContext';
 import * as hiveIo from './hiveIo';
 
-export { BOSS_DIGEST_FILE, FOCUS_BACKFILL_DELAY_MS, HIVE_COMMIT_MAX_DELAY_MS, HIVE_COMMIT_PATHSPECS, HIVE_COMMIT_QUIET_MS, RESULTS_MIGRATION_FILE, REVIEW_ESCALATE_AT, REVIEW_SEND_BACK_BOSS_AT, REVIEW_SEND_BACK_CAP, STALE_WRAPUP_MAX_AGE_MS, combinedCommitMessage, livePathspecs, readTailLines, redactSecrets, reviewEscalation, suiteDeclineDetail, takeHandoff } from './hiveTypes';
+export { BOSS_DIGEST_FILE, FOCUS_BACKFILL_DELAY_MS, HIVE_COMMIT_MAX_DELAY_MS, HIVE_COMMIT_PATHSPECS, HIVE_COMMIT_QUIET_MS, RESULTS_MIGRATION_FILE, REVIEW_ESCALATE_AT, REVIEW_LOOP_LIMIT, REVIEW_LOOP_WINDOW_MS, REVIEW_SEND_BACK_BOSS_AT, REVIEW_SEND_BACK_CAP, STALE_WRAPUP_MAX_AGE_MS, combinedCommitMessage, livePathspecs, readTailLines, redactSecrets, reviewEscalation, suiteDeclineDetail, takeHandoff } from './hiveTypes';
 export type { AgentMeta, HiveMessage, HiveTask, HumanQA, MessageAct, Registry, RegistryAgent, SpawnInjection } from './hiveTypes';
 export { HOOK_SHIM_SOURCES, protocolBossMarkdown } from './hiveDocs';
 
@@ -498,6 +501,8 @@ export class HiveManager {
   sessionCardOf(...a: Parameters<typeof hivePrompts.sessionCardOf>) { return hivePrompts.sessionCardOf.call(this, ...a); }
   sessionCardMap(...a: Parameters<typeof hivePrompts.sessionCardMap>) { return hivePrompts.sessionCardMap.call(this, ...a); }
   notePickedCard(...a: Parameters<typeof hivePrompts.notePickedCard>) { return hivePrompts.notePickedCard.call(this, ...a); }
+  sessionCard(...a: Parameters<typeof hivePrompts.sessionCard>) { return hivePrompts.sessionCard.call(this, ...a); }
+  forgetSession(...a: Parameters<typeof hivePrompts.forgetSession>) { return hivePrompts.forgetSession.call(this, ...a); }
   noteWakeReason(...a: Parameters<typeof hivePrompts.noteWakeReason>) { return hivePrompts.noteWakeReason.call(this, ...a); }
   ledgerTasks(...a: Parameters<typeof hivePrompts.ledgerTasks>) { return hivePrompts.ledgerTasks.call(this, ...a); }
   startPrompt(...a: Parameters<typeof hivePrompts.startPrompt>) { return hivePrompts.startPrompt.call(this, ...a); }
@@ -769,6 +774,18 @@ export class HiveManager {
     return { ok: out.ok, ...(out.reason ? { reason: out.reason } : {}) };
   }
 
+  /** DESIGN_REVIEW_ROUND_CAP: the card waits in boss-triage and the Boss decides; its rework clears the hold. */
+  holdDesignForBoss(cardId: string, round: number, findings: string[]): void {
+    const card = ((this.readLedger() ?? []) as Array<HiveTask | null>).find((t) => t?.id === cardId);
+    this.patchTask(cardId, { bossTriage: { at: new Date().toISOString(), reason: `design review still blocking after ${round} rounds` } });
+    this.appendLog({ kind: 'design-round-capped', id: cardId, round });
+    this.bossException(cardId, 'design-round-cap', `design-round-cap:${round}`, `${cardId}: design review still blocking after ${round} rounds, decide what happens`, [
+      `${cardId} (${card?.title ?? ''}) has had ${round} design reviews and the last one still blocks, so Camp held it instead of sending the design back again.`,
+      'Decide: rework it yourself with patch_card rework (that allows one more review round), rescope or split it, or close it.',
+      'Blocking findings of this round:', ...findings.slice(0, 10).map((f) => `- ${f}`)
+    ].join('\n'));
+  }
+
   /** Called after a stepDone moves a card to its next step. */
   setStepObserver(cb: ((sender: string, cardId: string, from: CurrentStep, to: CurrentStep) => void) | null): void {
     this.stepObserver = cb;
@@ -787,7 +804,7 @@ export class HiveManager {
     const now = new Date().toISOString();
     this.patchTask(cardId, {
       ...(card.status === 'blocked' ? { status: 'todo' as const } : {}),
-      testsCheckpoint: { state: 'done', askedAt: now, resolvedAt: now },
+      testsCheckpoint: { state: 'done', askedAt: now, resolvedAt: now, ...(card.assignee ? { assignee: card.assignee } : {}) },
       notes: joinNote((card as { notes?: unknown }).notes, note) ?? (card as { notes?: unknown }).notes,
       updatedAt: now
     } as Partial<Omit<HiveTask, 'id'>>);
@@ -977,8 +994,11 @@ export class HiveManager {
   }
   set campSuiteQueue(next: Promise<unknown>) { this.campSuiteLane = next; }
   campSuitePending = 0;
+  /** Per lane (true: WWR), the merges still landing; the lane's next job waits for them before it reads its target. */
+  readonly suiteLaneLanding = new Map<boolean, Promise<unknown>>();
+  holdSuiteLaneFor(...a: Parameters<typeof hiveMerge.holdSuiteLaneFor>) { return hiveMerge.holdSuiteLaneFor.call(this, ...a); }
   /** Suite jobs waiting for their turn in their lane; each lane link runs the lane's best one (see nextCampSuiteJob). */
-  readonly campSuiteJobs: { cardId?: string; run: () => Promise<void>; position: number; branch: string; target: string; agentId?: string; /** Set on a WWR gate job: its repo. */ gtRepo?: string }[] = [];
+  readonly campSuiteJobs: { cardId?: string; run: () => Promise<void>; position: number; branch: string; target: string; agentId?: string; repo?: string; /** Set on a WWR gate job: its repo. */ gtRepo?: string }[] = [];
   cardForSuiteBranch(...a: Parameters<typeof hiveMerge.cardForSuiteBranch>) { return hiveMerge.cardForSuiteBranch.call(this, ...a); }
   nextCampSuiteJob(...a: Parameters<typeof hiveMerge.nextCampSuiteJob>) { return hiveMerge.nextCampSuiteJob.call(this, ...a); }
   /** How long one job in the suite queue (a suite, or a chained merge review) may run before it is abandoned. */
@@ -999,9 +1019,14 @@ export class HiveManager {
   campSuiteRunner: typeof runCampMergeSuite = runCampMergeSuite;
   /** Runs the WWR gate (card 3987) on a prepared GT plan; tests replace it. */
   gtSuiteRunner: typeof runGtMergeSuite = runGtMergeSuite;
-  /** Verdicts of a batch gate, by repo and candidate tree, each for the queued done it covers; used once. */
+  /** Verdicts of a batch gate (WWR or Camp), by repo and candidate tree, each for the queued done it covers; used once. */
   readonly gtBatchVerdicts = new Map<string, CampSuiteResult>();
+  /** Repo and tip of each done a batch declined with named failures; later batches leave that tip out. */
+  readonly batchDeclinedTips = new Set<string>();
+  /** Per lane (true: WWR), the dones a batch passed, in the order its verdicts assume they land; nextCampSuiteJob runs them before anything else. */
+  readonly batchLandingOrder = new Map<boolean, string[]>();
   runGtGate(...a: Parameters<typeof hiveMerge.runGtGate>) { return hiveMerge.runGtGate.call(this, ...a); }
+  batchedGateResult(...a: Parameters<typeof hiveMerge.batchedGateResult>) { return hiveMerge.batchedGateResult.call(this, ...a); }
   gtQueuedResult(...a: Parameters<typeof hiveMerge.gtQueuedResult>) { return hiveMerge.gtQueuedResult.call(this, ...a); }
   logSuiteLock(...a: Parameters<typeof hiveMerge.logSuiteLock>) { return hiveMerge.logSuiteLock.call(this, ...a); }
 
@@ -1011,6 +1036,30 @@ export class HiveManager {
   resolveConflictAtGate(...a: Parameters<typeof hiveMerge.resolveConflictAtGate>) { return hiveMerge.resolveConflictAtGate.call(this, ...a); }
   gateJudgment(...a: Parameters<typeof hiveMerge.gateJudgment>) { return hiveMerge.gateJudgment.call(this, ...a); }
   queueCampSuite(...a: Parameters<typeof hiveMerge.queueCampSuite>) { return hiveMerge.queueCampSuite.call(this, ...a); }
+  /** Card 931: per done outbox file, the wait that holds its lane until its merge lands or is declined. */
+  readonly suiteLandingWaits = new Map<string, hiveSuiteLanding.SuiteLandingWaitEntry>();
+  /** The landing context of each queued done file, so a settle with no open wait still drops or keeps its queue state. */
+  readonly suiteLandingCtx = new Map<string, hiveSuiteLanding.SuiteLandingCtx>();
+  suiteLandingToken = 0;
+  /** A batch head in review while the dones its batch covered wait behind it, by card and branch. */
+  readonly batchReviewHolds = new Map<string, hiveSuiteLanding.BatchReviewHold>();
+  batchReviewHoldMs = BATCH_REVIEW_HOLD_MS;
+  /** Queue places by repo, target and branch: a re-queued done goes back to its earlier place. */
+  readonly campSuiteSeqByBranch = new Map<string, { seq: number; cardId?: string; head: string }>();
+  campSuiteSeq = 0;
+  /** What each covered done's batch expected at its turn, by lane ('camp' or 'gt'), repo and branch. */
+  readonly gtBatchExpect = new Map<string, hiveSuiteLanding.BatchExpect>();
+  /** The card state each queued done's queue state was recorded under, by card and branch. */
+  readonly queuedBranchCards = new Map<string, hiveSuiteLanding.QueuedBranchCard>();
+  suiteLandingWait(...a: Parameters<typeof hiveSuiteLanding.suiteLandingWait>) { return hiveSuiteLanding.suiteLandingWait.call(this, ...a); }
+  settleSuiteLanding(...a: Parameters<typeof hiveSuiteLanding.settleSuiteLanding>) { return hiveSuiteLanding.settleSuiteLanding.call(this, ...a); }
+  releaseReviewHold(...a: Parameters<typeof hiveSuiteLanding.releaseReviewHold>) { return hiveSuiteLanding.releaseReviewHold.call(this, ...a); }
+  clearBranchQueueState(...a: Parameters<typeof hiveSuiteLanding.clearBranchQueueState>) { return hiveSuiteLanding.clearBranchQueueState.call(this, ...a); }
+  noteSuiteQueued(...a: Parameters<typeof hiveSuiteLanding.noteSuiteQueued>) { return hiveSuiteLanding.noteSuiteQueued.call(this, ...a); }
+  savedGreenHead(...a: Parameters<typeof hiveSuiteLanding.savedGreenHead>) { return hiveSuiteLanding.savedGreenHead.call(this, ...a); }
+  greenHeadRow(...a: Parameters<typeof hiveSuiteLanding.greenHeadRow>) { return hiveSuiteLanding.greenHeadRow.call(this, ...a); }
+  batchVerdictMissReason(...a: Parameters<typeof hiveSuiteLanding.batchVerdictMissReason>) { return hiveSuiteLanding.batchVerdictMissReason.call(this, ...a); }
+  sweepSuiteQueueState(...a: Parameters<typeof hiveSuiteLanding.sweepSuiteQueueState>) { return hiveSuiteLanding.sweepSuiteQueueState.call(this, ...a); }
 
   /** log.jsonl and cost-ledger.jsonl appends and the fleet.json snapshot run off the
    *  main thread: see asyncFileWriter.ts. */
@@ -1035,7 +1084,10 @@ export class HiveManager {
 
   routeOnce(): number {
     if (this.routeDepth++ === 0) this.passMemo = {};
-    try { return this.routePass(); } finally { if (--this.routeDepth === 0) { this.reviewerMemo = null; this.passMemo = null; } }
+    try { return this.routePass(); } finally {
+      if (this.routeDepth === 1) try { this.sweepSuiteQueueState(); } catch (e) { console.error('[suite queue sweep]', e); }
+      if (--this.routeDepth === 0) { this.reviewerMemo = null; this.passMemo = null; }
+    }
   }
   routeDepth = 0;
   /** root() and registry() within one router pass (card 4830): every gate asks both for every held done, and each
@@ -1163,6 +1215,12 @@ export class HiveManager {
   unrunnableReviews = new Map<string, { head: string; action: ApproveAction; answer: string; at: number; running: boolean }>();
   holdForUnrunnableReview(...a: Parameters<typeof hiveMerge.holdForUnrunnableReview>) { return hiveMerge.holdForUnrunnableReview.call(this, ...a); }
   retryUnrunnableReviews(...a: Parameters<typeof hiveMerge.retryUnrunnableReviews>) { return hiveMerge.retryUnrunnableReviews.call(this, ...a); }
+  /** Card 5370: approved merges held by an infrastructure failure (approveAction.infraHold) and their retry scan. */
+  retryInfraHolds(...a: Parameters<typeof hiveInfraHold.retryInfraHolds>) { return hiveInfraHold.retryInfraHolds.call(this, ...a); }
+  holdInfraMerge(...a: Parameters<typeof hiveInfraHold.holdInfraMerge>) { return hiveInfraHold.holdInfraMerge.call(this, ...a); }
+  capInfraHold(...a: Parameters<typeof hiveInfraHold.capInfraHold>) { return hiveInfraHold.capInfraHold.call(this, ...a); }
+  infraRetryGate(...a: Parameters<typeof hiveInfraHold.infraRetryGate>) { return hiveInfraHold.infraRetryGate.call(this, ...a); }
+  pullInfraHoldOnDone(...a: Parameters<typeof hiveInfraHold.pullInfraHoldOnDone>) { return hiveInfraHold.pullInfraHoldOnDone.call(this, ...a); }
   sendBackForMergeReview(...a: Parameters<typeof hiveMerge.sendBackForMergeReview>) { return hiveMerge.sendBackForMergeReview.call(this, ...a); }
   holdApprovedRun(...a: Parameters<typeof hiveMerge.holdApprovedRun>) { return hiveMerge.holdApprovedRun.call(this, ...a); }
   recordApprovalFromAnswer(...a: Parameters<typeof hiveMerge.recordApprovalFromAnswer>) { return hiveMerge.recordApprovalFromAnswer.call(this, ...a); }
@@ -1171,8 +1229,18 @@ export class HiveManager {
   settleApprovedMerge(...a: Parameters<typeof hiveMerge.settleApprovedMerge>) { return hiveMerge.settleApprovedMerge.call(this, ...a); }
   pushApprovedTarget(...a: Parameters<typeof hiveMerge.pushApprovedTarget>) { return hiveMerge.pushApprovedTarget.call(this, ...a); }
   ffLandDeps(...a: Parameters<typeof hiveMerge.ffLandDeps>) { return hiveMerge.ffLandDeps.call(this, ...a); }
-  ffRepoDeps(...a: Parameters<typeof hiveMerge.ffRepoDeps>) { return hiveMerge.ffRepoDeps.call(this, ...a); }
+  /** Card stickyappr: the merge deps also carry liftNetHold, so a done that measures no prompt growth drops the harness hold. */
+  ffRepoDeps(...a: Parameters<typeof hiveMerge.ffRepoDeps>): HarnessFfMergeDeps { return { ...hiveMerge.ffRepoDeps.call(this, ...a), liftNetHold: (id: string) => this.liftNetHold(id) }; }
   ffDeps(...a: Parameters<typeof hiveMerge.ffDeps>) { return hiveMerge.ffDeps.call(this, ...a); }
+
+  /** Card stickyappr: drop a harness net-higher hold (never a Boss-set approvalRequired) once a done measures no prompt growth. */
+  liftNetHold(id: string): void {
+    const card = (this.readLedger() ?? []).find((t) => (t as HiveTask | null)?.id === id) as HiveTask | undefined;
+    if (!card || card.netHigherHeld !== true || card.approvalRequired !== true) return;
+    if (this.patchTask(id, { approvalRequired: undefined, netHigherHeld: undefined } as Partial<Omit<HiveTask, 'id'>>)) {
+      this.appendLog({ kind: 'net-hold-lifted', cardId: id });
+    }
+  }
 
   /** Card 3045: the merge evaluation's git runs in this child, never on Camp's main thread. */
   readonly mergeEval = new MergeEvalHost();
@@ -1303,8 +1371,10 @@ export class HiveManager {
   fileReviewLeftovers(...a: Parameters<typeof hiveReview.fileReviewLeftovers>) { return hiveReview.fileReviewLeftovers.call(this, ...a); }
   reviewSendBack(...a: Parameters<typeof hiveReview.reviewSendBack>) { return hiveReview.reviewSendBack.call(this, ...a); }
   reviewAccept(...a: Parameters<typeof hiveReview.reviewAccept>) { return hiveReview.reviewAccept.call(this, ...a); }
+  settleReviewReplay(...a: Parameters<typeof hiveReview.settleReviewReplay>) { return hiveReview.settleReviewReplay.call(this, ...a); }
   archiveStaleReplays(...a: Parameters<typeof hiveReview.archiveStaleReplays>) { return hiveReview.archiveStaleReplays.call(this, ...a); }
   doneNamesUnmergedBranch(...a: Parameters<typeof hiveReview.doneNamesUnmergedBranch>) { return hiveReview.doneNamesUnmergedBranch.call(this, ...a); }
+  unmergedDoneClaims(...a: Parameters<typeof hiveReview.unmergedDoneClaims>) { return hiveReview.unmergedDoneClaims.call(this, ...a); }
   replayReviewedDone(...a: Parameters<typeof hiveReview.replayReviewedDone>) { return hiveReview.replayReviewedDone.call(this, ...a); }
   resumeReviewWaits(...a: Parameters<typeof hiveReview.resumeReviewWaits>) { return hiveReview.resumeReviewWaits.call(this, ...a); }
   reviewWaitingOnMerge(...a: Parameters<typeof hiveReview.reviewWaitingOnMerge>) { return hiveReview.reviewWaitingOnMerge.call(this, ...a); }
@@ -1328,6 +1398,19 @@ export class HiveManager {
   closeVerdictOf(...a: Parameters<typeof hiveAutoMerge.closeVerdictOf>) { return hiveAutoMerge.closeVerdictOf.call(this, ...a); }
   closeAfterMerge(...a: Parameters<typeof hiveAutoMerge.closeAfterMerge>) { return hiveAutoMerge.closeAfterMerge.call(this, ...a); }
   closeSmallAfterMerge(...a: Parameters<typeof hiveAutoMerge.closeSmallAfterMerge>) { return hiveAutoMerge.closeSmallAfterMerge.call(this, ...a); }
+  /** Card 1485: the live size skip of each card (a small done routed with no review card), pinned to head and sender. */
+  readonly skippedDones = new Map<string, hiveSizeSkip.SkippedDone>();
+  /** Cards the size skip measured this session: their merge closes without review only from a live skip. */
+  readonly sizeMeasured = new Set<string>();
+  sizeSkipDeps: hiveSizeSkip.SizeSkipDeps = {};
+  skippedDoneOf(...a: Parameters<typeof hiveSizeSkip.skippedDoneOf>) { return hiveSizeSkip.skippedDoneOf.call(this, ...a); }
+  setSizeSkipDeps(...a: Parameters<typeof hiveSizeSkip.setSizeSkipDeps>) { return hiveSizeSkip.setSizeSkipDeps.call(this, ...a); }
+  revokeSizeSkip(...a: Parameters<typeof hiveSizeSkip.revokeSizeSkip>) { return hiveSizeSkip.revokeSizeSkip.call(this, ...a); }
+  sizeSkipCtx(...a: Parameters<typeof hiveSizeSkip.sizeSkipCtx>) { return hiveSizeSkip.sizeSkipCtx.call(this, ...a); }
+  sizeSkipStep(...a: Parameters<typeof hiveSizeSkip.sizeSkipStep>) { return hiveSizeSkip.sizeSkipStep.call(this, ...a); }
+  revokeOrphanSizeSkip(...a: Parameters<typeof hiveSizeSkip.revokeOrphanSizeSkip>) { return hiveSizeSkip.revokeOrphanSizeSkip.call(this, ...a); }
+  liveSizeSkip(...a: Parameters<typeof hiveSizeSkip.liveSizeSkip>) { return hiveSizeSkip.liveSizeSkip.call(this, ...a); }
+  sizeSkipCloseGate(...a: Parameters<typeof hiveSizeSkip.sizeSkipCloseGate>) { return hiveSizeSkip.sizeSkipCloseGate.call(this, ...a); }
 
   /** One review in flight per repo+branch: a second done or the Boss's close while it runs starts nothing. */
   readonly preMergeInFlight = new Set<string>();

@@ -3,6 +3,24 @@ import { currentCard, type CurrentCard } from '@shared/agentCurrentCard';
 
 const CARD_POLL_MS = 5000;
 
+/** Each agent's live session card; no session cards when the read fails, so a stale map never
+ *  outlives an IPC error and the tasks read still goes ahead (card 2312). */
+export async function readSessionCards(): Promise<Record<string, string>> {
+  try {
+    return (await window.cth.hiveSessionCards()) ?? {};
+  } catch {
+    return {};
+  }
+}
+
+/** The card `agentId` is on, read from tasks plus its session card. Throws only when tasks cannot be read. */
+export async function readAgentCard(agentId: string, working: boolean): Promise<CurrentCard | null> {
+  const raw = await window.cth.hiveTasks() as { tasks?: unknown } | null;
+  const tasks = Array.isArray(raw?.tasks) ? raw.tasks as Array<Record<string, unknown>> : [];
+  const sessionCardId = (await readSessionCards())[agentId];
+  return currentCard(tasks, agentId, { working, sessionCardId });
+}
+
 /** The card this agent is on (same pick as the roster tiles), refreshed while the pane is open. */
 export function useAgentCard(agentId: string, working: boolean): CurrentCard | null {
   const [card, setCard] = useState<CurrentCard | null>(null);
@@ -12,10 +30,8 @@ export function useAgentCard(agentId: string, working: boolean): CurrentCard | n
     let alive = true;
     const refresh = async (): Promise<void> => {
       try {
-        const raw = await window.cth.hiveTasks() as { tasks?: unknown } | null;
-        const tasks = Array.isArray(raw?.tasks) ? raw.tasks as Array<Record<string, unknown>> : [];
-        const sessionCardId = (await window.cth.hiveSessionCards())?.[agentId];
-        if (alive) setCard(currentCard(tasks, agentId, { working, sessionCardId }));
+        const next = await readAgentCard(agentId, working);
+        if (alive) setCard(next);
       } catch { /* keep last good */ }
     };
     void refresh();

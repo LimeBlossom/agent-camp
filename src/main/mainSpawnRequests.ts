@@ -417,7 +417,7 @@ export async function ephemeralWorkerTick(): Promise<void> {
         rec.outcome = 'done';
         console.log(`[worker] ${workerId} signaled done — releasing`);
         ptyManager.kill(workerId);
-        teardownPty(workerId);
+        teardownPty(workerId, { caller: 'worker-reap:done', reason: 'worker signaled done' });
         continue;
       }
       // Token-cap reap (default-off plumbing). An effective cap > 0 → reap when the
@@ -435,7 +435,7 @@ export async function ephemeralWorkerTick(): Promise<void> {
             rec.slack
           );
           ptyManager.kill(workerId);
-          teardownPty(workerId);
+          teardownPty(workerId, { caller: 'worker-reap:token-cap', reason: 'worker reaped at its token cap' });
           continue;
         }
       }
@@ -455,7 +455,7 @@ export async function ephemeralWorkerTick(): Promise<void> {
           rec.slack
         );
         ptyManager.kill(workerId);
-        teardownPty(workerId);
+        teardownPty(workerId, { caller: 'worker-reap:idle', reason: 'worker reaped idle' });
       }
     }
 

@@ -27,7 +27,7 @@ import { restartPendingStatus } from '../shared/restartPendingStatus';
 import type { RestartPendingKind, RestartPendingState } from './restartPending';
 import { brandTitle } from './themePacks';
 import { DEFAULT_TASKS_VIEW, POOL_ASSIGNEE, loadTasksView, viewTasks, waitingOn, type TasksView, type WaitingOn } from '../shared/tasksFilter';
-import { priorityLevel, type TaskPriority } from '../shared/taskPriority';
+import { priorityError, priorityLevel, readPriority, type TaskPriority } from '../shared/taskPriority';
 import { shownDifficulty } from '../shared/difficulty';
 import { hasMergeAction } from '../shared/mergeAsk';
 import { backlogMailBody, backlogPatch, buildBacklogCard, dependentsTree, isBacklogged, unbacklogMailBody, unbacklogPatch } from '../shared/backlog';
@@ -103,7 +103,7 @@ export interface PhoneDeps {
   /** The primary window's latest published store slice (desktop.ts). */
   state: () => unknown;
   tasks: () => unknown;
-  patchTask: (id: string, patch: Record<string, unknown>) => boolean;
+  patchTask: (id: string, patch: Record<string, unknown>, opts?: { actor: string }) => boolean;
   sendToGod: (subject: string, body: string) => void;
   /** Appends one card to the ledger (HiveManager.addTask); false when it could not be written. Unset: the phone cannot add backlog items. */
   addTask?: (card: Record<string, unknown>) => boolean;
@@ -433,6 +433,19 @@ async function unbacklog(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean;
   return { ok: true };
 }
 
+/** Lime's priority picker, same as the desktop's: the value is read as hive:patchTask reads it
+ *  and the patch carries actor 'lime', the only actor allowed to set "next". */
+async function setPriority(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean; error?: string }> {
+  const b = (body ?? {}) as { id?: unknown; priority?: unknown };
+  if (typeof b.id !== 'string' || !b.id) return { ok: false, error: 'missing id' };
+  const priority = readPriority(b.priority);
+  if (!priority) return { ok: false, error: priorityError() };
+  const task = taskList(deps.tasks()).find((t) => t.id === b.id);
+  if (!task) return { ok: false, error: 'card not found' };
+  if (!deps.patchTask(task.id, { priority }, { actor: 'lime' })) return { ok: false, error: 'task changed; refresh and retry' };
+  return { ok: true };
+}
+
 /** Agents the phone may switch: live floor agents and dormant roster ones. */
 function knownAgent(deps: PhoneDeps, id: string): { isGod: boolean } | null {
   const st = deps.state() as { agents?: PublishedAgent[]; restorableAgents?: PublishedAgent[] } | null;
@@ -486,7 +499,7 @@ export function taskDetail(deps: PhoneDeps, id: string): { ok: true; task: Recor
     ok: true,
     task: {
       id: t.id, title: t.title ?? '', status: t.status ?? 'todo', assignee: t.assignee ?? '', project: realProject(deps, t),
-      priority: t.priority ?? '', createdAt: str(t.createdAt), startedAt: str(t.startedAt), doneAt: str(t.doneAt), updatedAt: str(t.updatedAt), backloggedAt: str(t.backloggedAt),
+      priority: t.priority ?? '', priorityLevel: priorityLevel(t.priority), createdAt: str(t.createdAt), startedAt: str(t.startedAt), doneAt: str(t.doneAt), updatedAt: str(t.updatedAt), backloggedAt: str(t.backloggedAt),
       description: str(t.description), notes: str(t.notes), result: str(t.result),
       ...(relations.length ? { relations } : {}),
       ...(modelsLabel((t as { models?: CardModelRun[] }).models) ? { models: modelsLabel((t as { models?: CardModelRun[] }).models) } : {}),
@@ -738,6 +751,7 @@ export function startPhoneServer(deps: PhoneDeps): { server: Server; url: string
         if (req.method === 'POST' && url.pathname === '/api/results/seen') { json(res, 200, { ok: true, count: deps.markResultsSeen ? deps.markResultsSeen() : 0 }); return; }
         if (req.method === 'POST' && url.pathname === '/api/backlog') { json(res, 200, await backlogCard(deps, await readBody(req))); return; }
         if (req.method === 'POST' && url.pathname === '/api/backlog-add') { json(res, 200, await addBacklogItem(deps, await readBody(req))); return; }
+        if (req.method === 'POST' && url.pathname === '/api/priority') { json(res, 200, await setPriority(deps, await readBody(req))); return; }
         if (req.method === 'POST' && url.pathname === '/api/unbacklog') { json(res, 200, await unbacklog(deps, await readBody(req))); return; }
         if (req.method === 'POST' && url.pathname === '/api/message') {
           const b = await readBody(req) as { agentId?: unknown; text?: unknown };

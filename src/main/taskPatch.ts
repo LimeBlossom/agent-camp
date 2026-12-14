@@ -631,6 +631,7 @@ function planStepDone(card: Raw, b: Raw, sender: string, now: string): Raw | str
 function planDesignStepDone(card: Raw, b: Raw, step: number, summary: string, now: string): Raw | string {
   const prior = isRaw(card.designReview) ? card.designReview : undefined;
   if (prior?.state === 'pending') return `stepDone refused: the design review of step ${step} is still running; Camp finishes the step or sends it back when it ends`;
+  if (prior?.held === true) return `stepDone refused: the design review of step ${step} is held for the Boss after ${String(prior.round ?? '?')} rounds; wait for the Boss's rework`;
   const base = b.brief !== undefined ? b.brief : card.brief;
   const add = typeof b.briefAppend === 'string' ? b.briefAppend.trim() : '';
   const brief = [typeof base === 'string' ? base : '', add].filter(Boolean).join('\n');
@@ -1264,6 +1265,8 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   if (m.isBoss && b.status === 'done' && card.status !== 'done') dismissMootMergeAsk(card, patch, m);
   // A closed card waits on nothing; a park left on it would read as a live wait edge.
   if (b.status === 'done' && card.status !== 'done' && card.workerWait !== undefined) patch.workerWait = undefined;
+  // A Boss-set approvalRequired owns the hold from then on: a shrinking done no longer lifts it (card stickyappr).
+  if (m.isBoss && m.sender !== 'harness' && b.approvalRequired === true && card.netHigherHeld === true) patch.netHigherHeld = undefined;
   if (!m.isBoss && (b.project ?? card.project) === 'PokeCamp' && card.approvalRequired !== true && !netHigherApproved(card)
     && netHigherVerdict(b.tokens)) {
     patch.approvalRequired = true;

@@ -76,7 +76,7 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
     fs.writeFileSync(path.join(hive.root(), 'projects.json'), JSON.stringify([{ name: 'PokeCamp', repo: null }]));
     await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
     if (reviewer) await hive.ensureAgent({ id: REVIEWER, name: 'Sprigatito', provider: 'claude', cwd: home, role: 'Code Reviewer' });
-    if (reviewer === 'archived') hive.setArchived(REVIEWER, true);
+    if (reviewer === 'archived') hive.setArchived(REVIEWER, true, { caller: 'card-close', reason: 'test fixture' });
     hive.setFfMergeDeps({ repos: { Camp: repo, GT: path.join(home, 'no-gt'), HoHo: path.join(home, 'no-hoho') }, scratchRoot: scratch });
     hive.setApprovedMergeDeps({ scratchRoot: scratch, cleanup: () => false });
     hive.setMergeReviewer({ reviewBranch: async () => state.rev });

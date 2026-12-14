@@ -114,3 +114,12 @@ test('pool pass: a busy worker\'s todo reviewPassed card ends claimable, not una
   if (!c.assignee) assert.ok(queuedPoolCard(c), 'unassigned card must be claimable');
   assert.equal(c.reviewPassed, undefined);
 });
+
+test('requeuePoolCard refuses a card the pool can never claim, so it stays with its worker', async (t) => {
+  // A suite decline re-queued kind:coverage cards; the pool never claims a non-generic kind, so they sat unowned in todo.
+  const { hive, card } = await setupFloor(t, [poolCard('c1', { kind: 'coverage' })]);
+  assert.equal(hive.requeuePoolCard('c1', 'Camp gate declined w1/c'), false);
+  const c = card('c1');
+  assert.equal(c.assignee, 'w1');
+  assert.equal(c.status, 'doing');
+});

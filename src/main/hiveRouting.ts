@@ -41,6 +41,7 @@ import { withClaudeConfigDifficulty } from './claudeConfigFence';
 import { BOSS_DIGEST_BODY_CHARS, BOSS_DIGEST_FILE, DROP_NOTICE_HEAD_CHARS, HOP_CAP, MAX_CAMP_SUITE_RETRIES, OUTBOX_SETTLE_MS, REVIEW_ACCEPTED_FILE, isAwaitedReceiptId, repairLiteralLineBreaksInJsonStrings, sha256Hex, shortRand, stamp, withPriorityLevel, type AgentMeta, type HiveMessage, type HiveTask, type MessageAct, type Registry } from './hiveTypes';
 import { oneLine } from './hiveDocs';
 import type { HiveManager } from './hive';
+import { suiteLandingOutcome } from './hiveSuiteLanding';
 
 
 
@@ -62,7 +63,9 @@ export async function withExploration<S extends { text: string; input: StartWork
     this.patchTask(cardId, { notes: `${current ? `${current}\n` : ''}${EXPLORATION_FAILED_NOTE} (${failures}/${EXPLORATION_MAX_ATTEMPTS})${tail}` } as Partial<Omit<HiveTask, 'id'>>);
     return start;
   }
-  const brief = briefWithFindings(typeof card.brief === 'string' ? card.brief : undefined, found.text);
+  // Re-read the brief: the helper ran for up to 180 s and patchTask replaces the whole field.
+  const freshCard = this.ledgerTasks().find((t) => t.id === cardId) ?? card;
+  const brief = briefWithFindings(typeof freshCard.brief === 'string' ? freshCard.brief : undefined, found.text);
   if (!this.patchTask(cardId, { brief } as Partial<Omit<HiveTask, 'id'>>)) return start;
   this.appendLog({ kind: 'card-exploration', agentId: meta.id, card: cardId, model: found.model, chars: found.text.length });
   const tasks = start.input.tasks.map((t, i) => (i === 0 ? { ...t, brief } : t));
@@ -559,6 +562,8 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         let partial: Partial<HiveMessage>;
         try {
           partial = JSON.parse(raw) as Partial<HiveMessage>;
+          // replay is harness-only: settleReviewReplay sets it in memory, so a file's own copy never counts (card 3093).
+          if (partial && typeof partial === 'object') delete (partial as { replay?: unknown }).replay;
         } catch {
           const repaired = repairLiteralLineBreaksInJsonStrings(raw);
           if (!repaired.changed) {
@@ -675,6 +680,10 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         if (msg.act === 'done' && isWrapUpAck(msg.subject)) msg.act = 'inform';
         if (msg.act === 'done') {
           if (msg.rework) this.withGitReads(writtenAtMs, () => this.refuseRework(id, partial, msg));
+          if (REVIEW_ACCEPTED_FILE.test(f) && msg.cardId && f.startsWith(`review-accepted-${msg.cardId}`) && !this.settleReviewReplay(id, msg, outbox, f, full)) {
+            routed++;
+            continue;
+          }
           this.doneWrittenAtMs.set(msg, writtenAtMs);
           doneMsgs.push({ msg, partial, writtenAtMs, full, archived: join(outbox, '.sent', f) });
           continue;
@@ -738,17 +747,25 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     if (tokensRefused) { routed++; continue; }
     const evidence = this.campSuiteOutbox.get(full) ?? undefined;
     // Card 2441: a worker's done goes to the reviewer, not the Boss.
-    const routedCard = this.reviewRoutedCard(msg);
+    const reviewCandidate = this.reviewRoutedCard(msg);
+    let routedCard = reviewCandidate;
+    // Card 1485: a small diff, measured now, takes the small-lane path with no review card.
+    if (evidence) this.revokeOrphanSizeSkip(full, reviewCandidate?.id, msg, writtenAtMs);
+    if (reviewCandidate) {
+      const size = this.sizeSkipStep(reviewCandidate, msg, full, writtenAtMs, !!evidence);
+      if (size === 'pending') continue;
+      if (size === 'skip') routedCard = undefined;
+    }
     // An accept at the tip still merges with the reviewer archived since: the review is done (a restart replays it).
     const noReviewer = !this.reviewerId() && !this.reviewerPassedAtTip(routedCard?.id);
     // The reviewed branch's tip and worktree (read below and when the review card opens) come from git children too.
     let reviewSentBack = false as boolean;
     if (routedCard && this.gitPends(writtenAtMs, () => {
-      this.reviewMergeInfo(routedCard, msg);
-      if (!evidence) reviewSentBack = this.refuseDoneAtSentBackHead(routedCard);
+      this.reviewMergeInfo(routedCard as HiveTask, msg);
+      if (!evidence) reviewSentBack = this.refuseDoneAtSentBackHead(routedCard as HiveTask);
     })) continue;
     if (routedCard && !evidence && (reviewSentBack || noReviewer)) {
-      if (noReviewer) this.openReviewCard(routedCard.id, { ...this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard, msg)), done: this.storedDone(msg) });
+      if (noReviewer) this.openReviewCard(routedCard.id, { ...this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard as HiveTask, msg)), done: this.storedDone(msg) });
       try { renameSync(full, archived); } catch { /* already archived */ }
       routed++;
       continue;
@@ -756,7 +773,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     if (routedCard && !evidence && !routedCard.reviewPassed) {
       // No merge path before the review: an approval-gated card merges only after Lime's yes, and a card with no
       // typed branch has nothing to merge (an accept closes it; a needed merge is the reviewer's send-back).
-      const info = this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard, msg));
+      const info = this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard as HiveTask, msg));
       if (!info.branch || needsLimeApproval(routedCard as unknown as Record<string, unknown>)) {
         this.openReviewCard(routedCard.id, { ...info, done: this.storedDone(msg) });
         try { renameSync(full, archived); } catch { /* already archived */ }
@@ -770,6 +787,10 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
       if (review) this.patchTask(routedCard.id, { review });
     }
     let pending = false;
+    // Card 931: how this suite result's routing answered, for the landing wait that holds the suite lane.
+    let landing: 'reviewer' | 'review-deferred' | 'declined' | null = null;
+    // The merge child's answer for this done, so the landing settle reads no git on the router path (card 3045).
+    let ffAnswer: HiveManager['presetFfResult'] = null;
     try {
       this.wakeCardsForDone(msg.from, msg, writtenAtMs);
       // A small-lane done is triaged first (card 2195): the done stays in place until each card's commit is checked.
@@ -783,19 +804,28 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
       this.lastPendingCard = null;
       this.lastMergeFlowStarted = false;
       let instruction: ReturnType<HiveManager['autoFfMergeOnDone']>;
+      ffAnswer = this.presetFfResult;
       try { instruction = this.autoFfMergeOnDone(msg.from, msg, undefined, false, evidence); } finally { this.presetFfResult = null; }
       const pendingCard = this.lastPendingCard;
       this.lastPendingCard = null;
+      // A skipped done whose merge waits on a review or on Lime is reviewed after all.
+      if (!routedCard && reviewCandidate && this.skippedDones.get(reviewCandidate.id)?.full === full
+        && (this.lastAwaitsReview === reviewCandidate.id || this.lastApprovalHeld)) {
+        this.revokeSizeSkip(reviewCandidate.id, this.lastApprovalHeld ? 'approval-held' : 'awaits-review');
+        routedCard = reviewCandidate;
+      }
       if (routedCard && this.lastAwaitsReview) {
-        this.openReviewCard(this.lastAwaitsReview, { ...this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard, msg)), done: this.storedDone(msg) });
+        this.openReviewCard(this.lastAwaitsReview, { ...this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard as HiveTask, msg)), done: this.storedDone(msg) });
       } else if (routedCard && this.lastApprovalHeld && !routedCard.reviewPassed) {
         // An approval hold (token net higher, measured prompt growth) is Lime's gate; the code review is a separate gate and still opens at this head.
-        this.openReviewCard(routedCard.id, { ...this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard, msg)), done: this.storedDone(msg) });
-      } else if (routedCard && instruction === undefined && !this.lastMergeFlowStarted && !this.reviewerPassedAtTip(routedCard.id)) {
+        this.openReviewCard(routedCard.id, { ...this.withGitReads(writtenAtMs, () => this.reviewMergeInfo(routedCard as HiveTask, msg)), done: this.storedDone(msg) });
+      } else if (routedCard && instruction === undefined && !this.lastMergeFlowStarted && !this.reviewerPassedAtTip(routedCard.id) && this.reviewLedger().find((t) => t.id === routedCard?.id)?.status !== 'done') {
+        // Card 5582: a merge result that already closed the card (an accept on an integrated branch) leaves nothing to review.
         // Nothing to merge (no branch): the reviewer still reviews the done; an accept closes the card.
         this.openReviewCard(routedCard.id, { done: this.storedDone(msg) });
       } else if (this.lastAwaitsReview) {
         this.reviewHeldDones.set(this.lastAwaitsReview, { from: msg.from, full, archived, cardId: this.lastAwaitsReview });
+        landing = 'review-deferred';
         const held = this.cardRecord(this.lastAwaitsReview) as HiveTask | null;
         if (held && held.status !== 'done' && !held.review) this.patchTask(held.id, { review: { requestedAt: new Date().toISOString() } } as Partial<Omit<HiveTask, 'id'>>);
       }
@@ -809,8 +839,11 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
           const mail = declineMail({ cause: 'camp-suite', branch: instruction.branch, target: instruction.target, reason, cardId: doneCard });
           if (doneCard && !this.returnDeclinedToPool({ branch: instruction.branch, reason, cardId: doneCard }, msg.from)) this.cardMove(doneCard, `${mail.subject}: ${mail.body}`);
           msg.body = `${msg.body ?? ''}\n\nAuto-merge declined: ${reason}`;
+          landing = 'declined';
         } else {
           if (retries > 0) this.campSuiteRetries.set(full, retries);
+          // A re-queue settles the open landing wait first, so the queue place follows the head the job left.
+          if (evidence) this.settleSuiteLanding(full, 'requeued');
           pending = true;
           this.campSuiteOutbox.set(full, null);
           if (pendingCard) this.markVerifying(full, pendingCard, instruction.branch);
@@ -832,8 +865,11 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
               return;
             }
             this.campSuiteOutbox.set(full, result);
+            // The lane holds until this result's merge lands or is declined: the next job must not read a stale target.
+            const wait = this.suiteLandingWait(full, { gtLane: instruction.kind === 'GT', repo: instruction.repo, target: instruction.target, branch: instruction.branch, ...(pendingCard ? { cardId: pendingCard } : {}), head: instruction.candidate });
             this.routeOnce();
-          }, undefined, { agentId: msg.from, ...(pendingCard ? { cardId: pendingCard } : {}) }, evidence, (message) => {
+            return wait;
+          }, undefined, { agentId: msg.from, full, ...(pendingCard ? { cardId: pendingCard } : {}), ...(pendingCard && this.replayedReviewDones.has(pendingCard) ? { replay: true } : {}) }, evidence, (message) => {
             if (this.root() !== root || !existsSync(full)) {
               this.campSuiteOutbox.delete(full);
               this.campSuiteRetries.delete(full);
@@ -844,11 +880,14 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
             const cardId = pendingCard ?? msg.cardId;
             const state = this.gateHolds.fail(full, { ...(cardId ? { cardId } : {}), branch: instruction.branch, reason: message }, Date.now());
             this.saveGateHolds();
+            this.revokeSizeSkip(cardId, 'gate-unknown');
             if (state === 'dropped') {
               // The gate stayed broken for every retry: decline as a failed suite, as before.
               this.appendLog({ kind: 'gate-hold', state: 'dropped', path: full, ...(cardId ? { id: cardId } : {}), branch: instruction.branch, reason: message });
               this.campSuiteOutbox.set(full, { ...instruction, rebaseFailure: `Camp suite preparation failed: ${message}` });
+              this.settleSuiteLanding(full, 'gate-dropped');
             } else {
+              this.settleSuiteLanding(full, 'gate-held');
               const row = this.gateHolds.get(full);
               this.appendLog({ kind: 'gate-hold', state: 'held', path: full, ...(cardId ? { id: cardId } : {}), branch: instruction.branch, attempts: row?.attempts ?? 1, reason: message });
               // Out of the pending set so the next pass routes it once the wait ends; the card keeps its review and its verifying wait.
@@ -861,6 +900,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
       }
     } finally {
       if (!pending) {
+        if (evidence) this.settleSuiteLanding(full, landing ?? (routedCard ? 'reviewer' : suiteLandingOutcome(this, full, evidence, ffAnswer)));
         this.ffEvals.delete(full);
         this.smallTriage.delete(full);
         this.smallTriageBlocked.delete(full);
@@ -881,6 +921,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     }
     if (pending) continue;
     this.retryApprovedMergeOnDone(msg.from, msg);
+    this.pullInfraHoldOnDone(msg.from, msg);
     this.mergeReviewPassedOnDone(msg.from, msg);
   }
   this.autoUnblockDependents();

@@ -146,3 +146,11 @@ test('every name in WAKE_CALL_NAMES still exists as a function or method in src'
   }
 });
 
+
+test('deriveDoneTokens measures against the live Camp base from projects.json, not the legacy lime/local', (t) => {
+  const { repo, deps } = repoWith(t, 'tests/red.txt', 'x');
+  const roster = [{ id: 'w1', name: 'Worker' }];
+  require('node:child_process').spawnSync('git', ['-C', repo, 'branch', '-m', 'lime/local', 'custom/base']);
+  assert.equal(deriveDoneTokens('w1', done(), [camp()], { ...deps, bases: { Camp: 'custom/base' } }, roster, []).net, 'same');
+  assert.equal(deriveDoneTokens('w1', done(), [camp()], deps, roster, []), undefined, 'the legacy base no longer exists');
+});

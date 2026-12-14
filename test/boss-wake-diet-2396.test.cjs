@@ -101,20 +101,6 @@ test('review r1: a digest line quoting the wrap-up marker does not turn a normal
   assert.ok(isClosingNudge(inboxNudgeText(['m1'], 'boss', true, [line])), 'a real closing nudge is still one');
 });
 
-test('the Boss inbox nudge carries the digest lines, capped, and a worker nudge never does', () => {
-  const two = inboxNudgeText(['m1'], 'boss', false, ['Camp restarted: Build a -> b.', 'w1 restarted']);
-  assert.match(two, /Camp restarted: Build a -> b\./);
-  assert.match(two, /w1 restarted/);
-  assert.match(two, /FYI/i, 'the lines are marked as needing no action or ack');
-  const many = Array.from({ length: 45 }, (_, i) => 'line ' + i);
-  const capped = inboxNudgeText(['m1'], 'boss', false, many);
-  assert.doesNotMatch(capped, /\bline 0\b/, 'not every line is typed into the prompt: the oldest go first');
-  assert.match(capped, /line 44/, 'the newest lines are kept');
-  assert.match(capped, /\d+ more/, 'the overflow is counted, not dropped silently');
-  assert.doesNotMatch(inboxNudgeText(['m1'], 'worker', false, ['Camp restarted']), /Camp restarted/);
-  assert.equal(inboxNudgeText(['m1'], 'boss', false, []), inboxNudgeText(['m1'], 'boss'), 'no digest, no change to the nudge');
-});
-
 // ---- 2. Harness-handled: done reports on cards the harness already closed ----
 
 test('a worker done on a card the harness already closed is a digest line, not a Boss wake', async (t) => {
@@ -409,26 +395,6 @@ test('wiring: the hourly standup passes each card\'s last done-to-Boss time from
 
 // ---- 7. Merge review round 2 (Boss 12-08 12:30 CST) ----
 
-test('review r2: a nudge marks only the digest lines it typed; older lines past the cap wait for the next nudge', async (t) => {
-  const { bossDigestNudgeLines, BOSS_DIGEST_NUDGE_LINES } = loadTs('src/shared/hiveNudge.ts');
-  const { hive } = await floor(t);
-  const total = BOSS_DIGEST_NUDGE_LINES + 5;
-  for (let i = 0; i < total; i++) hive.send({ to: 'boss', act: 'inform', subject: 'FYI number ' + i, body: 'b', digest: true }, 'harness');
-  const peek = hive.bossDigest();
-  assert.equal(peek.length, total);
-  const typed = bossDigestNudgeLines(peek);
-  assert.equal(typed.length, BOSS_DIGEST_NUDGE_LINES, 'the nudge types the newest lines up to the cap');
-  const text = inboxNudgeText(['m1'], 'boss', false, peek);
-  for (const line of typed) assert.ok(text.includes(line.replace(/\s+/g, ' ').trim()), 'every marked line is in the typed nudge');
-  assert.doesNotMatch(text, /FYI number 4\b/, 'the oldest lines are not typed');
-  hive.takeBossDigest(typed);
-  const left = hive.bossDigest();
-  assert.equal(left.length, 5, 'the untyped older lines stay pending');
-  assert.match(inboxNudgeText(['m2'], 'boss', false, left), /FYI number 0\b/, 'and ride the next nudge');
-  const hook = srcOf('renderer/src/hooks/useHive.ts');
-  assert.ok(/bossDigestShown = bossDigestNudgeLines\(digest\)/.test(hook), 'the renderer marks the typed slice, not the whole peek');
-});
-
 test('review r2: a relative outbox path in a Boss Write is resolved against the hook payload cwd', async (t) => {
   const { home, hive, agentDir, log } = await floor(t, [card({ status: 'todo' })]);
   const server = new HookServer(hive, () => null, () => ({ notifications: false }));
@@ -555,4 +521,12 @@ test('review r4: two quiet standups with the same sweep and a Camp restart betwe
   assert.equal(stale.acks, 1);
   assert.deepEqual(stale.mailed, [], 'stale leftovers alone mail nothing');
   assert.equal(hive.bossDigest().length, 1);
+});
+
+test('the Boss nudge carries no FYI digest block, only the ids it must work', () => {
+  const text = inboxNudgeText(['m1'], 'boss', false, ['restarted w1', 'Related card changed: x']);
+  assert.doesNotMatch(text, /FYI/);
+  assert.doesNotMatch(text, /restarted w1/);
+  assert.match(text, /m1/);
+  assert.doesNotMatch(inboxNudgeText(['m1'], 'boss', true, ['a line']), /FYI|a line/);
 });

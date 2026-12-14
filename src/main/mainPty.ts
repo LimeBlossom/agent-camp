@@ -1,6 +1,7 @@
 // Pty teardown, exit handler and missions (split out of index.ts by card 4500)
 import { BrowserWindow, powerSaveBlocker } from 'electron';
 import type { Difficulty } from '../shared/difficulty';
+import type { ArchiveCause } from './archive-cause';
 import { rmSync } from 'node:fs';
 import { join, resolve, basename } from 'node:path';
 import { homedir } from 'node:os';
@@ -56,7 +57,7 @@ export function installPty(): void {
   // second time — a binary that's somehow still missing just spawns and exits normally.
   ptyManager.setExitHandler((id, exitCode, info) => {
     if (externalRestartQuitting) {
-      teardownPty(id, { dormant: true });
+      teardownPty(id, { dormant: true, caller: 'teardown-dormant:external-restart-exit', reason: 'PTY exited while Camp quits for an external restart' });
       return;
     }
     const exitingAgent = ptyToAgent.get(id);
@@ -102,7 +103,7 @@ export function installPty(): void {
       // Non-zero exit = install failed; leave its honest manual-fix message on screen.
       analytics.track('agent_install_finished', { provider, rung: pending.rung, outcome: 'install_failed' });
     }
-    teardownPty(id, { exited: true });
+    teardownPty(id, { exited: true, caller: 'pty-exit', reason: 'PTY exited on its own' });
   });
 }
 // Enterprise Knowledge Graph — file-backed store + agent CLI (default OFF).
@@ -214,8 +215,8 @@ export const preservedWorktrees = new Map<string, PreservedWorktree>();
  * `dormant` (a close for a new card, a limit switch) marks the agent dormant instead of archived and leaves
  * its worktree on disk, the state an agent is in after an app quit.
  */
-export function teardownPty(id: string, opts: { dormant?: boolean; exited?: boolean } = {}): void {
-  if (externalRestartQuitting) opts = { dormant: true };
+export function teardownPty(id: string, opts: { dormant?: boolean; exited?: boolean; caller?: string; reason?: string } = {}): void {
+  if (externalRestartQuitting) opts = { dormant: true, caller: 'teardown-dormant:external-restart', reason: 'Camp is quitting for an external restart' };
   failedLimitSwitchPtys.delete(id);
   // Ephemeral-worker flag, read BEFORE the cleanup below deletes the entry. All
   // worker deaths (done-release, idle/token reap, manual stop, crash) funnel
@@ -228,6 +229,15 @@ export function teardownPty(id: string, opts: { dormant?: boolean; exited?: bool
   try { integrationBroker.revoke(id); } catch { /* best-effort */ }
   // 1) Archive the agent — retained + flagged; only live-PTY agents are active.
   const agentId = ptyToAgent.get(id);
+  // The archive gate reads the map BEFORE this PTY is unmapped: another live PTY for the same
+  // agent means this one was superseded and must not archive the agent (card 5570).
+  const supersededBy = agentId ? [...ptyToAgent].find(([pid, aid]) => aid === agentId && pid !== id)?.[0] : undefined;
+  const cause: ArchiveCause = {
+    caller: opts.caller ?? (opts.dormant ? 'teardown-dormant:unknown' : opts.exited ? 'pty-exit' : 'pty:kill'),
+    reason: opts.reason ?? (opts.dormant ? 'PTY parked dormant' : opts.exited ? 'PTY exited on its own' : 'PTY killed'),
+    ptyId: id,
+    ...(supersededBy ? { supersededBy } : {})
+  };
   if (agentId) {
     // Plain stop leaves background jobs running (B), marked orphaned so the
     // tile keeps showing them and the runaway guard tracks their ceiling (card 2339).
@@ -236,6 +246,7 @@ export function teardownPty(id: string, opts: { dormant?: boolean; exited?: bool
     // Drop watchdog state so a dead agent can't get nudged or leak its grace.
     try { workerWake.forget(agentId, id); } catch { /* best-effort */ }
     toolCalls.forget(agentId);
+    try { hive.forgetSession(agentId); } catch { /* best-effort */ }
     checkRestartPending();
     // Drop breaker state so a dead agent can't leak/zombie a tripped level.
     try { breaker.forget(agentId); } catch { /* best-effort */ }
@@ -256,8 +267,8 @@ export function teardownPty(id: string, opts: { dormant?: boolean; exited?: bool
     refusalTerminals.get(id)?.dispose();
     refusalTerminals.delete(id);
     if (hive.enabled()) {
-      if (opts.dormant) hive.setDormancy({ dormant: [agentId], archived: [] });
-      else try { opts.exited ? hive.archiveOnExit(agentId) : hive.setArchived(agentId, true); } catch (e) { console.error('[hive] setArchived failed:', e); }
+      if (opts.dormant) hive.setDormancy({ dormant: [agentId], archived: [] }, cause);
+      else try { opts.exited ? hive.archiveOnExit(agentId, cause) : hive.setArchived(agentId, true, cause); } catch (e) { console.error('[hive] setArchived failed:', e); }
     }
     // The floor follows main: a session ended the dormant way leaves it for the
     // restorable list, so its next card or mail wakes it.

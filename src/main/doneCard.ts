@@ -6,6 +6,8 @@ export interface DoneMessageText {
   conversation?: unknown;
   /** The typed card id a done carries (outbox field cardId). Preferred over any text. */
   cardId?: unknown;
+  /** True on a harness copy of an accepted done (review-accepted-<card>.json): bound to its typed card, never re-bound (card 3093). */
+  replay?: unknown;
 }
 
 /** How a done reached its card. 'typed': the done's cardId. 'named': a card id in the subject or the
@@ -161,7 +163,9 @@ export function resolveDoneCard(sender: string, msg: DoneMessageText, tasks: rea
   const typed = doneTypedCardId(msg);
   if (typed !== undefined) {
     const card = mine.find((t) => t.id === typed);
-    return card ? bind(card, 'typed') : refuse(`cardId ${typed} is not one of ${sender}'s cards`);
+    if (!card) return refuse(`cardId ${typed} is not one of ${sender}'s cards`);
+    if (isRaw(msg) && msg.replay === true) return { card, via: 'typed' };
+    return bind(card, 'typed');
   }
   const explicit = explicitDoneCards(msg, mine);
   if (explicit.length === 1) return bind(explicit[0], 'named');

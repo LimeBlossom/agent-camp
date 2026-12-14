@@ -7,7 +7,7 @@
  */
 import { balanceEngines, describeReading, getEngineThresholds, LOCKOUT_TIE_MS, minutesUntil, type Candidate, type EngineReadings, type EngineThresholds } from './engineChoice';
 import { entryLabel, sameEntry, type AgentModelEntry } from '../shared/modelEntry';
-import { HARD_MODEL_WAIT, type AgentWalk, type Escalation, type Tier } from '../shared/modelTiers';
+import { defaultTierFor, HARD_MODEL_WAIT, TIERS, type AgentWalk, type Escalation, type Tier } from '../shared/modelTiers';
 import { isLocalModel } from './localEngine';
 import { describeReservation, reservationCovers } from '../shared/reservations';
 import type { PinSource } from './modelSwitch';
@@ -74,6 +74,16 @@ function groupsOf(groups: readonly string[]): Array<{ group: string; idx: number
   return out;
 }
 
+/** The escalated tier when the card's walk is escalated above the pin's own tier: the pin
+ *  is then set aside for this start (it stays in place for later, non-escalated ones). */
+export function pinOutrankedBy(walk: AgentWalk, pin: AgentModelEntry): Tier | undefined {
+  if (!walk.escalated) return undefined;
+  const to = walk.escalated.tier ?? 'top';
+  const at = walk.walk.find((w) => sameEntry(w.entry, pin));
+  const own = at?.tier ?? defaultTierFor(pin.model);
+  return TIERS.indexOf(to) < TIERS.indexOf(own) ? to : undefined;
+}
+
 /** A persistent agent's fresh-start pick. In order: a usable pin; the first group
  *  (reserved entries, then each walked tier) whose balancer finds room, with a measured
  *  headroom comparison for the configured Medium-to-Sol fallback; when every entry
@@ -95,7 +105,9 @@ export function pickAgentEntry(input: TierPickInput): TierPick {
     }
     pinNote.push(`card engine ${entryLabel(input.cardEngine)} ignored: blocked`);
   }
-  if (input.pin) {
+  const outranked = input.pin ? pinOutrankedBy(walk, input.pin) : undefined;
+  if (input.pin && outranked) pinNote.push(`pin ${entryLabel(input.pin)}${src} ignored: card escalated to ${outranked}`);
+  else if (input.pin) {
     const reservedBy = walk.reservedAway.find((r) => reservationCovers(r, input.pin!));
     const onHardWalk = walk.difficulty === 'hard' ? hardStepEntry(walk, input.pin) : undefined;
     if (reservedBy) pinNote.push(`pin ${entryLabel(input.pin)}${src} ignored: ${describeReservation(reservedBy)}`);

@@ -87,7 +87,7 @@ test('fresh session difficulty follows the next card, including priority and doi
   let ledger = [card('easy-first', 'todo', { priority: 'high', difficulty: 'easy' }), card('hard-later', 'todo', { priority: 'low', difficulty: 'hard' })];
   const { cardWalkFields } = loadTs('src/shared/modelTiers.ts');
   const { sessionCards } = loadTs('src/shared/dormantWake.ts');
-  const ctx = { openCards, cardWalkFields, sessionCards, tasksOf: x => x, hive: { tasks: () => ledger, inbox: () => [] } };
+  const ctx = { openCards, cardWalkFields, sessionCards, tasksOf: x => x, hive: { sessionCard: (id) => sessionCards(id, ledger, [])[0] } };
   vm.createContext(ctx);
   vm.runInContext(ts.transpileModule(fn, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
   assert.equal(ctx.cardDifficulty('bulb'), 'easy');

@@ -4,6 +4,7 @@ import { installMainProfiler } from './mainProfiler';
 import { app, ipcMain, nativeImage } from 'electron';
 import { CampBuildQueue } from './campBuildQueue';
 import { readCampRestartArgs, readCampBuildSha, recordCampRestartStartup } from './campRestart';
+import { checkOrphanLaunchers } from './campLauncherOrphans';
 import { clearRestartPendingAtStart } from './restartPending';
 import { pressEnterUntilSubmitted, SUBMIT_CONFIRM_MS } from '../shared/promptSubmit';
 import { hiveScratchRoot, mergeRepos, campRepo } from './workspacePaths';
@@ -176,6 +177,7 @@ export function installServices(): void {
     patchCard: (id, fields) => { hive.patchTask(id, fields as never, { actor: 'harness' }); },
     sendBack: (cardId, agentId, subject, body) => hive.sendDesignBack(cardId, agentId, subject, body),
     fileFollowUp: (cardId, findings) => hive.followUpFromDesignReview(cardId, findings),
+    holdForBoss: (cardId, round, findings) => hive.holdDesignForBoss(cardId, round, findings),
     advance: (agentId, cardId, from, to) => stepBoundary.onStepAdvance(agentId, cardId, from, to),
     tell: (agentId, _cardId, text) => { hive.send({ to: agentId, act: 'inform', subject: 'Design review did not run', body: text, requires_reply: false }, 'harness'); },
     notifyBoss: (subject, body) => { hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false }, 'design-review'); },
@@ -249,7 +251,7 @@ export function installServices(): void {
     rec.releasing = true;
     console.log(`[worker] manual stop requested for ${workerId}`);
     try { ptyManager.kill(workerId); } catch (e) { return { ok: false, error: String(e) }; }
-    teardownPty(workerId);
+    teardownPty(workerId, { caller: 'worker-reap:manual-stop', reason: 'manual stop' });
     return { ok: true };
   });
   campStartupRestart = readCampRestartArgs(process.argv.slice(1));
@@ -298,7 +300,7 @@ export let mergeReviewer!: MergeReviewer;
 export let designReview!: ReturnType<typeof createDesignReview>;
 export function startCreditsJobBroker(): void {
   if (liveTimers.creditsJobTimer || !hive.enabled()) return;
-  armLive(liveTimers, 'creditsJobTimer', () => { void creditsJobBroker.tick(); void mergeReviewer.tickReport(); hive.retryUnrunnableReviews(); void designReview.retryNoEngine(((hive.tasks() as { tasks?: unknown[] }).tasks ?? []), designEngineUp).catch((e) => console.error('[design-review retry]', e)); });
+  armLive(liveTimers, 'creditsJobTimer', () => { void creditsJobBroker.tick(); void mergeReviewer.tickReport(); hive.retryUnrunnableReviews(); void hive.retryInfraHolds().catch((e) => console.error('[merge infra hold retry]', e)); void designReview.retryNoEngine(((hive.tasks() as { tasks?: unknown[] }).tasks ?? []), designEngineUp).catch((e) => console.error('[design-review retry]', e)); });
   // Card 2441: a done waiting on its merge review or a replayed accept when the app stopped picks up again.
   void hive.resumeReviewWaits();
   void designReview.resumePending(((hive.tasks() as { tasks?: unknown[] }).tasks ?? [])).catch((e) => console.error('[design-review resume]', e));
@@ -405,6 +407,7 @@ export function logCampStartup(restart?: typeof campStartupRestart, windowId?: n
     log: (event) => hive.appendLog(event),
     mailBoss: mailCampBoss
   });
+  checkOrphanLaunchers((event) => hive.appendLog(event));
   const modelWarnings = modelCatalogWarnings(readConfig());
   if (modelWarnings.length) hive.appendLog({ kind: 'model-catalog-warning', warnings: modelWarnings });
   if (restart || externalStartupToken) hive.flushWritesSync();

@@ -1,6 +1,6 @@
 // HiveManager: pool cards (setPool*, requeue, reclaim, claimPoolTask).
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
-import { type PoolCard, doneAwaitsBoss, needsChosenWorker, poolNeeds } from '../shared/poolCard';
+import { type PoolCard, doneAwaitsBoss, needsChosenWorker, poolNeeds, poolWorkError } from '../shared/poolCard';
 import { type PoolState, planPoolClaim, workerHasBusyCards } from './poolAssignment';
 import { type TaskLike, isBlockedByDeps } from '../shared/taskDeps';
 import { cardSteps } from '../shared/cardSteps';
@@ -158,6 +158,8 @@ export function requeuePoolCard(this: HiveManager, cardId: string, note: string,
     review: undefined,
     ...(notes ? { notes } : {})
   } as HiveTask;
+  // The pool never claims such a card, so re-queueing it would leave it unowned in todo for good; the caller keeps it with its worker.
+  if (poolWorkError(nextCard as PoolCard)) return false;
   const next = tasks.slice();
   next[idx] = nextCard;
   return this.writeTasks(next);
@@ -324,11 +326,17 @@ export async function settleStalePassedReviews(this: HiveManager): Promise<void>
 
 /** The repo and integration branch a card merges into now; a card of no known repo kind keeps its reviewed ones. */
 export function passedReviewTarget(this: HiveManager, card: SweepCard): { repo: string; target: string } {
-    const kind = resolveRepoKind(card as never, '');
-    const repo = kind ? this.ffMergeDeps?.repos?.[kind] : undefined;
-    if (kind && repo) return { repo, target: targetBranch(kind) };
+    const deps = this.ffRepoDeps();
+    const kind = resolveRepoKind(card as never, '', null, deps?.repos);
+    const repo = kind ? deps?.repos?.[kind] : undefined;
+    const target = kind ? targetBranch(kind, deps?.bases) : '';
+    if (kind && repo) return target ? { repo, target } : { repo: '', target: '' };
+    // Only a card of no project keeps its reviewed repo, and only while that repo is still a live merge repo.
     const rp = (card.reviewPassed ?? {}) as Partial<ReviewPassed>;
-    return { repo: typeof rp.repo === 'string' ? rp.repo : '', target: typeof rp.target === 'string' ? rp.target : '' };
+    const project = typeof (card as { project?: unknown }).project === 'string' ? String((card as { project?: unknown }).project).trim() : '';
+    const live = Object.values(deps?.repos ?? {}).filter((r): r is string => typeof r === 'string' && !!r);
+    if (!project && typeof rp.repo === 'string' && live.includes(rp.repo)) return { repo: rp.repo, target: typeof rp.target === 'string' ? rp.target : '' };
+    return { repo: '', target: '' };
   }
 
 

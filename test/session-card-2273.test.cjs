@@ -41,12 +41,7 @@ test('the floor shows the session card while the agent works', () => {
   assert.equal(cardTagsFor(tasks, [{ id: 'cha', status: 'working', sessionCardId: 'camp-chrome' }]).cha.ids[0], 'camp-chrome');
 });
 
-test('model pick (index.ts sessionCard -> sessionCards with inbox) picks the mailed card like the prompt', () => {
-  const src = indexSource();
-  const fnStart = src.indexOf('function sessionCard(');
-  const fnBody = src.slice(fnStart, src.indexOf('\n}', fnStart));
-  assert.match(fnBody, /sessionCards\(.*hive\.inbox\(agentId\)/, 'index.ts sessionCard passes inbox into sessionCards');
-
+test('model pick reads its difficulty from the mailed card (the pick itself is driven in session-card-2312)', () => {
   const tasks = ledger();
   const mail = [{ id: 'm1', from: 'god', to: 'cha', act: 'request', subject: 'Work on camp-chrome' }];
   const pickedCards = [];

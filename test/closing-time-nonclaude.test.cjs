@@ -158,7 +158,7 @@ test('the real excuses still apply to non-Claude workers: no live process, quota
 
 test('an archived non-Claude worker is not waited on', async (t) => {
   const { ct, hive, getConcluded } = await createRig(t);
-  hive.setDormancy({ dormant: [], archived: ['codex-worker'] });
+  hive.setDormancy({ dormant: [], archived: ['codex-worker'] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' });
   assert.equal(hive.registry().agents['codex-worker'].archived, true);
   ct.start();
   ct.onRouted({ from: 'claude-worker', subject: 'WRAP-UP-ACK' }, ['boss']);

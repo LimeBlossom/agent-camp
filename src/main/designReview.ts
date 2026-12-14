@@ -8,7 +8,7 @@ import { parseReview } from './mergeReview';
 import { NO_REVIEW_ENGINE } from './subscriptionReview';
 import { branchChangedFiles } from './approvedMerge';
 import { cardSteps, currentStep, type CurrentStep } from '../shared/cardSteps';
-import type { DesignRow } from '../shared/designTable';
+import { withoutDesignTables, type DesignRow } from '../shared/designTable';
 
 type Raw = Record<string, unknown>;
 const isRaw = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -16,7 +16,7 @@ const isRaw = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.i
 /** Card 3437: `round` counts the reviews of this design (1 when absent, as stored before 3437); priorFindings and
  *  priorRows are the previous round's, so the reviewer can tell a gap it could have seen from one on a new row.
  *  followUp names the card the harness filed for findings outside this card's scope. */
-export interface DesignReviewState { state: 'pending' | 'passed' | 'blocking' | 'failed'; step: number; rows: DesignRow[]; summary?: string; requestedAt: string; at?: string; findings?: string[]; reason?: string; round?: number; priorFindings?: string[]; priorRows?: DesignRow[]; followUp?: string; noEngine?: boolean }
+export interface DesignReviewState { state: 'pending' | 'passed' | 'blocking' | 'failed'; step: number; rows: DesignRow[]; summary?: string; requestedAt: string; at?: string; findings?: string[]; reason?: string; round?: number; priorFindings?: string[]; priorRows?: DesignRow[]; followUp?: string; noEngine?: boolean; held?: boolean }
 export interface DesignReviewJob { cardId: string; prompt: string; brief: string; rows: DesignRow[] }
 
 export interface DesignReviewDeps {
@@ -32,13 +32,20 @@ export interface DesignReviewDeps {
   ledger: (row: Raw) => void;
   /** Files one follow-up card holding the findings outside this card's scope. */
   fileFollowUp: (cardId: string, findings: string[]) => { ok: boolean; cardId?: string; reason?: string };
+  /** Parks the card for the Boss instead of another send-back (DESIGN_REVIEW_ROUND_CAP). */
+  holdForBoss: (cardId: string, round: number, findings: string[]) => void;
 }
 
 /** Card 3437: the last round in which a "new" finding (on a row or path the previous table did not have) still
  *  sends the design back; from the next round it goes to the follow-up card, so the review converges. */
 export const DESIGN_NEW_SCOPE_LAST_ROUND = 2;
 
+/** The round from which a still-blocking design goes to the Boss instead of back to the worker: "fix" findings have no
+ *  bound of their own, and card 1183 ran 27 rounds in 67 minutes. A Boss rework allows one more round. */
+export const DESIGN_REVIEW_ROUND_CAP = 5;
+
 const BRIEF_CAP_CHARS = 20_000;
+const BRIEF_TABLE_MARKER = '(a revision of the design table; the Table above is the current one)';
 const FINDINGS_SHOWN = 10;
 
 const tableOf = (rows: readonly DesignRow[]): string =>
@@ -52,10 +59,11 @@ export function designReviewPrompt(cardId: string, brief: string, rows: readonly
   ] : [];
   return [
     `Review the design table of card ${cardId} before any test is written (round ${round} of this design's review). The card adds stored state or a lifecycle path; the table lists each state it stores, every path that reads or clears it, and the test that will cover that path.`,
-    'Judge the rows against the paths the fix changes. Blocking findings: a missing path (a way the state is set, read or cleared that has no row, especially the declined, failed, escalated, reassigned, closed and infra-unknown paths, and a Camp restart); state that can outlive what it was computed for (a stored value still trusted after the input it was computed from changed); a path with no test, or a test name that would not exercise the path.',
-    'Wording, naming and rows that are fine are not findings. The working directory may hold no code; judge the table and the brief.',
+    'Judge the rows against the paths the fix changes. Blocking findings: a missing path (a way the state is set, read or cleared that has no row, such as a declined, failed, escalated, reassigned or closed card, infra-unknown, or a Camp restart); state that can outlive what it was computed for (a stored value still trusted after the input it was computed from changed); a path with no test, or a test name that would not exercise the path.',
+    `Every blocking finding needs a "scenario" field: the concrete state or order of events, and the wrong outcome the planned design gives in it (a card left stuck, mail or a merge lost, a stale value trusted, a broken path whose test still passes). A finding you cannot give that scenario for is a nit: leave it out. Camp drops a blocking finding with no scenario.`,
+    'Not findings: wording, naming, table formatting, a row that looks cut off in the brief (the Table below is the one under review), asking for one test per status or per interleaving when one named test already exercises the path, and rows that are fine. The working directory may hold no code; judge the table and the brief.',
     `Give every finding a "scope" field: "fix" for a gap on a path the fix changes that the previous round's table already had (or any gap in round 1 that is not outside); "new" for a gap on a row or path the previous round's table did not have; "outside" for a path the card's fix does not change. Outside findings, and new ones after round ${DESIGN_NEW_SCOPE_LAST_ROUND}, go to a follow-up card instead of back to the worker.`,
-    '', 'Table:', tableOf(rows), ...previous, '', 'Card brief:', brief.slice(0, BRIEF_CAP_CHARS),
+    '', 'Table:', tableOf(rows), ...previous, '', 'Card brief:', withoutDesignTables(brief, BRIEF_TABLE_MARKER).slice(0, BRIEF_CAP_CHARS),
   ].join('\n');
 }
 
@@ -116,22 +124,31 @@ export function createDesignReview(deps: DesignReviewDeps) {
       return;
     }
     const round = dr.round ?? 1;
-    const blockingItems = parsed.items.filter((i) => i.severity === 'blocking');
+    // The no-nitpick bar: a blocking finding that names no failing scenario sends nothing back.
+    const nits = parsed.items.filter((i) => i.severity === 'blocking' && !i.scenario && !i.malformed).length;
+    const blockingItems = parsed.items.filter((i) => i.severity === 'blocking' && (i.scenario || i.malformed));
     const deferred = (i: { scope?: string }) => i.scope === 'outside' || (i.scope === 'new' && round > DESIGN_NEW_SCOPE_LAST_ROUND);
     const blocking = blockingItems.filter((i) => !deferred(i)).map((i) => i.text);
+    const shown = blockingItems.filter((i) => !deferred(i)).map((i) => (i.scenario ? `${i.text} (scenario: ${i.scenario})` : i.text));
     const toFollow = blockingItems.filter(deferred).map((i) => i.text);
     const followUp = toFollow.length ? fileFollowUp(cardId, toFollow) : undefined;
     const withFollow = followUp ? { followUp } : {};
+    if (blocking.length && round >= DESIGN_REVIEW_ROUND_CAP) {
+      deps.patchCard(cardId, { designReview: { ...dr, state: 'blocking', at, findings: blocking, ...withFollow, held: true } });
+      deps.holdForBoss(cardId, round, blocking);
+      deps.ledger({ kind: 'design-review', card: cardId, state: 'blocking', ...(nits ? { nitsDropped: nits } : {}), findings: blocking.length, held: true, round });
+      return;
+    }
     if (blocking.length) {
       deps.patchCard(cardId, { designReview: { ...dr, state: 'blocking', at, findings: blocking, ...withFollow } });
       const subject = `Design review: ${cardId} needs changes`;
-      const body = `Camp's design review found gaps in the design table of ${cardId}. Fix the table in the brief (briefAppend a revised State | Path | Test table), then send the design stepDone again:\n${blocking.slice(0, FINDINGS_SHOWN).map((t, i) => `${i + 1}. ${t}`).join('\n')}${followUp ? `\nFindings outside this card's scope went to follow-up card ${followUp}; add no rows for them.` : ''}`;
+      const body = `Camp's design review found gaps in the design table of ${cardId}. Fix the table in the brief (briefAppend a revised State | Path | Test table), then send the design stepDone again:\n${shown.slice(0, FINDINGS_SHOWN).map((t, i) => `${i + 1}. ${t}`).join('\n')}${followUp ? `\nFindings outside this card's scope went to follow-up card ${followUp}; add no rows for them.` : ''}`;
       const sent = deps.sendBack(cardId, assignee, subject, body);
       if (!sent.ok) {
         deps.patchCard(cardId, { designReview: { ...dr, state: 'blocking', at, findings: blocking, ...withFollow, reason: `send-back refused: ${sent.reason ?? 'unknown'}` } });
         deps.notifyBoss(`Design review send-back refused on ${cardId}`, `The design review of ${cardId} has blocking findings, but sending the step back to ${assignee} was refused (${sent.reason ?? 'unknown'}), so nothing moves the card:\n${blocking.slice(0, FINDINGS_SHOWN).join('\n')}`);
       }
-      deps.ledger({ kind: 'design-review', card: cardId, state: 'blocking', findings: blocking.length, sentBack: sent.ok });
+      deps.ledger({ kind: 'design-review', card: cardId, state: 'blocking', ...(nits ? { nitsDropped: nits } : {}), findings: blocking.length, sentBack: sent.ok });
       return;
     }
     const before = cur;
@@ -141,7 +158,7 @@ export function createDesignReview(deps: DesignReviewDeps) {
     const stepsDone = [...prior, { step: dr.step, title: step?.title ?? 'design', ...(step?.kind ? { kind: step.kind } : {}), summary: dr.summary ?? 'design table reviewed', by: 'harness', at }];
     const from = currentStep(before);
     deps.patchCard(cardId, { designReview: { ...dr, state: 'passed', at, ...withFollow }, stepsDone });
-    deps.ledger({ kind: 'design-review', card: cardId, state: 'passed', ...withFollow });
+    deps.ledger({ kind: 'design-review', card: cardId, state: 'passed', ...(nits ? { nitsDropped: nits } : {}), ...withFollow });
     const after = deps.card(cardId) ?? { ...before, stepsDone };
     const to = currentStep(after);
     if (to.number !== from.number) await deps.advance(assignee, cardId, from, to);

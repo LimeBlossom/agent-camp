@@ -29,7 +29,9 @@ const FINDINGS_SCHEMA = { type: 'object', additionalProperties: false, required:
   type: 'object', additionalProperties: false, required: ['severity', 'text'],
   properties: { severity: { enum: ['blocking', 'non-blocking'] }, text: { type: 'string' },
     // Card 3437: a design review tags each finding's scope (see designReviewPrompt); a merge review leaves it out.
-    scope: { enum: ['fix', 'new', 'outside'] } } } } } };
+    scope: { enum: ['fix', 'new', 'outside'] },
+    // A design review's blocking finding names the state and the wrong outcome; one without it is dropped as a nit.
+    scenario: { type: 'string' } } } } } };
 const diffPrompt = 'Review the change in .merge-review/COMMIT.diff. The working directory contains only changed files present at the merged head. ' +
   '.merge-review/CHANGED_FILES.txt lists changed paths, including deleted paths that have no file to read. ' +
   'Read every available changed file for context, then output your findings and a one-line verdict. ' +

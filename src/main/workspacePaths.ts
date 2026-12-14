@@ -9,7 +9,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { expandTilde } from './fs';
-import { projectEntry, PROJECTS_FILE } from './projects';
+import { projectEntries, projectEntry, PROJECTS_FILE } from './projects';
 
 type Env = Record<string, string | undefined>;
 
@@ -66,6 +66,64 @@ export function mergeRepos(hiveRoot: string | null | undefined): Record<MergeKin
   return repos;
 }
 
+/** Project names (normalised) that route to a legacy merge kind: a non-legacy projects.json entry named like one is refused. */
+const LEGACY_MERGE_NAMES = new Set(['gt', 'hoho', 'camp', 'wwr', 'gravitytactics', 'wheneverwerise', 'hoverboardhostile', 'spheresurvivors', 'pokecamp', 'munderdifflin']);
+
+/** Lowercase letters and digits only: how a card project is matched to a projects.json entry name. */
+export const normProjectName = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+export interface MergeProjects {
+  /** Merge kind -> repo: GT/HoHo/Camp for the three legacy entries, else the entry's trimmed name. Null repos are absent. */
+  repos: Record<string, string>;
+  /** Merge kind -> the base branch projects.json names; a kind with no base has no key. */
+  bases: Record<string, string>;
+  /** Entries refused as merge targets, each naming the entry and why. */
+  problems: string[];
+}
+
+/** Every projects.json project with a repo as a merge target (card 1240), so a project cannot be half-registered. A
+ *  non-legacy entry is refused (into problems) when its name normalises to a legacy kind or alias, to another entry's
+ *  name, or when its repo is another entry's repo: a refused project merges nowhere rather than into another's repo. */
+export function mergeProjects(hiveRoot: string | null | undefined): MergeProjects {
+  const out: MergeProjects = { repos: {}, bases: {}, problems: [] };
+  if (!hiveRoot) return out;
+  const legacyNames = new Set<string>(Object.values(MERGE_KIND_PROJECT));
+  for (const kind of Object.keys(MERGE_KIND_PROJECT) as MergeKind[]) {
+    const read = projectEntry(hiveRoot, MERGE_KIND_PROJECT[kind]);
+    if (!read.ok || !read.entry.repo) continue;
+    out.repos[kind] = read.entry.repo;
+    if (read.entry.base) out.bases[kind] = read.entry.base;
+  }
+  const derived = projectEntries(hiveRoot).filter((e) => !legacyNames.has(e.name) && !!e.repo);
+  const byNorm = new Map<string, number>();
+  for (const e of derived) byNorm.set(normProjectName(e.name), (byNorm.get(normProjectName(e.name)) ?? 0) + 1);
+  const kept = derived.filter((e) => {
+    const n = normProjectName(e.name);
+    if (LEGACY_MERGE_NAMES.has(n)) { out.problems.push(`${PROJECTS_FILE} entry "${e.name}" is named like a legacy merge kind; rename it (it merges nowhere until then)`); return false; }
+    if ((byNorm.get(n) ?? 0) > 1) { out.problems.push(`${PROJECTS_FILE} entry "${e.name}" has the same normalised name as another entry; rename one (neither merges until then)`); return false; }
+    return true;
+  });
+  const pathOf = (p: string): string => resolve(p);
+  const legacyPaths = new Set(Object.values(out.repos).map(pathOf));
+  const pathCount = new Map<string, number>();
+  for (const e of kept) pathCount.set(pathOf(e.repo as string), (pathCount.get(pathOf(e.repo as string)) ?? 0) + 1);
+  for (const e of kept) {
+    const p = pathOf(e.repo as string);
+    if (legacyPaths.has(p) || (pathCount.get(p) ?? 0) > 1) {
+      out.problems.push(`${PROJECTS_FILE} entry "${e.name}" shares its repo ${e.repo} with another entry; give each project its own repo (it merges nowhere until then)`);
+      continue;
+    }
+    out.repos[e.name] = e.repo as string;
+    if (e.base) out.bases[e.name] = e.base;
+  }
+  return out;
+}
+
+/** The projects.json entry name a merge kind lands in: the legacy entry for GT/HoHo/Camp, else the kind itself. */
+export function projectForKind(kind: string): string {
+  return (MERGE_KIND_PROJECT as Record<string, string>)[kind] ?? kind;
+}
+
 /** The Camp repo the build queue and model catalog read: the PokeCamp entry in projects.json, '' when it is missing. */
 export function campRepo(hiveRoot: string | null | undefined): string {
   return mergeRepos(hiveRoot).Camp;
@@ -73,9 +131,9 @@ export function campRepo(hiveRoot: string | null | undefined): string {
 
 /** Why `kind` cannot merge into the `repo` its projects.json entry names (it is not on disk), or null. No repo ('')
  *  is no problem: a null repo is a project without one, so there is nothing to merge into. */
-export function mergeRepoProblem(kind: MergeKind, repo: string): string | null {
+export function mergeRepoProblem(kind: string, repo: string): string | null {
   if (!repo || existsSync(repo)) return null;
-  return `the ${MERGE_KIND_PROJECT[kind]} repo ${repo} named in ${PROJECTS_FILE} does not exist on disk`;
+  return `the ${projectForKind(kind)} repo ${repo} named in ${PROJECTS_FILE} does not exist on disk`;
 }
 
 /** Top-level folders where agents must not leave files (they belong in

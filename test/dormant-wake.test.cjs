@@ -131,7 +131,7 @@ test('a dormant agent gets direct mail on disk, no broadcast unless opted in, an
   await hive.ensureAgent({ id: 'god', name: 'Pikachu', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'pam', name: 'Pam', provider: 'claude', cwd: home });
 
-  hive.setDormancy({ dormant: ['pam'], archived: [] });
+  hive.setDormancy({ dormant: ['pam'], archived: [] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' });
   assert.equal(hive.registry().agents.pam.dormant, true);
   assert.equal(hive.registry().agents.pam.archived, false);
 
@@ -161,8 +161,8 @@ test('a dormant agent gets direct mail on disk, no broadcast unless opted in, an
   await hive.ensureAgent({ id: 'pam', name: 'Pam', provider: 'claude', cwd: home });
   assert.equal(hive.registry().agents.pam.dormant, false, 'a spawn clears dormant');
 
-  hive.setDormancy({ dormant: ['pam'], archived: [] });
-  hive.setArchived('pam', true);
+  hive.setDormancy({ dormant: ['pam'], archived: [] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' });
+  hive.setArchived('pam', true, { caller: 'card-close', reason: 'test fixture' });
   assert.equal(hive.registry().agents.pam.dormant, false, 'archiving clears dormant');
   assert.equal(hive.registry().agents.pam.archived, true);
 });

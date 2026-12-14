@@ -16,8 +16,8 @@ export function pickSubscriptionEngine(find: (name: string) => string | null): S
 }
 
 const SYSTEM = 'You are a careful design reviewer. You can only read files in the working directory. Report real defects only. ' +
-  'End your answer with ONE fenced json block, exactly this shape: {"findings":[{"severity":"blocking","text":"what is wrong","scope":"fix"}]}. ' +
-  'severity is "blocking" or "non-blocking"; scope is "fix", "new" or "outside" as the task says. With nothing to report, emit {"findings":[]}.';
+  'End your answer with ONE fenced json block, exactly this shape: {"findings":[{"severity":"blocking","text":"what is wrong","scope":"fix","scenario":"the state or order of events, and the wrong outcome"}]}. ' +
+  'severity is "blocking" or "non-blocking"; scope is "fix", "new" or "outside" as the task says; a blocking finding with no scenario is dropped as a nit. With nothing to report, emit {"findings":[]}.';
 
 /** The last fenced json block of a reply, as a findings object; undefined when it has none or it does not parse. */
 export function findingsOf(text: string): { findings: unknown[] } | undefined {

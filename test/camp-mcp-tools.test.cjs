@@ -818,7 +818,6 @@ test('CAMP_MCP_TOOLS exposes every tool with correct schemas', () => {
     'floor',
     'merge',
     'merge_preflight',
-    'swap_screenshots',
     'unarchive_agent',
     'who',
     'restart_agent',

@@ -92,6 +92,6 @@ test('main ends parked sessions dormant while the switch is on', () => {
   const body = src.slice(at, src.indexOf('const RESTART_PENDING_CHECK_MS', at));
   assert.match(body, /quietMs/);
   const park = src.slice(src.indexOf('function parkQuietSessions'), src.indexOf('const RESTART_PENDING_CHECK_MS'));
-  assert.match(park, /teardownPty\(\w+, \{ dormant: true \}\)/);
+  assert.match(park, /teardownPty\(\w+, \{ dormant: true, [^}]*\}\)/);
   assert.match(park, /restart-pending-parked/);
 });

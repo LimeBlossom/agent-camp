@@ -32,6 +32,10 @@ test('a worker prompt carries the three visual-check tiers', (t) => {
   assert.match(line, /your own stills\/videos.*crop tight for phone.*final paths in your done/);
 });
 
+test('the Boss prompt says shots are worker-checked and opened only for the ASK', (t) => {
+  assert.match(prompt(t, { id: 'god', name: 'Boss', isGod: true }), /Embed worker-checked screenshots or videos, opened only for the ASK/);
+});
+
 test('the Boss and the prep assistant prompts do not carry it', (t) => {
   assert.doesNotMatch(prompt(t, { id: 'god', name: 'Boss', isGod: true }), /VISUAL CHECKS/);
   assert.doesNotMatch(prompt(t, { id: 'prep', name: 'Prep', isAssistant: true }), /VISUAL CHECKS/);

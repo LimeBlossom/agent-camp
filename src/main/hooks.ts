@@ -721,7 +721,10 @@ export class HookServer {
         const studio = await runStudioHooks('PostToolUse', p, this.studioHookOptions);
         if (studio?.additionalContext) studioPostContext = studio.additionalContext;
       } else if (!this.hive.isGod(agentId)) {
-        updatedToolOutput = excerptToolOutput(p, { fallbackDir: join(tmpdir(), TOOL_OUTPUT_DIR, agentId.replace(/[^A-Za-z0-9_-]/g, '_')) });
+        const safeId = agentId.replace(/[^A-Za-z0-9_-]/g, '_');
+        // The jail binds <scratchRoot>/<agentId> writable and mounts a tmpfs /tmp, so the spill goes there to be readable (card 1147).
+        const own = join(hiveScratchRoot(), safeId);
+        updatedToolOutput = excerptToolOutput(p, { fallbackDir: join(tmpdir(), TOOL_OUTPUT_DIR, safeId), ...(existsSync(own) ? { dir: join(own, TOOL_OUTPUT_DIR) } : {}) });
       }
     }
     // Card 3986: a worker whose git write to a project's base was refused by the jail is told the merge tool is the route.

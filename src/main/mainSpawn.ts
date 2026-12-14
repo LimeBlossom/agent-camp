@@ -178,7 +178,7 @@ export function installSpawn(): void {
     // remove its isolated worktree, drop the maps). teardownPty is idempotent, so
     // node-pty firing onExit once the child actually dies is a harmless no-op.
     const res = ptyManager.kill(id);
-    teardownPty(id);
+    teardownPty(id, { caller: 'pty:kill', reason: 'pty:kill requested' });
     return res;
   });
   ipcMain.handle('pty:list', () => ptyManager.list());
@@ -659,7 +659,7 @@ export async function spawnAgentCoreRaw(opts: AgentSpawnOptions, owner: Electron
     release();
     if (opts.poolClaimId && opts.hive && !ptyForAgent(opts.hive.id)) {
       const id = opts.hive.id;
-      restoreDormancyAfterRefusedSpawn({ pooled: true, id, hasPty: false, agent: hive.registry().agents[id], restorable: roster.read()?.restorable, setDormancy: (r) => hive.setDormancy(r) });
+      restoreDormancyAfterRefusedSpawn({ pooled: true, id, hasPty: false, agent: hive.registry().agents[id], restorable: roster.read()?.restorable, setDormancy: (r) => hive.setDormancy(r, { caller: 'spawn-refused:restore', reason: 'spawn refused; restoring dormant state' }) });
       syncDormancyWithRoster(false);
     }
     checkRestartPending();

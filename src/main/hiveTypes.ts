@@ -80,6 +80,9 @@ export interface HiveMessage {
   cardId?: string;
   /** How the harness bound a done it stamped with `cardId` (the worker typed none), for the held-merge mail (card 2398). */
   cardBoundBy?: 'named' | 'wake' | 'sole';
+  /** A harness copy of an accepted done (outbox review-accepted-<card>.json, written by replayReviewedDone). It is bound to
+   *  the card it names and never re-bound to the session's card (card 3093). */
+  replay?: true;
   /** A card-proposals mail's typed proposal file name: what create_card takes as fromProposal. */
   proposalFile?: string;
   /** Harness notices that require action or tracked recovery before filing. */
@@ -198,7 +201,7 @@ export interface HiveTask {
   /** Card 2441: the Boss exceptions already mailed for this card, one per key. */
   bossExceptions?: Array<{ kind: string; key: string; at: string }>;
   /** Typed Boss triage wait for legacy blocked cards with no other wait. */
-  bossTriage?: { at: string; reason?: string };
+  bossTriage?: { at: string; reason?: string; done?: { from: string; subject: string; body: string } };
   /** Typed broker wait: a Unity run or a request_job job of the assignee's holds this card (card 2493). */
   unityBroker?: unknown;
   /** Card 2493: results of long jobs filed for this card, newest last (shared/jobResults.ts). */
@@ -287,7 +290,7 @@ export interface HiveTask {
   /** Steps a worker finished with stepDone (taskPatch.ts); a tests step finishes with testsReady instead. */
   stepsDone?: Array<{ step: number; title: string; kind?: WorkKind; summary: string; by: string; at: string }>;
   /** Harness-owned: the tests-to-implementation checkpoint on this card (testsCheckpoint.ts). */
-  testsCheckpoint?: { state: 'asked' | 'done'; askedAt: string; resolvedAt?: string };
+  testsCheckpoint?: { state: 'asked' | 'done'; askedAt: string; resolvedAt?: string; /** The assignee it settled for: a reassigned card is unsettled for the new assignee (card 1183). */ assignee?: string };
   /** Short board project name ("WWR", "PokeCamp"); campTools VALID_PROJECTS. */
   project?: string;
   /** Files saved with the card, e.g. a hotkey snip's PNG, context and logs (snipCard.ts). */
@@ -315,6 +318,8 @@ export interface RegistryAgent extends AgentMeta {
    *  (not deleted) so its history/memory survive; only agents with a live PTY
    *  are 'active'. Broadcast fan-out + roster reads skip archived agents. */
   archived?: boolean;
+  /** Epoch ms of the last unarchive; a non-explicit archive within 60 s of it is refused (card 5570). Cleared by an archive or a respawn. */
+  unarchivedAt?: number;
   /** On the roster and restorable, but not spawned: app launch starts only the
    *  Boss, and the renderer spawns a dormant agent once it has work. Never set
    *  together with `archived`. Direct mail and broadcasts still land in its inbox;
@@ -420,11 +425,19 @@ export function noCodeDoneKey(done: { subject: string; body: string }): string {
 export const CAMP_SUITE_JOB_BOUND_MS = 30 * 60 * 1000;
 /** How many green suite verdicts suite-green.json keeps: several times the open accepted cards one restart replays. */
 export const SAVED_GREEN_SUITES_KEPT = 500;
+/** Branch tips a batch declined, kept so later batches leave them out until the branch moves. */
+export const BATCH_DECLINED_TIPS_KEPT = 500;
 /** One WWR gate run: Core fast and an EditMode Unity run on the candidate, and on a red candidate the base too. The
  *  EditMode run may also wait for a Unity broker slot, and the first run of a repo copies its Library once. */
 export const GT_SUITE_JOB_BOUND_MS = 90 * 60 * 1000;
 /** Batch verdicts kept for queued dones whose own job has not run yet. */
 export const GT_BATCH_VERDICT_MAX = 32;
+/** Gate runs one batch may spend bisecting before it leaves the rest to their own jobs: every merge in the serial lane waits on the batch. */
+export const CAMP_BATCH_RUNS_MAX = 12;
+/** How long a batch's head may sit in review while the dones its batch covered wait to land behind it (card 931). */
+export const BATCH_REVIEW_HOLD_MS = 20 * 60_000;
+/** Queue places kept per repo, target and branch, so a re-queued done goes back to its earlier place. */
+export const CAMP_SUITE_SEQ_KEPT = 500;
 /** How long a measured guard denial rate is reused before log.jsonl is read again. */
 export const CORE_RATES_TTL_MS = 3_600_000;
 /** Filesystem- and sort-safe timestamp, e.g. 2026-05-30T14-03-11-123Z. */
@@ -713,6 +726,9 @@ export type ReviewHeldDone = HeldDone & { cardId: string };
 /** The send-back count at which Camp's own review send-back moves the card up one model (Lime 2026-12-08). */
 export const REVIEW_ESCALATE_AT = 3;
 /** Card 2441: the reviewer's send-back count on one card that mails the Boss (once each). */
+/** Review cards one card may open at one head within REVIEW_LOOP_WINDOW_MS; the next is refused and the Boss is mailed once (card 5582). */
+export const REVIEW_LOOP_LIMIT = 5;
+export const REVIEW_LOOP_WINDOW_MS = 60 * 60 * 1000;
 export const REVIEW_SEND_BACK_BOSS_AT = 3;
 /** Send-backs from anyone but the Boss a card takes since the Boss last reworked it; the next one is held for the Boss (Lime 12-12). */
 export const REVIEW_SEND_BACK_CAP = 2;

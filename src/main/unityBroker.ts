@@ -22,17 +22,19 @@ import { isCardBlocked } from '../shared/waitingOn';
 import type { JobResult } from '../shared/jobResults';
 import {
   copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync,
-  statSync, lstatSync, writeFileSync, unlinkSync, openSync, closeSync, accessSync, readSync, rmdirSync,
-  constants as fsConstants, type Dirent
+  statSync, lstatSync, writeFileSync, unlinkSync, openSync, closeSync, accessSync, readSync,
+  constants as fsConstants
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
-import { execFile, execFileSync, spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { inUnityScope, unityGamingProperties } from './agentScope';
 import { expandTilde } from './fs';
 import { BUNDLED_MESSAGE_TEMPLATES, renderMessageTemplate } from './messageTemplates';
 import { UNITY_DISPLAY_HELPER } from './unityDisplayHelper';
 import { inReview } from './mergeNote';
+import { realAssetSource, makeMountPoints, removeMountPoints, gitignoredAssetMounts, orphanMetaReason, withIgnoredOrphanFolders, mirrorEmptyFolders, type GitignoredAssets, type AssetMount } from './unityAssetMounts';
+export * from './unityAssetMounts';
 
 export const UNITY_TIMEOUT_DEFAULT_SEC = 600;
 export const UNITY_TIMEOUT_MAX_SEC = 3600;
@@ -701,12 +703,20 @@ function pgidOf(stat: string): number | null {
 /** Why Unity cannot open this project right now, or null. Never touches the lock file. */
 export function projectBusyReason(projectReal: string, procs = listUnityProcesses()): string | null {
   const holder = procs.find((p) => p.projectPath === projectReal);
-  if (holder) return `Unity (pid ${holder.pid}) already has ${projectReal} open`;
+  if (holder) return `Unity (pid ${holder.pid}) already has ${projectReal} open (holds ${join(projectReal, 'Temp', 'UnityLockfile')})`;
   // A Unity whose project is known and differs cannot hold this lock; only an unidentified one might.
   if (procs.some((p) => p.projectPath === undefined) && existsSync(join(projectReal, 'Temp', 'UnityLockfile'))) {
     return `${join(projectReal, 'Temp', 'UnityLockfile')} exists while a Unity process is running`;
   }
   return null;
+}
+
+/** Removes Temp/UnityLockfile when no live Unity has this project open (a killed or crashed
+ *  editor leaves it behind); true when it was removed. A lock held by a live editor stays. */
+export function clearStaleUnityLock(projectReal: string, procs = listUnityProcesses()): boolean {
+  // An unidentified Unity (no readable -projectPath) might be the holder, so its lock stays.
+  if (procs.some((p) => p.projectPath === projectReal || p.projectPath === undefined)) return false;
+  try { unlinkSync(join(projectReal, 'Temp', 'UnityLockfile')); return true; } catch { return false; }
 }
 
 /** Why this project's Library must not be opened, or null: a file directly in Library/ (the
@@ -769,186 +779,6 @@ export function unityUserDirs(home: string, narrowCache: boolean): string[] {
   ];
 }
 
-/** Gitignored folders a project needs that a fresh checkout lacks (Assets/_Derived, paid packs). */
-export interface GitignoredAssets { source: string; folders: string[] }
-/** `file` marks a single loose file (Trees.meta); the rest are folders. */
-export interface AssetMount { src: string; dst: string; file?: true }
-
-/** Makes each mount point and returns the folders this call created (the topmost new folder of each),
- *  so cleanup removes only those. A failure partway removes what was already made, then rethrows. */
-export function makeMountPoints(mounts: AssetMount[]): string[] {
-  const created: string[] = [];
-  for (const m of mounts) {
-    // One segment at a time, so a failure partway (ENOSPC, EACCES) knows which parents it made.
-    const dirPath = m.file ? dirname(m.dst) : m.dst;
-    const missing: string[] = [];
-    for (let dir = dirPath; !existsSync(dir) && dirname(dir) !== dir; dir = dirname(dir)) missing.unshift(dir);
-    const made: string[] = [];
-    try {
-      for (const dir of missing) {
-        mkdirSync(dir);
-        made.push(dir);
-      }
-      if (m.file) {
-        writeFileSync(m.dst, '', { flag: 'wx' });
-        made.push(m.dst);
-      }
-    } catch (e) {
-      for (const dir of made.reverse()) {
-        try { if (dir === m.dst && m.file) unlinkSync(dir); else rmdirSync(dir); } catch { /* keep going up */ }
-      }
-      removeMountPoints(created, mounts);
-      throw e;
-    }
-    if (!m.file && missing.length === 0 && !statSync(m.dst).isDirectory()) {
-      removeMountPoints(created, mounts);
-      throw new Error(`mount point ${m.dst} exists and is not a folder`);
-    }
-    if (made.length > 0) created.push(made[0]);
-    if (m.file && made.length > 1 && made[made.length - 1] === m.dst) created.push(m.dst);
-  }
-  return created;
-}
-
-/** Removes the folders `makeMountPoints` created, deepest first; a non-empty one is left. */
-export function removeMountPoints(created: string[], mounts: AssetMount[]): void {
-  for (const m of mounts) {
-    if (m.file && created.includes(m.dst)) { try { unlinkSync(m.dst); } catch { /* already gone */ } }
-  }
-  const dsts = mounts.filter((m) => !m.file).map((m) => m.dst);
-  for (const top of [...created].sort((a, b) => b.length - a.length)) {
-    for (const dst of dsts.filter((d) => d === top || d.startsWith(top + sep)).sort((a, b) => b.length - a.length)) {
-      let dir = dst;
-      while (dir === top || dir.startsWith(top + sep)) {
-        try { rmdirSync(dir); } catch { break; }
-        dir = dirname(dir);
-      }
-    }
-  }
-}
-
-/** Real path of a gitignored asset source, for serializing concurrent runs that share it. */
-function realAssetSource(source: string): string {
-  try { return realpathSync(source); } catch { return resolve(source); }
-}
-
-/** The writable mounts that give `project` each listed folder its main checkout has. A folder the
- *  checkout already has (non-empty) is left alone. A listed folder the main checkout lacks refuses the
- *  run and names it, as does a folder path that leaves the project. */
-export function gitignoredAssetMounts(project: string, assets: GitignoredAssets | null | undefined): Checked<AssetMount[]> {
-  if (!assets) return { ok: true, value: [] };
-  const out: AssetMount[] = [];
-  for (const folder of assets.folders) {
-    const rel = folder.replace(/\\/g, '/');
-    if (!rel || isAbsolute(rel) || rel.split('/').includes('..')) {
-      return { ok: false, reason: `gitignored asset folder "${folder}" must be a path inside the project` };
-    }
-    const dst = join(project, rel);
-    const src = join(assets.source, rel);
-    if (!existsSync(src)) {
-      if (isNonEmptyDir(dst)) continue;
-      return { ok: false, reason: `gitignored asset folder "${folder}" is missing from its main checkout (${src}); copy it there, then rerun` };
-    }
-    out.push(...missingFolderMounts(src, dst));
-  }
-  return { ok: true, value: out };
-}
-
-/** Unity owns the .meta files under these roots; a tracked .meta elsewhere (Tools/) is never imported. */
-const UNITY_META_ROOTS = /^(Assets|Packages)\//;
-const META_SUFFIX = '.meta';
-/** Orphan metas a refusal names before it gives the count alone. */
-const ORPHAN_METAS_NAMED = 3;
-/** git ls-files of a large Unity repo (27k paths) runs to a few MB. */
-const LS_FILES_MAX_BUFFER = 256 * 1024 * 1024;
-
-/** True when one of `mounts` gives the run `p`: a loose-file mount of it, or a folder mount whose source has it. */
-function mountedFor(p: string, mounts: AssetMount[]): boolean {
-  return mounts.some((m) => {
-    if (m.file) return m.dst === p;
-    const rel = relative(m.dst, p);
-    return !rel.startsWith('..') && !isAbsolute(rel) && existsSync(join(m.src, rel));
-  });
-}
-
-/** Tracked .meta files under Assets/ or Packages/ of `project` whose asset (file or folder) is neither in
- *  the checkout nor given by `mounts`. Unity deletes each one on import ("A meta data file (.meta) exists
- *  but its asset ... can't be found"). Empty when `project` is not a git checkout. */
-export function orphanMetas(project: string, mounts: AssetMount[]): string[] {
-  let listed: string;
-  try {
-    listed = execFileSync('git', ['-C', project, 'ls-files', '-z', '--', `*${META_SUFFIX}`], { encoding: 'utf8', maxBuffer: LS_FILES_MAX_BUFFER });
-  } catch { return []; }
-  const out: string[] = [];
-  for (const rel of listed.split('\0')) {
-    if (!rel.endsWith(META_SUFFIX) || !UNITY_META_ROOTS.test(rel)) continue;
-    const asset = join(project, rel.slice(0, -META_SUFFIX.length));
-    if (existsSync(asset) || mountedFor(asset, mounts)) continue;
-    out.push(rel);
-  }
-  return out;
-}
-
-/** Why a run on `project` would cost it tracked files, or null: its orphan metas, counted and the first named. */
-export function orphanMetaReason(project: string, mounts: AssetMount[]): string | null {
-  const orphans = orphanMetas(project, mounts);
-  if (orphans.length === 0) return null;
-  const named = orphans.slice(0, ORPHAN_METAS_NAMED).join(', ');
-  return `${orphans.length} tracked .meta files in ${project} have no asset (${named}${orphans.length > ORPHAN_METAS_NAMED ? ', ...' : ''}); Unity deletes a .meta whose asset is missing, so the run was refused. Give the checkout the gitignored folders holding those assets (unityGitignoredAssets for this repo's origin, or copy them in), then rerun`;
-}
-
-/** True when `p` is a directory with at least one entry; a file or a missing path is false. */
-function isNonEmptyDir(p: string): boolean {
-  try { return statSync(p).isDirectory() && readdirSync(p).length > 0; } catch { return false; }
-}
-
-/** True when some file under `dir` is not a .meta; stops at the first one. */
-function hasNonMetaFile(dir: string): boolean {
-  let entries: Dirent[];
-  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return false; }
-  for (const e of entries) {
-    if (e.isFile() && !e.name.endsWith('.meta')) return true;
-    if (e.isDirectory() && hasNonMetaFile(join(dir, e.name))) return true;
-  }
-  return false;
-}
-
-/** Mounts for `src` into `dst`: the whole folder when the checkout has none (or an empty one), else only the
- *  subfolders and loose files the checkout lacks, descending into those both have. A partly tracked folder keeps its tracked
- *  files and gains the gitignored subfolders (Assets/_Derived/Trees). */
-function missingFolderMounts(src: string, dst: string, top = true): AssetMount[] {
-  if (!existsSync(dst)) return [{ src, dst }];
-  // A tracked file where main has a folder cannot be mounted over or read as a folder: leave it.
-  if (!statSync(dst).isDirectory()) return [];
-  if (readdirSync(dst).length === 0) return [{ src, dst }];
-  // A listed pack tracked as .meta only (GT's paid packs): one bind of main's whole folder, since one bind per
-  // asset runs to ~13k and overflows the bwrap argument list. Main's metas then show for that pack.
-  if (top && !hasNonMetaFile(dst) && hasNonMetaFile(src)) return [{ src, dst }];
-  const out: AssetMount[] = [];
-  let entries: Dirent[];
-  try { entries = readdirSync(src, { withFileTypes: true }); } catch { return out; }
-  for (const e of entries) {
-    if (!e.isDirectory()) {
-      if (e.isFile() && !existsSync(join(dst, e.name))) out.push({ src: join(src, e.name), dst: join(dst, e.name), file: true });
-      continue;
-    }
-    out.push(...missingFolderMounts(join(src, e.name), join(dst, e.name), false));
-  }
-  return out;
-}
-
-/** The folders this checkout gets from its main checkout: the config entry whose origin is the checkout's
- *  remote.origin.url. Null with no entries, no matching entry, or a malformed entry. */
-export function assetsForProject(entries: unknown, project: string): GitignoredAssets | null {
-  if (!Array.isArray(entries)) return null;
-  let origin: string;
-  try { origin = execFileSync('git', ['-C', project, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8' }).trim(); } catch { return null; }
-  const hit = entries.find((e: { origin?: unknown }) => e && typeof e === 'object' && e.origin === origin) as
-    { source?: unknown; folders?: unknown } | undefined;
-  if (!hit || typeof hit.source !== 'string' || !Array.isArray(hit.folders)) return null;
-  if (!hit.folders.every((f) => typeof f === 'string')) return null;
-  return { source: hit.source, folders: hit.folders as string[] };
-}
 
 /** The bwrap argv: the whole filesystem read-only, the GPU nodes and X socket passed in,
  *  and only the project, the results folder and Unity's user dirs writable. */
@@ -1501,7 +1331,8 @@ export class UnityBroker {
     if (this.running.has(project.value)) {
       return Promise.resolve({ status: 'deferred', reason: `broker run ${this.running.get(project.value)} holds ${project.value}` });
     }
-    const assets = this.deps.gitignoredAssets?.(project.value) ?? null;
+    const assets = withIgnoredOrphanFolders(project.value, this.deps.gitignoredAssets?.(project.value) ?? null);
+    mirrorEmptyFolders(project.value, assets);
     const plannedAssets = gitignoredAssetMounts(project.value, assets);
     if (!plannedAssets.ok) return reject(plannedAssets.reason);
     const assetMounts = plannedAssets.value;
@@ -1512,6 +1343,7 @@ export class UnityBroker {
     if (sourceBusy) return Promise.resolve(this.deferWithNotice(agentId, reqId, filePath, sourceBusy));
     const slot = this.slotBusyReason(agentId);
     if (slot) return Promise.resolve(this.deferWithNotice(agentId, reqId, filePath, slot));
+    clearStaleUnityLock(project.value, this.unityProcesses());
     const busy = projectBusyReason(project.value, this.unityProcesses());
     if (busy) return reject(busy);
     const shared = sharedLibraryReason(project.value);
@@ -1679,7 +1511,8 @@ export class UnityBroker {
     if (this.running.has(projectReal)) {
       return Promise.resolve({ status: 'deferred', reason: `broker run ${this.running.get(projectReal)} holds ${projectReal}` });
     }
-    const assets = this.deps.gitignoredAssets?.(projectReal) ?? null;
+    const assets = withIgnoredOrphanFolders(projectReal, this.deps.gitignoredAssets?.(projectReal) ?? null);
+    mirrorEmptyFolders(projectReal, assets);
     const plannedAssets = gitignoredAssetMounts(projectReal, assets);
     if (!plannedAssets.ok) return reject(plannedAssets.reason);
     const assetMounts = plannedAssets.value;
@@ -1690,6 +1523,7 @@ export class UnityBroker {
     if (sourceBusy) return Promise.resolve({ status: 'deferred', reason: sourceBusy });
     const slot = this.machineSlotBusyReason();
     if (slot) return Promise.resolve({ status: 'deferred', reason: slot });
+    clearStaleUnityLock(projectReal, this.unityProcesses());
     const busy = projectBusyReason(projectReal, this.unityProcesses());
     if (busy) return reject(busy);
     const shared = sharedLibraryReason(projectReal);
@@ -2037,9 +1871,7 @@ export class UnityBroker {
         // Anything left in the group (a stray helper) goes with the run.
         killGroup('SIGKILL');
         // A killed Unity cannot release its own lock; this run's group is dead and the project is serialized, so the file is stale.
-        if (timedOut || stalledMin !== null || cancelled) {
-          try { unlinkSync(join(project, 'Temp', 'UnityLockfile')); } catch { /* none left */ }
-        }
+        if (timedOut || stalledMin !== null || cancelled) clearStaleUnityLock(project, []);
         try { closeSync(consoleFd); } catch { /* closed */ }
         const durationSec = Math.round((Date.now() - started) / 100) / 10;
         const reason = err ? `bwrap failed to start (${err.message})`

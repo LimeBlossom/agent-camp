@@ -27,6 +27,7 @@ const {
   isInside,
   listUnityProcesses,
   projectBusyReason,
+  clearStaleUnityLock,
   sharedLibraryReason,
   clearSandboxPidFiles,
   resolveProjectInWorkspace,
@@ -191,7 +192,24 @@ test('a running Unity on the project, or a lock file while Unity runs, makes the
   assert.equal(projectBusyReason(proj, other), null, 'a stale lock beside an unrelated, identified Unity is not busy');
   assert.match(projectBusyReason(proj, [{ pid: 14 }]), /UnityLockfile exists/, 'an unidentified Unity might hold it');
   assert.equal(projectBusyReason(proj, []), null, 'a stale lock with no Unity alive is not busy');
-  assert.equal(fs.existsSync(path.join(proj, 'Temp', 'UnityLockfile')), true, 'the lock file is never deleted');
+  assert.match(projectBusyReason(proj, procs), /pid 10.*UnityLockfile|UnityLockfile.*pid 10/, 'the refusal names the holder pid and the lock');
+  assert.equal(fs.existsSync(path.join(proj, 'Temp', 'UnityLockfile')), true, 'projectBusyReason never deletes the lock file');
+});
+
+test('clearStaleUnityLock removes a lock no Unity on that project holds, and leaves a live one', (t) => {
+  const proj = tmp('md-unity-stale-');
+  t.after(() => fs.rmSync(proj, { recursive: true, force: true }));
+  const lock = path.join(proj, 'Temp', 'UnityLockfile');
+  fs.mkdirSync(path.join(proj, 'Temp'));
+  fs.writeFileSync(lock, '');
+  assert.equal(clearStaleUnityLock(proj, [{ pid: 12, projectPath: '/chillseekers' }]), true);
+  assert.equal(fs.existsSync(lock), false, 'only an editor on another project was running');
+  fs.writeFileSync(lock, '');
+  assert.equal(clearStaleUnityLock(proj, [{ pid: 10, projectPath: proj }]), false);
+  assert.equal(fs.existsSync(lock), true, 'a live Unity on the project keeps its lock');
+  assert.equal(clearStaleUnityLock(proj, [{ pid: 11 }]), false);
+  assert.equal(fs.existsSync(lock), true, 'a live Unity whose project is unknown may hold the lock, so it stays');
+  assert.equal(clearStaleUnityLock(path.join(proj, 'nope'), []), false, 'no lock, nothing cleared');
 });
 
 test('bwrap argv binds only the project, results and Unity user dirs writable', () => {
@@ -546,13 +564,13 @@ test('a stall kill removes the Temp/UnityLockfile too', { skip: process.platform
   assert.equal(fs.existsSync(lock), false, 'the lock file is gone after the stall kill');
 });
 
-test('a run that ends on its own leaves a lock file it did not own alone', { skip: process.platform !== 'linux' }, async (t) => {
+test('a lock file no live Unity holds is cleared when the next run is submitted', { skip: process.platform !== 'linux' }, async (t) => {
   const h = harness(t, { unityScript: '#!/bin/sh\nexit 0\n' });
   fs.mkdirSync(path.join(h.proj, 'Temp'), { recursive: true });
   const lock = path.join(h.proj, 'Temp', 'UnityLockfile');
   fs.writeFileSync(lock, '');
   await h.broker.handle('a1', h.request('lock-clean.json', { project: h.proj }));
-  assert.equal(fs.existsSync(lock), true, 'only a kill removes the lock');
+  assert.equal(fs.existsSync(lock), false, 'a stale lock is cleared at submit, not refused');
 });
 
 test('a second request on a busy project waits in the queue', { skip: process.platform !== 'linux' }, async (t) => {

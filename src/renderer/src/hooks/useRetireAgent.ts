@@ -40,7 +40,9 @@ export async function retireAgent(target: RetireAgentTarget, deps: RetireAgentDe
   // Retiring with assigned work strands it on an archived agent. The confirmation
   // names every unfinished card so the user can review and reassign or finish it.
   if (open.length) return false;
-  await deps.hiveSetArchived(target.id, true);
+  const verdict = await deps.hiveSetArchived(target.id, true) as { ok?: boolean } | null | undefined;
+  // The main process refuses a stale roster (the agent was unarchived or respawned since).
+  if (verdict && verdict.ok === false) return false;
   // Updating the store now moves or clears the selection without waiting for the next hive snapshot.
   deps.archiveAgent(target.id);
   return true;

@@ -7,7 +7,7 @@ const { createDesignReview } = loadTs('src/main/designReview.ts');
 const { parseReview } = loadTs('src/main/mergeReview.ts');
 const { routedRunReview, designReviewEngine, runDesignReviewOnEngine, CLAUDE_CLI_ENGINE } = loadTs('src/main/reviewRoute.ts');
 
-const REPLY = 'Looks fine except one row.\n```json\n{"findings":[{"severity":"blocking","text":"row 2 has no test","scope":"fix"}]}\n```';
+const REPLY = 'Looks fine except one row.\n```json\n{"findings":[{"severity":"blocking","text":"row 2 has no test","scope":"fix","scenario":"the row 2 clear path can break with every test still passing"}]}\n```';
 
 test('credit refused: the review runs on the claude engine and parseReview reads the verdict', async () => {
   const calls = [];

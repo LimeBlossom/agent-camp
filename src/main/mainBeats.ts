@@ -243,7 +243,7 @@ export function syncDormancyWithRoster(boot: boolean): void {
     });
     plan.archived = plan.archived.filter((id) => !externalRestartRecovered.has(id));
     if (!plan.dormant.length && !plan.archived.length) return;
-    hive.setDormancy(plan);
+    hive.setDormancy(plan, { caller: 'beat:dormancy-plan', reason: 'dormancy plan for the current roster' });
     schedulePoolPass();
     console.log('[dormancy] dormant:', plan.dormant.join(', ') || '-', 'archived:', plan.archived.join(', ') || '-');
   } catch (e) {
@@ -687,7 +687,7 @@ export function runBreakerBeat(progressWindowMs: number): void {
       breakerToast(`${name} constrained`, reason);
     } else if (d.action === 'stop') {
       const ptyId = ptyForAgent(d.state.agentId);
-      if (ptyId) { try { ptyManager.kill(ptyId); } catch { /* already gone */ } teardownPty(ptyId); }
+      if (ptyId) { try { ptyManager.kill(ptyId); } catch { /* already gone */ } teardownPty(ptyId, { caller: 'breaker:stop', reason: 'circuit breaker stopped the agent' }); }
       breakerToast(`${name} stopped by circuit breaker`, reason);
     }
   }

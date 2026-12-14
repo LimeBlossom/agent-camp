@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AgentCard } from './AgentCard';
+import { readSessionCards } from './AgentCardLink';
 import { PixelButton } from './PixelButton';
 import { Icon } from './Icon';
 import { useStore, type Agent } from '@/store/store';
@@ -99,8 +100,8 @@ export function AgentStrip({ config }: AgentStripProps) {
         const raw = await window.cth.hiveTasks() as { tasks?: unknown } | null;
         if (cancelled) return;
         setTasks(raw && Array.isArray(raw.tasks) ? raw.tasks as Array<Record<string, unknown>> : []);
-        const cards = await window.cth.hiveSessionCards();
-        if (!cancelled) setSessionCards(cards ?? {});
+        const cards = await readSessionCards();
+        if (!cancelled) setSessionCards(cards);
       } catch { /* keep last good */ }
     };
     void poll();

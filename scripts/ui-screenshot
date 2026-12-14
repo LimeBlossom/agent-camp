@@ -154,33 +154,48 @@ function runPids(runDir) {
 }
 
 // Kills whatever the capture left running under this run's temp dir, and waits until none
-// of it is alive, so the dir can be removed. A survivor that will not die is an error.
+// of it is alive, so the dir can be removed. A survivor that will not die is an error, and
+// the error names only processes this reap signaled: one first seen in the final scan, never
+// signaled, is not a survivor of a SIGKILL (card lo3leb), so it gets one last signal instead.
 // Every poll kills what it finds, so a process forked or tagged after an earlier scan
-// is reaped too.
-function reapRunProcesses(runDir) {
-  let alive = runPids(runDir);
+// is reaped too. `io` is the seam the tests drive.
+const REAP_IO = {
+  pids: runPids,
+  kill: (pid) => {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch (err) {
+      if (err.code !== 'ESRCH') throw err;
+    }
+  },
+  now: () => Date.now(),
+  pause: (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
+  timeoutMs: REAP_TIMEOUT_MS,
+};
+
+function reapRunProcesses(runDir, io = REAP_IO) {
+  let alive = io.pids(runDir);
   if (alive === null) {
     process.stderr.write('ui-screenshot: cannot find leftover processes on this platform; they are not reaped\n');
     return;
   }
-  const deadline = Date.now() + REAP_TIMEOUT_MS;
-  const pause = new Int32Array(new SharedArrayBuffer(4));
+  const deadline = io.now() + io.timeoutMs;
+  const signaled = new Set();
   // One quiet poll is not enough: a parent killed this poll can leave a child that shows next.
   let quietPolls = 0;
-  while (quietPolls < REAP_QUIET_POLLS && Date.now() < deadline) {
+  while (quietPolls < REAP_QUIET_POLLS && io.now() < deadline) {
     for (const pid of alive) {
-      try {
-        process.kill(pid, 'SIGKILL');
-      } catch (err) {
-        if (err.code !== 'ESRCH') throw err;
-      }
+      io.kill(pid);
+      signaled.add(pid);
     }
-    Atomics.wait(pause, 0, 0, REAP_POLL_MS);
-    alive = runPids(runDir);
+    io.pause(REAP_POLL_MS);
+    alive = io.pids(runDir);
     quietPolls = alive.length === 0 ? quietPolls + 1 : 0;
   }
-  if (alive.length > 0) {
-    throw new Error(`processes started by the capture are still alive after SIGKILL: ${alive.join(', ')}`);
+  const survivors = alive.filter((pid) => signaled.has(pid));
+  for (const pid of alive) if (!signaled.has(pid)) io.kill(pid);
+  if (survivors.length > 0) {
+    throw new Error(`processes started by the capture are still alive after SIGKILL: ${survivors.join(', ')}`);
   }
 }
 
@@ -515,8 +530,11 @@ function runElectronChild() {
   require(path.join(opts.appRoot, 'out', 'main', 'index.js'));
 }
 
+// The child check comes first: under Electron, require.main is not this module even when it is the entry script.
 if (process.env.CAMP_UI_SHOT_CHILD === '1') {
   runElectronChild();
+} else if (require.main !== module) {
+  module.exports = { reapRunProcesses };
 } else {
   try {
     runLauncher();

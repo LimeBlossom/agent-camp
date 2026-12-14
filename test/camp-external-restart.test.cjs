@@ -19,12 +19,12 @@ test('a forced restart preserves the live agent as dormant via the hive lifecycl
   t.after(async () => { await hive.flushCommits(); rmTree(home); });
   await hive.ensureAgent({ id: 'live', name: 'Live worker', cwd: home });
   await hive.ensureAgent({ id: 'retired', name: 'Retired worker', cwd: home });
-  hive.setArchived('retired', true);
+  hive.setArchived('retired', true, { caller: 'card-close', reason: 'test fixture' });
   const request = path.join(home, 'camp-external-restart.json');
   fs.writeFileSync(request, JSON.stringify({ pid: process.pid - 1, token: TOKEN }));
 
   const recovered = recoverExternalRestart(request, process.pid, hive.registry().agents,
-    ids => hive.setDormancy({ dormant: ids, archived: [] }), TOKEN);
+    ids => hive.setDormancy({ dormant: ids, archived: [] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' }), TOKEN);
 
   assert.deepEqual(recovered, ['live']);
   assert.equal(hive.registry().agents.live.dormant, true);

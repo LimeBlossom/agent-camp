@@ -171,6 +171,22 @@ test('a hold that is not at the start of the lead-note is still a hold, and an u
   assert.equal(approveLeadNote("good, I don't see any issue"), "I don't see any issue");
 });
 
+test('a lead-note saying "not ready" or "stop" is a hold; a stop with its own object or "not a blocker" stays a note', () => {
+  const holds = ["merge, it's not ready to ship", 'merge, stop', 'good, stop!', 'lgtm (stop)', 'merge: stop, the build is red',
+    'approved, it isn’t ready', 'lgtm, the docs are not quite ready', 'merge, actually stop the merge', 'ship it - stop shipping this',
+    "merge, it's not fully ready", 'merge, not completely ready', 'merge, not 100% ready', "merge, it wasn't ready", 'good, they weren’t ready',
+    'merge, please stop', 'merge, stop it', 'merge, stop here', 'merge, never mind stop', 'lgtm, stop now', 'merge, stop that'];
+  for (const a of holds) {
+    assert.equal(classifyApproveAnswer(a, true), 'ambiguous', a);
+    assert.equal(approveLeadNote(a), null, a);
+  }
+  for (const a of ['merge, also stop logging the token counts', "merge, it's not a blocker", 'good, ready to go', 'merge, the stopwatch test is flaky',
+    'merge, I stopped the flaky test']) {
+    assert.equal(classifyApproveAnswer(a, true), 'approve', a);
+    assert.notEqual(approveLeadNote(a), null, a);
+  }
+});
+
 test('a tokensAsk answer "Yes, but ..." is a change request, not an approve: the lead-word rule is merge asks only', () => {
   assert.equal(classifyApproveAnswer('Yes, but make it 120 characters'), 'change');
   assert.equal(classifyApproveAnswer('Yes, but make it 120 characters', true), 'approve');
@@ -404,7 +420,7 @@ test('target moved, the pick conflicts, the worker is archived: the card moves t
   const repos = makeRepos(t);
   const f = await floor(t, repos, { live: ['w2'] });
   await f.hive.ensureAgent({ id: 'w2', name: 'Worker2', provider: 'claude', cwd: f.home });
-  f.hive.setArchived('w1', true);
+  f.hive.setArchived('w1', true, { caller: 'card-close', reason: 'test fixture' });
   commit(repos.repo, 'src/feature.txt', 'a different feature\n');
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
 
@@ -427,7 +443,7 @@ test('target moved, the worker is archived, several workers are free: the live o
   const f = await floor(t, repos, { live: ['w3'] });
   await f.hive.ensureAgent({ id: 'w2', name: 'Worker2', provider: 'claude', cwd: f.home });
   await f.hive.ensureAgent({ id: 'w3', name: 'Worker3', provider: 'claude', cwd: f.home });
-  f.hive.setArchived('w1', true);
+  f.hive.setArchived('w1', true, { caller: 'card-close', reason: 'test fixture' });
   commit(repos.repo, 'src/feature.txt', 'a different feature\n');
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
 
@@ -443,7 +459,7 @@ test('target moved, the worker is archived, several free workers and none live: 
   const f = await floor(t, repos, { live: [] });
   await f.hive.ensureAgent({ id: 'w2', name: 'Worker2', provider: 'claude', cwd: f.home });
   await f.hive.ensureAgent({ id: 'w3', name: 'Worker3', provider: 'claude', cwd: f.home });
-  f.hive.setArchived('w1', true);
+  f.hive.setArchived('w1', true, { caller: 'card-close', reason: 'test fixture' });
   commit(repos.repo, 'src/feature.txt', 'a different feature\n');
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
 
@@ -528,7 +544,7 @@ test('the worker is archived and the branch fast-forwards: the approve still mer
   const repos = makeRepos(t);
   const f = await floor(t, repos, { live: ['w2'] });
   await f.hive.ensureAgent({ id: 'w2', name: 'Worker2', provider: 'claude', cwd: f.home });
-  f.hive.setArchived('w1', true);
+  f.hive.setArchived('w1', true, { caller: 'card-close', reason: 'test fixture' });
   const branchHead = git('-C', repos.wt, 'rev-parse', 'HEAD');
 
   f.answer('good');
@@ -547,7 +563,7 @@ test('target moved, the pick conflicts, the worker is archived: the Boss mail ca
   const repos = makeRepos(t);
   const f = await floor(t, repos, { live: ['w2'] });
   await f.hive.ensureAgent({ id: 'w2', name: 'Worker2', provider: 'claude', cwd: f.home });
-  f.hive.setArchived('w1', true);
+  f.hive.setArchived('w1', true, { caller: 'card-close', reason: 'test fixture' });
   commit(repos.repo, 'src/feature.txt', 'a different feature\n');
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
 
@@ -564,7 +580,7 @@ test('target moved, the pick conflicts, the worker is archived, the only free wo
   const repos = makeRepos(t);
   const f = await floor(t, repos, { live: ['w9'] });
   await f.hive.ensureAgent({ id: 'w2', name: 'Worker2', provider: 'claude', cwd: f.home });
-  f.hive.setArchived('w1', true);
+  f.hive.setArchived('w1', true, { caller: 'card-close', reason: 'test fixture' });
   commit(repos.repo, 'src/feature.txt', 'a different feature\n');
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
 
@@ -583,7 +599,7 @@ test('target moved, the pick conflicts, the worker is archived, two workers are 
   const f = await floor(t, repos, { live: ['w3'] });
   await f.hive.ensureAgent({ id: 'w2', name: 'Worker2', provider: 'claude', cwd: f.home });
   await f.hive.ensureAgent({ id: 'w3', name: 'Worker3', provider: 'claude', cwd: f.home });
-  f.hive.setArchived('w1', true);
+  f.hive.setArchived('w1', true, { caller: 'card-close', reason: 'test fixture' });
   commit(repos.repo, 'src/feature.txt', 'a different feature\n');
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
 
@@ -598,7 +614,7 @@ test('target moved, the pick conflicts, the worker is archived and the only free
   const repos = makeRepos(t);
   const f = await floor(t, repos);
   await f.hive.ensureAgent({ id: 'w2', name: 'Worker2', provider: 'claude', cwd: f.home });
-  f.hive.setArchived('w1', true);
+  f.hive.setArchived('w1', true, { caller: 'card-close', reason: 'test fixture' });
   commit(repos.repo, 'src/feature.txt', 'a different feature\n');
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
 
@@ -614,7 +630,7 @@ async function conflictedRebase(t, live) {
   const repos = makeRepos(t);
   const f = await floor(t, repos, live ? { live: ['w2'] } : {});
   await f.hive.ensureAgent({ id: 'w2', name: 'Worker2', provider: 'claude', cwd: f.home });
-  f.hive.setArchived('w1', true);
+  f.hive.setArchived('w1', true, { caller: 'card-close', reason: 'test fixture' });
   commit(repos.repo, 'src/feature.txt', 'a different feature\n');
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
   f.answer('good');
@@ -645,7 +661,7 @@ test('a conflicted rebase handed to a live worker: the Boss mail carries the con
 test('target moved, the pick conflicts, the worker is archived and nobody is free: the Boss hears it, never silence', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
-  f.hive.setArchived('w1', true);
+  f.hive.setArchived('w1', true, { caller: 'card-close', reason: 'test fixture' });
   commit(repos.repo, 'src/feature.txt', 'a different feature\n');
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
 
@@ -712,7 +728,7 @@ test('target moved, the pick conflicts, the worker is OFF or on hold and nobody 
   }
 });
 
-test('target moved, the pick fails for a reason that is not a conflict: the Boss hears it and the worker is not mailed', async (t) => {
+test('target moved, the pick fails on an untracked file in the target: the approval is held as a target-repo infra failure (card 5370)', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
@@ -720,13 +736,13 @@ test('target moved, the pick fails for a reason that is not a conflict: the Boss
   put(repos.repo, 'src/feature.txt', 'untracked\n');
   const moved = f.head();
 
-  assert.deepEqual(f.answer('good'), { assignee: null, boss: true });
+  assert.deepEqual(f.answer('good'), { assignee: null, boss: false });
   await f.idle();
   assert.equal(f.head(), moved, 'the target is untouched');
   assert.equal(f.hive.inbox('w1').length, 0, 'the worker is not mailed');
-  assert.equal(f.get().approveAction, undefined, 'the approval is spent: the Boss decides');
-  assert.equal(f.bossMail().length, 1);
-  assert.match(f.bossMail()[0].body, /not a conflict|untracked|overwritten/i);
+  assert.equal(f.get().approveAction?.infraHold?.cause, 'target-repo', 'the approval is kept for a retry');
+  assert.match(f.get().approveAction.infraHold.reason, /not a conflict|untracked|overwritten/i);
+  assert.equal(f.bossMail().length, 0);
 });
 
 test('target moved, the picked commit lands but the scoped tests fail: the target goes back, the card goes back to the worker to rebase, and the Boss hears', async (t) => {
@@ -753,7 +769,7 @@ test('target moved, no conflict (scoped tests red), the worker is archived and t
   commit(repos.wt, 'test/feature.test.cjs', "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst fs = require('node:fs');\ntest('no other file', () => assert.equal(fs.existsSync('other.txt'), false));\n");
   const f = await floor(t, repos);
   await f.hive.ensureAgent({ id: 'w2', name: 'Worker2', provider: 'claude', cwd: f.home });
-  f.hive.setArchived('w1', true);
+  f.hive.setArchived('w1', true, { caller: 'card-close', reason: 'test fixture' });
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
 
   f.answer('good');
@@ -862,18 +878,18 @@ test('a rebase that changes what Lime approved goes to the Boss instead of mergi
   assert.match(boss[1].body, /differ|changed/i);
 });
 
-test('a failed preflight goes to the Boss with the failing check; nothing merges and the worker is not mailed', async (t) => {
+test('a dirty target repo holds the approval as a target-repo infra failure; nothing merges and nobody is mailed (card 5370)', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
   put(repos.repo, 'base.txt', 'Lime is mid-edit\n');
-  assert.deepEqual(f.answer('good'), { assignee: null, boss: true });
+  assert.deepEqual(f.answer('good'), { assignee: null, boss: false });
   await f.idle();
   assert.equal(f.head(), repos.base);
-  assert.equal(f.get().status !== 'done' && isCardBlocked(f.get(), [f.get()]), true);
+  assert.equal(f.get().status, 'blocked', 'the held card stays where it was, out of the pool');
   assert.equal(f.hive.inbox('w1').length, 0);
-  const boss = f.bossMail();
-  assert.equal(boss.length, 1);
-  assert.match(boss[0].body, /clean-tree/);
+  assert.equal(f.bossMail().length, 0);
+  assert.equal(f.get().approveAction?.infraHold?.cause, 'target-repo');
+  assert.match(f.get().approveAction.infraHold.reason, /clean-tree/);
 });
 
 test('a pinned head that no longer matches the branch goes to the Boss', async (t) => {
@@ -1644,7 +1660,7 @@ test('Lime-approved merge with a review that cannot run: held with a plain mail,
   assert.equal(f.get().status, 'done');
 });
 
-test('a review that settles with no record counts as failed: one review, one exception, no re-hold', async (t) => {
+test('a review that settles with no record holds the approval as a review-service failure: one review, no exception, no inline re-hold (card 5370)', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
   const tip = git('-C', repos.wt, 'rev-parse', 'HEAD');
@@ -1658,8 +1674,9 @@ test('a review that settles with no record counts as failed: one review, one exc
   await f.idle();
   assert.equal(rv.calls.length, 1, 'no second review for a head whose review left no record');
   assert.equal(f.head(), before, 'nothing merges');
-  assert.equal(f.bossMail().length, 2, 'one waiting mail, one exception mail');
+  assert.equal(f.bossMail().length, 1, 'the waiting mail only');
   assert.match(mailText(f), /merge review/i);
+  assert.equal(f.get().approveAction?.infraHold?.cause, 'review-service', 'the approval is kept for the scan to retry');
   assert.equal(rv.calls[0], tip);
 });
 
@@ -1798,7 +1815,7 @@ test('one answer mails the Boss once: review wait, then a conflicting target ask
 
 // ── Merge review states that are neither clean nor blocking ──────────────────
 
-test('approved with a failed merge review: nothing merges and the Boss gets one exception, no re-hold', async (t) => {
+test('approved with a failed merge review: nothing merges, the approval is held as a review-service failure, no mail, no re-run (card 5370)', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
   const tip = git('-C', repos.wt, 'rev-parse', 'HEAD');
@@ -1809,9 +1826,10 @@ test('approved with a failed merge review: nothing merges and the Boss gets one 
   await f.idle();
   assert.equal(f.head(), before, 'a failed review keeps the head out of the target');
   assert.notEqual(f.get().status, 'done');
-  assert.equal(f.bossMail().length, 1, 'one exception mail, no waiting mail');
-  assert.match(mailText(f), /merge review of .* failed/);
-  assert.equal(rv.calls.length, 0, 'a failed review is not started again');
+  assert.equal(f.bossMail().length, 0, 'no exception mail, no waiting mail');
+  assert.equal(f.get().approveAction?.infraHold?.cause, 'review-service');
+  assert.match(f.get().approveAction.infraHold.reason, /merge review of .* failed/);
+  assert.equal(rv.calls.length, 0, 'a failed review is not started again inline');
 });
 
 test('approved with the merge review unavailable: the merge lands without waiting', async (t) => {

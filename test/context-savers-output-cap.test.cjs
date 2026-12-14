@@ -39,13 +39,13 @@ function savedPath(text) {
   return m[1];
 }
 
-function assertExcerpt(excerpt, original, dir) {
+function assertExcerpt(excerpt, original, dir, spillBase = dir) {
   assert.equal(typeof excerpt, 'string');
   assert.ok(excerpt.length <= OUTPUT_PART_CAP_CHARS, 'excerpt is ' + excerpt.length + ' chars, cap ' + OUTPUT_PART_CAP_CHARS);
   assert.ok(excerpt.startsWith(original.slice(0, 200)), 'keeps the head');
   assert.ok(excerpt.endsWith(original.slice(-200)), 'keeps the tail');
   const file = savedPath(excerpt);
-  assert.ok(file.startsWith(path.join(dir, TOOL_OUTPUT_DIR)), file + ' is under the session scratchpad');
+  assert.ok(file.startsWith(path.join(spillBase, TOOL_OUTPUT_DIR)), file + ' is under ' + spillBase);
   assert.equal(fs.readFileSync(file, 'utf8'), original, 'the file holds the whole output');
 }
 
@@ -138,6 +138,18 @@ test('a very long scratchpad path still leaves the excerpt within the cap', (t) 
   assert.equal(fs.readFileSync(savedPath(out.result), 'utf8'), result);
 });
 
+test('a scratchpad path over 3000 chars keeps the excerpt within the cap and the tail whole', (t) => {
+  const base = scratch(t);
+  let deep = base;
+  while (deep.length < 3200) deep = path.join(deep, 'g'.repeat(200));
+  const result = big(OUTPUT_PART_CAP_CHARS + 1000, 'LP');
+  const out = excerptToolOutput({ tool_name: 'REPL', tool_use_id: 'toolu_vlong', scratchpad_dir: deep, tool_response: { code: 'c', result, stdout: '', stderr: '' } });
+  assert.ok(out.result.length <= OUTPUT_PART_CAP_CHARS, 'excerpt ' + out.result.length + ' over cap');
+  assert.ok(out.result.startsWith('LP') && out.result.endsWith(result.slice(-EXCERPT_TAIL_CHARS)), 'head and the full tail are kept');
+  const name = /([^/\s]+\.txt)/.exec(out.result)[1];
+  assert.equal(fs.readFileSync(path.join(deep, TOOL_OUTPUT_DIR, name), 'utf8'), result);
+});
+
 test('fallback-dir outputs older than the TTL are deleted on the next cut; scratchpad ones are left', (t) => {
   const dir = scratch(t);
   const old = path.join(dir, 'old-result.txt');
@@ -190,7 +202,7 @@ test('HookServer: a Claude worker\'s long REPL result comes back as updatedToolO
   const hso = res && res.hookSpecificOutput;
   assert.ok(hso, 'a hookSpecificOutput is returned: ' + JSON.stringify(res).slice(0, 200));
   assert.equal(hso.hookEventName, 'PostToolUse');
-  assertExcerpt(hso.updatedToolOutput.result, result, pad);
+  assertExcerpt(hso.updatedToolOutput.result, result, pad, path.join(os.homedir(), '.hive-scratch', 'grookey-1'));
 });
 
 test('HookServer: a short result, the Boss and a Codex worker get no rewrite', async (t) => {
@@ -212,7 +224,7 @@ test('HookServer: a queued steer and the excerpt travel in one hookSpecificOutpu
   const result = big(OUTPUT_PART_CAP_CHARS * 3, 'BOTH');
   const res = await server.handle(replPost('grookey-3', pad, result));
   assert.match(res.hookSpecificOutput.additionalContext, /STEER-NOW/);
-  assertExcerpt(res.hookSpecificOutput.updatedToolOutput.result, result, pad);
+  assertExcerpt(res.hookSpecificOutput.updatedToolOutput.result, result, pad, path.join(os.homedir(), '.hive-scratch', 'grookey-3'));
 });
 
 // ── card task-20261208223653-2471: 4000-char cap, Grep and Read, exemptions ──
@@ -271,6 +283,18 @@ test('review 1: a Read of a spill file range over the cap passes whole; a look-a
   const cut = (file_path) => excerptToolOutput({ tool_name: 'Read', tool_use_id: 'toolu_s', tool_input: { file_path, offset: 1, limit: 400 }, tool_response: { type: 'text', file: { content: long } }, scratchpad_dir: dir });
   assert.equal(cut(path.join(dir, TOOL_OUTPUT_DIR, 'toolu_x-result.txt')), null);
   assert.ok(cut('/x/' + TOOL_OUTPUT_DIR + '-notes/a.txt'), 'only the spill folder itself is exempt');
+});
+
+test('merge review: Windows paths (backslashes) of a spill file and of the worker\'s own inbox and card files pass whole', (t) => {
+  const dir = scratch(t);
+  const long = big(12000, 'WIN');
+  const cut = (file_path) => excerptToolOutput({ tool_name: 'Read', tool_use_id: 'toolu_w', tool_input: { file_path, offset: 1, limit: 400 }, tool_response: { type: 'text', file: { content: long } }, scratchpad_dir: dir });
+  assert.equal(cut('C:\\s\\' + TOOL_OUTPUT_DIR + '\\x-result.txt'), null, 'a spill file read back on Windows');
+  assert.equal(cut('C:\\h\\agents\\a\\inbox\\m1.json'), null, 'an inbox message on Windows');
+  assert.equal(cut('C:\\h\\agents\\a\\my-tasks.md'), null);
+  assert.equal(cut('C:\\h\\agents\\a\\memory.md'), null);
+  assert.ok(cut('C:\\x\\' + TOOL_OUTPUT_DIR + '-notes\\a.txt'), 'a look-alike folder is still cut on Windows');
+  assert.ok(cut('C:\\x\\notmy-tasks.md'), 'a look-alike file name is still cut');
 });
 
 test('a shim temp save the saver does not adopt is deleted, an adopted one is moved', (t) => {

@@ -84,8 +84,14 @@ export type GitRun = (cwd: string, args: string[]) => { status: number | null; s
 
 /** Commits in `range` whose message carries an AI co-author trailer; null when git cannot list them. */
 export function aiTrailerCommits(repo: string, range: string, run: GitRun): Array<{ sha: string; trailers: string[] }> | null {
+  const listed = listAiTrailerCommits(repo, range, run);
+  return 'error' in listed ? null : listed.hits;
+}
+
+/** As aiTrailerCommits, but a failed listing names git's exit code and stderr. */
+export function listAiTrailerCommits(repo: string, range: string, run: GitRun): { hits: Array<{ sha: string; trailers: string[] }> } | { error: string } {
   const log = run(repo, ['log', '--format=%H%x1f%B%x1e', range]);
-  if (log.status !== 0) return null;
+  if (log.status !== 0) return { error: `git log ${range} exit ${log.status}: ${(log.stderr || log.stdout).trim() || 'no output'}` };
   const hits: Array<{ sha: string; trailers: string[] }> = [];
   for (const rec of log.stdout.split('\x1e')) {
     const sep = rec.indexOf('\x1f');
@@ -93,7 +99,7 @@ export function aiTrailerCommits(repo: string, range: string, run: GitRun): Arra
     const trailers = aiCoAuthorTrailers(rec.slice(sep + 1));
     if (trailers.length) hits.push({ sha: rec.slice(0, sep).trim(), trailers });
   }
-  return hits;
+  return { hits };
 }
 
 const MAX_FAILURES_LISTED = 5;
@@ -619,9 +625,10 @@ export function mergePreflight(o: PreflightOptions): PreflightResult {
       ? { name: 'fast-forward', status: 'pass', detail: `${o.target} fast-forwards by ${ahead} commit(s)` }
       : { name: 'fast-forward', status: 'fail', detail: `${o.target} has moved past the branch base; rebase ${o.branch} onto ${o.target} (merge would cherry-pick ${ahead} commit(s))` });
     added = lines(git(o.repo, ['diff', '--name-only', '--diff-filter=A', `${targetRef}...FETCH_HEAD`]).stdout);
-    const hits = aiTrailerCommits(o.repo, `${targetRef}..FETCH_HEAD`, git);
-    checks.push(hits === null
-      ? { name: 'trailers', status: 'fail', detail: `git log failed listing ${o.branch} commits for co-author trailers` }
+    const listed = listAiTrailerCommits(o.repo, `${targetRef}..FETCH_HEAD`, git);
+    const hits = 'hits' in listed ? listed.hits : [];
+    checks.push('error' in listed
+      ? { name: 'trailers', status: 'fail', detail: `could not list ${o.branch} commits for co-author trailers (${listed.error})` }
       : hits.length
         ? { name: 'trailers', status: 'fail', detail: hits.map((h) => `${h.sha.slice(0, 8)} ${h.trailers.join(' | ')}`).join('; ') }
         : { name: 'trailers', status: 'pass', detail: 'no AI co-author trailer on the branch commits' });

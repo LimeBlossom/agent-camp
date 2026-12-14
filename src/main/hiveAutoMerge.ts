@@ -16,7 +16,7 @@ import { describeDoneBinding, doneMessageText, resolveDoneCardCached, senderWork
 import { dropCardCommits, triageBatch } from './smallBatch';
 import { existsSync } from 'node:fs';
 import { findingIdsForCard } from './reviewVerdicts';
-import { hiveScratchRoot } from './workspacePaths';
+import { hiveScratchRoot, projectForKind } from './workspacePaths';
 import { isBossMailTarget } from './bossMail';
 import { isSmallCard, smallAutoMerge } from '../shared/smallLane';
 import { join, resolve } from 'node:path';
@@ -33,14 +33,16 @@ export async function triageSmallDone(this: HiveManager, msg: HiveMessage, lead:
   const sender = msg.from;
   const godId = this.registry().godId ?? 'god';
   const leadRaw = lead as unknown as Record<string, unknown>;
-  const kind = resolveRepoKind(leadRaw, doneMessageText(msg));
-  const repo = kind ? this.ffRepoDeps().repos?.[kind] : undefined;
+  const deps = this.ffRepoDeps();
+  const kind = resolveRepoKind(leadRaw, doneMessageText(msg), null, deps.repos);
+  const repo = kind ? deps.repos?.[kind] : undefined;
   if (!kind || !repo) return 'the repo of the batch could not be resolved';
+  const target = targetBranch(kind, deps.bases);
+  if (!target) return `the ${projectForKind(kind)} entry in projects.json has no base branch`;
   const git = this.ffMergeDeps?.git;
   const roster = Object.entries(this.registry().agents).map(([id, a]) => ({ id, name: a.name }));
   const branch = typedMergeBranch(repo, leadRaw, sender, roster, git);
   if (!branch) return 'the batch branch could not be resolved';
-  const target = targetBranch(kind);
   const read = (args: string[]): string => spawnSync('git', ['-C', repo, ...args], { encoding: 'utf8' }).stdout.trim();
   const base = read(['merge-base', target, branch]);
   const head = read(['rev-parse', branch]);
@@ -151,6 +153,7 @@ export async function closeSmallAfterMerge(this: HiveManager, sender: string, go
 
 /** The Boss gets exactly one line and the card waits for a hand merge: nothing is merged or dropped silently. */
 export function holdForBoss(this: HiveManager, sender: string, godId: string, initial: { branch: string; cardId?: string }, subject: string, reason: string): void {
+  this.revokeSizeSkip(initial.cardId, /conflict/i.test(`${subject} ${reason}`) ? 'merge-conflict' : 'merge-failed');
   if (initial.cardId) {
     const existing = this.cardRecord(initial.cardId);
     const nextStatus = existing?.status === 'doing' ? 'doing' : 'todo';
@@ -194,6 +197,14 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
     // Card lo9a1s: a send-back that landed while the review ran cancels this merge; the sent-back head must not land.
     if (this.cancelMergeForSendBack(initial, head, closing || this.preMergeCloseRequested.has(key))) return;
     if (initial.cardId) this.recordOwedFindings(initial.cardId, rev.findings);
+    // Card 1485: a skipped small done goes to the Code Reviewer after all when its merge review has anything to say.
+    const sizeSkip = !closing && !this.reviewWaitingOnMerge(initial.cardId) ? this.liveSizeSkip(initial.cardId, head, headFrom) : undefined;
+    if (sizeSkip && rev.blocking.length === 0 && (!rev.ok || rev.nonBlocking.length > 0)) {
+      this.revokeSizeSkip(initial.cardId, rev.ok ? 'review-findings' : 'review-unavailable');
+      this.openReviewCard(initial.cardId as string, { ...this.reviewInfoOf(initial), ...(rev.ok ? { findings: rev.nonBlocking } : { note: 'The merge review could not run on this small done; review without its findings.' }) });
+      return;
+    }
+    if (sizeSkip && rev.blocking.length > 0) this.revokeSizeSkip(initial.cardId, 'review-declined');
     if (!rev.ok && this.reviewWaitingOnMerge(initial.cardId) && !closing) {
       this.openReviewCard(initial.cardId as string, { ...this.reviewInfoOf(initial), note: rev.infra ? 'The merge review could not run (review service unavailable); review without its findings.' : 'The merge review failed or timed out; review without its findings.' });
       return;
@@ -277,13 +288,34 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
     // Card lorbp5: the suite re-run above can outlast a send-back that landed after the first check; look again just before merging.
     if (this.cancelMergeForSendBack(initial, head, closing || this.preMergeCloseRequested.has(key))) return;
     const finalRes = handleHarnessFfMerge(sender, msg, tasks, this.ffDeps(), roster, closing || this.preMergeCloseRequested.has(key), evidence, false, head, this.wakeCardsForDone(sender, msg, this.writtenAtOf(msg)));
-    if (finalRes && finalRes.ok) return this.recordAutoMergeSuccess(sender, godId, finalRes, closing || this.preMergeCloseRequested.has(key));
+    if (finalRes && finalRes.ok) {
+      // A skip measured at the worker's tip follows its merge to the landed head, which the close gate pins.
+      const live = this.liveSizeSkip(initial.cardId, head, headFrom);
+      if (live) live.head = finalRes.head;
+      return this.recordAutoMergeSuccess(sender, godId, finalRes, closing || this.preMergeCloseRequested.has(key));
+    }
     const why = !finalRes ? 'the merge was declined' : 'reason' in finalRes ? finalRes.reason : 'the target moved during the review';
     return this.holdForBoss(sender, godId, initial, 'reviewed but not merged', `${initial.branch} @ ${head.slice(0, 8)} passed the merge review but the merge was refused: ${why}`);
   }
 }
 
 
+
+/** An accept covers a merged head when it names that head or one the merged head contains, on the same target (card 5582). */
+function acceptedHeadOnMerged(passed: { repo?: string; head?: string; target?: string }, repo: string, head: string, target: string): boolean {
+  if (!passed.head || (passed.target && passed.target !== target)) return false;
+  if (passed.head === head) return true;
+  const r = spawnSync('git', ['-C', passed.repo || repo, 'merge-base', '--is-ancestor', passed.head, head], { encoding: 'utf8', timeout: 15000 });
+  return r.status === 0;
+}
+
+/** True when the branch's tip (if the branch exists in the repo) is on the merged head: a close must not drop newer unreviewed commits (card 5582). */
+function tipOnMerged(repo: string, branch: string | undefined, head: string): boolean {
+  if (!branch) return true;
+  const tip = spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], { encoding: 'utf8', timeout: 15000 });
+  if (tip.status !== 0) return true;
+  return spawnSync('git', ['-C', repo, 'merge-base', '--is-ancestor', tip.stdout.trim(), head], { encoding: 'utf8', timeout: 15000 }).status === 0;
+}
 
 /** A reassigned card keeps the former assignee's branch in its fields. When the merged branch is the current sender's own
  *  and the card names another worker's, the field follows the done and a reviewPassed for another branch is cleared (card 4940). */
@@ -307,8 +339,10 @@ export function followDoneBranch(this: HiveManager, cardId: string, merged: stri
  *  card declares in a typed field. A branch read from the done's prose is never recorded, so a later close cannot
  *  merge it (card 1902). */
 export function recordResolvedCampBranch(this: HiveManager, result: { branch: string; target: string; cardId?: string }, sender: string, msg: HiveMessage, tasks: readonly unknown[], wakeCards: readonly string[]): void {
-  if (!result.cardId || !result.branch || result.branch === result.target || result.target !== targetBranch('Camp')) return;
+  if (!result.cardId || !result.branch || result.branch === result.target || result.target !== targetBranch('Camp', this.ffRepoDeps().bases)) return;
   const card = resolveDoneCardCached(sender, msg, tasks, wakeCards).card;
+  // Card 5582: a replayed done on a closed card changes nothing.
+  if ((card as { status?: unknown } | null)?.status === 'done') return;
   this.followDoneBranch(result.cardId, result.branch, sender, card);
   if (!typedCardBranches(card).includes(result.branch)) return;
   this.patchTask(result.cardId, { resolvedBranch: result.branch } as Partial<Omit<HiveTask, 'id'>>);
@@ -394,8 +428,7 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
           this.appendLog({ kind: 'suite-finished', branch: result.branch, target: result.target, job: 'merge-review', durationMs: Date.now() - reviewStarted, outcome: reviewOutcome, agentId: sender });
         });
       // A Camp merge stays inside the suite queue: no later suite starts, or rebases onto the target, until it lands.
-      if (evidence && (evidence as Partial<QueuedCampSuite>).kind === 'GT') this.gtSuiteLane = this.gtSuiteLane.then(() => run);
-      else if (evidence) this.campSuiteLane = this.campSuiteLane.then(() => run);
+      if (evidence) this.holdSuiteLaneFor((evidence as Partial<QueuedCampSuite>).kind === 'GT', run);
       return;
     }
     this.recordAutoMergeSuccess(sender, godId, result, closing);
@@ -416,11 +449,12 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
     this.send({
       to: godId,
       act: 'inform',
-      subject: `MERGE CONFIG ERROR for ${result.cardId ?? result.branch}: ${result.project} repo missing`,
+      subject: `MERGE CONFIG ERROR for ${result.cardId ?? result.branch}: ${result.project} ${/does not exist on disk/.test(result.reason) ? 'repo missing' : 'projects.json entry'}`,
       body: `${sender}'s done is fine, but nothing can merge: ${result.reason}. Fix the ${result.project} entry in ${join(this.root() ?? '', PROJECTS_FILE)}, then merge ${branch} into ${result.target} by hand.`
     }, 'harness');
   } else if ('refused' in result) {
     if (closing) this.lastCloseRefusal = { reason: result.reason };
+    if (!closing) this.revokeSizeSkip(result.cardId, 'merge-failed');
     this.appendLog({
       kind: 'auto-merge-refuse',
       ok: false,
@@ -441,6 +475,9 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
     if (!closing && result.awaitsReview && result.cardId) this.lastAwaitsReview = result.cardId;
     const approval = result.reason === APPROVAL_PENDING;
     if (approval && !closing) this.lastApprovalHeld = true;
+    // Card 1485: a red gate or a conflict ends a skipped small done's merge; a later landing of its head is reviewed.
+    if (!closing && !approval && result.cardId && 'cause' in result && result.cause === 'tests') this.revokeSizeSkip(result.cardId, 'gate-red');
+    else if (!closing && !approval && result.cardId && /conflict/i.test(result.reason)) this.revokeSizeSkip(result.cardId, 'merge-conflict');
     // Already integrated is a finished close; any other skip leaves the merge undone, so the close is refused.
     if (closing && !('alreadyMerged' in result && result.alreadyMerged)) this.lastCloseRefusal = { reason: result.reason, landed: 'landedUnrecorded' in result && result.landedUnrecorded === true };
     this.appendLog({
@@ -463,10 +500,16 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
       this.postMergeCloseout({ repo: result.repo, worktree: result.worktree, branch: result.branch, target: result.target, head: result.head, review: false, workerId: sender }, 'auto-merge-closeout', result.cardId ?? null);
     }
     // An accepted card whose reviewed head is already on the target is finished: it closes here, so a replay at the next Camp start has nothing to reopen.
-    if (!closing && 'alreadyMerged' in result && result.alreadyMerged && result.cardId && result.head && this.reviewerPassedAtTip(result.cardId)) {
+    // Card 5582: followDoneBranch cleared the accept when worker B's branch differs from the accepted A's, so the tip check
+    // also reads the accept the card held before this done, when its head is the merged head or an ancestor of it.
+    const heldAccept = result.cardId ? (tasks.find((t) => (t as HiveTask | null)?.id === result.cardId) as HiveTask | undefined)?.reviewPassed : undefined;
+    const heldCard = result.cardId ? (tasks.find((t) => (t as HiveTask | null)?.id === result.cardId) as HiveTask | undefined) : undefined;
+    const acceptCovered = !!heldAccept && !!result.head && acceptedHeadOnMerged(heldAccept as { repo?: string; head?: string; target?: string }, result.repo, result.head, result.target)
+      && tipOnMerged(result.repo, heldAccept.branch, result.head) && tipOnMerged(result.repo, typeof heldCard?.branch === 'string' ? heldCard.branch : undefined, result.head);
+    if (!closing && 'alreadyMerged' in result && result.alreadyMerged && result.cardId && result.head && (acceptCovered || this.reviewerPassedAtTip(result.cardId))) {
       this.replayedReviewDones.delete(result.cardId);
       this.markCardMerged(result.cardId, result.head, result.target);
-      this.closeReplayedReviewDone(result.cardId, result.head, result.target, true);
+      this.closeReplayedReviewDone(result.cardId, result.head, result.target, true, undefined, acceptCovered ? heldAccept : undefined);
     }
     if (approval) {
       const card = tasks.find((t) => (t as HiveTask | null)?.id === result.cardId) as HiveTask | undefined;
@@ -477,6 +520,8 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
         this.patchTask(card.id, { approvalRequired: true, netHigherHeld: true });
         this.mailNetHigherHold(card.id, sender, measured);
       }
+      // The done is in and only Lime's look is left: a Boss review wait takes the card out of the worker's open cards, so no restart or nudge lands on it (an answer or a rework ends the wait).
+      if (card && card.status !== 'done' && !card.review) this.patchTask(card.id, { review: { requestedAt: new Date().toISOString() } } as Partial<Omit<HiveTask, 'id'>>);
       const measuredText = measured > 0 ? ` Measured prompt and tool-description text delta against the merge base: +${measured} characters on every turn that carries it.` : '';
       // A cardId the harness stamped reports how it was bound, not "typed".
       const bound = resolveDoneCardCached(sender, msg as Parameters<typeof resolveDoneCardCached>[1], tasks, this.wakeCardsForDone(sender, msg, this.writtenAtOf(msg)));
@@ -519,6 +564,8 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
       reason: result.reason,
       id: result.cardId ?? null
     });
+    // Card 1485: a declined merge ends a skipped small done's skip; a later landing of its head is reviewed.
+    if (!closing) this.revokeSizeSkip(result.cardId, /conflict/i.test(result.reason) ? 'merge-conflict' : result.cause === 'camp-suite' ? 'gate-red' : 'merge-failed');
     // Done means merged: a close whose merge declined reopens the card for its worker, but only for a decline the
     // worker can act on (rebase, conflict, tests on the branch). Anything else holds for the Boss with the reason.
     // An idle worker's diverged branch is rebased and the close retried once (card 1889); a worker on another card keeps the decline.
@@ -677,7 +724,7 @@ export function releaseHeldAsk(this: HiveManager, card: HiveTask, tip: string): 
   const now = new Date().toISOString();
   const entry = { ...held.entry, q, askedAt: now };
   const prior = Array.isArray(card.humanQA) ? card.humanQA : [];
-  this.patchTask(card.id, { humanQA: [...prior, entry], approveAction: { ...action, q, askedAt: now }, heldAsk: undefined } as Partial<Omit<HiveTask, 'id'>>);
+  this.patchTask(card.id, { humanQA: [...prior, entry], approveAction: { ...action, q, askedAt: now, infraHold: undefined }, heldAsk: undefined } as Partial<Omit<HiveTask, 'id'>>);
   this.appendLog({ kind: 'merge-ask-released', id: card.id, branch: action.branch, head: tip, heldSince: held.since });
 }
 

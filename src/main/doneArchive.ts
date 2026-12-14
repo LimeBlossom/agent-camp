@@ -14,6 +14,15 @@ const APPEND_LOCK_WAIT_MS = 10_000;
 const LOCK_RETRY_MS = 5;
 /** A lock file with no readable pid younger than this is mid-write by its owner, not stale. */
 const PARTIAL_LOCK_GRACE_MS = 2_000;
+/** Longest a releasing writer yields to a waiting one. The yield ends the moment the waiter takes the lock, so this only
+ *  caps a live-but-unscheduled waiter; it is far above any scheduling stall under load (a 50 ms cap let a descheduled
+ *  waiter lose every round). */
+const HANDOFF_MAX_MS = 1_000;
+const WAIT_MARK = '.wait.';
+/** A live waiter touches its mark at least every WAIT_TOUCH_MS; a mark untouched for WAIT_STALE_MS belongs to a waiter
+ *  that died (SIGKILL skips the finally) whose pid may since have been reused by a long-lived process. */
+const WAIT_TOUCH_MS = 200;
+const WAIT_STALE_MS = 5_000;
 const READ_CHUNK = 1 << 20;
 const NEWLINE = 0x0a;
 
@@ -34,8 +43,11 @@ export function tryLock(lockFile: string): boolean {
   if (held.has(key)) return true;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      const fd = fs.openSync(key, 'wx');
-      try { fs.writeSync(fd, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() })); } finally { fs.closeSync(fd); }
+      // Written whole under a private name, then linked into place: a reader never sees the lock half-written
+      // (an empty read used to count as stale and let a second holder in, which lost lines).
+      const mine = `${key}.new.${process.pid}`;
+      fs.writeFileSync(mine, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }), { flag: 'w' });
+      try { fs.linkSync(mine, key); } finally { try { fs.unlinkSync(mine); } catch { /* gone */ } }
       held.add(key);
       return true;
     } catch (e) {
@@ -46,7 +58,10 @@ export function tryLock(lockFile: string): boolean {
     try {
       raw = fs.readFileSync(key, 'utf8');
       owner = JSON.parse(raw) as { pid?: unknown };
-    } catch {
+    } catch (e) {
+      // Released between our failed link and this read: retry the link. Unlinking here would remove the lock the next
+      // writer just took, and two writers would hold it at once (lost lines).
+      if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
       // Empty or half-written: its owner is between create and write, so it is live unless the file is old.
       try { if (Date.now() - fs.statSync(key).mtimeMs < PARTIAL_LOCK_GRACE_MS) return false; } catch { continue; }
     }
@@ -63,13 +78,48 @@ export function unlock(lockFile: string): void {
 }
 
 const sleeper = new Int32Array(new SharedArrayBuffer(4));
-function lockWaiting(lockFile: string, waitMs: number): boolean {
-  const until = Date.now() + waitMs;
-  while (!tryLock(lockFile)) {
-    if (Date.now() > until) return false;
-    Atomics.wait(sleeper, 0, 0, LOCK_RETRY_MS);
+/** Waiters announce themselves with an empty `<lock>.wait.<pid>` file so the releasing writer can hand the lock over. */
+function otherWaiterAlive(lockFile: string): boolean {
+  const dir = path.dirname(lockFile);
+  const prefix = path.basename(lockFile) + WAIT_MARK;
+  let names: string[];
+  try { names = fs.readdirSync(dir); } catch { return false; }
+  for (const n of names) {
+    if (!n.startsWith(prefix)) continue;
+    const pid = Number(n.slice(prefix.length));
+    if (pid === process.pid || !pidAlive(pid)) continue;
+    const mark = path.join(dir, n);
+    try {
+      if (Date.now() - fs.statSync(mark).mtimeMs > WAIT_STALE_MS) { fs.unlinkSync(mark); continue; }
+    } catch { continue; }
+    return true;
   }
-  return true;
+  return false;
+}
+
+/** Exported so the fairness test drives the real wait path (mark, poll). */
+export function lockWaiting(lockFile: string, waitMs: number): boolean {
+  if (tryLock(lockFile)) return true;
+  const mark = `${path.resolve(lockFile)}${WAIT_MARK}${process.pid}`;
+  try { fs.writeFileSync(mark, ''); } catch { /* unmarked: still waits, only loses the handoff */ }
+  try {
+    const until = Date.now() + waitMs;
+    let touched = Date.now();
+    while (!tryLock(lockFile)) {
+      const now = Date.now();
+      if (now > until) return false;
+      if (now - touched >= WAIT_TOUCH_MS) { touched = now; try { fs.utimesSync(mark, now / 1000, now / 1000); } catch { /* gone */ } }
+      Atomics.wait(sleeper, 0, 0, LOCK_RETRY_MS);
+    }
+    return true;
+  } finally { try { fs.unlinkSync(mark); } catch { /* already gone */ } }
+}
+
+/** After releasing, give a waiting process the lock before taking it again: no starvation by construction. Bounded,
+ *  and it ends as soon as the waiter has taken the lock or no waiter is left. */
+function yieldToWaiter(lockFile: string): void {
+  const until = Date.now() + HANDOFF_MAX_MS;
+  while (Date.now() < until && !fs.existsSync(lockFile) && otherWaiterAlive(lockFile)) Atomics.wait(sleeper, 0, 0, 1);
 }
 
 export const lockFileFor = (archiveFile: string): string => path.join(path.dirname(archiveFile), ARCHIVE_LOCK);
@@ -124,7 +174,7 @@ export function appendArchiveLines(file: string, cards: readonly Card[], archive
       opts.onFsync?.(file);
     } finally { fs.closeSync(fd); }
   } finally {
-    if (!mine) unlock(lock);
+    if (!mine) { unlock(lock); yieldToWaiter(lock); }
   }
 }
 

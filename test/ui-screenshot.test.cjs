@@ -253,3 +253,71 @@ test('scripts/ui-screenshot captures main and settings:Voice PNGs with no DISPLA
     fs.rmSync(outDir, { recursive: true, force: true });
   }
 });
+
+// Card lo3leb: the reap's error names only processes it signaled. These drive reapRunProcesses with a scripted process table.
+const { reapRunProcesses } = require(SCRIPT);
+
+function fakeIo(scans, { timeoutMs = 100 } = {}) {
+  let t = 0;
+  const kills = [];
+  let i = 0;
+  return {
+    kills,
+    io: {
+      pids: () => scans[Math.min(i++, scans.length - 1)].slice(),
+      kill: (pid) => kills.push(pid),
+      now: () => t,
+      pause: (ms) => { t += ms; },
+      timeoutMs
+    }
+  };
+}
+
+test('reap: pids never signaled are absent from the error, and get one last signal instead', () => {
+  // timeoutMs of 20 allows exactly one round: kill 10, pause 20, scan -> [10, 99]; the deadline passes with 99 never signaled.
+  const { io, kills } = fakeIo([[10], [10, 99]], { timeoutMs: 20 });
+  let message = '';
+  try { reapRunProcesses('/run', io); } catch (err) { message = err.message; }
+  assert.match(message, /still alive after SIGKILL: 10$/, message);
+  assert.doesNotMatch(message, /99/);
+  assert.deepEqual(kills, [10, 99], 'the unsignaled newcomer is signaled once at the end');
+});
+
+test('reap: a quiet table ends without an error', () => {
+  const { io, kills } = fakeIo([[10], [], [], []]);
+  reapRunProcesses('/run', io);
+  assert.deepEqual(kills, [10]);
+});
+
+// Review send-back 1: under Electron, require.main is not the entry module, so a gate that tests it before
+// CAMP_UI_SHOT_CHILD exported and never booted. A bogus appRoot proves the child path runs without a build.
+const CHILD_BOOT_WAIT_MS = 60 * 1000;
+
+test('child mode under Electron reaches runElectronChild', { skip: fs.existsSync(ELECTRON_BIN) ? false : 'node_modules/.bin/electron not installed', timeout: CHILD_BOOT_WAIT_MS + 10 * 1000 }, async () => {
+  const bogus = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-ui-shot-child-'));
+  const env = screenshotEnv();
+  env.CAMP_UI_SHOT_CHILD = '1';
+  env.CAMP_UI_SHOT_OPTS = JSON.stringify({ appRoot: bogus, outDir: bogus, views: ['main'], width: 800, height: 600, waitMs: 0 });
+  const args = ['--ozone-platform=headless', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage', `--user-data-dir=${path.join(bogus, 'user-data')}`, SCRIPT];
+  const child = require('node:child_process').spawn(ELECTRON_BIN, args, { cwd: bogus, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  let output = '';
+  const expected = path.join(bogus, 'out', 'main', 'index.js');
+  try {
+    // Electron stays up after a load error, so the test reads output until the error shows, then kills the group.
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, CHILD_BOOT_WAIT_MS);
+      const onData = (chunk) => {
+        output += chunk;
+        if (output.includes(expected) && output.includes('runElectronChild')) { clearTimeout(timer); resolve(); }
+      };
+      child.stdout.on('data', onData);
+      child.stderr.on('data', onData);
+      child.on('exit', () => { clearTimeout(timer); resolve(); });
+    });
+  } finally {
+    try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+    fs.rmSync(bogus, { recursive: true, force: true });
+  }
+  assert.ok(output.includes(`Cannot find module '${expected}'`), `expected the child to try loading ${expected}; output:\n${output}`);
+  assert.match(output, /at runElectronChild /);
+});

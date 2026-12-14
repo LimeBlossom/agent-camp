@@ -80,7 +80,7 @@ export function routeHumanAnswer(this: HiveManager, taskId: string, q: string, a
     const notes = joinNote((task as { notes?: unknown }).notes, line) ?? (task as { notes?: unknown }).notes;
     const next = (ledger as HiveTask[]).map((t) => t?.id === taskId ? { ...t, ...release.patch, ...spent, notes, claimId: undefined, claimedAt: undefined, claimStartedAt: undefined } as HiveTask : t);
     if (this.writeTasks(next)) {
-      this.setArchived(release.archive, true);
+      this.setArchived(release.archive, true, { caller: 'done-release', reason: `change request on ${taskId} released the card` });
       return toBoss(`The change request on ${taskId} released the card to the pool and archived ${release.archive}; the next pool worker takes it with the answer in its notes.`, false, true);
     }
     return toBoss();
@@ -332,6 +332,10 @@ export function applyRework(this: HiveManager, sender: string, msg: HiveMessage)
   const capped = this.sendBackCapHold(sender, msg, built.card, built.patch);
   if (capped) return capped;
   if (this.isBossActor(sender) && typeof built.patch.sendBacks === 'number') built.patch.sendBackCapBase = built.patch.sendBacks;
+  const heldDesign = (built.card as { designReview?: unknown }).designReview;
+  if (this.isBossActor(sender) && heldDesign && typeof heldDesign === 'object' && (heldDesign as { held?: unknown }).held === true) {
+    (built.patch as Record<string, unknown>).designReview = { ...(heldDesign as Record<string, unknown>), held: undefined };
+  }
   // escalated, not msg.escalate: Camp's own review send-back escalates with escalate:false on the message (card 2409).
   const { id: cardId, assignee, reopen, poolRequeue, escalated, target, patch } = built;
   const escalateLog = { escalate: escalated, ...(target ? { escalateTo: target.to, escalateTier: target.tier, ...(target.from ? { escalateFrom: target.from } : {}) } : {}) };

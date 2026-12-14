@@ -29,5 +29,7 @@ export async function gatherBranchState(cwd: string): Promise<StartPacketGit | n
   }
   const dirty = (await run(cwd, ['status', '--porcelain']))?.split('\n').filter(Boolean).map((l) => l.slice(3)) ?? [];
   const commits = (await run(cwd, ['log', `-${START_PACKET_COMMITS}`, '--format=%h %s']))?.split('\n').filter(Boolean) ?? [];
-  return { branch, base: base || 'none', ahead, behind, dirty, commits };
+  const head = (await run(cwd, ['rev-parse', 'HEAD']))?.trim() || undefined;
+  const diffStat = baseRef && ahead ? ((await run(cwd, ['diff', '--stat', `${baseRef}...HEAD`]))?.trim() || undefined) : undefined;
+  return { branch, base: base || 'none', ahead, behind, dirty, commits, head, diffStat };
 }

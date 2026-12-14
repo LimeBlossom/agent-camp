@@ -97,7 +97,7 @@ test('T4a: an unstamped done from a sender whose card was reassigned is not held
   await f.verdict(RED);
 });
 
-test('T4b: an unstamped done while two checks are pending for the sender is held under neither', { todo: 'refuseDoneDuringBaseCheck still falls back to the first pending card of the sender (rev-10 rows 3 and 4 were never implemented): follow-up card' }, async (t) => {
+test('T4b: an unstamped done while two checks are pending for the sender is held under neither', async (t) => {
   const f = await floor(t);
   f.readyFor('c1', 'worker-1');
   f.readyFor('c2', 'worker-1');

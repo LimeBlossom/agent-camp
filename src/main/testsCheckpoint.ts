@@ -52,7 +52,7 @@ export interface CheckpointDeps {
   ledger(event: Record<string, unknown>): void;
 }
 
-const TEST_PATH = /(^|\/)(tests?|test-support|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$|Tests?\.cs$/;
+const TEST_PATH = /(^|\/)([\w.-]*\.)?([Tt]ests?|test-support|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$|(Tests?|Spec)\.cs$|_test\.(go|py)$|(^|\/)test_[^/]*\.py$/;
 
 /** True when every changed file is a test file (also true for no files: nothing changed holds no fix). */
 export function onlyTestFiles(files: readonly string[]): boolean {
@@ -74,9 +74,17 @@ export async function headHoldsFix(ready: TestsReady, deps: { changedFiles(ready
   }
 }
 
+/** Settled for this agent: a checkpoint settled for an earlier assignee does not settle a card reassigned since (card 1183). */
+export function checkpointSettledFor(card: { testsCheckpoint?: { assignee?: string } | undefined }, agentId: string): boolean {
+  const cp = card.testsCheckpoint;
+  return cp !== undefined && (cp.assignee === undefined || cp.assignee === agentId);
+}
+
 export const ALL_UNCOVERED_CONTINUE = 'No restart is coming: your testsReady names every step uncovered, so there is no implement session. Continue the card in this session now, through to your done message.';
 
 export const COVERAGE_CONTINUE = 'No restart is coming: this is a coverage step, its tests already pass on the base and there is no code to implement. Continue the card in this session now, through to your done message.';
+
+export const FIX_IN_HEAD_CONTINUE = 'No restart is coming: your testsReady head already holds the fix, so there is no implement session. Continue the card in this session now, through to your done message.';
 
 export function createTestsCheckpoint(deps: CheckpointDeps) {
   /** Whether a testsReady declaration from `agentId` on `cardId` starts the checkpoint. */
@@ -85,20 +93,32 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
     const a = deps.agent(agentId);
     if (!a || a.isGod || !a.live || isTestsOnlyRole(a.role)) return null;
     const card = deps.card(cardId);
-    if (!card || card.assignee !== agentId || card.testsCheckpoint !== undefined) return null;
+    if (!card || card.assignee !== agentId || checkpointSettledFor(card as { testsCheckpoint?: { assignee?: string } }, agentId)) return null;
     return { a, card };
   }
 
   /** Whether the card is still the one this signal started on: open, same assignee, same testsReady head, checkpoint unsettled. Rechecked after every await. */
   function stillCurrent(agentId: string, cardId: string, ready: TestsReady): boolean {
     const card = deps.card(cardId) as ({ status?: string; testsReady?: { head?: string } } & ReturnType<CheckpointDeps['card']>) | null;
-    if (!card || card.assignee !== agentId || card.testsCheckpoint !== undefined) return false;
-    if (card.status === 'done') return false;
+    if (!card || card.assignee !== agentId || checkpointSettledFor(card as { testsCheckpoint?: { assignee?: string } }, agentId)) return false;
+    if (card.status !== undefined && card.status !== 'todo' && card.status !== 'doing' && card.status !== 'blocked') return false;
     if (card.testsReady?.head !== undefined && card.testsReady.head !== ready.head) return false;
     return true;
   }
 
+  /** card+head signals still running: a repeat testsReady for the same head, including re-armed signals (card 1183), must not run the checkpoint twice. Removed when the signal ends, however it ends. */
+  const inFlight = new Set<string>();
+  /** Which card+head signal currently holds each agent's implement mail. */
+  const holder = new Map<string, string>();
+
   async function onSignal(agentId: string, cardId: string, ready: TestsReady): Promise<{ fired: boolean }> {
+    const key = `${cardId}\u0000${ready.head}`;
+    if (inFlight.has(key)) return { fired: false };
+    inFlight.add(key);
+    try { return await run(agentId, cardId, ready); } finally { inFlight.delete(key); }
+  }
+
+  async function run(agentId: string, cardId: string, ready: TestsReady): Promise<{ fired: boolean }> {
     const hit = eligible(agentId, cardId, ready);
     if (!hit) return { fired: false };
     const { a, card } = hit;
@@ -115,14 +135,15 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
       deps.tell(agentId, cardId, ALL_UNCOVERED_CONTINUE);
       return { fired: false };
     }
-    // Tests and fix in one commit: the work is finished. Settle so it never repeats; no restart, handoff or mail,
-    // so the worker's own done reaches the Boss and the worker is free for the pool.
+    // Tests and fix in one commit: the work is finished. Settle so it never repeats; no restart or handoff, but tell
+    // the worker to carry on, since it ended its turn expecting one.
     let fixed = false;
     try { fixed = (await deps.holdsFix?.(ready)) === true; } catch { /* unknown: restart as before */ }
     if (!stillCurrent(agentId, cardId, ready)) return { fired: false };
     if (fixed) {
       deps.settle(cardId, `Checkpoint: testsReady head ${ready.head.slice(0, 8)} already holds the fix; no implement session. The card goes to review on the worker's done.`);
       deps.ledger({ kind: 'tests-checkpoint', phase: 'fix-in-head', agentId, cardId, branch: ready.branch, head: ready.head });
+      deps.tell(agentId, cardId, FIX_IN_HEAD_CONTINUE);
       return { fired: false };
     }
     const before = currentStep({ ...card, testsReady: undefined });
@@ -135,14 +156,30 @@ export function createTestsCheckpoint(deps: CheckpointDeps) {
       : `Checkpoint: failing tests committed; implementing on ${a.name}'s current model in a fresh session.`;
     deps.settle(cardId, note);
     // The mail goes to the fresh session only: held until the restart runs, never read by this one.
-    deps.holdMail(agentId, cardId);
-    const r = await deps.switcher.freshRestart(agentId, 'checkpoint', repick ? { repick: true } : undefined);
-    if (!r.ok || r.state === 'applied') deps.releaseMail(agentId);
+    try { deps.holdMail(agentId, cardId); } catch (e) {
+      // holdMail may have applied part of the hold before throwing; no signal holds the mail here, so free it unless another signal's hold is live.
+      if (!holder.has(agentId)) { try { deps.releaseMail(agentId); } catch { /* best effort */ } }
+      throw e;
+    }
+    const key = `${cardId}\u0000${ready.head}`;
+    holder.set(agentId, key);
+    // Only the signal that holds the mail may lift it: a stale old-head signal ending late must not free the new head's hold.
+    const release = () => { if (holder.get(agentId) === key) { holder.delete(agentId); deps.releaseMail(agentId); } };
+    let r: Awaited<ReturnType<typeof deps.switcher.freshRestart>>;
+    try { r = await deps.switcher.freshRestart(agentId, 'checkpoint', repick ? { repick: true } : undefined); } catch (e) { release(); throw e; }
+    if (!r.ok || r.state === 'applied') release();
     deps.ledger({ kind: 'tests-checkpoint', phase: 'restarted', agentId, cardId, branch: ready.branch, head: ready.head });
     return { fired: true };
   }
 
-  return { onSignal };
+  /** Fire-and-forget entry for the testsReady observer: a restart that throws is logged, never an unhandled rejection (card 1183). */
+  async function observe(agentId: string, cardId: string, ready: TestsReady): Promise<void> {
+    try { await onSignal(agentId, cardId, ready); } catch (e) {
+      try { deps.ledger({ kind: 'tests-checkpoint', phase: 'signal-failed', agentId, cardId, branch: ready.branch, head: ready.head, error: String((e as Error)?.message ?? e) }); } catch { /* log unavailable */ }
+    }
+  }
+
+  return { onSignal, observe };
 }
 
 export type TestsCheckpoint = ReturnType<typeof createTestsCheckpoint>;

@@ -557,7 +557,7 @@ export function installLimits(): void {
     pendingSwitches.delete(agentId);
     if (p.toEntry) limitTargets.set(agentId, { entry: p.toEntry, atMs: Date.now() });
     ptyManager.kill(ptyId);
-    teardownPty(ptyId, { dormant: true });
+    teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:limit-switch', reason: 'engine limit switch parks the PTY' });
     const verdict = restartVerdict(agentId, p, nextOpenCard(agentId)?.id, hive.registry().godId);
     if (!verdict.run) {
       hive.appendLog(verdict.logRow as Parameters<typeof hive.appendLog>[0]);

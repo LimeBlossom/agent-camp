@@ -52,18 +52,9 @@ export function bossDigestNudgeLines(lines: readonly string[]): string[] {
   return lines.slice(-BOSS_DIGEST_NUDGE_LINES);
 }
 
-/** The Boss's FYI lines as one line of text (a nudge is typed into a terminal, so it never carries a newline). */
-function digestBlock(lines: string[]): string {
-  const typed = bossDigestNudgeLines(lines);
-  // A quoted wrap-up marker would make a normal nudge read as a closing one and be rebuilt without these lines.
-  const kept = typed.map((l) => l.split(CLOSING_MARK).join(CLOSING_MARK.toLowerCase()).replace(/\s+/g, ' ').trim()).filter(Boolean);
-  if (!kept.length) return '';
-  const waiting = lines.length - typed.length;
-  return ` FYI since your last nudge (no action or ack needed): ${kept.map((l, i) => `[${i + 1}] ${l}`).join(' ')}${waiting > 0 ? ` (${waiting} more older lines follow in your next nudge; the full messages are in inbox/.done)` : ''}`;
-}
-
-export function inboxNudgeText(ids: string[], recipient: 'worker' | 'boss' = 'worker', closing = false, digest: string[] = []): string {
-  const fyi = recipient === 'boss' ? digestBlock(digest) : '';
+export function inboxNudgeText(ids: string[], recipient: 'worker' | 'boss' = 'worker', closing = false, _digest: string[] = []): string {
+  // The Boss nudge names only what it must work; FYI digest lines stay in log.jsonl and inbox/.done (never typed).
+  const fyi = '';
   const named = ids.length ? ` — at least: ${ids.join(', ')}` : '';
   if (closing) return `${NUDGE_HEAD}${named}. ${recipient === 'boss' ? BOSS_CLOSING : WORKER_CLOSING}${fyi}`;
   // The standing rules (ack usage, autonomy, escalation) live in the protocol files read at session start.

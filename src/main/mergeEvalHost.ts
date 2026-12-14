@@ -17,7 +17,8 @@ export interface FfMergeInput {
   sender: string;
   msg: HiveMessageLike;
   tasks: readonly unknown[];
-  repos: { GT?: string; HoHo?: string; Camp?: string };
+  repos: { GT?: string; HoHo?: string; Camp?: string; [kind: string]: string | undefined };
+  bases?: Record<string, string>;
   localOnlyAgents?: string[];
   roster: readonly RosterEntry[];
   closing: boolean;

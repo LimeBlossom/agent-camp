@@ -15,6 +15,8 @@ import { basename, extname, join } from 'node:path';
 
 /** Largest output part (chars) a worker sees whole. */
 export const OUTPUT_PART_CAP_CHARS = 4000;
+/** Longest path the cut marker names whole; a longer one keeps its end, so the marker plus the 800-char tail always fit the cap. */
+const MARKER_PATH_MAX_CHARS = 2000;
 /** Chars kept from the start and the end of a cut part. */
 export const EXCERPT_HEAD_CHARS = 3000;
 export const EXCERPT_TAIL_CHARS = 800;
@@ -37,7 +39,7 @@ export const CUT_PARTS: Record<string, readonly string[]> = {
 /** A Bash command or REPL script carrying this token asks for its whole output (set it as an env var or a comment). */
 export const FULL_OUTPUT_TOKEN = 'CAMP_FULL_OUTPUT=1';
 /** Reads of these stay whole: the worker's own card and inbox files. */
-const OWN_READ_PATH = /(?:^|\/)(?:inbox\/|my-tasks\.md$|memory\.md$)/;
+const OWN_READ_PATH = /(?:^|[\\/])(?:inbox[\\/]|my-tasks\.md$|memory\.md$)/;
 /** Command names that print the worker's own cards or inbox. */
 const OWN_READ_COMMAND = /(?:^|[\s;&|(])(?:hive-card|hive-ack)(?=\s|$)/;
 const getPart = (o: Record<string, unknown>, path: string): unknown => path.split('.').reduce<unknown>((a, k) => (isRecord(a) ? a[k] : undefined), o);
@@ -54,7 +56,7 @@ function exemptFromCut(p: ToolHookPayload): boolean {
   if (p.tool_name === 'Bash' && OWN_READ_COMMAND.test(text)) return true;
   if (p.tool_name === 'Read' && typeof input.file_path === 'string') {
     // A spill file is opened on purpose, so a range of it comes back whole rather than being cut again.
-    if (OWN_READ_PATH.test(input.file_path) || input.file_path.split('/').includes(TOOL_OUTPUT_DIR)) return true;
+    if (OWN_READ_PATH.test(input.file_path) || input.file_path.split(/[\\/]/).includes(TOOL_OUTPUT_DIR)) return true;
   }
   return false;
 }
@@ -79,7 +81,8 @@ const isHighSurrogate = (c: number): boolean => c >= 0xd800 && c <= 0xdbff;
 const isLowSurrogate = (c: number): boolean => c >= 0xdc00 && c <= 0xdfff;
 
 /** Marker text for a cut, sized for the worst case (every number as wide as the whole text). */
-function cutMarker(cutChars: number, total: number, cutLines: number, file: string): string {
+function cutMarker(cutChars: number, total: number, cutLines: number, fullFile: string): string {
+  const file = fullFile.length > MARKER_PATH_MAX_CHARS ? `…${fullFile.slice(-MARKER_PATH_MAX_CHARS)}` : fullFile;
   return `\n[camp: ${cutChars} of ${total} chars (${cutLines} lines) cut here; whole output: ${file} ]\n`;
 }
 
@@ -148,7 +151,7 @@ function markShimCut(cutText: string, total: number, lines: number, file: string
 
 /** The tool response with each over-cap part cut, or null when nothing needs cutting or the
  *  whole text could not be saved (the original then goes through untouched). */
-export function excerptToolOutput(p: ToolHookPayload, opts: { fallbackDir?: string } = {}): Record<string, unknown> | null {
+export function excerptToolOutput(p: ToolHookPayload, opts: { fallbackDir?: string; dir?: string } = {}): Record<string, unknown> | null {
   const adopted = new Set<string>();
   try {
     return excerptParts(p, opts, adopted);
@@ -159,7 +162,7 @@ export function excerptToolOutput(p: ToolHookPayload, opts: { fallbackDir?: stri
   }
 }
 
-function excerptParts(p: ToolHookPayload, opts: { fallbackDir?: string }, adopted: Set<string>): Record<string, unknown> | null {
+function excerptParts(p: ToolHookPayload, opts: { fallbackDir?: string; dir?: string }, adopted: Set<string>): Record<string, unknown> | null {
   {
     const parts = CUT_PARTS[p.tool_name ?? ''];
     const response = p.tool_response;
@@ -170,10 +173,11 @@ function excerptParts(p: ToolHookPayload, opts: { fallbackDir?: string }, adopte
     const long = parts.filter((k) => { const v = getPart(response, k); return typeof v === 'string' && (v.length > OUTPUT_PART_CAP_CHARS || isRecord(saved[k])); });
     // An exempt call returns null, so the model gets Claude Code's own whole output; the shim cut only the frame's copy.
     if (!long.length || exemptFromCut(p)) return null;
-    const dir = p.scratchpad_dir ? join(p.scratchpad_dir, TOOL_OUTPUT_DIR) : (opts.fallbackDir ?? join(tmpdir(), TOOL_OUTPUT_DIR));
+    // opts.dir is a folder the worker's jail binds (its hive-scratch dir); the session scratchpad sits in the jail's tmpfs /tmp and its spills cannot be opened (card 1147).
+    const dir = opts.dir ?? (p.scratchpad_dir ? join(p.scratchpad_dir, TOOL_OUTPUT_DIR) : (opts.fallbackDir ?? join(tmpdir(), TOOL_OUTPUT_DIR)));
     mkdirSync(dir, { recursive: true });
     // Only the fallback dir needs this: a session scratchpad is cleared with its session.
-    if (!p.scratchpad_dir) pruneOldOutputs(dir);
+    if (opts.dir || !p.scratchpad_dir) pruneOldOutputs(dir);
     const id = safeName(p.tool_use_id ?? `${Date.now()}-${process.pid}`);
     let out: Record<string, unknown> = { ...response };
     for (const k of long) {
@@ -256,18 +260,20 @@ export function imageSize(file: string): { width: number; height: number } | nul
 }
 
 /**
- * A Read of a spill file (a path under TOOL_OUTPUT_DIR) with no offset or limit gets a limit,
- * so reading the file back does not undo the output cap. A ranged Read passes untouched.
+ * A Read of a spill file (a path under TOOL_OUTPUT_DIR) whose limit is absent, not a number or above
+ * SPILL_READ_LIMIT_LINES gets that limit (an offset is kept), so reading the file back does not undo the output cap.
  */
 export function capSpillRead(p: ToolHookPayload): { updatedInput: Record<string, unknown>; additionalContext: string } | null {
   try {
     if (p.tool_name !== 'Read' || !isRecord(p.tool_input)) return null;
     const src = p.tool_input.file_path;
     if (typeof src !== 'string' || !src.split(/[\\/]/).includes(TOOL_OUTPUT_DIR)) return null;
-    if (p.tool_input.offset !== undefined || p.tool_input.limit !== undefined) return null;
+    const limit = Number(p.tool_input.limit ?? NaN);
+    if (limit <= SPILL_READ_LIMIT_LINES && limit >= 1) return null;
+    const from = p.tool_input.offset === undefined ? 'the first' : 'at most the next';
     return {
       updatedInput: { ...p.tool_input, limit: SPILL_READ_LIMIT_LINES },
-      additionalContext: `Camp read only the first ${SPILL_READ_LIMIT_LINES} lines of this saved tool output. Read it again with offset and limit to page further, or grep it.`
+      additionalContext: `Camp read ${from} ${SPILL_READ_LIMIT_LINES} lines of this saved tool output. Read it again with offset and a limit of ${SPILL_READ_LIMIT_LINES} or less to page further, or grep it.`
     };
   } catch {
     return null;

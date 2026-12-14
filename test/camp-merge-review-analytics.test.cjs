@@ -81,3 +81,23 @@ test('the posted report sums to the lifetime total even when the finding list ha
   assert.match(posted[0], /Findings 9: real 1, fixed 0, false 0, unjudged 8 \(card still open 5, closed without verdict 0, superseded by a later review of the card 0, no card attributed 0, review failed 3\)/);
   assert.match(posted[0], /Missed by the reviewer of record: 1 of 1 real findings/);
 });
+
+test('a text-rule finding counts in the ledger row, totals and finding list alike, also when the model review failed', async () => {
+  const MR = require('../test-support/load-ts.cjs')('src/main/mergeReview.ts');
+  const diff = 'diff --git a/Assets/Scripts/Core/AbilityRegistry.cs b/Assets/Scripts/Core/AbilityRegistry.cs\n+++ b/Assets/Scripts/Core/AbilityRegistry.cs\n@@ -1 +1 @@\n+Description = "Throws a molten spear that lingers";\n';
+  for (const modelOk of [true, false]) {
+    let stored = {};
+    const r = new MR.MergeReviewer({
+      repos: () => ['/repos/GravityTactics'], enabled: () => true, now: () => 0,
+      git: (cwd, args) => (args[0] === 'diff' && args.includes('--name-only') ? 'Assets/Scripts/Core/AbilityRegistry.cs\0' : args[0] === 'rev-parse' ? 'aaa111' : diff),
+      runReview: async () => (modelOk ? { ok: true, stdout: 'REVIEW_BEGIN\n1. a.cs:1 breaks\nREVIEW_END\nCREDITS_USAGE {"route":"agent-sdk-review","cost_usd":0.07,"num_turns":4}\n' } : { ok: false, stdout: 'crashed' }),
+      notifyBoss: () => {}, postResult: () => {}, verdicts: () => ({}), publishFindings: () => {}, creditLeft: () => undefined, log: () => {},
+      loadState: () => stored, saveState: (s) => { stored = JSON.parse(JSON.stringify(s)); },
+    });
+    await r.reviewBranch({ repo: '/repos/GravityTactics', branch: 'b', head: 'h1', base: 'base' });
+    const ledger = stored.ledger.reduce((n, l) => n + l.findings, 0);
+    assert.ok(stored.findingList.length >= 1, 'text finding present');
+    assert.equal(ledger, stored.totals.findings);
+    assert.equal(ledger, stored.findingList.length);
+  }
+});

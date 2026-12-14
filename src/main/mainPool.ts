@@ -164,7 +164,7 @@ export function installPool(): void {
     isPaused: (id) => control.snapshot(id).paused || control.snapshot(id).halted,
     ptyForAgent,
     kill: (ptyId) => ptyManager.kill(ptyId),
-    teardownDormant: (ptyId) => teardownPty(ptyId, { dormant: true })
+    teardownDormant: (ptyId) => teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:pool-teardown', reason: 'pool parked the PTY' })
   }));
   hive.setModelTiersSource(() => parseModelTiers(readConfig().modelTiers));
   hive.setCurrentEntrySource((id) => switchAgentView(id)?.current);
@@ -201,7 +201,7 @@ export function installPool(): void {
     const ptyId = ptyForAgent(agentId);
     if (refuse === true || !ptyId || !idleParkable(agentId)) { done(false); return false; }
     ptyManager.kill(ptyId);
-    teardownPty(ptyId, { dormant: true });
+    teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:idle-park', reason: 'idle agent parked by the pool' });
     hive.appendLog({ kind: 'closing-time-auto-ack', agentId });
     done(true);
     return true;
@@ -770,7 +770,7 @@ export function parkQuietSessions(work: FloorWork): void {
     const ptyId = ptyForAgent(agentId);
     if (!ptyId) continue;
     try { ptyManager.kill(ptyId); } catch { /* already gone */ }
-    teardownPty(ptyId, { dormant: true });
+    teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:pool-reclaim', reason: 'pool reclaimed the slot' });
     hive.appendLog({ kind: 'restart-pending-parked', agentId });
   }
 }

@@ -138,6 +138,29 @@ test('crash 4: the index extends from its last offset on append and rebuilds whe
   assert.deepEqual(idx.ids(), ['z']);
 });
 
+test('crash 6b: a lock file is never visible empty or half-written while a process takes it', async (t) => {
+  const { spawn } = require('node:child_process');
+  const dir = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'lock-vis-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'tasks-archive.jsonl');
+  const lock = path.join(dir, archive().ARCHIVE_LOCK);
+  const script = `const load = require('./test-support/load-ts.cjs'); const { appendArchiveLines } = load('src/main/doneArchive.ts');
+for (let i = 0; i < 300; i++) appendArchiveLines(${JSON.stringify(file)}, [{ id: 'x-' + i, status: 'done' }], '${OLD}');`;
+  const child = spawn(process.execPath, ['-e', script], { cwd: path.join(__dirname, '..'), stdio: 'inherit' });
+  let done = false;
+  const exited = new Promise((res) => child.on('exit', (c) => { done = true; res(c); }));
+  let seen = 0, bad = 0;
+  while (!done) {
+    let body;
+    try { body = fs.readFileSync(lock, 'utf8'); } catch { await new Promise((r) => setImmediate(r)); continue; }
+    seen++;
+    try { if (typeof JSON.parse(body).pid !== 'number') bad++; } catch { bad++; }
+  }
+  assert.equal(await exited, 0);
+  assert.ok(seen > 0, 'the lock was observed at least once');
+  assert.equal(bad, 0, 'every observed lock body is complete JSON with a pid');
+});
+
 // ── second Camp instance ────────────────────────────────────────────────────
 
 test('crash 6: a live lock from another process skips the sweep; a stale lock is taken', async (t) => {
@@ -171,6 +194,67 @@ for (let i = 0; i < 200; i++) appendArchiveLines(${JSON.stringify(file)}, [{ id:
   const ids = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).id);
   assert.equal(ids.length, 400);
   assert.equal(new Set(ids).size, 400);
+});
+
+test('crash 6d: a stale wait mark (waiter SIGKILLed, pid reused by a live process) does not stall appends', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-archive-stalemark-'));
+  t.after(() => rmTree(dir));
+  const file = path.join(dir, 'tasks-archive.jsonl');
+  const mark = path.join(dir, `tasks-archive.lock.wait.${process.ppid}`); // a live pid that is not us
+  fs.writeFileSync(mark, '');
+  const old = (Date.now() - 60_000) / 1000;
+  fs.utimesSync(mark, old, old);
+  const { appendArchiveLines } = archive();
+  const t0 = Date.now();
+  for (let i = 0; i < 5; i++) appendArchiveLines(file, [done('s' + i)], OLD);
+  assert.ok(Date.now() - t0 < 500, `appends took ${Date.now() - t0} ms: yielded to a dead waiter's mark`);
+  assert.equal(fs.existsSync(mark), false, 'stale mark removed');
+});
+
+test('crash 6c: a waiting process (production lockWaiting) gets the lock within a few appends of a greedy writer (handoff, not luck)', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-archive-handoff-'));
+  t.after(() => rmTree(dir));
+  const file = path.join(dir, 'tasks-archive.jsonl');
+  const lock = path.join(dir, 'tasks-archive.lock');
+  const report = path.join(dir, 'report.json');
+  const got = path.join(dir, 'got');
+  const started = path.join(dir, 'started');
+  const CAP = 3000;
+  const ROUNDS = 5;
+  const MAX_APPENDS_PER_ROUND = 8;
+  fs.writeFileSync(got, '-1');
+  fs.writeFileSync(started, '-1');
+  const req = `require(${JSON.stringify(LOAD_TS)})('src/main/doneArchive.ts')`;
+  // The waiter calls the production lockWaiting (wait mark, poll) and reports when it has the lock.
+  const waiter = `const { lockWaiting, unlock } = ${req}; const fs = require('fs');
+while (!fs.existsSync(${JSON.stringify(file)})) {}
+for (let i = 0; i < ${ROUNDS}; i++) {
+  fs.writeFileSync(${JSON.stringify(started)}, String(i));
+  if (!lockWaiting(${JSON.stringify(lock)}, 20000)) process.exit(3);
+  fs.writeFileSync(${JSON.stringify(got)}, String(i));
+  unlock(${JSON.stringify(lock)});
+}`;
+  // Greedy: appends back to back (the checks run in onFsync, under the lock, so no gap opens between appends) and counts
+  // the appends that finish after the waiter began a round and before it got the lock (the waiter's own mark is not read).
+  const greedy = `const { appendArchiveLines } = ${req}; const fs = require('fs');
+let marked = 0, n = 0, stop = false;
+const onFsync = () => {
+  const num = (f) => { const v = parseInt(fs.readFileSync(f, 'utf8'), 10); return Number.isNaN(v) ? null : v; };
+  const s = num(${JSON.stringify(started)}), g = num(${JSON.stringify(got)});
+  if (s !== null && g !== null && s > g) marked++;
+  if (g === ${ROUNDS - 1}) stop = true;
+};
+while (!stop && n < ${CAP}) { appendArchiveLines(${JSON.stringify(file)}, [{ id: 'g-' + n, status: 'done', notes: 'n'.repeat(30000) }], '${OLD}', { onFsync }); n++; }
+fs.writeFileSync(${JSON.stringify(report)}, JSON.stringify({ n, marked }));`;
+  const run = (src) => new Promise((res) => {
+    const c = spawn(process.execPath, ['-e', src], { cwd: path.join(__dirname, '..'), stdio: 'inherit' });
+    c.on('exit', res);
+  });
+  const codes = await Promise.all([run(greedy), run(waiter)]);
+  assert.deepEqual(codes, [0, 0]);
+  const { n, marked } = JSON.parse(fs.readFileSync(report, 'utf8'));
+  assert.ok(n < CAP, 'the waiter got the lock before the greedy writer hit its cap');
+  assert.ok(marked <= ROUNDS * MAX_APPENDS_PER_ROUND, `${marked} appends finished while the waiter was waiting over ${ROUNDS} rounds (max ${MAX_APPENDS_PER_ROUND} each)`);
 });
 
 // ── migration ───────────────────────────────────────────────────────────────

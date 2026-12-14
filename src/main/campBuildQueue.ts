@@ -102,7 +102,8 @@ export class CampBuildQueue {
         else if (path !== installedResult) this.options.log({ kind: 'build-done', sha: tip, path });
       } catch (error) {
         if (error instanceof BuildTimeoutError && !isRetry) {
-          this.retry = { sha: tip, since: now };
+          // The wait runs from the kill, which lands one build bound after this poll's `now`.
+          this.retry = { sha: tip, since: now + (this.options.buildTimeoutMs ?? defaultBuildTimeoutMs) };
           this.options.log({ kind: 'build-retry-scheduled', sha: tip, tail: String(error.message).slice(-8192) });
           return;
         }

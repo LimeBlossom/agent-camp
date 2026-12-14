@@ -85,6 +85,9 @@ export function pickReviewer(
   return live.length ? String(live[0].id) : undefined;
 }
 
+/** Every reviewVerdicts value a report may carry, as reviewVerdictRules.cjs accepts them (test/review-report-verdict-forms). */
+export const REPORT_VERDICT_FORMS = ['"false"', '"fixed"', '{"verdict": "real", "missed": true}', '{"verdict": "real", "card": "<follow-up card id>", "outOfScope": "<why it is outside this card>"}'] as const;
+
 /** How the reviewer reports on a review card: the shape parseReviewReport reads, as one line for the card text. */
 export function reviewReportShape(reviewCardId: string, cardId: string, steps: readonly { title: string }[]): string {
   const numbered = steps.map((s, i) => `${i + 1} "${s.title}"`).join(', ');
@@ -92,7 +95,7 @@ export function reviewReportShape(reviewCardId: string, cardId: string, steps: r
     + '"fixes": [{"where", "scenario", "expected"}] (at least one on a send_back), "escalate": false | {"reason"}, '
     + `"coverage": [{"step": <number>, "evidence"}] (an accept needs one entry for each of ${cardId}'s steps: ${numbered}), `
     + '"tokens": {"net": "lower" | "same" | "higher", "adds", "removes", "payer", "reason"} (all five non-empty; write "none" where nothing applies), '
-    + '"leftovers": [{"title", "scenario"}] (only an out-of-scope defect in behaviour that ships, with the input or state and the wrong result it gives today; a missing test for working behaviour, a comment, docblock, import or naming point, a tidy, a "could/consider" idea or a race with no reproducing scenario is neither a leftover nor a send-back reason; [] if none), "reviewVerdicts": {"<sha>#<n>": "real" | "false" | "fixed"} (every merge-review finding listed), '
+    + '"leftovers": [{"title", "scenario"}] (only an out-of-scope defect in behaviour that ships, with the input or state and the wrong result it gives today; a missing test for working behaviour, a comment, docblock, import or naming point, a tidy, a "could/consider" idea or a race with no reproducing scenario is neither a leftover nor a send-back reason; [] if none), "reviewVerdicts": {"<sha>#<n>": ' + REPORT_VERDICT_FORMS.join(' | ') + '} (every merge-review finding listed; a bare "real" is refused), '
     + 'optional "needs_boss": {"reason"} for a question only the Boss can answer}.';
 }
 
@@ -113,7 +116,7 @@ export function hasReviewerSeat(agents: readonly AgentLike[] | Record<string, Ag
 
 /** Why a typed review report cannot be acted on, or undefined. `steps` is the reviewed card's step count: an accept
  *  maps every step to its evidence. */
-export function reviewReportError(r: unknown, opts: { steps: number }): string | undefined {
+export function reviewReportError(r: unknown, opts: ReviewStepsOpts): string | undefined {
   if (!isObj(r)) return 'the done carries no typed review object';
   if (!text(r.card) || !text(r.head)) return 'review.card and review.head must name the reviewed card and the head you reviewed';
   if (r.verdict !== 'accept' && r.verdict !== 'send_back') return 'review.verdict must be "accept" or "send_back"';
@@ -139,6 +142,8 @@ export function reviewReportError(r: unknown, opts: { steps: number }): string |
   }
   const coverage = Array.isArray(r.coverage) ? r.coverage : [];
   const steps = coverageSteps(coverage);
+  const misnamed = misnamedCoverage(coverage, steps, opts.titles);
+  if (misnamed.length) return `${misnamed.join('; ')}; number each coverage step`;
   const missing: number[] = [];
   for (let step = 1; step <= opts.steps; step++) {
     if (!coverage.some((c, i) => isObj(c) && steps[i] === step && text(c.evidence))) missing.push(step);
@@ -147,11 +152,43 @@ export function reviewReportError(r: unknown, opts: { steps: number }): string |
   return undefined;
 }
 
+/** The card's step count, and its step titles when known (they let an unnumbered label be checked against its slot). */
+export type ReviewStepsOpts = { steps: number; titles?: readonly string[] };
+
+const normalizeLabel = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+/** Unnumbered coverage labels that name another step's title but not their own slot's (card lo39wz): position
+ *  crediting would count that evidence for the wrong step. A label naming no title stays credited by position.
+ *  `steps` holds the slot coverageSteps gave each entry. */
+function misnamedCoverage(coverage: unknown[], steps: readonly number[], titles: readonly string[] | undefined): string[] {
+  if (!titles?.length) return [];
+  const norm = titles.map((t) => normalizeLabel(String(t ?? '')));
+  const out: string[] = [];
+  const namedAt = coverage.map((c) => {
+    if (!isObj(c) || typeof c.step !== 'string' || /^\s*\d/.test(c.step)) return [] as number[];
+    const label = ` ${normalizeLabel(c.step)} `;
+    return norm.flatMap((t, k) => (t && label.includes(` ${t} `) ? [k + 1] : []));
+  });
+  coverage.forEach((c, i) => {
+    if (!isObj(c) || typeof c.step !== 'string' || /^\s*\d/.test(c.step)) return;
+    const slot = steps[i];
+    const named = namedAt[i];
+    if (!named.length || named.includes(slot)) return;
+    // A title word inside a label ("code review of the failing set") is not proof of a swap: refuse only when the
+    // slot it names holds an entry that itself names some other step (the labels contradict each other).
+    const contradicted = named.some((k) => coverage.some((_, j) => j !== i && steps[j] === k && namedAt[j].length > 0 && !namedAt[j].includes(k)));
+    if (!contradicted) return;
+    out.push(`coverage entry ${i + 1} ("${c.step}") names ${named.map((k) => `step ${k} "${titles[k - 1]}"`).join(' and ')}, not step ${slot}`);
+  });
+  return out;
+}
+
 /** The step number each coverage entry covers: a number, a label opening with the number ("1 code: tests"), else its
  *  place among the unnumbered entries (a reviewer that labels steps by name lists them in order), so a numbered entry
  *  ahead of it does not shift it. Positional credit is kept on purpose (card loegpq): archived real verdicts label
  *  steps by name only ("FireBoltCapture: reset in finally"), so rejecting or title-matching them would refuse genuine
- *  accepts. Count and non-empty evidence still gate; titles are not compared. */
+ *  accepts. Count and non-empty evidence still gate; the one title check is misnamedCoverage (card lo39wz), which
+ *  refuses only a label that names another step's title and not its own slot's. */
 function coverageSteps(coverage: unknown[]): number[] {
   let unnumbered = 0;
   return coverage.map((c) => {
@@ -176,7 +213,7 @@ export function reviewFromBody(body: unknown): { review: unknown; cardId?: strin
 }
 
 /** The typed report from a reviewer's done message: its `review` field, or the report in its body. */
-export function parseReviewReport(msg: { review?: unknown; body?: unknown } | undefined, opts: { steps: number }): { ok: true; report: ReviewReport } | { ok: false; error: string } {
+export function parseReviewReport(msg: { review?: unknown; body?: unknown } | undefined, opts: ReviewStepsOpts): { ok: true; report: ReviewReport } | { ok: false; error: string } {
   const r: unknown = msg?.review ?? reviewFromBody(msg?.body)?.review;
   const error = reviewReportError(r, opts);
   if (error) return { ok: false, error };

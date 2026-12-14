@@ -108,7 +108,7 @@ test('T24: the run options index.ts gives the merge-review job charge it to the 
   assert.equal(rows.length, 1);
   assert.equal(rows[0].agent_id, REVIEWER, 'the merge review is the reviewer\'s expense');
   assert.equal(rows[0].card, ID);
-  hive.setArchived(REVIEWER, true);
+  hive.setArchived(REVIEWER, true, { caller: 'card-close', reason: 'test fixture' });
   assert.equal(hive.mergeReviewRunOptions(ID).agentId, 'camp', 'with no live reviewer the job stays Camp\'s');
 });
 

@@ -16,7 +16,7 @@ import { balanceEngines, type Candidate, type EngineReadings, type EngineThresho
 import type { ModelTiers } from '../shared/modelTiers';
 import type { PinSource } from './modelSwitch';
 import { buildModelPick } from './modelPick';
-import { escalationLedger, hardStepEntry, hardStepEntryHasRoom, pickAgentEntry, type TierPick } from './tierPick';
+import { escalationLedger, hardStepEntry, hardStepEntryHasRoom, pickAgentEntry, pinOutrankedBy, type TierPick } from './tierPick';
 
 export interface AgentPickRequest {
   agentId: string;
@@ -116,6 +116,13 @@ export function createAgentPicker(deps: AgentPickDeps) {
     deps.reportSwitchLoop?.(agentId, `${error}. Its fresh start is not taking the pick; restart the agent or check why the spawn is refused.`);
   }
 
+  function reportEscalatedPin(agentId: string, pin: { entry: AgentModelEntry; source: PinSource }, tier: string, pick: TierPick, step: CurrentStep | null, cardId?: string): void {
+    const key = `${agentId}|escalated|${cardId ?? ''}|${step?.number ?? step?.kind ?? ''}`;
+    if (reported.has(key)) return;
+    reported.add(key);
+    deps.reportPin(agentId, `${cardId ?? 'its card'} on ${agentId} is escalated to ${tier} and its ${pin.source} pin to ${entryLabel(pin.entry)} was set aside, but ${tier} could not be used (${pick.reason}); it started on ${pick.entry ? entryLabel(pick.entry) : 'no engine'} instead. The pin is left in place.`);
+  }
+
   function reportIgnoredPin(agentId: string, pin: { entry: AgentModelEntry; source: PinSource }, walk: AgentWalk, step: CurrentStep | null, cardId?: string): void {
     const r = walk.reservedAway.find((res) => reservationCovers(res, pin.entry));
     if (!r) return;
@@ -152,7 +159,9 @@ export function createAgentPicker(deps: AgentPickDeps) {
     const step = card ? currentStep(card) : null;
     const label = step ? stepLabel(step) : 'no open card';
     const walk = deps.walk(agentId, step, card, req);
-    const fixed = deps.fixedEntry?.(agentId) ?? null;
+    const fixedRaw = deps.fixedEntry?.(agentId) ?? null;
+    // A credits-only engine the agent may not run on at all (the Boss on Fable) is not kept: the walk picks instead.
+    const fixed = fixedRaw && !deps.exclusion?.(agentId, fixedRaw) ? fixedRaw : null;
     if (fixed) {
       const excludedFixed = walk.excluded.map((x) => ({ entry: x.entry, reason: x.reason }));
       const reason = `${label}; credits-only: kept on ${entryLabel(fixed)}`;
@@ -202,6 +211,8 @@ export function createAgentPicker(deps: AgentPickDeps) {
     if (!hard && claudeOk && pick.quotaBlocked && !walk.blocked) pick = waitFallback(agentId, pick, walk, candidateOf);
     // The local model ranks after the Claude fallback: it is kept only when no Claude entry has room either.
     else if (!hard && claudeOk && pick.entry && isLocalEntry(pick.entry)) pick = claudeRoom(agentId, pick, walk, candidateOf) ?? pick;
+    const outranked = pin ? pinOutrankedBy(walk, pin.entry) : undefined;
+    if (pin && outranked && pick.tier !== outranked && req.report !== false) reportEscalatedPin(agentId, pin, outranked, pick, step, card?.id);
     // A live session keeps its model when the pick differs: the change is decided once per step and applies at the next fresh start.
     if (req.live && pick.entry && current && !pick.quotaBlocked && !sameEntry(pick.entry, current)) {
       const key = `${card?.id ?? ''}|${step?.kind ?? ''}|${step?.difficulty ?? ''}|${entryLabel(pick.entry)}`;

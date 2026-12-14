@@ -21,6 +21,24 @@ test('the review card says every tokens field must be non-empty', () => {
   assert.match(reviewReportShape('rv1', 'c', [{ title: 'work' }]), /all five non-empty/);
 });
 
+test('lo39wz: an unnumbered label that names another step title is refused, naming both steps', () => {
+  const titles = ['Write failing tests', 'Wire the feature'];
+  const swapped = accept([{ step: 'Wire the feature: done', evidence: 'x' }, { step: 'write failing tests', evidence: 'y' }]);
+  const err = reviewReportError(swapped, { steps: 2, titles });
+  assert.match(String(err), /coverage entry 1 \("Wire the feature: done"\) names step 2/);
+  assert.match(String(err), /coverage entry 2 \("write failing tests"\) names step 1/);
+  const parsed = parseReviewReport({ review: swapped }, { steps: 2, titles });
+  assert.equal(parsed.ok, false);
+  assert.match(parsed.error, /names step 2/);
+});
+
+test('lo39wz: labels that name their own step, name no step, or carry a number pass with titles given', () => {
+  const titles = ['Write failing tests', 'Wire the feature'];
+  assert.equal(reviewReportError(accept([{ step: 'Write failing tests: red', evidence: 'x' }, { step: 'wire the feature', evidence: 'y' }]), { steps: 2, titles }), undefined);
+  assert.equal(reviewReportError(accept([{ step: 'FireBoltCapture: reset', evidence: 'x' }, { step: 'ReplayRenderer: reset', evidence: 'y' }]), { steps: 2, titles }), undefined);
+  assert.equal(reviewReportError(accept([{ step: 2, evidence: 'y' }, { step: '1 Write failing tests', evidence: 'x' }]), { steps: 2, titles }), undefined);
+});
+
 test('an accept missing several steps is told all of them in one refusal', () => {
   assert.equal(reviewReportError(accept([]), { steps: 2 }), 'an accept needs coverage evidence for steps 1, 2 of 2');
   assert.equal(reviewReportError(accept([{ step: 1, evidence: 'x' }]), { steps: 3 }), 'an accept needs coverage evidence for steps 2, 3 of 3');
@@ -52,6 +70,12 @@ test('the review card states the leftover bar', () => {
   const shape = reviewReportShape('rv1', 'c', [{ title: 'work' }]);
   assert.match(shape, /"leftovers": \[\{"title", "scenario"\}\]/);
   assert.match(shape, /neither a leftover nor a send-back reason/);
+});
+
+test('loa742: a label holding another step title word, with no contradicting entry, is credited by position', () => {
+  const titles = ['tests', 'code'];
+  const ok = accept([{ step: 'code review of the failing set', evidence: 'x' }, { step: 'code: wiring', evidence: 'y' }]);
+  assert.equal(reviewReportError(ok, { steps: 2, titles }), undefined);
 });
 
 test('coverage labelled by name only is credited by list position (decision loegpq: real verdicts do this)', () => {

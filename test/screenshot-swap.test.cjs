@@ -9,7 +9,8 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { swapScreenshots, imageLinks } = loadTs('src/main/screenshotSwap.ts');
-const { handleCampMcpCall } = loadTs('src/main/campTools.ts');
+const { handleWorkerToolCall } = loadTs('src/main/workerTools.ts');
+const workerCall = (root, args) => handleWorkerToolCall('swap_screenshots', args, { hiveRoot: root, agentId: 'god', cwd: root });
 
 function hive(t, links, extraQA = []) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'md-swap-'));
@@ -18,7 +19,7 @@ function hive(t, links, extraQA = []) {
   fs.mkdirSync(shots, { recursive: true });
   const paths = links.map((n) => { const p = path.join(shots, n); fs.writeFileSync(p, `old ${n}`); return p; });
   const q = `**Pick one.** ${paths.map((p, i) => `![s${i}](${p})`).join(' ')}`;
-  fs.writeFileSync(path.join(root, 'tasks.json'), JSON.stringify({ tasks: [{ id: 'c', humanQA: [{ q: 'old ![x](/nope.png)', a: 'done' }, ...extraQA, { q }] }] }));
+  fs.writeFileSync(path.join(root, 'tasks.json'), JSON.stringify({ tasks: [{ id: 'c', assignee: 'god', humanQA: [{ q: 'old ![x](/nope.png)', a: 'done' }, ...extraQA, { q }] }] }));
   const fresh = links.map((n) => { const p = path.join(root, `new-${n}`); fs.writeFileSync(p, `new image ${n}`); return p; });
   return { root, paths, fresh };
 }
@@ -26,7 +27,7 @@ const now = () => new Date('2026-11-06T05:00:00Z');
 
 for (const restoreCode of ['EIO', 'ENOSPC']) {
   for (const entryPoint of ['helper', 'camp tool']) {
-    test(`${entryPoint} preserves recovery bytes and reports rollback failure when restore keeps failing with ${restoreCode}`, (t) => {
+    test(`${entryPoint} preserves recovery bytes and reports rollback failure when restore keeps failing with ${restoreCode}`, async (t) => {
       const { root, paths, fresh } = hive(t, ['a.png', 'b.png']);
       const original = fs.readFileSync(paths[0]);
       const shots = path.dirname(paths[0]);
@@ -57,7 +58,7 @@ for (const restoreCode of ['EIO', 'ENOSPC']) {
       try {
         result = entryPoint === 'helper'
           ? swapScreenshots({ hiveRoot: root, cardId: 'c', images: fresh, now })
-          : handleCampMcpCall('swap_screenshots', { card_id: 'c', images: fresh }, { hiveRoot: root, agentId: 'god' });
+          : await workerCall(root, { card_id: 'c', images: fresh });
       } finally {
         for (const mock of mocks) mock.mock.restore();
       }
@@ -83,7 +84,7 @@ test('imageLinks reads markdown image targets in order', () => {
   assert.deepEqual(imageLinks('a ![x](/p/1.png) b ![](/p/2.jpg) [link](/p/3.png)'), ['/p/1.png', '/p/2.jpg']);
 });
 
-test('new images land on the embedded paths, the old ones are kept, every link checks out', (t) => {
+test('new images land on the embedded paths, the old ones are kept, every link checks out', async (t) => {
   const { root, paths, fresh } = hive(t, ['a.png', 'b.png']);
   const r = swapScreenshots({ hiveRoot: root, cardId: 'c', images: [fresh[0]], now });
   assert.equal(r.ok, true, r.error);
@@ -94,7 +95,7 @@ test('new images land on the embedded paths, the old ones are kept, every link c
   assert.deepEqual(r.links.map((l) => l.ok), [true, true]);
 });
 
-test('refuses more images than links, a missing source, and links outside the hive', (t) => {
+test('refuses more images than links, a missing source, and links outside the hive', async (t) => {
   const { root, fresh } = hive(t, ['a.png']);
   assert.match(swapScreenshots({ hiveRoot: root, cardId: 'c', images: [fresh[0], fresh[0]] }).error, /embeds 1 image/);
   assert.match(swapScreenshots({ hiveRoot: root, cardId: 'c', images: ['/no/such.png'] }).error, /not found/);
@@ -106,16 +107,16 @@ test('refuses more images than links, a missing source, and links outside the hi
   assert.match(swapScreenshots({ hiveRoot: out.root, cardId: 'c', images: [out.fresh[0]] }).error, /outside it/);
 });
 
-test('the camp tool reports a broken link it cannot fix and leaves destinations unmutated', (t) => {
+test('the camp tool reports a broken link it cannot fix and leaves destinations unmutated', async (t) => {
   const { root, paths, fresh } = hive(t, ['a.png', 'b.png']);
   fs.rmSync(paths[1]);
-  const res = handleCampMcpCall('swap_screenshots', { card_id: 'c', images: [fresh[0]] }, { hiveRoot: root, agentId: 'god' });
+  const res = await workerCall(root, { card_id: 'c', images: [fresh[0]] });
   assert.equal(res.isError, true);
   assert.match(res.content[0].text, /broken image link/);
   assert.equal(fs.readFileSync(paths[0], 'utf8'), 'old a.png', 'original destination must survive failed tool call');
 });
 
-test('original destinations survive failed whole-operation validation without partial mutations', (t) => {
+test('original destinations survive failed whole-operation validation without partial mutations', async (t) => {
   const { root, paths, fresh } = hive(t, ['a.png', 'b.png']);
   fs.rmSync(paths[1]);
   const r = swapScreenshots({ hiveRoot: root, cardId: 'c', images: [fresh[0]], now });
@@ -126,7 +127,7 @@ test('original destinations survive failed whole-operation validation without pa
   assert.equal(fs.existsSync(keptOld), false, 'no keptOld mutation when whole operation fails');
 });
 
-test('collision handling does not clobber existing backup files and preserves destinations on failure', (t) => {
+test('collision handling does not clobber existing backup files and preserves destinations on failure', async (t) => {
   const { root, paths, fresh } = hive(t, ['a.png']);
   const collisionPath = path.join(path.dirname(paths[0]), 'a.prev-20261106050000.png');
   fs.writeFileSync(collisionPath, 'previous-unrelated-backup');
@@ -139,7 +140,7 @@ test('collision handling does not clobber existing backup files and preserves de
 });
 
 for (const entryPoint of ['helper', 'camp tool']) {
-  test(`${entryPoint} preserves all destination and backup bytes after a second-image copy I/O failure`, (t) => {
+  test(`${entryPoint} preserves all destination and backup bytes after a second-image copy I/O failure`, async (t) => {
     const { root, paths, fresh } = hive(t, ['a.png', 'b.png']);
     const shots = path.dirname(paths[0]);
     fs.writeFileSync(path.join(shots, 'a.prev-older.png'), 'older backup A\n');
@@ -164,7 +165,7 @@ for (const entryPoint of ['helper', 'camp tool']) {
     try {
       result = entryPoint === 'helper'
         ? swapScreenshots({ hiveRoot: root, cardId: 'c', images: fresh, now })
-        : handleCampMcpCall('swap_screenshots', { card_id: 'c', images: fresh }, { hiveRoot: root, agentId: 'god' });
+        : await workerCall(root, { card_id: 'c', images: fresh });
     } catch (error) {
       thrown = error;
     } finally {

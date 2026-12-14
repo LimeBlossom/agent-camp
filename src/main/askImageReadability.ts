@@ -20,6 +20,7 @@ const SAMPLES_PER_PIXEL: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4
 interface Raster { width: number; height: number; bytesPerPixel: number; data: Buffer }
 
 /** Decodes an 8-bit non-interlaced PNG; null for anything else (the check then stays silent). */
+// Upscale detection is PNG-only by decision: a JPEG's lossy 8x8 blocks never repeat exactly, so the exact-block test cannot see an upscaled JPEG and there is no JPEG decoder in the tree. JPEG still gets the size rule.
 function decodePng(buf: Buffer): Raster | null {
   if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIG)) return null;
   let width = 0, height = 0, colorType = -1, ok = false;

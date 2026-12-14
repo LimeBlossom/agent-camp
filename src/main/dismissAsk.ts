@@ -7,8 +7,8 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
-import { INTEGRATION_BRANCH, type HarnessFfMergeDeps, type SupportedRepoKind } from './harnessFfMerge';
-import { mergeRepos } from './workspacePaths';
+import { targetBranch, type HarnessFfMergeDeps } from './harnessFfMerge';
+import { mergeProjects } from './workspacePaths';
 
 type Ask = { q?: unknown; a?: unknown; askedAt?: unknown; dismissedAt?: unknown; supersededBy?: unknown; movedToResultsAt?: unknown };
 /** The card fields this module reads. No index signature: HiveTask is an interface and would not satisfy one. */
@@ -51,11 +51,15 @@ export function looseEnds(card: CardLike, deps: { repos?: HarnessFfMergeDeps['re
   const id = String(card.id ?? '');
   const out: LooseEnds = { branches: [], worktrees: [], folders: [] };
   const declared = (card.testsReady as { branch?: unknown; worktree?: unknown } | undefined) ?? {};
-  const repos = deps.repos ?? mergeRepos(deps.hiveRoot);
-  for (const kind of Object.keys(repos) as SupportedRepoKind[]) {
+  const live = mergeProjects(deps.hiveRoot);
+  const repos: Record<string, string | undefined> = deps.repos ?? live.repos;
+  const seen = new Set<string>();
+  for (const kind of Object.keys(repos)) {
     const repo = repos[kind];
-    if (!repo || !existsSync(repo)) continue;
-    const target = INTEGRATION_BRANCH[kind];
+    if (!repo || !existsSync(repo) || seen.has(resolve(repo))) continue;
+    const target = targetBranch(kind, live.bases);
+    if (!target) continue;
+    seen.add(resolve(repo));
     const listed = git(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']);
     if (listed.status !== 0) continue;
     const names = listed.stdout.split('\n').map((s) => s.trim()).filter(Boolean);

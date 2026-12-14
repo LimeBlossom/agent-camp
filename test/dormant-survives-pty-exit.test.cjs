@@ -29,32 +29,32 @@ async function rig(t) {
 
 test('a dormant agent whose PTY exits naturally stays dormant', async (t) => {
   const { hive, entry } = await rig(t);
-  hive.setDormancy({ dormant: ['charm'], archived: [] });
+  hive.setDormancy({ dormant: ['charm'], archived: [] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' });
   assert.equal(entry().dormant, true);
-  hive.archiveOnExit('charm');
+  hive.archiveOnExit('charm', { caller: 'card-close', reason: 'test fixture' });
   assert.equal(entry().dormant, true);
   assert.equal(entry().archived, false);
 });
 
 test('a live agent whose PTY exits naturally is archived as before', async (t) => {
   const { hive, entry } = await rig(t);
-  hive.archiveOnExit('charm');
+  hive.archiveOnExit('charm', { caller: 'card-close', reason: 'test fixture' });
   assert.equal(entry().archived, true);
 });
 
 test('explicit retire paths still archive a dormant agent', async (t) => {
   const { hive, entry } = await rig(t);
-  hive.setDormancy({ dormant: ['charm'], archived: [] });
-  hive.setArchived('charm', true);
+  hive.setDormancy({ dormant: ['charm'], archived: [] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' });
+  hive.setArchived('charm', true, { caller: 'card-close', reason: 'test fixture' });
   assert.equal(entry().archived, true);
   assert.equal(entry().dormant, false);
-  hive.setDormancy({ dormant: ['charm'], archived: [] });
-  hive.setDormancy({ dormant: [], archived: ['charm'] });
+  hive.setDormancy({ dormant: ['charm'], archived: [] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' });
+  hive.setDormancy({ dormant: [], archived: ['charm'] }, { caller: 'card-close', reason: 'test fixture' });
   assert.equal(entry().archived, true);
 });
 
 test('the PTY exit handler tears down as an exit, not as an explicit stop', () => {
   const src = indexSource();
-  assert.match(src, /teardownPty\(id, \{ exited: true \}\);\n\}\);/);
-  assert.match(src, /hive\.archiveOnExit\(agentId\)/);
+  assert.match(src, /teardownPty\(id, \{ exited: true, caller: 'pty-exit', reason: '[^']*' \}\);\n\}\);/);
+  assert.match(src, /hive\.archiveOnExit\(agentId, cause\)/);
 });

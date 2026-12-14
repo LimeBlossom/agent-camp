@@ -14,7 +14,7 @@
 import * as fs from 'node:fs';
 import { TOKENS_SHAPE, stripLimeApproval, tokensError, tokensHasApproval } from '../shared/closeFields';
 import { closeFieldsReason, netHigherApproved } from './taskPatch';
-import { approvalPendingReason, declaresNetHigher, harnessDerivedTokens, needsLimeApproval, promptTextDelta } from './harnessFfMerge';
+import { approvalPendingReason, declaresNetHigher, harnessDerivedTokens, liftStaleHold, needsLimeApproval, promptTextDelta } from './harnessFfMerge';
 import { normalizeClaudeConfigFence } from './claudeConfigFence';
 import { findingIdsForCard, mergeLinkPatch } from './reviewVerdicts';
 import * as path from 'node:path';
@@ -34,7 +34,6 @@ import { liveTimings } from './timings';
 import { pushTarget } from './pushTarget';
 import { BOSS_PUSH_ACT, validateBossPush } from './bossPush';
 import { mergePreflight, mergePreflightAsync, resolveTargetRef } from './mergePreflight';
-import { swapScreenshots } from './screenshotSwap';
 import { approveReplyLine, cleanupMergedWorktree, headOnBranch, approvalNewCommitsNote, limeApprovalCovers, resolveBranchTip, validateApproveAction, type ApproveAction, type CleanupResult } from './approvedMerge';
 import { inReview } from './mergeNote';
 import { UNITY_HOLD_FILE } from './unityBroker';
@@ -501,18 +500,6 @@ export const CAMP_MCP_TOOLS: McpToolDefinition[] = [
         nodeSuiteFiles: { type: 'array', items: { type: 'string' }, description: 'Run only these test files with the node suite (paths relative to the worktree, e.g. test/foo.test.cjs); implies nodeSuite. A name that is not an existing test/*.test.cjs file fails the check and nothing runs' }
       },
       required: ['repo', 'branch', 'target']
-    }
-  },
-  {
-    name: 'swap_screenshots',
-    description: "Worker that made the shots: replace the images in a card's open ASK (new files over the embedded ones, old kept as .prev-<stamp>); checks every link resolves",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string', description: 'Card whose question embeds the images' },
-        images: { type: 'array', items: { type: 'string' }, description: 'New image paths, in the order of the links they replace' }
-      },
-      required: ['card_id', 'images']
     }
   },
   {
@@ -1907,7 +1894,7 @@ function approvalPendingRefusal(cardId: string, card: Record<string, unknown>): 
 /** merge_preflight with a cardId: the pending-approval refusal, or null. */
 function preflightApprovalHold(hiveRoot: string, cardId: string | undefined, repo = '', target = '', branch = ''): string | null {
   if (!cardId) return null;
-  const card = mergeLedgerTasks(hiveRoot).find((t) => (t as { id?: unknown } | null)?.id === cardId) as Record<string, unknown> | undefined;
+  const card = liftStaleHold(mergeLedgerTasks(hiveRoot).find((t) => (t as { id?: unknown } | null)?.id === cardId) as Record<string, unknown> | undefined, repo, target, branch);
   if (!card || !approvalHeld(card)) return null;
   if (repo && target && branch && limeApprovalCovers(card, repo, target, `refs/heads/${branch.replace(/^refs\/heads\//, '')}`, branch)) return null;
   return approvalPendingRefusal(cardId, card) + approvalNewCommitsNote(card, repo, target, `refs/heads/${branch.replace(/^refs\/heads\//, '')}`);
@@ -1915,7 +1902,7 @@ function preflightApprovalHold(hiveRoot: string, cardId: string | undefined, rep
 
 /** The refusal for a PokeCamp card whose branch adds prompt text or declares net higher without Lime's approval; null when the merge may go on. */
 function netHigherMergeHold(tasks: readonly unknown[], cardId: string, repo: string, targetRef: string, branch: string): string | null {
-  const card = tasks.find((t) => (t as { id?: unknown } | null)?.id === cardId) as Record<string, unknown> | undefined;
+  const card = liftStaleHold(tasks.find((t) => (t as { id?: unknown } | null)?.id === cardId) as Record<string, unknown> | undefined, repo, targetRef, branch);
   // Lime's recorded approval covers the head she approved and any rebase of it (same patch ids), card 2157.
   if (card && limeApprovalCovers(card, repo, targetRef, 'FETCH_HEAD', branch)) return null;
   if (card && approvalHeld(card)) return approvalPendingRefusal(cardId, card) + approvalNewCommitsNote(card, repo, targetRef, 'FETCH_HEAD');
@@ -2324,12 +2311,6 @@ export function handleCampMcpCall(
         const r = whoLookup({ hiveRoot: context.hiveRoot, agent: str(args.agent) ?? '' });
         return r.ok ? { content: [{ type: 'text', text: r.line ?? '' }] } : reply(r);
       }
-      case 'swap_screenshots':
-        return reply(swapScreenshots({
-          hiveRoot: context.hiveRoot,
-          cardId: str(args.card_id) ?? '',
-          images: Array.isArray(args.images) ? args.images.filter((i): i is string => typeof i === 'string') : []
-        }));
       case 'merge_preflight': {
         const held = preflightApprovalHold(context.hiveRoot, str(args.cardId), str(args.repo), str(args.target), str(args.branch));
         if (held) return { isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: held }) }] };

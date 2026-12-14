@@ -77,7 +77,7 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
     fs.writeFileSync(path.join(hive.root(), 'projects.json'), JSON.stringify([{ name: 'PokeCamp', repo: null }]));
     await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
     if (reviewer) await hive.ensureAgent({ id: REVIEWER, name: 'Sprigatito', provider: 'claude', cwd: home, role: 'Code Reviewer' });
-    if (reviewer === 'archived') hive.setArchived(REVIEWER, true);
+    if (reviewer === 'archived') hive.setArchived(REVIEWER, true, { caller: 'card-close', reason: 'test fixture' });
     hive.setFfMergeDeps({ repos: { Camp: repo, GT: path.join(home, 'no-gt'), HoHo: path.join(home, 'no-hoho') }, scratchRoot: scratch });
     hive.setApprovedMergeDeps({ scratchRoot: scratch, cleanup: () => false });
     hive.setMergeReviewer({ reviewBranch: async () => state.rev });
@@ -202,7 +202,7 @@ test('a newer done while the open review sits on a reviewer that went archived r
   const live = gone === REVIEWER ? 'sprig2' : REVIEWER;
   // In progress, so requeueReviewCards (todo only) leaves it on the archived reviewer.
   f.hive.patchTask(first.id, { status: 'doing' });
-  f.hive.setArchived(gone, true);
+  f.hive.setArchived(gone, true, { caller: 'card-close', reason: 'test fixture' });
   commit(f.wt, 'feature.txt', 'more work\n');
   const head = f.head();
   f.done();
@@ -225,7 +225,7 @@ test('a reviewer going archived returns its todo review cards to the other revie
   await f.waitReview();
   const rc = f.openReview();
   const live = rc.assignee === REVIEWER ? 'sprig2' : REVIEWER;
-  f.hive.setArchived(rc.assignee, true);
+  f.hive.setArchived(rc.assignee, true, { caller: 'card-close', reason: 'test fixture' });
   assert.equal(f.openReview().id, rc.id);
   assert.equal(f.openReview().assignee, live);
   assert.equal(f.card().review.by, live);
@@ -241,7 +241,7 @@ async function onDeadReviewer(t, { status = 'doing', kill = 'archive', opts = {}
   const gone = first.assignee;
   const live = gone === REVIEWER ? 'sprig2' : REVIEWER;
   f.hive.patchTask(first.id, { status });
-  if (kill === 'archive') f.hive.setArchived(gone, true);
+  if (kill === 'archive') f.hive.setArchived(gone, true, { caller: 'card-close', reason: 'test fixture' });
   else f.hive.setAgentOff((id) => id === gone);
   return { f, first, gone, live };
 }
@@ -280,7 +280,7 @@ test('5b: a newer done while the todo review sits on an OFF reviewer re-points t
 
 test('5c: with no live reviewer, a newer done re-points the open review card in place and keeps it todo; reviving a reviewer moves it there', async (t) => {
   const { f, first, gone, live } = await onDeadReviewer(t);
-  f.hive.setArchived(live, true);
+  f.hive.setArchived(live, true, { caller: 'card-close', reason: 'test fixture' });
   const head = await newerDone(f);
   const now = f.openReview();
   assert.equal(now.id, first.id, 'the same card, re-pointed in place');
@@ -289,7 +289,7 @@ test('5c: with no live reviewer, a newer done re-points the open review card in 
   assert.equal(now.assignee, gone, 'assignee unchanged with nobody to hand it to');
   assert.equal(f.reviewCards().length, 1);
   assert.equal(superseded(f).length, 0, 'nothing superseded');
-  f.hive.setArchived(live, false);
+  f.hive.setArchived(live, false, { caller: 'act:unarchive-agent', reason: 'test fixture' });
   f.hive.requeueReviewCards();
   assert.equal(f.openReview().assignee, live, 'handed to the revived reviewer');
 });

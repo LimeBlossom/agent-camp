@@ -79,7 +79,7 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
     fs.writeFileSync(path.join(hive.root(), 'projects.json'), JSON.stringify([{ name: 'PokeCamp', repo: null }]));
     await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
     if (reviewer) await hive.ensureAgent({ id: REVIEWER, name: 'Sprigatito', provider: 'claude', cwd: home, role: 'Code Reviewer' });
-    if (reviewer === 'archived') hive.setArchived(REVIEWER, true);
+    if (reviewer === 'archived') hive.setArchived(REVIEWER, true, { caller: 'card-close', reason: 'test fixture' });
     hive.setFfMergeDeps({ repos: { Camp: repo, GT: path.join(home, 'no-gt'), HoHo: path.join(home, 'no-hoho') }, scratchRoot: scratch });
     hive.setApprovedMergeDeps({ scratchRoot: scratch, cleanup: () => false });
     hive.setMergeReviewer({ reviewBranch: async () => state.rev });
@@ -817,10 +817,8 @@ for (const file of REAL) {
   });
 }
 
-// Pins today's behaviour: a typed accept whose coverage labels carry no step number is credited by list position, so
-// labels that name the wrong steps still pass. Looks wrong (the label is ignored); a reviewer cannot be caught crediting
-// step 2's work under step 1's slot. Carded in the done, not changed here.
-test('T4166: typed accept with unnumbered coverage labels is credited by position, even when the names are swapped', async (t) => {
+// An unnumbered coverage label that names no step title is credited by list position.
+test('T4166: typed accept with unnumbered labels that name no step is credited by position', async (t) => {
   const f = await floor(t, { card: { steps: [{ title: 'step 1', kind: 'code' }, { title: 'step 2', kind: 'code' }] } });
   f.done();
   await f.waitReview();
@@ -828,6 +826,17 @@ test('T4166: typed accept with unnumbered coverage labels is credited by positio
   await waitFor(() => f.card().status === 'done', 'the position-credited accept to close the card');
   assert.notEqual(f.tip(), f.base);
   assert.deepEqual(f.bossMail(), []);
+});
+
+// lo39wz: a label that names another step's title sits in the wrong slot, so position must not credit it.
+test('lo39wz: typed accept whose unnumbered labels name the wrong steps is refused to the reviewer and nothing merges', async (t) => {
+  const f = await floor(t, { card: { steps: [{ title: 'Write failing tests', kind: 'code' }, { title: 'Wire the feature', kind: 'code' }] } });
+  f.done();
+  await f.waitReview();
+  f.report(f.accept({ coverage: [{ step: 'Wire the feature: done', evidence: 'feature.txt added' }, { step: 'write failing tests', evidence: 'ok.test.cjs ran' }] }));
+  await waitFor(() => f.inbox(REVIEWER).some((x) => /names step 2/.test(x.body || '')), 'the refusal naming the swapped step');
+  assert.equal(f.tip(), f.base);
+  assert.notEqual(f.card().status, 'done');
 });
 
 test('T4166: typed accept missing a step is refused to the reviewer and nothing merges', async (t) => {

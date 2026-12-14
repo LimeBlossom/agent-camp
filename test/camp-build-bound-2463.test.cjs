@@ -187,5 +187,7 @@ test('a loaded box retries after the max wait anyway', async t => {
   await q.poll(500);
   assert.equal(attempts.n, 1);
   await q.poll(settleMs + 1 + 1000);
+  assert.equal(attempts.n, 1, 'the wait runs from the kill, not the build start');
+  await q.poll(settleMs + 1 + 300 + 1000);
   assert.equal(attempts.n, 2);
 });

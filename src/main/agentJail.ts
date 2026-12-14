@@ -14,7 +14,7 @@
  * 'boss' and its own allowlist (bossJail.ts). A provider with no entry in PROVIDER_STATE is
  * refused, so a jailed agent is never silently spawned unjailed.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { gitDirsOf } from './gitDirs';
@@ -357,11 +357,20 @@ function baseRefPinsOf(bases: Array<{ repo: string; base: string }>, ownDir: str
     if (!existsSync(ref)) {
       const sha = spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '-q', `refs/heads/${base}^{commit}`], { encoding: 'utf8' }).stdout.trim();
       if (!/^[0-9a-f]{40,64}$/.test(sha)) continue;
+      // Git's own protocol: hold <ref>.lock (git refuses to move the ref meanwhile), re-read the base under it, and write
+      // only if it is still `sha`. A base the merge tool advanced since the read above skips this launch, not rolls back.
+      // (git update-ref old new with old == new leaves a packed ref packed, so it cannot write the loose file.)
+      const lock = `${ref}.lock`;
+      let held = false;
       try {
         mkdirSync(dirname(ref), { recursive: true });
-        writeFileSync(`${ref}.jail-tmp`, `${sha}\n`);
-        renameSync(`${ref}.jail-tmp`, ref);
-      } catch { continue; }
+        writeFileSync(lock, '', { flag: 'wx' });
+        held = true;
+        const now = spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '-q', `refs/heads/${base}^{commit}`], { encoding: 'utf8' }).stdout.trim();
+        if (now !== sha) { unlinkSync(lock); continue; }
+        writeFileSync(lock, `${sha}\n`);
+        renameSync(lock, ref);
+      } catch { if (held) try { unlinkSync(lock); } catch { /* already renamed or gone */ } continue; }
     }
     const holder = real(dirname(ref));
     if (!holder) continue;

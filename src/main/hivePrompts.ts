@@ -3,7 +3,7 @@
 import { BUNDLED_MESSAGE_TEMPLATES, renderMessageTemplate } from './messageTemplates';
 import { DEFAULT_APP_TITLE } from '../shared/themePack';
 import type { ExplorationCard, ExplorationResult } from './cardExploration';
-import { MEMORY_DIGEST_CAP, type StartWork, type WakeTask, dormantWakeReason, ownedStartCards, putPickedFirst, sessionCards, startNamedMessageIds, startPromptText, startTaskOf, tasksOf } from '../shared/dormantWake';
+import { MEMORY_DIGEST_CAP, type StartWork, type WakeTask, dormantWakeReason, mailedCardId, ownedStartCards, putPickedFirst, sessionCards, startNamedMessageIds, startPromptText, startTaskOf, tasksOf } from '../shared/dormantWake';
 import type { NudgeCard } from './todoNudge';
 import { type StartPacket, cardWorkingText, sendBackHistoryText } from '../shared/startPacket';
 import { VISUAL_CHECK_TIERS } from '../shared/workKind';
@@ -308,6 +308,21 @@ export function sessionCardOf(this: HiveManager, agentId: string): string | unde
 
 export function sessionCardMap(this: HiveManager): Record<string, string> { return Object.fromEntries(this.sessionCardIds); }
 
+/** The card a fresh session for `agentId` would start on: the first card its start prompt names,
+ *  so the model pick and the prompt read one card (cards 2271, 2312). Undefined when only mail woke it. */
+export function sessionCard(this: HiveManager, agentId: string): (NudgeCard & WakeTask) | undefined {
+  return sessionCards(agentId, this.ledgerTasks() as Array<NudgeCard & WakeTask>, this.inbox(agentId))[0];
+}
+
+/** Drop an ended session's card state, so the maps hold live sessions only (card 2312).
+ *  Called where a PTY or agent-sdk session ends, and by archive and dormancy. */
+export function forgetSession(this: HiveManager, agentId: string): void {
+  this.sessionCardIds.delete(agentId);
+  this.sessionBaselineDoing.delete(agentId);
+  this.sessionSeq.delete(agentId);
+  for (const key of this.switchLogged) if (key.startsWith(`${agentId}:`)) this.switchLogged.delete(key);
+}
+
 
 
 /** Record the card a model pick was made for, so the start prompt names that card first. */
@@ -343,7 +358,9 @@ export function startPrompt(this: HiveManager, meta: AgentMeta, dir: string, roo
   let open = why ? sessionCards(meta.id, tasks as Array<NudgeCard & WakeTask>, inbox) : [];
   const picked = this.pickedCards.get(meta.id);
   this.pickedCards.delete(meta.id);
-  open = putPickedFirst(open, picked);
+  // The mailed card is what the session follows, so it outranks a pick left from an earlier wake (card 2312).
+  const mailed = mailedCardId(open, inbox);
+  open = putPickedFirst(open, mailed ?? picked);
   if (open[0]?.id) {
     this.sessionCardIds.set(meta.id, open[0].id);
     this.sessionBaselineDoing.set(
@@ -355,7 +372,7 @@ export function startPrompt(this: HiveManager, meta: AgentMeta, dir: string, roo
     this.sessionCardIds.delete(meta.id);
     this.sessionBaselineDoing.delete(meta.id);
   }
-  if (picked && open[0]?.id !== picked) this.appendLog({ kind: 'pick-card-mismatch', agentId: meta.id, picked, prompt: open[0]?.id ?? null });
+  if (picked && !mailed && open[0]?.id !== picked) this.appendLog({ kind: 'pick-card-mismatch', agentId: meta.id, picked, prompt: open[0]?.id ?? null });
   const owned = ownedStartCards(meta.id, tasks as Array<NudgeCard & WakeTask>);
   // Wake and pick share one rule, so this never fires; if they drift, the prompt still lists the cards.
   const unpicked = open.length ? [] : owned.filter((c) => !c.waitingOn.length).map((c) => c.id);

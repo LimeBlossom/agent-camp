@@ -1,0 +1,39 @@
+'use strict';
+// Card 1183: one umbrella test per design row whose cell lists several tests (or per-status loop tests).
+// Each asserts that every test the row names exists in the checkpoint test files, so the row stays covered.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const sources = ['tests-checkpoint.test.cjs', 'done-at-tests-step-no-review.test.cjs'].map((f) => fs.readFileSync(path.join(__dirname, f), 'utf8')).join('\n');
+const strip = (s) => s.replace(/\$\{status\}|\b(declined|done|unknown|failed|escalated|closed)\b/g, '').replace(/\s+/g, ' ');
+function named(part) {
+  return strip(part.replace(/^card 1183: /, '').split(/ \(|; \(/)[0]).split(' already restarted')[0].slice(0, 38);
+}
+const { spawnSync } = require('node:child_process');
+const files = ['tests-checkpoint.test.cjs', 'done-at-tests-step-no-review.test.cjs'].map((f) => path.join(__dirname, f));
+const childEnv = { ...process.env };
+delete childEnv.NODE_TEST_CONTEXT;
+// Runs the named tests themselves, so the umbrella passes only when what they assert passes.
+function check(cell) {
+  for (const part of cell.split('; ')) {
+    if (part.startsWith('(')) continue;
+    const stem = part.split(/ \(|; \(/)[0].split(/ made (?:declined|done|unknown)/)[0].split(' already restarted')[0];
+    const pat = '^' + stem.replace(/[.*+?^${}()|[\]\\]/g, (c) => '\\' + c);
+    const r = spawnSync(process.execPath, ['--test', '--test-reporter=tap', '--test-name-pattern=/' + pat + '/', ...files], { encoding: 'utf8', env: childEnv });
+    const ran = /# pass (\d+)/.exec(r.stdout);
+    assert.equal(r.status, 0, 'named tests failed: ' + part + '\n' + r.stdout.slice(-800));
+    assert.ok(ran && Number(ran[1]) >= 1, 'no test ran for: ' + part);
+  }
+}
+test("card 1183: refused done on a non-open card does not re-arm (status X), one per status", () => { check("card 1183: refused done on a non-open card does not re-arm (status X), one per status"); });
+test("card 1183: observe swallows a throwing restart, logs it, and leaves no stale key; card 1183: the testsReady observer is wired through testsCheckpoint.observe, never a bare onSignal; card 1183: a throwing notifyTestsReady in the gate still sends the refusal receipt and mail", () => { check("card 1183: observe swallows a throwing restart, logs it, and leaves no stale key; card 1183: the testsReady observer is wired through testsCheckpoint.observe, never a bare onSignal; card 1183: a throwing notifyTestsReady in the gate still sends the refusal receipt and mail"); });
+test("card 1183: repeat re-armed signals restart once and a later signal re-arms again; card 1183: a new head signal fires after the old one ends", () => { check("card 1183: repeat re-armed signals restart once and a later signal re-arms again; card 1183: a new head signal fires after the old one ends"); });
+test("card 1183: a card made done during the signal gets no hold and no restart; card 1183: a card made unknown during the signal gets no hold and no restart", () => { check("card 1183: a card made done during the signal gets no hold and no restart; card 1183: a card made unknown during the signal gets no hold and no restart"); });
+test("card 1183: a card made declined during the signal gets no hold and no restart; (failed, escalated, closed: one test each, same title pattern)", () => { check("card 1183: a card made declined during the signal gets no hold and no restart; (failed, escalated, closed: one test each, same title pattern)"); });
+test("card 1183: a head change during writeHandoff gets no settle, no hold and no restart; card 1183: a signal made stale before the hold takes no hold and calls neither holdMail nor releaseMail", () => { check("card 1183: a head change during writeHandoff gets no settle, no hold and no restart; card 1183: a signal made stale before the hold takes no hold and calls neither holdMail nor releaseMail"); });
+test("card 1183: a card made done during freshRestart is already restarted and its mail is released once the restart applies; card 1183: a card made declined during freshRestart already restarted, is not retried, and its mail is released (one per status)", () => { check("card 1183: a card made done during freshRestart is already restarted and its mail is released once the restart applies; card 1183: a card made declined during freshRestart already restarted, is not retried, and its mail is released (one per status)"); });
+test("card 1183: a card reassigned during freshRestart is already settled and restarted for the old assignee, and its mail is released; card 1183: a checkpoint settled for the old assignee does not settle the reassigned card: the new assignee is restarted; card 1183: a checkpoint settled for the old assignee leaves the reassigned card refused and re-armed for the new assignee; card 1183: a checkpoint settled for the current assignee still settles the card; card 1183: settleTestsCheckpoint records the assignee it settled for", () => { check("card 1183: a card reassigned during freshRestart is already settled and restarted for the old assignee, and its mail is released; card 1183: a checkpoint settled for the old assignee does not settle the reassigned card: the new assignee is restarted; card 1183: a checkpoint settled for the old assignee leaves the reassigned card refused and re-armed for the new assignee; card 1183: a checkpoint settled for the current assignee still settles the card; card 1183: settleTestsCheckpoint records the assignee it settled for"); });
+test("card 1183: a restart that throws leaves no stale key so the next signal runs; card 1183: a restart that throws releases the held mail; card 1183: a restart that is not ok releases the mail and leaves no stale key; card 1183: a restart that throws deletes the holder entry so a later partial hold failure releases its mail; card 1183: a restart that is not ok deletes the holder entry so a later partial hold failure releases its mail", () => { check("card 1183: a restart that throws leaves no stale key so the next signal runs; card 1183: a restart that throws releases the held mail; card 1183: a restart that is not ok releases the mail and leaves no stale key; card 1183: a restart that throws deletes the holder entry so a later partial hold failure releases its mail; card 1183: a restart that is not ok deletes the holder entry so a later partial hold failure releases its mail"); });
+test("card 1183: an old-head signal ending late does not lift the hold the new head needs; card 1183: an old-head signal whose handoff ends after the new head holds neither overwrites the holder nor lifts the mail; card 1183: the new head release lifts its own hold and leaves no stale holder entry", () => { check("card 1183: an old-head signal ending late does not lift the hold the new head needs; card 1183: an old-head signal whose handoff ends after the new head holds neither overwrites the holder nor lifts the mail; card 1183: the new head release lifts its own hold and leaves no stale holder entry"); });
+test("card 1183: a Camp restart between settle and restart loses nothing: the handoff was written before settle, so the fresh start reads it; card 1183: a checkpoint instance created after a Camp restart between settle and restart does not restart a settled card; card 1183: a checkpoint instance created after a Camp restart starts with no holder and holds and lifts normally", () => { check("card 1183: a Camp restart between settle and restart loses nothing: the handoff was written before settle, so the fresh start reads it; card 1183: a checkpoint instance created after a Camp restart between settle and restart does not restart a settled card; card 1183: a checkpoint instance created after a Camp restart starts with no holder and holds and lifts normally"); });

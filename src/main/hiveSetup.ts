@@ -10,6 +10,7 @@ import { CardContextError, priorAssigneeLine } from './cardClone';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { type CodexSandboxLevel, isCodexSandboxLevel, mergeHookTrust, normalizeCodexSandbox, setSandboxWorkspaceWrite, setTomlTableKey, setTopLevelTomlKey, trustOwnHooks } from '../shared/codexSandbox';
 import { CreditsOnlyRouteError, creditsKeyHelper } from './creditsOnly';
+import { type ArchiveCause, archiveRefusal, causeFields, causeProblem } from './archive-cause';
 import { HIVE_ACK_CJS, hiveAckSh } from './hiveAck';
 import { HIVE_ARCHIVE_CJS } from './hiveArchive';
 import { HIVE_CARD_CJS } from './hiveCard';
@@ -395,6 +396,8 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     cwdValid: cwd.valid,
     // A (re)spawn always means a live terminal — clear any prior archived flag.
     archived: false,
+    // A respawn is a live terminal: the recent-unarchive hold is over.
+    unarchivedAt: undefined,
     dormant: false,
     lastSeen: Date.now()
   };
@@ -822,7 +825,7 @@ export function spawnedWorkersList(this: HiveManager): SpawnedWorkerRecord[] {
 
 /** Archives the single-card spawned workers whose last card this close finished (card 2009). */
 export function archiveSpawnedOnClose(this: HiveManager, closedId: string, cards: HiveTask[]): void {
-  for (const workerId of retiredOnClose(closedId, this.spawnedWorkersList(), cards)) this.setArchived(workerId, true);
+  for (const workerId of retiredOnClose(closedId, this.spawnedWorkersList(), cards)) this.setArchived(workerId, true, { caller: 'card-close', reason: `card ${closedId} closed; worker retired` });
 }
 
 
@@ -879,25 +882,38 @@ export function clearUnarchiveHold(this: HiveManager, ids: string[]): void {
 /**
  * Flip an agent's archived flag and persist the registry. Closing a terminal
  * tab archives the agent (retained + flagged, NOT deleted); a (re)spawn clears
- * it. No-op if the agent isn't registered or the flag is already set the way
- * asked. Best-effort - never throws, so a dying PTY/kill handler can't crash.
+ * it. Every write carries a cause (caller + reason) and logs it; a write without
+ * one, or an archive inside the recent-unarchive window, is refused and logged.
+ * Returns true only when the registry changed. Best-effort - never throws.
  */
-export function setArchived(this: HiveManager, id: string, archived: boolean): void {
-  if (archived) this.clearUnarchiveHold([id]);
+export function setArchived(this: HiveManager, id: string, archived: boolean, cause?: ArchiveCause): boolean {
   const root = this.root();
-  if (!root) return;
+  if (!root) return false;
   try {
     const reg = this.registry();
     const agent = reg.agents[id];
-    if (!agent || (agent.archived === archived && !(archived && agent.dormant))) return;
+    if (!agent) return false;
+    if (agent.archived === archived && !(archived && agent.dormant)) {
+      if (archived) { this.forgetSession(id); this.clearUnarchiveHold([id]); }
+      return false;
+    }
+    const kind = archived ? 'archive' : 'unarchive';
+    const problem = causeProblem(cause, kind);
+    const why = problem ?? (archived ? archiveRefusal(agent, cause as ArchiveCause, Date.now()) : null);
+    if (why) {
+      this.appendLog({ kind: `${kind}-refused`, agentId: id, ...causeFields(cause), why });
+      return false;
+    }
+    if (archived) { this.forgetSession(id); this.clearUnarchiveHold([id]); }
     agent.archived = archived;
-    if (archived) agent.dormant = false;
+    if (archived) { agent.dormant = false; delete agent.unarchivedAt; } else agent.unarchivedAt = Date.now();
     agent.lastSeen = Date.now();
     this.atomicWriteJson(join(root, 'registry.json'), reg);
-    this.appendLog({ kind: 'archive', agentId: id, archived });
-    this.commit(`hive: ${archived ? 'archive' : 'unarchive'} ${id}`);
+    this.appendLog(archived ? { kind: 'archive', agentId: id, archived, ...causeFields(cause) } : { kind: 'unarchive', agentId: id, ...causeFields(cause) });
+    this.commit(`hive: ${kind} ${id}`);
     if (archived) this.requeueReviewCards();
-  } catch { /* best-effort — never crash a lifecycle handler */ }
+    return true;
+  } catch { return false; /* best-effort: never crash a lifecycle handler */ }
 }
 
 
@@ -907,9 +923,9 @@ export function setArchived(this: HiveManager, id: string, archived: boolean): v
  * agent dormant (limit hold, closed for a new card): that stays dormant so its cards
  * and pool slot survive. Explicit retires go through setArchived instead.
  */
-export function archiveOnExit(this: HiveManager, id: string): void {
-  try { if (this.registry().agents[id]?.dormant === true) return; } catch { /* unreadable registry: fall through */ }
-  this.setArchived(id, true);
+export function archiveOnExit(this: HiveManager, id: string, cause?: ArchiveCause): boolean {
+  try { if (this.registry().agents[id]?.dormant === true) return false; } catch { /* unreadable registry: fall through */ }
+  return this.setArchived(id, true, cause);
 }
 
 
@@ -917,9 +933,12 @@ export function archiveOnExit(this: HiveManager, id: string): void {
 /**
  * Set PTY-less agents dormant or archived in ONE registry write and commit (a
  * hive commit is synchronous git on the main thread). Unknown ids and ones
- * already in the asked state are skipped. Best-effort, never throws.
+ * already in the asked state are skipped. Putting an ARCHIVED agent dormant is an
+ * unarchive: it needs a cause, writes an unarchive row and stamps unarchivedAt.
+ * Best-effort, never throws.
  */
-export function setDormancy(this: HiveManager, changes: { dormant: string[]; archived: string[] }): void {
+export function setDormancy(this: HiveManager, changes: { dormant: string[]; archived: string[] }, cause?: ArchiveCause): void {
+  for (const id of [...changes.dormant, ...changes.archived]) this.forgetSession(id);
   const root = this.root();
   if (!root) return;
   try {
@@ -929,19 +948,29 @@ export function setDormancy(this: HiveManager, changes: { dormant: string[]; arc
       this.expireAgentShutdownOrders(id);
       const agent = reg.agents[id];
       if (!agent || (agent.dormant && !agent.archived)) continue;
+      if (agent.archived) {
+        const problem = causeProblem(cause, 'any');
+        if (problem) { this.appendLog({ kind: 'unarchive-refused', agentId: id, ...causeFields(cause), why: problem }); continue; }
+        agent.unarchivedAt = Date.now();
+        this.appendLog({ kind: 'unarchive', agentId: id, ...causeFields(cause) });
+      } else {
+        this.appendLog({ kind: 'dormant', agentId: id });
+      }
       agent.dormant = true;
       agent.archived = false;
       changed.push(id);
-      this.appendLog({ kind: 'dormant', agentId: id });
     }
     for (const id of changes.archived) {
       const agent = reg.agents[id];
       if (!agent || (agent.archived && !agent.dormant)) continue;
+      const why = causeProblem(cause, 'archive') ?? archiveRefusal(agent, cause as ArchiveCause, Date.now());
+      if (why) { this.appendLog({ kind: 'archive-refused', agentId: id, ...causeFields(cause), why }); continue; }
       agent.archived = true;
       agent.dormant = false;
+      delete agent.unarchivedAt;
       agent.lastSeen = Date.now();
       changed.push(id);
-      this.appendLog({ kind: 'archive', agentId: id, archived: true });
+      this.appendLog({ kind: 'archive', agentId: id, archived: true, ...causeFields(cause) });
     }
     if (!changed.length) return;
     this.atomicWriteJson(join(root, 'registry.json'), reg);

@@ -109,10 +109,23 @@ export function sessionCards<T extends OpenCard & WakeTask>(agentId: string, tas
 export function mailedCardId(cards: readonly { id?: string }[], mail: readonly WakeMessage[]): string | undefined {
   for (const m of mail) {
     if (!mailWakesAgent({ ...m, to: m.to ?? '' })) continue;
-    const hit = cards.find((c) => c.id && ((m.subject ?? '').includes(c.id) || m.in_reply_to === c.id));
+    const hit = cards.find((c) => c.id && (namesId(m.subject ?? '', c.id) || m.in_reply_to === c.id));
     if (hit) return hit.id;
   }
   return undefined;
+}
+
+const ID_CHAR = /[A-Za-z0-9_-]/;
+
+/** True when `text` holds `id` as a whole token: no id character right before or after it, so
+ *  'wwr-itch' does not match inside 'wwr-itch-build' (card 2312). */
+function namesId(text: string, id: string): boolean {
+  for (let at = text.indexOf(id); at >= 0; at = text.indexOf(id, at + 1)) {
+    const before = text[at - 1];
+    const after = text[at + id.length];
+    if ((before === undefined || !ID_CHAR.test(before)) && (after === undefined || !ID_CHAR.test(after))) return true;
+  }
+  return false;
 }
 
 /** `cards` with the one the model pick was made for moved to the front; unchanged when it is not among them. */

@@ -7,6 +7,8 @@ export const START_PACKET_PART_CAP = 3000;
 export const START_PACKET_MAX_INFORMS = 5;
 export const START_PACKET_MAX_DIRTY = 20;
 export const START_PACKET_COMMITS = 5;
+/** The most lines of the branch diff stat the packet lists. */
+export const START_PACKET_MAX_STAT_LINES = 40;
 
 export interface StartPacketInform { id: string; from?: string; subject?: string; body?: string }
 
@@ -17,6 +19,9 @@ export interface StartPacketGit {
   behind: number;
   dirty: readonly string[];
   commits: readonly string[];
+  /** Full HEAD sha, and `git diff --stat base...HEAD` (the branch's change against its base), so a reviewer need not re-run them. */
+  head?: string;
+  diffStat?: string;
 }
 
 export interface StartPacket {
@@ -100,9 +105,11 @@ export function startPacketText(p: StartPacket): string {
   if (p.git) {
     const g = p.git;
     const dirty = g.dirty.slice(0, START_PACKET_MAX_DIRTY);
-    out.push(`Branch state: branch ${g.branch}; base ${g.base}; ahead ${g.ahead}; behind ${g.behind}\n`
+    const stat = (g.diffStat ?? '').split('\n').filter(Boolean);
+    out.push(`Branch state: branch ${g.branch}${g.head ? ` at ${g.head}` : ''}; base ${g.base}; ahead ${g.ahead}; behind ${g.behind}\n`
       + (dirty.length ? `dirty files (${g.dirty.length}): ${dirty.join(', ')}${g.dirty.length > dirty.length ? ', ...' : ''}\n` : 'working tree clean\n')
-      + `last ${Math.min(START_PACKET_COMMITS, g.commits.length)} commits:\n${g.commits.slice(0, START_PACKET_COMMITS).map((c) => `  ${c}`).join('\n')}`);
+      + `last ${Math.min(START_PACKET_COMMITS, g.commits.length)} commits:\n${g.commits.slice(0, START_PACKET_COMMITS).map((c) => `  ${c}`).join('\n')}`
+      + (stat.length ? `\nchange against ${g.base} (git diff --stat ${g.base}...HEAD):\n${stat.slice(0, START_PACKET_MAX_STAT_LINES).join('\n')}${stat.length > START_PACKET_MAX_STAT_LINES ? `\n... ${stat.length - START_PACKET_MAX_STAT_LINES} more lines` : ''}` : ''));
   }
   return out.join('\n\n');
 }

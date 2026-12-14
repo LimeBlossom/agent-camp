@@ -541,7 +541,7 @@ export function applyArchiveAgentMessage(this: HiveManager, sender: string, body
     return;
   }
   const { agentId, reason } = check.request;
-  this.setArchived(agentId, true);
+  this.setArchived(agentId, true, { caller: 'act:archive-agent', reason: reason || 'boss archive-agent' });
   this.appendLog({ kind: ARCHIVE_AGENT_ACT, from: sender, agentId, ok: true, ...(reason ? { reason } : {}) });
   try { this.emit?.('hive:agentArchived', { id: agentId }); } catch { /* window torn down */ }
   tell(true, `${ARCHIVE_AGENT_ACT}: ${agentId} archived`, 'Kept on disk and in the registry; Lime can reopen it from the Archived list.');
@@ -584,7 +584,9 @@ export function applyUnarchiveAgentMessage(this: HiveManager, sender: string, bo
     tell(false, `${UNARCHIVE_AGENT_ACT} refused: ${error}`, '');
     return;
   }
-  this.setDormancy({ dormant: [agentId], archived: [] });
+  const unarchiveReason = (check.request as { reason?: unknown }).reason;
+  const cause = { caller: 'act:unarchive-agent', reason: typeof unarchiveReason === 'string' && unarchiveReason.trim() ? unarchiveReason : 'boss unarchive-agent' };
+  this.setDormancy({ dormant: [agentId], archived: [] }, cause);
   this.holdUnarchived(agentId);
   this.appendLog({ kind: 'agent-unarchived', from: sender, agentId, ok: true });
   try { this.emit?.('hive:agentUnarchived', { id: agentId, entry }); } catch { /* window torn down */ }
@@ -605,7 +607,11 @@ export function applyReviewVerdictsMessage(this: HiveManager, sender: string, bo
   else if (!error && !seats.length && !mayScoreReviewVerdicts(sender, this.registry().godId ?? null, (this.readLedger() ?? []) as unknown[])) error = `${sender} may not record verdicts: only the Boss and agents holding an open merge review card can`;
   if (check.ok && !error) {
     if (!root) error = 'the hive root is not set';
-    else { try { writeReviewVerdicts(root, check.verdicts); } catch (e) { error = (e as Error).message; } }
+    else {
+      try { writeReviewVerdicts(root, check.verdicts); } catch (e) { error = (e as Error).message; }
+      // A reviewer's verdict also lands on the card that owns the finding, so the Boss close gate counts it.
+      if (!error && seats.includes(sender)) recordVerdictsOnOwningCards.call(this, root, sender, check.verdicts as Record<string, unknown>);
+    }
   }
   this.writeEditReceipt(sender, receiptId, REVIEW_VERDICTS_ACT, body, error ? { ok: false, reason: error } : { ok: true, note: 'verdicts recorded' });
   this.appendLog({ kind: REVIEW_VERDICTS_ACT, from: sender, ok: !error, ...(error ? { reason: error } : {}) });
@@ -615,6 +621,20 @@ export function applyReviewVerdictsMessage(this: HiveManager, sender: string, bo
 }
 
 
+
+/** Patches each card owning a verdict's finding with the reviewer's verdicts for it (merged with the same reviewer's earlier ones). */
+export function recordVerdictsOnOwningCards(this: HiveManager, root: string, by: string, verdicts: Record<string, unknown>): void {
+  const cards = ((this.tasks() as { tasks?: HiveTask[] }).tasks ?? []);
+  for (const card of cards) {
+    if (!card?.id) continue;
+    const owned = findingIdsForCard(root, card as unknown as Record<string, unknown>).filter((id) => Object.prototype.hasOwnProperty.call(verdicts, id));
+    if (!owned.length) continue;
+    const prior = (card as { reviewVerdicts?: unknown }).reviewVerdicts;
+    const kept = card.reviewVerdictsBy === by && prior && typeof prior === 'object' && !Array.isArray(prior) ? prior as Record<string, unknown> : {};
+    const mine = Object.fromEntries(owned.map((id) => [id, verdicts[id]]));
+    this.patchTask(card.id, { reviewVerdicts: { ...kept, ...mine }, reviewVerdictsBy: by } as Partial<HiveTask>);
+  }
+}
 
 /** A `clear-pin` outbox message from `sender`: re-checked against the registry, then routed
  *  through main's pin-clearing hook; every outcome is logged to log.jsonl and mailed to `sender`. */

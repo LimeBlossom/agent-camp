@@ -140,7 +140,7 @@ test('unarchive_agent restores an archived agent dormant, and refuses a non-arch
 
 test('an unarchived agent is dormant again and its todo card wakes it; archived it would not be', async (t) => {
   const { hive, send, reg } = await hiveRig(t);
-  hive.setArchived('busy', true);
+  hive.setArchived('busy', true, { caller: 'card-close', reason: 'test fixture' });
   assert.equal(reg().agents.busy.archived, true);
   send('boss', { agentId: 'busy' }, UNARCHIVE_AGENT_ACT);
   const a = reg().agents.busy;
@@ -158,7 +158,8 @@ test('an unarchived agent absent from the roster stays dormant through roster sy
   const none = new Set();
   const sync = (boot, ids = []) => {
     const plan = hive.dormancyPlan({ rosterIds: new Set(ids), restorableIds: new Set(ids), liveIds: none, boot });
-    hive.setDormancy(plan);
+    // The dismissal that follows an unarchive is deliberate, so it uses an explicit caller (card 5570 holds beat archives for 60 s).
+    hive.setDormancy(plan, { caller: 'card-close', reason: 'test fixture' });
     return plan;
   };
   send('boss', { agentId: 'crystal-bite' }, ARCHIVE_AGENT_ACT);
@@ -267,7 +268,8 @@ test('the setArchived handler sends agentUnarchived on false and agentArchived o
   const hive = { enabled: () => true, setArchived: (id, a) => calls.push([id, a]) };
   const liveWebContents = () => ({ send: (ch, p) => sent.push([ch, p]) });
   const js = ts.transpileModule(stmt, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  new Function('ipcMain', 'hive', 'liveWebContents', js)(ipcMain, hive, liveWebContents);
+  const ipcRetireVerdict = (h, id) => { h.setArchived(id, true); return { ok: true }; };
+  new Function('ipcMain', 'hive', 'liveWebContents', 'ipcRetireVerdict', 'ptyToAgent', js)(ipcMain, hive, liveWebContents, ipcRetireVerdict, new Map());
   assert.deepEqual(handler({}, 'a1', true), { ok: true });
   assert.deepEqual(handler({}, 'a1', false), { ok: true });
   assert.deepEqual(calls, [['a1', true], ['a1', false]]);

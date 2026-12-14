@@ -10,6 +10,7 @@ import { publishedState, enqueueToPrimary, isDesktopSender } from './desktop';
 import { type InstalledThemePack, scanThemePacks, themePacksDir, setInstalledThemePacks, installedThemePacks, readThemePackAsset, brandTitle } from './themePacks';
 import { launchAppImageAfterExit } from './campAppImageLaunch';
 import { relaunchCamp } from './campRelaunch';
+import { ipcRetireVerdict } from './archive-cause';
 import { newPhoneToken, startPhoneServer } from './phone';
 import { actionSince } from './agentActionClock';
 import { type FeedbackReport, listFeedbackReports, createFeedbackCardPayload, dismissFeedbackReport, saveFeedbackNote } from '../shared/feedbackBoard';
@@ -56,7 +57,7 @@ import { analytics } from './analytics';
 import * as integrations from './integrations';
 import { type NudgeCard, openCards } from './todoNudge';
 import { getMessageRoute } from './messageRoutes';
-import { tasksOf, sessionCards, type WakeTask } from '../shared/dormantWake';
+import { tasksOf } from '../shared/dormantWake';
 import { agyConversationDb } from './agyUsage';
 import { providerPreset, type AgentProvider } from '../shared/agentProvider';
 import { loadHero } from './hero';
@@ -674,7 +675,11 @@ export function installIpc(): void {
   ipcMain.handle('hive:setArchived', (_evt, id: unknown, archived: unknown) => {
     if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
     if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
-    hive.setArchived(id, archived === true);
+    // A stale renderer roster must not retire an agent that was unarchived or respawned since (card 5570).
+    const verdict = archived === true
+      ? ipcRetireVerdict(hive, id, { hasLivePty: [...ptyToAgent.values()].includes(id) })
+      : (hive.setArchived(id, false, { caller: 'ipc:hive:unarchive', reason: 'user unarchive' }), { ok: true });
+    if (!verdict.ok) return verdict;
     // The renderer's archive handler moves the agent off the live or dormant list, so mail cannot wake it.
     try { liveWebContents()?.send(archived === true ? 'hive:agentArchived' : 'hive:agentUnarchived', { id }); } catch { /* window torn down */ }
     return { ok: true };
@@ -820,7 +825,7 @@ export function ensurePhoneServer(): void {
       return null;
     },
     tasks: () => hive.tasks(),
-    patchTask: (id, patch) => hive.enabled() && hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>),
+    patchTask: (id, patch, opts) => hive.enabled() && hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>, opts),
     addTask: (card) => hive.enabled() && hive.addTask(card as unknown as HiveTask),
     projects: () => getValidProjects(hive.root() ?? undefined),
     godId: () => hive.registry().godId ?? 'god',
@@ -896,7 +901,7 @@ export function nextOpenCard(agentId: string): NudgeCard | undefined {
 /** The card this session is woken to work: the first one its start prompt names, so the model
  *  pick and the prompt read one card (card 2271). Undefined when only mail woke it. */
 export function sessionCard(agentId: string): NudgeCard | undefined {
-  return sessionCards(agentId, tasksOf(hive.tasks()) as Array<NudgeCard & WakeTask>, hive.inbox(agentId))[0];
+  return hive.sessionCard(agentId) as NudgeCard | undefined;
 }
 /** The card a running session was started on: a live terminal's start-prompt card, or a running SDK
  *  wake's card. An ended session has none, so the floor falls back to sessionCards (card 2279). */

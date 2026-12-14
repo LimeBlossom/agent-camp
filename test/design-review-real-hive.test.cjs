@@ -18,7 +18,7 @@ const { parseDesignTable } = loadTs('src/shared/designTable.ts');
 
 const NOW = '2026-12-09T12:00:00Z';
 const TABLE = ['| State | Path | Test |', '|---|---|---|', '| bossTriage | set on a declined merge | `triage set on decline` |'].join('\n');
-const BLOCKING = { ok: true, stdout: 'REVIEW_BEGIN\n```json\n{"findings": [{"severity": "blocking", "text": "bossTriage has no path for an escalated card"}]}\n```\nREVIEW_END' };
+const BLOCKING = { ok: true, stdout: 'REVIEW_BEGIN\n```json\n{"findings": [{"severity": "blocking", "text": "bossTriage has no path for an escalated card", "scenario": "an escalated card keeps bossTriage set, so it never leaves the Boss lane"}]}\n```\nREVIEW_END' };
 
 async function floor(t, cardOver = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-design-review-real-'));

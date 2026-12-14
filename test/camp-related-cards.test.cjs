@@ -138,6 +138,17 @@ test('a status change notes every open peer and sends one Boss inform about peer
   assert.doesNotMatch(mail[0].body, /\bpeer\b|\bold\b/);
 });
 
+test('a todo<->blocked flip (wrap-up park/unpark) sends no related-card mail and adds no peer note', async (t) => {
+  const { send, get, bossDigest } = await floor(t, [
+    card('source', { related: ['ask-one'] }),
+    card('ask-one', { related: ['source'], status: 'blocked', humanQA: [ask('One?')] })
+  ]);
+  send('task-patch', { id: 'source', status: 'blocked', merge: false });
+  send('task-patch', { id: 'source', status: 'todo', merge: false });
+  assert.equal(bossDigest().filter((m) => /Related card changed/.test(m.subject)).length, 0);
+  assert.doesNotMatch(get('ask-one').notes ?? '', /related source/);
+});
+
 test('recording an answer notes linked cards and only informs the Boss about open asks', async (t) => {
   const open = ask('Which worktrees?');
   const { hive, get, bossDigest } = await floor(t, [

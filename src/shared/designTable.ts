@@ -23,17 +23,18 @@ const norm = (s: string): string => s.replace(/\s+/g, ' ').trim().toLowerCase();
 
 const unquote = (s: string): string => s.replace(/`/g, '').trim();
 
-/** The last State | Path | Test table in `text`; a row with no test is an error naming that row. */
+/** The last State | Path | Test table in `text` (leading pipes and the separator row are optional, so a plain briefAppend revision counts); a row with no test is an error naming that row. */
 export function parseDesignTable(text: unknown): { rows: DesignRow[]; error?: undefined } | { rows?: undefined; error: string } {
   const lines = typeof text === 'string' ? text.split('\n') : [];
   let start = -1;
-  for (let i = 0; i + 1 < lines.length; i++) {
+  for (let i = 0; i < lines.length; i++) {
     const head = cells(lines[i]).map((c) => c.toLowerCase());
-    if (lines[i].includes('|') && head.length === HEADER.length && head.every((c, k) => c === HEADER[k]) && SEPARATOR.test(lines[i + 1].trim())) start = i;
+    if (lines[i].includes('|') && head.length === HEADER.length && head.every((c, k) => c === HEADER[k])) start = i;
   }
   if (start < 0) return { error: 'no design table in the brief: add a markdown table with the columns State | Path | Test, one row per path that reads or clears each stored state' };
   const rows: DesignRow[] = [];
-  for (let i = start + 2; i < lines.length && lines[i].trim().includes('|'); i++) {
+  const first = start + 1 < lines.length && SEPARATOR.test(lines[start + 1].trim()) ? start + 2 : start + 1;
+  for (let i = first; i < lines.length && lines[i].trim().includes('|'); i++) {
     const c = cells(lines[i]);
     const [state = '', path = '', test = ''] = c.map(unquote);
     if (!state && !path && !test) continue;
@@ -43,6 +44,23 @@ export function parseDesignTable(text: unknown): { rows: DesignRow[]; error?: un
   }
   if (!rows.length) return { error: 'the design table has no rows' };
   return { rows };
+}
+
+/** `text` with every State | Path | Test table replaced by `marker`, so a reviewer handed the current table separately
+ *  does not judge a superseded revision, or one the brief cap cut short. */
+export function withoutDesignTables(text: string, marker: string): string {
+  const lines = text.split('\n');
+  const out: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const head = cells(lines[i]).map((c) => c.toLowerCase());
+    const isTable = lines[i].includes('|') && head.length === HEADER.length && head.every((c, k) => c === HEADER[k]) && i + 1 < lines.length && SEPARATOR.test(lines[i + 1].trim());
+    if (!isTable) { out.push(lines[i]); continue; }
+    i += 2;
+    while (i < lines.length && lines[i].trim().includes('|')) i++;
+    i--;
+    out.push(marker);
+  }
+  return out.join('\n');
 }
 
 /** The rows no test title covers: a title covers a row when it contains the row's test name. */

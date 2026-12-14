@@ -142,7 +142,7 @@ test('3b: the agent going dormant releases the held answer with no hook call', a
   const { hive, state, card, fresh, logs } = await floor(t);
   hive.routeHumanAnswer('c', 'A or B?', 'B');
   state.live = [];
-  hive.setDormancy({ dormant: ['w1'], archived: [] });
+  hive.setDormancy({ dormant: ['w1'], archived: [] }, { caller: 'beat:dormancy-plan', reason: 'test fixture' });
   assert.equal(card('c').status, 'todo');
   assert.equal(card('c').heldAnswer, undefined);
   assert.deepEqual(fresh, []);

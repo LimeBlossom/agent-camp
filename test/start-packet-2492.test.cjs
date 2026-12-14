@@ -180,4 +180,7 @@ test('card 3595: a worktree based on lime/local reports ahead/behind against lim
   const hive = await floor(t, {});
   const start = await hive.withStartPacket(meta, startFor(hive), repo);
   assert.match(start.text, /base lime\/local; ahead 2; behind 0/);
+  // reviewers re-ran rev-parse HEAD and diff --stat in their first calls
+  assert.match(start.text, new RegExp(`at ${git(repo, 'rev-parse', 'HEAD').toString().trim()}; base`), 'full head sha');
+  assert.match(start.text, /git diff --stat lime\/local\.\.\.HEAD\):\n\s*h\.txt \|/, 'diff stat against base');
 });
