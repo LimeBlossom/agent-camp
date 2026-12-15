@@ -179,6 +179,40 @@ export async function bisectGtBatch<T>(items: readonly T[], gate: (items: T[]) =
   return { accepted, declined, unjudged };
 }
 
+/** bisectGtBatch, narrowed: once the whole batch is red in named test files, each split runs only those files, and
+ *  one full gate (files null) on the accepted set confirms them. A confirm red in new files widens the set; a red in
+ *  no new file (a failure only the whole suite shows) bisects the accepted set again on full gates. */
+export async function bisectGtBatchNarrowed<T>(items: readonly T[], gate: (items: T[], files: readonly string[] | null) => Promise<CampSuiteResult>, budgetLeft: () => boolean = () => true): Promise<GtBatchOutcome<T> & { narrowed: string[] | null }> {
+  const filesOf = (result: CampSuiteResult): string[] => (result.ok ? [] : [...new Set(result.files ?? [])].sort());
+  const declined: GtBatchOutcome<T>['declined'] = [];
+  const unjudged: T[] = [];
+  let files: string[] | null = null;
+  let narrowed: string[] | null = null;
+  let first = true;
+  let pool = [...items];
+  for (;;) {
+    const out = await bisectGtBatch(pool, async (group) => {
+      const result = await gate(group, files);
+      if (first) {
+        first = false;
+        const named = filesOf(result);
+        if (named.length) files = narrowed = named;
+      }
+      return result;
+    }, budgetLeft);
+    declined.push(...out.declined);
+    unjudged.push(...out.unjudged);
+    if (!files || !out.accepted.length) return { accepted: out.accepted, declined, unjudged, narrowed };
+    if (!budgetLeft()) return { accepted: [], declined, unjudged: [...unjudged, ...out.accepted], narrowed };
+    const confirm = await gate(out.accepted, null);
+    if (confirm.ok) return { accepted: out.accepted, declined, unjudged, narrowed };
+    const known: readonly string[] = files;
+    const extra = filesOf(confirm).filter((file) => !known.includes(file));
+    files = extra.length ? [...known, ...extra].sort() : null;
+    pool = out.accepted;
+  }
+}
+
 type GitCmd = (cwd: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
 const BATCH_COMMIT_IDENTITY = ['-c', 'user.name=Camp', '-c', 'user.email=camp@localhost'];
 

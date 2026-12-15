@@ -139,13 +139,14 @@ export function withIgnoredOrphanFolders(project: string, assets: GitignoredAsse
   if (!assets) return assets;
   const covered = (p: string): boolean => assets.folders.some((f) => p === f || p.startsWith(f + '/'));
   const firstOrphan = new Map<string, string>();
+  const nonMeta = new Map<string, boolean>();
   for (const rel of orphanMetas(project, [])) {
     const asset = rel.slice(0, -META_SUFFIX.length);
     const parts = asset.split('/');
     let folder = '';
     for (let n = 2; n <= parts.length && !folder; n++) {
       const candidate = parts.slice(0, n).join('/');
-      if (!hasNonMetaFile(join(project, candidate))) folder = candidate;
+      if (!hasNonMetaFile(join(project, candidate), nonMeta)) folder = candidate;
     }
     if (folder && !covered(folder) && !firstOrphan.has(folder)) firstOrphan.set(folder, asset);
   }
@@ -183,15 +184,18 @@ function isNonEmptyDir(p: string): boolean {
   try { return statSync(p).isDirectory() && readdirSync(p).length > 0; } catch { return false; }
 }
 
-/** True when some file under `dir` is not a .meta; stops at the first one. */
-function hasNonMetaFile(dir: string): boolean {
-  let entries: Dirent[];
-  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+/** True when some file under `dir` is not a .meta; stops at the first one. `memo` holds each folder's answer for one caller's pass. */
+function hasNonMetaFile(dir: string, memo = new Map<string, boolean>()): boolean {
+  const known = memo.get(dir);
+  if (known !== undefined) return known;
+  let found = false;
+  let entries: Dirent[] = [];
+  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { /* missing: no files */ }
   for (const e of entries) {
-    if (e.isFile() && !e.name.endsWith('.meta')) return true;
-    if (e.isDirectory() && hasNonMetaFile(join(dir, e.name))) return true;
+    if ((e.isFile() && !e.name.endsWith('.meta')) || (e.isDirectory() && hasNonMetaFile(join(dir, e.name), memo))) { found = true; break; }
   }
-  return false;
+  memo.set(dir, found);
+  return found;
 }
 
 /** Mounts for `src` into `dst`: the whole folder when the checkout has none (or an empty one), else only the

@@ -27,7 +27,7 @@
  * any `electron` import so it can be smoke-tested as a plain Node module.
  */
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
-import { readAgentUsage } from './transcript';
+import { readSessionUsage } from './transcript';
 import { normalizeModel } from './pricing';
 
 // ─── The locked cross-lane contract (do not change without re-agreeing) ───────
@@ -418,27 +418,17 @@ export class TelemetryCollector {
     return out;
   }
 
-  /** D11: a cwd is routinely SHARED — every hive worker spawned against the same
-   *  repo (isolation is best-effort and several call sites deliberately skip it)
-   *  lands in the same `~/.claude/projects/<key>/` directory as every other
-   *  agent that ever ran there, this app-run or a past one. Without a session
-   *  filter, `readAgentUsage` sums ALL of it — confirmed live: a probe worker
-   *  with zero LLM calls was reaped citing 143,369,766 tokens, which was in fact
-   *  the shared project directory's entire history across other agents'
-   *  sessions, not its own. So this fallback now filters to the agent's OWN
-   *  current session id and, when that id isn't known yet (nothing has hooked
-   *  in for this agent this run — the true zero-usage case for a just-spawned
-   *  agent), reports "no data" rather than someone else's history. `sessionId`
-   *  stays '' on the returned sample regardless — deliberately, so it keeps
-   *  reading as "no live session" to the #56 cost-ledger dedup gate in
-   *  index.ts (`if (sample?.sessionId) appendCostLedger(...)`); the resolved id
-   *  is used only to filter the read, never surfaced as if it were live OTel. */
+  /** D11: a cwd is routinely SHARED by many agents, past and present, so the
+   *  fallback reads only the agent's OWN current session's transcript. With no
+   *  session id known yet (a just-spawned agent) it reports no data. `sessionId`
+   *  stays '' on the returned sample so it reads as "no live session" to the #56
+   *  cost-ledger dedup gate (`if (sample?.sessionId) appendCostLedger(...)`). */
   private transcriptFallback(agentId: string): AgentUsageSample | null {
     const cwd = this.resolveCwd?.(agentId);
     if (!cwd) return null;
     const sessionId = this.resolveSessionId?.(agentId);
     if (!sessionId) return null;
-    const u = readAgentUsage(cwd, { sessionId });
+    const u = readSessionUsage(cwd, sessionId);
     if (!u.inputTokens && !u.outputTokens && !u.cacheReadTokens && !u.cacheWriteTokens) return null;
     return {
       agentId,

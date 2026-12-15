@@ -42,7 +42,12 @@ function dedentBody(ts, sf, fn) {
  *  else assigns X), and declarations lose \`export \`. A test that reads or lifts index.ts code reads it as written. */
 function indexSource() {
   const ts = require('typescript');
-  const index = fs.readFileSync(path.join(MAIN_DIR, 'index.ts'), 'utf8');
+  // The install sequence moved from index.ts into installHive (hiveInstall.ts) when the hive moved to a utilityProcess:
+  // read it there and show it as the top-level calls index.ts used to make.
+  const seqFile = path.join(MAIN_DIR, 'hiveInstall.ts');
+  const seq = fs.existsSync(seqFile) ? /export function installHive\(.*\): void \{\n([\s\S]*?)\n\}/.exec(fs.readFileSync(seqFile, 'utf8')) : null;
+  const index = seq ? seq[1].split('\n').map((l) => l.replace(/^ {2}/, '')).filter((l) => /^install\w+\(\);$/.test(l)).join('\n') + '\n'
+    : fs.readFileSync(path.join(MAIN_DIR, 'index.ts'), 'utf8');
   const callOrder = [...index.matchAll(/^(install\w+)\(\);$/gm)].map((m) => m[1]);
   const texts = Object.fromEntries(MAIN_MODULES.map((m) => [m, fs.readFileSync(path.join(MAIN_DIR, m + '.ts'), 'utf8')]));
   const everything = Object.values(texts).join('\n');

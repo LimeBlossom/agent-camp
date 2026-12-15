@@ -1,14 +1,15 @@
 /**
  * Boss-review waits that have sat too long (card 2256). The heartbeat digest names a
- * card once when its `review.requestedAt` is older than STALE_REVIEW_HOURS; the ids
- * already named live in a file under the hive root, so no later beat (or restart)
- * repeats them. A card that leaves review and returns with a new requestedAt is
- * named again.
+ * card when its `review.requestedAt` is older than STALE_REVIEW_HOURS, then again every
+ * STALE_REVIEW_REPEAT_HOURS while the same wait stands, so a wait the Boss skipped once
+ * is not lost. When each card was last named lives in a file under the hive root, so a
+ * restart does not repeat it early. A new requestedAt is named as soon as it is stale.
  */
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 export const STALE_REVIEW_HOURS = 12;
+export const STALE_REVIEW_REPEAT_HOURS = 24;
 export const STALE_REVIEW_SEEN_FILE = 'stale-review-surfaced.json';
 const HOUR_MS = 3_600_000;
 
@@ -28,22 +29,32 @@ export function staleReviewWaits(tasks: readonly unknown[], nowMs: number, hours
   return out;
 }
 
-/** Ids stale now and not yet named; records them as named. Forgets cards no longer stale. */
+type Named = { requestedAt: string; namedAt: number };
+
+/** Ids stale now that are unnamed for this wait or were last named STALE_REVIEW_REPEAT_HOURS ago; records them as named. Forgets cards no longer stale. */
 export function takeNewStaleReviews(root: string, tasks: readonly unknown[], nowMs: number): string[] {
   const path = join(root, STALE_REVIEW_SEEN_FILE);
-  let seen: Record<string, string> = {};
+  let seen: Record<string, Named> = {};
   try {
     if (existsSync(path)) {
       const raw = JSON.parse(readFileSync(path, 'utf8'));
-      if (isRaw(raw)) seen = raw as Record<string, string>;
+      if (isRaw(raw)) {
+        for (const [id, v] of Object.entries(raw)) {
+          // A bare requestedAt string is the file from before repeats: it counts as named long ago, so it repeats now.
+          if (typeof v === 'string') seen[id] = { requestedAt: v, namedAt: 0 };
+          else if (isRaw(v) && typeof v.requestedAt === 'string' && typeof v.namedAt === 'number') seen[id] = { requestedAt: v.requestedAt, namedAt: v.namedAt };
+        }
+      }
     }
   } catch { /* unreadable: treat as nothing seen */ }
   const stale = staleReviewWaits(tasks, nowMs);
-  const fresh = Object.keys(stale).filter((id) => seen[id] !== stale[id]);
-  if (fresh.length || Object.keys(seen).some((id) => !(id in stale))) {
+  const due = Object.keys(stale).filter((id) => seen[id]?.requestedAt !== stale[id] || nowMs - seen[id].namedAt >= STALE_REVIEW_REPEAT_HOURS * HOUR_MS);
+  if (due.length || Object.keys(seen).some((id) => !(id in stale))) {
+    const next: Record<string, Named> = {};
+    for (const id of Object.keys(stale)) next[id] = due.includes(id) ? { requestedAt: stale[id], namedAt: nowMs } : seen[id];
     const tmp = `${path}.tmp`;
-    writeFileSync(tmp, JSON.stringify(stale));
+    writeFileSync(tmp, JSON.stringify(next));
     renameSync(tmp, path);
   }
-  return fresh;
+  return due;
 }

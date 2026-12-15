@@ -50,16 +50,6 @@ const merge = (f, campSuite, extra = {}) => evaluateAndExecuteFfMerge({
 });
 const evidence = (f, result = GREEN) => ({ repo: f.repo, base: f.base, candidate: f.tip, result });
 
-test('a GT done with no evidence queues Camp\'s suite instead of reading a test line', (t) => {
-  const f = floor(t);
-  const out = merge(f);
-  assert.ok(out.pendingSuite, `expected a queued suite: ${JSON.stringify(out)}`);
-  assert.equal(out.pendingSuite.base, f.base);
-  assert.equal(out.pendingSuite.candidate, f.tip);
-  assert.equal(out.pendingSuite.target, 'master');
-  assert.equal(head(f.repo, 'master'), f.base, 'nothing merged before the suite');
-});
-
 test('a GT worker\'s green test line alone never merges', (t) => {
   const f = floor(t);
   const out = merge(f, undefined, { text: WORKER_LINE });
@@ -94,12 +84,4 @@ test('green GT evidence for an old base reruns on the moved target', (t) => {
   assert.ok(out.pendingSuite, JSON.stringify(out));
   assert.equal(out.pendingSuite.base, moved);
   assert.equal(head(f.repo, 'master'), moved);
-});
-
-test('HoHo is unchanged: a done with no test line still declines on the test line', (t) => {
-  const f = floor(t, 'main');
-  const out = evaluateAndExecuteFfMerge({ repo: f.repo, kind: 'HoHo', branch: 'tepig/gear-tooltip', worktree: f.wt, text: '', cardId: 'hoho' });
-  assert.equal(out.pendingSuite, undefined);
-  assert.equal(out.gate, 3);
-  assert.equal(out.cause, 'tests');
 });

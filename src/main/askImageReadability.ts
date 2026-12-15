@@ -73,7 +73,10 @@ function imageSize(buf: Buffer): { width: number; height: number } | null {
       if (buf[p] !== 0xff) { p++; continue; }
       const m = buf[p + 1];
       if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { height: buf.readUInt16BE(p + 5), width: buf.readUInt16BE(p + 7) };
-      p += 2 + (m === 0xd8 || (m >= 0xd0 && m <= 0xd7) || m === 0x01 ? -2 : buf.readUInt16BE(p + 2));
+      if (m === 0xd8 || (m >= 0xd0 && m <= 0xd7) || m === 0x01) { p += 2; continue; }
+      const segLen = buf.readUInt16BE(p + 2);
+      if (segLen < 2) return null;
+      p += 2 + segLen;
     }
   }
   return null;

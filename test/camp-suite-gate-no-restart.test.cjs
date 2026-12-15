@@ -81,23 +81,24 @@ async function floor(t, onSuite, report) {
   return { runs, logText, merged, repo };
 }
 
-test('a target that moved by disjoint commits during the suite merges on the green evidence without a second run', async (t) => {
+test('a target that moved by disjoint commits during the suite reruns it on the commit that lands', async (t) => {
   const f = await floor(t, (repo) => commit(repo, 'other/unrelated.txt', 'moved\n'));
   await waitFor(() => f.merged());
-  assert.equal(f.runs.length, 1, 'the suite ran once');
-  await waitFor(() => /"outcome":"reused-green-evidence"/.test(f.logText()), 10_000);
+  assert.equal(f.runs.length, 2, 'the suite ran again on the rebased candidate');
+  assert.doesNotMatch(f.logText(), /reused-green-evidence/);
+  assert.equal(f.runs[1].candidate, git('-C', f.repo, 'rev-parse', TARGET), 'the second run tested the commit that landed');
   assert.equal(git('-C', f.repo, 'show', `${TARGET}:shared.txt`), lines({ 0: 'A-by-worker' }).trim());
   assert.ok(fs.existsSync(path.join(f.repo, 'other', 'unrelated.txt')));
 });
 
-test('a candidate branch no worktree has checked out is rebased and merged on the green evidence after a disjoint move', async (t) => {
+test('a candidate branch no worktree has checked out is rebased and tested again after a disjoint move', async (t) => {
   const f = await floor(t, (repo, wt) => {
     git('-C', wt, 'checkout', '-q', '-b', 'w1/next-card', TARGET);
     commit(repo, 'other/unrelated.txt', 'moved\n');
   });
   await waitFor(() => f.merged());
-  assert.equal(f.runs.length, 1, 'the suite ran once');
-  await waitFor(() => /"outcome":"reused-green-evidence"/.test(f.logText()), 10_000);
+  assert.equal(f.runs.length, 2, 'the suite ran again on the rebased candidate');
+  assert.doesNotMatch(f.logText(), /reused-green-evidence/);
 });
 
 test('a target that moved over a file the candidate changes reruns the suite', async (t) => {

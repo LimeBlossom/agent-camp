@@ -5,14 +5,11 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
+const { memoryHive } = require('../test-support/memory-hive.cjs');
 
 const { resolveDoneCard } = loadTs('src/main/doneCard.ts');
-const { HiveManager } = loadTs('src/main/hive.ts');
 
 const card = (id, status, extra = {}) => ({ id, status, assignee: 'w1', title: 'T', steps: [{ title: 'work', kind: 'research' }], ...extra });
 const unnamed = { act: 'done', to: 'boss', subject: 'finished' };
@@ -41,14 +38,13 @@ test('two open cards and nothing naming one refuse, and the refusal lists both',
 });
 
 async function floor(t, tasks) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-sole-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
+  const mh = memoryHive();
+  const { hive, home } = mh;
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks(tasks.map((c) => ({ dependsOn: [], createdAt: '2026-12-07T00:00:00Z', brief: 'did it', notes: '', ...c })));
   const outbox = path.join(home, 'hive', 'agents', 'w1', 'outbox');
-  const send = (msg) => fs.writeFileSync(path.join(outbox, Math.random().toString(36).slice(2) + '.json'), JSON.stringify(msg));
+  const send = (msg) => mh.store.writeText(path.join(outbox, Math.random().toString(36).slice(2) + '.json'), JSON.stringify(msg));
   return { hive, send };
 }
 

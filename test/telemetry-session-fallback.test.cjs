@@ -4,7 +4,7 @@
  * D11 — the circuit breaker's per-agent token cap is measured off
  * TelemetryCollector.getAgentUsage(), which falls back to transcriptFallback()
  * whenever an agent has no live OTel data yet (a just-spawned agent, above all).
- * That fallback called readAgentUsage(cwd) with NO session filter, so it summed
+ * That fallback once read the cwd with NO session filter, so it summed
  * every `.jsonl` transcript ever written in that cwd's Claude project directory
  * — every other agent's history, and every past run's, not just this agent's.
  *
@@ -33,7 +33,7 @@ process.env.USERPROFILE = FAKE_HOME;
 
 const loadTs = require('../test-support/load-ts.cjs');
 const { TelemetryCollector } = loadTs('src/main/telemetry.ts');
-const { projectDir, readAgentUsage } = loadTs('src/main/transcript.ts');
+const { projectDir } = loadTs('src/main/transcript.ts');
 
 function assistantRecord(sessionId, outputTokens) {
   return JSON.stringify({
@@ -61,12 +61,6 @@ function makeSharedProject() {
   fs.writeFileSync(path.join(dir, 'foreign-session.jsonl'), `${foreignLines.join('\n')}\n`);
   return { cwd, dir };
 }
-
-test('D11: pre-fix fingerprint — an unfiltered read sums a shared cwd\'s whole history', () => {
-  const { cwd } = makeSharedProject();
-  const legacy = readAgentUsage(cwd); // no sessionId filter — the old transcriptFallback call
-  assert.equal(legacy.outputTokens, 1_000_000, 'the foreign session alone should already be huge');
-});
 
 test('D11: transcript fallback attributes only the agent\'s own session, not the shared cwd\'s history', () => {
   const { cwd, dir } = makeSharedProject();

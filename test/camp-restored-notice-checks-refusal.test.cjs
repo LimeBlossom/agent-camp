@@ -2,7 +2,6 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
 

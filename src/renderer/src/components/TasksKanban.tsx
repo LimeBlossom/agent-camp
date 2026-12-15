@@ -19,6 +19,7 @@ import { useCardFiles } from './cardFiles';
 import { OpenAskAnswer } from './OpenAskAnswer';
 import { CardRelations } from './CardRelations';
 import { CreditsCardRunControl } from './CreditsCardRunControl';
+import { MergeProgressStrip } from './MergeProgressStrip';
 import { relatedIds } from '@shared/cardRelations';
 import {
   POOL_ASSIGNEE, clearFilters, columnCountLabel, isFilterActive,
@@ -123,6 +124,7 @@ const COLUMNS: { key: KanbanStatus; labelKey: string; accent: string }[] = [
   { key: 'todo',    labelKey: 'kanban.colTodo',    accent: 'var(--cth-sky)' },
   { key: 'doing',   labelKey: 'kanban.colDoing',   accent: 'var(--cth-lemon)' },
   { key: 'review',  labelKey: 'kanban.colReview',  accent: 'var(--cth-lilac)' },
+  { key: 'merging', labelKey: 'kanban.colMerging', accent: 'var(--cth-peach)' },
   { key: 'blocked', labelKey: 'kanban.colBlocked', accent: 'var(--cth-coral)' },
   { key: 'done',    labelKey: 'kanban.colDone',    accent: 'var(--cth-mint)' }
 ];
@@ -404,6 +406,7 @@ export function TasksKanban() {
                 {t(col.labelKey)}
                 <span style={{ marginLeft: 'auto', fontSize: 11, fontFamily: 'var(--cth-font-ui)' }}>{columnCountLabel(cards.length, total, filterActive)}</span>
               </div>
+              {col.key === 'merging' && <MergeProgressStrip />}
               <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', padding: 6, display: 'flex', flexDirection: 'column', gap: 6 }}>
                 {cards.length === 0 && (
                   <div style={{ fontSize: 12, color: 'var(--cth-ink-300)', textAlign: 'center', padding: '8px 0' }}>—</div>
@@ -766,7 +769,7 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
                   fontSize: 12, color: 'var(--cth-ink-900)', cursor: 'pointer'
                 }}
               >
-                {COLUMNS.filter((c): c is typeof c & { key: Status } => c.key !== 'review').map((c) => (<option key={c.key} value={c.key}>{t(c.labelKey).toLowerCase()}</option>))}
+                {COLUMNS.filter((c): c is typeof c & { key: Status } => c.key !== 'review' && c.key !== 'merging').map((c) => (<option key={c.key} value={c.key}>{t(c.labelKey).toLowerCase()}</option>))}
               </select>
               <PixelButton variant="secondary" size="sm" onClick={onAssign}>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>

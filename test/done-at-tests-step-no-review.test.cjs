@@ -79,23 +79,31 @@ async function floor(t, { then = 'implement', checkpoint, kind } = {}) {
   const reviewOpened = () => hive.logTail(500).some((r) => r.kind === 'review-open' || r.kind === 'done-to-reviewer');
   const workerMail = () => readAll(path.join(home, 'hive', 'agents', WORKER, 'inbox'));
   const godMail = () => readAll(path.join(home, 'hive', 'agents', 'god', 'inbox'));
-  return { hive, wt, head, sendDone, commit, rows, reviewOpened, workerMail, godMail };
+  const inOutbox = (name, from = WORKER) => fs.existsSync(path.join(home, 'hive', 'agents', from, 'outbox', name));
+  const IMPLEMENT = 'Checkpoint: failing tests committed; implementing on Bulbasaur\'s current model in a fresh session.';
+  const settleRestart = async () => { hive.settleTestsCheckpoint(CARD, IMPLEMENT); await hive.routeSettled(); };
+  return { hive, wt, head, sendDone, commit, rows, reviewOpened, workerMail, godMail, inOutbox, settleRestart };
 }
 
 test('a done at the testsReady head before the checkpoint settles opens no review and is refused once', async (t) => {
   const f = await floor(t);
   await f.sendDone('done-tests-step.json');
+  // Card task-20261213-done-gate-tests-step: the done is held until the checkpoint settles; an implement restart refuses it.
+  assert.equal(f.reviewOpened(), false);
+  f.hive.settleTestsCheckpoint(CARD, 'Checkpoint: failing tests committed; implementing on Bulbasaur\'s current model in a fresh session.');
+  await f.hive.routeSettled();
   const tail = JSON.stringify(f.hive.logTail(30));
   assert.equal(f.reviewOpened(), false, tail);
   assert.equal(f.rows('done-refused-tests-step').length, 1, tail);
-  assert.match(f.workerMail(), /checkpoint restarts you .*implement step/);
+  assert.match(f.workerMail(), /still on the tests step/);
   assert.doesNotMatch(f.godMail(), /tests-step-done done/);
 });
 
 test('once the checkpoint settles, a done at a later head opens the review as before', async (t) => {
   const f = await floor(t);
   await f.sendDone('done-tests-step.json');
-  f.hive.settleTestsCheckpoint(CARD, 'Checkpoint: implementing.');
+  f.hive.settleTestsCheckpoint(CARD, 'Checkpoint: failing tests committed; implementing on Bulbasaur\'s current model in a fresh session.');
+  await f.hive.routeSettled();
   f.commit('src/fix.ts');
   await f.sendDone('done-implemented.json');
   const tail = JSON.stringify(f.hive.logTail(30));
@@ -123,13 +131,18 @@ test('a coverage card ends its single tests step in a done', async (t) => {
   assert.equal(f.rows('done-refused-tests-step').length, 0, JSON.stringify(f.hive.logTail(30)));
 });
 
-test('card 1183: a refused tests-step done re-arms the checkpoint so a signal lost to pool churn is retried', async (t) => {
+test('card 1183: a held tests-step done re-arms the checkpoint once so a signal lost to pool churn is retried', async (t) => {
   const f = await floor(t);
   const fired = [];
   f.hive.testsReadyObserver = (sender, cardId, ready) => fired.push([sender, cardId, ready.head]);
   await f.sendDone('done-tests-step.json');
+  assert.equal(f.inOutbox('done-tests-step.json'), true, 'held in the outbox');
+  assert.equal(f.rows('done-refused-tests-step').length, 0, JSON.stringify(f.hive.logTail(30)));
+  await f.hive.routeSettled();
+  assert.deepEqual(fired, [[WORKER, CARD, f.head]], 're-armed once, not on every routing pass');
+  await f.settleRestart();
   assert.equal(f.rows('done-refused-tests-step').length, 1, JSON.stringify(f.hive.logTail(30)));
-  assert.deepEqual(fired, [[WORKER, CARD, f.head]]);
+  assert.equal(fired.length, 1, 'a refusal after a restart settle does not re-arm');
 });
 
 test('card 1183: a done that is not refused does not re-arm the checkpoint', async (t) => {
@@ -153,12 +166,15 @@ for (const status of ['done', 'declined', 'failed', 'escalated', 'closed', 'weir
   });
 }
 
-test('card 1183: observer that throws leaves the refusal intact', async (t) => {
+test('card 1183: observer that throws leaves the hold and the later refusal intact', async (t) => {
   const f = await floor(t);
   f.hive.testsReadyObserver = () => { throw new Error('observer boom'); };
   await f.sendDone('done-tests-step.json');
+  assert.equal(f.inOutbox('done-tests-step.json'), true, 'held in the outbox');
+  assert.equal(f.reviewOpened(), false);
+  await f.settleRestart();
   assert.equal(f.rows('done-refused-tests-step').length, 1, JSON.stringify(f.hive.logTail(30)));
-  assert.match(f.workerMail(), /checkpoint restarts you/);
+  assert.match(f.workerMail(), /checkpoint restarted you/);
 });
 
 test('card 1183: a throwing notifyTestsReady in the gate still sends the refusal receipt and mail', async (t) => {
@@ -168,14 +184,17 @@ test('card 1183: a throwing notifyTestsReady in the gate still sends the refusal
   const orig = f.hive.writeEditReceipt.bind(f.hive);
   f.hive.writeEditReceipt = (...a) => { receipts.push(a); return orig(...a); };
   await f.sendDone('done-tests-step.json');
+  assert.equal(f.inOutbox('done-tests-step.json'), true, 'a throwing re-arm still holds the done');
+  assert.equal(f.rows('tests-step-rearm-failed').length, 1, JSON.stringify(f.hive.logTail(30)));
+  await f.settleRestart();
   assert.equal(f.rows('done-refused-tests-step').length, 1, JSON.stringify(f.hive.logTail(30)));
   assert.equal(receipts.length, 1);
   assert.equal(receipts[0][1], 'edit-1183');
   assert.equal(receipts[0][4].ok, false);
-  assert.match(f.workerMail(), /checkpoint restarts you/);
+  assert.match(f.workerMail(), /checkpoint restarted you/);
 });
 
-test('card 1183: a card reassigned mid tests step refuses and re-arms the new assignee done, and refuses nothing for the old one', async (t) => {
+test('card 1183: a card reassigned mid tests step holds and re-arms the new assignee done, and refuses nothing for the old one', async (t) => {
   const f = await floor(t);
   const fired = [];
   f.hive.testsReadyObserver = (sender, cardId, ready) => fired.push([sender, cardId, ready.head]);
@@ -184,17 +203,19 @@ test('card 1183: a card reassigned mid tests step refuses and re-arms the new as
   assert.equal(f.rows('done-refused-tests-step').length, 0, JSON.stringify(f.hive.logTail(30)));
   assert.equal(fired.length, 0);
   await f.sendDone('new-done.json', 'squirtle');
-  assert.equal(f.rows('done-refused-tests-step').length, 1, JSON.stringify(f.hive.logTail(30)));
+  assert.equal(f.inOutbox('new-done.json', 'squirtle'), true, 'held in the outbox');
+  assert.equal(f.rows('done-refused-tests-step').length, 0, JSON.stringify(f.hive.logTail(30)));
   assert.deepEqual(fired, [['squirtle', CARD, f.head]]);
 });
 
-test('card 1183: a checkpoint settled for the old assignee leaves the reassigned card refused and re-armed for the new assignee', async (t) => {
+test('card 1183: a checkpoint settled for the old assignee leaves the reassigned card held and re-armed for the new assignee', async (t) => {
   const f = await floor(t, { checkpoint: { state: 'done', askedAt: '2026-12-11T15:21:00.000Z', resolvedAt: '2026-12-11T15:21:00.000Z', assignee: WORKER } });
   const fired = [];
   f.hive.testsReadyObserver = (sender, cardId, ready) => fired.push([sender, cardId, ready.head]);
   f.hive.writeTasks([{ id: CARD, assignee: 'squirtle' }]);
   await f.sendDone('new-done.json', 'squirtle');
-  assert.equal(f.rows('done-refused-tests-step').length, 1, JSON.stringify(f.hive.logTail(30)));
+  assert.equal(f.inOutbox('new-done.json', 'squirtle'), true, 'held in the outbox');
+  assert.equal(f.rows('done-refused-tests-step').length, 0, JSON.stringify(f.hive.logTail(30)));
   assert.deepEqual(fired, [['squirtle', CARD, f.head]]);
 });
 

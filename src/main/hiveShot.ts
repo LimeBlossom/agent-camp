@@ -90,7 +90,6 @@ function pngSize() {
     last = await attempt();
     const png = pngSize();
     if (png) finish(true, { path: out, ...png });
-    if (!last.hung) break;
   }
   finish(false, { reason: 'hive-shot: no PNG from ' + browser + ' (' + (last.hung ? 'hung ' + ATTEMPTS + ' times' : last.error || 'exit ' + last.exited) + '): ' + last.log });
 })();

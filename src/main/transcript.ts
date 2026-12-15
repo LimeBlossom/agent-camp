@@ -144,58 +144,26 @@ function zero(): AgentUsage {
   return { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estimatedCostUsd: 0 };
 }
 
-export interface ReadUsageOptions {
-  /** When set, only transcripts whose records carry this `sessionId` are summed.
-   *  This is how the co-located-agents double-count (bug #2) is avoided: two
-   *  agents sharing a cwd each filter to their own session instead of summing
-   *  every `.jsonl` under the shared project dir. When unset, all are summed
-   *  (the legacy behavior, used when the agent's session id isn't yet known). */
-  sessionId?: string;
-}
-
-/** Per-file incremental parse state for the usage cache. Transcripts are
- *  append-only JSONL, so a parsed byte range's totals never change — repeat
- *  reads only stat the file and parse the appended tail. One entry per
- *  physical file (keyed by dir|file), shared across every sessionId that
- *  queries it — `all` is the unfiltered sum, `perSession` breaks the same
- *  parsed data out per record's own sessionId so a filtered caller never
- *  triggers its own re-read/re-parse of a file another agent already primed. */
+/** Incremental parse state for one session's transcript. Transcripts are
+ *  append-only JSONL, so a parsed byte range's totals never change: a repeat
+ *  read only stats the file and parses the appended tail. */
 interface FileUsageEntry {
   size: number;
   mtimeMs: number;
-  /** Bytes parsed so far — always ends on a newline boundary, so a torn
-   *  trailing line is simply re-read once the writer completes it. */
+  /** Bytes parsed so far. Always ends on a newline boundary, so a torn
+   *  trailing line is re-read once the writer completes it. */
   offset: number;
-  all: AgentUsage;
-  /** Bounded at one entry per file in practice: Claude Code writes one
-   *  transcript per session, named for that session id, and only ever appends
-   *  that session's records to it. Measured across 2172 top-level transcripts
-   *  in `~/.claude/projects`: every one holds exactly one distinct sessionId,
-   *  and it always equals the filename stem. (Subagent transcripts CAN carry
-   *  two — the parent's and the resumed parent's — but they live in a nested
-   *  `<session>/subagents/` dir that the non-recursive readdir below never
-   *  reads.) So the refresh-path clone is O(1), not O(sessions-ever-seen), and
-   *  needs no pruning of its own; USAGE_CACHE_MAX bounds the file count. */
-  perSession: Map<string, AgentUsage>;
+  usage: AgentUsage;
 }
 
 const usageCache = new Map<string, FileUsageEntry>();
 /** Soft bound; when crossed, the oldest-inserted half is dropped (entries
- *  rebuild on demand). Real fleets have tens of transcripts, not thousands. */
+ *  rebuild on demand from their own file only). */
 const USAGE_CACHE_MAX = 2048;
 
-/** Parse complete JSONL lines, accumulating into BOTH `entry.all` (unfiltered)
- *  and the per-session bucket each record's OWN sessionId maps to.
- *
- *  This used to take a sessionId FILTER and skip non-matching records — which
- *  meant a file was independently re-read and re-parsed once per distinct
- *  agent querying it (cache was keyed per (file, sessionId), not per file).
- *  With N agents sharing a cwd, one file's new bytes got JSON-parsed N times
- *  on every write instead of once — cheap at idle, but scales with active
- *  agent count, which is exactly when it must stay cheap. Parsing every
- *  record into every bucket it belongs to, once, up front, means a filtered
- *  query is a Map lookup instead of a re-parse. */
-function parseUsageLines(text: string, entry: FileUsageEntry): void {
+/** Parse complete JSONL lines into `usage`, counting only assistant records
+ *  stamped with `sessionId`. A record with no sessionId belongs to no session. */
+function parseUsageLines(text: string, sessionId: string, usage: AgentUsage): void {
   for (const line of text.split('\n')) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -209,7 +177,7 @@ function parseUsageLines(text: string, entry: FileUsageEntry): void {
     } catch {
       continue;
     }
-    if (rec.type !== 'assistant') continue;
+    if (rec.type !== 'assistant' || rec.sessionId !== sessionId) continue;
     const u = rec.message?.usage;
     if (!u) continue;
     const model = typeof rec.message?.model === 'string' ? normalizeModel(rec.message.model) : undefined;
@@ -217,58 +185,45 @@ function parseUsageLines(text: string, entry: FileUsageEntry): void {
     const rOut = num(u.output_tokens);
     const rCacheWrite = num(u.cache_creation_input_tokens);
     const rCacheRead = num(u.cache_read_input_tokens);
-    // Price THIS record by its own model, then accumulate — so a mixed-model
-    // agent (rare) is still costed correctly rather than at one flat rate.
-    const cost = estimateCostUsd(model, {
+    // Price THIS record by its own model, so a mixed-model session is costed per record.
+    usage.estimatedCostUsd += estimateCostUsd(model, {
       inputTokens: rIn,
       outputTokens: rOut,
       cacheReadTokens: rCacheRead,
       cacheWriteTokens: rCacheWrite
     });
-    const targets: AgentUsage[] = [entry.all];
-    if (typeof rec.sessionId === 'string' && rec.sessionId) {
-      let bucket = entry.perSession.get(rec.sessionId);
-      if (!bucket) {
-        bucket = zero();
-        entry.perSession.set(rec.sessionId, bucket);
-      }
-      targets.push(bucket);
-    }
-    for (const acc of targets) {
-      if (model) acc.model = model;
-      acc.inputTokens += rIn;
-      acc.outputTokens += rOut;
-      acc.cacheWriteTokens += rCacheWrite;
-      acc.cacheReadTokens += rCacheRead;
-      acc.estimatedCostUsd += cost;
-    }
+    if (model) usage.model = model;
+    usage.inputTokens += rIn;
+    usage.outputTokens += rOut;
+    usage.cacheWriteTokens += rCacheWrite;
+    usage.cacheReadTokens += rCacheRead;
   }
 }
 
-/** Cached totals for one transcript file, refreshed incrementally: unchanged
- *  size+mtime → cache hit (no read at all); grown → parse only the appended
- *  tail; shrunk (rewritten) → full re-parse. Null when the file vanished.
+/** Real token usage of ONE Claude Code session, read from that session's own
+ *  transcript (`<projectDir(cwd)>/<sessionId>.jsonl`; Claude Code names each
+ *  transcript for its session and appends only that session's records to it).
+ *  Each assistant record is priced by its own model. Never reads the rest of
+ *  the project dir: a shared cwd can hold gigabytes of other sessions, and
+ *  this runs synchronously on the breaker beat.
  *
- *  Keyed by dir|file ONLY — one cache entry per physical file, shared by
- *  every agent that queries it, regardless of sessionId filter (see
- *  parseUsageLines for why keying by filter was the bug). */
-function readFileUsage(dir: string, file: string): FileUsageEntry | null {
-  const key = `${dir}|${file}`;
-  const full = path.join(dir, file);
+ *  Cached per file and refreshed incrementally: unchanged size+mtime is a hit
+ *  with no read; grown parses only the appended tail; shrunk re-parses. Any
+ *  unreadable file or malformed line yields zeros rather than a throw. */
+export function readSessionUsage(cwd: string, sessionId: string): AgentUsage {
+  if (!sessionId || sessionId.includes('/') || sessionId.includes('\\') || sessionId.startsWith('.')) return zero();
+  const full = path.join(projectDir(cwd), `${sessionId}.jsonl`);
   let st: { size: number; mtimeMs: number };
-  try { st = statSync(full); } catch { usageCache.delete(key); return null; }
-  const cached = usageCache.get(key);
-  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) return cached;
+  try { st = statSync(full); } catch { usageCache.delete(full); return zero(); }
+  const cached = usageCache.get(full);
+  if (cached && cached.size === st.size && cached.mtimeMs === st.mtimeMs) return { ...cached.usage };
   const fromScratch = !cached || st.size < cached.offset;
-  const entry: FileUsageEntry = fromScratch
-    ? { size: st.size, mtimeMs: st.mtimeMs, offset: 0, all: zero(), perSession: new Map() }
-    : {
-        size: st.size,
-        mtimeMs: st.mtimeMs,
-        offset: cached!.offset,
-        all: { ...cached!.all },
-        perSession: new Map(Array.from(cached!.perSession, ([k, v]) => [k, { ...v }]))
-      };
+  const entry: FileUsageEntry = {
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+    offset: fromScratch ? 0 : cached!.offset,
+    usage: fromScratch ? zero() : { ...cached!.usage }
+  };
   try {
     const fd = openSync(full, 'r');
     try {
@@ -278,62 +233,24 @@ function readFileUsage(dir: string, file: string): FileUsageEntry | null {
         const read = readSync(fd, buf, 0, len, entry.offset);
         const text = buf.subarray(0, read).toString('utf8');
         // Consume only up to the last complete line; a torn trailing line
-        // stays unparsed (offset holds at the newline) until the writer
-        // finishes it — it is then counted exactly once.
+        // stays unparsed until the writer finishes it, then counts once.
         const lastNl = text.lastIndexOf('\n');
         if (lastNl !== -1) {
           const complete = text.slice(0, lastNl + 1);
-          parseUsageLines(complete, entry);
+          parseUsageLines(complete, sessionId, entry.usage);
           entry.offset += Buffer.byteLength(complete, 'utf8');
         }
       }
     } finally { closeSync(fd); }
   } catch {
-    // Unreadable right now — keep what we have; totals refresh on the next call.
+    // Unreadable right now: keep what we have; totals refresh on the next call.
   }
-  usageCache.set(key, entry);
+  usageCache.set(full, entry);
   if (usageCache.size > USAGE_CACHE_MAX) {
     let drop = usageCache.size - USAGE_CACHE_MAX / 2;
     for (const k of usageCache.keys()) { if (drop-- <= 0) break; usageCache.delete(k); }
   }
-  return entry;
-}
-
-/** Sum real token usage across Claude Code transcripts for `cwd`, pricing each
- *  assistant record by ITS OWN model (fixes cost bug #1 — no more Sonnet for
- *  everyone) via the fallback price table. Optionally filtered to one session
- *  (fixes bug #2). Resilient by design: any unreadable file or malformed line is
- *  skipped, and any unexpected failure yields a zeroed result rather than
- *  throwing into the IPC handler. This is the OFFLINE reconciler / fallback —
- *  the live source is the OTel collector (`telemetry.ts`).
- *
- *  Called from the ~30s breaker/cost beat for every agent without live OTel, so
- *  it must stay cheap on multi-MB transcript dirs: per-file incremental caching
- *  above means a steady-state call is a readdir + one stat per file. */
-export function readAgentUsage(cwd: string, opts: ReadUsageOptions = {}): AgentUsage {
-  const usage = zero();
-  try {
-    const dir = projectDir(cwd);
-    if (!existsSync(dir)) return usage;
-    const files = readdirSync(dir).filter((f) => f.endsWith('.jsonl'));
-    let lastModel: string | undefined;
-    for (const file of files) {
-      const entry = readFileUsage(dir, file);
-      if (!entry) continue;
-      const totals = opts.sessionId ? entry.perSession.get(opts.sessionId) : entry.all;
-      if (!totals) continue;
-      usage.inputTokens += totals.inputTokens;
-      usage.outputTokens += totals.outputTokens;
-      usage.cacheWriteTokens += totals.cacheWriteTokens;
-      usage.cacheReadTokens += totals.cacheReadTokens;
-      usage.estimatedCostUsd += totals.estimatedCostUsd;
-      if (totals.model) lastModel = totals.model;
-    }
-    if (lastModel) usage.model = lastModel;
-    return usage;
-  } catch {
-    return zero();
-  }
+  return { ...entry.usage };
 }
 
 function num(v: unknown): number {

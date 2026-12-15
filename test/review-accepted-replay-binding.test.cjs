@@ -7,15 +7,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const { createHash } = require('node:crypto');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
+const { memoryHive } = require('../test-support/memory-hive.cjs');
 
 const { resolveDoneCard } = loadTs('src/main/doneCard.ts');
-const { HiveManager } = loadTs('src/main/hive.ts');
 
 const W = 'w1';
 const A = 'card-a';
@@ -51,9 +48,8 @@ test('a worker\'s typed done with the same body is still refused: the replay exe
 // ---- 2. through the outbox: delivered once, never refused, never replayed --------------------------------------
 
 async function floor(t, tasks) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-review-replay-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
+  const mh = memoryHive();
+  const { hive, home } = mh;
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: W, name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks(tasks.map((c) => ({ dependsOn: [], createdAt: '2026-12-09T00:00:00Z', brief: 'did it', notes: '', ...c })));
@@ -63,11 +59,11 @@ async function floor(t, tasks) {
     const full = path.join(outbox, name);
     const text = JSON.stringify(msg);
     hive.replayFileHashes.set(full, createHash('sha256').update(text).digest('hex'));
-    fs.writeFileSync(full, text);
+    mh.store.writeText(full, text);
   };
-  const queued = () => fs.readdirSync(outbox).filter((f) => f.endsWith('.json'));
+  const queued = () => mh.store.readdir(outbox).filter((f) => f.endsWith('.json'));
   const refusals = () => hive.inbox(W).filter((m) => /^Done refused/.test(m.subject ?? ''));
-  return { hive, put, queued, refusals, home };
+  return { mh, hive, put, queued, refusals, home };
 }
 
 test('a replay copy naming card A is routed for A, not refused, and leaves the outbox', async (t) => {
@@ -123,15 +119,15 @@ test('a worker-written done carrying replay:true is bound or refused exactly lik
 });
 
 test('an unreadable ledger is not "card missing": the copy stays in the outbox and is delivered once the ledger reads again', async (t) => {
-  const { hive, put, queued, refusals, home } = await floor(t, [card(A, 'blocked'), card(B, 'doing')]);
+  const { mh, hive, put, queued, refusals, home } = await floor(t, [card(A, 'blocked'), card(B, 'doing')]);
   const ledger = path.join(home, 'hive', 'tasks.json');
-  const good = fs.readFileSync(ledger, 'utf8');
-  fs.writeFileSync(ledger, '{ not json');
+  const good = mh.store.readText(ledger);
+  mh.store.writeText(ledger, '{ not json');
   put('review-accepted-' + A + '.json', replay(A));
   hive.routeOnce();
   assert.deepEqual(queued(), ['review-accepted-' + A + '.json'], 'kept for the next pass, not archived as moot');
-  assert.equal(fs.readdirSync(path.join(home, 'hive', 'agents', W, 'outbox', '.sent')).filter((f) => /^moot-/.test(f)).length, 0);
-  fs.writeFileSync(ledger, good);
+  assert.equal(mh.store.readdir(path.join(home, 'hive', 'agents', W, 'outbox', '.sent')).filter((f) => /^moot-/.test(f)).length, 0);
+  mh.store.writeText(ledger, good);
   hive.routeOnce();
   assert.deepEqual(queued(), [], 'delivered on the pass after the ledger reads');
   assert.deepEqual(refusals(), []);

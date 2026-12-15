@@ -19,7 +19,7 @@ const STDERR_TAIL_BYTES = 2000;
 export function appImageEnv(): NodeJS.ProcessEnv {
   const env = { ...process.env };
   const mount = env.APPDIR;
-  for (const key of ['APPIMAGE', 'APPDIR', 'ARGV0', 'OWD', 'ELECTRON_RUN_AS_NODE']) delete env[key];
+  for (const key of ['APPIMAGE', 'APPDIR', 'ARGV0', 'OWD', 'ELECTRON_RUN_AS_NODE', 'CAMP_HIVE_HOST']) delete env[key];
   for (const key of ['PATH', 'LD_LIBRARY_PATH', 'XDG_DATA_DIRS', 'GSETTINGS_SCHEMA_DIR']) {
     if (mount && env[key]) env[key] = env[key].split(':').filter((dir) => dir !== mount && !dir.startsWith(mount + '/')).join(':');
   }

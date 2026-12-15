@@ -2,7 +2,6 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { EventEmitter } = require('node:events');
@@ -62,7 +61,7 @@ function page(states, posts) {
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     window: { scrollY: 0, scrollTo() {} },
     fetch: (u, o) => { if (o && o.method === 'POST') { posts.push({ path: u, body: JSON.parse(o.body) }); return Promise.resolve({ status: 200, json: () => Promise.resolve({ ok: true }) }); } return Promise.resolve({ status: 200, json: () => Promise.resolve(u.startsWith('/api/transcript') ? TAIL : states[Math.min(polls++, states.length - 1)]) }); },
-    setInterval(fn) { timer = fn; },
+    setInterval: (fn) => { timer = fn; },
     Date, JSON, Object, Array, String,
   };
   vm.runInNewContext(SCRIPT, ctx);

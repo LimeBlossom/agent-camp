@@ -155,15 +155,25 @@ test('a send-back clears a stale approve action and passed review so the pool ca
   assert.equal(f.card().assignee, 'w2');
 });
 
-test('a directly assigned card sent back stays with its assignee', async (t) => {
+// Card 3523: the hand-off released the assignee of a directly assigned card too, so its send-back goes to the pool.
+test('a directly assigned card sent back goes to the pool with its author preferred (3523)', async (t) => {
   const f = await floor(t, { busy: false, card: { assignment: undefined, claimId: undefined, claimedAt: undefined, claimStartedAt: undefined, review: { requestedAt: NOW } } });
   await f.rework('rev');
-  assert.equal(f.card().assignee, 'w1');
-  assert.ok(['todo', 'doing'].includes(f.card().status));
-  assert.deepEqual((await f.logRows('pool-requeue')).map((r) => r.id), []);
+  assertPooled(f.card(), 'after the send-back');
+  assert.equal(f.card().preferredAssignee, 'w1');
 });
 
 test('the pool pass re-queues a todo pool card of a busy worker, send-backs or not', async (t) => {
   const f = await floor(t, { card: { status: 'todo', sendBacks: 1 } });
   assert.deepEqual(f.hive.reclaimUnavailablePoolCards(), ['c']);
+});
+
+test('the author\'s done on a card it reclaimed after a send-back and then handed off is not refused as re-queued', async (t) => {
+  const f = await floor(t, { busy: false });
+  // w1 lost c to a send-back, claimed it again, finished it, and its hand-off released the assignee (3523).
+  f.hive.writeTasks([poolCard('c', { status: 'todo', assignee: '', claimId: undefined, claimedAt: undefined, claimStartedAt: undefined, requeuedFrom: 'w1', review: { requestedAt: NOW }, handedOff: { at: NOW, by: 'w1' } })]);
+  assert.equal(f.card().handedOff && f.card().handedOff.by, 'w1', 'setup: c is handed off by w1: ' + JSON.stringify(f.card()));
+  await f.send('w1', { to: 'god-1', act: 'done', subject: 'c done', body: 'fixed.', cardId: 'c' });
+  const rows = (await f.logRows()).filter((r) => r.kind === 'done-refused-requeued');
+  assert.deepEqual(rows, [], 'the author\'s done is not refused as re-queued');
 });

@@ -64,11 +64,12 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
   git('init', '-q', '-b', TARGET, repo);
   commit(repo, 'base.txt', 'base\n');
   commit(repo, 'test/ok.test.cjs', "require('node:test')('ok', () => {});\n");
+  // The failing suite is on the base: a red test the branch itself adds is now refused at its done (done precheck), before the merge suite.
+  if (failing) commit(repo, 'test/bad.test.cjs', "require('node:test')('bad', () => { throw new Error('regression'); });\n");
   git('-C', repo, 'branch', BRANCH);
   fs.mkdirSync(path.dirname(wt), { recursive: true });
   git('-C', repo, 'worktree', 'add', '-q', wt, BRANCH);
   if (!noBranch) commit(wt, 'feature.txt', 'feature\n');
-  if (failing) commit(wt, 'test/bad.test.cjs', "require('node:test')('bad', () => { throw new Error('regression'); });\n");
   const home = path.join(tmp, 'home');
   fs.mkdirSync(home);
   const state = { rev };
@@ -164,7 +165,9 @@ test('T2: blocking merge-review findings send the card back to its worker with n
   const f = await floor(t, { rev: { ok: true, skipped: false, blocking: [{ text: 'missing null check in feature.txt' }], nonBlocking: [], findings: [] } });
   f.done();
   await waitFor(() => (f.card().sendBacks || 0) === 1, 'the merge-review send-back');
-  assert.equal(f.card().assignee, 'w1');
+  // Card 3523: the send-back is a pool card; its author is the hint.
+  assert.ok(!f.card().assignee);
+  assert.equal(f.card().preferredAssignee, 'w1');
   assert.equal(f.reviewCards().length, 0, 'the reviewer is not spent on a head merge review already refused');
   assert.deepEqual(f.bossMail(), []);
 });
@@ -261,28 +264,30 @@ test('T6: an accept for a head the branch has moved past merges nothing and asks
   assert.deepEqual(f.bossMail(), []);
 });
 
-test('T7a: an accept on a card whose close needs Lime holds the merge and mails the Boss once', async (t) => {
+test('T7a: an accept on a card whose close needs Lime holds the merge and asks Lime, with no Boss mail', async (t) => {
   const f = await floor(t, { card: { approvalRequired: true } });
   f.done();
   await f.waitReview();
   assert.deepEqual(f.bossMail(), [], 'the reviewer sees it before the Boss hears of it');
   f.report(f.accept());
-  await waitFor(() => f.bossMail().length > 0, 'the needs-Lime mail');
+  await waitFor(() => Array.isArray(f.card().humanQA) && f.card().humanQA.length > 0, 'the Lime ask');
   await sleep(300);
   f.hive.routeOnce();
-  assert.equal(f.bossMail().length, 1);
+  assert.deepEqual(f.bossMail(), []);
   assert.equal(f.tip(), f.base);
-  assert.ok(computeWaitingOn(f.card(), f.ledger()).some((w) => w.kind === 'boss-triage'), 'the card waits on the Boss asking Lime');
+  const kinds = computeWaitingOn(f.card(), f.ledger()).map((w) => w.kind);
+  assert.ok(kinds.includes('lime') && !kinds.includes('boss-triage'), 'the card waits on Lime, not the Boss: ' + kinds.join());
 });
 
-test('T7b: an accept whose Tokens net is higher goes to Lime\'s approval with one Boss mail', async (t) => {
+test('T7b: an accept whose Tokens net is higher goes to Lime\'s approval as an ask, with no Boss mail', async (t) => {
   const f = await floor(t);
   f.done();
   await f.waitReview();
   f.report(f.accept({ tokens: { net: 'higher', adds: 'a reviewer session per review', removes: 'nothing', payer: 'worker', reason: 'fixture' } }));
-  await waitFor(() => f.bossMail().length > 0, 'the net-higher mail');
-  assert.equal(f.bossMail().length, 1);
+  await waitFor(() => Array.isArray(f.card().humanQA) && f.card().humanQA.length > 0, 'the net-higher ask');
+  assert.deepEqual(f.bossMail(), []);
   assert.equal(f.card().approvalRequired, true);
+  assert.equal(f.card().humanQA.at(-1).tokensAsk, true);
   assert.equal(f.tip(), f.base);
 });
 
@@ -334,7 +339,8 @@ test('T9: a send back reaches the same worker on the same card with the fix list
   f.report(f.sendBack({ escalate: { reason: 'the same guard was missed twice' } }));
   await waitFor(() => (f.card().sendBacks || 0) === 1, 'the send-back');
   const c = f.card();
-  assert.equal(c.assignee, 'w1', 'same worker');
+  assert.ok(!c.assignee, 'back to the pool (card 3523)');
+  assert.equal(c.preferredAssignee, 'w1', 'the author is the hint');
   assert.ok(['todo', 'doing'].includes(c.status));
   // The rework path (the one a Boss rework takes): card 2478 puts the fix list on the card, not in mail.
   assert.match(String(c.notes), /a guard that refuses the empty file/, 'the card carries the fix list');
@@ -352,7 +358,7 @@ test('T9b: a send back on a card with no assignee ends the review wait and mails
   f.done();
   await f.waitReview();
   // The worker let go of the card while the review ran: nobody is there to take the fixes.
-  f.hive.writeTasks(f.ledger().map((c) => (c && c.id === ID ? { ...c, assignee: undefined } : c)));
+  f.hive.writeTasks(f.ledger().map((c) => (c && c.id === ID ? { ...c, assignee: undefined, handedOff: { ...c.handedOff, by: null } } : c)));
   f.report(f.sendBack());
   await waitFor(() => f.bossMail().length > 0, 'the no-assignee exception');
   const c = f.card();
@@ -376,7 +382,7 @@ test('T10: the third send-back on one card mails the Boss once, and a replayed r
   await sleep(300);
   f.hive.routeOnce();
   assert.equal(f.bossMail().length, 1);
-  assert.equal(f.card().assignee, 'w1');
+  assert.ok(!f.card().assignee, 'the held card is not requeued to anyone (card 3523: the hand-off released it)');
 });
 
 test('T16: a done at a head the reviewer sent back opens no new review and tells the worker', async (t) => {
@@ -390,7 +396,8 @@ test('T16: a done at a head the reviewer sent back opens no new review and tells
   await waitFor(() => f.inbox('w1').length > before, 'the refusal to the worker');
   await sleep(300);
   assert.equal(f.openReview(), undefined, 'no review at a head already sent back');
-  assert.match(JSON.stringify(f.inbox('w1').slice(before)), /sent back/i);
+  // Card 3523: the send-back returned the card to the pool, so the refusal names that.
+  assert.match(JSON.stringify(f.inbox('w1').slice(before)), /sent back|send-back/i);
   assert.deepEqual(f.bossMail(), []);
 });
 
@@ -627,7 +634,7 @@ test('T18f: an accepted done declined for lacking a test line is not replayed at
   await f.hive.resumeReviewWaits();
   await sleep(1500);
   f.hive.routeOnce();
-  assert.equal(f.card().status, 'doing', 'nothing was replayed');
+  assert.equal(f.card().status, 'todo', 'nothing was replayed: still handed off to review (card 3390 stores it todo)');
   assert.equal(f.tip(), f.base, 'nothing merged');
   assert.equal(f.reviewCards().length, 0);
   assert.equal(f.inbox('w1').length, 0, 'the worker is not mailed again');
@@ -708,6 +715,15 @@ test('2446: the router drops the reviewer\'s mail to a worker with a drop row na
   assert.deepEqual(f.inbox('w1').filter((m) => m.subject === 'a word with the worker'), []);
   f.report(f.accept(), { to: 'boss', act: 'inform', cardId: undefined, subject: 'a word with the boss' });
   await waitFor(() => f.inbox('god-1').some((m) => m.subject === 'a word with the boss'), 'mail to the Boss');
+});
+
+test('1213: a reviewer outbox file with a rework field is refused to the reviewer, naming patch_card and that nothing moved', async (t) => {
+  const f = await floor(t);
+  f.done();
+  await f.waitReview();
+  f.report(f.accept(), { to: 'w1', act: 'inform', cardId: undefined, subject: 'a send back', rework: 'some-card' });
+  await waitFor(() => f.inbox(REVIEWER).some((m) => /patch_card/.test(m.body || '') && /not moved/.test(m.body || '')), 'the refusal naming patch_card');
+  assert.deepEqual(f.inbox('w1').filter((m) => m.subject === 'a send back'), []);
 });
 
 // ---- card 3393: reports carried only in the body (no top-level cardId or review) ------------------
@@ -803,8 +819,8 @@ for (const file of REAL) {
     fs.writeFileSync(path.join(dir, 'm-real.json'), JSON.stringify({ to: 'boss', act: 'done', subject: m.subject, body: m.body }));
     f.hive.routeOnce();
     if (findings.length) {
-      // 2491's accept judges a finding "real" with no missed flag or follow-up card; the rule that refuses that came later,
-      // so today the harness answers the reviewer (no Boss mail) and the review card stays open.
+      // 2491's accept judges a finding "real" with no missed flag or follow-up card; the live rule refuses that,
+      // so the harness answers the reviewer (no Boss mail) and the review card stays open.
       await waitFor(() => f.inbox(REVIEWER).some((x) => /a real finding needs missed:true, or its follow-up card with an outOfScope reason/.test(x.body || '')), 'the refusal to the reviewer');
       assert.equal(f.tip(), f.base);
       assert.deepEqual(f.bossMail(), []);

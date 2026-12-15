@@ -221,6 +221,31 @@ test('closing or superseding a pool card with an approve action or passed review
   assert.match(stillOpen.reason, /need manual assignment/);
 });
 
+test('a notes-only patch on a pool card that already has a passed review applies (card 3990)', () => {
+  const stuck = { id: 'task-stuck', title: 'x', project: PROJECT, kind: 'code', assignment: 'pool', assignee: '', status: 'todo', reviewPassed: true };
+  const notes = edit('task-patch', { id: stuck.id, notesAppend: 'a note' }, [stuck]);
+  assert.equal(notes.ok, true, notes.reason);
+  const touched = edit('task-patch', { id: stuck.id, status: 'todo', notesAppend: 'n' }, [stuck]);
+  assert.equal(touched.ok, false);
+  assert.match(touched.reason, /need manual assignment/);
+});
+
+test('a merge-only patch on a pool card with a passed review is accepted; other reviewed edits stay refused (card 3413)', () => {
+  const MERGE = { sha: 'abc1234', repo: '/tmp/repo', target: 'main' };
+  const card = pool('merged', { reviewPassed: true, assignee: '' });
+  const link = edit('task-patch', { id: card.id, mergesAppend: MERGE }, [card]);
+  assert.equal(link.ok, true, link.reason);
+  const review = { repo: '/tmp/repo', worktree: '/tmp/wt', branch: 'b', target: 'main', head: 'abc1234' };
+  const approve = { type: 'merge', repo: '/tmp/repo', worktree: '/tmp/wt', branch: 'b', target: 'main', head: 'abc1234' };
+  for (const extra of [{ reviewPassed: review }, { netAllow: ['example.com'] }, { approveAction: approve }]) {
+    const plain = pool('plain');
+    const bad = edit('task-patch', { id: plain.id, ...extra, mergesAppend: MERGE }, [plain]);
+    assert.equal(bad.ok, false, Object.keys(extra)[0]);
+    // approveAction alone is refused earlier (it must come with the question it belongs to); the others hit the pool guard.
+    if (!('approveAction' in extra)) assert.match(bad.reason, /need manual assignment/, bad.reason);
+  }
+});
+
 test('a worker holding only blocked cards is dormant-eligible; a todo or doing card makes it busy', () => {
   const queued = pool('queued');
   const held = (status) => ({ ...pool(`held-${status}`), status, assignment: 'manual', assignee: 'ada' });

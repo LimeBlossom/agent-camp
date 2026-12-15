@@ -108,6 +108,15 @@ test('an older session file at 100% holds a newer lagging one in the same window
   assert.equal(readClaudeLimits().fiveHour.percent, 100);
 });
 
+test('without an endpoint a stale session file at the same window end cannot outvote a newer one', () => {
+  const WEEK = Math.floor(Date.parse('2026-12-14T21:00:00Z') / 1000);
+  withCache([
+    ['old.json', { rate_limits: { seven_day: { used_percentage: 83, resets_at: WEEK } } }, 3 * 3600],
+    ['new.json', { rate_limits: { seven_day: { used_percentage: 66, resets_at: WEEK } } }, 5]
+  ]);
+  assert.equal(readClaudeLimits().sevenDay.percent, 66);
+});
+
 test('a newer endpoint reading may lower the same window (a spent reset grant)', () => {
   withCache([
     ['hit.json', { rate_limits: { five_hour: { used_percentage: 100, resets_at: WINDOW } } }, 120],
@@ -247,12 +256,12 @@ test('a session resumed between the age check and the prune keeps its fresh read
   assert.deepEqual(fs.readdirSync(path.dirname(target)).filter((f) => f.includes('.prune-')), []);
 });
 
-test('a session file a few days old still holds its seven-day window high and stays on disk', () => {
+test('a session file a few days old stays on disk but no longer holds the seven-day window', () => {
   withCache([
     ['tuesday.json', { rate_limits: { seven_day: { used_percentage: 83, resets_at: WEEK_END } } }, 3 * DAY],
     ['live.json', { rate_limits: { seven_day: { used_percentage: 40, resets_at: WEEK_END } } }, 10]
   ]);
-  assert.equal(readClaudeLimits().sevenDay.percent, 83);
+  assert.equal(readClaudeLimits().sevenDay.percent, 40);
   assert.equal(fs.existsSync(cacheFile('tuesday.json')), true);
 });
 

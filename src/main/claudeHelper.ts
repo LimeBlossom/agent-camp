@@ -19,7 +19,7 @@ export function claudeWorkerHelperPlan(kind?: string): HelperPlan {
   return { candidates: [{ provider: 'claude', model: helperModelForKind(kind) }] };
 }
 /** What one helper run spent, read from the claude CLI's json result. timedOut: the run was killed before its result line. */
-export interface HelperUsage { model: string; input: number; output: number; cacheRead: number; cacheCreation: number; usd: number; timedOut?: true }
+export interface HelperUsage { model: string; input: number; output: number; cacheRead: number; cacheCreation: number; usd: number; timedOut?: true; /** tool_use blocks the run made (card 2494); unset when none */ calls?: number }
 export function helperUsageOf(stdout: string, fallbackModel = ''): HelperUsage | undefined {
   const data = parseResultLine(stdout);
   const u = data?.usage as Record<string, unknown> | undefined;
@@ -232,8 +232,10 @@ function claudeRefusal(result: Record<string, unknown> | undefined): HelperRefus
  */
 export function helperStreamOf(stdout: string, fallbackModel = ''): { conclusion: { ok: boolean; text: string }; usage?: HelperUsage } {
   const lines = stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+  const calls = helperToolCalls(lines);
+  const withCalls = (u?: HelperUsage): HelperUsage | undefined => (u && calls ? { ...u, calls } : u);
   const result = lines.find((l) => parseResultLine(l)?.type === 'result');
-  if (result) return { conclusion: helperConclusion(result), usage: helperUsageOf(result, fallbackModel) };
+  if (result) return { conclusion: helperConclusion(result), usage: withCalls(helperUsageOf(result, fallbackModel)) };
   const turns = new Map<string, { model?: string; usage: Record<string, unknown> }>();
   for (const line of lines) {
     const data = parseResultLine(line);
@@ -254,7 +256,21 @@ export function helperStreamOf(stdout: string, fallbackModel = ''): { conclusion
   }
   const first = [...turns.values()].find((t) => t.model)?.model;
   if (first) usage.model = first;
-  return { conclusion, usage };
+  return { conclusion, usage: withCalls(usage) };
+}
+
+/** The run's tool_use blocks, each once: the CLI repeats an assistant message per content block. */
+function helperToolCalls(lines: string[]): number {
+  const ids = new Set<string>();
+  for (const line of lines) {
+    const data = parseResultLine(line);
+    const content = data?.type === 'assistant' ? (data.message as Record<string, unknown> | undefined)?.content : undefined;
+    if (!Array.isArray(content)) continue;
+    for (const b of content as Array<Record<string, unknown>>) {
+      if (b?.type === 'tool_use') ids.add(typeof b.id === 'string' ? b.id : `anon-${ids.size}`);
+    }
+  }
+  return ids.size;
 }
 
 function parseResultLine(line: string): Record<string, unknown> | undefined {

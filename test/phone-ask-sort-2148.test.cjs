@@ -5,7 +5,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
+const fs = require('../test-support/repo-read.cjs');
 const path = require('node:path');
 const vm = require('node:vm');
 const loadTs = require('../test-support/load-ts.cjs');
@@ -116,7 +116,7 @@ function createPhonePage(state, { initialStorage = {} } = {}) {
     },
     window: { scrollY: 0, scrollTo() {} },
     fetch: () => Promise.resolve({ status: 200, json: () => Promise.resolve(state) }),
-    setInterval() {},
+    setInterval: () => {},
     Date, JSON, Object, Array, String, Math, encodeURIComponent,
   };
 

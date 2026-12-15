@@ -22,7 +22,7 @@ export interface CardProposal {
   project: string;
   priority?: string;
   /** Lime's timing, from the proposer: now, or backlog (shelved, wakes nobody). */
-  when: ProposalWhen;
+  when?: ProposalWhen;
   source: string;
   proposedAt: string;
 }
@@ -38,9 +38,8 @@ export const PROPOSE_MCP_TOOLS: McpToolDefinition[] = [
         description: { type: 'string', description: 'Objective, what it would remove or fix, and the evidence' },
         project: { type: 'string', enum: VALID_PROJECTS as unknown as string[], description: 'Project name' },
         priority: { type: 'string', description: 'Suggested priority: high, medium, or low. "next" (ahead of high) only when Lime himself asked for it on this item.' },
-        when: { type: 'string', enum: [...PROPOSAL_WHEN], description: 'Timing. Lime owns the backlog: "backlog" only when Lime himself said backlog or later for this item. Everything else is "now", including work you judge can wait.' }
       },
-      required: ['title', 'description', 'project', 'when']
+      required: ['title', 'description', 'project']
     }
   },
   {
@@ -93,9 +92,11 @@ export function writeProposal(
   if (!getValidProjects(hiveRoot).includes(project)) {
     return { ok: false, error: `project must be one of: ${getValidProjects(hiveRoot).join(', ')}` };
   }
-  if (!(PROPOSAL_WHEN as readonly string[]).includes(when)) return { ok: false, error: `when is required and must be one of: ${PROPOSAL_WHEN.join(', ')}` };
+  // Only Lime puts a card in the Backlog: a proposer cannot ask for it, even quoting him (the Boss asks Lime on the card).
+  if (when === 'backlog') return { ok: false, error: 'when "backlog" is refused: only Lime puts a card in the Backlog. Propose it without when; if Lime said backlog, quote him in the description and the Boss asks him on the card.' };
+  if (when && !(PROPOSAL_WHEN as readonly string[]).includes(when)) return { ok: false, error: `when, if given, must be: ${PROPOSAL_WHEN.join(', ')}` };
   if (!hiveRoot || !fs.existsSync(hiveRoot)) return { ok: false, error: `hive root not found: ${hiveRoot || '(HIVE_ROOT unset)'}` };
-  const proposal: CardProposal = { title, description, project, ...(priority ? { priority } : {}), when: when as ProposalWhen, source, proposedAt: now.toISOString() };
+  const proposal: CardProposal = { title, description, project, ...(priority ? { priority } : {}), when: 'now', source, proposedAt: now.toISOString() };
   const dir = path.join(hiveRoot, CARD_PROPOSALS_DIR);
   fs.mkdirSync(dir, { recursive: true });
   proposalSeq = (proposalSeq + 1) % 1_000_000;

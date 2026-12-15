@@ -3,14 +3,11 @@
 // Card 2334: a patch that leaves a todo card todo never requests review, whatever its note says; a worker done still does.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
+const { memoryHive } = require('../test-support/memory-hive.cjs');
 
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
-const { HiveManager } = loadTs('src/main/hive.ts');
 const { isCardBlocked } = loadTs('src/shared/waitingOn.ts');
 const { openCards } = loadTs('src/shared/openCards.ts');
 
@@ -28,9 +25,8 @@ test('Boss notesAppend containing "awaiting Boss merge" on a todo card with prio
 });
 
 test('Boss assigning a todo card with notesAppend "awaiting Boss merge" sets no review and wakes its live assignee', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-2334-wake-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
+  const mh = memoryHive();
+  const { hive, home } = mh;
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   const fresh = [];
@@ -49,7 +45,7 @@ test('Boss assigning a todo card with notesAppend "awaiting Boss merge" sets no 
   ]);
 
   const out = path.join(home, 'hive', 'agents', 'god-1', 'outbox');
-  fs.writeFileSync(
+  mh.store.writeText(
     path.join(out, 'assign.json'),
     JSON.stringify({
       to: 'harness',
@@ -71,9 +67,8 @@ test('Boss assigning a todo card with notesAppend "awaiting Boss merge" sets no 
 });
 
 test('worker done message to Boss still sets review.requestedAt', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-2334-done-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
+  const mh = memoryHive();
+  const { hive, home } = mh;
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks([
@@ -90,7 +85,7 @@ test('worker done message to Boss still sets review.requestedAt', async (t) => {
   ]);
 
   const out = path.join(home, 'hive', 'agents', 'w1', 'outbox');
-  fs.writeFileSync(
+  mh.store.writeText(
     path.join(out, 'done.json'),
     JSON.stringify({ to: 'boss', act: 'done', subject: 'c1 done', body: 'finished' })
   );

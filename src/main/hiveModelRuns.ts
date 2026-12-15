@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { planTaskMessage } from './taskPatch';
 import { FOCUS_BACKFILL_TAIL_BYTES, type HiveMessage, type HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
+import { cardOwner, handedOffInRun } from '../shared/settleHandoff';
 
 
 /** Called once per merge that reaches the post-merge closeout (every merge path). `before` is the target tip
@@ -24,7 +25,7 @@ export function setMergeListener(this: HiveManager, fn?: (m: { repo: string; bra
 export function recordCardModelRun(this: HiveManager, r: { agentId: string; models: string[]; requestedOnly?: boolean; effort?: string; start: string; end: string }): void {
   try {
     const ledger = (this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[];
-    const card = ledger.find((t) => t && typeof t === 'object' && t.assignee === r.agentId && t.status === 'doing');
+    const card = ledger.find((t) => t && typeof t === 'object' && t.assignee === r.agentId && t.status === 'doing') ?? handedOffInRun(ledger, r);
     if (!card) return;
     const provider = this.registry().agents[r.agentId]?.provider ?? 'claude';
     let step: number | undefined;
@@ -201,7 +202,7 @@ export function recordLandedFindings(this: HiveManager, fresh: ReadonlyArray<{ i
   for (const c of (this.tasks() as { tasks?: HiveTask[] }).tasks ?? []) {
     const card = c as unknown as Record<string, unknown>;
     if (!c || !mergesOf(card).length) continue;
-    const ids = new Set(findingIdsForCard(root, card));
+    const ids = new Set(findingIdsForCard(root, card, this.store));
     const mine = fresh.filter((f) => ids.has(f.id));
     if (!mine.length) continue;
     this.recordOwedFindings(c.id, mine);
@@ -222,7 +223,7 @@ export function recordLandedFindings(this: HiveManager, fresh: ReadonlyArray<{ i
 /** Blocking findings on a merged card still in review go back to its worker on the same card, with the findings in
  *  its brief, through the same rework path as a pre-merge review; the Boss judges them "fixed" at close. */
 export function sendBackForLandedFindings(this: HiveManager, card: HiveTask, blocking: ReadonlyArray<{ id: string; text: string }>): boolean {
-  const worker = card.assignee;
+  const worker = cardOwner(card);
   if (!worker) return false;
   const subject = `Rework ${card.id}: blocking merge review findings`;
   const body = `The merge review of this card's merged commit found blocking issue(s). Fix them on this card's branch and hand it back; the Boss judges each "fixed" at close:\n${blocking.map((f) => `${f.id}: ${f.text}`).join('\n')}`;
@@ -236,7 +237,7 @@ export function sendBackForLandedFindings(this: HiveManager, card: HiveTask, blo
 
 /** The Boss mail block naming the verdicts a card still owes, or '' when it owes none. */
 export function owedMailBlock(this: HiveManager, card: HiveTask | undefined): string {
-  const owed = owedVerdictFindings(card ?? {}, judgedFindingIds(this.root() ?? undefined));
+  const owed = owedVerdictFindings(card ?? {}, judgedFindingIds(this.root() ?? undefined, this.store));
   return owed.length ? "\n" + verdictsOwedLine(owed.map((f) => f.id)) + "\n" + ownedFindingLines(owed) : '';
 }
 

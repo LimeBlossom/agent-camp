@@ -53,7 +53,7 @@ async function runPage(html, stateBuild, session = {}, dom = {}) {
     localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
     sessionStorage: { getItem: (k) => session[k] ?? null, setItem: (k, v) => { session[k] = v; } },
     fetch: async () => ({ status: 200, json: async () => ({ build: stateBuild, agents: [], asks: [], results: [], board: [], backlog: [], dormant: [], live: true }) }),
-    setInterval() {}, setTimeout() {}, console, Date, JSON, Object, Array, Math, parseInt, isNaN, String, Number, Error, Promise, RegExp, Intl,
+    setInterval: () => {}, setTimeout: () => {}, console, Date, JSON, Object, Array, Math, parseInt, isNaN, String, Number, Error, Promise, RegExp, Intl,
   };
   vm.createContext(ctx);
   try { vm.runInContext(script, ctx); } catch (e) { stubError = e; }

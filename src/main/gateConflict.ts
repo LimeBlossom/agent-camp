@@ -58,10 +58,12 @@ export interface GateConflictInput {
   base: string;
   /** The worker tip being rebased. */
   original: string;
+  /** What earlier resolutions under `base` kept, one line each: `base` is then a stack of resolved branches, not the target tip. */
+  earlier?: string[];
 }
 
 export type GateConflictOutcome =
-  | { ok: true; plan: CampSuitePlan; rounds: number; durationMs: number }
+  | { ok: true; plan: CampSuitePlan; rounds: number; durationMs: number; /** What the resolver said it kept, one line per stop. */ notes: string[] }
   | { ok: false; reason: string; files: string[]; rounds: number; durationMs: number };
 
 /** Runs git without blocking the main thread; rebases never open an editor. */
@@ -134,11 +136,12 @@ export async function unmergedPaths(git: GateGit, tree: string): Promise<Array<{
 const cap = (text: string, max = PROMPT_SECTION_MAX_CHARS): string => (text.length > max ? `${text.slice(0, max)}\n[cut at ${max} characters]` : text);
 const oneLine = (text: string): string => text.replace(/\s+/g, ' ').trim().slice(0, REASON_MAX_CHARS);
 
-export function resolverPrompt(o: { files: string[]; commit: string; targetCommits: string; branch: string; target: string }): string {
+export function resolverPrompt(o: { files: string[]; commit: string; targetCommits: string; branch: string; target: string; earlier?: string[] }): string {
   return [
     `You are resolving a git rebase conflict in a scratch copy of a repository. Branch ${o.branch} is being rebased onto ${o.target}; the commit being applied is: ${o.commit}`,
     `These files hold unresolved conflict markers (<<<<<<<, =======, >>>>>>>), and only these:\n${o.files.map((f) => `- ${f}`).join('\n')}`,
     `Commits on ${o.target} since the branch forked that touched them:\n${o.targetCommits || '(none listed)'}`,
+    ...(o.earlier?.length ? [`Other branches waiting to land on ${o.target} were resolved into this copy just before this one, so their changes are already in the files and must stay:\n${o.earlier.map((n) => `- ${n}`).join('\n')}`] : []),
     'For each file: Read it, work out what the branch change intends and what the target change intends, and Edit the file so it carries both, with every conflict marker removed. Keep the surrounding code as it is.',
     'Rules: edit ONLY the files listed above. Do not create, delete or edit any other file. You have no shell: do not run git or tests. When every marker is gone, reply with one short sentence saying what you kept from each side.'
   ].join('\n\n');
@@ -188,6 +191,7 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
 
     let step = await git(tree, [...REBASE_ARGS, base]);
     const touched = new Set<string>();
+    const notes: string[] = [];
     while (step.status !== 0) {
       if (now() - startedAt > GATE_CONFLICT_TOTAL_MS) return fail(`the resolution passed its ${GATE_CONFLICT_TOTAL_MS / 60_000} min bound`);
       if (rounds >= GATE_CONFLICT_MAX_ROUNDS) return fail(`the branch has more than ${GATE_CONFLICT_MAX_ROUNDS} conflicting commits`);
@@ -212,9 +216,10 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
 
       const resolver = await agent({
         role: 'resolver', model: GATE_RESOLVER_MODEL, cwd: tree, timeoutMs: GATE_RESOLVER_TIMEOUT_MS,
-        prompt: resolverPrompt({ files: conflicted, commit: applying, targetCommits: onTarget.stdout.trim(), branch, target })
+        prompt: resolverPrompt({ files: conflicted, commit: applying, targetCommits: onTarget.stdout.trim(), branch, target, ...(input.earlier ? { earlier: input.earlier } : {}) })
       });
       if (!resolver.ok) return fail(resolver.reason);
+      if (oneLine(resolver.text)) notes.push(oneLine(resolver.text));
 
       // The harness, not the agent, decides what counts as resolved.
       const allowed = new Set(conflicted);
@@ -236,7 +241,7 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
     const resolvedTip = (await git(tree, ['rev-parse', 'HEAD'])).stdout.trim();
     if (!resolvedTip || (await git(repo, ['merge-base', '--is-ancestor', base, resolvedTip])).status !== 0) return fail('could not verify the resolved branch against its target');
     const files = [...touched];
-    if (!files.length) return { ok: true, plan: { repo, base, candidate: resolvedTip, rebasedFrom: original }, rounds, durationMs: now() - startedAt };
+    if (!files.length) return { ok: true, plan: { repo, base, candidate: resolvedTip, rebasedFrom: original }, rounds, durationMs: now() - startedAt, notes };
     conflicted = files;
 
     const [branchChange, targetChange, resolution] = await Promise.all([
@@ -256,7 +261,26 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
       resolved: resolvedTip, original, base, target, branch, files,
       verdict: { ok: true, why: verdict.why }, resolvedAt: new Date(now()).toISOString()
     };
-    return { ok: true, plan: { repo, base, candidate: resolvedTip, rebasedFrom: original, resolution: record }, rounds, durationMs: now() - startedAt };
+    return { ok: true, plan: { repo, base, candidate: resolvedTip, rebasedFrom: original, resolution: record }, rounds, durationMs: now() - startedAt, notes };
+  } finally {
+    await git(repo, ['worktree', 'remove', '--force', tree]);
+    rmSync(scratch, { recursive: true, force: true });
+    await git(repo, ['worktree', 'prune']);
+  }
+}
+
+/** A held resolution moved onto `base`: the commits it added on top of the base it was resolved on, replayed there on a scratch
+ *  worktree. Null when they do not apply cleanly (the caller resolves again) or nothing is left to land. */
+export async function carryGateResolution(repo: string, base: string, held: GateResolution, deps: Pick<GateConflictDeps, 'git' | 'now'>): Promise<GateResolution | null> {
+  const { git, now } = deps;
+  const scratch = mkdtempSync(join(tmpdir(), 'camp-gate-carry-'));
+  const tree = join(scratch, 'tree');
+  try {
+    if ((await git(repo, ['worktree', 'add', '--quiet', '--detach', tree, held.resolved])).status !== 0) return null;
+    if ((await git(tree, [...REBASE_ARGS, '--onto', base, held.base])).status !== 0) return null;
+    const tip = (await git(tree, ['rev-parse', 'HEAD'])).stdout.trim();
+    if (!tip || tip === base || (await git(repo, ['merge-base', '--is-ancestor', base, tip])).status !== 0) return null;
+    return { ...held, resolved: tip, base, resolvedAt: new Date(now()).toISOString() };
   } finally {
     await git(repo, ['worktree', 'remove', '--force', tree]);
     rmSync(scratch, { recursive: true, force: true });

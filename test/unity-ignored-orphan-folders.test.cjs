@@ -100,3 +100,21 @@ test('a partly tracked folder is never added whole: only its ignored orphan asse
   mirrorEmptyFolders(gate, assets);
   assert.equal(orphanMetaReason(gate, mounts), null);
 });
+
+// Dec 14: on the GravityTactics gate tree (12,939 orphan metas) this took 25 s on Camp's main thread at every
+// EditMode gate, because each orphan re-walked the same metas-only folders. Each folder is now read once.
+test('a big metas-only pack is read once per folder, not once per orphan meta', (t) => {
+  const extra = {};
+  for (let d = 0; d < 10; d++) {
+    for (let f = 0; f < 30; f++) extra[`Assets/Pie Menu/Big/D${d}/f${f}.png.meta`] = `guid: b${d}-${f}\n`;
+    extra[`Assets/Pie Menu/Big/D${d}.meta`] = `guid: bd${d}\n`;
+  }
+  const { main, gate } = repos(t, extra);
+  const real = fs.readdirSync;
+  let reads = 0;
+  fs.readdirSync = function (...args) { reads++; return real.apply(this, args); };
+  let assets;
+  try { assets = withIgnoredOrphanFolders(gate, { source: main, folders: ['Assets/Listed'] }); } finally { fs.readdirSync = real; }
+  assert.deepEqual(assets.folders, ['Assets/Listed', 'Assets/Pie Menu', 'Assets/Tips']);
+  assert.ok(reads < 60, `readdirSync ran ${reads} times for 305 orphan metas in 13 folders`);
+});

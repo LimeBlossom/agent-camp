@@ -43,7 +43,8 @@ test('a file read while still being written (empty) is not dropped', async (t) =
 
   assert.equal(hive.routeOnce(), 0);
   assert.equal(fs.existsSync(file), true, 'the file stays in the outbox while it settles');
-  assert.equal(hive.logTail(500).filter((e) => e.file === 'heredoc.json').length, 0);
+  // Card 853: the wait is logged once as an outbox-skip row, never as a drop.
+  assert.deepEqual(hive.logTail(500).filter((e) => e.file === 'heredoc.json').map((e) => [e.kind, e.reason]), [['outbox-skip', 'still-writing']]);
   assert.equal(hive.inbox('god-1').length, 0);
 
   fs.writeFileSync(file, done('written in full'), 'utf8');
@@ -60,12 +61,12 @@ test('a file truncated at first read and completed within the settle window is d
 
   assert.equal(hive.routeOnce(), 0);
   assert.equal(fs.existsSync(file), true);
-  assert.equal(hive.logTail(500).filter((e) => e.file === 'partial.json').length, 0);
+  assert.deepEqual(hive.logTail(500).filter((e) => e.file === 'partial.json').map((e) => [e.kind, e.reason]), [['outbox-skip', 'still-writing']]);
 
   fs.writeFileSync(file, full, 'utf8');
   assert.equal(hive.routeOnce(), 1);
   assert.equal(hive.inbox('god-1')[0].body, 'complete body');
-  assert.equal(hive.logTail(500).filter((e) => e.file === 'partial.json').length, 0);
+  assert.equal(hive.logTail(500).filter((e) => e.file === 'partial.json' && e.kind !== 'outbox-skip').length, 0);
 });
 
 test('a file that is still invalid once settled is quarantined as malformed', async (t) => {

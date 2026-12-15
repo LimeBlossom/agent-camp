@@ -1,5 +1,5 @@
 // Worker wake beat, todo nudge and Codex session poll (split out of index.ts by card 4500)
-import { ipcMain } from 'electron';
+import { ipcMain } from './electronBridge';
 import { isDesktopSender } from './desktop';
 import { holdsDormantWake } from './restartPending';
 import { createPromptSubmitWatch } from '../shared/promptSubmit';
@@ -10,6 +10,7 @@ import { existsSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { parseModelTiers, TIERS } from '../shared/modelTiers';
 import { isResidentAgent } from './localEngine';
+import { cardOwner } from '../shared/settleHandoff';
 import { entryLabel, cleanModelList } from '../shared/modelBalance';
 import { liveModelAllowed, sessionModel } from '../shared/liveModel';
 import { readConfig } from './config';
@@ -167,7 +168,7 @@ export function todoNudgeFacts(agentId: string): TodoNudgeFacts {
     hasMail: hive.inbox(agentId).some(mailWakesAgent),
     cards: openCards(agentId, ledger),
     ...lostSendFact(agentId, ledger),
-    finishedCards: ledger.filter((c) => c.assignee === agentId && (c.status === 'blocked' || c.status === 'done')),
+    finishedCards: ledger.filter((c) => cardOwner(c) === agentId && (c.status === 'blocked' || c.status === 'done')),
     memoryUpdated,
     resident,
     canClose: !!ptyId && !liveWorkers.has(ptyId) && !keepRunningIds().has(agentId) && !resident,
@@ -440,7 +441,7 @@ export function sendBossCompactResume(agentId: string): void {
   const wc = liveWebContents();
   const root = hive.root();
   if (!wc || !root) return;
-  try { wc.send('hive:compactResume', { agentId, text: bossCompactResumeText(join(root, 'agents', agentId)) }); } catch { return; }
+  try { wc.send('hive:compactResume', { agentId, text: bossCompactResumeText(join(root, 'agents', agentId), hive.bossHoldsSection()) }); } catch { return; }
   hive.appendLog({ kind: 'compact-resume', agentId });
 }
 

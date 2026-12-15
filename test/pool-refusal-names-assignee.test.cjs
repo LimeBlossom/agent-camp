@@ -199,3 +199,23 @@ test('3f: heldAnswer and dependency-blocked role cards stay on their unavailable
   assert.equal(card('c-held').assignee, 'w1');
   assert.equal(card('c-dep').assignee, 'w1');
 });
+
+test('3g: a doing role card whose owner is switched off or unavailable stays on its owner, unfenced; a generic doing card is re-queued', async (t) => {
+  for (const mode of ['off', 'unavailable']) {
+    const { hive, card } = await setupFloor(t, [
+      owned('c-video', { steps: VIDEO_STEPS, status: 'doing' }),
+      owned('c-plain', { status: 'doing' })
+    ]);
+    if (mode === 'off') hive.setAgentOff((id) => id === 'w1');
+    else hive.setPoolWorkerUnavailableSource((id) => id === 'w1');
+    const fenced = [];
+    hive.setPoolOwnerFence({ paused: () => false, fence: (id) => fenced.push(id) });
+    hive.setLiveAgentSource(() => ['w1']);
+    const released = hive.reclaimUnavailablePoolCards();
+    assert.deepEqual(released, ['c-plain'], mode + ': only the generic card is released');
+    assert.deepEqual(fenced, ['w1'], mode + ': only the released generic card fences the owner');
+    assert.equal(card('c-video').assignee, 'w1');
+    assert.equal(card('c-video').status, 'doing');
+    assert.equal(card('c-video').claimId, 'claim-c-video');
+  }
+});

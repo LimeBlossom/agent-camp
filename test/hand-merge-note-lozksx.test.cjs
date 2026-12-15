@@ -31,7 +31,8 @@ test('holdForBoss opens a typed review and notes the hand merge with the reason'
   const hive = await hiveWith(t, [{ id: 'c1', status: 'doing', assignee: 'w1' }]);
   hive.holdForBoss('w1', 'god', { branch: 'w1/x', cardId: 'c1' }, 'held', 'merge review timed out');
   const c = card(hive, 'c1');
-  assert.equal(c.status, 'doing', 'a doing card stays doing');
+  assert.equal(c.status, 'todo', 'a doing card is handed off: stored todo (card 3390)');
+  assert.ok(c.handedOff, 'hand-off stamped');
   assert.ok(c.review && typeof c.review.requestedAt === 'string', 'typed review opened');
   assert.match(c.notes, /^\d{4}-\d\d-\d\d \d\d:\d\d CST held for a Boss hand merge \(merge review timed out\)$/);
 });

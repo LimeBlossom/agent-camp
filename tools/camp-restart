@@ -16,6 +16,7 @@ import uuid
 
 
 QUIT_TIMEOUT_SEC = 8
+DRAIN_GRACE_SEC = 60
 GROUP_EXIT_TIMEOUT_SEC = 3
 CAMP_READY_TIMEOUT_SEC = 180
 PROBE_TIMEOUT_SEC = 1
@@ -106,12 +107,25 @@ def request_quit(path, pid, token):
     temp.replace(path)
 
 
-def stop_camp(request_path, pid, pgid, token):
+def drain_cap_sec(log, token):
+    """Camp logs external-restart-drain for this token while it waits for its batch gate."""
+    row = next((row for row in log_rows(log, time.monotonic() + PROBE_TIMEOUT_SEC)
+                if row.get("kind") == "external-restart-drain" and row.get("token") == token), None)
+    cap = row and row.get("capMs")
+    return cap / 1000 if type(cap) in (int, float) and cap > 0 else None
+
+
+def stop_camp(request_path, pid, pgid, token, log):
     request_quit(request_path, pid, token)
     gone = lambda _: not group_running(pgid)
     try:
         if wait_until(gone, QUIT_TIMEOUT_SEC):
             return
+        cap = drain_cap_sec(log, token)
+        if cap is not None:
+            print(f"Camp is waiting for its batch gate (up to {cap / 60:.0f} min)", flush=True)
+            if wait_until(gone, cap + DRAIN_GRACE_SEC):
+                return
         try:
             os.killpg(pgid, signal.SIGKILL)
         except ProcessLookupError:
@@ -256,7 +270,7 @@ def restart(install, profile, repo):
             pass
     with tempfile.NamedTemporaryFile(dir=install, prefix="camp-restart-stderr-", suffix=".log", delete=False) as stderr:
         if old:
-            stop_camp(request_path, *old, token)
+            stop_camp(request_path, *old, token, log)
         if running_camp(lock, builds):
             raise RuntimeError("Another Camp instance acquired the lock during shutdown")
         child = launch(launcher, repo, token, stderr)

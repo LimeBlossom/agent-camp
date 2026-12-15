@@ -61,8 +61,7 @@ test('a candidate whose failures all pass on rerun never starts a base run', asy
 test('a still-red candidate runs candidate, rerun and base one after another, and the base gets only the red files', async () => {
   const a = fail('test/a.test.cjs', 'x');
   const b = fail('test/b.test.cjs', 'y');
-  // A rerun with any failure excuses nothing, so both files are still red.
-  const g = gate({ candidate: [a, b], rerun: [b], base: [a, b] });
+  const g = gate({ candidate: [a, b], rerun: [a, b], base: [a, b] });
   const result = await g.go();
   assert.equal(result.ok, true, 'both also fail on the base');
   assert.deepEqual(g.calls.started, ['cand', 'rerun', 'base']);

@@ -166,7 +166,7 @@ test('a card the Boss already closed is never reopened by a later review', async
 });
 
 test('review send-backs count apart from the Boss send-backs: the first review send-back does not escalate', async (t) => {
-  const f = await floor(t, { sendBacks: 2 });
+  const f = await floor(t, { sendBacks: 2, sendBackCapBase: 2 });
   f.hive.recordLandedFindings(BLOCKING);
   const c = f.card();
   assert.equal(c.sendBacks, 3);
@@ -175,7 +175,7 @@ test('review send-backs count apart from the Boss send-backs: the first review s
 });
 
 test(`review send-back ${REVIEW_ESCALATE_AT} moves the card up one model and files no follow-up card`, async (t) => {
-  const f = await floor(t, { sendBacks: REVIEW_ESCALATE_AT - 1, reviewSendBacks: REVIEW_ESCALATE_AT - 1 });
+  const f = await floor(t, { sendBacks: REVIEW_ESCALATE_AT - 1, sendBackCapBase: REVIEW_ESCALATE_AT - 1, reviewSendBacks: REVIEW_ESCALATE_AT - 1 });
   f.hive.recordLandedFindings(BLOCKING);
   const c = f.card();
   assert.equal(c.reviewSendBacks, REVIEW_ESCALATE_AT);
@@ -196,7 +196,7 @@ const reworkRows = (f) => (f.hive.flushWritesSync(), fs.readFileSync(path.join(f
   .map((l) => JSON.parse(l)).filter((r) => r.kind === 'rework' && r.id === 'c1'));
 
 test(`review send-back ${REVIEW_ESCALATE_AT} restarts a live worker with a model repick and logs the escalation`, async (t) => {
-  const f = await floor(t, { sendBacks: REVIEW_ESCALATE_AT - 1, reviewSendBacks: REVIEW_ESCALATE_AT - 1 });
+  const f = await floor(t, { sendBacks: REVIEW_ESCALATE_AT - 1, sendBackCapBase: REVIEW_ESCALATE_AT - 1, reviewSendBacks: REVIEW_ESCALATE_AT - 1 });
   const fresh = liveWorker(f);
   f.hive.recordLandedFindings(BLOCKING);
   assert.deepEqual(fresh, [['w1', 'c1', true]], 'the escalated card must not restart on the model that failed it');

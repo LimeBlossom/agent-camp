@@ -55,6 +55,8 @@ function alive(win: BrowserWindow | null | undefined): win is BrowserWindow {
 }
 
 export function isDesktopSender(wc: WebContents): boolean {
+  // Hive host: the sender is plain data from main, which set isDesktop with this same check.
+  if ((wc as unknown as { isDesktop?: unknown })?.isDesktop === true) return true;
   return [strip, popups.askme, popups.talk].some((w) => alive(w) && w.webContents === wc);
 }
 

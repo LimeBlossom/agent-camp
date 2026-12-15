@@ -28,9 +28,9 @@ const atReviewer = (id) => pooled(id, { review: { by: 'sprig', requestedAt: AT, 
 const NEXT = { id: 'next', title: 'Next', status: 'todo', assignment: 'pool', project: 'PokeCamp', kind: 'code', priority: 'normal', createdAt: AT };
 const worker = { id: W, dormant: true, restorable: true, kinds: ['code'], projects: ['PokeCamp'] };
 
-test('a done parked for review or the merge suite is in the blocked column, not doing', () => {
+test('a done parked for review or the merge suite is in the review or merge queue column, not doing', () => {
   const cards = [atSuite('a'), atReviewer('b')];
-  assert.equal(cardColumn(cards[0], cards), 'review');
+  assert.equal(cardColumn(cards[0], cards), 'merging');
   assert.equal(cardColumn(cards[1], cards), 'review');
 });
 
@@ -44,9 +44,9 @@ test('worker sends done, review not yet run: badge drops and the worker can clai
   const before = [pooled('a'), NEXT];
   assert.equal(cardTagsFor(before, [{ id: W, status: 'working' }])[W].ids.length, 1);
   assert.equal(planPoolClaim(before, { workers: [worker] }), null, 'a held doing card keeps the worker busy');
-  for (const parked of [atSuite('a'), atReviewer('a')]) {
+  for (const [parked, column] of [[atSuite('a'), 'merging'], [atReviewer('a'), 'review']]) {
     const after = [parked, NEXT];
-    assert.equal(cardColumn(parked, after), 'review');
+    assert.equal(cardColumn(parked, after), column);
     assert.equal(cardTagsFor(after, [{ id: W, status: 'idle' }])[W], undefined, 'an idle worker with only parked dones shows no card');
     assert.deepEqual(cardTagsFor(after, [{ id: W, status: 'working' }])[W]?.ids ?? [], ['a'], 'a working agent still shows its latest card, with no count');
     assert.equal(planPoolClaim(after, { workers: [worker] })?.cardId, 'next');

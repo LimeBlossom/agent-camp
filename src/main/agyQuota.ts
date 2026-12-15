@@ -10,7 +10,7 @@ import { Terminal } from '@xterm/headless';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { ipcMain } from 'electron';
+import { ipcMain } from './electronBridge';
 import { resolveCommand, userShellPath } from './shellEnv';
 import { inAgentScope } from './agentScope';
 import { ensureKilled } from './procKill';

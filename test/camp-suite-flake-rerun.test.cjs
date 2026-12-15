@@ -103,3 +103,32 @@ test('the post-review re-suite refreshes evidence and logs flakes (moved head or
     assert.match(l, /onSuiteFlake/, 'the re-suite logs its flakes');
   }
 });
+
+test('a file red on the target too does not stop a green rerun file from being excused', async () => {
+  const flake = fail('test/a.test.cjs', 'x');
+  const knownRed = fail('test/b.test.cjs', 'y');
+  const g = gate([flake, knownRed], [knownRed], [knownRed]);
+  const result = await g.go();
+  assert.equal(result.ok, true, 'a is green on rerun and b fails on the base the same way');
+  assert.deepEqual(g.calls.flakes, [{ file: 'test/a.test.cjs', test: 'x' }]);
+});
+
+test('a rerun failure outside the rerun files excuses nothing', async () => {
+  const flake = fail('test/a.test.cjs', 'x');
+  const stray = { key: JSON.stringify(['', ['?']]), label: '?', comparable: false, mustPass: false };
+  const g = gate([flake], [stray], [flake]);
+  await g.go();
+  assert.deepEqual(g.calls.flakes, []);
+});
+
+test('a rerun that counts failures it did not name excuses nothing', async () => {
+  const flake = fail('test/a.test.cjs', 'x');
+  clearBaselineRuns();
+  const flakes = [];
+  await runCampMergeSuite({ repo: '/r', candidate: 'cand', base: 'base' }, {
+    runSnapshot: async () => run([flake]),
+    rerunFiles: async () => ({ tests: 5, failed: 1, failures: [] }),
+    onSuiteFlake: (x) => flakes.push(x)
+  });
+  assert.deepEqual(flakes, []);
+});

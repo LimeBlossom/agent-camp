@@ -51,17 +51,43 @@ test('a design follow-up files a todo card for the Boss linked to the source, no
   assert.equal(hive.inbox('w1').length, 0, 'the worker is not mailed');
 });
 
-test('a second follow-up of the same card takes the next free id', async (t) => {
+test('a second design follow-up while the first is open extends it with only the new findings', async (t) => {
+  const { hive, card } = await floor(t);
+  const first = hive.followUpFromDesignReview(SOURCE, [FINDINGS[0]]);
+  assert.equal(first.ok, true, first.reason);
+  const second = hive.followUpFromDesignReview(SOURCE, FINDINGS);
+  assert.equal(second.ok, true, second.reason);
+  assert.equal(second.cardId, first.cardId, 'the open follow-up is extended, not replaced');
+  assert.equal(hive.tasks().tasks.filter((x) => x.followUpOf === SOURCE).length, 1, 'one follow-up card');
+  const f = card(first.cardId);
+  assert.ok(f.description.includes(`1. ${FINDINGS[0]}`));
+  assert.ok(f.description.includes(`2. ${FINDINGS[1]}`), 'the new finding is appended');
+  assert.equal(f.description.split(FINDINGS[0]).length - 1, 1, 'a repeated finding is not added twice');
+  assert.equal(hive.bossDigest().length, 2, 'the Boss hears once per round that adds findings');
+});
+
+test('a repeat of findings already on the open follow-up files nothing and mails nothing', async (t) => {
   const { hive, card } = await floor(t);
   const first = hive.followUpFromDesignReview(SOURCE, FINDINGS);
-  const second = hive.followUpFromDesignReview(SOURCE, [FINDINGS[0]]);
-  const third = hive.followUpFromDesignReview(SOURCE, [FINDINGS[1]]);
-  assert.equal(first.cardId, `followup-${SOURCE}`);
-  assert.equal(second.cardId, `followup-${SOURCE}-2`);
-  assert.equal(third.cardId, `followup-${SOURCE}-3`);
-  assert.equal(card(second.cardId).description.includes(`1. ${FINDINGS[0]}`), true);
-  assert.match(String(card(SOURCE).notes), new RegExp(`follow-up ${second.cardId} \\(1 finding outside`));
-  assert.equal(card(first.cardId).description.includes(FINDINGS[1]), true, 'the first card is untouched');
+  assert.equal(first.ok, true, first.reason);
+  const before = card(first.cardId).description;
+  const again = hive.followUpFromDesignReview(SOURCE, [...FINDINGS]);
+  assert.equal(again.ok, true, again.reason);
+  assert.equal(again.cardId, first.cardId, 'the open follow-up id comes back, so the caller keeps it');
+  assert.equal(card(first.cardId).description, before, 'the description is unchanged');
+  assert.equal(hive.bossDigest().length, 1, 'no second Boss mail for nothing new');
+});
+
+test('a design follow-up after the open one is done files a new card with the next free id', async (t) => {
+  const { hive, card } = await floor(t);
+  const first = hive.followUpFromDesignReview(SOURCE, [FINDINGS[0]]);
+  assert.equal(first.ok, true, first.reason);
+  hive.patchTask(first.cardId, { status: 'done' });
+  const later = hive.followUpFromDesignReview(SOURCE, [FINDINGS[1]]);
+  assert.equal(later.ok, true, later.reason);
+  assert.equal(later.cardId, `followup-${SOURCE}-2`);
+  assert.equal(card(first.cardId).status, 'done', 'the done card is left alone');
+  assert.equal(card(later.cardId).description.includes(FINDINGS[0]), false, 'the done card keeps its own findings only');
 });
 
 test('a follow-up for a card not in the ledger is refused and files nothing', async (t) => {

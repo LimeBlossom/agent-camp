@@ -132,6 +132,8 @@ export interface HarnessConfig {
   /** Per-agent total-token ceiling, keyed by agent id. Overrides the floor budget
    *  for that agent's meter and trips the breaker for it alone. */
   agentTokenCaps?: Record<string, number>;
+  /** Per-agent auto-compact point in tokens, applied at the next spawn. */
+  agentAutoCompactAt?: Record<string, number>;
   autoDeliveryPausedAgents?: string[];
   /** Opt-in local-only worker ids (mirrors src/main/config.ts). */
   localOnlyAgents?: string[];

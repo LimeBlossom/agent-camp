@@ -1,6 +1,6 @@
 // HiveManager: worker context, roster, fleet snapshot and migrations.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
-import { CardContextError, type LiveHolder, type PriorAssignee, cardBranch, cardCloneRequest, cloneFolder, ensureCardClone, gitRun, movedTestsReady, rescuedCardId } from './cardClone';
+import { CardContextError, type LiveHolder, type PriorAssignee, branchHeldWaitEnds, cardBranch, cardCloneRequest, cloneFolder, ensureCardClone, gitRun, movedTestsReady, rescuedCardId } from './cardClone';
 import { type CardResult, RESULT_LABELS, type ResultLabel, isCardResult, isResultLabel } from '../shared/resultsFeed';
 import { HIVE_SCRATCH_NAME } from './strayFiles';
 import { type KindLayer, kindLayer, readContextManifest, skillNames } from './contextPack';
@@ -19,6 +19,9 @@ import { migrateBlockedCards } from './autoUnblockDependents';
 import { RESULTS_MIGRATION_FILE, STALE_WRAPUP_MAX_AGE_MS, readTailLines, stamp, type AgentMeta, type HiveMessage, type HiveTask, type WorkerContext } from './hiveTypes';
 import { AGY_HOOK_SHIM, GROK_HOOK_SHIM, OPENCODE_PLUGIN, PI_EXTENSION } from './hiveDocs';
 import type { HiveManager } from './hive';
+import { joinNote } from './taskPatch';
+import { computeWaitingOn } from '../shared/waitingOn';
+import { CLAIM_FIELDS, cardOwner, handedOffWait, poolReleasable, sharedClaimIds } from '../shared/settleHandoff';
 
 
 
@@ -69,6 +72,76 @@ export function migrateBackloggedDoingCards(this: HiveManager): string[] {
 
 
 
+/** Startup migration (card 3390), run before sweepOrphanedVerifying and migrateBackloggedDoingCards: an older build
+ *  left cards whose done waits on the Boss stored doing, or open without a handedOff stamp, or still holding their pool
+ *  claim. Moves a doing one to todo, stamps each with handedOff {at: its prior updatedAt, by: its assignee}; the write
+ *  (writeTasks settleHandoff rule e) releases the claim. Idempotent. */
+export function migrateHandedOffDoingCards(this: HiveManager): string[] {
+  const ledger = this.readLedger() as HiveTask[] | null;
+  if (!ledger) return [];
+  const shared = sharedClaimIds(ledger);
+  const migrated: string[] = [];
+  const next = ledger.map((t) => {
+    if (!t || typeof t.id !== 'string' || t.status === 'done') return t;
+    const waits = handedOffWait(t);
+    const sharedClaim = typeof t.claimId === 'string' && shared.has(t.claimId);
+    // Card 3523: a handed-off or parked card keeps no assignee (a small batch's shared claim stays until triage), unless
+    // the pool could never claim it (settleHandoff rule e's same check).
+    const release = (waits || !!t.workerWait) && !!t.assignee && !sharedClaim && poolReleasable(t);
+    if (!waits && !release) return t;
+    const doing = (waits || release) && t.status === 'doing';
+    const claim = (waits || !!t.workerWait) && CLAIM_FIELDS.some((f) => t[f] !== undefined) && !sharedClaim;
+    if (!doing && (t.handedOff || !waits) && !claim && !release) return t;
+    migrated.push(t.id);
+    const waitKinds = computeWaitingOn(t, ledger).map((w) => w.kind).join(', ') || 'the Boss';
+    const notes: string[] = [];
+    if (waits) notes.push(doing ? `3390: handed off, waits on ${waitKinds}` : t.handedOff ? (claim ? '3390: hand-off claim released' : '') : '3390: hand-off stamped');
+    if (release) notes.push(`3523: hand-off released ${t.assignee}`);
+    const note = notes.filter(Boolean).join('; ');
+    const out: HiveTask = {
+      ...t,
+      ...(doing ? { status: 'todo' as const } : {}),
+      ...(waits ? { handedOff: t.handedOff ?? { at: t.updatedAt || new Date().toISOString(), by: t.assignee || null } } : {}),
+      ...(release ? { assignee: '', assignment: 'pool' as const, releasedBy: t.assignee } : {}),
+      notes: joinNote((t as { notes?: unknown }).notes, note) ?? (t as { notes?: unknown }).notes
+    } as HiveTask;
+    if (claim) for (const f of CLAIM_FIELDS) delete (out as unknown as Record<string, unknown>)[f];
+    return out;
+  });
+  if (!migrated.length) return [];
+  if (!this.writeTasks(next)) return [];
+  this.appendLog({ kind: 'migrate-handed-off-doing', migrated });
+  return migrated;
+}
+
+
+
+/** Startup sweep (card 3390): verifying is set and cleared only by Camp's own in-process merge gate, so a card that
+ *  still carries it at startup lost its gate suite to the restart. Clears verifying and, when the card has no review,
+ *  puts it back in Boss review from verifying.since, so the Boss re-approves and the gate runs again. Keeps status,
+ *  assignee and handedOff. No mail or wake. Idempotent. */
+export function sweepOrphanedVerifying(this: HiveManager): string[] {
+  const ledger = this.readLedger() as HiveTask[] | null;
+  if (!ledger) return [];
+  const swept: string[] = [];
+  const note = '3390: gate suite did not survive the Camp restart; back in Boss review';
+  const next = ledger.map((t) => {
+    if (!t || typeof t.id !== 'string' || t.status === 'done' || !t.verifying) return t;
+    swept.push(t.id);
+    return {
+      ...t,
+      verifying: undefined,
+      ...(t.review ? {} : { review: { requestedAt: t.verifying.since || new Date().toISOString() } }),
+      notes: joinNote((t as { notes?: unknown }).notes, note) ?? (t as { notes?: unknown }).notes
+    } as HiveTask;
+  });
+  if (!swept.length || !this.writeTasks(next)) return [];
+  this.appendLog({ kind: 'verifying-orphaned', swept });
+  return swept;
+}
+
+
+
 /** Startup sweep: an unassigned, unclaimed pool card with a Boss hold (review with no reviewer) is waiting on nothing:
  *  clear the hold so the card leaves Review. Idempotent. */
 export function clearStaleReviewHolds(this: HiveManager): string[] {
@@ -77,7 +150,8 @@ export function clearStaleReviewHolds(this: HiveManager): string[] {
   const cleared: string[] = [];
   const next = ledger.map((t) => {
     if (!t || t.status === 'done' || typeof t.id !== 'string' || !t.review || t.review.by) return t;
-    if (t.assignment !== 'pool' || t.assignee || t.claimId) return t;
+    // Card 3523: a hand-off released the assignee but kept its author: that hold is live, not stale.
+    if (t.assignment !== 'pool' || cardOwner(t) || t.claimId) return t;
     cleared.push(t.id);
     return { ...t, review: undefined };
   });
@@ -188,12 +262,12 @@ export function expireAgentShutdownOrders(this: HiveManager, agentId: string, fo
   const root = this.root();
   if (!root) return [];
   const inboxDir = join(root, 'agents', agentId, 'inbox');
-  if (!existsSync(inboxDir)) return [];
+  if (!this.store.exists(inboxDir)) return [];
   const doneDir = join(inboxDir, '.done');
 
   let files: string[];
   try {
-    files = readdirSync(inboxDir).filter((f) => f.endsWith('.json'));
+    files = this.store.readdir(inboxDir).filter((f) => f.endsWith('.json'));
   } catch {
     return [];
   }
@@ -228,8 +302,8 @@ export function expireAgentShutdownOrders(this: HiveManager, agentId: string, fo
 
     if (isStale) {
       try {
-        if (!existsSync(doneDir)) mkdirSync(doneDir, { recursive: true });
-        renameSync(p, join(doneDir, f));
+        if (!this.store.exists(doneDir)) this.store.mkdirp(doneDir);
+        this.store.rename(p, join(doneDir, f));
         filed.push(f);
       } catch (e) {
         console.warn(`[hive] failed to auto-file stale wrap-up ${f}:`, e);
@@ -250,10 +324,10 @@ export function sweepAllInboxesStaleWrapup(this: HiveManager): string[] {
   const root = this.root();
   if (!root) return [];
   const agentsDir = join(root, 'agents');
-  if (!existsSync(agentsDir)) return [];
+  if (!this.store.exists(agentsDir)) return [];
   const filed: string[] = [];
   try {
-    const agentIds = readdirSync(agentsDir).filter((id) => !id.startsWith('.') && existsSync(join(agentsDir, id, 'inbox')));
+    const agentIds = this.store.readdir(agentsDir).filter((id) => !id.startsWith('.') && this.store.exists(join(agentsDir, id, 'inbox')));
     for (const id of agentIds) {
       filed.push(...this.expireAgentShutdownOrders(id));
     }
@@ -276,8 +350,8 @@ export function outbox(this: HiveManager, id: string): HiveMessage[] {
 /** Count undrained inbox messages for an agent (cheap — for the fleet snapshot). */
 export function inboxBacklog(this: HiveManager, id: string): number {
   const dir = join(this.agentDir(id), 'inbox');
-  if (!existsSync(dir)) return 0;
-  try { return readdirSync(dir).filter((f) => f.endsWith('.json')).length; } catch { return 0; }
+  if (!this.store.exists(dir)) return 0;
+  try { return this.store.readdir(dir).filter((f) => f.endsWith('.json')).length; } catch { return 0; }
 }
 
 
@@ -287,9 +361,9 @@ export function inboxOldestSecAgo(this: HiveManager, id: string, now = Date.now(
   const dir = join(this.agentDir(id), 'inbox');
   let oldest = Infinity;
   try {
-    for (const f of readdirSync(dir)) {
+    for (const f of this.store.readdir(dir)) {
       if (!f.endsWith('.json')) continue;
-      try { oldest = Math.min(oldest, statSync(join(dir, f)).mtimeMs); } catch { /* drained meanwhile */ }
+      try { oldest = Math.min(oldest, (this.store.stat(join(dir, f)) ?? { mtimeMs: Infinity }).mtimeMs); } catch { /* drained meanwhile */ }
     }
   } catch { return undefined; }
   return Number.isFinite(oldest) ? Math.max(0, Math.round((now - oldest) / 1000)) : undefined;
@@ -407,13 +481,15 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
       throw new CardContextError(`Cannot start ${meta.name} on card ${id}: its pool launch could not be recorded.`);
     }
     // The agent cannot start until the cause is dealt with, so every refusal is mailed (once).
-    const refuse = (error: string, dirty?: { path: string; count: number; deadHolder?: boolean; files?: string[]; holder?: string; branch?: string; head?: string }, hold?: boolean): never => {
+    const refuse = (error: string, dirty?: { path: string; count: number; deadHolder?: boolean; files?: string[]; holder?: string; branch?: string; head?: string }, hold?: boolean, busy?: { holder: string; path: string; branch: string }): never => {
       const why = error.replace(/\.$/, '');
       if (hold) this.cloneHolds.set(meta.id, id);
       // A dirty prior-holder worktree is a typed wait on the card, so the pool skips it until something changes.
       if (dirty?.holder && !card.dirtyWorktreeWait) {
         this.patchTask(id, { dirtyWorktreeWait: { holder: dirty.holder, path: dirty.path, branch: dirty.branch ?? '', ...(dirty.head ? { head: dirty.head } : {}), count: dirty.count, deadHolder: dirty.deadHolder === true, since: new Date().toISOString() } });
       }
+      if (busy && card.assignment === 'pool' && !card.branchHeldWait) this.patchTask(id, { branchHeldWait: { ...busy, since: new Date().toISOString() } });
+      this.lastCloneRefusal.set(meta.id, { card: id, error: why, kind: dirty ? 'dirty' : busy ? 'live' : 'held', at: new Date().toISOString() });
       this.appendLog({ kind: 'card-clone-failed', agentId: meta.id, card: id, error: why });
       const sig = dirty ? `${dirty.path}|${dirty.count}` : why;
       const key = `${meta.id}|${id}`;
@@ -458,7 +534,7 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
         liveHolder: (agentId) => this.liveHolder(agentId),
         dirtyResolution
       }));
-      if (!('cwd' in clone)) return refuse(clone.error, clone.dirty, clone.hold);
+      if (!('cwd' in clone)) return refuse(clone.error, clone.dirty, clone.hold, clone.busyHolder);
       cwd = clone.cwd;
       preparedBranch = branch;
       prior = clone.prior;
@@ -466,7 +542,8 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
       if (moved) this.patchTask(id, { testsReady: moved });
       this.spawnRefusalSeen.delete(`${meta.id}|${id}`);
       this.cloneHolds.delete(meta.id);
-      if (card.dirtyWorktreeWait || card.dirtyWorktreeResolution) this.patchTask(id, { dirtyWorktreeWait: undefined, dirtyWorktreeResolution: undefined });
+      this.lastCloneRefusal.delete(meta.id);
+      if (card.dirtyWorktreeWait || card.dirtyWorktreeResolution || card.branchHeldWait) this.patchTask(id, { dirtyWorktreeWait: undefined, dirtyWorktreeResolution: undefined, branchHeldWait: undefined });
       if (this.submoduleWarned(`${meta.id}|${id}|${cwd}`, clone.warnings ?? [])) this.appendLog({ kind: 'card-clone-submodule-warning', agentId: meta.id, card: id, warnings: clone.warnings ?? [] });
       if (clone.parked) {
         // A parked clone is clean, so a retry cannot park again: one log line and one mail.
@@ -519,6 +596,17 @@ export async function liftDirtyWaits(this: HiveManager): Promise<void> {
 }
 
 
+
+/** Ends every branch-held wait whose holder has left the branch's worktree, is no longer live, or is at rest on another card; the pool pass calls it before it plans a claim. */
+export async function liftBranchHeldWaits(this: HiveManager): Promise<void> {
+  for (const card of (this.tasks() as { tasks?: HiveTask[] }).tasks ?? []) {
+    const w = card.branchHeldWait;
+    if (!w || card.status === 'done') continue;
+    const head = await gitRun(w.path, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const live = this.liveHolder(w.holder);
+    if (branchHeldWaitEnds({ checkedOut: head.out?.trim() ?? null, live }, w.branch, String(card.id))) this.patchTask(card.id, { branchHeldWait: undefined });
+  }
+}
 
 /** A live agent as a branch holder: the card it is on now and whether it is between turns. */
 export function liveHolder(this: HiveManager, agentId: string): LiveHolder | null {
@@ -1077,8 +1165,8 @@ export function flushWritesSync(this: HiveManager): void {
 
 
 export function listMessages(this: HiveManager, dir: string): HiveMessage[] {
-  if (!existsSync(dir)) return [];
-  return readdirSync(dir)
+  if (!this.store.exists(dir)) return [];
+  return this.store.readdir(dir)
     .filter((f) => f.endsWith('.json'))
     .sort()
     .map((f) => this.readMessageFile(join(dir, f)))

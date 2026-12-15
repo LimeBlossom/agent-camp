@@ -277,3 +277,62 @@ test('mergePreflightAsync on a branch with no worktree checks a snapshot without
   assert.deepEqual(calls, [], listed(calls));
   assert.equal(result.verdict, 'pass', JSON.stringify(result.checks));
 });
+
+// Card 931 send-back: the suite-landing state the router settles and sweeps reads no git in place.
+/** Runs fn as one armed router step (the trap catches any sync child it starts). */
+function armedStep(trap, fn) {
+  trap.arm();
+  try { return fn(); } catch { /* the trap's record is the assertion */ } finally { trap.disarm(); }
+}
+
+test('a re-queued Camp suite done with a kept queue place settles with no sync child process', async (t) => {
+  const repos = makeRepos(t);
+  const { hive } = await setupFloor(t, repos, { done: false });
+  const head = git('-C', repos.repo, 'rev-parse', `refs/heads/${BRANCH}`);
+  const rebased = git('-C', repos.wt, 'commit-tree', `${head}^{tree}`, '-p', head, '-m', 'rebased by the job');
+  const full = path.join(hive.root(), 'agents', 'w1', 'outbox', 'done-1.json');
+  const seqKey = `${repos.repo}\0${TARGET}\0${BRANCH}`;
+  hive.campSuiteSeqByBranch.set(seqKey, { seq: 1, cardId: 'c', head });
+  hive.suiteLandingWait(full, { gtLane: false, repo: repos.repo, target: TARGET, branch: BRANCH, cardId: 'c', head });
+  const trap = syncChildTrap(t);
+
+  // As hiveRouting does for a job result that re-queues the done: the instruction's candidate is the head the next job tests.
+  armedStep(trap, () => hive.settleSuiteLanding(full, 'requeued', rebased));
+
+  assert.deepEqual(trap.calls, [], listed(trap.calls));
+  assert.equal(hive.campSuiteSeqByBranch.get(seqKey)?.head, rebased, 'the queue place follows the head the next job tests');
+});
+
+test('the routeOnce sweep reads a review hold head with no sync child process', async (t) => {
+  const repos = makeRepos(t);
+  const { hive } = await setupFloor(t, repos, { done: false });
+  let released = '';
+  const timer = setTimeout(() => {}, 60_000);
+  t.after(() => clearTimeout(timer));
+  hive.batchReviewHolds.set(`c\0${BRANCH}`, { cardId: 'c', branch: BRANCH, head: 'f'.repeat(40), repo: repos.repo, gtLane: false, resolve: () => { released = 'yes'; }, timer, token: 1 });
+  const trap = syncChildTrap(t);
+
+  // The head read runs async: a later pass sees the moved head and releases the hold.
+  await pumpRouter(hive, trap, () => released === 'yes');
+
+  assert.deepEqual(trap.calls, [], listed(trap.calls));
+  assert.equal(released, 'yes', 'a hold whose branch head moved is released');
+});
+
+test('a replayed done with saved-green head rows queues with no sync child process', async (t) => {
+  const repos = makeRepos(t);
+  const { hive } = await setupFloor(t, repos, { done: false });
+  const head = git('-C', repos.repo, 'rev-parse', `refs/heads/${BRANCH}`);
+  const base = git('-C', repos.repo, 'rev-parse', `refs/heads/${TARGET}`);
+  hive.loadSavedGreenSuites = () => ({ [`${repos.repo}\0${base}\0${head}`]: { line: '# pass 1', at: new Date().toISOString(), candidate: head, branch: BRANCH, cardId: 'c' } });
+  const plan = { repo: repos.repo, target: TARGET, branch: BRANCH, worktree: repos.wt, base, candidate: head };
+  let checked = false;
+  const trap = syncChildTrap(t);
+
+  armedStep(trap, () => hive.queueCampSuite(plan, () => true, () => { checked = true; return undefined; }, undefined, { cardId: 'c', replay: true }));
+  const end = Date.now() + ROUTE_CEILING_MS;
+  while (!checked && !hive.campSuiteJobs.length && Date.now() < end) await sleep(PUMP_MS);
+
+  assert.deepEqual(trap.calls, [], listed(trap.calls));
+  assert.ok(checked || hive.campSuiteJobs.length > 0, 'the saved-green check answered after the routing step');
+});

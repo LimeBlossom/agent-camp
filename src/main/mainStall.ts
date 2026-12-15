@@ -1,6 +1,6 @@
 // Stall ladder, backlog and Camp failure cards (split out of index.ts by card 4500)
 import { agentStamp } from './agentTime';
-import { ipcMain, app, shell, BrowserWindow, dialog, clipboard } from 'electron';
+import { ipcMain, app, shell, BrowserWindow, dialog, clipboard } from './electronBridge';
 import { type RestartResult, finishCampShutdown, type WatchdogRequest, type PreparedWatchdog } from './campRestart';
 import { maintenanceReasons } from './restartPending';
 import { campBuildLocked, campActivityHolders } from './campActivity';
@@ -40,6 +40,11 @@ import { writeHandoff } from './mainLimits';
 import { campBuildQueue, nudgeWorker, stopEphemeralWorkerWatcher } from './mainServices';
 import { sendTodoNudge } from './mainNudges';
 import { agentSdkWorker } from './mainBrokers';
+import { type QuitVia, createCampQuit } from './campQuit';
+import { createCloseDrain, drainBatchGate } from './closeDrain';
+import { createQuitWatchdog } from './quitWatchdog';
+import { drainForExternalRestart } from './campExternalRestart';
+import { DRAIN_GATE_CAP_MS } from './restartResume';
 
 // ─── IPC: model catalog (runtime data, re-read per picker open) ─────────────
 /** Each distinct catalog error is logged once, not on every picker open. */
@@ -300,9 +305,13 @@ export function installStall(): void {
   ipcMain.handle('history:search', (_evt, query: unknown, limit: unknown) =>
     persist.searchHistory(typeof query === 'string' ? query : '', typeof limit === 'number' ? limit : undefined));
   ipcMain.handle('app:confirmClose', () => {
+    // Card 857: the close waits for the in-flight batch gate with the lanes held; a second confirm, or one during a
+    // restart drain, quits at once. confirm() decides before the restart's hold is cancelled below.
+    const closed = closeDrain.confirm();
     cancelCampShutdown();
     closingTime.cancel(); // a hard quit overrides a wrap-up in progress
-    teardownAndQuit();
+    // Not awaited: the modal stays open, so a second confirm can quit at once while the gate drains.
+    void closed.then((r) => { if (!r.ok) console.error('[quit] close drain:', r.error); });
   });
   ipcMain.handle('app:cancelClose', () => {
     // The modal closes on the renderer side. The one thing main owes anybody here
@@ -310,6 +319,7 @@ export function installStall(): void {
     // been called off, and whoever is waiting on it needs to hear that rather than
     // sit disabled forever waiting for a process that is not going to die.
     abortPendingRestart();
+    closeDrain.dismiss();
   });
 
   // Open a new floor (independent office window). Gated by the multiWindow flag
@@ -326,7 +336,10 @@ export function installStall(): void {
     // sessions that ended with a hard quit — never archived, never able to ACK.
     () => [...new Set(ptyToAgent.values())],
     () => liveWebContents(),
-    () => { setTimeout(finishClosingTime, liveTimings().closingTeardownGraceMs); },
+    () => {
+      // Cancel from the dialog's closing phase clears "concluded": then do not quit.
+      setTimeout(() => { if (closingTime.isConcluded()) finishClosingTime(); }, liveTimings().closingTeardownGraceMs);
+    },
     // #7C.2 steering — the graceful interrupt that reaches deeply busy agents
     // at their next hook boundary instead of waiting for a Stop.
     control,
@@ -363,7 +376,24 @@ export function installStall(): void {
 // ─── IPC: quit confirmation ─────────────────────────────────────────────────
 /** Tear the harness down and quit. Shared by the hard "kill all & quit" path
  *  and the closing-time conclusion (after the god confirmed the floor saved). */
-export function teardownAndQuit(): void {
+export function teardownAndQuit(via: QuitVia): void {
+  hive.quitting = true;
+  quitWatchdog.arm();
+  campQuit(via);
+}
+
+const quitWatchdog = createQuitWatchdog({ exit: (code) => app.exit(code) });
+const campQuit = createCampQuit({ log: (e) => hive.appendLog(e), teardown: () => teardownNow() });
+
+/** Card 857: a confirmed close holds the merge lanes and waits for the in-flight batch gate before it quits. */
+const closeDrain = createCloseDrain({
+  hive: { get gateDrainHolds() { return hive.gateDrainHolds; }, holdGateDrain: (o) => hive.holdGateDrain(o), releaseGateDrain: (o) => hive.releaseGateDrain(o) },
+  drain: (requestedAtMs, isCancelled) => drainBatchGate(requestedAtMs, isCancelled, () => hive.batchGateRun),
+  quit: (via) => (via === 'close' ? teardownAndQuit('close') : teardownAndQuit('close-now')),
+  setQuitting: (quitting) => { hive.quitting = quitting; }
+});
+
+function teardownNow(): void {
   setAllowQuit(true);
   configWatcher?.close();
   rosterWatcher?.close();
@@ -397,16 +427,27 @@ export function parkExternalRestartAgents(ids: string[]): void {
   hive.flushWritesSync();
 }
 
-export function quitForExternalRestart(): void {
+export async function quitForExternalRestart(request: { token: string }): Promise<void> {
   if (externalRestartQuitting || allowQuit) return;
   setExternalRestartQuitting(true);
   setAllowQuit(true);
+  try { cancelCampShutdown(); } catch (error) { console.error('[camp-restart] cancel shutdown:', error); }
+  await drainForExternalRestart({
+    token: request.token,
+    capMs: DRAIN_GATE_CAP_MS,
+    hold: () => hive.holdGateDrain('restart'),
+    drain: () => drainBatchGate(Date.now(), () => false, () => hive.batchGateRun),
+    log: (row) => hive.appendLog(row),
+    quit: parkAndQuitForExternalRestart
+  }).catch((error) => console.error('[camp-restart] drain:', error));
+}
+
+function parkAndQuitForExternalRestart(): void {
   try {
-    cancelCampShutdown();
     const sdkIds = Object.keys(hive.registry().agents).filter((id) => agentSdkWorker.isActive(id));
     parkExternalRestartAgents([...new Set([...ptyToAgent.values(), ...sdkIds])]);
     for (const id of ptyToAgent.keys()) teardownPty(id, { dormant: true, caller: 'teardown-dormant:external-restart', reason: 'parked for an external restart' });
-    teardownAndQuit();
+    teardownAndQuit('external-restart');
   } catch (error) {
     // The replacement can recover the floor from the request on disk.
     console.error('[camp-restart] headless quit:', error);
@@ -489,7 +530,7 @@ export function cancelCampShutdown(): void {
 
 export function finishClosingTime(): void {
   const shutdown = campShutdown;
-  if (!shutdown) { if (!allowQuit) teardownAndQuit(); return; }
+  if (!shutdown) { if (!allowQuit) teardownAndQuit('close'); return; }
   void finishCampShutdown(shutdown, () => campShutdown === shutdown, (error) => {
     cancelCampShutdown();
     closingTime.cancel(true);

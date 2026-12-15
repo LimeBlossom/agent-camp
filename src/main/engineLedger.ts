@@ -4,7 +4,7 @@
  * it; index.ts writes the result to engine-ledger-summary.md and the workers tab shows it.
  */
 
-import { ENGINE_FULL_PERCENT } from './engineChoice';
+import { ENGINE_FULL_PERCENT, KIND_ENGINES, defaultEnginesForKind } from './engineChoice';
 
 export interface EngineLedgerRow {
   /** Engine label: provider, model when set, whether the ladder or a name picked it, and
@@ -18,7 +18,7 @@ export interface EngineLedgerRow {
   medianMinutes: number | null;
 }
 
-interface Start { ts: number; workerId: string; provider?: string; model?: string; chosenBy?: string; difficulty?: string; effort?: string }
+interface Start { ts: number; workerId: string; provider?: string; model?: string; chosenBy?: string; difficulty?: string; effort?: string; workKind?: string }
 interface End { workerId: string; outcome?: string; durationMs?: number }
 
 /** Per-engine rows for workers started at or after `sinceMs`, most-used engine first. */
@@ -118,7 +118,7 @@ export function engineLedgerAsk(text: string, nowMs: number, input: EngineLedger
   const week = summarizeLedger(text, nowMs - WEEK_MS);
   if (!week.length) return { action: 'result', questionMd: 'No temporary workers ran this week.' };
   const table = ledgerTable(week);
-  const standout = standsOut(week, input);
+  const standout = standsOut(week, input, walkedCodeOrder(text, nowMs - WEEK_MS));
   if (!standout) return { action: 'result', questionMd: `**Nothing stands out.**\n\n${table}` };
   return {
     action: 'decision',
@@ -127,12 +127,13 @@ export function engineLedgerAsk(text: string, nowMs: number, input: EngineLedger
   };
 }
 
-function standsOut(week: readonly EngineLedgerRow[], input: EngineLedgerAskInput): string | null {
+function standsOut(week: readonly EngineLedgerRow[], input: EngineLedgerAskInput, codeOrderUsed: boolean): string | null {
   for (const r of week) {
     const reaped = Object.entries(r.outcomes).filter(([o]) => o.startsWith('reaped')).reduce((n, [, c]) => n + c, 0);
     if (r.runs >= REAPED_MIN_RUNS && reaped / r.runs >= REAPED_SHARE) return `${r.engine}: ${reaped} of ${r.runs} workers were reaped this week.`;
   }
-  for (const l of input.ladder ?? []) {
+  // input.ladder is the code order: a week whose workers all named an engine or walked an art order says nothing about it (card loj9i6).
+  for (const l of codeOrderUsed ? input.ladder ?? [] : []) {
     const e = typeof l === 'string' ? { id: l } : l;
     const runs = week.filter((r) => rowIsEngine(r.engine, e)).reduce((n, r) => n + r.runs, 0);
     if (!runs) return `${e.id} is in the default order but ran no workers this week.`;
@@ -142,6 +143,20 @@ function standsOut(week: readonly EngineLedgerRow[], input: EngineLedgerAskInput
     if (typeof pct === 'number' && pct >= ENGINE_FULL_PERCENT) return `${id} is at ${Math.round(pct)}% of its usage now.`;
   }
   return null;
+}
+
+/** Whether a worker started at or after `sinceMs` was picked by walking the code kind's engine order.
+ *  A start without workKind predates the field and counts as code, the default kind. */
+function walkedCodeOrder(text: string, sinceMs: number): boolean {
+  const code = KIND_ENGINES.code.join();
+  for (const line of text.split('\n')) {
+    if (!line.trim()) continue;
+    let e: { kind?: string } & Start;
+    try { e = JSON.parse(line); } catch { continue; }
+    if (e.kind === 'start' && typeof e.ts === 'number' && e.ts >= sinceMs && e.chosenBy === 'ladder'
+      && defaultEnginesForKind(e.workKind).join() === code) return true;
+  }
+  return false;
 }
 
 /** A row's label starts with its provider and carries "(model)" when the start named one. */

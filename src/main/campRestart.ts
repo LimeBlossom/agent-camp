@@ -107,7 +107,13 @@ interface RestartOptions {
   getBlockers: () => string[];
   startWatchdog: (request: WatchdogRequest) => PreparedWatchdog | Promise<PreparedWatchdog>;
   weeklyModelCheck?: boolean;
-  teardownAndQuit: () => void;
+  teardownAndQuit: (via: 'restart') => void;
+  /** Card 857: holds the merge lane from before the drain until the quit, so no gate starts that the quit would kill. */
+  holdGate?: () => void;
+  /** Releases the lane hold when the restart is cancelled or fails; a quit never releases it. */
+  releaseGate?: () => void;
+  /** Marks Camp quitting, so a gate killed by the quit leaves no saved verdict; cleared again if the quit throws. */
+  setQuitting?: (quitting: boolean) => void;
   beginShutdown?: (complete: () => Promise<Result>, cancel: () => void) => Result;
 }
 
@@ -178,13 +184,26 @@ export class CampRestartController {
     this.pending = true;
     const requestedAtMs = Date.now();
     let cancelled = false;
-    const cancel = () => { cancelled = true; this.pending = false; };
+    let quitting = false;
+    const cancel = () => {
+      cancelled = true;
+      this.pending = false;
+      // Once the quit has run, the lane stays held: the process is going away.
+      if (!quitting) opts.releaseGate?.();
+    };
     const complete = async (): Promise<Result> => {
       let watchdog: PreparedWatchdog | undefined;
       try {
+        // The hold starts on the next turn of the event loop, so a job whose lane link already fired still starts;
+        // every link after it waits until the quit or the release.
+        if (opts.holdGate) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (cancelled) return { ok: false, error: 'Camp restart cancelled.' };
+          opts.holdGate();
+        }
         if (opts.drain) {
           await opts.drain(requestedAtMs, () => cancelled);
-          if (cancelled) return { ok: false, error: 'Camp restart cancelled.' };
+          if (cancelled) { opts.releaseGate?.(); return { ok: false, error: 'Camp restart cancelled.' }; }
         }
         const { target, rollback } = resolveImages(opts.installDir, oldSha);
         const token = randomUUID();
@@ -200,6 +219,7 @@ export class CampRestartController {
         });
         if (cancelled) {
           watchdog.cancel();
+          opts.releaseGate?.();
           return { ok: false, error: 'Camp restart cancelled.' };
         }
         try {
@@ -208,10 +228,13 @@ export class CampRestartController {
           console.error('[restart] resume record:', error);
         }
         watchdog.arm();
-        opts.teardownAndQuit();
+        quitting = true;
+        opts.setQuitting?.(true);
+        opts.teardownAndQuit('restart');
         return { ok: true };
       } catch (error) {
         watchdog?.cancel();
+        if (quitting) { quitting = false; opts.setQuitting?.(false); }
         cancel();
         return { ok: false, error: String(error) };
       }

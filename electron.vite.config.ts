@@ -59,6 +59,10 @@ export default defineConfig({
       commonjsOptions: { include: [/node_modules/, /reviewVerdictRules\.cjs$/] },
       rollupOptions: {
         output: {
+          // index and hiveHost (card task-20261213-hive-utility-process) share most of main, so rollup moves it out of
+          // index.js into shared chunks. Keep every chunk beside index.js: their __dirname paths (sidecar .cjs files,
+          // MCP server entries, ../preload, ../renderer) were written for out/main.
+          chunkFileNames: '[name]-[hash].js',
           manualChunks(id) {
             // The watchdog runs under ELECTRON_RUN_AS_NODE. Keep its shared
             // code out of chunks that load Electron's application APIs.
@@ -67,6 +71,8 @@ export default defineConfig({
         },
         input: {
           index: resolve(__dirname, 'src/main/index.ts'),
+          // The hive backend's utilityProcess (card task-20261213-hive-utility-process).
+          hiveHost: resolve(__dirname, 'src/main/hiveHost.ts'),
           // The Boss's camp-tools MCP server: a separate process, so its own entry.
           campMcpServer: resolve(__dirname, 'src/main/campMcpServer.ts'),
           campRestartWatchdog: resolve(__dirname, 'src/main/campRestartWatchdog.ts'),

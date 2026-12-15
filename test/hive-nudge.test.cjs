@@ -68,7 +68,7 @@ test('a nudge with no ids is still a well-formed nudge', () => {
   assert.doesNotMatch(text, /at least:/);
 });
 
-test('the boss is told to escalate to the human, never to message god (itself)', () => {
+test('the boss nudge never says to message god, the worker nudge never names god, and isInboxNudge matches the boss nudge', () => {
   const boss = inboxNudgeText(['msg-1'], 'boss');
   assert.doesNotMatch(boss, /message (the Boss|god)/i);
   assert.doesNotMatch(inboxNudgeText(['msg-1']), /god/);
@@ -77,7 +77,7 @@ test('the boss is told to escalate to the human, never to message god (itself)',
 
 test('the Boss compact resume is a work-start prompt: delivered normally, dropped at closing time', () => {
   const { bossCompactResumeText, isWorkStartPrompt, nudgeForWakeMode } = loadTs('src/shared/hiveNudge.ts');
-  const text = bossCompactResumeText('/hive/agents/god');
+  const text = bossCompactResumeText('/hive/agents/god', '');
   assert.match(text, /\/hive\/agents\/god\/my-tasks\.md/);
   assert.equal(isWorkStartPrompt(text), true);
   assert.equal(isInboxNudge(text), false);

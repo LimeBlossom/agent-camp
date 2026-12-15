@@ -6,7 +6,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { HiveMessage } from './hive';
-import { PROPOSAL_WHEN } from './proposalWhen';
 import { TASK_PRIORITIES } from '../shared/taskPriority';
 
 export type DropFolderMode = 'count' | 'perFile';
@@ -95,7 +94,7 @@ export const DEFAULT_DROP_FOLDERS: readonly DropFolderConfig[] = [
       'A Claude session outside the hive proposes a card. Create it with create_card (you pick the assignee), fold it into an existing card, or drop it. Nothing replies to the proposer.',
       '',
       'Project: {{project}}',
-      'Timing: {{when}}. When it is "backlog", create the card with fromProposal "{{filename}}" and the harness shelves it in the Backlog itself.',
+      'Proposal file: {{filename}}',
       'Suggested priority: {{priority}}',
       'From session in: {{source}}',
       '',
@@ -105,7 +104,7 @@ export const DEFAULT_DROP_FOLDERS: readonly DropFolderConfig[] = [
     mode: 'perFile',
     fileField: 'proposalFile',
     requireFields: ['title', 'description'],
-    valueSets: { when: PROPOSAL_WHEN, priority: TASK_PRIORITIES },
+    valueSets: { priority: TASK_PRIORITIES },
     pauseDuringClosingTime: true,
     act: 'propose'
   }

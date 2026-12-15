@@ -189,8 +189,8 @@ test('classifyHook: idle-waiting shapes are idle, other events are null', () => 
   assert.equal(classifyHook('UserPromptSubmit', undefined), null);
 });
 
-test('the nudge text matches the renderer guardrail exactly', () => {
-  // If the renderer's nudge wording ever changes, update WORKER_WAKE_NUDGE to match.
-  assert.equal(WORKER_WAKE_NUDGE.length < 160, true, 'short nudge, rules live in the protocol');
-  assert.match(WORKER_WAKE_NUDGE, /read your inbox/i);
+test('the wake nudge is exactly the worker inbox nudge text', () => {
+  const { inboxNudgeText } = loadTs('src/shared/hiveNudge.ts');
+  assert.equal(WORKER_WAKE_NUDGE, inboxNudgeText([]));
+  assert.equal(WORKER_WAKE_NUDGE.length < 160, true, 'short nudge, rules live in the session prompt');
 });

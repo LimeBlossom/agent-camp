@@ -131,7 +131,7 @@ test('a repeated identical no-code done after an accept at no code opens no new 
   f.report(f.accept());
   await waitFor(() => (f.card().reviewHistory || []).length === 1, 'the accept recorded');
   // The close did not stick (refused or reopened): the card is open again and the worker re-sends the same done.
-  f.hive.writeTasks(f.ledger().map((c) => (c.id === ID ? { ...c, status: 'doing', review: undefined } : c)));
+  f.hive.writeTasks(f.ledger().map((c) => (c.id === ID ? { ...c, status: 'doing', assignee: 'w1', review: undefined } : c)));
   const before = f.reviewCards().length;
   for (let i = 0; i < 3; i++) f.done();
   await sleep(1500);
@@ -145,7 +145,7 @@ test('a no-code done with different text after an accept still opens a review', 
   await f.waitReview();
   f.report(f.accept());
   await waitFor(() => (f.card().reviewHistory || []).length === 1, 'the accept recorded');
-  f.hive.writeTasks(f.ledger().map((c) => (c.id === ID ? { ...c, status: 'doing', review: undefined } : c)));
+  f.hive.writeTasks(f.ledger().map((c) => (c.id === ID ? { ...c, status: 'doing', assignee: 'w1', review: undefined } : c)));
   const before = f.reviewCards().length;
   f.hive.routeOnce();
   const dir = path.join(f.home, 'hive', 'agents', 'w1', 'outbox');

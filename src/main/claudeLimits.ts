@@ -15,7 +15,7 @@
  * `claude /usage` on demand as a fallback.
  * The limits are account-wide. With none of these sources the chip stays hidden.
  */
-import { app, ipcMain } from 'electron';
+import { app, ipcMain } from './electronBridge';
 import { spawn } from 'node:child_process';
 import { linkSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
@@ -534,7 +534,9 @@ export function readClaudeLimits(now = Date.now(), maxAgeMs = CLAUDE_LIMITS_STAL
   const endpointFresh = !!endpoint && !isClaudeLimitsStale(endpoint, now, maxAgeMs);
   // Usage only rises inside a window, so a reading written before the endpoint's cannot truthfully sit above it:
   // a weekly reset can keep the window end, and a session file from before it would be held forever.
-  const pool = endpoint ? files.filter((l) => l === endpoint || l.updatedAt > endpoint.updatedAt) : files;
+  const pool = endpoint
+    ? files.filter((l) => l === endpoint || l.updatedAt > endpoint.updatedAt)
+    : files.filter((l) => l === newest || !isClaudeLimitsStale(l, now, maxAgeMs));
   const fiveHour = endpointWinsReset(holdWindowHigh(newest, fromEndpoint, pool, (l) => l.fiveHour), endpoint?.fiveHour, endpointFresh);
   const sevenDay = endpointWinsReset(holdWindowHigh(newest, fromEndpoint, pool, (l) => l.sevenDay), endpoint?.sevenDay, endpointFresh);
   // A stale endpoint cannot arbitrate: after a reset it is the truth, after real growth it is old.

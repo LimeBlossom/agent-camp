@@ -47,6 +47,7 @@ function rig(over = {}) {
     timeoutMs: () => s.timeout,
     agent: (id) => s.agents[id] ?? null,
     card: (id) => s.cards[id] ?? null,
+    tell: () => {},
     writeHandoff: async (id) => { s.order.push('handoff'); s.handoffs.push(id); if (s.handoffImpl) await s.handoffImpl(id); },
     postAsk: (cardId, q) => { s.order.push('ask'); s.asks.push({ cardId, q }); return s.askOk; },
     settle: (cardId, q, note) => { s.settled.push({ cardId, q, note }); },
@@ -305,12 +306,14 @@ test('card 1183: an old-head signal ending late does not lift the hold the new h
   assert.equal(s.released, undefined, 'the new head hold survives the old release');
 });
 
-test('card 1183: non-live assignee gets no restart and no leftover key', async () => {
+test('card 1183 (card 863): non-live assignee gets no restart, settles, and leaves no key', async () => {
   const { s, cp } = rig();
+  s.cards.c2 = { id: 'c2', assignee: 'charmander' };
   s.agents.charmander.live = false;
   assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, false);
+  assert.equal(s.fresh.length, 0);
   s.agents.charmander.live = true;
-  assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, true, 'no stale key from the ineligible signal');
+  assert.equal((await cp.onSignal('charmander', 'c2', READY)).fired, true, 'no stale key from the not-live signal');
 });
 
 test('card 1183: a hold that throws partway releases the mail and leaves no stale key', async () => {
@@ -488,7 +491,7 @@ test('card 1183: a checkpoint settled for the current assignee still settles the
 
 test('card 1183: settleTestsCheckpoint records the assignee it settled for', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
-  assert.match(src, /testsCheckpoint: \{ state: 'done', askedAt: now, resolvedAt: now, \.\.\.\(card\.assignee \? \{ assignee: card\.assignee \} : \{\}\) \}/);
+  assert.match(src, /testsCheckpoint: \{ state: 'done', askedAt: now, resolvedAt: now, (?:outcome: [^\n]*?, )?\.\.\.\(card\.assignee \? \{ assignee: card\.assignee \} : \{\}\) \}/);
 });
 
 test('card 1183: a card reassigned during freshRestart is already settled and restarted for the old assignee, and its mail is released', async () => {

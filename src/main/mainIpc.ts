@@ -1,5 +1,6 @@
 // IPC handlers: pty, credits, hive and phone server (split out of index.ts by card 4500)
-import { app, ipcMain, shell, nativeImage, Notification, globalShortcut } from 'electron';
+import { app, ipcMain, shell, nativeImage, Notification, globalShortcut, inHiveHost, campPid, campArgv } from './electronBridge';
+import { rpc } from './hostElectron';
 import { migratedSnipHotkey, SNIP_DEFAULTS_VERSION, snipHotkeyOf } from '../shared/snip';
 import { readCinnamonBindings } from './cinnamonKeys';
 import { createSnipHotkey } from './snipHotkey';
@@ -43,7 +44,7 @@ import { type CurrentStep, currentStep } from '../shared/cardSteps';
 import { formatAgentUsage7d } from '../shared/usageFormat';
 import { type ExhaustionMap, noteExhaustion, spentUntil } from './providerLimits';
 import { ledgerSummaryMarkdown, summarizeLedger } from './engineLedger';
-import { type HarnessConfig, readConfig, writeConfig, configPath, setAgentTokenCap, ensureHarnessHome } from './config';
+import { type HarnessConfig, readConfig, writeConfig, configPath, setAgentTokenCap, setAgentAutoCompactAt, ensureHarnessHome } from './config';
 import { expandTilde, listDir, readFileText, readFileBinary, writeFileText, statAbs } from './fs';
 import { isRepo, mainRepoRoot, getBranch, getStatus, getLog, getBranches, getAheadBehind, getDiff, getLogGraph, getCommitFiles, getFileAtRev, compareRefs, listWorktrees, checkoutRef } from './git';
 import { createAgentJobManager } from './agentJobs';
@@ -182,6 +183,9 @@ export function installIpc(): void {
       return { ok: false, error: `Agent SDK enrollment failed: ${e instanceof Error ? e.message : String(e)}. No subscription worker was started.` };
     }
   });
+  ipcMain.handle('config:setAgentAutoCompactAt', (_evt, agentId: unknown, tokens: unknown) =>
+    setAgentAutoCompactAt(agentId, tokens)
+  );
   ipcMain.handle('config:setAgentTokenCap', (_evt, agentId: unknown, tokenCap: unknown) =>
     setAgentTokenCap(agentId, tokenCap)
   );
@@ -265,7 +269,7 @@ export function installIpc(): void {
     setAllowQuit(true);
     writeConfig({ harnessHome: newHome });
     try { ptyManager.killAll(); } catch (e) { console.error('[changeHome] killAll:', e); }
-    relaunchCamp({ appImage: process.env.APPIMAGE, args: process.argv.slice(1), pid: process.pid, app, launchAfterExit: launchAppImageAfterExit });
+    relaunchCamp({ appImage: process.env.APPIMAGE, args: campArgv, pid: campPid, app, launchAfterExit: launchAppImageAfterExit });
     app.exit(0);
     return { ok: true as const }; // unreachable (process exits) — typed for the renderer
   });
@@ -447,8 +451,7 @@ export function installIpc(): void {
   // round trip at boot, in exchange for the roster being correct on first paint
   // instead of flashing an empty floor and then filling in.
   // (`roster` itself is constructed earlier, beside the hook server.)
-  ipcMain.on('roster:readSync', (evt) => { evt.returnValue = roster.read(); });
-  ipcMain.on('config:homeSync', (evt) => { evt.returnValue = readConfig().harnessHome ?? null; });
+  // roster:readSync and config:homeSync live in mainLocalIpc (they must answer while the hive host is busy).
   ipcMain.handle('roster:read', () => roster.read());
   ipcMain.handle('feedback:list', () => feedbackForDesktop());
   ipcMain.handle('feedback:send', (_evt, reportId: unknown, agentId: unknown, note: unknown) =>
@@ -501,6 +504,7 @@ export function installIpc(): void {
   ipcMain.handle('hive:tasksSince', (_evt, knownVersion: unknown) => hive.tasksSince(knownVersion));
   /** Each live session's card (the model pick's card), for the floor's "working on" strip (card 2273). */
   ipcMain.handle('hive:sessionCards', () => liveSessionCardMap());
+  ipcMain.handle('hive:mergeProgress', () => hive.mergeProgress());
   agentJobManager = createAgentJobManager({
     liveRoots: () => {
       const roots = new Map<string, number>();
@@ -804,6 +808,7 @@ export function ensurePhoneServer(): void {
     state: phoneState,
     activity: (id) => ({ actionSince: actionSince(id), lastOutputAt: ptyManager.lastOutputAt(phonePty(id)) }),
     sessionCard: (id) => liveSessionCard(id),
+    mergeProgress: () => hive.mergeProgress(),
     transcript: (id) => ptyManager.scrollback(phonePty(id)),
     sdk: () => sdkStateSnapshot(sdkEnrolledNow(), agentSdkScheduler, Date.now(), SDK_WAKE_STALL_MS),
     transcriptGeometry: (id) => ptyManager.geometry(phonePty(id)),
@@ -1130,8 +1135,8 @@ export function installIpc2(): void {
   });
   snipHotkey = createSnipHotkey(globalShortcut, snipLog);
   snipSession = createSnipSession(snipSessionDeps(
-    createSnipWindows({ rendererUrl: isDev ? process.env.ELECTRON_RENDERER_URL : undefined, log: snipLog }),
-    () => snipContextDeps(process.pid, app.getPath('home'), app.getPath('userData'), hive.root()),
+    inHiveHost ? hostSnipWindows() : createSnipWindows({ rendererUrl: isDev ? process.env.ELECTRON_RENDERER_URL : undefined, log: snipLog }),
+    () => snipContextDeps(campPid, app.getPath('home'), app.getPath('userData'), hive.root()),
     (input) => fileSnipCard(hive, input, { to: getMessageRoute('snip', readConfig(), isKnownAgent) }),
     snipLog
   ));
@@ -1267,6 +1272,16 @@ export function notifySnipOutcome(out: SnipOutcome): void {
   try {
     new Notification({ title: brandTitle(), body: out.status === 'filed' ? `Snip filed as ${out.cardId}` : `Snip not filed: ${out.error}` }).show();
   } catch { /* the log already has it */ }
+}
+/** Hive host: the snip overlay and note windows live in main (mainShell.ts answers these RPCs). */
+function hostSnipWindows(): ReturnType<typeof createSnipWindows> {
+  return {
+    pickRegion: async () => {
+      const r = await rpc('snip', 'pickRegion') as { png: Uint8Array } | null;
+      return r ? { ...r, png: Buffer.from(r.png) } : null;
+    },
+    askNote: (png: Buffer, context: unknown) => rpc('snip', 'askNote', [png, context]),
+  } as unknown as ReturnType<typeof createSnipWindows>;
 }
 export let snipHotkey!: ReturnType<typeof createSnipHotkey>;
 export let snipSession!: ReturnType<typeof createSnipSession>;

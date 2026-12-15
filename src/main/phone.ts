@@ -24,6 +24,7 @@ import { extensionOf, isImagePath } from '../shared/imageTypes';
 import { humanAnswerBody } from '../shared/dormantWake';
 import { PHONE_PAGE, brandPhonePage } from './phonePage';
 import { restartPendingStatus } from '../shared/restartPendingStatus';
+import type { MergeProgressSnapshot } from '../shared/mergeProgress';
 import type { RestartPendingKind, RestartPendingState } from './restartPending';
 import { brandTitle } from './themePacks';
 import { DEFAULT_TASKS_VIEW, POOL_ASSIGNEE, loadTasksView, viewTasks, waitingOn, type TasksView, type WaitingOn } from '../shared/tasksFilter';
@@ -84,6 +85,8 @@ type PhoneModelChoices = { current: PhoneModelChoice; choices: PhoneModelChoice[
 export interface PhoneDeps {
   /** The card an agent's live session was started on, the floor's "working on" card (card 2273). */
   sessionCard?: (agentId: string) => string | undefined;
+  /** The merge queue's progress per lane (HiveManager.mergeProgress); unset shows none. */
+  mergeProgress?: () => MergeProgressSnapshot;
   /** Stamps every unseen result seen (the Results tab on open); returns how many. */
   markResultsSeen?: () => number;
   /** Per-agent live activity timing; unset leaves the fields null. */
@@ -396,7 +399,8 @@ export function phoneSnapshot(deps: PhoneDeps, build: string, view: TasksView = 
   const results = resultsFeed(tasks);
   const projects = deps.projects && deps.addTask ? [...deps.projects()] : [];
   const restartPending = restartPendingView(deps.restartPending?.() ?? null);
-  return { agents, dormant, asks, results, board: panel.board, boardTotal: panel.boardTotal, taskOptions: panel.taskOptions, backlog, projects, live: !!st, limits, feedback, build, restartPending };
+  const mergeProgress = deps.mergeProgress?.().lanes ?? [];
+  return { mergeProgress, agents, dormant, asks, results, board: panel.board, boardTotal: panel.boardTotal, taskOptions: panel.taskOptions, backlog, projects, live: !!st, limits, feedback, build, restartPending };
 }
 
 async function backlogCard(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean; error?: string }> {

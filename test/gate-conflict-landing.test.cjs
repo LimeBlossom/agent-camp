@@ -148,7 +148,10 @@ for (const withReviewer of [false, true]) {
     assert.equal((f.card().merges ?? []).length, 0);
     assert.equal(git('-C', f.wt, 'rev-parse', 'HEAD'), f.original);
     assert.equal(cardBranchIntegrated(f.card(), { repos: { Camp: f.repo } }), false);
-    const mail = f.hive.inbox('w1').map((m) => m.subject + '\n' + m.body).join('\n') + JSON.stringify(f.card().notes ?? '') + f.logText();
+    const mailText = () => f.hive.inbox('w1').map((m) => m.subject + '\n' + m.body).join('\n') + JSON.stringify(f.card().notes ?? '') + f.logText();
+    // The send-back is routed after the suite-finished log line, so a loaded suite run can read the mail before it lands.
+    await waitFor(() => /Could not rebase w1\/feature onto lime\/local/.test(mailText()) && /drops the target line/.test(mailText()));
+    const mail = mailText();
     assert.match(mail, /Could not rebase w1\/feature onto lime\/local/);
     assert.match(mail, /drops the target line/);
   });

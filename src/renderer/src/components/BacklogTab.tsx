@@ -8,6 +8,7 @@ import { useRtl } from '@/i18n/useDirection';
 import { type HiveTask, openQuestion } from './TasksKanban';
 import { CardHeader, dependentsTree, parse, ProjectFilter, StuckList, useCardFiles, useProjectFilter } from './AskMeTab';
 import {
+  buildBacklogEditPatch,
   isBacklogged,
   MAX_BACKLOG_DETAILS,
   MAX_BACKLOG_TITLE,
@@ -52,6 +53,9 @@ export function BacklogTab() {
   const [chosenProject, setChosenProject] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [formError, setFormError] = useState<BacklogAddError | null>(null);
+  const [editing, setEditing] = useState<{ id: string; title: string; details: string } | null>(null);
+  const [editSaving, setEditSaving] = useState(false);
+  const [editError, setEditError] = useState<BacklogAddError | null>(null);
 
   const refresh = useCallback(async () => {
     try { setTasks(parse(await window.cth.hiveTasks())); } catch { /* keep last good */ }
@@ -75,6 +79,8 @@ export function BacklogTab() {
   const formProject = chosenProject ?? pickDefaultBacklogProject(project, validProjects);
   const projectsUnavailable = projectLoad.status === 'failed' ||
     (projectLoad.status === 'ready' && !validProjects.length);
+  const editErrorLimit = editError === 'titleTooLong' ? MAX_BACKLOG_TITLE :
+    editError === 'detailsTooLong' ? MAX_BACKLOG_DETAILS : undefined;
   const formErrorLimit = formError === 'titleTooLong' ? MAX_BACKLOG_TITLE :
     formError === 'detailsTooLong' ? MAX_BACKLOG_DETAILS : undefined;
 
@@ -142,6 +148,37 @@ export function BacklogTab() {
       setFormError('addError');
     } finally {
       setSaving(false);
+    }
+  };
+
+  const openEdit = (task: HiveTask) => {
+    setEditing({ id: task.id, title: task.title, details: (task.description ?? '').trim() });
+    setEditError(null);
+  };
+
+  const cancelEdit = () => {
+    setEditing(null);
+    setEditError(null);
+  };
+
+  const saveEdit = async () => {
+    if (!editing || editSaving) return;
+    const built = buildBacklogEditPatch({ title: editing.title, details: editing.details });
+    if (!built.ok) {
+      setEditError(built.code);
+      return;
+    }
+    setEditSaving(true);
+    setEditError(null);
+    try {
+      const result = await window.cth.hivePatchTask(editing.id, built.patch);
+      if (!result.ok) throw new Error('edit patch failed');
+      setEditing(null);
+      await refresh();
+    } catch {
+      setEditError('addError');
+    } finally {
+      setEditSaving(false);
     }
   };
 
@@ -275,6 +312,48 @@ export function BacklogTab() {
           <div key={t.id} style={{ background: 'var(--cth-paper-100)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-100)', display: 'flex', flexDirection: 'column' }}>
             <CardHeader task={t} assignee={nameFor(t.assignee)} />
             <div style={{ padding: 9, display: 'flex', flexDirection: 'column', gap: 8 }}>
+              {editing?.id === t.id ? (
+                <div
+                  style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+                  onKeyDown={(e) => { if (e.key === 'Escape' && !editSaving) cancelEdit(); }}
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    dir={rtl ? 'auto' : undefined}
+                    maxLength={MAX_BACKLOG_TITLE}
+                    value={editing.title}
+                    disabled={editSaving}
+                    placeholder={translate('backlog.titlePlaceholder')}
+                    onChange={(e) => { setEditing({ ...editing, title: e.target.value }); if (editError) setEditError(null); }}
+                    onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); void saveEdit(); } }}
+                    style={fieldStyle}
+                  />
+                  <textarea
+                    rows={3}
+                    dir={rtl ? 'auto' : undefined}
+                    maxLength={MAX_BACKLOG_DETAILS}
+                    value={editing.details}
+                    disabled={editSaving}
+                    placeholder={translate('backlog.detailsPlaceholder')}
+                    onChange={(e) => { setEditing({ ...editing, details: e.target.value }); if (editError) setEditError(null); }}
+                    style={{ ...fieldStyle, resize: 'vertical' }}
+                  />
+                  {editError && (
+                    <div role="alert" style={{ fontSize: 12, color: 'var(--cth-danger, #b42318)' }}>
+                      {translate(`backlog.${editError}`, { max: editErrorLimit })}
+                    </div>
+                  )}
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                    <PixelButton variant="primary" size="sm" disabled={editSaving} onClick={() => void saveEdit()}>
+                      {editSaving ? translate('backlog.saving') : translate('backlog.save')}
+                    </PixelButton>
+                    <PixelButton size="sm" disabled={editSaving} onClick={cancelEdit}>
+                      {translate('backlog.cancel')}
+                    </PixelButton>
+                  </div>
+                </div>
+              ) : (<>
               {open && (
                 <div dir={rtl ? 'auto' : undefined} style={{ fontSize: 15, lineHeight: '19px', color: 'var(--cth-ink-900)' }}>
                   <MarkdownPreview source={open.q} variant="card" roots={roots(open.q)} onOpenFile={openFile} />
@@ -292,12 +371,16 @@ export function BacklogTab() {
                 <PixelButton variant="primary" size="sm" disabled={busy === t.id} onClick={() => void bringBack(t)}>
                   {translate('backlog.bringBack')}
                 </PixelButton>
+                <PixelButton size="sm" disabled={busy === t.id} onClick={() => openEdit(t)}>
+                  {translate('backlog.edit')}
+                </PixelButton>
                 {shelvedMs(t) > 0 && (
                   <span style={{ fontSize: 12, color: 'var(--cth-ink-700)' }}>
                     {translate('backlog.shelvedOn', { date: new Date(shelvedMs(t)).toLocaleDateString() })}
                   </span>
                 )}
               </div>
+              </>)}
               <StuckList stuck={dependentsTree(t.id, tasks)} nameFor={nameFor} />
             </div>
           </div>

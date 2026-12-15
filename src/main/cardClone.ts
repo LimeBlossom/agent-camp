@@ -300,6 +300,13 @@ export function unityQueuedRuns(agentDir: string, worktree: string): number {
 /** Sub-workers' worktrees sit at `<scratch>/worktrees/<workerId>` (worktreeRoot.ts), agents' at
  *  `<scratch>/<agentId>/...`. */
 const WORKER_TREES = 'worktrees';
+/** Whether a branch-held wait is over: the worktree is gone or off the branch, the holder is not live, or it is between turns on another card. */
+export function branchHeldWaitEnds(s: { checkedOut: string | null; live: LiveHolder | null }, branch: string, cardId: string): boolean {
+  if (s.checkedOut !== branch) return true;
+  if (!s.live) return true;
+  return s.live.atRest && s.live.card !== cardId;
+}
+
 export function holderOf(root: string, path: string): string {
   const segs = relative(real(root), real(path)).split(sep);
   return segs[0] === WORKER_TREES && segs[1] ? segs[1] : segs[0];
@@ -328,6 +335,8 @@ export interface CloneRefusal {
   /** Set when retrying cannot help (a park git refused, a broken tree, a failed worktree add),
    *  so automatic wakes wait for the Boss instead of re-spawning on the same failure. */
   hold?: boolean;
+  /** Set when a live agent holds the branch, so the pool waits for it instead of reclaiming the card every pass. */
+  busyHolder?: { holder: string; path: string; branch: string };
 }
 
 /** The index holds exactly `target`'s tree and the working files match the index: nothing here
@@ -569,9 +578,10 @@ async function placeCardClone(o: CloneRequest): Promise<{ cwd: string; created?:
     const related = !!live && !!card && (card === o.cardId || holdersBranch(o.branch, { ...live, card }));
     // A holder mid-turn on an unrelated card (its at-rest status known) is released like an idle one when its checkout is clean and unqueued.
     const unrelatedTurn = !!live && !!card && !related && live.atRestKnown === true;
-    if (live && !live.atRest && !unrelatedTurn) return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which is mid-turn in a live session; it must reach the end of its turn before ${ownId} can take the card` };
+    const busyHolder = { holder, path, branch: o.branch };
+    if (live && !live.atRest && !unrelatedTurn) return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which is mid-turn in a live session; it must reach the end of its turn before ${ownId} can take the card`, busyHolder };
     if (related) {
-      return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which has a live session on card ${card}; it must finish before ${ownId} can take the card` };
+      return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which has a live session on card ${card}; it must finish before ${ownId} can take the card`, busyHolder };
     }
     const queued = o.queuedUnityRuns?.(holder, path) ?? 0;
     if (queued > 0) return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which has ${queued} Unity runs queued or running there; they must finish before ${ownId} can take that worktree, and the start is retried on a later wake` };
@@ -583,7 +593,10 @@ async function placeCardClone(o: CloneRequest): Promise<{ cwd: string; created?:
           break;
         }
         if (o.dirtyResolution === 'keep') {
-          await git(path, ['switch', '--detach']);
+          // A switch that fails leaves the branch held, so the worktree add below can never succeed: refuse now and say why.
+          if ((await git(path, ['switch', '--detach'])) === null) {
+            return { error: `branch ${o.branch} is checked out at ${path} by ${holder} (no longer live) with ${n} uncommitted files; the recorded keep could not detach that worktree, so ${ownId} cannot take the branch until it is detached or discarded`, dirty: { path, count: n, deadHolder: true, files: await dirtyFiles(path), holder, branch: o.branch, head: await headOf(path) } };
+          }
           break;
         }
         return {

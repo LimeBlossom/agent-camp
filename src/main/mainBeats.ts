@@ -1,10 +1,10 @@
 // Ops standup, heartbeat digest, breaker beat and fleet snapshot (split out of index.ts by card 4500)
 import { stallProbe } from './stallProbeInstall';
 import { FleetInputs } from './fleetInputs';
-import { Notification, app } from 'electron';
+import { Notification, app } from './electronBridge';
 import { hiveScratchRoot, strayWatchDirs } from './workspacePaths';
 import { fleetActivityFor, sdkWakeActivity } from './agentSdkScheduler';
-import { takeNewStaleReviews, STALE_REVIEW_HOURS } from './staleReviewWaits';
+import { takeNewStaleReviews, STALE_REVIEW_HOURS, STALE_REVIEW_REPEAT_HOURS } from './staleReviewWaits';
 import { CrashTracker, crashNotice } from './crashRevive';
 import { statSync, existsSync, readdirSync, mkdirSync, createWriteStream, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -28,7 +28,9 @@ import { AgyContextDedupe } from './agyContextDedupe';
 import { runOpsStandup, type StandupMark, standupProblems, standupSweepDeps } from './standupGate';
 import { otherLiveSession } from './poolWakeRetry';
 import { runStandupScanOffMain } from './standupScan';
-import { breaker, control, hive, ptyManager, ptyToAgent, restartPending, roster, telemetry, usageProvider } from './mainBoot';
+import { breaker, control, hive, ptyManager, ptyToAgent, restartPending, roster, spawns, telemetry, usageProvider } from './mainBoot';
+import { BossRespawnWatch, bossSessionMissing } from './bossRespawn';
+import { bossSdkGate } from './mainServices';
 import { allWindows, informGod, isKnownAgent, liveWorkers, type MissionTimer, missionTimers, persist, teardownPty, externalRestartQuitting, externalRestartRecovered } from './mainPty';
 import { mainWindow } from './mainWindow';
 import { jailRefusals } from './mainSpawn';
@@ -501,6 +503,25 @@ export function reviveCrashedWorker(agentId: string, ptyId: string, exitCode: nu
   try { hive.send({ to: 'boss', act: 'inform', subject: notice.subject, body: notice.body, requires_reply: false }, 'harness'); } catch (e) { console.error('[crash] notify failed:', e); }
 }
 
+const bossRespawnWatch = new BossRespawnWatch();
+
+/** A Boss whose CLI died outside boot or a limit switch has nothing else that starts it: ask the renderer for a fresh session.
+ *  Keyed on observed state, not the exit event, since a hive-host restart drops the pty-to-agent mapping the exit handler needs. */
+export function checkBossAlive(now: number): void {
+  const godId = hive.registry().godId;
+  if (!godId) { bossRespawnWatch.due({ hasBoss: false, ptyLive: false, spawning: false, sdkRunning: false, sdkFallback: false }, now); return; }
+  const cheap = {
+    hasBoss: true,
+    ptyLive: !!ptyForAgent(godId) || livePtyIds().has(`pty-${godId}`),
+    spawning: spawns.active().includes(godId),
+    sdkRunning: agentSdkScheduler.isRunning(godId)
+  };
+  const sdkFallback = bossSessionMissing({ ...cheap, sdkFallback: false }) && !!bossSdkGate()?.exhausted;
+  if (!bossRespawnWatch.due({ ...cheap, sdkFallback }, now)) return;
+  hive.appendLog({ kind: 'boss-respawn-due', agentId: godId, missingForMs: bossRespawnWatch.missingForMs(now) });
+  try { liveWebContents()?.send('hive:bossRespawnDue', { agentId: godId }); } catch { /* window gone */ }
+}
+
 export function ptyForAgent(agentId: string): string | undefined {
   for (const [ptyId, a] of ptyToAgent) if (a === agentId) return ptyId;
   return undefined;
@@ -539,7 +560,7 @@ export function buildHeartbeatDigest(quietMs: number, actionable = 0): string {
   try {
     const root = hive.root();
     const ids = root ? takeNewStaleReviews(root, ((hive.tasks() as { tasks?: unknown[] }).tasks ?? []), Date.now()) : [];
-    if (ids.length) staleReviewLines = ['', `Boss-review waits over ${STALE_REVIEW_HOURS}h (listed once): ${ids.join(', ')}.`];
+    if (ids.length) staleReviewLines = ['', `Boss-review waits over ${STALE_REVIEW_HOURS}h (repeated every ${STALE_REVIEW_REPEAT_HOURS}h until you close or rework each one): ${ids.join(', ')}.`];
   } catch { /* the digest never fails on this */ }
   const header = actionable > 0
     ? `Floor heartbeat — ${actionable} actionable inbox message(s) awaiting you (worker/human mail). Drain your inbox NOW and act on them.`
@@ -608,6 +629,7 @@ export function runBreakerBeat(progressWindowMs: number): void {
   if (!hive.enabled()) return;
   const reg = hive.registry();
   const now = Date.now();
+  try { hive.retryInUseCleanups(now); } catch (e) { console.error('[cleanup-retry] failed:', e); }
   const inputs: BreakerInput[] = [];
   for (const [id, a] of Object.entries(reg.agents)) {
     if (a.archived) continue;
@@ -804,6 +826,7 @@ export function writeFleetSnapshot(): void {
     noteTasksChanged();
     schedulePoolPass();
     checkRestartPending();
+    checkBossAlive(now);
   } catch (e) {
     console.error('[fleet] snapshot failed:', e);
   }

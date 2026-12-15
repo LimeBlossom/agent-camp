@@ -151,6 +151,7 @@ export class ClosingTimeController {
   private resumable = new Set<string>();
   private timeoutTimer: NodeJS.Timeout | null = null;
   private teardownTimer: NodeJS.Timeout | null = null;
+  private godWatch: NodeJS.Timeout | null = null;
 
   constructor(
     private hive: HiveManager,
@@ -182,6 +183,11 @@ export class ClosingTimeController {
 
   isActive(): boolean {
     return this.active;
+  }
+
+  /** True once the floor closed and only the app's teardown grace remains (cancel still works). */
+  isConcluded(): boolean {
+    return this.concluded;
   }
 
   getSessionStartedAt(): number {
@@ -401,7 +407,7 @@ export class ClosingTimeController {
 
   /** Human changed their mind — stand the floor back up. */
   cancel(aborted = false): boolean {
-    if (!this.active || (this.concluded && !aborted)) return false;
+    if (!this.active) return false;
     this.cleanup();
     this.concluded = false;
     try {
@@ -493,6 +499,15 @@ export class ClosingTimeController {
 
   private armTimeout(): void {
     if (this.timeoutTimer) clearTimeout(this.timeoutTimer);
+    // An orchestrator with no live process can never send COMPLETE: excuse it
+    // (like a worker with no process) and close instead of waiting out the deadline.
+    if (this.godWatch) clearInterval(this.godWatch);
+    this.godWatch = setInterval(() => {
+      if (!this.active || this.concluded) return;
+      if (new Set(this.getLiveAgentIds()).has(this.godId)) return;
+      try { this.hive.appendLog({ kind: 'closing-time-orchestrator-gone', godId: this.godId }); } catch { /* best-effort */ }
+      this.conclude();
+    }, 2_000);
     this.timeoutTimer = setTimeout(() => {
       if (!this.active || this.concluded) return;
       if (this.excuseUnanswerable()) this.emitState('progress');
@@ -506,6 +521,7 @@ export class ClosingTimeController {
   private cleanup(): void {
     if (this.timeoutTimer) { clearTimeout(this.timeoutTimer); this.timeoutTimer = null; }
     if (this.teardownTimer) { clearTimeout(this.teardownTimer); this.teardownTimer = null; }
+    if (this.godWatch) { clearInterval(this.godWatch); this.godWatch = null; }
     this.active = false;
   }
 

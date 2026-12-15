@@ -131,6 +131,13 @@ function createCreateWindowHarness(t) {
     app: { getPath: () => hiveDir },
     loadRendererView: (win) => { loadViewCalls.push(win); },
     syncKeepAwake: () => {},
+    inHiveHost: false,
+    // mainWindow.ts reaches the PTY manager, hive log and bounds store through its in-process windowHooks.
+    windowHooks: {
+      ptyCount: () => 0, ptyCountByOwner: () => 0, attachPrimary: () => {}, floorClosed: () => {},
+      log: (ev) => realHive.appendLog(ev), rendererLoaded: () => {}, rendererNav: () => {},
+      boundsGet: () => null, boundsSet: () => {}, allowQuit: () => context.allowQuit, windowsChanged: () => {},
+    },
     hive: {
       enabled: () => true,
       appendLog: (ev) => realHive.appendLog(ev)

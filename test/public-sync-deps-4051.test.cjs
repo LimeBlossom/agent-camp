@@ -25,6 +25,7 @@ function buildIn(t, f) {
   const savedTmp = process.env.TMPDIR;
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'md-public-sync-4051-tmp-'));
   t.after(() => rmTree(scratch));
+  f.scratch = scratch;
   delete process.env.NODE_TEST_CONTEXT;
   process.env.TMPDIR = scratch;
   try { return f.deps.buildExport(f.sha); } finally {
@@ -50,7 +51,7 @@ function fixture(t, testBody) {
   const deps = createPublicSyncDeps({
     repo, exportScript: path.join(__dirname, '..', 'scripts', 'public-export.sh'), stateFile: path.join(root, 'state.json'), fileCard: () => {}, log: () => {}
   });
-  return { repo, deps, sha: git(repo, 'rev-parse', 'HEAD') };
+  return { root, repo, deps, sha: git(repo, 'rev-parse', 'HEAD') };
 }
 
 test('a public test that needs a dev dependency passes in the export, and no node_modules link is left in it', (t) => {
@@ -62,9 +63,23 @@ test('a public test that needs a dev dependency passes in the export, and no nod
   assert.ok(!git(built.dir, 'ls-files').split('\n').some((p) => p.startsWith('node_modules')), 'node_modules is not in the export commit');
 });
 
-test('a public test that fails for its own reason still stops the sync', (t) => {
-  const f = fixture(t, "const test = require('node:test'); const assert = require('node:assert/strict');\ntest('red', () => assert.equal(1, 2));\n");
+test('a public test that fails for its own reason still stops the sync, and no node_modules link is left in the export', (t) => {
+  // The red test records where devdep resolved from, so the assertion below knows the link was there during the run.
+  const seen = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'md-public-sync-4051-seen-')), 'resolved.txt');
+  t.after(() => rmTree(path.dirname(seen)));
+  const f = fixture(t, "const test = require('node:test'); const assert = require('node:assert/strict');\n"
+    + `test('red', () => { require('node:fs').writeFileSync(process.env.PUBLIC_SYNC_SEEN_FILE, require.resolve('devdep')); assert.equal(1, 2); });\n`);
+  // The path goes in by env, not into the test body: the export audit rejects a body that carries this machine's tmp path.
+  process.env.PUBLIC_SYNC_SEEN_FILE = seen;
+  t.after(() => { delete process.env.PUBLIC_SYNC_SEEN_FILE; });
   const built = buildIn(t, f);
-  assert.equal(built.ok, false);
+  assert.equal(built.ok, false, built.detail);
   assert.equal(built.kind, 'tests');
+  // A red result carries no dir, so find the export under the scratch TMPDIR that buildIn gave mkdtempSync.
+  const exports = fs.readdirSync(f.scratch).filter((n) => n.startsWith('public-sync-')).map((n) => path.join(f.scratch, n, 'export')).filter((d) => fs.existsSync(d));
+  assert.equal(exports.length, 1, 'the red run left exactly one export dir to inspect');
+  const link = path.join(exports[0], 'node_modules');
+  // require.resolve gives the real path; the export has no node_modules of its own, so a resolve at all means the link was there.
+  assert.equal(fs.readFileSync(seen, 'utf8'), fs.realpathSync(path.join(f.repo, 'node_modules', 'devdep', 'index.js')), 'devdep resolved through the link during the run');
+  assert.throws(() => fs.lstatSync(link), { code: 'ENOENT' }, 'the link is removed after a red run');
 });

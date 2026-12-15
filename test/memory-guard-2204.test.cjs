@@ -163,6 +163,41 @@ test('item 5: quoted text and heredoc bodies that mention > memory.md are not de
   ]) assert.equal(memoryInPlaceEditDeny(c), null, c);
 });
 
+test('wrapper options: a value option consumes its value, clustered or attached, and the wrapped edit is denied', () => {
+  for (const c of [
+    'sudo -u bob sed -i 1d memory.md',
+    'sudo -Eu bob sed -i 1d memory.md',
+    'sudo -uEbob sed -i 1d memory.md',
+    'sudo -ubob sed -i 1d memory.md',
+    'sudo --user=bob sed -i 1d memory.md',
+    'sudo --user bob sed -i 1d memory.md',
+    'sudo -u sed truncate -s 0 memory.md',
+    'sudo -E -u bob -- sed -i 1d memory.md',
+    'env -u HOME -C /tmp FOO=1 sed -i 1d memory.md',
+    'env -S "sed -i 1d memory.md"',
+    'env --split-string="sed -i 1d memory.md"',
+    'nice -n 5 sed -i 1d memory.md',
+    'nice -n5 sed -i 1d memory.md',
+    'time -f %e -o /tmp/t sed -i 1d memory.md',
+    'exec -a name sed -i 1d memory.md',
+    'nohup sudo -Eu bob env FOO=1 sed -i 1d memory.md',
+    'sudo --us bob sed -i 1d memory.md',
+    "env --spl 'sed -i 1d memory.md'",
+    'nice --adj 5 sed -i 1d memory.md',
+    'sudo --c sed -i 1d memory.md',
+    'sudo --zzz sed -i 1d memory.md'
+  ]) assert.ok(memoryInPlaceEditDeny(c), c);
+  for (const c of [
+    'sudo cat memory.md',
+    'sudo -Eu bob cat memory.md',
+    'sudo -u sed cat memory.md',
+    'sudo --us sed cat memory.md',
+    'env FOO=1 cp memory.md /tmp/x',
+    'env -u HOME cp memory.md /tmp/x',
+    'nice -n 5 tee -a memory.md < note.txt'
+  ]) assert.equal(memoryInPlaceEditDeny(c), null, c);
+});
+
 test('item 5: tee without -a, cp /dev/null, &>, dd of=, mv/cp onto memory.md, quoted targets and nested shells are denied', () => {
   for (const c of [
     'echo x | tee memory.md',

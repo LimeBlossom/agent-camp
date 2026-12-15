@@ -20,6 +20,7 @@
     "typecheck:node": "tsc --noEmit -p tsconfig.node.json",
     "typecheck:web": "tsc --noEmit -p tsconfig.web.json",
     "typecheck": "npm run typecheck:node && npm run typecheck:web",
+    "test": "node tools/run-suite.cjs",
     "test:focused": "node tools/run-suite.cjs",
     "test:unit": "node tools/run-suite-set.cjs unit",
     "test:integration": "node tools/run-suite-set.cjs integration",

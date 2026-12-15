@@ -143,8 +143,16 @@ async function poolRequeues(hive) {
 /** The card is still its worker's: same assignee and claim, not a queued pool card. */
 function assertKeptByWorker(c, label, worker = 'w1') {
   assert.ok(c, label + ': card missing');
-  assert.equal(c.assignee, worker, label + ': must stay on ' + worker + ', got ' + JSON.stringify(c.assignee) + ' (status ' + c.status + ')');
-  assert.equal(c.claimId, 'claim-' + c.id, label + ': its claim must be kept');
+  // Card 3523: a hand-off releases the assignee and the claim in the same write; handedOff.by keeps its author, and
+  // the pool does not hand the card out while it waits on the Boss.
+  if (c.handedOff) {
+    assert.ok(!c.assignee, label + ': a hand-off releases its assignee, got ' + JSON.stringify(c.assignee));
+    assert.equal(c.handedOff.by, worker, label + ': the hand-off keeps its author');
+    assert.equal(c.claimId, undefined, label + ': a hand-off releases its claim');
+  } else {
+    assert.equal(c.assignee, worker, label + ': must stay on ' + worker + ', got ' + JSON.stringify(c.assignee) + ' (status ' + c.status + ')');
+    assert.equal(c.claimId, 'claim-' + c.id, label + ': its claim must be kept');
+  }
   assert.equal(queuedPoolCard(c), false, label + ': must not be a queued pool card');
 }
 
@@ -178,14 +186,17 @@ test('2: wrap-up park, unpark and the next pool pass leave card 2396 (auto-merge
     ]
   });
 
-  assert.deepEqual(hive.parkAgentCards('w1', WRAP_UP_NOTE), ['c-2396']);
+  // Card 3523: the hand-off already released c-2396 when it was written, so w1 holds nothing to park.
+  assert.deepEqual(hive.parkAgentCards('w1', WRAP_UP_NOTE), []);
   assert.deepEqual(hive.parkAgentCards('w2', WRAP_UP_NOTE), ['c-plain']);
   hive.unparkClosingTimeCards();
   hive.reclaimUnavailablePoolCards();
 
   const c = card('c-2396');
   assertKeptByWorker(c, 'c-2396 after wrap-up');
-  assert.notEqual(c.status, 'todo', 'c-2396 must not come back as todo: its work is merged');
+  // Card 3390: a card whose done waits on the Boss is stored todo with handedOff, never doing; its wait says why.
+  assert.equal(c.status, 'todo', 'c-2396 is handed off: stored todo, not doing');
+  assert.ok(c.handedOff, 'c-2396 carries its hand-off stamp');
   assert.equal(c.parkedFrom, undefined, 'the park is over');
   assert.equal(c.parkedAt, undefined, 'the park is over');
   assert.deepEqual(c.review, { head: SHA, requestedAt: NOW }, 'the Boss review wait is kept');
@@ -238,7 +249,7 @@ test('4: a worker put on hold keeps its doing cards whose done is merged or awai
   for (const [label, before] of guarded) {
     const c = card(before.id);
     assertKeptByWorker(c, label + ' (owner on hold)');
-    assert.equal(c.status, 'doing', label + ': status unchanged');
+    assert.equal(c.status, 'todo', label + ': handed off, so stored todo (card 3390); the hold leaves it');
   }
   const plain = card('c-plain');
   assert.equal(plain.status, 'todo', 'control: the ordinary doing card is released');
@@ -253,7 +264,7 @@ function assertRequeued(c, label) {
   assert.equal(c.assignment, 'pool', label + ': still a pool card');
 }
 
-test('5: a Boss todo patch ends the review and gate waits, so a busy worker\'s card goes back to the pool; a merge ask waiting on Lime keeps it', async (t) => {
+test('5: a Boss todo patch ends every Boss wait (review, gate, merge ask: card 3390), so a busy worker\'s card goes back to the pool', async (t) => {
   const cards = Object.entries(AWAITING).map(([label, extra]) => [label, poolCard(slug(label), extra)]);
   const { hive, card, send } = await setupFloor(t, {
     tasks: [...cards.map(([, c]) => c), poolCard('c-plain', { status: 'blocked' }), otherDoing('w1')]
@@ -268,15 +279,14 @@ test('5: a Boss todo patch ends the review and gate waits, so a busy worker\'s c
   for (const [label, before] of cards) {
     const c = card(before.id);
     assert.match(String(c.notes), /round 2 for 9bf95ba76#1/, label + ': the Boss note is kept');
-    if (before.approveAction) {
-      assertKeptByWorker(c, label + ' (Boss todo, Lime merge ask open)');
-      assert.deepEqual(c.approveAction, before.approveAction, label + ': the merge ask is kept');
-      assert.ok(!requeued.includes(before.id), label + ': no pool-requeue');
-    } else {
+    {
       assertRequeued(c, label + ' (Boss todo)');
+      assert.equal(c.approveAction, undefined, label + ': the Boss todo patch ends the merge ask (card 3390)');
+      assert.equal(c.handedOff, undefined, label + ': no longer handed off');
       assert.equal(c.review, undefined, label + ': the Boss todo patch ends the review wait');
       assert.equal(c.verifying, undefined, label + ': the Boss todo patch ends the gate wait');
-      assert.ok(requeued.includes(before.id), label + ': pool-requeue logged');
+      // Card 3523: the hand-off released it when written; ending the wait puts it in the pool queue.
+      assert.equal(queuedPoolCard(c), true, label + ': back in the pool queue');
     }
   }
   assert.deepEqual(card('c-merged-review-verdicts-owed').merges, [{ sha: SHA, repo: REPO, target: TARGET }], 'the merge record is kept');

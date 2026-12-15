@@ -82,8 +82,9 @@ test('2036: a done whose Camp suite keeps seeing the target move declines after 
   assert.equal(head(f.repo) === f.tip, false, 'nothing merged');
   // Card 2478: the decline goes back on the card, not into the worker's session.
   assert.equal(f.hive.inbox('charmander-abc').length, 0, 'the worker is not mailed');
-  const declined = f.hive.tasks().tasks.find((c) => c.assignee === 'charmander-abc');
-  assert.equal(declined.status, 'todo', 'the card goes back to the worker');
+  // Card 3523: the done released the card, so the decline sends it back to the pool with its author preferred.
+  const declined = f.hive.tasks().tasks.find((c) => (c.assignee || c.preferredAssignee) === 'charmander-abc');
+  assert.equal(declined.status, 'todo', 'the card goes back for its worker');
   assert.match(String(declined.notes), /kept moving/, 'the card carries the decline');
   const boss = f.hive.inbox('god').map((m) => m.body ?? '').join('\n');
   assert.match(boss, /Auto-merge declined: The target or worker commit kept moving/, 'the Boss message carries the decline note');

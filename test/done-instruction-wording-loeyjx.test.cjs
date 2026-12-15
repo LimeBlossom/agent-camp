@@ -1,25 +1,19 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
+const { memoryHive } = require('../test-support/memory-hive.cjs');
 
-const { HiveManager } = loadTs('src/main/hive.ts');
 
-function protocolText(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-wording-'));
-  t.after(() => rmTree(dir));
-  const hive = new HiveManager(() => dir);
-  hive.ensureHive();
-  const root = hive.root();
-  return fs.readdirSync(root).filter((f) => f.endsWith('.md'))
-    .map((f) => fs.readFileSync(path.join(root, f), 'utf8')).join('\n');
+function protocolText() {
+  const mh = memoryHive();
+  const root = mh.hive.root();
+  return mh.store.readdir(root).filter((f) => f.endsWith('.md'))
+    .map((f) => mh.store.readText(path.join(root, f))).join('\n');
 }
 
-test('written protocol docs names review, not the Boss, as the closer', (t) => {
-  const prompt = protocolText(t);
+test('written protocol docs names review, not the Boss, as the closer', () => {
+  const prompt = protocolText();
   assert.match(prompt, /Only review closes a card/);
   assert.match(prompt, /parks the card waiting on\s+review/);
   assert.doesNotMatch(prompt, /waiting on\s+Boss\s+review/);

@@ -1,5 +1,5 @@
 // Camp restart, wake modes and pool pass (split out of index.ts by card 4500)
-import { app, ipcMain, shell } from 'electron';
+import { app, ipcMain, shell, campPid, campArgv } from './electronBridge';
 import { isDesktopSender } from './desktop';
 import { launchAppImageAfterExit } from './campAppImageLaunch';
 import { relaunchCamp } from './campRelaunch';
@@ -28,7 +28,7 @@ import { isAlive } from './procKill';
 import { makePoolOwnerFence } from './poolOwnerFence';
 import type { HiveTask } from './hive';
 import { liveTimings } from './timings';
-import { readAgentUsage, readContextTokens, readContextReadSince } from './transcript';
+import { readContextTokens, readContextReadSince } from './transcript';
 import { listIssues, listCIRuns } from './github';
 import { postSlackReply } from './slack';
 import { DEFAULT_CONTEXT_TRIGGER, type ContextTriggerConfig } from '../shared/triggers';
@@ -40,6 +40,7 @@ import type { AgentProvider } from '../shared/agentProvider';
 import { stalledAgents } from './standupGate';
 import { PoolStallWatch, PoolStallMail, StartInFlightWatch, type PoolState, workerOnlyWaitsOnLime, planPoolClaim, settlePoolPass } from './poolAssignment';
 import { workerNeeds } from '../shared/cardNeeds';
+import { enrollmentFor, notInPool } from './poolEnroll';
 import { poolOwnerBlocker } from '../shared/poolOwnerSettled';
 import { liveSessionOwners, otherLiveSession, poolWakeRefusal, PoolWakeRetry, releasableClaimCards, poolClaimReleasePatch, poolWorkerOnHold } from './poolWakeRetry';
 import { queuedPoolCard } from '../shared/poolCard';
@@ -94,6 +95,7 @@ export function installPool(): void {
     live: () => resumeLiveAgents(),
     openCalls: (nowMs) => toolCalls.calls(nowMs),
     unityAgents: () => unityBroker.activeRuns().map((r) => r.agentId),
+    batchGate: () => hive.batchGateRun,
     log: (e) => hive.appendLog(e)
   });
   bootResume = new BootResume({
@@ -152,6 +154,7 @@ export function installPool(): void {
   });
   // Broadcasts reach only these agents (plus dormant ones on an includeDormant opt-in).
   hive.setLiveAgentSource(() => liveSessionOwners(ptyToAgent, livePtyIds()));
+  hive.setLivePtyCheck((agentId) => [...ptyToAgent.values()].includes(agentId));
   hive.setAgentIdleSource((id) => todoNudger.isIdle(id));
   hive.setAgentAtRestSource((id) => agentAtRest(id));
   hive.setClosingTimeSource(() => closingTime.isActive());
@@ -159,6 +162,13 @@ export function installPool(): void {
   hive.setPoolWorkerConfigSource((id) => readConfig().poolAssignment?.workers?.[id]);
   hive.setPoolWorkerNeedsSource((id) => readConfig().poolAssignment?.workers?.[id]?.needs ?? (readConfig().poolAssignment?.workers?.[id] ? [] : undefined));
   hive.setPoolWorkerCountSource(() => Object.keys(readConfig().poolAssignment?.workers ?? {}).length);
+  hive.setPoolEnrollSink((id, role) => {
+    const workers = readConfig().poolAssignment?.workers ?? {};
+    const entry = enrollmentFor(id, role, workers, hive.registry().agents);
+    if (!entry) return;
+    writeConfig({ poolAssignment: { ...readConfig().poolAssignment, workers: { ...workers, [id]: entry } } });
+    hive.appendLog({ kind: 'pool-enrolled', agentId: id, role } as Parameters<typeof hive.appendLog>[0]);
+  });
   hive.setPoolOwnerRestartSource((id) => checkpointRestarts.has(id) || pendingSwitches.get(id)?.manual === true);
   hive.setPoolOwnerFence(makePoolOwnerFence({
     isPaused: (id) => control.snapshot(id).paused || control.snapshot(id).halted,
@@ -350,15 +360,11 @@ export function installPool(): void {
     // Back to first-run defaults, then relaunch clean so all in-memory services
     // re-bootstrap from scratch and the renderer lands on onboarding.
     resetConfig();
-    relaunchCamp({ appImage: process.env.APPIMAGE, args: process.argv.slice(1), pid: process.pid, app, launchAfterExit: launchAppImageAfterExit });
+    relaunchCamp({ appImage: process.env.APPIMAGE, args: campArgv, pid: campPid, app, launchAfterExit: launchAppImageAfterExit });
     app.exit(0);
   });
 
-  // ─── IPC: token telemetry (real usage + est. cost from CC transcripts) ───────
-  // Reconciler/fallback path: per-cwd transcript sum, now priced PER MODEL (cost
-  // bug #1 fixed in pricing.ts). Kept for back-compat with the existing UsageRow.
-  ipcMain.handle('hive:agentUsage', (_evt, cwd: unknown) =>
-    typeof cwd === 'string' ? readAgentUsage(cwd) : null);
+  // ─── IPC: token telemetry (context size from CC transcripts) ────────────────
   // Current context size (tokens) of an agent's LIVE session — the transcript
   // path is learned from the agent's hook payloads (SessionStart fires right at
   // spawn), so this works even when several agents share one cwd. Null until the
@@ -663,11 +669,15 @@ export function restartCampNow(sender: string, request: CampRestartRequest, floo
   const resumable = restartResumer.resumable();
   const controller = new CampRestartController({
     platform: process.platform, packaged: app.isPackaged, appImage: process.env.APPIMAGE,
-    installDir: campInstallDir, oldSha: readCampBuildSha(app.getAppPath()), args: process.argv.slice(1),
+    installDir: campInstallDir, oldSha: readCampBuildSha(app.getAppPath()), args: campArgv,
     weeklyModelCheck: floorIdle && existsSync(weekly.pending) && existsSync(weekly.launcher),
     getBlockers: () => campWorkerBlockers(sender, resumable).concat(maintenanceBlockers()),
     startWatchdog: (payload) => startCampRestartWatchdog(payload, root),
     teardownAndQuit,
+    // Card 857: the lanes stay held from before the drain until the quit; the drain waits for the batch gate.
+    holdGate: () => hive.holdGateDrain('restart'),
+    releaseGate: () => hive.releaseGateDrain('restart'),
+    setQuitting: (quitting) => { hive.quitting = quitting; },
     drain: (requestedAtMs, isCancelled) => restartResumer.drain(requestedAtMs, isCancelled),
     writeResumeRecord: (meta) => { restartResumer.write(meta); },
     beginShutdown: (complete, cancel) => {
@@ -713,7 +723,7 @@ export function shutdownCampNow(sender: string, request: CampRestartRequest, flo
       const late = request.force ? [] : maintenanceBlockers();
       if (late.length) return { ok: false, error: late.join(' ') };
       hive.appendLog({ kind: 'camp-shutdown', by: sender, floorIdle });
-      teardownAndQuit();
+      teardownAndQuit('close');
       return { ok: true };
     },
     cancel: () => { process.removeListener('exit', release); release(); }
@@ -879,6 +889,7 @@ export function wakeModeFor(agentId: string): ReturnType<typeof closingTime.wake
 export let poolPassScheduled = false;
 export let poolStallWatch!: PoolStallWatch;
 export let poolStallMail!: PoolStallMail;
+const warnedNotInPool = new Set<string>();
 export let poolStartWatch!: StartInFlightWatch;
 
 export function schedulePoolPass(): void {
@@ -952,8 +963,17 @@ export function runPoolPass(): void {
     poolStallWatch.reset();
     return;
   }
+  const reg0 = hive.registry();
+  const missing = notInPool(reg0.agents, settings?.workers ?? {}, reg0.godId);
+  for (const id of missing) {
+    if (warnedNotInPool.has(id)) continue;
+    warnedNotInPool.add(id);
+    console.warn(`[pool] ${id}:notInPool`);
+    hive.appendLog({ kind: 'pool-stalled', message: `pool diagnostic: ${id}:notInPool`, reason: `${id}:notInPool` } as Parameters<typeof hive.appendLog>[0]);
+  }
   hive.reclaimUnavailablePoolCards();
   void hive.liftDirtyWaits().catch((e) => console.error('[pool] lifting dirty-worktree waits failed:', e));
+  void hive.liftBranchHeldWaits().catch((e) => console.error('[pool] lifting branch-held waits failed:', e));
   // Card 5567: a waiting pool card holding a passed review is closed (landed) or cleared before the pool plans (runs synchronously).
   void hive.settleStalePassedReviews().catch((e) => console.error('[pool] settling passed reviews failed:', e));
   const cards = tasksOf(hive.tasks()) as HiveTask[];
@@ -988,6 +1008,7 @@ export function runPoolPass(): void {
     focus: readProjectFocus(root),
     closingTime: allowQuit || closingTime.isActive(),
     restartPending: restartPending.isOn(),
+    notInPool: missing,
     warn: (line) => console.warn(`[pool] ${line}`),
     workers: Object.entries(settings?.workers ?? {}).flatMap(([id, access]) => {
       const agent = reg.agents[id];

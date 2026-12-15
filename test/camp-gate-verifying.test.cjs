@@ -96,7 +96,7 @@ test('a done held at the gate makes the card a typed verifying wait that the nex
   const c = f.card();
   assert.equal(c.verifying.branch, BRANCH);
   assert.ok(computeWaitingOn(c, f.hive.readLedger()).some((w) => w.kind === 'verifying'), 'a typed wait names the gate');
-  assert.equal(cardColumn(c, f.hive.readLedger()), 'review');
+  assert.equal(cardColumn(c, f.hive.readLedger()), 'merging');
   assert.equal(f.claim()?.cardId, 'n', 'the verifying card does not hold its worker');
   assert.equal(f.claim()?.assignee, 'w1', 'the same worker takes the next card at once');
   release();
@@ -134,7 +134,8 @@ test('a gate decline returns the card to the pool with the failing tests and mai
   const release = f.hold();
   await f.done();
   release();
-  await waitFor(() => f.card().status === 'todo');
+  // Card 3390: the done in the gate is already stored todo (handed off), so wait for the decline's release itself.
+  await waitFor(() => f.card().status === 'todo' && !f.card().verifying);
   const c = f.card();
   assert.equal(c.assignee, '');
   assert.equal(c.assignment, 'pool');

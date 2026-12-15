@@ -7,6 +7,7 @@ import { type AgentProvider, autoModeFlagForProvider, hasAutoModeStance, inferAg
 import { tokenizeCommand } from '../shared/commandLine';
 import { hasExactBossBudget } from '../shared/contextPressure';
 import type { ContextRule } from '../shared/triggers';
+import { CLAUDE_AUTOCOMPACT_BUFFER_TOKENS, CLAUDE_MIN_AUTO_COMPACT_WINDOW, MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT } from '../shared/autoCompact';
 
 export interface WorkerLaunch {
   /** The executable name alone — what the PTY layer resolves and spawns. */
@@ -23,11 +24,7 @@ export function workerContextEnv(provider: AgentProvider, isGod = false, agentId
   return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000' };
 }
 
-/** Claude Code auto-compacts this many tokens below CLAUDE_CODE_AUTO_COMPACT_WINDOW: the
- *  "Autocompact buffer" `/context` shows on 2.1.339 (workers on 250000 compact at ~217k). */
-export const CLAUDE_AUTOCOMPACT_BUFFER_TOKENS = 33_000;
-/** Claude Code treats a smaller CLAUDE_CODE_AUTO_COMPACT_WINDOW as this minimum (and warns). */
-export const CLAUDE_MIN_AUTO_COMPACT_WINDOW = 100_000;
+export { CLAUDE_AUTOCOMPACT_BUFFER_TOKENS, CLAUDE_MIN_AUTO_COMPACT_WINDOW, MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT };
 
 /** The Claude auto-compact window that makes the CLI compact at the Boss budget
  *  (contextTrigger.compact.bossMinContextTokens), or undefined when the rule is off or has none. */
@@ -46,19 +43,29 @@ export function bossCompactLaunch(provider: AgentProvider, rule: ContextRule | u
   return { env: {}, args: [] };
 }
 
+/** What one agent's own auto-compact point (config.agentAutoCompactAt) adds to its launch. */
+export function compactAtLaunch(provider: AgentProvider, compactAt: number): { env: Record<string, string>; args: string[] } {
+  if (provider === 'claude') return { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(Math.max(Math.round(compactAt + CLAUDE_AUTOCOMPACT_BUFFER_TOKENS), CLAUDE_MIN_AUTO_COMPACT_WINDOW)) }, args: [] };
+  if (provider === 'codex') return { env: {}, args: ['-c', `model_auto_compact_token_limit=${Math.round(compactAt)}`] };
+  return { env: {}, args: [] };
+}
+
 /** The context-window launch settings for one spawn, merged onto its env and argv: the worker
  *  cap for a Claude worker, and for the Boss the launch that compacts at the Boss budget.
  *  Codex reads `-c` as a root option, so the Boss argv goes before any prompt or subcommand. */
 export function contextLaunch(
   opts: { env?: Record<string, string>; args?: string[]; id?: string; hive?: { isGod?: boolean; id?: string } },
   provider: AgentProvider,
-  compactRule: ContextRule | undefined
+  compactRule: ContextRule | undefined,
+  /** This agent's own auto-compact point; wins over the worker cap and the Boss budget. */
+  compactAt?: number
 ): { env: Record<string, string>; args: string[] } {
   const env = { ...(opts.env ?? {}), ...workerContextEnv(provider, opts.hive?.isGod, opts.hive?.id ?? opts.id) };
   const args = opts.args ?? [];
-  if (!opts.hive?.isGod) return { env, args };
-  const boss = bossCompactLaunch(provider, compactRule);
-  return { env: { ...env, ...boss.env }, args: [...boss.args, ...args] };
+  const launch = compactAt !== undefined
+    ? compactAtLaunch(provider, compactAt)
+    : opts.hive?.isGod ? bossCompactLaunch(provider, compactRule) : { env: {}, args: [] };
+  return { env: { ...env, ...launch.env }, args: [...launch.args, ...args] };
 }
 
 export function buildWorkerLaunch(opts: {

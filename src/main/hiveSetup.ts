@@ -31,7 +31,7 @@ import { expandTilde } from './fs';
 import { hiveScratchRoot } from './workspacePaths';
 import { homedir } from 'node:os';
 import { preferredAgentRole } from '../shared/agentRole';
-import { BOSS_WEB_TOOLS, CORE_RATES_TTL_MS, PROTOCOL_STAMP_FILES, PROXY_BIND_ATTEMPTS, PROXY_BIND_BACKOFF_MS, ensureMineIgnore, writeIfChanged, type AgentMeta, type HiveTask, type McpDefaultsMap, type Registry, type SpawnInjection, type WorkerContext } from './hiveTypes';
+import { BOSS_WEB_TOOLS, CORE_RATES_TTL_MS, PROTOCOL_STAMP_FILES, PROXY_BIND_ATTEMPTS, PROXY_BIND_BACKOFF_MS, ensureMineIgnore, writeIfChangedIn, type AgentMeta, type HiveTask, type McpDefaultsMap, type Registry, type SpawnInjection, type WorkerContext } from './hiveTypes';
 import { COMMANDS_MD, GEMINI_HOOK_SHIM, HIVE_BLENDER_SH, HOOK_SHIM, PROTOCOL_MD, PROXY_BRIDGE_SHIM, listCodexHooks, protocolBossMarkdown } from './hiveDocs';
 import type { HiveManager } from './hive';
 
@@ -43,66 +43,66 @@ export function writeRuntimeShims(this: HiveManager): void {
   const dir = this.runtimeBinDir();
   if (!dir) return;
   try {
-    mkdirSync(dir, { recursive: true });
+    this.store.mkdirp(dir);
     if (process.platform === 'win32') {
-      writeIfChanged(
+      writeIfChangedIn(
+        this.store,
         join(dir, 'node.cmd'),
-        `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" %*\r\n`,
-        'utf8'
+        `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" %*\r\n`
       );
-      writeIfChanged(join(dir, '..', 'hive-ack.cjs'), HIVE_ACK_CJS, 'utf8');
-      writeIfChanged(join(dir, 'hive-ack.cmd'), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "%~dp0..\\hive-ack.cjs" %*\r\n`, 'utf8');
-      writeIfChanged(join(dir, '..', 'hive-archive.cjs'), HIVE_ARCHIVE_CJS, 'utf8');
-      writeIfChanged(join(dir, 'hive-archive.cmd'), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "%~dp0..\\hive-archive.cjs" %*\r\n`, 'utf8');
-      writeIfChanged(join(dir, '..', 'hive-card.cjs'), HIVE_CARD_CJS, 'utf8');
-      writeIfChanged(join(dir, 'hive-card.cmd'), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "%~dp0..\\hive-card.cjs" %*\r\n`, 'utf8');
-      writeIfChanged(join(dir, '..', 'hive-send.cjs'), HIVE_SEND_CJS, 'utf8');
-      writeIfChanged(join(dir, 'hive-send.cmd'), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "%~dp0..\\hive-send.cjs" %*\r\n`, 'utf8');
+      writeIfChangedIn(this.store, join(dir, '..', 'hive-ack.cjs'), HIVE_ACK_CJS);
+      writeIfChangedIn(this.store, join(dir, 'hive-ack.cmd'), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "%~dp0..\\hive-ack.cjs" %*\r\n`);
+      writeIfChangedIn(this.store, join(dir, '..', 'hive-archive.cjs'), HIVE_ARCHIVE_CJS);
+      writeIfChangedIn(this.store, join(dir, 'hive-archive.cmd'), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "%~dp0..\\hive-archive.cjs" %*\r\n`);
+      writeIfChangedIn(this.store, join(dir, '..', 'hive-card.cjs'), HIVE_CARD_CJS);
+      writeIfChangedIn(this.store, join(dir, 'hive-card.cmd'), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "%~dp0..\\hive-card.cjs" %*\r\n`);
+      writeIfChangedIn(this.store, join(dir, '..', 'hive-send.cjs'), HIVE_SEND_CJS);
+      writeIfChangedIn(this.store, join(dir, 'hive-send.cmd'), `@echo off\r\nset ELECTRON_RUN_AS_NODE=1\r\n"${process.execPath}" "%~dp0..\\hive-send.cjs" %*\r\n`);
     } else {
       const p = join(dir, 'node');
-      writeIfChanged(p, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"\n`, 'utf8');
-      chmodSync(p, 0o755);
+      writeIfChangedIn(this.store, p, `#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "${process.execPath}" "$@"\n`);
+      this.store.chmod(p, 0o755);
       const blender = join(dir, 'hive-blender');
-      writeIfChanged(blender, HIVE_BLENDER_SH, 'utf8');
-      chmodSync(blender, 0o755);
+      writeIfChangedIn(this.store, blender, HIVE_BLENDER_SH);
+      this.store.chmod(blender, 0o755);
       const ackCjs = join(dir, '..', 'hive-ack.cjs');
-      writeIfChanged(ackCjs, HIVE_ACK_CJS, 'utf8');
+      writeIfChangedIn(this.store, ackCjs, HIVE_ACK_CJS);
       const ack = join(dir, 'hive-ack');
-      writeIfChanged(ack, hiveAckSh(process.execPath, ackCjs), 'utf8');
-      chmodSync(ack, 0o755);
+      writeIfChangedIn(this.store, ack, hiveAckSh(process.execPath, ackCjs));
+      this.store.chmod(ack, 0o755);
       const archiveCjs = join(dir, '..', 'hive-archive.cjs');
-      writeIfChanged(archiveCjs, HIVE_ARCHIVE_CJS, 'utf8');
+      writeIfChangedIn(this.store, archiveCjs, HIVE_ARCHIVE_CJS);
       const archive = join(dir, 'hive-archive');
-      writeIfChanged(archive, hiveAckSh(process.execPath, archiveCjs), 'utf8');
-      chmodSync(archive, 0o755);
+      writeIfChangedIn(this.store, archive, hiveAckSh(process.execPath, archiveCjs));
+      this.store.chmod(archive, 0o755);
       const cardCjs = join(dir, '..', 'hive-card.cjs');
-      writeIfChanged(cardCjs, HIVE_CARD_CJS, 'utf8');
+      writeIfChangedIn(this.store, cardCjs, HIVE_CARD_CJS);
       const cardBin = join(dir, 'hive-card');
-      writeIfChanged(cardBin, hiveAckSh(process.execPath, cardCjs), 'utf8');
-      chmodSync(cardBin, 0o755);
+      writeIfChangedIn(this.store, cardBin, hiveAckSh(process.execPath, cardCjs));
+      this.store.chmod(cardBin, 0o755);
       const sendCjs = join(dir, '..', 'hive-send.cjs');
-      writeIfChanged(sendCjs, HIVE_SEND_CJS, 'utf8');
+      writeIfChangedIn(this.store, sendCjs, HIVE_SEND_CJS);
       const send = join(dir, 'hive-send');
-      writeIfChanged(send, hiveSendSh(process.execPath, sendCjs), 'utf8');
-      chmodSync(send, 0o755);
+      writeIfChangedIn(this.store, send, hiveSendSh(process.execPath, sendCjs));
+      this.store.chmod(send, 0o755);
       // Card 2493: no wait binary; a long job's result lands on its card. Remove an older Camp's copy.
       for (const stale of [join(dir, 'hive-unity-wait'), join(dir, '..', 'hive-unity-wait.cjs')]) {
-        try { unlinkSync(stale); } catch { /* not there */ }
+        try { this.store.remove(stale); } catch { /* not there */ }
       }
       const shotCjs = join(dir, '..', 'hive-shot.cjs');
-      writeIfChanged(shotCjs, HIVE_SHOT_CJS, 'utf8');
+      writeIfChangedIn(this.store, shotCjs, HIVE_SHOT_CJS);
       const shot = join(dir, 'hive-shot');
-      writeIfChanged(shot, hiveAckSh(process.execPath, shotCjs), 'utf8');
-      chmodSync(shot, 0o755);
+      writeIfChangedIn(this.store, shot, hiveAckSh(process.execPath, shotCjs));
+      this.store.chmod(shot, 0o755);
       // `mempalace` search logger. Its own dir, PREPENDED to PATH (pty.withHiveSearchLog): the
       // runtime dir is appended, so a `mempalace` there would lose to the user's own install.
       const logDir = join(dir, '..', 'search-log');
-      mkdirSync(logDir, { recursive: true });
+      this.store.mkdirp(logDir);
       const logCjs = join(dir, '..', 'mempalace-search-log.cjs');
-      writeIfChanged(logCjs, MEMPALACE_SEARCH_LOG_CJS, 'utf8');
+      writeIfChangedIn(this.store, logCjs, MEMPALACE_SEARCH_LOG_CJS);
       const logShim = join(logDir, 'mempalace');
-      writeIfChanged(logShim, hiveAckSh(process.execPath, logCjs), 'utf8');
-      chmodSync(logShim, 0o755);
+      writeIfChangedIn(this.store, logShim, hiveAckSh(process.execPath, logCjs));
+      this.store.chmod(logShim, 0o755);
     }
   } catch (e) {
     console.error('[hive] writeRuntimeShims failed:', e);
@@ -135,7 +135,7 @@ export function nodeRunUnquoted(this: HiveManager, script: string, ...args: stri
 export function ensureHive(this: HiveManager): void {
   const root = this.root();
   if (!root) return;
-  mkdirSync(join(root, 'agents'), { recursive: true });
+  this.store.mkdirp(join(root, 'agents'));
 
   // Card 3997: spawns call ensureHive often. The protocol files are read, hashed and reconciled only when one of them
   // (or the hash record) changed on disk since the last pass; otherwise a repeat call costs four stats.
@@ -145,24 +145,24 @@ export function ensureHive(this: HiveManager): void {
   }
 
   const registry = join(root, 'registry.json');
-  if (!existsSync(registry)) {
+  if (!this.store.exists(registry)) {
     this.writeJson(registry, { godId: null, agents: {} } as Registry);
   }
   const userCodexHome = join(homedir(), '.codex');
   for (const [id, agent] of Object.entries(this.registry().agents)) {
     const codexHome = join(root, 'agents', id, '.codex');
-    if (agent.provider === 'codex' && existsSync(codexHome)) {
+    if (agent.provider === 'codex' && this.store.exists(codexHome)) {
       this.exposeCodexDataDirs(codexHome, userCodexHome, id);
     }
   }
   const board = join(root, 'board.md');
-  if (!existsSync(board)) {
-    writeIfChanged(board, '# Hive board\n\n_Shared plans live here. The Boss is the scribe._\n', 'utf8');
+  if (!this.store.exists(board)) {
+    writeIfChangedIn(this.store, board, '# Hive board\n\n_Shared plans live here. The Boss is the scribe._\n');
   }
   const tasks = join(root, 'tasks.json');
-  if (!existsSync(tasks)) this.writeJson(tasks, { tasks: [] });
+  if (!this.store.exists(tasks)) this.writeJson(tasks, { tasks: [] });
   const log = join(root, 'log.jsonl');
-  if (!existsSync(log)) writeIfChanged(log, '', 'utf8');
+  if (!this.store.exists(log)) writeIfChangedIn(this.store, log, '');
 
   // Keep the churny/ephemeral live files out of the hive git repo.
   const gitignore = join(root, '.gitignore');
@@ -175,25 +175,25 @@ export function ensureHive(this: HiveManager): void {
     // Card 5368: the migration's full tasks.json backup and the archive lock stay local.
     'tasks.json.bak-archive-*', 'tasks-archive.lock'];
   let lines: string[] = [];
-  if (existsSync(gitignore)) { try { lines = readFileSync(gitignore, 'utf8').split('\n'); } catch { lines = []; } }
+  if (this.store.exists(gitignore)) { try { lines = this.store.readText(gitignore).split('\n'); } catch { lines = []; } }
   const missing = want.filter((w) => !lines.includes(w));
-  if (missing.length) writeIfChanged(gitignore, [...lines.filter(Boolean), ...missing].join('\n') + '\n', 'utf8');
+  if (missing.length) writeIfChangedIn(this.store, gitignore, [...lines.filter(Boolean), ...missing].join('\n') + '\n');
 
   // The hook shim: a dumb pipe between a `claude` hook and our UDS. Refreshed
   // on every bootstrap so it tracks code changes.
-  mkdirSync(join(root, 'bin'), { recursive: true });
-  writeIfChanged(this.shimPath()!, HOOK_SHIM, 'utf8');
+  this.store.mkdirp(join(root, 'bin'));
+  writeIfChangedIn(this.store, this.shimPath()!, HOOK_SHIM);
   // The proxy-bridge sidecar for hookless CLIs (qwen). Same refresh policy.
-  writeIfChanged(this.proxyShimPath()!, PROXY_BRIDGE_SHIM, 'utf8');
+  writeIfChangedIn(this.store, this.proxyShimPath()!, PROXY_BRIDGE_SHIM);
   // Runs the user's Claude hooks for Codex workers (installCodexHooks registers it).
-  writeIfChanged(join(root, 'bin', 'claude-hook-adapter.cjs'), CLAUDE_HOOK_ADAPTER, 'utf8');
+  writeIfChangedIn(this.store, join(root, 'bin', 'claude-hook-adapter.cjs'), CLAUDE_HOOK_ADAPTER);
   // The bundled-node launcher every shim above is invoked through — MUST be
   // written before any hook installer runs (they probe for it).
   this.writeNodeLauncher();
   // …and the PATH-visible `node` fallback for the agent's OWN subprocesses.
   this.writeRuntimeShims();
 
-  if (!existsSync(join(root, '.git'))) {
+  if (!this.store.exists(join(root, '.git'))) {
     this.git(['init', '-q'], root);
     this.commit('hive: init');
   }
@@ -205,7 +205,8 @@ export function ensureHive(this: HiveManager): void {
 /** mtime and size of the protocol files and their hash record; any edit, removal or rewrite changes it. */
 export function protocolFilesStamp(this: HiveManager, root: string): string {
   return PROTOCOL_STAMP_FILES.map((name) => {
-    try { const s = statSync(join(root, name)); return `${s.mtimeMs}:${s.size}`; } catch { return 'missing'; }
+    const s = this.store.stat(join(root, name));
+    return s ? `${s.mtimeMs}:${s.size}` : 'missing';
   }).join('|');
 }
 
@@ -217,7 +218,7 @@ export function ensureProtocolFiles(this: HiveManager, root: string): void {
   const hashPath = join(root, '.bundled-protocol-hashes.json');
   let previous: Record<string, string> = {};
 
-  try { previous = JSON.parse(readFileSync(hashPath, 'utf8')); } catch { /* first upgrade */ }
+  try { previous = JSON.parse(this.store.readText(hashPath)); } catch { /* first upgrade */ }
   const hashes: Record<string, string> = {};
   for (const [name, bundled] of Object.entries({
     'PROTOCOL.md': PROTOCOL_MD, 'PROTOCOL-BOSS.md': protocolBossMarkdown(), 'COMMANDS.md': COMMANDS_MD
@@ -226,18 +227,18 @@ export function ensureProtocolFiles(this: HiveManager, root: string): void {
     const hash = (text: string): string => createHash('sha256').update(text).digest('hex');
     hashes[name] = hash(bundled);
     // Before hash tracking, every bootstrap replaced these with the bundle.
-    if (!existsSync(path) || !previous?.[name] || hash(readFileSync(path, 'utf8')) === previous[name]) {
-      writeIfChanged(path, bundled, 'utf8');
+    if (!this.store.exists(path) || !previous?.[name] || hash(this.store.readText(path)) === previous[name]) {
+      writeIfChangedIn(this.store, path, bundled);
     } else {
       // Once per file content: spawns call ensureHive often and the file stays edited.
-      const keptKey = name + ':' + hash(readFileSync(path, 'utf8'));
+      const keptKey = name + ':' + hash(this.store.readText(path));
       if (!this.loggedKeptProtocol.has(keptKey)) {
         this.loggedKeptProtocol.add(keptKey);
         this.appendLog({ kind: 'protocol-file-kept', file: name });
       }
     }
   }
-  writeIfChanged(hashPath, JSON.stringify(hashes, null, 2), 'utf8');
+  writeIfChangedIn(this.store, hashPath, JSON.stringify(hashes, null, 2));
 }
 
 
@@ -247,7 +248,7 @@ export function ensureProtocolFiles(this: HiveManager, root: string): void {
 export function ensureHiveOnce(this: HiveManager): void {
   const root = this.root();
   if (root && this.ensuredHiveRoot === root
-    && ['tasks.json', 'PROTOCOL.md', 'bin'].every((name) => existsSync(join(root, name)))) return;
+    && ['tasks.json', 'PROTOCOL.md', 'bin'].every((name) => this.store.exists(join(root, name)))) return;
   this.ensureHive();
 }
 
@@ -339,9 +340,9 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   this.ensureHiveOnce();
 
   const dir = this.agentDir(meta.id);
-  mkdirSync(join(dir, 'inbox', '.done'), { recursive: true });
-  mkdirSync(join(dir, 'outbox', '.sent'), { recursive: true });
-  if (this.capabilitiesOf(meta.id).unity) mkdirSync(join(dir, 'unity-requests'), { recursive: true });
+  this.store.mkdirp(join(dir, 'inbox', '.done'));
+  this.store.mkdirp(join(dir, 'outbox', '.sent'));
+  if (this.capabilitiesOf(meta.id).unity) this.store.mkdirp(join(dir, 'unity-requests'));
 
   // Resolve role BEFORE writing identity.md. A restart passes the floor
   // roster's `description`, which can be a status caption ("on standby").
@@ -353,7 +354,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   meta = { ...meta, role };
 
   const identity = join(dir, 'identity.md');
-  writeFileSync(identity, this.identityText(meta), 'utf8'); // refresh on each spawn
+  this.store.writeText(identity, this.identityText(meta)); // refresh on each spawn
 
   // W3 — bundled read-only skills: refresh the agent's .claude/skills/ from the
   // app-resources skills/ dir on every spawn (same policy as identity.md), so an
@@ -363,16 +364,16 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   if (opts.skillsDir && (meta.isGod || opts.disableBundledSkills !== true)) {
     this.copyBundledSkills(opts.skillsDir, skillsDest);
   } else if (opts.disableBundledSkills === true && !meta.isGod) {
-    try { rmSync(skillsDest, { recursive: true, force: true }); } catch { /* best effort */ }
+    try { this.store.remove(skillsDest); } catch { /* best effort */ }
   }
 
   const memory = join(dir, 'memory.md');
-  if (!existsSync(memory)) {
-    writeFileSync(memory, `# Memory — ${meta.name} (${meta.isGod ? 'boss' : meta.id})\n\n_Append durable facts, decisions, and context below._\n`, 'utf8');
+  if (!this.store.exists(memory)) {
+    this.store.writeText(memory, `# Memory — ${meta.name} (${meta.isGod ? 'boss' : meta.id})\n\n_Append durable facts, decisions, and context below._\n`);
   }
   ensureMineIgnore(dir); // keep settings.json / cursor / messages / Codex homes out of the hive's git
   const cursor = join(dir, 'cursor.json');
-  if (!existsSync(cursor)) this.writeJson(cursor, { lastProcessed: null });
+  if (!this.store.exists(cursor)) this.writeJson(cursor, { lastProcessed: null });
 
   // upsert registry — spread the PRIOR entry first so a respawn preserves
   // fields the spawn `meta` doesn't carry, above all `sessionId`. Without this,
@@ -403,7 +404,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   };
   if (meta.isGod) reg.godId = meta.id;
   this.atomicWriteJson(join(root, 'registry.json'), reg);
-
+  if (!prev && !meta.isGod && !meta.isAssistant && !meta.directAssignOnly) this.poolEnrollSink?.(meta.id, role);
   this.appendLog({ kind: 'spawn', agentId: meta.id, name: meta.name, isGod: !!meta.isGod });
   if (meta.isGod) this.scheduleCampMcpCheck(meta);
   // Only logs on an invalid cwd (rare) — not a per-spawn line, so no log spam.
@@ -421,7 +422,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   const packEngine = isClaudeProvider(meta.provider ?? 'claude') || meta.provider === 'codex';
   const work = meta.isGod || meta.isAssistant ? null : await this.workerContext(meta, root, packEngine);
   const spawnCwd = work?.cwd ?? (meta.cwd ? expandTilde(meta.cwd) : undefined);
-  if (work) writeFileSync(identity, this.identityText({ ...meta, cwd: work.cwd }), 'utf8');
+  if (work) this.store.writeText(identity, this.identityText({ ...meta, cwd: work.cwd }));
   // A card clone the harness placed is the folder the worker now runs in. A registry cwd that no longer
   // exists is refreshed to it, so the roster and the Unity broker follow the spawn.
   if (work && work.cwd !== join(hiveScratchRoot(), meta.id)) this.refreshInvalidCwd(root, meta.id, work.cwd);
@@ -899,7 +900,7 @@ export function setArchived(this: HiveManager, id: string, archived: boolean, ca
     }
     const kind = archived ? 'archive' : 'unarchive';
     const problem = causeProblem(cause, kind);
-    const why = problem ?? (archived ? archiveRefusal(agent, cause as ArchiveCause, Date.now()) : null);
+    const why = problem ?? (archived ? archiveRefusal(agent, cause as ArchiveCause, Date.now(), this.hasLivePty(id)) : null);
     if (why) {
       this.appendLog({ kind: `${kind}-refused`, agentId: id, ...causeFields(cause), why });
       return false;
@@ -935,12 +936,12 @@ export function archiveOnExit(this: HiveManager, id: string, cause?: ArchiveCaus
  * hive commit is synchronous git on the main thread). Unknown ids and ones
  * already in the asked state are skipped. Putting an ARCHIVED agent dormant is an
  * unarchive: it needs a cause, writes an unarchive row and stamps unarchivedAt.
- * Best-effort, never throws.
+ * Returns the ids that actually changed. Best-effort, never throws.
  */
-export function setDormancy(this: HiveManager, changes: { dormant: string[]; archived: string[] }, cause?: ArchiveCause): void {
+export function setDormancy(this: HiveManager, changes: { dormant: string[]; archived: string[] }, cause?: ArchiveCause): string[] {
   for (const id of [...changes.dormant, ...changes.archived]) this.forgetSession(id);
   const root = this.root();
-  if (!root) return;
+  if (!root) return [];
   try {
     const reg = this.registry();
     const changed: string[] = [];
@@ -963,7 +964,7 @@ export function setDormancy(this: HiveManager, changes: { dormant: string[]; arc
     for (const id of changes.archived) {
       const agent = reg.agents[id];
       if (!agent || (agent.archived && !agent.dormant)) continue;
-      const why = causeProblem(cause, 'archive') ?? archiveRefusal(agent, cause as ArchiveCause, Date.now());
+      const why = causeProblem(cause, 'archive') ?? archiveRefusal(agent, cause as ArchiveCause, Date.now(), this.hasLivePty(id));
       if (why) { this.appendLog({ kind: 'archive-refused', agentId: id, ...causeFields(cause), why }); continue; }
       agent.archived = true;
       agent.dormant = false;
@@ -972,12 +973,13 @@ export function setDormancy(this: HiveManager, changes: { dormant: string[]; arc
       changed.push(id);
       this.appendLog({ kind: 'archive', agentId: id, archived: true, ...causeFields(cause) });
     }
-    if (!changed.length) return;
+    if (!changed.length) return changed;
     this.atomicWriteJson(join(root, 'registry.json'), reg);
     this.commit(`hive: dormancy ${changed.join(', ')}`);
     if (changes.archived.length) this.requeueReviewCards();
     for (const id of changes.dormant) if (changed.includes(id)) this.releaseHeldAnswer(id);
-  } catch { /* best-effort */ }
+    return changed;
+  } catch { return []; /* best-effort */ }
 }
 
 

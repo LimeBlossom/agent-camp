@@ -274,16 +274,16 @@ test(`13b: dormant:true teardown on an ALREADY-ARCHIVED agent (silent unarchive 
 // Runs the real teardownPty source (extracted from mainPty.ts, so its supersededBy derivation is what executes)
 // against a real HiveManager; every other collaborator is a no-op stub.
 const ts = require('typescript');
-function loadTeardown(hive) {
+function loadTeardown(hive, extra = {}) {
   const full = read('src/main/mainPty.ts');
   const start = full.indexOf('export function teardownPty(');
   const code = ts.transpile(full.slice(start, full.indexOf('\n}\n', start) + 2).replace('export function', 'function'), { target: ts.ScriptTarget.ES2022, alwaysStrict: false, noImplicitUseStrict: true });
   const stub = () => new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : stub()), apply: () => undefined });
   const real = { hive, ptyToAgent: new Map(), liveWorkers: new Map(), worktreePaths: new Map(), worktreeOrigins: new Map(), ptyRunSessions: new Map(),
-    failedLimitSwitchPtys: new Set(), externalRestartQuitting: false, console, Map, Set, Date, Object, Array, Symbol, undefined };
+    failedLimitSwitchPtys: new Set(), externalRestartQuitting: false, ...extra, console, Map, Set, Date, Object, Array, Symbol, undefined };
   const scope = new Proxy(real, { has: (o, k) => typeof k === 'string' && (k in o || !(k in globalThis)) , get: (o, k) => (typeof k === 'symbol' ? undefined : k in o ? o[k] : stub()) });
   const teardownPty = new Function('scope', 'with (scope) { ' + code + '; return teardownPty; }')(scope);
-  return { teardownPty, ptyToAgent: real.ptyToAgent };
+  return { teardownPty, ptyToAgent: real.ptyToAgent, real };
 }
 
 test(`14: refused archive inside teardownPty per exit kind | in window: archived false, PTY unmapped, one archive-refused row, no throw; same kinds at 61 s archive`, async (t) => {
@@ -485,4 +485,108 @@ test(`22d: static coverage of unarchive calls | source scan requires a cause lit
 test(`8c: beat:dormancy-plan is not an explicit bypass | only act:archive-agent, card-close, done-release bypass R3; test asserts beat:dormancy-plan is gated`, () => {
   assert.deepEqual(Object.entries(CALLERS()).filter(([, v]) => v.explicit).map(([k]) => k).sort(), [...EXPLICIT].sort());
   assert.equal(CALLERS()['beat:dormancy-plan'].explicit, false);
+});
+
+test(`22e: refused unarchive is not success | unknown caller: no agent-unarchived row, no hive:agentUnarchived emit, edit receipt not ok, registry stays archived`, async (t) => {
+  const { hive, archive, entry, rows, home } = await rig(t);
+  fs.writeFileSync(path.join(home, 'roster.json'), JSON.stringify({ version: 1, savedAt: '', agents: [], archived: [], restorable: [], queues: {}, selectedId: null }));
+  archive();
+  const emitted = [];
+  hive.emit = (ch) => { emitted.push(ch); };
+  const saved = causeMod.ARCHIVE_CALLERS['act:unarchive-agent'];
+  delete causeMod.ARCHIVE_CALLERS['act:unarchive-agent'];
+  try { hive.applyUnarchiveAgentMessage('boss', { agentId: 'charm', reason: 'back' }); } finally { causeMod.ARCHIVE_CALLERS['act:unarchive-agent'] = saved; }
+  assert.equal(entry().archived, true);
+  assert.equal((await rows('agent-unarchived')).length, 0);
+  assert.equal((await rows('unarchive-refused')).length, 1);
+  assert.ok(!emitted.includes('hive:agentUnarchived'), 'no unarchived event');
+  assert.ok(!entry().unarchiveHold, 'no unarchive hold');
+});
+
+test(`22f: never-archived agent goes dormant on any cause | blank/unknown/missing cause: dormant true, one dormant row, no unarchive/refused rows, setDormancy returns the id`, async (t) => {
+  for (const c of [undefined, cause('nope'), cause(''), { caller: 'pty-exit', reason: '' }]) {
+    const { hive, entry, rows } = await rig(t);
+    assert.deepEqual(hive.setDormancy({ dormant: ['charm'], archived: [] }, c), ['charm']);
+    assert.equal(entry().dormant, true);
+    assert.equal(entry().archived, false);
+    assert.equal((await rows('dormant')).length, 1);
+    assert.equal((await rows('unarchive')).length + (await rows('unarchive-refused')).length, 0);
+  }
+});
+
+// ---- follow-up 5570-2: no-ptyId callers and superseded-PTY side effects (design rows 7e..7g) ----
+const livePty = (hive, on = true) => { assert.equal(typeof hive.setLivePtyCheck, 'function', 'hive.setLivePtyCheck(fn) exists'); hive.setLivePtyCheck((id) => on && id === 'charm'); };
+
+test('7e2: explicit no-ptyId callers archive an agent with a live PTY, inside and outside the window', async (t) => {
+  for (const name of EXPLICIT) {
+    const { hive, archive, unarchive, entry } = await rig(t);
+    livePty(hive);
+    archive(); unarchive(); advance(5);
+    assert.equal(hive.setArchived('charm', true, cause(name)), true, name + ' at 5 s');
+    assert.equal(entry().archived, true, name);
+    unarchive(); advance(120);
+    assert.equal(hive.setArchived('charm', true, cause(name)), true, name + ' at 120 s');
+  }
+});
+
+test('7e3: beat:dormancy-plan with a live PTY | refused live-pty outside the window; no live PTY archives; in window with no live PTY stays stale-after-unarchive', async (t) => {
+  const a = await rig(t);
+  livePty(a.hive);
+  a.hive.setDormancy({ dormant: [], archived: ['charm'] }, cause('beat:dormancy-plan'));
+  assert.equal(a.entry().archived, false);
+  assert.equal((await a.rows('archive-refused')).at(-1).why, 'live-pty');
+  livePty(a.hive, false);
+  a.hive.setDormancy({ dormant: [], archived: ['charm'] }, cause('beat:dormancy-plan'));
+  assert.equal(a.entry().archived, true);
+  const b = await rig(t);
+  livePty(b.hive, false);
+  b.archive(); b.unarchive(); advance(5);
+  b.hive.setDormancy({ dormant: [], archived: ['charm'] }, cause('beat:dormancy-plan'));
+  assert.equal(b.entry().archived, false);
+  assert.equal((await b.rows('archive-refused')).at(-1).why, 'stale-after-unarchive');
+});
+
+test('7e4: archiveOnExit and setArchived without a ptyId, non-explicit caller, live PTY | refused live-pty; a teardown cause with a ptyId is not affected', async (t) => {
+  const { hive, entry, rows } = await rig(t);
+  livePty(hive);
+  assert.equal(hive.archiveOnExit('charm', cause('pty-exit')), false);
+  assert.equal(hive.setArchived('charm', true, cause('breaker:stop')), false);
+  assert.equal(entry().archived, false);
+  assert.equal((await rows('archive-refused')).at(-1).why, 'live-pty');
+  assert.equal(hive.setArchived('charm', true, { ...cause('pty:kill'), ptyId: 'A' }), true, 'own-PTY teardown archive unaffected');
+});
+
+function spies() {
+  const calls = [];
+  const rec = (n) => (...a) => { calls.push(n + ':' + a.join(',')); };
+  return { calls, extra: { breaker: { forget: rec('breaker.forget') }, telemetry: { forgetAgent: rec('telemetry.forgetAgent') }, liveSessions: new Map([['charm', 'live']]), confirmedModels: new Map([['charm', 'm']]) } };
+}
+const KINDS = [{ exited: true, caller: 'pty-exit' }, { caller: 'pty:kill' }, { dormant: true, caller: 'beat:dormancy-plan' }, { exited: true, caller: 'pty-exit', reason: 'declined' }];
+
+test('7e5: superseded old PTY teardown, per kind | agent-keyed cleanup untouched (breaker, telemetry, liveSessions, confirmedModels), agent neither archived nor dormant, own PTY unmapped', async (t) => {
+  for (const k of KINDS) {
+    const { hive, entry } = await rig(t);
+    const s = spies();
+    const { teardownPty, ptyToAgent, real } = loadTeardown(hive, s.extra);
+    ptyToAgent.set('A', 'charm'); ptyToAgent.set('B', 'charm');
+    teardownPty('A', { reason: 'because', ...k });
+    const tag = JSON.stringify(k);
+    assert.deepEqual(s.calls, [], 'no agent-keyed forget calls ' + tag);
+    assert.ok(real.liveSessions.has('charm') && real.confirmedModels.has('charm'), 'live agent maps kept ' + tag);
+    assert.equal(entry().archived, false, tag);
+    assert.equal(entry().dormant, false, tag);
+    assert.ok(!ptyToAgent.has('A') && ptyToAgent.has('B'), 'only A unmapped ' + tag);
+  }
+});
+
+test('7g: sole-PTY teardown, per kind | agent-keyed cleanup still runs (control for 7e5)', async (t) => {
+  for (const k of KINDS) {
+    const { hive } = await rig(t);
+    const s = spies();
+    const { teardownPty, ptyToAgent, real } = loadTeardown(hive, s.extra);
+    ptyToAgent.set('A', 'charm');
+    teardownPty('A', { reason: 'because', ...k });
+    assert.ok(s.calls.some((c) => c.startsWith('breaker.forget')) && s.calls.some((c) => c.startsWith('telemetry.forgetAgent')), JSON.stringify(k));
+    assert.ok(!real.liveSessions.has('charm') && !real.confirmedModels.has('charm'), JSON.stringify(k));
+  }
 });

@@ -97,6 +97,8 @@ function restartHarness() {
     CampRestartController: FakeController,
     app: { isPackaged: true, getAppPath: () => '/app' },
     campInstallDir: '/install',
+    campArgv: [],
+    campPid: 1,
     readCampBuildSha: () => 'a'.repeat(40),
     existsSync: () => false,
     campWorkerBlockers: (sender, skip) => { seen.blockers.push([sender, skip]); return []; },

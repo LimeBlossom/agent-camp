@@ -49,8 +49,11 @@ async function floor(t, testBody, card = {}) {
   const ready = { branch: 'w', worktree: r.dir, head: r.head, then: 'implement', uncovered: [] };
   const readyMsg = { to: 'harness', act: 'task-patch', body: { id: 'c1', testsReady: ready } };
   const card1 = () => hive.tasks().tasks.find((c) => c.id === 'c1');
+  // Card task-20261213-done-gate-tests-step: a done at the testsReady head waits for the checkpoint, whose observer is a
+  // stub here, so settle it as the real one does for a head that holds the fix.
+  const settleFixInHead = async () => { hive.settleTestsCheckpoint('c1', 'Checkpoint: head already holds the fix.', 'no-restart'); await hive.routeSettled(); };
   const mailSubjects = (agent) => hive.inbox(agent).map((m) => m.subject);
-  return { hive, send, r, ready, readyMsg, card1, observed, mailSubjects };
+  return { hive, send, r, ready, readyMsg, card1, observed, mailSubjects, settleFixInHead };
 }
 
 test('a worker testsReady whose tests pass on the base clears testsReady, mails the worker and never starts the checkpoint', async (t) => {
@@ -132,9 +135,11 @@ test('a done refused during a red base check is applied once the check settles r
   assert.equal(f.hive.inbox('god-1').filter((m) => m.act === 'done').length, 0, 'the done is held while the check runs');
   assert.equal(f.mailSubjects('worker-1').filter((s) => RE_SEND_SUBJECT.test(s)).length, 0, 'no re-send mail while the check runs');
   await f.hive.redOnBaseSettled();
+  await f.settleFixInHead();
   assert.equal(f.hive.inbox('god-1').filter((m) => m.act === 'done').length, 1, 'the held done reaches the Boss once red settles');
   assert.equal(f.mailSubjects('worker-1').filter((s) => RE_SEND_SUBJECT.test(s)).length, 0, 'no re-send mail once red settles');
-  assert.deepEqual(f.observed, [['worker-1', 'c1', f.r.head]], 'the checkpoint still starts');
+  // A held done re-arms the checkpoint once; the real observer dedupes an in-flight card+head signal (testsCheckpoint.observe).
+  assert.deepEqual([...new Set(f.observed.map((o) => JSON.stringify(o)))].map((o) => JSON.parse(o)), [['worker-1', 'c1', f.r.head]], 'the checkpoint still starts');
 });
 
 test('a done refused during a green base check is answered by the refusal mail, not the re-send mail (card 2090)', async (t) => {
@@ -188,5 +193,6 @@ test('a done sent again during the hold is held without a second mail, and one d
   assert.doesNotMatch(held[0].body, /send this again/, 'the worker is not told to send again');
   assert.match(held[0].body, /send nothing more/);
   await f.hive.redOnBaseSettled();
+  await f.settleFixInHead();
   assert.equal(f.hive.inbox('god-1').filter((m) => m.act === 'done').length, 1, 'one done reaches the Boss');
 });

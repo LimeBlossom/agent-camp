@@ -65,7 +65,21 @@ export function parseProcUptime(raw: string): number | null {
 }
 
 const INTERPRETERS = /^(python(\d+(\.\d+)*)?|node|nodejs|bash|sh|zsh|dash|perl|ruby|pwsh)$/;
-const INLINE_CODE_FLAGS = new Set(['-c', '-e', '-m', '--eval', '--print', '-p']);
+const NODE_INLINE_FLAGS = new Set(['-e', '--eval', '-p', '--print']);
+const PYTHON_INLINE_FLAGS = new Set(['-c', '-m']);
+const E_INLINE_FLAGS = new Set(['-e']);
+const SHELL_INLINE_FLAGS = new Set(['-c']);
+const PWSH_INLINE_FLAGS = new Set(['-c', '-Command']);
+const NO_INLINE_FLAGS: ReadonlySet<string> = new Set();
+
+/** Flags after which the interpreter runs inline code, so no script name follows. */
+function interpreterInlineFlags(cmd: string): ReadonlySet<string> {
+  if (cmd === 'node' || cmd === 'nodejs') return NODE_INLINE_FLAGS;
+  if (cmd.startsWith('python')) return PYTHON_INLINE_FLAGS;
+  if (cmd === 'ruby' || cmd === 'perl') return E_INLINE_FLAGS;
+  if (cmd === 'pwsh') return PWSH_INLINE_FLAGS;
+  return SHELL_INLINE_FLAGS;
+}
 const NODE_VALUE_FLAGS = new Set([
   '-r', '--require', '--import', '--loader', '--experimental-loader', '-C', '--conditions', '--env-file', '--title', '--inspect-port'
 ]);
@@ -146,9 +160,10 @@ export function formatJobLabel(argv: readonly string[]): string {
   const cmd = basename(argv[i]);
   if (INTERPRETERS.test(cmd)) {
     const valueFlags = interpreterValueFlags(cmd);
+    const inlineFlags = interpreterInlineFlags(cmd);
     let j = i + 1;
     while (j < argv.length && argv[j].startsWith('-')) {
-      if (INLINE_CODE_FLAGS.has(argv[j])) break;
+      if (inlineFlags.has(argv[j])) break;
       j += !argv[j].includes('=') && valueFlags.has(argv[j]) ? 2 : 1;
     }
     if (j < argv.length && !argv[j].startsWith('-')) {

@@ -1,7 +1,7 @@
 import { withoutBacklog } from './backlog';
 import { cardColumnsOf } from './waitingOn';
 
-export const KANBAN_STATUSES = ['todo', 'doing', 'review', 'blocked', 'done'] as const;
+export const KANBAN_STATUSES = ['todo', 'doing', 'review', 'merging', 'blocked', 'done'] as const;
 export type KanbanStatus = (typeof KANBAN_STATUSES)[number];
 
 /** The Tasks kanban's columns and header count. Shelved cards are in the Backlog tab only.

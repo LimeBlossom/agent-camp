@@ -93,6 +93,22 @@ for (const [source, entry] of [['stored', SONNET], ['fresh-restart', LOCAL]]) {
   });
 }
 
+for (const [name, engine, expected] of [['below strong', SONNET, OPUS], ['a local model', LOCAL, OPUS], ['an eligible strong', SOL, SOL]]) {
+  test(`hard card engine ${name} ${expected === SOL ? 'is honoured' : 'is ignored for the strong walk'}`, () => {
+    const { choose } = picker({ card: { ...HARD, engine: `${engine.provider}/${engine.model}` } });
+    const result = choose();
+    assert.deepEqual(result.entry, expected);
+    if (expected !== SOL) assert.match(result.reason, /card engine .* ignored: ineligible for the hard step/);
+  });
+}
+
+test('hard card engine on the strong walk with no quota falls through with a note', () => {
+  const { choose } = picker({ card: { ...HARD, engine: `${OPUS.provider}/${OPUS.model}` }, readings: { [OPUS.model]: spent } });
+  const result = choose();
+  assert.deepEqual(result.entry, SOL);
+  assert.match(result.reason, /card engine .* ignored: no available quota/);
+});
+
 test('hard fresh start still honours an eligible strong pin', () => {
   const { choose } = picker({ pin: { source: 'stored', entry: SOL } });
   assert.deepEqual(choose(OPUS).entry, SOL);

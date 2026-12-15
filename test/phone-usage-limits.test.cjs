@@ -213,7 +213,7 @@ function createPage(states) {
       status: 200,
       json: () => Promise.resolve(states[Math.min(polls++, states.length - 1)]),
     }),
-    setInterval(fn) { timer = fn; },
+    setInterval: (fn) => { timer = fn; },
     Date, JSON, Object, Array, String,
   };
   vm.runInNewContext(SCRIPT, ctx);

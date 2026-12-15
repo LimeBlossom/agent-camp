@@ -9,6 +9,11 @@ export interface RelaunchCampOptions {
   launchAfterExit: (appImage: string, args: string[], pid: number) => Promise<void>;
 }
 
+/** The hive host's relaunchCamp reaches main's real app.relaunch through this, so the call stays in this file. */
+export function relaunchElectron(app: { relaunch(options?: Electron.RelaunchOptions): void }, options?: Electron.RelaunchOptions): void {
+  app.relaunch(options);
+}
+
 export function relaunchCamp(options: RelaunchCampOptions): void {
   if (!options.appImage) { options.app.relaunch(); return; }
   void options.launchAfterExit(options.appImage, options.args, options.pid)

@@ -39,7 +39,8 @@ export function parseDesignTable(text: unknown): { rows: DesignRow[]; error?: un
     const [state = '', path = '', test = ''] = c.map(unquote);
     if (!state && !path && !test) continue;
     if (!test) return { error: `the design table row "${state} | ${path}" has no test: every path needs the test that covers it` };
-    if (norm(test).length < MIN_TEST_NAME_LENGTH) return { error: `the design table row "${state} | ${path}" names the test "${test}", which is too short to identify one test: use at least ${MIN_TEST_NAME_LENGTH} characters of the test title` };
+    const short = test.split('; ').map(norm).find((p) => p.length < MIN_TEST_NAME_LENGTH);
+    if (short !== undefined) return { error: `the design table row "${state} | ${path}" names the test "${short || test}", which is too short to identify one test: use at least ${MIN_TEST_NAME_LENGTH} characters of the test title` };
     rows.push({ state, path, test });
   }
   if (!rows.length) return { error: 'the design table has no rows' };
@@ -63,8 +64,14 @@ export function withoutDesignTables(text: string, marker: string): string {
   return out.join('\n');
 }
 
-/** The rows no test title covers: a title covers a row when it contains the row's test name. */
-export function designRowsMissing(rows: readonly DesignRow[], titles: readonly string[]): DesignRow[] {
+/** The parts of a row's Test cell no title contains. A cell may name several tests joined by '; '; each part needs a title. */
+export function designPartsMissing(row: DesignRow, titles: readonly string[]): string[] {
   const have = titles.map(norm);
-  return rows.filter((r) => !have.some((t) => t.includes(norm(r.test))));
+  const parts = row.test.split('; ').map(norm);
+  return parts.filter((p) => p.length < MIN_TEST_NAME_LENGTH || !have.some((t) => t.includes(p)));
+}
+
+/** The rows with a test part no title covers: a title covers a part when it contains it. */
+export function designRowsMissing(rows: readonly DesignRow[], titles: readonly string[]): DesignRow[] {
+  return rows.filter((r) => designPartsMissing(r, titles).length > 0);
 }

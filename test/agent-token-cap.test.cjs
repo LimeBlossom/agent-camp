@@ -2,27 +2,23 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const { MAX_AGENT_TOKEN_CAP } = loadTs('src/shared/tokenCaps.ts');
 
-// config.ts resolves its file through Electron's app.getPath(). Point that one
-// dependency at a throwaway userData root so this test never touches the real
-// application config.
-const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'md-agent-cap-'));
+// config.ts resolves its file through Electron's app.getPath() and a swappable file store: both point at memory.
 const electron = require.resolve('electron');
 require.cache[electron] = {
   id: electron,
   filename: electron,
   loaded: true,
-  exports: { app: { getPath: () => userData } }
+  exports: { app: { getPath: () => '/memory/userData' } }
 };
 
-const { readConfig, setAgentTokenCap, writeConfig } = loadTs('src/main/config.ts');
+const { readConfig, setAgentTokenCap, writeConfig, setConfigFileStore } = loadTs('src/main/config.ts');
+const { memoryConfigStore } = require('../test-support/memory-config-store.cjs');
 
-test.after(() => fs.rmSync(userData, { recursive: true, force: true }));
+test.beforeEach(() => setConfigFileStore(memoryConfigStore()));
+test.after(() => setConfigFileStore());
 
 test('consecutive agent caps survive an interleaved config update', () => {
   writeConfig({ agentTokenCaps: { existing: 50 } });

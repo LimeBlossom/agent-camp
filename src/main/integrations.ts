@@ -16,7 +16,8 @@
  *
  * Contract: hive/docs/integrations-spec.md.
  */
-import { app, safeStorage } from 'electron';
+import { app, safeStorage, inHiveHost } from './electronBridge';
+import { fire, hostSecrets } from './hostElectron';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import {
@@ -111,6 +112,8 @@ export function setSecret(secretRef: string, plaintext: string): { ok: boolean; 
     if (!safeStorage.isEncryptionAvailable()) {
       return { ok: false, error: 'OS secret encryption is unavailable; refusing to store a secret in plaintext' };
     }
+    // Hive host: safeStorage is main-only and sync. Main encrypts and writes; the host keeps the plaintext in memory.
+    if (inHiveHost) { hostSecrets().set(secretRef, plaintext); fire('secrets', 'set', [secretRef, plaintext]); return { ok: true }; }
     const cipher = safeStorage.encryptString(plaintext).toString('base64');
     const blob = readSecretBlob();
     blob[secretRef] = cipher;
@@ -125,6 +128,7 @@ export function setSecret(secretRef: string, plaintext: string): { ok: boolean; 
  *  undefined if absent or undecryptable (the broker maps that to 503 no_secret). */
 export function getSecret(secretRef: string | undefined): string | undefined {
   if (!secretRef) return undefined;
+  if (inHiveHost) return hostSecrets().get(secretRef);
   const cipher = readSecretBlob()[secretRef];
   if (!cipher) return undefined;
   try {
@@ -135,15 +139,25 @@ export function getSecret(secretRef: string | undefined): string | undefined {
   }
 }
 
+/** Main, host mode: every stored secret decrypted, for the hive host's init snapshot (it cannot call safeStorage). */
+export function decryptAllSecrets(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const ref of Object.keys(readSecretBlob())) { const v = getSecret(ref); if (v !== undefined) out[ref] = v; }
+  return out;
+}
+
 /** Whether a secret is stored for this ref (no decryption). */
 export function hasSecret(secretRef: string | undefined): boolean {
   if (!secretRef) return false;
+  if (inHiveHost) return hostSecrets().has(secretRef);
   return !!readSecretBlob()[secretRef];
 }
 
 /** Delete a stored secret. Idempotent. */
 export function deleteSecret(secretRef: string | undefined): void {
   if (!secretRef) return;
+  // Hive host: main owns the file writes, in order with setSecret.
+  if (inHiveHost) { hostSecrets().delete(secretRef); fire('secrets', 'delete', [secretRef]); return; }
   const blob = readSecretBlob();
   if (secretRef in blob) {
     delete blob[secretRef];

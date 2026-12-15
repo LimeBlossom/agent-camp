@@ -1,6 +1,6 @@
 import { hasOpenAsk } from './openAsk';
 import { getUnmetDependencies } from './taskDeps';
-import { computeWaitingOn } from './waitingOn';
+import { cardColumnsOf, computeWaitingOn } from './waitingOn';
 import { isTaskPriority, priorityLevel, priorityRank } from './taskPriority';
 import type { TaskPriority } from './taskPriority';
 
@@ -30,21 +30,23 @@ export const WAITING_ON: readonly WaitingOn[] = ['lime', 'card', 'worker', 'prog
 interface WaitCard { id: string; status?: unknown; dependsOn?: unknown; humanQA?: unknown }
 
 /** The reason a card waits, or null for done cards and blocked cards with no ask or open dependency (a parked or reviewing card is neither in progress nor waiting on a worker). */
-export function waitingOn(card: WaitCard, all: readonly WaitCard[]): WaitingOn | null {
+export function waitingOn(card: WaitCard, all: readonly WaitCard[], columnOf?: (c: unknown) => string): WaitingOn | null {
   if (card.status === 'done') return null;
   if (hasOpenAsk(card)) return 'lime';
   if (getUnmetDependencies(card as never, all as never).length > 0) return 'card';
   const waits = computeWaitingOn(card, all);
   if (waits.some((w) => w.kind === 'card')) return 'card';
   if (waits.length > 0) return null;
-  if (card.status === 'doing') return 'progress';
-  if (card.status === 'todo') return 'worker';
+  const column = (columnOf ?? cardColumnsOf(all))(card);
+  if (column === 'doing') return 'progress';
+  if (column === 'todo') return 'worker';
   return null;
 }
 
 /** Every card's reason by id, so a filter over a column's slice still sees the whole board's dependencies. */
 export function waitingReasons(all: readonly WaitCard[]): Map<string, WaitingOn | null> {
-  return new Map(all.map((c) => [c.id, waitingOn(c, all)]));
+  const columnOf = cardColumnsOf(all);
+  return new Map(all.map((c) => [c.id, waitingOn(c, all, columnOf)]));
 }
 
 /** How many cards wait on each reason. */

@@ -24,7 +24,9 @@ export type WaitingOnEntry =
   /** The harness is running the card's new tests against the merge base (card 2504): the worker waits for the checkpoint's fresh session. */
   | { kind: 'harness-check'; check: 'red-on-base'; since: string }
   /** A prior holder's uncommitted work blocks the start: mustAct names who clears it (the holder commits, or the Boss records keep or discard). */
-  | { kind: 'dirty-worktree'; mustAct: 'holder' | 'boss'; holder: string; path: string; since: string };
+  | { kind: 'dirty-worktree'; mustAct: 'holder' | 'boss'; holder: string; path: string; since: string }
+  /** A live agent's worktree holds the card's branch: the pool waits for that agent instead of reclaiming the card every pass. */
+  | { kind: 'branch-held'; holder: string; path: string; since: string };
 
 /** A wait a worker declared on its own card with a task-patch waitingOn (card 2400), stored as the card's
  *  workerWait. A restart wait holds until the next Camp start, a date wait until that time, and a card wait
@@ -209,6 +211,16 @@ function waitsIn(card: unknown, board: BoardIndex): WaitingOnEntry[] {
     });
   }
 
+  const held = card.branchHeldWait;
+  if (isRaw(held)) {
+    waits.push({
+      kind: 'branch-held',
+      holder: typeof held.holder === 'string' ? held.holder : '',
+      path: typeof held.path === 'string' ? held.path : '',
+      since: typeof held.since === 'string' ? held.since : '',
+    });
+  }
+
   return waits;
 }
 
@@ -223,6 +235,7 @@ export function waitLabel(w: WaitingOnEntry): string {
   if (w.kind === 'date') return `date ${w.until}`;
   if (w.kind === 'engine') return `${w.engine} turn`;
   if (w.kind === 'harness-check') return `harness check ${w.check}`;
+  if (w.kind === 'branch-held') return `branch held by ${w.holder}`;
   if (w.kind === 'dirty-worktree') return w.mustAct === 'boss' ? 'dirty-worktree (Boss must record keep or discard)' : `dirty-worktree (${w.holder} must commit)`;
   return w.kind;
 }
@@ -251,11 +264,12 @@ export function cardColumnsOf(allTasks: readonly unknown[]): (card: unknown) => 
   return (card) => columnIn(card, board);
 }
 
-export type CardColumn = 'todo' | 'doing' | 'review' | 'blocked' | 'done';
+export type CardColumn = 'todo' | 'doing' | 'review' | 'merging' | 'blocked' | 'done';
 
 function columnIn(card: unknown, board: BoardIndex): CardColumn {
   if (!isRaw(card)) return 'todo';
   if (card.status === 'done') return 'done';
+  if (card.verifying && !limeAskOpen(card)) return 'merging';
   if (doneAwaitsBoss(card) && !limeAskOpen(card)) return 'review';
   if (card.status === 'blocked' || blockedIn(card, board)) return 'blocked';
   return card.status === 'doing' ? 'doing' : 'todo';

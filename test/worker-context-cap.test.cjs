@@ -116,7 +116,7 @@ test('the shared spawn boundary enforces the cap after config and engine model s
   const src = indexSource();
   const coreAt = src.indexOf('async function spawnAgentCore(');
   const core = src.slice(coreAt, src.indexOf('\n}\n', src.indexOf('ptyManager.spawn({ ...opts, creditsOnly: creditsOnlyRun, localOnly }, owner)', coreAt)));
-  const policy = core.indexOf("Object.assign(opts, contextLaunch(opts, provider, contextRule('compact')))");
+  const policy = core.indexOf("Object.assign(opts, contextLaunch(opts, provider, contextRule('compact')");
   assert.ok(policy > 0, 'spawnAgentCore applies contextLaunch (workerLaunch.ts), which adds the worker cap');
   assert.ok(policy > core.indexOf("args.push('--model', m)"));
   assert.ok(policy > core.indexOf('...inj.env'));

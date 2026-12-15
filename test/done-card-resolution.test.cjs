@@ -2,16 +2,13 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
+const { memoryHive } = require('../test-support/memory-hive.cjs');
 
 const { resolveDoneCard } = loadTs('src/main/doneCard.ts');
 const { doneAutoBlockPatch, AUTO_BLOCK_NOTE } = loadTs('src/main/doneAutoBlock.ts');
 const { handleHarnessFfMerge } = loadTs('src/main/harnessFfMerge.ts');
-const { HiveManager } = loadTs('src/main/hive.ts');
 
 const boss = (to) => to === 'boss' || to === 'god';
 const card = (id, status, extra = {}) => ({ id, status, assignee: 'w1', brief: 'did it', ...extra });
@@ -41,8 +38,8 @@ const helperCards = [
 ];
 
 // The git stub answers every call; the folder only has to exist, since a merge repo missing from disk is a config error.
-const CAMP_REPO = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-card-camp-'));
-test.after(() => rmTree(CAMP_REPO));
+// This directory is read-only here: nothing is created, written or removed.
+const CAMP_REPO = __dirname;
 
 const gatedMerge = (msg) => handleHarnessFfMerge('w1', msg, helperCards, {
   repos: { GT: '', HoHo: '', Camp: CAMP_REPO },
@@ -126,13 +123,12 @@ test('a done naming no card falls back to the sole doing card, but not between t
 });
 
 async function hiveWith(t, tasks) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-card-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
+  const mh = memoryHive();
+  const { hive, home } = mh;
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks(tasks.map((x) => ({ title: x.id, dependsOn: [], createdAt: '2026-11-29T00:00:00Z', ...x })));
-  const send = (name, msg) => fs.writeFileSync(path.join(home, 'hive', 'agents', 'w1', 'outbox', name), JSON.stringify(msg));
+  const send = (name, msg) => mh.store.writeText(path.join(home, 'hive', 'agents', 'w1', 'outbox', name), JSON.stringify(msg));
   return { hive, send };
 }
 

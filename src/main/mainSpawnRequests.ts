@@ -305,7 +305,7 @@ export async function processSpawnRequest(filePath: string): Promise<void> {
   appendEngineLedger({
     kind: 'start', workerId, objective: objective.slice(0, 200),
     provider: raw.provider ?? inferAgentProvider(launch.command), model: raw.model,
-    chosenBy: engineNote ? 'ladder' : 'named', engines: engines.length ? engines : undefined,
+    chosenBy: engineNote ? 'ladder' : 'named', workKind: raw.kind ?? 'code', engines: engines.length ? engines : undefined,
     reason: engineNote || undefined, difficulty, effort, usage: engineUsage()
   });
 

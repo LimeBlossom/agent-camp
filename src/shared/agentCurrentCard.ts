@@ -73,7 +73,7 @@ export function currentCard(tasks: ReadonlyArray<CardLike>, agentId: string, opt
   }
   if (!opts.working) return null;
   const lastBlocked = tasks
-    .filter((t) => t.assignee === agentId && t.status !== 'done' && typeof t.id === 'string' && ['blocked', 'review'].includes(cardColumn(t, tasks)))
+    .filter((t) => t.assignee === agentId && t.status !== 'done' && typeof t.id === 'string' && ['blocked', 'review', 'merging'].includes(cardColumn(t, tasks)))
     .sort((a, b) => updatedMs(b) - updatedMs(a))[0];
   return lastBlocked ? { ...asCurrent(lastBlocked, 0), blocked: true } : null;
 }

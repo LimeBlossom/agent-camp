@@ -442,7 +442,9 @@ test('a burst whose only changes are tracked files the commit never stages is no
 test('a doing patch past a date park logs worker-wait-released with the date', async (t) => {
   const { hive, send, card } = await floor(t);
   const until = new Date(Date.now() - 60000).toISOString();
-  hive.writeTasks([{ id: 'mine', title: 'Mine', assignee: 'worker-1', status: 'todo', dependsOn: [], priority: 'high', createdAt: '2026-10-02T07:00:00.000Z', workerWait: { kind: 'date', until } }]);
+  // Card 3523: a park releases the assignee, except on a small batch sharing one claim; the batch keeps the card on worker-1.
+  const batch = { assignee: 'worker-1', assignment: 'pool', claimId: 'claim-b', status: 'todo', dependsOn: [], priority: 'high', createdAt: '2026-10-02T07:00:00.000Z', project: 'PokeCamp' };
+  hive.writeTasks([{ ...batch, id: 'mine', title: 'Mine', workerWait: { kind: 'date', until } }, { ...batch, id: 'mate', title: 'Mate' }]);
   send('worker-1', { to: 'harness', act: 'task-patch', body: { id: 'mine', status: 'doing' } });
   assert.equal(card('mine').status, 'doing');
   assert.equal(card('mine').workerWait, undefined);

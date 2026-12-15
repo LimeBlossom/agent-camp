@@ -295,3 +295,28 @@ test('reviews left pending by a Camp restart are run again on start', async () =
   assert.equal(calls.jobs.length, 1);
   assert.equal(cards.c1.designReview.state, 'passed');
 });
+
+test('a row whose Test cell joins several titles with "; " is covered when every part matches a title', () => {
+  const rows = [{ state: 's', path: 'p', test: 'close clears triage; unknown review keeps triage' }];
+  assert.deepEqual(table().designRowsMissing(rows, ['close clears triage', 'unknown review keeps triage']), []);
+});
+
+test('a multi-title row with one part missing is missing, and the refusal names only that part', () => {
+  const rows = [{ state: 's', path: 'p', test: 'close clears triage; unknown review keeps triage' }];
+  assert.equal(table().designRowsMissing(rows, ['close clears triage']).length, 1);
+  assert.deepEqual(table().designPartsMissing(rows[0], ['close clears triage']), ['unknown review keeps triage']);
+  const card1 = card({ designReview: passed({ rows }), stepsDone: [{ step: 1 }] });
+  const p = worker({ testsReady: ready() }, [card1], { testTitlesAt: () => ['close clears triage'] });
+  assert.equal(p.ok, false);
+  assert.match(p.reason, /"unknown review keeps triage"/);
+  assert.doesNotMatch(p.reason, /"close clears triage/);
+});
+
+test('a too-short part of a multi-title cell is rejected by the parser and reported missing by the gate', () => {
+  const tbl = '| State | Path | Test |\n|---|---|---|\n| s | p | close clears triage; s |';
+  const parsed = table().parseDesignTable(tbl);
+  assert.match(parsed.error, /"s".*too short/);
+  const row = { state: 's', path: 'p', test: 'close clears triage; s' };
+  assert.deepEqual(table().designPartsMissing(row, ['close clears triage']), ['s']);
+  assert.equal(table().designRowsMissing([row], ['close clears triage']).length, 1);
+});

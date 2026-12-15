@@ -83,6 +83,8 @@ input[type=password], input[type=text], select { width: 100%; padding: 8px; font
 h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--ink2); margin: 16px 0 6px; }
 .task { padding: 8px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .task:last-child { border-bottom: 0; }
+.pmerge { font-family: ui-monospace, monospace; font-size: 13px; padding: 2px 0; white-space: pre-wrap; }
+.pmerge.over { color: var(--warn); }
 .pchips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
 .pchip { padding: 6px 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--chip); color: var(--ink); font-size: 14px; }
 .wchip { padding: 6px 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--chip); color: var(--ink); font-size: 14px; }
@@ -118,6 +120,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
   background-repeat: no-repeat;
   background-position: right 8px center;
   padding-right: 24px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .tactive-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 6px; font-size: 12px; }
 .tclear-btn { background: none; border: none; padding: 2px 4px; color: var(--accent); font-size: 12px; font-weight: 600; cursor: pointer; text-decoration: underline; }
@@ -211,6 +214,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
   var taskPriority = (function () { try { var v = localStorage.getItem(TASK_PRIORITY_KEY) || ''; return v === 'next' || v === 'high' || v === 'medium' || v === 'low' ? v : ''; } catch (e) { return ''; } })();
   var taskQuery = (function () { try { return localStorage.getItem(TASK_QUERY_KEY) || ''; } catch (e) { return ''; } })();
   var PAGE_SIZE = 20;
+  var MERGE_BAR_CELLS = 10;
 
   function setTaskPage(p) {
     taskPage = p;
@@ -596,6 +600,12 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
         box.appendChild(stop);
       }
     } else {
+      var again = el('button', 'tailbtn', 'Restart when idle');
+      again.onclick = function () {
+        if (!confirm('Restart Camp once no agent is working? New work is held until then, and Camp relaunches on the current build.')) return;
+        setRestart(true, 'restart');
+      };
+      box.appendChild(again);
       var go = el('button', 'tailbtn', 'Shut down when idle');
       go.onclick = function () {
         if (!confirm('Shut Camp down once no agent is working? New work is held until then, and Camp quits instead of restarting.')) return;
@@ -1008,6 +1018,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
   var refreshSeq = 0;
   function viewChanged() { render(); refresh(); }
 
+  var TASK_STATUSES = ['doing', 'review', 'merging', 'blocked', 'todo', 'done'];
   function renderTasks() {
     if (!data.board) return;
     var tasksPending = servedView !== null && servedView !== tasksViewParam();
@@ -1017,7 +1028,8 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     var boardTotal = data.boardTotal;
 
     // The server has already applied the project, assignee, priority and search filters and the Newest / Oldest sort.
-    var statusCounts = { doing: 0, review: 0, blocked: 0, todo: 0, done: 0 };
+    var statusCounts = {};
+    TASK_STATUSES.forEach(function (s) { statusCounts[s] = 0; });
     data.board.forEach(function (t) {
       var s = t.status || 'todo';
       if (statusCounts[s] !== undefined) statusCounts[s]++;
@@ -1041,7 +1053,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
 
     var sorted = [];
     if (taskSort === 'status') {
-      ['doing', 'review', 'blocked', 'todo', 'done'].forEach(function (s) {
+      TASK_STATUSES.forEach(function (s) {
         var list = filtered.filter(function (t) { return (t.status || 'todo') === s; });
         if (s === 'done') list = list.slice().reverse();
         for (var i = 0; i < list.length; i++) sorted.push(list[i]);
@@ -1070,6 +1082,27 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     var pageTasks = sorted.slice(startIdx, endIdx);
     var filterOn = !!(taskProject || taskAssignee || taskPriority || taskWaiting || taskQuery || taskStatus);
 
+    var mergeLanes = data.mergeProgress || [];
+    put('t:merge:' + JSON.stringify(mergeLanes), function () {
+      var box = el('div', 'pmerge-lines');
+      mergeLanes.forEach(function (l) {
+        var filled = l.fraction === null ? 0 : Math.round(l.fraction * MERGE_BAR_CELLS);
+        var bar = l.running && l.fraction === null ? new Array(MERGE_BAR_CELLS + 1).join('~') : new Array(filled + 1).join('#') + new Array(MERGE_BAR_CELLS - filled + 1).join('-');
+        var parts = [l.lane.toUpperCase() + ' [' + bar + ']'];
+        if (l.running) {
+          parts.push(l.cards + (l.cards === 1 ? ' card' : ' cards'));
+          parts.push(l.expectedMin === null ? l.elapsedMin + ' min' : l.elapsedMin + ' of ~' + l.expectedMin + ' min');
+        } else {
+          parts.push('idle');
+        }
+        if (l.queue.length) {
+          var starving = l.queue.some(function (c) { return c.nearStarved; });
+          parts.push(l.queue.length + ' queued' + (starving ? ' !' : ''));
+        }
+        box.appendChild(el('div', 'pmerge' + (l.overrun ? ' over' : ''), parts.join(' · ')));
+      });
+      return box;
+    });
     put('t:filters:' + JSON.stringify([taskProject, taskStatus, taskAssignee, taskPriority, taskWaiting, taskQuery, taskSort, taskSortDir, total, boardTotal, data.board.length, statusCounts, opts]), function () {
       var wrap = el('div', 'tfilter-bar');
 
@@ -1077,7 +1110,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
       var allChip = el('button', 'pchip' + (!taskStatus ? ' on' : ''), 'All ' + data.board.length);
       allChip.onclick = function () { setTaskStatus(''); render(); };
       statusWrap.appendChild(allChip);
-      ['doing', 'review', 'blocked', 'todo', 'done'].forEach(function (s) {
+      TASK_STATUSES.forEach(function (s) {
         var count = statusCounts[s] || 0;
         var chip = el('button', 'pchip' + (taskStatus === s ? ' on' : ''), s + ' ' + count);
         chip.onclick = function () {

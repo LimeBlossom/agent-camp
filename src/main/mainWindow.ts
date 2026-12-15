@@ -11,6 +11,42 @@ import { hive, isDev, ptyManager } from './mainBoot';
 import { allowQuit, allWindows, persist, syncKeepAwake } from './mainPty';
 import { agyContextDedupe } from './mainBeats';
 import { clampBounds, debounce, DEFAULT_WIN, floorCascade, MIN_WIN, rendererReadyForHires, setRendererReadyForHires, type WindowBounds } from './mainSlack';
+import { inHiveHost } from './electronBridge';
+import { fire, onHostWindows, primaryHostWindow } from './hostElectron';
+
+/**
+ * What a window needs from the hive (card task-20261213-hive-utility-process). In-process mode these read the hive
+ * objects directly; in host mode main's shell (mainShell.ts) replaces them with the host's pushed state and app events.
+ */
+export interface WindowHooks {
+  ptyCount(): number;
+  ptyCountByOwner(wc: Electron.WebContents): number;
+  attachPrimary(wc: Electron.WebContents): void;
+  floorClosed(wc: Electron.WebContents): void;
+  log(event: Record<string, unknown>): void;
+  rendererLoaded(): void;
+  rendererNav(): void;
+  boundsGet(): unknown;
+  boundsSet(b: unknown): void;
+  allowQuit(): boolean;
+  windowsChanged(): void;
+}
+export let windowHooks: WindowHooks = {
+  ptyCount: () => ptyManager.list().length,
+  ptyCountByOwner: (wc) => ptyManager.countByOwner(wc),
+  attachPrimary: (wc) => ptyManager.attachWebContents(wc),
+  floorClosed: (wc) => ptyManager.killByOwner(wc),
+  log: (event) => hive.appendLog(event as never),
+  rendererLoaded: () => agyContextDedupe.clear(),
+  rendererNav: () => setRendererReadyForHires(false),
+  boundsGet: () => persist.getKv('window.bounds'),
+  boundsSet: (b) => persist.setKv('window.bounds', b as never),
+  allowQuit: () => allowQuit,
+  windowsChanged: () => { /* in-process: nothing mirrors the window list */ },
+};
+export function setWindowHooks(h: Partial<WindowHooks>): void { windowHooks = { ...windowHooks, ...h }; }
+/** Floor windows, so main can tell the host which window ids are floors. */
+export const floorWindows = new WeakSet<BrowserWindow>();
 
 /** The PRIMARY window — the one running the hive/god orchestration and the sink
  *  for process-global timer events (missions, breaker, Slack ingestion). It is
@@ -21,6 +57,8 @@ export let mainWindow: BrowserWindow | null = null;
  *  each floor's renderer state (localStorage: agents, queues, selection) is
  *  isolated from every other window's. */
 export let floorSeq = 0;
+// Hive host: mainWindow is the proxy of main's primary window, kept current by main's window list.
+if (inHiveHost) onHostWindows(() => { mainWindow = primaryHostWindow() as unknown as BrowserWindow | null; });
 
 /**
  * Create a window. The PRIMARY window (no opts) restores saved geometry, uses
@@ -31,11 +69,13 @@ export let floorSeq = 0;
  * while the app keeps running.
  */
 export function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
+  // Hive host: windows live in main; the new window arrives through main's window list.
+  if (inHiveHost) { fire('camp', 'createWindow', [opts]); return null as unknown as BrowserWindow; }
   const isFloor = opts.floor === true;
 
   // Primary restores saved geometry; floors cascade off the focused window.
   let saved: WindowBounds | null = null;
-  if (!isFloor) { try { saved = clampBounds(persist.getKv('window.bounds')); } catch { saved = null; } }
+  if (!isFloor) { try { saved = clampBounds(windowHooks.boundsGet() as never); } catch { saved = null; } }
   const cascade = isFloor ? floorCascade() : null;
   const geom = cascade ?? saved;
 
@@ -56,6 +96,8 @@ export function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
       sandbox: true,
       contextIsolation: true,
       nodeIntegration: false,
+      // The live hive-host test runs headless where only offscreen windows can open.
+      ...(process.env.CAMP_E2E_OFFSCREEN === '1' ? { offscreen: true } : {}),
       // The renderer runs the hive's heartbeat loops (inbox nudge, message
       // flush, telemetry polls). Chromium throttles timers in occluded windows
       // — incl. behind the LOCK SCREEN — which silently stalls the hive while
@@ -73,9 +115,13 @@ export function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
   const wc = win.webContents;
 
   allWindows.add(win);
+  if (isFloor) floorWindows.add(win);
   // Global timer events follow the user — the most-recently-focused window is
   // primary. The primary is also seeded synchronously so boot events route now.
-  win.on('focus', () => { mainWindow = win; });
+  win.on('focus', () => { mainWindow = win; windowHooks.windowsChanged(); });
+  win.on('blur', () => windowHooks.windowsChanged());
+  win.on('minimize', () => windowHooks.windowsChanged());
+  win.on('restore', () => windowHooks.windowsChanged());
   if (!isFloor) mainWindow = win;
 
   // Permission gate for the renderer (our own trusted, local content). The only
@@ -109,13 +155,13 @@ export function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
   if (!isFloor) {
     const saveBounds = debounce(() => {
       if (win.isDestroyed() || win.isMinimized() || win.isMaximized()) return;
-      try { persist.setKv('window.bounds', win.getBounds()); } catch { /* DB best-effort */ }
+      try { windowHooks.boundsSet(win.getBounds()); } catch { /* DB best-effort */ }
     }, 400);
     win.on('resized', saveBounds);
     win.on('moved', saveBounds);
     win.on('close', () => {
       if (win.isDestroyed() || win.isMinimized() || win.isMaximized()) return;
-      try { persist.setKv('window.bounds', win.getBounds()); } catch { /* DB best-effort */ }
+      try { windowHooks.boundsSet(win.getBounds()); } catch { /* DB best-effort */ }
     });
   }
 
@@ -136,12 +182,12 @@ export function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
   // Close interception when live PTYs exist. The red-X destroys the window;
   // intercept it the same way before-quit does so PTY users aren't surprised.
   win.on('close', (e) => {
-    if (allowQuit) return;
+    if (windowHooks.allowQuit()) return;
     if (isFloor) {
       // A floor's close is NOT an app quit — confirm only its OWN terminals,
       // via a self-contained native dialog (no renderer modal). Confirming lets
       // the window close; its PTYs are stopped in the 'closed' handler.
-      const owned = ptyManager.countByOwner(wc);
+      const owned = windowHooks.ptyCountByOwner(wc);
       if (owned > 0) {
         const choice = dialog.showMessageBoxSync(win, {
           type: 'warning',
@@ -156,7 +202,7 @@ export function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
       return;
     }
     // Primary window: existing app-wide quit warning (renderer modal).
-    const count = ptyManager.list().length;
+    const count = windowHooks.ptyCount();
     if (count === 0) return;
     e.preventDefault();
     win.focus();
@@ -164,17 +210,17 @@ export function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
   });
 
   // The primary is the default PTY sink; floors route purely by per-PTY owner.
-  if (!isFloor) ptyManager.attachWebContents(wc);
+  if (!isFloor) windowHooks.attachPrimary(wc);
 
   // A main-frame reload unmounts the renderer's hire subscription — queue again
   // until the fresh renderer drains. Guard on isMainFrame: a stray sub-frame
   // navigation must NOT flip readiness off (the renderer only drains on mount,
   // so a later deep link would otherwise queue and sit until a full reload).
   win.webContents.on('did-start-navigation', (details) => {
-    if (details.isMainFrame) setRendererReadyForHires(false);
+    if (details.isMainFrame) windowHooks.rendererNav();
   });
   win.webContents.on('did-finish-load', () => {
-    if (!isFloor) agyContextDedupe.clear();
+    if (!isFloor) windowHooks.rendererLoaded();
   });
 
   // A packaged build has no visible console: keep the prefixed lines (theme
@@ -190,8 +236,8 @@ export function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
 
   attachRendererRecovery(win, {
     reload: () => loadRendererView(win, { rendererUrl: isDev ? process.env.ELECTRON_RENDERER_URL : undefined }),
-    log: (event) => { try { hive.appendLog(event); } catch { /* best-effort */ } },
-    isQuitting: () => allowQuit,
+    log: (event) => { try { windowHooks.log(event as never); } catch { /* best-effort */ } },
+    isQuitting: () => windowHooks.allowQuit(),
     windowRole: isFloor ? 'floor' : 'primary'
   });
 
@@ -208,12 +254,13 @@ export function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
     allWindows.delete(win);
     // A closed floor must not leave its terminals running headless. (Natural
     // onExit teardown — archive + worktree cleanup — still runs per PTY.)
-    if (isFloor) { try { ptyManager.killByOwner(wc); } catch { /* best-effort */ } }
+    if (isFloor) { try { windowHooks.floorClosed(wc); } catch { /* best-effort */ } }
     if (mainWindow === win) {
       mainWindow = null;
       for (const w of allWindows) { if (!w.isDestroyed()) { mainWindow = w; break; } }
     }
-    syncKeepAwake();
+    windowHooks.windowsChanged();
+    if (!inHiveHost && ptyManager) syncKeepAwake();
   });
 
   return win;
@@ -224,6 +271,7 @@ export function createWindow(opts: { floor?: boolean } = {}): BrowserWindow {
  *  but the IPC stays defensive). */
 export function openFloor(): BrowserWindow | null {
   if (!readConfig().multiWindow) return null;
+  if (inHiveHost) { fire('camp', 'openFloor'); return {} as BrowserWindow; }
   return createWindow({ floor: true });
 }
 
@@ -232,6 +280,7 @@ export function openFloor(): BrowserWindow | null {
  *  role-based items so copy/paste/quit/etc. work per-platform, and adds the
  *  "New Floor" item (Cmd/Ctrl+Shift+N). */
 export function installAppMenu(): void {
+  if (inHiveHost) { fire('camp', 'installAppMenu'); return; }
   const isMac = process.platform === 'darwin';
   const newFloorItem = {
     label: 'New Floor',

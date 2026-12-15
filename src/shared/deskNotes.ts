@@ -17,7 +17,7 @@ export function floorStatusOf(allTasks: readonly unknown[]): (card: { status?: u
     const raw = String(card.status ?? 'todo');
     if (raw !== 'doing') return raw;
     const col = column(card);
-    return col === 'blocked' ? 'blocked' : col === 'review' ? 'todo' : raw;
+    return col === 'blocked' ? 'blocked' : col === 'review' || col === 'merging' ? 'todo' : raw;
   };
 }
 

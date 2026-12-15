@@ -1,0 +1,48 @@
+'use strict';
+
+/** A card whose branch a live agent's worktree holds waits for that agent instead of being reclaimed by the pool every pass. */
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const loadTs = require('../test-support/load-ts.cjs');
+
+const { branchHeldWaitEnds } = loadTs('src/main/cardClone.ts');
+const { computeWaitingOn, isCardBlocked, waitLabel } = loadTs('src/shared/waitingOn.ts');
+
+const B = 'grookey/task-854';
+const held = { holder: 'bulbasaur', path: '/scratch/bulbasaur/repo-854', branch: B, since: '2026-12-14T23:56:00Z' };
+
+test('a branch-held wait blocks the card and names the holder', () => {
+  const card = { id: '854', status: 'todo', assignment: 'pool', branchHeldWait: held };
+  const w = computeWaitingOn(card, [card]).find((x) => x.kind === 'branch-held');
+  assert.deepEqual(w, { kind: 'branch-held', holder: 'bulbasaur', path: held.path, since: held.since });
+  assert.equal(isCardBlocked(card, [card]), true);
+  assert.equal(waitLabel(w), 'branch held by bulbasaur');
+});
+
+test('a card without the wait is not blocked by it', () => {
+  const card = { id: '854', status: 'todo', assignment: 'pool' };
+  assert.equal(isCardBlocked(card, [card]), false);
+});
+
+test('the wait holds while the holder is mid-turn on the branch', () => {
+  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: { card: 'other', atRest: false, atRestKnown: true } }, B, '854'), false);
+});
+
+test('the wait holds while the holder is at rest on this same card', () => {
+  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: { card: '854', atRest: true, atRestKnown: true } }, B, '854'), false);
+});
+
+test('the wait ends when the holder is at rest on another card', () => {
+  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: { card: 'other', atRest: true, atRestKnown: true } }, B, '854'), true);
+});
+
+test('the wait ends when the holder is no longer live', () => {
+  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: null }, B, '854'), true);
+});
+
+test('the wait ends when the worktree is gone or off the branch', () => {
+  const live = { card: 'other', atRest: false, atRestKnown: true };
+  assert.equal(branchHeldWaitEnds({ checkedOut: null, live }, B, '854'), true);
+  assert.equal(branchHeldWaitEnds({ checkedOut: 'HEAD', live }, B, '854'), true);
+});

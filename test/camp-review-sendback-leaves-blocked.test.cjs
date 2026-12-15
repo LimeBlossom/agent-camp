@@ -171,3 +171,21 @@ test('blocking merge-review finding does not claim sent back when rework cannot 
   const sentBackMail = bossInbox.find((m) => m.act === 'inform' && m.subject && m.subject.includes('sent back to w1'));
   assert.equal(sentBackMail, undefined, 'Boss must not be told sent back when rework was refused');
 });
+
+test('a card at the send-back cap with a blocking finding stays in boss-triage: hold mail, no review reopened, no merge', async (t) => {
+  const repos = makeRepos(t);
+  const { home, hive } = await setupFloor(t, repos, { cardOverrides: { status: 'doing', sendBacks: 2, review: { requestedAt: new Date().toISOString() } } });
+  const head = git('-C', repos.wt, 'rev-parse', 'HEAD');
+  const targetBefore = git('-C', repos.repo, 'rev-parse', TARGET);
+  await hive.runPreMergeReviewAndFinish('w1', 'god-1', {
+    id: 'm1', from: 'w1', to: 'god-1', act: 'done', subject: 'Done c',
+    body: `Implemented on ${BRANCH} @ ${head.slice(0, 8)} in ${repos.wt}.\n\n# tests 12\n# pass 12\n# fail 0`,
+    timestamp: new Date().toISOString(), writtenAt: Date.now(),
+  }, { repo: repos.repo, branch: BRANCH, head, target: TARGET, testLine: '# tests 12\n# pass 12\n# fail 0', cardId: 'c', worktree: repos.wt },
+  hive.readLedger(), [{ id: 'god-1', name: 'Boss' }, { id: 'w1', name: 'Worker' }], false);
+  const card = hive.readLedger().find((x) => x.id === 'c');
+  assert.ok(card.bossTriage, 'the card waits in boss-triage');
+  assert.equal(card.review, undefined, 'the hold must not reopen review');
+  assert.equal(git('-C', repos.repo, 'rev-parse', TARGET), targetBefore, 'nothing merged');
+  assert.ok(readInbox(home, 'god-1').some((m) => /held after 2 send-backs|hand merge/.test(`${m.subject} ${m.body}`)), 'the Boss is mailed the hold');
+});

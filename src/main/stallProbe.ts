@@ -20,6 +20,8 @@ export interface StallReport {
   why?: string;
   /** Rows for this `what` dropped in the 10s before this one (rate limit). */
   repeats?: number;
+  /** Which process measured it: 'main' (Electron main, the UI thread) or 'hive' (the hive host). */
+  proc?: string;
 }
 
 /** One row per `what` per this many ms; the rows in between are counted onto the next one. */
@@ -66,7 +68,8 @@ export class StallProbe {
 
   constructor(
     private readonly report: (r: StallReport) => void,
-    private readonly now: () => number = () => performance.now()
+    private readonly now: () => number = () => performance.now(),
+    private readonly proc: string = 'main'
   ) {}
 
   /** Time one synchronous run; returns what fn returned. */
@@ -125,7 +128,7 @@ export class StallProbe {
     if (w && at - w.at < STALL_REPORT_WINDOW_MS) { w.dropped++; return; }
     const repeats = w?.dropped ?? 0;
     this.window.set(r.what, { at, dropped: 0 });
-    this.report(repeats ? { ...r, repeats } : r);
+    this.report(repeats ? { ...r, repeats, proc: this.proc } : { ...r, proc: this.proc });
   }
 
   install(ipcMain: IpcMain): void {

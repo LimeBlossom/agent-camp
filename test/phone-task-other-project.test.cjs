@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
+const fs = require('../test-support/repo-read.cjs');
 const path = require('node:path');
 
 test('phone task list shows the chip for a real Other project', () => {

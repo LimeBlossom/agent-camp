@@ -21,9 +21,10 @@ export function readExternalRestart(path: string): { pid: number; token: string 
 }
 
 /** Watch the directory so the command can publish a complete request by renaming it. */
-export function watchExternalRestart(path: string, pid: number, quit: () => void): FSWatcher {
+export function watchExternalRestart(path: string, pid: number, quit: (request: { pid: number; token: string }) => void): FSWatcher {
   const check = (): void => {
-    if (readExternalRestart(path)?.pid === pid) quit();
+    const request = readExternalRestart(path);
+    if (request?.pid === pid) quit(request);
   };
   const watcher = watch(dirname(path), { persistent: false }, (_event, file) => {
     if (!file || file === basename(path)) check();
@@ -31,6 +32,26 @@ export function watchExternalRestart(path: string, pid: number, quit: () => void
   watcher.on('error', (error) => console.error('[camp-restart] watch:', error));
   check();
   return watcher;
+}
+
+/** tools/camp-restart reads the drain row for its token and waits up to capMs before it kills Camp. */
+export async function drainForExternalRestart(deps: {
+  token: string;
+  capMs: number;
+  /** Holds the merge lanes so no new gate starts that the quit would kill. */
+  hold: () => void;
+  drain: () => Promise<{ capped: boolean }>;
+  log: (row: Record<string, unknown>) => void;
+  quit: () => void;
+}): Promise<void> {
+  try {
+    deps.hold();
+    deps.log({ kind: 'external-restart-drain', token: deps.token, capMs: deps.capMs });
+    const { capped } = await deps.drain();
+    deps.log({ kind: 'external-restart-drained', token: deps.token, capped });
+  } finally {
+    deps.quit();
+  }
 }
 
 /** After a forced stop the old process cannot report its live PTYs. Keep all

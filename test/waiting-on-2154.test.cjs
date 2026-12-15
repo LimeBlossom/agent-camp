@@ -81,9 +81,15 @@ test('the view stores waiting, counts as an active filter, clears, and survives 
   assert.equal(loadTasksView({ getItem: () => JSON.stringify({ waiting: 'bogus' }) }).waiting, null);
   assert.equal(DEFAULT_TASKS_VIEW.open.waiting, false);
 });
-test('the shared open-ask helper is the one waitingOn reads', () => {
-  const src = fs.readFileSync('src/shared/tasksFilter.ts', 'utf8');
-  assert.match(src, /from '\.\/openAsk'/);
+test('waiting chips follow the board column: a raw doing/todo card shown in Review is neither progress nor worker', () => {
+  const { cardColumn } = loadTs('src/shared/waitingOn.ts');
+  const b = [card({ id: 'rd', status: 'doing', assignee: 'a1', review: { at: 'x' } }), card({ id: 'rt', status: 'todo', verifying: true }), card({ id: 'ok', status: 'doing', assignee: 'a1' })];
+  assert.equal(cardColumn(b[0], b), 'review');
+  const reasons = waitingReasons(b);
+  assert.equal(reasons.get('rd'), null);
+  assert.equal(reasons.get('rt'), null);
+  assert.equal(reasons.get('ok'), 'progress');
+  assert.equal(waitingOn(b[0], b), null);
 });
 test('phone: server derives each entry\'s reason, filters by ?tv waiting, and counts the whole board', () => {
   const entries = BOARD.map((c) => ({ id: c.id, title: c.title, status: c.status, assignee: c.assignee || '', project: 'Other', createdAt: c.createdAt, startedAt: '', doneAt: '', updatedAt: '', priority: 'medium', waitingOn: waitingOn(c, BOARD) }));

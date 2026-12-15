@@ -260,7 +260,7 @@ test('(d) case-5: done held in campSuiteOutbox counts as reported immediately (n
       hasMail: false,
       canClose: true,
       cards: [],
-      finishedCards: hive.tasks().tasks.filter((c) => c.assignee === id),
+      finishedCards: hive.tasks().tasks.filter((c) => (c.assignee || c.handedOff?.by) === id),
       memoryUpdated: true
     }),
     nudge: () => true,

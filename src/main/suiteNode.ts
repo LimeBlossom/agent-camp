@@ -17,6 +17,15 @@ export function cleanGitEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.Proce
   return env;
 }
 
+/** cleanGitEnv plus LC_ALL=C and no LANGUAGE, so git's stderr is English in any host locale and the text classifiers
+ *  (BRANCH_GONE, /conflict/i, classifyInfra) match. Only for git calls: test and build children keep their locale. */
+export function gitTextEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env = cleanGitEnv(base);
+  env.LC_ALL = 'C';
+  delete env.LANGUAGE;
+  return env;
+}
+
 const VERSION_PROBE_MS = 5_000;
 const WHERE_PROBE_MS = 3_000;
 const NODE_BIN = process.platform === 'win32' ? 'node.exe' : 'node';

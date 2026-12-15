@@ -62,17 +62,17 @@ const OUTPUT_TAIL_CHARS = 4000;
 const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
 /** A nested node --test inside a test run would inherit NODE_TEST_CONTEXT and report to the parent instead of exiting nonzero. */
-const runEnv = (): NodeJS.ProcessEnv => { const e = cleanGitEnv(); delete e.NODE_TEST_CONTEXT; return e; };
+export const runEnv = (): NodeJS.ProcessEnv => { const e = cleanGitEnv(); delete e.NODE_TEST_CONTEXT; return e; };
 
 interface Exec { error: ExecFileException | null; stdout: string; stderr: string }
 /** Async on purpose: the run takes seconds, and the caller is Camp's main thread. */
-const exec = (file: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv; timeout?: number }) =>
+export const exec = (file: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv; timeout?: number }) =>
   new Promise<Exec>((resolve) => {
     execFile(file, args, { cwd: opts.cwd, env: opts.env, encoding: 'utf8', timeout: opts.timeout, maxBuffer: MAX_BUFFER_BYTES }, (error, stdout, stderr) => {
       resolve({ error, stdout: String(stdout ?? ''), stderr: String(stderr ?? '') });
     });
   });
-const git = async (cwd: string, args: string[]) => {
+export const git = async (cwd: string, args: string[]) => {
   const r = await exec('git', ['-C', cwd, ...args], { cwd, env: cleanGitEnv() });
   return { ok: r.error === null, stdout: r.stdout };
 };
@@ -84,7 +84,7 @@ const git = async (cwd: string, args: string[]) => {
  * resolvable base, no test files changed, git failure): an unreadable setup never blocks a worker.
  */
 /** The merge base of `head` over BASES (or knownBase) and the test files the branch added or changed since it; null when unreadable or none. */
-async function changedTests(worktree: string, head: string, knownBase?: string): Promise<{ base: string; files: string[] } | null> {
+export async function changedTests(worktree: string, head: string, knownBase?: string): Promise<{ base: string; files: string[] } | null> {
   // knownBase: the target tip before a merge (card 2195), when the merge base is no longer derivable from the target.
   let base: string | undefined = knownBase;
   for (const ref of knownBase ? [] : BASES) {

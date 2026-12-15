@@ -1,7 +1,7 @@
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
-const fs = require('node:fs');
+const fs = require('../test-support/repo-read.cjs');
 const path = require('node:path');
 
 test('phone page has no client-side title-prefix projectOf; the task row uses the server project', () => {

@@ -11,6 +11,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 
 const root = path.join(__dirname, '..');
 const { openSuiteTmp, leakDetail, realLeakNote } = loadTs('src/main/suiteTmp.ts');
+const { SUITE_TEST_TIMEOUT_MS } = loadTs('src/main/campMergeSuite.ts');
 const { acquireSuiteLock, suiteLockFile, SUITE_LOCK_NOTICE_MS, SUITE_LOCK_OFF } = loadTs('src/main/suiteLock.ts');
 const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-suite-run-'));
 const tapPath = path.join(os.tmpdir(), `camp-suite-${process.pid}.tap`);
@@ -22,6 +23,8 @@ const reporters = ['--test-reporter=spec', '--test-reporter-destination=stdout',
 const POLL_MS = Number(process.env.CAMP_SUITE_WATCHDOG_POLL_MS) || 500;
 // A suite past this bound is killed (group SIGKILL, exit 124), so a hung or orphaned test cannot run for hours.
 const SUITE_TIMEOUT_SEC = Number(process.env.CAMP_SUITE_TIMEOUT_SEC) || 1800;
+// Per-test timeout: a test that never settles fails red in seconds. CAMP_SUITE_TEST_TIMEOUT_MS is a test seam; the default is the gate's constant.
+const TEST_TIMEOUT_MS = Number(process.env.CAMP_SUITE_TEST_TIMEOUT_MS) || SUITE_TEST_TIMEOUT_MS;
 // Tests run at background nice, never above the caller (Camp itself may run at a negative nice).
 const BACKGROUND_NICE = 10;
 try { os.setPriority(Math.max(os.getPriority(0), BACKGROUND_NICE)); } catch { /* cannot lower priority: run as is */ }
@@ -60,7 +63,7 @@ async function takeSuiteLock() {
 }
 takeSuiteLock().then(() => {
 for (const [sig, handler] of waitHandlers) process.removeListener(sig, handler);
-const child = spawn(process.execPath, [...tmp.nodeArgs, '--test', '--test-timeout=300000', ...reporters, ...(files.length ? files : fs.readdirSync(path.join(root, 'test')).filter((f) => f.endsWith('.test.cjs')).sort().map((f) => path.join('test', f)))],
+const child = spawn(process.execPath, [...tmp.nodeArgs, '--test', `--test-timeout=${TEST_TIMEOUT_MS}`, ...reporters, ...(files.length ? files : fs.readdirSync(path.join(root, 'test')).filter((f) => f.endsWith('.test.cjs')).sort().map((f) => path.join('test', f)))],
   { cwd: root, stdio: 'inherit', detached: true, env: { ...process.env, TMPDIR: tmp.dir, CAMP_SUITE_LOCK: SUITE_LOCK_OFF, ...tmp.env } });
 spawn(process.execPath, ['-e', watchdog, String(process.pid), String(child.pid), parent, tapPath, String(POLL_MS)], { detached: true, stdio: 'ignore' }).unref();
 function killGroup(sig) { try { process.kill(-child.pid, sig); } catch { /* group already gone */ } }

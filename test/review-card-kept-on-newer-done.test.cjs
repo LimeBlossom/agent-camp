@@ -62,11 +62,12 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
   git('init', '-q', '-b', TARGET, repo);
   commit(repo, 'base.txt', 'base\n');
   commit(repo, 'test/ok.test.cjs', "require('node:test')('ok', () => {});\n");
+  // The failing suite is on the base: a red test the branch itself adds is now refused at its done (done precheck), before any review.
+  if (failing) commit(repo, 'test/bad.test.cjs', "require('node:test')('bad', () => { throw new Error('regression'); });\n");
   git('-C', repo, 'branch', BRANCH);
   fs.mkdirSync(path.dirname(wt), { recursive: true });
   git('-C', repo, 'worktree', 'add', '-q', wt, BRANCH);
   if (!noBranch) commit(wt, 'src/main/messageTemplates.ts', 'export const T = "' + 'prompt text that grows every turn '.repeat(8) + '";\n');
-  if (failing) commit(wt, 'test/bad.test.cjs', "require('node:test')('bad', () => { throw new Error('regression'); });\n");
   const home = path.join(tmp, 'home');
   fs.mkdirSync(home);
   const state = { rev };
@@ -122,6 +123,7 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
   f.writeOut = writeOut;
   f.reportFrom = (agent, review, cardId) => writeOut(agent, { to: 'boss', act: 'done', cardId: cardId || (f.openReview() || {}).id, subject: 'review ' + ID + ' @' + String(review.head).slice(0, 7) + ': ' + review.verdict, body: 'typed review attached', review });
   f.log = () => {
+    f.hive.appends.flushSync(); // appendLog is queued off-thread; unflushed rows read as missing under load
     const p = path.join(root(), 'log.jsonl');
     return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } }) : [];
   };
@@ -149,7 +151,7 @@ test('a newer done at a new head keeps the open review card and moves it to that
   assert.equal(now.assignee, first.assignee);
   assert.equal(f.reviewCards().length, 1, 'no second review card');
   assert.equal(superseded(f).length, 0, 'nothing was closed as superseded');
-  assert.match(now.title, new RegExp(head.slice(0, 7)));
+  assert.equal(now.title, 'Review: Card under review (round 1)', 'the title names the parent work, not the sha');
   assert.match(now.description, new RegExp(head));
   assert.equal(f.card().review.reviewCard, first.id);
   assert.equal(f.card().review.head, head);
@@ -260,6 +262,7 @@ test('a newer done while the open review sits on a reviewer that went archived r
   assert.equal(f.openReview().id, first.id);
   assert.equal(f.openReview().assignee, live);
   assert.equal(f.movedMail().length, 0, 'no moved-to mail to either reviewer');
+  await f.hive.appends.flush(); // flushSync skips the write already in flight
   const rows = reuses(f);
   assert.equal(rows.length, 1, 'one review-kept row with requeuedFrom');
   assert.equal(rows[0].requeuedFrom, gone);
@@ -355,6 +358,7 @@ test('6a: the same done sent again after the re-point changes nothing and sends 
   assert.equal(f.openReview().assignee, before.assignee);
   assert.equal(f.reviewCards().length, 1);
   assert.equal(f.movedMail().length, 0);
+  await f.hive.appends.flush();
   assert.equal(reuses(f).length, 1, 'no second reuse row');
 });
 
@@ -411,7 +415,7 @@ for (const [name, mk] of [
     await waitFor(() => f.ledger().find((c) => c.id === judged.id).status === 'done', 'the judged review card closed');
     const closed = f.ledger().find((c) => c.id === judged.id);
     assert.notEqual(f.card().status, 'done', 'src still open');
-    f.hive.patchTask(ID, { status: 'doing' });
+    f.hive.patchTask(ID, { status: 'doing', assignee: 'w1' });
     commit(f.wt, 'feature.txt', 'fixed\n');
     const head = f.head();
     f.done();
@@ -433,9 +437,9 @@ test('one test per verdict: after a send_back, a needs_boss and a pass (src stil
   await waitFor(() => f.ledger().find((c) => c.id === judged.id).status === 'done', 'the judged review card closed');
   const closed = f.ledger().find((c) => c.id === judged.id);
   assert.notEqual(f.card().status, 'done', 'src still open (its merge gate failed)');
-  f.hive.patchTask(ID, { status: 'doing' });
-  fs.rmSync(path.join(f.wt, 'test/bad.test.cjs'));
-  git('-C', f.wt, 'commit', '-qam', 'fix');
+  f.hive.patchTask(ID, { status: 'doing', assignee: 'w1' });
+  git('-C', f.wt, 'rm', '-q', 'test/bad.test.cjs');
+  git('-C', f.wt, 'commit', '-qm', 'fix');
   f.done();
   await sleep(1500);
   f.hive.routeOnce();

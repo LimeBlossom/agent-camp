@@ -5,8 +5,6 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const { hiveSource } = require('../test-support/main-source.cjs');
 

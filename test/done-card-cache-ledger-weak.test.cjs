@@ -20,7 +20,7 @@ test('a done message kept after its pass does not keep that pass\'s ledger alive
     const first = resolveDoneCardCached('worker', msg, ledger, wake);
     assert.equal(resolveDoneCardCached('worker', msg, ledger, wake), first, 'the same ledger array is answered from the cache');
   })();
-  for (let i = 0; i < 20 && !collected; i++) { gc(); await new Promise((r) => setTimeout(r, 10)); }
+  for (let i = 0; i < 20 && !collected; i++) { gc(); await new Promise((r) => setImmediate(r)); }
   assert.equal(collected, true);
   assert.equal(msg.act, 'done');
 });

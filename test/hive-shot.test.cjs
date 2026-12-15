@@ -63,3 +63,29 @@ test('PROTOCOL.md names hive-shot for page stills', async (t) => {
   const { root } = await hiveIn(t);
   assert.match(fs.readFileSync(path.join(root, 'PROTOCOL.md'), 'utf8'), /hive-shot <url\|file> <out\.png>/);
 });
+
+test('a browser that exits early with no PNG once is retried, not reported as a failure', { skip: !POSIX && 'POSIX shim' }, async (t) => {
+  const { home, bin } = await hiveIn(t);
+  const page = path.join(home, 'p.html');
+  fs.writeFileSync(page, '<!doctype html><p>x</p>');
+  const count = path.join(home, 'count');
+  const fake = path.join(home, 'fake-chrome.cjs');
+  fs.writeFileSync(fake, [
+    '#!' + process.execPath,
+    "const fs = require('node:fs');",
+    'const count = ' + JSON.stringify(count) + ';',
+    "const n = fs.existsSync(count) ? Number(fs.readFileSync(count, 'utf8')) : 0;",
+    'fs.writeFileSync(count, String(n + 1));',
+    "if (n === 0) { process.stderr.write('simulated early crash\\n'); process.exit(1); }",
+    "const out = process.argv.find((a) => a.startsWith('--screenshot=')).slice('--screenshot='.length);",
+    "const png = Buffer.alloc(32); Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png);",
+    'png.writeUInt32BE(10, 16); png.writeUInt32BE(20, 20);',
+    "fs.writeFileSync(out, png);",
+    "process.stderr.write('32 bytes written to file ' + out + '\\n');",
+    'setTimeout(() => {}, 60000);',
+  ].join('\n'));
+  fs.chmodSync(fake, 0o755);
+  const r = spawnSync(bin, [page, path.join(home, 'o.png')], { encoding: 'utf8', timeout: 60000, env: { ...process.env, HIVE_SHOT_BROWSER: fake } });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.equal(fs.readFileSync(count, 'utf8'), '2');
+});

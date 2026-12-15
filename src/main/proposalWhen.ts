@@ -2,10 +2,12 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 export const CARD_PROPOSALS_DIR = 'card-proposals';
-export const PROPOSAL_WHEN = ['now', 'backlog'] as const;
-export type ProposalWhen = (typeof PROPOSAL_WHEN)[number];
+/** The only timing a proposer may give: only Lime puts a card in the Backlog, so propose_card has no backlog. */
+export const PROPOSAL_WHEN = ['now'] as const;
+/** What a stored proposal asked for; "backlog" survives only in proposal files written before it was dropped. */
+export type ProposalWhen = 'now' | 'backlog';
 
-/** What a proposal asked for, read by its file name from card-proposals (or .done once drained). */
+/** What a proposal asked for, read by its file name from card-proposals (or .done once drained); an old "backlog" file still reads as backlog so create_card refuses it. */
 export function readProposalWhen(hiveRoot: string, fileName: string): ProposalWhen | undefined {
   if (!fileName || fileName !== path.basename(fileName)) return undefined;
   for (const dir of [path.join(hiveRoot, CARD_PROPOSALS_DIR, '.done'), path.join(hiveRoot, CARD_PROPOSALS_DIR)]) {
@@ -17,7 +19,7 @@ export function readProposalWhen(hiveRoot: string, fileName: string): ProposalWh
   return undefined;
 }
 
-/** A drained backlog proposal still blocks a create_card with its title for this long (by proposedAt). */
+/** A drained (pre-removal) backlog proposal still blocks a create_card with its title for this long (by proposedAt). */
 export const RECENT_DRAINED_MS = 24 * 60 * 60 * 1000;
 
 /** Case- and spacing-insensitive key for matching a create_card title to a proposal title. */
@@ -28,7 +30,7 @@ export function proposalTitleKey(title: string): string {
 export interface OpenBacklogProposal { file: string; title: string }
 
 /**
- * Backlog proposals that a create_card with their title must shelve or name: still waiting in
+ * Old backlog proposals that a create_card with their title is refused for (only Lime shelves): still waiting in
  * card-proposals, or drained within RECENT_DRAINED_MS. Older drained ones no longer block.
  */
 export function openBacklogProposals(hiveRoot: string, now: Date): OpenBacklogProposal[] {

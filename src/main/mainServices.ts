@@ -1,7 +1,7 @@
 // Merge reviewer, Boss SDK gate and bootstrapHiveServices (split out of index.ts by card 4500)
 import { setStallSink, stallProbe } from './stallProbeInstall';
 import { installMainProfiler } from './mainProfiler';
-import { app, ipcMain, nativeImage } from 'electron';
+import { app, ipcMain, nativeImage, campArgv } from './electronBridge';
 import { CampBuildQueue } from './campBuildQueue';
 import { readCampRestartArgs, readCampBuildSha, recordCampRestartStartup } from './campRestart';
 import { checkOrphanLaunchers } from './campLauncherOrphans';
@@ -254,8 +254,8 @@ export function installServices(): void {
     teardownPty(workerId, { caller: 'worker-reap:manual-stop', reason: 'manual stop' });
     return { ok: true };
   });
-  campStartupRestart = readCampRestartArgs(process.argv.slice(1));
-  externalStartupToken = externalRestartToken(process.argv.slice(1));
+  campStartupRestart = readCampRestartArgs(campArgv);
+  externalStartupToken = externalRestartToken(campArgv);
   externalRestartPath = join(app.getPath('userData'), EXTERNAL_RESTART_FILE);
 }
 export const mergeReviewStatePath = (): string => join(app.getPath('userData'), 'merge-review.json');
@@ -407,7 +407,7 @@ export function logCampStartup(restart?: typeof campStartupRestart, windowId?: n
     log: (event) => hive.appendLog(event),
     mailBoss: mailCampBoss
   });
-  checkOrphanLaunchers((event) => hive.appendLog(event));
+  void checkOrphanLaunchers((event) => hive.appendLog(event));
   const modelWarnings = modelCatalogWarnings(readConfig());
   if (modelWarnings.length) hive.appendLog({ kind: 'model-catalog-warning', warnings: modelWarnings });
   if (restart || externalStartupToken) hive.flushWritesSync();
@@ -469,6 +469,15 @@ export function bootstrapHiveServices(): void {
     const r = hive.migrateBlockedCardsToWaitingOn();
     if (r.migrated.length) console.log(`[blocked-migration] typed ${r.migrated.length} legacy blocked card(s), ${r.unexplained.length} to boss triage`);
   } catch (e) { console.error('[blocked-migration] failed:', e); }
+  // Card 3390: this order. The hand-off migration first keeps a stored doing card's prior updatedAt as handedOff.at.
+  try {
+    const migrated = hive.migrateHandedOffDoingCards();
+    if (migrated.length) console.log(`[handed-off-migration] ${migrated.length} handed-off card(s) left doing or were stamped: ${migrated.join(', ')}`);
+  } catch (e) { console.error('[handed-off-migration] failed:', e); }
+  try {
+    const swept = hive.sweepOrphanedVerifying();
+    if (swept.length) console.log(`[verifying-sweep] ${swept.length} card(s) lost their gate suite to the restart, back in Boss review: ${swept.join(', ')}`);
+  } catch (e) { console.error('[verifying-sweep] failed:', e); }
   try {
     const migrated = hive.migrateBackloggedDoingCards();
     if (migrated.length) console.log(`[backlogged-doing-migration] moved ${migrated.length} backlogged doing card(s) to todo: ${migrated.join(', ')}`);
@@ -477,6 +486,10 @@ export function bootstrapHiveServices(): void {
     const cleared = hive.clearStaleReviewHolds();
     if (cleared.length) console.log(`[stale-review-holds] cleared ${cleared.length} unassigned pool card hold(s): ${cleared.join(', ')}`);
   } catch (e) { console.error('[stale-review-holds] failed:', e); }
+  try {
+    const routed = hive.sweepBossHolds();
+    if (routed.length) console.log(`[boss-hold-sweep] routed ${routed.length} Boss hold(s) off the Boss: ${routed.join(', ')}`);
+  } catch (e) { console.error('[boss-hold-sweep] failed:', e); }
   try { hive.autoUnblockDependents(); } catch (e) { console.error('[auto-unblock] startup failed:', e); }
   try { const swept = hive.sweepOpenAskCards(); if (swept.length) console.log(`[open-ask-sweep] blocked ${swept.length} card(s) with an open Lime ask: ${swept.join(', ')}`); } catch (e) { console.error('[open-ask-sweep] failed:', e); }
   syncDormancyWithRoster(true); // roster agents sleep until they have work; stale entries archive

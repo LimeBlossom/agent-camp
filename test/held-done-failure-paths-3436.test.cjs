@@ -36,6 +36,9 @@ async function floor(t) {
   redOnBaseModule.redOnBase = () => new Promise((resolve, reject) => { settle = { resolve, reject }; });
   t.after(() => { redOnBaseModule.redOnBase = original; console.error = consoleError; rmTree(home); rmTree(wt); });
   const hive = new HiveManager(() => home);
+  // Card task-20261213-done-gate-tests-step: a done at the testsReady head waits for the checkpoint; settle it as the
+  // real one does for a head that holds the fix (these commits carry tests and fix).
+  hive.setTestsReadyObserver((_s, cardId) => hive.settleTestsCheckpoint(cardId, 'Checkpoint: head already holds the fix.', 'no-restart'));
   await hive.ensureAgent({ id: 'god-1', name: 'Michael', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'worker-1', name: 'Creed', provider: 'claude', cwd: home });
   await hive.ensureAgent({ id: 'worker-2', name: 'Dwight', provider: 'claude', cwd: home });

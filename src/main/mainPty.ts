@@ -1,5 +1,5 @@
 // Pty teardown, exit handler and missions (split out of index.ts by card 4500)
-import { BrowserWindow, powerSaveBlocker } from 'electron';
+import { BrowserWindow, powerSaveBlocker } from './electronBridge';
 import type { Difficulty } from '../shared/difficulty';
 import type { ArchiveCause } from './archive-cause';
 import { rmSync } from 'node:fs';
@@ -239,40 +239,44 @@ export function teardownPty(id: string, opts: { dormant?: boolean; exited?: bool
     ...(supersededBy ? { supersededBy } : {})
   };
   if (agentId) {
-    // Plain stop leaves background jobs running (B), marked orphaned so the
-    // tile keeps showing them and the runaway guard tracks their ceiling (card 2339).
-    try { agentJobManager.markSessionEnded(agentId); } catch { /* best-effort */ }
     ptyToAgent.delete(id);
-    // Drop watchdog state so a dead agent can't get nudged or leak its grace.
+    // A superseded PTY (another live PTY maps the same agent) only cleans what its own id keys; the
+    // agent-keyed state below belongs to the live PTY and must survive (card 5570-2).
     try { workerWake.forget(agentId, id); } catch { /* best-effort */ }
-    toolCalls.forget(agentId);
-    try { hive.forgetSession(agentId); } catch { /* best-effort */ }
-    checkRestartPending();
-    // Drop breaker state so a dead agent can't leak/zombie a tripped level.
-    try { breaker.forget(agentId); } catch { /* best-effort */ }
-    // A replacement using this id needs a new usage counter, not the dead PTY's.
-    try { telemetry.forgetAgent(agentId); } catch { /* best-effort */ }
-    // W1 — kill this agent's proxy-bridge sidecar (qwen), if any, so a dead
-    // PTY never leaves an orphan loopback listener. No-op for non-proxy agents.
-    try { hive.stopProxyBridge(agentId); } catch (e) { console.error('[hive] stopProxyBridge failed:', e); }
     try { stopAgentJailProxy(agentId, id); } catch (e) { console.error('[agentJail] stopping the jail proxy failed:', e); }
-    todoNudger.forget(agentId);
-    hookServer.lostSends.forget(agentId);
-    agyTrustWatch.clear(agentId);
-    liveSessions.delete(agentId);
-    confirmedModels.delete(agentId);
-    { const ss = ptyRunSessions.get(agentId) ?? []; ptyRunSessions.delete(agentId); for (const s of new Set(ss)) hive.closePtyModelRun(s, new Date().toISOString()); }
-    codexContextReadings.delete(agentId);
+    if (!supersededBy) {
+      // Plain stop leaves background jobs running (B), marked orphaned so the
+      // tile keeps showing them and the runaway guard tracks their ceiling (card 2339).
+      try { agentJobManager.markSessionEnded(agentId); } catch { /* best-effort */ }
+      // Drop watchdog state so a dead agent can't get nudged or leak its grace.
+      toolCalls.forget(agentId);
+      try { hive.forgetSession(agentId); } catch { /* best-effort */ }
+      // Drop breaker state so a dead agent can't leak/zombie a tripped level.
+      try { breaker.forget(agentId); } catch { /* best-effort */ }
+      // A replacement using this id needs a new usage counter, not the dead PTY's.
+      try { telemetry.forgetAgent(agentId); } catch { /* best-effort */ }
+      // W1 — kill this agent's proxy-bridge sidecar (qwen), if any, so a dead
+      // PTY never leaves an orphan loopback listener. No-op for non-proxy agents.
+      try { hive.stopProxyBridge(agentId); } catch (e) { console.error('[hive] stopProxyBridge failed:', e); }
+      todoNudger.forget(agentId);
+      hookServer.lostSends.forget(agentId);
+      agyTrustWatch.clear(agentId);
+      liveSessions.delete(agentId);
+      confirmedModels.delete(agentId);
+      { const ss = ptyRunSessions.get(agentId) ?? []; ptyRunSessions.delete(agentId); for (const s of new Set(ss)) hive.closePtyModelRun(s, new Date().toISOString()); }
+      codexContextReadings.delete(agentId);
+    }
+    checkRestartPending();
     bossCodexDraftPtys.delete(id);
     refusalTerminals.get(id)?.dispose();
     refusalTerminals.delete(id);
     if (hive.enabled()) {
-      if (opts.dormant) hive.setDormancy({ dormant: [agentId], archived: [] }, cause);
+      if (opts.dormant) { if (!supersededBy) hive.setDormancy({ dormant: [agentId], archived: [] }, cause); }
       else try { opts.exited ? hive.archiveOnExit(agentId, cause) : hive.setArchived(agentId, true, cause); } catch (e) { console.error('[hive] setArchived failed:', e); }
     }
     // The floor follows main: a session ended the dormant way leaves it for the
     // restorable list, so its next card or mail wakes it.
-    if (opts.dormant && !externalRestartQuitting) {
+    if (opts.dormant && !externalRestartQuitting && !supersededBy) {
       try { liveWebContents()?.send('hive:agentDormant', { agentId, ptyId: id }); } catch { /* window gone */ }
     }
   }

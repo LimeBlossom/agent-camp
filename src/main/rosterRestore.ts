@@ -56,6 +56,9 @@ export function unarchivedRosterRow(id: string, reg: RegistryIdentity | undefine
   delete base.carrying;
   delete base.currentStation;
   const name = reg?.name || (typeof base.name === 'string' ? base.name : '') || id;
+  // A backup command belongs to the backup's provider: after a provider change it would launch the wrong CLI.
+  const providerChanged = !!reg?.provider && base.provider !== undefined && base.provider !== reg.provider;
+  if (providerChanged) delete base.command;
   const cwd = reg?.cwd ?? (typeof base.cwd === 'string' ? base.cwd : '');
   return {
     character: '',
@@ -68,7 +71,7 @@ export function unarchivedRosterRow(id: string, reg: RegistryIdentity | undefine
     description: reg?.role ?? base.description ?? '',
     cwd,
     ...(reg?.provider ? { provider: reg.provider } : {}),
-    ...(reg?.command && base.command === undefined ? { command: reg.command } : {}),
+    ...(reg?.command && (base.command === undefined || providerChanged) ? { command: reg.command } : {}),
     archived: false,
     status: 'idle',
     action: 'reopening',

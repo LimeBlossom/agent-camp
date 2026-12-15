@@ -3,6 +3,7 @@
 import { type ApproveAction, type SettledAttempt, bossExceptionNote, classifyApproveAnswer, patchIds, resolveBranchTip } from './approvedMerge';
 import { type InfraCause, type InfraHold, type InfraHoldKind, CAP_ATTEMPTS, backoffMs, capReached, classifyInfra, errnoCause, recordHold } from './mergeInfraHold';
 import { resolveHeldDoneCard } from './doneCard';
+import { cardOwner } from '../shared/settleHandoff';
 import { planTaskMessage } from './taskPatch';
 import type { HiveMessage, HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
@@ -149,7 +150,7 @@ export function pullInfraHoldOnDone(this: HiveManager, sender: string, msg: Hive
   const reg = this.registry();
   if (sender === reg.godId || reg.agents[sender]?.isGod) return;
   const ledger = (this.readLedger() ?? []) as unknown[];
-  const held = ledger.filter((t): t is HiveTask => !!t && typeof t === 'object' && (t as HiveTask).assignee === sender && (t as HiveTask).status !== 'done' && !!(t as HiveTask).approveAction?.infraHold);
+  const held = ledger.filter((t): t is HiveTask => !!t && typeof t === 'object' && cardOwner(t as HiveTask) === sender && (t as HiveTask).status !== 'done' && !!(t as HiveTask).approveAction?.infraHold);
   const card = resolveHeldDoneCard(msg, ledger, held);
   const action = card?.approveAction;
   if (!card || !action?.infraHold) return;

@@ -104,3 +104,17 @@ test('JPEG gets the size rule but not upscale detection (PNG-only by decision; l
   assert.throws(() => attempt('phone.jpg', jpegHeader(390, 844)), (e) => /390x844/.test(e.message));
   assert.doesNotThrow(() => attempt('upscaled.jpg', jpegHeader(1500, 1000)));
 });
+
+test('malformed JPEG marker streams return promptly and pass through unrefused', () => {
+  const tail = Buffer.alloc(16, 0x11);
+  const cases = {
+    'soi-soi': [0xff, 0xd8, 0xff, 0xd8],
+    'rst': [0xff, 0xd8, 0xff, 0xd3],
+    'tem': [0xff, 0xd8, 0xff, 0x01],
+    'zero-length': [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x00],
+    'one-length': [0xff, 0xd8, 0xff, 0xe0, 0x00, 0x01],
+  };
+  for (const [label, head] of Object.entries(cases)) {
+    assert.doesNotThrow(() => attempt(label + '.jpg', Buffer.concat([Buffer.from(head), tail])), label);
+  }
+});

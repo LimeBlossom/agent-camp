@@ -94,7 +94,7 @@ test('a gate-side suite failure holds the done: kept in the outbox, not declined
   assert.doesNotMatch(f.logText(), /suite-decline-pooled|Auto-merge declined/);
   assert.equal(f.merged(), false);
   const card = f.hive.cardRecord('c');
-  assert.equal(card.status, 'doing');
+  assert.equal(card.status, 'todo', 'handed off to the gate: stored todo (card 3390)');
   assert.equal(card.verifying?.branch, BRANCH);
   // Routing again before the retry time does not rerun the suite.
   f.hive.routeOnce();
@@ -168,7 +168,7 @@ test('a runCampMergeSuite verdict of ok:false with empty failing (leak or runner
   assert.match(row.reason, /could not verify/);
   assert.ok(fs.existsSync(f.doneFile), 'the done stays in the outbox');
   assert.doesNotMatch(f.logText(), /suite-decline-pooled|Auto-merge declined/);
-  assert.equal(f.hive.cardRecord('c').status, 'doing');
+  assert.equal(f.hive.cardRecord('c').status, 'todo', 'handed off to the gate: stored todo (card 3390)');
   f.dueNow(f.hive);
   f.hive.routeOnce();
   await waitFor(() => f.merged());

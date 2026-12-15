@@ -63,8 +63,38 @@ test('the old main receives a headless request published by atomic rename', asyn
   fs.writeFileSync(temp, JSON.stringify({ pid: process.pid, token: TOKEN }));
   fs.renameSync(temp, request);
   const watchdog = setTimeout(() => quit('missed request'), 1000);
-  try { assert.equal(await received, undefined); }
+  try { assert.deepEqual(await received, { pid: process.pid, token: TOKEN }); }
   finally { clearTimeout(watchdog); }
+});
+
+test('a headless request holds the lanes and waits for the batch gate before it quits', async () => {
+  const { drainForExternalRestart } = loadTs('src/main/campExternalRestart.ts');
+  const steps = [];
+  let finishGate;
+  const gate = new Promise(resolve => { finishGate = resolve; });
+  const done = drainForExternalRestart({
+    token: TOKEN, capMs: 1500,
+    hold: () => steps.push('hold'),
+    drain: () => { steps.push('drain'); return gate; },
+    log: row => steps.push(row),
+    quit: () => steps.push('quit')
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(steps, ['hold', { kind: 'external-restart-drain', token: TOKEN, capMs: 1500 }, 'drain']);
+  finishGate({ capped: false });
+  await done;
+  assert.deepEqual(steps.slice(3), [{ kind: 'external-restart-drained', token: TOKEN, capped: false }, 'quit']);
+});
+
+test('a headless request still quits when the drain throws', async () => {
+  const { drainForExternalRestart } = loadTs('src/main/campExternalRestart.ts');
+  const steps = [];
+  await assert.rejects(drainForExternalRestart({
+    token: TOKEN, capMs: 1500, hold: () => {}, log: () => {},
+    drain: () => Promise.reject(new Error('gate state unreadable')),
+    quit: () => steps.push('quit')
+  }), /gate state unreadable/);
+  assert.deepEqual(steps, ['quit']);
 });
 
 test('external command exercises isolated process groups, start proof and failure diagnostics', () => {
@@ -72,5 +102,5 @@ test('external command exercises isolated process groups, start proof and failur
     cwd: path.resolve(__dirname, '..'), encoding: 'utf8', timeout: 30_000
   });
   assert.equal(result.status, 0, result.error?.message ?? result.stderr);
-  assert.match(result.stderr, /Ran 8 tests/);
+  assert.match(result.stderr, /Ran 10 tests/);
 });

@@ -1,27 +1,29 @@
 // HiveManager: reviewer routing and close-out review.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
 import { type LandOutcome, landNote } from './mergeLandPush';
+import { cardOwner, replayAuthor } from '../shared/settleHandoff';
 import { PIN_LANE, isPinLeftover, isSmallCard } from '../shared/smallLane';
-import { REVIEW_VERDICTS_ACT, owedFindingsOf, reviewVerdictsRequest, scorecardFindingIds, writeReviewVerdicts } from './reviewVerdicts';
-import { type ReviewLeftover, type ReviewReport, hasReviewerSeat, isReviewerRole, parseReviewReport, pickReviewer, reviewFromBody, reviewReportShape, reviewerSeatIdOf } from '../shared/reviewReport';
+import { REVIEW_VERDICTS_ACT, judgedFindingIds, owedFindingsOf, owedVerdictFindings, ownedFindingLines, reviewVerdictsRequest, scorecardFindingIds, writeReviewVerdicts } from './reviewVerdicts';
+import { type ReviewLeftover, type ReviewReport, hasReviewerSeat, isReviewerRole, parseReviewReport, pickReviewer, reviewFromBody, reviewReportShape, reviewerSeatIdOf, reviewerSeatIdsOf } from '../shared/reviewReport';
 import { INTEGRATION_BRANCH, approvalHoldInstruction, cardReviewPassedAtTip, declaresNetHigher, findWorktree, needsLimeApproval, resolveRepoKind, targetBranch } from './harnessFfMerge';
 import { cardSteps, currentStep } from '../shared/cardSteps';
 import { doneAutoBlockPatch } from './doneAutoBlock';
-import { PROJECTS_FILE, projectEntries } from './projects';
+import { PROJECTS_FILE, projectEntries, projectEntry } from './projects';
 import { mergeProjects, normProjectName, projectForKind } from './workspacePaths';
 import { doneBranchClaims, resolveDoneCardCached, senderWorkerName } from './doneCard';
 import { inheritedPriority } from '../shared/taskPriority';
 import { isBossMailTarget } from './bossMail';
 import { isCardBlocked } from './autoUnblockDependents';
 import { join } from 'node:path';
-import { joinNote, planTaskMessage } from './taskPatch';
+import { joinNote, planTaskMessage, reviewVerdictsCloseError } from './taskPatch';
 import { keepApproval, tokensReviewText } from '../shared/closeFields';
 import { limeApprovalCovers } from './approvedMerge';
-import { existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { classifyBossHold } from '../shared/bossHold';
 import { isClaudeConfigFence } from './claudeConfigFence';
 import { spawnSync } from 'node:child_process';
 import { REVIEW_LOOP_LIMIT, REVIEW_LOOP_WINDOW_MS, REVIEW_SEND_BACK_BOSS_AT, STALE_REPLAY_SUFFIX, noCodeDoneKey, sha256Hex, stamp, type HiveMessage, type HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
+import { judgeTestsStepHead, type TestsStepGit, type TestsStepHoldReason } from './testsStepJudge';
 
 
 
@@ -186,12 +188,18 @@ export function openReviewCard(this: HiveManager, cardId: string, info: { repo?:
   const tasks = this.reviewLedger();
   const src = tasks.find((t) => t.id === cardId);
   if (!src || src.status === 'done') return undefined;
+  // No review opens on failing tests: a tests-step card's next move is the implement step (refuseDoneAtTestsStep).
+  // Card 868/797: a caller with no head (untyped done) is judged by the testsReady branch tip.
+  const openHeld = atTestsStep.call(this, src, info.head, [info.repo, info.worktree]);
+  if (openHeld) { this.appendLog({ kind: 'review-open-refused-tests-step', id: cardId, head: info.head ?? null, reason: openHeld }); return undefined; }
   const now = new Date().toISOString();
   const done = info.done ?? src.review?.done;
   const open = this.openReviewCardsOf(cardId);
   // Card 1451: the same no-code done after an accept at no code (the close did not stick) is not reviewed again.
   // A card the unmerged-branch backstop held (card 1240) reviews the same done again: its config may be fixed now.
-  const heldUnmerged = Array.isArray(src.bossExceptions) && src.bossExceptions.some((e) => e.kind === 'unmerged');
+  // Only a hold newer than the latest review round counts: an accept recorded after the hold means the held done was fixed and accepted since.
+  const lastRound = Array.isArray(src.reviewHistory) ? src.reviewHistory.reduce((m, h) => (h.at > m ? h.at : m), '') : '';
+  const heldUnmerged = Array.isArray(src.bossExceptions) && src.bossExceptions.some((e) => e.kind === 'unmerged' && (!lastRound || e.at >= lastRound));
   if (!info.head && info.done && !open.length && !heldUnmerged && Array.isArray(src.reviewHistory) && src.reviewHistory.some((h) => !h.head && h.verdict === 'accept' && h.doneKey === noCodeDoneKey(info.done as { subject: string; body: string }))) {
     this.appendLog({ kind: 'review-skipped', id: cardId, reason: 'same no-code done already accepted' });
     return undefined;
@@ -238,7 +246,7 @@ export function openReviewCard(this: HiveManager, cardId: string, info: { repo?:
   if (!reviewer && !reuse) { stageNoReviewer(); return undefined; }
   const round = (Array.isArray(src.reviewHistory) ? src.reviewHistory.length : 0) + 1;
   const id = kept?.id ?? reuse?.id ?? this.harnessCardId('rv');
-  const sha = info.head ? info.head.slice(0, 7) : 'no code';
+  const sha = info.head ? info.head.slice(0, 7) : 'commit not recorded';
   const findings = (info.findings ?? []).map((f) => ({ ...(f.id ? { id: f.id } : {}), text: f.text }));
   const description = [
     `Review ${cardId} (${src.title ?? ''}) at ${sha}, round ${round}. Read-only: report with a typed done on this card (cardId ${id}).`,
@@ -248,7 +256,9 @@ export function openReviewCard(this: HiveManager, cardId: string, info: { repo?:
     ...(info.note ? [info.note] : []),
     ...(done ? ['Worker done:', `${done.subject}`, done.body.slice(0, 3000)] : [])
   ].join('\n');
-  const title = `Review ${cardId} @ ${sha}`;
+  // The title names the work being reviewed; the card id and short sha sit in the description and reviewOf.
+  const parentTitle = (src.title ?? '').trim() || cardId;
+  const title = `Review: ${parentTitle} (round ${round})`;
   const reviewOf = { card: cardId, ...(info.repo ? { repo: info.repo } : {}), ...(info.branch ? { branch: info.branch } : {}), ...(info.head ? { head: info.head } : {}), ...(info.worktree ? { worktree: info.worktree } : {}), ...(info.target ? { target: info.target } : {}), round, findings };
   if (kept) {
     // The open review card keeps its id, reviewer and place in the queue; only what it reviews moves to the newer done.
@@ -256,7 +266,7 @@ export function openReviewCard(this: HiveManager, cardId: string, info: { repo?:
     const moved = headMoved || (kept as unknown as { description?: string }).description !== description;
     if (moved) this.patchTask(kept.id, { title, description, reviewOf } as unknown as Partial<Omit<HiveTask, 'id'>>);
     if (headMoved && kept.status === 'doing') {
-      this.send({ to: reviewer, act: 'inform', subject: `${kept.id}: ${cardId} moved to ${sha}`, body: `The worker sent a newer done on ${cardId}. ${kept.id} now reviews ${info.head ?? 'the done with no code'}; a report naming the old head is refused. Its description holds the newer done.` }, 'harness');
+      this.send({ to: reviewer, act: 'inform', subject: `${kept.id}: ${cardId} moved to ${sha}`, body: `The worker sent a newer done on ${cardId}. ${kept.id} now reviews ${info.head ?? 'the done with no commit recorded'}; a report naming the old head is refused. Its description holds the newer done.` }, 'harness');
     }
     this.patchTask(cardId, { review: { by: reviewer, requestedAt: src.review?.reviewCard === kept.id && src.review.requestedAt ? src.review.requestedAt : now, stage: 'reviewer', round, reviewCard: id, ...(info.head ? { head: info.head } : {}), ...(done ? { done } : {}) } });
     this.appendLog({ kind: 'review-kept', id: cardId, reviewCard: id, reviewer, head: info.head ?? null, round, moved });
@@ -295,6 +305,29 @@ export function reviewerPassedAtTip(this: HiveManager, cardId: string | undefine
 
 
 
+/** A reviewer's mail that names its open review card (or the card under review) but is not a typed done: refused back with the
+ *  report shape and the findings to judge, never delivered to the Boss. True when handled here. */
+export function refuseReviewerInform(this: HiveManager, msg: HiveMessage, full: string, archived: string): boolean {
+  if (msg.act === 'done' || !msg.cardId || !isReviewerRole(this.registry().agents[msg.from]?.role)) return false;
+  const cards = this.reviewLedger();
+  const named = cards.find((t) => t.id === msg.cardId);
+  const rc = named?.reviewOf ? named : this.openReviewCardsOf(msg.cardId).find((t) => !t.assignee || t.assignee === msg.from);
+  if (!rc?.reviewOf || rc.status === 'done' || (typeof rc.assignee === 'string' && rc.assignee !== msg.from)) return false;
+  const src = cards.find((t) => t.id === rc.reviewOf?.card);
+  try { this.store.rename(full, archived); } catch { /* already archived */ }
+  const owed = src ? owedVerdictFindings(src, judgedFindingIds(this.root() ?? undefined, this.store)) : [];
+  const fromReview = (rc.reviewOf.findings ?? []).filter((f) => f.id && !owed.some((o) => o.id === f.id)).map((f) => ({ id: f.id as string, text: f.text }));
+  const judge = owed.length ? owed : fromReview;
+  const why = [
+    `Your ${msg.act} on ${rc.id} was not a report, so nothing was recorded and the Boss was not told. Report with act "done", cardId "${rc.id}" and a review field:`,
+    reviewReportShape(rc.id, rc.reviewOf.card, src ? cardSteps(src as never) : []),
+    ...(judge.length ? [`Findings to judge in review.reviewVerdicts:`, ownedFindingLines(judge)] : [])
+  ].join('\n');
+  this.appendLog({ kind: 'review-inform-refused', id: rc.reviewOf.card, reviewCard: rc.id, from: msg.from, act: msg.act });
+  this.send({ to: msg.from, act: 'inform', subject: `review ${rc.id} not acted on`, body: why }, 'harness');
+  return true;
+}
+
 /** A reviewer's typed report on one of its review cards; true when it was handled here (it never goes to the Boss). */
 export function handleReviewerDone(this: HiveManager, msg: HiveMessage, partial: Record<string, unknown>, full: string, archived: string): boolean {
   if (msg.act !== 'done' || !isReviewerRole(this.registry().agents[msg.from]?.role)) return false;
@@ -311,7 +344,7 @@ export function handleReviewerDone(this: HiveManager, msg: HiveMessage, partial:
   if (!rc?.reviewOf) {
     // A done on the reviewer's own (non-review) card takes the normal path; a typed review it carries never does.
     if (reviewField === undefined) return false;
-    try { renameSync(full, archived); } catch { /* already archived */ }
+    try { this.store.rename(full, archived); } catch { /* already archived */ }
     const about = partial.review && typeof partial.review === 'object' ? (partial.review as { card?: unknown }).card : undefined;
     const open = typeof about === 'string' ? this.openReviewCardsOf(about).map((t) => t.id) : [];
     const why = `a typed review needs cardId set to its open review card${open.length ? ` (${open.join(', ')})` : ''}; ${typed ? `${typed} is not one` : 'none was given'}, so nothing was changed.`;
@@ -319,7 +352,7 @@ export function handleReviewerDone(this: HiveManager, msg: HiveMessage, partial:
     this.send({ to: msg.from, act: 'inform', subject: 'review not acted on: no review card', body: why }, 'harness');
     return true;
   }
-  try { renameSync(full, archived); } catch { /* already archived */ }
+  try { this.store.rename(full, archived); } catch { /* already archived */ }
   const refuse = (why: string): true => {
     this.appendLog({ kind: 'review-report', id: rc.reviewOf?.card ?? null, reviewCard: rc.id, ok: false, reason: why });
     this.send({ to: msg.from, act: 'inform', subject: `review ${rc.id} not acted on`, body: why }, 'harness');
@@ -345,12 +378,14 @@ export function handleReviewerDone(this: HiveManager, msg: HiveMessage, partial:
   const leftoverCards = this.fileReviewLeftovers(src, r.leftovers);
   const entry = { round: rc.reviewOf.round, ...(head ? { head } : {}), verdict: r.needs_boss ? 'needs_boss' : r.verdict, by: msg.from, at: now, ...(rc.reviewOf.repo ? { repo: rc.reviewOf.repo } : {}), ...(rc.reviewOf.branch ? { branch: rc.reviewOf.branch } : {}), ...(!head && src.review?.done ? { doneKey: noCodeDoneKey(src.review.done) } : {}), leftoverCards };
   this.patchTask(src.id, { reviewReport: { ...r, by: msg.from, round: rc.reviewOf.round, at: now } as unknown as Record<string, unknown>, reviewHistory: [...(Array.isArray(src.reviewHistory) ? src.reviewHistory : []), entry] });
-  this.patchTask(rc.id, { status: 'done', merge: false, result: `${entry.verdict} at ${head ? head.slice(0, 7) : 'no code'}` });
+  this.patchTask(rc.id, { status: 'done', merge: false, result: `${entry.verdict} at ${head ? head.slice(0, 7) : 'commit not recorded'}` });
   this.appendLog({ kind: 'review-report', id: src.id, reviewCard: rc.id, ok: true, verdict: entry.verdict, by: msg.from, head: head ?? null });
   if (verdicts.verdicts) this.recordReviewerVerdicts(src, verdicts.verdicts, msg.from);
   if (r.needs_boss) {
+    const held = classifyBossHold({ bossTriage: { reason: r.needs_boss.reason } });
+    if (held !== 'boss' && held !== 'approval' && this.routeBossHold(src.id, held, { reason: r.needs_boss.reason })) return true;
     this.patchTask(src.id, { review: undefined, bossTriage: { at: now, reason: r.needs_boss.reason } });
-    this.bossException(src.id, 'needs_boss', `needs_boss:${rc.id}`, `${src.id}: the reviewer needs your decision`, `The reviewer (${msg.from}) held ${src.id} at ${head ? head.slice(0, 7) : 'no code'} for you: ${r.needs_boss.reason}\nIts verdict was ${r.verdict}; nothing merged. Decide, then close, rework or re-open the card.`);
+    this.bossException(src.id, 'needs_boss', `needs_boss:${rc.id}`, `${src.id}: the reviewer needs your decision`, `The reviewer (${msg.from}) held ${src.id} at ${head ? head.slice(0, 7) : 'commit not recorded'} for you: ${r.needs_boss.reason}\nIts verdict was ${r.verdict}; nothing merged. Decide, then close, rework or re-open the card.`);
     return true;
   }
   if (r.verdict === 'send_back') { this.reviewSendBack(src, r, msg.from, head); return true; }
@@ -366,7 +401,7 @@ export function reportVerdicts(this: HiveManager, src: HiveTask, rc: HiveTask, r
   const given: unknown = r.reviewVerdicts;
   if (given === undefined || (given && typeof given === 'object' && !Array.isArray(given) && Object.keys(given).length === 0)) return { ok: true };
   const ids = new Set([
-    ...scorecardFindingIds(this.root() ?? undefined),
+    ...scorecardFindingIds(this.root() ?? undefined, this.store),
     ...owedFindingsOf(src).map((f) => f.id),
     ...(rc.reviewOf?.findings ?? []).flatMap((f) => (f.id ? [f.id] : []))
   ]);
@@ -385,7 +420,7 @@ export function recordReviewerVerdicts(this: HiveManager, src: HiveTask, verdict
   const root = this.root();
   if (!root) return;
   let reason: string | undefined;
-  try { writeReviewVerdicts(root, verdicts); } catch (e) { reason = (e as Error).message; }
+  try { writeReviewVerdicts(root, verdicts, this.store); } catch (e) { reason = (e as Error).message; }
   this.appendLog({ kind: REVIEW_VERDICTS_ACT, from: by, cardId: src.id, ok: !reason, ...(reason ? { reason } : {}) });
 }
 
@@ -424,7 +459,7 @@ export function fileReviewLeftovers(this: HiveManager, src: HiveTask, leftovers:
 
 /** A send_back goes through the rework path a Boss rework takes: the fix list, the reviewer's escalate; a pool card returns to the pool. */
 export function reviewSendBack(this: HiveManager, src: HiveTask, r: ReviewReport, by: string, head: string | undefined): void {
-  const assignee = src.assignee;
+  const assignee = cardOwner(src);
   const n = (typeof src.reviewSendBacks === 'number' ? src.reviewSendBacks : 0) + 1;
   this.patchTask(src.id, { reviewSendBacks: n });
   const fixList = r.fixes.map((f, i) => `${i + 1}. ${f.where}: ${f.scenario}; expected: ${f.expected}`).join('\n');
@@ -449,14 +484,40 @@ export function reviewSendBack(this: HiveManager, src: HiveTask, r: ReviewReport
 
 
 
+/** Still on its tests step: tests committed (testsReady then "implement"), checkpoint unsettled. Same test as refuseDoneAtTestsStep. */
+function atTestsStep(this: HiveManager, card: HiveTask, head: string | undefined, repos: ReadonlyArray<string | undefined>): TestsStepHoldReason | undefined {
+  const ready = (card as { testsReady?: { then?: unknown; head?: string; branch?: string; worktree?: string } }).testsReady;
+  if (ready?.then !== 'implement' || card.testsCheckpoint !== undefined) return undefined;
+  // Card 797: held unless the head carries implement commits past the tests head; an unresolvable head stays held.
+  return this.testsStepHeadHeld(ready, head, [...repos, ready.worktree]);
+}
+
+/** Card 797: why the tests step still holds at this head (judgeTestsStepHead); undefined when the head carries implement work. */
+export function testsStepHeadHeld(this: HiveManager, ready: { head?: string; branch?: string }, head: string | undefined, repos: ReadonlyArray<string | undefined>): TestsStepHoldReason | undefined {
+  const git: TestsStepGit = this.ffMergeDeps?.git ? (d, a) => this.ffMergeDeps!.git!(d, a) : (d, a) => this.gitRead(d, a);
+  return judgeTestsStepHead(git, ready, head, repos).held;
+}
+
 /** An accept: Lime's gates hold it with one Boss mail; otherwise the worker's done is replayed through the merge path,
  *  which merges the accepted head and closes the card (closeReplayedReviewDone). A head the branch has moved past merges nothing. */
 export function reviewAccept(this: HiveManager, src: HiveTask, rc: HiveTask, r: ReviewReport, by: string): void {
   const of = rc.reviewOf!;
   const tip = of.repo && of.branch ? this.resolveBranchHead(of.repo, of.branch) : undefined;
   if (of.branch && of.head && tip && tip !== of.head) {
-    this.patchTask(src.id, { review: undefined });
-    if (src.assignee) this.cardMove(src.id, `${src.id}: send a done at ${tip.slice(0, 7)}. The reviewer accepted ${of.head.slice(0, 7)}, but ${of.branch} has moved to ${tip.slice(0, 7)} since, so nothing merged. Send a done for ${tip.slice(0, 7)} so the reviewer sees what merges.`);
+    // Card 3523: cardMove first, while the review wait still names the author (it ends the wait itself).
+    const moved = !!cardOwner(src) && this.cardMove(src.id, `${src.id}: send a done at ${tip.slice(0, 7)}. The reviewer accepted ${of.head.slice(0, 7)}, but ${of.branch} has moved to ${tip.slice(0, 7)} since, so nothing merged. Send a done for ${tip.slice(0, 7)} so the reviewer sees what merges.`);
+    if (!moved) this.patchTask(src.id, { review: undefined });
+    return;
+  }
+  // A card still on its tests step has nothing to merge yet: closing it ("nothing to merge") or merging the tests head
+  // ships failing tests (card 1247). The accept only clears the review; the worker goes on to the implement step.
+  // Card 868: an untyped review names no head, so judge by the branch tip (the tip of the testsReady branch when the review names none).
+  // Card 797: no head on the review resolves the testsReady branch tip (the review's own branch tip first).
+  const acceptHeld = atTestsStep.call(this, src, of.head ?? tip, [of.repo]);
+  if (acceptHeld) {
+    this.appendLog({ kind: 'review-accept-refused-tests-step', id: src.id, by, head: of.head ?? null, reason: acceptHeld });
+    const moved = !!cardOwner(src) && this.cardMove(src.id, `${src.id}: the reviewer accepted, but the card is still on its tests step (checkpoint not settled), so nothing closed or merged. Implement the tests, then send your done.`);
+    if (!moved) this.patchTask(src.id, { review: undefined });
     return;
   }
   // parseReviewReport refused invalid tokens back to the reviewer, so a present value is a valid one.
@@ -466,14 +527,17 @@ export function reviewAccept(this: HiveManager, src: HiveTask, rc: HiveTask, r: 
     ...(tokens ? { tokens: tokens as HiveTask['tokens'] } : {}),
     ...(of.branch && of.head && of.repo ? { reviewPassed: { repo: of.repo, worktree: of.worktree ?? '', branch: of.branch, target: of.target ?? '', head: of.head, step: currentStep(src as never).number, ...(tokens ? { tokens: tokens as never } : {}), coverage: r.coverage as never } } : {})
   };
+  const before = this.reviewLedger().find((t) => t.id === src.id);
+  if (!before || before.status === 'done') return;
   this.patchTask(src.id, patch);
   const card = this.reviewLedger().find((t) => t.id === src.id);
-  if (!card || card.status === 'done') return;
+  if (!card) return;
   const raw = card as unknown as Record<string, unknown>;
   // Lime's yes may have landed before the accept: it covers this head, so the accept's replay merges.
   const limeCovered = !!(of.repo && of.branch) && limeApprovalCovers(card, of.repo as string, of.target ?? '', `refs/heads/${of.branch}`) && !needsLimeApproval({ ...raw, approvalRequired: false });
   if (!limeCovered && (needsLimeApproval(raw) || declaresNetHigher(raw))) {
     const reason = declaresNetHigher(raw) ? 'tokens.net is higher, so the merge needs Lime\'s approval' : 'the card needs Lime\'s approval';
+    if (this.routeBossHold(src.id, 'approval', { reason, source: { repo: of.repo, worktree: of.worktree, branch: of.branch, target: of.target, head: of.head } })) return;
     this.patchTask(src.id, { review: undefined, bossTriage: { at: new Date().toISOString(), reason }, ...(declaresNetHigher(raw) ? { approvalRequired: true } : {}) });
     this.bossException(src.id, 'lime', `lime:${of.head ?? rc.id}`, `${src.id}: reviewer accepted, ${reason}`, `The reviewer (${by}) accepted ${src.id}${of.head ? ` at ${of.head.slice(0, 7)}` : ''}; ${reason}. Nothing merged. ${approvalHoldInstruction(card as never)}`);
     return;
@@ -524,24 +588,24 @@ export function settleReviewReplay(this: HiveManager, sender: string, msg: HiveM
   if (!this.ledgerBatch) return false;
   const card = (this.ledgerBatch.tasks as HiveTask[]).find((t) => t?.id === cardId);
   const archiveAs = (prefix: string, kind: 'review-replay-moot' | 'review-replay-superseded'): false => {
-    try { renameSync(full, join(outbox, '.sent', `${prefix}${file}`)); } catch { /* noop */ }
+    try { this.store.rename(full, join(outbox, '.sent', `${prefix}${file}`)); } catch { /* noop */ }
     this.appendLog({ kind, from: sender, id: cardId, file });
     return false;
   };
   if (!card || card.status === 'done') return archiveAs('moot-', 'review-replay-moot');
-  if (card.assignee !== sender) return archiveAs('superseded-', 'review-replay-superseded');
+  if (replayAuthor(card) !== sender) return archiveAs('superseded-', 'review-replay-superseded');
   msg.replay = true;
   return true;
 }
 
 export function archiveStaleReplays(this: HiveManager, outbox: string, cardId: string): void {
   const prefix = `review-accepted-${cardId}-`;
-  const stale = readdirSync(outbox).filter((f) => f.startsWith(prefix) && STALE_REPLAY_SUFFIX.test(f.slice(prefix.length)));
+  const stale = this.store.readdir(outbox).filter((f) => f.startsWith(prefix) && STALE_REPLAY_SUFFIX.test(f.slice(prefix.length)));
   if (!stale.length) return;
-  mkdirSync(join(outbox, '.sent'), { recursive: true });
+  this.store.mkdirp(join(outbox, '.sent'));
   for (const f of stale) {
     const full = join(outbox, f);
-    try { renameSync(full, join(outbox, '.sent', `superseded-${f}`)); } catch { continue; }
+    try { this.store.rename(full, join(outbox, '.sent', `superseded-${f}`)); } catch { continue; }
     this.campSuiteOutbox.delete(full);
     this.campSuiteRetries.delete(full);
   }
@@ -571,6 +635,16 @@ export function unmergedDoneClaims(this: HiveManager, src: HiveTask, rc: HiveTas
   if (!isCodeCard(card)) return undefined;
   const root = this.root();
   const entry = (root ? projectEntries(root) : []).find((e) => normProjectName(e.name) === normProjectName(project));
+  if (!entry && root) {
+    // Card 862: projectEntries drops a refused entry (relative/~ repo, no repo key) silently; hold the accept instead.
+    const strict = projectEntry(root, project);
+    if (!strict.ok && /"repo"/.test(strict.error)) {
+      const claims = [...new Set(doneBranchClaims(done as never))];
+      if (!claims.length) return undefined;
+      const reason = `the ${project} entry in ${join(root, PROJECTS_FILE)} is refused: ${strict.error}`;
+      return { claims, project, legacy: false, failing: claims.map((branch) => ({ branch, reason })) };
+    }
+  }
   if (!entry || !entry.repo) return undefined;
   const live = mergeProjects(root);
   const kind = Object.keys(live.repos).find((k) => !!live.repos[k] && normProjectName(projectForKind(k)) === normProjectName(entry.name));
@@ -582,10 +656,14 @@ export function unmergedDoneClaims(this: HiveManager, src: HiveTask, rc: HiveTas
   const legacy = !!kind && LEGACY_KINDS.has(kind);
   const whole = (reason: string) => ({ claims, project: entry.name, legacy, failing: claims.map((branch) => ({ branch, reason })) });
   if (!kind || !repo) return whole(`the ${entry.name} entry in ${file} is refused: ${live.problems.find((p) => p.includes(entry.name)) ?? 'it is not a merge repo'}`);
-  if (!existsSync(repo)) return whole(`the ${entry.name} repo ${repo} named in ${file} does not exist on disk`);
+  if (!this.store.exists(repo)) return whole(`the ${entry.name} repo ${repo} named in ${file} does not exist on disk`);
   if (!target) return whole(`the ${entry.name} entry in ${file} has no base: add a "base" branch to it so its cards can merge`);
   const failing: Array<{ branch: string; head?: string; reason: string }> = [];
-  for (const branch of claims) {
+  // Card 856: "branch all ..." in prose reads as a claim of "all". A worker branch is <worker>/<card>, so a slashless
+  // claim that names no branch in the repo is a word, not a claim.
+  const real = claims.filter((b) => b.includes('/') || !!this.resolveBranchHead(repo, b));
+  if (!real.length) return undefined;
+  for (const branch of real) {
     const head = this.resolveBranchHead(repo, branch);
     // A legacy GT/HoHo/Camp card keeps its old behaviour: a branch merged then deleted closes as nothing to merge.
     if (!head) { if (!LEGACY_KINDS.has(kind)) failing.push({ branch, reason: `${branch} not found in ${repo}` }); continue; }
@@ -594,7 +672,7 @@ export function unmergedDoneClaims(this: HiveManager, src: HiveTask, rc: HiveTas
     if (x.status === 1) failing.push({ branch, head, reason: `${branch} @ ${head.slice(0, 7)} is not merged into ${target}` });
     else failing.push({ branch, head, reason: `git merge-base --is-ancestor ${branch} ${target} failed in ${repo}: ${(x.stderr || x.stdout || `exit ${x.status}`).trim()}` });
   }
-  return { claims, project: entry.name, legacy, failing };
+  return { claims: real, project: entry.name, legacy, failing };
 }
 
 
@@ -609,7 +687,7 @@ export function doneNamesUnmergedBranch(this: HiveManager, src: HiveTask, rc: Hi
   const repo = kind ? deps?.repos?.[kind] : undefined;
   if (!done || !kind || !repo) return undefined;
   // A projects.json-derived project (card 1240) replays a claimed branch for code cards only; GT/HoHo/Camp keep today's rule.
-  if (!(kind in INTEGRATION_BRANCH) && !isCodeCard(card)) return undefined;
+  if (!Object.prototype.hasOwnProperty.call(INTEGRATION_BRANCH, kind) && !isCodeCard(card)) return undefined;
   const target = targetBranch(kind, deps?.bases);
   if (!target) return undefined;
   const git = (args: string[]) => this.ffMergeDeps?.git ? this.ffMergeDeps.git(repo, args) : (() => { const x = spawnSync('git', args, { cwd: repo, encoding: 'utf8' }); return { status: x.status ?? 1, stdout: x.stdout ?? '' }; })();
@@ -653,17 +731,34 @@ export function replayConcluded(this: HiveManager, cardId: string): void {
 export function replayReviewedDone(this: HiveManager, cardId: string): void {
   const root = this.root();
   const card = this.reviewLedger().find((t) => t.id === cardId);
-  if (!root || !card || card.status === 'done' || !card.assignee) return;
-  const done = card.review?.done ?? { from: card.assignee, subject: `${cardId} done`, body: '' };
-  const outbox = join(root, 'agents', card.assignee, 'outbox');
+  if (!root || !card || card.status === 'done') return;
+  // Card 868/797: reviewPassed cleared at app start leaves no head, so the branch tip is judged. A tip that does not
+  // resolve (worktree or branch gone) stays held: only implement commits past the tests head release the replay.
+  const passed = card.reviewPassed as { head?: string; repo?: string; worktree?: string } | undefined;
+  const mi = this.reviewMergeInfo(card);
+  const replayHeld = atTestsStep.call(this, card, passed?.head ?? mi.head, [passed?.worktree, passed?.repo, mi.worktree, mi.repo]);
+  if (replayHeld) { // a reviewPassed carried from before the tests-step guard must not replay into a merge
+    this.patchTask(cardId, { review: undefined, reviewPassed: undefined });
+    this.appendLog({ kind: 'review-accept-refused-tests-step', id: cardId, head: card.reviewPassed?.head ?? null, reason: replayHeld });
+    return;
+  }
+  const owner = replayAuthor(card);
+  if (!owner) {
+    this.bossException(cardId, 'merge', `replay-owner:${card.reviewPassed?.head ?? ''}`, `${cardId}: reviewer accepted, no worker to replay the done from`, `The reviewer accepted ${cardId}, but the card names no worker (no assignee, hand-off author or done sender), so nothing merged. Assign it to a worker to send a fresh done, or close it yourself.`);
+    return;
+  }
+  // The done binds to its sender's cards (doneCard ledgerIndex): a released card with no author on it would refuse the replay.
+  if (!cardOwner(card) && card.releasedBy !== owner) this.patchTask(cardId, { releasedBy: owner });
+  const done = card.review?.done ?? { from: owner, subject: `${cardId} done`, body: '' };
+  const outbox = join(root, 'agents', owner, 'outbox');
   try {
-    mkdirSync(outbox, { recursive: true });
+    this.store.mkdirp(outbox);
     this.archiveStaleReplays(outbox, cardId);
     // One file per card: a replay at every Camp start replaces the queued one instead of piling up beside it.
     const file = join(outbox, `review-accepted-${cardId}.json`);
     const text = JSON.stringify({ to: 'boss', act: 'done', cardId, subject: done.subject || `${cardId} done`, body: done.body });
     this.replayFileHashes.set(file, sha256Hex(text));
-    writeFileSync(file, text);
+    this.store.writeText(file, text);
     this.forgetCachedParse(file); // a raw write skips writeJson's invalidation; a same-tick, same-size replay would serve the old parse
   } catch (e) {
     this.bossException(cardId, 'merge', `replay:${card.reviewPassed?.head ?? ''}`, `${cardId}: reviewer accepted, the merge could not start`, `The accepted done could not be replayed: ${e instanceof Error ? e.message : String(e)}`);
@@ -689,12 +784,31 @@ export async function resumeReviewWaits(this: HiveManager): Promise<void> {
       continue;
     }
     if (card.review?.by && card.review.stage === 'merge-review' && !this.openReviewCardsOf(card.id).length) this.replayReviewedDone(card.id);
+    else if (acceptLeftUnapplied(card) && !this.openReviewCardsOf(card.id).length) this.reapplyStoredAccept(card);
   }
   // A replayed merge-review stage must run its review: the accept marker is only for accepted cards.
   for (const card of this.reviewLedger()) if (card.review?.stage === 'merge-review' && !card.reviewPassed) this.replayedReviewDones.delete(card.id);
 }
 
 
+
+/** The reviewer's accept is on the card (its report at the open round) but nothing came of it: no reviewPassed, the
+ *  review wait still open. Builds before replayAuthor dropped such an accept silently when the card named no worker. */
+function acceptLeftUnapplied(card: HiveTask): boolean {
+  const report = card.reviewReport as { verdict?: unknown; round?: unknown } | undefined;
+  return !card.reviewPassed && card.review?.stage === 'reviewer' && !!card.review.by && typeof card.review.round === 'number' &&
+    report?.verdict === 'accept' && report.round === card.review.round && !!card.review.reviewCard;
+}
+
+/** Runs the stored accept again (merge, hold or close, as reviewAccept decides), against the review card it answered. */
+export function reapplyStoredAccept(this: HiveManager, card: HiveTask): void {
+  const entry = [...(Array.isArray(card.reviewHistory) ? card.reviewHistory : [])].reverse().find((e) => e?.round === card.review?.round && e?.verdict === 'accept');
+  const report = card.reviewReport as unknown as ReviewReport & { by?: string };
+  const by = typeof report.by === 'string' ? report.by : card.review!.by!;
+  const rc = { id: card.review!.reviewCard!, reviewOf: { card: card.id, round: card.review!.round!, ...(entry?.head ? { head: entry.head } : {}), ...(entry?.branch ? { branch: entry.branch } : {}), ...(entry?.repo ? { repo: entry.repo } : {}) } } as unknown as HiveTask;
+  this.appendLog({ kind: 'review-accept-reapplied', id: card.id, reviewCard: rc.id, by });
+  this.reviewAccept(card, rc, report, by);
+}
 
 /** True when the card's done went to the reviewer and waits on its merge review (card 2441). */
 export function reviewWaitingOnMerge(this: HiveManager, cardId: string | undefined): boolean {
@@ -745,10 +859,21 @@ export function reviewMergeInfo(this: HiveManager, card: HiveTask, done?: { from
 
 
 
+/** Card 798: the send-back cap hold ("held after N send-backs"): the head carries findings no worker has fixed, so no harness route lands it. Other holds (no base, stale branch) clear on a fresh accept. */
+function heldAfterSendBacks(card: { bossTriage?: { reason?: unknown } | null }): boolean {
+  const r = card.bossTriage?.reason;
+  return typeof r === 'string' && /held after \d+ send-backs?/i.test(r);
+}
+
 /** Card lo9a1s: true (and logged) when the card was sent back at `head` or at a descendant of it (the merge head is `head` or an ancestor of the sent-back head) after the merge began. An explicit Boss close still merges. */
 export function cancelMergeForSendBack(this: HiveManager, initial: { branch: string; cardId?: string; worktree?: string }, head: string, closing: boolean): boolean {
   if (closing || !initial.cardId) return false;
   const card = this.cardRecord(initial.cardId) as HiveTask | null;
+  // Card 798: a card held for the Boss (the send-back cap, a refused rework after blocking merge findings) is never landed by the harness; only the Boss's own close merges it.
+  if (card && heldAfterSendBacks(card)) {
+    this.appendLog({ kind: 'auto-merge-cancelled-boss-triage', id: card.id, branch: initial.branch, head, reason: card.bossTriage?.reason ?? null });
+    return true;
+  }
   const sent = card?.sentBackHead;
   if (!card || !sent) return false;
   const worktree = initial.worktree ?? card.testsReady?.worktree;
@@ -763,11 +888,11 @@ export function cancelMergeForSendBack(this: HiveManager, initial: { branch: str
 /** A worker done at a head the reviewer sent back: no new review; the worker is told. True when refused. */
 export function refuseDoneAtSentBackHead(this: HiveManager, card: HiveTask): boolean {
   const last = Array.isArray(card.reviewHistory) ? card.reviewHistory[card.reviewHistory.length - 1] : undefined;
-  if (!last || last.verdict !== 'send_back' || !last.head || !last.repo || !last.branch || !card.assignee) return false;
+  if (!last || last.verdict !== 'send_back' || !last.head || !last.repo || !last.branch || !cardOwner(card)) return false;
   const tip = this.resolveBranchHead(last.repo, last.branch);
   if (tip !== last.head) return false;
   this.appendLog({ kind: 'review-done-refused', id: card.id, head: tip, reason: 'head already sent back' });
-  this.send({ to: card.assignee, act: 'inform', subject: `${card.id}: ${tip.slice(0, 7)} was sent back by the reviewer`, body: `The reviewer sent back ${last.branch} @ ${tip.slice(0, 7)}; this done names the same head, so no new review opened. Commit the fixes from the send-back, then send a new done.` }, 'harness');
+  this.send({ to: cardOwner(card), act: 'inform', subject: `${card.id}: ${tip.slice(0, 7)} was sent back by the reviewer`, body: `The reviewer sent back ${last.branch} @ ${tip.slice(0, 7)}; this done names the same head, so no new review opened. Commit the fixes from the send-back, then send a new done.` }, 'harness');
   return true;
 }
 
@@ -884,6 +1009,12 @@ export function closeReplayedReviewDone(this: HiveManager, cardId: string, head:
   // Card 5582: heldAccept is the accept followDoneBranch cleared on this same done; it still covers the merged head.
   const passed = card?.reviewPassed ?? heldAccept;
   if (!card || card.status === 'done' || !passed) return false;
+  // Card 798: the harness close takes the same refusals a Boss close does: a card held for the Boss, or with merge-review verdicts owed, neither lands nor closes here.
+  const heldWhy = heldAfterSendBacks(card) ? `the card is held for the Boss (${card.bossTriage?.reason ?? 'send-back cap'})` : reviewVerdictsCloseError(card as unknown as Record<string, unknown>, {}, ledger as unknown as Record<string, unknown>[], this.reviewFindingIdsOf(card), reviewerSeatIdsOf(this.registry().agents as never));
+  if (heldWhy) {
+    this.appendLog({ kind: 'review-held-done-close-refused', id: cardId, reason: heldWhy });
+    return false;
+  }
   const landed = land ?? this.landPush('held-done', passed.repo, target, head, cardId, true);
   const how = alreadyOnTarget ? `${passed.branch} @ ${head.slice(0, 8)} was already on ${target}` : `the harness merged ${passed.branch} @ ${head.slice(0, 8)} into ${target} from the held done`;
   const note = `Review passed at ${passed.head.slice(0, 8)}; ${how}. ${landNote(landed, target)}`;

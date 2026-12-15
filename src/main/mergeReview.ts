@@ -47,7 +47,10 @@ export function reviewCardBrief(card: (StepsCard & { id?: unknown; title?: unkno
     ...(desc ? ['', '## Description', desc] : []),
     ...(result ? ['', '## Result', result] : [])].join('\n');
 }
-import { playerTextFinding } from './playerTextInspiration';
+import { addedPlayerText, playerTextFinding, reviewPlayerText, type PlayerTextCommit } from './playerTextInspiration';
+
+/** Card 827: what the caller knows about the card for the game-writing gate. loadOf reads the commit's own session. */
+export interface WritingReviewInput { approved?: string[]; cut?: string[]; loadOf: (sha: string, commitMs: number) => { state: PlayerTextCommit['load']; key: string } }
 import { NO_ENGINE_REASON } from './reviewRoute';
 export interface MergeReviewRecord { repo: string; head: string; at: number; ok: boolean; findings: number; costUsd: number; turns: number }
 export interface MergeReviewState {
@@ -232,7 +235,7 @@ export class MergeReviewer {
   }
 
   /** Queues a pre-merge review of a branch head; returns typed findings split by severity. Never throws. */
-  reviewBranch(opts: { repo: string; branch: string; head: string; base?: string; card?: string; cardId?: string }): ReturnType<MergeReviewer['reviewBranchNow']> {
+  reviewBranch(opts: { repo: string; branch: string; head: string; base?: string; card?: string; cardId?: string; writing?: WritingReviewInput }): ReturnType<MergeReviewer['reviewBranchNow']> {
     // Same chain as onMerged: state loads and saves never interleave across two reviews.
     const key = `${opts.repo}\0${opts.head}`;
     const shared = this.inFlight.get(key);
@@ -249,9 +252,11 @@ export class MergeReviewer {
     return run;
   }
 
-  private async reviewBranchNow(opts: { repo: string; branch: string; head: string; base?: string; card?: string; cardId?: string }): Promise<{
+  private async reviewBranchNow(opts: { repo: string; branch: string; head: string; base?: string; card?: string; cardId?: string; writing?: WritingReviewInput }): Promise<{
     ok: boolean; skipped?: boolean; skipReason?: string; infra?: boolean | string; head: string;
     findings: MergeReviewFinding[]; blocking: MergeReviewFinding[]; nonBlocking: MergeReviewFinding[]; text: string;
+    /** Card 827: unrequested wording for a Lime ask, and hold keys of commits whose skill load could not be read. */
+    textAsk?: string[]; unknownLoads?: string[];
   }> {
     const d = this.deps;
     const skipReason = !d.enabled() ? 'disabled' : !d.repos().includes(opts.repo) ? 'repo-not-watched' : d.loadState().retired ? 'retired' : '';
@@ -278,14 +283,20 @@ export class MergeReviewer {
     let infraWhy = '';
     let commits = '';
     try { commits = d.git(opts.repo, ['log', '--format=%B', `${base}..${opts.head}`]); } catch { /* no commit text: the card alone is checked */ }
-    const textFinding = gitFailed ? undefined : playerTextFinding({ repo: opts.repo, diff: preDiff, card: opts.card, commits });
+    const writing = gitFailed ? undefined : opts.writing ? this.writingReview(opts.repo, base, opts.head, preDiff, opts.card ?? '', commits, opts.writing) : undefined;
+    const legacy = gitFailed || writing ? undefined : playerTextFinding({ repo: opts.repo, diff: preDiff, card: opts.card, commits });
+    const textFindings = writing ? writing.findings : legacy ? [legacy] : [];
+    const textFinding = textFindings.length > 0;
+    const textAsk = writing?.ask.length ? { textAsk: writing.ask } : {};
+    const textHold = writing?.unknownLoads?.length ? { unknownLoads: writing.unknownLoads } : {};
+    const textExtra = { ...textAsk, ...textHold };
     let engine = this.engineFor();
     if (!gitFailed && engine === null) {
       // No credit and no subscription engine: nothing can judge the branch, so it is a loud skip, not a failed review.
       d.log({ kind: 'merge-review-skipped', level: 'error', reason: NO_ENGINE_REASON, repo: opts.repo, head: opts.head, preMerge: true });
-      const found: MergeReviewFinding[] = textFinding ? [{ id: `${opts.head.slice(0, 9)}#1`, repo: opts.repo, head: opts.head, text: textFinding.slice(0, FINDING_TEXT_CAP), severity: 'blocking' }] : [];
+      const found: MergeReviewFinding[] = textFindings.map((t, i) => ({ id: `${opts.head.slice(0, 9)}#${i + 1}`, repo: opts.repo, head: opts.head, text: t.slice(0, FINDING_TEXT_CAP), severity: 'blocking' }));
       if (found.length) return { ok: true, head: opts.head, findings: found, blocking: found, nonBlocking: [], text: '' };
-      return { ok: true, skipped: true, skipReason: NO_ENGINE_REASON, head: opts.head, findings: [], blocking: [], nonBlocking: [], text: '' };
+      return { ok: true, skipped: true, skipReason: NO_ENGINE_REASON, head: opts.head, findings: [], blocking: [], nonBlocking: [], text: '', ...textExtra };
     }
     try {
       if (gitFailed) throw new Error('diff failed');
@@ -304,7 +315,8 @@ export class MergeReviewer {
       items = p.items;
     } catch { /* recorded as a failed review below */ }
     const key = `${opts.repo}\0${opts.head}`;
-    if (infraWhy && !textFinding) {
+    // Card 827: a text ask or load hold outranks the infra path, so unrequested wording never rides it to a merge.
+    if (infraWhy && !textFinding && !textAsk.textAsk && !textHold.unknownLoads) {
       // No engine could run the review: that is no verdict on the branch. Nothing is stored as a failed run,
       // the reviews are not retired, and the caller holds the merge and asks again later.
       this.infra.set(key, infraWhy);
@@ -315,7 +327,7 @@ export class MergeReviewer {
     const author = this.authorFor({ head: opts.head, branch: opts.branch });
     // The text rule is deterministic, so it lands even when the model review failed. It counts in rec before
     // totals and the ledger row are built, so every count agrees.
-    if (textFinding) { items = [...items, { text: textFinding, severity: 'blocking' }]; rec.findings++; }
+    for (const t of textFindings) { items = [...items, { text: t, severity: 'blocking' }]; rec.findings++; }
     const next = d.loadState();
     next.reviews = [...(next.reviews ?? []), rec].slice(-RECENT_REVIEWS_KEPT);
     const t = next.totals ?? { reviews: 0, failed: 0, findings: 0, costUsd: 0 };
@@ -340,8 +352,54 @@ export class MergeReviewer {
       findings: fresh,
       blocking: fresh.filter((f) => f.severity === 'blocking'),
       nonBlocking: fresh.filter((f) => f.severity !== 'blocking'),
-      text
+      text,
+      ...textExtra
     };
+  }
+
+  /** Card 827: the writing gate alone, with no model run, for a head the reviewer already accepted. Its result has
+   *  the reviewBranch shape: text findings are blocking, plus the Lime ask and the unknown-load hold keys. */
+  writingCheck(opts: { repo: string; branch: string; head: string; base?: string; card?: string; writing?: WritingReviewInput }): Awaited<ReturnType<MergeReviewer['reviewBranchNow']>> {
+    const d = this.deps;
+    const none = { ok: true, skipped: true, skipReason: 'the reviewer accepted this head', head: opts.head, findings: [], blocking: [], nonBlocking: [], text: '' };
+    if (!d.enabled() || !d.repos().includes(opts.repo)) return none;
+    const base = opts.base ?? `${opts.head}~1`;
+    let diff = '';
+    try { diff = d.git(opts.repo, ['diff', '--src-prefix=a/', '--dst-prefix=b/', `${base}...${opts.head}`]); } catch { return none; }
+    if (!diff.trim()) return none;
+    let commits = '';
+    try { commits = d.git(opts.repo, ['log', '--format=%B', `${base}..${opts.head}`]); } catch { /* the card alone is checked */ }
+    const writing = opts.writing ? this.writingReview(opts.repo, base, opts.head, diff, opts.card ?? '', commits, opts.writing) : undefined;
+    const legacy = writing ? undefined : playerTextFinding({ repo: opts.repo, diff, card: opts.card, commits });
+    const texts = writing ? writing.findings : legacy ? [legacy] : [];
+    const found: MergeReviewFinding[] = texts.map((t, i) => ({ id: `${opts.head.slice(0, 9)}#w${i + 1}`, repo: opts.repo, head: opts.head, text: t.slice(0, FINDING_TEXT_CAP), severity: 'blocking' }));
+    return {
+      ...none, findings: found, blocking: found,
+      ...(writing?.ask.length ? { textAsk: writing.ask } : {}),
+      ...(writing?.unknownLoads?.length ? { unknownLoads: writing.unknownLoads } : {})
+    };
+  }
+
+  /** Card 827: per-commit diffs and times, so each string is checked against its own commit's skill load. Only
+   *  runs when the whole diff adds player text, so other repos pay one regex pass. Unknown loads come back as keys. */
+  private writingReview(repo: string, base: string, head: string, diff: string, card: string, messages: string, w: WritingReviewInput): ReturnType<typeof reviewPlayerText> | undefined {
+    if (!addedPlayerText(repo, diff).length) return undefined;
+    const d = this.deps;
+    const keyOf = new Map<string, string>();
+    const commits: PlayerTextCommit[] = [];
+    try {
+      const log = d.git(repo, ['log', '--reverse', '--no-merges', '--format=%H %ct', `${base}..${head}`]);
+      for (const row of log.split('\n').filter(Boolean)) {
+        const [sha, ct] = row.trim().split(' ');
+        const at = Number(ct) * 1000;
+        const one = d.git(repo, ['show', '--format=', '--src-prefix=a/', '--dst-prefix=b/', sha]);
+        const load = w.loadOf(sha, at);
+        keyOf.set(sha, load.key);
+        commits.push({ sha, diff: one, load: load.state });
+      }
+    } catch { return undefined; }
+    const r = reviewPlayerText({ repo, card, messages, commits, approved: w.approved, cut: w.cut, finalDiff: diff });
+    return r.unknownLoads ? { ...r, unknownLoads: r.unknownLoads.map((sha) => keyOf.get(sha) ?? sha) } : r;
   }
 
   /** Queues a review of the range this merge added; resolves when it is done. Never throws. */

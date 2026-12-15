@@ -21,11 +21,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
 
 const plan = () => loadTs('src/shared/doneArchivePlan.ts');
 const reader = () => loadTs('src/shared/doneArchiveRead.ts');
@@ -38,11 +34,14 @@ const OLD = '2026-12-01T00:00:00.000Z';
 const done = (id, extra = {}) => ({ id, title: 'title ' + id, status: 'done', createdAt: '2026-11-01T00:00:00.000Z', updatedAt: OLD, doneAt: OLD, ...extra });
 const open = (id, extra = {}) => ({ id, title: 'title ' + id, status: 'todo', createdAt: OLD, ...extra });
 
-function hiveDir(t, live, archiveLines) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-archive-read-'));
-  t.after(() => rmTree(root));
-  fs.writeFileSync(path.join(root, 'tasks.json'), JSON.stringify({ tasks: live }));
-  if (archiveLines !== undefined) fs.writeFileSync(path.join(root, 'tasks-archive.jsonl'), archiveLines);
+// A memory reader stands in for the disk: each hive is a fake root whose two files live in this map.
+const MEM = new Map();
+let rootSeq = 0;
+const rd = (p) => { if (!MEM.has(p)) throw Object.assign(new Error('ENOENT ' + p), { code: 'ENOENT' }); return MEM.get(p); };
+function hiveDir(_t, live, archiveLines) {
+  const root = '/fake-hive-5368-' + rootSeq++;
+  MEM.set(root + '/tasks.json', JSON.stringify({ tasks: live }));
+  if (archiveLines !== undefined) MEM.set(root + '/tasks-archive.jsonl', archiveLines);
   return root;
 }
 const line = (card) => JSON.stringify({ ...card, archivedAt: '2026-12-10T00:00:00.000Z' }) + '\n';
@@ -135,22 +134,22 @@ test('readArchive keeps the last line per id and skips a torn final line', (t) =
   const root = hiveDir(t, [], line(done('a', { title: 'old' })) + line(done('b')) + line(done('a', { title: 'new' })) + '{"id":"torn","sta');
   const { readArchive, ARCHIVE_FILE } = reader();
   assert.equal(ARCHIVE_FILE, 'tasks-archive.jsonl');
-  const map = readArchive(root);
+  const map = readArchive(root, rd);
   assert.deepEqual([...map.keys()].sort(), ['a', 'b']);
   assert.equal(map.get('a').title, 'new');
 });
 
 test('readArchive on a hive with no archive file is empty', (t) => {
   const root = hiveDir(t, [done('a')]);
-  assert.equal(reader().readArchive(root).size, 0);
+  assert.equal(reader().readArchive(root, rd).size, 0);
 });
 
 test('findCardById prefers the live card and falls back to the archive', (t) => {
   const root = hiveDir(t, [open('shared', { title: 'live' })], line(done('shared', { title: 'archived' })) + line(done('gone')));
   const { findCardById } = reader();
-  assert.equal(findCardById(root, 'shared').title, 'live');
-  assert.equal(findCardById(root, 'gone').status, 'done');
-  assert.equal(findCardById(root, 'nope'), undefined);
+  assert.equal(findCardById(root, 'shared', rd).title, 'live');
+  assert.equal(findCardById(root, 'gone', rd).status, 'done');
+  assert.equal(findCardById(root, 'nope', rd), undefined);
 });
 
 test('doneCardsSince (standup child) returns a card archived after the since-time once, and skips older ones', (t) => {
@@ -159,6 +158,6 @@ test('doneCardsSince (standup child) returns a card archived after the since-tim
   const root = hiveDir(t,
     [done('live-recent', { doneAt: after }), done('in-both', { doneAt: after })],
     line(done('archived-recent', { doneAt: after })) + line(done('in-both', { doneAt: after })) + line(done('archived-old')));
-  const ids = reader().doneCardsSince(root, since).map((c) => c.id).sort();
+  const ids = reader().doneCardsSince(root, since, rd).map((c) => c.id).sort();
   assert.deepEqual(ids, ['archived-recent', 'in-both', 'live-recent']);
 });

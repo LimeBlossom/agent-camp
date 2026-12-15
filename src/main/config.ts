@@ -4,7 +4,7 @@ import type { EngineConfig } from './engineChoice';
 import type { BossInboxNudgeConfig } from '../shared/bossInboxBatch';
 import { setTimingsConfigReader, type TimingsConfig } from './timings';
 import { invalidateAgentTimeZone, setAgentTimeZoneReader } from './agentTime';
-import { app } from 'electron';
+import { app } from './electronBridge';
 import { watchFiles } from './watchFiles';
 import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
@@ -18,6 +18,7 @@ import {
 } from '../shared/agentProvider';
 import { defaultMcpDefaults, retierMcpConsent } from '../shared/mcpCatalog';
 import { MAX_AGENT_TOKEN_CAP } from '../shared/tokenCaps';
+import { MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT } from '../shared/autoCompact';
 import { expandTilde, normalizeHiveHome } from './fs';
 import type { IntegrationRecord } from '../shared/integrations';
 import type { AgentModelEntry } from '../shared/modelBalance';
@@ -383,6 +384,9 @@ export interface HarnessConfig {
    *  budget, which sums all kinds). Set from each agent's card in the Command
    *  Center. */
   agentTokenCaps?: Record<string, number>;
+  /** Per-agent auto-compact point in tokens (agentId -> tokens at which the CLI compacts). Read at spawn
+   *  (workerLaunch.contextLaunch), so it applies from the next fresh session or restart. Unset: the default. */
+  agentAutoCompactAt?: Record<string, number>;
   /** Agent ids whose automatic inbox/queue delivery is paused. Pending messages
    *  stay durable until the operator explicitly resumes delivery. */
   autoDeliveryPausedAgents?: string[];
@@ -452,6 +456,9 @@ export interface HarnessConfig {
    *  The on-disk hive (god orchestration under harnessHome) stays process-global;
    *  floors share it. */
   multiWindow?: boolean;
+  /** Run the hive backend inside Electron main instead of the camp-hive utilityProcess (card task-20261213-hive-utility-process).
+   *  An escape hatch; read once at launch. The env CAMP_HIVE_IN_PROCESS=1 does the same. */
+  hiveInProcess?: boolean;
   /** Outside path to run camp MCP server from instead of bundled script. */
   campMcpServerPath?: string;
   /** Absolute path to a phone page HTML file (e.g. out/phone/index.html), read on each request. Missing, unreadable or non-file falls back to the bundled page. */
@@ -653,6 +660,28 @@ const DEFAULTS: HarnessConfig = {
   knowledgeGraph: { enabled: false }
 };
 
+/** The disk the config file lives on. Tests swap it for an in-memory one (setConfigFileStore); production keeps the real fs. */
+export interface ConfigFileStore {
+  stat(p: string): { mtimeMs: number; size: number; ino: number };
+  exists(p: string): boolean;
+  read(p: string): string;
+  write(p: string, text: string): void;
+  mkdirp(dir: string): void;
+}
+const realConfigFiles: ConfigFileStore = {
+  stat: (p) => statSync(p),
+  exists: (p) => existsSync(p),
+  read: (p) => readFileSync(p, 'utf8'),
+  write: (p, text) => writeFileSync(p, text, 'utf8'),
+  mkdirp: (dir) => { mkdirSync(dir, { recursive: true }); }
+};
+let configFiles: ConfigFileStore = realConfigFiles;
+/** Swap the config disk; no argument restores the real one. Drops the parsed-config cache. */
+export function setConfigFileStore(store?: ConfigFileStore): void {
+  configFiles = store ?? realConfigFiles;
+  configCache = null;
+}
+
 export function configPath(): string {
   return join(app.getPath('userData'), 'config.json');
 }
@@ -807,7 +836,7 @@ let configCache: { key: string; config: HarnessConfig } | null = null;
 export function readConfigField<K extends keyof HarnessConfig>(field: K): HarnessConfig[K] {
   const p = configPath();
   try {
-    const s = statSync(p);
+    const s = configFiles.stat(p);
     if (configCache?.key === `${p}:${s.mtimeMs}:${s.size}:${s.ino}`) return structuredClone(configCache.config[field]);
   } catch { /* readConfig handles the missing file */ }
   return readConfig()[field];
@@ -816,7 +845,7 @@ export function readConfigField<K extends keyof HarnessConfig>(field: K): Harnes
 export function readConfig(): HarnessConfig {
   const p = configPath();
   let key = '';
-  try { const s = statSync(p); key = `${p}:${s.mtimeMs}:${s.size}:${s.ino}`; } catch { configCache = null; }
+  try { const s = configFiles.stat(p); key = `${p}:${s.mtimeMs}:${s.size}:${s.ino}`; } catch { configCache = null; }
   if (key && configCache?.key === key) return structuredClone(configCache.config);
   const config = readConfigFromDisk(p);
   if (key && configKeyStillCurrent(p, key)) configCache = { key, config: structuredClone(config) };
@@ -824,16 +853,16 @@ export function readConfig(): HarnessConfig {
 }
 
 function configKeyStillCurrent(p: string, key: string): boolean {
-  try { const s = statSync(p); return key === `${p}:${s.mtimeMs}:${s.size}:${s.ino}`; } catch { return false; }
+  try { const s = configFiles.stat(p); return key === `${p}:${s.mtimeMs}:${s.size}:${s.ino}`; } catch { return false; }
 }
 
 function readConfigFromDisk(p: string): HarnessConfig {
   // No file yet = a first run with nothing to migrate; the defaults ARE the
   // post-migration shape. Deliberately does not persist — a bare read must not
   // conjure a config.json before onboarding has written one.
-  if (!existsSync(p)) return withTriggerDefaults({ ...DEFAULTS });
+  if (!configFiles.exists(p)) return withTriggerDefaults({ ...DEFAULTS });
   try {
-    const raw = readFileSync(p, 'utf8');
+    const raw = configFiles.read(p);
     const parsed = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('config must be an object');
     const stored = cleanSnapshotDefaultsV1(parsed);
@@ -929,7 +958,7 @@ export function onConfigWritten(listener: ConfigWriteListener): () => void {
 
 function persistConfig(next: HarnessConfig): HarnessConfig {
   const p = configPath();
-  mkdirSync(dirname(p), { recursive: true });
+  configFiles.mkdirp(dirname(p));
   // Store only what differs from DEFAULTS, so a later default change reaches
   // installs that never set the key.
   // A file this build wrote is never a whole-config snapshot, so mark it cleaned:
@@ -939,7 +968,7 @@ function persistConfig(next: HarnessConfig): HarnessConfig {
     const key = k as keyof HarnessConfig;
     if (!(key in DEFAULTS) || !sameValue(v, DEFAULTS[key])) onDisk[k] = v;
   }
-  writeFileSync(p, JSON.stringify(onDisk, null, 2), 'utf8');
+  configFiles.write(p, JSON.stringify(onDisk, null, 2));
   invalidateAgentTimeZone();
   // Saving one setting stores only that setting, so fill the rest back in first:
   // subscribers must see the same complete config a read gives them, never a
@@ -985,7 +1014,7 @@ export function stampMissionFired(id: string, at: number): void {
   let before: string;
   let stored: Record<string, unknown>;
   try {
-    before = readFileSync(p, 'utf8');
+    before = configFiles.read(p);
     const parsed: unknown = JSON.parse(before);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
     stored = parsed as Record<string, unknown>;
@@ -994,7 +1023,7 @@ export function stampMissionFired(id: string, at: number): void {
   if (!missions.some((m) => m.id === id)) return;
   stored.missions = missions.map((m) => (m.id === id ? { ...m, lastFiredAt: at } : m));
   const after = JSON.stringify(stored, null, 2);
-  writeFileSync(p, after, 'utf8');
+  configFiles.write(p, after);
   quietStamps.push({ before, after });
   if (quietStamps.length > QUIET_STAMP_CHAIN_MAX) quietStamps.shift();
   // The last-good copy must carry the stamp too, or a fallback after a bad write restores an
@@ -1079,6 +1108,19 @@ export function setAgentTokenCap(agentId: unknown, tokenCap: unknown): HarnessCo
     ...current,
     agentTokenCaps
   });
+}
+
+/** Set or clear one agent's auto-compact point atomically, like setAgentTokenCap. */
+export function setAgentAutoCompactAt(agentId: unknown, tokens: unknown): HarnessConfig {
+  if (typeof agentId !== 'string' || agentId.trim().length === 0) throw new Error('invalid auto-compact agent');
+  if (tokens !== undefined && (typeof tokens !== 'number' || !Number.isInteger(tokens) || tokens < MIN_AUTO_COMPACT_AT || tokens > MAX_AUTO_COMPACT_AT)) {
+    throw new Error('invalid auto-compact point');
+  }
+  const current = readConfig();
+  const agentAutoCompactAt = { ...(current.agentAutoCompactAt ?? {}) };
+  if (tokens === undefined) delete agentAutoCompactAt[agentId];
+  else agentAutoCompactAt[agentId] = tokens;
+  return persistConfig({ ...current, agentAutoCompactAt });
 }
 
 /** Wipe the persisted config back to first-run defaults so the app boots into

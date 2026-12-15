@@ -87,7 +87,7 @@ test('1b: live with only a todo card, or a doing card of another agent, is not b
 });
 
 test('1c: a sent-back pool card on a busy worker is re-queued to the pool like any other (card 2409)', async (t) => {
-  const { hive, card, logs } = await floor(t, { cards: { assignment: 'pool', sendBacks: 1 } });
+  const { hive, card, logs } = await floor(t, { cards: { assignment: 'pool', project: 'PokeCamp', sendBacks: 1 } });
   hive.routeHumanAnswer('c', 'A or B?', 'B');
   assert.equal(card('c').heldAnswer, undefined);
   assert.equal(logs('pool-requeue').length, 1);
@@ -95,7 +95,7 @@ test('1c: a sent-back pool card on a busy worker is re-queued to the pool like a
 });
 
 test('1d: the same busy worker\'s pool card with no sendBacks is re-queued to the pool', async (t) => {
-  const { hive, card, logs } = await floor(t, { cards: { assignment: 'pool' } });
+  const { hive, card, logs } = await floor(t, { cards: { assignment: 'pool', project: 'PokeCamp' } });
   hive.routeHumanAnswer('c', 'A or B?', 'B');
   assert.equal(card('c').heldAnswer, undefined);
   assert.equal(logs('pool-requeue').length, 1);

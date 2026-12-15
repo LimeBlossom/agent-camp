@@ -90,3 +90,28 @@ test('live: a jailed worker commits on an inherited branch and still cannot move
     assert.notEqual(run(`${G} update-ref refs/heads/master HEAD`).status, 0, 'base still pinned');
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
+
+test('known limit: an inherited prefix grants the whole folder, never another prefix or the base', () => {
+  const f = fixture();
+  try {
+    const inherited = f.add(join(f.scratch, 'Game-2149fu'), 'tepig/task-2149fu');
+    f.add(join(f.root, 'elsewhere'), 'pip/task-9');
+    const plan = planFor(f, inherited);
+    assert.ok(plan.baseRefOwn.includes(heads(f, 'tepig')), 'folder grant (a per-branch bind cannot work: git renames <branch>.lock in it)');
+    assert.ok(!plan.baseRefOwn.includes(heads(f, 'pip')), 'no grant for a prefix checked out outside the scratch');
+    assert.ok(!plan.baseRefOwn.includes(heads(f)), 'refs/heads itself is never granted');
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('live: sibling under the inherited prefix is writable, another prefix and the base are not', { skip: liveJailSkip(JAILED, bwrapWorks) }, () => {
+  const f = fixture();
+  try {
+    const inherited = f.add(join(f.scratch, 'Game-2149fu'), 'tepig/task-2149fu');
+    f.add(join(f.root, 'elsewhere'), 'pip/task-9');
+    const plan = planFor(f, inherited);
+    const run = (script) => spawnSync(JAIL_BWRAP, jailArgv(plan, ['/bin/sh', '-c', script]), { encoding: 'utf8', cwd: inherited });
+    assert.equal(run('git update-ref refs/heads/tepig/other-card HEAD').status, 0, 'known limit: sibling writable');
+    assert.notEqual(run('git update-ref refs/heads/pip/task-9 HEAD').status, 0, 'another agent prefix read-only');
+    assert.notEqual(run('git update-ref refs/heads/master HEAD').status, 0, 'base pinned');
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});

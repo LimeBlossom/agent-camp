@@ -1,6 +1,6 @@
 // Limit beat, handoff and limit switch (split out of index.ts by card 4500)
 import { agentStamp } from './agentTime';
-import { ipcMain } from 'electron';
+import { ipcMain } from './electronBridge';
 import { isDesktopSender } from './desktop';
 import { hiveScratchRoot } from './workspacePaths';
 import { sdkWakeActivity, SDK_WAKE_STALL_MS } from './agentSdkScheduler';

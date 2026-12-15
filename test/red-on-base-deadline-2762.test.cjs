@@ -59,7 +59,8 @@ test('a base check that hangs ends at the deadline, lifts the hold and tells the
   assert.equal(settled, true, 'the check never settled');
   assert.ok(f.mailSubjects().some((s) => /base check/i.test(s) && /timed out|did not finish/i.test(s)), f.mailSubjects().join(' | '));
   assert.ok(f.card1().testsReady, 'testsReady kept: an unrunnable check changes nothing');
-  assert.deepEqual(f.observed, [['worker-1', 'c1', f.ready.head]], 'the checkpoint starts after the bounded check');
+  // A held done re-arms the checkpoint once; the real observer dedupes an in-flight card+head signal (testsCheckpoint.observe).
+  assert.deepEqual([...new Set(f.observed.map((o) => JSON.stringify(o)))].map((o) => JSON.parse(o)), [['worker-1', 'c1', f.ready.head]], 'the checkpoint starts after the bounded check');
   f.send({ to: 'god-1', act: 'done', subject: 'c1 done', body: 'ready.', cardId: 'c1' });
   assert.equal(f.logRows('done-held-base-check').length, 1, 'a done after the deadline is no longer held');
 });

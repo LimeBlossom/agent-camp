@@ -32,11 +32,10 @@
  * No electron import — unit-testable (mirrors ControlRegistry).
  */
 
-import type { WakeMode } from '../shared/hiveNudge';
+import { inboxNudgeText, type WakeMode } from '../shared/hiveNudge';
 
 /** The exact nudge the renderer's inbox-wake loop would have typed. */
-export const WORKER_WAKE_NUDGE =
-  'You have new hive inbox message(s). Read your inbox and work what is pending; ack per PROTOCOL.md.';
+export const WORKER_WAKE_NUDGE = inboxNudgeText([]);
 
 /** No PTY output for this long = genuinely idle (renderer QUIESCE_IDLE_MS). */
 export const WORKER_WAKE_IDLE_MS = 12_000;

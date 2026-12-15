@@ -560,6 +560,8 @@ test('a revoke leaves skippedDoneOf(card) undefined, and a repeat done at the sa
   await f.waitFor(() => f.revokes().length > 0, 'the revoke');
   assert.equal(f.skipped(), undefined);
   f.state.suite = GREEN;
+  // Card 3523: the decline sent the card back to the pool; w1 takes it again before its repeat done.
+  if (!f.card().assignee) assert.ok(f.patch({ assignee: 'w1', status: 'doing' }), 'w1 takes the card back');
   const reads = f.diffReads();
   f.done();
   await f.waitFor(() => f.diffReads() > reads, 'the repeat measure');

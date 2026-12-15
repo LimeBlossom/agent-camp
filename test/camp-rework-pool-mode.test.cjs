@@ -19,7 +19,7 @@ async function floor(t) {
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.setLiveAgentSource(() => []);
-  hive.writeTasks([{ id: 'c', title: 'Card', assignee: 'w1', assignment: 'pool', status: 'blocked', dependsOn: [], createdAt: '2026-12-05T00:00:00Z' }]);
+  hive.writeTasks([{ id: 'c', title: 'Card', assignee: 'w1', assignment: 'pool', status: 'blocked', project: 'PokeCamp', dependsOn: [], createdAt: '2026-12-05T00:00:00Z' }]);
   let n = 0;
   const send = async () => {
     fs.writeFileSync(path.join(home, 'hive', 'agents', 'god-1', 'outbox', `m${n++}.json`),

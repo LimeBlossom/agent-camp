@@ -7,15 +7,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
+const { memoryHive } = require('../test-support/memory-hive.cjs');
 
 const { doneTestsReadyRefusal } = loadTs('src/main/doneTestsReady.ts');
 const { AUTO_BLOCK_NOTE } = loadTs('src/main/doneAutoBlock.ts');
-const { HiveManager } = loadTs('src/main/hive.ts');
 
 const boss = (to) => to === 'boss' || to === 'god';
 const READY = {
@@ -61,14 +58,13 @@ test('no refusal for a dropped card, a card already done, another recipient, a n
 });
 
 test('through the outbox: a done with no testsReady is refused to the worker, the Boss is not mailed, nothing is parked', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-tests-refuse-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
+  const mh = memoryHive();
+  const { hive, home } = mh;
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks([code()]);
   const out = path.join(home, 'hive', 'agents', 'w1', 'outbox');
-  fs.writeFileSync(path.join(out, 'a-done.json'), JSON.stringify(done()));
+  mh.store.writeText(path.join(out, 'a-done.json'), JSON.stringify(done()));
   hive.routeOnce();
   const c = hive.tasks().tasks.find((x) => x.id === 'code-1');
   assert.equal(c.status, 'doing', 'not parked blocked');

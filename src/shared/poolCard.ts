@@ -4,6 +4,7 @@ import type { OpenCard } from './openCards';
 export interface PoolCard extends OpenCard {
   assignment?: unknown;
   preferredAssignee?: unknown;
+  preferredUntil?: unknown;
   claimId?: unknown;
   claimedAt?: unknown;
   claimStartedAt?: unknown;
@@ -107,5 +108,7 @@ export function doneAwaitsBoss(card: { review?: unknown; verifying?: unknown; ap
 
 export function queuedPoolCard(card: PoolCard): boolean {
   return card.assignment === 'pool' && !!card.id && (card.assignee === undefined || card.assignee === '') &&
-    !card.claimId && !card.claimedAt && !card.claimStartedAt && !poolWorkError(card);
+    !card.claimId && !card.claimedAt && !card.claimStartedAt && !poolWorkError(card) &&
+    // Card 3523: a hand-off releases the assignee while the done still waits on the Boss; it is not pool work until that ends.
+    !doneAwaitsBoss(card as Parameters<typeof doneAwaitsBoss>[0]);
 }

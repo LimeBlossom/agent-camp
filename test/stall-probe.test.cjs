@@ -18,7 +18,7 @@ test('a slow wrapped run is reported with its label; a fast one is not', () => {
   const { probe, reports, advance } = clockProbe();
   probe.timed('ipc:hive:tasks', () => advance(5));
   probe.timed('timer:writeFleetSnapshot', () => advance(STALL_REPORT_MS + 20));
-  assert.deepEqual(reports, [{ kind: 'main-stall', what: 'timer:writeFleetSnapshot', ms: STALL_REPORT_MS + 20 }]);
+  assert.deepEqual(reports, [{ kind: 'main-stall', what: 'timer:writeFleetSnapshot', ms: STALL_REPORT_MS + 20, proc: 'main' }]);
 });
 
 test('a heartbeat gap nobody wrapped is reported; one a wrapped run explains is not', () => {

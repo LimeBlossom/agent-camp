@@ -1,6 +1,11 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import type { HiveStore } from './hiveSeams';
 import { reviewVerdictOf } from '../shared/closeFields';
+
+/** The disk calls the verdict files need; HiveManager passes its store so a test can swap in memory. */
+export type VerdictStore = Pick<HiveStore, 'readText' | 'writeText' | 'rename'>;
+const fsStore: VerdictStore = { readText: (p) => fs.readFileSync(p, 'utf8'), writeText: (p, t) => fs.writeFileSync(p, t), rename: (a, b) => fs.renameSync(a, b) };
 
 export interface MergeLink { sha: string; repo: string; target: string }
 
@@ -32,12 +37,12 @@ function sameCommit(a: string, b: string): boolean {
 }
 
 /** Ids of the published merge-review findings on the commits the card's typed merges recorded. */
-export function findingIdsForCard(root: string | undefined, card: Record<string, unknown>): string[] {
+export function findingIdsForCard(root: string | undefined, card: Record<string, unknown>, store: VerdictStore = fsStore): string[] {
   if (!root) return [];
   const links = mergesOf(card);
   if (!links.length) return [];
   let list: Array<{ id?: unknown; head?: unknown; repo?: unknown }>;
-  try { list = JSON.parse(fs.readFileSync(path.join(root, 'merge-review-scorecard.json'), 'utf8')); } catch { return []; }
+  try { list = JSON.parse(store.readText(path.join(root, 'merge-review-scorecard.json'))); } catch { return []; }
   if (!Array.isArray(list)) return [];
   return list
     .filter((f) => typeof f?.id === 'string' && typeof f.head === 'string' && f.head.length > 0
@@ -46,10 +51,10 @@ export function findingIdsForCard(root: string | undefined, card: Record<string,
 }
 
 /** Every finding id on the published scorecard; a worker's verdict may name only these. */
-export function scorecardFindingIds(root: string | undefined): string[] {
+export function scorecardFindingIds(root: string | undefined, store: VerdictStore = fsStore): string[] {
   if (!root) return [];
   try {
-    const list = JSON.parse(fs.readFileSync(path.join(root, 'merge-review-scorecard.json'), 'utf8'));
+    const list = JSON.parse(store.readText(path.join(root, 'merge-review-scorecard.json')));
     return Array.isArray(list) ? list.map((f) => f?.id).filter((id): id is string => typeof id === 'string') : [];
   } catch { return []; }
 }
@@ -75,11 +80,11 @@ export const mayScoreReviewVerdicts: (sender: string, godId: string | null, card
 /** The harness records the Boss's verdicts itself, in the file the scoring script also writes.
  *  A rewrite drops the card the verdict no longer names and keeps the scorer's missed flag; "unjudged" removes the entry.
  *  A verdicts file that exists but cannot be parsed is an error: it is never overwritten. */
-export function writeReviewVerdicts(root: string, verdicts: Record<string, unknown>): void {
+export function writeReviewVerdicts(root: string, verdicts: Record<string, unknown>, store: VerdictStore = fsStore): void {
   const file = path.join(root, 'merge-review-verdicts.json');
   let cur: Record<string, Record<string, unknown>> = {};
   let raw: string | undefined;
-  try { raw = fs.readFileSync(file, 'utf8'); } catch { raw = undefined; }
+  try { raw = store.readText(file); } catch { raw = undefined; }
   if (raw !== undefined) {
     let parsed: unknown;
     try { parsed = JSON.parse(raw); } catch (e) { throw new Error(`merge-review-verdicts.json is unreadable (${(e as Error).message}); not overwritten`); }
@@ -95,8 +100,8 @@ export function writeReviewVerdicts(root: string, verdicts: Record<string, unkno
     cur[id] = { verdict: e.verdict, ...(missed ? { missed: true } : {}), ...(e.card ? { card: e.card } : {}), ...(e.outOfScope ? { outOfScope: e.outOfScope } : {}) };
   }
   const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(cur, null, 1));
-  fs.renameSync(tmp, file);
+  store.writeText(tmp, JSON.stringify(cur, null, 1));
+  store.rename(tmp, file);
 }
 
 /** A merge-review finding on a card's merged commits, as the Boss is shown it (card.mergeReview.findings). */
@@ -143,10 +148,10 @@ export function ownedFindingLines(findings: readonly OwedFinding[]): string {
 }
 
 /** Ids of the verdicts already written to merge-review-verdicts.json. */
-export function judgedFindingIds(root: string | undefined): Set<string> {
+export function judgedFindingIds(root: string | undefined, store: VerdictStore = fsStore): Set<string> {
   if (!root) return new Set();
   try {
-    const v: unknown = JSON.parse(fs.readFileSync(path.join(root, 'merge-review-verdicts.json'), 'utf8'));
+    const v: unknown = JSON.parse(store.readText(path.join(root, 'merge-review-verdicts.json')));
     return new Set(isRecord(v) ? Object.keys(v) : []);
   } catch { return new Set(); }
 }

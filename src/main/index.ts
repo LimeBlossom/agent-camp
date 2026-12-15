@@ -1,32 +1,22 @@
-// Electron main entry: runs the load-time steps of the main* modules in their original order (card 4500 split index.ts).
-import { installBoot, installBoot2 } from './mainBoot';
-import { installPty } from './mainPty';
-import { installBeats } from './mainBeats';
-import { installSlack } from './mainSlack';
-import { installSpawn } from './mainSpawn';
-import { installIpc, installIpc2 } from './mainIpc';
-import { installStall } from './mainStall';
-import { installPool } from './mainPool';
-import { installEngine } from './mainEngine';
-import { installLimits } from './mainLimits';
-import { installSpawnRequests } from './mainSpawnRequests';
-import { installBrokers } from './mainBrokers';
-import { installServices } from './mainServices';
-import { installNudges } from './mainNudges';
+// Electron main entry. Host mode (the default, card task-20261213-hive-utility-process): main runs only the shell
+// (windows, menu, desktop mode, snip, updater, main-local IPC) and the hive backend runs in the camp-hive
+// utilityProcess (hiveHost.ts), so a blocking hive timer never stalls the UI. In-process mode (config hiveInProcess
+// or CAMP_HIVE_IN_PROCESS=1) runs the load-time steps of the main* modules here, as before the split (card 4500).
+import { readConfig } from './config';
+import { installMainShell } from './mainShell';
+import { installMainLocalIpc, setRosterSource } from './mainLocalIpc';
 
-installBoot();
-installPty();
-installBeats();
-installSlack();
-installSpawn();
-installIpc();
-installStall();
-installPool();
-installIpc2();
-installEngine();
-installLimits();
-installSpawnRequests();
-installBrokers();
-installServices();
-installNudges();
-installBoot2();
+function hiveInProcess(): boolean {
+  if (process.env.CAMP_HIVE_IN_PROCESS === '1') return true;
+  try { return readConfig().hiveInProcess === true; } catch { return false; }
+}
+
+if (hiveInProcess()) {
+  // Loaded lazily so host mode never evaluates the hive modules in main.
+  void Promise.all([import('./hiveInstall'), import('./mainBoot')]).then(([{ installHive }, { roster }]) => installHive(() => {
+    setRosterSource(() => roster.read());
+    installMainLocalIpc();
+  }));
+} else {
+  installMainShell();
+}

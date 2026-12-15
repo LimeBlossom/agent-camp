@@ -16,7 +16,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { mergePreflight, type PreflightCheck } from './mergePreflight';
 import type { PushOutcome } from './pushTarget';
-import { cleanGitEnv, suiteNode } from './suiteNode';
+import { cleanGitEnv, gitTextEnv, suiteNode } from './suiteNode';
 import { classifyInfra, type InfraCause, type InfraHold } from './mergeInfraHold';
 import { gateResolutionsOf, resolvedFromChain, type GateResolution } from './gateResolution';
 import { describeChanges, realChangesSync } from './unityNoise';
@@ -200,9 +200,9 @@ const APPROVE_LEAD_NOTE = new RegExp(`^[\\s\`'"*_]*(?:${APPROVE_LEAD})[\\s\`'"*_
 const APPROVE_LEADS = ['good', 'approve', 'approved', 'lgtm', 'looks good', 'ship it', 'merge'];
 const NEGATIVE = /^(?:no|nope|nah|not|wait|hold|reject(?:ed)?|don'?t|do not|bad)\b/;
 
-/** A hold anywhere in a lead note ("merge, but waiting on CI"): wait/hold with inflections, "not yet", or a don't aimed at the merge.
+/** A hold anywhere in a lead note ("merge, but waiting on CI"): wait/hold with inflections, blocked/pending/until, "not yet", or a don't/shouldn't/can't aimed at the merge.
  *  Not the bare NEGATIVE words: a note may say "I don't see any issue". */
-const HOLD_IN_NOTE = /\b(?:wait(?:s|ed|ing)?|hold(?:s|ing)?|not yet|(?:don['’]?t|do not) (?:merge|ship|approve|land))\b(?!-)/;
+const HOLD_IN_NOTE = /\b(?:wait(?:s|ed|ing)?|hold(?:s|ing)?|blocked|pending|until|not yet|(?:don['’]?t|do not|shouldn['’]?t|should not|can['’]?t|cannot|can not|won['’]?t|must not|mustn['’]?t) (?:be )?(?:merge[ds]?|ship(?:ped)?|approved?|land(?:ed)?))\b(?!-)/;
 
 /** A "not ready" anywhere in a lead note, with at most one word between ("merge, it's not fully ready"), a stop aimed at
  *  the merge ("stop the merge", "stop it", "stop here"), or a stop that ends the note ("please stop").
@@ -241,7 +241,7 @@ export function classifyApproveAnswer(a: string, leadNote = false): ApproveClass
 
 type GitResult = { status: number; stdout: string; stderr: string };
 export const git = (cwd: string, args: string[], input?: string): GitResult => {
-  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', input });
+  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', input, env: gitTextEnv() });
   return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? (r.error ? r.error.message : '') };
 };
 const short = (sha: string): string => sha.slice(0, 8);
@@ -616,6 +616,8 @@ export interface CleanupResult {
   reason: string;
   /** Closeout is switched off, so none of the checks ran. */
   disabled?: boolean;
+  /** Kept only because an agent or process works in it right now: the same closeout can succeed later. */
+  inUse?: boolean;
 }
 
 export const CLEANUP_DISABLED_REASON = 'post-merge cleanup is off (config harnessMergeCleanup)';
@@ -690,10 +692,10 @@ export function cleanupMergedWorktree(o: CloseoutOptions): CleanupResult {
   }
 
   const agents = agentsWithCwdUnder(wt, o.agents ?? []);
-  if (agents.length) return keep(`agent ${agents.join(', ')} has its cwd in it`);
+  if (agents.length) return { ...keep(`agent ${agents.join(', ')} has its cwd in it`), inUse: true };
   const procs = processCwdsUnder(wt);
   if ('error' in procs) return keep(procs.error);
-  if (procs.pids.length) return keep(`process ${procs.pids.slice(0, 5).join(', ')} has its cwd in it (in use)`);
+  if (procs.pids.length) return { ...keep(`process ${procs.pids.slice(0, 5).join(', ')} has its cwd in it (in use)`), inUse: true };
   const cards = openCardsReferencing(o.tasks ?? [], o.worktree);
   if (cards.length) return keep(`open card ${cards.join(', ')} still references it`);
   const ignored = ignoredNonCache(wt, (args) => {

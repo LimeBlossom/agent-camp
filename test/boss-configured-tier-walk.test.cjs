@@ -4,7 +4,7 @@
 // have come from the local last resort or a prior light-tier pick.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
+const fs = require('../test-support/repo-read.cjs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');

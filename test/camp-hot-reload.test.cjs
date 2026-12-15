@@ -468,7 +468,9 @@ test('prompt templates are reread on each spawn and expand identity placeholders
   const first = promptOf(await hive.ensureAgent(meta, {}));
   assert.ok(first.includes(`First Reload Worker reload-worker ${hiveRoot}`));
   fs.writeFileSync(file, 'Second {{name}}');
-  assert.equal(promptOf(await hive.ensureAgent(meta, {})), 'Second Reload Worker');
+  const second = promptOf(await hive.ensureAgent(meta, {}));
+  assert.ok(second.startsWith('Second Reload Worker'));
+  assert.ok(second.includes('hive-ack'), 'custom templates carry the inbox rules');
 });
 
 test('config watcher survives two atomic replacement saves and close cancels delivery', async (t) => {

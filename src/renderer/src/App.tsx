@@ -19,6 +19,7 @@ import { HivePicker } from '@/components/HivePicker';
 import { QuitWarningModal, type ClosingTimeState } from '@/components/QuitWarningModal';
 import { RestartPendingBanner, RestartWhenIdleButton, ShutdownWhenIdleButton } from '@/components/RestartPendingBanner';
 import { UpdateToast } from '@/components/UpdateToast';
+import { HiveHostBanner } from '@/components/HiveHostBanner';
 import { MediaNotice } from '@/media/MediaNotice';
 import { UpdateBadge } from '@/components/UpdateBadge';
 import { ClaudeLimitsChip } from '@/components/ClaudeLimitsChip';
@@ -286,6 +287,7 @@ export function App() {
       {/* v0.3.4: background-update toast ("restart to update"); renders null until
           main's updater pushes a status. */}
       <UpdateToast />
+      <HiveHostBanner />
       <MediaNotice />
       {/* Title bar */}
       <div

@@ -153,7 +153,7 @@ export type HarnessFfMergeOutcome =
       gate: 1 | 2 | 3;
       cause: DeclineCause;
       cardId?: string;
-      /** The worker commit a camp-suite decline judged. */
+      /** The worker commit a camp-suite decline judged, or the tip a failed gate rebase could not land. */
       head?: string;
       /** The failing test names a camp-suite decline reported, typed (empty when the suite could not verify). */
       failing?: readonly string[];
@@ -171,6 +171,8 @@ export type HarnessFfMergeOutcome =
       configError?: true;
       /** With configError: the projects.json entry to fix. */
       project?: string;
+      /** A replayed done whose branch moved after review: the reviewed head, the new head and the commit subjects added. */
+      movedSinceReview?: { reviewed: string; head: string; added: readonly string[] };
     }
   | {
       /** Not merged and not a failure: nothing for the worker to redo, so no retry mail. */
@@ -308,13 +310,11 @@ export function typedMergeBranch(
   const cardId = typeof card?.id === 'string' ? card.id : '';
   const workerNames = workerBranchPrefixes(sender, roster);
   const conventional = cardId ? workerNames.map((n) => `${n}/${cardId}`) : [];
-  // A reassigned card keeps the former assignee's branch in its fields. When the sender's own <worker>/<card id> branch
-  // exists, a field naming another roster worker's branch is stale and does not outrank it (card 4940).
+  // A reassigned card keeps the former assignee's branch in its fields; one naming another roster worker is stale (4940).
   const others = new Set((roster ?? []).filter((a) => a.id !== sender).flatMap((a) => [a.name, senderWorkerName(a.id)])
     .filter((n): n is string => !!n).map((n) => n.toLowerCase()).filter((n) => !workerNames.includes(n)));
-  let ownConventional: boolean | undefined;
-  const stale = (b: string) => others.has(b.split('/')[0].toLowerCase())
-    && (ownConventional ??= conventional.some((branch) => branchExists(repo, branch, '', gitCmd)));
+  // Stale whether or not the sender's own branch exists: a former assignee's branch alone resolves nothing (lor9jd).
+  const stale = (b: string) => others.has(b.split('/')[0].toLowerCase());
   const declared = [...named(card?.branch), ...named(card?.resolvedBranch), ...named(approve?.branch)].filter((b) => !stale(b));
   // A recorded merge already on the target means the card's work landed. A declared branch that still holds unmerged
   // work is merged; otherwise the close reports an integrated branch (worktree and head, no gate). The worker's convention
@@ -495,7 +495,8 @@ export function findWorktree(repo: string, branch: string, text?: string, gitCmd
 /** The branch a `kind` handoff merges into: its projects.json base, else the legacy integration branch; '' for a derived
  *  kind with no base (a config problem, never a guessed branch). */
 export function targetBranch(kind: RepoKind, bases?: Record<string, string> | null): string {
-  return bases?.[kind] || (INTEGRATION_BRANCH as Record<string, string>)[kind] || '';
+  const own = (o: Record<string, string> | null | undefined): string => (o && Object.prototype.hasOwnProperty.call(o, kind) && typeof o[kind] === 'string' ? o[kind] : '');
+  return own(bases) || own(INTEGRATION_BRANCH as Record<string, string>);
 }
 
 /** The worktree that has `branch` checked out, or null; `main` is true for the repo's own tree. */
@@ -518,23 +519,6 @@ function missingTarget(repo: string, target: string, gitCmd = defaultGit): strin
 
 function canonicalPath(p: string): string {
   try { return realpathSync(p); } catch { return resolve(p); }
-}
-
-/** The green line to reuse when `prior` passed this very candidate against an older base and the commits since touch
- *  none of the files the candidate changes; null means the suite must run again. */
-function disjointMoveLine(repo: string, base: string, candidate: string, prior: CampSuiteEvidence | undefined, gitCmd: typeof defaultGit): string | null {
-  if (!prior || 'rebaseFailure' in prior || !prior.result.ok || prior.repo !== repo || prior.candidate !== candidate || prior.base === base) return null;
-  if (gitCmd(repo, ['merge-base', '--is-ancestor', prior.base, base]).status !== 0) return null;
-  const mergeBase = gitCmd(repo, ['merge-base', base, candidate]);
-  if (mergeBase.status !== 0) return null;
-  const names = (from: string, to: string): Set<string> | null => {
-    const res = gitCmd(repo, ['diff', '--name-only', '--no-renames', '-z', from, to]);
-    return res.status === 0 ? new Set(res.stdout.split('\0').filter(Boolean)) : null;
-  };
-  const moved = names(prior.base, base);
-  const changed = names(mergeBase.stdout.trim(), candidate);
-  if (!moved || !changed || [...moved].some((file) => changed.has(file))) return null;
-  return `${prior.result.line} (target moved ${prior.base.slice(0, 8)}..${base.slice(0, 8)} by commits touching none of the candidate's files: suite not rerun)`;
 }
 
 /** The paths a stopped rebase in `dir` left unmerged: a real conflict, as opposed to a rebase that never ran. */
@@ -578,7 +562,7 @@ function rebaseInScratch(plan: QueuedCampSuite, base: string, candidate: string,
 
 /** Refresh the base at the head of the suite queue. Only rebase the pinned, clean
  * worker branch in its registered linked worktree. */
-export function prepareQueuedCampSuite(plan: QueuedCampSuite, gitCmd = defaultGit, workerIdle?: () => boolean, prior?: CampSuiteEvidence): CampSuitePlan | CampSuiteEvidence {
+export function prepareQueuedCampSuite(plan: QueuedCampSuite, gitCmd = defaultGit, workerIdle?: () => boolean): CampSuitePlan | CampSuiteEvidence {
   const { repo, target, branch, worktree } = plan;
   const base = resolveCommit(repo, `refs/heads/${target}`, gitCmd);
   if (!base) return { ...plan, rebaseFailure: `Could not resolve ${target} before the Camp suite.` };
@@ -588,18 +572,15 @@ export function prepareQueuedCampSuite(plan: QueuedCampSuite, gitCmd = defaultGi
   if (!currentCandidate) {
     return { ...plan, rebaseFailure: `Could not resolve ${branch} before the Camp suite.` };
   }
-  const reusable = disjointMoveLine(repo, base, currentCandidate, prior, gitCmd);
-  const reuse = (candidate: string): CampSuitePlan | CampSuiteEvidence =>
-    reusable ? { repo, base, candidate, result: { ok: true, line: reusable } } : { repo, base, candidate };
   const ff = gitCmd(repo, ['merge-base', '--is-ancestor', base, currentCandidate]);
-  if (ff.status === 0) return reuse(currentCandidate);
+  if (ff.status === 0) return { repo, base, candidate: currentCandidate };
   if (ff.status !== 1 || gitCmd(repo, ['merge-base', base, currentCandidate]).status !== 0) {
     return { ...plan, rebaseFailure: `Could not find a common base for ${branch} and ${target}.` };
   }
 
   if (!checkoutOf(repo, branch, gitCmd)) {
     const moved = rebaseInScratch(plan, base, currentCandidate, true, gitCmd);
-    return 'rebaseFailure' in moved ? moved : reuse(moved.candidate);
+    return 'rebaseFailure' in moved ? moved : { repo, base, candidate: moved.candidate };
   }
 
   // A busy owner's checked-out ref stays put: the rebase runs in scratch and only the merge uses its tip.
@@ -633,7 +614,7 @@ export function prepareQueuedCampSuite(plan: QueuedCampSuite, gitCmd = defaultGi
   if (!rebased || gitCmd(repo, ['merge-base', '--is-ancestor', base, rebased]).status !== 0) {
     return { ...plan, rebaseFailure: `Could not verify the rebased ${branch} against ${target}.` };
   }
-  return reuse(rebased);
+  return { repo, base, candidate: rebased };
 }
 
 /** The worktree's HEAD sha when it holds commits `target` lacks, else null. */
@@ -788,7 +769,7 @@ export function evaluateAndExecuteFfMerge(opts: {
     ? resolveCommit(repo, evidence.candidate, gitCmd) : null;
   const candidate = scratchTip ?? fetchedTip;
   if (evidence && 'rebaseFailure' in evidence) {
-    return { ok: false, repo, branch, target, gate: 1, cause: 'diverged', reason: evidence.rebaseFailure, cardId: opts.cardId };
+    return { ok: false, repo, branch, target, gate: 1, cause: 'diverged', reason: evidence.rebaseFailure, cardId: opts.cardId, ...(fetchedTip ? { head: fetchedTip } : {}) };
   }
   const staleEvidence = Boolean(
     suiteGated
@@ -1430,7 +1411,7 @@ export function handleHarnessFfMerge(
     const nowRepo = kind ? repos[kind] || '' : '';
     const nowTarget = kind ? targetBranch(kind, deps?.bases) : '';
     const was = typeof rp.target === 'string' ? rp.target : '';
-    if (!nowRepo || resolve(nowRepo) !== resolve(rp.repo) || !nowTarget || (was && was !== nowTarget)) {
+    if (!nowRepo || canonicalPath(nowRepo) !== canonicalPath(rp.repo) || !nowTarget || (was && was !== nowTarget)) {
       return {
         ok: false, refused: true, configError: true, project: kind ? projectForKind(kind) : project, repo: nowRepo || rp.repo,
         branch: typeof rp.branch === 'string' ? rp.branch : '', target: was || nowTarget, cardId,
@@ -1463,7 +1444,9 @@ export function handleHarnessFfMerge(
       return { ok: false, refused: true, repo, branch: rp.branch, target, cardId, reason: `${rp.branch} is gone since review (reviewed at ${rp.head.slice(0, 8)}), so nothing merged: restore the branch at the reviewed head and send a done` };
     }
     if (now && now !== reviewed && !reviewPassedAt(card, now, rp.branch, gitCmd, repo)) {
-      return { ok: false, refused: true, repo, branch: rp.branch, target, cardId, reason: `${rp.branch} moved since review: ${rp.head.slice(0, 8)} -> ${now.slice(0, 8)}, so nothing merged: send a done at ${now.slice(0, 8)} so the reviewer sees what merges` };
+      const added = gitCmd(repo, ['log', '--format=%s', `${reviewed}..${now}`]);
+      const subjects = added.status === 0 ? String(added.stdout).split('\n').map((s) => s.trim()).filter(Boolean) : [];
+      return { ok: false, refused: true, repo, branch: rp.branch, target, cardId, movedSinceReview: { reviewed: rp.head, head: now, added: subjects }, reason: `${rp.branch} moved since review: ${rp.head.slice(0, 8)} -> ${now.slice(0, 8)}, so nothing merged: send a done at ${now.slice(0, 8)} so the reviewer sees what merges` };
     }
   }
   if (!repo) return null;

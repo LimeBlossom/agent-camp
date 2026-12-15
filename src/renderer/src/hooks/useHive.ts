@@ -1003,6 +1003,16 @@ export function useHive(config: HarnessConfig | null): void {
       }
       console.log('[limit] switched', a.id);
     });
+    // The Boss CLI died with no boot or limit switch to replace it: effect #1 starts a fresh one.
+    const offBossRespawn = window.cth.onHiveBossRespawnDue?.(async () => {
+      if (closing || godSpawning.current) return;
+      const live = await window.cth.listPtys().catch(() => null);
+      if (closing || !live || live.some((p) => p.id === GOD_PTY) || godSpawning.current) return;
+      disposeTerminal(GOD_PTY);
+      useStore.getState().removeAgent(GOD_ID);
+      setGodEpoch((n) => n + 1);
+      console.log('[boss] respawning, no live session');
+    });
     // The Boss restarted a hung agent: main killed its process tree, so only the card
     // moves to the restorable list and wakes, balancing onto the model main stored.
     const offRestart = window.cth.onHiveAgentRestartDue?.(({ agentId, isGod }) => {
@@ -1023,7 +1033,7 @@ export function useHive(config: HarnessConfig | null): void {
     const offCompactResume = window.cth.onHiveCompactResume?.(({ agentId, text }) => {
       useStore.getState().enqueueMessage(agentId, text);
     });
-    return () => { clearInterval(iv); offClosing?.(); offCardClose?.(); offIdlePark?.(); offCrashed?.(); offDormant?.(); offLimit?.(); offRestart?.(); offResume?.(); offTodo?.(); offCompactResume?.(); };
+    return () => { clearInterval(iv); offClosing?.(); offCardClose?.(); offIdlePark?.(); offCrashed?.(); offDormant?.(); offLimit?.(); offBossRespawn?.(); offRestart?.(); offResume?.(); offTodo?.(); offCompactResume?.(); };
   }, [config?.onboardingComplete]);
 
   // 3c) Track the agents held at a spent usage limit, and say so on a live one's card.

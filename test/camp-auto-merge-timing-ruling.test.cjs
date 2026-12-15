@@ -209,7 +209,8 @@ test('7: a finding with no severity blocks the merge (fails closed)', async (t) 
   }));
 
   f.workerDone();
-  await waitFor(() => f.getCard().status === 'todo');
+  // Card 3390: the done in review is already stored todo (handed off), so wait for the send-back's note.
+  await waitFor(() => /untagged real bug/.test(f.getCard().notes ?? ''));
 
   assert.equal(f.targetHead(), repos.base, 'an untagged finding must not merge');
   assert.match(f.getCard().notes ?? '', /untagged real bug/);

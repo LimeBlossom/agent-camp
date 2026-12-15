@@ -61,9 +61,11 @@ export function causeProblem(cause: unknown, kind: ArchiveKind | 'any'): string 
 }
 
 /** Why an archive must not be written now (superseded PTY, or inside the unarchive window), or null. */
-export function archiveRefusal(agent: { unarchivedAt?: number } | undefined, cause: ArchiveCause, now: number): string | null {
+export function archiveRefusal(agent: { unarchivedAt?: number } | undefined, cause: ArchiveCause, now: number, hasLivePty = false): string | null {
   if (cause.supersededBy) return 'superseded-pty';
   if (ARCHIVE_CALLERS[cause.caller]?.explicit) return null;
+  // No ptyId means no PTY identity to supersede: a non-explicit caller must not retire an agent that has a live PTY.
+  if (hasLivePty && !cause.ptyId) return 'live-pty';
   const at = agent?.unarchivedAt;
   if (typeof at === 'number' && now - at < UNARCHIVE_WINDOW_MS) return 'stale-after-unarchive';
   return null;

@@ -96,14 +96,17 @@ export function pickAgentEntry(input: TierPickInput): TierPick {
   if (input.cardEngine && input.cardEngineRefusal) {
     pinNote.push(`card engine ${entryLabel(input.cardEngine)} refused: ${input.cardEngineRefusal}`);
   } else if (input.cardEngine) {
-    if (!input.candidateOf(input.cardEngine).blocked) {
+    const onHardWalk = walk.difficulty === 'hard' ? hardStepEntry(walk, input.cardEngine) : undefined;
+    if (walk.difficulty === 'hard' && !onHardWalk) pinNote.push(`card engine ${entryLabel(input.cardEngine)} ignored: ineligible for the hard step`);
+    else if (onHardWalk && !hardStepEntryHasRoom(input, onHardWalk)) pinNote.push(`card engine ${entryLabel(input.cardEngine)} ignored: no available quota`);
+    else if (!input.candidateOf(input.cardEngine).blocked) {
       const at = walk.walk.findIndex((w) => entryLabel(w.entry) === entryLabel(input.cardEngine!));
       return {
         entry: input.cardEngine, ...(at >= 0 ? { tier: walk.walk[at].tier } : {}), index: -1, cardEngine: true, quotaBlocked: false,
         reason: `card engine ${entryLabel(input.cardEngine)}`
       };
     }
-    pinNote.push(`card engine ${entryLabel(input.cardEngine)} ignored: blocked`);
+    else pinNote.push(`card engine ${entryLabel(input.cardEngine)} ignored: blocked`);
   }
   const outranked = input.pin ? pinOutrankedBy(walk, input.pin) : undefined;
   if (input.pin && outranked) pinNote.push(`pin ${entryLabel(input.pin)}${src} ignored: card escalated to ${outranked}`);

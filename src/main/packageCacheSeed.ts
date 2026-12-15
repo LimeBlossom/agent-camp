@@ -58,7 +58,7 @@ export async function seedPackageCacheAsync(repo: string, worktree: string, conf
 /** The bwrap argv that confines a seed copy: the whole filesystem read-only except the worktree, so a link swapped in
  *  mid-copy can only point the write at a read-only path. */
 export function seedConfineArgv(bwrap: string, worktree: string): (argv: string[]) => string[] {
-  return (argv) => [bwrap, '--ro-bind', '/', '/', '--dev-bind', '/dev', '/dev', '--bind', worktree, worktree,
+  return (argv) => [bwrap, '--ro-bind', '/', '/', '--dev', '/dev', '--bind', worktree, worktree,
     '--unshare-all', '--die-with-parent', '--', ...argv];
 }
 

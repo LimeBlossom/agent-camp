@@ -227,3 +227,14 @@ test('restore: a refused respawn ("already exists") drops the restorable row onl
   assert.deepEqual(s.restorableAgents.map((x) => x.id), ['a'], 'an agent not on the floor stays restorable');
   assert.deepEqual(s.archivedAgents, []);
 });
+
+test('a provider change in the registry drops the backup row command (lopvbt)', () => {
+  const last = row('a', { provider: 'claude', command: 'claude --resume' });
+  const swapped = unarchivedRosterRow('a', { id: 'a', provider: 'codex', command: 'codex' }, last);
+  assert.equal(swapped.provider, 'codex');
+  assert.equal(swapped.command, 'codex', 'registry command replaces the claude one');
+  const bare = unarchivedRosterRow('a', { id: 'a', provider: 'codex' }, last);
+  assert.equal(bare.command, undefined, 'no claude command carried onto codex');
+  const same = unarchivedRosterRow('a', { id: 'a', provider: 'claude' }, last);
+  assert.equal(same.command, 'claude --resume', 'unchanged provider keeps the backup command');
+});

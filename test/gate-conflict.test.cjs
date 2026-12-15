@@ -13,7 +13,7 @@ const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
-const { resolveGateConflict, asyncGit, parseVerdict, markerLineCount, claudeGateAgent, GATE_CONFLICT_MAX_ROUNDS } = loadTs('src/main/gateConflict.ts');
+const { resolveGateConflict, carryGateResolution, asyncGit, parseVerdict, markerLineCount, claudeGateAgent, GATE_CONFLICT_MAX_ROUNDS } = loadTs('src/main/gateConflict.ts');
 const { prepareQueuedCampSuite } = loadTs('src/main/harnessFfMerge.ts');
 const { claudeHelperArgv } = loadTs('src/main/claudeHelper.ts');
 
@@ -276,4 +276,48 @@ test('a conflict on a branch no worktree holds is marked too', (t) => {
   const out = prepareQueuedCampSuite({ repo: f.repo, target: TARGET, branch: BRANCH, worktree: '.', base: f.base, candidate: f.original });
   assert.ok('rebaseFailure' in out, JSON.stringify(out));
   assert.deepEqual(out.conflict, { files: ['app.txt'] }, JSON.stringify(out));
+});
+
+test('a resolution is carried onto a moved target: its commits replay there and nothing is left behind', async (t) => {
+  const f = conflictRepo(t);
+  const out = await run(f, fakeAgent({ resolve: keepBoth }).agent);
+  assert.deepEqual(out.notes, ['kept both']);
+  commit(f.repo, 'other.txt', 'other moved\n');
+  const moved = git('-C', f.repo, 'rev-parse', TARGET);
+  const carried = await carryGateResolution(f.repo, moved, out.plan.resolution, { git: asyncGit, now: Date.now });
+  assert.ok(carried, 'carried');
+  assert.equal(carried.base, moved);
+  assert.equal(carried.original, f.original);
+  assert.notEqual(carried.resolved, out.plan.resolution.resolved);
+  assert.deepEqual(carried.verdict, out.plan.resolution.verdict);
+  assert.equal(spawnSync('git', ['-C', f.repo, 'merge-base', '--is-ancestor', moved, carried.resolved]).status, 0);
+  assert.equal(git('-C', f.repo, 'show', `${carried.resolved}:app.txt`), 'a\nbranch+target\nc');
+  assert.equal(git('-C', f.repo, 'show', `${carried.resolved}:other.txt`), 'other moved');
+  assert.equal(git('-C', f.repo, 'rev-parse', BRANCH), f.original, 'the worker ref is unchanged');
+  assert.equal(worktrees(f.repo).length, 2, 'no scratch worktree left');
+});
+
+test('a resolution that conflicts with the moved target is not carried', async (t) => {
+  const f = conflictRepo(t);
+  const out = await run(f, fakeAgent({ resolve: keepBoth }).agent);
+  commit(f.repo, 'app.txt', 'a\ntarget again\nc\n');
+  const moved = git('-C', f.repo, 'rev-parse', TARGET);
+  assert.equal(await carryGateResolution(f.repo, moved, out.plan.resolution, { git: asyncGit, now: Date.now }), null);
+  assert.equal(worktrees(f.repo).length, 2, 'no scratch worktree left');
+});
+
+test('a branch resolved on top of another resolved branch is told what that one kept and holds both changes', async (t) => {
+  const f = conflictRepo(t);
+  const wt2 = path.join(f.tmp, 'wt2');
+  git('-C', f.repo, 'worktree', 'add', '-q', '-b', 'w2/fix', wt2, `${f.base}~1`);
+  commit(wt2, 'app.txt', 'a\nsecond\nc\n');
+  const first = await run(f, fakeAgent({ resolve: keepBoth }).agent);
+  const { agent, calls } = fakeAgent({ resolve: (cwd) => { put(cwd, 'app.txt', 'a\nbranch+target+second\nc\n'); return { ok: true, text: 'kept all three' }; } });
+  const second = await resolveGateConflict({ repo: f.repo, target: TARGET, branch: 'w2/fix', base: first.plan.candidate, original: git('-C', f.repo, 'rev-parse', 'w2/fix'), earlier: ['w1/fix: kept both'] }, { git: asyncGit, agent, now: Date.now });
+  assert.equal(second.ok, true, JSON.stringify(second));
+  assert.match(calls.find((c) => c.role === 'resolver').prompt, /already in the files and must stay:\n- w1\/fix: kept both/);
+  assert.equal(second.plan.resolution.base, first.plan.candidate);
+  assert.equal(spawnSync('git', ['-C', f.repo, 'merge-base', '--is-ancestor', first.plan.candidate, second.plan.candidate]).status, 0);
+  assert.equal(git('-C', f.repo, 'show', `${second.plan.candidate}:app.txt`), 'a\nbranch+target+second\nc');
+  assert.deepEqual(second.notes, ['kept all three']);
 });

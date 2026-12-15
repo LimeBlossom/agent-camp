@@ -1,5 +1,5 @@
 // Brokers: Unity, credits and the agent SDK scheduler (split out of index.ts by card 4500)
-import { BrowserWindow, app } from 'electron';
+import { BrowserWindow, app } from './electronBridge';
 import { rosterHasAgent } from './rosterHasAgent';
 import { pressEnterUntilSubmitted, SUBMIT_CONFIRM_MS } from '../shared/promptSubmit';
 import { hiveScratchRoot } from './workspacePaths';
@@ -256,7 +256,8 @@ export function installBrokers(): void {
     wake: (req) => agentSdkWorker.wake(sdkWakeRequestFor(req, {
       systemPrompt: (id) => hive.bossSystemPrompt(id),
       mcpServers: (id) => hive.bossMcpServers(id, { campMcpServerPath: readConfig().campMcpServerPath, campConfigPath: configPath() }),
-      compactRule: () => contextRule('compact')
+      compactRule: () => contextRule('compact'),
+      compactAt: (id) => readConfig().agentAutoCompactAt?.[id]
     })),
     bossSdk: () => bossSdkGate(),
     giveUp: ({ agentId, cardId, attempts, lastError }) => {

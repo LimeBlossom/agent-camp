@@ -123,7 +123,7 @@ function createPhonePage(states, initialStorage = {}, search = '', gate = null) 
         json: () => Promise.resolve(serveState(states[Math.min(polls++, states.length - 1)], u)),
       }));
     },
-    setInterval(fn) { timer = fn; },
+    setInterval: (fn) => { timer = fn; },
     Date, JSON, Object, Array, String, Math, URLSearchParams,
   };
 
@@ -189,7 +189,7 @@ test('renders tasks tab with status chips, project & assignee dropdowns, and ini
 
   // Verify status chips
   const chips = p.statusChips();
-  assert.equal(chips.length, 6); // All, doing, review, blocked, todo, done
+  assert.equal(chips.length, 7); // All, doing, review, merging, blocked, todo, done
   assert.match(chips[0].textContent, /All 12/);
   assert.ok(chips[0].className.includes('on'));
 
@@ -283,6 +283,34 @@ test('status filter toggles by clicking status chips and updates active state an
   activeDoing.click();
   assert.ok(!p.storage['md-phone-taskStatus']);
   assert.equal(p.taskRows().length, 5);
+});
+
+test('every status chip counts its own cards, merging included', async () => {
+  const statuses = ['doing', 'review', 'merging', 'merging', 'blocked', 'todo', 'done'];
+  const board = statuses.map((status, i) => ({ id: String(i + 1), title: 'Task ' + (i + 1), status, assignee: '', project: 'WWR' }));
+  const p = await boot([{ live: true, agents: sampleAgents, asks: [], board }]);
+  p.tab('tasks');
+  for (const s of new Set(statuses)) {
+    const chip = p.statusChips().find((c) => c.textContent.startsWith(s + ' '));
+    assert.ok(chip, s + ' chip');
+    assert.equal(chip.textContent, s + ' ' + statuses.filter((x) => x === s).length);
+  }
+});
+
+test('merge lanes show one compact line each above the status chips', async () => {
+  const board = makeBoard(4);
+  const mergeProgress = [
+    { lane: 'camp', running: true, cards: 6, elapsedMin: 4, expectedMin: 7, fraction: 4 / 7, overrun: false, queue: [{ id: '12', branch: 'w/a', passedOver: 0, nearStarved: false }] },
+    { lane: 'gt', running: true, cards: 1, elapsedMin: 95, expectedMin: 90, fraction: 1, overrun: true, queue: [] },
+  ];
+  const p = await boot([{ live: true, agents: sampleAgents, asks: [], board, mergeProgress }]);
+  p.tab('tasks');
+  const lines = p.main.all((n) => n.tagName === 'DIV' && n.className.startsWith('pmerge '.trim()) && n.className !== 'pmerge-lines');
+  assert.deepEqual(lines.map((n) => n.textContent), [
+    'CAMP [######----] · 6 cards · 4 of ~7 min · 1 queued',
+    'GT [##########] · 1 card · 95 of ~90 min',
+  ]);
+  assert.ok(lines[1].className.includes('over'));
 });
 
 test('project filter dropdown filters tasks by project and resets to page 1', async () => {

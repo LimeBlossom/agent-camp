@@ -319,7 +319,7 @@ function gitMetaOf(trees: string[]): { paths: string[]; error?: string } {
  *  on the file in every namespace, whereas a folder mount survives renames inside it. The folders above it stay writable
  *  (a mount point cannot be renamed or removed, so the worker cannot move the pinned folder aside). When the base sits
  *  directly in refs/heads, that whole folder is read-only and only the worker's own branch folder (`own`, the agent
- *  name) is bound writable inside it. A base held only in packed-refs is written loose first (same sha), since a
+ *  name) is bound writable inside it. Known limit: that grant is the whole `refs/heads/<name>` folder, so the worker can also create or move sibling branches under its own name (and the whole prefix of any branch checked out in the worker's scratch, e.g. tepig/ for a card it inherited; never the base, never a prefix not checked out there). A per-branch bind cannot work: git renames `<branch>.lock` over the ref inside the folder. A base held only in packed-refs is written loose first (same sha), since a
  *  loose ref outranks packed-refs. A repo with no such branch is skipped. Each pinned folder gets a dot-file sentinel
  *  (git skips dot entries when it reads loose refs): git outside removes a ref folder once it is empty (pack-refs --prune,
  *  gc, branch -D), and removing a folder detaches the mounts on it in every namespace, so the sentinel keeps it non-empty. */
@@ -344,7 +344,7 @@ function scratchBranchDirs(gitDir: string, scratch: string | undefined): string[
   return out;
 }
 
-function baseRefPinsOf(bases: Array<{ repo: string; base: string }>, ownDir: string, scratch?: string): { pins: string[]; refs: string[]; own: string[] } {
+function baseRefPinsOf(bases: Array<{ repo: string; base: string }>, ownDir: string, scratch?: string): { pins: string[]; refs: string[]; own: string[]; error?: string } {
   const pins: string[] = [];
   const refs: string[] = [];
   const own: string[] = [];
@@ -364,7 +364,14 @@ function baseRefPinsOf(bases: Array<{ repo: string; base: string }>, ownDir: str
       let held = false;
       try {
         mkdirSync(dirname(ref), { recursive: true });
-        writeFileSync(lock, '', { flag: 'wx' });
+        for (let i = 0; ; i++) {
+          try { writeFileSync(lock, '', { flag: 'wx' }); break; } catch (e) {
+            // An outside git mid-update holds the lock: wait it out (~1s), then refuse the launch rather than skip the pin.
+            if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+            if (i >= 20) return { pins: [], refs: [], own: [], error: `base branch ${base} is locked by another git process (${lock}); retry the launch` };
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+          }
+        }
         held = true;
         const now = spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '-q', `refs/heads/${base}^{commit}`], { encoding: 'utf8' }).stdout.trim();
         if (now !== sha) { unlinkSync(lock); continue; }
@@ -515,7 +522,8 @@ export function jailPlan(o: {
     if (!dir) return { ok: false, error: `the jail network folder ${o.net.dir} does not exist` };
     net = { ...o.net, dir };
   }
-  const pins = !boss && !reviewer ? baseRefPinsOf((o.baseRefs ?? []).filter((b) => { const r = b.repo ? real(b.repo) : null; return !!r && treesReal.some((t) => inside(t, r)); }), o.agentId.replace(/-[a-z0-9]{6,10}$/, ''), scratch) : { pins: [], refs: [], own: [] };
+  const pins = !boss && !reviewer ? baseRefPinsOf((o.baseRefs ?? []).filter((b) => { const r = b.repo ? real(b.repo) : null; return !!r && treesReal.some((t) => inside(t, r)); }), o.agentId.replace(/-[a-z0-9]{6,10}$/, ''), scratch) : { pins: [], refs: [], own: [] } as ReturnType<typeof baseRefPinsOf>;
+  if (pins.error) return { ok: false, error: pins.error };
   // Parents first: a later bind of a parent would cover a bind made inside it.
   const ordered = [...new Set(writable)].sort((a, b) => a.length - b.length);
   return {
@@ -577,7 +585,7 @@ export function jailArgv(plan: JailPlan, command: string[]): string[] {
     : command;
   return [
     '--ro-bind', '/', '/',
-    '--dev-bind', '/dev', '/dev',
+    '--dev', '/dev',
     '--tmpfs', '/dev/shm',
     '--proc', '/proc',
     '--tmpfs', '/tmp',

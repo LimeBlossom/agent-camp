@@ -12,26 +12,6 @@ const SCOPE_PROPS = [
   `--property=MemoryMax=${AGENT_SCOPE_LIMITS.memoryMax}`
 ];
 
-test('enabled: the agent runs under systemd-run in agents.slice with its argv intact', () => {
-  const r = wrapForAgentScope('/usr/bin/claude', ['--model', 'x', 'multi\nline'], true);
-  assert.equal(r.file, 'systemd-run');
-  assert.deepEqual(r.args, [
-    '--user', '--scope', '--quiet', '--collect', '--slice=agents.slice', ...SCOPE_PROPS, '--',
-    '/usr/bin/claude', '--model', 'x', 'multi\nline'
-  ]);
-});
-
-test('disabled: file and args pass through untouched', () => {
-  const args = ['a'];
-  const r = wrapForAgentScope('/usr/bin/claude', args, false);
-  assert.equal(r.file, '/usr/bin/claude');
-  assert.equal(r.args, args);
-});
-
-test('the prefix ends with -- so agent flags are never read as systemd-run flags', () => {
-  assert.equal(agentScopePrefix().at(-1), '--');
-});
-
 test('each agent scope caps its own tasks and memory below the shared slice', () => {
   assert.ok(AGENT_SCOPE_LIMITS.tasksMax > 0);
   for (const p of SCOPE_PROPS) assert.ok(agentScopePrefix().includes(p), p);

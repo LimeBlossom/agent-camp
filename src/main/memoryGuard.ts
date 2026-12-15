@@ -25,19 +25,24 @@ const MAX_NESTING = 4;
 const TRUNCATING = new Set(['>', '>|', '&>', '>&']);
 /** Words that run the rest of the command as a command. */
 const WRAPPERS = new Set(['sudo', 'env', 'command', 'exec', 'nice', 'nohup', 'time', 'builtin', 'timeout', 'stdbuf', 'ionice']);
-/** Each wrapper's options that take the next word as their argument (sudo -u bob, nice -n 5). */
-const WRAPPER_ARG_OPTIONS: Record<string, Set<string>> = {
-  sudo: new Set(['-u', '-g', '-h', '-p', '-C', '-D', '-r', '-t', '-U', '-T', '--user', '--group', '--host', '--prompt', '--chdir']),
-  env: new Set(['-u', '-C', '--unset', '--chdir']),
-  nice: new Set(['-n', '--adjustment']),
-  timeout: new Set(['-s', '-k', '--signal', '--kill-after']),
-  stdbuf: new Set(['-i', '-o', '-e']),
-  ionice: new Set(['-c', '-n', '-p', '-P', '-u']),
-  time: new Set(['-f', '-o', '--format', '--output']),
-  exec: new Set(['-a'])
+/**
+ * Options of each wrapper that take a value in the next word (when the value is not attached), as
+ * short letters and long names. A value is never the wrapped command: `sudo -u sed` runs as user sed.
+ */
+const WRAPPER_VALUE_OPTIONS: Record<string, { short: string; long: string[] }> = {
+  sudo: { short: 'ughpCrtDRTU', long: ['--user', '--group', '--host', '--prompt', '--close-from', '--role', '--type', '--chdir', '--chroot', '--command-timeout', '--other-user'] },
+  env: { short: 'uCS', long: ['--unset', '--chdir', '--split-string'] },
+  nice: { short: 'n', long: ['--adjustment'] },
+  time: { short: 'fo', long: ['--format', '--output'] },
+  exec: { short: 'a', long: [] },
+  timeout: { short: 'sk', long: ['--signal', '--kill-after'] },
+  stdbuf: { short: 'ioe', long: ['--input', '--output', '--error'] },
+  ionice: { short: 'cnpPu', long: ['--class', '--classdata', '--pid', '--pgid', '--uid'] }
 };
 /** Wrappers whose first operand is theirs, not the command's (timeout 5 cmd). */
 const WRAPPER_OPERAND = new Set(['timeout']);
+/** env options whose value is itself a command line. */
+const ENV_SCRIPT_OPTIONS = { short: 'S', long: '--split-string' };
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
 
 /** The body of a `$(...)` starting just after its opening parenthesis, and the index after its close. */
@@ -162,15 +167,47 @@ function lex(s: string): Lexed {
 
 const isMemory = (w: string): boolean => basename(w) === 'memory.md';
 
+/**
+ * The words after a wrapper's options: a value option consumes the next word unless its value is
+ * attached (`-ubob`, `--user=bob`), a long name may be any unique prefix (`--us`), also at the end of a cluster (`-Eu bob`); `--` ends the options.
+ * An `env -S` value is a command line, so it is pushed to `scripts`.
+ */
+function skipWrapperOptions(wrapper: string, w: string[], scripts: string[]): string[] {
+  const spec = WRAPPER_VALUE_OPTIONS[wrapper] ?? { short: '', long: [] };
+  let k = 0;
+  while (k < w.length && /^-/.test(w[k])) {
+    const word = w[k++];
+    if (word === '--') break;
+    let value: string | null = null;
+    let isScript = false;
+    if (word.startsWith('--')) {
+      const eq = word.indexOf('=');
+      const name = eq < 0 ? word : word.slice(0, eq);
+      const hits = spec.long.filter((l) => l.startsWith(name));
+      const full = spec.long.includes(name) ? name : hits.length === 1 ? hits[0] : null;
+      if (!full) continue;
+      isScript = wrapper === 'env' && full === ENV_SCRIPT_OPTIONS.long;
+      value = eq >= 0 ? word.slice(eq + 1) : (k < w.length ? w[k++] : null);
+    } else {
+      const at = [...word.slice(1)].findIndex((ch) => spec.short.includes(ch));
+      if (at < 0) continue;
+      const letterIndex = at + 1;
+      isScript = wrapper === 'env' && word[letterIndex] === ENV_SCRIPT_OPTIONS.short;
+      value = letterIndex + 1 < word.length ? word.slice(letterIndex + 1) : (k < w.length ? w[k++] : null);
+    }
+    if (isScript && value) scripts.push(value);
+  }
+  return w.slice(k);
+}
+
 /** True when one simple command rewrites a memory.md in place; scripts it runs are pushed to `scripts`. */
 function commandEditsMemory(c: SimpleCommand, scripts: string[]): boolean {
   if (c.redirects.some((r) => TRUNCATING.has(r.op) && isMemory(r.target))) return true;
   let w = c.words;
   while (w.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]) || WRAPPERS.has(basename(w[0])) || (w[0] === '{'))) {
     const wrapper = basename(w[0]);
-    const takesArg = WRAPPER_ARG_OPTIONS[wrapper];
     w = w.slice(1);
-    while (w.length && /^-/.test(w[0])) w = w.slice(takesArg && takesArg.has(w[0]) ? 2 : 1);
+    w = skipWrapperOptions(WRAPPERS.has(wrapper) ? wrapper : '', w, scripts);
     if (WRAPPER_OPERAND.has(wrapper) && w.length) w = w.slice(1);
   }
   if (!w.length) return false;

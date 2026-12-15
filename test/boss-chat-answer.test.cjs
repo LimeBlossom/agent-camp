@@ -208,6 +208,23 @@ test('after the boss-chat answer lands, the ASK ME list and the phone no longer 
   } finally { rmTree(dir); }
 });
 
+test('an approval word queued while approveAction existed is rejected once it is cleared', () => {
+  const { dir, hiveRoot } = tmpHive();
+  try {
+    const tasks = cards();
+    tasks[0].approveAction = { q: OPEN_Q };
+    fs.writeFileSync(path.join(hiveRoot, 'tasks.json'), JSON.stringify({ tasks }));
+    assert.equal(call(hiveRoot, { card_id: 'camp-merged-mail', answer: 'Yes' }).isError, undefined);
+    fs.writeFileSync(path.join(hiveRoot, 'tasks.json'), JSON.stringify({ tasks: cards() }));
+    const h = harness(hiveRoot);
+    assert.equal(applyAskAnswers(hiveRoot, h.deps), 0);
+    assert.equal(h.calls.rejected.length, 1);
+    assert.deepEqual(h.calls.patches, []);
+    assert.deepEqual(pending(hiveRoot), []);
+    assert.equal(fs.readdirSync(path.join(hiveRoot, ASK_ANSWERS_DIR, '.failed')).length, 1);
+  } finally { rmTree(dir); }
+});
+
 test('a boss-chat answer that can no longer land tells the Boss it came from its own answer_ask, not camp-propose', () => {
   const mail = rejectionMail({ cardId: 'c', q: 'Q', answer: 'A', via: 'boss-chat', source: BOSS, relayedAt: 'now' }, 'the card no longer exists');
   assert.match(mail.subject, /c/);

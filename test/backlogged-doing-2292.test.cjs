@@ -135,7 +135,7 @@ test('parking a doing card (setting backloggedAt) moves its status out of doing'
   const plan = planTaskMessage({
     act: 'task-patch',
     body: { id: 'c1', backloggedAt: BACKLOGGED_AT },
-    sender: 'god',
+    sender: 'harness',
     isBoss: true,
     tasks: [card],
     now: '2026-12-07T19:40:00.000Z'
@@ -182,11 +182,11 @@ test('patchTask moves a doing card out of doing when backloggedAt is set directl
 });
 
 test('parking a doing pool card succeeds', () => {
-  const card = { id: 'p1', title: 'Pool work', status: 'doing', assignment: 'pool', assignee: 'bulbasaur', dependsOn: [] };
+  const card = { id: 'p1', title: 'Pool work', status: 'doing', assignment: 'pool', project: 'WWR', assignee: 'bulbasaur', dependsOn: [] };
   const plan = planTaskMessage({
     act: 'task-patch',
     body: { id: 'p1', backloggedAt: BACKLOGGED_AT },
-    sender: 'god',
+    sender: 'harness',
     isBoss: true,
     tasks: [card],
     now: '2026-12-07T19:40:00.000Z'

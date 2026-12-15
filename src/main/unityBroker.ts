@@ -1119,6 +1119,8 @@ export interface BrokerDeps {
 /** Lime 11-21: his own editor plus 2 agent runs, inside Unity Personal's 3 instances. */
 export const UNITY_MAX_CONCURRENT_DEFAULT = 2;
 export const UNITY_AGENT_COOLDOWN_DEFAULT_SEC = 300;
+/** A queued request file older than this is a leftover, not a waiter (the tick consumes real ones in seconds). */
+export const UNITY_WAITER_MAX_AGE_MS = 60 * 60 * 1000;
 export const UNITY_MACHINE_INSTANCE_LIMIT = 3;
 /** One agent editor is ~5 GB; below this a new start risks swap thrash. */
 export const UNITY_MIN_MEM_AVAILABLE_GB_DEFAULT = 8;
@@ -1672,15 +1674,29 @@ export class UnityBroker {
     const root = this.deps.hiveRoot();
     if (!root) return false;
     try {
-      if (readdirSync(join(root, 'unity-preflight', 'requests')).some((f) => f.endsWith('.json'))) return true;
+      const pre = join(root, 'unity-preflight', 'requests');
+      if (readdirSync(pre).some((f) => this.isLiveRequestFile(join(pre, f)))) return true;
     } catch { /* no preflight queue */ }
     const agentsDir = join(root, 'agents');
     let ids: string[] = [];
     try { ids = readdirSync(agentsDir); } catch { return false; }
     return ids.some((id) => {
       if (id === agentId) return false;
-      try { return readdirSync(join(agentsDir, id, 'unity-requests')).some((f) => f.endsWith('.json')); } catch { return false; }
+      const dir = join(agentsDir, id, 'unity-requests');
+      try { return readdirSync(dir).some((f) => this.isLiveRequestFile(join(dir, f))); } catch { return false; }
     });
+  }
+
+  /** A queued request that can still be consumed: a regular .json file, fresh, holding a JSON object.
+   *  Malformed or long-stale leftovers no tick will run must not hold another agent's cooldown. */
+  private isLiveRequestFile(file: string): boolean {
+    if (!file.endsWith('.json')) return false;
+    try {
+      const st = statSync(file);
+      if (!st.isFile() || Date.now() - st.mtimeMs > UNITY_WAITER_MAX_AGE_MS) return false;
+      const body: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      return typeof body === 'object' && body !== null && !Array.isArray(body);
+    } catch { return false; }
   }
 
   /** Machine-wide run cap, Unity instance limit, and memory gate shared by agent and preflight queues. */

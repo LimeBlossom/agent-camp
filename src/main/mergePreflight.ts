@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { inBackgroundPriority } from './agentScope';
 import { openSuiteTmp, leakDetail, realLeakNote } from './suiteTmp';
-import { cleanGitEnv, STRIPPED_GIT_ENV_VARS, suiteNode } from './suiteNode';
+import { cleanGitEnv, gitTextEnv, STRIPPED_GIT_ENV_VARS, suiteNode } from './suiteNode';
 import { acquireWorktreeDepsSync } from './worktreeDeps';
 import { execGit } from './asyncGitReads';
 import { runThroughWorktreeRace } from './gitWorktreeRace';
@@ -334,7 +334,7 @@ export function runNodeSuite(worktree: string, timeoutSecIn?: unknown, fixedDirs
   return { name: 'tests', status: 'pass', detail: `node suite flaked, green on a rerun of ${files.join(', ')}; first run: ${first.detail}` };
 }
 
-const git = (cwd: string, args: string[]) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: cleanGitEnv() });
+const git = (cwd: string, args: string[]) => spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', env: gitTextEnv() });
 const lines = (s: string): string[] => s.split('\n').map((l) => l.trimEnd()).filter(Boolean);
 
 /** Tests run in the worker's worktree, so that worktree must be at the branch tip: a worktree on another branch, or

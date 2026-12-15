@@ -57,8 +57,8 @@ export function inboxNudgeText(ids: string[], recipient: 'worker' | 'boss' = 'wo
   const fyi = '';
   const named = ids.length ? ` — at least: ${ids.join(', ')}` : '';
   if (closing) return `${NUDGE_HEAD}${named}. ${recipient === 'boss' ? BOSS_CLOSING : WORKER_CLOSING}${fyi}`;
-  // The standing rules (ack usage, autonomy, escalation) live in the protocol files read at session start.
-  return `${NUDGE_HEAD}${named}. Work what is pending; ack per PROTOCOL.md.${fyi}`;
+  // The standing rules (ack usage, autonomy, escalation) live in the session prompt.
+  return `${NUDGE_HEAD}${named}. Work what is pending; ack with hive-ack as your session prompt says.${fyi}`;
 }
 
 /**
@@ -78,8 +78,8 @@ const WORK_START = [/^NEXT CARD: /, /^Your .+ usage limit has reset\. Continue t
 
 /** Queued for the Boss when a compaction finishes. A compaction that /compact typed ends
  *  at an idle prompt, and nothing else re-engages the Boss until mail arrives. */
-export function bossCompactResumeText(agentDir: string): string {
-  return `CONTEXT COMPACTED: your context was just summarised. Before anything else, re-orient: read ${agentDir}/my-tasks.md, ${agentDir}/memory.md and your pending inbox, and check the live roster. Finish any task you were partway through, then check on every worker with an open card: is it working, stalled, or waiting on you for a review, an answer or a merge? Act on what you find; if everything is genuinely in hand, say so in one line and wait.`;
+export function bossCompactResumeText(agentDir: string, holdsSection: string): string {
+  return `CONTEXT COMPACTED: your context was just summarised. Before anything else, re-orient: read ${agentDir}/my-tasks.md, ${agentDir}/memory.md and your pending inbox, and check the live roster. Finish any task you were partway through, then check on every worker with an open card: is it working, stalled, or waiting on you for a review, an answer or a merge? Act on what you find; if everything is genuinely in hand, say so in one line and wait.${holdsSection}`;
 }
 
 export function isWorkStartPrompt(text: string): boolean {

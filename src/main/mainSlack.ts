@@ -1,5 +1,5 @@
 // Slack done poll and webhook server (split out of index.ts by card 4500)
-import { screen, app, ipcMain, dialog } from 'electron';
+import { screen, app, ipcMain, dialog, inHiveHost } from './electronBridge';
 import { newlyDoneSlackCards } from '../shared/doneArchiveRead';
 import { readFileSync, writeFileSync, existsSync, unlinkSync } from 'node:fs';
 import { randomBytes, createHash, timingSafeEqual } from 'node:crypto';
@@ -708,14 +708,18 @@ export function installSlack(): void {
 
   // Register the protocol. In dev (electron .) Windows needs the explicit
   // exe+args form or the registration points at electron.exe with no entry.
-  if (process.defaultApp) {
+  // Hive host: main registered the protocol and holds the instance lock; it forwards
+  // second-instance, open-url and child process exits here as app events (mainShell.ts).
+  if (inHiveHost) {
+    gotInstanceLock = true;
+  } else if (process.defaultApp) {
     if (process.argv.length >= 2) {
       app.setAsDefaultProtocolClient('munderdifflin', process.execPath, [resolve(process.argv[1])]);
     }
   } else {
     app.setAsDefaultProtocolClient('munderdifflin');
   }
-  gotInstanceLock = app.requestSingleInstanceLock();
+  if (!inHiveHost) gotInstanceLock = app.requestSingleInstanceLock();
   if (!gotInstanceLock) {
     setAllowQuit(true);
     app.quit();

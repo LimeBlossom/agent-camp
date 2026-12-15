@@ -1,6 +1,7 @@
 import { contextBridge, ipcRenderer, webUtils, type IpcRendererEvent } from 'electron';
 import { createTasksFeed, type TasksReply } from '../shared/tasksFeed';
 import type { CardModelRun } from '../shared/cardModels';
+import type { MergeProgressSnapshot } from '../shared/mergeProgress';
 import type { CardFocus } from '../shared/focusedTime';
 import type { AgentProvider } from '../shared/agentProvider';
 import type { BacklogAddResult } from '../shared/backlog';
@@ -307,6 +308,7 @@ export interface HarnessConfig {
   costCapUsd?: number;
   costCapTokens?: number;
   agentTokenCaps?: Record<string, number>;
+  agentAutoCompactAt?: Record<string, number>;
   autoDeliveryPausedAgents?: string[];
   maxTurns?: number;
   circuitBreaker?: CircuitBreakerConfig;
@@ -420,19 +422,6 @@ export interface GitFileChange {
   path: string;
   status: string;
   oldPath?: string;
-}
-
-/** Real token usage + estimated USD cost summed from an agent's Claude Code
- *  transcripts under ~/.claude/projects. Reconciler/fallback path — now priced
- *  PER MODEL (not Sonnet-for-everyone). The live path uses AgentUsageSample. */
-export interface AgentUsage {
-  inputTokens: number;
-  outputTokens: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  estimatedCostUsd: number;
-  /** Most-recently-seen model id (normalized), if any priced record was found. */
-  model?: string;
 }
 
 /** Live cumulative cost/token snapshot from the OTel collector (the locked
@@ -692,6 +681,8 @@ const api = {
   updateConfig: (patch: Partial<HarnessConfig>): Promise<HarnessConfig> =>
     ipcRenderer.invoke('config:update', patch),
   /** Set or clear one per-agent token ceiling against main's latest config. */
+  setAgentAutoCompactAt: (agentId: string, tokens?: number): Promise<HarnessConfig> =>
+    ipcRenderer.invoke('config:setAgentAutoCompactAt', agentId, tokens),
   setAgentTokenCap: (agentId: string, tokenCap?: number): Promise<HarnessConfig> =>
     ipcRenderer.invoke('config:setAgentTokenCap', agentId, tokenCap),
   ensureHarnessHome: (path: string): Promise<{ ok: boolean; error?: string }> =>
@@ -796,6 +787,7 @@ const api = {
   hiveBoard: (): Promise<string> => ipcRenderer.invoke('hive:board'),
   hiveTasks: createTasksFeed((known) => ipcRenderer.invoke('hive:tasksSince', known) as Promise<TasksReply>),
   hiveSessionCards: (): Promise<Record<string, string>> => ipcRenderer.invoke('hive:sessionCards'),
+  hiveMergeProgress: (): Promise<MergeProgressSnapshot> => ipcRenderer.invoke('hive:mergeProgress'),
   hiveAgentJobs: (): Promise<Record<string, AgentJob[]>> => ipcRenderer.invoke('hive:agentJobs'),
   hiveClearAgentJobs: (agentId: string): Promise<AgentJobClearResult> => ipcRenderer.invoke('hive:clearAgentJobs', agentId),
   hiveAgentJobNotices: (): Promise<Record<string, AgentJobKillNotice>> => ipcRenderer.invoke('hive:agentJobNotices'),
@@ -854,6 +846,12 @@ const api = {
     const listener = (_e: IpcRendererEvent, payload: { agentId: string; isGod: boolean }) => cb(payload);
     ipcRenderer.on('hive:limitSwitchDue', listener);
     return () => ipcRenderer.removeListener('hive:limitSwitchDue', listener);
+  },
+  /** Main found the Boss with no session that anything will start; respawn it as boot does. */
+  onHiveBossRespawnDue: (cb: (e: { agentId: string }) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, payload: { agentId: string }) => cb(payload);
+    ipcRenderer.on('hive:bossRespawnDue', listener);
+    return () => ipcRenderer.removeListener('hive:bossRespawnDue', listener);
   },
   /** Main already killed a hung agent's session at the Boss's request; sleep its card and wake a fresh session. */
   onHiveAgentRestartDue: (cb: (e: { agentId: string; cardId: string; isGod: boolean }) => void): (() => void) => {
@@ -1177,10 +1175,6 @@ const api = {
   resetAll: (): Promise<void> => ipcRenderer.invoke('app:resetAll'),
 
   // ─── Token telemetry (real usage + est. cost from CC transcripts) ──────────
-  /** Sum input/output/cache tokens + estimated USD cost for an agent from its
-   *  Claude Code transcripts (reconciler/fallback). Returns null for an invalid cwd. */
-  agentUsage: (cwd: string): Promise<AgentUsage | null> =>
-    ipcRenderer.invoke('hive:agentUsage', cwd),
   /** Current context size (tokens) of an agent's live session, read from the
    *  last assistant message of its transcript. Null until the agent's hooks
    *  have fired at least once (the transcript path is learned from them). */
@@ -1529,6 +1523,15 @@ const api = {
    *  hive its localStorage keys belong to before it decides to trust them. */
   harnessHomeSync: (): string | null => {
     try { return ipcRenderer.sendSync('config:homeSync') ?? null; } catch { return null; }
+  },
+  /** The hive host process (card task-20261213-hive-utility-process): its state ('in-process' when the hive runs in main). */
+  hiveHostStatus: (): Promise<{ state: string; [k: string]: unknown }> => ipcRenderer.invoke('hive:hostStatus'),
+  /** Start a failed hive host again (refused unless it is in 'failed'). */
+  hiveHostRestart: (): Promise<{ ok: boolean; state?: string; error?: string }> => ipcRenderer.invoke('hive:hostRestart'),
+  onHiveHostStatus: (cb: (s: { state: string; [k: string]: unknown }) => void): (() => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, s: { state: string }): void => cb(s);
+    ipcRenderer.on('hive:hostStatus', listener);
+    return () => ipcRenderer.removeListener('hive:hostStatus', listener);
   },
   /** Mirror the roster to disk. Debounced by the caller; main keeps the previous
    *  contents as a backup and refuses a first write that would empty a full file. */

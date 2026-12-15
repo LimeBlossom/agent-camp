@@ -143,7 +143,7 @@ test('Boss PostCompact reaches the observer used for reorientation', async (t) =
   const server = new HookServer(hive, () => null, () => CONFIG, undefined, undefined,
     (agentId, event) => {
       if (event === 'PostCompact' && agentId && hive.isGod(agentId)) {
-        resumes.push(bossCompactResumeText('/hive/agents/' + agentId));
+        resumes.push(bossCompactResumeText('/hive/agents/' + agentId, ''));
       }
     });
   await server.handle({ agent_id: 'god', hook_event_name: 'PostCompact' });

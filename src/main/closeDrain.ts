@@ -1,0 +1,72 @@
+import { DRAIN_GATE_CAP_MS, DRAIN_POLL_MS } from './restartResume';
+
+/** The lane hold a close drain takes and releases (HiveManager). */
+export interface CloseDrainHive {
+  readonly gateDrainHolds: ReadonlySet<string>;
+  holdGateDrain(owner: 'close'): void;
+  releaseGateDrain(owner: 'close'): void;
+}
+
+export interface CloseDrainDeps {
+  hive: CloseDrainHive;
+  /** Waits for the in-flight batch gate (see drainBatchGate); resolves ready, or cancelled once isCancelled is true. */
+  drain: (requestedAtMs: number, isCancelled: () => boolean) => Promise<{ ready: boolean; cancelled?: boolean }>;
+  quit: (via: 'close' | 'close-now') => void;
+  setQuitting: (quitting: boolean) => void;
+}
+
+/** Card 857: a confirmed close holds the merge lane, waits for the in-flight batch gate, then quits with the hold still
+ *  set, so no new gate starts that the quit would kill. A second confirm, or one while a restart drain holds the lane,
+ *  quits at once. Dismissing the modal, a failed drain or a failed quit releases the lane. */
+export function createCloseDrain(deps: CloseDrainDeps): { confirm(): Promise<{ ok: boolean; error?: string }>; dismiss(): void } {
+  let pending: { cancelled: boolean } | null = null;
+  const release = (): void => deps.hive.releaseGateDrain('close');
+  return {
+    async confirm() {
+      if (pending || deps.hive.gateDrainHolds.has('restart')) {
+        deps.setQuitting(true);
+        deps.quit('close-now');
+        return { ok: true };
+      }
+      const run = { cancelled: false };
+      pending = run;
+      deps.hive.holdGateDrain('close');
+      let quitting = false;
+      try {
+        const verdict = await deps.drain(Date.now(), () => run.cancelled);
+        if (run.cancelled || !verdict.ready) {
+          release();
+          return { ok: false, error: 'Close cancelled.' };
+        }
+        quitting = true;
+        deps.setQuitting(true);
+        deps.quit('close');
+        return { ok: true };
+      } catch (error) {
+        if (quitting) deps.setQuitting(false);
+        release();
+        return { ok: false, error: String(error) };
+      } finally {
+        if (pending === run) pending = null;
+      }
+    },
+    dismiss() {
+      if (!pending) return;
+      pending.cancelled = true;
+      pending = null;
+      release();
+    }
+  };
+}
+
+/** The close drain: polls until no batch gate is in flight, the close is dismissed, or DRAIN_GATE_CAP_MS passes. */
+export async function drainBatchGate(requestedAtMs: number, isCancelled: () => boolean, gate: () => unknown, opts: { now?: () => number; sleep?: (ms: number) => Promise<void> } = {}): Promise<{ ready: boolean; capped: boolean; cancelled?: boolean }> {
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (;;) {
+    if (isCancelled()) return { ready: false, capped: false, cancelled: true };
+    if (!gate()) return { ready: true, capped: false };
+    if (now() - requestedAtMs >= DRAIN_GATE_CAP_MS) return { ready: true, capped: true };
+    await sleep(DRAIN_POLL_MS);
+  }
+}

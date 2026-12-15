@@ -148,6 +148,12 @@ export function applyAskAnswers(hiveRoot: string, deps: ApplyDeps): number {
       moveTo(dir, '.failed', f);
       continue;
     }
+    // The write-time approval-word refusal, re-checked: approveAction may have cleared since the file was queued.
+    if (relay.via === BOSS_CHAT_VIA && !approveAsked(card, open.q) && classifyApproveAnswer(relay.answer) === 'approve') {
+      deps.reject(relay, 'its open ASK ME is no longer an approve or tokens ask, so the approval word records nothing');
+      moveTo(dir, '.failed', f);
+      continue;
+    }
     const answeredAt = new Date().toISOString();
     // An untargeted answer settles identical open copies of the question; a targeted one answers only its entry.
     const qa = answerOpenAsks(card.humanQA as QA[], open, { a: relay.answer, answeredAt, via: relay.via, relayedFrom: relay.source }, !relay.askedAt);

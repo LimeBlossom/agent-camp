@@ -62,12 +62,14 @@ export function QuitWarningModal({ ptyCount, closing, onCancel, onConfirm, onClo
     await onConfirm();
     // No need to clear busy — the app is quitting.
   };
+  // Card 850: a second confirm while the first is draining quits at once (closeDrain 'close-now').
+  const forceQuit = () => { void onConfirm(); };
 
   const inClosingTime = !!closing && closing.phase !== 'error';
 
   return (
     <div
-      onClick={inClosingTime ? undefined : onCancel}
+      onClick={inClosingTime && closing!.phase !== 'complete' && closing!.phase !== 'timeout' ? undefined : onCancel}
       style={{
         position: 'fixed', inset: 0,
         background: 'rgba(26, 19, 32, 0.7)',
@@ -148,9 +150,9 @@ export function QuitWarningModal({ ptyCount, closing, onCancel, onConfirm, onClo
                 </div>
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
-                  {closing!.phase !== 'complete' && (
+                  {(
                     <>
-                      <PixelButton variant="secondary" size="md" onClick={onCancel} disabled={busy}>
+                      <PixelButton variant="secondary" size="md" onClick={onCancel}>
                         cancel — back to work
                       </PixelButton>
                       {missing.length > 0 && onCloseWithout && (
@@ -158,8 +160,8 @@ export function QuitWarningModal({ ptyCount, closing, onCancel, onConfirm, onClo
                           close without {missing.map((worker) => worker.name).join(', ')}
                         </PixelButton>
                       )}
-                      <PixelButton variant="destructive" size="md" onClick={confirm} disabled={busy}>
-                        {busy ? 'killing...' : 'force quit now'}
+                      <PixelButton variant="destructive" size="md" onClick={busy ? forceQuit : confirm}>
+                        {busy ? 'killing... force quit now' : 'force quit now'}
                       </PixelButton>
                     </>
                   )}
@@ -221,7 +223,7 @@ export function QuitWarningModal({ ptyCount, closing, onCancel, onConfirm, onClo
                 )}
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap' }}>
-                  <PixelButton variant="secondary" size="md" onClick={onCancel} disabled={busy}>
+                  <PixelButton variant="secondary" size="md" onClick={onCancel}>
                     keep them running
                   </PixelButton>
                   {onClosingTime && (
@@ -231,9 +233,15 @@ export function QuitWarningModal({ ptyCount, closing, onCancel, onConfirm, onClo
                       </span>
                     </PixelButton>
                   )}
-                  <PixelButton variant="destructive" size="md" onClick={confirm} disabled={busy}>
-                    {busy ? 'killing...' : `kill ${ptyCount === 1 ? 'it' : 'all'} & quit`}
-                  </PixelButton>
+                  {busy ? (
+                    <PixelButton variant="destructive" size="md" onClick={forceQuit} title="quit now without waiting for the drain">
+                      killing... force quit now
+                    </PixelButton>
+                  ) : (
+                    <PixelButton variant="destructive" size="md" onClick={confirm}>
+                      {`kill ${ptyCount === 1 ? 'it' : 'all'} & quit`}
+                    </PixelButton>
+                  )}
                 </div>
               </>
             )}

@@ -116,6 +116,7 @@ async function desktop(t, language = 'en') {
   const handlers = new Map();
   register({ handle: (channel, fn) => handlers.set(channel, fn) }, hive, () => state.projects, backlog.buildBacklogCard);
   const sideEffects = [];
+  const patches = [];
   const cth = {
     async hiveProjects() {
       state.projectReads++;
@@ -128,6 +129,7 @@ async function desktop(t, language = 'en') {
       return handlers.get('hive:projects')({});
     },
     async hiveAddBacklogItem(input) { return handlers.get('hive:addBacklogItem')({}, input); },
+    async hivePatchTask(id, patch) { patches.push({ id, patch }); hive.patchTask(id, patch, { actor: 'lime' }); return { ok: true }; },
     async hiveTasks() { state.taskReads++; return hive.tasks(); }
   };
   const window = { cth: new Proxy(cth, {
@@ -164,11 +166,12 @@ async function desktop(t, language = 'en') {
     },
     '@shared/backlog': backlog
   };
+  let poll;
   const exports = {};
   loadTab(exports, (name) => {
     assert.ok(name in deps, `unstubbed dependency: ${name}`);
     return deps[name];
-  }, window, () => 1, () => {});
+  }, window, (fn) => { poll = fn; return 1; }, () => {});
   let tree;
   const settle = async () => { tree = await ui.settle(exports.BacklogTab); };
   await settle();
@@ -189,7 +192,8 @@ async function desktop(t, language = 'en') {
     field.props.onChange({ target: { value } });
     await settle();
   };
-  return { hive, add, mail, sideEffects, state, find, shows, click, edit, settle };
+  const pollNow = async () => { poll(); await new Promise((r) => setImmediate(r)); await settle(); };
+  return { hive, patches, pollNow, add, mail, sideEffects, state, find, shows, click, edit, settle };
 }
 
 test('desktop opens and closes the form, validates inline, and discards a cancelled draft', async (t) => {
@@ -329,4 +333,42 @@ test('desktop save uses the real handler, localizes addTask failure, and refresh
   assert.equal(app.find('CardHeader').props.task.id, saved.id);
   assert.equal(app.mail.mock.callCount(), 0);
   assert.deepEqual(app.sideEffects, []);
+});
+
+test('desktop edits a shelved card in place without unshelving it', async (t) => {
+  const app = await desktop(t);
+  const card = backlog.buildBacklogCard({ title: 'Old', details: 'old text', project: 'PokeCamp' }, { validProjects: ['PokeCamp'], now: '2026-01-01T00:00:00.000Z' }).card;
+  app.hive.addTask(card);
+  await app.pollNow();
+  const before = app.hive.tasks().tasks.find((x) => x.title === 'Old');
+  await app.click('edit');
+  assert.equal(app.find('input').props.value, 'Old');
+  assert.equal(app.find('textarea').props.value, 'old text');
+  await app.edit('input', '   ');
+  await app.click('save');
+  assert.ok(app.shows('titleRequired'));
+  assert.equal(app.patches.length, 0);
+  await app.edit('input', '  New title ');
+  await app.edit('textarea', ' new text ');
+  await app.click('save');
+  assert.deepEqual(app.patches, [{ id: before.id, patch: { title: 'New title', description: 'new text' } }]);
+  const after = app.hive.tasks().tasks.find((x) => x.id === before.id);
+  assert.equal(after.title, 'New title');
+  assert.equal(after.backloggedAt, before.backloggedAt);
+  assert.equal(after.status, before.status);
+  assert.equal(app.find('input'), undefined);
+  assert.equal(app.mail.mock.callCount(), 0);
+});
+
+test('desktop cancelled edit changes nothing and the backlog helper validates edits', async (t) => {
+  const app = await desktop(t);
+  app.hive.addTask(backlog.buildBacklogCard({ title: 'Keep', project: 'PokeCamp' }, { validProjects: ['PokeCamp'], now: '2026-01-01T00:00:00.000Z' }).card);
+  await app.pollNow();
+  await app.click('edit');
+  await app.edit('input', 'Changed');
+  await app.click('cancel');
+  assert.equal(app.patches.length, 0);
+  assert.equal(app.find('input'), undefined);
+  assert.equal(backlog.buildBacklogEditPatch({ title: 'x'.repeat(201) }).code, 'titleTooLong');
+  assert.equal(backlog.buildBacklogEditPatch({ title: 'a', details: 'y'.repeat(8001) }).code, 'detailsTooLong');
 });

@@ -218,6 +218,12 @@ function ledgerIndex(tasks: readonly unknown[]): LedgerIndex {
     if (!isRaw(t) || typeof t.id !== 'string') continue;
     if (!index.byId.has(t.id)) index.byId.set(t.id, t);
     add(index.byAssignee, t.assignee, t);
+    // Card 3523: a hand-off releases the assignee, and the author's later dones (a new head, a replay) still name it.
+    const by = isRaw(t.handedOff) ? t.handedOff.by : undefined;
+    if (!t.assignee && typeof by === 'string' && by) add(index.byAssignee, by, t);
+    // A released card whose Boss wait ended (a triage, a held merge) keeps its author as releasedBy; a fresh done
+    // from that author still names it.
+    else if (!t.assignee && t.status !== 'done' && typeof t.releasedBy === 'string' && t.releasedBy) add(index.byAssignee, t.releasedBy, t);
     if (t.requeuedFrom !== undefined) add(index.byRequeuedFrom, t.requeuedFrom, t);
   }
   ledgerIndexes.set(tasks, index);

@@ -45,8 +45,8 @@ class ExternalRestartTest(unittest.TestCase):
         patch.dict(CLI, QUIT_TIMEOUT_SEC=0.1, GROUP_EXIT_TIMEOUT_SEC=1,
                    CAMP_READY_TIMEOUT_SEC=0.3, PROBE_TIMEOUT_SEC=0.2, POLL_SEC=0.01).start()
 
-    def fixture_browser(self, dedicated_group):
-        child = subprocess.Popen([self.browser, "30"], start_new_session=dedicated_group,
+    def fixture_browser(self, dedicated_group, seconds="30"):
+        child = subprocess.Popen([self.browser, seconds], start_new_session=dedicated_group,
                                  env=dict(os.environ, APPIMAGE=str(self.image)))
 
         def reap():
@@ -62,16 +62,30 @@ class ExternalRestartTest(unittest.TestCase):
         browser = self.fixture_browser(dedicated_group=True)
         self.assertEqual(CLI["running_camp"](self.lock, self.builds), (browser.pid, browser.pid))
         start = time.monotonic()
-        CLI["stop_camp"](self.request, browser.pid, browser.pid, TOKEN)
+        CLI["stop_camp"](self.request, browser.pid, browser.pid, TOKEN, self.log)
         self.assertLess(time.monotonic() - start, 1.5)
         self.assertEqual(browser.wait(timeout=1), -9)
         self.assertEqual(json.loads(self.request.read_text()), {"pid": browser.pid, "token": TOKEN})
+
+    def test_draining_camp_is_given_its_drain_cap(self):
+        browser = self.fixture_browser(dedicated_group=True, seconds="0.6")
+        self.log.write_text(json.dumps({"kind": "external-restart-drain", "token": TOKEN, "capMs": 5000}) + "\n")
+        CLI["stop_camp"](self.request, browser.pid, browser.pid, TOKEN, self.log)
+        self.assertEqual(browser.wait(timeout=1), 0)
+
+    def test_drain_row_for_another_request_does_not_delay_the_kill(self):
+        browser = self.fixture_browser(dedicated_group=True)
+        self.log.write_text(json.dumps({"kind": "external-restart-drain", "token": "c" * 32, "capMs": 5000}) + "\n")
+        start = time.monotonic()
+        CLI["stop_camp"](self.request, browser.pid, browser.pid, TOKEN, self.log)
+        self.assertLess(time.monotonic() - start, 1.5)
+        self.assertEqual(browser.wait(timeout=1), -9)
 
     def test_failed_stop_removes_the_request(self):
         browser = self.fixture_browser(dedicated_group=True)
         with patch.dict(CLI, group_running=lambda _pgid: True):
             with self.assertRaisesRegex(RuntimeError, "survived SIGKILL"):
-                CLI["stop_camp"](self.request, browser.pid, browser.pid, TOKEN)
+                CLI["stop_camp"](self.request, browser.pid, browser.pid, TOKEN, self.log)
         self.assertFalse(self.request.exists())
 
     def test_start_row_older_than_the_log_tail_is_found(self):

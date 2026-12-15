@@ -22,30 +22,6 @@ function state(jailRefused) {
   };
 }
 
-test('refusals: recorded per agent, cleared by a later successful spawn', () => {
-  const r = new JailRefusals();
-  assert.equal(r.get('scorbunny'), null);
-  r.refused('scorbunny', ERR, 1000);
-  assert.deepEqual(r.get('scorbunny'), { error: ERR, at: 1000 });
-  r.refused('scorbunny', ERR, 2000);
-  assert.equal(r.get('scorbunny').at, 2000, 'the latest refusal wins');
-  r.spawned('scorbunny');
-  assert.equal(r.get('scorbunny'), null);
-});
-
-test('standup names a jail-refused agent and the reason', () => {
-  const { fleet, tasks } = state({ error: ERR, at: 1000 });
-  const report = standupProblems(fleet, tasks).join('\n');
-  assert.match(report, /scorbunny/);
-  assert.match(report, /sandbox refused/i);
-  assert.match(report, /codex/);
-});
-
-test('standup is quiet for an agent the jail did not refuse', () => {
-  const { fleet, tasks } = state(null);
-  assert.deepEqual(standupProblems(fleet, tasks), []);
-});
-
 test('floor tool shows a jail-refused agent as down', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-jail-refused-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

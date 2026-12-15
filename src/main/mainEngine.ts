@@ -1,5 +1,5 @@
 // Engine choice, agent picker, restarter and model switcher (split out of index.ts by card 4500)
-import { ipcMain } from 'electron';
+import { ipcMain } from './electronBridge';
 import type { WaitEngine } from '../shared/waitingOn';
 import { capturePage } from './pageCapture';
 import { openCaptureWindow } from './pageCaptureWindow';
@@ -304,6 +304,7 @@ export function installEngine(): void {
       hive.appendLog({ ...row, ...(sessionId ? { sessionId } : {}) } as Parameters<typeof hive.appendLog>[0]);
     },
     reportPin: (id, text) => hive.send({ to: 'god', act: 'inform', subject: `${hive.registry().agents[id]?.name ?? id}: pin ignored for the current step`, body: text, requires_reply: false }, 'harness'),
+    cloneRefusal: (id, cardId) => { const r = hive.lastCloneRefusal.get(id); return r && r.card === cardId ? r : null; },
     reportSwitchLoop: (id, text) => hive.send({ to: 'god', act: 'inform', subject: `${hive.registry().agents[id]?.name ?? id}: model switch is looping`, body: text, requires_reply: false }, 'harness'),
     fixedEntry: (id) => creditsOnlyEntry(id),
     ledgerExtras: (id, entry, walk) => {
@@ -448,7 +449,7 @@ export function installEngine(): void {
       const v = switchAgentView(id);
       if (v) await writeHandoff(v, entryLabel(v.current), entryLabel(v.current), undefined, 'checkpoint');
     },
-    settle: (cardId, note) => hive.settleTestsCheckpoint(cardId, note),
+    settle: (cardId, note, outcome) => hive.settleTestsCheckpoint(cardId, note, outcome),
     holdsFix: (ready) => headHoldsFix(ready, { changedFiles: (r) => branchChangedFiles(r.worktree, r.branch, r.head), redAtHead: (r) => redAtHead(r.worktree, r.head) }),
     holdMail: (id, cardId) => checkpointMail.hold(id, cardId),
     releaseMail: (id) => checkpointMail.release(id),

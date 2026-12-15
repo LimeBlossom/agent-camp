@@ -1,12 +1,14 @@
 // HiveManager: close after merge, pre-merge review, autoFfMergeOnDone, red on base.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
 import { APPROVAL_PENDING, type QueuedCampSuite, approvalHoldInstruction, declaresNetHigher, declineMail, findWorktree, handleHarnessFfMerge, needsLimeApproval, patchKeyOf, rebaseIdleWorkerBranch, resolveRepoKind, targetBranch, typedCardBranches, typedMergeBranch } from './harnessFfMerge';
+import { cardOwner } from '../shared/settleHandoff';
 import { type ApproveAction, approvalNewCommitsNote, approveReplyLine as approveReplyLineFor, branchChangedFiles, resolveBranchTip as branchTipOf } from './approvedMerge';
 import { type BranchHeadRead, autoCloseVerdict, joinNote, planTaskMessage, redOnBaseReopen } from './taskPatch';
 import { type CampSuiteEvidence, runCampMergeSuite } from './campMergeSuite';
 import { HAND_MERGE_NOTE, MERGE_WAIT_LINE, inReview } from './mergeNote';
 import { type MergeReviewer, reviewCardBrief } from './mergeReview';
 import { PROJECTS_FILE } from './projects';
+import { buildMovedSinceReviewMail } from './movedSinceReviewMail';
 import { type RedOnBaseResult, baseCheckNotice, baseCheckWait } from './redOnBase';
 import { type StepsCard, onLastStep } from '../shared/cardSteps';
 import { cardRepoEntry } from './claudeConfigFence';
@@ -25,6 +27,7 @@ import { reviewerSeatIdsOf } from '../shared/reviewReport';
 import { spawnSync } from 'node:child_process';
 import { HELD_ASK_SWEEP_MS, MAX_PRE_MERGE_REVIEWS, suiteDeclineDetail, type HiveMessage, type HiveTask, type HumanQA } from './hiveTypes';
 import type { HiveManager } from './hive';
+import { writingReviewInput } from './playerTextGate';
 
 
 
@@ -77,7 +80,7 @@ export async function triageSmallDone(this: HiveManager, msg: HiveMessage, lead:
 
 /** The ids of the merge-review findings on the card's merged commits. */
 export function reviewFindingIdsOf(this: HiveManager, card: HiveTask): string[] {
-  return findingIdsForCard(this.root() ?? undefined, card as unknown as Record<string, unknown>);
+  return findingIdsForCard(this.root() ?? undefined, card as unknown as Record<string, unknown>, this.store);
 }
 
 
@@ -157,7 +160,8 @@ export function holdForBoss(this: HiveManager, sender: string, godId: string, in
   if (initial.cardId) {
     const existing = this.cardRecord(initial.cardId);
     const nextStatus = existing?.status === 'doing' ? 'doing' : 'todo';
-    this.patchTask(initial.cardId, { status: nextStatus, review: { requestedAt: new Date().toISOString() } } as Partial<Omit<HiveTask, 'id'>>);
+    // A card already held in boss-triage (the send-back cap) stays there: re-opening `review` would let the reviewer path merge the unjudged head.
+    if (!existing?.bossTriage) this.patchTask(initial.cardId, { status: nextStatus, review: { requestedAt: new Date().toISOString() } } as Partial<Omit<HiveTask, 'id'>>);
     try { this.appendCardNote(initial.cardId, `${HAND_MERGE_NOTE} (${reason})`); } catch { /* the Boss mail still says it */ }
   }
   this.appendLog({ kind: 'auto-merge-held', from: sender, branch: initial.branch, id: initial.cardId ?? null, reason });
@@ -190,13 +194,17 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
     // Card 2441: a head the reviewer accepted was merge-reviewed before its review card opened.
     const accepted = this.reviewerPassedAtTip(initial.cardId);
     const rev = accepted
-      ? { ok: true, skipped: true, skipReason: 'the reviewer accepted this head', blocking: [], nonBlocking: [], findings: [] } as unknown as Awaited<ReturnType<MergeReviewer['reviewBranch']>>
-      : await reviewer.reviewBranch({ repo: initial.repo, branch: initial.branch, head, base: initial.target, card: reviewCardBrief(reviewedCard), ...(initial.cardId ? { cardId: initial.cardId } : {}) });
+      // Card 827: the model review is skipped, but the game-writing gate still runs on the accepted head.
+      ? (reviewer.writingCheck?.({ repo: initial.repo, branch: initial.branch, head, base: initial.target, card: reviewCardBrief(reviewedCard), writing: writingReviewInput(reviewedCard) })
+        ?? { ok: true, skipped: true, skipReason: 'the reviewer accepted this head', blocking: [], nonBlocking: [], findings: [] } as unknown as Awaited<ReturnType<MergeReviewer['reviewBranch']>>)
+      : await reviewer.reviewBranch({ repo: initial.repo, branch: initial.branch, head, base: initial.target, card: reviewCardBrief(reviewedCard), ...(initial.cardId ? { cardId: initial.cardId } : {}), writing: writingReviewInput(reviewedCard) });
     // Past its time bound the card is already held for the Boss: a late review must not merge or send rework.
     if (abandoned.value) return;
     // Card lo9a1s: a send-back that landed while the review ran cancels this merge; the sent-back head must not land.
     if (this.cancelMergeForSendBack(initial, head, closing || this.preMergeCloseRequested.has(key))) return;
     if (initial.cardId) this.recordOwedFindings(initial.cardId, rev.findings);
+    // Card 827: unrequested wording waits for Lime, an unreadable skill load for the Boss; blocking findings go back first.
+    if (this.holdPlayerText(sender, godId, msg, initial, head, rev)) return;
     // Card 1485: a skipped small done goes to the Code Reviewer after all when its merge review has anything to say.
     const sizeSkip = !closing && !this.reviewWaitingOnMerge(initial.cardId) ? this.liveSizeSkip(initial.cardId, head, headFrom) : undefined;
     if (sizeSkip && rev.blocking.length === 0 && (!rev.ok || rev.nonBlocking.length > 0)) {
@@ -465,7 +473,14 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
       reason: result.reason,
       id: result.cardId ?? null
     });
-    this.send({
+    if (result.movedSinceReview) {
+      const card = tasks.find((t) => (t as HiveTask | null)?.id === result.cardId) as HiveTask | undefined;
+      const assignee = card ? cardOwner(card) || undefined : undefined;
+      const a = assignee ? this.registry().agents[assignee] : undefined;
+      const workerAvailable = !!a && a.archived !== true && this.agentOff?.(assignee as string) !== true;
+      const mail = buildMovedSinceReviewMail({ result: { ...result, movedSinceReview: result.movedSinceReview }, assignee, godId, workerAvailable });
+      this.send({ to: mail.to, act: 'inform', subject: mail.subject, body: mail.body }, 'harness');
+    } else this.send({
       to: godId,
       act: 'inform',
       subject: `AUTO-MERGE REFUSED ${result.branch}${result.cardId ? ` for ${result.cardId}` : ''}: ${result.target} not advanced`,
@@ -581,7 +596,7 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
     if (!closing && evidence && (result.cause === 'camp-suite' || result.cause === 'diverged') && this.returnDeclinedToPool(result, sender)) {
       return `${declineMail(result).body}\nThe card is back in the pool with the reason recorded; ${sender} was not mailed.`;
     }
-    const recorded = result.cause === 'camp-suite' && this.recordSuiteDecline(result, sender);
+    const recorded = (result.cause === 'camp-suite' || result.cause === 'diverged') && this.recordSuiteDecline(result, sender);
     if (closing) {
       // A Boss close never reopens the card or mails its worker: the decline holds the card for the Boss with the reason (card 1962).
       this.lastCloseDecline = { id: result.cardId, reason: result.reason, cause: result.cause };
@@ -624,20 +639,21 @@ export function suiteDeclineBranchHead(this: HiveManager, repo: string, branch: 
 export function declineToCard(this: HiveManager, result: Parameters<typeof declineMail>[0], worker: string, detail: string): boolean {
   const mail = declineMail(result);
   const card = result.cardId ? ((this.readLedger() ?? []) as HiveTask[]).find((t) => !!t && t.id === result.cardId) : undefined;
-  if (card && card.assignee === worker && this.cardMove(card.id, `${mail.subject}: ${mail.body}${detail}`)) return true;
+  if (card && cardOwner(card) === worker && this.cardMove(card.id, `${mail.subject}: ${mail.body}${detail}`)) return true;
   this.send({ to: worker, act: 'inform', subject: mail.subject, body: `${mail.body}${detail}` }, 'harness');
   return false;
 }
 
 
 
-export function recordSuiteDecline(this: HiveManager, result: { repo: string; branch: string; reason: string; cardId?: string; head?: string; failing?: readonly string[] }, worker: string): boolean {
+export function recordSuiteDecline(this: HiveManager, result: { repo: string; branch: string; reason: string; cardId?: string; head?: string; failing?: readonly string[]; cause?: string }, worker: string): boolean {
   const failing = (result.failing ?? []).filter((f) => f.length > 0);
-  if (!result.cardId || !result.head || failing.length === 0) return false;
+  // A failed gate rebase names no tests; recording its head still refuses a done that resends the same tip.
+  if (!result.cardId || !result.head || (failing.length === 0 && result.cause !== 'diverged')) return false;
   const card = ((this.readLedger() ?? []) as HiveTask[]).find((t) => !!t && t.id === result.cardId);
-  if (!card || card.assignee !== worker) return false;
+  if (!card || cardOwner(card) !== worker) return false;
   const suiteDecline = { repo: result.repo, branch: result.branch, head: result.head, failing, reason: result.reason, at: new Date().toISOString() };
-  const note = `suite declined ${result.head.slice(0, 8)}: ${failing.join('; ')}`;
+  const note = failing.length ? `suite declined ${result.head.slice(0, 8)}: ${failing.join('; ')}` : `gate could not land ${result.head.slice(0, 8)}: ${result.reason}`;
   const rawNotes = (card as unknown as { notes?: unknown }).notes;
   const patch = { suiteDecline, notes: joinNote(rawNotes, note) ?? rawNotes };
   if (!this.patchTask(card.id, patch as Partial<Omit<HiveTask, 'id'>>)) return false;
@@ -674,6 +690,7 @@ export async function driveHeldAsk(this: HiveManager, cardId: string): Promise<v
   const card = ((this.readLedger() ?? []) as HiveTask[]).find((t) => t?.id === cardId);
   const held = card?.heldAsk;
   if (!card || !held || card.status === 'done') return;
+  if (card.playerTextHold || card.writingLoadHold) return;
   const action = held.action;
   const tip = branchTipOf(action.worktree, action.branch) || action.head;
   const reviewer = this.mergeReviewer;
@@ -683,7 +700,7 @@ export async function driveHeldAsk(this: HiveManager, cardId: string): Promise<v
   const tell = (subject: string, body: string): void => { this.routeMessage(this.normalize({ to: boss, act: 'inform', subject, body, digest: true }, 'harness')); };
   if (status.state === 'blocking') {
     if (held.blockedHead === tip) return;
-    const worker = card.assignee ?? '';
+    const worker = cardOwner(card);
     const body = `The merge ask for ${action.branch} is held off ASK ME: the merge review of ${tip.slice(0, 8)} found blocking issue(s). Fix them on the branch; the ask goes to Lime, pinned to the fixed head, once its review is clean:\n${status.blocking.join('\n')}`;
     const out = this.applyRework('harness', { id: 'merge-review', from: 'harness', to: worker, act: 'request', subject: `Rework ${card.id}: blocking merge review findings`, body, rework: card.id, escalate: false, timestamp: new Date().toISOString() } as unknown as HiveMessage);
     const now = ((this.readLedger() ?? []) as HiveTask[]).find((t) => t?.id === cardId);
@@ -701,7 +718,9 @@ export async function driveHeldAsk(this: HiveManager, cardId: string): Promise<v
   if (!reviewer || this.heldAskRuns.has(cardId)) return;
   this.heldAskRuns.add(cardId);
   try {
-    await reviewer.reviewBranch({ repo: action.repo, branch: action.branch, head: tip, base: action.target, card: reviewCardBrief(card), cardId });
+    const rev = await reviewer.reviewBranch({ repo: action.repo, branch: action.branch, head: tip, base: action.target, card: reviewCardBrief(card), cardId, writing: writingReviewInput(card) });
+    // Card 827: wording the card did not ask for gets its own ask; the merge ask stays held until Lime keeps or cuts it.
+    if (this.holdPlayerText(cardOwner(card), this.registry().godId ?? 'god', undefined, { branch: action.branch, cardId }, tip, rev)) return;
   } catch { /* the status read below decides */ } finally {
     this.heldAskRuns.delete(cardId);
   }
@@ -853,6 +872,8 @@ export function checkRedOnBase(this: HiveManager, sender: string, cardId: string
     console.error('[red-on-base] check failed:', e);
     const ledger = this.readLedger();
     const card = ledger ? (ledger as HiveTask[]).find((t) => t?.id === cardId) : null;
+    // Unrunnable, like a null verdict: start the checkpoint, or a done at the tests head waits on a settle that never comes.
+    if (card && card.status !== 'done' && (card.testsReady as { head?: unknown } | undefined)?.head === ready.head) this.notifyTestsReady(sender, cardId, ready);
     this.replayHeldDones(held, cardId, card, ready.head);
   });
   this.redOnBaseRuns.add(run);

@@ -7,13 +7,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 
-const { defaultEnginesForKind, KIND_ENGINES } = loadTs('src/main/engineChoice.ts');
+const { defaultEnginesForKind, KIND_ENGINES, ENGINE_FULL_PERCENT } = loadTs('src/main/engineChoice.ts');
 const { engineLedgerAsk } = loadTs('src/main/engineLedger.ts');
 const { ENGINE_LEDGER_REVIEW_MISSION } = loadTs('src/main/config.ts');
 
 const DAY = 86_400_000;
 const NOW = 100 * DAY;
-const ENGINE_FULL_PERCENT = 85;
 
 function ledger(workers) {
   const lines = [];
@@ -65,6 +64,34 @@ test('two runs, one reaped is below the bar: nothing stands out', () => {
   const a = ask(ledger([{ provider: 'antigravity', outcome: 'reaped-idle' }, { provider: 'antigravity', outcome: 'done' }]));
   assert.equal(a.action, 'result');
   assert.match(a.questionMd, /Nothing stands out/);
+});
+
+// Card loj9i6: the ladder the ask judges is the code order, so a week of only art workers (which walk the
+// codex-first order and are logged chosenBy ladder, as index.ts writes them) or named engines says nothing about it.
+function startsLedger(workers, prefix) {
+  return workers.map((w, i) => JSON.stringify({ ts: NOW - DAY, kind: 'start', workerId: prefix + i, ...w })).join('\n') + '\n';
+}
+const artLedger = (n) => startsLedger(Array.from({ length: n }, () => ({ provider: 'codex', chosenBy: 'ladder', workKind: 'image-making' })), 'a');
+const namedLedger = (providers) => startsLedger(providers.map((provider) => ({ provider, chosenBy: 'named' })), 'n');
+const LADDER = [{ id: 'claude', provider: 'claude' }, { id: 'agy-claude', provider: 'antigravity' }];
+
+test('a week of only art workers walking their own order does not flag unused code-order engines', () => {
+  const a = ask(artLedger(2), { ladder: LADDER });
+  assert.equal(a.action, 'result');
+  assert.match(a.questionMd, /Nothing stands out/);
+});
+
+test('a week of only named-engine workers does not flag unused code-order engines', () => {
+  const a = ask(namedLedger(['codex', 'codex']), { ladder: LADDER });
+  assert.equal(a.action, 'result');
+  assert.match(a.questionMd, /Nothing stands out/);
+});
+
+test('a week with a ladder-picked worker still flags a ladder engine that ran nothing', () => {
+  const text = artLedger(1) + ledger([{ provider: 'claude', outcome: 'done' }]);
+  const a = ask(text, { ladder: LADDER });
+  assert.equal(a.action, 'decision');
+  assert.match(a.questionMd, /agy-claude is in the default order but ran no workers this week/);
 });
 
 test('an engine at the full cutoff stands out; just under does not', () => {

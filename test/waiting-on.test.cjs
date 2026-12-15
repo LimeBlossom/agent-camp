@@ -127,7 +127,7 @@ test('kanbanColumns and openCards derive blocked from waitingOn (doing + wait = 
   assert.deepEqual(openCards('w1', tasks).map((c) => c.id), ['c-todo']);
 });
 
-test('a handed-off card waiting on a review, the gate or a merge ask is in the review column ahead of other waits, but an open Lime ask is blocked', () => {
+test('a handed-off card waiting on a review, the gate or a merge ask is in the review column (the gate in merging) ahead of other waits, but an open Lime ask is blocked', () => {
   const when = '2026-12-06T10:00:00Z';
   const tasks = [
     { id: 'r-review', status: 'doing', assignee: 'w1', review: { by: 'rev', requestedAt: when } },
@@ -139,8 +139,9 @@ test('a handed-off card waiting on a review, the gate or a merge ask is in the r
   ];
   const board = kanbanColumns(tasks);
   const cols = Object.fromEntries(board.columns.map((c) => [c.key, c.cards.map((x) => x.id)]));
-  assert.deepEqual(board.columns.map((c) => c.key), ['todo', 'doing', 'review', 'blocked', 'done']);
-  assert.deepEqual(cols.review, ['r-review', 'r-verify', 'r-merge']);
+  assert.deepEqual(board.columns.map((c) => c.key), ['todo', 'doing', 'review', 'merging', 'blocked', 'done']);
+  assert.deepEqual(cols.review, ['r-review', 'r-merge']);
+  assert.deepEqual(cols.merging, ['r-verify']);
   assert.deepEqual(cols.blocked, ['r-both', 'r-dep']);
   assert.deepEqual(cols.done, ['r-done']);
 });

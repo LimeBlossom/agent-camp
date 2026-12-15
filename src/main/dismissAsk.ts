@@ -46,7 +46,7 @@ const cardText = (c: CardLike): string =>
 const FOLDER_TOKEN = /[^\s"'`()<>,;]*(?:research|shots)[^\s"'`()<>,;]*/gi;
 
 /** Branches (named by the card id, or declared by testsReady), their worktrees, and research or shots folders the card text names. */
-export function looseEnds(card: CardLike, deps: { repos?: HarnessFfMergeDeps['repos']; git?: Git; hiveRoot?: string | null } = {}): LooseEnds {
+export function looseEnds(card: CardLike, deps: { repos?: HarnessFfMergeDeps['repos']; bases?: HarnessFfMergeDeps['bases']; git?: Git; hiveRoot?: string | null } = {}): LooseEnds {
   const git = deps.git ?? defaultGit;
   const id = String(card.id ?? '');
   const out: LooseEnds = { branches: [], worktrees: [], folders: [] };
@@ -57,7 +57,7 @@ export function looseEnds(card: CardLike, deps: { repos?: HarnessFfMergeDeps['re
   for (const kind of Object.keys(repos)) {
     const repo = repos[kind];
     if (!repo || !existsSync(repo) || seen.has(resolve(repo))) continue;
-    const target = targetBranch(kind, live.bases);
+    const target = targetBranch(kind, deps.repos ? deps.bases : { ...live.bases, ...deps.bases });
     if (!target) continue;
     seen.add(resolve(repo));
     const listed = git(repo, ['for-each-ref', '--format=%(refname:short)', 'refs/heads']);

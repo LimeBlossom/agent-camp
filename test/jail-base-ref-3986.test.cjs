@@ -5,7 +5,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, realpathSync, readFileSync } = require('node:fs');
-const { join } = require('node:path');
+const { join, dirname } = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
@@ -73,6 +73,20 @@ test('a base that lives only in packed-refs is written loose first, so it can be
     const heads = join(f.main, '.git', 'refs', 'heads');
     assert.deepEqual(r.plan.baseRefsReadOnly, [heads]);
     assert.deepEqual(r.plan.baseRefOwn, [join(heads, 'grookey')], 'own branch folder stays writable inside the read-only heads');
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a packed-only base with a held <base>.lock refuses the launch and leaves the lock alone', () => {
+  const f = fixture('master', { packed: true });
+  try {
+    const lock = refFile(f) + '.lock';
+    mkdirSync(dirname(lock), { recursive: true });
+    writeFileSync(lock, '');
+    const r = planFor(f);
+    assert.equal(r.ok, false);
+    assert.match(r.error, /locked/);
+    assert.equal(existsSync(lock), true);
+    assert.equal(existsSync(refFile(f)), false);
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 

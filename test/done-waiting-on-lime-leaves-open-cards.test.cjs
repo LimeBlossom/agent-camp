@@ -56,7 +56,8 @@ test('a done held for approval takes its card out of the worker open cards', asy
   await hive.flushWrites();
   const tasks = hive.tasks().tasks;
   const card = tasks.find((c) => c.id === 'camp-1');
-  assert.equal(card.status, 'doing', 'the card waits for Lime; it is not done');
+  assert.notEqual(card.status, 'done', 'the card waits for Lime; it is not done');
+  assert.equal(card.status, 'todo', 'a handed-off done leaves doing (card 3390)');
   assert.deepEqual(openCards('w1', tasks).map((c) => c.id), [], 'a card waiting on Lime is not the worker\'s open card');
 });
 

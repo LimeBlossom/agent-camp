@@ -6,16 +6,13 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
+const { memoryHive } = require('../test-support/memory-hive.cjs');
 
 const { doneTokensRefusal } = loadTs('src/main/doneTokens.ts');
 const { TOKENS_SHAPE } = loadTs('src/shared/closeFields.ts');
 const { AUTO_BLOCK_NOTE } = loadTs('src/main/doneAutoBlock.ts');
-const { HiveManager } = loadTs('src/main/hive.ts');
 
 const boss = (to) => to === 'boss' || to === 'god';
 const T_SAME = { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'worker', reason: 'no change in wakes' };
@@ -51,14 +48,13 @@ test('no refusal for other projects, merge false, done cards, other recipients, 
 });
 
 test('through the outbox: a done with no tokens is refused to the worker, the Boss is not mailed, nothing is parked', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-tokens-refuse-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
+  const mh = memoryHive();
+  const { hive, home } = mh;
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks([camp()]);
   const out = path.join(home, 'hive', 'agents', 'w1', 'outbox');
-  fs.writeFileSync(path.join(out, 'a-done.json'), JSON.stringify(done()));
+  mh.store.writeText(path.join(out, 'a-done.json'), JSON.stringify(done()));
   hive.routeOnce();
   const c = hive.tasks().tasks.find((x) => x.id === 'camp-1');
   assert.equal(c.status, 'doing', 'not set awaiting merge');
@@ -71,15 +67,14 @@ test('through the outbox: a done with no tokens is refused to the worker, the Bo
 });
 
 test('through the outbox: typed tokens patched in the same batch take the normal done path', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-tokens-ok-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
+  const mh = memoryHive();
+  const { hive, home } = mh;
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks([camp()]);
   const out = path.join(home, 'hive', 'agents', 'w1', 'outbox');
-  fs.writeFileSync(path.join(out, 'a-tokens.json'), JSON.stringify({ to: 'harness', act: 'task-patch', body: { id: 'camp-1', tokens: T_SAME } }));
-  fs.writeFileSync(path.join(out, 'b-done.json'), JSON.stringify(done()));
+  mh.store.writeText(path.join(out, 'a-tokens.json'), JSON.stringify({ to: 'harness', act: 'task-patch', body: { id: 'camp-1', tokens: T_SAME } }));
+  mh.store.writeText(path.join(out, 'b-done.json'), JSON.stringify(done()));
   hive.routeOnce();
   const c = hive.tasks().tasks.find((x) => x.id === 'camp-1');
   assert.ok(c.review);

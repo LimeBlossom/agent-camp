@@ -150,15 +150,79 @@ for (let i = 0; i < 300; i++) appendArchiveLines(${JSON.stringify(file)}, [{ id:
   let done = false;
   const exited = new Promise((res) => child.on('exit', (c) => { done = true; res(c); }));
   let seen = 0, bad = 0;
+  const deadline = Date.now() + 60_000;
+  t.after(() => child.kill());
   while (!done) {
+    // Yield every pass and stop at a deadline: a child that dies holding the lock must fail, not hang the test.
+    await new Promise((r) => setImmediate(r));
+    assert.ok(Date.now() < deadline, 'child did not finish within 60s');
     let body;
-    try { body = fs.readFileSync(lock, 'utf8'); } catch { await new Promise((r) => setImmediate(r)); continue; }
+    try { body = fs.readFileSync(lock, 'utf8'); } catch { continue; }
     seen++;
     try { if (typeof JSON.parse(body).pid !== 'number') bad++; } catch { bad++; }
   }
   assert.equal(await exited, 0);
   assert.ok(seen > 0, 'the lock was observed at least once');
   assert.equal(bad, 0, 'every observed lock body is complete JSON with a pid');
+});
+
+test('stale wait mark of a live (pid-reused) process does not stall appends', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-archive-mark-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const live = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { stdio: 'ignore' });
+  t.after(() => live.kill());
+  const file = path.join(dir, 'tasks-archive.jsonl');
+  const mark = path.join(dir, archive().ARCHIVE_LOCK + '.wait.' + live.pid);
+  fs.writeFileSync(mark, '');
+  const old = new Date(Date.now() - 3_600_000);
+  fs.utimesSync(mark, old, old);
+  const t0 = Date.now();
+  archive().appendArchiveLines(file, [done('m1')], OLD);
+  assert.ok(Date.now() - t0 < 500, 'append did not spin on the stale mark: ' + (Date.now() - t0) + 'ms');
+  assert.ok(!fs.existsSync(mark), 'the stale mark is cleaned');
+});
+
+test('concurrent takeover of a stale lock never loses a line', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-archive-take-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'tasks-archive.jsonl');
+  const lock = path.join(dir, archive().ARCHIVE_LOCK);
+  const dead = spawnSync(process.execPath, ['-e', '0']);
+  const deadPid = (() => { const c = spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))']); return Number(c.stdout.toString()); })();
+  const script = (tag) => `const load = require('./test-support/load-ts.cjs'); const { appendArchiveLines } = load('src/main/doneArchive.ts');
+while (!require('fs').existsSync(${JSON.stringify(path.join(dir, 'go'))})) {}
+for (let i = 0; i < 40; i++) appendArchiveLines(${JSON.stringify(file)}, [{ id: '${tag}-' + i, status: 'done' }], '${OLD}');`;
+  for (let round = 0; round < 3; round++) {
+    fs.rmSync(file, { force: true });
+    fs.rmSync(path.join(dir, 'go'), { force: true });
+    fs.writeFileSync(lock, JSON.stringify({ pid: deadPid, startedAt: new Date().toISOString() }));
+    const kids = ['a', 'b', 'c', 'd'].map((tag) => new Promise((res) => {
+      const c = spawn(process.execPath, ['-e', script(tag)], { cwd: path.join(__dirname, '..'), stdio: 'inherit' });
+      t.after(() => c.kill());
+      c.on('exit', res);
+    }));
+    await new Promise((r) => setTimeout(r, 1500));
+    fs.writeFileSync(path.join(dir, 'go'), '');
+    const codes = await Promise.race([Promise.all(kids), new Promise((_, rej) => setTimeout(() => rej(new Error('children hung')), 90_000))]);
+    assert.deepEqual(codes, [0, 0, 0, 0]);
+    const ids = fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l).id);
+    assert.equal(new Set(ids).size, 160, 'round ' + round + ': every line landed once');
+  }
+});
+
+test('tryLock falls back to exclusive create when hard links are unsupported', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-archive-nolink-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const real = fs.linkSync;
+  fs.linkSync = () => { const e = new Error('EPERM'); e.code = 'EPERM'; throw e; };
+  t.after(() => { fs.linkSync = real; });
+  const a = archive();
+  const lock = path.join(dir, a.ARCHIVE_LOCK);
+  assert.equal(a.tryLock(lock), true);
+  assert.equal(JSON.parse(fs.readFileSync(lock, 'utf8')).pid, process.pid);
+  a.unlock(lock);
+  a.appendArchiveLines(path.join(dir, 'tasks-archive.jsonl'), [done('n1')], OLD);
+  assert.ok(fs.readFileSync(path.join(dir, 'tasks-archive.jsonl'), 'utf8').includes('n1'));
 });
 
 // ── second Camp instance ────────────────────────────────────────────────────

@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { cardSteps, currentStep, type StepsCard } from '../shared/cardSteps';
 import { joinNote } from './taskPatch';
+import { handedOffWait } from '../shared/settleHandoff';
 
 export type GitRun = (cwd: string, args: string[]) => { status: number; stdout: string; stderr: string };
 
@@ -101,8 +102,10 @@ export function classifyPassedReview(card: SweepCard, git: GitRun, ctx: PassedRe
   return { verdict, close, ...(agent ? { preferredAssignee: agent } : {}) };
 }
 
+// Card 3523: a handed-off card is unassigned while its done waits on the review or merge; its passed review is live.
 const isWaitingPoolCard = (c: SweepCard): boolean =>
-  c.status === 'todo' && c.assignment === 'pool' && !c.assignee && !!c.reviewPassed && typeof c.reviewPassed === 'object';
+  c.status === 'todo' && c.assignment === 'pool' && !c.assignee && !!c.reviewPassed && typeof c.reviewPassed === 'object' &&
+  !handedOffWait(c as Parameters<typeof handedOffWait>[0]);
 
 const CARD = 'card 5567';
 

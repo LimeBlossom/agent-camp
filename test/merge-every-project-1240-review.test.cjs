@@ -184,7 +184,9 @@ async function floor(t, opts = {}) {
   // done -> (review opens -> accept) ; a floor whose done is refused before any review just settles.
   f.drive = async (names) => {
     f.done(names);
-    await f.until(() => !!f.openReview() || f.bossText().length > 0 || f.isDone(), 'a review card, a Boss mail or a close', 10000);
+    // Card 3523: a released card whose merge declines goes back to the pool with the decline in its notes, no mail.
+    const pooledDecline = () => { const c = f.card() || {}; return c.status === 'todo' && !c.assignee && /declined/.test(String(c.notes)); };
+    await f.until(() => !!f.openReview() || f.bossText().length > 0 || f.isDone() || pooledDecline(), 'a review card, a Boss mail, a close or a pooled decline', 10000);
     if (f.openReview()) f.report(f.accept());
     await f.settled();
   };
@@ -230,6 +232,15 @@ test('T4 ChillSeekersDemake card: main + w1/task-a one commit ahead is ff-merged
   await f.until(() => f.isDone(), 'the demake card to close', 30000);
   assert.equal(f.tip(), head, 'main fast-forwarded to the reviewed head');
   assert.doesNotMatch(String(f.card().result), /nothing to merge/i);
+});
+
+test('T4c done prose "branch all" is not a branch claim: the real branch still ff-merges (card 856)', async (t) => {
+  const f = await floor(t, { doneBranches: ['all', A] });
+  const head = f.head();
+  await f.drive();
+  await f.until(() => f.isDone(), 'the demake card to close', 30000);
+  assert.equal(f.tip(), head);
+  assert.equal((await f.unmergedMails()).length, 0);
 });
 
 test('T4b ChillSeekersDemake branch that conflicts with main: nothing merged, a rebase request, card open', async (t) => {
@@ -334,6 +345,18 @@ test('T6b projects.json repo missing on disk, no typed branch: held, repo proble
   assert.match(f.bossText(), /missing|does not exist|not exist|not on disk/i);
 });
 
+for (const [label, bad] of [['relative repo path', { repo: '../demake' }], ['~ repo path', { repo: '~/demake' }], ['no repo key', {}]]) {
+  test('T6k ' + label + ' in projects.json: held, the entry named, never nothing to merge (card 862)', async (t) => {
+    const f = await floor(t, { entries: () => [{ name: 'WWR', repo: null }, { name: 'PokeCamp', repo: null }, { name: DEMAKE, base: 'main', ...bad }] });
+    await f.drive();
+    nothingToMerge(f);
+    assert.ok(!f.isDone());
+    assert.equal((await f.unmergedMails()).length, 1);
+    assert.match(f.bossText(), new RegExp(A));
+    assert.match(f.bossText(), /absolute|"repo"/i);
+  });
+}
+
 test('T6c project with no base: held, the mail says to add a base', async (t) => {
   const f = await floor(t, { entryBase: null });
   await f.drive();
@@ -423,10 +446,13 @@ test('T6h accept on a card that is already done is a no-op: no mail, stays done'
   f.bossPatch({ status: 'done', result: 'closed by hand' });
   await f.until(() => f.isDone(), 'the Boss close');
   const before = (await f.unmergedMails()).length;
+  const fields = () => JSON.stringify({ coverage: f.card().coverage, tokens: f.card().tokens, reviewPassed: f.card().reviewPassed });
+  const was = fields();
   f.reaccept();
   await sleep(500);
   assert.equal((await f.unmergedMails()).length, before);
   assert.ok(f.isDone());
+  assert.equal(fields(), was, 'an accept on a closed card writes no coverage, tokens or reviewPassed');
 });
 
 test('T6k restart: the hold persists in tasks.json and the same accept after a restart mails nothing new', async (t) => {
@@ -562,6 +588,16 @@ test('T8a base edited between accept and replay: held "changed since review", ta
   assert.match(heldText(f), /changed since review/i);
 });
 
+test('T8d repo path now a symlink to the same repo: the replay merges and closes, not held "changed since review"', async (t) => {
+  const f = await accepted(t);
+  const link = path.join(f.tmp, 'repo-link');
+  fs.symlinkSync(f.repo, link);
+  f.writeProjects(f.entriesFor(link));
+  f.release();
+  await f.until(() => f.isDone(), 'the replay to close the card', 30000);
+  assert.equal(f.tip('main'), f.reviewed);
+});
+
 test('T8b repo path edited between accept and replay: held, nothing merged', async (t) => {
   const f = await accepted(t);
   const other = path.join(f.tmp, 'other-repo');
@@ -613,7 +649,8 @@ test('T8f branch moved after the accept: the unreviewed commit never reaches mai
   assert.ok(!f.onBase(moved), 'the unreviewed head is not on main');
   const main = f.tip('main');
   const mergedReviewed = main === f.reviewed;
-  assert.ok(mergedReviewed || (!f.isDone() && /moved since review/i.test(heldText(f))), 'main == reviewed head, or held "branch moved since review"');
+  const reReviewed = !f.isDone() && !!f.openReview() && f.openReview().reviewOf.head === moved;
+  assert.ok(mergedReviewed || reReviewed || (!f.isDone() && /moved since review/i.test(heldText(f))), 'main == reviewed head, a new review card for the moved head, or held "branch moved since review"');
 });
 
 test('T8g branch deleted after the accept: held "branch gone since review", main unchanged', async (t) => {

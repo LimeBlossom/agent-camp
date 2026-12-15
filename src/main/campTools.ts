@@ -29,7 +29,7 @@ import { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT, openCardsFor, validateArchiveRe
 import { CLEAR_PIN_ACT, validateClearPinRequest } from '../shared/agentClearPin';
 import { CREDITS_CARD_MODES, RUN_CREDITS_CARD_ACT, validateCreditsCardRunRequest } from '../shared/creditsCardRun';
 import { stalledAgents } from './standupGate';
-import { computeWaitingOn } from '../shared/waitingOn';
+import { cardColumnsOf, computeWaitingOn, waitLabel } from '../shared/waitingOn';
 import { liveTimings } from './timings';
 import { pushTarget } from './pushTarget';
 import { BOSS_PUSH_ACT, validateBossPush } from './bossPush';
@@ -232,7 +232,7 @@ export const CAMP_MCP_TOOLS: McpToolDefinition[] = [
         approvalRequired: APPROVAL_REQUIRED_SCHEMA,
         dependsOn: { type: 'array', items: { type: 'string' }, description: 'Ids of existing cards this card waits on; it does not start until they are done' },
         id: { type: 'string', description: 'Custom task ID' },
-        fromProposal: { type: 'string', description: "The proposalFile field of a Card proposal mail (also named in its body); a backlog proposal cannot be shelved by the Boss (Lime owns the Backlog): Camp refuses a create with backloggedAt, so create the card now, ask Lime, and patch backloggedAt with backlogQuote once he says backlog" },
+        fromProposal: { type: 'string', description: "The proposalFile field of a Card proposal mail (also named in its body). It never shelves the card: only Lime puts a card in the Backlog, through backloggedAt with backlogQuote once he says backlog on the card" },
         fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the work may touch; merge refuses changes outside them' },
         status: { type: 'string', enum: [...CREATE_STATUSES], description: 'todo (default; wakes the assignee unless waiting on dependsOn/humanQA/backlog), doing, or done' },
         question_md: { type: 'string', description: 'A decision for Lime, asked on the new card (same rules as ask_lime question_md); the card is born blocked until he answers' },
@@ -267,6 +267,7 @@ export const CAMP_MCP_TOOLS: McpToolDefinition[] = [
         needs: { type: ['array', 'null'], items: { type: 'string', enum: ['unity', 'network'] }, description: 'Capabilities the work needs: "unity" (Unity batch runs through the broker), "network" (Codex sandbox network). The assignee gets them while the card is open; null clears' },
         dirtyWorktreeResolution: { type: ['string', 'null'], enum: ['keep', 'discard', null] },
         designRows: { type: 'array', items: { type: 'string' }, description: 'Narrow a passed design: the test names of the rows to keep' },
+        writingLoadAccept: { type: 'boolean', enum: [true], description: 'Accept the commits held as "game-writing load could not be verified"; the merge resumes' },
         steps: STEPS_SCHEMA,
         tests: TESTS_SCHEMA,
         lane: LANE_SCHEMA,
@@ -900,7 +901,7 @@ export interface CreateCardOptions {
   lane?: unknown;
   approvalRequired?: unknown;
   bugFix?: unknown;
-  /** Proposal file the card comes from; a backlog proposal shelves the card. */
+  /** Proposal file the card comes from; never shelves the card (an old backlog proposal is refused). */
   fromProposal?: string;
   /** todo or blocked; an ask makes it blocked. */
   status?: string;
@@ -1084,7 +1085,7 @@ export function createCard(typed: CreateCardOptions): CreateCardResult {
     const now = new Date();
     const key = proposalTitleKey(opts.title);
     const open = openBacklogProposals(root, now).find((p) => proposalTitleKey(p.title) === key);
-    if (open) return { ok: false, error: `a backlog proposal with this title is waiting: ${open.file}. Pass fromProposal "${open.file}" to shelve this card, or change the title.` };
+    if (open) return { ok: false, error: `a backlog proposal with this title is waiting: ${open.file}. ${BACKLOG_PROPOSAL_REFUSAL}` };
   }
   const createPayload = { to: 'harness', act: 'task-create', receiptId: newReceiptId(), body };
   const outboxPath = writeOutbox(opts.outboxDir ?? '', `create-${body.id ?? 'card'}`, createPayload, opts.writeFileFn);
@@ -1557,6 +1558,10 @@ export function whoLookup(opts: { hiveRoot?: string; agent: string }): WhoResult
   return { ok: true, line: parts.join(' | ') };
 }
 
+/** A board this small is listed card by card; a bigger one is summarised by column with only doing and blocked cards named. */
+const FLOOR_LIST_ALL_MAX = 30;
+const FLOOR_LIST_CAP = 60;
+
 export function floorSummary(opts: FloorOptions): FloorResult {
   const hiveRoot = opts.hiveRoot || process.env.HIVE_ROOT || '';
   let fleetAgents: Array<Record<string, unknown>> = [];
@@ -1618,17 +1623,30 @@ export function floorSummary(opts: FloorOptions): FloorResult {
   }
 
   lines.push('', `OPEN CARDS (${openTasks.length}):`);
+  const columnOf = cardColumnsOf(allTasks);
+  const counts: Record<string, number> = {};
+  const cardLines: Array<{ column: string; line: string }> = [];
   for (const t of openTasks) {
     const id = String(t.id ?? '');
-    const rawStatus = String(t.status ?? 'todo');
-    const waits = computeWaitingOn(t, allTasks);
-    const status = (rawStatus === 'blocked' || waits.length > 0)
-      ? (waits.length === 0 ? 'blocked, no wait' : 'blocked')
-      : rawStatus;
+    const column = columnOf(t);
+    counts[column] = (counts[column] ?? 0) + 1;
+    let status: string = column;
+    if (column === 'blocked') {
+      const waits = computeWaitingOn(t, allTasks);
+      status = waits.length === 0 ? 'blocked, no wait' : `blocked on ${waits.slice(0, 3).map(waitLabel).join(', ')}${waits.length > 3 ? `, +${waits.length - 3}` : ''}`;
+    }
     const project = String(t.project ?? 'NoProject');
     const assignee = String(t.assignee || (t.assignment === 'pool' ? 'Pool' : 'unassigned'));
     const title = String(t.title ?? '');
-    lines.push(`- [${id}] ${status} (${assignee}) [${project}] ${title}`);
+    cardLines.push({ column, line: `- [${id}] ${status} (${assignee}) [${project}] ${title}` });
+  }
+  if (cardLines.length <= FLOOR_LIST_ALL_MAX) {
+    for (const c of cardLines) lines.push(c.line);
+  } else {
+    lines.push(`By column: ${Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ')}. Listed: doing and blocked cards only (read a card with hive-card).`);
+    const shown = cardLines.filter((c) => c.column === 'doing' || c.column === 'blocked');
+    for (const c of shown.slice(0, FLOOR_LIST_CAP)) lines.push(c.line);
+    if (shown.length > FLOOR_LIST_CAP) lines.push(`... ${shown.length - FLOOR_LIST_CAP} more doing/blocked cards not listed`);
   }
 
   return {

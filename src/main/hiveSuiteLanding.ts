@@ -3,11 +3,13 @@
 // merge has landed or been declined, a covered done that misses its verdict says why, and a green done accepted by its
 // reviewer at the same head merges on its saved green evidence instead of running a second suite from the back of the queue.
 import { existsSync } from 'node:fs';
+import { cardOwner } from '../shared/settleHandoff';
 import { join } from 'node:path';
 import type { HiveManager } from './hive';
 import { CAMP_SUITE_SEQ_KEPT, type HiveTask } from './hiveTypes';
 import { defaultGit, type QueuedCampSuite } from './harnessFfMerge';
 import { chainGtCandidate, gtTreeOf } from './gtMergeSuite';
+import { GitReadPending } from './asyncGitReads';
 
 export type SuiteLandingOutcome = 'merged' | 'declined' | 'failed' | 'held-for-boss' | 'reviewer' | 'review-deferred' | 'requeued' | 'gate-held' | 'gate-dropped' | 'infra-unknown' | 'file-gone';
 export interface SuiteLandingCtx { gtLane: boolean; repo: string; target: string; branch: string; cardId?: string; head: string }
@@ -25,6 +27,15 @@ const TERMINAL: ReadonlySet<SuiteLandingOutcome> = new Set(['merged', 'declined'
 const tierOf = (card: HiveTask | null | undefined): string => (card?.escalation ? JSON.stringify(card.escalation) : '');
 const laneName = (gtLane: boolean): 'gt' | 'camp' => (gtLane ? 'gt' : 'camp');
 const isHeadRow = (v: unknown): v is GreenHeadRow => !!v && typeof v === 'object' && typeof (v as GreenHeadRow).candidate === 'string' && typeof (v as GreenHeadRow).branch === 'string';
+
+/** How stale a review hold's branch-head read may be on the routeOnce sweep. */
+const REVIEW_HOLD_HEAD_READ_MS = 15_000;
+
+/** True when a replayed done's branch has saved-green head rows: a file read, no git, so the router may ask. */
+export function hasSavedGreenHeadRows(hive: HiveManager, plan: QueuedCampSuite, cardId: string | undefined): boolean {
+  const rows = hive.loadSavedGreenSuites() as Record<string, unknown>;
+  return Object.entries(rows).some(([key, v]) => isHeadRow(v) && v.branch === plan.branch && key.startsWith(`${plan.repo}\0`) && (!cardId || !v.cardId || v.cardId === cardId));
+}
 
 function gitOf(hive: HiveManager): typeof defaultGit { return hive.ffMergeDeps?.git ?? defaultGit; }
 function tipOf(hive: HiveManager, repo: string, ref: string): string {
@@ -51,7 +62,8 @@ export function suiteLandingWait(this: HiveManager, full: string, ctx: SuiteLand
 }
 
 /** The done's routing answered: release (or move to a review hold) its lane wait, and keep or drop its queue state. */
-export function settleSuiteLanding(this: HiveManager, full: string, outcome: SuiteLandingOutcome): void {
+/** `newHead`: the head a re-queue's next job tests (its instruction's candidate); the router path runs no git (card 3045). */
+export function settleSuiteLanding(this: HiveManager, full: string, outcome: SuiteLandingOutcome, newHead?: string): void {
   const wait = this.suiteLandingWaits.get(full);
   const ctx = wait?.ctx ?? this.suiteLandingCtx.get(full);
   if (wait) { clearTimeout(wait.timer); this.suiteLandingWaits.delete(full); }
@@ -64,10 +76,11 @@ export function settleSuiteLanding(this: HiveManager, full: string, outcome: Sui
       const tracked = this.queuedBranchCards.get(`${ctx.cardId}\0${ctx.branch}`);
       if (tracked) tracked.inReview = true;
     } else {
-      // Re-queued, gate-held or infra retry: the job may have rebased the branch, so its queue place follows the head it left.
+      // Re-queued: the job may have rebased the branch, so its queue place follows the head the next job tests.
+      // Gate-held and infra retries name no new head and keep the recorded one.
       const seqKey = `${ctx.repo}\0${ctx.target}\0${ctx.branch}`;
       const seq = this.campSuiteSeqByBranch.get(seqKey);
-      const tip = seq && seq.cardId === ctx.cardId ? tipOf(this, ctx.repo, ctx.branch) : '';
+      const tip = seq && seq.cardId === ctx.cardId ? newHead ?? '' : '';
       if (seq && tip && tip !== seq.head) {
         // The batch expectation follows the job's own rebase too: only a worker's new head reads as head-moved.
         const expected = this.gtBatchExpect.get(`${laneName(ctx.gtLane)}\0${ctx.repo}\0${ctx.branch}`);
@@ -161,7 +174,7 @@ export function noteSuiteQueued(this: HiveManager, plan: QueuedCampSuite, cardId
     const cardKey = `${cardId}\0${plan.branch}`;
     if (card && card.status !== 'done') {
       const was = this.queuedBranchCards.get(cardKey);
-      this.queuedBranchCards.set(cardKey, { cardId, branch: plan.branch, repo: plan.repo, target: plan.target, assignee: card.assignee ?? undefined, tier: tierOf(card), ...(was?.inReview ? { inReview: true } : {}) });
+      this.queuedBranchCards.set(cardKey, { cardId, branch: plan.branch, repo: plan.repo, target: plan.target, assignee: cardOwner(card) || undefined, tier: tierOf(card), ...(was?.inReview ? { inReview: true } : {}) });
     }
     if (this.batchReviewHolds.has(cardKey)) {
       const lane = this.batchLandingOrder.get(gtLane) ?? [];
@@ -202,7 +215,7 @@ export function savedGreenHead(this: HiveManager, plan: QueuedCampSuite, cardId:
 export function greenHeadRow(this: HiveManager, evidence: { repo: string; base: string; candidate: string; rebasedFrom?: string }, branch: string, cardId: string | undefined, line: string): [string, GreenHeadRow] {
   const card = cardId ? this.cardRecord(cardId) as HiveTask | null : null;
   const head = evidence.rebasedFrom ?? evidence.candidate;
-  return [`${evidence.repo}\0${evidence.base}\0${head}`, { line, at: new Date().toISOString(), candidate: evidence.candidate, branch, ...(cardId ? { cardId } : {}), ...(card?.assignee ? { assignee: card.assignee } : {}), tier: tierOf(card) }];
+  return [`${evidence.repo}\0${evidence.base}\0${head}`, { line, at: new Date().toISOString(), candidate: evidence.candidate, branch, ...(cardId ? { cardId } : {}), ...(card && cardOwner(card) ? { assignee: cardOwner(card) } : {}), tier: tierOf(card) }];
 }
 
 /** Why a done its batch covered missed its cached verdict: head-moved, head-not-merged, base-moved or tree-mismatch. */
@@ -235,16 +248,24 @@ export function sweepSuiteQueueState(this: HiveManager): void {
   }
   for (const [key, t] of tracked) {
     const card = byId.get(t.cardId);
-    let reason: string | undefined = !card || card.status === 'done' ? 'closed' : (card.assignee ?? undefined) !== t.assignee ? 'reassigned' : tierOf(card) !== t.tier ? 'escalated' : undefined;
+    let reason: string | undefined = !card || card.status === 'done' ? 'closed' : (cardOwner(card) || undefined) !== t.assignee ? 'reassigned' : tierOf(card) !== t.tier ? 'escalated' : undefined;
     if (!reason && card && (t.inReview || this.batchReviewHolds.has(key))) {
       const reviews = ledger.filter((r) => r?.reviewOf?.card === t.cardId);
-      const accepted = !!card.reviewPassed || this.replayedReviewDones.has(t.cardId) || (!!card.assignee && !!this.root() && existsSync(join(this.root() as string, 'agents', card.assignee, 'outbox', `review-accepted-${t.cardId}.json`)));
+      const accepted = !!card.reviewPassed || this.replayedReviewDones.has(t.cardId) || (!!cardOwner(card) && !!this.root() && existsSync(join(this.root() as string, 'agents', cardOwner(card), 'outbox', `review-accepted-${t.cardId}.json`)));
       if (reviews.length && reviews.every((r) => r.status === 'done') && !accepted) reason = 'review-closed';
     }
     if (reason) this.clearBranchQueueState(t.branch, t.cardId, reason);
   }
+  // The sweep runs on every routeOnce: branch heads come from async reads (card 3045), a read in flight answers on a later pass.
+  const notBefore = Date.now() - REVIEW_HOLD_HEAD_READ_MS;
   for (const [key, hold] of [...this.batchReviewHolds]) {
-    const tip = tipOf(this, hold.repo, hold.branch);
+    let tip = '';
+    try {
+      const r = this.gitReads.read(hold.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${hold.branch}^{commit}`], notBefore, false);
+      tip = r.status === 0 ? r.stdout.trim() : '';
+    } catch (e) {
+      if (!(e instanceof GitReadPending)) throw e;
+    }
     if (tip && tip !== hold.head) this.releaseReviewHold(key, 'head-moved');
   }
 }

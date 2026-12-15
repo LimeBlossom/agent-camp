@@ -16,7 +16,7 @@
  * they are deliberately NOT built in v1.
  */
 import Database from 'better-sqlite3';
-import { app } from 'electron';
+import { app } from './electronBridge';
 import { join } from 'node:path';
 
 /** A captured user prompt, as returned to the renderer (camelCase columns). */

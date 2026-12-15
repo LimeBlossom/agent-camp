@@ -2,7 +2,8 @@
 import { agentStamp } from './agentTime';
 import { setMergeEvalEntry } from './mergeEvalHost';
 import { installProbeQuitKill } from './mcpProbe';
-import { app, powerMonitor, BrowserWindow, globalShortcut } from 'electron';
+import { app, powerMonitor, BrowserWindow, globalShortcut, inHiveHost, campPid } from './electronBridge';
+import { hostInitSnapshot } from './hostElectron';
 import { registerDesktopMode } from './desktop';
 import { HeldStarts } from './spawnGate';
 import { ToolCallTracker, SpawnTracker, RestartPending } from './restartPending';
@@ -63,7 +64,8 @@ export function installBoot(): void {
   LAUNCH_WORKSPACE_ROOT = process.env.MD_WORKSPACE_ROOT;
   isDev = !!process.env.ELECTRON_RENDERER_URL;
 
-  registerDesktopMode({ rendererUrl: isDev ? process.env.ELECTRON_RENDERER_URL : undefined });
+  // Desktop-mode windows live in main (mainShell.ts installs them in host mode).
+  if (!inHiveHost) registerDesktopMode({ rendererUrl: isDev ? process.env.ELECTRON_RENDERER_URL : undefined });
 
   // Keep the main process alive on an unexpected throw/rejection. The harness is a
   // multi-agent supervisor — a single stray throw (e.g. node-pty's ConPTY console
@@ -238,6 +240,8 @@ export function installBoot(): void {
   hive.setExplorer((card, cwd) => exploreCard({ card, cwd, run: runHelperCommand }));
 }
 export let isDev!: boolean;
+/** Host mode: main's shell runs no installBoot but its windows still need the dev renderer URL. */
+export function setBootDev(): void { isDev = !!process.env.ELECTRON_RENDERER_URL; }
 
 export let ptyManager!: PtyManager;
 export const POOL_STARTUP_OBSERVATION_MS = 60_000;
@@ -296,11 +300,9 @@ export const sessionWork = (agentId: string, cardId?: string): ControlWork =>
 // over loopback OTLP/JSON and exposes the locked usage-provider seam. resolveCwd
 // lets the transcript fallback find an agent's cwd from the hive registry.
 export let telemetry!: TelemetryCollector;
-// Usage provider (Seam 1) — the INTEGRATION swap: Oscar's telemetry collector (#7)
-// IS the provider, replacing Lane A's interim StubUsageProvider. Same
-// getAgentUsage(agentId) pull seam, so the breaker + cost ledger consumers are
-// untouched; telemetry has a transcript fallback built in, so it works before any
-// live OTel arrives.
+// Usage provider (Seam 1): the telemetry collector is the provider behind the
+// getAgentUsage(agentId) pull seam the breaker and cost ledger consume. Its
+// transcript fallback covers an agent before any live OTel arrives.
 export let usageProvider!: UsageProvider;
 // Circuit breaker (Lane A #6.6b) — the REAL policy (replaces Lane C's interim
 // glue). POLICY only; the heartbeat beat feeds it signals (via usageProvider) +
@@ -316,12 +318,16 @@ export let roster!: RosterStore;
 export let configWatcher: { close: () => void } | null = null;
 export let rosterWatcher: { close: () => void } | null = null;
 export let watchedRosterHome: string | null = null;
+let rosterChangedHook: (() => void) | null = null;
+/** Hive host: push the roster to main's cache on every change (hiveInstall.ts). */
+export function setRosterChangedHook(fn: (() => void) | null): void { rosterChangedHook = fn; }
 export function watchRosterHome(): void {
   const home = readConfig().harnessHome;
   if (home === watchedRosterHome && rosterWatcher) return;
   rosterWatcher?.close();
   watchedRosterHome = home;
   rosterWatcher = home ? startRosterWatcher(home, (event) => {
+    try { rosterChangedHook?.(); } catch (e) { console.error('[roster] changed hook', e); }
     for (const w of allWindows) {
       if (!w.isDestroyed() && !w.webContents.isDestroyed()) w.webContents.send('roster:changed', event);
     }
@@ -498,7 +504,8 @@ export function installBoot2(): void {
     // `autoUpdate` config flag). Download-in-background + restart-to-apply toast;
     // never restarts on its own. Falls back to a notify-only releases/latest
     // check where native updating isn't possible (win-portable, dev-ish builds).
-    initAutoUpdater(() => liveWebContents());
+    // The updater and its IPC live in main (mainShell.ts installs them in host mode).
+    if (!inHiveHost) initAutoUpdater(() => liveWebContents());
     initClaudeLimits();
     readCodexLimits = initCodexLimits(() => hive.root(), (e) => { try { hive.appendLog(e); } catch { /* best-effort */ } });
     readAgyQuota = initAgyQuota(() => [readConfig().harnessHome, hive.root()], (e) => {
@@ -508,7 +515,7 @@ export function installBoot2(): void {
     // Bootstrap the hive (if harnessHome is configured) and start the message router.
     bootstrapHiveServices();
     if (process.platform === 'linux' && app.isPackaged) {
-      try { watchExternalRestart(externalRestartPath, process.pid, quitForExternalRestart); }
+      try { watchExternalRestart(externalRestartPath, campPid, (request) => { void quitForExternalRestart(request); }); }
       catch (error) { console.error('[camp-restart] watch:', error); }
       if (externalRestartQuitting) return;
     }
@@ -533,14 +540,21 @@ export function installBoot2(): void {
     powerMonitor.on('lock-screen', () => { lastSuspendAt = Date.now(); console.log('[power] lock-screen'); });
     // Multi-window floors (opt-in): install the menu carrying "New Floor". When
     // off, the app keeps Electron's default menu — zero behavior change.
-    if (readConfig().multiWindow) installAppMenu();
-    const firstWindow = createWindow();
-    if (externalStartupToken && hive.enabled()) {
-      logCampStartup(undefined, firstWindow.getNativeWindowHandle().readUInt32LE());
+    if (inHiveHost) {
+      // Hive host: main made the menu and the first window before it started this process.
+      const handle = hostInitSnapshot().firstWindowHandle;
+      if (externalStartupToken && hive.enabled() && typeof handle === 'number') logCampStartup(undefined, handle);
+      if (campStartupRestart && hive.enabled()) logCampStartup(campStartupRestart);
+    } else {
+      if (readConfig().multiWindow) installAppMenu();
+      const firstWindow = createWindow();
+      if (externalStartupToken && hive.enabled()) {
+        logCampStartup(undefined, firstWindow.getNativeWindowHandle().readUInt32LE());
+      }
+      if (campStartupRestart) firstWindow.once('ready-to-show', () => {
+        if (hive.enabled()) logCampStartup(campStartupRestart);
+      });
     }
-    if (campStartupRestart) firstWindow.once('ready-to-show', () => {
-      if (hive.enabled()) logCampStartup(campStartupRestart);
-    });
     // Auto-start the Slack webhook server when configured. Best-effort: a tunnel
     // failure (offline) is logged, not fatal. The tunnel URL is ephemeral and
     // changes per restart, so the user re-pastes it via Settings → Start.
@@ -560,14 +574,15 @@ export function installBoot2(): void {
         else console.log('[webhook] listening', r.url ? `(tunnel: ${r.url})` : '(no tunnel)');
       });
     }
-    app.on('activate', () => {
+    if (!inHiveHost) app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) createWindow();
     });
   });
 
   // before-quit covers Cmd-Q / dock-quit; the per-window close handler covers
   // the red close button. Both routes hit the same warning UX.
-  app.on('before-quit', (e) => {
+  // Hive host: main's shell runs this check against the host's pushed PTY count.
+  if (!inHiveHost) app.on('before-quit', (e) => {
     if (allowQuit) return;
     const count = ptyManager.list().length;
     if (count === 0) return;
@@ -582,8 +597,10 @@ export function installBoot2(): void {
   // hung until SIGKILL and every agent outlived it. A handler set once ready replaces Chromium's
   // (one set earlier never fires). once: a second signal still exits if teardown hangs.
   app.whenReady().then(() => {
-    for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(sig, () => teardownAndQuit());
+    for (const sig of ['SIGTERM', 'SIGINT', 'SIGHUP'] as const) process.once(sig, () => teardownAndQuit('signal'));
   });
+  // Hive host: main forwards the signal it got (mainShell.ts).
+  if (inHiveHost) (app as unknown as { on(ev: string, fn: () => void): void }).on('camp-signal', () => teardownAndQuit('signal'));
 
   // Every window loads the config once at start-up, so tell them all when a
   // setting is saved — a floor left out would keep showing what it opened with.
@@ -600,7 +617,7 @@ export function installBoot2(): void {
       // Full teardown, not a bare killAll: this path must also stop the proxy
       // sidecars and helper servers — on Windows a child is NOT killed when its
       // parent exits, so anything skipped here outlives the app.
-      teardownAndQuit();
+      teardownAndQuit('window-all-closed');
     }
   });
 

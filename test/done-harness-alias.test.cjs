@@ -6,15 +6,12 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
+const { memoryHive } = require('../test-support/memory-hive.cjs');
 
 const { BOSS_MAIL_ALIASES, isBossMailTarget } = loadTs('src/main/bossMail.ts');
 const { AUTO_BLOCK_NOTE } = loadTs('src/main/doneAutoBlock.ts');
-const { HiveManager } = loadTs('src/main/hive.ts');
 
 const T_SAME = { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'worker', reason: 'no change in wakes' };
 const camp = (over = {}) => ({ id: 'camp-1', title: 'T', assignee: 'w1', status: 'doing', project: 'PokeCamp', brief: 'did it', steps: [{ title: 'work', kind: 'code' }], ...over });
@@ -27,14 +24,13 @@ test('one source of truth: harness is a Boss alias and every Boss name is a Boss
 });
 
 test('through the outbox: a done to harness with no tokens is refused, as a done to boss is', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-harness-refuse-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
+  const mh = memoryHive();
+  const { hive, home } = mh;
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks([camp()]);
   const out = path.join(home, 'hive', 'agents', 'w1', 'outbox');
-  fs.writeFileSync(path.join(out, 'a-done.json'), JSON.stringify(done('harness')));
+  mh.store.writeText(path.join(out, 'a-done.json'), JSON.stringify(done('harness')));
   hive.routeOnce();
   const c = hive.tasks().tasks.find((x) => x.id === 'camp-1');
   assert.equal(c.status, 'doing', 'not set awaiting merge');
@@ -47,15 +43,14 @@ test('through the outbox: a done to harness with no tokens is refused, as a done
 });
 
 test('through the outbox: a done to harness after tokens are patched takes the same park path as a done to boss', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-harness-ok-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
+  const mh = memoryHive();
+  const { hive, home } = mh;
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks([camp()]);
   const out = path.join(home, 'hive', 'agents', 'w1', 'outbox');
-  fs.writeFileSync(path.join(out, 'a-tokens.json'), JSON.stringify({ to: 'harness', act: 'task-patch', body: { id: 'camp-1', tokens: T_SAME } }));
-  fs.writeFileSync(path.join(out, 'b-done.json'), JSON.stringify(done('harness')));
+  mh.store.writeText(path.join(out, 'a-tokens.json'), JSON.stringify({ to: 'harness', act: 'task-patch', body: { id: 'camp-1', tokens: T_SAME } }));
+  mh.store.writeText(path.join(out, 'b-done.json'), JSON.stringify(done('harness')));
   hive.routeOnce();
   const c = hive.tasks().tasks.find((x) => x.id === 'camp-1');
   assert.ok(c.review);

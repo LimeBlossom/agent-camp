@@ -5,7 +5,7 @@
 // of one design row (design rev 9).
 //
 // Contract these tests pin (the implement step adds it):
-// - queueCampSuite(plan, isCurrent, onResult, workerIdle, meta, prior, onGateFailure): meta may carry {cardId, full,
+// - queueCampSuite(plan, isCurrent, onResult, workerIdle, meta, onGateFailure): meta may carry {cardId, full,
 //   replay}. onResult may return a promise; run() holds its lane on it (as holdSuiteLaneFor does) so the next job does
 //   not read the target until it settles.
 // - suiteLandingWait(full, ctx) -> Promise, ctx {gtLane, repo, target, branch, cardId, head}; suiteLandingWaits: Map.
@@ -122,7 +122,8 @@ function floor(t, branches, opts = {}) {
       git(repo, 'update-ref', 'refs/heads/master', results[b].candidate);
       hive.settleSuiteLanding(full, 'merged');
     },
-    settle(b, outcome, full = fulls[b]) { hive.settleSuiteLanding(full, outcome); },
+    /** A re-queue names the head its next job tests (the router passes the instruction's candidate, card 3045). */
+    settle(b, outcome, full = fulls[b]) { hive.settleSuiteLanding(full, outcome, outcome === 'requeued' ? f.tip(b) : undefined); },
     cards() { return JSON.parse(fs.readFileSync(tasksFile, 'utf8')).tasks; },
     patchCard(id, patch) {
       const tasks = f.cards().map((c) => (c.id === id ? { ...c, ...patch } : c));
@@ -278,6 +279,27 @@ test('second wait for the same done settles the first', async (t) => {
   f.hive.settleSuiteLanding('/o/done.json', 'merged');
 });
 
+test('merge child settling after the expiry released the lane is a no-op', async (t) => {
+  const f = floor(t, []);
+  f.hive.campSuiteJobBoundMs = 60;
+  const mk = (b) => ({ gtLane: false, repo: f.repo, target: 'master', branch: b, cardId: 'card-' + b, head: 'h' });
+  const race = (p) => Promise.race([p.then(() => 'settled'), sleep(300).then(() => 'pending')]);
+  const first = f.hive.suiteLandingWait('/o/first.json', mk('w/x'));
+  assert.equal(await race(first), 'settled');
+  assert.equal(f.kinds('suite-lane-hold-expired').length, 1);
+  // A newer wait for another done opens after the expiry; the late settle of the first must not touch it.
+  f.hive.campSuiteJobBoundMs = 600000;
+  const newer = f.hive.suiteLandingWait('/o/newer.json', mk('w/y'));
+  f.hive.settleSuiteLanding('/o/first.json', 'reviewer');
+  f.hive.settleSuiteLanding('/o/first.json', 'merged');
+  assert.equal(f.hive.suiteLandingWaits.has('/o/newer.json'), true, 'newer wait stays held');
+  assert.equal(f.kinds('suite-lane-hold-expired').length, 1, 'no second expiry log');
+  assert.equal(f.kinds('suite-lane-review-hold').length, 0, 'no review hold from a late settle');
+  assert.equal(f.hive.suiteLandingWaits.has('/o/first.json'), false);
+  f.hive.settleSuiteLanding('/o/newer.json', 'merged');
+  assert.equal(await race(newer), 'settled');
+});
+
 test('restarted Camp starts with no lane hold', async (t) => {
   const f = await batchOfThree(t);
   const g = f.restart();
@@ -403,7 +425,7 @@ test('accept at a new tip releases the review hold', async (t) => {
   const f = await reviewHeld(t);
   f.commitOn('w/a', 'fix.txt');
   f.queue('w/a', { replay: true });
-  await until(() => f.kinds('suite-lane-review-hold-released').length === 1);
+  await until(() => f.kinds('suite-lane-review-hold-released').length === 1 && f.queuedAt('w/a').length === 2);
   assert.deepEqual(f.queuedAt('w/a'), [1, 1], 'the replay keeps its earlier place');
 });
 
@@ -669,6 +691,8 @@ test('review replay keeps its earlier place', async (t) => {
   f.settle('w/a', 'reviewer');
   f.commitOn('w/a', 'review-fix.txt');
   f.queue('w/a', { replay: true });
+  // The saved-green check runs after the routing pass (card 3045): the replay queues once it answers.
+  await until(() => f.queuedAt('w/a').length === 2);
   assert.deepEqual(f.queuedAt('w/a'), [1, 1]);
 });
 

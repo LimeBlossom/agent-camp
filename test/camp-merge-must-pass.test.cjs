@@ -7,10 +7,27 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 
-const { suiteRegressions, MUST_PASS_TEST_FILES } = loadTs('src/main/campMergeSuite.ts');
+const { suiteRegressions, failureSignature, MUST_PASS_TEST_FILES } = loadTs('src/main/campMergeSuite.ts');
 
-const fail = (file, name, { mustPass = false } = {}) => ({
-  key: JSON.stringify([file, [name]]), label: `${file}: ${name}`, comparable: true, mustPass
+const fail = (file, name, { mustPass = false, message } = {}) => ({
+  key: JSON.stringify([file, [name]]), label: `${file}: ${name}`, comparable: true, mustPass, ...(message ? { message } : {})
+});
+
+test('a test red on the target with a different error is a regression', () => {
+  const base = [fail('test/other.test.cjs', 'x', { message: 'Expected values to be strictly equal: 3 !== 4' })];
+  const cand = [fail('test/other.test.cjs', 'x', { message: "Cannot read properties of undefined (reading 'tip')" })];
+  assert.equal(suiteRegressions(cand, base).length, 1);
+});
+
+test('a test red on the target with the same error is excused, whatever paths, shas and counts differ', () => {
+  const base = [fail('test/other.test.cjs', 'x', { message: 'ENOENT /tmp/camp-a1/tree/x.json at 9f3c2e1aa after 12 ms' })];
+  const cand = [fail('test/other.test.cjs', 'x', { message: 'ENOENT /tmp/camp-b7/tree/x.json at 0d41be7cc after 340 ms' })];
+  assert.deepEqual(suiteRegressions(cand, base), []);
+});
+
+test('a side with no message falls back to the test name', () => {
+  assert.deepEqual(suiteRegressions([fail('test/other.test.cjs', 'x', { message: 'boom' })], [fail('test/other.test.cjs', 'x')]), []);
+  assert.equal(failureSignature(undefined), undefined);
 });
 
 test('a failure the target already has is excused', () => {

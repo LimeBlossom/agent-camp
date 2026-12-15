@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { readFileSync } = require('node:fs');
+const { readFileSync } = require('../test-support/repo-read.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
 
 const modal = readFileSync('src/renderer/src/components/AddAgentModal.tsx', 'utf8');

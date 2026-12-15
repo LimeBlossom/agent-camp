@@ -28,7 +28,7 @@ export interface FfMergeInput {
   wakeCardIds: readonly string[];
 }
 export interface FfMergeEval { result: HarnessFfMergeOutcome | null; land: LandCall[] }
-export interface PrepareSuiteInput { plan: QueuedCampSuite; workerIdle?: boolean; prior?: CampSuiteEvidence }
+export interface PrepareSuiteInput { plan: QueuedCampSuite; workerIdle?: boolean }
 
 export type MergeEvalRequest =
   | { id: number; op: 'ffMerge'; input: FfMergeInput }

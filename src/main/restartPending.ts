@@ -100,7 +100,7 @@ export interface FloorWork {
   maintenance: string[];
 }
 
-interface Card { id?: unknown; status?: unknown; assignee?: unknown; humanQA?: unknown; backloggedAt?: unknown }
+interface Card { id?: unknown; status?: unknown; assignee?: unknown; humanQA?: unknown; backloggedAt?: unknown; verifying?: unknown }
 
 function durationText(ms: number): string {
   return ms < MS_PER_MIN ? `${Math.round(ms / MS_PER_SEC)}s` : `${Math.round(ms / MS_PER_MIN)}m`;
@@ -332,7 +332,7 @@ export class RestartPending {
         ? 'A Camp restart is already pending: cancel it before shutting Camp down.'
         : 'A Camp shutdown is already pending: cancel it before restarting Camp.' };
     }
-    const inFlight = ledger.flatMap((t) => (t && typeof t.id === 'string' && !isBacklogged(t) && (t.status === 'doing' || t.status === 'blocked') ? [t.id] : []));
+    const inFlight = ledger.flatMap((t) => (t && typeof t.id === 'string' && !isBacklogged(t) && (t.status === 'doing' || t.status === 'blocked' || (t.status === 'todo' && !!t.verifying)) ? [t.id] : []));
     this.current = { since: this.now().toISOString(), by, kind, inFlight, working: work.working };
     this.publish();
     this.deps.log({ kind: 'restart-pending', by, pendingKind: kind, working: work.working.map((w) => w.agentId) });

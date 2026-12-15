@@ -228,6 +228,36 @@ test('a timed-out exploration killed before any output still writes a timed-out 
   });
 });
 
+test('a timed-out exploration through withExploration ledgers its spend and notes the failure', async () => {
+  await withHome(async (home) => {
+    const hive = new HiveManager(() => home);
+    await hive.ensureAgent({ id: 'w6', name: 'W6', provider: 'claude', cwd: home });
+    const tasksPath = path.join(home, 'hive', 'tasks.json');
+    fs.writeFileSync(tasksPath, JSON.stringify({ tasks: [{ id: 'card-t', title: 'Fix it', status: 'todo', assignee: 'w6', kind: 'research' }] }));
+    let signal;
+    hive.setExplorer((card, cwd) => exploreCard({
+      card, cwd, timeoutMs: 20,
+      run: (argv, runCwd, opts) => new Promise((resolve) => {
+        signal = opts.signal;
+        signal.addEventListener('abort', () => resolve({ code: null, stdout: resultJson('partial') }));
+      })
+    }));
+    const start = { text: 'old', input: { isGod: false, memoryPath: 'm', archivePath: 'a', memoryChars: 0, myTasksPath: 't', tasksPath: 'x', inboxDir: 'i', tasks: [{ id: 'card-t', title: 'Fix it' }], messages: [] } };
+    const out = await hive.withExploration({ id: 'w6', name: 'W6' }, start, home);
+    assert.equal(signal.aborted, true, 'the timeout aborts the helper run');
+    assert.equal(out.text, 'old');
+    const card = JSON.parse(fs.readFileSync(tasksPath, 'utf8')).tasks[0];
+    assert.ok(card.notes.includes('(1/2)') && card.notes.includes('one retry left'), card.notes);
+    await hive.flushWrites();
+    const rows = fs.readFileSync(path.join(home, 'hive', 'cost-ledger.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const row = rows.find((r) => r.card === 'card-t' && r.agent_id === 'w6');
+    assert.ok(row, JSON.stringify(rows));
+    assert.equal(row.helper, true);
+    assert.equal(row.model, HELPER_MODEL_FAST);
+    assert.equal(row.input, 120);
+  });
+});
+
 test('runHelperCommand kills the child when its signal aborts', async () => {
   const ac = new AbortController();
   const started = Date.now();

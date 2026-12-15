@@ -1,3 +1,4 @@
+import { cardOwner } from './settleHandoff';
 // Card 1485: a done whose change is small merges with no Code Reviewer card. The size is measured at done time from
 // `git diff --numstat --summary --no-renames <merge-base> <head>`, never taken from the lane chosen at creation.
 
@@ -35,6 +36,7 @@ export function parseNumstat(text: string): SizeDiff {
 export interface SizeSkipCard {
   status?: unknown;
   assignee?: unknown;
+  handedOff?: unknown;
   escalation?: unknown;
   escalationHistory?: unknown;
   sentBackHead?: unknown;
@@ -47,7 +49,8 @@ export type SizeSkipVerdict = { skip: true; lines: number; files: number } | { s
 /** Why the card itself must be reviewed whatever its diff size, or undefined. Escalation and open findings win. */
 export function sizeSkipCardRefusal(card: SizeSkipCard, ctx: SizeSkipCtx): string | undefined {
   if (card.status === 'done') return 'the card is closed';
-  if (card.assignee !== ctx.sender) return 'the card is assigned to someone else';
+  // Card 3523: the done hands the card off, which releases its assignee; its author (handedOff.by) is still the sender.
+  if (cardOwner(card) !== ctx.sender) return 'the card is assigned to someone else';
   if (card.escalation) return 'the card is escalated';
   if (Array.isArray(card.escalationHistory) && card.escalationHistory.length > 0) return 'the card was escalated before';
   if (typeof card.sentBackHead === 'string' && card.sentBackHead) return 'the card was sent back';

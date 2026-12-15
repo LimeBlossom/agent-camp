@@ -1,6 +1,7 @@
 // HiveManager: task messages (applyTaskMessage, apply*Message, patchTask, addTask).
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
 import { AGENT_CONFIG_ACT, type AgentBalancerState, type AgentModelEntry, type AgentPlacement, entryLabel, planAgentConfigMessage } from '../shared/modelBalance';
+import { cardAuthor, cardOwner } from '../shared/settleHandoff';
 import { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT, openCardsFor, validateArchiveRequest, validateUnarchiveRequest } from '../shared/agentArchive';
 import { type AgentProvider, inferAgentProvider } from '../shared/agentProvider';
 import { BACKLOG_PROPOSAL_REFUSAL, type TaskAct, type TaskPlan, bossAdditionMail, joinNote, normalizePoolEdit, planTaskMessage, taskRefusalBody, unparkPlan } from './taskPatch';
@@ -26,7 +27,6 @@ import { agentStamp } from './agentTime';
 import { branchInWorkerNamespace } from './doneCard';
 import { cardRelationError, editCardRelations } from '../shared/cardRelations';
 import { cleanupMergedWorktree } from './approvedMerge';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { hiveScratchRoot } from './workspacePaths';
 import { isBacklogged } from '../shared/backlog';
 import { isNextPriority } from '../shared/taskPriority';
@@ -199,7 +199,8 @@ export function reworkFromPatch(this: HiveManager, sender: string, act: TaskAct,
   const error = !cardId ? 'id is required' : !fixes ? 'rework needs fixes: the fix list the fresh session works from' : reworkEscalateError(cardId, rework?.escalate);
   if (error) return { ok: false, id: cardId, reason: error };
   const ledger = (this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[];
-  const assignee = ledger.find((t) => !!t && t.id === cardId)?.assignee ?? '';
+  const target = ledger.find((t) => !!t && t.id === cardId);
+  const assignee = target ? cardOwner(target) : '';
   return this.applyRework(sender, this.normalize({ to: assignee, act: 'inform', subject: `Rework ${cardId}`, body: fixes, rework: cardId, escalate: rework?.escalate } as Partial<HiveMessage>, sender));
 }
 
@@ -230,7 +231,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
   const verdictsToWrite = plan.ok && plan.kind === 'patch' ? (plan.patch.reviewVerdicts ?? (before as { reviewVerdicts?: unknown } | undefined)?.reviewVerdicts) : undefined;
   if (plan.ok && plan.kind === 'patch' && applied && isBoss && plan.patch.status === 'done' && this.root()
     && verdictsToWrite && typeof verdictsToWrite === 'object') {
-    try { writeReviewVerdicts(this.root() as string, verdictsToWrite as Record<string, unknown>); } catch (e) { this.appendLog({ kind: 'review-verdicts', from: sender, cardId: String(plan.id), ok: false, reason: (e as Error).message }); }
+    try { writeReviewVerdicts(this.root() as string, verdictsToWrite as Record<string, unknown>, this.store); } catch (e) { this.appendLog({ kind: 'review-verdicts', from: sender, cardId: String(plan.id), ok: false, reason: (e as Error).message }); }
   }
   // A worker's paperwork patch on a card whose branch already merged re-runs the close (card 2231).
   if (plan.ok && plan.kind === 'patch' && applied && !isBoss && before && before.status !== 'done' && mergesOf(before as unknown as Record<string, unknown>).length
@@ -285,15 +286,16 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
     this.appendLog({ kind: 'self-escalation-restart', agentId: sender, card: plan.id });
     this.startFresh(sender, String(plan.id), true);
   }
-  if (isBoss && plan.ok && plan.kind === 'patch' && applied && before?.status !== 'done' && plan.patch.status === 'done' && plan.patch.merge !== false && before?.merge !== false && before?.assignee) {
+  if (isBoss && plan.ok && plan.kind === 'patch' && applied && before?.status !== 'done' && plan.patch.status === 'done' && plan.patch.merge !== false && before?.merge !== false && cardAuthor(before)) {
     const openStatus = before?.status === 'doing' ? 'doing' as const : 'todo' as const;
     // The merge links this close patch adds (mergesAppend) attest where the work landed; earlier links do not.
     const priorShas = new Set(mergesOf(before as unknown as Record<string, unknown>).map((m) => m.sha));
     const closeAttestedMerges = mergesOf(plan.patch as Record<string, unknown>).filter((m) => !priorShas.has(m.sha));
-    const mergedCard = { ...before, ...(plan.patch as Partial<HiveTask>), status: openStatus, ...(closeAttestedMerges.length ? { closeAttestedMerges } : {}) };
+    const mergedCard = { ...before, ...(plan.patch as Partial<HiveTask>), assignee: (plan.patch as Partial<HiveTask>).assignee || cardAuthor(before), status: openStatus, ...(closeAttestedMerges.length ? { closeAttestedMerges } : {}) };
     const notes = (mergedCard as { notes?: unknown }).notes;
     const bodyText = [mergedCard.brief, notes, mergedCard.result].filter((v): v is string => typeof v === 'string' && v.trim().length > 0).join('\n');
-    const assignee = before.assignee;
+    // Card 3523: a handed-off card has no assignee; the close merges its author's work.
+    const assignee = cardAuthor(before);
     const cardId = plan.id;
     const msg = this.normalize({
       to: 'boss',
@@ -329,7 +331,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
     }
     if (suite && typeof suite !== 'string') {
       const root = this.root();
-      const queueCloseSuite = (plan: QueuedCampSuite, retries: number, prior?: CampSuiteEvidence): void => {
+      const queueCloseSuite = (plan: QueuedCampSuite, retries: number): void => {
         this.queueCampSuite(plan, () => this.root() === root, (evidence) => {
           if (this.root() !== root) return;
           const card = (this.readLedger() as HiveTask[] | null)?.find((task) => task.id === cardId);
@@ -341,7 +343,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
           let next: ReturnType<HiveManager['autoFfMergeOnDone']>;
           try { next = this.autoFfMergeOnDone(assignee, msg, [{ ...card, status: openStatus }], true, evidence); } finally { this.closeRouteOpen = false; }
           if (next && typeof next !== 'string' && retries < MAX_CAMP_SUITE_RETRIES) {
-            queueCloseSuite(next, retries + 1, evidence);
+            queueCloseSuite(next, retries + 1);
             return;
           }
           const landed = this.lastCloseMerged as { sha: string } | null;
@@ -371,7 +373,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
             try { this.appendCardNote(cardId, `queued close merge refused, card left open: ${lateDecline?.reason ?? late?.reason ?? ''}`); } catch { /* the Boss mail says it */ }
           }
           this.flushDeferredAsks();
-        }, () => !this.busyCardOf(assignee, cardId, (this.readLedger() ?? []) as HiveTask[]), { agentId: assignee, cardId }, prior);
+        }, () => !this.busyCardOf(assignee, cardId, (this.readLedger() ?? []) as HiveTask[]), { agentId: assignee, cardId });
       };
       queueCloseSuite(suite, 0);
     }
@@ -418,11 +420,11 @@ export function writeEditReceipt(this: HiveManager, sender: string, receiptId: u
   if (!isAwaitedReceiptId(receiptId)) return false;
   const dir = join(this.agentDir(sender), 'outbox', '.receipts');
   try {
-    mkdirSync(dir, { recursive: true });
+    this.store.mkdirp(dir);
     const receipt = outcome.ok
       ? { receiptId, outcome: 'applied', act, id: outcome.id ?? null, ...(outcome.card ? { card: outcome.card } : {}), ...(outcome.applied ? { applied: outcome.applied } : {}), ...(outcome.note ? { note: outcome.note } : {}) }
       : { receiptId, outcome: 'refused', act, id: outcome.id ?? null, reason: outcome.reason, payload: body };
-    writeFileSync(join(dir, `${receiptId}.json`), JSON.stringify(receipt), 'utf8');
+    this.store.writeText(join(dir, `${receiptId}.json`), JSON.stringify(receipt));
     return true;
   } catch { /* the waiting tool reports a timeout */ return false; }
 }
@@ -586,7 +588,11 @@ export function applyUnarchiveAgentMessage(this: HiveManager, sender: string, bo
   }
   const unarchiveReason = (check.request as { reason?: unknown }).reason;
   const cause = { caller: 'act:unarchive-agent', reason: typeof unarchiveReason === 'string' && unarchiveReason.trim() ? unarchiveReason : 'boss unarchive-agent' };
-  this.setDormancy({ dormant: [agentId], archived: [] }, cause);
+  const changed = this.setDormancy({ dormant: [agentId], archived: [] }, cause);
+  if (!changed.includes(agentId)) {
+    tell(false, `${UNARCHIVE_AGENT_ACT} refused: ${agentId} stayed archived`, '');
+    return;
+  }
   this.holdUnarchived(agentId);
   this.appendLog({ kind: 'agent-unarchived', from: sender, agentId, ok: true });
   try { this.emit?.('hive:agentUnarchived', { id: agentId, entry }); } catch { /* window torn down */ }
@@ -599,7 +605,7 @@ export function applyUnarchiveAgentMessage(this: HiveManager, sender: string, bo
  *  then written to merge-review-verdicts.json by the harness. A refusal is logged and mailed to `sender`. */
 export function applyReviewVerdictsMessage(this: HiveManager, sender: string, body: unknown, receiptId?: unknown): void {
   const root = this.root() ?? null;
-  const check = reviewVerdictsRequest(body, scorecardFindingIds(root ?? undefined));
+  const check = reviewVerdictsRequest(body, scorecardFindingIds(root ?? undefined, this.store));
   let error: string | undefined = check.ok ? undefined : check.error;
   // Card 2441: merge-review verdicts are the reviewer's to set once the floor has one.
   const seats = reviewerSeatIdsOf(this.registry().agents as never);
@@ -608,7 +614,7 @@ export function applyReviewVerdictsMessage(this: HiveManager, sender: string, bo
   if (check.ok && !error) {
     if (!root) error = 'the hive root is not set';
     else {
-      try { writeReviewVerdicts(root, check.verdicts); } catch (e) { error = (e as Error).message; }
+      try { writeReviewVerdicts(root, check.verdicts, this.store); } catch (e) { error = (e as Error).message; }
       // A reviewer's verdict also lands on the card that owns the finding, so the Boss close gate counts it.
       if (!error && seats.includes(sender)) recordVerdictsOnOwningCards.call(this, root, sender, check.verdicts as Record<string, unknown>);
     }
@@ -627,7 +633,7 @@ export function recordVerdictsOnOwningCards(this: HiveManager, root: string, by:
   const cards = ((this.tasks() as { tasks?: HiveTask[] }).tasks ?? []);
   for (const card of cards) {
     if (!card?.id) continue;
-    const owned = findingIdsForCard(root, card as unknown as Record<string, unknown>).filter((id) => Object.prototype.hasOwnProperty.call(verdicts, id));
+    const owned = findingIdsForCard(root, card as unknown as Record<string, unknown>, this.store).filter((id) => Object.prototype.hasOwnProperty.call(verdicts, id));
     if (!owned.length) continue;
     const prior = (card as { reviewVerdicts?: unknown }).reviewVerdicts;
     const kept = card.reviewVerdictsBy === by && prior && typeof prior === 'object' && !Array.isArray(prior) ? prior as Record<string, unknown> : {};
@@ -952,7 +958,7 @@ export function applyAgentConfigMessage(this: HiveManager, sender: string, body:
 
     // Patch fleet.json immediately so Boss reads the new ladder without waiting for the 8s tick.
     const fleetPath = join(root, 'fleet.json');
-    if (this.snapshots.latest(fleetPath) !== undefined || existsSync(fleetPath)) {
+    if (this.snapshots.latest(fleetPath) !== undefined || this.store.exists(fleetPath)) {
       try {
         const fleet = this.readFleet<{
           agents?: Array<{ id?: string; model?: string; ladder?: AgentModelEntry[]; tier?: string }>;
@@ -1018,7 +1024,7 @@ export function readLedger(this: HiveManager): unknown[] | null {
   const root = this.root();
   if (!root) return null;
   const path = join(root, 'tasks.json');
-  if (!existsSync(path)) return [];
+  if (!this.store.exists(path)) return [];
   const v = this.readJsonCached<unknown>(path, UNPARSEABLE);
   if (v === UNPARSEABLE) return null;
   if (!v || typeof v !== 'object') return tasksOf(v);
@@ -1162,21 +1168,23 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
   if (patch.suiteRuns === undefined && (card.status === 'done' && before.status !== 'done' || card.status === 'todo' && before.status !== 'todo' || card.assignee !== before.assignee)) card.suiteRuns = undefined;
   // A takeover moves the card's branch with it: a branch typed in the previous worker's namespace would otherwise
   // outrank the new worker's own branch at the merge.
-  if (typeof patch.assignee === 'string' && patch.assignee && before.assignee && patch.assignee !== before.assignee) {
-    const prior = this.registry().agents[before.assignee];
-    const stale = (b: unknown): boolean => typeof b === 'string' && branchInWorkerNamespace(b, before.assignee as string, prior?.name);
+  // Card 3523: a handed-off card has no assignee; its author (handedOff.by) is the previous worker.
+  const priorOwner = cardOwner(before);
+  if (typeof patch.assignee === 'string' && patch.assignee && priorOwner && patch.assignee !== priorOwner) {
+    const prior = this.registry().agents[priorOwner];
+    const stale = (b: unknown): boolean => typeof b === 'string' && branchInWorkerNamespace(b, priorOwner, prior?.name);
     const mine = (b: unknown): boolean => typeof b === 'string' && branchInWorkerNamespace(b, patch.assignee as string, this.registry().agents[patch.assignee as string]?.name);
     const raw = card as unknown as Record<string, unknown>;
     for (const key of ['branch', 'resolvedBranch']) {
       if (patch[key as keyof typeof patch] === undefined && stale(raw[key]) && !mine(raw[key])) {
-        this.appendLog({ kind: 'card-branch-follows-takeover', id, field: key, branch: raw[key], from: before.assignee, to: patch.assignee });
+        this.appendLog({ kind: 'card-branch-follows-takeover', id, field: key, branch: raw[key], from: priorOwner, to: patch.assignee });
         raw[key] = undefined;
       }
     }
     for (const key of ['approveAction', 'testsReady']) {
       const nested = raw[key] as Record<string, unknown> | undefined;
       if (patch[key as keyof typeof patch] === undefined && nested && typeof nested === 'object' && stale(nested.branch) && !mine(nested.branch)) {
-        this.appendLog({ kind: 'card-branch-follows-takeover', id, field: key + '.branch', branch: nested.branch, from: before.assignee, to: patch.assignee });
+        this.appendLog({ kind: 'card-branch-follows-takeover', id, field: key + '.branch', branch: nested.branch, from: priorOwner, to: patch.assignee });
         raw[key] = { ...nested, branch: undefined };
       }
     }

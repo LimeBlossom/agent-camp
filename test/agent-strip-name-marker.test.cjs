@@ -5,7 +5,7 @@
 // not a flex wrapper that stays wide. Source-level: the card's module graph imports CSS, which Node cannot load.
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
+const fs = require('../test-support/repo-read.cjs');
 const path = require('node:path');
 
 const SRC = path.join(__dirname, '..', 'src', 'renderer', 'src', 'components');

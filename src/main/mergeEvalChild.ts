@@ -23,8 +23,8 @@ function evaluate(req: MergeEvalRequest): unknown {
     return mergePreflightInPlace({ ...req.input, onSuiteFlake: (f) => { flakes.push(f); } }).then((result) => ({ result, flakes }));
   }
   if (req.op === 'prepareSuite') {
-    const { plan, workerIdle, prior } = req.input;
-    return prepareQueuedCampSuite(plan, undefined, workerIdle === undefined ? undefined : () => workerIdle, prior);
+    const { plan, workerIdle } = req.input;
+    return prepareQueuedCampSuite(plan, undefined, workerIdle === undefined ? undefined : () => workerIdle);
   }
   const i = req.input;
   // The land sinks file an ASK ME and log rows in Camp; they are recorded here and replayed there in order.

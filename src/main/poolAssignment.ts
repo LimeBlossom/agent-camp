@@ -36,6 +36,10 @@ export interface PoolState {
   warn?: (line: string) => void;
   /** Project whose cards are tried before any other; other projects' cards still go to a worker no focus card fits. */
   focus?: string | null;
+  /** Registry agents absent from poolAssignment.workers; each shows in the stall reason as `<id>:notInPool`. */
+  notInPool?: readonly string[];
+  /** Clock for preferredUntil reservations; Date.now() when absent. */
+  now?: number;
 }
 
 /** `card:need` pairs already logged as unknown, so a claim pass that runs every tick logs each once. */
@@ -53,11 +57,12 @@ function workerFitsCard(w: PoolWorker, card: PoolCard): boolean {
     poolNeeds(card).every((n) => w.needs?.includes(n)) && kinds.some((k) => k === kind);
 }
 
-/** The one test of whether a pool worker is taken; the claim and the reclaim both use it, so neither undoes the other. */
+/** The one test of whether a pool worker is taken; the claim and the reclaim both use it, so neither undoes the other.
+ *  A done awaiting the Boss holds no worker; card 3390 stores it todo, so that exemption no longer reads status. */
 export const workerHasBusyCards = (workerId: string, cards: readonly PoolCard[], exceptId?: string): boolean =>
-  openCards(workerId, cards).some((c) => c.id !== exceptId && !(c.status === 'doing' && (isWaitingOnLime(c) || doneAwaitsBoss(c))))
-  || cards.some((c) => c.id !== exceptId && c.assignee === workerId && !isBacklogged(c) && !isCardBlocked(c, cards) &&
-    ((c.status === 'doing' && !isWaitingOnLime(c) && !doneAwaitsBoss(c)) || (c.status === 'todo' && c.assignment === 'pool' && !isWaitingOnLime(c))));
+  openCards(workerId, cards).some((c) => c.id !== exceptId && !doneAwaitsBoss(c) && !(c.status === 'doing' && isWaitingOnLime(c)))
+  || cards.some((c) => c.id !== exceptId && c.assignee === workerId && !isBacklogged(c) && !isCardBlocked(c, cards) && !doneAwaitsBoss(c) &&
+    ((c.status === 'doing' && !isWaitingOnLime(c)) || (c.status === 'todo' && c.assignment === 'pool' && !isWaitingOnLime(c))));
 
 /** True when the worker holds a doing card whose only wait is an open ask for Lime and nothing else keeps it busy. */
 export function workerOnlyWaitsOnLime(workerId: string, cards: readonly PoolCard[]): boolean {
@@ -87,6 +92,13 @@ export class StartInFlightWatch {
   }
 }
 
+/** The worker a card is held for while its preferredUntil has not passed, else null. */
+export function reservedFor(card: PoolCard, now: number): string | null {
+  if (typeof card.preferredAssignee !== 'string' || !card.preferredAssignee || typeof card.preferredUntil !== 'string') return null;
+  const until = Date.parse(card.preferredUntil);
+  return Number.isFinite(until) && until > now ? card.preferredAssignee : null;
+}
+
 export function planPoolClaim<T extends PoolCard>(cards: readonly T[], state: PoolState) {
   if (state.closingTime || state.restartPending) return null;
   const workers = state.workers.filter((w) => w.restorable && ((w.dormant && !w.live) || (w.live && w.idle)) && !w.startInFlight &&
@@ -95,7 +107,8 @@ export function planPoolClaim<T extends PoolCard>(cards: readonly T[], state: Po
     .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   if (!workers.length) return null;
 
-  const startable = (c: PoolCard): boolean => !!c.id && typeof c.project === 'string' && !c.supersededBy && !c.heldAnswer && !isCardBlocked(c, cards) && !isWaitingOnLime(c);
+  const startable = (c: PoolCard): boolean => !!c.id && typeof c.project === 'string' && !c.supersededBy && !c.heldAnswer && !isCardBlocked(c, cards) && !isWaitingOnLime(c) &&
+    !(c as { workerWait?: unknown }).workerWait;
   for (const card of focusFirst(sortOpenCards(cards.filter((c) => c.status === 'todo' && queuedPoolCard(c)), cards), state.focus)) {
     if (!startable(card) || !card.id || typeof card.project !== 'string') continue;
 
@@ -110,6 +123,7 @@ export function planPoolClaim<T extends PoolCard>(cards: readonly T[], state: Po
     const eligibleFor = (w: PoolWorker, c: PoolCard): boolean => workerFitsCard(w, c) && (state.canLaunch?.(w, c) ?? true);
     const eligible = (w: PoolWorker): boolean => eligibleFor(w, card);
     const preferred = workers.find((w) => w.id === card.preferredAssignee);
+    if (reservedFor(card, state.now ?? Date.now()) && !(preferred && eligible(preferred))) continue;
     const worker = preferred && eligible(preferred) ? preferred : workers.find(eligible);
     if (worker) {
       // Card 2478: one card per claim, small cards included; each starts its own fresh session.
@@ -135,6 +149,7 @@ export interface PoolWorkerDiagnosis {
 }
 
 export interface PoolNoProposalDiagnosis {
+  notInPool: string[];
   todoCount: number;
   reason: string;
   workers: PoolWorkerDiagnosis[];
@@ -199,14 +214,14 @@ export function diagnosePoolNoProposal<T extends PoolCard>(cards: readonly T[], 
   if (state.closingTime) reason = 'closingTime';
   else if (state.restartPending) reason = 'restartPending';
   else if (queued.length) {
-    const summary = workers
-      .filter((w) => w.blockers.length > 0)
-      .map((w) => `${w.id}:${w.blockers.join('+')}`)
-      .join(', ');
+    const summary = [
+      ...workers.filter((w) => w.blockers.length > 0).map((w) => `${w.id}:${w.blockers.join('+')}`),
+      ...(state.notInPool ?? []).map((id) => `${id}:notInPool`)
+    ].join(', ');
     reason = summary || 'no-eligible-match';
   }
 
-  return { todoCount: queued.length, reason, workers };
+  return { todoCount: queued.length, reason, workers, notInPool: [...(state.notInPool ?? [])] };
 }
 
 export interface PoolStallInput {
@@ -250,7 +265,8 @@ export class PoolStallWatch {
 
 const waitingPoolCard = (c: PoolCard, cards: readonly PoolCard[]): boolean =>
   c.status === 'todo' && c.assignment === 'pool' && !!c.id && !c.assignee && !c.supersededBy && !c.heldAnswer &&
-  !isBacklogged(c) && !isCardBlocked(c, cards) && !isWaitingOnLime(c);
+  !isBacklogged(c) && !isCardBlocked(c, cards) && !isWaitingOnLime(c) &&
+    !(c as { workerWait?: unknown }).workerWait;
 
 /** Unblocked todo pool cards the pool refuses outright (poolWorkError), which the claim queue never counts. */
 export const refusedPoolCount = (cards: readonly PoolCard[]): number =>

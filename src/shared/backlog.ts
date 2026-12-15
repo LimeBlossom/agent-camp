@@ -130,3 +130,18 @@ export function dependentsTree<T extends { id: string; dependsOn?: string[]; sta
 export function withoutBacklog<T extends { backloggedAt?: unknown; status?: unknown }>(tasks: readonly T[]): T[] {
   return tasks.filter((t) => !isBacklogged(t));
 }
+
+export type BacklogEditResult =
+  | { ok: true; patch: { title: string; description: string } }
+  | { ok: false; code: BacklogValidationError };
+
+/** Validates an edit of a shelved card's title and details; touches nothing else. */
+export function buildBacklogEditPatch(input: unknown): BacklogEditResult {
+  const b = (input && typeof input === 'object' ? input : {}) as { title?: unknown; details?: unknown };
+  const title = typeof b.title === 'string' ? b.title.trim() : '';
+  const description = typeof b.details === 'string' ? b.details.trim() : '';
+  if (!title) return { ok: false, code: 'titleRequired' };
+  if (title.length > MAX_BACKLOG_TITLE) return { ok: false, code: 'titleTooLong' };
+  if (description.length > MAX_BACKLOG_DETAILS) return { ok: false, code: 'detailsTooLong' };
+  return { ok: true, patch: { title, description } };
+}

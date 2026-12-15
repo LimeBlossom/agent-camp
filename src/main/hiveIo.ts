@@ -4,7 +4,7 @@ import type { AgentUsageSample } from './usage';
 import { HIVE_COMMIT_MAX_FILE_BYTES, type HiveCommitHealth, excludePathspecs, oversizedPaths, removeTmpObjects } from './hiveCommitGuard';
 import { basename, join, resolve } from 'node:path';
 import { execFile, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { HIVE_COMMIT_MAX_DELAY_MS, HIVE_COMMIT_PATHSPECS, HIVE_COMMIT_QUIET_MS, HIVE_GIT_ASYNC_TIMEOUT_MS, HIVE_GIT_CONFIG, HIVE_GIT_MAX_BUFFER, MESSAGE_CACHE_MAX, combinedCommitMessage, deepFreeze, delay, dropUndefinedDeep, ensureMineIgnore, livePathspecs, shortRand, type HiveMessage } from './hiveTypes';
 import type { HiveManager } from './hive';
@@ -74,17 +74,18 @@ export function appendCostLedger(this: HiveManager, sample: AgentUsageSample): v
 
 // — json + atomic io —
 export function readJson<T>(this: HiveManager, p: string, fallback: T): T {
-  try { return JSON.parse(readFileSync(p, 'utf8')) as T; } catch { return fallback; }
+  try { return JSON.parse(this.store.readText(p)) as T; } catch { return fallback; }
 }
 
 
 export function readJsonCached<T>(this: HiveManager, p: string, fallback: T): T {
-  let key: string;
-  try { const s = statSync(p); key = `${s.mtimeMs}:${s.size}:${s.ino}`; } catch { this.parseCache.delete(p); return fallback; }
+  const s = this.store.stat(p);
+  if (!s) { this.parseCache.delete(p); return fallback; }
+  const key = `${s.mtimeMs}:${s.size}:${s.ino}`;
   const hit = this.parseCache.get(p);
   if (hit?.key === key) return hit.value as T;
   let value: unknown;
-  try { value = JSON.parse(readFileSync(p, 'utf8')); } catch { this.parseCache.delete(p); return fallback; }
+  try { value = JSON.parse(this.store.readText(p)); } catch { this.parseCache.delete(p); return fallback; }
   if (this.freezeCachedReads) deepFreeze(value);
   this.parseCache.set(p, { key, value });
   return value as T;
@@ -93,11 +94,12 @@ export function readJsonCached<T>(this: HiveManager, p: string, fallback: T): T 
 
 export function readMessageFile(this: HiveManager, p: string): HiveMessage | null {
   try {
-    const s = statSync(p);
+    const s = this.store.stat(p);
+    if (!s) return null;
     const key = `${s.mtimeMs}:${s.size}:${s.ino}`;
     const hit = this.messageCache.get(p);
     if (hit?.key === key) return structuredClone(hit.msg);
-    const msg = JSON.parse(readFileSync(p, 'utf8')) as HiveMessage;
+    const msg = JSON.parse(this.store.readText(p)) as HiveMessage;
     if (this.messageCache.size >= MESSAGE_CACHE_MAX) this.messageCache.clear();
     this.messageCache.set(p, { key, msg });
     return structuredClone(msg);
@@ -106,15 +108,15 @@ export function readMessageFile(this: HiveManager, p: string): HiveMessage | nul
 
 
 export function writeJson(this: HiveManager, p: string, data: unknown): void {
-  writeFileSync(p, JSON.stringify(data, null, 2), 'utf8');
+  this.store.writeText(p, JSON.stringify(data, null, 2));
   this.forgetCachedParse(p);
 }
 
 
 export function atomicWriteJson(this: HiveManager, p: string, data: unknown): void {
   const tmp = `${p}.tmp-${shortRand()}`;
-  writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8');
-  renameSync(tmp, p);
+  this.store.writeText(tmp, JSON.stringify(data, null, 2));
+  this.store.rename(tmp, p);
   this.forgetCachedParse(p);
 }
 
@@ -131,9 +133,9 @@ export function atomicWriteLedgerKeep(this: HiveManager, p: string, data: { task
   const tmp = `${p}.tmp-${shortRand()}`;
   // Compact: the 27 MB ledger is rewritten on every card change and indentation doubles the stringify cost.
   const text = JSON.stringify(data);
-  writeFileSync(tmp, text, 'utf8');
-  const s = statSync(tmp);
-  renameSync(tmp, p);
+  this.store.writeText(tmp, text);
+  const s = this.store.stat(tmp)!;
+  this.store.rename(tmp, p);
   this.forgetCachedParse(p);
   // Under node:test only (the compare walks the whole value): what a reader gets from the cache must be what it would parse.
   if (process.env.NODE_TEST_CONTEXT && !isDeepStrictEqual(JSON.parse(text), data)) throw new Error(`${p}: the written value does not survive a JSON round trip`);

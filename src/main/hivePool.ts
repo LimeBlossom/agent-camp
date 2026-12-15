@@ -67,6 +67,11 @@ export function setPoolWorkerCountSource(this: HiveManager, count: () => number)
   this.poolWorkerCountSource = count;
 }
 
+/** Called once for each first-time registration of a pool-role agent that is not direct-assign only. */
+export function setPoolEnrollSink(this: HiveManager, sink: (id: string, role: string) => void): void {
+  this.poolEnrollSink = sink;
+}
+
 
 
 /** True while the harness itself is restarting `id` on its card (rework, checkpoint, model switch): not a reason to re-queue a doing card. */
@@ -111,6 +116,8 @@ export function isPoolCardOffItsWorker(this: HiveManager, card: HiveTask, ledger
   if (needsChosenWorker(card as PoolCard)) return false;
   const assignee = card.assignee ?? '';
   if (card.sendBacks && this.hasStartedOnSendBack(card)) return false;
+  // A live session started on this very card owns it; a re-queue would strip the assignee mid-work.
+  if (assignee && this.isLive(assignee) && this.sessionCardOf(assignee) === card.id) return false;
   return this.isPoolAssigneeNotFree(assignee, card.id, ledger);
 }
 
@@ -215,6 +222,8 @@ export function reclaimUnavailablePoolCards(this: HiveManager): string[] {
       continue;
     }
     if (t.status === 'doing' && this.isAgentUnavailableOrOff(t.assignee)) {
+      // A role card (video/visual step) stays on its owner, unfenced: the pool would refuse it.
+      if (needsChosenWorker(t as PoolCard)) continue;
       if (this.isPoolOwnerRestarting(t.assignee)) continue;
       // A live owner keeps working on the card unless it is stopped here: Lime merely pausing it
       // keeps the card, and without a fence the old session would race the next claimer.

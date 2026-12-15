@@ -136,7 +136,7 @@ test('Camp wires the shutdown for the desktop and phone switch: the idle fire qu
   const shutdown = src.slice(src.indexOf('function shutdownCampNow('), src.indexOf('function setRestartPending('));
   assert.match(shutdown, /closingTime\.start\('shutdown'\)/, 'shutdown uses the same wrap-up');
   assert.doesNotMatch(shutdown, /startCampRestartWatchdog|CampRestartController|relaunch/i, 'shutdown never relaunches');
-  assert.match(shutdown, /teardownAndQuit\(\)/, 'shutdown quits at the end of wrap-up');
+  assert.match(shutdown, /teardownAndQuit\('close'\)/, 'shutdown quits at the end of wrap-up');
   assert.match(shutdown, /appendLog\(\{ kind: 'camp-shutdown'/, 'shutdown is logged');
   assert.match(src, /hive:setRestartPending', \(_evt, on: unknown, kind: unknown\)/, 'the desktop IPC takes a kind');
   assert.match(src, /restartPending\.isOn\(\) && !restartPending\.state\(\)\?\.firedAt/);
@@ -153,4 +153,14 @@ test('the desktop button and phone control reach the same switch', () => {
   assert.match(phone, /restartPending\?: \(\) =>/);
   const page = read('src/main/phonePage.ts');
   assert.match(page, /Shut down when idle/);
+});
+
+test('the phone offers Restart when idle beside Shut down, each with its own confirm and kind', () => {
+  const page = read('src/main/phonePage.ts');
+  const node = page.slice(page.indexOf('function restartNode'), page.indexOf('function setRestart'));
+  assert.match(node, /'Restart when idle'/);
+  assert.match(node, /'Shut down when idle'/);
+  assert.match(node, /setRestart\(true, 'restart'\)/);
+  assert.match(node, /setRestart\(true, 'shutdown'\)/);
+  assert.equal((node.match(/confirm\(/g) || []).length, 2, 'one confirm per button');
 });

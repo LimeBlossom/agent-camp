@@ -14,7 +14,8 @@ import { createServer, type Server } from 'node:net';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { Notification, type WebContents } from 'electron';
+import { Notification } from './electronBridge';
+import { type WebContents } from 'electron';
 import type { HiveManager } from './hive';
 import type { HarnessConfig } from './config';
 import type { ControlRegistry } from './control';
@@ -759,7 +760,7 @@ export class HookServer {
           && this.codexBossResume?.agentId === agentId && this.codexBossResume.sessionId === p.session_id) {
         const root = this.hive.root();
         if (root) {
-          compactResume = bossCompactResumeText(join(root, 'agents', agentId));
+          compactResume = bossCompactResumeText(join(root, 'agents', agentId), this.hive.bossHoldsSection());
           this.codexBossResume = null;
           this.hive.appendLog({ kind: 'compact-resume', agentId, delivery: 'next-prompt' });
         }

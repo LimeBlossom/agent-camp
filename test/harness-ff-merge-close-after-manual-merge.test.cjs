@@ -154,7 +154,7 @@ test('a merge:false close stays done and merges nothing', async (t) => {
   assert.deepEqual(f.rebuildMail(), []);
 });
 
-test('a worker done that is declined still asks the worker to rebuild', async (t) => {
+test('a worker done that is declined goes back to the pool for a rebuild', async (t) => {
   const f = await floor(t);
   fs.writeFileSync(path.join(f.repo, 'fix.txt'), 'conflicting work\n');
   git(f.repo, 'add', 'fix.txt');
@@ -169,5 +169,11 @@ test('a worker done that is declined still asks the worker to rebuild', async (t
   await f.hive.campSuiteQueue;
   await f.hive.routeSettled();
 
-  assert.equal(f.rebuildMail().length, 1);
+  // Card 3523: the done released the card, so the decline sends it back to the pool with the gate's reason in its notes
+  // and its author preferred; no mail.
+  const card = f.hive.tasks().tasks.find((c) => c.id === CARD);
+  assert.equal(card.status, 'todo');
+  assert.equal(card.preferredAssignee, 'bulbasaur');
+  assert.match(String(card.notes), /declined/);
+  assert.deepEqual(f.hive.inbox('bulbasaur').filter((m) => /Rebuild on top/.test(m.subject || '')), []);
 });

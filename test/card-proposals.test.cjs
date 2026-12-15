@@ -115,26 +115,40 @@ const { createCard } = loadTs('src/main/campTools.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { planPoolClaim } = loadTs('src/main/poolAssignment.ts');
 
-test('propose_card requires when, now or backlog, and refuses a missing or invalid value naming the field', () => {
+/** A proposal file written before propose_card dropped "backlog": the harness still reads it, and still refuses to shelve from it. */
+function writeLegacyBacklog(hiveRoot, args, source, now) {
+  const res = writeProposal(hiveRoot, { ...args, when: 'now' }, source, now);
+  const p = JSON.parse(fs.readFileSync(res.path, 'utf8'));
+  fs.writeFileSync(res.path, JSON.stringify({ ...p, when: 'backlog' }));
+  return res;
+}
+
+test('propose_card has no backlog timing: the schema has no when, and a backlog proposal is refused with no file written', () => {
   const schema = PROPOSE_MCP_TOOLS.find((t) => t.name === 'propose_card').inputSchema;
-  assert.ok(schema.required.includes('when'));
-  assert.deepEqual(schema.properties.when.enum, ['now', 'backlog']);
+  assert.equal(schema.required.includes('when'), false);
+  assert.equal(schema.properties.when, undefined);
+  assert.doesNotMatch(JSON.stringify(schema), /backlog/i);
   const { dir, hiveRoot } = tmpHive();
   try {
     fs.mkdirSync(hiveRoot, { recursive: true });
-    const { when: _w, ...noWhen } = valid;
-    assert.match(writeProposal(hiveRoot, noWhen, '/x').error, /\bwhen\b/);
+    assert.match(writeProposal(hiveRoot, { ...valid, when: 'backlog' }, '/x').error, /only Lime puts a card in the Backlog/);
     assert.match(writeProposal(hiveRoot, { ...valid, when: 'later' }, '/x').error, /\bwhen\b/);
     assert.equal(fs.existsSync(path.join(hiveRoot, CARD_PROPOSALS_DIR)), false);
-    const res = handleProposeMcpCall('propose_card', noWhen, { hiveRoot, cwd: '/x' });
+    const res = handleProposeMcpCall('propose_card', { ...valid, when: 'backlog' }, { hiveRoot, cwd: '/x' });
     assert.equal(res.isError, true);
+    assert.equal(fs.existsSync(path.join(hiveRoot, CARD_PROPOSALS_DIR)), false);
+    const { when: _w, ...noWhen } = valid;
+    const ok = writeProposal(hiveRoot, noWhen, '/x');
+    assert.equal(ok.ok, true, ok.error);
+    assert.equal(JSON.parse(fs.readFileSync(ok.path, 'utf8')).when, 'now');
   } finally { rmTree(dir); }
 });
 
 function draftFrom(when) {
   const { dir, hiveRoot } = tmpHive();
   fs.mkdirSync(hiveRoot, { recursive: true });
-  writeProposal(hiveRoot, { ...valid, when }, '/src/a');
+  if (when === 'backlog') writeLegacyBacklog(hiveRoot, valid, '/src/a');
+  else writeProposal(hiveRoot, { ...valid, when }, '/src/a');
   const sent = [];
   drainProposals(hiveRoot, (m) => sent.push(m));
   const file = fs.readdirSync(path.join(hiveRoot, CARD_PROPOSALS_DIR, '.done'))[0];
@@ -145,10 +159,10 @@ function draftFrom(when) {
 }
 const planned = (made) => planTaskMessage({ act: 'task-create', isBoss: true, sender: 'boss', body: made.createPayload.body, tasks: [], now: '2026-12-05T10:00:00Z', knownAgentIds: [] });
 
-test('the Boss mail carries the timing and the proposal file name', () => {
+test('the Boss mail names the proposal file and never says the harness shelves it', () => {
   const { dir, sent, file } = draftFrom('backlog');
   try {
-    assert.match(sent[0].body, /Timing: backlog/);
+    assert.doesNotMatch(sent[0].body, /Timing|shelve|Backlog/i);
     assert.ok(sent[0].body.includes(file));
   } finally { rmTree(dir); }
 });
@@ -157,7 +171,7 @@ test('a backlog proposal mail carries its file as the typed proposalFile field, 
   const { dir, hiveRoot } = tmpHive();
   try {
     fs.mkdirSync(hiveRoot, { recursive: true });
-    writeProposal(hiveRoot, { ...valid, when: 'backlog' }, '/src/a');
+    writeLegacyBacklog(hiveRoot, valid, '/src/a');
     const sent = [];
     drainProposals(hiveRoot, (m) => sent.push(m));
     const onDisk = fs.readdirSync(path.join(hiveRoot, CARD_PROPOSALS_DIR, '.done'));
@@ -205,11 +219,12 @@ test('create_card with the title of an undrained backlog proposal is refused, na
   const { dir, hiveRoot } = tmpHive();
   try {
     fs.mkdirSync(hiveRoot, { recursive: true });
-    const file = path.basename(writeProposal(hiveRoot, { ...valid, when: 'backlog' }, '/src/a').path);
+    const file = path.basename(writeLegacyBacklog(hiveRoot, valid, '/src/a').path);
     const made = bossCreateTitled(dir, hiveRoot, valid.title);
     assert.equal(made.ok, false);
     assert.ok(made.error.includes(file), made.error);
-    assert.match(made.error, /fromProposal/);
+    assert.match(made.error, /only Lime shelves/);
+    assert.doesNotMatch(made.error, /to shelve this card/);
     assert.equal(made.outboxPath, undefined);
   } finally { rmTree(dir); }
 });
@@ -218,7 +233,7 @@ test('create_card with the title of a backlog proposal drained within the last d
   const { dir, hiveRoot } = tmpHive();
   try {
     fs.mkdirSync(hiveRoot, { recursive: true });
-    writeProposal(hiveRoot, { ...valid, when: 'backlog' }, '/src/a');
+    writeLegacyBacklog(hiveRoot, valid, '/src/a');
     drainProposals(hiveRoot, () => {});
     const file = fs.readdirSync(path.join(hiveRoot, CARD_PROPOSALS_DIR, '.done'))[0];
     const made = bossCreateTitled(dir, hiveRoot, valid.title);
@@ -231,7 +246,7 @@ test('a backlog proposal drained long ago no longer blocks a create with its tit
   const { dir, hiveRoot } = tmpHive();
   try {
     fs.mkdirSync(hiveRoot, { recursive: true });
-    writeProposal(hiveRoot, { ...valid, when: 'backlog' }, '/src/a', new Date(Date.now() - OLD_DRAIN_MS));
+    writeLegacyBacklog(hiveRoot, valid, '/src/a', new Date(Date.now() - OLD_DRAIN_MS));
     drainProposals(hiveRoot, () => {});
     const made = bossCreateTitled(dir, hiveRoot, valid.title);
     assert.equal(made.ok, true, made.error);
@@ -253,7 +268,7 @@ test('the title match ignores case and spacing, and a different title is not ref
   const { dir, hiveRoot } = tmpHive();
   try {
     fs.mkdirSync(hiveRoot, { recursive: true });
-    writeProposal(hiveRoot, { ...valid, when: 'backlog' }, '/src/a');
+    writeLegacyBacklog(hiveRoot, valid, '/src/a');
     assert.equal(bossCreateTitled(dir, hiveRoot, '  hot-reload   the CAMP hooks ').ok, false);
     assert.equal(bossCreateTitled(dir, hiveRoot, 'Hot-reload the camp hooks later').ok, true);
   } finally { rmTree(dir); }
@@ -322,6 +337,18 @@ test('the Boss mail has no Timing line for a when that is neither now nor backlo
   assert.doesNotMatch(body, /later/);
 });
 
-test('the Boss mail shows Timing: now for a proposal with when now', () => {
-  assert.match(mailFor({ when: 'now' }), /^Timing: now\./m);
+test('the Boss mail has no Timing line for now or an old backlog proposal', () => {
+  for (const when of ['now', 'backlog']) assert.doesNotMatch(mailFor({ when }), /Timing|shelve/i);
+});
+
+test('a fromProposal create never sets backloggedAt: a shelve on it without a Lime quote is refused', () => {
+  const { dir, made } = draftFrom('now');
+  try {
+    assert.equal(made.ok, true, made.error);
+    assert.equal(made.createPayload.body.backloggedAt, undefined);
+    const body = { ...made.createPayload.body, backloggedAt: '2026-12-05T10:00:00Z', backlogQuote: 'backlog it' };
+    const plan = planTaskMessage({ act: 'task-create', isBoss: true, sender: 'boss', body, tasks: [], now: '2026-12-05T10:00:00Z', knownAgentIds: [] });
+    assert.equal(plan.ok, false);
+    assert.match(plan.reason, /only Lime shelves/);
+  } finally { rmTree(dir); }
 });

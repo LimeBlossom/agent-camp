@@ -133,6 +133,7 @@ test('an approve word that leads the answer and is followed by a separator appro
   assert.equal(approveLeadNote(`Merge, ${note}`), note);
   assert.equal(classifyApproveAnswer('approved, also add a trail', true), 'approve');
   assert.equal(approveLeadNote('approved, also add a trail'), 'also add a trail');
+  for (const a of ['merge, also add a pending-state badge', 'merge, fixes the blocked-tab bug', 'merge, the until-loop is fine']) assert.equal(classifyApproveAnswer(a, true), 'approve', a);
   assert.equal(classifyApproveAnswer('Yes, the left one', true), 'approve');
   assert.equal(approveLeadNote('merge it'), null, 'a bare approve has no note');
   assert.equal(approveLeadNote('merge, also fix the withhold and hold-up wording'), 'also fix the withhold and hold-up wording');
@@ -148,7 +149,7 @@ test('"good (note)" approves a merge ask but not a tokensAsk (card 3575)', () =>
 });
 
 test('"No, but ..." and a question or a negation after the lead word stay non-approvals', () => {
-  for (const a of ['No, but merge it anyway', 'merge, is the 30fps video ok?', 'merge, no, not yet', 'Merge, wait for the fix', 'good, hold on', 'merge, but waiting on CI', "good (Lime: don't merge yet)", 'merge, but hold it', 'merge, holding off']) {
+  for (const a of ['No, but merge it anyway', 'merge, is the 30fps video ok?', 'merge, no, not yet', 'Merge, wait for the fix', 'good, hold on', 'merge, but waiting on CI', "good (Lime: don't merge yet)", 'merge, but hold it', 'merge, holding off', "merge, but we shouldn't merge yet", 'good, we cannot merge this', 'good, can’t ship it', 'merge, but blocked on CI', 'approved, pending review', 'merge, but not until Friday', 'merge, should not land']) {
     assert.equal(classifyApproveAnswer(a, true), 'ambiguous', a);
     assert.equal(approveLeadNote(a), null, a);
   }
@@ -499,7 +500,10 @@ test('owner busy on another card, the branch cherry-picks clean: merged with no 
   f.answer('good');
   await f.idle();
   assert.equal(f.get().status, 'done');
+  // Card 3523: the hand-off released the assignee; the card stays its author's (no other worker took it).
+  // 3523: a closed card gets its author back as assignee; the done drops the hand-off stamp.
   assert.equal(f.get().assignee, 'w1', 'the card did not move');
+  assert.equal(f.get().handedOff, undefined);
   assert.equal(git('-C', repos.repo, 'show', 'HEAD:src/feature.txt'), 'feature work');
   assert.equal(f.hive.inbox('w1').filter((m) => /rebase/i.test(m.subject + ' ' + m.body)).length, 0, 'the busy owner is not mailed');
   assert.deepEqual(f.fresh, [], 'nobody is started');
@@ -553,7 +557,9 @@ test('the worker is archived and the branch fast-forwards: the approve still mer
   assert.equal(repos.remoteHead(), branchHead, 'the target was pushed');
   const card = f.get();
   assert.equal(card.status, 'done');
+  // 3523: a closed card gets its author back as assignee; the done drops the hand-off stamp.
   assert.equal(card.assignee, 'w1', 'the card did not move');
+  assert.equal(card.handedOff, undefined);
   assert.equal(card.approveAction, undefined, 'the action is spent');
   assert.equal(f.bossMail().length, 0, 'the Boss is not pulled in');
   assert.deepEqual(f.fresh, [], 'nobody is started');
@@ -1207,15 +1213,18 @@ test('an ambiguous or negative answer goes to the Boss with the card untouched',
   }
 });
 
-test('a change request goes straight to the worker and reopens the card; the Boss is not mailed', async (t) => {
+// Card 3523: the hand-off released the card, so a change request sends it back to the pool, its author preferred.
+test('a change request sends the released card back to the pool with the answer in its notes, its author preferred', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
-  assert.deepEqual(f.answer('make the tail longer'), { assignee: 'w1', boss: false });
+  f.answer('make the tail longer');
   await f.idle();
   assert.equal(f.head(), repos.base);
   assert.equal(f.get().status, 'todo');
-  assert.equal(f.hive.inbox('w1').length, 1);
-  assert.equal(f.bossMail().length, 0);
+  assert.ok(!f.get().assignee, 'back in the pool');
+  assert.equal(f.get().preferredAssignee, 'w1');
+  assert.match(String(f.get().notes), /make the tail longer/);
+  assert.equal(f.hive.inbox('w1').length, 0, 'the worker is not mailed');
   assert.equal(f.get().approveAction, undefined, 'a send-back spends the action');
 });
 

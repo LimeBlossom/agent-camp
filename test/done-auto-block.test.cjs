@@ -2,14 +2,10 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
+const { memoryHive } = require('../test-support/memory-hive.cjs');
 
 const { doneAutoBlockPatch, AUTO_BLOCK_NOTE } = loadTs('src/main/doneAutoBlock.ts');
-const { HiveManager } = loadTs('src/main/hive.ts');
 
 const boss = (to) => to === 'boss' || to === 'god';
 const card = (id, status, extra = {}) => ({ id, status, assignee: 'w1', brief: 'did it', ...extra });
@@ -37,16 +33,14 @@ test('nothing changes without a brief, for other mail, or when it is ambiguous',
   assert.equal(doneAutoBlockPatch('w1', { act: 'done', to: 'boss' }, [card('a', 'blocked'), card('b', 'done')], boss, []), null, 'only blocked or done cards: nothing to block, no notice');
 });
 
-test('through the outbox: done plus a brief patch in one batch parks the card once, never done', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-block-'));
-  t.after(() => rmTree(home));
-  const hive = new HiveManager(() => home);
+test('through the outbox: done plus a brief patch in one batch parks the card once, never done', async () => {
+  const m = memoryHive();
+  const { hive, home } = m;
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks([{ id: 'mine', title: 'Mine', assignee: 'w1', status: 'doing', dependsOn: [], createdAt: '2026-11-06T00:00:00Z', steps: [{ title: 'work', kind: 'code' }] }]);
-  const out = path.join(home, 'hive', 'agents', 'w1', 'outbox');
-  fs.writeFileSync(path.join(out, 'a-done.json'), JSON.stringify({ to: 'boss', act: 'done', subject: 'mine finished', body: 'sha abc' }));
-  fs.writeFileSync(path.join(out, 'b-brief.json'), JSON.stringify({ to: 'harness', act: 'task-patch', body: { id: 'mine', brief: 'what was done' } }));
+  m.send('w1', 'a-done.json', { to: 'boss', act: 'done', subject: 'mine finished', body: 'sha abc' });
+  m.send('w1', 'b-brief.json', { to: 'harness', act: 'task-patch', body: { id: 'mine', brief: 'what was done' } });
   hive.routeOnce();
   const c = hive.tasks().tasks.find((x) => x.id === 'mine');
   assert.ok(c.review);

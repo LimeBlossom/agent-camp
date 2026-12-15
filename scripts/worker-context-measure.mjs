@@ -38,6 +38,48 @@ function blockChars(content) {
   return { text, images };
 }
 
+function isRealUser(e) {
+  if (e.type !== 'user') return false;
+  const c = e.message?.content;
+  if (typeof c === 'string') return true;
+  return Array.isArray(c) && c.length > 0 && !c.every((b) => b?.type === 'tool_result');
+}
+
+/** End-turn text (card task-20261210072008-lo3num): per turn (a real user record to the next), the text of the
+ * last assistant record when it ends on text. A turn whose last assistant record ends on a tool call has no closing text and is counted apart. */
+export function endTurnStats(sessions, startMs, endMs) {
+  const lens = []; let noText = 0;
+  for (const records of sessions) {
+    let last = null;
+    const close = () => {
+      if (!last) return;
+      const t = Date.parse(last.timestamp ?? '');
+      if (t >= startMs && t < endMs) {
+        const c = last.message.content;
+        const blocks = Array.isArray(c) ? c : [];
+        const final = blocks[blocks.length - 1];
+        if (final?.type === 'text') lens.push(blockChars(blocks.filter((b) => b?.type === 'text')).text);
+        else noText += 1;
+      }
+      last = null;
+    };
+    for (const e of records) {
+      if (e.isSidechain) continue;
+      if (isRealUser(e)) close();
+      else if (e.type === 'assistant' && e.message?.content) last = e;
+    }
+    close();
+  }
+  const total = lens.reduce((n, x) => n + x, 0);
+  const sorted = [...lens].sort((a, b) => a - b);
+  return {
+    turns: lens.length, noTextTurns: noText,
+    meanChars: lens.length ? Math.round(total / lens.length) : 0,
+    medianChars: sorted.length ? sorted[Math.floor(sorted.length / 2)] : 0,
+    over200Share: lens.length ? lens.filter((x) => x > 200).length / lens.length : 0,
+  };
+}
+
 /** Measure one agent's sessions from parsed transcript records, window [startMs, endMs). */
 export function measureRecords(sessions, startMs, endMs) {
   const seen = new Set();
@@ -155,7 +197,7 @@ export function main(argv) {
         sessions.push(readJsonl(p));
       }
     }
-    result.agents[agent] = measureRecords(sessions, startMs, endMs);
+    result.agents[agent] = { ...measureRecords(sessions, startMs, endMs), endTurn: endTurnStats(sessions, startMs, endMs) };
   }
   result.sendBacks = countSendBacks(logPath, agents, startMs, endMs);
   const out = arg(argv, 'json', '');

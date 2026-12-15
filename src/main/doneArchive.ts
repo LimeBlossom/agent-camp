@@ -23,6 +23,8 @@ const WAIT_MARK = '.wait.';
  *  that died (SIGKILL skips the finally) whose pid may since have been reused by a long-lived process. */
 const WAIT_TOUCH_MS = 200;
 const WAIT_STALE_MS = 5_000;
+/** A takeover guard older than this was left by a taker that died. */
+const GUARD_STALE_MS = 5_000;
 const READ_CHUNK = 1 << 20;
 const NEWLINE = 0x0a;
 
@@ -47,7 +49,14 @@ export function tryLock(lockFile: string): boolean {
       // (an empty read used to count as stale and let a second holder in, which lost lines).
       const mine = `${key}.new.${process.pid}`;
       fs.writeFileSync(mine, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }), { flag: 'w' });
-      try { fs.linkSync(mine, key); } finally { try { fs.unlinkSync(mine); } catch { /* gone */ } }
+      try { fs.linkSync(mine, key); }
+      catch (e) {
+        const code = (e as NodeJS.ErrnoException).code;
+        if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'ENOSYS' && code !== 'EOPNOTSUPP' && code !== 'EXDEV') throw e;
+        // No hard links here (FAT/exFAT, some FUSE/network mounts): exclusive create instead. A reader may see it
+        // half-written; the PARTIAL_LOCK_GRACE_MS rule above treats a young unreadable lock as live.
+        fs.writeFileSync(key, fs.readFileSync(mine, 'utf8'), { flag: 'wx' });
+      } finally { try { fs.unlinkSync(mine); } catch { /* gone */ } }
       held.add(key);
       return true;
     } catch (e) {
@@ -66,9 +75,26 @@ export function tryLock(lockFile: string): boolean {
       try { if (Date.now() - fs.statSync(key).mtimeMs < PARTIAL_LOCK_GRACE_MS) return false; } catch { continue; }
     }
     if (pidAlive(owner.pid)) return false;
-    try { if (fs.readFileSync(key, 'utf8') === raw) fs.unlinkSync(key); } catch { /* another process took it first */ }
+    removeStaleLock(key, raw);
   }
   return false;
+}
+
+/** Remove a stale lock without racing another taker: removals are serialized by an exclusive guard file, and the lock is
+ *  re-read under it. Without the guard, two takers that both saw the same dead lock could each unlink, the second one
+ *  removing the first's fresh live lock. A lock cannot be replaced while the stale one exists, so re-read + unlink under
+ *  the guard is atomic against other guard holders. */
+function removeStaleLock(key: string, raw: string): void {
+  const guard = key + '.takeover';
+  try { fs.writeFileSync(guard, String(process.pid), { flag: 'wx' }); }
+  catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return;
+    // A taker that died holding the guard must not block takeover forever.
+    try { if (Date.now() - fs.statSync(guard).mtimeMs > GUARD_STALE_MS) fs.unlinkSync(guard); } catch { /* gone */ }
+    return;
+  }
+  try { if (fs.readFileSync(key, 'utf8') === raw) fs.unlinkSync(key); } catch { /* gone or taken */ }
+  finally { try { fs.unlinkSync(guard); } catch { /* gone */ } }
 }
 
 export function unlock(lockFile: string): void {

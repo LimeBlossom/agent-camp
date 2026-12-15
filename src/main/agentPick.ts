@@ -54,6 +54,8 @@ export interface AgentPickDeps {
   log?(row: Record<string, unknown>): void;
   /** Tell the Boss the same differing pick has repeated with no switch (a silent loop); once per run of repeats. */
   reportSwitchLoop?(agentId: string, text: string): void;
+  /** The card clone refusal that last stopped this agent's fresh start on this card, if any: the real cause of a pick that never spawns. */
+  cloneRefusal?(agentId: string, cardId: string): { error: string; kind: string } | null;
   /** Tell the Boss a pin was ignored because a reservation keeps its engine from this step. */
   reportPin(agentId: string, text: string): void;
   /** Extra fields for the ledger row. */
@@ -112,6 +114,14 @@ export function createAgentPicker(deps: AgentPickDeps) {
     if (next.count < SWITCH_LOOP_PICKS || next.reported) return;
     next.reported = true;
     const error = `${agentId} was picked onto ${entryLabel(chosen)} ${next.count} times in a row but its session is still on ${entryLabel(current)}: the switch is not happening`;
+    const refusal = typeof base.card === 'string' ? deps.cloneRefusal?.(agentId, base.card) : null;
+    if (refusal) {
+      // The picks never spawned because the card clone was refused: a restart cannot fix that, so name the refusal.
+      const cause = `${agentId} cannot start card ${String(base.card)}: its card clone was refused (${refusal.kind}): ${refusal.error}. The model pick is not the problem and a restart will not help; free or resolve that branch holder.`;
+      deps.ledger({ kind: 'agent-pick-error', ...base, error: cause, cloneRefused: true });
+      deps.reportSwitchLoop?.(agentId, cause);
+      return;
+    }
     deps.ledger({ kind: 'agent-pick-error', ...base, error });
     deps.reportSwitchLoop?.(agentId, `${error}. Its fresh start is not taking the pick; restart the agent or check why the spawn is refused.`);
   }

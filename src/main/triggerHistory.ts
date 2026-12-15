@@ -18,7 +18,7 @@
  * spreading the caller's object: a caller that hands us a whole `WebhookTrigger`
  * (which carries `secret`) still gets only the ledger fields persisted.
  */
-import { app } from 'electron';
+import { app } from './electronBridge';
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { randomBytes } from 'node:crypto';

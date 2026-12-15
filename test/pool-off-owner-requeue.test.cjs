@@ -53,7 +53,9 @@ test('a switched-off owner keeps a card whose done awaits review or merge', asyn
   const waiting = card('c3', 'w1', { review: { by: 'rowlet', stage: 'reviewer' }, verifying: { branch: 'w1/c3', since: NOW } });
   const { hive, get } = await floor(t, [waiting], ['w1']);
   assert.deepEqual(hive.reclaimUnavailablePoolCards(), []);
-  assert.equal(get('c3').assignee, 'w1');
+  // Card 3523: the hand-off released the assignee; the author stays on handedOff.by and nothing reclaims the card.
+  assert.ok(!get('c3').assignee);
+  assert.equal(get('c3').handedOff?.by, 'w1');
 });
 
 test('a switched-off assignee releases its todo pool card', async (t) => {

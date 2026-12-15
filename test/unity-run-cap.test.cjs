@@ -194,6 +194,25 @@ test('a queued preflight request keeps the cooldown; a claimed one does not', li
   assert.equal(ok.result.ok, true);
 });
 
+test('malformed, stale or non-file request entries do not count as waiting', linuxOnly, async (t) => {
+  const h = harness(t);
+  h.letGo();
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).result.ok, true);
+  h.clock.now += 10_000;
+  const pre = path.join(h.hive, 'unity-preflight', 'requests');
+  fs.mkdirSync(path.join(pre, 'dir.json'), { recursive: true });
+  fs.writeFileSync(path.join(pre, 'bad.json'), '{not json');
+  fs.writeFileSync(path.join(pre, 'arr.json'), '[]');
+  const old = path.join(pre, 'old.json');
+  fs.writeFileSync(old, '{}');
+  const past = new Date(Date.now() - 2 * 60 * 60 * 1000);
+  fs.utimesSync(old, past, past);
+  fs.mkdirSync(path.join(h.hive, 'agents', 'a2', 'unity-requests'), { recursive: true });
+  fs.writeFileSync(path.join(h.hive, 'agents', 'a2', 'unity-requests', 'bad.json'), '');
+  const ok = await h.broker.handle('a1', h.request('a1', h.projects[1]));
+  assert.equal(ok.result.ok, true);
+});
+
 test('another agent whose only request is claimed into .running/ is not waiting, so the cooldown is skipped', linuxOnly, async (t) => {
   const h = harness(t);
   h.letGo();

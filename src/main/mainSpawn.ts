@@ -1,5 +1,5 @@
 // Agent spawn: jail wiring, spawnAgentCore, spawnAgentProcess (split out of index.ts by card 4500)
-import { ipcMain, BrowserWindow, clipboard, dialog } from 'electron';
+import { ipcMain, BrowserWindow, clipboard, dialog } from './electronBridge';
 import { admitSpawn } from './spawnGate';
 import type { Difficulty } from '../shared/difficulty';
 import { codexSandboxLevelFor, applyCodexNetwork, applyCodexSandbox } from '../shared/codexSandbox';
@@ -233,9 +233,7 @@ export function installSpawn(): void {
   // which point the restore has already landed and we paste the PREVIOUS text.
   // A `sendSync` read completes inside the keydown handler, before the tool gets
   // a chance to put the old contents back.
-  ipcMain.on('app:readClipboardSync', (evt) => {
-    try { evt.returnValue = clipboard.readText(); } catch { evt.returnValue = ''; }
-  });
+  // app:readClipboardSync lives in mainLocalIpc (sync IPC stays in Electron main).
   // NOTE: the terminal theme is mirrored into each agent's per-session Claude
   // settings at spawn (hive.ensureAgent theme option) — deliberately NOT via
   // `claude config set -g theme`, which would also restyle the user's own
@@ -1220,7 +1218,7 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
   }
   // Apply after model selection and hive injection so every launch path gets the worker cap,
   // and the Boss's own CLI compacts at the Boss budget (the hourly /compact tick alone let it run past it).
-  Object.assign(opts, contextLaunch(opts, provider, contextRule('compact')));
+  Object.assign(opts, contextLaunch(opts, provider, contextRule('compact'), readConfig().agentAutoCompactAt?.[agentId]));
   if (localOnly !== isLocalOnlyAgent(readConfig(), agentId)) {
     return { ok: false, error: 'Local-only policy changed during launch. Retry the launch.' };
   }

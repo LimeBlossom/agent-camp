@@ -109,7 +109,7 @@ async function reworkFloor(t) {
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.setLiveAgentSource(() => []);
-  hive.writeTasks([{ id: 'c', title: 'Card', assignee: 'w1', assignment: 'pool', status: 'blocked', dependsOn: [], createdAt: '2026-12-05T00:00:00Z' }]);
+  hive.writeTasks([{ id: 'c', title: 'Card', assignee: 'w1', assignment: 'pool', status: 'blocked', project: 'PokeCamp', dependsOn: [], createdAt: '2026-12-05T00:00:00Z' }]);
   fs.writeFileSync(path.join(home, 'hive', 'agents', 'god-1', 'outbox', 'm0.json'),
     JSON.stringify({ to: 'w1', act: 'request', subject: 'rework', body: 'again', rework: 'c', escalate: false }), 'utf8');
   await hive.routeOnce();
@@ -204,4 +204,22 @@ test('measureRecords reports the tool-result share of cache reads', async () => 
   assert.equal(r.cacheReadTokens, 2000);
   assert.equal(r.toolResultCacheReadTokens, 200);
   assert.equal(r.toolResultCacheReadShare, 0.1);
+});
+
+test('endTurnStats measures the closing text of each turn, skipping sidechains and tool-call endings', async () => {
+  const { endTurnStats } = await load();
+  const user = (ms, text) => ({ type: 'user', timestamp: iso(ms), message: { content: text } });
+  const recs = [
+    user(T0, 'go'),
+    asst(T0 + MINUTE, 'a', usage(1), [{ type: 'text', text: 'abcde' }]),
+    toolResult(T0 + 2 * MINUTE, 't1', 'r'),
+    asst(T0 + 3 * MINUTE, 'b', usage(1), [{ type: 'text', text: '1234567890' }]),
+    asst(T0 + 3 * MINUTE, 'c', usage(1), [{ type: 'text', text: 'side'.repeat(50) }], { isSidechain: true }),
+    user(T0 + 4 * MINUTE, 'next'),
+    asst(T0 + 5 * MINUTE, 'd', usage(1), [{ type: 'tool_use', id: 't2', name: 'Bash', input: {} }]),
+  ];
+  const r = endTurnStats([recs], T0, T0 + 60 * MINUTE);
+  assert.equal(r.turns, 1);
+  assert.equal(r.noTextTurns, 1);
+  assert.equal(r.meanChars, 10);
 });

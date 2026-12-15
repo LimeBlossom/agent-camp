@@ -196,7 +196,7 @@ async function page(p, failBringBack = false) {
         : await p.request(path, payload);
       return { status: result.status, json: async () => result.body };
     },
-    setInterval(fn) { timer = fn; },
+    setInterval: (fn) => { timer = fn; },
   });
   await tick(); await tick();
   return {

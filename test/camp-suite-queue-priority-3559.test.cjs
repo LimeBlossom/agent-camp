@@ -130,3 +130,16 @@ test('a depended-on low card still runs ahead of a next card that nothing waits 
   await f.hive.campSuiteQueue;
   assert.deepEqual(f.order, ['w/b', 'w/nx']);
 });
+
+test('a low job passed over SUITE_JOB_PASSED_OVER_MAX times runs next, ahead of higher priority jobs', async (t) => {
+  const { SUITE_JOB_PASSED_OVER_MAX } = loadTs('src/main/hiveTypes.ts');
+  const highs = Array.from({ length: SUITE_JOB_PASSED_OVER_MAX + 2 }, (_, i) => ({ id: `h${i}`, status: 'doing', priority: 'high' }));
+  const f = floor(t, [{ id: 'lo', status: 'doing', priority: 'low' }, ...highs]);
+  f.queue('w/lo', 'lo');
+  for (const h of highs) f.queue(`w/${h.id}`, h.id);
+  await f.hive.campSuiteQueue;
+  assert.equal(f.order.indexOf('w/lo'), SUITE_JOB_PASSED_OVER_MAX, 'the low job ran right after its last pass');
+  await f.hive.appends?.flush?.();
+  const starved = f.rows().filter((r) => r.kind === 'suite-starved-head');
+  assert.deepEqual(starved.map((r) => [r.branch, r.passedOver]), [['w/lo', SUITE_JOB_PASSED_OVER_MAX]]);
+});

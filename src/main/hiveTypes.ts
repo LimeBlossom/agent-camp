@@ -1,9 +1,11 @@
 // Types, constants and small pure helpers of the Hive (split out of hive.ts by card 4500).
 import type { AgentMcp } from '../shared/agentMcp';
+import type { HiveStore } from './hiveSeams';
 import type { AgentProvider } from '../shared/agentProvider';
 import type { ApproveAction, LimeApproval } from './approvedMerge';
 import type { CardFocus } from '../shared/focusedTime';
 import type { CardModelRun } from '../shared/cardModels';
+import type { HandedOff } from '../shared/settleHandoff';
 import type { CardNeed } from '../shared/cardNeeds';
 import type { CardResult } from '../shared/resultsFeed';
 import type { CardStep } from '../shared/cardSteps';
@@ -113,6 +115,9 @@ export interface HiveMessage {
 
 /** One question→answer exchange with the human, recorded ON the task card so
  *  the decision trail stays with the work it unblocked. */
+/** Card 827: what re-drives a done held at the merge gate (the merge review and merge run again with these). */
+export interface PlayerTextDone { sender: string; msg: HiveMessage; initial: { repo: string; branch: string; head: string; target: string; testLine: string; cardId?: string; worktree?: string } }
+
 export interface HumanQA {
   q: string;
   a?: string;
@@ -148,6 +153,10 @@ export interface HiveTask {
   assignee?: string;
   assignment?: 'manual' | 'pool';
   preferredAssignee?: string | null;
+  /** Until this time only preferredAssignee may claim the card: a gate decline keeps it for the worker that holds its branch. */
+  preferredUntil?: string;
+  /** Card 3523: the worker a hand-off released this card from (settleHandoff rule e); the author for a later close. */
+  releasedBy?: string;
   claimId?: string;
   claimedAt?: string;
   claimStartedAt?: string;
@@ -254,6 +263,17 @@ export interface HiveTask {
   gateResolutions?: GateResolution[];
   /** Card 3961: a merge ask held off ASK ME until its head has a merge review with no unresolved blocking finding. */
   heldAsk?: { entry: HumanQA; action: ApproveAction; since: string; blockedHead?: string; failedHead?: string };
+  /** Card 827: the done held at the merge gate while Lime rules on wording the card did not ask for (keep or cut). */
+  playerTextHold?: { strings: string[]; head: string; q: string; askedAt: string; done?: PlayerTextDone };
+  /** Card 827: strings Lime kept, and strings she cut; both outlive a reassign, since Lime ruled on the words. */
+  playerTextApproved?: string[];
+  playerTextCut?: string[];
+  /** Card 827: commits whose game-writing load could not be read, held for the Boss's writingLoadAccept. */
+  writingLoadHold?: { keys: string[]; head: string; done?: PlayerTextDone };
+  /** Card 827: hold keys (session:sha7) the Boss accepted as loaded. */
+  writingLoadAccepted?: string[];
+  /** Card 827: a held done to drive through the merge review again (set by keep or an accept; the sweep runs it). */
+  playerTextRedrive?: PlayerTextDone;
   /** The Boss's passed review (reviewPassedMerge.ts): a rebase-only done merges with no second pass. Cleared once spent. */
   reviewPassed?: ReviewPassed;
   /** Card 5567: a landed passed review closed this card; its worktree closeout is still owed (retried each pool pass). */
@@ -275,6 +295,8 @@ export interface HiveTask {
   /** Harness-owned: the worker's done for this card is held at the Camp merge gate. While set the card is a typed wait
    *  (shared/waitingOn.ts), so it is not the worker's current card. */
   verifying?: { branch: string; since: string };
+  /** Card 3390: set while the card's done waits on the Boss (review, verifying or approveAction); see shared/settleHandoff. */
+  handedOff?: HandedOff;
   /** Set while the harness runs this card's testsReady against the merge base (card 2504): a typed harness-check wait. */
   baseCheck?: { by: string; since: string };
   /** Harness-owned: a human answer held back because `for` was busy on another card; released when it is free. */
@@ -287,10 +309,12 @@ export interface HiveTask {
   dirtyWorktreeResolution?: 'keep' | 'discard' | null;
   /** Set when a prior holder's uncommitted work refused this card's start (hive.workerContextFor): a typed wait (shared/waitingOn.ts) until the holder's worktree is clean, its branch head moves or the Boss records a resolution. */
   dirtyWorktreeWait?: { holder: string; path: string; branch: string; head?: string; count: number; deadHolder: boolean; since: string };
+  /** Set when a live agent's worktree holds this card's branch and refused its start: a typed wait until that agent is gone, at rest off this card, or off the branch (liftBranchHeldWaits). */
+  branchHeldWait?: { holder: string; path: string; branch: string; since: string };
   /** Steps a worker finished with stepDone (taskPatch.ts); a tests step finishes with testsReady instead. */
   stepsDone?: Array<{ step: number; title: string; kind?: WorkKind; summary: string; by: string; at: string }>;
   /** Harness-owned: the tests-to-implementation checkpoint on this card (testsCheckpoint.ts). */
-  testsCheckpoint?: { state: 'asked' | 'done'; askedAt: string; resolvedAt?: string; /** The assignee it settled for: a reassigned card is unsettled for the new assignee (card 1183). */ assignee?: string };
+  testsCheckpoint?: { state: 'asked' | 'done'; askedAt: string; resolvedAt?: string; outcome?: 'restart' | 'no-restart'; /** The assignee it settled for: a reassigned card is unsettled for the new assignee (card 1183). */ assignee?: string };
   /** Short board project name ("WWR", "PokeCamp"); campTools VALID_PROJECTS. */
   project?: string;
   /** Files saved with the card, e.g. a hotkey snip's PNG, context and logs (snipCard.ts). */
@@ -309,6 +333,8 @@ export interface AgentMeta {
   /** Michael's prep assistant — enriches prompts and forwards them to Michael.
    *  Send-only: excluded from broadcast fan-out so it never drains an inbox. */
   isAssistant?: boolean;
+  /** Spawned for direct assignment only: never enrolled in poolAssignment.workers. */
+  directAssignOnly?: boolean;
 }
 
 export interface RegistryAgent extends AgentMeta {
@@ -434,6 +460,36 @@ export const GT_SUITE_JOB_BOUND_MS = 90 * 60 * 1000;
 export const GT_BATCH_VERDICT_MAX = 32;
 /** Gate runs one batch may spend bisecting before it leaves the rest to their own jobs: every merge in the serial lane waits on the batch. */
 export const CAMP_BATCH_RUNS_MAX = 12;
+/** Most dones one batch gate combines; a lane's window starts here, halves after a batch with a red or unjudged done, and grows by one after a clean one. */
+export const CAMP_BATCH_SIZE_MAX = 16;
+/** The smallest window a run of red batches can shrink a lane to. */
+export const CAMP_BATCH_SIZE_MIN = 2;
+/** A conflicting branch forked this long before its target's tip goes back to its worker to rebase; the gate resolver does not try it. */
+export const GATE_RESOLVE_FORK_AGE_MAX_MS = 24 * 60 * 60 * 1000;
+/** How long a card the gate declined stays reserved for the worker whose branch it is (preferredUntil). */
+export const DECLINE_RESERVE_MS = 30 * 60_000;
+/** Conflict stacks the gate resolves at once; each run holds a scratch worktree and a resolver or reviewer agent. */
+export const GATE_CONFLICT_STACKS_MAX = 3;
+/** Resolver summaries a stack hands the next resolve on the same files. */
+export const GATE_STACK_NOTES_KEPT = 8;
+/** Conflicting dones for one repo and target whose conflicts share a file: resolved one after another, each on top of the one
+ *  before, so a later resolution already holds the earlier ones. Stacks that share no file resolve side by side. */
+export interface GateConflictStack {
+  repo: string;
+  target: string;
+  /** The files its members conflict in; empty for the one stack that takes dones whose files could not be read. */
+  files: Set<string>;
+  chain: Promise<void>;
+  /** Members queued on the chain and not finished. */
+  pending: number;
+  /** The last resolved member's tip: the next member resolves onto it. Unset until one resolves. */
+  tip?: string;
+  /** Branches resolved into tip, oldest first. */
+  members: string[];
+  notes: string[];
+}
+/** A waiting suite job that this many later jobs have run ahead of runs next, whatever its rank, so priority never starves it. */
+export const SUITE_JOB_PASSED_OVER_MAX = 8;
 /** How long a batch's head may sit in review while the dones its batch covered wait to land behind it (card 931). */
 export const BATCH_REVIEW_HOLD_MS = 20 * 60_000;
 /** Queue places kept per repo, target and branch, so a re-queued done goes back to its earlier place. */
@@ -758,6 +814,12 @@ export function dropUndefinedDeep(v: object): void {
     if (x === undefined) delete rec[k];
     else if (x && typeof x === 'object') dropUndefinedDeep(x);
   }
+}
+
+/** writeIfChanged on a HiveStore. */
+export function writeIfChangedIn(store: HiveStore, path: string, data: string): void {
+  try { if (store.readText(path) === data) return; } catch { /* missing: write it */ }
+  store.writeText(path, data);
 }
 
 /** writeFileSync that leaves the file (and its mtime) alone when the content is already there. */
