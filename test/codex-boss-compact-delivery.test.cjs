@@ -104,7 +104,7 @@ function mainHarness() {
     control: { snapshot: () => control },
     limitHeld: () => !!control.limit,
     closingTime: { isActive: () => !!control.closing },
-    restartPending: { isOn: () => !!control.restart },
+    turnsHeld: () => !!control.restart,
     liveWebContents: () => rendererUp ? sender : null,
     ipcMain: { handle: (channel, handle) => handlers.set(channel, handle) },
     ptyManager: { write: (id, bytes) => {

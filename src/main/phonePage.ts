@@ -1,6 +1,7 @@
 import { parsePhoneMarkdown, phoneMediaNode } from './phoneMarkdown';
 import { DEFAULT_APP_TITLE } from '../shared/themePack';
 import { askSortOrDefault, compareByDate, DATE_SORTS, SORT_LABELS } from '../shared/tasksFilter';
+import { DAILY_REVIEW_KIND, DAILY_REVIEW_LABEL } from '../shared/cardOrigin';
 
 /** The phone view's single page (served by phone.ts). Self-contained: inline
  *  CSS and JS, no external requests. Agent text is set with textContent. */
@@ -89,6 +90,9 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
 .pchip { padding: 6px 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--chip); color: var(--ink); font-size: 14px; }
 .wchip { padding: 6px 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--chip); color: var(--ink); font-size: 14px; }
 .wchip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.mochips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
+.mochip { padding: 6px 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--chip); color: var(--ink); font-size: 14px; }
+.mochip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .pchip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
 .err { color: var(--warn); font-size: 13px; margin-top: 4px; }
 .gate { text-align: center; padding: 48px 16px; }
@@ -141,6 +145,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
 .task-title { font-size: 14px; font-weight: 500; color: var(--ink); line-height: 1.35; }
 .task-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 5px; font-size: 12px; }
 .task-wait { font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--ink2); font-weight: 600; }
+.task-origin { font-size: 11px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--accent); color: var(--accent); font-weight: 600; }
 .task-wait.lime { background: var(--accent); border-color: var(--accent); color: #fff; }
 .task-proj { font-size: 11px; padding: 1px 6px; border-radius: 4px; background: var(--chip); color: var(--ink2); font-weight: 600; }
 .status.doing { background: var(--busy); color: #fff; }
@@ -210,6 +215,8 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
   var TASK_QUERY_KEY = 'md-phone-taskQuery';
   var TASK_WAITING_KEY = 'md-phone-taskWaiting';
   var WAITING_LABEL = { lime: 'Lime', card: 'Another card', worker: 'A worker', progress: 'In progress' };
+  var DAILY_REVIEW_KIND = ${JSON.stringify(DAILY_REVIEW_KIND)};
+  var DAILY_REVIEW_LABEL = ${JSON.stringify(DAILY_REVIEW_LABEL)};
   var taskWaiting = (function () { try { var v = localStorage.getItem(TASK_WAITING_KEY) || ''; return WAITING_LABEL[v] ? v : ''; } catch (e) { return ''; } })();
   var taskPriority = (function () { try { var v = localStorage.getItem(TASK_PRIORITY_KEY) || ''; return v === 'next' || v === 'high' || v === 'medium' || v === 'low' ? v : ''; } catch (e) { return ''; } })();
   var taskQuery = (function () { try { return localStorage.getItem(TASK_QUERY_KEY) || ''; } catch (e) { return ''; } })();
@@ -486,17 +493,17 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     });
     return box;
   }
-  function composer(key, placeholder, onSend) {
+  function composer(key, placeholder, onSend, sendLabel, allowEmpty) {
     var wrap = el('div');
     var ta = el('textarea');
     ta.placeholder = placeholder;
     ta.dataset.key = key;
     ta.value = drafts[key] || '';
     ta.oninput = function () { drafts[key] = ta.value; };
-    var b = el('button', 'send', 'Send');
+    var b = el('button', 'send', sendLabel || 'Send');
     b.onclick = function () {
       var text = ta.value.trim();
-      if (!text) return;
+      if (!text && !allowEmpty) return;
       b.disabled = true;
       onSend(text).then(function (r) {
         if (r && r.ok) { drafts[key] = ''; errors[key] = ''; ta.value = ''; b.disabled = false; refresh(); }
@@ -615,6 +622,9 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     }
     if (err) box.appendChild(el('div', 'muted', err));
     return box;
+  }
+  function setMergeOnly(on) {
+    api('/api/merge-only', { on: on }).then(function () { refresh(); }).catch(function () { refresh(); });
   }
   function setRestart(on, kind) {
     api('/api/restart-pending', on ? { on: true, kind: kind } : { on: false }).then(function (r) {
@@ -826,11 +836,12 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
   function renderAsk() {
     if (!data.asks.length) { put('a:none', function () { return el('p', 'muted', 'Nothing is waiting on you.'); }); return; }
     var projects = projectCounts(data.asks);
-    if (projects.length > 1 || project) put('a:chips:' + JSON.stringify([projects, project, data.asks.length]), function () {
+    // A saved chip whose project has no asks is stale: show everything rather than hide every ask.
+    var active = projects.some(function (p) { return p.project === project; }) ? project : '';
+    if (projects.length > 1) put('a:chips:' + JSON.stringify([projects, active, data.asks.length]), function () {
       var bar = el('div', 'pchips');
-      bar.appendChild(chip('All', data.asks.length, !project, ''));
-      projects.forEach(function (p) { bar.appendChild(chip(p.project, p.count, project === p.project, p.project)); });
-      if (project && !projects.some(function (p) { return p.project === project; })) bar.appendChild(chip(project, 0, true, project));
+      bar.appendChild(chip('All', data.asks.length, !active, ''));
+      projects.forEach(function (p) { bar.appendChild(chip(p.project, p.count, active === p.project, p.project)); });
       return bar;
     });
     put('a:sort:' + askSort, function () {
@@ -845,24 +856,49 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
       });
       return sortRow;
     });
-    var shown = (project ? data.asks.filter(function (q) { return q.project === project; }) : data.asks)
+    var shown = (active ? data.asks.filter(function (q) { return q.project === active; }) : data.asks)
       .slice()
       .sort(function (a, b) { return compareByDate(a.askedAt, b.askedAt, askSort); });
-    if (!shown.length) put('a:none:' + project, function () { return el('p', 'muted', 'Nothing from ' + project + ' is waiting on you.'); });
     shown.forEach(function (q) {
       put('a:' + JSON.stringify([q, fmtWhen(q.askedAt), errors['ans:' + q.id + ':' + q.q] || '', errors['bl:' + q.id] || '']), function () { return askCard(q); });
     });
+  }
+  // Which result row has an action box open: 'reply' | 'followup' | 'reopen', by cardId|at.
+  var resultOpen = {};
+  function resultRowKey(r) { return r.cardId + '|' + r.at; }
+  function resultActions(r) {
+    var k = resultRowKey(r);
+    var wrap = el('div');
+    var row = el('div', 'btnrow');
+    var kinds = [['reopen', 'Reopen'], ['followup', 'Make follow-up card'], ['reply', 'Reply']];
+    kinds.forEach(function (kd) {
+      var b = el('button', 'pchip' + (resultOpen[k] === kd[0] ? ' on' : ''), kd[1]);
+      b.onclick = function () { resultOpen[k] = resultOpen[k] === kd[0] ? '' : kd[0]; render(); };
+      row.appendChild(b);
+    });
+    wrap.appendChild(row);
+    var kind = resultOpen[k];
+    if (kind) {
+      var path = kind === 'reopen' ? '/api/results/reopen' : kind === 'reply' ? '/api/results/reply' : '/api/results/follow-up';
+      var hint = kind === 'reopen' ? 'Why reopen? (optional)' : kind === 'reply' ? 'Reply to the worker and the Boss' : 'What should the follow-up card do?';
+      var key = 'res:' + kind + ':' + k;
+      wrap.appendChild(composer(key, hint, function (text) {
+        return api(path, { cardId: r.cardId, at: r.at, text: text }).then(function (res) { if (res && res.ok) resultOpen[k] = ''; return res; });
+      }, kind === 'reopen' ? 'Reopen card' : kind === 'reply' ? 'Send' : 'Make card', kind === 'reopen'));
+    }
+    return wrap;
   }
   function renderResults() {
     var items = data.results || [];
     if (!items.length) { put('r:none', function () { return el('p', 'muted', 'Nothing here yet. Answers to your questions and passed final checks land here.'); }); return; }
     items.forEach(function (r) {
-      put('r:' + JSON.stringify([r, fmtWhen(r.at)]), function () {
+      put('r:' + JSON.stringify([r, fmtWhen(r.at), resultOpen[resultRowKey(r)] || '', errors['res:' + (resultOpen[resultRowKey(r)] || '') + ':' + resultRowKey(r)] || '']), function () {
         var c = el('div', 'card');
         c.appendChild(titleLink('name', r.cardId, r.title));
         var meta = el('div', 'muted', (r.label === 'check' ? 'Check passed' : 'Answer') + (r.seen ? '' : ' - new') + (fmtWhen(r.at) ? ' - ' + fmtWhen(r.at) : ''));
         c.appendChild(meta);
         c.appendChild(questionNode(r.text));
+        c.appendChild(resultActions(r));
         return c;
       });
     });
@@ -1083,6 +1119,20 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     var filterOn = !!(taskProject || taskAssignee || taskPriority || taskWaiting || taskQuery || taskStatus);
 
     var mergeLanes = data.mergeProgress || [];
+    var mergeOnlyOn = data.mergeOnly === true;
+    var drained = mergeLanes.every(function (l) { return !l.running && !l.queue.length; });
+    put('t:mergeonly:' + mergeOnlyOn + drained, function () {
+      var box = el('div', 'mobox');
+      var mrow = el('div', 'mochips');
+      mrow.appendChild(el('span', 'mochip' + (mergeOnlyOn ? ' on' : ''), 'merge-only ' + (mergeOnlyOn ? 'on' : 'off')));
+      var mbtn = el('button', 'mochip', mergeOnlyOn ? 'Turn off' : 'Turn on');
+      mbtn.setAttribute('aria-label', mergeOnlyOn ? 'Turn merge-only off' : 'Turn merge-only on');
+      mbtn.onclick = function () { setMergeOnly(!mergeOnlyOn); };
+      mrow.appendChild(mbtn);
+      box.appendChild(mrow);
+      if (mergeOnlyOn && drained) box.appendChild(el('div', 'muted', 'queue drained, new work paused'));
+      return box;
+    });
     put('t:merge:' + JSON.stringify(mergeLanes), function () {
       var box = el('div', 'pmerge-lines');
       mergeLanes.forEach(function (l) {
@@ -1091,7 +1141,10 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
         var parts = [l.lane.toUpperCase() + ' [' + bar + ']'];
         if (l.running) {
           parts.push(l.cards + (l.cards === 1 ? ' card' : ' cards'));
-          parts.push(l.expectedMin === null ? l.elapsedMin + ' min' : l.elapsedMin + ' of ~' + l.expectedMin + ' min');
+          var runDone = l.runElapsedMin === null || l.runElapsedMin === undefined ? l.elapsedMin : l.runElapsedMin;
+          if (l.run) parts.push('run ' + l.run + ' of up to ' + l.runsMax);
+          parts.push(l.expectedMin === null ? runDone + ' min' : runDone + ' of ~' + l.expectedMin + ' min');
+          if (l.run) parts.push(l.elapsedMin + ' min in all');
         } else {
           parts.push('idle');
         }
@@ -1130,6 +1183,8 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
         waitWrap.appendChild(chip);
       });
       wrap.appendChild(waitWrap);
+      var ac = opts.awaitingClose;
+      wrap.appendChild(el('p', 'muted', 'Awaiting close ' + ((ac && ac.awaiting) || 0) + (ac && ac.stale ? ' (' + ac.stale + ' stale)' : '')));
 
       var row = el('div', 'tfilter-row');
 
@@ -1203,7 +1258,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
       return searchRow;
     });
 
-    put('t:sortbar:' + JSON.stringify([taskStatus, taskProject, taskAssignee, taskPriority, taskWaiting, taskQuery, taskSort, taskSortDir, total, boardTotal, tasksPending]), function () {
+    put('t:sortbar:' + JSON.stringify([taskStatus, taskProject, taskAssignee, taskPriority, taskWaiting, taskQuery, taskSort, taskSortDir, total, boardTotal, tasksPending, taskStatus === 'review' ? data.reviewWaitCounts : null]), function () {
       var wrap = el('div', 'tfilter-bar');
       var sortRow = el('div', 'tsort-row');
       sortRow.appendChild(el('span', 'tsort-label', 'Sort:'));
@@ -1227,6 +1282,14 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
       }
       wrap.appendChild(sortRow);
 
+      if (taskStatus === 'review' && data.reviewWaitCounts) {
+        var rwc = data.reviewWaitCounts;
+        var rwParts = [];
+        [['merge-suite', 'suite'], ['reviewer', 'reviewer'], ['boss-review', 'Boss'], ['merge-approval', 'approval'], ['stranded', 'stranded']].forEach(function (k) {
+          if (rwc[k[0]]) rwParts.push(rwc[k[0]] + ' ' + k[1]);
+        });
+        if (rwParts.length) wrap.appendChild(el('div', 'tcount', 'Review waiting on: ' + rwParts.join(' · ')));
+      }
       if (filterOn) {
         wrap.appendChild(el('div', 'tcount', tasksPending ? 'Updating...' : total + ' of ' + boardTotal + ' tasks'));
         var actBar = el('div', 'tactive-bar');
@@ -1293,7 +1356,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
         return p;
       });
     } else {
-      put('t:list:' + JSON.stringify([taskPage, taskSort, taskSortDir, pageTasks.map(function (t) { return [t.id, t.title, t.status, t.assignee, t.project, t.createdAt || '', t.startedAt || '', t.doneAt || '', t.updatedAt || '', t.waitingOn || '']; })]), function () {
+      put('t:list:' + JSON.stringify([taskPage, taskSort, taskSortDir, pageTasks.map(function (t) { return [t.id, t.title, t.status, t.assignee, t.project, t.createdAt || '', t.startedAt || '', t.doneAt || '', t.updatedAt || '', t.waitingOn || '', (t.origin && t.origin.kind) || '', t.wait ? t.wait.line : '']; })]), function () {
         var c = el('div', 'card');
         pageTasks.forEach(function (t) {
           var d = el('div', 'task');
@@ -1308,6 +1371,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
             meta.appendChild(el('span', 'muted', '@' + nameFor(t.assignee)));
           }
           if (t.waitingOn) meta.appendChild(el('span', 'task-wait ' + t.waitingOn, WAITING_LABEL[t.waitingOn]));
+          if (t.origin && t.origin.kind === DAILY_REVIEW_KIND) meta.appendChild(el('span', 'task-origin', DAILY_REVIEW_LABEL));
           if (taskSort === 'started') {
             var sTxt = fmtShortDate(taskStartIso(t));
             if (sTxt) meta.appendChild(el('span', 'muted', 'Started ' + sTxt));
@@ -1316,6 +1380,11 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
             if (fTxt) meta.appendChild(el('span', 'muted', 'Finished ' + fTxt));
           }
           d.appendChild(meta);
+          if (t.wait) {
+            var wl = el('div', 'task-meta', t.wait.line);
+            if (t.wait.kind === 'stranded') { wl.style.color = '#c0392b'; wl.style.fontWeight = '600'; }
+            d.appendChild(wl);
+          }
           c.appendChild(d);
         });
         return c;

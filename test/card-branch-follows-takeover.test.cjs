@@ -77,3 +77,11 @@ test('an edit that keeps the assignee keeps the branch', async (t) => {
   assert.ok(hive.patchTask('c', { notes: 'n', assignee: 'charmander-mv1d931e' }));
   assert.equal(get().branch, 'charmander/c');
 });
+
+
+test('a takeover from an assignee absent from the registry clears via the id-suffix fallback', async (t) => {
+  const { hive, get } = await setup(t, { assignee: 'squirtle-zzz999', branch: 'squirtle/c', resolvedBranch: 'squirtle/c-r2' });
+  assert.ok(hive.patchTask('c', { assignee: 'grookey-abc123' }));
+  assert.equal(get().branch, undefined);
+  assert.equal(get().resolvedBranch, undefined);
+});

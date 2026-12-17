@@ -69,6 +69,62 @@ test('a brief with no state | path | test table, or a row with no test, is not a
 test('a row whose test name is too short to identify one test is refused at parse, naming the row', () => {
   const short = TABLE + '\n| bossTriage | cleared on restart | `a` |';
   assert.match(String(table().parseDesignTable(short).error), /cleared on restart.*too short/);
+  const t = (name) => table().parseDesignTable(TABLE + `\n| bossTriage | cleared on restart | ${name} |`);
+  assert.match(String(t('`seven77`').error), /too short/, '7 characters is refused');
+  assert.equal(t('`eight888`').error, undefined, '8 characters is accepted');
+  assert.match(String(t('`abc   def`').error), /too short/, 'inner whitespace is collapsed before counting (9 raw, 7 collapsed)');
+});
+
+const withTest = (cell) => TABLE + '\n| bossTriage | cleared on escalate | ' + cell + ' |';
+const RULE = /one literal test title per row.*notes in the Path cell.*one row per generated test/;
+
+test('a Test cell wrapped in single or double quotes is refused with the row named', () => {
+  for (const cell of ["'a fresh Hive over a ledger'", '"a fresh Hive over a ledger"', "`'a fresh Hive over a ledger'`"]) {
+    const e = String(table().parseDesignTable(withTest(cell)).error);
+    assert.match(e, /cleared on escalate/, cell);
+    assert.match(e, RULE, cell);
+  }
+});
+
+test('a Test cell with notes after the closing quote is refused', () => {
+  const e = String(table().parseDesignTable(withTest("`'a fresh Hive over a ledger once' (new Hive per round)`")).error);
+  assert.match(e, /cleared on escalate/);
+  assert.match(e, RULE);
+});
+
+test('a Test cell holding a <placeholder> is refused', () => {
+  const e = String(table().parseDesignTable(withTest("one per kind: 'a <kind> merge result' (6 tests)")).error);
+  assert.match(e, /cleared on escalate/);
+  assert.match(e, RULE);
+  assert.match(String(table().parseDesignTable(withTest('`a <kind> merge result`')).error), RULE);
+});
+
+test('notes after the closing backtick are refused', () => {
+  assert.match(String(table().parseDesignTable(withTest('`clears the claim on escalate` (notes)')).error), RULE);
+});
+
+test('each "; " part of a Test cell is judged: a quoted second part is refused', () => {
+  assert.match(String(table().parseDesignTable(withTest("`a test name`; `'quoted name here'`")).error), RULE);
+});
+
+test('a single backtick pair around "; "-joined titles is accepted', () => {
+  const r = table().parseDesignTable(withTest('`close clears triage; unknown review keeps triage`'));
+  assert.equal(r.error, undefined);
+  assert.equal(r.rows[r.rows.length - 1].test, 'close clears triage; unknown review keeps triage');
+  assert.match(String(table().parseDesignTable(withTest("`close clears triage; 'quoted name here'`")).error), RULE);
+});
+
+test('a backticked title with angle brackets (a generic) is refused, and the error names the generic case', () => {
+  const e = String(table().parseDesignTable(withTest('`returns Array<string> for empty input`')).error);
+  assert.match(e, /Array<string>/);
+  assert.match(e, RULE);
+});
+
+test('a plain backticked name, even with an inner apostrophe, is still accepted', () => {
+  assert.equal(table().parseDesignTable(withTest('`clears the claim on escalate`')).error, undefined);
+  const r = table().parseDesignTable(withTest("`doesn't clear on escalate`"));
+  assert.equal(r.error, undefined);
+  assert.equal(r.rows[r.rows.length - 1].test, "doesn't clear on escalate");
 });
 
 test('the last design table in the brief is the one read, so an appended revision replaces the first', () => {

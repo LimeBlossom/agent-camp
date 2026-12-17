@@ -173,8 +173,7 @@ test('Camp full-suite regressions block a passing subset and reach the Boss in o
     body: `Branch charmander/camp-fix (worktree ${wt}).\n${subset.stdout}`
   });
   await hive.routeSettled();
-  await hive.campSuiteQueue;
-  await hive.routeSettled();
+  await settleCampSuite(hive, () => hive.inbox('god').length === 1);
 
   assert.equal(head(campRepo), base, 'the green subset must not advance lime/local');
   const mail = hive.inbox('god');
@@ -192,8 +191,7 @@ test('Camp can merge with only target failures and without a worker test summary
     body: `Branch charmander/camp-fix (worktree ${wt}).`
   });
   await hive.routeSettled();
-  await hive.campSuiteQueue;
-  await hive.routeSettled();
+  await settleCampSuite(hive, () => head(campRepo) === tip);
 
   assert.equal(head(campRepo), tip, 'the target failure must not hold the worker branch');
 });
@@ -204,7 +202,7 @@ test('Camp discards a passing suite if the worker commit moves, and the rerun on
   await hive.routeSettled();
   assert.equal(hive.inbox('god').length, 0, 'the done waits on verification');
   commit(wt, 'broken-output', 'an untested regression');
-  await settleCampSuite(hive);
+  await settleCampSuite(hive, () => hive.inbox('god').length === 1);
 
   assert.equal(head(campRepo), base);
   const mail = hive.inbox('god');
@@ -240,9 +238,7 @@ test('record suite base', () => fs.appendFileSync(${JSON.stringify(suiteRuns)},
     ...campDone(secondWt), subject: 'camp-fix-two done',
     body: `Branch bulbasaur/camp-fix-two (worktree ${secondWt}).`
   });
-  await hive.routeSettled();
-  await hive.campSuiteQueue;
-  await hive.routeSettled();
+  await settleCampSuite(hive, () => git('-C', campRepo, 'rev-parse', 'lime/local') === head(secondWt));
 
   // The base snapshot now runs beside each candidate and records its own rows ('empty', then 'first'), so check the
   // candidate rows by content: the second suite saw the first merge, and none saw the second fix without it.
@@ -267,8 +263,7 @@ test('a stale non-conflicting Camp branch auto-rebases onto lime/local before ru
   ]);
   post('charmander-abc', campDone(wt));
   await hive.routeSettled();
-  await hive.campSuiteQueue;
-  await hive.routeSettled();
+  await settleCampSuite(hive, () => git('-C', campRepo, 'rev-parse', 'lime/local') === head(wt));
 
   assert.equal(git('-C', campRepo, 'rev-parse', 'lime/local'), head(wt));
   assert.equal(hive.inbox('charmander-abc').length, 0, 'clean auto-rebase should not wake the worker');
@@ -296,8 +291,7 @@ test('through outbox: a Camp decline asks for a rebase onto lime/local, not mast
   ]);
   post('charmander-abc', campDone(wt));
   await hive.routeSettled();
-  await hive.campSuiteQueue;
-  await hive.routeSettled();
+  await settleCampSuite(hive, () => hive.tasks().tasks.find((c) => c.id === 'camp-fix').status === 'todo');
   // Card 2478: the decline goes back on the card, not into the worker's inbox.
   assert.equal(hive.inbox('charmander-abc').length, 0);
   const card = hive.tasks().tasks.find((c) => c.id === 'camp-fix');
@@ -473,7 +467,7 @@ test('advance target with conflicting edit once', () => {
   ]);
   post('charmander-abc', campDone(wt));
   await hive.routeSettled();
-  await settleCampSuite(hive);
+  await settleCampSuite(hive, () => /Could not rebase/.test(String(hive.tasks().tasks.find((c) => c.id === 'camp-fix').notes)));
 
   assert.equal(git('-C', campRepo, 'show', 'lime/local:src/fix.txt'), 'conflicting main edit');
   assert.equal(hive.inbox('charmander-abc').length, 0, 'card 2478: no mail, the card carries it');

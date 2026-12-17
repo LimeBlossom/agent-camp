@@ -14,7 +14,9 @@ function serveState(state, url) {
   if (!state || !state.board) return state;
   const entries = state.board.map((t) => ({ createdAt: '', startedAt: '', doneAt: '', updatedAt: '', priority: '', assignee: '', project: 'Other', ...definedOnly(t) }));
   const panel = phoneTasksPanel(entries, phoneTasksView(new URL(url, 'http://localhost').searchParams.get('tv')));
-  return { ...state, ...panel };
+  // The snapshot's awaiting-close count comes from the whole live board, not the view, so it rides through unchanged.
+  const awaitingClose = state.taskOptions && state.taskOptions.awaitingClose;
+  return { ...state, ...panel, ...(awaitingClose ? { taskOptions: { ...panel.taskOptions, awaitingClose } } : {}) };
 }
 
 module.exports = { serveState };

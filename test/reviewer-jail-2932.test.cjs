@@ -219,7 +219,7 @@ test('spawnsJailed counts the reviewer, so its Codex sandbox level and jail prov
 test('agentJail: the reviewer gets no registry extra folder, only the memory palace, and the reviewer profile', () => {
   const seen = [];
   const fns = indexFns(['agentJail'], {
-    hive: { root: () => '/hive', workspaceOf: () => ({ extraDirs: ['/src', '~/GameDev'] }), otelEndpoint: () => null },
+    hive: { root: () => '/hive', registry: () => ({ agents: {} }), workspaceOf: () => ({ extraDirs: ['/src', '~/GameDev'] }), otelEndpoint: () => null },
     jailAvailable: () => true,
     hiveScratchRoot: () => '/scratch',
     mkdirSync() {},

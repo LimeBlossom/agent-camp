@@ -12,6 +12,19 @@ export function isFloorPaused(s: {
 /** The Pixi floor scenes redraw at most this often: the display rate (60-144 fps) kept the GPU process busy with Camp idle (card 2281). */
 export const FLOOR_MAX_FPS = 30;
 
+/** A floor with no walker, no envelope in flight and no recent input only has desk cursors and breathing to draw (card 5563). */
+export const FLOOR_IDLE_FPS = 10;
+/** Input this recent counts as the user touching the floor. */
+export const FLOOR_INPUT_GRACE_MS = 2000;
+
+export function floorFpsFor(s: { walking: boolean; envelopes: number; sinceInputMs: number }): number {
+  return s.walking || s.envelopes > 0 || s.sinceInputMs < FLOOR_INPUT_GRACE_MS ? FLOOR_MAX_FPS : FLOOR_IDLE_FPS;
+}
+
+export function setFloorFps(ticker: { maxFPS?: number }, fps: number): void {
+  if (ticker.maxFPS !== fps) ticker.maxFPS = fps;
+}
+
 export function capFloorTicker(ticker: { maxFPS?: number }): void {
   ticker.maxFPS = FLOOR_MAX_FPS;
 }

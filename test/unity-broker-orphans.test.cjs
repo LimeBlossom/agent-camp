@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-process because orphan detection scans /proc for a live process group whose -logFile is a results folder.
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 // A Unity run that survived a Camp restart (or hung with a frozen log) must not hold the slot

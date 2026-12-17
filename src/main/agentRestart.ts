@@ -27,11 +27,13 @@ export interface RestartRoster {
   /** True for an agent that exists on the floor. */
   known(id: string): boolean;
   isGod(id: string): boolean;
+  /** True for Pichu, the Dispatcher: it may restart workers too. */
+  isDispatcher?(id: string): boolean;
 }
 
 /** Whether `sender` may restart `body.agentId`, and the request normalised. No side effects. */
 export function validateRestartRequest(sender: string, body: unknown, roster: RestartRoster): RestartCheck {
-  if (!sender || (sender !== roster.godId && !roster.isGod(sender))) return { ok: false, error: 'only the Boss may restart an agent (forbidden)' };
+  if (!sender || (sender !== roster.godId && !roster.isGod(sender) && !roster.isDispatcher?.(sender))) return { ok: false, error: 'only the Boss may restart an agent (forbidden)' };
   const b = body && typeof body === 'object' ? body as Record<string, unknown> : {};
   const agentId = typeof b.agentId === 'string' ? b.agentId.trim() : '';
   if (!AGENT_ID.test(agentId)) return { ok: false, error: `invalid agentId "${String(b.agentId ?? '')}"` };

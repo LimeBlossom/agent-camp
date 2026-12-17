@@ -12,11 +12,11 @@ const loadTs = require('../test-support/load-ts.cjs');
 
 const { spawnHeldByRestart, holdsDormantWake } = loadTs('src/main/restartPending.ts');
 
-const on = { since: '2026-12-05T04:00:00.000Z', by: 'god', inFlight: [], working: [] };
+const on = { kind: 'shutdown', since: '2026-12-05T04:00:00.000Z', by: 'god', inFlight: [], working: [] };
 const todoOnly = [{ id: 'c1', status: 'todo' }];
 
 test('a checkpoint respawn (todo card, no mail) is refused while the restart is pending', () => {
-  assert.match(spawnHeldByRestart(on, { hasMail: false, cards: todoOnly }) ?? '', /restart/i);
+  assert.match(spawnHeldByRestart(on, { hasMail: false, cards: todoOnly }) ?? '', /shutdown/i);
 });
 
 test('the held start runs once the restart is cleared, and not before', () => {

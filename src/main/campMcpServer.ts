@@ -9,6 +9,8 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { getCampMcpTools, handleCampMcpCallAwaited, settleToolCall } from './campTools';
 import { handleWorkerToolCall, workerToolsFor } from './workerTools';
+import { queueToolGateRefusal } from './friction';
+import { DISPATCHER_TOOL_REFUSAL, dispatcherMayCall } from '../shared/bossLane';
 
 const PROTOCOL_VERSION = '2024-11-05';
 const hiveRoot = process.env.HIVE_ROOT ?? '';
@@ -18,6 +20,8 @@ const agentId = process.env.AGENT_ID ?? '';
 const bossId = process.env.CAMP_BOSS_ID;
 // A card worker's launch sets CAMP_ROLE=worker: it serves the worker tools (workerTools.ts), never the Boss's.
 const isWorker = process.env.CAMP_ROLE === 'worker';
+// Pichu's launch sets CAMP_ROLE=dispatcher: the Boss's tools without the Decider's (shared/bossLane.ts).
+const isDispatcher = process.env.CAMP_ROLE === 'dispatcher';
 const isOwner = bossId === undefined || (agentId !== '' && agentId === bossId);
 
 /** Camp's health check reads this to tell a Boss whose camp server never started. */
@@ -41,20 +45,29 @@ function handle(req: Rpc): void {
   if (id === undefined || id === null) return;
   switch (method) {
     case 'initialize':
-      if (isOwner && !isWorker) checkIn();
+      if (isOwner && !isWorker && !isDispatcher) checkIn();
       send({ id, result: { protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'camp', version: '1.0.0' } } });
       return;
     case 'ping':
       send({ id, result: {} });
       return;
     case 'tools/list':
-      send({ id, result: { tools: isWorker ? workerToolsFor(hiveRoot, agentId) : isOwner ? getCampMcpTools(hiveRoot) : [] } });
+      send({ id, result: { tools: isWorker ? workerToolsFor(hiveRoot, agentId) : isDispatcher ? getCampMcpTools(hiveRoot).filter((t) => dispatcherMayCall(t.name)) : isOwner ? getCampMcpTools(hiveRoot) : [] } });
       return;
     case 'tools/call': {
       const name = typeof params?.name === 'string' ? params.name : '';
       const args = (params?.arguments && typeof params.arguments === 'object' ? params.arguments : {}) as Record<string, unknown>;
       if (isWorker) {
         void settleToolCall(handleWorkerToolCall(name, args, { hiveRoot, agentId, cwd: process.cwd() })).then((result) => send({ id, result }));
+        return;
+      }
+      if (isDispatcher) {
+        if (!dispatcherMayCall(name)) {
+          queueToolGateRefusal(hiveRoot, agentId, name);
+          send({ id, result: { isError: true, content: [{ type: 'text', text: DISPATCHER_TOOL_REFUSAL(name) }] } });
+          return;
+        }
+        void settleToolCall(handleCampMcpCallAwaited(name, args, { hiveRoot, agentId })).then((result) => send({ id, result }));
         return;
       }
       if (!isOwner) {

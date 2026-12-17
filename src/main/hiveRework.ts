@@ -1,6 +1,7 @@
 // HiveManager: human answers, rework and send-back patches.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
-import { AMBIGUOUS_NOTE, TOKENS_MOVED_NOTE, bossExceptionNote, classifyApproveAnswer } from './approvedMerge';
+import { holdsWorker } from '../shared/settleHandoff';
+import { AMBIGUOUS_NOTE, TOKENS_MOVED_NOTE, bossExceptionNote, classifyAskAnswer } from './approvedMerge';
 import { APPROVAL_ANSWER, endMergeAsk, joinNote, planTaskMessage } from './taskPatch';
 import { type CardResult, isCardResult, quoteResult } from '../shared/resultsFeed';
 import { DEFAULT_PRIORITY } from '../shared/taskPriority';
@@ -22,6 +23,9 @@ import { tokensMovedSinceAsk } from '../shared/closeFields';
 import { REVIEW_SEND_BACK_CAP, REWORK_NOTE_MAX, reviewEscalation, type HiveMessage, type HiveTask, type TaskEditOutcome } from './hiveTypes';
 import { bossAskedOptions, oneLine, pickedOfferedOption } from './hiveDocs';
 import type { HiveManager } from './hive';
+import { mergeOnlyHolds } from '../shared/mergeOnly';
+import { workerFitsCard } from './poolAssignment';
+import type { PoolCard } from '../shared/poolCard';
 
 
 
@@ -43,7 +47,8 @@ export function routeHumanAnswer(this: HiveManager, taskId: string, q: string, a
   };
   // Lime's approve is recorded on the card before any route, including the Boss-only ones below.
   const askedAction = askedApproveAction(task, q);
-  if (task && approveAsked(task, q) && classifyApproveAnswer(a, !!askedAction) === 'approve' && task.status !== 'done') {
+  const askedEntry = task?.humanQA?.find((e) => e.q === q);
+  if (task && approveAsked(task, q) && classifyAskAnswer(askedEntry, a) === 'approve' && task.status !== 'done') {
     // Lime approves the tokens he was shown: a card whose tokens moved since the ask is not approved, the Boss hears.
     if (askedAction && tokensMovedSinceAsk(askedAction.tokensAtAsk, (task as { tokens?: unknown }).tokens)) return toBoss(TOKENS_MOVED_NOTE, false);
     this.recordApprovalFromAnswer(task, a, askedAction);
@@ -56,14 +61,14 @@ export function routeHumanAnswer(this: HiveManager, taskId: string, q: string, a
   const agent = assignee ? reg.agents[assignee] : undefined;
   if (!task || !agent || agent.isGod || assignee === godId || isBacklogged(task)) return toBoss();
   // An archived worker still has its approved merge run: a rebase it cannot do moves the card to a free worker (settleApprovedMerge).
-  if (agent.archived && !(task.approveAction && task.approveAction.q === q && !task.approveAction.pendingRebase && classifyApproveAnswer(a, true) === 'approve')) return toBoss();
+  if (agent.archived && !(task.approveAction && task.approveAction.q === q && !task.approveAction.pendingRebase && classifyAskAnswer(askedEntry, a) === 'approve')) return toBoss();
   // The Boss's pick between options names a winner the assignee may not be; the Boss dispatches it.
   if (bossAskedOptions(task, q, godId)) return toBoss(`The harness did not mail ${assignee} or move the card: this answer picks between options you offered. Dispatch the chosen option yourself.`, false);
   const action = task.approveAction && task.approveAction.q === q && !task.approveAction.pendingRebase ? task.approveAction : undefined;
   if (action) {
-    const kind = classifyApproveAnswer(a, true);
+    const kind = classifyAskAnswer(askedEntry, a);
     if (kind === 'ambiguous') {
-      if (!task.review) this.patchTask(task.id, { review: { requestedAt: new Date().toISOString() } } as Partial<Omit<HiveTask, 'id'>>);
+      if (!this.validReviewWait(task)) this.routeReviewWait(task.id, { cause: 'ambiguous-approve', reason: `your answer "${a.slice(0, 120)}" was not a plain yes or no on the merge` });
       return toBoss(AMBIGUOUS_NOTE, false);
     }
     if (kind === 'approve') {
@@ -73,10 +78,10 @@ export function routeHumanAnswer(this: HiveManager, taskId: string, q: string, a
   }
   // A card in merge review (typed review) without on_approve stays with the Boss and notifies the Boss only.
   if (APPROVAL_ANSWER.test(a) || (!action && inReview(task))) {
-    if (!task.review) this.patchTask(task.id, { review: { requestedAt: new Date().toISOString() } } as Partial<Omit<HiveTask, 'id'>>);
+    if (!this.validReviewWait(task)) this.routeReviewWait(task.id, { cause: 'approval-no-action', reason: `Lime answered "${a.slice(0, 120)}" with no merge action on the card` });
     return toBoss();
   }
-  const spent: Partial<HiveTask> = action ? { approveAction: undefined } : {};
+  const spent: Partial<HiveTask> = action ? { approveAction: undefined, spentApproveAction: action } : {};
   // A change request on a merge ask for a single-card spawned worker's card releases the card to the pool
   // and retires that worker, so the request is never mailed to a worker spawned for this card alone (card 2009).
   const release = action ? singleCardChangeRequestRelease({ ...task, assignee }, this.spawnedWorkersList()) : undefined;
@@ -199,11 +204,19 @@ export function cardMove(this: HiveManager, cardId: string, instructions: string
 
 
 
+/** With the pool config wired, only a configured worker whose projects, kinds and needs fit the card may take it. */
+export function workerFitsPoolCard(this: HiveManager, id: string, card: HiveTask): boolean {
+  if (!this.poolWorkerConfigSource) return true;
+  const cfg = this.poolWorkerConfigSource(id);
+  return !!cfg && workerFitsCard(cfg as never, card as unknown as PoolCard);
+}
+
 /** A worker that can take over a card whose own worker is unavailable: not the Boss or an assistant, switched on, and on no doing card. */
-export function freeWorkerFor(this: HiveManager, ledger: HiveTask[], exceptId: string): { id: string; live: boolean } | undefined {
+export function freeWorkerFor(this: HiveManager, ledger: HiveTask[], card: HiveTask): { id: string; live: boolean } | undefined {
+  const exceptId = card.id;
   const live = new Set(this.liveAgentSource?.() ?? []);
-  const free = [...this.knownPoolWorkers()].filter((id) => !this.isAgentUnavailableOrOff(id)
-    && !ledger.some((t) => !!t && t.assignee === id && t.status === 'doing' && t.id !== exceptId));
+  const free = [...this.knownPoolWorkers()].filter((id) => workerFitsPoolCard.call(this, id, card) && !this.isAgentUnavailableOrOff(id)
+    && !ledger.some((t) => !!t && t.assignee === id && holdsWorker(t) && t.id !== exceptId));
   const id = free.find((x) => live.has(x)) ?? free[0];
   return id ? { id, live: live.has(id) } : undefined;
 }
@@ -211,6 +224,10 @@ export function freeWorkerFor(this: HiveManager, ledger: HiveTask[], exceptId: s
 
 
 export function startFresh(this: HiveManager, agentId: string, cardId: string, repick?: boolean): void {
+  if (this.mergeOnlySource?.()) {
+    const card = (this.readLedger() as HiveTask[] | null)?.find((t) => t?.id === cardId);
+    if (card && mergeOnlyHolds(true, card)) { this.noteMergeOnlySkip(cardId, 'fresh-start'); return; }
+  }
   try { this.freshStartHook?.(agentId, cardId, repick); } catch (e) { console.error('[answer-hold] fresh start failed:', e); }
 }
 
@@ -255,16 +272,26 @@ export function buildReworkPatch(this: HiveManager, sender: string, msg: HiveMes
   const cardId = msg.rework as string;
   const card = ledger.find((t) => !!t && t.id === cardId);
   // Card 3523: a hand-off released the assignee, so the owner is the author on handedOff.by.
-  const assignee = card ? cardOwner(card) : '';
+  // A pool card nobody holds has no owner: the Boss's rework goes back to the pool, addressed to the preferred worker.
+  const unowned = !!card && card.assignment === 'pool' && !cardOwner(card) && this.isBossLaneActor(sender);
+  const assignee = card ? (cardOwner(card) || (unowned ? msg.to : '')) : '';
   if (!card || !assignee || assignee !== msg.to || sender === assignee || card.status === 'done') {
-    return { ok: false, id: cardId, reason: !card ? 'no such card' : card.status === 'done' ? 'card is done' : 'card is not the recipient\'s' };
+    return { ok: false, id: cardId, reason: !card ? 'no such card' : card.status === 'done' ? 'card is done' : !assignee && !msg.to ? 'no recipient: the card has no owner, author or preferred worker' : 'card is not the recipient\'s' };
+  }
+  // A boss-triage hold waits on a decision, so only Pikachu's rework lifts it.
+  if (card.bossTriage !== undefined && !this.isBossActor(sender) && this.isBossLaneActor(sender)) {
+    return { ok: false, id: cardId, reason: `the card is held for Pikachu's decision (${card.bossTriage.reason ?? 'boss-triage'}); escalate it to Pikachu with send to "boss"` };
   }
   const now = new Date().toISOString();
   const depsBlocked = isBlockedByDeps(card as TaskLike, ledger as TaskLike[]);
   // A send-back returns a pool card to the pool every time, busy worker or free: the fixes are on the card, so the
   // next free eligible worker takes it from the brief and branch (Lime 12-08, card 2409). A directly assigned card
   // keeps its assignee.
-  const poolRequeue = card.assignment === 'pool' || !card.assignee;
+  // Card 3991: not while the live assignee is still mid-work on it (doing, no review or Boss-owed done): the card
+  // keeps its assignee and the fresh start waits for it to be free, so its finish_card is not refused as not its card.
+  const midFix = !!card.assignee && this.isLive(card.assignee) && card.status === 'doing' && card.review === undefined
+    && card.verifying === undefined && !doneAwaitsBoss(card as never);
+  const poolRequeue = (card.assignment === 'pool' && !midFix) || !card.assignee;
   // Card 2478: a send-back always leaves doing, so the session that had the card ends and a fresh one starts from it.
   const reopen = (card.status === 'blocked' && !card.heldAnswer && !depsBlocked) || card.status === 'doing';
   // Card 3437: a design send-back is counted on designReview.round, never escalates and never counts toward a later
@@ -299,6 +326,9 @@ export function buildReworkPatch(this: HiveManager, sender: string, msg: HiveMes
   const landed = landedTestsStep(card as unknown as StepsCard & Record<string, unknown>, sender, now);
   if (landed) patch.stepsDone = [...(Array.isArray(card.stepsDone) ? card.stepsDone : []), landed] as HiveTask['stepsDone'];
   // The rework ends the done's Boss review and Camp gate waits, as a Boss todo/doing patch does (taskPatch).
+  // The Boss's rework also lifts a send-back-cap hold: a card left in boss-triage would never wake (card 790).
+  if (this.isBossActor(sender) && card.bossTriage !== undefined) patch.bossTriage = undefined;
+  if (this.isBossActor(sender) && card.queueDecline) patch.declineCapBase = card.queueDecline.count;
   if (card.review !== undefined) patch.review = undefined;
   if (card.verifying !== undefined) patch.verifying = undefined;
   // Card 3390: and the merge ask, so the reworked card is not left waiting on the Boss (and flipped out of doing).
@@ -448,7 +478,7 @@ export function mailDismissedAsks(this: HiveManager, before: HiveTask, after: Hi
   for (const ask of newlyDismissedAsks(before, after)) {
     let ends: LooseEnds = { branches: [], worktrees: [], folders: [] };
     try { ends = looseEnds(after, { repos: this.ffMergeDeps?.repos, bases: this.ffMergeDeps?.bases, git: this.ffMergeDeps?.git, hiveRoot: this.root() }); } catch { /* the mail still goes, without the list */ }
-    this.send({ to: 'god', act: 'inform', subject: `ASK DISMISSED on card ${after.id}: "${after.title ?? after.id}"`, body: dismissMailBody(after, ask, ends) }, 'human');
+    this.send({ to: 'god', act: 'inform', bossKind: 'ask-dismissed', subject: `ASK DISMISSED on card ${after.id}: "${after.title ?? after.id}"`, body: dismissMailBody(after, ask, ends) }, 'human');
   }
 }
 
@@ -483,6 +513,39 @@ export function replyToResult(this: HiveManager, cardId: string, resultAt: strin
   this.send({ to: godId, act: 'inform', subject, body: worker ? `${body}\n\n(also mailed ${worker})` : body }, 'human');
   this.appendLog({ kind: 'result-reply', id: cardId, at: result.at, assignee: worker });
   return { ok: true, assignee: worker, boss: true };
+}
+
+
+
+/** Lime reopens the card behind a result: a done card goes back to todo with Lime's reason (optional) in the notes
+ *  and send-back history, its merged record is dropped so the next clone starts fresh from base, and a free assignee
+ *  is mailed and started. Any other status is refused. */
+export function reopenResultCard(this: HiveManager, cardId: string, resultAt: string, reason: string): { ok: boolean; assignee?: string | null; error?: string } {
+  const found = this.findResult(cardId, resultAt);
+  if (!found) return { ok: false, error: `no result ${resultAt} on card ${cardId}` };
+  const { task } = found;
+  if (task.status !== 'done') return { ok: false, error: `${cardId} is ${task.status ?? 'not done'}, only a done card reopens` };
+  const ledger = (this.readLedger() ?? []) as HiveTask[];
+  const why = reason.trim();
+  const depsOpen = isBlockedByDeps(task as TaskLike, ledger as TaskLike[]);
+  const plan = planTaskMessage({
+    act: 'task-patch', sender: 'human', isBoss: true, tasks: ledger, now: new Date().toISOString(),
+    closingTime: this.closingTimeSource?.() ?? false,
+    body: { id: cardId, status: 'todo', notesAppend: why ? `Lime reopened this card: ${why.replace(/\s+/g, ' ')}` : 'Lime reopened this card' }
+  });
+  if (!plan.ok || plan.kind !== 'patch') return { ok: false, error: plan.ok ? 'reopen refused' : String((plan as { reason?: unknown }).reason ?? 'reopen refused') };
+  const patch = { ...(plan.patch as Partial<Omit<HiveTask, 'id'>>), replayedHead: undefined, ...(task.review ? { review: undefined } : {}) };
+  if (!this.patchTask(cardId, patch)) return { ok: false, error: 'the ledger changed under the reopen; try again' };
+  const reg = this.registry();
+  const assignee = typeof task.assignee === 'string' ? task.assignee : '';
+  const agent = assignee ? reg.agents[assignee] : undefined;
+  const worker = agent && !agent.archived && !agent.isGod && assignee !== (reg.godId ?? 'god') ? assignee : null;
+  if (worker) {
+    this.send({ to: worker, act: 'inform', subject: `Lime reopened ${cardId}`, body: [`Lime reopened ${cardId} ("${task.title ?? cardId}") from its result.`, why ? `Why: ${why}` : '', `Result (${found.result.at}):\n${quoteResult(found.result.text)}`].filter(Boolean).join('\n\n') }, 'human');
+    if (!depsOpen && !this.busyCardOf(worker, cardId, ledger) && this.isLive(worker)) this.startFresh(worker, cardId);
+  }
+  this.appendLog({ kind: 'result-reopen', id: cardId, at: resultAt, assignee: worker });
+  return { ok: true, assignee: worker };
 }
 
 
@@ -564,10 +627,10 @@ export function followUpFromDesignReview(this: HiveManager, cardId: string, find
   for (let n = 2; taken.has(id); n++) id = `followup-${cardId}-${n}`;
   const title = `Design follow-up to ${task.title ?? cardId}`;
   const description = [`Camp's design review of ${cardId} found these gaps outside its fix's scope (or new after round 2), so they did not send the design back:`, ...findings.map((f, i) => `${i + 1}. ${f}`)].join('\n');
-  const card = { id, title, description, followUpOf: cardId, assignee: godId, project: task.project, status: 'todo', dependsOn: [], priority: DEFAULT_PRIORITY, createdAt: new Date().toISOString() } as HiveTask;
+  const card = { id, title, description, followUpOf: cardId, assignment: 'pool', project: task.project, status: 'todo', dependsOn: [], priority: DEFAULT_PRIORITY, createdAt: new Date().toISOString() } as HiveTask;
   if (!this.addTask(card)) return { ok: false, reason: `could not add card ${id} to tasks.json` };
   this.appendCardNote(cardId, `design review filed follow-up ${id} (${findings.length} finding${findings.length === 1 ? '' : 's'} outside this card's scope)`);
-  this.send({ to: godId, act: 'inform', subject: `Design follow-up filed as ${id}`, body: `${id} holds ${findings.length} design-review finding(s) from ${cardId}; set its assignee and priority, then route it.`, digest: true } as Partial<HiveMessage>, 'design-review');
+  this.send({ to: godId, act: 'inform', subject: `Design follow-up filed as ${id}`, body: `${id} holds ${findings.length} design-review finding(s) from ${cardId}; it is in the pool for the next free worker.`, digest: true } as Partial<HiveMessage>, 'design-review');
   this.appendLog({ kind: 'design-review-follow-up', id, from: cardId, findings: findings.length });
   return { ok: true, cardId: id };
 }
@@ -585,5 +648,5 @@ export function mailBossAnswer(this: HiveManager, card: { id: string; title?: st
   const body = humanAnswerBody(card, q, a);
   // A routed answer is a digest line, which keeps only the body's start: what the harness did leads it.
   const full = !extra ? body : routed ? `${extra}\n${body}` : `${body}\n${extra}`;
-  this.send({ to: 'god', act: 'inform', subject: `HUMAN ANSWER on task "${card.title ?? card.id}"`, body: full, ...(routed ? { digest: true } : {}) }, 'human');
+  this.send({ to: 'god', act: 'inform', bossKind: 'human-answer', subject: `HUMAN ANSWER on task "${card.title ?? card.id}"`, body: full, ...(routed ? { digest: true } : {}) }, 'human');
 }

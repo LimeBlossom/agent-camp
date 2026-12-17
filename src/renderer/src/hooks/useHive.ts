@@ -2,6 +2,7 @@ import { hasExactBossBudget, passesContextPressure, type BossCodexCompactDue } f
 import { BOSS_HOLD_GAVE_UP_NOTE, bossHoldRetryDelay } from '../../../shared/bossHoldRetry';
 import { BossInboxBatch } from '../../../shared/bossInboxBatch';
 import { bossBootPrompts } from '../../../shared/bossBoot';
+import { PICHU_ID, PICHU_MODEL, PICHU_NAME, PICHU_ROLE } from '../../../shared/bossLane';
 import { DEFAULT_PRIORITY } from '../../../shared/taskPriority';
 import { useEffect, useRef, useState } from 'react';
 import { useStore, type Agent, type QueuedMessage, type StationKind, type ToolKind } from '@/store/store';
@@ -164,6 +165,11 @@ function submitToPty(
   return next;
 }
 
+/** A queued inbox nudge claimed its ids but never typed: give them back so the retry names the mail again. */
+function releaseClaimedNudge(agentId: string, claimed: { ids: string[]; closing: boolean } | undefined): void {
+  if (claimed?.ids.length) void window.cth.hiveReleaseNudgeIds(agentId, claimed.ids, claimed.closing).catch(console.error);
+}
+
 /** Wrap a user message as an enrich task for the assistant. The assistant's
  *  system prompt has the full instructions; this just frames the one task. */
 function enrichTaskPrompt(text: string): string {
@@ -253,6 +259,22 @@ function castedUnarchiveEntry(id: string, entry: Record<string, unknown> | undef
   for (const ch of id) h = (h + ch.charCodeAt(0)) % SPAWN_ACCENTS.length;
   const accent = SPAWN_ACCENTS.find((a) => a === raw.accent) ?? SPAWN_ACCENTS[h];
   return { ...raw, character, accent } as Agent;
+}
+
+/** Pichu, the Dispatcher, is a registry agent main creates beside the Boss. Seat it on the
+ *  restorable list so the dormant wake below starts it when Boss-lane mail lands for it. */
+async function seatDispatcher(config: HarnessConfig): Promise<void> {
+  const s = useStore.getState();
+  if ([s.agents, s.restorableAgents, s.archivedAgents].some((list) => list.some((a) => a.id === PICHU_ID))) return;
+  const reg = await window.cth.hiveRegistry().catch(() => null);
+  const entry = reg?.agents?.[PICHU_ID] as { isDispatcher?: boolean; archived?: boolean; name?: string; cwd?: string } | undefined;
+  if (!entry?.isDispatcher || entry.archived || !config.harnessHome) return;
+  const seat = castedUnarchiveEntry(PICHU_ID, {
+    id: PICHU_ID, name: entry.name ?? PICHU_NAME, description: PICHU_ROLE, project: 'hive', tmuxTarget: '',
+    cwd: config.harnessHome, status: 'idle', action: 'dormant', progress: 0, provider: 'claude', model: PICHU_MODEL,
+    command: buildSpawnCommand(config, PICHU_MODEL, 'claude').trim()
+  });
+  if (seat) useStore.getState().addRestorableAgent(seat);
 }
 
 export function useHive(config: HarnessConfig | null): void {
@@ -908,6 +930,7 @@ export function useHive(config: HarnessConfig | null): void {
         }
         wakeDormantAgent(r.id, config, true);
       }
+      await seatDispatcher(config);
       const dormant = useStore.getState().restorableAgents.filter((a) => !a.isGod && !a.isAssistant && !limitWaits.current[a.id]);
       if (!dormant.length) return;
       try {
@@ -1265,6 +1288,7 @@ export function useHive(config: HarnessConfig | null): void {
       }
       // Card snip-20261207-151431: name only the ids no earlier nudge (watchdog or renderer)
       // or the session's start message named; with none left, this nudge is a repeat.
+      let claimedNudge: { ids: string[]; closing: boolean } | undefined;
       if (isInboxNudge(next.text) && !wrap) {
         const closing = (await window.cth.hiveWakeMode(target.id).catch(() => 'normal' as const)) === 'closing';
         const ids = bossNudgeIds ?? liveWakeIds(await window.cth.hiveInbox(srcId));
@@ -1276,6 +1300,7 @@ export function useHive(config: HarnessConfig | null): void {
           console.log('[queue-drain] dropped repeat inbox nudge for', target.id);
           return { sent: false };
         }
+        claimedNudge = { ids: claimed, closing };
         if (claimed.length !== ids.length) {
           text = inboxNudgeText(claimed, target.isGod ? 'boss' : 'worker', closing, bossDigest);
           bossDigestShown = target.isGod ? bossDigest : [];
@@ -1283,7 +1308,10 @@ export function useHive(config: HarnessConfig | null): void {
       }
       // The awaits above can outlast a whole delivery: if the head moved on,
       // `next` was already typed or removed and must not be typed again.
-      if (useStore.getState().messageQueues[srcId]?.[0]?.id !== next.id) return { sent: false };
+      if (useStore.getState().messageQueues[srcId]?.[0]?.id !== next.id) {
+        releaseClaimedNudge(target.id, claimedNudge);
+        return { sent: false };
+      }
       lastFlush.current[target.id] = now;
       const sent = await deliverWithAcknowledgement(
         // `instruction` (when present) is the authoritative text to type into
@@ -1310,6 +1338,7 @@ export function useHive(config: HarnessConfig | null): void {
           }
         }
       );
+      if (!sent) releaseClaimedNudge(target.id, claimedNudge);
       if (sent) {
         setQueueHold(target.id, undefined);
         if (bossNudgeIds) {
@@ -1578,6 +1607,8 @@ export function useHive(config: HarnessConfig | null): void {
         // Exact Codex Boss budgets use the completed-rollout boundary. The
         // parameterless alias must never substitute the default percentage.
         if (action === 'compact' && a.isGod && provider === 'codex' && (legacy || hasExactBossBudget(rule))) continue;
+        // Pikachu compacts after a decision (main's maybeCompactBossAfterDecision), never on the cadence tick.
+        if (action === 'compact' && a.isGod && !targetAgentId && isClaudeProvider(provider)) continue;
         const command = action === 'clear'
           ? clearCommandForProvider(provider, rule.message)
           : compactionCommandForProvider(provider, a.isGod ? bossCompactionFocus(rule.message) : rule.message);

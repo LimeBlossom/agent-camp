@@ -4,13 +4,13 @@
 // (hiveHost.ts); every hive IPC channel is forwarded to it with its name and payload unchanged, and its renderer
 // updates and window-only Electron calls come back through hostMessageRouter.
 import { relaunchElectron } from './campRelaunch';
-import { app, BrowserWindow, clipboard, dialog, globalShortcut, Notification, powerMonitor, powerSaveBlocker, safeStorage, screen, shell, webContents, ipcMain } from 'electron';
+import { app, BrowserWindow, clipboard, nativeImage, dialog, globalShortcut, Notification, powerMonitor, powerSaveBlocker, safeStorage, screen, shell, webContents, ipcMain } from 'electron';
 import { appendFileSync, mkdirSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { readConfig } from './config';
 import { PersistStore } from './db';
 import { RosterStore } from './roster';
-import { registerDesktopMode, isDesktopSender } from './desktop';
+import { registerDesktopMode, isDesktopSender, publishedState, enqueueToPrimary, onDesktopPublish } from './desktop';
 import { initAutoUpdater } from './updater';
 import { createSnipWindows } from './snip';
 import { installMainLocalIpc, setHostControl, setRosterSource } from './mainLocalIpc';
@@ -18,9 +18,11 @@ import { setStallSink } from './stallProbeInstall';
 import { createWindow, floorWindows, installAppMenu, mainWindow, openFloor, setWindowHooks } from './mainWindow';
 import { allowQuit, allWindows, setAllowQuit } from './mainPty';
 import { isDev, setBootDev } from './mainBoot';
+import { imageRpc } from './hostImageRpc';
 import { decryptAllSecrets, setSecret, deleteSecret } from './integrations';
 import { createHostSupervisor, type HostState } from './hostSupervisor';
 import { utilityHostHandle } from './hostTransport';
+import { desktopEnqueueRpc, forwardDesktopPublishes, withDesktopState } from './hostDesktopSeam';
 import { installHostForwarders, hostMessageRouter } from './hostForwarders';
 import { HOST_STATUS_EVENT } from '../shared/hostChannels';
 
@@ -100,6 +102,7 @@ export function installMainShell(): void {
     const key = api + '.' + fn;
     const w = winOf(winId);
     switch (key) {
+      case 'desktop.enqueue': return desktopEnqueueRpc(enqueueToPrimary, args);
       case 'dialog.showOpenDialog': return w ? dialog.showOpenDialog(w, args[0] as never) : dialog.showOpenDialog(args[0] as never);
       case 'dialog.showSaveDialog': return w ? dialog.showSaveDialog(w, args[0] as never) : dialog.showSaveDialog(args[0] as never);
       case 'dialog.showMessageBox': return w ? dialog.showMessageBox(w, args[0] as never) : dialog.showMessageBox(args[0] as never);
@@ -111,6 +114,7 @@ export function installMainShell(): void {
       case 'shell.beep': return shell.beep();
       case 'clipboard.writeText': return clipboard.writeText(String(args[0] ?? ''));
       case 'clipboard.readText': return clipboard.readText();
+      case 'clipboard.readImage': case 'nativeImage.thumbDataUrl': return imageRpc({ clipboard, nativeImage }, key, args);
       case 'notification.show': return new Notification(args[0] as never).show();
       case 'globalShortcut.register': {
         const accel = String(args[0]);
@@ -154,11 +158,11 @@ export function installMainShell(): void {
     try { secrets = decryptAllSecrets(); } catch { /* none readable */ }
     let loginItem: unknown;
     try { loginItem = app.getLoginItemSettings(); } catch { /* unsupported */ }
-    return {
+    return withDesktopState({
       paths, version: app.getVersion(), name: app.getName(), appPath: app.getAppPath(), isPackaged: app.isPackaged,
       displays: screen.getAllDisplays(), loginItem, safeStorageAvailable: safeStorage.isEncryptionAvailable(),
       windows: windowList(), firstWindowHandle, mainPid: process.pid, argv: process.argv.slice(1), secrets,
-    };
+    }, publishedState());
   };
 
   const sup = createHostSupervisor({
@@ -185,6 +189,7 @@ export function installMainShell(): void {
   setRosterSource(() => sup.rosterSync());
   setHostControl({ restart: () => sup.hostRestart(), status: () => ({ ...lastStatus, state: sup.state(), pid: hostHandle?.pid ?? null, inflight: sup.inflight() }) });
   installMainLocalIpc();
+  forwardDesktopPublishes(onDesktopPublish, (m) => { sup.post(m); });
   installHostForwarders({
     ipcMain,
     sup,

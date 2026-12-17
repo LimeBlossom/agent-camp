@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-process and real-disk integration: its 119 cases drive shell-script stand-in Unity runs, real process-group kills, real cp seeding and the real private-display helper, so the spawn, signal and file results they assert cannot be scripted.
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 const test = require('node:test');
@@ -562,6 +563,32 @@ test('a stall kill removes the Temp/UnityLockfile too', { skip: process.platform
   const out = await h.broker.handle('a1', h.request('lock-stall.json', { project: h.proj, timeoutSec: 60 }));
   assert.match(out.result.reason, /^stalled/);
   assert.equal(fs.existsSync(lock), false, 'the lock file is gone after the stall kill');
+});
+
+const HUNG_LOAD_UNITY = '#!/bin/sh\nprintf "Unloading 22 Unused Serialized files (Serialized files now loaded: 0)\\n" > "$6"\nsleep 30 &\nsleep 30\n';
+const LOADED_UNITY = '#!/bin/sh\nprintf "[Project] Loading completed in 33.961 seconds\\n" > "$6"\nsleep 30 &\nsleep 30\n';
+
+test('a -runTests run silent before the project finished loading is killed on the short load window, with where the log stopped', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: HUNG_LOAD_UNITY });
+  h.broker.deps.loadStallMinutes = () => 0.01;
+  h.broker.deps.stallCheckMs = () => 100;
+  const out = await h.broker.handle('a1', h.request('load-hang.json', { project: h.proj, timeoutSec: 60, args: ['-runTests'] }));
+  assert.match(out.result.reason, /^stalled/);
+  assert.match(out.result.reason, /hung while loading the project/);
+  assert.match(out.result.reason, /Unloading 22 Unused Serialized files/);
+});
+
+test('the load window does not apply once the project loaded, or to a run that is not -runTests', { skip: process.platform !== 'linux' }, async (t) => {
+  const { effectiveStallMinutes } = loadTs('src/main/unityBroker.ts');
+  const dir = tmp('md-load-window-');
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const log = path.join(dir, 'unity.log');
+  fs.writeFileSync(log, 'Unloading 22 Unused Serialized files\n');
+  assert.deepEqual(effectiveStallMinutes(undefined, true, log), { minutes: 10, loading: true });
+  assert.deepEqual(effectiveStallMinutes(undefined, false, log), { minutes: 15, loading: false });
+  assert.deepEqual(effectiveStallMinutes(30, true, log), { minutes: 30, loading: false }, 'a configured value is final');
+  fs.writeFileSync(log, '[Project] Loading completed in 33.9 seconds\n');
+  assert.deepEqual(effectiveStallMinutes(undefined, true, log), { minutes: 45, loading: false });
 });
 
 test('a lock file no live Unity holds is cleared when the next run is submitted', { skip: process.platform !== 'linux' }, async (t) => {

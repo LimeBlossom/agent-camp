@@ -8,6 +8,7 @@ import { existsSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { isDeepStrictEqual } from 'node:util';
 import { HIVE_COMMIT_MAX_DELAY_MS, HIVE_COMMIT_PATHSPECS, HIVE_COMMIT_QUIET_MS, HIVE_GIT_ASYNC_TIMEOUT_MS, HIVE_GIT_CONFIG, HIVE_GIT_MAX_BUFFER, MESSAGE_CACHE_MAX, combinedCommitMessage, deepFreeze, delay, dropUndefinedDeep, ensureMineIgnore, livePathspecs, shortRand, type HiveMessage } from './hiveTypes';
 import type { HiveManager } from './hive';
+import { frictionFromLog } from './friction';
 
 
 
@@ -19,6 +20,9 @@ export function appendLog(this: HiveManager, event: Record<string, unknown>): vo
   this.appends.append(join(root, 'log.jsonl'), JSON.stringify(row) + '\n');
   const turn = this.turnTracker.feed(row);
   if (turn) this.recordFocusedTurn({ agentId: turn.agentId, sessionId: turn.pick?.sessionId, start: turn.start, end: turn.end, model: turn.pick?.model, effort: turn.pick?.effort });
+  // Card 3530: a refusal the harness logs is also one friction row (records and surfaces only).
+  const friction = frictionFromLog(event);
+  if (friction) { try { this.recordFriction({ ...friction, source: 'harness', ts: row.ts }); } catch { /* best-effort */ } }
   if (event.kind === 'app-start') {
     try { this.sweepAllInboxesStaleWrapup(); } catch { /* best-effort */ }
     try { this.replayRecordedApprovals(); } catch { /* best-effort */ }
@@ -310,7 +314,7 @@ export async function commitQueued(this: HiveManager, messages: string[]): Promi
   if (!warning) return;
   const godId = this.registry().godId ?? 'god';
   this.appendLog({ kind: 'hive-commit-failing', health: this.commitMonitor.snapshot() });
-  this.deliver(this.normalize({ to: godId, act: 'inform', subject: 'Hive auto-commit is failing', body: warning, requires_reply: false }, 'harness'), godId);
+  this.routeMessage(this.normalize({ to: godId, act: 'inform', bossKind: 'camp-failure', subject: 'Hive auto-commit is failing', body: warning, requires_reply: false }, 'harness'));
 }
 
 

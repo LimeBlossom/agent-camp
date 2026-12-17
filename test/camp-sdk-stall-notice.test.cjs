@@ -161,7 +161,7 @@ test('a healthy SDK stream at the window edge does not restart the watch: silenc
         release: (ids) => acts.push({ minute, rung: 'release', ids }),
         escalate: (reason) => acts.push({ minute, rung: 'escalate', reason })
       }
-    }]);
+    }], { held: false });
   }
   // One rung per stall window: nudge at minute 11, a fresh session at minute 21, release not reached before minute 31.
   assert.deepEqual(acts.map((a) => [a.minute, a.rung]), [[11, 'nudge'], [21, 'restart']]);

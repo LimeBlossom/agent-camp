@@ -37,7 +37,7 @@ function readAll(dir) {
   }).join('\n');
 }
 
-async function floor(t, { then = 'implement', checkpoint, kind, files = { 'test/b.test.cjs': '// red by design\n' } } = {}) {
+async function floor(t, { then = 'implement', checkpoint, kind, tests, files = { 'test/b.test.cjs': '// red by design\n' } } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-tests-step-'));
   t.after(() => rmTree(root));
   const home = path.join(root, 'home');
@@ -59,7 +59,7 @@ async function floor(t, { then = 'implement', checkpoint, kind, files = { 'test/
   await hive.ensureAgent({ id: WORKER, name: 'Bulbasaur', provider: 'claude', cwd: home });
   hive.writeTasks([{
     id: CARD, title: 'Tests step', assignee: WORKER, status: 'doing', project: 'WWR', dependsOn: [],
-    createdAt: '2026-12-11T15:00:00.000Z', branch: BRANCH, ...(kind ? { kind } : {}),
+    createdAt: '2026-12-11T15:00:00.000Z', branch: BRANCH, ...(kind ? { kind } : {}), ...(tests !== undefined ? { tests } : {}),
     testsReady: { branch: BRANCH, worktree: wt, head, then, uncovered: 'none', declaredAt: '2026-12-11T15:20:00.000Z' },
     ...(checkpoint ? { testsCheckpoint: checkpoint } : {})
   }]);
@@ -188,4 +188,21 @@ test('card 797: a done on an amended tests-only head (stubs unchanged) is held',
   await f.sendDone('done-amended.json');
   await f.hive.routeSettled();
   assert.equal(f.reviewOpened(), false, JSON.stringify(f.hive.logTail(30)));
+});
+
+// Card 839 (the 792 sequence): testsReady recorded at the head that already holds the fix, then the Boss patches tests:false.
+test('a card patched tests:false does not refuse the done from the stored testsReady head', async (t) => {
+  const f = await floor(t, { files: RUST, tests: false });
+  await f.sendDone('done-off.json');
+  await f.hive.routeSettled();
+  const tail = JSON.stringify(f.hive.logTail(30));
+  assert.equal(f.rows('done-refused-tests-step').length, 0, tail);
+  assert.doesNotMatch(f.workerMail(), /still on the tests step/, tail);
+  assert.equal(f.reviewOpened(), true, tail);
+});
+
+test('the same card with the tests step on still holds the done at the tests head', async (t) => {
+  const f = await floor(t, { files: RUST, tests: true, checkpoint: { state: 'done', outcome: 'restart', assignee: WORKER, note: 'x' } });
+  await f.sendDone('done-on.json');
+  assert.equal(f.reviewOpened(), false);
 });

@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { ipcMain } from './electronBridge';
 import { resolveCommand, userShellPath } from './shellEnv';
 import { inAgentScope } from './agentScope';
+import { jailProviderEnv } from './agentJail';
 import { ensureKilled } from './procKill';
 import { AGY_PROBE_EVERY_MS, agyProbeLogEvent, agyQuotaForEngines, classifyAgyScreen, parseAgyQuota, type AgyQuota, type AgyScreen } from './agyQuotaParse';
 
@@ -44,6 +45,8 @@ export function probeAgyQuota(cwd: string, timeoutMs = 60_000): Promise<{ quota:
     for (const k of Object.keys(env)) if (k === 'AGENT_ID' || k === 'AGENT_NAME' || k.startsWith('HIVE_')) delete env[k];
     env.PATH = userShellPath();
     env.TERM = 'xterm-256color';
+    // Workers run jailed, so the probe must read their token store; a keyring pass here hid 10 signed-out workers.
+    Object.assign(env, jailProviderEnv('antigravity'));
     let p: pty.IPty;
     try {
       const run = inAgentScope(bin, []);

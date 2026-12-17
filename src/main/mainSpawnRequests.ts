@@ -11,7 +11,7 @@ import { applyReservations, parseReservations } from '../shared/reservations';
 import { isWeakModel } from '../shared/modelStrength';
 import { resolveNamedModel } from '../shared/modelCatalogCheck';
 import { SpawnParking } from './spawnParking';
-import { defaultEnginesForKind, imageMakingSpawnError, getEngines, parseEngineList, engineRefId, getEngineThresholds, chooseSpawnEngine } from './engineChoice';
+import { spawnRequestEngines, imageMakingSpawnError, getEngines, parseEngineList, engineRefId, getEngineThresholds, chooseSpawnEngine } from './engineChoice';
 import { sameEntry } from '../shared/modelBalance';
 import { isExhausted } from './providerLimits';
 import { advanceHoldClock, idleOutsideHold } from '../shared/limitHold';
@@ -25,7 +25,7 @@ import * as integrations from './integrations';
 import { buildWorkerLaunch } from './workerLaunch';
 import { renderMessageTemplate, BUNDLED_MESSAGE_TEMPLATES } from './messageTemplates';
 import { inferAgentProvider, providerPreset } from '../shared/agentProvider';
-import { hive, liveTimers, ptyManager, ptyToAgent, restartPending, usageProvider } from './mainBoot';
+import { hive, liveTimers, ptyManager, ptyToAgent, restartPending, usageProvider, turnsHeld } from './mainBoot';
 import { informGod, integrationBroker, liveWorkers, preservedWorktrees, removeWorkerScratch, teardownPty } from './mainPty';
 import { buildAutonomousRequestProtocol, liveWebContents, slackReplyScriptPath } from './mainBeats';
 import { type AgentSpawnOptions, spawnAgentCore } from './mainSpawn';
@@ -155,7 +155,8 @@ export async function processSpawnRequest(filePath: string): Promise<void> {
   if (raw.kind !== undefined && !isWorkKind(raw.kind)) { fail(`"kind": ${workKindError(raw.kind)}`); return; }
   // Card 2235: Camp, not the Boss, picks the engines from the work kind; a named list or CLI still wins,
   // and a hard card keeps the tier walk Lime configured.
-  if (!hard && raw.engines === undefined && !raw.command && !raw.provider) raw.engines = defaultEnginesForKind(raw.kind);
+  const kindEngines = spawnRequestEngines({ hard, engines: raw.engines, command: raw.command, provider: raw.provider, kind: raw.kind });
+  if (kindEngines) raw.engines = kindEngines;
   const imageErr = imageMakingSpawnError({ ...raw, defaultCommand: cfgSpawn.defaultCommand });
   if (imageErr) { fail(imageErr); return; }
   const engineTable = getEngines(cfgSpawn);
@@ -472,7 +473,7 @@ export async function ephemeralWorkerTick(): Promise<void> {
     //     Declining also means declining to CONSUME. A request dropped in while
     //     this is off stays in the queue and runs when it is turned on, rather
     //     than being eaten and failed for a reason god never asked about.
-    const dir = readConfig().orchestratorMaySpawn && !restartPending.isOn() ? spawnRequestsDir() : null;
+    const dir = readConfig().orchestratorMaySpawn && !turnsHeld() ? spawnRequestsDir() : null;
     if (dir && existsSync(dir)) {
       let files: string[] = [];
       try { files = readdirSync(dir).filter(f => f.endsWith('.json')).sort(); } catch { /* dir vanished */ }

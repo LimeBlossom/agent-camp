@@ -33,7 +33,7 @@ export function recordCardModelRun(this: HiveManager, r: { agentId: string; mode
     let models = card.models;
     for (const model of r.models) models = recordModelRun(models, { agent: r.agentId, provider, model, ...(r.effort ? { effort: r.effort } : {}), ...(step ? { step } : {}), start: r.start, end: r.end, ...(r.requestedOnly ? { requestedOnly: true } : {}) });
     // A headless wake is one turn: its whole run is focused time, charged once to the first model.
-    const focus = r.models[0] ? this.focusWith(card, { agent: r.agentId, model: r.models[0], effort: r.effort, ms: Date.parse(r.end) - Date.parse(r.start) }) : card.focus;
+    const focus = r.models[0] ? this.focusWith(card, { agent: r.agentId, model: r.models[0], effort: r.effort, ms: Date.parse(r.end) - Date.parse(r.start), end: Date.parse(r.end) }) : card.focus;
     this.patchTask(card.id, { models, ...(focus !== card.focus ? { focus } : {}) });
   } catch { /* a missing model record never fails a wake */ }
 }
@@ -96,7 +96,7 @@ export function takeSessionCalls(this: HiveManager, sessionId: string): number |
 
 
 /** The card's focus with one more turn added, stamped with the card's current step and its difficulty. */
-export function focusWith(this: HiveManager, card: HiveTask, seg: { agent: string; model: string; effort?: string; ms: number }): CardFocus | undefined {
+export function focusWith(this: HiveManager, card: HiveTask, seg: { agent: string; model: string; effort?: string; ms: number; end?: number }): CardFocus | undefined {
   let step: number | undefined;
   let difficulty: string | undefined = typeof card.difficulty === 'string' ? card.difficulty : undefined;
   try {
@@ -126,7 +126,7 @@ export function recordFocusedTurn(this: HiveManager, t: { agentId: string; sessi
     const model = run?.model ?? t.model ?? lastOwn?.model;
     if (!model) return;
     const effort = run ? run.effort : t.effort ?? lastOwn?.effort;
-    const focus = this.focusWith(card, { agent: t.agentId, model, effort, ms });
+    const focus = this.focusWith(card, { agent: t.agentId, model, effort, ms, end: t.end });
     if (focus !== card.focus) this.patchTask(card.id, { focus });
   } catch { /* focused time never fails a hook */ }
 }

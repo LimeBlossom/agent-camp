@@ -42,10 +42,10 @@ const worker = (body, cards) => patch().planTaskMessage({
 const out = (findings) => ({ ok: true, stdout: `REVIEW_BEGIN\nFindings.\n\`\`\`json\n${JSON.stringify({ findings })}\n\`\`\`\nREVIEW_END` });
 const blocking = (text, scope) => ({ severity: 'blocking', text, scenario: `${text}: the card is left stuck`, ...(scope ? { scope } : {}) });
 
-function harness(round, reviewOut, depsOver = {}) {
+function harness(round, reviewOut, depsOver = {}, cardOver = {}) {
   const rows = table().parseDesignTable(TABLE).rows;
   const dr = { state: 'pending', step: 1, rows, requestedAt: NOW, summary: 'held done table', round, ...(round > 1 ? { priorFindings: [PRIOR_FINDING], priorRows: [PRIOR_ROW] } : {}) };
-  const cards = { c1: card({ brief: TABLE, designReview: dr }) };
+  const cards = { c1: card({ brief: TABLE, designReview: dr, ...cardOver }) };
   const calls = { jobs: [], patches: [], sendBacks: [], advances: [], tells: [], boss: [], ledger: [], followUps: [] };
   const deps = {
     now: () => Date.parse(NOW),
@@ -69,7 +69,7 @@ test('new scope is bounded after round 2', () => {
 });
 
 test('a round-3 review whose blocking findings are all new scope passes with a follow-up card: no send-back, step advances', async () => {
-  const { r, cards, calls } = harness(3, out([blocking('heldDone has no path for reassign A->B->A', 'new'), blocking('ledger unreadable in the catch arm', 'new')]));
+  const { r, cards, calls } = harness(3, out([blocking('heldDone has no path for reassign A->B->A', 'new'), blocking('ledger unreadable in the catch arm', 'new')]), {}, { status: 'review' });
   await r.run('c1');
   assert.equal(calls.sendBacks.length, 0, 'new-scope findings after round 2 never send back');
   assert.equal(calls.followUps.length, 1, 'one follow-up card holds them');
@@ -85,7 +85,7 @@ test('a round-3 review whose blocking findings are all new scope passes with a f
 
 test('an outside-scope finding never sends back, in any round; it goes to the follow-up card and the round passes', async () => {
   for (const round of [1, 2, 3]) {
-    const { r, cards, calls } = harness(round, out([blocking('the merge gate should also re-key its own holds', 'outside')]));
+    const { r, cards, calls } = harness(round, out([blocking('the merge gate should also re-key its own holds', 'outside')]), {}, { status: 'review' });
     await r.run('c1');
     assert.equal(calls.sendBacks.length, 0, `round ${round}`);
     assert.equal(calls.followUps.length, 1, `round ${round}`);
@@ -95,7 +95,7 @@ test('an outside-scope finding never sends back, in any round; it goes to the fo
 });
 
 test('a mixed round sends back only the in-scope findings and files the rest as a follow-up', async () => {
-  const { r, cards, calls } = harness(3, out([blocking(PRIOR_FINDING.replace('has no', 'still has no'), 'fix'), blocking('a no-cardId re-hold edge', 'new'), blocking('the gate holds too', 'outside')]));
+  const { r, cards, calls } = harness(3, out([blocking(PRIOR_FINDING.replace('has no', 'still has no'), 'fix'), blocking('a no-cardId re-hold edge', 'new'), blocking('the gate holds too', 'outside')]), {}, { status: 'review' });
   await r.run('c1');
   assert.equal(calls.sendBacks.length, 1);
   assert.match(calls.sendBacks[0].body, /still has no path for a reassigned card/);
@@ -124,7 +124,7 @@ test('a finding with no scope tag counts as in scope and sends back, as before c
 });
 
 test('a refused follow-up does not lose the findings: the Boss gets them, and the round still passes', async () => {
-  const { r, cards, calls } = harness(3, out([blocking('a reassign edge', 'new')]), { fileFollowUp: () => ({ ok: false, reason: 'ledger unreadable' }) });
+  const { r, cards, calls } = harness(3, out([blocking('a reassign edge', 'new')]), { fileFollowUp: () => ({ ok: false, reason: 'ledger unreadable' }) }, { status: 'review' });
   await r.run('c1');
   assert.equal(calls.sendBacks.length, 0);
   assert.equal(cards.c1.designReview.state, 'passed');

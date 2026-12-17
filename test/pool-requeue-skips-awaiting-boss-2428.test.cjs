@@ -202,7 +202,7 @@ test('2: wrap-up park, unpark and the next pool pass leave card 2396 (auto-merge
   assert.deepEqual(c.review, { head: SHA, requestedAt: NOW }, 'the Boss review wait is kept');
   assert.deepEqual(c.merges, [{ sha: SHA, repo: REPO, target: TARGET }]);
   const waits = computeWaitingOn(c, hive.tasks().tasks).map((w) => w.kind);
-  assert.deepEqual(waits, ['boss-review'], 'the card waits on the Boss and nothing else');
+  assert.deepEqual(waits, ['review'], 'the card waits on its review and nothing else (card 858: no boss-review kind)');
   assert.ok(!(await poolRequeues(hive)).includes('c-2396'), 'no pool-requeue for c-2396');
 
   const plain = card('c-plain');
@@ -310,7 +310,8 @@ test('6: a rework ends the done\'s round: a busy worker\'s card goes back to the
     assert.equal(c.review, undefined, label + ': the rework ends the review wait');
     assert.equal(c.verifying, undefined, label + ': the rework ends the gate wait');
   }
-  assertRequeued(card('c-plain'), 'control: an ordinary card reworked while its worker is busy');
+  // Card 3991: a plain card its live worker is still mid-fix on keeps that worker (the done cards above had ended a round).
+  assert.equal(card('c-plain').assignee, 'w1', 'control: a card reworked while its worker is mid-fix keeps the worker');
 });
 
 test('7: a Lime answer leaves a busy worker\'s card whose done still awaits the Boss on that worker; a change request on the merge ask ends that wait', async (t) => {

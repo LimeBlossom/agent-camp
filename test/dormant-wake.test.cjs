@@ -154,7 +154,8 @@ test('a dormant agent gets direct mail on disk, no broadcast unless opted in, an
     ]
   });
   const line = hive.rosterContext();
-  assert.match(line, /pam "Pam" \(artist, DORMANT, inbox 2\)/);
+  assert.doesNotMatch(line, /pam "Pam"/, 'a dormant agent is counted, not listed (card 881)');
+  assert.match(line, /1 dormant/);
   assert.match(line, /not stalled/);
   assert.match(line, /wake-requests/);
 

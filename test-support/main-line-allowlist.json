@@ -2,7 +2,7 @@
   "_doc": "src/main/*.ts files allowed over the line ceiling, with a cap each. Caps can only go down and entries can only be removed (test/main-line-ceiling.test.cjs checks this against the merge base).",
   "ceiling": 1800,
   "caps": {
-    "campTools.ts": 2488,
+    "campTools.ts": 2012,
     "unityBroker.ts": 2517
   }
 }

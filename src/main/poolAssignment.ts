@@ -8,6 +8,7 @@ import { isBlockedByDeps } from '../shared/taskDeps';
 import { hasOpenAsk } from '../shared/taskLedger';
 import { isTestsOnlyRole } from '../shared/agentRole';
 import { focusFirst } from './projectFocus';
+import { mergeOnlyHolds } from '../shared/mergeOnly';
 
 export interface PoolWorker {
   id: string;
@@ -30,6 +31,10 @@ export interface PoolWorker {
 export interface PoolState {
   closingTime?: boolean;
   restartPending?: boolean;
+  /** Merge-only mode: a todo card with no branch or review behind it is not claimed. */
+  mergeOnly?: boolean;
+  /** Called with each card merge-only skips, every pass; the caller rate-limits its log. */
+  onMergeOnlySkip?: (cardId: string) => void;
   workers: readonly PoolWorker[];
   canLaunch?: (worker: PoolWorker, card: PoolCard) => boolean;
   /** Logs a card refused for an unknown need (once per card and need, not on every claim pass). */
@@ -50,7 +55,7 @@ export const POOL_STALLED_MS = 15 * 60_000;
 const isWaitingOnLime = hasOpenAsk;
 
 /** Whether a worker's projects, kinds and needs fit one card; planPoolClaim and diagnosePoolNoProposal both use it. */
-function workerFitsCard(w: PoolWorker, card: PoolCard): boolean {
+export function workerFitsCard(w: Pick<PoolWorker, 'projects' | 'kinds' | 'needs'>, card: PoolCard): boolean {
   const kind = stepKind(currentStep(card));
   const kinds = poolKinds(card);
   return w.projects.includes(card.project as string) && kinds.every((k) => w.kinds.includes(k)) &&
@@ -111,6 +116,7 @@ export function planPoolClaim<T extends PoolCard>(cards: readonly T[], state: Po
     !(c as { workerWait?: unknown }).workerWait;
   for (const card of focusFirst(sortOpenCards(cards.filter((c) => c.status === 'todo' && queuedPoolCard(c)), cards), state.focus)) {
     if (!startable(card) || !card.id || typeof card.project !== 'string') continue;
+    if (mergeOnlyHolds(!!state.mergeOnly, card)) { state.onMergeOnlySkip?.(card.id); continue; }
 
     const unknownNeeds = poolNeeds(card).filter((n) => !isCardNeed(n));
     if (unknownNeeds.length) {
@@ -158,7 +164,7 @@ export interface PoolNoProposalDiagnosis {
 /** `probeLaunch: false` skips state.canLaunch (a model pick per worker and card), leaving canLaunch true and no canLaunchFalse blocker. */
 export function diagnosePoolNoProposal<T extends PoolCard>(cards: readonly T[], state: PoolState, { probeLaunch = true }: { probeLaunch?: boolean } = {}): PoolNoProposalDiagnosis {
   const queued = sortOpenCards(cards.filter((c) => c.status === 'todo' && queuedPoolCard(c)), cards)
-    .filter((card) => card.id && typeof card.project === 'string' && !card.supersededBy && !card.heldAnswer &&
+    .filter((card) => card.id && typeof card.project === 'string' && !mergeOnlyHolds(!!state.mergeOnly, card) && !card.supersededBy && !card.heldAnswer &&
       !isCardBlocked(card, cards) && !isWaitingOnLime(card) &&
       !poolNeeds(card).some((n) => !isCardNeed(n)));
 
@@ -212,8 +218,7 @@ export function diagnosePoolNoProposal<T extends PoolCard>(cards: readonly T[], 
 
   let reason = 'empty-queue';
   if (state.closingTime) reason = 'closingTime';
-  else if (state.restartPending) reason = 'restartPending';
-  else if (queued.length) {
+  else if (state.restartPending) reason = 'restartPending';  else if (queued.length) {
     const summary = [
       ...workers.filter((w) => w.blockers.length > 0).map((w) => `${w.id}:${w.blockers.join('+')}`),
       ...(state.notInPool ?? []).map((id) => `${id}:notInPool`)
@@ -278,7 +283,7 @@ function stallCause(c: PoolCard, cards: readonly PoolCard[], workers: readonly P
   const project = typeof c.project === 'string' && c.project ? c.project : 'no project';
   const err = poolWorkError(c);
   if (err) {
-    const held = c.approveAction ? 'an approve action' : c.reviewPassed ? 'a passed review' : c.netAllow != null ? 'a network allow list' : null;
+    const held = c.approveAction ? 'an approve action' : c.reviewPassed ? 'a passed review' : null;
     return held ? `${project} cards with ${held}, which the pool never claims; assign them by hand` : `${project}: ${err}`;
   }
   if (!queuedPoolCard(c)) return null;

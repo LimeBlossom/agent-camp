@@ -74,7 +74,7 @@ test('a headless request holds the lanes and waits for the batch gate before it 
   const gate = new Promise(resolve => { finishGate = resolve; });
   const done = drainForExternalRestart({
     token: TOKEN, capMs: 1500,
-    hold: () => steps.push('hold'),
+    hold: () => steps.push('hold'), release: () => steps.push('release'),
     drain: () => { steps.push('drain'); return gate; },
     log: row => steps.push(row),
     quit: () => steps.push('quit')
@@ -90,17 +90,46 @@ test('a headless request still quits when the drain throws', async () => {
   const { drainForExternalRestart } = loadTs('src/main/campExternalRestart.ts');
   const steps = [];
   await assert.rejects(drainForExternalRestart({
-    token: TOKEN, capMs: 1500, hold: () => {}, log: () => {},
+    token: TOKEN, capMs: 1500, hold: () => {}, release: () => {}, log: () => {},
     drain: () => Promise.reject(new Error('gate state unreadable')),
     quit: () => steps.push('quit')
   }), /gate state unreadable/);
   assert.deepEqual(steps, ['quit']);
 });
 
-test('external command exercises isolated process groups, start proof and failure diagnostics', () => {
-  const result = spawnSync('python3', ['-B', 'test-support/camp-external-restart.py'], {
-    cwd: path.resolve(__dirname, '..'), encoding: 'utf8', timeout: 30_000
+// A wedged fixture must fail the gate, not hang it. This is a ceiling the passing run (about a second)
+// never nears, and it sits under the gate's 120 s file cap; the suite's own reaps carry no deadline.
+const SUITE_HANG_CEILING_MS = 100000;
+const SUITE_FILE = 'test-support/camp-external-restart.py';
+
+function runSuite(args) {
+  return spawnSync('python3', ['-B', ...args], {
+    cwd: path.resolve(__dirname, '..'), encoding: 'utf8', timeout: SUITE_HANG_CEILING_MS, killSignal: 'SIGKILL'
   });
+}
+
+test('external command exercises isolated process groups, start proof and failure diagnostics', () => {
+  const result = runSuite([SUITE_FILE]);
   assert.equal(result.status, 0, result.error?.message ?? result.stderr);
-  assert.match(result.stderr, /Ran 10 tests/);
+  assert.match(result.stderr, /Ran 14 tests/);
+});
+
+// Under load a fixture reap with a 2 s wait(timeout=) raised TimeoutExpired (about 1 run in 3 on a
+// 48-copy, 150-burner machine). Run the suite with any timed Popen.wait from the suite file made fatal,
+// whatever its spelling, so a deadline cannot come back.
+const NO_TIMED_REAP = [
+  'import runpy, subprocess, sys',
+  'real = subprocess.Popen.wait',
+  'def wait(self, timeout=None):',
+  '    if timeout is not None and sys._getframe(1).f_code.co_filename.endswith("camp-external-restart.py"):',
+  '        raise AssertionError("timed reap in the suite: wait(timeout=%r)" % (timeout,))',
+  '    return real(self, timeout)',
+  'subprocess.Popen.wait = wait',
+  `runpy.run_path(${JSON.stringify(SUITE_FILE)}, run_name="__main__")`
+].join('\n');
+
+test('the external-restart suite reaps its fixtures without a wall-clock deadline', () => {
+  const result = runSuite(['-c', NO_TIMED_REAP]);
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  assert.match(result.stderr, /Ran 14 tests/);
 });

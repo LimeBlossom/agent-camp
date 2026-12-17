@@ -123,3 +123,14 @@ test('workers failing together share one cooldown; it does not escalate per work
   for (const [i, w] of ['a', 'b', 'c', 'd'].entries()) o.workerFailed(w, 'agy', 'no model output', T0 + i);
   assert.equal(o.blocks('e', 'agy', T0 + ENGINE_FAILURE_HOLD_MS + MIN), false);
 });
+
+test('an ineligible worker (quota-blocked or no pending work) does not claim the trial slot', () => {
+  const { o } = make();
+  const { ENGINE_FAILURE_HOLD_MS } = outage();
+  o.workerFailed('tepig', 'agy', 'no model output', T0);
+  const later = T0 + ENGINE_FAILURE_HOLD_MS + MIN;
+  o.trialStarted('idle', 'agy', later, () => false);
+  assert.equal(o.blocks('grookey', 'agy', later), false, 'the slot stays open');
+  o.trialStarted('grookey', 'agy', later, () => true);
+  assert.equal(o.blocks('bulbasaur', 'agy', later), true, 'an eligible worker takes it');
+});

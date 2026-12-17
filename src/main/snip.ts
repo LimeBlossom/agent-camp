@@ -14,7 +14,7 @@ import { closeSync, fstatSync, openSync, readdirSync, readFileSync, readSync, st
 import { dirname, join } from 'node:path';
 import { loadRendererView } from './campRenderer';
 import { brandTitle } from './themePacks';
-import { centeredBounds, cropRect, displaySlices, globalRect, virtualDesktopSize, type Rect, type SnipDisplay } from '../shared/snip';
+import { centeredBounds, cropRect, displaySlices, globalRect, snipSetPriority, virtualDesktopSize, type Rect, type SnipDisplay } from '../shared/snip';
 import { SNIP_LEVEL_DATA_MAX_BYTES, SNIP_PUBLISH_DIR, collectSnipContext, windowStack, type SnipContext, type SnipContextDeps } from './snipContext';
 import type { NoteResult, SnipSessionDeps } from './snipSession';
 
@@ -177,8 +177,8 @@ export function createSnipWindows(opts: SnipWindowsOptions) {
   });
   ipcMain.on('snip:cancel', (evt) => { if (overlayOf(evt.sender)) endRegion(null); });
   ipcMain.handle('snip:noteInit', (evt) => (isNote(evt.sender) && note ? { image: note.image, app: note.app } : null));
-  ipcMain.on('snip:noteSubmit', (evt, text: unknown, mode: unknown) => {
-    if (isNote(evt.sender)) endNote({ note: typeof text === 'string' ? text : '', mode: mode === 'backlog' ? 'backlog' : 'start' });
+  ipcMain.on('snip:noteSubmit', (evt, text: unknown, mode: unknown, priority: unknown) => {
+    if (isNote(evt.sender)) endNote({ note: typeof text === 'string' ? text : '', mode: mode === 'backlog' ? 'backlog' : 'start', priority: snipSetPriority(priority) });
   });
   ipcMain.on('snip:noteDiscard', (evt) => { if (isNote(evt.sender)) endNote(null); });
 

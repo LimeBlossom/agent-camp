@@ -19,6 +19,8 @@ export interface HostInit {
   loginItem?: unknown;
   safeStorageAvailable?: boolean;
   windows?: HostWindowInfo[];
+  /** Main's last published primary-window slice, so a (re)started host serves the phone before the next publish. */
+  desktopState?: unknown;
   restart?: boolean;
   /** Main's arguments after the executable. A utilityProcess gets no arguments of its own, so read restart flags and relaunch args from campArgv. */
   argv: string[];
@@ -159,6 +161,12 @@ const blank = () => {
   const img = { isEmpty: () => true, resize: () => img, toDataURL: () => '', toPNG: () => Buffer.alloc(0), toJPEG: () => Buffer.alloc(0), getSize: () => ({ width: 0, height: 0 }) };
   return img;
 };
+/** A clipboard image read in main: only its PNG bytes cross the port (resize/size need main's nativeImage, see thumbDataUrl). */
+function pngImage(png: Uint8Array | null | undefined) {
+  if (!png || png.length === 0) return blank();
+  const buf = Buffer.from(png);
+  return { isEmpty: () => false, toPNG: () => buf, toDataURL: () => 'data:image/png;base64,' + buf.toString('base64') };
+}
 
 /** While the host shuts down, app.exit/app.quit end the shutdown instead of reaching main (hiveHost.ts). */
 let exitHook: (() => boolean) | null = null;
@@ -215,10 +223,14 @@ export function hostElectron(): Record<string, unknown> {
       writeText: (t: string) => fire('clipboard', 'writeText', [t]),
       // Async in the host: callers return it from an IPC handler, which awaits it.
       readText: () => rpc('clipboard', 'readText'),
-      readImage: () => blank(),
+      // Async in the host (main owns the clipboard): resolves to an image whose isEmpty/toPNG/toDataURL work.
+      readImage: async () => pngImage((await rpc('clipboard', 'readImage')) as Uint8Array | null),
     },
     Notification: HostNotification,
-    nativeImage: { createFromPath: () => blank(), createEmpty: () => blank(), createFromBuffer: () => blank(), createFromDataURL: () => blank() },
+    nativeImage: {
+      /** Host only: a resized data URL of an image file, made in main. Callers branch on inHiveHost. */
+      thumbDataUrl: (path: string, width: number) => rpc('nativeImage', 'thumbDataUrl', [path, width]) as Promise<string>,
+      createFromPath: () => blank(), createEmpty: () => blank(), createFromBuffer: () => blank(), createFromDataURL: () => blank() },
     globalShortcut: {
       register: (accel: string, cb: Fn) => { shortcuts.set(accel, cb); fire('globalShortcut', 'register', [accel]); return true; },
       unregister: (accel: string) => { shortcuts.delete(accel); fire('globalShortcut', 'unregister', [accel]); },

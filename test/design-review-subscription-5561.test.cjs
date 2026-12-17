@@ -119,7 +119,16 @@ function mutable(runReview) {
   });
   return { rev, log, card };
 }
-const resend = (card) => { card.designReview = { state: 'pending', step: 1, rows: [], requestedAt: 'r' + Math.random() }; };
+// Real path: a stepDone on a failed review goes through taskPatch's planTaskMessage (designRound).
+const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
+const DTABLE = ['## Design', '| State | Path | Test |', '|---|---|---|', '| heldDone | set when a done is held on its card | `held done keyed by card` |'].join('\n');
+const resend = (card) => {
+  const NOW = '2026-12-09T12:00:00Z';
+  const c = { ...card, brief: DTABLE, createdAt: NOW, project: 'PokeCamp', dependsOn: [], steps: [{ title: 'design', kind: 'design' }, { title: 'tests', kind: 'code' }] };
+  const p = planTaskMessage({ act: 'task-patch', sender: 'w1', isBoss: false, now: NOW, tasks: [c], body: { id: 'c1', stepDone: { step: 1, summary: 'd' } } });
+  assert.ok(p.patch && p.patch.designReview, JSON.stringify(p));
+  card.designReview = p.patch.designReview;
+};
 
 test('Boss notice follows the actual reason: no key is not a refusal', async () => {
   const { rev, log } = mutable(async () => ({ ok: false, stdout: NO_REVIEW_ENGINE + ': no Anthropic API key for the reviewer' }));
@@ -138,4 +147,15 @@ test('resending a no-engine failure messages the Boss once; an engine appearing 
   up = true;
   await rev.retryNoEngine([card], () => up);
   assert.equal(log.runs, 4); assert.notEqual(card.designReview.state, 'failed');
+});
+
+test('after an app restart a no-engine resend does not notify the Boss again', async () => {
+  const noEngine = async () => ({ ok: false, stdout: NO_REVIEW_ENGINE + ': x' });
+  const a = mutable(noEngine);
+  await a.rev.run('c1');
+  assert.equal(a.log.boss.length, 1);
+  const b = mutable(noEngine); // fresh instance: the in-memory state is gone
+  b.card.designReview = { ...a.card.designReview, state: 'pending', requestedAt: 'r2' };
+  await b.rev.run('c1');
+  assert.equal(b.log.boss.length, 0); assert.equal(b.log.tells.length, 1);
 });

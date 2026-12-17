@@ -124,3 +124,43 @@ test('memory.ts mines through palaceInputs, with no private file list', () => {
 test('the scope marker moved on, so the memory-only palace is rebuilt with notes', () => {
   assert.equal(PALACE_SCOPE, 'agent-notes-v1');
 });
+
+
+/** MemPalace 3.12 re-mines a file only when its mtime moved (mined.py file_already_mined:
+ *  abs(stored - current) >= 0.001 s). A staged copy with a fresh mtime therefore re-upserted
+ *  every chunk of every note, archives included, on every mine pass. */
+const MTIME_TOLERANCE_MS = 1;
+const DAY_MS = 24 * 3600 * 1000;
+
+function stagedPair(t) {
+  const dir = agent(t);
+  const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'md-palace-stage-'));
+  t.after(() => fs.rmSync(stage, { recursive: true, force: true }));
+  const old = new Date(Date.now() - DAY_MS);
+  for (const rel of MINED) fs.utimesSync(path.join(dir, rel), old, old);
+  return { dir, stage };
+}
+
+test('a staged copy carries its source note\'s mtime', (t) => {
+  const { dir, stage } = stagedPair(t);
+  stageNoteFiles(dir, stage);
+  for (const rel of MINED) {
+    const src = fs.statSync(path.join(dir, rel)).mtimeMs;
+    const dest = fs.statSync(path.join(stage, rel)).mtimeMs;
+    assert.ok(Math.abs(src - dest) < MTIME_TOLERANCE_MS, `${rel}: staged mtime ${dest} != source ${src}`);
+  }
+});
+
+test('restaging keeps an unchanged note\'s mtime and refreshes an edited one', (t) => {
+  const { dir, stage } = stagedPair(t);
+  stageNoteFiles(dir, stage);
+  const before = Object.fromEntries(MINED.map((rel) => [rel, fs.statSync(path.join(stage, rel)).mtimeMs]));
+  fs.appendFileSync(path.join(dir, 'memory-archive.md'), 'appended line\n');
+  stageNoteFiles(dir, stage);
+  for (const rel of MINED.filter((r) => r !== 'memory-archive.md')) {
+    assert.ok(Math.abs(fs.statSync(path.join(stage, rel)).mtimeMs - before[rel]) < MTIME_TOLERANCE_MS, `${rel} looks changed to mempalace`);
+  }
+  const archive = path.join(stage, 'memory-archive.md');
+  assert.equal(fs.readFileSync(archive, 'utf8'), '# memory-archive.md\nappended line\n');
+  assert.ok(Math.abs(fs.statSync(archive).mtimeMs - fs.statSync(path.join(dir, 'memory-archive.md')).mtimeMs) < MTIME_TOLERANCE_MS);
+});

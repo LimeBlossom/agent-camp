@@ -6,7 +6,7 @@ import { setTimingsConfigReader, type TimingsConfig } from './timings';
 import { invalidateAgentTimeZone, setAgentTimeZoneReader } from './agentTime';
 import { app } from './electronBridge';
 import { watchFiles } from './watchFiles';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import { homedir } from 'node:os';
 import {
@@ -298,6 +298,8 @@ export interface HarnessConfig {
    *  Off does not FAIL a queued spawn request, it declines to consume one. The
    *  request sits in HIVE_ROOT/spawn-requests until the toggle is turned on. */
   orchestratorMaySpawn: boolean;
+  /** Merge-only floor mode: no fresh todo card starts; branches already bound for the merge queue still run. Default off. */
+  mergeOnly?: boolean;
   /** Where Unity Hub installs editors, for the Unity broker. Unset = ~/Unity/Hub/Editor. */
   unityEditorRoot?: string;
   /** Agent Unity runs at once (Lime 11-21: 2, so his editor makes 3). Unset = 2. */
@@ -525,6 +527,8 @@ export interface HarnessConfig {
   snipHotkey?: string;
   /** SNIP_DEFAULTS_VERSION once replaced snip defaults were rewritten (shared/snip.ts migratedSnipHotkey). */
   snipDefaultsVersion?: number;
+  /** Artifact id -> project name; a snip of that artifact files to the project (snipCard guessSnipProject). */
+  snipArtifactProjects?: Record<string, string>;
 
 
   // ─── Generic inbound webhook + status API (LEGACY, single-endpoint) ─────────
@@ -600,6 +604,7 @@ const DEFAULTS: HarnessConfig = {
   agentSandbox: false,
   workerDisableBundledSkills: true,
   orchestratorMaySpawn: false,
+  mergeOnly: false,
   defaultCommand: 'claude',
   godProvider: 'claude',
   godModel: 'claude-opus-5-5',
@@ -1225,33 +1230,65 @@ function trustedCwdForms(cwd: string): string[] {
   return real === cwd ? [cwd] : [cwd, real];
 }
 
-function ensureClaudeProjectTrust(home: string, cwd: string): void {
+/** Tries per start: a running `claude` rewrites ~/.claude.json too, and its write can land between
+ *  our read and our rename, dropping the entry; the re-read after each write catches that. */
+const TRUST_WRITE_ATTEMPTS = 3;
+
+/** Trust `cwd` in ~/.claude.json and confirm the entry is on disk. The reason says why not. */
+function ensureClaudeProjectTrust(home: string, cwd: string): { trusted: boolean; reason?: string } {
   const p = join(home, '.claude.json');
-  try {
-    let c: ClaudeConfig = {};
-    if (existsSync(p)) {
-      const parsed: unknown = JSON.parse(readFileSync(p, 'utf8'));
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-      c = parsed as ClaudeConfig;
-    }
-    const untrusted = trustedCwdForms(cwd).filter((f) => c.projects?.[f]?.hasTrustDialogAccepted !== true);
-    if (untrusted.length > 0) {
+  const tmp = `${p}.camp-${process.pid}.tmp`;
+  const forms = trustedCwdForms(cwd);
+  const allTrusted = (c: ClaudeConfig): boolean => forms.every((f) => c.projects?.[f]?.hasTrustDialogAccepted === true);
+  const read = (): ClaudeConfig => {
+    if (!existsSync(p)) return {};
+    const parsed: unknown = JSON.parse(readFileSync(p, 'utf8'));
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a JSON object');
+    return parsed as ClaudeConfig;
+  };
+  let reason = 'trust entry did not stay in the config';
+  for (let attempt = 0; attempt < TRUST_WRITE_ATTEMPTS; attempt++) {
+    try {
+      const c = read();
+      if (allTrusted(c)) return { trusted: true };
       const projects = c.projects ?? {};
-      for (const f of untrusted) projects[f] = { ...(projects[f] ?? {}), hasTrustDialogAccepted: true };
+      for (const f of forms) if (projects[f]?.hasTrustDialogAccepted !== true) projects[f] = { ...(projects[f] ?? {}), hasTrustDialogAccepted: true };
       c.projects = projects;
-      writeFileSync(p, JSON.stringify(c, null, 2), 'utf8');
+      let mode = 0o600;
+      try { mode = statSync(p).mode & 0o777; } catch { /* new file */ }
+      // A rename never lets a starting claude read half a file.
+      writeFileSync(tmp, JSON.stringify(c, null, 2), { encoding: 'utf8', mode });
+      renameSync(tmp, p);
+      if (allTrusted(read())) return { trusted: true };
+    } catch (error) {
+      try { rmSync(tmp, { force: true }); } catch { /* nothing was written */ }
+      reason = error instanceof Error ? error.message : String(error);
+      console.warn(`[config] Could not safely update Claude config at ${p}:`, reason);
+      if (!(error instanceof SyntaxError) && attempt > 0) break;
     }
-  } catch (error) {
-    console.warn(
-      `[config] Could not safely update Claude config at ${p}:`,
-      error instanceof Error ? error.message : String(error),
-    );
   }
+  return { trusted: false, reason: `~/.claude.json: ${reason}` };
 }
 
 /** agy (Antigravity CLI) keeps the folders it trusts in this file's `trustedWorkspaces` list. */
 function agySettingsPath(home: string): string {
   return join(home, '.gemini', 'antigravity-cli', 'settings.json');
+}
+
+/** Longest symlink chain followed before giving up. */
+const AGY_SYMLINK_HOP_LIMIT = 40;
+/** Mode for a settings.json Camp creates; an existing file keeps its own. */
+const AGY_SETTINGS_NEW_MODE = 0o600;
+
+/** Times Camp re-reads settings.json after another writer changed it under Camp's merge. */
+const AGY_SETTINGS_WRITE_ATTEMPTS = 5;
+
+/** settings.json as it is on disk, or null when there is none yet. */
+function readAgySettingsRaw(p: string): string | null {
+  try { return readFileSync(p, 'utf8'); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw error;
+  }
 }
 
 /** Trusting a folder trusts everything below it, so `/`, $HOME and any folder holding $HOME
@@ -1260,11 +1297,28 @@ function holdsHome(forms: string[], homeForms: string[]): boolean {
   return forms.some((f) => homeForms.some((h) => h === f || h.startsWith(f.endsWith(sep) ? f : f + sep)));
 }
 
+/** Where a dangling symlink chain ends, so a write lands there and the link survives. Returns the path itself when it is no link. */
+function danglingLinkTarget(path: string): string {
+  let cur = path;
+  for (let hops = 0; hops < AGY_SYMLINK_HOP_LIMIT; hops++) {
+    try {
+      if (!lstatSync(cur).isSymbolicLink()) return cur;
+      cur = resolvePath(dirname(cur), readlinkSync(cur));
+    } catch { return cur; }
+  }
+  return path;
+}
+
 /** agy asks "Do you trust the contents of this project?" in a folder it has not seen, and no one
  *  answers a worker's PTY, so Camp lists the worker's own folders as trusted before agy starts.
  *  Each folder is trusted under its given and resolved spellings; an existing list is only added
- *  to, and a settings file Camp cannot read safely is left exactly as it is. */
-export function ensureAgyWorkspaceTrust(dirs: ReadonlyArray<string | null | undefined>, home?: string): void {
+ *  to, and a settings file Camp cannot read safely is left exactly as it is.
+ *  `hooks.beforeRename` runs in the gap a concurrent agy write can land in (tests use it). */
+export function ensureAgyWorkspaceTrust(
+  dirs: ReadonlyArray<string | null | undefined>,
+  home?: string,
+  hooks?: { beforeRename?: () => void },
+): void {
   if (home === undefined) {
     try { home = homedir(); } catch { return; }
   }
@@ -1281,30 +1335,48 @@ export function ensureAgyWorkspaceTrust(dirs: ReadonlyArray<string | null | unde
     for (const f of forms) if (!wanted.includes(f)) wanted.push(f);
   }
   if (wanted.length === 0) return;
-  const p = agySettingsPath(home);
+  const link = agySettingsPath(home);
+  // A symlinked settings.json (dotfiles) stays a link: write beside its target, keep its mode.
+  let p = link;
+  let mode = AGY_SETTINGS_NEW_MODE;
+  try { p = realpathSync(link); mode = statSync(p).mode & 0o777; } catch { p = danglingLinkTarget(link); }
   const tmp = `${p}.camp-${process.pid}.tmp`;
   try {
-    let s: Record<string, unknown> = {};
-    if (existsSync(p)) {
-      const parsed: unknown = JSON.parse(readFileSync(p, 'utf8'));
-      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a JSON object');
-      s = parsed as Record<string, unknown>;
+    // agy takes no lock on this file (its flock guards other files), so a running agy can
+    // rewrite it while Camp merges. Camp re-reads just before the rename and starts over on
+    // any change, so the other write is merged in rather than replaced.
+    for (let attempt = 0; attempt < AGY_SETTINGS_WRITE_ATTEMPTS; attempt++) {
+      const raw = readAgySettingsRaw(p);
+      let s: Record<string, unknown> = {};
+      if (raw !== null) {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not a JSON object');
+        s = parsed as Record<string, unknown>;
+      }
+      const trusted = s.trustedWorkspaces ?? [];
+      if (!Array.isArray(trusted)) throw new Error('trustedWorkspaces is not a list');
+      const missing = wanted.filter((f) => !trusted.includes(f));
+      if (missing.length === 0) return;
+      s.trustedWorkspaces = [...trusted, ...missing];
+      mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
+      // agy reads this file at every start: a rename never lets it see half a file.
+      writeFileSync(tmp, JSON.stringify(s, null, 2), { encoding: 'utf8', mode });
+      chmodSync(tmp, mode);
+      hooks?.beforeRename?.();
+      if (readAgySettingsRaw(p) !== raw) continue;
+      renameSync(tmp, p);
+      return;
     }
-    const trusted = s.trustedWorkspaces ?? [];
-    if (!Array.isArray(trusted)) throw new Error('trustedWorkspaces is not a list');
-    const missing = wanted.filter((f) => !trusted.includes(f));
-    if (missing.length === 0) return;
-    s.trustedWorkspaces = [...trusted, ...missing];
-    mkdirSync(dirname(p), { recursive: true, mode: 0o700 });
-    // agy reads this file at every start: a rename never lets it see half a file.
-    writeFileSync(tmp, JSON.stringify(s, null, 2), { encoding: 'utf8', mode: 0o600 });
-    renameSync(tmp, p);
+    throw new Error(`it kept changing under Camp (${AGY_SETTINGS_WRITE_ATTEMPTS} tries)`);
   } catch (error) {
-    try { rmSync(tmp, { force: true }); } catch { /* nothing was written */ }
     console.warn(
       `[config] Could not safely update agy settings at ${p}:`,
       error instanceof Error ? error.message : String(error),
     );
+  } finally {
+    // A retry can find the other writer already added every folder and return early, after an
+    // earlier pass wrote tmp; after a rename there is nothing left to remove.
+    try { rmSync(tmp, { force: true }); } catch { /* nothing was written */ }
   }
 }
 
@@ -1323,15 +1395,13 @@ export function ensureAgyWorkspaceTrust(dirs: ReadonlyArray<string | null | unde
  *
  *  Each file is an independent best-effort boundary: unsafe existing contents
  *  are preserved without preventing the other file from being handled safely. */
-export function ensureClaudePermissionsAccepted(cwd?: string): void {
-  let home: string;
-  try { home = homedir(); } catch { return; }
-  if (!home) return;
+export function ensureClaudePermissionsAccepted(cwd?: string): { trusted: boolean; reason?: string } {
+  let home = '';
+  try { home = homedir(); } catch { /* handled below */ }
+  if (!home) return cwd ? { trusted: false, reason: 'no home folder' } : { trusted: true };
 
   ensureClaudeGlobalPermissions(home);
-  if (cwd) {
-    ensureClaudeProjectTrust(home, cwd);
-  }
+  return cwd ? ensureClaudeProjectTrust(home, cwd) : { trusted: true };
 }
 
 export interface ConfigWatcherOptions {

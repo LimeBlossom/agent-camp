@@ -77,7 +77,8 @@ test('lobuvt: a queued close whose suite run fails reopens the card with closeMe
   assert.equal(card.closeMerge.state, 'declined', JSON.stringify(card.closeMerge));
   assert.equal(card.closeMerge.cause, 'camp-suite');
   assert.match(card.closeMerge.reason, /fail/i);
-  assert.ok(card.review && card.review.requestedAt, 'the card goes back to review');
+  assert.ok(!card.review, 'card 858: no bare Boss-review wait; the card goes back to its worker');
+  assert.match(card.notes, /review wait \(close-declined(-late)?\) back to you/);
   assert.match(String(card.notes), /queued close merge refused, card left open/);
   assert.equal(head(f.repo), targetBefore, 'nothing merged onto the target');
   assert.equal(f.queued.length, 0, 'a red suite is not retried');

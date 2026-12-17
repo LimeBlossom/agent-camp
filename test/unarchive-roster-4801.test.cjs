@@ -212,7 +212,7 @@ test('store: reopenArchivedAgent adopts main\'s row for an agent in no list', (t
   assert.deepEqual(ctx.useStore.getState().restorableAgents.map((x) => x.id), ['a']);
 });
 
-test('restore: a refused respawn ("already exists") drops the restorable row only when the agent is on the floor', async (t) => {
+test('restore: a refused respawn ("already exists") drops the restorable row; an agent with no floor card gets one', async (t) => {
   const ctx = loadRenderer(async () => ({ ok: false, error: 'pty a already exists' }));
   t.after(ctx.cleanup);
   ctx.useStore.setState({ agents: [row('a')], restorableAgents: [restorable('a')], archivedAgents: [] });
@@ -224,7 +224,8 @@ test('restore: a refused respawn ("already exists") drops the restorable row onl
   ctx.useStore.setState({ agents: [], restorableAgents: [restorable('a')], archivedAgents: [] });
   await ctx.restore.useRestoreTeam(null).restoreTeam('a');
   s = ctx.useStore.getState();
-  assert.deepEqual(s.restorableAgents.map((x) => x.id), ['a'], 'an agent not on the floor stays restorable');
+  assert.deepEqual(s.restorableAgents, [], 'no longer restorable');
+  assert.deepEqual(s.agents.map((x) => x.id), ['a'], 'gets a floor card');
   assert.deepEqual(s.archivedAgents, []);
 });
 

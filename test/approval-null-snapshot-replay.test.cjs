@@ -57,6 +57,16 @@ test('replayRecordedApprovals ignores an unanswered ask and a non-approve answer
   assert.equal(f.get().tokens.limeApproval, undefined);
 });
 
+test('replayRecordedApprovals records a good on a spent approveAction ask, unless its tokens moved', async (t) => {
+  const action = { q: Q, branch: 'b', target: 'lime/local', repo: '/r', head: 'abc1234', tokensAtAsk: HIGHER };
+  const f = await setup(t, { spentApproveAction: action, humanQA: [{ q: Q, askedAt: NOW, askedBy: 'god-1', a: 'good', answeredAt: NOW }] });
+  assert.deepEqual(f.hive.replayRecordedApprovals(), ['c']);
+  assert.equal(f.get().limeApproval.head, 'abc1234');
+  const g = await setup(t, { spentApproveAction: { ...action, tokensAtAsk: { ...HIGHER, net: 'same' } }, humanQA: [{ ...ASKED, a: 'good', answeredAt: NOW }] });
+  assert.deepEqual(g.hive.replayRecordedApprovals(), []);
+  assert.equal(g.get().limeApproval, undefined);
+});
+
 test('replayRecordedApprovals skips a good on an ask whose tokens moved since it was posted', async (t) => {
   for (const tokensAtAsk of [null, { ...HIGHER, net: 'same' }]) {
     const f = await setup(t, {
@@ -69,4 +79,10 @@ test('replayRecordedApprovals skips a good on an ask whose tokens moved since it
     assert.equal(f.get().approvalHeldAt, undefined);
     assert.equal(f.get().tokens.limeApproval, undefined);
   }
+});
+
+test('replayRecordedApprovals restores approval for an answer to an option flagged approves', async (t) => {
+  const f = await setup(t, { humanQA: [{ ...ASKED, approves: ['Take A'], a: 'Take A', answeredAt: NOW }] });
+  assert.deepEqual(f.hive.replayRecordedApprovals(), ['c']);
+  assert.match(f.get().tokens.limeApproval, /^Lime approved the merge ask/);
 });

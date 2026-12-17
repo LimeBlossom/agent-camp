@@ -396,7 +396,7 @@ test('agentJail builds the Boss jail: boss profile, OTLP-only loopback, push-sco
   const planned = [];
   const scratchRoot = fs.mkdtempSync(join(os.tmpdir(), 'agentjail-boss-'));
   const bindings = {
-    hive: { root: () => '/hive-root', workspaceOf: () => null, otelEndpoint: () => 'http://127.0.0.1:4318' },
+    hive: { root: () => '/hive-root', registry: () => ({ agents: {} }), workspaceOf: () => null, otelEndpoint: () => 'http://127.0.0.1:4318' },
     jailAvailable: () => true,
     hiveScratchRoot: () => scratchRoot,
     mkdirSync: fs.mkdirSync,
@@ -708,4 +708,93 @@ test('live: inside the Boss jail a raw connection fails, the proxy refuses an un
   assert.match(got.api, / 200/);
   assert.equal(got.camp, 'camp-ok');
   assert.ok(logged.some((e) => e.kind === 'boss-net-deny' && e.host === 'example.org'), JSON.stringify(logged));
+});
+
+// ---- live: card lozkn6, the push broker against a real Boss jail (skipped inside a hive jail) ----
+
+function probeGithub(a) {
+  const net = require('node:net');
+  const ask = (line) => new Promise((res) => {
+    const s = net.connect({ host: '127.0.0.1', port: a.proxyPort });
+    let b = '';
+    s.on('data', (d) => { b += d; if (b.includes('\r\n')) { s.destroy(); res(b.split('\r\n')[0]); } });
+    s.on('error', (e) => res(e.code));
+    s.on('close', () => res(b.split('\r\n')[0]));
+    s.write(line);
+  });
+  (async () => {
+    const out = {};
+    out.github = await ask('CONNECT github.com:443 HTTP/1.1\r\nHost: github.com:443\r\n\r\n');
+    out.ghToken = process.env.GH_TOKEN ?? null;
+    process.stdout.write(JSON.stringify(out));
+  })();
+}
+
+test('live: inside the Boss jail github.com is refused even with an approved-owner remote, and the push gate is the only way out (card lozkn6)', { skip: liveJailSkip(JAILED, haveBwrap) }, async (t) => {
+  const f = bossFixture();
+  cleanup(t, f);
+  installJailNet(f.netDir);
+  const upstream = net.createServer((c) => c.on('error', () => {}));
+  await listenOn(upstream, 0, '127.0.0.1');
+  t.after(() => upstream.close());
+  const logged = [];
+  const hosts = boss().bossNetHosts({ provider: 'claude', remotes: [url('https', GH, '/' + OWNER + '/game.git')], owners: [OWNER], extra: [] });
+  const hooks = boss().bossProxyHooks({ agentId: 'god', provider: 'claude', hosts: () => hosts, command: () => 'probe', log: (e) => logged.push(e) });
+  const proxy = await startJailProxy({ sock: join(f.netDir, JAIL_NET_SOCK), loopbackPorts: [], connectTo: () => ({ host: '127.0.0.1', port: upstream.address().port }), ...hooks });
+  t.after(() => proxy.close());
+  const prevTok = process.env.GH_TOKEN;
+  process.env.GH_TOKEN = 'sentinel-leak-lozkn6';
+  t.after(() => { if (prevTok === undefined) delete process.env.GH_TOKEN; else process.env.GH_TOKEN = prevTok; });
+  const probe = join(f.hive, 'probe-github.cjs');
+  fs.writeFileSync(probe, '(' + probeGithub.toString() + ')(' + JSON.stringify({ proxyPort: 18080 }) + ');\n');
+  const r = bossPlanFor(f);
+  assert.equal(r.ok, true, r.error);
+  const res = await new Promise((done) => {
+    const child = spawn(JAIL_BWRAP, jailArgv(r.plan, [process.execPath, probe]), { stdio: ['ignore', 'pipe', 'pipe'] });
+    let out = '';
+    let err = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { err += d; });
+    child.on('exit', (code) => done({ code, out, err }));
+  });
+  assert.equal(res.code, 0, res.err);
+  const got = JSON.parse(res.out);
+  assert.match(got.github, / 403/);
+  assert.equal(got.ghToken, null, 'the jail must strip GH_TOKEN, got ' + got.ghToken);
+  assert.ok(logged.some((e) => e.kind === 'boss-net-deny' && e.host === GH), JSON.stringify(logged));
+});
+
+test('live: Camp main push gate with real git remotes: an approved github push URL pushes, an unapproved owner or a mixed pushurl list is refused (card lozkn6)', () => {
+  const { runBossPush } = loadTs('src/main/bossPush.ts');
+  const f = bossFixture();
+  const repo = f.repo;
+  const git = (...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8' });
+  git('-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'seed');
+  git('checkout', '-q', '-B', 'feat');
+  const scope = { repos: [repo], owners: [OWNER] };
+  const pushes = [];
+  const push = (rp, br) => { pushes.push(br); return { push: 'pushed' }; };
+  const setRemote = (urls) => {
+    spawnSync('git', ['-C', repo, 'remote', 'remove', 'origin'], { encoding: 'utf8' });
+    const ok = (r) => assert.equal(r.status, 0, r.stderr);
+    ok(git('remote', 'add', 'origin', urls[0]));
+    for (const u of urls) ok(git('remote', 'set-url', '--add', '--push', 'origin', u));
+    ok(git('config', 'branch.feat.remote', 'origin'));
+  };
+  try {
+    setRemote([url('https', GH, '/' + OWNER + '/game.git')]);
+    assert.deepEqual(runBossPush({ repo, branch: 'feat' }, scope, { push }), { ok: true, push: 'pushed' });
+    assert.deepEqual(pushes, ['feat']);
+    setRemote([url('https', GH, '/attacker/loot.git')]);
+    const bad = runBossPush({ repo, branch: 'feat' }, scope, { push });
+    assert.equal(bad.ok, false);
+    assert.match(bad.error, /owner of push URL .*attacker\/loot\.git is not an approved GitHub owner/);
+    setRemote([url('https', GH, '/' + OWNER + '/game.git'), url('https', GH, '/attacker/loot.git')]);
+    const mixed = runBossPush({ repo, branch: 'feat' }, scope, { push });
+    assert.equal(mixed.ok, false);
+    assert.match(mixed.error, /owner of push URL .*attacker\/loot\.git is not an approved GitHub owner/);
+    assert.deepEqual(pushes, ['feat'], 'a refused push never reaches git push');
+  } finally {
+    fs.rmSync(f.base ?? join(repo, '..', '..'), { recursive: true, force: true });
+  }
 });

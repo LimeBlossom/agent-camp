@@ -384,7 +384,7 @@ function createLimitBeatHarness(overrides = {}) {
   const engineChoice = loadTs('src/main/engineChoice.ts');
   const agyQuotaParse = loadTs('src/main/agyQuotaParse.ts');
   const tierPick = loadTs('src/main/tierPick.ts');
-  const { noProgressPendingWork } = loadTs('src/main/quotaWatch.ts');
+  const { noProgressPendingWork, campHeldCardIds } = loadTs('src/main/quotaWatch.ts');
   const source = indexSource();
   const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
   const fnNames = ['engineWindows', 'exhaustedEngines', 'engineReadings', 'refusedEntry', 'currentForNotice', 'candidateFor', 'holdDormantHardStep', 'limitBeat'];
@@ -480,6 +480,7 @@ function createLimitBeatHarness(overrides = {}) {
     tasksOf: (t) => t.tasks ?? [],
     dormantWakeReason: () => 'doing-card',
     closingTime: { isActive: () => closingActive },
+    turnsHeld: () => false,
     ptyForAgent: (id) => ptyToAgent.get('pty-fuecoco') === id ? 'pty-fuecoco' : null,
     ptyManager: { lastOutputAt: overrides.lastOutputAt ?? (() => 0) },
     WORKER_WAKE_IDLE_MS: 1000,
@@ -538,6 +539,7 @@ function createLimitBeatHarness(overrides = {}) {
     unstartedTodoCardIds: loadTs('src/main/stallLadder.ts').unstartedTodoCardIds,
     stallGate: loadTs('src/main/stallLadder.ts').stallGate,
     noProgressPendingWork,
+    campHeldCardIds,
     ladderPendingAfterHold: loadTs('src/main/stuckEscalation.ts').ladderPendingAfterHold,
     stuckEscalator: { holds: () => false },
     openCards: loadTs('src/main/todoNudge.ts').openCards,

@@ -83,5 +83,8 @@ test('2036: a queued close whose target moves on every suite run ends blocked wi
   const inbox = path.join(f.home, 'hive', 'agents', 'bulbasaur', 'inbox');
   const mail = fs.existsSync(inbox) ? fs.readdirSync(inbox).filter((n) => n.endsWith('.json')).map((n) => fs.readFileSync(path.join(inbox, n), 'utf8')).join('\n') : '';
   const sent = fs.existsSync(inbox) ? fs.readdirSync(inbox).filter((n) => n.endsWith('.json')) : [];
+  // Card 1962: a Boss close mails the worker nothing. Card 858: the card goes back to the worker with the reason in its notes, no bare review.
   assert.deepEqual(sent, [], `a Boss close mails the worker nothing, got: ${mail}`);
+  assert.ok(!card.review, 'no bare review wait is left');
+  assert.match(String(card.notes || ''), /kept moving/);
 });

@@ -147,20 +147,22 @@ test('item 4: a flag given as the --move pattern is refused with a clear message
   }
 });
 
-test('item 5: quoted text and heredoc bodies that mention > memory.md are not denied', () => {
+test('item 5: quoted text that mentions > memory.md is not denied; heredocs and non-reading commands now are (lokveg fail closed)', () => {
   for (const c of [
     'echo "do not run > memory.md"',
     "git commit -m 'never sed -i memory.md or > memory.md'",
-    "cat <<'EOF' > notes.txt\nnever > memory.md\nnor sed -i 1d memory.md\nEOF",
     'hive-send boss inform x "truncate -s 0 memory.md was the bug"',
     'grep -c "> memory.md" log.txt',
     'echo x >> memory.md',
-    'tee -a memory.md < note.txt',
-    'cp memory.md /tmp/backup.md',
     'mv /tmp/x.md notes.md',
-    'dd if=memory.md of=/tmp/copy',
     'echo hi 2>&1 | cat memory.md'
   ]) assert.equal(memoryInPlaceEditDeny(c), null, c);
+  for (const c of [
+    "cat <<'EOF' > notes.txt\nnever > memory.md\nnor sed -i 1d memory.md\nEOF",
+    'tee -a memory.md < note.txt',
+    'cp memory.md /tmp/backup.md',
+    'dd if=memory.md of=/tmp/copy'
+  ]) assert.ok(memoryInPlaceEditDeny(c), c);
 });
 
 test('wrapper options: a value option consumes its value, clustered or attached, and the wrapped edit is denied', () => {
@@ -195,7 +197,7 @@ test('wrapper options: a value option consumes its value, clustered or attached,
     'env FOO=1 cp memory.md /tmp/x',
     'env -u HOME cp memory.md /tmp/x',
     'nice -n 5 tee -a memory.md < note.txt'
-  ]) assert.equal(memoryInPlaceEditDeny(c), null, c);
+  ]) assert.ok(memoryInPlaceEditDeny(c), c + ': a wrapper carries a command, refused (lokveg fail closed)');
 });
 
 test('item 5: tee without -a, cp /dev/null, &>, dd of=, mv/cp onto memory.md, quoted targets and nested shells are denied', () => {
@@ -285,7 +287,7 @@ test('send-back 1.2: eval and wrappers with option arguments are seen through', 
     "eval 'echo memory.md'",
     'nice -n 5 grep x memory.md',
     'sudo -u bob wc -l memory.md'
-  ]) assert.equal(memoryInPlaceEditDeny(c), null, c);
+  ]) assert.ok(memoryInPlaceEditDeny(c), c + ': eval and wrappers are refused (lokveg fail closed)');
 });
 
 test('send-back 1.3: --move refreshes the snapshot before the rename while holding the backstop off', (t) => {

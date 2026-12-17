@@ -33,7 +33,7 @@ export class NoProgressWatch {
 export function noProgressMail(
   agent: { id: string; name: string; isGod?: boolean },
   detail: { reason: string; quotaBlocked: boolean; switchPending: boolean; pending?: WakeReason }
-): { to: 'boss'; act: 'inform'; subject: string; body: string; requires_reply: false; wake?: true; digest?: true } {
+): { to: 'boss'; act: 'inform'; bossKind: 'no-model-progress'; subject: string; body: string; requires_reply: false; wake?: true; digest?: true } {
   const state = [detail.quotaBlocked ? 'Quota blocked: true;' : '', `switch pending: ${detail.switchPending}.`].filter(Boolean).join(' ');
   const pending = detail.pending
     ? ` Pending: ${[
@@ -42,7 +42,7 @@ export function noProgressMail(
     ].join('; ') || 'none'}.`
     : '';
   return {
-    to: 'boss', act: 'inform', subject: `${NO_PROGRESS_SUBJECT}${agent.name}`,
+    to: 'boss', act: 'inform', bossKind: 'no-model-progress', subject: `${NO_PROGRESS_SUBJECT}${agent.name}`,
     body: agent.isGod
       ? `You (${agent.id}) have pending work and ${detail.reason} for 10 minutes. ${state}${pending} Read your own inbox and my-tasks.md and act on what is pending.`
       : `${agent.id} has pending work and ${detail.reason} for 10 minutes. ${state}${pending} Inspect fleet.json and the agent's inbox.`,
@@ -68,18 +68,42 @@ export class BossStallGate {
   }
 }
 
+/** What Camp holds for one worker, read off the live hive: a pending base check, a queued suite, an open review card,
+ *  a checkpoint restart still to land. Every field is optional so a partial hive (a stub) reads as "holds nothing". */
+export interface CampHoldSources {
+  redOnBasePending?: ReadonlyMap<string, string>;
+  queuedBranchCards?: ReadonlyMap<string, { cardId: string }>;
+  openReviewCardsOf?: (cardId: string) => readonly unknown[];
+}
+
+/** Card ids whose next move belongs to Camp (not the worker): the stall ladder neither nudges nor mails the Boss for them. */
+export function campHeldCardIds(agentId: string, tasks: readonly WakeTask[], hive: CampHoldSources, checkpointRestartPending: boolean): Set<string> {
+  const held = new Set<string>();
+  for (const [id, who] of hive.redOnBasePending ?? []) if (who === agentId) held.add(String(id));
+  const queued = new Set([...(hive.queuedBranchCards?.values() ?? [])].map((q) => String(q.cardId)));
+  for (const t of tasks) {
+    const id = String(t.id);
+    if (t.assignee !== agentId || held.has(id)) continue;
+    if (checkpointRestartPending || queued.has(id) || (hive.openReviewCardsOf?.(id).length ?? 0) > 0) held.add(id);
+  }
+  return held;
+}
+
 /** A diagnostic alert may wake the Boss once, but cannot keep the watchdog armed. */
 export function noProgressPendingWork(
   agentId: string,
   tasks: readonly WakeTask[],
   inbox: readonly (WakeMessage & { subject?: string })[],
-  waitingOnRun: ReadonlySet<string> = new Set()
+  waitingOnRun: ReadonlySet<string> = new Set(),
+  campHeld: ReadonlySet<string> = new Set()
 ): WakeReason | null {
   const reason = dormantWakeReason(agentId, tasks, inbox.filter((message) =>
     !(message.from === 'harness' && message.act === 'inform' && message.subject?.startsWith(NO_PROGRESS_SUBJECT))));
   if (!reason) return null;
   // dormantWakeReason already drops cards waiting on Lime (an open ask); only a running Unity request is filtered here.
-  const taskIds = reason.taskIds.filter((id) => !waitingOnRun.has(id));
+  // A card whose done Camp holds on the base check is Camp's wait, not the worker's: no nudge, no Boss mail.
+  const byId = new Map(tasks.map((t) => [String(t.id), t as { baseCheck?: unknown }]));
+  const taskIds = reason.taskIds.filter((id) => !waitingOnRun.has(id) && !campHeld.has(id) && !byId.get(id)?.baseCheck);
   return taskIds.length || reason.messageIds.length ? { ...reason, taskIds } : null;
 }
 

@@ -6,7 +6,7 @@ import { app, powerMonitor, BrowserWindow, globalShortcut, inHiveHost, campPid }
 import { hostInitSnapshot } from './hostElectron';
 import { registerDesktopMode } from './desktop';
 import { HeldStarts } from './spawnGate';
-import { ToolCallTracker, SpawnTracker, RestartPending } from './restartPending';
+import { ToolCallTracker, SpawnTracker, RestartPending, newTurnHeld } from './restartPending';
 import { createPromptSubmitWatch } from '../shared/promptSubmit';
 import { mergeRepos, hiveScratchRoot, exportWorkspaceRoot } from './workspacePaths';
 import { stopAllUnityDisplays } from './unityBroker';
@@ -43,11 +43,11 @@ import { allowQuit, allWindows, persist, syncKeepAwake, syncMissions, externalRe
 import { createWindow, installAppMenu, mainWindow } from './mainWindow';
 import { breakerToast, liveWebContents, ptyForAgent, runBreakerBeat, slackReplyConfigPath, syncContextTriggers, writeFleetSnapshot } from './mainBeats';
 import { enabledWebhookEndpoints, gotInstanceLock, handleHireLink, startSlackServer, startWebhookServer } from './mainSlack';
-import { type AgentSpawnOptions, maybeTriggerResidentCompaction, replayHeldStarts } from './mainSpawn';
+import { type AgentSpawnOptions, maybeCompactBossAfterDecision, maybeTriggerResidentCompaction, replayHeldStarts } from './mainSpawn';
 import { armSnipHotkey, ensurePhoneServer, rescanThemePacks } from './mainIpc';
-import { CAMP_FAILURE_DRAIN_MS, drainCampFailureDrops, fileCampFailureCard, mailCampBoss, teardownAndQuit, quitForExternalRestart } from './mainStall';
-import { bootResume, checkRestartPending, restartCampNow, schedulePoolPass, sendRestartPending, shutdownCampNow } from './mainPool';
-import { campHelperPlan, liveSessions, migrateModelTiers, noteCampHelperRefusal, readAgyContext } from './mainEngine';
+import { CAMP_FAILURE_DRAIN_MS, drainCampFailureDrops, fileCampFailureCard, mailCampBoss, teardownAndQuit, quitForExternalRestart, campShutdown } from './mainStall';
+import { bootResume, checkRestartPending, schedulePoolPass, sendRestartPending, shutdownCampNow, shutdownGate } from './mainPool';
+import { campHelperPlan, liveSessions, migrateModelTiers, noteCampHelperRefusal, readAgyContext, testsCheckpoint } from './mainEngine';
 import { currentEngineOf, engineFailed, runLimitBeat, scheduleLimitBeat } from './mainLimits';
 import { gamingModeMonitor } from './mainBrokers';
 import { bootstrapHiveServices, campStartupRestart, jobRunner, logCampStartup, releaseWorkerWaits, runAgentSdkBeat, WORKER_WAKE_POLL_MS, externalRestartPath, externalStartupToken } from './mainServices';
@@ -160,8 +160,9 @@ export function installBoot(): void {
   heldStarts = new HeldStarts<AgentSpawnOptions, Electron.WebContents>();
   restartPending = new RestartPending({
     root: () => hive.root(),
-    fire: (by, kind) => kind === 'shutdown' ? shutdownCampNow(by, {}, true) : restartCampNow(hive.registry().godId ?? 'harness', {}, true),
-    released: () => { replayHeldStarts(); todoNudger.cardsChanged(); },
+    // The idle check skips the Boss and parked sessions, so the fire's own check must too.
+    fire: (by, _kind, work) => shutdownCampNow(by, {}, true, new Set([...(work.parked ?? []), ...(hive.registry().godId ? [hive.registry().godId as string] : [])])),
+    released: () => { shutdownGate.releasePending(() => campShutdown?.label === 'shutdown'); replayHeldStarts(); todoNudger.cardsChanged(); void testsCheckpoint.resumeHeld(); },
     mailBoss: (subject, body) => mailCampBoss(subject, body),
     fileFailure: fileCampFailureCard,
     log: (event) => hive.appendLog(event),
@@ -175,7 +176,7 @@ export function installBoot(): void {
     ignored: (agentId, cards) => reportIgnoredTodoNudge(agentId, cards),
     close: (agentId, cards) => proposeCardClose(agentId, cards),
     refused: (agentId, reason) => recordCardCloseRefusal(agentId, reason),
-    newWorkHeld: () => restartPending.isOn()
+    newWorkHeld: () => turnsHeld()
   });
   stuckEscalator = new StuckEscalator({
     send: (msg) => hive.send(msg, 'harness'),
@@ -223,6 +224,7 @@ export function installBoot(): void {
       if (event === 'Stop') {
         scheduleLimitBeat();
         if (agentId) maybeTriggerResidentCompaction(agentId);
+        if (agentId) maybeCompactBossAfterDecision(agentId);
         if (agentId && liveSessions.get(agentId)?.provider === 'codex' && hive.isGod(agentId)) {
           // Codex writes task_complete after the Stop hook returns. The fleet
           // beat also checks the rollout if that write takes longer.
@@ -231,7 +233,7 @@ export function installBoot(): void {
       }
       if (agentId && (event === 'PreCompact' || event === 'PostCompact') && hive.isGod(agentId)) {
         if (liveSessions.get(agentId)?.provider === 'codex') noteBossCodexCompact(agentId, event, sessionId);
-        else if (event === 'PostCompact') sendBossCompactResume(agentId);
+        else if (event === 'PostCompact') { hive.bossDecisionsSinceCompact = 0; sendBossCompactResume(agentId); }
       }
     },
     (id) => liveSessions.get(id)?.provider === 'codex' ? readCodexContext(id) : readAgyContext(id),
@@ -283,6 +285,8 @@ export function armPoolStartupTimer(launch: PoolSpawnRecord, delayMs: number): v
 /** Live PTY id → its hive agent id, recorded at spawn. The pty:kill handler only
  *  gets the PTY id, so this lets a closed tab archive the right registry agent. */
 export const ptyToAgent = new Map<string, string>();
+/** Newest PTY id spawned per agent; never deleted, so a late teardown of an older PTY is still seen as superseded after the newer one is gone (5570). */
+export const lastPtyOfAgent = new Map<string, string>();
 /** PTY id → the spawn it should auto restart-and-continue into once a first-time
  *  CLI install finishes. The missing-CLI short-circuit runs the engine's installer
  *  in this PTY; when it exits cleanly the exit handler re-runs the SAME spawn (with
@@ -346,6 +350,10 @@ export let spawns!: SpawnTracker;
 export let heldStarts!: HeldStarts<AgentSpawnOptions, Electron.WebContents>;
 /** The restart-pending switch: new work waits, then Camp restarts once the floor is idle. */
 export let restartPending!: RestartPending;
+/** The one check every wake path asks (restartPending.ts newTurnHeld): no new turn starts while a shutdown is pending. */
+export function turnsHeld(): boolean {
+  return newTurnHeld(restartPending.state());
+}
 export let todoNudger!: TodoNudger;
 /** Card 2401: the third todo nudge for an unchanged card set mails the Boss once and holds that set's nudges. */
 export const STUCK_ESCALATION_FILE = 'stuck-escalation.json';

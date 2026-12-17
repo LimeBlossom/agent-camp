@@ -278,6 +278,36 @@ test('a conflict on a branch no worktree holds is marked too', (t) => {
   assert.deepEqual(out.conflict, { files: ['app.txt'] }, JSON.stringify(out));
 });
 
+/** Turns rerere and its autoupdate on in the repo (as the Camp checkout has them) and records a resolution of the app.txt conflict, so a later rebase replays it and stops with nothing unmerged. */
+function recordRerere(f) {
+  git('-C', f.repo, 'config', 'rerere.enabled', 'true');
+  git('-C', f.repo, 'config', 'rerere.autoupdate', 'true');
+  const tree = path.join(f.tmp, 'rerere');
+  git('-C', f.repo, 'worktree', 'add', '-q', '--detach', tree, f.original);
+  spawnSync('git', ['-C', tree, 'rebase', f.base], { encoding: 'utf8' });
+  put(tree, 'app.txt', 'a\nremembered\nc\n');
+  git('-C', tree, 'add', 'app.txt');
+  git('-C', tree, '-c', 'core.editor=true', 'rebase', '--continue');
+  git('-C', f.repo, 'worktree', 'remove', '--force', tree);
+}
+
+test('a repo with rerere on still gives the gate a conflict to resolve, not a replayed resolution it cannot see', async (t) => {
+  const f = conflictRepo(t);
+  recordRerere(f);
+  const plan = { repo: f.repo, target: TARGET, branch: BRANCH, worktree: f.wt, base: f.base, candidate: f.original };
+  const out = prepareQueuedCampSuite(plan);
+  assert.ok('rebaseFailure' in out, JSON.stringify(out));
+  assert.deepEqual(out.conflict, { files: ['app.txt'] }, out.rebaseFailure);
+  git('-C', f.repo, 'worktree', 'remove', '--force', f.wt);
+  const scratch = prepareQueuedCampSuite({ ...plan, worktree: '.' });
+  assert.deepEqual(scratch.conflict, { files: ['app.txt'] }, scratch.rebaseFailure);
+  const { agent, calls } = fakeAgent({ resolve: keepBoth });
+  const resolved = await run(f, agent);
+  assert.equal(resolved.ok, true, resolved.reason);
+  assert.equal(calls.filter((c) => c.role === 'resolver').length, 1);
+  assert.equal(git('-C', f.repo, 'show', `${resolved.plan.candidate}:app.txt`), 'a\nbranch+target\nc');
+});
+
 test('a resolution is carried onto a moved target: its commits replay there and nothing is left behind', async (t) => {
   const f = conflictRepo(t);
   const out = await run(f, fakeAgent({ resolve: keepBoth }).agent);

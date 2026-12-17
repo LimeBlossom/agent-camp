@@ -12,6 +12,8 @@ import type { CampSuiteEvidence } from './campMergeSuite';
 import type { CaptureResult } from './pageCapture';
 import { DEPENDS_ON_HOLD, applyDependsOnHolds, isCardBlocked, openAskSweepPlan, planAutoUnblock } from './autoUnblockDependents';
 import { type EngineTurns, releaseWorkerWaitsPlan } from '../shared/waitingOn';
+import { handedOffWaitLabel } from '../shared/awaitingClose';
+import { handedOffWait } from '../shared/settleHandoff';
 import { INTERRUPT_AGENT_ACT, type InterruptResult, freezeOrder, validateInterruptRequest } from './agentInterrupt';
 import { type JobResult, appendJobResult } from '../shared/jobResults';
 import type { NudgeCard } from './todoNudge';
@@ -26,21 +28,25 @@ import { type StepsCard, onLastStep, stepChange } from '../shared/cardSteps';
 import { agentStamp } from './agentTime';
 import { branchInWorkerNamespace } from './doneCard';
 import { cardRelationError, editCardRelations } from '../shared/cardRelations';
+import { artifactNeedFor } from './artifactCard';
 import { cleanupMergedWorktree } from './approvedMerge';
+import { dispatcherEditRefusal } from '../shared/bossLane';
 import { hiveScratchRoot } from './workspacePaths';
 import { isBacklogged } from '../shared/backlog';
 import { isNextPriority } from '../shared/taskPriority';
 import { isTier } from '../shared/modelTiers';
 import { join, resolve } from 'node:path';
 import { mainCheckoutOf } from './worktreeCloseout';
-import { readProposalWhen } from './proposalWhen';
+import { proposalCreateFields } from './proposalWhen';
 import { reviewerSeatIdsOf } from '../shared/reviewReport';
+import { REVIEW_CARD_TERMINAL, clearReviewerStampFor } from '../shared/reviewWait';
 import { reworkEscalateError } from '../shared/reworkEscalate';
 import { sessionCardOf } from '../shared/openCards';
 import { tasksOf } from '../shared/dormantWake';
 import { unityWaitingCardIds } from './unityBroker';
 import { MAX_CAMP_SUITE_RETRIES, UNPARSEABLE, isAwaitedReceiptId, sentNotesAppend, stamp, type HiveMessage, type HiveTask, type TaskEditOutcome } from './hiveTypes';
 import type { HiveManager } from './hive';
+import { verdictsLanded } from './verdictsReady';
 
 
 
@@ -80,18 +86,22 @@ export function closeDroppedWorktree(this: HiveManager, card: HiveTask): void {
 
 
 
-export function notifyTestsReady(this: HiveManager, sender: string, cardId: string, ready: NonNullable<HiveTask['testsReady']>): void {
-  try { this.testsReadyObserver?.(sender, cardId, ready); } catch (e) { console.error('[checkpoint] observer failed:', e); }
+/** True when the checkpoint restarted the worker into a fresh implement session. */
+export async function notifyTestsReady(this: HiveManager, sender: string, cardId: string, ready: NonNullable<HiveTask['testsReady']>): Promise<boolean> {
+  try { return (await this.testsReadyObserver?.(sender, cardId, ready))?.fired === true; } catch (e) { console.error('[checkpoint] observer failed:', e); return false; }
 }
 
 
 
 /** Why a worker's stepDone or done must wait: its testsReady is still being checked against the merge base. */
 export function baseCheckHold(this: HiveManager, sender: string, cardId?: string): string | null {
-  const held = cardId === undefined ? [...this.redOnBasePending.values()].includes(sender) : this.redOnBasePending.get(cardId) === sender;
+  // Keyed by the card, not by who sent the testsReady: after a reassignment the new owner's done on the checked card waits too (card loy1a2).
+  const held = cardId === undefined ? [...this.redOnBasePending.values()].includes(sender) : this.redOnBasePending.has(cardId);
   if (!held) return null;
   const card = cardId ?? [...this.redOnBasePending].find(([, who]) => who === sender)?.[0] ?? 'your card';
-  return `your testsReady on ${card} is still being run against the merge base; send this again once the check settles.`;
+  const owner = cardId === undefined ? sender : this.redOnBasePending.get(cardId);
+  const whose = owner === sender ? 'your testsReady' : 'the testsReady';
+  return `${whose} on ${card} is still being run against the merge base; send this again once the check settles.`;
 }
 
 
@@ -100,6 +110,7 @@ export function mailNetHigherHold(this: HiveManager, cardId: string, worker: str
   this.send({
     to: this.registry().godId ?? 'boss',
     act: 'inform',
+    bossKind: 'net-higher-hold',
     subject: `Net: higher token verdict holds ${cardId}`,
     body: measuredDelta > 0
       ? `${worker}'s diff on ${cardId} adds +${measuredDelta} characters of prompt or tool-description text against the merge base, whatever its Token cost says, so the harness set approvalRequired and will not auto-merge it. Needs Lime's approval on the card before merge (ask_lime on_approve).`
@@ -122,6 +133,13 @@ export function isBossActor(this: HiveManager, actor: string | undefined): boole
   return actor === reg.godId || !!reg.agents[actor]?.isGod;
 }
 
+/** Pikachu or a seated Pichu: either may do the routine Boss work (assign, patch, rework). */
+export function isBossLaneActor(this: HiveManager, actor: string | undefined): boolean {
+  if (this.isBossActor(actor) || !actor) return !!actor;
+  const a = this.registry().agents[actor];
+  return !!a?.isDispatcher && !a.archived;
+}
+
 
 
 /** Card 2396: what the harness would do with this task edit, with no ledger change and no mail. The Boss's
@@ -133,15 +151,16 @@ export function previewTaskMessage(this: HiveManager, sender: string, act: TaskA
 
 
 
-/** A task-create's fromProposal (as create_card takes it): a backlog proposal is refused, since only Lime shelves a card. */
+/** A task-create's fromProposal (as create_card takes it): the card gains the proposal's origin (card 2227); a backlog proposal is refused, since only Lime shelves a card. */
 export function withProposalShelving(this: HiveManager, act: TaskAct, body: unknown): { body: unknown; error?: string } {
   if (act !== 'task-create' || !body || typeof body !== 'object' || Array.isArray(body)) return { body };
   const named = (body as Record<string, unknown>).fromProposal;
   const root = this.root();
   if (typeof named !== 'string' || !named.trim() || !root) return { body };
-  const when = readProposalWhen(root, named.trim());
-  if (!when) return { body, error: `no card proposal ${named.trim()}` };
-  return when === 'backlog' ? { body, error: BACKLOG_PROPOSAL_REFUSAL } : { body };
+  const made = proposalCreateFields(root, named.trim());
+  if (!made.ok) return { body, error: made.error };
+  if (made.when === 'backlog') return { body, error: BACKLOG_PROPOSAL_REFUSAL };
+  return { body: { ...(body as Record<string, unknown>), ...made.fields } };
 }
 
 
@@ -149,12 +168,14 @@ export function withProposalShelving(this: HiveManager, act: TaskAct, body: unkn
 /** Every check of a task edit that changes nothing: the plan, then the holds that can refuse it. */
 export function planTaskEdit(this: HiveManager, sender: string, act: TaskAct, rawBody: unknown, doneAutoBlock = false): { plan: TaskPlan; ledger: unknown[] | null; isBoss: boolean; before: HiveTask | undefined; dependentsBefore: HiveTask[] } {
   const reg = this.registry();
-  const isBoss = sender === reg.godId || !!reg.agents[sender]?.isGod;
+  const dispatcher = !!reg.agents[sender]?.isDispatcher && !reg.agents[sender]?.archived;
+  const isBoss = sender === reg.godId || !!reg.agents[sender]?.isGod || dispatcher;
   const closingTime = this.closingTimeSource?.() ?? false;
   const ledger = this.readLedger();
   const shelved = this.withProposalShelving(act, rawBody);
   const body = shelved.body;
-  let plan: TaskPlan = shelved.error ? { ok: false, reason: shelved.error } : ledger
+  const dispatcherRefusal = dispatcher ? dispatcherEditRefusal(act, body) : null;
+  let plan: TaskPlan = dispatcherRefusal ? { ok: false, reason: dispatcherRefusal } : shelved.error ? { ok: false, reason: shelved.error } : ledger
     ? planTaskMessage({ act, body, sender, senderRole: reg.agents[sender]?.role, isBoss, doneAutoBlock, tasks: ledger, now: new Date().toISOString(), closingTime, knownAgentIds: this.knownPoolWorkers(), workerNeeds: this.poolWorkerNeedsSource, poolOwnerSettled: this.poolOwnerSettled, ownerQuotaBlocked: this.ownerQuotaBlocked, agentOff: this.agentOff, bossId: this.bossId(), poolWorkers: this.poolWorkerCountSource?.(), spawnedWorkers: this.spawnedWorkersList(), escalationTarget: (card) => this.escalationTargetFor(card.assignee), dirtyFiles: (card) => this.dirtyCardFiles(sender, card), reviewFindingIds: (card) => findingIdsForCard(this.root() ?? undefined, card), reviewerId: reviewerSeatIdsOf(reg.agents as never), branchHead: (d) => this.suiteDeclineBranchHead(d.repo, d.branch), unityInFlight: (agentId, cardId) => unityWaitingCardIds(this.root(), agentId).has(cardId) })
     : { ok: false, reason: 'tasks.json is unreadable right now; send the same message again in a minute' };
   if (plan.ok && plan.kind === 'patch' && !isBoss && plan.patch.stepsDone) {
@@ -200,7 +221,8 @@ export function reworkFromPatch(this: HiveManager, sender: string, act: TaskAct,
   if (error) return { ok: false, id: cardId, reason: error };
   const ledger = (this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[];
   const target = ledger.find((t) => !!t && t.id === cardId);
-  const assignee = target ? cardOwner(target) : '';
+  // An unowned pool card (a gate-decline hold released it) has no owner: address the Boss-lane rework to its author, else its hint.
+  const assignee = target ? (cardOwner(target) || cardAuthor(target) || (typeof target.preferredAssignee === 'string' ? target.preferredAssignee : '')) : '';
   return this.applyRework(sender, this.normalize({ to: assignee, act: 'inform', subject: `Rework ${cardId}`, body: fixes, rework: cardId, escalate: rework?.escalate } as Partial<HiveMessage>, sender));
 }
 
@@ -242,7 +264,10 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
     }
   }
   if (newNetHigherHold && applied) this.mailNetHigherHold(String(plan.id), sender);
-  if (plan.ok && plan.kind === 'patch' && applied && isBoss && plan.patch.reviewPassed) this.replayReviewHeldDone(String(plan.id));
+  if (plan.ok && plan.kind === 'patch' && applied && isBoss && plan.patch.reviewPassed) {
+    this.withdrawReviewWaitAsk(String(plan.id));
+    this.replayReviewHeldDone(String(plan.id));
+  }
   if (plan.ok && plan.kind === 'patch' && applied && before) {
     // A body sent as a JSON string is applied as its parsed object, so the mail reads the same fields.
     const sentBody = (() => { if (typeof body !== 'string') return body; try { return JSON.parse(body) as unknown; } catch { return undefined; } })();
@@ -268,7 +293,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
   }
   if (plan.ok && plan.kind === 'patch' && applied && plan.patch.testsReady) {
     const ready = plan.patch.testsReady as NonNullable<HiveTask['testsReady']>;
-    if (isBoss) this.notifyTestsReady(sender, plan.id, ready);
+    if (isBoss) void this.notifyTestsReady(sender, plan.id, ready);
     else this.checkRedOnBase(sender, String(plan.id), ready);
   }
   if (isBoss && plan.ok && plan.kind === 'patch' && applied && before && before.status !== 'done' && plan.patch.status === 'done' && (plan.patch.merge === false || before.merge === false)) {
@@ -326,8 +351,10 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
       this.restoreCard(plan.id, before as HiveTask);
       for (const dependent of dependentsBefore) this.restoreCard(dependent.id, dependent);
     } else if (campClose && declined) {
-      this.patchTask(plan.id, { status: openStatus, review: { requestedAt: new Date().toISOString() } } as Partial<Omit<HiveTask, 'id'>>);
+      this.patchTask(plan.id, { status: openStatus });
       try { this.appendCardNote(plan.id, `close refused, card left open: ${declined.reason}`); } catch { /* the close answer carries the reason */ }
+      // Card 858: the declined merge goes back to its worker with the reason, never to a Boss-only wait.
+      this.routeReviewWait(plan.id, { cause: 'close-declined', reason: declined.reason });
     }
     if (suite && typeof suite !== 'string') {
       const root = this.root();
@@ -341,7 +368,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
           this.lastCloseMerged = null;
           this.closeRouteOpen = true;
           let next: ReturnType<HiveManager['autoFfMergeOnDone']>;
-          try { next = this.autoFfMergeOnDone(assignee, msg, [{ ...card, status: openStatus }], true, evidence); } finally { this.closeRouteOpen = false; }
+          try { next = this.autoFfMergeOnDone(assignee, msg, [{ ...card, status: openStatus, ...(closeAttestedMerges.length ? { closeAttestedMerges } : {}) }], true, evidence); } finally { this.closeRouteOpen = false; }
           if (next && typeof next !== 'string' && retries < MAX_CAMP_SUITE_RETRIES) {
             queueCloseSuite(next, retries + 1);
             return;
@@ -366,11 +393,12 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
             : closeMergeOutcome({ at, refused: 'no merge ran: the branch is missing or the merge gate returned nothing' });
           const leftOpen = campClose && (lateDecline || late);
           // A refused close applies nothing (card 2074): the card goes back to its pre-close fields, keeping only the outcome.
-          if (leftOpen && late && !lateDecline) { this.restoreCard(cardId, before as HiveTask); this.patchTask(cardId, { status: openStatus, review: { requestedAt: at } } as Partial<Omit<HiveTask, 'id'>>); }
+          if (leftOpen && late && !lateDecline) this.restoreCard(cardId, before as HiveTask);
           this.patchTask(cardId, { closeMerge } as Partial<Omit<HiveTask, 'id'>>);
           if (leftOpen) {
-            this.patchTask(cardId, { status: openStatus, review: { requestedAt: at } } as Partial<Omit<HiveTask, 'id'>>);
+            this.patchTask(cardId, { status: openStatus });
             try { this.appendCardNote(cardId, `queued close merge refused, card left open: ${lateDecline?.reason ?? late?.reason ?? ''}`); } catch { /* the Boss mail says it */ }
+            this.routeReviewWait(cardId, { cause: lateDecline ? 'close-declined-late' : 'close-refused', reason: lateDecline?.reason ?? late?.reason ?? 'the queued close did not merge' });
           }
           this.flushDeferredAsks();
         }, () => !this.busyCardOf(assignee, cardId, (this.readLedger() ?? []) as HiveTask[]), { agentId: assignee, cardId });
@@ -400,6 +428,15 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
     ? { ok: false, id: plan.id, reason }
     : { ok: true, id: plan.id, ...(plan.ok && plan.kind === 'create' ? { card: plan.card } : {}), ...(plan.ok && plan.kind === 'patch' ? { applied: plan.patch } : {}) };
   if (closeOutcome) return closeOutcome;
+  if (!reason && !isBoss && plan.ok && plan.kind === 'patch' && applied && before && before.status !== 'done' && handedOffWait(before as unknown as Record<string, unknown>)
+    && (body && typeof body === 'object' ? (body as { status?: unknown }).status : (() => { try { return (JSON.parse(String(body)) as { status?: unknown }).status; } catch { return undefined; } })()) === 'doing') {
+    // Card 3390 views: a worker's doing patch on a handed-off card lands as todo; the reply says what it waits on.
+    const now = this.cardRecord(String(plan.id)) as unknown as { status?: string } | null;
+    if (now?.status === 'todo') {
+      const tasks = ((this.tasks() as { tasks?: unknown[] }).tasks ?? []);
+      return { ...outcome, note: `stays todo: waits on ${handedOffWaitLabel(now, tasks)}` };
+    }
+  }
   if (!reason) return closeNote ? { ...outcome, note: closeNote } : outcome;
   const refusalMail = { subject: `${act} refused${plan.id ? ` for ${plan.id}` : ''}: ${reason}`, body: taskRefusalBody(act, body, reason) };
   if (!awaited) this.deliverTaskRefusalMail(sender, refusalMail);
@@ -535,16 +572,17 @@ export function applyArchiveAgentMessage(this: HiveManager, sender: string, body
       this.deliver(this.normalize({ to: sender, act: 'inform', subject, body: text, requires_reply: false }, 'harness'), sender);
     } catch { /* sender folder gone */ }
   };
-  const veto = check.ok ? this.archiveAgentGuard?.(check.request.agentId) ?? null : null;
+  const veto = check.ok ? this.archiveAgentGuard?.(check.request.agentId, check.request.endSession === true) ?? null : null;
   if (!check.ok || veto) {
     const error = check.ok ? `${check.request.agentId}: ${veto}` : check.error;
     this.appendLog({ kind: ARCHIVE_AGENT_ACT, from: sender, ok: false, reason: error });
     tell(false, `${ARCHIVE_AGENT_ACT} refused: ${error}`, typeof body === 'string' ? body : JSON.stringify(body ?? null));
     return;
   }
-  const { agentId, reason } = check.request;
+  const { agentId, reason, endSession } = check.request;
+  if (endSession) { try { this.archiveSessionEnder?.(agentId); } catch { /* the archive still proceeds */ } }
   this.setArchived(agentId, true, { caller: 'act:archive-agent', reason: reason || 'boss archive-agent' });
-  this.appendLog({ kind: ARCHIVE_AGENT_ACT, from: sender, agentId, ok: true, ...(reason ? { reason } : {}) });
+  this.appendLog({ kind: ARCHIVE_AGENT_ACT, from: sender, agentId, ok: true, ...(reason ? { reason } : {}), ...(endSession ? { endSession: true } : {}) });
   try { this.emit?.('hive:agentArchived', { id: agentId }); } catch { /* window torn down */ }
   tell(true, `${ARCHIVE_AGENT_ACT}: ${agentId} archived`, 'Kept on disk and in the registry; Lime can reopen it from the Archived list.');
 }
@@ -811,7 +849,11 @@ export function applyBossPushMessage(this: HiveManager, sender: string, body: un
   }
   this.appendLog({ kind: BOSS_PUSH_ACT, from: sender, ...(check.ok ? check.request : {}), ...(result.ok ? { ok: true, push: result.push } : { ok: false, error: result.error }) });
   this.writeEditReceipt(sender, receiptId, BOSS_PUSH_ACT, body, result.ok ? { ok: true, note: `push-branch: ${result.push}` } : { ok: false, reason: result.error });
-  if (!result.ok) this.send({ to: sender, act: 'inform', subject: 'Camp push refused or failed', body: result.error, digest: true }, 'harness');
+  if (!result.ok) {
+    this.send({ to: sender, act: 'inform', subject: 'Camp push refused or failed', body: result.error, digest: true }, 'harness');
+    // A push tied to a card also reaches Lime's ASK ME; one without a card has none to hang it on.
+    if (check.ok && check.request.card) this.landDeps().ask(`Camp could not push ${check.request.branch} for the Boss (card ${check.request.card}): ${result.error}`, check.request.card);
+  }
 }
 
 
@@ -839,7 +881,8 @@ export function applyRestartAgentMessage(this: HiveManager, sender: string, body
   const check = validateRestartRequest(sender, body, {
     godId: reg.godId ?? null,
     known: (id) => Object.prototype.hasOwnProperty.call(reg.agents, id),
-    isGod: (id) => reg.agents[id]?.isGod === true
+    isGod: (id) => reg.agents[id]?.isGod === true,
+    isDispatcher: (id) => reg.agents[id]?.isDispatcher === true
   });
   // A success is an FYI (card 2396): none when the restart_agent tool already read it from its receipt, else a digest line.
   const tell = (ok: boolean, subject: string, text: string): void => {
@@ -883,7 +926,8 @@ export function applyInterruptAgentMessage(this: HiveManager, sender: string, bo
   const check = validateInterruptRequest(sender, body, {
     godId: reg.godId ?? null,
     known: (id) => Object.prototype.hasOwnProperty.call(reg.agents, id) && reg.agents[id]?.archived !== true,
-    isGod: (id) => reg.agents[id]?.isGod === true
+    isGod: (id) => reg.agents[id]?.isGod === true,
+    isDispatcher: (id) => reg.agents[id]?.isDispatcher === true
   });
   const answer = (outcome: TaskEditOutcome): void => {
     if (this.writeEditReceipt(sender, receiptId, INTERRUPT_AGENT_ACT, body, outcome)) return;
@@ -1048,6 +1092,8 @@ export function addTask(this: HiveManager, task: HiveTask): boolean {
     task = { ...task };
     if (normalizePoolEdit({}, task as unknown as Record<string, unknown>, this.knownPoolWorkers())) return false;
   }
+  const artifactNeeds = artifactNeedFor(task);
+  if (artifactNeeds) task = { ...task, needs: artifactNeeds as HiveTask['needs'] };
   if (this.archiveHold) { const queued = task; this.archiveHold.push(() => { this.addTask(queued); }); return true; }
   const ledger = this.tasks() as { tasks?: HiveTask[] };
   const tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
@@ -1163,6 +1209,8 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
   }
   const next = tasks.slice();
   const card: HiveTask = { ...before, ...patch, id };
+  // Card 798: a decline streak ends with the card: closed or done, a reopened card starts uncapped.
+  if (((card.status as string) === 'closed' || card.status === 'done') && card.queueDecline) card.queueDecline = undefined;
   // Card 5585: the replay marker belongs to one accept; the suite count belongs to one run of the card.
   if (patch.replayedHead === undefined && (!card.reviewPassed || card.reviewPassed.head !== before.reviewPassed?.head)) card.replayedHead = undefined;
   if (patch.suiteRuns === undefined && (card.status === 'done' && before.status !== 'done' || card.status === 'todo' && before.status !== 'todo' || card.assignee !== before.assignee)) card.suiteRuns = undefined;
@@ -1210,6 +1258,12 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
   if (editsRelations && cardRelationError(tasks, id, patch.related, patch.supersededBy)) return false;
   const saved = editsRelations ? editCardRelations(next, { ...card }, { ...before }, now) as HiveTask[] : next;
   const ok = this.writeTasks(saved);
+  // Card 869: a review card that ends clears the reviewer stamp it left on its parent (only if the stamp is its own).
+  const closedReviewOf = ok && before.reviewOf?.card && !REVIEW_CARD_TERMINAL.has(String(before.status)) && REVIEW_CARD_TERMINAL.has(String(saved[index].status)) ? before.reviewOf.card : undefined;
+  if (closedReviewOf) {
+    const cleared = clearReviewerStampFor(saved, closedReviewOf, id);
+    if (cleared !== saved && this.writeTasks(cleared)) this.appendLog({ kind: 'review-stamp-cleared', cleared: [closedReviewOf], reviewCard: id, via: 'close' });
+  }
   if (ok && before.status !== 'done' && saved[index].status === 'done') {
     this.autoUnblockDependents();
     this.archiveSpawnedOnClose(id, saved);
@@ -1222,6 +1276,8 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
     }
   }
   if (ok && patch.humanQA && before.status !== 'done' && !patch.supersededBy) this.mailDismissedAsks(before, card);
+  // Card 799: the last owed merge-review verdict landing closes the card in the harness or tells the Boss once.
+  if (ok && (patch as Record<string, unknown>).reviewVerdicts !== undefined) verdictsLanded.call(this, id);
   if (ok && opts.actor && this.freezeInterruptHook) {
     const reg = this.registry();
     const canFreeze = opts.actor === 'lime' || opts.actor === reg.godId || !!reg.agents[opts.actor]?.isGod;

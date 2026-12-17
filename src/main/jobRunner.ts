@@ -220,15 +220,22 @@ export class JobRunner {
     r: { ok: boolean; exitCode: number | null; reason?: string; durationSec: number; output: string; logPath?: string }): void {
     try { this.finish(root, agentId, jobId, requestPath, req, dir, r); } catch (e) {
       try { this.deps.log({ kind: 'job-finish-failed', agentId, jobId, error: String(e) }); } catch { /* logging must not throw either */ }
-      if (!this.delivered.has(`${agentId}/${jobId}`)) this.deliverFinishFailure(root, agentId, jobId, req, r, e);
+      if (!this.delivered.has(`${agentId}/${jobId}`)) this.deliverFinishFailure(root, agentId, jobId, requestPath, req, r, e);
     }
     this.delivered.delete(`${agentId}/${jobId}`);
   }
 
   /** finish() threw before the result reached the card or the worker: say so, with the job's outcome, so a waiting card is not left silent. */
-  private deliverFinishFailure(root: string, agentId: string, jobId: string, req: Partial<JobRequest>, r: { ok: boolean; reason?: string; durationSec: number }, e: unknown): void {
+  private deliverFinishFailure(root: string, agentId: string, jobId: string, requestPath: string, req: Partial<JobRequest>, r: { ok: boolean; reason?: string; durationSec: number }, e: unknown): void {
     const kind: JobKind = req.kind && isJobKind(req.kind) ? req.kind : 'command';
     const summary = `${kind} job ${jobId} ${r.ok ? 'passed' : 'failed'}${r.reason ? `: ${r.reason}` : ''}; Camp could not record its result files (${e instanceof Error ? e.message : String(e)})`;
+    // The request leaves .running first, in its own try: it is what the waiting-card scan counts, so left there it keeps this
+    // job's own card blocked, and recover() would re-run it at the next start (review of card lo9apw).
+    try {
+      const archiveDir = join(root, 'agents', agentId, JOB_REQUESTS_DIR, '.failed');
+      mkdirSync(archiveDir, { recursive: true });
+      renameSync(requestPath, join(archiveDir, basename(requestPath)));
+    } catch { /* already archived, or the disk is the problem: the scan below still sees it */ }
     try {
       const card = req.cardId ? this.deps.card(req.cardId) : null;
       if (req.cardId && card?.unityBroker && cardResumeRefusal(card, agentId) === null) {

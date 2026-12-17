@@ -6,43 +6,24 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 
-const { precheckVerdict, parseTestSummary, tailChars, precheckLane, DONE_PRECHECK_OUTPUT_MAX_CHARS, DONE_PRECHECK_FILES_MAX } = loadTs('src/main/donePrecheckVerdict.ts');
+const { precheckVerdict, parseTestSummary, tailChars, precheckLane, DONE_PRECHECK_OUTPUT_MAX_CHARS } = loadTs('src/main/donePrecheckVerdict.ts');
 const { DonePrechecks, precheckKey } = loadTs('src/main/donePrecheck.ts');
 
 const base = { lane: 'camp', branch: 'bulbasaur/x', target: 'lime/local', targetHead: 'abcdef0123456789', rebase: { ok: true }, changedTests: [], testRun: null };
 const TAP_PASS = '# tests 23\n# suites 0\n# pass 23\n# fail 0\n# cancelled 0\n';
 
-test('lanes: Camp runs tests, GT rebase only, others skip', () => {
+test('lanes: Camp runs tests; GT and others skip (the rebase-only lane only ever refused conflicts, which the gate owns)', () => {
   assert.equal(precheckLane('Camp'), 'camp');
-  assert.equal(precheckLane('GT'), 'rebase-only');
+  assert.equal(precheckLane('GT'), null);
   assert.equal(precheckLane('HoHo'), null);
   assert.equal(precheckLane(null), null);
 });
 
-test('a rebase conflict refuses with the files and the rebase instruction', () => {
+test('a rebase conflict lets the done through: the merge gate resolves or declines conflicts', () => {
   const v = precheckVerdict({ ...base, rebase: { ok: false, files: ['a.ts', 'b.ts'], detail: 'x' } });
-  assert.match(v.refusal, /does not rebase cleanly onto lime\/local \(abcdef01\)/);
-  assert.match(v.refusal, /- a\.ts\n- b\.ts/);
-  assert.match(v.refusal, /Rebase bulbasaur\/x onto lime\/local/);
-  assert.equal(v.evidence, null);
-});
-
-test('a long conflict list is capped and counted', () => {
-  const files = Array.from({ length: DONE_PRECHECK_FILES_MAX + 5 }, (_, n) => 'f' + n + '.ts');
-  const v = precheckVerdict({ ...base, rebase: { ok: false, files, detail: '' } });
-  assert.match(v.refusal, /- and 5 more/);
-  assert.ok(!v.refusal.includes('f' + (DONE_PRECHECK_FILES_MAX + 1) + '.ts'));
-});
-
-test('a conflict on the GT lane refuses too', () => {
-  const v = precheckVerdict({ ...base, lane: 'rebase-only', rebase: { ok: false, files: ['Assets/a.cs'], detail: '' } });
-  assert.match(v.refusal, /Assets\/a\.cs/);
-});
-
-test('the GT lane passes a clean rebase without running tests', () => {
-  const v = precheckVerdict({ ...base, lane: 'rebase-only', changedTests: ['test/a.test.cjs'], testRun: { state: 'fail', output: 'boom' } });
   assert.equal(v.refusal, null);
-  assert.match(v.evidence, /tests not run on this lane/);
+  assert.match(v.evidence, /precheck skipped: conflicts with lime\/local \(abcdef01\)/);
+  assert.match(v.evidence, /merge gate resolves or declines/);
 });
 
 test('no changed test files skips the run', () => {
@@ -119,4 +100,29 @@ test('a runner that throws lets the done through', async () => {
   const t = checks.take(job);
   assert.equal(t.verdict.refusal, null);
   assert.match(t.verdict.evidence, /disk gone/);
+});
+test('target moves T1 -> T2, same for a t1 refusal: a cached refusal at T1 is not reused, T2 runs fresh and its pass applies', async () => {
+  const verdicts = { t1: { refusal: 'red at t1', evidence: null }, t2: { refusal: null, evidence: 'green at t2' } };
+  const ran = [];
+  const checks = new DonePrechecks(async (job) => { ran.push(job.targetHead); return verdicts[job.targetHead]; }, 1);
+  const job = { repo: '/r', branch: 'b', head: 'h', target: 't', targetHead: 't1', lane: 'camp' };
+  checks.take(job);
+  await Promise.all(checks.inFlight());
+  assert.equal(checks.take(job).verdict.refusal, 'red at t1');
+  const moved = { ...job, targetHead: 't2' };
+  assert.deepEqual(checks.take(moved), { pending: true }, 'T2 is a cache miss, never the T1 verdict');
+  await Promise.all(checks.inFlight());
+  assert.deepEqual(checks.take(moved), { pending: false, verdict: verdicts.t2 });
+  assert.deepEqual(ran, ['t1', 't2']);
+});
+
+test('done-precheck-verdict unit: take(h,t1) settled pass, then take(h,t2) -> pending + new run (a cached T1 pass never lets a T2 done through)', async () => {
+  const checks = new DonePrechecks(async (job) => (job.targetHead === 't1' ? { refusal: null, evidence: 'ok' } : { refusal: 'red at t2', evidence: null }), 1);
+  const job = { repo: '/r', branch: 'b', head: 'h', target: 't', targetHead: 't1', lane: 'camp' };
+  checks.take(job);
+  await Promise.all(checks.inFlight());
+  assert.equal(checks.take(job).verdict.refusal, null);
+  assert.deepEqual(checks.take({ ...job, targetHead: 't2' }), { pending: true });
+  await Promise.all(checks.inFlight());
+  assert.equal(checks.take({ ...job, targetHead: 't2' }).verdict.refusal, 'red at t2');
 });

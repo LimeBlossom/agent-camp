@@ -146,7 +146,7 @@ test('my-tasks.md omits stale notes log while keeping the doing card brief and l
   assert.doesNotMatch(body, /Ready brief/);
   assert.match(body, /^- `c-dep`.*waiting on `dep-open`/m, 'live dependency wait reason still shows');
   assert.match(body, /^- `c-lime` blocked.*waiting on lime/m, 'live human wait reason still shows');
-  assert.match(body, /^- `c-merge` blocked.*waiting on boss-review/m, 'live boss-review wait reason still shows');
+  assert.match(body, /^- `c-merge` blocked.*waiting on review/m, 'live review wait reason still shows (card 858: no boss-review kind)');
 });
 
 test('pending-work nudge (todoNudgeText) omits stale notes', () => {

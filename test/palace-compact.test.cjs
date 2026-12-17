@@ -132,3 +132,45 @@ test('a run that did not compact leaves no record', async () => {
   await compactPalaceIfDue(home, Date.now(), fakeCompact(false));
   assert.strictEqual(readLastCompactMs(home), 0);
 });
+
+
+/** Each due compaction attempt leaves a palace-compact row in the hive log.jsonl, so the
+ *  palace's size has a per-day history (camp-palace-regrows-past-cap). */
+const MB = 1024 * 1024;
+function compactRows(home) {
+  const log = path.join(home, 'hive', 'log.jsonl');
+  if (!fs.existsSync(log)) return [];
+  return fs.readFileSync(log, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.kind === 'palace-compact');
+}
+const sizedCompact = (ran, before, after) => async () => ({ ran, before, after });
+
+test('a compaction logs its before and after sizes to the hive log', async () => {
+  const home = homeWithRecord();
+  fs.mkdirSync(path.join(home, 'hive'));
+  const now = Date.now();
+  await compactPalaceIfDue(home, now, sizedCompact(true, 456 * MB, 114 * MB));
+  const rows = compactRows(home);
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0].ran, true);
+  assert.strictEqual(rows[0].beforeBytes, 456 * MB);
+  assert.strictEqual(rows[0].afterBytes, 114 * MB);
+  assert.strictEqual(rows[0].ts, now);
+});
+
+test('an attempt that did not compact still logs the size it saw', async () => {
+  const home = homeWithRecord();
+  fs.mkdirSync(path.join(home, 'hive'));
+  await compactPalaceIfDue(home, Date.now(), sizedCompact(false, 40 * MB, 40 * MB));
+  const rows = compactRows(home);
+  assert.strictEqual(rows.length, 1);
+  assert.strictEqual(rows[0].ran, false);
+  assert.strictEqual(rows[0].beforeBytes, 40 * MB);
+});
+
+test('a compaction that is not due logs nothing', async () => {
+  const now = Date.now();
+  const home = homeWithRecord(JSON.stringify({ lastCompactMs: now - HOUR }));
+  fs.mkdirSync(path.join(home, 'hive'));
+  await compactPalaceIfDue(home, now, sizedCompact(true, 1, 1));
+  assert.deepStrictEqual(compactRows(home), []);
+});

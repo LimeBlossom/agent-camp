@@ -154,7 +154,7 @@ test('finish_card stops before the done when the harness refuses the brief patch
 test('patch_my_card refuses malformed fields with the reason and writes no outbox file', async (t) => {
   const r = rig(t);
   const bad = [
-    [{ id: CARD, status: 'done' }, /only the Boss closes/],
+    [{ id: CARD, status: 'done' }, /Camp closes a card after review/],
     [{ id: CARD, assignee: 'x' }, /no field assignee/],
     [{ id: CARD, notesAppend: '  ' }, /notesAppend must be/],
     [{ id: CARD, stepDone: { step: 0, summary: 's' } }, /stepDone/],
@@ -192,8 +192,8 @@ test('inform refuses a malformed message and queues a valid one as an inform', a
   assert.equal(msg.act, 'inform');
 });
 
-test('the worker tool list is finish_card, patch_my_card and inform, and an unknown name is refused', async (t) => {
-  assert.deepEqual(WORKER_MCP_TOOLS.map((x) => x.name), ['finish_card', 'patch_my_card', 'inform', 'swap_screenshots']);
+test('the worker tool list is finish_card, patch_my_card, inform, report_friction and swap_screenshots, and an unknown name is refused', async (t) => {
+  assert.deepEqual(WORKER_MCP_TOOLS.map((x) => x.name), ['finish_card', 'patch_my_card', 'inform', 'report_friction', 'swap_screenshots']);
   const r = rig(t);
   const res = await handleWorkerToolCall('merge', {}, r.ctx, fast);
   assert.equal(res.isError, true);

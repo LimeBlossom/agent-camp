@@ -24,7 +24,7 @@ export function MergeProgressStrip() {
 
   if (!snapshot.lanes.length) return null;
   return (
-    <div data-testid="merge-progress" style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '6px 6px 2px' }}>
+    <div data-testid="merge-progress" style={{ display: 'flex', flexDirection: 'column', gap: 6, padding: '6px 6px 2px', flexShrink: 0, maxHeight: '40%', overflowY: 'auto' }}>
       {snapshot.lanes.map((lane) => <LaneRow key={lane.lane} lane={lane} />)}
     </div>
   );
@@ -34,9 +34,10 @@ function LaneRow({ lane }: { lane: MergeLaneSnapshot }) {
   const { t } = useTranslation();
   const indeterminate = lane.running && lane.fraction === null;
   const fill = lane.fraction === null ? 0 : lane.fraction * PERCENT;
+  const done = lane.runElapsedMin ?? lane.elapsedMin;
   const times = !lane.running ? t('kanban.mergeIdle')
-    : lane.expectedMin === null ? t('kanban.mergeElapsed', { done: lane.elapsedMin })
-    : t('kanban.mergeTimeOf', { done: lane.elapsedMin, total: lane.expectedMin });
+    : lane.expectedMin === null ? t('kanban.mergeElapsed', { done })
+    : t('kanban.mergeTimeOf', { done, total: lane.expectedMin });
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 3, fontFamily: 'var(--cth-font-ui)', fontSize: 11, color: 'var(--cth-ink-900)' }}>
       <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -57,9 +58,15 @@ function LaneRow({ lane }: { lane: MergeLaneSnapshot }) {
           )}
         </div>
       </div>
-      <div style={{ display: 'flex', gap: 6, color: lane.overrun ? 'var(--cth-coral)' : undefined }}>
-        {lane.running && <span>{t('kanban.mergeCards', { count: lane.cards })}</span>}
-        <span>{times}</span>
+      <div style={{ display: 'flex', flexWrap: 'wrap', columnGap: 4, color: lane.overrun ? 'var(--cth-coral)' : undefined }}>
+        {[
+          lane.running ? t('kanban.mergeCards', { count: lane.cards }) : null,
+          lane.run !== null ? t('kanban.mergeRunOf', { run: lane.run, max: lane.runsMax }) : null,
+          times,
+          lane.run !== null ? t('kanban.mergeTotal', { total: lane.elapsedMin }) : null
+        ].filter((part): part is string => part !== null).map((part, i, parts) => (
+          <span key={part} style={{ whiteSpace: 'nowrap' }}>{part}{i < parts.length - 1 && ' ·'}</span>
+        ))}
       </div>
       {lane.queue.length > 0 && (
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4 }}>

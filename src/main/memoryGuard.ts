@@ -1,9 +1,13 @@
 /**
  * Guards for an agent's memory.md (card 2196). An in-place edit with an empty line number once
- * archived and deleted a whole memory.md, so the PreToolUse hook refuses `sed -i`, `perl -i`, a
- * truncating redirect, `truncate`, `tee` without -a, `dd of=` and a cp/mv/install/ln destination
- * aimed at memory.md; appends, reads and hive-archive pass. The command is lexed (quotes, heredoc
- * bodies, comments) so text that only mentions memory.md is not refused (card 2204).
+ * archived and deleted a whole memory.md, so the PreToolUse hook judges every shell command that
+ * names a memory.md. It fails closed (card lokveg): such a command passes only when it lexes fully
+ * into simple commands from a read-only allowlist (cat, head, tail, grep, wc, sed printing without
+ * -i, jq without in-place, echo/printf appending with >>, hive-archive, hive-send) plus a few
+ * commands that cannot write a file, each with an allowlist of its options too (an unknown option,
+ * a variable assignment, or a computed word where sed/rg/git/sort read options is refused). Heredocs, command and process substitution, eval, source,
+ * nested shells, wrappers (sudo, env, xargs, find -exec) and anything the lexer cannot read are
+ * refused, so no shell-lexing corner can smuggle an edit past it.
  * The backstop restores the last good copy when a memory.md shrinks to almost nothing between
  * two observations; an intended trim (hive-archive --move, a Write/Edit tool write) moves the copy.
  */
@@ -11,252 +15,378 @@ import { existsSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSy
 import { basename, join } from 'node:path';
 
 export const MEMORY_EDIT_DENY =
-  "Denied by Camp: do not edit memory.md in place (sed -i, perl -i, a '>' redirect or truncate can wipe it). " +
-  'Trim it with `hive-archive --move "<fixed text>" [--move ...]` (moves the matching lines to memory-archive.md, ' +
-  'refuses an empty or unmatched pattern), or change it with the Edit/Write tools. Appending with >> is fine.';
+  "Denied by Camp: a shell command naming memory.md may only read it (cat, head, tail, grep, wc, sed -n, jq) or append with echo/printf >>; " +
+  'heredocs, $(...), backticks, eval, bash -c, sudo/env/xargs wrappers and in-place edits (sed -i, perl -i, a \'>\' redirect, truncate) are refused. ' +
+  'Trim it with \`hive-archive --move "<fixed text>" [--move ...]\` (moves the matching lines to memory-archive.md, ' +
+  'refuses an empty or unmatched pattern), or change it with the Edit/Write tools.';
 
-interface Redirect { op: string; target: string }
-interface SimpleCommand { words: string[]; redirects: Redirect[] }
-interface Lexed { commands: SimpleCommand[]; nested: string[] }
+interface Redirect { op: string; target: string; dynamic: boolean }
+interface Word { text: string; dynamic: boolean }
+interface SimpleCommand { words: Word[]; redirects: Redirect[] }
+type Lexed = { commands: SimpleCommand[] } | { refused: string };
 
-/** Nested shells deeper than this are not followed. */
-const MAX_NESTING = 4;
-/** Redirect operators that truncate their target. */
-const TRUNCATING = new Set(['>', '>|', '&>', '>&']);
-/** Words that run the rest of the command as a command. */
-const WRAPPERS = new Set(['sudo', 'env', 'command', 'exec', 'nice', 'nohup', 'time', 'builtin', 'timeout', 'stdbuf', 'ionice']);
+/** Redirects that write their target. */
+const WRITES = new Set(['>', '>>', '>|', '&>', '&>>', '>&']);
+
 /**
- * Options of each wrapper that take a value in the next word (when the value is not attached), as
- * short letters and long names. A value is never the wrapped command: `sudo -u sed` runs as user sed.
+ * Simple commands with their words (quotes removed) and redirects, or the reason the line is
+ * refused unread: a heredoc, a substitution, an unterminated quote.
  */
-const WRAPPER_VALUE_OPTIONS: Record<string, { short: string; long: string[] }> = {
-  sudo: { short: 'ughpCrtDRTU', long: ['--user', '--group', '--host', '--prompt', '--close-from', '--role', '--type', '--chdir', '--chroot', '--command-timeout', '--other-user'] },
-  env: { short: 'uCS', long: ['--unset', '--chdir', '--split-string'] },
-  nice: { short: 'n', long: ['--adjustment'] },
-  time: { short: 'fo', long: ['--format', '--output'] },
-  exec: { short: 'a', long: [] },
-  timeout: { short: 'sk', long: ['--signal', '--kill-after'] },
-  stdbuf: { short: 'ioe', long: ['--input', '--output', '--error'] },
-  ionice: { short: 'cnpPu', long: ['--class', '--classdata', '--pid', '--pgid', '--uid'] }
-};
-/** Wrappers whose first operand is theirs, not the command's (timeout 5 cmd). */
-const WRAPPER_OPERAND = new Set(['timeout']);
-/** env options whose value is itself a command line. */
-const ENV_SCRIPT_OPTIONS = { short: 'S', long: '--split-string' };
-const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
-
-/** The body of a `$(...)` starting just after its opening parenthesis, and the index after its close. */
-function substitution(s: string, start: number): { body: string; end: number } {
-  let depth = 1;
-  let q: string | null = null;
-  for (let i = start; i < s.length; i++) {
-    const c = s[i];
-    if (q) { if (c === q) q = null; else if (q === '"' && c === '\\') i++; continue; }
-    if (c === "'" || c === '"') q = c;
-    else if (c === '\\') i++;
-    else if (c === '(') depth++;
-    else if (c === ')' && --depth === 0) return { body: s.slice(start, i), end: i + 1 };
-  }
-  return { body: s.slice(start), end: s.length };
-}
-
-/** Simple commands with their words (quotes removed) and redirects, plus the scripts of command substitutions. */
 function lex(s: string): Lexed {
   const commands: SimpleCommand[] = [];
-  const nested: string[] = [];
   let cmd: SimpleCommand = { words: [], redirects: [] };
   let cur = '';
   let has = false;
+  let dynamic = false;
   let pendingOp: string | null = null;
-  const heredocs: { delim: string; strip: boolean }[] = [];
-  let heredocDelimNext: boolean | null = null;
   const pushWord = (): void => {
     if (!has) return;
-    if (heredocDelimNext !== null) { heredocs.push({ delim: cur, strip: heredocDelimNext }); heredocDelimNext = null; }
-    else if (pendingOp) {
+    if (pendingOp) {
       // >&1, >&-: a descriptor copy, not a file.
-      if (!(pendingOp === '>&' && /^(?:\d+-?|-)$/.test(cur))) cmd.redirects.push({ op: pendingOp, target: cur });
+      if (!(pendingOp === '>&' && /^(?:\d+-?|-)$/.test(cur))) cmd.redirects.push({ op: pendingOp, target: cur, dynamic });
       pendingOp = null;
-    } else cmd.words.push(cur);
-    cur = ''; has = false;
+    } else cmd.words.push({ text: cur, dynamic });
+    cur = ''; has = false; dynamic = false;
   };
-  const endCommand = (): void => {
+  const endCommand = (): string | null => {
+    if (pendingOp && !has) return 'a redirect with no target';
     pushWord();
     if (cmd.words.length || cmd.redirects.length) commands.push(cmd);
     cmd = { words: [], redirects: [] };
-    pendingOp = null;
+    return null;
+  };
+  const startOp = (op: string): void => {
+    // 2>file: the digits are the descriptor, not a word.
+    if (has && !dynamic && /^\d+$/.test(cur) && !pendingOp) { cur = ''; has = false; }
+    pushWord();
+    pendingOp = op;
   };
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
+    const n = s[i + 1];
     if (c === "'") {
       const close = s.indexOf("'", i + 1);
-      const end = close < 0 ? s.length : close;
-      cur += s.slice(i + 1, end); has = true; i = end;
+      if (close < 0) return { refused: 'an unterminated quote' };
+      cur += s.slice(i + 1, close); has = true; i = close;
       continue;
     }
     if (c === '"') {
       has = true;
-      for (i++; i < s.length && s[i] !== '"'; i++) {
-        if (s[i] === '\\' && i + 1 < s.length) { cur += s[++i]; continue; }
-        if (s[i] === '$' && s[i + 1] === '(') { const sub = substitution(s, i + 2); nested.push(sub.body); cur += '$(' + sub.body + ')'; i = sub.end - 1; continue; }
-        if (s[i] === '`') { const close = s.indexOf('`', i + 1); const end = close < 0 ? s.length : close; nested.push(s.slice(i + 1, end)); i = end; continue; }
-        cur += s[i];
+      for (i++; ; i++) {
+        if (i >= s.length) return { refused: 'an unterminated quote' };
+        const d = s[i];
+        if (d === '"') break;
+        if (d === '\`') return { refused: 'command substitution' };
+        if (d === '$') { if (s[i + 1] === '(') return { refused: 'command substitution' }; dynamic = true; }
+        if (d === '\\' && i + 1 < s.length) { cur += s[++i]; continue; }
+        cur += d;
       }
       continue;
     }
-    if (c === '\\') { if (s[i + 1] === '\n') i++; else if (i + 1 < s.length) { cur += s[++i]; has = true; } continue; }
-    if (c === '$' && s[i + 1] === '(') { const sub = substitution(s, i + 2); nested.push(sub.body); cur += '$(' + sub.body + ')'; has = true; i = sub.end - 1; continue; }
-    if (c === '`') { const close = s.indexOf('`', i + 1); const end = close < 0 ? s.length : close; nested.push(s.slice(i + 1, end)); has = true; i = end; continue; }
-    if (c === '#' && !has) { const nl = s.indexOf('\n', i); i = (nl < 0 ? s.length : nl) - 1; continue; }
-    if (c === '\n') {
-      endCommand();
-      // Heredoc bodies start on the next line and are data, not commands.
-      while (heredocs.length) {
-        const h = heredocs.shift()!;
-        for (;;) {
-          const nl = s.indexOf('\n', i + 1);
-          const line = s.slice(i + 1, nl < 0 ? s.length : nl);
-          i = nl < 0 ? s.length : nl;
-          if ((h.strip ? line.replace(/^\t+/, '') : line) === h.delim || nl < 0) break;
-        }
-      }
+    if (c === '\\') {
+      if (n === '\n') { i++; continue; }
+      if (i + 1 >= s.length) return { refused: 'a trailing backslash' };
+      cur += s[++i]; has = true;
+      continue;
+    }
+    if (c === '\`') return { refused: 'command substitution' };
+    if (c === '$') {
+      if (n === '(') return { refused: 'command substitution' };
+      if (n === "'") return { refused: 'ANSI-C quoting' };
+      cur += c; has = true; dynamic = true;
+      continue;
+    }
+    if (c === '#' && !has) {
+      const nl = s.indexOf('\n', i);
+      i = (nl < 0 ? s.length : nl) - 1;
+      continue;
+    }
+    if ((c === '<' || c === '>') && n === '(') return { refused: 'process substitution' };
+    if (c === '<') {
+      if (n === '<') return { refused: 'a heredoc' };
+      startOp('<');
+      if (n === '&' || n === '>') i++;
+      continue;
+    }
+    if (c === '>') {
+      if (n === '>') { startOp('>>'); i++; } else if (n === '|') { startOp('>|'); i++; } else if (n === '&') { startOp('>&'); i++; } else startOp('>');
+      continue;
+    }
+    if (c === '&' && n === '>') {
+      const append = s[i + 2] === '>';
+      startOp(append ? '&>>' : '&>');
+      i += append ? 2 : 1;
       continue;
     }
     if (c === ' ' || c === '\t') { pushWord(); continue; }
-    if (c === ';' || c === '(' || c === ')') { endCommand(); continue; }
-    if (c === '|') {
-      if (s[i + 1] === '|' || s[i + 1] === '&') i++;
-      endCommand();
+    if (c === '\n' || c === ';' || c === '|' || c === '&' || c === '(' || c === ')') {
+      const bad = endCommand();
+      if (bad) return { refused: bad };
       continue;
     }
-    if (c === '&') {
-      if (s[i + 1] === '>') {
-        pushWord();
-        const append = s[i + 2] === '>';
-        pendingOp = append ? '&>>' : '&>';
-        i += append ? 2 : 1;
-        continue;
-      }
-      if (s[i + 1] === '&') i++;
-      endCommand();
-      continue;
-    }
-    if (c === '>' || c === '<') {
-      // A word of digits right before the operator is its file descriptor.
-      if (has && /^\d+$/.test(cur)) { cur = ''; has = false; } else pushWord();
-      if (c === '<') {
-        if (s[i + 1] === '<' && s[i + 2] === '<') { i += 2; pendingOp = '<<<'; continue; }
-        if (s[i + 1] === '<') { const strip = s[i + 2] === '-'; i += strip ? 2 : 1; heredocDelimNext = strip; continue; }
-        if (s[i + 1] === '>') i++;
-        if (s[i + 1] === '&') i++;
-        pendingOp = '<';
-        continue;
-      }
-      const next = s[i + 1];
-      if (next === '>') { pendingOp = '>>'; i++; }
-      else if (next === '|') { pendingOp = '>|'; i++; }
-      else if (next === '&') { pendingOp = '>&'; i++; }
-      else pendingOp = '>';
-      continue;
-    }
+    if (c === '*' || c === '?' || c === '[' || c === '{') dynamic = true;
     cur += c; has = true;
   }
+  if (pendingOp && !has) return { refused: 'a redirect with no target' };
   endCommand();
-  return { commands, nested };
+  return { commands };
 }
 
-const isMemory = (w: string): boolean => basename(w) === 'memory.md';
+/** True when a glob or brace word can expand to a file named memory.md. */
+function patternMatchesMemory(word: string): boolean {
+  let re = '';
+  let depth = 0;
+  for (const c of basename(word)) {
+    if (c === '*') re += '[^/]*';
+    else if (c === '?') re += '[^/]';
+    else if (c === '[' || c === ']') re += c;
+    else if (c === '{') { re += '(?:'; depth++; }
+    else if (c === '}' && depth) { re += ')'; depth--; }
+    else if (c === ',' && depth) re += '|';
+    else re += c.replace(/[.+^$()|\\/]/g, '\\$&');
+  }
+  try { return new RegExp('^' + re + '$').test('memory.md'); } catch { return true; }
+}
+
+/** True when the command text names a memory.md, also through quotes, escapes, globs or braces. */
+function namesMemory(command: string): boolean {
+  if (/memory\.md/.test(command) || /memory\.md/.test(command.replace(/['"\\]/g, ''))) return true;
+  return command.split(/[\s;|&()<>]+/).some(w => /[*?[{]/.test(w) && patternMatchesMemory(w.replace(/['"\\]/g, '')));
+}
+
+const namesMemoryWord = (w: Word): boolean => /memory\.md/.test(w.text) || (w.dynamic && patternMatchesMemory(w.text));
+
+/** sed scripts that only print: [addr[,addr]]p or [addr]=, joined by ';' or newlines. */
+function sedPrintsOnly(script: string): boolean {
+  const addr = '(?:\\d+|\\$|/(?:[^/\\\\]|\\\\.)*/)';
+  const one = new RegExp('^\\s*(?:' + addr + '(?:\\s*,\\s*' + addr + ')?)?\\s*[p=]\\s*$');
+  return script.split(/[;\n]/).every(part => part.trim() === '' || one.test(part));
+}
 
 /**
- * The words after a wrapper's options: a value option consumes the next word unless its value is
- * attached (`-ubob`, `--user=bob`), a long name may be any unique prefix (`--us`), also at the end of a cluster (`-Eu bob`); `--` ends the options.
- * An `env -S` value is a command line, so it is pushed to `scripts`.
+ * The options one allowlisted command may take (Boss 06:05 CST: allowlist options, not just
+ * commands). Short flags are read char by char from a cluster; a shortVal char takes the rest of
+ * the cluster or the next word; long takes no value, longVal one (=v or next word), longOpt an
+ * optional =v, long2 two words (jq --arg name v). extra matches a whole word (head -20). Any other
+ * option is refused. strict: the command has options that write files or run programs, so a word
+ * that could expand into an option ($x, a glob) is refused before '--' too.
  */
-function skipWrapperOptions(wrapper: string, w: string[], scripts: string[]): string[] {
-  const spec = WRAPPER_VALUE_OPTIONS[wrapper] ?? { short: '', long: [] };
-  let k = 0;
-  while (k < w.length && /^-/.test(w[k])) {
-    const word = w[k++];
-    if (word === '--') break;
-    let value: string | null = null;
-    let isScript = false;
-    if (word.startsWith('--')) {
-      const eq = word.indexOf('=');
-      const name = eq < 0 ? word : word.slice(0, eq);
-      const hits = spec.long.filter((l) => l.startsWith(name));
-      const full = spec.long.includes(name) ? name : hits.length === 1 ? hits[0] : null;
-      if (!full) continue;
-      isScript = wrapper === 'env' && full === ENV_SCRIPT_OPTIONS.long;
-      value = eq >= 0 ? word.slice(eq + 1) : (k < w.length ? w[k++] : null);
-    } else {
-      const at = [...word.slice(1)].findIndex((ch) => spec.short.includes(ch));
-      if (at < 0) continue;
-      const letterIndex = at + 1;
-      isScript = wrapper === 'env' && word[letterIndex] === ENV_SCRIPT_OPTIONS.short;
-      value = letterIndex + 1 < word.length ? word.slice(letterIndex + 1) : (k < w.length ? w[k++] : null);
+interface OptSpec {
+  short?: string; shortVal?: string;
+  long?: string[]; longVal?: string[]; longOpt?: string[]; long2?: string[];
+  extra?: RegExp; strict?: boolean;
+}
+interface Parsed { operands: Word[]; values: [string, string][]; seen: Set<string>; rest: Word[] }
+
+function parseOptions(name: string, words: Word[], spec: OptSpec, stopAtOperand = false): Parsed | { refused: string } {
+  const operands: Word[] = [];
+  const values: [string, string][] = [];
+  const seen = new Set<string>();
+  let i = 0;
+  const next = (): string | null => (i + 1 < words.length ? words[++i].text : null);
+  for (; i < words.length; i++) {
+    const w = words[i];
+    const t = w.text;
+    if (t === '--' && !w.dynamic) { operands.push(...words.slice(i + 1)); i = words.length; break; }
+    if (spec.strict && w.dynamic && /^[$*?[{]/.test(t)) return { refused: 'a computed word where ' + name + ' reads options' };
+    if (!t.startsWith('-') || t === '-') {
+      if (stopAtOperand) break;
+      operands.push(w);
+      continue;
     }
-    if (isScript && value) scripts.push(value);
+    if (spec.extra && spec.extra.test(t)) { seen.add(t); continue; }
+    if (t.startsWith('--')) {
+      const eq = t.indexOf('=');
+      const opt = eq < 0 ? t.slice(2) : t.slice(2, eq);
+      const has = (l?: string[]): boolean => !!l && l.includes(opt);
+      seen.add(opt);
+      if (has(spec.long2)) {
+        const a = eq < 0 ? next() : t.slice(eq + 1);
+        const b = next();
+        if (a === null || b === null) return { refused: name + ' --' + opt + ' without its values' };
+        values.push([opt, b]);
+      } else if (has(spec.longVal)) {
+        const v = eq < 0 ? next() : t.slice(eq + 1);
+        if (v === null) return { refused: name + ' --' + opt + ' without a value' };
+        values.push([opt, v]);
+      } else if (has(spec.longOpt)) {
+        if (eq >= 0) values.push([opt, t.slice(eq + 1)]);
+      } else if (!(has(spec.long) && eq < 0)) return { refused: name + ' option --' + opt + ' is not on its allowlist' };
+      continue;
+    }
+    for (let j = 1; j < t.length; j++) {
+      const ch = t[j];
+      seen.add(ch);
+      if ((spec.shortVal ?? '').includes(ch)) {
+        const v = j + 1 < t.length ? t.slice(j + 1) : next();
+        if (v === null) return { refused: name + ' -' + ch + ' without a value' };
+        values.push([ch, v]);
+        break;
+      }
+      if (!(spec.short ?? '').includes(ch)) return { refused: name + ' option -' + ch + ' is not on its allowlist' };
+    }
   }
-  return w.slice(k);
+  return { operands, values, seen, rest: words.slice(i) };
 }
 
-/** True when one simple command rewrites a memory.md in place; scripts it runs are pushed to `scripts`. */
-function commandEditsMemory(c: SimpleCommand, scripts: string[]): boolean {
-  if (c.redirects.some((r) => TRUNCATING.has(r.op) && isMemory(r.target))) return true;
-  let w = c.words;
-  while (w.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(w[0]) || WRAPPERS.has(basename(w[0])) || (w[0] === '{'))) {
-    const wrapper = basename(w[0]);
-    w = w.slice(1);
-    w = skipWrapperOptions(WRAPPERS.has(wrapper) ? wrapper : '', w, scripts);
-    if (WRAPPER_OPERAND.has(wrapper) && w.length) w = w.slice(1);
+const NUM = /^-\d+$/;
+const GREP: OptSpec = {
+  short: 'abcEFGHhiIlLnoPqrRsTUvwxyzZ', shortVal: 'efmABCdD', extra: NUM,
+  long: ['extended-regexp', 'fixed-strings', 'basic-regexp', 'perl-regexp', 'ignore-case', 'no-ignore-case', 'word-regexp',
+    'line-regexp', 'count', 'files-with-matches', 'files-without-match', 'only-matching', 'quiet', 'silent', 'no-messages',
+    'byte-offset', 'with-filename', 'no-filename', 'line-number', 'initial-tab', 'null', 'null-data', 'text', 'recursive',
+    'dereference-recursive', 'invert-match'],
+  longVal: ['regexp', 'file', 'max-count', 'after-context', 'before-context', 'context', 'include', 'exclude', 'exclude-dir',
+    'exclude-from', 'label', 'binary-files', 'devices', 'directories'],
+  longOpt: ['color', 'colour']
+};
+/** git history readers share one set; no --output/-O, --ext-diff or --textconv. */
+const GIT_HISTORY: OptSpec = {
+  short: 'pusRwbaWzN', shortVal: 'Un', extra: NUM, strict: true,
+  long: ['stat', 'numstat', 'shortstat', 'name-only', 'name-status', 'cached', 'staged', 'no-color', 'patch', 'no-patch', 'raw',
+    'summary', 'check', 'ignore-all-space', 'ignore-space-change', 'ignore-blank-lines', 'text', 'no-ext-diff', 'no-textconv',
+    'exit-code', 'quiet', 'minimal', 'patience', 'histogram', 'find-renames', 'merge-base', 'full-index', 'oneline', 'graph',
+    'all', 'no-merges', 'merges', 'reverse', 'follow', 'first-parent', 'abbrev-commit', 'date-order', 'topo-order',
+    'full-history', 'left-right', 'boundary', 'source', 'mailmap', 'use-mailmap', 'no-decorate'],
+  longOpt: ['color', 'word-diff', 'unified', 'stat', 'dirstat', 'abbrev', 'decorate', 'date', 'format', 'pretty', 'relative'],
+  longVal: ['max-count', 'skip', 'since', 'until', 'after', 'before', 'author', 'committer', 'grep', 'diff-filter']
+};
+const GIT: Record<string, OptSpec> = {
+  status: { short: 'sbvz', extra: /^-u(?:no|normal|all)?$/, strict: true,
+    long: ['short', 'branch', 'long', 'verbose', 'show-stash', 'ahead-behind', 'no-ahead-behind', 'renames', 'no-renames'],
+    longOpt: ['porcelain', 'untracked-files', 'ignored', 'ignore-submodules', 'column'] },
+  diff: GIT_HISTORY, log: GIT_HISTORY, show: GIT_HISTORY,
+  add: { short: 'AunvfN', strict: true, long: ['all', 'update', 'dry-run', 'verbose', 'force', 'intent-to-add', 'no-all', 'ignore-removal'] },
+  commit: { short: 'aqvsn', shortVal: 'mFC', strict: true,
+    long: ['all', 'amend', 'no-edit', 'quiet', 'allow-empty', 'no-verify', 'signoff', 'verbose', 'dry-run', 'only'],
+    longVal: ['message', 'file', 'author', 'date', 'reuse-message'] },
+  'ls-files': { short: 'cdmoiskuz', strict: true,
+    long: ['cached', 'deleted', 'modified', 'others', 'ignored', 'stage', 'killed', 'unmerged', 'exclude-standard', 'full-name',
+      'error-unmatch', 'directory', 'no-empty-directory'], longVal: ['exclude', 'exclude-from'] },
+  blame: { short: 'wslefntpc', shortVal: 'L', strict: true,
+    long: ['porcelain', 'line-porcelain', 'show-name', 'show-number', 'root', 'incremental'], longOpt: ['abbrev', 'date'] },
+  grep: { short: 'nilwvcEFPhHqzao', shortVal: 'efABCm', extra: NUM, strict: true,
+    long: ['line-number', 'ignore-case', 'files-with-matches', 'files-without-match', 'word-regexp', 'invert-match', 'count',
+      'extended-regexp', 'fixed-strings', 'perl-regexp', 'cached', 'untracked', 'no-index', 'recursive', 'full-name', 'heading',
+      'break', 'show-function', 'function-context', 'all-match', 'quiet', 'text', 'null', 'only-matching', 'column', 'no-color'],
+    longOpt: ['color', 'max-depth'], longVal: ['and', 'or', 'not', 'max-count', 'threads'] },
+  'rev-parse': { short: 'q', strict: true,
+    long: ['show-toplevel', 'verify', 'quiet', 'git-dir', 'show-prefix', 'is-inside-work-tree', 'symbolic-full-name',
+      'absolute-git-dir', 'show-cdup', 'git-common-dir'], longOpt: ['short', 'abbrev-ref'] }
+};
+/** git's own options before the subcommand; no -c (config can name a pager or diff program). */
+const GIT_GLOBAL: OptSpec = { short: 'P', shortVal: 'C', strict: true, long: ['no-pager', 'no-optional-locks', 'literal-pathspecs'] };
+
+/** Commands that read memory.md or cannot write a file, with the options each may take; null takes any words. */
+const READERS: Record<string, OptSpec | null> = {
+  cat: { short: 'AbeEnstTuv', long: ['show-all', 'number-nonblank', 'number', 'squeeze-blank', 'show-ends', 'show-tabs', 'show-nonprinting'] },
+  head: { short: 'qvz', shortVal: 'nc', extra: NUM, long: ['quiet', 'silent', 'verbose', 'zero-terminated'], longVal: ['lines', 'bytes'] },
+  tail: { short: 'qvzfF', shortVal: 'ncs', extra: NUM, long: ['quiet', 'silent', 'verbose', 'zero-terminated', 'retry'],
+    longVal: ['lines', 'bytes', 'sleep-interval', 'pid'], longOpt: ['follow'] },
+  grep: GREP, egrep: GREP, fgrep: GREP,
+  // No --pre/--pre-glob (run a program per file) and no -z/--search-zip (runs decompressors).
+  rg: { short: 'aciFHhIlLnNopqsSuUvwx', shortVal: 'eEgtTmABCMjr', extra: NUM, strict: true,
+    long: ['hidden', 'no-ignore', 'no-ignore-vcs', 'files', 'files-with-matches', 'files-without-match', 'count', 'count-matches',
+      'line-number', 'no-line-number', 'fixed-strings', 'ignore-case', 'smart-case', 'case-sensitive', 'word-regexp', 'line-regexp',
+      'invert-match', 'only-matching', 'quiet', 'no-heading', 'heading', 'with-filename', 'no-filename', 'json', 'vimgrep',
+      'follow', 'multiline', 'no-messages', 'text', 'stats', 'trim', 'column', 'null', 'byte-offset', 'passthru', 'unrestricted'],
+    longVal: ['regexp', 'glob', 'iglob', 'type', 'type-not', 'max-count', 'after-context', 'before-context', 'context',
+      'max-depth', 'replace', 'sort', 'sortr', 'threads', 'max-columns', 'encoding'], longOpt: ['color'] },
+  wc: { short: 'clmwL', long: ['bytes', 'chars', 'lines', 'words', 'max-line-length'] },
+  // -n/-E/-r and -e scripts only: no -i, -f, -s, -z, --in-place, --file; scripts are judged by sedPrintsOnly.
+  sed: { short: 'nEr', shortVal: 'e', strict: true, long: ['quiet', 'silent', 'regexp-extended', 'posix', 'debug', 'sandbox'], longVal: ['expression'] },
+  jq: { short: 'rjacnesSCMR', long: ['raw-output', 'join-output', 'ascii-output', 'compact-output', 'null-input', 'exit-status',
+    'slurp', 'sort-keys', 'color-output', 'monochrome-output', 'raw-input', 'tab', 'args', 'jsonargs', 'seq', 'stream', 'raw-output0'],
+    longVal: ['indent'], long2: ['arg', 'argjson', 'slurpfile', 'rawfile'] },
+  // No -o/--output and no --compress-program.
+  sort: { short: 'bdfgiMhnRrsuVcCz', shortVal: 'ktS', strict: true,
+    long: ['numeric-sort', 'reverse', 'unique', 'ignore-case', 'human-numeric-sort', 'general-numeric-sort', 'version-sort',
+      'month-sort', 'random-sort', 'stable', 'check', 'zero-terminated', 'ignore-leading-blanks', 'dictionary-order'],
+    longVal: ['key', 'field-separator', 'buffer-size', 'parallel'] },
+  cut: { short: 'sz', shortVal: 'bcdf', long: ['only-delimited', 'complement', 'zero-terminated'],
+    longVal: ['bytes', 'characters', 'delimiter', 'fields', 'output-delimiter'] },
+  tr: { short: 'cCdst', long: ['complement', 'delete', 'squeeze-repeats', 'truncate-set1'] },
+  nl: { short: 'p', shortVal: 'bhfvisnwd' },
+  ls: { short: 'aAlhtrSdR1FiGnogcuUXv', long: ['all', 'almost-all', 'human-readable', 'reverse', 'recursive', 'directory', 'classify', 'inode'],
+    longOpt: ['color', 'time-style', 'sort', 'time', 'format'] },
+  stat: { short: 'LftZ', shortVal: 'c', long: ['dereference', 'file-system', 'terse'], longVal: ['format', 'printf'] },
+  file: { short: 'bhiLkNz', long: ['brief', 'mime', 'mime-type', 'mime-encoding', 'dereference', 'no-dereference'] },
+  du: { short: 'abchsSLkmx', shortVal: 'd', long: ['summarize', 'human-readable', 'apparent-size', 'total', 'all', 'bytes'], longVal: ['max-depth'] },
+  diff: { short: 'qsuwbBiNracpt', shortVal: 'UCW',
+    long: ['brief', 'report-identical-files', 'ignore-all-space', 'ignore-space-change', 'ignore-blank-lines', 'ignore-case',
+      'new-file', 'recursive', 'text', 'side-by-side', 'strip-trailing-cr', 'suppress-common-lines', 'expand-tabs'],
+    longOpt: ['color', 'unified', 'context'], longVal: ['label', 'width', 'exclude'] },
+  cmp: { short: 'bls', shortVal: 'in', long: ['print-bytes', 'verbose', 'quiet', 'silent'] },
+  md5sum: { short: 'bctwz', long: ['binary', 'check', 'text', 'tag', 'quiet', 'status', 'strict', 'warn', 'zero', 'ignore-missing'] },
+  sha256sum: { short: 'bctwz', long: ['binary', 'check', 'text', 'tag', 'quiet', 'status', 'strict', 'warn', 'zero', 'ignore-missing'] },
+  basename: { short: 'az', shortVal: 's', long: ['multiple', 'zero'], longVal: ['suffix'] },
+  dirname: { short: 'z', long: ['zero'] },
+  realpath: { short: 'emLPqsz', long: ['canonicalize-existing', 'canonicalize-missing', 'logical', 'physical', 'quiet', 'strip', 'no-symlinks', 'zero'],
+    longVal: ['relative-to', 'relative-base'] },
+  readlink: { short: 'femnqsvz', long: ['canonicalize', 'canonicalize-existing', 'canonicalize-missing', 'no-newline', 'quiet', 'silent', 'verbose', 'zero'] },
+  date: { short: 'uR', shortVal: 'drf', extra: /^-I(?:date|hours|minutes|seconds|ns)?$/, long: ['utc', 'universal', 'rfc-email'],
+    longVal: ['date', 'reference', 'file'], longOpt: ['iso-8601', 'rfc-3339'] },
+  cd: { short: 'LP' }, pwd: { short: 'LP' },
+  // Text out or our own tools: their words are data, not options that write.
+  echo: null, printf: null, true: null, false: null, test: null, '[': null,
+  'hive-archive': null, 'hive-send': null, 'hive-ack': null, 'hive-card': null,
+  git: GIT_GLOBAL
+};
+
+/** Why one simple command may not run in a line naming memory.md, or null when it may. */
+function commandRefusal(c: SimpleCommand): string | null {
+  const words = c.words;
+  // An assignment can export a program to run (GIT_EXTERNAL_DIFF=, RIPGREP_CONFIG_PATH=, PAGER=).
+  if (words.length && !words[0].dynamic && /^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(words[0].text)) return 'a variable assignment';
+  const head = words[0];
+  if (head && head.dynamic) return 'a command name that is not literal';
+  const name = head ? basename(head.text) : '';
+  if (head && !Object.prototype.hasOwnProperty.call(READERS, name)) return name + ' is not a read-only command';
+  for (const r of c.redirects) {
+    if (!WRITES.has(r.op)) continue;
+    if (r.op === '>>' && (name === 'echo' || name === 'printf')) continue;
+    if (r.dynamic || namesMemoryWord({ text: r.target, dynamic: r.dynamic })) return 'a ' + r.op + ' redirect onto memory.md or a computed path';
   }
-  if (!w.length) return false;
-  const name = basename(w[0]);
-  const args = w.slice(1);
-  const optionsEnd = args.indexOf('--');
-  const opts = (optionsEnd < 0 ? args : args.slice(0, optionsEnd)).filter((a) => /^-./.test(a));
-  const operands = args.filter((a, k) => !(/^-./.test(a) && (optionsEnd < 0 || k < optionsEnd)) && a !== '--');
-  const shortHas = (letter: string): boolean => opts.some((o) => /^-[A-Za-z]/.test(o) && !o.startsWith('--') && o.slice(1).split(/[^A-Za-z]/)[0].includes(letter));
-  if (name === 'eval') {
-    scripts.push(args.join(' '));
-    return false;
+  const spec = head ? READERS[name] : null;
+  if (!spec) return null;
+  if (name === 'git') {
+    const g = parseOptions('git', words.slice(1), spec, true);
+    if ('refused' in g) return g.refused;
+    const sub = g.rest[0];
+    if (!sub || sub.dynamic || !Object.prototype.hasOwnProperty.call(GIT, sub.text)) return 'a git subcommand that can rewrite files';
+    const p = parseOptions('git ' + sub.text, g.rest.slice(1), GIT[sub.text]);
+    return 'refused' in p ? p.refused : null;
   }
-  if (SHELLS.has(name)) {
-    const at = args.findIndex((a) => /^-[A-Za-z]*c[A-Za-z]*$/.test(a));
-    if (at >= 0 && at + 1 < args.length) scripts.push(args[at + 1]);
-    return false;
+  const p = parseOptions(name, words.slice(1), spec);
+  if ('refused' in p) return p.refused;
+  if (name === 'sed') {
+    if (!['n', 'quiet', 'silent'].some(o => p.seen.has(o))) return 'sed without -n';
+    const scripts = p.values.filter(([o]) => o === 'e' || o === 'expression').map(([, v]) => v);
+    if (!scripts.length) {
+      const first = p.operands[0];
+      if (first && first.dynamic) return 'a sed script that is not literal';
+      scripts.push(first ? first.text : '');
+    }
+    if (!scripts.every(sedPrintsOnly)) return 'a sed script that does more than print';
   }
-  switch (name) {
-    case 'sed':
-    case 'perl':
-      return (shortHas('i') || opts.some((o) => /^--in-place(?:=|$)/.test(o))) && args.some(isMemory);
-    case 'truncate':
-      return args.some(isMemory);
-    case 'tee':
-      return !(shortHas('a') || opts.includes('--append')) && operands.some(isMemory);
-    case 'dd':
-      return args.some((a) => a.startsWith('of=') && isMemory(a.slice(3)));
-    case 'cp':
-    case 'mv':
-    case 'install':
-    case 'ln':
-      return operands.length >= 2 && isMemory(operands[operands.length - 1]);
-    default:
-      return false;
-  }
+  return null;
 }
 
-function editsMemory(command: string, depth: number): boolean {
-  if (depth > MAX_NESTING || !command.includes('memory.md')) return false;
-  const { commands, nested } = lex(command);
-  const scripts = [...nested];
-  if (commands.some((c) => commandEditsMemory(c, scripts))) return true;
-  return scripts.some((s) => editsMemory(s, depth + 1));
+/** Why a command line naming memory.md is refused, or null when it is allowed (or names none). */
+export function memoryCommandRefusal(command: string): string | null {
+  if (!namesMemory(command)) return null;
+  const lexed = lex(command);
+  if ('refused' in lexed) return lexed.refused;
+  for (const c of lexed.commands) {
+    const why = commandRefusal(c);
+    if (why) return why;
+  }
+  return null;
 }
 
-/** The refusal text when `command` edits a memory.md in place, else null. */
+/** The refusal text when \`command\` names a memory.md and is not plainly a read or an append, else null. */
 export function memoryInPlaceEditDeny(command: string): string | null {
-  return editsMemory(command, 0) ? MEMORY_EDIT_DENY : null;
+  return memoryCommandRefusal(command) ? MEMORY_EDIT_DENY : null;
 }
 
 export const MEMORY_SNAPSHOT_FILE = '.memory-last-good';

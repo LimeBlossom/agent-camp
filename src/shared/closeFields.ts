@@ -81,9 +81,30 @@ export function tokensMovedSinceAsk(atAsk: unknown, now: unknown): boolean {
 export const tokensNetHigher = (v: unknown): boolean => isObj(v) && v.net === 'higher';
 export const tokensHasApproval = (v: unknown): boolean => isObj(v) && text(v.limeApproval);
 
-/** A coverage step key as a number: an integer, or a plain positive-integer string like "1" (models send both). */
-const stepKey = (s: unknown): number | undefined =>
-  Number.isInteger(s) ? (s as number) : typeof s === 'string' && /^[1-9]\d*$/.test(s) ? Number(s) : undefined;
+/** The step a coverage entry at list position `index` covers, read the same way by the close path and the reviewer's
+ *  accept: an integer; a positive-integer string ("1"); a label opening with the step number, a separator, then a word
+ *  ("1 tests", "2: wiring"); a name-only label ("implement: wiring") by its position in the list. Undefined for
+ *  anything else (" 2 ", "1.5", "0", ""), which credits no step. */
+export function coverageStepOf(step: unknown, index: number): number | undefined {
+  if (Number.isInteger(step)) return step as number;
+  if (typeof step !== 'string') return undefined;
+  if (/^[1-9]\d*$/.test(step)) return Number(step);
+  const lead = /^([1-9]\d*)[\s:.)\-]+(?=\p{L})/u.exec(step);
+  if (lead) return Number(lead[1]);
+  return /^\p{L}/u.test(step) ? index + 1 : undefined;
+}
+
+/** The step each entry of a coverage list covers: coverageStepOf, except that a name-only label takes its place among
+ *  the unnumbered entries (a reviewer that labels steps by name lists them in order), so a numbered entry ahead of it
+ *  does not shift it. The close path and the reviewer's accept both read coverage through this. */
+export function coverageStepsOf(coverage: readonly unknown[]): (number | undefined)[] {
+  let unnumbered = 0;
+  return coverage.map((c, i) => {
+    const step = isObj(c) ? c.step : undefined;
+    const nameOnly = typeof step === 'string' && /^\p{L}/u.test(step);
+    return coverageStepOf(step, nameOnly ? unnumbered++ : i);
+  });
+}
 
 /** Why coverage does not map every numbered step 1..stepCount to evidence or an out-of-scope follow-up card, or
  *  undefined when it does. `followUpError` judges a named follow-up card (exists, names this card); without it only
@@ -92,8 +113,10 @@ export function coverageError(v: unknown, stepCount: number, titles: readonly st
   if (!Array.isArray(v)) return 'coverage must be a list of {step, evidence}, one per numbered step';
   if (v.length === 0) return 'coverage needs at least one {step, evidence} entry';
   const seen = new Set<number>();
-  for (const e of v) {
-    if (!isObj(e) || stepKey(e.step) === undefined) return 'each coverage entry needs an integer step';
+  const keys = coverageStepsOf(v);
+  for (const [i, e] of v.entries()) {
+    const key = isObj(e) ? keys[i] : undefined;
+    if (!isObj(e) || key === undefined) return 'each coverage entry needs an integer step';
     const step = String(e.step);
     if (e.card !== undefined) {
       if (!text(e.card)) return `coverage step ${step}: card must be the follow-up card id`;
@@ -101,7 +124,7 @@ export function coverageError(v: unknown, stepCount: number, titles: readonly st
       const f = followUpError?.(e.card.trim());
       if (f) return `coverage step ${step}: ${f}`;
     } else if (!text(e.evidence)) return `coverage step ${step} needs non-empty evidence (shipped commit and its test), or {step, card, outOfScope} for a step outside this card's scope`;
-    seen.add(stepKey(e.step) as number);
+    seen.add(key);
   }
   for (let i = 1; i <= stepCount; i++) if (!seen.has(i)) return titles[i - 1] ? `coverage is missing step ${i} (${titles[i - 1]})` : `coverage is missing step ${i}`;
   return undefined;

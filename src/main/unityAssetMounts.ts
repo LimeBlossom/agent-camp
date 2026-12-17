@@ -1,6 +1,21 @@
-import { type Dirent, existsSync, mkdirSync, readdirSync, realpathSync, rmdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import * as realFs from 'node:fs';
+import type { Dirent } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+
+/** The fs subset and git runner this module uses; tests swap them with setAssetMountsOs. */
+export interface AssetMountsOs {
+  fs: Pick<typeof realFs, 'existsSync' | 'mkdirSync' | 'statSync' | 'readdirSync' | 'unlinkSync' | 'rmdirSync' | 'realpathSync' | 'writeFileSync'>;
+  git: (args: string[], opts: { encoding?: 'utf8'; maxBuffer?: number; stdio?: 'pipe' }) => string;
+}
+const realOs: AssetMountsOs = { fs: realFs, git: (args, opts) => execFileSync('git', args, opts) as unknown as string };
+let os_: AssetMountsOs = realOs;
+/** Swaps the fs and git runner; returns the restore. */
+export function setAssetMountsOs(next: AssetMountsOs | null): () => void {
+  const prev = os_;
+  os_ = next ?? realOs;
+  return () => { os_ = prev; };
+}
 
 type Checked<T> = { ok: true; value: T } | { ok: false; reason: string };
 
@@ -17,25 +32,25 @@ export function makeMountPoints(mounts: AssetMount[]): string[] {
     // One segment at a time, so a failure partway (ENOSPC, EACCES) knows which parents it made.
     const dirPath = m.file ? dirname(m.dst) : m.dst;
     const missing: string[] = [];
-    for (let dir = dirPath; !existsSync(dir) && dirname(dir) !== dir; dir = dirname(dir)) missing.unshift(dir);
+    for (let dir = dirPath; !os_.fs.existsSync(dir) && dirname(dir) !== dir; dir = dirname(dir)) missing.unshift(dir);
     const made: string[] = [];
     try {
       for (const dir of missing) {
-        mkdirSync(dir);
+        os_.fs.mkdirSync(dir);
         made.push(dir);
       }
       if (m.file) {
-        writeFileSync(m.dst, '', { flag: 'wx' });
+        os_.fs.writeFileSync(m.dst, '', { flag: 'wx' });
         made.push(m.dst);
       }
     } catch (e) {
       for (const dir of made.reverse()) {
-        try { if (dir === m.dst && m.file) unlinkSync(dir); else rmdirSync(dir); } catch { /* keep going up */ }
+        try { if (dir === m.dst && m.file) os_.fs.unlinkSync(dir); else os_.fs.rmdirSync(dir); } catch { /* keep going up */ }
       }
       removeMountPoints(created, mounts);
       throw e;
     }
-    if (!m.file && missing.length === 0 && !statSync(m.dst).isDirectory()) {
+    if (!m.file && missing.length === 0 && !os_.fs.statSync(m.dst).isDirectory()) {
       removeMountPoints(created, mounts);
       throw new Error(`mount point ${m.dst} exists and is not a folder`);
     }
@@ -48,14 +63,15 @@ export function makeMountPoints(mounts: AssetMount[]): string[] {
 /** Removes the folders `makeMountPoints` created, deepest first; a non-empty one is left. */
 export function removeMountPoints(created: string[], mounts: AssetMount[]): void {
   for (const m of mounts) {
-    if (m.file && created.includes(m.dst)) { try { unlinkSync(m.dst); } catch { /* already gone */ } }
+    if (m.file && created.includes(m.dst)) { try { os_.fs.unlinkSync(m.dst); } catch { /* already gone */ } }
   }
-  const dsts = mounts.filter((m) => !m.file).map((m) => m.dst);
+  // A file mount's parent folder may have been created for it; walk up from there too.
+  const dsts = mounts.map((m) => (m.file ? dirname(m.dst) : m.dst));
   for (const top of [...created].sort((a, b) => b.length - a.length)) {
     for (const dst of dsts.filter((d) => d === top || d.startsWith(top + sep)).sort((a, b) => b.length - a.length)) {
       let dir = dst;
       while (dir === top || dir.startsWith(top + sep)) {
-        try { rmdirSync(dir); } catch { break; }
+        try { os_.fs.rmdirSync(dir); } catch { break; }
         dir = dirname(dir);
       }
     }
@@ -64,7 +80,7 @@ export function removeMountPoints(created: string[], mounts: AssetMount[]): void
 
 /** Real path of a gitignored asset source, for serializing concurrent runs that share it. */
 export function realAssetSource(source: string): string {
-  try { return realpathSync(source); } catch { return resolve(source); }
+  try { return os_.fs.realpathSync(source); } catch { return resolve(source); }
 }
 
 /** The writable mounts that give `project` each listed folder its main checkout has. A folder the
@@ -80,7 +96,7 @@ export function gitignoredAssetMounts(project: string, assets: GitignoredAssets 
     }
     const dst = join(project, rel);
     const src = join(assets.source, rel);
-    if (!existsSync(src)) {
+    if (!os_.fs.existsSync(src)) {
       if (isNonEmptyDir(dst)) continue;
       return { ok: false, reason: `gitignored asset folder "${folder}" is missing from its main checkout (${src}); copy it there, then rerun` };
     }
@@ -102,7 +118,7 @@ function mountedFor(p: string, mounts: AssetMount[]): boolean {
   return mounts.some((m) => {
     if (m.file) return m.dst === p;
     const rel = relative(m.dst, p);
-    return !rel.startsWith('..') && !isAbsolute(rel) && existsSync(join(m.src, rel));
+    return !rel.startsWith('..') && !isAbsolute(rel) && os_.fs.existsSync(join(m.src, rel));
   });
 }
 
@@ -112,13 +128,13 @@ function mountedFor(p: string, mounts: AssetMount[]): boolean {
 export function orphanMetas(project: string, mounts: AssetMount[]): string[] {
   let listed: string;
   try {
-    listed = execFileSync('git', ['-C', project, 'ls-files', '-z', '--', `*${META_SUFFIX}`], { encoding: 'utf8', maxBuffer: LS_FILES_MAX_BUFFER });
+    listed = os_.git(['-C', project, 'ls-files', '-z', '--', `*${META_SUFFIX}`], { encoding: 'utf8', maxBuffer: LS_FILES_MAX_BUFFER });
   } catch { return []; }
   const out: string[] = [];
   for (const rel of listed.split('\0')) {
     if (!rel.endsWith(META_SUFFIX) || !UNITY_META_ROOTS.test(rel)) continue;
     const asset = join(project, rel.slice(0, -META_SUFFIX.length));
-    if (existsSync(asset) || mountedFor(asset, mounts)) continue;
+    if (os_.fs.existsSync(asset) || mountedFor(asset, mounts)) continue;
     out.push(rel);
   }
   return out;
@@ -152,10 +168,10 @@ export function withIgnoredOrphanFolders(project: string, assets: GitignoredAsse
   }
   const extra: string[] = [];
   for (const [folder, asset] of firstOrphan) {
-    if (!existsSync(join(assets.source, asset))) continue;
+    if (!os_.fs.existsSync(join(assets.source, asset))) continue;
     if (folder !== asset && !isNonEmptyDir(join(assets.source, folder))) continue;
     try {
-      execFileSync('git', ['-C', assets.source, 'check-ignore', '-q', '--', asset], { stdio: 'pipe' });
+      os_.git(['-C', assets.source, 'check-ignore', '-q', '--', asset], { stdio: 'pipe' });
       extra.push(folder);
     } catch { /* not ignored, or not a checkout: leave it for the refusal to name */ }
   }
@@ -171,8 +187,8 @@ export function mirrorEmptyFolders(project: string, assets: GitignoredAssets | n
     const folder = rel.slice(0, -META_SUFFIX.length);
     const src = join(assets.source, folder);
     try {
-      if (!statSync(src).isDirectory() || readdirSync(src).length > 0) continue;
-      mkdirSync(join(project, folder), { recursive: true });
+      if (!os_.fs.statSync(src).isDirectory() || os_.fs.readdirSync(src).length > 0) continue;
+      os_.fs.mkdirSync(join(project, folder), { recursive: true });
       made.push(folder);
     } catch { /* absent from main too: leave it for the refusal to name */ }
   }
@@ -181,7 +197,7 @@ export function mirrorEmptyFolders(project: string, assets: GitignoredAssets | n
 
 /** True when `p` is a directory with at least one entry; a file or a missing path is false. */
 function isNonEmptyDir(p: string): boolean {
-  try { return statSync(p).isDirectory() && readdirSync(p).length > 0; } catch { return false; }
+  try { return os_.fs.statSync(p).isDirectory() && os_.fs.readdirSync(p).length > 0; } catch { return false; }
 }
 
 /** True when some file under `dir` is not a .meta; stops at the first one. `memo` holds each folder's answer for one caller's pass. */
@@ -190,7 +206,7 @@ function hasNonMetaFile(dir: string, memo = new Map<string, boolean>()): boolean
   if (known !== undefined) return known;
   let found = false;
   let entries: Dirent[] = [];
-  try { entries = readdirSync(dir, { withFileTypes: true }); } catch { /* missing: no files */ }
+  try { entries = os_.fs.readdirSync(dir, { withFileTypes: true }); } catch { /* missing: no files */ }
   for (const e of entries) {
     if ((e.isFile() && !e.name.endsWith('.meta')) || (e.isDirectory() && hasNonMetaFile(join(dir, e.name), memo))) { found = true; break; }
   }
@@ -202,20 +218,20 @@ function hasNonMetaFile(dir: string, memo = new Map<string, boolean>()): boolean
  *  subfolders and loose files the checkout lacks, descending into those both have. A partly tracked folder keeps its tracked
  *  files and gains the gitignored subfolders (Assets/_Derived/Trees). */
 function missingFolderMounts(src: string, dst: string, top = true): AssetMount[] {
-  if (statSync(src).isFile()) return existsSync(dst) ? [] : [{ src, dst, file: true }];
-  if (!existsSync(dst)) return [{ src, dst }];
+  if (os_.fs.statSync(src).isFile()) return os_.fs.existsSync(dst) ? [] : [{ src, dst, file: true }];
+  if (!os_.fs.existsSync(dst)) return [{ src, dst }];
   // A tracked file where main has a folder cannot be mounted over or read as a folder: leave it.
-  if (!statSync(dst).isDirectory()) return [];
-  if (readdirSync(dst).length === 0) return [{ src, dst }];
+  if (!os_.fs.statSync(dst).isDirectory()) return [];
+  if (os_.fs.readdirSync(dst).length === 0) return [{ src, dst }];
   // A listed pack tracked as .meta only (GT's paid packs): one bind of main's whole folder, since one bind per
   // asset runs to ~13k and overflows the bwrap argument list. Main's metas then show for that pack.
   if (top && !hasNonMetaFile(dst) && hasNonMetaFile(src)) return [{ src, dst }];
   const out: AssetMount[] = [];
   let entries: Dirent[];
-  try { entries = readdirSync(src, { withFileTypes: true }); } catch { return out; }
+  try { entries = os_.fs.readdirSync(src, { withFileTypes: true }); } catch { return out; }
   for (const e of entries) {
     if (!e.isDirectory()) {
-      if (e.isFile() && !existsSync(join(dst, e.name))) out.push({ src: join(src, e.name), dst: join(dst, e.name), file: true });
+      if (e.isFile() && !os_.fs.existsSync(join(dst, e.name))) out.push({ src: join(src, e.name), dst: join(dst, e.name), file: true });
       continue;
     }
     out.push(...missingFolderMounts(join(src, e.name), join(dst, e.name), false));
@@ -228,7 +244,7 @@ function missingFolderMounts(src: string, dst: string, top = true): AssetMount[]
 export function assetsForProject(entries: unknown, project: string): GitignoredAssets | null {
   if (!Array.isArray(entries)) return null;
   let origin: string;
-  try { origin = execFileSync('git', ['-C', project, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8' }).trim(); } catch { return null; }
+  try { origin = os_.git(['-C', project, 'config', '--get', 'remote.origin.url'], { encoding: 'utf8' }).trim(); } catch { return null; }
   const hit = entries.find((e: { origin?: unknown }) => e && typeof e === 'object' && e.origin === origin) as
     { source?: unknown; folders?: unknown } | undefined;
   if (!hit || typeof hit.source !== 'string' || !Array.isArray(hit.folders)) return null;

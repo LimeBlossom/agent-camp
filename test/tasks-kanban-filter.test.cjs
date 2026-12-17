@@ -7,7 +7,7 @@ const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 
 const {
-  DEFAULT_TASKS_VIEW, POOL_ASSIGNEE, filterTasks, sortTasks, viewTasks,
+  DEFAULT_TASKS_VIEW, POOL_ASSIGNEE, RETIRED_ASSIGNEE, filterTasks, sortTasks, viewTasks,
   columnCountLabel, isFilterActive, clearFilters, loadTasksView, saveTasksView, TASKS_VIEW_KEY,
   toggleGroup, activeGroupValue
 } = loadTs('src/shared/tasksFilter.ts');
@@ -73,8 +73,8 @@ test('filters combine with AND', () => {
 });
 
 test('clearFilters resets every filter and keeps the sort', () => {
-  const view = { project: 'WWR', assignee: 'alpha', priority: 'high', query: 'x', sort: 'newest', open: { project: true, assignee: false, priority: false, waiting: false } };
-  assert.deepEqual(clearFilters(view), { ...DEFAULT_TASKS_VIEW, sort: 'newest', open: { project: true, assignee: false, priority: false, waiting: false } });
+  const view = { project: 'WWR', assignee: 'alpha', priority: 'high', query: 'x', sort: 'newest', open: { project: true, assignee: false, priority: false, waiting: false, origin: false } };
+  assert.deepEqual(clearFilters(view), { ...DEFAULT_TASKS_VIEW, sort: 'newest', open: { project: true, assignee: false, priority: false, waiting: false, origin: false } });
   assert.equal(isFilterActive(clearFilters(view)), false);
   assert.equal(isFilterActive({ ...DEFAULT_TASKS_VIEW, query: '  ' }), false);
 });
@@ -108,7 +108,7 @@ test('the column header count shows shown of total only while a filter is active
 test('the view round-trips through storage', () => {
   const store = new Map();
   const storage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
-  const view = { project: 'WWR', assignee: POOL_ASSIGNEE, priority: 'high', waiting: null, query: 'lobby', sort: 'oldest', open: { project: false, assignee: true, priority: false, waiting: false } };
+  const view = { project: 'WWR', assignee: POOL_ASSIGNEE, priority: 'high', waiting: null, origin: null, query: 'lobby', sort: 'oldest', open: { project: false, assignee: true, priority: false, waiting: false, origin: false } };
   saveTasksView(storage, view);
   assert.ok(store.has(TASKS_VIEW_KEY));
   assert.deepEqual(loadTasksView(storage), view);
@@ -138,7 +138,7 @@ test('the kanban wires the bar, the persisted view and the counts through the sh
 });
 
 test('every filter group starts collapsed, on a fresh view and on a stored view with no open state', () => {
-  const collapsed = { project: false, assignee: false, priority: false, waiting: false };
+  const collapsed = { project: false, assignee: false, priority: false, waiting: false, origin: false };
   assert.deepEqual(DEFAULT_TASKS_VIEW.open, collapsed);
   assert.deepEqual(loadTasksView(null).open, collapsed);
   assert.deepEqual(loadTasksView({ getItem: () => JSON.stringify({ project: 'WWR' }) }).open, collapsed);
@@ -172,11 +172,11 @@ test('a collapsed group still shows its active selection: project name, Pool, or
 test('the open state round-trips through storage; a non-boolean open flag reads as collapsed', () => {
   const store = new Map();
   const storage = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)), removeItem: (k) => store.delete(k) };
-  const view = { ...DEFAULT_TASKS_VIEW, open: { project: false, assignee: true, priority: true, waiting: false } };
+  const view = { ...DEFAULT_TASKS_VIEW, open: { project: false, assignee: true, priority: true, waiting: false, origin: false } };
   saveTasksView(storage, view);
-  assert.deepEqual(loadTasksView(storage).open, { project: false, assignee: true, priority: true, waiting: false });
+  assert.deepEqual(loadTasksView(storage).open, { project: false, assignee: true, priority: true, waiting: false, origin: false });
   assert.deepEqual(loadTasksView({ getItem: () => JSON.stringify({ open: { project: 'yes', priority: 1 } }) }).open,
-    { project: false, assignee: false, priority: false, waiting: false });
+    { project: false, assignee: false, priority: false, waiting: false, origin: false });
 });
 
 test('the kanban wires collapsible filter groups: a header button with aria-expanded, toggleGroup and the active value', () => {
@@ -242,4 +242,18 @@ test('parseTasks keeps each card\'s project, so the project chips are counted fr
   assert.deepEqual(cards.map((c) => c.project), ['PokeCamp', 'PokeCamp', 'WWR', undefined]);
   const chips = boardProjectCounts(cards, ['WWR', 'PokeCamp']);
   assert.deepEqual(JSON.parse(JSON.stringify(chips)), [{ project: 'PokeCamp', count: 2 }, { project: 'WWR', count: 1 }]);
+});
+
+test('Retired assignee filter matches every card of an archived worker, and only those', () => {
+  const retired = new Set(['alpha']);
+  const view = { ...DEFAULT_TASKS_VIEW, assignee: RETIRED_ASSIGNEE };
+  assert.deepEqual(ids(filterTasks(CARDS, view, undefined, retired)), ['bmt-1', 'CCT-44']);
+  assert.deepEqual(ids(viewTasks(CARDS, view, undefined, new Set())), []);
+  assert.deepEqual(ids(filterTasks(CARDS, view)), []);
+});
+
+test('Retired view with an empty retired set stays an active filter, so the chip gate must keep it visible', () => {
+  const view = { ...DEFAULT_TASKS_VIEW, assignee: RETIRED_ASSIGNEE };
+  assert.deepEqual(ids(viewTasks(CARDS, view, undefined, new Set())), []);
+  assert.equal(isFilterActive(view), true);
 });

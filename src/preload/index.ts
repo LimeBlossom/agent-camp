@@ -84,6 +84,8 @@ export interface HiveAgentMeta {
   isGod?: boolean;
   /** Michael's prep assistant — send-only; enriches prompts and forwards them. */
   isAssistant?: boolean;
+  /** Takes only cards assigned to it directly; never listed in poolAssignment.workers. */
+  directAssignOnly?: boolean;
 }
 
 export interface HiveMessage {
@@ -158,6 +160,8 @@ export interface HiveTask {
   webhook?: { tokenHash: string };
   /** Set while Lime has the card shelved in the Backlog (shared/backlog.ts). */
   backloggedAt?: string;
+  /** Where the card came from, derived from its proposal (shared/cardOrigin.ts, card 2227). */
+  origin?: import('../shared/cardOrigin').CardOrigin;
 }
 
 /** A message the router just delivered, with its resolved recipient ids. Drives
@@ -594,7 +598,7 @@ const api = {
   /** The displayable message stream of an Agent SDK worker's latest wake (bounded). */
   agentSdkTranscript: (agentId: string): Promise<import('../shared/sdkTranscript').SdkTranscriptEntry[]> => ipcRenderer.invoke('agent-sdk:transcript', agentId),
   /** Create an explicitly opted-in, headless Agent SDK worker. */
-  createAgentSdk: (opts: { name: string; cwd: string; role?: string; capabilities?: string[]; model?: string }): Promise<{ ok: boolean; error?: string; agentId?: string; cwd?: string }> =>
+  createAgentSdk: (opts: { name: string; cwd: string; role?: string; capabilities?: string[]; model?: string; directAssignOnly?: boolean }): Promise<{ ok: boolean; error?: string; agentId?: string; cwd?: string }> =>
     ipcRenderer.invoke('agent-sdk:create', opts),
   writePty: (id: string, data: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('pty:write', id, data),
@@ -786,6 +790,7 @@ const api = {
     ipcRenderer.invoke('hive:setAgentHold', id, hold),
   hiveBoard: (): Promise<string> => ipcRenderer.invoke('hive:board'),
   hiveTasks: createTasksFeed((known) => ipcRenderer.invoke('hive:tasksSince', known) as Promise<TasksReply>),
+  hiveReviewWaits: (): Promise<{ byCard: Record<string, { kind: string; line: string; see?: string }>; counts: Record<string, number> }> => ipcRenderer.invoke('hive:reviewWaits'),
   hiveSessionCards: (): Promise<Record<string, string>> => ipcRenderer.invoke('hive:sessionCards'),
   hiveMergeProgress: (): Promise<MergeProgressSnapshot> => ipcRenderer.invoke('hive:mergeProgress'),
   hiveAgentJobs: (): Promise<Record<string, AgentJob[]>> => ipcRenderer.invoke('hive:agentJobs'),
@@ -806,6 +811,7 @@ const api = {
   hiveTakeWakeRequests: (): Promise<Array<{ id: string; reason?: string }>> => ipcRenderer.invoke('hive:takeWakeRequests'),
   /** How an inbox wake may reach this agent: closing time gives 'closing' text, or 'skip' once it has ACKed. */
   hiveClaimNudgeIds: (agentId: string, ids: string[], closing: boolean): Promise<string[]> => ipcRenderer.invoke('hive:claim-nudge-ids', agentId, ids, closing),
+  hiveReleaseNudgeIds: (agentId: string, ids: string[], closing: boolean): Promise<void> => ipcRenderer.invoke('hive:release-nudge-ids', agentId, ids, closing),
   hiveWakeMode: (id: string): Promise<'normal' | 'closing' | 'skip'> => ipcRenderer.invoke('hive:wakeMode', id),
   /** Every listed agent's wake mode in one read (card 1896). Ids not answered are normal. */
   hiveWakeModes: (ids: string[]): Promise<Record<string, 'normal' | 'closing' | 'skip'>> => ipcRenderer.invoke('hive:wakeModes', ids),
@@ -1161,8 +1167,17 @@ const api = {
   /** The restart-pending switch: null when off. */
   restartPending: (): Promise<RestartPendingState | null> => ipcRenderer.invoke('hive:restartPending'),
   /** true: hold new work and restart once the floor is idle; false: cancel and release it. */
-  setRestartPending: (on: boolean, kind?: 'restart' | 'shutdown'): Promise<{ ok: boolean; error?: string }> =>
+  setRestartPending: (on: boolean, kind?: 'shutdown'): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:setRestartPending', on, kind),
+  restartCampNow: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('hive:restartCampNow'),
+  /** Merge-only floor mode: no fresh todo card starts while on. */
+  mergeOnly: (): Promise<boolean> => ipcRenderer.invoke('hive:mergeOnly'),
+  setMergeOnly: (on: boolean): Promise<{ ok: boolean; on: boolean }> => ipcRenderer.invoke('hive:setMergeOnly', on),
+  onMergeOnly: (cb: (on: boolean) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, on: boolean) => cb(on);
+    ipcRenderer.on('hive:mergeOnly', listener);
+    return () => ipcRenderer.removeListener('hive:mergeOnly', listener);
+  },
   onRestartPending: (cb: (state: RestartPendingState | null) => void): (() => void) => {
     const listener = (_e: IpcRendererEvent, state: RestartPendingState | null) => cb(state);
     ipcRenderer.on('hive:restartPending', listener);
@@ -1268,6 +1283,8 @@ const api = {
     ipcRenderer.invoke('hive:resultReply', cardId, resultAt, reply),
   hiveResultFollowUp: (cardId: string, resultAt: string, note: string): Promise<{ ok: boolean; error?: string; cardId?: string }> =>
     ipcRenderer.invoke('hive:resultFollowUp', cardId, resultAt, note),
+  hiveResultReopen: (cardId: string, resultAt: string, reason: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('hive:resultReopen', cardId, resultAt, reason),
   hiveMarkResultsSeen: (): Promise<{ ok: boolean; count?: number; error?: string }> =>
     ipcRenderer.invoke('hive:markResultsSeen'),
   /** Atomically remove one named card from the latest main-process ledger. */
@@ -1551,7 +1568,9 @@ const api = {
   /** Clear the agent's pin; its next fresh start follows its tier walk. */
   clearAgentPin: (agentId: string): Promise<boolean> => ipcRenderer.invoke('engine:clearPin', agentId),
   /** Pin the agent to one model entry the way the phone does: it switches now or at the next quiet moment. */
-  pinAgentModel: (agentId: string, entry: { provider: string; model?: string }): Promise<{ ok: boolean; error?: string; noop?: boolean }> => ipcRenderer.invoke('engine:pinModel', agentId, entry),
+  pinAgentModel: (agentId: string, entry: { provider: string; model?: string }): Promise<{ ok: boolean; error?: string; noop?: boolean; restartFailed?: boolean }> => ipcRenderer.invoke('engine:pinModel', agentId, entry),
+  /** Put back the pin a failed Engine Apply replaced (null: no pin). Skips the switch-choices check. */
+  restoreAgentPin: (agentId: string, entry: { provider: string; model?: string } | null): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('engine:restorePin', agentId, entry),
     /** Fresh-start pick over the agent's camp tier walk (main engine:chooseForAgent); null for a bad request. */
   chooseAgentModel: (req: { agentId: string; isGod: boolean; current: AgentModelEntry }): Promise<{
     entry: AgentModelEntry | null; quotaBlocked: boolean; reason: string; excluded: Array<{ entry: AgentModelEntry; reason: string }>
@@ -1574,7 +1593,7 @@ const api = {
   snipCancel: (): void => ipcRenderer.send('snip:cancel'),
   /** Snip note window: the snip and the app it was taken over. */
   snipNoteInit: (): Promise<{ image: string; app: string } | null> => ipcRenderer.invoke('snip:noteInit'),
-  snipNoteSubmit: (text: string, mode: 'start' | 'backlog'): void => ipcRenderer.send('snip:noteSubmit', text, mode),
+  snipNoteSubmit: (text: string, mode: 'start' | 'backlog', priority?: string): void => ipcRenderer.send('snip:noteSubmit', text, mode, priority),
   snipNoteDiscard: (): void => ipcRenderer.send('snip:noteDiscard'),
 
   // ─── Desktop mode ───────────────────────────────────────────────────────────

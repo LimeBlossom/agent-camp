@@ -43,8 +43,8 @@ test('beat: an undelivered nudge (sync false) restarts in the same beat', () => 
   const l = new StallLadder({ rungMs: RUNG });
   const calls = [];
   const row = plainRow(calls, () => { calls.push('nudge'); return false; });
-  runStallLadderBeat(watch, l, T0, [row]);
-  runStallLadderBeat(watch, l, T0 + RUNG, [row]);
+  runStallLadderBeat(watch, l, T0, [row], { held: false });
+  runStallLadderBeat(watch, l, T0 + RUNG, [row], { held: false });
   assert.deepEqual(calls, ['nudge', 'restart']);
   assert.equal(l.state('w'), 'restarted');
 });
@@ -55,8 +55,8 @@ test('beat: an undelivered nudge (async false) restarts once it settles; a deliv
   const calls = [];
   let delivered = false;
   const row = plainRow(calls, async () => { calls.push('nudge'); return delivered; });
-  runStallLadderBeat(watch, l, T0, [row]);
-  runStallLadderBeat(watch, l, T0 + RUNG, [row]);
+  runStallLadderBeat(watch, l, T0, [row], { held: false });
+  runStallLadderBeat(watch, l, T0 + RUNG, [row], { held: false });
   await flush();
   assert.deepEqual(calls, ['nudge', 'restart']);
 
@@ -65,8 +65,8 @@ test('beat: an undelivered nudge (async false) restarts once it settles; a deliv
   delivered = true;
   const w2 = new NoProgressWatch();
   const row2 = plainRow(calls2, async () => { calls2.push('nudge'); return true; });
-  runStallLadderBeat(w2, l2, T0, [row2]);
-  runStallLadderBeat(w2, l2, T0 + RUNG, [row2]);
+  runStallLadderBeat(w2, l2, T0, [row2], { held: false });
+  runStallLadderBeat(w2, l2, T0 + RUNG, [row2], { held: false });
   await flush();
   assert.deepEqual(calls2, ['nudge']);
   assert.equal(l2.state('w'), 'nudged');
@@ -78,8 +78,8 @@ test('beat: a nudge that settles after the episode cleared restarts nothing', as
   const calls = [];
   let settle;
   const row = plainRow(calls, () => new Promise((r) => { settle = r; }));
-  runStallLadderBeat(watch, l, T0, [row]);
-  runStallLadderBeat(watch, l, T0 + RUNG, [row]);
+  runStallLadderBeat(watch, l, T0, [row], { held: false });
+  runStallLadderBeat(watch, l, T0 + RUNG, [row], { held: false });
   l.clear('w');
   settle(false);
   await flush();
@@ -162,7 +162,7 @@ function camp(o = {}) {
   });
   const watch = new NoProgressWatch();
   const ladder = new StallLadder({ rungMs: RUNG });
-  const beat = async (t) => { runStallLadderBeat(watch, ladder, t, [row()]); await flush(); };
+  const beat = async (t) => { runStallLadderBeat(watch, ladder, t, [row()], { held: false }); await flush(); };
   return { rows, patches, restarts, mails, state, ladder, beat };
 }
 

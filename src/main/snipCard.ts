@@ -9,7 +9,7 @@ import { basename, dirname, join } from 'node:path';
 import type { HiveManager, HiveTask } from './hive';
 import { DEFAULT_PRIORITY } from '../shared/taskPriority';
 import { backlogPatch } from '../shared/backlog';
-import { snipTitle } from '../shared/snip';
+import { snipTitle, type SnipSetPriority } from '../shared/snip';
 import { getValidProjects } from './campTools';
 import type { SnipContext } from './snipContext';
 
@@ -50,9 +50,14 @@ function repoRoot(dir: string): string | null {
 }
 
 /** The board project a snip most likely belongs to; always one of `validProjects` when Studio is. */
-export function guessSnipProject(ctx: SnipContext, validProjects: readonly string[]): string {
+export function guessSnipProject(ctx: SnipContext, validProjects: readonly string[], artifactProjects?: Readonly<Record<string, string>>): string {
   const valid = (name: string): string | null => validProjects.find((p) => norm(p) === norm(name)) ?? null;
   const fallback = valid(FALLBACK_PROJECT) ?? validProjects[0] ?? FALLBACK_PROJECT;
+  const artifactId = ctx.artifactUrl?.match(/\/artifact\/([^/?#]+)/)?.[1];
+  if (artifactId && artifactProjects) {
+    const mapped = Object.prototype.hasOwnProperty.call(artifactProjects, artifactId) ? valid(artifactProjects[artifactId]) : null;
+    if (mapped) return mapped;
+  }
   if (ctx.kind === 'camp') return valid('PokeCamp') ?? fallback;
   if (ctx.kind === 'unity' && ctx.unityProject) {
     const name = basename(repoRoot(ctx.unityProject) ?? ctx.unityProject);
@@ -61,11 +66,13 @@ export function guessSnipProject(ctx: SnipContext, validProjects: readonly strin
   return fallback;
 }
 
-export interface SnipInput { note: string; png: Buffer; context: SnipContext; now: Date; /** 'backlog' files the card shelved and mails no one; default 'start'. */ mode?: 'start' | 'backlog' }
+export interface SnipInput { note: string; png: Buffer; context: SnipContext; now: Date; /** 'backlog' files the card shelved and mails no one; default 'start'. */ mode?: 'start' | 'backlog'; /** Set by Lime in the dialog; undefined is Boss Decides: the card gets the default and the inform asks for a priority. */ priority?: SnipSetPriority }
 
 export interface FileSnipOptions {
   validProjects?: readonly string[];
-  guessProject?: (ctx: SnipContext, validProjects: readonly string[]) => string;
+  guessProject?: (ctx: SnipContext, validProjects: readonly string[], artifactProjects?: Readonly<Record<string, string>>) => string;
+  /** Artifact id -> board project, for routing a snip of a claude.ai artifact. */
+  artifactProjects?: Readonly<Record<string, string>>;
   /** Who gets the routing inform: the `snip` message route, the boss by default. */
   to?: string;
 }
@@ -99,7 +106,7 @@ export function fileSnipCard(hive: HiveManager, input: SnipInput, opts: FileSnip
   if (!root) return { ok: false, error: 'no hive to file into: set the harness home in Camp settings' };
 
   const validProjects = opts.validProjects ?? getValidProjects(root);
-  const guessed = (opts.guessProject ?? guessSnipProject)(input.context, validProjects);
+  const guessed = (opts.guessProject ?? guessSnipProject)(input.context, validProjects, opts.artifactProjects);
   const project = validProjects.includes(guessed) ? guessed : guessSnipProject({ ...input.context, kind: 'other' }, validProjects);
 
   const ledger = hive.tasks() as { tasks?: HiveTask[] };
@@ -146,6 +153,7 @@ export function fileSnipCard(hive: HiveManager, input: SnipInput, opts: FileSnip
     input.note.trim(),
     `![snip](${attachments[0].path})`,
     appLine(input.context),
+    ...(input.context.artifactUrl ? [`Artifact link: ${input.context.artifactUrl}`] : []),
     ...(input.context.unityProject ? [`Unity project: ${input.context.unityProject}`] : []),
     `Context: ${attachments[1].path}`,
     ...(attachments[2] ? [`Logs: ${attachments[2].path}`] : []),
@@ -161,7 +169,7 @@ export function fileSnipCard(hive: HiveManager, input: SnipInput, opts: FileSnip
     status: 'todo',
     ...(shelved ? backlogPatch(input.now.toISOString()) : {}),
     dependsOn: [],
-    priority: DEFAULT_PRIORITY,
+    priority: input.priority ?? DEFAULT_PRIORITY,
     createdAt: input.now.toISOString(),
     attachments
   } as HiveTask;
@@ -177,7 +185,9 @@ export function fileSnipCard(hive: HiveManager, input: SnipInput, opts: FileSnip
     act: 'inform',
     subject: `Snip filed as ${id}: ${title}`,
     body: `Lime filed ${id} with the snip hotkey from ${appLabel(input.context)}. It is yours for now, project guessed as ${project}. `
-      + 'Set its project, assignee and priority, then route it. '
+      + (input.priority
+        ? `Its priority is already set to ${input.priority} by Lime, so leave it. Set its project and assignee, then route it. `
+        : 'Set its project, assignee and priority, then route it. ')
       + `Snip, context and logs: ${dir}`
   }, 'snip');
   return { ok: true, cardId: id };

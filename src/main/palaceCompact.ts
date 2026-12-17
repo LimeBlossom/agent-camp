@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import type { ChildProcess } from 'node:child_process';
@@ -93,5 +93,10 @@ export async function compactPalaceIfDue(
   if (r.ran) {
     try { writeFileSync(join(home, COMPACT_RECORD_FILE), JSON.stringify({ lastCompactMs: nowMs })); } catch { /* best effort */ }
   }
+  // Per-day size history: one row per due attempt, ran or not.
+  try {
+    appendFileSync(join(home, 'hive', 'log.jsonl'),
+      JSON.stringify({ ts: nowMs, kind: 'palace-compact', ran: r.ran, beforeBytes: r.before, afterBytes: r.after }) + '\n');
+  } catch { /* best effort */ }
   return r;
 }

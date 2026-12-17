@@ -24,8 +24,10 @@ import { pickFresh } from './freshPick';
 import { floorAgentsOf, setFloorSdkState, subscribeFloorSdk } from './floorAgents';
 import { useSdkState } from '@/hooks/useSdkState';
 import { updateEachIsolated, createRateLimitedReporter } from './tickIsolation';
-import { createTickerPauseGate, isFloorPaused } from './tickerPause';
+import { createTickerPauseGate, floorFpsFor, isFloorPaused, setFloorFps } from './tickerPause';
 import { withoutBacklog } from '@shared/backlog';
+import { PICHU_SEAT_NAME } from '@shared/bossLane';
+import { pickSeat } from '@shared/seatPick';
 import { DESK_NOTE_STEP, deskNoteSlots, floorStatusOf } from '@shared/deskNotes';
 
 // The map, tileset atlases, desk-claim order, errand spots, coffee-economy
@@ -433,6 +435,10 @@ export function OfficeFloor() {
         }
       };
       addZoneSeats('boardroom');       // conference room overflow
+      // Pichu's own desk (themes that ship a `desk-pichu` spawn). Appended last so no
+      // existing seat index shifts; the generic loop below never hands it out.
+      const pichuSpawn = mapRenderer.getSpawnPoint(PICHU_SEAT_NAME);
+      const pichuSeat = pichuSpawn ? (addSeat(pichuSpawn), seatTiles.findIndex((t) => t.x === pichuSpawn.x && t.y === pichuSpawn.y)) : -1;
       // The bottom-right open area is the cafeteria (break room) — see the
       // coffee-break director below. It is deliberately NOT added as overflow
       // desk seating, so the café tables stay free for breaks.
@@ -458,13 +464,10 @@ export function OfficeFloor() {
 
       // Seat 0 is desk-ceo — "Michael's room" — reserved for the god agent.
       // All other workers claim seats from 1 onward.
-      const GOD_SEAT = 0;
       const claimSeat = (agent: Agent): number | null => {
-        if (agent.isGod) { seatClaims.add(GOD_SEAT); return GOD_SEAT; }
-        for (let i = 1; i < seatTiles.length; i++) {
-          if (!seatClaims.has(i)) { seatClaims.add(i); return i; }
-        }
-        return null;
+        const seat = pickSeat(agent, { count: seatTiles.length, claimed: seatClaims, pichuSeat });
+        if (seat != null) seatClaims.add(seat);
+        return seat;
       };
 
       // Face a seated agent toward their desk (the adjacent non-walkable
@@ -2017,6 +2020,20 @@ export function OfficeFloor() {
         }, (rt, err) => reportFloorError(`character ${rt.character.agentId}`, err));
         updateEachIsolated(floorSteps, ([, step]) => step(dt), ([name], err) => reportFloorError(name, err));
       };
+      // Calm floor (nothing walking, no envelope, no input): drop the redraw rate (card 5563).
+      let lastInputAt = performance.now();
+      const noteInput = () => { lastInputAt = performance.now(); };
+      const inputEvents = ['pointermove', 'pointerdown', 'wheel', 'keydown'] as const;
+      for (const ev of inputEvents) host.addEventListener(ev, noteInput, { passive: true });
+      const fpsTimer = window.setInterval(() => {
+        let walking = false;
+        for (const rt of runtimes.values()) if (rt.character.isWalking()) { walking = true; break; }
+        setFloorFps(app.ticker, floorFpsFor({ walking, envelopes: envelopes.length, sinceInputMs: performance.now() - lastInputAt }));
+      }, 250);
+      (app as any).__fpsCleanup = () => {
+        window.clearInterval(fpsTimer);
+        for (const ev of inputEvents) host.removeEventListener(ev, noteInput);
+      };
       app.ticker.add(onTick);
       pauseGateRef.current.attach(app.ticker);
 
@@ -2075,6 +2092,7 @@ export function OfficeFloor() {
         if (a.ticker) pauseGateRef.current.detach(a.ticker);
         (a as any).__glRecovery?.();
         (a as any).__resize?.disconnect?.();
+        try { (a as any).__fpsCleanup?.(); } catch { /* noop */ }
         try { (a as any).__unsub?.(); } catch { /* noop */ }
         try { (a as any).__offMessage?.(); } catch { /* noop */ }
         try { clearInterval((a as any).__taskBoardPoll); } catch { /* noop */ }

@@ -17,6 +17,7 @@ import { actionSince } from './agentActionClock';
 import { type FeedbackReport, listFeedbackReports, createFeedbackCardPayload, dismissFeedbackReport, saveFeedbackNote } from '../shared/feedbackBoard';
 import { type EffortLevel, launchEffort, ledgerEffort } from '../shared/effort';
 import { queueHoldLogEntry } from '../shared/queueHold';
+import { reviewWaitView } from '../shared/reviewWait';
 import type { Difficulty } from '../shared/difficulty';
 import { exportWorkspaceRoot } from './workspacePaths';
 import { SDK_WAKE_STALL_MS } from './agentSdkScheduler';
@@ -51,6 +52,7 @@ import { createAgentJobManager } from './agentJobs';
 import type { AgentJob, AgentJobKillNotice, AgentJobClearResult } from '../shared/agentJobsView';
 import type { AgentMeta, HiveTask, HiveMessage } from './hive';
 import { providerKeyRef, setBackendKey } from './backendKeys';
+import { directAssignMeta } from './poolEnroll';
 import { type ContextRule, type WebhookTrigger, DEFAULT_TRIGGER_MODE, DEFAULT_WEBHOOK_SCHEMA, type TriggerMode, DEFAULT_ORG_TRIGGER, type OrgTriggerConfig, type TriggerHistoryEntry } from '../shared/triggers';
 import { listTriggerHistory, clearTriggerHistory, updateTriggerHistory } from './triggerHistory';
 import { DEFAULT_GROQ_MODEL, transcribeWithGroq } from './freeflow';
@@ -62,16 +64,16 @@ import { tasksOf } from '../shared/dormantWake';
 import { agyConversationDb } from './agyUsage';
 import { providerPreset, type AgentProvider } from '../shared/agentProvider';
 import { loadHero } from './hero';
-import { DEFAULT_PRIORITY } from '../shared/taskPriority';
+import { DEFAULT_PRIORITY, TASK_PRIORITIES, isTaskPriority } from '../shared/taskPriority';
 import { type BacklogAddResult, buildBacklogCard } from '../shared/backlog';
 import { getValidProjects } from './campTools';
-import { hive, hookServer, isDev, LAUNCH_WORKSPACE_ROOT, ptyManager, ptyToAgent, readAgyQuota, readCodexLimits, restartPending, roster, todoNudger } from './mainBoot';
+import { hive, hookServer, isDev, LAUNCH_WORKSPACE_ROOT, ptyManager, ptyToAgent, readAgyQuota, readCodexLimits, restartPending, roster, todoNudger, turnsHeld } from './mainBoot';
 import { allowQuit, clearMissionTimers, integrationBroker, isKnownAgent, memory, persist, reflector, setAllowQuit, type WorkerRec } from './mainPty';
 import { clearContextTimers, crashTracker, liveWebContents, ptyForAgent, syncDormancyWithRoster } from './mainBeats';
 import { dispatchWebhookWork, heldTokenHashFor, heldTokens, lastWebhookUrl, notifyTriggerHistoryUpdated, persistHeldTokens, pruneHeldTokens, reconcileWebhookServer, startSlackServer, startWebhookServer, stopSlackServer, stopWebhookDoneObserver, stopWebhookServer, webhookEndpointUrls, webhookServer } from './mainSlack';
 import { jailRefusals } from './mainSpawn';
 import { closingTime, runtimeModelCatalog } from './mainStall';
-import { setRestartPending } from './mainPool';
+import { mergeOnlyOn, setMergeOnlyByLime, setRestartPending } from './mainPool';
 import { agentSessionLog, clearAgentPin, engineReadings, exclusionFor, limitHits, limitRosterAgents, limitWaits, liveSessions, modelSwitcher, previouslyExhausted, switchChoices } from './mainEngine';
 import { workerTokensUsed } from './mainSpawnRequests';
 import { agentSdkScheduler, gamingModeMonitor } from './mainBrokers';
@@ -147,7 +149,7 @@ export function installIpc(): void {
   /** The user's Stop on a running or stalled headless wake: aborts the SDK run; the fleet row returns to idle. */
   ipcMain.handle('agent-sdk:stop', (_evt, agentId: unknown) => ({ ok: typeof agentId === 'string' && agentSdkScheduler.stop(agentId) }));
   ipcMain.handle('agent-sdk:create', async (_evt, raw: unknown) => {
-    const input = (raw && typeof raw === 'object' ? raw : {}) as { name?: unknown; cwd?: unknown; role?: unknown; capabilities?: unknown; model?: unknown };
+    const input = (raw && typeof raw === 'object' ? raw : {}) as { name?: unknown; cwd?: unknown; role?: unknown; capabilities?: unknown; model?: unknown; directAssignOnly?: unknown };
     if (typeof input.name !== 'string' || !input.name.trim() || typeof input.cwd !== 'string' || !input.cwd.trim()) {
       return { ok: false, error: 'Enter an agent name and project folder.' };
     }
@@ -160,7 +162,8 @@ export function installIpc(): void {
       const meta: AgentMeta = {
         id: requestedId, name: input.name.trim(), provider: 'claude', cwd: input.cwd,
         role: typeof input.role === 'string' ? input.role : undefined,
-        capabilities: Array.isArray(input.capabilities) ? input.capabilities.filter((v): v is string => typeof v === 'string') : undefined
+        capabilities: Array.isArray(input.capabilities) ? input.capabilities.filter((v): v is string => typeof v === 'string') : undefined,
+        ...directAssignMeta(input.directAssignOnly)
       };
       await hive.ensureAgent(meta, {
         mcpDefaults: readConfig().mcpDefaults,
@@ -501,6 +504,7 @@ export function installIpc(): void {
   });
   ipcMain.handle('hive:board', () => hive.board());
   ipcMain.handle('hive:tasks', () => hive.tasks());
+  ipcMain.handle('hive:reviewWaits', () => reviewWaitView(tasksOf(hive.tasks()) as never, hive.campSuiteJobs, hive.suiteOrderInputs() as never));
   ipcMain.handle('hive:tasksSince', (_evt, knownVersion: unknown) => hive.tasksSince(knownVersion));
   /** Each live session's card (the model pick's card), for the floor's "working on" strip (card 2273). */
   ipcMain.handle('hive:sessionCards', () => liveSessionCardMap());
@@ -573,7 +577,7 @@ export function installIpc(): void {
     const root = hive.root();
     // Left queued: a worker woken now would only be told to stop. The next poll after closing time takes them.
     // Left queued while a restart is pending, like closing time: they start after it.
-    if (!root || isDesktopSender(evt.sender) || closingTime.isActive() || restartPending.isOn()) return [];
+    if (!root || isDesktopSender(evt.sender) || closingTime.isActive() || turnsHeld()) return [];
     const dir = join(root, 'wake-requests');
     let files: string[];
     try { files = readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { return []; }
@@ -645,6 +649,11 @@ export function installIpc(): void {
     if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
     return hive.followUpFromResult(cardId, resultAt, note);
   });
+  ipcMain.handle('hive:resultReopen', (_evt, cardId: unknown, resultAt: unknown, reason: unknown) => {
+    if (typeof cardId !== 'string' || typeof resultAt !== 'string' || (reason !== undefined && typeof reason !== 'string')) return { ok: false, error: 'invalid reopen' };
+    if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
+    return hive.reopenResultCard(cardId, resultAt, reason ?? '');
+  });
   ipcMain.handle('hive:projects', () => [...getValidProjects(hive.root() ?? undefined)]);
   ipcMain.handle('hive:addBacklogItem', (_evt, input: unknown): BacklogAddResult => {
     if (!hive.enabled()) return { ok: false, code: 'addError' };
@@ -662,6 +671,10 @@ export function installIpc(): void {
     if (!task || typeof task !== 'object' || Array.isArray(task)
       || typeof (task as { id?: unknown }).id !== 'string') {
       return { ok: false, error: 'invalid task' };
+    }
+    const priority = (task as { priority?: unknown }).priority;
+    if (priority !== undefined && priority !== null && !isTaskPriority(priority)) {
+      return { ok: false, error: `priority must be one of ${TASK_PRIORITIES.join(', ')}` };
     }
     if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
     return { ok: hive.addTask(task as HiveTask) };
@@ -713,14 +726,19 @@ export function feedbackReports(): FeedbackReport[] {
   return root ? listFeedbackReports(root) : [];
 }
 /** Reports for the desktop panel: the screenshot rides along as a small data URL. */
-export function feedbackForDesktop(): Array<FeedbackReport & { thumb?: string }> {
-  return feedbackReports().map((r) => {
+export async function feedbackForDesktop(): Promise<Array<FeedbackReport & { thumb?: string }>> {
+  return Promise.all(feedbackReports().map(async (r) => {
     let thumb: string | undefined;
     try {
-      if (r.screenshotPath) thumb = nativeImage.createFromPath(r.screenshotPath).resize({ width: FEEDBACK_THUMB_WIDTH }).toDataURL();
+      if (r.screenshotPath) {
+        // The hive host has no nativeImage: main makes the thumbnail.
+        thumb = inHiveHost
+          ? await (nativeImage as unknown as { thumbDataUrl(p: string, w: number): Promise<string> }).thumbDataUrl(r.screenshotPath, FEEDBACK_THUMB_WIDTH)
+          : nativeImage.createFromPath(r.screenshotPath).resize({ width: FEEDBACK_THUMB_WIDTH }).toDataURL();
+      }
     } catch { /* no thumbnail; the text still shows */ }
     return { ...r, thumb };
-  });
+  }));
 }
 /** 'boss' (or empty) assigns the card to the god; a card exists once addTask lands, and only then is the report marked handled. */
 export function sendFeedback(reportId: string, agentId: string, note?: string): { ok: boolean; error?: string } {
@@ -830,11 +848,16 @@ export function ensurePhoneServer(): void {
       return null;
     },
     tasks: () => hive.tasks(),
+    suiteQueue: () => hive.campSuiteJobs,
+    suiteOrderInputs: () => hive.suiteOrderInputs(),
     patchTask: (id, patch, opts) => hive.enabled() && hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>, opts),
     addTask: (card) => hive.enabled() && hive.addTask(card as unknown as HiveTask),
     projects: () => getValidProjects(hive.root() ?? undefined),
     godId: () => hive.registry().godId ?? 'god',
     markResultsSeen: () => (hive.enabled() ? hive.markResultsSeen() : 0),
+    resultReply: (c, a, t) => (hive.enabled() ? hive.replyToResult(c, a, t) : { ok: false, error: 'hive disabled' }),
+    resultFollowUp: (c, a, n) => (hive.enabled() ? hive.followUpFromResult(c, a, n) : { ok: false, error: 'hive disabled' }),
+    resultReopen: (c, a, r) => (hive.enabled() ? hive.reopenResultCard(c, a, r) : { ok: false, error: 'hive disabled' }),
     sendToGod: (subject, body) => { if (hive.enabled()) hive.send({ to: 'god', act: 'inform', subject, body }, 'human'); },
     routeAnswer: (taskId, q, a) => { if (hive.enabled()) hive.routeHumanAnswer(taskId, q, a); },
     enqueue: enqueueToPrimary,
@@ -866,6 +889,8 @@ export function ensurePhoneServer(): void {
     },
     switchModel: (id, entry, confirmBoss) => modelSwitcher.switchAgentModel(id, entry as AgentModelEntry, 'phone', { confirmBoss }),
     modelSwitching: (id) => modelSwitcher.status(id),
+    mergeOnly: () => mergeOnlyOn(),
+    setMergeOnly: setMergeOnlyByLime,
     restartPending: () => restartPending.state(),
     setRestartPending: (on, kind) => on
       ? setRestartPending('lime', kind)
@@ -1137,7 +1162,7 @@ export function installIpc2(): void {
   snipSession = createSnipSession(snipSessionDeps(
     inHiveHost ? hostSnipWindows() : createSnipWindows({ rendererUrl: isDev ? process.env.ELECTRON_RENDERER_URL : undefined, log: snipLog }),
     () => snipContextDeps(campPid, app.getPath('home'), app.getPath('userData'), hive.root()),
-    (input) => fileSnipCard(hive, input, { to: getMessageRoute('snip', readConfig(), isKnownAgent) }),
+    (input) => fileSnipCard(hive, input, { to: getMessageRoute('snip', readConfig(), isKnownAgent), artifactProjects: readConfig().snipArtifactProjects }),
     snipLog
   ));
   ipcMain.handle('snip:setHotkey', (_evt, accelerator: unknown) => {

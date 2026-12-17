@@ -43,8 +43,18 @@ let publisher: WebContents | null = null;
 /** The primary's latest published store slice, for the desktop windows and the phone view. */
 export function publishedState(): unknown { return lastState; }
 
-/** Hand a message to the primary to enqueue as its composer would; false when there is none. */
-export function enqueueToPrimary(agentId: string, text: string): boolean {
+/** Main only: told on every accepted primary publish, so the hive host's copy can follow. */
+let publishListener: ((state: unknown) => void) | null = null;
+export function onDesktopPublish(fn: ((state: unknown) => void) | null): void { publishListener = fn; }
+
+/** Hive host only: main owns the primary's renderer, so the host holds a mirror of the slice and asks main to enqueue. */
+let hostEnqueue: ((agentId: string, text: string) => Promise<boolean>) | null = null;
+export function bindHostDesktop(enqueue: (agentId: string, text: string) => Promise<boolean>): void { hostEnqueue = enqueue; }
+export function setPublishedStateFromMain(state: unknown): void { lastState = state ?? null; }
+
+/** Hand a message to the primary to enqueue as its composer would; false when there is none. In the host this asks main. */
+export function enqueueToPrimary(agentId: string, text: string): boolean | Promise<boolean> {
+  if (hostEnqueue) return hostEnqueue(agentId, text).catch(() => false);
   if (!publisher || publisher.isDestroyed()) return false;
   publisher.send('desktop:enqueue', { agentId, text });
   return true;
@@ -228,6 +238,7 @@ export function registerDesktopMode(opts: { rendererUrl: string | undefined }): 
     publisher = evt.sender;
     lastState = state;
     noteActions(state);
+    publishListener?.(state);
     for (const w of [strip, popups.askme, popups.talk]) if (alive(w)) w.webContents.send('desktop:state', state);
   });
 

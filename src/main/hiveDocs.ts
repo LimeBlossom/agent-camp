@@ -228,6 +228,12 @@ export function protocolBossMarkdown(): string {
 
 Read a section here when you need it. The worker rules every agent follows are in \`PROTOCOL.md\`.
 
+## Boss lanes: Pikachu decides, Pichu dispatches
+The Boss role is split in two (Lime, 2026-12-15). Camp routes each Boss-bound mail to one lane; mail to "boss" from a worker reaches whichever lane its kind belongs to.
+- **Pikachu (the Decider, registry \`godId\`)** gets decision mail only: merge refusals and blocking merge-review findings, cards held after send-backs, the reviewer's needs_boss, HUMAN ANSWER and dismissed asks, approvals Lime must give, rulings, card proposals, worker questions (request, query, done, requires_reply) and Pichu's escalations. Only Pikachu closes a card (status done), creates a card, merges or pushes, asks or answers Lime, records a ruling, archives an agent or sets the focus. On Stop after a turn that handled decision mail, with its inbox empty and its context above the floor, Camp compacts it; its compact-resume reads decisions only and never sweeps the workers.
+- **Pichu (the Dispatcher, registry \`isDispatcher\`, Sonnet, small window)** gets everything else: the standup, nudge-no-work and not-starting notices, a card a worker cannot start, network and token holds, review-unavailable, no-model-progress, dropped dones, stuck workers, stalled pools and unknown mail. It assigns and patches cards, nudges, restarts or interrupts a hung worker and runs the standup. It escalates with \`send\` to "boss", act "request". Camp refuses the decider-only tools and edits for it (task-create, done, approval, merge and review fields).
+- When Pichu is missing or archived, all Boss mail goes to Pikachu.
+
 ## Tests-first routing
 Every code card starts with failing tests written by its assignee. After committing the tests, the assignee declares \`testsReady\` (the harness derives then from its role: "implement" for an implementer) and implements the same card. The harness writes a handoff and restarts that assignee in a fresh session on the card; it asks Lime nothing. The fresh session keeps the current model when the next step is code too, and re-picks its engine when the next step is of another kind (an art card's splat step after its tests), so only that step reaches an engine reserved for it. A card's later steps advance with the worker's \`stepDone\`, and a change of kind there restarts it the same way. Do not reassign the card or restart the agent; the checkpoint owns that step.
 
@@ -263,7 +269,7 @@ When \`floor\` shows a FOCUS line, Lime wants that project first: dispatch its c
 
 ## Retiring an agent
 Archive an old temp worker you no longer need with the \`archive_agent\` camp tool: \`archive_agent({ agentId, reason? })\`. Only you may call it, never on yourself. Archiving keeps the agent's folder, history and registry entry; it leaves the floor, \`fleet.json\` and the live roster, and mail no longer wakes it. Lime can reopen it from the Archived list.
-- Refused for an agent with an open todo or doing card (reassign or finish those first), for one already archived, and for one with a live terminal session (Lime closes its tab instead).
+- Refused for an agent with an open todo or doing card (reassign or finish those first), for one already archived, and for one with a live terminal session unless you pass \`endSession: true\`, which stops its process, closes its tab and then archives it (still refused while it is mid-tool-call).
 - The outcome comes back as an inform; a refusal names the reason and nothing was touched. Logged to \`log.jsonl\` as \`archive-agent\`.
 
 ## Creating and changing cards

@@ -191,7 +191,12 @@ async function floor(t, opts = {}) {
   };
   f.driveToReview = async (names) => {
     f.done(names);
-    await f.until(() => !!f.openReview(), 'the review card', 10000);
+    // Condition-driven, no wall-clock deadline: a 10 s cap flaked under heavy machine load. The runner's
+    // --test-timeout still bounds a review card that never opens.
+    while (!f.openReview()) {
+      try { await f.hive.routeSettled(); } catch { /* next pass */ }
+      await sleep(50);
+    }
   };
   // Hold the accept's replay so the test can change the world between the accept and the replay (T8).
   f.holdReplay = () => { f.hive.replayReviewedDone = () => {}; };
@@ -215,7 +220,7 @@ const orphan = (f, extra = {}) => {
 };
 
 test('an accept on a card that names no worker merges through the done sender', async (t) => {
-  const f = await floor(t, { legacy: true });
+  const f = await floor(t, { legacy: true, typed: true });
   const head = f.head();
   await f.driveToReview();
   orphan(f, () => ({}));
@@ -226,7 +231,7 @@ test('an accept on a card that names no worker merges through the done sender', 
 });
 
 test('an accept on a card with no worker at all tells the Boss instead of going quiet', async (t) => {
-  const f = await floor(t, { legacy: true });
+  const f = await floor(t, { legacy: true, typed: true });
   const head = f.head();
   await f.driveToReview();
   orphan(f, (c) => ({ review: { ...c.review, done: { ...c.review.done, from: undefined } } }));
@@ -237,7 +242,7 @@ test('an accept on a card with no worker at all tells the Boss instead of going 
 });
 
 test('a restart re-runs an accept that set nothing and merges once', async (t) => {
-  const f = await floor(t, { legacy: true });
+  const f = await floor(t, { legacy: true, typed: true });
   const head = f.head();
   await f.driveToReview();
   orphan(f, () => ({}));
@@ -255,3 +260,29 @@ test('a restart re-runs an accept that set nothing and merges once', async (t) =
   await again.flushWrites();
   assert.equal((await f.logs()).filter((r) => r.kind === 'review-accept-reapplied' && r.id === ID).length, 1, 'reapplied once');
 });
+
+// Lime's approval is for one branch: the same patch ids reviewed on another branch are not covered, so the accept asks the Boss.
+for (const [name, approvedBranch, held] of [['another branch', 'w1/other-branch', true], ['the same branch', A, false]]) {
+  test(`an accept with Lime's approval recorded for ${name} ${held ? 'holds for the Boss' : 'is covered'}`, async (t) => {
+    const { patchIds } = loadTs('src/main/approvedMerge.ts');
+    const f = await floor(t, { legacy: true, typed: true });
+    const head = f.head();
+    await f.driveToReview();
+    // Quiesce first: no router tick or in-flight pass may still hold a stale ledger when the approval is written.
+    f.hive.stopRouter?.();
+    try { await f.hive.routeSettled(); } catch { /* quiet */ }
+    await f.hive.flushWrites();
+    const ids = patchIds(f.repo, `${f.base}..${head}`);
+    assert.ok(ids && ids.length, 'the branch has patch ids');
+    const at = new Date().toISOString();
+    f.hive.writeTasks(f.ledger().map((c) => (c.id === ID ? {
+      ...c, approvalRequired: true, approvalHeldAt: new Date(Date.now() - 1000).toISOString(),
+      limeApproval: { head, patchIds: ids, answeredAt: at, branch: approvedBranch, repo: f.repo, target: f.base }
+    } : c)));
+    f.hive.stopRouter?.();
+    await f.reaccept();
+    await f.hive.flushWrites();
+    const routed = (await f.logs()).some((r) => r.kind === 'boss-hold-routed' && r.id === ID && r.cause === 'approval');
+    assert.equal(routed, held, held ? 'the mismatched approval did not cover the accept' : 'the matching approval covered the accept');
+  });
+}

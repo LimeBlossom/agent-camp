@@ -5,12 +5,12 @@ const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 
 const { mergeProgressSnapshot, expectedRunMs, medianMs, MERGE_ESTIMATE_SAMPLES, MERGE_STARVATION_WARN_MARGIN } = loadTs('src/shared/mergeProgress.ts');
-const { SUITE_JOB_PASSED_OVER_MAX } = loadTs('src/main/hiveTypes.ts');
+const { SUITE_JOB_PASSED_OVER_MAX, CAMP_BATCH_RUNS_MAX } = loadTs('src/main/hiveTypes.ts');
 
 const MIN = 60_000;
 const NOW = 1_000_000_000;
 const run = (lane, minutes, extra = {}) => ({ lane, durationMs: minutes * MIN, outcome: 'ran', ...extra });
-const snap = (over) => mergeProgressSnapshot({ running: [], queued: [], finished: [], nowMs: NOW, passedOverMax: SUITE_JOB_PASSED_OVER_MAX, ...over });
+const snap = (over) => mergeProgressSnapshot({ running: [], queued: [], finished: [], nowMs: NOW, passedOverMax: SUITE_JOB_PASSED_OVER_MAX, batchRunsMax: CAMP_BATCH_RUNS_MAX, ...over });
 
 test('median of an odd and an even count, none for empty', () => {
   assert.equal(medianMs([5, 1, 3]), 3);
@@ -25,6 +25,25 @@ test('the estimate skips early conflict exits, merge-review jobs, non-runs and o
   ];
   assert.equal(expectedRunMs(finished, 'camp'), 7 * MIN);
   assert.equal(expectedRunMs(finished, 'gt'), 90 * MIN);
+});
+
+test('the estimate counts one suite run: a reused batch verdict and a bisect are left out, an older row without a count is kept', () => {
+  const finished = [run('camp', 3, { suiteRuns: 1 }), run('camp', 0.01, { suiteRuns: 0 }), run('camp', 0.01, { suiteRuns: 0 }), run('camp', 34, { suiteRuns: 12 }), run('camp', 3)];
+  assert.equal(expectedRunMs(finished, 'camp'), 3 * MIN);
+});
+
+test('a bisecting batch measures its bar against the current run and names it, with the total beside', () => {
+  const s = snap({ running: [{ lane: 'camp', branch: 'w/a', startedAtMs: NOW - 31 * MIN, cards: 16, runs: 7, runStartedAtMs: NOW - 2 * MIN }], finished: [run('camp', 3, { suiteRuns: 1 })] });
+  const l = s.lanes[0];
+  assert.deepEqual([l.run, l.runsMax, l.runElapsedMin, l.elapsedMin, l.expectedMin, l.overrun], [7, CAMP_BATCH_RUNS_MAX, 2, 31, 3, false]);
+  assert.equal(l.fraction, 2 / 3);
+});
+
+test('a single-card job or a batch before its first run shows no run count', () => {
+  const one = snap({ running: [{ lane: 'camp', branch: 'w/a', startedAtMs: NOW - 4 * MIN, cards: 1, runs: 1, runStartedAtMs: NOW - 3 * MIN }], finished: [run('camp', 3)] }).lanes[0];
+  assert.deepEqual([one.run, one.runsMax, one.runElapsedMin, one.elapsedMin, one.overrun], [null, null, null, 4, true]);
+  const early = snap({ running: [{ lane: 'camp', branch: 'w/a', startedAtMs: NOW - 1 * MIN, cards: 5, runs: 0 }] }).lanes[0];
+  assert.equal(early.run, null);
 });
 
 test('the estimate uses only the newest MERGE_ESTIMATE_SAMPLES runs', () => {

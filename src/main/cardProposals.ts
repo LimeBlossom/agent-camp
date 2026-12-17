@@ -12,6 +12,7 @@ import { VALID_PROJECTS, getValidProjects, type McpToolDefinition, type McpToolR
 import type { HiveMessage } from './hive';
 import { DEFAULT_DROP_FOLDERS, processDropFolder } from './dropFolders';
 import { listOpenAsks, writeAskAnswer } from './askRelay';
+import { writeRulingClose } from './rulingClose';
 import { CARD_PROPOSALS_DIR, PROPOSAL_WHEN, readProposalWhen, type ProposalWhen } from './proposalWhen';
 
 export { CARD_PROPOSALS_DIR, PROPOSAL_WHEN, readProposalWhen, type ProposalWhen } from './proposalWhen';
@@ -55,6 +56,18 @@ export const PROPOSE_MCP_TOOLS: McpToolDefinition[] = [
       properties: {
         cardId: { type: 'string', description: 'Card id, from list_open_asks' },
         answer: { type: 'string', description: "Lime's answer, in his words where possible" }
+      },
+      required: ['cardId', 'answer']
+    }
+  },
+  {
+    name: 'close_ruling',
+    description: "Record Lime's answer to a card in the Rulings project and close it (status done, the answer becomes its result). Use only when Lime has given the ruling in this session. Camp applies it within seconds. Refuses any card outside Rulings and any card already done; for other cards use answer_ask, which never closes. Returns the card id and title so you can confirm it was the right card.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cardId: { type: 'string', description: 'Id of the Rulings card' },
+        answer: { type: 'string', description: "Lime's ruling, in his words where possible" }
       },
       required: ['cardId', 'answer']
     }
@@ -133,6 +146,12 @@ export function handleProposeMcpCall(
       const r = writeAskAnswer(context.hiveRoot, { cardId: args.cardId, answer: args.answer }, context.cwd);
       return r.ok
         ? text(`Answer queued for card ${r.cardId}. Question answered: ${r.question}\nCamp records it on the card and routes it to the assignee within seconds while it runs.`)
+        : text(r.error ?? 'failed', true);
+    }
+    if (toolName === 'close_ruling') {
+      const r = writeRulingClose(context.hiveRoot, { cardId: args.cardId, answer: args.answer }, context.cwd);
+      return r.ok
+        ? text(`Close queued for ruling card ${r.cardId} (${r.title}). Camp records the answer as its result and marks it done within seconds.`)
         : text(r.error ?? 'failed', true);
     }
     return text(`Unknown tool: ${toolName}`, true);

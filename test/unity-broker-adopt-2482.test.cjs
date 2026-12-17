@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-process because an adopted run's mount cleanup and stall kill are judged on a live process group read through /proc.
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 // Card task-20261208230934-2482: a run adopted after a Camp restart ends like a run of ours. The mount

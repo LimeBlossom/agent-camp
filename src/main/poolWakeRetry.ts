@@ -94,12 +94,12 @@ export function releasablePoolClaim(card: PoolClaimCard | undefined, agentId: st
     !doneAwaitsBoss(card);
 }
 
-/** The card fields that return a refused claim to the pool. */
-/** Every card a claim covers that can still be released: a small-lane batch (card 2195) shares one claim id across its cards. */
+/** Every card a claim covers that can still be released (since card 2478 a claim covers one card). */
 export function releasableClaimCards<T extends PoolClaimCard>(cards: readonly T[], agentId: string, claimId: string): T[] {
   return cards.filter((c) => releasablePoolClaim(c, agentId, claimId));
 }
 
+/** The card fields that return a refused claim to the pool. */
 export function poolClaimReleasePatch(): { assignee: undefined; claimId: undefined; claimedAt: undefined; claimStartedAt: undefined } {
   return { assignee: undefined, claimId: undefined, claimedAt: undefined, claimStartedAt: undefined };
 }

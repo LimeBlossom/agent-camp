@@ -39,7 +39,7 @@ test('computeWaitingOn derives all typed wait kinds from card fields', () => {
   assert.deepEqual(waits, [
     { kind: 'card', id: 'dep-1' },
     { kind: 'lime', askedAt: '2026-12-06T10:00:00Z' },
-    { kind: 'boss-review', head: 'abc1234', requestedAt: '2026-12-06T11:00:00Z' },
+    { kind: 'review', reviewer: '(unrouted)', head: 'abc1234', requestedAt: '2026-12-06T11:00:00Z' },
     { kind: 'backlog', at: '2026-12-06T12:00:00Z' },
     { kind: 'closing-time', at: '2026-12-06T13:00:00Z' },
     { kind: 'boss-triage', at: '2026-12-06T14:00:00Z', reason: 'legacy' },

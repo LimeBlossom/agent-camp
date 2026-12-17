@@ -30,8 +30,8 @@ test('an idle row with the short window is nudged after IDLE_NO_PROGRESS_MS, a b
   const wi = new NoProgressWatch(); const li = new StallLadder({ rungMs: NO_PROGRESS_MS });
   const wb = new NoProgressWatch(); const lb = new StallLadder({ rungMs: NO_PROGRESS_MS });
   for (const t of [T0, T0 + IDLE_NO_PROGRESS_MS]) {
-    runStallLadderBeat(wi, li, t, [row(idle, { thresholdMs: IDLE_NO_PROGRESS_MS })]);
-    runStallLadderBeat(wb, lb, t, [row(busy)]);
+    runStallLadderBeat(wi, li, t, [row(idle, { thresholdMs: IDLE_NO_PROGRESS_MS })], { held: false });
+    runStallLadderBeat(wb, lb, t, [row(busy)], { held: false });
   }
   assert.deepEqual(idle, ['nudge']);
   assert.deepEqual(busy, []);

@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-git because the partly-tracked and read-once-per-folder cases need real git; the in-memory half is unity-asset-mounts-unit.
 
 // Dec 12, 7:50 pm to Dec 13: every GravityTactics merge gate was refused (109 in a row) for 696 tracked
 // .meta files under Assets/Simple Pie Menu whose payload is gitignored. The main checkout had the payload,

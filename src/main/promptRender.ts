@@ -10,7 +10,7 @@ import { join } from 'node:path';
 type GitCmd = (cwd: string, args: string[]) => { status: number; stdout: string; stderr: string };
 
 /** What a render needs from a commit's tree: the source, its bundled resources and the TypeScript loader. */
-const RENDER_PATHS: readonly string[] = ['src', 'resources', 'test-support', 'package.json', 'tsconfig.json', 'tsconfig.node.json', 'tsconfig.web.json'];
+export const RENDER_PATHS: readonly string[] = ['src', 'resources', 'test-support', 'package.json', 'tsconfig.json', 'tsconfig.node.json', 'tsconfig.web.json'];
 /** A cold render transpiles hive.ts and its imports; past this the commit counts as unrenderable. */
 const RENDER_TIMEOUT_MS = 120_000;
 const ARCHIVE_MAX_BYTES = 512 * 1024 * 1024;

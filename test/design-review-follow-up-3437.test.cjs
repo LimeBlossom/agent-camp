@@ -36,7 +36,8 @@ test('a design follow-up files a todo card for the Boss linked to the source, no
   assert.ok(f, 'the card exists');
   assert.equal(f.followUpOf, SOURCE);
   assert.equal(f.status, 'todo');
-  assert.equal(f.assignee, 'god-1', 'the Boss routes it');
+  assert.equal(f.assignee, undefined, 'not on the Boss (card 1326)');
+  assert.equal(f.assignment, 'pool', 'the pool takes it');
   assert.equal(f.project, 'PokeCamp');
   assert.deepEqual(f.dependsOn, []);
   assert.match(f.title, /Held dones keyed by card/);

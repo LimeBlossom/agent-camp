@@ -43,6 +43,7 @@ function rig(over = {}) {
     ...over
   };
   const cp = createTestsCheckpoint({
+    turnsHeld: () => false,
     now: () => s.t,
     timeoutMs: () => s.timeout,
     agent: (id) => s.agents[id] ?? null,
@@ -110,7 +111,7 @@ test('only the card assignee, once per card, and never the Boss', async () => {
   s.agents.other = { id: 'other', name: 'O', isGod: false, role: 'Senior', current: OPUS, walk: [], live: true };
   assert.equal((await cp.onSignal('other', 'c1', READY)).fired, false, 'not its card');
   assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, true);
-  s.cards.c1.testsCheckpoint = { state: 'done' };
+  s.cards.c1.testsReady = { head: READY.head }; s.cards.c1.testsCheckpoint = { state: 'done', assignee: 'charmander', head: READY.head };
   assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, false, 'a card that already went through it does not repeat');
 });
 
@@ -151,6 +152,7 @@ test('ladder quota-refusal behaviour: checkpoint fresh restart stays on current 
   });
 
   const cp = createTestsCheckpoint({
+    turnsHeld: () => false,
     now: () => s.t,
     timeoutMs: () => 600_000,
     agent: (id) => s.agents[id] ?? null,
@@ -282,7 +284,7 @@ test('card 1183: a restart that throws releases the held mail', async () => {
 
 test('card 1183: a restart that is not ok releases the mail and leaves no stale key', async () => {
   const { s, cp } = rig({ freshResult: { ok: false } });
-  assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, true);
+  assert.equal((await cp.onSignal('charmander', 'c1', READY)).fired, false, 'card 2476: a restart that did not happen is not fired');
   assert.equal(s.released, 'charmander');
   s.freshResult = { ok: true, state: 'switching' };
   s.released = undefined;
@@ -483,7 +485,7 @@ test('card 1183: a checkpoint settled for the old assignee does not settle the r
 
 test('card 1183: a checkpoint settled for the current assignee still settles the card', async () => {
   const { s, cp } = rig();
-  s.cards.c1.testsCheckpoint = { state: 'done', assignee: 'charmander' };
+  s.cards.c1.testsReady = { head: READY.head }; s.cards.c1.testsCheckpoint = { state: 'done', assignee: 'charmander', head: READY.head };
   const r = await cp.onSignal('charmander', 'c1', READY);
   assert.equal(r.fired, false);
   assert.equal(s.fresh.length, 0);
@@ -491,14 +493,14 @@ test('card 1183: a checkpoint settled for the current assignee still settles the
 
 test('card 1183: settleTestsCheckpoint records the assignee it settled for', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'hive.ts'), 'utf8');
-  assert.match(src, /testsCheckpoint: \{ state: 'done', askedAt: now, resolvedAt: now, (?:outcome: [^\n]*?, )?\.\.\.\(card\.assignee \? \{ assignee: card\.assignee \} : \{\}\) \}/);
+  assert.match(src, /testsCheckpoint: \{ state: 'done', askedAt: now, resolvedAt: now, (?:outcome: [^\n]*?, )?head, \.\.\.\(card\.assignee \? \{ assignee: card\.assignee \} : \{\}\) \}/);
 });
 
 test('card 1183: a card reassigned during freshRestart is already settled and restarted for the old assignee, and its mail is released', async () => {
   const { s, cp } = rig();
   s.freshImpl = async () => { s.cards.c1.assignee = 'bulbasaur'; return { ok: false, state: 'failed' }; };
   const r = await cp.onSignal('charmander', 'c1', READY);
-  assert.equal(r.fired, true);
+  assert.equal(r.fired, false, 'card 2476: the restart failed, so it is not fired');
   assert.equal(s.settled.length, 1, 'settled once, before the restart');
   assert.deepEqual(s.fresh.map((f) => f.id), ['charmander'], 'restart ran once, for the old assignee');
   assert.equal(s.released, 'charmander', 'the old assignee mail is released, not held forever');
@@ -506,7 +508,7 @@ test('card 1183: a card reassigned during freshRestart is already settled and re
 
 test('card 1183: a checkpoint instance created after a Camp restart between settle and restart does not restart a settled card', async () => {
   const { s, cp } = rig();
-  s.cards.c1.testsCheckpoint = { settled: true };
+  s.cards.c1.testsReady = { head: READY.head }; s.cards.c1.testsCheckpoint = { state: 'done', assignee: 'charmander', head: READY.head };
   const r = await cp.onSignal('charmander', 'c1', READY);
   assert.equal(r.fired, false);
   assert.equal(s.fresh.length, 0, 'a settled card is never restarted again');

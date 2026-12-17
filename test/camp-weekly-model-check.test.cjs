@@ -123,6 +123,7 @@ function timerFixture(t) {
     install: () => assert.fail('an installer was called outside restart'),
   };
   return {
+    root,
     run: overrides => checker().runWeekly({ ...options, ...overrides }),
     messages: () => fs.readdirSync(outbox).map(file => JSON.parse(fs.readFileSync(join(outbox, file)))),
     state: () => JSON.parse(fs.readFileSync(join(stateDir, 'state.json'))),
@@ -137,7 +138,7 @@ test('a quiet timer scan files nothing and writes the clean date outside the cat
   assert.equal(timer.state().retiredChecked, '2026-11-30');
 });
 
-test('the timer queues an idle restart and the watchdog applies it with one combined card', async t => {
+test('the timer queues a restart now and the watchdog applies it with one combined card', async t => {
   const timer = timerFixture(t);
   await timer.run({
     published: provider => provider === 'codex' ? '1.1.0' : '1.0.0',
@@ -146,7 +147,7 @@ test('the timer queues an idle restart and the watchdog applies it with one comb
       return provider === 'codex' ? [...listings.codex, { id: 'new-codex-model' }] : listings[provider];
     },
   });
-  assert.deepEqual(timer.messages(), [{ to: 'harness', act: 'restart-camp', body: { when: 'idle' } }]);
+  assert.deepEqual(timer.messages(), [{ to: 'harness', act: 'restart-camp', body: { when: 'now' } }]);
   const applied = [];
   const install = update => { applied.push(update); return update; };
   await timer.run({ mode: 'apply', install });
@@ -159,6 +160,31 @@ test('the timer queues an idle restart and the watchdog applies it with one comb
   assert.match(cards[0].body.description, /1\.0\.0 → 1\.1\.0/);
   assert.match(cards[0].body.description, /sign in to Antigravity/);
   assert.equal(timer.state().retiredChecked, undefined);
+});
+
+test('a refused weekly restart is sent again on the next scan until boot applies it', async t => {
+  const timer = timerFixture(t);
+  const outbox = join(timer.root, 'agents', 'chief', 'outbox');
+  const published = provider => provider === 'codex' ? '1.1.0' : '1.0.0';
+  const restarts = () => fs.readdirSync(outbox).filter(file => file.endsWith('.json'));
+  const file = () => { const sent = join(outbox, '.sent'); fs.mkdirSync(sent, { recursive: true });
+    for (const f of restarts()) fs.renameSync(join(outbox, f), join(sent, f)); };
+  await timer.run({ published });
+  assert.deepEqual(restarts(), ['camp-weekly-cli-restart-2026-11-30.json']);
+  await timer.run({ published, now: new Date('2026-12-01T13:00:00Z') });
+  assert.equal(restarts().length, 1, 'an unfiled restart is not duplicated');
+  file();
+  await timer.run({ published, now: new Date('2026-12-01T13:00:00Z') });
+  assert.equal(restarts().length, 1, 'the refused restart is sent again under a fresh id');
+  assert.deepEqual(restarts(), ['camp-weekly-cli-restart-2026-11-30-2.json']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(join(outbox, restarts()[0]))), { to: 'harness', act: 'restart-camp', body: { when: 'now' } });
+  file();
+  const applied = [];
+  await timer.run({ mode: 'apply', install: update => { applied.push(update); return update; } });
+  assert.deepEqual(applied, [{ provider: 'codex', from: '1.0.0', to: '1.1.0' }]);
+  for (const f of restarts()) fs.renameSync(join(outbox, f), join(outbox, '.sent', f));
+  await timer.run({ published, now: new Date('2026-12-02T13:00:00Z') });
+  assert.deepEqual(restarts(), [], 'no restart after the update applied');
 });
 
 test('an installer failure is reported and preserves the previous clean date', async t => {

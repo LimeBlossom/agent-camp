@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { parseReview } from './mergeReview';
 import { NO_REVIEW_ENGINE } from './subscriptionReview';
 import { branchChangedFiles } from './approvedMerge';
-import { cardSteps, currentStep, type CurrentStep } from '../shared/cardSteps';
+import { cardSteps, currentStep, isTestsStep, type CurrentStep } from '../shared/cardSteps';
 import { withoutDesignTables, type DesignRow } from '../shared/designTable';
 
 type Raw = Record<string, unknown>;
@@ -16,7 +16,7 @@ const isRaw = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.i
 /** Card 3437: `round` counts the reviews of this design (1 when absent, as stored before 3437); priorFindings and
  *  priorRows are the previous round's, so the reviewer can tell a gap it could have seen from one on a new row.
  *  followUp names the card the harness filed for findings outside this card's scope. */
-export interface DesignReviewState { state: 'pending' | 'passed' | 'blocking' | 'failed'; step: number; rows: DesignRow[]; summary?: string; requestedAt: string; at?: string; findings?: string[]; reason?: string; round?: number; priorFindings?: string[]; priorRows?: DesignRow[]; followUp?: string; noEngine?: boolean; held?: boolean }
+export interface DesignReviewState { state: 'pending' | 'passed' | 'blocking' | 'failed'; step: number; rows: DesignRow[]; summary?: string; requestedAt: string; at?: string; findings?: string[]; reason?: string; round?: number; priorFindings?: string[]; priorRows?: DesignRow[]; followUp?: string; noEngine?: boolean; held?: boolean; noEngineNotified?: boolean }
 export interface DesignReviewJob { cardId: string; prompt: string; brief: string; rows: DesignRow[] }
 
 export interface DesignReviewDeps {
@@ -27,7 +27,7 @@ export interface DesignReviewDeps {
   /** Sends the step back to the worker like a merge-review send-back. */
   sendBack: (cardId: string, agentId: string, subject: string, body: string) => { ok: boolean; reason?: string };
   advance: (agentId: string, cardId: string, from: CurrentStep, to: CurrentStep) => Promise<unknown> | void;
-  tell: (agentId: string, cardId: string, text: string) => void;
+  tell: (agentId: string, cardId: string, text: string, subject?: string) => void;
   notifyBoss: (subject: string, body: string) => void;
   ledger: (row: Raw) => void;
   /** Files one follow-up card holding the findings outside this card's scope. */
@@ -46,6 +46,17 @@ export const DESIGN_REVIEW_ROUND_CAP = 5;
 
 const BRIEF_CAP_CHARS = 20_000;
 const BRIEF_TABLE_MARKER = '(a revision of the design table; the Table above is the current one)';
+/** Card 1326: the value of designReview.followUp when the leftovers went to the card's own brief. */
+export const BRIEF_LEFTOVERS = 'brief';
+
+/** Whether the card is past its tests step: tests done, or the card is in review or done. */
+function testsStepPast(c: Raw): boolean {
+  if (c.status === 'done' || c.status === 'review') return true;
+  // no tests step on the card: no step would act on a brief requirement, so the leftovers get a follow-up card
+  if (!cardSteps(c).some((s) => isTestsStep(s))) return true;
+  const done = Array.isArray(c.stepsDone) ? c.stepsDone.map((d) => (isRaw(d) ? d.step : undefined)) : [];
+  return !!c.testsReady || cardSteps(c).some((s, i) => isTestsStep(s) && done.includes(i + 1));
+}
 const FINDINGS_SHOWN = 10;
 
 const tableOf = (rows: readonly DesignRow[]): string =>
@@ -69,8 +80,6 @@ export function designReviewPrompt(cardId: string, brief: string, rows: readonly
 
 export function createDesignReview(deps: DesignReviewDeps) {
   const running = new Set<string>();
-  /** Cards whose no-engine failure already reached the Boss; a resend refuses again without another notice. */
-  const noEngineNotified = new Set<string>();
 
   async function run(cardId: string): Promise<void> {
     if (running.has(cardId)) return;
@@ -106,16 +115,15 @@ export function createDesignReview(deps: DesignReviewDeps) {
     if (out && !out.ok && out.stdout.startsWith(NO_REVIEW_ENGINE)) {
       // Card 5561: credit refuses and no subscription engine is installed: one refusal, and the worker is told not to resend.
       const reason = out.stdout.slice(0, 200);
-      deps.patchCard(cardId, { designReview: { ...dr, state: 'failed', at, reason, noEngine: true } });
+      deps.patchCard(cardId, { designReview: { ...dr, state: 'failed', at, reason, noEngine: true, noEngineNotified: true } });
       deps.tell(assignee, cardId, `The design review of ${cardId} cannot run (${reason}). Do NOT send the design stepDone again: Camp told the Boss, and a resend only refuses again until an engine is available. Wait for the Boss.`);
-      if (!noEngineNotified.has(cardId)) {
-        noEngineNotified.add(cardId);
+      // The flag rides on the card (a resend carries it forward), so a restart does not notify again.
+      if (dr.noEngineNotified !== true) {
         deps.notifyBoss(`Design review of ${cardId} has no engine`, `The design review of ${cardId} (${assignee}) did not run: ${reason}. Neither the Claude CLI nor Codex was found. The worker was told not to resend; Camp re-runs the review once an engine is available, or review the table by hand.`);
       }
       deps.ledger({ kind: 'design-review', card: cardId, state: 'failed', reason, noEngine: true, loud: true });
       return;
     }
-    noEngineNotified.delete(cardId);
     if (!out?.ok || !parsed || !parsed.text || parsed.noBlock) {
       const reason = error || (out ? `the reviewer ended without a review${parsed?.noBlock ? ' (no findings block)' : ''}: ${out.stdout.slice(0, 200)}` : 'the reviewer did not run');
       deps.patchCard(cardId, { designReview: { ...dr, state: 'failed', at, reason } });
@@ -131,7 +139,7 @@ export function createDesignReview(deps: DesignReviewDeps) {
     const blocking = blockingItems.filter((i) => !deferred(i)).map((i) => i.text);
     const shown = blockingItems.filter((i) => !deferred(i)).map((i) => (i.scenario ? `${i.text} (scenario: ${i.scenario})` : i.text));
     const toFollow = blockingItems.filter(deferred).map((i) => i.text);
-    const followUp = toFollow.length ? fileFollowUp(cardId, toFollow) : undefined;
+    const followUp = toFollow.length ? leftovers(cardId, cur, round, toFollow) : undefined;
     const withFollow = followUp ? { followUp } : {};
     if (blocking.length && round >= DESIGN_REVIEW_ROUND_CAP) {
       deps.patchCard(cardId, { designReview: { ...dr, state: 'blocking', at, findings: blocking, ...withFollow, held: true } });
@@ -142,7 +150,7 @@ export function createDesignReview(deps: DesignReviewDeps) {
     if (blocking.length) {
       deps.patchCard(cardId, { designReview: { ...dr, state: 'blocking', at, findings: blocking, ...withFollow } });
       const subject = `Design review: ${cardId} needs changes`;
-      const body = `Camp's design review found gaps in the design table of ${cardId}. Fix the table in the brief (briefAppend a revised State | Path | Test table), then send the design stepDone again:\n${shown.slice(0, FINDINGS_SHOWN).map((t, i) => `${i + 1}. ${t}`).join('\n')}${followUp ? `\nFindings outside this card's scope went to follow-up card ${followUp}; add no rows for them.` : ''}`;
+      const body = `Camp's design review found gaps in the design table of ${cardId}. Fix the table in the brief (briefAppend a revised State | Path | Test table), then send the design stepDone again:\n${shown.slice(0, FINDINGS_SHOWN).map((t, i) => `${i + 1}. ${t}`).join('\n')}${followUp ? `\nFindings outside this card's scope ${followUp === BRIEF_LEFTOVERS ? 'went to your brief as a tests-step requirement' : `went to follow-up card ${followUp}`}; add no rows for them.` : ''}`;
       const sent = deps.sendBack(cardId, assignee, subject, body);
       if (!sent.ok) {
         deps.patchCard(cardId, { designReview: { ...dr, state: 'blocking', at, findings: blocking, ...withFollow, reason: `send-back refused: ${sent.reason ?? 'unknown'}` } });
@@ -162,6 +170,23 @@ export function createDesignReview(deps: DesignReviewDeps) {
     const after = deps.card(cardId) ?? { ...before, stepsDone };
     const to = currentStep(after);
     if (to.number !== from.number) await deps.advance(assignee, cardId, from, to);
+  }
+
+  /** Card 1326: leftover findings of a card whose tests step has not run go on its own brief as a tests-step
+   *  requirement (once per round) and its assignee is mailed; only a card past its tests step gets a follow-up card.
+   *  Returns BRIEF_LEFTOVERS, the follow-up card's id, or undefined when filing was refused. */
+  function leftovers(cardId: string, cur: Raw, round: number, findings: string[]): string | undefined {
+    if (testsStepPast(cur)) return fileFollowUp(cardId, findings);
+    const mark = `Design review round ${round} leftovers`;
+    const brief = typeof cur.brief === 'string' ? cur.brief : '';
+    if (!brief.includes(`## ${mark}`)) {
+      const entry = `## ${mark} (tests-step requirement)\nCamp's design review round ${round} found these gaps outside its fix's scope or new after round ${DESIGN_NEW_SCOPE_LAST_ROUND}. Cover each with a test in the tests step; add no design rows for them:\n${findings.map((t, i) => `${i + 1}. ${t}`).join('\n')}`;
+      deps.patchCard(cardId, { brief: `${brief}${brief ? '\n\n' : ''}${entry}` });
+      const assignee = String(cur.assignee ?? '');
+      if (assignee) deps.tell(assignee, cardId, `Design review of ${cardId} left ${findings.length} finding(s) outside the design's scope. They are now in your brief under "${mark}" as a tests-step requirement; no follow-up card was filed.`, `Design review leftovers for ${cardId}`);
+      deps.ledger({ kind: 'design-review-leftovers-briefed', card: cardId, round, findings: findings.length });
+    }
+    return BRIEF_LEFTOVERS;
   }
 
   /** The follow-up card's id, or undefined when filing was refused (the Boss then gets the findings). */

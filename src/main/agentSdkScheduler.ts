@@ -674,7 +674,7 @@ export function sdkAgentSpawnDeps(scheduler: Pick<AgentSdkScheduler, 'isRunning'
 export function routeSdkAgentSpawn(agentId: string, d: SdkAgentSpawnDeps): { ok: false; error: string } {
   if (!d.logged.has(agentId)) {
     try {
-      d.log({ kind: 'spawn-refused', agentId, reason: 'agent runs headless on the agent-sdk engine (no PTY); routed to the SDK scheduler, logged once per app run' });
+      d.log({ kind: 'spawn-refused', agentId, routing: true, reason: 'agent runs headless on the agent-sdk engine (no PTY); routed to the SDK scheduler, logged once per app run' });
       d.logged.add(agentId);
     } catch {
       // The row was not written, so the next refused spawn tries again. The beat below still starts.

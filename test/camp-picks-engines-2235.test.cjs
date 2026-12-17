@@ -7,7 +7,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 
-const { defaultEnginesForKind, KIND_ENGINES, ENGINE_FULL_PERCENT } = loadTs('src/main/engineChoice.ts');
+const { defaultEnginesForKind, spawnRequestEngines, KIND_ENGINES, ENGINE_FULL_PERCENT } = loadTs('src/main/engineChoice.ts');
 const { engineLedgerAsk } = loadTs('src/main/engineLedger.ts');
 const { ENGINE_LEDGER_REVIEW_MISSION } = loadTs('src/main/config.ts');
 
@@ -31,6 +31,20 @@ test('code, research, writing, design, neural-net, coverage and unknown kinds ne
     assert.deepEqual(e, ['claude', 'agy-claude', 'agy'], String(k));
     assert.equal(e.includes('codex'), false);
   }
+});
+
+test('a hard card bypasses the kind defaults; a plain request gets them', () => {
+  assert.deepEqual(spawnRequestEngines({ hard: false, kind: 'splat' }), defaultEnginesForKind('splat'));
+  assert.deepEqual(spawnRequestEngines({ hard: false }), defaultEnginesForKind('code'));
+  assert.equal(spawnRequestEngines({ hard: true, kind: 'splat' }), undefined);
+  assert.equal(spawnRequestEngines({ hard: true }), undefined);
+});
+
+test('a named engine list, command or provider beats the kind defaults', () => {
+  assert.equal(spawnRequestEngines({ hard: false, engines: [], kind: 'splat' }), undefined);
+  assert.equal(spawnRequestEngines({ hard: false, engines: ['claude'] }), undefined);
+  assert.equal(spawnRequestEngines({ hard: false, command: 'claude' }), undefined);
+  assert.equal(spawnRequestEngines({ hard: false, provider: 'codex' }), undefined);
 });
 
 test('art kinds keep the codex-first walk', () => {

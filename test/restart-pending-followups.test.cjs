@@ -141,11 +141,10 @@ test('f4: the restart precheck refuses no embedded SHA and no rollback image, as
   assert.match(campRestartPrecheck(f.opts).error, /rollback/i);
 });
 
-test('f4: setting the switch runs the restart precheck before it holds any work', async () => {
+test('f4: setting the shutdown switch no longer runs the restart precheck; restart_camp still does', async () => {
   const src = indexSource();
   const set = body(src, 'function setRestartPending(');
-  assert.match(set, /campRestartPrecheck\(/);
-  assert.ok(set.indexOf('campRestartPrecheck(') < set.indexOf('restartPending.set('), 'refused before the hold, not after');
+  assert.doesNotMatch(set, /campRestartPrecheck\(/);
   assert.match(body(read('src/main/campRestart.ts'), '  async request(', '\n  }\n'), /campRestartPrecheck\(/, 'one check for both paths');
 });
 
@@ -153,7 +152,7 @@ test('f4: setting the switch runs the restart precheck before it holds any work'
 
 test('f5d: the banner names who holds a tool call, a merge or an autobuild', (t) => {
   const h = switchHarness(t);
-  h.sw.set('chief', [], { working: [], inToolCall: ['squirt'], maintenance: ['A merge by charm is in progress.'] });
+  h.sw.set('chief', [], { working: [], inToolCall: ['squirt'], maintenance: ['A merge by charm is in progress.'] }, 'shutdown');
   const lines = restartPendingLines(h.sw.state()).join('\n');
   assert.match(lines, /squirt/);
   assert.match(lines, /charm/);
@@ -192,17 +191,17 @@ test('f6: the switch never restarts while any agent works, whatever else is idle
     floorWork({ ...base, live: [{ agentId: 'chief', idle: false }], tasks: [], inToolCall: [{ agentId: 'chief' }] }),
     { ...floorWork({ ...base, live: [], tasks: [], inToolCall: [] }), maintenance: maintenanceReasons({ mergesBy: [], autobuild: null, spawning: ['bulba'], wrapUp: false }) }
   ];
-  h.sw.set('chief', [], states[0]);
+  h.sw.set('chief', [], states[0], 'shutdown');
   for (const s of states) assert.equal(h.sw.check(s), false, JSON.stringify(s));
   assert.deepEqual(h.fired, [], 'never fired over a working agent');
   assert.equal(h.sw.check(floorWork({ ...base, live: [{ agentId: 'bulba', idle: true }], tasks: [card('b1', 'blocked', 'bulba')], inToolCall: [] })), true);
 });
 
-test('f6: the switch restarts through restart_camp\'s own blockers, never with force', () => {
+test('f6: the switch shuts down through the shutdown path, never restarts and never with force', () => {
   const src = indexSource();
-  const fire = /fire: \(by, kind\) => (.+)\n/.exec(body(src, 'restartPending = new RestartPending({', '\n});'))?.[1] ?? '';
-  assert.match(fire, /restartCampNow\(/);
-  assert.doesNotMatch(fire, /force/);
+  const fire = /fire: \(by[^)]*\) => (.+)\n/.exec(body(src, 'restartPending = new RestartPending({', '\n});'))?.[1] ?? '';
+  assert.match(fire, /shutdownCampNow\(/);
+  assert.doesNotMatch(fire, /restartCampNow\(|force/);
 });
 
 test('f6: tool calls are tracked live from the hook stream', async (t) => {
@@ -239,7 +238,7 @@ test('f6: an aborted restart after wrap-up clears the switch and releases the he
   assert.match(finish, /finishCampShutdown\(/);
   assert.match(finish, /restartPending\.cancel\('harness', 'restart aborted'\)/);
   const h = switchHarness(t);
-  h.sw.set('chief', [], idleWork());
+  h.sw.set('chief', [], idleWork(), 'shutdown');
   assert.deepEqual(h.fired, ['chief'], 'wrap-up started');
   assert.equal(h.sw.cancel('harness', 'restart aborted'), true);
   assert.equal(h.sw.isOn(), false);

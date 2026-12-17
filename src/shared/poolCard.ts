@@ -44,11 +44,12 @@ export function poolWorkError(card: PoolCard, closing = false): string | undefin
   if (!poolKinds(card).length) return 'Pool cards require generic code, research or neural-net across all steps.';
   // approvalRequired and needs do not keep a card out of the pool (card 1838): approvalRequired only holds the
   // merge for Lime, and needs are matched to a worker's capability list. A branch someone already owns
-  // (approveAction, reviewPassed) and host lists (netAllow) stay a manual choice.
+  // (approveAction, reviewPassed) stays a manual choice. A netAllow list follows the card (card 1170): jailAllow reads
+  // it from the doing card's assignee, so the claiming worker gets exactly that list and no default widens.
   if (!closing && (card.approveAction || card.reviewPassed ||
       (card.needs != null && !Array.isArray(card.needs)) ||
-      (card.netAllow != null && (!Array.isArray(card.netAllow) || card.netAllow.length)))) {
-    return 'Cards with an approve action, a passed review or a network allow list need manual assignment.';
+      (card.netAllow != null && !Array.isArray(card.netAllow)))) {
+    return 'Cards with an approve action, a passed review or a malformed network allow list need manual assignment.';
   }
 }
 

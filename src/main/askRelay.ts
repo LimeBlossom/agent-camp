@@ -10,7 +10,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { answerOpenAsks } from '../shared/taskLedger';
 import { approveAsked } from '../shared/approveAsked';
-import { classifyApproveAnswer } from './approvedMerge';
+import { classifyApproveAnswer, classifyAskAnswer } from './approvedMerge';
 import { readArchive } from '../shared/doneArchiveRead';
 
 export const ASK_ANSWERS_DIR = 'ask-answers';
@@ -18,11 +18,13 @@ export const ASK_ANSWERS_DIR = 'ask-answers';
 export const RELAY_VIA = 'camp-propose';
 /** Provenance on an answer Lime gave in the Boss chat, recorded by the Boss. */
 export const BOSS_CHAT_VIA = 'boss-chat';
-export type RelayVia = typeof RELAY_VIA | typeof BOSS_CHAT_VIA;
-const toVia = (v: unknown): RelayVia => (v === BOSS_CHAT_VIA ? BOSS_CHAT_VIA : RELAY_VIA);
+/** Provenance when the Boss records Lime's approving words against an ask that was already answered. */
+export const BOSS_RECORDED_VIA = 'boss-recorded';
+export type RelayVia = typeof RELAY_VIA | typeof BOSS_CHAT_VIA | typeof BOSS_RECORDED_VIA;
+const toVia = (v: unknown): RelayVia => (v === BOSS_CHAT_VIA || v === BOSS_RECORDED_VIA ? v : RELAY_VIA);
 
 type Raw = Record<string, unknown>;
-interface QA { q: string; a?: unknown; dismissedAt?: unknown; askedAt?: unknown; [k: string]: unknown }
+interface QA { q: string; a?: unknown; dismissedAt?: unknown; askedAt?: unknown; approves?: unknown; [k: string]: unknown }
 
 export interface OpenAsk { cardId: string; title: string; status: string; assignee: string; question: string; askedAt?: string }
 
@@ -31,7 +33,7 @@ export interface RelayedAnswer { cardId: string; q: string; answer: string; via:
 
 export interface ApplyDeps {
   tasks: () => unknown;
-  patchTask: (id: string, patch: { humanQA: unknown[] }) => boolean;
+  patchTask: (id: string, patch: { humanQA: unknown[]; [k: string]: unknown }) => boolean;
   routeAnswer: (id: string, q: string, a: string) => void;
   /** A queued answer that can no longer land (its question was answered, dismissed or replaced). */
   reject: (relay: RelayedAnswer, reason: string) => void;
@@ -54,10 +56,20 @@ function archivedCard(hiveRoot: string, id: string): Raw | undefined {
   return readArchive(hiveRoot).get(id);
 }
 
+/** The card's latest answered, undismissed entry: where a boss-recorded approval lands. */
+function lastAnswered(card: Raw): QA | undefined {
+  const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
+  for (let i = qa.length - 1; i >= 0; i--) {
+    const e = qa[i];
+    if (isRaw(e) && typeof e.q === 'string' && e.a && !e.dismissedAt) return e as QA;
+  }
+  return undefined;
+}
+
 const isOpenEntry = (e: unknown): e is QA => isRaw(e) && typeof e.q === 'string' && !e.a && !e.dismissedAt;
 
 /** The ASK ME definition (TasksKanban.openQuestion): the latest entry neither answered nor dismissed. */
-function openQuestion(card: Raw): QA | undefined {
+export function openQuestion(card: Raw): QA | undefined {
   const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
   for (let i = qa.length - 1; i >= 0; i--) {
     if (isOpenEntry(qa[i])) return qa[i] as QA;
@@ -105,8 +117,10 @@ export function writeAskAnswer(
     const target = openAt(card, askedAt);
     if (!target) return { ok: false, error: `card ${cardId} has no open ASK ME asked at ${askedAt} (list_open_asks shows the askedAt of each open ask)` };
   }
-  const open = askedAt ? openAt(card, askedAt) : openQuestion(card);
-  if (!open) return { ok: false, error: `card ${cardId} has no open ASK ME` };
+  const recorded = via === BOSS_RECORDED_VIA;
+  const open = recorded ? lastAnswered(card) : askedAt ? openAt(card, askedAt) : openQuestion(card);
+  if (!open) return { ok: false, error: recorded ? `card ${cardId} has no answered ASK ME to record against` : `card ${cardId} has no open ASK ME` };
+  if (recorded && classifyAskAnswer(open, answer) !== 'approve') return { ok: false, error: 'those words do not approve the merge: record one whole approve word from Lime (good, yes, ok, fine, it\'s fine, looks good, lgtm, ship it, ...) and put the rest of Lime\'s reply in your own note' };
   if (via === BOSS_CHAT_VIA && !approveAsked(card, open.q) && classifyApproveAnswer(answer) === 'approve') {
     return { ok: false, error: `card ${cardId}: its open ASK ME is not an approve or tokens ask, so an approval word records nothing; answer with the choice or text the question asked for` };
   }
@@ -141,6 +155,27 @@ export function applyAskAnswers(hiveRoot: string, deps: ApplyDeps): number {
       continue;
     }
     const card = cardsOf(deps.tasks()).find((t) => t.id === relay.cardId) ?? archivedCard(hiveRoot, relay.cardId);
+    if (relay.via === BOSS_RECORDED_VIA) {
+      const answered = card && lastAnswered(card);
+      if (!card || !answered || answered.q !== relay.q || classifyAskAnswer(answered, relay.answer) !== 'approve') {
+        deps.reject(relay, 'the ask it was recorded against is gone or its words do not approve');
+        moveTo(dir, '.failed', f);
+        continue;
+      }
+      // Deduped on (ask, head): a repeat recorded call for the same merge head neither re-appends nor re-routes.
+      const head = (isRaw(card.approveAction) ? card.approveAction : isRaw(card.spentApproveAction) ? card.spentApproveAction : undefined)?.head;
+      const prior = Array.isArray(answered.recordedApprovals) ? answered.recordedApprovals as { head?: unknown }[] : [];
+      if (prior.some((p) => isRaw(p) && p.head === head)) { moveTo(dir, '.done', f); continue; }
+      const qa = (card.humanQA as QA[]).map((e) => e === answered ? { ...e, recordedApprovals: [...prior, { a: relay.answer, via: BOSS_RECORDED_VIA, head, recordedAt: new Date().toISOString() }] } : e);
+      // A merge ask a change request already spent has no approveAction left: restore it so the routed approval merges and records limeApproval.
+      const spent = isRaw(card.spentApproveAction) && card.spentApproveAction.q === relay.q ? card.spentApproveAction : undefined;
+      const restore = spent && !isRaw(card.approveAction) ? { approveAction: spent, spentApproveAction: undefined } : {};
+      if (!deps.patchTask(relay.cardId, { humanQA: qa, ...restore })) continue;
+      moveTo(dir, '.done', f);
+      deps.routeAnswer(relay.cardId, relay.q, relay.answer);
+      applied++;
+      continue;
+    }
     const open = card && (relay.askedAt ? openAt(card, relay.askedAt) : openQuestion(card));
     // Re-located by text, as the phone and desktop do, so an answer never lands on a question swapped in since it was queued.
     if (!card || !open || open.q !== relay.q) {
@@ -167,7 +202,7 @@ export function applyAskAnswers(hiveRoot: string, deps: ApplyDeps): number {
 
 /** The Boss's notice for a queued answer that could not land. */
 export function rejectionMail(relay: RelayedAnswer, reason: string): { subject: string; body: string } {
-  const from = relay.via === BOSS_CHAT_VIA
+  const from = relay.via === BOSS_CHAT_VIA || relay.via === BOSS_RECORDED_VIA
     ? `You recorded Lime's chat answer with answer_ask`
     : `A session outside the hive (${relay.source || 'unknown folder'}) relayed Lime's answer through camp-propose answer_ask`;
   return {

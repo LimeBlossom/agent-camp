@@ -174,3 +174,25 @@ export function siblingRoots(roots: readonly string[], source: string): string[]
 export function isRemoteImage(src: string | undefined): boolean {
   return typeof src === 'string' && /^https?:\/\//i.test(src) && isImagePath(src.split('#')[0].split('?')[0]);
 }
+
+/** Turns each known card id in an ask into a `card:` link so Lime can open what the ask names.
+ *  Skips text already inside a link, backticks or a URL; longest ids first so one id never splits another. */
+export function linkCardIds(md: string, ids: string[]): string {
+  const esc = [...new Set(ids)].filter((id) => id.length >= 4).sort((a, b) => b.length - a.length)
+    .map((id) => id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  if (!esc.length) return md;
+  const re = new RegExp(`(\\[[^\\]]*\\]\\([^)]*\\)|\`[^\`]*\`|https?://\\S+)|(?<![\\w-])(${esc.join('|')})(?![\\w-])`, 'g');
+  const link = (s: string) => s.replace(re, (m, skip, id) => (skip ? m : `[${id}](card:${id})`));
+  // Fenced blocks (``` or ~~~) are content: copy them through untouched.
+  let fence: string | null = null;
+  const out: string[] = [], text: string[] = [];
+  const flush = () => { if (text.length) { out.push(link(text.join('\n'))); text.length = 0; } };
+  for (const line of md.split('\n')) {
+    const run = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (fence === null && run) { flush(); fence = run; out.push(line); }
+    else if (fence !== null) { out.push(line); if (run && run[0] === fence[0] && run.length >= fence.length && line.trim() === run) fence = null; }
+    else text.push(line);
+  }
+  flush();
+  return out.join('\n');
+}

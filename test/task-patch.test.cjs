@@ -177,7 +177,7 @@ test('the done park requires a brief; Boss closing card keeps it', () => {
     doneAutoBlock: true
   });
   assert.equal(ok1.ok, true);
-  assert.deepEqual(ok1.patch.review, { requestedAt: 'x' });
+  assert.deepEqual(ok1.patch.review, { by: 'camp-route', cause: 'done-auto-block', requestedAt: 'x' });
   assert.equal(ok1.patch.brief, 'What was done: tested ok');
 
   // The harness's done park with existing brief on card is accepted

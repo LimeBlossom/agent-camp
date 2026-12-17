@@ -69,6 +69,12 @@ export class CampBuildQueue {
     return { state: 'idle' };
   }
 
+  /** The tip killed at the bound and waiting for its single retry; a restart now would drop that retry. */
+  retryWait(now = Date.now()): { sha: string; ageMs: number } | undefined {
+    if (!this.retry || this.retry.sha !== this.pending?.sha) return undefined;
+    return { sha: this.retry.sha, ageMs: Math.max(0, now - this.retry.since) };
+  }
+
   async poll(now = Date.now()): Promise<void> {
     if (this.polling) {
       await this.cancelStaleBuild();
@@ -216,4 +222,19 @@ export class CampBuildQueue {
     }
     return join(installDir, 'builds', `PokeCamp-${sha}.AppImage`);
   }
+}
+
+/** What the autobuild holds against a restart: a build in flight or a killed build waiting to retry (both Camp's
+ *  queue), else the build lock held outside Camp. */
+export function autobuildBlocker(
+  queue: Pick<CampBuildQueue, 'status' | 'retryWait'> | undefined,
+  locked: () => boolean,
+  now = Date.now()
+): { autobuild: 'queue' | 'lock' | null; autobuildDetail?: string } {
+  const seconds = (ms: number | undefined): number => Math.round((ms ?? 0) / 1000);
+  const built = queue?.status(now);
+  if (built?.state === 'building' && built.sha) return { autobuild: 'queue', autobuildDetail: `${built.sha.slice(0, 8)} building for ${seconds(built.ageMs)}s` };
+  const wait = queue?.retryWait(now);
+  if (wait) return { autobuild: 'queue', autobuildDetail: `${wait.sha.slice(0, 8)} waiting to retry for ${seconds(wait.ageMs)}s` };
+  return { autobuild: locked() ? 'lock' : null };
 }

@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-process because it runs the real python display helper and real process groups to prove a restarted Camp reuses the handed-off display.
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 // Card task-20261208230940-2484 (leftovers of 2417): the quit-time handoff of a private display whose

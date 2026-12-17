@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-process because adoption keys on a live process group's /proc identity and a Camp pid that really died, which only a real child gives.
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 // Card task-20261208164242-2417 (restart stage 1a), step 3: Unity runs do not hold a Camp restart.

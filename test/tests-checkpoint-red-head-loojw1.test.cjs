@@ -59,6 +59,7 @@ test('the checkpoint restarts for implement on a red head that touches src', asy
   const s = { settled: [], fresh: [], ledger: [] };
   const { deps } = fixDeps(SRC_AND_TEST, { red: true, files: TEST_ONLY, output: 'fail 1' });
   const cp = createTestsCheckpoint({
+    turnsHeld: () => false,
     agent: () => ({ name: 'Charmander', live: true, role: 'worker' }),
     card: () => ({ id: 'c1', assignee: 'charmander', steps: [{ title: 'tests', kind: 'code' }, { title: 'implement', kind: 'code' }] }),
     writeHandoff: async () => {},

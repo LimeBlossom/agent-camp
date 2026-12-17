@@ -122,7 +122,7 @@ test('a worker note with the phrase and no brief is not refused for a brief (it 
 test('the typed done auto-block sets review with the waiting note', () => {
   const r = plan([card('doing', { startedAt: 'y', brief: 'b' })], { id: 'a', notesAppend: mergeNote.MERGE_WAIT_NOTE }, 'w1', false, { doneAutoBlock: true });
   assert.equal(r.ok, true);
-  assert.deepEqual(r.patch.review, { requestedAt: 'x' });
+  assert.deepEqual(r.patch.review, { by: 'camp-route', cause: 'done-auto-block', requestedAt: 'x' });
 });
 
 // ---- 3. Readers use typed review state -------------------------------------------------------------------

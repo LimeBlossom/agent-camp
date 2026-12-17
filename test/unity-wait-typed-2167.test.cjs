@@ -1,4 +1,5 @@
 'use strict';
+// Unity itself is a scripted fake child (no fork); HiveManager and the broker's request files stay on a real temp dir because the card records they assert are the system under test.
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 /**
@@ -13,6 +14,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { fakeBrokerIo } = require('../test-support/fake-broker-io.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -76,10 +78,10 @@ async function setup(t, cards) {
   await hive.ensureAgent({ id: 'a1', name: 'Charmander', role: 'worker', provider: 'claude', cwd: ws });
   hive.writeTasks(cards);
   const bwrap = path.join(home, 'bwrap');
-  fs.writeFileSync(bwrap, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+  fs.writeFileSync(bwrap, '', { mode: 0o755 });
   const bin = path.join(home, 'Editor', '6000.3.11f1', 'Editor', 'Unity');
   fs.mkdirSync(path.dirname(bin), { recursive: true });
-  fs.writeFileSync(bin, '#!/bin/sh\necho "fake unity" > "$6"\nexit 0\n', { mode: 0o755 });
+  fs.writeFileSync(bin, '', { mode: 0o755 });
   const broker = new UnityBroker(withFixedMemory({
     hiveRoot: () => hive.root(),
     agent: (id) => (id === 'a1' ? { unity: true, cwd: ws, extraDirs: [] } : null),
@@ -89,6 +91,8 @@ async function setup(t, cards) {
     jobResult: (agentId, cardId, entry, move) => hive.recordJobResult({ agentId, cardId, entry, move }),
     editorRoot: () => path.join(home, 'Editor'), bwrapPath: bwrap, home: path.join(home, 'userhome'),
     killGraceSec: 1, agentCooldownSec: () => 0, unityProcesses: () => [],
+    io: fakeBrokerIo({ onSpawn: (child) => setImmediate(() => child.emit('exit', 0, null)) }).io,
+    wrapUnityScope: (unit, gaming, file, args) => ({ file, args, scoped: false }),
     startDisplay: async () => ({ display: 42, socket: '/nonexistent/X42', stop: async () => {} })
   }));
   const queue = (name, body) => {

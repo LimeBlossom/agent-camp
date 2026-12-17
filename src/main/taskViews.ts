@@ -27,7 +27,7 @@ const ANSWER_MAX = 200;
 
 /** The body of one agent's my-tasks.md: its open cards in work order (the Boss's lists
  *  every open card on the floor), each with priority and any undone dependency. */
-export function renderTaskView(o: { tasks: readonly TaskViewCard[]; agentId: string; isBoss: boolean; tasksPath: string; judged?: ReadonlySet<string>; nowMs?: number }): string {
+export function renderTaskView(o: { tasks: readonly TaskViewCard[]; agentId: string; isBoss: boolean; tasksPath: string; judged?: ReadonlySet<string> }): string {
   const { tasks, isBoss } = o;
   const open = tasks.filter((t) => OPEN.has(String(t.status)) && !isBacklogged(t) && (isBoss || t.assignee === o.agentId));
   const one = (t: TaskViewCard): string => {
@@ -59,4 +59,32 @@ export function renderTaskView(o: { tasks: readonly TaskViewCard[]; agentId: str
   const done = isBoss ? 0 : tasks.filter((t) => t.assignee === o.agentId && t.status === 'done').length;
   return head + (open.length ? sortOpenCards(open, tasks).map(one).join('\n') : '_None open._')
     + (done ? `\n\n${done} done card(s) not listed.` : '') + '\n';
+}
+
+/** Why a card waits on the Boss's decision, or null when it does not: a boss-triage hold, a dead holder's
+ *  dirty worktree only the Boss can keep or discard, or a blocked card with no recorded wait. */
+function waitsOnBoss(t: TaskViewCard, tasks: readonly TaskViewCard[]): string | null {
+  const waits = computeWaitingOn(t, tasks);
+  const hold = waits.find((w) => w.kind === 'boss-triage');
+  if (hold) return `boss-triage: ${hold.kind === 'boss-triage' && hold.reason ? squash(hold.reason) : 'no reason recorded'}`;
+  const dirty = waits.find((w) => w.kind === 'dirty-worktree' && w.mustAct === 'boss');
+  if (dirty) return waitLabel(dirty);
+  if ((t.status === 'blocked' || isCardBlocked(t, tasks)) && waits.length === 0) return 'blocked, no wait';
+  return null;
+}
+
+/** The Boss's boss-tasks.md: cards in progress and cards waiting on a Boss decision, headlines only (card 881).
+ *  my-tasks.md stays the whole floor for Pichu; this is what the Decider re-reads after a compaction. */
+export function renderBossDecisionView(o: { tasks: readonly TaskViewCard[]; tasksPath: string }): string {
+  const { tasks } = o;
+  const open = tasks.filter((t) => OPEN.has(String(t.status)) && !isBacklogged(t));
+  const owner = (t: TaskViewCard): string => t.assignee || (t.assignment === 'pool' ? 'Pool' : 'unassigned');
+  const line = (t: TaskViewCard, why: string): string =>
+    `- \`${t.id}\` ${why}${t.project ? ` [${t.project}]` : ''} @${owner(t)}: ${cut(squash(t.title ?? ''), DESCRIPTION_MAX)} [${priorityLevel(t.priority)}]`;
+  const waiting = open.flatMap((t) => { const why = waitsOnBoss(t, tasks); return why ? [line(t, why)] : []; });
+  const doing = open.filter((t) => t.status === 'doing' && !waitsOnBoss(t, tasks)).map((t) => line(t, 'doing'));
+  const head = `# Cards for the Decider\n\n_Written by the harness from tasks.json; do not edit. Cards waiting on your decision, then cards in progress. Every other open card is Pichu's and is in my-tasks.md. Read one card with \`hive-card <id>\` (whole JSON in ${o.tasksPath})._\n\n`;
+  const section = (title: string, rows: string[]): string => `## ${title}\n\n${rows.length ? rows.join('\n') : '_None._'}\n`;
+  if (!waiting.length && !doing.length) return `${head}_Nothing waits on you._\n`;
+  return `${head}${section('Waiting on you', waiting)}\n${section('In progress', doing)}`;
 }

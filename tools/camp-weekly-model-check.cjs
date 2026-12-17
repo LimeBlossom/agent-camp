@@ -338,7 +338,14 @@ async function runWeekly({ mode, root, stateDir, now = new Date(), catalog, list
     if (!job.updates.length) { finish(job); return; }
     writeJson(pendingFile, job);
   }
-  send('camp-weekly-cli-restart-' + week, { to: 'harness', act: 'restart-camp', body: { when: 'idle' } });
+  // A refused restart leaves pending.json behind once the harness has filed the
+  // message, so each later scan this week sends a fresh one until boot applies it.
+  const restartId = tries => 'camp-weekly-cli-restart-' + week + (tries > 1 ? '-' + tries : '');
+  const tries = job.restartTries ?? 0;
+  if (tries && fs.existsSync(join(outbox, restartId(tries) + '.json'))) return;
+  job.restartTries = tries + 1;
+  writeJson(pendingFile, job);
+  send(restartId(job.restartTries), { to: 'harness', act: 'restart-camp', body: { when: 'now' } });
 }
 
 if (require.main === module) {

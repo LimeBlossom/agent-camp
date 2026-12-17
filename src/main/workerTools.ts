@@ -6,15 +6,18 @@
  */
 
 import * as fs from 'node:fs';
+import { INTEGRATION_BRANCH } from './harnessFfMerge';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { TESTS_READY_EVIDENCE_MAX_CHARS, TOKENS_SHAPE, tokensError } from '../shared/closeFields';
 import { WORKER_WAIT_FORMS, workerWaitShapeError } from '../shared/waitingOn';
 import { branchCarries } from './cardClone';
 import { isReviewerRole } from '../shared/reviewReport';
+import { FRICTION_ACT } from './friction';
 import { reviewVerdictsRequest, scorecardFindingIds } from './reviewVerdicts';
 import { projectEntry } from './projects';
 import { swapScreenshots } from './screenshotSwap';
+import { isMountLink } from './mountLinks';
 import { awaitQueuedEdit, sendMsg, type McpToolDefinition, type McpToolResponse } from './campTools';
 
 /** The one address a worker's done goes to. */
@@ -22,14 +25,14 @@ const BOSS_ADDRESS = 'boss';
 const SUBJECT_MAX_CHARS = 100;
 const GIT_TIMEOUT_MS = 60_000;
 
-export const WORKER_PATCH_FIELDS = ['id', 'status', 'notesAppend', 'brief', 'briefAppend', 'result', 'escalate', 'stepDone', 'tokens', 'waitingOn'] as const;
+export const WORKER_PATCH_FIELDS = ['id', 'status', 'notesAppend', 'brief', 'briefAppend', 'result', 'escalate', 'stepDone', 'tokens', 'waitingOn', 'symptomCheck', 'cannotReproduce'] as const;
 /** A worker only ever moves its own card to doing; done is the Boss's. */
 const WORKER_STATUSES = ['doing'];
 
 export const WORKER_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'finish_card',
-    description: 'Finish your card in one call: commits the named paths (and anything already staged), writes your brief, sends the done (with the tests-ready handoff when uncovered is given) to the Boss and files the card\'s inbox notices. Refuses, writing nothing, when the tree has dirty files outside paths and the staged set (the list comes back), or when brief or summary is empty. Returns one line: what landed, or the first thing that failed. Never pushes: Camp merges and pushes.',
+    description: 'Finish your card in one call: commits the named paths (and anything already staged), writes your brief, sends the done (with the tests-ready handoff when uncovered is given) to the Boss and files the card\'s inbox notices. Refuses, writing nothing, when the tree has dirty files outside paths and the staged set (the list comes back), or when brief or summary is empty. Returns one line: what landed, or the first thing that failed. Never pushes: Camp merges and pushes. tokens (Token cost) ride on the done when your diff adds or removes session starts, wakes, mails or nudges.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -59,6 +62,8 @@ export const WORKER_MCP_TOOLS: McpToolDefinition[] = [
         brief: { type: 'string', description: 'Handoff brief' },
         briefAppend: { type: 'string', description: 'Append a brief line' },
         result: { type: 'string', description: 'Outcome summary' },
+        symptomCheck: { type: 'object', description: 'Fix card proof: {command, parentSha, branchSha, parentOutput, branchOutput (verbatim), branchExit, symptom + fixed, or metric {name, parent, branch, better}}' },
+        cannotReproduce: { type: 'object', description: 'Fix card: the symptom does not show on the parent', properties: { reason: { type: 'string' } }, required: ['reason'] },
         escalate: { type: 'object', description: 'Your model cannot handle the card: the next fresh session starts one tier up', properties: { reason: { type: 'string' } }, required: ['reason'] },
         stepDone: { type: 'object', description: 'Finish a step that is neither the tests step nor the last', properties: { step: { type: 'number' }, summary: { type: 'string' } }, required: ['step', 'summary'] },
         tokens: { type: 'object', description: TOKENS_SHAPE, properties: { net: { type: 'string', enum: ['lower', 'same', 'higher'] }, adds: { type: 'string' }, removes: { type: 'string' }, payer: { type: 'string' }, reason: { type: 'string' } }, required: ['net', 'adds', 'removes', 'payer', 'reason'] },
@@ -78,6 +83,19 @@ export const WORKER_MCP_TOOLS: McpToolDefinition[] = [
         body: { type: 'string' }
       },
       required: ['to', 'subject', 'body']
+    }
+  },
+  {
+    name: 'report_friction',
+    description: 'Record friction the harness cannot see (an instruction that contradicts a gate, a misleading tool) in the shared friction ledger; the Boss sees a pattern once it recurs. Refusals the harness sends you are recorded already: do not report them.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        card: { type: 'string', description: 'The card you hit it on' },
+        what: { type: 'string', description: 'What got in the way, one line' },
+        expected: { type: 'string', description: 'What you expected instead' }
+      },
+      required: ['card', 'what', 'expected']
     }
   },
   {
@@ -159,6 +177,8 @@ function ownCardError(ctx: WorkerToolContext, id: string): string | undefined {
   return undefined;
 }
 
+const INTEGRATION_BRANCHES: string[] = Object.values(INTEGRATION_BRANCH);
+
 /** The worktree finish_card works in: where the card's own branch (testsReady, else card.branch) is checked out, found from the
  *  session cwd's repo or the card's recorded worktree. The card's project repo (projects.json) is searched before the cwd's repo. A card naming no branch uses the cwd. A named branch checked out nowhere,
  *  or a named project with no usable projects.json entry, is refused, never answered with the cwd's head. */
@@ -173,7 +193,13 @@ function cardWorktree(ctx: WorkerToolContext, cardId: string): { cwd: string; er
     : repoPath && !fs.existsSync(repoPath) ? `project ${project}'s repo ${repoPath} does not exist`
     : repoPath && !git(repoPath, ['rev-parse', '--git-dir']).ok ? `project ${project}'s repo ${repoPath} is not a git repository` : undefined;
   if (lookupGap) return { cwd: ctx.cwd, error: `card ${cardId}: ${lookupGap}; fix its projects.json entry, then run finish_card again` };
-  if (!want) return { cwd: ctx.cwd };
+  if (!want) {
+    // No branch to check the cwd against: the integration branch or a detached head is certainly not the card's work.
+    const here = git(ctx.cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const on = here.ok ? here.out : '';
+    if (on === 'HEAD' || INTEGRATION_BRANCHES.includes(on)) return { cwd: ctx.cwd, error: `card ${cardId} names no branch and ${ctx.cwd} is ${on === 'HEAD' ? 'on a detached head' : `on ${on}`}, so its head is not the card's work; set the card's branch (patch_my_card) or run finish_card from the worktree holding the card's branch` };
+    return { cwd: ctx.cwd };
+  }
   // The card's own repos come first: a same-named branch in the session repo must not win.
   const recorded = str(card?.testsReady?.worktree);
   // The session repo is searched only when the card names neither a recorded worktree nor a project repo.
@@ -233,14 +259,14 @@ function git(cwd: string, args: string[]): { ok: boolean; out: string; raw: stri
 }
 
 /** Porcelain rows as repo-relative paths (a rename counts as its new path). */
-function dirtyPaths(cwd: string): string[] | undefined {
+export function dirtyPaths(cwd: string): string[] | undefined {
   const r = git(cwd, ['status', '--porcelain', '-z', '--untracked-files=all']);
   if (!r.ok) return undefined;
   const parts = r.raw.split('\0').filter(Boolean);
   const files: string[] = [];
   for (let i = 0; i < parts.length; i++) {
     const row = parts[i];
-    files.push(row.slice(3));
+    if (!(row.startsWith('?? ') && isMountLink(cwd, row.slice(3)))) files.push(row.slice(3));
     if (row[0] === 'R' || row[0] === 'C') i++;
   }
   return files;
@@ -406,7 +432,7 @@ export async function patchMyCard(args: Record<string, unknown>, ctx: WorkerTool
   if (own) return refuse(own);
   const body: Record<string, unknown> = { id };
   if (args.status !== undefined) {
-    if (typeof args.status !== 'string' || !WORKER_STATUSES.includes(args.status)) return refuse(`status must be one of ${WORKER_STATUSES.join(', ')}: only the Boss closes a card (finish_card sends your done)`);
+    if (typeof args.status !== 'string' || !WORKER_STATUSES.includes(args.status)) return refuse(`status must be one of ${WORKER_STATUSES.join(', ')}: Camp closes a card after review and merge (finish_card sends your done)`);
     body.status = args.status;
   }
   for (const k of ['notesAppend', 'brief', 'briefAppend', 'result'] as const) {
@@ -439,6 +465,7 @@ export async function patchMyCard(args: Record<string, unknown>, ctx: WorkerTool
     }
     body.waitingOn = args.waitingOn;
   }
+  for (const f of ['symptomCheck', 'cannotReproduce'] as const) if (args[f] !== undefined) body[f] = args[f];
   if (Object.keys(body).length === 1) return refuse('patch_my_card has nothing to change: give at least one field besides id');
   const payload = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body };
   const file = queue(ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox'), `patch-${id}`, payload);
@@ -451,6 +478,16 @@ export async function informTool(args: Record<string, unknown>, ctx: WorkerToolC
   const sent = sendMsg({ to: str(args.to) ?? '', act: 'inform', subject: str(args.subject) ?? '', body: str(args.body) ?? '', hiveRoot: ctx.hiveRoot, agentId: ctx.agentId, outboxDir });
   if (!sent.ok) return refuse(sent.error ?? 'inform refused');
   return asResponse(true, `queued inform to ${str(args.to)}`);
+}
+
+/** Card 3530: queue a friction report for the harness, which writes the ledger row. */
+export function reportFrictionTool(args: Record<string, unknown>, ctx: WorkerToolContext): McpToolResponse {
+  const what = str(args.what);
+  if (!what) return refuse('report_friction needs what: one line on what got in the way; nothing was queued');
+  const card = str(args.card) ?? '';
+  const expected = str(args.expected) ?? '';
+  queue(ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox'), 'friction', { to: 'harness', act: FRICTION_ACT, subject: `friction ${card}`.trim(), body: { card, what, expected } });
+  return asResponse(true, 'friction recorded for the harness ledger');
 }
 
 export async function reviewVerdictTool(args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
@@ -485,6 +522,7 @@ export async function handleWorkerToolCall(name: string, args: Record<string, un
       case 'patch_my_card': return await patchMyCard(args, ctx, opts);
       case 'inform': return await informTool(args, ctx, opts);
       case 'swap_screenshots': return swapOwn(args, ctx);
+      case 'report_friction': return reportFrictionTool(args, ctx);
       case 'review_verdict': return await reviewVerdictTool(args, ctx, opts);
       default: return refuse(`Unknown tool: ${name}`);
     }

@@ -13,6 +13,7 @@ function rig(cardState) {
   let release;
   const gate = new Promise((r) => { release = r; });
   const cp = createTestsCheckpoint({
+    turnsHeld: () => false,
     agent: () => ({ id: 'old', name: 'Old', isGod: false, role: 'Senior Software Developer', current: { provider: 'claude', model: 'm' }, walk: [], live: true }),
     card: () => cardState.card,
     writeHandoff: async (id) => { s.handoffs.push(id); },
@@ -31,7 +32,7 @@ for (const fixed of [true, false]) {
   for (const [name, mutate] of [
     ['reassigned', (c) => { c.card = { id: 'c1', assignee: 'new' }; }],
     ['replaced head', (c) => { c.card = { id: 'c1', assignee: 'old', testsReady: { head: 'ffff00001111' } }; }],
-    ['settled', (c) => { c.card = { id: 'c1', assignee: 'old', testsCheckpoint: { done: true } }; }],
+    ['settled', (c) => { c.card = { id: 'c1', assignee: 'old', testsReady: { head: READY.head }, testsCheckpoint: { state: 'done', assignee: 'old', head: READY.head } }; }],
     ['closed', (c) => { c.card = { id: 'c1', assignee: 'old', status: 'done' }; }]
   ]) {
     test(`a stale head result (${name}, fixed=${fixed}) settles, mails and restarts nothing`, async () => {

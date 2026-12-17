@@ -8,7 +8,7 @@ export { isDesignStep } from './cardSteps';
 export interface DesignRow { state: string; path: string; test: string }
 
 const HEADER = ['state', 'path', 'test'];
-/** A row's test name must be at least this long once normalised: a shorter one matches almost any test title. */
+/** A row's test name must be at least this long once trimmed and whitespace-collapsed (backticks stripped): a shorter one matches almost any test title. */
 export const MIN_TEST_NAME_LENGTH = 8;
 const SEPARATOR = /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?$/;
 
@@ -22,6 +22,22 @@ function cells(line: string): string[] {
 const norm = (s: string): string => s.replace(/\s+/g, ' ').trim().toLowerCase();
 
 const unquote = (s: string): string => s.replace(/`/g, '').trim();
+
+const ONE_TITLE_RULE = 'one literal test title per row, in backticks; put notes in the Path cell; one row per generated test';
+
+/** Why a Test cell cannot be a literal title: wrapped in quotes (with or without trailing notes) or holding a <placeholder>. An inner apostrophe is fine. */
+function untitleable(raw: string): string {
+  const whole = raw.trim();
+  const wrapped = /^`[^`]*`$/.test(whole);
+  for (const part of (wrapped ? whole.slice(1, -1) : whole).split('; ').map((p) => p.trim())) {
+    const ticked = wrapped || /^`[^`]*`$/.test(part);
+    if (!wrapped && part.includes('`') && !ticked) return 'followed by notes outside the backticks';
+    const test = unquote(part);
+    if (/^['"\u2018\u201c]/.test(test)) return 'wrapped in quotes (or followed by notes after the quote)';
+    if (/<[^<>\s][^<>]*>/.test(test)) return 'a <placeholder> (angle brackets, including a generic like Array<string>, cannot be told from one: name the test without them)';
+  }
+  return '';
+}
 
 /** The last State | Path | Test table in `text` (leading pipes and the separator row are optional, so a plain briefAppend revision counts); a row with no test is an error naming that row. */
 export function parseDesignTable(text: unknown): { rows: DesignRow[]; error?: undefined } | { rows?: undefined; error: string } {
@@ -37,10 +53,13 @@ export function parseDesignTable(text: unknown): { rows: DesignRow[]; error?: un
   for (let i = first; i < lines.length && lines[i].trim().includes('|'); i++) {
     const c = cells(lines[i]);
     const [state = '', path = '', test = ''] = c.map(unquote);
+    const rawTest = (c[2] ?? '').trim();
     if (!state && !path && !test) continue;
     if (!test) return { error: `the design table row "${state} | ${path}" has no test: every path needs the test that covers it` };
     const short = test.split('; ').map(norm).find((p) => p.length < MIN_TEST_NAME_LENGTH);
     if (short !== undefined) return { error: `the design table row "${state} | ${path}" names the test "${short || test}", which is too short to identify one test: use at least ${MIN_TEST_NAME_LENGTH} characters of the test title` };
+    const bad = untitleable(rawTest);
+    if (bad) return { error: `the design table row "${state} | ${path}" has a Test cell that is ${bad}, so it cannot match a test title: ${ONE_TITLE_RULE}` };
     rows.push({ state, path, test });
   }
   if (!rows.length) return { error: 'the design table has no rows' };

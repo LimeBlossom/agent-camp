@@ -42,6 +42,8 @@ export interface ModelSwitchDeps {
   persistEngine(id: string, entry: AgentModelEntry): void;
   /** The pin persisted for the agent, which applies again once its entry has room. */
   storedPin?(id: string): AgentModelEntry | null;
+  /** Clear the agent's persisted pin (restorePin, when there was none before the failed switch). */
+  clearStoredPin?(id: string): { ok: boolean; error?: string };
   /** Write the handoff and ask the renderer to restart the agent; false when it could not start.
    *  `why.repick`: the fresh start walks its tiers, so `to` is not where it lands. */
   restart(id: string, from: string, to: string, why?: { reason: string; repick: boolean }): Promise<boolean>;
@@ -51,7 +53,7 @@ export interface ModelSwitchDeps {
 }
 
 export type SwitchResult =
-  | { ok: true; state: 'pending' | 'switching' | 'applied'; from: string; to: string; noop?: boolean }
+  | { ok: true; state: 'pending' | 'switching' | 'applied'; from: string; to: string; noop?: boolean; /** Stored, but the restart reported it could not start; it stays queued. */ restartFailed?: boolean }
   | { ok: false; code: 'unknown-agent' | 'unknown-entry' | 'boss-unconfirmed' | 'reserved' | 'excluded'; error: string };
 
 export interface SwitchStatus { to: string; state: 'pending' | 'switching' }
@@ -132,7 +134,22 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
       if (!ready(agentId)) return { ok: true, state: 'pending', from, to };
     }
     const state = await apply(agentId, q);
-    return { ok: true, state, from, to };
+    return { ok: true, state, from, to, ...(a.live && state === 'pending' ? { restartFailed: true } : {}) };
+  }
+
+  /** Undo a switch that failed after it stored its pin: drop the queued restart and put `entry` (the pin
+   *  saved before the switch, null for none) back. No `choices` check: a stored pin was valid when it was set. */
+  function restorePin(id: string, entry: AgentModelEntry | null): { ok: boolean; error?: string } {
+    if (!deps.agent(id)) return { ok: false, error: 'unknown agent' };
+    queue.delete(id);
+    if (!entry) {
+      clearPin(id);
+      return deps.storedPin?.(id) ? deps.clearStoredPin?.(id) ?? { ok: false, error: 'the pin could not be cleared' } : { ok: true };
+    }
+    const stored = deps.storedPin?.(id);
+    if (!stored || !sameEntry(stored, entry)) deps.persistPin(id, entry);
+    setPin(id, entry);
+    return { ok: true };
   }
 
   /** Respawn the agent in a fresh session: the same restart a switch uses (handoff, quiet
@@ -200,7 +217,7 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
   /** Drop the session pin, as clearing the persisted one does. */
   function clearPin(id: string): void { pins.delete(id); oneShot.delete(id); }
 
-  return { switchAgentModel, freshRestart, tick, completed, failed, status, pinned, pinnedEntry, restartOn, clearPin };
+  return { switchAgentModel, restorePin, freshRestart, tick, completed, failed, status, pinned, pinnedEntry, restartOn, clearPin };
 }
 
 export type ModelSwitcher = ReturnType<typeof createModelSwitcher>;

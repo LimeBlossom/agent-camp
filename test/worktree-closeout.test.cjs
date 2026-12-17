@@ -215,11 +215,23 @@ test('auto-merge invokes closeout, preserves an open-card reference, logs and re
   h.hive.writeTasks([{ id: 'closeout-card', title: 'Feature', assignee: 'w1', status: 'doing', project: 'WWR', brief: f.wt, branch: BRANCH, steps: [{ title: 'work', kind: 'code' }] }]);
   put(path.join(h.home, 'hive/agents/w1/outbox'), 'done.json', JSON.stringify({ to: 'boss', act: 'done', subject: 'closeout-card done', body: `Branch ${BRANCH} (worktree ${f.wt})\nPassed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31` }));
   await h.hive.routeSettled();
-  await h.hive.campSuiteQueue; await h.hive.routeSettled(); await h.hive.flushWrites();
+  await autoMerged(h.hive, f);
   assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.head, 'auto merge actually ran');
   assert.ok(fs.existsSync(f.wt), 'blocked auto-merge card still references this tree');
   loggedNotMailed(h.hive, f.wt, /closeout-card/, true);
 });
+
+// The auto-merge lands from a queue link a later routing pass adds, so one read of campSuiteQueue can finish before the merge
+// runs. Drive routing and the queue until the target has the head (a state wait; the file cap bounds it).
+async function autoMerged(hive, f, closed = () => true) {
+  for (;;) {
+    let last;
+    do { last = hive.campSuiteQueue; await last; await hive.routeSettled(); } while (last !== hive.campSuiteQueue);
+    if (git(f.repo, 'rev-parse', 'HEAD') === f.head && closed()) break;
+    await new Promise(r => setImmediate(r));
+  }
+  await hive.flushWrites();
+}
 
 async function scan(f) {
   git(f.wt, 'update-index', '--refresh');
@@ -256,7 +268,7 @@ test('auto-merge closes an owned tree when no open card references it', async t 
   h.hive.writeTasks([{ id: 'closeout-card', title: 'Feature', assignee: 'w1', status: 'doing', project: 'WWR', branch: BRANCH, steps: [{ title: 'work', kind: 'code' }] }]);
   put(path.join(h.home, 'hive/agents/w1/outbox'), 'done.json', JSON.stringify({ to: 'boss', act: 'done', subject: 'closeout-card done', body: `Branch ${BRANCH}\nPassed!  - Failed:     0, Passed:    31, Skipped:     0, Total:    31` }));
   await h.hive.routeSettled();
-  await h.hive.campSuiteQueue; await h.hive.routeSettled(); await h.hive.flushWrites();
+  await autoMerged(h.hive, f, () => !fs.existsSync(f.wt));
   assert.equal(git(f.repo, 'rev-parse', 'HEAD'), f.head);
   assert.equal(fs.existsSync(f.wt), false, 'auto merge closes the tree after the same safety audit');
   assert.equal(git(f.repo, 'rev-parse', `refs/heads/${BRANCH}`), f.head);

@@ -96,6 +96,8 @@ export function ledgerSummaryMarkdown(text: string, nowMs: number): string {
 const REAPED_MIN_RUNS = 3;
 const REAPED_SHARE = 0.5;
 const WEEK_MS = 7 * 86_400_000;
+/** The window the weekly ask covers. */
+export const LEDGER_WEEK_MS = WEEK_MS;
 
 export interface EngineLedgerAskInput {
   /** Usage percent per engine id now, or an EngineReading-shaped {percent}. */
@@ -104,6 +106,8 @@ export interface EngineLedgerAskInput {
   openAskExists?: boolean;
   /** The engines the default walk offers, each with its provider and model for matching ledger rows. */
   ladder?: readonly (string | { id: string; provider?: string; model?: string })[];
+  /** The week's focused-time table (focusTimeTable, card 2393), shown under the engine table. */
+  focusMd?: string;
 }
 
 export type EngineLedgerAsk =
@@ -115,6 +119,12 @@ export type EngineLedgerAsk =
  *  one-line result for an empty week, a decision when something stands out, else a result. */
 export function engineLedgerAsk(text: string, nowMs: number, input: EngineLedgerAskInput = {}): EngineLedgerAsk {
   if (input.openAskExists) return { action: 'skip' };
+  const ask = engineAsk(text, nowMs, input);
+  if (ask.action === 'skip' || !input.focusMd) return ask;
+  return { ...ask, questionMd: `${ask.questionMd}\n\n**Focused time by difficulty and model, last 7 days**\n\n${input.focusMd}` };
+}
+
+function engineAsk(text: string, nowMs: number, input: EngineLedgerAskInput): EngineLedgerAsk {
   const week = summarizeLedger(text, nowMs - WEEK_MS);
   if (!week.length) return { action: 'result', questionMd: 'No temporary workers ran this week.' };
   const table = ledgerTable(week);

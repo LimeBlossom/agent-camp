@@ -1,0 +1,274 @@
+'use strict';
+// Card 2237: the small lane after 2478. No batch state outlives a merge: a small card's close is decided at merge
+// time from git (its commit red on the target tip before the merge) and from the harness's own token measurement.
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
+const loadTs = require('../test-support/load-ts.cjs');
+const rmTree = require('../test-support/rm-tree.cjs');
+const { renderableRepo, commitEdits, git, toolDescriptionGrows, toolDescriptionShrinks, wakeCallAdded } = require('../test-support/renderable-repo.cjs');
+
+const { HiveManager } = loadTs('src/main/hive.ts');
+const { wantsTests, cardSteps } = loadTs('src/shared/cardSteps.ts');
+const { deriveRangeTokens } = loadTs('src/main/harnessFfMerge.ts');
+const { renderTaskView } = loadTs('src/main/taskViews.ts');
+const smallLane = loadTs('src/shared/smallLane.ts');
+const { queuedPoolCard } = loadTs('src/shared/poolCard.ts');
+
+const NOW = Date.parse('2026-12-09T08:00:00Z');
+const TARGET = 'lime/local';
+const small = (id, extra = {}) => ({ id, title: id, status: 'doing', assignee: 'ada', dependsOn: [], priority: 'high', createdAt: new Date(NOW - 60_000).toISOString(), project: 'PokeCamp', kind: 'code', lane: 'small', tokens: { net: 'same', adds: 'none', removes: 'none', payer: 'worker', reason: 'small' }, ...extra });
+
+function ledger(t, cards) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-small2237-'));
+  t.after(() => rmTree(home));
+  const hive = new HiveManager(() => home);
+  assert.equal(hive.writeTasks(cards), true);
+  const file = path.join(home, 'hive', 'tasks.json');
+  return { hive, home, read: () => JSON.parse(fs.readFileSync(file, 'utf8')).tasks };
+}
+
+/** A repo whose target was fast-forwarded onto one card commit. kind: 'red' (test fails on base), 'green' (test passes on base), 'none' (no commit names the card), 'notest' (the card's commit carries no test file, so red-on-base cannot run). */
+function mergedRepo(t, cardId, kind) {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'md-small2237-repo-'));
+  t.after(() => rmTree(repo));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+  const git = (...a) => execFileSync('git', ['-C', repo, ...a], { encoding: 'utf8', env }).trim();
+  const put = (f, text) => { fs.mkdirSync(path.dirname(path.join(repo, f)), { recursive: true }); fs.writeFileSync(path.join(repo, f), text); };
+  git('init', '-q', '-b', TARGET);
+  put('a.js', 'module.exports = 1;\n');
+  git('add', '.'); git('commit', '-q', '-m', 'base');
+  const before = git('rev-parse', 'HEAD');
+  git('checkout', '-q', '-b', 'feature');
+  if (kind === 'notest') put('NOTES.md', 'notes\n');
+  else if (kind === 'green') put('test/a.test.cjs', "require('node:assert').equal(require('../a.js'), 1);\n");
+  else { put('a.js', 'module.exports = 2;\n'); put('test/a.test.cjs', "require('node:assert').equal(require('../a.js'), 2);\n"); }
+  git('add', '.'); git('commit', '-q', '-m', kind === 'none' ? 'unrelated change' : `${cardId}: fix a`);
+  const head = git('rev-parse', 'HEAD');
+  git('checkout', '-q', TARGET); git('merge', '-q', '--ff-only', 'feature');
+  return { repo, before, head, result: { repo, branch: 'feature', head, target: TARGET, before, cardId: cardId } };
+}
+
+/** Two card commits: the first lands the fix with a test that is always green, the second adds the test that proves the fix. Against `${sha}^` the second test is green (the fix is already there); against the pre-merge tip it is red. */
+function twoCommitRepo(t, cardId) {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'md-small2237-repo-'));
+  t.after(() => rmTree(repo));
+  const env = { ...process.env, GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' };
+  const git = (...a) => execFileSync('git', ['-C', repo, ...a], { encoding: 'utf8', env }).trim();
+  const put = (f, text) => { fs.mkdirSync(path.dirname(path.join(repo, f)), { recursive: true }); fs.writeFileSync(path.join(repo, f), text); };
+  git('init', '-q', '-b', TARGET);
+  put('a.js', 'module.exports = 1;\n');
+  git('add', '.'); git('commit', '-q', '-m', 'base');
+  const before = git('rev-parse', 'HEAD');
+  git('checkout', '-q', '-b', 'feature');
+  put('a.js', 'module.exports = 2;\n'); put('test/smoke.test.cjs', "require('node:assert').ok(true);\n");
+  git('add', '.'); git('commit', '-q', '-m', `${cardId}: the fix`);
+  put('test/a.test.cjs', "require('node:assert').equal(require('../a.js'), 2);\n");
+  git('add', '.'); git('commit', '-q', '-m', `${cardId}: the test`);
+  const head = git('rev-parse', 'HEAD');
+  git('checkout', '-q', TARGET); git('merge', '-q', '--ff-only', 'feature');
+  return { repo, before, head, result: { repo, branch: 'feature', head, target: TARGET, before, cardId } };
+}
+
+function wire(hive, net = 'same') {
+  const sent = [];
+  hive.send = (m) => { sent.push(m); };
+  // The harness's own price of the merged diff (deriveDoneTokens engine); null = unpriceable (wake, mail or nudge code).
+  hive.measureMergeNet = () => net;
+  return sent;
+}
+
+test('T1 wantsTests: an explicit tests boolean wins on a small card; unset stays off', () => {
+  assert.equal(wantsTests({ kind: 'code', lane: 'small' }), false);
+  assert.equal(wantsTests({ kind: 'code', lane: 'small', tests: true }), true);
+  assert.equal(cardSteps({ kind: 'code', lane: 'small', tests: true })[0].title, 'tests');
+  assert.equal(wantsTests({ kind: 'code', lane: 'small', tests: false }), false);
+});
+
+test('T3/T7 a merged small card whose commit is red on base closes from git alone (no remembered triage, as after a restart)', async (t) => {
+  const m = mergedRepo(t, 'card-a', 'red');
+  const { hive, read } = ledger(t, [small('card-a')]);
+  const sent = wire(hive);
+  await hive.closeSmallAfterMerge('ada', 'god', read()[0], m.result);
+  assert.equal(read()[0].status, 'done');
+  assert.equal(sent.length, 0, 'a green close sends the Boss nothing');
+});
+
+test('T4 a merged small card whose test is not red on base stays open and the Boss is told once', async (t) => {
+  const m = mergedRepo(t, 'card-a', 'green');
+  const { hive, read } = ledger(t, [small('card-a')]);
+  const sent = wire(hive);
+  await hive.closeSmallAfterMerge('ada', 'god', read()[0], m.result);
+  assert.equal(read()[0].status, 'doing');
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].to, 'god');
+  assert.match(sent[0].body, /not red on base/);
+});
+
+test('red-on-base runs against the pre-merge tip, not each commit parent (fix commit, then its test commit)', async (t) => {
+  const m = twoCommitRepo(t, 'card-a');
+  const { hive, read } = ledger(t, [small('card-a')]);
+  const sent = wire(hive);
+  await hive.closeSmallAfterMerge('ada', 'god', read()[0], m.result);
+  assert.equal(read()[0].status, 'done', 'the test is red on the pre-merge tip even though its parent already has the fix');
+  assert.equal(sent.length, 0);
+});
+
+test('a null red-on-base verdict (the check cannot run) holds the card with one Boss inform and closes nothing (ported from 2195 lo6cat)', async (t) => {
+  const m = mergedRepo(t, 'card-a', 'notest');
+  const { hive, read } = ledger(t, [small('card-a')]);
+  const sent = wire(hive);
+  await hive.closeSmallAfterMerge('ada', 'god', read()[0], m.result);
+  assert.equal(read()[0].status, 'doing', 'the card stays open');
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].body, /could not run/);
+  assert.equal(execFileSync('git', ['-C', m.repo, 'rev-parse', TARGET], { encoding: 'utf8' }).trim(), m.head, 'the merged commit is kept');
+});
+
+test('T5 a merge with no commit naming the card (unstarted) is held with that reason', async (t) => {
+  const m = mergedRepo(t, 'card-a', 'none');
+  const { hive, read } = ledger(t, [small('card-a')]);
+  const sent = wire(hive);
+  await hive.closeSmallAfterMerge('ada', 'god', read()[0], m.result);
+  assert.equal(read()[0].status, 'doing');
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].body, /no commit names the card/);
+});
+
+test('T5b a merge with no known target tip before it is held, not guessed', async (t) => {
+  const m = mergedRepo(t, 'card-a', 'red');
+  const { hive, read } = ledger(t, [small('card-a')]);
+  const sent = wire(hive);
+  await hive.closeSmallAfterMerge('ada', 'god', read()[0], { ...m.result, before: undefined });
+  assert.equal(read()[0].status, 'doing');
+  assert.match(sent[0].body, /merge base unknown/);
+});
+
+test('T6 token trust: the harness measurement decides; a worker claim can only hold the card back', async (t) => {
+  const cases = [
+    { worker: 'lower', measured: 'higher', closes: false, why: /token net is higher/ },
+    { worker: 'lower', measured: null, closes: false, why: /could not price/ },
+    { worker: 'higher', measured: 'same', closes: false, why: /token net is higher/ },
+    { worker: undefined, measured: 'same', closes: true },
+    { worker: 'same', measured: 'lower', closes: true },
+  ];
+  for (const c of cases) {
+    const m = mergedRepo(t, 'card-a', 'red');
+    const tokens = c.worker ? { net: c.worker, adds: 'a', removes: 'r', payer: 'worker', reason: 'x' } : undefined;
+    const { hive, read } = ledger(t, [small('card-a', { tokens })]);
+    const sent = wire(hive, c.measured);
+    await hive.closeSmallAfterMerge('ada', 'god', read()[0], m.result);
+    const label = `worker ${c.worker} measured ${c.measured}`;
+    assert.equal(read()[0].status, c.closes ? 'done' : 'doing', label);
+    if (c.closes) assert.equal(sent.length, 0, label);
+    else assert.match(sent[0].body, c.why, label);
+  }
+});
+
+test('T8 no small state outlives a merge: the batch maps and the pre-merge triage are gone; the close leaves the assignee alone', async (t) => {
+  const m = mergedRepo(t, 'card-a', 'green');
+  const { hive, read } = ledger(t, [small('card-a')]);
+  for (const k of ['smallBatchGreen', 'smallBatchHead', 'smallTriage', 'smallTriageBlocked', 'smallTriageWait', 'triageSmallDone', 'holdSmallUntriaged', 'smallBatchOf']) {
+    assert.equal(hive[k], undefined, `${k} is removed`);
+  }
+  wire(hive);
+  await hive.closeSmallAfterMerge('ada', 'god', read()[0], m.result);
+  assert.equal(read()[0].assignee, 'ada');
+});
+
+
+/** A repo (lime/local = this checkout's source, so prompts render) whose target was fast-forwarded onto one commit
+ *  naming cardId: a red-on-base test, its fix and `edits` (renderable-repo edits). */
+function rangeRepo(t, cardId, edits) {
+  const r = renderableRepo(t, {});
+  const before = git('-C', r.repo, 'rev-parse', TARGET);
+  const head = commitEdits(r.wt, { ...edits, 'a.js': 'module.exports = 2;\n', 'test/a.test.cjs': "require('node:assert').equal(require('../a.js'), 2);\n" }, { message: `${cardId}: fix a` });
+  git('-C', r.repo, 'merge', '-q', '--ff-only', r.branch);
+  return { repo: r.repo, before, head, result: { repo: r.repo, branch: r.branch, head, target: TARGET, before, cardId } };
+}
+
+test('T6 real: the harness prices before..head itself (deriveRangeTokens, promptTextRangeDelta); nothing is stubbed', (t) => {
+  const plain = rangeRepo(t, 'card-a', {});
+  const shrink = rangeRepo(t, 'card-a', toolDescriptionShrinks);
+  const grow = rangeRepo(t, 'card-a', toolDescriptionGrows);
+  const wake = rangeRepo(t, 'card-a', wakeCallAdded);
+  assert.equal(deriveRangeTokens(plain.repo, plain.before, plain.head)?.net, 'same');
+  assert.equal(deriveRangeTokens(shrink.repo, shrink.before, shrink.head)?.net, 'lower');
+  assert.equal(deriveRangeTokens(grow.repo, grow.before, grow.head)?.net, 'higher');
+  assert.equal(deriveRangeTokens(wake.repo, wake.before, wake.head), undefined, 'wake code cannot be priced');
+  const { hive } = ledger(t, [small('card-a')]);
+  assert.equal(hive.measureMergeNet(shrink), 'lower');
+  assert.equal(hive.measureMergeNet(grow), 'higher');
+  assert.equal(hive.measureMergeNet(wake), null);
+});
+
+test('T6 real close: the measured price decides over the worker claim, with no stubbed measurement', async (t) => {
+  const cases = [
+    { files: toolDescriptionShrinks, worker: 'lower', closes: true },
+    { files: toolDescriptionGrows, worker: 'lower', closes: false, why: /token net is higher/ },
+    { files: wakeCallAdded, worker: 'same', closes: false, why: /could not price/ },
+  ];
+  for (const c of cases) {
+    const m = rangeRepo(t, 'card-a', c.files);
+    const { hive, read } = ledger(t, [small('card-a', { tokens: { net: c.worker, adds: 'a', removes: 'r', payer: 'worker', reason: 'x' } })]);
+    const sent = [];
+    hive.send = (msg) => { sent.push(msg); };
+    await hive.closeSmallAfterMerge('ada', 'god', read()[0], m.result);
+    assert.equal(read()[0].status, c.closes ? 'done' : 'doing', JSON.stringify(c.files));
+    if (c.closes) assert.equal(sent.length, 0);
+    else { assert.equal(sent.length, 1); assert.match(sent[0].body, c.why); }
+  }
+});
+
+async function settle(cond, ms = 20_000) {
+  const end = Date.now() + ms;
+  while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
+}
+
+test('T9 route and replay: the merge record closes a small card; a replayed merge neither reopens nor re-mails', async (t) => {
+  const m = rangeRepo(t, 'card-a', {});
+  const { hive, read } = ledger(t, [small('card-a')]);
+  const sent = [];
+  hive.send = (msg) => { sent.push(msg); };
+  const merge = { ...m.result, testLine: 'ok' };
+  hive.recordAutoMergeSuccess('ada', 'god', merge);
+  await settle(() => read()[0].status === 'done');
+  assert.equal(read()[0].status, 'done', 'the merge route reaches closeSmallAfterMerge');
+  hive.recordAutoMergeSuccess('ada', 'god', merge);
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(read()[0].status, 'done');
+  assert.equal(sent.filter((x) => x.to === 'god').length, 0, 'a replayed merge of a closed small card tells the Boss nothing');
+});
+
+test('T9 replay of a held merge: the Boss hears about one held head once, the card records why', async (t) => {
+  const m = mergedRepo(t, 'card-a', 'green');
+  const { hive, read } = ledger(t, [small('card-a')]);
+  const sent = [];
+  hive.send = (msg) => { sent.push(msg); };
+  const merge = { ...m.result, testLine: 'ok' };
+  hive.recordAutoMergeSuccess('ada', 'god', merge);
+  await settle(() => sent.length > 0);
+  hive.recordAutoMergeSuccess('ada', 'god', merge);
+  await hive.closeSmallAfterMerge('ada', 'god', read()[0], m.result);
+  assert.equal(read()[0].status, 'doing');
+  assert.equal(sent.filter((x) => x.to === 'god').length, 1, 'one inform per held head, replays included');
+  assert.match(String(read()[0].notes), /not red on base/);
+});
+
+test('T10 a requeued pool card is unassigned the pool way: assignee "" clears it in a patch, and the pool reads it as queued', (t) => {
+  const { hive, read } = ledger(t, [small('card-a', { assignment: 'pool', status: 'todo' })]);
+  assert.equal(hive.requeuePoolCard('card-a', 'requeued'), true);
+  const card = read()[0];
+  assert.equal(card.assignee, '');
+  assert.equal(queuedPoolCard(card), true, '"" and undefined both read as unassigned');
+});
+
+test('T11 no batching view or created-at ordering is left for the 2195 view/sort findings to apply to', () => {
+  assert.deepEqual(Object.keys(smallLane).sort(), ['SMALL_LANE', 'isSmallCard', 'laneError', 'PIN_LANE', 'isPinCard', 'isPinLeftover', 'isPinTitle'].sort());
+  const view = renderTaskView({ tasks: [small('card-a'), small('card-b', { createdAt: 'not a date' }), small('card-c', { createdAt: undefined })], agentId: 'ada', isBoss: true, tasksPath: '/x' });
+  assert.doesNotMatch(view, /batch|held back|batching/i);
+  for (const id of ['card-a', 'card-b', 'card-c']) assert.match(view, new RegExp(id));
+});

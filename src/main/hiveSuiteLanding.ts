@@ -13,8 +13,14 @@ import { GitReadPending } from './asyncGitReads';
 
 export type SuiteLandingOutcome = 'merged' | 'declined' | 'failed' | 'held-for-boss' | 'reviewer' | 'review-deferred' | 'requeued' | 'gate-held' | 'gate-dropped' | 'infra-unknown' | 'file-gone';
 export interface SuiteLandingCtx { gtLane: boolean; repo: string; target: string; branch: string; cardId?: string; head: string }
-export interface SuiteLandingWaitEntry { ctx: SuiteLandingCtx; resolve: () => void; timer: ReturnType<typeof setTimeout>; token: number }
-export interface BatchReviewHold { cardId: string; branch: string; head: string; repo: string; gtLane: boolean; resolve: () => void; timer: ReturnType<typeof setTimeout>; token: number }
+/** The clock the lane waits and review holds arm their bounds on; tests inject a manual one. */
+export interface LandingTimers { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void }
+export const realLandingTimers: LandingTimers = {
+  set(fn, ms) { const t = setTimeout(fn, ms); t.unref?.(); return t; },
+  clear(handle) { clearTimeout(handle as ReturnType<typeof setTimeout>); },
+};
+export interface SuiteLandingWaitEntry { ctx: SuiteLandingCtx; resolve: () => void; timer: unknown; token: number }
+export interface BatchReviewHold { cardId: string; branch: string; head: string; repo: string; gtLane: boolean; resolve: () => void; timer: unknown; token: number }
 export interface BatchExpect { tip: string; base: string; priorTips: string[]; batch: number; accepted: boolean }
 /** A suite-green.json row keyed repo, base and branch head: the green a replay at the same head on the same target reuses. */
 export interface GreenHeadRow { line: string; at: string; candidate: string; branch: string; cardId?: string; assignee?: string; tier?: string }
@@ -46,17 +52,16 @@ function tipOf(hive: HiveManager, repo: string, ref: string): string {
 /** The landing wait of one done whose suite result is routing: the lane's next job reads the target only after it settles. */
 export function suiteLandingWait(this: HiveManager, full: string, ctx: SuiteLandingCtx): Promise<void> {
   const old = this.suiteLandingWaits.get(full);
-  if (old) { clearTimeout(old.timer); this.suiteLandingWaits.delete(full); old.resolve(); }
+  if (old) { this.landingTimers.clear(old.timer); this.suiteLandingWaits.delete(full); old.resolve(); }
   this.suiteLandingCtx.set(full, ctx);
   const token = ++this.suiteLandingToken;
   return new Promise<void>((resolve) => {
-    const timer = setTimeout(() => {
+    const timer = this.landingTimers.set(() => {
       if (this.suiteLandingWaits.get(full)?.token !== token) return;
       this.suiteLandingWaits.delete(full);
       this.appendLog({ kind: 'suite-lane-hold-expired', full, branch: ctx.branch });
       resolve();
     }, this.campSuiteJobBoundMs);
-    timer.unref?.();
     this.suiteLandingWaits.set(full, { ctx, resolve, timer, token });
   });
 }
@@ -66,7 +71,7 @@ export function suiteLandingWait(this: HiveManager, full: string, ctx: SuiteLand
 export function settleSuiteLanding(this: HiveManager, full: string, outcome: SuiteLandingOutcome, newHead?: string): void {
   const wait = this.suiteLandingWaits.get(full);
   const ctx = wait?.ctx ?? this.suiteLandingCtx.get(full);
-  if (wait) { clearTimeout(wait.timer); this.suiteLandingWaits.delete(full); }
+  if (wait) { this.landingTimers.clear(wait.timer); this.suiteLandingWaits.delete(full); }
   const review = outcome === 'reviewer' || outcome === 'review-deferred';
   if (ctx) {
     if (TERMINAL.has(outcome)) {
@@ -102,14 +107,13 @@ function holdForReview(this: HiveManager, ctx: SuiteLandingCtx, resolve: () => v
   const key = `${ctx.cardId}\0${ctx.branch}`;
   if (this.batchReviewHolds.has(key)) this.releaseReviewHold(key, 'superseded');
   const token = ++this.suiteLandingToken;
-  const timer = setTimeout(() => {
+  const timer = this.landingTimers.set(() => {
     const hold = this.batchReviewHolds.get(key);
     if (hold?.token !== token) return;
     this.batchReviewHolds.delete(key);
     this.appendLog({ kind: 'suite-lane-review-hold-expired', id: ctx.cardId, branch: ctx.branch });
     resolve();
   }, this.batchReviewHoldMs);
-  timer.unref?.();
   this.batchReviewHolds.set(key, { cardId: ctx.cardId as string, branch: ctx.branch, head: ctx.head, repo: ctx.repo, gtLane: ctx.gtLane, resolve, timer, token });
   this.appendLog({ kind: 'suite-lane-review-hold', id: ctx.cardId, branch: ctx.branch, head: ctx.head });
 }
@@ -117,7 +121,7 @@ function holdForReview(this: HiveManager, ctx: SuiteLandingCtx, resolve: () => v
 export function releaseReviewHold(this: HiveManager, key: string, reason: string): void {
   const hold = this.batchReviewHolds.get(key);
   if (!hold) return;
-  clearTimeout(hold.timer);
+  this.landingTimers.clear(hold.timer);
   this.batchReviewHolds.delete(key);
   this.appendLog({ kind: 'suite-lane-review-hold-released', id: hold.cardId, branch: hold.branch, reason });
   hold.resolve();

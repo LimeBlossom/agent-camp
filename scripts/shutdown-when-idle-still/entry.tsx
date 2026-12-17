@@ -1,8 +1,8 @@
 import { createRoot } from 'react-dom/client';
-import { RestartPendingBanner, RestartWhenIdleButton, ShutdownWhenIdleButton } from '@/components/RestartPendingBanner';
+import { RestartPendingBanner, ShutdownWhenIdleButton } from '@/components/RestartPendingBanner';
 
 // Mounts the real title-bar controls and banner with a stubbed preload bridge. ?mode=idle shows the
-// two buttons; ?mode=pending shows the shutdown switch held on two workers, with its Cancel.
+// shutdown button; ?mode=pending shows the shutdown switch held on two workers, with its Cancel.
 const mode = new URLSearchParams(location.search).get('mode') ?? 'idle';
 const pending = mode === 'pending'
   ? {
@@ -21,7 +21,6 @@ const pending = mode === 'pending'
 createRoot(document.getElementById('root')!).render(
   <div style={{ width: 960, background: 'var(--cth-paper-100)', padding: 12, display: 'flex', flexDirection: 'column', gap: 12 }}>
     <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-      <RestartWhenIdleButton />
       <ShutdownWhenIdleButton />
     </div>
     <RestartPendingBanner />

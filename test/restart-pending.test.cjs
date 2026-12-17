@@ -28,9 +28,8 @@ const {
   clearRestartPendingAtStart
 } = loadTs('src/main/restartPending.ts');
 const { TodoNudger, openCards } = loadTs('src/main/todoNudge.ts');
-const { CAMP_MCP_TOOLS, handleCampMcpCall, floorSummary } = loadTs('src/main/campTools.ts');
+const { CAMP_MCP_TOOLS, floorSummary } = loadTs('src/main/campTools.ts');
 const { validateCampRestart } = loadTs('src/main/campRestart.ts');
-const { HiveManager } = loadTs('src/main/hive.ts');
 
 const card = (id, status = 'todo', assignee = 'bulba', extra = {}) => ({ id, title: `Title ${id}`, assignee, status, dependsOn: [], ...extra });
 const idleWork = () => ({ working: [], inToolCall: [], maintenance: [] });
@@ -50,7 +49,7 @@ function switchHarness(t, { fire = () => ({ ok: true }) } = {}) {
   const log = [];
   const sw = new RestartPending({
     root: () => root,
-    fire: (by) => { fired.push(by); return fire(by); },
+    fire: (by, kind, work) => { fired.push(by); return fire(by, kind, work); },
     released: () => released.push(true),
     mailBoss: (subject, body) => mail.push({ subject, body }),
     log: (event) => log.push(event),
@@ -63,7 +62,7 @@ function switchHarness(t, { fire = () => ({ ok: true }) } = {}) {
 
 test('setting the switch publishes it in restart-pending.json with the floor snapshot', (t) => {
   const h = switchHarness(t);
-  const res = h.sw.set('chief', [card('a', 'doing'), card('b')], busyWork());
+  const res = h.sw.set('chief', [card('a', 'doing'), card('b')], busyWork(), 'shutdown');
   assert.deepEqual(res, { ok: true, already: false });
   assert.equal(h.sw.isOn(), true);
   const onDisk = readRestartPending(h.root);
@@ -76,14 +75,14 @@ test('setting the switch publishes it in restart-pending.json with the floor sna
 
 test('setting it twice keeps the first one', (t) => {
   const h = switchHarness(t);
-  h.sw.set('chief', [], busyWork());
-  assert.deepEqual(h.sw.set('lime', [], busyWork()), { ok: true, already: true });
+  h.sw.set('chief', [], busyWork(), 'shutdown');
+  assert.deepEqual(h.sw.set('lime', [], busyWork(), 'shutdown'), { ok: true, already: true });
   assert.equal(readRestartPending(h.root).by, 'chief');
 });
 
 test('the idle check fires the restart once, and only when the floor is idle', (t) => {
   const h = switchHarness(t);
-  h.sw.set('chief', [card('a', 'doing')], busyWork());
+  h.sw.set('chief', [card('a', 'doing')], busyWork(), 'shutdown');
   assert.equal(h.sw.check(busyWork()), false);
   assert.equal(h.sw.check({ working: [], inToolCall: ['chief'], maintenance: [] }), false, 'no restart while an agent is mid-tool-call');
   assert.equal(h.sw.check({ working: [], inToolCall: [], maintenance: ['A merge is in progress.'] }), false, 'no restart during a merge or autobuild');
@@ -97,7 +96,7 @@ test('the idle check fires the restart once, and only when the floor is idle', (
 
 test('setting the switch on an already idle floor restarts at once', (t) => {
   const h = switchHarness(t);
-  h.sw.set('chief', [], idleWork());
+  h.sw.set('chief', [], idleWork(), 'shutdown');
   assert.deepEqual(h.fired, ['chief']);
 });
 
@@ -109,7 +108,7 @@ test('a check while the switch is off never restarts', (t) => {
 
 test('a refused restart clears the switch, releases the work and tells the Boss', async (t) => {
   const h = switchHarness(t, { fire: () => Promise.resolve({ ok: false, error: 'Cannot relaunch a dev build.' }) });
-  h.sw.set('chief', [], busyWork());
+  h.sw.set('chief', [], busyWork(), 'shutdown');
   h.sw.check(idleWork());
   await new Promise((resolve) => setImmediate(resolve));
   assert.equal(h.sw.isOn(), false);
@@ -119,9 +118,31 @@ test('a refused restart clears the switch, releases the work and tells the Boss'
   assert.match(h.mail[0].body, /Cannot relaunch a dev build/);
 });
 
+test('a busy refusal keeps the switch on, logs why, and fires again on the next idle check', (t) => {
+  let calls = 0;
+  const h = switchHarness(t, { fire: () => (++calls === 1 ? { ok: false, error: 'god is mid-step.', busy: true } : { ok: true }) });
+  h.sw.set('lime', [], busyWork(), 'shutdown');
+  assert.equal(h.sw.check(idleWork()), true);
+  assert.equal(h.sw.isOn(), true);
+  assert.equal(h.sw.state().firedAt, undefined);
+  assert.equal(h.released.length, 0);
+  assert.equal(h.mail.length, 0);
+  assert.equal(h.sw.check(idleWork()), true);
+  assert.deepEqual(h.fired, ['lime', 'lime']);
+});
+
+test('the fire is handed the floor snapshot the idle check used', (t) => {
+  let seen;
+  const h = switchHarness(t, { fire: (_by, _kind, work) => { seen = work; return { ok: true }; } });
+  h.sw.set('lime', [], busyWork(), 'shutdown');
+  const work = { ...idleWork(), parked: ['tepig'] };
+  h.sw.check(work);
+  assert.deepEqual(seen.parked, ['tepig']);
+});
+
 test('cancelling clears the switch and releases everything', (t) => {
   const h = switchHarness(t);
-  h.sw.set('chief', [], busyWork());
+  h.sw.set('chief', [], busyWork(), 'shutdown');
   assert.equal(h.sw.cancel('lime'), true);
   assert.equal(h.sw.isOn(), false);
   assert.equal(readRestartPending(h.root), null);
@@ -136,7 +157,7 @@ test('the switch never rewrites a card status', (t) => {
   const h = switchHarness(t);
   const ledger = [card('a', 'doing'), card('b'), card('c', 'blocked')];
   const before = JSON.stringify(ledger);
-  h.sw.set('chief', ledger, busyWork());
+  h.sw.set('chief', ledger, busyWork(), 'shutdown');
   h.sw.check(busyWork());
   h.sw.cancel('chief');
   assert.equal(JSON.stringify(ledger), before);
@@ -144,7 +165,7 @@ test('the switch never rewrites a card status', (t) => {
 
 test('the next app start clears a switch left on disk', (t) => {
   const h = switchHarness(t);
-  h.sw.set('chief', [], busyWork());
+  h.sw.set('chief', [], busyWork(), 'shutdown');
   assert.equal(clearRestartPendingAtStart(h.root), true);
   assert.equal(readRestartPending(h.root), null);
   assert.equal(clearRestartPendingAtStart(h.root), false);
@@ -209,26 +230,26 @@ test('a worker may not start any card while the switch is on', (t) => {
   const h = switchHarness(t);
   const ledger = [card('a', 'doing'), card('b'), card('c', 'blocked')];
   assert.equal(restartPendingRefusal(null, 'b', { status: 'doing' }, ledger), null, 'no switch, no refusal');
-  h.sw.set('chief', ledger, busyWork());
+  h.sw.set('chief', ledger, busyWork(), 'shutdown');
   const state = h.sw.state();
-  assert.match(restartPendingRefusal(state, 'b', { status: 'doing' }, ledger), /restart/i);
+  assert.match(restartPendingRefusal(state, 'b', { status: 'doing' }, ledger), /shutdown/i);
   ledger.push(card('n'));
-  assert.match(restartPendingRefusal(state, 'n', { status: 'doing' }, ledger) ?? '', /restart/i, 'a card made after the switch waits too');
+  assert.match(restartPendingRefusal(state, 'n', { status: 'doing' }, ledger) ?? '', /shutdown/i, 'a card made after the switch waits too');
   assert.equal(restartPendingRefusal(state, 'a', { status: 'doing' }, ledger), null, 'a doing card runs on');
   assert.equal(restartPendingRefusal(state, 'b', { status: 'blocked', notesAppend: 'x' }, ledger), null, 'only a start is refused');
-  assert.match(restartPendingRefusal(state, 'c', { status: 'doing' }, ledger) ?? '', /restart/i, 'a blocked card waits too (card 2239)');
+  assert.match(restartPendingRefusal(state, 'c', { status: 'doing' }, ledger) ?? '', /shutdown/i, 'a blocked card waits too (card 2239)');
   ledger[2] = card('c', 'todo', 'bulba', { sendBacks: 1 });
-  assert.match(restartPendingRefusal(state, 'c', { status: 'doing' }, ledger) ?? '', /restart/i, 'so does a rework');
+  assert.match(restartPendingRefusal(state, 'c', { status: 'doing' }, ledger) ?? '', /shutdown/i, 'so does a rework');
 });
 
 test('a start is refused from every status but doing (card 2294)', (t) => {
   const h = switchHarness(t);
   const statuses = ['todo', 'blocked', 'rework', 'review', 'done'];
   const ledger = [card('a', 'doing'), ...statuses.map((s) => card('s-' + s, s))];
-  h.sw.set('chief', ledger, busyWork());
+  h.sw.set('chief', ledger, busyWork(), 'shutdown');
   const state = h.sw.state();
   for (const s of statuses) {
-    assert.match(restartPendingRefusal(state, 's-' + s, { status: 'doing' }, ledger) ?? '', /restart/i, s + ' waits (a reopen from review or done is a start too)');
+    assert.match(restartPendingRefusal(state, 's-' + s, { status: 'doing' }, ledger) ?? '', /shutdown/i, s + ' waits (a reopen from review or done is a start too)');
     assert.equal(restartPendingRefusal(state, 's-' + s, { status: s }, ledger), null, s + ': only a start to doing is refused');
   }
   assert.equal(restartPendingRefusal(state, 'a', { status: 'doing' }, ledger), null, 'doing runs on');
@@ -238,7 +259,7 @@ test('a start is refused from every status but doing (card 2294)', (t) => {
 test('a dormant worker wakes for nothing while pending: mail and doing cards queue (card 2239)', (t) => {
   const h = switchHarness(t);
   assert.equal(holdsDormantWake(null, { live: false, hasMail: false, cards: [card('b')] }), false);
-  h.sw.set('chief', [], busyWork());
+  h.sw.set('chief', [], busyWork(), 'shutdown');
   const state = h.sw.state();
   assert.equal(holdsDormantWake(state, { live: false, hasMail: false, cards: [card('b')] }), true);
   assert.equal(holdsDormantWake(state, { live: false, hasMail: true, cards: [card('b')] }), true, 'mail queues');
@@ -309,50 +330,35 @@ test('mail for an idle worker with a new card is typed in while held, not held b
 
 // ---- the Boss tool and the floor view -----------------------------------
 
-test('restart_camp takes when:"now"|"idle" and cancel', () => {
+test('restart_camp takes when:"now" and cancel, and refuses "idle"', () => {
   const tool = CAMP_MCP_TOOLS.find((x) => x.name === 'restart_camp');
-  assert.deepEqual(tool.inputSchema.properties.when.enum, ['now', 'idle']);
+  assert.deepEqual(tool.inputSchema.properties.when.enum, ['now']);
   assert.equal(tool.inputSchema.properties.cancel.type, 'boolean');
-  assert.deepEqual(validateCampRestart('chief', 'chief', { when: 'idle' }), { ok: true, request: { when: 'idle' } });
+  assert.equal(validateCampRestart('chief', 'chief', { when: 'idle' }).ok, false, 'the idle restart is retired');
   assert.deepEqual(validateCampRestart('chief', 'chief', { cancel: true }), { ok: true, request: { cancel: true } });
   assert.deepEqual(validateCampRestart('chief', 'chief', { when: 'now', force: true }), { ok: true, request: { when: 'now', force: true } });
   assert.equal(validateCampRestart('chief', 'chief', { when: 'later' }).ok, false);
-  assert.equal(validateCampRestart('chief', 'chief', { when: 'idle', force: true }).ok, false, 'force has no meaning on a restart that waits');
   assert.equal(validateCampRestart('chief', 'chief', { cancel: true, when: 'idle' }).ok, false);
   assert.equal(validateCampRestart('worker', 'chief', { when: 'idle' }).ok, false);
 });
 
-test('Boss restart_camp when:"idle" reaches main through the hive router', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'restart-pending-hive-'));
-  const hive = new HiveManager(() => home);
-  t.after(async () => { await hive.flushCommits(); rmTree(home); });
-  await hive.ensureAgent({ id: 'chief', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
-  const hiveRoot = path.join(home, 'hive');
-  const calls = [];
-  hive.setRestartCampHook((sender, body) => { calls.push({ sender, body }); return { ok: true }; });
-  const response = handleCampMcpCall('restart_camp', { when: 'idle' }, { hiveRoot, agentId: 'chief' });
-  assert.ok(!response.isError, response.content[0].text);
-  hive.routeOnce();
-  assert.deepEqual(calls, [{ sender: 'chief', body: { when: 'idle' } }]);
-});
-
-test('the floor tool leads with the restart pending banner', (t) => {
+test('the floor tool leads with the shutdown pending banner', (t) => {
   const h = switchHarness(t);
   fs.writeFileSync(path.join(h.root, 'tasks.json'), JSON.stringify({ tasks: [card('a', 'doing')] }));
-  assert.doesNotMatch(floorSummary({ hiveRoot: h.root }).summary, /RESTART PENDING/);
-  h.sw.set('chief', [card('a', 'doing')], { working: [{ agentId: 'bulba', cards: ['a'] }, { agentId: 'squirt', cards: [] }], inToolCall: [], maintenance: [] });
+  assert.doesNotMatch(floorSummary({ hiveRoot: h.root }).summary, /SHUTDOWN PENDING/);
+  h.sw.set('chief', [card('a', 'doing')], { working: [{ agentId: 'bulba', cards: ['a'] }, { agentId: 'squirt', cards: [] }], inToolCall: [], maintenance: [] }, 'shutdown');
   const summary = floorSummary({ hiveRoot: h.root }).summary;
-  assert.match(summary.split('\n')[0], /^RESTART PENDING/);
+  assert.match(summary.split('\n')[0], /^SHUTDOWN PENDING/);
   assert.match(summary, /2 agents still working/);
   assert.match(summary, /bulba \(a\)/);
   assert.match(summary, /squirt/);
 });
 
-test('restartPendingLines says when the restart is under way', (t) => {
+test('restartPendingLines says when the shutdown is under way', (t) => {
   const h = switchHarness(t);
   assert.deepEqual(restartPendingLines(null), []);
-  h.sw.set('chief', [], idleWork());
-  assert.match(restartPendingLines(h.sw.state()).join('\n'), /restarting now/i);
+  h.sw.set('chief', [], idleWork(), 'shutdown');
+  assert.match(restartPendingLines(h.sw.state()).join('\n'), /shutting down now/i);
 });
 
 // ---- main and renderer wiring -------------------------------------------
@@ -366,18 +372,18 @@ const body = (src, start, end = '\n});') => {
 
 test('main gates every start of new work on the switch', () => {
   const src = indexSource();
-  assert.match(body(src, 'todoNudger = new TodoNudger({', '\n});'), /newWorkHeld: \(\) => restartPending\.isOn\(\)/);
+  assert.match(body(src, 'todoNudger = new TodoNudger({', '\n});'), /newWorkHeld: \(\) => turnsHeld\(\)/);
   assert.match(body(src, 'function wakeModeFor(', '\n}'), /holdsDormantWake\(/);
-  assert.match(body(src, "ipcMain.handle('hive:takeWakeRequests'"), /restartPending\.isOn\(\)/);
-  assert.match(body(src, 'async function ephemeralWorkerTick(', '\n}\n'), /restartPending\.isOn\(\)/);
+  assert.match(body(src, "ipcMain.handle('hive:takeWakeRequests'"), /turnsHeld\(\)/);
+  assert.match(body(src, 'async function ephemeralWorkerTick(', '\n}\n'), /turnsHeld\(\)/);
   assert.match(body(src, 'hive.setCardPatchGate('), /restartPendingRefusal\(/);
   assert.match(body(src, "ipcMain.handle('hive:cardClose',"), /holdsDormantWake\(/);
 });
 
-test('main sets, cancels and fires the switch through the restart hook, and clears it at start', () => {
+test('main cancels the shutdown switch through the restart hook, fires it, and clears it at start', () => {
   const src = indexSource();
   const hook = body(src, 'hive.setRestartCampHook(');
-  assert.match(hook, /request\.when === 'idle'/);
+  assert.doesNotMatch(hook, /request\.when === 'idle'/, 'the idle restart is retired');
   assert.match(hook, /request\.cancel/);
   assert.match(src, /clearRestartPendingAtStart\(/);
   assert.match(src, /toolCalls\.note\(/);

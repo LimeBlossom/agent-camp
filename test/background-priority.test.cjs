@@ -74,18 +74,25 @@ function niceOf(pid) {
   return Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[16]);
 }
 
-async function waitForComm(pid, comm) {
-  for (let i = 0; i < 100; i++) {
-    try { if (fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim() === comm) return; } catch { /* not yet */ }
-    await new Promise((r) => setTimeout(r, 20));
+// Waits for the exec chain (scope, nice, ionice, sleep) to land with no wall-clock deadline:
+// the only failure is the child exiting first, so load cannot make this red.
+const LONG_SLEEP_SECONDS = '3600';
+async function waitForComm(child, comm) {
+  let exited = false;
+  child.once('exit', () => { exited = true; });
+  while (!exited) {
+    try { if (fs.readFileSync(`/proc/${child.pid}/comm`, 'utf8').trim() === comm) return; } catch { /* not yet */ }
+    await new Promise((r) => setTimeout(r, 5));
   }
-  throw new Error(`pid ${pid} never became ${comm}`);
+  throw new Error(`pid ${child.pid} exited before becoming ${comm}`);
 }
 
 test('a child spawned through inAgentScope runs at the background nice and IO class, same pid', { skip: process.platform !== 'linux' }, async (t) => {
-  const child = spawn(...(() => { const r = inAgentScope('sleep', ['5']); return [r.file, r.args]; })(), { stdio: 'ignore' });
+  const child = spawn(...(() => { const r = inAgentScope('sleep', [LONG_SLEEP_SECONDS]); return [r.file, r.args]; })(), { stdio: 'ignore' });
   t.after(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } });
-  await waitForComm(child.pid, 'sleep');
+  await waitForComm(child, 'sleep');
+  // Same pid: the spawned process itself became sleep, it did not hand off to a different one.
+  assert.equal(child.exitCode, null);
   assert.equal(niceOf(child.pid), Math.min(MAX_NICE, niceOf(process.pid) + BACKGROUND_PRIORITY.nice));
   if (backgroundPriorityTools().ionice === null) { t.diagnostic('ionice unavailable; IO class not checked'); return; }
   const io = execFileSync('ionice', ['-p', String(child.pid)], { encoding: 'utf8' }).trim();

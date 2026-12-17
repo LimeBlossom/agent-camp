@@ -94,10 +94,10 @@ export class CreditsLedger {
   expired(): boolean { return this.deps.now() > Date.parse(this.state().expiresOn) + EXPIRY_END_OF_DAY_MS; }
 
   /** Why a credits job must not start, or null. Only a real billing rejection stops spend: the estimate gates
-   *  nothing, and a stop lifts at the expiry day or with Lime's next Billing reading (setAnchor clears it). */
+   *  nothing, and only Lime's next Billing reading (setAnchor) lifts a stop; the expiry day does not. */
   refusal(): string | null {
     const s = this.state();
-    if (!s.exhausted || this.expired()) return null;
+    if (!s.exhausted) return null;
     return 'the credit is marked exhausted after a billing error; Lime must set a new Billing reading before a credits job runs';
   }
 

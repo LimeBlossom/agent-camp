@@ -79,7 +79,7 @@ const WORK_START = [/^NEXT CARD: /, /^Your .+ usage limit has reset\. Continue t
 /** Queued for the Boss when a compaction finishes. A compaction that /compact typed ends
  *  at an idle prompt, and nothing else re-engages the Boss until mail arrives. */
 export function bossCompactResumeText(agentDir: string, holdsSection: string): string {
-  return `CONTEXT COMPACTED: your context was just summarised. Before anything else, re-orient: read ${agentDir}/my-tasks.md, ${agentDir}/memory.md and your pending inbox, and check the live roster. Finish any task you were partway through, then check on every worker with an open card: is it working, stalled, or waiting on you for a review, an answer or a merge? Act on what you find; if everything is genuinely in hand, say so in one line and wait.${holdsSection}`;
+  return `CONTEXT COMPACTED: your context was just summarised. You are the Decider: re-orient on decisions only. Read ${agentDir}/boss-tasks.md (cards waiting on your decision and cards in progress), ${agentDir}/memory.md and your pending inbox, and finish any decision you were partway through. Do not sweep the workers: Pichu, the Dispatcher, watches assignments, stalls and nudges, and escalates to you what needs a call. If nothing waits on a decision, say so in one line and wait.${holdsSection}`;
 }
 
 export function isWorkStartPrompt(text: string): boolean {

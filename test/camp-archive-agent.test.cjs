@@ -205,6 +205,51 @@ test('the router refuses a worker sender, an open card, and a live session, touc
   assert.equal(emitted.filter((e) => e.channel === 'hive:agentArchived').length, 0);
 });
 
+test('endSession: a live idle worker is ended then archived; without it refused; an open card or mid-tool-call still refuses', async (t) => {
+  const { hive, emitted, send, reg, inbox } = await hiveRig(t);
+  const live = new Set(['crystal-bite', 'busy']);
+  const midCall = new Set();
+  const ended = [];
+  hive.setArchiveAgentGuard((id, endSession) => {
+    if (!live.has(id)) return null;
+    if (!endSession) return 'it has a live terminal session (close its tab, or pass endSession: true to end it)';
+    return midCall.has(id) ? 'it is mid-tool-call' : null;
+  });
+  hive.setArchiveSessionEnder((id) => { ended.push(id); live.delete(id); });
+
+  send('boss', { agentId: 'crystal-bite' });
+  assert.notEqual(reg().agents['crystal-bite'].archived, true);
+  assert.deepEqual(ended, []);
+  assert.ok(inbox('boss').some((m) => /refused/.test(m.subject) && /endSession/.test(`${m.subject} ${m.body}`)));
+
+  midCall.add('crystal-bite');
+  send('boss', { agentId: 'crystal-bite', endSession: true });
+  assert.notEqual(reg().agents['crystal-bite'].archived, true);
+  assert.deepEqual(ended, []);
+
+  send('boss', { agentId: 'busy', endSession: true });
+  assert.notEqual(reg().agents.busy.archived, true);
+  assert.deepEqual(ended, []);
+  assert.ok(inbox('boss').some((m) => /refused/.test(m.subject) && /card-a/.test(`${m.subject} ${m.body}`)));
+
+  midCall.clear();
+  send('boss', { agentId: 'crystal-bite', endSession: true, reason: 'stalled, quota blocked' });
+  assert.deepEqual(ended, ['crystal-bite']);
+  assert.equal(reg().agents['crystal-bite'].archived, true);
+  assert.ok(emitted.some((e) => e.channel === 'hive:agentArchived' && e.payload?.id === 'crystal-bite'));
+  await hive.flushCommits();
+  const logged = fs.readFileSync(path.join(hive.root(), 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  assert.ok(logged.some((r) => r.kind === ARCHIVE_AGENT_ACT && r.ok === true && r.agentId === 'crystal-bite' && r.endSession === true));
+});
+
+test('archive_agent carries endSession through validation and the tool schema', () => {
+  const tool = CAMP_MCP_TOOLS.find((x) => x.name === 'archive_agent');
+  assert.equal(tool.inputSchema.properties.endSession.type, 'boolean');
+  assert.deepEqual(validateArchiveRequest('boss', { agentId: 'crystal-bite', endSession: true }, roster()),
+    { ok: true, request: { agentId: 'crystal-bite', endSession: true } });
+  assert.equal(validateArchiveRequest('boss', { agentId: 'crystal-bite', endSession: 'yes' }, roster()).request.endSession, undefined);
+});
+
 const agent = (id, extra = {}) => ({ id, name: id, status: 'idle', ...extra });
 
 test('archiving a dormant agent moves it off the dormant list, so mail cannot wake it', () => {
@@ -274,6 +319,52 @@ test('the setArchived handler sends agentUnarchived on false and agentArchived o
   assert.deepEqual(handler({}, 'a1', false), { ok: true });
   assert.deepEqual(calls, [['a1', true], ['a1', false]]);
   assert.deepEqual(sent, [['hive:agentArchived', { id: 'a1' }], ['hive:agentUnarchived', { id: 'a1' }]]);
+});
+
+test('endSession through the real guard and session ender: tool-call refusal, kill + teardown, then archived (behaviour)', async (t) => {
+  const ts = require('typescript');
+  const { ToolCallTracker } = loadTs('src/main/restartPending.ts');
+  const index = indexSource();
+  const slice = (from, to) => { const a = index.indexOf(from); assert.ok(a >= 0, from); const b = index.indexOf(to, a); assert.ok(b > a, to); return index.slice(a, b + to.length); };
+  const guardSrc = slice('hive.setArchiveAgentGuard(', 'hive.setArchiveSessionEnder((id) => endAgentSession(id));');
+  const enderSrc = slice('function killPtySession(', 'if (a === agentId) killPtySession(ptyId); };');
+  const { hive, emitted, send, reg, inbox } = await hiveRig(t);
+  const ptyToAgent = new Map([['pty-1', 'crystal-bite'], ['pty-2', 'busy']]);
+  const toolCalls = new ToolCallTracker();
+  const killed = [];
+  const torn = [];
+  const marked = [];
+  const run = (code, names, vals) => new Function(...names, ts.transpileModule(code, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText)(...vals);
+  const endImpl = run('let endAgentSessionImpl;\n' + enderSrc + '\nreturn endAgentSessionImpl;', ['ptyToAgent', 'agentJobManager', 'ptyManager', 'teardownPty'], [
+    ptyToAgent,
+    { markSessionEnded: (id) => marked.push(id) },
+    { kill: (id) => { killed.push(id); return { ok: true }; } },
+    (id) => { torn.push(id); ptyToAgent.delete(id); }
+  ]);
+  run(guardSrc, ['hive', 'ptyToAgent', 'toolCalls', 'endAgentSession'], [hive, ptyToAgent, toolCalls, endImpl]);
+
+  send('boss', { agentId: 'crystal-bite' });
+  assert.notEqual(reg().agents['crystal-bite'].archived, true, 'a live session without endSession is refused');
+  assert.deepEqual(killed, []);
+
+  toolCalls.note('crystal-bite', 'PreToolUse', 'Bash');
+  send('boss', { agentId: 'crystal-bite', endSession: true });
+  assert.notEqual(reg().agents['crystal-bite'].archived, true, 'mid-tool-call is refused');
+  assert.deepEqual(killed, []);
+  assert.ok(inbox('boss').some((m) => /mid-tool-call/.test(`${m.subject} ${m.body}`)));
+
+  send('boss', { agentId: 'busy', endSession: true });
+  assert.notEqual(reg().agents.busy.archived, true, 'an open card still refuses');
+  assert.deepEqual(killed, []);
+
+  toolCalls.note('crystal-bite', 'Stop');
+  send('boss', { agentId: 'crystal-bite', endSession: true });
+  assert.equal(reg().agents['crystal-bite'].archived, true);
+  assert.deepEqual(killed, ['pty-1']);
+  assert.deepEqual(torn, ['pty-1']);
+  assert.deepEqual(marked, ['crystal-bite']);
+  assert.equal(ptyToAgent.has('pty-1'), false);
+  assert.equal(emitted.filter((e) => e.channel === 'hive:agentArchived').length, 1);
 });
 
 test('reopenArchivedAgent moves an archived agent back to the restorable list (behaviour)', () => {

@@ -82,13 +82,13 @@ test('exhaust refuses new jobs and tells the boss once', () => {
   assert.match(t.l.line(), /exhausted/);
 });
 
-test('a billing stop holds until Lime sets a new reading or the expiry day has passed', () => {
+test('a billing stop holds past the expiry day until Lime sets a new reading', () => {
   const byExpiry = ledger();
   byExpiry.l.exhaust('billing_error: credit balance is too low');
   byExpiry.clock.now = Date.parse('2026-12-12T12:00:00Z');
   assert.match(byExpiry.l.refusal(), /exhausted/);
   byExpiry.clock.now = Date.parse('2026-12-13T00:00:00Z');
-  assert.equal(byExpiry.l.refusal(), null);
+  assert.match(byExpiry.l.refusal(), /exhausted/);
   const byReading = ledger();
   byReading.l.exhaust('billing_error: credit balance is too low');
   byReading.l.setAnchor(5);

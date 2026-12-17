@@ -205,6 +205,23 @@ test('an art-kind card allows the judge hosts without a grant; a code card does 
   assert.equal(hostAllowed('play.googleapis.com', both), true);
 });
 
+// card 1170: a pool claim writes only assignee and claimId; the card's list reaches the claiming worker's jail once it is doing,
+// reaches no other worker, and never touches the default.
+test('a claimed pool card carries its netAllow to its claimer only (card 1170)', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'net-pool-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const hive = new HiveManager(() => home);
+  for (const id of ['bulb-1', 'bulb-2']) await hive.ensureAgent({ id, name: id, provider: 'claude', cwd: home });
+  const card = { id: 'c-1', title: 'card', kind: 'code', assignment: 'pool', netAllow: ['example.com'], assignee: 'bulb-1', claimId: 'x', claimedAt: '2026-12-13T00:00:00Z' };
+  const server = new HookServer(hive, () => null, () => ({ notifications: false, sandboxedAgents: ['bulb-1', 'bulb-2'] }));
+  hive.writeTasks([{ ...card, status: 'todo' }]);
+  assert.equal(hostAllowed('example.com', server.jailAllow('bulb-1').allow), false, 'todo: not yet');
+  hive.writeTasks([{ ...card, status: 'doing' }]);
+  assert.equal(hostAllowed('example.com', server.jailAllow('bulb-1').allow), true);
+  assert.equal(hostAllowed('example.com', server.jailAllow('bulb-2').allow), false);
+  assert.deepEqual(server.jailAllow('bulb-2').allow, []);
+});
+
 // camp-netallow-judge-defaults (b): Charmander's `python3 -c` parse of a TRX file was denied
 // at PreToolUse as a fetch of microsoft.com, from the XML namespace string in the command
 // (net-deny tool Bash, 2026-11-27 20:06Z). A shell command is a fetch only when it runs a

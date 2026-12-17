@@ -149,7 +149,7 @@ test('Boss PostCompact reaches the observer used for reorientation', async (t) =
   await server.handle({ agent_id: 'god', hook_event_name: 'PostCompact' });
   await server.handle({ agent_id: 'jim-1', hook_event_name: 'PostCompact' });
   assert.equal(resumes.length, 1);
-  assert.match(resumes[0], /my-tasks\.md/);
+  assert.match(resumes[0], /boss-tasks\.md/);
   assert.equal(isWorkStartPrompt(resumes[0]), true);
 });
 
@@ -164,7 +164,7 @@ test('Codex Boss reorientation waits through an idle resume and joins one natura
   const prompt = { prompt: 'Continue the current card.' };
   const normal = await fire('UserPromptSubmit', prompt);
   const context = (response) => response?.hookSpecificOutput?.additionalContext ?? '';
-  const reorientation = /my-tasks\.md/;
+  const reorientation = /boss-tasks\.md/;
   assert.doesNotMatch(context(normal), reorientation);
   assert.doesNotMatch(context(await fire('PostCompact')), reorientation);
   assert.doesNotMatch(context(await fire('SessionStart', { source: 'resume' })), reorientation);

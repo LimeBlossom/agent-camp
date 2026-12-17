@@ -46,7 +46,7 @@ export function validateReviewPassed(v: unknown, steps: readonly CardStep[]): st
 }
 
 export type ReviewPassedAttempt =
-  | { kind: 'merged'; head: string; before?: string; mode: 'merged' | 'already-merged'; picked?: boolean }
+  | { kind: 'merged'; head: string; before?: string; mode: 'fast-forward' | 'cherry-pick' | 'already-merged' }
   | { kind: 'fallback'; reason: string }
   /** The commits were cherry-picked and their tests run off the main thread; `done` settles with the outcome. */
   | { kind: 'tests-pending'; done: Promise<ReviewPassedAttempt> };
@@ -71,8 +71,8 @@ export function attemptReviewPassedMerge(rp: ReviewPassed, doneText: string, ste
 
 /** The review-passed outcome of an approved-merge attempt that has settled. */
 function settleReviewPassed(attempt: SettledAttempt, rp: ReviewPassed): ReviewPassedAttempt {
-  if (attempt.kind === 'merged') return { kind: 'merged', head: attempt.head, before: attempt.before, mode: 'merged', picked: attempt.mode === 'cherry-pick' };
+  if (attempt.kind === 'merged') return { kind: 'merged', head: attempt.head, before: attempt.before, mode: attempt.mode ?? 'fast-forward' };
   if (attempt.kind === 'already-merged') return { kind: 'merged', head: attempt.head, mode: 'already-merged' };
-  if (attempt.kind === 'needs-rebase') return { kind: 'fallback', reason: `${rp.branch} still does not fast-forward onto ${rp.target}` };
+  if (attempt.kind === 'needs-rebase') return { kind: 'fallback', reason: `${rp.branch} does not land on ${rp.target}: ${attempt.why ?? 'it does not fast-forward'}` };
   return { kind: 'fallback', reason: attempt.reason };
 }

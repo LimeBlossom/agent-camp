@@ -19,6 +19,7 @@ import { createGamingModeMonitor } from './gamingMode';
 import { type JailPlan, isJailed } from './agentJail';
 import { DropFolderWatcher, getDropFolders } from './dropFolders';
 import { applyAskAnswers, rejectionMail } from './askRelay';
+import { applyRulingCloses, closeRejectionMail } from './rulingClose';
 import { execFile } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, existsSync, statSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -37,12 +38,12 @@ import { dormantWakeReason, tasksOf, startPromptText, startTaskOf, ownedStartCar
 import { unityBrokerConfigDeps } from './unityBrokerConfig';
 import { setGtEditModeRunner, brokerEditModeRunner, fileBrokerQueue } from './gtMergeSuite';
 import { agentSwitchedOff } from '../shared/agentOff';
-import { control, hive, promptSubmits, ptyManager, roster, sessionWork } from './mainBoot';
+import { control, hive, promptSubmits, ptyManager, roster, sessionWork, turnsHeld } from './mainBoot';
 import { allWindows } from './mainPty';
 import { contextRule, liveWebContents, ptyForAgent } from './mainBeats';
 import { agentJail, jailRefusals, startAgentJailProxy, stopAgentJailProxy } from './mainSpawn';
 import { agentAtRest, closingTime } from './mainStall';
-import { poolWakeRetry } from './mainPool';
+import { mergeOnlyHoldsAgent, poolWakeRetry } from './mainPool';
 import { agentPicker, limitHeld, limitRosterAgents } from './mainEngine';
 import { bossSdkGate, MERGE_REVIEW_DEFAULT_SDK_DIR } from './mainServices';
 
@@ -215,7 +216,7 @@ export function installBrokers(): void {
   agentSdkScheduler = new AgentSdkScheduler({
     enrolled: () => (readConfig().agentSdkAgents ?? []).filter((id) => hive.registry().agents[id] && !hive.registry().agents[id].archived),
     modelOf: (id) => sdkWakeModelOf(id),
-    held: (id) => closingTime.isActive() || limitHeld(id) || control.snapshot(id).paused || control.snapshot(id).halted,
+    held: (id) => turnsHeld() || closingTime.isActive() || mergeOnlyHoldsAgent(id) || limitHeld(id) || control.snapshot(id).paused || control.snapshot(id).halted,
     costs: sdkCostTotals,
     reserveRefusal: () => creditsLedger.reserveRefusal('sdk-wake'),
     cwdOf: (id) => {
@@ -330,6 +331,14 @@ export function askRelayTick(): void {
       routeAnswer: (id, q, a) => { hive.routeHumanAnswer(id, q, a); },
       reject: (relay, reason) => {
         hive.send({ to: 'boss', act: 'inform', ...rejectionMail(relay, reason) }, 'harness');
+      }
+    });
+    applyRulingCloses(root, {
+      tasks: () => hive.tasks(),
+      patchTask: (id, patch) => hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>),
+      log: (entry) => hive.appendLog(entry),
+      reject: (close, reason) => {
+        hive.send({ to: 'boss', act: 'inform', ...closeRejectionMail(close, reason) }, 'harness');
       }
     });
   } catch (e) {

@@ -369,3 +369,35 @@ test('patchTask stamps approvalHeldAt whenever a patch sets approvalRequired tru
   hive.patchTask('wwr-task-1', { notes: 'unrelated' });
   assert.equal(hive.tasks().tasks[0].approvalHeldAt, stamp, 'an unrelated patch keeps the stamp');
 });
+
+// ─── refs/heads route: the approval must match the branch being merged ─────
+// A later head is otherwise carried (card 3961); test 1 sets tokens net higher so only the exact-head match could lift the hold.
+
+test('harness gate: a tag named like the branch at the approved head does not lift the hold on a moved branch', async (t) => {
+  const { mainRepo, wt, deps } = makeRepos(t);
+  const approved = limeApprovalFor({ repo: mainRepo, target: 'master', head: head(wt) }, '2026-12-07T00:24:08Z');
+  git('-C', mainRepo, 'tag', 'worker/feature-1', approved.head);
+  commit(wt, 'after-approval.txt', 'work Lime never saw');
+  const before = head(mainRepo);
+  assert.equal(git('-C', mainRepo, 'rev-parse', 'worker/feature-1'), approved.head, 'the bare name resolves to the tag');
+  assert.notEqual(git('-C', mainRepo, 'rev-parse', 'refs/heads/worker/feature-1'), approved.head);
+  const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing', approvalRequired: true, approvalHeldAt: '2026-12-07T00:00:00Z', limeApproval: approved, tokens: { net: 'higher' } })]);
+  post('done.json', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`));
+  await hive.routeSettled();
+  assert.ok(hive.logTail(100).some((e) => e.kind === 'auto-merge-decline' && e.reason === 'approval pending'));
+  assert.equal(head(mainRepo), before);
+});
+
+test('harness gate: an approval of another branch head does not lift the hold on the merged branch', async (t) => {
+  const { mainRepo, wt, deps } = makeRepos(t);
+  const other = path.join(path.dirname(wt), 'other');
+  git('-C', mainRepo, 'worktree', 'add', '-q', '-b', 'worker/feature-2', other, 'master');
+  commit(other, 'tests/other.txt', 'other work');
+  const approved = limeApprovalFor({ repo: mainRepo, target: 'master', head: head(other), branch: 'worker/feature-2' }, '2026-12-07T00:24:08Z');
+  const before = head(mainRepo);
+  const { hive, post } = await hiveWith(t, deps, [wcard({ status: 'doing', approvalRequired: true, approvalHeldAt: '2026-12-07T00:00:00Z', limeApproval: approved })]);
+  post('done.json', done(`Branch worker/feature-1 (worktree ${wt})\n${GREEN}`));
+  await hive.routeSettled();
+  assert.ok(hive.logTail(100).some((e) => e.kind === 'auto-merge-decline' && e.reason === 'approval pending'));
+  assert.equal(head(mainRepo), before);
+});

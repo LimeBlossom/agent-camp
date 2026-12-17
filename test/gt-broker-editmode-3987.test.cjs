@@ -63,6 +63,22 @@ test('a broker refusal with no log and no results rejects with its reason', asyn
   assert.match(await outcome(f.run()), /unity-hold: gaming/);
 });
 
+test('a killed run with a partial log and no results rejects with the broker cause', async () => {
+  for (const reason of ['stalled (no log output for 10 min while loading the project)', 'timed out after 600s', 'cancelled by its requester']) {
+    const f = floor({}, (now, broker) => {
+      if (broker.requests.size) broker.report(broker.claim().id, { reason, log: 'Unloading 22 Unused Serialized files', xml: false });
+    });
+    assert.match(await outcome(f.run()), new RegExp('failed: ' + reason.slice(0, 7)));
+  }
+});
+
+test('a partial log with no results and an ordinary exit reason still resolves with the log', async () => {
+  const f = floor({}, (now, broker) => {
+    if (broker.requests.size) broker.report(broker.claim().id, { reason: 'exit 2', log: 'partial', xml: false });
+  });
+  assert.equal((await f.run()).log, 'partial');
+});
+
 test('a cancelled gate withdraws its unclaimed request', async () => {
   const abort = new AbortController();
   const f = floor({}, (now) => { if (now >= POLL_MS * 4) abort.abort(); });

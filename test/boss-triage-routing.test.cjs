@@ -70,6 +70,25 @@ test('rebaseInstruction tells the worker to rebase and resend', () => {
   assert.match(t, /full SHA/);
 });
 
+test('hold section lists only Boss-actionable holds and counts the ones waiting on Lime', () => {
+  const at = '2026-12-09T00:00:00Z';
+  const open = [{ q: 'ok?', ts: at }];
+  const tasks = [
+    { id: 'a', status: 'todo', title: 'Needs ruling', bossTriage: { at, reason: 'reviewer cannot judge art' } },
+    { id: 'b', status: 'todo', title: 'Lime has ask', humanQA: open, bossTriage: { at, reason: 'merge needs approval', waitingOn: 'lime' } },
+    { id: 'c', status: 'todo', title: 'Legacy lime hold', humanQA: open, bossTriage: { at, reason: "the card needs Lime's approval" } },
+    { id: 'd', status: 'todo', title: 'Lime no ask', bossTriage: { at, reason: 'x', waitingOn: 'lime' } }
+  ];
+  const s = bossHoldsSection(openBossHolds(tasks), Date.parse('2026-12-10T00:00:00Z'));
+  assert.match(s, /- a \(/);
+  assert.match(s, /- d \(.*ask Lime/);
+  assert.doesNotMatch(s, /- b \(|- c \(/);
+  assert.match(s, /2 cards wait on Lime's approval \(asks open\); nothing to do\./);
+  const only = bossHoldsSection(openBossHolds(tasks.slice(1, 3)), 0);
+  assert.doesNotMatch(only, /waits on your ruling/);
+  assert.match(only, /2 cards wait on Lime/);
+});
+
 test('openBossHolds lists open held cards oldest first and skips done ones', () => {
   const tasks = [
     { id: 'b', status: 'todo', title: 'B', bossTriage: { at: '2026-12-11T00:00:00Z', reason: 'rb' } },

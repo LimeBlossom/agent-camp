@@ -9,7 +9,7 @@ import { type Difficulty, shownDifficulty } from '@shared/difficulty';
 import { hasMergeAction } from '@shared/mergeAsk';
 import { backlogMailBody, backlogPatch, dependentsTree } from '@shared/backlog';
 import { cardNickname } from '@shared/cardNickname';
-import { siblingRoots } from '@/markdown/mdLinks';
+import { linkCardIds, siblingRoots } from '@/markdown/mdLinks';
 import { useRtl } from '@/i18n/useDirection';
 import { useCardFiles } from './cardFiles';
 import { OpenAskAnswer } from './OpenAskAnswer';
@@ -362,12 +362,21 @@ export function AskMeTab() {
                   and backticks were on screen literally. The card variant keeps
                   this card's mono face and turns a single newline into a break, so
                   a question with no markdown in it looks exactly as it did. */}
+              <button
+                onClick={() => openTaskDetail(t.id)}
+                title={translate('askMe.openCardTitle')}
+                style={{
+                  alignSelf: 'flex-start', cursor: 'pointer', padding: '2px 8px', fontSize: 11,
+                  border: '1px solid var(--cth-ink-700)', background: 'transparent', color: 'var(--cth-ink-900)',
+                  fontFamily: 'var(--cth-font-ui)'
+                }}
+              >{translate('askMe.openCard')}</button>
               {asks.map((open, i) => (
                 <div key={`${i}:${open.q}`} dir={rtl ? 'auto' : undefined} style={{ fontSize: 15, lineHeight: '19px', color: 'var(--cth-ink-900)' }}>
                   {askedWhen(open.askedAt) && (
                     <div style={{ fontSize: 11, color: 'var(--cth-ink-500)', marginBottom: 2 }}>{askedWhen(open.askedAt)}</div>
                   )}
-                  <MarkdownPreview source={open.q} variant="card" roots={[...rootsFor(t), ...siblingRoots(rootsFor(t), open.q)]} onOpenFile={openFile} />
+                  <MarkdownPreview source={linkCardIds(open.q, tasks.map((x) => x.id))} variant="card" roots={[...rootsFor(t), ...siblingRoots(rootsFor(t), open.q)]} onOpenFile={openFile} onOpenCard={openTaskDetail} />
                 </div>
               ))}
 

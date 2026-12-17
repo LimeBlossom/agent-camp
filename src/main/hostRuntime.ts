@@ -19,6 +19,8 @@ export interface HostRuntimeHooks {
   onStall?(row: unknown): void;
   onRpcReply?(m: { id: number; ok: boolean; value?: unknown; error?: string }): void;
   onAppEvent?(m: { name: string; args: unknown[] }): void;
+  /** Main's copy of the primary window's published store slice (null before the first publish). */
+  onDesktopState?(state: unknown): void;
 }
 
 export interface HostRuntime {
@@ -86,6 +88,7 @@ export function createHostRuntime(port: HostPort, hooks: HostRuntimeHooks = {}):
       case 'stall': hooks.onStall?.(m.row); return;
       case 'rpc-reply': hooks.onRpcReply?.(m); return;
       case 'app-event': hooks.onAppEvent?.(m); return;
+      case 'desktop-state': hooks.onDesktopState?.(m.state); return;
       case 'shutdown':
         Promise.resolve().then(() => hooks.onShutdown?.()).catch((e) => console.error('[hive-host] shutdown', e))
           .finally(() => port.postMessage({ t: 'shutdown-done' }));

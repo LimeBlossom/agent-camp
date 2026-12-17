@@ -105,8 +105,8 @@ test('a Claude agent keeps its subagents: no Codex switch on its command line', 
     const inj = await hive.ensureAgent({ id: 'c1', name: 'C', provider: 'claude', cwd: home });
     assert.ok(!inj.args.join(' ').includes('multi_agent'));
     // Card 2479: a Claude worker's bulk reading goes to the cheap-model helper, not to a same-model subagent.
-    assert.match(promptOf(inj.args), /SUBAGENTS[^\n]*claude_helper/);
-    assert.doesNotMatch(promptOf(inj.args), /Hand bulk reading to a subagent/);
+    assert.match(promptOf(inj.args), /^SUBAGENTS[^\n]*bulk reading[^\n]*\nHow: the `claude_helper` tool/m);
+    assert.doesNotMatch(promptOf(inj.args), /Hand bulk reading to a subagent|How: the Agent tool/);
   });
 });
 
@@ -207,7 +207,7 @@ test('a Codex agent is told to use claude_helper, never Codex subagents', async 
     // A Codex worker's protocol lives in its AGENTS.md; argv carries only the work.
     const prompt = fs.readFileSync(path.join(home, 'hive', 'agents', 'x4', '.codex', 'AGENTS.md'), 'utf8');
     assert.match(prompt, /HIVE PROTOCOL/, 'the protocol rides in AGENTS.md');
-    assert.match(prompt, /^SUBAGENTS[^\n]*claude_helper/m);
-    assert.doesNotMatch(prompt, /Hand bulk reading to a subagent/);
+    assert.match(prompt, /^SUBAGENTS[^\n]*\nHow: the `claude_helper` tool/m);
+    assert.doesNotMatch(prompt, /How: the Agent tool/);
   });
 });

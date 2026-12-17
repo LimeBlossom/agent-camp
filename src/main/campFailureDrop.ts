@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, readFileSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import type { HiveMessage } from './hive';
 
 /** Card 2284: the restart watchdog runs in its own process with no hive handle, so it leaves each
  *  outcome here and the running Camp turns it into a pool card (the card 2233 filer). */
@@ -32,20 +31,14 @@ function writeDrop(root: string, subject: string, body: string): void {
   renameSync(`${path}.tmp`, path);
 }
 
-/** The fallback when the drop is refused: one inbox mail to the Boss, logged as delivered. */
+/** The fallback when the drop is refused: one outbox file under the harness's own seat. The router delivers it,
+ *  and the 'camp-failure' kind lets the lane classifier pick Pichu (seated) or Pikachu. The watchdog never writes an inbox. */
 function mailBoss(root: string, subject: string, body: string): void {
-  const { godId } = JSON.parse(readFileSync(join(root, 'registry.json'), 'utf8')) as { godId?: unknown };
-  if (typeof godId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(godId)) return;
-  const createdAt = new Date().toISOString();
-  const id = `${createdAt.replace(/[:.]/g, '-')}-${randomUUID()}`;
-  const message: HiveMessage = {
-    id, conversation: `conv-${randomUUID()}`, from: 'harness', to: 'boss', act: 'inform', subject, body,
-    in_reply_to: null, hops: 0, created_at: createdAt, requires_reply: false, needs_human: false
-  };
-  const path = join(root, 'agents', godId, 'inbox', `${id}.json`);
-  writeFileSync(`${path}.tmp`, JSON.stringify(message, null, 2), { flag: 'wx' });
+  const outbox = join(root, 'agents', 'harness', 'outbox');
+  mkdirSync(outbox, { recursive: true });
+  const path = join(outbox, `camp-failure-${Date.now()}-${randomUUID()}.json`);
+  writeFileSync(`${path}.tmp`, JSON.stringify({ to: 'boss', act: 'inform', bossKind: 'camp-failure', subject, body, requires_reply: false }, null, 2), { flag: 'wx' });
   renameSync(`${path}.tmp`, path);
-  appendLog(root, { kind: 'message', id, from: message.from, to: message.to, act: message.act, subject, delivered: [godId] });
 }
 
 /** Watchdog side: log the outcome, then drop it for Camp to file; mail the Boss only if the drop is refused. */

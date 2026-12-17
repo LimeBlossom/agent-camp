@@ -15,6 +15,7 @@ const base = { branch: 'charmander/fix', worktree: '/tmp/wt', head: 'a1b2c3d4e5f
 function rig(card) {
   const s = { settled: [], handoffs: [], fresh: [], held: [], told: [] };
   const cp = createTestsCheckpoint({
+    turnsHeld: () => false,
     agent: () => ({ id: 'charmander', name: 'Charmander', isGod: false, role: 'Senior Software Developer', current: { provider: 'claude', model: 'm' }, walk: [], live: true }),
     card: () => ({ id: 'c1', assignee: 'charmander', ...card }),
     writeHandoff: async (id) => { s.handoffs.push(id); },

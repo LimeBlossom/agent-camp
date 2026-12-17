@@ -179,12 +179,14 @@ async function restoreAgents(onlyIds?: string[], poolClaims?: ReadonlyMap<string
           };
         } else if ((res.error ?? '').includes('already exists')) {
           // A live PTY with this id is already running (e.g. respawned at boot or
-          // by another path) — the agent isn't actually missing, so retire it from
+          // by another path) — the agent is not missing, so retire it from
           // the restorable list rather than reporting a phantom failure.
+          // It still needs a floor card, or it is a live PTY nobody can see.
           alreadyLive++;
-          // Card 4801: only an agent already on the floor leaves restorable here. One whose PTY
-          // lives without a card stays restorable, or it drops off every list (09:17 CST 12-11).
-          if (useStore.getState().agents.some((x) => x.id === a.id)) useStore.getState().removeRestorableAgent(a.id);
+          useStore.getState().removeRestorableAgent(a.id);
+          if (!useStore.getState().agents.some((x) => x.id === a.id)) {
+            return { ...a, ptyId, archived: false, status: 'idle', action: 'already running', carrying: undefined, currentStation: 'desk', recentTextTs: Date.now() };
+          }
         } else if (res.held) {
           // Boss PTY spawn is held while its headless SDK wake runs; leave it restorable without alarming.
           held++;

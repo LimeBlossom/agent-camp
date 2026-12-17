@@ -30,7 +30,7 @@ function fake(card) {
 }
 
 test('a bossTriage card cancels the auto-merge land; a Boss close still merges', () => {
-  const card = { id: 'c1', status: 'review', bossTriage: { at: 'x', reason: 'held after 2 send-backs' } };
+  const card = { id: 'c1', status: 'doing', bossTriage: { at: 'x', reason: 'held after 2 send-backs' } };
   const f = fake(card);
   assert.equal(cancelMergeForSendBack.call(f.self, { branch: 'w/c', cardId: 'c1' }, 'abc12345', false), true);
   assert.equal(f.logs[0].kind, 'auto-merge-cancelled-boss-triage');
@@ -38,17 +38,17 @@ test('a bossTriage card cancels the auto-merge land; a Boss close still merges',
 });
 
 test('other boss holds (no base) do not cancel a fresh accept', () => {
-  const f = fake({ id: 'c5', status: 'review', bossTriage: { at: 'x', reason: 'project has no base' } });
+  const f = fake({ id: 'c5', status: 'doing', bossTriage: { at: 'x', reason: 'project has no base' } });
   assert.equal(cancelMergeForSendBack.call(f.self, { branch: 'w/c', cardId: 'c5' }, 'abc12345', false), false);
 });
 
 test('a card with no hold is not cancelled', () => {
-  const f = fake({ id: 'c2', status: 'review' });
+  const f = fake({ id: 'c2', status: 'doing' });
   assert.equal(cancelMergeForSendBack.call(f.self, { branch: 'w/c', cardId: 'c2' }, 'abc12345', false), false);
 });
 
 test('harness close refuses a held card without landing or closing', () => {
-  const card = { id: 'c3', status: 'review', reviewPassed: passed, bossTriage: { at: 'x', reason: 'held after 2 send-backs' } };
+  const card = { id: 'c3', status: 'doing', reviewPassed: passed, bossTriage: { at: 'x', reason: 'held after 2 send-backs' } };
   const f = fake(card);
   assert.equal(closeReplayedReviewDone.call(f.self, 'c3', 'abc12345', 'lime/local'), false);
   assert.deepEqual(f.count(), { landed: 0, patched: 0 });
@@ -56,7 +56,7 @@ test('harness close refuses a held card without landing or closing', () => {
 });
 
 test('harness close refuses with merge-review verdicts owed, without landing', () => {
-  const card = { id: 'c4', status: 'review', reviewPassed: passed, mergeReview: { findings: [{ id: 'abc#1', text: 'a.ts:1 bad' }] } };
+  const card = { id: 'c4', status: 'doing', reviewPassed: passed, mergeReview: { findings: [{ id: 'abc#1', text: 'a.ts:1 bad' }] } };
   const f = fake(card);
   assert.equal(closeReplayedReviewDone.call(f.self, 'c4', 'abc12345', 'lime/local'), false);
   assert.deepEqual(f.count(), { landed: 0, patched: 0 });

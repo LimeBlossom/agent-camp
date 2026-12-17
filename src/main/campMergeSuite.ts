@@ -25,6 +25,11 @@ export interface CampSuitePlan {
 
 /** A verdict: a green line, or a decline with its prose reason for the mail and the typed names of the failing tests
  *  (empty when the suite could not verify at all). The card records the names, never a parse of the reason. */
+/** A temp folder the candidate's suite left behind: the candidate's to fix, so it is a named red like a failing test. */
+export class SuiteLeakError extends Error {
+  constructor(message: string, readonly leaks: readonly string[]) { super(message); }
+}
+export const suiteLeakLabel = (folder: string): string => `suite temp leak: ${folder}`;
 export type CampSuiteResult = { ok: true; line: string } | { ok: false; reason: string; failing: string[]; messages?: SuiteRedMessage[]; /** The test files of the failing tests, for a bisect that reruns only them. */ files?: string[] };
 /** A declined red test with the assertion message node reported, for the gate log (never mailed). */
 export interface SuiteRedMessage { label: string; message: string }
@@ -56,7 +61,7 @@ export default async function* (events) {
 }
 `)}`;
 
-export interface SuiteFailure { key: string; label: string; comparable: boolean; mustPass: boolean; message?: string }
+export interface SuiteFailure { key: string; label: string; comparable: boolean; mustPass: boolean; message?: string; /** The failure is the whole test file (it exited, or its file-level test timed out), not one assertion. */ fileLevel?: boolean }
 
 export interface SuiteRun {
   tests: number;
@@ -89,7 +94,8 @@ export function parseRun(cwd: string, stdout: string, status: number): SuiteRun 
       const fileExited = event.exitCode !== undefined || !!event.signal;
       const label = fileExited ? `${file} (test file exited)` : `${file}: ${names.join(' > ')}`;
       const comparable = event.failureType === 'testCodeFailure' && !fileExited;
-      failures.push({ key: JSON.stringify([file, names]), label, comparable, mustPass: MUST_PASS_TEST_FILES.has(file), ...(event.message ? { message: event.message } : {}) });
+      const fileLevel = fileExited || (names.length === 1 && !!event.file && resolve(cwd, event.name) === resolve(cwd, event.file));
+      failures.push({ key: JSON.stringify([file, names]), label, comparable, fileLevel, mustPass: MUST_PASS_TEST_FILES.has(file), ...(event.message ? { message: event.message } : {}) });
     }
   }
   const totals = summary && { tests: summary.tests, failed: summary.failed };
@@ -201,6 +207,7 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
   const bareBefore = await readCoreBare(repo);
   let added = false;
   let leak: string | null = null;
+  let leaked: readonly string[] = [];
   try {
     const setupStart = Date.now();
     await guardedGitStep(repo, head, options, () => exec('git', ['-C', repo, 'worktree', 'add', '--quiet', '--detach', tree, head], { env: cleanGitEnv() }));
@@ -219,13 +226,14 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
       lock.release();
       const finished = suiteTmp.finish();
       leak = leakDetail(finished);
+      leaked = finished.leaks;
       const note = realLeakNote(finished);
       if (note) console.error(`[camp-merge-suite] ${note}`);
     }
     // A leak is the candidate's to fix, so it stops the merge; on the baseline run it is only logged.
     // A suite that flips core.bare (outside any git step above) is caught here, while the tree still exists.
     await withRepoGitLock(repo, () => restoreCoreBareIfFlipped(repo, head, bareBefore, options));
-    if (leak && options?.failOnLeak !== false) throw new Error(leak);
+    if (leak && options?.failOnLeak !== false) throw new SuiteLeakError(leak, leaked);
     if (leak) console.error(`[camp-merge-suite] ${leak}`);
     return run;
   } finally {
@@ -297,7 +305,8 @@ export interface CampSuiteOptions {
   /** Reruns only the named test files on one snapshot. Absent while runSnapshot is faked, so such tests see no rerun. */
   rerunFiles?: (repo: string, head: string, files: string[]) => Promise<SuiteRun>;
   /** Called once per failure a green rerun excused, so a flake never passes unseen. */
-  onSuiteFlake?: (flake: { file: string; test: string }) => void;
+  /** Called once per excused failure; each carries its gate run's shape so the receiver can tell a load event from one flaky test. */
+  onSuiteFlake?: (flake: { file: string; test: string; gateFlakes?: number; gateFileLevelOnly?: boolean; gateIndex?: number; gateFiles?: string[] }) => void;
 }
 
 function failureFileAndTest(failure: SuiteFailure): { file: string; test: string } {
@@ -368,7 +377,11 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
         const trusted = rerun.tests > 0 && attributed && [...stillRed].every((file) => files.includes(file));
         const excused = flaky.filter((failure) => trusted && !stillRed.has(failureFileAndTest(failure).file));
         failures = failures.filter((failure) => !excused.includes(failure));
-        for (const failure of excused) options?.onSuiteFlake?.(failureFileAndTest(failure));
+        const found = excused.map(failureFileAndTest);
+        // The load signals count distinct files: one file with many failing tests is one flake, not a load event.
+        const gateFiles = [...new Set(found.map((g) => g.file))];
+        const gateFileLevelOnly = excused.every((failure) => failure.fileLevel);
+        found.forEach((f, gateIndex) => options?.onSuiteFlake?.({ ...f, gateFlakes: gateFiles.length, gateFileLevelOnly, gateIndex, gateFiles }));
         if (failures.length === 0) {
           return { ok: true, line: `${command}: ${candidate.tests} tests, ${candidate.failed} failed (${excused.length} flaky, green on rerun)` };
         }
@@ -399,6 +412,7 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
       ? { ok: false, reason: `${options?.files ? 'Camp suite on the failing files' : 'Full Camp suite'} found regressions against ${plan.base.slice(0, 8)}:\n${regressions.map(({ label }) => `- ${label}`).join('\n')}`, failing: regressions.map(({ label }) => label), messages: regressions.flatMap(({ label, message }) => message ? [{ label, message }] : []), files: [...new Set(regressions.map((failure) => failureFileAndTest(failure).file))] }
       : { ok: true, line: `${command}: ${candidate.tests} tests, ${candidate.failed} failed (also failing on target)` };
   } catch (error) {
+    if (error instanceof SuiteLeakError) return { ok: false, reason: `Full Camp suite on ${revision.slice(0, 8)}: ${error.message}`, failing: error.leaks.map(suiteLeakLabel) };
     return { ok: false, reason: `Full Camp suite could not verify ${revision.slice(0, 8)}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`, failing: [] };
   }
 }

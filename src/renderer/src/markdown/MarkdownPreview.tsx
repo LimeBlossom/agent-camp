@@ -14,7 +14,7 @@
  * (IDE tab / overlay) opens them in context; everything else is inert.
  */
 import { memo, useMemo, useState } from 'react';
-import ReactMarkdown, { type Components } from 'react-markdown';
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { useWorkspaceImage } from '@/hooks/useWorkspaceImage';
 import { fileCandidatesUnderRoots, imageCandidatesUnderRoots, videoCandidatesUnderRoots, isExternal, isRelativeMd, isRemoteImage, resolveLocalImageRel, resolveRel, resolveUnderRoots } from './mdLinks';
@@ -60,12 +60,14 @@ export interface MarkdownPreviewProps {
   /** With `roots`: make a backticked file path clickable. Gets the absolute
    *  paths it might name, most likely first; the host checks which exists. */
   onOpenFile?: (candidates: string[]) => void;
+  /** Makes a `card:<id>` link clickable; the host opens that card. */
+  onOpenCard?: (id: string) => void;
   /** Page vs in-card rendering. Defaults to `document`. */
   variant?: MarkdownVariant;
 }
 
 export const MarkdownPreview = memo(function MarkdownPreview({
-  source, baseRel, root, roots, onOpenMarkdownLink, onOpenFile, variant = 'document'
+  source, baseRel, root, roots, onOpenMarkdownLink, onOpenFile, onOpenCard, variant = 'document'
 }: MarkdownPreviewProps) {
   const imageRoot = root ?? roots?.[0];
   const rootsKey = roots?.join('\n');
@@ -112,6 +114,10 @@ export const MarkdownPreview = memo(function MarkdownPreview({
             <MdImage root={relImage[0].root} rel={relImage[0].rel} next={relImage.slice(1)} alt={String(children ?? '')} src={h} />
           </span>
         );
+      }
+      if (h.startsWith('card:') && onOpenCard) {
+        const id = decodeURIComponent(h.slice(5));
+        return <a href={h} title={`open card ${id}`} onClick={(e) => { e.preventDefault(); onOpenCard(id); }}>{children}</a>;
       }
       const onClick = (e: React.MouseEvent) => {
         e.preventDefault();
@@ -183,10 +189,11 @@ export const MarkdownPreview = memo(function MarkdownPreview({
       if (!imageRoot || !rel) return <ImageChip alt={alt} src={s} />;
       return <MdImage root={imageRoot} rel={rel} alt={alt} src={s} caption={caption} />;
     }
-  }), [rootsKey, baseRel, imageRoot, onOpenMarkdownLink, onOpenFile]);
+  }), [rootsKey, baseRel, imageRoot, onOpenMarkdownLink, onOpenFile, onOpenCard]);
   return (
     <div className={card ? 'cth-md-preview cth-md-card' : 'cth-md-preview'}>
       <ReactMarkdown
+        urlTransform={(u) => (u.startsWith('card:') ? u : defaultUrlTransform(u))}
         remarkPlugins={card ? CARD_PLUGINS : DOC_PLUGINS}
         rehypePlugins={rtl ? AUTO_DIR_PLUGINS : NO_PLUGINS}
         components={components}
@@ -196,7 +203,7 @@ export const MarkdownPreview = memo(function MarkdownPreview({
     </div>
   );
 }, (a, b) => a.source === b.source && a.baseRel === b.baseRel && a.root === b.root
-  && a.variant === b.variant && a.onOpenMarkdownLink === b.onOpenMarkdownLink && a.onOpenFile === b.onOpenFile
+  && a.variant === b.variant && a.onOpenMarkdownLink === b.onOpenMarkdownLink && a.onOpenFile === b.onOpenFile && a.onOpenCard === b.onOpenCard
   // Hosts build `roots` fresh each render; equal contents mean nothing changed.
   && (a.roots === b.roots || (!!a.roots && !!b.roots && a.roots.join('\n') === b.roots.join('\n'))));
 

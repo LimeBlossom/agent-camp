@@ -17,7 +17,8 @@ import { MichaelBooting } from '@/components/MichaelBooting';
 import { OnboardingWizard } from '@/components/OnboardingWizard';
 import { HivePicker } from '@/components/HivePicker';
 import { QuitWarningModal, type ClosingTimeState } from '@/components/QuitWarningModal';
-import { RestartPendingBanner, RestartWhenIdleButton, ShutdownWhenIdleButton } from '@/components/RestartPendingBanner';
+import { MergeOnlyBanner, MergeOnlyButton } from '@/components/MergeOnlyBanner';
+import { RestartPendingBanner, RestartNowButton, ShutdownWhenIdleButton } from '@/components/RestartPendingBanner';
 import { UpdateToast } from '@/components/UpdateToast';
 import { HiveHostBanner } from '@/components/HiveHostBanner';
 import { MediaNotice } from '@/media/MediaNotice';
@@ -348,8 +349,9 @@ export function App() {
             color: 'var(--cth-ink-900)', fontSize: 13, lineHeight: 1
           }}
         ><Icon name="web" /></button>
-        <RestartWhenIdleButton />
+        <RestartNowButton />
         <ShutdownWhenIdleButton />
+        <MergeOnlyButton />
         <button
           className="cth-titlebar-nodrag cth-tip"
           onClick={() => void window.cth.desktopEnter()}
@@ -442,6 +444,7 @@ export function App() {
 
       </div>
       <RestartPendingBanner />
+      <MergeOnlyBanner />
 
       <div style={{
         flex: 1, minHeight: 0,

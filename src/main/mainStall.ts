@@ -1,9 +1,11 @@
 // Stall ladder, backlog and Camp failure cards (split out of index.ts by card 4500)
+import { heldCards } from '../shared/settleHandoff';
 import { agentStamp } from './agentTime';
 import { ipcMain, app, shell, BrowserWindow, dialog, clipboard } from './electronBridge';
 import { type RestartResult, finishCampShutdown, type WatchdogRequest, type PreparedWatchdog } from './campRestart';
 import { maintenanceReasons } from './restartPending';
 import { campBuildLocked, campActivityHolders } from './campActivity';
+import { autobuildBlocker } from './campBuildQueue';
 import { campRepo } from './workspacePaths';
 import { runBossPush } from './bossPush';
 import { execFile, spawn } from 'node:child_process';
@@ -28,23 +30,23 @@ import { type LocalSkill, listLocalSkills, loadCatalog, installSkill, uninstallS
 import { loadRuntimeModelCatalogWithAgy } from './runtimeModelCatalog';
 import { poolClaimReleasePatch } from './poolWakeRetry';
 import { DEFAULT_PRIORITY } from '../shared/taskPriority';
-import { isBacklogged } from '../shared/backlog';
-import { configWatcher, control, hive, hookServer, ptyManager, ptyToAgent, restartPending, rosterWatcher, telemetry, todoNudger } from './mainBoot';
+import { configWatcher, control, hive, hookServer, ptyManager, ptyToAgent, restartPending, rosterWatcher, telemetry, todoNudger, turnsHeld } from './mainBoot';
 import { allowQuit, clearMissionTimers, integrationBroker, knowledge, memory, persist, reflector, setAllowQuit, externalRestartQuitting, setExternalRestartQuitting, teardownPty } from './mainPty';
 import { openFloor } from './mainWindow';
 import { clearContextTimers, liveWebContents, ptyForAgent, skillsResourceDir } from './mainBeats';
 import { stopSlackServer, stopWebhookDoneObserver, stopWebhookServer } from './mainSlack';
-import { closingWorkerStatus, restartCampNow, setRestartPending } from './mainPool';
+import { closingWorkerStatus, restartCampNow } from './mainPool';
 import { agentRestarter, liveSessions, stallLadder } from './mainEngine';
 import { writeHandoff } from './mainLimits';
 import { campBuildQueue, nudgeWorker, stopEphemeralWorkerWatcher } from './mainServices';
 import { sendTodoNudge } from './mainNudges';
 import { agentSdkWorker } from './mainBrokers';
 import { type QuitVia, createCampQuit } from './campQuit';
-import { createCloseDrain, drainBatchGate } from './closeDrain';
-import { createQuitWatchdog } from './quitWatchdog';
-import { drainForExternalRestart } from './campExternalRestart';
+import { createCloseDrain, createConfirmCloseHandler, drainBatchGate } from './closeDrain';
+import { createQuitWatchdog, createTeardownAndQuit } from './quitWatchdog';
+import { createQuitForExternalRestart } from './campExternalRestart';
 import { DRAIN_GATE_CAP_MS } from './restartResume';
+import type { BossMailKind } from '../shared/bossLane';
 
 // ─── IPC: model catalog (runtime data, re-read per picker open) ─────────────
 /** Each distinct catalog error is logged once, not on every picker open. */
@@ -275,7 +277,7 @@ export function installStall(): void {
   // clipboard holds no image (e.g. a normal text paste).
   ipcMain.handle('clipboard:saveImage', async () => {
     try {
-      const img = clipboard.readImage();
+      const img = await clipboard.readImage(); // a promise in the hive host (main owns the clipboard)
       if (img.isEmpty()) return { ok: false as const, error: 'no image in clipboard' };
       const dir = join(app.getPath('temp'), 'cth-pastes');
       mkdirSync(dir, { recursive: true });
@@ -304,15 +306,8 @@ export function installStall(): void {
     ));
   ipcMain.handle('history:search', (_evt, query: unknown, limit: unknown) =>
     persist.searchHistory(typeof query === 'string' ? query : '', typeof limit === 'number' ? limit : undefined));
-  ipcMain.handle('app:confirmClose', () => {
-    // Card 857: the close waits for the in-flight batch gate with the lanes held; a second confirm, or one during a
-    // restart drain, quits at once. confirm() decides before the restart's hold is cancelled below.
-    const closed = closeDrain.confirm();
-    cancelCampShutdown();
-    closingTime.cancel(); // a hard quit overrides a wrap-up in progress
-    // Not awaited: the modal stays open, so a second confirm can quit at once while the gate drains.
-    void closed.then((r) => { if (!r.ok) console.error('[quit] close drain:', r.error); });
-  });
+  // Kill: terminate the PTYs and quit now. No wrap-up mail, no wait on the batch gate or the orchestrator.
+  ipcMain.handle('app:confirmClose', createConfirmCloseHandler({ cancelCampShutdown, closingTime: { cancel: () => closingTime.cancel() }, closeDrain: { kill: () => closeDrain.kill() } }));
   ipcMain.handle('app:cancelClose', () => {
     // The modal closes on the renderer side. The one thing main owes anybody here
     // is the truth about a restart-to-install: if this quit was one, it has just
@@ -367,8 +362,7 @@ export function installStall(): void {
   });
 
   hive.setRestartCampHook((sender, request) => {
-    if (request.cancel) return restartPending.cancel(sender) ? { ok: true } : { ok: false, error: 'No Camp restart is pending.' };
-    if (request.when === 'idle') return setRestartPending(sender);
+    if (request.cancel) return restartPending.cancel(sender) ? { ok: true } : { ok: false, error: 'Nothing is pending to cancel.' };
     return restartCampNow(sender, request);
   });
 }
@@ -377,13 +371,12 @@ export function installStall(): void {
 /** Tear the harness down and quit. Shared by the hard "kill all & quit" path
  *  and the closing-time conclusion (after the god confirmed the floor saved). */
 export function teardownAndQuit(via: QuitVia): void {
-  hive.quitting = true;
-  quitWatchdog.arm();
-  campQuit(via);
+  teardownAndQuitWith(via);
 }
 
 const quitWatchdog = createQuitWatchdog({ exit: (code) => app.exit(code) });
 const campQuit = createCampQuit({ log: (e) => hive.appendLog(e), teardown: () => teardownNow() });
+const teardownAndQuitWith = createTeardownAndQuit<QuitVia>({ setQuitting: (q) => { hive.quitting = q; }, watchdog: quitWatchdog, quit: (via) => campQuit(via) });
 
 /** Card 857: a confirmed close holds the merge lanes and waits for the in-flight batch gate before it quits. */
 const closeDrain = createCloseDrain({
@@ -427,31 +420,28 @@ export function parkExternalRestartAgents(ids: string[]): void {
   hive.flushWritesSync();
 }
 
-export async function quitForExternalRestart(request: { token: string }): Promise<void> {
-  if (externalRestartQuitting || allowQuit) return;
-  setExternalRestartQuitting(true);
-  setAllowQuit(true);
-  try { cancelCampShutdown(); } catch (error) { console.error('[camp-restart] cancel shutdown:', error); }
-  await drainForExternalRestart({
-    token: request.token,
-    capMs: DRAIN_GATE_CAP_MS,
-    hold: () => hive.holdGateDrain('restart'),
-    drain: () => drainBatchGate(Date.now(), () => false, () => hive.batchGateRun),
-    log: (row) => hive.appendLog(row),
-    quit: parkAndQuitForExternalRestart
-  }).catch((error) => console.error('[camp-restart] drain:', error));
-}
+export const quitForExternalRestart = createQuitForExternalRestart({
+  capMs: DRAIN_GATE_CAP_MS,
+  quitting: () => externalRestartQuitting || allowQuit,
+  setExternalRestartQuitting,
+  setAllowQuit,
+  setHiveQuitting: (value) => { hive.quitting = value; },
+  watchdog: quitWatchdog,
+  cancelShutdown: () => cancelCampShutdown(),
+  holdLane: () => hive.holdGateDrain('external'),
+  releaseLane: () => hive.releaseGateDrain('external'),
+  drain: () => drainBatchGate(Date.now(), () => false, () => hive.batchGateRun),
+  log: (row) => hive.appendLog(row),
+  parkAndQuit: () => parkAndQuitForExternalRestart(),
+  onError: (error) => console.error('[camp-restart] external restart:', error)
+});
 
+/** Throws on a failed step so drainForExternalRestart releases the lane and clears the quit flags (card 857). */
 function parkAndQuitForExternalRestart(): void {
-  try {
-    const sdkIds = Object.keys(hive.registry().agents).filter((id) => agentSdkWorker.isActive(id));
-    parkExternalRestartAgents([...new Set([...ptyToAgent.values(), ...sdkIds])]);
-    for (const id of ptyToAgent.keys()) teardownPty(id, { dormant: true, caller: 'teardown-dormant:external-restart', reason: 'parked for an external restart' });
-    teardownAndQuit('external-restart');
-  } catch (error) {
-    // The replacement can recover the floor from the request on disk.
-    console.error('[camp-restart] headless quit:', error);
-  }
+  const sdkIds = Object.keys(hive.registry().agents).filter((id) => agentSdkWorker.isActive(id));
+  parkExternalRestartAgents([...new Set([...ptyToAgent.values(), ...sdkIds])]);
+  for (const id of ptyToAgent.keys()) teardownPty(id, { dormant: true, caller: 'teardown-dormant:external-restart', reason: 'parked for an external restart' });
+  teardownAndQuit('external-restart');
 }
 
 // ─── IPC: closing time (graceful, data-loss-free shutdown) ──────────────────
@@ -463,8 +453,8 @@ export let closingTime!: ClosingTimeController;
 export let campInstallDir!: ReturnType<typeof join>;
 export let campShutdown: { label: 'restart' | 'shutdown'; complete: () => Promise<RestartResult>; cancel: () => void } | undefined;
 
-export function mailCampBoss(subject: string, body: string, opts?: { digest?: boolean }): void {
-  hive.send({ to: 'boss', act: 'inform', subject, body, ...(opts?.digest ? { digest: true } : {}) }, 'harness');
+export function mailCampBoss(subject: string, body: string, opts?: { digest?: boolean; bossKind?: BossMailKind }): void {
+  hive.send({ to: 'boss', act: 'inform', subject, body, ...(opts?.digest ? { digest: true } : {}), ...(opts?.bossKind ? { bossKind: opts.bossKind } : {}) }, 'harness');
 }
 
 /** A Camp build or restart failure is a pool card (card 2233), so the Boss is not woken for it. A refused add falls back to mail. */
@@ -489,6 +479,8 @@ export function logStallRung(agentId: string, rung: 'nudge' | 'restart' | 'resta
 
 /** Rung 1: the guarded todo nudge for pending cards and the inbox nudge for pending mail, typed into a live session. */
 export function nudgeStalled(agentId: string, reason: string, work: { taskIds: string[]; messageIds: string[] }): Promise<boolean> {
+  // Asked again here: a hold set while the proxy probe ran still stops the nudge (and logs no undelivered row).
+  if (turnsHeld()) return Promise.resolve(false);
   return deliverStallNudge(agentId, reason, work, {
     pty: ptyForAgent,
     todoCards: (id, taskIds) => todoNudger.nudgeCards(id, (tasksOf(hive.tasks()) as unknown as NudgeCard[]).filter((c) => taskIds.includes(String(c.id)))),
@@ -501,6 +493,8 @@ export function nudgeStalled(agentId: string, reason: string, work: { taskIds: s
 
 /** Rung 2: a forced restart, handing the agent's card on to a fresh session. */
 export function restartStalled(agentId: string, reason: string): boolean {
+  // Asked again here: a restart or shutdown pending since the beat began kills no idle session.
+  if (turnsHeld()) return false;
   return restartStalledAgent(
     agentId, reason, hive.registry().godId ?? undefined,
     (god, opts) => agentRestarter.restart(god, opts),
@@ -530,7 +524,7 @@ export function cancelCampShutdown(): void {
 
 export function finishClosingTime(): void {
   const shutdown = campShutdown;
-  if (!shutdown) { if (!allowQuit) teardownAndQuit('close'); return; }
+  if (!shutdown) { if (!allowQuit) void closeDrain.confirm(); return; } // wrap-up conclusion waits out an in-flight batch gate
   void finishCampShutdown(shutdown, () => campShutdown === shutdown, (error) => {
     cancelCampShutdown();
     closingTime.cancel(true);
@@ -568,16 +562,14 @@ export function startCampRestartWatchdog(request: WatchdogRequest, root: string)
   });
 }
 
-export function campMaintenanceBlockers(root: string, more: { spawning?: readonly string[]; wrapUp?: boolean } = {}): string[] {
-  const autobuild = campBuildQueue?.isBuilding() ? 'queue' : campBuildLocked(campInstallDir) ? 'lock' : null;
-  const built = campBuildQueue?.status();
-  const autobuildDetail = built?.state === 'building' && built.sha ? `${built.sha.slice(0, 8)} building for ${Math.round((built.ageMs ?? 0) / 1000)}s` : undefined;
-  return maintenanceReasons({ mergesBy: campActivityHolders(root, 'merge'), autobuild, autobuildDetail, spawning: more.spawning ?? [], wrapUp: more.wrapUp === true });
+export function campMaintenanceBlockers(root: string, more: { spawning?: readonly string[]; wrapUp?: boolean; gates?: readonly string[] } = {}): string[] {
+  const { autobuild, autobuildDetail } = autobuildBlocker(campBuildQueue, () => campBuildLocked(campInstallDir));
+  return maintenanceReasons({ mergesBy: campActivityHolders(root, 'merge'), autobuild, autobuildDetail, spawning: more.spawning ?? [], wrapUp: more.wrapUp === true, gates: more.gates ?? [] });
 }
 
 /** Between turns: a Stop, or, holding no doing card, an idle Notification (todoNudge.ts). */
 export function agentAtRest(agentId: string, tasks: readonly NudgeCard[] = tasksOf(hive.tasks()) as NudgeCard[]): boolean {
-  return todoNudger.atRest(agentId, tasks.some((t) => t?.status === 'doing' && t.assignee === agentId && !isBacklogged(t)));
+  return todoNudger.atRest(agentId, heldCards(agentId, tasks).length > 0);
 }
 
 /** Other modules assign campShutdown through this setter (an import cannot be assigned). */

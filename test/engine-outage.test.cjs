@@ -22,6 +22,7 @@ const { codexActivityFromTail } = loadTs('src/main/codexUsage.ts');
 const { NO_PROGRESS_MS } = loadTs('src/main/quotaWatch.ts');
 const { SPAWN_STALL_DEFAULT_MIN } = loadTs('src/main/spawnStall.ts');
 const { createAgentPicker } = loadTs('src/main/agentPick.ts');
+const { redactSecrets } = loadTs('src/main/hiveTypes.ts');
 const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 const { engineFor } = loadTs('src/main/engineChoice.ts');
 const { entryLabel } = loadTs('src/shared/modelEntry.ts');
@@ -368,6 +369,7 @@ function firstTurnHarness({ walk = ['codex', 'claude'], usage = undefined, held 
   const { startupHasUsage } = loadTs('src/main/quotaWatch.ts');
   const rows = [];
   const restarts = [];
+  const evidence = [];
   const answered = [];
   const engineOutages = new EngineOutages({ log: (r) => rows.push(r) });
   const realAnswered = engineOutages.answered.bind(engineOutages);
@@ -392,21 +394,70 @@ function firstTurnHarness({ walk = ['codex', 'claude'], usage = undefined, held 
     startupHasUsage, engineFor, FIRST_TURN_MS,
     modelActivity: new Map(),
     noProgressPendingWork: () => ({ taskIds: ['task-1'], messageIds: [] }),
+    campHeldCardIds: () => new Set(),
+    checkpointRestarts: new Set(),
     tasksOf: () => [],
     unityBroker: { waitingCardIds: () => new Set() },
     switchingHeld: (id) => switching && id === 'bulbasaur',
     quotaBlockedFor: (id) => held && id === 'bulbasaur',
     exhaustedEngines: () => ({}),
     engineOutages,
+    saveFirstTurnEvidence: (agentId, engine, reason) => evidence.push({ agentId, engine, reason }),
     agentWalk: () => ({ walk: walk.map((e) => ({ entry: entries[e] })) }),
     stallLadder: { clear: () => {} },
     agentRestarter: { restart: (god, opts) => { restarts.push({ god, ...opts }); return Promise.resolve(); } },
     console
   });
   const beat = (nowMs) => fns.checkFirstTurns(live, nowMs);
-  return { beat, rows, restarts, answered, engineOutages, sample, FIRST_TURN_MS };
+  return { beat, rows, restarts, evidence, answered, engineOutages, sample, FIRST_TURN_MS };
 }
 const codexSample = (ts, tokens) => ({ ts, input: tokens, output: 0, cacheRead: 0, cacheCreation: 0 });
+
+test('checkFirstTurns: only a worker with pending work, no switch and no quota block claims the trial slot', () => {
+  const { EngineOutages, FirstTurnWatch, FIRST_TURN_MS, ENGINE_FAILURE_HOLD_MS } = outage();
+  const { startupHasUsage } = loadTs('src/main/quotaWatch.ts');
+  const engineOutages = new EngineOutages({ log: () => {} });
+  engineOutages.workerFailed('tepig', 'agy', 'no model output', T0);
+  const now = T0 + ENGINE_FAILURE_HOLD_MS + MIN;
+  const agy = { provider: 'antigravity', model: 'gemini-4-hydrogen-medium' };
+  assert.equal(engineFor(agy.provider, agy.model), 'agy');
+  const ids = ['idle', 'quota', 'switching', 'ready'];
+  const live = ids.map((id) => ({ id, isGod: false, tier: 'medium', current: agy }));
+  const sessions = new Map(ids.map((id) => [id, { atMs: now - 1000, provider: 'antigravity', cwd: '/w' }]));
+  const fns = extract(['modelActivityAt', 'engineFailed', 'checkFirstTurns'], {
+    hive: {
+      registry: () => ({ godId: 'god', agents: Object.fromEntries(ids.map((id) => [id, { provider: 'antigravity', sessionId: id }])) }),
+      tasks: () => ({}), inbox: () => [], appendLog: () => {}
+    },
+    liveSessions: sessions,
+    firstTurnWatch: new FirstTurnWatch(),
+    closingTime: { isActive: () => false },
+    readConfig: () => ({}),
+    telemetry: { snapshot: () => ({ usage: [] }) },
+    offTranscriptUsage: () => undefined,
+    startupHasUsage, engineFor, FIRST_TURN_MS,
+    modelActivity: new Map(),
+    noProgressPendingWork: (id) => (id === 'idle' ? null : { taskIds: ['task-1'], messageIds: [] }),
+    campHeldCardIds: () => new Set(),
+    checkpointRestarts: new Set(),
+    tasksOf: () => [],
+    unityBroker: { waitingCardIds: () => new Set() },
+    switchingHeld: (id) => id === 'switching',
+    quotaBlockedFor: (id) => id === 'quota',
+    exhaustedEngines: () => ({}),
+    engineOutages,
+    agentWalk: () => ({ walk: [{ entry: agy }] }),
+    stallLadder: { clear: () => {} },
+    agentRestarter: { restart: () => Promise.resolve() },
+    console
+  });
+  fns.checkFirstTurns(live.slice(0, 3), now);
+  assert.equal(engineOutages.blocks('other', 'agy', now), false, 'idle, quota-blocked and switching workers leave the slot open');
+  fns.checkFirstTurns(live, now);
+  assert.equal(engineOutages.blocks('other', 'agy', now), true, 'the eligible worker took it');
+  assert.equal(engineOutages.blocks('ready', 'agy', now), false, 'the holder itself is not blocked');
+  for (const id of ['idle', 'quota', 'switching']) assert.equal(engineOutages.blocks(id, 'agy', now), true, id + ' is blocked behind the holder');
+});
 
 test('checkFirstTurns: a silent worker with a card fails at the window, once, onto another engine; the Boss never does', () => {
   const h = firstTurnHarness({ usage: codexSample(T0 + 1000, 0) });
@@ -415,12 +466,47 @@ test('checkFirstTurns: a silent worker with a card fails at the window, once, on
   assert.equal(h.restarts.length, 0, 'not before the window');
   h.beat(T0 + h.FIRST_TURN_MS);
   assert.equal(h.restarts.length, 1);
+  assert.deepEqual(h.evidence.map((e) => [e.agentId, e.engine]), [['bulbasaur', 'codex']], 'the dead launch screen is kept once, before the restart');
   assert.equal(h.restarts[0].agentId, 'bulbasaur', 'the silent Boss is left to its own ladder');
   assert.match(h.restarts[0].reason, /codex/);
   assert.equal(h.engineOutages.blocks('bulbasaur', 'codex', T0 + h.FIRST_TURN_MS + MIN), true);
   assert.deepEqual(h.rows.filter((r) => r.kind === 'engine-unavailable').map((r) => r.engine), ['codex']);
   h.beat(T0 + h.FIRST_TURN_MS + MIN);
   assert.equal(h.restarts.length, 1, 'one failure per session');
+});
+
+test('saveFirstTurnEvidence: real function writes the 20KB screen tail with a header, logs the file, and swallows failures', () => {
+  const os = require('node:os');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ftev-'));
+  fs.mkdirSync(path.join(root, 'agents', 'bulbasaur'), { recursive: true });
+  const rows = [];
+  let scrollback = 'HEAD' + 'x'.repeat(30_000) + 'TAIL';
+  const bind = (over = {}) => extract(['saveFirstTurnEvidence'], {
+    hive: { root: () => root, appendLog: (r) => rows.push(r) },
+    ptyForAgent: (id) => (id === 'bulbasaur' ? 'pty1' : undefined),
+    ptyManager: { scrollback: () => scrollback },
+    writeFileSync: fs.writeFileSync, join: path.join, redactSecrets,
+    FIRST_TURN_EVIDENCE_BYTES: 20_000, console: { warn() {} }, ...over
+  }).saveFirstTurnEvidence;
+  bind()('bulbasaur', 'agy', 'no output', 1234);
+  const file = path.join(root, 'agents', 'bulbasaur', 'first-turn-stall-1234.txt');
+  const text = fs.readFileSync(file, 'utf8');
+  assert.match(text, /^agent bulbasaur engine agy: no output\n--- scrollback \(raw, tail\) ---\n/);
+  const screen = text.split('--- scrollback (raw, tail) ---\n')[1];
+  assert.equal(screen.length, 20_000);
+  assert.ok(screen.endsWith('TAIL') && !screen.includes('HEAD'));
+  assert.deepEqual(rows, [{ kind: 'first-turn-evidence', agentId: 'bulbasaur', engine: 'agy', file }]);
+  scrollback = 'auth failed sk-ant-abcdefghijklmnopqrstuvwxyz0123456789 and ghp_abcdefghijklmnopqrstuvwxyz0123456789 end';
+  bind()('bulbasaur', 'agy', 'r', 5);
+  const red = fs.readFileSync(path.join(root, 'agents', 'bulbasaur', 'first-turn-stall-5.txt'), 'utf8');
+  assert.ok(!/sk-ant-abcdef|ghp_abcdef/.test(red) && red.includes('[redacted]'));
+  rows.pop();
+  scrollback = 'HEAD' + 'x'.repeat(30_000) + 'TAIL';
+  bind()('ghost', 'agy', 'r', 1);
+  assert.equal(rows.length, 1);
+  assert.doesNotThrow(() => bind({ writeFileSync: () => { throw new Error('disk'); } })('bulbasaur', undefined, 'r', 2));
+  assert.equal(rows.length, 1);
+  fs.rmSync(root, { recursive: true, force: true });
 });
 
 test('checkFirstTurns: token output after the start is an answer; an off-transcript sample from the last session is not', () => {

@@ -1,11 +1,11 @@
 // HiveManager: hive and agent folder setup, shims and hook installs for Claude, Codex and Gemini.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
-import { type AgentMcp, type AgentMcpId, claudeMcpConfig, cleanAgentMcp, enabledAgentMcp, setCodexMcpServers } from '../shared/agentMcp';
+import { AGENT_MCP_IDS, type AgentMcp, type AgentMcpId, claudeMcpConfig, cleanAgentMcp, enabledAgentMcp, setCodexMcpServers } from '../shared/agentMcp';
 import { CAMP_EFFORT } from '../shared/effort';
 import { CARD_NEEDS, type CardNeed, cardNeedsOf, chromeLaunch } from '../shared/cardNeeds';
 import { CLAUDE_HOOK_ADAPTER, codexClaudeHookCommands } from './claudeHookAdapter';
 import { CODEX_SUBAGENT_CATALOG, catalogFetchedAt, codexNoSubagentArgs, disableCodexSubagents, stripSubagentCatalog } from '../shared/codexSubagents';
-import { CORE_CAP, type ContextManifest, type KindLayer, buildCore, buildPack, claudeSkillOverrides, guardDenialRates, manifestLint, memoryFileNames, readGuardDenials, skillNames } from './contextPack';
+import { CORE_CAP, EMPTY_LAYER, WORKER_PACK_CAP, type ContextManifest, type KindLayer, agentNames, agentServersFirst, buildCore, buildPack, guardDenialRates, manifestLint, memoryFileNames, readGuardDenials, skillNames, workerAgentMcp, workerDisallowedTools, workerSkillOverrides } from './contextPack';
 import { CardContextError, priorAssigneeLine } from './cardClone';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { type CodexSandboxLevel, isCodexSandboxLevel, mergeHookTrust, normalizeCodexSandbox, setSandboxWorkspaceWrite, setTomlTableKey, setTopLevelTomlKey, trustOwnHooks } from '../shared/codexSandbox';
@@ -20,6 +20,7 @@ import { MEMPALACE_SEARCH_LOG_CJS } from './mempalaceSearchLog';
 import { type McpStdioSpec, catalogMcpServers } from '../shared/mcpCatalog';
 import { type SpawnedWorkerRecord, retiredOnClose } from '../shared/spawnedWorkers';
 import { planDormancy, type StartWork } from '../shared/dormantWake';
+import { PICHU_ID, PICHU_NAME, PICHU_ROLE } from '../shared/bossLane';
 import { agentGitDirs, enclosingRepo, gitDirsOf } from './gitDirs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { bridgeOf, isClaudeProvider, isHiveAwareProvider, providerPreset } from '../shared/agentProvider';
@@ -34,7 +35,6 @@ import { preferredAgentRole } from '../shared/agentRole';
 import { BOSS_WEB_TOOLS, CORE_RATES_TTL_MS, PROTOCOL_STAMP_FILES, PROXY_BIND_ATTEMPTS, PROXY_BIND_BACKOFF_MS, ensureMineIgnore, writeIfChangedIn, type AgentMeta, type HiveTask, type McpDefaultsMap, type Registry, type SpawnInjection, type WorkerContext } from './hiveTypes';
 import { COMMANDS_MD, GEMINI_HOOK_SHIM, HIVE_BLENDER_SH, HOOK_SHIM, PROTOCOL_MD, PROXY_BRIDGE_SHIM, listCodexHooks, protocolBossMarkdown } from './hiveDocs';
 import type { HiveManager } from './hive';
-
 
 
 /** Write the `node` shim described above. Best-effort: on failure the dir is
@@ -110,7 +110,6 @@ export function writeRuntimeShims(this: HiveManager): void {
 }
 
 
-
 /** Build a hook command string that runs `script` under the guaranteed node,
  *  DOUBLE-QUOTED (safe for paths with spaces). */
 export function nodeRun(this: HiveManager, script: string, ...args: string[]): string {
@@ -119,14 +118,12 @@ export function nodeRun(this: HiveManager, script: string, ...args: string[]): s
 }
 
 
-
 /** Same, but UNQUOTED — only for configs or platforms that cannot preserve
  *  embedded quotes. POSIX JSON hook configs must use nodeRun() because the
  *  user-selected hive path may legitimately contain spaces. */
 export function nodeRunUnquoted(this: HiveManager, script: string, ...args: string[]): string {
   return [this.nodeLauncher() ?? 'node', script, ...args].join(' ');
 }
-
 
 
 // — bootstrap —
@@ -148,6 +145,7 @@ export function ensureHive(this: HiveManager): void {
   if (!this.store.exists(registry)) {
     this.writeJson(registry, { godId: null, agents: {} } as Registry);
   }
+  if (this.standingDispatcher) this.ensureDispatcher(root);
   const userCodexHome = join(homedir(), '.codex');
   for (const [id, agent] of Object.entries(this.registry().agents)) {
     const codexHome = join(root, 'agents', id, '.codex');
@@ -201,6 +199,25 @@ export function ensureHive(this: HiveManager): void {
 }
 
 
+/** Pichu, the Boss's dispatcher lane (shared/bossLane.ts): a dormant registry entry with an inbox, so
+ *  dispatcher mail lands and the renderer's dormant wake starts it. An existing hive gains it on first boot. */
+export function ensureDispatcher(this: HiveManager, root: string): void {
+  const reg = this.registry();
+  // A hive without a Boss has no lane to split.
+  if (!reg.godId) return;
+  const prev = reg.agents[PICHU_ID];
+  const dir = join(root, 'agents', PICHU_ID);
+  this.store.mkdirp(join(dir, 'inbox', '.done'));
+  this.store.mkdirp(join(dir, 'outbox', '.sent'));
+  if (prev?.isDispatcher && prev.directAssignOnly && prev.role === PICHU_ROLE) return;
+  const godCwd = reg.godId ? reg.agents[reg.godId]?.cwd : undefined;
+  reg.agents[PICHU_ID] = prev
+    ? { ...prev, isDispatcher: true, directAssignOnly: true, role: PICHU_ROLE }
+    : { id: PICHU_ID, name: PICHU_NAME, provider: 'claude', role: PICHU_ROLE, capabilities: [], cwd: godCwd ?? root, isDispatcher: true, directAssignOnly: true, status: 'idle', lastSeen: 0, dormant: true };
+  this.atomicWriteJson(join(root, 'registry.json'), reg);
+  this.appendLog({ kind: 'dispatcher-ensured', agentId: PICHU_ID, created: !prev });
+}
+
 
 /** mtime and size of the protocol files and their hash record; any edit, removal or rewrite changes it. */
 export function protocolFilesStamp(this: HiveManager, root: string): string {
@@ -209,7 +226,6 @@ export function protocolFilesStamp(this: HiveManager, root: string): string {
     return s ? `${s.mtimeMs}:${s.size}` : 'missing';
   }).join('|');
 }
-
 
 
 /** Writes PROTOCOL.md, PROTOCOL-BOSS.md and COMMANDS.md from the bundle unless the hive copy was edited since the
@@ -242,7 +258,6 @@ export function ensureProtocolFiles(this: HiveManager, root: string): void {
 }
 
 
-
 /** For per-write and per-spawn paths: ensureHive rewrites shims and protocol files, too costly on every ledger
  *  save or spawn. App start runs the full bootstrap; a deleted ledger, protocol or bin dir reruns it. */
 export function ensureHiveOnce(this: HiveManager): void {
@@ -251,7 +266,6 @@ export function ensureHiveOnce(this: HiveManager): void {
     && ['tasks.json', 'PROTOCOL.md', 'bin'].every((name) => this.store.exists(join(root, name)))) return;
   this.ensureHive();
 }
-
 
 
 /** Points a registry entry whose cwd is invalid (cwdValid false) at the folder a card start placed. A valid
@@ -315,6 +329,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
      *  MemPalace dir, which `mempalace` mutates). Absolute paths; ignored
      *  for providers without a sandbox. */
     extraWritableDirs?: string[];
+    jailed?: boolean; // in the agent jail: the worker launch denies JAILED_USELESS_TOOLS
     /** False drops the Claude sandbox block; the Edit/Write dirs stay. */
     sandbox?: boolean;
     /** True sets `disableBundledSkills` for a Claude worker (never the Boss, whose
@@ -350,6 +365,8 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   const reg = this.registry();
   const prev = reg.agents[meta.id];
   if (meta.cwd) meta = { ...meta, cwd: expandTilde(meta.cwd) };
+  // Pichu keeps its dispatcher flag and role through a renderer respawn that does not carry them.
+  if (prev?.isDispatcher || meta.id === PICHU_ID) meta = { ...meta, isDispatcher: true, directAssignOnly: true, role: PICHU_ROLE };
   const role = preferredAgentRole(meta.role, prev?.role, !!meta.isGod);
   meta = { ...meta, role };
 
@@ -407,6 +424,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   if (!prev && !meta.isGod && !meta.isAssistant && !meta.directAssignOnly) this.poolEnrollSink?.(meta.id, role);
   this.appendLog({ kind: 'spawn', agentId: meta.id, name: meta.name, isGod: !!meta.isGod });
   if (meta.isGod) this.scheduleCampMcpCheck(meta);
+  if (meta.isGod && this.standingDispatcher) this.ensureDispatcher(root);
   // Only logs on an invalid cwd (rare) — not a per-spawn line, so no log spam.
   if (!cwd.valid) {
     this.appendLog({ kind: 'cwd_invalid', agentId: meta.id, cwd: meta.cwd, issue: cwd.issue });
@@ -420,7 +438,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   this.nudges.startSession(meta.id, !opts.resumePrompt && (start.typeIt || !isClaudeProvider(meta.provider ?? 'claude')) ? fresh.namedIds : []);
   // The Boss (and its prep assistant) keep the context they always had.
   const packEngine = isClaudeProvider(meta.provider ?? 'claude') || meta.provider === 'codex';
-  const work = meta.isGod || meta.isAssistant ? null : await this.workerContext(meta, root, packEngine);
+  const work = meta.isGod || meta.isAssistant || meta.isDispatcher ? null : await this.workerContext(meta, root, packEngine);
   const spawnCwd = work?.cwd ?? (meta.cwd ? expandTilde(meta.cwd) : undefined);
   if (work) this.store.writeText(identity, this.identityText({ ...meta, cwd: work.cwd }));
   // A card clone the harness placed is the folder the worker now runs in. A registry cwd that no longer
@@ -517,7 +535,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
               [...(opts.extraWritableDirs ?? []), ...projectDirs, ...gitDirs]);
             const camp = meta.isGod ? this.campMcpEntry(root, opts) : undefined;
             if (camp) camp.env.AGENT_ID = meta.id;
-            env.CODEX_HOME = this.installCodexHooks(dir, meta.id, writable, this.capabilitiesOf(meta.id).network, enabledAgentMcp(prev?.mcp), spawnCwd, work ? work.layer : undefined, camp);
+            env.CODEX_HOME = this.installCodexHooks(dir, meta.id, writable, this.capabilitiesOf(meta.id).network, workerAgentMcp(work?.layer, AGENT_MCP_IDS, enabledAgentMcp(prev?.mcp)), spawnCwd, work ? work.layer : undefined, camp);
             preArgs.push('-c', `model_reasoning_effort=${JSON.stringify(CAMP_EFFORT)}`);
             if (meta.isGod) preArgs.push('-c', 'web_search="disabled"');
             const catalog = join(env.CODEX_HOME, CODEX_SUBAGENT_CATALOG);
@@ -690,13 +708,18 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     catalog.camp = { ...camp, env: { ...camp.env, AGENT_ID: meta.id } };
   }
   // Every worker's bulk reading goes to a cheap-model helper (card 2479); the Boss's tools are unchanged.
-  if (!meta.isGod && !meta.isAssistant) catalog.camp_helper = this.helperMcpEntry(meta.id);
+  // Pichu gets the dispatcher's subset of the camp tools (campMcpServer.ts refuses the Decider's).
+  if (meta.isDispatcher) {
+    const camp = this.campMcpEntry(root, opts);
+    catalog.camp = { ...camp, env: { ...camp.env, AGENT_ID: meta.id, CAMP_ROLE: 'dispatcher' } };
+  }
+  if (!meta.isGod && !meta.isAssistant && !meta.isDispatcher) catalog.camp_helper = this.helperMcpEntry(meta.id);
   // Card 2480: a Claude worker finishes and patches its card through typed tools, not hand-written outbox JSON.
-  if (!meta.isGod && !meta.isAssistant) {
+  if (!meta.isGod && !meta.isAssistant && !meta.isDispatcher) {
     const camp = this.campMcpEntry(root, opts);
     catalog.camp = { ...camp, env: { ...camp.env, AGENT_ID: meta.id, CAMP_ROLE: 'worker' } };
   }
-  const mcpCfg = claudeMcpConfig(enabledAgentMcp(prev?.mcp), catalog);
+  const agentMcp = workerAgentMcp(meta.isGod ? undefined : work?.layer, AGENT_MCP_IDS, enabledAgentMcp(prev?.mcp)), mcpCfg = claudeMcpConfig(agentMcp, catalog); // card 2472
   if (mcpCfg) {
     this.writeJson(mcpPath, mcpCfg);
     args.push(`--mcp-config=${mcpPath}`);
@@ -711,6 +734,9 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     // AskUserQuestion is blocked: Lime cannot answer it from his phone. Every question
     // to him goes through ask_lime (the ASK ME board).
     args.push('--strict-mcp-config', '--chrome', '--disallowed-tools', ['AskUserQuestion', ...BOSS_WEB_TOOLS].join(','));
+  } else if (meta.isDispatcher) {
+    // Lime is the Decider's to ask: Pichu escalates to Pikachu instead.
+    args.push('--strict-mcp-config', '--disallowed-tools', ['Artifact', 'SendFeedback', 'AskUserQuestion', 'ScheduleWakeup', ...BOSS_WEB_TOOLS].join(','));
   } else {
     // Headless workers: strict MCP config drops user global MCPs (blender,
     // claude-in-chrome, claude.ai connectors) while keeping explicitly configured
@@ -718,10 +744,10 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     if (!args.includes('--strict-mcp-config')) args.push('--strict-mcp-config');
     if (chrome.flag && !args.includes('--chrome')) args.push('--chrome');
     if (!args.includes('--disallowed-tools') && !args.includes('--disallowedTools')) {
-      args.push('--disallowed-tools', 'Artifact,SendFeedback,AskUserQuestion,ScheduleWakeup,ReportFindings');
+      args.push('--disallowed-tools', workerDisallowedTools({ layer: work?.layer ?? EMPTY_LAYER, userAgents: work?.agents ?? [], jailed: opts.jailed === true, network: this.capabilitiesOf(meta.id).network }).join(','));
     }
   }
-  const claudeTools = await this.toolsLineFor(meta, undefined, Object.keys(catalog));
+  const claudeTools = await this.toolsLineFor(meta, undefined, Object.keys(catalog), meta.isGod ? undefined : agentServersFirst(agentMcp, Object.keys(mcpCfg?.mcpServers ?? {})));
   args.push('--append-system-prompt', work
     ? this.workerPack(meta, dir, root, opts, claudeTools, work)
     : this.injectedPrompt(meta, dir, root, opts.semanticMemory ?? false, opts.knowledgeGraph ?? false, opts.kgCliPath, claudeTools));
@@ -766,7 +792,10 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     settings.attribution = { commit: '', pr: '' };
     // The user's settings env sets Code Mode; this file is a flag layer above it, so it wins there too.
     if (chrome.flag) settings.env = { ...((settings.env as Record<string, string> | undefined) ?? {}), ...chrome.env };
-    this.writeJson(settingsPath, work ? { ...settings, ...this.workerClaudeSettings(work) } : settings);
+    const ws = work ? this.workerClaudeSettings(work) : undefined;
+    // the worker's deny rules join the sandbox's permissions (additionalDirectories) rather than replace them
+    const perms = ws?.permissions ? { permissions: { ...(settings.permissions as object | undefined), ...(ws.permissions as object) } } : {};
+    this.writeJson(settingsPath, ws ? { ...settings, ...ws, ...perms } : settings);
     args.push('--settings', settingsPath);
   }
   return { args, env, ...placed, ...(kickoff ? { kickoff } : {}) };
@@ -949,6 +978,7 @@ export function setDormancy(this: HiveManager, changes: { dormant: string[]; arc
       this.expireAgentShutdownOrders(id);
       const agent = reg.agents[id];
       if (!agent || (agent.dormant && !agent.archived)) continue;
+      if (cause?.supersededBy) { this.appendLog({ kind: 'dormant-refused', agentId: id, ...causeFields(cause), why: 'superseded-pty' }); continue; }
       if (agent.archived) {
         const problem = causeProblem(cause, 'any');
         if (problem) { this.appendLog({ kind: 'unarchive-refused', agentId: id, ...causeFields(cause), why: problem }); continue; }
@@ -1472,7 +1502,7 @@ export function lintManifestOnce(this: HiveManager, manifest: ContextManifest): 
   if (this.manifestLinted) return;
   this.manifestLinted = true;
   const skills = [...new Set([...skillNames(join(claudeConfigDir(), 'skills')), ...skillNames(join(homedir(), '.codex', 'skills'))])];
-  const problems = manifestLint(manifest, { skills, memory: memoryFileNames(join(claudeConfigDir(), 'memory')) });
+  const problems = manifestLint(manifest, { skills, memory: memoryFileNames(join(claudeConfigDir(), 'memory')), agents: agentNames(join(claudeConfigDir(), 'agents')) });
   if (!problems.length) return;
   console.error(`[hive] context-manifest.json lint:\n${problems.join('\n')}`);
   this.appendLog({ kind: 'context-manifest-lint', problems });
@@ -1505,20 +1535,23 @@ export function workerPack(this: HiveManager, meta: AgentMeta, dir: string, root
   const memoryDir = join(claudeConfigDir(), 'memory');
   let memoryIndex = '';
   try { memoryIndex = readFileSync(join(memoryDir, 'MEMORY.md'), 'utf8'); } catch { /* no global memory */ }
-  return buildPack({ core, layer: work.layer ?? { memory: [], skills: [] }, memoryIndex, memoryDir, volatile: [parts.volatile, priorAssigneeLine(work.prior)].filter(Boolean).join('\n') });
+  return buildPack({ core, layer: work.layer ?? EMPTY_LAYER, memoryIndex, memoryDir, volatile: [parts.volatile, priorAssigneeLine(work.prior)].filter(Boolean).join('\n'), onOverCap: (chars) => this.appendLog({ kind: 'pack-over-cap', agentId: meta.id, chars, cap: WORKER_PACK_CAP }) });
 }
 
 
 
 /** Per-session settings that keep the global CLAUDE.md, rules and auto-memory out of a worker
  *  (claudeMdExcludes reaches the user-level files: camp-card-keyed-context step 1) and turn off
- *  the skills its kind layer does not tag. */
+ *  the skills its kind layer does not tag. User-level ~/.claude/agents are denied by name, which drops
+ *  them from the Agent listing (~11k chars a session); built-in types stay. */
 export function workerClaudeSettings(this: HiveManager, work: WorkerContext): Record<string, unknown> {
   const claudeDir = claudeConfigDir();
-  const overrides = work.layer ? claudeSkillOverrides(work.layer, work.skills) : {};
+  const overrides = work.layer ? workerSkillOverrides(work.layer, work.skills) : {};
+  const deny = agentNames(join(claudeDir, 'agents')).filter((a) => !(work.layer?.agents ?? []).includes(a)).map((a) => `Agent(${a})`);
   return {
     claudeMdExcludes: [join(claudeDir, 'CLAUDE.md'), join(claudeDir, 'rules', '**')],
     autoMemoryEnabled: false,
+    ...(deny.length ? { permissions: { deny } } : {}),
     ...(Object.keys(overrides).length ? { skillOverrides: overrides } : {})
   };
 }

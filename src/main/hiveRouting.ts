@@ -4,6 +4,7 @@ import { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT } from '../shared/agentArchive';
 import { ARCHIVE_FILE } from '../shared/doneArchiveRead';
 import { ARCHIVE_LOCK, DONE_ARCHIVE_FIRST_SWEEP_MS, DONE_ARCHIVE_SWEEP_MS, DoneArchiveIndex, type DoneArchiveMigration, type DoneArchiveSweep, fsyncPath, sweepArchive, tryLock, unlock, verifyMigration } from './doneArchive';
 import { BOSS_PUSH_ACT } from './bossPush';
+import { pichuCloseRefusal } from './verdictsReady';
 import { CAPTURE_PAGE_ACT } from '../shared/pageCapture';
 import { CLEAR_PIN_ACT } from '../shared/agentClearPin';
 import { DEFAULT_RECENT_DONE_HOURS, pinRefs } from '../shared/doneArchivePlan';
@@ -12,6 +13,7 @@ import type { HelperUsage } from './claudeHelper';
 import { INTERRUPT_AGENT_ACT } from './agentInterrupt';
 import { RESTART_AGENT_ACT } from './agentRestart';
 import { RESTART_CAMP_ACT } from './campRestart';
+import { FRICTION_ACT, FRICTION_HANDLED_ACT, TOOL_GATE_ACT } from './friction';
 import { REVIEW_VERDICTS_ACT, judgedFindingIds, mergesOf } from './reviewVerdicts';
 import { RUN_CREDITS_CARD_ACT } from '../shared/creditsCardRun';
 import { type RelatedNotice, noteRelatedChanges } from '../shared/cardRelations';
@@ -26,14 +28,15 @@ import { declineMail, needsLimeApproval } from './harnessFfMerge';
 import { estimateCostUsd } from './pricing';
 import { hiveScratchRoot, migrateRegistryWorkerCwds } from './workspacePaths';
 import { isAgentConfigAct } from '../shared/modelBalance';
-import { isBossMailAlias } from './bossMail';
+import { isBossMailAlias, isBossMailTarget } from './bossMail';
+import { bossLaneTarget, classifyBossMail, isBossMailKind } from '../shared/bossLane';
 import { isShutdownOrder, isWrapUpAck } from './closingTime';
-import { isTaskAct } from './taskPatch';
+import { isTaskAct, joinNote } from './taskPatch';
 import { join } from 'node:path';
 import { mergeReviewStamp } from './mergeReviewStamp';
 import { noteOutboxSkip, pruneOutboxSkips, supersededDones } from './outboxSkip';
 import { mergeTaskLedger, retireSupersededAsks } from '../shared/taskLedger';
-import { renderTaskView } from './taskViews';
+import { renderBossDecisionView, renderTaskView } from './taskViews';
 import { reviewerMailError } from './reviewerMail';
 import { reworkEscalateError } from '../shared/reworkEscalate';
 import { selectBroadcastTargets } from '../shared/broadcast';
@@ -47,8 +50,12 @@ import { isDeepStrictEqual } from 'node:util';
 import { computeWaitingOn } from '../shared/waitingOn';
 import { settleHandoff, sharedClaimIds } from '../shared/settleHandoff';
 import type { ReviewPassed } from './reviewPassedMerge';
+import { refuseDoneWithoutSymptomCheck } from './symptomHold';
 
 
+
+// Failures for cards whose notes have a shape joinNote leaves alone: the count cannot live in the notes there.
+const oddNotesFailures = new WeakMap<object, Map<string, number>>();
 
 export async function withExploration<S extends { text: string; input: StartWork }>(this: HiveManager, meta: AgentMeta, start: S, cwd: string): Promise<S> {
   const cardId = start.input.tasks[0]?.id;
@@ -56,6 +63,8 @@ export async function withExploration<S extends { text: string; input: StartWork
   if (!explorer || meta.isGod || meta.isAssistant || !cardId) return start;
   const card = this.ledgerTasks().find((t) => t.id === cardId) as (HiveTask & { notes?: unknown; kind?: string }) | undefined;
   const notes = card && typeof card.notes === 'string' ? card.notes : card && Array.isArray(card.notes) ? (card.notes as string[]).join('\n') : '';
+  const oddFails = oddNotesFailures.get(this)?.get(cardId) ?? 0;
+  if (oddFails >= EXPLORATION_MAX_ATTEMPTS) return start;
   if (!card || !needsExploration({ id: cardId, brief: typeof card.brief === 'string' ? card.brief : undefined, notes })) return start;
   const found = await explorer({ id: cardId, title: card.title, description: card.description, brief: typeof card.brief === 'string' ? card.brief : undefined, notes, kind: card.kind }, cwd);
   if (found?.usage) this.appendHelperLedger(meta.id, found.usage, cardId);
@@ -65,7 +74,13 @@ export async function withExploration<S extends { text: string; input: StartWork
     const current = fresh && typeof fresh.notes === 'string' ? fresh.notes : fresh && Array.isArray(fresh.notes) ? (fresh.notes as string[]).join('\n') : '';
     const failures = explorationFailures(current) + 1;
     const tail = failures >= EXPLORATION_MAX_ATTEMPTS ? ': starting without exploration from now on' : ': one retry left';
-    this.patchTask(cardId, { notes: `${current ? `${current}\n` : ''}${EXPLORATION_FAILED_NOTE} (${failures}/${EXPLORATION_MAX_ATTEMPTS})${tail}` } as Partial<Omit<HiveTask, 'id'>>);
+    const next = joinNote(fresh?.notes, `${EXPLORATION_FAILED_NOTE} (${failures}/${EXPLORATION_MAX_ATTEMPTS})${tail}`);
+    if (next !== undefined) this.patchTask(cardId, { notes: next } as Partial<Omit<HiveTask, 'id'>>);
+    else {
+      const m = oddNotesFailures.get(this) ?? new Map<string, number>();
+      m.set(cardId, oddFails + 1);
+      oddNotesFailures.set(this, m);
+    }
     return start;
   }
   // Re-read the brief: the helper ran for up to 180 s and patchTask replaces the whole field.
@@ -101,6 +116,11 @@ export function claimNudgeIds(this: HiveManager, agentId: string, ids: readonly 
   return this.nudges.claim(agentId, ids, closing);
 }
 
+/** Undo a claimNudgeIds whose nudge was never delivered, so the mail is named again. */
+export function releaseNudgeIds(this: HiveManager, agentId: string, ids: readonly string[], closing: boolean): void {
+  this.nudges.release(agentId, ids, closing);
+}
+
 
 
 /** Repo roots named by the agent's todo/doing cards, inside its project dirs. */
@@ -133,12 +153,15 @@ export function refreshTaskViews(this: HiveManager, force = false): void {
     const dir = this.agentDir(id);
     if (!this.store.exists(dir)) continue;
     this.logCardSwitch(id, tasks);
-    const body = renderTaskView({ tasks, agentId: id, isBoss: !!a.isGod, tasksPath: join(root, 'tasks.json'), judged });
-    const path = join(dir, 'my-tasks.md');
-    try {
-      if (this.store.exists(path) && this.store.readText(path) === body) continue;
-      this.store.writeText(path, body);
-    } catch { /* best-effort; the next change retries */ }
+    const body = renderTaskView({ tasks, agentId: id, isBoss: !!a.isGod || !!a.isDispatcher, tasksPath: join(root, 'tasks.json'), judged });
+    const views: Array<[string, string]> = [[join(dir, 'my-tasks.md'), body]];
+    if (a.isGod) views.push([join(dir, 'boss-tasks.md'), renderBossDecisionView({ tasks, tasksPath: join(root, 'tasks.json') })]);
+    for (const [path, text] of views) {
+      try {
+        if (this.store.exists(path) && this.store.readText(path) === text) continue;
+        this.store.writeText(path, text);
+      } catch { /* best-effort; the next change retries */ }
+    }
   }
 }
 
@@ -199,7 +222,8 @@ export function normalize(this: HiveManager, partial: Partial<HiveMessage>, from
     ...(partial.digest === true && !Object.prototype.hasOwnProperty.call(this.registry().agents ?? {}, from) ? { digest: true } : {}),
     ...(partial.progress === true && act === 'inform' ? { progress: true } : {}),
     ...(partial.partial === true && act === 'done' ? { partial: true } : {}),
-    ...(bossDecisionQ && act === 'done' ? { needsBossDecision: { q: bossDecisionQ } } : {})
+    ...(bossDecisionQ && act === 'done' ? { needsBossDecision: { q: bossDecisionQ } } : {}),
+    ...(isBossMailKind(partial.bossKind) && !Object.prototype.hasOwnProperty.call(this.registry().agents ?? {}, from) ? { bossKind: partial.bossKind } : {})
   };
 }
 
@@ -227,7 +251,10 @@ export function send(this: HiveManager, partial: Partial<HiveMessage>, from = 's
   const msg = this.normalize(partial, from);
   if (this.isWorkMailToCardWorker(msg)) {
     // Card 2478: work reaches a worker only as a card, so Camp code cannot mail it either.
-    this.appendLog({ kind: 'work-mail-refused', from: msg.from, to: msg.to, act: msg.act, subject: oneLine(msg.subject, 160) });
+    // The card is the recipient's doing card, so a friction digest can sample it (card 969).
+    let cardId: string | undefined;
+    try { cardId = ((this.tasks() as { tasks?: HiveTask[] }).tasks ?? []).find((c) => c.assignee === msg.to && c.status === 'doing')?.id; } catch { /* the log row just has no card */ }
+    this.appendLog({ kind: 'work-mail-refused', from: msg.from, to: msg.to, act: msg.act, subject: oneLine(msg.subject, 160), ...(cardId ? { cardId } : {}) });
     console.error(`[hive] ${workMailRefusal(msg.to)} (refused ${msg.act} from ${msg.from}: ${oneLine(msg.subject, 160)})`);
     // Tell the sender, as the outbox path does; a sender with no inbox (harness, breaker) just stays in the log.
     try {
@@ -255,7 +282,7 @@ export function isWorkMailToCardWorker(this: HiveManager, msg: HiveMessage): boo
   if (msg.to === 'broadcast') return true;
   if (isBossMailAlias(msg.to) || isSpawnWorkerId(msg.to)) return false;
   const agent = this.registry().agents[msg.to];
-  return !!agent && !agent.isGod && !agent.isAssistant;
+  return !!agent && !agent.isGod && !agent.isAssistant && !agent.isDispatcher;
 }
 
 
@@ -274,7 +301,15 @@ export function routeMessage(this: HiveManager, msg: HiveMessage, meta?: { doneA
   // each agent's Claude Code session (and approvable remotely). A message aimed
   // at "human" is handled by the god/orchestrator, the human's proxy here.
   // "harness" is the orchestrator's name in dispatches; worker mail to it (a rebuild reply) is the Boss's mail.
-  const resolveTo = (to: string): string => (isBossMailAlias(to) ? godId : to);
+  // Boss-bound mail splits by lane (shared/bossLane.ts): Pikachu (godId) decides, Pichu dispatches.
+  // A digest stays a no-wake line at Pikachu; Pikachu's own mail to an alias is still self-filtered below.
+  const bossBound = msg.to !== 'broadcast' && isBossMailTarget(msg.to, godId) && msg.from !== godId;
+  const digestAtBoss = bossBound && this.digestForBoss(msg);
+  const lane = bossBound && !digestAtBoss
+    ? classifyBossMail({ ...msg, fromAgent: Object.prototype.hasOwnProperty.call(reg.agents, msg.from) })
+    : 'decider';
+  const bossTarget = bossLaneTarget(lane, godId, this.dispatcherId());
+  const resolveTo = (to: string): string => (bossBound ? bossTarget : isBossMailAlias(to) ? godId : to);
   const live = this.liveAgentSource?.();
   const targets = msg.to === 'broadcast'
     // Fan-out reaches agents with a live session only, plus dormant ones when the
@@ -289,6 +324,16 @@ export function routeMessage(this: HiveManager, msg: HiveMessage, meta?: { doneA
   let digested = false;
   let refusalReason = msg.to === 'broadcast' && !targets.length ? 'broadcast has no eligible recipients' : undefined;
   for (const t of targets) {
+    // Card 799: Pichu cannot relay a close while merge-review verdicts are owed; the harness mails the close itself.
+    if (t === godId) {
+      const owed = pichuCloseRefusal.call(this, msg);
+      if (owed) {
+        refusalReason = owed;
+        this.appendLog({ kind: 'drop', reason: 'close-verdicts-owed', from: msg.from, to: t, id: msg.id });
+        try { this.deliver(this.normalize({ to: msg.from, act: 'inform', subject: `close request not delivered: ${msg.subject}`, body: owed, requires_reply: false }, 'harness'), msg.from); } catch { /* sender folder gone */ }
+        continue;
+      }
+    }
     // The send-only prep assistant must never be a delivery target: it doesn't
     // drain an inbox, so direct mail to it would rot unread (observed live: a
     // task brief plus the follow-up reprimand about the unread inbox, both
@@ -343,7 +388,11 @@ export function routeMessage(this: HiveManager, msg: HiveMessage, meta?: { doneA
       delivered.push(t);
       continue;
     }
-    if (this.deliver(msg, t)) { delivered.push(t); continue; }
+    if (this.deliver(msg, t)) {
+      delivered.push(t);
+      if (t === godId && bossBound && lane === 'decider') this.bossDecisionsSinceCompact++;
+      continue;
+    }
     // No agents/<t>/inbox — an id that isn't on the floor. This was the one
     // delivery failure with neither bounce nor log, so the sender saw a routed
     // message and the mail simply ceased to exist. Record the drop beside the
@@ -359,7 +408,7 @@ export function routeMessage(this: HiveManager, msg: HiveMessage, meta?: { doneA
       }, godId);
     }
   }
-  this.appendLog({ kind: 'message', from: msg.from, to: msg.to, act: msg.act, subject: msg.subject, id: msg.id, delivered, ...(msg.cardId ? { cardId: msg.cardId } : {}), ...(digested ? { digest: true } : {}) });
+  this.appendLog({ kind: 'message', from: msg.from, to: msg.to, act: msg.act, subject: msg.subject, id: msg.id, delivered, ...(bossBound && !digestAtBoss ? { lane } : {}), ...(msg.cardId ? { cardId: msg.cardId } : {}), ...(digested ? { digest: true } : {}) });
   this.writeSendReceipt(msg, delivered, refusalReason ?? (delivered.length ? undefined : `recipient "${msg.to}" was not delivered; inspect log.jsonl`));
   this.emitMessage(msg, targets);
   // Main-process observer (e.g. the closing-time controller watching for the
@@ -483,13 +532,15 @@ export function tellSenderOfDrop(this: HiveManager, sender: string, file: string
     let parseError = '';
     try { JSON.parse(raw); } catch (e) { parseError = e instanceof Error ? e.message : String(e); }
     const head = raw.slice(0, DROP_NOTICE_HEAD_CHARS);
+    const malformed = reason === 'malformed-json';
     this.deliver(this.normalize({
       to: sender,
       act: 'inform',
       subject: `outbox file dropped (${file}): ${reason}`,
       body: `Dropped outbox/${file} (${reason}); kept as outbox/.sent/bad-${file}. Nobody received it.\n`
-        + `Parse error: ${parseError}\nFirst ${DROP_NOTICE_HEAD_CHARS} chars:\n${head}\n\n`
-        + 'Rewrite it as valid JSON and send again.',
+        + (malformed ? `Parse error: ${parseError}\n` : '')
+        + `First ${DROP_NOTICE_HEAD_CHARS} chars:\n${head}\n\n`
+        + (malformed ? 'Rewrite it as valid JSON and send again.' : 'A review-accepted file is written only by Camp; do not create one.'),
       requires_reply: false
     }, 'harness'), sender);
     const looksDone = /done/i.test(file) || /"act"\s*:\s*"done"/.test(raw);
@@ -500,14 +551,15 @@ export function tellSenderOfDrop(this: HiveManager, sender: string, file: string
     const cards = owned.filter((c) => c.assignee === sender && c.status !== 'done').map((c) => c.id).filter(Boolean);
     const hit = cards.filter((c) => raw.includes(c as string) || file.includes(c as string));
     const named = hit.length ? hit : cards;
-    this.deliver(this.normalize({
-      to: godId,
+    this.routeMessage(this.normalize({
+      to: 'boss',
       act: 'inform',
+      bossKind: 'dropped-done',
       subject: `${sender}'s done was dropped (${file}): not delivered`,
-      body: `${sender} sent outbox/${file}, which was malformed JSON and dropped; ${sender} was told to resend. `
+      body: `${sender} sent outbox/${file}, which was dropped (${reason}); ${sender} was told ${malformed ? 'to resend' : 'not to forge it'}. `
         + `Cards of theirs not yet done: ${named.join(', ') || 'none'}. Raw copy: agents/${sender}/outbox/.sent/bad-${file}.`,
       requires_reply: false
-    }, 'harness'), godId);
+    }, 'harness'));
   } catch { /* best-effort notice */ }
 }
 
@@ -545,6 +597,11 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
   const passAt = Date.now();
   let routed = 0;
   const doneMsgs: Array<{ msg: HiveMessage; partial: Partial<HiveMessage>; writtenAtMs: number; full: string; archived: string }> = [];
+  // A done replaced or withdrawn while its precheck ran keeps no wait; its verdict then acts on nothing.
+  for (const waiting of [...this.precheckWaits.keys()]) if (!this.store.exists(waiting)) this.precheckWaits.delete(waiting);
+  // A held done whose file is gone ends here, so its row does not outlive it (gateHoldWaits only sees listed files).
+  this.loadGateHolds();
+  for (const p of this.gateHolds.paths()) if (!this.store.exists(p)) this.gateHoldWaits(p);
   for (const id of this.store.readdir(agentsDir)) {
     const outbox = join(agentsDir, id, 'outbox');
     if (!this.store.exists(outbox)) continue;
@@ -572,7 +629,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
       if (precheckWait && this.donePrechecks.isPending(precheckWait)) { noteOutboxSkip(this, full, id, 'precheck-pending'); continue; }
       try {
         const raw = this.store.readText(full);
-        if (REVIEW_ACCEPTED_FILE.test(f) && this.replayFileHashes.get(full) !== sha256Hex(raw)) {
+        if (REVIEW_ACCEPTED_FILE.test(f) && this.replayFileHashes.get(full) !== sha256Hex(raw) && !this.isHarnessReplayText(f, raw)) {
           this.appendLog({ kind: 'drop', reason: 'forged-review-accepted', from: id, file: f });
           try { this.store.rename(full, join(outbox, '.sent', `forged-${f}`)); } catch { /* noop */ }
           this.tellSenderOfDrop(id, f, 'forged-review-accepted', raw);
@@ -637,6 +694,19 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         }
         if ((partial.act as string | undefined) === UNARCHIVE_AGENT_ACT) {
           this.applyUnarchiveAgentMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
+          this.store.rename(full, join(outbox, '.sent', f));
+          routed++;
+          continue;
+        }
+        if ((partial.act as string | undefined) === FRICTION_ACT || (partial.act as string | undefined) === FRICTION_HANDLED_ACT) {
+          if ((partial.act as string | undefined) === FRICTION_ACT) this.applyFrictionMessage(id, partial.body);
+          else this.applyFrictionHandledMessage(id, partial.body);
+          this.store.rename(full, join(outbox, '.sent', f));
+          routed++;
+          continue;
+        }
+        if ((partial.act as string | undefined) === TOOL_GATE_ACT) {
+          this.applyToolGateRefusal(id, partial.body);
           this.store.rename(full, join(outbox, '.sent', f));
           routed++;
           continue;
@@ -758,6 +828,8 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     this.markLandedDone(msg, writtenAtMs);
     if (this.refuseDoneDuringBaseCheck(msg, partial, full, archived)) { routed++; continue; }
     if (this.refuseDoneWithoutTestsReady(msg, partial, writtenAtMs, full, archived)) { routed++; continue; }
+    // Card 930: a fix card's done is held until its symptom check proves the fix at the branch head.
+    if (refuseDoneWithoutSymptomCheck.call(this, msg, partial, writtenAtMs, full, archived)) { routed++; continue; }
     let testsStep = false as boolean | 'held';
     if (this.gitPends(writtenAtMs, () => { testsStep = this.refuseDoneAtTestsStep(msg, partial, writtenAtMs, full, archived); })) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
     // Held: the tests checkpoint has not settled; the done stays in the outbox and its settle re-routes it.
@@ -769,17 +841,17 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     if (this.gitPends(writtenAtMs, () => { typeRefused = this.refuseDoneOnTypeError(msg, partial, writtenAtMs, full, archived); })) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
     if (typeRefused === 'pending') { noteOutboxSkip(this, full, msg.from, 'typecheck-pending'); continue; }
     if (typeRefused) { routed++; continue; }
-    // Rebase onto the target and run the changed tests before the done parks or queues.
-    let precheckRefused = false as ReturnType<HiveManager['refuseDoneOnPrecheck']>;
-    if (this.gitPends(writtenAtMs, () => { precheckRefused = this.refuseDoneOnPrecheck(msg, partial, writtenAtMs, full, archived); })) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
-    if (precheckRefused === 'pending') { noteOutboxSkip(this, full, msg.from, 'precheck-pending'); continue; }
-    if (precheckRefused) { routed++; continue; }
     let sentBack = false as boolean;
     if (this.gitPends(writtenAtMs, () => { sentBack = this.refuseDoneAtSentBackWorkHead(msg, partial, writtenAtMs, full, archived); })) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
     if (sentBack) { routed++; continue; }
     const tokensRefused = this.refuseDoneWithoutTokens(msg, partial, writtenAtMs, full, archived);
     if (tokensRefused === 'pending') { noteOutboxSkip(this, full, msg.from, 'tokens-pending'); continue; }
     if (tokensRefused) { routed++; continue; }
+    // Rebase onto the target and run the changed tests before the done parks or queues; the cheap refusals above go first.
+    let precheckRefused = false as ReturnType<HiveManager['refuseDoneOnPrecheck']>;
+    if (this.gitPends(writtenAtMs, () => { precheckRefused = this.refuseDoneOnPrecheck(msg, partial, writtenAtMs, full, archived); })) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
+    if (precheckRefused === 'pending') { noteOutboxSkip(this, full, msg.from, 'precheck-pending'); continue; }
+    if (precheckRefused) { routed++; continue; }
     const evidence = this.campSuiteOutbox.get(full) ?? undefined;
     // Card 2441: a worker's done goes to the reviewer, not the Boss.
     const reviewCandidate = this.reviewRoutedCard(msg);
@@ -835,21 +907,21 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     let ffAnswer: HiveManager['presetFfResult'] = null;
     try {
       this.wakeCardsForDone(msg.from, msg, writtenAtMs);
-      // A small-lane done is triaged first (card 2195): the done stays in place until each card's commit is checked.
-      if (!evidence && this.smallTriageWait(msg, full, writtenAtMs)) { pending = true; noteOutboxSkip(this, full, msg.from, 'small-triage-wait'); continue; }
-      if (!evidence && this.smallTriageBlocked.has(full)) { this.holdSmallUntriaged(msg, full, writtenAtMs); noteOutboxSkip(this, full, msg.from, 'small-triage-blocked'); continue; }
       // Card 3045: the merge evaluation's git runs in the merge child; the done waits here until it answers.
       if (this.ffMergeGate(full, msg, evidence) === 'pending') { pending = true; noteOutboxSkip(this, full, msg.from, 'ff-merge-pending'); continue; }
       if (!evidence && !routedCard) this.autoBlockOnDone(msg.from, msg);
       this.lastAwaitsReview = null;
       this.lastApprovalHeld = false;
       this.lastPendingCard = null;
+      this.lastRequeueReason = null;
       this.lastMergeFlowStarted = false;
       let instruction: ReturnType<HiveManager['autoFfMergeOnDone']>;
       ffAnswer = this.presetFfResult;
       try { instruction = this.autoFfMergeOnDone(msg.from, msg, undefined, false, evidence); } finally { this.presetFfResult = null; }
       const pendingCard = this.lastPendingCard;
       this.lastPendingCard = null;
+      const requeueReason = this.lastRequeueReason;
+      this.lastRequeueReason = null;
       // A skipped done whose merge waits on a review or on Lime is reviewed after all.
       if (!routedCard && reviewCandidate && this.skippedDones.get(reviewCandidate.id)?.full === full
         && (this.lastAwaitsReview === reviewCandidate.id || this.lastApprovalHeld)) {
@@ -867,9 +939,11 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         this.openReviewCard(routedCard.id, { done: this.storedDone(msg) });
       } else if (this.lastAwaitsReview) {
         this.reviewHeldDones.set(this.lastAwaitsReview, { from: msg.from, full, archived, cardId: this.lastAwaitsReview });
+        this.saveHeldState();
         landing = 'review-deferred';
         const held = this.cardRecord(this.lastAwaitsReview) as HiveTask | null;
-        if (held && held.status !== 'done' && !held.review) this.patchTask(held.id, { review: { requestedAt: new Date().toISOString() } } as Partial<Omit<HiveTask, 'id'>>);
+        // Card 858: the held done waits on the reviewer actually assigned; the sweep follows that review if it moves or closes.
+        if (held && held.status !== 'done' && !this.validReviewWait(held)) this.routeReviewWait(held.id, { cause: 'done-deferred' });
       }
       this.lastAwaitsReview = null;
       if (typeof instruction === 'string') msg.body = `${msg.body ?? ''}\n\n${instruction}`;
@@ -886,6 +960,8 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
           if (retries > 0) this.campSuiteRetries.set(full, retries);
           // A re-queue settles the open landing wait first, so the queue place follows the head the job left.
           if (evidence) this.settleSuiteLanding(full, 'requeued', instruction.candidate);
+          // Card 826: a green gate that cannot land says why it runs again.
+          if (evidence) this.appendLog({ kind: 'suite-requeued', branch: instruction.branch, target: instruction.target, card: pendingCard ?? msg.cardId ?? null, reason: requeueReason ?? 'the suite evidence no longer matches the target and branch' });
           pending = true;
           this.campSuiteOutbox.set(full, null);
           noteOutboxSkip(this, full, msg.from, 'camp-suite-queued', { branch: instruction.branch });
@@ -912,7 +988,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
             const wait = this.suiteLandingWait(full, { gtLane: instruction.kind === 'GT', repo: instruction.repo, target: instruction.target, branch: instruction.branch, ...(pendingCard ? { cardId: pendingCard } : {}), head: instruction.candidate });
             this.routeOnce();
             return wait;
-          }, undefined, { agentId: msg.from, full, ...(pendingCard ? { cardId: pendingCard } : {}), ...(pendingCard && this.replayedReviewDones.has(pendingCard) ? { replay: true } : {}) }, (message) => {
+          }, undefined, { agentId: msg.from, full, ...(pendingCard ? { cardId: pendingCard } : {}), ...(pendingCard && this.replayedReviewDones.has(pendingCard) ? { replay: true } : {}) }, (message, head) => {
             if (this.root() !== root || !this.store.exists(full)) {
               this.campSuiteOutbox.delete(full);
               this.campSuiteRetries.delete(full);
@@ -921,10 +997,20 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
             }
             this.loadGateHolds();
             const cardId = pendingCard ?? msg.cardId;
-            const state = this.gateHolds.fail(full, { ...(cardId ? { cardId } : {}), branch: instruction.branch, reason: message }, Date.now());
+            // The head ran its suite the most times it may: no row for this file, it is declined as a dropped hold is.
+            const capped = head?.cap === true;
+            if (capped) this.gateHolds.end(full);
+            const state = capped ? 'dropped' : this.gateHolds.fail(full, { ...(cardId ? { cardId } : {}), branch: instruction.branch, reason: message, ...(head ? { headKey: head.headKey, headRef: head.headRef } : {}) }, Date.now(), head?.retryAt);
             this.saveGateHolds();
             this.revokeSizeSkip(cardId, 'gate-unknown');
             if (state === 'dropped') {
+              // One head-cap line per head: the files it drops after the first say nothing new.
+              const capRow = capped && head ? this.gateHolds.heads.get(head.headKey) : undefined;
+              if (capRow && !capRow.capLogged) {
+                capRow.capLogged = true;
+                this.saveGateHolds();
+                this.appendLog({ kind: 'head-cap', path: full, ...(cardId ? { id: cardId } : {}), branch: instruction.branch, reason: message });
+              }
               // The gate stayed broken for every retry: decline as a failed suite, as before.
               this.appendLog({ kind: 'gate-hold', state: 'dropped', path: full, ...(cardId ? { id: cardId } : {}), branch: instruction.branch, reason: message });
               this.campSuiteOutbox.set(full, { ...instruction, rebaseFailure: `Camp suite preparation failed: ${message}` });
@@ -945,8 +1031,6 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
       if (!pending) {
         if (evidence) this.settleSuiteLanding(full, landing ?? (routedCard ? 'reviewer' : suiteLandingOutcome(this, full, evidence, ffAnswer)));
         this.ffEvals.delete(full);
-        this.smallTriage.delete(full);
-        this.smallTriageBlocked.delete(full);
         this.campSuiteOutbox.delete(full);
         this.campSuiteRetries.delete(full);
         this.clearVerifying(full);

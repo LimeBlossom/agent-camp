@@ -8,7 +8,8 @@ import { restartPendingStatus } from '../shared/restartPendingStatus';
 /** Published in the hive root for the Boss's floor tool; main owns the switch itself. */
 export const RESTART_PENDING_FILE = 'restart-pending.json';
 
-type Result = { ok: true } | { ok: false; error: string };
+/** `busy`: the floor is not idle after all (a worker or maintenance the idle check did not see); the switch stays on. */
+type Result = { ok: true } | { ok: false; error: string; busy?: true };
 
 export interface RestartPendingWorker {
   agentId: string;
@@ -74,14 +75,14 @@ export function withRunningSdkWakes(live: readonly FloorLive[], agentIds: Iterab
   return out;
 }
 
-/** What the switch ends with: a restart (relaunch) or a shutdown (quit). */
-export type RestartPendingKind = 'restart' | 'shutdown';
+/** What the switch ends with: a shutdown (quit). A restart no longer waits for idle: agents resume after it (card 2420). */
+export type RestartPendingKind = 'shutdown';
 
 export interface RestartPendingState {
   since: string;
   by: string;
-  /** Absent on a switch written before shutdowns existed: a restart. */
-  kind?: RestartPendingKind;
+  /** Absent or 'restart' on a switch written before card 2420: it holds nothing. */
+  kind?: RestartPendingKind | 'restart';
   /** Cards doing or blocked when the switch went on: a rework or answer may restart them. */
   inFlight: string[];
   /** The last floor snapshot, for the banner. */
@@ -177,11 +178,14 @@ export function maintenanceReasons(f: {
   autobuildDetail?: string;
   spawning: readonly string[];
   wrapUp: boolean;
+  /** Branches of batch gate suites in flight: a quit would kill them mid-run. */
+  gates?: readonly string[];
 }): string[] {
   const reasons = f.mergesBy.map((by) => `A merge by ${by} is in progress.`);
   if (f.autobuild === 'queue') reasons.push(`Camp's autobuild is in progress${f.autobuildDetail ? ` (${f.autobuildDetail})` : ''}.`);
   if (f.autobuild === 'lock') reasons.push('An autobuild outside Camp holds the build lock.');
   for (const id of f.spawning) reasons.push(`${id} is starting: a spawn or checkout is in flight.`);
+  for (const branch of f.gates ?? []) reasons.push(`A batch gate suite for ${branch} is running.`);
   if (f.wrapUp) reasons.push('Wrap-up is running.');
   return reasons;
 }
@@ -249,25 +253,30 @@ export class ToolCallTracker {
   }
 }
 
-export const RESTART_PENDING_REFUSAL = 'A Camp restart is pending: new cards wait until it is done. Do not start this card; finish or block the card you are on, then end your turn. The harness starts it after the restart.';
+export const RESTART_PENDING_REFUSAL = 'A Camp shutdown is pending: new cards wait until Camp starts again. Do not start this card; finish or block the card you are on, then end your turn. The harness starts it after the next start.';
 
 /** A live worker's own start (status to doing) of a card in any status but doing (todo, blocked, rework, review, done: a reopen is a start too), while the switch is on. */
 export function restartPendingRefusal(state: RestartPendingState | null, cardId: string, patch: { status?: unknown }, ledger: readonly Card[]): string | null {
-  if (!state || patch.status !== 'doing') return null;
+  if (state?.kind !== 'shutdown' || patch.status !== 'doing') return null;
   const card = ledger.find((t) => t?.id === cardId);
   if (!card || card.status === 'doing') return null;
   return RESTART_PENDING_REFUSAL;
 }
 
-/** Every dormant wake is held while pending: mail and doing cards queue until after the restart. */
+/** The one check every wake path asks: while a shutdown is pending no new turn starts. A running turn finishes. */
+export function newTurnHeld(state: RestartPendingState | null): boolean {
+  return state?.kind === 'shutdown';
+}
+
+/** Every dormant wake is held while a shutdown is pending: mail and doing cards queue until the next start. */
 export function holdsDormantWake(state: RestartPendingState | null, f: { live: boolean; hasMail: boolean; cards: readonly Card[] }): boolean {
-  return !!state && !f.live;
+  return newTurnHeld(state) && !f.live;
 }
 
 /** Why a start is refused while a restart is pending, or null: the one rule spawnAgentCore applies to every start. */
 export function spawnHeldByRestart(state: RestartPendingState | null, f: { hasMail: boolean; cards: readonly Card[] }): string | null {
   return holdsDormantWake(state, { live: false, ...f })
-    ? 'A Camp restart is pending: this start is held and is replayed when the restart is cleared.'
+    ? 'A Camp shutdown is pending: this start is held and is replayed if the shutdown is cancelled.'
     : null;
 }
 
@@ -299,7 +308,7 @@ export function clearRestartPendingAtStart(root: string): boolean {
 export interface RestartPendingDeps {
   root: () => string | null;
   /** The restart or shutdown itself; `by` is who set the switch. */
-  fire: (by: string, kind: RestartPendingKind) => Result | Promise<Result>;
+  fire: (by: string, kind: RestartPendingKind, work: FloorWork) => Result | Promise<Result>;
   /** The hold lifted without a restart: start the queued work. */
   released: () => void;
   mailBoss: (subject: string, body: string) => void;
@@ -321,16 +330,15 @@ export class RestartPending {
   }
 
   isOn(): boolean {
-    return this.current !== null;
+    return newTurnHeld(this.current);
   }
 
   /** One switch at a time: a restart and a shutdown never both wait on the floor. */
-  set(by: string, ledger: readonly Card[], work: FloorWork, kind: RestartPendingKind = 'restart'): { ok: true; already: boolean } | { ok: false; error: string } {
+  set(by: string, ledger: readonly Card[], work: FloorWork, kind: RestartPendingKind): { ok: true; already: boolean } | { ok: false; error: string } {
+    if (kind !== 'shutdown') return { ok: false, error: 'Only a shutdown waits for the floor to go idle: restart Camp now, agents resume after it.' };
     if (this.current) {
-      if ((this.current.kind ?? 'restart') === kind) return { ok: true, already: true };
-      return { ok: false, error: kind === 'shutdown'
-        ? 'A Camp restart is already pending: cancel it before shutting Camp down.'
-        : 'A Camp shutdown is already pending: cancel it before restarting Camp.' };
+      if (this.current.kind === kind) return { ok: true, already: true };
+      return { ok: false, error: 'A Camp restart is already pending: cancel it before shutting Camp down.' };
     }
     const inFlight = ledger.flatMap((t) => (t && typeof t.id === 'string' && !isBacklogged(t) && (t.status === 'doing' || t.status === 'blocked' || (t.status === 'todo' && !!t.verifying)) ? [t.id] : []));
     this.current = { since: this.now().toISOString(), by, kind, inFlight, working: work.working };
@@ -362,18 +370,24 @@ export class RestartPending {
     if (!floorIdle(work)) return false;
     state.firedAt = this.now().toISOString();
     this.publish();
-    const kind = state.kind ?? 'restart';
+    const kind: RestartPendingKind = 'shutdown';
     this.deps.log({ kind: 'restart-pending-fire', by: state.by, pendingKind: kind });
-    const failed = (error: string): void => {
+    const failed = (error: string, busy = false): void => {
       if (this.current !== state) return;
+      if (busy) {
+        state.firedAt = undefined;
+        this.publish();
+        this.deps.log({ kind: 'restart-pending-refused', by: state.by, error });
+        return;
+      }
       this.cancel(state.by, 'restart-failed');
       const fail = this.deps.fileFailure ?? this.deps.mailBoss;
-      fail(kind === 'shutdown' ? 'Camp shutdown did not start' : 'Camp restart did not start', `The floor went idle but the ${kind} was refused: ${error} New work is released.`);
+      fail('Camp shutdown did not start', `The floor went idle but the ${kind} was refused: ${error} New work is released.`);
     };
     try {
-      const result = this.deps.fire(state.by, kind);
-      if (result instanceof Promise) void result.then((r) => { if (!r.ok) failed(r.error); }, (e) => failed(String(e)));
-      else if (!result.ok) failed(result.error);
+      const result = this.deps.fire(state.by, kind, work);
+      if (result instanceof Promise) void result.then((r) => { if (!r.ok) failed(r.error, r.busy === true); }, (e) => failed(String(e)));
+      else if (!result.ok) failed(result.error, result.busy === true);
     } catch (e) { failed(String(e)); }
     return true;
   }

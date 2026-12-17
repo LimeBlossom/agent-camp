@@ -43,6 +43,8 @@ export interface SnipContext {
   window: SnipWindow;
   kind: SnipAppKind;
   unityProject?: string;
+  /** https://claude.ai/artifact/<id> of the browser tab under the snip, when it is one. */
+  artifactUrl?: string;
   levelData?: SnipLevelData;
   logs: Array<{ source: string; text: string }>;
   errors: string[];
@@ -60,6 +62,13 @@ export interface SnipContextDeps {
   /** File mtime in ms, null when the file is gone. Called only for files that exist. */
   modifiedMs: (path: string) => number | null;
   now: () => number;
+}
+
+const ARTIFACT_LINK = /(?:^|[\s"'<(])(https:\/\/claude\.ai\/artifact\/[A-Za-z0-9_-]+)(?=[?#\s"'>)]|$)/;
+
+/** The claude.ai artifact link in `text`, query and fragment dropped; null when there is none. */
+export function artifactLinkOf(text: string | null | undefined): string | null {
+  return text ? ARTIFACT_LINK.exec(text)?.[1] ?? null : null;
 }
 
 export const SNIP_LOG_MAX_LINES = 200;

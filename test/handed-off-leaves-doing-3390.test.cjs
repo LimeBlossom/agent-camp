@@ -94,12 +94,12 @@ const openAsk = (c) => (c.humanQA || []).find((e) => e.q === MERGE_Q);
 
 // ---- hand-off writers: each leaves doing and releases the claim in the same write ----------------------------------
 
-test('W1: a worker done message (autoBlockOnDone park) leaves doing, releases the claim, waits boss-review', async (t) => {
+test('W1: a worker done message (autoBlockOnDone park) leaves doing, releases the claim, waits on a routed review', async (t) => {
   const f = await floor(t);
   workerDone(f);
   const c = assertLeftDoing(f);
   assert.equal(c.handedOff.by, 'w1');
-  assert.deepEqual(kinds(f, c), ['boss-review']);
+  assert.deepEqual(kinds(f, c), ['review']);
 });
 
 test('W2: a tests-only writer testsReady checkpoint (then:handoff) leaves doing, releases the claim, waits on its head', async (t) => {
@@ -266,7 +266,7 @@ test('M1: migrateHandedOffDoingCards moves stored doing+review to todo, at = pri
   assert.deepEqual(f.hive.migrateHandedOffDoingCards().sort(), ['c', 't']);
   const c = assertLeftDoing(f);
   assert.deepEqual(c.handedOff, { at: prior, by: 'w1' });
-  assert.match(String(c.notes), /3390: handed off, waits on boss-review/);
+  assert.match(String(c.notes), /3390: handed off, waits on review/);
   assert.deepEqual(f.get('t').handedOff, { at: prior, by: 'w1' });
   assert.equal(f.get('t').status, 'todo');
   assert.deepEqual(f.hive.migrateHandedOffDoingCards(), []);
@@ -283,6 +283,9 @@ test('M2: startup order, migration then the verifying sweep: doing+verifying end
   assert.equal(c.review.requestedAt, prior);
   assert.deepEqual(c.handedOff, { at: prior, by: 'w1' });
   assert.deepEqual(f.hive.sweepOrphanedVerifying(), []);
+  // Card 858: the lost gate is no bare Boss review; the startup sweep routes it in the same boot.
+  assert.equal(c.review.cause, 'gate-lost');
+  assert.equal(f.hive.rerouteBareReviews().routed.some((r) => r.id === 'c'), true);
 });
 
 // ---- the model-run binding a hand-off would otherwise lose --------------------------------------------------------

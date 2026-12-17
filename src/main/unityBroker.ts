@@ -20,11 +20,8 @@ import { agentStamp } from './agentTime';
 import { seedPackageCacheAsync, seedConfineArgv, mainCheckoutOf } from './packageCacheSeed';
 import { isCardBlocked } from '../shared/waitingOn';
 import type { JobResult } from '../shared/jobResults';
-import {
-  copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync,
-  statSync, lstatSync, writeFileSync, unlinkSync, openSync, closeSync, accessSync, readSync,
-  constants as fsConstants
-} from 'node:fs';
+import * as nodeFs from 'node:fs';
+const fsConstants = nodeFs.constants;
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { execFile, spawn } from 'node:child_process';
@@ -35,6 +32,15 @@ import { UNITY_DISPLAY_HELPER } from './unityDisplayHelper';
 import { inReview } from './mergeNote';
 import { realAssetSource, makeMountPoints, removeMountPoints, gitignoredAssetMounts, orphanMetaReason, withIgnoredOrphanFolders, mirrorEmptyFolders, type GitignoredAssets, type AssetMount } from './unityAssetMounts';
 export * from './unityAssetMounts';
+
+/** The disk and signal boundary of the broker: every fs read/write and liveness probe goes through here. Real by default; tests swap in an in-memory fake with setBrokerOs. */
+export type BrokerDisk = Pick<typeof nodeFs, 'copyFileSync' | 'existsSync' | 'mkdirSync' | 'readFileSync' | 'readdirSync' | 'realpathSync' | 'renameSync' | 'statSync' | 'lstatSync' | 'writeFileSync' | 'unlinkSync' | 'openSync' | 'closeSync' | 'accessSync' | 'readSync'>;
+export interface BrokerOs { fs: BrokerDisk; kill: (pid: number, sig: NodeJS.Signals | number) => void }
+const realBrokerOs: BrokerOs = { fs: nodeFs, kill: (pid, sig) => { process.kill(pid, sig); } };
+let os_: BrokerOs = realBrokerOs;
+let disk: BrokerDisk = realBrokerOs.fs;
+/** Swaps the broker's disk and kill boundary; no argument restores the real one. */
+export function setBrokerOs(next?: Partial<BrokerOs>): void { os_ = { ...realBrokerOs, ...next }; disk = os_.fs; }
 
 export const UNITY_TIMEOUT_DEFAULT_SEC = 600;
 export const UNITY_TIMEOUT_MAX_SEC = 3600;
@@ -66,7 +72,7 @@ const DENIED_ENV = new Set(['PATH', 'HOME', 'DISPLAY', 'XAUTHORITY', 'MD_UNITY_O
 /** The hive root with symlinks resolved. bwrap cannot make the parents of a bind target reached
  *  through a symlink (hive lives behind /home/.../HarnessAgents -> /media/...), so binds use this. */
 export function realHiveRoot(root: string): string {
-  try { return realpathSync(root); } catch { return root; }
+  try { return disk.realpathSync(root); } catch { return root; }
 }
 
 /** The folder an agent's broker results go in: `<scratchRoot>/<agentId>/unity-results`,
@@ -76,10 +82,10 @@ export function unityResultsBase(agentDir: string, agentId: string, scratchRoot?
   if (scratchRoot) {
     // bwrap cannot make a bind target's parents through a symlink, so bind the real path.
     let root = scratchRoot;
-    try { root = realpathSync(scratchRoot); } catch { /* missing: keep as given */ }
+    try { root = disk.realpathSync(scratchRoot); } catch { /* missing: keep as given */ }
     const dir = join(root, agentId, 'unity-results');
-    if (!create) { if (existsSync(root)) return dir; }
-    else { try { mkdirSync(dir, { recursive: true }); return dir; } catch { /* fall back */ } }
+    if (!create) { if (disk.existsSync(root)) return dir; }
+    else { try { disk.mkdirSync(dir, { recursive: true }); return dir; } catch { /* fall back */ } }
   }
   return join(agentDir, 'unity-results');
 }
@@ -120,7 +126,7 @@ export function unityWaitingCardIds(hiveRoot: string | null | undefined, agentId
   const queues = ['unity-requests', 'job-requests'].map((d) => join(hiveRoot, 'agents', agentId, d));
   for (const dir of queues.flatMap((q) => [q, join(q, '.running')])) {
     let files: string[] = [];
-    try { files = readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { continue; }
+    try { files = disk.readdirSync(dir).filter((f) => f.endsWith('.json')); } catch { continue; }
     for (const f of files) {
       const id = requestCardId(join(dir, f));
       if (id) out.add(id);
@@ -160,7 +166,7 @@ interface ResultWatch { agentId: string; reqId: string; resultPath: string; dueM
 /** Writes a run's Boss-notice marker beside its result.json; notified is true once the notice is settled. */
 function writeResultWatch(cardId: string, w: ResultWatch, notified: boolean): void {
   try {
-    writeFileSync(join(dirname(w.resultPath), RESULT_WATCH_FILE),
+    disk.writeFileSync(join(dirname(w.resultPath), RESULT_WATCH_FILE),
       JSON.stringify({ cardId, agentId: w.agentId, reqId: w.reqId, resultPath: w.resultPath, dueMs: w.dueMs, notified }, null, 2) + '\n', 'utf8');
   } catch { /* the in-memory watch still runs; a restart then forgets it */ }
 }
@@ -177,6 +183,8 @@ export interface UnityResult {
   environment?: boolean;
   /** The run outlived a Camp restart and this broker adopted it at boot: its exit code comes from unity.log. */
   adopted?: boolean;
+  /** Killed as hung after Unity logged its shutdown: the run's work and outputs are complete and kept. */
+  outputKept?: boolean;
 }
 
 type Checked<T> = { ok: true; value: T } | { ok: false; reason: string };
@@ -194,9 +202,9 @@ export function resolveProjectInWorkspace(project: unknown, cwd: string, extraDi
   const p = expandTilde(project.trim());
   const abs = isAbsolute(p) ? p : resolve(expandTilde(cwd), p);
   let real: string;
-  try { real = realpathSync(abs); } catch { return { ok: false, reason: `project ${abs} does not exist` }; }
+  try { real = disk.realpathSync(abs); } catch { return { ok: false, reason: `project ${abs} does not exist` }; }
   const roots = [cwd, ...extraDirs].flatMap((r) => {
-    try { return [realpathSync(expandTilde(r))]; } catch { return []; }
+    try { return [disk.realpathSync(expandTilde(r))]; } catch { return []; }
   });
   if (roots.some((r) => isInside(real, r))) return { ok: true, value: real };
   return { ok: false, reason: `project ${real} is outside this agent's workspace (its folder and extra folders)` };
@@ -206,13 +214,13 @@ export function resolveProjectInWorkspace(project: unknown, cwd: string, extraDi
 export function unityEditorFor(projectReal: string, editorRoot: string): Checked<{ version: string; editor: string }> {
   const pv = join(projectReal, 'ProjectSettings', 'ProjectVersion.txt');
   let text: string;
-  try { text = readFileSync(pv, 'utf8'); } catch { return { ok: false, reason: `not a Unity project: ${pv} is missing` }; }
+  try { text = disk.readFileSync(pv, 'utf8'); } catch { return { ok: false, reason: `not a Unity project: ${pv} is missing` }; }
   const m = /^m_EditorVersion:\s*(\S+)/m.exec(text);
   if (!m || !/^[0-9A-Za-z._-]+$/.test(m[1]) || m[1].startsWith('.')) {
     return { ok: false, reason: `no usable m_EditorVersion in ${pv}` };
   }
   const editor = join(expandTilde(editorRoot), m[1], 'Editor', 'Unity');
-  if (!existsSync(editor)) return { ok: false, reason: `Unity ${m[1]} is not installed (expected ${editor})` };
+  if (!disk.existsSync(editor)) return { ok: false, reason: `Unity ${m[1]} is not installed (expected ${editor})` };
   return { ok: true, value: { version: m[1], editor } };
 }
 
@@ -268,7 +276,7 @@ const TEST_FRAMEWORK = 'com.unity.test-framework';
 const PLAYMODE_TEST_FRAMEWORK_MIN: readonly number[] = [1, 4, 0];
 
 function readJsonOrNull(path: string): any {
-  try { return JSON.parse(readFileSync(path, 'utf8')); } catch { return null; }
+  try { return JSON.parse(disk.readFileSync(path, 'utf8')); } catch { return null; }
 }
 
 /** The test-framework version a project pins: packages-lock.json's resolved version, else
@@ -313,7 +321,7 @@ function testResultsPath(args: string[], resultsDir: string): string {
 export function testRunProblem(args: string[] | undefined, resultsDir: string): string | null {
   if (!args || !args.includes('-runTests')) return null;
   let xml: string;
-  try { xml = readFileSync(testResultsPath(args, resultsDir), 'utf8'); } catch { return `${NO_TESTS_REASON}; no results.xml was written`; }
+  try { xml = disk.readFileSync(testResultsPath(args, resultsDir), 'utf8'); } catch { return `${NO_TESTS_REASON}; no results.xml was written`; }
   const m = /<test-run\b[^>]*\btotal="(\d+)"/.exec(xml);
   if (!m) return `${NO_TESTS_REASON}; results.xml has no <test-run total>`;
   return Number(m[1]) === 0 ? `${NO_TESTS_REASON}; results.xml total is 0` : null;
@@ -348,7 +356,7 @@ function firstFailure(xml: string): string | null {
 export function testFailureReason(args: string[] | undefined, resultsDir: string): string | null {
   if (!args || !args.includes('-runTests')) return null;
   let xml: string;
-  try { xml = readFileSync(testResultsPath(args, resultsDir), 'utf8'); } catch { return null; }
+  try { xml = disk.readFileSync(testResultsPath(args, resultsDir), 'utf8'); } catch { return null; }
   const run = /<test-run\b([^>]*)>/.exec(xml);
   if (!run) return null;
   const count = (key: string): number | null => {
@@ -415,18 +423,18 @@ export function unityLogProblem(log: string, exitCode: number | null = null): Un
 /** The last UNITY_LOG_TAIL_BYTES of a log, whole lines only, or '' when it cannot be read. */
 export function readLogTail(path: string): string {
   try {
-    const size = statSync(path).size;
+    const size = disk.statSync(path).size;
     const start = Math.max(0, size - UNITY_LOG_TAIL_BYTES);
     const buf = Buffer.alloc(size - start);
-    const fd = openSync(path, 'r');
+    const fd = disk.openSync(path, 'r');
     let got = 0;
     try {
       while (got < buf.length) {
-        const n = readSync(fd, buf, got, buf.length - got, start + got);
+        const n = disk.readSync(fd, buf, got, buf.length - got, start + got);
         if (n === 0) break;
         got += n;
       }
-    } finally { closeSync(fd); }
+    } finally { disk.closeSync(fd); }
     let text = buf.subarray(0, got).toString('utf8');
     // A tail that starts mid-file starts mid-line: drop that partial line.
     if (start > 0) {
@@ -490,17 +498,17 @@ export function isUnityComm(comm: string): boolean {
 export function listUnityProcesses(procRoot = '/proc'): Array<{ pid: number; projectPath?: string }> {
   const out: Array<{ pid: number; projectPath?: string }> = [];
   let entries: string[] = [];
-  try { entries = readdirSync(procRoot); } catch { return out; }
+  try { entries = disk.readdirSync(procRoot); } catch { return out; }
   for (const e of entries) {
     if (!/^\d+$/.test(e)) continue;
     try {
-      if (!isUnityComm(readFileSync(join(procRoot, e, 'comm'), 'utf8').trim())) continue;
-      const argv = readFileSync(join(procRoot, e, 'cmdline'), 'utf8').split('\0');
+      if (!isUnityComm(disk.readFileSync(join(procRoot, e, 'comm'), 'utf8').trim())) continue;
+      const argv = disk.readFileSync(join(procRoot, e, 'cmdline'), 'utf8').split('\0');
       const i = argv.findIndex((a) => a.toLowerCase() === '-projectpath');
       // An editor's asset import workers are Unity processes of their own, not instances.
       if (argv.some((a) => a.startsWith('AssetImportWorker'))) continue;
       let projectPath = i >= 0 ? argv[i + 1] : undefined;
-      if (projectPath) { try { projectPath = realpathSync(projectPath); } catch { /* keep as given */ } }
+      if (projectPath) { try { projectPath = disk.realpathSync(projectPath); } catch { /* keep as given */ } }
       out.push({ pid: Number(e), projectPath });
     } catch { /* process exited mid-scan */ }
   }
@@ -510,8 +518,53 @@ export function listUnityProcesses(procRoot = '/proc'): Array<{ pid: number; pro
 /** Seconds without log growth before a run counts as hung (Lime 2026-12-05: a frozen run held the slot 25 min). */
 export const UNITY_STALL_MINUTES_DEFAULT = 15;
 
+/** Minutes of no progress after Unity logs its shutdown before the run is killed as hung after work (card unity-exit-hang:
+ *  bump-ice-1 wrote all its frames, logged "Cleanup mono", then spun 14 min until the timeout). */
+export const UNITY_HUNG_AFTER_WORK_MINUTES_DEFAULT = 2;
+
+/** The configured hung-after-work window in minutes; 0 turns the check off, anything invalid takes the default. */
+export function hungMinutesFor(cfg: number | undefined): number {
+  return typeof cfg === 'number' && Number.isFinite(cfg) && cfg >= 0 ? cfg : UNITY_HUNG_AFTER_WORK_MINUTES_DEFAULT;
+}
+
+function hungAfterWorkReason(minutes: number): string {
+  return `hung after work; output kept: Unity logged its shutdown then wrote nothing for ${minutes} minutes; the process group was killed`;
+}
+
+/** True when the log tail shows Unity began shutting down: a line exactly "Cleanup mono" or a MemoryLeaks utp line. */
+export function unityShutdownStarted(logText: string): boolean {
+  return logText.split('\n').some((raw) => {
+    const line = raw.replace(/\r$/, '');
+    return line === 'Cleanup mono' || line.startsWith('##utp:{"type":"MemoryLeaks"');
+  });
+}
+
 /** Stall window when the request does not set one: a -runTests run (compile, import, play-mode tests) is quiet far longer than a short batch call. */
 export const UNITY_STALL_MINUTES_TESTS_DEFAULT = 45;
+
+/** Minutes of silence allowed while a -runTests Unity is still loading the project (before "[Project] Loading completed"). A healthy load logs within a minute or two;
+ *  the 2026-12-13 GT gate hangs (two runs) both went silent right after "Unloading 22 Unused Serialized files" and sat 45 minutes holding the slot. */
+export const UNITY_LOAD_STALL_MINUTES_DEFAULT = 10;
+
+/** True once unity.log shows the project finished loading (the tests can start). */
+export function projectLoadFinished(logPath: string): boolean {
+  try { return disk.readFileSync(logPath, 'utf8').includes('[Project] Loading completed'); } catch { return false; }
+}
+
+/** The stall window for a run now: the normal one, cut to the load window while a -runTests run has not finished loading its project. A configured value is final. */
+export function effectiveStallMinutes(configured: number | undefined, runTests: boolean, logPath: string, loadMinutes = UNITY_LOAD_STALL_MINUTES_DEFAULT): { minutes: number; loading: boolean } {
+  const base = stallMinutesFor(configured, runTests);
+  const explicit = typeof configured === 'number' && Number.isFinite(configured) && configured >= 0;
+  if (base > 0 && runTests && !explicit && loadMinutes > 0 && loadMinutes < base && !projectLoadFinished(logPath)) return { minutes: loadMinutes, loading: true };
+  return { minutes: base, loading: false };
+}
+
+/** The suffix a load-phase stall reason carries: where the log stopped. */
+export function loadStallNote(logPath: string): string {
+  let last = '';
+  try { last = disk.readFileSync(logPath, 'utf8').split('\n').map((l) => l.trim()).filter(Boolean).pop() ?? ''; } catch { /* no log */ }
+  return ` (Unity hung while loading the project, before "[Project] Loading completed"; unity.log ends at: "${last.slice(0, 160) || 'nothing'}")`;
+}
 
 /** Minutes without progress before a run is killed as hung: the config value (0 disables) else the default for the run's kind. */
 export function stallMinutesFor(configured: number | undefined, runTests: boolean): number {
@@ -525,12 +578,12 @@ export function newestMtimeMs(dir: string, depth = 3, cap = 5000): number {
   let seen = 0;
   const walk = (d: string, left: number): void => {
     let names: string[] = [];
-    try { newest = Math.max(newest, statSync(d).mtimeMs); names = readdirSync(d); } catch { return; }
+    try { newest = Math.max(newest, disk.statSync(d).mtimeMs); names = disk.readdirSync(d); } catch { return; }
     for (const n of names) {
       if (++seen > cap) return;
       const f = join(d, n);
       try {
-        const st = lstatSync(f);
+        const st = disk.lstatSync(f);
         newest = Math.max(newest, st.mtimeMs);
         if (st.isDirectory() && left > 0) walk(f, left - 1);
       } catch { /* vanished */ }
@@ -544,7 +597,7 @@ export function newestMtimeMs(dir: string, depth = 3, cap = 5000): number {
 export function lastRunProgressMs(resultsDir: string, project: string, sinceMs: number): number {
   let last = sinceMs;
   for (const f of ['unity.log', 'console.log']) {
-    try { last = Math.max(last, statSync(join(resultsDir, f)).mtimeMs); } catch { /* not written yet */ }
+    try { last = Math.max(last, disk.statSync(join(resultsDir, f)).mtimeMs); } catch { /* not written yet */ }
   }
   return Math.max(last, newestMtimeMs(join(project, 'Library')));
 }
@@ -552,7 +605,7 @@ export function lastRunProgressMs(resultsDir: string, project: string, sinceMs: 
 /** True when the log has not grown for `stallSec`. A log never written counts from the run's start. */
 export function logStalled(logPath: string, sinceMs: number, nowMs: number, stallSec: number): boolean {
   let last = sinceMs;
-  try { last = Math.max(sinceMs, statSync(logPath).mtimeMs); } catch { /* no log yet */ }
+  try { last = Math.max(sinceMs, disk.statSync(logPath).mtimeMs); } catch { /* no log yet */ }
   return nowMs - last > stallSec * 1000;
 }
 
@@ -563,7 +616,7 @@ export interface RunOwnerInfo { startedMs: number; timeoutSec: number; project: 
  *  and (for an agent run) when it started, its timeout and its project, so a broker started by a
  *  Camp restart can adopt it. */
 export function writeRunOwner(resultsDir: string, run?: RunOwnerInfo): void {
-  try { writeFileSync(join(resultsDir, 'owner.json'), JSON.stringify({ pid: process.pid, start: procStartTicks(process.pid), ...run }) + '\n', 'utf8'); } catch { /* the run still works; it just looks unowned */ }
+  try { disk.writeFileSync(join(resultsDir, 'owner.json'), JSON.stringify({ pid: process.pid, start: procStartTicks(process.pid), ...run }) + '\n', 'utf8'); } catch { /* the run still works; it just looks unowned */ }
 }
 
 /** Facts about a run that only exist after owner.json is first written: the asset mounts it made and the
@@ -574,8 +627,8 @@ export interface RunOwnerExtra { mounts?: AssetMount[]; createdMounts?: string[]
 export function updateRunOwner(resultsDir: string, patch: RunOwnerExtra & { startedMs?: number }): void {
   try {
     const file = join(resultsDir, 'owner.json');
-    const cur = JSON.parse(readFileSync(file, 'utf8'));
-    writeFileSync(file, JSON.stringify({ ...cur, ...patch }) + '\n', 'utf8');
+    const cur = JSON.parse(disk.readFileSync(file, 'utf8'));
+    disk.writeFileSync(file, JSON.stringify({ ...cur, ...patch }) + '\n', 'utf8');
   } catch { /* the run works without it; an adoption just cannot clean up after it */ }
 }
 
@@ -613,7 +666,7 @@ export function unityLogExitCode(log: string): number | null {
 
 /** True while any process of the group is alive (EPERM still means it exists). */
 function groupAlive(pgid: number): boolean {
-  try { process.kill(-pgid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+  try { os_.kill(-pgid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
 }
 
 /** True when a live process of group `pgid` still has this run's unity.log as its -logFile. A bare
@@ -621,12 +674,12 @@ function groupAlive(pgid: number): boolean {
 export function groupRunsLog(pgid: number, resultsDir: string, procRoot = '/proc'): boolean {
   const want = join(resultsDir, 'unity.log');
   let entries: string[] = [];
-  try { entries = readdirSync(procRoot); } catch { return false; }
+  try { entries = disk.readdirSync(procRoot); } catch { return false; }
   for (const e of entries) {
     if (!/^\d+$/.test(e)) continue;
     try {
-      if (pgidOf(readFileSync(join(procRoot, e, 'stat'), 'utf8')) !== pgid) continue;
-      const argv = readFileSync(join(procRoot, e, 'cmdline'), 'utf8').split('\0');
+      if (pgidOf(disk.readFileSync(join(procRoot, e, 'stat'), 'utf8')) !== pgid) continue;
+      const argv = disk.readFileSync(join(procRoot, e, 'cmdline'), 'utf8').split('\0');
       const i = argv.findIndex((a) => a.toLowerCase() === '-logfile');
       if (i >= 0 && argv[i + 1] === want) return true;
     } catch { /* process exited mid-scan */ }
@@ -636,7 +689,7 @@ export function groupRunsLog(pgid: number, resultsDir: string, procRoot = '/proc
 
 function procStartTicks(pid: number): string | null {
   try {
-    const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const stat = disk.readFileSync(`/proc/${pid}/stat`, 'utf8');
     return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[19] ?? null;
   } catch { return null; }
 }
@@ -644,9 +697,9 @@ function procStartTicks(pid: number): string | null {
 /** True when the Camp process that recorded this run is still alive and is not this process (a pid reused by something else does not count). */
 export function ownedByOtherLiveCamp(resultsDir: string): boolean {
   let owner: { pid?: unknown; start?: unknown };
-  try { owner = JSON.parse(readFileSync(join(resultsDir, 'owner.json'), 'utf8')); } catch { return false; }
+  try { owner = JSON.parse(disk.readFileSync(join(resultsDir, 'owner.json'), 'utf8')); } catch { return false; }
   if (typeof owner.pid !== 'number' || !Number.isInteger(owner.pid) || owner.pid <= 0 || owner.pid === process.pid) return false;
-  try { process.kill(owner.pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EPERM') return false; }
+  try { os_.kill(owner.pid, 0); } catch (e) { if ((e as NodeJS.ErrnoException).code !== 'EPERM') return false; }
   const now = procStartTicks(owner.pid);
   return typeof owner.start !== 'string' || now === null || now === owner.start;
 }
@@ -659,7 +712,7 @@ interface AdoptedRun extends OrphanRun, RunOwnerInfo, RunOwnerExtra {
   requestPath: string;
   args?: string[];
   /** Why the broker is stopping it, once it is. */
-  stopping: { why: 'timeout' } | { why: 'stall'; minutes: number } | null;
+  stopping: { why: 'timeout' } | { why: 'stall'; minutes: number; note?: string } | { why: 'hung'; minutes: number } | null;
   hardKillAtMs: number | null;
 }
 
@@ -672,19 +725,19 @@ const PREFLIGHT_RUN_LOG = /^(.*\/unity-preflight\/results\/([^/]+))\/unity\.log$
 export function listOrphanRuns(procRoot = '/proc'): OrphanRun[] {
   const out = new Map<number, OrphanRun>();
   let entries: string[] = [];
-  try { entries = readdirSync(procRoot); } catch { return []; }
+  try { entries = disk.readdirSync(procRoot); } catch { return []; }
   let selfGroup = -1;
-  try { selfGroup = pgidOf(readFileSync(join(procRoot, 'self', 'stat'), 'utf8')) ?? -1; } catch { /* no /proc/self */ }
+  try { selfGroup = pgidOf(disk.readFileSync(join(procRoot, 'self', 'stat'), 'utf8')) ?? -1; } catch { /* no /proc/self */ }
   for (const e of entries) {
     if (!/^\d+$/.test(e) || Number(e) === process.pid) continue;
     try {
-      const argv = readFileSync(join(procRoot, e, 'cmdline'), 'utf8').split('\0');
+      const argv = disk.readFileSync(join(procRoot, e, 'cmdline'), 'utf8').split('\0');
       const i = argv.findIndex((a) => a.toLowerCase() === '-logfile');
       const logArg = i >= 0 ? (argv[i + 1] ?? '') : '';
       const m = RUN_LOG.exec(logArg);
       const pm = m ? null : PREFLIGHT_RUN_LOG.exec(logArg);
       if (!m && !pm) continue;
-      const pgid = pgidOf(readFileSync(join(procRoot, e, 'stat'), 'utf8'));
+      const pgid = pgidOf(disk.readFileSync(join(procRoot, e, 'stat'), 'utf8'));
       if (!pgid || pgid === selfGroup || out.has(pgid)) continue;
       out.set(pgid, m
         ? { pid: Number(e), pgid, agentId: m[2], reqId: m[3], resultsDir: m[1] }
@@ -705,7 +758,7 @@ export function projectBusyReason(projectReal: string, procs = listUnityProcesse
   const holder = procs.find((p) => p.projectPath === projectReal);
   if (holder) return `Unity (pid ${holder.pid}) already has ${projectReal} open (holds ${join(projectReal, 'Temp', 'UnityLockfile')})`;
   // A Unity whose project is known and differs cannot hold this lock; only an unidentified one might.
-  if (procs.some((p) => p.projectPath === undefined) && existsSync(join(projectReal, 'Temp', 'UnityLockfile'))) {
+  if (procs.some((p) => p.projectPath === undefined) && disk.existsSync(join(projectReal, 'Temp', 'UnityLockfile'))) {
     return `${join(projectReal, 'Temp', 'UnityLockfile')} exists while a Unity process is running`;
   }
   return null;
@@ -716,7 +769,7 @@ export function projectBusyReason(projectReal: string, procs = listUnityProcesse
 export function clearStaleUnityLock(projectReal: string, procs = listUnityProcesses()): boolean {
   // An unidentified Unity (no readable -projectPath) might be the holder, so its lock stays.
   if (procs.some((p) => p.projectPath === projectReal || p.projectPath === undefined)) return false;
-  try { unlinkSync(join(projectReal, 'Temp', 'UnityLockfile')); return true; } catch { return false; }
+  try { disk.unlinkSync(join(projectReal, 'Temp', 'UnityLockfile')); return true; } catch { return false; }
 }
 
 /** Why this project's Library must not be opened, or null: a file directly in Library/ (the
@@ -726,9 +779,9 @@ export function clearStaleUnityLock(projectReal: string, procs = listUnityProces
 export function sharedLibraryReason(projectReal: string): string | null {
   const lib = join(projectReal, 'Library');
   let names: string[];
-  try { names = readdirSync(lib); } catch { return null; }
+  try { names = disk.readdirSync(lib); } catch { return null; }
   const shared = names.filter((n) => {
-    try { const st = lstatSync(join(lib, n)); return st.isFile() && st.nlink > 1; } catch { return false; }
+    try { const st = disk.lstatSync(join(lib, n)); return st.isFile() && st.nlink > 1; } catch { return false; }
   });
   if (shared.length === 0) return null;
   return `${lib} is hardlinked to another tree (${shared.slice(0, 3).join(', ')}${shared.length > 3 ? ', ...' : ''} have more than one link); ` +
@@ -747,7 +800,7 @@ export function clearSandboxPidFiles(projectReal: string): string[] {
   const removed: string[] = [];
   for (const name of SANDBOX_PID_FILES) {
     try {
-      unlinkSync(join(projectReal, 'Library', name));
+      disk.unlinkSync(join(projectReal, 'Library', name));
       removed.push(name);
     } catch { /* absent */ }
   }
@@ -826,8 +879,8 @@ export function bwrapArgv(o: {
  *  them. Only paths that exist are returned: bwrap fails on a mount target that is missing. */
 export function audioMounts(runtimeDir: string | undefined): { audioSockets: string[]; audioDirs: string[] } {
   if (!runtimeDir) return { audioSockets: [], audioDirs: [] };
-  const audioSockets = ['pipewire-0', 'pipewire-0-manager'].map((n) => join(runtimeDir, n)).filter((s) => existsSync(s));
-  const audioDirs = [join(runtimeDir, 'pulse')].filter((d) => existsSync(d));
+  const audioSockets = ['pipewire-0', 'pipewire-0-manager'].map((n) => join(runtimeDir, n)).filter((s) => disk.existsSync(s));
+  const audioDirs = [join(runtimeDir, 'pulse')].filter((d) => disk.existsSync(d));
   return { audioSockets, audioDirs };
 }
 
@@ -883,7 +936,7 @@ export function findOnPath(name: string, pathVar = process.env.PATH ?? ''): stri
     if (!dir) continue;
     const p = join(dir, name);
     try {
-      if (statSync(p).isFile()) { accessSync(p, fsConstants.X_OK); return p; }
+      if (disk.statSync(p).isFile()) { disk.accessSync(p, fsConstants.X_OK); return p; }
     } catch { /* next */ }
   }
   return null;
@@ -919,18 +972,39 @@ export function stopAllUnityDisplays(): Promise<void> {
   })).then(() => undefined);
 }
 
+/** The broker's timer and process-spawn boundaries, injectable so a test drives time and children without waiting or forking. */
+export interface BrokerIo {
+  spawn: typeof spawn;
+  setTimeout(fn: () => void, ms: number): ReturnType<typeof setTimeout>;
+  clearTimeout(t: ReturnType<typeof setTimeout>): void;
+  setInterval(fn: () => void, ms: number): ReturnType<typeof setInterval>;
+  clearInterval(t: ReturnType<typeof setInterval>): void;
+  /** Signals a process group (negative pid). */
+  killGroup(pid: number, sig: NodeJS.Signals): void;
+  existsSync(path: string): boolean;
+}
+export const realBrokerIo: BrokerIo = {
+  spawn,
+  setTimeout: (fn, ms) => setTimeout(fn, ms),
+  clearTimeout: (t) => clearTimeout(t),
+  setInterval: (fn, ms) => setInterval(fn, ms),
+  clearInterval: (t) => clearInterval(t),
+  killGroup: (pid, sig) => { os_.kill(-pid, sig); },
+  existsSync: (p) => disk.existsSync(p)
+};
+
 /** Starts a private X server through the helper script, outside any sandbox. The helper owns
  *  the server (the server dies with it) and stops it when its stdin closes, so a harness that
  *  dies without cleaning up still takes the display down. Once watch() has named the run's
  *  process group, the helper waits for that group to end first: the run keeps its display
  *  across a Camp restart. */
 export function startPrivateDisplay(
-  helperPath: string, server: string, env: NodeJS.ProcessEnv, readyTimeoutSec = 30, socketDir = '/tmp/.X11-unix'
+  helperPath: string, server: string, env: NodeJS.ProcessEnv, readyTimeoutSec = 30, socketDir = '/tmp/.X11-unix', io: BrokerIo = realBrokerIo
 ): Promise<PrivateDisplay | { error: string }> {
   return new Promise((resolveStart) => {
     let child: ReturnType<typeof spawn>;
     try {
-      child = spawn('python3', [helperPath, '1920', '1080', server], { detached: true, stdio: ['pipe', 'pipe', 'ignore'], env });
+      child = io.spawn('python3', [helperPath, '1920', '1080', server], { detached: true, stdio: ['pipe', 'pipe', 'ignore'], env });
     } catch (e) {
       resolveStart({ error: `could not start the display helper (${String(e)})` });
       return;
@@ -940,7 +1014,7 @@ export function startPrivateDisplay(
     child.stdin?.on('error', () => { /* helper gone */ });
     const exitedP = new Promise<void>((r) => child.once('exit', () => { exited = true; r(); }));
     const killGroup = (sig: NodeJS.Signals): void => {
-      try { if (child.pid && !exited) process.kill(-child.pid, sig); } catch { /* gone */ }
+      try { if (child.pid && !exited) io.killGroup(child.pid, sig); } catch { /* gone */ }
     };
     let stopping: Promise<void> | null = null;
     const handle: PrivateDisplay = {
@@ -960,11 +1034,11 @@ export function startPrivateDisplay(
         if (stopping) return stopping;
         stopping = (async () => {
           try { child.stdin?.end(); } catch { /* closed */ }
-          const t1 = setTimeout(() => killGroup('SIGTERM'), 5000);
-          const t2 = setTimeout(() => killGroup('SIGKILL'), 8000);
+          const t1 = io.setTimeout(() => killGroup('SIGTERM'), 5000);
+          const t2 = io.setTimeout(() => killGroup('SIGKILL'), 8000);
           await exitedP;
-          clearTimeout(t1);
-          clearTimeout(t2);
+          io.clearTimeout(t1);
+          io.clearTimeout(t2);
           liveDisplays.delete(handle);
         })();
         return stopping;
@@ -976,11 +1050,11 @@ export function startPrivateDisplay(
     const settle = (v: PrivateDisplay | { error: string }): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      io.clearTimeout(timer);
       if ('error' in v) void handle.stop().then(() => resolveStart(v));
       else resolveStart(v);
     };
-    const timer = setTimeout(() => settle({ error: `the private display did not start within ${readyTimeoutSec}s` }), readyTimeoutSec * 1000);
+    const timer = io.setTimeout(() => settle({ error: `the private display did not start within ${readyTimeoutSec}s` }), readyTimeoutSec * 1000);
     child.stdout?.on('data', (d: Buffer) => {
       out += d.toString('utf8');
       const nl = out.indexOf('\n');
@@ -988,7 +1062,7 @@ export function startPrivateDisplay(
       const parsed = parseDisplayLine(out.slice(0, nl));
       if (!parsed.ok) { settle({ error: parsed.reason }); return; }
       const socket = join(socketDir, `X${parsed.display}`);
-      if (!existsSync(socket)) { settle({ error: `display :${parsed.display} has no socket at ${socket}` }); return; }
+      if (!io.existsSync(socket)) { settle({ error: `display :${parsed.display} has no socket at ${socket}` }); return; }
       handle.display = parsed.display;
       handle.socket = socket;
       settle(handle);
@@ -1022,10 +1096,10 @@ export interface UnityHold { reason: string; since: string | null; allow: string
  *  a broken hold must never let runs through. */
 export function unityHoldFor(hiveRoot: string, agentId: string): UnityHold | null {
   const file = join(hiveRoot, UNITY_HOLD_FILE);
-  if (!existsSync(file)) return null;
+  if (!disk.existsSync(file)) return null;
   let raw: unknown;
-  try { raw = JSON.parse(readFileSync(file, 'utf8')); } catch (e) {
-    if (!existsSync(file)) return null;
+  try { raw = JSON.parse(disk.readFileSync(file, 'utf8')); } catch (e) {
+    if (!disk.existsSync(file)) return null;
     return { reason: `${file} is unreadable (${e instanceof Error ? e.message : String(e)})`, since: null, allow: [] };
   }
   const h = (raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}) as Record<string, unknown>;
@@ -1047,6 +1121,8 @@ export interface BrokerAgent {
 }
 
 export interface BrokerDeps {
+  /** Timer, spawn and process-group-kill boundaries; defaults to the real ones. */
+  io?: BrokerIo;
   hiveRoot(): string | null;
   agent(id: string): BrokerAgent | null | undefined;
   /** Delivers an inbox message to the agent through the hive router. */
@@ -1088,6 +1164,10 @@ export interface BrokerDeps {
   maxMemPressureAvg10?(): number | undefined;
   /** Minutes without log growth before a run is killed as hung; read at each check. Unset = UNITY_STALL_MINUTES_DEFAULT. */
   stallMinutes?(): number | undefined;
+  /** Minutes without progress after Unity logged its shutdown before the run is killed as hung after work. 0 disables; unset = UNITY_HUNG_AFTER_WORK_MINUTES_DEFAULT. */
+  hungAfterWorkMinutes?(): number | undefined;
+  /** Minutes of silence allowed while a -runTests Unity is still loading its project (default 10). */
+  loadStallMinutes?(): number | undefined;
   /** Ms between hung-log checks. Unset = 30000. */
   stallCheckMs?(): number | undefined;
   /** The clock the hung-log check compares file mtimes with. Unset = Date.now; tests inject one (card 3939). */
@@ -1207,7 +1287,7 @@ export class UnityBroker {
         return;
       } catch {
         if (attempt >= retryDelays.length || !this.activeScopes.has(unit) || this.gamingMode !== active) return;
-        await new Promise((r) => setTimeout(r, retryDelays[attempt]));
+        await new Promise((r) => (this.deps.io ?? realBrokerIo).setTimeout(() => r(undefined), retryDelays[attempt]));
       }
     }
   }
@@ -1223,7 +1303,7 @@ export class UnityBroker {
       if (!root) return;
       const agentsDir = join(root, 'agents');
       let ids: string[] = [];
-      try { ids = readdirSync(agentsDir); } catch { /* no agents dir yet */ }
+      try { ids = disk.readdirSync(agentsDir); } catch { /* no agents dir yet */ }
       if (!this.recovered) {
         this.recovered = true;
         const orphaned = this.reapOrphans(root);
@@ -1235,14 +1315,14 @@ export class UnityBroker {
       for (const id of ids) {
         const queue = join(agentsDir, id, 'unity-requests');
         let files: string[] = [];
-        try { files = readdirSync(queue).filter((f) => f.endsWith('.json')).sort(); } catch { continue; }
+        try { files = disk.readdirSync(queue).filter((f) => f.endsWith('.json')).sort(); } catch { continue; }
         for (const f of files) {
           this.handle(id, join(queue, f)).catch((e) => console.error('[unity] request failed:', e));
         }
       }
       const preflightQueue = join(root, 'unity-preflight', 'requests');
       let pfFiles: string[] = [];
-      try { pfFiles = readdirSync(preflightQueue).filter((f) => f.endsWith('.json')).sort(); } catch { /* no preflight queue yet */ }
+      try { pfFiles = disk.readdirSync(preflightQueue).filter((f) => f.endsWith('.json')).sort(); } catch { /* no preflight queue yet */ }
       for (const f of pfFiles) {
         this.handlePreflight(join(preflightQueue, f)).catch((e) => console.error('[unity] preflight request failed:', e));
       }
@@ -1276,8 +1356,8 @@ export class UnityBroker {
       Promise.resolve(this.finish(agentId, reqId, filePath, null, agentDir, { ok: false, exitCode: null, reason, durationSec: 0, logPath: null, outputs: [] }));
 
     let raw: unknown;
-    try { raw = JSON.parse(readFileSync(filePath, 'utf8')); } catch (e) {
-      if (!existsSync(filePath)) return Promise.resolve({ status: 'deferred', reason: 'request file vanished' });
+    try { raw = JSON.parse(disk.readFileSync(filePath, 'utf8')); } catch (e) {
+      if (!disk.existsSync(filePath)) return Promise.resolve({ status: 'deferred', reason: 'request file vanished' });
       return reject(`request is not valid JSON (${e instanceof Error ? e.message : String(e)})`);
     }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return reject('request must be a JSON object');
@@ -1297,7 +1377,7 @@ export class UnityBroker {
       }
       if (linked !== undefined && linkableCard(linkedCard)) {
         // Filed to the worker's only active card: the link is typed into the request file itself.
-        try { writeFileSync(filePath, JSON.stringify({ ...raw, cardId: linked }, null, 2) + '\n', 'utf8'); } catch { /* unlinked: the no-progress alert applies */ }
+        try { disk.writeFileSync(filePath, JSON.stringify({ ...raw, cardId: linked }, null, 2) + '\n', 'utf8'); } catch { /* unlinked: the no-progress alert applies */ }
       }
     }
     // Card 2493: the run holds its card from here on, so the worker ends its turn; the result moves the card.
@@ -1319,7 +1399,7 @@ export class UnityBroker {
     if (!agent.unity) return reject('the Unity broker is off for this agent: none of its open cards needs "unity" (the Boss tags a card with needs: ["unity"]), and Edit Agent → Workspace → Unity is off');
     if (process.platform !== 'linux') return reject('the Unity broker runs only on Linux');
     const bwrap = this.deps.bwrapPath ?? BWRAP;
-    if (!existsSync(bwrap)) return reject(`${bwrap} is not installed`);
+    if (!disk.existsSync(bwrap)) return reject(`${bwrap} is not installed`);
 
     const project = resolveProjectInWorkspace(req.project, agent.cwd, [...agent.extraDirs, ...this.ownScratchDirs(agentId)]);
     if (!project.ok) return reject(project.reason);
@@ -1367,8 +1447,8 @@ export class UnityBroker {
     const runningDir = join(dirname(filePath), '.running');
     const claimed = join(runningDir, basename(filePath));
     try {
-      mkdirSync(runningDir, { recursive: true });
-      renameSync(filePath, claimed);
+      disk.mkdirSync(runningDir, { recursive: true });
+      disk.renameSync(filePath, claimed);
     } catch (e) {
       return Promise.resolve({ status: 'deferred', reason: `could not claim the request (${String(e)})` });
     }
@@ -1384,9 +1464,9 @@ export class UnityBroker {
     // later request for it is deferred until the app restarts (a full disk did this).
     let swapped: string | null;
     const timeoutSec = clampTimeoutSec(req.timeoutSec);
-    const startedMs = Date.now();
+    const startedMs = this.now();
     try {
-      mkdirSync(resultsDir, { recursive: true });
+      disk.mkdirSync(resultsDir, { recursive: true });
       writeRunOwner(resultsDir, { startedMs, timeoutSec, project: project.value });
       // The agent can write its own folder, so re-check both binds right before bwrap
       // resolves them: a symlink swapped in after validation must not become writable.
@@ -1433,11 +1513,11 @@ export class UnityBroker {
         : [mainCheckoutOf(project.value), this.deps.gitignoredAssets?.(project.value)?.source ?? null];
       for (const source of sources) if (source) await seedPackageCacheAsync(source, project.value, seedConfineArgv(bwrap, project.value));
     } catch { /* seeding is best effort; Unity resolves (or fails) as before */ } })();
-    let runStartMs = Date.now();
+    let runStartMs = this.now();
     return seeding
       .then(() => {
         // Unity's clock starts now, not at the claim: a slow seed must not count against the helper reap, the adopted-run timeout or ageSec.
-        runStartMs = Date.now();
+        runStartMs = this.now();
         updateRunOwner(resultsDir, { startedMs: runStartMs });
         this.runInfo.set(project.value, { id: `${agentId}/${reqId}`, agentId, startedMs: runStartMs, timeoutSec });
         return this.run(bwrap, project.value, resultsDir, command, env.value, timeoutSec, assetMounts);
@@ -1445,7 +1525,7 @@ export class UnityBroker {
       .then(async (r) => {
         let problem = r.ok ? testRunProblem(args.value, resultsDir) : null;
         const ranTests = !!args.value?.includes('-runTests');
-        const notOurKill = /^(timed out|stalled|could not start|bwrap failed)/.test(r.reason ?? '');
+        const notOurKill = /^(timed out|stalled|hung after work|could not start|bwrap failed)/.test(r.reason ?? '');
         if (ranTests && (!r.ok || problem) && !notOurKill && this.deps.earlyoomJournal) {
           try {
             const line = earlyoomKillLine(await this.deps.earlyoomJournal(runStartMs));
@@ -1487,8 +1567,8 @@ export class UnityBroker {
       Promise.resolve(this.finishPreflight(reqId, filePath, null, preflightDir, { ok: false, exitCode: null, reason, durationSec: 0, logPath: null, outputs: [] }));
 
     let raw: unknown;
-    try { raw = JSON.parse(readFileSync(filePath, 'utf8')); } catch (e) {
-      if (!existsSync(filePath)) return Promise.resolve({ status: 'deferred', reason: 'request file vanished' });
+    try { raw = JSON.parse(disk.readFileSync(filePath, 'utf8')); } catch (e) {
+      if (!disk.existsSync(filePath)) return Promise.resolve({ status: 'deferred', reason: 'request file vanished' });
       return reject(`request is not valid JSON (${e instanceof Error ? e.message : String(e)})`);
     }
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return reject('request must be a JSON object');
@@ -1498,11 +1578,11 @@ export class UnityBroker {
     if (hold) return reject(`unity-hold: ${hold.reason}`);
     if (process.platform !== 'linux') return reject('the Unity broker runs only on Linux');
     const bwrap = this.deps.bwrapPath ?? BWRAP;
-    if (!existsSync(bwrap)) return reject(`${bwrap} is not installed`);
+    if (!disk.existsSync(bwrap)) return reject(`${bwrap} is not installed`);
 
     if (typeof req.project !== 'string' || !req.project.trim()) return reject('missing "project"');
     let projectReal: string;
-    try { projectReal = realpathSync(expandTilde(req.project.trim())); } catch { return reject(`project ${req.project} does not exist`); }
+    try { projectReal = disk.realpathSync(expandTilde(req.project.trim())); } catch { return reject(`project ${req.project} does not exist`); }
     const editor = unityEditorFor(projectReal, this.deps.editorRoot?.() || DEFAULT_UNITY_EDITOR_ROOT);
     if (!editor.ok) return reject(editor.reason);
     const method = checkExecuteMethod(req.executeMethod);
@@ -1540,8 +1620,8 @@ export class UnityBroker {
     const runningDir = join(dirname(filePath), '.running');
     const claimed = join(runningDir, basename(filePath));
     try {
-      mkdirSync(runningDir, { recursive: true });
-      renameSync(filePath, claimed);
+      disk.mkdirSync(runningDir, { recursive: true });
+      disk.renameSync(filePath, claimed);
     } catch (e) {
       return Promise.resolve({ status: 'deferred', reason: `could not claim the request (${String(e)})` });
     }
@@ -1552,10 +1632,10 @@ export class UnityBroker {
       if (assetSource) this.runningAssetSources.delete(assetSource);
     };
     const timeoutSec = clampTimeoutSec(req.timeoutSec);
-    const startedMs = Date.now();
+    const startedMs = this.now();
     let swapped: string | null;
     try {
-      mkdirSync(resultsDir, { recursive: true });
+      disk.mkdirSync(resultsDir, { recursive: true });
       writeRunOwner(resultsDir, { startedMs, timeoutSec, project: projectReal });
       swapped = bindTargetsSwapped(projectReal, resultsDir, resultsBase);
     } catch (e) {
@@ -1594,7 +1674,7 @@ export class UnityBroker {
       .then((r) => {
         let problem: string | null = null;
         let environment = false;
-        const notOurKill = /^(timed out|stalled|cancelled|could not start|bwrap failed)/.test(r.reason ?? '');
+        const notOurKill = /^(timed out|stalled|hung after work|cancelled|could not start|bwrap failed)/.test(r.reason ?? '');
         if (!r.ok && !notOurKill) {
           const tail = readLogTail(logPath);
           const cause = unityLogProblem(tail, r.exitCode);
@@ -1626,7 +1706,7 @@ export class UnityBroker {
 
   /** Runs in flight, with how long each has been held and its timeout. */
   activeRuns(): Array<{ id: string; agentId: string; startedMs: number; ageSec: number; timeoutSec: number }> {
-    return [...this.runInfo.values()].map((r) => ({ id: r.id, agentId: r.agentId, startedMs: r.startedMs, ageSec: Math.round((Date.now() - r.startedMs) / 1000), timeoutSec: r.timeoutSec }));
+    return [...this.runInfo.values()].map((r) => ({ id: r.id, agentId: r.agentId, startedMs: r.startedMs, ageSec: Math.round((this.now() - r.startedMs) / 1000), timeoutSec: r.timeoutSec }));
   }
 
   /** Why this run must wait for another run sharing the same writable gitignored-asset source,
@@ -1675,15 +1755,15 @@ export class UnityBroker {
     if (!root) return false;
     try {
       const pre = join(root, 'unity-preflight', 'requests');
-      if (readdirSync(pre).some((f) => this.isLiveRequestFile(join(pre, f)))) return true;
+      if (disk.readdirSync(pre).some((f) => this.isLiveRequestFile(join(pre, f)))) return true;
     } catch { /* no preflight queue */ }
     const agentsDir = join(root, 'agents');
     let ids: string[] = [];
-    try { ids = readdirSync(agentsDir); } catch { return false; }
+    try { ids = disk.readdirSync(agentsDir); } catch { return false; }
     return ids.some((id) => {
       if (id === agentId) return false;
       const dir = join(agentsDir, id, 'unity-requests');
-      try { return readdirSync(dir).some((f) => this.isLiveRequestFile(join(dir, f))); } catch { return false; }
+      try { return disk.readdirSync(dir).some((f) => this.isLiveRequestFile(join(dir, f))); } catch { return false; }
     });
   }
 
@@ -1692,9 +1772,9 @@ export class UnityBroker {
   private isLiveRequestFile(file: string): boolean {
     if (!file.endsWith('.json')) return false;
     try {
-      const st = statSync(file);
-      if (!st.isFile() || Date.now() - st.mtimeMs > UNITY_WAITER_MAX_AGE_MS) return false;
-      const body: unknown = JSON.parse(readFileSync(file, 'utf8'));
+      const st = disk.statSync(file);
+      if (!st.isFile() || this.now() - st.mtimeMs > UNITY_WAITER_MAX_AGE_MS) return false;
+      const body: unknown = JSON.parse(disk.readFileSync(file, 'utf8'));
       return typeof body === 'object' && body !== null && !Array.isArray(body);
     } catch { return false; }
   }
@@ -1721,13 +1801,13 @@ export class UnityBroker {
     const minGb = nonNegativeNumber(this.deps.minMemAvailableGb?.(), UNITY_MIN_MEM_AVAILABLE_GB_DEFAULT);
     const maxPsi = nonNegativeNumber(this.deps.maxMemPressureAvg10?.(), UNITY_MAX_MEM_PSI_AVG10_DEFAULT);
     if (minGb > 0) {
-      const gb = this.readSignal('MemAvailable', this.deps.readMeminfo ?? (() => readFileSync('/proc/meminfo', 'utf8')), parseMemAvailableGb);
+      const gb = this.readSignal('MemAvailable', this.deps.readMeminfo ?? (() => disk.readFileSync('/proc/meminfo', 'utf8')), parseMemAvailableGb);
       if (gb !== null && gb < minGb) {
         return `memory is tight: MemAvailable ${gb.toFixed(1)} GB < ${minGb} GB; this one starts when memory frees`;
       }
     }
     if (maxPsi > 0) {
-      const psi = this.readSignal('memory PSI', this.deps.readMemoryPressure ?? (() => readFileSync('/proc/pressure/memory', 'utf8')), parseMemPsiSomeAvg10);
+      const psi = this.readSignal('memory PSI', this.deps.readMemoryPressure ?? (() => disk.readFileSync('/proc/pressure/memory', 'utf8')), parseMemPsiSomeAvg10);
       if (psi !== null && psi > maxPsi) {
         return `memory is tight: PSI some avg10 ${psi.toFixed(1)} > ${maxPsi}; this one starts when pressure eases`;
       }
@@ -1778,7 +1858,7 @@ export class UnityBroker {
   /** When the display helper reaps this run if no Camp is left to: the owner.json start (the
    *  clock an adopting Camp times out on) plus the timeout and the slack. */
   private helperReapAtMs(resultsDir: string, timeoutSec: number): number {
-    const startedMs = adoptableOwner(readJsonOrNull(join(resultsDir, 'owner.json')))?.startedMs ?? Date.now();
+    const startedMs = adoptableOwner(readJsonOrNull(join(resultsDir, 'owner.json')))?.startedMs ?? this.now();
     return startedMs + (timeoutSec + UNITY_HELPER_REAP_SLACK_SEC) * 1000;
   }
 
@@ -1789,8 +1869,8 @@ export class UnityBroker {
     if (!server) return Promise.resolve({ error: 'neither Xvfb nor Xephyr is installed' });
     const helper = join(root, 'bin', 'unity-display.py');
     try {
-      mkdirSync(dirname(helper), { recursive: true });
-      writeFileSync(helper, UNITY_DISPLAY_HELPER, 'utf8');
+      disk.mkdirSync(dirname(helper), { recursive: true });
+      disk.writeFileSync(helper, UNITY_DISPLAY_HELPER, 'utf8');
     } catch (e) {
       return Promise.resolve({ error: `could not write ${helper} (${String(e)})` });
     }
@@ -1802,12 +1882,12 @@ export class UnityBroker {
    *  results. Best-effort: no project settings, no overlay. */
   private privatePlayerPrefs(home: string, project: string, resultsDir: string): Array<{ src: string; dst: string }> {
     try {
-      const dst = playerPrefsDir(home, readFileSync(join(project, 'ProjectSettings', 'ProjectSettings.asset'), 'utf8'));
+      const dst = playerPrefsDir(home, disk.readFileSync(join(project, 'ProjectSettings', 'ProjectSettings.asset'), 'utf8'));
       if (!dst) return [];
       const src = join(resultsDir, 'player-prefs');
-      mkdirSync(src, { recursive: true });
-      mkdirSync(dst, { recursive: true });
-      if (existsSync(join(dst, 'prefs'))) copyFileSync(join(dst, 'prefs'), join(src, 'prefs'));
+      disk.mkdirSync(src, { recursive: true });
+      disk.mkdirSync(dst, { recursive: true });
+      if (disk.existsSync(join(dst, 'prefs'))) disk.copyFileSync(join(dst, 'prefs'), join(src, 'prefs'));
       return [{ src, dst }];
     } catch { return []; }
   }
@@ -1819,31 +1899,32 @@ export class UnityBroker {
   ): Promise<Omit<UnityResult, 'logPath' | 'outputs'>> {
     const home = this.deps.home ?? homedir();
     const userDirs = unityUserDirs(home, this.deps.narrowCache ?? true);
-    for (const d of userDirs) mkdirSync(d, { recursive: true });
+    for (const d of userDirs) disk.mkdirSync(d, { recursive: true });
     const overlays = [...this.privatePlayerPrefs(home, project, resultsDir), ...assetMounts];
     const argv = bwrapArgv({
       project,
       resultsDir,
       userDirs,
-      gpuNodes: GPU_NODES.filter((d) => existsSync(d)),
-      x11Socket: existsSync(x11Socket) ? x11Socket : null,
+      gpuNodes: GPU_NODES.filter((d) => disk.existsSync(d)),
+      x11Socket: disk.existsSync(x11Socket) ? x11Socket : null,
       unshareNet: this.deps.unshareNet ?? true,
       ...audioMounts(env.XDG_RUNTIME_DIR),
       overlays,
       command
     });
-    const started = Date.now();
-    const consoleFd = openSync(join(resultsDir, 'console.log'), 'a');
+    const started = this.now();
+    const consoleFd = disk.openSync(join(resultsDir, 'console.log'), 'a');
     const unitName = `unity-broker-${++this.scopeSeq}-${started.toString(36)}.scope`;
     const activeGaming = this.gamingMode || (this.deps.gamingMode?.() ?? false);
+    const io = this.deps.io ?? realBrokerIo;
     return new Promise((done) => {
       let timedOut = false;
       let child: ReturnType<typeof spawn>;
       const run = (this.deps.wrapUnityScope ?? inUnityScope)(unitName, activeGaming, bwrap, argv);
       try {
-        child = spawn(run.file, run.args, { detached: true, stdio: ['ignore', consoleFd, consoleFd], env });
+        child = io.spawn(run.file, run.args, { detached: true, stdio: ['ignore', consoleFd, consoleFd], env });
       } catch (e) {
-        closeSync(consoleFd);
+        disk.closeSync(consoleFd);
         done({ ok: false, exitCode: null, reason: `could not start bwrap (${String(e)})`, durationSec: 0 });
         return;
       }
@@ -1853,50 +1934,58 @@ export class UnityBroker {
       }
       if (child.pid) onSpawn?.(child.pid);
       const killGroup = (sig: NodeJS.Signals): void => {
-        try { if (child.pid) process.kill(-child.pid, sig); } catch { /* already gone */ }
+        try { if (child.pid) io.killGroup(child.pid, sig); } catch { /* already gone */ }
       };
       let hardKill: ReturnType<typeof setTimeout> | null = null;
       let stalledMin: number | null = null;
+      let hungMin: number | null = null;
+      let stalledNote = '';
       let cancelled = false;
       this.runCancels.set(project, () => {
-        if (cancelled || timedOut || stalledMin !== null) return;
+        if (cancelled || timedOut || stalledMin !== null || hungMin !== null) return;
         cancelled = true;
         killGroup('SIGTERM');
-        hardKill = setTimeout(() => killGroup('SIGKILL'), (this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC) * 1000);
+        hardKill = io.setTimeout(() => killGroup('SIGKILL'), (this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC) * 1000);
       });
-      const stallWatch = setInterval(() => {
-        if (timedOut || stalledMin !== null) return;
-        const min = stallMinutesFor(this.deps.stallMinutes?.(), command.includes('-runTests'));
-        if (min > 0 && (this.deps.stallNow?.() ?? Date.now()) - lastRunProgressMs(resultsDir, project, started) > min * 60_000) {
+      const stallWatch = io.setInterval(() => {
+        if (timedOut || stalledMin !== null || hungMin !== null || cancelled) return;
+        const quietMs = (this.deps.stallNow?.() ?? this.now()) - lastRunProgressMs(resultsDir, project, started);
+        const { minutes: min, loading } = effectiveStallMinutes(this.deps.stallMinutes?.(), command.includes('-runTests'), join(resultsDir, 'unity.log'), this.deps.loadStallMinutes?.());
+        const hung = hungMinutesFor(this.deps.hungAfterWorkMinutes?.());
+        // Card unity-exit-hang: a shutdown line plus a quiet log is hung at any CPU; the work it did is kept.
+        if (hung > 0 && quietMs > hung * 60_000 && unityShutdownStarted(readLogTail(join(resultsDir, 'unity.log')))) hungMin = hung;
+        else if (min > 0 && quietMs > min * 60_000) {
           stalledMin = min;
-          killGroup('SIGTERM');
-          hardKill = setTimeout(() => killGroup('SIGKILL'), (this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC) * 1000);
-        }
+          if (loading) stalledNote = loadStallNote(join(resultsDir, 'unity.log'));
+        } else return;
+        killGroup('SIGTERM');
+        hardKill = io.setTimeout(() => killGroup('SIGKILL'), (this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC) * 1000);
       }, this.deps.stallCheckMs?.() ?? 30_000);
-      const timer = setTimeout(() => {
+      const timer = io.setTimeout(() => {
         timedOut = true;
         killGroup('SIGTERM');
-        hardKill = setTimeout(() => killGroup('SIGKILL'), (this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC) * 1000);
+        hardKill = io.setTimeout(() => killGroup('SIGKILL'), (this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC) * 1000);
       }, timeoutSec * 1000);
       const settle = (code: number | null, signal: NodeJS.Signals | null, err?: Error): void => {
         if (run.scoped) this.activeScopes.delete(unitName);
         this.runCancels.delete(project);
-        clearTimeout(timer);
-        clearInterval(stallWatch);
-        if (hardKill) clearTimeout(hardKill);
+        io.clearTimeout(timer);
+        io.clearInterval(stallWatch);
+        if (hardKill) io.clearTimeout(hardKill);
         // Anything left in the group (a stray helper) goes with the run.
         killGroup('SIGKILL');
         // A killed Unity cannot release its own lock; this run's group is dead and the project is serialized, so the file is stale.
-        if (timedOut || stalledMin !== null || cancelled) clearStaleUnityLock(project, []);
-        try { closeSync(consoleFd); } catch { /* closed */ }
-        const durationSec = Math.round((Date.now() - started) / 100) / 10;
+        if (timedOut || stalledMin !== null || hungMin !== null || cancelled) clearStaleUnityLock(project, []);
+        try { disk.closeSync(consoleFd); } catch { /* closed */ }
+        const durationSec = Math.round((this.now() - started) / 100) / 10;
         const reason = err ? `bwrap failed to start (${err.message})`
-          : stalledMin !== null ? `stalled: no progress (unity.log, console.log or Library) for ${stalledMin} minutes; the process group was killed`
+          : hungMin !== null ? hungAfterWorkReason(hungMin)
+          : stalledMin !== null ? `stalled: no progress (unity.log, console.log or Library) for ${stalledMin} minutes${stalledNote}; the process group was killed`
           : timedOut ? `timed out after ${timeoutSec}s; the process group was killed`
           : cancelled ? 'cancelled by its requester; the process group was killed'
           : code !== 0 ? (signal ? `Unity was killed by ${signal}` : `Unity exited with code ${code}; see unity.log`)
           : undefined;
-        done({ ok: !err && !timedOut && stalledMin === null && !cancelled && code === 0, exitCode: code, ...(reason ? { reason } : {}), durationSec });
+        done({ ok: !err && !timedOut && stalledMin === null && hungMin === null && !cancelled && code === 0, exitCode: code, ...(reason ? { reason } : {}), ...(hungMin !== null && !err ? { outputKept: true } : {}), durationSec });
       };
       child.once('error', (e) => settle(null, null, e));
       child.once('exit', (code, signal) => settle(code, signal));
@@ -1909,22 +1998,23 @@ export class UnityBroker {
     agentDir: string, result: UnityResult, detail?: string
   ): HandleOutcome {
     const dir = resultsDir ?? this.freshResultsDir(this.resultsBase(agentDir, agentId), reqId);
-    mkdirSync(dir, { recursive: true });
+    disk.mkdirSync(dir, { recursive: true });
     result.outputs = listOutputs(dir);
     const resultPath = join(dir, 'result.json');
-    writeFileSync(resultPath, JSON.stringify(result, null, 2) + '\n', 'utf8');
+    disk.writeFileSync(resultPath, JSON.stringify(result, null, 2) + '\n', 'utf8');
     const cardId = requestCardId(requestPath);
     archive(requestPath, join(agentDir, 'unity-requests', result.ok ? '.done' : '.failed'));
     this.deps.log({
       kind: 'unity-run', agentId, reqId, ok: result.ok, exitCode: result.exitCode,
       reason: result.reason ?? null, durationSec: result.durationSec, resultPath
     });
-    const head = result.ok ? 'finished' : 'failed';
+    const head = result.ok ? 'finished' : result.outputKept ? 'hung after work; output kept' : 'failed';
     const outcome = cardId ? this.reportToCard(agentId, cardId, reqId, resultPath, result) : { carded: false, line: '' };
     if (outcome.carded) return { status: 'done', resultPath, result };
     const cardLine = outcome.line;
     const body = [
-      `Unity request ${reqId} ${head}${result.reason ? `: ${result.reason}` : ''}.`,
+      result.outputKept ? `Unity request ${reqId} ${result.reason ?? head}. Its work finished; the outputs are in ${dir}`
+        : `Unity request ${reqId} ${head}${result.reason ? `: ${result.reason}` : ''}.`,
       cardLine,
       result.environment ? 'Sandbox environment failure, not a problem in your code: report it to the Boss; do not resubmit the same request.' : '',
       detail ?? '',
@@ -1949,7 +2039,8 @@ export class UnityBroker {
       const move = !unityWaitingCardIds(this.deps.hiveRoot(), agentId).has(cardId);
       const entry: JobResult = {
         id: reqId, kind: 'unity', ok: result.ok,
-        summary: `Unity request ${reqId} ${result.ok ? 'finished' : 'failed'}${result.reason ? `: ${result.reason}` : ''}${result.environment ? ' (sandbox environment failure, not your code: report it to the Boss, do not resubmit)' : ''}`,
+        summary: result.outputKept ? `Unity request ${reqId} ${result.reason ?? 'hung after work; output kept'}. Its work finished; the outputs are in ${dirname(resultPath)}`
+          : `Unity request ${reqId} ${result.ok ? 'finished' : 'failed'}${result.reason ? `: ${result.reason}` : ''}${result.environment ? ' (sandbox environment failure, not your code: report it to the Boss, do not resubmit)' : ''}`,
         logPath: result.logPath, resultPath, durationSec: result.durationSec, at: new Date(this.now()).toISOString()
       };
       const out = this.deps.jobResult(agentId, cardId, entry, move);
@@ -1965,7 +2056,8 @@ export class UnityBroker {
     if (superseded) this.settleResultWatch(cardId, superseded);
     this.resultWatch.set(cardId, w);
     writeResultWatch(cardId, w, false);
-    return { carded: false, line: `Card ${cardId} is still blocked${refusal ? `: ${refusal}` : ''}. The Boss hears if it stays blocked.` };
+    const kept = result.outputKept ? ` The run hung after its work; its outputs are in ${dirname(resultPath)}.` : '';
+    return { carded: false, line: `Card ${cardId} is still blocked${refusal ? `: ${refusal}` : ''}.${kept} The Boss hears if it stays blocked.` };
   }
 
   /** Marks a card's Boss notice settled in its run's folder, so a restart does not report it again. */
@@ -1979,14 +2071,14 @@ export class UnityBroker {
     const root = this.deps.hiveRoot();
     if (!root) return;
     let ids: string[] = [];
-    try { ids = readdirSync(join(root, 'agents')); } catch { return; }
+    try { ids = disk.readdirSync(join(root, 'agents')); } catch { return; }
     this.watchesRestored = true;
     for (const id of ids) {
       const agentDir = join(root, 'agents', id);
       const bases = new Set([unityResultsBase(agentDir, id, this.deps.resultsRoot?.(), false), join(agentDir, 'unity-results')]);
       for (const base of bases) {
         let runs: string[] = [];
-        try { runs = readdirSync(base); } catch { continue; }
+        try { runs = disk.readdirSync(base); } catch { continue; }
         for (const run of runs) {
           const m = readJsonOrNull(join(base, run, RESULT_WATCH_FILE));
           if (!m || m.notified !== false || typeof m.cardId !== 'string' || typeof m.dueMs !== 'number') continue;
@@ -2015,7 +2107,7 @@ export class UnityBroker {
     if (!root || !this.deps.card || !this.deps.recordUnityWait) return;
     this.legacyMigrated = true;
     let ids: string[] = [];
-    try { ids = readdirSync(join(root, 'agents')); } catch { return; }
+    try { ids = disk.readdirSync(join(root, 'agents')); } catch { return; }
     for (const agentId of ids) {
       for (const cardId of unityWaitingCardIds(root, agentId)) {
         const card = this.deps.card(cardId);
@@ -2049,10 +2141,10 @@ export class UnityBroker {
    *  folder that already holds someone's outputs. */
   private freshResultsDir(resultsBase: string, reqId: string): string {
     const base = join(resultsBase, reqId);
-    if (!existsSync(base)) return base;
+    if (!disk.existsSync(base)) return base;
     for (let n = 2; ; n++) {
       const next = `${base}-${n}`;
-      if (!existsSync(next)) return next;
+      if (!disk.existsSync(next)) return next;
     }
   }
 
@@ -2066,12 +2158,12 @@ export class UnityBroker {
     preflightDir: string, result: UnityResult
   ): HandleOutcome {
     const dir = resultsDir ?? this.freshResultsDir(join(preflightDir, 'results'), reqId);
-    mkdirSync(dir, { recursive: true });
+    disk.mkdirSync(dir, { recursive: true });
     result.outputs = listOutputs(dir);
     const resultPath = join(dir, 'result.json');
     const tmpPath = `${resultPath}.tmp.${process.pid}`;
-    writeFileSync(tmpPath, JSON.stringify(result, null, 2) + '\n', 'utf8');
-    renameSync(tmpPath, resultPath);
+    disk.writeFileSync(tmpPath, JSON.stringify(result, null, 2) + '\n', 'utf8');
+    disk.renameSync(tmpPath, resultPath);
     archive(requestPath, join(preflightDir, 'requests', result.ok ? '.done' : '.failed'));
     this.deps.log({
       kind: 'unity-preflight-run', reqId, ok: result.ok, exitCode: result.exitCode,
@@ -2090,12 +2182,12 @@ export class UnityBroker {
         if (!isInside(resolve(o.resultsDir), resolve(join(realHiveRoot(root), 'unity-preflight', 'results')))) continue;
       } else {
         const agentDir = join(root, 'agents', o.agentId);
-        if (!this.deps.agent(o.agentId) && !existsSync(agentDir)) continue;
+        if (!this.deps.agent(o.agentId) && !disk.existsSync(agentDir)) continue;
         if (!isInside(resolve(o.resultsDir), resolve(this.resultsBase(agentDir, o.agentId)))) continue;
       }
       if (ownedByOtherLiveCamp(o.resultsDir)) continue;
       if (this.adopt(root, o)) continue;
-      try { (this.deps.killGroup ?? ((g: number) => process.kill(-g, 'SIGKILL')))(o.pgid); } catch { /* already gone */ }
+      try { (this.deps.killGroup ?? ((g: number) => os_.kill(-g, 'SIGKILL')))(o.pgid); } catch { /* already gone */ }
       found.set(`${o.agentId}/${o.reqId}`, o);
       this.deps.log({ kind: 'unity-orphan-reaped', agentId: o.agentId, reqId: o.reqId, pgid: o.pgid });
     }
@@ -2105,7 +2197,7 @@ export class UnityBroker {
   /** A reaped orphan with no request record left in .running still owes its requester a result and a mail. */
   private finishUnrecordedOrphans(root: string, orphaned: Map<string, OrphanRun>): void {
     for (const o of orphaned.values()) {
-      const logPath = existsSync(join(o.resultsDir, 'unity.log')) ? join(o.resultsDir, 'unity.log') : null;
+      const logPath = disk.existsSync(join(o.resultsDir, 'unity.log')) ? join(o.resultsDir, 'unity.log') : null;
       if (o.agentId === 'unity-preflight') {
         const preflightDir = join(root, 'unity-preflight');
         this.finishPreflight(o.reqId, join(preflightDir, 'requests', '.running', `${o.reqId}.json`), o.resultsDir, preflightDir, {
@@ -2125,16 +2217,16 @@ export class UnityBroker {
     const preflightDir = join(root, 'unity-preflight');
     const runningDir = join(preflightDir, 'requests', '.running');
     let files: string[] = [];
-    try { files = readdirSync(runningDir).filter((f) => f.endsWith('.json')); } catch { return; }
+    try { files = disk.readdirSync(runningDir).filter((f) => f.endsWith('.json')); } catch { return; }
     const resultsBase = join(preflightDir, 'results');
     for (const f of files) {
       const reqId = f.replace(/\.json$/i, '').replace(/[^A-Za-z0-9._-]/g, '-').replace(/^\.+/, '') || 'request';
       const dir = join(resultsBase, reqId);
-      const existing = existsSync(join(dir, 'result.json'));
+      const existing = disk.existsSync(join(dir, 'result.json'));
       if (this.adopted.has(`unity-preflight/${reqId}`)) continue;
       const reaped = orphaned.get(`unity-preflight/${reqId}`);
       if (reaped) orphaned.delete(`unity-preflight/${reqId}`);
-      const logPath = existsSync(join(dir, 'unity.log')) ? join(dir, 'unity.log') : null;
+      const logPath = disk.existsSync(join(dir, 'unity.log')) ? join(dir, 'unity.log') : null;
       const owner = !reaped && !existing ? adoptableOwner(readJsonOrNull(join(dir, 'owner.json'))) : null;
       const tail = owner && logPath ? readLogTail(logPath) : '';
       if (owner && unityLogExitCode(tail) !== null) {
@@ -2148,7 +2240,7 @@ export class UnityBroker {
       }
       this.finishPreflight(reqId, join(runningDir, f), existing ? this.freshResultsDir(resultsBase, reqId) : dir, preflightDir, {
         ok: false, exitCode: null, reason: reaped ? ORPHAN_REASON : 'Camp restarted while this run was in flight; resubmit',
-        durationSec: 0, logPath: existsSync(join(dir, 'unity.log')) ? join(dir, 'unity.log') : null, outputs: []
+        durationSec: 0, logPath: disk.existsSync(join(dir, 'unity.log')) ? join(dir, 'unity.log') : null, outputs: []
       });
     }
   }
@@ -2163,7 +2255,7 @@ export class UnityBroker {
     const requestPath = preflight
       ? join(agentDir, 'requests', '.running', `${o.reqId}.json`)
       : join(agentDir, 'unity-requests', '.running', `${o.reqId}.json`);
-    if (!existsSync(requestPath)) return false;
+    if (!disk.existsSync(requestPath)) return false;
     const id = `${o.agentId}/${o.reqId}`;
     const req = readJsonOrNull(requestPath) as { args?: unknown } | null;
     const args = Array.isArray(req?.args) ? req.args.filter((a): a is string => typeof a === 'string') : undefined;
@@ -2184,17 +2276,25 @@ export class UnityBroker {
   /** Every tick: an adopted run past its timeout or stalled is stopped like a run of ours; one whose
    *  process group is gone gets its result from unity.log. */
   private checkAdopted(): void {
-    const now = Date.now();
+    const now = this.now();
     for (const [id, run] of this.adopted) {
       if (groupAlive(run.pgid) && groupRunsLog(run.pgid, run.resultsDir)) {
         if (run.stopping) {
           if (run.hardKillAtMs !== null && now >= run.hardKillAtMs) signalGroup(run.pgid, 'SIGKILL');
           continue;
         }
-        const stallMin = stallMinutesFor(this.deps.stallMinutes?.(), !!run.args?.includes('-runTests'));
+        const stallLog = join(run.resultsDir, 'unity.log');
+        const { minutes: stallMin, loading } = effectiveStallMinutes(this.deps.stallMinutes?.(), !!run.args?.includes('-runTests'), stallLog, this.deps.loadStallMinutes?.());
+        const hung = hungMinutesFor(this.deps.hungAfterWorkMinutes?.());
         if (now - run.startedMs > run.timeoutSec * 1000) run.stopping = { why: 'timeout' };
-        else if (stallMin > 0 && now - lastRunProgressMs(run.resultsDir, run.project, run.startedMs) > stallMin * MS_PER_MIN) {
-          run.stopping = { why: 'stall', minutes: stallMin };
+        else {
+          // The live stall watch's rule (card unity-exit-hang): a shutdown line plus a quiet log is hung after work.
+          const quietMs = now - lastRunProgressMs(run.resultsDir, run.project, run.startedMs);
+          if (hung > 0 && quietMs > hung * MS_PER_MIN && unityShutdownStarted(readLogTail(stallLog))) {
+            run.stopping = { why: 'hung', minutes: hung };
+          } else if (stallMin > 0 && quietMs > stallMin * MS_PER_MIN) {
+            run.stopping = { why: 'stall', minutes: stallMin, ...(loading ? { note: loadStallNote(stallLog) } : {}) };
+          }
         }
         if (run.stopping) {
           signalGroup(run.pgid, 'SIGTERM');
@@ -2226,12 +2326,13 @@ export class UnityBroker {
     if (run.stopping) {
       const why = run.stopping.why === 'timeout'
         ? `timed out after ${run.timeoutSec}s; the process group was killed`
-        : `stalled: no progress (unity.log, console.log or Library) for ${run.stopping.minutes} minutes; the process group was killed`;
-      result = { ok: false, exitCode: null, reason: why + ADOPTED_SUFFIX, durationSec };
+        : run.stopping.why === 'hung' ? hungAfterWorkReason(run.stopping.minutes)
+        : `stalled: no progress (unity.log, console.log or Library) for ${run.stopping.minutes} minutes${run.stopping.note ?? ''}; the process group was killed`;
+      result = { ok: false, exitCode: null, reason: why + ADOPTED_SUFFIX, ...(run.stopping.why === 'hung' ? { outputKept: true } : {}), durationSec };
     } else {
       result = { ...adoptedExitResult(tail, run.args, run.resultsDir), durationSec };
     }
-    const full = { ...result, adopted: true, logPath: existsSync(logPath) ? logPath : null, outputs: [] };
+    const full = { ...result, adopted: true, logPath: disk.existsSync(logPath) ? logPath : null, outputs: [] };
     if (run.agentId === 'unity-preflight') this.finishPreflight(run.reqId, run.requestPath, run.resultsDir, run.agentDir, full);
     else this.finish(run.agentId, run.reqId, run.requestPath, run.resultsDir, run.agentDir, full);
   }
@@ -2241,17 +2342,17 @@ export class UnityBroker {
   private recoverInterrupted(root: string, agentId: string, orphaned: Map<string, OrphanRun> = new Map()): void {
     const runningDir = join(root, 'agents', agentId, 'unity-requests', '.running');
     let files: string[] = [];
-    try { files = readdirSync(runningDir).filter((f) => f.endsWith('.json')); } catch { return; }
+    try { files = disk.readdirSync(runningDir).filter((f) => f.endsWith('.json')); } catch { return; }
     const agentDir = join(root, 'agents', agentId);
     const resultsBase = this.resultsBase(agentDir, agentId);
     for (const f of files) {
       const reqId = f.replace(/\.json$/i, '').replace(/[^A-Za-z0-9._-]/g, '-').replace(/^\.+/, '') || 'request';
       const dir = join(resultsBase, reqId);
-      const existing = existsSync(join(dir, 'result.json'));
+      const existing = disk.existsSync(join(dir, 'result.json'));
       if (this.adopted.has(`${agentId}/${reqId}`)) continue;
       const reaped = orphaned.get(`${agentId}/${reqId}`);
       if (reaped) orphaned.delete(`${agentId}/${reqId}`);
-      const logPath = existsSync(join(dir, 'unity.log')) ? join(dir, 'unity.log') : null;
+      const logPath = disk.existsSync(join(dir, 'unity.log')) ? join(dir, 'unity.log') : null;
       const owner = !reaped && !existing ? adoptableOwner(readJsonOrNull(join(dir, 'owner.json'))) : null;
       const tail = owner && logPath ? readLogTail(logPath) : '';
       if (owner && unityLogExitCode(tail) !== null) {
@@ -2272,7 +2373,7 @@ export class UnityBroker {
 }
 
 function signalGroup(pgid: number, sig: NodeJS.Signals): void {
-  try { process.kill(-pgid, sig); } catch { /* already gone */ }
+  try { os_.kill(-pgid, sig); } catch { /* already gone */ }
 }
 
 /** An adopted run's result from its unity.log: the exit code Unity reported, and the cause the log
@@ -2297,8 +2398,8 @@ const ORPHAN_REASON = 'orphaned by a Camp restart: its Unity process kept runnin
 
 function bindTargetsSwapped(project: string, resultsDir: string, resultsBase: string): string | null {
   try {
-    if (realpathSync(project) !== project) return `project ${project} changed after it was checked`;
-    if (lstatSync(resultsDir).isSymbolicLink() || !isInside(realpathSync(resultsDir), realpathSync(resultsBase))) {
+    if (disk.realpathSync(project) !== project) return `project ${project} changed after it was checked`;
+    if (disk.lstatSync(resultsDir).isSymbolicLink() || !isInside(disk.realpathSync(resultsDir), disk.realpathSync(resultsBase))) {
       return `results folder ${resultsDir} is not a plain folder inside ${resultsBase}`;
     }
     return null;
@@ -2338,12 +2439,12 @@ function listOutputs(dir: string): string[] {
   const out: string[] = [];
   const walk = (d: string, prefix: string): void => {
     let names: string[] = [];
-    try { names = readdirSync(d).sort(); } catch { return; }
+    try { names = disk.readdirSync(d).sort(); } catch { return; }
     for (const n of names) {
       const full = join(d, n);
       const rel = prefix ? `${prefix}/${n}` : n;
       try {
-        if (statSync(full).isDirectory()) walk(full, rel);
+        if (disk.statSync(full).isDirectory()) walk(full, rel);
         else if (!(prefix === '' && HARNESS_FILES.has(n))) out.push(rel);
       } catch { /* vanished */ }
     }
@@ -2353,13 +2454,13 @@ function listOutputs(dir: string): string[] {
 }
 
 function archive(filePath: string, dir: string): void {
-  if (!existsSync(filePath)) return;
+  if (!disk.existsSync(filePath)) return;
   try {
-    mkdirSync(dir, { recursive: true });
-    renameSync(filePath, join(dir, basename(filePath)));
+    disk.mkdirSync(dir, { recursive: true });
+    disk.renameSync(filePath, join(dir, basename(filePath)));
   } catch (e) {
     // A request that cannot be moved must not be run again on the next tick.
-    try { unlinkSync(filePath); } catch { /* gone */ }
+    try { disk.unlinkSync(filePath); } catch { /* gone */ }
     console.error('[unity] archive failed:', e);
   }
 }

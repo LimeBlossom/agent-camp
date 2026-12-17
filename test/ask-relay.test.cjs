@@ -8,7 +8,7 @@ const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
-const { ASK_ANSWERS_DIR, RELAY_VIA, listOpenAsks, writeAskAnswer, applyAskAnswers } = loadTs('src/main/askRelay.ts');
+const { BOSS_RECORDED_VIA, ASK_ANSWERS_DIR, RELAY_VIA, listOpenAsks, writeAskAnswer, applyAskAnswers } = loadTs('src/main/askRelay.ts');
 const { PROPOSE_MCP_TOOLS, handleProposeMcpCall } = loadTs('src/main/cardProposals.ts');
 
 const OPEN_Q = 'Did the earlyoom sudo changes land?';
@@ -191,8 +191,9 @@ test('applyAskAnswers leaves the file queued when the ledger write fails, so it 
   } finally { rmTree(dir); }
 });
 
-test('the camp-propose MCP exposes propose_card, answer_ask and list_open_asks, and nothing that sets status or closes a card', () => {
-  assert.deepEqual(PROPOSE_MCP_TOOLS.map((t) => t.name).sort(), ['answer_ask', 'list_open_asks', 'propose_card']);
+test('the camp-propose MCP exposes propose_card, answer_ask, list_open_asks and close_ruling; answer_ask sets no status', () => {
+  // close_ruling (card task-20261211151240-4682) is the one tool that closes a card, and only a Rulings card.
+  assert.deepEqual(PROPOSE_MCP_TOOLS.map((t) => t.name).sort(), ['answer_ask', 'close_ruling', 'list_open_asks', 'propose_card']);
   const answer = PROPOSE_MCP_TOOLS.find((t) => t.name === 'answer_ask');
   assert.deepEqual([...answer.inputSchema.required].sort(), ['answer', 'cardId']);
   assert.equal(answer.inputSchema.properties.status, undefined);
@@ -223,4 +224,62 @@ test('list_open_asks over MCP lists card ids and questions', () => {
     assert.ok(r.content[0].text.includes(OPEN_Q));
     assert.doesNotMatch(r.content[0].text, /no-qa|answered-only|dismissed-only/);
   } finally { rmTree(dir); }
+});
+
+test('boss-recorded: Lime approving words land on an already-answered ask and route', () => {
+  const { hiveRoot } = tmpHive();
+  const r = writeAskAnswer(hiveRoot, { cardId: 'answered-only', answer: "It's fine" }, 'boss', new Date(), BOSS_RECORDED_VIA);
+  assert.equal(r.ok, true);
+  const h = harness(hiveRoot);
+  assert.equal(applyAskAnswers(hiveRoot, h.deps), 1);
+  assert.equal(h.calls.routed.length, 1);
+  const e = readTasks(hiveRoot).tasks.find((t) => t.id === 'answered-only').humanQA[0];
+  assert.equal(e.recordedApprovals[0].via, 'boss-recorded');
+  assert.equal(e.a, 'A');
+});
+
+test('boss-recorded: a merge ask a change request spent gets its approveAction back so the routed approval can merge', () => {
+  const { hiveRoot } = tmpHive();
+  const tp = path.join(hiveRoot, 'tasks.json');
+  const ledger = readTasks(hiveRoot);
+  const action = { type: 'merge', repo: '/r', worktree: '/w', branch: 'b', target: 't', head: 'abc', q: 'Q' };
+  const i = ledger.tasks.findIndex((t) => t.id === 'answered-only');
+  ledger.tasks[i] = { ...ledger.tasks[i], spentApproveAction: action };
+  fs.writeFileSync(tp, JSON.stringify(ledger));
+  assert.equal(writeAskAnswer(hiveRoot, { cardId: 'answered-only', answer: "It's fine" }, 'boss', new Date(), BOSS_RECORDED_VIA).ok, true);
+  const h = harness(hiveRoot);
+  assert.equal(applyAskAnswers(hiveRoot, h.deps), 1);
+  const t = readTasks(hiveRoot).tasks.find((x) => x.id === 'answered-only');
+  assert.deepEqual(t.approveAction, action);
+  assert.equal(t.spentApproveAction, undefined);
+  assert.equal(h.calls.routed.length, 1);
+});
+
+test('boss-recorded: words that do not approve are refused', () => {
+  const { hiveRoot } = tmpHive();
+  for (const a of ['make it bigger', 'No', 'try again', "It's fine, but look into that", 'good but fix X']) {
+    const r = writeAskAnswer(hiveRoot, { cardId: 'answered-only', answer: a }, 'boss', new Date(), BOSS_RECORDED_VIA);
+    assert.equal(r.ok, false, a);
+  }
+  assert.equal(pending(hiveRoot).length, 0);
+});
+
+test('boss-recorded: an option label the ask marks approving merges, another label is refused, a repeat does not re-route', () => {
+  const { hiveRoot } = tmpHive();
+  const l = readTasks(hiveRoot);
+  l.tasks.find((t) => t.id === 'answered-only').humanQA[0].approves = ['Take A'];
+  fs.writeFileSync(path.join(hiveRoot, 'tasks.json'), JSON.stringify(l));
+  assert.equal(writeAskAnswer(hiveRoot, { cardId: 'answered-only', answer: 'Take B' }, 'boss', new Date(), BOSS_RECORDED_VIA).ok, false);
+  const r = writeAskAnswer(hiveRoot, { cardId: 'answered-only', answer: 'Take A' }, 'boss', new Date(), BOSS_RECORDED_VIA);
+  assert.equal(r.ok, true);
+  writeAskAnswer(hiveRoot, { cardId: 'answered-only', answer: 'Take A' }, 'boss', new Date(), BOSS_RECORDED_VIA);
+  const h = harness(hiveRoot);
+  assert.equal(applyAskAnswers(hiveRoot, h.deps), 1);
+  assert.equal(h.calls.routed.length, 1);
+  assert.equal(readTasks(hiveRoot).tasks.find((t) => t.id === 'answered-only').humanQA[0].recordedApprovals.length, 1);
+});
+
+test('boss-recorded: no answered ask to record against is refused', () => {
+  const { hiveRoot } = tmpHive();
+  assert.equal(writeAskAnswer(hiveRoot, { cardId: 'no-qa', answer: 'good' }, 'boss', new Date(), BOSS_RECORDED_VIA).ok, false);
 });

@@ -1,4 +1,5 @@
 import { isBacklogged } from '../shared/backlog';
+import { ROUTE_PENDING } from '../shared/reviewWait';
 import { hasOpenAsk } from '../shared/openAsk';
 import { getUnmetDependencies, type TaskLike } from '../shared/taskDeps';
 import { computeWaitingOn, isCardBlocked, cardColumn, type WaitingOnEntry } from '../shared/waitingOn';
@@ -19,7 +20,7 @@ export const LIME_ASK_RE =
 
 /** Notes indicating a merge has already been recorded on the card. */
 export const RECORDED_MERGE_RE =
-  /^(?:merged [0-9a-f]{7,40} into \S+|Lime approved .*; harness (?:fast-forwarded|found) )/im;
+  /^(?:merged [0-9a-f]{7,40} into \S+|Lime approved .*; harness (?:fast-forwarded|cherry-picked|found) )/im;
 
 /** True when the card has an open (unanswered, undismissed) humanQA question. */
 export function hasOpenHumanQA(card: Raw): boolean {
@@ -76,7 +77,9 @@ export function migrateBlockedCards(tasks: readonly unknown[], nowIso = new Date
         : undefined;
       // The wait began when the card last moved, not at migration, so its age is true.
       const since = typeof entry.updatedAt === 'string' && Number.isFinite(Date.parse(entry.updatedAt)) ? entry.updatedAt : nowIso;
-      next.review = { ...(head ? { head } : {}), requestedAt: since };
+      // Card 858: the router gives it a reviewer (or the worker, for a testsReady-only signal) in the next pass.
+      const testsReadyOnly = !latestNoteAwaitingMerge(entry.notes) && !(Array.isArray(entry.merges) && entry.merges.length > 0) && !RECORDED_MERGE_RE.test(notesStr);
+      next.review = { by: ROUTE_PENDING, cause: 'legacy-review', ...(testsReadyOnly ? { testsReadyOnly: true } : {}), ...(head ? { head } : {}), requestedAt: since };
     }
 
     if (computeWaitingOn(next, tasks).length === 0) {

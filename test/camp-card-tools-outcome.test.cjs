@@ -92,9 +92,9 @@ test('the harness answers a task-create edit with a receipt: refused carries rea
     await hive.routeOnce();
     return JSON.parse(fs.readFileSync(path.join(outbox, '.receipts', `${id}.json`), 'utf8'));
   };
-  const bad = await send('r-bad', { id: 'c-bad', title: 'x', project: 'PokeCamp', priority: 'low', description: 'd', assignment: 'pool', netAllow: ['example.com'] });
+  const bad = await send('r-bad', { id: 'c-bad', title: 'x', project: 'PokeCamp', priority: 'low', description: 'd', assignment: 'pool', netAllow: 'example.com' });
   assert.equal(bad.outcome, 'refused');
-  assert.match(bad.reason, /manual assignment/);
+  assert.match(bad.reason, /netAllow must be a list/);
   assert.equal(bad.payload.id, 'c-bad');
   const good = await send('r-good', { id: 'c-good', title: 'x', project: 'PokeCamp', priority: 'low', description: 'd', assignee: 'god-1' });
   assert.equal(good.outcome, 'applied');

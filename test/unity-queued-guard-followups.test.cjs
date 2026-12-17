@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-disk and real-git: the worktree guard (cardClone.ts) is judged against real git repositories and real queue folders, not a broker seam.
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 require('../test-support/fixture-identity.cjs');

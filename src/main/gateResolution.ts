@@ -16,6 +16,10 @@ export interface GateResolution {
   resolvedAt: string;
 }
 
+/** Every gate rebase: rerere off, since a replayed resolution stops the rebase with nothing unmerged, which reads as no conflict. */
+export const GATE_REBASE = ['-c', 'rerere.enabled=false', 'rebase'] as const;
+export const GATE_REBASE_ARGS = [...GATE_REBASE, '--no-autostash', '--no-update-refs', '--rebase-merges', '--no-autosquash', '--no-fork-point'];
+
 /** Records kept per card; the oldest fall off. */
 export const GATE_RESOLUTIONS_KEPT = 5;
 /** Longest original-to-resolved chain followed: a branch resolved again after the target moved again. */

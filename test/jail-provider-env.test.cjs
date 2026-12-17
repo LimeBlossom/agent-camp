@@ -45,6 +45,15 @@ test('antigravity: the jail sets no Claude env', () => {
   } finally { rmSync(base, { recursive: true, force: true }); }
 });
 
+// The jail hides /run/user/<uid>/bus, so agy's keyring login is unreachable; 10 of 10 jailed agy starts 12-15..16
+// logged "Failed to load stored token from keyring" and never authenticated.
+test('antigravity: the jail makes agy keep its login in a file, not the bus-only keyring', () => {
+  const { base, plan } = planFor('antigravity');
+  try {
+    assert.equal(setenvPairs(jailArgv(plan, ['agy']))['AGY_CLI_FORCE_FILE_TOKEN_STORAGE'], '1');
+  } finally { rmSync(base, { recursive: true, force: true }); }
+});
+
 test('claude: the jailed process sees DISABLE_AUTOUPDATER=1', { skip: liveJailSkip(JAILED, existsSync(JAIL_BWRAP)) }, () => {
   const { base, plan } = planFor('claude');
   try {

@@ -46,30 +46,52 @@ export function RestartPendingBanner() {
   );
 }
 
-/** Title-bar control: hold new work and restart Camp once every agent is at a stop. */
-export function RestartWhenIdleButton() {
-  return <IdleSwitchButton kind="restart" />;
+/** Title-bar control: restart Camp now (drain, then resume in place), the same path as restart_camp when:now. Asks first. */
+export function RestartNowButton() {
+  const state = useRestartPending();
+  const idleTip = 'Restart Camp now: agents wrap up, then resume in place';
+  const [tip, setTip] = useState(idleTip);
+  const [busy, setBusy] = useState(false);
+  if (state) return null;
+  return (
+    <button
+      className="cth-titlebar-nodrag cth-tip"
+      disabled={busy}
+      onClick={() => {
+        if (!window.confirm(RESTART_CONFIRM)) return;
+        setBusy(true);
+        void window.cth.restartCampNow().then((r) => { if (!r.ok) { setTip(r.error ?? 'Unavailable'); setBusy(false); } });
+      }}
+      onMouseLeave={() => setTip(idleTip)}
+      data-tip={tip}
+      aria-label="Restart"
+      style={{
+        display: 'inline-flex', alignItems: 'center', justifyContent: 'center',
+        height: 28, padding: '0 8px',
+        background: 'var(--cth-paper-100)',
+        boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)',
+        border: 'none', borderRadius: 2, cursor: busy ? 'default' : 'pointer',
+        color: 'var(--cth-ink-900)', fontFamily: 'var(--cth-font-ui)', fontSize: 13, lineHeight: 1
+      }}
+    >{busy ? 'Restarting…' : 'Restart'}</button>
+  );
 }
+
+const RESTART_CONFIRM = 'Restart Camp now? Agents wrap up their step, then resume in place after the restart.';
 
 /** Title-bar control: hold new work and shut Camp down once every agent is at a stop. Asks first. */
 export function ShutdownWhenIdleButton() {
-  return <IdleSwitchButton kind="shutdown" />;
-}
-
-const SHUTDOWN_CONFIRM = 'Shut Camp down once no agent is working? New work is held until then, and Camp quits instead of restarting.';
-
-function IdleSwitchButton({ kind }: { kind: 'restart' | 'shutdown' }) {
   const state = useRestartPending();
-  const label = kind === 'shutdown' ? 'Shut down when idle' : 'Restart when idle';
-  const idleTip = kind === 'shutdown' ? 'Shut Camp down once no agent is working' : 'Restart Camp once no agent is working';
+  const label = 'Shut down when idle';
+  const idleTip = 'Shut Camp down once no agent is working';
   const [tip, setTip] = useState(idleTip);
   if (state) return null;
   return (
     <button
       className="cth-titlebar-nodrag cth-tip"
       onClick={() => {
-        if (kind === 'shutdown' && !window.confirm(SHUTDOWN_CONFIRM)) return;
-        void window.cth.setRestartPending(true, kind).then((r) => { if (!r.ok) setTip(r.error ?? 'Unavailable'); });
+        if (!window.confirm(SHUTDOWN_CONFIRM)) return;
+        void window.cth.setRestartPending(true, 'shutdown').then((r) => { if (!r.ok) setTip(r.error ?? 'Unavailable'); });
       }}
       onMouseLeave={() => setTip(idleTip)}
       data-tip={tip}
@@ -85,3 +107,5 @@ function IdleSwitchButton({ kind }: { kind: 'restart' | 'shutdown' }) {
     >{label}</button>
   );
 }
+
+const SHUTDOWN_CONFIRM = 'Shut Camp down once no agent is working? New work is held until then, and Camp quits instead of restarting.';

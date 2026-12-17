@@ -14,6 +14,8 @@ const AGENT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]*$/;
 export interface ArchiveRequest {
   agentId: string;
   reason?: string;
+  /** End the agent's live terminal session first (stop its process, close its tab), then archive. */
+  endSession?: boolean;
 }
 
 export type ArchiveCheck = { ok: true; request: ArchiveRequest } | { ok: false; error: string };
@@ -49,7 +51,7 @@ export function validateArchiveRequest(sender: string, body: unknown, roster: Ar
   const open = roster.openCards(agentId);
   if (open.length) return { ok: false, error: `${agentId} still has open cards: ${open.join(', ')} (reassign or finish them first)` };
   const reason = typeof b.reason === 'string' ? b.reason.trim() : '';
-  return { ok: true, request: { agentId, ...(reason ? { reason } : {}) } };
+  return { ok: true, request: { agentId, ...(reason ? { reason } : {}), ...(b.endSession === true ? { endSession: true } : {}) } };
 }
 
 /** The harness act a queued unarchive carries. */

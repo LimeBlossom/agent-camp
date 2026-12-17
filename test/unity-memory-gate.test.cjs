@@ -1,12 +1,13 @@
 'use strict';
+// Unity runs on a fake child (no fork) and the broker's disk is a fake fs.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
+let fs; // the current test's fake disk
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { installFakeDisk } = require('../test-support/unity-fake-disk.cjs');
+const { fakeBrokerIo } = require('../test-support/fake-broker-io.cjs');
 
 const {
   UnityBroker,
@@ -18,26 +19,26 @@ const {
   UNITY_MAX_MEM_PSI_AVG10_DEFAULT
 } = loadTs('src/main/unityBroker.ts');
 
+const WAIT_RAN_CEILING_MS = 60_000; // only turns a real hang into a failure
 const linuxOnly = { skip: process.platform !== 'linux' };
 
-function tmp(prefix) { return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix))); }
+const FILE_STAMP_MS = Date.parse('2026-11-21T05:00:00Z');
 
-// Stand-in bwrap runs the command after `--`; stand-in Unity waits for a release file, so
-// a run stays "running" until the test lets it go.
+// Each test gets a fresh fake disk (installed under the broker and the asset mounts) and a root path on it.
+function tmp(t, prefix) {
+  fs = installFakeDisk(t, FILE_STAMP_MS);
+  return '/fake/' + prefix;
+}
+
+// The stand-in Unity is a scripted fake child: a run stays "running" until the test lets it go.
 function harness(t, deps = {}) {
-  const home = tmp('md-unity-mem-');
-  // Let stubs go, wait for them to exit BEFORE removing the home (a stub that sees its dir
-  // vanish would otherwise spin forever and hold a real broker machine-instance slot), then
-  // kill stragglers and assert none survive.
-  t.after(async () => {
-    fs.writeFileSync(release, '');
-    const alive = () => spawnSync('pgrep', ['-f', home]).status === 0;
-    for (let i = 0; i < 100 && alive(); i++) await new Promise((r) => setTimeout(r, 50));
-    const leaked = alive();
-    if (leaked) spawnSync('pkill', ['-9', '-f', home]);
-    fs.rmSync(home, { recursive: true, force: true });
-    assert.equal(leaked, false, 'stub Unity processes outlived the test');
-  });
+  const home = tmp(t, 'md-unity-mem-');
+  // Like the release file it replaces, letGo is sticky: runs spawned after it exit at once.
+  let open = false;
+  const exitChild = (c) => { if (!c.released) { c.released = true; c.emit('exit', 0, null); } };
+  const letGoAll = () => { open = true; for (const c of fio.children) exitChild(c); };
+  const fio = fakeBrokerIo({ onSpawn: (c) => { if (open) setImmediate(() => exitChild(c)); } });
+  t.after(() => { letGoAll(); });
   const hive = path.join(home, 'hive');
   const ws = path.join(home, 'ws');
   const projects = ['G1', 'G2', 'G3', 'G4'].map((n) => {
@@ -49,12 +50,10 @@ function harness(t, deps = {}) {
   const agents = ['a1', 'a2', 'a3', 'a4'];
   for (const a of agents) fs.mkdirSync(path.join(hive, 'agents', a, 'unity-requests'), { recursive: true });
   const bwrap = path.join(home, 'bwrap');
-  fs.writeFileSync(bwrap, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+  fs.writeFileSync(bwrap, '', { mode: 0o755 });
   const bin = path.join(home, 'Editor', '6000.3.11f1', 'Editor', 'Unity');
   fs.mkdirSync(path.dirname(bin), { recursive: true });
-  const release = path.join(home, 'release');
-  const marker = path.join(home, 'unity-ran');
-  fs.writeFileSync(bin, `#!/bin/sh\necho ran >> "${marker}"\nwhile [ ! -f "${release}" ]; do [ -d "${home}" ] || exit 0; sleep 0.05; done\nexit 0\n`, { mode: 0o755 });
+  fs.writeFileSync(bin, '', { mode: 0o755 });
   const notes = [];
   const logs = [];
   const clock = { now: Date.parse('2026-11-21T05:00:00Z') };
@@ -63,6 +62,9 @@ function harness(t, deps = {}) {
     agent: (id) => (agents.includes(id) ? { unity: true, cwd: ws, extraDirs: [] } : null),
     notify: (id, subject, body) => notes.push({ id, subject, body }),
     log: (e) => logs.push(e),
+    io: fio.io,
+    packageCacheSource: () => null, // no package seeding, so no git probe of the project
+    wrapUnityScope: (unit, gaming, file, args) => ({ file, args, scoped: false }),
     editorRoot: () => path.join(home, 'Editor'),
     bwrapPath: bwrap,
     home: path.join(home, 'userhome'),
@@ -78,12 +80,13 @@ function harness(t, deps = {}) {
     fs.writeFileSync(f, JSON.stringify({ project, args: ['-quit'] }));
     return f;
   };
-  const ranCount = () => (fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8').trim().split('\n').length : 0);
+  const ranCount = () => fio.children.length;
   const waitRan = async (k) => {
-    for (let i = 0; i < 200 && ranCount() < k; i++) await new Promise((r) => setTimeout(r, 10));
+    const deadline = Date.now() + WAIT_RAN_CEILING_MS;
+    while (ranCount() < k && Date.now() < deadline) await new Promise((r) => setImmediate(r));
     assert.equal(ranCount(), k, `${k} Unity runs started`);
   };
-  const letGo = () => fs.writeFileSync(release, '');
+  const letGo = letGoAll;
   return { home, hive, projects, broker, notes, logs, clock, request, ranCount, waitRan, letGo };
 }
 

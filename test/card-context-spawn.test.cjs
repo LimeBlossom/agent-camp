@@ -47,6 +47,9 @@ const PRODUCTION_HIVE_ROOT = `/${'h'.repeat(35)}`;
 
 const CODE_LINE = '- [feedback_no_magic_numbers.md](feedback_no_magic_numbers.md) - Named constants, not magic numbers';
 const ART_LINE = '- [feedback_engine_capture_is_the_last_step.md](feedback_engine_capture_is_the_last_step.md) - When iterating on an art look';
+// The pack carries each index line as a short pointer (card 2472).
+const CODE_POINTER = '- feedback_no_magic_numbers.md: Named constants, not magic numbers';
+const ART_POINTER = '- feedback_engine_capture_is_the_last_step.md: When iterating on an art look';
 
 const sh = (cwd, ...args) => String(execFileSync('git', args, { cwd, stdio: 'pipe' })).trim();
 
@@ -199,15 +202,19 @@ test('claude worker: settings exclude the global CLAUDE.md, rules and auto-memor
   const f = floor(t);
   sh(f.repo, 'branch', 'bulb/wwr-x');
   f.setCards([artCard()]);
+  fs.mkdirSync(path.join(f.home, '.claude', 'agents'), { recursive: true });
+  fs.writeFileSync(path.join(f.home, '.claude', 'agents', 'zed-seat.md'), '---\nname: zed-seat\n---\n');
   const inj = await f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome });
   const s = settingsOf(inj);
   assert.ok(Array.isArray(s.claudeMdExcludes), 'claudeMdExcludes is set');
   assert.ok(s.claudeMdExcludes.includes(path.join(f.home, '.claude', 'CLAUDE.md')), JSON.stringify(s.claudeMdExcludes));
   assert.ok(s.claudeMdExcludes.includes(path.join(f.home, '.claude', 'rules', '**')), JSON.stringify(s.claudeMdExcludes));
   assert.equal(s.autoMemoryEnabled, false, 'claudeMdExcludes cannot drop auto-memory MEMORY.md (step 1); this does');
-  assert.deepEqual(s.skillOverrides, { 'test-scope': 'off' }, 'the image-making step tags only screenshot-review');
+  assert.deepEqual(s.skillOverrides, { 'test-scope': 'off', dataviz: 'off', 'claude-api': 'off', 'claude-approvals': 'off', 'update-config': 'off' }, 'the image-making step tags only screenshot-review; built-ins no worker uses are off too');
   assert.deepEqual(s.attribution, { commit: '', pr: '' }, 'no Claude co-author trailer on commits or PR text');
   assert.equal(inj.env.HIVE_PACK, '1');
+  assert.deepEqual(s.permissions.deny, ['Agent(zed-seat)'], 'user-level agents are denied by name so they leave the Agent tool listing');
+  assert.ok(Array.isArray(s.permissions.additionalDirectories), 'the sandbox writable dirs survive the deny merge');
 });
 
 test('claude worker: the pack rides in --append-system-prompt, keyed to the current step\'s kind', async (t) => {
@@ -216,8 +223,8 @@ test('claude worker: the pack rides in --append-system-prompt, keyed to the curr
   f.setCards([artCard()]);
   const prompt = promptOf(await f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome }));
   assert.ok(prompt.includes(VISUAL_CHECK_TIERS), 'the core is in');
-  assert.ok(prompt.includes(ART_LINE), 'the image-making step\'s memory line is in');
-  assert.ok(!prompt.includes(CODE_LINE), 'the finished tests step\'s code line is not');
+  assert.ok(prompt.includes(ART_POINTER), 'the image-making step\'s memory line is in');
+  assert.ok(!prompt.includes(CODE_POINTER), 'the finished tests step\'s code line is not');
   for (const s of ['INDEX-HEADER-SENTINEL', 'MEMORY-BODY-SENTINEL', 'SKILL-BODY-SENTINEL', 'GLOBAL-SENTINEL', 'HOUSE-RULES-SENTINEL']) {
     assert.ok(!prompt.includes(s), `${s} leaked into the pack`);
   }
@@ -235,7 +242,7 @@ test('codex worker: AGENTS.md is the pack, a plain file that replaces a stale li
   assert.ok(!fs.lstatSync(agentsMd).isSymbolicLink(), 'a stale link to the user\'s AGENTS.md is replaced');
   let pack = fs.readFileSync(agentsMd, 'utf8');
   assert.ok(pack.includes(VISUAL_CHECK_TIERS));
-  assert.ok(pack.includes(CODE_LINE));
+  assert.ok(pack.includes(CODE_POINTER));
   assert.ok(!pack.includes('HOUSE-RULES-SENTINEL'));
   assert.equal(fs.readFileSync(path.join(f.home, '.codex', 'AGENTS.md'), 'utf8'), 'HOUSE-RULES-SENTINEL\n', 'the user\'s file is never written');
   assert.equal(first.env.HIVE_PACK, '1');
@@ -243,8 +250,8 @@ test('codex worker: AGENTS.md is the pack, a plain file that replaces a stale li
   f.setCards([artCard()]);
   await f.hive.ensureAgent({ ...agent('codex'), cwd: f.vaultHome });
   pack = fs.readFileSync(agentsMd, 'utf8');
-  assert.ok(pack.includes(ART_LINE), 'the next step\'s kind layer is written');
-  assert.ok(!pack.includes(CODE_LINE), 'the old layer does not survive the rewrite');
+  assert.ok(pack.includes(ART_POINTER), 'the next step\'s kind layer is written');
+  assert.ok(!pack.includes(CODE_POINTER), 'the old layer does not survive the rewrite');
 });
 
 test('codex worker: config names CLAUDE.md as a project doc, copies no SessionStart inject hook, links only the kind\'s skills', async (t) => {
@@ -271,6 +278,7 @@ test('the Boss keeps its own context: no clone, no excludes, no HIVE_PACK', asyn
   assert.equal(s.claudeMdExcludes, undefined);
   assert.notEqual(s.autoMemoryEnabled, false);
   assert.equal(s.skillOverrides, undefined);
+  assert.equal((s.permissions || {}).deny, undefined, 'the Boss keeps the user-level agents');
   assert.equal(inj.env.HIVE_PACK, undefined);
 });
 

@@ -6,12 +6,14 @@ import { CampBuildQueue } from './campBuildQueue';
 import { readCampRestartArgs, readCampBuildSha, recordCampRestartStartup } from './campRestart';
 import { checkOrphanLaunchers } from './campLauncherOrphans';
 import { clearRestartPendingAtStart } from './restartPending';
+import { syncMergeOnlyFile } from './mergeOnly';
 import { pressEnterUntilSubmitted, SUBMIT_CONFIRM_MS } from '../shared/promptSubmit';
 import { hiveScratchRoot, mergeRepos, campRepo } from './workspacePaths';
 import { type BossSdkGate, bossSdkGateOf } from './agentSdkScheduler';
 import { sdkEnrolledFor } from '../shared/sdkAgentView';
 import { reviewAuthorOf } from './reviewAuthor';
 import { type MergeReviewJob, MergeReviewer, MERGE_REVIEW_CARD, type MergeReviewVerdicts, type MergeReviewState } from './mergeReview';
+import { SdkRoute } from './mergeReviewRoute';
 import { archiveMergeReviewFiles } from './mergeReviewArchive';
 import { findOnPath } from './unityBroker';
 import { CLAUDE_CLI_ENGINE, runEngineReview, DIFF_REVIEW_PROMPT, ENGINE_REVIEW_TIMEOUT_MS, routedRunReview, routeReview, designReviewEngine, runDesignReviewOnEngine } from './reviewRoute';
@@ -39,14 +41,14 @@ import * as integrations from './integrations';
 import { inboxNudgeText } from '../shared/hiveNudge';
 import { getMessageRoute } from './messageRoutes';
 import { providerPreset } from '../shared/agentProvider';
-import { armAlwaysOnBeats, control, hive, hookServer, liveTimers, promptSubmits, ptyManager, restartPending, spawns, telemetry, watchRosterHome } from './mainBoot';
+import { armAlwaysOnBeats, control, hive, hookServer, liveTimers, promptSubmits, ptyManager, restartPending, spawns, telemetry, watchRosterHome, turnsHeld } from './mainBoot';
 import { integrationBroker, isKnownAgent, liveWorkers, memory, preservedWorktrees, reflector, syncMissions, teardownPty, externalRestartRecovered } from './mainPty';
 import { ensureDefaultMissions, ptyForAgent, syncContextTriggers, syncDormancyWithRoster } from './mainBeats';
 import { startWebhookDoneObserver, gotInstanceLock } from './mainSlack';
 import { agentJail } from './mainSpawn';
 import { exhaustedEngines } from './mainIpc';
 import { campInstallDir, closingTime, fileCampFailureCard, mailCampBoss, parkExternalRestartAgents } from './mainStall';
-import { bootResume } from './mainPool';
+import { bootResume, reconcileMergeOnly } from './mainPool';
 import { agentWalk, engineTurns, pinUsable, stepBoundary } from './mainEngine';
 import { startEphemeralWorkerWatcher, workerTokensUsed } from './mainSpawnRequests';
 import { agentSdkScheduler, agentSdkWorker, ASK_RELAY_POLL_MS, askRelayTick, creditsJobBroker, creditsLedger, gamingModeMonitor, startDropFolderWatcher, unityBroker } from './mainBrokers';
@@ -92,10 +94,20 @@ export function runAgentSdkBeat(): void {
 export const MERGE_REVIEW_TIMEOUT_SEC = 900;
 export const MERGE_REVIEW_MAX_BUDGET_USD = 0.5;
 export let MERGE_REVIEW_DEFAULT_SDK_DIR!: ReturnType<typeof join>;
+let sdkRoute!: SdkRoute;
+/** Why merge and design reviews must skip the API credit and run on a subscription engine, or null. */
+const reviewCreditRefusal = (): string | null => creditsLedger.refusalFor('merge-review') ?? sdkRoute.refusal();
 
 /** Load-time steps of index.ts, run in their original order (index.ts calls installServices). */
 export function installServices(): void {
   MERGE_REVIEW_DEFAULT_SDK_DIR = join(homedir(), '.hive-scratch', 'credits-probe');
+  const sdkRoutePath = join(app.getPath('userData'), 'merge-review-route.json');
+  sdkRoute = new SdkRoute({
+    load: () => { try { return JSON.parse(readFileSync(sdkRoutePath, 'utf8')); } catch { return {}; } },
+    save: (s) => { try { writeFileSync(sdkRoutePath, JSON.stringify(s)); } catch { /* retried at the next review */ } },
+    now: () => Date.now(),
+    log: (e) => hive.appendLog(e as never),
+  });
   mergeReviewer = new MergeReviewer({
     repos: () => {
       const merge = mergeRepos(hive.root());
@@ -103,12 +115,14 @@ export function installServices(): void {
     },
     enabled: () => !!integrations.getSecret(providerKeyRef('anthropic')) || !!reviewEngine(),
     creditLeft: () => `~$${creditsLedger.remaining().toFixed(2)} (estimate, list price)`,
-    creditRefusal: () => creditsLedger.refusalFor('merge-review'),
+    creditRefusal: reviewCreditRefusal,
     now: () => Date.now(),
     git: mergeReviewGit,
     runReview: (job) => withMergeReviewTree(job, async (tree) => {
         const script = app.isPackaged ? join(process.resourcesPath, 'merge-review.mjs') : join(app.getAppPath(), 'resources', 'merge-review.mjs');
-        return await creditsJobBroker.runCamp(script, [tree, readConfig().mergeReviewSdkDir || MERGE_REVIEW_DEFAULT_SDK_DIR, String(MERGE_REVIEW_MAX_BUDGET_USD)], MERGE_REVIEW_TIMEOUT_SEC, `merge-review-${job.head.slice(0, 9)}`, hive.mergeReviewRunOptions(job.cardId));
+        const out = await creditsJobBroker.runCamp(script, [tree, readConfig().mergeReviewSdkDir || MERGE_REVIEW_DEFAULT_SDK_DIR, String(MERGE_REVIEW_MAX_BUDGET_USD)], MERGE_REVIEW_TIMEOUT_SEC, `merge-review-${job.head.slice(0, 9)}`, hive.mergeReviewRunOptions(job.cardId));
+        sdkRoute.record(out);
+        return out;
     }),
     fallback: {
       engine: () => reviewEngine(),
@@ -139,7 +153,7 @@ export function installServices(): void {
     now: () => Date.now(),
     card: (id) => ((hive.tasks() as { tasks?: Array<Record<string, unknown>> }).tasks ?? []).find((t) => t?.id === id) ?? null,
     runReview: routedRunReview<DesignReviewJob>({
-      refusal: () => creditsLedger.refusalFor('merge-review'),
+      refusal: reviewCreditRefusal,
       hasKey: () => !!integrations.getSecret(providerKeyRef('anthropic')),
       // Card 5561: with no Claude CLI on PATH, a Codex (or ~/.local Claude) subscription still takes the review.
       engine: () => designReviewEngine(reviewEngine(), (n) => findOnPath(n, designReviewSubscriptionPath())),
@@ -170,7 +184,9 @@ export function installServices(): void {
         writeFileSync(join(metadataDir, 'PROMPT.md'), job.prompt);
         writeFileSync(join(metadataDir, 'CARD.md'), job.brief);
         const script = app.isPackaged ? join(process.resourcesPath, 'merge-review.mjs') : join(app.getAppPath(), 'resources', 'merge-review.mjs');
-        return await creditsJobBroker.runCamp(script, [tree, readConfig().mergeReviewSdkDir || MERGE_REVIEW_DEFAULT_SDK_DIR, String(MERGE_REVIEW_MAX_BUDGET_USD)], MERGE_REVIEW_TIMEOUT_SEC, `design-review-${job.cardId}`, hive.mergeReviewRunOptions(job.cardId));
+        const out = await creditsJobBroker.runCamp(script, [tree, readConfig().mergeReviewSdkDir || MERGE_REVIEW_DEFAULT_SDK_DIR, String(MERGE_REVIEW_MAX_BUDGET_USD)], MERGE_REVIEW_TIMEOUT_SEC, `design-review-${job.cardId}`, hive.mergeReviewRunOptions(job.cardId));
+        sdkRoute.record(out);
+        return out;
       } finally { rmSync(tree, { recursive: true, force: true }); }
       }
     }),
@@ -179,7 +195,7 @@ export function installServices(): void {
     fileFollowUp: (cardId, findings) => hive.followUpFromDesignReview(cardId, findings),
     holdForBoss: (cardId, round, findings) => hive.holdDesignForBoss(cardId, round, findings),
     advance: (agentId, cardId, from, to) => stepBoundary.onStepAdvance(agentId, cardId, from, to),
-    tell: (agentId, _cardId, text) => { hive.send({ to: agentId, act: 'inform', subject: 'Design review did not run', body: text, requires_reply: false }, 'harness'); },
+    tell: (agentId, _cardId, text, subject) => { hive.send({ to: agentId, act: 'inform', subject: subject ?? 'Design review did not run', body: text, requires_reply: false }, 'harness'); },
     notifyBoss: (subject, body) => { hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false }, 'design-review'); },
     ledger: (row) => { try { hive.appendLog(row as Parameters<typeof hive.appendLog>[0]); } catch { /* log unavailable */ } }
   });
@@ -294,7 +310,7 @@ function designReviewSubscriptionPath(): string {
   const home = process.env.HOME ?? '';
   return [process.env.PATH ?? '', join(home, '.local/bin'), join(home, '.npm-global/bin')].join(':');
 }
-const designEngineUp = (): boolean => routeReview({ refusal: creditsLedger.refusalFor('merge-review'), hasKey: !!integrations.getSecret(providerKeyRef('anthropic')), engine: designReviewEngine(reviewEngine(), (n) => findOnPath(n, designReviewSubscriptionPath())) }).via !== 'none';
+const designEngineUp = (): boolean => routeReview({ refusal: reviewCreditRefusal(), hasKey: !!integrations.getSecret(providerKeyRef('anthropic')), engine: designReviewEngine(reviewEngine(), (n) => findOnPath(n, designReviewSubscriptionPath())) }).via !== 'none';
 export let mergeReviewer!: MergeReviewer;
 // Card 2228: the design step's table goes to the same reviewer with a design prompt; no Boss turn.
 export let designReview!: ReturnType<typeof createDesignReview>;
@@ -357,6 +373,7 @@ export interface PreservedSnapshot {
   preservedAt: number;
 }
 
+const MERGE_ONLY_RECONCILE_MS = 2000;
 export let campBuildPoll: NodeJS.Timeout | undefined;
 export let campBuildQueue: CampBuildQueue | undefined;
 export let campRepoMissingReported = false;
@@ -419,6 +436,7 @@ export function logCampStartup(restart?: typeof campStartupRestart, windowId?: n
 
 export function bootstrapHiveServices(): void {
   if (!hive.enabled()) return;
+  hive.standingDispatcher = true;
   hive.ensureHive();
   if (process.platform === 'linux' && gotInstanceLock) {
     const recovered = recoverExternalRestart(externalRestartPath, process.pid, hive.registry().agents,
@@ -430,6 +448,7 @@ export function bootstrapHiveServices(): void {
   // builder reads this, so an agent spawned earlier would never learn it.
   hive.setRuntimeInfo({ version: app.getVersion(), packaged: app.isPackaged, appPath: app.getAppPath() });
   hive.setOrchestratorMaySpawn(readConfig().orchestratorMaySpawn === true);
+  { const root = hive.root(); if (root) { try { syncMergeOnlyFile(root, readConfig().mergeOnly === true); } catch { /* the Boss view is only a mirror */ } } }
   // Restart stage 1b: read the resume record before anything spawns (card 2418).
   bootResume.load();
   // An app-start marker in the event log. log.jsonl had twelve event kinds and
@@ -441,7 +460,7 @@ export function bootstrapHiveServices(): void {
   if (campStartupRestart) hive.sweepAllInboxesStaleWrapup();
   else if (!externalStartupToken) logCampStartup();
   const hiveRoot = hive.root();
-  if (hiveRoot && !restartPending.isOn() && clearRestartPendingAtStart(hiveRoot)) {
+  if (hiveRoot && !turnsHeld() && clearRestartPendingAtStart(hiveRoot)) {
     hive.appendLog({ kind: 'restart-pending-cleared', by: 'harness', reason: 'app-start' });
   }
   setStallSink((r) => hive.appendLog({ ...r }));
@@ -457,6 +476,7 @@ export function bootstrapHiveServices(): void {
   unparkAfterClosingTime();
   releaseWorkerWaits(true);
   try { hive.clearStaleBaseChecks(); } catch (e) { console.error('[base-check] stale clear failed:', e); }
+  try { hive.restoreHeldState(); } catch (e) { console.error('[held-done] restore failed:', e); }
   try { hive.retireSupersededAsks(); } catch (e) { console.error('[retire-asks] failed:', e); }
   try { hive.dropInertNetworkFlags(); } catch (e) { console.error('[network-flag] migration failed:', e); }
   try { hive.migrateWorkerCwds(Object.values(mergeRepos(hive.root()))); } catch (e) { console.error('[worker-cwd] migration failed:', e); }
@@ -475,13 +495,21 @@ export function bootstrapHiveServices(): void {
     if (migrated.length) console.log(`[handed-off-migration] ${migrated.length} handed-off card(s) left doing or were stamped: ${migrated.join(', ')}`);
   } catch (e) { console.error('[handed-off-migration] failed:', e); }
   try {
+    const cleared = hive.sweepReviewCardWaits();
+    if (cleared.length) console.log(`[review-card-wait-sweep] cleared a review wait on ${cleared.length} review card(s): ${cleared.join(', ')}`);
+  } catch (e) { console.error('[review-card-wait-sweep] failed:', e); }
+  try {
     const swept = hive.sweepOrphanedVerifying();
-    if (swept.length) console.log(`[verifying-sweep] ${swept.length} card(s) lost their gate suite to the restart, back in Boss review: ${swept.join(', ')}`);
+    if (swept.length) console.log(`[verifying-sweep] ${swept.length} card(s) lost their gate suite to the restart, rerouted: ${swept.join(', ')}`);
   } catch (e) { console.error('[verifying-sweep] failed:', e); }
   try {
     const migrated = hive.migrateBackloggedDoingCards();
     if (migrated.length) console.log(`[backlogged-doing-migration] moved ${migrated.length} backlogged doing card(s) to todo: ${migrated.join(', ')}`);
   } catch (e) { console.error('[backlogged-doing-migration] failed:', e); }
+  try {
+    const stamped = hive.migrateDailyReviewOrigins();
+    if (stamped.length) console.log(`[daily-review-origin] stamped ${stamped.length} card(s): ${stamped.join(', ')}`);
+  } catch (e) { console.error('[daily-review-origin] failed:', e); }
   try {
     const cleared = hive.clearStaleReviewHolds();
     if (cleared.length) console.log(`[stale-review-holds] cleared ${cleared.length} unassigned pool card hold(s): ${cleared.join(', ')}`);
@@ -490,12 +518,28 @@ export function bootstrapHiveServices(): void {
     const routed = hive.sweepBossHolds();
     if (routed.length) console.log(`[boss-hold-sweep] routed ${routed.length} Boss hold(s) off the Boss: ${routed.join(', ')}`);
   } catch (e) { console.error('[boss-hold-sweep] failed:', e); }
+  try {
+    const dead = hive.clearDeadReviewStamps();
+    if (dead.length) console.log(`[review-stamp-cleared] dropped ${dead.length} dead reviewer stamp(s): ${dead.join(', ')}`);
+  } catch (e) { console.error('[review-stamp-cleared] failed:', e); }
   try { hive.autoUnblockDependents(); } catch (e) { console.error('[auto-unblock] startup failed:', e); }
+  try {
+    // Card 858: every open review wait with no one to act (bare, 'boss', a gone reviewer) goes to the next actor once at startup.
+    const r = hive.rerouteBareReviews();
+    if (r.count) {
+      console.log(`[review-wait-sweep] rerouted ${r.count} review wait(s): ${r.routed.map((x) => `${x.id}->${x.route}`).join(', ')}`);
+      hive.send({ to: hive.bossId(), act: 'inform', subject: `Startup: ${r.count} review wait(s) rerouted`, body: `Camp rerouted ${r.count} review wait(s) that had no reviewer or Lime ask to act on them: ${r.routed.map((x) => `${x.id} -> ${x.route}`).join(', ')}. Nothing to do unless one looks wrong.` }, 'harness');
+    }
+  } catch (e) { console.error('[review-wait-sweep] failed:', e); }
   try { const swept = hive.sweepOpenAskCards(); if (swept.length) console.log(`[open-ask-sweep] blocked ${swept.length} card(s) with an open Lime ask: ${swept.join(', ')}`); } catch (e) { console.error('[open-ask-sweep] failed:', e); }
   syncDormancyWithRoster(true); // roster agents sleep until they have work; stale entries archive
   try { mkdirSync(join(hive.root()!, 'wake-requests'), { recursive: true }); } catch { /* no hive root yet */ }
   hive.startRouter();
   startCampBuildQueue();
+  // Merge-only mirror follows a direct config.json edit; runs in every build, not only the packaged-linux build queue.
+  const mergeOnlyTick = (): void => { try { reconcileMergeOnly(); } catch (error) { console.error('[merge-only]', error); } };
+  mergeOnlyTick();
+  setInterval(mergeOnlyTick, MERGE_ONLY_RECONCILE_MS).unref();
   startEphemeralWorkerWatcher(); // poll HIVE_ROOT/spawn-requests → ephemeral workers
   startDropFolderWatcher(); // config-declared drop folders → mail (vault-inbox, card-proposals, ...)
   setInterval(askRelayTick, ASK_RELAY_POLL_MS).unref();

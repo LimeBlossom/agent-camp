@@ -9,7 +9,7 @@ import { type HelperMode, type HelperPlan, claudeWorkerHelperPlan, planHelperCan
 import { CODEX_INSPECTION_MODELS, codexInspectionReady } from './codexHelperInspection';
 import { JAIL_PROVIDERS, isJailed, type JailPlan } from './agentJail';
 import { probeJailProxy } from './jailProxy';
-import { appendFileSync, statSync, openSync, readSync, closeSync, readdirSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { readFileSync, appendFileSync, statSync, openSync, readSync, closeSync, readdirSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { open as openAsync, stat as statAsync } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -17,7 +17,7 @@ import { ClaudeResetGrantNotices } from './claudeLimits';
 import { sessionRoots, CodexResetCreditNotices, recentDateDirs } from './codexLimits';
 import { AgyRefusalStore } from './agyRefusals';
 import { readAgyRefusals } from './agyRefusalDb';
-import { NoProgressWatch, NO_PROGRESS_MS, BossStallGate, AgyTrustWatch, noProgressPendingWork, SwitchHoldClock, type HoldReason, isQuotaHold, HOLD_LABELS } from './quotaWatch';
+import { NoProgressWatch, NO_PROGRESS_MS, BossStallGate, AgyTrustWatch, noProgressPendingWork, campHeldCardIds, SwitchHoldClock, type HoldReason, isQuotaHold, HOLD_LABELS } from './quotaWatch';
 import { StallLadder, type LadderNudge, createStallNudgeHandler } from './stallLadder';
 import { fleetHoldReason } from './fleetEngine';
 import { AgyRefusalTerminal } from './agyRefusalTerminal';
@@ -52,15 +52,16 @@ import { rosterBackupDir } from './roster';
 import { WORKER_WAKE_IDLE_MS } from './workerWake';
 import { cardSetKey, type NudgeCard } from './todoNudge';
 import { tasksOf } from '../shared/dormantWake';
+import { PICHU_ID, PICHU_MODEL } from '../shared/bossLane';
 import { agyUsageSample } from './agyUsage';
 import { codexUsageSample, codexRolloutTail } from './codexUsage';
 import { CodexPollGuard } from './codexPollGuard';
 import { providerPreset, isClaudeProvider, type AgentProvider, buildSpawnCommand, inferAgentProvider } from '../shared/agentProvider';
 import { loadRuntimeModelCatalog } from './runtimeModelCatalog';
-import { control, engineOutages, hive, hookServer, ptyManager, ptyToAgent, roster, spawnStallWatch, telemetry } from './mainBoot';
+import { control, engineOutages, hive, hookServer, ptyManager, ptyToAgent, roster, spawnStallWatch, telemetry, toolCalls, turnsHeld } from './mainBoot';
 import { allWindows, persist, teardownPty } from './mainPty';
 import { breakerToast, lastWorkAt, liveWebContents, ptyForAgent } from './mainBeats';
-import { type AgentSpawnOptions, creditsOnlyEntry, creditsOnlyPinRefusal, jailProxies, restartAgentJailProxy, spawnsJailed } from './mainSpawn';
+import { type AgentSpawnOptions, creditsOnlyEntry, creditsOnlyPinRefusal, jailProxies, restartAgentJailProxy, spawnsJailed, endAgentSession } from './mainSpawn';
 import { agentJobManager, appendEngineLedger, cardDifficulty, cardStep, engineWindows, ensurePhoneServer, exhaustedEngines, forCardOf, nextOpenCard, phoneToken, phoneUrl, sessionCard, spawnModelArg } from './mainIpc';
 import { agentAtRest, closingTime, lastAgyModelOutput, logStallRung, nudgeStalled, runtimeCatalogSources } from './mainStall';
 import { bootResume } from './mainPool';
@@ -329,6 +330,7 @@ export function installEngine(): void {
     }
     // A headless agent-sdk worker picks its model at each SDK wake (sdkWakeModelOf); no fresh-start pick here.
     if (isAgentSdkAgent(agentId)) return SDK_AGENT_MODEL_CHOICE;
+    if (agentId === PICHU_ID) return { entry: { provider: 'claude', model: PICHU_MODEL }, quotaBlocked: false, reason: 'Pichu runs on its pinned dispatcher model', excluded: [] };
     const view = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((v) => v.id === agentId);
     const current = cleanModelList([r.current])[0] ?? view?.current;
     const isGod = view?.isGod ?? r.isGod === true;
@@ -364,7 +366,7 @@ export function installEngine(): void {
       const isLive = live.some((x) => x.id === agentId);
       const paused = Boolean(agent?.onHold) || closingTime.isActive();
       const tasks = tasksOf(hive.tasks());
-      const pending = paused ? null : noProgressPendingWork(agentId, tasks, hive.inbox(agentId), unityBroker.waitingCardIds(agentId));
+      const pending = paused ? null : noProgressPendingWork(agentId, tasks, hive.inbox(agentId), unityBroker.waitingCardIds(agentId), campHeldCardIds(agentId, tasks, hive, checkpointRestarts.has(agentId)));
       const pendingKey = pending ? [...pending.taskIds, ...pending.messageIds].join(',') : '';
       const waitKey = pending ? `${pendingKey}|${cardSetKey((tasks as unknown as NudgeCard[]).filter((t) => pending.taskIds.includes(String(t?.id))))}` : '';
       const usage = telemetry.snapshot().usage.find((u) => u.agentId === agentId)
@@ -401,7 +403,13 @@ export function installEngine(): void {
   ipcMain.handle('engine:pinModel', async (_evt, agentId: unknown, entry: unknown): Promise<{ ok: boolean; error?: string; noop?: boolean }> => {
     if (typeof agentId !== 'string' || !agentId || typeof entry !== 'object' || !entry) return { ok: false, error: 'bad request' };
     const r = await modelSwitcher.switchAgentModel(agentId, entry as AgentModelEntry, 'desktop', { confirmBoss: true });
-    return r.ok ? { ok: true, noop: r.noop } : { ok: false, error: r.error };
+    return r.ok ? { ok: true, noop: r.noop, ...(r.restartFailed ? { restartFailed: true } : {}) } : { ok: false, error: r.error };
+  });
+  // A failed Engine Apply puts the pin it replaced back (null: there was none).
+  ipcMain.handle('engine:restorePin', (_evt, agentId: unknown, entry: unknown): { ok: boolean; error?: string } => {
+    const e = entry as AgentModelEntry | null;
+    if (typeof agentId !== 'string' || !agentId || (e !== null && (typeof e !== 'object' || typeof e.provider !== 'string'))) return { ok: false, error: 'bad request' };
+    return modelSwitcher.restorePin(agentId, e ? { provider: e.provider, ...(typeof e.model === 'string' && e.model ? { model: e.model } : {}) } : null);
   });
   modelSwitcher = createModelSwitcher({
     exclusion: (id, e) => exclusionFor(id, isGodAgent(id))(e),
@@ -414,6 +422,7 @@ export function installEngine(): void {
     persistPin: (id, entry) => persistPin(id, entry),
     persistEngine: (id, entry) => persistAgentEntry(id, entry),
     storedPin: (id) => [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((v) => v.id === id)?.pin ?? null,
+    clearStoredPin: (id) => { const r = clearAgentPinDetailed(id); return r.ok ? { ok: true } : { ok: false, error: r.error }; },
     restart: async (id, from, to, why) => {
       const a = limitRosterAgents().live.find((x) => x.id === id);
       if (!a || !ptyForAgent(id) || closingTime.isActive()) return false;
@@ -438,7 +447,11 @@ export function installEngine(): void {
       }) ?? null;
     }
   });
-  checkpointMail = createCheckpointMail((cardId) => hive.sendCheckpointMail(cardId));
+  checkpointMail = createCheckpointMail((cardId, agentId) => hive.sendCheckpointMail(cardId, agentId), {
+    read: () => { const root = hive.root(); if (!root) return {}; try { const j = JSON.parse(readFileSync(join(root, 'checkpoint-mail-held.json'), 'utf8')); return j && typeof j === 'object' ? j : {}; } catch { return {}; } },
+    write: (held) => { const root = hive.root(); if (root) hive.atomicWriteJson(join(root, 'checkpoint-mail-held.json'), held); }
+  });
+  try { checkpointMail.recoverPending(); } catch { /* best effort */ }
   testsCheckpoint = createTestsCheckpoint({
     agent: (id) => {
       const v = switchAgentView(id);
@@ -449,7 +462,8 @@ export function installEngine(): void {
       const v = switchAgentView(id);
       if (v) await writeHandoff(v, entryLabel(v.current), entryLabel(v.current), undefined, 'checkpoint');
     },
-    settle: (cardId, note, outcome) => hive.settleTestsCheckpoint(cardId, note, outcome),
+    settle: (cardId, note, outcome, head) => hive.settleTestsCheckpoint(cardId, note, outcome, head),
+    unsettle: (cardId, agentId) => hive.unsettleTestsCheckpoint(cardId, agentId),
     holdsFix: (ready) => headHoldsFix(ready, { changedFiles: (r) => branchChangedFiles(r.worktree, r.branch, r.head), redAtHead: (r) => redAtHead(r.worktree, r.head) }),
     holdMail: (id, cardId) => checkpointMail.hold(id, cardId),
     releaseMail: (id) => checkpointMail.release(id),
@@ -457,9 +471,10 @@ export function installEngine(): void {
     switcher: {
       freshRestart: (id, reason, opts) => holdForRestart(id, modelSwitcher.freshRestart(id, reason, opts))
     },
+    turnsHeld: () => turnsHeld(),
     ledger: (event) => { try { hive.appendLog(event as Parameters<typeof hive.appendLog>[0]); } catch { /* log unavailable */ } }
   });
-  hive.setTestsReadyObserver((sender, cardId, ready) => { void testsCheckpoint.observe(sender, cardId, ready); });
+  hive.setTestsReadyObserver((sender, cardId, ready) => testsCheckpoint.observe(sender, cardId, ready));
   stepBoundary = createStepBoundary({
     agent: switchAgentView,
     needsHardRepick: (id) => {
@@ -563,7 +578,12 @@ export function installEngine(): void {
     noteCard: (cardId, note) => hive.appendCardNote(cardId, note)
   });
   hive.setRestartAgentHook((sender, body) => agentRestarter.restart(sender, body));
-  hive.setArchiveAgentGuard((id) => ([...ptyToAgent.values()].includes(id) ? 'it has a live terminal session (close its tab to archive it)' : null));
+  hive.setArchiveAgentGuard((id, endSession) => {
+    if (![...ptyToAgent.values()].includes(id)) return null;
+    if (!endSession) return 'it has a live terminal session (close its tab, or pass endSession: true to end it)';
+    return toolCalls.active().includes(id) ? 'it is mid-tool-call (try again once the call returns)' : null;
+  });
+  hive.setArchiveSessionEnder((id) => endAgentSession(id));
   hive.setClearPinHook((_sender, req) => clearAgentPinDetailed(req.agentId));
   // capture-page (card 2340): the phone page rendered offscreen in-process; the token stays in main.
   hive.setCapturePageHook(async (req) => {
@@ -898,8 +918,9 @@ export function holdCheckpointRestart(id: string): symbol {
   return token;
 }
 
-export function clearCheckpointRestart(id: string): void {
+export function clearCheckpointRestart(id: string, timedOut = false): void {
   checkpointRestarts.delete(id);
+  if (!timedOut) { try { testsCheckpoint?.restartSettled(id); } catch { /* recovery bookkeeping only */ } }
   if (!pendingSwitches.has(id)) switchHoldClock.clear(id);
 }
 
@@ -911,9 +932,10 @@ export function expireSwitchHold(id: string, now: number): boolean {
   const ptyId = ptyForAgent(id);
   if (proposal && !proposal.manual && ptyId) failedLimitSwitchPtys.add(ptyId);
   pendingSwitches.delete(id);
-  clearCheckpointRestart(id);
+  clearCheckpointRestart(id, true);
   modelSwitcher.failed(id);
   checkpointMail.drop(id);
+  if (hold === 'checkpoint-restart') { try { testsCheckpoint.restartFailed(id); } catch (e) { console.error('[model]', id, 'checkpoint restart-failed recovery threw', e); } }
   const reason = 'restart timed out waiting for the switch to finish';
   hive.appendLog({ kind: 'model-switch-failed', agentId: id, hold, from: proposal?.from, to: proposal?.to, reason });
   console.error('[model]', id, HOLD_LABELS[hold], reason);

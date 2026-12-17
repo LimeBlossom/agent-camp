@@ -1,4 +1,6 @@
+import { handedOffCard } from '../shared/settleHandoff';
 import type { NoProgressWatch } from './quotaWatch';
+import { joinNote } from './taskPatch';
 
 /** The rungs a stalled agent climbs, in order: one nudge, a fresh session, release of its unstarted cards, then the Boss mail. */
 export type StallState = 'ok' | 'stalled' | 'nudged' | 'restarted' | 'released' | 'escalated';
@@ -107,14 +109,14 @@ export function stallGate<P>(o: { pending: P | null; isBoss: boolean; live: bool
   return { quiet, ladderPending, idleFirst };
 }
 
-interface TodoCard { id?: unknown; status?: unknown; assignee?: unknown; startedAt?: unknown; backloggedAt?: unknown }
+interface TodoCard { id?: unknown; status?: unknown; assignee?: unknown; startedAt?: unknown; backloggedAt?: unknown; handedOff?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown; workerWait?: unknown }
 
 /** Cards a stalled agent still holds but never started, which the release rung returns to the pool. A card waiting on a
  *  run or a Lime answer is not stalled, so it is left with its owner. */
 export function unstartedTodoCardIds(agentId: string, tasks: readonly TodoCard[], waitingSet: ReadonlySet<string>): string[] {
   const ids: string[] = [];
   for (const t of tasks) {
-    if (typeof t.id === 'string' && t.assignee === agentId && t.status === 'todo' && !t.startedAt && !t.backloggedAt && !waitingSet.has(t.id)) ids.push(t.id);
+    if (typeof t.id === 'string' && t.assignee === agentId && t.status === 'todo' && !t.startedAt && !t.backloggedAt && !handedOffCard(t) && !waitingSet.has(t.id)) ids.push(t.id);
   }
   return ids;
 }
@@ -146,10 +148,14 @@ export interface StallRow<T> {
 /** The per-beat ladder check. The watch fires once per stall window; each firing either finds the stream healthy (the
  *  ladder clears) or climbs the ladder by one rung when its time is due. The watch is released after every firing so the
  *  next beat re-checks the same stall, and the ladder, not the watch, decides when the next rung is taken. */
-export function runStallLadderBeat<T>(watch: NoProgressWatch, ladder: StallLadder, now: number, rows: Iterable<StallRow<T>>): void {
+export function runStallLadderBeat<T>(watch: NoProgressWatch, ladder: StallLadder, now: number, rows: Iterable<StallRow<T>>, gate: { held: boolean | (() => boolean) }): void {
+  const held = typeof gate.held === 'function' ? gate.held : (): boolean => gate.held as boolean;
+  const heldAtStart = held();
   for (const row of rows) {
-    const fired = watch.check(row.id, row.pending !== null, row.activity, now, row.thresholdMs);
-    if (row.pending === null) { ladder.clear(row.id); continue; }
+    // Held (a restart or shutdown is pending): no rung starts a turn, and a lifted hold times a fresh window.
+    const pending = heldAtStart ? null : row.pending;
+    const fired = watch.check(row.id, pending !== null, row.activity, now, row.thresholdMs);
+    if (pending === null) { ladder.clear(row.id); continue; }
     if (!fired) { ladder.clearIfActivity(row.id, row.activity); continue; }
     const reason = row.reason();
     watch.release(row.id);
@@ -157,14 +163,19 @@ export function runStallLadderBeat<T>(watch: NoProgressWatch, ladder: StallLadde
     if (ladder.state(row.id) === 'ok') ladder.start(row.id, now, row.activity);
     const action = ladder.step({ id: row.id, now, activity: row.activity, live: row.live, isBoss: row.isBoss, quotaBlocked: row.quotaBlocked });
     if (action === 'nudge') {
-      const missed = (): void => { if (ladder.nudgeMissed(row.id, now)) row.act.restart(reason); };
+      // A hold set after the beat began (during the proxy probe, say) makes the nudge type nothing: that is the hold, not
+      // a missed nudge, so the episode ends instead of climbing to the restart.
+      const missed = (): void => {
+        if (held()) { ladder.clear(row.id); return; }
+        if (ladder.nudgeMissed(row.id, now)) row.act.restart(reason);
+      };
       const sent = row.act.nudge(reason);
       if (sent === false) missed();
       else if (sent instanceof Promise) sent.then((ok) => { if (!ok) missed(); }, missed);
     }
     else if (action === 'restart') row.act.restart(reason);
     else if (action === 'release') { const ids = row.unstarted(); if (ids.length) row.act.release(ids); }
-    else if (action === 'escalate') row.act.escalate(reason, row.pending);
+    else if (action === 'escalate') row.act.escalate(reason, pending);
   }
 }
 
@@ -223,8 +234,9 @@ export function appendCardNote(
   patchTask: (id: string, patch: Record<string, unknown>) => void
 ): void {
   const card = cards.find((t) => t?.id === id);
-  const prior = typeof card?.notes === 'string' ? card.notes : Array.isArray(card?.notes) ? (card.notes as string[]).join('\n') : '';
-  patchTask(id, { notes: `${prior ? `${prior}\n` : ''}${note}` });
+  const next = joinNote(card?.notes, note);
+  if (next === undefined) return;
+  patchTask(id, { notes: next });
 }
 
 /** Rung 3 helper: returns each unstarted todo card to the pool, writes the release note on it and records a stall-ladder release row. */

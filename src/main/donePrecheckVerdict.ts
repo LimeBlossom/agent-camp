@@ -15,17 +15,14 @@ export const DONE_PRECHECK_CONCURRENCY = 2;
 /** Settled prechecks kept for reuse; the oldest goes first past this many (branch head, target head) pairs. */
 export const DONE_PRECHECK_CACHE_MAX = 256;
 
-/** Conflicting files named in a refusal; the rest are counted. */
-export const DONE_PRECHECK_FILES_MAX = 20;
 
-/** camp: rebase check, then the branch's changed node tests. rebase-only: the rebase check alone (GT / Unity lane). */
+/** camp: rebase check, then the branch's changed node tests. rebase-only: the rebase check alone (kept for callers; no kind maps to it). */
 export type PrecheckLane = 'camp' | 'rebase-only';
 
-/** The lane a card's repo kind gets, or null when the precheck does not apply (HoHo and other projects). */
+/** The lane a card's repo kind gets, or null when the precheck does not apply. GT is skipped: its lane only ever refused
+ *  conflicts, and conflicts belong to the merge gate. */
 export function precheckLane(kind: string | null | undefined): PrecheckLane | null {
-  if (kind === 'Camp') return 'camp';
-  if (kind === 'GT') return 'rebase-only';
-  return null;
+  return kind === 'Camp' ? 'camp' : null;
 }
 
 export type RebaseResult = { ok: true } | { ok: false; files: string[]; detail: string };
@@ -77,14 +74,8 @@ const short = (sha: string): string => sha.slice(0, 8);
 export function precheckVerdict(i: PrecheckInput): PrecheckVerdict {
   const onto = `${i.target} (${short(i.targetHead)})`;
   if (!i.rebase) return { refusal: null, evidence: `precheck skipped: the rebase onto ${onto} could not be tried` };
-  if (!i.rebase.ok) {
-    const shown = i.rebase.files.slice(0, DONE_PRECHECK_FILES_MAX).map((f) => `- ${f}`);
-    const more = i.rebase.files.length - shown.length;
-    return {
-      refusal: `branch ${i.branch} does not rebase cleanly onto ${onto}. Conflicting files:\n${shown.join('\n')}${more > 0 ? `\n- and ${more} more` : ''}\nRebase ${i.branch} onto ${i.target}, resolve the conflicts, rerun your tests, commit, then send your done again.`,
-      evidence: null
-    };
-  }
+  // A conflict is the merge gate's: it resolves it or declines with the files. Refusing here kept those dones from it.
+  if (!i.rebase.ok) return { refusal: null, evidence: `precheck skipped: conflicts with ${onto} in ${i.rebase.files.length} file(s); the merge gate resolves or declines` };
   const rebased = `rebased clean onto ${onto}`;
   if (i.lane === 'rebase-only') return { refusal: null, evidence: `${rebased}; tests not run on this lane` };
   if (!i.changedTests.length || !i.testRun) return { refusal: null, evidence: `${rebased}; no changed test files` };

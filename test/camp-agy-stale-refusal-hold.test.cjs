@@ -16,7 +16,7 @@ const agyQuotaParse = loadTs('src/main/agyQuotaParse.ts');
 const providerLimits = loadTs('src/main/providerLimits.ts');
 const limitHold = loadTs('src/shared/limitHold.ts');
 const tierPick = loadTs('src/main/tierPick.ts');
-const { noProgressPendingWork } = loadTs('src/main/quotaWatch.ts');
+const { noProgressPendingWork, campHeldCardIds } = loadTs('src/main/quotaWatch.ts');
 const { isLocalModel, isLocalOnlyAgent } = loadTs('src/main/localEngine.ts');
 const { isCreditsOnly } = loadTs('src/main/creditsOnly.ts');
 const { sameEntry } = loadTs('src/shared/modelEntry.ts');
@@ -141,6 +141,7 @@ function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
     tasksOf: (t) => t.tasks ?? [],
     dormantWakeReason: () => null,
     closingTime: { isActive: () => false },
+    turnsHeld: () => false,
     ptyForAgent: () => null,
     ptyManager: { lastOutputAt: () => 0 },
     WORKER_WAKE_IDLE_MS: 1000,
@@ -190,6 +191,7 @@ function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
     idleStallNudged: new Map(),
     stallGate: loadTs('src/main/stallLadder.ts').stallGate,
     noProgressPendingWork,
+    campHeldCardIds,
     unityBroker: { waitingCardIds: () => new Set() },
     telemetry: { snapshot: () => ({ usage: [] }) },
     agyUsageSample: () => undefined,

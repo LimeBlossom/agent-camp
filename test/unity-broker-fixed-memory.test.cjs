@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-disk and real-process: it scans the real test/ directory and runs nested node test processes to prove broker tests ignore host memory.
 // No Camp test's result may depend on this host's free memory. UnityBroker's start gate reads /proc/meminfo and
 // /proc/pressure/memory unless its deps supply readMeminfo and readMemoryPressure, and this box sits near the 8 GB
 // default, so a broker test that leaves them out flips between pass and "memory is tight" from run to run.

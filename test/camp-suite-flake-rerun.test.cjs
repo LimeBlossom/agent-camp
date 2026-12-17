@@ -37,7 +37,7 @@ test('a flaky-then-pass file merges and writes a flake row, ignoring the base ru
   const result = await g.go();
   assert.equal(result.ok, true);
   assert.deepEqual(g.calls.reruns, [['test/a.test.cjs']]);
-  assert.deepEqual(g.calls.flakes, [{ file: 'test/a.test.cjs', test: 'x' }]);
+  assert.deepEqual(g.calls.flakes, [{ file: 'test/a.test.cjs', test: 'x', gateFlakes: 1, gateFileLevelOnly: false, gateIndex: 0, gateFiles: ['test/a.test.cjs'] }]);
   assert.equal(g.calls.snapshots[0], 'cand');
 });
 
@@ -56,7 +56,7 @@ test('a must-pass file is never rerun or excused', async () => {
   const result = await g.go();
   assert.equal(result.ok, false);
   assert.deepEqual(g.calls.reruns, [['test/a.test.cjs']]);
-  assert.deepEqual(g.calls.flakes, [{ file: 'test/a.test.cjs', test: 'x' }]);
+  assert.deepEqual(g.calls.flakes, [{ file: 'test/a.test.cjs', test: 'x', gateFlakes: 1, gateFileLevelOnly: false, gateIndex: 0, gateFiles: ['test/a.test.cjs'] }]);
   assert.deepEqual(result.failing, [must.label]);
 });
 
@@ -110,7 +110,7 @@ test('a file red on the target too does not stop a green rerun file from being e
   const g = gate([flake, knownRed], [knownRed], [knownRed]);
   const result = await g.go();
   assert.equal(result.ok, true, 'a is green on rerun and b fails on the base the same way');
-  assert.deepEqual(g.calls.flakes, [{ file: 'test/a.test.cjs', test: 'x' }]);
+  assert.deepEqual(g.calls.flakes, [{ file: 'test/a.test.cjs', test: 'x', gateFlakes: 1, gateFileLevelOnly: false, gateIndex: 0, gateFiles: ['test/a.test.cjs'] }]);
 });
 
 test('a rerun failure outside the rerun files excuses nothing', async () => {
@@ -131,4 +131,37 @@ test('a rerun that counts failures it did not name excuses nothing', async () =>
     onSuiteFlake: (x) => flakes.push(x)
   });
   assert.deepEqual(flakes, []);
+});
+
+test('one flaky file with four failing tests is one flake, not a load event', async () => {
+  const g = gate(['a', 'b', 'c', 'd'].map((n) => fail('test/a.test.cjs', n)), []);
+  assert.equal((await g.go()).ok, true);
+  assert.equal(g.calls.flakes.length, 4);
+  for (const f of g.calls.flakes) {
+    assert.equal(f.gateFlakes, 1);
+    assert.deepEqual(f.gateFiles, ['test/a.test.cjs']);
+  }
+});
+
+test('file-level reds parsed from real runner events are flagged fileLevel and reach the flake callback', async () => {
+  const { parseRun } = loadTs('src/main/campMergeSuite.ts');
+  const ev = (o) => JSON.stringify({ nesting: 0, ...o });
+  const out = [
+    ev({ type: 'test:fail', name: '/r/test/t1.test.cjs', file: '/r/test/t1.test.cjs', failureType: 'testTimeoutFailure' }),
+    ev({ type: 'test:fail', name: '/r/test/t2.test.cjs', file: '/r/test/t2.test.cjs', failureType: 'cancelledByParent', exitCode: 1 }),
+    ev({ type: 'test:fail', name: 'x', file: '/r/test/t3.test.cjs', failureType: 'testCodeFailure' }),
+    ev({ type: 'test:summary', counts: { tests: 3, failed: 3 } })
+  ].join('\n');
+  const parsed = parseRun('/r', out, 1);
+  assert.deepEqual(parsed.failures.map((f) => f.fileLevel), [true, true, false]);
+  clearBaselineRuns();
+  const flakes = [];
+  await runCampMergeSuite({ repo: '/r', candidate: 'cand', base: 'base' }, {
+    runSnapshot: async () => ({ ...parsed, failures: parsed.failures.slice(0, 2).map((f) => ({ ...f, mustPass: false })) }),
+    rerunFiles: async () => run([]),
+    onSuiteFlake: (f) => flakes.push(f)
+  });
+  assert.equal(flakes.length, 2);
+  assert.equal(flakes[0].gateFileLevelOnly, true);
+  assert.equal(flakes[0].gateFlakes, 2);
 });

@@ -77,15 +77,16 @@ test('an idle floor fires the shutdown, not a restart', (t) => {
   assert.equal(log.find((e) => e.kind === 'restart-pending-fire')?.kind, 'restart-pending-fire');
 });
 
-test('a restart already pending is not joined by a shutdown, and neither fires twice', (t) => {
+test('a pending shutdown is set once, refuses a restart kind (card 2420), and fires once', (t) => {
   const { sw, fired } = harness(t);
-  assert.equal(sw.set('boss', [], busyWork(), 'restart').ok, true);
-  const second = sw.set('lime', [], busyWork(), 'shutdown');
-  assert.equal(second.ok, false, 'a shutdown cannot stack on a pending restart');
-  assert.match(second.error, /restart/i);
-  assert.equal(sw.state().kind, 'restart');
+  assert.equal(sw.set('lime', [], busyWork(), 'shutdown').ok, true);
+  assert.deepEqual(sw.set('lime', [], busyWork(), 'shutdown'), { ok: true, already: true });
+  const restart = sw.set('boss', [], busyWork(), 'restart');
+  assert.equal(restart.ok, false, 'a restart no longer waits for idle');
+  assert.equal(sw.state().kind, 'shutdown');
   sw.check(idleWork());
-  assert.deepEqual(fired, [{ by: 'boss', kind: 'restart' }]);
+  sw.check(idleWork());
+  assert.deepEqual(fired, [{ by: 'lime', kind: 'shutdown' }]);
 });
 
 test('a pending shutdown is not joined by a restart, and a repeat shutdown is a no-op', (t) => {
@@ -115,13 +116,13 @@ test('the status line says Camp is shutting down once the floor is idle', () => 
 });
 
 test('restart_camp takes no shutdown action: the Boss has no shutdown path', () => {
-  assert.deepEqual(validateCampRestart('boss', 'boss', { when: 'idle' }), { ok: true, request: { when: 'idle' } });
+  assert.equal(validateCampRestart('boss', 'boss', { when: 'idle' }).ok, false, 'card 2420: no idle restart');
   assert.equal(validateCampRestart('boss', 'boss', { action: 'shutdown' }).ok, true, 'unknown keys are dropped by the Boss path');
 });
 
 test('restartPendingBody validates the phone switch request', () => {
   assert.deepEqual(restartPendingBody({ on: true, kind: 'shutdown' }), { ok: true, on: true, kind: 'shutdown' });
-  assert.deepEqual(restartPendingBody({ on: false }), { ok: true, on: false, kind: 'restart' });
+  assert.deepEqual(restartPendingBody({ on: false }), { ok: true, on: false, kind: 'shutdown' });
   assert.equal(restartPendingBody({ on: 'yes' }).ok, false);
   assert.equal(restartPendingBody({ on: true, kind: 'exit' }).ok, false);
   assert.equal(restartPendingBody(null).ok, false);
@@ -132,19 +133,19 @@ test('Camp wires the shutdown for the desktop and phone switch: the idle fire qu
   const hookAt = src.indexOf('hive.setRestartCampHook(');
   const hook = src.slice(hookAt, src.indexOf('\n});', hookAt));
   assert.doesNotMatch(hook, /shutdown/, 'the Boss hook has no shutdown path');
-  assert.match(src, /fire: \(by, kind\)[^\n]*shutdownCampNow\(by, \{\}, true\)/, 'idle fire of a shutdown calls shutdownCampNow');
+  assert.match(src, /fire: \(by[^)]*\)[^\n]*shutdownCampNow\(by, \{\}, true[,)]/, 'idle fire of a shutdown calls shutdownCampNow');
   const shutdown = src.slice(src.indexOf('function shutdownCampNow('), src.indexOf('function setRestartPending('));
   assert.match(shutdown, /closingTime\.start\('shutdown'\)/, 'shutdown uses the same wrap-up');
   assert.doesNotMatch(shutdown, /startCampRestartWatchdog|CampRestartController|relaunch/i, 'shutdown never relaunches');
   assert.match(shutdown, /teardownAndQuit\('close'\)/, 'shutdown quits at the end of wrap-up');
   assert.match(shutdown, /appendLog\(\{ kind: 'camp-shutdown'/, 'shutdown is logged');
   assert.match(src, /hive:setRestartPending', \(_evt, on: unknown, kind: unknown\)/, 'the desktop IPC takes a kind');
-  assert.match(src, /restartPending\.isOn\(\) && !restartPending\.state\(\)\?\.firedAt/);
+  assert.match(src, /turnsHeld\(\) && !restartPending\.state\(\)\?\.firedAt/);
 });
 
 test('the desktop button and phone control reach the same switch', () => {
   const pre = read('src/preload/index.ts');
-  assert.match(pre, /setRestartPending: \(on: boolean, kind\?: 'restart' \| 'shutdown'\)/);
+  assert.match(pre, /setRestartPending: \(on: boolean, kind\?: 'shutdown'\)/);
   const banner = read('src/renderer/src/components/RestartPendingBanner.tsx');
   assert.match(banner, /ShutdownWhenIdleButton/, 'the desktop has a shut-down-when-idle button');
   assert.match(banner, /Cancel shutdown/);

@@ -14,8 +14,8 @@
 import * as fs from 'node:fs';
 import { TOKENS_SHAPE, stripLimeApproval, tokensError, tokensHasApproval } from '../shared/closeFields';
 import { closeFieldsReason, netHigherApproved } from './taskPatch';
-import { approvalPendingReason, declaresNetHigher, harnessDerivedTokens, liftStaleHold, needsLimeApproval, promptTextDelta } from './harnessFfMerge';
-import { normalizeClaudeConfigFence } from './claudeConfigFence';
+import { approvalPendingReason, declaresNetHigher, deriveDiffTokens, harnessDerivedTokens, headBreaksPromptRender, liftStaleHold, needsLimeApproval, promptTextDelta, renderBrokenByBranch } from './harnessFfMerge';
+import { fenceFromCard, isFence, pathsOutsideFence } from './mergeFence';
 import { findingIdsForCard, mergeLinkPatch } from './reviewVerdicts';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -24,9 +24,12 @@ import { RESTART_AGENT_ACT, validateRestartRequest } from './agentRestart';
 import { INTERRUPT_AGENT_ACT, validateInterruptRequest } from './agentInterrupt';
 import { RESTART_CAMP_ACT, validateCampRestart } from './campRestart';
 import { readRestartPending, restartPendingLines } from './restartPending';
+import { readMergeOnly } from './mergeOnly';
+import { mergeOnlyLines } from '../shared/mergeOnly';
 import { beginCampActivity, campActivityInProgress } from './campActivity';
 import { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT, openCardsFor, validateArchiveRequest, validateUnarchiveRequest } from '../shared/agentArchive';
 import { CLEAR_PIN_ACT, validateClearPinRequest } from '../shared/agentClearPin';
+import { FRICTION_HANDLED_TOOL, frictionHandledRequest } from './friction';
 import { CREDITS_CARD_MODES, RUN_CREDITS_CARD_ACT, validateCreditsCardRunRequest } from '../shared/creditsCardRun';
 import { stalledAgents } from './standupGate';
 import { cardColumnsOf, computeWaitingOn, waitLabel } from '../shared/waitingOn';
@@ -35,6 +38,7 @@ import { pushTarget } from './pushTarget';
 import { BOSS_PUSH_ACT, validateBossPush } from './bossPush';
 import { mergePreflight, mergePreflightAsync, resolveTargetRef } from './mergePreflight';
 import { approveReplyLine, cleanupMergedWorktree, headOnBranch, approvalNewCommitsNote, limeApprovalCovers, resolveBranchTip, validateApproveAction, type ApproveAction, type CleanupResult } from './approvedMerge';
+import { approveAnswersError, limeApprovalError } from './askApproveAnswers';
 import { inReview } from './mergeNote';
 import { UNITY_HOLD_FILE } from './unityBroker';
 import { hiveScratchRoot } from './workspacePaths';
@@ -51,489 +55,26 @@ import { WORK_KIND_GUIDE, WORK_KINDS, artCodeKindError, imageMakingEngineError }
 import { stepsError } from '../shared/cardSteps';
 import { DIFFICULTIES } from '../shared/difficulty';
 import { BOSS_PATCH_FIELDS, BACKLOG_PROPOSAL_REFUSAL } from './taskPatch';
-import { openBacklogProposals, proposalTitleKey, readProposalWhen } from './proposalWhen';
+import { createCardProposalFields } from './proposalWhen';
 import { validateDependencies, type TaskLike } from '../shared/taskDeps';
 import { secretSlotBackend } from './backendKeys';
 import { cardRelationError } from '../shared/cardRelations';
 import { ambiguousCardRefReason, resolveCardRef, resolveCardRefList } from '../shared/cardRef';
-import { BOSS_CHAT_VIA, writeAskAnswer } from './askRelay';
+import { BOSS_CHAT_VIA, BOSS_RECORDED_VIA, writeAskAnswer } from './askRelay';
 import { laneError } from '../shared/smallLane';
 import { CAPTURE_PAGE_ACT, CAPTURE_ROUTES, CAPTURE_UI_KEYS, CAPTURE_VIEWS, validateCapturePageRequest } from '../shared/pageCapture';
 import { CAPTURE_WAIT_MS } from './pageCapture';
 import { runThroughWorktreeRace } from './gitWorktreeRace';
+import { withRepoMergeLock } from './repoMergeLock';
+import { missingNumberedItems } from './askNumberedRefs';
+import { CREATE_STATUSES, YES_NO, type McpToolDefinition } from './campToolSchemas';
+import { CAMP_MCP_TOOLS, getCampMcpTools, getValidProjects } from './campToolRegistry';
 
-const YES_NO = 'yes_no';
+export { VALID_PROJECTS, type ValidProject, type McpToolDefinition } from './campToolSchemas';
+export { CAMP_MCP_TOOLS, getCampMcpTools, getValidProjects };
 
 const MAX_ASK_CHARS = 700;
 const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|svg)$/i;
-
-export const VALID_PROJECTS = [
-  'HoverboardHostile',
-  'WWR',
-  'ChillSeekers',
-  'ChillSeekersDemake',
-  'PokeCamp',
-  'Studio',
-  'CCT',
-  'DoggosInDungeon',
-  'HomeTodo',
-  'Rulings',
-  'Vault',
-  'Catalog'
-] as const;
-
-export type ValidProject = typeof VALID_PROJECTS[number];
-
-/** Project names from `<hive>/projects.json` (bare names or {name, repo} entries), or the bundled list when the file is missing or invalid. */
-export function getValidProjects(hiveRoot?: string): readonly string[] {
-  const root = hiveRoot || process.env.HIVE_ROOT || '';
-  return (root && projectNames(root)) || VALID_PROJECTS;
-}
-
-/** The tool list with each `project` enum read from `<hive>/projects.json`. */
-export function getCampMcpTools(hiveRoot?: string): McpToolDefinition[] {
-  const projects = [...getValidProjects(hiveRoot)];
-  return CAMP_MCP_TOOLS.map((tool) => {
-    const props = tool.inputSchema.properties;
-    if (!props.project) return tool;
-    return { ...tool, inputSchema: { ...tool.inputSchema, properties: { ...props, project: { ...(props.project as object), enum: projects } } } };
-  });
-}
-
-export interface McpToolDefinition {
-  name: string;
-  description: string;
-  inputSchema: {
-    type: 'object';
-    properties: Record<string, unknown>;
-    required?: string[];
-    anyOf?: Array<{ required: string[]; properties?: Record<string, unknown> }>;
-  };
-}
-
-const ON_APPROVE_SCHEMA = {
-  type: 'object',
-  description: 'Merge sign-off: on "good", harness preflights, fast-forwards branch into target, pushes it unforced (target moved: cherry-pick or worker rebase), closes card, mails worker; other answers go to worker or you',
-  properties: {
-    type: { type: 'string', enum: ['merge'] },
-    repo: { type: 'string', description: 'Absolute path of the target repository (main tree)' },
-    worktree: { type: 'string', description: 'Absolute path of the worker worktree' },
-    branch: { type: 'string', description: 'Source branch name' },
-    target: { type: 'string', description: 'Target branch name; must be checked out in repo' },
-    head: { type: 'string', description: 'Sha Lime is approving; defaults to the branch tip now. A branch that moves after the ask goes back to you' }
-  },
-  required: ['type', 'repo', 'worktree', 'branch', 'target']
-};
-
-const ASK_KIND_SCHEMA = {
-  type: 'string',
-  enum: [...ASK_KINDS],
-  description: 'decision: blocks the card until Lime answers (ASK ME). result: nothing to answer, listed on the Results tab, card status untouched'
-};
-
-const CREATE_STATUSES = ['todo', 'doing', 'done'] as const;
-
-const ANSWERS_SCHEMA = {
-  description: 'Decision only: "yes_no", or the option labels (two or more) exactly as they appear in question_md, e.g. ["A","B"]. Not needed with on_approve',
-  oneOf: [{ type: 'string', enum: [YES_NO] }, { type: 'array', items: { type: 'string' }, minItems: 2 }]
-};
-
-const RESULT_LABEL_SCHEMA = {
-  type: 'string',
-  enum: [...RESULT_LABELS],
-  description: 'Result only: answer (replies to a question Lime asked) or check (a final check that passed)'
-};
-
-const STEPS_SCHEMA = {
-  type: ['array', 'null'],
-  items: {
-    type: 'object',
-    properties: { title: { type: 'string' }, kind: { type: 'string', enum: [...WORK_KINDS] }, difficulty: { type: 'string', enum: [...DIFFICULTIES] } },
-    required: ['title', 'kind'],
-    additionalProperties: false
-  },
-  description: 'Ordered steps when one card holds work of more than one kind (e.g. [{"title":"measure and capture","kind":"visual-judgment"},{"title":"implement","kind":"code"}]); the assignee\'s engine follows the current step. A step may carry its own difficulty (easy|normal|hard) for its session\'s model, e.g. an easy tests step on a hard card; without it the card\'s difficulty applies, and an escalation raises only the step it is sent on. A step titled "tests" (kind code) finishes with testsReady, any other with the worker\'s stepDone. Without steps a card runs its own kind, with tests (code) first when tests is on. null clears'
-};
-
-const LANE_SCHEMA = { type: ['string', 'null'], enum: ['small', null], description: 'small: one objective, no design choice, a few lines. Skips the tests step and the Boss review; held and started in a batch with other small cards of the repo; null clears' };
-const TESTS_SCHEMA = { type: 'boolean', description: 'Card has a tests step (default: code only)' };
-
-const APPROVAL_REQUIRED_SCHEMA = {
-  type: 'boolean',
-  description: 'Set true for work that needs Lime’s approval before merge'
-};
-
-const CARD_RELATION_FIELDS = {
-  related: { type: 'array', items: { type: 'string' }, description: 'Related card IDs. Replaces the list and updates both sides.' },
-  supersededBy: { type: 'string', description: 'Replacement card ID. Drops this card without merging and moves its open ask when possible.' }
-};
-
-export const CAMP_MCP_TOOLS: McpToolDefinition[] = [
-  {
-    name: 'ask_lime',
-    description: 'Put something in front of Lime. kind "decision": work waits on his answer; it blocks the card and shows on ASK ME, and needs answers (option labels or "yes_no") or on_approve. kind "result": an answer to his own question or a final check that passed; it goes to the Results tab, needs no reply and never blocks the card',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string', description: 'ID of the card to ask question on' },
-        kind: ASK_KIND_SCHEMA,
-        question_md: { type: 'string', description: 'Markdown (starts with bold sentence, under ~700 chars): the question for a decision, the report for a result' },
-        answers: ANSWERS_SCHEMA,
-        label: RESULT_LABEL_SCHEMA,
-        images: { type: 'array', items: { type: 'string' }, description: 'Image file paths to copy and embed' },
-        videos: { type: 'array', items: { type: 'string' }, description: 'Video file paths to copy and embed as backticked paths' },
-        on_approve: ON_APPROVE_SCHEMA,
-        tokens: { type: 'object', description: 'Decision on a PokeCamp card: the typed Token cost the merge or the answer is judged on (' + TOKENS_SHAPE + ')' },
-        secret: { type: 'string', description: 'Decision only, instead of answers: "apikey:<backend>" shows Lime a masked key field that saves to Backend keys' }
-      },
-      required: ['card_id', 'kind', 'question_md']
-    }
-  },
-  {
-    name: 'ask_human',
-    description: 'Alias for ask_lime (kind decision or result)',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string', description: 'ID of the card to ask question on' },
-        kind: ASK_KIND_SCHEMA,
-        question_md: { type: 'string', description: 'Markdown (starts with bold sentence, under ~700 chars): the question for a decision, the report for a result' },
-        answers: ANSWERS_SCHEMA,
-        label: RESULT_LABEL_SCHEMA,
-        images: { type: 'array', items: { type: 'string' }, description: 'Image file paths to copy and embed' },
-        videos: { type: 'array', items: { type: 'string' }, description: 'Video file paths to copy and embed as backticked paths' },
-        on_approve: ON_APPROVE_SCHEMA
-      },
-      required: ['card_id', 'kind', 'question_md']
-    }
-  },
-  {
-    name: 'create_card',
-    description: 'Create a new task card on the Poke Camp kanban board. Returns only after the harness applied or refused the edit: ok:true with the real id and applied fields, or ok:false with the reason and the refused payload (fix and resend in the same turn); no answer in time returns ok:false "not applied". Blocked is derived from waits (dependsOn, humanQAAppend, backloggedAt), never a status: pass question_md + answers or dependsOn in the same create so the card is born waiting and its assignee is not woken for it.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        ...CARD_RELATION_FIELDS,
-        title: { type: 'string', description: 'Short summary of the task' },
-        description: { type: 'string', description: 'Task description / specification' },
-        project: { type: 'string', enum: VALID_PROJECTS as unknown as string[], description: 'Project name' },
-        priority: { type: 'string', description: 'Priority: high, medium, or low' },
-        assignee: { type: 'string', description: 'Agent ID for manual assignment' },
-        assignment: { type: 'string', enum: ['pool', 'manual'], description: 'Use pool in place of assignee for generic code, research or neural-net' },
-        preferredAssignee: { type: 'string', description: 'Optional preferred worker ID for a pool card' },
-        difficulty: { type: 'string', description: 'easy, normal, or hard' },
-        kind: { type: 'string', description: WORK_KIND_GUIDE },
-        kindReason: { type: 'string', description: 'Required to override kind "code" on WWR/HoverboardHostile/ChillSeekers cards naming splat, felt, sprite, strip or export, or kind image-making on a Claude-engine assignee (image work goes to an image worker with engines ["codex@50"] or the agy image-generator route)' },
-        needs: { type: ['array', 'null'], items: { type: 'string', enum: ['unity', 'network', 'chrome'] }, description: 'Capabilities the work needs: "unity" (Unity batch runs through the broker), "network" (Codex sandbox network), "chrome" (Claude in Chrome: Code Mode off, --chrome). The assignee gets them while the card is open; null clears' },
-        steps: STEPS_SCHEMA,
-        tests: TESTS_SCHEMA,
-        lane: LANE_SCHEMA,
-        bugFix: { type: 'boolean', description: 'Bug fix: its close needs video' },
-        approvalRequired: APPROVAL_REQUIRED_SCHEMA,
-        dependsOn: { type: 'array', items: { type: 'string' }, description: 'Ids of existing cards this card waits on; it does not start until they are done' },
-        id: { type: 'string', description: 'Custom task ID' },
-        fromProposal: { type: 'string', description: "The proposalFile field of a Card proposal mail (also named in its body). It never shelves the card: only Lime puts a card in the Backlog, through backloggedAt with backlogQuote once he says backlog on the card" },
-        fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the work may touch; merge refuses changes outside them' },
-        status: { type: 'string', enum: [...CREATE_STATUSES], description: 'todo (default; wakes the assignee unless waiting on dependsOn/humanQA/backlog), doing, or done' },
-        question_md: { type: 'string', description: 'A decision for Lime, asked on the new card (same rules as ask_lime question_md); the card is born blocked until he answers' },
-        answers: ANSWERS_SCHEMA
-      },
-      required: ['title', 'project'],
-      anyOf: [
-        { required: ['assignee'] },
-        { required: ['assignment'], properties: { assignment: { const: 'pool' } } }
-      ]
-    }
-  },
-  {
-    name: 'patch_card',
-    description: 'Patch fields on an existing task card. Returns only after the harness applied or refused the edit: ok:true with the real id and applied fields, or ok:false with the reason and the refused payload (fix and resend in the same turn); no answer in time returns ok:false "not applied".',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        ...CARD_RELATION_FIELDS,
-        id: { type: 'string', description: 'Task card ID' },
-        status: { type: 'string', description: 'todo, doing, blocked, or done' },
-        title: { type: 'string', description: 'Task title' },
-        description: { type: 'string', description: 'Task description' },
-        project: { type: 'string', enum: VALID_PROJECTS as unknown as string[], description: 'Project name' },
-        priority: { type: 'string', description: 'Priority: high, medium, or low' },
-        assignee: { type: 'string', description: 'Agent ID (cannot be cleared)' },
-        assignment: { type: 'string', enum: ['pool', 'manual'], description: 'Pin with manual and an assignee, or explicitly queue eligible unstarted work with pool' },
-        preferredAssignee: { type: ['string', 'null'], description: 'Preferred pool worker ID, or null to clear' },
-        difficulty: { type: 'string', description: 'easy, normal, or hard' },
-        kind: { type: 'string', description: WORK_KIND_GUIDE },
-        kindReason: { type: 'string', description: 'Required to override kind "code" on WWR/HoverboardHostile/ChillSeekers cards naming splat, felt, sprite, strip or export, or kind image-making on a Claude-engine assignee (image work goes to an image worker with engines ["codex@50"] or the agy image-generator route)' },
-        needs: { type: ['array', 'null'], items: { type: 'string', enum: ['unity', 'network'] }, description: 'Capabilities the work needs: "unity" (Unity batch runs through the broker), "network" (Codex sandbox network). The assignee gets them while the card is open; null clears' },
-        dirtyWorktreeResolution: { type: ['string', 'null'], enum: ['keep', 'discard', null] },
-        designRows: { type: 'array', items: { type: 'string' }, description: 'Narrow a passed design: the test names of the rows to keep' },
-        writingLoadAccept: { type: 'boolean', enum: [true], description: 'Accept the commits held as "game-writing load could not be verified"; the merge resumes' },
-        steps: STEPS_SCHEMA,
-        tests: TESTS_SCHEMA,
-        lane: LANE_SCHEMA,
-        approvalRequired: APPROVAL_REQUIRED_SCHEMA,
-        notes: { type: 'string', description: 'Replace notes' },
-        notesAppend: { type: 'string', description: 'Append note line' },
-        brief: { type: 'string', description: 'Handoff brief' },
-        briefAppend: { type: 'string', description: 'Append brief line' },
-        result: { type: 'string', description: 'Outcome summary' },
-        tokens: { type: 'object', description: 'Token cost, required to close a PokeCamp card (net higher waits for Lime to approve the ask; the harness records it): ' + TOKENS_SHAPE, properties: { net: { type: 'string', enum: ['lower', 'same', 'higher'] }, adds: { type: 'string' }, removes: { type: 'string' }, payer: { type: 'string' }, reason: { type: 'string' } }, required: ['net', 'adds', 'removes', 'payer', 'reason'] },
-        bugFix: { type: 'boolean', description: 'Bug fix: its close needs video' },
-        videoEvidence: { type: 'string', description: 'Absolute game video path' },
-        noVideoReason: { type: 'string', description: 'Why no video applies' },
-        coverage: { type: 'array', description: 'Closing a tests-first card whose handoff left uncovered steps: one entry per numbered step, {step, evidence} (shipped commit and its test); a step inside the card\'s scope that is not done goes back to its worker (send the card back), and only a step outside it is {step, card, outOfScope} (the follow-up card naming this one, and why the step lies outside it)', items: { type: 'object', properties: { step: { type: 'number' }, evidence: { type: 'string' }, card: { type: 'string' }, outOfScope: { type: 'string' } }, required: ['step'] } },
-        reviewVerdicts: { type: 'object', description: 'Closing a card whose merged commits have merge-review findings: {"<sha>#<n>": "false"|"fixed"} for every finding. A real finding inside the card\'s scope goes back to its worker on this card (send it back) and is judged "fixed" once fixed; only one outside its scope is {"verdict":"real","card":"<follow-up card id>","outOfScope":"<why it is outside this card>"}. The close is refused naming findings with no verdict; the harness records the verdicts' },
-        mergesAppend: { type: 'object', description: 'Link a merge to the card: {sha, repo, target}. The harness and the merge tool (with cardId) do it; use it only for a merge done by hand', properties: { sha: { type: 'string' }, repo: { type: 'string' }, target: { type: 'string' } }, required: ['sha', 'repo', 'target'] },
-        merge: { type: 'boolean', description: 'false closes a dropped card unmerged' },
-        humanQAAppend: { type: 'object', description: 'Add human QA entry' },
-        dependsOn: { type: 'array', items: { type: 'string' }, description: 'Card dependencies' },
-        backloggedAt: { type: ['string', 'null'], description: 'ISO time to shelve (only when Lime said backlog on this card; requires backlogQuote), or null to un-backlog' },
-        backlogQuote: { type: 'string', description: 'Exact quote of Lime\'s answer on this card saying backlog; Camp refuses a shelve whose quote is not in the card\'s answers' },
-        waitingOn: { type: 'null', description: 'Lift a park; needs notesAppend' },
-        fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the work may touch; merge refuses changes outside them' },
-        resultsAppend: { type: 'object', description: 'Add a Results tab entry: {text, label: "answer"|"check", images?, videos?}', properties: { text: { type: 'string' }, label: { type: 'string', enum: ['answer', 'check'] }, images: { type: 'array', items: { type: 'string' } }, videos: { type: 'array', items: { type: 'string' } } }, required: ['text', 'label'] },
-        difficultyReason: { type: 'string', description: 'Why the difficulty was set' },
-        engine: { type: ['string', 'null'], description: 'Model override ("provider/model", or null to clear) from Lime\'s words; requires engineQuote' },
-        engineQuote: { type: 'string', description: 'Exact quote of Lime\'s answer requesting the engine' },
-        netAllow: { type: 'array', items: { type: 'string' }, description: 'Host names the assignee may reach' },
-        approveAction: { type: 'object', description: 'Action the harness runs when Lime approves' },
-        reviewPassed: { type: ['object', 'null'], description: 'Record that your review passed at head H: {repo, worktree, branch, target, head, tokens?, coverage?}. A worker done whose rebase changes nothing but the base (same patch ids, green # lines) is then merged and closed by the harness with no second review; null clears' },
-        nickname: { type: ['string', 'null'], description: 'Agent nickname' },
-        testsReady: { type: 'object', description: 'Tests-first checkpoint {branch, worktree, head, uncovered}' },
-        stepDone: { type: 'object', description: 'Finish a step {step, summary}' },
-        escalate: { type: 'object', description: 'Escalate model tier {reason}' },
-        rework: { type: 'object', description: 'Send the card back to its worker: fixes (the fix list, kept on the card); escalate false for small errors or {reason} when the model failed (moves it up a tier). The card goes to todo and a fresh session starts', properties: { fixes: { type: 'string' }, escalate: { oneOf: [{ type: 'boolean', enum: [false] }, { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'] }] } }, required: ['fixes', 'escalate'] }
-      },
-      required: ['id']
-    }
-  },
-  {
-    name: 'dispatch',
-    description: 'Assign card and record work contract without sending a direct message',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card: { description: 'Card ID string or card creation object' },
-        assignee: { type: 'string', description: 'Agent ID to dispatch to' },
-        contract: { description: '4-part contract string or {objective, output, tools, boundaries} object' },
-        project: { type: 'string', enum: VALID_PROJECTS as unknown as string[], description: 'Project name' }
-      },
-      required: ['card', 'assignee', 'contract']
-    }
-  },
-  {
-    name: 'send',
-    description: 'Send a message. To a worker only inform, agree, refuse or done: work for a worker is create_card or patch_card (a send-back is patch_card rework).',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        to: { type: 'string', description: 'Recipient agent ID, boss, or broadcast' },
-        act: { type: 'string', description: 'request, inform, propose, query, agree, refuse, done' },
-        subject: { type: 'string', description: 'Short subject line' },
-        body: { type: 'string', description: 'Message body' },
-        in_reply_to: { type: 'string', description: 'Message ID being replied to' },
-      },
-      required: ['to', 'act', 'subject', 'body']
-    }
-  },
-  {
-    name: 'floor',
-    description: 'Get compact roster and open cards summary in a few hundred tokens',
-    inputSchema: {
-      type: 'object',
-      properties: {}
-    }
-  },
-  {
-    name: 'merge',
-    description: 'Fetch and merge worktree branch into target (ff-only or cherry-pick, checks dirty paths), then push target to its upstream (never forced)',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        repo: { type: 'string', description: 'Target repository path' },
-        worktree: { type: 'string', description: 'Source worktree path; omit when the branch has none (fetched from repo)' },
-        branch: { type: 'string', description: 'Source branch name' },
-        target: { type: 'string', description: 'Target branch name (e.g. main, master)' },
-        cardId: { type: 'string', description: 'Card whose fence (from tasks.json) limits the changed paths' },
-        fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the merge may touch; overrides the card fence' },
-        allowOutsideFence: { type: 'boolean', description: 'Merge even when changed paths fall outside the fence' }
-      },
-      required: ['repo', 'branch', 'target']
-    }
-  },
-  {
-    name: 'push_branch',
-    description: 'Boss only: ask Camp to push a branch of a Boss push repo to its upstream (never forced). You have no network route to github.com; Camp checks the remote owner is approved and pushes for you.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        repo: { type: 'string', description: 'Repository path' },
-        branch: { type: 'string', description: 'Branch name to push to its configured upstream' }
-      },
-      required: ['repo', 'branch']
-    }
-  },
-  {
-    name: 'restart_agent',
-    description: 'Boss only: end a hung agent session (whole process tree), write its handoff from the card brief and last activity, and start a fresh session on its current card with the next model on its tier walk (choosing a model is Lime\'s, so there is no model option). Refused for the Boss itself, and for an agent active in the last minutes unless force is true. Logged as agent-restart and noted on the card.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        agentId: { type: 'string', description: 'Agent id to restart' },
-        reason: { type: 'string', description: 'Why: goes in the handoff, the log and the card note' },
-        force: { type: 'boolean', description: 'Restart even when the session was active recently' }
-      },
-      required: ['agentId', 'reason']
-    }
-  },
-  {
-    name: 'interrupt_agent',
-    description: 'Boss only: stop an agent now. Esc ends its current turn, killRunning also kills the commands it started (never Camp or other agents), and the message is typed as its next prompt ahead of queued mail. An idle agent just gets the prompt; a dormant one gets mail. The result says which happened.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        agentId: { type: 'string', description: 'Agent id to interrupt' },
-        message: { type: 'string', description: 'What it should do now (one short paragraph)' },
-        killRunning: { type: 'boolean', description: 'Also kill its running commands (render, test run, batch job)' }
-      },
-      required: ['agentId', 'message']
-    }
-  },
-  {
-    name: 'restart_camp',
-    description: 'Boss only. Wrap up and restart the packaged Linux Camp on current.AppImage. Camp mails the outcome to the Boss. when "now" (default): merges, autobuilds and workers that cannot resume block it without force. when "idle": restart pending, so no new work starts, cards already doing run to their next stop, and Camp restarts itself once the floor is idle; the floor tool shows who is still working. cancel: true clears a pending restart and releases held work.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        when: { type: 'string', enum: ['now', 'idle'], description: 'now restarts within 5 min; idle holds new work and restarts when the floor is idle.' },
-        cancel: { type: 'boolean', description: 'Clear a pending restart; takes no other field.' },
-        force: { type: 'boolean', description: 'With when "now": allow restart while work is active.' }
-      }
-    }
-  },
-  {
-    name: 'archive_agent',
-    description: 'Boss only: retire an agent (archive it). Its folder, history and registry entry are kept; it leaves the floor and the live roster, mail no longer wakes it, and Lime can reopen it from the Archived list. Refused for the Boss itself, for an agent with an open todo or doing card, and for an agent with a live terminal session.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        agentId: { type: 'string', description: 'Agent id to archive' },
-        reason: { type: 'string', description: 'Why, for the log' }
-      },
-      required: ['agentId']
-    }
-  },
-  {
-    name: 'unarchive_agent',
-    description: 'Boss only: restore an archived agent as dormant (folder, memory and worktrees kept); a card or mail then wakes it. Refused for an id that is unknown or not archived.',
-    inputSchema: { type: 'object', properties: { agentId: { type: 'string', description: 'Archived agent id' } }, required: ['agentId'] }
-  },
-  {
-    name: 'clear_pin',
-    description: "Boss only: clear an agent's persisted model pin in Camp memory and roster.json (and godPin in config when called for the Boss), so its next fresh start follows its tier walk. Same path as the phone/UI clear-pin action; logged to log.jsonl.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        agentId: { type: 'string', description: 'Agent id whose model pin should be cleared' },
-        reason: { type: 'string', description: 'Optional reason, for the log' }
-      },
-      required: ['agentId']
-    }
-  },
-  {
-    name: 'unity_hold',
-    description: 'Boss only: set or clear a hold on Unity runs. While a hold is set the Unity broker refuses every run request (no Unity starts) except from agents in allow, and tells the requester. Takes effect on the next request; no restart.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        action: { type: 'string', enum: ['set', 'clear'] },
-        reason: { type: 'string', description: 'Required for set: shown to every refused agent' },
-        allow: { type: 'array', items: { type: 'string' }, description: 'Agent ids still allowed to run Unity during the hold' }
-      },
-      required: ['action']
-    }
-  },
-  {
-    name: 'set_focus',
-    description: 'Boss only: set or clear the project focus. The pool starts focus-project cards before any other; an idle worker still takes another project\'s card when no focus card fits it, and cards in progress are untouched. Pass project null to clear. Shown in the floor summary.',
-    inputSchema: {
-      type: 'object',
-      properties: { project: { type: ['string', 'null'], description: 'A project name from projects.json, or null for no focus' } },
-      required: ['project']
-    }
-  },
-  {
-    name: 'answer_ask',
-    description: "Record an answer Lime gave you in chat on a card's open ASK ME, as if he typed it in Camp. Camp applies it within seconds (marked via boss-chat) and routes it to the assignee exactly like a UI answer; it never changes status or closes the card. Refused when the card has no open ASK ME. Returns the question answered so you can confirm it was the right one.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string', description: 'Card id with the open ASK ME' },
-        answer: { type: 'string', description: "Lime's answer, in his words where possible" }
-      },
-      required: ['card_id', 'answer']
-    }
-  },
-  {
-    name: 'who',
-    description: 'One line on one agent: provider, model, state, open card (by id, name or prefix)',
-    inputSchema: {
-      type: 'object',
-      properties: { agent: { type: 'string', description: 'Agent id or name' } },
-      required: ['agent']
-    }
-  },
-  {
-    name: 'merge_preflight',
-    description: 'Read-only pass/fail before merge: clean trees, target fast-forwards, tests pass in the worktree, no stray files added',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        repo: { type: 'string', description: 'Target repository path' },
-        worktree: { type: 'string', description: 'Source worktree path; omit when the branch has none (preflight makes a throwaway one at the tip, links node_modules, removes it itself)' },
-        branch: { type: 'string', description: 'Source branch name' },
-        target: { type: 'string', description: 'Target branch name' },
-        testCommand: { type: 'string', description: 'Shell command run in the worktree, exit 0 passes (e.g. node --test test/foo.test.cjs)' },
-        skipTests: { type: 'boolean', description: 'Report tests as skipped instead of failed when no testCommand is given' },
-        testTimeoutSec: { type: 'number', description: 'Test timeout in seconds (default 900)' },
-        nodeSuite: { type: 'boolean', description: 'Run test/*.test.cjs detached (stdin closed, timeout kills the group); returns totals, failed names and the full-TAP path. testCommand wins' },
-        cardId: { type: 'string' },
-        nodeSuiteFiles: { type: 'array', items: { type: 'string' }, description: 'Run only these test files with the node suite (paths relative to the worktree, e.g. test/foo.test.cjs); implies nodeSuite. A name that is not an existing test/*.test.cjs file fails the check and nothing runs' }
-      },
-      required: ['repo', 'branch', 'target']
-    }
-  },
-  {
-    name: 'run_credits_card',
-    description: 'Run a card on Anthropic promo credits via the isolated Agent SDK runner (never subscription; leaves card blocked awaiting boss review)',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        cardId: { type: 'string', description: 'Card id to run' },
-        mode: { type: 'string', enum: [...CREDITS_CARD_MODES], description: 'readonly (default) or edit' },
-        model: { type: 'string', description: 'Anthropic model id (default claude-sonnet-5-5)' },
-        maxBudgetUsd: { type: 'number', description: 'Budget cap in USD (default 1.00)' },
-        maxTurns: { type: 'number', description: 'Max Agent SDK turns (default 40)' },
-        cwd: { type: 'string', description: 'Optional absolute working directory (worktree/scratch for edit mode)' }
-      },
-      required: ['cardId']
-    }
-  },
-  {
-    name: 'capture_page',
-    description: 'PNG of Camp\'s phone page rendered offscreen in Camp (no browser, token stays in Camp); returns the file path. Workers send the same body as act capture-page to harness.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        view: { type: 'string', enum: [...CAPTURE_VIEWS], description: 'phone 390x844 (default) or desktop 1440x900' },
-        route: { type: 'string', enum: [...CAPTURE_ROUTES], description: 'tab (default floor)' },
-        width: { type: 'number' },
-        height: { type: 'number' },
-        uiState: { type: 'object', description: `URL-only state, never saved: ${CAPTURE_UI_KEYS.join(', ')}` }
-      }
-    }
-  }
-];
 
 export interface ValidateQuestionResult {
   valid: boolean;
@@ -568,6 +109,7 @@ export function validateAskLimeQuestion(questionMd: string, hasMedia = false): V
     return { valid: false, error: 'The question points at media in another question; Lime sees only this one. Embed the images or video in this ask again (images / videos, or ![alt](path)).' };
   }
   // Fenced code is content, not a claim: its lines are not scanned.
+  const prose: string[] = [];
   let fence: string | null = null;
   for (const line of q.split(/\r?\n/)) {
     const run = FENCE_LINE.exec(line)?.[1];
@@ -575,10 +117,8 @@ export function validateAskLimeQuestion(questionMd: string, hasMedia = false): V
       if (run && run[0] === fence[0] && run.length >= fence.length && line.trim() === run) fence = null;
       continue;
     }
-    if (run) {
-      fence = run;
-      continue;
-    }
+    if (run) { fence = run; continue; }
+    prose.push(line.replace(/`+[^`\n]*?`+/g, ' '));
     if (LIME_CHECK_LINE.test(line) && !LIME_CHECK_REASON.test(line)) {
       return { valid: false, error: '"Only Lime can check:" needs its reason after the colon.' };
     }
@@ -586,7 +126,7 @@ export function validateAskLimeQuestion(questionMd: string, hasMedia = false): V
       return { valid: false, error: `The ask lists an unchecked gap: "${line.trim()}". Do not pass a gap to Lime; send the ask back to the worker to check it and handle the result. Only a check that Lime alone can make goes on a line starting "Only Lime can check:", with the reason.` };
     }
   }
-  return { valid: true };
+  return missingNumberedItems(prose);
 }
 
 export interface CopyAndEmbedOptions {
@@ -725,6 +265,7 @@ export interface AskLimeOptions {
   onApprove?: unknown;
   /** Typed Token cost for a merge decision; written onto the card with the ask. */
   tokens?: unknown;
+  approveAnswers?: unknown;
   /** Reads the branch tip to pin; tests inject it. */
   resolveHeadFn?: (worktree: string, branch: string) => string | null;
   outboxDir?: string;
@@ -784,11 +325,6 @@ function badAnswers(answers: unknown, questionMd: string): string | null {
   return missing.length ? `answers ${missing.join(', ')} do not appear in question_md; name each option in the question.` : null;
 }
 
-/** limeApproval is the harness's to write when Lime approves; no tool input may carry it. */
-function limeApprovalError(tokens: unknown): string | undefined {
-  return tokens && typeof tokens === 'object' && 'limeApproval' in tokens ? 'tokens.limeApproval is recorded by the harness when Lime approves the ask; leave it out.' : undefined;
-}
-
 export function askLime(opts: AskLimeOptions): AskLimeResult {
   if (!opts.cardId?.trim()) return { ok: false, error: 'card_id is required.' };
   const check = validateAskLimeQuestion(opts.questionMd, !!(opts.images?.length || opts.videos?.length));
@@ -813,6 +349,8 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
     const card = existingCard(opts.hiveRoot, opts.cardId.trim());
     if (card?.project !== 'PokeCamp') return { ok: false, error: 'tokens is the Token cost of a PokeCamp card; this card is not on file as PokeCamp.' };
   }
+  const aaErr = approveAnswersError(opts, badAnswers(opts.answers, opts.questionMd));
+  if (aaErr) return { ok: false, error: aaErr };
   let action: ApproveAction | undefined;
   if (opts.onApprove !== undefined) {
     const bad = validateApproveAction(opts.onApprove, 'input');
@@ -861,13 +399,13 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
   const patchPayload = {
     to: 'harness',
     act: 'task-patch',
-    body: { id: opts.cardId.trim(), humanQAAppend: { q, ...(secret ? { secret } : action ? {} : { answers: opts.answers }), ...(opts.tokens !== undefined ? { tokensAsk: true } : {}) }, ...(action ? { approveAction: action } : {}), ...(opts.tokens !== undefined ? { tokens: opts.tokens } : {}) }
+    body: { id: opts.cardId.trim(), humanQAAppend: { q, ...(secret ? { secret } : action && opts.approveAnswers === undefined ? {} : { answers: opts.answers }), ...(opts.approveAnswers !== undefined ? { approves: opts.approveAnswers } : {}), ...(opts.tokens !== undefined ? { tokensAsk: true } : {}) }, ...(action ? { approveAction: action } : {}), ...(opts.tokens !== undefined ? { tokens: opts.tokens } : {}) }
   };
   const outboxPath = writeOutbox(opts.outboxDir ?? defaultOutbox(opts.hiveRoot, opts.agentId), `ask-${opts.cardId}`, patchPayload, opts.writeFileFn);
   const existing = action ? undefined : existingCard(opts.hiveRoot, opts.cardId.trim());
   const notes = existing?.notes;
   const noteText = Array.isArray(notes) ? notes.join('\n') : typeof notes === 'string' ? notes : '';
-  const merged = !action && /^(?:merged [0-9a-f]{7,40} into \S+|Lime approved .*; harness (?:fast-forwarded|found) )/im.test(noteText);
+  const merged = !action && /^(?:merged [0-9a-f]{7,40} into \S+|Lime approved .*; harness (?:fast-forwarded|cherry-picked|found) )/im.test(noteText);
   const warning = merged
     ? 'already merged: this ask is post-hoc'
     : !action && inReview(existing)
@@ -901,7 +439,7 @@ export interface CreateCardOptions {
   lane?: unknown;
   approvalRequired?: unknown;
   bugFix?: unknown;
-  /** Proposal file the card comes from; never shelves the card (an old backlog proposal is refused). */
+  /** Proposal file the card comes from: the card gains its origin; never shelves it (an old backlog proposal is refused). */
   fromProposal?: string;
   /** todo or blocked; an ask makes it blocked. */
   status?: string;
@@ -958,10 +496,6 @@ function createAsk(opts: CreateCardOptions): { error?: string; ask?: { q: string
 const FENCE_ERROR = 'fence must be a list of non-empty strings.';
 const DEPENDS_ON_ERROR = 'dependsOn must be a list of existing card ids.';
 const NEEDS_ERROR = `needs must be a list of ${CARD_NEEDS.join(', ')}, or null to clear it.`;
-
-function isFence(v: unknown): v is string[] {
-  return Array.isArray(v) && v.every((g) => typeof g === 'string' && g.trim().length > 0);
-}
 
 function createBody(c: { id?: string; title: string; description?: string; project?: string; priority?: string; assignee?: string; difficulty?: string; kind?: string; kindReason?: string; fence?: unknown; needs?: unknown; steps?: unknown; tests?: unknown; lane?: unknown; dependsOn?: string[] }): Record<string, unknown> {
   const body: Record<string, unknown> = {};
@@ -1075,18 +609,10 @@ export function createCard(typed: CreateCardOptions): CreateCardResult {
   if (typeof opts.bugFix === 'boolean') body.bugFix = opts.bugFix;
   if (ask) body.humanQAAppend = ask;
   const root = opts.hiveRoot || process.env.HIVE_ROOT || '';
-  if (opts.fromProposal?.trim()) {
-    if (!root) return { ok: false, error: 'fromProposal needs the hive root, and none is set (HIVE_ROOT unset)' };
-    const when = readProposalWhen(root, opts.fromProposal.trim());
-    if (!when) return { ok: false, error: `no card proposal ${opts.fromProposal.trim()}` };
-    if (when === 'backlog') return { ok: false, error: BACKLOG_PROPOSAL_REFUSAL };
-  } else {
-    // A Boss create_card that forgot fromProposal must not turn a backlog proposal's title into a now card.
-    const now = new Date();
-    const key = proposalTitleKey(opts.title);
-    const open = openBacklogProposals(root, now).find((p) => proposalTitleKey(p.title) === key);
-    if (open) return { ok: false, error: `a backlog proposal with this title is waiting: ${open.file}. ${BACKLOG_PROPOSAL_REFUSAL}` };
-  }
+  // Card 2227: fromProposal, or an open proposal with this title, gives the card its origin; old backlog ones are refused.
+  const linked = createCardProposalFields(root, opts.fromProposal?.trim(), opts.title, BACKLOG_PROPOSAL_REFUSAL);
+  if (!linked.ok) return { ok: false, error: linked.error };
+  Object.assign(body, linked.fields);
   const createPayload = { to: 'harness', act: 'task-create', receiptId: newReceiptId(), body };
   const outboxPath = writeOutbox(opts.outboxDir ?? '', `create-${body.id ?? 'card'}`, createPayload, opts.writeFileFn);
   return { ok: true, cardId: body.id as string | undefined, createPayload, outboxPath };
@@ -1597,7 +1123,7 @@ export function floorSummary(opts: FloorOptions): FloorResult {
   }
 
   const stalled = stalledAgents({ agents: fleetAgents }, { tasks: openTasks }, liveTimings().stallAfterMs / 1000);
-  const banner = restartPendingLines(readRestartPending(hiveRoot));
+  const banner = [...restartPendingLines(readRestartPending(hiveRoot)), ...mergeOnlyLines(!!hiveRoot && readMergeOnly(hiveRoot))];
   const focus = hiveRoot ? readProjectFocus(hiveRoot) : null;
   const focusLine = focus ? [`FOCUS: ${focus} (the pool starts its cards first; prefer them when you dispatch)`, ''] : [];
   const lines: string[] = [...banner, ...(banner.length ? [''] : []), ...focusLine, 'ROSTER:'];
@@ -1694,7 +1220,8 @@ export function restartAgent(opts: { hiveRoot: string; agentId: string; args: Re
   const check = validateRestartRequest(opts.agentId, opts.args, {
     godId: typeof reg.godId === 'string' ? reg.godId : null,
     known: (id) => Object.prototype.hasOwnProperty.call(agents, id),
-    isGod: (id) => agents[id]?.isGod === true
+    isGod: (id) => agents[id]?.isGod === true,
+    isDispatcher: (id) => agents[id]?.isDispatcher === true
   });
   if (!check.ok) return { ok: false, error: check.error };
   const { agentId, reason, force } = check.request;
@@ -1711,7 +1238,8 @@ export function interruptAgent(opts: { hiveRoot: string; agentId: string; args: 
   const check = validateInterruptRequest(opts.agentId, opts.args, {
     godId: typeof reg.godId === 'string' ? reg.godId : null,
     known: (id) => Object.prototype.hasOwnProperty.call(agents, id) && agents[id]?.archived !== true,
-    isGod: (id) => agents[id]?.isGod === true
+    isGod: (id) => agents[id]?.isGod === true,
+    isDispatcher: (id) => agents[id]?.isDispatcher === true
   });
   if (!check.ok) return { ok: false, error: check.error };
   const receiptId = newReceiptId();
@@ -1848,47 +1376,6 @@ export function mcpMergeCloseout(hiveRoot: string, cardId: string | undefined): 
   };
 }
 
-/** Glob to RegExp: `**` crosses directories, `*` and `?` stay inside one path segment. */
-function globToRegExp(glob: string): RegExp {
-  let re = '';
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i];
-    if (c === '*') {
-      if (glob[i + 1] === '*') {
-        i++;
-        if (glob[i + 1] === '/') { i++; re += '(?:.*/)?'; } else re += '.*';
-      } else re += '[^/]*';
-    } else if (c === '?') re += '[^/]';
-    else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
-  }
-  return new RegExp(`^${re}$`);
-}
-
-function fenceFromCard(hiveRoot: string, cardId: string): string[] | undefined {
-  try {
-    const raw = JSON.parse(fs.readFileSync(path.join(hiveRoot, 'tasks.json'), 'utf8')) as { tasks?: Array<{ id?: string; fence?: unknown }> };
-    const card = raw.tasks?.find((t) => t.id === cardId);
-    return isFence(card?.fence) ? card.fence : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-/** Changed paths (renames and copies count both names) that match no fence glob. */
-function pathsOutsideFence(repo: string, target: string, fence: string[]): { paths: string[] } | { error: string } {
-  const diff = spawnSync('git', ['-C', repo, 'diff', '--name-status', '-M', '-z', `refs/heads/${target}...FETCH_HEAD`], { encoding: 'utf8' });
-  if (diff.status !== 0) return { error: `git diff for fence check failed: ${diff.stderr || diff.stdout}` };
-  const fields = diff.stdout.split('\0');
-  const changed: string[] = [];
-  for (let i = 0; i < fields.length && fields[i]; i++) {
-    const take = /^[RC]/.test(fields[i]) ? 2 : 1;
-    changed.push(...fields.slice(i + 1, i + 1 + take));
-    i += take;
-  }
-  const globs = normalizeClaudeConfigFence(fence, repo).map((g) => globToRegExp(g.trim()));
-  return { paths: [...new Set(changed)].filter((p) => !globs.some((g) => g.test(p))) };
-}
-
 /** Tasks from the hive ledger, or none when it is unreadable. */
 function mergeLedgerTasks(hiveRoot: string): readonly unknown[] {
   try {
@@ -1919,19 +1406,22 @@ function preflightApprovalHold(hiveRoot: string, cardId: string | undefined, rep
 }
 
 /** The refusal for a PokeCamp card whose branch adds prompt text or declares net higher without Lime's approval; null when the merge may go on. */
-function netHigherMergeHold(tasks: readonly unknown[], cardId: string, repo: string, targetRef: string, branch: string): string | null {
+function netHigherMergeHold(tasks: readonly unknown[], cardId: string, repo: string, targetRef: string, branch: string, incoming: string): string | null {
   const card = liftStaleHold(tasks.find((t) => (t as { id?: unknown } | null)?.id === cardId) as Record<string, unknown> | undefined, repo, targetRef, branch);
   // Lime's recorded approval covers the head she approved and any rebase of it (same patch ids), card 2157.
-  if (card && limeApprovalCovers(card, repo, targetRef, 'FETCH_HEAD', branch)) return null;
-  if (card && approvalHeld(card)) return approvalPendingRefusal(cardId, card) + approvalNewCommitsNote(card, repo, targetRef, 'FETCH_HEAD');
+  if (card && limeApprovalCovers(card, repo, targetRef, incoming, branch)) return null;
+  if (card && approvalHeld(card)) return approvalPendingRefusal(cardId, card) + approvalNewCommitsNote(card, repo, targetRef, incoming);
   if (!card || card.project !== 'PokeCamp' || netHigherApproved(card) || tokensHasApproval(card.tokens)) return null;
-  const measured = promptTextDelta(repo, targetRef, branch.replace(/^refs\/heads\//, ''));
-  const delta = measured ?? 0;
-  // A head that cannot render cannot keep a net the harness derived from an earlier head (card 2200).
-  const unmeasured = measured === undefined && harnessDerivedTokens(card.tokens);
-  if (delta <= 0 && !unmeasured && !declaresNetHigher(card)) return null;
+  const bare = branch.replace(/^refs\/heads\//, ''), measured = promptTextDelta(repo, targetRef, bare), delta = measured ?? 0;
+  // An unpriceable head (unrenderable or wake code) cannot keep a derived net, as handleHarnessFfMerge holds (2200, lopl96);
+  // a head that breaks prompt rendering is held under any tokens (card loei0a).
+  const derived = harnessDerivedTokens(card.tokens);
+  const unrenderable = (measured === undefined && (derived || headBreaksPromptRender(repo, targetRef, bare))) || renderBrokenByBranch(repo, targetRef, bare, measured);
+  const wakeCode = derived && !unrenderable && deriveDiffTokens(repo, targetRef, bare) === undefined;
+  if (delta <= 0 && !unrenderable && !wakeCode && !declaresNetHigher(card)) return null;
   const why = delta > 0 ? `its diff adds +${delta} characters of prompt or tool-description text`
-    : unmeasured ? 'its prompts cannot be rendered at this head, so the harness-derived Token cost is unverified' : 'its Token cost says net: higher';
+    : unrenderable ? (derived ? 'its prompts cannot be rendered at this head, so the harness-derived Token cost is unverified' : 'its prompts cannot be rendered at this head, so the Token cost cannot be verified')
+    : wakeCode ? 'its diff changes wake, mail or nudge code, so the harness-derived Token cost is unverified' : 'its Token cost says net: higher';
   return `Cannot merge ${cardId}: needs Lime's approval (ask_lime on_approve); ${why}, and the card carries no approval.`;
 }
 
@@ -1961,11 +1451,18 @@ export function resolveMergeCard(tasks: readonly unknown[], branch: string): { c
 }
 
 /** Asks Camp main to push the target (bossPush.ts checks and pushes). A write failure reports as a failed push. */
-function queueBrokerPush(outboxDir: string, repo: string, branch: string): { push: 'queued' | 'failed'; pushError?: string } {
+function queueBrokerPush(outboxDir: string, repo: string, branch: string, card?: string): { push: 'queued' | 'failed'; pushError?: string } {
   try {
-    writeOutbox(outboxDir, BOSS_PUSH_ACT, { to: 'harness', act: BOSS_PUSH_ACT, receiptId: newReceiptId(), body: { repo, branch } });
+    writeOutbox(outboxDir, BOSS_PUSH_ACT, { to: 'harness', act: BOSS_PUSH_ACT, receiptId: newReceiptId(), body: { repo, branch, ...(card ? { card } : {}) } });
     return { push: 'queued' };
   } catch (e) { return { push: 'failed', pushError: `could not queue the push for Camp: ${e instanceof Error ? e.message : String(e)}` }; }
+}
+
+/** The commits of limit..head whose patch is not on upstream (git cherry's "+" lines); null when git cannot tell. */
+function patchesNotIn(repo: string, upstream: string, head: string, limit: string): string[] | null {
+  const res = spawnSync('git', ['-C', repo, 'cherry', upstream, head, limit], { encoding: 'utf8' });
+  if (res.status !== 0) return null;
+  return res.stdout.split('\n').filter((l) => l.startsWith('+ ')).map((l) => l.slice(2).trim());
 }
 
 export function mergeBranch(opts: MergeOptions): MergeResult {
@@ -1993,110 +1490,137 @@ export function mergeBranch(opts: MergeOptions): MergeResult {
   // Full ref names: a bare name that also matches a tag or remote ref fetches the wrong commit.
   const branchRef = opts.branch.startsWith('refs/') ? opts.branch : `refs/heads/${opts.branch}`;
   const { ref: targetRef, branch: targetBranch } = resolveTargetRef(opts.target);
-  const fetchRes = runThroughWorktreeRace(() => spawnSync('git', ['-C', opts.repo, 'fetch', opts.worktree || '.', branchRef], { encoding: 'utf8' }));
-  if (fetchRes.status !== 0) {
-    return { ok: false, error: `git fetch failed: ${fetchRes.stderr || fetchRes.stdout}` };
-  }
+  // Card 784: the fetch lands in a ref of this call's own. The gate fetches into the shared FETCH_HEAD of the same repo, and a merge
+  // that read FETCH_HEAD after it picked another card's commit and reported it as its own.
+  const incoming = `refs/camp-merge/${process.pid}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+  type Landed = { landed: true; mode: 'fast-forward' | 'cherry-pick'; tip: string; newHead: string; alreadyPresent: string[] };
 
-  // 2b. A PokeCamp card needs Lime's approval before a net-higher change merges, whoever runs the merge (card 2074).
-  const hold = linkCardId && opts.hiveRoot ? netHigherMergeHold(mergeLedgerTasks(opts.hiveRoot), linkCardId, opts.repo, targetRef, opts.branch) : null;
-  if (hold) return { ok: false, error: hold };
-
-  // 3. Check which paths are touched by incoming commits
-  const logRes = spawnSync('git', ['-C', opts.repo, 'log', `${targetRef}..FETCH_HEAD`, '--name-only', '--format='], { encoding: 'utf8' });
-  if (logRes.status === 0) {
-    const touchedPaths = logRes.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
-    const conflicting = touchedPaths.filter((p) => dirtyPaths.includes(p));
-    if (conflicting.length > 0) {
-      return { ok: false, error: `Cannot merge: incoming commits touch dirty files in target tree: ${conflicting.join(', ')}` };
+  const land = (): MergeResult | Landed => {
+    const fetchRes = runThroughWorktreeRace(() => spawnSync('git', ['-C', opts.repo, 'fetch', '--no-write-fetch-head', opts.worktree || '.', `+${branchRef}:${incoming}`], { encoding: 'utf8' }));
+    if (fetchRes.status !== 0) {
+      return { ok: false, error: `git fetch failed: ${fetchRes.stderr || fetchRes.stdout}` };
     }
-  }
 
-  // 3b. Fence: refuse changes outside the allowed globs
-  const fence = opts.fence ?? (opts.cardId && opts.hiveRoot ? fenceFromCard(opts.hiveRoot, opts.cardId) : undefined);
-  if (fence && !opts.allowOutsideFence) {
-    const outside = pathsOutsideFence(opts.repo, opts.target, fence);
-    if ('error' in outside) return { ok: false, error: outside.error };
-    if (outside.paths.length > 0) {
-      return { ok: false, error: `Cannot merge: changed paths outside fence: ${outside.paths.join(', ')}`, offendingPaths: outside.paths };
-    }
-  }
+    // 2b. A PokeCamp card needs Lime's approval before a net-higher change merges, whoever runs the merge (card 2074).
+    const hold = linkCardId && opts.hiveRoot ? netHigherMergeHold(mergeLedgerTasks(opts.hiveRoot), linkCardId, opts.repo, targetRef, opts.branch, incoming) : null;
+    if (hold) return { ok: false, error: hold };
 
-  const tip = spawnSync('git', ['-C', opts.repo, 'rev-parse', 'FETCH_HEAD^{commit}'], { encoding: 'utf8' }).stdout.trim();
-  const startRes = spawnSync('git', ['-C', opts.repo, 'rev-parse', '--verify', `${targetRef}^{commit}`], { encoding: 'utf8' });
-  if (startRes.status !== 0) return { ok: false, error: `Target branch ${opts.target} not found: ${(startRes.stderr || startRes.stdout).trim()}` };
-  const start = startRes.stdout.trim();
-
-  const checkout = spawnSync('git', ['-C', opts.repo, 'switch', targetBranch], { encoding: 'utf8' });
-  if (checkout.status !== 0) {
-    return { ok: false, error: `git checkout ${opts.target} failed, nothing was merged: ${(checkout.stderr || checkout.stdout).trim()}` };
-  }
-  // From here on every failure goes through fail(), which puts the target back where it started.
-  const fail = (why: string, extra: Partial<MergeResult> = {}): MergeResult => {
-    const reset = spawnSync('git', ['-C', opts.repo, 'reset', '--keep', start], { encoding: 'utf8' });
-    const restored = reset.status === 0
-      ? `target ${opts.target} restored to ${start.slice(0, 12)}`
-      : `target ${opts.target} could NOT be restored to ${start.slice(0, 12)} and is half-merged: ${(reset.stderr || reset.stdout).trim()}`;
-    return { ok: false, error: `${why}; ${restored}`, ...extra };
-  };
-  const finish = (mode: 'fast-forward' | 'cherry-pick'): MergeResult => {
-    const newHead = spawnSync('git', ['-C', opts.repo, 'rev-parse', `${targetRef}^{commit}`], { encoding: 'utf8' }).stdout.trim();
-    const holdsTip = spawnSync('git', ['-C', opts.repo, 'merge-base', '--is-ancestor', tip, targetRef]).status === 0;
-    // A fast-forward must leave the branch head under the target (a cherry-pick rewrites shas, so it cannot be checked this way).
-    if (!tip || (mode === 'fast-forward' && !holdsTip)) return fail(`Merge reported success but ${targetRef} (${newHead.slice(0, 12)}) does not contain the branch head ${tip.slice(0, 12)}`);
-    const pushed: { push: NonNullable<MergeResult['push']>; pushError?: string } = opts.brokerPush && opts.outboxDir
-      ? queueBrokerPush(opts.outboxDir, opts.repo, opts.target)
-      : pushTarget(opts.repo, opts.target);
-    // Card 2232: a failed push keeps the merge (nothing is forced or rewound); Camp files the ASK ME and the result says so.
-    let askError: string | undefined;
-    if (pushed.push === 'failed' && linkCardId && opts.hiveRoot && opts.outboxDir) {
-      const asked = askLime({ hiveRoot: opts.hiveRoot, agentId: 'harness', cardId: linkCardId, kind: 'decision', answers: ['Pushed', 'Leave local'], outboxDir: opts.outboxDir, questionMd: `**Camp merged ${tip.slice(0, 8)} into ${opts.target} but the push failed; was it pushed?**\n\nThe merge came from the merge tool (card ${linkCardId}) and sits local only.\n\nPush error:\n\n${(pushed.pushError ?? '').slice(0, 300)}\n\nNothing was forced. Answer "Pushed" once pushed, or "Leave local".` });
-      if (!asked.ok) askError = asked.error;
-    } else if (pushed.push === 'failed') {
-      // No card, hive root or outbox to file the ASK ME through: say so, never a silent unpushed success.
-      askError = `push failed and no ASK ME could be filed (missing ${[!linkCardId && 'card', !opts.hiveRoot && 'hiveRoot', !opts.outboxDir && 'outboxDir'].filter(Boolean).join(', ')}); ${opts.target} is local only`;
-    }
-    if (linkCardId && opts.outboxDir) {
-      // The typed merge link: the harness folds it into the card's merges[] so the close can find the merge-review findings.
-      try { writeOutbox(opts.outboxDir, `merge-link-${linkCardId}`, { to: 'harness', act: 'task-patch', body: mergeLinkPatch(linkCardId, { sha: tip, repo: opts.repo, target: opts.target }) }); } catch { /* the close then has no link and refuses nothing it cannot see */ }
-    }
-    if (linkCardId && opts.outboxDir && newHead && newHead !== tip) {
-      // A cherry-pick lands a new sha: link it too, so the close finds the merge on the target.
-      try { writeOutbox(opts.outboxDir, `merge-link-landed-${linkCardId}`, { to: 'harness', act: 'task-patch', body: mergeLinkPatch(linkCardId, { sha: newHead, repo: opts.repo, target: opts.target }) }); } catch { /* the source link above still stands */ }
-    }
-    return { ok: true, newHead, mode, ...pushed, ...(askError ? { askError } : {}), ...closeoutAfterMerge(opts, tip), ...(linkCardId ? { card: linkCardId } : { cardNote: linked.note }) };
-  };
-
-  // 4. Fast-forward when the target has not moved
-  const ffCheck = spawnSync('git', ['-C', opts.repo, 'merge-base', '--is-ancestor', start, 'FETCH_HEAD']);
-  if (ffCheck.status === 0) {
-    const mergeRes = spawnSync('git', ['-C', opts.repo, 'merge', '--ff-only', 'FETCH_HEAD'], { encoding: 'utf8' });
-    if (mergeRes.status !== 0) return fail(`Fast-forward merge failed: ${(mergeRes.stderr || mergeRes.stdout).trim()}`);
-    return finish('fast-forward');
-  }
-
-  // 5. Target moved: cherry-pick commits onto target
-  const revsRes = spawnSync('git', ['-C', opts.repo, 'log', '--reverse', '--format=%H', `${start}..FETCH_HEAD`], { encoding: 'utf8' });
-  if (revsRes.status !== 0) return fail(`git log of incoming commits failed: ${(revsRes.stderr || revsRes.stdout).trim()}`);
-  const commits = revsRes.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
-  const alreadyPresent: string[] = [];
-  for (const sha of commits) {
-    const cpRes = spawnSync('git', ['-C', opts.repo, 'cherry-pick', sha], { encoding: 'utf8' });
-    if (cpRes.status !== 0) {
-      // Empty after the pick: the target already holds this change under another sha. Skip it and say so.
-      const pending = spawnSync('git', ['-C', opts.repo, 'rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD'], { encoding: 'utf8' }).status === 0;
-      const noStaged = spawnSync('git', ['-C', opts.repo, 'diff', '--cached', '--quiet'], { encoding: 'utf8' }).status === 0;
-      const noUnmerged = spawnSync('git', ['-C', opts.repo, 'ls-files', '--unmerged'], { encoding: 'utf8' }).stdout.trim() === '';
-      if (pending && noStaged && noUnmerged && spawnSync('git', ['-C', opts.repo, 'cherry-pick', '--skip'], { encoding: 'utf8' }).status === 0) {
-        alreadyPresent.push(sha);
-        continue;
+    // 3. Check which paths are touched by incoming commits
+    const logRes = spawnSync('git', ['-C', opts.repo, 'log', `${targetRef}..${incoming}`, '--name-only', '--format='], { encoding: 'utf8' });
+    if (logRes.status === 0) {
+      const touchedPaths = logRes.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+      const conflicting = touchedPaths.filter((p) => dirtyPaths.includes(p));
+      if (conflicting.length > 0) {
+        return { ok: false, error: `Cannot merge: incoming commits touch dirty files in target tree: ${conflicting.join(', ')}` };
       }
-      spawnSync('git', ['-C', opts.repo, 'cherry-pick', '--abort'], { encoding: 'utf8' });
-      return fail(`Cherry-pick failed on ${sha}: ${(cpRes.stderr || cpRes.stdout).trim()}`);
     }
+
+    // 3b. Fence: refuse changes outside the allowed globs
+    const fence = opts.fence ?? (opts.cardId && opts.hiveRoot ? fenceFromCard(opts.hiveRoot, opts.cardId) : undefined);
+    if (fence && !opts.allowOutsideFence) {
+      const outside = pathsOutsideFence(opts.repo, opts.target, fence, incoming);
+      if ('error' in outside) return { ok: false, error: outside.error };
+      if (outside.paths.length > 0) {
+        return { ok: false, error: `Cannot merge: changed paths outside fence: ${outside.paths.join(', ')}`, offendingPaths: outside.paths };
+      }
+    }
+
+    const tip = spawnSync('git', ['-C', opts.repo, 'rev-parse', `${incoming}^{commit}`], { encoding: 'utf8' }).stdout.trim();
+    const startRes = spawnSync('git', ['-C', opts.repo, 'rev-parse', '--verify', `${targetRef}^{commit}`], { encoding: 'utf8' });
+    if (startRes.status !== 0) return { ok: false, error: `Target branch ${opts.target} not found: ${(startRes.stderr || startRes.stdout).trim()}` };
+    const start = startRes.stdout.trim();
+
+    const checkout = spawnSync('git', ['-C', opts.repo, 'switch', targetBranch], { encoding: 'utf8' });
+    if (checkout.status !== 0) {
+      return { ok: false, error: `git checkout ${opts.target} failed, nothing was merged: ${(checkout.stderr || checkout.stdout).trim()}` };
+    }
+    // From here on every failure goes through fail(), which puts the target back where it started.
+    const fail = (why: string, extra: Partial<MergeResult> = {}): MergeResult => {
+      const reset = spawnSync('git', ['-C', opts.repo, 'reset', '--keep', start], { encoding: 'utf8' });
+      const restored = reset.status === 0
+        ? `target ${opts.target} restored to ${start.slice(0, 12)}`
+        : `target ${opts.target} could NOT be restored to ${start.slice(0, 12)} and is half-merged: ${(reset.stderr || reset.stdout).trim()}`;
+      return { ok: false, error: `${why}; ${restored}`, ...extra };
+    };
+
+    const verify = (mode: 'fast-forward' | 'cherry-pick', alreadyPresent: string[]): MergeResult | Landed => {
+      const newHead = spawnSync('git', ['-C', opts.repo, 'rev-parse', `${targetRef}^{commit}`], { encoding: 'utf8' }).stdout.trim();
+      const holdsTip = spawnSync('git', ['-C', opts.repo, 'merge-base', '--is-ancestor', tip, targetRef]).status === 0;
+      // A fast-forward must leave the branch head under the target (a cherry-pick rewrites shas, so the patch ids are checked below).
+      if (!tip || (mode === 'fast-forward' && !holdsTip)) return fail(`Merge reported success but ${targetRef} (${newHead.slice(0, 12)}) does not contain the branch head ${tip.slice(0, 12)}`);
+      // Card 784: ok only when every commit of the branch is on the target, by patch id, and the target still grows from where it started.
+      const unmoved = spawnSync('git', ['-C', opts.repo, 'merge-base', '--is-ancestor', start, newHead]).status === 0;
+      const missing = patchesNotIn(opts.repo, newHead, tip, start);
+      if (unmoved && missing && !missing.length) return { landed: true, mode, tip, newHead, alreadyPresent };
+      const why = !unmoved
+        ? `${opts.target} moved to ${newHead.slice(0, 12)}, which no longer holds its start ${start.slice(0, 12)}`
+        : missing ? `${opts.target} (${newHead.slice(0, 12)}) lacks ${missing.length} commit(s) of ${opts.branch}: ${missing.map((s) => s.slice(0, 12)).join(', ')}`
+          : `could not compare the patch ids of ${opts.branch} with ${opts.target}`;
+      // Rewinding is safe only when every commit since the start is this branch's; another merge's commit is never thrown away.
+      const foreign = unmoved ? patchesNotIn(opts.repo, tip, newHead, start) : null;
+      if (foreign && !foreign.length) return fail(`Merge not verified: ${why}`);
+      return { ok: false, error: `Merge not verified: ${why}; ${opts.target} left at ${newHead.slice(0, 12)} because it holds commits that are not this branch's (${(foreign ?? []).map((s) => s.slice(0, 12)).join(', ') || 'unreadable'})` };
+    };
+
+    // 4. Fast-forward when the target has not moved
+    const ffCheck = spawnSync('git', ['-C', opts.repo, 'merge-base', '--is-ancestor', start, incoming]);
+    if (ffCheck.status === 0) {
+      const mergeRes = spawnSync('git', ['-C', opts.repo, 'merge', '--ff-only', incoming], { encoding: 'utf8' });
+      if (mergeRes.status !== 0) return fail(`Fast-forward merge failed: ${(mergeRes.stderr || mergeRes.stdout).trim()}`);
+      return verify('fast-forward', []);
+    }
+
+    // 5. Target moved: cherry-pick commits onto target
+    const revsRes = spawnSync('git', ['-C', opts.repo, 'log', '--reverse', '--format=%H', `${start}..${incoming}`], { encoding: 'utf8' });
+    if (revsRes.status !== 0) return fail(`git log of incoming commits failed: ${(revsRes.stderr || revsRes.stdout).trim()}`);
+    const commits = revsRes.stdout.split('\n').map((s) => s.trim()).filter(Boolean);
+    const alreadyPresent: string[] = [];
+    for (const sha of commits) {
+      const cpRes = spawnSync('git', ['-C', opts.repo, 'cherry-pick', sha], { encoding: 'utf8' });
+      if (cpRes.status !== 0) {
+        // Empty after the pick: the target already holds this change under another sha. Skip it and say so.
+        const pending = spawnSync('git', ['-C', opts.repo, 'rev-parse', '-q', '--verify', 'CHERRY_PICK_HEAD'], { encoding: 'utf8' }).status === 0;
+        const noStaged = spawnSync('git', ['-C', opts.repo, 'diff', '--cached', '--quiet'], { encoding: 'utf8' }).status === 0;
+        const noUnmerged = spawnSync('git', ['-C', opts.repo, 'ls-files', '--unmerged'], { encoding: 'utf8' }).stdout.trim() === '';
+        if (pending && noStaged && noUnmerged && spawnSync('git', ['-C', opts.repo, 'cherry-pick', '--skip'], { encoding: 'utf8' }).status === 0) {
+          alreadyPresent.push(sha);
+          continue;
+        }
+        spawnSync('git', ['-C', opts.repo, 'cherry-pick', '--abort'], { encoding: 'utf8' });
+        return fail(`Cherry-pick failed on ${sha}: ${(cpRes.stderr || cpRes.stdout).trim()}`);
+      }
+    }
+    return verify('cherry-pick', alreadyPresent);
+  };
+
+  // Card 784: one merge at a time per repo; the gate's fast-forward takes the same lock.
+  const locked = withRepoMergeLock(opts.repo, `merge tool: ${opts.branch} -> ${opts.target}`, () => {
+    try { return land(); } finally { spawnSync('git', ['-C', opts.repo, 'update-ref', '-d', incoming], { encoding: 'utf8' }); }
+  });
+  if (!locked.ok) return { ok: false, error: locked.error };
+  if (!('landed' in locked.value)) return locked.value;
+  const { mode, tip, newHead, alreadyPresent } = locked.value;
+  const pushed: { push: NonNullable<MergeResult['push']>; pushError?: string } = opts.brokerPush && opts.outboxDir
+    ? queueBrokerPush(opts.outboxDir, opts.repo, opts.target, linkCardId)
+    : pushTarget(opts.repo, opts.target);
+  // Card 2232: a failed push keeps the merge (nothing is forced or rewound); Camp files the ASK ME and the result says so.
+  let askError: string | undefined;
+  if (pushed.push === 'failed' && linkCardId && opts.hiveRoot && opts.outboxDir) {
+    const asked = askLime({ hiveRoot: opts.hiveRoot, agentId: 'harness', cardId: linkCardId, kind: 'decision', answers: ['Pushed', 'Leave local'], outboxDir: opts.outboxDir, questionMd: `**Camp merged ${tip.slice(0, 8)} into ${opts.target} but the push failed; was it pushed?**\n\nThe merge came from the merge tool (card ${linkCardId}) and sits local only.\n\nPush error:\n\n${(pushed.pushError ?? '').slice(0, 300)}\n\nNothing was forced. Answer "Pushed" once pushed, or "Leave local".` });
+    if (!asked.ok) askError = asked.error;
+  } else if (pushed.push === 'failed') {
+    // No card, hive root or outbox to file the ASK ME through: say so, never a silent unpushed success.
+    askError = `push failed and no ASK ME could be filed (missing ${[!linkCardId && 'card', !opts.hiveRoot && 'hiveRoot', !opts.outboxDir && 'outboxDir'].filter(Boolean).join(', ')}); ${opts.target} is local only`;
   }
-  const done = finish('cherry-pick');
-  return done.ok && alreadyPresent.length ? { ...done, alreadyPresent } : done;
+  if (linkCardId && opts.outboxDir) {
+    // The typed merge link: the harness folds it into the card's merges[] so the close can find the merge-review findings.
+    try { writeOutbox(opts.outboxDir, `merge-link-${linkCardId}`, { to: 'harness', act: 'task-patch', body: mergeLinkPatch(linkCardId, { sha: tip, repo: opts.repo, target: opts.target }) }); } catch { /* the close then has no link and refuses nothing it cannot see */ }
+  }
+  if (linkCardId && opts.outboxDir && newHead && newHead !== tip) {
+    // A cherry-pick lands a new sha: link it too, so the close finds the merge on the target.
+    try { writeOutbox(opts.outboxDir, `merge-link-landed-${linkCardId}`, { to: 'harness', act: 'task-patch', body: mergeLinkPatch(linkCardId, { sha: newHead, repo: opts.repo, target: opts.target }) }); } catch { /* the source link above still stands */ }
+  }
+  return { ok: true, newHead, mode, ...(alreadyPresent.length ? { alreadyPresent } : {}), ...pushed, ...(askError ? { askError } : {}), ...closeoutAfterMerge(opts, tip), ...(linkCardId ? { card: linkCardId } : { cardNote: linked.note }) };
 }
 
 export const merge = mergeBranch;
@@ -2149,7 +1673,7 @@ export function handleCampMcpCall(
           images: Array.isArray(args.images) ? args.images.filter((i): i is string => typeof i === 'string') : undefined,
           videos: Array.isArray(args.videos) ? args.videos.filter((i): i is string => typeof i === 'string') : undefined,
           onApprove: args.on_approve === null ? undefined : args.on_approve,
-          tokens: args.tokens,
+          tokens: args.tokens, approveAnswers: args.approve_answers,
           outboxDir
         }));
       case 'create_card': {
@@ -2293,6 +1817,7 @@ export function handleCampMcpCall(
         return reply(unarchiveAgent({ hiveRoot: context.hiveRoot, agentId: context.agentId, args, outboxDir }));
       case 'clear_pin':
         return reply(clearPin({ hiveRoot: context.hiveRoot, agentId: context.agentId, args, outboxDir }));
+      case 'friction_handled': { const r = frictionHandledRequest(context.agentId, readJsonFile(path.join(context.hiveRoot, 'registry.json'))?.godId, args); return reply(r.payload ? { ok: true, queued: writeOutbox(outboxDir, 'friction-handled', r.payload) } as { ok: boolean } : { ok: false, error: r.error }); }
       case 'capture_page': {
         const check = validateCapturePageRequest(args);
         if (!check.ok) return reply({ ok: false, error: check.error });
@@ -2320,7 +1845,7 @@ export function handleCampMcpCall(
       case 'set_focus':
         return reply(setFocus({ hiveRoot: context.hiveRoot, agentId: context.agentId, args }));
       case 'answer_ask': {
-        const r = writeAskAnswer(context.hiveRoot, { cardId: args.card_id, answer: args.answer }, context.agentId, new Date(), BOSS_CHAT_VIA);
+        const r = writeAskAnswer(context.hiveRoot, { cardId: args.card_id, answer: args.answer }, context.agentId, new Date(), args.recorded === true ? BOSS_RECORDED_VIA : BOSS_CHAT_VIA);
         return r.ok
           ? { content: [{ type: 'text', text: `Answer queued for card ${r.cardId}. Question answered: ${r.question}\nCamp records it on the card and routes it to the assignee within seconds.` }] }
           : reply(r);

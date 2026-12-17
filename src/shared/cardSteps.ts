@@ -57,10 +57,10 @@ export function isCoverageCard(card: StepsCard): boolean {
 
 const isStepList = (v: unknown): v is CardStep[] => stepsError(v) === undefined;
 
-/** Whether the card has a tests step by default: `tests` when set, else on for code (and an unset kind), off for any other kind. */
+/** Whether the card has a tests step by default: `tests` when set, else off in the small lane, else on for code (and an unset kind), off for any other kind. */
 export function wantsTests(card: StepsCard): boolean {
-  if (card.lane === 'small') return false;
   if (typeof card.tests === 'boolean') return card.tests;
+  if (card.lane === 'small') return false;
   return !isWorkKind(card.kind) || card.kind === 'code';
 }
 

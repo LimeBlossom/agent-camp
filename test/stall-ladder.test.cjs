@@ -106,13 +106,13 @@ test('beat: the Boss mail (escalate) arrives only after nudge, restart and relea
   const l = ladder();
   const calls = [];
   const row = rowFor(calls);
-  runStallLadderBeat(watch, l, T0, [row]); // the watch times its 10 minute window from here
+  runStallLadderBeat(watch, l, T0, [row], { held: false }); // the watch times its 10 minute window from here
   assert.deepEqual(calls, []);
-  runStallLadderBeat(watch, l, T0 + RUNG, [row]);
-  runStallLadderBeat(watch, l, T0 + 2 * RUNG, [row]);
-  runStallLadderBeat(watch, l, T0 + 3 * RUNG, [row]);
+  runStallLadderBeat(watch, l, T0 + RUNG, [row], { held: false });
+  runStallLadderBeat(watch, l, T0 + 2 * RUNG, [row], { held: false });
+  runStallLadderBeat(watch, l, T0 + 3 * RUNG, [row], { held: false });
   assert.deepEqual(calls, ['nudge', 'restart', 'release:a']);
-  runStallLadderBeat(watch, l, T0 + 4 * RUNG, [row]);
+  runStallLadderBeat(watch, l, T0 + 4 * RUNG, [row], { held: false });
   assert.deepEqual(calls, ['nudge', 'restart', 'release:a', 'escalate']);
 });
 
@@ -121,8 +121,8 @@ test('beat: a healthy stream (no reason) acts on nothing', () => {
   const l = ladder();
   const calls = [];
   const row = rowFor(calls, { reason: () => undefined });
-  runStallLadderBeat(watch, l, T0, [row]);
-  runStallLadderBeat(watch, l, T0 + 3 * RUNG, [row]);
+  runStallLadderBeat(watch, l, T0, [row], { held: false });
+  runStallLadderBeat(watch, l, T0 + 3 * RUNG, [row], { held: false });
   assert.deepEqual(calls, []);
 });
 
@@ -131,9 +131,9 @@ test('beat: no pending work clears the ladder mid-climb', () => {
   const l = ladder();
   const calls = [];
   const row = rowFor(calls);
-  runStallLadderBeat(watch, l, T0, [row]);
-  runStallLadderBeat(watch, l, T0 + RUNG, [row]);
-  runStallLadderBeat(watch, l, T0 + RUNG + 1, [rowFor(calls, { pending: null })]);
+  runStallLadderBeat(watch, l, T0, [row], { held: false });
+  runStallLadderBeat(watch, l, T0 + RUNG, [row], { held: false });
+  runStallLadderBeat(watch, l, T0 + RUNG + 1, [rowFor(calls, { pending: null })], { held: false });
   assert.equal(l.state('w'), 'ok');
   assert.deepEqual(calls, ['nudge']);
 });
@@ -153,23 +153,23 @@ test('beat: fresh session.atMs after restart does not reset the ladder; real wor
       escalate: () => calls.push('escalate')
     }
   });
-  runStallLadderBeat(watch, l, T0, [makeRow()]);
-  runStallLadderBeat(watch, l, T0 + RUNG, [makeRow()]);
-  runStallLadderBeat(watch, l, T0 + 2 * RUNG, [makeRow()]);
+  runStallLadderBeat(watch, l, T0, [makeRow()], { held: false });
+  runStallLadderBeat(watch, l, T0 + RUNG, [makeRow()], { held: false });
+  runStallLadderBeat(watch, l, T0 + 2 * RUNG, [makeRow()], { held: false });
   assert.deepEqual(calls, ['nudge', 'restart']);
   assert.equal(l.state('w'), 'restarted');
   // Next beat sees the new session.atMs, which must not clear the episode.
-  runStallLadderBeat(watch, l, T0 + 2 * RUNG + 5_000, [makeRow()]);
+  runStallLadderBeat(watch, l, T0 + 2 * RUNG + 5_000, [makeRow()], { held: false });
   assert.equal(l.state('w'), 'restarted');
   // Without real workActivity, release and escalate are reached on schedule.
-  runStallLadderBeat(watch, l, T0 + 3 * RUNG, [makeRow()]);
-  runStallLadderBeat(watch, l, T0 + 4 * RUNG, [makeRow()]);
+  runStallLadderBeat(watch, l, T0 + 3 * RUNG, [makeRow()], { held: false });
+  runStallLadderBeat(watch, l, T0 + 4 * RUNG, [makeRow()], { held: false });
   assert.deepEqual(calls, ['nudge', 'restart', 'release:a', 'escalate']);
   assert.equal(l.state('w'), 'escalated');
 
   // Real workActivity above the episode baseline clears the ladder immediately on the next beat.
   workActivity = T0 + 4 * RUNG + 1;
-  runStallLadderBeat(watch, l, T0 + 4 * RUNG + 2, [makeRow()]);
+  runStallLadderBeat(watch, l, T0 + 4 * RUNG + 2, [makeRow()], { held: false });
   assert.equal(l.state('w'), 'ok');
 });
 
@@ -267,11 +267,11 @@ test('RestartPending routes fire failure to fileFailure instead of mailBoss when
     log: () => {}
   });
   const idle = { working: [], inToolCall: [], maintenance: [] };
-  sw.set('boss', [], idle);
+  sw.set('boss', [], idle, 'shutdown');
   assert.equal(sw.state(), null);
   assert.equal(mailed.length, 0);
   assert.equal(filed.length, 1);
-  assert.equal(filed[0].s, 'Camp restart did not start');
+  assert.equal(filed[0].s, 'Camp shutdown did not start');
   assert.match(filed[0].b, /preflight failed/);
   fs.rmSync(dir, { recursive: true, force: true });
 });
@@ -291,13 +291,13 @@ test('beat: a restart skipped for no god id logs once, never a restart row, and 
       escalate: () => calls.push('escalate')
     }
   };
-  runStallLadderBeat(w, l, T0, [row]);
-  runStallLadderBeat(w, l, T0 + 2, [row]);
-  for (let i = 1; i <= 5; i++) runStallLadderBeat(w, l, T0 + RUNG + 3 + i * 1000, [row]);
+  runStallLadderBeat(w, l, T0, [row], { held: false });
+  runStallLadderBeat(w, l, T0 + 2, [row], { held: false });
+  for (let i = 1; i <= 5; i++) runStallLadderBeat(w, l, T0 + RUNG + 3 + i * 1000, [row], { held: false });
   assert.deepEqual(logs, ['restart-skipped']);
   assert.equal(l.state('w'), 'restarted');
-  runStallLadderBeat(w, l, T0 + 2 * RUNG + 10_000, [row]);
-  runStallLadderBeat(w, l, T0 + 3 * RUNG + 20_000, [row]);
+  runStallLadderBeat(w, l, T0 + 2 * RUNG + 10_000, [row], { held: false });
+  runStallLadderBeat(w, l, T0 + 3 * RUNG + 20_000, [row], { held: false });
   assert.deepEqual(calls, ['nudge', 'release', 'escalate']);
   assert.deepEqual(logs, ['restart-skipped']);
 });
@@ -328,8 +328,12 @@ test('appendCardNote keeps a string note above the new one', () => {
   assert.deepEqual(noteOf([{ id: 'c1', notes: 'old' }], 'c1'), [{ pid: 'c1', patch: { notes: 'old\nN' } }]);
 });
 
-test('appendCardNote joins a list of notes with newlines', () => {
-  assert.deepEqual(noteOf([{ id: 'c1', notes: ['a', 'b'] }], 'c1'), [{ pid: 'c1', patch: { notes: 'a\nb\nN' } }]);
+test('appendCardNote keeps a list of notes a list and adds the line as an entry', () => {
+  assert.deepEqual(noteOf([{ id: 'c1', notes: ['a', 'b'] }], 'c1'), [{ pid: 'c1', patch: { notes: ['a', 'b', 'N'] } }]);
+});
+
+test('appendCardNote leaves a notes field of another shape alone', () => {
+  assert.deepEqual(noteOf([{ id: 'c1', notes: { x: 1 } }], 'c1'), []);
 });
 
 test('appendCardNote on a card with no notes writes the note alone', () => {

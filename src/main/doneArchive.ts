@@ -23,8 +23,6 @@ const WAIT_MARK = '.wait.';
  *  that died (SIGKILL skips the finally) whose pid may since have been reused by a long-lived process. */
 const WAIT_TOUCH_MS = 200;
 const WAIT_STALE_MS = 5_000;
-/** A takeover guard older than this was left by a taker that died. */
-const GUARD_STALE_MS = 5_000;
 const READ_CHUNK = 1 << 20;
 const NEWLINE = 0x0a;
 
@@ -39,68 +37,90 @@ function pidAlive(pid: unknown): boolean {
   try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
 }
 
+const RECLAIM_SUFFIX = '.reclaim';
+/** A reclaim guard older than this was left by a crashed reclaimer. */
+const RECLAIM_STALE_MS = 2_000;
+
+/** Create a file with its content already in it, so a contender never reads a half-written one. */
+function createFile(key: string, content: string): boolean {
+  const tmp = `${key}.${process.pid}.${Math.random().toString(36).slice(2)}.tmp`;
+  fs.writeFileSync(tmp, content);
+  try { fs.linkSync(tmp, key); return true; } catch (e) {
+    const code = (e as NodeJS.ErrnoException).code;
+    if (code === 'EEXIST') return false;
+    if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'ENOSYS' && code !== 'EOPNOTSUPP' && code !== 'EXDEV') throw e;
+    // No hard links here (FAT/exFAT, some FUSE/network mounts): exclusive create instead. A reader may see it
+    // half-written; the PARTIAL_LOCK_GRACE_MS rule in ownerAlive treats a young unreadable lock as live.
+    try { fs.writeFileSync(key, content, { flag: 'wx' }); return true; } catch (e2) {
+      if ((e2 as NodeJS.ErrnoException).code !== 'EEXIST') throw e2;
+      return false;
+    }
+  } finally { try { fs.unlinkSync(tmp); } catch { /* gone */ } }
+}
+
+const createLock = (key: string): boolean => createFile(key, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }));
+
+/** Identity of the file at p: its inode and content, or null when absent. Two reads that match saw the same file. */
+function fingerprint(p: string): string | null {
+  try { return `${fs.statSync(p).ino}:${fs.readFileSync(p, 'utf8')}`; } catch { return null; }
+}
+
+/** Delete p only if it is still the file whose fingerprint is `seen`. It is renamed to a name only we know, checked,
+ * then deleted; a different file caught by the rename is linked straight back, so no contender's live lock or guard
+ * is deleted on the strength of an earlier read. */
+function removeIfSame(p: string, seen: string | null): void {
+  if (seen === null) return;
+  const mine = `${p}.${process.pid}.${Math.random().toString(36).slice(2)}.rm`;
+  try { fs.renameSync(p, mine); } catch { return; }
+  try {
+    if (fingerprint(mine) === seen) return;
+    try { fs.linkSync(mine, p); } catch { /* a newer file already took the name */ }
+  } finally { try { fs.unlinkSync(mine); } catch { /* gone */ } }
+}
+
+/** Liveness of the lock whose fingerprint is `seen` (null: gone). Unparsable content is a half-written legacy lock: live while young. */
+function ownerAlive(key: string, seen: string | null): boolean | 'gone' {
+  if (seen === null) return 'gone';
+  try { return pidAlive((JSON.parse(seen.slice(seen.indexOf(':') + 1)) as { pid?: unknown }).pid); } catch {
+    try { return Date.now() - fs.statSync(key).mtimeMs < PARTIAL_LOCK_GRACE_MS; } catch { return 'gone'; }
+  }
+}
+
+/** Remove a dead holder's lock. One reclaimer at a time; the lock and the guard are only ever deleted through
+ * removeIfSame against what this process read, and liveness is judged from that same read, so a stale view cannot
+ * delete a live lock or another's live guard. */
+function reclaimStale(key: string): void {
+  const guard = key + RECLAIM_SUFFIX;
+  if (!createFile(guard, JSON.stringify({ pid: process.pid, t: Math.random() }))) {
+    try { if (Date.now() - fs.statSync(guard).mtimeMs > RECLAIM_STALE_MS) removeIfSame(guard, fingerprint(guard)); } catch { /* raced */ }
+    return;
+  }
+  const myGuard = fingerprint(guard);
+  try {
+    const seen = fingerprint(key);
+    if (ownerAlive(key, seen) === false) removeIfSame(key, seen);
+  } finally { removeIfSame(guard, myGuard); }
+}
+
 /** Take the lock file once: true when taken (or already held here). A stale lock (its pid gone) is replaced. */
 export function tryLock(lockFile: string): boolean {
   const key = path.resolve(lockFile);
   if (held.has(key)) return true;
   for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      // Written whole under a private name, then linked into place: a reader never sees the lock half-written
-      // (an empty read used to count as stale and let a second holder in, which lost lines).
-      const mine = `${key}.new.${process.pid}`;
-      fs.writeFileSync(mine, JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString() }), { flag: 'w' });
-      try { fs.linkSync(mine, key); }
-      catch (e) {
-        const code = (e as NodeJS.ErrnoException).code;
-        if (code !== 'EPERM' && code !== 'ENOTSUP' && code !== 'ENOSYS' && code !== 'EOPNOTSUPP' && code !== 'EXDEV') throw e;
-        // No hard links here (FAT/exFAT, some FUSE/network mounts): exclusive create instead. A reader may see it
-        // half-written; the PARTIAL_LOCK_GRACE_MS rule above treats a young unreadable lock as live.
-        fs.writeFileSync(key, fs.readFileSync(mine, 'utf8'), { flag: 'wx' });
-      } finally { try { fs.unlinkSync(mine); } catch { /* gone */ } }
-      held.add(key);
-      return true;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-    }
-    let raw = '';
-    let owner: { pid?: unknown } = {};
-    try {
-      raw = fs.readFileSync(key, 'utf8');
-      owner = JSON.parse(raw) as { pid?: unknown };
-    } catch (e) {
-      // Released between our failed link and this read: retry the link. Unlinking here would remove the lock the next
-      // writer just took, and two writers would hold it at once (lost lines).
-      if ((e as NodeJS.ErrnoException).code === 'ENOENT') continue;
-      // Empty or half-written: its owner is between create and write, so it is live unless the file is old.
-      try { if (Date.now() - fs.statSync(key).mtimeMs < PARTIAL_LOCK_GRACE_MS) return false; } catch { continue; }
-    }
-    if (pidAlive(owner.pid)) return false;
-    removeStaleLock(key, raw);
+    if (createLock(key)) { held.add(key); return true; }
+    if (ownerAlive(key, fingerprint(key)) === true) return false;
+    reclaimStale(key);
   }
   return false;
-}
-
-/** Remove a stale lock without racing another taker: removals are serialized by an exclusive guard file, and the lock is
- *  re-read under it. Without the guard, two takers that both saw the same dead lock could each unlink, the second one
- *  removing the first's fresh live lock. A lock cannot be replaced while the stale one exists, so re-read + unlink under
- *  the guard is atomic against other guard holders. */
-function removeStaleLock(key: string, raw: string): void {
-  const guard = key + '.takeover';
-  try { fs.writeFileSync(guard, String(process.pid), { flag: 'wx' }); }
-  catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') return;
-    // A taker that died holding the guard must not block takeover forever.
-    try { if (Date.now() - fs.statSync(guard).mtimeMs > GUARD_STALE_MS) fs.unlinkSync(guard); } catch { /* gone */ }
-    return;
-  }
-  try { if (fs.readFileSync(key, 'utf8') === raw) fs.unlinkSync(key); } catch { /* gone or taken */ }
-  finally { try { fs.unlinkSync(guard); } catch { /* gone */ } }
 }
 
 export function unlock(lockFile: string): void {
   const key = path.resolve(lockFile);
   if (!held.delete(key)) return;
-  try { fs.unlinkSync(key); } catch { /* already gone */ }
+  try {
+    const owner = JSON.parse(fs.readFileSync(key, 'utf8')) as { pid?: unknown };
+    if (owner.pid === process.pid) fs.unlinkSync(key);
+  } catch { /* already gone or not ours */ }
 }
 
 const sleeper = new Int32Array(new SharedArrayBuffer(4));

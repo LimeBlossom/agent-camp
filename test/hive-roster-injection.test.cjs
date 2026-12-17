@@ -240,3 +240,19 @@ test('the hold survives a restart, because the registry is the record', async (t
   assert.equal(reg.agents['jim-1'].onHold, true,
     'a hold that evaporated on restart would hand the agent back to Michael silently');
 });
+
+test('the roster lists live agents and only counts the dormant ones (card 881)', async (t) => {
+  const { hive } = await floor(t);
+  hive.writeFleetSnapshot({ ts: Date.now() - 4000, agents: [
+    { id: 'god-1', name: 'Michael', role: 'orchestrator', isGod: true, lastActiveSecAgo: 6 },
+    { id: 'jim-1', name: 'Jim', role: 'agent', lastActiveSecAgo: 40 },
+    { id: 'sq-1', name: 'Squirtle', role: 'agent', dormant: true, off: true },
+    ...['a-1', 'b-1', 'c-1'].map((id) => ({ id, name: id.toUpperCase(), role: 'agent', dormant: true, inboxBacklog: 1 }))
+  ] });
+  const line = hive.rosterContext();
+  for (const id of ['a-1', 'b-1', 'c-1']) assert.doesNotMatch(line, new RegExp(id), `dormant ${id} must not get a row`);
+  assert.doesNotMatch(line, /DORMANT/);
+  assert.match(line, /3 dormant/);
+  assert.match(line, /jim-1 "Jim"/);
+  assert.match(line, /sq-1[^;]*OFF/, 'a switched-off agent keeps its row');
+});

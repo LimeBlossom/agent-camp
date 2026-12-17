@@ -16,6 +16,7 @@ function rig() {
   let release;
   const gate = new Promise((r) => { release = r; });
   const cp = createTestsCheckpoint({
+    turnsHeld: () => false,
     agent: () => ({ id: 'charmander', name: 'Charmander', isGod: false, role: 'Senior Software Developer', current: { provider: 'claude', model: 'm' }, walk: [], live: true }),
     card: () => ({ id: 'c1', assignee: 'charmander' }),
     holdsFix: async () => { await gate; return false; },

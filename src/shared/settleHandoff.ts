@@ -1,3 +1,4 @@
+import { isBacklogged } from './backlog';
 import { doneAwaitsBoss, poolWorkError, type PoolCard } from './poolCard';
 
 /** Card 3390: when the card's done went to the Boss and who handed it off. by is null when the card was reassigned
@@ -19,7 +20,9 @@ export const CLAIM_FIELDS = ['claimId', 'claimedAt', 'claimStartedAt'] as const;
  *  (approveAction.pendingRebase), which is the worker's own rebase work and runs as doing. A testsReady is read through
  *  the review it brings: a then:handoff testsReady sets review {head} in the same patch (taskPatch withAppends), and a
  *  then:implement one is the same worker's next step, live work that stays doing until its done adds a review. */
-export function handedOffWait(card: { review?: unknown; verifying?: unknown; approveAction?: unknown }): boolean {
+export function handedOffWait(card: { kind?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown }): boolean {
+  // Card 919: a review card is the wait itself; one that waited on review would wait on itself and never wake its reviewer.
+  if (card.kind === 'review') return false;
   if (card.review || card.verifying) return true;
   const ask = card.approveAction as { pendingRebase?: unknown } | undefined;
   return doneAwaitsBoss(card) && !ask?.pendingRebase;
@@ -173,4 +176,32 @@ export function settleHandoff<T extends Card>(before: Card | undefined, card: T,
     }
   }
   return { card: out as T, flipped, released };
+}
+
+type ReaderCard = { status?: unknown; handedOff?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown; workerWait?: unknown };
+
+/** Card 3390 readers: the card is handed off (stamped, waiting on the Boss, or parked by its worker), so it holds no
+ *  worker whatever its stored status. writeTasks stores these as todo, but a ledger read before the startup migration,
+ *  or written outside writeTasks, can still say doing. */
+export function handedOffCard(card: ReaderCard): boolean {
+  return !!card.handedOff || handedOffWait(card) || !!card.workerWait;
+}
+
+/** Card 3390 readers: the one test of a card that keeps its worker busy: doing and not handed off. */
+export function holdsWorker(card: ReaderCard): boolean {
+  return card.status === 'doing' && !handedOffCard(card);
+}
+
+/** Card 3390 readers: the agent's cards that keep it busy (holdsWorker, not backlogged). agentAtRest and closing
+ *  time's doingCards read this. */
+export function heldCards<T extends ReaderCard & { assignee?: unknown; backloggedAt?: unknown }>(agentId: string, tasks: readonly T[]): T[] {
+  return tasks.filter((t) => !!t && t.assignee === agentId && holdsWorker(t) && !isBacklogged(t));
+}
+
+/** Card 3390 readers: each worker's pool claim the beat shows (a claimed todo pool card), skipping a handed-off card
+ *  that kept a small batch's shared claimId. */
+export function poolClaimsOf<T extends ReaderCard & { id?: unknown; assignee?: unknown; assignment?: unknown; claimId?: unknown }>(tasks: readonly T[]): Map<string, string> {
+  return new Map(tasks
+    .filter((card) => !!card && card.assignment === 'pool' && card.status === 'todo' && !!card.claimId && typeof card.assignee === 'string' && card.assignee !== '' && typeof card.id === 'string' && !handedOffCard(card))
+    .map((card) => [card.assignee as string, card.id as string]));
 }

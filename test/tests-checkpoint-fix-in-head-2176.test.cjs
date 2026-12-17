@@ -17,8 +17,10 @@ const READY = { branch: 'charmander/fix', worktree: '/tmp/wt', head: 'a1b2c3d4e5
 function rig(holdsFix) {
   const s = { settled: [], handoffs: [], fresh: [], held: [], ledger: [], told: [] };
   const cp = createTestsCheckpoint({
+    turnsHeld: () => false,
     agent: () => ({ id: 'charmander', name: 'Charmander', isGod: false, role: 'Senior Software Developer', current: { provider: 'claude', model: 'm' }, walk: [], live: true }),
-    card: () => ({ id: 'c1', assignee: 'charmander' }),
+    // The declared run reads green: a fix-in-head settle needs the worker's run passing, not only non-test files.
+    card: () => ({ id: 'c1', assignee: 'charmander', result: 'Tests and fix in one commit: 5 passed, 0 failed' }),
     writeHandoff: async (id) => { s.handoffs.push(id); },
     settle: (cardId, note) => { s.settled.push({ cardId, note }); },
     holdMail: (id) => { s.held.push(id); },

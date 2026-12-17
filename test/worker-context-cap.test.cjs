@@ -101,7 +101,7 @@ test('cap detection rejects invented flags, unrelated env and a suffix-free mode
 
 test('shared spawn policy caps model-less Claude launches and leaves other providers unchanged', () => {
   assert.ok(has250kContextCap(buildWorkerLaunch({ requestCommand: 'claude', autoMode: false })));
-  assert.deepEqual(workerContextEnv('claude', false, 'standing-worker'), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000' });
+  assert.deepEqual(workerContextEnv('claude', false, 'standing-worker'), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000', CLAUDE_CODE_SUBAGENT_MODEL: 'sonnet' });
   for (const provider of ['codex', 'agy', 'opencode', 'crush', 'copilot', 'kimi']) {
     assert.deepEqual(workerContextEnv(provider, false, 'worker'), {});
   }

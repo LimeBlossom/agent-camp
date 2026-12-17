@@ -59,7 +59,7 @@ test('pending + agent mid-turn waits, doing card or not', (t) => {
   const h = harness(t);
   const work = floorWork({ ...base, live: [{ agentId: 'a', idle: false, quietMs: 0 }], tasks: [card('d1', 'doing', 'a')] });
   assert.deepEqual(work.working.map((w) => [w.agentId, w.why]), [['a', 'mid-turn']]);
-  h.sw.set('chief', [card('d1', 'doing', 'a')], work);
+  h.sw.set('chief', [card('d1', 'doing', 'a')], work, 'shutdown');
   assert.deepEqual(h.fired, []);
 });
 
@@ -67,7 +67,7 @@ test('pending + an open tool call (a long child job) waits', (t) => {
   const h = harness(t);
   const work = floorWork({ ...base, live: [{ agentId: 'a', idle: false, quietMs: 10 * 60_000 }], tasks: [card('d1', 'doing', 'a')], inToolCall: [{ agentId: 'a' }] });
   assert.equal(floorIdle(work), false, 'a quiet session inside a tool call is still mid-turn');
-  h.sw.set('chief', [], work);
+  h.sw.set('chief', [], work, 'shutdown');
   assert.deepEqual(h.fired, []);
 });
 
@@ -76,7 +76,7 @@ test('pending + every agent at a turn boundary fires although cards are doing', 
   const tasks = [card('d1', 'doing', 'a'), card('d2', 'doing', 'b')];
   const work = floorWork({ ...base, live: [{ agentId: 'a', idle: true }, { agentId: 'b', idle: true }], tasks });
   assert.deepEqual(work.working, [], 'a doing card on an agent between turns holds nothing');
-  h.sw.set('chief', tasks, work);
+  h.sw.set('chief', tasks, work, 'shutdown');
   assert.deepEqual(h.fired, ['chief']);
 });
 
@@ -84,7 +84,7 @@ test('pending + a doing card whose holder has no live session does not hold the 
   const h = harness(t);
   const work = floorWork({ ...base, live: [], tasks: [card('d1', 'doing', 'a')] });
   assert.deepEqual(work.working, []);
-  h.sw.set('chief', [card('d1', 'doing', 'a')], work);
+  h.sw.set('chief', [card('d1', 'doing', 'a')], work, 'shutdown');
   assert.deepEqual(h.fired, ['chief']);
 });
 
@@ -97,7 +97,7 @@ test('a quiet session with no open tool call is parked, doing card or not; the c
 test('pending + a running suite, merge or autobuild waits, then fires', (t) => {
   const h = harness(t);
   const work = { working: [], inToolCall: [], maintenance: ['A merge by bulba is in progress.'] };
-  h.sw.set('chief', [], work);
+  h.sw.set('chief', [], work, 'shutdown');
   assert.deepEqual(h.fired, []);
   h.sw.check({ working: [], inToolCall: [], maintenance: [] });
   assert.deepEqual(h.fired, ['chief']);
@@ -105,7 +105,7 @@ test('pending + a running suite, merge or autobuild waits, then fires', (t) => {
 
 test('pending holds every wake: mail or a doing card no longer starts a dormant worker', (t) => {
   const h = harness(t);
-  h.sw.set('chief', [], { working: [{ agentId: 'x', cards: [] }], inToolCall: [], maintenance: [] });
+  h.sw.set('chief', [], { working: [{ agentId: 'x', cards: [] }], inToolCall: [], maintenance: [] }, 'shutdown');
   const state = h.sw.state();
   for (const f of [{ hasMail: true, cards: [card('d', 'doing')] }, { hasMail: false, cards: [card('d', 'doing')] }, { hasMail: true, cards: [] }, { hasMail: false, cards: [card('b')] }]) {
     assert.equal(holdsDormantWake(state, { live: false, ...f }), true, JSON.stringify(f));
@@ -122,9 +122,9 @@ test('after the restart (no switch) a doing card and queued mail start normally'
 test('a live session may not start any card while pending: todo, blocked, in-flight or rework', (t) => {
   const h = harness(t);
   const ledger = [card('a', 'doing'), card('t'), card('c', 'blocked'), card('r', 'todo', 'bulba', { sendBacks: 1 })];
-  h.sw.set('chief', ledger, { working: [{ agentId: 'bulba', cards: ['a'] }], inToolCall: [], maintenance: [] });
+  h.sw.set('chief', ledger, { working: [{ agentId: 'bulba', cards: ['a'] }], inToolCall: [], maintenance: [] }, 'shutdown');
   const state = h.sw.state();
-  for (const id of ['t', 'c', 'r']) assert.match(restartPendingRefusal(state, id, { status: 'doing' }, ledger) ?? '', /restart/i, id);
+  for (const id of ['t', 'c', 'r']) assert.match(restartPendingRefusal(state, id, { status: 'doing' }, ledger) ?? '', /shutdown/i, id);
   assert.equal(restartPendingRefusal(state, 'a', { status: 'doing' }, ledger), null, 'the card it already holds');
   assert.equal(restartPendingRefusal(state, 't', { status: 'blocked' }, ledger), null, 'only a start is refused');
   assert.equal(restartPendingRefusal(null, 't', { status: 'doing' }, ledger), null, 'no switch, no refusal');

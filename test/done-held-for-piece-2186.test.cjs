@@ -87,9 +87,10 @@ function redRepo(t, { withFix = false } = {}) {
   g('add', '-A'); g('commit', '-q', '-m', 'base');
   g('checkout', '-q', '-b', 'w1/code-1');
   fs.writeFileSync(path.join(dir, 'test/new.test.cjs'), RED_TEST);
-  if (withFix) fs.writeFileSync(path.join(dir, 'src/v.cjs'), 'module.exports = () => 2;\n');
   g('add', '-A'); g('commit', '-q', '-m', 'red tests');
-  return { dir, branch: 'w1/code-1', head: g('rev-parse', 'HEAD') };
+  const head = g('rev-parse', 'HEAD');
+  if (withFix) { fs.writeFileSync(path.join(dir, 'src/v.cjs'), 'module.exports = () => 2;\n'); g('add', '-A'); g('commit', '-q', '-m', 'fix'); }
+  return { dir, branch: 'w1/code-1', head };
 }
 
 test('a done without testsReady is held; the testsReady patch replays it with no second worker message', async (t) => {

@@ -1,5 +1,7 @@
 'use strict';
 
+require('../test-support/fixture-identity.cjs');
+
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -249,4 +251,59 @@ test('a review-passed merge hands the merge listener the old target tip as the r
   assert.equal(seen.length, 1, 'one merge, one listener call');
   assert.equal(seen[0].head, rebased);
   assert.equal(seen[0].before, oldTip, 'the review range starts at the target tip before this merge');
+});
+
+// ── The note and the fallback say what happened (card 2170) ──────────────────
+
+test('target moved and the worker did not rebase: the reviewed commit is cherry-picked, and the note and log say so', async (t) => {
+  const repos = makeRepos(t);
+  const f = await floor(t, repos);
+  commit(repos.repo, 'other.txt', 'target moved\n');
+  const before = f.head();
+  f.workerDone(`c done: branch ${BRANCH} @ ${f.reviewed}.\n${GREEN}`);
+  await f.hive.approvedRunsIdle();
+  assert.notEqual(f.head(), before, 'the reviewed commit landed on the moved target');
+  assert.equal(f.get().status, 'done');
+  assert.match(f.get().notes, /cherry-picked/);
+  assert.doesNotMatch(f.get().notes, /fast-forwarded/, 'a pick is not reported as a fast-forward');
+  assert.equal(f.log().find((e) => e.kind === 'review-passed-merge').mode, 'cherry-pick');
+});
+
+test('a rebased branch that fast-forwards logs the fast-forward mode', async (t) => {
+  const repos = makeRepos(t);
+  const f = await floor(t, repos);
+  f.workerDone(`c done: branch ${BRANCH} @ ${f.reviewed}.\n${GREEN}`);
+  assert.equal(f.get().status, 'done');
+  assert.match(f.get().notes, /fast-forwarded/);
+  assert.equal(f.log().find((e) => e.kind === 'review-passed-merge').mode, 'fast-forward');
+});
+
+test('a reviewed branch the target already holds is reported as found, not fast-forwarded', async (t) => {
+  const repos = makeRepos(t);
+  const f = await floor(t, repos);
+  // The target already holds the reviewed change as its own commit (picked by hand after it moved), so the merge finds it there.
+  commit(repos.repo, 'other.txt', 'target moved\n');
+  git('-C', repos.repo, 'cherry-pick', f.reviewed);
+  const before = f.head();
+  f.workerDone(`c done: branch ${BRANCH} @ ${f.reviewed}.\n${GREEN}`);
+  await f.hive.approvedRunsIdle();
+  assert.equal(f.get().status, 'done', f.get().notes + '\n' + JSON.stringify(f.bossMail().map((m) => m.subject)));
+  assert.match(f.get().notes, /already in/);
+  assert.doesNotMatch(f.get().notes, /fast-forwarded/, 'nothing moved, so nothing was fast-forwarded');
+  assert.equal(f.head(), before, 'the target is untouched');
+  assert.equal(f.log().find((e) => e.kind === 'review-passed-merge').mode, 'already-merged');
+});
+
+test('a passed review whose commit conflicts with the moved target falls back with the conflict as the reason', async (t) => {
+  const repos = makeRepos(t);
+  const f = await floor(t, repos);
+  commit(repos.repo, 'src/feature.txt', 'target side\n');
+  const before = f.head();
+  f.workerDone(`c done: branch ${BRANCH} @ ${f.reviewed}.\n${GREEN}`);
+  await f.hive.approvedRunsIdle();
+  assert.equal(f.head(), before, 'nothing merged');
+  assert.equal(f.get().status, 'blocked');
+  const fb = f.log().filter((e) => e.kind === 'review-passed-fallback').at(-1);
+  assert.match(fb.reason, /conflict/, 'the reason names the conflict');
+  assert.doesNotMatch(fb.reason, /still does not fast-forward/);
 });

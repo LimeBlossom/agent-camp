@@ -138,20 +138,45 @@ test('several outcomes of one restart are filed in the order they happened', asy
   assert.deepEqual(mails, []);
 });
 
-test('the watchdog mails the Boss only when its drop is refused', async (t) => {
+test('the watchdog mails the Boss only when its drop is refused, through the router with a lane', async (t) => {
   const { runCampRestartWatchdog } = loadTs('src/main/campRestart.ts');
   const root = hiveRoot(t);
   fs.writeFileSync(dropDir(root), 'not a folder'); // the drop cannot be written
 
   await runCampRestartWatchdog(rollbackOptions(root));
 
-  const inbox = bossInbox(root);
-  assert.equal(inbox.length, 1, 'the fallback is one Boss mail');
-  const mail = JSON.parse(fs.readFileSync(path.join(root, 'agents', GOD, 'inbox', inbox[0]), 'utf8'));
-  assert.equal(mail.from, 'harness');
+  assert.deepEqual(bossInbox(root), [], 'nothing is written straight into the Boss inbox');
+  const outbox = path.join(root, 'agents', 'harness', 'outbox');
+  const files = fs.readdirSync(outbox).filter((f) => f.endsWith('.json'));
+  assert.equal(files.length, 1, 'the fallback is one routed mail');
+  const mail = JSON.parse(fs.readFileSync(path.join(outbox, files[0]), 'utf8'));
   assert.equal(mail.to, 'boss');
+  assert.equal(mail.bossKind, 'camp-failure');
   assert.match(mail.subject, /Camp restart rolled back/);
-  assert.ok(logRows(root).some((row) => row.kind === 'message' && row.id === mail.id && row.delivered?.includes(GOD)));
+});
+
+test('the fallback mail reaches Pichu when seated and Pikachu otherwise', async (t) => {
+  const { HiveManager } = loadTs('src/main/hive.ts');
+  const { deliverWatchdogOutcome } = loadTs('src/main/campFailureDrop.ts');
+  for (const seat of [true, false]) {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-failure-lane-'));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const hive = new HiveManager(() => home);
+    hive.standingDispatcher = seat;
+    await hive.ensureAgent({ id: 'god-1', name: 'Pikachu', provider: 'claude', cwd: home, isGod: true });
+    fs.writeFileSync(path.join(hive.root(), 'camp-failures'), 'not a folder');
+    deliverWatchdogOutcome(hive.root(), 'Camp restart rolled back', 'body');
+    await hive.routeOnce();
+    const pichu = hive.dispatcherId();
+    const to = seat ? pichu : 'god-1';
+    assert.equal(hive.inbox(to).filter((m) => m.subject === 'Camp restart rolled back').length, 1, 'seat=' + seat);
+    if (seat) assert.equal(hive.inbox('god-1').length, 0);
+  }
+});
+
+test('campFailureDrop writes no Boss inbox itself', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src', 'main', 'campFailureDrop.ts'), 'utf8');
+  assert.doesNotMatch(src, /'inbox'/);
 });
 
 test('a refused card falls back to Boss mail once and the drop is not refiled', async (t) => {

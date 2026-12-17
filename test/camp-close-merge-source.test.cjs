@@ -270,7 +270,8 @@ test('a queued close refused after the suite ran reopens the card to blocked wit
   await f.hive.campSuiteQueue;
   await f.hive.routeSettled();
 
-  assert.ok(f.cardNow().review, 'the card is open again in boss-review');
+  assert.ok(!f.cardNow().review, 'card 858: no bare Boss-review wait is left on the card');
+  assert.match(f.cardNow().notes, /review wait \(close-(refused|declined)\) back to you/, 'card 858: routed back to the worker');
   assert.match(f.cardNow().notes, /queued close merge refused/);
   assert.equal(git(f.repo, 'rev-parse', 'lime/local'), before, 'nothing merged');
 });

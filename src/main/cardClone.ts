@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync 
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { ensureSubmodules, submoduleVerdict, type SubmoduleReport } from './worktreeSubmodules';
 import { resolveProjectInWorkspace } from './unityBroker';
+import { withoutMountLinks } from './mountLinks';
 import { seedVendorDirs, vendorDirsForRepo } from './vendorDirs';
 import { PARK_COMMIT_SUBJECT } from '../shared/parkCommit';
 
@@ -114,9 +115,9 @@ async function healthy(dir: string): Promise<boolean> {
 }
 
 /** Untracked files count: a new file is a card's uncommitted work as much as an edit is. */
-async function dirtyCount(dir: string): Promise<number> {
-  const s = await git(dir, ['status', '--porcelain']);
-  return s ? s.split('\n').filter(Boolean).length : 0;
+export async function dirtyCount(dir: string): Promise<number> {
+  const s = await git(dir, ['status', '--porcelain', '--untracked-files=all']);
+  return s ? withoutMountLinks(dir, s.split('\n').filter(Boolean)).length : 0;
 }
 
 /** The checked-out commit of a worktree; a dirty-worktree wait lifts when it moves. */
@@ -124,9 +125,9 @@ async function headOf(dir: string): Promise<string | undefined> {
   return (await git(dir, ['rev-parse', 'HEAD']))?.trim() || undefined;
 }
 
-async function dirtyFiles(dir: string): Promise<string[]> {
-  const s = await git(dir, ['status', '--porcelain']);
-  return (s ?? '').split('\n').map((l) => l.trimEnd()).filter(Boolean).slice(0, 20);
+export async function dirtyFiles(dir: string): Promise<string[]> {
+  const s = await git(dir, ['status', '--porcelain', '--untracked-files=all']);
+  return withoutMountLinks(dir, (s ?? '').split('\n').map((l) => l.trimEnd()).filter(Boolean)).slice(0, 20);
 }
 
 const branchPrefix = (agentName: string): string => agentName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
@@ -341,12 +342,12 @@ export interface CloneRefusal {
 
 /** The index holds exactly `target`'s tree and the working files match the index: nothing here
  *  is anyone's work that `target` does not already contain. */
-async function indexIsTarget(dir: string, target: string): Promise<boolean> {
+export async function indexIsTarget(dir: string, target: string): Promise<boolean> {
   const tree = await git(dir, ['write-tree']);
   const want = await git(dir, ['rev-parse', '--verify', '--quiet', `${target}^{tree}`]);
   if (!tree || !want || tree !== want) return false;
-  const status = await git(dir, ['status', '--porcelain']);
-  return status !== null && status.split('\n').filter(Boolean).every((l) => l[1] === ' ');
+  const status = await git(dir, ['status', '--porcelain', '--untracked-files=all']);
+  return status !== null && withoutMountLinks(dir, status.split('\n').filter(Boolean)).every((l) => l[1] === ' ');
 }
 
 /** Leftover work parked as one commit on the earlier card's branch before the next card started. */
@@ -415,6 +416,23 @@ export function movedTestsReady<T extends { branch: string; worktree: string }>(
   return { ...ready, worktree: cwd };
 }
 
+/** Saves a detached HEAD that is on no branch and whose unmerged commits name the card, as
+ *  `rescue/<card>/<holder>-<sha7>` (a branch of the card, so the new claimer's start names it). Undefined when
+ *  HEAD is already on a branch or no commit of it names the card's number. */
+async function pinDetachedHead(o: CloneRequest, path: string, holder: string): Promise<string | undefined> {
+  const sha = await headOf(path);
+  if (!sha) return undefined;
+  // Repeatable: a retried start finds the branch an earlier start pinned at this very head.
+  const again = `rescue/${o.cardId}/${holder}-${sha.slice(0, 7)}`;
+  if ((await git(o.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${again}`]))?.trim() === sha) return again;
+  if ((await git(o.repo, ['branch', '--contains', sha, '--format=%(refname)']))?.trim()) return undefined;
+  const num = o.cardId.split('-').pop() ?? o.cardId;
+  const msgs = await git(o.repo, ['log', '-30', '--format=%B', sha, '--not', '--remotes', '--branches']);
+  if (!msgs || !new RegExp(`(^|[^0-9])${num}([^0-9]|$)`).test(msgs)) return undefined;
+  const name = `rescue/${o.cardId}/${holder}-${sha.slice(0, 7)}`;
+  return await git(o.repo, ['branch', name, sha]) === null ? undefined : name;
+}
+
 /** Other agents' worktrees on a branch of the card. One that is dirty refuses the start even when
  *  its branch has no commits (cardBranch skips such a branch, so the new assignee would start
  *  fresh and the edits would be orphaned); the clean one is reported as the prior assignee. */
@@ -425,8 +443,16 @@ async function priorWork(o: CloneRequest): Promise<{ prior?: PriorAssignee } | C
   let prior: PriorAssignee | undefined;
   for (const block of list.split('\n\n')) {
     const path = /^worktree (.+)$/m.exec(block)?.[1];
-    const branch = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1];
-    if (!path || !branch || !branchCarries(branch, o.cardId) || !existsSync(path)) continue;
+    let branch = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1];
+    if (!path || !existsSync(path)) continue;
+    if (!branch) {
+      // Card 851: another holder's detached HEAD that carries this card's commits sits on no branch; pin it.
+      if (!/^detached$/m.test(block) || real(path) === real(o.dir) || inside(path, o.own)) continue;
+      const pinRoot = o.scratchRoots.find((r) => inside(path, r));
+      if (!pinRoot || holderOf(pinRoot, path) === ownId) continue;
+      branch = await pinDetachedHead(o, path, holderOf(pinRoot, path));
+    }
+    if (!branch || !branchCarries(branch, o.cardId)) continue;
     if (real(path) === real(o.dir) || inside(path, o.own)) continue;
     const root = o.scratchRoots.find((r) => inside(path, r));
     if (!root) continue;
@@ -499,7 +525,7 @@ async function moveWorktree(o: CloneRequest, path: string): Promise<boolean> {
  *  folder (never a sub-worker's or the main checkout) whose holder is this agent or has no live
  *  session, healthy, clean, with no Unity runs queued from it, and whose HEAD is already in the base,
  *  so no unmerged work leaves it. This agent's own come first, then its scratch root's. */
-async function recycleFolder(o: CloneRequest, list: string, repoTop: string): Promise<void> {
+export async function recycleFolder(o: CloneRequest, list: string, repoTop: string): Promise<void> {
   if (!o.base) return;
   const ownId = basename(o.own);
   const prefix = cloneFolder(o.repo, '');
@@ -522,8 +548,8 @@ async function recycleFolder(o: CloneRequest, list: string, repoTop: string): Pr
     // Cheapest refusal first, one git run per fact: each run is a fork of the main process, and a repo can hold hundreds of candidates.
     const head = await git(c.path, ['rev-parse', '--verify', '--quiet', 'HEAD']);
     if (!head || await git(o.repo, ['merge-base', '--is-ancestor', head, headRef(o.base)]) === null) continue;
-    const status = await git(c.path, ['status', '--porcelain']);
-    if (status === null || status.split('\n').some(Boolean)) continue;
+    const status = await git(c.path, ['status', '--porcelain', '--untracked-files=all']);
+    if (status === null || withoutMountLinks(c.path, status.split('\n').filter(Boolean)).length > 0) continue;
     if (await moveWorktree(o, c.path)) return;
   }
 }

@@ -33,7 +33,7 @@ function evaluate(req: MergeEvalRequest): unknown {
     repos: i.repos,
     bases: i.bases,
     localOnlyAgents: i.localOnlyAgents,
-    land: { ask: (question, cardId) => { land.push({ kind: 'ask', question, cardId }); }, log: (entry) => { land.push({ kind: 'log', entry }); } }
+    land: { ask: (question, cardId, scope) => { land.push({ kind: 'ask', question, cardId, scope }); }, log: (entry) => { land.push({ kind: 'log', entry }); } }
   }, i.roster, i.closing, i.campSuite, i.dryRun, i.expectedHead, i.wakeCardIds);
   return { result, land };
 }

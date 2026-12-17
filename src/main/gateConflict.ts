@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import type { CampSuitePlan } from './campMergeSuite';
 import { runHelperCommand } from './cardExploration';
 import { claudeHelperArgv, helperConclusion, type HelperRun } from './claudeHelper';
-import type { GateResolution } from './gateResolution';
+import { GATE_REBASE, GATE_REBASE_ARGS, type GateResolution } from './gateResolution';
 import { cleanGitEnv } from './suiteNode';
 
 /** Conflicts in a large file need judgment: both roles run on the strongest model. */
@@ -171,8 +171,6 @@ export function parseVerdict(text: string): { ok: boolean; why: string } | null 
   return { ok, why: why.trim().slice(0, VERDICT_WHY_MAX_CHARS) };
 }
 
-const REBASE_ARGS = ['rebase', '--no-autostash', '--no-update-refs', '--rebase-merges', '--no-autosquash', '--no-fork-point'];
-
 /** Resolves the conflict of rebasing `original` onto `base` on a scratch worktree, with a reviewed resolution or a reason it failed. */
 export async function resolveGateConflict(input: GateConflictInput, deps: GateConflictDeps): Promise<GateConflictOutcome> {
   const { repo, target, branch, base, original } = input;
@@ -189,7 +187,7 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
     const fork = (await git(repo, ['merge-base', base, original])).stdout.trim();
     if (!fork) return fail('could not find where the branch forks from its target');
 
-    let step = await git(tree, [...REBASE_ARGS, base]);
+    let step = await git(tree, [...GATE_REBASE_ARGS, base]);
     const touched = new Set<string>();
     const notes: string[] = [];
     while (step.status !== 0) {
@@ -235,7 +233,7 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
       const staged = await git(tree, ['add', '--', ...conflicted]);
       if (staged.status !== 0) return fail(`could not stage the resolved files: ${oneLine(staged.stderr || staged.stdout)}`);
       for (const file of conflicted) touched.add(file);
-      step = await git(tree, ['-c', 'core.editor=true', 'rebase', '--continue']);
+      step = await git(tree, ['-c', 'core.editor=true', ...GATE_REBASE, '--continue']);
     }
 
     const resolvedTip = (await git(tree, ['rev-parse', 'HEAD'])).stdout.trim();
@@ -277,7 +275,7 @@ export async function carryGateResolution(repo: string, base: string, held: Gate
   const tree = join(scratch, 'tree');
   try {
     if ((await git(repo, ['worktree', 'add', '--quiet', '--detach', tree, held.resolved])).status !== 0) return null;
-    if ((await git(tree, [...REBASE_ARGS, '--onto', base, held.base])).status !== 0) return null;
+    if ((await git(tree, [...GATE_REBASE_ARGS, '--onto', base, held.base])).status !== 0) return null;
     const tip = (await git(tree, ['rev-parse', 'HEAD'])).stdout.trim();
     if (!tip || tip === base || (await git(repo, ['merge-base', '--is-ancestor', base, tip])).status !== 0) return null;
     return { ...held, resolved: tip, base, resolvedAt: new Date(now()).toISOString() };

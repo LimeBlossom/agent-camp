@@ -27,11 +27,51 @@ BUILD_NAME = re.compile(r"PokeCamp-([a-f0-9]{40})\.AppImage")
 UI_SLICE = "camp-ui.slice"
 TOKEN_FORMAT = re.compile(r"[a-f0-9]{32}")
 CAMP_EXE_NAMES = {"munder-difflin", "poke-camp"}
+PROC = Path("/proc")
+# Chromium zeroes environ, so APPIMAGE is unreadable; the image is found via mounts and the runtime fd.
+DELETED = " (deleted)"
+
+
+def mounted_image_name(proc, exe):
+    """Build name of the AppImage FUSE mount holding exe, or None."""
+    try:
+        lines = (proc / "mounts").read_text(errors="replace").splitlines()
+    except FileNotFoundError:
+        return None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 3 or not parts[2].startswith("fuse."):
+            continue
+        mount = Path(parts[1].replace("\\040", " "))
+        name = parts[2][len("fuse."):]
+        if BUILD_NAME.fullmatch(name) and mount != Path("/") and mount in exe.parents:
+            return name
+    return None
+
+
+def runtime_image(builds, name):
+    """builds/name when one of our AppImage runtimes holds it open on fd 3. The runtime that serves the FUSE mount
+    daemonizes into its own session, so it is matched by the build it holds, not by Camp's group."""
+    for entry in PROC.iterdir():
+        if not entry.name.isdecimal():
+            continue
+        info = process_info(int(entry.name))
+        if not info or info[0] == "Z":
+            continue
+        try:
+            if entry.stat().st_uid != os.getuid():
+                continue
+            held = Path(os.readlink(entry / "fd" / "3"))
+        except OSError:
+            continue
+        if held.parent == builds and held.name.removesuffix(DELETED) == name:
+            return builds / name
+    return None
 
 
 def process_info(pid):
     try:
-        stat = (Path("/proc") / str(pid) / "stat").read_text(errors="replace")
+        stat = (PROC / str(pid) / "stat").read_text(errors="replace")
     except (FileNotFoundError, ProcessLookupError):
         return None
     # comm is parenthesized and can itself contain spaces or parentheses.
@@ -54,7 +94,7 @@ def running_camp(lock, builds):
     info = process_info(pid) if pid else None
     if info is None or info[0] == "Z":
         return None
-    proc = Path("/proc") / str(pid)
+    proc = PROC / str(pid)
     try:
         exe = Path(os.readlink(proc / "exe"))
         env = (proc / "environ").read_bytes().split(b"\0")
@@ -63,11 +103,16 @@ def running_camp(lock, builds):
         uid = proc.stat().st_uid
     except (FileNotFoundError, ProcessLookupError):
         return None
+    _, pgid, session = info
+    if image is None:
+        # Chromium overwrites environ with its process title, so fall back to
+        # the FUSE mount holding exe, confirmed by the runtime's open image.
+        name = mounted_image_name(PROC, exe)
+        image = runtime_image(builds, name) if name else None
     # Camp may be one child below the AppImage runtime. Verify both its managed
     # image and that the whole group is in a dedicated session before signaling.
-    _, pgid, session = info
     try:
-        leader_exe = Path(os.readlink(Path("/proc") / str(pgid) / "exe"))
+        leader_exe = Path(os.readlink(PROC / str(pgid) / "exe"))
     except FileNotFoundError:
         leader_exe = exe  # The AppImage runtime can exit before its browser.
     managed_runtime = leader_exe.parent == builds and BUILD_NAME.fullmatch(leader_exe.name.removesuffix(" (deleted)"))
@@ -80,7 +125,7 @@ def running_camp(lock, builds):
 
 
 def group_running(pgid):
-    for entry in Path("/proc").iterdir():
+    for entry in PROC.iterdir():
         if not entry.name.isdecimal():
             continue
         info = process_info(int(entry.name))

@@ -14,7 +14,14 @@ export interface GateHold {
   reason: string;
   since: string;
   retryAt: number;
+  /** repo|target|rebased head of the suite run that failed (card 807). */
+  headKey?: string;
+  /** The branch ref when the hold was made; the hold ends early once the ref moves off it. */
+  headRef?: string;
 }
+
+/** A could-not-verify result kept for one repo|target|head: sibling outbox files at that head share it. */
+export interface HeadHold { runs: number; retryAt: number; reason: string; branch?: string; capLogged?: boolean }
 
 /** Wait between gate-side failures of one done. */
 export const GATE_HOLD_RETRY_MS = 5 * 60_000;
@@ -24,25 +31,49 @@ export const GATE_HOLD_MAX_ATTEMPTS = 4;
 /** Done-file path to hold. Persisted by the caller so a Camp restart keeps the holds. */
 export class GateHoldTable {
   private rows = new Map<string, GateHold>();
+  private headRows = new Map<string, HeadHold>();
+  /** Reads gate-holds.json on the first look at the table (set by the hive). */
+  lazyLoad?: () => void;
+  get heads(): Map<string, HeadHold> { this.lazyLoad?.(); return this.headRows; }
 
   load(saved: Record<string, GateHold>): void {
-    for (const [path, row] of Object.entries(saved)) if (!this.rows.has(path)) this.rows.set(path, row);
+    for (const [path, row] of Object.entries(saved)) {
+      if (path === '__heads') { for (const [k, h] of Object.entries(row as unknown as Record<string, HeadHold>)) if (!this.headRows.has(k)) this.headRows.set(k, h); continue; }
+      if (!this.rows.has(path)) this.rows.set(path, row);
+    }
   }
 
   snapshot(): Record<string, GateHold> { return Object.fromEntries(this.rows); }
 
-  get(path: string): GateHold | undefined { return this.rows.get(path); }
+  /** What gate-holds.json stores: the file rows plus the head rows under __heads. */
+  fileSnapshot(): Record<string, unknown> { return { ...this.snapshot(), ...(this.heads.size ? { __heads: Object.fromEntries(this.heads) } : {}) }; }
+
+  /** One more suite run at this head could not verify; the row keeps the run count and the shared retry time. */
+  failHead(key: string, branch: string, reason: string, now: number): HeadHold {
+    const prior = this.heads.get(key);
+    const row: HeadHold = { runs: (prior?.runs ?? 0) + 1, retryAt: now + GATE_HOLD_RETRY_MS, reason, branch };
+    this.heads.set(key, row);
+    return row;
+  }
+
+  /** Rows for other heads of the same repo, target and branch are stale once the branch moved. */
+  pruneHeads(keep: string, repo: string, target: string, branch: string): void {
+    const prefix = `${repo}|${target}|`;
+    for (const [k, h] of this.heads) if (k !== keep && k.startsWith(prefix) && h.branch === branch) this.heads.delete(k);
+  }
+
+  get(path: string): GateHold | undefined { this.lazyLoad?.(); return this.rows.get(path); }
 
   paths(): string[] { return [...this.rows.keys()]; }
 
   /** A gate-side failure: held for the next retry, or dropped once the cap is spent. */
-  fail(path: string, info: { cardId?: string; branch: string; reason: string }, now: number): 'held' | 'dropped' {
+  fail(path: string, info: { cardId?: string; branch: string; reason: string; headKey?: string; headRef?: string }, now: number, retryAt?: number): 'held' | 'dropped' {
     const prior = this.rows.get(path);
     const attempts = (prior?.attempts ?? 0) + 1;
     if (attempts > GATE_HOLD_MAX_ATTEMPTS) { this.rows.delete(path); return 'dropped'; }
     this.rows.set(path, {
       path, ...info, state: 'held', attempts,
-      since: prior?.since ?? new Date(now).toISOString(), retryAt: now + GATE_HOLD_RETRY_MS
+      since: prior?.since ?? new Date(now).toISOString(), retryAt: retryAt ?? now + GATE_HOLD_RETRY_MS
     });
     return 'held';
   }
@@ -55,6 +86,18 @@ export class GateHoldTable {
     return true;
   }
 
+  /** Rows whose hold ended at the gate's verdict; the release is logged when the done's routing finishes. */
+  readonly pendingRelease = new Map<string, GateHold>();
+
+  /** The gate judged the done: the row stops holding now (gate-holds.json no longer lists it); endGateHold logs the release later. */
+  release(path: string): boolean {
+    const row = this.rows.get(path);
+    if (!row) return false;
+    this.rows.delete(path);
+    this.pendingRelease.set(path, row);
+    return true;
+  }
+
   /** The gate judged the done (or the file is gone): the row ends. Returns whether there was one. */
-  end(path: string): boolean { return this.rows.delete(path); }
+  end(path: string): boolean { return this.rows.delete(path) || this.pendingRelease.delete(path); }
 }

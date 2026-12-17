@@ -38,6 +38,7 @@ import { INTEGRATION_TEMPLATES, secretRefFor, validateBaseUrl, resolveUpstreamUr
 import { contextLaunch } from './workerLaunch';
 import { openCards, type NudgeCard, isTerminalUserInput } from './todoNudge';
 import { mailWakesAgent, tasksOf, putPickedFirst } from '../shared/dormantWake';
+import { compactAtFor, PICHU_ID, PICHU_MODEL, PIKACHU_COMPACT_FLOOR_TOKENS, shouldCompactAfterDecision } from '../shared/bossLane';
 import { claudeSessionCacheEnv } from '../shared/claudeCacheEnv';
 import { reportSpawnOutcome, restoreDormancyAfterRefusedSpawn } from './spawnWiring';
 import { type AgentProvider, inferAgentProvider, isClaudeProvider, providerPreset, installInfoForProvider, argsWithAutoModeFlag, nonInteractiveEnvForProvider } from '../shared/agentProvider';
@@ -45,7 +46,7 @@ import { chooseInstallRung, buildMissingCliScript } from './cliInstall';
 import { nodeIsUsable, detectNodeVersion, resolveNodeInstaller } from './nodeInstall';
 import { spawnRefusalReason, refusedGateResult } from './spawnGateResult';
 import { settlePooledSpawn } from './poolWakeRetry';
-import { armPoolStartupTimer, clearPoolStartupTimer, control, heldStarts, hive, hookServer, logPoolStartup, pendingInstallRelaunch, POOL_STARTUP_OBSERVATION_MS, poolStartupLifecycle, ptyManager, ptyToAgent, restartPending, roster, sessionWork, spawns, spawnStallWatch, todoNudger, workerWake } from './mainBoot';
+import { armPoolStartupTimer, clearPoolStartupTimer, control, heldStarts, hive, hookServer, logPoolStartup, pendingInstallRelaunch, POOL_STARTUP_OBSERVATION_MS, poolStartupLifecycle, ptyManager, ptyToAgent, lastPtyOfAgent, restartPending, roster, sessionWork, spawns, spawnStallWatch, todoNudger, workerWake } from './mainBoot';
 import { knowledge, memory, persist, syncKeepAwake, teardownPty, worktreeOrigins, worktreePaths, externalRestartQuitting } from './mainPty';
 import { breakerToast, contextRule, emitContextTrigger, ptyForAgent, skillsResourceDir, syncDormancyWithRoster } from './mainBeats';
 import { agentJobManager, explicitWakeDispatches, forCardOf, nextOpenCard, spawnEffort, spawnModelArg } from './mainIpc';
@@ -130,6 +131,10 @@ export function spawnFailReason(error?: string): SpawnFailReason {
   return 'spawn_error';
 }
 
+let endAgentSessionImpl: (agentId: string) => void = () => {};
+/** Stop an agent's pty process and close its tab (archive_agent endSession). */
+export function endAgentSession(agentId: string): void { endAgentSessionImpl(agentId); }
+
 /** Load-time steps of index.ts, run in their original order (index.ts calls installSpawn). */
 export function installSpawn(): void {
 
@@ -170,6 +175,11 @@ export function installSpawn(): void {
   });
   ipcMain.handle('pty:kill', (_evt, id: string) => {
     if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
+    return killPtySession(id);
+  });
+  ipcMain.handle('pty:list', () => ptyManager.list());
+  /** Stop a pty's process and tear down its tab; shared by pty:kill and archive_agent endSession. */
+  function killPtySession(id: string): { ok: boolean; error?: string } {
     const agentId = ptyToAgent.get(id);
     if (agentId) {
       try { agentJobManager.markSessionEnded(agentId); } catch { /* best-effort */ }
@@ -180,8 +190,8 @@ export function installSpawn(): void {
     const res = ptyManager.kill(id);
     teardownPty(id, { caller: 'pty:kill', reason: 'pty:kill requested' });
     return res;
-  });
-  ipcMain.handle('pty:list', () => ptyManager.list());
+  }
+  endAgentSessionImpl = (agentId) => { for (const [ptyId, a] of [...ptyToAgent]) if (a === agentId) killPtySession(ptyId); };
 
   // ─── IPC: analytics (the ONE renderer-facing seam) ──────────────────────────
   /** Count one human-sent message (TELEMETRY.md → `message_sent`). A COUNT, and
@@ -378,6 +388,7 @@ export function agentJail(id: string, provider: string, cwd: string, localOnly: 
     runtimeDirs: [dirname(process.execPath)], net,
     mainTrees: boss ? [...new Set([...merge, ...bossPushScope(root, cfg).repos.map(expandTilde)])] : merge,
     runtimeDir: userRuntimeDir(),
+    role: hive.registry().agents[id]?.role,
     // Card 3986: a worker cannot move a project's base branch; only the merge tool, outside the jail, does.
     ...(profile === 'worker' ? { baseRefs: projectBases(root) } : {}),
     ...(profile !== 'worker' ? { profile } : {})
@@ -447,6 +458,21 @@ export function maybeTriggerResidentCompaction(agentId: string): void {
   })) {
     emitContextTrigger('compact', rule, agentId);
   }
+}
+
+/** Pikachu compacts once its turn has settled a decision and nothing is waiting, so a finished
+ *  decision's context is summarised instead of carried into the next one. */
+export function maybeCompactBossAfterDecision(agentId: string): void {
+  if (!hive.isGod(agentId) || !isClaudeProvider(liveSessions.get(agentId)?.provider ?? 'claude')) return;
+  const due = shouldCompactAfterDecision({
+    decisionsSinceCompact: hive.bossDecisionsSinceCompact,
+    inboxPending: hive.inboxBacklog(agentId),
+    contextTokens: hookServer.contextFor(agentId)?.tokens,
+    canCompact: todoNudger.canCompact(agentId) && !agentInferenceInFlight(agentId) && !pendingSwitches.has(agentId) && !checkpointRestarts.has(agentId)
+  });
+  if (!due) return;
+  hive.bossDecisionsSinceCompact = 0;
+  emitContextTrigger('compact', { ...contextRule('compact'), enabled: true, bossMinContextTokens: PIKACHU_COMPACT_FLOOR_TOKENS }, agentId);
 }
 
 /** The jail proxies run in their own process, so a main-thread stall cannot cut a jailed agent's stream. */
@@ -968,6 +994,7 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
           // The shared palace is mutated by the agent's own `mempalace` calls, so
           // the OS sandbox must let it through (empty when memory is off).
           extraWritableDirs: [memory.env().MEMPALACE_PALACE_PATH].filter((p): p is string => !!p),
+          jailed: isJailed(cfgLaunch, agentId, hive.isReviewerAgent?.(agentId) ? agentId : hive.reviewerId()) && jailAvailable(),
           sandbox: readConfig().agentSandbox === true,
           disableBundledSkills: readConfig().workerDisableBundledSkills === true,
           creditsOnly: isCreditsOnly(readConfig(), opts.hive.id),
@@ -1041,6 +1068,9 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
     // else the user's global defaultModel; else the role-based default tier. The
     // GOD is special-cased: it has its own engine config (godProvider/godModel), so
     // modelForRole resolves it and that wins over the worker-oriented defaultModel.
+    const pinnedAt = opts.hive.id === PICHU_ID ? args.indexOf('--model') : -1;
+    if (pinnedAt >= 0) args.splice(pinnedAt, 2);
+    if (opts.hive.id === PICHU_ID) args.push('--model', PICHU_MODEL);
     if (!args.includes('--model')) {
       const m = opts.hive.isGod
         ? modelForRole(opts.hive, cfg)
@@ -1146,6 +1176,7 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
   // live terminal means active — ensureAgent above already cleared `archived`.
   if (opts.hive?.id) {
     ptyToAgent.set(opts.id, opts.hive.id);
+    lastPtyOfAgent.set(opts.hive.id, opts.id);
     try { agentJobManager.markSessionStarted(opts.hive.id); } catch { /* best-effort */ }
     const spawnedProvider = opts.provider ?? 'claude';
     liveSessions.set(opts.hive.id, {
@@ -1168,7 +1199,16 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
   // interactive prompt it can't answer and exit code 1. Best-effort, never blocks.
   // Claude-only — other CLIs handle their own permission UX.
   if (claudeProvider) {
-    try { ensureClaudePermissionsAccepted(opts.cwd); } catch { /* never block spawn */ }
+    // A folder claude does not trust stops on its trust prompt and exits 1, and the revive starts the same
+    // session again (card 4837): refuse with the reason instead.
+    let trust: { trusted: boolean; reason?: string };
+    try { trust = ensureClaudePermissionsAccepted(opts.cwd); } catch (e) { trust = { trusted: false, reason: e instanceof Error ? e.message : String(e) }; }
+    if (!trust.trusted) {
+      const error = `Could not trust ${opts.cwd} for Claude Code: ${trust.reason ?? 'unknown'}`;
+      console.error(`[spawn] refusing: ${error}`);
+      hive.appendLog({ kind: 'claude-trust-refused', agentId: opts.hive?.id ?? opts.id, cwd: opts.cwd, reason: trust.reason });
+      return { ok: false, error };
+    }
   }
   // Suppress first-run interactive prompts for providers that need it (e.g. Codex
   // directory-trust gate via CODEX_NON_INTERACTIVE). Merges into any env already
@@ -1218,7 +1258,7 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
   }
   // Apply after model selection and hive injection so every launch path gets the worker cap,
   // and the Boss's own CLI compacts at the Boss budget (the hourly /compact tick alone let it run past it).
-  Object.assign(opts, contextLaunch(opts, provider, contextRule('compact'), readConfig().agentAutoCompactAt?.[agentId]));
+  Object.assign(opts, contextLaunch(opts, provider, contextRule('compact'), compactAtFor(agentId, readConfig().agentAutoCompactAt?.[agentId])));
   if (localOnly !== isLocalOnlyAgent(readConfig(), agentId)) {
     return { ok: false, error: 'Local-only policy changed during launch. Retry the launch.' };
   }

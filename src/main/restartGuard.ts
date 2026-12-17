@@ -17,20 +17,32 @@ export function restartVerdict(agentId: string, pending: { from: string; to: str
 }
 
 /** Checkpoint mails held back until the agent's restart has been carried out. */
-export function createCheckpointMail(send: (cardId: string) => void) {
+export function createCheckpointMail(send: (cardId: string, agentId: string) => void, store?: { read(): Record<string, string>; write(held: Record<string, string>): void }) {
   const held = new Map<string, string>();
+  const persist = () => { try { store?.write(Object.fromEntries(held)); } catch { /* best effort: the in-memory hold still works */ } };
   return {
     /** Hold the mail for `agentId` until `release`. */
-    hold(agentId: string, cardId: string): void { held.set(agentId, cardId); },
+    hold(agentId: string, cardId: string): void { held.set(agentId, cardId); persist(); },
     /** The fresh session exists: deliver the mail to it. */
     release(agentId: string): void {
       const cardId = held.get(agentId);
       if (cardId === undefined) return;
       held.delete(agentId);
-      send(cardId);
+      persist();
+      send(cardId, agentId);
     },
     /** The restart was cancelled: nobody is waiting for the mail. */
-    drop(agentId: string): void { held.delete(agentId); },
+    drop(agentId: string): void { held.delete(agentId); persist(); },
+    /** Camp start: send every hold a previous process left behind (its restart happened or never will), once. */
+    recoverPending(): void {
+      let saved: Record<string, string> = {};
+      try { saved = store?.read() ?? {}; } catch { return; }
+      try { store?.write({}); } catch { /* best effort */ }
+      for (const [agentId, cardId] of Object.entries(saved)) {
+        if (typeof cardId !== 'string' || held.has(agentId)) continue;
+        try { send(cardId, agentId); } catch { /* best effort */ }
+      }
+    },
     has(agentId: string): boolean { return held.has(agentId); }
   };
 }

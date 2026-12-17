@@ -51,6 +51,14 @@ test('quotaWatch and the pool both treat a card with an open Lime ask as waiting
   assert.equal(poolOpen(answered), true, 'pool keeps the answered card');
 });
 
+test('a dismissed ask is not open for quotaWatch or the pool', () => {
+  const dismissed = poolCard('D', { assignee: 'w1', humanQA: [{ q: 'ok?', dismissedAt: NOW }, null, 'junk'] });
+  assert.equal(hasOpenAsk(dismissed), false);
+  const pending = noProgressPendingWork('w1', [dismissed], []);
+  assert.deepEqual(pending && pending.taskIds, ['D']);
+  assert.equal(diagnosePoolNoProposal([{ ...dismissed, assignee: undefined }], state([worker('w1')])).todoCount, 1);
+});
+
 test('diagnosePoolNoProposal leaves out a todo card waiting on Lime', () => {
   const asked = poolCard('X', { humanQA: [{ q: 'ok?', askedAt: NOW }] });
   const d = diagnosePoolNoProposal([asked], state([worker('w1')]));

@@ -5,7 +5,7 @@ import { useRtl } from '@/i18n/useDirection';
 
 /** The reply box under an ASK ME question or a Results entry: a textarea that sends on
  *  Ctrl/Cmd+Enter (Esc calls onCancel when given), the send button, and any extra controls after it in the same row. */
-export function AnswerBox({ value, onChange, onSend, onCancel, busy, placeholder, sendLabel, busyLabel, autoFocus, children }: {
+export function AnswerBox({ value, onChange, onSend, onCancel, busy, placeholder, sendLabel, busyLabel, autoFocus, allowEmpty, children }: {
   value: string;
   onChange: (text: string) => void;
   onSend: () => void;
@@ -15,6 +15,8 @@ export function AnswerBox({ value, onChange, onSend, onCancel, busy, placeholder
   sendLabel: string;
   busyLabel: string;
   autoFocus?: boolean;
+  /** Send with an empty box (Reopen's reason is optional). */
+  allowEmpty?: boolean;
   children?: ReactNode;
 }) {
   const rtl = useRtl();
@@ -37,7 +39,7 @@ export function AnswerBox({ value, onChange, onSend, onCancel, busy, placeholder
         }}
       />
       <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-        <PixelButton variant="primary" size="sm" disabled={!value.trim() || busy} onClick={onSend}>
+        <PixelButton variant="primary" size="sm" disabled={(!allowEmpty && !value.trim()) || busy} onClick={onSend}>
           {busy ? busyLabel : sendLabel}
         </PixelButton>
         {children}

@@ -84,3 +84,9 @@ test('awaited merge_preflight logs a real flake to log.jsonl', async (t) => {
   assert.ok(!r.isError, JSON.stringify(r));
   assertRow(hive, args);
 });
+
+test('hive merge suite-flake rows go through suiteFlakeSeen with the merging card id', () => {
+  const sites = ['hiveMerge.ts', 'hiveAutoMerge.ts'].flatMap((f) => fs.readFileSync(path.join(__dirname, '..', 'src/main', f), 'utf8').match(/onSuiteFlake: \(flake\) => [^\n]*?flake\)/g) || []);
+  assert.equal(sites.length, 2);
+  for (const s of sites) assert.match(s, /this\.suiteFlakeSeen\((meta|initial)\??\.cardId \?\? null, flake\)/);
+});

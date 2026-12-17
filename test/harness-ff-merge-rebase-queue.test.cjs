@@ -192,10 +192,11 @@ test('prepareQueuedCampSuite: failed rebase --abort warns to check the worker wo
     if (args[0] === 'rev-parse' && args[1] === '--path-format=absolute' && args[2] === '--git-path') {
       return { status: 0, stdout: '/nonexistent-git-path-for-test\n', stderr: '' };
     }
-    if (args[0] === 'rebase' && args[1] === '--abort') {
+    const sub = args[0] === '-c' ? args.slice(2) : args;
+    if (sub[0] === 'rebase' && sub[1] === '--abort') {
       return { status: 1, stdout: '', stderr: 'abort failed: lock held' };
     }
-    if (args[0] === 'rebase') {
+    if (sub[0] === 'rebase') {
       return { status: 1, stdout: '', stderr: 'CONFLICT (content): Merge conflict in file.txt' };
     }
     if (cmd === 'rev-parse --verify --quiet HEAD^{commit}') return { status: 0, stdout: `${candidate}\n`, stderr: '' };

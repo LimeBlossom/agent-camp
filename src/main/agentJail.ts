@@ -19,6 +19,7 @@ import { spawnSync } from 'node:child_process';
 import { dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { gitDirsOf } from './gitDirs';
 import { LOCAL_LOOPBACK_PORT } from './localEngine';
+import { VAULT_KEEPER_ROLE } from '../shared/vaultKeeperRole';
 
 export const JAIL_BWRAP = '/usr/bin/bwrap';
 
@@ -48,7 +49,10 @@ const PROVIDER_STATE: Record<string, {
   antigravity: {
     writable: ['.gemini/antigravity-cli'],
     // agy loads hooks from here; a writable copy would let the agent drop its own hooks.
-    readOnly: ['.gemini/antigravity-cli/hooks.json']
+    readOnly: ['.gemini/antigravity-cli/hooks.json'],
+    // agy keeps its login in the desktop keyring, reached over the session bus that hideRun hides; without this every
+    // jailed agy starts signed out and never answers. The file store needs one `agy` sign-in run with this env set.
+    env: { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' }
   },
   // CODEX_HOME is <agentDir>/.codex (hive.installCodexHooks), already writable. Its session
   // folders and auth.json link into ~/.codex; the login must save a token refresh, or the
@@ -224,6 +228,11 @@ export const JAIL_PROVIDERS: readonly string[] = Object.keys(PROVIDER_STATE);
 
 export function jailSupports(provider: string): boolean { return Object.hasOwn(PROVIDER_STATE, provider); }
 
+/** The env a jailed session of this provider runs with; an unjailed probe uses it to test the same login. */
+export function jailProviderEnv(provider: string): Record<string, string> {
+  return { ...((Object.hasOwn(PROVIDER_STATE, provider) && PROVIDER_STATE[provider].env) || {}) };
+}
+
 /** Listed in sandboxedAgents, or the merge reviewer, which is always jailed (card 2932). */
 export function isJailed(cfg: { sandboxedAgents?: string[] }, agentId: string, reviewerId?: string): boolean {
   if (reviewerId && agentId === reviewerId) return true;
@@ -344,6 +353,10 @@ function scratchBranchDirs(gitDir: string, scratch: string | undefined): string[
   return out;
 }
 
+/** A held ref lock (the merge tool mid-update) is retried this many times, this many ms apart, before the plan is refused. */
+const PIN_LOCK_TRIES = 20;
+const PIN_LOCK_WAIT_MS = 50;
+
 function baseRefPinsOf(bases: Array<{ repo: string; base: string }>, ownDir: string, scratch?: string): { pins: string[]; refs: string[]; own: string[]; error?: string } {
   const pins: string[] = [];
   const refs: string[] = [];
@@ -355,7 +368,8 @@ function baseRefPinsOf(bases: Array<{ repo: string; base: string }>, ownDir: str
     if (!gitDir) continue;
     const ref = join(gitDir, 'refs', 'heads', ...base.split('/'));
     if (!existsSync(ref)) {
-      const sha = spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '-q', `refs/heads/${base}^{commit}`], { encoding: 'utf8' }).stdout.trim();
+      const readSha = (): string => spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '-q', `refs/heads/${base}^{commit}`], { encoding: 'utf8' }).stdout.trim();
+      const sha = readSha();
       if (!/^[0-9a-f]{40,64}$/.test(sha)) continue;
       // Git's own protocol: hold <ref>.lock (git refuses to move the ref meanwhile), re-read the base under it, and write
       // only if it is still `sha`. A base the merge tool advanced since the read above skips this launch, not rolls back.
@@ -368,16 +382,21 @@ function baseRefPinsOf(bases: Array<{ repo: string; base: string }>, ownDir: str
           try { writeFileSync(lock, '', { flag: 'wx' }); break; } catch (e) {
             // An outside git mid-update holds the lock: wait it out (~1s), then refuse the launch rather than skip the pin.
             if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-            if (i >= 20) return { pins: [], refs: [], own: [], error: `base branch ${base} is locked by another git process (${lock}); retry the launch` };
-            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+            if (i >= PIN_LOCK_TRIES) return { pins: [], refs: [], own: [], error: `base branch ${base} is locked by another git process (${lock}); retry the launch` };
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, PIN_LOCK_WAIT_MS);
           }
         }
         held = true;
-        const now = spawnSync('git', ['-C', repo, 'rev-parse', '--verify', '-q', `refs/heads/${base}^{commit}`], { encoding: 'utf8' }).stdout.trim();
-        if (now !== sha) { unlinkSync(lock); continue; }
+        // Re-read under the lock, so the loose file never holds a value older than the packed one.
+        if (readSha() !== sha || existsSync(ref)) throw new Error('moved');
         writeFileSync(lock, `${sha}\n`);
         renameSync(lock, ref);
-      } catch { if (held) try { unlinkSync(lock); } catch { /* already renamed or gone */ } continue; }
+        held = false;
+      } catch {
+        if (held) { try { unlinkSync(lock); } catch { /* already renamed or gone */ } }
+        // A loose base written meanwhile (by git outside) is still pinned; otherwise this launch skips it.
+        if (!existsSync(ref)) continue;
+      }
     }
     const holder = real(dirname(ref));
     if (!holder) continue;
@@ -432,6 +451,8 @@ export function jailPlan(o: {
   runtimeDir?: string;
   /** Each project's repo and base branch (projects.json "base"); the worker profile cannot move them (card 3986). */
   baseRefs?: Array<{ repo: string; base: string }>;
+  /** The agent's registry role: the Vault Keeper alone may write the per-project auto-memory folders under ~/.claude/projects. */
+  role?: string;
 }): { ok: true; plan: JailPlan } | { ok: false; error: string } {
   const state = PROVIDER_STATE[o.provider];
   if (!state) return { ok: false, error: `the agent sandbox does not support provider "${o.provider}" yet` };
@@ -484,7 +505,7 @@ export function jailPlan(o: {
     }
   }
   const providerRo = [
-    ...(o.provider === 'claude' ? claudeMemoryDirs(o.home) : []),
+    ...(o.provider === 'claude' && o.role !== VAULT_KEEPER_ROLE ? claudeMemoryDirs(o.home) : []),
     ...(state.agentReadOnly ?? []).map((p) => join(agentDir, p))
   ];
   const trees = treesReal;
@@ -601,6 +622,8 @@ export function jailArgv(plan: JailPlan, command: string[]): string[] {
     ...(plan.reveal ?? []).flatMap((d) => ['--bind', d, d]),
     ...(net?.privateRelay ? ['--tmpfs', dirname(net.dir)] : []),
     ...(net ? ['--ro-bind', net.dir, net.dir, '--unshare-net'] : []),
+    // card lozkn6: the jailed Boss has no GH_TOKEN (pushes go through Camp main's push broker); buildPtyEnv inherits process.env, so strip it here
+    '--unsetenv', 'GH_TOKEN', '--unsetenv', 'GITHUB_TOKEN',
     '--setenv', 'HIVE_JAIL', '1',
     ...Object.entries(plan.env ?? {}).flatMap(([k, v]) => ['--setenv', k, v]),
     '--unshare-pid',

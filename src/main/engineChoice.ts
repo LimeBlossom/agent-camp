@@ -102,6 +102,16 @@ export function defaultEnginesForKind(kind: unknown): EngineId[] {
   return [...(isWorkKind(kind) ? KIND_ENGINES[kind] : KIND_ENGINES.code)];
 }
 
+/**
+ * The engines a spawn request walks. A named list, command or provider wins, and a hard card
+ * keeps the tier walk Lime configured, so only a non-hard request with none of those gets the
+ * kind defaults (undefined means "leave the request's engines alone").
+ */
+export function spawnRequestEngines(req: { hard: boolean; engines?: unknown; command?: unknown; provider?: unknown; kind?: unknown }): EngineId[] | undefined {
+  if (req.hard || req.engines !== undefined || req.command || req.provider) return undefined;
+  return defaultEnginesForKind(req.kind);
+}
+
 /** What the Boss reads about engines: Camp picks them, so only kind and difficulty are taught. */
 export const SPAWN_KIND_PROSE = `Camp picks the engine from \`kind\` (${WORK_KINDS.join('|')}): code, research, writing, design and neural-net
 never run on Codex; art kinds start on Codex, but only when the worker's own judgment of a look or the images it

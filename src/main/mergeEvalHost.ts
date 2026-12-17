@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { HarnessFfMergeOutcome, HiveMessageLike, QueuedCampSuite, RosterEntry } from './harnessFfMerge';
 import type { CampSuiteEvidence, CampSuitePlan } from './campMergeSuite';
-import type { LandDeps } from './mergeLandPush';
+import type { LandDeps, LandScope } from './mergeLandPush';
 import type { PreflightOptions, PreflightResult } from './mergePreflight';
 
 // Card 3045: the router's merge evaluation (handleHarnessFfMerge and the queued Camp suite's rebase) runs dozens of git
@@ -11,7 +11,7 @@ import type { PreflightOptions, PreflightResult } from './mergePreflight';
 // child process instead (mergeEvalChild.ts), forked once and kept for the next done. On Camp quit the child sees its
 // ipc channel close and exits after the request in hand, so a merge is never cut off midway.
 
-export type LandCall = { kind: 'ask'; question: string; cardId?: string } | { kind: 'log'; entry: Parameters<LandDeps['log']>[0] };
+export type LandCall = { kind: 'ask'; question: string; cardId?: string; scope?: LandScope } | { kind: 'log'; entry: Parameters<LandDeps['log']>[0] };
 
 export interface FfMergeInput {
   sender: string;

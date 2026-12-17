@@ -20,7 +20,7 @@ import { IntegrationBroker } from './integrationBroker';
 import * as integrations from './integrations';
 import { getMessageRoute } from './messageRoutes';
 import { inferAgentProvider } from '../shared/agentProvider';
-import { breaker, clearPoolStartupTimer, hive, hookServer, logPoolStartup, pendingInstallRelaunch, poolStartupLifecycle, ptyManager, ptyToAgent, spawnStallWatch, telemetry, todoNudger, toolCalls, workerWake } from './mainBoot';
+import { breaker, clearPoolStartupTimer, hive, hookServer, logPoolStartup, pendingInstallRelaunch, poolStartupLifecycle, ptyManager, ptyToAgent, lastPtyOfAgent, spawnStallWatch, telemetry, todoNudger, toolCalls, workerWake } from './mainBoot';
 import { armHeartbeat, contextRule, emitContextTrigger, liveWebContents, reviveCrashedWorker, sendOpsStandup, slackReplyScriptPath } from './mainBeats';
 import { spawnAgentCore, stopAgentJailProxy } from './mainSpawn';
 import { agentJobManager, fileEngineLedgerAsk, ptyRunSessions, recordWorkerEnd } from './mainIpc';
@@ -232,11 +232,14 @@ export function teardownPty(id: string, opts: { dormant?: boolean; exited?: bool
   // The archive gate reads the map BEFORE this PTY is unmapped: another live PTY for the same
   // agent means this one was superseded and must not archive the agent (card 5570).
   const supersededBy = agentId ? [...ptyToAgent].find(([pid, aid]) => aid === agentId && pid !== id)?.[0] : undefined;
+  // Nothing else mapped: the newer PTY may already be gone. The tombstone still names it; empty after a restart, so a sole PTY acts.
+  const newest = agentId ? lastPtyOfAgent.get(agentId) : undefined;
+  const superseded = supersededBy ?? (newest && newest !== id ? newest : undefined);
   const cause: ArchiveCause = {
     caller: opts.caller ?? (opts.dormant ? 'teardown-dormant:unknown' : opts.exited ? 'pty-exit' : 'pty:kill'),
     reason: opts.reason ?? (opts.dormant ? 'PTY parked dormant' : opts.exited ? 'PTY exited on its own' : 'PTY killed'),
     ptyId: id,
-    ...(supersededBy ? { supersededBy } : {})
+    ...(superseded ? { supersededBy: superseded } : {})
   };
   if (agentId) {
     ptyToAgent.delete(id);
@@ -271,12 +274,12 @@ export function teardownPty(id: string, opts: { dormant?: boolean; exited?: bool
     refusalTerminals.get(id)?.dispose();
     refusalTerminals.delete(id);
     if (hive.enabled()) {
-      if (opts.dormant) { if (!supersededBy) hive.setDormancy({ dormant: [agentId], archived: [] }, cause); }
+      if (opts.dormant) hive.setDormancy({ dormant: [agentId], archived: [] }, cause); // setDormancy refuses a superseded cause itself and logs it
       else try { opts.exited ? hive.archiveOnExit(agentId, cause) : hive.setArchived(agentId, true, cause); } catch (e) { console.error('[hive] setArchived failed:', e); }
     }
     // The floor follows main: a session ended the dormant way leaves it for the
     // restorable list, so its next card or mail wakes it.
-    if (opts.dormant && !externalRestartQuitting && !supersededBy) {
+    if (opts.dormant && !externalRestartQuitting && !superseded) {
       try { liveWebContents()?.send('hive:agentDormant', { agentId, ptyId: id }); } catch { /* window gone */ }
     }
   }

@@ -149,7 +149,8 @@ test('a resolution recorded on the card is reused after a restart: no second age
   assert.equal(f.merged(), false);
   const holdsFile = path.join(f.home, 'hive', 'gate-holds.json');
   const holds = JSON.parse(fs.readFileSync(holdsFile, 'utf8'));
-  for (const p of Object.keys(holds)) holds[p].retryAt = 0;
+  for (const p of Object.keys(holds)) if (p !== '__heads') holds[p].retryAt = 0;
+  for (const h of Object.values(holds.__heads ?? {})) h.retryAt = 0;
   fs.writeFileSync(holdsFile, JSON.stringify(holds));
   const again = await f.boot();
   again.routeOnce();

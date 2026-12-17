@@ -1,7 +1,7 @@
 'use strict';
 
 /**
- * Card 2293: a headless SDK wake in flight holds restart_camp when:idle, and the restart fires when it ends.
+ * Card 2293: a headless SDK wake in flight holds the shutdown-when-idle switch, and the shutdown fires when it ends.
  * The SDK agent has no PTY, so only withRunningSdkWakes puts it in the live set.
  */
 
@@ -42,7 +42,7 @@ test('a pending restart waits while an SDK wake is in flight and fires when the 
   const running = new Set(['sdk']);
   const work = workFor(running);
   assert.deepEqual(work.working.map((w) => [w.agentId, w.why]), [['sdk', 'mid-turn']]);
-  h.sw.set('chief', [], work);
+  h.sw.set('chief', [], work, 'shutdown');
   assert.deepEqual(h.fired, [], 'held while the wake runs');
   h.sw.check(workFor(running));
   assert.deepEqual(h.fired, [], 'still held on a later check');

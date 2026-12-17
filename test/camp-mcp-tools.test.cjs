@@ -232,6 +232,38 @@ test('numbered 1) lists: a gap is refused, an escape with a reason passes, prose
   assert.equal(validateAskLimeQuestion('**Merge?**\n\n1) Untested code paths were removed.' + ASK_OPTS).valid, true);
 });
 
+test('numbered references need their list in the ask', () => {
+  const v = (body) => validateAskLimeQuestion('**Which fix?**\n\n' + body + ASK_OPTS);
+  // refused: no list
+  assert.equal(v('Items 3 and 4 look risky.').valid, false);
+  assert.equal(v('Do step 2 first.').valid, false);
+  assert.match(v('See option 2.').error, /option 2/i);
+  // valid: list shown, references into it (lists and ranges)
+  const list = '1. Rename\n2. Split\n3. Drop\n4. Merge\n5. Hold\n\n';
+  assert.equal(v(list + 'Items 3 and 4 look risky; options 1, 2 or 5 are safe.').valid, true);
+  assert.equal(v(list + 'Points 3-5, items 1\u20133 and steps 2 to 4 all apply.').valid, true);
+  // ranges expand to every number between the ends
+  assert.equal(v('1. A\n2. B\n4. D\n\nItems 1-4 matter.').valid, false);
+  assert.equal(v('1. A\n2. B\n4. D\n\nItems 1 to 4 matter.').valid, false);
+  assert.equal(v('1. A\n5. E\n\nItems 1\u20135 matter.').valid, false);
+  // huge or reversed ranges are not expanded or refused
+  assert.equal(v('1. A\n\nItems 1-99999999 and steps 1 to 5000.').valid, true);
+  assert.equal(v('3. C\n2. B\n\nItems 3-2 differ.').valid, true);
+  // fenced text is not prose: not scanned, and its list is not shown
+  assert.equal(v('```\nstep 2 failed at item 3\n```').valid, true);
+  assert.equal(v('~~~\nstep 2 failed\n~~~').valid, true);
+  assert.equal(v('```\n1. A\n2. B\n```\n\nItem 2 is bad.').valid, false);
+  // other list shapes count as listed
+  for (const shape of ['### Step 3 Drop', 'Option 3 - Drop', '(3) Foo', '#3 Foo', 'Option 3 \u2013 Drop', 'Option 3 \u2014 Drop']) {
+    assert.equal(v(shape + '\n\nStep 3 looks risky.').valid, true, shape);
+  }
+  // inline code is not prose
+  assert.equal(v('The log says `step 2` and ``item 3`` failed.').valid, true);
+  assert.equal(v('The log says `step 2` but step 3 is bad.').valid, false);
+  // CRLF
+  assert.equal(validateAskLimeQuestion('**Which?**\r\n\r\n1. A\r\n2. B\r\n\r\nOption 2 is safer.\r\n\r\n- Keep\r\n- Hold').valid, true);
+});
+
 test('createCard refuses a question_md with a gap line too', () => {
   const res = createCard({
     title: 'Merge?', assignee: 'charmander-xyz', project: 'PokeCamp',
@@ -825,6 +857,7 @@ test('CAMP_MCP_TOOLS exposes every tool with correct schemas', () => {
     'restart_camp',
     'archive_agent',
     'clear_pin',
+    'friction_handled',
     'run_credits_card',
     'capture_page',
     'unity_hold',

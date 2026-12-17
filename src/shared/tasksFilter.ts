@@ -1,6 +1,7 @@
 import { hasOpenAsk } from './openAsk';
 import { getUnmetDependencies } from './taskDeps';
 import { cardColumnsOf, computeWaitingOn } from './waitingOn';
+import { DAILY_REVIEW_KIND, isDailyReview } from './cardOrigin';
 import { isTaskPriority, priorityLevel, priorityRank } from './taskPriority';
 import type { TaskPriority } from './taskPriority';
 
@@ -19,8 +20,11 @@ export const SORT_LABELS: Record<TasksSort, string> = {
 };
 
 /** The three filter groups the bar collapses. Each one is a header row until opened. */
-export type FilterGroup = 'project' | 'assignee' | 'priority' | 'waiting';
-export const FILTER_GROUPS: readonly FilterGroup[] = ['project', 'assignee', 'priority', 'waiting'];
+export type FilterGroup = 'project' | 'assignee' | 'priority' | 'waiting' | 'origin';
+export const FILTER_GROUPS: readonly FilterGroup[] = ['project', 'assignee', 'priority', 'waiting', 'origin'];
+
+/** The origin filter's one value (card 2227): cards made from a daily-review proposal. */
+export type OriginFilter = typeof DAILY_REVIEW_KIND;
 
 /** What a card is waiting on, read from its fields each time (never stored): Lime (an open ask), another card
  *  (an unfinished dependsOn), a worker (todo, not yet started), or progress (doing, no open ask). */
@@ -75,6 +79,8 @@ export interface TasksView {
   priority: TaskPriority | null;
   /** What the card waits on, or null for every card. */
   waiting: WaitingOn | null;
+  /** Only cards made from a daily-review proposal (open, done and dropped), or null for every card. */
+  origin: OriginFilter | null;
   /** Case-insensitive text matched against the card id and title. */
   query: string;
   sort: TasksSort;
@@ -87,12 +93,15 @@ export const TASKS_VIEW_KEY = 'cth.tasksView';
 /** The assignee filter's Pool option: matches every card with no assignee. */
 export const POOL_ASSIGNEE = '__pool__';
 
+/** The assignee filter's Retired option: matches every card whose assignee is an archived worker. */
+export const RETIRED_ASSIGNEE = '__retired__';
+
 const PRIORITY_MIN = 1;
 const PRIORITY_MAX = 5;
 
 export const DEFAULT_TASKS_VIEW: TasksView = {
-  project: null, assignee: null, priority: null, waiting: null, query: '', sort: 'default',
-  open: { project: false, assignee: false, priority: false, waiting: false }
+  project: null, assignee: null, priority: null, waiting: null, origin: null, query: '', sort: 'default',
+  open: { project: false, assignee: false, priority: false, waiting: false, origin: false }
 };
 
 interface FilterableTask {
@@ -105,20 +114,24 @@ interface FilterableTask {
   createdAt: string;
   /** The reason a phone board row already carries. */
   waitingOn?: WaitingOn | null;
+  origin?: unknown;
 }
 
 /** Cards that pass every active filter (AND). Keeps the input order. */
-export function filterTasks<T extends FilterableTask>(tasks: readonly T[], view: TasksView, reasons?: WaitingReasons): T[] {
+export function filterTasks<T extends FilterableTask>(tasks: readonly T[], view: TasksView, reasons?: WaitingReasons, retired?: ReadonlySet<string>): T[] {
   const needle = view.query.trim().toLowerCase();
   return tasks.filter((t) => {
     if (view.project !== null && t.project !== view.project) return false;
     if (view.assignee === POOL_ASSIGNEE) {
       if (t.assignee) return false;
+    } else if (view.assignee === RETIRED_ASSIGNEE) {
+      if (!t.assignee || !retired?.has(t.assignee)) return false;
     } else if (view.assignee !== null && t.assignee !== view.assignee) {
       return false;
     }
     if (view.priority !== null && priorityLevel(t.priority) !== view.priority) return false;
     if (view.waiting !== null && (reasons?.get(t.id) ?? t.waitingOn ?? null) !== view.waiting) return false;
+    if (view.origin !== null && !isDailyReview(t)) return false;
     if (needle && !t.id.toLowerCase().includes(needle) && !t.title.toLowerCase().includes(needle)) return false;
     return true;
   });
@@ -171,13 +184,13 @@ export function sortTasks<T extends { createdAt: string; priority?: unknown; sta
 }
 
 /** Filter, then sort. Apply it to one column's cards to sort inside that column. */
-export function viewTasks<T extends FilterableTask>(tasks: readonly T[], view: TasksView, reasons?: WaitingReasons): T[] {
-  return sortTasks(filterTasks(tasks, view, reasons), view.sort);
+export function viewTasks<T extends FilterableTask>(tasks: readonly T[], view: TasksView, reasons?: WaitingReasons, retired?: ReadonlySet<string>): T[] {
+  return sortTasks(filterTasks(tasks, view, reasons, retired), view.sort);
 }
 
 /** True when a filter (not the sort) narrows the board. */
 export function isFilterActive(view: TasksView): boolean {
-  return view.project !== null || view.assignee !== null || view.priority !== null || view.waiting !== null || view.query.trim() !== '';
+  return view.project !== null || view.assignee !== null || view.priority !== null || view.waiting !== null || view.origin !== null || view.query.trim() !== '';
 }
 
 /** Resets the filters and keeps the sort and which groups are open. */
@@ -196,6 +209,7 @@ export function activeGroupValue(view: TasksView, group: FilterGroup): string | 
   if (group === 'project') return view.project;
   if (group === 'assignee') return view.assignee;
   if (group === 'waiting') return view.waiting;
+  if (group === 'origin') return view.origin;
   return view.priority;
 }
 
@@ -250,6 +264,7 @@ function sanitize(raw: Record<string, unknown>): TasksView {
     assignee: str(raw.assignee),
     priority: level,
     waiting: WAITING_ON.includes(raw.waiting as WaitingOn) ? (raw.waiting as WaitingOn) : null,
+    origin: raw.origin === DAILY_REVIEW_KIND ? DAILY_REVIEW_KIND : null,
     query: typeof raw.query === 'string' ? raw.query : '',
     sort,
     open

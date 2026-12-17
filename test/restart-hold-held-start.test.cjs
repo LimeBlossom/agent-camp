@@ -11,7 +11,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 
 const { admitSpawn, HeldStarts } = loadTs('src/main/spawnGate.ts');
 
-const on = { since: '2026-12-05T04:00:00.000Z', by: 'god', inFlight: [], working: [] };
+const on = { since: '2026-12-05T04:00:00.000Z', by: 'god', kind: 'shutdown', inFlight: [], working: [] };
 const todoOnly = [{ id: 'c1', status: 'todo' }];
 
 function rig(state, over = {}) {
@@ -33,7 +33,7 @@ test('a held start never reaches spawns.begin, and is recorded for replay', () =
   const { calls, held, deps } = rig(on);
   const opts = { id: 'pty-a', hive: { id: 'a' } };
   const r = admitSpawn(opts, null, deps);
-  assert.match(r.error, /restart/i);
+  assert.match(r.error, /shutdown/i);
   assert.deepEqual(calls, []);
   assert.deepEqual(held.take().map((h) => h.opts.id), ['pty-a']);
   assert.deepEqual(held.take(), [], 'taken once');
@@ -64,9 +64,9 @@ test('a user hire or manual respawn is let through while the restart is pending'
 
 test('card 2239: a doing card or mail is held too, no new turn starts while pending', () => {
   const a = rig(on, { cards: () => [{ id: 'c', status: 'doing' }] });
-  assert.match(admitSpawn({ id: 'p', hive: { id: 'a' } }, null, a.deps).error, /restart/i);
+  assert.match(admitSpawn({ id: 'p', hive: { id: 'a' } }, null, a.deps).error, /shutdown/i);
   const b = rig(on, { hasMail: () => true });
-  assert.match(admitSpawn({ id: 'p', hive: { id: 'a' } }, null, b.deps).error, /restart/i);
+  assert.match(admitSpawn({ id: 'p', hive: { id: 'a' } }, null, b.deps).error, /shutdown/i);
 });
 
 test('the held start is recorded once per agent: the latest opts win', () => {

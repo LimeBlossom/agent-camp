@@ -127,7 +127,7 @@ test('an agent whose open cards all wait on others is told which, not that nothi
   assert.doesNotMatch(text, NOTHING);
   assert.match(text, /`t-2298`/);
   assert.match(text, /`t-2411`/);
-  assert.match(text, /boss-review/);
+  assert.match(text, /waiting on review/, 'card 858: the boss-review kind is gone; a bare review reads as review');
   assert.match(text, /Reply "ready"/, 'it still waits rather than working a card in review');
   assert.doesNotMatch(text, /Start with/);
 });

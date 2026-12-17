@@ -254,13 +254,15 @@ test('a backlog proposal drained long ago no longer blocks a create with its tit
   } finally { rmTree(dir); }
 });
 
-test('a now proposal with the same title does not refuse the create', () => {
+// Card 2227: a create repeating an open proposal's title is linked to it, so the card keeps its origin.
+test('a now proposal with the same title links the create to its file (card 2227: Camp keeps the origin)', () => {
   const { dir, hiveRoot } = tmpHive();
   try {
     fs.mkdirSync(hiveRoot, { recursive: true });
-    writeProposal(hiveRoot, { ...valid, when: 'now' }, '/src/a');
+    const file = path.basename(writeProposal(hiveRoot, { ...valid, when: 'now' }, '/src/a').path);
     const made = bossCreateTitled(dir, hiveRoot, valid.title);
     assert.equal(made.ok, true, made.error);
+    assert.equal(made.createPayload.body.origin.proposal, file);
   } finally { rmTree(dir); }
 });
 

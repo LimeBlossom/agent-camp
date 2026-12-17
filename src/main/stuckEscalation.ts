@@ -33,7 +33,7 @@ interface StuckRecord {
 }
 
 export interface StuckEscalationDeps {
-  send(msg: { to: 'boss'; act: 'request'; subject: string; body: string }): unknown;
+  send(msg: { to: 'boss'; act: 'request'; bossKind: 'worker-stuck'; subject: string; body: string }): unknown;
   log(row: Record<string, unknown>): void;
   name(agentId: string): string;
   now?: () => number;
@@ -118,7 +118,7 @@ export class StuckEscalator {
       `Its last reply: ${reply ? `"${clip(reply)}"` : 'none recorded'}.`,
       `Camp holds further nudges for these cards until the set changes, you message ${name}, or you patch one of the cards.`
     ].join(' ');
-    this.deps.send({ to: 'boss', act: 'request', subject: `${name} is stuck`, body });
+    this.deps.send({ to: 'boss', act: 'request', bossKind: 'worker-stuck', subject: `${name} is stuck`, body });
     this.deps.log({ kind: 'stuck-escalation', agentId, cards: rec.cards, nudges: rec.times.length });
   }
 

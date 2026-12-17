@@ -9,8 +9,11 @@
  * which restarts the agent on the new model. Every request needs the token. Agent-written text reaches the page as JSON and is inserted with
  * textContent, never as HTML.
  */
+import { reviewWaitView } from '../shared/reviewWait';
 import { resultsFeed } from '../shared/resultsFeed';
 import { cardColumnsOf } from '../shared/waitingOn';
+import { awaitingCloseCounts } from '../shared/awaitingClose';
+import { isCardOrigin, type CardOrigin } from '../shared/cardOrigin';
 import { cardRelationLines } from '../shared/cardRelations';
 import { modelsLabel, type CardModelRun } from '../shared/cardModels';
 import { focusLabel, focusTitle } from '../shared/focusedTime';
@@ -71,6 +74,7 @@ interface Task {
   notes?: string; result?: string; createdAt?: string; startedAt?: string; doneAt?: string; updatedAt?: string; priority?: string | number;
   difficulty?: unknown;
   approveAction?: unknown;
+  origin?: unknown;
 }
 
 export interface AgentActivity {
@@ -89,6 +93,10 @@ export interface PhoneDeps {
   mergeProgress?: () => MergeProgressSnapshot;
   /** Stamps every unseen result seen (the Results tab on open); returns how many. */
   markResultsSeen?: () => number;
+  /** The desktop's own Results handlers (hive.replyToResult, followUpFromResult, reopenResultCard): the phone adds no copy of the logic. */
+  resultReply?: (cardId: string, at: string, text: string) => { ok: boolean; error?: string; assignee?: string | null; boss?: boolean };
+  resultFollowUp?: (cardId: string, at: string, note: string) => { ok: boolean; error?: string; cardId?: string };
+  resultReopen?: (cardId: string, at: string, reason: string) => { ok: boolean; error?: string };
   /** Per-agent live activity timing; unset leaves the fields null. */
   activity?: (agentId: string) => AgentActivity | undefined;
   /** Raw recent terminal output for an agent, ANSI included; null when it has no terminal. */
@@ -106,6 +114,10 @@ export interface PhoneDeps {
   /** The primary window's latest published store slice (desktop.ts). */
   state: () => unknown;
   tasks: () => unknown;
+  /** The Camp suite queue, for the Review wait reasons (card 869). */
+  suiteQueue?: () => ReadonlyArray<{ cardId?: string; branch?: string; gtRepo?: string; passedOver?: number }>;
+  /** The picker's ordering inputs (batch landing order, starvation bound, decline caps) so the shown position is the real run position. */
+  suiteOrderInputs?: () => Parameters<typeof reviewWaitView>[2];
   patchTask: (id: string, patch: Record<string, unknown>, opts?: { actor: string }) => boolean;
   sendToGod: (subject: string, body: string) => void;
   /** Appends one card to the ledger (HiveManager.addTask); false when it could not be written. Unset: the phone cannot add backlog items. */
@@ -115,7 +127,7 @@ export interface PhoneDeps {
   godId?: () => string;
   /** Routes an answer already saved on the card (HiveManager.routeHumanAnswer). Unset: the Boss is mailed. */
   routeAnswer?: (taskId: string, q: string, a: string) => void;
-  enqueue: (agentId: string, text: string) => boolean;
+  enqueue: (agentId: string, text: string) => boolean | Promise<boolean>;
   /** Writes a backend API key into the encrypted store (backendKeys.setBackendKey). Unset: secret asks cannot be saved. */
   saveBackendKey?: (backend: string, key: string) => { ok: boolean; error?: string };
   /** Folders images may be served from (hive, harness home, repos). */
@@ -139,6 +151,10 @@ export interface PhoneDeps {
   restartPending?: () => RestartPendingState | null;
   /** Sets (on) or clears the switch, the way the desktop title bar does. */
   setRestartPending?: (on: boolean, kind: RestartPendingKind) => { ok: boolean; error?: string };
+  /** Merge-only mode (new work paused while the merge queue drains). */
+  mergeOnly?: () => boolean;
+  /** Switches merge-only mode, the way the desktop banner does (setMergeOnly(on, 'lime')). */
+  setMergeOnly?: (on: boolean) => void;
   /** Live and surviving orphaned background jobs per agent (card 2282 + card 2339). */
   agentJobs?: () => Record<string, AgentJob[]>;
   /** Latest runaway-guard kill notice for an agent, if any (card 2339). */
@@ -147,12 +163,12 @@ export interface PhoneDeps {
   clearAgentJobs?: (agentId: string) => Promise<AgentJobClearResult> | AgentJobClearResult;
 }
 
-/** POST /api/restart-pending body: `on` is required; `kind` defaults to a restart. */
+/** POST /api/restart-pending body: `on` is required; turning it on needs kind 'shutdown' (a restart no longer waits for idle). */
 export function restartPendingBody(body: unknown): { ok: true; on: boolean; kind: RestartPendingKind } | { ok: false; error: string } {
   const b = (body && typeof body === 'object' ? body : {}) as { on?: unknown; kind?: unknown };
   if (typeof b.on !== 'boolean') return { ok: false, error: 'on must be true or false.' };
-  if (b.kind !== undefined && b.kind !== 'restart' && b.kind !== 'shutdown') return { ok: false, error: 'kind must be "restart" or "shutdown".' };
-  return { ok: true, on: b.on, kind: b.kind === 'shutdown' ? 'shutdown' : 'restart' };
+  if (b.on && b.kind !== 'shutdown') return { ok: false, error: 'kind must be "shutdown": a restart no longer waits for idle.' };
+  return { ok: true, on: b.on, kind: 'shutdown' };
 }
 
 /** The switch as the phone shows it: what it ends with, who set it, and the status line. */
@@ -240,6 +256,10 @@ export interface PhoneBoardEntry {
   createdAt: string; startedAt: string; doneAt: string; updatedAt: string; priority: unknown;
   /** What the card waits on, derived from its fields on this poll (tasksFilter.waitingOn). */
   waitingOn?: WaitingOn | null;
+  /** Where the card came from (card 2227): the Tasks row badges a daily review. */
+  origin?: CardOrigin;
+  /** Card 869: what a Review card waits on, one line (reviewWaitView). */
+  wait?: { kind: string; line: string; see?: string };
 }
 
 export interface PhoneTasksPanel {
@@ -250,6 +270,8 @@ export interface PhoneTasksPanel {
     assignees: Array<{ assignee: string; count: number }>;
     priorities: Record<TaskPriority, number>;
     waiting: Record<WaitingOn, number>;
+    /** Card 3390 views: handed-off cards awaiting close; the phone shows "Awaiting close N". */
+    awaitingClose?: { awaiting: number; stale: number };
   };
 }
 
@@ -374,8 +396,11 @@ export function phoneSnapshot(deps: PhoneDeps, build: string, view: TasksView = 
     });
   const live = tasks.filter((t) => !isBacklogged(t));
   const columnOf = cardColumnsOf(tasks);
+  const reviewWaits = reviewWaitView(tasks as never, deps.suiteQueue?.() ?? [], deps.suiteOrderInputs?.() as never);
   const panel = phoneTasksPanel(live.map((t) => ({
     waitingOn: waitingOn(t, tasks),
+    ...(isCardOrigin(t.origin) ? { origin: t.origin } : {}),
+    ...(reviewWaits.byCard[t.id] ? { wait: reviewWaits.byCard[t.id] } : {}),
     id: t.id, title: t.title ?? '', status: columnOf(t), assignee: t.assignee ?? '', project: realProject(deps, t),
     createdAt: typeof t.createdAt === 'string' ? t.createdAt : '',
     startedAt: typeof t.startedAt === 'string' ? t.startedAt : '',
@@ -400,7 +425,8 @@ export function phoneSnapshot(deps: PhoneDeps, build: string, view: TasksView = 
   const projects = deps.projects && deps.addTask ? [...deps.projects()] : [];
   const restartPending = restartPendingView(deps.restartPending?.() ?? null);
   const mergeProgress = deps.mergeProgress?.().lanes ?? [];
-  return { mergeProgress, agents, dormant, asks, results, board: panel.board, boardTotal: panel.boardTotal, taskOptions: panel.taskOptions, backlog, projects, live: !!st, limits, feedback, build, restartPending };
+  const mergeOnly = deps.mergeOnly?.() === true;
+  return { mergeOnly, mergeProgress, agents, dormant, asks, results, board: panel.board, boardTotal: panel.boardTotal, taskOptions: { ...panel.taskOptions, awaitingClose: awaitingCloseCounts(live, Date.now()) }, reviewWaitCounts: reviewWaits.counts, backlog, projects, live: !!st, limits, feedback, build, restartPending };
 }
 
 async function backlogCard(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean; error?: string }> {
@@ -528,6 +554,17 @@ async function dismissAsk(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean
   const qa = (task.humanQA ?? []).map((e) => (e === open ? { ...e, dismissedAt: now } : e));
   if (!deps.patchTask(task.id, { humanQA: qa })) return { ok: false, error: 'task changed; refresh' };
   return { ok: true };
+}
+
+/** A result's Reply, Make follow-up card or Reopen, through the same hive handlers the desktop uses. */
+function resultAction(deps: PhoneDeps, body: unknown, kind: 'reply' | 'followUp' | 'reopen'): { ok: boolean; error?: string; cardId?: string } {
+  const b = (body ?? {}) as { cardId?: unknown; at?: unknown; text?: unknown; reason?: unknown };
+  if (typeof b.cardId !== 'string' || typeof b.at !== 'string') return { ok: false, error: 'invalid result' };
+  const text = typeof b.text === 'string' ? b.text.trim() : typeof b.reason === 'string' ? b.reason.trim() : '';
+  if (kind !== 'reopen' && !text) return { ok: false, error: kind === 'reply' ? 'Write a reply first' : 'Write a note first' };
+  const run = kind === 'reply' ? deps.resultReply : kind === 'followUp' ? deps.resultFollowUp : deps.resultReopen;
+  if (!run) return { ok: false, error: 'not available here' };
+  return run(b.cardId, b.at, text);
 }
 
 async function answer(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean; error?: string; reload?: boolean }> {
@@ -733,6 +770,14 @@ export function startPhoneServer(deps: PhoneDeps): { server: Server; url: string
           json(res, set.ok ? 200 : 400, set);
           return;
         }
+        if (req.method === 'POST' && url.pathname === '/api/merge-only') {
+          if (!deps.setMergeOnly) { json(res, 501, { ok: false, error: 'not implemented' }); return; }
+          const b = await readBody(req) as { on?: unknown };
+          if (typeof b.on !== 'boolean') { json(res, 400, { ok: false, error: 'on must be true or false.' }); return; }
+          deps.setMergeOnly(b.on);
+          json(res, 200, { ok: true, on: deps.mergeOnly ? deps.mergeOnly() : b.on });
+          return;
+        }
         if (req.method === 'POST' && url.pathname === '/api/clear-pin') {
           if (!deps.clearPin) { json(res, 501, { ok: false, error: 'not implemented' }); return; }
           const b = await readBody(req) as { id?: unknown };
@@ -752,6 +797,9 @@ export function startPhoneServer(deps: PhoneDeps): { server: Server; url: string
         if (req.method === 'POST' && url.pathname === '/api/dismiss') { json(res, 200, await dismissAsk(deps, await readBody(req))); return; }
         if (req.method === 'POST' && url.pathname === '/api/secret') { json(res, 200, await saveSecret(deps, await readBody(req))); return; }
         if (req.method === 'POST' && url.pathname === '/api/answer') { json(res, 200, await answer(deps, await readBody(req))); return; }
+        if (req.method === 'POST' && url.pathname === '/api/results/reply') { json(res, 200, resultAction(deps, await readBody(req), 'reply')); return; }
+        if (req.method === 'POST' && url.pathname === '/api/results/follow-up') { json(res, 200, resultAction(deps, await readBody(req), 'followUp')); return; }
+        if (req.method === 'POST' && url.pathname === '/api/results/reopen') { json(res, 200, resultAction(deps, await readBody(req), 'reopen')); return; }
         if (req.method === 'POST' && url.pathname === '/api/results/seen') { json(res, 200, { ok: true, count: deps.markResultsSeen ? deps.markResultsSeen() : 0 }); return; }
         if (req.method === 'POST' && url.pathname === '/api/backlog') { json(res, 200, await backlogCard(deps, await readBody(req))); return; }
         if (req.method === 'POST' && url.pathname === '/api/backlog-add') { json(res, 200, await addBacklogItem(deps, await readBody(req))); return; }
@@ -760,7 +808,7 @@ export function startPhoneServer(deps: PhoneDeps): { server: Server; url: string
         if (req.method === 'POST' && url.pathname === '/api/message') {
           const b = await readBody(req) as { agentId?: unknown; text?: unknown };
           const ok = typeof b.agentId === 'string' && typeof b.text === 'string' && !!b.text.trim()
-            && deps.enqueue(b.agentId, b.text.trim());
+            && await deps.enqueue(b.agentId, b.text.trim());
           json(res, 200, { ok });
           return;
         }

@@ -366,6 +366,13 @@ test('R6 (card lo9apw): a finish() that throws before result.json is written sti
   assert.equal(r.ok, false);
   assert.match(r.summary, /could not record|finish/i);
   assert.equal(runner.running.size, 0);
+  // Review send-back 1: the sole job's own request must not keep the card waiting. The result moves it off blocked (a fresh
+  // session can start) and the .running request is archived, so recover() does not redeliver it at the next start.
+  assert.equal(f.card('c1').status, 'todo', 'the waiting card was moved on by the failed result');
+  const running = path.join(dir, '.running', 'ok.json');
+  assert.equal(fs.existsSync(running), false, 'the request left .running');
+  assert.ok(fs.existsSync(path.join(dir, '.failed', 'ok.json')), 'and was archived to .failed');
+  assert.equal(fs.existsSync(path.join(dir, '.done', 'ok.json')), false, 'not to .done');
 });
 
 test('R5: a finish() that throws on a job that could not start does not reject or leak', async (t) => {

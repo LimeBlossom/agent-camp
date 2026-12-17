@@ -406,17 +406,6 @@ test('T1m passedReviewTarget refuses a base-less entry: no target, no guessed br
   assert.notEqual(r && r.repo, '/reviewed/repo');
 });
 
-test('T1m triageSmallDone returns a reason naming the missing base and does not run triage', async (t) => {
-  const { repo, gt } = demakeRepo(t);
-  const { hive } = await hiveOver(t, noBase(repo, gt));
-  const lead = demakeCard();
-  hive.writeTasks([lead]);
-  const msg = { from: 'piplup', to: 'boss', act: 'done', cardId: CARD_ID, subject: CARD_ID + ' done', body: 'Branch: ' + BRANCH };
-  const out = await hive.triageSmallDone(msg, lead, [lead]);
-  assert.match(String(out), /base/i);
-  assert.ok(!(await logRows(hive)).some((r) => r.kind === 'small-triage'), 'triage did not run');
-});
-
 test('T1m looseEnds never reports a branch merged against a guessed base for a base-less entry', (t) => {
   const { repo, gt } = demakeRepo(t);
   const hiveRoot = path.join(tempDir(t, 'md-1240-hive-'), 'hive');
@@ -425,29 +414,7 @@ test('T1m looseEnds never reports a branch merged against a guessed base for a b
   assert.ok(!ends.branches.some((b) => b.repo === repo && b.merged === true), JSON.stringify(ends.branches));
 });
 
-describe(`T1j demake small-batch lead -> repo resolves, target main, triage runs; refused entry -> returns 'the repo of the batch could not be resolved'`, () => {
-// ─── T1j: hiveAutoMerge.triageSmallDone ──────────────────────────────────────
-
-test('T1j a derived-kind small-batch lead resolves its repo, so triage runs instead of "could not be resolved"', async (t) => {
-  const { repo, gt } = demakeRepo(t);
-  const { hive } = await hiveOver(t, [{ name: 'WWR', repo: gt, base: 'master' }, { name: DEMAKE, repo, base: 'main' }]);
-  const lead = demakeCard();
-  hive.writeTasks([lead]);
-  const msg = { from: 'piplup', to: 'boss', act: 'done', cardId: CARD_ID, subject: CARD_ID + ' done', body: 'Branch: ' + BRANCH };
-  let out;
-  try { out = await hive.triageSmallDone(msg, lead, [lead]); } catch (e) { out = 'threw after resolving: ' + e.message; }
-  assert.doesNotMatch(String(out), /repo of the batch could not be resolved/);
-});
-
-test('T1j a lead on a refused project returns the repo-could-not-be-resolved reason', async (t) => {
-  const { repo, gt } = demakeRepo(t);
-  const { hive } = await hiveOver(t, [{ name: 'WWR', repo: gt, base: 'master' }, { name: 'Shadow', repo: gt, base: 'main' }, { name: DEMAKE, repo, base: 'main' }]);
-  const lead = demakeCard({ project: 'Shadow' });
-  hive.writeTasks([lead]);
-  const msg = { from: 'piplup', to: 'boss', act: 'done', cardId: CARD_ID, subject: CARD_ID + ' done', body: 'Branch: ' + BRANCH };
-  assert.match(String(await hive.triageSmallDone(msg, lead, [lead])), /repo of the batch could not be resolved/);
-});
-});
+// T1j (triageSmallDone repo resolution) removed by card 2237: the small close takes repo/target from the merge result, so no batch repo is resolved.
 
 describe(`T1k demake card with unmerged demake branch -> branches has {demake repo, branch, merged:false} checked against main; T1l refused entries (named 'GT', duplicate norm name, path shared with legacy GT) -> refused repo not scanned under the derived name, legacy GT repo listed once under GT, no duplicate rows`, () => {
 // ─── T1k / T1l: dismissAsk.looseEnds ─────────────────────────────────────────

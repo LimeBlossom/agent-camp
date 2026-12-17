@@ -26,7 +26,7 @@ export function ResultsTab() {
   const drafts = useStore((s) => s.answerDrafts);
   const setAnswerDraft = useStore((s) => s.setAnswerDraft);
   // Which box is open under each entry: a reply, or the note for a follow-up card.
-  const [open, setOpen] = useState<Record<string, 'reply' | 'followUp'>>({});
+  const [open, setOpen] = useState<Record<string, 'reply' | 'followUp' | 'reopen'>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [status, setStatus] = useState<Record<string, string>>({});
 
@@ -52,7 +52,8 @@ export function ResultsTab() {
 
   const keyOf = (r: ResultFeedItem) => `result:${r.cardId}|${r.at}`;
   const followUpKeyOf = (r: ResultFeedItem) => `followUp:${r.cardId}|${r.at}`;
-  const openBox = (k: string, box: 'reply' | 'followUp') => setOpen((prev) => ({ ...prev, [k]: box }));
+  const reopenKeyOf = (r: ResultFeedItem) => `reopen:${r.cardId}|${r.at}`;
+  const openBox = (k: string, box: 'reply' | 'followUp' | 'reopen') => setOpen((prev) => ({ ...prev, [k]: box }));
   const closeBox = (k: string) => setOpen((prev) => { const next = { ...prev }; delete next[k]; return next; });
 
   const sendReply = async (r: ResultFeedItem) => {
@@ -81,6 +82,21 @@ export function ResultsTab() {
       if (!res.ok || !res.cardId) throw new Error(res.error ?? 'follow-up failed');
       setAnswerDraft(followUpKeyOf(r), '');
       setStatus((s) => ({ ...s, [k]: t('results.followUpFiled', { id: res.cardId }) }));
+      closeBox(k);
+      await refresh();
+    } catch (e) { setStatus((s) => ({ ...s, [k]: e instanceof Error ? e.message : String(e) })); }
+    setBusy(null);
+  };
+
+  const reopen = async (r: ResultFeedItem) => {
+    const k = keyOf(r);
+    if (busy) return;
+    setBusy(k);
+    try {
+      const res = await window.cth.hiveResultReopen(r.cardId, r.at, (drafts[reopenKeyOf(r)] ?? '').trim());
+      if (!res.ok) throw new Error(res.error ?? 'reopen failed');
+      setAnswerDraft(reopenKeyOf(r), '');
+      setStatus((s) => ({ ...s, [k]: t('results.reopened') }));
       closeBox(k);
       await refresh();
     } catch (e) { setStatus((s) => ({ ...s, [k]: e instanceof Error ? e.message : String(e) })); }
@@ -130,6 +146,21 @@ export function ResultsTab() {
                 <button onClick={() => openBox(keyOf(r), 'followUp')} disabled={!!busy} title={t('results.followUpTitle')} style={linkButton}>{t('results.followUp')}</button>
                 {status[keyOf(r)] && <span style={{ fontSize: 11, color: 'var(--cth-ink-500)' }}>{status[keyOf(r)]}</span>}
               </AnswerBox>
+            ) : open[keyOf(r)] === 'reopen' ? (
+              <AnswerBox
+                value={drafts[reopenKeyOf(r)] ?? ''}
+                onChange={(text) => setAnswerDraft(reopenKeyOf(r), text)}
+                onSend={() => void reopen(r)}
+                onCancel={() => closeBox(keyOf(r))}
+                busy={busy === keyOf(r)}
+                placeholder={t('results.reopenPlaceholder')}
+                sendLabel={t('results.reopenSend')}
+                busyLabel={t('results.sending')}
+                allowEmpty
+                autoFocus
+              >
+                {status[keyOf(r)] && <span style={{ fontSize: 11, color: 'var(--cth-ink-500)' }}>{status[keyOf(r)]}</span>}
+              </AnswerBox>
             ) : open[keyOf(r)] === 'followUp' ? (
               <AnswerBox
                 value={drafts[followUpKeyOf(r)] ?? ''}
@@ -149,6 +180,7 @@ export function ResultsTab() {
               <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
                 <button onClick={() => openBox(keyOf(r), 'reply')} title={t('results.replyTitle')} style={linkButton}>{t('results.reply')}</button>
                 <button onClick={() => openBox(keyOf(r), 'followUp')} disabled={!!busy} title={t('results.followUpTitle')} style={linkButton}>{t('results.followUp')}</button>
+                <button onClick={() => openBox(keyOf(r), 'reopen')} disabled={!!busy} title={t('results.reopenTitle')} style={linkButton}>{t('results.reopen')}</button>
                 {status[keyOf(r)] && <span style={{ fontSize: 11, color: 'var(--cth-ink-500)' }}>{status[keyOf(r)]}</span>}
               </div>
             )}

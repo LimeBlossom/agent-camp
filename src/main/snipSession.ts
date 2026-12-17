@@ -5,11 +5,12 @@
  * open does nothing.
  */
 import type { Rect } from '../shared/snip';
-import type { SnipContext, StackWindow } from './snipContext';
+import { artifactLinkOf, type SnipContext, type StackWindow } from './snipContext';
+import type { SnipSetPriority } from '../shared/snip';
 import type { FileSnipResult, SnipInput } from './snipCard';
 
 export type SnipMode = 'start' | 'backlog';
-export interface NoteResult { note: string; mode: SnipMode }
+export interface NoteResult { note: string; mode: SnipMode; priority?: SnipSetPriority }
 
 export interface SnipSessionDeps {
   /** Read BEFORE the overlay opens, or the overlay is the window under the snip. */
@@ -41,8 +42,12 @@ export function createSnipSession(deps: SnipSessionDeps) {
     const context = await deps.context(stack, region.rect);
     const asked = await deps.askNote(region.png, context);
     if (asked === null) return { status: 'cancelled', at: 'note' };
-    const { note, mode } = typeof asked === 'string' ? { note: asked, mode: 'start' as const } : asked;
-    const out = await deps.file({ note, mode, png: region.png, context, now });
+    const { note, mode, priority } = typeof asked === 'string' ? { note: asked, mode: 'start' as const, priority: undefined } : asked;
+    // No in-process tab reader exists, so a link Lime pastes into the note is the way a browser tab's
+    // artifact reaches the card (the card text itself is the only thing read; no tab or history is).
+    const pasted = context.artifactUrl ? null : artifactLinkOf(note);
+    const filed = pasted ? { ...context, artifactUrl: pasted } : context;
+    const out = await deps.file({ note, mode, priority, png: region.png, context: filed, now });
     if (!out.ok) throw new Error(out.error);
     return { status: 'filed', cardId: out.cardId };
   }

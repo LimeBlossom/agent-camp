@@ -1,5 +1,7 @@
 // Types, constants and small pure helpers of the Hive (split out of hive.ts by card 4500).
 import type { AgentMcp } from '../shared/agentMcp';
+import type { BossMailKind } from '../shared/bossLane';
+import type { CardOrigin } from '../shared/cardOrigin';
 import type { HiveStore } from './hiveSeams';
 import type { AgentProvider } from '../shared/agentProvider';
 import type { ApproveAction, LimeApproval } from './approvedMerge';
@@ -111,12 +113,33 @@ export interface HiveMessage {
   partial?: boolean;
   /** A worker's done that asks the Boss to rule before merging. */
   needsBossDecision?: { q: string };
+  /** Camp code's name for a Boss-bound mail (shared/bossLane.ts): it fixes the Decider or Dispatcher lane. Dropped from an agent's outbox. */
+  bossKind?: BossMailKind;
 }
 
 /** One question→answer exchange with the human, recorded ON the task card so
  *  the decision trail stays with the work it unblocked. */
 /** Card 827: what re-drives a done held at the merge gate (the merge review and merge run again with these). */
 export interface PlayerTextDone { sender: string; msg: HiveMessage; initial: { repo: string; branch: string; head: string; target: string; testLine: string; cardId?: string; worktree?: string } }
+/** A card's review wait (card 858): by names who acts next, 'lime' (an open ASK ME) or a reviewer agent holding an open
+ *  review card of it. ROUTE_PENDING (reviewWaitRoute.ts) is a planner's hand-off the router settles in the same pass. */
+export interface ReviewWait {
+  by: string;
+  requestedAt: string;
+  head?: string;
+  round?: number;
+  stage?: 'merge-review' | 'reviewer' | 'no-reviewer';
+  reviewCard?: string;
+  done?: { from: string; subject: string; body: string };
+  doneAt?: number;
+  merged?: { head: string; target: string };
+  /** Lime asks opened for this wait (a lost ask is asked again once). */
+  asks?: number;
+  /** With by ROUTE_PENDING: the cause the router routes on. */
+  cause?: string;
+  reason?: string;
+  testsReadyOnly?: boolean;
+}
 
 export interface HumanQA {
   q: string;
@@ -136,6 +159,8 @@ export interface HumanQA {
   answers?: 'yes_no' | string[];
   /** The ask carried the card's typed tokens field (ask_lime tokens): Lime's Yes records tokens.limeApproval when the net is higher. */
   tokensAsk?: boolean;
+  /** Option labels (of `answers`) that approve the merge or the net-higher cost: ask_lime approve_answers. */
+  approves?: string[];
 }
 
 export interface HiveTask {
@@ -183,10 +208,12 @@ export interface HiveTask {
   parkedAt?: string;
   /** Set while Lime has the card shelved in the Backlog (shared/backlog.ts). */
   backloggedAt?: string;
+  /** Where the card came from, derived from its proposal at creation (shared/cardOrigin.ts, card 2227). */
+  origin?: CardOrigin;
   /** Typed Boss review wait (set by done/testsReady/awaiting-boss-merge, cleared on close or reopen). */
   /** A wait on a review: the Boss's (requestedAt only) or, with `by`, the reviewer agent's (card 2441). `done` keeps the
    *  worker's done so an accept replays it through the merge path, restart-safe. */
-  review?: { head?: string; requestedAt: string; by?: string; round?: number; stage?: 'merge-review' | 'reviewer' | 'no-reviewer'; reviewCard?: string; done?: { from: string; subject: string; body: string }; doneAt?: number; merged?: { head: string; target: string } };
+  review?: ReviewWait;
   /** Card 2441: on a review card, what the reviewer reviews; the harness fills it in. */
   /** The accepted head whose replayed done was declined for its own text (no test result line): replaying it again at a Camp start cannot merge it. */
   replayDecline?: { head: string; reason: string };
@@ -203,6 +230,8 @@ export interface HiveTask {
   leftoverOf?: string;
   /** Who set reviewVerdicts: a close counts them only when it is the reviewer (card 2441). */
   reviewVerdictsBy?: string;
+  /** Card 799: "<finding ids>@<last merge sha>" of the verdicts-recorded mail already sent to the Boss. */
+  verdictsReadyMark?: string;
   /** The card's branch, its typed coverage map and typed tokens (written by the reviewer's accept or the Boss's close). */
   branch?: string;
   coverage?: Array<{ step: number; evidence: string }>;
@@ -210,7 +239,7 @@ export interface HiveTask {
   /** Card 2441: the Boss exceptions already mailed for this card, one per key. */
   bossExceptions?: Array<{ kind: string; key: string; at: string }>;
   /** Typed Boss triage wait for legacy blocked cards with no other wait. */
-  bossTriage?: { at: string; reason?: string; done?: { from: string; subject: string; body: string } };
+  bossTriage?: { at: string; reason?: string; waitingOn?: 'lime' | 'boss'; done?: { from: string; subject: string; body: string } };
   /** Typed broker wait: a Unity run or a request_job job of the assignee's holds this card (card 2493). */
   unityBroker?: unknown;
   /** Card 2493: results of long jobs filed for this card, newest last (shared/jobResults.ts). */
@@ -248,6 +277,8 @@ export interface HiveTask {
   sendBacks?: number;
   /** card.sendBacks when the Boss last reworked the card: REVIEW_SEND_BACK_CAP counts the send-backs after it. */
   sendBackCapBase?: number;
+  /** queueDecline.count when the Boss last lifted a hold: GATE_DECLINE_BOSS_AT counts the gate declines after it. */
+  declineCapBase?: number;
   /** The worker a send-back took this pool card from (card 2409): its later done on the card is refused. */
   requeuedFrom?: string;
   sendBackHistory?: Array<{ answer: string; when: string }>;
@@ -257,6 +288,8 @@ export interface HiveTask {
   /** Set by ask_lime on_approve: the merge the harness runs when Lime approves the
    *  question in `approveAction.q` (approvedMerge.ts). Cleared once spent. */
   approveAction?: ApproveAction;
+  /** The approveAction a non-approving answer spent: the Boss recording Lime's later approving words restores it (askRelay boss-recorded). */
+  spentApproveAction?: ApproveAction;
   /** Lime's recorded approval of the merge ask (head and patch ids); outlives approveAction (card 2157). */
   limeApproval?: LimeApproval;
   /** Conflicts the merge gate resolved on a scratch copy and had reviewed (gateConflict.ts): the resolved head inherits the review and approval of the head it came from. Harness-written, never an input. */
@@ -264,18 +297,22 @@ export interface HiveTask {
   /** Card 3961: a merge ask held off ASK ME until its head has a merge review with no unresolved blocking finding. */
   heldAsk?: { entry: HumanQA; action: ApproveAction; since: string; blockedHead?: string; failedHead?: string };
   /** Card 827: the done held at the merge gate while Lime rules on wording the card did not ask for (keep or cut). */
-  playerTextHold?: { strings: string[]; head: string; q: string; askedAt: string; done?: PlayerTextDone };
+  playerTextHold?: { strings: string[]; head: string; q: string; askedAt: string; owner?: string; done?: PlayerTextDone };
   /** Card 827: strings Lime kept, and strings she cut; both outlive a reassign, since Lime ruled on the words. */
   playerTextApproved?: string[];
   playerTextCut?: string[];
   /** Card 827: commits whose game-writing load could not be read, held for the Boss's writingLoadAccept. */
-  writingLoadHold?: { keys: string[]; head: string; done?: PlayerTextDone };
+  writingLoadHold?: { keys: string[]; head: string; owner?: string; done?: PlayerTextDone };
   /** Card 827: hold keys (session:sha7) the Boss accepted as loaded. */
   writingLoadAccepted?: string[];
   /** Card 827: a held done to drive through the merge review again (set by keep or an accept; the sweep runs it). */
   playerTextRedrive?: PlayerTextDone;
   /** The Boss's passed review (reviewPassedMerge.ts): a rebase-only done merges with no second pass. Cleared once spent. */
   reviewPassed?: ReviewPassed;
+  /** Card 930: a fix card's proof (symptomCheck.ts), the head the harness verified it at, and a worker's cannot-reproduce note. */
+  symptomCheck?: import('./symptomCheck').SymptomCheck;
+  symptomCheckVerified?: { head: string; at: string };
+  cannotReproduce?: { reason: string };
   /** Card 5567: a landed passed review closed this card; its worktree closeout is still owed (retried each pool pass). */
   passedReviewCloseout?: PassedReviewCloseout;
   /** Set by the Boss when the branch needs Lime's approval before integration. */
@@ -289,6 +326,8 @@ export interface HiveTask {
   closeHeld?: string;
   /** Harness-owned: the full-suite auto-merge check declined this branch head (card 1888). A done at the same head is refused. */
   suiteDecline?: { repo: string; branch: string; head: string; failing: string[]; reason: string; at: string };
+  /** Card 798: the gate's decline streak on one branch, which caps the job's priority jump (nextCampSuiteJob). */
+  queueDecline?: QueueDecline;
   /** Harness-owned: the head of the work the Boss or a reviewer last sent back (card 2450). A done at this head or an
    *  ancestor of it is refused, not merged: the worker has sent no new commits since. */
   sentBackHead?: { head: string; at: string; by: string };
@@ -302,7 +341,7 @@ export interface HiveTask {
   /** Harness-owned: a human answer held back because `for` was busy on another card; released when it is free. */
   heldAnswer?: { for: string; since: string };
   /** A worker's "red tests committed" signal (taskPatch.ts testsReady): the branch and head the failing tests sit on. */
-  testsReady?: { branch: string; worktree: string; head: string; then: 'implement' | 'handoff'; uncovered?: string | { step: number; why: string }[]; declaredAt: string };
+  testsReady?: { branch: string; worktree: string; head: string; then: 'implement' | 'handoff'; uncovered?: string | { step: number; why: string }[]; evidence?: string; kind?: 'test-fix'; declaredAt: string };
   /** Ordered steps, each with its own work kind (shared/cardSteps.ts); absent means the card's kind, with tests (code) first when tests is on (code default). */
   steps?: CardStep[];
   /** Boss resolution for a dead/archived holder's dirty worktree on this card. */
@@ -314,7 +353,7 @@ export interface HiveTask {
   /** Steps a worker finished with stepDone (taskPatch.ts); a tests step finishes with testsReady instead. */
   stepsDone?: Array<{ step: number; title: string; kind?: WorkKind; summary: string; by: string; at: string }>;
   /** Harness-owned: the tests-to-implementation checkpoint on this card (testsCheckpoint.ts). */
-  testsCheckpoint?: { state: 'asked' | 'done'; askedAt: string; resolvedAt?: string; outcome?: 'restart' | 'no-restart'; /** The assignee it settled for: a reassigned card is unsettled for the new assignee (card 1183). */ assignee?: string };
+  testsCheckpoint?: { state: 'asked' | 'done'; askedAt: string; resolvedAt?: string; outcome?: 'restart' | 'no-restart'; /** The testsReady head it settled for: another head is unsettled (card 1183-2). */ head?: string; /** The assignee it settled for: a reassigned card is unsettled for the new assignee (card 1183). */ assignee?: string };
   /** Short board project name ("WWR", "PokeCamp"); campTools VALID_PROJECTS. */
   project?: string;
   /** Files saved with the card, e.g. a hotkey snip's PNG, context and logs (snipCard.ts). */
@@ -335,6 +374,8 @@ export interface AgentMeta {
   isAssistant?: boolean;
   /** Spawned for direct assignment only: never enrolled in poolAssignment.workers. */
   directAssignOnly?: boolean;
+  /** Pichu, the Boss's dispatcher lane (shared/bossLane.ts). Created by Camp, never pooled. */
+  isDispatcher?: boolean;
 }
 
 export interface RegistryAgent extends AgentMeta {
@@ -423,6 +464,8 @@ export interface WorkerContext {
   layer: KindLayer | null;
   /** Every user skill name, for Claude's skillOverrides. */
   skills: string[];
+  /** Every user custom agent type (~/.claude/agents), hidden unless the kind layer lists it. */
+  agents: string[];
 }
 
 export const HOP_CAP = 12;
@@ -458,8 +501,14 @@ export const BATCH_DECLINED_TIPS_KEPT = 500;
 export const GT_SUITE_JOB_BOUND_MS = 90 * 60 * 1000;
 /** Batch verdicts kept for queued dones whose own job has not run yet. */
 export const GT_BATCH_VERDICT_MAX = 32;
+/** Saved batch gate runs kept for a restart to replay; a bisect of the largest batch makes at most CAMP_BATCH_RUNS_MAX. */
+export const BATCH_RUN_CACHE_MAX = 64;
+/** A bisect that has this many greens stops splitting and lands them; the rest wait for the next batch. */
+export const CAMP_BATCH_LAND_AT = 8;
 /** Gate runs one batch may spend bisecting before it leaves the rest to their own jobs: every merge in the serial lane waits on the batch. */
 export const CAMP_BATCH_RUNS_MAX = 12;
+/** How much of a red batch run's first reason line its camp-batch-gate-run row keeps. */
+export const BATCH_RUN_REASON_CHARS = 300;
 /** Most dones one batch gate combines; a lane's window starts here, halves after a batch with a red or unjudged done, and grows by one after a clean one. */
 export const CAMP_BATCH_SIZE_MAX = 16;
 /** The smallest window a run of red batches can shrink a lane to. */
@@ -467,7 +516,9 @@ export const CAMP_BATCH_SIZE_MIN = 2;
 /** A conflicting branch forked this long before its target's tip goes back to its worker to rebase; the gate resolver does not try it. */
 export const GATE_RESOLVE_FORK_AGE_MAX_MS = 24 * 60 * 60 * 1000;
 /** How long a card the gate declined stays reserved for the worker whose branch it is (preferredUntil). */
-export const DECLINE_RESERVE_MS = 30 * 60_000;
+export const DECLINE_RESERVE_MS = 5 * 60_000;
+/** Gate declines with failing tests a branch takes since the Boss last lifted a hold; the one reaching it holds the card for the Boss (Lime 12-15). */
+export const GATE_DECLINE_BOSS_AT = 2;
 /** Conflict stacks the gate resolves at once; each run holds a scratch worktree and a resolver or reviewer agent. */
 export const GATE_CONFLICT_STACKS_MAX = 3;
 /** Resolver summaries a stack hands the next resolve on the same files. */
@@ -772,9 +823,9 @@ export function suiteDeclineDetail(head: string, failing: readonly string[]): st
 /** A done refused during a base check: where it waits (renamed to archived) and where it goes back (full). */
 export type HeldDone = { from: string; full: string; archived: string };
 /** A done held for a missing piece: the piece the harness waits for, and for a typecheck hold the worktree head it last checked. */
-export type PieceHeldDone = HeldDone & { piece: 'tokens' | 'testsReady' | 'typecheck'; head?: string };
+export type PieceHeldDone = HeldDone & { piece: 'tokens' | 'testsReady' | 'typecheck' | 'symptomCheck'; head?: string; heldAt?: string; bossAskedAt?: string; unverifiedLogged?: boolean; reason?: string; mailKey?: string };
 /** How a held done's missing piece reads in the card note the Boss sees (Boss note 12-07: tell the Boss of a held done). */
-export const PIECE_LABEL: Record<PieceHeldDone['piece'], string> = { tokens: 'typed tokens', testsReady: 'testsReady', typecheck: 'a commit that typechecks' };
+export const PIECE_LABEL: Record<PieceHeldDone['piece'], string> = { tokens: 'typed tokens', testsReady: 'testsReady', typecheck: 'a commit that typechecks', symptomCheck: 'a symptom check' };
 export const PIECE_HOLD_NOTE = 'Your done is held, not lost: the harness replays it itself when this lands, so send only this and no done again.';
 /** A done kept for the Boss's review of its head (card 2182): the card id it was held on. */
 export type ReviewHeldDone = HeldDone & { cardId: string };
@@ -826,4 +877,23 @@ export function writeIfChangedIn(store: HiveStore, path: string, data: string): 
 export function writeIfChanged(path: string, data: string, enc: BufferEncoding): void {
   try { if (readFileSync(path, enc) === data) return; } catch { /* missing: write it */ }
   writeFileSync(path, data, enc);
+}
+
+/** Card 798: a branch's run of gate declines. A green on the branch, or the card closing or going done, drops it. */
+export type QueueDecline = { branch: string; head: string; count: number; at: string; /** the worker whose branch was declined; a pool reassign to another agent does not inherit the streak */ agent?: string };
+/** A decline record older than this is no streak: it neither caps a job nor counts toward the next decline. */
+export const QUEUE_DECLINE_TTL_MS = 24 * 60 * 60 * 1000;
+
+/** True for a record that still caps a job on `branch` at `nowMs`. */
+export function queueDeclineLive(prev: QueueDecline | undefined, branch: string, nowMs: number, agent?: string): prev is QueueDecline {
+  if (!prev || prev.branch !== branch) return false;
+  // A record or job with no agent (legacy record, unattributed job) matches any agent.
+  if (agent && prev.agent && prev.agent !== agent) return false;
+  const at = Date.parse(prev.at);
+  return Number.isFinite(at) && nowMs - at < QUEUE_DECLINE_TTL_MS;
+}
+
+/** The record after one more decline of `branch` at `head`: the count goes up on a live record for the same branch, else starts at 1. */
+export function queueDeclineRecord(prev: QueueDecline | undefined, branch: string, head: string, nowMs: number, agent?: string): QueueDecline {
+  return { branch, head, ...(agent ? { agent } : {}), count: queueDeclineLive(prev, branch, nowMs, agent) ? prev.count + 1 : 1, at: new Date(nowMs).toISOString() };
 }

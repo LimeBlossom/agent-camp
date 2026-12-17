@@ -1,7 +1,7 @@
 'use strict';
 
 // Card task-20261207194000-2292: a card in status 'doing' with backloggedAt set
-// must not hold a when:idle restart, must not count as busy in the pool or fleet,
+// must not hold a pending shutdown, must not count as busy in the pool or fleet,
 // must move out of 'doing' when parked, and existing bad cards must be migrated.
 
 const test = require('node:test');
@@ -28,7 +28,7 @@ function makeTempHive(tasks) {
   return { dir, hiveDir, tasksPath: path.join(hiveDir, 'tasks.json'), mgr: new HiveManager(() => dir) };
 }
 
-test('a doing card with backloggedAt set does not hold a when:idle restart', () => {
+test('a doing card with backloggedAt set does not hold a pending shutdown', () => {
   const tasks = [
     { id: 'wwr-policy-adoption-check-dec1', status: 'doing', backloggedAt: BACKLOGGED_AT, assignee: 'bulbasaur' }
   ];
@@ -51,7 +51,7 @@ test('a doing card with backloggedAt set does not hold a when:idle restart', () 
     log: () => {},
     now: () => new Date('2026-12-07T19:40:00.000Z')
   });
-  const res = rp.set('god', tasks, work, 'restart');
+  const res = rp.set('god', tasks, work, 'shutdown');
   assert.equal(res.ok, true);
   assert.equal(fired, 1);
   assert.deepEqual(rp.state()?.inFlight, []);

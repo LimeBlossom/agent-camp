@@ -1,0 +1,122 @@
+/** Camp MCP tool definitions, cards area (create_card, patch_card, dispatch). Moved from campTools.ts. */
+
+import { TOKENS_SHAPE } from '../shared/closeFields';
+import { WORK_KIND_GUIDE } from '../shared/workKind';
+import { ANSWERS_SCHEMA, STEPS_SCHEMA, LANE_SCHEMA, TESTS_SCHEMA, APPROVAL_REQUIRED_SCHEMA, CARD_RELATION_FIELDS, VALID_PROJECTS, CREATE_STATUSES, type McpToolDefinition } from './campToolSchemas';
+
+export const CREATE_CARD_TOOL: McpToolDefinition = {
+  name: 'create_card',
+  description: 'Create a new task card on the Poke Camp kanban board. Returns only after the harness applied or refused the edit: ok:true with the real id and applied fields, or ok:false with the reason and the refused payload (fix and resend in the same turn); no answer in time returns ok:false "not applied". Blocked is derived from waits (dependsOn, humanQAAppend, backloggedAt), never a status: pass question_md + answers or dependsOn in the same create so the card is born waiting and its assignee is not woken for it.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      ...CARD_RELATION_FIELDS,
+      title: { type: 'string', description: 'Short summary of the task' },
+      description: { type: 'string', description: 'Task description / specification' },
+      project: { type: 'string', enum: VALID_PROJECTS as unknown as string[], description: 'Project name' },
+      priority: { type: 'string', description: 'Priority: high, medium, or low' },
+      assignee: { type: 'string', description: 'Agent ID for manual assignment' },
+      assignment: { type: 'string', enum: ['pool', 'manual'], description: 'Use pool in place of assignee for generic code, research or neural-net' },
+      preferredAssignee: { type: 'string', description: 'Optional preferred worker ID for a pool card' },
+      difficulty: { type: 'string', description: 'easy, normal, or hard' },
+      kind: { type: 'string', description: WORK_KIND_GUIDE },
+      kindReason: { type: 'string', description: 'Required to override kind "code" on WWR/HoverboardHostile/ChillSeekers cards naming splat, felt, sprite, strip or export, or kind image-making on a Claude-engine assignee (image work goes to an image worker with engines ["codex@50"] or the agy image-generator route)' },
+      needs: { type: ['array', 'null'], items: { type: 'string', enum: ['unity', 'network', 'chrome'] }, description: 'Capabilities the work needs: "unity" (Unity batch runs through the broker), "network" (Codex sandbox network), "chrome" (Claude in Chrome: Code Mode off, --chrome). The assignee gets them while the card is open; null clears' },
+      steps: STEPS_SCHEMA,
+      tests: TESTS_SCHEMA,
+      lane: LANE_SCHEMA,
+      bugFix: { type: 'boolean', description: 'Bug fix: its close needs video' },
+      approvalRequired: APPROVAL_REQUIRED_SCHEMA,
+      dependsOn: { type: 'array', items: { type: 'string' }, description: 'Ids of existing cards this card waits on; it does not start until they are done' },
+      id: { type: 'string', description: 'Custom task ID' },
+      fromProposal: { type: 'string', description: "The proposalFile field of a Card proposal mail (also named in its body). It never shelves the card: only Lime puts a card in the Backlog, through backloggedAt with backlogQuote once he says backlog on the card" },
+      fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the work may touch; merge refuses changes outside them' },
+      status: { type: 'string', enum: [...CREATE_STATUSES], description: 'todo (default; wakes the assignee unless waiting on dependsOn/humanQA/backlog), doing, or done' },
+      question_md: { type: 'string', description: 'A decision for Lime, asked on the new card (same rules as ask_lime question_md); the card is born blocked until he answers' },
+      answers: ANSWERS_SCHEMA
+    },
+    required: ['title', 'project'],
+    anyOf: [
+      { required: ['assignee'] },
+      { required: ['assignment'], properties: { assignment: { const: 'pool' } } }
+    ]
+  }
+};
+
+export const PATCH_CARD_TOOL: McpToolDefinition = {
+  name: 'patch_card',
+  description: 'Patch fields on an existing task card. Returns only after the harness applied or refused the edit: ok:true with the real id and applied fields, or ok:false with the reason and the refused payload (fix and resend in the same turn); no answer in time returns ok:false "not applied".',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      ...CARD_RELATION_FIELDS,
+      id: { type: 'string', description: 'Task card ID' },
+      status: { type: 'string', description: 'todo, doing, blocked, or done' },
+      title: { type: 'string', description: 'Task title' },
+      description: { type: 'string', description: 'Task description' },
+      project: { type: 'string', enum: VALID_PROJECTS as unknown as string[], description: 'Project name' },
+      priority: { type: 'string', description: 'Priority: high, medium, or low' },
+      assignee: { type: 'string', description: 'Agent ID (cannot be cleared)' },
+      assignment: { type: 'string', enum: ['pool', 'manual'], description: 'Pin with manual and an assignee, or explicitly queue eligible unstarted work with pool' },
+      preferredAssignee: { type: ['string', 'null'], description: 'Preferred pool worker ID, or null to clear' },
+      difficulty: { type: 'string', description: 'easy, normal, or hard' },
+      kind: { type: 'string', description: WORK_KIND_GUIDE },
+      kindReason: { type: 'string', description: 'Required to override kind "code" on WWR/HoverboardHostile/ChillSeekers cards naming splat, felt, sprite, strip or export, or kind image-making on a Claude-engine assignee (image work goes to an image worker with engines ["codex@50"] or the agy image-generator route)' },
+      needs: { type: ['array', 'null'], items: { type: 'string', enum: ['unity', 'network'] }, description: 'Capabilities the work needs: "unity" (Unity batch runs through the broker), "network" (Codex sandbox network). The assignee gets them while the card is open; null clears' },
+      dirtyWorktreeResolution: { type: ['string', 'null'], enum: ['keep', 'discard', null] },
+      designRows: { type: 'array', items: { type: 'string' }, description: 'Narrow a passed design: the test names of the rows to keep' },
+      writingLoadAccept: { type: 'boolean', enum: [true], description: 'Accept the commits held as "game-writing load could not be verified"; the merge resumes' },
+      steps: STEPS_SCHEMA,
+      tests: TESTS_SCHEMA,
+      lane: LANE_SCHEMA,
+      approvalRequired: APPROVAL_REQUIRED_SCHEMA,
+      notes: { type: 'string', description: 'Replace notes' },
+      notesAppend: { type: 'string', description: 'Append note line' },
+      brief: { type: 'string', description: 'Handoff brief' },
+      briefAppend: { type: 'string', description: 'Append brief line' },
+      result: { type: 'string', description: 'Outcome summary' },
+      tokens: { type: 'object', description: 'Token cost, required to close a PokeCamp card (net higher waits for Lime to approve the ask; the harness records it): ' + TOKENS_SHAPE, properties: { net: { type: 'string', enum: ['lower', 'same', 'higher'] }, adds: { type: 'string' }, removes: { type: 'string' }, payer: { type: 'string' }, reason: { type: 'string' } }, required: ['net', 'adds', 'removes', 'payer', 'reason'] },
+      bugFix: { type: 'boolean', description: 'Bug fix: its close needs video' },
+      videoEvidence: { type: 'string', description: 'Absolute game video path' },
+      noVideoReason: { type: 'string', description: 'Why no video applies' },
+      coverage: { type: 'array', description: 'Closing a tests-first card whose handoff left uncovered steps: one entry per numbered step, {step, evidence} (shipped commit and its test); a step inside the card\'s scope that is not done goes back to its worker (send the card back), and only a step outside it is {step, card, outOfScope} (the follow-up card naming this one, and why the step lies outside it)', items: { type: 'object', properties: { step: { type: 'number' }, evidence: { type: 'string' }, card: { type: 'string' }, outOfScope: { type: 'string' } }, required: ['step'] } },
+      reviewVerdicts: { type: 'object', description: 'Closing a card whose merged commits have merge-review findings: {"<sha>#<n>": "false"|"fixed"} for every finding. A real finding inside the card\'s scope goes back to its worker on this card (send it back) and is judged "fixed" once fixed; only one outside its scope is {"verdict":"real","card":"<follow-up card id>","outOfScope":"<why it is outside this card>"}. The close is refused naming findings with no verdict; the harness records the verdicts' },
+      mergesAppend: { type: 'object', description: 'Link a merge to the card: {sha, repo, target}. The harness and the merge tool (with cardId) do it; use it only for a merge done by hand', properties: { sha: { type: 'string' }, repo: { type: 'string' }, target: { type: 'string' } }, required: ['sha', 'repo', 'target'] },
+      merge: { type: 'boolean', description: 'false closes a dropped card unmerged' },
+      humanQAAppend: { type: 'object', description: 'Add human QA entry' },
+      dependsOn: { type: 'array', items: { type: 'string' }, description: 'Card dependencies' },
+      backloggedAt: { type: ['string', 'null'], description: 'ISO time to shelve (only when Lime said backlog on this card; requires backlogQuote), or null to un-backlog' },
+      backlogQuote: { type: 'string', description: 'Exact quote of Lime\'s answer on this card saying backlog; Camp refuses a shelve whose quote is not in the card\'s answers' },
+      waitingOn: { type: 'null', description: 'Lift a park; needs notesAppend' },
+      fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the work may touch; merge refuses changes outside them' },
+      resultsAppend: { type: 'object', description: 'Add a Results tab entry: {text, label: "answer"|"check", images?, videos?}', properties: { text: { type: 'string' }, label: { type: 'string', enum: ['answer', 'check'] }, images: { type: 'array', items: { type: 'string' } }, videos: { type: 'array', items: { type: 'string' } } }, required: ['text', 'label'] },
+      difficultyReason: { type: 'string', description: 'Why the difficulty was set' },
+      engine: { type: ['string', 'null'], description: 'Model override ("provider/model", or null to clear) from Lime\'s words; requires engineQuote' },
+      engineQuote: { type: 'string', description: 'Exact quote of Lime\'s answer requesting the engine' },
+      netAllow: { type: 'array', items: { type: 'string' }, description: 'Host names the assignee may reach' },
+      approveAction: { type: 'object', description: 'Action the harness runs when Lime approves' },
+      reviewPassed: { type: ['object', 'null'], description: 'Record that your review passed at head H: {repo, worktree, branch, target, head, tokens?, coverage?}. A worker done whose rebase changes nothing but the base (same patch ids, green # lines) is then merged and closed by the harness with no second review; null clears' },
+      nickname: { type: ['string', 'null'], description: 'Agent nickname' },
+      testsReady: { type: 'object', description: 'Tests-first checkpoint {branch, worktree, head, uncovered}' },
+      stepDone: { type: 'object', description: 'Finish a step {step, summary}' },
+      escalate: { type: 'object', description: 'Escalate model tier {reason}' },
+      rework: { type: 'object', description: 'Send the card back to its worker: fixes (the fix list, kept on the card); escalate false for small errors or {reason} when the model failed (moves it up a tier). The card goes to todo and a fresh session starts', properties: { fixes: { type: 'string' }, escalate: { oneOf: [{ type: 'boolean', enum: [false] }, { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'] }] } }, required: ['fixes', 'escalate'] }
+    },
+    required: ['id']
+  }
+};
+
+export const DISPATCH_TOOL: McpToolDefinition = {
+  name: 'dispatch',
+  description: 'Assign card and record work contract without sending a direct message',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      card: { description: 'Card ID string or card creation object' },
+      assignee: { type: 'string', description: 'Agent ID to dispatch to' },
+      contract: { description: '4-part contract string or {objective, output, tools, boundaries} object' },
+      project: { type: 'string', enum: VALID_PROJECTS as unknown as string[], description: 'Project name' }
+    },
+    required: ['card', 'assignee', 'contract']
+  }
+};

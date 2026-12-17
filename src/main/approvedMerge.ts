@@ -10,7 +10,7 @@
  * a hedged or negative answer) goes to the Boss.
  */
 
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -20,7 +20,8 @@ import { cleanGitEnv, gitTextEnv, suiteNode } from './suiteNode';
 import { classifyInfra, type InfraCause, type InfraHold } from './mergeInfraHold';
 import { gateResolutionsOf, resolvedFromChain, type GateResolution } from './gateResolution';
 import { describeChanges, realChangesSync } from './unityNoise';
-import { removeCleanWorktree } from './worktreeRemove';
+import { GIT_SYNC_MAX_BUFFER, removeCleanWorktree } from './worktreeRemove';
+import { withRepoMergeLock } from './repoMergeLock';
 import { agentsWithCwdUnder, ignoredNonCache, openCardsReferencing, processCwdsUnder, quoteNames, realpathOrNull } from './worktreeCloseout';
 
 export interface PendingRebase {
@@ -191,63 +192,68 @@ export function approveReplyLine(a: Pick<ApproveAction, 'branch' | 'target' | 'h
 
 export type ApproveClass = 'approve' | 'ambiguous' | 'change';
 
-const APPROVE_WORDS = ['good', 'approve', 'approved', 'lgtm', 'looks good', 'ship it', 'merge', 'merge it', 'yes', 'ok', 'okay'];
-/** The approve words an answer may lead with, then a separator and a note ("merge, but ..."). */
-const APPROVE_LEAD = 'good|approved?|lgtm|looks good|ship it|merge(?: it)?|yes|ok(?:ay)?';
-/** A reply that leads with an approve word and a separator or an opening parenthesis ("good (Lime in chat: ...)"): the approve stands and the rest is Lime's note. */
-const APPROVE_LEAD_NOTE = new RegExp(`^[\\s\`'"*_]*(?:${APPROVE_LEAD})[\\s\`'"*_]*(?:[,;:.!-]+\\s*|(?=\\())(.+)$`, 'is');
-/** Approve words that, followed by more text with no separator, hedge the approval ("good but ..."). */
-const APPROVE_LEADS = ['good', 'approve', 'approved', 'lgtm', 'looks good', 'ship it', 'merge'];
+/** The whole answers that approve an on_approve merge ask. An answer approves only when all of it, normalised, is one
+ *  entry: no lead word with a note, no stripping of questions. Anything else (extra words, a question, a negation) is not
+ *  an approval, so nothing can be misread as one. */
+export const APPROVE_ALLOWLIST: readonly string[] = ['good', 'yes', 'yep', 'yeah', 'ok', 'okay', 'fine', "it's fine", 'its fine', 'looks good', 'lgtm', 'ship it', 'merge it', 'go ahead', 'approved', 'sounds good'];
 const NEGATIVE = /^(?:no|nope|nah|not|wait|hold|reject(?:ed)?|don'?t|do not|bad)\b/;
+/** Allowlist words that, followed by more words, hedge an approval ("good but fix X"): for the Boss, not the worker. */
+const HEDGE_LEADS = ['good', 'approve', 'approved', 'merge', 'lgtm', 'looks good', 'ship it', 'merge it', "it's fine", 'fine', 'ok', 'okay', 'yes'];
 
-/** A hold anywhere in a lead note ("merge, but waiting on CI"): wait/hold with inflections, blocked/pending/until, "not yet", or a don't/shouldn't/can't aimed at the merge.
- *  Not the bare NEGATIVE words: a note may say "I don't see any issue". */
-const HOLD_IN_NOTE = /\b(?:wait(?:s|ed|ing)?|hold(?:s|ing)?|blocked|pending|until|not yet|(?:don['’]?t|do not|shouldn['’]?t|should not|can['’]?t|cannot|can not|won['’]?t|must not|mustn['’]?t) (?:be )?(?:merge[ds]?|ship(?:ped)?|approved?|land(?:ed)?))\b(?!-)/;
-
-/** A "not ready" anywhere in a lead note, with at most one word between ("merge, it's not fully ready"), a stop aimed at
- *  the merge ("stop the merge", "stop it", "stop here"), or a stop that ends the note ("please stop").
- *  Not a stop with its own object ("also stop logging X"), "stopwatch", "stopped" or "not a blocker". */
-const NOT_READY_OR_STOP =
-  /\b(?:(?:not|(?:is|are|was|were)n['’]?t)(?: \S+)? ready\b|stop (?:(?:the )?(?:merg(?:e|ing)|ship(?:ping)?|land(?:ing)?)|it|here|now|this|that)\b|stop\W*$)|^stop\b(?:\W*$|[,;:.!-])/;
-
+/** Trim, lowercase, straight apostrophes, collapsed spaces; markdown quotes and trailing . ! and emoji dropped. */
 const normAnswer = (a: string): string =>
-  a.trim().toLowerCase().replace(/^[\s`'"*_]+/, '').replace(/[\s`'"*_.!]+$/, '').replace(/\s+/g, ' ');
+  a
+    .replace(/[\u2018\u2019]/g, "'")
+    .trim()
+    .toLowerCase()
+    .replace(/^[\s`'"*_]+/, '')
+    .replace(/[\s`'"*_.!\p{Extended_Pictographic}\u200d\ufe0f]+$/u, '')
+    .replace(/\s+/g, ' ');
 
-/** Lime's note after an approve word that leads the answer ("Merge, but ..." gives "but ..."); null when the
- *  answer does not lead with one, or the rest asks a question or negates. */
-export function approveLeadNote(a: string): string | null {
-  const m = APPROVE_LEAD_NOTE.exec(a.trim());
-  if (!m) return null;
-  const note = m[1].trim();
-  if (!note || note.includes('?') || NEGATIVE.test(normAnswer(note.replace(/^\(+\s*/, ''))) || HOLD_IN_NOTE.test(normAnswer(note))) return null;
-  if (NOT_READY_OR_STOP.test(normAnswer(note.replace(/^\(+\s*/, '')))) return null;
-  return note;
-}
-
-/** approve: the whole answer is one approve word, or (with leadNote, for an on_approve merge ask only) leads with one and
- *  a separator (the rest is a note). ambiguous: a hedged approve, a negative or a question, for the Boss. change: anything
- *  else, for the worker. Without leadNote a tokensAsk "Yes, but ..." is a change request and approves nothing. */
-export function classifyApproveAnswer(a: string, leadNote = false): ApproveClass {
+/** approve: the whole answer is one APPROVE_ALLOWLIST entry. ambiguous: a hedged approve ("good but ..."), a negative or a
+ *  question, for the Boss. change: anything else, for the worker. A conditional note ("merge, after CI passes", "lgtm (once
+ *  green)") is never approve: it is not an allowlist entry, and a hedge lead word plus a separator is ambiguous. */
+export function classifyApproveAnswer(a: string): ApproveClass {
   const n = normAnswer(a);
   if (!n) return 'ambiguous';
-  if (APPROVE_WORDS.includes(n)) return 'approve';
-  if (leadNote && approveLeadNote(a) !== null) return 'approve';
-  // A lead word with a separator whose note is a hold, a question or a negation (ok, yes included) is for the Boss, not a change request for the worker.
-  if (leadNote && APPROVE_LEAD_NOTE.test(a.trim())) return 'ambiguous';
+  if (APPROVE_ALLOWLIST.includes(n)) return 'approve';
   if (n.includes('?') || NEGATIVE.test(n)) return 'ambiguous';
-  if (APPROVE_LEADS.some((w) => n.startsWith(w) && /^[\s,;:.!-]/.test(n.slice(w.length)))) return 'ambiguous';
+  if (HEDGE_LEADS.some((w) => n.startsWith(w) && /^[\s,;:.!]/.test(n.slice(w.length)))) return 'ambiguous';
   return 'change';
 }
 
-type GitResult = { status: number; stdout: string; stderr: string };
-export const git = (cwd: string, args: string[], input?: string): GitResult => {
-  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', input, env: gitTextEnv() });
-  return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? (r.error ? r.error.message : '') };
+/** classifyApproveAnswer for an answer to the ask `entry`: an option label the ask flagged as approving (ask_lime approve_answers)
+ *  approves exactly, whatever the label says; any other answer reads as before. */
+export function classifyAskAnswer(entry: { approves?: unknown } | undefined, a: string): ApproveClass {
+  const approves = Array.isArray(entry?.approves) ? entry.approves : [];
+  const n = normAnswer(a);
+  if (n && approves.some((l) => typeof l === 'string' && normAnswer(l) === n)) return 'approve';
+  return classifyApproveAnswer(a);
+}
+
+export type GitResult = { status: number; stdout: string; stderr: string };
+export type ApprovedGitRunner = (cwd: string, args: string[], input?: string) => GitResult;
+/** The real adapter: one spawnSync of git -C cwd. */
+export const nodeApprovedGit: ApprovedGitRunner = (cwd, args, input) => {
+  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', input, env: gitTextEnv(), maxBuffer: GIT_SYNC_MAX_BUFFER });
+  return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr || (r.error ? r.error.message : '') };
 };
+let activeGit: ApprovedGitRunner = nodeApprovedGit;
+/** Swap the git runner every approvedMerge git call goes through (a fake in unit tests); returns the restore function. */
+export function setApprovedGit(runner: ApprovedGitRunner | null): () => void {
+  const prev = activeGit;
+  activeGit = runner ?? nodeApprovedGit;
+  return () => { activeGit = prev; };
+}
+export const git: ApprovedGitRunner = (cwd, args, input) => activeGit(cwd, args, input);
 const short = (sha: string): string => sha.slice(0, 8);
 
-export function patchIds(repo: string, range: string): string[] | null {
-  const log = git(repo, ['log', '-p', '--no-color', '--no-merges', '--no-ext-diff', '--format=medium', range]);
+/** Generated build outputs: a rebase that rebuilds them changes the diff, not what Lime approved (card 928). */
+const GENERATED_PATHSPEC = ['--', '.', ':(exclude,glob)**/*.dll', ':(exclude,glob)**/*.pdb', ':(exclude,glob)**/*.exe'];
+
+/** Patch ids of the commits in range. Generated binaries are excluded unless withGenerated (the legacy ids older approvals recorded). */
+export function patchIds(repo: string, range: string, withGenerated = false): string[] | null {
+  const log = git(repo, ['log', '-p', '--no-color', '--no-merges', '--no-ext-diff', '--format=medium', range, ...(withGenerated ? [] : GENERATED_PATHSPEC)]);
   if (log.status !== 0) return null;
   const ids = git(repo, ['patch-id', '--stable'], log.stdout);
   if (ids.status !== 0) return null;
@@ -286,22 +292,26 @@ export function limeApprovalCarries(card: ApprovalCard, repo: string, target: st
 /** True when the card's recorded Lime approval covers `rev` in `repo`: that is the approved head, or a head whose
  *  commits past `target` carry the same patch ids (a rebase or cherry-pick of what Lime approved), or a head the gate resolved
  *  a conflict on from such a head (card.gateResolutions, written only after the inline review passed it). */
-export function limeApprovalCovers(card: ApprovalCard, repo: string, target: string, rev: string, branch?: string): boolean {
-  return limeApprovalCoverage(card, repo, target, rev, branch) !== null;
+export function limeApprovalCovers(card: ApprovalCard, repo: string, target: string, rev: string, branch?: string, allowFindingFix = true): boolean {
+  return limeApprovalCoverage(card, repo, target, rev, branch, allowFindingFix) !== null;
 }
 
 /** How the recorded approval covers `rev`: the approved head itself, a rebase of it (same patch ids) or a gate conflict
- *  resolution of such a head, carried to a later head of the card (card 3961), or not at all. */
-export function limeApprovalCoverage(card: ApprovalCard, repo: string, target: string, rev: string, branch?: string): 'head' | 'rebase' | 'carried' | null {
+ *  resolution of such a head, carried to a later head of the card (card 3961), or not at all. A later head is carried only
+ *  while it adds nothing Lime has not seen (no prompt text, nothing unpriced): the caller says so with allowFindingFix. */
+export function limeApprovalCoverage(card: ApprovalCard, repo: string, target: string, rev: string, branch?: string, allowFindingFix = true): 'head' | 'rebase' | 'carried' | null {
   const a = card?.limeApproval;
   if (!a || typeof a !== 'object') return null;
   const { head, patchIds: ids, answeredAt, branch: approvedBranch } = a as Partial<LimeApproval>;
   // A recorded branch must match the branch being merged; approvals without one (older records) and callers without a branch skip the check.
-  if (branch && typeof approvedBranch === 'string' && approvedBranch !== '' && shortBranch(branch) !== approvedBranch) return null;
+  if (branch && typeof approvedBranch === 'string' && approvedBranch !== '' && shortBranch(branch) !== shortBranch(approvedBranch)) return null;
   // A hold set after Lime answered (the Boss re-held) is not hers to have lifted.
   // A hold with no stamp is a legacy one nobody can date; Lime's answer stamps it when she gives it (hive.ts), so an unstamped hold is not hers to lift.
-  const heldAt = Date.parse(String((card as { approvalHeldAt?: unknown }).approvalHeldAt ?? ''));
-  if (!Number.isFinite(heldAt) || !(heldAt <= Date.parse(String(answeredAt ?? '')))) return null;
+  // An unstamped hold blocks only a card the Boss marked approvalRequired; a stamped one must predate the answer.
+  const heldRaw = (card as { approvalHeldAt?: unknown; approvalRequired?: unknown }).approvalHeldAt;
+  const heldAt = Date.parse(String(heldRaw ?? ''));
+  if (Number.isFinite(heldAt)) { if (!(heldAt <= Date.parse(String(answeredAt ?? '')))) return null; }
+  else if ((card as { approvalRequired?: unknown }).approvalRequired === true) return null;
   const tip = git(repo, ['rev-parse', '--verify', '-q', `${rev}^{commit}`]).stdout.trim();
   if (!tip) return null;
   const wanted = Array.isArray(ids) && ids.length ? ids.map(String).sort().join() : '';
@@ -309,9 +319,16 @@ export function limeApprovalCoverage(card: ApprovalCard, repo: string, target: s
     if (typeof head === 'string' && SHA.test(head) && sha.toLowerCase().startsWith(head.toLowerCase())) return sha === tip ? 'head' : 'rebase';
     if (!wanted) continue;
     const now = patchIds(repo, `${target}..${sha}`);
-    if (now && now.join() === wanted) return 'rebase';
+    if (now && now.join() === wanted && limeApprovalCarries(card, repo, target)) return 'rebase';
+    const legacy = patchIds(repo, `${target}..${sha}`, true);
+    if (legacy && legacy.join() === wanted && limeApprovalCarries(card, repo, target)) return 'rebase';
+    // A legacy record held ids that include generated binaries a rebuild changes: judge the approved head the same way as the new one.
+    const was = typeof head === 'string' && SHA.test(head) ? patchIds(repo, `${target}..${head}`) : null;
+    if (now && was && was.length && now.join() === was.join() && limeApprovalCarries(card, repo, target)) return 'rebase';
   }
-  // A later head of the card: not covered once the token net moved to higher, however the head got there.
+  // A later head of the card: not covered once the token net moved to higher, however the head got there,
+  // nor when it adds something Lime has not seen (added prompt text, nothing unpriced): the caller says so with allowFindingFix.
+  if (!allowFindingFix) return null;
   if (!limeApprovalCarries(card, repo, target)) return null;
   return 'carried';
 }
@@ -330,8 +347,8 @@ export function limeApprovalNewCommits(card: { limeApproval?: unknown } | null |
   const fresh: string[] = [];
   for (const line of log.stdout.split('\n').filter(Boolean)) {
     const sha = line.split(' ')[0];
-    const id = patchIds(repo, `${sha}^!`)?.[0];
-    const at = id ? left.indexOf(id) : -1;
+    const at = [patchIds(repo, `${sha}^!`)?.[0], patchIds(repo, `${sha}^!`, true)?.[0]].reduce((n, id) => n >= 0 || !id ? n : left.indexOf(id), -1);
+    const id = at >= 0 ? left[at] : undefined;
     if (at >= 0) left.splice(at, 1);
     else fresh.push(`${short(sha)} ${line.slice(sha.length + 1)}`);
   }
@@ -470,7 +487,10 @@ export function attemptApprovedMerge(action: ApproveAction, expectPatchIds?: str
     }
   }
   const before = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
-  const merge = git(repo, ['merge', '--ff-only', tip]);
+  // Card 784: the merge tool moves the same checkout; one writer at a time.
+  const lockedMerge = withRepoMergeLock(repo, `gate: ${branch} -> ${target}`, () => git(repo, ['merge', '--ff-only', tip]));
+  if (!lockedMerge.ok) return { kind: 'exception', reason: lockedMerge.error, infra: 'git-race' };
+  const merge = lockedMerge.value;
   if (merge.status !== 0) return { kind: 'exception', reason: `fast-forward failed: ${(merge.stderr || merge.stdout).trim()}`, infra: classifyInfra('git-race', merge.stderr || merge.stdout) };
   const head = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
   if (head !== tip) return { kind: 'exception', reason: `${target} is at ${short(head)} after the merge, expected ${short(tip)}` };
@@ -493,15 +513,25 @@ export function approvedTestFiles(repo: string, base: string, tip: string): stri
   return fs.existsSync(dir) ? fs.readdirSync(dir).filter((f) => f.endsWith('.test.cjs')).sort().map((f) => path.join('test', f)) : [];
 }
 
+const APPROVED_TEST_TIMEOUT_MS = 15 * 60 * 1000;
+const TEST_TAIL_LINES = 12;
+const TEST_OUTPUT_KEEP_CHARS = 64 * 1024;
+/** Scratch worktrees are `<tmp>/camp-approved-<pid>-<random>`: the pid names the Camp that owns one, so a startup prune
+ *  removes only those whose Camp is gone. */
+const APPROVED_SCRATCH_PREFIX = 'camp-approved-';
+const OWNED_SCRATCH = /^camp-approved-(\d+)-/;
+
 /** The scoped tests on the target after a cherry-pick, as a child process: the main process keeps running while
- *  it goes. Resolves ok, or not ok with the tail of the output (or the spawn error, or a timeout). A run that could
- *  not start (no node, a spawn error) carries `infra`: that is the host's problem, not the worker's red test. */
-export function runApprovedTests(repo: string, files: string[], deps: { spawn?: typeof spawn; suiteNode?: () => string; timeoutMs?: number } = {}): Promise<{ ok: true } | { ok: false; detail: string; infra?: InfraCause }> {
+ *  it goes. The child leads its own process group, so a timeout kills every process the test files started, and
+ *  so does the end of the run. Resolves ok, or not ok with the tail of the output (or the spawn error, or a timeout).
+ *  A run that could not start (no node, a spawn error) carries `infra`: that is the host's problem, not the worker's
+ *  red test. `node`, `spawn`, `suiteNode` and `timeoutMs` are for tests. */
+export function runApprovedTests(repo: string, files: string[], deps: { node?: string; spawn?: typeof spawn; suiteNode?: () => string; timeoutMs?: number } = {}): Promise<{ ok: true } | { ok: false; detail: string; infra?: InfraCause }> {
   // No test file to run is not a red run: merge_preflight skips tests too, and a rebase request would only loop.
   if (!files.length) return Promise.resolve({ ok: true });
   const timeoutMs = deps.timeoutMs ?? APPROVED_TEST_TIMEOUT_MS;
   let node: string;
-  try { node = (deps.suiteNode ?? suiteNode)(); } catch (e) {
+  try { node = deps.node ?? (deps.suiteNode ?? suiteNode)(); } catch (e) {
     const detail = e instanceof Error ? e.message : String(e);
     return Promise.resolve({ ok: false, detail, infra: classifyInfra('test-run', detail) });
   }
@@ -511,27 +541,38 @@ export function runApprovedTests(repo: string, files: string[], deps: { spawn?: 
     let out = '';
     const keep = (chunk: Buffer | string) => { out = (out + String(chunk)).slice(-TEST_OUTPUT_KEEP_CHARS); };
     let timedOut = false;
-    const child = (deps.spawn ?? spawn)(node, ['--test', ...files], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let settled = false;
+    const finish = (r: { ok: true } | { ok: false; detail: string; infra?: InfraCause }): void => { if (!settled) { settled = true; resolve(r); } };
+    // Its own process group (POSIX), so the kill reaches what the test files started. On Windows detached opens a console instead.
+    const child = (deps.spawn ?? spawn)(node, ['--test', ...files], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32' });
+    const killGroup = (): void => killTestRun(child);
     child.stdout?.on('data', keep);
     child.stderr?.on('data', keep);
-    const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMs);
+    const timer = setTimeout(() => { timedOut = true; killGroup(); if (child.pid === undefined) finish({ ok: false, detail: `timed out after ${Math.round(timeoutMs / 1000)} s` }); }, timeoutMs);
     child.on('error', (e: NodeJS.ErrnoException) => {
       clearTimeout(timer);
       const detail = e.message;
-      resolve({ ok: false, detail, infra: classifyInfra('test-run', `${e.code ?? ''} ${detail}`) });
+      finish({ ok: false, detail, infra: classifyInfra('test-run', `${e.code ?? ''} ${detail}`) });
     });
     child.on('close', (code: number | null) => {
       clearTimeout(timer);
-      if (code === 0 && !timedOut) return resolve({ ok: true });
+      killGroup(); // anything a test file left running
+      if (code === 0 && !timedOut) return finish({ ok: true });
       const tail = out.trim().split('\n').slice(-TEST_TAIL_LINES).join('\n');
-      resolve({ ok: false, detail: timedOut ? `timed out after ${Math.round(timeoutMs / 60000)} min` : tail || `exited ${code}` });
+      finish({ ok: false, detail: timedOut ? `timed out after ${Math.round(timeoutMs / 1000)} s` : tail || `exited ${code}` });
     });
   });
 }
 
-const APPROVED_TEST_TIMEOUT_MS = 15 * 60 * 1000;
-const TEST_TAIL_LINES = 12;
-const TEST_OUTPUT_KEEP_CHARS = 64 * 1024;
+/** Kills a scoped test run: its whole process group on POSIX, the run itself where a group cannot be signalled (Windows,
+ *  or a group already gone). `platform` is for tests. */
+export function killTestRun(child: ChildProcess, platform: NodeJS.Platform = process.platform): void {
+  if (child.pid === undefined) return;
+  if (platform !== 'win32') {
+    try { process.kill(-child.pid, 'SIGKILL'); return; } catch { /* no group to signal: fall back to the run itself */ }
+  }
+  try { child.kill('SIGKILL'); } catch { /* already gone */ }
+}
 
 /** The target moved past the branch base. The approved commits (merge-base..tip) are cherry-picked onto the target's tip in a
  *  scratch worktree and their scoped tests run there. Only a green run fast-forwards the target to them, so the live target never
@@ -558,34 +599,42 @@ function landByCherryPick(repo: string, target: string, tip: string, branch: str
   const untracked = touched.length ? git(repo, ['ls-files', '--others', '--', ...touched]).stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
   if (untracked.length) return { kind: 'exception', reason: `cherry-pick onto ${target} failed, not a conflict: untracked ${untracked.join(', ')} would be overwritten`, infra: 'target-repo' };
 
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-approved-'));
+  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), `${APPROVED_SCRATCH_PREFIX}${process.pid}-`));
   const opened = git(repo, ['worktree', 'add', '--detach', scratch, start]);
   if (opened.status !== 0) {
     fs.rmSync(scratch, { recursive: true, force: true });
     return { kind: 'exception', reason: `could not open a scratch worktree at ${short(start)} for ${branch}: ${(opened.stderr || opened.stdout).trim()}`, infra: classifyInfra('worktree', opened.stderr || opened.stdout) };
   }
-  // The scratch copy shares the repo's installed packages, so the scoped tests run as they would on the target.
-  const nodeModules = path.join(repo, 'node_modules');
-  if (fs.existsSync(nodeModules)) fs.symlinkSync(nodeModules, path.join(scratch, 'node_modules'), 'dir');
-
-  for (const sha of commits) {
-    const pick = git(scratch, ['cherry-pick', sha]);
-    if (pick.status === 0) continue;
-    const detail = (pick.stderr || pick.stdout).trim();
-    const conflict = git(scratch, ['ls-files', '--unmerged']).stdout.trim() !== '' || /conflict/i.test(detail);
+  let files: string[];
+  try {
+    // The scratch copy shares the repo's installed packages, so the scoped tests run as they would on the target.
+    const nodeModules = path.join(repo, 'node_modules');
+    if (fs.existsSync(nodeModules)) fs.symlinkSync(nodeModules, path.join(scratch, 'node_modules'), 'dir');
+    const stopped = pickInto(scratch, commits, target, tip, ids);
+    if (stopped) {
+      dropScratch(repo, scratch);
+      return stopped;
+    }
+    // Every pick was empty: the target already carries the changes, under shas landedIn could not pair.
+    if (git(scratch, ['rev-parse', 'HEAD']).stdout.trim() === start) {
+      dropScratch(repo, scratch);
+      return { kind: 'already-merged', head: start, tip, ...(worktreeProblem ? { worktreeProblem } : {}) };
+    }
+    files = approvedTestFiles(scratch, base, tip);
+  } catch (e) {
     dropScratch(repo, scratch);
-    // A real conflict goes back to the worker; anything else (no identity, a hook, a broken repo) is the Boss's to read.
-    if (!conflict) return { kind: 'exception', reason: `cherry-pick of ${short(sha)} onto ${target} failed, not a conflict: ${detail}` };
-    return { kind: 'needs-rebase', approvedHead: tip, patchIds: ids, why: `${short(sha)} does not apply cleanly onto ${target} (a conflict)` };
+    return { kind: 'exception', reason: `the scratch copy for ${branch} failed before its tests ran: ${e instanceof Error ? e.message : String(e)}` };
   }
   // The picks exist only in the scratch copy; its scoped tests run in a child process and the caller gets a pending attempt.
-  const done = runApprovedTests(scratch, approvedTestFiles(scratch, base, tip)).then((suite): SettledAttempt => {
+  const done = runApprovedTests(scratch, files).then((suite): SettledAttempt => {
     try {
       // A run that could not start is the host's: the approval is kept and the merge retried (card 5370).
       if (!suite.ok && suite.infra) return { kind: 'exception', reason: `the scoped tests could not run on ${target}: ${suite.detail}`, infra: suite.infra };
       if (!suite.ok) return { kind: 'needs-rebase', approvedHead: tip, patchIds: ids, why: `the scoped tests are red on ${target} with the commits applied: ${suite.detail}` };
       const picked = git(scratch, ['rev-parse', 'HEAD']).stdout.trim();
-      const ff = git(repo, ['merge', '--ff-only', picked]);
+      const lockedFf = withRepoMergeLock(repo, `gate: ${branch} -> ${target}`, () => git(repo, ['merge', '--ff-only', picked]));
+      if (!lockedFf.ok) return { kind: 'exception', reason: lockedFf.error, infra: 'git-race' };
+      const ff = lockedFf.value;
       if (ff.status !== 0) {
         const now = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
         // The target moved on during the run, so the tested commits do not fit on top of it: the worker rebases them.
@@ -602,6 +651,29 @@ function landByCherryPick(repo: string, target: string, tip: string, branch: str
   return { kind: 'tests-pending', done };
 }
 
+/** Cherry-picks `commits` in order into the scratch checkout. A commit the target already carries picks empty and is
+ *  skipped. Null when every commit is in; else the attempt to return (the caller drops the scratch). */
+function pickInto(scratch: string, commits: string[], target: string, tip: string, ids: string[]): SettledAttempt | null {
+  for (const sha of commits) {
+    const pick = git(scratch, ['cherry-pick', sha]);
+    if (pick.status === 0) continue;
+    if (pickIsEmpty(scratch) && git(scratch, ['cherry-pick', '--skip']).status === 0) continue;
+    const detail = (pick.stderr || pick.stdout).trim();
+    const conflict = git(scratch, ['ls-files', '--unmerged']).stdout.trim() !== '' || /conflict/i.test(detail);
+    // A real conflict goes back to the worker; anything else (no identity, a hook, a broken repo) is the Boss's to read.
+    if (!conflict) return { kind: 'exception', reason: `cherry-pick of ${short(sha)} onto ${target} failed, not a conflict: ${detail}` };
+    return { kind: 'needs-rebase', approvedHead: tip, patchIds: ids, why: `${short(sha)} does not apply cleanly onto ${target} (a conflict)` };
+  }
+  return null;
+}
+
+/** A stopped cherry-pick that would commit nothing ("now empty"): no unmerged path, and the index and tree match HEAD. */
+function pickIsEmpty(scratch: string): boolean {
+  if (git(scratch, ['rev-parse', '--verify', '-q', 'CHERRY_PICK_HEAD']).status !== 0) return false;
+  if (git(scratch, ['ls-files', '--unmerged']).stdout.trim() !== '') return false;
+  return git(scratch, ['diff', '--cached', '--quiet']).status === 0 && git(scratch, ['diff', '--quiet']).status === 0;
+}
+
 /** Removes a scratch worktree from landByCherryPick. Its node_modules link is unlinked first, so nothing under the repo is removed. */
 function dropScratch(repo: string, scratch: string): void {
   const link = path.join(scratch, 'node_modules');
@@ -609,6 +681,36 @@ function dropScratch(repo: string, scratch: string): void {
   git(repo, ['worktree', 'remove', '--force', scratch]);
   fs.rmSync(scratch, { recursive: true, force: true });
   git(repo, ['worktree', 'prune']);
+}
+
+/** True when `pid` is this process or a live one (EPERM: alive, owned by someone else). */
+function pidAlive(pid: number): boolean {
+  if (pid === process.pid) return true;
+  try { process.kill(pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === 'EPERM'; }
+}
+
+/** Removes the scratch worktrees under `root` that a Camp no longer running left behind (it crashed or quit mid-run;
+ *  its in-memory approvedRuns went with it), and drops git's record of each. A scratch whose owning Camp is alive is
+ *  kept. Run at startup. Returns the folders removed. */
+export function pruneApprovedScratch(root: string = os.tmpdir()): string[] {
+  let names: string[];
+  try { names = fs.readdirSync(root); } catch { return []; }
+  const removed: string[] = [];
+  for (const name of names) {
+    if (!name.startsWith(APPROVED_SCRATCH_PREFIX)) continue;
+    const owner = OWNED_SCRATCH.exec(name);
+    if (owner && pidAlive(Number(owner[1]))) continue;
+    const dir = path.join(root, name);
+    let gitDir: string | null = null;
+    try { gitDir = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(path.join(dir, '.git'), 'utf8'))?.[1]?.trim() ?? null; } catch { /* not a worktree */ }
+    const link = path.join(dir, 'node_modules');
+    try { if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link); } catch { /* no link */ }
+    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { continue; }
+    removed.push(dir);
+    // <repo>/.git/worktrees/<name>: with the folder gone, prune drops that record.
+    if (gitDir && path.basename(path.dirname(gitDir)) === 'worktrees') git(root, ['--git-dir', path.dirname(path.dirname(gitDir)), 'worktree', 'prune']);
+  }
+  return removed;
 }
 
 export interface CleanupResult {

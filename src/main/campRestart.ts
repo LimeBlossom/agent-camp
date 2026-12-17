@@ -19,9 +19,9 @@ export function weeklyModelCheckPaths(home = homedir()): { launcher: string; pen
   };
 }
 
-type Result = { ok: true } | { ok: false; error: string };
-/** when 'idle' sets the restart-pending switch (restartPending.ts); cancel clears it. */
-export type CampRestartRequest = { force?: boolean; when?: 'now' | 'idle'; cancel?: boolean };
+type Result = { ok: true } | { ok: false; error: string; busy?: true };
+/** cancel clears a pending shutdown switch (restartPending.ts). */
+export type CampRestartRequest = { force?: boolean; when?: 'now'; cancel?: boolean };
 export type RestartResult = Result;
 type MailBoss = (subject: string, body: string, opts?: { digest?: boolean }) => void;
 
@@ -32,9 +32,8 @@ export function validateCampRestart(sender: string, godId: string | null, body: 
   if (!body || typeof body !== 'object' || Array.isArray(body)) return { ok: false, error: 'Expected a restart request object.' };
   const { force, when, cancel } = body as Record<string, unknown>;
   if (force !== undefined && typeof force !== 'boolean') return { ok: false, error: 'force must be a boolean.' };
-  if (when !== undefined && when !== 'now' && when !== 'idle') return { ok: false, error: 'when must be "now" or "idle".' };
+  if (when !== undefined && when !== 'now') return { ok: false, error: 'when must be "now": agents resume after a restart, so it no longer waits for the floor to go idle.' };
   if (cancel !== undefined && typeof cancel !== 'boolean') return { ok: false, error: 'cancel must be a boolean.' };
-  if (when === 'idle' && force !== undefined) return { ok: false, error: 'force does not apply to a restart that waits for the floor to go idle.' };
   if (cancel && (when !== undefined || force !== undefined)) return { ok: false, error: 'cancel takes no other field.' };
   if (cancel) return { ok: true, request: { cancel: true } };
   return { ok: true, request: { ...(when === undefined ? {} : { when }), ...(force === undefined ? {} : { force }) } };

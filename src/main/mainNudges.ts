@@ -20,12 +20,13 @@ import { liveWakeIds, bossCompactResumeText } from '../shared/hiveNudge';
 import { tasksOf, mailWakesAgent } from '../shared/dormantWake';
 import { type CodexContextReading, codexContextState } from './codexUsage';
 import { type BossCodexCompactDue, hasExactBossBudget, passesContextPressure } from '../shared/contextPressure';
-import { control, hive, hookServer, ptyManager, restartPending, roster, stuckEscalator, todoNudger, workerWake } from './mainBoot';
+import { control, hive, hookServer, ptyManager, restartPending, roster, stuckEscalator, todoNudger, workerWake, turnsHeld } from './mainBoot';
 import { liveWorkers, teardownPty } from './mainPty';
 import { contextRule, liveWebContents, ptyForAgent } from './mainBeats';
 import { canCompactAgent } from './mainSpawn';
 import { closingTime, fileCampFailureCard } from './mainStall';
-import { wakeModeFor } from './mainPool';
+import { mergeOnlyOn, wakeModeFor } from './mainPool';
+import { mergeOnlyHolds } from '../shared/mergeOnly';
 import { agentLiveModel, agentPicker, agentSessionLog, checkpointRestarts, holdForRestart, lastModelClose, limitHeld, limitRosterAgents, liveSessions, MODEL_CLOSE_COOLDOWN_MS, modelSwitcher, readTailSnapshot, switchAgentView, holdCheckpointRestart, clearCheckpointRestart } from './mainEngine';
 import { liveModelOf, writeHandoff } from './mainLimits';
 import { nudgeWorker } from './mainServices';
@@ -81,7 +82,11 @@ export function runWorkerWakeBeat(): void {
     // Same UserPromptSubmit-capable engines as submitToPty in useHive.ts; an unset
     // provider is a legacy Claude entry.
     const acknowledges = provider === undefined || provider === 'claude' || provider === 'codex' || provider === 'gemini' || provider === 'antigravity';
-    void nudgeWorker(ptyId, agentId, ids, provider === 'codex', mode === 'closing', acknowledges);
+    const closingNudge = mode === 'closing';
+    // A nudge that never reached the pty must not leave its ids marked named, or later beats skip mail nobody was told about.
+    void nudgeWorker(ptyId, agentId, ids, provider === 'codex', closingNudge, acknowledges)
+      .then((typed) => { if (!typed) hive.releaseNudgeIds(agentId, ids, closingNudge); })
+      .catch(() => hive.releaseNudgeIds(agentId, ids, closingNudge));
   }
 }
 
@@ -166,7 +171,7 @@ export function todoNudgeFacts(agentId: string): TodoNudgeFacts {
   return {
     eligible,
     hasMail: hive.inbox(agentId).some(mailWakesAgent),
-    cards: openCards(agentId, ledger),
+    cards: openCards(agentId, ledger).filter((c) => !mergeOnlyHolds(mergeOnlyOn(), c)),
     ...lostSendFact(agentId, ledger),
     finishedCards: ledger.filter((c) => cardOwner(c) === agentId && (c.status === 'blocked' || c.status === 'done')),
     memoryUpdated,
@@ -353,7 +358,7 @@ export function bossCodexPromptFree(agentId: string, ptyId: string) {
   const snap = control.snapshot(agentId);
   const agent = hive.registry().agents[agentId];
   return !bossCodexDraftPtys.has(ptyId) && !snap.paused && !snap.halted && !snap.autoDeliveryPaused && !agent?.onHold
-    && !limitHeld(agentId) && !closingTime.isActive() && !restartPending.isOn();
+    && !limitHeld(agentId) && !closingTime.isActive() && !turnsHeld();
 }
 
 export function pollCodexSession(agentId: string): void {
@@ -452,6 +457,8 @@ export function sendBossCompactResume(agentId: string): void {
 /** opts.manual: Lime's tile nudge, which a stuck hold (card 2401) does not stop.
  *  opts.ladder: the stall ladder counts a nudge only when text was typed, so a hold answers false. */
 export function sendTodoNudge(agentId: string, cards: NudgeCard[], opts: { manual?: boolean; ladder?: boolean } = {}): boolean | Promise<boolean> {
+  // A pending restart or shutdown holds every automatic nudge (the ladder's too); Lime's tile nudge still goes.
+  if (!opts.manual && turnsHeld()) return false;
   // Keyed on every open card, not the passed subset, so TodoNudger (all open) and the ladder (pending only) count one set.
   const open = openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[]);
   // True, so TodoNudger latches the held set instead of retrying it every minute; the ladder gets false, nothing was typed.
@@ -506,6 +513,7 @@ export function reportIgnoredTodoNudge(agentId: string, cards: NudgeCard[]): voi
   hive.send({
     to: 'god',
     act: 'inform',
+    bossKind: 'not-starting-cards',
     subject: `${name} is not starting its cards`,
     body: ignoredTodoNudgeBody(name, agentId, cards),
     requires_reply: false

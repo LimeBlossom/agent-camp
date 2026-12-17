@@ -78,7 +78,9 @@ test('the boss nudge never says to message god, the worker nudge never names god
 test('the Boss compact resume is a work-start prompt: delivered normally, dropped at closing time', () => {
   const { bossCompactResumeText, isWorkStartPrompt, nudgeForWakeMode } = loadTs('src/shared/hiveNudge.ts');
   const text = bossCompactResumeText('/hive/agents/god', '');
-  assert.match(text, /\/hive\/agents\/god\/my-tasks\.md/);
+  assert.match(text, /\/hive\/agents\/god\/boss-tasks\.md/);
+  assert.doesNotMatch(text, /every worker/, 'the Decider no longer sweeps the floor after a compaction');
+  assert.match(text, /Pichu, the Dispatcher/);
   assert.equal(isWorkStartPrompt(text), true);
   assert.equal(isInboxNudge(text), false);
   assert.equal(nudgeForWakeMode(text, 'normal', [], 'boss'), text);

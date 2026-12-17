@@ -23,10 +23,12 @@ function repo(testBody) {
   fs.writeFileSync(path.join(dir, 'src/v.cjs'), 'module.exports = () => 1;\n');
   g('add', '-A'); g('commit', '-q', '-m', 'base');
   g('checkout', '-q', '-b', 'w');
-  fs.writeFileSync(path.join(dir, 'src/v.cjs'), 'module.exports = () => 2;\n');
   fs.writeFileSync(path.join(dir, 'test/new.test.cjs'), testBody);
-  g('add', '-A'); g('commit', '-q', '-m', 'fix and test');
-  return { dir, head: g('rev-parse', 'HEAD') };
+  g('add', '-A'); g('commit', '-q', '-m', 'tests');
+  const head = g('rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(dir, 'src/v.cjs'), 'module.exports = () => 2;\n');
+  g('add', '-A'); g('commit', '-q', '-m', 'fix');
+  return { dir, head };
 }
 
 async function floor(t) {

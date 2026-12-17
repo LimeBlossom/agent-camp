@@ -34,7 +34,7 @@ function commit(dir, rel, text) {
 
 /** A HoHo floor: main holds the card's work as a rebase with a conflict fix (other shas, other patch ids) and a
  *  later commit, the landed merge; the worker branch still holds the original two commits in its own worktree. */
-async function floor(t) {
+async function floor(t, cardExtra = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gt-close-landed-'));
   t.after(() => rmTree(root));
   const home = path.join(root, 'home');
@@ -66,7 +66,8 @@ async function floor(t) {
     createdAt: '2026-12-07T09:00:00.000Z',
     // The real 2098 brief carried no verbatim test result line, so a re-run merge declines on the tests gate.
     brief: `Work on ${BRANCH}; it landed through the stacked card.`,
-    notes: 'bulbasaur: done sent; awaiting boss merge'
+    notes: 'bulbasaur: done sent; awaiting boss merge',
+    ...(typeof cardExtra === 'function' ? cardExtra({ repo, landed }) : cardExtra)
   }]);
 
   const close = (passthrough = {}) => {
@@ -111,4 +112,23 @@ test('defect 2: a GT close the ledger applied answers ok with the decline as a n
   assert.equal(f.rows('auto-merge-decline').length, 1, 'the merge at close declined');
   assert.equal(res.outcome, 'applied', JSON.stringify(res));
   assert.match(res.note ?? '', /merge declined/, JSON.stringify(res));
+});
+
+test('review 12-09: a close attesting an older target sha that holds none of the branch still runs the merge', async (t) => {
+  const f = await floor(t);
+  const unrelated = git(f.repo, 'rev-parse', `${TARGET}~3`);
+
+  const res = f.close({ mergesAppend: { sha: unrelated.slice(0, 9), repo: f.repo, target: TARGET } });
+
+  assert.equal(res.outcome, 'applied', JSON.stringify(res));
+  assert.equal(f.rows('auto-merge-decline').length, 1, 'the merge gates ran: the attested sha is not this branch landing');
+});
+
+test('review 12-09: a merge link the card held before the close is not the close attestation (card 2049)', async (t) => {
+  const f = await floor(t, ({ repo, landed }) => ({ merges: [{ sha: landed.slice(0, 9), repo, target: TARGET }] }));
+
+  const res = f.close();
+
+  assert.equal(res.outcome, 'applied', JSON.stringify(res));
+  assert.equal(f.rows('auto-merge-decline').length, 1, 'the merge gates ran: only the close patch attests');
 });

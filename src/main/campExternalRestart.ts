@@ -40,18 +40,75 @@ export async function drainForExternalRestart(deps: {
   capMs: number;
   /** Holds the merge lanes so no new gate starts that the quit would kill. */
   hold: () => void;
+  /** Undoes hold and the quit flags when the quit throws, so the lane runs again and a later request is not ignored. */
+  release: () => void;
   drain: () => Promise<{ capped: boolean }>;
   log: (row: Record<string, unknown>) => void;
+  /** Parks agents and quits; throws when a step fails. */
   quit: () => void;
 }): Promise<void> {
+  deps.hold();
   try {
-    deps.hold();
     deps.log({ kind: 'external-restart-drain', token: deps.token, capMs: deps.capMs });
     const { capped } = await deps.drain();
     deps.log({ kind: 'external-restart-drained', token: deps.token, capped });
   } finally {
-    deps.quit();
+    try {
+      deps.quit();
+    } catch (error) {
+      deps.release();
+      deps.log({ kind: 'external-restart-quit-failed', token: deps.token, error: String(error) });
+      throw error;
+    }
   }
+}
+
+/** Card 857: tools/camp-restart's quit. Holds the lane as 'external', drains the batch gate, then parks and quits.
+ * When the quit throws, release frees the lane and clears allowQuit, externalRestartQuitting and hive.quitting
+ * (teardownAndQuit sets it before campQuit), so a live Camp runs the lane and takes later restart requests. It also
+ * disarms the quit watchdog this quit armed; one an earlier quit (a close, a signal) armed stays armed. */
+export function createQuitForExternalRestart(deps: {
+  capMs: number;
+  /** allowQuit or externalRestartQuitting: a quit is already under way. */
+  quitting: () => boolean;
+  setExternalRestartQuitting: (value: boolean) => void;
+  setAllowQuit: (value: boolean) => void;
+  setHiveQuitting: (value: boolean) => void;
+  watchdog: { armed(): boolean; disarm(): boolean };
+  cancelShutdown: () => void;
+  holdLane: () => void;
+  releaseLane: () => void;
+  drain: () => Promise<{ capped: boolean }>;
+  log: (row: Record<string, unknown>) => void;
+  /** Parks agents and quits; throws when a step fails. */
+  parkAndQuit: () => void;
+  onError: (error: unknown) => void;
+}): (request: { token: string }) => Promise<void> {
+  return async (request) => {
+    if (deps.quitting()) return;
+    deps.setExternalRestartQuitting(true);
+    deps.setAllowQuit(true);
+    try { deps.cancelShutdown(); } catch (error) { deps.onError(error); }
+    let armedByEarlierQuit = false;
+    await drainForExternalRestart({
+      token: request.token,
+      capMs: deps.capMs,
+      hold: deps.holdLane,
+      release: () => {
+        deps.releaseLane();
+        deps.setExternalRestartQuitting(false);
+        deps.setAllowQuit(false);
+        deps.setHiveQuitting(false);
+        if (!armedByEarlierQuit) deps.watchdog.disarm();
+      },
+      drain: deps.drain,
+      log: deps.log,
+      quit: () => {
+        armedByEarlierQuit = deps.watchdog.armed();
+        deps.parkAndQuit();
+      }
+    }).catch(deps.onError);
+  };
 }
 
 /** After a forced stop the old process cannot report its live PTYs. Keep all

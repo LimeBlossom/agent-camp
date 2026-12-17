@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const MAIN_DIR = path.resolve(__dirname, '..', 'src', 'main');
-const HIVE_MODULES = ['hiveTypes', 'hiveSetup', 'hivePrompts', 'hiveRouting', 'hivePool', 'hiveRework', 'hiveMerge', 'hiveModelRuns',
+const HIVE_MODULES = ['hiveTypes', 'hiveSetup', 'hivePrompts', 'hiveRouting', 'hivePool', 'hiveRework', 'hiveCampMcp', 'hivePromptFiles', 'hivePaths', 'hiveEmit', 'hiveRoutePass', 'hiveMerge', 'hiveModelRuns',
   'hiveDoneGates', 'hiveReview', 'hiveAutoMerge', 'hiveTaskMessages', 'hiveContext', 'hiveIo', 'hiveDocs'];
 
 function readGroup(first, modules) {

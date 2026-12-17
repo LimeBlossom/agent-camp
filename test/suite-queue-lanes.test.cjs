@@ -3,17 +3,9 @@
 // A WWR gate job (Unity EditMode, often 15 to 30 minutes) and a Camp suite job merge into different repos, so a slow
 // WWR gate must not hold the Camp suite queue: each runs in its own lane, serial within the lane.
 
-require('../test-support/fixture-identity.cjs');
-
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
-const path = require('node:path');
-const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
-
-const { HiveManager } = loadTs('src/main/hive.ts');
+const { memoryHive } = require('../test-support/memory-hive.cjs');
 
 const BASE = 'b'.repeat(40);
 const TIP = 'c'.repeat(40);
@@ -22,13 +14,14 @@ const fakeGit = (cwd, args) => {
   return { status: 0, stdout: '', stderr: '' };
 };
 
+const flush = () => new Promise((r) => setImmediate(r));
+async function settle(pred) { for (let i = 0; i < 200 && !pred(); i++) await flush(); }
+
 function floor(t, tasks = []) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-suite-lanes-'));
-  t.after(() => rmTree(home));
-  fs.mkdirSync(path.join(home, 'hive'), { recursive: true });
-  fs.writeFileSync(path.join(home, 'hive', 'tasks.json'), JSON.stringify({ tasks }));
-  const hive = new HiveManager(() => home);
-  hive.setFfMergeDeps({ repos: { Camp: home, GT: home }, git: fakeGit });
+  const m = memoryHive({ git: fakeGit });
+  m.write(m.root + '/tasks.json', { tasks });
+  const hive = m.hive;
+  hive.setFfMergeDeps({ repos: { Camp: m.home, GT: m.home }, git: fakeGit });
   const order = [];
   let releaseGt;
   const gtHeld = new Promise((r) => { releaseGt = r; });
@@ -47,7 +40,7 @@ test('a Camp suite job runs while a WWR gate job is still running', async (t) =>
   const f = floor(t);
   f.queue(gt('w/gt'));
   f.queue(camp('w/camp'));
-  for (let i = 0; i < 50 && !f.done.includes('w/camp'); i++) await new Promise((r) => setTimeout(r, 10));
+  await settle(() => f.done.includes('w/camp'));
   assert.deepEqual(f.done, ['w/camp'], `the Camp job waited behind the WWR gate: ${JSON.stringify(f.order)}`);
   f.releaseGt();
   await f.hive.campSuiteQueue;
@@ -60,7 +53,7 @@ test('a depended-on WWR gate job is not promoted ahead of Camp jobs, only ahead 
   f.queue(camp('w/c1'));
   f.queue(gt('w/g2'), 'g2');
   f.queue(camp('w/c2'));
-  for (let i = 0; i < 50 && f.done.length < 2; i++) await new Promise((r) => setTimeout(r, 10));
+  await settle(() => f.done.length >= 2);
   assert.deepEqual(f.done, ['w/c1', 'w/c2'], JSON.stringify(f.order));
   f.releaseGt();
   await f.hive.campSuiteQueue;
@@ -71,7 +64,7 @@ test('jobs within the Camp lane still run one at a time', async (t) => {
   const f = floor(t);
   let running = 0;
   let peak = 0;
-  f.hive.campSuiteRunner = async () => { running++; peak = Math.max(peak, running); await new Promise((r) => setTimeout(r, 5)); running--; return { ok: true, line: 'green' }; };
+  f.hive.campSuiteRunner = async () => { running++; peak = Math.max(peak, running); await flush(); running--; return { ok: true, line: 'green' }; };
   f.queue(camp('w/a'));
   f.queue(camp('w/b'));
   f.queue(camp('w/c'));

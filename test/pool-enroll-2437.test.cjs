@@ -9,7 +9,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
-const { enrollmentFor, notInPool } = loadTs('src/main/poolEnroll.ts');
+const { enrollmentFor, notInPool, directAssignMeta } = loadTs('src/main/poolEnroll.ts');
 const { diagnosePoolNoProposal } = loadTs('src/main/poolAssignment.ts');
 
 const BULBA = { kinds: ['code', 'research'], projects: ['PokeCamp', 'WWR'], needs: ['unity', 'network'] };
@@ -56,4 +56,24 @@ test('a registry agent missing from config shows as notInPool in the stall reaso
   const worker = { id: 'bulbasaur', dormant: false, restorable: true, live: true, idle: false, ...BULBA };
   const diag = diagnosePoolNoProposal([card], { workers: [worker], notInPool: missing });
   assert.match(diag.reason, /tepig:notInPool/);
+});
+
+test('a directAssignOnly agent is not reported notInPool', () => {
+  const agents = { oak: { isGod: true }, tepig: { role: 'Software Developer', directAssignOnly: true }, rev: { role: 'Software Developer' } };
+  assert.deepEqual(notInPool(agents, {}, 'oak'), ['rev']);
+});
+
+test('an SDK-created worker with the direct-assign flag is not enrolled; an unflagged one is', async (t) => {
+  const { hive, home, workers } = await hiveWithSink(t);
+  await hive.ensureAgent({ id: 'sdk-a', name: 'A', provider: 'claude', cwd: home, role: 'Software Developer', ...directAssignMeta(true) });
+  await hive.ensureAgent({ id: 'sdk-b', name: 'B', provider: 'claude', cwd: home, role: 'Software Developer', ...directAssignMeta('yes') });
+  assert.equal(workers['sdk-a'], undefined);
+  assert.deepEqual(workers['sdk-b'], BULBA);
+});
+
+test('the Spawn form sends directAssignOnly on both the PTY and the SDK path', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src/renderer/src/components/AddAgentModal.tsx'), 'utf8');
+  assert.match(src, /\.\.\.\(directAssignOnly \? \{ directAssignOnly: true \} : \{\}\)/);
+  assert.equal(src.match(/\.\.\.\(directAssignOnly \? \{ directAssignOnly: true \} : \{\}\)/g).length, 2);
+  assert.match(src, /setDirectAssignOnly\(e\.target\.checked\)/);
 });

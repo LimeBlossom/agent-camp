@@ -1,10 +1,10 @@
 // Ops standup, heartbeat digest, breaker beat and fleet snapshot (split out of index.ts by card 4500)
+import { poolClaimsOf } from '../shared/settleHandoff';
 import { stallProbe } from './stallProbeInstall';
 import { FleetInputs } from './fleetInputs';
 import { Notification, app } from './electronBridge';
 import { hiveScratchRoot, strayWatchDirs } from './workspacePaths';
 import { fleetActivityFor, sdkWakeActivity } from './agentSdkScheduler';
-import { takeNewStaleReviews, STALE_REVIEW_HOURS, STALE_REVIEW_REPEAT_HOURS } from './staleReviewWaits';
 import { CrashTracker, crashNotice } from './crashRevive';
 import { statSync, existsSync, readdirSync, mkdirSync, createWriteStream, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -28,7 +28,7 @@ import { AgyContextDedupe } from './agyContextDedupe';
 import { runOpsStandup, type StandupMark, standupProblems, standupSweepDeps } from './standupGate';
 import { otherLiveSession } from './poolWakeRetry';
 import { runStandupScanOffMain } from './standupScan';
-import { breaker, control, hive, ptyManager, ptyToAgent, restartPending, roster, spawns, telemetry, usageProvider } from './mainBoot';
+import { breaker, control, hive, ptyManager, ptyToAgent, restartPending, roster, spawns, telemetry, usageProvider, turnsHeld } from './mainBoot';
 import { BossRespawnWatch, bossSessionMissing } from './bossRespawn';
 import { bossSdkGate } from './mainServices';
 import { allWindows, informGod, isKnownAgent, liveWorkers, type MissionTimer, missionTimers, persist, teardownPty, externalRestartQuitting, externalRestartRecovered } from './mainPty';
@@ -90,7 +90,7 @@ export function sendOpsStandupWith(m: ScheduledMission, leftovers: string | null
     logTail: (n) => hive.logTail(n),
     godId,
     systemSenders: SYSTEM_SENDERS,
-    send: (note) => hive.send({ to: m.to, act: 'request', subject: m.label, body: top + (note ? `${m.body}\n\n${note}` : m.body) + tail }, 'scheduler'),
+    send: (note) => hive.send({ to: m.to, act: 'request', bossKind: 'standup', subject: m.label, body: top + (note ? `${m.body}\n\n${note}` : m.body) + tail }, 'scheduler'),
     appendLog: (e) => hive.appendLog(e),
     now: () => Date.now(),
     usage: () => engineWindows(),
@@ -556,12 +556,6 @@ export function buildHeartbeatDigest(quietMs: number, actionable = 0): string {
   // When real agent/human mail is waiting, lead with an explicit call-to-action
   // instead of the "quiet" line — this beat fired BECAUSE of unread actionable
   // inbox, not because the floor went quiet, and god must read it now.
-  let staleReviewLines: string[] = [];
-  try {
-    const root = hive.root();
-    const ids = root ? takeNewStaleReviews(root, ((hive.tasks() as { tasks?: unknown[] }).tasks ?? []), Date.now()) : [];
-    if (ids.length) staleReviewLines = ['', `Boss-review waits over ${STALE_REVIEW_HOURS}h (repeated every ${STALE_REVIEW_REPEAT_HOURS}h until you close or rework each one): ${ids.join(', ')}.`];
-  } catch { /* the digest never fails on this */ }
   const header = actionable > 0
     ? `Floor heartbeat — ${actionable} actionable inbox message(s) awaiting you (worker/human mail). Drain your inbox NOW and act on them.`
     : `Floor heartbeat — quiet ~${Math.round(quietMs / 60000)}m.`;
@@ -576,7 +570,6 @@ export function buildHeartbeatDigest(quietMs: number, actionable = 0): string {
     '',
     'Recent log:',
     log || '(none)',
-    ...staleReviewLines,
     '',
     'Re-engage anyone stalled or blocked and keep the board accurate — or rest if the work is genuinely done.'
   ].join('\n');
@@ -740,9 +733,7 @@ export function writeFleetSnapshot(): void {
     const views = [...rosterViews.live, ...rosterViews.dormant];
     const livePids = livePtyIds();
     const exhaustion = exhaustedEngines(now);
-    const poolClaims = new Map(tasksOf(fleetInputs.tasks())
-      .filter((card) => card.assignment === 'pool' && card.status === 'todo' && card.claimId && card.assignee)
-      .map((card) => [card.assignee, card.id]));
+    const poolClaims = poolClaimsOf(tasksOf(fleetInputs.tasks()));
     // Timed by step (card 1917): a stall row names the part of the snapshot that ran long.
     const agents = stallProbe.timed('fleet:agents', () => Object.entries(reg.agents)
       .filter(([, a]) => !a.archived)
@@ -801,7 +792,7 @@ export function writeFleetSnapshot(): void {
           ...(agentSdkScheduler.isRunning(id) ? { sdkWake: sdkWakeActivity(agentSdkScheduler, id, now) } : {}),
           ...(poolControl ? {
             poolWakeTerminal: crashTracker.terminal(id) || hive.cloneRefusalHeld(id, poolClaim),
-            poolWakeWaiting: closingTime.isActive() || restartPending.isOn() || crashTracker.held(id, now) ||
+            poolWakeWaiting: closingTime.isActive() || turnsHeld() || crashTracker.held(id, now) ||
               poolControl.paused || poolControl.halted || poolControl.autoDeliveryPaused
           } : {}),
           quotaBlocked: blocked,

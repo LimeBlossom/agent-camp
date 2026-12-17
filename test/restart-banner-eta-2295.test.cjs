@@ -13,7 +13,7 @@ const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
  *    the background is not a tool call, so it holds nothing (2239) and needs no ETA.
  *  - The REPL tool's `timeout` is not a bound (time inside awaited calls is not counted): no ETA.
  *
- * Banner: "Restart waits on <agent>: <job>, about <time> CST." for each holder with an ETA,
+ * Banner: "Shutdown waits on <agent>: <job>, about <time> CST." for each holder with an ETA,
  * then the usual "N agents still working: ..." for the rest. A Unity run wins over the shell call
  * that waits on it. Times render in the configured zone (default America/Chicago).
  */
@@ -73,12 +73,12 @@ test('of several timed calls the latest end is the ETA; a call with no descripti
   assert.equal(call.endsAtMs, RETRAIN_START_MS + 2 * HOUR_MS);
 });
 
-test('a fake retrain holding the restart shows "Restart waits on <agent>: <job>, about <time> CST"', () => {
+test('a fake retrain holding the restart shows "Shutdown waits on <agent>: <job>, about <time> CST"', () => {
   const work = floorWork({ ...base, live: [{ agentId: 'bulba', idle: false, quietMs: 600_000, outputQuietMs: 1_000 }], inToolCall: fakeRetrain().calls(RETRAIN_START_MS + 59_000) });
   assert.equal(work.working.length, 1);
   assert.equal(work.working[0].job, 'Retrain the policy');
   assert.equal(work.working[0].eta, '21:00 CST');
-  assert.equal(restartPendingStatus({ working: work.working }), 'Restart waits on bulba: Retrain the policy, about 21:00 CST.');
+  assert.equal(restartPendingStatus({ working: work.working, kind: 'shutdown' }), 'Shutdown waits on bulba: Retrain the policy, about 21:00 CST.');
 });
 
 test('a Unity run in flight gives its start plus timeout as the ETA, over the shell call waiting on it', () => {
@@ -87,7 +87,7 @@ test('a Unity run in flight gives its start plus timeout as the ETA, over the sh
   const work = floorWork({ ...base, live: [{ agentId: 'bulba', idle: false, quietMs: 0 }], inToolCall, unityRuns });
   assert.equal(work.working[0].job, 'Unity run bulba/req-7');
   assert.equal(work.working[0].eta, '16:00 CST');
-  assert.equal(restartPendingStatus({ working: work.working }), 'Restart waits on bulba: Unity run bulba/req-7, about 16:00 CST.');
+  assert.equal(restartPendingStatus({ working: work.working, kind: 'shutdown' }), 'Shutdown waits on bulba: Unity run bulba/req-7, about 16:00 CST.');
 });
 
 test('an agent waiting on its Unity run with no open call shows the run ETA', () => {
@@ -101,7 +101,7 @@ test('a hold with no known end keeps the old wording and carries no ETA keys', (
   const inToolCall = [{ agentId: 'bulba', tools: ['Bash'], openMs: 60_000 }];
   const work = floorWork({ ...base, live: [{ agentId: 'bulba', idle: false, quietMs: 0 }], inToolCall, unityRuns: [{ agentId: 'char', id: 'char/r1' }] });
   assert.deepEqual(work.working, [{ agentId: 'bulba', cards: [], why: 'in a tool call', detail: 'Bash, open 1m' }]);
-  assert.equal(restartPendingStatus({ working: work.working }), '1 agent still working: bulba in a tool call (Bash, open 1m)');
+  assert.equal(restartPendingStatus({ working: work.working, kind: 'shutdown' }), '1 agent still working: bulba in a tool call (Bash, open 1m)');
 });
 
 test('a mixed floor lists the timed holders first, then whoever else is still working', () => {
@@ -110,8 +110,8 @@ test('a mixed floor lists the timed holders first, then whoever else is still wo
     { agentId: 'char', cards: [], why: 'mid-turn', detail: 'quiet 5s' },
     { agentId: 'sqrt', cards: [], why: 'waiting on Unity', detail: 'run sqrt/r2', job: 'Unity run sqrt/r2', eta: '16:00 CST' }
   ];
-  assert.equal(restartPendingStatus({ working }),
-    'Restart waits on bulba: Retrain the policy, about 21:00 CST; sqrt: Unity run sqrt/r2, about 16:00 CST. 1 agent still working: char mid-turn (quiet 5s)');
+  assert.equal(restartPendingStatus({ working, kind: 'shutdown' }),
+    'Shutdown waits on bulba: Retrain the policy, about 21:00 CST; sqrt: Unity run sqrt/r2, about 16:00 CST. 1 agent still working: char mid-turn (quiet 5s)');
 });
 
 test('a pending shutdown says the shutdown waits', () => {
@@ -128,12 +128,12 @@ test('the published switch carries the ETA to the banner file and the floor tool
     changed: (s) => seen.push(s && JSON.parse(JSON.stringify(s))), now: () => new Date('2026-12-07T22:01:00Z')
   });
   const work = floorWork({ ...base, live: [{ agentId: 'bulba', idle: false, quietMs: 600_000, outputQuietMs: 1_000 }], inToolCall: fakeRetrain().calls(RETRAIN_START_MS + 59_000) });
-  assert.equal(sw.set('chief', [], work).ok, true);
+  assert.equal(sw.set('chief', [], work, 'shutdown').ok, true);
   assert.equal(sw.state().firedAt, undefined, 'the retrain holds the restart');
   const onDisk = JSON.parse(fs.readFileSync(path.join(root, 'restart-pending.json'), 'utf8'));
   assert.equal(onDisk.working[0].eta, '21:00 CST');
   assert.equal(seen.at(-1).working[0].job, 'Retrain the policy');
-  assert.equal(restartPendingLines(onDisk)[1], 'Restart waits on bulba: Retrain the policy, about 21:00 CST.');
+  assert.equal(restartPendingLines(onDisk)[1], 'Shutdown waits on bulba: Retrain the policy, about 21:00 CST.');
 });
 
 test('the Unity broker reports when each active run started', () => {

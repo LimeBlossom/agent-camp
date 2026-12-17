@@ -6,6 +6,8 @@ import { type TaskLike, isBlockedByDeps } from '../shared/taskDeps';
 import { cardSteps } from '../shared/cardSteps';
 import { isBacklogged } from '../shared/backlog';
 import { isDeepStrictEqual } from 'node:util';
+import { readdirSync } from 'node:fs';
+import { join } from 'node:path';
 import { joinNote } from './taskPatch';
 import { randomBytes } from 'node:crypto';
 import type { HiveTask } from './hiveTypes';
@@ -115,6 +117,8 @@ export function isPoolOwnerRestarting(this: HiveManager, agentId: string): boole
 export function isPoolCardOffItsWorker(this: HiveManager, card: HiveTask, ledger: HiveTask[]): boolean {
   if (needsChosenWorker(card as PoolCard)) return false;
   const assignee = card.assignee ?? '';
+  // A card holding its worker's ready head keeps that worker (card 789).
+  if (card.testsReady?.head && !this.registry().agents[assignee]?.archived) return false;
   if (card.sendBacks && this.hasStartedOnSendBack(card)) return false;
   // A live session started on this very card owns it; a re-queue would strip the assignee mid-work.
   if (assignee && this.isLive(assignee) && this.sessionCardOf(assignee) === card.id) return false;
@@ -189,24 +193,51 @@ export function fallbackWorkerFor(this: HiveManager, card: HiveTask, ledger: Hiv
 
 
 
+/** Whether the agent's outbox holds an unrouted done for the card (file `...-done-<card>.json`). */
+export function outboxHoldsDone(agentDir: string, cardId: string): boolean {
+  try { return readdirSync(join(agentDir, 'outbox')).some((f) => f.endsWith(`-done-${cardId}.json`)); } catch { return false; }
+}
+
 /** Re-queue pool cards whose assignee is unavailable (doing cards of onHold/quota-held/paused
  *  owners, keeping branch; heldAnswer or todo pool cards of busy or unavailable assignees). A card whose done
  *  awaits the Boss (a merged done awaiting its close included) stays on its assignee (card 2428). */
 export function reclaimUnavailablePoolCards(this: HiveManager): string[] {
   this.requeueReviewCards();
-  const ledger = this.readLedger();
+  const before = this.readLedger() as HiveTask[] | null;
+  if (!before) return [];
+  const reg = this.registry();
+  // Card 851: a finished done still in the owner's outbox means the card is not stalled. Route those
+  // dones FIRST, then judge every card from the ledger as the drain left it (never a pre-drain copy).
+  const doneHeld = new Set<string>();
+  for (const t of before) {
+    if (t && t.assignment === 'pool' && t.assignee && t.status === 'doing' && !reg.agents[t.assignee]?.isGod
+      && outboxHoldsDone(this.agentDir(t.assignee), t.id)) doneHeld.add(t.id);
+  }
+  const guard = this as { reclaimRouting?: boolean };
+  const root = this.root();
+  if (doneHeld.size && root && !guard.reclaimRouting) {
+    guard.reclaimRouting = true;
+    try { this.drainOutboxes(join(root, 'agents')); } catch { /* the next pass retries */ } finally { guard.reclaimRouting = false; }
+  }
+  const ledger = doneHeld.size ? this.readLedger() : before;
   if (!ledger) return [];
   const tasks = ledger as HiveTask[];
-  const reg = this.registry();
   const released: string[] = [];
   const logs: Array<Record<string, unknown>> = [];
   const fenced = new Set<string>();
   const reassigned: Array<{ id: string; to: string }> = [];
+  // Only the fields reclaim changes, per card; applied onto the fresh ledger at write time.
+  const patches = new Map<string, { fields: Record<string, unknown>; note: string }>();
   const next = tasks.slice();
   for (let i = 0; i < next.length; i++) {
     const t = next[i];
     if (!t || t.assignment !== 'pool' || !t.assignee || t.status === 'done' || isBacklogged(t) || doneAwaitsBoss(t)) continue;
     if (reg.agents[t.assignee]?.isGod) continue;
+    // A card holding its worker's ready head keeps that worker (card 789): a re-queue would refuse its finish as "not your card".
+    // A doing card on an unavailable owner is still reclaimed (fenced) below.
+    if (t.status !== 'doing' && t.testsReady?.head && !reg.agents[t.assignee]?.archived) continue;
+    // Its done was routed (or a gate still holds it) on this pass: the card stays with its owner; the next pass re-judges it.
+    if (doneHeld.has(t.id) || (t.status === 'doing' && outboxHoldsDone(this.agentDir(t.assignee), t.id))) continue;
     let note = '';
     let source = '';
     if (t.status === 'todo' && !t.heldAnswer && needsChosenWorker(t as PoolCard) && this.isAgentUnavailableOrOff(t.assignee)
@@ -214,8 +245,9 @@ export function reclaimUnavailablePoolCards(this: HiveManager): string[] {
       const fallback = this.fallbackWorkerFor(t, next as HiveTask[]);
       if (fallback) {
         const line = `reassigned: ${t.assignee} unavailable, role card kept off the pool; ${fallback} takes it`;
-        const prior = typeof (t as { notes?: unknown }).notes === 'string' ? ((t as { notes?: string }).notes ?? '') : '';
-        next[i] = { ...t, assignee: fallback, claimId: undefined, claimedAt: undefined, claimStartedAt: undefined, notes: prior ? `${prior}\n${line}` : line } as HiveTask;
+        const fields = { assignee: fallback, claimId: undefined, claimedAt: undefined, claimStartedAt: undefined };
+        next[i] = { ...t, ...fields } as HiveTask;
+        patches.set(t.id, { fields, note: line });
         logs.push({ kind: 'pool-reassign', id: t.id, from: t.assignee, to: fallback });
         reassigned.push({ id: t.id, to: fallback });
       }
@@ -235,6 +267,7 @@ export function reclaimUnavailablePoolCards(this: HiveManager): string[] {
       note = `re-queued to pool: ${t.assignee} ${off ? 'switched off' : 'unavailable'} while doing`;
       source = off ? 'owner-off' : 'owner-unavailable';
     } else if ((t.heldAnswer || t.status === 'todo') && !isBlockedByDeps(t as TaskLike, tasks as TaskLike[]) && this.isPoolCardOffItsWorker(t, tasks)) {
+      if (!t.heldAnswer && this.isPoolOwnerRestarting(t.assignee)) continue;
       if (t.heldAnswer) {
         const latest = Array.isArray(t.humanQA)
           ? [...t.humanQA].reverse().find((item) => item && typeof item === 'object' && (item as { a?: unknown }).a && !(item as { dismissedAt?: unknown }).dismissedAt) as { q?: string; a?: string } | undefined
@@ -249,23 +282,20 @@ export function reclaimUnavailablePoolCards(this: HiveManager): string[] {
     } else {
       continue;
     }
-    const notes = joinNote((t as { notes?: unknown }).notes, note) ?? (t as { notes?: unknown }).notes;
-    next[i] = {
-      ...t,
-      status: 'todo',
-      assignee: '',
-      claimId: undefined,
-      claimedAt: undefined,
-      claimStartedAt: undefined,
-      heldAnswer: undefined,
-      reviewPassed: undefined,
-      notes
-    } as HiveTask;
+    const fields = { status: 'todo', assignee: '', claimId: undefined, claimedAt: undefined, claimStartedAt: undefined, heldAnswer: undefined, reviewPassed: undefined };
+    next[i] = { ...t, ...fields } as HiveTask;
+    patches.set(t.id, { fields, note });
     released.push(t.id);
     logs.push({ kind: 'pool-requeue', id: t.id, from: t.assignee, source });
   }
   if (!released.length && !reassigned.length) return [];
-  if (!this.writeTasks(next)) return [];
+  const out = tasks.map((c) => {
+    const p = c ? patches.get(c.id) : undefined;
+    if (!p) return c;
+    const notes = joinNote((c as { notes?: unknown }).notes, p.note) ?? (c as { notes?: unknown }).notes;
+    return { ...c, ...p.fields, notes } as HiveTask;
+  });
+  if (!this.writeTasks(out)) return [];
   for (const entry of logs) this.appendLog(entry);
   for (const { id, to } of reassigned) this.startFreshIfFree(to, id);
   for (const id of fenced) {

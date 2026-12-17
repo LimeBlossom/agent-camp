@@ -12,6 +12,11 @@ export function isPoolRole(role: string | undefined): boolean {
   return POOL_ROLES.some((p) => p.toLowerCase() === r);
 }
 
+/** The meta fragment for a Spawn request's direct-assign-only flag: only a literal true sets it, so a stray value never opts a worker out of the pool. */
+export function directAssignMeta(raw: unknown): { directAssignOnly?: true } {
+  return raw === true ? { directAssignOnly: true } : {};
+}
+
 interface AgentRow { role?: string; archived?: boolean; isGod?: boolean; isAssistant?: boolean; directAssignOnly?: boolean }
 
 /** Entry for a newly spawned pool-role agent: a copy of a peer with the same role, else of any configured worker. Null when nothing is configured to copy or the agent is already listed. */

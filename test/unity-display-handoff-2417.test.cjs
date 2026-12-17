@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-process because it runs the real python display helper and a real process group to prove the handoff survives a harness exit (the scripted twin is unity-broker-io-seam).
 
 // Card task-20261208164242-2417 (restart stage 1a), step 3: a Unity run keeps its private display across a
 // Camp restart. The display helper stops its X server when the harness lets go (stdin closes), unless a

@@ -74,9 +74,9 @@ test('the session passes the chosen mode to filing; a plain string note means st
 });
 
 test('IPC carries the mode, and a bad mode falls back to start', () => {
-  assert.match(read('src/preload/index.ts'), /snipNoteSubmit: \(text: string, mode: 'start' \| 'backlog'\)[^\n]*ipcRenderer\.send\('snip:noteSubmit', text, mode\)/);
+  assert.match(read('src/preload/index.ts'), /snipNoteSubmit: \(text: string, mode: 'start' \| 'backlog', priority\?: string\)[^\n]*ipcRenderer\.send\('snip:noteSubmit', text, mode, priority\)/);
   const main = read('src/main/snip.ts');
-  assert.match(main, /'snip:noteSubmit', \(evt, text: unknown, mode: unknown\)/);
+  assert.match(main, /'snip:noteSubmit', \(evt, text: unknown, mode: unknown, priority: unknown\)/);
   assert.match(main, /mode === 'backlog'/);
 });
 

@@ -25,14 +25,23 @@ const callersOf = (kind) => Object.entries(CALLERS()).filter(([, v]) => v.kind =
 const EXPLICIT = ['act:archive-agent', 'card-close', 'done-release'];
 const cause = (caller, reason = 'because') => ({ caller, reason });
 
+// Every HiveManager prunes os.tmpdir()'s done-precheck-* dirs older than 10 min by Date.now (DonePrechecks ctor), and
+// these tests freeze Date.now a month ahead, so in a shared tmp they deleted the precheck worktree running them (and any
+// other card's). A private TMPDIR leaves that sweep only this file's own dirs.
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-cause-5570-'));
+process.env.TMPDIR = TMP;
+test.after(() => rmTree(TMP));
+
 let clock = 1_800_000_000_000;
 const realNow = Date.now;
 test.beforeEach(() => { clock = 1_800_000_000_000; Date.now = () => clock; });
 test.afterEach(() => { Date.now = realNow; });
+// A HiveManager's constructor prunes stale tmp dirs by Date.now; build it on the real clock so the frozen one never reaches that sweep.
+const newHive = (home) => { const frozen = Date.now; Date.now = realNow; try { return new HiveManager(() => home, () => true); } finally { Date.now = frozen; } };
 
 async function rig(t, extra = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-cause-'));
-  const hive = new HiveManager(() => home, () => true);
+  const hive = newHive(home);
   t.after(async () => { Date.now = realNow; try { await hive.flushCommits(); } finally { rmTree(home); } });
   await hive.ensureAgent({ id: 'boss', name: 'Oak', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'charm', name: 'Charm', provider: 'claude', cwd: home });
@@ -148,7 +157,7 @@ test(`7: stamp persisted across Camp restart | unarchive, reload, pty:kill teard
   archive(); unarchive();
   await hive.flushCommits();
   advance(5);
-  const again = new HiveManager(() => home, () => true);
+  const again = newHive(home);
   assert.equal(again.registry().agents.charm.unarchivedAt > 0, true);
   assert.equal(again.setArchived('charm', true, cause('pty:kill')), false);
   assert.equal(again.registry().agents.charm.archived, false);
@@ -279,11 +288,11 @@ function loadTeardown(hive, extra = {}) {
   const start = full.indexOf('export function teardownPty(');
   const code = ts.transpile(full.slice(start, full.indexOf('\n}\n', start) + 2).replace('export function', 'function'), { target: ts.ScriptTarget.ES2022, alwaysStrict: false, noImplicitUseStrict: true });
   const stub = () => new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : stub()), apply: () => undefined });
-  const real = { hive, ptyToAgent: new Map(), liveWorkers: new Map(), worktreePaths: new Map(), worktreeOrigins: new Map(), ptyRunSessions: new Map(),
+  const real = { hive, ptyToAgent: new Map(), lastPtyOfAgent: new Map(), liveWorkers: new Map(), worktreePaths: new Map(), worktreeOrigins: new Map(), ptyRunSessions: new Map(),
     failedLimitSwitchPtys: new Set(), externalRestartQuitting: false, ...extra, console, Map, Set, Date, Object, Array, Symbol, undefined };
   const scope = new Proxy(real, { has: (o, k) => typeof k === 'string' && (k in o || !(k in globalThis)) , get: (o, k) => (typeof k === 'symbol' ? undefined : k in o ? o[k] : stub()) });
   const teardownPty = new Function('scope', 'with (scope) { ' + code + '; return teardownPty; }')(scope);
-  return { teardownPty, ptyToAgent: real.ptyToAgent, real };
+  return { teardownPty, ptyToAgent: real.ptyToAgent, lastPtyOfAgent: real.lastPtyOfAgent, real };
 }
 
 test(`14: refused archive inside teardownPty per exit kind | in window: archived false, PTY unmapped, one archive-refused row, no throw; same kinds at 61 s archive`, async (t) => {
@@ -430,6 +439,9 @@ test(`21: renderer reaction | hiveSetArchived {ok:false}: archiveAgent not calle
   const refused = [];
   assert.equal(await retireAgent({ id: 'charm', name: 'Charm' }, deps({ ok: false, error: 'stale-roster' }, refused)), false);
   assert.deepEqual(refused, []);
+  const shown = [];
+  await retireAgent({ id: 'charm', name: 'Charm' }, { ...deps({ ok: false, error: 'stale-roster' }, []), confirm: (m) => { shown.push(m); return true; } });
+  assert.ok(shown.includes('commandCenter.retireStaleRoster'), 'stale-roster refusal tells the user');
   const ok = [];
   assert.equal(await retireAgent({ id: 'charm', name: 'Charm' }, deps({ ok: true }, ok)), true);
   assert.deepEqual(ok, ['charm']);
@@ -589,4 +601,72 @@ test('7g: sole-PTY teardown, per kind | agent-keyed cleanup still runs (control 
     assert.ok(s.calls.some((c) => c.startsWith('breaker.forget')) && s.calls.some((c) => c.startsWith('telemetry.forgetAgent')), JSON.stringify(k));
     assert.ok(!real.liveSessions.has('charm') && !real.confirmedModels.has('charm'), JSON.stringify(k));
   }
+});
+
+// 5570 follow-up: dormant callers, nothing-mapped, restart. lastPtyOfAgent is the tombstone mainSpawn writes at spawn.
+const DORMANT = ['pool-teardown', 'idle-park', 'pool-reclaim', 'external-restart-exit', 'external-restart', 'engine-switch', 'limit-switch', 'card-close-park', 'model-close-park'].map((n) => 'teardown-dormant:' + n);
+const EXITS = [{ exited: true, caller: 'pty-exit' }, { caller: 'pty:kill' }, { caller: 'breaker:stop' }, { caller: 'worker-reap:idle' }];
+const spawn = (m, last, pid) => { m.ptyToAgent.set(pid, 'charm'); m.lastPtyOfAgent.set('charm', pid); void last; };
+
+test('F1: dormant caller with A superseded by live B | agent not parked, no stamp, no unarchive/dormant row, refused row', async (t) => {
+  for (const name of DORMANT) {
+    const { hive, entry, rows, archive, unarchive } = await rig(t);
+    const sent = [];
+    const m = loadTeardown(hive, { liveWebContents: () => ({ send: (ch) => sent.push(ch) }) });
+    spawn(m, null, 'A'); spawn(m, null, 'B');
+    m.teardownPty('A', { dormant: true, caller: name, reason: 'park' });
+    assert.ok(!sent.includes('hive:agentDormant'), name + ' renderer not told dormant');
+    assert.ok(!entry().dormant, name + ' live agent stays un-dormant');
+    assert.equal((await rows('dormant')).length, 0, name);
+    assert.ok(m.ptyToAgent.has('B') && !m.ptyToAgent.has('A'), name);
+    archive(); advance(61); // archived agent: a stale dormant teardown must not unarchive/stamp
+    spawn(m, null, 'C');
+    m.teardownPty('B', { dormant: true, caller: name, reason: 'park' });
+    assert.equal(entry().archived, true, name + ' archived agent stays archived');
+    assert.equal(entry().unarchivedAt, undefined, name + ' no stamp');
+    assert.equal((await rows('unarchive')).length, 0, name);
+    assert.equal((await rows('dormant-refused')).at(-1)?.why, 'superseded-pty', name);
+    void unarchive;
+  }
+});
+
+test('F2: A torn down after B already left (nothing mapped) | no archive, no dormant, for every caller kind', async (t) => {
+  for (const k of [...EXITS, ...DORMANT.map((caller) => ({ dormant: true, caller }))]) {
+    const { hive, entry, rows } = await rig(t);
+    const sent = [];
+    const m = loadTeardown(hive, { liveWebContents: () => ({ send: (ch) => sent.push(ch) }) });
+    spawn(m, null, 'A'); spawn(m, null, 'B');
+    m.ptyToAgent.delete('B'); // B exited and was cleaned up; tombstone stays
+    m.teardownPty('A', { reason: 'late', ...k });
+    assert.ok(!sent.includes('hive:agentDormant'), JSON.stringify(k) + ' renderer not told dormant');
+    assert.equal(entry().archived, false, JSON.stringify(k));
+    assert.ok(!entry().dormant, JSON.stringify(k));
+    assert.equal((await rows('archive')).length + (await rows('dormant')).length, 0, JSON.stringify(k));
+  }
+});
+
+test('F3: after a restart (empty maps) or with a stale persisted ptyId, a sole-PTY exit/kill/park still acts', async (t) => {
+  for (const k of [...EXITS, { dormant: true, caller: DORMANT[0] }]) {
+    const { hive, entry } = await rig(t);
+    hive.registry().agents.charm.ptyId = 'STALE';
+    const m = loadTeardown(hive); // fresh process: no tombstone
+    m.ptyToAgent.set('A', 'charm');
+    m.teardownPty('A', { reason: 'legit', ...k });
+    assert.ok(k.dormant ? entry().dormant : entry().archived, JSON.stringify(k));
+  }
+});
+
+test('F4: mainSpawn writes the lastPtyOfAgent tombstone at the one ptyToAgent.set site, teardownPty reads it, nothing deletes it', () => {
+  const spawnSrc = read('src/main/mainSpawn.ts');
+  assert.match(spawnSrc, /lastPtyOfAgent\.set\(/);
+  assert.match(read('src/main/mainBoot.ts'), /export const lastPtyOfAgent = new Map/);
+  assert.match(read('src/main/mainPty.ts'), /lastPtyOfAgent\.get\(/);
+  for (const rel of ['src/main/mainPty.ts', 'src/main/mainSpawn.ts', 'src/main/mainPool.ts']) assert.doesNotMatch(read(rel), /lastPtyOfAgent\.(delete|clear)\(/);
+});
+
+test(`0: a HiveManager built under the frozen clock leaves a fresh done-precheck dir alone | the ctor tmp prune sees the real clock`, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'done-precheck-'));
+  t.after(() => rmTree(dir));
+  await rig(t);
+  assert.ok(fs.existsSync(dir), 'frozen Date.now (a month ahead) made the ctor prune delete a live precheck dir');
 });

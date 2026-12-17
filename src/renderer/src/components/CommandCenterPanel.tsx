@@ -496,7 +496,7 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
       resumeOptional?: boolean;
     } = {}
   ) => {
-    if (!a.ptyId) return;
+    if (!a.ptyId) return true;
     setRestarting(a.id);
     setRestartErrors((errors) => ({ ...errors, [a.id]: '' }));
     try {
@@ -635,11 +635,13 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
             };
         updateAgent(a.id, patch);
       }
+      return true;
     } catch (error) {
       setRestartErrors((errors) => ({
         ...errors,
         [a.id]: error instanceof Error ? error.message : String(error)
       }));
+      return false;
     } finally {
       setRestarting(null);
     }
@@ -654,21 +656,31 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
 
     setRestarting(a.id);
     setRestartErrors((errors) => ({ ...errors, [a.id]: '' }));
+    // The pin saved before Apply; undefined until it is read. `changed`: Apply may have replaced it.
+    let prevPin: { provider: string; model?: string } | null | undefined;
+    let changed = false;
     try {
-      {
-        const cfg = await window.cth.getConfig();
-        if (cfg.godPin?.provider === 'claude' && cfg.godPin.model === 'triage-local') {
-          if (!(await window.cth.clearAgentPin(a.id))) throw new Error('Could not clear the Ollama pin.');
-        }
-        // Picking an engine here is a pin: it persists godPin and restarts at the Boss's next quiet point.
-        const r = await window.cth.pinAgentModel(a.id, { provider: engineProvider, ...(engineModel ? { model: engineModel } : {}) });
-        if (!r.ok) throw new Error(r.error ?? 'pin refused');
+      const cfg = await window.cth.getConfig();
+      prevPin = cfg.godPin ? { provider: cfg.godPin.provider, ...(cfg.godPin.model ? { model: cfg.godPin.model } : {}) } : null;
+      if (cfg.godPin?.provider === 'claude' && cfg.godPin.model === 'triage-local') {
+        changed = true;
+        if (!(await window.cth.clearAgentPin(a.id))) throw new Error('Could not clear the Ollama pin.');
       }
+      // Picking an engine here is a pin: it persists godPin and restarts at the Boss's next quiet point.
+      // A refusal (ok false) comes before anything is stored; a throw or a failed restart comes after.
+      const r = await window.cth.pinAgentModel(a.id, { provider: engineProvider, ...(engineModel ? { model: engineModel } : {}) })
+        .catch((error) => { changed = true; throw error; });
+      if (!r.ok) throw new Error(r.error ?? 'pin refused');
+      if (r.restartFailed) { changed = true; throw new Error('The Boss restart could not start.'); }
     } catch (error) {
-      setRestartErrors((errors) => ({
-        ...errors,
-        [a.id]: error instanceof Error ? error.message : String(error)
-      }));
+      let message = (error instanceof Error ? error.message : String(error)) || 'Apply failed.';
+      if (changed && prevPin !== undefined) {
+        // The pin path never writes the saved engine config, so only the pin needs putting back.
+        const restored = await window.cth.restoreAgentPin(a.id, prevPin)
+          .catch((e): { ok: boolean; error?: string } => ({ ok: false, error: e instanceof Error ? e.message : String(e) }));
+        if (!restored.ok) message = `${message} The previous pin could not be restored: ${restored.error ?? 'unknown error'}`;
+      }
+      setRestartErrors((errors) => ({ ...errors, [a.id]: message }));
     } finally {
       setRestarting(null);
     }

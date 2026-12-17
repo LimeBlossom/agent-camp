@@ -67,7 +67,8 @@ export function capInfraHold(this: HiveManager, card: HiveTask, action: ApproveA
   this.reviewWaits.delete(card.id);
   this.appendLog({ kind: 'merge-infra-hold-dropped', id: card.id, why: 'cap', cause: h.cause, attempts: h.attempts });
   this.appendLog({ kind: 'approved-merge-exception', id: card.id, branch: action.branch, target: action.target, reason });
-  this.patchTask(card.id, { ...notePatch(this, card.id, `Lime approved; harness did not merge: ${reason}`), approveAction: undefined, review: { requestedAt: new Date().toISOString() } } as Partial<Omit<HiveTask, 'id'>>);
+  this.patchTask(card.id, { ...notePatch(this, card.id, `Lime approved; harness did not merge: ${reason}`), approveAction: undefined } as Partial<Omit<HiveTask, 'id'>>);
+  this.routeReviewWait(card.id, { cause: 'infra-hold-cap', reason: `Lime approved, but the harness did not merge: ${reason}` });
   this.mailBossAnswer(card, action.q ?? '', answer, bossExceptionNote(action, reason), false, true);
   return { assignee: null, boss: true };
 }
@@ -83,7 +84,7 @@ function dropHold(hive: HiveManager, card: HiveTask, action: ApproveAction, why:
 export function infraRetryGate(this: HiveManager, card: HiveTask, action: ApproveAction): { action: ApproveAction; answer: string } | null {
   const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
   const own = qa.filter((e) => e?.q === action.q).pop();
-  if (!own || typeof own.a !== 'string' || classifyApproveAnswer(own.a, true) !== 'approve') {
+  if (!own || typeof own.a !== 'string' || classifyApproveAnswer(own.a) !== 'approve') {
     dropHold(this, card, action, 'superseded', 'Infra-held merge superseded by a newer ask: the harness stopped retrying and waits for Lime\'s answer to it.', true);
     return null;
   }

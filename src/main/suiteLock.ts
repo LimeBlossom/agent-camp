@@ -1,6 +1,7 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import { closeSync, mkdirSync, openSync } from 'node:fs';
 import { homedir } from 'node:os';
+import type { Readable, Writable } from 'node:stream';
 import { dirname, join } from 'node:path';
 
 /** One host-wide lock so two full Camp suites never run at once, whoever starts them: the merge gate or a worker's
@@ -34,28 +35,48 @@ export function suiteLockFile(env: NodeJS.ProcessEnv = process.env): string | nu
   return join(env.HOME || homedir(), '.cache', 'camp-suite.lock');
 }
 
-export function acquireSuiteLock(o: { env?: NodeJS.ProcessEnv; waitMs?: number; signal?: AbortSignal } = {}): Promise<SuiteLock> {
+/** The process, disk and clock calls acquireSuiteLock makes; the real ones unless a unit test swaps in fakes. */
+export interface SuiteLockDeps {
+  /** Starts the flock(1) helper that takes the lock and then runs cat. */
+  spawnHelper: (file: string) => ChildProcessByStdio<Writable, Readable, null>;
+  /** Creates the lock file when missing. */
+  ensureFile: (file: string) => void;
+  now: () => number;
+  setTimer: (fn: () => void, ms: number) => unknown;
+  clearTimer: (timer: unknown) => void;
+}
+
+export const realSuiteLockDeps: SuiteLockDeps = {
+  spawnHelper: (file) => spawn('flock', ['-x', file, 'cat'], { stdio: ['pipe', 'pipe', 'ignore'] }),
+  // Home is read-only inside a jail, so creating can fail there: flock still locks a file that exists.
+  ensureFile: (file) => { try { mkdirSync(dirname(file), { recursive: true }); closeSync(openSync(file, 'a')); } catch { /* flock decides */ } },
+  now: () => Date.now(),
+  setTimer: (fn, ms) => setTimeout(fn, ms),
+  clearTimer: (timer) => clearTimeout(timer as NodeJS.Timeout)
+};
+
+export function acquireSuiteLock(o: { env?: NodeJS.ProcessEnv; waitMs?: number; signal?: AbortSignal; deps?: Partial<SuiteLockDeps> } = {}): Promise<SuiteLock> {
+  const deps: SuiteLockDeps = { ...realSuiteLockDeps, ...o.deps };
   const file = suiteLockFile(o.env ?? process.env);
   if (!file) return Promise.resolve({ held: false, waitedMs: 0, release: () => undefined });
   if (o.signal?.aborted) return Promise.reject(new Error(ABORTED));
-  // Home is read-only inside a jail, so creating can fail there: flock still locks a file that exists.
-  try { mkdirSync(dirname(file), { recursive: true }); closeSync(openSync(file, 'a')); } catch { /* flock decides */ }
-  const started = Date.now();
+  deps.ensureFile(file);
+  const started = deps.now();
   return new Promise<SuiteLock>((resolve, reject) => {
     // flock starts cat only once it holds the lock, and cat ends when this process closes the pipe or dies.
-    const helper = spawn('flock', ['-x', file, 'cat'], { stdio: ['pipe', 'pipe', 'ignore'] });
+    const helper = deps.spawnHelper(file);
     let settled = false;
     const stop = (): void => { helper.stdin.destroy(); helper.stdout.destroy(); helper.kill('SIGKILL'); };
     const settle = (): boolean => {
       if (settled) return false;
       settled = true;
-      clearTimeout(timer);
+      deps.clearTimer(timer);
       o.signal?.removeEventListener('abort', onAbort);
       return true;
     };
-    const failOpen = (): void => { if (settle()) { stop(); resolve({ held: false, waitedMs: Date.now() - started, release: () => undefined }); } };
+    const failOpen = (): void => { if (settle()) { stop(); resolve({ held: false, waitedMs: deps.now() - started, release: () => undefined }); } };
     const onAbort = (): void => { if (settle()) { stop(); reject(new Error(ABORTED)); } };
-    const timer = setTimeout(failOpen, o.waitMs ?? SUITE_LOCK_WAIT_MS);
+    const timer = deps.setTimer(failOpen, o.waitMs ?? SUITE_LOCK_WAIT_MS);
     o.signal?.addEventListener('abort', onAbort, { once: true });
     helper.on('error', failOpen);
     helper.on('exit', failOpen);
@@ -66,7 +87,7 @@ export function acquireSuiteLock(o: { env?: NodeJS.ProcessEnv; waitMs?: number; 
       helper.unref();
       for (const stream of [helper.stdin, helper.stdout]) (stream as unknown as { unref?: () => void }).unref?.();
       let released = false;
-      resolve({ held: true, waitedMs: Date.now() - started, release: () => { if (!released) { released = true; stop(); } } });
+      resolve({ held: true, waitedMs: deps.now() - started, release: () => { if (!released) { released = true; stop(); } } });
     });
     helper.stdin.write(HELD_MARK);
   });

@@ -7,7 +7,6 @@ const loadTs = require('../test-support/load-ts.cjs');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { cardSteps, currentStep, isTestsStep } = loadTs('src/shared/cardSteps.ts');
 const { planPoolClaim } = loadTs('src/main/poolAssignment.ts');
-const { smallAutoMerge } = loadTs('src/shared/smallLane.ts');
 const { renderTaskView } = loadTs('src/main/taskViews.ts');
 const { doneTestsReadyRefusal } = loadTs('src/main/doneTestsReady.ts');
 
@@ -64,11 +63,3 @@ test('the worker view tells a small card to make one commit for the card', () =>
   assert.match(view, /ONE commit for this card/);
 });
 
-test('green small done auto-merges; red preflight, red-on-base miss or higher net go to the Boss', () => {
-  const ok = { preflightGreen: true, redOnBasePassed: true, tokensNet: 'same' };
-  assert.deepEqual(smallAutoMerge({ lane: 'small' }, ok), { merge: true });
-  assert.equal(smallAutoMerge({ lane: 'small' }, { ...ok, preflightGreen: false }).merge, false);
-  assert.equal(smallAutoMerge({ lane: 'small' }, { ...ok, redOnBasePassed: false }).merge, false);
-  assert.equal(smallAutoMerge({ lane: 'small' }, { ...ok, tokensNet: 'higher' }).merge, false);
-  assert.equal(smallAutoMerge({}, ok).merge, false);
-});

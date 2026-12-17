@@ -233,6 +233,7 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
   };
   const preset = providerPreset(provider);
   const [isolate, setIsolate] = useState(pendingHire?.isolate ?? false);
+  const [directAssignOnly, setDirectAssignOnly] = useState(false);
   // #2 — optional Claude session id to continue. When set, the spawn seeds that
   // session's transcript into the cwd's project dir and launches `--resume`.
   const [resumeSessionId, setResumeSessionId] = useState('');
@@ -400,7 +401,8 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
       try {
         const sdkCreateRes = await window.cth.createAgentSdk({
           name: name.trim(), cwd, role: description.trim() || undefined,
-          capabilities: hireMeta?.capabilities, model
+          capabilities: hireMeta?.capabilities, model,
+          ...(directAssignOnly ? { directAssignOnly: true } : {})
         });
         if (!sdkCreateRes.ok) {
           setError(sdkCreateRes.error ?? tr('addAgent.sdkCreateFailed'));
@@ -462,7 +464,8 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
         cwd,
         role: description.trim() || undefined,
         // A hire manifest may carry validated capability tags (routing hints).
-        capabilities: hireMeta?.capabilities
+        capabilities: hireMeta?.capabilities,
+        ...(directAssignOnly ? { directAssignOnly: true } : {})
       }
     });
     if (!spawnRes.ok) {
@@ -885,6 +888,18 @@ export function AddAgentModal({ onClose, config, onConfigChange }: AddAgentModal
                       />
                       <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 13, color: 'var(--cth-ink-900)' }}>
                         {tr('addAgent.gitIsolation')}
+                      </span>
+                    </label>
+
+                    <label style={{ display: 'flex', gap: 8, alignItems: 'center', cursor: 'pointer' }}>
+                      <input
+                        type="checkbox"
+                        checked={directAssignOnly}
+                        onChange={(e) => setDirectAssignOnly(e.target.checked)}
+                        style={{ width: 16, height: 16, cursor: 'pointer' }}
+                      />
+                      <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 13, color: 'var(--cth-ink-900)' }}>
+                        {tr('addAgent.directAssignOnly')}
                       </span>
                     </label>
 

@@ -32,6 +32,20 @@ async function waitFor(cond, what, ms = 30_000) {
   while (Date.now() < end && !cond()) await sleep(50);
   assert.ok(cond(), 'timed out waiting for ' + what);
 }
+// Waits for the router and every job it started to settle, so a "nothing happened" check does not depend on box speed.
+async function quiet(f) {
+  const h = f.hive;
+  h.routeOnce();
+  for (let i = 0; i < 20; i++) {
+    await h.routeSettled();
+    await h.approvedRunsIdle();
+    await Promise.all([...h.suiteLaneLanding.values()]);
+    await h.routeSettled();
+    if (h.approvedRuns.size === 0 && h.campSuitePending === 0 && h.runningSuites.size === 0 && h.suiteJobInFlight.size === 0) return;
+    await sleep(50);
+  }
+  assert.fail('the floor never went quiet');
+}
 const git = (...args) => {
   const r = spawnSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' });
   if (r.status !== 0) throw new Error('git ' + args.join(' ') + ': ' + (r.stderr || r.stdout));
@@ -163,8 +177,7 @@ test('the same done sent twice leaves the open review card as it was (exists)', 
   await f.waitReview();
   const first = f.openReview();
   f.done();
-  await sleep(1500);
-  f.hive.routeOnce();
+  await quiet(f);
   assert.equal(f.reviewCards().length, 1);
   assert.deepEqual(f.openReview().reviewOf, first.reviewOf);
   assert.equal(f.openReview().id, first.id);
@@ -187,7 +200,7 @@ test('a reviewer already working the card is told the head moved, its report on 
   assert.equal(moved.length, 1, 'one head-moved mail');
   assert.match(moved[0].body, new RegExp(head));
   f.report(f.accept({ head: oldHead }));
-  await sleep(500);
+  await quiet(f);
   assert.equal((f.card().reviewHistory || []).length, 0, 'a report on the old head is refused');
   f.report(f.accept());
   await waitFor(() => (f.card().reviewHistory || []).length === 1, 'the report on the new head');
@@ -301,7 +314,7 @@ test("after the re-point, a report from the archived reviewer on the reused card
   const { f, first, gone, live } = await onDeadReviewer(t);
   await newerDone(f);
   f.reportFrom(gone, f.accept(), first.id);
-  await sleep(800);
+  await quiet(f);
   assert.equal((f.card().reviewHistory || []).length, 0, 'the old assignee\'s report is refused');
   assert.equal(f.openReview().id, first.id);
   assert.equal(f.openReview().assignee, live);
@@ -325,7 +338,7 @@ test('a card requeued A -> B -> A takes A\'s report and refuses B\'s', async (t)
   assert.equal(f.openReview().assignee, a);
   f.hive.setAgentOff(() => false);
   f.reportFrom(b, f.accept(), rc.id);
-  await sleep(800);
+  await quiet(f);
   assert.equal((f.card().reviewHistory || []).length, 0, 'B no longer holds the card');
   f.reportFrom(a, f.accept(), rc.id);
   await waitFor(() => (f.card().reviewHistory || []).length === 1, 'A\'s report');
@@ -351,8 +364,7 @@ test('6a: the same done sent again after the re-point changes nothing and sends 
   await newerDone(f);
   const before = f.openReview();
   f.done();
-  await sleep(1500);
-  f.hive.routeOnce();
+  await quiet(f);
   assert.equal(f.openReview().id, first.id);
   assert.deepEqual(f.openReview().reviewOf, before.reviewOf);
   assert.equal(f.openReview().assignee, before.assignee);
@@ -395,8 +407,7 @@ test('7b: a newer done on a closed card opens and re-points nothing', async (t) 
   const before = f.ledger().find((c) => c.id === first.id);
   commit(f.wt, 'feature.txt', 'more work\n');
   f.done();
-  await sleep(1500);
-  f.hive.routeOnce();
+  await quiet(f);
   assert.equal(f.reviewCards().length, 1);
   assert.deepEqual(f.ledger().find((c) => c.id === first.id).reviewOf, before.reviewOf);
   assert.equal(f.ledger().find((c) => c.id === first.id).assignee, before.assignee);
@@ -441,8 +452,7 @@ test('one test per verdict: after a send_back, a needs_boss and a pass (src stil
   git('-C', f.wt, 'rm', '-q', 'test/bad.test.cjs');
   git('-C', f.wt, 'commit', '-qm', 'fix');
   f.done();
-  await sleep(1500);
-  f.hive.routeOnce();
+  await quiet(f);
   // What a pass leads to next is the accept path's business; this row only guards that the judged card is never reused.
   const after = f.ledger().find((c) => c.id === judged.id);
   assert.equal(after.status, 'done');
@@ -476,7 +486,7 @@ test('a blocked review card on a dead reviewer is superseded and one new card op
 test('after a refused report, a newer done reuses the card', async (t) => {
   const { f, first, gone, live } = await onDeadReviewer(t);
   f.reportFrom(gone, f.accept({ head: 'deadbeef'.repeat(5) }), first.id);
-  await sleep(800);
+  await quiet(f);
   assert.equal((f.card().reviewHistory || []).length, 0, 'the bad report gave no verdict');
   await newerDone(f);
   assert.equal(f.openReview().id, first.id);

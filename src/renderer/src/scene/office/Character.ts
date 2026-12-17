@@ -295,6 +295,10 @@ export class Character {
     if (this.sprite.hasAnim('sit')) this.sprite.setAnimation('sit', dir);
   }
 
+  isWalking(): boolean {
+    return this.state === 'walk';
+  }
+
   /** True while the avatar is napping where it stands (breaks and errands wait). */
   isNapping(): boolean {
     return this.napping && this.wandering;

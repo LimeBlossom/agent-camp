@@ -14,7 +14,6 @@ export type WaitingOnEntry =
   | { kind: 'date'; until: string }
   | { kind: 'engine'; engine: WaitEngine }
   | { kind: 'lime'; askedAt: string }
-  | { kind: 'boss-review'; head?: string; requestedAt: string }
   | { kind: 'review'; reviewer: string; head?: string; reviewCard?: string; requestedAt: string }
   | { kind: 'verifying'; branch: string; since: string }
   | { kind: 'resource'; name: string }
@@ -151,19 +150,14 @@ function waitsIn(card: unknown, board: BoardIndex): WaitingOnEntry[] {
     }
   }
 
-  if (isRaw(card.review) && typeof card.review.by === 'string') {
+  // Card 858: every review names who acts; one that does not is shown as '(unrouted)' until the next router pass reroutes it.
+  if (isRaw(card.review)) {
     // Card 2441: the reviewer agent owns the close-out review; its review card (or the reviewer's return) is the wait.
     waits.push({
       kind: 'review',
-      reviewer: card.review.by,
+      reviewer: typeof card.review.by === 'string' && card.review.by && card.review.by !== 'boss' ? card.review.by : '(unrouted)',
       ...(typeof card.review.head === 'string' ? { head: card.review.head } : {}),
       ...(typeof card.review.reviewCard === 'string' ? { reviewCard: card.review.reviewCard } : {}),
-      requestedAt: typeof card.review.requestedAt === 'string' ? card.review.requestedAt : '',
-    });
-  } else if (isRaw(card.review)) {
-    waits.push({
-      kind: 'boss-review',
-      ...(typeof card.review.head === 'string' ? { head: card.review.head } : {}),
       requestedAt: typeof card.review.requestedAt === 'string' ? card.review.requestedAt : '',
     });
   }

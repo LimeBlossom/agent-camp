@@ -50,6 +50,7 @@ test('a fresh restart that re-picks holds no engine for its fresh start', async 
 function checkpoint(card) {
   const fresh = [];
   const cp = createTestsCheckpoint({
+    turnsHeld: () => false,
     agent: () => AGENT,
     card: () => card,
     writeHandoff: async () => {},

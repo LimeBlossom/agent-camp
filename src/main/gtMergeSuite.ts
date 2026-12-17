@@ -161,13 +161,13 @@ export interface GtBatchOutcome<T> {
 
 /** Several queued GT dones run one gate on the combined candidate (queue order). Only a red gate bisects: each half is
  *  tested on top of the dones already accepted, and a single red done is declined with its gate result. */
-export async function bisectGtBatch<T>(items: readonly T[], gate: (items: T[]) => Promise<CampSuiteResult>, budgetLeft: () => boolean = () => true): Promise<GtBatchOutcome<T>> {
+export async function bisectGtBatch<T>(items: readonly T[], gate: (items: T[]) => Promise<CampSuiteResult>, budgetLeft: () => boolean = () => true, landAt = Infinity): Promise<GtBatchOutcome<T>> {
   const accepted: T[] = [];
   const declined: GtBatchOutcome<T>['declined'] = [];
   const unjudged: T[] = [];
   const settle = async (group: T[]): Promise<void> => {
     if (group.length === 0) return;
-    if (!budgetLeft()) { unjudged.push(...group); return; }
+    if (!budgetLeft() || accepted.length >= landAt) { unjudged.push(...group); return; }
     const result = await gate([...accepted, ...group]);
     if (result.ok) { accepted.push(...group); return; }
     if (group.length === 1) { declined.push({ item: group[0], result }); return; }
@@ -179,36 +179,38 @@ export async function bisectGtBatch<T>(items: readonly T[], gate: (items: T[]) =
   return { accepted, declined, unjudged };
 }
 
-/** bisectGtBatch, narrowed: once the whole batch is red in named test files, each split runs only those files, and
+/** bisectGtBatch, narrowed: once a group is red in named test files (the first such red, so a group that did not merge first does not spend it), each split runs only those files, and
  *  one full gate (files null) on the accepted set confirms them. A confirm red in new files widens the set; a red in
  *  no new file (a failure only the whole suite shows) bisects the accepted set again on full gates. */
-export async function bisectGtBatchNarrowed<T>(items: readonly T[], gate: (items: T[], files: readonly string[] | null) => Promise<CampSuiteResult>, budgetLeft: () => boolean = () => true): Promise<GtBatchOutcome<T> & { narrowed: string[] | null }> {
+/** budgetLeft(reserve) says whether a run is left with reserve more still to spare: narrowed splits keep one for the confirm.
+ *  startFiles: the files an earlier batch was red in, for dones it left unjudged; the first run is narrowed to them, so the known red is not paid for on a full suite again. */
+export async function bisectGtBatchNarrowed<T>(items: readonly T[], gate: (items: T[], files: readonly string[] | null) => Promise<CampSuiteResult>, budgetLeft: (reserve: number) => boolean = () => true, landAt = Infinity, startFiles: readonly string[] | null = null): Promise<GtBatchOutcome<T> & { narrowed: string[] | null }> {
   const filesOf = (result: CampSuiteResult): string[] => (result.ok ? [] : [...new Set(result.files ?? [])].sort());
   const declined: GtBatchOutcome<T>['declined'] = [];
   const unjudged: T[] = [];
-  let files: string[] | null = null;
-  let narrowed: string[] | null = null;
-  let first = true;
+  let files: string[] | null = startFiles?.length ? [...startFiles].sort() : null;
+  let narrowed: string[] | null = files;
+  let narrowable = true;
   let pool = [...items];
   for (;;) {
     const out = await bisectGtBatch(pool, async (group) => {
       const result = await gate(group, files);
-      if (first) {
-        first = false;
+      if (narrowable && !files) {
         const named = filesOf(result);
         if (named.length) files = narrowed = named;
       }
       return result;
-    }, budgetLeft);
+    }, () => budgetLeft(files ? 1 : 0), landAt);
     declined.push(...out.declined);
     unjudged.push(...out.unjudged);
     if (!files || !out.accepted.length) return { accepted: out.accepted, declined, unjudged, narrowed };
-    if (!budgetLeft()) return { accepted: [], declined, unjudged: [...unjudged, ...out.accepted], narrowed };
+    if (!budgetLeft(0)) return { accepted: [], declined, unjudged: [...unjudged, ...out.accepted], narrowed };
     const confirm = await gate(out.accepted, null);
     if (confirm.ok) return { accepted: out.accepted, declined, unjudged, narrowed };
     const known: readonly string[] = files;
     const extra = filesOf(confirm).filter((file) => !known.includes(file));
     files = extra.length ? [...known, ...extra].sort() : null;
+    if (!files) narrowable = false;
     pool = out.accepted;
   }
 }
@@ -370,7 +372,8 @@ export function brokerEditModeRunner(queue: () => BrokerQueue | null, options: B
     }
     if (abandoned) throw new Error(`EditMode run ${reqId} abandoned: ${abandoned.why}`);
     const { reason, log, xml } = await q.collect(reqId, resultsXml);
-    if (!xml && !log) throw new Error(`Unity broker EditMode run ${reqId} failed: ${reason ?? 'no log and no results'}`);
+    // A killed run (stall, timeout, cancel) leaves a partial log and no results: report the broker's cause, not a log with no test lines.
+    if (!xml && (!log || /^(stalled|timed out|cancelled)/.test(reason ?? ''))) throw new Error(`Unity broker EditMode run ${reqId} failed: ${reason ?? 'no log and no results'}`);
     return { log };
   };
 }

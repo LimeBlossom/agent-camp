@@ -4,7 +4,7 @@
  * so the harness can act on a verdict with no Boss turn.
  */
 
-import { tokensError } from './closeFields';
+import { coverageStepsOf, tokensError } from './closeFields';
 
 export const REVIEWER_ROLE = 'Code Reviewer';
 
@@ -142,6 +142,7 @@ export function reviewReportError(r: unknown, opts: ReviewStepsOpts): string | u
   }
   const coverage = Array.isArray(r.coverage) ? r.coverage : [];
   const steps = coverageSteps(coverage);
+  if (coverage.some((c, i) => !isObj(c) || steps[i] === undefined)) return 'each coverage entry needs an integer step';
   const misnamed = misnamedCoverage(coverage, steps, opts.titles);
   if (misnamed.length) return `${misnamed.join('; ')}; number each coverage step`;
   const missing: number[] = [];
@@ -160,7 +161,7 @@ const normalizeLabel = (s: string): string => s.toLowerCase().replace(/[^a-z0-9]
 /** Unnumbered coverage labels that name another step's title but not their own slot's (card lo39wz): position
  *  crediting would count that evidence for the wrong step. A label naming no title stays credited by position.
  *  `steps` holds the slot coverageSteps gave each entry. */
-function misnamedCoverage(coverage: unknown[], steps: readonly number[], titles: readonly string[] | undefined): string[] {
+function misnamedCoverage(coverage: unknown[], steps: readonly (number | undefined)[], titles: readonly string[] | undefined): string[] {
   if (!titles?.length) return [];
   const norm = titles.map((t) => normalizeLabel(String(t ?? '')));
   const out: string[] = [];
@@ -173,7 +174,7 @@ function misnamedCoverage(coverage: unknown[], steps: readonly number[], titles:
     if (!isObj(c) || typeof c.step !== 'string' || /^\s*\d/.test(c.step)) return;
     const slot = steps[i];
     const named = namedAt[i];
-    if (!named.length || named.includes(slot)) return;
+    if (slot === undefined || !named.length || named.includes(slot)) return;
     // A title word inside a label ("code review of the failing set") is not proof of a swap: refuse only when the
     // slot it names holds an entry that itself names some other step (the labels contradict each other).
     const contradicted = named.some((k) => coverage.some((_, j) => j !== i && steps[j] === k && namedAt[j].length > 0 && !namedAt[j].includes(k)));
@@ -183,21 +184,14 @@ function misnamedCoverage(coverage: unknown[], steps: readonly number[], titles:
   return out;
 }
 
-/** The step number each coverage entry covers: a number, a label opening with the number ("1 code: tests"), else its
- *  place among the unnumbered entries (a reviewer that labels steps by name lists them in order), so a numbered entry
- *  ahead of it does not shift it. Positional credit is kept on purpose (card loegpq): archived real verdicts label
+/** The step number each coverage entry covers, read by coverageStepOf as the close path reads it (an integer, a
+ *  positive-integer string, a label opening with the number then a word: "1 code: tests"; undefined for anything else),
+ *  except that a name-only label takes its place among the unnumbered entries (a reviewer that labels steps by name
+ *  lists them in order), so a numbered entry ahead of it does not shift it. Positional credit is kept on purpose (card loegpq): archived real verdicts label
  *  steps by name only ("FireBoltCapture: reset in finally"), so rejecting or title-matching them would refuse genuine
  *  accepts. Count and non-empty evidence still gate; the one title check is misnamedCoverage (card lo39wz), which
  *  refuses only a label that names another step's title and not its own slot's. */
-function coverageSteps(coverage: unknown[]): number[] {
-  let unnumbered = 0;
-  return coverage.map((c) => {
-    const step = isObj(c) ? c.step : undefined;
-    if (typeof step === 'number') return step;
-    const lead = typeof step === 'string' ? /^\s*(\d+)(?!\d)/.exec(step) : null;
-    return lead ? Number(lead[1]) : ++unnumbered;
-  });
-}
+const coverageSteps = (coverage: unknown[]): (number | undefined)[] => coverageStepsOf(coverage);
 
 /** A report carried in a done's body (card 3393): a `REVIEW_JSON: {...}` line, a JSON object that is the report, or
  *  one wrapping it as {"review": {...}, "cardId"?}. Undefined when the body carries none. */
@@ -220,6 +214,6 @@ export function parseReviewReport(msg: { review?: unknown; body?: unknown } | un
   const x = r as Raw;
   const raw = Array.isArray(x.coverage) ? (x.coverage as Raw[]) : [];
   const steps = coverageSteps(raw);
-  const coverage = raw.map((c, i) => ({ ...c, step: steps[i] }));
+  const coverage = raw.map((c, i) => ({ ...c, step: steps[i] })).filter((c) => c.step !== undefined);
   return { ok: true, report: { ...(x as unknown as ReviewReport), leftovers: Array.isArray(x.leftovers) ? (x.leftovers as ReviewLeftover[]).map((l) => ({ title: l.title.trim(), scenario: l.scenario.trim() })) : [], coverage: coverage as unknown as ReviewReport['coverage'] } };
 }

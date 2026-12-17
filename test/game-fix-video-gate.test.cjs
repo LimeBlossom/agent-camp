@@ -17,8 +17,13 @@ const SNIP_ID = 'snip-20261202-173551';
 const MP4 = '/tmp/hive/videos/strike-after.mp4';
 const exists = (...paths) => (p) => paths.includes(p);
 
+// Card 930: a fix card also needs a verified symptom check; these cards carry one so the video gate is tested alone.
+const HEAD = '41b6f8d0000000000000000000000000000000aa';
+const SYMPTOM = { symptomCheck: { command: 'mgba-timer2 strike.lua', parentSha: '48ba9c5', branchSha: '41b6f8d', parentOutput: 'struck caster', branchOutput: 'struck FuzzClaw', branchExit: 0, symptom: 'caster', fixed: 'FuzzClaw' },
+  symptomCheckVerified: { head: HEAD, at: NOW }, reviewPassed: { head: HEAD } };
+
 function card(over = {}) {
-  return {
+  return { ...SYMPTOM,
     id: SNIP_ID, title: 'WWR Lightning Strike: target the FuzzClaw', description: 'Strike hits the caster.',
     assignee: 'charmander-mv1d931e', project: 'WWR', status: 'blocked', kind: 'code', dependsOn: [], priority: 'high',
     attachments: [{ kind: 'snip', path: '/snips/snip.png' }], ...over
@@ -100,8 +105,12 @@ test('create-as-done is gated the same way', () => {
     body: { title: 'WWR fix strike', project: 'WWR', kind: 'code', status: 'done', bugFix: true, ...body }, ...extra });
   assert.equal(create({}).ok, false);
   assert.match(create({}).reason, REFUSED);
-  assert.equal(create({ videoEvidence: MP4 }).ok, true);
-  assert.equal(create({ noVideoReason: 'headless' }).ok, true);
+  assert.match(create({}).reason, /symptomCheck/, 'one refusal names both fix-card gates (card 930)');
+  for (const body of [{ videoEvidence: MP4 }, { noVideoReason: 'headless' }]) {
+    const plan = create(body);
+    assert.equal(plan.ok, false, 'a fix card created as done has no verified symptom check (card 930)');
+    assert.doesNotMatch(plan.reason, REFUSED, 'but the video gate is met');
+  }
   assert.equal(create({ bugFix: undefined }).ok, true, 'no flag, no snip origin, not gated');
   assert.equal(create({ status: 'todo' }).ok, true, 'a card created open is not closing');
 });

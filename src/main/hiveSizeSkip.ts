@@ -35,7 +35,7 @@ export function revokeSizeSkip(this: HiveManager, cardId: string | undefined, re
 }
 
 export function sizeSkipCtx(this: HiveManager, card: HiveTask, sender: string): SizeSkipCtx {
-  return { sender, limeApproval: needsLimeApproval(card as unknown as Record<string, unknown>), owed: owedFindingsOf(card).length };
+  return { sender, limeApproval: needsLimeApproval(card as unknown as Record<string, unknown>), owed: owedFindingsOf(card).length, reviewWaitValid: this.validReviewWait(card) || this.reviewerLive(card.review?.by) };
 }
 
 type Measured = { repo: string; branch: string; head: string; diff: SizeDiff } | { fail: string };

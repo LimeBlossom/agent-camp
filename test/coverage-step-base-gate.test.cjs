@@ -64,6 +64,7 @@ test('checkpoint: a coverage card gets no restart and no held mail', async () =>
     agent: () => ({ id: 'w', name: 'W', isGod: false, role: 'Senior Software Developer', current: { provider: 'claude', model: 'm' }, walk: [], live: true }),
     card: () => ({ id: 'c1', assignee: 'w', steps: COVERAGE_STEPS }),
     writeHandoff: async () => { s.handoffs++; },
+    turnsHeld: () => false,
     settle: (id, note) => { s.settled.push(note); },
     holdMail: () => { s.held++; },
     releaseMail: () => {},

@@ -3,16 +3,18 @@
 import { CardContextError, type LiveHolder, type PriorAssignee, branchHeldWaitEnds, cardBranch, cardCloneRequest, cloneFolder, ensureCardClone, gitRun, movedTestsReady, rescuedCardId } from './cardClone';
 import { type CardResult, RESULT_LABELS, type ResultLabel, isCardResult, isResultLabel } from '../shared/resultsFeed';
 import { HIVE_SCRATCH_NAME } from './strayFiles';
-import { type KindLayer, kindLayer, readContextManifest, skillNames } from './contextPack';
+import { type KindLayer, agentNames, kindLayer, readContextManifest, skillNames } from './contextPack';
 import { type NudgeCard, openCards } from './todoNudge';
 import { type StepsCard, currentStep } from '../shared/cardSteps';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { cardRepoEntry, claudeConfigDir } from './claudeConfigFence';
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { ROUTE_PENDING } from '../shared/reviewWait';
 import { hiveScratchRoot } from './workspacePaths';
 import { homedir } from 'node:os';
 import { isBacklogged } from '../shared/backlog';
+import { backfillDailyReviewOrigins } from '../shared/cardOrigin';
 import { isShutdownOrder } from './closingTime';
 import { linkWorktreeDeps } from './worktreeDeps';
 import { migrateBlockedCards } from './autoUnblockDependents';
@@ -21,7 +23,9 @@ import { AGY_HOOK_SHIM, GROK_HOOK_SHIM, OPENCODE_PLUGIN, PI_EXTENSION } from './
 import type { HiveManager } from './hive';
 import { joinNote } from './taskPatch';
 import { computeWaitingOn } from '../shared/waitingOn';
+import { clearDeadReviewerStamps, clearReviewerStampFor } from '../shared/reviewWait';
 import { CLAIM_FIELDS, cardOwner, handedOffWait, poolReleasable, sharedClaimIds } from '../shared/settleHandoff';
+import { withoutMountLinks } from './mountLinks';
 
 
 
@@ -72,6 +76,20 @@ export function migrateBackloggedDoingCards(this: HiveManager): string[] {
 
 
 
+/** Startup migration (card 2227 step 4): stamps the daily-review origin on the listed older cards that lack one
+ *  (shared/cardOrigin.ts DAILY_REVIEW_BACKFILL). Idempotent: a stamped card is skipped next start. */
+export function migrateDailyReviewOrigins(this: HiveManager): string[] {
+  const ledger = this.readLedger() as HiveTask[] | null;
+  if (!ledger) return [];
+  const { next, stamped } = backfillDailyReviewOrigins(ledger);
+  if (!stamped.length) return [];
+  if (!this.writeTasks(next)) return [];
+  this.appendLog({ kind: 'migrate-daily-review-origin', migrated: stamped });
+  return stamped;
+}
+
+
+
 /** Startup migration (card 3390), run before sweepOrphanedVerifying and migrateBackloggedDoingCards: an older build
  *  left cards whose done waits on the Boss stored doing, or open without a handedOff stamp, or still holding their pool
  *  claim. Moves a doing one to todo, stamps each with handedOff {at: its prior updatedAt, by: its assignee}; the write
@@ -116,31 +134,110 @@ export function migrateHandedOffDoingCards(this: HiveManager): string[] {
 
 
 
+/** Startup sweep (card 919): an older hand-off migration stamped review cards (kind review) as handed off and waiting on
+ *  review, so the card waited on itself and its reviewer never woke. Clears the hand-off stamp and the review and
+ *  verifying waits from every open review card. Idempotent. */
+export function sweepReviewCardWaits(this: HiveManager): string[] {
+  const ledger = this.readLedger() as HiveTask[] | null;
+  if (!ledger) return [];
+  const swept: string[] = [];
+  const note = '919: review card cleared of a review wait on itself';
+  const next = ledger.map((t) => {
+    if (!t || typeof t.id !== 'string' || t.status === 'done' || (t as { kind?: unknown }).kind !== 'review') return t;
+    if (!t.handedOff && !t.review && !t.verifying) return t;
+    swept.push(t.id);
+    return {
+      ...t,
+      handedOff: undefined,
+      review: undefined,
+      verifying: undefined,
+      notes: joinNote((t as { notes?: unknown }).notes, note) ?? (t as { notes?: unknown }).notes
+    } as HiveTask;
+  });
+  if (!swept.length) return [];
+  if (!this.writeTasks(next)) return [];
+  this.appendLog({ kind: 'sweep-review-card-waits', swept });
+  return swept;
+}
+
 /** Startup sweep (card 3390): verifying is set and cleared only by Camp's own in-process merge gate, so a card that
  *  still carries it at startup lost its gate suite to the restart. Clears verifying and, when the card has no review,
- *  puts it back in Boss review from verifying.since, so the Boss re-approves and the gate runs again. Keeps status,
+ *  marks it ROUTE_PENDING (cause gate-lost) from verifying.since; rerouteBareReviews then routes it to its next actor. Keeps status,
  *  assignee and handedOff. No mail or wake. Idempotent. */
 export function sweepOrphanedVerifying(this: HiveManager): string[] {
   const ledger = this.readLedger() as HiveTask[] | null;
   if (!ledger) return [];
   const swept: string[] = [];
-  const note = '3390: gate suite did not survive the Camp restart; back in Boss review';
+  // Card 927: a done still in an outbox is re-queued by the router, so its card keeps no verifying and gets no gate-lost review.
+  const queued = new Set<string>();
+  const root = this.root();
+  if (root) {
+    try {
+      for (const a of readdirSync(join(root, 'agents'))) {
+        for (const f of this.pendingDoneFiles(a)) {
+          try {
+            const m = JSON.parse(readFileSync(f, 'utf8')) as { cardId?: unknown; subject?: unknown };
+            const id = typeof m.cardId === 'string' ? m.cardId : typeof m.subject === 'string' ? m.subject.split(/\s+/)[0] : '';
+            if (id) queued.add(id);
+          } catch { /* unreadable file: not a queued done */ }
+        }
+      }
+    } catch { /* no agents dir */ }
+  }
+  const requeued: string[] = [];
+  const note = '3390: gate suite did not survive the Camp restart; review rerouted';
   const next = ledger.map((t) => {
     if (!t || typeof t.id !== 'string' || t.status === 'done' || !t.verifying) return t;
+    if (queued.has(t.id)) {
+      requeued.push(t.id);
+      return { ...t, verifying: undefined } as HiveTask;
+    }
     swept.push(t.id);
     return {
       ...t,
       verifying: undefined,
-      ...(t.review ? {} : { review: { requestedAt: t.verifying.since || new Date().toISOString() } }),
+      // Card 858: no bare review; the startup sweep (rerouteBareReviews) routes the lost gate to its next actor.
+      ...(t.review ? {} : { review: { requestedAt: t.verifying.since || new Date().toISOString(), by: ROUTE_PENDING, cause: 'gate-lost', reason: 'the gate suite did not survive a Camp restart' } }),
       notes: joinNote((t as { notes?: unknown }).notes, note) ?? (t as { notes?: unknown }).notes
     } as HiveTask;
   });
-  if (!swept.length || !this.writeTasks(next)) return [];
-  this.appendLog({ kind: 'verifying-orphaned', swept });
+  if (!swept.length && !requeued.length) return [];
+  if (!this.writeTasks(next)) return [];
+  if (requeued.length) this.appendLog({ kind: 'verifying-requeued', requeued });
+  if (swept.length) this.appendLog({ kind: 'verifying-orphaned', swept });
   return swept;
 }
 
+/** Card 927: done files waiting in an agent's outbox, oldest mtime first (the router's queue order). */
+export function pendingDoneFiles(this: HiveManager, agentId: string): string[] {
+  const root = this.root();
+  if (!root) return [];
+  const dir = join(root, 'agents', agentId, 'outbox');
+  let names: string[];
+  try { names = readdirSync(dir); } catch { return []; }
+  const out: { p: string; t: number }[] = [];
+  for (const n of names) {
+    if (!n.endsWith('.json')) continue;
+    const p = join(dir, n);
+    try {
+      const m = JSON.parse(readFileSync(p, 'utf8')) as { act?: unknown };
+      if (m.act === 'done') out.push({ p, t: statSync(p).mtimeMs });
+    } catch { /* skip */ }
+  }
+  return out.sort((a, b) => a.t - b.t).map((x) => x.p);
+}
 
+
+
+/** Startup sweep (card 869): drops every reviewer stamp whose review card is missing or closed. Idempotent. */
+export function clearDeadReviewStamps(this: HiveManager): string[] {
+  const ledger = this.readLedger() as HiveTask[] | null;
+  if (!ledger) return [];
+  const { ledger: next, cleared } = clearDeadReviewerStamps(ledger);
+  if (!cleared.length || !this.writeTasks(next)) return [];
+  this.appendLog({ kind: 'review-stamp-cleared', cleared, via: 'startup' });
+  return cleared;
+}
 
 /** Startup sweep: an unassigned, unclaimed pool card with a Boss hold (review with no reviewer) is waiting on nothing:
  *  clear the hold so the card leaves Review. Idempotent. */
@@ -235,8 +332,11 @@ export function moveNoticesToResults(this: HiveManager): { moved: string[]; skip
 export function deleteTask(this: HiveManager, id: string): boolean {
   const ledger = this.tasks() as { tasks?: HiveTask[] };
   const tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
-  const next = tasks.filter((task) => task?.id !== id);
+  const gone = tasks.find((task) => task?.id === id);
+  let next = tasks.filter((task) => task?.id !== id);
   if (next.length === tasks.length) return false;
+  // Card 869: a deleted review card leaves no reviewer stamp behind on its parent.
+  if (gone?.reviewOf?.card) next = clearReviewerStampFor(next, gone.reviewOf.card, id);
   return this.writeTasks(next);
 }
 
@@ -498,14 +598,14 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
         if (dirty?.deadHolder) {
           const fileList = dirty.files?.length ? `\nDirty files:\n${dirty.files.map((f) => `  ${f}`).join('\n')}` : '';
           this.send({
-            to: 'god', act: 'inform', card: id,
+            to: 'god', act: 'inform', card: id, bossKind: 'cannot-start-card',
             subject: `${meta.name} cannot start card ${id}: dead holder left uncommitted work in ${dirty.path}`,
             body: `${why}. ${dirty.path} holds ${dirty.count} uncommitted files.${fileList}\nResolve it with patch_card id=${id} dirtyWorktreeResolution="keep" (leave the files) or "discard" (remove that worktree), so ${meta.name} can start.`
           });
         } else {
           this.send(dirty
-          ? { to: 'god', act: 'inform', subject: `${meta.name} cannot start card ${id}: uncommitted work in ${dirty.path}`, body: `${why}. ${dirty.path} holds ${dirty.count} uncommitted files; commit or clear them, then the spawn can go ahead.` }
-          : { to: 'god', act: 'inform', subject: `${meta.name} cannot start card ${id}`, body: `${why}.${hold ? ` A retry cannot fix this, so automatic wakes wait; once it is fixed, wake ${meta.name}.` : ''}` });
+          ? { to: 'god', act: 'inform', bossKind: 'cannot-start-card', subject: `${meta.name} cannot start card ${id}: uncommitted work in ${dirty.path}`, body: `${why}. ${dirty.path} holds ${dirty.count} uncommitted files; commit or clear them, then the spawn can go ahead.` }
+          : { to: 'god', act: 'inform', bossKind: 'cannot-start-card', subject: `${meta.name} cannot start card ${id}`, body: `${why}.${hold ? ` A retry cannot fix this, so automatic wakes wait; once it is fixed, wake ${meta.name}.` : ''}` });
         }
       }
       throw new CardContextError(`Cannot start ${meta.name} on card ${id}: ${why}.`);
@@ -577,7 +677,7 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
     this.appendLog({ kind: 'context-manifest-missing', agentId: meta.id, error: String(e) });
     this.emit?.('hive:degraded', { agentId: meta.id, name: meta.name, reason: 'context-manifest', message });
   }
-  return { cwd, ...(preparedBranch ? { branch: preparedBranch } : {}), ...(prior ? { prior } : {}), layer, skills: skillNames(join(claudeConfigDir(), 'skills')) };
+  return { cwd, ...(preparedBranch ? { branch: preparedBranch } : {}), ...(prior ? { prior } : {}), layer, skills: skillNames(join(claudeConfigDir(), 'skills')), agents: agentNames(join(claudeConfigDir(), 'agents')) };
 }
 
 
@@ -587,8 +687,8 @@ export async function liftDirtyWaits(this: HiveManager): Promise<void> {
   for (const card of (this.tasks() as { tasks?: HiveTask[] }).tasks ?? []) {
     const w = card.dirtyWorktreeWait;
     if (!w || card.status === 'done') continue;
-    const [status, head] = await Promise.all([gitRun(w.path, ['status', '--porcelain']), gitRun(w.path, ['rev-parse', 'HEAD'])] as const);
-    const clean = status.out !== null && status.out.trim() === '';
+    const [status, head] = await Promise.all([gitRun(w.path, ['status', '--porcelain', '--untracked-files=all']), gitRun(w.path, ['rev-parse', 'HEAD'])] as const);
+    const clean = status.out !== null && withoutMountLinks(w.path, status.out.split('\n').filter((l) => l.trim())).length === 0;
     const moved = head.out !== null && !!w.head && head.out.trim() !== w.head;
     const gone = status.out === null && !existsSync(w.path);
     if (clean || moved || gone) this.patchTask(card.id, { dirtyWorktreeWait: undefined });
@@ -1070,17 +1170,15 @@ export function rosterContext(this: HiveManager, ctxOf?: (agentId: string) => { 
 
     // Cap the list so a big floor can't crowd out the actual prompt. The
     // remainder is still counted, and fleet.json is one Read away.
+    // A dormant agent gets no row, only the count (card 881): about ten of them repeated on every prompt.
     const MAX = 24;
-    const shown = agents.slice(0, MAX);
+    const dormant = agents.filter((a) => a.dormant && !a.off).length;
+    const listedAgents = agents.filter((a) => !a.dormant || a.off);
+    const shown = listedAgents.slice(0, MAX);
     let anyCtx = false;
     let anyHold = false;
-    let anyDormant = false;
     const rows = shown.map((a) => {
       if (a.off) return `${a.id}${a.name ? ` "${a.name}"` : ''} (${a.role ?? 'agent'}, OFF)`;
-      if (a.dormant) {
-        anyDormant = true;
-        return `${a.id}${a.name ? ` "${a.name}"` : ''} (${a.role ?? 'agent'}, DORMANT${a.inboxBacklog ? `, inbox ${a.inboxBacklog}` : ''})`;
-      }
       // A headless SDK wake has no PTY: name it, and name a stalled one, so the Boss does not read it as idle.
       const sdkBit = a.sdkWake?.running ? (a.sdkWake.stalled ? 'headless wake STALLED' : 'headless wake running') : undefined;
       const bits = [a.role ?? 'agent', ...(sdkBit ? [sdkBit] : []),
@@ -1106,11 +1204,15 @@ export function rosterContext(this: HiveManager, ctxOf?: (agentId: string) => { 
       }
       return `${a.id}${a.name ? ` "${a.name}"` : ''} (${bits.join(', ')})`;
     });
-    const more = agents.length > shown.length ? ` +${agents.length - shown.length} more` : '';
+    const more = listedAgents.length > shown.length ? ` +${listedAgents.length - shown.length} more` : '';
     const age = typeof snap.ts === 'number' ? ago(Math.round((Date.now() - snap.ts) / 1000)) : 'unknown';
 
     return `[LIVE ROSTER — auto-injected from ${join(root, 'fleet.json')}, snapshot ${age}] `
       + `${agents.length} agent(s) on the floor: ${rows.join('; ')}.${more} `
+      + (dormant
+        ? `${dormant} dormant agent(s) not listed: asleep by design, not stalled; a todo/doing card assigned to one or a direct message wakes it, `
+          + `and their ids are in ${fleetPath} (or write ${join(root, 'wake-requests')}/<agentId>.json to wake one). `
+        : '')
       + 'This is the CURRENT floor and it SUPERSEDES any roster earlier in this conversation — '
       + 'agents you remember that are absent here have been archived or killed, so do not message them. '
       + (anyCtx
@@ -1123,14 +1225,7 @@ export function rosterContext(this: HiveManager, ctxOf?: (agentId: string) => { 
           + 'are still running and their terminal is alive, so this is not a reason to archive '
           + 'them or spawn a replacement. The human flips it off when they are done. '
         : '')
-      + (anyDormant
-        ? 'A `DORMANT` agent is asleep by design, not stalled: it has no session until it has work, and '
-          + 'the harness starts it within seconds of a todo/doing task assigned to it or a direct message '
-          + 'to it (blocked tasks do not wake it; broadcasts skip it unless they set `"includeDormant": true`). '
-          + 'Route work to it like any other agent. '
-          + `To wake one with neither, write ${join(root, 'wake-requests')}/<agentId>.json. `
-        : '')
-      + 'Route work to someone on this list before spawning anyone new.';
+      + 'Route work to someone on this list, or to a dormant agent, before spawning anyone new.';
   } catch { return null; }
 }
 

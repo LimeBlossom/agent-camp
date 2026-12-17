@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { spawn } from 'node:child_process';
 import { changedTests, exec, runEnv } from './redOnBase';
 import { cleanGitEnv, gitTextEnv, suiteNode } from './suiteNode';
 import {
@@ -19,6 +20,68 @@ export interface PrecheckJob {
   lane: PrecheckLane;
 }
 
+export interface PrecheckOptions {
+  /** Where the throwaway done-precheck-* dirs go; os.tmpdir() by default. */
+  tmpRoot?: string;
+  testTimeoutMs?: number;
+}
+
+/** A done-precheck-* dir older than this belongs to a run that was killed or to a Camp that restarted mid-run. */
+export const DONE_PRECHECK_STALE_MS = 10 * 60 * 1000;
+
+const PRECHECK_DIR_PREFIX = 'done-precheck-';
+
+/** Removes done-precheck-* dirs under tmpRoot left by a killed run or a restart; fresh ones may belong to a live run. */
+export function pruneStalePrecheckDirs(tmpRoot: string, now = Date.now()): void {
+  let names: string[];
+  try { names = fs.readdirSync(tmpRoot); } catch { return; }
+  for (const name of names) {
+    if (!name.startsWith(PRECHECK_DIR_PREFIX)) continue;
+    const dir = path.join(tmpRoot, name);
+    try {
+      if (now - fs.statSync(dir).mtimeMs < DONE_PRECHECK_STALE_MS) continue;
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch { /* best effort: the next prune retries */ }
+  }
+}
+
+/** Output kept from a test run, newest end; the refusal shows far less. */
+const RUN_OUTPUT_KEEP_CHARS = 1024 * 1024;
+
+interface DetachedRun { code: number | null; timedOut: boolean; output: string; spawnError: Error | null }
+
+/** Runs a child in its own process group; on timeout, and once it exits, the whole group is killed so no grandchild outlives it. */
+function runDetached(file: string, args: string[], opts: { cwd: string; env: NodeJS.ProcessEnv; timeout: number }): Promise<DetachedRun> {
+  return new Promise((resolve) => {
+    let output = '';
+    let timedOut = false;
+    let code: number | null = null;
+    let settled = false;
+    const keep = (b: Buffer) => { output += b.toString('utf8'); if (output.length > RUN_OUTPUT_KEEP_CHARS * 2) output = output.slice(-RUN_OUTPUT_KEEP_CHARS); };
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(file, args, { cwd: opts.cwd, env: opts.env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) {
+      resolve({ code: null, timedOut: false, output: '', spawnError: e instanceof Error ? e : new Error(String(e)) });
+      return;
+    }
+    const killGroup = () => { if (child.pid) try { process.kill(-child.pid, 'SIGKILL'); } catch { /* the group is gone */ } };
+    const finish = (spawnError: Error | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      killGroup();
+      resolve({ code, timedOut, output: output.slice(-RUN_OUTPUT_KEEP_CHARS), spawnError });
+    };
+    const timer = setTimeout(() => { timedOut = true; killGroup(); }, opts.timeout);
+    child.stdout?.on('data', keep);
+    child.stderr?.on('data', keep);
+    child.on('error', (e) => finish(e));
+    child.on('exit', (c) => { code = c; killGroup(); });
+    child.on('close', () => finish(null));
+  });
+}
+
 export const precheckKey = (j: PrecheckJob): string => `${j.repo}\0${j.branch}\0${j.head}\0${j.targetHead}`;
 
 const gitIn = (cwd: string, args: string[]) =>
@@ -34,41 +97,58 @@ async function rebaseIn(wt: string, targetHead: string): Promise<RebaseResult | 
   return { ok: false, files, detail: `${r.stdout}${r.stderr}`.trim() };
 }
 
-/** Runs the changed test files with node --test in the rebased tree. */
-async function runTests(repo: string, wt: string, files: string[]): Promise<TestRunResult> {
+/** Runs the changed test files with node --test in the rebased tree, in a process group killed at the timeout. */
+async function runTests(repo: string, wt: string, files: string[], timeoutMs: number): Promise<TestRunResult> {
   const modules = path.join(repo, 'node_modules');
   if (fs.existsSync(modules) && !fs.existsSync(path.join(wt, 'node_modules'))) fs.symlinkSync(modules, path.join(wt, 'node_modules'), 'dir');
-  const run = await exec(suiteNode(), ['--test', '--test-reporter=tap', ...files], { cwd: wt, env: runEnv(), timeout: DONE_PRECHECK_TEST_TIMEOUT_MS });
-  const output = `${run.stdout}${run.stderr}`;
-  if (!run.error) return { state: 'pass', output };
-  if (run.error.killed) return { state: 'unrunnable', why: `timed out after ${DONE_PRECHECK_TEST_TIMEOUT_MS / 1000}s` };
-  if (typeof run.error.code !== 'number') return { state: 'unrunnable', why: `node could not start: ${run.error.message}` };
-  return { state: 'fail', output };
+  const run = await runDetached(suiteNode(), ['--test', '--test-reporter=tap', ...files], { cwd: wt, env: runEnv(), timeout: timeoutMs });
+  if (run.timedOut) return { state: 'unrunnable', why: `timed out after ${timeoutMs / 1000}s` };
+  if (run.spawnError) return { state: 'unrunnable', why: `node could not start: ${run.spawnError.message}` };
+  if (run.code === 0) return { state: 'pass', output: run.output };
+  if (run.code === null) return { state: 'unrunnable', why: 'node was killed by a signal' };
+  return { state: 'fail', output: run.output };
 }
 
-/** The whole precheck for one (branch head, target head): rebase in a throwaway worktree, then the changed tests on the camp lane. Never throws; a setup failure lets the done through. */
-export async function runDonePrecheck(job: PrecheckJob): Promise<PrecheckVerdict> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'done-precheck-'));
-  const wt = path.join(dir, 'wt');
+const gitRepo = (repo: string, args: string[]) =>
+  exec('git', ['-C', repo, ...args], { cwd: repo, env: cleanGitEnv(), timeout: DONE_PRECHECK_GIT_TIMEOUT_MS });
+
+/** The whole precheck for one (branch head, target head): rebase in a throwaway worktree, then the changed tests on the camp lane.
+ *  Never throws; a setup failure lets the done through. A conflict is left to the merge gate. The worktree, its rebase and
+ *  its dir are removed whatever happens; stale ones from a killed run or a restart are pruned first. */
+export async function runDonePrecheck(job: PrecheckJob, opts: PrecheckOptions = {}): Promise<PrecheckVerdict> {
+  const tmpRoot = opts.tmpRoot ?? os.tmpdir();
+  const testTimeoutMs = opts.testTimeoutMs ?? DONE_PRECHECK_TEST_TIMEOUT_MS;
   const input = { lane: job.lane, branch: job.branch, target: job.target, targetHead: job.targetHead, rebase: null as RebaseResult | null, changedTests: [] as string[], testRun: null as TestRunResult | null };
+  pruneStalePrecheckDirs(tmpRoot);
+  await gitRepo(job.repo, ['worktree', 'prune']);
+  let dir: string | null = null;
+  let added = false;
+  let wt = '';
   try {
-    const add = await exec('git', ['-C', job.repo, 'worktree', 'add', '--detach', wt, job.head], { cwd: job.repo, env: cleanGitEnv(), timeout: DONE_PRECHECK_GIT_TIMEOUT_MS });
+    dir = fs.mkdtempSync(path.join(tmpRoot, PRECHECK_DIR_PREFIX));
+    wt = path.join(dir, 'wt');
+    const add = await gitRepo(job.repo, ['worktree', 'add', '--detach', wt, job.head]);
+    added = !add.error;
     if (add.error) return precheckVerdict(input);
     input.rebase = await rebaseIn(wt, job.targetHead);
     if (input.rebase?.ok && job.lane === 'camp') {
-      const base = await exec('git', ['-C', job.repo, 'merge-base', job.targetHead, job.head], { cwd: job.repo, env: cleanGitEnv(), timeout: DONE_PRECHECK_GIT_TIMEOUT_MS });
+      const base = await gitRepo(job.repo, ['merge-base', job.targetHead, job.head]);
       const changed = base.error ? null : await changedTests(job.repo, job.head, base.stdout.trim());
       if (changed) {
         input.changedTests = changed.files;
-        input.testRun = await runTests(job.repo, wt, changed.files);
+        input.testRun = await runTests(job.repo, wt, changed.files, testTimeoutMs);
       }
     }
     return precheckVerdict(input);
   } catch (e) {
     return { refusal: null, evidence: `precheck skipped: ${e instanceof Error ? e.message : String(e)}` };
   } finally {
-    await exec('git', ['-C', job.repo, 'worktree', 'remove', '--force', wt], { cwd: job.repo, env: cleanGitEnv(), timeout: DONE_PRECHECK_GIT_TIMEOUT_MS });
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* temp dir cleanup is best effort */ }
+    if (added) {
+      if (input.rebase && !input.rebase.ok) await gitIn(wt, ['rebase', '--abort']);
+      await gitRepo(job.repo, ['worktree', 'remove', '--force', wt]);
+    }
+    if (dir) try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* temp dir cleanup is best effort */ }
+    if (added) await gitRepo(job.repo, ['worktree', 'prune']);
   }
 }
 
@@ -77,7 +157,7 @@ export type DonePrecheckTake = { pending: true } | { pending: false; verdict: Pr
 /** The router's done prechecks, one background run per (branch head, target head). take() answers pending until that
  *  run settles, then the verdict for every done at those heads, without running again. Same shape as DoneTypechecks. */
 export class DonePrechecks {
-  private readonly runs = new Map<string, { settled: boolean; verdict: PrecheckVerdict; reported: boolean; done: Promise<void> }>();
+  private readonly runs = new Map<string, { settled: boolean; settledAt: number; verdict: PrecheckVerdict; reported: boolean; done: Promise<void> }>();
   private readonly queued: Array<() => void> = [];
   private running = 0;
 
@@ -85,15 +165,19 @@ export class DonePrechecks {
     private readonly run: (job: PrecheckJob) => Promise<PrecheckVerdict> = runDonePrecheck,
     private readonly maxRunning = DONE_PRECHECK_CONCURRENCY,
     /** Called after each run settles, so the router routes the waiting done at once instead of at its next timer tick. */
-    private readonly onSettle: () => void = () => {}
-  ) {}
+    private readonly onSettle: () => void = () => {},
+    opts: Pick<PrecheckOptions, 'tmpRoot'> = {}
+  ) {
+    // A Camp that restarted mid-run left its throwaway dirs; their worktree registrations are pruned at the next run.
+    pruneStalePrecheckDirs(opts.tmpRoot ?? os.tmpdir());
+  }
 
   take(job: PrecheckJob): DonePrecheckTake {
     const key = precheckKey(job);
     const entry = this.runs.get(key);
     if (!entry) {
       let markDone: () => void = () => {};
-      const fresh = { settled: false, verdict: { refusal: null, evidence: null } as PrecheckVerdict, reported: false, done: new Promise<void>((r) => { markDone = r; }) };
+      const fresh = { settled: false, settledAt: 0, verdict: { refusal: null, evidence: null } as PrecheckVerdict, reported: false, done: new Promise<void>((r) => { markDone = r; }) };
       this.runs.set(key, fresh);
       this.evict();
       this.queued.push(() => {
@@ -103,12 +187,18 @@ export class DonePrechecks {
         started.then(
           (verdict) => { fresh.verdict = verdict; },
           (e) => { fresh.verdict = { refusal: null, evidence: `precheck skipped: ${e instanceof Error ? e.message : String(e)}` }; }
-        ).finally(() => { fresh.settled = true; markDone(); this.running--; this.pump(); try { this.onSettle(); } catch { /* the routing loop retries */ } });
+        ).finally(() => { fresh.settled = true; fresh.settledAt = Date.now(); markDone(); this.running--; this.pump(); try { this.onSettle(); } catch { /* the routing loop retries */ } });
       });
       this.pump();
       return { pending: true };
     }
     return entry.settled ? { pending: false, verdict: entry.verdict } : { pending: true };
+  }
+
+  /** When the run for key settled (ms), or undefined while it runs or when it was never taken. */
+  settledAt(key: string): number | undefined {
+    const entry = this.runs.get(key);
+    return entry?.settled ? entry.settledAt : undefined;
   }
 
   isPending(key: string): boolean {

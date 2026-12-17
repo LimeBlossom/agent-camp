@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-process because adoption of a preflight run is judged on a live process group read through /proc.
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 // Card task-20261208230937-2483: a merge-preflight Unity run alive across a Camp restart is adopted at

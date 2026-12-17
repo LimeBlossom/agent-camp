@@ -36,7 +36,7 @@ function readAll(dir) {
   }).join('\n');
 }
 
-async function floor(t, { then = 'implement', checkpoint, kind } = {}) {
+async function floor(t, { then = 'implement', checkpoint, kind, result } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-tests-step-'));
   t.after(() => rmTree(root));
   const home = path.join(root, 'home');
@@ -58,9 +58,9 @@ async function floor(t, { then = 'implement', checkpoint, kind } = {}) {
   await hive.ensureAgent({ id: WORKER, name: 'Bulbasaur', provider: 'claude', cwd: home });
   hive.writeTasks([{
     id: CARD, title: 'Tests step', assignee: WORKER, status: 'doing', project: 'WWR', dependsOn: [],
-    createdAt: '2026-12-11T15:00:00.000Z', branch: BRANCH, ...(kind ? { kind } : {}),
+    createdAt: '2026-12-11T15:00:00.000Z', branch: BRANCH, ...(kind ? { kind } : {}), ...(result ? { result } : {}),
     testsReady: { branch: BRANCH, worktree: wt, head, then, uncovered: 'none', declaredAt: '2026-12-11T15:20:00.000Z' },
-    ...(checkpoint ? { testsCheckpoint: checkpoint } : {})
+    ...(checkpoint ? { testsCheckpoint: { assignee: WORKER, head, ...checkpoint } } : {})
   }]);
   await hive.ensureAgent({ id: 'squirtle', name: 'Squirtle', provider: 'claude', cwd: home });
   const sendDone = async (name, from = WORKER) => {
@@ -102,12 +102,20 @@ test('a done at the testsReady head before the checkpoint settles opens no revie
 test('once the checkpoint settles, a done at a later head opens the review as before', async (t) => {
   const f = await floor(t);
   await f.sendDone('done-tests-step.json');
-  f.hive.settleTestsCheckpoint(CARD, 'Checkpoint: failing tests committed; implementing on Bulbasaur\'s current model in a fresh session.');
+  f.hive.settleTestsCheckpoint(CARD, 'Checkpoint: failing tests committed; implementing on Bulbasaur\'s current model in a fresh session.', 'restart', f.head);
   await f.hive.routeSettled();
   f.commit('src/fix.ts');
   await f.sendDone('done-implemented.json');
   const tail = JSON.stringify(f.hive.logTail(30));
   assert.equal(f.reviewOpened(), true, tail);
+  assert.equal(f.rows('done-refused-tests-step').length, 1, tail);
+});
+
+test('a no-restart checkpoint on a red declared run still refuses a done at the tests head and opens no review', async (t) => {
+  const f = await floor(t, { checkpoint: { state: 'done', outcome: 'no-restart', askedAt: '2026-12-11T15:21:00.000Z', resolvedAt: '2026-12-11T15:21:00.000Z' }, result: 'Failed 7, Passed 0' });
+  await f.sendDone('done-red.json');
+  const tail = JSON.stringify(f.hive.logTail(30));
+  assert.equal(f.reviewOpened(), false, tail);
   assert.equal(f.rows('done-refused-tests-step').length, 1, tail);
 });
 

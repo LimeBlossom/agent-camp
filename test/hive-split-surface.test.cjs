@@ -146,12 +146,58 @@ test('HiveManager method bodies moved out of the class are unchanged from the me
     // Edited in place (another card's change) or untouched: not part of the move.
     if (kept.length && kept.every((b) => !DELEGATE.test(b))) continue;
     const moved = functions.get(name) || [];
+    // Deleted outright (no body left and nothing calls it, card 2237): a removal, not a changed move.
+    if (!kept.length && !moved.length && !sources.some((s) => s.sf.text.includes(`.${name}(`))) continue;
     for (const body of bodies) {
       if (kept.includes(body) || moved.includes(body)) continue;
       changed.push(name);
     }
   }
   assert.deepEqual(changed, [], 'move method bodies unchanged: export function name(this: HiveManager, ...) with the same body');
+});
+
+/** name -> true when an exported function declaration of that name takes `this: HiveManager` first. */
+function hiveThisFunctions(sources) {
+  const out = new Set();
+  for (const { sf } of sources) {
+    for (const st of sf.statements) {
+      if (!ts.isFunctionDeclaration(st) || !st.name || !st.body) continue;
+      if (!(st.modifiers || []).some((m) => m.kind === ts.SyntaxKind.ExportKeyword)) continue;
+      const first = st.parameters[0];
+      if (first && ts.isIdentifier(first.name) && first.name.text === 'this' && first.type && first.type.getText(sf) === 'HiveManager') out.add(st.name.text);
+    }
+  }
+  return out;
+}
+
+test('HiveManager methods added since the merge base as delegates call an exported this: HiveManager function of the same name', (t) => {
+  const baseText = baseSource('src/main/hive.ts', t);
+  if (baseText === null) return;
+  const before = classMethods(parse('hive.base.ts', baseText), 'HiveManager');
+  const sources = mainSources();
+  const hive = sources.find((s) => s.file === 'hive.ts');
+  const now = classMethods(hive.sf, 'HiveManager');
+  const targets = hiveThisFunctions(sources);
+  const added = [...now].filter(([name, bodies]) => !before.has(name) && bodies.some((b) => DELEGATE.test(b)));
+  const bad = [];
+  for (const [name, bodies] of added) {
+    for (const body of bodies.filter((b) => DELEGATE.test(b))) {
+      const m = body.match(/([\w$]+)\.(call|apply)\(this\b/);
+      if (!m || m[1] !== name || !targets.has(name)) bad.push(`${name}: ${body.replace(/\n/g, ' ')}`);
+    }
+  }
+  assert.deepEqual(bad, [], 'a new delegate method calls export function sameName(this: HiveManager, ...) in a split module');
+});
+
+test('refuseDoneOnPrecheck (card 797) is a HiveManager delegate to hiveDoneGates.refuseDoneOnPrecheck', () => {
+  const sources = mainSources();
+  const hive = sources.find((s) => s.file === 'hive.ts');
+  const bodies = classMethods(hive.sf, 'HiveManager').get('refuseDoneOnPrecheck') || [];
+  assert.equal(bodies.length, 1, 'HiveManager.refuseDoneOnPrecheck is declared once');
+  assert.match(bodies[0], DELEGATE, 'the class method is a one-line delegate');
+  assert.match(bodies[0], /hiveDoneGates\.refuseDoneOnPrecheck\.call\(this\b/, 'it delegates to hiveDoneGates');
+  const gates = sources.find((s) => s.file === 'hiveDoneGates.ts');
+  assert.ok(hiveThisFunctions([gates]).has('refuseDoneOnPrecheck'), 'hiveDoneGates.ts exports refuseDoneOnPrecheck(this: HiveManager, ...)');
 });
 
 test('index.ts top-level functions on the merge base are still declared in src/main', (t) => {

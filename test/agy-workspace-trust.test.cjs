@@ -160,3 +160,113 @@ test('spawnPty pre-trusts antigravity worker folders before spawning PTY and doe
   assert.doesNotMatch(trustBlock, /--yolo|--dangerously-skip-permissions|--trust-all/);
   assert.match(jailSrc, /readOnly:\s*\['\.gemini\/antigravity-cli\/hooks\.json'\]/);
 });
+
+test('a symlinked settings.json stays a link, its target gains the folder and keeps its mode', () => {
+  fs.mkdirSync(worktreeDir, { recursive: true });
+  fs.mkdirSync(agyDir, { recursive: true });
+  const dotfiles = path.join(home, 'dotfiles');
+  fs.mkdirSync(dotfiles, { recursive: true });
+  const target = path.join(dotfiles, 'agy-settings.json');
+  fs.writeFileSync(target, JSON.stringify({ keep: 1, trustedWorkspaces: ['/x'] }), { mode: 0o644 });
+  fs.chmodSync(target, 0o644);
+  fs.symlinkSync(target, settingsPath);
+
+  config.ensureAgyWorkspaceTrust([worktreeDir]);
+
+  assert.ok(fs.lstatSync(settingsPath).isSymbolicLink(), 'link replaced by a plain file');
+  assert.equal(fs.realpathSync(settingsPath), fs.realpathSync(target));
+  const parsed = JSON.parse(fs.readFileSync(target, 'utf8'));
+  assert.equal(parsed.keep, 1);
+  assert.ok(parsed.trustedWorkspaces.includes('/x'));
+  assert.ok(parsed.trustedWorkspaces.includes(worktreeDir));
+  assert.equal(fs.statSync(target).mode & 0o777, 0o644);
+});
+
+test('a dangling symlinked settings.json (absolute or relative) stays a link and its target is created', () => {
+  fs.mkdirSync(worktreeDir, { recursive: true });
+  fs.mkdirSync(agyDir, { recursive: true });
+  const abs = path.join(home, 'dotfiles-abs', 'missing.json');
+  fs.symlinkSync(abs, settingsPath);
+  config.ensureAgyWorkspaceTrust([worktreeDir]);
+  assert.ok(fs.lstatSync(settingsPath).isSymbolicLink(), 'link replaced by a plain file');
+  assert.ok(JSON.parse(fs.readFileSync(abs, 'utf8')).trustedWorkspaces.includes(worktreeDir));
+  assert.equal(fs.statSync(abs).mode & 0o777, 0o600);
+  fs.rmSync(settingsPath);
+  fs.symlinkSync(path.join('..', '..', 'dotfiles-rel', 'missing.json'), settingsPath);
+  config.ensureAgyWorkspaceTrust([worktreeDir]);
+  assert.ok(fs.lstatSync(settingsPath).isSymbolicLink());
+  const rel = path.join(home, 'dotfiles-rel', 'missing.json');
+  assert.ok(JSON.parse(fs.readFileSync(rel, 'utf8')).trustedWorkspaces.includes(worktreeDir));
+});
+
+test('a plain settings.json keeps its mode; a new one is 0600', () => {
+  fs.mkdirSync(worktreeDir, { recursive: true });
+  config.ensureAgyWorkspaceTrust([worktreeDir]);
+  assert.equal(fs.statSync(settingsPath).mode & 0o777, 0o600);
+  fs.chmodSync(settingsPath, 0o640);
+  config.ensureAgyWorkspaceTrust([scratchDir]);
+  assert.equal(fs.statSync(settingsPath).mode & 0o777, 0o640);
+});
+
+test('a concurrent agy write between the read and the rename survives beside the new folders', () => {
+  fs.mkdirSync(agyDir, { recursive: true });
+  fs.writeFileSync(settingsPath, JSON.stringify({ trustedWorkspaces: ['/existing/project'] }, null, 2), 'utf8');
+  let landed = false;
+
+  config.ensureAgyWorkspaceTrust([worktreeDir], home, {
+    beforeRename: () => {
+      if (landed) return;
+      landed = true;
+      // What a running agy does when Lime trusts a folder or changes a setting.
+      fs.writeFileSync(settingsPath, JSON.stringify({ model: 'Gemini 4 Neon (Low)', trustedWorkspaces: ['/existing/project', '/agy/trusted/meanwhile'] }, null, 2), 'utf8');
+    },
+  });
+
+  assert.ok(landed, 'the concurrent write must have landed in the race window');
+  const parsed = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
+  assert.equal(parsed.model, 'Gemini 4 Neon (Low)');
+  assert.deepEqual(parsed.trustedWorkspaces, ['/existing/project', '/agy/trusted/meanwhile', worktreeDir]);
+  assert.deepEqual(fs.readdirSync(agyDir).filter((f) => f.endsWith('.tmp')), []);
+});
+
+test('a concurrent write that already adds the wanted folders leaves no temp file behind', () => {
+  fs.mkdirSync(agyDir, { recursive: true });
+  fs.writeFileSync(settingsPath, JSON.stringify({ trustedWorkspaces: ['/existing/project'] }, null, 2), 'utf8');
+  let theirs = null;
+
+  config.ensureAgyWorkspaceTrust([worktreeDir], home, {
+    beforeRename: () => {
+      if (theirs !== null) return;
+      // The other writer trusts the same folders Camp is about to add (Camp's tmp holds them).
+      const tmp = fs.readdirSync(agyDir).find((f) => f.endsWith('.tmp'));
+      const merged = JSON.parse(fs.readFileSync(path.join(agyDir, tmp), 'utf8'));
+      theirs = JSON.stringify({ model: 'Gemini 4 Neon (Low)', ...merged }, null, 2);
+      fs.writeFileSync(settingsPath, theirs, 'utf8');
+    },
+  });
+
+  assert.ok(theirs !== null, 'the concurrent write must have landed in the race window');
+  assert.equal(fs.readFileSync(settingsPath, 'utf8'), theirs);
+  assert.deepEqual(fs.readdirSync(agyDir).filter((f) => f.endsWith('.tmp')), []);
+});
+
+test('a settings.json that never stops changing is left to the other writer, with no temp file', () => {
+  fs.mkdirSync(agyDir, { recursive: true });
+  let n = 0;
+  const warn = console.warn;
+  console.warn = () => {};
+  try {
+    config.ensureAgyWorkspaceTrust([worktreeDir], home, {
+      beforeRename: () => {
+        n += 1;
+        fs.writeFileSync(settingsPath, JSON.stringify({ trustedWorkspaces: [`/agy/${n}`] }), 'utf8');
+      },
+    });
+  } finally {
+    console.warn = warn;
+  }
+
+  assert.ok(n > 1, 'Camp must retry after a change');
+  assert.deepEqual(JSON.parse(fs.readFileSync(settingsPath, 'utf8')), { trustedWorkspaces: [`/agy/${n}`] });
+  assert.deepEqual(fs.readdirSync(agyDir).filter((f) => f.endsWith('.tmp')), []);
+});

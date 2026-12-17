@@ -75,9 +75,10 @@ async function floor(t, runner) {
   const logText = () => { try { return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8'); } catch { return ''; } };
   const merged = () => spawnSync('git', ['-C', repo, 'cat-file', '-e', `${TARGET}:feature.txt`]).status === 0;
   const holdsFile = path.join(home, 'hive', 'gate-holds.json');
-  const holds = () => (fs.existsSync(holdsFile) ? JSON.parse(fs.readFileSync(holdsFile, 'utf8')) : {});
+  // __heads (card 807) holds the head rows, not a file row.
+  const holds = () => (fs.existsSync(holdsFile) ? Object.fromEntries(Object.entries(JSON.parse(fs.readFileSync(holdsFile, 'utf8'))).filter(([k]) => !k.startsWith('__'))) : {});
   /** Ends the wait of every held row, as if its retry time had come. */
-  const dueNow = (h) => { for (const p of Object.keys(h.gateHolds.snapshot())) h.gateHolds.get(p).retryAt = 0; };
+  const dueNow = (h) => { for (const p of Object.keys(h.gateHolds.snapshot())) h.gateHolds.get(p).retryAt = 0; for (const r of h.gateHolds.heads.values()) r.retryAt = 0; };
   return { hive, boot, calls, doneFile, logText, merged, holds, holdsFile, dueNow, repo };
 }
 

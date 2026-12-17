@@ -1,4 +1,5 @@
 'use strict';
+// Unity is a scripted fake child (no fork); the request and results files live on a fake disk under the broker.
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 /**
@@ -11,11 +12,11 @@ const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const os = require('node:os');
+let fs; // the current test's fake disk
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const rmTree = require('../test-support/rm-tree.cjs');
+const { fakeBrokerIo } = require('../test-support/fake-broker-io.cjs');
+const { installFakeDisk } = require('../test-support/unity-fake-disk.cjs');
 
 const {
   UnityBroker,
@@ -29,7 +30,11 @@ const LINUX = { skip: process.platform !== 'linux' };
 const MIN = 60_000;
 const START_MS = Date.parse('2026-12-05T18:00:00Z');
 
-function tmp(prefix) { return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix))); }
+// Each test gets a fresh fake disk (installed under the broker and the asset mounts) and a root path on it.
+function tmp(t, prefix) {
+  fs = installFakeDisk(t, START_MS);
+  return '/fake/' + prefix;
+}
 
 function unityProject(dir) {
   fs.mkdirSync(path.join(dir, 'ProjectSettings'), { recursive: true });
@@ -43,19 +48,18 @@ function blockedCard(id, extra = {}) {
 }
 
 /** Broker with fake card reads and writes, a stand-in bwrap and Unity, and a clock the test moves. */
-function fixture(t, { cards = {}, unityScript } = {}) {
-  const home = tmp('md-card-resume-');
-  t.after(() => rmTree(home));
+function fixture(t, { cards = {} } = {}) {
+  const home = tmp(t, 'md-card-resume-');
   const hive = path.join(home, 'hive');
   const ws = path.join(home, 'ws');
   const proj = unityProject(path.join(ws, 'Game'));
   const queue = path.join(hive, 'agents', 'a1', 'unity-requests');
   fs.mkdirSync(queue, { recursive: true });
   const bwrap = path.join(home, 'bwrap');
-  fs.writeFileSync(bwrap, '#!/bin/sh\nwhile [ "$1" != "--" ]; do shift; done\nshift\nexec "$@"\n', { mode: 0o755 });
+  fs.writeFileSync(bwrap, '', { mode: 0o755 });
   const bin = path.join(home, 'Editor', '6000.3.11f1', 'Editor', 'Unity');
   fs.mkdirSync(path.dirname(bin), { recursive: true });
-  fs.writeFileSync(bin, unityScript ?? '#!/bin/sh\necho "fake unity" > "$6"\nexit 0\n', { mode: 0o755 });
+  fs.writeFileSync(bin, '', { mode: 0o755 });
 
   const clock = { now: START_MS };
   const store = { ...cards };
@@ -87,6 +91,9 @@ function fixture(t, { cards = {}, unityScript } = {}) {
     editorRoot: () => path.join(home, 'Editor'),
     bwrapPath: bwrap,
     home: path.join(home, 'userhome'),
+    packageCacheSource: () => null, // no package seeding, so no git probe of the project
+    io: fakeBrokerIo({ onSpawn: (child) => setImmediate(() => child.emit('exit', 0, null)) }).io,
+    wrapUnityScope: (unit, gaming, file, args) => ({ file, args, scoped: false }),
     killGraceSec: 1,
     agentCooldownSec: () => 0,
     unityProcesses: () => [],

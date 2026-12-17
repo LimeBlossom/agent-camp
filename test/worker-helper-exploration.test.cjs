@@ -120,6 +120,37 @@ test('a failing helper runs at most twice across fresh card starts, then the car
   });
 });
 
+test('a list of notes stays a list when the helper fails', async () => {
+  await withHome(async (home) => {
+    const hive = new HiveManager(() => home);
+    await hive.ensureAgent({ id: 'w6', name: 'W6', provider: 'claude', cwd: home });
+    const tasksPath = path.join(home, 'hive', 'tasks.json');
+    fs.writeFileSync(tasksPath, JSON.stringify({ tasks: [{ id: 'card-l', title: 'Fix it', status: 'todo', assignee: 'w6', kind: 'code', notes: ['first', 'second'] }] }));
+    hive.setExplorer((card, cwd) => exploreCard({ card, cwd, run: async () => ({ code: 1, stdout: '' }) }));
+    const start = { text: 'old', input: { isGod: false, memoryPath: 'm', archivePath: 'a', memoryChars: 0, myTasksPath: 't', tasksPath: 'x', inboxDir: 'i', tasks: [{ id: 'card-l', title: 'Fix it' }], messages: [] } };
+    await hive.withExploration({ id: 'w6', name: 'W6' }, start, home);
+    const card = JSON.parse(fs.readFileSync(tasksPath, 'utf8')).tasks[0];
+    assert.ok(Array.isArray(card.notes), JSON.stringify(card.notes));
+    assert.deepEqual(card.notes.slice(0, 2), ['first', 'second']);
+    assert.ok(card.notes[2].includes('(1/2)'), card.notes[2]);
+  });
+});
+
+test('an unsupported notes shape keeps the retry cap and is left unchanged', async () => {
+  await withHome(async (home) => {
+    const hive = new HiveManager(() => home);
+    await hive.ensureAgent({ id: 'w7', name: 'W7', provider: 'claude', cwd: home });
+    const tasksPath = path.join(home, 'hive', 'tasks.json');
+    fs.writeFileSync(tasksPath, JSON.stringify({ tasks: [{ id: 'card-o', title: 'Fix it', status: 'todo', assignee: 'w7', kind: 'code', notes: { x: 1 } }] }));
+    let runs = 0;
+    hive.setExplorer((card, cwd) => exploreCard({ card, cwd, run: async () => { runs++; return { code: 1, stdout: '' }; } }));
+    const start = { text: 'old', input: { isGod: false, memoryPath: 'm', archivePath: 'a', memoryChars: 0, myTasksPath: 't', tasksPath: 'x', inboxDir: 'i', tasks: [{ id: 'card-o', title: 'Fix it' }], messages: [] } };
+    for (let i = 0; i < 5; i++) await hive.withExploration({ id: 'w7', name: 'W7' }, start, home);
+    assert.equal(runs, 2);
+    assert.deepEqual(JSON.parse(fs.readFileSync(tasksPath, 'utf8')).tasks[0].notes, { x: 1 });
+  });
+});
+
 test('a note appended during a failing helper run survives the failure note', async () => {
   await withHome(async (home) => {
     const hive = new HiveManager(() => home);

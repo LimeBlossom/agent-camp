@@ -139,13 +139,15 @@ export class EngineOutages {
     return !!b.trialAgent && b.trialAgent !== agentId && (b.trialUntil ?? 0) > nowMs;
   }
   /** A worker's session is running on `engine`: past the cooldown the first such worker holds the trial slot. */
-  trialStarted(agentId: string, engine: string | undefined, nowMs: number): void {
+  trialStarted(agentId: string, engine: string | undefined, nowMs: number, eligible: () => boolean = () => true): void {
     if (!engine) return;
     this.hydrate();
     const b = this.breakers.get(engine);
     if (!b || nowMs < b.until) return;
     if (b.trialAgent && b.trialAgent !== agentId && (b.trialUntil ?? 0) > nowMs) return;
     if (b.trialAgent === agentId && (b.trialUntil ?? 0) > nowMs) return;
+    // Only a worker that could fail or answer holds the slot; a quota-blocked or idle one would stall the rest.
+    if (!eligible()) return;
     b.trialAgent = agentId; b.trialUntil = nowMs + ENGINE_TRIAL_MS;
     this.save();
   }

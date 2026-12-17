@@ -1,4 +1,5 @@
 import { cardOwner } from './settleHandoff';
+import { ROUTE_PENDING } from './reviewWait';
 // Card 1485: a done whose change is small merges with no Code Reviewer card. The size is measured at done time from
 // `git diff --numstat --summary --no-renames <merge-base> <head>`, never taken from the lane chosen at creation.
 
@@ -43,7 +44,8 @@ export interface SizeSkipCard {
   review?: { by?: unknown } | null;
   netHigherHeld?: unknown;
 }
-export interface SizeSkipCtx { sender: string; limeApproval: boolean; owed: number }
+/** reviewWaitValid (a ROUTE_PENDING mark is the done in flight, not a reviewer): the card's review wait holds (HiveManager.validReviewWait, card 858); a stale by does not count. */
+export interface SizeSkipCtx { sender: string; limeApproval: boolean; owed: number; reviewWaitValid?: boolean }
 export type SizeSkipVerdict = { skip: true; lines: number; files: number } | { skip: false; reason: string };
 
 /** Why the card itself must be reviewed whatever its diff size, or undefined. Escalation and open findings win. */
@@ -55,7 +57,7 @@ export function sizeSkipCardRefusal(card: SizeSkipCard, ctx: SizeSkipCtx): strin
   if (Array.isArray(card.escalationHistory) && card.escalationHistory.length > 0) return 'the card was escalated before';
   if (typeof card.sentBackHead === 'string' && card.sentBackHead) return 'the card was sent back';
   if (ctx.owed > 0) return 'the card owes merge review findings';
-  if (card.review && card.review.by) return 'the card is already with the reviewer';
+  if (card.review && card.review.by && card.review.by !== ROUTE_PENDING && ctx.reviewWaitValid !== false) return 'the card is already with the reviewer';
   if (ctx.limeApproval) return 'the card needs Lime\'s approval';
   if (card.netHigherHeld === true) return 'the card is held for a net-higher token approval';
   return undefined;

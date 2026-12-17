@@ -83,10 +83,16 @@ test('a packed-only base with a held <base>.lock refuses the launch and leaves t
     mkdirSync(dirname(lock), { recursive: true });
     writeFileSync(lock, '');
     const r = planFor(f);
-    assert.equal(r.ok, false);
+    assert.equal(r.ok, false, 'a base that cannot be pinned refuses the plan instead of leaving refs/heads writable');
     assert.match(r.error, /locked/);
     assert.equal(existsSync(lock), true);
-    assert.equal(existsSync(refFile(f)), false);
+    assert.equal(existsSync(refFile(f)), false, 'no loose ref while another writer holds the lock');
+    assert.equal(existsSync(refFile(f) + '.jail-tmp'), false);
+    rmSync(lock);
+    const again = planFor(f);
+    assert.equal(again.ok, true, again.error);
+    assert.equal(existsSync(lock), false, 'no lock left after a pin');
+    assert.ok(existsSync(refFile(f)));
   } finally { rmSync(f.root, { recursive: true, force: true }); }
 });
 

@@ -48,10 +48,30 @@ const browser = process.env.HIVE_SHOT_BROWSER || BROWSERS.find((p) => fs.existsS
 if (!browser) finish(false, { reason: 'hive-shot: no Chrome or Chromium found; set HIVE_SHOT_BROWSER' });
 fs.mkdirSync(path.dirname(out), { recursive: true });
 
+// Outside the per-attempt profile so Chrome's fontconfig cache survives; only our own 0700 directory is trusted.
+function fontCache() {
+  const uid = process.getuid ? process.getuid() : 0;
+  const dir = path.join(os.tmpdir(), 'hive-shot-fontcache-' + uid);
+  try {
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const st = fs.lstatSync(dir);
+    if (st.isDirectory() && st.uid === uid) return dir;
+  } catch { /* fall through to a per-attempt cache */ }
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'hive-shot-'));
+}
+
+// Chrome's SingletonSocket lives in the profile (and in a com.google.Chrome.* folder under its TMPDIR, which attempt() points at the profile) and a unix socket path tops out near 108 bytes, so a long TMPDIR needs a short profile root.
+const SHORT_ROOT_MAX = 40;
+function profileRoot() {
+  const tmp = os.tmpdir();
+  if (tmp.length <= SHORT_ROOT_MAX) return tmp;
+  try { fs.accessSync('/tmp', fs.constants.W_OK); return '/tmp'; } catch { return tmp; }
+}
+
 function attempt() {
   return new Promise((resolve) => {
-    const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'hive-shot-'));
-    const env = { ...process.env, HOME: profile, XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: profile };
+    const profile = fs.mkdtempSync(path.join(profileRoot(), 'hive-shot-'));
+    const env = { ...process.env, HOME: profile, XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: fontCache(), TMPDIR: profile };
     for (const key of ['DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR']) delete env[key];
     fs.rmSync(out, { force: true });
     const child = spawn(browser, ['--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',

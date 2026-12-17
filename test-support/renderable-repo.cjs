@@ -94,7 +94,7 @@ const HIVE = 'src/main/hive.ts';
 /** The role prompt text moved here from hive.ts (card 4500). */
 const HIVE_PROMPTS = 'src/main/hivePrompts.ts';
 const DORMANT = 'src/shared/dormantWake.ts';
-const CAMP_TOOLS = 'src/main/campTools.ts';
+const CAMP_TOOLS = 'src/main/campToolDefsAsks.ts';
 const ENV_LINE = '    `Env vars available to you: AGENT_ID, AGENT_NAME, HIVE_ROOT, AGENT_DIR.`';
 const READ_MEMORY = '  steps.push(`Read ${w.memoryPath}.`);';
 
@@ -112,20 +112,20 @@ const handoffGrows = { [DORMANT]: (s) => replaceOnce(s, 'That session may have l
 /** Growth in the Boss idle line, reached only when no work is pending. */
 const idleLineGrows = { [DORMANT]: (s) => replaceOnce(s, "'Then wait for the next message.'", "'Then wait for the next message. Keep your reply to one line.'", DORMANT) };
 
-/** Edits the CAMP_MCP_TOOLS array literal of campTools.ts with `fn` (its text after the opening bracket). */
-const inTools = (fn) => ({
-  [CAMP_TOOLS]: (s) => {
-    const m = /CAMP_MCP_TOOLS[^=\n]*=\s*\[/.exec(s);
-    if (!m) throw new Error('fixture anchor not found: CAMP_MCP_TOOLS array');
+/** Edits the tool definitions in campToolDefsAsks.ts (the first tool, ask_lime, onward) with `fn` (its text after the opening brace). */
+const inTools = (fn, file = CAMP_TOOLS, tool = 'ASK_LIME_TOOL') => ({
+  [file]: (s) => {
+    const m = new RegExp('export const ' + tool + '[^=\\n]*=\\s*\\{').exec(s);
+    if (!m) throw new Error('fixture anchor not found: ' + tool + ' definition');
     const cut = m.index + m[0].length;
     const rest = fn(s.slice(cut));
-    if (rest === s.slice(cut)) throw new Error('fixture edit changed nothing in CAMP_MCP_TOOLS');
+    if (rest === s.slice(cut)) throw new Error('fixture edit changed nothing in the tool definitions');
     return s.slice(0, cut) + rest;
   }
 });
 const toolDescriptionGrows = inTools((r) => r.replace("description: '", () => "description: 'Read this whole description first. "));
 const toolDescriptionShrinks = inTools((r) => r.replace(/description: '([^'\\]{40,})'/, (_, d) => "description: '" + d.slice(0, 20) + "'"));
-const toolEnumGrows = inTools((r) => r.replace(/enum: \[([^\]]*)\]/, (_, v) => 'enum: [' + v + ", 'shutdown2200']"));
+const toolEnumGrows = inTools((r) => r.replace(/enum: \[([^\]]*)\]/, (_, v) => 'enum: [' + v + ", 'shutdown2200']"), 'src/main/campToolDefsCards.ts', 'CREATE_CARD_TOOL');
 const toolCodeOnly = { [CAMP_TOOLS]: (s) => s + '\nexport function helper2200(n: number): string {\n  return `helper value ${n} for an unused code path, never a tool description`;\n}\n' };
 
 const MESSAGE_TEMPLATES = 'src/main/messageTemplates.ts';

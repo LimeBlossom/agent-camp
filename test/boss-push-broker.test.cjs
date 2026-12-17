@@ -142,3 +142,30 @@ test('the merge tool inside the jail queues the push for Camp main instead of pu
   assert.ok(q, JSON.stringify(msgs));
   assert.deepEqual(q.body, { repo, branch: 'main' });
 });
+
+
+// Leftover of card 2506: a refused or failed push tied to a card also reaches Lime's ASK ME.
+test('validateBossPush keeps an optional card id; the merge tool queues it with the push', () => {
+  assert.deepEqual(validateBossPush('god', 'god', { repo: '/r', branch: 'main', card: ' task-1 ' }).request, { repo: '/r', branch: 'main', card: 'task-1' });
+  assert.deepEqual(validateBossPush('god', 'god', { repo: '/r', branch: 'main' }).request, { repo: '/r', branch: 'main' });
+});
+
+test('a refused push on a card files an ASK ME as well as the inform; without a card only the inform', async (t) => {
+  const { HiveManager } = loadTs('src/main/hive.ts');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'boss-push-ask-'));
+  const hive = new HiveManager(() => home);
+  t.after(async () => { await hive.flushCommits(); rmTree(home); });
+  await hive.ensureAgent({ id: 'chief', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
+  const asks = [];
+  hive.landDeps = () => ({ ask: (q, c) => asks.push([q, c]), log: () => {} });
+  hive.setBossPushHook(() => ({ ok: false, error: 'Refused: the owner is not approved.' }));
+  const outbox = path.join(home, 'hive', 'agents', 'chief', 'outbox');
+  const send = (name, body) => fs.writeFileSync(path.join(outbox, name + '.json'), JSON.stringify({ to: 'harness', act: BOSS_PUSH_ACT, body }));
+  send('a', { repo: '/r', branch: 'main', card: 'task-9' });
+  hive.routeOnce();
+  assert.equal(asks.length, 1);
+  assert.equal(asks[0][1], 'task-9');
+  assert.match(asks[0][0], /not approved/);
+  send('b', { repo: '/r', branch: 'main' });
+  hive.routeOnce();
+  assert.equal(asks.length, 1, 'no card, no ASK ME');});

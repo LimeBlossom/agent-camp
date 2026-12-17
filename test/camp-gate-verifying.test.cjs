@@ -52,11 +52,14 @@ async function floor(t, { failing = false } = {}) {
   git('init', '-q', '-b', TARGET, repo);
   commit(repo, 'base.txt', 'base\n');
   commit(repo, 'test/ok.test.cjs', "require('node:test')('ok', () => {});\n");
+  // failing: the branch breaks a test it did not change, which the done-time precheck (changed tests only) passes and
+  // only the gate's whole suite catches; a red test the branch itself adds is refused at done time instead.
+  if (failing) commit(repo, 'test/bad.test.cjs', "require('node:test')('bad', () => { if (require('node:fs').existsSync(require('node:path').join(__dirname, '..', 'breaks.txt'))) throw new Error('regression'); });\n");
   git('-C', repo, 'branch', BRANCH);
   fs.mkdirSync(path.dirname(wt), { recursive: true });
   git('-C', repo, 'worktree', 'add', '-q', wt, BRANCH);
   commit(wt, 'feature.txt', 'feature\n');
-  if (failing) commit(wt, 'test/bad.test.cjs', "require('node:test')('bad', () => { throw new Error('regression'); });\n");
+  if (failing) commit(wt, 'breaks.txt', 'breaks test/bad.test.cjs\n');
   const home = path.join(tmp, 'home');
   fs.mkdirSync(home);
   const open = async () => {

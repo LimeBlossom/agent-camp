@@ -42,7 +42,10 @@ export async function retireAgent(target: RetireAgentTarget, deps: RetireAgentDe
   if (open.length) return false;
   const verdict = await deps.hiveSetArchived(target.id, true) as { ok?: boolean } | null | undefined;
   // The main process refuses a stale roster (the agent was unarchived or respawned since).
-  if (verdict && verdict.ok === false) return false;
+  if (verdict && verdict.ok === false) {
+    deps.confirm(deps.t('commandCenter.retireStaleRoster', { name: target.name }));
+    return false;
+  }
   // Updating the store now moves or clears the selection without waiting for the next hive snapshot.
   deps.archiveAgent(target.id);
   return true;

@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-disk and real-git: the partly-tracked, read-only bind and meta-only pack cases need real git; the mount and assetsForProject cases are also in unity-asset-mounts-unit and stay here as the integration half.
 
 // A worker checkout lacks the gitignored asset folders its project needs (HoverboardHostile's Assets/_Derived,
 // the paid packs). The broker binds each missing folder read-only from the project's main checkout, or refuses
@@ -112,6 +113,17 @@ test('a loose-file mount gets an empty mount-point file, removed again with the 
   removeMountPoints(created, r.value);
   assert.equal(fs.existsSync(dst), false);
   assert.equal(fs.existsSync(path.join(checkout, 'Assets/_Derived/own.meta')), true);
+});
+
+test('a loose-file mount under a missing parent leaves no empty parent folder after removal', () => {
+  const main = withFiles(tmp('gia-main-'), { 'Assets/New/x.asset': 'g' });
+  const checkout = withFiles(tmp('gia-clone-'), { 'Assets/keep.txt': 'y' });
+  const mounts = [{ src: path.join(main, 'Assets/New/x.asset'), dst: path.join(checkout, 'Assets/New/x.asset'), file: true }];
+  const created = makeMountPoints(mounts);
+  assert.equal(fs.existsSync(mounts[0].dst), true);
+  removeMountPoints(created, mounts);
+  assert.equal(fs.existsSync(path.join(checkout, 'Assets/New')), false, 'the created parent is removed');
+  assert.equal(fs.existsSync(path.join(checkout, 'Assets/keep.txt')), true);
 });
 
 // Card 1484: GravityTactics tracks only the .meta files of its paid packs, so a worker checkout holds each

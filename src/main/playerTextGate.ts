@@ -5,6 +5,7 @@
 import type { HiveManager } from './hive';
 import type { HiveMessage, HiveTask, HumanQA, PlayerTextDone } from './hiveTypes';
 import type { MergeReviewer, WritingReviewInput } from './mergeReview';
+import { cardOwner } from '../shared/settleHandoff';
 import { commitLoad, planWritingHold } from './writingSkillUse';
 
 export const PLAYER_TEXT_ASK = 'PLAYER TEXT:';
@@ -36,7 +37,7 @@ export function holdPlayerText(this: HiveManager, sender: string, godId: string,
     const plan = planWritingHold({ unknownKeys: rev.unknownLoads, accepted: card.writingLoadAccepted ?? [], hold: card.writingLoadHold });
     if (plan.action === 'none' && card.writingLoadHold) return true;
     if (plan.action === 'hold') {
-      this.patchTask(initial.cardId, { writingLoadHold: { keys: plan.keys, head, ...(done ? { done } : {}) } } as Partial<Omit<HiveTask, 'id'>>);
+      this.patchTask(initial.cardId, { writingLoadHold: { keys: plan.keys, head, owner: cardOwner(card), ...(done ? { done } : {}) } } as Partial<Omit<HiveTask, 'id'>>);
       this.appendLog({ kind: 'player-text-load-hold', id: initial.cardId, head, keys: plan.keys });
       this.holdForBoss(sender, godId, initial, WRITING_LOAD_HOLD_SUBJECT, `${WRITING_LOAD_HOLD_SUBJECT}: ${plan.keys.join(', ')} (no readable Claude transcript for the commit's session). Check it, then task-patch writingLoadAccept: true to accept, or send it back`);
       return true;
@@ -49,7 +50,7 @@ export function holdPlayerText(this: HiveManager, sender: string, godId: string,
   const askedAt = new Date().toISOString();
   const q = playerTextAskQ(initial.cardId, rev.textAsk);
   const entry: HumanQA = { q, askedAt };
-  this.patchTask(initial.cardId, { humanQA: [...(card.humanQA ?? []), entry], playerTextHold: { strings: rev.textAsk, head, q, askedAt, ...(done ? { done } : {}) } } as Partial<Omit<HiveTask, 'id'>>);
+  this.patchTask(initial.cardId, { humanQA: [...(card.humanQA ?? []), entry], playerTextHold: { strings: rev.textAsk, head, q, askedAt, owner: cardOwner(card), ...(done ? { done } : {}) } } as Partial<Omit<HiveTask, 'id'>>);
   this.appendLog({ kind: 'player-text-ask', id: initial.cardId, head, strings: rev.textAsk });
   return true;
 }
@@ -77,7 +78,7 @@ export function answerPlayerTextHold(this: HiveManager, task: HiveTask, q: strin
   return out && !out.ok ? `Lime cut wording on ${task.id}, but the send-back was refused: ${out.reason ?? 'unknown'}; send it back yourself.` : `Lime cut wording on ${task.id}; sent back to ${worker}.`;
 }
 
-/** Restart-safe: re-drives dones released by keep or a Boss accept, and drops holds (dismissing the open ask) on closed cards. */
+/** Restart-safe: re-drives dones released by keep or a Boss accept, and drops holds (dismissing the open ask) on closed or reassigned cards. */
 export async function sweepPlayerTextHolds(this: HiveManager, minGapMs = 0): Promise<void> {
   const now = Date.now();
   if (minGapMs && now - this.playerTextSweptAt < minGapMs) return;
@@ -85,7 +86,10 @@ export async function sweepPlayerTextHolds(this: HiveManager, minGapMs = 0): Pro
   const cards = ((this.readLedger() ?? []) as Array<HiveTask | null>).filter((t): t is HiveTask => !!t && !!(t.playerTextHold || t.writingLoadHold || t.playerTextRedrive));
   const godId = this.registry().godId ?? 'god';
   for (const card of cards) {
-    if (card.status === 'done') {
+    // A closed card, or one now owned by someone other than the worker the hold was made for, has no done left to release.
+    const held = card.playerTextHold?.owner ?? card.writingLoadHold?.owner ?? (card.playerTextHold ?? card.writingLoadHold ?? { done: card.playerTextRedrive }).done?.sender;
+    const owner = cardOwner(card);
+    if (card.status === 'done' || (held && owner && owner !== held)) {
       const q = card.playerTextHold?.q;
       const humanQA = q ? (card.humanQA ?? []).map((e) => (e.q === q && !e.answeredAt && !e.dismissedAt ? { ...e, dismissedAt: new Date().toISOString() } : e)) : card.humanQA;
       this.patchTask(card.id, { playerTextHold: undefined, writingLoadHold: undefined, playerTextRedrive: undefined, humanQA } as Partial<Omit<HiveTask, 'id'>>);

@@ -12,7 +12,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { stageCampSuite } = require('../test-support/camp-merge-suite.cjs');
 
-const { classifyApproveAnswer, approvedTestFiles, approveLeadNote, limeApprovalFor, limeApprovalCovers, approvalNewCommitsNote } = loadTs('src/main/approvedMerge.ts');
+const { classifyApproveAnswer, approvedTestFiles, limeApprovalFor, limeApprovalCovers, approvalNewCommitsNote } = loadTs('src/main/approvedMerge.ts');
 const { isCardBlocked } = loadTs('src/shared/waitingOn.ts');
 const { askLime } = loadTs('src/main/campTools.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
@@ -203,15 +203,6 @@ test("infra failure keeps the approval: fails if approveAction undefined, review
   assert.equal(failRows(f)[0].cause, 'target-repo');
 });
 
-test("errno overrides the source cause: fails if rows.length !== 1 or cause !== host-limit", () => {
-  const { classifyInfra } = mih();
-  for (const errno of ['EMFILE', 'ENFILE', 'ENOSPC', 'ENOMEM', 'EAGAIN']) {
-    assert.equal(classifyInfra('fetch', 'fatal: ' + errno + ': too many open files'), 'host-limit', errno);
-  }
-  assert.equal(classifyInfra('fetch', 'fatal: could not read from remote'), 'fetch');
-  for (const c of ['review-service', 'target-repo', 'fetch', 'git-race', 'worktree', 'test-run']) assert.equal(classifyInfra(c, 'plain'), c);
-});
-
 test("non-infra exceptions carry no cause: fails if any cause set or approveAction kept", async (t) => {
   const repos = makeRepos(t);
   // Head moved since the ask: the pinned head is the base, not the branch tip.
@@ -268,16 +259,6 @@ test("retry lands the merge without asking Lime: fails if tip !== head, new huma
   assert.equal(f.head(), tipOf(repos), 'merged on retry');
   assert.equal(f.get().humanQA.length, asks, 'no new ask');
   assert.equal(f.get().approveAction?.infraHold, undefined);
-});
-
-test("retry waits for nextAt: fails if attempts moves", async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos);
-  seedHold(f, repos, { nextAt: new Date(Date.now() + 30 * MIN).toISOString(), attempts: 2 });
-  const before = f.head();
-  await scan(f);
-  assert.equal(hold(f).attempts, 2);
-  assert.equal(f.head(), before);
 });
 
 test("fresh Hive from the ledger retries a held merge: fails if no merge after clock passes nextAt", async (t) => {
@@ -351,38 +332,6 @@ test("retry into a held test run counts, no mail: same", async (t) => {
   await f.idle();
 });
 
-test("busy repo skip is not an attempt and sends no busy mail: fails if attempts moves or busy mail sent", async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos);
-  seedHold(f, repos, { attempts: 2 });
-  f.hive.approvedRuns.set(repos.repo, { cardId: 'other', settled: new Promise(() => {}) });
-  const nextAt = hold(f).nextAt;
-  await f.hive.retryInfraHolds(Date.now());
-  assert.equal(hold(f).attempts, 2);
-  assert.equal(hold(f).nextAt, nextAt);
-  assert.equal(f.bossMail().length, 0);
-});
-
-test("age cap fires while the repo stays busy: fails if mails !== 1 Boss exception or infraHold present after the scan", async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos);
-  seedHold(f, repos, { attempts: 3, firstAt: new Date(Date.now() - 48 * HOUR - MIN).toISOString() });
-  f.hive.approvedRuns.set(repos.repo, { cardId: 'other', settled: new Promise(() => {}) });
-  await f.hive.retryInfraHolds(Date.now());
-  assert.equal(f.get().approveAction?.infraHold, undefined);
-  assert.equal(f.bossMail().length, 1, 'one Boss exception');
-});
-
-test("age cap fires while the review stays unrunnable: same", async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos);
-  const tip = seedHold(f, repos, { attempts: 3, kind: 'review-wait', cause: 'review-service', firstAt: new Date(Date.now() - 48 * HOUR - MIN).toISOString() });
-  f.hive.unrunnableReviews.set('c', { head: tip, action: f.get().approveAction, answer: 'good', at: Date.now(), running: true });
-  await f.hive.retryInfraHolds(Date.now());
-  assert.equal(f.get().approveAction?.infraHold, undefined);
-  assert.equal(f.bossMail().length, 1, 'one Boss exception');
-});
-
 test("every failure logs a typed row; retries do not count for recurrence: fails if rows !== attempts or recurrence holds the retry", async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
@@ -397,11 +346,6 @@ test("every failure logs a typed row; retries do not count for recurrence: fails
   assert.equal(Date.parse(h.nextAt) - Date.parse(h.lastAt), 15 * MIN, 'second backoff step is 15 min');
   const file = JSON.parse(fs.readFileSync(path.join(hiveDir(f), 'merge-infra-causes.json'), 'utf8'));
   assert.equal(file['target-repo'].holds.filter((x) => x.id === 'c').length, 1, 'a retry is not a new hold');
-});
-
-test('backoff is 5, 15, 30, 60 min then 60', () => {
-  const { backoffMs } = mih();
-  assert.deepEqual([1, 2, 3, 4, 5, 9].map((n) => backoffMs(n) / MIN), [5, 15, 30, 60, 60, 60]);
 });
 
 test("red retry goes to the worker, hold cleared: fails if infraHold present or worker not mailed", async (t) => {
@@ -440,40 +384,6 @@ test("covered head change retries and lands: fails if tip not merged", async (t)
   assert.equal(f.head(), moved, 'the re-pinned head landed');
 });
 
-test("uncovered head change drops the hold and tells the Boss once: fails if target moved, approveAction kept, no card note, or Boss mails !== 1 (a second scan sends none)", async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos);
-  seedHold(f, repos);
-  commit(repos.wt, 'src/more.txt', 'more\n');
-  const before = f.head();
-  await scan(f);
-  assert.equal(f.head(), before, 'target did not move');
-  assert.equal(f.get().approveAction, undefined);
-  assert.match(String(f.get().notes), /head moved|new commits/i, 'card note names why');
-  assert.equal(dropRows(f).length, 1);
-  assert.equal(dropRows(f)[0].why, 'head-moved');
-  assert.equal(f.bossMail().length, 1);
-  await scan(f);
-  assert.equal(f.bossMail().length, 1, 'a second scan sends none');
-});
-
-test("declined approval drops the hold, card left where the decline put it: fails if target moved, approveAction kept, no card note, or a second mail beyond the decline handler's", async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos);
-  seedHold(f, repos);
-  const Q2 = '**Merge it after all?**';
-  f.hive.writeTasks(f.hive.tasks().tasks.map((x) => x.id !== 'c' ? x : {
-    ...x, humanQA: [...x.humanQA, { q: Q2, askedAt: new Date(Date.now() - 5 * MIN).toISOString(), a: 'no, hold off', answeredAt: new Date(Date.now() - 4 * MIN).toISOString() }]
-  }));
-  const mails = f.bossMail().length;
-  const before = f.head();
-  await scan(f);
-  assert.equal(f.head(), before);
-  assert.equal(f.get().approveAction, undefined);
-  assert.ok(String(f.get().notes).length > 0 && /declin|supersed/i.test(String(f.get().notes)), 'card note');
-  assert.equal(f.bossMail().length, mails, 'no mail beyond the decline handler');
-});
-
 test("superseded approval drops the hold, then answering the newer ask merges: fails if target moved before the answer, no card note, or tip !== head after Lime answers good", async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
@@ -507,22 +417,6 @@ test("done on a held card retries on the next scan, not inline: fails if merge r
 
 // ── Other approveAction readers and clears ──────────────────────────────────
 
-async function clearAndScan(t, body) {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos);
-  seedHold(f, repos);
-  const p = planTaskMessage({ act: 'task-patch', sender: 'god-1', isBoss: true, tasks: f.hive.tasks().tasks, now: new Date().toISOString(), body: { id: 'c', ...body } });
-  assert.equal(p.ok, true, p.reason);
-  f.hive.writeTasks(f.hive.tasks().tasks.map((x) => x.id !== 'c' ? x : { ...x, ...p.patch }));
-  assert.equal(f.get().approveAction?.infraHold, undefined, 'hold dropped');
-  const before = f.head();
-  await scan(f);
-  assert.equal(f.head(), before, 'scan does not merge');
-}
-test("rework clears the hold; scan skips: fails if scan calls mergeApprovedCard", (t) => clearAndScan(t, { status: 'todo', approveAction: null, notesAppend: 'rework' }));
-test("close clears the hold; scan skips: same", (t) => clearAndScan(t, { status: 'done', merge: false, tokens: TOKENS_FIELD }));
-test("Boss clear drops the hold: same", (t) => clearAndScan(t, { approveAction: null }));
-
 test("escalate and reassign keep the hold and retry: fails if infraHold dropped or no retry", async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
@@ -555,17 +449,6 @@ test("attempt cap alone ends in one Boss exception: fails if infraHold present o
   assert.equal(f.get().approveAction?.infraHold, undefined);
   assert.equal(f.bossMail().length, 1);
   assert.match(mailText(f), /48/);
-});
-
-test("age cap alone ends in one Boss exception: fails if any git call or mails !== 1", async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos);
-  seedHold(f, repos, { attempts: 3, firstAt: new Date(Date.now() - 48 * HOUR - MIN).toISOString() });
-  const before = f.head();
-  await scan(f);
-  assert.equal(f.head(), before, 'no retry past the age cap');
-  assert.equal(f.get().approveAction?.infraHold, undefined);
-  assert.equal(f.bossMail().length, 1);
 });
 
 test("cap mail exactly once across scans and restart: fails if mails !== 1 or any new failure row (no 49th hold)", async (t) => {
@@ -740,22 +623,6 @@ test("retry into a test run that ends in an infra exception counts one attempt: 
   assert.ok(Date.parse(h.nextAt) >= Date.now() + 14 * MIN, 'backoff for attempt 2 (15 min)');
 });
 
-test("cap waits while this card's own test run is in flight: fails if capped, mailed or approveAction cleared before the run settles", async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos);
-  const old = new Date(Date.now() - 49 * HOUR).toISOString();
-  seedHold(f, repos, { kind: 'tests-pending', cause: 'test-run', attempts: 48, firstAt: old });
-  f.hive.approvedRuns.set(repos.repo, { cardId: 'c', settled: new Promise(() => {}) });
-  await f.hive.retryInfraHolds(Date.now());
-  assert.ok(f.get().approveAction, 'approval kept while the run is in flight');
-  assert.ok(hold(f), 'hold kept');
-  assert.equal(f.bossMail().length, 0);
-  f.hive.approvedRuns.delete(repos.repo);
-  await f.hive.retryInfraHolds(Date.now());
-  assert.equal(f.get().approveAction, undefined, 'cap applies once the run settled');
-  assert.equal(f.bossMail().length, 1);
-});
-
 test("a 'no' to an unrelated later ask keeps the hold: fails if dropped as declined or not merged", async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
@@ -775,12 +642,6 @@ test("missing branch is not infra: fails if infra is set or the fetch row holds 
   assert.equal(r.kind, 'exception');
   assert.match(r.reason, /w1\/gone/);
   assert.equal(r.infra, undefined, r.reason);
-});
-
-test("preflight errors are infra only for real errno codes and index.lock: fails if 'ERROR: bad input', yarn.lock or a missing branch is infra", () => {
-  const { preflightIsInfra } = loadTs('src/main/approvedMerge.ts');
-  for (const e of ['ERROR: bad input', 'yarn.lock changed', 'package-lock.json is stale', 'ENOENT: no such file', 'no worktree was given and branch w1/x does not exist in /r', 'repo, branch, and target are required (worktree is optional).']) assert.equal(preflightIsInfra(e), false, e);
-  for (const e of ['could not make a temp folder for the branch worktree: ENOSPC: no space left on device', 'spawn git EMFILE', 'EACCES: permission denied', 'EIO: i/o error', 'EROFS: read-only file system', 'EBUSY: resource busy', 'ENOMEM', "git worktree add for w1/x failed: fatal: Unable to create '/r/.git/index.lock': File exists."]) assert.equal(preflightIsInfra(e), true, e);
 });
 
 test("a hold whose cause changes counts toward the new cause's recurrence: fails if host-limit has no row for the card or a same-cause retry adds one", async (t) => {

@@ -23,6 +23,7 @@ function rig(live) {
     releaseMail: () => {},
     switcher: { freshRestart: async (id, reason) => { s.fresh.push({ id, reason }); return { ok: true, state: 'switching' }; } },
     tell: (id, cardId, body) => { s.told.push({ id, cardId, body }); },
+    turnsHeld: () => false,
     ledger: (ev) => s.ledger.push(ev)
   });
   return { s, cp };

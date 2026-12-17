@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-process because the reap kills real process groups and reads their /proc identity; a fake process table would only restate the code.
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 // Round 2 of the orphan reaper (60d2a2e83 findings 1, 3, 4, 5): kills are scoped to this hive and to

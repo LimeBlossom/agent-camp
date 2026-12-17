@@ -1,6 +1,8 @@
+import { awaitingCloseCounts, awaitingCloseHeader } from '@shared/awaitingClose';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { isBacklogged } from '@shared/backlog';
 import { kanbanColumns, type KanbanStatus } from '@shared/kanbanColumns';
+import { WAIT_KINDS, WAIT_KIND_LABEL } from '@shared/reviewWait';
 import { cardNickname } from '@shared/cardNickname';
 import { modelsLabel, type CardModelRun } from '@shared/cardModels';
 import { focusLabel, focusTitle, type CardFocus } from '@shared/focusedTime';
@@ -21,8 +23,9 @@ import { CardRelations } from './CardRelations';
 import { CreditsCardRunControl } from './CreditsCardRunControl';
 import { MergeProgressStrip } from './MergeProgressStrip';
 import { relatedIds } from '@shared/cardRelations';
+import { DAILY_REVIEW_KIND, DAILY_REVIEW_LABEL, dailyReviewCounts, isCardOrigin, isDailyReview, type CardOrigin } from '@shared/cardOrigin';
 import {
-  POOL_ASSIGNEE, clearFilters, columnCountLabel, isFilterActive,
+  POOL_ASSIGNEE, RETIRED_ASSIGNEE, clearFilters, columnCountLabel, isFilterActive,
   loadTasksView, saveTasksView, viewTasks, waitingReasons, waitingCountsOver, WAITING_ON, toggleGroup, activeGroupValue, type FilterGroup, type TasksSort, type TasksView, type WaitingOn,
   boardProjectCounts, settleProjectFilter
 } from '@shared/tasksFilter';
@@ -99,6 +102,8 @@ export interface HiveTask {
   testsReady?: unknown;
   /** Files saved with the card; a hotkey snip's image is kind 'snip' (main/snipCard.ts). */
   attachments?: Array<{ kind: string; path: string }>;
+  /** Where the card came from, derived from its proposal (shared/cardOrigin.ts); drives the Daily review badge. */
+  origin?: CardOrigin;
 }
 
 /** The card's currently open question for the human, if any. An entry the human
@@ -199,6 +204,7 @@ export function parseTasks(raw: unknown): HiveTask[] {
       steps: Array.isArray(t.steps) ? t.steps : undefined,
       stepsDone: Array.isArray(t.stepsDone) ? t.stepsDone : undefined,
       testsReady: t.testsReady && typeof t.testsReady === 'object' ? t.testsReady : undefined,
+      ...(isCardOrigin(t.origin) ? { origin: t.origin } : {}),
       attachments: Array.isArray(t.attachments)
         ? (t.attachments as unknown[])
           .filter((a): a is { kind: string; path: string } => !!a && typeof a === 'object'
@@ -218,11 +224,13 @@ export function TasksKanban() {
   const { t } = useTranslation();
   const agents = useStore((s) => s.agents);
   const [tasks, setTasks] = useState<HiveTask[]>([]);
+  const [reviewWaits, setReviewWaits] = useState<{ byCard: Record<string, { kind: string; line: string; see?: string }>; counts: Record<string, number> } | null>(null);
   const [tasksLoaded, setTasksLoaded] = useState(false);
   // The real projects (projects.json): the only chips the project filter offers.
   const [validProjects, setValidProjects] = useState<string[]>([]);
   useEffect(() => { window.cth.hiveProjects().then(setValidProjects).catch(() => { /* no chips until it loads */ }); }, []);
   const board = kanbanColumns(tasks);
+  const awaitingClose = awaitingCloseHeader(awaitingCloseCounts(tasks, Date.now()));
   // The filter bar and sort, kept per viewer across panel close and app restart.
   const [view, setView] = useState<TasksView>(() => loadTasksView(viewStorage()));
   const commitView = (next: TasksView) => { setView(next); saveTasksView(viewStorage(), next); };
@@ -235,6 +243,7 @@ export function TasksKanban() {
 
   const refresh = useCallback(async () => {
     try { setTasks(parseTasks(await window.cth.hiveTasks())); setTasksLoaded(true); } catch { /* keep last good */ }
+    try { setReviewWaits(await window.cth.hiveReviewWaits()); } catch { /* keep last good */ }
   }, []);
 
   // Dismiss a card off the board (human-initiated). The kanban is otherwise the
@@ -256,6 +265,9 @@ export function TasksKanban() {
   }, [refresh]);
 
   const restorableAgents = useStore((s) => s.restorableAgents);
+  const archivedAgents = useStore((s) => s.archivedAgents);
+  // Archived workers fold into one Retired chip; an un-archived (live) worker leaves it.
+  const retiredIds = new Set(archivedAgents.map((a) => a.id).filter((id) => !agents.some((a) => a.id === id)));
   /** Resolve an assignee id to a display name — falls back to the restorable
    *  roster so a done card keeps its author's name even after that worker's
    *  terminal is gone, then to the raw id. */
@@ -272,7 +284,9 @@ export function TasksKanban() {
   // Reasons read the whole ledger (an unfinished dependency may sit in another column or be done).
   const reasons = waitingReasons(tasks);
   const waitCounts = waitingCountsOver(onBoard, reasons);
-  const columns = board.columns.map((c) => ({ key: c.key, all: c.cards, shown: viewTasks(c.cards, view, reasons) }));
+  // Review counts read the cards the board lists (done and dropped sit in the done column), so the chip matches the list.
+  const reviewCounts = dailyReviewCounts(onBoard);
+  const columns = board.columns.map((c) => ({ key: c.key, all: c.cards, shown: viewTasks(c.cards, view, reasons, retiredIds) }));
   const shownTotal = columns.reduce((n, c) => n + c.shown.length, 0);
   const projects = boardProjectCounts(onBoard, validProjects);
   // Once the real projects have loaded, a saved project that is no longer offered is dropped so the board is not empty.
@@ -281,18 +295,20 @@ export function TasksKanban() {
     if (next !== view) commitView(next);
   });
   const poolCount = onBoard.filter((t) => !t.assignee).length;
+  const retiredCount = onBoard.filter((t) => !!t.assignee && retiredIds.has(t.assignee)).length;
   const assigneeCount = (id: string) => onBoard.filter((t) => t.assignee === id).length;
   const priorityCount = (level: TaskPriority) => onBoard.filter((t) => priorityLevel(t.priority) === level).length;
   // A group's header value: its selection, or "all" while it holds none.
   const groupValue = (group: FilterGroup): string => {
     const value = activeGroupValue(view, group);
     if (value === null) return t('askMe.allProjects');
-    if (group === 'assignee') return value === POOL_ASSIGNEE ? t('kanban.pool') : (nameFor(value) ?? value);
+    if (group === 'assignee') return value === POOL_ASSIGNEE ? t('kanban.pool') : value === RETIRED_ASSIGNEE ? t('kanban.retired') : (nameFor(value) ?? value);
     if (group === 'waiting') return t(`kanban.waiting_${value}`);
+    if (group === 'origin') return DAILY_REVIEW_LABEL;
     if (group === 'priority') return t(PRIORITY_CHIPS.find((c) => c.level === value)?.key ?? 'kanban.priorityLow');
     return value;
   };
-  const assigneeIds = [...new Set(onBoard.map((t) => t.assignee).filter((a): a is string => !!a))]
+  const assigneeIds = [...new Set(onBoard.map((t) => t.assignee).filter((a): a is string => !!a && !retiredIds.has(a)))]
     .sort((a, b) => assigneeCount(b) - assigneeCount(a) || (nameFor(a) ?? a).localeCompare(nameFor(b) ?? b));
 
   return (
@@ -334,6 +350,10 @@ export function TasksKanban() {
             onClick={() => commitView({ ...view, assignee: null })} />
           <ProjectChip label={t('kanban.pool')} count={poolCount} on={view.assignee === POOL_ASSIGNEE}
             onClick={() => commitView({ ...view, assignee: POOL_ASSIGNEE })} />
+          {(retiredCount > 0 || view.assignee === RETIRED_ASSIGNEE) && (
+            <ProjectChip label={t('kanban.retired')} count={retiredCount} on={view.assignee === RETIRED_ASSIGNEE}
+              onClick={() => commitView({ ...view, assignee: RETIRED_ASSIGNEE })} />
+          )}
           {assigneeIds.map((id) => (
             <ProjectChip key={id} label={nameFor(id) ?? id} count={assigneeCount(id)} on={view.assignee === id}
               onClick={() => commitView({ ...view, assignee: id })} />
@@ -356,6 +376,16 @@ export function TasksKanban() {
             <ProjectChip key={w} label={t(`kanban.waiting_${w}`)} count={waitCounts[w]}
               on={view.waiting === w} onClick={() => commitView({ ...view, waiting: w })} />
           ))}
+        </FilterGroupBlock>
+        <FilterGroupBlock label={t('kanban.filterOrigin')} value={groupValue('origin')} open={view.open.origin}
+          onToggle={() => commitView(toggleGroup(view, 'origin'))}>
+          <ProjectChip label={t('askMe.allProjects')} count={onBoard.length} on={view.origin === null}
+            onClick={() => commitView({ ...view, origin: null })} />
+          <ProjectChip label={DAILY_REVIEW_LABEL} count={reviewCounts.open + reviewCounts.done + reviewCounts.dropped}
+            on={view.origin === DAILY_REVIEW_KIND} onClick={() => commitView({ ...view, origin: DAILY_REVIEW_KIND })} />
+          <span data-origin-counts style={{ alignSelf: 'center', fontSize: 10, color: 'var(--cth-ink-500)' }}>
+            {t('kanban.originCounts', reviewCounts)}
+          </span>
         </FilterGroupBlock>
         <FilterRow label={t('kanban.filterSearch')}>
           <input
@@ -395,7 +425,7 @@ export function TasksKanban() {
           const total = colView?.all.length ?? 0;
           return (
             <div key={col.key} style={{
-              flex: '1 1 0', minWidth: 170, display: 'flex', flexDirection: 'column',
+              flex: '1 1 0', minWidth: 170, minHeight: 0, overflow: 'hidden', display: 'flex', flexDirection: 'column',
               background: 'var(--cth-cream-100)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)'
             }}>
               <div style={{
@@ -404,6 +434,13 @@ export function TasksKanban() {
                 fontFamily: 'var(--cth-font-display)', fontSize: 9, color: 'var(--cth-ink-900)'
               }}>
                 {t(col.labelKey)}
+                {col.key === 'review' && reviewWaits && WAIT_KINDS.filter((k) => reviewWaits.counts[k]).map((k) => (
+                  <span key={k} data-wait-count={k} title={k} style={{
+                    fontSize: 9, padding: '0 3px', fontFamily: 'var(--cth-font-ui)',
+                    background: k === 'stranded' ? '#c0392b' : 'var(--cth-paper-100)', color: k === 'stranded' ? '#fff' : 'var(--cth-ink-900)'
+                  }}>{reviewWaits.counts[k]} {WAIT_KIND_LABEL[k]}</span>
+                ))}
+                {col.key === 'blocked' && awaitingClose && <span style={{ marginLeft: 6, fontSize: 10, fontFamily: 'var(--cth-font-ui)' }}>{awaitingClose}</span>}
                 <span style={{ marginLeft: 'auto', fontSize: 11, fontFamily: 'var(--cth-font-ui)' }}>{columnCountLabel(cards.length, total, filterActive)}</span>
               </div>
               {col.key === 'merging' && <MergeProgressStrip />}
@@ -418,6 +455,8 @@ export function TasksKanban() {
                     accent={col.accent}
                     assigneeName={nameFor(t.assignee)}
                     waiting={reasons.get(t.id) ?? null}
+                    wait={col.key === 'review' ? reviewWaits?.byCard[t.id] : undefined}
+                    onOpenCard={openTaskDetail}
                     onOpen={() => openTaskDetail(t.id)}
                     onDismiss={() => dismissTask(t.id)}
                   />
@@ -477,8 +516,11 @@ function viewStorage(): Storage | null {
 // lives in the detail view a click away: a kanban card can carry little more
 // than a title.
 
-function TaskCard({ task, accent, assigneeName, waiting, onOpen, onDismiss }: {
+export function TaskCard({ task, accent, assigneeName, waiting, wait, onOpenCard, onOpen, onDismiss }: {
   task: HiveTask;
+  /** Card 869: what a Review card waits on (reviewWaitView). */
+  wait?: { kind: string; line: string; see?: string };
+  onOpenCard: (id: string) => void;
   waiting: WaitingOn | null;
   accent: string;
   assigneeName?: string;
@@ -517,9 +559,27 @@ function TaskCard({ task, accent, assigneeName, waiting, onOpen, onDismiss }: {
             display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden'
           }}>{task.title}</span>
           <span style={{ fontSize: 9, color: 'var(--cth-ink-500)' }}>{task.difficulty ?? 'normal'} · send-backs {task.sendBacks ?? 0}</span>
+          {wait && (
+            <span data-wait-kind={wait.kind} style={{
+              fontSize: 10, lineHeight: '13px', padding: '1px 3px', color: 'var(--cth-ink-900)',
+              ...(wait.kind === 'stranded' ? { outline: '2px solid #c0392b', background: 'var(--cth-paper-200)', fontWeight: 600 } : {})
+            }}>
+              {wait.line}
+              {wait.see && (
+                <span role="link" tabIndex={0} style={{ marginLeft: 4, textDecoration: 'underline', cursor: 'pointer' }}
+                  onClick={(e) => { e.stopPropagation(); onOpenCard(wait.see as string); }}
+                  onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); onOpenCard(wait.see as string); } }}>open</span>
+              )}
+            </span>
+          )}
           {waiting && (
             <span data-waiting={waiting} title={t('kanban.waitingBadgeTitle')} style={{ alignSelf: 'flex-start', fontSize: 9, padding: '1px 4px', fontFamily: 'var(--cth-font-display)', background: waiting === 'lime' ? 'var(--cth-lilac)' : 'var(--cth-paper-200)', color: 'var(--cth-ink-900)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)' }}>
               {t(`kanban.waiting_${waiting}`)}
+            </span>
+          )}
+          {isDailyReview(task) && (
+            <span data-origin={DAILY_REVIEW_KIND} style={{ alignSelf: 'flex-start', fontSize: 9, padding: '1px 4px', fontFamily: 'var(--cth-font-display)', background: 'var(--cth-sky)', color: 'var(--cth-ink-900)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)' }}>
+              {DAILY_REVIEW_LABEL}
             </span>
           )}
           {(assigneeName || (task.assignment === 'pool' && !task.assignee)) && (

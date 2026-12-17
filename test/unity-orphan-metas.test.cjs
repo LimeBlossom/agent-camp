@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-git because the orphan-meta judgement depends on real git ls-files, worktree and gitignore semantics; the in-memory half is unity-asset-mounts-unit (the GravityTactics layout case has no unit twin).
 
 // GravityTactics tracks only the .meta files of its asset packs; the payload is gitignored and reaches a
 // worker checkout only through the broker's gitignored-asset mounts. When nothing mounted it, Unity found

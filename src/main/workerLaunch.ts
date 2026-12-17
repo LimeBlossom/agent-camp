@@ -19,9 +19,14 @@ export interface WorkerLaunch {
   env: Record<string, string>;
 }
 
+/** Model a worker's subagents run on. Set in the launch env because a subagent without
+ *  an explicit model otherwise follows the worker (Explore calls ran on Opus under Opus
+ *  workers); the env var outranks the Agent tool's own model choice. */
+export const WORKER_SUBAGENT_MODEL = 'sonnet';
+
 export function workerContextEnv(provider: AgentProvider, isGod = false, agentId?: string): Record<string, string> {
   if (provider !== 'claude' || isGod || agentId === 'god') return {};
-  return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000' };
+  return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000', CLAUDE_CODE_SUBAGENT_MODEL: WORKER_SUBAGENT_MODEL };
 }
 
 export { CLAUDE_AUTOCOMPACT_BUFFER_TOKENS, CLAUDE_MIN_AUTO_COMPACT_WINDOW, MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT };

@@ -13,6 +13,9 @@ import * as path from 'node:path';
 import { ignoredNonCache } from './worktreeCloseout';
 import { describeChanges, realChangesSync } from './unityNoise';
 
+/** Room for the status of a worktree with thousands of changed files (Node's 1 MiB default overflows). */
+export const GIT_SYNC_MAX_BUFFER = 64 * 1024 * 1024;
+
 export interface GitRun {
   (cwd: string, args: string[]): { status: number; stdout: string; stderr: string };
 }
@@ -20,7 +23,7 @@ export interface GitRun {
 /** The real git runner: the same call the cleanups always made, with stderr kept. */
 export const spawnGit: GitRun = (cwd, args) => {
   const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024 });
-  return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr ?? (r.error ? r.error.message : '') };
+  return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr || (r.error ? r.error.message : '') };
 };
 
 /** The mode git gives a submodule entry in the index. */

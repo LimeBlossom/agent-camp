@@ -10,6 +10,7 @@
  *
  * Runs in the Electron main process.
  */
+import { holdsWorker } from '../shared/settleHandoff';
 import { createServer, type Server } from 'node:net';
 import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -439,8 +440,8 @@ export class HookServer {
    *  and its doing cards' netAllow. */
   jailAllow(agentId: string): { allow: string[]; taskId: string } {
     const cfg = this.getConfig();
-    const ledger = this.hive.tasks() as { tasks?: Array<{ id?: unknown; status?: unknown; assignee?: unknown; netAllow?: unknown; kind?: unknown }> };
-    const doing = (ledger.tasks ?? []).filter((t) => t.status === 'doing' && t.assignee === agentId && typeof t.id === 'string');
+    const ledger = this.hive.tasks() as { tasks?: Array<{ id?: unknown; status?: unknown; assignee?: unknown; netAllow?: unknown; kind?: unknown; handedOff?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown; workerWait?: unknown }> };
+    const doing = (ledger.tasks ?? []).filter((t) => holdsWorker(t) && t.assignee === agentId && typeof t.id === 'string');
     const allow = [
       ...(Array.isArray(cfg.netAllowDefault) ? cfg.netAllowDefault : []),
       ...(doing.some((t) => isArtWorkKind(t.kind)) ? AGY_JUDGE_NET_HOSTS : []),

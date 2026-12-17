@@ -60,14 +60,17 @@ test('a tip still settling is queued, not in progress', async (t) => {
 test('only the packaging step counts as building, and status names its sha and age', async (t) => {
   let release;
   const gate = new Promise((r) => { release = r; });
-  const f = fixture(t, async () => { await gate; return '/x'; });
+  let started;
+  const entered = new Promise((r) => { started = r; });
+  const f = fixture(t, async () => { started(); await gate; return '/x'; });
   await f.queue.poll(0);
   const running = f.queue.poll(SETTLE + 1);
-  await new Promise((r) => setTimeout(r, 50));
+  await entered;
   assert.equal(f.queue.isBuilding(), true);
   const s = f.queue.status(SETTLE + 501);
   assert.equal(s.state, 'building');
   assert.equal(s.sha, f.tip());
+  assert.equal(s.ageMs, 500);
   release();
   await running;
   assert.equal(f.queue.isBuilding(), false);

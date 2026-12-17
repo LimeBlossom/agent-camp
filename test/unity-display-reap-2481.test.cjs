@@ -1,4 +1,5 @@
 'use strict';
+// Stays real-process because it runs the real python display helper and real process groups to prove the helper reaps an overdue run, which a fake child cannot show (the scripted twin is unity-broker-io-seam).
 
 // Card task-20261208230930-2481: a Unity run outlives any Camp exit (card 2417 dropped --die-with-parent so a
 // restart can adopt it). If no Camp comes back, the display helper is the reaper: a "WATCH <pgid> <reapAtMs>

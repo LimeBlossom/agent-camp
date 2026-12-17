@@ -58,7 +58,7 @@ test('pool creation validates combinations and keeps the legacy manual form', ()
     { assignee: 'ada' },
     { preferredAssignee: 'unknown' },
     { steps: [STEPS[0], { title: 'design', kind: 'visual-judgment' }] },
-    { netAllow: ['example.com'] }
+    { netAllow: 'example.com' }
   ]) {
     const result = edit('task-create', { ...generic, assignment: 'pool', ...fields });
     assert.equal(result.ok, false, JSON.stringify(fields));
@@ -189,7 +189,6 @@ test('specialist, shelved, superseded, approval-gated and legacy unassigned card
     pool('specialist', { steps: [STEPS[0], { title: 'review', kind: 'visual-judgment' }] }),
     pool('approveAction', { approveAction: { type: 'merge' } }),
     pool('reviewed', { reviewPassed: true }),
-    pool('netAllow', { netAllow: ['example.com'] }),
     pool('ask', { humanQA: [{ q: 'Proceed?', askedAt: NOW }] }),
     pool('shelf', { backloggedAt: NOW }),
     pool('superseded', { supersededBy: 'other' }),
@@ -200,9 +199,16 @@ test('specialist, shelved, superseded, approval-gated and legacy unassigned card
   assert.equal(pick([pool('waiting')], pilot({ restartPending: true })), null);
 });
 
+test('a pool card carrying a netAllow list is claimed by an idle fitting worker and keeps its list (card 1170)', () => {
+  const card = pool('net', { netAllow: ['example.com'] });
+  assert.equal(edit('task-create', { title: 'Net', kind: 'code', project: PROJECT, assignment: 'pool', netAllow: ['example.com'] }).ok, true);
+  assert.deepEqual(pick([card], pilot({ workers: [worker('ada')] })), [card.id, 'ada']);
+  assert.deepEqual(card.netAllow, ['example.com']);
+});
+
 test('closing or superseding a pool card with an approve action or passed review is not refused (card 3064)', () => {
   const replacement = pool('replacement', { status: 'doing', assignment: 'manual', assignee: 'bea' });
-  for (const extra of [{ approveAction: { type: 'merge' } }, { reviewPassed: true }, { netAllow: ['example.com'] }]) {
+  for (const extra of [{ approveAction: { type: 'merge' } }, { reviewPassed: true }, { netAllow: 'example.com' }]) {
     const card = pool('closing', extra);
     const key = Object.keys(extra)[0];
     const superseded = edit('task-patch', { id: card.id, supersededBy: replacement.id }, [card, replacement]);
@@ -237,7 +243,7 @@ test('a merge-only patch on a pool card with a passed review is accepted; other 
   assert.equal(link.ok, true, link.reason);
   const review = { repo: '/tmp/repo', worktree: '/tmp/wt', branch: 'b', target: 'main', head: 'abc1234' };
   const approve = { type: 'merge', repo: '/tmp/repo', worktree: '/tmp/wt', branch: 'b', target: 'main', head: 'abc1234' };
-  for (const extra of [{ reviewPassed: review }, { netAllow: ['example.com'] }, { approveAction: approve }]) {
+  for (const extra of [{ reviewPassed: review }, { approveAction: approve }]) {
     const plain = pool('plain');
     const bad = edit('task-patch', { id: plain.id, ...extra, mergesAppend: MERGE }, [plain]);
     assert.equal(bad.ok, false, Object.keys(extra)[0]);

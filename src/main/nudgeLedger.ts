@@ -29,6 +29,15 @@ export class NudgeLedger {
     return fresh;
   }
 
+  /** A nudge that claimed these ids never reached the agent: forget them so the next beat or drain names them again.
+   *  Only the one set the claim used is touched, so the other kind of nudge keeps its record. */
+  release(agentId: string, ids: readonly string[], closing: boolean): void {
+    const s = this.named.get(agentId);
+    if (!s) return;
+    const set = closing ? s.closing : s.normal;
+    for (const id of ids) set.delete(id);
+  }
+
   /** How many distinct ids are remembered for the agent. */
   size(agentId: string): number {
     const s = this.named.get(agentId);

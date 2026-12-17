@@ -57,7 +57,11 @@ test('a renderer change with no screenshot waits on the worker; a game card need
   assert.equal(shot.who, 'worker'); assert.match(shot.reason, /screenshot/);
   const withShot = paperwork({ approveAction: { worktree: '/w', branch: 'b', head: HEAD }, result: '/tmp/s.png' });
   assert.equal(autoCloseVerdict(withShot, [], ctx({ branchFiles: () => ['src/renderer/a.ts'] })).close, true);
-  const game = paperwork({ project: 'WWR', bugFix: true });
+  // Card 930: a fix card also needs a verified symptom check; this one carries one so the video gate decides.
+  const symptom = { symptomCheck: { command: 'run', parentSha: 'abcdef1', branchSha: 'fffffff', parentOutput: 'hits caster', branchOutput: 'hits target', branchExit: 0, symptom: 'caster', fixed: 'target' },
+    symptomCheckVerified: { head: HEAD, at: NOW }, reviewPassed: { head: HEAD } };
+  assert.equal(autoCloseVerdict(paperwork({ project: 'WWR', bugFix: true }), [], ctx()).who, 'worker', 'no symptom check: the worker owes it');
+  const game = paperwork({ project: 'WWR', bugFix: true, ...symptom });
   assert.equal(autoCloseVerdict(game, [], ctx()).who, 'boss');
   assert.equal(autoCloseVerdict({ ...game, videoEvidence: '/v/run.mp4' }, [], ctx()).close, true);
 });

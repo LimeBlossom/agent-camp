@@ -139,6 +139,27 @@ test('T5c: a done stamped c1 by the new owner while the check is pending for the
   assert.equal(f.bossDones('c1'), 1, 'the new owner done reaches the Boss once');
 });
 
+test('T5c2: the new owner sends its own done stamped c1 while the check is pending for the old sender: F1 holds it and refuses it with mail, no bypass to the Boss', async (t) => {
+  const f = await held(t);
+  f.reassign('c1', 'worker-2');
+  f.send('worker-2', f.doneFor('c1'));
+  assert.equal(f.bossDones('c1'), 0, 'the new owner done is not routed to the Boss while c1 is checked');
+  assert.equal((f.hive.heldDones.get('c1') ?? []).filter((h) => h.from === 'worker-2').length, 1, 'the new owner done is held under c1');
+  assert.equal(f.refusals('worker-2', 'c1'), 1, 'the new owner gets the refusal mail');
+  await f.verdict(RED);
+  assert.equal(f.drops('worker-1', /reassigned/).length, 1, 'the old sender entry drops once');
+  assert.equal(f.bossDones('c1'), 1, 'only the new owner done is replayed');
+});
+
+test('T5c3: the new owner done held under c1, green settle with the reopen applied: the new owner hears once that its done was dropped, the Boss gets none', async (t) => {
+  const f = await held(t);
+  f.reassign('c1', 'worker-2');
+  f.send('worker-2', f.doneFor('c1'));
+  await f.verdict(GREEN);
+  assert.equal(f.bossDones('c1'), 0);
+  assert.equal(f.drops('worker-2').length, 1, 'one drop mail to the new owner');
+});
+
 test('T5d: reassigned A to B to A mid-check: the assignee at settle is A, nothing drops, one done is replayed', async (t) => {
   const f = await held(t);
   f.reassign('c1', 'worker-2');

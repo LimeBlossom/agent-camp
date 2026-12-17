@@ -130,7 +130,7 @@ test('H1: a worker done clears the assignee in the write that leaves doing; hand
   workerDone(f);
   const c = assertReleased(f);
   assert.equal(c.handedOff?.by, 'w1');
-  assert.deepEqual(kinds(f, c), ['boss-review']);
+  assert.deepEqual(kinds(f, c), ['review']);
 });
 
 test("H2: a testsReady hand-off drops the author's open-card count by one and the pool claims the card for a different worker once the Boss wait ends", async (t) => {
@@ -190,6 +190,8 @@ test('P1: the pool never claims an unassigned card that waits on the Boss (revie
 test('S1: applyRework to the author of a handed-off card is accepted; the card goes back to the pool unassigned with the author as a hint', async (t) => {
   const f = await floor(t);
   workerDone(f);
+  const other = f.hive.applyRework('god-1', { id: 'rw2', from: 'god-1', to: 'w2', act: 'request', subject: 'Rework c', body: 'fix it', rework: 'c', escalate: false, timestamp: T0 });
+  assert.equal(other.ok, false, 'a recipient who never had the card is refused');
   const r = f.hive.applyRework('god-1', { id: 'rw', from: 'god-1', to: 'w1', act: 'request', subject: 'Rework c', body: 'fix it', rework: 'c', escalate: false, timestamp: T0 });
   assert.ok(r.ok, JSON.stringify(r));
   const c = assertReleased(f);
@@ -197,8 +199,7 @@ test('S1: applyRework to the author of a handed-off card is accepted; the card g
   assert.equal(c.review, undefined, 'Boss wait ended');
   assert.equal(c.sendBacks, 1);
   assert.equal(c.preferredAssignee, 'w1', 'author is a hint');
-  const other = f.hive.applyRework('god-1', { id: 'rw2', from: 'god-1', to: 'w2', act: 'request', subject: 'Rework c', body: 'fix it', rework: 'c', escalate: false, timestamp: T0 });
-  assert.equal(other.ok, false, 'a recipient who never had the card is refused');
+  // After the send-back the card is an unowned pool card; a Boss rework of it re-queues (card 790), so no further refusal here.
 });
 
 test('S2: cardMove on a handed-off card with no assignee sends it back to the pool unassigned', async (t) => {
@@ -278,7 +279,7 @@ test('M2: migrateHandedOffDoingCards keeps the assignee of handed-off cards the 
   const waiting = { status: 'todo', updatedAt: prior, review: { requestedAt: prior }, handedOff: { at: prior, by: 'w1' } };
   const f = await floor(t, card('c', CLAIM), [
     card('np', { ...waiting, project: undefined }),
-    card('net', { ...waiting, netAllow: ['example.com'] })
+    card('net', { ...waiting, netAllow: 'example.com' })
   ]);
   f.hive.migrateHandedOffDoingCards();
   for (const id of ['np', 'net']) {

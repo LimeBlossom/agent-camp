@@ -4,7 +4,7 @@ import { type BossHoldCause, classifyBossHold, openBossHolds, bossHoldsSection a
 import { approvalAskBody, approvalSourceOf, rebaseInstruction } from './bossHoldRouting';
 import { hasOpenAsk } from '../shared/openAsk';
 import { declaresNetHigher } from './harnessFfMerge';
-import { cardOwner } from '../shared/settleHandoff';
+import { cardAuthor, cardOwner } from '../shared/settleHandoff';
 import { planTaskMessage } from './taskPatch';
 import type { HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
@@ -43,9 +43,12 @@ export function routeBossHold(this: HiveManager, cardId: string, cause: BossHold
     if (!this.cardMove(cardId, instruction, { bossTriage: undefined })) return false;
   } else {
     // A pool card with no owner goes back to the pool with the instruction in its notes.
+    const author = cardAuthor(card as never);
+    // Card 887: planTaskMessage refuses todo with reviewPassed, so an ownerless pool card requeues whole.
+    if (card.assignment === 'pool' && this.requeuePoolCard(cardId, instruction, { bossTriage: undefined, verifying: undefined, ...(author && !card.preferredAssignee ? { preferredAssignee: author } : {}) })) { this.appendLog({ kind: 'boss-hold-routed', id: cardId, cause }); return true; }
     const plan = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now, body: { id: cardId, status: 'todo', notesAppend: instruction } });
     if (!plan.ok || plan.kind !== 'patch') return false;
-    if (!this.patchTask(cardId, { ...(plan.patch as Partial<Omit<HiveTask, 'id'>>), review: undefined, verifying: undefined, bossTriage: undefined })) return false;
+    if (!this.patchTask(cardId, { ...(plan.patch as Partial<Omit<HiveTask, 'id'>>), review: undefined, reviewPassed: undefined, ...(author && !card.preferredAssignee ? { preferredAssignee: author } : {}), verifying: undefined, bossTriage: undefined })) return false;
   }
   this.appendLog({ kind: 'boss-hold-routed', id: cardId, cause });
   return true;

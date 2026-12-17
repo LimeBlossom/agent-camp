@@ -279,6 +279,8 @@ interface State {
    *  switch): onto the restorable (dormant) list, recipe kept, so a wake starts it
    *  fresh. `rewaking` keeps it on the floor until that wake lands. */
   sleepAgent: (id: string, opts?: SleepOptions) => void;
+  /** Put a standing agent Camp created (Pichu) on the restorable list, unless some list already holds it. */
+  addRestorableAgent: (agent: Agent) => void;
   /** The CLI on `ptyId` exited: drop its live run state (volatile only, not persisted). */
   ptyExited: (ptyId: string) => void;
   /** Permanently forget an archived agent (drops the renderer entry only; the
@@ -949,6 +951,13 @@ export const useStore = create<State>((set, get) => ({
       if (archivedAgents !== s.archivedAgents) persistArchived(archivedAgents);
       persistRestorable(restorableAgents);
       return { archivedAgents, restorableAgents };
+    }),
+  addRestorableAgent: (agent) =>
+    set((s) => {
+      if ([s.agents, s.restorableAgents, s.archivedAgents].some((list) => list.some((a) => a.id === agent.id))) return s;
+      const restorableAgents = [...s.restorableAgents, agent];
+      persistRestorable(restorableAgents);
+      return { restorableAgents };
     }),
   removeRestorableAgent: (id) =>
     set((s) => {

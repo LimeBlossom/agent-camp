@@ -121,7 +121,7 @@ test('(b) queued-message close refusal is re-proposed after queue delivery clear
     canClose: true,
     memoryUpdated: true,
     ledger: [
-      { id: 'c1', title: 'c1', status: 'blocked', assignee: 'bulba', review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge', brief: 'branch abc' }
+      { id: 'c1', title: 'c1', status: 'blocked', assignee: 'bulba', review: { by: 'camp-route', cause: 'done-auto-block', requestedAt: new Date().toISOString() }, notes: 'awaiting boss merge', brief: 'branch abc' }
     ]
   };
   const nudger = new TodoNudger({
@@ -240,11 +240,11 @@ test('(d) case-5: done held in campSuiteOutbox counts as reported immediately (n
   const brief2 = `Branch chimchar/c-1999 @ ${tip2} (worktree ${wt2}), base lime/local ${base}.`;
   hive.writeTasks([
     {
-      id: 'c-1998', title: 'G', assignee: 'grookey', status: 'blocked', project: 'PokeCamp', tokens, dependsOn: [], createdAt: NOW, brief: brief1, review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge',
+      id: 'c-1998', title: 'G', assignee: 'grookey', status: 'blocked', project: 'PokeCamp', tokens, dependsOn: [], createdAt: NOW, brief: brief1, review: { by: 'camp-route', cause: 'done-auto-block', requestedAt: new Date().toISOString() }, notes: 'awaiting boss merge',
       testsReady: { branch: 'grookey/c-1998', worktree: wt1, head: base, uncovered: [], then: 'implement' }
     },
     {
-      id: 'c-1999', title: 'C', assignee: 'chimchar', status: 'blocked', project: 'PokeCamp', tokens, dependsOn: [], createdAt: NOW, brief: brief2, review: { requestedAt: '2026-01-01T00:00:00Z' }, notes: 'awaiting boss merge',
+      id: 'c-1999', title: 'C', assignee: 'chimchar', status: 'blocked', project: 'PokeCamp', tokens, dependsOn: [], createdAt: NOW, brief: brief2, review: { by: 'camp-route', cause: 'done-auto-block', requestedAt: new Date().toISOString() }, notes: 'awaiting boss merge',
       testsReady: { branch: 'chimchar/c-1999', worktree: wt2, head: base, uncovered: [], then: 'implement' }
     }
   ]);

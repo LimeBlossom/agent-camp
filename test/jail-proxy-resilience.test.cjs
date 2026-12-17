@@ -620,9 +620,9 @@ test('work 3: real createStallNudgeHandler + StallLadder e2e restarts dead proxy
     }
   });
 
-  stallLadderMod.runStallLadderBeat(watch, ladder, now, [makeRow()]);
+  stallLadderMod.runStallLadderBeat(watch, ladder, now, [makeRow()], { held: false });
   now += NO_PROGRESS_MS;
-  stallLadderMod.runStallLadderBeat(watch, ladder, now, [makeRow()]);
+  stallLadderMod.runStallLadderBeat(watch, ladder, now, [makeRow()], { held: false });
   await handler.inFlightPromise('w1');
 
   assert.equal(events.length, 1);
@@ -637,7 +637,7 @@ test('work 3: real createStallNudgeHandler + StallLadder e2e restarts dead proxy
 
   // If the worker stays silent for another rungMs, StallLadder advances to rung 2 (restart).
   now += NO_PROGRESS_MS;
-  stallLadderMod.runStallLadderBeat(watch, ladder, now, [makeRow()]);
+  stallLadderMod.runStallLadderBeat(watch, ladder, now, [makeRow()], { held: false });
   assert.deepEqual(events[1], ['restart']);
 });
 

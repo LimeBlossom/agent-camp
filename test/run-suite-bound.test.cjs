@@ -32,7 +32,10 @@ test('run-suite runs the tests at background nice, never above the caller', () =
   const spec = path.join(dir, 'nice.test.cjs');
   fs.writeFileSync(spec, `require('node:fs').writeFileSync(${JSON.stringify(out)}, String(require('node:os').getPriority()));`);
   try {
-    spawnSync(process.execPath, [runSuite, spec], { env: cleanEnv(dir), encoding: 'utf8', timeout: 60000 });
-    assert.ok(Number(fs.readFileSync(out, 'utf8')) >= 10);
+    // No wall-clock cap: the wrapper's startup (TS module loads) is as slow as the host is loaded, and the outcome does not depend on speed.
+    const r = spawnSync(process.execPath, [runSuite, spec], { env: cleanEnv(dir), encoding: 'utf8' });
+    assert.equal(r.status, 0, `run-suite exited ${r.status} (${r.signal}): ${r.stdout}${r.stderr}`);
+    const caller = os.getPriority();
+    assert.ok(Number(fs.readFileSync(out, 'utf8')) >= Math.max(10, caller));
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

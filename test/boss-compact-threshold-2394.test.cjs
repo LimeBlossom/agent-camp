@@ -141,7 +141,7 @@ test('with no compact rule configured, the Boss spawn follows the default rule',
 test('index.ts routes both launch paths through the helpers tested here', () => {
   // The behaviour is tested above by calling the helpers; this only pins that the two call sites use them.
   const src = indexSource();
-  assert.match(src, /Object\.assign\(opts, contextLaunch\(opts, provider, contextRule\('compact'\), readConfig\(\)\.agentAutoCompactAt\?\.\[agentId\]\)\)/);
+  assert.match(src, /Object\.assign\(opts, contextLaunch\(opts, provider, contextRule\('compact'\), compactAtFor\(agentId, readConfig\(\)\.agentAutoCompactAt\?\.\[agentId\]\)\)\)/);
   assert.match(src, /compactRule: \(\) => contextRule\('compact'\),/);
   assert.match(src, /return contextRuleOf\(readConfig\(\), action\)/);
 });

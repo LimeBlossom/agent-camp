@@ -8,7 +8,7 @@ import { writeFileSync, existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { readClaudeResetGrants } from './claudeLimits';
 import { noticeKey } from './agyRefusals';
-import { startupHasUsage, noProgressPendingWork, noProgressQuotaBlocked, IDLE_NO_PROGRESS_MS, noProgressReason, agyTrustStartup, noProgressReasonFor, CODEX_TRUST_STALL_REASON, noProgressMail } from './quotaWatch';
+import { startupHasUsage, noProgressPendingWork, campHeldCardIds, noProgressQuotaBlocked, IDLE_NO_PROGRESS_MS, noProgressReason, agyTrustStartup, noProgressReasonFor, CODEX_TRUST_STALL_REASON, noProgressMail } from './quotaWatch';
 import { type StallRow, stallGate, answeredWithoutWork, unstartedTodoCardIds, createStallActs, runStallLadderBeat } from './stallLadder';
 import { AgyRefusalTerminal } from './agyRefusalTerminal';
 import { hardStepEntry, walkGroupOf, pickByTier, pickAgentEntry } from './tierPick';
@@ -33,7 +33,7 @@ import { ladderPendingAfterHold } from './stuckEscalation';
 import { openCards, type NudgeCard, cardSetKey } from './todoNudge';
 import { tasksOf, dormantWakeReason } from '../shared/dormantWake';
 import type { AgentProvider } from '../shared/agentProvider';
-import { engineOutages, firstTurnWatch, hive, ptyManager, ptyToAgent, readCodexLimits, stuckEscalator, telemetry, todoNudger } from './mainBoot';
+import { engineOutages, firstTurnWatch, hive, ptyManager, ptyToAgent, readCodexLimits, stuckEscalator, telemetry, todoNudger, turnsHeld } from './mainBoot';
 import { liveWorkers, teardownPty } from './mainPty';
 import { lastWorkAt, liveWebContents, ptyForAgent } from './mainBeats';
 import { cardDifficulty, engineWindows, exhaustedEngines, nextOpenCard } from './mainIpc';
@@ -110,6 +110,24 @@ export function engineFailed(agentId: string, engine: string | undefined, reason
     .catch((e: unknown) => console.error('[engine-outage] restart failed:', e));
 }
 
+/** Bytes of the screen kept when a first turn fails: enough for a launch dialog or error, not a whole session. */
+const FIRST_TURN_EVIDENCE_BYTES = 20_000;
+
+/** Keep what the dead launch's terminal showed (an agy dialog, an auth error) so an engine failure can be diagnosed
+ *  after the restart replaces the PTY. Best effort: a failed write must not stop the restart. */
+function saveFirstTurnEvidence(agentId: string, engine: string | undefined, reason: string, now: number): void {
+  try {
+    const root = hive.root();
+    const ptyId = ptyForAgent(agentId);
+    if (!root || !ptyId) return;
+    // Redact the whole scrollback before slicing so a secret cut by the tail boundary is still caught.
+    const screen = redactSecrets(ptyManager.scrollback(ptyId) ?? '(none)').slice(-FIRST_TURN_EVIDENCE_BYTES);
+    const file = join(root, 'agents', agentId, `first-turn-stall-${now}.txt`);
+    writeFileSync(file, [`agent ${agentId} engine ${engine ?? 'unknown'}: ${reason}`, '--- scrollback (raw, tail) ---', screen].join('\n'), 'utf8');
+    hive.appendLog({ kind: 'first-turn-evidence', agentId, engine, file } as never);
+  } catch (e) { console.warn('[first-turn] evidence not saved:', e); }
+}
+
 /** Card 2410: a live worker with a card whose session gave no model output in its first FIRST_TURN_MS is an engine
  *  failure, settled before the stall ladder's nudge. Activity is token growth only: harness writes at spawn move the
  *  folder mtimes lastWorkAt reads. With every other engine on its walk held, the ladder keeps the session instead. */
@@ -127,16 +145,18 @@ export function checkFirstTurns(live: readonly LimitAgentView[], now: number): v
     const fresh = usage && startupHasUsage(provider, usage, session) ? usage : undefined;
     const tokens = fresh ? fresh.input + fresh.output + fresh.cacheRead + fresh.cacheCreation : 0;
     const engine = engineFor(a.current.provider, a.current.model);
-    engineOutages.trialStarted(a.id, engine, now);
+    const hasPending = (): boolean => (noProgressPendingWork(a.id, tasks ??= tasksOf(hive.tasks()), hive.inbox(a.id), unityBroker.waitingCardIds(a.id), campHeldCardIds(a.id, tasks, hive, checkpointRestarts.has(a.id)))?.taskIds.length ?? 0) > 0;
+    const isQuotaBlocked = (): boolean => quotaBlockedFor(a.id, a.current, now, exhaustedEngines(now));
+    engineOutages.trialStarted(a.id, engine, now, () => hasPending() && !switchingHeld(a.id) && !isQuotaBlocked());
     const verdict = firstTurnWatch.check(a.id, {
       sessionAtMs: session.atMs,
       activityAt: tokens > 0 ? modelActivityAt(a.id, tokens, now) : 0,
       nowMs: now,
       isBoss: false,
       // Read only at the window.
-      get pending() { return (noProgressPendingWork(a.id, tasks ??= tasksOf(hive.tasks()), hive.inbox(a.id), unityBroker.waitingCardIds(a.id))?.taskIds.length ?? 0) > 0; },
+      get pending() { return hasPending(); },
       get switchPending() { return switchingHeld(a.id); },
-      get quotaBlocked() { return quotaBlockedFor(a.id, a.current, now, exhaustedEngines(now)); }
+      get quotaBlocked() { return isQuotaBlocked(); }
     });
     if (verdict === 'answered') { if (engine) engineOutages.answered(engine, now); continue; }
     if (verdict !== 'failed') continue;
@@ -145,6 +165,7 @@ export function checkFirstTurns(live: readonly LimitAgentView[], now: number): v
       const other = engineFor(w.entry.provider, w.entry.model);
       return other !== engine && !engineOutages.blocks(a.id, other, now);
     });
+    saveFirstTurnEvidence(a.id, engine, reason, now);
     if (elsewhere) { engineFailed(a.id, engine, reason, now); continue; }
     if (engine) engineOutages.workerFailed(a.id, engine, reason, now);
     hive.appendLog({ kind: 'first-turn-failed', agentId: a.id, engine, restart: false, why: 'every other engine on its walk is held' } as never);
@@ -419,7 +440,7 @@ export async function limitBeat(): Promise<void> {
     if (inbox && (existsSync(join(inbox, `${id}.json`)) || existsSync(join(inbox, '.done', `${id}.json`)))) {
       agyRefusals.markNotified(r); continue;
     }
-    hive.send({ id, to: 'boss', act: 'inform', digest: true, subject: `Quota refusal: ${r.agentId}`,
+    hive.send({ id, to: 'boss', act: 'inform', digest: true, bossKind: 'quota-refusal', subject: `Quota refusal: ${r.agentId}`,
       body: `${r.agentId}: antigravity/${r.model} refused work (${r.errorId}); resets ${agentStamp(hitUntil(r))}. Source: ${r.source}; first seen ${agentStamp(r.seenAtMs)}; switch pending: ${pendingSwitches.has(r.agentId)}.`,
       requires_reply: false }, 'harness');
     agyRefusals.markNotified(r);
@@ -437,7 +458,7 @@ export async function limitBeat(): Promise<void> {
       const workActivity = Math.max(lastWorkAt(a.id), modelActivityAt(a.id, usage ? usage.input + usage.output + usage.cacheRead + usage.cacheCreation : 0, now));
       // session.atMs gives a fresh normal session a startup window while ok, but must not reset an active stall episode after restart.
       const activity = stallLadder.state(a.id) === 'ok' ? Math.max(workActivity, session?.atMs ?? 0) : workActivity;
-      const found = paused ? null : noProgressPendingWork(a.id, beatTasks ??= tasksOf(hive.tasks()), hive.inbox(a.id), unityBroker.waitingCardIds(a.id));
+      const found = paused ? null : noProgressPendingWork(a.id, beatTasks ??= tasksOf(hive.tasks()), hive.inbox(a.id), unityBroker.waitingCardIds(a.id), campHeldCardIds(a.id, beatTasks, hive, checkpointRestarts.has(a.id)));
       // A card set the Boss was told is stuck gets no rungs until it changes or the Boss acts (card 2401).
       const pending = found && ladderPendingAfterHold(found, stuckEscalator.holds(a.id, openCards(a.id, beatTasks as unknown as NudgeCard[])));
       const pendingKey = pending ? [...pending.taskIds, ...pending.messageIds].join(',') : '';
@@ -452,7 +473,7 @@ export async function limitBeat(): Promise<void> {
         quietWaitTold.set(a.id, waitKey);
         const name = reg.agents[a.id]?.name ?? a.id;
         hive.appendLog({ kind: 'stall-quiet-waiting', agentId: a.id, cards: pending.taskIds, messages: pending.messageIds });
-        hive.send({ to: 'boss', act: 'inform', subject: `${name} answered its nudge with no work: its cards wait on something`, body: `${name} (${a.id}) ran a turn after the stall nudge and changed nothing on ${pending.taskIds.join(', ') || 'its mail'}. Camp stops nudging it for these until they change. Tell it to park each card with waitingOn (restart, card or date), hold it with dependsOn or an ask, answer it, or reassign it.`, requires_reply: false }, 'harness');
+        hive.send({ to: 'boss', act: 'inform', bossKind: 'nudge-no-work', subject: `${name} answered its nudge with no work: its cards wait on something`, body: `${name} (${a.id}) ran a turn after the stall nudge and changed nothing on ${pending.taskIds.join(', ') || 'its mail'}. Camp stops nudging it for these until they change. Tell it to park each card with waitingOn (restart, card or date), hold it with dependsOn or an ask, answer it, or reassign it.`, requires_reply: false }, 'harness');
       }
       const quotaBlocked = (): boolean => noProgressQuotaBlocked(sdkEnrolled(), quotaBlockedFor(a.id, a.current, now, exhaustedEngines(now)));
       yield {
@@ -509,7 +530,7 @@ export async function limitBeat(): Promise<void> {
     }
   }
     checkFirstTurns(live, now);
-  runStallLadderBeat(noProgressWatch, stallLadder, now, stallRows());
+  runStallLadderBeat(noProgressWatch, stallLadder, now, stallRows(), { held: turnsHeld });
   limitLockNotices.keepOnly(limitWaits.keys());
 }
 

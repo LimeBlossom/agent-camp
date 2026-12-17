@@ -307,6 +307,7 @@ export class MemoryManager {
         this.scopeReady = true;
       }
       for (const id of ids) {
+        if (this.mineStopped) break; // stop() ran mid-pass: spawn nothing more
         const agentDir = join(agentsDir, id);
         const mem = join(agentDir, 'memory.md');
         if (!existsSync(mem)) continue;
@@ -316,7 +317,7 @@ export class MemoryManager {
         await this.mineAgent(agentDir, join(home, 'palace-stage', id), id); // one writer at a time
       }
       const nowMs = Date.now();
-      if (compactIntervalElapsed(nowMs, this.lastCompactMs) && !this.mempalaceLive()) {
+      if (!this.mineStopped && compactIntervalElapsed(nowMs, this.lastCompactMs) && !this.mempalaceLive()) {
         this.lastCompactMs = nowMs; // this run's retry gate; the cross-launch record is written on success
         await compactPalaceIfDue(home, nowMs, undefined, (c) => this.children.track(c)); // child process: keeps the main thread free
       }
@@ -375,7 +376,7 @@ export class MemoryManager {
   private mineAgent(agentDir: string, stageDir: string, id: string): Promise<void> {
     return new Promise((resolve) => {
       const bin = this.bin();
-      if (!bin) { resolve(); return; }
+      if (!bin || this.mineStopped) { this.lastMined.delete(id); resolve(); return; }
       try { stageNoteFiles(agentDir, stageDir); }
       catch (e) {
         console.error(`[memory] staging ${id} failed: ${e instanceof Error ? e.message : e}`);

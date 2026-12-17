@@ -369,6 +369,8 @@ function bundledStartPromptText(w: StartWork): string {
 export interface DormancyCandidate {
   isGod?: boolean;
   isAssistant?: boolean;
+  /** Pichu: a standing agent, never archived for being off the roster. */
+  isDispatcher?: boolean;
   archived?: boolean;
   dormant?: boolean;
 }
@@ -399,7 +401,7 @@ export function planDormancy(
   for (const [id, a] of Object.entries(agents)) {
     if (!a || id === opts.godId || a.isGod || opts.liveIds.has(id)) continue;
     if (opts.boot) {
-      if (!a.isAssistant && (opts.rosterIds.has(id) || opts.heldIds?.has(id))) {
+      if (!a.isAssistant && (a.isDispatcher || opts.rosterIds.has(id) || opts.heldIds?.has(id))) {
         if (!a.dormant || a.archived) dormant.push(id);
       } else if (!a.archived || a.dormant) {
         archived.push(id);
@@ -408,7 +410,7 @@ export function planDormancy(
     }
     if (a.isAssistant) continue;
     if (a.archived && !a.dormant && opts.restorableIds.has(id)) dormant.push(id);
-    else if (a.dormant && !opts.rosterIds.has(id) && !opts.heldIds?.has(id)) archived.push(id);
+    else if (a.dormant && !a.isDispatcher && !opts.rosterIds.has(id) && !opts.heldIds?.has(id)) archived.push(id);
   }
   return { dormant, archived };
 }

@@ -9,6 +9,18 @@ import { isComposingKey, type ComposingKeyEvent } from './imeGuard';
  * Lime's pick (11-21). Free in Cinnamon and Unity. No Super combo can be the default:
  * Cinnamon's menu binds the bare Super key, which swallows every Super combo before a global grab.
  */
+/** What the snip dialog's priority dropdown offers. 'boss' (Boss Decides) is the default: the card is filed unprioritised and the inform asks the dispatcher to set one. */
+export const SNIP_PRIORITY_CHOICES = ['boss', 'high', 'medium', 'low'] as const;
+export type SnipPriorityChoice = typeof SNIP_PRIORITY_CHOICES[number];
+export const DEFAULT_SNIP_PRIORITY_CHOICE: SnipPriorityChoice = 'boss';
+/** English fallback labels for the dropdown options. */
+export const SNIP_PRIORITY_LABELS: Record<SnipPriorityChoice, string> = { boss: 'Boss Decides', high: 'High', medium: 'Medium', low: 'Low' };
+export type SnipSetPriority = Exclude<SnipPriorityChoice, 'boss'>;
+/** The priority Lime set in the dialog, or undefined for Boss Decides (and for anything unrecognised). */
+export function snipSetPriority(choice: unknown): SnipSetPriority | undefined {
+  return choice === 'high' || choice === 'medium' || choice === 'low' ? choice : undefined;
+}
+
 export const DEFAULT_SNIP_HOTKEY = 'Shift+F12';
 
 /** Earlier defaults the desktop kills, rewritten to the current one only where it does (migratedSnipHotkey). */

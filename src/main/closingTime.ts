@@ -23,6 +23,7 @@
  *
  * Runs in the Electron main process.
  */
+import { heldCards } from '../shared/settleHandoff';
 import type { WebContents } from 'electron';
 import type { HiveManager, HiveMessage } from './hive';
 import type { ControlRegistry } from './control';
@@ -231,7 +232,7 @@ export class ClosingTimeController {
   private doingCards(id: string): number {
     try {
       const tasks = (this.hive.tasks?.() as { tasks?: Array<Record<string, unknown>> } | null)?.tasks ?? [];
-      return tasks.filter((t) => t?.assignee === id && t.status === 'doing' && !isBacklogged(t)).length;
+      return heldCards(id, tasks).length;
     } catch { return 0; }
   }
 
