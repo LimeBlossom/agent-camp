@@ -59,6 +59,13 @@ export function submoduleDropBlockers(wt: string, paths: string[], run: GitRun =
   return why;
 }
 
+/** Removes the linked worktree `wt` of `repo` whatever it holds. The caller has archived its work as a ref in
+ *  `repo` and checked its submodules, so --force loses nothing. */
+export function removeArchivedWorktree(repo: string, wt: string, run: GitRun = spawnGit): { ok: true } | { ok: false; error: string } {
+  const forced = run(repo, ['worktree', 'remove', '--force', wt]);
+  return forced.status === 0 ? { ok: true } : { ok: false, error: (forced.stderr || forced.stdout).trim() };
+}
+
 /** Removes the linked worktree `wt` of `repo`; the caller has already checked it is merged,
  *  clean and not in use. A plain `git worktree remove` first; when git refuses a worktree with
  *  submodules, the submodules are checked and then the removal is forced. A tree whose only changes

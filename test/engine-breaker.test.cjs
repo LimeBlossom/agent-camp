@@ -93,7 +93,7 @@ test('picker: after tepig fails a no-output agy start, the next pick for tepig a
   let now = T0;
   const tiers = { top: [], strong: [], medium: [
     { provider: 'antigravity', model: 'gemini-4-hydrogen-medium' },
-    { provider: 'claude', model: 'claude-sonnet-5-5' }
+    { provider: 'claude', model: 'claude-sonnet-5-6' }
   ], light: [] };
   const held = (id, e) => o.blocks(id, engineFor(e.provider, e.model), now);
   const picker = createAgentPicker({
@@ -113,8 +113,8 @@ test('picker: after tepig fails a no-output agy start, the next pick for tepig a
   picker.forget('tepig');
   o.workerFailed('tepig', 'agy', 'no model output', now);
   now += 8 * MIN;
-  assert.equal(choose('tepig'), 'claude/claude-sonnet-5-5');
-  assert.equal(choose('grookey'), 'claude/claude-sonnet-5-5');
+  assert.equal(choose('tepig'), 'claude/claude-sonnet-5-6');
+  assert.equal(choose('grookey'), 'claude/claude-sonnet-5-6');
 });
 
 test('workers failing together share one cooldown; it does not escalate per worker', () => {

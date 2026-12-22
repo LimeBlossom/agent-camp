@@ -85,6 +85,16 @@ export class CostLedgerTotals {
     return new Map(this.totals);
   }
 
+  /** Every session's lifetime usd (card 615: a card's spend is its sessions'). Same fold as all(), keyed by session. */
+  bySession(): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const [key, s] of this.seg) {
+      const sid = key.slice(key.indexOf('\t') + 1);
+      out.set(sid, (out.get(sid) ?? 0) + s.committed + s.peak);
+    }
+    return out;
+  }
+
   /** Has at least one full pass completed? */
   get ready(): boolean {
     return this.warm;
@@ -200,6 +210,12 @@ export class CostLedgerTotals {
  * One-shot fold of a ledger already in memory. Used by tests and by any caller
  * that wants the number without holding an incremental reader.
  */
+export function lifetimeUsdBySessionFromLedger(text: string): Map<string, number> {
+  const t = new CostLedgerTotals();
+  (t as unknown as { consume(b: Buffer): void }).consume(Buffer.from(text.endsWith('\n') ? text : `${text}\n`));
+  return t.bySession();
+}
+
 export function lifetimeUsdFromLedger(text: string): Map<string, number> {
   const t = new CostLedgerTotals();
   // Reuse the exact same fold path so the two can never disagree.

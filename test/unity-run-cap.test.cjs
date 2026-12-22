@@ -206,7 +206,7 @@ test('a queued preflight request keeps the cooldown; a claimed one does not', li
   assert.equal(ok.result.ok, true);
 });
 
-test('malformed, stale or non-file request entries do not count as waiting', linuxOnly, async (t) => {
+test('malformed or non-file request entries do not count as waiting', linuxOnly, async (t) => {
   const h = harness(t);
   h.letGo();
   assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).result.ok, true);
@@ -215,14 +215,26 @@ test('malformed, stale or non-file request entries do not count as waiting', lin
   fs.mkdirSync(path.join(pre, 'dir.json'), { recursive: true });
   fs.writeFileSync(path.join(pre, 'bad.json'), '{not json');
   fs.writeFileSync(path.join(pre, 'arr.json'), '[]');
-  const old = path.join(pre, 'old.json');
+  const reqDir = path.join(h.hive, 'agents', 'a2', 'unity-requests');
+  fs.mkdirSync(reqDir, { recursive: true });
+  fs.writeFileSync(path.join(reqDir, 'bad.json'), '');
+  const ok = await h.broker.handle('a1', h.request('a1', h.projects[1]));
+  assert.equal(ok.result.ok, true);
+});
+
+test('a valid request queued over an hour still counts as waiting', linuxOnly, async (t) => {
+  const h = harness(t);
+  h.letGo();
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[0]))).result.ok, true);
+  h.clock.now += 10_000;
+  const reqDir = path.join(h.hive, 'agents', 'a2', 'unity-requests');
+  fs.mkdirSync(reqDir, { recursive: true });
+  const old = path.join(reqDir, 'old.json');
   fs.writeFileSync(old, '{}');
   const past = (h.clock.now - 2 * 60 * 60 * 1000) / 1000; // seconds, as the fake disk takes them
   fs.utimesSync(old, past, past);
-  fs.mkdirSync(path.join(h.hive, 'agents', 'a2', 'unity-requests'), { recursive: true });
-  fs.writeFileSync(path.join(h.hive, 'agents', 'a2', 'unity-requests', 'bad.json'), '');
-  const ok = await h.broker.handle('a1', h.request('a1', h.projects[1]));
-  assert.equal(ok.result.ok, true);
+  const r = await h.broker.handle('a1', h.request('a1', h.projects[1]));
+  assert.equal(r.status, 'deferred');
 });
 
 test('another agent whose only request is claimed into .running/ is not waiting, so the cooldown is skipped', linuxOnly, async (t) => {
@@ -346,4 +358,40 @@ test('unityMaxConcurrent and unityAgentCooldownSec reach the broker from the liv
   const deps = unityBrokerConfigDeps(() => ({ unityMaxConcurrent: 3, unityAgentCooldownSec: 120 }));
   assert.equal(deps.maxConcurrent(), 3);
   assert.equal(deps.agentCooldownSec(), 120);
+});
+
+// Two queued requests had their whole projects re-scanned on every 1.5 s tick, which blocked the hive process, and
+// with it every agent terminal's keystrokes, 22% of the time (stall rows, 2026-12-21).
+const QUEUED_TICKS = 20;
+
+test('a request waiting for a slot is never scanned', linuxOnly, async (t) => {
+  const scans = [];
+  const h = harness(t, { maxConcurrent: () => 0, gitignoredAssets: (p) => { scans.push(p); return null; } });
+  const queued = h.request('a1', h.projects[0]);
+  const preflight = path.join(h.hive, 'unity-preflight', 'requests', 'p1.json');
+  fs.mkdirSync(path.dirname(preflight), { recursive: true });
+  fs.writeFileSync(preflight, JSON.stringify({ project: h.projects[1], args: ['-quit'] }));
+  for (let i = 0; i < QUEUED_TICKS; i++) await h.broker.tick();
+  assert.equal(fs.existsSync(queued) && fs.existsSync(preflight), true, 'both requests stay queued');
+  assert.deepEqual(scans, []);
+});
+
+test('a request waiting on another run\'s asset source is scanned once, then runs when that run ends', linuxOnly, async (t) => {
+  const scans = [];
+  const h = harness(t, { agentCooldownSec: () => 0, gitignoredAssets: (p) => { scans.push(p); return p === h.projects[1] ? { source: h.projects[0], folders: ['Assets/Pack'] } : null; } });
+  fs.mkdirSync(path.join(h.projects[0], 'Assets', 'Pack'), { recursive: true });
+  fs.writeFileSync(path.join(h.projects[0], 'Assets', 'Pack', 'a.png'), 'png');
+  const first = h.broker.handle('a1', h.request('a1', h.projects[0]));
+  const f2 = h.request('a2', h.projects[1]);
+  scans.length = 0;
+  for (let i = 0; i < QUEUED_TICKS; i++) {
+    const r = await h.broker.handle('a2', f2);
+    assert.equal(r.status, 'deferred');
+    assert.match(r.reason, /gitignored asset source|holds/);
+  }
+  assert.deepEqual(scans, [h.projects[1]], 'one scan found the wait; later ticks only re-ask it');
+  h.letGo();
+  await first;
+  const again = await h.broker.handle('a2', f2);
+  assert.equal(again.status, 'done', JSON.stringify(again));
 });

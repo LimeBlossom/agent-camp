@@ -52,6 +52,8 @@ test('a hive not given the user home never writes the per-user agy or grok hooks
 test('the hive given the user home writes agy hooks whose commands all exist', async (t) => {
   const { home, hive } = fixture(t);
   hive.setUserConfigHome(home);
+  fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({ mcpServers: { camp: { command: 'node', args: ['s.js'] } } }));
   await hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'antigravity', cwd: home });
   hive.installAgyHooks();
   for (const f of userFiles(home).slice(0, 2)) {

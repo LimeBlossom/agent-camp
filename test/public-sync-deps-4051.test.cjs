@@ -76,7 +76,7 @@ test('a public test that fails for its own reason still stops the sync, and no n
   assert.equal(built.ok, false, built.detail);
   assert.equal(built.kind, 'tests');
   // A red result carries no dir, so find the export under the scratch TMPDIR that buildIn gave mkdtempSync.
-  const exports = fs.readdirSync(f.scratch).filter((n) => n.startsWith('public-sync-')).map((n) => path.join(f.scratch, n, 'export')).filter((d) => fs.existsSync(d));
+  const exports = fs.readdirSync(f.scratch).filter((n) => n.startsWith('camp-tmp-public-sync-')).map((n) => path.join(f.scratch, n, 'export')).filter((d) => fs.existsSync(d));
   assert.equal(exports.length, 1, 'the red run left exactly one export dir to inspect');
   const link = path.join(exports[0], 'node_modules');
   // require.resolve gives the real path; the export has no node_modules of its own, so a resolve at all means the link was there.

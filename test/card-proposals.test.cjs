@@ -12,6 +12,8 @@ const {
   CARD_PROPOSALS_DIR,
   PROPOSE_MCP_TOOLS,
   writeProposal,
+  reviseProposal,
+  getProposeMcpTools,
   drainProposals,
   handleProposeMcpCall
 } = loadTs('src/main/cardProposals.ts');
@@ -353,4 +355,133 @@ test('a fromProposal create never sets backloggedAt: a shelve on it without a Li
     assert.equal(plan.ok, false);
     assert.match(plan.reason, /only Lime shelves/);
   } finally { rmTree(dir); }
+});
+
+const queuedNames = (hiveRoot) => fs.readdirSync(path.join(hiveRoot, CARD_PROPOSALS_DIR)).filter((f) => !f.startsWith('.'));
+
+test('reviseProposal rewrites a queued proposal in place, and the Boss is mailed the revised text once', () => {
+  const { dir, hiveRoot } = tmpHive();
+  try {
+    fs.mkdirSync(hiveRoot, { recursive: true });
+    const made = writeProposal(hiveRoot, { ...valid, priority: 'high' }, '/src/a', new Date('2026-12-19T08:00:00Z'));
+    const res = reviseProposal(hiveRoot, { proposal: made.path, description: 'Edits need a restart today. The Fall line is gone.' }, new Date('2026-12-19T09:00:00Z'));
+    assert.equal(res.ok, true);
+    assert.equal(res.path, made.path, 'the file keeps its name, so its place in the queue');
+    const saved = JSON.parse(fs.readFileSync(made.path, 'utf8'));
+    assert.equal(saved.description, 'Edits need a restart today. The Fall line is gone.');
+    assert.equal(saved.title, valid.title);
+    assert.equal(saved.project, 'PokeCamp');
+    assert.equal(saved.priority, 'high');
+    assert.equal(saved.source, '/src/a');
+    assert.equal(saved.proposedAt, '2026-12-19T08:00:00.000Z');
+    assert.equal(saved.revisedAt, '2026-12-19T09:00:00.000Z');
+    assert.deepEqual(queuedNames(hiveRoot), [path.basename(made.path)], 'no working file is left beside it');
+    const sent = [];
+    assert.equal(drainProposals(hiveRoot, (m) => sent.push(m)), 1);
+    assert.match(sent[0].body, /The Fall line is gone/);
+  } finally { rmTree(dir); }
+});
+
+test('reviseProposal takes the bare file name and changes title, project and priority', () => {
+  const { dir, hiveRoot } = tmpHive();
+  try {
+    fs.mkdirSync(hiveRoot, { recursive: true });
+    const made = writeProposal(hiveRoot, { ...valid, priority: 'high' }, '/src/a');
+    const res = reviseProposal(hiveRoot, { proposal: path.basename(made.path), title: 'Reload hooks live', project: 'WWR', priority: 'low' });
+    assert.equal(res.ok, true);
+    const saved = JSON.parse(fs.readFileSync(made.path, 'utf8'));
+    assert.deepEqual([saved.title, saved.project, saved.priority, saved.description], ['Reload hooks live', 'WWR', 'low', valid.description]);
+  } finally { rmTree(dir); }
+});
+
+test('reviseProposal refuses a proposal the Boss already has and leaves the sent copy alone', () => {
+  const { dir, hiveRoot } = tmpHive();
+  try {
+    fs.mkdirSync(hiveRoot, { recursive: true });
+    const made = writeProposal(hiveRoot, valid, '/src/a');
+    drainProposals(hiveRoot, () => {});
+    const sentCopy = path.join(hiveRoot, CARD_PROPOSALS_DIR, '.done', path.basename(made.path));
+    const before = fs.readFileSync(sentCopy, 'utf8');
+    const res = reviseProposal(hiveRoot, { proposal: made.path, description: 'too late' });
+    assert.equal(res.ok, false);
+    assert.match(res.error, /already/i);
+    assert.match(res.error, /propose_card/);
+    assert.equal(fs.readFileSync(sentCopy, 'utf8'), before);
+    assert.deepEqual(queuedNames(hiveRoot), []);
+  } finally { rmTree(dir); }
+});
+
+test('reviseProposal refuses a bad change and leaves the queued proposal as it was', () => {
+  const { dir, hiveRoot } = tmpHive();
+  try {
+    fs.mkdirSync(hiveRoot, { recursive: true });
+    const made = writeProposal(hiveRoot, valid, '/src/a');
+    const before = fs.readFileSync(made.path, 'utf8');
+    const name = path.basename(made.path);
+    assert.match(reviseProposal(hiveRoot, { proposal: name }).error, /at least one/i);
+    assert.match(reviseProposal(hiveRoot, { proposal: name, title: ' ' }).error, /title/i);
+    assert.match(reviseProposal(hiveRoot, { proposal: name, description: '' }).error, /description/i);
+    assert.match(reviseProposal(hiveRoot, { proposal: name, project: 'Nope' }).error, /project/i);
+    assert.match(reviseProposal(hiveRoot, { description: 'x' }).error, /proposal/i);
+    assert.equal(fs.readFileSync(made.path, 'utf8'), before);
+    assert.deepEqual(queuedNames(hiveRoot), [name]);
+  } finally { rmTree(dir); }
+});
+
+test('reviseProposal only reaches files in card-proposals: a path elsewhere in the hive is not touched', () => {
+  const { dir, hiveRoot } = tmpHive();
+  try {
+    fs.mkdirSync(path.join(hiveRoot, CARD_PROPOSALS_DIR), { recursive: true });
+    const ledger = path.join(hiveRoot, 'tasks.json');
+    fs.writeFileSync(ledger, '{"tasks":[]}');
+    const res = reviseProposal(hiveRoot, { proposal: ledger, title: 'x' });
+    assert.equal(res.ok, false);
+    assert.match(res.error, /no queued proposal/i);
+    assert.equal(fs.readFileSync(ledger, 'utf8'), '{"tasks":[]}');
+    assert.match(reviseProposal(hiveRoot, { proposal: '.done', title: 'x' }).error, /proposal/i);
+  } finally { rmTree(dir); }
+});
+
+test('reviseProposal puts an unreadable queued file back for the drain to set aside', () => {
+  const { dir, hiveRoot } = tmpHive();
+  try {
+    const pdir = path.join(hiveRoot, CARD_PROPOSALS_DIR);
+    fs.mkdirSync(pdir, { recursive: true });
+    fs.writeFileSync(path.join(pdir, 'broken.json'), '{not json');
+    assert.equal(reviseProposal(hiveRoot, { proposal: 'broken.json', title: 'x' }).ok, false);
+    assert.deepEqual(queuedNames(hiveRoot), ['broken.json']);
+  } finally { rmTree(dir); }
+});
+
+test('revise_proposal is a camp-propose tool whose project enum follows the hive, and the call revises the file', () => {
+  const { dir, hiveRoot } = tmpHive();
+  try {
+    fs.mkdirSync(hiveRoot, { recursive: true });
+    const tool = getProposeMcpTools(hiveRoot).find((t) => t.name === 'revise_proposal');
+    assert.deepEqual(tool.inputSchema.required, ['proposal']);
+    assert.deepEqual(tool.inputSchema.properties.project.enum, getProposeMcpTools(hiveRoot).find((t) => t.name === 'propose_card').inputSchema.properties.project.enum);
+    assert.equal(tool.inputSchema.properties.when, undefined);
+    const made = writeProposal(hiveRoot, valid, '/src/a');
+    const out = handleProposeMcpCall('revise_proposal', { proposal: made.path, title: 'Reload hooks live' }, { hiveRoot, cwd: '/src/a' });
+    assert.notEqual(out.isError, true);
+    assert.match(out.content[0].text, /Revised/);
+    assert.equal(JSON.parse(fs.readFileSync(made.path, 'utf8')).title, 'Reload hooks live');
+    const late = handleProposeMcpCall('revise_proposal', { proposal: 'nope.json', title: 'x' }, { hiveRoot, cwd: '/src/a' });
+    assert.equal(late.isError, true);
+  } finally { rmTree(dir); }
+});
+
+test('reviseProposal picks up a proposal a dead revise left held', () => {
+  const { dir, hiveRoot } = tmpHive();
+  try {
+    fs.mkdirSync(hiveRoot, { recursive: true });
+    const file = writeProposal(hiveRoot, valid, '/tmp/x').path;
+    fs.renameSync(file, file + '.revising');
+    const r = reviseProposal(hiveRoot, { proposal: file, description: 'new text' });
+    assert.equal(r.ok, true, r.error);
+    assert.deepEqual(queuedNames(hiveRoot), [path.basename(file)]);
+    assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).description, 'new text');
+  } finally {
+    rmTree(dir);
+  }
 });

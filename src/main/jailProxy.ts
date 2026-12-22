@@ -368,6 +368,13 @@ export class JailProxyRegistry {
     return this.start(id, { ptyId, sock, provider, netDir, loopbackPorts, localOnly }, startFn, { keepEntryOnFail: true });
   }
 
+  /** Restarts every registered proxy bound to one of these sockets (the host dropped them with a dead child). */
+  async restartBySocks(socks: readonly string[], startFn: (id: string, cfg: JailProxyConfig) => Promise<JailProxyHandle>): Promise<string[]> {
+    const ids = [...this.entries].filter(([, e]) => socks.includes(e.sock)).map(([id]) => id);
+    await Promise.all(ids.map((id) => this.restart(id, (cfg) => startFn(id, cfg))));
+    return ids;
+  }
+
   /** Only the PTY that started the proxy stops it, so a late exit of a replaced PTY
    *  never cuts off its successor's network. */
   stop(id: string, ptyId: string): void {

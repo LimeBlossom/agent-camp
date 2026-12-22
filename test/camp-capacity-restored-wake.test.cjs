@@ -532,6 +532,15 @@ function createLimitBeatHarness(overrides = {}) {
     idleStallNudged: new Map(),
     ladderNudges: new Map(),
     quietWaitTold: new Map(),
+    quietHolds: new Map(),
+    quietHoldStep: loadTs('src/main/stallLadder.ts').quietHoldStep,
+    runQuietBeat: loadTs('src/main/stallLadder.ts').runQuietBeat,
+    quietHoldEscalated: loadTs('src/main/stallLadder.ts').quietHoldEscalated,
+    sweepQuietHolds: loadTs('src/main/stallLadder.ts').sweepQuietHolds,
+    readQuietHolds: () => new Map(),
+    writeQuietHolds: () => {},
+    QUIET_HOLDS_FILE: 'quiet-holds.json',
+    quietHeldBody: loadTs('src/main/stallLadder.ts').quietHeldBody,
     cardSetKey: loadTs('src/main/todoNudge.ts').cardSetKey,
     answeredWithoutWork: loadTs('src/main/stallLadder.ts').answeredWithoutWork,
     agentAtRest: () => false,
@@ -542,6 +551,8 @@ function createLimitBeatHarness(overrides = {}) {
     campHeldCardIds,
     ladderPendingAfterHold: loadTs('src/main/stuckEscalation.ts').ladderPendingAfterHold,
     stuckEscalator: { holds: () => false },
+    ladderWorkForSession: loadTs('src/main/stallLadder.ts').ladderWorkForSession,
+    todoNudger: { nudgeCards: (_id, cards) => [...cards], quietMs: () => null },
     openCards: loadTs('src/main/todoNudge.ts').openCards,
     unityBroker: { waitingCardIds: () => new Set() },
     telemetry: { snapshot: () => ({ usage: [] }) },
@@ -592,7 +603,7 @@ function createLimitBeatHarness(overrides = {}) {
 test('live limit beat holds hard work through repeated spent samples and releases it when Sol returns', async () => {
   const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
   const sol = { provider: 'codex', model: 'gpt-6.2-sol' };
-  const sonnet = { provider: 'claude', model: 'claude-sonnet-5-5' };
+  const sonnet = { provider: 'claude', model: 'claude-sonnet-5-6' };
   const now = 1_700_000_060_000;
   const h = createLimitBeatHarness({
     now,
@@ -633,7 +644,7 @@ test('live limit beat holds hard work through repeated spent samples and release
 test('dormant hard work publishes one hold with an empty walk and releases it when an eligible model appears', async () => {
   const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
   const sol = { provider: 'codex', model: 'gpt-6.2-sol' };
-  const sonnet = { provider: 'claude', model: 'claude-sonnet-5-5' };
+  const sonnet = { provider: 'claude', model: 'claude-sonnet-5-6' };
   const now = 1_700_000_060_000;
   let strong = [];
   const h = createLimitBeatHarness({
@@ -666,7 +677,7 @@ test('dormant hard work publishes one hold with an empty walk and releases it wh
 test('a dormant Medium worker can leave its Claude limit hold when Sol has room', async () => {
   const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
   const sol = { provider: 'codex', model: 'gpt-6.2-sol' };
-  const sonnet = { provider: 'claude', model: 'claude-sonnet-5-5' };
+  const sonnet = { provider: 'claude', model: 'claude-sonnet-5-6' };
   const haiku = { provider: 'claude', model: 'claude-haiku-4-5' };
   const now = 1_700_000_060_000;
   let strong = [];
@@ -933,7 +944,7 @@ test('agy trust backstop: refusedEntry refuses agy only for the failed worker an
 test('limitBeat clears a pending switch whose agent has no PTY, with its checkpoint restart', async () => {
   const now = 1_700_000_060_000;
   const h = createLimitBeatHarness({ now, roster: { live: [], dormant: [] } });
-  h.pendingSwitches.set('ghost', { toEntry: { provider: 'claude', model: 'claude-sonnet-5-5' }, proposedAt: now });
+  h.pendingSwitches.set('ghost', { toEntry: { provider: 'claude', model: 'claude-sonnet-5-6' }, proposedAt: now });
   h.checkpointRestarts.set('ghost', 1);
   await h.limitBeat();
   assert.equal(h.pendingSwitches.has('ghost'), false);

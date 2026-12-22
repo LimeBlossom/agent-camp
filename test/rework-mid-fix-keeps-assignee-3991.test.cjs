@@ -12,6 +12,7 @@
  * harness is restarting on it (the 3437 requeue landed 3.5 s after the rework, during a restart).
  */
 
+const { handledDones } = require('../test-support/done-mail.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -93,7 +94,7 @@ test('the worker\'s done after a kept send-back is accepted, not refused as some
   await f.send('w1', { to: 'god-1', act: 'done', subject: 'c done', body: 'fixed.', cardId: 'c' });
   const refused = (await f.logRows()).filter((r) => /refused/.test(String(r.kind)) && r.from === 'w1');
   assert.deepEqual(refused, [], 'w1\'s done is not refused');
-  assert.ok(f.hive.inbox('god-1').some((m) => m.act === 'done' && m.cardId === 'c'), 'the Boss gets w1\'s done');
+  assert.ok(handledDones(f.hive).some((m) => m.act === 'done' && m.cardId === 'c'), 'the Boss gets w1\'s done');
 });
 
 test('a send-back after the done (review requested) still returns the pool card to the pool (card 2409)', async (t) => {

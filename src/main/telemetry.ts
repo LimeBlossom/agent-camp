@@ -47,7 +47,7 @@ export interface AgentUsageSample {
   output: number;
   cacheRead: number;
   cacheCreation: number;
-  /** Normalized model id (`claude-opus-5-5`, no `[1m]` suffix). */
+  /** Normalized model id (`claude-opus-5-6`, no `[1m]` suffix). */
   model: string;
   usd: number;
 }

@@ -119,7 +119,7 @@ test('credits-card-runner.mjs runs with isolated HOME + CLAUDE_CONFIG_DIR and ze
     brief: 'Prior context here.',
     cwd: work,
     mode: 'readonly',
-    model: 'claude-sonnet-5-5',
+    model: 'claude-sonnet-5-6',
     maxBudgetUsd: 1.0,
     maxTurns: 25
   }, sdkDir, {
@@ -134,7 +134,7 @@ test('credits-card-runner.mjs runs with isolated HOME + CLAUDE_CONFIG_DIR and ze
 
   assert.equal(res.status, 0, `expected exit 0, got ${res.status} (signal ${res.signal}): ${res.stdout}\n${res.stderr}`);
   const captured = JSON.parse(fs.readFileSync(captureFile, 'utf8'));
-  assert.equal(captured.model, 'claude-sonnet-5-5');
+  assert.equal(captured.model, 'claude-sonnet-5-6');
   assert.equal(captured.cwd, work);
   assert.equal(captured.maxBudgetUsd, 1.0);
   assert.equal(captured.maxTurns, 25);
@@ -168,7 +168,7 @@ test('credits-card-runner.mjs runs with isolated HOME + CLAUDE_CONFIG_DIR and ze
   assert.equal(usage.route, 'agent-sdk-card-runner');
   assert.equal(usage.cardId, 'card-1');
   assert.equal(usage.mode, 'readonly');
-  assert.equal(usage.model, 'claude-sonnet-5-5');
+  assert.equal(usage.model, 'claude-sonnet-5-6');
   assert.equal(usage.cost_usd, 0.25);
   assert.equal(usage.num_turns, 4);
 });
@@ -185,7 +185,7 @@ test('credits-card-runner.mjs edit mode enables edit tools and forbids git push 
     description: 'Update parser.',
     cwd: work,
     mode: 'edit',
-    model: 'claude-sonnet-5-5',
+    model: 'claude-sonnet-5-6',
     maxBudgetUsd: 1.5,
     maxTurns: 30
   }, sdkDir, { PATH: process.env.PATH, CAMP_CONSOLE_KEY: KEY });
@@ -270,7 +270,7 @@ test('validateCreditsCardRunRequest enforces defaults and rejects invalid mode, 
   assert.equal(ok.ok, true);
   assert.equal(ok.request.cardId, 'c1');
   assert.equal(ok.request.mode, 'readonly');
-  assert.equal(ok.request.model, 'claude-sonnet-5-5');
+  assert.equal(ok.request.model, 'claude-sonnet-5-6');
   assert.equal(ok.request.maxBudgetUsd, 1);
   assert.equal(ok.request.maxTurns, 40);
 
@@ -287,10 +287,10 @@ test('validateCreditsCardRunRequest enforces defaults and rejects invalid mode, 
 
   const form = mod.defaultCreditsCardFormState();
   assert.equal(form.mode, 'readonly');
-  assert.equal(form.model, 'claude-sonnet-5-5');
+  assert.equal(form.model, 'claude-sonnet-5-6');
   assert.equal(form.maxBudgetUsd, '1.00');
   assert.match(mod.formatCreditsCardStatus({
-    cardId: 'c1', state: 'completed', mode: 'readonly', model: 'claude-sonnet-5-5',
+    cardId: 'c1', state: 'completed', mode: 'readonly', model: 'claude-sonnet-5-6',
     maxBudgetUsd: 1, cwd: '/tmp', startedAt: 1, finishedAt: 2, costUsd: 0.1234, turns: 5
   }), /\$0\.12.*5 turn/i);
 });
@@ -363,7 +363,7 @@ test('CreditsCardRunner runs card via CreditsJobBroker, updates CreditsLedger, a
   const res = await runner.run({
     cardId: 'card-42',
     mode: 'readonly',
-    model: 'claude-sonnet-5-5',
+    model: 'claude-sonnet-5-6',
     maxBudgetUsd: 1.0,
     cwd: worktree
   });

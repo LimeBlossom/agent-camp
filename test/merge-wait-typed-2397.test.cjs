@@ -221,7 +221,7 @@ test('a worker done parks its card with typed review and the named waiting note'
   f.hive.routeOnce();
   const c = f.get('c1');
   assert.ok(c.review, 'typed review set');
-  assert.equal(c.notes, mergeNote.MERGE_WAIT_NOTE);
+  assert.ok(String(c.notes).startsWith(mergeNote.MERGE_WAIT_NOTE), 'the worker done summary follows in the notes (card 795)');
 });
 
 test('a merged card\'s waiting note is rewritten to the merge line (new note and old phrase alike)', async (t) => {

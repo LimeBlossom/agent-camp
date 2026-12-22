@@ -29,7 +29,33 @@ fs.mkdtemp = function (...args) {
 const promisesMkdtemp = fs.promises.mkdtemp;
 fs.promises.mkdtemp = async function (...args) { return track(await promisesMkdtemp.apply(this, args)); };
 
+// Every test file's process is tagged; tools/run-suite.cjs finds, kills and fails what a file left running (see orphan-guard.cjs).
+// The check cannot run here: a helper that exits when its parent does (an IPC child) is still alive until this process is gone.
+// node --test marks its file processes with NODE_TEST_CONTEXT; the runner itself and direct node runs are not guarded.
+const fileTag = process.env.NODE_TEST_CONTEXT && process.argv[1]
+  ? `${process.env.CAMP_TEST_RUN_ROOT || 'adhoc'}/${path.basename(process.argv[1])}#${process.pid}-${Math.random().toString(36).slice(2, 10)}`
+  : null;
+if (fileTag) process.env.CAMP_TEST_RUN = fileTag;
+// Each test file gets its own temp root (tracked above, so it is removed at exit or by the ledger), so one file's
+// tmp prune or sweep can never delete another file's dirs.
+const runTmp = os.tmpdir();
+const fileRoot = fileTag ? fs.mkdtempSync(path.join(runTmp, 'file-')) : null;
+if (fileRoot) process.env.TMPDIR = fileRoot;
+
 process.on('exit', () => {
+  // Anything made in the file root without mkdtemp (a plain mkdir under os.tmpdir()) is a leak: hand it to the run's folder so the leak check sees it.
+  if (fileRoot) {
+    try {
+      for (const name of fs.readdirSync(fileRoot)) {
+        const abs = path.join(fileRoot, name);
+        if (made.has(abs)) continue;
+        // A same-named leak from another file already sits in the run's folder: rename under a pid-unique name instead.
+        try { fs.renameSync(abs, path.join(runTmp, name)); } catch {
+          try { fs.renameSync(abs, path.join(runTmp, name + '-' + process.pid)); } catch { made.delete(fileRoot); /* keep the file root so the leak check still sees it */ }
+        }
+      }
+    } catch { /* nothing to hand over */ }
+  }
   for (const dir of made) {
     try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); } catch { /* the run's leak check reports what is left */ }
   }

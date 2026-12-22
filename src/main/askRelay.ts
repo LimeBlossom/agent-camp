@@ -11,6 +11,7 @@ import * as path from 'node:path';
 import { answerOpenAsks } from '../shared/taskLedger';
 import { approveAsked } from '../shared/approveAsked';
 import { classifyApproveAnswer, classifyAskAnswer } from './approvedMerge';
+import { isQuestionAnswer } from '../shared/askAnswerClass';
 import { readArchive } from '../shared/doneArchiveRead';
 
 export const ASK_ANSWERS_DIR = 'ask-answers';
@@ -189,10 +190,13 @@ export function applyAskAnswers(hiveRoot: string, deps: ApplyDeps): number {
       moveTo(dir, '.failed', f);
       continue;
     }
-    const answeredAt = new Date().toISOString();
-    // An untargeted answer settles identical open copies of the question; a targeted one answers only its entry.
-    const qa = answerOpenAsks(card.humanQA as QA[], open, { a: relay.answer, answeredAt, via: relay.via, relayedFrom: relay.source }, !relay.askedAt);
-    if (!deps.patchTask(relay.cardId, { humanQA: qa })) continue;
+    // A question is not an answer (card 656): the ask stays open and the router mails it to the Boss.
+    if (!isQuestionAnswer(open, relay.answer)) {
+      const answeredAt = new Date().toISOString();
+      // An untargeted answer settles identical open copies of the question; a targeted one answers only its entry.
+      const qa = answerOpenAsks(card.humanQA as QA[], open, { a: relay.answer, answeredAt, via: relay.via, relayedFrom: relay.source }, !relay.askedAt);
+      if (!deps.patchTask(relay.cardId, { humanQA: qa })) continue;
+    }
     moveTo(dir, '.done', f);
     deps.routeAnswer(relay.cardId, relay.q, relay.answer);
     applied++;

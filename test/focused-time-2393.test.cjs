@@ -77,12 +77,12 @@ test('a turn cut off by a stall or a new session ends at its last activity', () 
 test('a model switch mid-card opens a new segment', () => {
   const { backfillFocus } = focused();
   const rows = [
-    pick(0, 'A', 'claude/claude-sonnet-5-5'), spawn(0), hook(0, 'UserPromptSubmit'), hook(4, 'Stop'),
+    pick(0, 'A', 'claude/claude-sonnet-5-6'), spawn(0), hook(0, 'UserPromptSubmit'), hook(4, 'Stop'),
     pick(10, 'A', 'claude/claude-opus-5-5', { effort: 'high' }), spawn(10), hook(10, 'UserPromptSubmit'), hook(16, 'Stop')
   ];
   const f = backfillFocus(toText(rows), [card('A')], at(60)).A;
   assert.equal(f.segments.length, 2);
-  assert.deepEqual(f.segments.map((s) => [s.model, s.ms]), [['claude-sonnet-5-5', 4 * MIN], ['claude-opus-5-5', 6 * MIN]]);
+  assert.deepEqual(f.segments.map((s) => [s.model, s.ms]), [['claude-sonnet-5-6', 4 * MIN], ['claude-opus-5-5', 6 * MIN]]);
   assert.equal(f.segments[1].effort, 'high');
   assert.equal(f.segments[0].agent, W);
   assert.equal(f.totalMs, 10 * MIN);
@@ -139,7 +139,7 @@ test('adding a segment merges with the last one of the same kind and keeps the t
   f = addFocusSegment(f, seg('claude-opus-5-5', 2 * MIN));
   assert.equal(f.segments.length, 1);
   f = addFocusSegment(f, seg('claude-opus-5-5', 2 * MIN, 2));
-  f = addFocusSegment(f, seg('claude-sonnet-5-5', MIN, 2));
+  f = addFocusSegment(f, seg('claude-sonnet-5-6', MIN, 2));
   f = addFocusSegment(f, seg('claude-opus-5-5', MIN, 2));
   assert.equal(f.segments.length, 4, 'a new step or a returning model opens a segment');
   assert.equal(f.totalMs, 9 * MIN);
@@ -153,15 +153,15 @@ test('labels: the total, an estimate marker, and a per-model breakdown for hover
   assert.equal(formatFocusMs(42 * MIN), '42m');
   assert.equal(formatFocusMs(65 * MIN), '1h 05m');
   const f = { totalMs: 65 * MIN, segments: [
-    { agent: W, model: 'claude-sonnet-5-5', ms: 25 * MIN },
+    { agent: W, model: 'claude-sonnet-5-6', ms: 25 * MIN },
     { agent: W, model: 'claude-opus-5-5', ms: 30 * MIN },
-    { agent: W, model: 'claude-sonnet-5-5', ms: 10 * MIN }
+    { agent: W, model: 'claude-sonnet-5-6', ms: 10 * MIN }
   ] };
   assert.equal(focusLabel(f), '1h 05m');
   assert.equal(focusLabel({ ...f, estimated: true }), '~1h 05m');
   assert.equal(focusLabel(undefined), '');
-  assert.deepEqual(focusByModel(f), [{ model: 'claude-sonnet-5-5', ms: 35 * MIN }, { model: 'claude-opus-5-5', ms: 30 * MIN }]);
-  assert.equal(focusTitle(f), 'claude-sonnet-5-5: 35m\nclaude-opus-5-5: 30m');
+  assert.deepEqual(focusByModel(f), [{ model: 'claude-sonnet-5-6', ms: 35 * MIN }, { model: 'claude-opus-5-5', ms: 30 * MIN }]);
+  assert.equal(focusTitle(f), 'claude-sonnet-5-6: 35m\nclaude-opus-5-5: 30m');
 });
 
 test('weekly table: per difficulty, focused time and tokens by model side by side', () => {
@@ -170,7 +170,7 @@ test('weekly table: per difficulty, focused time and tokens by model side by sid
   const done = new Date(at(0)).toISOString();
   const cards = [
     card('E1', { status: 'done', doneAt: done, difficulty: 'easy', focus: { totalMs: 30 * MIN, segments: [{ agent: W, model: 'claude-haiku-5-5', difficulty: 'easy', ms: 30 * MIN }] } }),
-    card('E2', { status: 'done', doneAt: done, difficulty: 'easy', focus: { totalMs: 8 * MIN, segments: [{ agent: W, model: 'claude-sonnet-5-5', difficulty: 'easy', ms: 8 * MIN }] } }),
+    card('E2', { status: 'done', doneAt: done, difficulty: 'easy', focus: { totalMs: 8 * MIN, segments: [{ agent: W, model: 'claude-sonnet-5-6', difficulty: 'easy', ms: 8 * MIN }] } }),
     card('H1', { status: 'done', doneAt: done, focus: { totalMs: 50 * MIN, segments: [{ agent: W, model: 'claude-opus-5-5', difficulty: 'hard', ms: 50 * MIN }] } }),
     card('STALE', { status: 'done', doneAt: new Date(since - MIN).toISOString(), focus: { totalMs: 99 * MIN, segments: [{ agent: W, model: 'claude-opus-5-5', difficulty: 'hard', ms: 99 * MIN }] } })
   ];
@@ -181,7 +181,7 @@ test('weekly table: per difficulty, focused time and tokens by model side by sid
   assert.equal(lines[0], '| Difficulty | Model | Focused time | Cards | Model calls | Tokens |');
   assert.deepEqual(lines.slice(2), [
     '| easy | claude-haiku-5-5 | 30m | 1 | 42 | 120000 |',
-    '| easy | claude-sonnet-5-5 | 8m | 1 | - | - |',
+    '| easy | claude-sonnet-5-6 | 8m | 1 | - | - |',
     '| hard | claude-opus-5-5 | 50m | 1 | 15 | - |'
   ]);
   assert.equal(focusTimeTable(cards, { sinceMs: since }).split('\n')[0], '| Difficulty | Model | Focused time | Cards | Model calls |', 'no token source: no Tokens column of dashes');
@@ -263,14 +263,14 @@ test('the 7-day table counts only focus inside the window, also on an open card'
       { agent: W, model: 'claude-opus-5-5', difficulty: 'hard', from: at(-30), to: at(0), ms: 30 * MIN }
     ] } }),
     card('O2', { createdAt: new Date(old).toISOString(), focus: { totalMs: 40 * MIN, segments: [
-      { agent: W, model: 'claude-sonnet-5-5', difficulty: 'hard', from: since - 30 * MIN, to: since + 30 * MIN, ms: 40 * MIN }
+      { agent: W, model: 'claude-sonnet-5-6', difficulty: 'hard', from: since - 30 * MIN, to: since + 30 * MIN, ms: 40 * MIN }
     ] } }),
     card('O3', { createdAt: new Date(old).toISOString(), focus: { totalMs: 60 * MIN, segments: [{ agent: W, model: 'claude-haiku-5-5', difficulty: 'hard', ms: 60 * MIN }] } }),
     card('O4', { createdAt: new Date(at(-90)).toISOString(), focus: { totalMs: 15 * MIN, segments: [{ agent: W, model: 'claude-haiku-5-5', difficulty: 'hard', ms: 15 * MIN }] } })
   ];
   const md = focusTimeTable(cards, { sinceMs: since });
   assert.ok(md.includes('| hard | claude-opus-5-5 | 30m | 1 |'), 'focus from 20 days ago is left out: ' + md);
-  assert.ok(md.includes('| hard | claude-sonnet-5-5 | 20m | 1 |'), 'a segment across the window edge counts its share inside: ' + md);
+  assert.ok(md.includes('| hard | claude-sonnet-5-6 | 20m | 1 |'), 'a segment across the window edge counts its share inside: ' + md);
   assert.ok(md.includes('| hard | claude-haiku-5-5 | 15m | 1 |'), 'an untimed segment counts only when the open card began inside the window: ' + md);
 });
 
@@ -332,12 +332,12 @@ test('the hive backfill fills cards with no focus and never overwrites measured 
 
 test('the phone card detail shows the focused total and per-model breakdown', () => {
   const { taskDetail } = loadTs('src/main/phone.ts');
-  const focus = { totalMs: 65 * MIN, segments: [{ agent: W, model: 'claude-opus-5-5', ms: 40 * MIN }, { agent: W, model: 'claude-sonnet-5-5', ms: 25 * MIN }] };
+  const focus = { totalMs: 65 * MIN, segments: [{ agent: W, model: 'claude-opus-5-5', ms: 40 * MIN }, { agent: W, model: 'claude-sonnet-5-6', ms: 25 * MIN }] };
   const tasks = { tasks: [card('A', { focus })] };
   const r = taskDetail({ tasks: () => tasks, projects: () => [] }, 'A');
   assert.equal(r.ok, true);
   assert.equal(r.task.focus, '1h 05m');
-  assert.equal(r.task.focusByModel, 'claude-opus-5-5: 40m\nclaude-sonnet-5-5: 25m');
+  assert.equal(r.task.focusByModel, 'claude-opus-5-5: 40m\nclaude-sonnet-5-6: 25m');
   const page = fs.readFileSync(path.join(__dirname, '..', 'src/main/phonePage.ts'), 'utf8');
   assert.match(page, /t\.focus\b/, 'the phone page renders the focused total');
 });

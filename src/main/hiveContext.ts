@@ -17,15 +17,16 @@ import { isBacklogged } from '../shared/backlog';
 import { backfillDailyReviewOrigins } from '../shared/cardOrigin';
 import { isShutdownOrder } from './closingTime';
 import { linkWorktreeDeps } from './worktreeDeps';
-import { migrateBlockedCards } from './autoUnblockDependents';
+import { isLegacyBlocked, migrateBlockedCards } from './autoUnblockDependents';
 import { RESULTS_MIGRATION_FILE, STALE_WRAPUP_MAX_AGE_MS, readTailLines, stamp, type AgentMeta, type HiveMessage, type HiveTask, type WorkerContext } from './hiveTypes';
 import { AGY_HOOK_SHIM, GROK_HOOK_SHIM, OPENCODE_PLUGIN, PI_EXTENSION } from './hiveDocs';
 import type { HiveManager } from './hive';
 import { joinNote } from './taskPatch';
 import { computeWaitingOn } from '../shared/waitingOn';
-import { clearDeadReviewerStamps, clearReviewerStampFor } from '../shared/reviewWait';
+import { clearDeadReviewerStamps, clearReviewerStampFor, settleDeadReview as deadReviewVerdict } from '../shared/reviewWait';
 import { CLAIM_FIELDS, cardOwner, handedOffWait, poolReleasable, sharedClaimIds } from '../shared/settleHandoff';
 import { withoutMountLinks } from './mountLinks';
+import type { KillRecord, ProcRow } from './killLedger';
 
 
 
@@ -40,7 +41,7 @@ export function migrateBlockedCardsToWaitingOn(this: HiveManager, nowIso = new D
   const root = this.root();
   const ledger = this.readLedger() as HiveTask[] | null;
   if (!root || !ledger) return { migrated: [], unexplained: [] };
-  const blockedIds = ledger.filter((t) => t && (t.status as string) === 'blocked' && typeof t.id === 'string').map((t) => t.id);
+  const blockedIds = ledger.filter((t) => isLegacyBlocked(t) && typeof t.id === 'string').map((t) => t.id);
   if (!blockedIds.length) return { migrated: [], unexplained: [] };
   const next = migrateBlockedCards(ledger, nowIso) as Array<HiveTask & { bossTriage?: { reason?: string } }>;
   const unexplained = next
@@ -233,10 +234,52 @@ export function pendingDoneFiles(this: HiveManager, agentId: string): string[] {
 export function clearDeadReviewStamps(this: HiveManager): string[] {
   const ledger = this.readLedger() as HiveTask[] | null;
   if (!ledger) return [];
-  const { ledger: next, cleared } = clearDeadReviewerStamps(ledger);
+  const settled = ledger.filter((t) => deadReviewVerdict(ledger, String(t?.id)).action !== 'none').map((t) => t.id);
+  for (const id of settled) this.settleDeadReview(id, 'startup');
+  const after = (settled.length ? this.readLedger() as HiveTask[] | null : ledger) ?? ledger;
+  const { ledger: next, cleared } = clearDeadReviewerStamps(after);
   if (!cleared.length || !this.writeTasks(next)) return [];
   this.appendLog({ kind: 'review-stamp-cleared', cleared, via: 'startup' });
   return cleared;
+}
+
+/** Card 453: a reviewer-stage record whose review card is gone or closed applies its stored verdict or is cleared and the
+ *  review reissued for the stored done. Called when a review card closes and from the startup sweep. */
+export function settleDeadReview(this: HiveManager, cardId: string, via: string, closing?: string): string {
+  const ledger = this.readLedger() as HiveTask[] | null;
+  if (closing && (this.verdictInFlight === cardId || ledger?.find((t) => t.id === cardId)?.review?.reviewCard !== closing)) return 'none';
+  let verdict: ReturnType<typeof deadReviewVerdict> = ledger ? deadReviewVerdict(ledger, cardId) : { action: 'none' };
+  const card = ledger?.find((t) => t.id === cardId);
+  // A verdict is for the head it names: a branch that moved on since (a newer done) is reviewed again, not judged by it.
+  if (card && (verdict.action === 'accept' || verdict.action === 'send_back') && typeof this.reviewMergeInfo === 'function') {
+    const tipHead = this.reviewMergeInfo(card, card.review?.done).head;
+    if (tipHead && tipHead !== (card.reviewReport as { head?: unknown } | undefined)?.head) verdict = { action: 'reissue' };
+  }
+  if (!ledger || !card || verdict.action === 'none') return 'none';
+  // No reviewer seat: a reissue would park no-reviewer with no ask. Leave it to routeReviewWait, which asks Lime.
+  if (verdict.action === 'reissue' && !this.reviewerId(card.project)) return 'none';
+  this.appendLog({ kind: 'review-dead-settled', id: cardId, action: verdict.action, reviewCard: card.review?.reviewCard ?? null, via });
+  if (verdict.action === 'accept') {
+    this.reapplyStoredAccept(card);
+    // Applied once: the dead card is no longer named, so the next sweep finds nothing owed.
+    const now = this.readLedger() as HiveTask[] | null;
+    const after = now?.find((t) => t.id === cardId);
+    if (now && after?.review?.reviewCard === card.review?.reviewCard) this.writeTasks(now.map((t) => (t.id === cardId ? { ...t, review: { ...t.review!, reviewCard: undefined } } : t)));
+    return 'accept';
+  }
+  if (verdict.action === 'send_back') {
+    const r = verdict.report as unknown as Parameters<HiveManager['reviewSendBack']>[1] & { by?: string; head?: string };
+    this.reviewSendBack(card, r, typeof r.by === 'string' ? r.by : card.review!.by!, r.head);
+    return 'send_back';
+  }
+  const review = card.review!;
+  const stripped = clearReviewerStampFor(ledger.map((t) => (t.id === cardId ? { ...t, reviewReport: undefined, reviewPassed: undefined } : t)) as HiveTask[], cardId, review.reviewCard ?? '');
+  const cleared = stripped.map((t) => (t.id === cardId ? { ...t, reviewReport: card.reviewReport } : t)) as HiveTask[];
+  if (!this.writeTasks(cleared)) return 'none';
+  // The branch tip wins over the stale record head (the worker may have sent a newer done); the record head is the fallback.
+  const tip = typeof this.reviewMergeInfo === 'function' ? this.reviewMergeInfo(card, review.done) : undefined;
+  this.openReviewCard(cardId, { ...(tip ?? {}), ...(tip?.head ?? review.head ? { head: tip?.head ?? review.head } : {}), ...(review.done ? { done: review.done } : {}) });
+  return 'reissue';
 }
 
 /** Startup sweep: an unassigned, unclaimed pool card with a Boss hold (review with no reviewer) is waiting on nothing:
@@ -335,8 +378,16 @@ export function deleteTask(this: HiveManager, id: string): boolean {
   const gone = tasks.find((task) => task?.id === id);
   let next = tasks.filter((task) => task?.id !== id);
   if (next.length === tasks.length) return false;
+  const parentId = gone?.reviewOf?.card;
+  // Card 453b: a parked (blocked) source holding a done keeps it (a blocked source with no held done was never handed off). Settle its record on the ledger without the deleted card:
+  // reissued to a seated reviewer, or left to routeReviewWait when none is seated. The stamp is cleared only if that leaves it.
+  if (parentId && next.some((t) => t?.id === parentId && t.status === 'blocked' && t.review?.done)) {
+    if (!this.writeTasks(next)) return false;
+    if (this.settleDeadReview(parentId, 'delete') !== 'none') return true;
+    next = (this.readLedger() as HiveTask[] | null) ?? next;
+  }
   // Card 869: a deleted review card leaves no reviewer stamp behind on its parent.
-  if (gone?.reviewOf?.card) next = clearReviewerStampFor(next, gone.reviewOf.card, id);
+  if (parentId) next = clearReviewerStampFor(next, parentId, id);
   return this.writeTasks(next);
 }
 
@@ -1286,7 +1337,7 @@ export function listMessages(this: HiveManager, dir: string): HiveMessage[] {
  * A normal exit writes nothing at all; this is a diagnostic, not an audit log.
  */
 export function recordAgentExit(this: HiveManager, agentId: string,
-  info: { exitCode?: number; signal?: number; tail?: string; command?: string }): boolean {
+  info: { exitCode?: number; signal?: number; tail?: string; command?: string; sentBy?: KillRecord; suspects?: ProcRow[] }): boolean {
   const root = this.root();
   if (!root) return false;
   const { exitCode, signal, tail, command } = info;
@@ -1324,7 +1375,13 @@ export function recordAgentExit(this: HiveManager, agentId: string,
     exitCode: exitCode ?? null,
     signal: signal ?? null,
     abnormal: true,
-    tailPath
+    tailPath,
+    // Card 813: whether a Camp kill path sent the signal; when none did, who could have.
+    ...(typeof signal === 'number' && signal !== 0
+      ? info.sentBy
+        ? { sender: 'camp', sentBy: { caller: info.sentBy.caller, reason: info.sentBy.reason, ageMs: Date.now() - info.sentBy.at } }
+        : { sender: 'not-camp', suspects: info.suspects ?? [] }
+      : {})
   });
   return true;
 }

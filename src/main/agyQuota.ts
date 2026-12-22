@@ -13,13 +13,13 @@ import { join } from 'node:path';
 import { ipcMain } from './electronBridge';
 import { resolveCommand, userShellPath } from './shellEnv';
 import { inAgentScope } from './agentScope';
-import { jailProviderEnv } from './agentJail';
+import { agyCliEnv, agySignInHandler } from './agySignIn';
+import { AgyQuotaGauge } from './agyQuotaGauge';
 import { ensureKilled } from './procKill';
-import { AGY_PROBE_EVERY_MS, agyProbeLogEvent, agyQuotaForEngines, classifyAgyScreen, parseAgyQuota, type AgyQuota, type AgyScreen } from './agyQuotaParse';
+import { agyChipNotice, agyFirstScreenError, agyQuotaForEngines, classifyAgyScreen, parseAgyQuota, type AgyQuota, type AgyScreen } from './agyQuotaParse';
 
 const COLS = 120;
 const ROWS = 60;
-const MIN_ON_DEMAND_GAP_MS = 60_000;
 
 /** A folder agy already trusts, so the probe never meets (or answers) the trust screen.
  *  The hive's parent first, then any trusted folder that still exists. */
@@ -39,14 +39,8 @@ export function trustedAgyWorkspace(preferred: Array<string | null | undefined>)
 export function probeAgyQuota(cwd: string, timeoutMs = 60_000): Promise<{ quota: AgyQuota } | { error: string }> {
   const bin = resolveCommand('agy');
   return new Promise((resolve) => {
-    const env: Record<string, string> = {};
-    for (const [k, v] of Object.entries(process.env)) if (typeof v === 'string') env[k] = v;
-    // Not a hive agent: the agy hook shim must stay a no-op for this session.
-    for (const k of Object.keys(env)) if (k === 'AGENT_ID' || k === 'AGENT_NAME' || k.startsWith('HIVE_')) delete env[k];
-    env.PATH = userShellPath();
-    env.TERM = 'xterm-256color';
     // Workers run jailed, so the probe must read their token store; a keyring pass here hid 10 signed-out workers.
-    Object.assign(env, jailProviderEnv('antigravity'));
+    const env = agyCliEnv(process.env, userShellPath());
     let p: pty.IPty;
     try {
       const run = inAgentScope(bin, []);
@@ -100,8 +94,8 @@ export function probeAgyQuota(cwd: string, timeoutMs = 60_000): Promise<{ quota:
       resolve(result);
     };
     void (async () => {
-      const first = await waitFor(['ready', 'trust'], 30_000);
-      if (first !== 'ready') return finish({ error: first === 'trust' ? 'agy asked to trust its folder' : `agy did not reach its prompt (${first})` }, false);
+      const first = await waitFor(['ready', 'trust', 'signed-out'], 30_000);
+      if (first !== 'ready') return finish({ error: agyFirstScreenError(first) }, false);
       p.write('/quota');
       if ((await waitFor(['menu-quota'], 5000)) !== 'menu-quota') return finish({ error: 'the /quota menu entry did not appear' }, false);
       p.write('\r');
@@ -116,51 +110,6 @@ export function probeAgyQuota(cwd: string, timeoutMs = 60_000): Promise<{ quota:
   });
 }
 
-/** Cached reading, refreshed every 5 minutes and on demand (at most once a minute). */
-export class AgyQuotaGauge {
-  private last: AgyQuota | null = null;
-  private lastError: string | null = null;
-  private failures = 0;
-  private lastAttempt = 0;
-  private running: Promise<void> | null = null;
-  private timer: ReturnType<typeof setInterval> | null = null;
-
-  constructor(
-    private readonly workspace: () => string | null,
-    private readonly log: (event: Record<string, unknown>) => void = () => {}
-  ) {}
-
-  get(): { quota: AgyQuota | null; error: string | null } {
-    return { quota: this.last, error: this.lastError };
-  }
-
-  refresh(force = false): Promise<void> {
-    if (this.running) return this.running;
-    if (!force && Date.now() - this.lastAttempt < MIN_ON_DEMAND_GAP_MS) return Promise.resolve();
-    const cwd = this.workspace();
-    if (!cwd) { this.settle('no folder agy already trusts'); return Promise.resolve(); }
-    this.lastAttempt = Date.now();
-    this.running = probeAgyQuota(cwd).then((r) => {
-      if ('quota' in r) { this.last = r.quota; this.settle(null); }
-      else { this.settle(r.error); console.warn('[agy-quota]', r.error); }
-    }).finally(() => { this.running = null; });
-    return this.running;
-  }
-
-  private settle(error: string | null): void {
-    this.failures = error === null ? 0 : this.failures + 1;
-    const event = agyProbeLogEvent(this.lastError, error, this.failures, this.last?.at);
-    this.lastError = error;
-    if (event) this.log(event);
-  }
-
-  start(): void {
-    if (this.timer) return;
-    setTimeout(() => { void this.refresh(true); }, 20_000).unref?.();
-    this.timer = setInterval(() => { void this.refresh(true); }, AGY_PROBE_EVERY_MS);
-  }
-}
-
 let lastGauge: AgyQuotaGauge | null = null;
 
 export function readLastAgyQuota(): AgyQuota | null {
@@ -173,10 +122,15 @@ export function initAgyQuota(
   preferredWorkspaces: () => Array<string | null | undefined>,
   log: (event: Record<string, unknown>) => void
 ): () => AgyQuota | null {
-  const gauge = new AgyQuotaGauge(() => trustedAgyWorkspace(preferredWorkspaces()), log);
+  const gauge = new AgyQuotaGauge(probeAgyQuota, () => trustedAgyWorkspace(preferredWorkspaces()), log);
   lastGauge = gauge;
   ipcMain.handle('agyQuota:get', () => gauge.get().quota);
   ipcMain.handle('agyQuota:refresh', async () => { await gauge.refresh(false); return gauge.get().quota; });
+  ipcMain.handle('agyQuota:notice', () => { const g = gauge.get(); return agyChipNotice(g.error); });
+  ipcMain.handle('agyQuota:signIn', agySignInHandler(gauge, {
+    cwd: () => trustedAgyWorkspace(preferredWorkspaces()), bin: resolveCommand('agy'), baseEnv: process.env,
+    path: userShellPath, terminal: () => process.env.TERMINAL
+  }));
   const read = (): AgyQuota | null => agyQuotaForEngines(gauge.get().quota, Date.now());
   const bin = resolveCommand('agy');
   if (bin === 'agy' && !existsSync(bin)) return read;

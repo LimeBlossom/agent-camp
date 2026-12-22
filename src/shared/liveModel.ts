@@ -38,7 +38,7 @@ export function sessionModel(fromLog: string | null, launched: string | undefine
   return fromLog ?? (launched?.trim() || null);
 }
 
-/** A model id without its context-window suffix: `claude-opus-5-5[1m]` → `claude-opus-5-5`.
+/** A model id without its context-window suffix: `claude-opus-5-6[1m]` → `claude-opus-5-6`.
  *  The roster carries the suffix, a transcript does not. */
 function baseModel(id: string): string {
   return id.replace(/\[[^\]]*\]$/, '').trim().toLowerCase();

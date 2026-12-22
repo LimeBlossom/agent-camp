@@ -30,6 +30,7 @@ import { expandTilde } from './fs';
 import { BUNDLED_MESSAGE_TEMPLATES, renderMessageTemplate } from './messageTemplates';
 import { UNITY_DISPLAY_HELPER } from './unityDisplayHelper';
 import { inReview } from './mergeNote';
+import { isWebBuild, webLibraryStore, webLibraryHolder, heldWebLibrary, settleWebLibrary, swapInWebLibrary } from './webLibrary';
 import { realAssetSource, makeMountPoints, removeMountPoints, gitignoredAssetMounts, orphanMetaReason, withIgnoredOrphanFolders, mirrorEmptyFolders, type GitignoredAssets, type AssetMount } from './unityAssetMounts';
 export * from './unityAssetMounts';
 
@@ -531,6 +532,21 @@ function hungAfterWorkReason(minutes: number): string {
   return `hung after work; output kept: Unity logged its shutdown then wrote nothing for ${minutes} minutes; the process group was killed`;
 }
 
+const BATCHMODE_CLEAN_EXIT = /^Exiting batchmode successfully now!\s*$/m;
+const BATCHMODE_FAILED_LINE = /^(?:Exiting batchmode with failure|Build Finished, Result: Failure)/m;
+
+/** True when the log shows Unity left batchmode cleanly: the success exit line, and no failed build, failure exit or nonzero
+ *  "will exit with return code" line anywhere after it was reached (card 563: a clean run killed for lingering is still a success). */
+export function unityCleanBatchmodeExit(logText: string): boolean {
+  if (!BATCHMODE_CLEAN_EXIT.test(logText) || BATCHMODE_FAILED_LINE.test(logText)) return false;
+  const code = unityLogExitCode(logText);
+  return code === null || code === 0;
+}
+
+function hungCleanNote(minutes: number): string {
+  return `Unity exited batchmode successfully but the process lingered ${minutes} minutes after shutdown and was killed`;
+}
+
 /** True when the log tail shows Unity began shutting down: a line exactly "Cleanup mono" or a MemoryLeaks utp line. */
 export function unityShutdownStarted(logText: string): boolean {
   return logText.split('\n').some((raw) => {
@@ -546,16 +562,61 @@ export const UNITY_STALL_MINUTES_TESTS_DEFAULT = 45;
  *  the 2026-12-13 GT gate hangs (two runs) both went silent right after "Unloading 22 Unused Serialized files" and sat 45 minutes holding the slot. */
 export const UNITY_LOAD_STALL_MINUTES_DEFAULT = 10;
 
-/** True once unity.log shows the project finished loading (the tests can start). */
-export function projectLoadFinished(logPath: string): boolean {
-  try { return disk.readFileSync(logPath, 'utf8').includes('[Project] Loading completed'); } catch { return false; }
+const PROJECT_LOADED_MARKER = '[Project] Loading completed';
+/** Per log: the run that owns the state, where its last scan stopped, and whether the marker was seen (it stays seen). Keeps each tick to the bytes appended since the last one.
+ *  The state belongs to one run: a different run key, or the run ending (dropLoadScan), starts the next scan at offset 0 with the marker unseen, whatever the old log held. */
+const loadScan = new Map<string, { runKey: string; offset: number; done: boolean }>();
+/** Most bytes one projectLoadFinished call reads; a larger unscanned log resumes at the saved offset on the next call, so no tick reads an unbounded log. */
+export const LOAD_SCAN_MAX_READ_BYTES = 8 * 1024 * 1024;
+
+/** The scan key of a run: its id and launch time. */
+export function runScanKey(id: string, startedMs: number): string { return `${id}@${startedMs}`; }
+
+/** Forget a log's scan state (the run ended). */
+export function dropLoadScan(logPath: string): void { loadScan.delete(logPath); }
+
+function readRange(logPath: string, start: number, len: number): Buffer {
+  const buf = Buffer.alloc(len);
+  const fd = disk.openSync(logPath, 'r');
+  let got = 0;
+  try {
+    while (got < len) {
+      const n = disk.readSync(fd, buf, got, len - got, start + got);
+      if (n === 0) break;
+      got += n;
+    }
+  } finally { disk.closeSync(fd); }
+  return buf.subarray(0, got);
 }
 
+/** True once unity.log shows the project finished loading (the tests can start). Reads only what was appended since the last call, at most LOAD_SCAN_MAX_READ_BYTES. */
+export function projectLoadFinished(logPath: string, runKey = ''): boolean {
+  let seen = loadScan.get(logPath);
+  if (!seen || seen.runKey !== runKey) seen = { runKey, offset: 0, done: false };
+  try {
+    const size = disk.statSync(logPath).size;
+    if (size < seen.offset) seen.offset = 0; // shrank under the same run: rescan from the start
+    if (!seen.done) {
+      // Back up one marker length so a marker split across two reads is still found.
+      const start = Math.max(0, seen.offset - PROJECT_LOADED_MARKER.length);
+      const end = Math.min(size, start + LOAD_SCAN_MAX_READ_BYTES);
+      if (end > start) {
+        seen.done = readRange(logPath, start, end - start).toString('utf8').includes(PROJECT_LOADED_MARKER);
+        seen.offset = end;
+      }
+    }
+    loadScan.set(logPath, seen);
+    if (loadScan.size > LOAD_SCAN_CAP) loadScan.delete(loadScan.keys().next().value as string);
+    return seen.done;
+  } catch { return false; }
+}
+const LOAD_SCAN_CAP = 64;
+
 /** The stall window for a run now: the normal one, cut to the load window while a -runTests run has not finished loading its project. A configured value is final. */
-export function effectiveStallMinutes(configured: number | undefined, runTests: boolean, logPath: string, loadMinutes = UNITY_LOAD_STALL_MINUTES_DEFAULT): { minutes: number; loading: boolean } {
+export function effectiveStallMinutes(configured: number | undefined, runTests: boolean, logPath: string, loadMinutes = UNITY_LOAD_STALL_MINUTES_DEFAULT, runKey = ''): { minutes: number; loading: boolean } {
   const base = stallMinutesFor(configured, runTests);
   const explicit = typeof configured === 'number' && Number.isFinite(configured) && configured >= 0;
-  if (base > 0 && runTests && !explicit && loadMinutes > 0 && loadMinutes < base && !projectLoadFinished(logPath)) return { minutes: loadMinutes, loading: true };
+  if (base > 0 && runTests && !explicit && loadMinutes > 0 && loadMinutes < base && !projectLoadFinished(logPath, runKey)) return { minutes: loadMinutes, loading: true };
   return { minutes: base, loading: false };
 }
 
@@ -570,6 +631,19 @@ export function loadStallNote(logPath: string): string {
 export function stallMinutesFor(configured: number | undefined, runTests: boolean): number {
   if (typeof configured === 'number' && Number.isFinite(configured) && configured >= 0) return configured;
   return runTests ? UNITY_STALL_MINUTES_TESTS_DEFAULT : UNITY_STALL_MINUTES_DEFAULT;
+}
+
+/** The last real Library walk per folder: its newest mtime and when it ran. Nothing here is ever made up. */
+const libraryWalk = new Map<string, { at: number; newest: number }>();
+/** The last real walk of `dir`, if any. */
+export function lastLibraryWalk(dir: string): { at: number; newest: number } | undefined { return libraryWalk.get(dir); }
+/** Walk `dir` now (up to 5000 lstats on a slow disk) and keep the result. The newest mtime never drops. */
+export function walkLibrary(dir: string, nowMs: number): number {
+  const newest = Math.max(libraryWalk.get(dir)?.newest ?? 0, newestMtimeMs(dir));
+  libraryWalk.delete(dir);
+  libraryWalk.set(dir, { at: nowMs, newest });
+  if (libraryWalk.size > LOAD_SCAN_CAP) libraryWalk.delete(libraryWalk.keys().next().value as string);
+  return newest;
 }
 
 /** Newest mtime under `dir`, looking at most `depth` folders down and `cap` entries in total; 0 when it is missing. */
@@ -593,13 +667,32 @@ export function newestMtimeMs(dir: string, depth = 3, cap = 5000): number {
   return newest;
 }
 
-/** A run's last sign of life: unity.log, the console log, or anything new in the project's Library (a long import writes there while the log is quiet). */
-export function lastRunProgressMs(resultsDir: string, project: string, sinceMs: number): number {
+/** A run's last sign of life: unity.log, the console log, or anything new in the project's Library (a long import writes there while the log is quiet). Walks Library. */
+export function lastRunProgressMs(resultsDir: string, project: string, sinceMs: number, nowMs: number = Date.now()): number {
+  return Math.max(logProgressMs(resultsDir, sinceMs), walkLibrary(join(project, 'Library'), nowMs));
+}
+function logProgressMs(resultsDir: string, sinceMs: number): number {
   let last = sinceMs;
   for (const f of ['unity.log', 'console.log']) {
     try { last = Math.max(last, disk.statSync(join(resultsDir, f)).mtimeMs); } catch { /* not written yet */ }
   }
-  return Math.max(last, newestMtimeMs(join(project, 'Library')));
+  return last;
+}
+
+export type QuietVerdict = 'hung' | 'stall' | null;
+/** Whether a run is quiet enough to stop: 'hung' (a shutdown line plus `hungMin` quiet, card unity-exit-hang), 'stall' (`stallMin` quiet) or null. 0 disables either.
+ *  The last walk's newest Library mtime can only be older than the truth, so a quiet under both windows needs no walk. One that would cross a window walks Library first and decides on that: one walk per decision, none per tick. */
+export function runQuietVerdict(resultsDir: string, project: string, sinceMs: number, nowMs: number, hungMin: number, stallMin: number): QuietVerdict {
+  let shutdown: boolean | null = null;
+  const shutdownStarted = (): boolean => (shutdown ??= unityShutdownStarted(readLogTail(join(resultsDir, 'unity.log'))));
+  const verdict = (quietMs: number): QuietVerdict => {
+    if (hungMin > 0 && quietMs > hungMin * MS_PER_MIN && shutdownStarted()) return 'hung';
+    return stallMin > 0 && quietMs > stallMin * MS_PER_MIN ? 'stall' : null;
+  };
+  const logLast = logProgressMs(resultsDir, sinceMs);
+  const library = join(project, 'Library');
+  if (!verdict(nowMs - Math.max(logLast, libraryWalk.get(library)?.newest ?? 0))) return null;
+  return verdict(nowMs - Math.max(logLast, walkLibrary(library, nowMs)));
 }
 
 /** True when the log has not grown for `stallSec`. A log never written counts from the run's start. */
@@ -1199,8 +1292,6 @@ export interface BrokerDeps {
 /** Lime 11-21: his own editor plus 2 agent runs, inside Unity Personal's 3 instances. */
 export const UNITY_MAX_CONCURRENT_DEFAULT = 2;
 export const UNITY_AGENT_COOLDOWN_DEFAULT_SEC = 300;
-/** A queued request file older than this is a leftover, not a waiter (the tick consumes real ones in seconds). */
-export const UNITY_WAITER_MAX_AGE_MS = 60 * 60 * 1000;
 export const UNITY_MACHINE_INSTANCE_LIMIT = 3;
 /** One agent editor is ~5 GB; below this a new start risks swap thrash. */
 export const UNITY_MIN_MEM_AVAILABLE_GB_DEFAULT = 8;
@@ -1257,6 +1348,9 @@ export class UnityBroker {
   private readonly lastStart = new Map<string, number>();
   /** Request files whose agent was already told the request is waiting. */
   private readonly deferNotified = new Set<string>();
+  /** Request file -> why it still waits on another run, for waits only a full project scan could find. Asked
+   *  before the scan each tick, so a queued request costs one scan per wait and not one per tick. */
+  private readonly waits = new Map<string, () => string | null>();
   /** Cards a finished request could not resume, whose Boss notice is due at dueMs. */
   private readonly resultWatch = new Map<string, ResultWatch>();
   private watchesRestored = false;
@@ -1413,6 +1507,10 @@ export class UnityBroker {
     if (this.running.has(project.value)) {
       return Promise.resolve({ status: 'deferred', reason: `broker run ${this.running.get(project.value)} holds ${project.value}` });
     }
+    // Before the asset scans below: each lists every tracked .meta of the project and blocks this process, which
+    // also carries every agent terminal's keystrokes.
+    const waiting = this.slotBusyReason(agentId) ?? this.stillWaiting(filePath);
+    if (waiting) return Promise.resolve(this.deferWithNotice(agentId, reqId, filePath, waiting));
     const assets = withIgnoredOrphanFolders(project.value, this.deps.gitignoredAssets?.(project.value) ?? null);
     mirrorEmptyFolders(project.value, assets);
     const plannedAssets = gitignoredAssetMounts(project.value, assets);
@@ -1421,10 +1519,8 @@ export class UnityBroker {
     const orphans = orphanMetaReason(project.value, assetMounts);
     if (orphans) return reject(orphans);
     const assetSource = assetMounts.length > 0 && assets ? realAssetSource(assets.source) : null;
-    const sourceBusy = this.assetSourceBusyReason(project.value, assetSource);
+    const sourceBusy = this.waitOn(filePath, () => this.assetSourceBusyReason(project.value, assetSource));
     if (sourceBusy) return Promise.resolve(this.deferWithNotice(agentId, reqId, filePath, sourceBusy));
-    const slot = this.slotBusyReason(agentId);
-    if (slot) return Promise.resolve(this.deferWithNotice(agentId, reqId, filePath, slot));
     clearStaleUnityLock(project.value, this.unityProcesses());
     const busy = projectBusyReason(project.value, this.unityProcesses());
     if (busy) return reject(busy);
@@ -1437,6 +1533,15 @@ export class UnityBroker {
     if (!args.ok) return reject(args.reason);
     const playMode = playModeRefusal(args.value, project.value);
     if (playMode) return reject(playMode);
+    this.returnHeldWebLibrary(project.value);
+    let webStore = isWebBuild(method.value, args.value) ? this.webLibraryStoreFor(project.value) : null;
+    if (webStore) {
+      const store = webStore;
+      const libraryBusy = this.waitOn(filePath, () => this.webLibraryBusyReason(store));
+      if (libraryBusy) return Promise.resolve(this.deferWithNotice(agentId, reqId, filePath, libraryBusy));
+      const holder = webLibraryHolder(webStore, disk);
+      if (holder) this.returnWebLibrary(webStore, holder);
+    }
     // Without -testResults Unity writes the XML outside the results folder, where the
     // broker could not tell a run that ran from one that did not.
     if (args.value.includes('-runTests') && !args.value.includes('-testResults')) {
@@ -1501,6 +1606,11 @@ export class UnityBroker {
       }
     }
 
+    if (webStore) {
+      const failed = swapInWebLibrary(webStore, project.value, disk);
+      this.deps.log({ kind: failed ? 'unity-web-library-skipped' : 'unity-web-library-in', agentId, reqId, project: project.value, store: webStore, ...(failed ? { reason: failed } : {}) });
+      if (failed) webStore = null;
+    }
     this.runInfo.set(project.value, { id: `${agentId}/${reqId}`, agentId, startedMs, timeoutSec });
     const logPath = join(resultsDir, 'unity.log');
     const command = unityCommand(editor.value.editor, project.value, logPath, method.value, args.value);
@@ -1548,8 +1658,10 @@ export class UnityBroker {
       .finally(() => {
         // The run's pids mean nothing outside its namespace; leave none for the user's editor.
         clearSandboxPidFiles(project.value);
+        if (webStore) this.returnWebLibrary(webStore, project.value);
         releaseLocks();
         this.runInfo.delete(project.value);
+        dropLoadScan(join(resultsDir, 'unity.log'));
         // Remove only the mount points this run created; a folder the checkout already had stays.
         removeMountPoints(createdMounts, assetMounts);
       });
@@ -1593,6 +1705,8 @@ export class UnityBroker {
     if (this.running.has(projectReal)) {
       return Promise.resolve({ status: 'deferred', reason: `broker run ${this.running.get(projectReal)} holds ${projectReal}` });
     }
+    const waiting = this.machineSlotBusyReason() ?? this.stillWaiting(filePath); // before the scans, as in handle()
+    if (waiting) return Promise.resolve({ status: 'deferred', reason: waiting });
     const assets = withIgnoredOrphanFolders(projectReal, this.deps.gitignoredAssets?.(projectReal) ?? null);
     mirrorEmptyFolders(projectReal, assets);
     const plannedAssets = gitignoredAssetMounts(projectReal, assets);
@@ -1601,10 +1715,8 @@ export class UnityBroker {
     const orphans = orphanMetaReason(projectReal, assetMounts);
     if (orphans) return reject(orphans);
     const assetSource = assetMounts.length > 0 && assets ? realAssetSource(assets.source) : null;
-    const sourceBusy = this.assetSourceBusyReason(projectReal, assetSource);
+    const sourceBusy = this.waitOn(filePath, () => this.assetSourceBusyReason(projectReal, assetSource));
     if (sourceBusy) return Promise.resolve({ status: 'deferred', reason: sourceBusy });
-    const slot = this.machineSlotBusyReason();
-    if (slot) return Promise.resolve({ status: 'deferred', reason: slot });
     clearStaleUnityLock(projectReal, this.unityProcesses());
     const busy = projectBusyReason(projectReal, this.unityProcesses());
     if (busy) return reject(busy);
@@ -1687,6 +1799,7 @@ export class UnityBroker {
         clearSandboxPidFiles(projectReal);
         releaseLocks();
         this.runInfo.delete(projectReal);
+        dropLoadScan(join(resultsDir, 'unity.log'));
         removeMountPoints(createdMounts, assetMounts);
       });
   }
@@ -1724,6 +1837,43 @@ export class UnityBroker {
     const editor = projectBusyReason(assetSourceReal, this.unityProcesses());
     if (editor) return `gitignored asset source ${assetSourceReal} is in use: ${editor}`;
     return null;
+  }
+
+  /** Why the shared WebGL Library is not free, or null. */
+  private webLibraryBusyReason(store: string): string | null {
+    const holder = webLibraryHolder(store, disk);
+    return holder && this.running.has(holder) ? `broker run ${this.running.get(holder)} holds the shared WebGL Library` : null;
+  }
+
+  /** Asks `busy` and, while it gives a reason, keeps it as what this request waits on. */
+  private waitOn(filePath: string, busy: () => string | null): string | null {
+    const reason = busy();
+    if (reason) this.waits.set(filePath, busy); else this.waits.delete(filePath);
+    return reason;
+  }
+
+  /** The reason this request's last scan found, if it still holds; null sends the request through a fresh scan. */
+  private stillWaiting(filePath: string): string | null {
+    const busy = this.waits.get(filePath);
+    return busy ? this.waitOn(filePath, busy) : null;
+  }
+
+  /** The shared WebGL Library store for a project's repo; null when results have no scratch root. */
+  private webLibraryStoreFor(projectReal: string): string | null {
+    const root = this.deps.resultsRoot?.();
+    return root ? webLibraryStore(root, mainCheckoutOf(projectReal) ?? projectReal) : null;
+  }
+
+  /** Puts the WebGL Library a project holds back in its store. Call only while no run is going in the project. */
+  private returnWebLibrary(store: string, projectReal: string): void {
+    const failed = settleWebLibrary(store, projectReal, disk);
+    if (failed) this.deps.log({ kind: 'unity-web-library-stuck', project: projectReal, store, reason: failed });
+  }
+
+  /** A swap a crashed or restarted Camp left in this project is undone before anything else runs in it. */
+  private returnHeldWebLibrary(projectReal: string): void {
+    const store = heldWebLibrary(projectReal, disk);
+    if (store) this.returnWebLibrary(store, projectReal);
   }
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
@@ -1767,13 +1917,12 @@ export class UnityBroker {
     });
   }
 
-  /** A queued request that can still be consumed: a regular .json file, fresh, holding a JSON object.
-   *  Malformed or long-stale leftovers no tick will run must not hold another agent's cooldown. */
+  /** A queued request the tick can still run: a regular .json file holding a JSON object. Age does not matter:
+   *  a request deferred by the memory gate or run cap for hours is still a waiter. Malformed leftovers are not. */
   private isLiveRequestFile(file: string): boolean {
     if (!file.endsWith('.json')) return false;
     try {
-      const st = disk.statSync(file);
-      if (!st.isFile() || this.now() - st.mtimeMs > UNITY_WAITER_MAX_AGE_MS) return false;
+      if (!disk.statSync(file).isFile()) return false;
       const body: unknown = JSON.parse(disk.readFileSync(file, 'utf8'));
       return typeof body === 'object' && body !== null && !Array.isArray(body);
     } catch { return false; }
@@ -1949,12 +2098,11 @@ export class UnityBroker {
       });
       const stallWatch = io.setInterval(() => {
         if (timedOut || stalledMin !== null || hungMin !== null || cancelled) return;
-        const quietMs = (this.deps.stallNow?.() ?? this.now()) - lastRunProgressMs(resultsDir, project, started);
-        const { minutes: min, loading } = effectiveStallMinutes(this.deps.stallMinutes?.(), command.includes('-runTests'), join(resultsDir, 'unity.log'), this.deps.loadStallMinutes?.());
+        const { minutes: min, loading } = effectiveStallMinutes(this.deps.stallMinutes?.(), command.includes('-runTests'), join(resultsDir, 'unity.log'), this.deps.loadStallMinutes?.(), runScanKey(this.runInfo.get(project)?.id ?? '', started));
         const hung = hungMinutesFor(this.deps.hungAfterWorkMinutes?.());
-        // Card unity-exit-hang: a shutdown line plus a quiet log is hung at any CPU; the work it did is kept.
-        if (hung > 0 && quietMs > hung * 60_000 && unityShutdownStarted(readLogTail(join(resultsDir, 'unity.log')))) hungMin = hung;
-        else if (min > 0 && quietMs > min * 60_000) {
+        const quiet = runQuietVerdict(resultsDir, project, started, this.deps.stallNow?.() ?? this.now(), hung, min);
+        if (quiet === 'hung') hungMin = hung;
+        else if (quiet === 'stall') {
           stalledMin = min;
           if (loading) stalledNote = loadStallNote(join(resultsDir, 'unity.log'));
         } else return;
@@ -1978,14 +2126,18 @@ export class UnityBroker {
         if (timedOut || stalledMin !== null || hungMin !== null || cancelled) clearStaleUnityLock(project, []);
         try { disk.closeSync(consoleFd); } catch { /* closed */ }
         const durationSec = Math.round((this.now() - started) / 100) / 10;
+        // Card 563: a hang-kill after a clean batchmode exit is a success; the kill is only a note.
+        const hungClean = hungMin !== null && !err && !timedOut && stalledMin === null && !cancelled
+          && unityCleanBatchmodeExit(readLogTail(join(resultsDir, 'unity.log')));
         const reason = err ? `bwrap failed to start (${err.message})`
+          : hungClean ? hungCleanNote(hungMin as number)
           : hungMin !== null ? hungAfterWorkReason(hungMin)
           : stalledMin !== null ? `stalled: no progress (unity.log, console.log or Library) for ${stalledMin} minutes${stalledNote}; the process group was killed`
           : timedOut ? `timed out after ${timeoutSec}s; the process group was killed`
           : cancelled ? 'cancelled by its requester; the process group was killed'
           : code !== 0 ? (signal ? `Unity was killed by ${signal}` : `Unity exited with code ${code}; see unity.log`)
           : undefined;
-        done({ ok: !err && !timedOut && stalledMin === null && hungMin === null && !cancelled && code === 0, exitCode: code, ...(reason ? { reason } : {}), ...(hungMin !== null && !err ? { outputKept: true } : {}), durationSec });
+        done({ ok: hungClean || (!err && !timedOut && stalledMin === null && hungMin === null && !cancelled && code === 0), exitCode: code, ...(reason ? { reason } : {}), ...(hungMin !== null && !err && !hungClean ? { outputKept: true } : {}), durationSec });
       };
       child.once('error', (e) => settle(null, null, e));
       child.once('exit', (code, signal) => settle(code, signal));
@@ -2032,9 +2184,11 @@ export class UnityBroker {
    *  card left blocked is put on the watch that tells the Boss after UNITY_RESULT_BOSS_NOTICE_MIN_DEFAULT minutes. */
   private reportToCard(agentId: string, cardId: string, reqId: string, resultPath: string, result: UnityResult): { carded: boolean; line: string } {
     const card = this.deps.card?.(cardId) ?? null;
-    if (!card || card.assignee !== agentId) return { carded: false, line: '' };
-    const refusal = cardResumeRefusal(card, agentId);
-    const held = Boolean(card.unityBroker) || card.openBrokerRequest === true;
+    // Card 564: the worker's own restart park holds the card (assignee '') while the run is in flight; the hive ends the park.
+    const restartParked = Boolean(card) && !card!.assignee && card!.releasedBy === agentId && (card!.workerWait as { kind?: string } | undefined)?.kind === 'restart';
+    if (!card || (card.assignee !== agentId && !restartParked)) return { carded: false, line: '' };
+    const refusal = restartParked ? null : cardResumeRefusal(card, agentId);
+    const held = restartParked || Boolean(card.unityBroker) || card.openBrokerRequest === true;
     if (refusal === null && held && this.deps.jobResult) {
       const move = !unityWaitingCardIds(this.deps.hiveRoot(), agentId).has(cardId);
       const entry: JobResult = {
@@ -2046,6 +2200,7 @@ export class UnityBroker {
       const out = this.deps.jobResult(agentId, cardId, entry, move);
       this.deps.log({ kind: 'job-result-to-card', agentId, cardId, reqId, jobKind: 'unity', ok: result.ok, outcome: out });
       if (out !== 'not-applied') return { carded: true, line: '' };
+      if (restartParked) return { carded: false, line: '' };
     }
     if (!held) {
       this.deps.log({ kind: 'unity-card-not-resumed', agentId, cardId, reqId, reason: 'the card holds no Unity wait' });
@@ -2284,17 +2439,14 @@ export class UnityBroker {
           continue;
         }
         const stallLog = join(run.resultsDir, 'unity.log');
-        const { minutes: stallMin, loading } = effectiveStallMinutes(this.deps.stallMinutes?.(), !!run.args?.includes('-runTests'), stallLog, this.deps.loadStallMinutes?.());
+        const { minutes: stallMin, loading } = effectiveStallMinutes(this.deps.stallMinutes?.(), !!run.args?.includes('-runTests'), stallLog, this.deps.loadStallMinutes?.(), runScanKey(`${run.agentId}/${run.reqId}`, run.startedMs));
         const hung = hungMinutesFor(this.deps.hungAfterWorkMinutes?.());
         if (now - run.startedMs > run.timeoutSec * 1000) run.stopping = { why: 'timeout' };
         else {
           // The live stall watch's rule (card unity-exit-hang): a shutdown line plus a quiet log is hung after work.
-          const quietMs = now - lastRunProgressMs(run.resultsDir, run.project, run.startedMs);
-          if (hung > 0 && quietMs > hung * MS_PER_MIN && unityShutdownStarted(readLogTail(stallLog))) {
-            run.stopping = { why: 'hung', minutes: hung };
-          } else if (stallMin > 0 && quietMs > stallMin * MS_PER_MIN) {
-            run.stopping = { why: 'stall', minutes: stallMin, ...(loading ? { note: loadStallNote(stallLog) } : {}) };
-          }
+          const quiet = runQuietVerdict(run.resultsDir, run.project, run.startedMs, now, hung, stallMin);
+          if (quiet === 'hung') run.stopping = { why: 'hung', minutes: hung };
+          else if (quiet === 'stall') run.stopping = { why: 'stall', minutes: stallMin, ...(loading ? { note: loadStallNote(stallLog) } : {}) };
         }
         if (run.stopping) {
           signalGroup(run.pgid, 'SIGTERM');
@@ -2312,8 +2464,10 @@ export class UnityBroker {
         // Remove only the mount points the run's own Camp created; a folder the checkout had stays.
         try { removeMountPoints(run.createdMounts ?? [], run.mounts ?? []); } catch { /* best-effort */ }
         clearSandboxPidFiles(run.project);
+        this.returnHeldWebLibrary(run.project);
         this.running.delete(run.project);
         this.runInfo.delete(run.project);
+        dropLoadScan(join(run.resultsDir, 'unity.log'));
       }
     }
   }
@@ -2328,7 +2482,13 @@ export class UnityBroker {
         ? `timed out after ${run.timeoutSec}s; the process group was killed`
         : run.stopping.why === 'hung' ? hungAfterWorkReason(run.stopping.minutes)
         : `stalled: no progress (unity.log, console.log or Library) for ${run.stopping.minutes} minutes${run.stopping.note ?? ''}; the process group was killed`;
-      result = { ok: false, exitCode: null, reason: why + ADOPTED_SUFFIX, ...(run.stopping.why === 'hung' ? { outputKept: true } : {}), durationSec };
+      const hungMinutes = run.stopping.why === 'hung' ? run.stopping.minutes : null;
+      const cleanProblem = hungMinutes !== null && unityCleanBatchmodeExit(tail) ? testRunProblem(run.args, run.resultsDir) : null;
+      result = hungMinutes !== null && unityCleanBatchmodeExit(tail)
+        ? (cleanProblem
+          ? { ok: false, exitCode: 0, reason: cleanProblem + ADOPTED_SUFFIX, durationSec }
+          : { ok: true, exitCode: 0, reason: hungCleanNote(hungMinutes) + ADOPTED_SUFFIX, durationSec })
+        : { ok: false, exitCode: null, reason: why + ADOPTED_SUFFIX, ...(run.stopping.why === 'hung' ? { outputKept: true } : {}), durationSec };
     } else {
       result = { ...adoptedExitResult(tail, run.args, run.resultsDir), durationSec };
     }

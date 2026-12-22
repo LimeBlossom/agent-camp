@@ -67,7 +67,7 @@ test('parseModelEntry accepts object entries, provider/model strings, and agy al
 
 const TIERS = {
   strong: [{ provider: 'claude', model: 'claude-opus-5-5' }, { provider: 'antigravity', model: 'Gemini 4 Argon (Medium)' }],
-  medium: [{ provider: 'claude', model: 'claude-sonnet-5-5' }],
+  medium: [{ provider: 'claude', model: 'claude-sonnet-5-6' }],
   light: [{ provider: 'antigravity', model: 'Gemini 3.8 Flash (High)' }, { provider: 'codex', model: 'gpt-6-luna' }]
 };
 
@@ -95,7 +95,7 @@ test('planAgentConfigMessage validates tier, bulk ids, provider and entryExclusi
   assert.equal(engine.patches[0].tier, undefined);
   assert.equal(engine.patches[0].engineChanged, true);
   assert.match(engine.patches[0].command, /^codex/);
-  assert.deepEqual(engine.patches[0].effectiveLadder.map((e) => e.model), ['claude-sonnet-5-5', 'Gemini 3.8 Flash (High)', 'gpt-6-luna', 'claude-opus-5-5', 'Gemini 4 Argon (Medium)']);
+  assert.deepEqual(engine.patches[0].effectiveLadder.map((e) => e.model), ['claude-sonnet-5-6', 'Gemini 3.8 Flash (High)', 'gpt-6-luna', 'claude-opus-5-5', 'Gemini 4 Argon (Medium)']);
 
   const badBulk = planAgentConfigMessage({ isBoss: true, agents, tiers: TIERS, body: { ids: ['god-1', 'worker-2'], tier: 'medium' } });
   assert.equal(badBulk.ok, false);
@@ -143,7 +143,7 @@ test('HiveManager routes Boss agent-config outbox message to RosterStore, fleet.
     savedAt: new Date(0).toISOString(),
     agents: [
       { id: 'god-1', name: 'Oak', provider: 'claude', model: 'claude-opus-5-5', command: 'claude --model claude-opus-5-5', isGod: true },
-      { id: 'worker-1', name: 'Bulbasaur', provider: 'claude', model: 'claude-sonnet-5-5', command: 'claude --model claude-sonnet-5-5', tier: 'medium' }
+      { id: 'worker-1', name: 'Bulbasaur', provider: 'claude', model: 'claude-sonnet-5-6', command: 'claude --model claude-sonnet-5-6', tier: 'medium' }
     ],
     archived: [],
     restorable: [
@@ -158,7 +158,7 @@ test('HiveManager routes Boss agent-config outbox message to RosterStore, fleet.
     ts: Date.now(),
     agents: [
       { id: 'god-1', name: 'Oak', model: 'claude-opus-5-5', ladder: [{ provider: 'claude', model: 'claude-opus-5-5' }] },
-      { id: 'worker-1', name: 'Bulbasaur', model: 'claude-sonnet-5-5', ladder: [{ provider: 'claude', model: 'claude-sonnet-5-5' }] },
+      { id: 'worker-1', name: 'Bulbasaur', model: 'claude-sonnet-5-6', ladder: [{ provider: 'claude', model: 'claude-sonnet-5-6' }] },
       { id: 'worker-2', name: 'Squirtle', model: 'gpt-6-luna', ladder: [{ provider: 'codex', model: 'gpt-6-luna' }] }
     ]
   });
@@ -223,7 +223,7 @@ test('agent-config sets a camp model tier; per-agent ladders are refused with a 
   const agents = baseAgents();
   const tiers = {
     strong: [{ provider: 'claude', model: 'claude-opus-5-5' }],
-    medium: [{ provider: 'claude', model: 'claude-sonnet-5-5' }],
+    medium: [{ provider: 'claude', model: 'claude-sonnet-5-6' }],
     light: [{ provider: 'antigravity', model: 'Gemini 3.8 Flash (High)' }]
   };
   const ok = planAgentConfigMessage({ isBoss: true, agents, tiers, body: { id: 'god-1', tier: 'light' } });

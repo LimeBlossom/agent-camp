@@ -16,7 +16,7 @@
  */
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import { dirname, join, relative, isAbsolute, sep } from 'node:path';
+import { basename, dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { gitDirsOf } from './gitDirs';
 import { LOCAL_LOOPBACK_PORT } from './localEngine';
 import { VAULT_KEEPER_ROLE } from '../shared/vaultKeeperRole';
@@ -598,6 +598,20 @@ export const JAIL_PROXY_PORT = 18080;
 export const JAIL_NET_SCRIPT = 'jail-net.cjs';
 export const JAIL_NET_SOCK = 'proxy.sock';
 
+/** Google Chrome's install dir, and where the jail moves it. Ubuntu's AppArmor profile "chrome"
+ *  attaches to /opt/google/chrome/chrome and, stacked under bwrap's profile, denies every
+ *  socket() with EACCES (card 613: net::ERR_ACCESS_DENIED on loopback). AppArmor matches the
+ *  resolved path, so the jail binds the install at another path and leaves a symlink at the old one. */
+export const CHROME_DIR = '/opt/google/chrome';
+export const CHROME_JAIL_DIR = '/opt/google/chrome-jail';
+
+/** bwrap args that hide the Chrome install behind CHROME_JAIL_DIR; empty when Chrome is not installed. */
+export function chromeRelocation(dir = CHROME_DIR, moved = CHROME_JAIL_DIR): string[] {
+  if (!existsSync(dir)) return [];
+  const parent = dirname(dir);
+  return ['--tmpfs', parent, '--ro-bind', dir, moved, '--symlink', basename(moved), dir];
+}
+
 export function jailArgv(plan: JailPlan, command: string[]): string[] {
   const net = plan.net;
   const cmd = net
@@ -611,6 +625,7 @@ export function jailArgv(plan: JailPlan, command: string[]): string[] {
     '--proc', '/proc',
     '--tmpfs', '/tmp',
     '--setenv', 'TMPDIR', '/tmp',
+    ...chromeRelocation(),
     ...plan.writable.flatMap((d) => ['--bind', d, d]),
     ...plan.readOnly.flatMap((d) => ['--ro-bind', d, d]),
     ...(plan.gitOver ?? []).flatMap((d) => ['--bind', d, d]),

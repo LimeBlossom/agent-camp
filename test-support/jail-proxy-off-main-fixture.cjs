@@ -2,17 +2,17 @@
 // Shared by the jail-proxy-off-main*.test.cjs files.
 const { mkdtempSync, rmSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
-const { tmpdir } = require('node:os');
+const { jailFixtureRoot } = require('./jail-test-env.cjs');
 const loadTs = require('./load-ts.cjs');
 
 const ROOT = join(__dirname, '..');
 const { JailProxyHost, ALLOW_QUERY_TIMEOUT_MS } = loadTs('src/main/jailProxyHost.ts');
 
-function fixture(t) {
-  const dir = mkdtempSync(join(tmpdir(), 'jail-off-main-'));
+function fixture(t, hostOpts = {}) {
+  const dir = mkdtempSync(join(jailFixtureRoot(), 'jail-off-main-'));
   const script = join(dir, 'child.cjs');
   writeFileSync(script, `require(${JSON.stringify(join(ROOT, 'test-support/load-ts.cjs'))})('src/main/jailProxyChild.ts');\n`);
-  const host = new JailProxyHost({ script });
+  const host = new JailProxyHost({ script, ...hostOpts });
   t.after(() => { host.dispose(); rmSync(dir, { recursive: true, force: true }); });
   return { dir, host, sock: join(dir, 'proxy.sock') };
 }

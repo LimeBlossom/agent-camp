@@ -35,8 +35,8 @@ test('the local launcher follows the current AppImage and returns while it runs 
   fs.mkdirSync(share, { recursive: true })
   fs.writeFileSync(path.join(bin, 'systemd-run'), `#!/bin/sh
 set -eu
-[ "$1 $2 $3 $4" = "--user --scope --slice=camp-ui.slice -q" ]
-shift 4
+[ "$1 $2 $3 $4 $5" = "--user --scope --slice=camp-ui.slice -q --property=OOMPolicy=continue" ]
+shift 5
 exec "$@"
 `, { mode: 0o755 })
   const image = path.join(share, 'Build with spaces.AppImage')

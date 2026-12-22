@@ -4,6 +4,7 @@
 // same card-done path as a done to "boss": the typed-tokens refusal, the auto-block park, and the same Boss mail.
 // Card task-20261206105429-2080 (follow-up of 2066): the boss-target checks matched only boss/god/human.
 
+const { handledDones } = require('../test-support/done-mail.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -54,7 +55,7 @@ test('through the outbox: a done to harness after tokens are patched takes the s
   hive.routeOnce();
   const c = hive.tasks().tasks.find((x) => x.id === 'camp-1');
   assert.ok(c.review);
-  assert.equal(c.notes, AUTO_BLOCK_NOTE);
+  assert.ok(String(c.notes).startsWith(AUTO_BLOCK_NOTE));
   assert.equal(hive.inbox('w1').length, 0, 'no refusal mailed back');
-  assert.ok(hive.inbox('god-1').some((m) => m.subject === 'camp-1 done'), 'the done reaches the Boss');
+  assert.ok(handledDones(hive).some((m) => m.subject === 'camp-1 done'), 'the done reaches the Boss');
 });

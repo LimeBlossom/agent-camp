@@ -95,7 +95,7 @@ test('a resolver that fixes it and a reviewer that passes it give a scratch-reba
   assert.deepEqual(calls.map((c) => c.role), ['resolver', 'reviewer']);
   assert.match(calls[0].prompt, /app\.txt/);
   assert.match(calls[1].prompt, /branch\+target/);
-  assert.equal(calls[0].model, 'claude-opus-5-5');
+  assert.equal(calls[0].model, 'claude-opus-5-6');
 });
 
 test('a branch with two conflicting commits is resolved stop by stop', async (t) => {
@@ -223,8 +223,8 @@ test('the resolver runs on the claude CLI with Edit confined to its real tree an
     seen.push({ argv, cwd });
     return { code: 0, stdout: JSON.stringify({ result: 'done', is_error: false }) };
   });
-  const resolver = await agent({ role: 'resolver', model: 'claude-opus-5-5', prompt: 'p', cwd: link, timeoutMs: 1000 });
-  const reviewer = await agent({ role: 'reviewer', model: 'claude-opus-5-5', prompt: 'p', cwd: link, timeoutMs: 1000 });
+  const resolver = await agent({ role: 'resolver', model: 'claude-opus-5-6', prompt: 'p', cwd: link, timeoutMs: 1000 });
+  const reviewer = await agent({ role: 'reviewer', model: 'claude-opus-5-6', prompt: 'p', cwd: link, timeoutMs: 1000 });
   assert.deepEqual([resolver, reviewer], [{ ok: true, text: 'done' }, { ok: true, text: 'done' }]);
   const flag = (argv, name) => argv.args[argv.args.indexOf(name) + 1];
   assert.equal(flag(seen[0].argv, '--tools'), 'Read,Grep,Glob,Edit');

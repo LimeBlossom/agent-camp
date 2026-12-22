@@ -84,6 +84,8 @@ export default defineConfig({
           mergeEvalChild: resolve(__dirname, 'src/main/mergeEvalChild.ts'),
           // Outside sessions' propose-only MCP; runs under plain node, so no electron imports.
           campProposeMcpServer: resolve(__dirname, 'src/main/campProposeMcpServer.ts'),
+          // Opportunity alerts, run by a timer outside Camp under plain node, so no electron imports.
+          opportunityAlertRunner: resolve(__dirname, 'src/main/opportunityAlertRunner.ts'),
           // A Codex agent's Claude helper (camp_helper in its config.toml).
           claudeHelperMcpServer: resolve(__dirname, 'src/main/claudeHelperMcpServer.ts')
         }

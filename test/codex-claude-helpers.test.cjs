@@ -113,12 +113,12 @@ test('a Claude agent keeps its subagents: no Codex switch on its command line', 
 // --- 2. Codex agents start Claude helpers ---
 
 test('the helper launches Claude, read-only by default, on the model it is given', () => {
-  const { command, args } = claudeHelperArgv({ task: 'sweep the logs', model: 'claude-sonnet-5-5' });
+  const { command, args } = claudeHelperArgv({ task: 'sweep the logs', model: 'claude-sonnet-5-6' });
   assert.equal(command, 'claude');
   assert.ok(!/codex/i.test([command, ...args].join(' ')));
   assert.ok(args.includes('-p'));
   assert.deepEqual(args.slice(-2), ['--', 'sweep the logs']);
-  assert.equal(args[args.indexOf('--model') + 1], 'claude-sonnet-5-5');
+  assert.equal(args[args.indexOf('--model') + 1], 'claude-sonnet-5-6');
   assert.equal(args[args.indexOf('--output-format') + 1], 'json');
   const allowed = args[args.indexOf('--allowedTools') + 1].split(',');
   assert.deepEqual(allowed.sort(), ['Glob', 'Grep', 'Read']);

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
@@ -7,9 +7,12 @@ import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { suiteRegressions, type CampSuitePlan, type CampSuiteResult, type SuiteFailure, type SuiteRun } from './campMergeSuite';
 import { cleanGitEnv } from './suiteNode';
+import { inAgentScope } from './agentScope';
+import { execInGroup } from './jobDeadline';
 
 // Card 3987: Camp gates a WWR (GT) merge itself. On the candidate and on the base head it runs the Core fast suite,
 // reads the Unity compile errors and runs EditMode, then declines only the failures the base does not already have.
+// A candidate that changes nothing under GT_UNITY_INPUTS runs the Core lane only.
 
 /** The Core lane runs the fast suite: Slow diagnostics can run for over an hour and never gate a merge. */
 export const GT_CORE_FILTER = 'Category!=Slow';
@@ -17,16 +20,28 @@ export const GT_CORE_PROJECT = 'Core.Tests/Core.Tests.csproj';
 
 export type GtLane = 'Core' | 'EditMode' | 'Compile';
 
-/** One committed snapshot of the WWR tree, gated. */
+/** Which lanes a snapshot runs: 'core' skips Unity (compile and EditMode), 'all' runs all three. */
+export type GtLanes = 'core' | 'all';
+
+/** The folders Unity reads. Unity loads Core as the committed Assets/Plugins DLL, never from Core source. */
+export const GT_UNITY_INPUTS = ['Assets/', 'Packages/', 'ProjectSettings/'];
+
+export function touchesUnity(paths: readonly string[]): boolean {
+  return paths.some((p) => GT_UNITY_INPUTS.some((dir) => p.startsWith(dir)));
+}
+
+/** One committed snapshot of the WWR tree, gated. editMode is null when the snapshot ran the Core lane only. */
 export interface GtSnapshotRun {
   compileErrors: string[];
   core: SuiteRun;
-  editMode: SuiteRun;
+  editMode: SuiteRun | null;
 }
 
 export interface GtSuiteOptions {
   /** Runs the three lanes on one committed snapshot; tests fake it. */
-  runSnapshot?: (repo: string, head: string, signal?: AbortSignal) => Promise<GtSnapshotRun>;
+  runSnapshot?: (repo: string, head: string, signal?: AbortSignal, lanes?: GtLanes) => Promise<GtSnapshotRun>;
+  /** The paths that differ between base and candidate; tests fake it. Null when git could not say. */
+  changedPaths?: (repo: string, base: string, candidate: string) => string[] | null;
   /** Aborts both runs (the gate job timed out). */
   signal?: AbortSignal;
 }
@@ -69,6 +84,8 @@ export function parseNUnitResults(xml: string): SuiteRun {
 
 /** A dotnet test TRX as the Core lane. Throws when the file has no counters. */
 export function parseTrxResults(xml: string): SuiteRun {
+  // A killed test host still leaves a TRX whose totals cover only the tests that had finished.
+  if (/<RunInfo\b[^>]*outcome="Error"[^>]*>\s*<Text>The active test run was aborted/.test(xml)) throw new Error('the Core run was aborted before it finished (its test host was killed or crashed)');
   const counters = /<Counters\b[^>]*>/.exec(xml);
   const total = counters ? attr(counters[0], 'total') : undefined;
   const failedCount = counters ? attr(counters[0], 'failed') : undefined;
@@ -95,12 +112,14 @@ export function unityCompileErrors(log: string): string[] {
 }
 
 function snapshotFailures(run: GtSnapshotRun): SuiteFailure[] {
-  return [...run.compileErrors.map((e) => failure('Compile', e)), ...run.core.failures, ...run.editMode.failures];
+  return [...run.compileErrors.map((e) => failure('Compile', e)), ...run.core.failures, ...(run.editMode?.failures ?? [])];
 }
 
 function laneSummary(run: GtSnapshotRun): string {
   const compile = run.compileErrors.length ? `, ${run.compileErrors.length} compile errors` : '';
-  return `WWR gate: Core (${GT_CORE_FILTER}) ${run.core.tests} tests, ${run.core.failed} failed; EditMode ${run.editMode.tests} tests, ${run.editMode.failed} failed${compile}`;
+  const core = `WWR gate: Core (${GT_CORE_FILTER}) ${run.core.tests} tests, ${run.core.failed} failed`;
+  if (!run.editMode) return `${core}; Unity compile and EditMode skipped (no Unity files changed)`;
+  return `${core}; EditMode ${run.editMode.tests} tests, ${run.editMode.failed} failed${compile}`;
 }
 
 const BASELINE_CACHE_SIZE = 8;
@@ -108,9 +127,10 @@ const baselineRuns = new Map<string, Promise<GtSnapshotRun>>();
 
 /** A base head's gate result depends on that sha alone, so candidates against one base share one run. A failed run is
  *  dropped so the next candidate retries it. */
-function baselineRun(repo: string, base: string, run: () => Promise<GtSnapshotRun>): Promise<GtSnapshotRun> {
-  const key = `${repo}\0${base}`;
-  const cached = baselineRuns.get(key);
+function baselineRun(repo: string, base: string, lanes: GtLanes, run: () => Promise<GtSnapshotRun>): Promise<GtSnapshotRun> {
+  const key = `${repo}\0${base}\0${lanes}`;
+  // A full base run also answers a Core-only candidate.
+  const cached = baselineRuns.get(key) ?? (lanes === 'core' ? baselineRuns.get(`${repo}\0${base}\0all`) : undefined);
   if (cached) return cached;
   const fresh = run();
   baselineRuns.set(key, fresh);
@@ -125,25 +145,40 @@ export function clearGtBaselineRuns(): void {
 
 const firstLine = (error: unknown): string => (error instanceof Error ? error.message : String(error)).split('\n')[0];
 
+function gitChangedPaths(repo: string, base: string, candidate: string): string[] | null {
+  try {
+    return execFileSync('git', ['-C', repo, 'diff', '--name-only', '--no-renames', base, candidate], { env: cleanGitEnv(), encoding: 'utf8', maxBuffer: OUTPUT_MAX_BUFFER }).split('\n').filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
+/** A candidate that changes nothing Unity reads runs the Core lane only, on itself and on its base. */
+export function gtLanesFor(plan: CampSuitePlan, changedPaths: GtSuiteOptions['changedPaths'] = gitChangedPaths): GtLanes {
+  const paths = changedPaths(plan.repo, plan.base, plan.candidate);
+  return paths && !touchesUnity(paths) ? 'core' : 'all';
+}
+
 /** Gate one WWR candidate against its base head. Only a red candidate waits for the base run. */
 export async function runGtMergeSuite(plan: CampSuitePlan, options?: GtSuiteOptions): Promise<CampSuiteResult> {
   const snapshot = options?.runSnapshot ?? defaultGtSnapshotRunner();
   let revision = plan.candidate;
   try {
-    const candidate = await snapshot(plan.repo, plan.candidate, options?.signal);
+    const lanes = gtLanesFor(plan, options?.changedPaths);
+    const candidate = await snapshot(plan.repo, plan.candidate, options?.signal, lanes);
     const failures = snapshotFailures(candidate);
     if (failures.length === 0) return { ok: true, line: laneSummary(candidate) };
     revision = plan.base;
-    const base = await baselineRun(plan.repo, plan.base, () => snapshot(plan.repo, plan.base, options?.signal));
+    const base = await baselineRun(plan.repo, plan.base, lanes, () => snapshot(plan.repo, plan.base, options?.signal, lanes));
     const regressions = suiteRegressions(failures, snapshotFailures(base));
     if (regressions.length === 0) {
       revision = plan.candidate;
-      if (candidate.editMode.tests === 0) throw new Error('EditMode ran no tests because Unity compilation failed');
+      if (candidate.editMode?.tests === 0) throw new Error('EditMode ran no tests because Unity compilation failed');
       return { ok: true, line: `${laneSummary(candidate)} (also failing on target)` };
     }
     return {
       ok: false,
-      reason: `WWR gate (Core fast, compile, EditMode) found regressions against ${plan.base.slice(0, 8)}:\n${regressions.map(({ label }) => `- ${label}`).join('\n')}`,
+      reason: `WWR gate (${lanes === 'core' ? 'Core fast only, no Unity files changed' : 'Core fast, compile, EditMode'}) found regressions against ${plan.base.slice(0, 8)}:\n${regressions.map(({ label }) => `- ${label}`).join('\n')}`,
       failing: regressions.map(({ label }) => label),
       messages: regressions.flatMap(({ label, message }) => (message ? [{ label, message }] : []))
     };
@@ -378,10 +413,10 @@ export function brokerEditModeRunner(queue: () => BrokerQueue | null, options: B
   };
 }
 
-function defaultGtSnapshotRunner(): (repo: string, head: string, signal?: AbortSignal) => Promise<GtSnapshotRun> {
-  return (repo, head, signal) => {
-    if (!editModeRunner) return Promise.reject(new Error('no Unity broker is wired for the EditMode lane'));
-    return runGtSnapshot(repo, head, { runEditMode: editModeRunner, scratchRoot: snapshotScratchRoot }, signal);
+function defaultGtSnapshotRunner(): (repo: string, head: string, signal?: AbortSignal, lanes?: GtLanes) => Promise<GtSnapshotRun> {
+  return (repo, head, signal, lanes = 'all') => {
+    if (!editModeRunner && lanes === 'all') return Promise.reject(new Error('no Unity broker is wired for the EditMode lane'));
+    return runGtSnapshot(repo, head, { runEditMode: editModeRunner ?? (() => Promise.reject(new Error('no Unity broker'))), scratchRoot: snapshotScratchRoot }, signal, lanes);
   };
 }
 
@@ -391,15 +426,15 @@ const gateTreeQueues = new Map<string, Promise<unknown>>();
  *  worktree under the scratch root: every snapshot checks its head out there, so Unity imports the Library once and
  *  later runs reuse it. The Library is copied from the repo only when the gate worktree is first made (a full copy
  *  when the scratch root is on another disk). Snapshots of one repo run one at a time. */
-export function runGtSnapshot(repo: string, head: string, deps: GtSnapshotDeps, signal?: AbortSignal): Promise<GtSnapshotRun> {
+export function runGtSnapshot(repo: string, head: string, deps: GtSnapshotDeps, signal?: AbortSignal, lanes: GtLanes = 'all'): Promise<GtSnapshotRun> {
   const gateRoot = join(deps.scratchRoot ?? tmpdir(), 'md-gt-gate', createHash('sha1').update(repo).digest('hex').slice(0, 12));
-  const run = (gateTreeQueues.get(gateRoot) ?? Promise.resolve()).catch(() => undefined).then(() => gtSnapshotInTree(repo, head, gateRoot, deps, signal));
+  const run = (gateTreeQueues.get(gateRoot) ?? Promise.resolve()).catch(() => undefined).then(() => gtSnapshotInTree(repo, head, gateRoot, deps, signal, lanes));
   gateTreeQueues.set(gateRoot, run);
   void run.catch(() => undefined).then(() => { if (gateTreeQueues.get(gateRoot) === run) gateTreeQueues.delete(gateRoot); });
   return run;
 }
 
-async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, deps: GtSnapshotDeps, signal?: AbortSignal): Promise<GtSnapshotRun> {
+async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, deps: GtSnapshotDeps, signal: AbortSignal | undefined, lanes: GtLanes): Promise<GtSnapshotRun> {
   if (signal?.aborted) throw new Error('the gate was cancelled');
   const tree = join(gateRoot, 'tree');
   const git = (cwd: string, args: string[]): Promise<unknown> => exec('git', ['-C', cwd, ...args], { env: cleanGitEnv(), signal, maxBuffer: OUTPUT_MAX_BUFFER });
@@ -417,9 +452,14 @@ async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, de
   const scratch = await mkdtemp(join(gateRoot, 'run-'));
   try {
     const trx = join(scratch, 'core.trx');
-    const coreRun = exec('dotnet', ['test', join(tree, GT_CORE_PROJECT), '--filter', GT_CORE_FILTER, '-v', 'q', '--logger', `trx;LogFileName=${trx}`], { cwd: tree, signal, timeout: deps.coreTimeoutMs ?? CORE_TIMEOUT_MS, maxBuffer: OUTPUT_MAX_BUFFER })
+    const dotnet = inAgentScope('dotnet', ['test', join(tree, GT_CORE_PROJECT), '--filter', GT_CORE_FILTER, '-v', 'q', '--logger', `trx;LogFileName=${trx}`]);
+    const coreRun = execInGroup(dotnet.file, dotnet.args, { cwd: tree, signal, timeoutMs: deps.coreTimeoutMs ?? CORE_TIMEOUT_MS, maxBuffer: OUTPUT_MAX_BUFFER })
       .catch((error: { code?: unknown }) => { if (typeof error?.code !== 'number') throw error; });
     const resultsXml = join(scratch, 'editmode-results.xml');
+    if (lanes === 'core') {
+      await coreRun;
+      return { compileErrors: [], core: parseTrxResults(await readFile(trx, 'utf8')), editMode: null };
+    }
     const editRun = deps.runEditMode(tree, resultsXml, signal);
     // Both lanes settle before the tree is released to the next snapshot, also when one of them failed.
     const [coreDone, editDone] = await Promise.allSettled([coreRun, editRun]);

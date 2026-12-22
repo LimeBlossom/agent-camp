@@ -12,7 +12,7 @@ const rmTree = require('../test-support/rm-tree.cjs');
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { createAgentRestarter } = loadTs('src/main/agentRestart.ts');
 
-const MODEL = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const MODEL = { provider: 'claude', model: 'claude-sonnet-5-6' };
 
 test('a card that cannot start falls back to the next startable card, and the Boss hears of the refusal once', async (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-fallback-'));

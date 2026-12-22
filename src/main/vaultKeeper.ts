@@ -2,7 +2,14 @@ import { readdirSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 const ENTRY_NAME = /^\d{8}T\d{6}Z-[a-z0-9-]+-[a-z0-9-]+\.md$/;
-const KEEPER_DISPOSITION = /^keeper: (?:written .+ [0-9a-f]{7,40}|known .+|cut .+)$/m;
+/** The three forms a keeper verdict takes, on an inbox entry and on a card's vault pass. */
+export const KEEPER_VERDICT = 'written .+ [0-9a-f]{7,40}|known .+|cut .+';
+const KEEPER_DISPOSITION = new RegExp('^keeper: (?:' + KEEPER_VERDICT + ')$', 'm');
+
+/** The agent the hive's vault-inbox/KEEPER file names, or null when the hive has no keeper. */
+export function keeperOf(hiveRoot: string): string | null {
+  try { return readFileSync(join(hiveRoot, 'vault-inbox', 'KEEPER'), 'utf8').trim() || null; } catch { return null; }
+}
 
 function readDisposition(filedPath: string): { bytes: Buffer; disposition: string } | null {
   if (!lstatSync(filedPath).isFile()) return null;
@@ -23,9 +30,7 @@ function readDisposition(filedPath: string): { bytes: Buffer; disposition: strin
  */
 export function verifiedKeeperOriginals(agentId: string, hiveRoot: string): string[] {
   const vault = join(hiveRoot, 'vault-inbox');
-  try {
-    if (readFileSync(join(vault, 'KEEPER'), 'utf8').trim() !== agentId) return [];
-  } catch { return []; }
+  if (keeperOf(hiveRoot) !== agentId) return [];
 
   let names: string[];
   try { names = readdirSync(vault); } catch { return []; }

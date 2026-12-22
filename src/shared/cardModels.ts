@@ -39,7 +39,7 @@ export function recordModelRun(models: readonly CardModelRun[] | undefined, run:
   return list.slice(-MODEL_RUN_CAP);
 }
 
-/** Each model once, with its distinct efforts, in first-use order: "claude-sonnet-5-5 (medium), claude-opus-5-5 (high)". */
+/** Each model once, with its distinct efforts, in first-use order: "claude-sonnet-5-6 (medium), claude-opus-5-6 (high)". */
 export function modelsLabel(models: readonly CardModelRun[] | undefined): string {
   const efforts = new Map<string, string[]>();
   for (const r of models ?? []) {

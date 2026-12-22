@@ -76,7 +76,9 @@ import { closingTime, runtimeModelCatalog } from './mainStall';
 import { mergeOnlyOn, setMergeOnlyByLime, setRestartPending } from './mainPool';
 import { agentSessionLog, clearAgentPin, engineReadings, exclusionFor, limitHits, limitRosterAgents, limitWaits, liveSessions, modelSwitcher, previouslyExhausted, switchChoices } from './mainEngine';
 import { workerTokensUsed } from './mainSpawnRequests';
-import { agentSdkScheduler, gamingModeMonitor } from './mainBrokers';
+import { agentSdkScheduler, gamingModeMonitor, opportunityDeps } from './mainBrokers';
+import { cardList, changeOpportunityNow, readOpportunities } from './opportunityStore';
+import { localDay, opportunityViews, type OpportunityChange } from '../shared/opportunities';
 import { bootstrapHiveServices, runAgentSdkBeat, sdkEnrolledNow, stopEphemeralWorkerWatcher } from './mainServices';
 
 // ─── IPC: theme packs ───────────────────────────────────────────────────────
@@ -653,6 +655,25 @@ export function installIpc(): void {
     if (typeof cardId !== 'string' || typeof resultAt !== 'string' || (reason !== undefined && typeof reason !== 'string')) return { ok: false, error: 'invalid reopen' };
     if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
     return hive.reopenResultCard(cardId, resultAt, reason ?? '');
+  });
+  ipcMain.handle('hive:opportunities', () => {
+    const root = hive.root();
+    if (!root) return { ok: false, error: 'hive disabled (no harnessHome)' };
+    try {
+      return { ok: true, views: opportunityViews(readOpportunities(root), cardList(hive.tasks()), localDay(new Date())) };
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  });
+  ipcMain.handle('hive:saveOpportunity', (_evt, change: unknown) => {
+    const root = hive.root();
+    if (!change || typeof change !== 'object' || Array.isArray(change)) return { ok: false, error: 'invalid opportunity' };
+    if (!root) return { ok: false, error: 'hive disabled (no harnessHome)' };
+    try {
+      return changeOpportunityNow(root, change as OpportunityChange, 'human', opportunityDeps);
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
   });
   ipcMain.handle('hive:projects', () => [...getValidProjects(hive.root() ?? undefined)]);
   ipcMain.handle('hive:addBacklogItem', (_evt, input: unknown): BacklogAddResult => {

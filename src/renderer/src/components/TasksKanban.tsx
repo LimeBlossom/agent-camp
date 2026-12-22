@@ -23,6 +23,7 @@ import { CardRelations } from './CardRelations';
 import { CreditsCardRunControl } from './CreditsCardRunControl';
 import { MergeProgressStrip } from './MergeProgressStrip';
 import { relatedIds } from '@shared/cardRelations';
+import { type VaultPass, vaultPassOf } from '@shared/vaultPass';
 import { DAILY_REVIEW_KIND, DAILY_REVIEW_LABEL, dailyReviewCounts, isCardOrigin, isDailyReview, type CardOrigin } from '@shared/cardOrigin';
 import {
   POOL_ASSIGNEE, RETIRED_ASSIGNEE, clearFilters, columnCountLabel, isFilterActive,
@@ -83,6 +84,7 @@ export interface HiveTask {
   /** Set while Lime has the card shelved in the Backlog (shared/backlog.ts). */
   backloggedAt?: string;
   review?: { head?: string; requestedAt?: string };
+  vaultPass?: VaultPass;
   parkedAt?: string;
   bossTriage?: { at?: string; reason?: string };
   unityBroker?: unknown;
@@ -174,7 +176,8 @@ export function parseTasks(raw: unknown): HiveTask[] {
       related: Array.isArray(t.related) ? relatedIds(t.related) : undefined,
       supersededBy: typeof t.supersededBy === 'string' ? t.supersededBy : undefined,
       priority: priorityDots(t.priority),
-      createdAt: typeof t.createdAt === 'string' ? t.createdAt : new Date().toISOString(),
+      // No invented time: a card without createdAt would show the parse time and tick on every poll.
+      createdAt: typeof t.createdAt === 'string' ? t.createdAt : '',
       humanQA: Array.isArray(t.humanQA)
         ? (t.humanQA as unknown[])
           .filter((e): e is Record<string, unknown> => !!e && typeof e === 'object' && typeof (e as { q?: unknown }).q === 'string')
@@ -192,6 +195,7 @@ export function parseTasks(raw: unknown): HiveTask[] {
       // Shelved in the Backlog: kanbanColumns and waitsOnHuman read it, so it must survive the parse.
       backloggedAt: typeof t.backloggedAt === 'string' && t.backloggedAt ? t.backloggedAt : undefined,
       ...(t.review && typeof t.review === 'object' ? { review: t.review as HiveTask['review'] } : {}),
+      ...(vaultPassOf(t) ? { vaultPass: vaultPassOf(t) as VaultPass } : {}),
       ...(typeof t.parkedAt === 'string' && t.parkedAt ? { parkedAt: t.parkedAt } : {}),
       ...(t.bossTriage && typeof t.bossTriage === 'object' ? { bossTriage: t.bossTriage as HiveTask['bossTriage'] } : {}),
       ...(t.unityBroker !== undefined ? { unityBroker: t.unityBroker } : {}),
@@ -718,6 +722,12 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
             {task.models && task.models.length > 0 && (
               <div data-testid="card-models" style={{ fontFamily: 'var(--cth-font-mono)', fontSize: 12, color: 'var(--cth-ink-700)' }}>
                 {t('kanban.modelsLabel')}: {modelsLabel(task.models)}
+              </div>
+            )}
+
+            {task.vaultPass && (
+              <div data-testid="card-vault-pass" style={{ fontFamily: 'var(--cth-font-mono)', fontSize: 12, color: 'var(--cth-ink-700)' }}>
+                {t('kanban.vaultPassLabel')}: {task.vaultPass.state === 'done' ? task.vaultPass.verdict : t(task.vaultPass.sentAt ? 'kanban.vaultPassSent' : 'kanban.vaultPassQueued')}
               </div>
             )}
 

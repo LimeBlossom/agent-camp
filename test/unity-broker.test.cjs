@@ -579,16 +579,23 @@ test('a -runTests run silent before the project finished loading is killed on th
 });
 
 test('the load window does not apply once the project loaded, or to a run that is not -runTests', { skip: process.platform !== 'linux' }, async (t) => {
-  const { effectiveStallMinutes } = loadTs('src/main/unityBroker.ts');
+  const { effectiveStallMinutes, runScanKey } = loadTs('src/main/unityBroker.ts');
   const dir = tmp('md-load-window-');
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const log = path.join(dir, 'unity.log');
   fs.writeFileSync(log, 'Unloading 22 Unused Serialized files\n');
-  assert.deepEqual(effectiveStallMinutes(undefined, true, log), { minutes: 10, loading: true });
-  assert.deepEqual(effectiveStallMinutes(undefined, false, log), { minutes: 15, loading: false });
-  assert.deepEqual(effectiveStallMinutes(30, true, log), { minutes: 30, loading: false }, 'a configured value is final');
-  fs.writeFileSync(log, '[Project] Loading completed in 33.9 seconds\n');
-  assert.deepEqual(effectiveStallMinutes(undefined, true, log), { minutes: 45, loading: false });
+  const k1 = runScanKey('a/r1', 1000), k2 = runScanKey('a/r2', 2000), k3 = runScanKey('a/r3', 3000);
+  const mins = (cfg, rt, k) => effectiveStallMinutes(cfg, rt, log, undefined, k);
+  assert.deepEqual(mins(undefined, true, k1), { minutes: 10, loading: true });
+  assert.deepEqual(mins(undefined, false, k1), { minutes: 15, loading: false });
+  assert.deepEqual(mins(30, true, k1), { minutes: 30, loading: false }, 'a configured value is final');
+  // The same path rewritten (same or larger size) by a new run is scanned from its start.
+  const unloading = fs.readFileSync(log, 'utf8');
+  fs.writeFileSync(log, '[Project] Loading completed in 33.9 seconds\n'.padEnd(unloading.length + 10, ' '));
+  assert.deepEqual(mins(undefined, true, k2), { minutes: 45, loading: false });
+  // A later run on the same path with no marker gets the load window again.
+  fs.writeFileSync(log, 'Unloading only, a new run\n'.repeat(5));
+  assert.deepEqual(mins(undefined, true, k3), { minutes: 10, loading: true });
 });
 
 test('a lock file no live Unity holds is cleared when the next run is submitted', { skip: process.platform !== 'linux' }, async (t) => {
@@ -932,7 +939,7 @@ test('a broker-launched Unity (and so LightBaker under it) runs at the backgroun
   assert.equal(Number(fs.readFileSync(path.join(resDir, 'nice.txt'), 'utf8').trim()), Math.min(19, ownNice + BACKGROUND_PRIORITY.nice));
   const io = fs.readFileSync(path.join(resDir, 'ionice.txt'), 'utf8').trim();
   if (io === 'none') { t.diagnostic('ionice unavailable; IO class not checked'); return; }
-  assert.match(io, BACKGROUND_PRIORITY.ioClass === 3 ? /^idle/ : new RegExp(`^best-effort: prio ${BACKGROUND_PRIORITY.ioLevel}$`));
+  assert.match(io, /^idle/);
 });
 
 // A -runTests run that exits 2 after Unity finished its test run reports the failed counts

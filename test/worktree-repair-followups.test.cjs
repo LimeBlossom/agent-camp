@@ -413,16 +413,24 @@ test('output past the cap is killed and reported as killed', async (t) => {
 
 const pipeHoldingHook = (f) => {
   const hook = path.join(f.repo, '.git', 'hooks', 'post-checkout');
-  const pidFile = path.join(f.tmp, 'pipe-holder.pid');
-  fs.writeFileSync(hook, `#!/bin/sh\nprintf 'hook-output\\n'\nsleep 6 &\necho $! > "${pidFile}"\nexit 0\n`, { mode: 0o755 });
-  return () => {
-    try { process.kill(Number(fs.readFileSync(pidFile, 'utf8').trim()), 'SIGKILL'); } catch {}
+  // Outside f.tmp: the fixture's own cleanup runs first and would delete the pid list before the kill reads it.
+  const pidDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-holder-'));
+  const pidFile = path.join(pidDir, 'pids');
+  fs.writeFileSync(hook, `#!/bin/sh\nprintf 'hook-output\\n'\nsleep 6 &\necho $! >> "${pidFile}"\nexit 0\n`, { mode: 0o755 });
+  // Appended, not overwritten: git may run the hook more than once, and every holder must be killed.
+  const cleanup = () => {
+    let pids = [];
+    try { pids = fs.readFileSync(pidFile, 'utf8').split('\n').filter(Boolean); } catch {}
+    for (const p of pids) { try { process.kill(Number(p), 'SIGKILL'); } catch {} }
+    rmTree(pidDir);
   };
+  return { pidFile, cleanup };
 };
 
 test('a hook holding open pipes is cut by the controlled 2 s grace timer', async (t) => {
   const f = fixture(t, { submodule: false });
-  t.after(pipeHoldingHook(f));
+  const holder = pipeHoldingHook(f);
+  t.after(holder.cleanup);
   const dir = path.join(f.tmp, 'held-wt');
   const originalSetTimeout = global.setTimeout;
   let scheduledResolve;
@@ -437,7 +445,7 @@ test('a hook holding open pipes is cut by the controlled 2 s grace timer', async
     return originalSetTimeout(callback, delay, ...args);
   };
   t.after(() => { global.setTimeout = originalSetTimeout; graceTimer?.fire(); });
-  const holderPid = path.join(f.tmp, 'pipe-holder.pid');
+  const holderPid = holder.pidFile;
   const run = gitRun(f.repo, ['worktree', 'add', '--no-track', '-b', 'held/x', dir, BASE]);
   const winner = await Promise.race([
     scheduled.then((timer) => ({ timer })),
@@ -445,7 +453,7 @@ test('a hook holding open pipes is cut by the controlled 2 s grace timer', async
   ]);
   if ('timer' in winner) {
     assert.equal(winner.timer.delay, 2_000, 'the grace timer is exactly two seconds');
-    const pid = Number(fs.readFileSync(holderPid, 'utf8').trim());
+    const pid = Number(fs.readFileSync(holderPid, 'utf8').split('\n')[0]);
     assert.doesNotThrow(() => process.kill(pid, 0), 'the fixture still holds the pipes open');
     winner.timer.fire(); // advance the controlled grace clock to its 2 s deadline
   }
@@ -480,10 +488,12 @@ test('an unreadable initial worktree list fails closed before choosing a clone p
 test('a successful but truncated worktree list is unknown to the clone parser', async (t) => {
   const f = fixture(t, { submodule: false });
   const realGit = spawnSync('which', ['git'], { encoding: 'utf8' }).stdout.trim();
-  const holderPid = path.join(f.tmp, 'pipe-holder.pid');
+  // Outside f.tmp: the fixture's own cleanup runs first and would delete the pid list before the kill reads it.
+  const holderDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pipe-holder-'));
+  const holderPid = path.join(holderDir, 'pids');
   const bin = path.join(f.tmp, 'bin');
   fs.mkdirSync(bin, { recursive: true });
-  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = list ]; then\n  "${realGit}" "$@"\n  status=$?\n  sleep 6 &\n  echo $! > "${holderPid}"\n  exit $status\nfi\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nif [ "$1" = worktree ] && [ "$2" = list ]; then\n  "${realGit}" "$@"\n  status=$?\n  sleep 6 &\n  echo $! >> "${holderPid}"\n  exit $status\nfi\nexec "${realGit}" "$@"\n`, { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}${path.delimiter}${oldPath}`;
   // The holder keeps git's pipes open past its exit, so gitRun ends on its 2 s grace timer; run that timer at 50 ms.
@@ -492,7 +502,11 @@ test('a successful but truncated worktree list is unknown to the clone parser', 
   t.after(() => {
     global.setTimeout = originalSetTimeout;
     process.env.PATH = oldPath;
-    try { process.kill(Number(fs.readFileSync(holderPid, 'utf8').trim()), 'SIGKILL'); } catch {}
+    // ensureCardClone lists worktrees more than once, so each run's holder is appended and all are killed.
+    let pids = [];
+    try { pids = fs.readFileSync(holderPid, 'utf8').split('\n').filter(Boolean); } catch {}
+    for (const p of pids) { try { process.kill(Number(p), 'SIGKILL'); } catch {} }
+    rmTree(holderDir);
   });
   const got = await ensureCardClone(f.req());
   assert.ok(!('cwd' in got), JSON.stringify(got));

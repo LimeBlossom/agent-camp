@@ -227,6 +227,8 @@ async function setupFloor(t, { agentId = 'charmander-1', provider = 'antigravity
 
   const hive = new HiveManager(() => home);
   hive.setUserConfigHome(home);
+  fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({ mcpServers: { camp: { command: 'node', args: ['s.js'] } } }));
   await hive.ensureAgent({
     id: agentId,
     name: isGod ? 'Boss' : 'Charmander',
@@ -241,9 +243,10 @@ async function setupFloor(t, { agentId = 'charmander-1', provider = 'antigravity
   return { home, hive, server, fixture };
 }
 
+// The shims fail open after 5 s of silence; HIVE_HOOK_SHIM_WAIT_MS=0 removes that timer so the shim ends on the server's verdict (reply or close), never on a clock.
 function runShimOnce(shimPath, args, { env, stdin }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [shimPath, ...args], { env: { ...process.env, ...env } });
+    const child = spawn(process.execPath, [shimPath, ...args], { env: { ...process.env, HIVE_HOOK_SHIM_WAIT_MS: '0', ...env } });
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -257,6 +260,70 @@ function runShimOnce(shimPath, args, { env, stdin }) {
 }
 
 const runShim = runShimOnce;
+
+// A UDS server that records each request and answers only when the test releases it.
+async function holdingServer(dir) {
+  const net = require('node:net');
+  const sock = path.join(dir, 'hold.sock');
+  const held = [];
+  const arrivals = [];
+  let onArrival = null;
+  const server = net.createServer((c) => {
+    c.setEncoding('utf8');
+    c.on('data', () => {
+      held.push(c);
+      arrivals.push(c);
+      if (onArrival) { const f = onArrival; onArrival = null; f(); }
+    });
+    c.on('error', () => {});
+  });
+  await new Promise((r) => server.listen(sock, r));
+  return {
+    sock,
+    held,
+    arrivals,
+    nextArrival: (seen) => (arrivals.length > seen ? Promise.resolve() : new Promise((r) => { onArrival = r; })),
+    close: () => new Promise((r) => { for (const c of held) c.destroy(); server.close(r); })
+  };
+}
+
+function shimEnv(sock, wait) {
+  return { AGENT_ID: 'a1', HIVE_SOCK: sock, HIVE_HOOK_SHIM_WAIT_MS: wait };
+}
+
+const SHIM_STOP_CASES = [
+  ['HOOK_SHIM', [], { hook_event_name: 'Stop' }],
+  ['AGY_HOOK_SHIM', ['Stop'], {}],
+  ['GEMINI_HOOK_SHIM', [], { hook_event_name: 'AfterAgent' }],
+  ['GROK_HOOK_SHIM', [], { hook_event_name: 'stop' }]
+];
+for (const [name, args, payload] of SHIM_STOP_CASES) {
+  test(`${name}: HIVE_HOOK_SHIM_WAIT_MS replaces the 5 s fail-open timer and 0 removes it`, { timeout: 4000 }, async () => {
+    const docs = loadTs('src/main/hiveDocs.ts');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shim-wait-'));
+    const srv = await holdingServer(dir);
+    try {
+      const shimPath = path.join(dir, 'shim.cjs');
+      fs.writeFileSync(shimPath, docs[name]);
+      // 1 ms timer: the shim gives up while the server still holds the connection (state: held socket not closed).
+      const quick = await runShimOnce(shimPath, args, { env: shimEnv(srv.sock, '1'), stdin: payload });
+      assert.equal(quick.status, 0);
+      assert.equal(quick.stdout, '');
+      // 0: no timer. The server answers only after the 1 ms shim above has exited, so the verdict is what ends this one.
+      const seen = srv.arrivals.length;
+      const waiting = runShimOnce(shimPath, args, { env: shimEnv(srv.sock, '0'), stdin: payload });
+      await srv.nextArrival(seen);
+      const last = srv.held[srv.held.length - 1];
+      last.end('{"continue":false,"stopReason":"late"}');
+      const res = await waiting;
+      assert.equal(res.status, 0);
+      assert.equal(JSON.parse(res.stdout).stopReason, 'late');
+    } finally {
+      await srv.close();
+      rmTree(dir);
+    }
+  });
+}
 
 // A HookServer.handle whose studio hook must leave a trace entry.
 async function handleForTrace(server, fixture, payload, script) {

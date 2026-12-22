@@ -161,14 +161,14 @@ test(`done-precheck-git: leave a registered worktree under a done-precheck-* dir
   assertNoLeftovers(f);
 });
 
-test('constructing DonePrechecks (Camp start) removes stale done-precheck dirs and keeps fresh ones', (t) => {
+test('constructing DonePrechecks (Camp start) removes the dirs of dead runs at any age and keeps a live run\'s', (t) => {
   const f = floor(t);
-  const stale = path.join(f.tmpRoot, 'done-precheck-old');
-  const fresh = path.join(f.tmpRoot, 'done-precheck-new');
-  fs.mkdirSync(path.join(stale, 'wt'), { recursive: true });
-  fs.mkdirSync(fresh);
-  const old = new Date(Date.now() - 3600_000);
-  fs.utimesSync(stale, old, old);
+  const { campTempDir, campTempPrefix } = loadTs('src/main/campTempDir.ts');
+  const live = path.basename(campTempDir('done-precheck', f.tmpRoot));
+  const dead = campTempPrefix('done-precheck', { pid: 2 ** 22 + 1, start: '1', pidns: null }) + 'dead11';
+  fs.mkdirSync(path.join(f.tmpRoot, dead));
+  const legacy = 'done-precheck-old';
+  fs.mkdirSync(path.join(f.tmpRoot, legacy, 'wt'), { recursive: true });
   new DonePrechecks(async () => ({ refusal: null, evidence: null }), 1, () => {}, { tmpRoot: f.tmpRoot });
-  assert.deepEqual(fs.readdirSync(f.tmpRoot), ['done-precheck-new']);
+  assert.deepEqual(fs.readdirSync(f.tmpRoot), [live], 'the dead and the unheld legacy dirs went at once, with no age wait; the live one stayed');
 });

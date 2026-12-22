@@ -7,8 +7,9 @@
  * lifecycle (start, busy, hang, crash, backoff, failed, manual restart, quit) runs under a fake clock in tests.
  *
  * States: idle -> starting -> ready <-> busy; a crash goes to down (then starting after a backoff) or to failed after
- * maxCrashes inside crashWindowMs. A host that dies before ready (spawn throw, exit, init-error, init timeout) goes to
- * failed: it would only crash-loop, and hostRestart (allowed in failed only) brings it back by hand.
+ * maxCrashes inside crashWindowMs. A first start or hand restart that dies before ready (spawn throw, exit, init-error,
+ * init timeout) goes to failed, and hostRestart (allowed in failed only) brings it back by hand. An automatic restart that
+ * dies before ready is one more crash, so the maxCrashes cap, not a single slow boot, decides when Camp stays down.
  */
 
 export interface HostHandle {
@@ -106,6 +107,7 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
   let spawningNow = false;
   let everStarted = false;
   let startedAt = 0;
+  let autoStart = false;
   let lastPong = 0;
   let nextId = 0;
   let backoffIdx = 0;
@@ -180,12 +182,20 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
     timers.backoff = clock.setTimeout(() => { timers.backoff = undefined; if (st === 'down') spawnHost(true, true); }, delay);
   };
 
+  /** A host that never reached ready: an automatic restart goes back on the crash path, any other start fails. */
+  const failedBeforeReady = (reason: string): void => {
+    if (!autoStart) { toFailed(reason); return; }
+    rejectInflight('hive down');
+    setState('down', { error: reason });
+    afterCrash(null, reason);
+  };
+
   const onExit = (h: HostHandle, code: number | null): void => {
     if (h !== host) return; // an old host's late exit
     host = null;
     for (const k of ['ping', 'init', 'up', 'killWait'] as const) clear(k);
     if (st === 'quitting') { rejectInflight('hive quitting'); quitDone?.(); return; }
-    if (st === 'starting') { rejectInflight('hive down'); toFailed(`exited before ready (code ${code})`); return; }
+    if (st === 'starting') { rejectInflight('hive down'); failedBeforeReady(`exited before ready (code ${code})`); return; }
     if (st === 'failed' || st === 'down') return;
     rejectInflight('hive restarting');
     setState('down', { code });
@@ -281,6 +291,7 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
   /** Spawn a host and send it init. Returns an error string when the spawn throws (state is then failed). */
   const spawnHost = (restart: boolean, auto = false): string | null => {
     spawningNow = true;
+    autoStart = auto;
     try {
       const init = { t: 'init', restart, ...o.init() };
       let h: HostHandle;
@@ -309,7 +320,8 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
         timers.init = undefined;
         if (host !== h || st !== 'starting') return;
         killHost(h);
-        toFailed(`no ready in ${initMs} ms`);
+        host = null;
+        failedBeforeReady(`no ready in ${initMs} ms`);
       }, initMs);
       return null;
     } finally {

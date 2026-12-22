@@ -27,6 +27,7 @@ import { agentJobManager, fileEngineLedgerAsk, ptyRunSessions, recordWorkerEnd }
 import { bootResume, checkRestartPending } from './mainPool';
 import { agyTrustWatch, confirmedModels, liveSessions, refusalTerminals, failedLimitSwitchPtys } from './mainEngine';
 import { bossCodexDraftPtys, codexContextReadings } from './mainNudges';
+import { sampleProcs, suspectsFromPs } from './killLedger';
 
 export let memory!: MemoryManager;
 
@@ -55,6 +56,7 @@ export function installPty(): void {
   // SAME pty/window (no user click). Provider-agnostic. Idempotent by construction: the
   // relaunch carries `noAutoInstall`, so the installer can never fire (let alone loop) a
   // second time — a binary that's somehow still missing just spawns and exits normally.
+  ptyManager.setKillObserver((row) => { hive.appendLog({ kind: 'pty-kill', ptyId: row.ptyId, pid: row.pid ?? null, caller: row.caller, reason: row.reason }); });
   ptyManager.setExitHandler((id, exitCode, info) => {
     if (externalRestartQuitting) {
       teardownPty(id, { dormant: true, caller: 'teardown-dormant:external-restart-exit', reason: 'PTY exited while Camp quits for an external restart' });
@@ -78,7 +80,9 @@ export function installPty(): void {
           exitCode,
           signal: info?.signal,
           tail: info?.tail,
-          command: info?.command
+          command: info?.command,
+          sentBy: info?.sentBy,
+          ...(info?.signal && !info.sentBy ? { suspects: suspectsFromPs(sampleProcs(), { pgid: info.pid }) } : {})
         });
         if (abnormal) reviveCrashedWorker(dyingAgent, id, exitCode, info?.signal);
       }

@@ -54,7 +54,7 @@ function run(git: GitRun, cwd: string, args: string[], ok: readonly number[] = [
 }
 
 /** `subject` is in `target`: an ancestor, or every commit it adds has a patch-identical copy there. */
-function landedIn(git: GitRun, repo: string, subject: string, target: string): boolean {
+export function landedIn(git: GitRun, repo: string, subject: string, target: string): boolean {
   if (run(git, repo, ['rev-parse', '--verify', '-q', `${target}^{commit}`], [0, 1]).status !== 0) return false;
   if (run(git, repo, ['merge-base', '--is-ancestor', subject, target], [0, 1]).status === 0) return true;
   if (run(git, repo, ['rev-list', '--count', '--merges', `${target}..${subject}`]).stdout.trim() !== '0') return false;

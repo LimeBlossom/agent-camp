@@ -2,7 +2,7 @@
 
 /** Card task-20261208231718-2485: fleet.json and the Boss floor/who lines showed an agent's roster default
  *  (Grookey: antigravity/gemini-4-neon-medium; Tepig: claude/claude-haiku-5-5) while log.jsonl model-pick +
- *  inference-confirmed showed the live PTY session on claude-opus-5-5 and claude-sonnet-5-5. The fleet row now
+ *  inference-confirmed showed the live PTY session on claude-opus-5-5 and claude-sonnet-5-6. The fleet row now
  *  reports the live session's entry (spawned entry, refined by the inference-confirmed model) and keeps the
  *  roster default under defaultEngine/defaultModel. */
 
@@ -30,10 +30,10 @@ test('a model-pick onto another engine plus inference-confirmed: the row reports
 });
 
 test('the inference-confirmed model wins over a spawn that named no model', () => {
-  const session = fleetSessionEntry(TEPIG_DEFAULT, { spawned: { provider: 'claude' }, confirmedModel: 'claude-sonnet-5-5' });
+  const session = fleetSessionEntry(TEPIG_DEFAULT, { spawned: { provider: 'claude' }, confirmedModel: 'claude-sonnet-5-6' });
   const live = fleetLiveEntry(undefined, TEPIG_DEFAULT, false, session);
   assert.deepEqual(fleetEngineFields(live.entry, TEPIG_DEFAULT), {
-    engine: 'claude', model: 'claude-sonnet-5-5', defaultEngine: 'claude', defaultModel: 'claude-haiku-5-5'
+    engine: 'claude', model: 'claude-sonnet-5-6', defaultEngine: 'claude', defaultModel: 'claude-haiku-5-5'
   });
 });
 
@@ -52,7 +52,7 @@ test('no live session: no session entry, and the row keeps the roster entry', ()
 });
 
 test('a running headless wake still wins; a live PTY session wins over an ended wake', () => {
-  const wake = { entry: sdkWakeEntry('claude-sonnet-5-5'), rosterAtStart: GROOKEY_DEFAULT };
+  const wake = { entry: sdkWakeEntry('claude-sonnet-5-6'), rosterAtStart: GROOKEY_DEFAULT };
   const session = { provider: 'claude', model: 'claude-opus-5-5' };
   assert.deepEqual(fleetLiveEntry(wake, GROOKEY_DEFAULT, true, session), { entry: wake.entry, onWake: true });
   assert.deepEqual(fleetLiveEntry(wake, GROOKEY_DEFAULT, false, session), { entry: session, onWake: false });

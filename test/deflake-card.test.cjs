@@ -104,3 +104,10 @@ test('two assertion-level flakes in one gate run still file their cards', async 
   gateRun(hive, [{ file: FILE, test: 'a' }, { file: 'test/other.test.cjs', test: 'b' }]);
   assert.equal(hive.tasks().tasks.filter((x) => String(x.title).startsWith('Deflake ')).length, 2);
 });
+
+test('a deflake card has no tests step even when tests is stored true; a normal code card keeps it (the judge still holds that one)', () => {
+  for (const c of [{ id: 'deflake-x-1', title: 'Deflake test/x.test.cjs', kind: 'code', tests: true }, { id: 'task-1', title: 'Deflake test/y.test.cjs', kind: 'code' }, { id: 'deflake-z', title: 'z', tests: true }]) {
+    assert.equal(cardSteps(c).some(isTestsStep), false, JSON.stringify(c));
+  }
+  assert.equal(cardSteps({ id: 'task-2', title: 'Add a thing', kind: 'code' }).some(isTestsStep), true);
+});

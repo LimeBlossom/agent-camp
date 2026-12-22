@@ -4,6 +4,7 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import { delimiter, join, win32 } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { ensureKilled, hardKillTree, reapTreesNow } from './procKill';
+import { KillLedger, type KillRecord, type KillWhy } from './killLedger';
 import { expandTilde } from './fs';
 import { buildPtyEnv } from './ptyEnv';
 import { captureFromLoginShell, isSafeCommandName, userShellPath } from './shellEnv';
@@ -57,6 +58,10 @@ export interface PtyExitInfo {
   tail?: string;
   command?: string;
   cwd?: string;
+  /** The pty's pid, for the sender probe. */
+  pid?: number;
+  /** The Camp kill path that signalled this pty just before it exited, if any. */
+  sentBy?: KillRecord;
 }
 
 interface PtySession {
@@ -349,6 +354,15 @@ export function parseNpmCmdShim(shimPath: string, content: string): NpmShimTarge
 
 export class PtyManager {
   private sessions = new Map<string, PtySession>();
+  /** Every Camp kill of a pty, so an exit can say whether Camp sent its signal (card 813). */
+  readonly kills = new KillLedger();
+  private killObserver: ((row: KillRecord) => void) | null = null;
+  setKillObserver(observer: (row: KillRecord) => void): void { this.killObserver = observer; }
+  private noteKill(ptyId: string, pid: number | undefined, why: KillWhy | undefined): void {
+    const row: KillRecord = { ptyId, pid, caller: why?.caller ?? 'unspecified', reason: why?.reason ?? 'no reason given', at: Date.now() };
+    this.kills.record(row);
+    try { this.killObserver?.(row); } catch { /* a log must never block a kill */ }
+  }
   private webContents: WebContents | null = null;
   /** Fired when a PTY exits on its OWN (child finished/crashed/killed
    *  externally), so the main process can run the SAME lifecycle teardown
@@ -375,11 +389,12 @@ export class PtyManager {
   /** Kill every PTY owned by a window (its onExit runs the normal teardown:
    *  archive + worktree cleanup). Called when a floor window closes so its
    *  terminals don't linger as orphaned processes writing to a dead webContents. */
-  killByOwner(wc: WebContents): void {
+  killByOwner(wc: WebContents, why: KillWhy = { caller: 'owner-window-closed', reason: 'the window that owned this pty closed' }): void {
     for (const [id, s] of [...this.sessions.entries()]) {
       if (s.owner === wc) {
         try {
           const pid = s.proc.pid;
+          this.noteKill(id, pid, why);
           s.proc.kill();
           ensureKilled(pid);
         } catch { /* already gone */ }
@@ -767,7 +782,9 @@ export class PtyManager {
             signal,
             tail: session.tail,
             command: session.command,
-            cwd: session.cwd
+            cwd: session.cwd,
+            pid: session.proc.pid,
+            sentBy: this.kills.recent(opts.id, Date.now())
           });
         } catch { /* never throw out of onExit */ }
       });
@@ -819,11 +836,12 @@ export class PtyManager {
     }
   }
 
-  kill(id: string): { ok: boolean; error?: string } {
+  kill(id: string, why?: KillWhy): { ok: boolean; error?: string } {
     const s = this.sessions.get(id);
     if (!s) return { ok: false, error: `no pty: ${id}` };
     try {
       const pid = s.proc.pid;
+      this.noteKill(id, pid, why);
       s.proc.kill();
       ensureKilled(pid); // verify + sweep the process group so no PID leaks
       this.sessions.delete(id);
@@ -877,8 +895,9 @@ export class PtyManager {
   killAll() {
     this.exitHandler = null;
     const sweepNow = process.platform === 'win32';
-    for (const s of this.sessions.values()) {
+    for (const [ptyId, s] of this.sessions) {
       const pid = s.proc.pid;
+      this.noteKill(ptyId, pid, { caller: 'kill-all', reason: 'app quit or reset' });
       if (sweepNow) {
         // Capture and kill the intact Windows process tree before closing
         // ConPTY: once the root exits, taskkill may no longer be able to find

@@ -62,7 +62,7 @@ export interface AgentCardProps {
   /** Opens the note editor (the strip owns the editing overlay). When set, the
    *  card shows a small ✎ affordance on its note row. */
   onEditNote?: () => void;
-  /** The live session's model (shared/modelLabel.ts tileModelLine), e.g. "Opus 5.5";
+  /** The live session's model (shared/modelLabel.ts tileModelLine), e.g. "Opus 5.6";
    *  empty for a dormant agent or one between cards. */
   modelLabel?: string;
   /** The gauge has no feed (an Agent SDK worker has no terminal): its tooltip says n/a instead of waiting for activity. */

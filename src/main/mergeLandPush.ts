@@ -3,15 +3,20 @@
  *  GIT_TERMINAL_PROMPT=0 belong to pushTarget (card 2225). */
 
 import { pushTarget } from './pushTarget';
+import { syncTargetWithUpstream, type TargetHeld } from './targetUpstream';
 
 export const LAND_ROUTES = ['auto-merge', 'close', 'small-batch', 'approved-merge', 'review-passed', 'held-done', 'merge-tool'] as const;
 export type LandRoute = typeof LAND_ROUTES[number];
 export type LandState = 'pushed' | 'no-upstream' | 'push-failed';
 
-export interface LandRequest { route: string; repo: string; target: string; head: string; cardId?: string }
+export interface LandRequest { route: string; repo: string; target: string; head: string; cardId?: string;
+  /** Fetch the upstream to size a rejected push. Only the merge child sets it; Camp main reads cached refs. */
+  fetch?: boolean }
 export interface LandDeps {
   /** Files an ASK ME decision for Lime. */
   ask: (question: string, cardId?: string, land?: LandScope) => void;
+  /** Card 491: a failed push is the target's exception (diverged, or figures unknown when the fetch fails); when set, it replaces the ASK ME. */
+  held?: (h: TargetHeld) => boolean;
   log: (entry: { kind: 'land-push'; route: string; repo: string; target: string; head: string; state: LandState; pushError?: string; id?: string }) => void;
 }
 /** The repo and target a push failure belongs to; a later push of the same pair clears its Boss-mail dedupe. */
@@ -31,7 +36,17 @@ export function landAndPush(req: LandRequest, deps: LandDeps): LandOutcome {
   const state: LandState = pushed.push === 'failed' ? 'push-failed' : pushed.push;
   const out: LandOutcome = { state, ...(pushed.pushError ? { pushError: pushed.pushError } : {}) };
   deps.log({ kind: 'land-push', route: req.route, repo: req.repo, target: req.target, head: req.head, state, ...(out.pushError ? { pushError: out.pushError } : {}), ...(req.cardId ? { id: req.cardId } : {}) });
-  if (state === 'push-failed') {
+  let handedToBoss = false;
+  if (state === 'push-failed' && deps.held) {
+    const sync = syncTargetWithUpstream(req.repo, req.target, req.fetch === true);
+    const fetchFailed = sync.state === 'fetch-failed';
+    const diverged = sync.state === 'diverged';
+    // A rejection with the target merely ahead (a hook, auth, a protected branch) is Lime's ASK ME alone; the Boss hears of a diverged target or one whose figures are unknown.
+    const handled = !diverged && !fetchFailed ? false : deps.held({ repo: req.repo, target: req.target, kind: diverged ? 'diverged' : 'push-failed', ahead: fetchFailed ? null : sync.ahead, behind: fetchFailed ? null : sync.behind, upstreamSha: sync.upstreamSha });
+    // The ASK ME is skipped only when the Boss really has the diverged exception (a failed send keeps it).
+    handedToBoss = diverged && handled;
+  }
+  if (state === 'push-failed' && !handedToBoss) {
     deps.ask([
       `Camp merged ${req.head.slice(0, 8)} into ${req.target} (route ${req.route}${req.cardId ? `, card ${req.cardId}` : ''}) but the push failed, so the merge sits local only.`,
       '', 'Push error:', '', out.pushError ?? '', '',

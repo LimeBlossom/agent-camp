@@ -7,6 +7,7 @@ require('../test-support/fixture-identity.cjs');
  * persisted in held-dones.json), the worker is mailed once, and the done replays when a check valid at the current
  * head lands. A failed git read is unverified: held, no worker mail, one Boss query when the hold ages.
  */
+const { doneMail, handledDones } = require('../test-support/done-mail.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -62,9 +63,9 @@ async function floor(t, r, card = {}) {
     restart: async () => { hive = await mk(); return hive; },
     done: (n = 'a-done.json') => fs.writeFileSync(path.join(outbox, n), JSON.stringify({ act: 'done', to: 'boss', subject: 'fix-1 done', body: 'Implemented fix-1' })),
     patch: (body, n = 'b-patch.json') => fs.writeFileSync(path.join(outbox, n), JSON.stringify({ to: 'harness', act: 'task-patch', body: { id: 'fix-1', ...body } })),
-    bossDones: () => hive.inbox('god-1').filter((m) => m.from === 'w1' && m.act === 'done'),
+    bossDones: () => handledDones(hive).filter((m) => m.from === 'w1' && m.act === 'done'),
     workerMail: () => hive.inbox('w1'),
-    bossMail: () => hive.inbox('god-1').filter((m) => m.act !== 'done'),
+    bossMail: () => doneMail(hive, 'god-1').filter((m) => m.act !== 'done'),
     pass: async () => { hive.routeOnce(); await hive.routeSettled(); },
     heldFile: () => path.join(home, 'hive', 'held-dones.json')
   };
@@ -204,6 +205,44 @@ test('unverified aged hold asks the Boss once and never routes', async (t) => {
   assert.equal(f.bossDones().length, 0);
   const asks = f.bossMail().filter((m) => /infra-unknown/.test(m.body) && /worktree/.test(m.body));
   assert.equal(asks.length, 1);
+});
+
+// The card's project needs its projects.json entry for a restart to start the worker.
+const listProject = (f) => fs.writeFileSync(path.join(f.home, 'hive', 'projects.json'), JSON.stringify([{ name: 'CSD', repo: null }, { name: 'PokeCamp', repo: null }]));
+
+// The piece a done is held on now (the symptom check passing hands it to the next gate, e.g. tokens).
+const pieceOf = (f) => (fs.existsSync(f.heldFile()) ? JSON.parse(fs.readFileSync(f.heldFile(), 'utf8'))['fix-1']?.piece : undefined);
+
+const gone = (r) => ({ branch: 'w1/fix-1', worktree: path.join(path.dirname(r.dir), 'removed-worktree'), then: 'implement', uncovered: [] });
+
+test('removed worktree: the head is read from the repo branch ref and the done replays', async (t) => {
+  const r = repo(t); const f = await floor(t, r, { symptomCheck: sc(r), project: 'PokeCamp', testsReady: gone(r) });
+  listProject(f);
+  f.hive.setFfMergeDeps({ repos: { Camp: r.dir } });
+  f.done(); await f.pass(); await f.pass();
+  assert.notEqual(pieceOf(f), 'symptomCheck', 'the symptom hold lifted: the done moved on with no Boss turn');
+  assert.equal(f.hive.cardRecord('fix-1').symptomCheckVerified.head, r.head);
+});
+
+test('removed worktree, rebased branch with the same patch: verified, not stale', async (t) => {
+  const r = repo(t); const check = sc(r);
+  r.git('commit', '-q', '--amend', '-m', 'fix reworded');
+  const f = await floor(t, r, { symptomCheck: check, project: 'PokeCamp', testsReady: gone(r) });
+  listProject(f);
+  f.hive.setFfMergeDeps({ repos: { Camp: r.dir }, bases: { Camp: 'main' } });
+  r.git('update-ref', 'refs/keep/old', r.head);
+  f.done(); await f.pass(); await f.pass();
+  assert.notEqual(pieceOf(f), 'symptomCheck', 'same patch id is the accepted change');
+});
+
+test('removed worktree and missing branch: held, the Boss asked once', async (t) => {
+  const r = repo(t); const f = await floor(t, r, { symptomCheck: sc(r), project: 'PokeCamp', testsReady: { ...gone(r), branch: 'w1/never-existed' } });
+  listProject(f);
+  f.hive.setFfMergeDeps({ repos: { Camp: r.dir } });
+  f.done(); await f.pass(); await f.pass();
+  assert.equal(f.bossDones().length, 0);
+  age(f); await f.restart(); await f.pass(); await f.pass(); await f.pass();
+  assert.equal(f.bossMail().filter((m) => /infra-unknown/.test(m.body)).length, 1);
 });
 
 test('aged hold asks the Boss once', async (t) => {

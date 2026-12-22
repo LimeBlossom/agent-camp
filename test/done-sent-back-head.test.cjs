@@ -130,7 +130,9 @@ test('a done with a new head after the send-back takes the normal path', async (
   assert.doesNotMatch(f.workerMail(), /head was sent back/);
   const delivered = f.hive.logTail(100).filter((r) => r.kind === 'message' && r.act === 'done' && r.cardId === CARD);
   assert.equal(delivered.length, 1, JSON.stringify(f.hive.logTail(20)));
-  assert.deepEqual(delivered[0].delivered, ['god']);
+  // Card 795: the harness took the done over (auto-block, review wait), so it wakes no one.
+  assert.deepEqual(delivered[0].delivered, []);
+  assert.ok(f.hive.logTail(100).some((r) => r.kind === 'done-handled-by-harness' && r.cardId === CARD));
 });
 
 test('a done before any send-back is not refused', async (t) => {

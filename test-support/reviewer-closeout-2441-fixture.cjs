@@ -44,27 +44,18 @@ const jobsIdle = (h) => h.approvedRuns.size === 0 && h.campSuitePending === 0 &&
 // `what` names the wait for a reader of the call site.
 async function settled(f, cond, _what) {
   for (;;) {
+    // writeOut's routeOnce is started un-awaited; routeSettled may not know it yet, so await it directly.
+    await Promise.all(f.sends);
     await f.hive.routeSettled();
     await f.hive.approvedRunsIdle();
+    // suiteLaneLanding keeps one settled promise per lane, so it is awaited, not counted.
     await Promise.all([...f.hive.suiteLaneLanding.values()]);
     await f.hive.routeSettled();
     if (cond()) return;
     await sleep(50);
   }
 }
-async function quiet(f) {
-  for (let i = 0; i < 20; i++) {
-    await f.hive.routeSettled();
-    await f.hive.approvedRunsIdle();
-    // suiteLaneLanding keeps one settled promise per lane, so it is awaited, not counted.
-    await Promise.all([...f.hive.suiteLaneLanding.values()]);
-    const h = f.hive;
-    await waitFor(() => jobsIdle(h), 'the jobs to go idle ' + JSON.stringify([h.approvedRuns.size, h.campSuitePending, h.runningSuites.size, h.suiteJobInFlight.size]), 3000);
-    await f.hive.routeSettled();
-    if (jobsIdle(f.hive)) return;
-  }
-  assert.fail('the floor never went quiet');
-}
+const quiet = (f) => settled(f, () => jobsIdle(f.hive), 'the floor to go quiet');
 const git = (...args) => {
   const r = spawnSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' });
   if (r.status !== 0) throw new Error('git ' + args.join(' ') + ': ' + (r.stderr || r.stdout));
@@ -117,7 +108,7 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
     hive.setMergeReviewer({ reviewBranch: async () => state.rev });
     return hive;
   };
-  const f = { tmp, repo, wt, home, state, open };
+  const f = { tmp, repo, wt, home, state, open, sends: [] };
   f.hive = await open();
   f.hive.writeTasks([{ ...CARD, ...(noBranch ? { branch: undefined } : {}), ...card }]);
   const root = () => path.join(home, 'hive');
@@ -125,7 +116,7 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
     const dir = path.join(root(), 'agents', agent, 'outbox');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'm-' + Date.now() + '-' + Math.random().toString(36).slice(2) + '.json'), JSON.stringify(msg));
-    f.hive.routeOnce();
+    f.sends.push(Promise.resolve(f.hive.routeOnce()));
   };
   f.done = () => writeOut('w1', {
     to: 'boss', act: 'done', subject: ID + ' done', cardId: ID,
@@ -151,7 +142,7 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
   f.bossMail = () => f.inbox('god-1').filter((m) => JSON.stringify(m).includes(ID));
   f.bossDigest = () => filedDigest(f.hive, 'god-1').filter((m) => JSON.stringify(m).includes(ID));
   f.accept = (extra = {}) => ({ card: ID, head: f.head(), verdict: 'accept', fixes: [], escalate: false, coverage: [{ step: 1, evidence: 'feature.txt added' }], tokens: TOKENS, leftovers: [], ...extra });
-  f.sendBack = (extra = {}) => ({ card: ID, head: f.head(), verdict: 'send_back', fixes: [{ where: 'feature.txt:1', scenario: 'an empty feature file', expected: 'a guard that refuses the empty file' }], escalate: false, coverage: [], leftovers: [], ...extra });
+  f.sendBack = (extra = {}) => ({ card: ID, head: f.head(), verdict: 'send_back', fixes: [{ where: 'feature.txt:1', scenario: 'an empty feature file', expected: 'a guard that refuses the empty file' }], escalate: false, coverage: [], tokens: TOKENS, leftovers: [], ...extra });
   f.waitReview = () => settled(f, () => !!f.openReview(), 'the review card');
   f.settled = (cond, what) => settled(f, cond, what);
   return f;

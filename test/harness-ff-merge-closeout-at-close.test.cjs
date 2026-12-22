@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { stageCampSuite } = require('../test-support/camp-merge-suite.cjs');
@@ -123,7 +123,8 @@ test('closing a card whose branch is already integrated removes the kept worktre
   assert.equal(closeout.length, 2, JSON.stringify(closeout));
   assert.equal(closeout[1].removed, true, closeout[1].reason);
   assert.equal(fs.existsSync(f.wt), false);
-  assert.equal(git(f.repo, 'rev-parse', '--verify', '-q', `refs/heads/${BRANCH}`), f.tip, 'branch ref kept');
+  assert.equal(spawnSync('git', ['-C', f.repo, 'rev-parse', '--verify', '-q', `refs/heads/${BRANCH}`]).status, 1, 'merged branch deleted at close');
+  assert.ok(f.rows('branch-deleted').some((r) => r.branch === BRANCH && r.sha === f.tip));
   assert.deepEqual(f.workerHarnessMail().map((m) => m.subject), []);
 });
 

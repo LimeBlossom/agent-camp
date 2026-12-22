@@ -365,7 +365,8 @@ test('a multi-title row with one part missing is missing, and the refusal names 
   const p = worker({ testsReady: ready() }, [card1], { testTitlesAt: () => ['close clears triage'] });
   assert.equal(p.ok, false);
   assert.match(p.reason, /"unknown review keeps triage"/);
-  assert.doesNotMatch(p.reason, /"close clears triage/);
+  assert.doesNotMatch(p.reason.split('): ')[1], /close clears triage/);
+  assert.match(p.reason, /Camp found these titles: "close clears triage"/);
 });
 
 test('a too-short part of a multi-title cell is rejected by the parser and reported missing by the gate', () => {

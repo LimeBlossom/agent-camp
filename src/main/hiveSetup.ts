@@ -5,7 +5,8 @@ import { CAMP_EFFORT } from '../shared/effort';
 import { CARD_NEEDS, type CardNeed, cardNeedsOf, chromeLaunch } from '../shared/cardNeeds';
 import { CLAUDE_HOOK_ADAPTER, codexClaudeHookCommands } from './claudeHookAdapter';
 import { CODEX_SUBAGENT_CATALOG, catalogFetchedAt, codexNoSubagentArgs, disableCodexSubagents, stripSubagentCatalog } from '../shared/codexSubagents';
-import { CORE_CAP, EMPTY_LAYER, WORKER_PACK_CAP, type ContextManifest, type KindLayer, agentNames, agentServersFirst, buildCore, buildPack, guardDenialRates, manifestLint, memoryFileNames, readGuardDenials, skillNames, workerAgentMcp, workerDisallowedTools, workerSkillOverrides } from './contextPack';
+import { CORE_CAP, EMPTY_LAYER, WORKER_PACK_CAP, type ContextManifest, type KindLayer, agentNames, agentServersFirst, buildCore, buildPack, buildPackParts, guardDenialRates, manifestLint, manifestLintToMail, MANIFEST_LINT_MAILED_FILE, CONTEXT_MANIFEST_FILE, memoryFileNames, readGuardDenials, skillNames, workerAgentMcp, workerDisallowedTools, workerSkillOverrides } from './contextPack';
+import { agyConfigHasCamp } from './campRole';
 import { CardContextError, priorAssigneeLine } from './cardClone';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { type CodexSandboxLevel, isCodexSandboxLevel, mergeHookTrust, normalizeCodexSandbox, setSandboxWorkspaceWrite, setTomlTableKey, setTopLevelTomlKey, trustOwnHooks } from '../shared/codexSandbox';
@@ -32,7 +33,7 @@ import { expandTilde } from './fs';
 import { hiveScratchRoot } from './workspacePaths';
 import { homedir } from 'node:os';
 import { preferredAgentRole } from '../shared/agentRole';
-import { BOSS_WEB_TOOLS, CORE_RATES_TTL_MS, PROTOCOL_STAMP_FILES, PROXY_BIND_ATTEMPTS, PROXY_BIND_BACKOFF_MS, ensureMineIgnore, writeIfChangedIn, type AgentMeta, type HiveTask, type McpDefaultsMap, type Registry, type SpawnInjection, type WorkerContext } from './hiveTypes';
+import { BOSS_WEB_TOOLS, CORE_RATES_TTL_MS, PROTOCOL_STAMP_FILES, PROXY_BIND_ATTEMPTS, PROXY_BIND_BACKOFF_MS, ensureMineIgnore, writeIfChangedIn, type AgentMeta, type HiveMessage, type HiveTask, type McpDefaultsMap, type Registry, type SpawnInjection, type WorkerContext } from './hiveTypes';
 import { COMMANDS_MD, GEMINI_HOOK_SHIM, HIVE_BLENDER_SH, HOOK_SHIM, PROTOCOL_MD, PROXY_BRIDGE_SHIM, listCodexHooks, protocolBossMarkdown } from './hiveDocs';
 import type { HiveManager } from './hive';
 
@@ -349,6 +350,8 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     /** A boot resume (bootResume.ts): the session continues its conversation, so this one line replaces
      *  the start prompt. The start prompt is still read, which consumes any stale handoff.md. */
     resumePrompt?: string;
+    /** A plain --resume of a session main will not type a kickoff to (main/bootResume resultKickoff). */
+    plainResume?: boolean;
   } = {}): Promise<SpawnInjection> {
   const root = this.root();
   if (!root) return { args: [], env: {} };
@@ -653,10 +656,19 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     // These CLIs run a turn on the initial prompt, so it carries the work too. Built after
     // the bridge install because the tools line reads the CODEX_HOME config it wrote.
     if (meta.isGod && meta.provider === 'antigravity') this.installAgyCampMcp(meta.id, root, opts);
+    // agy has no per-session MCP flag: a worker's card tools come from the shared mcp_config.json (card 651).
+    if (work && meta.provider === 'antigravity' && this.userConfigHome) {
+      const cfg = join(this.userConfigHome, '.gemini', 'config', 'mcp_config.json');
+      if (!agyConfigHasCamp(this.store.exists(cfg) ? this.store.readText(cfg) : null)) {
+        this.appendLog({ kind: 'card-tools-missing', agentId: meta.id, provider: 'antigravity', path: cfg });
+        throw new CardContextError(`Cannot start ${meta.name} on agy: the camp server is not registered in ${cfg}, so it would have no card tools.`);
+      }
+    }
     const tools = await this.toolsLineFor(meta, env.CODEX_HOME);
     // A Codex worker's rules last the session in AGENTS.md; its first message is only the work.
     const codexPack = packed && env.CODEX_HOME ? env.CODEX_HOME : null;
-    if (codexPack && work && !this.writeCodexAgentsMd(codexPack, this.workerPack(meta, dir, root, opts, tools, work))) {
+    const codexWorker = codexPack && work ? this.workerPack(meta, dir, root, opts, tools, work, true) : null;
+    if (codexPack && codexWorker && !this.writeCodexAgentsMd(codexPack, [codexWorker.pack, codexWorker.seat].filter(Boolean).join('\n\n'))) {
       throw new CardContextError(`Cannot start ${meta.name}: writing its protocol pack to ${join(codexPack, 'AGENTS.md')} failed.`);
     }
     const prompt = opts.resumePrompt || codexPack ? start.text : `${this.injectedPrompt(meta, dir, root, opts.semanticMemory ?? false, opts.knowledgeGraph ?? false, opts.kgCliPath, tools)}\n\n${start.text}`;
@@ -748,12 +760,17 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     }
   }
   const claudeTools = await this.toolsLineFor(meta, undefined, Object.keys(catalog), meta.isGod ? undefined : agentServersFirst(agentMcp, Object.keys(mcpCfg?.mcpServers ?? {})));
-  args.push('--append-system-prompt', work
-    ? this.workerPack(meta, dir, root, opts, claudeTools, work)
+  // A worker's seat (name, id, workspace, per-card lines) rides at the top of the first typed message.
+  // Nothing typed means no seat: that launch gets the full per-agent pack so the worker is never without
+  // its identity. Mail alone types nothing (the inbox nudge delivers it), and main drops the kickoff of a plain resume.
+  const seatTyped = start.typeIt && !opts.plainResume;
+  const workerPack = work ? this.workerPack(meta, dir, root, opts, claudeTools, work, seatTyped) : null;
+  args.push('--append-system-prompt', workerPack
+    ? workerPack.pack
     : this.injectedPrompt(meta, dir, root, opts.semanticMemory ?? false, opts.knowledgeGraph ?? false, opts.kgCliPath, claudeTools));
   // Claude sits idle until typed to. Mail alone needs no kickoff (the inbox nudge
   // delivers it); cards, a Boss wake, the archive step and the Boss's boot do.
-  const kickoff = start.typeIt ? start.text : undefined;
+  const kickoff = start.typeIt ? [workerPack?.seat, start.text].filter(Boolean).join('\n\n') : undefined;
 
   // Phase 1 — autonomy: attach lifecycle hooks via --settings (no edits to the
   // user's repo) so the agent reports activity and drains its inbox on Stop.
@@ -1497,15 +1514,31 @@ export function installGeminiHooks(this: HiveManager, dir: string): string {
 }
 
 
-/** Logs, once per launch, every skill or memory file the manifest does not account for. */
+/** Checks, once per launch, every skill or memory file the manifest does not account for. Each problem is
+ *  logged every launch and mailed to the Boss once, the first launch it appears. */
 export function lintManifestOnce(this: HiveManager, manifest: ContextManifest): void {
   if (this.manifestLinted) return;
   this.manifestLinted = true;
   const skills = [...new Set([...skillNames(join(claudeConfigDir(), 'skills')), ...skillNames(join(homedir(), '.codex', 'skills'))])];
   const problems = manifestLint(manifest, { skills, memory: memoryFileNames(join(claudeConfigDir(), 'memory')), agents: agentNames(join(claudeConfigDir(), 'agents')) });
+  const root = this.root();
+  const mailedFile = root ? join(root, MANIFEST_LINT_MAILED_FILE) : null;
+  let before: string[] = [];
+  if (mailedFile) try {
+    const j: unknown = JSON.parse(readFileSync(mailedFile, 'utf8'));
+    if (Array.isArray(j)) before = j.filter((p): p is string => typeof p === 'string');
+  } catch { /* nothing mailed yet */ }
+  const { fresh, mailed } = manifestLintToMail(problems, before);
+  if (mailedFile) try { writeFileSync(mailedFile, JSON.stringify(mailed, null, 2), 'utf8'); } catch (e) { console.error('[hive] writing the manifest lint record failed:', e); }
   if (!problems.length) return;
   console.error(`[hive] context-manifest.json lint:\n${problems.join('\n')}`);
   this.appendLog({ kind: 'context-manifest-lint', problems });
+  if (!fresh.length || !mailedFile) return;
+  this.send({
+    to: this.registry().godId ?? 'god', act: 'inform', requires_reply: false,
+    subject: `${CONTEXT_MANIFEST_FILE}: ${fresh.length} name(s) no worker kind accounts for`,
+    body: `Until each is tagged to a kind or listed under omit in the hive's ${CONTEXT_MANIFEST_FILE}, workers never get it. Ask Lime which kinds need the new ones; drop names that no longer exist.\n${fresh.join('\n')}`
+  } as Partial<HiveMessage>, 'manifest-lint');
 }
 
 
@@ -1519,15 +1552,18 @@ export function coreRates(this: HiveManager, root: string): Partial<Record<strin
 
 
 
-/** A worker's whole starting context: core (protocol, firing guards, visual tiers), the kind
- *  layer's memory lines, then the volatile lines last so the cached prefix holds. */
+/** A worker's starting context in two parts. `pack` is core (protocol, firing guards, visual tiers), then the
+ *  volatile lines last so the cached prefix holds; with `seatTyped` it holds nothing per agent or per card, so
+ *  it must stay BYTE-IDENTICAL for every worker of a provider on one build and hive. `seat` is what is left:
+ *  identity, workspace, Unity and tools lines, the kind layer's memory pointers and the prior assignee.
+ *  Without `seatTyped` (no first message will carry the seat) `pack` is the full per-agent pack and `seat` is empty. */
 export function workerPack(this: HiveManager, meta: AgentMeta, dir: string, root: string,
   opts: { semanticMemory?: boolean; knowledgeGraph?: boolean; kgCliPath?: string },
-  toolsLine: string, work: WorkerContext): string {
+  toolsLine: string, work: WorkerContext, seatTyped: boolean): { pack: string; seat: string } {
   const parts = this.injectedPromptParts(meta, dir, root, opts.semanticMemory ?? false, opts.knowledgeGraph ?? false, opts.kgCliPath, toolsLine);
   // A prompt template is the user's whole prompt; the pack adds nothing to it.
-  if (parts.custom) return parts.all;
-  const core = buildCore({ rates: this.coreRates(root), protocol: parts.stable });
+  if (parts.custom) return { pack: parts.all, seat: '' };
+  const core = buildCore({ rates: this.coreRates(root), protocol: seatTyped ? parts.shared.stable : parts.stable });
   if (core.length > CORE_CAP) {
     console.error(`[hive] ${meta.id} core is ${core.length} chars, over CORE_CAP ${CORE_CAP}`);
     this.appendLog({ kind: 'core-over-cap', agentId: meta.id, chars: core.length, cap: CORE_CAP });
@@ -1535,10 +1571,25 @@ export function workerPack(this: HiveManager, meta: AgentMeta, dir: string, root
   const memoryDir = join(claudeConfigDir(), 'memory');
   let memoryIndex = '';
   try { memoryIndex = readFileSync(join(memoryDir, 'MEMORY.md'), 'utf8'); } catch { /* no global memory */ }
-  return buildPack({ core, layer: work.layer ?? EMPTY_LAYER, memoryIndex, memoryDir, volatile: [parts.volatile, priorAssigneeLine(work.prior)].filter(Boolean).join('\n'), onOverCap: (chars) => this.appendLog({ kind: 'pack-over-cap', agentId: meta.id, chars, cap: WORKER_PACK_CAP }) });
+  const prior = priorAssigneeLine(work.prior);
+  const packOpts = {
+    core, layer: work.layer ?? EMPTY_LAYER, memoryIndex, memoryDir,
+    volatile: seatTyped ? parts.shared.volatile : [parts.volatile, prior].filter(Boolean).join('\n'),
+    onOverCap: (chars: number) => this.appendLog({ kind: 'pack-over-cap', agentId: meta.id, chars, cap: WORKER_PACK_CAP })
+  };
+  if (!seatTyped) return { pack: buildPack(packOpts), seat: '' };
+  const { shared, pointers } = buildPackParts(packOpts);
+  return { pack: shared, seat: [parts.seat, pointers, prior].filter(Boolean).join('\n\n') };
 }
 
 
+
+/** Bare names of the claude.ai-synced skills, which sit at <syncedDir>/<id>/<name>/SKILL.md; none when the folder is missing. */
+function syncedSkillNames(syncedDir: string): string[] {
+  try {
+    return [...new Set(readdirSync(syncedDir).flatMap((id) => skillNames(join(syncedDir, id))))].sort();
+  } catch { return []; }
+}
 
 /** Per-session settings that keep the global CLAUDE.md, rules and auto-memory out of a worker
  *  (claudeMdExcludes reaches the user-level files: camp-card-keyed-context step 1) and turn off
@@ -1546,7 +1597,7 @@ export function workerPack(this: HiveManager, meta: AgentMeta, dir: string, root
  *  them from the Agent listing (~11k chars a session); built-in types stay. */
 export function workerClaudeSettings(this: HiveManager, work: WorkerContext): Record<string, unknown> {
   const claudeDir = claudeConfigDir();
-  const overrides = work.layer ? workerSkillOverrides(work.layer, work.skills) : {};
+  const overrides = work.layer ? workerSkillOverrides(work.layer, work.skills, syncedSkillNames(join(claudeDir, 'skills', 'synced'))) : {};
   const deny = agentNames(join(claudeDir, 'agents')).filter((a) => !(work.layer?.agents ?? []).includes(a)).map((a) => `Agent(${a})`);
   return {
     claudeMdExcludes: [join(claudeDir, 'CLAUDE.md'), join(claudeDir, 'rules', '**')],

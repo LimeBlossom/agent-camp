@@ -7,6 +7,7 @@ import type { AgentProvider } from '../shared/agentProvider';
 import type { BacklogAddResult } from '../shared/backlog';
 import type { InstalledThemePack } from '../shared/themePack';
 import type { TaskPriority } from '../shared/taskPriority';
+import type { OpportunityChange, OpportunityView } from '../shared/opportunities';
 import type { AgentModelEntry } from '../shared/modelBalance';
 import type { ModelTiers, Tier } from '../shared/modelTiers';
 import type { AgentMcp } from '../shared/agentMcp';
@@ -268,7 +269,7 @@ export interface HarnessConfig {
   defaultCommand: string;
   defaultModel?: string;
   /** Which provider+model powers the GOD orchestrator ("Michael"). Default
-   *  'claude' / 'claude-opus-5-5'. Mirrors src/main/config.ts. */
+   *  'claude' / 'claude-opus-5-6'. Mirrors src/main/config.ts. */
   godProvider?: AgentProvider;
   godModel?: string;
   /** Camp-wide model tiers (shared/modelTiers.ts), edited in Settings > AI Engines. */
@@ -1170,6 +1171,8 @@ const api = {
   setRestartPending: (on: boolean, kind?: 'shutdown'): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:setRestartPending', on, kind),
   restartCampNow: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('hive:restartCampNow'),
+  /** Shutdown now: drain, then quit; the same path as shutdown_camp when:now. */
+  shutdownCampNow: (): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('hive:shutdownCampNow'),
   /** Merge-only floor mode: no fresh todo card starts while on. */
   mergeOnly: (): Promise<boolean> => ipcRenderer.invoke('hive:mergeOnly'),
   setMergeOnly: (on: boolean): Promise<{ ok: boolean; on: boolean }> => ipcRenderer.invoke('hive:setMergeOnly', on),
@@ -1287,6 +1290,10 @@ const api = {
     ipcRenderer.invoke('hive:resultReopen', cardId, resultAt, reason),
   hiveMarkResultsSeen: (): Promise<{ ok: boolean; count?: number; error?: string }> =>
     ipcRenderer.invoke('hive:markResultsSeen'),
+  hiveOpportunities: (): Promise<{ ok: boolean; views?: OpportunityView[]; error?: string }> =>
+    ipcRenderer.invoke('hive:opportunities'),
+  hiveSaveOpportunity: (change: OpportunityChange): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('hive:saveOpportunity', change),
   /** Atomically remove one named card from the latest main-process ledger. */
   hiveDeleteTask: (id: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:deleteTask', id),
@@ -1701,6 +1708,9 @@ const api = {
   /** Last agy /quota reading (a hidden throwaway agy, every 5 min), or null. */
   agyQuota: (): Promise<AgyQuota | null> => ipcRenderer.invoke('agyQuota:get'),
   /** Re-reads agy's quota now, at most once a minute; resolves with the latest reading. */
+  /** Short title-bar notice when agy gives no reading because it is signed out, else null. */
+  agyQuotaNotice: (): Promise<string | null> => ipcRenderer.invoke('agyQuota:notice'),
+  agyQuotaSignIn: (): Promise<{ ok: true } | { error: string }> => ipcRenderer.invoke('agyQuota:signIn'),
   agyQuotaRefresh: (): Promise<AgyQuota | null> => ipcRenderer.invoke('agyQuota:refresh'),
   /** Quit and install the downloaded update — only ever called from an explicit
    *  "restart to update" click. */

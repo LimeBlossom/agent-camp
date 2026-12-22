@@ -72,14 +72,14 @@ test('a live card for an SDK agent with a running wake shows working, whatever i
 
 test('the SDK child runs on the tier pick when its provider is claude', () => {
   const pick = { provider: 'claude', model: 'claude-haiku-5-5' };
-  assert.equal(sdkWakeModel(pick, 'claude-sonnet-5-5'), 'claude-haiku-5-5');
+  assert.equal(sdkWakeModel(pick, 'claude-sonnet-5-6'), 'claude-haiku-5-5');
 });
 
 test('agentSdkModels is only the fallback when the pick is not a claude model or there is none', () => {
-  assert.equal(sdkWakeModel({ provider: 'codex', model: 'gpt-6.2-sol' }, 'claude-sonnet-5-5'), 'claude-sonnet-5-5');
-  assert.equal(sdkWakeModel(null, 'claude-sonnet-5-5'), 'claude-sonnet-5-5');
+  assert.equal(sdkWakeModel({ provider: 'codex', model: 'gpt-6.2-sol' }, 'claude-sonnet-5-6'), 'claude-sonnet-5-6');
+  assert.equal(sdkWakeModel(null, 'claude-sonnet-5-6'), 'claude-sonnet-5-6');
   assert.equal(sdkWakeModel(undefined, undefined), undefined);
-  assert.equal(sdkWakeModel({ provider: 'claude', model: '  ' }, 'claude-sonnet-5-5'), 'claude-sonnet-5-5');
+  assert.equal(sdkWakeModel({ provider: 'claude', model: '  ' }, 'claude-sonnet-5-6'), 'claude-sonnet-5-6');
 });
 
 test('a stalled wake shows waiting on the live card, not working', () => {
@@ -131,7 +131,7 @@ test('fleetActivityFor reads the live scheduler for the in-flight wake and falls
 function modelDeps(over = {}) {
   const calls = { roster: 0, choose: [], errors: [] };
   const deps = {
-    configured: () => 'claude-sonnet-5-5',
+    configured: () => 'claude-sonnet-5-6',
     localOnly: () => false,
     roster: () => { calls.roster += 1; return [{ id: 'boss', isGod: true, current: { provider: 'claude', model: 'claude-opus-5-5' } }, { id: 'w1', isGod: false }]; },
     choose: (req) => { calls.choose.push(req); return { entry: { provider: 'claude', model: 'claude-haiku-5-5' } }; },
@@ -158,14 +158,14 @@ test('the roster is read once per wake and the picker is silent (no boss mail on
 
 test('a throwing pick falls back to the configured model and reports the error, without throwing', () => {
   const { deps, calls } = modelDeps({ choose: () => { throw new Error('walk broke'); } });
-  assert.equal(sdkWakeModelFor('w1', deps), 'claude-sonnet-5-5');
-  assert.equal(sdkWakeModelFor('w1', deps), 'claude-sonnet-5-5');
+  assert.equal(sdkWakeModelFor('w1', deps), 'claude-sonnet-5-6');
+  assert.equal(sdkWakeModelFor('w1', deps), 'claude-sonnet-5-6');
   assert.equal(calls.errors.length, 2, 'every throw is reported to onError; index.ts logs only the first per agent');
 });
 
 test('a local-only agent keeps its configured model and never touches the picker', () => {
   const { deps, calls } = modelDeps({ localOnly: () => true });
-  assert.equal(sdkWakeModelFor('w1', deps), 'claude-sonnet-5-5');
+  assert.equal(sdkWakeModelFor('w1', deps), 'claude-sonnet-5-6');
   assert.equal(calls.choose.length, 0);
 });
 

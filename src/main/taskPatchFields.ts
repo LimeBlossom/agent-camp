@@ -1,5 +1,6 @@
 /** Card 921: field validation and step planning; split out of taskPatch.ts, moves only. */
 
+import { type BugOrigin, type OriginGit, ROOT_CAUSE_STEP_TITLE, applyOriginPlan, defaultOriginGit, planOriginRow } from './bugOrigin';
 import { DIFFICULTIES, isDifficulty } from '../shared/difficulty';
 import { laneError } from '../shared/smallLane';
 import { parseModelEntry } from '../shared/modelEntry';
@@ -15,7 +16,7 @@ import { WORKER_WAIT_FORMS, workerWaitShapeError } from '../shared/waitingOn';
 import { isCardOrigin } from '../shared/cardOrigin';
 import { TESTS_READY_EVIDENCE_MAX_CHARS } from '../shared/closeFields';
 import { symptomCheckShapeError } from './symptomCheck';
-import { isDesignStep, parseDesignTable, designRowsMissing, designPartsMissing, type DesignRow } from '../shared/designTable';
+import { isDesignStep, parseDesignTable, NO_DESIGN_TABLE, NO_DESIGN_ROWS, designRowsMissing, designPartsMissing, type DesignRow } from '../shared/designTable';
 import { TASK_STATUSES, Raw, isRaw, text } from './taskPatchShared';
 
 export function parseBody(body: unknown): Raw | null {
@@ -174,7 +175,7 @@ function isStepDone(v: unknown): v is { step: number; summary: string } {
 
 /** Why `stepDone` cannot finish its step on `card` (with this patch's steps and testsReady
  *  folded in), or the stepsDone entry to append. */
-export function planStepDone(card: Raw, b: Raw, sender: string, now: string): Raw | string {
+export function planStepDone(card: Raw, b: Raw, sender: string, now: string, isBoss = false, git: OriginGit = defaultOriginGit): Raw | string {
   const sd = b.stepDone as { step: number; summary: string };
   const after: Raw = { ...card, ...(b.steps !== undefined ? { steps: b.steps ?? undefined } : {}), ...(b.testsReady !== undefined ? { testsReady: b.testsReady } : {}) };
   const cur = currentStep(after);
@@ -182,24 +183,37 @@ export function planStepDone(card: Raw, b: Raw, sender: string, now: string): Ra
   if (cur.tests) return `stepDone cannot finish step ${sd.step} (${cur.title}): the tests step finishes with testsReady once its failing tests are committed`;
   if (cur.number === cur.total) return `stepDone cannot finish step ${sd.step}, the last step: finish the card with a done message (it parks the card for review; Camp closes it after merge)`;
   const step = cardSteps(after)[cur.number - 1];
-  if (isDesignStep(step)) return planDesignStepDone(card, b, cur.number, sd.summary.trim(), now);
+  if (isDesignStep(step)) return planDesignStepDone(card, b, cur.number, sd.summary.trim(), now, sender, isBoss, git, step.title);
   const prior = Array.isArray(card.stepsDone) ? card.stepsDone : [];
   return { stepsDone: [...prior, { step: cur.number, title: step.title, ...(step.kind ? { kind: step.kind } : {}), summary: sd.summary.trim(), by: sender, at: now }] };
 }
 
 /** Card 2228: the design stepDone queues Camp's review of the brief's table instead of finishing the step; the review
  *  (designReview.ts) finishes it when clean. The rows are snapshotted so the tests check reads what was reviewed. */
-function planDesignStepDone(card: Raw, b: Raw, step: number, summary: string, now: string): Raw | string {
+function planDesignStepDone(card: Raw, b: Raw, step: number, summary: string, now: string, sender: string, isBoss: boolean, git: OriginGit, title: string): Raw | string {
   const prior = isRaw(card.designReview) ? card.designReview : undefined;
+  if (prior?.held === true && isBoss) {
+    // Card 471: the Boss's stepDone on a held design is the override: the step finishes on the held table.
+    const { held: _held, findings: _findings, ...kept } = prior;
+    const done = Array.isArray(card.stepsDone) ? card.stepsDone : [];
+    const title = cardSteps(card)[step - 1]?.title ?? 'design';
+    return { designReview: { ...kept, state: 'passed', at: now, bossOverride: true }, stepsDone: [...done, { step, title, kind: 'design', summary, by: sender, at: now }] };
+  }
   if (prior?.state === 'pending') return `stepDone refused: the design review of step ${step} is still running; Camp finishes the step or sends it back when it ends`;
   if (prior?.held === true) return `stepDone refused: the design review of step ${step} is held for the Boss after ${String(prior.round ?? '?')} rounds; wait for the Boss's rework`;
   const base = b.brief !== undefined ? b.brief : card.brief;
   const add = typeof b.briefAppend === 'string' ? b.briefAppend.trim() : '';
   const brief = [typeof base === 'string' ? base : '', add].filter(Boolean).join('\n');
   const fromSummary = parseDesignTable(summary);
-  const parsed = fromSummary.error === undefined ? fromSummary : parseDesignTable(brief);
+  const parsed = fromSummary.error === undefined || !(fromSummary.error.startsWith(NO_DESIGN_TABLE) || fromSummary.error === NO_DESIGN_ROWS) ? fromSummary : parseDesignTable(brief);
   if (parsed.error !== undefined) return `stepDone refused: the design step needs a design table in the card brief (${parsed.error})`;
-  return { designReview: { state: 'pending', step, rows: parsed.rows, summary, requestedAt: now, ...designRound(prior) } };
+  const review = { state: 'pending', step, rows: parsed.rows, summary, requestedAt: now, ...designRound(prior) };
+  // Card 615: a root cause card the harness filed with an origin says where the bug came from; the row is read here.
+  const origin = isRaw(card.bugOrigin) && title.trim().toLowerCase() === ROOT_CAUSE_STEP_TITLE ? card.bugOrigin as unknown as BugOrigin : undefined;
+  if (!origin) return { designReview: review };
+  const plan = planOriginRow(parsed.rows, origin, git);
+  if (plan.refusal) return plan.refusal;
+  return { designReview: review, bugOrigin: applyOriginPlan(origin, plan) };
 }
 
 /** Card 3437: the round this stepDone's review runs. A blocking review moves to the next round and hands it that round's
@@ -241,9 +255,12 @@ export function designTestsError(card: Raw, ready: { branch: string; worktree: s
   if (!titles) return `testsReady refused: Camp could not read the test names at ${head.slice(0, 9)} on ${ready.branch} to check one test per design row; check the worktree, then send it again`;
   const missing = designRowsMissing(rows, titles);
   if (!missing.length) return undefined;
-  return `testsReady refused: the tests cover ${rows.length - missing.length} of ${rows.length} design rows; add a test named for each missing row: ${missing.map((r) => `"${designPartsMissing(r, titles).join('"; "')}" (${r.state}: ${r.path})`).join('; ')}`;
+  return `testsReady refused: the tests cover ${rows.length - missing.length} of ${rows.length} design rows; add a test named for each missing row (Camp found these titles: ${titles.length ? titles.slice(0, TITLES_SHOWN).map((t) => `"${t}"`).join('; ') : 'none'}${titles.length > TITLES_SHOWN ? `; and ${titles.length - TITLES_SHOWN} more` : ''}): ${missing.map((r) => `"${designPartsMissing(r, titles).join('"; "')}" (${r.state}: ${r.path})`).join('; ')}`;
 }
 
+
+/** How many branch test titles the testsReady refusal lists. */
+const TITLES_SHOWN = 40;
 
 const ESCALATE_FORM = 'escalate needs a reason: {"escalate": {"reason": "<why a strong model is not enough>"}}';
 

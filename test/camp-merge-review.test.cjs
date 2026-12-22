@@ -376,12 +376,12 @@ const { reviewAuthorOf } = loadTs('src/main/reviewAuthor.ts');
 
 const cards = [
   { id: 'c1', assignee: 'ag1', difficulty: 'hard', merges: [{ sha: 'bbb222', repo: '/repo/camp', target: 'lime/local' }],
-    models: [{ agent: 'ag1', provider: 'claude', model: 'claude-sonnet-5-5', start: 'a', end: 'b' }, { agent: 'ag1', provider: 'claude', model: 'claude-opus-5-5', start: 'c', end: 'd' }, { agent: 'ag1', provider: 'claude', model: 'claude-opus-5-5', start: 'e', end: 'f' }] },
+    models: [{ agent: 'ag1', provider: 'claude', model: 'claude-sonnet-5-6', start: 'a', end: 'b' }, { agent: 'ag1', provider: 'claude', model: 'claude-opus-5-5', start: 'c', end: 'd' }, { agent: 'ag1', provider: 'claude', model: 'claude-opus-5-5', start: 'e', end: 'f' }] },
   { id: 'c2', assignee: 'ag2', difficulty: 'easy' },
 ];
 
 test('reviewAuthorOf finds the card by id, by merged sha, or by branch name', () => {
-  const want = { cardId: 'c1', assignee: 'ag1', difficulty: 'hard', model: 'claude-opus-5-5', models: ['claude-sonnet-5-5', 'claude-opus-5-5'] };
+  const want = { cardId: 'c1', assignee: 'ag1', difficulty: 'hard', model: 'claude-opus-5-5', models: ['claude-sonnet-5-6', 'claude-opus-5-5'] };
   assert.deepEqual(reviewAuthorOf(cards, { head: 'zzz', cardId: 'c1' }), want);
   assert.deepEqual(reviewAuthorOf(cards, { head: 'bbb222' }), want);
   assert.deepEqual(reviewAuthorOf(cards, { head: 'zzz', branch: 'ag1/c1' }), want);

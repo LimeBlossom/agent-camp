@@ -17,13 +17,13 @@ const modelOf = (command) => {
 };
 
 test('a picked model replaces a --model already in the default command', () => {
-  const cmd = buildSpawnCommand({ defaultCommand: 'claude --model claude-haiku-5-5' }, 'claude-sonnet-5-5', 'claude');
-  assert.equal(cmd, 'claude --model claude-sonnet-5-5');
-  assert.equal(modelOf(cmd), 'claude-sonnet-5-5');
+  const cmd = buildSpawnCommand({ defaultCommand: 'claude --model claude-haiku-5-5' }, 'claude-sonnet-5-6', 'claude');
+  assert.equal(cmd, 'claude --model claude-sonnet-5-6');
+  assert.equal(modelOf(cmd), 'claude-sonnet-5-6');
 });
 
 test('the command carries exactly one --model flag after a pick', () => {
-  const cmd = buildSpawnCommand({ defaultCommand: 'claude --model claude-haiku-5-5 --verbose' }, 'claude-sonnet-5-5', 'claude');
+  const cmd = buildSpawnCommand({ defaultCommand: 'claude --model claude-haiku-5-5 --verbose' }, 'claude-sonnet-5-6', 'claude');
   assert.equal(cmd.split('--model').length - 1, 1);
   assert.match(cmd, /--verbose/, 'other flags are kept');
 });

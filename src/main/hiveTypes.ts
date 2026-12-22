@@ -23,6 +23,8 @@ import type { PassedReviewCloseout } from './stalePassedReview';
 import type { ReworkEscalate } from '../shared/reworkEscalate';
 import { type TaskPriority, priorityLevel } from '../shared/taskPriority';
 import type { Tier } from '../shared/modelTiers';
+import type { VaultPass } from '../shared/vaultPass';
+import type { VisualVerdict } from './visualVerdict';
 import type { WorkKind } from '../shared/workKind';
 import type { WorkerWait } from '../shared/waitingOn';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -246,6 +248,10 @@ export interface HiveTask {
   jobResults?: JobResult[];
   /** A worker's park on its own card (task-patch waitingOn restart, card or date; shared/waitingOn.ts). */
   workerWait?: WorkerWait;
+  /** Harness-owned: the keeper stage of a closed card that merged work (vaultPass.ts). */
+  vaultPass?: VaultPass;
+  /** Harness-owned: Snivy's visual PASS/FAIL tied to branch head and judged image SHA-256 (visualVerdict.ts). */
+  visualVerdict?: VisualVerdict;
   /** Outcome summary, surfaced by the Slack done-notifier when this card reaches
    *  'done'. Optional; the notifier falls back to description/title. */
   result?: string;

@@ -13,7 +13,7 @@ const { createAgentPicker } = loadTs('src/main/agentPick.ts');
 const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 
 const FLASH = { provider: 'antigravity', model: 'gemini-3.8-flash-high' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const EASY_TIERS = { top: [], strong: [], medium: [], light: [FLASH] };
 const NORMAL_TIERS = { top: [], strong: [], medium: [SONNET], light: [] };
 const NOW = Date.parse('2026-12-05T16:00:00Z');
@@ -57,7 +57,7 @@ test('a live session keeps its model when the next step picks another, records w
     const r = h.picker.choose({ agentId: 'w1', isGod: false, current: SONNET, live: true });
     assert.deepEqual(r.entry, SONNET, 'the live session stays on its model');
     assert.equal(r.kept, true);
-    assert.match(r.reason, /kept the live session on claude\/claude-sonnet-5-5/);
+    assert.match(r.reason, /kept the live session on claude\/claude-sonnet-5-6/);
     assert.match(r.reason, /applies at its next fresh start/);
   }
   assert.equal(h.ledger.filter((row) => row.deferred).length, 1, 'one decision row for the change, not one per pass');

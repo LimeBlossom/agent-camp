@@ -11,7 +11,7 @@ import { defaultGit, type QueuedCampSuite } from './harnessFfMerge';
 import { chainGtCandidate, gtTreeOf } from './gtMergeSuite';
 import { GitReadPending } from './asyncGitReads';
 
-export type SuiteLandingOutcome = 'merged' | 'declined' | 'failed' | 'held-for-boss' | 'reviewer' | 'review-deferred' | 'requeued' | 'gate-held' | 'gate-dropped' | 'infra-unknown' | 'file-gone';
+export type SuiteLandingOutcome = 'merged' | 'declined' | 'failed' | 'held-for-boss' | 'reviewer' | 'review-deferred' | 'review-pending' | 'requeued' | 'gate-held' | 'gate-dropped' | 'infra-unknown' | 'file-gone';
 export interface SuiteLandingCtx { gtLane: boolean; repo: string; target: string; branch: string; cardId?: string; head: string }
 /** The clock the lane waits and review holds arm their bounds on; tests inject a manual one. */
 export interface LandingTimers { set(fn: () => void, ms: number): unknown; clear(handle: unknown): void }
@@ -77,6 +77,8 @@ export function settleSuiteLanding(this: HiveManager, full: string, outcome: Sui
     if (TERMINAL.has(outcome)) {
       this.suiteLandingCtx.delete(full);
       this.clearBranchQueueState(ctx.branch, ctx.cardId, outcome, { repo: ctx.repo, target: ctx.target, lane: ctx.gtLane });
+    } else if (outcome === 'review-pending') {
+      // The gate passed and the pre-merge review runs: the queue state stays until it lands or declines (settleReviewedLanding).
     } else if (review && ctx.cardId) {
       const tracked = this.queuedBranchCards.get(`${ctx.cardId}\0${ctx.branch}`);
       if (tracked) tracked.inReview = true;
@@ -274,12 +276,26 @@ export function sweepSuiteQueueState(this: HiveManager): void {
   }
 }
 
-/** A routed suite result with no reviewer or decline answer: failed when red, merged when its candidate is on the target. */
+/**
+ * A routed suite result with no reviewer or decline answer, read from state (card 796): failed when red; review-pending
+ * while a pre-merge review of the branch is in flight; merged only when the candidate is on the target; declined otherwise.
+ */
 export function suiteLandingOutcome(hive: HiveManager, full: string, evidence: { repo: string; candidate: string; rebaseFailure?: string; result?: { ok: boolean } }, answered?: HiveManager['presetFfResult']): SuiteLandingOutcome {
   if (('rebaseFailure' in evidence && evidence.rebaseFailure !== undefined) || !evidence.result?.ok) return 'failed';
-  // The merge child already answered: no git on the router path (card 3045). Only an in-place eval reads git here.
-  if (answered) return answered.result?.ok ? 'merged' : 'declined';
-  const target = hive.suiteLandingCtx.get(full)?.target;
-  const onTarget = !!target && gitOf(hive)(evidence.repo, ['merge-base', '--is-ancestor', evidence.candidate, `refs/heads/${target}`]).status === 0;
+  const ctx = hive.suiteLandingCtx.get(full);
+  if (ctx && hive.preMergeInFlight.has(`${ctx.repo}\0${ctx.branch}`)) return 'review-pending';
+  // The merge child already answered from its own git: no git on the router path (card 3045). Only an in-place eval reads git here.
+  if (answered) return answered.result?.ok && answered.result.onTarget ? 'merged' : 'declined';
+  const onTarget = !!ctx && gitOf(hive)(evidence.repo, ['merge-base', '--is-ancestor', evidence.candidate, `refs/heads/${ctx.target}`]).status === 0;
   return onTarget ? 'merged' : 'declined';
+}
+
+/** The pre-merge review of a gate-passed candidate ended: log the true landing, 'merged' only when it is on the target (card 796). */
+export function settleReviewedLanding(this: HiveManager, result: { repo: string; branch: string; head: string; target: string; cardId?: string }, landedHead?: string): void {
+  for (const [full, ctx] of [...this.suiteLandingCtx]) {
+    if (ctx.branch !== result.branch || ctx.repo !== result.repo || (result.cardId && ctx.cardId !== result.cardId)) continue;
+    const onTarget = gitOf(this)(result.repo, ['merge-base', '--is-ancestor', landedHead ?? result.head, `refs/heads/${result.target}`]).status === 0;
+    this.suiteLandingCtx.delete(full);
+    this.clearBranchQueueState(ctx.branch, ctx.cardId, onTarget ? 'merged' : 'declined', { repo: ctx.repo, target: ctx.target, lane: ctx.gtLane });
+  }
 }

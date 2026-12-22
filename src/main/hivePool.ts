@@ -76,6 +76,24 @@ export function setPoolEnrollSink(this: HiveManager, sink: (id: string, role: st
 
 
 
+/** True while a Unity broker run is in flight for the card (card 635): a card carrying a unityBroker wait stays with its owner.
+ *  `id` is the owner, or '' for an unassigned card (then the run is found by the card its request was filed for). */
+export function setPoolBrokerRunSource(this: HiveManager, cb: ((id: string, cardId: string) => boolean) | null): void {
+  this.poolBrokerRun = cb ?? undefined;
+}
+
+/** A card waiting on the Unity broker: only a job result clears it, and that result is tied to the owner's run. */
+function holdsBrokerWait(t: { unityBroker?: unknown; openBrokerRequest?: unknown }): boolean {
+  return (t.unityBroker !== undefined && t.unityBroker !== null) || t.openBrokerRequest === true;
+}
+
+/** Fields a release writes to drop a wait no run will clear (card 635). */
+const BROKER_WAIT_CLEARED = { unityBroker: undefined, openBrokerRequest: undefined };
+
+function isRestartParkedCard(t: { releasedBy?: unknown; workerWait?: unknown }): boolean {
+  return typeof t.releasedBy === 'string' && (t.workerWait as { kind?: unknown } | undefined)?.kind === 'restart';
+}
+
 /** True while the harness itself is restarting `id` on its card (rework, checkpoint, model switch): not a reason to re-queue a doing card. */
 export function setPoolOwnerRestartSource(this: HiveManager, cb: ((id: string) => boolean) | null): void {
   this.poolOwnerRestarting = cb ?? undefined;
@@ -152,6 +170,8 @@ export function requeuePoolCard(this: HiveManager, cardId: string, note: string,
   if (idx < 0) return false;
   const before = tasks[idx];
   if (before.assignment !== 'pool' || before.status === 'done') return false;
+  // Card 635: the owner's Unity run for this card is still in flight, so the card stays with it.
+  if (holdsBrokerWait(before) && before.assignee && this.poolBrokerRun?.(before.assignee, before.id) === true) return false;
   const baseNotes = (extra as { notes?: unknown }).notes !== undefined ? (extra as { notes?: unknown }).notes : (before as { notes?: unknown }).notes;
   const notes = note ? (joinNote(baseNotes, note) ?? baseNotes) : (baseNotes ?? '');
   const nextCard = {
@@ -167,6 +187,7 @@ export function requeuePoolCard(this: HiveManager, cardId: string, note: string,
     reviewPassed: undefined,
     // A re-queued card is ordinary work again: a review wait left on it pins it in the Review column.
     review: undefined,
+    ...BROKER_WAIT_CLEARED,
     ...(notes ? { notes } : {})
   } as HiveTask;
   // The pool never claims such a card, so re-queueing it would leave it unowned in todo for good; the caller keeps it with its worker.
@@ -226,11 +247,22 @@ export function reclaimUnavailablePoolCards(this: HiveManager): string[] {
   const logs: Array<Record<string, unknown>> = [];
   const fenced = new Set<string>();
   const reassigned: Array<{ id: string; to: string }> = [];
+  const cleared: string[] = [];
   // Only the fields reclaim changes, per card; applied onto the fresh ledger at write time.
   const patches = new Map<string, { fields: Record<string, unknown>; note: string }>();
   const next = tasks.slice();
   for (let i = 0; i < next.length; i++) {
     const t = next[i];
+    // Card 635 sweep: an unowned todo pool card with a Unity wait and no run in flight can never be claimed; clear it.
+    // A restart-parked card (released by its owner, waiting on its run) keeps its wait.
+    if (t && t.assignment === 'pool' && !t.assignee && t.status === 'todo' && holdsBrokerWait(t) && !isRestartParkedCard(t) && this.poolBrokerRun?.('', t.id) !== true) {
+      const fields = { ...BROKER_WAIT_CLEARED };
+      next[i] = { ...t, ...fields } as HiveTask;
+      patches.set(t.id, { fields, note: '' });
+      cleared.push(t.id);
+      logs.push({ kind: 'pool-broker-wait-cleared', id: t.id, source: 'sweep' });
+      continue;
+    }
     if (!t || t.assignment !== 'pool' || !t.assignee || t.status === 'done' || isBacklogged(t) || doneAwaitsBoss(t)) continue;
     if (reg.agents[t.assignee]?.isGod) continue;
     // A card holding its worker's ready head keeps that worker (card 789): a re-queue would refuse its finish as "not your card".
@@ -257,6 +289,7 @@ export function reclaimUnavailablePoolCards(this: HiveManager): string[] {
       // A role card (video/visual step) stays on its owner, unfenced: the pool would refuse it.
       if (needsChosenWorker(t as PoolCard)) continue;
       if (this.isPoolOwnerRestarting(t.assignee)) continue;
+      if (holdsBrokerWait(t) && this.poolBrokerRun?.(t.assignee, t.id) === true) continue;
       // A live owner keeps working on the card unless it is stopped here: Lime merely pausing it
       // keeps the card, and without a fence the old session would race the next claimer.
       if (this.isLive(t.assignee)) {
@@ -268,6 +301,7 @@ export function reclaimUnavailablePoolCards(this: HiveManager): string[] {
       source = off ? 'owner-off' : 'owner-unavailable';
     } else if ((t.heldAnswer || t.status === 'todo') && !isBlockedByDeps(t as TaskLike, tasks as TaskLike[]) && this.isPoolCardOffItsWorker(t, tasks)) {
       if (!t.heldAnswer && this.isPoolOwnerRestarting(t.assignee)) continue;
+      if (holdsBrokerWait(t) && this.poolBrokerRun?.(t.assignee, t.id) === true) continue;
       if (t.heldAnswer) {
         const latest = Array.isArray(t.humanQA)
           ? [...t.humanQA].reverse().find((item) => item && typeof item === 'object' && (item as { a?: unknown }).a && !(item as { dismissedAt?: unknown }).dismissedAt) as { q?: string; a?: string } | undefined
@@ -282,17 +316,17 @@ export function reclaimUnavailablePoolCards(this: HiveManager): string[] {
     } else {
       continue;
     }
-    const fields = { status: 'todo', assignee: '', claimId: undefined, claimedAt: undefined, claimStartedAt: undefined, heldAnswer: undefined, reviewPassed: undefined };
+    const fields = { status: 'todo', assignee: '', claimId: undefined, claimedAt: undefined, claimStartedAt: undefined, heldAnswer: undefined, reviewPassed: undefined, ...BROKER_WAIT_CLEARED };
     next[i] = { ...t, ...fields } as HiveTask;
     patches.set(t.id, { fields, note });
     released.push(t.id);
     logs.push({ kind: 'pool-requeue', id: t.id, from: t.assignee, source });
   }
-  if (!released.length && !reassigned.length) return [];
+  if (!released.length && !reassigned.length && !cleared.length) return [];
   const out = tasks.map((c) => {
     const p = c ? patches.get(c.id) : undefined;
     if (!p) return c;
-    const notes = joinNote((c as { notes?: unknown }).notes, p.note) ?? (c as { notes?: unknown }).notes;
+    const notes = p.note ? (joinNote((c as { notes?: unknown }).notes, p.note) ?? (c as { notes?: unknown }).notes) : (c as { notes?: unknown }).notes;
     return { ...c, ...p.fields, notes } as HiveTask;
   });
   if (!this.writeTasks(out)) return [];

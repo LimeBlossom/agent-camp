@@ -17,21 +17,20 @@ const {
 } = loadTs('src/main/agentScope.ts');
 
 const TOOLS = { nice: '/usr/bin/nice', ionice: '/usr/bin/ionice' };
-const IO_CLASS_REALTIME = 1;
+const IO_CLASS_IDLE = 3;
 const MAX_NICE = 19;
 
-test('the background setting is low priority only: non-negative nice of at least 10, never realtime IO', () => {
+test('the background setting is low priority only: non-negative nice of at least 10, idle IO class', () => {
   assert.ok(Number.isInteger(BACKGROUND_PRIORITY.nice));
   assert.ok(BACKGROUND_PRIORITY.nice >= 10 && BACKGROUND_PRIORITY.nice <= MAX_NICE);
-  assert.notEqual(BACKGROUND_PRIORITY.ioClass, IO_CLASS_REALTIME);
-  assert.ok([2, 3].includes(BACKGROUND_PRIORITY.ioClass));
-  if (BACKGROUND_PRIORITY.ioClass === 2) assert.equal(BACKGROUND_PRIORITY.ioLevel, 7);
+  // mq-deadline tells classes apart but not best-effort levels, so best-effort 7 competes equally with Camp.
+  assert.equal(BACKGROUND_PRIORITY.ioClass, IO_CLASS_IDLE);
 });
 
 test('the prefix is nice then ionice, both read from the one setting', () => {
   assert.deepEqual(backgroundPriorityPrefix(TOOLS), [
     '/usr/bin/nice', '-n', String(BACKGROUND_PRIORITY.nice),
-    '/usr/bin/ionice', '-c', String(BACKGROUND_PRIORITY.ioClass), '-n', String(BACKGROUND_PRIORITY.ioLevel)
+    '/usr/bin/ionice', '-c', String(BACKGROUND_PRIORITY.ioClass)
   ]);
 });
 
@@ -42,7 +41,7 @@ test('ionice missing: CPU nice still applies; nice missing: IO class still appli
   );
   assert.deepEqual(
     wrapForBackgroundPriority('/bin/x', ['a'], { nice: null, ionice: '/usr/bin/ionice' }),
-    { file: '/usr/bin/ionice', args: ['-c', String(BACKGROUND_PRIORITY.ioClass), '-n', String(BACKGROUND_PRIORITY.ioLevel), '/bin/x', 'a'] }
+    { file: '/usr/bin/ionice', args: ['-c', String(BACKGROUND_PRIORITY.ioClass), '/bin/x', 'a'] }
   );
   const args = ['a'];
   const r = wrapForBackgroundPriority('/bin/x', args, { nice: null, ionice: null });
@@ -96,8 +95,7 @@ test('a child spawned through inAgentScope runs at the background nice and IO cl
   assert.equal(niceOf(child.pid), Math.min(MAX_NICE, niceOf(process.pid) + BACKGROUND_PRIORITY.nice));
   if (backgroundPriorityTools().ionice === null) { t.diagnostic('ionice unavailable; IO class not checked'); return; }
   const io = execFileSync('ionice', ['-p', String(child.pid)], { encoding: 'utf8' }).trim();
-  const expected = BACKGROUND_PRIORITY.ioClass === 3 ? /^idle/ : new RegExp(`^best-effort: prio ${BACKGROUND_PRIORITY.ioLevel}$`);
-  assert.match(io, expected);
+  assert.match(io, /^idle/);
 });
 
 test('the Camp autobuild runs at background priority too', () => {

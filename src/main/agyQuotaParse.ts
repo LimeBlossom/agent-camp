@@ -6,7 +6,7 @@
 
 import { refreshInMs } from '../shared/agyRefresh';
 
-export type AgyScreen = 'quota' | 'menu-quota' | 'menu-exit' | 'trust' | 'ready' | 'unknown';
+export type AgyScreen = 'quota' | 'menu-quota' | 'menu-exit' | 'trust' | 'signed-out' | 'ready' | 'unknown';
 
 export interface AgyWindow {
   /** Percent of the window still available, as agy prints it. */
@@ -50,11 +50,30 @@ export function isAgyTrustPrompt(text: string): boolean {
   return AGY_TRUST_QUESTION.test(text) && AGY_TRUST_OPTION.test(text);
 }
 
+/** The one reason the probe gives for a signed-out agy; the title bar keys its notice on it. */
+export const AGY_SIGNED_OUT_ERROR = "Camp's agy token store is signed out; click the agy chip to sign in";
+
+/** Chip tooltip for the same state. */
+export const AGY_SIGNED_OUT_TIP = "Camp's agy token store is signed out, so no quota shows. Click to open a terminal running agy and sign in there; Camp checks again when it closes.";
+
+/** Why the probe stopped on the first screen it waited for (anything but 'ready'). */
+export function agyFirstScreenError(first: AgyScreen | 'timeout' | 'exited'): string {
+  if (first === 'signed-out') return AGY_SIGNED_OUT_ERROR;
+  if (first === 'trust') return 'agy asked to trust its folder';
+  return `agy did not reach its prompt (${first})`;
+}
+
+/** Title-bar text for a gauge with no reading: only a signed-out agy is the user's to fix. */
+export function agyChipNotice(error: string | null): string | null {
+  return error === AGY_SIGNED_OUT_ERROR ? 'agy signed out' : null;
+}
+
 export function classifyAgyScreen(text: string): AgyScreen {
   if (/Weekly Limit Remaining/.test(text) && /^[A-Z][A-Z ]*MODELS\s*$/m.test(text)) return 'quota';
   if (MENU_QUOTA.test(text)) return 'menu-quota';
   if (MENU_EXIT.test(text)) return 'menu-exit';
   if (/Do you trust the contents/i.test(text)) return 'trust';
+  if (/You are currently not signed in/.test(text) || /Select login method/.test(text)) return 'signed-out';
   const hasReadyPrompt = /^>\s*(?:$|[^\n]*\bAsk anything\b|\S+\s+mode:\s)/m.test(text);
   const hasReadyFooter = /\? for shortcuts/.test(text) || /│\s*ctx \d+%/.test(text);
   if (/Antigravity CLI \d/.test(text) && hasReadyPrompt && hasReadyFooter) return 'ready';

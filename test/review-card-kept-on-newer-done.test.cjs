@@ -132,7 +132,7 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
   f.bossMail = () => f.inbox('god-1').filter((m) => JSON.stringify(m).includes(ID));
   f.bossDigest = () => filedDigest(f.hive, 'god-1').filter((m) => JSON.stringify(m).includes(ID));
   f.accept = (extra = {}) => ({ card: ID, head: f.head(), verdict: 'accept', fixes: [], escalate: false, coverage: [{ step: 1, evidence: 'feature.txt added' }], tokens: TOKENS, leftovers: [], ...extra });
-  f.sendBack = (extra = {}) => ({ card: ID, head: f.head(), verdict: 'send_back', fixes: [{ where: 'feature.txt:1', scenario: 'an empty feature file', expected: 'a guard that refuses the empty file' }], escalate: false, coverage: [], leftovers: [], ...extra });
+  f.sendBack = (extra = {}) => ({ card: ID, head: f.head(), verdict: 'send_back', fixes: [{ where: 'feature.txt:1', scenario: 'an empty feature file', expected: 'a guard that refuses the empty file' }], escalate: false, coverage: [], tokens: TOKENS, leftovers: [], ...extra });
   f.waitReview = () => waitFor(() => !!f.openReview(), 'the review card');
   f.writeOut = writeOut;
   f.reportFrom = (agent, review, cardId) => writeOut(agent, { to: 'boss', act: 'done', cardId: cardId || (f.openReview() || {}).id, subject: 'review ' + ID + ' @' + String(review.head).slice(0, 7) + ': ' + review.verdict, body: 'typed review attached', review });

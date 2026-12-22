@@ -4,6 +4,7 @@
  * pushes with its own credentials, never forced.
  */
 import { realpathSync } from 'node:fs';
+import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { githubOwnerOf } from './bossJail';
 import { cleanGitEnv } from './suiteNode';
@@ -33,15 +34,28 @@ function real(p: string): string {
   try { return realpathSync(p); } catch { return p; }
 }
 
+/** A linked worktree resolves to its main repo, so the scope check sees the repo Camp approved. */
+function mainRepoOf(repo: string): string {
+  const r = spawnSync('git', ['-C', repo, 'rev-parse', '--path-format=absolute', '--git-common-dir'], { encoding: 'utf8', env: cleanGitEnv() });
+  const common = r.status === 0 ? r.stdout.trim() : '';
+  return common && path.basename(common) === '.git' ? real(path.dirname(common)) : repo;
+}
+
 export function runBossPush(req: BossPushRequest, scope: BossPushScope, deps: { push?: (repo: string, branch: string) => PushOutcome } = {}): BossPushResult {
   if (!BRANCH_NAME.test(req.branch) || req.branch.includes('..') || req.branch.endsWith('/') || req.branch.endsWith('.lock')) {
     return { ok: false, error: `Refused: "${req.branch}" is not a plain branch name.` };
   }
-  const repo = real(req.repo);
-  if (!scope.repos.some((r) => real(r) === repo)) return { ok: false, error: `Refused: ${req.repo} is not a Boss push repo (outside the push scope).` };
+  const repo = mainRepoOf(real(req.repo));
+  if (!scope.repos.some((r) => mainRepoOf(real(r)) === repo)) return { ok: false, error: `Refused: ${req.repo} is not a Boss push repo (outside the push scope).` };
   const git = (...a: string[]) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8', env: cleanGitEnv() });
-  const remote = git('config', '--get', `branch.${req.branch}.remote`).stdout.trim();
-  if (!remote) return { ok: true, push: 'no-upstream' };
+  let remote = git('config', '--get', `branch.${req.branch}.remote`).stdout.trim();
+  const needsUpstream = !remote;
+  if (needsUpstream) {
+    if (git('rev-parse', '--verify', '--quiet', `refs/heads/${req.branch}`).status !== 0) return { ok: false, error: `Refused: branch ${req.branch} does not exist in ${repo}.` };
+    const remotes = git('remote').stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (remotes.length !== 1) return { ok: false, error: `Refused: branch ${req.branch} has no upstream and the repo has ${remotes.length} remotes, so the push target is ambiguous.` };
+    remote = remotes[0];
+  }
   const urls = git('remote', 'get-url', '--push', '--all', remote);
   const list = urls.status === 0 ? urls.stdout.split(/\r?\n/).map((s) => s.trim()).filter(Boolean) : [];
   if (!list.length) return { ok: false, error: `Refused: the push URL of remote ${remote} could not be read.` };
@@ -50,6 +64,11 @@ export function runBossPush(req: BossPushRequest, scope: BossPushScope, deps: { 
     const owner = githubOwnerOf(u);
     if (!owner || !owners.has(owner)) return { ok: false, error: `Refused: the owner of push URL ${u} is not an approved GitHub owner.` };
   }
+  if (needsUpstream) {
+    git('config', `branch.${req.branch}.remote`, remote);
+    git('config', `branch.${req.branch}.merge`, `refs/heads/${req.branch}`);
+  }
   const out = (deps.push ?? pushTarget)(repo, req.branch);
+  if (out.push === 'no-upstream') return { ok: false, error: `Nothing was pushed: branch ${req.branch} has no upstream.` };
   return out.push === 'failed' ? { ok: false, error: out.pushError ?? 'git push failed' } : { ok: true, push: out.push };
 }

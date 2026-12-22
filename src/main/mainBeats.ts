@@ -702,7 +702,7 @@ export function runBreakerBeat(progressWindowMs: number): void {
       breakerToast(`${name} constrained`, reason);
     } else if (d.action === 'stop') {
       const ptyId = ptyForAgent(d.state.agentId);
-      if (ptyId) { try { ptyManager.kill(ptyId); } catch { /* already gone */ } teardownPty(ptyId, { caller: 'breaker:stop', reason: 'circuit breaker stopped the agent' }); }
+      if (ptyId) { try { ptyManager.kill(ptyId, { caller: 'breaker:stop', reason: 'circuit breaker stopped the agent' }); } catch { /* already gone */ } teardownPty(ptyId, { caller: 'breaker:stop', reason: 'circuit breaker stopped the agent' }); }
       breakerToast(`${name} stopped by circuit breaker`, reason);
     }
   }

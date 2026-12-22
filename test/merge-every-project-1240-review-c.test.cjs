@@ -17,7 +17,7 @@ test('T4-control legacy WWR card, typed branch: review -> accept -> ff-merged in
   const f = await floor(t, { legacy: true, typed: true });
   const head = f.head();
   await f.drive();
-  await f.until(() => f.isDone(), 'the card to close', 30000);
+  await f.until(() => f.isDone(), 'the card to close');
   assert.equal(f.tip('master'), head);
 });
 
@@ -29,7 +29,7 @@ test('T4 ChillSeekersDemake card: main + w1/task-a one commit ahead is ff-merged
   const before = f.tip();
   assert.notEqual(head, before);
   await f.drive();
-  await f.until(() => f.isDone(), 'the demake card to close', 30000);
+  await f.until(() => f.isDone(), 'the demake card to close');
   assert.equal(f.tip(), head, 'main fast-forwarded to the reviewed head');
   assert.doesNotMatch(String(f.card().result), /nothing to merge/i);
 });
@@ -38,7 +38,7 @@ test('T4c done prose "branch all" is not a branch claim: the real branch still f
   const f = await floor(t, { doneBranches: ['all', A] });
   const head = f.head();
   await f.drive();
-  await f.until(() => f.isDone(), 'the demake card to close', 30000);
+  await f.until(() => f.isDone(), 'the demake card to close');
   assert.equal(f.tip(), head);
   assert.equal((await f.unmergedMails()).length, 0);
 });
@@ -65,7 +65,7 @@ test('T6e after the project gets its base, a new done opens a new review, the ac
   await f.until(() => !!f.openReview() && f.openReview().id !== firstRc, 'a new review card');
   f.report(f.accept());
   await f.settled();
-  await f.until(() => f.isDone() || f.onBase(head), 'the merge', 30000);
+  await f.until(() => f.isDone() || f.onBase(head), 'the merge');
   assert.ok(f.onBase(head), 'the branch merged');
   assert.equal((await f.unmergedMails()).length, 1, 'still the one mail');
 });
@@ -74,16 +74,16 @@ test('T6f same accept twice: one mail; head moved: a second mail; merged elsewhe
   const f = await floor(t, { pin: true });
   await f.drive();
   assert.equal((await f.unmergedMails()).length, 1);
-  f.reaccept();
+  await f.reaccept();
   await f.settled(3000);
   assert.equal((await f.unmergedMails()).length, 1, 'same state, one mail');
   commit(f.wts[A], 'more.txt', 'more\n');
-  f.reaccept();
-  await f.settled(3000);
+  await f.reaccept();
+  await f.until(async () => (await f.unmergedMails()).length === 2, 'a changed head mails again');
   assert.equal((await f.unmergedMails()).length, 2, 'a changed head mails again');
   git('-C', f.repo, 'merge', '--ff-only', A);
-  f.reaccept();
-  await f.until(() => f.closedNothing(), 'the close once the branch is on main', 15000);
+  await f.reaccept();
+  await f.until(() => f.closedNothing(), 'the close once the branch is on main');
   assert.equal((await f.unmergedMails()).length, 2, 'no mail for the close');
 });
 
@@ -95,8 +95,8 @@ test('T6h accept on a card that is already done is a no-op: no mail, stays done'
   const before = (await f.unmergedMails()).length;
   const fields = () => JSON.stringify({ coverage: f.card().coverage, tokens: f.card().tokens, reviewPassed: f.card().reviewPassed });
   const was = fields();
-  f.reaccept();
-  await sleep(500);
+  await f.reaccept();
+  await f.settled(3000);
   assert.equal((await f.unmergedMails()).length, before);
   assert.ok(f.isDone());
   assert.equal(fields(), was, 'an accept on a closed card writes no coverage, tokens or reviewPassed');
@@ -109,7 +109,7 @@ test('T6k restart: the hold persists in tasks.json and the same accept after a r
   const key = f.unmergedKeys()[0];
   await f.restart();
   assert.deepEqual(f.unmergedKeys(), [key]);
-  f.reaccept();
+  await f.reaccept();
   await f.settled(3000);
   assert.equal((await f.unmergedMails()).length, 1, 'no duplicate mail after the restart');
   assert.ok(!f.isDone());
@@ -201,7 +201,7 @@ test('T8d repo path now a symlink to the same repo: the replay merges and closes
   fs.symlinkSync(f.repo, link);
   f.writeProjects(f.entriesFor(link));
   f.release();
-  await f.until(() => f.isDone(), 'the replay to close the card', 30000);
+  await f.until(() => f.isDone(), 'the replay to close the card');
   assert.equal(f.tip('main'), f.reviewed);
 });
 
@@ -218,7 +218,7 @@ test('T8c project set to a null repo between accept and replay: held, nothing me
 test('T8e unchanged config at replay: merges the reviewed head and closes', async (t) => {
   const f = await accepted(t);
   f.release();
-  await f.until(() => f.isDone(), 'the replay to close the card', 30000);
+  await f.until(() => f.isDone(), 'the replay to close the card');
   assert.equal(f.tip('main'), f.reviewed);
 });
 
@@ -244,7 +244,7 @@ test('T9-control legacy WWR pending reviewPassed already on master: a restarted 
   const tip = f.tip('master');
   const h = await f.restart();
   await h.resumeReviewWaits();
-  await f.until(() => f.isDone(), 'the restarted replay to close the card', 30000);
+  await f.until(() => f.isDone(), 'the restarted replay to close the card');
   assert.equal(f.tip('master'), tip);
 });
 
@@ -253,7 +253,7 @@ test('T9b replaying twice closes once: the Boss gets one done mail', async (t) =
   git('-C', f.repo, 'merge', '--ff-only', A);
   const h = await f.restart();
   await h.resumeReviewWaits();
-  await f.until(() => f.isDone(), 'the close', 30000);
+  await f.until(() => f.isDone(), 'the close');
   await f.settled(2000);
   // The held-done close files no Boss mail today (the legacy WWR path neither), so "closes once" is the one close row.
   const first = f.bossMails().length;
@@ -278,7 +278,7 @@ test('T7j legacy WWR card whose done names merged branch A and unmerged branch B
   const f = await floor(t, { legacy: true, branches: [{ name: A, commits: 0 }, { name: B, commits: 1 }] });
   const head = f.head(B);
   await f.drive();
-  await f.until(() => f.isDone(), 'the card to close', 30000);
+  await f.until(() => f.isDone(), 'the card to close');
   assert.equal(f.tip('master'), head);
   assert.equal((await f.unmergedMails()).length, 0);
 });

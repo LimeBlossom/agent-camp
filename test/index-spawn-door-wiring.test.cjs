@@ -56,6 +56,7 @@ function door({ ptyLive = false, spawnResult = { ok: true }, provider, restorabl
     spawnRefusalReason: (r) => r.error,
     logSpawnRefusal: (id, why) => calls.refused.push([id, why]),
     spawnStallWatch: {
+      spawnBegan: () => () => {},
       spawnAccepted: (id) => calls.accepted.push(id),
       spawned: (...a) => calls.spawned.push(a)
     },

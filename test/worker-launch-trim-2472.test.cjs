@@ -118,13 +118,14 @@ test('memoryPointer reads all three index forms and caps a long line', () => {
   assert.ok(long.endsWith('…'));
 });
 
-test('code kind, unjailed: every user agent is denied, web and jail tools kept, no blender MCP', async (t) => {
+test('code kind, unjailed: the Agent tool is denied outright, web and jail tools kept, no blender MCP', async (t) => {
   const f = floor(t);
   f.setCards([codeCard()]);
   const inj = await f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome });
   const d = deniedOf(inj);
   for (const b of WORKER_BASE_DISALLOWED_TOOLS) assert.ok(d.includes(b), b);
-  for (const a of USER_AGENTS) assert.ok(d.includes(`Agent(${a})`), a);
+  assert.ok(d.includes('Agent') && d.includes('Workflow'), 'the layer lists no agents: bare Agent and Workflow are denied');
+  assert.ok(!d.some((t) => t.startsWith('Agent(')), 'no per-name entries beside the bare Agent');
   for (const j of JAILED_USELESS_TOOLS) assert.ok(!d.includes(j), `${j} kept unjailed`);
   assert.ok(inj.args.includes('--strict-mcp-config'));
   assert.ok(!mcpServersOf(inj).includes('blender'), 'code kind lists no blender');
@@ -180,7 +181,21 @@ test('the real Claude worker pack, at its largest, stays under WORKER_PACK_CAP',
   fs.appendFileSync(path.join(f.root, 'log.jsonl'), `${lines.join('\n')}\n`);
   f.setCards([codeCard({ needs: ['unity', 'network'] })]);
   const inj = await f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome }, { semanticMemory: true, knowledgeGraph: true });
-  const pack = argOf(inj, '--append-system-prompt').split(f.root).join(PRODUCTION_HIVE_ROOT).split(f.scratch).join(PRODUCTION_SCRATCH).split(f.home).join(PRODUCTION_HOME);
+  // The cap holds the shared pack and the memory pointers together; the pointers ride in the seat.
+  const system = argOf(inj, '--append-system-prompt');
+  const memoryAt = inj.kickoff.indexOf('MEMORY for this step');
+  assert.ok(memoryAt >= 0, 'the seat carries the pointer block');
+  const raw = `${system}\n\n${inj.kickoff.slice(memoryAt).split('\n\n')[0]}`;
+  assert.ok(raw.length <= WORKER_PACK_CAP, `the launched pack is ${raw.length} chars, cap ${WORKER_PACK_CAP}`);
+  // The fixture's temp paths are longer than production's, so buildPack may have dropped trailing pointers
+  // to hold the cap; put them back so the size check below measures the production-length pack.
+  let restored = raw;
+  const left = /\n- \d+ more pointers? left out[^\n]*/.exec(raw);
+  if (left) {
+    const missing = MEMORY.filter((m) => !raw.includes(`- ${m}: ${DESC}`));
+    restored = raw.slice(0, left.index) + missing.map((m) => `\n- ${m}: ${DESC}`).join('') + raw.slice(left.index + left[0].length);
+  }
+  const pack = restored.split(f.root).join(PRODUCTION_HIVE_ROOT).split(f.scratch).join(PRODUCTION_SCRATCH).split(f.home).join(PRODUCTION_HOME);
   for (const g of Object.values(AGENT_GUARDS)) assert.ok(pack.includes(g.promptLine), 'guard promptLine kept');
   for (const m of MEMORY) assert.ok(pack.includes(`- ${m}: ${DESC}`), `pointer for ${m} in all three index forms`);
   // No prior holder in this fixture; add the longest realistic PRIOR ASSIGNEE line.

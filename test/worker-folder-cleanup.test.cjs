@@ -193,7 +193,8 @@ test('the scratch cleanup would remove an idle worktree holding only noise, and 
   put(f.wt, 'Assets/Probe.cs', 'class Probe {}\n');
   let report = await reclaimPlan(f);
   assert.equal(report.removed.length, 0);
-  assert.equal(report.kept.length + report.skipped.length, 1, 'a real untracked file keeps the folder');
+  assert.deepEqual(report.archived.map((a) => a.path), [f.wt], 'a real untracked file is archived, not removed as noise');
+  assert.equal(report.archived[0].wip, true);
 
   fs.unlinkSync(path.join(f.wt, 'Assets/Probe.cs'));
   report = await reclaimPlan(f);

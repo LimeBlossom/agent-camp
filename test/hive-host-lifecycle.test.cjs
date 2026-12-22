@@ -542,3 +542,34 @@ test("hive-host: forwarded invoke round trip matches in-process handler, hive-ho
 test("hive-host: invoke before ready queues then resolves; hive-host: queued call drained before deadline resolves once, no late reject (host down, call queued, host ready at 3 s; call resolves; clock moved past 10 s gives no second settle, no unhandled rejection); hive-host: queued call past 10s deadline rejects hive down and is never sent (host down for 15 s; call rejects 'hive down' at 10 s; the new host receives no message for that call); hive-host: quit with host down rejects queued call once, clears timer, sends nothing (host down with its restart backoff armed, one call queued with its 10 s timer live; quit; the call rejects 'hive quitting' exactly once; clock moved 15 s: no second settle, no unhandledRejection on the process, pending timer count 0, no spawn, no message sent to any host; an invoke after quit rejects at once)", (t) => runRow(t, "hive-host: invoke before ready queues then resolves; hive-host: queued call drained before deadline resolves once, no late reject (host down, call queued, host ready at 3 s; call resolves; clock moved past 10 s gives no second settle, no unhandled rejection); hive-host: queued call past 10s deadline rejects hive down and is never sent (host down for 15 s; call rejects 'hive down' at 10 s; the new host receives no message for that call); hive-host: quit with host down rejects queued call once, clears timer, sends nothing (host down with its restart backoff armed, one call queued with its 10 s timer live; quit; the call rejects 'hive quitting' exactly once; clock moved 15 s: no second settle, no unhandledRejection on the process, pending timer count 0, no spawn, no message sent to any host; an invoke after quit rejects at once)"));
 test("hive-host: crash rejects in-flight, restarts with backoff, caps to failed; hive-host: hostRestart from failed resets crash window and backoff, refused in other states", (t) => runRow(t, "hive-host: crash rejects in-flight, restarts with backoff, caps to failed; hive-host: hostRestart from failed resets crash window and backoff, refused in other states"));
 test("hive-host: roster:readSync answers while host blocked or down; hive-host: roster:readSync before first push returns disk seed (host held before ready; readSync returns the roster file's agents, not []); hive-host: roster cache replaced by full push on each ready (host crashes; roster file edited while down and the new host's boot changes one more agent; after ready, readSync and the renderer event show the new roster, not the pre-crash one)", (t) => runRow(t, "hive-host: roster:readSync answers while host blocked or down; hive-host: roster:readSync before first push returns disk seed (host held before ready; readSync returns the roster file's agents, not []); hive-host: roster cache replaced by full push on each ready (host crashes; roster file edited while down and the new host's boot changes one more agent; after ready, readSync and the renderer event show the new roster, not the pre-crash one)"));
+
+test('hive-host: an automatic restart that never says ready retries on the crash path, still capped', async (t) => {
+  const r = await started(t);
+  r.state.autoPong = false;
+  await r.clock.advance(121000);
+  assert.equal(r.sup.state(), 'down');
+  r.state.autoReady = false;
+  await r.clock.advance(1000);
+  assert.equal(r.hosts.length, 2, 'the hang restarts after the first backoff');
+  await r.clock.advance(30000);
+  assert.equal(r.hosts[1].killed, true, 'the restart that never answers init is killed');
+  assert.equal(r.sup.state(), 'down', 'an automatic restart that misses its init deadline is one more crash, not failed');
+  r.state.autoReady = true; r.state.autoPong = true;
+  await r.clock.advance(2000);
+  assert.equal(r.hosts.length, 3, 'it restarts again after the next backoff');
+  assert.equal(r.sup.state(), 'ready');
+});
+
+test('hive-host: an automatic restart that exits before ready retries; repeated misses still reach failed', async (t) => {
+  const r = await started(t);
+  r.state.autoReady = false;
+  r.last().exit(1);
+  await r.clock.advance(1000);
+  assert.equal(r.hosts.length, 2);
+  r.last().exit(1);
+  await r.clock.flush();
+  assert.equal(r.sup.state(), 'down', 'an automatic restart that exits before ready is one more crash');
+  for (let i = 0; i < 10 && r.sup.state() !== 'failed'; i++) await r.clock.advance(31000);
+  assert.equal(r.sup.state(), 'failed', 'init misses count toward maxCrashes, so no endless loop');
+  assert.ok(r.hosts.length <= 5, `at most maxCrashes spawns, got ${r.hosts.length}`);
+});

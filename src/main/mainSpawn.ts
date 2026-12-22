@@ -56,6 +56,7 @@ import { liveModelOf } from './mainLimits';
 import { agentSdkScheduler, agentSdkWorker, creditsCardRunner, creditsLedger, sdkSpawnRefusalLogged } from './mainBrokers';
 import { runAgentSdkBeat } from './mainServices';
 import { bossCodexDraftPtys } from './mainNudges';
+import { agentLabel, withAgentSessionName } from './agentSessionName';
 
 // ─── IPC: pty lifecycle ─────────────────────────────────────────────────────
 /** Codex stores its rollout transcripts under a PER-AGENT CODEX_HOME
@@ -149,7 +150,16 @@ export function installSpawn(): void {
   });
   jailRefusals = new JailRefusals();
   jailProxies = new JailProxyRegistry();
-  jailProxyHost = new JailProxyHost({ script: join(__dirname, 'jailProxyChild.js'), log: (row) => hive.appendLog({ ...row }) });
+  jailProxyHost = new JailProxyHost({
+    script: join(__dirname, 'jailProxyChild.js'),
+    log: (row) => hive.appendLog({ ...row }),
+    // A child that died young took its proxies with it; start them again so a jailed session never keeps a dead proxy.sock.
+    onLost: (socks) => {
+      void jailProxies.restartBySocks(socks, openAgentJailProxy).then((ids) => {
+        for (const agentId of ids) hive.appendLog({ kind: 'jail-proxy-restart', agentId, reason: 'proxy child died' });
+      }).catch(() => { /* best-effort: a failed restart leaves the entry for the stall ladder */ });
+    }
+  });
   creditsNotices = new CreditsOnlyNotices();
   ipcMain.handle('pty:write', (_evt, id: string, data: string) => {
     if (typeof id !== 'string' || typeof data !== 'string') return { ok: false, error: 'invalid args' };
@@ -187,7 +197,7 @@ export function installSpawn(): void {
     // Kill the process, then run the shared lifecycle teardown (archive the agent,
     // remove its isolated worktree, drop the maps). teardownPty is idempotent, so
     // node-pty firing onExit once the child actually dies is a harmless no-op.
-    const res = ptyManager.kill(id);
+    const res = ptyManager.kill(id, { caller: 'spawn:replace', reason: 'respawn replaces the previous pty' });
     teardownPty(id, { caller: 'pty:kill', reason: 'pty:kill requested' });
     return res;
   }
@@ -635,7 +645,12 @@ export function logSpawnRefusal(agentId: string, reason: string): void {
 /** The single door every agent spawn comes through; counted in flight for the restart checks. */
 export async function spawnAgentCore(opts: AgentSpawnOptions, owner: Electron.WebContents | null): Promise<AgentSpawnResult> {
   // Every refused pooled spawn, whatever the path, releases its claim; a started one clears its hold (card 1898).
-  const res = await settlePooledSpawn(poolWakeRetry, opts, () => spawnAgentCoreRaw(opts, owner));
+  // In flight from entry (before a PTY exists) so restart_agent can tell a slow spawn from none (card 803).
+  const flightId = opts.hive?.id;
+  const endFlight = flightId ? spawnStallWatch.spawnBegan(flightId) : () => {};
+  let res: AgentSpawnResult;
+  try { res = await settlePooledSpawn(poolWakeRetry, opts, () => spawnAgentCoreRaw(opts, owner)); }
+  finally { endFlight(); }
   // A refusal the inner sites already logged is suppressed here by the same once-per-reason limit: one row per refusal.
   const refusedId = opts.hive?.id ?? opts.id;
   if (!res.ok) { const why = spawnRefusalReason(res); if (refusedId && why) logSpawnRefusal(refusedId, why); return res; }
@@ -999,7 +1014,8 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
           disableBundledSkills: readConfig().workerDisableBundledSkills === true,
           creditsOnly: isCreditsOnly(readConfig(), opts.hive.id),
           consoleKeyHelper: needsConsoleKey,
-          ...(bootTake?.resume ? { resumePrompt: bootTake.prompt } : {})
+          ...(bootTake?.resume ? { resumePrompt: bootTake.prompt } : {}),
+          ...(!bootSid && (opts.resume === true || (typeof opts.resumeSessionId === 'string' && opts.resumeSessionId.trim())) ? { plainResume: true } : {})
         }
       );
       opts.args = [...(opts.args ?? []), ...inj.args];
@@ -1084,10 +1100,10 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
     // on, where RC auto-enables for every session. Slugify the friendly name into a
     // single safe token; Claude still appends its own random suffix for uniqueness.
     if (!args.includes('--remote-control-session-name-prefix')) {
-      const label = (opts.hive.name || opts.hive.id || '')
-        .trim().replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+      const label = agentLabel(opts.hive);
       if (label) args.push('--remote-control-session-name-prefix', label);
     }
+    args.splice(0, args.length, ...withAgentSessionName(args, opts.hive));
     // Coarse runaway cap.
     if (typeof cfg.maxTurns === 'number' && cfg.maxTurns > 0 && !args.includes('--max-turns')) {
       args.push('--max-turns', String(cfg.maxTurns));
@@ -1217,7 +1233,7 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
   if (Object.keys(nonInteractiveEnv).length > 0) {
     opts.env = { ...(opts.env ?? {}), ...nonInteractiveEnv };
   }
-  if (opts.hive && claudeProvider) opts.env = { ...opts.env, DISABLE_AUTOUPDATER: '1', ...claudeSessionCacheEnv(hive.isGod(opts.hive.id)) };
+  if (opts.hive && claudeProvider) opts.env = { ...opts.env, DISABLE_AUTOUPDATER: '1', ...claudeSessionCacheEnv(opts.hive.id, hive) };
   if (opts.hive && provider === 'antigravity') opts.env = { ...opts.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
   // ── BYOK keys + per-provider config for the non-Claude CLI engines (v0.3.1) ──
   // OpenCode / Crush / pi / qwen read BYOK API keys from standard env vars and, for

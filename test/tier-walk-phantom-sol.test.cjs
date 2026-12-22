@@ -9,7 +9,7 @@ const { createAgentPicker } = loadTs('src/main/agentPick.ts');
 
 const NOW = Date.parse('2026-12-04T12:00:00Z');
 const E = (provider, model) => ({ provider, model });
-const OPUS = E('claude', 'claude-opus-5-5'), SONNET = E('claude', 'claude-sonnet-5-5'), HAIKU = E('claude', 'claude-haiku-5-5');
+const OPUS = E('claude', 'claude-opus-5-5'), SONNET = E('claude', 'claude-sonnet-5-6'), HAIKU = E('claude', 'claude-haiku-5-5');
 const SOL = E('codex', 'gpt-6.2-sol');
 const TIERS = { top: [], strong: [OPUS, SOL], medium: [SONNET], light: [HAIKU] };
 const labels = (w) => w.tiers.map((_, i) => walkStepLabel(w, i));
@@ -26,7 +26,7 @@ test('Sol excluded for the agent: no phantom Sol step, no mediumFallback', () =>
   assert.equal(w.solAt, undefined);
   assert.equal(w.mediumFallback, undefined);
   assert.deepEqual(labels(w), ['Medium', 'Light', 'Strong']);
-  assert.deepEqual(w.walk.map((x) => x.entry.model), ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5']);
+  assert.deepEqual(w.walk.map((x) => x.entry.model), ['claude-sonnet-5-6', 'claude-haiku-5-5', 'claude-opus-5-5']);
 });
 
 test('Sol reserved away from the card kind: no phantom Sol step', () => {
@@ -66,7 +66,7 @@ test('empty walk, current engine is among the excluded: flagged as ruled out too
   const { ledger } = picker({ current: SONNET, exclusion: () => 'no' });
   const flag = ledger.find((r) => r.kind === 'agent-pick-error');
   assert.ok(flag);
-  assert.match(flag.error, /current engine claude\/claude-sonnet-5-5 is ruled out too/);
+  assert.match(flag.error, /current engine claude\/claude-sonnet-5-6 is ruled out too/);
 });
 
 test('empty walk, current engine absent from excluded: flagged without the ruled-out-too clause', () => {
@@ -94,7 +94,7 @@ function mk(walkFn, ledger) {
 
 test('reservations emptying the walk write no ruled-out error', () => {
   const ledger = [];
-  const reservations = ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5', 'gpt-6.2-sol'].map((model) => ({ provider: model.startsWith('gpt') ? 'codex' : 'claude', model, kinds: ['image-making'], until: '2027-01-01T00:00:00Z' }));
+  const reservations = ['claude-opus-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5', 'gpt-6.2-sol'].map((model) => ({ provider: model.startsWith('gpt') ? 'codex' : 'claude', model, kinds: ['image-making'], until: '2027-01-01T00:00:00Z' }));
   const p = mk(() => resolveAgentWalk({ tiers: TIERS, agentTier: 'strong', kind: 'code', difficulty: 'normal', nowMs: NOW, reservations }), ledger);
   p.choose({ agentId: 'w', isGod: false, current: SONNET });
   assert.equal(ledger.some((r) => r.kind === 'agent-pick-error'), false);

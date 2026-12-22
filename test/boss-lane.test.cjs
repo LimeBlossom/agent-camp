@@ -54,6 +54,8 @@ test('worker mail: a question, a request or a done is a decision, a plain inform
   assert.equal(classifyBossMail(w('request', true)), 'decider');
   assert.equal(classifyBossMail(w('query', true)), 'decider');
   assert.equal(classifyBossMail(w('done')), 'decider');
+  assert.equal(classifyBossMail({ ...w('done'), handedOff: true }), 'handled');
+  assert.equal(classifyBossMail({ ...w('request'), handedOff: true }), 'decider');
   assert.equal(classifyBossMail(w('inform', true)), 'decider');
   assert.equal(classifyBossMail(w('inform')), 'dispatcher');
 });
@@ -82,7 +84,7 @@ test('Pikachu compacts after a decision only with an empty inbox and a context a
 const { dispatcherMayCall, dispatcherEditRefusal, DECIDER_ONLY_CAMP_TOOLS } = loadTs('src/shared/bossLane.ts');
 
 test('the dispatcher may not call the decider-only Camp tools', () => {
-  for (const t of ['ask_lime', 'answer_ask', 'create_card', 'merge', 'push_branch', 'friction_handled']) assert.equal(dispatcherMayCall(t), false, t);
+  for (const t of ['ask_lime', 'answer_ask', 'create_card', 'merge', 'push_branch', 'friction_handled', 'save_opportunity']) assert.equal(dispatcherMayCall(t), false, t);
   for (const t of ['floor', 'dispatch', 'patch_card', 'send', 'restart_agent', 'interrupt_agent']) assert.equal(dispatcherMayCall(t), true, t);
   assert.ok(DECIDER_ONLY_CAMP_TOOLS.has('ask_lime'));
 });

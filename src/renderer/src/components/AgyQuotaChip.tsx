@@ -8,6 +8,8 @@
  */
 import { useEffect, useState } from 'react';
 import type { AgyQuota } from '../../../preload';
+import { AGY_SIGNED_OUT_TIP } from '../../../main/agyQuotaParse';
+import { runAgySignIn } from '../../../shared/agySignInClick';
 import { refreshInMs } from '../../../shared/agyRefresh';
 import { usageChipStyle, usageColorForRemaining } from './usageChipStyle';
 
@@ -51,6 +53,10 @@ function Segment({ label, w, readAt }: { label: string; w?: Window; readAt: numb
 
 export function AgyQuotaChip() {
   const [quota, setQuota] = useState<AgyQuota | null>(null);
+  const [noticeRaw, setNotice] = useState<string | null>(null);
+  const [signInErrorRaw, setSignInError] = useState<string | null>(null);
+  const notice = typeof noticeRaw === 'string' ? noticeRaw : null;
+  const signInError = typeof signInErrorRaw === 'string' ? signInErrorRaw : null;
 
   useEffect(() => {
     let alive = true;
@@ -58,6 +64,7 @@ export function AgyQuotaChip() {
       void window.cth.agyQuota?.()
         .then((next) => { if (alive && next) setQuota(next); })
         .catch(() => { /* keep the last reading */ });
+      void window.cth.agyQuotaNotice?.().then((n) => { if (alive) setNotice(n); }).catch(() => { /* keep */ });
     };
     pull();
     const t = setInterval(pull, POLL_MS);
@@ -68,7 +75,24 @@ export function AgyQuotaChip() {
     void window.cth.agyQuotaRefresh?.().then((next) => { if (next) setQuota(next); }).catch(() => { /* keep */ });
   };
 
-  if (!quota || quota.pools.length === 0) return null;
+  // A sign-out after an earlier reading still shows the sign-in chip, not the stale numbers.
+  if (notice || !quota || quota.pools.length === 0) {
+    if (!notice) return null;
+    const signIn = (): void => {
+      void runAgySignIn(window.cth.agyQuotaSignIn, setSignInError);
+    };
+    return (
+      <button
+        type="button"
+        onClick={signIn}
+        title={signInError ? `${AGY_SIGNED_OUT_TIP}\n\nCould not open it: ${signInError}` : AGY_SIGNED_OUT_TIP}
+        style={{ ...usageChipStyle, cursor: 'pointer', background: 'none', border: 'none', padding: 0, font: 'inherit' }}
+      >
+        <span style={{ color: 'var(--cth-ink-500)' }}>agy</span>
+        <span style={{ color: usageColorForRemaining(0) }}>{notice.replace(/^agy /, '')}</span>
+      </button>
+    );
+  }
   const title = [
     'agy (Antigravity) quota, percent used',
     ...quota.pools.flatMap((p) => [p.name, windowLine('5-hour', p.fiveHour), windowLine('Weekly', p.weekly)]),

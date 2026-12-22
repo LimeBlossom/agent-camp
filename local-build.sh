@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# build: package into dist-next. swap: publish a verified Camp package when
-# MD_CAMP_INSTALL_DIR is set, or rotate the legacy dist directories.
+# build: package into dist-next. swap: publish a verified Camp package and its
+# propose MCP when MD_CAMP_INSTALL_DIR is set, or rotate the legacy dist directories.
 set -euo pipefail
 
 # No build waits on a third-party telemetry server (tunnelmole's postinstall POSTs with no timeout).
@@ -46,6 +46,18 @@ if (asar.extractFile(archive, 'out/camp-build-sha').toString().trim() !== sha) {
 }
 JS
 
+  # Outside sessions run the propose MCP from propose-mcp/current, so it is staged with the package it was built with.
+  local propose staged listed previous_propose dir
+  staged="$swap_work/propose"
+  [ -f out/main/campProposeMcpServer.js ] || { echo "local-build: the build has no out/main/campProposeMcpServer.js" >&2; return 2; }
+  mkdir -- "$staged"
+  cp -- out/main/*.js out/main/*.cjs "$staged/"
+  # It has to run where it is installed: no node_modules above it and no repo beside it.
+  listed=$(printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' |
+    env -u NODE_PATH -u HIVE_ROOT node "$staged/campProposeMcpServer.js" 2>&1) || listed="failed: $listed"
+  [[ $listed == *'"propose_card"'* && $listed != failed:* ]] ||
+    { echo "local-build: the staged propose MCP does not list its tools when run on its own: $listed" >&2; return 2; }
+
   image="$install/builds/PokeCamp-$sha.AppImage"
   current="$install/current.AppImage"
   previous=$(realpath -e -- "$current" 2>/dev/null || true)
@@ -59,6 +71,18 @@ JS
   fi
   mv -Tf -- "$swap_work/image.AppImage" "$image"
   mv -Tf -- "$swap_work/current.AppImage" "$current"
+
+  propose="$install/propose-mcp"
+  mkdir -p -- "$propose"
+  previous_propose=$(realpath -e -- "$propose/current" 2>/dev/null || true)
+  [ -d "$propose/$sha" ] || mv -T -- "$staged" "$propose/$sha"
+  ln -s -- "$sha" "$swap_work/propose-current"
+  mv -Tf -- "$swap_work/propose-current" "$propose/current"
+  for dir in "$propose"/*; do
+    [ ! -L "$dir" ] && [[ $(basename -- "$dir") =~ ^[a-f0-9]{40}$ ]] || continue
+    [ "$dir" != "$propose/$sha" ] && [ "$dir" != "$previous_propose" ] || continue
+    rm -rf -- "$dir" || echo "local-build: could not prune $dir" >&2
+  done
 
   keep=1
   if [ "$previous" != "$image" ] && [[ $previous == "$install/builds/"* ]]; then

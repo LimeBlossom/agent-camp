@@ -31,8 +31,8 @@ const BRANCH = 'w1/' + ID; // the worker's own <sender>/<cardId> branch, as in c
 const REVIEWER = 'sprig';
 // The card declares net higher: the hold the harness can see in a fixture repo (it cannot render this repo's prompts to measure growth).
 const TOKENS = { net: 'higher', adds: 'prompt text on every turn', removes: 'nothing', payer: 'worker', reason: 'fixture' };
-const CLEAN = { ok: true, skipped: false, blocking: [], nonBlocking: [], findings: [] };
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const CLEAN = { ok: true, skipped: false, blocking: [], nonBlocking: [], findings: [] };
 async function waitFor(cond, what, ms = 30_000) {
   const end = Date.now() + ms;
   while (Date.now() < end && !cond()) await sleep(50);
@@ -225,7 +225,8 @@ test('review keeps resolvedBranch when the done names no resolvable branch (3 su
     const f = await staleFloor(t, sub === 'resolved-unresolvable' ? { card: { resolvedBranch: 'w9/gone-' + ID }, sha: null } : {});
     send(f, sub === 'missing-ref' ? 'Branch: w1/never-created-' + ID + tail : sub === 'no-branch' ? 'no branch named' + tail : 'Branch: ' + BRANCH + tail);
     await f.waitReview();
-    await sleep(500);
+    await f.hive.routeSettled(); // no second review card can open after routing settles: a state read, not a fixed window
+    await f.hive.flushWrites();
     assert.equal(f.reviewCards().length, 1, sub + ': review card opened once');
     if (sub !== 'resolved-unresolvable') assert.equal(f.openReview().reviewOf.branch, STALE, sub);
   }
@@ -325,8 +326,11 @@ test('accept on a closed review card does not re-point', async (t) => {
   const f = await reviewed(t);
   f.hive.patchTask(f.rcId, { status: 'done', result: 'superseded' });
   f.report(f.accept({ head: f.h2 }));
-  await f.waitRefusal(1);
+  // Card 453: closing the card settles its record, so the late accept is not refused; it still must not re-point or merge.
+  await f.hive.routeSettled();
   assert.equal(f.reviewOf().head, f.h1);
+  assert.equal(f.logKinds('review-repointed').length, 0);
+  assert.equal(f.tip(), f.base, 'nothing merged');
 });
 
 test('accept on a closed/merged source card does not re-point', async (t) => {
@@ -365,11 +369,12 @@ test('existing 1167 suite', async (t) => {
   assert.equal(f.card().reviewHistory[0].head, f.head());
 });
 
-test('building a floor never prunes a stale done-precheck dir in the shared tmp', async (t) => {
-  const stale = fs.mkdtempSync(path.join(SHARED_TMP, 'done-precheck-950-'));
-  t.after(() => rmTree(stale));
-  const old = new Date(Date.now() - 60 * 60 * 1000);
-  fs.utimesSync(stale, old, old);
+test('building a floor sweeps the private TMPDIR, never the shared tmp', async (t) => {
+  // The prune keys on owner and cwd, so a legacy-named dir in the shared tmp is fair game for any concurrent process and cannot be asserted on.
+  // Assert the sweep's root instead: an ownerless legacy dir in the private TMPDIR is swept by the ctor, so the sweep reads TMPDIR, not SHARED_TMP.
+  assert.notEqual(os.tmpdir(), SHARED_TMP);
+  const orphan = fs.mkdtempSync(path.join(TMP, 'done-precheck-950-'));
+  t.after(() => rmTree(orphan));
   await floor(t);
-  assert.ok(fs.existsSync(stale), 'the HiveManager ctor sweep stayed inside the private TMPDIR');
+  assert.ok(!fs.existsSync(orphan), 'the HiveManager ctor sweep ran over the private TMPDIR');
 });

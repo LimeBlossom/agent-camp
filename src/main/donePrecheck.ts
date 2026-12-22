@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
+import { CAMP_TEMP_PREFIX, campTempDir, isOrphan, processCwds } from './campTempDir';
 import { changedTests, exec, runEnv } from './redOnBase';
 import { cleanGitEnv, gitTextEnv, suiteNode } from './suiteNode';
 import {
@@ -26,20 +27,24 @@ export interface PrecheckOptions {
   testTimeoutMs?: number;
 }
 
-/** A done-precheck-* dir older than this belongs to a run that was killed or to a Camp that restarted mid-run. */
-export const DONE_PRECHECK_STALE_MS = 10 * 60 * 1000;
+const PRECHECK_KIND = 'done-precheck';
+/** The name before precheck dirs named their owner. */
+const LEGACY_PRECHECK_PREFIX = 'done-precheck-';
 
-const PRECHECK_DIR_PREFIX = 'done-precheck-';
-
-/** Removes done-precheck-* dirs under tmpRoot left by a killed run or a restart; fresh ones may belong to a live run. */
-export function pruneStalePrecheckDirs(tmpRoot: string, now = Date.now()): void {
+/** Removes the precheck dirs under tmpRoot whose run is gone (a killed run or a restart): a dir whose name's owner process
+ *  is dead, or an unowned (pre-owner or unparsable) dir no process sits in. A live Camp's dir is never touched, at any age. */
+export function pruneStalePrecheckDirs(tmpRoot: string): void {
   let names: string[];
   try { names = fs.readdirSync(tmpRoot); } catch { return; }
+  let cwds: string[] | null | undefined;
   for (const name of names) {
-    if (!name.startsWith(PRECHECK_DIR_PREFIX)) continue;
+    const marked = name.startsWith(`${CAMP_TEMP_PREFIX}${PRECHECK_KIND}-`);
+    const legacy = name.startsWith(LEGACY_PRECHECK_PREFIX);
+    if (!marked && !legacy) continue;
     const dir = path.join(tmpRoot, name);
     try {
-      if (now - fs.statSync(dir).mtimeMs < DONE_PRECHECK_STALE_MS) continue;
+      cwds ??= processCwds();
+      if (!isOrphan(dir, legacy, cwds)) continue;
       fs.rmSync(dir, { recursive: true, force: true });
     } catch { /* best effort: the next prune retries */ }
   }
@@ -125,7 +130,7 @@ export async function runDonePrecheck(job: PrecheckJob, opts: PrecheckOptions = 
   let added = false;
   let wt = '';
   try {
-    dir = fs.mkdtempSync(path.join(tmpRoot, PRECHECK_DIR_PREFIX));
+    dir = campTempDir(PRECHECK_KIND, tmpRoot);
     wt = path.join(dir, 'wt');
     const add = await gitRepo(job.repo, ['worktree', 'add', '--detach', wt, job.head]);
     added = !add.error;

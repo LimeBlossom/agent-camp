@@ -8,10 +8,10 @@
  * are never touched; the result has the shape of a scratch rebase (candidate + rebasedFrom).
  */
 import { execFile } from 'node:child_process';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { realpathSync, rmSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { campTempDir } from './campTempDir';
 import type { CampSuitePlan } from './campMergeSuite';
 import { runHelperCommand } from './cardExploration';
 import { claudeHelperArgv, helperConclusion, type HelperRun } from './claudeHelper';
@@ -19,8 +19,8 @@ import { GATE_REBASE, GATE_REBASE_ARGS, type GateResolution } from './gateResolu
 import { cleanGitEnv } from './suiteNode';
 
 /** Conflicts in a large file need judgment: both roles run on the strongest model. */
-export const GATE_RESOLVER_MODEL = 'claude-opus-5-5';
-export const GATE_REVIEWER_MODEL = 'claude-opus-5-5';
+export const GATE_RESOLVER_MODEL = 'claude-opus-5-6';
+export const GATE_REVIEWER_MODEL = 'claude-opus-5-6';
 /** Commits of one branch the gate will resolve a stop for; a longer branch goes back to its worker. */
 export const GATE_CONFLICT_MAX_ROUNDS = 8;
 export const GATE_RESOLVER_TIMEOUT_MS = 10 * 60_000;
@@ -179,7 +179,7 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
   let rounds = 0;
   let conflicted: string[] = [];
   const fail = (reason: string): GateConflictOutcome => ({ ok: false, reason, files: conflicted, rounds, durationMs: now() - startedAt });
-  const scratch = mkdtempSync(join(tmpdir(), 'camp-gate-conflict-'));
+  const scratch = campTempDir('gate-conflict');
   const tree = join(scratch, 'tree');
   try {
     const add = await git(repo, ['worktree', 'add', '--quiet', '--detach', tree, original]);
@@ -271,7 +271,7 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
  *  worktree. Null when they do not apply cleanly (the caller resolves again) or nothing is left to land. */
 export async function carryGateResolution(repo: string, base: string, held: GateResolution, deps: Pick<GateConflictDeps, 'git' | 'now'>): Promise<GateResolution | null> {
   const { git, now } = deps;
-  const scratch = mkdtempSync(join(tmpdir(), 'camp-gate-carry-'));
+  const scratch = campTempDir('gate-carry');
   const tree = join(scratch, 'tree');
   try {
     if ((await git(repo, ['worktree', 'add', '--quiet', '--detach', tree, held.resolved])).status !== 0) return null;

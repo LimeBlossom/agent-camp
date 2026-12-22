@@ -87,6 +87,7 @@ export const OPS_STANDUP_MISSION: ScheduledMission = {
     'fresh session, then release of unstarted cards), so do not chase stalled agents. ' +
     'Read the stall-ladder rows in the log since the last digest, name any escalation ' +
     '(an agent Camp could not recover) and any card left blocked, and act only on those. ' +
+    'Report every worker in quiet-holds.json (quiet-waiting past the hold limit) by name and card, in your own report lines. ' +
     'The compaction is queued and runs when an agent is idle, so it never interrupts work mid-step.',
   enabled: true
   // NO autoCompact. Compaction belongs to contextTrigger.compact and nothing else.
@@ -317,14 +318,14 @@ export interface HarnessConfig {
   unityGitignoredAssets?: Array<{ origin: string; source: string; folders: string[] }>;
   /** The command we run when spawning a new agent. */
   defaultCommand: string;
-  /** Default model for newly spawned agents (e.g. 'claude-sonnet-5-5[1m]'); unset = CLI default. */
+  /** Default model for newly spawned agents (e.g. 'claude-sonnet-5-6[1m]'); unset = CLI default. */
   defaultModel?: string;
   /** Which provider powers the GOD orchestrator ("Michael"). The persona is
    *  constant; only its engine is selectable. Default 'claude'. Eligible providers
    *  are those that can receive inbox (claude/codex/antigravity/qwen). */
   godProvider?: AgentProvider;
   /** The model GOD runs on. Unset falls back to the provider preset's
-   *  `recommendedOrchestratorModel`, then MODEL_GOD. Default 'claude-opus-5-5'. */
+   *  `recommendedOrchestratorModel`, then MODEL_GOD. Default 'claude-opus-5-6'. */
   godModel?: string;
   /** Set when the retired Boss model had no saved hosted recovery choice. */
   godModelSelectionRequired?: boolean;
@@ -607,11 +608,11 @@ const DEFAULTS: HarnessConfig = {
   mergeOnly: false,
   defaultCommand: 'claude',
   godProvider: 'claude',
-  godModel: 'claude-opus-5-5',
+  godModel: 'claude-opus-5-6',
   // Global default model for every agent that hasn't picked one explicitly — wins
   // over the role-based tiers (modelForRole) in the spawn handler, so all agents
-  // (incl. god) default to Opus 5.5. A per-agent model choice still overrides it.
-  defaultModel: 'claude-opus-5-5',
+  // (incl. god) default to Opus 5.6. A per-agent model choice still overrides it.
+  defaultModel: 'claude-opus-5-6',
   // Seeded from the MCP catalog so the consent defaults never drift from it
   // (safe-readonly ON, write/secret OFF).
   mcpDefaults: defaultMcpDefaults(),
@@ -1143,8 +1144,8 @@ export function resetConfig(): HarnessConfig {
 /** Model ids by tier (Lane A #6.4). Kept in sync with the claude list in
  *  src/shared/modelCatalog.json, which `agentModels()` in
  *  src/renderer/src/store/config.ts reads. */
-const MODEL_GOD = 'claude-opus-5-5';                  // orchestration, highest capability
-const MODEL_WORKER = 'claude-sonnet-5-5';             // general execution
+const MODEL_GOD = 'claude-opus-5-6';                  // orchestration, highest capability
+const MODEL_WORKER = 'claude-sonnet-5-6';             // general execution
 const MODEL_HELPER = 'claude-haiku-5-5';             // narrow, cheap helpers
 
 /** Minimal structural shape for tiering — a subset of AgentMeta so config.ts

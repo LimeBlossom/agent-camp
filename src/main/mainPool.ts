@@ -50,6 +50,7 @@ import { queuedPoolCard } from '../shared/poolCard';
 import { isOpenAsk } from '../shared/taskLedger';
 import { claudePacerVerdict } from '../shared/claudePacer';
 import { getValidProjects } from './campTools';
+import { shutdownNowAtRest } from './shutdownNowAtRest';
 import { breaker, control, hive, hookServer, pendingInstallRelaunch, ptyManager, ptyToAgent, restartPending, roster, sessionWork, spawns, stuckEscalator, telemetry, todoNudger, toolCalls, warnedBadWorkerNeeds, turnsHeld } from './mainBoot';
 import { allowQuit, allWindows, clearMissionTimers, integrationBroker, memory, persist, reflector, setAllowQuit, syncMissions, teardownPty } from './mainPty';
 import { clearContextTimers, crashTracker, liveWebContents, ptyForAgent, slackReplyScriptPath, syncContextTriggers } from './mainBeats';
@@ -151,6 +152,12 @@ export function installPool(): void {
   });
   /** Lime's Restart button: the restart_camp when:now path (drain, then resume in place). */
   ipcMain.handle('hive:restartCampNow', (): Promise<RestartResult> => Promise.resolve(restartCampNow('lime', { when: 'now' })));
+  /** Shutdown now: the shutdown_camp when:now path (drain, then quit). The pending hold clears only once Camp accepts it. */
+  ipcMain.handle('hive:shutdownCampNow', (): Promise<RestartResult> => {
+    const result = shutdownCampNow('lime', { when: 'now' }, false, shutdownNowAtRest(ptyManager.list(), ptyToAgent));
+    if (result.ok) restartPending.cancel('lime', 'shutdown-now');
+    return Promise.resolve(result);
+  });
   ipcMain.handle('app:closeWithoutWorkers', (_evt, ids: unknown) => {
     if (!Array.isArray(ids)) return;
     closingTime.closeWithout(ids.filter((x): x is string => typeof x === 'string'));
@@ -187,11 +194,12 @@ export function installPool(): void {
     writeConfig({ poolAssignment: { ...readConfig().poolAssignment, workers: { ...workers, [id]: entry } } });
     hive.appendLog({ kind: 'pool-enrolled', agentId: id, role } as Parameters<typeof hive.appendLog>[0]);
   });
+  hive.setPoolBrokerRunSource((id, cardId) => unityBroker.activeRuns().some((r) => (id ? r.agentId === id : unityBroker.waitingCardIds(r.agentId).has(cardId))));
   hive.setPoolOwnerRestartSource((id) => checkpointRestarts.has(id) || pendingSwitches.get(id)?.manual === true);
   hive.setPoolOwnerFence(makePoolOwnerFence({
     isPaused: (id) => control.snapshot(id).paused || control.snapshot(id).halted,
     ptyForAgent,
-    kill: (ptyId) => ptyManager.kill(ptyId),
+    kill: (ptyId) => ptyManager.kill(ptyId, { caller: 'pool-owner-fence', reason: 'pool owner fence ended a stale session' }),
     teardownDormant: (ptyId) => teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:pool-teardown', reason: 'pool parked the PTY' })
   }));
   hive.setModelTiersSource(() => parseModelTiers(readConfig().modelTiers));
@@ -236,7 +244,7 @@ export function installPool(): void {
     if (!done) return false;
     const ptyId = ptyForAgent(agentId);
     if (refuse === true || !ptyId || !idleParkable(agentId)) { done(false); return false; }
-    ptyManager.kill(ptyId);
+    ptyManager.kill(ptyId, { caller: 'pool', reason: 'pool ended the session' });
     teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:idle-park', reason: 'idle agent parked by the pool' });
     hive.appendLog({ kind: 'closing-time-auto-ack', agentId });
     done(true);
@@ -851,7 +859,7 @@ export function parkQuietSessions(work: FloorWork): void {
   for (const agentId of work.parked ?? []) {
     const ptyId = ptyForAgent(agentId);
     if (!ptyId) continue;
-    try { ptyManager.kill(ptyId); } catch { /* already gone */ }
+    try { ptyManager.kill(ptyId, { caller: 'pool', reason: 'pool cleanup of a session' }); } catch { /* already gone */ }
     teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:pool-reclaim', reason: 'pool reclaimed the slot' });
     hive.appendLog({ kind: 'restart-pending-parked', agentId });
   }

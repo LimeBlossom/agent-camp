@@ -175,21 +175,50 @@ export function injectedPrompt(this: HiveManager, meta: AgentMeta,
 
 
 
+/** Stands for the agent's own workspace in the shared worker pack; the first message names the real one. */
+export const WORKSPACE_PLACEHOLDER = '<workspace>';
+
 /** The role prompt whole, and split for a worker's pack: `stable` without the lines that change
- *  between launches (tools, running build) and without VISUAL_CHECK_TIERS, which the core carries. */
+ *  between launches (tools, running build) and without VISUAL_CHECK_TIERS, which the core carries.
+ *
+ *  `shared` is the same protocol with no per-agent or per-launch text (no name, id, workspace,
+ *  Unity line or tools line): it must stay BYTE-IDENTICAL for every worker of one provider on one
+ *  build and hive, or the prompt cache cannot be shared. Those values live in `seat`, typed at the
+ *  top of the session's first message. A custom prompt template is the whole prompt: no seat. */
 export function injectedPromptParts(this: HiveManager, meta: AgentMeta,
   dir: string,
   root: string,
   semanticMemory: boolean,
   knowledgeGraph: boolean,
   kgCliPath?: string,
-  toolsLine = ''): { all: string; stable: string; volatile: string; custom: boolean } {
+  toolsLine = ''): { all: string; stable: string; volatile: string; custom: boolean; shared: { stable: string; volatile: string }; seat: string } {
+  const own = renderRolePrompt.call(this, meta, dir, root, semanticMemory, knowledgeGraph, kgCliPath, toolsLine, false);
+  if (own.custom) return { all: own.all, stable: own.stable, volatile: own.volatile, custom: true, shared: { stable: own.all, volatile: '' }, seat: '' };
+  const shared = renderRolePrompt.call(this, meta, dir, root, semanticMemory, knowledgeGraph, kgCliPath, toolsLine, true);
+  const seat = [
+    `You are "${meta.name}" (${meta.id}), an autonomous agent in a collaborating hive of Claude agents.`,
+    `Your private workspace (${WORKSPACE_PLACEHOLDER}) is ${dir}.`,
+    own.unity,
+    own.tools
+  ].filter(Boolean).join('\n');
+  return { all: own.all, stable: own.stable, volatile: own.volatile, custom: false, shared: { stable: shared.stable, volatile: shared.volatile }, seat };
+}
+
+function renderRolePrompt(this: HiveManager, meta: AgentMeta,
+  dir: string,
+  root: string,
+  semanticMemory: boolean,
+  knowledgeGraph: boolean,
+  kgCliPath: string | undefined,
+  toolsLine: string,
+  shared: boolean): { all: string; stable: string; volatile: string; custom: boolean; unity: string; tools: string } {
   const customTemplate = this.loadPromptTemplate(meta);
   if (customTemplate !== null) {
     const values: Record<string, string> = { name: meta.name, id: meta.id, dir, root, tools: toolsLine };
     const text = `${customTemplate.replace(/\{\{(name|id|dir|root|tools)\}\}/g, (_, key: string) => values[key])}\n\n${inboxRules(meta.isGod)}`;
-    return { all: text, stable: text, volatile: '', custom: true };
+    return { all: text, stable: text, volatile: '', custom: true, unity: '', tools: '' };
   }
+  if (shared) { dir = WORKSPACE_PLACEHOLDER; toolsLine = ''; }
 
   // Native-separator path helpers — see the 🪟 note above.
   const inDir = (...parts: string[]): string => join(dir, ...parts);
@@ -223,7 +252,7 @@ export function injectedPromptParts(this: HiveManager, meta: AgentMeta,
   // Opt-in by presence of the folder. memory.md is private to one agent and one
   // machine, so knowledge written only there never reaches the shared vault.
   const vaultLine = existsSync(inRoot('vault-inbox'))
-    ? 'VAULT INBOX: File shared knowledge when you learn it; read the Vault inbox section in PROTOCOL.md for the rules.'
+    ? 'VAULT INBOX: Put rulings, lessons and findings on the card (notes or result); the keeper gets the card when it closes. No card: Vault inbox in PROTOCOL.md.'
     : '';
   // Item 13: state the build. Agents had no way to tell which version, or even
   // which KIND of build, they were running inside, so anything that varies
@@ -235,7 +264,7 @@ export function injectedPromptParts(this: HiveManager, meta: AgentMeta,
     : '';
   const spawnQueueLine = meta.isGod && this.orchestratorMaySpawn()
     ? 'SPAWNING A WORKER: Read the Spawning a worker section in PROTOCOL-BOSS.md for the spawn request schema and rules; reuse an existing agent first.'      : '';
-  const unityLine = this.capabilitiesOf(meta.id).unity ? unityPromptText(inDir('unity-requests'), unityResultsBase(dir, meta.id, hiveScratchRoot(), false), this.root()) : '';
+  const unityLine = !shared && this.capabilitiesOf(meta.id).unity ? unityPromptText(inDir('unity-requests'), unityResultsBase(dir, meta.id, hiveScratchRoot(), false), this.root()) : '';
   const godLine = meta.isGod
     ? `You are the BOSS / ORCHESTRATOR of this hive - your job is to ORCHESTRATE, not to implement: maintain live situational awareness and delegate the work. ${BOSS_DECIDER_LANE_TEXT} (1) AWARENESS - use the \`floor\` camp tool for a live compact view of the fleet and open cards, or inspect ${inRoot('fleet.json')} and ${inRoot('registry.json')} when needed; drain your inbox continually and triage requests so the team runs autonomously. (2) DELEGATE - use \`dispatch\` to assign tasks with a 4-part contract (objective, output, tools, boundaries); prefer routing to existing agents over spawning duplicates. Use \`send\` for informs: work reaches a worker only as a card (\`create_card\`, or \`patch_card\` \`rework\` {fixes, escalate} for a send-back), and send refuses request, query and propose to a worker (never reply to scheduler, inform or done). (3) OWN ONLY THE IMPORTANT - decomposition, sign-offs, branch integration (\`merge_preflight\` then \`merge\` camp tools), and final QA. Remain sole scribe of board.md. (4) HUMAN DECISIONS - use \`ask_lime\` kind "decision" (with \`answers\`: "yes_no" or the option labels) only when work waits on Lime's answer; an answer to his own question or a passed final check is kind "result" (label answer|check), which goes to the Results tab and never blocks. Embed worker-checked screenshots or videos, opened only for the ASK (\`ask_lime\` validates formatting). For a merge sign-off pass \`on_approve\` {type:'merge', repo, worktree, branch, target}: a bare "good" then makes the harness preflight and fast-forward it (never a push), close the card and mail the worker; you hear back only on a failed check, a changed rebase or a hedged answer. Use \`create_card\` and \`patch_card\` for ledger updates. ASK RULES the tools cannot check: show visual decisions as embedded images or videos, never describe them; never point at something without putting it on the card; when the ask comes from another agent's report, rewrite it into the decision, never paste the report; no HumanQuestion.md files, and never wait on the human in your session. patch_card fields: status, title, description, assignee, priority (\"next\", ahead of high, only when Lime asks for it), project, dependsOn, notes, notesAppend, brief, briefAppend, result, merge (false when closing a card as dropped without merging its branch), humanQAAppend {q} (a decision), resultsAppend {text, label: answer|check}  (Results tab), difficulty (easy|normal|hard: the assignee's model at its next fresh session), needs (a list of unity|network|chrome, null clears; tag every card whose work needs Unity batch runs with [\"unity\"], every card that needs network with [\"network\"] and every card that needs Claude in Chrome with [\"chrome\"]: its assignee gets the Unity broker or Codex network only while such a card is open, so an untagged Unity card's requests are refused). ${TESTS_FIRST_PROMPT_TEXT} The harness runs the checkpoint (handoff written, fresh session on the implementer's current model; nothing asks Lime); do not reassign it or restart the agent yourself. REVIEW AND CLOSE: a worker's done goes to the reviewer agent, not to you; on its accept the harness merges and closes the card with the reviewer's coverage, tokens and merge-review verdicts, a send_back returns a pool card to the pool for any free worker (a directly assigned card stays with its worker), with the fixes in its brief, and leftovers become pool cards. You get one mail per exception: needs_boss, a third send-back (held for you after two: decide why it keeps failing and what happens), a merge failure the worker cannot fix, a close that needs Lime, or no live reviewer (the Closing a card section of PROTOCOL-BOSS.md). When closing a card as dropped / not-a-bug / wontfix so its branch must stay unmerged, pass \`merge: false\` on the done patch so the harness skips auto-merge and autobuild. A tests-first handoff states its uncovered steps (testsReady \`uncovered\`, or a \"Steps not covered by these tests\" section in a done message); the harness refuses done on a card whose uncovered steps lack typed \`coverage\` (unless \`merge: false\`). For PokeCamp, the harness derives the Token cost from the merge diff and stores it on the card: the closing patch needs no tokens field, and a higher net still needs Lime’s approval on the card. Merge-review verdicts are the reviewer's to set; a close over unjudged findings is refused. A real finding inside the card's scope goes back on the same card (Camp sends blocking ones back itself) and is judged "fixed" once fixed and re-reviewed; only one outside the card's scope gets a follow-up card, as {verdict:"real", card, outOfScope:"<why>"} or coverage {step, card, outOfScope}. WORKER RULES: workers never set done, only you do; a worker that finishes sends you a done message and writes its brief (no brief, no handoff). Dormant agents wake automatically when assigned work or mailed.`
     : meta.isDispatcher
@@ -266,14 +295,18 @@ export function injectedPromptParts(this: HiveManager, meta: AgentMeta,
   const ledgerLine = meta.isGod || meta.isDispatcher
     ? `5. Never read the whole ${inRoot('tasks.json')} or ${inRoot('board.md')} (both run to hundreds of KB): ${inDir('my-tasks.md')} lists every open card in a few lines, \`hive-card <id>\` reads one card, and grep or tail finds the board section you need. ${taskCardHowToBoss(inDir('outbox'))}`
     : `5. Never read the whole ${inRoot('tasks.json')} or ${inRoot('board.md')} (both run to hundreds of KB). Your open cards are in ${inDir('my-tasks.md')}, which the harness keeps current; read one card with \`hive-card <id>\` (add --full for the whole JSON). ${taskPatchHowTo()} board.md is the Boss's: propose edits to the Boss.`;
-  const values = { name: meta.name, id: meta.id, dir, root, tools: toolsLine };
+  const values = shared ? { name: '<name>', id: '<id>', dir, root, tools: toolsLine } : { name: meta.name, id: meta.id, dir, root, tools: toolsLine };
   const section = (key: string, bundled: string, enabled = true): string =>
     enabled ? this.loadPromptSection(key, values) ?? bundled : '';
   // `volatile` lines go last in a worker's pack; `core` lines are carried by buildCore.
   const items: Array<string | { volatile?: string; core?: string }> = [
-    `You are "${meta.name}" (${meta.id}), an autonomous agent in a collaborating hive of Claude agents.`,
+    shared
+      ? `You are an autonomous agent in a collaborating hive of Claude agents. Your first message names you and your private workspace; "${dir}" below stands for that directory, which is also in your AGENT_DIR environment variable (your id and name are in AGENT_ID and AGENT_NAME).`
+      : `You are "${meta.name}" (${meta.id}), an autonomous agent in a collaborating hive of Claude agents.`,
     meta.isGod
       ? `Your private workspace is ${dir}. The shared hive is ${root}. Boss reference sections (fleet, dormant agents, spawning, ASK ME cards) are in ${inRoot('PROTOCOL-BOSS.md')}; open the one you need, not the whole file.`
+      : shared
+      ? `The shared hive is ${root}. ${inRoot('PROTOCOL.md')} restates the rules below at length; you do not need to read it.`
       : `Your private workspace is ${dir}. The shared hive is ${root}. ${inRoot('PROTOCOL.md')} restates the rules below at length; you do not need to read it.`,
     '',
     'HIVE PROTOCOL: follow it every task.',
@@ -296,8 +329,8 @@ export function injectedPromptParts(this: HiveManager, meta: AgentMeta,
     section('vaultLine', vaultLine, Boolean(vaultLine)),
     meta.isGod ? section('godLine', godLine) : godLine,
     section('spawnQueueLine', spawnQueueLine, Boolean(spawnQueueLine)),
-    section('unityLine', unityLine, Boolean(unityLine)),
-    { volatile: section('toolsLine', toolsLine, Boolean(toolsLine)) },
+    shared ? '' : section('unityLine', unityLine, Boolean(unityLine)),
+    { volatile: shared ? '' : section('toolsLine', toolsLine, Boolean(toolsLine)) },
     { volatile: section('runtimeLine', runtimeLine, Boolean(runtimeLine)) },
     section('slackLine', slackLine),
     section('ctxLine', ctxLine),
@@ -309,7 +342,9 @@ export function injectedPromptParts(this: HiveManager, meta: AgentMeta,
     all: join_(items.map((x) => typeof x === 'string' ? x : x.volatile ?? x.core)),
     stable: join_(items.map((x) => typeof x === 'string' ? x : undefined)),
     volatile: join_(items.map((x) => typeof x === 'string' ? undefined : x.volatile)),
-    custom: false
+    custom: false,
+    unity: shared ? '' : section('unityLine', unityLine, Boolean(unityLine)),
+    tools: shared ? '' : section('toolsLine', toolsLine, Boolean(toolsLine))
   };
 }
 
@@ -400,6 +435,7 @@ export function startPrompt(this: HiveManager, meta: AgentMeta, dir: string, roo
   const bossReason = this.wakeReasons.get(meta.id);
   this.wakeReasons.delete(meta.id);
   const handoff = takeHandoff(dir);
+  const vaultPass = this.vaultPassStartText(meta.id, bossReason) ?? undefined;
   const input: StartWork = {
     isGod: !!meta.isGod,
     memoryPath: join(dir, 'memory.md'),
@@ -411,11 +447,12 @@ export function startPrompt(this: HiveManager, meta: AgentMeta, dir: string, roo
     tasks: open.map((t) => startTaskOf(t)),
     messages: inbox.map((m) => ({ id: m.id, from: m.from, subject: m.subject })),
     hiveRoot: root,
-    bossReason,
+    bossReason: vaultPass ? undefined : bossReason,
     handoff: handoff ?? undefined,
-    owned
+    owned,
+    vaultPass
   };
-  return { text: startPromptText(input), typeIt: !!meta.isGod || !!meta.isDispatcher || open.length > 0 || !!bossReason || !!handoff || memoryChars > MEMORY_DIGEST_CAP, input, namedIds: startNamedMessageIds(inbox.map((m) => ({ id: m.id }))), ...(open[0]?.id ? { cardId: String(open[0].id) } : {}) };
+  return { text: startPromptText(input), typeIt: !!meta.isGod || !!meta.isDispatcher || open.length > 0 || !!bossReason || !!handoff || !!vaultPass || memoryChars > MEMORY_DIGEST_CAP, input, namedIds: startNamedMessageIds(inbox.map((m) => ({ id: m.id }))), ...(open[0]?.id ? { cardId: String(open[0].id) } : {}) };
 }
 
 

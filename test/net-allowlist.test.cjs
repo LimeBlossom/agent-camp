@@ -205,6 +205,17 @@ test('an art-kind card allows the judge hosts without a grant; a code card does 
   assert.equal(hostAllowed('play.googleapis.com', both), true);
 });
 
+// card 2477: Claude in Chrome reaches the extension through Anthropic's bridge; the jail proxy
+// denied it to needs-chrome workers (net-deny, 2026-12-22).
+test('a doing needs-chrome card allows the Chrome bridge host; nothing else does (card 2477)', async (t) => {
+  const bridge = 'bridge.claudeusercontent.com';
+  assert.equal(hostAllowed(bridge, await jailedCard(t, { needs: ['chrome'] })), true);
+  for (const card of [{}, { needs: ['unity'] }, { needs: ['chrome'], status: 'todo' }, { needs: ['chrome'], assignee: 'other' }]) {
+    assert.equal(hostAllowed(bridge, await jailedCard(t, card)), false, JSON.stringify(card));
+  }
+  assert.equal(hostAllowed('claudeusercontent.com', await jailedCard(t, { needs: ['chrome'] })), false, 'the bridge only, not the parent domain');
+});
+
 // card 1170: a pool claim writes only assignee and claimId; the card's list reaches the claiming worker's jail once it is doing,
 // reaches no other worker, and never touches the default.
 test('a claimed pool card carries its netAllow to its claimer only (card 1170)', async (t) => {

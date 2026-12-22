@@ -188,7 +188,9 @@ function launchBrowser(host, profile, opts = {}) {
   const bin = opts.browser || browser;
   const killWaitMs = opts.killWaitMs ?? BROWSER_KILL_WAIT_MS;
   return new Promise((resolve, reject) => {
-    const env = { ...process.env, HOME: profile, XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: FONT_CACHE_DIR };
+    // Chrome puts its SingletonSocket under TMPDIR, and a unix socket path tops out near 108 bytes; the suite's nested
+    // TMPDIR is longer than that and Chrome aborts at launch. The profile sits on a short root, so it is TMPDIR too.
+    const env = { ...process.env, HOME: profile, XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: FONT_CACHE_DIR, TMPDIR: profile };
     for (const key of ['DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR']) delete env[key];
     const child = spawn(bin, ['--headless', '--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage',
       '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`,
@@ -236,6 +238,19 @@ test('launchBrowser fails clearly when the browser outlives the kill', async () 
 // so a cache dir inside the per-launch profile makes every launch rescan every installed font: about
 // 400 font files read from disk, which stalled past BROWSER_ATTEMPT_MS on all four attempts under the
 // merge gate's IO load (stdout=0). Launches must share one font cache that outlives the profile.
+test('launchBrowser points Chrome\'s TMPDIR at the profile, not the suite\'s long TMPDIR', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-sock-'));
+  const fake = path.join(dir, 'fake-browser.sh');
+  fs.writeFileSync(fake, '#!/bin/sh\necho "<html>$TMPDIR</html>"\n', { mode: 0o755 });
+  try {
+    const profile = path.join(dir, 'chrome-a');
+    fs.mkdirSync(profile);
+    const dom = await launchBrowser('/x/host.html', profile, { browser: fake });
+    assert.equal(dom.trim().replace(/^<html>|<\/html>$/g, ''), profile);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
 test('launchBrowser gives every launch the same font cache, outside its profile', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-cache-'));
   const fake = path.join(dir, 'fake-browser.sh');
@@ -259,9 +274,17 @@ test('launchBrowser gives every launch the same font cache, outside its profile'
 });
 test('long model ID keeps name and status inside the phone row at narrow widths', { skip: !browser && 'Chrome/Chromium unavailable; set PHONE_TEST_BROWSER' }, async () => {
   const model = 'gpt-' + 'long-model-identifier-'.repeat(16);
+  // The page renders only after this stubbed fetch resolves; a delay past the old fixed 100ms probe timer makes the race deterministic (fails on the parent, passes with the render wait).
+  const FETCH_DELAY_MS = 300;
   const state = phone([worker({ liveModel: model })]).snapshot();
   const probe = `
-    setTimeout(function () {
+    // Measure once the page has rendered the long-model row, not after a fixed delay. Timers, not rAF: virtual time never paints.
+    function ready() {
+      var found = document.querySelector('main .name');
+      var host = found && found.closest('.row');
+      return !!host && host.textContent.includes(${JSON.stringify(model)});
+    }
+    function measure() {
       var name = document.querySelector('main .name');
       var row = name && name.closest('.row');
       var status = row && row.querySelector('.status');
@@ -278,9 +301,11 @@ test('long model ID keeps name and status inside the phone row at narrow widths'
         noOverlap: !!n && !!s && (n.right <= s.left || n.bottom <= s.top || s.bottom <= n.top)
       };
       parent.postMessage(result, '*');
-    }, 100);
+    }
+    function waitForRow() { if (ready()) measure(); else setTimeout(waitForRow, 5); }
+    waitForRow();
   `;
-  const html = PHONE_PAGE.replace('<script>', `<script>window.fetch = async function () { return { status: 200, json: async function () { return ${JSON.stringify(state)}; } }; };</script><script>`)
+  const html = PHONE_PAGE.replace('<script>', `<script>window.fetch = async function () { await new Promise(function (r) { setTimeout(r, ${FETCH_DELAY_MS}); }); return { status: 200, json: async function () { return ${JSON.stringify(state)}; } }; };</script><script>`)
     .replace('</body>', `<script>${probe}</script></body>`);
   // Pages load from disk: inside a hive jail Chrome can open no inet socket, and its default
   // profile under ~/.config is read-only, so each run gets its own profile folder.

@@ -120,11 +120,13 @@ test('codex: a jailed agent runs danger-full-access, since bwrap is the boundary
 test('proxy: telemetry stays denied under a broader allowed domain and reports the CONNECT target and port', async (t) => {
   const dir = realpathSync(mkdtempSync(join(jailFixtureRoot(), 'agent-jail-codex-proxy-')));
   const denied = [];
-  const proxy = await startJailProxy({
+  let proxy;
+  // Registered before the start: a rejected start (socket path too long) must still remove dir.
+  t.after(() => { proxy?.close(); rmSync(dir, { recursive: true, force: true }); });
+  proxy = await startJailProxy({
     sock: join(dir, 'proxy.sock'), allow: () => ['chatgpt.com'], loopbackPorts: [],
     onDeny: (host, details) => denied.push({ host, ...details }), connectTo: () => ({ host: '127.0.0.1', port: 9 })
   });
-  t.after(() => { proxy.close(); rmSync(dir, { recursive: true, force: true }); });
   const reply = await new Promise((res, rej) => {
     const c = net.createConnection(join(dir, 'proxy.sock'));
     let out = '';

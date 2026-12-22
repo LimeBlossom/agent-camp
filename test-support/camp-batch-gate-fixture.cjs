@@ -65,7 +65,7 @@ function batchFloor(t, branches, redFile, opts = {}) {
       if (!evidence.result?.ok || opts.unmerged?.includes(branch)) return;
       if (!opts.asyncLand) { git(repo, 'update-ref', 'refs/heads/master', evidence.candidate); return; }
       // The real merge runs after a merge review, so it lands only after the job that queued it has returned.
-      hive.holdSuiteLaneFor(false, new Promise((resolve) => setTimeout(() => { git(repo, 'update-ref', 'refs/heads/master', evidence.candidate); resolve(); }, 30)));
+      hive.holdSuiteLaneFor(false, new Promise((resolve) => setImmediate(() => setImmediate(() => { git(repo, 'update-ref', 'refs/heads/master', evidence.candidate); resolve(); }))));
     });
   };
   for (const branch of branches) queue(branch);
@@ -73,7 +73,20 @@ function batchFloor(t, branches, redFile, opts = {}) {
 }
 
 async function drained(hive) {
-  for (;;) { const q = hive.campSuiteQueue; await q; if (q === hive.campSuiteQueue) return; }
+  for (;;) {
+    const q = hive.campSuiteQueue;
+    await q;
+    if (q === hive.campSuiteQueue) return;
+  }
+}
+
+// Also waits for the detached early-conflict chain. Not for camp-batch-gate-c (card 853), which parks that chain on purpose.
+async function drainedAll(hive) {
+  for (;;) {
+    const q = hive.campSuiteQueue; const e = hive.earlyConflictChain;
+    await q; await e;
+    if (q === hive.campSuiteQueue && e === hive.earlyConflictChain) return;
+  }
 }
 
 // Card 798: review-bound dones no longer gate one by one. A review-bound head gates with the other review-bound dones
@@ -93,4 +106,4 @@ function reviewFloor(t, branches, reviewBound, redFile, opts = {}) {
   return f;
 }
 
-module.exports = { HiveManager, CAMP_BATCH_RUNS_MAX, CAMP_BATCH_SIZE_MAX, CAMP_BATCH_SIZE_MIN, GATE_CONFLICT_STACKS_MAX, git, batchFloor, drained, reviewFloor };
+module.exports = { HiveManager, CAMP_BATCH_RUNS_MAX, CAMP_BATCH_SIZE_MAX, CAMP_BATCH_SIZE_MIN, GATE_CONFLICT_STACKS_MAX, git, batchFloor, drained, drainedAll, reviewFloor };

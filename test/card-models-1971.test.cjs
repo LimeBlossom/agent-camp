@@ -13,7 +13,7 @@ const { parseAgentSdkOutput, AgentSdkWorkerEngine } = loadTs('src/main/agentSdkW
 const { askLime } = loadTs('src/main/campTools.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 
-const run = (over = {}) => ({ agent: 'w1', provider: 'claude', model: 'claude-sonnet-5-5', step: 1, start: '2026-12-05T20:00:00.000Z', end: '2026-12-05T20:05:00.000Z', ...over });
+const run = (over = {}) => ({ agent: 'w1', provider: 'claude', model: 'claude-sonnet-5-6', step: 1, start: '2026-12-05T20:00:00.000Z', end: '2026-12-05T20:05:00.000Z', ...over });
 
 test('recording appends runs, caps them, and drops a malformed run', () => {
   let m = recordModelRun(undefined, run());
@@ -28,10 +28,10 @@ test('recording appends runs, caps them, and drops a malformed run', () => {
 
 test('the label lists each model once with its effort, in first-use order', () => {
   const m = [run(), run({ model: 'claude-opus-4-7', effort: 'high' }), run({ step: 3 })];
-  assert.equal(modelsLabel(m), 'claude-sonnet-5-5 (medium), claude-opus-4-7 (high)');
+  assert.equal(modelsLabel(m), 'claude-sonnet-5-6 (medium), claude-opus-4-7 (high)');
   assert.equal(modelsLabel([]), '');
   assert.equal(workedByLine([]), '');
-  assert.equal(workedByLine(m), 'Model(s) that did this work: claude-sonnet-5-5 (medium), claude-opus-4-7 (high)');
+  assert.equal(workedByLine(m), 'Model(s) that did this work: claude-sonnet-5-6 (medium), claude-opus-4-7 (high)');
 });
 
 test('the runner output reports the models the session actually ran on', () => {
@@ -51,7 +51,7 @@ function engine(stdout, runs) {
 test('a finished wake reports the actual model, not the requested one, with start and end', async () => {
   const runs = [];
   const out = 'CREDITS_USAGE ' + JSON.stringify({ num_turns: 2, models_used: ['claude-opus-4-7'] });
-  await engine(out, runs).wake({ agentId: 'w1', wake: 'doing', cwd: '/wt', prompt: 'p', model: 'claude-sonnet-5-5' });
+  await engine(out, runs).wake({ agentId: 'w1', wake: 'doing', cwd: '/wt', prompt: 'p', model: 'claude-sonnet-5-6' });
   assert.equal(runs.length, 1);
   assert.equal(runs[0].agentId, 'w1');
   assert.deepEqual(runs[0].models, ['claude-opus-4-7']);
@@ -60,8 +60,8 @@ test('a finished wake reports the actual model, not the requested one, with star
 
 test('a wake whose runner named no model falls back to the requested model, flagged as requested', async () => {
   const runs = [];
-  await engine('CREDITS_USAGE {"num_turns":1}', runs).wake({ agentId: 'w1', wake: 'doing', cwd: '/wt', prompt: 'p', model: 'claude-sonnet-5-5' });
-  assert.deepEqual(runs[0].models, ['claude-sonnet-5-5']);
+  await engine('CREDITS_USAGE {"num_turns":1}', runs).wake({ agentId: 'w1', wake: 'doing', cwd: '/wt', prompt: 'p', model: 'claude-sonnet-5-6' });
+  assert.deepEqual(runs[0].models, ['claude-sonnet-5-6']);
   assert.equal(runs[0].requestedOnly, true);
 });
 
@@ -99,10 +99,10 @@ test('ask_lime result and decision entries carry the models line the harness add
   const base = { hiveRoot: root, agentId: 'god-1', cardId: 'c1', outboxDir: path.join(root, 'out'), writeFileFn: () => {}, questionMd: '**Which icon looks best on the shelf?** Both are attached.' };
   const dec = askLime({ ...base, kind: 'decision', answers: 'yes_no' });
   assert.equal(dec.ok, true, dec.error);
-  assert.match(dec.patchPayload.body.humanQAAppend.q, /Model\(s\) that did this work: claude-sonnet-5-5 \(medium\), claude-opus-4-7 \(high\)/);
+  assert.match(dec.patchPayload.body.humanQAAppend.q, /Model\(s\) that did this work: claude-sonnet-5-6 \(medium\), claude-opus-4-7 \(high\)/);
   const res = askLime({ ...base, kind: 'result', label: 'check', questionMd: '**The icon check passed on every size.** Nothing to answer.' });
   assert.equal(res.ok, true, res.error);
-  assert.match(res.patchPayload.body.resultsAppend.text, /Model\(s\) that did this work: claude-sonnet-5-5 \(medium\), claude-opus-4-7 \(high\)/);
+  assert.match(res.patchPayload.body.resultsAppend.text, /Model\(s\) that did this work: claude-sonnet-5-6 \(medium\), claude-opus-4-7 \(high\)/);
 });
 
 test('a card with no recorded models adds nothing to the ask', (t) => {
@@ -121,7 +121,7 @@ test('a PTY session opens one run per session and model, and closing sets its en
   let m = openSessionRun(undefined, r);
   m = openSessionRun(m, r);
   assert.equal(m.length, 1, 'the same session and model is one row');
-  m = openSessionRun(m, { ...r, model: 'claude-sonnet-5-5' });
+  m = openSessionRun(m, { ...r, model: 'claude-sonnet-5-6' });
   assert.equal(m.length, 2, 'a model change in the session is a new row');
   m = closeSessionRuns(m, 's1', '2026-12-05T21:00:00.000Z');
   assert.ok(m.every((x) => x.end === '2026-12-05T21:00:00.000Z' && x.session === 's1'));
@@ -158,12 +158,12 @@ test('a PTY run with no doing card is refused (so the caller retries); a new ses
   assert.equal(hive.openPtyModelRun(open), false, 'no doing card: not recorded');
   hive.writeTasks([{ id: 'c1', title: 'Card', assignee: 'w1', status: 'doing', project: 'PokeCamp', dependsOn: [], createdAt: '2026-12-05T00:00:00Z' }]);
   assert.equal(hive.openPtyModelRun(open), true, 'a retry once the card exists records it');
-  assert.equal(hive.openPtyModelRun({ ...open, model: 'claude-sonnet-5-5', start: '2026-12-05T20:10:00.000Z' }), true);
+  assert.equal(hive.openPtyModelRun({ ...open, model: 'claude-sonnet-5-6', start: '2026-12-05T20:10:00.000Z' }), true);
   assert.equal(hive.openPtyModelRun({ ...open, sessionId: 'sess-2', start: '2026-12-05T20:20:00.000Z' }), true);
   hive.closePtyModelRun('sess-2', '2026-12-05T20:30:00.000Z');
   const m = hive.tasks().tasks.find((x) => x.id === 'c1').models;
   assert.deepEqual(m.map((x) => [x.session, x.model, x.start.slice(11, 16), x.end.slice(11, 16)]), [
-    ['sess-1', 'claude-opus-4-7', '20:00', '20:10'], ['sess-1', 'claude-sonnet-5-5', '20:10', '20:20'], ['sess-2', 'claude-opus-4-7', '20:20', '20:30']]);
+    ['sess-1', 'claude-opus-4-7', '20:00', '20:10'], ['sess-1', 'claude-sonnet-5-6', '20:10', '20:20'], ['sess-2', 'claude-opus-4-7', '20:20', '20:30']]);
 });
 
 test('a PTY session that moves to a new doing card opens a run there; an A->B->A model flip ends with A open; a resumed session reopens after teardown', async (t) => {
@@ -219,7 +219,7 @@ test('one session that moves between cards splits its tool calls by card (card l
 
 const React = require('react');
 const { renderToStaticMarkup } = require('react-dom/server');
-const MODELS = [run({ model: 'claude-sonnet-5-5' }), run({ model: 'claude-opus-4-7', effort: 'high', session: 's1' })];
+const MODELS = [run({ model: 'claude-sonnet-5-6' }), run({ model: 'claude-opus-4-7', effort: 'high', session: 's1' })];
 
 function desktopText(raw) {
   globalThis.window = { location: { search: '' }, localStorage: { getItem: () => null } };
@@ -235,7 +235,7 @@ function desktopText(raw) {
 test('the desktop card detail renders the models list from a raw ledger card', () => {
   const html = desktopText({ id: 'c1', title: 'Card', status: 'doing', priority: 'medium', dependsOn: [], createdAt: '2026-12-05T00:00:00Z', project: 'PokeCamp', models: MODELS });
   assert.match(html, /data-testid="card-models"/);
-  assert.match(html.replace(/<[^>]+>/g, ''), /claude-sonnet-5-5 \(medium\), claude-opus-4-7 \(high\)/);
+  assert.match(html.replace(/<[^>]+>/g, ''), /claude-sonnet-5-6 \(medium\), claude-opus-4-7 \(high\)/);
   assert.ok(!/card-models/.test(desktopText({ id: 'c2', title: 'No models', status: 'todo', priority: 'medium', dependsOn: [], createdAt: '2026-12-05T00:00:00Z' })));
 });
 
@@ -243,13 +243,13 @@ test('the phone card detail carries the models label the page prints', () => {
   const { taskDetail } = loadTs('src/main/phone.ts');
   const r = taskDetail({ tasks: () => ({ tasks: [{ id: 'c1', title: 'Card', status: 'doing', models: MODELS }] }) }, 'c1');
   assert.equal(r.ok, true);
-  assert.equal(r.task.models, 'claude-sonnet-5-5 (medium), claude-opus-4-7 (high)');
+  assert.equal(r.task.models, 'claude-sonnet-5-6 (medium), claude-opus-4-7 (high)');
 });
 
 test('card 2224: a model is listed once with its distinct efforts; every recorded run has an effort', () => {
   const { openSessionRun, DEFAULT_RUN_EFFORT } = loadTs('src/shared/cardModels.ts');
   const m = [run(), run({ model: 'claude-haiku-5-5', effort: 'medium' }), run({ model: 'claude-haiku-5-5', effort: undefined, requestedOnly: true })];
-  assert.equal(modelsLabel(m.reduce((a, r) => recordModelRun(a, r), [])), 'claude-sonnet-5-5 (medium), claude-haiku-5-5 (medium)');
+  assert.equal(modelsLabel(m.reduce((a, r) => recordModelRun(a, r), [])), 'claude-sonnet-5-6 (medium), claude-haiku-5-5 (medium)');
   assert.equal(modelsLabel([run({ model: 'h', effort: 'low' }), run({ model: 'h', effort: 'medium' })]), 'h (low, medium)');
   assert.equal(recordModelRun(undefined, run())[0].effort, DEFAULT_RUN_EFFORT);
   assert.equal(openSessionRun(undefined, run({ session: 's1' }))[0].effort, DEFAULT_RUN_EFFORT);

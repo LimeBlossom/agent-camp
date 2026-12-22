@@ -234,6 +234,7 @@ test('an accept on a card with no worker at all tells the Boss instead of going 
   const f = await floor(t, { legacy: true, typed: true });
   const head = f.head();
   await f.driveToReview();
+  const reg = f.hive.registry(); reg.agents.w1.archived = true; fs.writeFileSync(path.join(f.hive.root(), 'registry.json'), JSON.stringify(reg)); // the done's own branch is w1/..., so w1 must be gone for the card to have no worker
   orphan(f, (c) => ({ review: { ...c.review, done: { ...c.review.done, from: undefined } } }));
   f.report(f.accept());
   await f.until(async () => (await f.logs()).some((r) => r.kind === 'review-boss-exception' && r.id === ID), 'a Boss exception', 15000);

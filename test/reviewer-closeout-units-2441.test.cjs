@@ -42,8 +42,10 @@ test('reviewerIdOf picks the registry agent whose role is Code Reviewer, skippin
 
 test('reviewReportError accepts a full accept and a send_back with fixes, and names what a bad report misses', () => {
   const { reviewReportError } = reviewReport();
-  const accept = { card: ID, head: 'a'.repeat(40), verdict: 'accept', fixes: [], escalate: false, coverage: [{ step: 1, evidence: 'x' }, { step: 2, evidence: 'y' }], leftovers: [] };
+  const accept = { card: ID, head: 'a'.repeat(40), verdict: 'accept', fixes: [], escalate: false, coverage: [{ step: 1, evidence: 'x' }, { step: 2, evidence: 'y' }], leftovers: [], tokens: TOKENS };
   assert.equal(reviewReportError(accept, { steps: 2 }), undefined);
+  const { tokens: _t, ...noTokens } = accept;
+  assert.match(String(reviewReportError(noTokens, { steps: 2 })), /tokens/, 'an accept with no tokens is refused');
   assert.equal(reviewReportError({ ...accept, needs_boss: { reason: 'scope question' } }, { steps: 2 }), undefined);
   assert.match(String(reviewReportError({ ...accept, coverage: [{ step: 1, evidence: 'x' }] }, { steps: 2 })), /step 2|coverage/);
   const back = { ...accept, verdict: 'send_back', coverage: [], fixes: [{ where: 'a.ts:1', scenario: 's', expected: 'e' }], escalate: { reason: 'r' } };
@@ -69,7 +71,7 @@ async function runMergeReviewJob(home, hiveDir, jobId, opts) {
     parentEnv: () => ({ PATH: process.env.PATH }),
   });
   const script = path.join(home, 'merge-review.mjs');
-  const usage = { route: 'agent-sdk-merge-review', model: 'claude-sonnet-5-5', num_turns: 6, input_tokens: 1200, output_tokens: 340, cache_read_input_tokens: 9000, cache_creation_input_tokens: 800, cost_usd: 0.07 };
+  const usage = { route: 'agent-sdk-merge-review', model: 'claude-sonnet-5-6', num_turns: 6, input_tokens: 1200, output_tokens: 340, cache_read_input_tokens: 9000, cache_creation_input_tokens: 800, cost_usd: 0.07 };
   fs.writeFileSync(script, 'console.log(' + JSON.stringify('CREDITS_USAGE ' + JSON.stringify(usage)) + ');\n');
   const r = await broker.runCamp(script, [], 30, jobId, opts);
   assert.equal(r.ok, true, r.stdout);
@@ -89,7 +91,7 @@ test('T1: a merge-review credits job writes one cost-ledger row under the review
   assert.equal(rows.length, 1);
   assert.equal(rows[0].agent_id, REVIEWER);
   assert.equal(rows[0].card, ID);
-  assert.equal(rows[0].model, 'claude-sonnet-5-5');
+  assert.equal(rows[0].model, 'claude-sonnet-5-6');
   assert.equal(rows[0].usd, 0.07);
   assert.equal(rows[0].input, 1200);
   assert.equal(rows[0].output, 340);

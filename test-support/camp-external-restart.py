@@ -42,10 +42,10 @@ class ExternalRestartTest(unittest.TestCase):
         self.browser = self.home / "munder-difflin"
         shutil.copy("/usr/bin/sleep", self.browser)
         self.addCleanup(patch.stopall)
-        # Only the quit wait is short on purpose. The other bounds are ceilings the passing paths never
-        # reach, so a loaded machine cannot turn a pass into a miss; the one test that needs the ready
-        # wait to expire shortens it itself.
-        patch.dict(CLI, QUIT_TIMEOUT_SEC=0.1, GROUP_EXIT_TIMEOUT_SEC=30,
+        # Every bound is a ceiling the passing paths never reach, so a loaded machine cannot turn a pass
+        # into a miss. A test that needs a wait to expire sets it to 0: wait_until then expires without
+        # running a single check, whatever the scheduler does.
+        patch.dict(CLI, QUIT_TIMEOUT_SEC=30, GROUP_EXIT_TIMEOUT_SEC=30,
                    CAMP_READY_TIMEOUT_SEC=30, PROBE_TIMEOUT_SEC=30, POLL_SEC=0.01).start()
 
     def stop_camp_output(self, browser, on_line=None):
@@ -61,9 +61,15 @@ class ExternalRestartTest(unittest.TestCase):
             def flush(self):
                 pass
 
-        with redirect_stdout(Out()):
+        with redirect_stdout(Out()), patch.dict(CLI, QUIT_TIMEOUT_SEC=0):  # the first wait expires unchecked
             CLI["stop_camp"](self.request, browser.pid, browser.pid, TOKEN, self.log)
         return "".join(seen)
+
+    def await_exec(self, child):
+        """Popen returns while the exec is still finishing: /proc/<pid>/environ reads empty until it is done."""
+        environ = Path("/proc") / str(child.pid) / "environ"
+        landed = lambda _left: b"APPIMAGE=" in environ.read_bytes()
+        self.assertTrue(CLI["wait_until"](landed, 30), "the fixture browser never finished its exec")
 
     def fixture_browser(self, dedicated_group, seconds="30"):
         child = subprocess.Popen([self.browser, seconds], start_new_session=dedicated_group,
@@ -75,6 +81,7 @@ class ExternalRestartTest(unittest.TestCase):
             child.wait()
 
         self.addCleanup(reap)
+        self.await_exec(child)
         self.lock.symlink_to(f"{socket.gethostname()}-{child.pid}")
         return child
 
@@ -99,9 +106,18 @@ class ExternalRestartTest(unittest.TestCase):
         self.assertEqual(self.stop_camp_output(browser), "")
         self.assertEqual(browser.wait(), -9)
 
+    def test_zero_budget_wait_expires_without_running_the_check(self):
+        # The deflaked tests lean on this: a 0 budget leaves nothing for the scheduler to decide, while any
+        # positive budget runs the check at least once and so races the process under test.
+        calls = []
+        self.assertFalse(CLI["wait_until"](lambda _left: calls.append(1) or True, 0))
+        self.assertEqual(calls, [])
+        self.assertTrue(CLI["wait_until"](lambda _left: calls.append(1) or True, 30))
+        self.assertEqual(calls, [1])
+
     def test_failed_stop_removes_the_request(self):
         browser = self.fixture_browser(dedicated_group=True)
-        with patch.dict(CLI, group_running=lambda _pgid: True, GROUP_EXIT_TIMEOUT_SEC=0.05):
+        with patch.dict(CLI, group_running=lambda _pgid: True, GROUP_EXIT_TIMEOUT_SEC=0, QUIT_TIMEOUT_SEC=0):
             with self.assertRaisesRegex(RuntimeError, "survived SIGKILL"):
                 CLI["stop_camp"](self.request, browser.pid, browser.pid, TOKEN, self.log)
         self.assertFalse(self.request.exists())
@@ -181,9 +197,9 @@ class ExternalRestartTest(unittest.TestCase):
             child = real_launch(*args)
             launched.append(child)
             stderr_path = Path(args[3].name)  # the expiry below must not race the shell's first write
-            while "fixture has no app-start" not in stderr_path.read_text():
-                self.assertIsNone(child.poll())
-                time.sleep(CLI["POLL_SEC"])
+            written = lambda _left: "fixture has no app-start" in stderr_path.read_text() or child.poll() is not None
+            self.assertTrue(CLI["wait_until"](written, 30), "the fixture shell never wrote to stderr")
+            self.assertIsNone(child.poll())
             return child
 
         bin_dir = self.home / "bin"
@@ -193,11 +209,11 @@ class ExternalRestartTest(unittest.TestCase):
             command.write_text("#!/bin/sh\nexit 0\n")
             command.chmod(0o755)
         scope = bin_dir / "systemd-run"  # the fixture has no user bus; a scope execs its command in place
-        scope.write_text('#!/bin/sh\nshift 4\nexec "$@"\n')
+        scope.write_text('#!/bin/sh\nshift 5\nexec "$@"\n')
         scope.chmod(0o755)
         with patch.dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.profile.parent),
                         PATH=f"{bin_dir}:{os.environ['PATH']}"), patch.object(sys, "argv", [str(COMMAND)]), \
-                patch.dict(CLI, launch=spawn_fixture, CAMP_READY_TIMEOUT_SEC=0.3), redirect_stderr(output):
+                patch.dict(CLI, launch=spawn_fixture, CAMP_READY_TIMEOUT_SEC=0), redirect_stderr(output):
             try:
                 self.assertEqual(CLI["main"](), 1)
             finally:
@@ -239,11 +255,98 @@ class ExternalRestartTest(unittest.TestCase):
             child = CLI["launch"](Path("/the/app"), Path("/repo"), TOKEN, stderr)
         child.wait()
         self.assertEqual(record.read_text().split(), ["--user", "--scope", "--slice=camp-ui.slice", "-q",
-                                                      "/the/app", f"--camp-external-restart={TOKEN}"])
+                                                      "--property=OOMPolicy=continue", "/the/app", f"--camp-external-restart={TOKEN}"])
         pid, pgid, sid = (int(field) for field in group.read_text().split())
         self.assertEqual(pid, child.pid)
         self.assertEqual((pgid, sid), (child.pid, child.pid))
         self.assertNotEqual(pgid, os.getpgrp())
+
+    def guard(self, browser, offset, end, starts=lambda **_: None, desktop=0):
+        """Run after_crash against a fixture Camp; end(browser) runs once the guard waits on it. Returns (code, starts)."""
+        calls, notices = [], []
+
+        def restart(_install, _profile, _repo, crashed=None):
+            calls.append(crashed)
+            starts(crashed=crashed)
+
+        def wait(fds, *_rest):
+            end(browser)
+            browser.wait()
+            return real_select(fds, [], [])
+
+        real_select = CLI["select"].select
+        with patch.dict(CLI, restart=restart, notify=lambda *a: notices.append(a),
+                        window_info=lambda *_: subprocess.CompletedProcess([], desktop)), \
+                patch.object(CLI["select"], "select", wait), redirect_stdout(io.StringIO()):
+            code = CLI["after_crash"](browser.pid, offset, self.install, self.profile, Path("."))
+        self.notices = notices
+        return code, calls
+
+    def quit_row(self, via="close"):
+        with self.log.open("a") as log:
+            log.write(json.dumps({"kind": "camp-quit", "via": via}) + "\n")
+
+    def test_a_crashed_camp_is_started_again(self):
+        self.quit_row("restart")  # the previous Camp's quit, before this one's offset
+        browser = self.fixture_browser(dedicated_group=True)
+        code, calls = self.guard(browser, self.log.stat().st_size, lambda child: child.kill())
+        self.assertEqual((code, calls), (0, [browser.pid]))
+        self.assertEqual(len(self.notices), 1)
+
+    def test_an_intended_quit_stays_quit(self):
+        self.log.write_text("")
+        browser = self.fixture_browser(dedicated_group=True)
+
+        def close(child):
+            self.quit_row()
+            child.kill()  # the quit watchdog ends a teardown that hangs: still an intended quit
+
+        self.assertEqual(self.guard(browser, 0, close), (0, []))
+        self.assertEqual(self.notices, [])
+
+    def test_logging_out_does_not_start_camp_again(self):
+        self.log.write_text("")
+        browser = self.fixture_browser(dedicated_group=True)
+        self.assertEqual(self.guard(browser, 0, lambda child: child.kill(), desktop=1), (0, []))
+        self.assertEqual(self.notices, [])
+
+    def test_a_crash_leaves_a_replacement_that_is_already_up_alone(self):
+        self.log.write_text("")
+        browser = self.fixture_browser(dedicated_group=True)
+
+        def replaced(child):
+            child.kill()
+            child.wait()
+            self.lock.unlink()
+            replacements.append(self.fixture_browser(dedicated_group=True))
+
+        replacements = []
+        self.assertEqual(self.guard(browser, 0, replaced), (0, []))
+
+    def test_a_crash_loop_stops_and_files_a_card(self):
+        self.log.write_text("")
+        browser = self.fixture_browser(dedicated_group=True)
+
+        def fail(**_):
+            raise RuntimeError("fixture build does not start")
+
+        code, calls = self.guard(browser, 0, lambda child: child.kill(), fail)
+        self.assertEqual((code, len(calls)), (1, CLI["CRASH_LIMIT"]))
+        [drop] = (self.log.parent / "camp-failures").glob("*.json")
+        self.assertIn("fixture build does not start", json.loads(drop.read_text())["body"])
+        self.assertEqual([n[2] for n in self.notices], ["critical"])
+
+    def test_old_crashes_do_not_use_up_the_limit(self):
+        state = self.install / "crash-restarts.json"
+        now = 1_000_000
+        state.write_text(json.dumps([now - CLI["CRASH_WINDOW_SEC"] - 1] * CLI["CRASH_LIMIT"]))
+        self.assertTrue(CLI["take_crash_slot"](state, now))
+        self.assertEqual(json.loads(state.read_text()), [now])
+
+    def test_a_pid_that_is_not_the_managed_camp_is_not_guarded(self):
+        self.log.write_text("")
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(CLI["after_crash"](os.getpid(), 0, self.install, self.profile, Path(".")), 0)
 
     def test_expected_app_start_waits_for_mapping(self):
         browser = self.fixture_browser(dedicated_group=True)

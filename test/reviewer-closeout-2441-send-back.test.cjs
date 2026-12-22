@@ -6,7 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { computeWaitingOn, ID, REVIEWER, TOKENS, sleep, waitFor, quiet, commit, CARD, floor } = require('../test-support/reviewer-closeout-2441-fixture.cjs');
+const { computeWaitingOn, ID, REVIEWER, TOKENS, quiet, commit, CARD, floor } = require('../test-support/reviewer-closeout-2441-fixture.cjs');
 
 // ---- step 3: send back -----------------------------------------------------
 
@@ -15,7 +15,8 @@ test('T9: a send back reaches the same worker on the same card with the fix list
   f.done();
   await f.waitReview();
   f.report(f.sendBack({ escalate: { reason: 'the same guard was missed twice' } }));
-  await waitFor(() => (f.card().sendBacks || 0) === 1, 'the send-back');
+  await f.settled(() => (f.card().sendBacks || 0) === 1, 'the send-back');
+  await quiet(f);
   const c = f.card();
   assert.ok(!c.assignee, 'back to the pool (card 3523)');
   assert.equal(c.preferredAssignee, 'w1', 'the author is the hint');
@@ -35,10 +36,12 @@ test('T9b: a send back on a card with no assignee ends the review wait and mails
   const f = await floor(t);
   f.done();
   await f.waitReview();
+  await quiet(f);
   // The worker let go of the card while the review ran: nobody is there to take the fixes.
   f.hive.writeTasks(f.ledger().map((c) => (c && c.id === ID ? { ...c, assignee: undefined, handedOff: { ...c.handedOff, by: null } } : c)));
   f.report(f.sendBack());
-  await waitFor(() => f.bossMail().length > 0, 'the no-assignee exception');
+  await f.settled(() => f.bossMail().length > 0, 'the no-assignee exception');
+  await quiet(f);
   const c = f.card();
   assert.equal(c.review, undefined, 'review.by and review.stage are cleared');
   assert.match(String(c.bossTriage && c.bossTriage.reason), /no assignee/);
@@ -55,7 +58,8 @@ test('T10: the third send-back on one card mails the Boss once, and a replayed r
   await f.waitReview();
   const r = f.sendBack();
   f.report(r);
-  await waitFor(() => f.bossMail().length > 0, 'the third-send-back mail');
+  await f.settled(() => f.bossMail().length > 0, 'the third-send-back mail');
+  await quiet(f);
   f.report(r);
   await quiet(f);
   assert.equal(f.bossMail().length, 1);
@@ -67,10 +71,11 @@ test('T16: a done at a head the reviewer sent back opens no new review and tells
   f.done();
   await f.waitReview();
   f.report(f.sendBack());
-  await waitFor(() => (f.card().sendBacks || 0) === 1, 'the send-back');
+  await f.settled(() => (f.card().sendBacks || 0) === 1, 'the send-back');
+  await quiet(f);
   const before = f.inbox('w1').length;
   f.done();
-  await waitFor(() => f.inbox('w1').length > before, 'the refusal to the worker');
+  await f.settled(() => f.inbox('w1').length > before, 'the refusal to the worker');
   await quiet(f);
   assert.equal(f.openReview(), undefined, 'no review at a head already sent back');
   // Card 3523: the send-back returned the card to the pool, so the refusal names that.
@@ -86,7 +91,8 @@ test('T12: each reviewer leftover becomes its own pool card related to the sourc
   await f.waitReview();
   const r = f.accept({ leftovers: [{ title: 'Tidy the feature loader', scenario: 'loading an empty feature file returns the wrong flag' }, { title: 'Rename the feature flag', scenario: 'a flag named twice shadows the first' }] });
   f.report(r);
-  await waitFor(() => f.card().status === 'done', 'the close');
+  await f.settled(() => f.card().status === 'done', 'the close');
+  await quiet(f);
   f.report(r);
   const left = () => f.ledger().filter((c) => c && ['Tidy the feature loader', 'Rename the feature flag'].includes(c.title));
   assert.equal(left().length, 2);
@@ -106,7 +112,8 @@ test('T12b: a leftover card\'s own review files no leftover cards; the titles go
   f.done();
   await f.waitReview();
   f.report(f.accept({ leftovers: [{ title: 'Second-level defect', scenario: 'input X returns Y today' }] }));
-  await waitFor(() => f.card().status === 'done', 'the close');
+  await f.settled(() => f.card().status === 'done', 'the close');
+  await quiet(f);
   assert.equal(f.ledger().filter((c) => c && c.title === 'Second-level defect').length, 0);
   assert.match(String(f.card().notes), /Second-level defect/);
 });
@@ -118,7 +125,7 @@ test('T11: needs_boss holds the card, merges nothing and mails the Boss once wit
   f.done();
   await f.waitReview();
   f.report(f.accept({ needs_boss: { reason: 'this overlaps card 2450 scope' } }));
-  await waitFor(() => f.bossMail().length > 0, 'the needs_boss mail');
+  await f.settled(() => f.bossMail().length > 0, 'the needs_boss mail');
   await quiet(f);
   assert.equal(f.bossMail().length, 1);
   assert.match(JSON.stringify(f.bossMail()[0]), /overlaps card 2450 scope/);
@@ -130,7 +137,8 @@ test('T11: needs_boss holds the card, merges nothing and mails the Boss once wit
 test('T20: with the reviewer seat archived the done waits in a typed review wait and the Boss is mailed once', async (t) => {
   const f = await floor(t, { reviewer: 'archived' });
   f.done();
-  await waitFor(() => f.bossMail().length > 0, 'the no-reviewer mail');
+  await f.settled(() => f.bossMail().length > 0, 'the no-reviewer mail');
+  await quiet(f);
   f.done();
   await quiet(f);
   assert.equal(f.bossMail().filter((m) => m.act !== 'done').length, 1);
@@ -146,7 +154,8 @@ test('T13: an invalid report (send_back with no fixes) is refused to the reviewe
   f.done();
   await f.waitReview();
   f.report(f.sendBack({ fixes: [] }));
-  await waitFor(() => f.inbox(REVIEWER).some((m) => /fix/i.test(m.body || '')), 'the refusal');
+  await f.settled(() => f.inbox(REVIEWER).some((m) => /fix/i.test(m.body || '')), 'the refusal');
+  await quiet(f);
   assert.equal(f.card().sendBacks || 0, 0);
   assert.ok(f.openReview(), 'the review card stays open for a corrected report');
   assert.deepEqual(f.bossMail(), []);
@@ -158,8 +167,10 @@ test('T13b: an accept with an invalid Tokens value is refused to the reviewer, n
   await f.waitReview();
   const workerMail = f.inbox('w1').length;
   f.report(f.accept({ tokens: { ...TOKENS, net: 'cheaper' } }));
-  await waitFor(() => f.inbox(REVIEWER).some((m) => /tokens\.net/.test(m.body || '')), 'the tokens refusal to the reviewer');
-  f.hive.routeOnce();
+  await f.settled(() => f.inbox(REVIEWER).some((m) => /tokens\.net/.test(m.body || '')), 'the tokens refusal to the reviewer');
+  await quiet(f);
+  f.sends.push(Promise.resolve(f.hive.routeOnce()));
+  await quiet(f);
   assert.equal(f.inbox('w1').length, workerMail, 'the worker is not asked to fix the reviewer\'s paperwork');
   assert.equal(f.tip(), f.base);
   assert.notEqual(f.card().status, 'done');
@@ -172,7 +183,8 @@ test('T13c: an accept whose reviewVerdicts name an unknown finding is refused to
   f.done();
   await f.waitReview();
   f.report(f.accept({ reviewVerdicts: { 'nope00000#9': 'false' } }));
-  await waitFor(() => f.inbox(REVIEWER).some((m) => /reviewVerdicts: unknown finding nope00000#9/.test(m.body || '')), 'the verdicts refusal');
+  await f.settled(() => f.inbox(REVIEWER).some((m) => /reviewVerdicts: unknown finding nope00000#9/.test(m.body || '')), 'the verdicts refusal');
+  await quiet(f);
   assert.equal(f.tip(), f.base);
   assert.notEqual(f.card().status, 'done');
   assert.equal(f.card().reviewVerdicts, undefined);
@@ -187,8 +199,10 @@ test('T13d: a typed review sent without its review card id is refused to the rev
   await f.waitReview();
   const rc = f.openReview();
   f.report(f.accept(), { cardId: undefined });
-  await waitFor(() => f.inbox(REVIEWER).some((m) => (m.body || '').includes(rc.id)), 'the refusal naming the open review card');
-  f.hive.routeOnce();
+  await f.settled(() => f.inbox(REVIEWER).some((m) => (m.body || '').includes(rc.id)), 'the refusal naming the open review card');
+  await quiet(f);
+  f.sends.push(Promise.resolve(f.hive.routeOnce()));
+  await quiet(f);
   assert.equal(f.tip(), f.base);
   assert.notEqual(f.card().status, 'done');
   assert.ok(f.openReview(), 'the review card stays open');
@@ -200,7 +214,8 @@ test('T14: a report naming another head is dropped and the reviewer told; nothin
   f.done();
   await f.waitReview();
   f.report(f.accept({ head: 'f'.repeat(40) }));
-  await waitFor(() => f.inbox(REVIEWER).some((m) => (m.body || '').includes(f.head().slice(0, 7))), 'the stale-report notice');
+  await f.settled(() => f.inbox(REVIEWER).some((m) => (m.body || '').includes(f.head().slice(0, 7))), 'the stale-report notice');
+  await quiet(f);
   assert.equal(f.tip(), f.base);
   assert.notEqual(f.card().status, 'done');
   assert.ok(f.openReview());
@@ -212,7 +227,8 @@ test('T14b: a report naming only a prefix of the reviewed head is refused; the f
   f.done();
   await f.waitReview();
   f.report(f.accept({ head: f.head().slice(0, 7) }));
-  await waitFor(() => f.inbox(REVIEWER).some((m) => /full SHA/.test(m.body || '')), 'the full-SHA refusal');
+  await f.settled(() => f.inbox(REVIEWER).some((m) => /full SHA/.test(m.body || '')), 'the full-SHA refusal');
+  await quiet(f);
   assert.equal(f.tip(), f.base);
   assert.notEqual(f.card().status, 'done');
   assert.ok(f.openReview());
@@ -226,7 +242,8 @@ test('T15: a new worker done during a review moves the open review card to the n
   const first = f.openReview().id;
   commit(f.wt, 'more.txt', 'more\n');
   f.done();
-  await waitFor(() => f.openReview() && f.openReview().reviewOf.head === f.head(), 'the review card at the new head');
+  await f.settled(() => f.openReview() && f.openReview().reviewOf.head === f.head(), 'the review card at the new head');
+  await quiet(f);
   assert.equal(f.openReview().id, first, 'the same review card is kept');
   assert.equal(f.reviewCards().length, 1);
   assert.deepEqual(f.bossMail(), []);
@@ -240,8 +257,10 @@ test('T17: the Boss dropping the card mid-review closes the review card and a la
   const out = path.join(f.home, 'hive', 'agents', 'god-1', 'outbox');
   fs.mkdirSync(out, { recursive: true });
   fs.writeFileSync(path.join(out, 'drop.json'), JSON.stringify({ to: 'harness', act: 'task-patch', body: { id: ID, status: 'done', merge: false, result: 'dropped' } }));
-  f.hive.routeOnce();
-  await waitFor(() => f.card(rc).status === 'done', 'the superseded review card');
+  f.sends.push(Promise.resolve(f.hive.routeOnce()));
+  await quiet(f);
+  await f.settled(() => f.card(rc).status === 'done', 'the superseded review card');
+  await quiet(f);
   f.report(f.accept());
   await quiet(f);
   assert.equal(f.tip(), f.base);

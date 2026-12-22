@@ -11,6 +11,14 @@ const { spawn } = require('node:child_process');
 const wrapperPath = path.join(__dirname, '..', 'tools', 'run-suite.cjs');
 const WAIT_MS = 15000;
 const STEP_MS = 100;
+// The wrapper's detached watchdog (node -e <script> <wrapperPid> ...) is pushed out of reach here, so the test kills it itself.
+function killWatchdogOf(wrapperPid) {
+  for (const p of fs.readdirSync('/proc').filter((n) => /^\d+$/.test(n))) {
+    let argv;
+    try { argv = fs.readFileSync('/proc/' + p + '/cmdline', 'utf8').split('\0'); } catch { continue; }
+    if (argv[1] === '-e' && argv[3] === String(wrapperPid)) { try { process.kill(Number(p), 'SIGKILL'); } catch { /* gone */ } }
+  }
+}
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 async function until(pred, what) {
   for (let t = 0; t < WAIT_MS; t += STEP_MS) { if (pred()) return; await new Promise((r) => setTimeout(r, STEP_MS)); }
@@ -39,6 +47,7 @@ test('hangs', async () => {
     let pids = [];
     t.after(() => { for (const p of pids) { try { process.kill(p, 'SIGKILL'); } catch { /* gone */ } } fs.rmSync(dir, { recursive: true, force: true }); });
     const wrapper = spawn(process.execPath, [wrapperPath, fixture], { stdio: ['ignore', 'ignore', 'pipe'], env: { ...process.env, NODE_TEST_CONTEXT: undefined, TMPDIR: privateTmp, CAMP_SUITE_WATCHDOG_POLL_MS: '600000' } });
+    t.after(() => killWatchdogOf(wrapper.pid));
     let stderr = '';
     wrapper.stderr.on('data', (d) => { stderr += d; });
     const exited = new Promise((resolve) => wrapper.on('close', (c, s) => resolve({ c, s })));

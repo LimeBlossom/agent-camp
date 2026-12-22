@@ -20,6 +20,8 @@ import { type JailPlan, isJailed } from './agentJail';
 import { DropFolderWatcher, getDropFolders } from './dropFolders';
 import { applyAskAnswers, rejectionMail } from './askRelay';
 import { applyRulingCloses, closeRejectionMail } from './rulingClose';
+import { applyOutsideDone, outsideDoneRejectionMail, outsideDoneReviewMail } from './outsideDone';
+import { opportunityTick, type OpportunityDeps } from './opportunityStore';
 import { execFile } from 'node:child_process';
 import { readFileSync, writeFileSync, mkdirSync, renameSync, rmSync, existsSync, statSync, readdirSync } from 'node:fs';
 import { join, dirname } from 'node:path';
@@ -341,10 +343,34 @@ export function askRelayTick(): void {
         hive.send({ to: 'boss', act: 'inform', ...closeRejectionMail(close, reason) }, 'harness');
       }
     });
+    applyOutsideDone(root, {
+      tasks: () => hive.tasks(),
+      patchTask: (id, patch) => hive.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>),
+      log: (entry) => hive.appendLog(entry),
+      isBoss: (agentId) => hive.isBossActor(agentId),
+      review: (report, why) => {
+        hive.send({ to: 'boss', act: 'inform', ...outsideDoneReviewMail(report, why) }, 'harness');
+      },
+      reject: (report, reason) => {
+        hive.send({ to: 'boss', act: 'inform', ...outsideDoneRejectionMail(report, reason) }, 'harness');
+      }
+    });
   } catch (e) {
     console.error('[ask-relay]', e);
   }
+  // Its own try: a bad opportunities file must not stop answers and closes, nor they it.
+  try {
+    opportunityTick(root, opportunityDeps);
+  } catch (e) {
+    console.error('[opportunities]', e);
+  }
 }
+
+export const opportunityDeps: OpportunityDeps = {
+  tasks: () => hive.tasks(),
+  log: (entry) => hive.appendLog(entry),
+  mailBoss: (mail) => { hive.send({ to: 'boss', ...mail }, 'harness'); }
+};
 
 // ─── Unity broker ───────────────────────────────────────────────────────────
 // Agents with the unity flag drop requests into agents/<id>/unity-requests/; main

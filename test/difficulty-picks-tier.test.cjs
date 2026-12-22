@@ -63,7 +63,7 @@ test('prompt text states the new mapping', () => {
 const { walkStepLabel } = loadTs('src/shared/modelTiers.ts');
 const { pickAgentEntry, walkGroupOf } = loadTs('src/main/tierPick.ts');
 const NOW = Date.parse('2026-12-04T12:00:00Z');
-const OPUS = E('claude-opus-5-5'), SONNET = E('claude-sonnet-5-5'), HAIKU = E('claude-haiku-5-5');
+const OPUS = E('claude-opus-5-5'), SONNET = E('claude-sonnet-5-6'), HAIKU = E('claude-haiku-5-5');
 const SOL = { provider: 'codex', model: 'gpt-6.2-sol' };
 const LUNA = { provider: 'codex', model: 'gpt-6-luna' };
 const SOLTIERS = { top: [], strong: [OPUS, SOL], medium: [SONNET], light: [HAIKU] };
@@ -78,7 +78,7 @@ test('a worker walk with Sol in Strong labels the Sol step apart from the later 
   const labels = walk.tiers.map((_, i) => walkStepLabel(walk, i));
   assert.deepEqual(labels, ['Medium', 'Strong (Sol fallback)', 'Light', 'Strong']);
   assert.equal(new Set(labels).size, labels.length);
-  assert.deepEqual(walk.walk.map((w) => w.entry.model), ['claude-sonnet-5-5', 'gpt-6.2-sol', 'claude-haiku-5-5', 'claude-opus-5-5']);
+  assert.deepEqual(walk.walk.map((w) => w.entry.model), ['claude-sonnet-5-6', 'gpt-6.2-sol', 'claude-haiku-5-5', 'claude-opus-5-5']);
   // Without Sol there is no extra step.
   const plain = resolveAgentWalk({ tiers: { ...SOLTIERS, strong: [OPUS] }, agentTier: 'strong', nowMs: NOW });
   assert.deepEqual(plain.tiers, ['medium', 'light', 'strong']);
@@ -87,7 +87,7 @@ test('a worker walk with Sol in Strong labels the Sol step apart from the later 
 
 test('pickAgentEntry for a worker: spent Medium falls to Sol, named as its own tier group', () => {
   const walk = resolveAgentWalk({ tiers: SOLTIERS, agentTier: 'strong', difficulty: 'normal', nowMs: NOW });
-  const pick = picked(walk, { 'claude-sonnet-5-5': SPENT });
+  const pick = picked(walk, { 'claude-sonnet-5-6': SPENT });
   assert.deepEqual(pick.entry, SOL);
   assert.match(pick.reason, /tier medium: no entry has room/);
   assert.match(pick.reason, /tier strong \(Sol fallback\):/);
@@ -97,7 +97,7 @@ test('pickAgentEntry for a worker: spent Medium falls to Sol, named as its own t
 
 test('pickAgentEntry for a worker: everything spent waits and names both Strong groups apart', () => {
   const walk = resolveAgentWalk({ tiers: SOLTIERS, agentTier: 'strong', difficulty: 'normal', nowMs: NOW });
-  const pick = picked(walk, { 'claude-sonnet-5-5': SPENT, 'gpt-6.2-sol': SPENT, 'claude-haiku-5-5': SPENT, 'claude-opus-5-5': SPENT });
+  const pick = picked(walk, { 'claude-sonnet-5-6': SPENT, 'gpt-6.2-sol': SPENT, 'claude-haiku-5-5': SPENT, 'claude-opus-5-5': SPENT });
   assert.equal(pick.entry, null);
   assert.equal(pick.quotaBlocked, true);
   assert.match(pick.reason, /tier strong \(Sol fallback\): /);
@@ -114,7 +114,7 @@ test('a worker with a reservation: reserved entry goes first, a reserved-away on
   assert.equal(away.walk.some((w) => w.entry.model === 'gpt-6.2-sol'), false);
   assert.equal(away.reservedAway.length, 1);
   // The Sol step is gone, so its group is gone too.
-  assert.deepEqual(picked(away, { 'claude-sonnet-5-5': SPENT }).entry, HAIKU);
+  assert.deepEqual(picked(away, { 'claude-sonnet-5-6': SPENT }).entry, HAIKU);
 });
 
 test('a worker whose engines are all excluded gets an empty walk, no widening, and keeps its current engine', () => {
@@ -138,7 +138,7 @@ test('only the Boss widens: its Medium walk adds Strong when nothing on it can r
 
 test('agent-config refuses a worker tier with the difficulty reason; the Boss keeps its own', () => {
   const { planAgentConfigMessage } = loadTs('src/shared/modelBalance.ts');
-  const agent = (isGod) => ({ id: 'a', isGod, onRoster: true, provider: 'claude', model: 'claude-sonnet-5-5', placement: { unity: false, extraDirs: 0, isGod } });
+  const agent = (isGod) => ({ id: 'a', isGod, onRoster: true, provider: 'claude', model: 'claude-sonnet-5-6', placement: { unity: false, extraDirs: 0, isGod } });
   const agents = { w: { ...agent(false), id: 'w' }, god: { ...agent(true), id: 'god' } };
   const w = planAgentConfigMessage({ isBoss: true, agents, tiers: SOLTIERS, body: { id: 'w', tier: 'light' } });
   assert.equal(w.ok, false);

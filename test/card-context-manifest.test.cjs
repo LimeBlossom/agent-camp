@@ -31,7 +31,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const {
-  readContextManifest, kindLayer, manifestLint, memoryLines, buildPack, claudeSkillOverrides
+  readContextManifest, kindLayer, manifestLint, manifestLintToMail, memoryLines, buildPack, claudeSkillOverrides
 } = loadTs('src/main/contextPack.ts');
 const { WORK_KINDS } = loadTs('src/shared/workKind.ts');
 
@@ -98,6 +98,16 @@ test('manifestLint refuses a kind that is not a WORK_KIND', () => {
   const m = { kinds: { ...MANIFEST.kinds, visual: { memory: [], skills: [] } }, omit: MANIFEST.omit };
   const problems = manifestLint(m, { skills: ['test-scope', 'screenshot-review', 'steam-upload'], memory: [] });
   assert.ok(problems.some((p) => p.includes('visual')), `kinds are ${WORK_KINDS.join(', ')}: ${problems.join('\n')}`);
+});
+
+test('manifestLintToMail mails a problem once, and again only after it was fixed and came back', () => {
+  const first = manifestLintToMail(['a', 'b'], []);
+  assert.deepEqual(first.fresh, ['a', 'b']);
+  const again = manifestLintToMail(['a', 'b', 'c'], first.mailed);
+  assert.deepEqual(again.fresh, ['c'], 'a launch mails only the new problem');
+  const fixed = manifestLintToMail(['c'], again.mailed);
+  assert.deepEqual(fixed.fresh, []);
+  assert.deepEqual(manifestLintToMail(['a', 'c'], fixed.mailed).fresh, ['a'], 'a fixed problem that returns is mailed again');
 });
 
 test('memoryLines returns the index lines for the layer\'s files, not the files\' bodies', () => {

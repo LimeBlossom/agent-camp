@@ -6,15 +6,17 @@
     "light": ["flash", "hydrogen", "luna", "haiku"]
   },
   "retired": {
-    "claude": { "claude-opus-4-6": "claude-opus-5-5", "claude-opus-4-7": "claude-opus-5-5", "claude-opus-4-8": "claude-opus-5-5", "claude-opus-5": "claude-opus-5-5", "claude-fable-5": "claude-fable-5-2", "claude-fable-5-1": "claude-fable-5-2", "claude-sonnet-5": "claude-sonnet-5-5", "claude-sonnet-4-6": "claude-sonnet-5-5", "claude-sonnet-4-5": "claude-sonnet-5-5", "claude-haiku-4-5": "claude-haiku-5-5", "claude-haiku-4-5-20251001": "claude-haiku-5-5" },
+    "claude": { "claude-opus-5-5": "claude-opus-5-6", "claude-sonnet-5-5": "claude-sonnet-5-6", "claude-opus-4-6": "claude-opus-5-6", "claude-opus-4-7": "claude-opus-5-6", "claude-opus-4-8": "claude-opus-5-6", "claude-opus-5": "claude-opus-5-6", "claude-fable-5": "claude-fable-5-2", "claude-fable-5-1": "claude-fable-5-2", "claude-sonnet-5": "claude-sonnet-5-6", "claude-sonnet-4-6": "claude-sonnet-5-6", "claude-sonnet-4-5": "claude-sonnet-5-6", "claude-haiku-4-5": "claude-haiku-5-5", "claude-haiku-4-5-20251001": "claude-haiku-5-5" },
     "codex": { "gpt-6.1-sol": "gpt-6.2-sol", "gpt-6-sol": "gpt-6.2-sol", "gpt-5.6-sol": "gpt-6.2-sol", "gpt-5.5": "gpt-6.2-sol", "gpt-6-astra": "gpt-6.3-astra", "gpt-6.2-astra": "gpt-6.3-astra", "gpt-5.6-terra": "gpt-6.1-terra", "gpt-5.6-luna": "gpt-6-luna" },
-    "antigravity": { "gemini-3.1-pro": "gemini-4-neon", "gemini-3.5-flash": "gemini-4-hydrogen", "gemini-3.7-flash": "gemini-4-hydrogen", "gemini-3.8-flash": "gemini-4-hydrogen", "gemini-4-argon": "gemini-4-neon", "gpt-oss-120b": "gemini-4-neon", "gemini-pro-orchestrator-g1-pro": "gemini-pro-orchestrator-argon" },
+    "antigravity": { "gemini-3.1-pro": "gemini-4-neon", "gemini-3.5-flash": "gemini-4-hydrogen", "gemini-3.7-flash": "gemini-4-hydrogen", "gemini-3.8-flash": "gemini-4-hydrogen", "gemini-4-argon": "gemini-4-neon", "gemini-4-carbon": "gemini-4-neon", "gpt-oss-120b": "gemini-4-neon", "gemini-pro-orchestrator-g1-pro": "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon": "gemini-pro-orchestrator-neon" },
     "grok": { "grok-4.5": "grok-4.7", "grok-4.6": "grok-4.7" }
   },
   "speciality": {
-    "claude-opus-5-5": { "strengths": "Long-running agentic coding and knowledge work; Anthropic's start-here model. Camp's senior coder and critic", "weaknesses": "Image viewing and taste weaker than Sol (Lime, 2026-10-07)", "source": "platform.claude.com models overview, 2026-11-21; Model Benchmarks by Task Type - 2026-10" },
+    "claude-opus-5-6": { "strengths": "Long-running agentic coding and knowledge work; Anthropic's start-here model. Camp's senior coder and critic", "weaknesses": "Image viewing and taste weaker than Sol (Lime, 2026-10-07, measured on Opus 5.5)", "source": "platform.claude.com models overview, 2026-11-21; Model Benchmarks by Task Type - 2026-10" },
+    "claude-opus-5-5": { "strengths": "Long-running agentic coding and knowledge work; offered here only through Antigravity, which has no Opus 5.6", "weaknesses": "Image viewing and taste weaker than Sol (Lime, 2026-10-07)", "source": "platform.claude.com models overview, 2026-11-21; Model Benchmarks by Task Type - 2026-10" },
     "claude-fable-5-2": { "strengths": "Demanding reasoning and long-horizon agentic work", "weaknesses": "Costliest Claude ($8/$40 per MTok)", "source": "platform.claude.com models overview, 2026-11-21" },
-    "claude-sonnet-5-5": { "strengths": "Best balance of speed and intelligence; simple changes and routine cards", "weaknesses": "None recorded in-house", "source": "platform.claude.com models overview, 2026-11-21" },
+    "claude-sonnet-5-6": { "strengths": "Best balance of speed and intelligence; simple changes and routine cards", "weaknesses": "None recorded in-house", "source": "platform.claude.com models overview, 2026-11-21" },
+    "claude-sonnet-5-5": { "strengths": "Offered here only through Antigravity, which has no Sonnet 5.6. Best balance of speed and intelligence; simple changes and routine cards", "weaknesses": "None recorded in-house", "source": "platform.claude.com models overview, 2026-11-21" },
     "claude-haiku-5-5": { "strengths": "High-volume, latency-sensitive work: classification, extraction, routing", "weaknesses": "None recorded in-house", "source": "platform.claude.com models overview, 2026-11-21" },
     "gpt-6.2-sol": { "strengths": "Everyday default for coding and agents at scale. Image viewing and taste better than Opus 5.5; conservative, checked numbers in code research; usable video shorts (all measured on 6.1 Sol)", "weaknesses": "None recorded in-house", "source": "learn.chatgpt.com/docs/models, 2026-11-21; Lime 2026-10-04 and 10-07, wwr-battle-speed 2026-10-17" },
     "gpt-6.3-astra": { "strengths": "OpenAI flagship for the hardest reasoning and coding work; OpenAI calls it its fastest frontier model, with a Persistent mode for one long request and direct sound and video input", "weaknesses": "Costly ($8/$40 per MTok); no in-house runs yet (released 2026-12-11)", "source": "OpenAI GPT-6.3 Astra launch post and system card, 2026-12-12" },
@@ -22,16 +24,16 @@
     "gpt-6-luna": { "strengths": "Cheapest OpenAI model, for high-volume focused tasks", "weaknesses": "Very bad at video edits (Lime, 2026-10-04); trails on every board it appears on", "source": "learn.chatgpt.com/docs/models, 2026-11-21; Model Benchmarks by Task Type - 2026-10" },
     "gemini-4-neon": { "strengths": "Frontier intelligence with fast end-to-end completion on complex software engineering. Artificial Analysis index 61 (XHigh), $6.44/task", "weaknesses": "None recorded in-house (released 2026-11-18)", "source": "aistudio.google.com/docs/models and artificialanalysis.ai, 2026-11-21" },
     "gemini-4-hydrogen": { "strengths": "Speed and efficiency for everyday coding and agentic work. Artificial Analysis index 54 (XHigh), $3.16/task", "weaknesses": "None recorded in-house", "source": "aistudio.google.com/docs/models and artificialanalysis.ai, 2026-11-21" },
-    "gemini-4-carbon": { "strengths": "Listed by the live agy model list on 2026-12-04 in High, Medium and Low, plus Orchestrator (Carbon); no in-house findings yet", "weaknesses": "Quota pool unverified and not mapped; no in-house runs recorded", "source": "agents/quaxly-mulcpt5f/research/camp-ops-weekly-engine-ledger-20261204.md (agy models refresh, 2026-12-04)" },
+    "gemini-helium": { "strengths": "Listed by the live agy model list on 2026-12-21 in Low, Medium, High and xHigh; no in-house findings yet", "weaknesses": "Unverified: no in-house runs recorded; quota pool not mapped; not routed to", "source": "agy models listing, 2026-12-21 (weekly model check)" },
     "grok-4.7": { "strengths": "xAI's most capable model, for code and chat", "weaknesses": "None recorded in-house; grok CLI not installed on this host", "source": "docs.x.ai/docs/models, 2026-11-21" }
   },
   "providers": {
     "claude": [
-      { "id": "claude-opus-5-5[1m]", "label": "Opus 5.5 · 1M", "minAppVersion": null, "maxAppVersion": null },
-      { "id": "claude-opus-5-5", "label": "Opus 5.5", "minAppVersion": null, "maxAppVersion": null },
+      { "id": "claude-opus-5-6[1m]", "label": "Opus 5.6 · 1M", "minAppVersion": null, "maxAppVersion": null },
+      { "id": "claude-opus-5-6", "label": "Opus 5.6", "minAppVersion": null, "maxAppVersion": null },
       { "id": "claude-fable-5-2", "label": "Fable 5.2", "minAppVersion": null, "maxAppVersion": null },
-      { "id": "claude-sonnet-5-5[1m]", "label": "Sonnet 5.5 · 1M", "minAppVersion": null, "maxAppVersion": null },
-      { "id": "claude-sonnet-5-5", "label": "Sonnet 5.5", "minAppVersion": null, "maxAppVersion": null },
+      { "id": "claude-sonnet-5-6[1m]", "label": "Sonnet 5.6 · 1M", "minAppVersion": null, "maxAppVersion": null },
+      { "id": "claude-sonnet-5-6", "label": "Sonnet 5.6", "minAppVersion": null, "maxAppVersion": null },
       { "id": "claude-haiku-5-5", "label": "Haiku 5.5", "minAppVersion": null, "maxAppVersion": null }
     ],
     "codex": [
@@ -70,10 +72,10 @@
       { "id": "gemini-4-hydrogen-low", "label": "Gemini 4 Hydrogen · Low", "minAppVersion": null, "maxAppVersion": null },
       { "id": "gemini-pro-orchestrator-neon", "label": "Orchestrator (Neon)", "minAppVersion": null, "maxAppVersion": null },
       { "id": "gemini-pro-orchestrator", "label": "Orchestrator (Carbon)", "minAppVersion": null, "maxAppVersion": null },
-      { "id": "gemini-pro-orchestrator-argon", "label": "Orchestrator (Argon)", "minAppVersion": null, "maxAppVersion": null },
-      { "id": "Gemini 4 Carbon (High)", "label": "Gemini 4 Carbon · High", "minAppVersion": null, "maxAppVersion": null },
-      { "id": "Gemini 4 Carbon (Medium)", "label": "Gemini 4 Carbon · Med", "minAppVersion": null, "maxAppVersion": null },
-      { "id": "Gemini 4 Carbon (Low)", "label": "Gemini 4 Carbon · Low", "minAppVersion": null, "maxAppVersion": null },
+      { "id": "gemini-helium-low", "label": "Gemini Helium · Low", "minAppVersion": null, "maxAppVersion": null },
+      { "id": "gemini-helium-medium", "label": "Gemini Helium · Med", "minAppVersion": null, "maxAppVersion": null },
+      { "id": "gemini-helium-high", "label": "Gemini Helium · High", "minAppVersion": null, "maxAppVersion": null },
+      { "id": "gemini-helium-xhigh", "label": "Gemini Helium · xHigh", "minAppVersion": null, "maxAppVersion": null },
       { "id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 · High", "minAppVersion": null, "maxAppVersion": null },
       { "id": "claude-opus-5-5-medium", "label": "Claude Opus 5.5 · Med", "minAppVersion": null, "maxAppVersion": null },
       { "id": "claude-opus-5-5-low", "label": "Claude Opus 5.5 · Low", "minAppVersion": null, "maxAppVersion": null },

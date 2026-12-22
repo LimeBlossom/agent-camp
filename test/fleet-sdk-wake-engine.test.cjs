@@ -2,7 +2,7 @@
 
 /** Fleet snapshot: a headless SDK wake that runs after a model pick reports the engine it runs on, not the
  *  roster's old one. The Squirtle evidence (card task-20261205143758-1897): the roster still said
- *  antigravity/claude-opus-5-5-medium, quota-blocked on agy-claude, while the wake ran on claude/claude-sonnet-5-5.
+ *  antigravity/claude-opus-5-5-medium, quota-blocked on agy-claude, while the wake ran on claude/claude-sonnet-5-6.
  *  Card task-20261205181333-1947: once the wake ends the row keeps that entry until the roster changes (the next pick),
  *  because a headless wake never updates the roster. */
 
@@ -17,7 +17,7 @@ const none = { has: () => false };
 
 const ROSTER = { provider: 'antigravity', model: 'claude-opus-5-5-medium' };
 const NEXT_ROSTER = { provider: 'antigravity', model: 'claude-sonnet-5-5-medium' };
-const WAKE = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const WAKE = { provider: 'claude', model: 'claude-sonnet-5-6' };
 
 /** The wake record the fleet snapshot keeps per agent: the entry the wake ran on and the roster at its start. */
 const wakeRecord = (rosterAtStart) => ({ entry: sdkWakeEntry(WAKE.model), rosterAtStart });
@@ -84,7 +84,7 @@ test('a pick after the wake ended hands the row back to the roster engine', () =
 });
 
 test('the wake entry is the claude SDK entry it was given, even when the pick named no model', () => {
-  assert.deepEqual(sdkWakeEntry('claude-sonnet-5-5'), { provider: 'claude', model: 'claude-sonnet-5-5' });
+  assert.deepEqual(sdkWakeEntry('claude-sonnet-5-6'), { provider: 'claude', model: 'claude-sonnet-5-6' });
   assert.deepEqual(sdkWakeEntry(undefined), { provider: 'claude' });
   assert.equal(engineFor('claude', undefined), 'claude');
 });

@@ -17,8 +17,8 @@ require.cache[electron] = {
 };
 
 const { readConfig, writeConfig } = loadTs('src/main/config.ts');
-const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const OPUS = { provider: 'claude', model: 'claude-opus-5-6' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const LOCAL = { provider: 'claude', model: 'triage-local' };
 const CODEX = { provider: 'codex', model: 'gpt-6.2-sol' };
 

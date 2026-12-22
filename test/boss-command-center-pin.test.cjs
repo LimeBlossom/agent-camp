@@ -16,7 +16,7 @@ const { pickAgentEntry } = loadTs('src/main/tierPick.ts');
 
 const NOW = Date.parse('2026-12-11T20:00:00Z');
 const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const ASTRA = { provider: 'codex', model: 'gpt-6.2-astra' };
 const TIERS = { top: [ASTRA], strong: [OPUS], medium: [SONNET], light: [] };
 const always = () => true;

@@ -32,6 +32,7 @@ const os = require('node:os');
 const vm = require('node:vm');
 const { spawn } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { until } = require('../test-support/wait.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
 
 const ROOT = path.resolve(__dirname, '..');
@@ -120,6 +121,22 @@ test('job lifecycle [row 8]: concurrent clears run one kill and share its result
 // 8. Real Linux E2E: stopped agent's job survives stop; clear kills it & only it;
 //    runaway guard kills orphan past ceiling
 // ---------------------------------------------------------------------------
+// State probes for the real-process tests: wait on what the kernel reports, not on a timer.
+// Raced before: fixed 5s child-pid timers and 100ms/2s sleeps ahead of the reparent/alive
+// asserts. Under 400 CPU burners, 64 runs 32 at a time, the timer version left 4/64 runs
+// hung and this version passed 64/64.
+const procField = (pid, idx) => {
+  try {
+    const stat = fs.readFileSync('/proc/' + pid + '/stat', 'utf8');
+    return stat.slice(stat.lastIndexOf(')') + 2).split(' ')[idx];
+  } catch { return undefined; }
+};
+const parentOf = (pid) => Number(procField(pid, 1));
+// A zombie awaiting its reaper is dead for our purposes; kill(pid, 0) still says alive.
+const isRunning = (pid) => { const st = procField(pid, 0); return st !== undefined && st !== 'Z' && st !== 'X'; };
+const waitFor = until;
+const exited = (proc) => new Promise((r) => (proc.exitCode !== null || proc.signalCode !== null ? r() : proc.once('exit', r)));
+
 test('real Linux E2E: stopped agent job survives plain stop; clear control kills it and only it; guard kills orphan past ceiling', {
   skip: process.platform !== 'linux' ? 'Linux /proc only' : false
 }, async (t) => {
@@ -145,12 +162,12 @@ test('real Linux E2E: stopped agent job survives plain stop; clear control kills
     });
     const childPidPromise = new Promise((resolve, reject) => {
       let buf = '';
-      const timer = setTimeout(() => reject(new Error('timed out waiting for child pid')), 5000);
+      // No deadline: the test timeout bounds it; a pid that never arrives means the process died.
+      proc.once('exit', () => reject(new Error('exited before reporting child pid')));
       proc.stdout.on('data', (chunk) => {
         buf += chunk.toString();
         const m = buf.match(/child:(\d+)\n/);
         if (m) {
-          clearTimeout(timer);
           resolve(Number(m[1]));
         }
       });
@@ -164,6 +181,13 @@ test('real Linux E2E: stopped agent job survives plain stop; clear control kills
   const childA = await a.childPidPromise;
   const childB = await b.childPidPromise;
   const childC = await c.childPidPromise;
+
+  const shellOf = new Map([[childA, parentOf(childA)], [childB, parentOf(childB)], [childC, parentOf(childC)]]);
+  // Settled = the agent is reaped and its shell is gone, so the sleep has been reparented.
+  const stopSettled = async (agent, child) => {
+    await exited(agent.proc);
+    await waitFor(() => parentOf(child) !== shellOf.get(child));
+  };
 
   t.after(() => {
     for (const pid of [a.proc.pid, b.proc.pid, c.proc.pid, childA, childB, childC]) {
@@ -202,7 +226,7 @@ test('real Linux E2E: stopped agent job survives plain stop; clear control kills
   mgr.markSessionEnded('agent-a', clock);
   hardKillTree(a.proc.pid);
   liveRoots.delete('agent-a');
-  await new Promise((r) => setTimeout(r, 100));
+  await stopSettled(a, childA);
 
   // Verify Agent A's background job SURVIVED the stop and is still reported!
   assert.equal(isAlive(childA), true, 'stopped agent background job must survive plain stop (B)');
@@ -217,9 +241,8 @@ test('real Linux E2E: stopped agent job survives plain stop; clear control kills
   assert.ok(clearRes.pids.includes(childA));
 
   // Wait briefly for kernel reap
-  const deadlineA = Date.now() + 2000;
-  while (isAlive(childA) && Date.now() < deadlineA) await new Promise((r) => setTimeout(r, 30));
-  assert.equal(isAlive(childA), false, 'clearJobs must kill Agent A background job');
+  await waitFor(() => !isRunning(childA));
+  assert.equal(isRunning(childA), false, 'clearJobs must kill Agent A background job');
   assert.equal(isAlive(b.proc.pid), true, 'clearJobs must NOT kill Agent B CLI');
   assert.equal(isAlive(childB), true, 'clearJobs must NOT kill Agent B background job');
   assert.equal(isAlive(process.pid), true, 'clearJobs must NOT kill Camp');
@@ -234,7 +257,7 @@ test('real Linux E2E: stopped agent job survives plain stop; clear control kills
   mgr.markSessionEnded('agent-c', clock);
   hardKillTree(c.proc.pid);
   liveRoots.delete('agent-c');
-  await new Promise((r) => setTimeout(r, 100));
+  await stopSettled(c, childC);
   assert.equal(isAlive(childC), true, 'Agent C background job must survive stop');
 
   clock += 65_000;
@@ -242,9 +265,8 @@ test('real Linux E2E: stopped agent job survives plain stop; clear control kills
   assert.equal(guardKilled.length, 1);
   assert.equal(guardKilled[0].agentId, 'agent-c');
 
-  const deadlineC = Date.now() + 2000;
-  while (isAlive(childC) && Date.now() < deadlineC) await new Promise((r) => setTimeout(r, 30));
-  assert.equal(isAlive(childC), false, 'runaway guard must kill orphan past ceiling');
+  await waitFor(() => !isRunning(childC));
+  assert.equal(isRunning(childC), false, 'runaway guard must kill orphan past ceiling');
   assert.equal(isAlive(childB), true, 'runaway guard must NOT kill active Agent B job');
   assert.equal(logs.length, 2);
   assert.equal(logs[1].trigger, 'guard');
@@ -272,12 +294,12 @@ test('real Linux E2E [row 7]: a job started after the last poll of a session who
   });
   const child = await new Promise((resolve, reject) => {
     let buf = '';
-    const timer = setTimeout(() => reject(new Error('timed out waiting for child pid')), 5000);
+    // No deadline: the test timeout bounds it; a pid that never arrives means the process died.
+    root.once('exit', () => reject(new Error('exited before reporting child pid')));
     root.stdout.on('data', (chunk) => {
       buf += chunk.toString();
       const m = buf.match(/child:(\d+)\n/);
       if (m) {
-        clearTimeout(timer);
         resolve(Number(m[1]));
       }
     });
@@ -298,8 +320,8 @@ test('real Linux E2E [row 7]: a job started after the last poll of a session who
 
   // The PTY exits before any poll saw its job; the job is reparented away from Camp.
   hardKillTree(root.pid);
-  const rootDeadline = Date.now() + 2000;
-  while (isAlive(root.pid) && Date.now() < rootDeadline) await new Promise((r) => setTimeout(r, 30));
+  await exited(root);
+  await waitFor(() => parentOf(child) !== root.pid);
   liveRoots.delete(agentId);
   assert.equal(isAlive(child), true, 'the background job survives its PTY');
 
@@ -309,9 +331,8 @@ test('real Linux E2E [row 7]: a job started after the last poll of a session who
   const res = await mgr.clearJobs(agentId, { source: 'desktop' });
   assert.equal(res.killed, true);
   assert.deepEqual(res.pids, [child]);
-  const deadline = Date.now() + 2000;
-  while (isAlive(child) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 30));
-  assert.equal(isAlive(child), false, 'clear kills the adopted job');
+  await waitFor(() => !isRunning(child));
+  assert.equal(isRunning(child), false, 'clear kills the adopted job');
   assert.equal(isAlive(process.pid), true);
   assert.equal(logs.length, 1);
   assert.match(logs[0].command, /sleep 60/);

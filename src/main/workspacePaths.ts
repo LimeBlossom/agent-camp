@@ -136,6 +136,18 @@ export function mergeRepoProblem(kind: string, repo: string): string | null {
   return `the ${projectForKind(kind)} repo ${repo} named in ${PROJECTS_FILE} does not exist on disk`;
 }
 
+/** The registered repos that are Obsidian vaults: the ones holding a .obsidian folder. */
+export function obsidianVaults(registered: readonly string[], exists: (p: string) => boolean = existsSync): string[] {
+  return registered.filter((r) => typeof r === 'string' && !!r && exists(join(r, '.obsidian')));
+}
+
+/** The one registered vault, or why there is not exactly one. */
+export function soleVault(registered: readonly string[], exists: (p: string) => boolean = existsSync): { ok: true; path: string } | { ok: false; error: string } {
+  const vaults = obsidianVaults(registered, exists);
+  if (vaults.length === 1) return { ok: true, path: vaults[0] };
+  return { ok: false, error: vaults.length ? 'config registeredRepos holds ' + vaults.length + ' Obsidian vaults (' + vaults.join(', ') + '); keep one' : 'no repo in config registeredRepos holds a .obsidian folder' };
+}
+
 /** Top-level folders where agents must not leave files (they belong in
  *  <workspace>/.hive-scratch/<agent-id>/). */
 export function strayWatchDirs(env: Env = process.env): string[] {

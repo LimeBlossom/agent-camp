@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import signal
 import socket
 import subprocess
@@ -25,6 +26,9 @@ LOG_BLOCK_BYTES = 64 * 1024
 STDERR_TAIL_BYTES = 2000
 BUILD_NAME = re.compile(r"PokeCamp-([a-f0-9]{40})\.AppImage")
 UI_SLICE = "camp-ui.slice"
+CRASH_LIMIT = 3
+CRASH_WINDOW_SEC = 30 * 60
+CRASH_PROBE_TIMEOUT_SEC = 30
 TOKEN_FORMAT = re.compile(r"[a-f0-9]{32}")
 CAMP_EXE_NAMES = {"munder-difflin", "poke-camp"}
 PROC = Path("/proc")
@@ -272,13 +276,15 @@ def launch(launcher, repo, token, stderr):
     env["TMPDIR"] = os.environ.get("CAMP_TMPDIR", str(Path.home() / ".cache" / "camp-tmp"))
     Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
     # A scope execs the command in place, so the child pid stays the leader of the isolated group.
+    # OOMPolicy: the default (stop) ends all of Camp when the kernel kills any one of its children.
     return subprocess.Popen(["systemd-run", "--user", "--scope", f"--slice={UI_SLICE}", "-q",
-                             launcher, f"--camp-external-restart={token}"], env=env, cwd=Path.home(),
+                             "--property=OOMPolicy=continue", launcher, f"--camp-external-restart={token}"], env=env, cwd=Path.home(),
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
                             start_new_session=True)
 
 
-def restart(install, profile, repo):
+def restart(install, profile, repo, crashed=None):
+    """Stop the running Camp, if any, and start the current build. crashed is the pid of a Camp that died."""
     launcher = install / "current.AppImage"
     image = launcher.resolve(strict=True)
     builds = (install / "builds").resolve(strict=True)
@@ -313,6 +319,8 @@ def restart(install, profile, repo):
                 token = pending["token"]
         except (OSError, ValueError):
             pass
+        if crashed:
+            request_quit(request_path, crashed, token)  # the replacement parks the floor, as after a forced stop
     with tempfile.NamedTemporaryFile(dir=install, prefix="camp-restart-stderr-", suffix=".log", delete=False) as stderr:
         if old:
             stop_camp(request_path, *old, token, log)
@@ -322,14 +330,125 @@ def restart(install, profile, repo):
     await_start(log, lock, Path(stderr.name), child, token, sha)
 
 
+def quit_logged(log, offset):
+    """Every intended quit logs camp-quit before teardown, so a Camp that died without one crashed."""
+    with log.open("rb") as rows:
+        rows.seek(offset if offset <= os.fstat(rows.fileno()).st_size else 0)
+        for line in rows:
+            try:
+                row = json.loads(line)
+            except (ValueError, UnicodeError):
+                continue
+            if isinstance(row, dict) and row.get("kind") == "camp-quit":
+                return True
+    return False
+
+
+def take_crash_slot(path, now):
+    """Record one restart, or return False when CRASH_LIMIT were made within CRASH_WINDOW_SEC."""
+    try:
+        recent = [at for at in json.loads(path.read_text()) if now - CRASH_WINDOW_SEC < at <= now]
+    except (OSError, ValueError, TypeError):
+        recent = []
+    if len(recent) >= CRASH_LIMIT:
+        return False
+    path.write_text(json.dumps([*recent, now]))
+    return True
+
+
+def notify(subject, body, urgency):
+    print(f"{subject}: {body}", flush=True)
+    try:
+        subprocess.run(["notify-send", f"--urgency={urgency}", "--app-name=Poke Camp", subject, body],
+                       capture_output=True, timeout=CRASH_PROBE_TIMEOUT_SEC, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"camp-restart: notify-send: {error}", flush=True)
+
+
+def file_crash_card(hive, subject, body):
+    """Leave a drop that the next Camp files as a card (campFailureDrop.ts)."""
+    try:
+        drops = hive / "camp-failures"
+        drops.mkdir(exist_ok=True)
+        path = drops / f"{time.time_ns() // 1_000_000:015d}-000000-{uuid.uuid4()}.json"
+        temp = path.with_name(path.name + ".tmp")
+        temp.write_text(json.dumps({"subject": subject, "body": body}))
+        temp.replace(path)
+    except OSError as error:
+        print(f"camp-restart: crash report: {error}", flush=True)
+
+
+def after_crash(pid, offset, install, profile, repo):
+    """Wait for the running Camp to end; start it again when it crashed. Camp starts this once it is up."""
+    lock = profile / "SingletonLock"
+    camp = running_camp(lock, (install / "builds").resolve(strict=True))
+    if camp is None or camp[0] != pid:
+        print(f"camp-restart: pid {pid} is not the managed Camp; not guarding it", flush=True)
+        return 0
+    try:
+        exited = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return 0
+    select.select([exited], [], [])
+    pgid = camp[1]
+    wait_until(lambda _: not group_running(pgid), GROUP_EXIT_TIMEOUT_SEC)
+    hive = Path(json.loads((profile / "config.json").read_text())["harnessHome"]) / "hive"
+    if quit_logged(hive / "log.jsonl", offset):
+        return 0
+    # Logging out ends the X server, which ends Camp with no quit row, and the guard outlives the login session.
+    desktop = window_info(None, PROBE_TIMEOUT_SEC)
+    if desktop is not None and desktop.returncode != 0:
+        print("camp-restart: the desktop session ended; not starting Camp", flush=True)
+        return 0
+    if group_running(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    failure = None
+    while True:
+        # Blocking: a camp-restart that killed a hung Camp holds this until its replacement is up.
+        with (install / ".external-restart.lock").open("a") as recovery_lock, \
+                (install / ".build.lock").open("a") as build_lock:
+            fcntl.flock(recovery_lock, fcntl.LOCK_EX)
+            fcntl.flock(build_lock, fcntl.LOCK_SH)
+            owner = lock_pid(lock)
+            if owner and owner != pid and process_info(owner):
+                return 0
+            if not take_crash_slot(install / "crash-restarts.json", time.time()):
+                subject = "Poke Camp crashed and stayed down"
+                body = (f"It was restarted {CRASH_LIMIT} times in {CRASH_WINDOW_SEC // 60} minutes, so it was not "
+                        f"started again. Start it with munder-difflin. Last failed start: {failure or 'none'}")
+                notify(subject, body, "critical")
+                file_crash_card(hive, subject, body)
+                return 1
+            try:
+                restart(install, profile, repo, crashed=pid)
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                failure = error
+                print(f"camp-restart: restart after a crash: {error}", flush=True)
+                continue
+        notify("Poke Camp crashed and was restarted",
+               f"Camp main pid {pid} ended with no camp-quit row in log.jsonl. "
+               "Look at coredumpctl and the journal for that pid.",
+               "normal")
+        return 0
+
+
 def main():
-    if len(sys.argv) != 1:
-        print("usage: camp-restart", file=sys.stderr)
+    guard = sys.argv[1:2] == ["--after-crash"] and len(sys.argv) == 4 and all(a.isdecimal() for a in sys.argv[2:])
+    if len(sys.argv) != 1 and not guard:
+        print("usage: camp-restart [--after-crash PID LOG_OFFSET]", file=sys.stderr)
         return 2
     home = Path.home()
     install = home / ".local" / "share" / "pokecamp"
     profile = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / "munder-difflin"
     repo = Path(__file__).resolve().parent.parent
+    if guard:
+        global PROBE_TIMEOUT_SEC
+        PROBE_TIMEOUT_SEC = CRASH_PROBE_TIMEOUT_SEC  # the machine may still be thrashing from what killed Camp
+        os.closerange(3, os.sysconf("SC_OPEN_MAX"))  # Electron leaks fds on the AppImage mount
+        return after_crash(int(sys.argv[2]), int(sys.argv[3]), install, profile, repo)
     try:
         with (install / ".external-restart.lock").open("a") as recovery_lock:
             fcntl.flock(recovery_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

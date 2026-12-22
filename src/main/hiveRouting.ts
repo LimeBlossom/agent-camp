@@ -16,6 +16,8 @@ import { RESTART_CAMP_ACT } from './campRestart';
 import { FRICTION_ACT, FRICTION_HANDLED_ACT, TOOL_GATE_ACT } from './friction';
 import { REVIEW_VERDICTS_ACT, judgedFindingIds, mergesOf } from './reviewVerdicts';
 import { RUN_CREDITS_CARD_ACT } from '../shared/creditsCardRun';
+import { VAULT_PASS_ACT } from './vaultPass';
+import { VISUAL_VERDICT_ACT } from './visualVerdict';
 import { type RelatedNotice, noteRelatedChanges } from '../shared/cardRelations';
 import { type StartWork, startPromptText, tasksOf } from '../shared/dormantWake';
 import type { TasksReply } from '../shared/tasksFeed';
@@ -29,7 +31,7 @@ import { estimateCostUsd } from './pricing';
 import { hiveScratchRoot, migrateRegistryWorkerCwds } from './workspacePaths';
 import { isAgentConfigAct } from '../shared/modelBalance';
 import { isBossMailAlias, isBossMailTarget } from './bossMail';
-import { bossLaneTarget, classifyBossMail, isBossMailKind } from '../shared/bossLane';
+import { bossLaneTarget, classifyBossMail, doneHandledByHarness, isBossMailKind } from '../shared/bossLane';
 import { isShutdownOrder, isWrapUpAck } from './closingTime';
 import { isTaskAct, joinNote } from './taskPatch';
 import { join } from 'node:path';
@@ -51,6 +53,7 @@ import { computeWaitingOn } from '../shared/waitingOn';
 import { settleHandoff, sharedClaimIds } from '../shared/settleHandoff';
 import type { ReviewPassed } from './reviewPassedMerge';
 import { refuseDoneWithoutSymptomCheck } from './symptomHold';
+import { noRepoCard } from './noRepoCard';
 
 
 
@@ -155,7 +158,7 @@ export function refreshTaskViews(this: HiveManager, force = false): void {
     this.logCardSwitch(id, tasks);
     const body = renderTaskView({ tasks, agentId: id, isBoss: !!a.isGod || !!a.isDispatcher, tasksPath: join(root, 'tasks.json'), judged });
     const views: Array<[string, string]> = [[join(dir, 'my-tasks.md'), body]];
-    if (a.isGod) views.push([join(dir, 'boss-tasks.md'), renderBossDecisionView({ tasks, tasksPath: join(root, 'tasks.json') })]);
+    if (a.isGod) views.push([join(dir, 'boss-tasks.md'), renderBossDecisionView({ tasks, tasksPath: join(root, 'tasks.json'), judged })]);
     for (const [path, text] of views) {
       try {
         if (this.store.exists(path) && this.store.readText(path) === text) continue;
@@ -305,9 +308,12 @@ export function routeMessage(this: HiveManager, msg: HiveMessage, meta?: { doneA
   // A digest stays a no-wake line at Pikachu; Pikachu's own mail to an alias is still self-filtered below.
   const bossBound = msg.to !== 'broadcast' && isBossMailTarget(msg.to, godId) && msg.from !== godId;
   const digestAtBoss = bossBound && this.digestForBoss(msg);
-  const lane = bossBound && !digestAtBoss
-    ? classifyBossMail({ ...msg, fromAgent: Object.prototype.hasOwnProperty.call(reg.agents, msg.from) })
-    : 'decider';
+  // Card 795: a done on a card the harness took over (done-auto-block plus a handed-off wait) wakes nobody.
+  const fromAgent = Object.prototype.hasOwnProperty.call(reg.agents, msg.from);
+  const handedOff = bossBound && !digestAtBoss && fromAgent && doneTakenOverByHarness.call(this, msg);
+  const route = bossBound && !digestAtBoss ? classifyBossMail({ ...msg, fromAgent, handedOff }) : 'decider';
+  const handledByHarness = route === 'handled';
+  const lane = route === 'handled' ? 'decider' : route;
   const bossTarget = bossLaneTarget(lane, godId, this.dispatcherId());
   const resolveTo = (to: string): string => (bossBound ? bossTarget : isBossMailAlias(to) ? godId : to);
   const live = this.liveAgentSource?.();
@@ -317,7 +323,13 @@ export function routeMessage(this: HiveManager, msg: HiveMessage, meta?: { doneA
     // below serves them a terminal work order. See selectBroadcastTargets.
     ? selectBroadcastTargets(reg.agents, msg.from, live ? new Set(live) : null, msg.includeDormant === true)
     // Never deliver to self — guards a god → "human" message looping back to god.
-    : [resolveTo(msg.to)].filter((t) => t !== msg.from);
+    : handledByHarness ? [] : [resolveTo(msg.to)].filter((t) => t !== msg.from);
+  if (handledByHarness) {
+    const summary = oneLine(msg.body ?? '', BOSS_DIGEST_BODY_CHARS);
+    this.appendLog({ kind: 'done-handled-by-harness', from: msg.from, cardId: msg.cardId, id: msg.id, summary });
+    // Card 795: the reviewer and the later close read the worker's summary from the card notes, since no one is woken.
+    try { this.appendCardNote(msg.cardId as string, `done from ${msg.from} (handled by harness, no wake): ${summary}`); } catch { /* the log row keeps the summary */ }
+  }
   // Targets that actually took delivery. The log below reports these instead of
   // intent, so a bounced or dropped message can never read as delivered.
   const delivered: string[] = [];
@@ -417,6 +429,18 @@ export function routeMessage(this: HiveManager, msg: HiveMessage, meta?: { doneA
 }
 
 
+
+/** Card 795: the card behind a worker's done is auto-blocked and handed off (see doneHandledByHarness). */
+function doneTakenOverByHarness(this: HiveManager, msg: HiveMessage): boolean {
+  if (msg.act !== 'done' || !msg.cardId) return false;
+  // A merge held on Lime's approval is a Boss decision: the done still reaches god.
+  if (this.lastApprovalHeld) return false;
+  try {
+    const tasks = (this.readLedger() ?? []) as HiveTask[];
+    const card = tasks.find((t) => t?.id === msg.cardId);
+    return !!card && doneHandledByHarness(msg, card, computeWaitingOn(card as never, tasks as never).length);
+  } catch { return false; }
+}
 
 /** Card 2396: mail the Boss reads as a digest line rather than wakes for: Camp marked it digest, or a
  *  worker's done lands on a card the harness already closed or whose close waits on the worker's own
@@ -717,6 +741,18 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
           routed++;
           continue;
         }
+        if ((partial.act as string | undefined) === VAULT_PASS_ACT) {
+          this.applyVaultPassMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
+          this.store.rename(full, join(outbox, '.sent', f));
+          routed++;
+          continue;
+        }
+        if ((partial.act as string | undefined) === VISUAL_VERDICT_ACT) {
+          this.applyVisualVerdictMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
+          this.store.rename(full, join(outbox, '.sent', f));
+          routed++;
+          continue;
+        }
         if ((partial.act as string | undefined) === CLEAR_PIN_ACT) {
           this.applyClearPinMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
           this.store.rename(full, join(outbox, '.sent', f));
@@ -858,7 +894,22 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     let routedCard = reviewCandidate;
     // Card 1485: a small diff, measured now, takes the small-lane path with no review card.
     if (evidence) this.revokeOrphanSizeSkip(full, reviewCandidate?.id, msg, writtenAtMs);
-    if (reviewCandidate) {
+    // Card 435: a visual-judgment gate with no merge-worthy diff closes on its verdict, with no review card.
+    if (reviewCandidate && !evidence) {
+      const verdict = this.verdictOnlyStep(reviewCandidate, msg, writtenAtMs);
+      if (verdict === 'pending') { noteOutboxSkip(this, full, msg.from, 'verdict-only-pending'); continue; }
+      if (verdict === 'verdict-only') {
+        // Nothing to merge: close on the done with merge:false so the merge path skips and no scratch file lands.
+        this.patchTask(reviewCandidate.id, { merge: false } as Partial<Omit<HiveTask, 'id'>>);
+        routedCard = undefined;
+      }
+    }
+    // A no-repo done (finish_card marks it, from a non-git scratch dir) on a card with no project or branch closes with merge:false; an untyped code card's done still goes to review.
+    if (reviewCandidate && routedCard && (partial as { noRepo?: unknown }).noRepo === true && noRepoCard(reviewCandidate)) {
+      this.patchTask(reviewCandidate.id, { merge: false } as Partial<Omit<HiveTask, 'id'>>);
+      routedCard = undefined;
+    }
+    if (reviewCandidate && routedCard) {
       const size = this.sizeSkipStep(reviewCandidate, msg, full, writtenAtMs, !!evidence);
       if (size === 'pending') { noteOutboxSkip(this, full, msg.from, 'size-pending'); continue; }
       if (size === 'skip') routedCard = undefined;

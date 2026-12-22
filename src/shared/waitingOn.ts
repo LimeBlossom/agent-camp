@@ -325,14 +325,15 @@ export interface WorkerWaitRelease { id: string; note: string }
 /** The worker waits that end now: every restart wait at a Camp start, a date wait once `now` reaches it, a
  *  card wait once the named card is done or gone, and an engine wait once `engineTurns` (epoch ms of each
  *  engine's latest turn Camp read) passes the park. Done cards are skipped; their wait no longer matters. */
-export function releaseWorkerWaitsPlan(allTasks: readonly unknown[], opts: { now: string; appStart?: boolean; engineTurns?: EngineTurns }): WorkerWaitRelease[] {
+export function releaseWorkerWaitsPlan(allTasks: readonly unknown[], opts: { now: string; appStart?: boolean; engineTurns?: EngineTurns; runHeld?: ReadonlySet<string> }): WorkerWaitRelease[] {
   const cards = allTasks.filter(isRaw);
   const nowMs = Date.parse(opts.now);
   const out: WorkerWaitRelease[] = [];
   for (const c of cards) {
     const w = workerWaitOf(c);
     if (!w || c.status === 'done' || typeof c.id !== 'string') continue;
-    if (w.kind === 'restart' && opts.appStart) out.push({ id: c.id, note: `park released: Camp restarted, which this card waited on${hasText(w.why) ? ` (${w.why})` : ''}.` });
+    // Card 564: a restart park whose Unity run is still in flight stays; the run's result ends it.
+    if (w.kind === 'restart' && opts.appStart && !opts.runHeld?.has(c.id)) out.push({ id: c.id, note: `park released: Camp restarted, which this card waited on${hasText(w.why) ? ` (${w.why})` : ''}.` });
     if (w.kind === 'date' && Number.isFinite(nowMs) && nowMs >= Date.parse(w.until)) out.push({ id: c.id, note: `park released: the date it waited on (${w.until}) has passed.` });
     if (w.kind === 'card' && !cardOpen(w.id, cards)) out.push({ id: c.id, note: `park released: card ${w.id}, which this card waited on, is done.` });
     const turn = w.kind === 'engine' ? opts.engineTurns?.[w.engine] : undefined;

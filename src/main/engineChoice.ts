@@ -31,7 +31,7 @@ export const DEFAULT_ENGINES: Record<EngineId, Engine> = {
   // Headless Agent SDK wake runner billed only to the Console key (agentSdkWorker.ts). Opt-in: it is
   // never in PROMPT_ENGINE_ORDER or a default list, only picked when a request/agent names it, and it
   // has no subscription meter (CreditsLedger bounds it), so engineFor() never maps a CLI to it.
-  'agent-sdk': { id: 'agent-sdk', provider: 'claude', model: 'claude-sonnet-5-5', description: 'Agent SDK on promo/API credits (CAMP_CONSOLE_KEY only)' }
+  'agent-sdk': { id: 'agent-sdk', provider: 'claude', model: 'claude-sonnet-5-6', description: 'Agent SDK on promo/API credits (CAMP_CONSOLE_KEY only)' }
 };
 
 export const ENGINES = DEFAULT_ENGINES;

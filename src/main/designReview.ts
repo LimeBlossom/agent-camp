@@ -4,6 +4,7 @@
  * on a clean review, or sends the step back to the worker on a blocking finding. No Boss turn on either path.
  */
 import { spawnSync } from 'node:child_process';
+import { ROOT_CAUSE_STEP_TITLE } from './bugOrigin';
 import { parseReview } from './mergeReview';
 import { NO_REVIEW_ENGINE } from './subscriptionReview';
 import { branchChangedFiles } from './approvedMerge';
@@ -59,13 +60,81 @@ function testsStepPast(c: Raw): boolean {
 }
 const FINDINGS_SHOWN = 10;
 
+/** Card 471: a Boss split writes "OUT OF SCOPE (moved to follow-up card X)" in the brief and lists the moved items under it. */
+const OUT_OF_SCOPE_HEADER = /OUT OF SCOPE[^\n]*?\bcard\b([^\n]*)/i;
+const OUT_OF_SCOPE_BODY_CAP = 40;
+const MATCH_WORD_MIN_CHARS = 5;
+const MATCH_WORDS_NEEDED = 3;
+
+const wordsOf = (t: string): Set<string> => new Set((t.toLowerCase().match(/[a-z0-9]+/g) ?? []).filter((w) => w.length >= MATCH_WORD_MIN_CHARS));
+
+/** Comma-separated items on one line, splitting only outside parentheses; the closing full stop is dropped. */
+function splitTopLevel(s: string): string[] {
+  const out: string[] = [];
+  let depth = 0, cur = '';
+  for (const ch of s.trim().replace(/\.$/, '')) {
+    if (ch === '(') depth++;
+    if (ch === ')') depth = Math.max(0, depth - 1);
+    if (ch === ',' && depth === 0) { out.push(cur.trim()); cur = ''; } else cur += ch;
+  }
+  out.push(cur.trim());
+  return out.filter(Boolean);
+}
+
+/** The items the brief moved to an existing card: the lines under an OUT OF SCOPE header naming a card that exists
+ *  (by id, or a number that ends one of the card's related ids). [] when there is no such section or card. */
+export function outOfScopeItems(brief: string, exists: (token: string) => boolean): { card: string; items: string[] } | undefined {
+  const lines = brief.split('\n');
+  const at = lines.findIndex((l) => OUT_OF_SCOPE_HEADER.test(l));
+  if (at < 0) return undefined;
+  const rest = OUT_OF_SCOPE_HEADER.exec(lines[at])?.[1] ?? '';
+  const colon = rest.indexOf(':');
+  const named = (colon < 0 ? rest : rest.slice(0, colon)).match(/[A-Za-z0-9][\w-]*/g) ?? [];
+  const card = named.find((t) => /\d/.test(t) && exists(t));
+  if (!card) return undefined;
+  const items: string[] = colon < 0 ? [] : splitTopLevel(rest.slice(colon + 1)).slice(0, OUT_OF_SCOPE_BODY_CAP);
+  if (items.length) return { card, items };
+  for (let i = at + 1; i < lines.length && items.length < OUT_OF_SCOPE_BODY_CAP; i++) {
+    const l = lines[i].trim();
+    if (/^#/.test(l)) break;
+    if (!l) { if (items.length && !/^\s*([-*]|\d+[.)])\s/.test(lines[i + 1] ?? '')) break; continue; }
+    if (items.length && !/^([-*]|\d+[.)])\s/.test(l) && !/^\s/.test(lines[i])) break;
+    items.push(l.replace(/^([-*]|\d+[.)])\s+/, ''));
+  }
+  return items.length ? { card, items } : undefined;
+}
+
+/** Whether a finding restates one of the moved items: it shares enough long words with an item. */
+export function movedOut(finding: string, items: readonly string[]): boolean {
+  const f = wordsOf(finding);
+  return items.some((item) => {
+    const w = wordsOf(item);
+    if (w.size < MATCH_WORDS_NEEDED) return false; // a short item is too vague to match safely: drop nothing
+    let shared = 0;
+    for (const x of w) if (f.has(x)) shared++;
+    return shared >= MATCH_WORDS_NEEDED;
+  });
+}
+
 const tableOf = (rows: readonly DesignRow[]): string =>
   ['| State | Path | Test |', '|---|---|---|', ...rows.map((r) => `| ${r.state} | ${r.path} | ${r.test} |`)].join('\n');
 
-export function designReviewPrompt(cardId: string, brief: string, rows: readonly DesignRow[], prior: { round?: number; priorFindings?: readonly string[]; priorRows?: readonly DesignRow[] } = {}): string {
+/** Card 601: extra rules for the root cause step of a card that fixes a red or flaky test. */
+export { ROOT_CAUSE_STEP_TITLE };
+const ROOT_CAUSE_RULES: readonly string[] = [
+  '',
+  'Card 615: the table also has an origin row (State starts with "origin"). Its Path is the full sha of the commit on the target that introduced the cause, or "pre-existing/unknown: <reason>" when no commit did. Block a table with no origin row, or whose origin commit does not plausibly introduce the cause named in the other rows.',
+  'This is the root cause step of a card that fixes a red or flaky test. Each row names a failing test, its cause, the cause class (test-only | product design | environment) and the class-level fix.',
+  'A row whose cause class is "product design" (a shared mutable global, hidden input, order or time coupling, an ambient singleton) is blocking when its fix is only a test-only reset or retry, a wider tolerance or a longer wait around that cause: give it scope "fix", never "outside", with the scenario (the next test or caller that hits the same design cause goes red again). It passes when the fix changes the design, or when the row names a follow-up card (filed with fileFollowUp) that carries the design change; a design cause carried by a follow-up is scope "outside" and goes to that card.',
+  'A row whose cause class is test-only or environment is not blocked for its test-side fix; do not block it for lacking a design change.',
+];
+
+export function designReviewPrompt(cardId: string, brief: string, rows: readonly DesignRow[], prior: { round?: number; priorFindings?: readonly string[]; priorRows?: readonly DesignRow[]; moved?: { card: string; items: readonly string[] }; rootCause?: boolean } = {}): string {
   const round = prior.round ?? 1;
+  const carried = (prior.priorFindings ?? []).filter((f) => !prior.moved || !movedOut(f, prior.moved.items));
+  const movedNote = prior.moved ? ['', `Already moved to card ${prior.moved.card} by the Boss (out of scope here; never a finding, drop it if you see it):`, ...prior.moved.items.map((t) => `- ${t}`)] : [];
   const previous = round > 1 ? [
-    '', `Previous round's findings:`, ...(prior.priorFindings ?? []).map((f, i) => `${i + 1}. ${f}`),
+    ...movedNote, '', `Previous round's findings:`, ...carried.map((f, i) => `${i + 1}. ${f}`),
     '', `Previous round's table:`, tableOf(prior.priorRows ?? []),
   ] : [];
   return [
@@ -74,6 +143,7 @@ export function designReviewPrompt(cardId: string, brief: string, rows: readonly
     `Every blocking finding needs a "scenario" field: the concrete state or order of events, and the wrong outcome the planned design gives in it (a card left stuck, mail or a merge lost, a stale value trusted, a broken path whose test still passes). A finding you cannot give that scenario for is a nit: leave it out. Camp drops a blocking finding with no scenario.`,
     'Not findings: wording, naming, table formatting, a row that looks cut off in the brief (the Table below is the one under review), asking for one test per status or per interleaving when one named test already exercises the path, and rows that are fine. The working directory may hold no code; judge the table and the brief.',
     `Give every finding a "scope" field: "fix" for a gap on a path the fix changes that the previous round's table already had (or any gap in round 1 that is not outside); "new" for a gap on a row or path the previous round's table did not have; "outside" for a path the card's fix does not change. Outside findings, and new ones after round ${DESIGN_NEW_SCOPE_LAST_ROUND}, go to a follow-up card instead of back to the worker.`,
+    ...(prior.rootCause ? ROOT_CAUSE_RULES : []),
     '', 'Table:', tableOf(rows), ...previous, '', 'Card brief:', withoutDesignTables(brief, BRIEF_TABLE_MARKER).slice(0, BRIEF_CAP_CHARS),
   ].join('\n');
 }
@@ -95,7 +165,10 @@ export function createDesignReview(deps: DesignReviewDeps) {
     const brief = typeof c.brief === 'string' ? c.brief : '';
     let out: { ok: boolean; stdout: string } | undefined;
     let error = '';
-    try { out = await deps.runReview({ cardId, prompt: designReviewPrompt(cardId, brief, dr.rows, dr), brief, rows: dr.rows }); }
+    const related = Array.isArray(c.related) ? c.related.filter((x): x is string => typeof x === 'string') : [];
+    const titled = (id: string, t: string): boolean => String(deps.card(id)?.title ?? '').toLowerCase().startsWith(`${t.toLowerCase()}:`);
+    const moved = outOfScopeItems(brief, (t) => !!deps.card(t) || related.some((id) => id === t || id.endsWith(`-${t}`) || titled(id, t)));
+    try { out = await deps.runReview({ cardId, prompt: designReviewPrompt(cardId, brief, dr.rows, { ...dr, moved, rootCause: String(cardSteps(c)[dr.step - 1]?.title ?? '').toLowerCase() === ROOT_CAUSE_STEP_TITLE }), brief, rows: dr.rows }); }
     catch (e) { error = (e as Error)?.message ?? String(e); }
     const at = new Date(deps.now()).toISOString();
     const cur = deps.card(cardId);
@@ -134,7 +207,10 @@ export function createDesignReview(deps: DesignReviewDeps) {
     const round = dr.round ?? 1;
     // The no-nitpick bar: a blocking finding that names no failing scenario sends nothing back.
     const nits = parsed.items.filter((i) => i.severity === 'blocking' && !i.scenario && !i.malformed).length;
-    const blockingItems = parsed.items.filter((i) => i.severity === 'blocking' && (i.scenario || i.malformed));
+    const allBlocking = parsed.items.filter((i) => i.severity === 'blocking' && (i.scenario || i.malformed));
+    // Card 471: a finding the Boss moved to an existing card is not this card's to block on.
+    const blockingItems = moved ? allBlocking.filter((i) => !movedOut(i.text, moved.items)) : allBlocking;
+    if (blockingItems.length < allBlocking.length) deps.ledger({ kind: 'design-review-moved-out', card: cardId, to: moved?.card, dropped: allBlocking.length - blockingItems.length });
     const deferred = (i: { scope?: string }) => i.scope === 'outside' || (i.scope === 'new' && round > DESIGN_NEW_SCOPE_LAST_ROUND);
     const blocking = blockingItems.filter((i) => !deferred(i)).map((i) => i.text);
     const shown = blockingItems.filter((i) => !deferred(i)).map((i) => (i.scenario ? `${i.text} (scenario: ${i.scenario})` : i.text));
@@ -224,18 +300,36 @@ export function createDesignReview(deps: DesignReviewDeps) {
 
 export type DesignReview = ReturnType<typeof createDesignReview>;
 
-const TEST_FILE = /(^|\/)(test|tests|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
-const TEST_TITLE = /\b(?:test|it|describe)(?:\.\w+)?\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
+const JS_TEST_FILE = /(^|\/)(test|tests|__tests__)\/|\.(test|spec)\.[cm]?[jt]sx?$/;
+const JS_TEST_TITLE = /\b(?:test|it|describe)(?:\.\w+)?\s*\(\s*(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
+// xUnit/NUnit/Unity Test Framework: a test is a method under a test attribute, its title is "Class.Method".
+const CS_TEST_FILE = /(^|\/)[^/]*Tests?(\/.*)?\/[^/]+\.cs$|Tests?\.cs$/;
+const CS_CLASS = /\bclass\s+(\w+)/g;
+const CS_TEST_METHOD = /\[\s*(?:Fact|Theory|Test|TestCase|TestCaseSource|UnityTest)\b[^\]]*\](?:\s*\[[^\]]*\])*\s*(?:(?:public|private|internal|protected|static|async|override|virtual)\s+)*[\w.<>,\s\[\]?]+?\s+(\w+)\s*\(/g;
+
+/** The test titles a test file declares; [] for a file that is not a test file. */
+export function testTitlesIn(path: string, source: string): string[] {
+  if (/\.cs$/.test(path)) {
+    if (!CS_TEST_FILE.test(path)) return [];
+    const classes = [...source.matchAll(CS_CLASS)].map((m) => ({ name: m[1], at: m.index ?? 0 }));
+    return [...source.matchAll(CS_TEST_METHOD)].map((m) => {
+      const owner = classes.filter((c) => c.at < (m.index ?? 0)).pop();
+      return owner ? `${owner.name}.${m[1]}` : m[1];
+    });
+  }
+  if (!JS_TEST_FILE.test(path)) return [];
+  return [...source.matchAll(JS_TEST_TITLE)].map((m) => m[2]);
+}
 
 /** The test titles in the test files the branch changes, read at `head`; undefined when git cannot say. */
 export function branchTestTitles(worktree: string, branch: string, head: string): string[] | undefined {
   let files: string[];
   try { files = branchChangedFiles(worktree, branch, head); } catch { return undefined; }
   const titles: string[] = [];
-  for (const f of files.filter((p) => TEST_FILE.test(p))) {
+  for (const f of files.filter((p) => JS_TEST_FILE.test(p) || CS_TEST_FILE.test(p))) {
     const r = spawnSync('git', ['show', `${head}:${f}`], { cwd: worktree, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
     if (r.status !== 0) continue; // deleted at head
-    for (const m of r.stdout.matchAll(TEST_TITLE)) titles.push(m[2]);
+    titles.push(...testTitlesIn(f, r.stdout));
   }
   return titles;
 }

@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { readFile, stat } from 'node:fs/promises';
 import { join } from 'node:path';
 import { formatLeftovers, scanLeftovers, triageLeftovers, type ScanRoot } from './leftovers';
 import { SCRATCH_SCAN_DEPTH, formatReclaim, runReclaim, runScratchHolding, vaultCitedScratchPaths } from './scratchReclaim';
+import { sweepTmpWorktrees } from './tmpWorktreeSweep';
+import { obsidianVaults } from './workspacePaths';
 import { formatStrayFiles, scanStrayFiles } from './strayFiles';
 
 // The hourly ops standup's scan: leftover worktrees, the vault's scratch citations, scratch
@@ -44,17 +45,18 @@ export async function scanForStandup(input: StandupScanInput, log: (row: LogRow)
       const nowMs = Date.now();
       let cited: string[] | null = null;
       let skipped: string | null = null;
-      try { cited = vaultCitedScratchPaths(registered.filter((r) => existsSync(join(r, '.obsidian'))), scratch, agentIds); } catch (e) {
+      try { cited = vaultCitedScratchPaths(obsidianVaults(registered), scratch, agentIds); } catch (e) {
         skipped = `Scratch clean-up skipped: the vault could not be read for cited paths (${String((e as Error).message ?? e)}).`;
       }
       const reclaim = cited && await runReclaim(list, { scratchRoot: scratch, agents, tasks, cited, dryRun: false, nowMs, log });
       const holding = cited && await runScratchHolding({ scratchRoot: scratch, agentIds, agents, tasks, cited, dryRun: false, nowMs, log });
-      const removed = new Set(reclaim?.removed.map((r) => r.path));
+      const removed = new Set([...(reclaim?.removed ?? []), ...(reclaim?.archived ?? [])].map((r) => r.path));
       const rest = list.filter((l) => !removed.has(l.path));
       safeLeftovers = triageLeftovers(rest, nowMs).safe.length;
       return { head: [skipped, formatReclaim(reclaim, holding, home)].filter(Boolean).join('\n\n') || null, tail: formatLeftovers(rest, home) };
     })
     .catch((e) => { console.error('[standup] leftover scan', e); return null; });
+  try { sweepTmpWorktrees({ log }); } catch (e) { console.error('[standup] tmp worktree sweep', e); }
   const baselineFile = join(hiveRoot, STRAY_BASELINE_FILE);
   const strays = scanStrayFiles(input.strayDirs, baselineFile, agentNames)
     .then((list) => formatStrayFiles(list, baselineFile))

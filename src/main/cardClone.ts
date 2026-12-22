@@ -67,6 +67,8 @@ export class CardContextError extends Error {}
 /** A git run: `out` on success, git's own stderr (verbatim, trimmed) on failure. Only the exit
  *  code decides: a warning on stderr (an ambiguous ref name) is not a failure. */
 export async function gitRun(cwd: string, args: string[], timeout = CLONE_TIMEOUT_MS, maxBytes = MAX_OUTPUT_BYTES): Promise<{ out: string; err: string; truncated?: boolean } | { out: null; err: string; killed?: boolean }> {
+  // A missing cwd makes spawn report ENOENT for the git binary; say which directory is gone.
+  if (!existsSync(cwd)) return { out: null, err: `directory ${cwd} does not exist` };
   try {
     // LC_ALL=C keeps git's stderr in English, so TRANSIENT_ADD_FAILURE reads it in any locale.
     const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' };
@@ -554,7 +556,7 @@ export async function recycleFolder(o: CloneRequest, list: string, repoTop: stri
   }
 }
 
-async function placeCardClone(o: CloneRequest): Promise<{ cwd: string; created?: boolean; parked?: ParkedWork; rescued?: RescuedWork; warnings?: string[] } | CloneRefusal> {
+async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd: string; created?: boolean; parked?: ParkedWork; rescued?: RescuedWork; warnings?: string[] } | CloneRefusal> {
   const repoCommon = await git(o.repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   if (!repoCommon) return { error: `${o.repo} is not a git repo` };
   const same = async (d: string): Promise<boolean> => (await commonDir(d)) === real(repoCommon);
@@ -686,6 +688,11 @@ async function placeCardClone(o: CloneRequest): Promise<{ cwd: string; created?:
     // and tree are the target's own, so nothing is lost.
     const force = finishing ? ['--discard-changes'] : [];
     const sw = await gitRun(o.dir, has ? ['switch', ...force, o.branch] : ['switch', ...force, '--no-track', '-c', o.branch, start]);
+    if (sw.out === null && !vanished && !existsSync(o.dir)) {
+      // The worktree vanished mid-call (scratch cleanup, a racing delete): drop its stale registration and place it afresh once.
+      await git(o.repo, ['worktree', 'prune']);
+      return placeCardClone(o, true);
+    }
     if (sw.out === null) {
       const state = n > 0 && !finishing ? ` (${n} uncommitted files parked: no)` : '';
       return { error: withGit(`could not switch ${o.dir} to ${o.branch} off ${has ? o.branch : start}${state}`, sw.err) };

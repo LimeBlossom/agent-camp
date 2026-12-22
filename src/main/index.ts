@@ -2,6 +2,7 @@
 // (windows, menu, desktop mode, snip, updater, main-local IPC) and the hive backend runs in the camp-hive
 // utilityProcess (hiveHost.ts), so a blocking hive timer never stalls the UI. In-process mode (config hiveInProcess
 // or CAMP_HIVE_IN_PROCESS=1) runs the load-time steps of the main* modules here, as before the split (card 4500).
+import './campTmpRoot';
 import { readConfig } from './config';
 import { installMainShell } from './mainShell';
 import { installMainLocalIpc, setRosterSource } from './mainLocalIpc';

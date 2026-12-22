@@ -11,7 +11,7 @@ const CAMP_TMP_PREFIX = /^(md-|camp-|proj-|hive-|rv-)/;
 /** Entries the tools around a test make in whatever TMPDIR they are given, which no test owns: Node's compile cache,
  *  Chrome/Electron profile folders, the Claude harness, and Camp's own shared lease and preflight roots, the load-ts transpile cache fallback (their
  *  contents are bounded by their own pruning, and they go with the per-run folder). */
-const TOOL_NOISE = /^(node-compile-cache|claude-\d+|\.?com\.google\.Chrome\..*|\.org\.chromium\..*|camp-deps-leases|camp-preflight|md-load-ts-(?:\d+|u))$/;
+const TOOL_NOISE = /^(node-compile-cache|claude-\d+|\.?com\.google\.Chrome\..*|\.org\.chromium\..*|camp-deps-leases|camp-preflight|md-load-ts-(?:\d+|u))(?:-\d+)?$/;
 
 export interface SuiteTmp {
   /** The per-run TMPDIR for the suite's processes. */

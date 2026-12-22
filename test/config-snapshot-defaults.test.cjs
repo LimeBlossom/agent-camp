@@ -160,14 +160,14 @@ test('work step (2): readConfig and onConfigWritten still provide the full confi
     assert.equal(listenerSeen.notifications, true);
     assert.equal(listenerSeen.harnessMergeCleanup, true);
     assert.equal(listenerSeen.autoMode, true);
-    assert.equal(listenerSeen.godModel, 'claude-opus-5-5');
+    assert.equal(listenerSeen.godModel, 'claude-opus-5-6');
 
     // readConfig returns full shape with defaults
     const cfg = readConfig();
     assert.equal(cfg.notifications, true);
     assert.equal(cfg.harnessMergeCleanup, true);
     assert.equal(cfg.autoMode, true);
-    assert.equal(cfg.godModel, 'claude-opus-5-5');
+    assert.equal(cfg.godModel, 'claude-opus-5-6');
   } finally {
     off();
   }

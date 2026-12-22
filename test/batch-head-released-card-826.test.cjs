@@ -89,6 +89,15 @@ async function floor(t) {
   }));
   done('w1', 'c-head', 'w1/head');
   done('w2', 'c-side', 'w2/side');
+  // Both Camp slots sit behind a gate until both dones are queued, so the first job always sees its sibling when it
+  // picks its batch; otherwise the batch depends on which async eval finishes first.
+  let open; const gate = new Promise((r) => { open = r; });
+  hive.campSuiteQueue = gate;
+  f.release = async () => {
+    for (let i = 0; i < 200 && hive.campSuiteJobs.length < 2; i++) await hive.routeSettled();
+    assert.equal(hive.campSuiteJobs.length, 2, 'both dones queued behind the gate');
+    open();
+  };
   const logText = () => { try { return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8'); } catch { return ''; } };
   const rows = () => logText().split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } });
   const onTarget = (file) => spawnSync('git', ['-C', repo, 'cat-file', '-e', `${TARGET}:${file}`]).status === 0;
@@ -97,12 +106,22 @@ async function floor(t) {
 
 async function drain(f, until, ms = 30_000) {
   const end = Date.now() + ms;
+  await f.release();
   while (Date.now() < end && !until()) {
-    f.hive.routeOnce();
-    await f.hive.campSuiteQueue;
-    await sleep(50);
+    // Settle the async routing work (ff evals, git reads, typechecks) and the suite queue each pass, so both dones
+    // reach one batch regardless of load; a bare routeOnce plus a queue snapshot left that to timing.
+    let last;
+    do {
+      last = f.hive.campSuiteQueue;
+      await last;
+      await f.hive.routeSettled();
+    } while (last !== f.hive.campSuiteQueue);
+    if (!until()) await sleep(50); // a poll interval between passes, not a wait for a race
   }
-  return until();
+  if (until()) return true;
+  // Say what the harness did instead of leaving a bare false assertion.
+  const trail = f.hive.logTail(120).filter((e) => /suite|merge|decline|rebase|requeue|card-move|held|refused|batch/.test(e.kind)).map((e) => e.kind);
+  assert.fail(`the suite did not reach the expected outcome in time; harness trail: ${JSON.stringify(trail)}`);
 }
 
 test('a released head of a green batch lands, and the other accepted done uses its cached verdict', async (t) => {
@@ -111,7 +130,10 @@ test('a released head of a green batch lands, and the other accepted done uses i
   const kinds = f.rows().filter((r) => /suite|merge|batch|declin|skip|refus/.test(String(r.kind))).map((r) => `${r.kind} ${r.branch ?? ''}`);
   assert.ok(landed, 'both dones landed: ' + JSON.stringify({ runs: f.runs, kinds }));
   assert.equal(f.runs.length, 1, 'one suite run for the batch: ' + JSON.stringify(f.runs));
-  assert.ok(f.rows().some((r) => r.kind === 'camp-batch-verdict-used' && r.branch === 'w2/side'), 'the side done used its cached verdict: ' + JSON.stringify(kinds));
+  // Whichever done queues first runs the suite and the other uses its cached verdict; which one that is depends on
+  // which async eval finishes first, so assert the verdict was used once, not by whom.
+  assert.deepEqual(f.runs, [['head.txt', 'side.txt']], 'the one run covered the head and the side: ' + JSON.stringify(kinds));
+  assert.equal(f.rows().filter((r) => r.kind === 'camp-batch-verdict-used').length, 1, 'the sibling done used the cached verdict: ' + JSON.stringify(kinds));
   assert.ok(!f.rows().some((r) => r.kind === 'camp-batch-verdict-missed'), 'no verdict missed: ' + JSON.stringify(kinds));
 });
 

@@ -39,7 +39,7 @@ export const RUN_CREDITS_CARD_TOOL: McpToolDefinition = {
     properties: {
       cardId: { type: 'string', description: 'Card id to run' },
       mode: { type: 'string', enum: [...CREDITS_CARD_MODES], description: 'readonly (default) or edit' },
-      model: { type: 'string', description: 'Anthropic model id (default claude-sonnet-5-5)' },
+      model: { type: 'string', description: 'Anthropic model id (default claude-sonnet-5-6)' },
       maxBudgetUsd: { type: 'number', description: 'Budget cap in USD (default 1.00)' },
       maxTurns: { type: 'number', description: 'Max Agent SDK turns (default 40)' },
       cwd: { type: 'string', description: 'Optional absolute working directory (worktree/scratch for edit mode)' }

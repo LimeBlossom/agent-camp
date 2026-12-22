@@ -18,7 +18,7 @@ import { sessionRoots, CodexResetCreditNotices, recentDateDirs } from './codexLi
 import { AgyRefusalStore } from './agyRefusals';
 import { readAgyRefusals } from './agyRefusalDb';
 import { NoProgressWatch, NO_PROGRESS_MS, BossStallGate, AgyTrustWatch, noProgressPendingWork, campHeldCardIds, SwitchHoldClock, type HoldReason, isQuotaHold, HOLD_LABELS } from './quotaWatch';
-import { StallLadder, type LadderNudge, createStallNudgeHandler } from './stallLadder';
+import { StallLadder, type LadderNudge, type QuietHold, createStallNudgeHandler } from './stallLadder';
 import { fleetHoldReason } from './fleetEngine';
 import { AgyRefusalTerminal } from './agyRefusalTerminal';
 import { hardStepEntry, hardStepEntryHasRoom } from './tierPick';
@@ -65,6 +65,7 @@ import { type AgentSpawnOptions, creditsOnlyEntry, creditsOnlyPinRefusal, jailPr
 import { agentJobManager, appendEngineLedger, cardDifficulty, cardStep, engineWindows, ensurePhoneServer, exhaustedEngines, forCardOf, nextOpenCard, phoneToken, phoneUrl, sessionCard, spawnModelArg } from './mainIpc';
 import { agentAtRest, closingTime, lastAgyModelOutput, logStallRung, nudgeStalled, runtimeCatalogSources } from './mainStall';
 import { bootResume } from './mainPool';
+import { waitForFreshStart } from './restartWait';
 import { liveModelOf, writeHandoff } from './mainLimits';
 import { isAgentSdkAgent, unityBroker } from './mainBrokers';
 
@@ -548,7 +549,7 @@ export function installEngine(): void {
       if (!ptyId) return true;
       const pid = ptyManager.list().find((p) => p.id === ptyId)?.pid;
       try { agentJobManager.markSessionEnded(id); } catch { /* best-effort */ }
-      ptyManager.kill(ptyId);
+      ptyManager.kill(ptyId, { caller: 'engine-switch', reason: 'engine switch parks the PTY' });
       teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:engine-switch', reason: 'engine switch parks the PTY' });
       if (typeof pid === 'number') {
         const deadline = Date.now() + KILL_GRACE_MS + 2_000;
@@ -564,15 +565,16 @@ export function installEngine(): void {
       if (!sameEntry(v.current, model)) modelSwitcher.restartOn(id, model);
       const a = limitRosterAgents().live.find((x) => x.id === id) ?? limitRosterAgents().dormant.find((x) => x.id === id);
       liveWebContents()?.send('hive:agentRestartDue', { agentId: id, cardId, isGod: !!a?.isGod });
-      const deadline = Date.now() + RESTART_WAKE_TIMEOUT_MS;
-      const since = Date.now();
-      while (Date.now() < deadline) {
-        if (ptyForAgent(id)) return true;
-        const refusal = spawnStallWatch.lastRefusal(id, since);
-        if (refusal) return { error: refusal };
-        await new Promise((r) => setTimeout(r, 500));
-      }
-      return { error: `no session appeared within ${RESTART_WAKE_TIMEOUT_MS / 1000}s and no spawn refusal was recorded; the wake may not have reached the floor` };
+      return waitForFreshStart({
+        now: () => Date.now(),
+        sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+        timeoutMs: RESTART_WAKE_TIMEOUT_MS,
+        pollMs: 500,
+        live: () => !!ptyForAgent(id),
+        refusal: (s) => spawnStallWatch.lastRefusal(id, s),
+        spawnedSince: (s) => spawnStallWatch.spawnedSince(id, s),
+        spawnInFlight: () => spawnStallWatch.spawnInFlight(id)
+      });
     },
     appendLog: (e) => hive.appendLog(e),
     noteCard: (cardId, note) => hive.appendCardNote(cardId, note)
@@ -714,6 +716,8 @@ export const idleStallNudged = new Map<string, string>();
 /** The last ladder nudge per agent, and the wait key the Boss was last told about, so a worker that answers with no work is not nudged every window. */
 export const ladderNudges = new Map<string, LadderNudge>();
 export const quietWaitTold = new Map<string, string>();
+/** Quiet-wait record per agent: card set, first-seen time, escalation sent (stallLadder.quietHoldStep). */
+export const quietHolds = new Map<string, QuietHold>();
 /** Card 2396: the Boss's stall notices, so a repeat within one stuck spell is logged, not mailed. */
 export let bossStallGate!: BossStallGate;
 export let agyTrustWatch!: AgyTrustWatch;

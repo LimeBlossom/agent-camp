@@ -29,6 +29,8 @@ const TOKENS = { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'worke
 const CLEAN = { ok: true, skipped: false, blocking: [], nonBlocking: [], findings: [] };
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// A stuck floor fails here; a loaded one never reaches it. The gate's per-file cap (120s) is the outer bound.
+const HANG_CEILING_MS = 90000;
 
 const git = (...args) => {
   const r = spawnSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' });
@@ -142,7 +144,7 @@ async function floor(t, opts = {}) {
     const head = (rc && rc.reviewOf && rc.reviewOf.head) || (branches[0] ? f.head() : undefined);
     return { card: ID, head, verdict: 'accept', fixes: [], escalate: false, coverage: [{ step: 1, evidence: 'file added' }], tokens: TOKENS, leftovers: [], ...extra };
   };
-  f.sendBack = () => ({ card: ID, head: f.accept().head, verdict: 'send_back', fixes: [{ where: 'file.txt:1', scenario: 'an empty file', expected: 'a guard' }], escalate: false, coverage: [], leftovers: [] });
+  f.sendBack = () => ({ card: ID, head: f.accept().head, verdict: 'send_back', fixes: [{ where: 'file.txt:1', scenario: 'an empty file', expected: 'a guard' }], escalate: false, coverage: [], tokens: TOKENS, leftovers: [] });
   f.report = (review) => {
     const rc = f.openReview() || f.reviewCards().slice(-1)[0];
     writeOut(REVIEWER, { to: 'boss', act: 'done', cardId: rc && rc.id, subject: 'review ' + ID + ' @' + String(review.head).slice(0, 7) + ': ' + review.verdict, body: 'typed review attached', review });
@@ -166,10 +168,17 @@ async function floor(t, opts = {}) {
   f.heldRows = async () => (await f.logs()).filter((r) => r.kind === 'review-held-unmerged');
   f.isDone = () => (f.card() || {}).status === 'done';
   f.closedNothing = () => f.isDone() && /nothing to merge/i.test(String((f.card() || {}).result));
-  f.until = async (cond, what, ms = 30000) => {
+  // Drives the floor to its outcome: each turn routes to the end (routeSettled awaits every in-flight git read, merge
+  // evaluation and typecheck) before the condition is read, so progress never waits on a clock. ms is a hang ceiling
+  // that only a stuck floor reaches, not a bound the floor must beat.
+  f.until = async (cond, what, ms = HANG_CEILING_MS) => {
     const end = Date.now() + ms;
-    let n = 0;
-    while (Date.now() < end && !(await cond())) { await sleep(50); if (++n % 10 === 0) { try { await f.hive.routeSettled(); } catch { /* keep polling */ } } }
+    for (;;) {
+      try { await f.hive.routeSettled(); } catch { /* keep driving */ }
+      if (await cond()) return;
+      if (Date.now() >= end) break;
+      await sleep(20);
+    }
     assert.ok(await cond(), 'timed out waiting for ' + what);
   };
   // Waits for the accept to land: the card closes, or a hold / a mail / a rebase request shows. Returns without
@@ -190,13 +199,13 @@ async function floor(t, opts = {}) {
     f.done(names);
     // Card 3523: a released card whose merge declines goes back to the pool with the decline in its notes, no mail.
     const pooledDecline = () => { const c = f.card() || {}; return c.status === 'todo' && !c.assignee && /declined/.test(String(c.notes)); };
-    await f.until(() => !!f.openReview() || f.bossText().length > 0 || f.isDone() || pooledDecline(), 'a review card, a Boss mail, a close or a pooled decline', 10000);
+    await f.until(() => !!f.openReview() || f.bossText().length > 0 || f.isDone() || pooledDecline(), 'a review card, a Boss mail, a close or a pooled decline');
     if (f.openReview()) f.report(f.accept());
     await f.settled();
   };
   f.driveToReview = async (names) => {
     f.done(names);
-    await f.until(() => !!f.openReview(), 'the review card', 10000);
+    await f.until(() => !!f.openReview(), 'the review card');
   };
   // Hold the accept's replay so the test can change the world between the accept and the replay (T8).
   f.holdReplay = () => { f.hive.replayReviewedDone = () => {}; };
@@ -225,7 +234,7 @@ async function accepted(t, opts = {}) {
   await f.driveToReview();
   f.holdReplay();
   f.report(f.accept());
-  await f.until(() => !!(f.card() || {}).reviewPassed, 'reviewPassed on the card after the accept (the review must open on the demake branch head)', 4000);
+  await f.until(() => !!(f.card() || {}).reviewPassed, 'reviewPassed on the card after the accept (the review must open on the demake branch head)');
   assert.equal(f.card().reviewPassed.head, f.reviewed);
   assert.equal(f.card().reviewPassed.target, f.base);
   return f;

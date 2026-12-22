@@ -16,8 +16,8 @@ test('a skipped done re-entering with evidence runs the card checks again and op
   assert.equal(f.reviewCards().length, 0);
 });
 
-test('an evidence re-entry after escalation, send-back, owed findings, review.by, reassignment, Lime approval or net higher opens a review card and logs review-skip-revoked and skippedDoneOf(card) is undefined', async (t) => {
-  for (const name of Object.keys(CHANGES)) {
+for (const name of Object.keys(CHANGES)) {
+  test(`an evidence re-entry after escalation, send-back, owed findings, review.by, reassignment, Lime approval or net higher opens a review card and logs review-skip-revoked and skippedDoneOf(card) is undefined (${name})`, async (t) => {
     const f = await floor(t);
     const release = f.holdSuite();
     const head = f.work(5);
@@ -28,8 +28,8 @@ test('an evidence re-entry after escalation, send-back, owed findings, review.by
     await f.waitFor(() => f.revokes().length > 0, name + ': review-skip-revoked');
     await f.waitFor(() => !!f.openReview(), name + ': the review card');
     assert.equal(f.skipped(), undefined, name);
-  }
-});
+  });
+}
 
 test('a merged skipped card whose skippedDone was lost to a restart opens a review card on its next done', async (t) => {
   const f = await floor(t);
@@ -81,11 +81,11 @@ test('a skipped done held for Lime approval opens a review card, logs review-ski
   assert.equal(f.skipped(), undefined);
 });
 
-test('a skipped done whose merge review is unavailable opens one review card, logs review-skip-revoked and leaves skippedDoneOf(card) undefined; a skipped done with non-blocking findings does the same', async (t) => {
-  const unavailable = { ok: false, infra: true, skipped: false, blocking: [], nonBlocking: [], findings: [] };
-  const nit = { id: 'nb#1', text: 'src/feature.txt:41 name the added lines' };
-  const nonBlocking = { ok: true, skipped: false, blocking: [], nonBlocking: [{ severity: 'non-blocking', text: nit.text }], findings: [nit] };
-  for (const [name, rev] of [['unavailable', unavailable], ['non-blocking', nonBlocking]]) {
+const unavailable = { ok: false, infra: true, skipped: false, blocking: [], nonBlocking: [], findings: [] };
+const nit = { id: 'nb#1', text: 'src/feature.txt:41 name the added lines' };
+const nonBlocking = { ok: true, skipped: false, blocking: [], nonBlocking: [{ severity: 'non-blocking', text: nit.text }], findings: [nit] };
+for (const [name, rev] of [['unavailable', unavailable], ['non-blocking', nonBlocking]]) {
+  test(`a skipped done whose merge review is unavailable opens one review card, logs review-skip-revoked and leaves skippedDoneOf(card) undefined; a skipped done with non-blocking findings does the same (${name})`, async (t) => {
     const f = await floor(t);
     f.state.rev = rev;
     f.work(5);
@@ -93,8 +93,8 @@ test('a skipped done whose merge review is unavailable opens one review card, lo
     await f.waitFor(() => f.revokes().length > 0 && !!f.openReview(), name + ': the revoke and review card');
     assert.equal(f.reviewCards().length, 1, name + ': one review card');
     assert.equal(f.skipped(), undefined, name);
-  }
-});
+  });
+}
 
 const RED = async () => ({ ok: false, reason: 'Full Camp suite found regressions', failing: ['test/ok.test.cjs: ok'], messages: [{ label: 'test/ok.test.cjs: ok', message: 'boom' }] });
 
@@ -202,14 +202,14 @@ test('a skipped card already closed before closeAfterMerge opens no review card,
   const a = await f.skipAt();
   f.patch({ status: 'done', result: 'closed by the Boss' });
   f.landElsewhere(a);
-  await f.flush();
+  await f.settle();
   assert.equal(f.reviewCards().length, 0);
   assert.equal(f.card().result, 'closed by the Boss');
   assert.equal(f.skipped(), undefined);
 });
 
-test('skip a 5-line done at head A, revoke it by a red gate (and again by a failed merge), land head A by another route, then closeAfterMerge does not close the card and a review card is open', async (t) => {
-  for (const [name, setup] of [['red gate', (f) => { f.state.suite = RED; }], ['failed merge', (f) => { f.state.rev = lockedRev(f); }]]) {
+for (const [name, setup] of [['red gate', (f) => { f.state.suite = RED; }], ['failed merge', (f) => { f.state.rev = lockedRev(f); }]]) {
+  test(`skip a 5-line done at head A, revoke it by a red gate (and again by a failed merge), land head A by another route, then closeAfterMerge does not close the card and a review card is open (${name})`, async (t) => {
     const f = await floor(t);
     setup(f);
     const a = f.work(5);
@@ -220,5 +220,5 @@ test('skip a 5-line done at head A, revoke it by a red gate (and again by a fail
     f.landElsewhere(a);
     await f.waitFor(() => !!f.openReview(), name + ': the review card');
     assert.notEqual(f.card().status, 'done', name);
-  }
-});
+  });
+}

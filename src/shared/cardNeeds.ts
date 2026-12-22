@@ -40,6 +40,9 @@ export function cardNeedsOf(tasks: readonly unknown[], agentId: string): CardNee
   return { needs: CARD_NEEDS.filter((n) => cards[n].length > 0), cards };
 }
 
+/** Where Claude in Chrome reaches the extension: the jail proxy allows it while a worker's needs:["chrome"] card is doing. */
+export const CHROME_NET_HOSTS = ['bridge.claudeusercontent.com'];
+
 /** The Claude launch for Chrome: Code Mode off (Claude in Chrome is unavailable inside it) and `--chrome`. The Boss always
  *  gets it; a worker only while it holds an open card tagged needs:["chrome"]. Others get nothing and keep Code Mode. */
 export function chromeLaunch(isBoss: boolean, cardNeedsChrome: boolean): { flag: boolean; env: Record<string, string> } {

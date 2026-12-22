@@ -55,7 +55,7 @@ test('a worker gets --strict-mcp-config and disallows Artifact and unused intera
   assert.equal(inj.args.includes('--chrome'), false, 'worker must not carry --chrome');
   const disIdx = inj.args.indexOf('--disallowed-tools');
   assert.ok(disIdx >= 0, 'worker must carry --disallowed-tools');
-  assert.equal(inj.args[disIdx + 1], 'Artifact,SendFeedback,AskUserQuestion,ScheduleWakeup,ReportFindings');
+  assert.equal(inj.args[disIdx + 1], 'Artifact,SendFeedback,AskUserQuestion,ScheduleWakeup,ReportFindings,Workflow,Agent');
 });
 
 test('the Boss carries --strict-mcp-config and --chrome and disallows AskUserQuestion', async () => {

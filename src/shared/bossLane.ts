@@ -8,7 +8,7 @@ export const PICHU_ID = 'pichu';
 /** Spawn-point name a theme map uses for Pichu's own work station (beside the boss desk). */
 export const PICHU_SEAT_NAME = 'desk-pichu';
 export const PICHU_NAME = 'Pichu';
-export const PICHU_MODEL = 'claude-sonnet-5-5';
+export const PICHU_MODEL = 'claude-sonnet-5-6';
 export const PICHU_ROLE = 'dispatcher (boss lane)';
 export const PICHU_COMPACT_AT = 80_000;
 /** Pikachu compacts after a decision only above this context: a compaction costs about 1M tokens. */
@@ -58,7 +58,12 @@ export interface BossMailFacts {
   bossKind?: BossMailKind;
   /** The sender is a registry agent (a worker or a reviewer), not Camp code. */
   fromAgent?: boolean;
+  /** Set by Camp routing (card 795): the harness already took this worker done over (see doneHandledByHarness). */
+  handedOff?: boolean;
 }
+
+/** A classified lane, or 'handled': the harness took the mail over, so it wakes nobody (not Pichu either). */
+export type BossRoute = BossLane | 'handled';
 
 /** Camp mail with no kind that still needs a decision. Anything else unkinded is dispatcher work. */
 const DECIDER_SUBJECTS: readonly RegExp[] = [
@@ -75,9 +80,18 @@ const DECIDER_SUBJECTS: readonly RegExp[] = [
   /^card proposal/i
 ];
 
+/** Card 795: a worker's done the harness already took over (auto-blocked the card and handed it to a review or
+ *  merge wait) needs no Boss wake. A done asking a decision, a partial one, or a card still doing stays Boss mail. */
+export function doneHandledByHarness(msg: { act: string; needsBossDecision?: unknown; partial?: unknown; cardId?: string }, card: { status?: string; review?: unknown } | undefined, waits: number): boolean {
+  if (msg.act !== 'done' || msg.needsBossDecision || msg.partial || !msg.cardId || !card) return false;
+  const cause = (card.review as { cause?: unknown } | undefined)?.cause;
+  return card.status !== 'done' && cause === 'done-auto-block' && waits > 0;
+}
+
 /** The lane one Boss-bound mail belongs in. Unknown mail goes to the dispatcher. */
-export function classifyBossMail(m: BossMailFacts): BossLane {
+export function classifyBossMail(m: BossMailFacts): BossRoute {
   if (m.from === PICHU_ID) return 'decider';
+  if (m.handedOff && m.fromAgent && m.act === 'done' && !m.bossKind) return 'handled';
   if (m.bossKind) return BOSS_MAIL_KIND_LANE[m.bossKind];
   if (m.from === 'human' || m.needs_human === true || m.act === 'propose') return 'decider';
   if (m.fromAgent) return m.act === 'request' || m.act === 'query' || m.act === 'done' || m.requires_reply === true ? 'decider' : 'dispatcher';
@@ -93,7 +107,8 @@ export function bossLaneTarget(lane: BossLane, godId: string, dispatcherId: stri
  *  Pichu's camp server lists the rest and refuses these (campMcpServer.ts, CAMP_ROLE=dispatcher). */
 export const DECIDER_ONLY_CAMP_TOOLS: ReadonlySet<string> = new Set([
   'ask_lime', 'ask_human', 'answer_ask', 'create_card', 'merge', 'push_branch', 'restart_camp',
-  'archive_agent', 'unarchive_agent', 'set_focus', 'run_credits_card', 'friction_handled'
+  'archive_agent', 'unarchive_agent', 'set_focus', 'run_credits_card', 'friction_handled',
+  'save_opportunity'
 ]);
 
 export const dispatcherMayCall = (tool: string): boolean => !DECIDER_ONLY_CAMP_TOOLS.has(tool);

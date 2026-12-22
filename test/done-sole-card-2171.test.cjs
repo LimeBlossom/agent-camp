@@ -3,6 +3,7 @@
 // Card 2171: a done that names no card resolves to the sender's sole open card and is stamped with its typed cardId;
 // an interactive session's start card resolves like an SDK wake card; two open cards and no name still refuse.
 
+const { doneMail, handledDones } = require('../test-support/done-mail.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -52,7 +53,7 @@ test('through the outbox: the delivered done carries the sole card\'s typed card
   const { hive, send } = await floor(t, [card('card-1', 'doing')]);
   send({ ...unnamed, body: 'all good' });
   hive.routeOnce();
-  const got = hive.inbox('god-1').find((m) => m.act === 'done');
+  const got = handledDones(hive).find((m) => m.act === 'done');
   assert.ok(got, 'the done reached the Boss');
   assert.equal(got.cardId, 'card-1');
 });
@@ -62,7 +63,7 @@ test('through the outbox: an interactive session resolves a done to the card it 
   hive.sessionCardIds.set('w1', 'card-2');
   send({ ...unnamed, body: 'all good' });
   hive.routeOnce();
-  const got = hive.inbox('god-1').find((m) => m.act === 'done');
+  const got = handledDones(hive).find((m) => m.act === 'done');
   assert.ok(got, 'the done reached the Boss');
   assert.equal(got.cardId, 'card-2');
   assert.equal(hive.inbox('w1').length, 0, 'no refusal mailed');
@@ -72,6 +73,6 @@ test('through the outbox: two open cards and no start card refuse the done', asy
   const { hive, send } = await floor(t, [card('card-1', 'todo'), card('card-2', 'todo')]);
   send(unnamed);
   hive.routeOnce();
-  assert.equal(hive.inbox('god-1').filter((m) => m.act === 'done').length, 0);
+  assert.equal(doneMail(hive, 'god-1').filter((m) => m.act === 'done').length, 0);
   assert.match(hive.inbox('w1')[0].body, /card-1 \(todo\), card-2 \(todo\)/);
 });

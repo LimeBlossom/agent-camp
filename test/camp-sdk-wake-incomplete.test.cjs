@@ -324,7 +324,7 @@ test('the renderer fresh-start pick keeps the current engine on the SDK agent an
   const exports = {};
   const requireStub = (name) => name === '@/store/config' ? { buildSpawnCommand: () => 'other' } : { sameEntry: (a, b) => a.provider === b.provider && a.model === b.model };
   new Function('exports', 'require', 'window', code)(exports, requireStub, { cth: { chooseAgentModel: async () => SDK_AGENT_MODEL_CHOICE } });
-  const current = { provider: 'claude', model: 'claude-sonnet-5-5', command: 'claude' };
+  const current = { provider: 'claude', model: 'claude-sonnet-5-6', command: 'claude' };
   assert.equal(SDK_AGENT_MODEL_CHOICE.quotaBlocked, false);
   assert.equal(await exports.freshEngine(AGENT, false, current, {}), current);
 });

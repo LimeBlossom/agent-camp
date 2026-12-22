@@ -6,6 +6,7 @@ require('../test-support/fixture-identity.cjs');
 // a missing testsReady; a done sent while the red-on-base run is pending is held (card 2050), and once the verdict
 // has settled the same done is accepted (the refused-then-recovered path). Driven through HiveManager's own wiring.
 
+const { handledDones } = require('../test-support/done-mail.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -95,5 +96,5 @@ test('recovery: a refused done is accepted once testsReady is declared and its b
   const card = hive.tasks().tasks.find((x) => x.id === CARD);
   assert.ok(card.review, 'the resent done parks the card in boss-review');
   assert.match(card.notes, /merge review, then harness merge/);
-  assert.ok(hive.inbox('god-1').some((m) => m.from === 'w1'), 'the Boss got the accepted done');
+  assert.ok(handledDones(hive).some((m) => m.from === 'w1'), 'the Boss got the accepted done');
 });

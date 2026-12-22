@@ -1,6 +1,6 @@
 'use strict';
 
-// Live 2026-12-05: a pool-claimed worker was re-picked every minute (chosen claude/claude-sonnet-5-5,
+// Live 2026-12-05: a pool-claimed worker was re-picked every minute (chosen claude/claude-sonnet-5-6,
 // previous the saved entry) and the session never switched or started. A pick that differs from the
 // running engine and repeats unchanged is an error logged once and mailed to the Boss, not a silent loop.
 
@@ -12,7 +12,7 @@ const { createAgentPicker, SWITCH_LOOP_PICKS } = loadTs('src/main/agentPick.ts')
 const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 
 const NOW = Date.parse('2026-12-05T11:35:00Z');
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const HAIKU = { provider: 'claude', model: 'claude-haiku-5-5' };
 const TIERS = { top: [], strong: [], medium: [SONNET], light: [HAIKU] };
 const card = { id: 'c1', title: 'c1', kind: 'code', status: 'todo', assignee: 'bulbasaur', difficulty: 'normal' };
@@ -43,7 +43,7 @@ test('a differing pick repeated with no switch is reported once', () => {
   assert.equal(s.reports.length, 1);
   assert.equal(errors(s).length, 1);
   assert.match(errors(s)[0].error, /claude-haiku-5-5/);
-  assert.match(errors(s)[0].error, /claude-sonnet-5-5/);
+  assert.match(errors(s)[0].error, /claude-sonnet-5-6/);
 });
 
 test('picks below the threshold report nothing', () => {

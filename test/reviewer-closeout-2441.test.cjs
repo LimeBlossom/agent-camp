@@ -6,7 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { computeWaitingOn, judgedFindingIds, owedVerdictFindings, TARGET, BRANCH, ID, REVIEWER, TOKENS, sleep, waitFor, quiet, git, commit, CARD, floor } = require('../test-support/reviewer-closeout-2441-fixture.cjs');
+const { computeWaitingOn, judgedFindingIds, owedVerdictFindings, TARGET, BRANCH, ID, REVIEWER, TOKENS, sleep, quiet, git, commit, CARD, floor } = require('../test-support/reviewer-closeout-2441-fixture.cjs');
 
 // ---- step 1: routing -------------------------------------------------------
 
@@ -47,7 +47,8 @@ test('T4: a tests-first done at its testsReady head goes to the reviewer, not to
 test('T2: blocking merge-review findings send the card back to its worker with no review card and no Boss wake', async (t) => {
   const f = await floor(t, { rev: { ok: true, skipped: false, blocking: [{ text: 'missing null check in feature.txt' }], nonBlocking: [], findings: [] } });
   f.done();
-  await waitFor(() => (f.card().sendBacks || 0) === 1, 'the merge-review send-back');
+  await f.settled(() => (f.card().sendBacks || 0) === 1, 'the merge-review send-back');
+  await quiet(f);
   // Card 3523: the send-back is a pool card; its author is the hint.
   assert.ok(!f.card().assignee);
   assert.equal(f.card().preferredAssignee, 'w1');
@@ -67,7 +68,7 @@ test('T23: a done with nothing to merge is reviewed and an accept closes it with
   f.done();
   await f.waitReview();
   f.report(f.accept());
-  await waitFor(() => f.card().status === 'done', 'the close');
+  await f.settled(() => f.card().status === 'done', 'the close');
   assert.equal(f.tip(), f.base);
   assert.deepEqual(f.bossMail(), []);
 });
@@ -78,7 +79,7 @@ test('T23b: a done that names an unmerged branch is never closed as nothing to m
   f.done();
   await f.waitReview();
   f.report(f.accept());
-  await waitFor(() => f.card().status === 'done' || f.tip() !== f.base, 'the close or the merge');
+  await f.settled(() => f.card().status === 'done' || f.tip() !== f.base, 'the close or the merge');
   await quiet(f);
   assert.notEqual(f.card().result, 'The reviewer (' + REVIEWER + ') accepted; nothing to merge.', 'not closed over the unmerged branch');
   assert.equal(git('-C', f.repo, 'merge-base', '--is-ancestor', head, TARGET) === '', true, 'the accepted branch landed on the target');
@@ -92,7 +93,8 @@ test('T5: a reviewer accept merges and closes the card with no Boss message, rec
   f.done();
   await f.waitReview();
   f.report(f.accept());
-  await waitFor(() => f.card().status === 'done', 'the close after merge');
+  await f.settled(() => f.card().status === 'done', 'the close after merge');
+  await quiet(f);
   const c = f.card();
   assert.equal(git('-C', f.repo, 'merge-base', '--is-ancestor', head, TARGET) === '', true, 'the reviewed head is on the target');
   assert.equal(c.reviewReport.head, head, 'the accepted report names the merged head');
@@ -111,7 +113,7 @@ test('T5b: merge-review findings reach the review card and the reviewer\'s verdi
   await f.waitReview();
   assert.ok(JSON.stringify(f.openReview().reviewOf.findings || []).includes(finding.id), 'the review card lists the finding');
   f.report(f.accept({ reviewVerdicts: { [finding.id]: 'false' } }));
-  await waitFor(() => f.card().status === 'done', 'the close');
+  await f.settled(() => f.card().status === 'done', 'the close');
   assert.equal(f.card().reviewVerdicts[finding.id], 'false');
   assert.equal(f.card().reviewVerdictsBy, REVIEWER);
 });
@@ -125,7 +127,7 @@ test('T5c: the reviewer\'s accept writes its verdicts to merge-review-verdicts.j
   await f.waitReview();
   assert.equal(owedVerdictFindings(f.card(), judgedFindingIds(root)).length, 1, 'the finding is owed before the review');
   f.report(f.accept({ reviewVerdicts: { [finding.id]: 'false' } }));
-  await waitFor(() => f.card().status === 'done', 'the close');
+  await f.settled(() => f.card().status === 'done', 'the close');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, 'merge-review-verdicts.json'), 'utf8')), { [finding.id]: { verdict: 'false' } });
   assert.deepEqual(owedVerdictFindings(f.card(), judgedFindingIds(root)), [], 'no verdict is owed once the reviewer judged it');
   assert.deepEqual(f.bossMail(), []);
@@ -138,7 +140,8 @@ test('T6: an accept for a head the branch has moved past merges nothing and asks
   const reviewed = f.head();
   commit(f.wt, 'later.txt', 'later\n');
   f.report(f.accept({ head: reviewed }));
-  await waitFor(() => f.reviewCards().every((rc) => rc.status === 'done'), 'the stale review card to close');
+  await f.settled(() => f.reviewCards().length > 0 && f.reviewCards().every((rc) => rc.status === 'done') && f.card().status === 'todo', 'the stale review card to close');
+  await quiet(f);
   assert.equal(f.tip(), f.base, 'nothing merged');
   assert.notEqual(f.card().status, 'done');
   // Card 2478: the instruction is on the card (todo, fresh session), not in the worker's inbox.
@@ -153,7 +156,7 @@ test('T7a: an accept on a card whose close needs Lime holds the merge and asks L
   await f.waitReview();
   assert.deepEqual(f.bossMail(), [], 'the reviewer sees it before the Boss hears of it');
   f.report(f.accept());
-  await waitFor(() => Array.isArray(f.card().humanQA) && f.card().humanQA.length > 0, 'the Lime ask');
+  await f.settled(() => Array.isArray(f.card().humanQA) && f.card().humanQA.length > 0, 'the Lime ask');
   await quiet(f);
   assert.deepEqual(f.bossMail(), []);
   assert.equal(f.tip(), f.base);
@@ -166,7 +169,8 @@ test('T7b: an accept whose Tokens net is higher goes to Lime\'s approval as an a
   f.done();
   await f.waitReview();
   f.report(f.accept({ tokens: { net: 'higher', adds: 'a reviewer session per review', removes: 'nothing', payer: 'worker', reason: 'fixture' } }));
-  await waitFor(() => Array.isArray(f.card().humanQA) && f.card().humanQA.length > 0, 'the net-higher ask');
+  await f.settled(() => Array.isArray(f.card().humanQA) && f.card().humanQA.length > 0, 'the net-higher ask');
+  await quiet(f);
   assert.deepEqual(f.bossMail(), []);
   assert.equal(f.card().approvalRequired, true);
   assert.equal(f.card().humanQA.at(-1).tokensAsk, true);
@@ -181,7 +185,7 @@ test('T7c: a card Lime already approved still waits for the reviewer\'s accept b
   await quiet(f);
   assert.equal(f.tip(), f.base, 'Lime\'s approval does not stand in for the review');
   f.report(f.accept({ tokens: { ...TOKENS, net: 'higher', adds: 'a reviewer session per review' } }));
-  await waitFor(() => f.card().status === 'done', 'the close after the accept');
+  await f.settled(() => f.card().status === 'done', 'the close after the accept');
   assert.equal(git('-C', f.repo, 'merge-base', '--is-ancestor', head, TARGET), '');
   assert.deepEqual(f.bossMail(), []);
 });
@@ -193,19 +197,21 @@ test('T8a: a merge failure the worker cannot fix after an accept mails the Boss 
   const report = f.accept();
   fs.renameSync(f.repo, f.repo + '-moved');
   f.report(report);
-  await waitFor(() => f.bossMail().length > 0, 'the merge-failure mail');
+  await f.settled(() => f.bossMail().length > 0, 'the merge-failure mail');
   await quiet(f);
   assert.equal(f.bossMail().length, 1);
   assert.notEqual(f.card().status, 'done');
 });
 
-test('T8b: a failing Camp suite goes back to the worker and never wakes the Boss', async (t) => {
+test('T8b: a Camp suite that is red only on the base is no regression: the merge lands, the card closes, the Boss is never woken', async (t) => {
   const f = await floor(t, { failing: true });
   f.done();
-  await waitFor(() => !!f.openReview() || !!f.card().suiteDecline, 'the suite result or the review card');
-  if (f.openReview()) f.report(f.accept());
-  // Card 2478: the decline goes back on the card, not into the worker's inbox.
-  await waitFor(() => f.card().status === 'todo' && /suite|regress/i.test(String(f.card().notes)), 'the decline back on the card');
-  assert.equal(f.tip(), f.base);
+  await f.waitReview();
+  f.report(f.accept());
+  // The earlier wait matched the "queued for the Camp suite" note on the card (status todo, /suite/) and asserted the tip
+  // before the run ended, so it passed or failed on how fast the merge landed. The run's end is the only fixed point.
+  await f.settled(() => f.card().status === 'done', 'the close after the suite run');
+  await quiet(f);
+  assert.notEqual(f.tip(), f.base, 'the branch merged: bad.test.cjs is red on the base too');
   assert.deepEqual(f.bossMail(), []);
 });

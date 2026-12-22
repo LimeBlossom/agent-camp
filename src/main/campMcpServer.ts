@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { getCampMcpTools, handleCampMcpCallAwaited, settleToolCall } from './campTools';
 import { handleWorkerToolCall, workerToolsFor } from './workerTools';
+import { campRoleFor } from './campRole';
 import { queueToolGateRefusal } from './friction';
 import { DISPATCHER_TOOL_REFUSAL, dispatcherMayCall } from '../shared/bossLane';
 
@@ -19,10 +20,11 @@ const agentId = process.env.AGENT_ID ?? '';
 // this server. CAMP_BOSS_ID names the one session (by its own inherited AGENT_ID) that owns it.
 const bossId = process.env.CAMP_BOSS_ID;
 // A card worker's launch sets CAMP_ROLE=worker: it serves the worker tools (workerTools.ts), never the Boss's.
-const isWorker = process.env.CAMP_ROLE === 'worker';
+const role = campRoleFor(process.env);
+const isWorker = role === 'worker';
 // Pichu's launch sets CAMP_ROLE=dispatcher: the Boss's tools without the Decider's (shared/bossLane.ts).
-const isDispatcher = process.env.CAMP_ROLE === 'dispatcher';
-const isOwner = bossId === undefined || (agentId !== '' && agentId === bossId);
+const isDispatcher = role === 'dispatcher';
+const isOwner = role === 'owner';
 
 /** Camp's health check reads this to tell a Boss whose camp server never started. */
 function checkIn(): void {

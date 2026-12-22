@@ -42,7 +42,9 @@ export const DIFF_REVIEW_PROMPT = 'Review the change in .merge-review/COMMIT.dif
   + 'Read every available changed file for context, then output your findings and a one-line verdict. '
   + 'When .merge-review/CARD.md exists, it is the card this change was made for: check each step it asks for against the diff. '
   + 'A step the diff does not do, or whose tests do not exercise the behaviour the step asks for (calling the changed code, not only matching its source text), is blocking; '
-  + 'a step listed as declared without a test is not a finding for that reason alone.';
+  + 'a step listed as declared without a test is not a finding for that reason alone. '
+  + 'Visual approval bar: when CARD.md says "Lime approved the visual change from an embedded review image", his approval of the stills is the proof of the look. A finding that only says no check shows the symptom on the parent (a coverage-only finding) is "non-blocking" at most. '
+  + 'Still "blocking": broken code, a compile error, a wrong file, or a regression outside the approved look.';
 
 /** Runs the review prompt on the Claude CLI, read-only, in the prepared tree. Never throws. */
 export async function runEngineReview(o: { prompt: string; cwd: string; run: HelperRun; signal?: AbortSignal }): Promise<ReviewOut> {

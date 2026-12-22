@@ -20,8 +20,21 @@ export const MEMORY_EDIT_DENY =
   'Trim it with \`hive-archive --move "<fixed text>" [--move ...]\` (moves the matching lines to memory-archive.md, ' +
   'refuses an empty or unmatched pattern), or change it with the Edit/Write tools.';
 
-interface Redirect { op: string; target: string; dynamic: boolean }
-interface Word { text: string; dynamic: boolean }
+/** The guard id hooks.ts logs on a denial; contextPack counts it like an AGENT_GUARDS id. */
+export const MEMORY_GUARD_ID = 'memory-inplace';
+
+/** The commands whose reads of memory.md the guard allows (a subset of its READERS allowlist: the ones that print or filter text). */
+export const MEMORY_READ_COMMANDS = ['cat', 'head', 'tail', 'grep', 'egrep', 'fgrep', 'rg', 'wc', 'sed', 'jq', 'sort', 'cut', 'tr', 'nl'] as const;
+
+/** The rule a worker's core carries while this guard fires (see CORE_DENIAL_THRESHOLD). */
+export const MEMORY_GUARD_PROMPT_LINE =
+  'memory.md: change it with the Edit/Write tools, append with echo/printf >>, trim with hive-archive --move. ' +
+  `Shell reads (${MEMORY_READ_COMMANDS.map((c) => (c === 'sed' ? 'sed -n' : c)).join(' ')}) pass only when every command on the line is a read: ` +
+  'a chained non-read command, heredoc, python or sed -i is denied.';
+
+interface Redirect { op: string; target: string; dynamic: boolean; glob: boolean }
+/** glob: the word has an unquoted * ? [ or { that bash would expand. */
+interface Word { text: string; dynamic: boolean; glob: boolean }
 interface SimpleCommand { words: Word[]; redirects: Redirect[] }
 type Lexed = { commands: SimpleCommand[] } | { refused: string };
 
@@ -32,21 +45,23 @@ const WRITES = new Set(['>', '>>', '>|', '&>', '&>>', '>&']);
  * Simple commands with their words (quotes removed) and redirects, or the reason the line is
  * refused unread: a heredoc, a substitution, an unterminated quote.
  */
-function lex(s: string): Lexed {
+function lex(s: string, skipHeredocs = false): Lexed {
   const commands: SimpleCommand[] = [];
   let cmd: SimpleCommand = { words: [], redirects: [] };
   let cur = '';
   let has = false;
   let dynamic = false;
+  let glob = false;
+  const heredocs: { delim: string; strip: boolean }[] = [];
   let pendingOp: string | null = null;
   const pushWord = (): void => {
     if (!has) return;
     if (pendingOp) {
       // >&1, >&-: a descriptor copy, not a file.
-      if (!(pendingOp === '>&' && /^(?:\d+-?|-)$/.test(cur))) cmd.redirects.push({ op: pendingOp, target: cur, dynamic });
+      if (!(pendingOp === '>&' && /^(?:\d+-?|-)$/.test(cur))) cmd.redirects.push({ op: pendingOp, target: cur, dynamic, glob });
       pendingOp = null;
-    } else cmd.words.push({ text: cur, dynamic });
-    cur = ''; has = false; dynamic = false;
+    } else cmd.words.push({ text: cur, dynamic, glob });
+    cur = ''; has = false; dynamic = false; glob = false;
   };
   const endCommand = (): string | null => {
     if (pendingOp && !has) return 'a redirect with no target';
@@ -57,7 +72,7 @@ function lex(s: string): Lexed {
   };
   const startOp = (op: string): void => {
     // 2>file: the digits are the descriptor, not a word.
-    if (has && !dynamic && /^\d+$/.test(cur) && !pendingOp) { cur = ''; has = false; }
+    if (has && !dynamic && /^\d+$/.test(cur) && !pendingOp) { cur = ''; has = false; glob = false; }
     pushWord();
     pendingOp = op;
   };
@@ -103,6 +118,26 @@ function lex(s: string): Lexed {
     }
     if ((c === '<' || c === '>') && n === '(') return { refused: 'process substitution' };
     if (c === '<') {
+      if (n === '<' && skipHeredocs) {
+        if (s[i + 2] === '<') { startOp('<<<'); i += 2; continue; }
+        let j = i + 2;
+        const strip = s[j] === '-';
+        if (strip) j++;
+        while (s[j] === ' ' || s[j] === '\t') j++;
+        let delim = '';
+        for (; j < s.length && !/[\s;|&()<>]/.test(s[j]); j++) {
+          if (s[j] === "'" || s[j] === '"') {
+            const close = s.indexOf(s[j], j + 1);
+            if (close < 0) return { refused: 'an unterminated quote' };
+            delim += s.slice(j + 1, close); j = close;
+          } else if (s[j] === '\\' && j + 1 < s.length) delim += s[++j];
+          else delim += s[j];
+        }
+        if (!delim) return { refused: 'a heredoc with no delimiter' };
+        heredocs.push({ delim, strip });
+        i = j - 1;
+        continue;
+      }
       if (n === '<') return { refused: 'a heredoc' };
       startOp('<');
       if (n === '&' || n === '>') i++;
@@ -122,9 +157,23 @@ function lex(s: string): Lexed {
     if (c === '\n' || c === ';' || c === '|' || c === '&' || c === '(' || c === ')') {
       const bad = endCommand();
       if (bad) return { refused: bad };
+      if (c === '\n') {
+        // Heredoc bodies are text for the command's stdin: bash never expands a glob in them.
+        for (const h of heredocs.splice(0)) {
+          let pos = i + 1;
+          for (;;) {
+            if (pos >= s.length) break;
+            const eol = s.indexOf('\n', pos);
+            const line = s.slice(pos, eol < 0 ? s.length : eol);
+            pos = eol < 0 ? s.length : eol + 1;
+            if ((h.strip ? line.replace(/^\t+/, '') : line) === h.delim) break;
+          }
+          i = pos - 1;
+        }
+      }
       continue;
     }
-    if (c === '*' || c === '?' || c === '[' || c === '{') dynamic = true;
+    if (c === '*' || c === '?' || c === '[' || c === '{') { dynamic = true; glob = true; }
     cur += c; has = true;
   }
   if (pendingOp && !has) return { refused: 'a redirect with no target' };
@@ -132,29 +181,141 @@ function lex(s: string): Lexed {
   return { commands };
 }
 
-/** True when a glob or brace word can expand to a file named memory.md. */
-function patternMatchesMemory(word: string): boolean {
-  let re = '';
+const MEMORY_NAME = 'memory.md';
+const MAX_BRACE_ALTERNATIVES = 256;
+
+/** Brace expansion as bash does it: {a,b} splits, an unmatched or comma-less brace is literal. null when it grows past the cap. */
+function expandBraces(word: string): string[] | null {
   let depth = 0;
-  for (const c of basename(word)) {
-    if (c === '*') re += '[^/]*';
-    else if (c === '?') re += '[^/]';
-    else if (c === '[' || c === ']') re += c;
-    else if (c === '{') { re += '(?:'; depth++; }
-    else if (c === '}' && depth) { re += ')'; depth--; }
-    else if (c === ',' && depth) re += '|';
-    else re += c.replace(/[.+^$()|\\/]/g, '\\$&');
+  let open = -1;
+  const commas: number[] = [];
+  for (let i = 0; i < word.length; i++) {
+    const c = word[i];
+    if (c === '{') { if (depth === 0) { open = i; commas.length = 0; } depth++; }
+    else if (c === '}' && depth > 0) {
+      depth--;
+      if (depth === 0) {
+        const body = word.slice(open + 1, i);
+        const pre = word.slice(0, open);
+        const post = word.slice(i + 1);
+        let parts: string[];
+        if (commas.length) {
+          parts = [];
+          let from = open + 1;
+          for (const k of [...commas, i]) { parts.push(word.slice(from, k)); from = k + 1; }
+        } else if (/^[A-Za-z0-9]+\.\.[A-Za-z0-9]+(?:\.\.-?\d+)?$/.test(body)) parts = ['*'];
+        else {
+          const rest = expandBraces(post);
+          return rest === null ? null : rest.map(r => pre + '{' + body + '}' + r);
+        }
+        const out: string[] = [];
+        for (const p of parts) {
+          const inner = expandBraces(pre + p + post);
+          if (inner === null) return null;
+          out.push(...inner);
+          if (out.length > MAX_BRACE_ALTERNATIVES) return null;
+        }
+        return out;
+      }
+    } else if (c === ',' && depth === 1) commas.push(i);
   }
-  try { return new RegExp('^' + re + '$').test('memory.md'); } catch { return true; }
+  return [word];
 }
 
-/** True when the command text names a memory.md, also through quotes, escapes, globs or braces. */
+const POSIX_CLASS: Record<string, RegExp> = {
+  alpha: /[A-Za-z]/, alnum: /[A-Za-z0-9]/, lower: /[a-z]/, upper: /[A-Z]/, digit: /[0-9]/, xdigit: /[0-9A-Fa-f]/,
+  punct: /[!-/:-@[-`{-~]/, graph: /[!-~]/, print: /[ -~]/, space: /\s/, blank: /[ \t]/, cntrl: /[\x00-\x1f\x7f]/, word: /\w/
+};
+
+/** The end index of the bracket expression starting at pat[i] === '[', or -1 when bash reads the '[' as a literal. */
+function bracketEnd(pat: string, i: number): number {
+  let k = i + 1;
+  if (pat[k] === '!' || pat[k] === '^') k++;
+  if (pat[k] === ']') k++;
+  for (; k < pat.length; k++) {
+    if (pat[k] === '[' && pat[k + 1] === ':') {
+      const close = pat.indexOf(':]', k + 2);
+      if (close >= 0) { k = close + 1; continue; }
+    }
+    if (pat[k] === ']') return k;
+  }
+  return -1;
+}
+
+function bracketMatches(body: string, ch: string): boolean {
+  let negate = false;
+  let i = 0;
+  if (body[0] === '!' || body[0] === '^') { negate = true; i = 1; }
+  let hit = false;
+  for (; i < body.length; i++) {
+    if (body[i] === '[' && body[i + 1] === ':') {
+      const close = body.indexOf(':]', i + 2);
+      if (close >= 0) {
+        const re = POSIX_CLASS[body.slice(i + 2, close)];
+        if (!re || re.test(ch)) hit = true;
+        i = close + 1;
+        continue;
+      }
+    }
+    if (body[i + 1] === '-' && i + 2 < body.length) {
+      if (body[i] <= ch && ch <= body[i + 2]) hit = true;
+      i += 2;
+    } else if (body[i] === ch) hit = true;
+  }
+  return hit !== negate;
+}
+
+/** Bash pathname matching of one pattern (no braces) against one name; a '[' with no closing ']' is a literal character. */
+function globMatches(pat: string, str: string, p = 0, s = 0): boolean {
+  while (p < pat.length) {
+    const c = pat[p];
+    if (c === '*') {
+      while (pat[p] === '*') p++;
+      if (p === pat.length) return true;
+      for (let k = s; k <= str.length; k++) if (globMatches(pat, str, p, k)) return true;
+      return false;
+    }
+    if (s >= str.length) return false;
+    if (c === '?') { p++; s++; continue; }
+    if (c === '[') {
+      const end = bracketEnd(pat, p);
+      if (end >= 0) {
+        if (!bracketMatches(pat.slice(p + 1, end), str[s])) return false;
+        p = end + 1; s++;
+        continue;
+      }
+    }
+    if (c !== str[s]) return false;
+    p++; s++;
+  }
+  return s === str.length;
+}
+
+/** True when a glob or brace word can expand to a file named memory.md. Never throws: no RegExp is built from the word. */
+function patternMatchesMemory(word: string): boolean {
+  const alternatives = expandBraces(basename(word));
+  if (alternatives === null) return true;
+  return alternatives.some(a => globMatches(a, MEMORY_NAME));
+}
+
+/** An unquoted glob or brace word that bash could expand to memory.md. */
+const globNamesMemory = (w: { text: string; glob: boolean }): boolean => w.glob && patternMatchesMemory(w.text);
+
+/**
+ * True when bash could reach a file called memory.md through the command: the text says memory.md
+ * (also through quotes or escapes), or an unquoted glob or brace word expands to it. Quoted words and
+ * heredoc bodies are never glob words. A line the lexer cannot read falls back to scanning its raw words.
+ */
 function namesMemory(command: string): boolean {
   if (/memory\.md/.test(command) || /memory\.md/.test(command.replace(/['"\\]/g, ''))) return true;
-  return command.split(/[\s;|&()<>]+/).some(w => /[*?[{]/.test(w) && patternMatchesMemory(w.replace(/['"\\]/g, '')));
+  const lexed = lex(command, true);
+  if ('refused' in lexed) {
+    return command.split(/[\s;|&()<>]+/).some(w => /[*?[{]/.test(w) && patternMatchesMemory(w.replace(/['"\\]/g, '')));
+  }
+  return lexed.commands.some(c => c.words.some(globNamesMemory) || c.redirects.some(r => r.glob && patternMatchesMemory(r.target)));
 }
 
-const namesMemoryWord = (w: Word): boolean => /memory\.md/.test(w.text) || (w.dynamic && patternMatchesMemory(w.text));
+const namesMemoryWord = (w: { text: string; dynamic: boolean }): boolean => /memory\.md/.test(w.text) || (w.dynamic && patternMatchesMemory(w.text));
 
 /** sed scripts that only print: [addr[,addr]]p or [addr]=, joined by ';' or newlines. */
 function sedPrintsOnly(script: string): boolean {

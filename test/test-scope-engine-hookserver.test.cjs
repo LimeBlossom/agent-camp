@@ -59,6 +59,8 @@ async function setup(t, { agentId, provider }) {
 
   const hive = new HiveManager(() => home);
   hive.setUserConfigHome(home);
+  fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({ mcpServers: { camp: { command: 'node', args: ['s.js'] } } }));
   await hive.ensureAgent({ id: agentId, name: 'Grookey', isGod: false, provider, cwd: home });
   fs.writeFileSync(path.join(hive.root(), 'tasks.json'), JSON.stringify({ tasks: [] }), 'utf8');
   const server = new HookServer(hive, () => null, () => CONFIG, undefined);

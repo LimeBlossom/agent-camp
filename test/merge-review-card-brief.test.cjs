@@ -39,3 +39,12 @@ test('every review caller passes the brief, the job writes CARD.md, and the revi
   assert.match(indexSource(), /if \(job\.card\) writeFileSync\(join\(metadataDir, 'CARD\.md'\), job\.card\)/);
   assert.match(fs.readFileSync(path.join(root, 'resources/merge-review.mjs'), 'utf8'), /\.merge-review\/CARD\.md/);
 });
+
+test('the merge-review prompt states the deflake bar: no parent proof is non-blocking, weakened assertions and fixed sleeps block', () => {
+  const src = fs.readFileSync(path.join(__dirname, '..', 'resources/merge-review.mjs'), 'utf8');
+  assert.match(src, /Deflake bar: when the CARD\.md id or title starts with "deflake"/);
+  assert.match(src, /forced-delay or stress repro that fails on the parent/);
+  assert.match(src, /named race replaced by a deterministic wait/);
+  assert.match(src, /natural flake shows on the parent[^']*"non-blocking" finding at most, never "blocking"/);
+  assert.match(src, /Still "blocking" on a deflake card: weakened or skipped assertions, or a new fixed sleep/);
+});

@@ -69,8 +69,9 @@ test('modelFamily drops the effort, the 1M window and agy display-name form', ()
 });
 
 test('legacy names resolve to their current successor', () => {
-  assert.equal(migrateModel('claude', 'claude-sonnet-5'), 'claude-sonnet-5-5');
-  assert.equal(migrateModel('claude', 'claude-opus-4-8[1m]'), 'claude-opus-5-5[1m]');
+  assert.equal(migrateModel('claude', 'claude-sonnet-5'), 'claude-sonnet-5-6');
+  assert.equal(migrateModel('claude', 'claude-opus-5-5[1m]'), 'claude-opus-5-6[1m]');
+  assert.equal(migrateModel('claude', 'claude-opus-4-8[1m]'), 'claude-opus-5-6[1m]');
   assert.equal(migrateModel('claude', 'claude-haiku-4-5-20251001'), 'claude-haiku-5-5');
   assert.equal(migrateModel('claude', 'claude-fable-5-1'), 'claude-fable-5-2');
   assert.equal(migrateModel('codex', 'gpt-5.5'), 'gpt-6.2-sol');
@@ -81,12 +82,15 @@ test('legacy names resolve to their current successor', () => {
   assert.equal(migrateModel('antigravity', 'Gemini 3.8 Flash (Medium)'), 'gemini-4-hydrogen-medium');
   assert.equal(migrateModel('antigravity', 'gemini-3.5-flash-low'), 'gemini-4-hydrogen-medium');
   assert.equal(migrateModel('antigravity', 'Gemini 4 Argon (High)'), 'gemini-4-neon-medium');
+  assert.equal(migrateModel('antigravity', 'Gemini 4 Carbon (High)'), 'gemini-4-neon-medium');
+  assert.equal(migrateModel('antigravity', 'Gemini 4 Carbon (Medium)'), 'gemini-4-neon-medium');
+  assert.equal(migrateModel('antigravity', 'Gemini 4 Carbon (Low)'), 'gemini-4-neon-medium');
   assert.equal(migrateModel('antigravity', 'GPT-OSS 120B (Medium)'), 'gemini-4-neon-medium');
   assert.equal(migrateModel('grok', 'grok-4.5'), 'grok-4.7');
 });
 
 test('current, unknown and default models pass through untouched', () => {
-  assert.equal(migrateModel('claude', 'claude-opus-5-5'), 'claude-opus-5-5');
+  assert.equal(migrateModel('claude', 'claude-opus-5-6'), 'claude-opus-5-6');
   assert.equal(migrateModel('antigravity', 'gemini-4-neon-medium'), 'gemini-4-neon-medium');
   assert.equal(migrateModel('codex', 'gpt-7-nova'), 'gpt-7-nova');
   assert.equal(migrateModel('claude', undefined), undefined);
@@ -96,12 +100,12 @@ test('current, unknown and default models pass through untouched', () => {
 
 test('a spawn that names a legacy model runs its successor and says so; an unknown one warns', () => {
   const legacy = resolveNamedModel('claude', 'claude-sonnet-5');
-  assert.equal(legacy.model, 'claude-sonnet-5-5');
-  assert.match(legacy.note, /claude-sonnet-5.*retired.*claude-sonnet-5-5/);
+  assert.equal(legacy.model, 'claude-sonnet-5-6');
+  assert.match(legacy.note, /claude-sonnet-5.*retired.*claude-sonnet-5-6/);
   const unknown = resolveNamedModel('codex', 'gpt-7-nova');
   assert.equal(unknown.model, 'gpt-7-nova');
   assert.match(unknown.note, /not in the model catalog/);
-  assert.deepEqual(resolveNamedModel('claude', 'claude-opus-5-5'), { model: 'claude-opus-5-5' });
+  assert.deepEqual(resolveNamedModel('claude', 'claude-opus-5-6'), { model: 'claude-opus-5-6' });
   assert.deepEqual(resolveNamedModel('claude', undefined), { model: undefined });
 });
 
@@ -110,9 +114,9 @@ test('saved rosters, ladders and commands move off retired models on every provi
     id: 'x', provider: 'claude', model: 'claude-sonnet-5',
     models: [{ provider: 'claude', model: 'claude-opus-4-8' }, { provider: 'antigravity', model: 'Gemini 3.5 Flash (High)' }, { provider: 'claude', model: 'claude-opus-5-5' }]
   });
-  assert.equal(agent.model, 'claude-sonnet-5-5');
-  assert.deepEqual(agent.models, [{ provider: 'claude', model: 'claude-opus-5-5' }, { provider: 'antigravity', model: 'gemini-4-hydrogen-medium' }]);
-  const current = { id: 'y', provider: 'claude', model: 'claude-opus-5-5' };
+  assert.equal(agent.model, 'claude-sonnet-5-6');
+  assert.deepEqual(agent.models, [{ provider: 'claude', model: 'claude-opus-5-6' }, { provider: 'antigravity', model: 'gemini-4-hydrogen-medium' }]);
+  const current = { id: 'y', provider: 'claude', model: 'claude-opus-5-6' };
   assert.equal(migrateAgentModels(current), current, 'nothing to move returns the same object');
   assert.equal(migrateModelCommand('codex --model gpt-5.6-sol -a never'), 'codex --model gpt-6.2-sol -a never');
   const list = [{ provider: 'codex', model: 'gpt-6.2-sol' }];
@@ -123,15 +127,15 @@ test('config warns when defaultModel, godModel or a tier entry is not in the cat
   const warnings = modelCatalogWarnings({
     defaultModel: 'claude-sonnet-5',
     godProvider: 'claude',
-    godModel: 'claude-opus-5-5',
+    godModel: 'claude-opus-5-6',
     modelTiers: {
-      strong: [{ provider: 'claude', model: 'claude-opus-5-5' }, { provider: 'antigravity', model: 'gemini-4-neon-medium' }],
+      strong: [{ provider: 'claude', model: 'claude-opus-5-6' }, { provider: 'antigravity', model: 'gemini-4-neon-medium' }],
       medium: [{ provider: 'codex', model: 'gpt-7-nova' }],
       light: [{ provider: 'antigravity', model: 'gemini-4-hydrogen-high' }, { provider: 'codex' }]
     }
   });
   assert.equal(warnings.length, 2, warnings.join('\n'));
-  assert.match(warnings[0], /defaultModel "claude-sonnet-5".*retired.*claude-sonnet-5-5/);
+  assert.match(warnings[0], /defaultModel "claude-sonnet-5".*retired.*claude-sonnet-5-6/);
   assert.match(warnings[1], /medium tier.*codex\/gpt-7-nova.*not in the model catalog/);
   assert.deepEqual(modelCatalogWarnings({ godProvider: 'codex', godModel: 'gpt-6.2-sol' }), []);
   assert.match(modelCatalogWarnings({ godProvider: 'claude', godModel: 'claude-opus-4-8' })[0], /godModel/);
@@ -147,7 +151,7 @@ test('reading config moves the Boss and the tiers off retired models but leaves 
   }));
   const cfg = readConfig();
   assert.equal(cfg.defaultModel, 'claude-sonnet-5');
-  assert.equal(cfg.godModel, 'claude-opus-5-5[1m]');
+  assert.equal(cfg.godModel, 'claude-opus-5-6[1m]');
   assert.deepEqual(cfg.modelTiers.strong, [{ provider: 'codex', model: 'gpt-6.3-astra' }]);
   assert.deepEqual(cfg.modelTiers.light, [{ provider: 'antigravity', model: 'gemini-4-hydrogen-medium' }]);
 });
@@ -156,9 +160,9 @@ test('agy slugs at another effort move to the same model at medium, in the form 
   assert.equal(migrateModel('antigravity', 'gemini-4-hydrogen-low'), 'gemini-4-hydrogen-medium');
   assert.equal(migrateModel('antigravity', 'gemini-4-neon-xhigh'), 'gemini-4-neon-medium');
   assert.equal(migrateModel('antigravity', 'claude-opus-5-5-high'), 'claude-opus-5-5-medium');
-  assert.equal(migrateModel('antigravity', 'Gemini 4 Carbon (High)'), 'Gemini 4 Carbon (Medium)');
+  assert.equal(migrateModel('antigravity', 'gemini-4-hydrogen-high'), 'gemini-4-hydrogen-medium');
   assert.equal(migrateModel('antigravity', 'gemini-pro-orchestrator-neon'), 'gemini-pro-orchestrator-neon');
-  assert.equal(migrateModel('claude', 'claude-opus-5-5-high'), 'claude-opus-5-5-high', 'only agy carries effort in the slug');
+  assert.equal(migrateModel('claude', 'claude-opus-5-6-high'), 'claude-opus-5-6-high', 'only agy carries effort in the slug');
   // A rung that becomes a duplicate of an earlier one is dropped.
   const list = [{ provider: 'antigravity', model: 'claude-opus-5-5-medium' }, { provider: 'antigravity', model: 'claude-opus-5-5-high' }];
   assert.deepEqual(migrateModelList(list), [list[0]]);
@@ -194,8 +198,8 @@ test('every offered model on a checked provider has a speciality with a source',
 });
 
 test('the pickers carry the speciality as a tooltip', () => {
-  const opus = modelsForProvider('claude').find((m) => m.id === 'claude-opus-5-5');
-  assert.equal(opus.title, specialityText('claude', 'claude-opus-5-5'));
+  const opus = modelsForProvider('claude').find((m) => m.id === 'claude-opus-5-6');
+  assert.equal(opus.title, specialityText('claude', 'claude-opus-5-6'));
   assert.match(opus.title, /^Good at: .+\n(Weak at: .+\n)?Source: .+$/);
   const def = modelsForProvider('codex').find((m) => m.id === undefined);
   assert.equal(def.title, undefined);
@@ -277,8 +281,8 @@ test('every built-in orchestrator recommendation on a checked provider is in the
   }
 });
 
-test('a fresh install defaults every agent to Opus 5.5 (Lime, 2026-11-22)', () => {
+test('a fresh install defaults every agent to Opus 5.6 (Lime, 2026-11-22)', () => {
   const { readConfig } = loadTs('src/main/config.ts');
   fs.rmSync(path.join(userDataDir, 'config.json'), { force: true });
-  assert.equal(readConfig().defaultModel, 'claude-opus-5-5');
+  assert.equal(readConfig().defaultModel, 'claude-opus-5-6');
 });

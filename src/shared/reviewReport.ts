@@ -91,7 +91,7 @@ export const REPORT_VERDICT_FORMS = ['"false"', '"fixed"', '{"verdict": "real", 
 /** How the reviewer reports on a review card: the shape parseReviewReport reads, as one line for the card text. */
 export function reviewReportShape(reviewCardId: string, cardId: string, steps: readonly { title: string }[]): string {
   const numbered = steps.map((s, i) => `${i + 1} "${s.title}"`).join(', ');
-  return `Report: a done to boss with cardId ${reviewCardId} and a "review" field {"card": "${cardId}", "head": "<full sha you reviewed>", "verdict": "accept" | "send_back", `
+  return `Report: call finish_card with cardId ${reviewCardId}, brief, summary and the typed report in the finish_card "review" field (a JSON object) {"card": "${cardId}", "head": "<full sha you reviewed>", "verdict": "accept" | "send_back", `
     + '"fixes": [{"where", "scenario", "expected"}] (at least one on a send_back), "escalate": false | {"reason"}, '
     + `"coverage": [{"step": <number>, "evidence"}] (an accept needs one entry for each of ${cardId}'s steps: ${numbered}), `
     + '"tokens": {"net": "lower" | "same" | "higher", "adds", "removes", "payer", "reason"} (all five non-empty; write "none" where nothing applies), '
@@ -134,7 +134,7 @@ export function reviewReportError(r: unknown, opts: ReviewStepsOpts): string | u
     }
   }
   if (r.needs_boss !== undefined && !(isObj(r.needs_boss) && text(r.needs_boss.reason))) return 'review.needs_boss must be {"reason": "..."} with a reason';
-  const tokens = r.tokens === undefined ? undefined : tokensError(r.tokens);
+  const tokens = tokensError(r.tokens);
   if (tokens) return `review.${tokens}`;
   if (r.verdict === 'send_back') {
     if (!fixes.length) return 'a send_back needs at least one fix (where, scenario, expected)';

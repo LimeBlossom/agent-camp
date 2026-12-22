@@ -6,7 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
-const { sleep, until, manualTimers, cardOf, floor, greenInReview, batchOfThree, reviewHeld, case1, savedGreenReplay, case2, case3, case4, case5, aThenD, case6, case8 } = require('../test-support/batch-verdict-landing-931-fixture.cjs');
+const { until, manualTimers, cardOf, floor, greenInReview, batchOfThree, reviewHeld, case1, savedGreenReplay, case2, case3, case4, case5, aThenD, case6, case8 } = require('../test-support/batch-verdict-landing-931-fixture.cjs');
 
 const { BATCH_REVIEW_HOLD_MS } = loadTs('src/main/hiveTypes.ts');
 
@@ -14,7 +14,7 @@ const { BATCH_REVIEW_HOLD_MS } = loadTs('src/main/hiveTypes.ts');
 
 test('next job waits for the previous merge to land', async (t) => {
   const f = await batchOfThree(t);
-  await sleep(80);
+  assert.equal(await f.laneHeld(), 'pending', 'w/a\'s merge holds the lane');
   assert.equal(f.started('w/b'), 0, 'w/b must not read the target while w/a merges');
   f.merge('w/a');
   await until(() => f.results['w/b']);
@@ -33,7 +33,7 @@ test('reviewer-routed done releases the suite lane', async (t) => {
   f.queue('w/a');
   await until(() => f.results['w/a']);
   f.queue('w/b'); // queued after w/a's gate: no batch order covers it
-  await sleep(50);
+  assert.equal(await f.laneHeld(), 'pending', 'w/a\'s landing holds the lane');
   assert.equal(f.started('w/b'), 0);
   f.settle('w/a', 'reviewer');
   await until(() => f.started('w/b') === 1);
@@ -52,7 +52,8 @@ test('card change during merge eval releases the suite lane', async (t) => {
   const f = await batchOfThree(t);
   f.patchCard(cardOf('w/a'), { assignee: 'w2' });
   f.sweep();
-  await sleep(50);
+  await f.hive.routeSettled();
+  assert.equal(await f.laneHeld(), 'pending', 'the merge child is still running: the sweep does not release its lane');
   assert.equal(f.started('w/b'), 0, 'the merge child is still running: the sweep does not release its lane');
   f.settle('w/a', 'declined'); // the child answers; the routing finally settles
   await until(() => f.started('w/b') === 1);
@@ -87,7 +88,7 @@ test('second wait for the same done settles the first', async (t) => {
 
 test('review replay merge holds the next job', async (t) => {
   const f = await savedGreenReplay(t);
-  await sleep(80);
+  assert.equal(await f.laneHeld(), 'pending', 'the replay\'s merge holds the lane');
   assert.equal(f.started('w/b'), 0);
   f.merge('w/a');
   await until(() => f.results['w/b']);
@@ -108,7 +109,7 @@ test('saved green card change releases the suite lane', async (t) => {
 
 test('head review round keeps the batch verdicts', async (t) => {
   const f = await reviewHeld(t);
-  await sleep(50);
+  assert.equal(await f.laneHeld(), 'pending', 'the head review holds the lane');
   assert.equal(f.started('w/b'), 0, 'covered dones wait for the head review');
   f.queue('w/a', { replay: true, full: f.fulls['w/a'] + '.replay' });
   await until(() => f.results['w/a'] && f.kinds('suite-lane-held').length === 1);
@@ -155,7 +156,7 @@ test('review hold ignores other dones', async (t) => {
   const f = await reviewHeld(t, { cards: [{ id: 'rv-a', title: 'review a', status: 'doing', reviewOf: { card: cardOf('w/a') } }] });
   f.queue('w/b', { card: 'card-other', wait: false }); // another card
   f.queue('w/c', { card: cardOf('w/a'), wait: false }); // same card, another branch
-  await sleep(80);
+  assert.equal(await f.laneHeld(), 'pending', 'the review hold still keeps the lane');
   assert.equal(f.kinds('suite-lane-review-hold-released').length, 0);
 });
 
@@ -200,8 +201,11 @@ test('merged head replay reuses no head row', async (t) => {
   f.queue('w/a', { replay: true, full: f.fulls['w/a'] + '.r' });
   await until(() => f.kinds('suite-lane-held').length === 1);
   f.merge('w/a');
+  const queued = () => f.kinds('suite-queued').filter((e) => e.branch === 'w/a').length;
+  const before = queued();
   f.queue('w/a', { replay: true, full: f.fulls['w/a'] + '.again' });
-  await sleep(100);
+  // Either route logs one suite-queued row once the replay is decided (the saved-green route after its setImmediate check).
+  await until(() => queued() === before + 1);
   assert.equal(f.kinds('suite-lane-held').length, 1, 'no second saved-green merge');
 });
 

@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import { resultsFeed } from './resultsFeed';
 import { hasOpenAsk } from './taskLedger';
+import { hasPendingVaultPass } from './vaultPass';
 
 export const DEFAULT_RECENT_DONE_HOURS = 24;
 const HOUR_MS = 3_600_000;
@@ -25,7 +26,7 @@ export function cardClock(card: Card): number {
 
 export interface PinCounts {
   dependsOn: number; reviewOf: number; supersededBy: number; waitingOn: number;
-  unseenResult: number; openAsk: number; merge: number;
+  unseenResult: number; openAsk: number; merge: number; vaultPass: number;
 }
 export type PinReason = keyof PinCounts;
 
@@ -46,11 +47,12 @@ function selfPin(card: Card): PinReason | null {
   if (resultsFeed([card]).some((r) => !r.seen)) return 'unseenResult';
   if (hasOpenAsk(card)) return 'openAsk';
   if ((typeof card.closeHeld === 'string' && card.closeHeld) || card.approveAction) return 'merge';
+  if (hasPendingVaultPass(card)) return 'vaultPass';
   return null;
 }
 
 export function planArchiveSweep(tasks: readonly unknown[], o: { now: number; recentDoneHours?: number }): { move: string[]; pinned: PinCounts } {
-  const pinned: PinCounts = { dependsOn: 0, reviewOf: 0, supersededBy: 0, waitingOn: 0, unseenResult: 0, openAsk: 0, merge: 0 };
+  const pinned: PinCounts = { dependsOn: 0, reviewOf: 0, supersededBy: 0, waitingOn: 0, unseenResult: 0, openAsk: 0, merge: 0, vaultPass: 0 };
   const cutoff = o.now - (o.recentDoneHours ?? DEFAULT_RECENT_DONE_HOURS) * HOUR_MS;
   const byOpen = new Map<string, PinReason>();
   for (const c of tasks) {

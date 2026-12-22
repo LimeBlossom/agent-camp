@@ -9,6 +9,8 @@ import { SYMPTOM_CHECK_HOW, isFixCard, staleShaError, symptomCheckError, type Sy
 import type { HiveManager } from './hive';
 import { GitReadPending } from './asyncGitReads';
 import { handedOffWait } from '../shared/settleHandoff';
+import { patchIds } from './approvedMerge';
+import { resolveRepoKind, targetBranch } from './harnessFfMerge';
 
 /** How long a symptom hold waits before the Boss is asked about it (once per hold). */
 export const SYMPTOM_HOLD_ASK_MS = 4 * 60 * 60 * 1000;
@@ -22,7 +24,11 @@ const sweptVerified = new WeakMap<HiveManager, Set<string>>();
 function verifyAtHead(hive: HiveManager, card: HiveTask): Verdict {
   const check = card.symptomCheck as SymptomCheck;
   const ready = (card.testsReady ?? {}) as { worktree?: unknown; branch?: unknown };
-  const worktree = typeof ready.worktree === 'string' ? ready.worktree : undefined;
+  const recorded = typeof ready.worktree === 'string' ? ready.worktree : undefined;
+  // A removed worktree still has its branch: read the same refs from the repo (they are shared), so the replay needs no Boss turn.
+  // The repo comes from config alone: any git read before the two below would start in an earlier pass than they do and never be trusted with them.
+  const repo = recorded && hive.store.exists(recorded) ? undefined : repoOf(hive, card)?.repo;
+  const worktree = repo && hive.store.exists(repo) ? repo : recorded;
   if (!worktree) return { ok: false, stale: false, reason: `card ${card.id}: no worktree is recorded, so the branch head cannot be read (infra-unknown)` };
   const ref = typeof ready.branch === 'string' ? `refs/heads/${ready.branch}` : 'HEAD';
   // Both reads start in the same pass: a pass trusts only reads begun since the last one, so reads issued one after
@@ -40,7 +46,25 @@ function verifyAtHead(hive: HiveManager, card: HiveTask): Verdict {
     return { ok: false, stale: false, reason: `card ${card.id}: parentSha ${check.parentSha} could not be checked in worktree ${worktree}: ${why} (infra-unknown)` };
   }
   const stale = staleShaError(check, head, anc.status === 0);
+  if (stale && anc.status === 0 && rebasedSamePatch(hive, card, worktree, check.branchSha, head)) return { ok: true, head };
   return stale ? { ok: false, stale: true, reason: `card ${card.id}: ${stale}` } : { ok: true, head };
+}
+
+/** The card's repo and target branch from config (no git read, so it is safe inside a pending-read pass). */
+function repoOf(hive: HiveManager, card: HiveTask): { repo: string; target: string } | undefined {
+  const deps = hive.ffRepoDeps();
+  const kind = resolveRepoKind(card as unknown as Record<string, unknown>, '', null, deps?.repos);
+  const repo = kind ? deps?.repos?.[kind] : undefined;
+  return kind && repo ? { repo, target: targetBranch(kind, deps?.bases) } : undefined;
+}
+
+/** A rebased branch whose patch ids equal the checked commit's: the check proved this change, so it is not stale. */
+function rebasedSamePatch(hive: HiveManager, card: HiveTask, repo: string, checked: string, head: string): boolean {
+  const target = repoOf(hive, card)?.target;
+  if (!target) return false;
+  const was = patchIds(repo, `refs/heads/${target}..${checked}`);
+  const now = patchIds(repo, `refs/heads/${target}..${head}`);
+  return !!was && !!now && was.length > 0 && was.join() === now.join();
 }
 
 function recordVerified(hive: HiveManager, card: HiveTask, head: string): void {

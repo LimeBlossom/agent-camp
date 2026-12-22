@@ -4,6 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const loadTs = require('../test-support/load-ts.cjs');
 
 const { classifyAgyScreen, parseAgyQuota, bindingRemaining, agyPoolWindows } = loadTs('src/main/agyQuotaParse.ts');
@@ -165,7 +166,7 @@ test('each captured agy 1.5.23 screen is recognised without false-ready on sign-
   assert.equal(classifyAgyScreen(fixture('1.5.23-quota')), 'quota');
   assert.equal(
     classifyAgyScreen('Welcome to the Antigravity CLI. You are currently not signed in.\n\n ⣽  Signing in...\nOrchestrator (Neon) │ ctx 0% ░░░░░░'),
-    'unknown'
+    'signed-out'
   );
 });
 
@@ -196,4 +197,174 @@ test('the agy 1.5.23 /quota panel parses both pools and 3-part refresh durations
   assert.equal(claude5h, undefined);
   assert.equal(claudeWk.percent, 100);
   assert.equal(claudeWk.resetsAtMs, at + ((5 * 24 + 5) * 60 + 35) * 60_000);
+});
+
+test('a signed-out agy reaches the title bar as a notice, not an empty gauge', () => {
+  const { classifyAgyScreen, agyFirstScreenError, agyChipNotice, AGY_SIGNED_OUT_ERROR } = loadTs('src/main/agyQuotaParse.ts');
+  for (const screen of ['You are currently not signed in.', 'Select login method\n 1. Google']) {
+    const err = agyFirstScreenError(classifyAgyScreen(screen));
+    assert.equal(err, AGY_SIGNED_OUT_ERROR);
+    assert.equal(agyChipNotice(err), 'agy signed out');
+    assert.match(err, /click/);
+  }
+  assert.equal(agyFirstScreenError('trust'), 'agy asked to trust its folder');
+  assert.equal(agyFirstScreenError('timeout'), 'agy did not reach its prompt (timeout)');
+  assert.equal(agyChipNotice(agyFirstScreenError('timeout')), null);
+  assert.equal(agyChipNotice(null), null);
+});
+
+test('the signed-out text names the click, not a plain agy run', () => {
+  const { AGY_SIGNED_OUT_ERROR, AGY_SIGNED_OUT_TIP } = loadTs('src/main/agyQuotaParse.ts');
+  for (const text of [AGY_SIGNED_OUT_ERROR, AGY_SIGNED_OUT_TIP]) {
+    assert.match(text, /click/i);
+    assert.doesNotMatch(text, /run agy once/i);
+  }
+  assert.match(AGY_SIGNED_OUT_TIP, /token store/i);
+  const chip = fs.readFileSync(path.join(__dirname, '..', 'src/renderer/src/components/AgyQuotaChip.tsx'), 'utf8');
+  assert.doesNotMatch(chip, /run agy once/i);
+  assert.match(chip, /agyQuotaSignIn/);
+});
+
+const { EventEmitter } = require('node:events');
+function stubSpawn(missing = []) {
+  const calls = [];
+  const spawn = (file, args, opts) => {
+    const child = new EventEmitter();
+    calls.push({ file, args, opts, child });
+    setImmediate(() => { if (missing.includes(file)) child.emit('error', Object.assign(new Error('nope'), { code: 'ENOENT' })); else child.emit('spawn'); });
+    return child;
+  };
+  return { spawn, calls };
+}
+
+test('sign-in terminal runs agy with the jail env in the trusted cwd, and no credentials', async () => {
+  const { signInAgy } = loadTs('src/main/agySignIn.ts');
+  const { jailProviderEnv } = loadTs('src/main/agentJail.ts');
+  const { spawn, calls } = stubSpawn();
+  const r = await signInAgy({
+    cwd: '/trusted/dir', bin: '/bin/agy', baseEnv: { HOME: '/h', HIVE_ROOT: '/hive', AGENT_ID: 'x', FOO: '1' }, path: '/usr/bin',
+    terminal: 'kitty', platform: 'linux', spawn, refresh: () => {}
+  });
+  assert.deepEqual(r, { ok: true });
+  assert.equal(calls.length, 1);
+  const c = calls[0];
+  const flat = [c.file, ...c.args].join(' ');
+  for (const [k, v] of Object.entries(jailProviderEnv('antigravity'))) assert.ok(flat.includes(`${k}=${v}`) || c.opts.env[k] === v, k);
+  assert.ok(flat.includes('/bin/agy'));
+  assert.ok(flat.includes('/trusted/dir') || c.opts.cwd === '/trusted/dir');
+  assert.equal(c.opts.cwd, '/trusted/dir');
+  assert.equal(c.opts.env.FOO, '1');
+  assert.equal(c.opts.env.HIVE_ROOT, undefined);
+  assert.equal(c.opts.env.AGENT_ID, undefined);
+  assert.doesNotMatch(flat, /password|secret|--token|api[_-]?key/i);
+});
+
+test('sign-in tries $TERMINAL, kitty, x-terminal-emulator, gnome-terminal in order and errors when none starts', async () => {
+  const { signInAgy } = loadTs('src/main/agySignIn.ts');
+  const { spawn, calls } = stubSpawn(['foot', 'kitty', 'x-terminal-emulator', 'gnome-terminal']);
+  const r = await signInAgy({ cwd: '/t', bin: 'agy', baseEnv: {}, path: '/usr/bin', terminal: 'foot', platform: 'linux', spawn, refresh: () => {} });
+  assert.deepEqual(calls.map((c) => c.file), ['foot', 'kitty', 'x-terminal-emulator', 'gnome-terminal']);
+  assert.ok(r.error && /terminal/i.test(r.error));
+  const second = stubSpawn(['foot', 'kitty']);
+  const ok = await signInAgy({ cwd: '/t', bin: 'agy', baseEnv: {}, path: '/usr/bin', terminal: 'foot', platform: 'linux', spawn: second.spawn, refresh: () => {} });
+  assert.deepEqual(ok, { ok: true });
+  assert.equal(second.calls.at(-1).file, 'x-terminal-emulator');
+});
+
+test('sign-in refuses without a trusted folder and spawns nothing', async () => {
+  const { signInAgy } = loadTs('src/main/agySignIn.ts');
+  const { spawn, calls } = stubSpawn();
+  const r = await signInAgy({ cwd: null, bin: 'agy', baseEnv: {}, path: '/usr/bin', terminal: undefined, platform: 'linux', spawn, refresh: () => {} });
+  assert.ok(r.error);
+  assert.equal(calls.length, 0);
+});
+
+test('the sign-in terminal closing forces a probe right away', async () => {
+  const { signInAgy } = loadTs('src/main/agySignIn.ts');
+  const { spawn, calls } = stubSpawn();
+  const forced = [];
+  const markerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-marker-'));
+  await signInAgy({ cwd: '/t', bin: 'agy', baseEnv: {}, path: '/usr/bin', terminal: 'kitty', platform: 'linux', spawn, markerDir, refresh: (f) => forced.push(f) });
+  assert.deepEqual(forced, []);
+  fs.writeFileSync(path.join(markerDir, 'ran'), '');
+  calls[0].child.emit('exit', 0);
+  assert.deepEqual(forced, [true]);
+});
+
+test('a terminal that exits before agy ran falls through to the next one without probing', async () => {
+  const { signInAgy } = loadTs('src/main/agySignIn.ts');
+  const { spawn, calls } = stubSpawn();
+  const forced = [];
+  const markerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-marker-'));
+  await signInAgy({ cwd: '/t', bin: 'agy', baseEnv: {}, path: '/usr/bin', terminal: 'gnome-terminal', platform: 'linux', spawn, markerDir, refresh: (f) => forced.push(f) });
+  calls[0].child.emit('exit', 1);
+  await new Promise((r) => setImmediate(r));
+  assert.deepEqual(forced, []);
+  assert.equal(calls.length, 2);
+});
+
+test('each terminal gets the argument shape it understands', () => {
+  const { terminalArgs, terminalShape } = loadTs('src/main/agySignIn.ts');
+  const cmd = ['a', 'b'];
+  assert.deepEqual(terminalArgs(terminalShape('gnome-terminal'), cmd), ['--wait', '--', 'a', 'b']);
+  assert.deepEqual(terminalArgs(terminalShape('x-terminal-emulator', '/usr/bin/gnome-terminal.wrapper'), cmd), ['--wait', '--', 'a', 'b']);
+  assert.deepEqual(terminalArgs(terminalShape('xfce4-terminal'), cmd), ['--disable-server', '-x', 'a', 'b']);
+  assert.deepEqual(terminalArgs(terminalShape('kitty'), cmd), cmd);
+  assert.deepEqual(terminalArgs(terminalShape('xterm'), cmd), ['-e', 'a', 'b']);
+});
+
+test('a forced refresh during a running probe queues a fresh probe after it', async () => {
+  const { AgyQuotaGauge } = loadTs('src/main/agyQuotaGauge.ts');
+  const { AGY_SIGNED_OUT_ERROR } = loadTs('src/main/agyQuotaParse.ts');
+  const quota = { at: 1, pools: [] };
+  const releases = [];
+  let n = 0;
+  const probe = () => new Promise((res) => { const k = n++; releases.push(() => res(k === 0 ? { error: AGY_SIGNED_OUT_ERROR } : { quota })); });
+  const g = new AgyQuotaGauge(probe, () => '/t');
+  const first = g.refresh(true);
+  const forced = g.refresh(true);
+  releases[0]();
+  await first;
+  assert.equal(g.get().error, AGY_SIGNED_OUT_ERROR);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(n, 2);
+  releases[1]();
+  await forced;
+  assert.equal(g.get().error, null);
+  assert.deepEqual(g.get().quota, quota);
+});
+
+test('the agyQuota:signIn handler refreshes the real gauge when the terminal closes', async () => {
+  const { AgyQuotaGauge } = loadTs('src/main/agyQuotaGauge.ts');
+  const { agySignInHandler } = loadTs('src/main/agySignIn.ts');
+  let probes = 0;
+  const gauge = new AgyQuotaGauge(async () => { probes++; return { quota: { at: 1, pools: [] } }; }, () => '/t');
+  const { spawn, calls } = stubSpawn();
+  const markerDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-marker-'));
+  const handler = agySignInHandler(gauge, { cwd: () => '/t', bin: 'agy', baseEnv: {}, path: () => '/usr/bin', terminal: () => 'kitty', spawn, markerDir, platform: 'linux' });
+  assert.deepEqual(await handler(), { ok: true });
+  fs.writeFileSync(path.join(markerDir, 'ran'), '');
+  calls[0].child.emit('exit', 0);
+  await new Promise((r) => setImmediate(r));
+  assert.equal(probes, 1);
+});
+
+test('a signed-out error after an earlier reading still gets the sign-in notice', () => {
+  const { agyChipNotice, AGY_SIGNED_OUT_ERROR } = loadTs('src/main/agyQuotaParse.ts');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/agyQuota.ts'), 'utf8');
+  assert.match(src, /agyQuota:notice', \(\) => \{ const g = gauge\.get\(\); return agyChipNotice\(g\.error\)/);
+  assert.equal(agyChipNotice(AGY_SIGNED_OUT_ERROR), 'agy signed out');
+});
+
+test('the chip click calls the sign-in and surfaces its error', async () => {
+  const { runAgySignIn } = loadTs('src/shared/agySignInClick.ts');
+  const seen = [];
+  let called = 0;
+  await runAgySignIn(async () => { called++; return { error: 'no terminal' }; }, (e) => seen.push(e));
+  assert.equal(called, 1);
+  assert.deepEqual(seen, [null, 'no terminal']);
+  const chip = fs.readFileSync(path.join(__dirname, '..', 'src/renderer/src/components/AgyQuotaChip.tsx'), 'utf8');
+  assert.match(chip, /onClick=\{signIn\}/);
+  assert.match(chip, /runAgySignIn\(window\.cth\.agyQuotaSignIn/);
+  assert.match(chip, /if \(notice \|\| !quota/);
 });

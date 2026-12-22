@@ -10,8 +10,9 @@ import { suiteRank } from '../shared/reviewWait';
 import type { FfMergeEval, FfMergeInput } from './mergeEvalHost';
 import { GATE_HOLD_MAX_ATTEMPTS, type GateHold } from './gateHolds';
 import { noteDoneQueued } from './outboxSkip';
-import { type HarnessFfMergeDeps, type HarnessFfMergeOutcome, type QueuedCampSuite, defaultGit, ffMergeRunsGit, handleHarnessFfMerge, patchKeyOf, prepareQueuedCampSuite } from './harnessFfMerge';
+import { type HarnessFfMergeDeps, type HarnessFfMergeOutcome, type QueuedCampSuite, defaultGit, ffMergeRunsGit, handleHarnessFfMerge, patchKeyOf, prepareQueuedCampSuite, visualApprovalCovers } from './harnessFfMerge';
 import { type LandDeps, type LandOutcome, type LandScope, landAndPush } from './mergeLandPush';
+import { TARGET_UPSTREAM_KIND, type TargetHeld, type TargetUpstreamRow, type UpstreamGateDeps, gateTargetUpstream, reportTargetHeld } from './targetUpstream';
 
 /** One string per repo and target, so a push clears only the Boss-mail dedupe of failures on that pair. */
 const landScopeKey = (s: LandScope): string => `${s.repo}\n${s.target}`;
@@ -359,8 +360,10 @@ export function clearVerifying(this: HiveManager, full: string): void {
 
 /** A held done the gate declined: a pool card goes back to the pool, preferring the worker that did the work, with the
  *  reason on the card, so the worker's current card is not interrupted. False for a card the pool does not own. */
-export function returnDeclinedToPool(this: HiveManager, d: { branch: string; reason: string; cardId?: string; head?: string; failing?: readonly string[]; repo?: string; cause?: string }, worker: string): boolean {
+export function returnDeclinedToPool(this: HiveManager, d: { branch: string; reason: string; cardId?: string; head?: string; failing?: readonly string[]; redOnTarget?: readonly string[]; repo?: string; target?: string; cause?: string }, worker: string): boolean {
   const card = d.cardId ? this.cardRecord(d.cardId) as HiveTask | null : null;
+  // The fix card is filed whoever owns the declined card (declineToCard does the same for a card outside the pool).
+  if (card && card.status !== 'done') this.fileKnownRedFixCard(card.id, d.redOnTarget ?? [], { repo: d.repo, target: d.target });
   if (!card || card.assignment !== 'pool' || cardAuthor(card) !== worker || card.status === 'done') return false;
   const failing = (d.failing ?? []).filter((f) => f.length > 0);
   const note = `Camp gate declined ${d.branch}${d.head ? ` at ${d.head.slice(0, 8)}` : ''}: ${d.reason}`;
@@ -1158,7 +1161,7 @@ export function holdForMergeReview(this: HiveManager, task: HiveTask, action: Ap
       this.appendLog({ kind: 'approved-merge-exception', id: task.id, branch: action.branch, target: action.target, reason: `retrying after the merge review threw: ${e instanceof Error ? e.message : String(e)}` });
     }
   };
-  void reviewer.reviewBranch({ repo: action.repo, branch: action.branch, head, base: action.target, card: reviewCardBrief(task), ...(task && typeof task.id === 'string' ? { cardId: task.id } : {}) }).then(retry, retry);
+  void reviewer.reviewBranch({ repo: action.repo, branch: action.branch, head, base: action.target, card: reviewCardBrief(task, visualApprovalCovers(task as unknown as Record<string, unknown> | undefined, action.repo, action.target, head)), ...(task && typeof task.id === 'string' ? { cardId: task.id } : {}) }).then(retry, retry);
   return { assignee: null, boss: true };
 }
 
@@ -1196,7 +1199,7 @@ export function retryUnrunnableReviews(this: HiveManager, now: number = Date.now
       }
     };
     const card = ((this.readLedger() ?? []) as unknown[]).find((t) => (t as HiveTask | null)?.id === id) as HiveTask | undefined;
-    void reviewer.reviewBranch({ repo: w.action.repo, branch: w.action.branch, head: w.head, base: w.action.target, ...(card ? { card: reviewCardBrief(card) } : {}), cardId: id }).then(done, done);
+    void reviewer.reviewBranch({ repo: w.action.repo, branch: w.action.branch, head: w.head, base: w.action.target, ...(card ? { card: reviewCardBrief(card, visualApprovalCovers(card as unknown as Record<string, unknown>, w.action.repo, w.action.target, w.head)) } : {}), cardId: id }).then(done, done);
   }
 }
 
@@ -1334,6 +1337,12 @@ export function settleApprovedMerge(this: HiveManager, task: HiveTask, action: A
     return exception(attempt.reason);
   }
   if (attempt.kind === 'needs-rebase') {
+    // Card 491: a diverged or held target is the target's exception: the approval is held (the scan retries it), not sent back as a rebase.
+    const upstream = gateTargetUpstream(action.repo, action.target, targetUpstreamDeps.call(this, action.repo, action.target), { fetch: false });
+    if (!upstream.proceed && upstream.held) {
+      reportHeldTarget.call(this, upstream.held);
+      return this.holdInfraMerge(task, action, answer, 'target-repo', 'exception', upstream.reason ?? `${action.target} is held`);
+    }
     const attempts = (action.pendingRebase?.attempts ?? 0) + 1;
     if (attempts > MAX_REBASE_ROUNDS) return exception(`${action.branch} still does not fast-forward onto ${action.target} after ${MAX_REBASE_ROUNDS} rebase request(s)`);
     const pendingRebase = { approvedAt: action.pendingRebase?.approvedAt ?? now, requestedAt: now, answer, approvedHead: action.pendingRebase?.approvedHead ?? attempt.approvedHead, patchIds: attempt.patchIds, attempts };
@@ -1477,12 +1486,21 @@ export async function ffMergeOffMain(this: HiveManager, sender: string, msg: Hiv
 
 /** prepareQueuedCampSuite in the child; in place with a fake git or when the child cannot run it. */
 export async function prepareSuiteOffMain(this: HiveManager, plan: QueuedCampSuite, workerIdle?: () => boolean): Promise<ReturnType<typeof prepareQueuedCampSuite>> {
-  if (this.ffEvalInPlace()) return prepareQueuedCampSuite(plan, this.ffMergeDeps?.git, workerIdle);
+  // Card 491: the parent only reads the refs already on disk (no network on Camp's main process); the child fetches and syncs, and a held target it reports is mailed here, where the episode's log rows are.
+  const upstreamDeps = targetUpstreamDeps.call(this, plan.repo, plan.target);
+  const cached = gateTargetUpstream(plan.repo, plan.target, upstreamDeps, { fetch: false });
+  const heldEvidence = (held: TargetHeld, reason: string) => {
+    reportHeldTarget.call(this, held);
+    return { ...plan, rebaseFailure: reason, targetHeld: held };
+  };
+  if (!cached.proceed && cached.held) return heldEvidence(cached.held, cached.reason ?? `Target ${plan.target} is held.`);
+  const settle = (r: ReturnType<typeof prepareQueuedCampSuite>) => ('targetHeld' in r && r.targetHeld ? heldEvidence(r.targetHeld, r.rebaseFailure) : r);
+  if (this.ffEvalInPlace()) return settle(prepareQueuedCampSuite(plan, this.ffMergeDeps?.git, workerIdle, upstreamDeps, { fetch: false }));
   try {
-    return await this.mergeEval.prepareSuite({ plan, ...(workerIdle ? { workerIdle: workerIdle() } : {}) });
+    return settle(await this.mergeEval.prepareSuite({ plan, ...(workerIdle ? { workerIdle: workerIdle() } : {}) }));
   } catch (e) {
     this.appendLog({ kind: 'merge-eval-child-failed', branch: plan.branch, reason: e instanceof Error ? e.message.split('\n')[0] : String(e) });
-    return prepareQueuedCampSuite(plan, this.ffMergeDeps?.git, workerIdle);
+    return settle(prepareQueuedCampSuite(plan, this.ffMergeDeps?.git, workerIdle, upstreamDeps, { fetch: false }));
   }
 }
 
@@ -1556,6 +1574,42 @@ export function fileEngineLedgerAsk(this: HiveManager, text: string, nowMs: numb
 
 
 /** Card 2232: the ASK ME and log sinks of every merge route's landAndPush. Reuse an open question for a repeated failure. */
+/** Card 491: the newest target-upstream row for repo+target. The rows are read from log.jsonl, so a held episode survives a restart. */
+const targetUpstreamRowsByHive = new WeakMap<object, Map<string, TargetUpstreamRow>>();
+const upstreamKey = (repo: string, target: string) => `${repo}\n${target}`;
+export function lastTargetUpstreamRow(this: HiveManager, repo: string, target: string): TargetUpstreamRow | undefined {
+  const cached = targetUpstreamRowsByHive.get(this)?.get(upstreamKey(repo, target));
+  if (cached) return cached;
+  const root = this.root();
+  if (!root) return undefined;
+  let lines: string[];
+  try { lines = readFileSync(join(root, 'log.jsonl'), 'utf8').split('\n'); } catch { return undefined; }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (!lines[i].includes(TARGET_UPSTREAM_KIND)) continue;
+    let row: TargetUpstreamRow;
+    try { row = JSON.parse(lines[i]) as TargetUpstreamRow; } catch { continue; }
+    if (row.kind === TARGET_UPSTREAM_KIND && row.repo === repo && row.target === target) return row;
+  }
+  return undefined;
+}
+export function recordTargetUpstreamRow(this: HiveManager, row: TargetUpstreamRow): void {
+  let rows = targetUpstreamRowsByHive.get(this);
+  if (!rows) { rows = new Map(); targetUpstreamRowsByHive.set(this, rows); }
+  rows.set(upstreamKey(row.repo, row.target), row);
+  this.appendLog({ ...row } as Record<string, unknown>);
+}
+export function targetUpstreamDeps(this: HiveManager, repo: string, target: string): UpstreamGateDeps {
+  return { lastRow: () => lastTargetUpstreamRow.call(this, repo, target), log: (row) => recordTargetUpstreamRow.call(this, row) };
+}
+/** One Boss mail per held episode (the dedupe is the log row, see reportTargetHeld). */
+export function reportHeldTarget(this: HiveManager, held: TargetHeld): boolean {
+  return reportTargetHeld(held, {
+    lastRow: () => lastTargetUpstreamRow.call(this, held.repo, held.target),
+    send: (text) => { this.send({ to: this.registry().godId ?? 'god', act: 'inform', subject: 'Merge target held', body: text }, 'harness'); },
+    log: (row) => recordTargetUpstreamRow.call(this, row),
+  }).handled;
+}
+
 export function landDeps(this: HiveManager): LandDeps {
   const mailBoss = (question: string, cardId: string | undefined, land: LandScope | undefined): void => {
     const key = `${cardId ?? ''}\n${question.split('\n', 1)[0]}`;
@@ -1564,6 +1618,8 @@ export function landDeps(this: HiveManager): LandDeps {
     this.send({ to: this.registry().godId ?? 'god', act: 'inform', subject: 'Push failed after a merge', body: question }, 'harness');
   };
   return {
+    // Card 491: only a diverged target is the Boss's exception; other push failures stay Lime's ASK ME.
+    held: (h) => reportHeldTarget.call(this, h),
     log: (e) => {
       if (e.state === 'pushed') {
         const pushed = landScopeKey(e);

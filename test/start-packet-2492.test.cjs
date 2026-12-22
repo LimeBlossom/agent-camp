@@ -14,7 +14,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
-const { START_PACKET_PART_CAP, startPacketText } = loadTs('src/shared/startPacket.ts');
+const { START_PACKET_PART_CAP, START_PACKET_BRIEF_CAP, startPacketText } = loadTs('src/shared/startPacket.ts');
 const { startPromptText } = loadTs('src/shared/dormantWake.ts');
 const { CORE_PROTOCOL_ESSENTIALS, buildCore } = loadTs('src/main/contextPack.ts');
 const { countOrientingCalls, orientingReport } = loadTs('src/main/orientCalls.ts');
@@ -94,13 +94,31 @@ test('an oversize brief is cut at the cap and the prompt names the file holding 
 test('startPacketText cuts each part at the cap and omits a part with nothing in it', () => {
   const text = startPacketText({
     cardText: '# c [todo] t', cardPath: '/p/tasks.json',
-    brief: 'B'.repeat(START_PACKET_PART_CAP + 500), briefPath: '/p/brief.md',
+    brief: 'B'.repeat(START_PACKET_BRIEF_CAP + 500), briefPath: '/p/brief.md',
     handoff: undefined, history: '', informs: [], inboxDir: '/p/inbox', git: null
   });
   assert.match(text, /\/p\/brief\.md/);
-  assert.doesNotMatch(text, new RegExp('B{' + (START_PACKET_PART_CAP + 1) + '}'));
+  assert.doesNotMatch(text, new RegExp('B{' + (START_PACKET_BRIEF_CAP + 1) + '}'));
   assert.doesNotMatch(text, /handoff/i);
   assert.doesNotMatch(text, /branch/i);
+});
+
+test('the Brief has its own 6000-char cap; every other part stays at 3000', () => {
+  assert.equal(START_PACKET_BRIEF_CAP, 6000);
+  assert.equal(START_PACKET_PART_CAP, 3000);
+  const base = { cardText: '# c [todo] t', cardPath: '/p/tasks.json', informs: [], inboxDir: '/p/inbox', git: null };
+  const whole = startPacketText({ ...base, brief: 'B'.repeat(5500), briefPath: '/p/brief.md', history: '' });
+  assert.match(whole, /B{5500}/);
+  assert.doesNotMatch(whole, /\[cut:/);
+  const cutBrief = startPacketText({ ...base, brief: 'B'.repeat(7000), briefPath: '/p/brief.md', history: '' });
+  assert.match(cutBrief, /B{6000}\n\[cut: 1000 more chars; all of it is in \/p\/brief\.md\]/);
+  assert.doesNotMatch(cutBrief, /B{6001}/);
+  const other = startPacketText({ ...base, handoff: 'H'.repeat(3500), handoffPath: '/p/handoff.md', history: 'N'.repeat(3500), historyPath: '/p/notes.md', sendBackHistory: 'S'.repeat(3500), sendBackHistoryPath: '/p/sb.md' });
+  assert.doesNotMatch(other, /H{3001}/);
+  assert.match(other, /\[cut: 500 more chars; all of it is in \/p\/handoff\.md\]/);
+  assert.doesNotMatch(other, /N{3001}/);
+  assert.doesNotMatch(other, /S{3001}/);
+  assert.match(other, /\[cut: 500 older chars; all of it is in \/p\/notes\.md\]/);
 });
 
 test('the Boss session gets no start packet', async (t) => {

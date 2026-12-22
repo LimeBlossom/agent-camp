@@ -35,7 +35,7 @@ export function shortModelName(model: string | undefined): string {
   return m.replace(/[[\]()]/g, ' ').replace(/\s+/g, ' ').trim() || raw;
 }
 
-/** An agent tile's sub-line: the live session's model name alone ("Opus 5.5"), or ''
+/** An agent tile's sub-line: the live session's model name alone ("Opus 5.6"), or ''
  *  when there is no session (dormant, between cards) or no model known. */
 export function tileModelLine(ptyId: string | undefined, liveModel: string | undefined): string {
   const model = (liveModel ?? '').replace(/\[[^\]]*\]$/, '').trim();

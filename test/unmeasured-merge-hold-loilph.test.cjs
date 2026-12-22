@@ -99,11 +99,15 @@ test('hive writes the tokens the held merge re-derived onto the card and sets th
   hive.writeTasks([card(atDone, { status: 'doing', steps: [{ title: 'work', kind: 'code' }] })]);
   fs.writeFileSync(path.join(home, 'hive', 'agents', 'w1', 'outbox', 'done.json'), JSON.stringify({ ...doneMsg, body: `${doneMsg.body} (worktree ${r.wt}).\n${GREEN}` }));
   // A render not yet cached runs in a child and leaves the done in the outbox: route again until the hold lands.
+  // No wall-clock budget or timer: each round awaits the hive's own in-flight work (the render child is an ffEvals entry routeSettled waits on), then yields one event-loop turn; a hold that never lands ends at the runner's timeout.
+  // The old loop gave the render child a fixed 10s wall budget and awaited only campSuiteQueue, so under CPU load (48 busy loops on 32 cores) it failed 2 of 8 runs where this loop passes 8 of 8.
   const held = () => hive.tasks().tasks.find((c) => c.id === CARD).tokens.net === 'higher';
-  for (let i = 0; i < RENDER_WAIT_ROUTES && !held(); i++) {
+  while (!held()) {
     hive.routeOnce();
+    await hive.routeSettled();
+    await hive.approvedRunsIdle();
     await hive.campSuiteQueue;
-    if (!held()) await new Promise((res) => setTimeout(res, RENDER_WAIT_MS));
+    if (!held()) await new Promise((res) => setImmediate(res));
   }
   const after = hive.tasks().tasks.find((c) => c.id === CARD);
   assert.equal(after.tokens.net, 'higher', 'the card carries what the held head costs');
@@ -112,8 +116,6 @@ test('hive writes the tokens the held merge re-derived onto the card and sets th
 });
 
 // Card lopl96: a head that renders but changes wake code cannot be priced either, so the merge tool holds it as the done path does.
-const RENDER_WAIT_ROUTES = 40;
-const RENDER_WAIT_MS = 250;
 const WAKE_EDIT = { 'src/main/wakeLopl96.ts': 'export const WAKE_LOPL96 = 1;\n' };
 
 test('netHigherMergeHold holds a renderable wake-code head under harness-derived tokens', (t) => {

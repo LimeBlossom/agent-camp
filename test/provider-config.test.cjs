@@ -108,8 +108,8 @@ test('an explicit Claude launch preserves a configured wrapper and its arguments
 
 test('model picker options stay provider-specific', () => {
   assert.equal(
-    modelsForProvider('claude').find((model) => model.id === 'claude-opus-5-5[1m]')?.label,
-    'Opus 5.5 · 1M'
+    modelsForProvider('claude').find((model) => model.id === 'claude-opus-5-6[1m]')?.label,
+    'Opus 5.6 · 1M'
   );
   assert.deepEqual(
     modelsForProvider('codex').map((model) => model.id),

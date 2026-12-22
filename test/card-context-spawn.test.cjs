@@ -198,6 +198,22 @@ test('a spawn on a card whose project has no projects.json entry fails loudly', 
   await assert.rejects(f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome }), /ChillSeekers[\s\S]*projects\.json|projects\.json[\s\S]*ChillSeekers/);
 });
 
+test('claude worker: claude.ai-synced skills found on disk are turned off as anthropic-skills:<name>', async (t) => {
+  const f = floor(t);
+  sh(f.repo, 'branch', 'bulb/wwr-x');
+  f.setCards([artCard()]);
+  const synced = path.join(f.home, '.claude', 'skills', 'synced', 'some-id');
+  for (const n of ['pdf', 'xlsx']) {
+    fs.mkdirSync(path.join(synced, n), { recursive: true });
+    fs.writeFileSync(path.join(synced, n, 'SKILL.md'), '---\nname: ' + n + '\n---\n');
+  }
+  fs.writeFileSync(path.join(f.home, '.claude', 'skills', 'synced', 'manifest.json'), '{}');
+  const s = settingsOf(await f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome }));
+  assert.equal(s.skillOverrides['anthropic-skills:pdf'], 'off');
+  assert.equal(s.skillOverrides['anthropic-skills:xlsx'], 'off');
+  assert.ok(!Object.keys(s.skillOverrides).includes('manifest.json'));
+});
+
 test('claude worker: settings exclude the global CLAUDE.md, rules and auto-memory, and turn off untagged skills', async (t) => {
   const f = floor(t);
   sh(f.repo, 'branch', 'bulb/wwr-x');
@@ -210,7 +226,7 @@ test('claude worker: settings exclude the global CLAUDE.md, rules and auto-memor
   assert.ok(s.claudeMdExcludes.includes(path.join(f.home, '.claude', 'CLAUDE.md')), JSON.stringify(s.claudeMdExcludes));
   assert.ok(s.claudeMdExcludes.includes(path.join(f.home, '.claude', 'rules', '**')), JSON.stringify(s.claudeMdExcludes));
   assert.equal(s.autoMemoryEnabled, false, 'claudeMdExcludes cannot drop auto-memory MEMORY.md (step 1); this does');
-  assert.deepEqual(s.skillOverrides, { 'test-scope': 'off', dataviz: 'off', 'claude-api': 'off', 'claude-approvals': 'off', 'update-config': 'off' }, 'the image-making step tags only screenshot-review; built-ins no worker uses are off too');
+  assert.deepEqual(s.skillOverrides, { 'test-scope': 'off', dataviz: 'off', 'claude-api': 'off', 'claude-approvals': 'off', 'update-config': 'off', 'code-review': 'off' }, 'the image-making step tags only screenshot-review; built-ins no worker uses are off too');
   assert.deepEqual(s.attribution, { commit: '', pr: '' }, 'no Claude co-author trailer on commits or PR text');
   assert.equal(inj.env.HIVE_PACK, '1');
   assert.deepEqual(s.permissions.deny, ['Agent(zed-seat)'], 'user-level agents are denied by name so they leave the Agent tool listing');
@@ -221,12 +237,15 @@ test('claude worker: the pack rides in --append-system-prompt, keyed to the curr
   const f = floor(t);
   sh(f.repo, 'branch', 'bulb/wwr-x');
   f.setCards([artCard()]);
-  const prompt = promptOf(await f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome }));
+  const inj = await f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome });
+  const prompt = promptOf(inj);
+  const seat = inj.kickoff;
   assert.ok(prompt.includes(VISUAL_CHECK_TIERS), 'the core is in');
-  assert.ok(prompt.includes(ART_POINTER), 'the image-making step\'s memory line is in');
-  assert.ok(!prompt.includes(CODE_POINTER), 'the finished tests step\'s code line is not');
+  assert.ok(seat.includes(ART_POINTER), 'the image-making step\'s memory line is in the seat');
+  assert.ok(!seat.includes(CODE_POINTER), 'the finished tests step\'s code line is not');
+  assert.ok(!prompt.includes(ART_POINTER), 'the shared pack holds no per-card pointer');
   for (const s of ['INDEX-HEADER-SENTINEL', 'MEMORY-BODY-SENTINEL', 'SKILL-BODY-SENTINEL', 'GLOBAL-SENTINEL', 'HOUSE-RULES-SENTINEL']) {
-    assert.ok(!prompt.includes(s), `${s} leaked into the pack`);
+    assert.ok(!prompt.includes(s) && !seat.includes(s), `${s} leaked into the pack`);
   }
 });
 

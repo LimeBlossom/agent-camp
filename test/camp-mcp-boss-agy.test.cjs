@@ -67,10 +67,14 @@ test('an agy Boss is told it has the camp tools', async (t) => {
   assert.match(promptOf(inj), /MCP servers:[^\n]*\bcamp\b/);
 });
 
-test('an agy worker spawn does not register camp', async (t) => {
+test('an agy worker spawn does not register camp, and refuses with card-tools-missing when none is registered (card 651)', async (t) => {
   const { hiveHome, mcpConfig, hive } = fixture(t);
   hive.setUserConfigHome(os.homedir());
-  await hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'antigravity', cwd: hiveHome });
+  const rows = [];
+  const appendLog = hive.appendLog.bind(hive);
+  hive.appendLog = (row, ...rest) => { rows.push(row); return appendLog(row, ...rest); };
+  await assert.rejects(hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'antigravity', cwd: hiveHome }), /no card tools/);
+  assert.ok(rows.some((e) => e.kind === 'card-tools-missing'), JSON.stringify(rows.map((e) => e.kind)));
   assert.equal(readServers(mcpConfig).camp, undefined);
 });
 

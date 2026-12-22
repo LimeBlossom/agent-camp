@@ -14,7 +14,7 @@ import type { JailPlan } from './agentJail';
 
 export type AgentSdkWakeKind = 'todo' | 'doing' | 'rework' | 'inbox';
 export const AGENT_SDK_WAKE_KINDS: readonly AgentSdkWakeKind[] = ['todo', 'doing', 'rework', 'inbox'];
-export const AGENT_SDK_DEFAULT_MODEL = 'claude-sonnet-5-5';
+export const AGENT_SDK_DEFAULT_MODEL = 'claude-sonnet-5-6';
 export const AGENT_SDK_DEFAULT_MAX_BUDGET_USD = 1;
 export const AGENT_SDK_DEFAULT_MAX_TURNS = 40;
 export const AGENT_SDK_DEFAULT_TIMEOUT_SEC = 1500;

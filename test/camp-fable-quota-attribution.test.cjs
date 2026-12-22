@@ -80,7 +80,7 @@ test('report attributes only confirmed inference, deduplicates cumulative sessio
       { ts: '2026-11-20T10:05:00.000Z', kind: 'model-pick', agentId: 'snivy', card: 'card-pick-only', chosen: 'claude/claude-fable-5-2', tier: 'top', assignmentReason: 'manual-pick', sessionId: 'session-b' },
       { ts: '2026-11-20T10:06:00.000Z', kind: 'model-pick', agentId: 'bulbasaur', card: 'card-opus', chosen: 'claude/claude-opus-5-5', tier: 'strong', assignmentReason: 'fallback', sessionId: 'session-c' },
       { ts: '2026-11-20T10:07:00.000Z', kind: 'inference-confirmed', agentId: 'bulbasaur', card: 'card-opus', sessionId: 'session-c', model: 'claude-opus-5-5', funding: 'api' },
-      { ts: '2026-11-20T10:08:00.000Z', kind: 'inference-confirmed', agentId: 'unknown', sessionId: 'session-d', model: 'claude-sonnet-5-5', funding: 'unknown' }
+      { ts: '2026-11-20T10:08:00.000Z', kind: 'inference-confirmed', agentId: 'unknown', sessionId: 'session-d', model: 'claude-sonnet-5-6', funding: 'unknown' }
     ],
     usage: [
       { ts: '2026-11-20T10:04:00.000Z', agent_id: 'grookey', session_id: 'session-a', model: 'claude-fable-5-2', input: 100, output: 20, usd: 0 },
@@ -95,6 +95,6 @@ test('report attributes only confirmed inference, deduplicates cumulative sessio
   assert.equal(report.cards.find((row) => row.card === 'card-fable').activity[0].assignmentReason, 'escalation');
   assert.equal(report.cards.find((row) => row.card === 'card-pick-only').activity[0].status, 'picked-no-confirmed-inference');
   assert.equal(report.cards.find((row) => row.card === 'card-opus').activity[0].model, 'claude-opus-5-5');
-  assert.ok(report.unattributed.some((row) => row.model === 'claude-sonnet-5-5'));
+  assert.ok(report.unattributed.some((row) => row.model === 'claude-sonnet-5-6'));
   assert.equal(report.attributionLimit, 'Quota readings are account-wide timing evidence; they cannot assign provider usage to a card or include activity outside Camp.');
 });

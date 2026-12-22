@@ -14,6 +14,7 @@ import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { CAMP_TEMP_PREFIX, campTempDir, isOrphan, processCwds } from './campTempDir';
 import { mergePreflight, type PreflightCheck } from './mergePreflight';
 import type { PushOutcome } from './pushTarget';
 import { cleanGitEnv, gitTextEnv, suiteNode } from './suiteNode';
@@ -190,52 +191,15 @@ export function approveReplyLine(a: Pick<ApproveAction, 'branch' | 'target' | 'h
   return `Reply **good** to merge \`${a.branch}\` @ \`${short(a.head)}\` into \`${a.target}\` (fast-forward only, then the harness pushes the target to its upstream, never forced). Any other reply goes to the worker as a change request.`;
 }
 
-export type ApproveClass = 'approve' | 'ambiguous' | 'change';
+export { type ApproveClass, APPROVE_ALLOWLIST, classifyApproveAnswer, classifyAskAnswer } from '../shared/askAnswerClass';
 
-/** The whole answers that approve an on_approve merge ask. An answer approves only when all of it, normalised, is one
- *  entry: no lead word with a note, no stripping of questions. Anything else (extra words, a question, a negation) is not
- *  an approval, so nothing can be misread as one. */
-export const APPROVE_ALLOWLIST: readonly string[] = ['good', 'yes', 'yep', 'yeah', 'ok', 'okay', 'fine', "it's fine", 'its fine', 'looks good', 'lgtm', 'ship it', 'merge it', 'go ahead', 'approved', 'sounds good'];
-const NEGATIVE = /^(?:no|nope|nah|not|wait|hold|reject(?:ed)?|don'?t|do not|bad)\b/;
-/** Allowlist words that, followed by more words, hedge an approval ("good but fix X"): for the Boss, not the worker. */
-const HEDGE_LEADS = ['good', 'approve', 'approved', 'merge', 'lgtm', 'looks good', 'ship it', 'merge it', "it's fine", 'fine', 'ok', 'okay', 'yes'];
-
-/** Trim, lowercase, straight apostrophes, collapsed spaces; markdown quotes and trailing . ! and emoji dropped. */
-const normAnswer = (a: string): string =>
-  a
-    .replace(/[\u2018\u2019]/g, "'")
-    .trim()
-    .toLowerCase()
-    .replace(/^[\s`'"*_]+/, '')
-    .replace(/[\s`'"*_.!\p{Extended_Pictographic}\u200d\ufe0f]+$/u, '')
-    .replace(/\s+/g, ' ');
-
-/** approve: the whole answer is one APPROVE_ALLOWLIST entry. ambiguous: a hedged approve ("good but ..."), a negative or a
- *  question, for the Boss. change: anything else, for the worker. A conditional note ("merge, after CI passes", "lgtm (once
- *  green)") is never approve: it is not an allowlist entry, and a hedge lead word plus a separator is ambiguous. */
-export function classifyApproveAnswer(a: string): ApproveClass {
-  const n = normAnswer(a);
-  if (!n) return 'ambiguous';
-  if (APPROVE_ALLOWLIST.includes(n)) return 'approve';
-  if (n.includes('?') || NEGATIVE.test(n)) return 'ambiguous';
-  if (HEDGE_LEADS.some((w) => n.startsWith(w) && /^[\s,;:.!]/.test(n.slice(w.length)))) return 'ambiguous';
-  return 'change';
-}
-
-/** classifyApproveAnswer for an answer to the ask `entry`: an option label the ask flagged as approving (ask_lime approve_answers)
- *  approves exactly, whatever the label says; any other answer reads as before. */
-export function classifyAskAnswer(entry: { approves?: unknown } | undefined, a: string): ApproveClass {
-  const approves = Array.isArray(entry?.approves) ? entry.approves : [];
-  const n = normAnswer(a);
-  if (n && approves.some((l) => typeof l === 'string' && normAnswer(l) === n)) return 'approve';
-  return classifyApproveAnswer(a);
-}
-
+/** A git child that stalls (a lock, a dead mount) must not hold the router: it fails the call instead. */
+const GIT_SYNC_TIMEOUT_MS = 120_000;
 export type GitResult = { status: number; stdout: string; stderr: string };
 export type ApprovedGitRunner = (cwd: string, args: string[], input?: string) => GitResult;
 /** The real adapter: one spawnSync of git -C cwd. */
 export const nodeApprovedGit: ApprovedGitRunner = (cwd, args, input) => {
-  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', input, env: gitTextEnv(), maxBuffer: GIT_SYNC_MAX_BUFFER });
+  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', input, env: gitTextEnv(), maxBuffer: GIT_SYNC_MAX_BUFFER, timeout: GIT_SYNC_TIMEOUT_MS });
   return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr || (r.error ? r.error.message : '') };
 };
 let activeGit: ApprovedGitRunner = nodeApprovedGit;
@@ -516,8 +480,11 @@ export function approvedTestFiles(repo: string, base: string, tip: string): stri
 const APPROVED_TEST_TIMEOUT_MS = 15 * 60 * 1000;
 const TEST_TAIL_LINES = 12;
 const TEST_OUTPUT_KEEP_CHARS = 64 * 1024;
-/** Scratch worktrees are `<tmp>/camp-approved-<pid>-<random>`: the pid names the Camp that owns one, so a startup prune
- *  removes only those whose Camp is gone. */
+/** A scratch worktree is `<owner>/wt`, <owner> being a campTempDir('approved') folder whose name encodes the Camp that owns
+ *  it, so a startup prune removes only those whose Camp is gone. Before that the worktree was `<tmp>/camp-approved-<pid>-<random>`
+ *  itself, and the pid in the name was the owner. */
+const APPROVED_KIND = 'approved';
+const APPROVED_TREE = 'wt';
 const APPROVED_SCRATCH_PREFIX = 'camp-approved-';
 const OWNED_SCRATCH = /^camp-approved-(\d+)-/;
 
@@ -599,10 +566,11 @@ function landByCherryPick(repo: string, target: string, tip: string, branch: str
   const untracked = touched.length ? git(repo, ['ls-files', '--others', '--', ...touched]).stdout.split('\n').map((s) => s.trim()).filter(Boolean) : [];
   if (untracked.length) return { kind: 'exception', reason: `cherry-pick onto ${target} failed, not a conflict: untracked ${untracked.join(', ')} would be overwritten`, infra: 'target-repo' };
 
-  const scratch = fs.mkdtempSync(path.join(os.tmpdir(), `${APPROVED_SCRATCH_PREFIX}${process.pid}-`));
+  const scratchOwner = campTempDir(APPROVED_KIND);
+  const scratch = path.join(scratchOwner, APPROVED_TREE);
   const opened = git(repo, ['worktree', 'add', '--detach', scratch, start]);
   if (opened.status !== 0) {
-    fs.rmSync(scratch, { recursive: true, force: true });
+    fs.rmSync(scratchOwner, { recursive: true, force: true });
     return { kind: 'exception', reason: `could not open a scratch worktree at ${short(start)} for ${branch}: ${(opened.stderr || opened.stdout).trim()}`, infra: classifyInfra('worktree', opened.stderr || opened.stdout) };
   }
   let files: string[];
@@ -679,7 +647,7 @@ function dropScratch(repo: string, scratch: string): void {
   const link = path.join(scratch, 'node_modules');
   try { if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link); } catch { /* no link */ }
   git(repo, ['worktree', 'remove', '--force', scratch]);
-  fs.rmSync(scratch, { recursive: true, force: true });
+  fs.rmSync(path.dirname(scratch), { recursive: true, force: true });
   git(repo, ['worktree', 'prune']);
 }
 
@@ -696,14 +664,22 @@ export function pruneApprovedScratch(root: string = os.tmpdir()): string[] {
   let names: string[];
   try { names = fs.readdirSync(root); } catch { return []; }
   const removed: string[] = [];
+  let cwds: string[] | null | undefined;
   for (const name of names) {
-    if (!name.startsWith(APPROVED_SCRATCH_PREFIX)) continue;
-    const owner = OWNED_SCRATCH.exec(name);
-    if (owner && pidAlive(Number(owner[1]))) continue;
+    const marked = name.startsWith(`${CAMP_TEMP_PREFIX}${APPROVED_KIND}-`);
+    if (!marked && !name.startsWith(APPROVED_SCRATCH_PREFIX)) continue;
     const dir = path.join(root, name);
+    if (marked) {
+      cwds ??= processCwds();
+      if (!isOrphan(dir, false, cwds)) continue;
+    } else {
+      const owner = OWNED_SCRATCH.exec(name);
+      if (owner && pidAlive(Number(owner[1]))) continue;
+    }
+    const tree = marked ? path.join(dir, APPROVED_TREE) : dir;
     let gitDir: string | null = null;
-    try { gitDir = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(path.join(dir, '.git'), 'utf8'))?.[1]?.trim() ?? null; } catch { /* not a worktree */ }
-    const link = path.join(dir, 'node_modules');
+    try { gitDir = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(path.join(tree, '.git'), 'utf8'))?.[1]?.trim() ?? null; } catch { /* not a worktree */ }
+    const link = path.join(tree, 'node_modules');
     try { if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link); } catch { /* no link */ }
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch { continue; }
     removed.push(dir);
@@ -901,6 +877,7 @@ export function rebaseTimeoutReason(assignee: string, waitedMs: number): string 
 
 /** Lime said good to a merge ask whose card tokens changed after the ask: his approval is not recorded, nothing merges. */
 export const TOKENS_MOVED_NOTE = 'Lime answered good, but the card\'s Token cost changed after the ask he answered, so the harness did not record his approval or merge. Ask Lime again on the current tokens.';
+export const QUESTION_NOTE = 'Lime asked a question instead of answering. The ask stays open and nothing was merged or sent to a worker: answer him on the card.';
 export const AMBIGUOUS_NOTE = 'The card carries an approved-merge action, but this answer is not a plain approve, so the harness neither merged nor reopened the card.';
 
 export function awaitingMergeNote(assignee: string, unblocked: boolean): string {

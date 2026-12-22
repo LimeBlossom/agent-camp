@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { AGENT_GUARDS, type GuardId } from './agentGuard';
+import { MEMORY_GUARD_ID, MEMORY_GUARD_PROMPT_LINE } from './memoryGuard';
 import { VISUAL_CHECK_TIERS, WORK_KINDS } from '../shared/workKind';
 
 /** Days of log.jsonl a guard's denial rate is measured over. */
@@ -23,6 +24,13 @@ export const CORE_PROTOCOL_ESSENTIALS = [
 
 const DAY_MS = 86_400_000;
 
+/** Every guard whose denial rate can put its rule in the core: the agent guards plus the memory.md guard. */
+export type CoreGuardId = GuardId | typeof MEMORY_GUARD_ID;
+export const CORE_GUARDS: Record<CoreGuardId, { promptLine: string; reason: RegExp }> = {
+  ...AGENT_GUARDS,
+  [MEMORY_GUARD_ID]: { promptLine: MEMORY_GUARD_PROMPT_LINE, reason: /^Denied by Camp: a shell command naming memory\.md/ }
+};
+
 export interface GuardLogEntry { kind?: unknown; ts?: unknown; guard?: unknown; reason?: unknown }
 
 function entryMs(ts: unknown): number {
@@ -31,17 +39,17 @@ function entryMs(ts: unknown): number {
   return NaN;
 }
 
-function guardOf(e: GuardLogEntry): GuardId | undefined {
-  if (typeof e.guard === 'string' && Object.hasOwn(AGENT_GUARDS, e.guard)) return e.guard as GuardId;
+function guardOf(e: GuardLogEntry): CoreGuardId | undefined {
+  if (typeof e.guard === 'string' && Object.hasOwn(CORE_GUARDS, e.guard)) return e.guard as CoreGuardId;
   if (e.guard != null || typeof e.reason !== 'string') return undefined;
   const reason = e.reason;
-  return (Object.keys(AGENT_GUARDS) as GuardId[]).find((id) => AGENT_GUARDS[id].reason.test(reason));
+  return (Object.keys(CORE_GUARDS) as CoreGuardId[]).find((id) => CORE_GUARDS[id].reason.test(reason));
 }
 
 /** Denials per day by guard over the last CORE_RATE_WINDOW_DAYS. */
-export function guardDenialRates(log: Iterable<GuardLogEntry>, nowMs: number): Partial<Record<GuardId, number>> {
+export function guardDenialRates(log: Iterable<GuardLogEntry>, nowMs: number): Partial<Record<CoreGuardId, number>> {
   const from = nowMs - CORE_RATE_WINDOW_DAYS * DAY_MS;
-  const counts: Partial<Record<GuardId, number>> = {};
+  const counts: Partial<Record<CoreGuardId, number>> = {};
   for (const e of log) {
     if (e?.kind !== 'guard-deny') continue;
     const ms = entryMs(e.ts);
@@ -49,8 +57,8 @@ export function guardDenialRates(log: Iterable<GuardLogEntry>, nowMs: number): P
     const id = guardOf(e);
     if (id) counts[id] = (counts[id] ?? 0) + 1;
   }
-  const rates: Partial<Record<GuardId, number>> = {};
-  for (const [id, n] of Object.entries(counts) as Array<[GuardId, number]>) rates[id] = n / CORE_RATE_WINDOW_DAYS;
+  const rates: Partial<Record<CoreGuardId, number>> = {};
+  for (const [id, n] of Object.entries(counts) as Array<[CoreGuardId, number]>) rates[id] = n / CORE_RATE_WINDOW_DAYS;
   return rates;
 }
 
@@ -68,9 +76,9 @@ export function readGuardDenials(logPath: string): GuardLogEntry[] {
 
 /** The worker core: protocol, the promptLine of every guard firing at or above the threshold, VISUAL_CHECK_TIERS. */
 export function buildCore(opts: { rates: Partial<Record<string, number>>; protocol?: string }): string {
-  const lines = (Object.keys(AGENT_GUARDS) as GuardId[])
+  const lines = (Object.keys(CORE_GUARDS) as CoreGuardId[])
     .filter((id) => (opts.rates[id] ?? 0) >= CORE_DENIAL_THRESHOLD)
-    .map((id) => `- ${AGENT_GUARDS[id].promptLine}`);
+    .map((id) => `- ${CORE_GUARDS[id].promptLine}`);
   return [
     opts.protocol ?? CORE_PROTOCOL_ESSENTIALS,
     lines.length ? `GUARDED (a denied command still costs a model call):\n${lines.join('\n')}` : '',
@@ -151,6 +159,16 @@ export function manifestLint(manifest: ContextManifest, have: { skills: string[]
   return problems;
 }
 
+/** Hive file holding the lint problems the Boss has already been mailed. */
+export const MANIFEST_LINT_MAILED_FILE = 'manifest-lint-mailed.json';
+
+/** Lint problems the Boss has not been mailed yet. `mailed` is what to store: the problems present now, so
+ *  one that is fixed and later comes back is mailed again. */
+export function manifestLintToMail(problems: string[], alreadyMailed: string[]): { fresh: string[]; mailed: string[] } {
+  const before = new Set(alreadyMailed);
+  return { fresh: problems.filter((p) => !before.has(p)), mailed: [...problems] };
+}
+
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** The line names the file as a whole token: a link target or a bare file name. */
 const namesFile = (line: string, file: string): boolean => new RegExp(`(^|[^\\w.-])${escapeRe(file)}($|[^\\w.-])`).test(line);
@@ -180,16 +198,34 @@ export function memoryPointer(line: string): string {
   return out.length > MEMORY_POINTER_CAP ? `${out.slice(0, MEMORY_POINTER_CAP - 1).trimEnd()}…` : out;
 }
 
-/** Core first, then the kind layer's memory lines, then volatile text, so the cached prefix holds.
+/** The pack in two parts. `shared` is core then the volatile text, and is byte-identical for every
+ *  worker given the same core and volatile; `pointers` is the kind layer's memory block, which differs per card.
+ *  The two together never exceed WORKER_PACK_CAP unless core plus volatile alone do: pointers are dropped from
+ *  the end (and one line counts them); only that unfixable case calls onOverCap.
  *  Skills are filtered in each engine's native catalog, never pasted here. */
-export function buildPack(opts: { core: string; layer: KindLayer; memoryIndex: string; memoryDir?: string; volatile?: string; onOverCap?: (chars: number) => void }): string {
+export function buildPackParts(opts: { core: string; layer: KindLayer; memoryIndex: string; memoryDir?: string; volatile?: string; onOverCap?: (chars: number) => void }): { shared: string; pointers: string } {
   const lines = memoryLines(opts.memoryIndex, opts.layer.memory).map(memoryPointer);
-  const memory = lines.length
-    ? `MEMORY for this step (${opts.memoryDir ?? 'the global memory folder'}; read a file when its line applies):\n${lines.join('\n')}`
-    : '';
-  const pack = [opts.core, memory, opts.volatile?.trim() ?? ''].filter(Boolean).join('\n\n');
-  if (pack.length > WORKER_PACK_CAP) opts.onOverCap?.(pack.length);
-  return pack;
+  const where = opts.memoryDir ?? 'the global memory folder';
+  const block = (kept: string[]): string => {
+    const left = lines.length - kept.length;
+    const leftOut = left ? [`- ${left} more pointer${left === 1 ? '' : 's'} left out to fit the pack; MEMORY.md in ${where} lists them.`] : [];
+    return `MEMORY for this step (${where}; read a file when its line applies):\n${[...kept, ...leftOut].join('\n')}`;
+  };
+  const volatile = opts.volatile?.trim() ?? '';
+  const size = (memory: string): number => [opts.core, memory, volatile].filter(Boolean).join('\n\n').length;
+  let pointers = lines.length ? block(lines) : '';
+  // The core and volatile text are never cut; the pointers give way from the end.
+  for (let kept = lines.length - 1; size(pointers) > WORKER_PACK_CAP && lines.length && kept >= -1; kept--) {
+    pointers = kept >= 0 ? block(lines.slice(0, kept)) : '';
+  }
+  if (size(pointers) > WORKER_PACK_CAP) opts.onOverCap?.(size(pointers));
+  return { shared: [opts.core, volatile].filter(Boolean).join('\n\n'), pointers };
+}
+
+/** Core first, then the kind layer's memory lines, then volatile text, so the cached prefix holds. */
+export function buildPack(opts: Parameters<typeof buildPackParts>[0]): string {
+  const { pointers } = buildPackParts(opts);
+  return [opts.core, pointers, opts.volatile?.trim() ?? ''].filter(Boolean).join('\n\n');
 }
 
 /** Claude `skillOverrides` turning off every skill the layer does not tag. */
@@ -213,32 +249,51 @@ export function memoryFileNames(memoryDir: string): string[] {
 }
 
 
-/** Built-in or synced skills no worker step uses; off for every worker (card 2472). */
-export const BUILTIN_SKILLS_OFF = ['dataviz', 'claude-api', 'claude-approvals', 'update-config'] as const;
+/** Built-in skills no worker step uses; off for every worker unless its layer tags them (card 2472).
+ *  Never add 'workflow-authoring': measured 2026-12-19, with it off and the Workflow tool allowed the
+ *  first request grows by 6,550 tokens. */
+export const BUILTIN_SKILLS_OFF = ['dataviz', 'claude-api', 'claude-approvals', 'update-config', 'code-review'] as const;
 
-/** claudeSkillOverrides over the user's skills, plus BUILTIN_SKILLS_OFF. */
-export function workerSkillOverrides(layer: KindLayer, userSkills: string[]): Record<string, 'off'> {
+/** The override key of a claude.ai-synced skill. */
+export const SYNCED_SKILL_PREFIX = 'anthropic-skills:';
+
+/** claudeSkillOverrides over the user's skills, plus BUILTIN_SKILLS_OFF and every claude.ai-synced
+ *  skill (`syncedSkills`, bare names); a name the layer tags, bare or prefixed, stays on. */
+export function workerSkillOverrides(layer: KindLayer, userSkills: string[], syncedSkills: string[] = []): Record<string, 'off'> {
   const out = claudeSkillOverrides(layer, userSkills);
-  for (const s of BUILTIN_SKILLS_OFF) out[s] = 'off';
+  const tagged = new Set(layer.skills);
+  for (const s of BUILTIN_SKILLS_OFF) if (!tagged.has(s)) out[s] = 'off';
+  for (const s of syncedSkills) {
+    if (!tagged.has(s) && !tagged.has(SYNCED_SKILL_PREFIX + s)) out[SYNCED_SKILL_PREFIX + s] = 'off';
+  }
   return out;
 }
 
 /** Interactive tools a headless worker never uses; every worker launch denies them. */
-export const WORKER_BASE_DISALLOWED_TOOLS = ['Artifact', 'SendFeedback', 'AskUserQuestion', 'ScheduleWakeup', 'ReportFindings'] as const;
+export const WORKER_BASE_DISALLOWED_TOOLS = ['Artifact', 'SendFeedback', 'AskUserQuestion', 'ScheduleWakeup', 'ReportFindings', 'Workflow'] as const;
 
 /** Tools the agent jail makes useless: no network for web tools, no cron, no notebooks, and the
  *  card's clone is already the worktree. */
 export const JAILED_USELESS_TOOLS = ['WebFetch', 'WebSearch', 'CronCreate', 'CronDelete', 'CronList', 'NotebookEdit', 'EnterWorktree'] as const;
 
-/** A worker's --disallowed-tools list. A user agent the layer does not list is hidden with an
- *  `Agent(<name>)` deny rule, Claude Code's supported way to keep a subagent type from a session. */
+/** Claude Code's built-in subagent types. One added upstream is listed to a network worker until it
+ *  is named here. */
+export const BUILTIN_AGENT_TYPES = ['claude', 'claude-code-guide', 'Explore', 'general-purpose', 'Plan', 'statusline-setup'] as const;
+
+/** A worker's --disallowed-tools list. A layer that lists no agents loses the whole Agent tool (its
+ *  type listing costs ~3k tokens; delegated reading goes through claude_helper), except on a network
+ *  card: there the web-fetch agent type is how a page is read, so Agent stays and every other type,
+ *  built-in or user, is hidden by name. Otherwise a user agent the layer does not list is hidden with
+ *  an `Agent(<name>)` deny rule, Claude Code's supported way to keep a subagent type from a session. */
 export function workerDisallowedTools(opts: { layer: KindLayer; userAgents: string[]; jailed: boolean; network?: boolean }): string[] {
   const keep = new Set(opts.layer.agents ?? []);
+  const noAgents = keep.size === 0 && !opts.network;
+  const hidden = keep.size === 0 ? [...BUILTIN_AGENT_TYPES, ...opts.userAgents] : opts.userAgents.filter((a) => !keep.has(a));
   const web = opts.network ? new Set(['WebFetch', 'WebSearch']) : new Set<string>();
   return [...new Set([
     ...WORKER_BASE_DISALLOWED_TOOLS,
     ...(opts.layer.disallowedTools ?? []),
-    ...opts.userAgents.filter((a) => !keep.has(a)).map((a) => `Agent(${a})`),
+    ...(noAgents ? ['Agent'] : hidden.map((a) => `Agent(${a})`)),
     ...(opts.jailed ? JAILED_USELESS_TOOLS : [])
   ])].filter((t) => !web.has(t));
 }

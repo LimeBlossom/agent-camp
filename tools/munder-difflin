@@ -11,7 +11,8 @@ export CAMP_REPO_PATH="${CAMP_REPO_PATH:-$HOME/src/munder-difflin}"
 # / is a spinning disk; Camp's merge suites, builds and agents write their temp trees under /home (an SSD) instead.
 export TMPDIR="${CAMP_TMPDIR:-$HOME/.cache/camp-tmp}"
 mkdir -p -- "$TMPDIR"
-if ! systemd-run --user --scope --slice=camp-ui.slice -q setsid -f "$app" "$@" \
+# OOMPolicy: the default (stop) ends all of Camp when the kernel kills any one of its children.
+if ! systemd-run --user --scope --slice=camp-ui.slice -q --property=OOMPolicy=continue setsid -f "$app" "$@" \
   </dev/null >/dev/null 2>&1; then
   printf 'Could not start Poke Camp in camp-ui.slice.\n' >&2
   exit 1

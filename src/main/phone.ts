@@ -40,6 +40,7 @@ import { readableTranscript, type PhoneSessionTranscript } from './phoneTranscri
 import { secretSlotBackend } from './backendKeys';
 import { sdkAgentView, sdkCardStatus, sdkRowFacts, type SdkStateSnapshot } from '../shared/sdkAgentView';
 import { currentCard, isWorking } from '../shared/agentCurrentCard';
+import { isQuestionAnswer } from '../shared/askAnswerClass';
 import type { AgentJob, AgentJobClearResult, AgentJobKillNotice } from '../shared/agentJobsView';
 export { stripAnsi, tailLines } from './phoneTranscript';
 
@@ -580,8 +581,11 @@ async function answer(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean; er
   if (!task || !open || open.q !== b.q) return { ok: false, error: 'question changed; refresh' };
   // Only a page older than the secret field posts a secret ask here; tell it to reload.
   if (open.secret !== undefined) return { ok: false, error: 'Camp updated: reload this page to answer', reload: true };
-  const qa = (task.humanQA ?? []).map((e) => (e === open ? { ...e, a: text, answeredAt: new Date().toISOString() } : e));
-  if (!deps.patchTask(task.id, { humanQA: qa })) return { ok: false, error: 'task changed; refresh' };
+  // A question is not an answer (card 656): the ask stays open and the router mails it to the Boss.
+  if (!isQuestionAnswer(open, text)) {
+    const qa = (task.humanQA ?? []).map((e) => (e === open ? { ...e, a: text, answeredAt: new Date().toISOString() } : e));
+    if (!deps.patchTask(task.id, { humanQA: qa })) return { ok: false, error: 'task changed; refresh' };
+  }
   if (deps.routeAnswer) deps.routeAnswer(task.id, open.q, text);
   else deps.sendToGod(`HUMAN ANSWER on task "${task.title ?? task.id}"`, humanAnswerBody(task, open.q, text));
   return { ok: true };

@@ -50,7 +50,7 @@ test('T2b projects.json edited between review open and accept: the accept uses t
   f.writeProjects(f.entriesFor(f.repo));
   f.report(f.accept());
   await f.settled();
-  await f.until(() => f.isDone() || f.onBase(head), 'the merge', 30000);
+  await f.until(() => f.isDone() || f.onBase(head), 'the merge');
   assert.ok(f.onBase(head), 'the branch merged into main through the edited entry');
   nothingToMerge(f);
 });

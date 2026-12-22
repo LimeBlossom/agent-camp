@@ -27,6 +27,8 @@ export interface CurrentStep extends CardStep {
 export interface StepView extends CardStep { number: number; state: 'done' | 'current' | 'todo' }
 
 export interface StepsCard {
+  id?: string;
+  title?: unknown;
   kind?: unknown;
   difficulty?: unknown;
   steps?: unknown;
@@ -57,8 +59,16 @@ export function isCoverageCard(card: StepsCard): boolean {
 
 const isStepList = (v: unknown): v is CardStep[] => stepsError(v) === undefined;
 
-/** Whether the card has a tests step by default: `tests` when set, else off in the small lane, else on for code (and an unset kind), off for any other kind. */
+/** Whether the card has a tests step by default: never for a deflake card, else `tests` when set, else off in the small lane, else on for code (and an unset kind), off for any other kind. */
+/** A generated deflake card ("Deflake <file>", id deflake-...): its whole fix is test files, so a tests-first checkpoint can never pass the judge. Derived, so no stored `tests` value can bring the step back. */
+export const DEFLAKE_TITLE_PREFIX = 'Deflake ';
+export const DEFLAKE_ID_PREFIX = 'deflake-';
+export function isDeflakeCard(card: StepsCard): boolean {
+  return (typeof card.id === 'string' && card.id.startsWith(DEFLAKE_ID_PREFIX)) || (typeof card.title === 'string' && card.title.startsWith(DEFLAKE_TITLE_PREFIX));
+}
+
 export function wantsTests(card: StepsCard): boolean {
+  if (isDeflakeCard(card)) return false;
   if (typeof card.tests === 'boolean') return card.tests;
   if (card.lane === 'small') return false;
   return !isWorkKind(card.kind) || card.kind === 'code';
@@ -174,4 +184,10 @@ export function reservedPinError(x: {
     ? `${x.agent}'s current step on ${x.cardId ?? 'its card'} is ${stepLabel(x.step)}`
     : `${x.agent} has no open card, so no step is reserved work`;
   return `pin to ${entryLabel(x.entry)} refused: ${describeReservation(r)}, and ${where}. It may be pinned while a step of a reserved kind is current`;
+}
+
+/** Whose step handoff a stepsDone patch triggers: a Boss override of a held design (card 471) advances the card's
+ *  assignee, since the step boundary skips the Boss itself; any other patch advances its sender. */
+export function stepAdvanceAgent(sender: string, patch: { designReview?: { bossOverride?: unknown } }, assignee: unknown): string {
+  return patch.designReview?.bossOverride === true && assignee ? String(assignee) : sender;
 }

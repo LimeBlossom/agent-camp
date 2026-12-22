@@ -81,10 +81,10 @@ export interface HarnessConfig {
   orchestratorMaySpawn?: boolean;
   mergeOnly?: boolean;
   defaultCommand: string;
-  /** Default model for newly spawned agents (e.g. 'claude-sonnet-5-5[1m]'); unset = CLI default. */
+  /** Default model for newly spawned agents (e.g. 'claude-sonnet-5-6[1m]'); unset = CLI default. */
   defaultModel?: string;
   /** Which provider+model powers the GOD orchestrator ("Michael"). Default
-   *  'claude' / 'claude-opus-5-5'. Mirrors src/main/config.ts. */
+   *  'claude' / 'claude-opus-5-6'. Mirrors src/main/config.ts. */
   godProvider?: AgentProvider;
   godModel?: string;
   /** Camp-wide model tiers (shared/modelTiers.ts), edited in Settings > AI Engines. */
@@ -182,7 +182,7 @@ export interface HarnessConfig {
 /** The Sonnet model with the 1M-token context window — used for Michael's prep
  *  assistant (cheap, large-context context gathering). Mirrors ASSISTANT_MODEL
  *  in src/main/assistant.ts; keep the two in sync. */
-export const ASSISTANT_MODEL = 'claude-sonnet-5-5[1m]';
+export const ASSISTANT_MODEL = 'claude-sonnet-5-6[1m]';
 
 export interface ModelOption {
   /** undefined = use the CLI default (no --model flag) */

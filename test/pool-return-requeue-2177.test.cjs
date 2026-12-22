@@ -641,7 +641,7 @@ test('14a: the pool-owner fence kills the owner PTY then tears it down dormant; 
 test('14: index.ts wires the unavailable source, the owner fence, and reclaim at the top of the pool pass', () => {
   const src = indexSource();
   assert.match(src, /hive\.setPoolWorkerUnavailableSource\(\(id\) => limitHeld\(id\) \|\| control\.snapshot\(id\)\.paused \|\| control\.snapshot\(id\)\.halted\)/);
-  assert.match(src, /hive\.setPoolOwnerFence\(makePoolOwnerFence\(\{\s*isPaused: \(id\) => control\.snapshot\(id\)\.paused \|\| control\.snapshot\(id\)\.halted,[\s\S]*?ptyManager\.kill\(ptyId\)[\s\S]*?teardownPty\(ptyId, \{ dormant: true, [^}]*\}\)/);
+  assert.match(src, /hive\.setPoolOwnerFence\(makePoolOwnerFence\(\{\s*isPaused: \(id\) => control\.snapshot\(id\)\.paused \|\| control\.snapshot\(id\)\.halted,[\s\S]*?ptyManager\.kill\(ptyId(?:, \{[^}]*\})?\)[\s\S]*?teardownPty\(ptyId, \{ dormant: true, [^}]*\}\)/);
   const pass = src.slice(src.indexOf('function runPoolPass'));
   assert.ok(pass.indexOf("hive.reclaimUnavailablePoolCards()") > 0);
   assert.ok(pass.indexOf('reclaimUnavailablePoolCards') < pass.indexOf('!queued.length'));

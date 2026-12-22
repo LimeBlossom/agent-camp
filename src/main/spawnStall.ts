@@ -45,12 +45,31 @@ export class SpawnStallWatch {
   private stalls = new Map<string, number>();
   private refused = new Map<string, string>();
   private refusedAt = new Map<string, { reason: string; at: number }>();
+  /** When each agent last spawned; kept after SessionStart so a restart can tell "spawned" from "never spawned". */
+  private spawnedAtById = new Map<string, { at: number; ptyId: string }>();
+  /** Spawns inside the spawn door per agent (before a PTY exists), so a slow spawn reads as in flight. */
+  private inFlightById = new Map<string, number>();
   constructor(private deps: SpawnStallDeps) {}
+
+  /** A spawn entered the door; the returned release runs once when it returns or throws. */
+  spawnBegan(agentId: string): () => void {
+    this.inFlightById.set(agentId, (this.inFlightById.get(agentId) ?? 0) + 1);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      const n = (this.inFlightById.get(agentId) ?? 1) - 1;
+      if (n <= 0) this.inFlightById.delete(agentId); else this.inFlightById.set(agentId, n);
+    };
+  }
+
+  spawnInFlight(agentId: string): boolean { return this.inFlightById.has(agentId); }
 
   /** A PTY for the agent just spawned for `card` (empty string when it has no open card). */
   spawned(agentId: string, ptyId: string, card: string, thresholdMs: number): void {
     this.armed.get(agentId)?.cancel();
     const spawnedAt = this.deps.now();
+    this.spawnedAtById.set(agentId, { at: spawnedAt, ptyId });
     const cancel = this.deps.schedule(() => this.expire(agentId, ptyId), thresholdMs);
     this.armed.set(agentId, { ptyId, card, spawnedAt, cancel });
   }
@@ -67,6 +86,8 @@ export class SpawnStallWatch {
   exited(agentId: string, ptyId: string): void {
     const a = this.armed.get(agentId);
     if (a && a.ptyId === ptyId) { a.cancel(); this.armed.delete(agentId); }
+    // A spawn whose PTY is gone is not "still starting"; a newer spawn (other ptyId) keeps its record.
+    if (this.spawnedAtById.get(agentId)?.ptyId === ptyId) this.spawnedAtById.delete(agentId);
   }
 
   /** Log a refused spawn once per agent and reason until the agent spawns or the reason changes.
@@ -85,6 +106,12 @@ export class SpawnStallWatch {
   lastRefusal(agentId: string, sinceMs: number): string | null {
     const r = this.refusedAt.get(agentId);
     return r && r.at >= sinceMs ? r.reason : null;
+  }
+
+  /** A spawn was recorded for `agentId` at or after `sinceMs`. */
+  spawnedSince(agentId: string, sinceMs: number): boolean {
+    const s = this.spawnedAtById.get(agentId);
+    return s !== undefined && s.at >= sinceMs;
   }
 
   private expire(agentId: string, ptyId: string): void {

@@ -79,7 +79,7 @@ function exhausted() {
   return l;
 }
 
-const row = (id) => ({ id, current: { provider: 'claude', model: 'claude-sonnet-5-5' } });
+const row = (id) => ({ id, current: { provider: 'claude', model: 'claude-sonnet-5-6' } });
 
 test('an enrolled sdk worker with an exhausted credit is quota-blocked, even off the roster', () => {
   assert.equal(wire({ ledger: exhausted() })(SDK), true);

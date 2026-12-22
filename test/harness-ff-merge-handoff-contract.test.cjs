@@ -286,6 +286,13 @@ test('review gates: open humanQA, art kind and a declared gate hold the merge; a
     ['art kind visual-judgment', { kind: 'visual-judgment' }, 'Branch worker/feature-1\n' + GREEN, /approval pending/],
     ['declared Snivy gate', {}, 'Branch worker/feature-1\n' + GREEN + '\nSnivy taste gate requested; Lime review ask after that', /pending review gate/],
     ['awaiting Lime in notes', { notes: ['awaiting Lime wording'] }, 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
+    ['harness rework note quoting review pending', { kind: 'code', notes: ['rework from harness: merge review findings: hiveAutoMerge.ts:616 only mails the Boss "review pending"'] }, 'Branch worker/feature-1\n' + GREEN, null],
+    ['multi-line harness rework quoting review pending still merges', { kind: 'code', notes: ['rework from harness: fix\nMerge review found: only mails the Boss "review pending"'] }, 'Branch worker/feature-1\n' + GREEN, null],
+    ['multi-line boss note quoting review pending still merges', { kind: 'code', notes: ['Boss: ok\nthe old gate said review pending'] }, 'Branch worker/feature-1\n' + GREEN, null],
+    ['worker note after a send-back still holds', { kind: 'code', notes: ['rework from harness: fix', 'Snivy gate requested'] }, 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
+    ['worker line after a string send-back note still holds', { kind: 'code', notes: 'rework from harness: fix\nSnivy gate requested' }, 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
+    ['worker line after a string boss note still holds', { kind: 'code', notes: 'Boss: ok\nSnivy gate requested' }, 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
+    ['string harness note quoting review pending still merges', { kind: 'code', notes: 'rework from harness: fix\nMerge review found: only mails "review pending"' }, 'Branch worker/feature-1\n' + GREEN, null],
     ['plain code card', { kind: 'code' }, 'Branch worker/feature-1\n' + GREEN, null]
   ];
   for (const [name, over, body, held] of cases) {

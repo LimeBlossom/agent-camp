@@ -11,7 +11,7 @@ const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 const localEngine = loadTs('src/main/localEngine.ts');
 
 const LOCAL = { provider: 'claude', model: 'triage-local' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
 const FLASH = { provider: 'antigravity', model: 'gemini-3.8-flash-medium' };
 
@@ -39,7 +39,7 @@ test('desktop and phone switch choices discard stale triage-local config at ever
 
 test('quota fallback cannot select the archived local candidate when every provider is full', () => {
   const candidates = [
-    { engine: 'claude', label: 'claude/claude-sonnet-5-5' },
+    { engine: 'claude', label: 'claude/claude-sonnet-5-6' },
     { engine: 'codex', label: 'codex/gpt-6.2' },
     { engine: 'local', label: 'claude/triage-local' }
   ];

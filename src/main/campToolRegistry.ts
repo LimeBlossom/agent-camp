@@ -7,6 +7,7 @@ import { CREATE_CARD_TOOL, PATCH_CARD_TOOL, DISPATCH_TOOL } from './campToolDefs
 import { SEND_TOOL, FLOOR_TOOL, WHO_TOOL, RESTART_AGENT_TOOL, INTERRUPT_AGENT_TOOL, ARCHIVE_AGENT_TOOL, UNARCHIVE_AGENT_TOOL, CLEAR_PIN_TOOL, SET_FOCUS_TOOL } from './campToolDefsAgents';
 import { MERGE_TOOL, PUSH_BRANCH_TOOL, MERGE_PREFLIGHT_TOOL } from './campToolDefsMerge';
 import { RESTART_CAMP_TOOL, UNITY_HOLD_TOOL, RUN_CREDITS_CARD_TOOL, CAPTURE_PAGE_TOOL } from './campToolDefsCamp';
+import { SAVE_OPPORTUNITY_TOOL } from './opportunityTool';
 import { VALID_PROJECTS, type McpToolDefinition } from './campToolSchemas';
 
 export const CAMP_MCP_TOOLS: McpToolDefinition[] = [
@@ -32,7 +33,8 @@ export const CAMP_MCP_TOOLS: McpToolDefinition[] = [
   WHO_TOOL,
   MERGE_PREFLIGHT_TOOL,
   RUN_CREDITS_CARD_TOOL,
-  CAPTURE_PAGE_TOOL
+  CAPTURE_PAGE_TOOL,
+  SAVE_OPPORTUNITY_TOOL
 ];
 
 /** Project names from `<hive>/projects.json` (bare names or {name, repo} entries), or the bundled list when the file is missing or invalid. */

@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { inBackgroundPriority } from './agentScope';
+import { campTempDir } from './campTempDir';
 import { openSuiteTmp, leakDetail, realLeakNote } from './suiteTmp';
 import { cleanGitEnv, gitTextEnv, STRIPPED_GIT_ENV_VARS, suiteNode } from './suiteNode';
 import { acquireWorktreeDepsSync } from './worktreeDeps';
@@ -553,7 +554,7 @@ export function makeSnapshotWorktree(repo: string, branch: string): { dir: strin
   const tip = git(repo, ['rev-parse', '--verify', '-q', `${ref}^{commit}`]);
   if (tip.status !== 0 || !tip.stdout.trim()) return { error: `no worktree was given and branch ${branch} does not exist in ${repo}` };
   let parent: string;
-  try { parent = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-preflight-wt-')); } catch (e) { return { error: `could not make a temp folder for the branch worktree: ${e instanceof Error ? e.message : String(e)}` }; }
+  try { parent = campTempDir('preflight-wt'); } catch (e) { return { error: `could not make a temp folder for the branch worktree: ${e instanceof Error ? e.message : String(e)}` }; }
   const dir = path.join(parent, 'snapshot');
   const add = git(repo, ['worktree', 'add', '--quiet', '--detach', dir, tip.stdout.trim()]);
   if (add.status !== 0) {
@@ -768,7 +769,7 @@ export function buildCompileProject(worktree: string, parentDir: string = os.tmp
   let dir: string | null = null;
   try {
     fs.mkdirSync(parentDir, { recursive: true });
-    dir = fs.mkdtempSync(path.join(parentDir, 'camp-release-compile-'));
+    dir = campTempDir('release-compile', parentDir);
     for (const sub of ['Packages', 'ProjectSettings']) {
       if (fs.existsSync(path.join(worktree, sub))) fs.cpSync(path.join(worktree, sub), path.join(dir, sub), { recursive: true, dereference: true });
     }

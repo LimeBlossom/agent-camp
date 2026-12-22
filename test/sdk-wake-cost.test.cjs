@@ -20,7 +20,7 @@ const { estimateCostUsd } = loadTs('src/main/pricing.ts');
 const ID = 'squirtle-mx8ikxoy';
 const CARD = 'card-1';
 const NOW = Date.parse('2026-12-06T01:00:00Z');
-const MODEL = 'claude-sonnet-5-5';
+const MODEL = 'claude-sonnet-5-6';
 
 const usageEv = (messageId, over = {}) => ({ t: 'usage', messageId, model: MODEL, input: 1_000_000, output: 0, cacheRead: 0, cacheCreation: 0, ...over });
 const priced = (ev) => estimateCostUsd(ev.model, { inputTokens: ev.input, outputTokens: ev.output, cacheReadTokens: ev.cacheRead, cacheWriteTokens: ev.cacheCreation });

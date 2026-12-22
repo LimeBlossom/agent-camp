@@ -32,8 +32,8 @@ const HAIKU: ModelPrice = { inputPerM: 0.8, outputPerM: 4, cacheReadPerM: 0.08, 
 const DEFAULT_PRICE: ModelPrice = SONNET;
 
 /**
- * Strip Claude Code's variant suffix so `claude-opus-5-5[1m]` (the form the
- * `token.usage` metric carries) and `claude-opus-5-5` (the base id the
+ * Strip Claude Code's variant suffix so `claude-opus-5-6[1m]` (the form the
+ * `token.usage` metric carries) and `claude-opus-5-6` (the base id the
  * `api_request` log carries) resolve to the same family. Case is preserved;
  * matching is done case-insensitively in `priceFor`.
  */

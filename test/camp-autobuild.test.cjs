@@ -72,7 +72,19 @@ function queue(f, packageTip, extra = {}) {
   return { buildQueue, events, mail };
 }
 
-async function stageImage(f, embeddedSha) {
+// Stands in for the built propose MCP: one chunk beside it, and a tools/list answer once stdin ends.
+const PROPOSE_SERVER = [
+  "require('./chunk-abc123.js');",
+  "process.stdin.resume();",
+  "process.stdin.on('end', () => process.stdout.write(JSON.stringify({ result: { tools: [{ name: 'propose_card' }] } }) + '\\n'));"
+].join('\n');
+const proposeDir = f => path.join(f.installDir, 'propose-mcp');
+
+async function stageImage(f, embeddedSha, proposeServer = PROPOSE_SERVER) {
+  const outMain = path.join(f.stage, 'out', 'main');
+  fs.mkdirSync(outMain, { recursive: true });
+  fs.writeFileSync(path.join(outMain, 'campProposeMcpServer.js'), proposeServer);
+  fs.writeFileSync(path.join(outMain, 'chunk-abc123.js'), 'module.exports = 1;\n');
   const payload = path.join(f.stage, 'payload');
   fs.mkdirSync(path.join(payload, 'out'), { recursive: true });
   fs.writeFileSync(path.join(payload, 'out', 'camp-build-sha'), embeddedSha + '\n');
@@ -203,6 +215,46 @@ test('a build lime/local no longer contains leaves the launcher on the last good
   assert.equal(fs.readlinkSync(f.launcher), f.image(f.base));
   assert.deepEqual(fs.readdirSync(f.builds), [path.basename(f.image(f.base))]);
   assert.ok(!fs.readdirSync(f.installDir).some(file => file.startsWith('.swap.')));
+  assert.equal(fs.existsSync(proposeDir(f)), false);
+});
+
+test('verified swap publishes the propose MCP with the launcher, runnable from the install dir', async t => {
+  const f = fixture(t);
+  const tip = await advance(f, 'boss');
+  const [previous, older] = ['1', '2'].map(digit => path.join(proposeDir(f), digit.repeat(40)));
+  for (const dir of [previous, older]) fs.mkdirSync(dir, { recursive: true });
+  fs.symlinkSync(path.basename(previous), path.join(proposeDir(f), 'current'));
+  const result = swap(f, tip, await stageImage(f, tip));
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(fs.readlinkSync(path.join(proposeDir(f), 'current')), tip);
+  const env = { ...process.env };
+  delete env.NODE_PATH;
+  const listed = spawnSync('node', [path.join(proposeDir(f), 'current', 'campProposeMcpServer.js')], {
+    encoding: 'utf8', cwd: f.installDir, env, input: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
+  });
+  assert.match(listed.stdout, /propose_card/, listed.stderr);
+  assert.deepEqual(fs.readdirSync(proposeDir(f)).sort(), [path.basename(previous), 'current', tip].sort());
+});
+
+test('swap refuses a build whose propose MCP cannot run on its own, before the launcher moves', async t => {
+  const f = fixture(t);
+  const tip = await advance(f, 'boss');
+  const result = swap(f, tip, await stageImage(f, tip, "require('a-package-the-install-dir-lacks');"));
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /propose MCP/);
+  assert.equal(fs.readlinkSync(f.launcher), f.image(f.base));
+  assert.equal(fs.existsSync(proposeDir(f)), false);
+});
+
+test('swap refuses a build with no propose MCP in out/main', async t => {
+  const f = fixture(t);
+  const tip = await advance(f, 'boss');
+  const archive = await stageImage(f, tip);
+  fs.rmSync(path.join(f.stage, 'out', 'main', 'campProposeMcpServer.js'));
+  const result = swap(f, tip, archive);
+  assert.equal(result.status, 2, result.stderr);
+  assert.match(result.stderr, /campProposeMcpServer/);
+  assert.equal(fs.readlinkSync(f.launcher), f.image(f.base));
 });
 
 test('a lime/local move made by hand outside any harness merge produces one build; the same tip is not built again', async t => {

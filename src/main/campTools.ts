@@ -38,6 +38,7 @@ import { pushTarget } from './pushTarget';
 import { BOSS_PUSH_ACT, validateBossPush } from './bossPush';
 import { mergePreflight, mergePreflightAsync, resolveTargetRef } from './mergePreflight';
 import { approveReplyLine, cleanupMergedWorktree, headOnBranch, approvalNewCommitsNote, limeApprovalCovers, resolveBranchTip, validateApproveAction, type ApproveAction, type CleanupResult } from './approvedMerge';
+import { cardNeedsVisualVerdict, hasValidVisualPass, noVisualVerdictInstruction } from './visualVerdict';
 import { approveAnswersError, limeApprovalError } from './askApproveAnswers';
 import { inReview } from './mergeNote';
 import { UNITY_HOLD_FILE } from './unityBroker';
@@ -60,6 +61,7 @@ import { validateDependencies, type TaskLike } from '../shared/taskDeps';
 import { secretSlotBackend } from './backendKeys';
 import { cardRelationError } from '../shared/cardRelations';
 import { ambiguousCardRefReason, resolveCardRef, resolveCardRefList } from '../shared/cardRef';
+import { SAVE_OPPORTUNITY, saveOpportunity } from './opportunityTool';
 import { BOSS_CHAT_VIA, BOSS_RECORDED_VIA, writeAskAnswer } from './askRelay';
 import { laneError } from '../shared/smallLane';
 import { CAPTURE_PAGE_ACT, CAPTURE_ROUTES, CAPTURE_UI_KEYS, CAPTURE_VIEWS, validateCapturePageRequest } from '../shared/pageCapture';
@@ -327,6 +329,8 @@ function badAnswers(answers: unknown, questionMd: string): string | null {
 
 export function askLime(opts: AskLimeOptions): AskLimeResult {
   if (!opts.cardId?.trim()) return { ok: false, error: 'card_id is required.' };
+  const supersededBy = existingCard(opts.hiveRoot, opts.cardId.trim())?.supersededBy;
+  if (typeof supersededBy === 'string' && supersededBy) return { ok: false, error: `card ${opts.cardId.trim()} was superseded by ${supersededBy}; an ask on it cannot land. Ask on ${supersededBy} instead.` };
   const check = validateAskLimeQuestion(opts.questionMd, !!(opts.images?.length || opts.videos?.length));
   if (!check.valid) return { ok: false, error: check.error };
   if (opts.kind !== 'decision' && opts.kind !== 'result') return { ok: false, error: `kind is required: "decision" (blocks the card until Lime answers) or "result" (Results tab, nothing to answer); got ${JSON.stringify(opts.kind ?? null)}.` };
@@ -352,6 +356,7 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
   const aaErr = approveAnswersError(opts, badAnswers(opts.answers, opts.questionMd));
   if (aaErr) return { ok: false, error: aaErr };
   let action: ApproveAction | undefined;
+  let judgedImage: string | undefined;
   if (opts.onApprove !== undefined) {
     const bad = validateApproveAction(opts.onApprove, 'input');
     if (bad) return { ok: false, error: bad };
@@ -365,7 +370,17 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
     if (headOnBranch(action.repo, action.target, action.head)) {
       return { ok: false, error: `on_approve: ${given.branch} is already merged into ${given.target}; nothing to approve. Post kind "result" with the outcome, or a keep/revert decision, instead.` };
     }
+    const card = existingCard(opts.hiveRoot, opts.cardId.trim());
+    if (card && cardNeedsVisualVerdict(card as Record<string, unknown>, action)) {
+      const pass = hasValidVisualPass(card as Record<string, unknown>, action.head);
+      if (!pass.ok) return { ok: false, error: noVisualVerdictInstruction(opts.cardId.trim(), action.head, pass.reason) };
+      judgedImage = pass.verdict.imagePath;
+    }
   }
+  // Card 650: Lime approves the still Snivy judged at this head, so the ask always carries it.
+  const images = judgedImage && !opts.questionMd.includes(judgedImage) && !(opts.images ?? []).includes(judgedImage)
+    ? [judgedImage, ...(opts.images ?? [])]
+    : opts.images;
   let embedded: CopyAndEmbedResult;
   try {
     const relocated = relocateQuestionMedia({ hiveRoot: opts.hiveRoot, agentId: opts.agentId, cardId: opts.cardId, questionMd: opts.questionMd, existsFn: opts.existsFn, copyFn: opts.copyFn, mkdirFn: opts.mkdirFn });
@@ -374,7 +389,7 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
       hiveRoot: opts.hiveRoot,
       agentId: opts.agentId,
       questionMd: relocated.questionMd,
-      images: opts.images,
+      images,
       videos: opts.videos,
       refuseUnreadable: true,
       copyFn: opts.copyFn,
@@ -1849,6 +1864,10 @@ export function handleCampMcpCall(
         return r.ok
           ? { content: [{ type: 'text', text: `Answer queued for card ${r.cardId}. Question answered: ${r.question}\nCamp records it on the card and routes it to the assignee within seconds.` }] }
           : reply(r);
+      }
+      case SAVE_OPPORTUNITY: {
+        const r = saveOpportunity(context.hiveRoot, args, context.agentId);
+        return { ...(r.ok ? {} : { isError: true }), content: [{ type: 'text', text: r.text }] };
       }
       case 'who': {
         const r = whoLookup({ hiveRoot: context.hiveRoot, agent: str(args.agent) ?? '' });

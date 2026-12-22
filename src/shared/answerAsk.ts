@@ -5,6 +5,8 @@
  * from either surface is recorded identically.
  */
 
+import { isQuestionAnswer } from './askAnswerClass';
+
 export interface AskEntry {
   q: string;
   a?: string;
@@ -31,12 +33,17 @@ export function withAnswer<T extends AskEntry>(qa: T[], open: T, text: string, n
   return qa.map((e) => (e === open || (!e.a && !e.dismissedAt && e.q === open.q) ? { ...e, a: text, answeredAt: now } : e));
 }
 
-/** Answer `open` on `card`. Returns the new humanQA, or null when nothing was saved (the caller keeps the draft). */
+/** Answer `open` on `card`. Returns the new humanQA, or null when nothing was saved (the caller keeps the draft).
+ *  A question is not an answer (card 656): nothing is written, the ask stays open, and the harness mails it to the Boss. */
 export async function answerAsk(
   api: AnswerApi, card: AskCard, open: AskEntry, text: string, now: string = new Date().toISOString()
 ): Promise<AskEntry[] | null> {
   const answer = text.trim();
   if (!answer || open.secret !== undefined) return null;
+  if (isQuestionAnswer(open, answer)) {
+    await api.humanAnswer(card.id, open.q, answer);
+    return card.humanQA ?? [];
+  }
   const humanQA = withAnswer(card.humanQA ?? [], open, answer, now);
   const result = await api.patchTask(card.id, { humanQA });
   if (!result.ok) return null;

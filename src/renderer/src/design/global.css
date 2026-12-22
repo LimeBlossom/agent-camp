@@ -7,6 +7,8 @@
    dark-mode OS styles form controls with the DARK UA scheme — most visibly a
    white (invisible) text caret on our cream textareas. */
 :root { color-scheme: light; }
+/* The browser draws the picker icon black on a light scheme, which vanishes on the dark field. */
+:root[data-cth-theme='dark'] input[type='date'] { color-scheme: dark; }
 
 html, body, #root {
   margin: 0;

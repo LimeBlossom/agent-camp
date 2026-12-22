@@ -13,7 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { runGtSnapshot } = loadTs('src/main/gtMergeSuite.ts');
+const { runGtSnapshot, gtLanesFor } = loadTs('src/main/gtMergeSuite.ts');
 
 const GREEN_TRX = '<TestRun><Results><UnitTestResult testName="Core.Tests.Ok" outcome="Passed" /></Results><ResultSummary outcome="Completed"><Counters total="1" executed="1" passed="1" failed="0" /></ResultSummary></TestRun>';
 const GREEN_NUNIT = '<test-run id="2" testcasecount="1" result="Passed" total="1" passed="1" failed="0" skipped="0"></test-run>';
@@ -53,7 +53,7 @@ function snapshotFloor(t) {
     return { log: '' };
   } };
   fs.mkdirSync(deps.scratchRoot);
-  return { repo, git, first, second, deps, runs };
+  return { repo, git, commit, first, second, deps, runs };
 }
 
 test('snapshots of one repo share one gate worktree: the Library is copied once and reused', async (t) => {
@@ -86,4 +86,24 @@ test('a failed snapshot does not block the next one on the same repo', async (t)
   await assert.rejects(runGtSnapshot(f.repo, 'f'.repeat(40), f.deps));
   const next = await runGtSnapshot(f.repo, f.second, f.deps);
   assert.equal(next.editMode.tests, 1);
+});
+
+test('a Core-only snapshot runs dotnet and never asks Unity', async (t) => {
+  const f = snapshotFloor(t);
+  const run = await runGtSnapshot(f.repo, f.second, f.deps, undefined, 'core');
+  assert.equal(run.core.tests, 1);
+  assert.equal(run.editMode, null);
+  assert.deepEqual(run.compileErrors, []);
+  assert.equal(f.runs.length, 0, 'runEditMode was not called');
+});
+
+test('gtLanesFor reads the real diff: Core source alone is core, anything under Assets is all', (t) => {
+  const f = snapshotFloor(t);
+  fs.mkdirSync(path.join(f.repo, 'Core'));
+  const core = f.commit('Core/Unit.cs', 'class Unit {}\n');
+  fs.mkdirSync(path.join(f.repo, 'Assets'));
+  const assets = f.commit('Assets/Board.cs', 'class Board {}\n');
+  assert.equal(gtLanesFor({ repo: f.repo, base: f.second, candidate: core }), 'core');
+  assert.equal(gtLanesFor({ repo: f.repo, base: core, candidate: assets }), 'all');
+  assert.equal(gtLanesFor({ repo: f.repo, base: f.second, candidate: assets }), 'all');
 });

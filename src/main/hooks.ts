@@ -39,7 +39,7 @@ import { agyGuardDeny } from './agyGuard';
 import { blenderGuardDeny } from './blenderGuard';
 import { protectedKeeperFiledCopies, verifiedKeeperOriginals } from './vaultKeeper';
 import { memoryWriteConflict } from './hiveSendReceipt';
-import { memoryInPlaceEditDeny, memoryWriteEnded, memoryWriteStarted } from './memoryGuard';
+import { MEMORY_GUARD_ID, memoryInPlaceEditDeny, memoryWriteEnded, memoryWriteStarted } from './memoryGuard';
 import { checkBossStopGuard } from './bossStopGuard';
 import { LostSendWatch, denyReasonFor } from './lostSend';
 import { runStudioHooks, type StudioHookOptions } from './studioHooks';
@@ -47,6 +47,7 @@ import type { HelperMode, HelperPlan } from './claudeHelper';
 import { capSpillRead, discardShimSaves, excerptToolOutput, ImagePreviews, TOOL_OUTPUT_DIR, type ImageResize } from './contextSavers';
 import { baseRefNotice, baseRefFailureText } from './baseRefNotice';
 import { projectBases } from './projects';
+import { CHROME_NET_HOSTS, cardNeedsOf } from '../shared/cardNeeds';
 import { cutHidesCommand, MAX_HOOK_FRAME_BYTES } from './hookFrame';
 
 /** Bytes of a rejected frame searched for the sender's agent id and event name. */
@@ -305,7 +306,7 @@ export class HookServer {
     };
     const memoryDeny = shell !== null ? memoryInPlaceEditDeny(shell) : null;
     if (memoryDeny) {
-      this.hive.appendLog({ kind: 'guard-deny', agentId, command, reason: memoryDeny, guard: 'memory-inplace' });
+      this.hive.appendLog({ kind: 'guard-deny', agentId, command, reason: memoryDeny, guard: MEMORY_GUARD_ID });
       return this.denied(agentId, command, memoryDeny);
     }
     const possibleMemoryEdit = command.includes('memory.md') && /(?:>>?|\btee\b|\bsed\s+-i\b|apply_patch|\*\*\* (?:Update|Add) File:)/.test(command);
@@ -445,6 +446,7 @@ export class HookServer {
     const allow = [
       ...(Array.isArray(cfg.netAllowDefault) ? cfg.netAllowDefault : []),
       ...(doing.some((t) => isArtWorkKind(t.kind)) ? AGY_JUDGE_NET_HOSTS : []),
+      ...(cardNeedsOf(doing, agentId).needs.includes('chrome') ? CHROME_NET_HOSTS : []),
       ...doing.flatMap((t) => Array.isArray(t.netAllow) ? t.netAllow.filter((h): h is string => typeof h === 'string') : [])
     ];
     const taskId = doing.length ? doing.map((t) => t.id as string).join(', ') : '(no doing card)';

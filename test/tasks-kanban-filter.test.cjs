@@ -257,3 +257,20 @@ test('Retired view with an empty retired set stays an active filter, so the chip
   assert.deepEqual(ids(viewTasks(CARDS, view, undefined, new Set())), []);
   assert.equal(isFilterActive(view), true);
 });
+
+test('parseTasks never invents a createdAt, so a done card time cannot tick on each poll', async () => {
+  globalThis.window = { location: { search: '' }, localStorage: { getItem: () => null } };
+  let parseTasks;
+  try { parseTasks = loadTs('src/renderer/src/components/TasksKanban.tsx').parseTasks; } finally { delete globalThis.window; }
+  const raw = { tasks: [
+    { id: 'a', title: 'A', status: 'done' },
+    { id: 'b', title: 'B', status: 'done', createdAt: '2026-01-01T00:00:00Z' }
+  ] };
+  const first = parseTasks(raw);
+  await new Promise((r) => setTimeout(r, 5));
+  const second = parseTasks(raw);
+  assert.equal(first[0].createdAt, '');
+  assert.equal(second[0].createdAt, '');
+  assert.equal(first[1].createdAt, '2026-01-01T00:00:00Z');
+  assert.equal(second[1].createdAt, '2026-01-01T00:00:00Z');
+});

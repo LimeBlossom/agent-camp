@@ -16,10 +16,10 @@ const iso = (day, time) => Date.parse(day + 'T' + time + 'Z');
 
 const FIXTURE = [
   { kind: 'merge-review', ok: true, findings: 2, model: 'claude-opus-5-5', ts: iso(DAY_1, '10:00:00') },
-  { kind: 'merge-review', ok: true, findings: 0, model: 'claude-sonnet-5-5', ts: iso(DAY_1, '11:00:00') },
+  { kind: 'merge-review', ok: true, findings: 0, model: 'claude-sonnet-5-6', ts: iso(DAY_1, '11:00:00') },
   { kind: 'merge-review', ok: true, findings: 3, model: 'claude-opus-5-5', ts: iso(DAY_2, '09:00:00') },
   // Epoch seconds in "at", not milliseconds in "ts".
-  { kind: 'merge-review', ok: true, findings: 1, model: 'claude-sonnet-5-5', at: iso(DAY_2, '09:30:00') / 1000 },
+  { kind: 'merge-review', ok: true, findings: 1, model: 'claude-sonnet-5-6', at: iso(DAY_2, '09:30:00') / 1000 },
   // Pre-author-field row: no model, so it lands in the (unknown) bucket.
   { kind: 'merge-review', ok: true, findings: 4, ts: iso(DAY_1, '12:00:00') },
   // No timestamp at all: counted by model, dated (no date).
@@ -35,7 +35,7 @@ test('per-model totals count only successful merge-review rows, with the (unknow
   assert.deepEqual(byModel, {
     '(unknown)': { reviews: 1, findings: 4 },
     'claude-opus-5-5': { reviews: 3, findings: 7 },
-    'claude-sonnet-5-5': { reviews: 2, findings: 1 },
+    'claude-sonnet-5-6': { reviews: 2, findings: 1 },
   });
 });
 
@@ -43,10 +43,10 @@ test('per-day totals split by day and model, honouring seconds and milliseconds 
   const { byDay } = summarise(FIXTURE_TEXT);
   assert.deepEqual(byDay, {
     [DAY_1 + ' claude-opus-5-5']: { reviews: 1, findings: 2 },
-    [DAY_1 + ' claude-sonnet-5-5']: { reviews: 1, findings: 0 },
+    [DAY_1 + ' claude-sonnet-5-6']: { reviews: 1, findings: 0 },
     [DAY_1 + ' (unknown)']: { reviews: 1, findings: 4 },
     [DAY_2 + ' claude-opus-5-5']: { reviews: 1, findings: 3 },
-    [DAY_2 + ' claude-sonnet-5-5']: { reviews: 1, findings: 1 },
+    [DAY_2 + ' claude-sonnet-5-6']: { reviews: 1, findings: 1 },
     '(no date) claude-opus-5-5': { reviews: 1, findings: 2 },
   });
 });
@@ -66,7 +66,7 @@ test('the CLI prints the per-model and per-day tables for a log file', () => {
     assert.equal(out, report(FIXTURE_TEXT));
     assert.match(out, /^By model\n {2}\(unknown\) +1 reviews +4 findings 4\.00\/merge\n/);
     assert.match(out, /claude-opus-5-5 +3 reviews +7 findings 2\.33\/merge/);
-    assert.match(out, /claude-sonnet-5-5 +2 reviews +1 findings 0\.50\/merge/);
+    assert.match(out, /claude-sonnet-5-6 +2 reviews +1 findings 0\.50\/merge/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

@@ -3,6 +3,7 @@
 // Card 853: a finish_card done whose body carries node TAP totals routes, and a file the outbox router leaves
 // in place logs one outbox-skip row naming the file and the reason (again only when the reason changes).
 
+const { handledDones } = require('../test-support/done-mail.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -39,7 +40,7 @@ test('a finish_card done whose body carries # tests / # pass / # fail lines rout
     body: 'fixed it\n# tests 12\n# pass 12\n# fail 0\nTests: node --test test/x.test.cjs\nBrief is on the card.'
   }));
   hive.routeOnce();
-  const got = hive.inbox('god-1').find((m) => m.act === 'done');
+  const got = handledDones(hive).find((m) => m.act === 'done');
   assert.ok(got, 'the done reached the Boss');
   assert.equal(got.cardId, 'card-1');
   assert.match(got.body, /# pass 12/);
@@ -99,6 +100,6 @@ test('an older done for the same card is archived as superseded with a row; the 
   assert.equal(fs.existsSync(path.join(outbox, '.sent', `superseded-${older}`)), true);
   const rows = hive.logTail(500).filter((e) => e.kind === 'done-superseded');
   assert.deepEqual(rows.map((e) => [e.from, e.file, e.newer]), [['w1', older, newer]]);
-  const dones = hive.inbox('god-1').filter((m) => m.act === 'done');
+  const dones = handledDones(hive).filter((m) => m.act === 'done');
   assert.deepEqual(dones.map((m) => m.body.split('\n')[0]), ['second']);
 });

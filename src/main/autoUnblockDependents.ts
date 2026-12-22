@@ -55,9 +55,14 @@ export function isHeldByOtherReason(card: Raw): boolean {
 /** One-time migration: convert stored status 'blocked' to 'todo' (or parkedFrom), map
  *  legacy review/merge signals to typed `review`, and add `bossTriage` only when no
  *  typed wait explains the block. Idempotent on already-migrated cards. */
+/** A stored 'blocked' the migration converts. An open Lime ask is the live hold sweepOpenAskCards (card 2192) writes. */
+export function isLegacyBlocked(entry: unknown): entry is Record<string, unknown> {
+  return isRaw(entry) && entry.status === 'blocked' && !hasOpenAsk(entry);
+}
+
 export function migrateBlockedCards(tasks: readonly unknown[], nowIso = new Date().toISOString()): unknown[] {
   return tasks.map((entry) => {
-    if (!isRaw(entry) || entry.status !== 'blocked') return entry;
+    if (!isLegacyBlocked(entry)) return entry;
     const nextStatus = entry.parkedFrom === 'doing' ? 'doing' : 'todo';
     const { blockedReason: _oldReason, ...withoutReason } = entry;
     const next: Raw = { ...withoutReason, status: nextStatus };

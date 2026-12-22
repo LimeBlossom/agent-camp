@@ -1,25 +1,26 @@
 // Merge reviewer, Boss SDK gate and bootstrapHiveServices (split out of index.ts by card 4500)
 import { setStallSink, stallProbe } from './stallProbeInstall';
 import { installMainProfiler } from './mainProfiler';
-import { app, ipcMain, nativeImage, campArgv } from './electronBridge';
+import { app, ipcMain, nativeImage, campArgv, campPid } from './electronBridge';
 import { CampBuildQueue } from './campBuildQueue';
 import { readCampRestartArgs, readCampBuildSha, recordCampRestartStartup } from './campRestart';
 import { checkOrphanLaunchers } from './campLauncherOrphans';
 import { clearRestartPendingAtStart } from './restartPending';
 import { syncMergeOnlyFile } from './mergeOnly';
 import { pressEnterUntilSubmitted, SUBMIT_CONFIRM_MS } from '../shared/promptSubmit';
-import { hiveScratchRoot, mergeRepos, campRepo } from './workspacePaths';
+import { hiveScratchRoot, mergeRepos, mergeProjects, campRepo, soleVault } from './workspacePaths';
+import { WwrReferenceRegen, execRunner } from './wwrReferenceRegen';
 import { type BossSdkGate, bossSdkGateOf } from './agentSdkScheduler';
 import { sdkEnrolledFor } from '../shared/sdkAgentView';
 import { reviewAuthorOf } from './reviewAuthor';
 import { type MergeReviewJob, MergeReviewer, MERGE_REVIEW_CARD, type MergeReviewVerdicts, type MergeReviewState } from './mergeReview';
 import { SdkRoute } from './mergeReviewRoute';
 import { archiveMergeReviewFiles } from './mergeReviewArchive';
-import { findOnPath } from './unityBroker';
+import { findOnPath, unityWaitingCardIds } from './unityBroker';
 import { CLAUDE_CLI_ENGINE, runEngineReview, DIFF_REVIEW_PROMPT, ENGINE_REVIEW_TIMEOUT_MS, routedRunReview, routeReview, designReviewEngine, runDesignReviewOnEngine } from './reviewRoute';
 import { runHelperCommand } from './cardExploration';
 import { JobRunner } from './jobRunner';
-import { inJobScope, killJobScope } from './agentScope';
+import { inAgentScope, inJobScope, killJobScope } from './agentScope';
 import { jailArgv } from './agentJail';
 import { bossJailOn } from './bossJail';
 import { UNITY_RESULTS_PRUNE_EVERY_MS, pruneUnityResults, unityResultsDirs } from './unityResultsPrune';
@@ -40,6 +41,7 @@ import { armLive, stopLive } from './timings';
 import * as integrations from './integrations';
 import { inboxNudgeText } from '../shared/hiveNudge';
 import { getMessageRoute } from './messageRoutes';
+import { VAULT_PASS_PARK_GRACE_MS, VAULT_PASS_PUMP_MS } from './vaultPass';
 import { providerPreset } from '../shared/agentProvider';
 import { armAlwaysOnBeats, control, hive, hookServer, liveTimers, promptSubmits, ptyManager, restartPending, spawns, telemetry, watchRosterHome, turnsHeld } from './mainBoot';
 import { integrationBroker, isKnownAgent, liveWorkers, memory, preservedWorktrees, reflector, syncMissions, teardownPty, externalRestartRecovered } from './mainPty';
@@ -52,6 +54,7 @@ import { bootResume, reconcileMergeOnly } from './mainPool';
 import { agentWalk, engineTurns, pinUsable, stepBoundary } from './mainEngine';
 import { startEphemeralWorkerWatcher, workerTokensUsed } from './mainSpawnRequests';
 import { agentSdkScheduler, agentSdkWorker, ASK_RELAY_POLL_MS, askRelayTick, creditsJobBroker, creditsLedger, gamingModeMonitor, startDropFolderWatcher, unityBroker } from './mainBrokers';
+import { startCrashGuard } from './campCrashGuard';
 import { externalRestartToken, EXTERNAL_RESTART_FILE, recoverExternalRestart } from './campExternalRestart';
 
 /** The Boss's headless fallback gate: exhausted once no PTY rung of its walk is usable; ptyLive while its PTY session runs. */
@@ -148,7 +151,21 @@ export function installServices(): void {
     loadState: () => { try { return JSON.parse(readFileSync(mergeReviewStatePath(), 'utf8')) as MergeReviewState; } catch { return {}; } },
     saveState: (s) => { try { writeFileSync(mergeReviewStatePath(), JSON.stringify(s)); } catch { /* retried at the next review */ } }
   });
-  hive.setMergeListener((m) => { void mergeReviewer.onMerged(m); });
+  wwrReferenceRegen = new WwrReferenceRegen({
+    gt: () => { const p = mergeProjects(hive.root()); return { repo: p.repos.GT ?? '', branch: p.bases.GT ?? 'master' }; },
+    vault: () => soleVault(readConfig().registeredRepos ?? []),
+    dotnet: () => findOnPath('dotnet'),
+    run: execRunner(inAgentScope),
+    makeScratch: () => { mkdirSync(hiveScratchRoot(), { recursive: true }); return mkdtempSync(join(hiveScratchRoot(), 'wwr-reference-')); },
+    removeScratch: (dir) => { rmSync(dir, { recursive: true, force: true }); },
+    loadState: () => { try { return JSON.parse(readFileSync(wwrReferenceStatePath(), 'utf8')); } catch { return {}; } },
+    saveState: (s) => { writeFileSync(wwrReferenceStatePath(), JSON.stringify(s)); },
+    log: (e) => hive.appendLog(e),
+    cards: () => (hive.tasks() as { tasks?: Array<{ id?: unknown; status?: unknown; description?: unknown }> }).tasks ?? [],
+    addCard: (card) => hive.addTask(card as never),
+    mailBoss: (subject, body) => mailCampBoss(subject, body)
+  });
+  hive.setMergeListener((m) => { void mergeReviewer.onMerged(m); void wwrReferenceRegen.onMerged(m); });
   designReview = createDesignReview({
     now: () => Date.now(),
     card: (id) => ((hive.tasks() as { tasks?: Array<Record<string, unknown>> }).tasks ?? []).find((t) => t?.id === id) ?? null,
@@ -266,7 +283,7 @@ export function installServices(): void {
     if (rec.releasing) return { ok: true }; // already stopping
     rec.releasing = true;
     console.log(`[worker] manual stop requested for ${workerId}`);
-    try { ptyManager.kill(workerId); } catch (e) { return { ok: false, error: String(e) }; }
+    try { ptyManager.kill(workerId, { caller: 'services:worker-stop', reason: 'worker stop request' }); } catch (e) { return { ok: false, error: String(e) }; }
     teardownPty(workerId, { caller: 'worker-reap:manual-stop', reason: 'manual stop' });
     return { ok: true };
   });
@@ -275,6 +292,8 @@ export function installServices(): void {
   externalRestartPath = join(app.getPath('userData'), EXTERNAL_RESTART_FILE);
 }
 export const mergeReviewStatePath = (): string => join(app.getPath('userData'), 'merge-review.json');
+/** The GT tip the WWR Reference was last generated from. */
+export const wwrReferenceStatePath = (): string => join(app.getPath('userData'), 'wwr-reference-regen.json');
 export function mergeReviewGit(cwd: string, args: string[]): string {
   return execFileSync('git', args, { cwd, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
 }
@@ -314,6 +333,7 @@ const designEngineUp = (): boolean => routeReview({ refusal: reviewCreditRefusal
 export let mergeReviewer!: MergeReviewer;
 // Card 2228: the design step's table goes to the same reviewer with a design prompt; no Boss turn.
 export let designReview!: ReturnType<typeof createDesignReview>;
+export let wwrReferenceRegen!: WwrReferenceRegen;
 export function startCreditsJobBroker(): void {
   if (liveTimers.creditsJobTimer || !hive.enabled()) return;
   armLive(liveTimers, 'creditsJobTimer', () => { void creditsJobBroker.tick(); void mergeReviewer.tickReport(); hive.retryUnrunnableReviews(); void hive.retryInfraHolds().catch((e) => console.error('[merge infra hold retry]', e)); void designReview.retryNoEngine(((hive.tasks() as { tasks?: unknown[] }).tasks ?? []), designEngineUp).catch((e) => console.error('[design-review retry]', e)); });
@@ -410,6 +430,21 @@ export let campStartupRestart!: ReturnType<typeof readCampRestartArgs>;
 export let externalStartupToken!: ReturnType<typeof externalRestartToken>;
 export let externalRestartPath!: string;
 
+let crashGuardStarted = false;
+/** One guard per Camp process; a changed harness home runs the startup log again. */
+function guardAgainstCrash(): void {
+  const root = hive.root();
+  if (crashGuardStarted || process.platform !== 'linux' || !app.isPackaged || !root) return;
+  crashGuardStarted = true;
+  const onFailure = (reason: string): void =>
+    void fileCampFailureCard('Camp crash guard is not running', `Camp will not restart itself if it crashes. ${reason}`);
+  const repo = campRepo(root);
+  if (!repo) return onFailure('Its script, tools/camp-restart, is in the Camp repo, which was not found.');
+  startCrashGuard({
+    pid: campPid, log: join(root, 'log.jsonl'), installDir: campInstallDir, script: join(repo, 'tools', 'camp-restart'), onFailure
+  });
+}
+
 export function logCampStartup(restart?: typeof campStartupRestart, windowId?: number): void {
   const appPath = app.getAppPath();
   const sha = readCampBuildSha(appPath);
@@ -428,6 +463,7 @@ export function logCampStartup(restart?: typeof campStartupRestart, windowId?: n
   const modelWarnings = modelCatalogWarnings(readConfig());
   if (modelWarnings.length) hive.appendLog({ kind: 'model-catalog-warning', warnings: modelWarnings });
   if (restart || externalStartupToken) hive.flushWritesSync();
+  guardAgainstCrash();
   setTimeout(() => {
     const filled = hive.backfillFocusOnStartup();
     if (filled) hive.appendLog({ kind: 'focus-backfill', cards: filled });
@@ -536,6 +572,7 @@ export function bootstrapHiveServices(): void {
   try { mkdirSync(join(hive.root()!, 'wake-requests'), { recursive: true }); } catch { /* no hive root yet */ }
   hive.startRouter();
   startCampBuildQueue();
+  void wwrReferenceRegen.request(); // commits made into GT while Camp was down
   // Merge-only mirror follows a direct config.json edit; runs in every build, not only the packaged-linux build queue.
   const mergeOnlyTick = (): void => { try { reconcileMergeOnly(); } catch (error) { console.error('[merge-only]', error); } };
   mergeOnlyTick();
@@ -543,6 +580,20 @@ export function bootstrapHiveServices(): void {
   startEphemeralWorkerWatcher(); // poll HIVE_ROOT/spawn-requests → ephemeral workers
   startDropFolderWatcher(); // config-declared drop folders → mail (vault-inbox, card-proposals, ...)
   setInterval(askRelayTick, ASK_RELAY_POLL_MS).unref();
+  const vaultPassTick = (): void => { try { hive.pumpVaultPasses(); } catch (error) { console.error('[vault-pass]', error); } };
+  setInterval(vaultPassTick, VAULT_PASS_PUMP_MS).unref();
+  // The verdict ends the keeper's session the way a card close parks a worker; the next pump starts it fresh on the next card.
+  hive.vaultKeeperParker = (agentId) => {
+    const ptyId = ptyForAgent(agentId);
+    if (!ptyId) return;
+    setTimeout(() => {
+      if (ptyForAgent(agentId) !== ptyId) return;
+      ptyManager.kill(ptyId, { caller: 'teardown-dormant:card-close-park', reason: 'vault keeper recorded its verdict' });
+      teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:card-close-park', reason: 'vault keeper recorded its verdict' });
+      hive.appendLog({ kind: 'vault-pass-park', agentId });
+      vaultPassTick();
+    }, VAULT_PASS_PARK_GRACE_MS).unref();
+  };
   startCreditsJobBroker(); // poll agents/<id>/credits-requests → node scripts on the Console key
   startUnityBroker(); // poll agents/<id>/unity-requests → batch Unity runs
   gamingModeMonitor.start();
@@ -580,7 +631,15 @@ export function bootstrapHiveServices(): void {
  *  worker-wake beat. The released cards are open again, so the next wake beat starts their workers. */
 export function releaseWorkerWaits(appStart: boolean): void {
   try {
-    const released = hive.releaseWorkerWaits({ now: new Date().toISOString(), appStart, engineTurns });
+    // Card 564: a restart park whose worker still has a Unity run in flight stays until the run's result lands.
+    const runHeld = new Set<string>();
+    if (appStart) {
+      const root = hive.root();
+      for (const c of (hive.tasks() as { tasks: unknown }).tasks as Array<{ id?: string; releasedBy?: string; workerWait?: { kind?: string } }>) {
+        if (c?.id && c.releasedBy && c.workerWait?.kind === 'restart' && unityWaitingCardIds(root, c.releasedBy).has(c.id)) runHeld.add(c.id);
+      }
+    }
+    const released = hive.releaseWorkerWaits({ now: new Date().toISOString(), appStart, engineTurns, runHeld });
     if (released.length) console.log(`[worker-wait] released ${released.length} park(s): ${released.join(', ')}`);
   } catch (e) { console.error('[worker-wait] release failed:', e); }
 }

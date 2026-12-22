@@ -1,13 +1,15 @@
+import { gateTargetUpstream, type UpstreamGateDeps } from './targetUpstream';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, realpathSync, rmSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { campTempDir } from './campTempDir';
 import { mergeRepoProblem, projectForKind } from './workspacePaths';
 import { landAndPush, type LandDeps, type LandOutcome } from './mergeLandPush';
 import { hasOpenHumanQA } from './autoUnblockDependents';
 import { mergesOf } from './reviewVerdicts';
 import { isArtWorkKind } from '../shared/workKind';
+import { cardNeedsVisualVerdict, hasValidVisualPass, noVisualVerdictInstruction, resolveBranchTipSha } from './visualVerdict';
 import { cardSteps } from '../shared/cardSteps';
 import { cardOwner } from '../shared/settleHandoff';
 import { netHigherApproved, netHigherVerdict } from './taskPatch';
@@ -62,9 +64,12 @@ export interface HiveMessageLike {
 }
 
 /** A merge never passes with known red tests (Lime, card 1962): the refusal names the failing tests and sends the card to wait on a fix card. */
-export function knownRedGuidance(reason: string, failing: readonly string[]): string {
+export function knownRedGuidance(reason: string, failing: readonly string[], redOnTarget: readonly string[] = []): string {
   const named = failing.length ? ` Failing tests: ${failing.join(', ')}.` : '';
-  return `${reason}${named} No merge passes with known red tests: create (or name) a card that fixes them and set dependsOn on it for this card, so it waits for that fix and merges after it lands.`;
+  if (!redOnTarget.length) {
+    return `${reason}${named} No merge passes with red tests. Camp filed no fix card because these tests are not red on the target: your change may have broken them. Fix your change, or name the card that fixes them and set dependsOn on it yourself.`;
+  }
+  return `${reason}${named} No merge passes with known red tests: Camp filed a card that fixes them (root cause step first) and set dependsOn on it for this card, so it waits for that fix and merges after it lands.`;
 }
 
 /** Why a gate declined the merge; picks what the worker is told to do. */
@@ -145,6 +150,8 @@ export type HarnessFfMergeOutcome =
       fixForwardBranch?: string;
       /** The worktree the branch was fetched from, when git lists one. */
       worktree?: string;
+      /** Card 796: the target ref now holds head (this evaluation moved it); a dry run leaves it unset, its review lands it. */
+      onTarget?: true;
       /** Card 2232: where the push of the landed target stands (absent when no land deps were given). */
       land?: LandOutcome;
     }
@@ -161,6 +168,8 @@ export type HarnessFfMergeOutcome =
       head?: string;
       /** The failing test names a camp-suite decline reported, typed (empty when the suite could not verify). */
       failing?: readonly string[];
+      /** Card 601: the failing tests the target is red on too, so a fix card is filed for them and no others. */
+      redOnTarget?: readonly string[];
     }
   | {
       /** The named branch is merged but the worker's worktree is ahead: the Boss must pick the branch. */
@@ -184,6 +193,8 @@ export type HarnessFfMergeOutcome =
       skipped: true;
       /** Set when a Lime/visual review must happen first; the Boss is mailed. */
       reviewGate?: true;
+      /** With reviewGate: the hold is a missing Snivy visual PASS at the tip (card 650); the worker gets the capture instruction. */
+      visualVerdictMissing?: true;
       /** Set when a worker's done declared partial scope or requested a Boss decision. */
       partialHold?: true;
       decisionQuestion?: string;
@@ -197,6 +208,8 @@ export type HarnessFfMergeOutcome =
       awaitsReview?: true;
       /** The branch tip is already on the target but the card records no merge of it: the close names that, not a missing merge. */
       landedUnrecorded?: true;
+      /** Card 491: the target is diverged from its upstream or cannot fast-forward; the Boss was mailed and the card is not blamed. */
+      targetHeld?: true;
       /** With reviewGate: the fix-forward branch the held done names (card loaqco); Camp records it as card.branch. */
       fixForwardBranch?: string;
       /** With alreadyMerged from the integrated check: the tree and branch tip to close out. */
@@ -542,7 +555,7 @@ function conflictedPaths(dir: string, gitCmd: typeof defaultGit): string[] {
 function rebaseInScratch(plan: QueuedCampSuite, base: string, candidate: string, moveRef: boolean, gitCmd = defaultGit): CampSuitePlan | CampSuiteEvidence {
   const { repo, target, branch } = plan;
   const fail = (rebaseFailure: string): CampSuiteEvidence => ({ ...plan, rebaseFailure });
-  const scratch = mkdtempSync(join(tmpdir(), 'camp-rebase-'));
+  const scratch = campTempDir('rebase');
   const tree = join(scratch, 'tree');
   try {
     const add = gitCmd(repo, ['worktree', 'add', '--quiet', '--detach', tree, candidate]);
@@ -568,8 +581,11 @@ function rebaseInScratch(plan: QueuedCampSuite, base: string, candidate: string,
 
 /** Refresh the base at the head of the suite queue. Only rebase the pinned, clean
  * worker branch in its registered linked worktree. */
-export function prepareQueuedCampSuite(plan: QueuedCampSuite, gitCmd = defaultGit, workerIdle?: () => boolean): CampSuitePlan | CampSuiteEvidence {
+export function prepareQueuedCampSuite(plan: QueuedCampSuite, gitCmd = defaultGit, workerIdle?: () => boolean, upstream: UpstreamGateDeps = { lastRow: () => undefined }, upstreamOpts: { fetch?: boolean } = {}): CampSuitePlan | CampSuiteEvidence {
   const { repo, target, branch, worktree } = plan;
+  // Card 491: the target is fetched and fast-forwarded first, so a card cut from upstream never blames itself; a diverged or held target is refused by name.
+  const gate = gateTargetUpstream(repo, target, upstream, upstreamOpts);
+  if (!gate.proceed) return { ...plan, rebaseFailure: gate.reason ?? `Target ${target} is held.`, ...(gate.held ? { targetHeld: gate.held } : {}) };
   const base = resolveCommit(repo, `refs/heads/${target}`, gitCmd);
   if (!base) return { ...plan, rebaseFailure: `Could not resolve ${target} before the Camp suite.` };
 
@@ -775,6 +791,8 @@ export function evaluateAndExecuteFfMerge(opts: {
     ? resolveCommit(repo, evidence.candidate, gitCmd) : null;
   const candidate = scratchTip ?? fetchedTip;
   if (evidence && 'rebaseFailure' in evidence) {
+    // Card 491: a held target is the target's exception (the Boss is mailed), so the card is neither declined nor blamed.
+    if (evidence.targetHeld) return { ok: false, skipped: true, targetHeld: true, repo, branch, target, reason: evidence.rebaseFailure, cardId: opts.cardId };
     return { ok: false, repo, branch, target, gate: 1, cause: 'diverged', reason: evidence.rebaseFailure, cardId: opts.cardId, ...(fetchedTip ? { head: fetchedTip } : {}) };
   }
   const staleEvidence = Boolean(
@@ -858,15 +876,15 @@ export function evaluateAndExecuteFfMerge(opts: {
 
   let testLine = testCheck?.line || '';
   if (suiteGated) {
-    const declined = (reason: string, failing: readonly string[] = []): HarnessFfMergeOutcome => ({
-      ok: false, repo, branch, target, gate: 3, cause: 'camp-suite', reason, cardId: opts.cardId, head: candidate ?? undefined, failing
+    const declined = (reason: string, failing: readonly string[] = [], redOnTarget: readonly string[] = []): HarnessFfMergeOutcome => ({
+      ok: false, repo, branch, target, gate: 3, cause: 'camp-suite', reason, cardId: opts.cardId, head: candidate ?? undefined, failing, ...(redOnTarget.length ? { redOnTarget } : {})
     });
     if (!base || !candidate) return declined('Could not resolve the commits for the full Camp suite.');
     if (!evidence) return { ok: false, repo, branch, target, pendingSuite: { repo, base, candidate, target, branch, worktree, ...suiteKind }, cardId: opts.cardId };
     if (evidence.repo !== repo || evidence.base !== base || evidence.candidate !== candidate) {
       return declined('The target or worker commit moved during the full Camp suite. Send a fresh done for the current commits.');
     }
-    if (!evidence.result.ok) return declined(knownRedGuidance(evidence.result.reason, evidence.result.failing ?? []), evidence.result.failing);
+    if (!evidence.result.ok) return declined(knownRedGuidance(evidence.result.reason, evidence.result.failing ?? [], evidence.result.redOnTarget ?? []), evidence.result.failing, evidence.result.redOnTarget);
     if (checkout && (gitCmd(repo, ['symbolic-ref', '-q', 'HEAD']).stdout.trim() !== `refs/heads/${target}` || resolveCommit(repo, 'HEAD', gitCmd) !== base)) {
       return declined('The target checkout changed during verification. Send a fresh done for the current commits.');
     }
@@ -905,7 +923,7 @@ export function evaluateAndExecuteFfMerge(opts: {
 
   const head = resolveCommit(repo, `refs/heads/${target}`, gitCmd) as string;
   // Card 2232: Camp pushes the landed target (never forced); a failed push keeps the merge and files an ASK ME.
-  const land = opts.land ? landAndPush({ route: opts.closing ? 'close' : 'auto-merge', repo, target, head, cardId: opts.cardId }, opts.land) : undefined;
+  const land = opts.land ? landAndPush({ route: opts.closing ? 'close' : 'auto-merge', repo, target, head, cardId: opts.cardId, fetch: true }, opts.land) : undefined;
 
   return {
     ok: true,
@@ -915,6 +933,7 @@ export function evaluateAndExecuteFfMerge(opts: {
     target,
     testLine,
     cardId: opts.cardId,
+    onTarget: true,
     ...(land ? { land } : {}),
     ...(oldTip ? { before: oldTip } : {}),
     ...(worktree !== '.' ? { worktree } : {})
@@ -952,6 +971,34 @@ function branchOwner(branch: string, sender: string, roster?: readonly RosterEnt
 export const PENDING_GATE_RE =
   /(?:snivy|taste)\s+(?:gate|review)\s+(?:is\s+)?(?:requested|pending|open|awaiting)|(?:gate|review)\s+(?:is\s+)?(?:requested|pending)\b|awaiting\s+(?:lime|snivy)\b|lime\s+(?:review\s+)?ask\s+(?:after|pending|next)|pending\s+(?:lime|snivy)\b/i;
 
+const NOTE_STAMP = '(?:\\d{4}-\\d\\d-\\d\\d[ T]\\d\\d:\\d\\d(?::\\d\\d)?(?:\\s*[A-Z]{2,4})?\\s+)?';
+const SEND_BACK_NOTE_RE = new RegExp(`^${NOTE_STAMP}rework from `, 'i');
+const NON_WORKER_NOTE_RE = new RegExp(`^${NOTE_STAMP}(?:rework from|lime asked|human answered|harness|boss)\\b`, 'i');
+
+const NOTE_START_RE = new RegExp(`^${NOTE_STAMP}(?:rework from|lime asked|human answered|harness|boss)\\b|^\\d{4}-\\d\\d-\\d\\d[ T]\\d\\d:\\d\\d`, 'i');
+const GATE_LINE_RE = new RegExp(`^(?:${PENDING_GATE_RE.source})`, 'i');
+
+/** Notes kept as one \n-joined string: a new entry starts at a stamped or known-prefix line, or at a line that opens with a
+ *  gate declaration; other lines continue the entry above (a harness note quoting a finding keeps its quote). */
+function splitNoteString(s: string): string[] {
+  const out: string[] = [];
+  for (const line of s.split('\n')) {
+    if (!out.length || NOTE_START_RE.test(line.trim()) || GATE_LINE_RE.test(line.trim())) out.push(line);
+    else out[out.length - 1] += '\n' + line;
+  }
+  return out;
+}
+
+/** The card notes a worker wrote since the last send-back: harness, reviewer and Boss lines and anything before the last
+ *  "rework from" line (which quotes review findings) never declare the worker's own pending gate. */
+export function workerNotesSinceSendBack(notes: unknown): string {
+  const raw = Array.isArray(notes) ? notes : typeof notes === 'string' ? splitNoteString(notes) : [];
+  // Classify whole entries: a multi-line harness or Boss note quotes findings on its continuation lines too.
+  const entries = raw.filter((n): n is string => typeof n === 'string').map((n) => n.trim());
+  const last = entries.map((e) => SEND_BACK_NOTE_RE.test(e)).lastIndexOf(true);
+  return entries.slice(last + 1).filter((e) => !NON_WORKER_NOTE_RE.test(e)).join('\n');
+}
+
 /** Why a done must not auto-merge before a review, or null. */
 export function reviewGateReason(card: Record<string, unknown>, text: string, config?: { localOnlyAgents?: unknown }, sender?: string): string | null {
   const localOnlyAgents = typeof config?.localOnlyAgents === 'function' ? config.localOnlyAgents() : config?.localOnlyAgents;
@@ -963,8 +1010,7 @@ export function reviewGateReason(card: Record<string, unknown>, text: string, co
     if (missing) return `a PokeCamp done needs the typed tokens field on the card (task-patch tokens before the done): ${missing}`;
   }
   if (isArtWorkKind(card.kind)) return `the card is an art kind (${card.kind}) and needs review before merge`;
-  const notes = Array.isArray(card.notes) ? card.notes.join('\n') : typeof card.notes === 'string' ? card.notes : '';
-  if (PENDING_GATE_RE.test(text) || PENDING_GATE_RE.test(notes)) return 'the done report or card notes declare a pending review gate';
+  if (PENDING_GATE_RE.test(text) || PENDING_GATE_RE.test(workerNotesSinceSendBack(card.notes))) return 'the done report or card notes declare a pending review gate';
   return null;
 }
 
@@ -1449,6 +1495,23 @@ function latestVisualAnswerNotApproved(card: Record<string, unknown>): boolean {
 
 const VISUAL_ASK_IMAGE = /!\[[^\]]*\]\([^)]+\)/;
 
+/** Card 655: true only when Lime's latest answered image ask approved AND every commit in target..head has a committer date at or
+ *  before his answer. Amend, squash, fixup and rebase rewrite the committer date, so any change after the answer drops the approval.
+ *  Anything unknown (no answeredAt, git failure, empty range, bad date) is false. */
+export function visualApprovalCovers(card: Record<string, unknown> | undefined, repo: string, target: string, head: string, gitCmd: typeof defaultGit = defaultGit): boolean {
+  if (!card || !Array.isArray(card.humanQA)) return false;
+  const answered = card.humanQA.filter((q): q is Record<string, unknown> => !!q && typeof q === 'object' && typeof (q as { q?: unknown }).q === 'string'
+    && VISUAL_ASK_IMAGE.test((q as { q: string }).q) && typeof (q as { a?: unknown }).a === 'string' && !!(q as { a: string }).a.trim() && !(q as { dismissedAt?: unknown }).dismissedAt);
+  const last = answered[answered.length - 1];
+  if (!last || classifyApproveAnswer(last.a as string) !== 'approve') return false;
+  const answeredMs = Date.parse(String(last.answeredAt ?? ''));
+  if (!Number.isFinite(answeredMs)) return false;
+  const log = gitCmd(repo, ['log', '--format=%cI', `${target}..${head}`]);
+  if (log.status !== 0) return false;
+  const dates = log.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
+  return dates.length > 0 && dates.every((d) => Date.parse(d) <= answeredMs);
+}
+
 export function needsLimeApproval(card: Record<string, unknown>): boolean {
   return hasOpenHumanQA(card) || card.approvalRequired === true || card.kind === 'visual-judgment' || latestVisualAnswerNotApproved(card)
     || cardSteps(card).some((step) => step.kind === 'visual-judgment');
@@ -1792,6 +1855,17 @@ function handleHarnessFfMergeOn(
         }
         return skip(`tests-first handoff at testsReady head ${ready.head} awaits Boss review`, { awaitsReview: true });
       }
+    }
+  }
+
+  // Card 650: a worker done-with-merge on a visual card needs a valid Snivy PASS at the resolved branch tip.
+  // It runs after every other hold, so an approval or review hold keeps its own reason; a missing target falls through to its skip.
+  if (card && !closing && !integratedWithRecordedMerge(card, repo, branch, target, gitCmd)
+    && cardNeedsVisualVerdict(card, { repo, worktree: repo, branch, target, head: expectedHead }, gitCmd)) {
+    const tip = resolveBranchTipSha(repo, branch, gitCmd);
+    const pass = hasValidVisualPass(card, tip);
+    if (!pass.ok && !missingTarget(repo, target, gitCmd)) {
+      return { ...skip(noVisualVerdictInstruction(cardId ?? String(card.id ?? ''), tip, pass.reason)), reviewGate: true, visualVerdictMissing: true } as HarnessFfMergeOutcome;
     }
   }
 

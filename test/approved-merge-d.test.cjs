@@ -10,6 +10,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { ownerWatchSource } = require('../test-support/owner-watch.cjs');
 const {
   rejectPush,
   stageCampSuite,
@@ -108,7 +109,7 @@ test('an auto-merge on a card Lime never approved writes no carried-approval row
 
 const SLOW_TEST = "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst fs = require('node:fs');\ntest('slow feature file', async () => {\n  await new Promise((r) => setTimeout(r, 1500));\n  assert.equal(fs.existsSync('src/feature.txt'), true);\n});\n";
 /** Scratch worktrees an approved cherry-pick opened that git still lists on `repo`. */
-const scratchTrees = (repo) => git('-C', repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ') && /camp-approved-/.test(l));
+const scratchTrees = (repo) => git('-C', repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ') && /camp-(tmp-)?approved-/.test(l));
 const rebaseRequests = (f) => f.hive.inbox('w1').filter((m) => m.act === 'request' && /rebase/i.test(m.subject + ' ' + m.body));
 
 test('target moved and already holds one of the approved commits: that empty pick is skipped, the rest lands, no rebase request', async (t) => {
@@ -204,23 +205,37 @@ test('the startup prune removes dead runs\' scratch worktrees, keeps the node_mo
     git('-C', repos.repo, 'worktree', 'add', '-q', '--detach', dir, TARGET);
     fs.symlinkSync(modules, path.join(dir, 'node_modules'), 'dir');
   }
+  const { campTempPrefix } = loadTs('src/main/campTempDir.ts');
+  const owned = (suffix, owner) => {
+    const dir = path.join(root, campTempPrefix('approved', owner) + suffix);
+    fs.mkdirSync(dir);
+    git('-C', repos.repo, 'worktree', 'add', '-q', '--detach', path.join(dir, 'wt'), TARGET);
+    fs.symlinkSync(modules, path.join(dir, 'wt', 'node_modules'), 'dir');
+    return dir;
+  };
+  const markedDead = owned('dead11', { pid: deadPid, start: '1', pidns: null });
+  const markedReused = owned('reus11', { pid: process.pid, start: '1', pidns: null });
+  const markedLive = owned('live11', loadTs('src/main/campTempDir.ts').thisOwner());
   const other = path.join(root, 'something-else');
   fs.mkdirSync(other);
 
   pruneApprovedScratch(root);
+  assert.equal(fs.existsSync(markedDead), false, 'a marked scratch whose owner is dead is removed');
+  assert.equal(fs.existsSync(markedReused), false, 'a reused pid is not the owner');
+  assert.equal(fs.existsSync(markedLive), true, 'a marked scratch of a live owner is kept');
   assert.equal(fs.existsSync(legacy), false, 'a scratch from before the pid was named is removed');
   assert.equal(fs.existsSync(dead), false, 'a scratch whose Camp is gone is removed');
   assert.equal(fs.existsSync(live), true, 'a scratch of a running Camp is kept');
   assert.equal(fs.existsSync(other), true);
   assert.equal(fs.readFileSync(path.join(modules, 'keep.txt'), 'utf8'), 'installed\n', 'the linked node_modules is untouched');
-  assert.deepEqual(scratchTrees(repos.repo).map((l) => path.basename(l)), [path.basename(live)], 'git no longer lists the removed ones');
+  assert.deepEqual(scratchTrees(repos.repo).map((l) => path.basename(l)), [path.basename(live), 'wt'].sort(), 'git no longer lists the removed ones');
 });
 
 test('a scoped run past its timeout is killed with every process it started', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-approved-timeout-'));
   t.after(() => rmTree(dir));
   const pidFile = path.join(dir, 'grandchild.pid');
-  put(dir, 'test/hang.test.cjs', `const { spawn } = require('node:child_process');\nconst fs = require('node:fs');\nconst test = require('node:test');\ntest('hangs', async () => {\n  const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });\n  fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));\n  await new Promise(() => {});\n});\n`);
+  put(dir, 'test/hang.test.cjs', `const { spawn } = require('node:child_process');\nconst fs = require('node:fs');\nconst test = require('node:test');\ntest('hangs', async () => {\n  const c = spawn(process.execPath, ['-e', ${JSON.stringify(ownerWatchSource())}], { stdio: 'ignore' });\n  fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));\n  await new Promise(() => {});\n});\n${ownerWatchSource()}\n`);
   const started = Date.now();
   const r = await runApprovedTests(dir, ['test/hang.test.cjs'], { timeoutMs: 3000 });
   assert.equal(r.ok, false);

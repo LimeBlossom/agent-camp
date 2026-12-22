@@ -24,7 +24,7 @@ const ASTRA = { provider: 'codex', model: 'gpt-6.2-astra' };
 const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
 const NEON = { provider: 'antigravity', model: 'gemini-4-neon-medium' };
 const SOL = { provider: 'codex', model: 'gpt-6.2-sol' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const FLASH = { provider: 'antigravity', model: 'Gemini 3.8 Flash (High)' };
 const LUNA = { provider: 'codex', model: 'gpt-6-luna' };
 
@@ -185,7 +185,7 @@ test('boundary: non-art kinds never walk top without a hard-card escalation', ()
     const pick = pickAgentEntry({
       walk,
       candidateOf: modelCand,
-      readings: { 'claude-opus-5-5': { percent: 99 }, 'gemini-4-neon-medium': { percent: 99 }, 'claude-sonnet-5-5': { percent: 10 } },
+      readings: { 'claude-opus-5-5': { percent: 99 }, 'gemini-4-neon-medium': { percent: 99 }, 'claude-sonnet-5-6': { percent: 10 } },
       nowMs: NOW
     });
     assert.equal(pick.tier, 'strong', `${kind}: the soft usage cutoff still permits an eligible strong model`);

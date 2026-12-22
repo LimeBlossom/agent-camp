@@ -90,7 +90,7 @@ Return EXACTLY this shape (omit optional fields you don't need; keep the spec st
   "name": "Jim",
   "description": "one-line role — what this agent is for",
   "provider": "claude",
-  "model": "claude-opus-5-5[1m]",
+  "model": "claude-opus-5-6[1m]",
   "capabilities": ["code-review", "docs"],
   "isolate": false,
   "tokenCap": 2000000,
@@ -98,7 +98,7 @@ Return EXACTLY this shape (omit optional fields you don't need; keep the spec st
 }
 
 Rules:
-- "provider" MUST be one of: cursor | claude | codex | antigravity. "model" must be a real model id for that provider (e.g. gpt-5.6-luna-high, claude-opus-5-5[1m], gpt-6.2-sol, "Gemini 4 Neon (High)").
+- "provider" MUST be one of: cursor | claude | codex | antigravity. "model" must be a real model id for that provider (e.g. gpt-5.6-luna-high, claude-opus-5-6[1m], gpt-6.2-sol, "Gemini 4 Neon (High)").
 - Do NOT include shell commands or any flags beyond these fields.
 - Make "description" concrete enough that the agent knows exactly what to do on its first turn.
 

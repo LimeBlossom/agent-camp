@@ -243,7 +243,7 @@ test('built campMcpServer.js answers from inside an asar archive', async () => {
 
 // agy reads MCP servers from one per-user file, so every agy session on the machine
 // launches the server; CAMP_BOSS_ID says which session's AGENT_ID owns the tools.
-test('built campMcpServer.js offers no tools to an agy session that is not the Boss', async () => {
+test('built campMcpServer.js serves the worker card tools, not the Boss tools, to an agy worker session', async () => {
   const res = await runMcpSession(
     process.execPath,
     [builtServerPath],
@@ -255,7 +255,10 @@ test('built campMcpServer.js offers no tools to an agy session that is not the B
     ]
   );
   assert.equal(res.code, 0, res.stderr);
-  assert.deepEqual(res.responses.find((r) => r.id === 2).result.tools, []);
+  const names = res.responses.find((r) => r.id === 2).result.tools.map((t) => t.name);
+  assert.ok(names.includes('finish_card'), `agy worker tools: ${names}`);
+  assert.ok(names.includes('patch_my_card'), `agy worker tools: ${names}`);
+  assert.ok(!names.includes('floor'), 'an agy worker must not see the Boss tools');
   assert.equal(res.responses.find((r) => r.id === 3).result.isError, true);
   assert.equal(fs.existsSync(path.join(hiveDir, 'agents', 'quaxly-1', 'camp-mcp.json')), false);
 });

@@ -6,6 +6,7 @@ import { CLEANUP_RETRY_EVERY_MS, addPendingCleanup, retryPendingCleanups } from 
 import { GitReadPending, type GitReadResult } from './asyncGitReads';
 import { type ReviewPassed, type ReviewPassedAttempt, attemptReviewPassedMerge } from './reviewPassedMerge';
 import { type StepsCard, cardSteps, isCoverageCard, isTestsStep } from '../shared/cardSteps';
+import { pruneDoneCardBranches } from './mergedBranchPrune';
 import { cardReviewPassedAtTip, deriveDoneTokens, resolveRepoKind, targetBranch, warmDoneRenders } from './harnessFfMerge';
 import { cardWithId, cardsAssignedTo, cardsRequeuedFrom, doneTypedCardId, mentionsCardId, resolveDoneCardCached, resolveHeldDoneCard } from './doneCard';
 import { coverageText, tokensReviewText } from '../shared/closeFields';
@@ -58,6 +59,8 @@ export function postMergeCloseout(this: HiveManager, o: { repo: string; worktree
     });
     this.appendLog({ kind: 'handoff-closeout', id, worktree: handoff.worktree, removed: h.removed, reason: h.reason });
   }
+  // A card closed before its tree was removed still holds the branch; with the tree gone the merged branch can go.
+  if (id && cleanup.removed) pruneDoneCardBranches(this.cardRecord(id) as unknown as Record<string, unknown> | null, { bases: this.ffRepoDeps().bases, log: (e) => this.appendLog(e) });
   return cleanup;
 }
 
@@ -75,6 +78,7 @@ export function retryInUseCleanups(this: HiveManager, nowMs: number): void {
   const agents = Object.entries(this.registry().agents ?? {}).map(([aid, a]) => ({ id: aid, cwd: a.cwd }));
   for (const o of retryPendingCleanups(root, nowMs, (p) => cleanupMergedWorktree({ ...p, enabled, scratchRoot, tasks, agents }))) {
     this.appendLog({ kind: 'merge-cleanup-retry', id: o.entry.id, worktree: o.entry.worktree, removed: o.result?.removed ?? false, reason: o.gaveUp ? 'gave up: still in use after the retry window' : o.result?.reason ?? '', ...(o.result?.inUse ? { retry: true } : {}) });
+    if (o.entry.id && o.result?.removed) pruneDoneCardBranches(this.cardRecord(o.entry.id) as unknown as Record<string, unknown> | null, { bases: this.ffRepoDeps().bases, log: (e) => this.appendLog(e) });
   }
 }
 

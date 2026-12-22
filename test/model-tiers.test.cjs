@@ -15,7 +15,7 @@ const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
 const FABLE = { provider: 'claude', model: 'claude-fable-5-2' };
 const ARGON = { provider: 'antigravity', model: 'Gemini 4 Argon (Medium)' };
 const ASTRA = { provider: 'codex', model: 'gpt-6.2-astra' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const AGY_SONNET = { provider: 'antigravity', model: 'claude-sonnet-5-5-medium' };
 const FLASH = { provider: 'antigravity', model: 'Gemini 3.8 Flash (High)' };
 const LUNA = { provider: 'codex', model: 'gpt-6-luna' };
@@ -53,7 +53,7 @@ test('card difficulty sets the start tier; the walk goes down, then up only to t
 
 test('the walk lists each tier list in order, tagged with its tier', () => {
   const walk = resolveAgentWalk({ isGod: true, tiers: TIER_LISTS, agentTier: 'medium', nowMs: NOW });
-  assert.deepEqual(models(walk), ['claude-sonnet-5-5', 'claude-sonnet-5-5-medium', 'Gemini 3.8 Flash (High)', 'gpt-6-luna']);
+  assert.deepEqual(models(walk), ['claude-sonnet-5-6', 'claude-sonnet-5-5-medium', 'Gemini 3.8 Flash (High)', 'gpt-6-luna']);
   assert.deepEqual(walk.walk.map((w) => w.tier), ['medium', 'medium', 'light', 'light']);
   const hard = resolveAgentWalk({ isGod: true, tiers: TIER_LISTS, agentTier: 'light', difficulty: 'hard', nowMs: NOW });
   assert.deepEqual(models(hard).slice(0, 3), ['claude-opus-5-5', 'Gemini 4 Argon (Medium)', 'gpt-6.2-astra']);
@@ -75,7 +75,7 @@ test('easy card lands on the light tier even for a strong agent', () => {
 
 test('headroom falls through inside a tier before leaving it', () => {
   const walk = resolveAgentWalk({ isGod: true, tiers: TIER_LISTS, agentTier: 'strong', nowMs: NOW });
-  const p = pick(walk, { 'claude-opus-5-5': { percent: 91 }, 'Gemini 4 Argon (Medium)': { percent: 20 }, 'claude-sonnet-5-5': { percent: 1 } });
+  const p = pick(walk, { 'claude-opus-5-5': { percent: 91 }, 'Gemini 4 Argon (Medium)': { percent: 20 }, 'claude-sonnet-5-6': { percent: 1 } });
   assert.equal(p.entry.model, 'Gemini 4 Argon (Medium)');
   assert.equal(p.tier, 'strong');
   assert.match(p.reason, /tier strong/);
@@ -86,24 +86,24 @@ test('a full tier falls to the next tier down and the reason names the tier it l
   const walk = resolveAgentWalk({ isGod: true, tiers: TIER_LISTS, agentTier: 'strong', nowMs: NOW });
   const p = pick(walk, {
     'claude-opus-5-5': { percent: 91 }, 'Gemini 4 Argon (Medium)': { percent: 99 }, 'gpt-6.2-astra': { percent: 88 },
-    'claude-sonnet-5-5': { percent: 20 }
+    'claude-sonnet-5-6': { percent: 20 }
   });
-  assert.equal(p.entry.model, 'claude-sonnet-5-5');
+  assert.equal(p.entry.model, 'claude-sonnet-5-6');
   assert.equal(p.tier, 'medium');
   assert.match(p.reason, /tier strong: no entry has room/);
-  assert.match(p.reason, /tier medium: claude\/claude-sonnet-5-5 20%/);
+  assert.match(p.reason, /tier medium: claude\/claude-sonnet-5-6 20%/);
 });
 
 test('a lower tier with more room never beats an upper tier that still has room', () => {
   const walk = resolveAgentWalk({ isGod: true, tiers: TIER_LISTS, agentTier: 'strong', nowMs: NOW });
-  const p = pick(walk, { 'claude-opus-5-5': { percent: 80, pace: 140 }, 'claude-sonnet-5-5': { percent: 0, pace: 0 } });
+  const p = pick(walk, { 'claude-opus-5-5': { percent: 80, pace: 140 }, 'claude-sonnet-5-6': { percent: 0, pace: 0 } });
   assert.equal(p.entry.model, 'claude-opus-5-5');
 });
 
 test('a normal card never climbs above the agent tier while a lower tier has room', () => {
   const walk = resolveAgentWalk({ isGod: true, tiers: TIER_LISTS, agentTier: 'medium', nowMs: NOW });
   assert.equal(walk.walk.some((w) => w.tier === 'strong'), false);
-  const p = pick(walk, { 'claude-sonnet-5-5': { percent: 95 }, 'claude-sonnet-5-5-medium': { percent: 95 } });
+  const p = pick(walk, { 'claude-sonnet-5-6': { percent: 95 }, 'claude-sonnet-5-5-medium': { percent: 95 } });
   assert.equal(p.tier, 'light');
 });
 
@@ -117,7 +117,7 @@ test('a per-entry maxPercent cap still skips that entry inside its tier', () => 
 test('every walked entry full: the one whose room comes back first, flagged full', () => {
   const walk = resolveAgentWalk({ isGod: true, tiers: TIER_LISTS, agentTier: 'medium', nowMs: NOW });
   const p = pick(walk, {
-    'claude-sonnet-5-5': { percent: 95, roomAtMs: NOW + 5 * 3_600_000 },
+    'claude-sonnet-5-6': { percent: 95, roomAtMs: NOW + 5 * 3_600_000 },
     'claude-sonnet-5-5-medium': { percent: 95, roomAtMs: NOW + 4 * 3_600_000 },
     'Gemini 3.8 Flash (High)': { percent: 95, roomAtMs: NOW + 3_600_000 },
     'gpt-6-luna': { percent: 95, roomAtMs: NOW + 2 * 3_600_000 }
@@ -131,17 +131,17 @@ test('every walked entry capped, spent or refused: the agent waits, naming tiers
   const capped = { strong: [OPUS], medium: [{ ...SONNET, maxPercent: 50 }], light: [{ ...FLASH, maxPercent: 40 }, LUNA] };
   const walk = resolveAgentWalk({ isGod: true, tiers: capped, agentTier: 'medium', nowMs: NOW });
   const p = pick(walk, {
-    'claude-sonnet-5-5': { percent: 60 },
+    'claude-sonnet-5-6': { percent: 60 },
     'Gemini 3.8 Flash (High)': { percent: 45 },
     'gpt-6-luna': { percent: 100, roomAtMs: NOW + 2 * 3_600_000 }
   });
   assert.equal(p.entry, null);
   assert.equal(p.quotaBlocked, true);
   assert.match(p.reason, /waiting/);
-  assert.match(p.reason, /tier medium: .*claude\/claude-sonnet-5-5 60%/);
+  assert.match(p.reason, /tier medium: .*claude\/claude-sonnet-5-6 60%/);
   assert.match(p.reason, /tier light: .*gpt-6-luna 100%/);
   assert.match(p.reason, /next room in 2h \(codex\/gpt-6-luna\)/);
-  const refused = pick(walk, { 'claude-sonnet-5-5': { percent: 60 }, 'Gemini 3.8 Flash (High)': { percent: 45 } }, { candidateOf: (e) => ({ ...cand(e), blocked: e === LUNA }) });
+  const refused = pick(walk, { 'claude-sonnet-5-6': { percent: 60 }, 'Gemini 3.8 Flash (High)': { percent: 45 } }, { candidateOf: (e) => ({ ...cand(e), blocked: e === LUNA }) });
   assert.equal(refused.quotaBlocked, true);
   assert.match(refused.reason, /next room: reset time unknown/);
 });
@@ -167,7 +167,7 @@ test('a walk nothing in can run the agent widens to the nearest tiers above and 
     tiers: TIER_LISTS, agentTier: 'light', nowMs: NOW,
     exclusion: (e) => (e.provider === 'claude' ? null : 'needs Claude')
   });
-  assert.deepEqual(models(walk), ['claude-sonnet-5-5', 'claude-opus-5-5']);
+  assert.deepEqual(models(walk), ['claude-sonnet-5-6', 'claude-opus-5-5']);
   assert.match(walk.widened, /light/);
   assert.match(pick(walk).reason, /widened/);
 });
@@ -184,7 +184,7 @@ test('reserved-for-kind entries go first, from whatever tier holds them', () => 
   const walk = resolveAgentWalk({ isGod: true, tiers: TIER_LISTS, agentTier: 'medium', nowMs: NOW, reservations: CODEX_FOR_VISUAL, kind: 'visual-judgment' });
   assert.deepEqual(models(walk).slice(0, 2), ['gpt-6.2-astra', 'gpt-6-luna']);
   assert.equal(walk.walk[0].preferred, true);
-  const p = pick(walk, { 'claude-sonnet-5-5': { percent: 0 } });
+  const p = pick(walk, { 'claude-sonnet-5-6': { percent: 0 } });
   assert.equal(p.entry.model, 'gpt-6.2-astra');
   assert.match(p.reason, /reserved/);
 });
@@ -219,8 +219,8 @@ test('the live limit switch walks tiers too: least used only when every tier is 
   const cands = walk.walk.map((w) => cand(w.entry));
   const groups = walk.walk.map((w) => (w.preferred ? 'reserved' : w.tier));
   const limit = (list) => limitSwitchPick(list, readings, NOW);
-  let readings = { 'claude-opus-5-5': { percent: 100 }, 'Gemini 4 Argon (Medium)': { percent: 90 }, 'gpt-6.2-astra': { percent: 95 }, 'claude-sonnet-5-5': { percent: 10 } };
-  assert.equal(walk.walk[pickByTier(groups, cands, limit).index].entry.model, 'claude-sonnet-5-5');
+  let readings = { 'claude-opus-5-5': { percent: 100 }, 'Gemini 4 Argon (Medium)': { percent: 90 }, 'gpt-6.2-astra': { percent: 95 }, 'claude-sonnet-5-6': { percent: 10 } };
+  assert.equal(walk.walk[pickByTier(groups, cands, limit).index].entry.model, 'claude-sonnet-5-6');
   readings = Object.fromEntries(walk.walk.map((w, i) => [w.entry.model, { percent: 90 + i }]));
   const p = pickByTier(groups, cands, limit);
   assert.equal(walk.walk[p.index].entry.model, 'claude-opus-5-5');
@@ -254,7 +254,7 @@ test('tierOfEntry finds the tier holding an entry; defaultTierFor follows modelS
   assert.equal(tierOfEntry(TIER_LISTS, SONNET), 'medium');
   assert.equal(tierOfEntry(TIER_LISTS, FABLE), undefined);
   assert.equal(defaultTierFor('claude-fable-5-2'), 'strong');
-  assert.equal(defaultTierFor('claude-sonnet-5-5'), 'medium');
+  assert.equal(defaultTierFor('claude-sonnet-5-6'), 'medium');
   assert.equal(defaultTierFor('gpt-6-luna'), 'light');
   assert.equal(defaultTierFor('gpt-6.1-terra'), 'medium');
   assert.equal(defaultTierFor(undefined), 'medium');

@@ -12,7 +12,7 @@ test('strength comes from the catalog data: Opus strong, Sonnet and Flash weak',
   assert.equal(modelStrength('claude-opus-5-5'), 'strong');
   assert.equal(modelStrength('gpt-6.1-sol'), 'strong');
   assert.equal(modelStrength('gpt-6.2-astra'), 'strong');
-  assert.equal(isWeakModel('claude-sonnet-5-5'), true);
+  assert.equal(isWeakModel('claude-sonnet-5-6'), true);
   assert.equal(isWeakModel('gemini-3.8-flash-high'), true);
   assert.equal(isWeakModel('gpt-6-luna'), true);
   assert.equal(isWeakModel('claude-haiku-4-5-20251001'), true);

@@ -1,7 +1,7 @@
 import { execFile, type ExecFileException } from 'node:child_process';
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
+import { campTempDir } from './campTempDir';
 import { cleanGitEnv, suiteNode } from './suiteNode';
 
 /** What the base run of a branch's new or changed tests showed. */
@@ -125,8 +125,8 @@ export async function changedTests(worktree: string, head: string, knownBase?: s
  * given. A timeout is red; null when the worktree cannot be set up or node cannot spawn. Card 2217: `oldFiles`, when
  * given, run first, before `filesFrom`'s files land, so they run as they are at `at`; oldRed says whether they failed.
  */
-async function runDetached(worktree: string, at: string, files: string[], prefix: string, filesFrom?: string, oldFiles?: string[]): Promise<{ red: boolean; output: string; oldRed?: boolean } | null> {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+async function runDetached(worktree: string, at: string, files: string[], kind: string, filesFrom?: string, oldFiles?: string[]): Promise<{ red: boolean; output: string; oldRed?: boolean } | null> {
+  const dir = campTempDir(kind);
   const wt = path.join(dir, 'wt');
   try {
     if (!(await git(worktree, ['worktree', 'add', '--detach', wt, at])).ok) return null;
@@ -175,7 +175,7 @@ export async function redOnBase(worktree: string, head: string, knownBase?: stri
     if (!files.length && !oldFiles.length) return null;
   }
   // runAt: the test files are the ones knownBase..head changed, but they run against this tip (a Small close runs a card's own tests against the pre-merge tip).
-  const run = await runDetached(worktree, runAt ?? base, files, 'red-on-base-', head, oldFiles);
+  const run = await runDetached(worktree, runAt ?? base, files, 'red-on-base', head, oldFiles);
   if (!run) return null;
   const landed = !run.red && cardId ? await landedOnBase(worktree, cardId) : [];
   const old = oldFiles ? { oldRed: run.oldRed === true, oldFiles } : {};
@@ -188,12 +188,12 @@ const RED_SCAN_LIMIT = 8;
 
 /** Null when the tests fail at head (a proper tests-first head) or the check cannot run; else the nearest ancestor on the branch where they fail. */
 async function greenAtHeadOf(worktree: string, base: string, head: string, files: string[]): Promise<{ redCommit: string | null } | null> {
-  const atHead = await runDetached(worktree, head, files, 'red-at-head-');
+  const atHead = await runDetached(worktree, head, files, 'red-at-head');
   if (!atHead || atHead.red) return null;
   const log = await git(worktree, ['rev-list', `-${RED_SCAN_LIMIT}`, `${head}^`, `^${base}`]);
   if (!log.ok) return { redCommit: null };
   for (const c of log.stdout.split('\n').map((l) => l.trim()).filter(Boolean)) {
-    const r = await runDetached(worktree, c, files, 'red-scan-', head);
+    const r = await runDetached(worktree, c, files, 'red-scan', head);
     if (r?.red) return { redCommit: c };
   }
   return { redCommit: null };
@@ -206,7 +206,7 @@ async function greenAtHeadOf(worktree: string, base: string, head: string, files
 export async function redAtHead(worktree: string, head: string, knownBase?: string): Promise<{ red: boolean; files: string[]; output: string } | null> {
   const changedSet = await changedTests(worktree, head, knownBase);
   if (!changedSet) return null;
-  const run = await runDetached(worktree, head, changedSet.files, 'red-at-head-');
+  const run = await runDetached(worktree, head, changedSet.files, 'red-at-head');
   return run && { red: run.red, files: changedSet.files, output: run.output };
 }
 

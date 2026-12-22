@@ -3,6 +3,8 @@
 
 /** The most characters of one packet part the prompt carries. */
 export const START_PACKET_PART_CAP = 3000;
+/** The Brief's own cap; every other part takes START_PACKET_PART_CAP. */
+export const START_PACKET_BRIEF_CAP = 6000;
 /** The most unread informs, dirty files and commits listed. */
 export const START_PACKET_MAX_INFORMS = 5;
 export const START_PACKET_MAX_DIRTY = 20;
@@ -69,14 +71,14 @@ export function cardWorkingText(card: CardLike): string {
   return out.filter((l) => l !== '').join('\n');
 }
 
-function cut(text: string, path: string | undefined, keep: 'head' | 'tail' = 'head'): string {
+function cut(text: string, path: string | undefined, keep: 'head' | 'tail' = 'head', cap: number = START_PACKET_PART_CAP): string {
   const t = text.trim();
-  if (t.length <= START_PACKET_PART_CAP) return t;
-  const rest = t.length - START_PACKET_PART_CAP;
+  if (t.length <= cap) return t;
+  const rest = t.length - cap;
   const where = path ? `all of it is in ${path}` : 'the rest was cut';
   return keep === 'head'
-    ? `${t.slice(0, START_PACKET_PART_CAP)}\n[cut: ${rest} more chars; ${where}]`
-    : `[cut: ${rest} older chars; ${where}]\n${t.slice(-START_PACKET_PART_CAP)}`;
+    ? `${t.slice(0, cap)}\n[cut: ${rest} more chars; ${where}]`
+    : `[cut: ${rest} older chars; ${where}]\n${t.slice(-cap)}`;
 }
 
 /** The card's sendBackHistory entries as one line each, newest last. */
@@ -92,7 +94,7 @@ export function sendBackHistoryText(v: unknown): string {
 export function startPacketText(p: StartPacket): string {
   const out: string[] = ['START PACKET (built by Camp from the card, your agent folder and git; do not re-read these with cat, hive-card, jq, git status or the inbox):'];
   out.push(`Card:\n${cut(p.cardText, p.cardPath)}`);
-  if (p.brief?.trim()) out.push(`Brief:\n${cut(p.brief, p.briefPath)}`);
+  if (p.brief?.trim()) out.push(`Brief:\n${cut(p.brief, p.briefPath, 'head', START_PACKET_BRIEF_CAP)}`);
   if (p.handoff?.trim()) out.push(`Handoff from the last session:\n${cut(p.handoff, p.handoffPath)}`);
   if (p.history.trim()) out.push(`Card notes (newest last):\n${cut(p.history, p.historyPath, 'tail')}`);
   if (p.sendBackHistory?.trim()) out.push(`Send-back history (newest last):\n${cut(p.sendBackHistory, p.sendBackHistoryPath, 'tail')}`);

@@ -13,6 +13,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { handleHarnessFfMerge } = loadTs('src/main/harnessFfMerge.ts');
+const { HiveManager } = loadTs('src/main/hive.ts');
 
 const git = (...args) => {
   const r = spawnSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', ...args], { encoding: 'utf8' });
@@ -88,4 +89,39 @@ test('another worker cannot redirect the card to its own branch', (t) => {
   assert.match(out.reason, /assigned to grookey-xyz789/);
   assert.equal(git('-C', r.main, 'rev-parse', 'master'), r.mergeSha);
   assert.equal(spawnSync('git', ['-C', r.main, 'merge-base', '--is-ancestor', r.head, 'master']).status, 1);
+});
+
+// Hive level: the real done path merges the new branch and patches card.branch on the ledger.
+async function hiveFloor(t, r) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-fixfwd-hive-'));
+  t.after(() => rmTree(home));
+  const hive = new HiveManager(() => home);
+  await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
+  await hive.ensureAgent({ id: 'squirtle-abc123', name: 'Squirtle', provider: 'claude', cwd: home });
+  hive.setFfMergeDeps(r.deps);
+  hive.writeTasks([{ ...card(r), dependsOn: [], createdAt: '2026-12-11T00:00:00Z' }]);
+  return { hive, get: () => hive.tasks().tasks.find((x) => x.id === ID) };
+}
+
+test('hive: a fix-forward done merges the new branch and records it as card.branch', async (t) => {
+  const r = makeRepo(t);
+  const { hive, get } = await hiveFloor(t, r);
+  const msg = { ...done(r), from: 'squirtle-abc123' };
+  const queued = hive.autoFfMergeOnDone('squirtle-abc123', msg);
+  assert.ok(queued && queued.candidate, 'the new branch is queued for the suite');
+  const evidence = { repo: queued.repo, base: queued.base, candidate: queued.candidate, result: { ok: true, line: 'Camp gate: 31 tests, 0 failed' } };
+  hive.autoFfMergeOnDone('squirtle-abc123', msg, undefined, false, evidence);
+  assert.equal(get().branch, NEW);
+  assert.equal(git('-C', r.main, 'rev-parse', 'master'), r.head, 'main fast-forwarded to the new branch head');
+});
+
+test('hive: a done whose old branch holds unmerged work leaves card.branch alone', async (t) => {
+  const r = makeRepo(t);
+  git('-C', r.main, 'checkout', '-q', OLD);
+  commit(r.main, 'more.txt', 'unmerged round 2');
+  git('-C', r.main, 'checkout', '-q', 'master');
+  const { hive, get } = await hiveFloor(t, r);
+  hive.autoFfMergeOnDone('squirtle-abc123', { ...done(r), from: 'squirtle-abc123' });
+  assert.equal(get().branch, OLD);
+  assert.equal(git('-C', r.main, 'rev-parse', 'master'), r.mergeSha, 'main did not move');
 });

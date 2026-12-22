@@ -25,11 +25,11 @@ const {
  *  model-catalog-remote.test.cjs. */
 const SHIPPED = {
   claude: [
-    ["claude-opus-5-5[1m]", "Opus 5.5 · 1M"],
-    ["claude-opus-5-5", "Opus 5.5"],
+    ["claude-opus-5-6[1m]", "Opus 5.6 · 1M"],
+    ["claude-opus-5-6", "Opus 5.6"],
     ["claude-fable-5-2", "Fable 5.2"],
-    ["claude-sonnet-5-5[1m]", "Sonnet 5.5 · 1M"],
-    ["claude-sonnet-5-5", "Sonnet 5.5"],
+    ["claude-sonnet-5-6[1m]", "Sonnet 5.6 · 1M"],
+    ["claude-sonnet-5-6", "Sonnet 5.6"],
     ["claude-haiku-5-5", "Haiku 5.5"]
   ],
   antigravity: [
@@ -44,10 +44,10 @@ const SHIPPED = {
     ["gemini-4-hydrogen-low", "Gemini 4 Hydrogen · Low"],
     ["gemini-pro-orchestrator-neon", "Orchestrator (Neon)"],
     ["gemini-pro-orchestrator", "Orchestrator (Carbon)"],
-    ["gemini-pro-orchestrator-argon", "Orchestrator (Argon)"],
-    ["Gemini 4 Carbon (High)", "Gemini 4 Carbon · High"],
-    ["Gemini 4 Carbon (Medium)", "Gemini 4 Carbon · Med"],
-    ["Gemini 4 Carbon (Low)", "Gemini 4 Carbon · Low"],
+    ["gemini-helium-low", "Gemini Helium · Low"],
+    ["gemini-helium-medium", "Gemini Helium · Med"],
+    ["gemini-helium-high", "Gemini Helium · High"],
+    ["gemini-helium-xhigh", "Gemini Helium · xHigh"],
     ["claude-opus-5-5-high", "Claude Opus 5.5 · High"],
     ["claude-opus-5-5-medium", "Claude Opus 5.5 · Med"],
     ["claude-opus-5-5-low", "Claude Opus 5.5 · Low"],

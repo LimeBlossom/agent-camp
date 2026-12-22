@@ -166,6 +166,7 @@
     "test/node-install.test.cjs",
     "test/office-gl-recovery.test.cjs",
     "test/open-ask-wait-2192.test.cjs",
+    "test/opportunities.test.cjs",
     "test/osc-color-reply.test.cjs",
     "test/palace-reap.test.cjs",
     "test/parse-tasks-verifying.test.cjs",

@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { cpSync, existsSync, readFileSync, readdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { campTempDir } from './campTempDir';
 
 /** Public sync (card 2230): publishes lime/local to the public agent-camp repo as ONE fast-forward commit a day. */
 export const PUBLIC_SYNC_MESSAGE_PREFIX = 'Sync with Camp';
@@ -92,7 +92,7 @@ export function createPublicSyncDeps(opts: {
     readState: () => { try { return JSON.parse(readFileSync(opts.stateFile, 'utf8')) as PublicSyncState; } catch { return {}; } },
     writeState: (s) => writeFileSync(opts.stateFile, JSON.stringify(s, null, 2)),
     buildExport: (sha) => {
-      const dir = join(mkdtempSync(join(tmpdir(), 'public-sync-')), 'export');
+      const dir = join(campTempDir('public-sync'), 'export');
       try {
         execFileSync('bash', [opts.exportScript, opts.repo, sha, dir], { encoding: 'utf8', timeout: TEST_TIMEOUT_MS, stdio: ['ignore', 'pipe', 'pipe'] });
       } catch (e) {
@@ -118,7 +118,7 @@ export function createPublicSyncDeps(opts: {
     },
     commitOnMain: (dir, message) => {
       try {
-        cloneDir = join(mkdtempSync(join(tmpdir(), 'public-sync-main-')), 'main');
+        cloneDir = join(campTempDir('public-sync-main'), 'main');
         execFileSync('git', ['clone', '--quiet', '--branch', 'main', publicIdentity().url, cloneDir], { timeout: GIT_TIMEOUT_MS, stdio: 'ignore' });
         for (const name of readdirSync(cloneDir)) if (name !== '.git') rmSync(join(cloneDir, name), { recursive: true, force: true });
         for (const name of readdirSync(dir)) if (name !== '.git') cpSync(join(dir, name), join(cloneDir, name), { recursive: true });

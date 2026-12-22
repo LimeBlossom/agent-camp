@@ -334,10 +334,11 @@ async function hiveRig(t, agentId) {
   return { hive, home, root };
 }
 
-test('claude: a resumed spawn is typed only the resume line and its handoff is consumed', async (t) => {
+test('claude: a resumed spawn is typed its seat then the resume line, and its handoff is consumed', async (t) => {
   const { hive, home, root } = await hiveRig(t, 'kl');
   const kl = await hive.ensureAgent({ id: 'kl', name: 'Kl', provider: 'claude', cwd: home }, { resumePrompt: LINE });
-  assert.equal(kl.kickoff, LINE);
+  assert.ok(kl.kickoff.endsWith(`\n\n${LINE}`), 'the resume line comes last');
+  assert.ok(kl.kickoff.startsWith('You are "Kl" (kl)'), 'the seat is typed at the top');
   assert.ok(kl.args.includes('--append-system-prompt'), 'the session keeps its rules');
   assert.equal(fs.existsSync(path.join(root, 'agents', 'kl', 'handoff.md')), false, 'a stale handoff never reaches a later fresh start');
 });

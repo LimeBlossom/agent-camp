@@ -199,6 +199,8 @@ export interface AppendOptions {
   corruptLine?: (line: string) => string;
   /** Called with the path of each fsync. */
   onFsync?: (p: string) => void;
+  /** How long to wait for another process's lock before giving up; defaults to APPEND_LOCK_WAIT_MS. */
+  lockWaitMs?: number;
 }
 
 /** Append cards as {...card, archivedAt}, one write() per line on an O_APPEND fd, the torn tail repaired first, all
@@ -206,7 +208,7 @@ export interface AppendOptions {
 export function appendArchiveLines(file: string, cards: readonly Card[], archivedAt: string, opts: AppendOptions = {}): void {
   const lock = lockFileFor(file);
   const mine = held.has(path.resolve(lock));
-  if (!mine && !lockWaiting(lock, APPEND_LOCK_WAIT_MS)) throw new Error(`${lock} is held by another process`);
+  if (!mine && !lockWaiting(lock, opts.lockWaitMs ?? APPEND_LOCK_WAIT_MS)) throw new Error(`${lock} is held by another process`);
   try {
     repairTornTail(file);
     const fd = fs.openSync(file, 'a');

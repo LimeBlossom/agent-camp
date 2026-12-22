@@ -4,6 +4,7 @@ import { isPinCard } from '../shared/smallLane';
 import { isCoverageCard, type StepsCard } from '../shared/cardSteps';
 import { headOnBranch, git as approvedGit } from './approvedMerge';
 import { TEST_FIX_KIND, type RedOnBaseResult } from './redOnBase';
+import { askCostKey } from './askCost';
 import { cardOwner, handedOffWait } from '../shared/settleHandoff';
 import { needsChosenWorker, poolRefusalFix, poolWorkError, type PoolCard, type WorkerNeedsLookup } from '../shared/poolCard';
 import { computeWaitingOn, planWorkerWait, workerWaitOf } from '../shared/waitingOn';
@@ -117,6 +118,21 @@ export function endMergeAsk(card: Raw, patch: Raw, now: string): void {
   const qa = Array.isArray(patch.humanQA) ? patch.humanQA : Array.isArray(card.humanQA) ? card.humanQA : null;
   if (qa) patch.humanQA = qa.map((e) => (isRaw(e) && e.q === action.q && !e.a && !e.dismissedAt ? { ...e, dismissedAt: now } : e));
   patch.approveAction = undefined;
+}
+
+const SENT_BACK_NOTE = 'Retired: the head this ask was about was sent back, so a Yes would act on code that no longer ships.';
+const LEGACY_WAIT_TAG = 'review wait:';
+
+/** Asks the harness wrote about a head (merge, review wait) carry a costKey marker; Lime's and the Boss's own asks never do. */
+export function isHarnessHeadAsk(q: unknown, cardId: unknown): boolean {
+  return typeof q === 'string' && (askCostKey(q) !== undefined || q.startsWith(`${String(cardId)} ${LEGACY_WAIT_TAG}`));
+}
+
+/** Card 642: a send-back retires every open harness ask about the old head, supersededBy the send-back, with a note. */
+export function endHarnessHeadAsks(card: Raw, patch: Raw, now: string): void {
+  const qa = Array.isArray(patch.humanQA) ? patch.humanQA : Array.isArray(card.humanQA) ? card.humanQA : null;
+  if (!qa || !qa.some((e) => isRaw(e) && !e.a && !e.dismissedAt && isHarnessHeadAsk(e.q, card.id))) return;
+  patch.humanQA = qa.map((e) => (isRaw(e) && !e.a && !e.dismissedAt && isHarnessHeadAsk(e.q, card.id) ? { ...e, dismissedAt: now, supersededBy: now, note: SENT_BACK_NOTE } : e));
 }
 
 /** A card's pending merge ask whose head already sits in its target is moot: the merge is

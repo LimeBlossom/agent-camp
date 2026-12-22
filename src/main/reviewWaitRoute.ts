@@ -7,9 +7,11 @@ import { hasOpenAsk } from '../shared/openAsk';
 import { ROUTE_PENDING } from '../shared/reviewWait';
 import { isBacklogged } from '../shared/backlog';
 import { isReviewerRole } from '../shared/reviewReport';
-import { cardAuthor } from '../shared/settleHandoff';
+import { replayAuthor } from '../shared/settleHandoff';
+import { branchInWorkerNamespace } from './doneCard';
 import { poolWorkError } from '../shared/poolCard';
 import { joinNote, planTaskMessage } from './taskPatch';
+import { askCostKey, costKey, costLine, costMarker, withCost } from './askCost';
 import type { HiveTask, ReviewWait } from './hiveTypes';
 import type { HiveManager } from './hive';
 
@@ -26,7 +28,9 @@ const LIME_CAUSES = new Set<string>(['approved-merge-failed', 'infra-hold-cap', 
 const POOL_CAUSES = new Set<string>(['tests-ready']);
 /** A lost Lime ask is asked again once; a second loss sends the card to its worker. */
 const LIME_ASK_LIMIT = 2;
-const ASK_TAG = 'review wait:';
+const ASK_REASON = 'Why it needs you:';
+/** Asks written before card 663 start with the card id and this tag; they are still withdrawn. */
+const LEGACY_ASK_TAG = 'review wait:';
 /** A parked done (done-auto-block) or a tests handoff marks the card while its done still routes (merge evaluation,
  *  Camp suite, reviewer): that flow settles the wait. Only one still pending after this long is routed by the sweep. */
 export const PENDING_GRACE_MS = 2 * 60 * 60 * 1000;
@@ -69,6 +73,17 @@ export function validReviewWait(this: HiveManager, card: { id?: unknown; review?
   return typeof card?.id === 'string' && this.openReviewCardsOf(card.id).some((rc) => rc.assignee === r.by);
 }
 
+/** The pool worker a pooled card's work belongs to: its author, else the sender of the done under review, else the live worker
+ *  whose own namespace the card's branch is in (tepig/x -> Tepig). '' when none: a resend never goes to an arbitrary worker. */
+export function resendOwner(hive: HiveManager, card: HiveTask): string {
+  const known = replayAuthor(card as never);
+  if (known) return known;
+  const branch = typeof (card as { branch?: unknown }).branch === 'string' ? (card as { branch: string }).branch : '';
+  if (!branch) return '';
+  const agents = hive.registry().agents;
+  return Object.keys(agents).find((id) => !agents[id].archived && !agents[id].isGod && !isReviewerRole(agents[id].role) && branchInWorkerNamespace(branch, id, agents[id].name)) ?? '';
+}
+
 /** Hands a card whose review the harness could not settle to the next actor; returns the route taken. */
 export function routeReviewWait(this: HiveManager, cardId: string, opts: Opts): ReviewRoute | undefined {
   const card = cardOf(this, cardId);
@@ -78,7 +93,7 @@ export function routeReviewWait(this: HiveManager, cardId: string, opts: Opts): 
   // Card 3523: a handed-off card has no assignee. It goes back to its author only when the pool could not claim it
   // (a passed review or an approve action needs its branch holder); otherwise the pool gives it out, author as hint.
   const held = typeof card.assignee === 'string' ? card.assignee : '';
-  const assignee = held || (route === 'worker' && poolWorkError(card as never) ? cardAuthor(card as never) : '');
+  const assignee = held || (route === 'worker' && poolWorkError(card as never) ? resendOwner(this, card) : '');
   const agent = assignee ? this.registry().agents[assignee] : undefined;
   if (route === 'worker' && (!agent || agent.isGod || agent.archived || assignee === this.bossId() || isReviewerRole(agent.role))) route = 'pool';
   const from = (card.review as { by?: unknown } | undefined)?.by;
@@ -113,7 +128,7 @@ function toWorker(hive: HiveManager, card: HiveTask, worker: string, cause: stri
 
 function toPool(hive: HiveManager, card: HiveTask, reason: string): void {
   // Card 3523: a handed-off card has no assignee; its author is the pool's claim hint (as cardMove does), never a hold.
-  const author = cardAuthor(card as never);
+  const author = resendOwner(hive, card);
   const hint = !card.assignee && !card.preferredAssignee && author && hive.knownPoolWorkers().has(author) ? { preferredAssignee: author } : {};
   // Card 887: an ownerless pool card with an author requeues whole (reviewPassed and review cleared), the way a declined one does.
   if (card.assignment === 'pool' && !card.assignee && author && hive.requeuePoolCard(card.id, `harness: back to the pool: ${reason}`, hint as Partial<HiveTask>)) return;
@@ -127,11 +142,22 @@ function toLime(hive: HiveManager, card: HiveTask, reason: string, head?: string
   const keep = { ...(head ?? prev?.head ? { head: head ?? prev?.head } : {}), ...(prev?.done ? { done: prev.done } : {}) };
   if (hasOpenAsk(card)) {
     hive.patchTask(card.id, { review: { by: 'lime', requestedAt: now, asks, ...keep }, notes: joinNote((card as { notes?: unknown }).notes, `harness: waits on Lime's answer: ${reason}`) } as Partial<Omit<HiveTask, 'id'>>);
+    // Card 663: the open ask states the cost it was written with; a changed cost rewrites it (a Boss ask is left alone).
+    hive.refreshReviewWaitAsk(card.id);
     return;
   }
-  const q = `${card.id} ${ASK_TAG} ${reason}\n\nAnswer yes to send it to a reviewer (an accept merges through the gate), or no to send it back to ${card.assignee ?? 'the pool'}.`;
+  const who = card.assignee || resendOwner(hive, card) || '';
+  const title = typeof card.title === 'string' && card.title.trim() ? card.title.trim() : card.id;
+  const cost = costLine(card.tokens);
+  const q = `**${title}: send it to a reviewer?**\n\n${ASK_REASON} ${reason}.${cost ? `\n\n${cost}` : ''}\n\nYes sends it to a reviewer (an accept merges through the gate). No: send it back to ${who || 'the Boss'}.\n\n${costMarker(card.tokens)}`;
   const p = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: hive.reviewLedger(), now, body: { id: card.id, humanQAAppend: { q, answers: ['Yes', 'No'] } } });
-  const askPatch = p.ok && p.kind === 'patch' ? (p.patch as Partial<HiveTask>) : { humanQA: [...(Array.isArray(card.humanQA) ? card.humanQA : []), { q, askedAt: now }] };
+  if (!p.ok || p.kind !== 'patch') {
+    // Never rebuild the whole humanQA from this snapshot: it could overwrite a Boss ask appended since. The card goes back to its worker.
+    hive.appendLog({ kind: 'review-ask-refused', id: card.id, reason: p.ok ? 'no patch' : p.reason });
+    if (who) toWorker(hive, card, who, 'ask-refused', `the ask to Lime could not be written (${p.ok ? 'no patch' : p.reason})`);
+    return;
+  }
+  const askPatch = p.patch as Partial<HiveTask>;
   // An ambiguous answer to an approved-merge ask is asked again: a plain yes on the new ask still runs that merge.
   const action = card.approveAction ? { approveAction: { ...card.approveAction, q, infraHold: card.approveAction.infraHold } } : {};
   hive.patchTask(card.id, { ...askPatch, ...action, review: { by: 'lime', requestedAt: now, asks, ...keep } } as Partial<Omit<HiveTask, 'id'>>);
@@ -157,8 +183,15 @@ export function revalidateReviewWait(this: HiveManager, cardId: string, event: R
   if (closed(card)) { this.clearReviewWait(cardId); return undefined; }
   const r = card.review as Partial<ReviewWait>;
   if (r.by === 'lime') {
-    if (hasOpenAsk(card)) return 'kept';
+    if (hasOpenAsk(card)) { this.refreshReviewWaitAsk(cardId); return 'kept'; }
     const answered = lastAnswer(card, r.requestedAt);
+    // Card 663: a yes to an ask written at another cost approves nothing; the ask is written again at the current cost.
+    const key = askCostKey(lastAnswerEntry(card, r.requestedAt)?.q);
+    if (answered !== undefined && key !== undefined && key !== costKey(card.tokens)) {
+      toLime(this, card, 'the cost changed after the earlier ask', r.head);
+      this.appendLog({ kind: 'review-wait-revalidated', id: cardId, event, from: 'lime', to: 'lime' });
+      return 'lime';
+    }
     let to: ReviewRoute | undefined;
     if (answered !== undefined) {
       to = /^\s*(yes|y|ok|okay|approve[ds]?|go|merge|ship)\b/i.test(answered)
@@ -195,6 +228,9 @@ export function revalidateReviewWait(this: HiveManager, cardId: string, event: R
       toLime(this, card, 'no reviewer available to review this card', r.head);
       to = 'lime';
     }
+  } else if (this.settleDeadReview(cardId, 'revalidate') !== 'none') {
+    const after = cardOf(this, cardId);
+    to = after && this.validReviewWait(after) ? 'reviewer' : undefined;
   } else {
     to = this.routeReviewWait(cardId, { cause: 'auto-merge-refused', reason: `the review card closed without a verdict (${event})`, ...(r.head ? { head: r.head } : {}) });
   }
@@ -202,16 +238,20 @@ export function revalidateReviewWait(this: HiveManager, cardId: string, event: R
   return to;
 }
 
-function lastAnswer(card: HiveTask, since?: string): string | undefined {
+function lastAnswerEntry(card: HiveTask, since?: string): { q?: string; a?: string } | undefined {
   const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
   const s = since ? Date.parse(since) : NaN;
   for (let i = qa.length - 1; i >= 0; i--) {
     const e = qa[i];
     if (!e || typeof e.a !== 'string' || !e.a.trim() || e.dismissedAt) continue;
     if (Number.isFinite(s) && e.answeredAt && Date.parse(e.answeredAt) < s) return undefined;
-    return e.a;
+    return e;
   }
   return undefined;
+}
+
+function lastAnswer(card: HiveTask, since?: string): string | undefined {
+  return lastAnswerEntry(card, since)?.a;
 }
 
 /** The source card closed, failed, archived or was backlogged: its review wait goes, its open review cards close
@@ -226,7 +266,7 @@ export function clearReviewWait(this: HiveManager, cardId: string): void {
 
 /** Dismisses the router's own open review-wait asks on a card; clears its review too when `all`, else only a Lime wait. */
 function withdrawAsks(hive: HiveManager, card: HiveTask, all: boolean): void {
-  const tagged = (e: { q?: unknown; a?: unknown; dismissedAt?: unknown } | null | undefined): boolean => !!e && !e.a && !e.dismissedAt && typeof e.q === 'string' && e.q.startsWith(`${card.id} ${ASK_TAG}`);
+  const tagged = (e: { q?: unknown; a?: unknown; dismissedAt?: unknown } | null | undefined): boolean => !!e && !e.a && !e.dismissedAt && typeof e.q === 'string' && (e.q.startsWith(`${card.id} ${LEGACY_ASK_TAG}`) || (askCostKey(e.q) !== undefined && e.q.includes(ASK_REASON)));
   const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
   const now = new Date().toISOString();
   const patch: Partial<HiveTask> = {};
@@ -281,4 +321,29 @@ export function rerouteBareReviews(this: HiveManager): { count: number; routed: 
     this.appendLog({ kind: 'bare-review-rerouted', id: card.id, from: typeof (c.review as { by?: unknown }).by === 'string' ? (c.review as { by: string }).by : null, route, cause: (c.review as { cause?: unknown }).cause ?? null });
   }
   return { count: routed.length, routed };
+}
+
+/** Card 663: rewrites the one open harness ask when the card's Token cost moved since it was written. Reads the live
+ *  ledger and writes in one patch (old ask dismissed, new ask appended), so a Boss ask, an answer or a closed card seen
+ *  now is never overwritten. A Boss ask (no costKey) is never dismissed. */
+export function refreshReviewWaitAsk(this: HiveManager, cardId: string): { wrote: boolean; reason?: string } {
+  const card = cardOf(this, cardId);
+  if (!card || closed(card) || (card as { supersededBy?: unknown }).supersededBy) return { wrote: false, reason: 'card closed or superseded' };
+  const r = card.review as Partial<ReviewWait> | undefined;
+  if (r?.by !== 'lime' && !card.approveAction) return { wrote: false, reason: 'card is not waiting on Lime' };
+  const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
+  const open = qa.filter((e) => e && !e.answeredAt && !e.dismissedAt && !(typeof e.a === 'string' && e.a.trim()));
+  if (open.length !== 1) return { wrote: false, reason: open.length ? 'several open asks' : 'no open ask' };
+  const ask = open[0];
+  const key = askCostKey(ask.q);
+  if (key === undefined) return { wrote: false, reason: 'the open ask is not a harness ask' };
+  if (key === costKey(card.tokens)) return { wrote: false, reason: 'cost unchanged' };
+  const now = new Date().toISOString();
+  const q = withCost(String(ask.q), card.tokens);
+  const { a: _a, answeredAt: _aa, dismissedAt: _d, ...rest } = ask as unknown as Record<string, unknown>;
+  const humanQA = qa.map((e) => (e === ask ? { ...e, dismissedAt: now } : e)).concat([{ ...rest, q, askedAt: now } as never]);
+  const approve = card.approveAction && card.approveAction.q === ask.q ? { approveAction: { ...card.approveAction, q, infraHold: card.approveAction.infraHold } } : {};
+  const wrote = this.patchTask(cardId, { humanQA, ...approve } as Partial<Omit<HiveTask, 'id'>>);
+  if (wrote) this.appendLog({ kind: 'review-ask-refreshed', id: cardId });
+  return wrote ? { wrote } : { wrote, reason: 'the patch was refused' };
 }

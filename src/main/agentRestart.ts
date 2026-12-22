@@ -85,7 +85,7 @@ export interface RestartDeps {
   /** End the session and its whole process tree; resolves once it is gone. */
   stopTree(id: string): Promise<boolean>;
   /** Start a fresh session on `model` working `cardId`; resolves once it is up. */
-  startFresh(id: string, model: AgentModelEntry, cardId: string): Promise<boolean | { error: string }>;
+  startFresh(id: string, model: AgentModelEntry, cardId: string): Promise<boolean | { error: string } | { starting: string } | { pending: string }>;
   appendLog(event: Record<string, unknown>): void;
   noteCard(cardId: string, note: string): void;
 }
@@ -95,9 +95,13 @@ export interface RestartResult {
   error?: string;
   /** Things that went wrong after the restart succeeded (audit or card note not written). */
   warnings?: string[];
+  /** The fresh session was spawned but had not reported in when the wait ended. */
+  pending?: true;
   oldModel?: AgentModelEntry;
   newModel?: AgentModelEntry;
   cardId?: string;
+  /** Set when the fresh session had not appeared yet: it is still starting, not failed. */
+  starting?: string;
 }
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
@@ -146,21 +150,25 @@ export function createAgentRestarter(deps: RestartDeps) {
       try {
         if (!(await deps.stopTree(agentId))) return { ok: false, error: `could not stop ${agentId}'s session` };
       } catch (e) { return { ok: false, error: `could not stop ${agentId}'s session: ${message(e)}` }; }
+      let startingNote: string | undefined;
+      let pendingNote = '';
       try {
         const started = await deps.startFresh(agentId, target, card.id);
-        if (!started || typeof started === 'object') {
-          const why = started && typeof started === 'object' ? started.error : '';
+        if (started && typeof started === 'object' && 'pending' in started) pendingNote = started.pending;
+        else if (started && typeof started === 'object' && 'starting' in started) startingNote = started.starting;
+        else if (!started || typeof started === 'object') {
+          const why = started && typeof started === 'object' && 'error' in started ? started.error : '';
           return { ok: false, error: why ? `${agentId}'s old session is stopped but the fresh one did not start: ${why}` : `${agentId}'s old session is stopped but the fresh one did not start (no reason given)` };
         }
       } catch (e) { return { ok: false, error: `${agentId}'s old session is stopped but the fresh one did not start: ${message(e)}` }; }
-      const warnings: string[] = [];
+      const warnings: string[] = pendingNote ? [pendingNote] : [];
       try {
         deps.appendLog({ kind: 'agent-restart', who: sender, agentId, reason, oldModel: agent.current, newModel: target, cardId: card.id, forced: force });
       } catch (e) { warnings.push(`audit event not logged: ${message(e)}`); }
       try {
         deps.noteCard(card.id, `Boss restarted ${agentId} (${reason}): ${entryLabel(agent.current)} -> ${entryLabel(target)}`);
       } catch (e) { warnings.push(`card ${card.id} not annotated: ${message(e)}`); }
-      return { ok: true, oldModel: agent.current, newModel: target, cardId: card.id, ...(warnings.length ? { warnings } : {}) };
+      return { ok: true, oldModel: agent.current, newModel: target, cardId: card.id, ...(startingNote ? { starting: startingNote } : {}), ...(pendingNote ? { pending: true as const } : {}), ...(warnings.length ? { warnings } : {}) };
     } finally {
       inFlight.delete(agentId);
     }

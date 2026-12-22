@@ -20,7 +20,7 @@ const { pickAgentEntry, escalationLedger } = loadTs('src/main/tierPick.ts');
 const NOW = Date.parse('2026-11-30T12:00:00Z');
 const FABLE = { provider: 'claude', model: 'claude-fable-5-2' };
 const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const HAIKU = { provider: 'claude', model: 'claude-haiku-5-5' };
 const LISTS = { top: [FABLE], strong: [OPUS], medium: [SONNET], light: [HAIKU] };
 const BASE = { dependsOn: [], createdAt: '2026-11-30T00:00:00Z' };
@@ -55,10 +55,10 @@ const firstPick = (c) => {
 };
 
 test('escalationTarget: one tier above the failed model, capped at top', () => {
-  assert.deepEqual(escalationTarget(LISTS, SONNET), { tier: 'strong', from: 'claude-sonnet-5-5', to: 'claude-opus-5-5' });
+  assert.deepEqual(escalationTarget(LISTS, SONNET), { tier: 'strong', from: 'claude-sonnet-5-6', to: 'claude-opus-5-5' });
   assert.deepEqual(escalationTarget(LISTS, OPUS), { tier: 'top', from: 'claude-opus-5-5', to: 'claude-fable-5-2' });
   assert.deepEqual(escalationTarget(LISTS, FABLE), { tier: 'top', from: 'claude-fable-5-2', to: 'claude-fable-5-2' });
-  assert.deepEqual(escalationTarget(LISTS, HAIKU), { tier: 'medium', from: 'claude-haiku-5-5', to: 'claude-sonnet-5-5' });
+  assert.deepEqual(escalationTarget(LISTS, HAIKU), { tier: 'medium', from: 'claude-haiku-5-5', to: 'claude-sonnet-5-6' });
   assert.equal(escalationTarget(LISTS, undefined).tier, 'top', 'an unknown failed model keeps the old top-tier escalation');
 });
 
@@ -67,8 +67,8 @@ test('Sonnet round + escalate: the card moves to Opus, not Fable, and the notes 
   send('god-1', rework(ESC));
   const c = card();
   assert.equal(c.escalation.tier, 'strong');
-  assert.equal(c.escalation.from, 'claude-sonnet-5-5');
-  assert.match(c.notes, /escalated by god-1 on send-back from claude-sonnet-5-5 to claude-opus-5-5 \(Strong\): wrong approach twice/);
+  assert.equal(c.escalation.from, 'claude-sonnet-5-6');
+  assert.match(c.notes, /escalated by god-1 on send-back from claude-sonnet-5-6 to claude-opus-5-5 \(Strong\): wrong approach twice/);
   const { walk, pick } = firstPick(c);
   assert.equal(walk.tiers.includes('top'), false, 'no top tier after a Sonnet failure');
   assert.equal(pick.entry.model, 'claude-opus-5-5');
@@ -119,7 +119,7 @@ for (const difficulty of ['easy', 'normal']) {
     const { card, send, runOn } = await floor(t, difficulty);
     send('god-1', rework(ESC));
     assert.equal(firstPick(card()).pick.entry.model, OPUS.model);
-    assert.match(card().notes, /from claude-sonnet-5-5 to claude-opus-5-5/);
+    assert.match(card().notes, /from claude-sonnet-5-6 to claude-opus-5-5/);
 
     runOn(OPUS);
     send('god-1', rework(false));
@@ -137,7 +137,7 @@ test('a worker self-escalation also steps one tier from the model it runs on', a
   const { card, send } = await floor(t);
   send('w1', { to: 'harness', act: 'task-patch', body: { id: 'c', escalate: { reason: 'beyond me' } } });
   assert.equal(card().escalation.tier, 'strong');
-  assert.match(card().notes, /escalated by w1 from claude-sonnet-5-5 to claude-opus-5-5 \(Strong\): beyond me/);
+  assert.match(card().notes, /escalated by w1 from claude-sonnet-5-6 to claude-opus-5-5 \(Strong\): beyond me/);
   assert.equal(firstPick(card()).pick.entry.model, 'claude-opus-5-5');
 });
 

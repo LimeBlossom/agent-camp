@@ -5,6 +5,7 @@ require('../test-support/fixture-identity.cjs');
 // Card 2345: a testsReady refused because the base already passes names the base commits that mention the card and
 // tells the worker to send done "landed at <sha>"; that done reaches the Boss as a close-as-landed (merge: false).
 
+const { handledDones } = require('../test-support/done-mail.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -77,7 +78,7 @@ test('a done saying "landed at <sha>" with the sha on the target reaches the Bos
   await hive.routeSettled();
   assert.ok(!hive.logTail(100).some((e) => e.kind === 'done-refused-tests-ready'), 'not held for testsReady');
   assert.equal(hive.tasks().tasks.find((x) => x.id === CARD).merge, false);
-  assert.ok(hive.inbox('god-1').some((m) => m.from === 'w1'), 'the Boss got the done');
+  assert.ok(handledDones(hive).some((m) => m.from === 'w1'), 'the Boss got the done');
 });
 
 test('a landed claim whose sha is not on the target changes nothing: the done is still held for testsReady', async (t) => {

@@ -213,6 +213,8 @@ test('no Arabic string is left as its English source', () => {
     'addAgent.projectPlaceholder',           // /path/to/your/project — a filesystem path
     'onboarding.home.placeholder',           // /path/to/HarnessAgents — same
     'mcpDefaults.toggleNote',                // "{{id}}: {{state}}" — pure interpolation
+    'opportunities.holder.camp',             // product name
+    'opportunities.next',                    // "{{holder}}: {{step}}", pure interpolation
     'webhooksSection.summary'                // "{{count}} · {{state}}" — same
   ]);
   const e = pathsOf(en), a = pathsOf(ar);

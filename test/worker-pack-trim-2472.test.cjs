@@ -9,8 +9,8 @@
  *   KindLayer gains agents: string[], mcp: string[], disallowedTools: string[] (each defaults []).
  *   omit gains agents: string[] (user agent files deliberately kept from every worker).
  *   manifestLint(manifest, { skills, memory, agents? }) fails on a ~/.claude/agents file that is in no kind and not omitted.
- *   BUILTIN_SKILLS_OFF: ['dataviz','claude-api','claude-approvals','update-config'], off for every worker.
- *   workerSkillOverrides(layer, userSkills) -> claudeSkillOverrides over userSkills + BUILTIN_SKILLS_OFF.
+ *   BUILTIN_SKILLS_OFF: ['dataviz','claude-api','claude-approvals','update-config','code-review'], off for every worker unless the layer tags one.
+ *   workerSkillOverrides(layer, userSkills, syncedSkills?) -> claudeSkillOverrides over userSkills + BUILTIN_SKILLS_OFF + 'anthropic-skills:<name>' for every synced name the layer does not tag.
  *   JAILED_USELESS_TOOLS: tools a jailed worker cannot use (WebFetch, WebSearch, Cron*, NotebookEdit, EnterWorktree).
  *   workerDisallowedTools({ layer, userAgents, jailed }) -> string[]: the base list the launch already
  *     passes, the layer's disallowedTools, 'Agent(<name>)' for every user agent the layer does not list
@@ -76,8 +76,23 @@ test('manifestLint fails on an agent the manifest names but no file has', () => 
 
 test('workerSkillOverrides also turns off the built-in skills no worker uses', () => {
   const o = cp.workerSkillOverrides(M.kinds.code, ['test-scope', 'screenshot-review']);
-  assert.deepEqual(o, { 'screenshot-review': 'off', dataviz: 'off', 'claude-api': 'off', 'claude-approvals': 'off', 'update-config': 'off' });
-  assert.deepEqual([...cp.BUILTIN_SKILLS_OFF].sort(), ['claude-api', 'claude-approvals', 'dataviz', 'update-config']);
+  assert.deepEqual(o, { 'screenshot-review': 'off', dataviz: 'off', 'claude-api': 'off', 'claude-approvals': 'off', 'update-config': 'off', 'code-review': 'off' });
+  assert.deepEqual([...cp.BUILTIN_SKILLS_OFF].sort(), ['claude-api', 'claude-approvals', 'code-review', 'dataviz', 'update-config']);
+});
+
+test('workerSkillOverrides turns off synced skills unless tagged, keeps a tagged builtin on, never touches workflow-authoring', () => {
+  const layer = { ...M.kinds.code, skills: ['test-scope', 'code-review', 'docs', 'anthropic-skills:pdf'] };
+  const o = cp.workerSkillOverrides(layer, ['test-scope'], ['docs', 'pdf', 'xlsx']);
+  assert.equal(o['anthropic-skills:xlsx'], 'off');
+  assert.equal(o['anthropic-skills:docs'], undefined, 'a bare tag keeps the synced skill');
+  assert.equal(o['anthropic-skills:pdf'], undefined, 'a prefixed tag keeps the synced skill');
+  assert.equal(o['code-review'], undefined, 'a layer-tagged builtin is never turned off');
+  assert.equal(o.dataviz, 'off');
+  const plain = cp.workerSkillOverrides(M.kinds.code, [], ['xlsx']);
+  assert.equal(plain['code-review'], 'off');
+  assert.deepEqual(cp.workerSkillOverrides(M.kinds.code, ['a']).a, 'off');
+  assert.ok(!('workflow-authoring' in o) && !('workflow-authoring' in plain));
+  assert.ok(!cp.BUILTIN_SKILLS_OFF.includes('workflow-authoring'));
 });
 
 test('workerDisallowedTools hides every user agent the kind layer does not list', () => {
@@ -86,6 +101,22 @@ test('workerDisallowedTools hides every user agent the kind layer does not list'
   for (const a of ['kaguya-critic', 'ui-expert', 'unity-specialist']) assert.ok(d.includes(`Agent(${a})`), a);
   assert.ok(d.includes('SendMessage'), "the layer's own disallowedTools ride along");
   for (const t of ['Artifact', 'SendFeedback', 'AskUserQuestion', 'ScheduleWakeup', 'ReportFindings']) assert.ok(d.includes(t), `base ${t}`);
+});
+
+test('an empty-agents layer denies the whole Agent tool and Workflow; a layer with agents denies the others by name', () => {
+  const none = cp.workerDisallowedTools({ layer: { ...M.kinds.code, agents: [] }, userAgents: USER_AGENTS, jailed: false });
+  assert.ok(none.includes('Agent') && none.includes('Workflow'));
+  assert.ok(!none.some((t) => t.startsWith('Agent(')), 'no per-name entries');
+  const one = cp.workerDisallowedTools({ layer: M.kinds.code, userAgents: USER_AGENTS, jailed: false });
+  assert.ok(!one.includes('Agent'), 'a layer listing an agent keeps the Agent tool');
+  assert.ok(one.includes('Workflow'));
+  for (const a of ['kaguya-critic', 'ui-expert', 'unity-specialist']) assert.ok(one.includes(`Agent(${a})`), a);
+  const net = cp.workerDisallowedTools({ layer: { ...M.kinds.code, agents: [] }, userAgents: USER_AGENTS, jailed: false, network: true });
+  assert.ok(!net.includes('Agent'), 'a network card keeps the Agent tool: web-fetch reads pages through it');
+  assert.ok(net.includes('Agent(ui-expert)'), 'and still hides the user agents by name');
+  for (const a of cp.BUILTIN_AGENT_TYPES) assert.ok(net.includes(`Agent(${a})`), `a network card hides the built-in ${a}`);
+  assert.ok(!net.includes('Agent(web-fetch)'), 'web-fetch is the one type a network card keeps');
+  assert.ok(!one.some((t) => cp.BUILTIN_AGENT_TYPES.some((a) => t === `Agent(${a})`)), 'a layer that lists agents keeps the built-ins');
 });
 
 test('an unjailed worker keeps WebFetch/WebSearch; a jailed one drops them and the jail-useless tools', () => {
@@ -133,3 +164,47 @@ test('the real manifest: no Lime persona agent reaches any worker, and nothing i
 
 // The real Claude worker pack against WORKER_PACK_CAP, and the per-kind sets on the launch path,
 // are checked in CI by test/worker-launch-trim-2472.test.cjs.
+
+function packFixture(n, desc) {
+  const files = Array.from({ length: n }, (_, i) => `feedback_rule_${String(i).padStart(3, '0')}.md`);
+  const index = files.map((f) => `- [${f}](${f}) - ${desc}`).join('\n');
+  return { files, index, layer: { memory: files, skills: [], agents: [], mcp: [], disallowedTools: [] } };
+}
+
+test('buildPack drops pointer lines from the end to fit WORKER_PACK_CAP and says how many it left out', () => {
+  const { index, layer } = packFixture(60, 'x'.repeat(100));
+  const core = 'CORE-START ' + 'c'.repeat(11_000) + ' CORE-END';
+  const volatile = 'VOLATILE-START ' + 'v'.repeat(600) + ' VOLATILE-END';
+  let reported = 0;
+  const pack = cp.buildPack({ core, layer, memoryIndex: index, memoryDir: '/mem', volatile, onOverCap: () => { reported++; } });
+  assert.ok(pack.length <= cp.WORKER_PACK_CAP, String(pack.length));
+  assert.equal(reported, 0, 'a pack that fits is not reported');
+  assert.ok(pack.startsWith(core + '\n\n'), 'core whole and first');
+  assert.ok(pack.endsWith('\n\n' + volatile), 'volatile whole and last');
+  const pointers = pack.split('\n').filter((l) => l.startsWith('- feedback_rule_'));
+  const m = /- (\d+) more pointers left out to fit the pack; MEMORY\.md in \/mem lists them\./.exec(pack);
+  assert.ok(m, 'the left-out line is present');
+  assert.equal(pointers.length + Number(m[1]), 60, 'kept plus left out is every pointer');
+  assert.ok(pointers.length > 0 && Number(m[1]) > 0);
+  assert.deepEqual(pointers.map((l) => l.split(':')[0]), Array.from({ length: pointers.length }, (_, i) => `- feedback_rule_${String(i).padStart(3, '0')}.md`), 'the first pointers are the ones kept');
+  assert.ok(pack.indexOf('left out') > pack.lastIndexOf('- feedback_rule_'), 'the line ends the block');
+  assert.ok(pack.length + 100 > cp.WORKER_PACK_CAP, 'it kept as many pointers as fit');
+});
+
+test('buildPack output for a set that fits is unchanged: no left-out line, same text as before', () => {
+  const { files, index, layer } = packFixture(5, 'short description');
+  const lines = cp.memoryLines(index, files).map(cp.memoryPointer);
+  const expected = ['CORE', `MEMORY for this step (/mem; read a file when its line applies):\n${lines.join('\n')}`, 'VOL'].join('\n\n');
+  assert.equal(cp.buildPack({ core: 'CORE', layer, memoryIndex: index, memoryDir: '/mem', volatile: ' VOL ' }), expected);
+  assert.equal(cp.buildPack({ core: 'CORE', layer: { ...layer, memory: [] }, memoryIndex: index }), 'CORE');
+});
+
+test('buildPack keeps core and volatile whole and reports when they alone exceed the cap', () => {
+  const { index, layer } = packFixture(5, 'short description');
+  const core = 'C'.repeat(12_000);
+  const volatile = 'V'.repeat(3_000);
+  const seen = [];
+  const pack = cp.buildPack({ core, layer, memoryIndex: index, volatile, onOverCap: (n) => seen.push(n) });
+  assert.equal(pack, core + '\n\n' + volatile, 'both whole, no pointer block');
+  assert.deepEqual(seen, [pack.length]);
+});

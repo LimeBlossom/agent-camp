@@ -189,6 +189,16 @@ function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
     unstartedTodoCardIds: loadTs('src/main/stallLadder.ts').unstartedTodoCardIds,
     agentAtRest: () => false,
     idleStallNudged: new Map(),
+    quietWaitTold: new Map(),
+    quietHolds: new Map(),
+    quietHoldStep: loadTs('src/main/stallLadder.ts').quietHoldStep,
+    runQuietBeat: loadTs('src/main/stallLadder.ts').runQuietBeat,
+    quietHoldEscalated: loadTs('src/main/stallLadder.ts').quietHoldEscalated,
+    sweepQuietHolds: loadTs('src/main/stallLadder.ts').sweepQuietHolds,
+    readQuietHolds: () => new Map(),
+    writeQuietHolds: () => {},
+    QUIET_HOLDS_FILE: 'quiet-holds.json',
+    quietHeldBody: loadTs('src/main/stallLadder.ts').quietHeldBody,
     stallGate: loadTs('src/main/stallLadder.ts').stallGate,
     noProgressPendingWork,
     campHeldCardIds,
@@ -538,7 +548,7 @@ test('per-engine timestamp scoping: restoring agy with sample between agy and ag
 test('limitBeat clears a pending switch whose agent has no PTY, with its checkpoint restart', async () => {
   const now = 1_796_058_042_267;
   const h = createHarness({ now, agySample: makeAgyQuota(now - 30_000) });
-  h.pendingSwitches.set('ghost', { toEntry: { provider: 'claude', model: 'claude-sonnet-5-5' }, proposedAt: now });
+  h.pendingSwitches.set('ghost', { toEntry: { provider: 'claude', model: 'claude-sonnet-5-6' }, proposedAt: now });
   h.checkpointRestarts.set('ghost', 1);
   await h.limitBeat();
   assert.equal(h.pendingSwitches.has('ghost'), false);

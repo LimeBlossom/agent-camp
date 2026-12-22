@@ -65,7 +65,7 @@ test('T8-control legacy WWR card: accept with the replay held, then the replay m
   const f = await accepted(t, { legacy: true });
   assert.equal(f.tip('master'), f.before, 'held: nothing merged yet');
   f.release();
-  await f.until(() => f.isDone(), 'the replay to close the card', 30000);
+  await f.until(() => f.isDone(), 'the replay to close the card');
   assert.equal(f.tip('master'), f.reviewed);
 });
 
@@ -97,7 +97,7 @@ test('T9a pending reviewPassed already on main: a restarted hive closes once, no
   assert.equal(tip, f.reviewed);
   const h = await f.restart();
   await h.resumeReviewWaits();
-  await f.until(() => f.isDone(), 'the restarted replay to close the card', 30000);
+  await f.until(() => f.isDone(), 'the restarted replay to close the card');
   assert.equal(f.tip('main'), tip, 'no new commit on main');
   assert.equal((await f.unmergedMails()).length, 0);
   assert.doesNotMatch(heldText(f), /changed since|moved since|gone since/i);

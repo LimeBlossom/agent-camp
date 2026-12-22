@@ -24,7 +24,9 @@ const COMPILER_OPTIONS = {
 // lines). Output lands on disk keyed by everything that shapes it, so a later process reads instead of compiling.
 const SELF_HASH = crypto.createHash('sha256').update(fs.readFileSync(__filename)).digest('hex');
 const CACHE_SALT = [SELF_HASH, ts.version, JSON.stringify(COMPILER_OPTIONS)].join('\n');
-const CACHE_DIRS = [
+// MD_LOAD_TS_CACHE_DIR points the cache at one private folder, so a test of the cache itself shares nothing with
+// the other suites' processes.
+const CACHE_DIRS = process.env.MD_LOAD_TS_CACHE_DIR ? [process.env.MD_LOAD_TS_CACHE_DIR] : [
   path.resolve(__dirname, '..', 'node_modules', '.cache', 'md-load-ts'),
   path.join(os.tmpdir(), `md-load-ts-${typeof process.getuid === 'function' ? process.getuid() : 'u'}`)
 ];
@@ -45,14 +47,18 @@ function readCached(source, filename) {
 // entry or none of it. A directory that cannot be written falls through to the next, then to no cache.
 function writeCached(source, filename, text) {
   for (const dir of CACHE_DIRS) {
+    let tmp = null;
     try {
       fs.mkdirSync(dir, { recursive: true });
       const target = cachePath(dir, source, filename);
-      const tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+      tmp = `${target}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
       fs.writeFileSync(tmp, text);
       fs.renameSync(tmp, target);
       return;
-    } catch { /* try the next directory */ }
+    } catch {
+      // A write that failed after creating the file (ENOSPC) must not leave it behind.
+      if (tmp !== null) { try { fs.unlinkSync(tmp); } catch { /* already gone */ } }
+    }
   }
 }
 

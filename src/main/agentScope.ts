@@ -114,17 +114,19 @@ export function agentScopeAvailable(): boolean {
  * CPU and IO priority for every agent and hive job, so Lime's games, editor and desktop
  * win contention while idle cores still go to agents. Set at spawn because `ulimit -e`
  * is 0 on a typical Linux host: an unprivileged process can lower priority but never raise it.
- * `nice` is relative (an agent's own children land at 19); ioClass 2 = best-effort,
- * ioLevel 7 its lowest. Never a negative nice or ioClass 1 (realtime).
+ * `nice` is relative (an agent's own children land at 19). ioClass 3 = idle: the mq-deadline
+ * scheduler ignores the levels inside best-effort, so only a lower class yields the disk. It cannot
+ * starve a job: mq-deadline serves a waiting idle request after prio_aging_expire (10 s).
+ * Never a negative nice or ioClass 1 (realtime).
  */
-export const BACKGROUND_PRIORITY = { nice: 10, ioClass: 2, ioLevel: 7 } as const;
+export const BACKGROUND_PRIORITY = { nice: 10, ioClass: 3 } as const;
 
 export interface PriorityTools { nice: string | null; ionice: string | null }
 
 export function backgroundPriorityPrefix(tools: PriorityTools, p = BACKGROUND_PRIORITY): string[] {
   return [
     ...(tools.nice ? [tools.nice, '-n', String(p.nice)] : []),
-    ...(tools.ionice ? [tools.ionice, '-c', String(p.ioClass), '-n', String(p.ioLevel)] : [])
+    ...(tools.ionice ? [tools.ionice, '-c', String(p.ioClass)] : [])
   ];
 }
 

@@ -69,3 +69,17 @@ test('a child that dies after its minimum uptime is respawned with its proxies',
   }
   assert.match(status, /^HTTP\/1\.1 403 /);
 });
+
+test('a proxy whose relaunch fails after a child death reports its socket through onLost', { timeout: 20_000 }, async (t) => {
+  const fs = require('node:fs');
+  let report;
+  const lost = new Promise((r) => { report = r; });
+  const { host, sock } = fixture(t, { onLost: report });
+  const proxy = await host.startJail({ sock, loopbackPorts: [], allow: () => [], onDeny: () => {} });
+  t.after(() => proxy.close());
+  fs.rmSync(sock, { force: true });
+  fs.mkdirSync(sock);
+  host.spawnedAt = 0;
+  host.child.kill('SIGKILL');
+  assert.deepEqual(await lost, [sock]);
+});

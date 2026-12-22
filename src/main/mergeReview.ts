@@ -33,16 +33,29 @@ const BILLING_PATTERN = /billing_error|credit balance|insufficient[_ ]credit/i;
 export interface MergeReviewJob { repo: string; head: string; base: string; diff: string; changedFiles: string[]; card?: string; cardId?: string }
 
 const CARD_DESCRIPTION_CAP = 6000;
+/** Card 655: written to CARD.md only when visualApprovalCovers says Lime approved this head from an embedded review image. */
+export const VISUAL_APPROVAL_LINE = 'Lime approved the visual change from an embedded review image';
 
 /** The card as the reviewer reads it (.merge-review/CARD.md): what each step asks for, so a test that does not prove its step is caught here and not in a Boss send-back. */
-export function reviewCardBrief(card: (StepsCard & { id?: unknown; title?: unknown; description?: unknown; result?: unknown }) | undefined): string | undefined {
+/** Card 655: a finding that only says no check shows the symptom on the parent. A real defect word keeps it blocking. */
+const COVERAGE_ONLY = /\b(no (?:test|check|unit test|assertion)s?\b[^.]*(?:parent|symptom|covers?|exercis|prove|fails? )|red[- ]on[- ]the[- ]parent|red[- ]on[- ]parent|not exercised|tests? only (?:regex|check|assert)|untested|no coverage)/i;
+const REAL_DEFECT = /\b(broken|compile|typecheck|syntax|crash|throws?|exception|wrong file|regression|bug|incorrect|fails? to|undefined|null deref|dead (?:code|feature)|never (?:runs|written|set))\b/i;
+export const isCoverageOnlyFinding = (text: string): boolean => COVERAGE_ONLY.test(text) && !REAL_DEFECT.test(text);
+/** On a head whose CARD.md carries the visual approval line, a coverage-only blocking finding becomes non-blocking. */
+export function downgradeCoverageOnly<T extends { text: string; severity: MergeReviewSeverity }>(items: T[], card: string | undefined): T[] {
+  if (!card || !card.includes(VISUAL_APPROVAL_LINE)) return items;
+  return items.map((i) => (i.severity === 'blocking' && !(i as { malformed?: true }).malformed && isCoverageOnlyFinding(i.text) ? { ...i, severity: 'non-blocking' as const } : i));
+}
+
+export function reviewCardBrief(card: (StepsCard & { id?: unknown; title?: unknown; description?: unknown; result?: unknown }) | undefined, visualApproved?: boolean): string | undefined {
   if (!card || typeof card.id !== 'string') return undefined;
   const desc = typeof card.description === 'string' ? card.description.slice(0, CARD_DESCRIPTION_CAP) : '';
   const steps = cardSteps(card).map((s, i) => `${i + 1}. ${s.title}${s.kind ? ` (${s.kind})` : ''}`);
   const ready = card.testsReady as { uncovered?: Array<{ step?: unknown; why?: unknown }> } | undefined;
   const uncovered = Array.isArray(ready?.uncovered) ? ready.uncovered.map((u) => `- step ${String(u.step)}: ${String(u.why)}`) : [];
   const result = typeof card.result === 'string' ? card.result.slice(0, CARD_DESCRIPTION_CAP) : '';
-  return [`# ${card.id}: ${typeof card.title === 'string' ? card.title : ''}`, '', '## Steps', ...steps,
+  return [`# ${card.id}: ${typeof card.title === 'string' ? card.title : ''}`, '',
+    ...(visualApproved === true ? [VISUAL_APPROVAL_LINE, ''] : []), '## Steps', ...steps,
     ...(uncovered.length ? ['', '## Steps the worker declared without a test', ...uncovered] : []),
     ...(desc ? ['', '## Description', desc] : []),
     ...(result ? ['', '## Result', result] : [])].join('\n');
@@ -312,7 +325,7 @@ export class MergeReviewer {
       if (!out.ok && p.turns === 0 && p.text === '') infraWhy = billing ? 'credit exhausted' : REFUSED_PATTERN.test(bare) ? bare.trim().slice(0, INFRA_REASON_CAP) : '';
       Object.assign(rec, { ok: out.ok && !billing && p.text !== '' && !p.noBlock, findings: p.findings, costUsd: p.costUsd, turns: p.turns });
       text = p.text;
-      items = p.items;
+      items = downgradeCoverageOnly(p.items, opts.card);
     } catch { /* recorded as a failed review below */ }
     const key = `${opts.repo}\0${opts.head}`;
     // Card 827: a text ask or load hold outranks the infra path, so unrequested wording never rides it to a merge.

@@ -1,5 +1,6 @@
 'use strict';
 
+const { handledDones } = require('../test-support/done-mail.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
@@ -44,8 +45,8 @@ test('through the outbox: done plus a brief patch in one batch parks the card on
   hive.routeOnce();
   const c = hive.tasks().tasks.find((x) => x.id === 'mine');
   assert.ok(c.review);
-  assert.equal(c.notes, AUTO_BLOCK_NOTE);
-  assert.equal(hive.inbox('god-1').length, 1, 'the done mail still reaches the Boss');
+  assert.ok(String(c.notes).startsWith(AUTO_BLOCK_NOTE));
+  assert.equal(handledDones(hive).length, 1, 'the done is seen by the Boss side (taken over by the harness)');
   assert.equal(hive.inbox('w1').length, 0, 'no refusal mailed back');
   assert.ok(hive.logTail(100).some((e) => e.kind === 'done-auto-block' && e.id === 'mine'));
 });

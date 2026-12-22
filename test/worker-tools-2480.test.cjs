@@ -133,6 +133,67 @@ test('finish_card refuses a card that is not the worker\'s own', async (t) => {
   assert.deepEqual(r.files(), []);
 });
 
+test('finish_card returns {ok:false, reason} with the harness reason verbatim when testsReady is refused (card 643)', async (t) => {
+  const r = rig(t);
+  r.stopHarness();
+  const reason = 'testsReady refused: the tests cover 2 of 3 design rows.\nMissing: row 3';
+  const harness = setInterval(() => {
+    for (const f of fs.readdirSync(r.outbox).filter((n) => n.includes('patch-'))) {
+      const p = path.join(r.outbox, f);
+      const payload = JSON.parse(fs.readFileSync(p, 'utf8'));
+      fs.unlinkSync(p);
+      fs.writeFileSync(path.join(r.outbox, '.receipts', payload.receiptId + '.json'), JSON.stringify({ outcome: 'refused', reason }));
+    }
+  }, 2);
+  t.after(() => clearInterval(harness));
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's', uncovered: [] }, r.ctx, fast);
+  assert.equal(res.isError, true);
+  const body = JSON.parse(res.content[0].text);
+  assert.equal(body.ok, false);
+  assert.equal(body.reason, reason);
+  assert.equal(r.files().filter((f) => f.includes('done-')).length, 0);
+});
+
+/** Replaces the rig's applying harness with one that refuses every patch with this reason. */
+function refuseAll(t, r, reason) {
+  r.stopHarness();
+  const harness = setInterval(() => {
+    for (const f of fs.readdirSync(r.outbox).filter((n) => n.includes('patch-'))) {
+      const p = path.join(r.outbox, f);
+      const payload = JSON.parse(fs.readFileSync(p, 'utf8'));
+      fs.unlinkSync(p);
+      fs.writeFileSync(path.join(r.outbox, '.receipts', payload.receiptId + '.json'), JSON.stringify({ outcome: 'refused', reason }));
+    }
+  }, 2);
+  t.after(() => clearInterval(harness));
+}
+
+test('finish_card on a no-repo card returns {ok:false, reason} verbatim when the brief patch is refused (card 643)', async (t) => {
+  const r = rig(t);
+  fs.writeFileSync(path.join(r.root, 'tasks.json'), JSON.stringify({ tasks: [{ id: CARD, assignee: AGENT, status: 'doing' }] }));
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-tools-bare-'));
+  t.after(() => rmTree(bare));
+  const reason = 'brief refused: the brief names no outcome.\nFix it and resend.';
+  refuseAll(t, r, reason);
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, { ...r.ctx, cwd: bare }, fast);
+  assert.equal(res.isError, true);
+  const body = JSON.parse(res.content[0].text);
+  assert.equal(body.ok, false);
+  assert.equal(body.reason, reason);
+  assert.equal(r.files().filter((f) => f.includes('done-')).length, 0);
+});
+
+test('patch_my_card stepDone returns {ok:false, reason} verbatim when the harness refuses it (card 643)', async (t) => {
+  const r = rig(t);
+  const reason = 'stepDone refused: step 1 is the tests step; send testsReady through finish_card';
+  refuseAll(t, r, reason);
+  const res = await patchMyCard({ id: CARD, stepDone: { step: 1, summary: 'x' } }, r.ctx, fast);
+  assert.equal(res.isError, true);
+  const body = JSON.parse(res.content[0].text);
+  assert.equal(body.ok, false);
+  assert.equal(body.reason, reason);
+});
+
 test('finish_card stops before the done when the harness refuses the brief patch', async (t) => {
   const r = rig(t);
   r.stopHarness();
@@ -149,6 +210,52 @@ test('finish_card stops before the done when the harness refuses the brief patch
   assert.equal(res.isError, true);
   assert.match(res.content[0].text, /done not sent/);
   assert.equal(r.files().filter((f) => f.includes('done-')).length, 0);
+});
+
+/** The real testsReady refusal path: the brief patch is applied (the rig default), then the done gate refuses the done's own receipt and moves the file away. */
+function refuseDone(t, r, reason) {
+  const harness = setInterval(() => {
+    for (const f of fs.readdirSync(r.outbox).filter((n) => n.includes('done-'))) {
+      const p = path.join(r.outbox, f);
+      const payload = JSON.parse(fs.readFileSync(p, 'utf8'));
+      fs.writeFileSync(path.join(r.outbox, '.receipts', payload.receiptId + '.json'), JSON.stringify({ outcome: 'refused', act: 'done', reason }));
+      fs.unlinkSync(p);
+    }
+  }, 2);
+  t.after(() => clearInterval(harness));
+}
+
+test('finish_card returns {ok:false, reason} verbatim when the harness refuses the done (testsReady gate, card 643)', async (t) => {
+  const r = rig(t);
+  const reason = 'testsReady refused: the tests cover 2 of 3 design rows.';
+  refuseDone(t, r, reason);
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, r.ctx, fast);
+  assert.equal(res.isError, true);
+  const body = JSON.parse(res.content[0].text);
+  assert.equal(body.ok, false);
+  assert.equal(body.reason, reason);
+});
+
+test('finish_card on a no-repo card returns the reason when the harness refuses the done (card 643)', async (t) => {
+  const r = rig(t);
+  fs.writeFileSync(path.join(r.root, 'tasks.json'), JSON.stringify({ tasks: [{ id: CARD, assignee: AGENT, status: 'doing' }] }));
+  const bare = fs.mkdtempSync(path.join(os.tmpdir(), 'worker-tools-bare-'));
+  t.after(() => rmTree(bare));
+  const reason = 'done refused: no tests handoff.';
+  refuseDone(t, r, reason);
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, { ...r.ctx, cwd: bare }, fast);
+  assert.equal(res.isError, true);
+  assert.equal(JSON.parse(res.content[0].text).reason, reason);
+});
+
+test('finish_card succeeds when the harness takes the done without a refusal (card 643)', async (t) => {
+  const r = rig(t);
+  const harness = setInterval(() => {
+    for (const f of fs.readdirSync(r.outbox).filter((n) => n.includes('done-'))) fs.unlinkSync(path.join(r.outbox, f));
+  }, 2);
+  t.after(() => clearInterval(harness));
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, r.ctx, fast);
+  assert.notEqual(res.isError, true);
 });
 
 test('patch_my_card refuses malformed fields with the reason and writes no outbox file', async (t) => {
@@ -220,9 +327,9 @@ test('a closed card shows its model call count', async (t) => {
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks([{ id: 'c1', title: 'Card', assignee: 'w1', status: 'doing', project: 'PokeCamp', dependsOn: [], createdAt: '2026-12-05T00:00:00Z' }]);
-  hive.openPtyModelRun({ agentId: 'w1', sessionId: 's1', model: 'claude-sonnet-5-5', start: '2026-12-05T20:00:00.000Z' });
+  hive.openPtyModelRun({ agentId: 'w1', sessionId: 's1', model: 'claude-sonnet-5-6', start: '2026-12-05T20:00:00.000Z' });
   for (let i = 0; i < 7; i++) hive.noteToolCall('w1');
-  hive.openPtyModelRun({ agentId: 'w1', sessionId: 's1', model: 'claude-sonnet-5-5', start: '2026-12-05T20:01:00.000Z' });
+  hive.openPtyModelRun({ agentId: 'w1', sessionId: 's1', model: 'claude-sonnet-5-6', start: '2026-12-05T20:01:00.000Z' });
   hive.noteToolCall('w1');
   hive.closePtyModelRun('s1', '2026-12-05T20:30:00.000Z');
   const card = hive.tasks().tasks.find((x) => x.id === 'c1');

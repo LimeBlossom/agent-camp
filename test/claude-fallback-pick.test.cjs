@@ -13,7 +13,7 @@ const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 
 const NOW = Date.parse('2026-11-30T18:00:00Z');
 const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const LUNA = { provider: 'codex', model: 'gpt-6-luna' };
 const FLASH = { provider: 'antigravity', model: 'gemini-3.8-flash-medium' };
 const HYDRO = { provider: 'antigravity', model: 'gemini-4-hydrogen-medium' };
@@ -64,7 +64,7 @@ test('a Claude entry that is not usable is not a fallback', () => {
 
 test('claudeFallback lists Claude entries light to top, skipping others and duplicates', () => {
   const t = { top: [{ provider: 'claude', model: 'claude-fable-5-2' }], strong: [OPUS, LUNA], medium: [SONNET], light: [FLASH, SONNET] };
-  assert.deepEqual(claudeFallback(t).map((e) => e.model), ['claude-sonnet-5-5', 'claude-opus-5-5', 'claude-fable-5-2']);
+  assert.deepEqual(claudeFallback(t).map((e) => e.model), ['claude-sonnet-5-6', 'claude-opus-5-5', 'claude-fable-5-2']);
 });
 
 test('an unusable entry with no reading is skipped, not picked again', () => {

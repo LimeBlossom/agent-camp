@@ -19,7 +19,7 @@ const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
 const FABLE = { provider: 'claude', model: 'claude-fable-5-2' };
 const ASTRA = { provider: 'codex', model: 'gpt-6.2-astra' };
 const SOL = { provider: 'codex', model: 'gpt-6.2-sol' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const FLASH = { provider: 'antigravity', model: 'Gemini 3.8 Flash (High)' };
 
 const LISTS = { top: [FABLE, ASTRA], strong: [OPUS, SOL], medium: [SONNET], light: [FLASH] };

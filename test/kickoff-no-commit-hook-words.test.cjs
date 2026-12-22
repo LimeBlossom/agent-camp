@@ -13,6 +13,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 
 loadTs('src/main/messageTemplates.ts'); // registers the hiveRoot template loader
 const { startPromptText } = loadTs('src/shared/dormantWake.ts');
+const { START_PACKET_PART_CAP, START_PACKET_BRIEF_CAP } = loadTs('src/shared/startPacket.ts');
 const HOOK_WORDS = ['commit', 'ship it', 'merge', 'pull request', 'pr'];
 const HOOK = new RegExp(`\\b(${HOOK_WORDS.join('|')})\\b`, 'i');
 
@@ -120,10 +121,10 @@ test('a hiveRoot template without {{bundled}} drops card titles and bossReason; 
 
 // START PACKET bodies: brief, handoff, notes, send-back history and inform bodies are user-authored, so the scan
 // uses realistic hook-word-free text (long enough to hit the cut marker) and proves Camp's own wrapper adds none.
-const longBody = (s) => (s + ' ').repeat(Math.ceil(3400 / (s.length + 1)));
+const longBody = (s, cap = START_PACKET_PART_CAP) => (s + ' ').repeat(Math.ceil((cap + 400) / (s.length + 1)));
 const fullPacket = {
   ...realPacket,
-  brief: longBody('EXPLORATION: extend the scan test over the packet parts and the cut marker path.'),
+  brief: longBody('EXPLORATION: extend the scan test over the packet parts and the cut marker path.', START_PACKET_BRIEF_CAP),
   briefPath: '/m/agent/start-packet.md',
   handoff: longBody('Left off at step 2 after the review found the gap.'),
   handoffPath: '/m/agent/handoff.md',

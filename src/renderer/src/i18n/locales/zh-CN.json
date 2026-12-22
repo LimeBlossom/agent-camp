@@ -457,7 +457,8 @@
       "activity": "动态",
       "skills": "技能",
       "workers": "工人",
-      "results": "结果"
+      "results": "结果",
+      "opportunities": "机会"
     },
     "terminalFullscreen": "终端已全屏打开。按 Esc 返回。",
     "noTerminal": "{{name}} 没有实时终端。",
@@ -1389,6 +1390,9 @@
     "retired": "已退役",
     "noDescription": "（此卡片没有描述）",
     "modelsLabel": "完成工作的模型",
+    "vaultPassLabel": "知识库管理员",
+    "vaultPassSent": "正在处理此卡片",
+    "vaultPassQueued": "排队中",
     "focusLabel": "专注时间",
     "humanQA": "人工问答",
     "dependsOn": "依赖",
@@ -1561,5 +1565,60 @@
     "headlessTitle": "无终端（Agent SDK）",
     "headlessDesc": "{{name}} 通过 Agent SDK 无终端运行，因此没有终端窗口。它会在有任务卡和邮件时自动唤醒，输出写入日志而不显示在面板中。",
     "bossHeadlessTitle": "Boss 无终端运行（Agent SDK 备用）：其 PTY 引擎已用完，改用 Console 密钥运行，终端输入已关闭"
+  },
+  "opportunities": {
+    "add": "添加机会",
+    "empty": "没有进行中的机会",
+    "ended": "已结束",
+    "loadError": "无法读取机会：{{error}}",
+    "today": "今天",
+    "tomorrow": "明天",
+    "inDays": "{{days}} 天后",
+    "daysAgo": "{{days}} 天前",
+    "closes": "{{day}}截止",
+    "closesLabel": "截止日期",
+    "next": "{{holder}}：{{step}}",
+    "readyToSubmit": "可以提交",
+    "openLink": "打开链接",
+    "titlePlaceholder": "什么即将截止？",
+    "linkPlaceholder": "链接",
+    "save": "添加",
+    "saving": "正在保存…",
+    "cancel": "取消",
+    "stepPlaceholder": "新步骤",
+    "stepOwner": "由谁完成",
+    "stepDue": "完成期限",
+    "addStep": "添加步骤",
+    "removeStep": "移除步骤：{{step}}",
+    "sharedWith": "也用于 {{titles}}",
+    "markSubmitted": "标记为已提交",
+    "submittedPlaceholder": "凭证：确认号、链接或邮件",
+    "submittedSend": "标记为已提交",
+    "skip": "跳过",
+    "skippedPlaceholder": "为什么跳过？",
+    "skippedSend": "跳过",
+    "reopen": "重新打开",
+    "holder": {
+      "human": "你",
+      "camp": "Camp"
+    },
+    "risk": {
+      "onTrack": "正常",
+      "atRisk": "有风险",
+      "late": "已逾期"
+    },
+    "phase": {
+      "missed": "已错过",
+      "submitted": "已提交",
+      "skipped": "已跳过"
+    },
+    "problem": {
+      "late": "已逾期",
+      "dueSoon": "即将到期",
+      "parked": "卡片搁置到期限之后",
+      "noCard": "还没有卡片",
+      "cardMissing": "卡片已不存在",
+      "noSteps": "没有计划步骤"
+    }
   }
 }

@@ -191,9 +191,10 @@ test('applyAskAnswers leaves the file queued when the ledger write fails, so it 
   } finally { rmTree(dir); }
 });
 
-test('the camp-propose MCP exposes propose_card, answer_ask, list_open_asks and close_ruling; answer_ask sets no status', () => {
-  // close_ruling (card task-20261211151240-4682) is the one tool that closes a card, and only a Rulings card.
-  assert.deepEqual(PROPOSE_MCP_TOOLS.map((t) => t.name).sort(), ['answer_ask', 'close_ruling', 'list_open_asks', 'propose_card']);
+test('the camp-propose MCP exposes propose_card, revise_proposal, answer_ask, list_open_asks, close_ruling, report_card_done and save_opportunity; answer_ask sets no status', () => {
+  // Two tools close a card: close_ruling (card task-20261211151240-4682), only a Rulings card, and
+  // report_card_done (outsideDone.ts), only on Lime's approval of a card nobody in the hive holds.
+  assert.deepEqual(PROPOSE_MCP_TOOLS.map((t) => t.name).sort(), ['answer_ask', 'close_ruling', 'list_open_asks', 'propose_card', 'report_card_done', 'revise_proposal', 'save_opportunity']);
   const answer = PROPOSE_MCP_TOOLS.find((t) => t.name === 'answer_ask');
   assert.deepEqual([...answer.inputSchema.required].sort(), ['answer', 'cardId']);
   assert.equal(answer.inputSchema.properties.status, undefined);

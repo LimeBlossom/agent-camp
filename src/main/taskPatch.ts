@@ -31,7 +31,7 @@ import { TaskAct, Raw, WORKER_PATCH, BOSS_PATCH, BOSS_CREATE, TaskPlan, TaskMess
 import { reviewVerdictsCloseError, CLOSING_REFUSAL, DONE_REFUSAL, SUITE_DECLINE_REFUSAL, GATE_REBASE_REFUSAL, SUITE_DECLINE_UNREADABLE_REFUSAL, openSuiteDecline, CLOSED_REFUSAL, DIRTY_REFUSAL, BRIEF_REFUSAL, withPatchSteps, sentBackWorkHead, screenshotCloseError, limeYesOnCard, limeAnswerQuoted, tokensCloseError, netHigherVerdict, netHigherApproved, tokenApprovalAskOpen, fixCloseError, fileOnDisk, followUpError, uncoveredRefusal, BACKLOG_QUOTE_REFUSAL, BACKLOG_REFUSAL } from './taskPatchGates';
 import { parseBody, WAITING_ON_UNITY, BLOCKED_STATUS_REFUSAL, badField, planStepDone, planDesignRows, designTestsError } from './taskPatchFields';
 import { BossNote, BOSS_NOTES_KEEP, withAppends } from './taskPatchAppends';
-import { NO_POOL_WORKERS_REFUSAL, switchedOffRefusal, normalizePoolEdit, endMergeAsk, dismissMootMergeAsk, planPark, filesBetweenCommits } from './taskPatchPool';
+import { NO_POOL_WORKERS_REFUSAL, switchedOffRefusal, normalizePoolEdit, endMergeAsk, endHarnessHeadAsks, dismissMootMergeAsk, planPark, filesBetweenCommits } from './taskPatchPool';
 
 export { mediaPathInProse } from './taskPatchFields';
 export { joinNote, TASK_ACTS, APPROVAL_ANSWER, TASK_STATUSES, isTaskAct, BOSS_PATCH_FIELDS } from './taskPatchShared';
@@ -41,7 +41,7 @@ export type { AutoCloseCtx, AutoCloseVerdict } from './taskPatchGates';
 export { TESTS_READY_THEN, isQAAnswers } from './taskPatchFields';
 export { BOSS_NOTES_KEEP } from './taskPatchAppends';
 export type { BossNote } from './taskPatchAppends';
-export { switchedOffRefusal, normalizePoolEdit, endMergeAsk, passedTests, notCatchingBugReason, redOnBaseReopen } from './taskPatchPool';
+export { switchedOffRefusal, normalizePoolEdit, endMergeAsk, endHarnessHeadAsks, passedTests, notCatchingBugReason, redOnBaseReopen } from './taskPatchPool';
 export type { PoolOwnerCheck, RedOnBaseReopen } from './taskPatchPool';
 
 export function planTaskMessage(m: TaskMessageInput): TaskPlan {
@@ -153,6 +153,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   }
 
   if (!id) return { ok: false, reason: 'body needs the card "id"' };
+  if ('visualVerdict' in b && m.sender !== 'harness') return { ok: false, id, reason: 'visualVerdict is harness-owned; Snivy records it via the visual_verdict tool' };
   if (!fields.length) return { ok: false, id, reason: 'nothing to change' };
   const card = cards.find((c) => c.id === id);
   if (!card) return { ok: false, id, reason: `no card ${id}` };
@@ -266,7 +267,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
     try { extra = (m.filesBetween ?? filesBetweenCommits)(t.worktree, checkpoint.head, fullHead); } catch { extra = undefined; }
     if (!extra || !onlyTestFiles(extra)) fullHead = checkpoint.head;
   }
-  const stepDone = b.stepDone !== undefined ? planStepDone(card, b, m.sender, m.now) : undefined;
+  const stepDone = b.stepDone !== undefined ? planStepDone(card, b, m.sender, m.now, m.isBoss && m.sender !== 'harness') : undefined;
   if (typeof stepDone === 'string') return { ok: false, id, reason: stepDone };
   const designRows = b.designRows !== undefined ? planDesignRows(card, b.designRows, m.now) : undefined;
   if (typeof designRows === 'string') return { ok: false, id, reason: designRows };
@@ -289,6 +290,8 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
     const declined = card.queueDecline as { count?: unknown } | undefined;
     if (typeof declined?.count === 'number') patch.declineCapBase = declined.count;
     // Card 3390: a send-back ends every Boss wait, the merge ask included; one left would flip the card back to todo.
+    // Card 642: and the old head's harness asks, first, so the merge ask gets supersededBy and the note, not dismissedAt alone.
+    endHarnessHeadAsks(card, patch, m.now);
     if (b.approveAction === undefined) endMergeAsk(card, patch, m.now);
   }
   // Only the Boss's own notesAppend is Boss-authored; harness bookkeeping lines never are.

@@ -24,7 +24,7 @@ const { createAgentPicker } = loadTs('src/main/agentPick.ts');
 const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 
 const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const LOCAL = { provider: 'claude', model: 'triage-local' };
 const LUNA = { provider: 'codex', model: 'gpt-6-luna' };
 const FLASH = { provider: 'antigravity', model: 'gemini-3.8-flash-high' };

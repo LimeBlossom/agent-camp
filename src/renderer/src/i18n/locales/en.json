@@ -457,7 +457,8 @@
       "activity": "activity",
       "skills": "skills",
       "workers": "workers",
-      "results": "results"
+      "results": "results",
+      "opportunities": "opportunities"
     },
     "terminalFullscreen": "Terminal is open in fullscreen. Press Esc to bring it back.",
     "noTerminal": "{{name}} has no live terminal.",
@@ -1389,6 +1390,9 @@
     "retired": "Retired",
     "noDescription": "(no description on this card)",
     "modelsLabel": "Models that did the work",
+    "vaultPassLabel": "Vault keeper",
+    "vaultPassSent": "has the card",
+    "vaultPassQueued": "queued",
     "focusLabel": "Focused time",
     "humanQA": "HUMAN Q&A",
     "dependsOn": "DEPENDS ON",
@@ -1561,5 +1565,60 @@
     "headlessTitle": "Headless (Agent SDK)",
     "headlessDesc": "{{name}} runs headless on the Agent SDK, so it has no terminal. It wakes by itself for cards and mail, and its output is logged, not shown in a pane.",
     "bossHeadlessTitle": "Boss headless (Agent SDK fallback): its PTY engines are used up, so it runs on the Console key with the terminal input off"
+  },
+  "opportunities": {
+    "add": "Add opportunity",
+    "empty": "Nothing open",
+    "ended": "Ended",
+    "loadError": "Opportunities could not be read: {{error}}",
+    "today": "today",
+    "tomorrow": "tomorrow",
+    "inDays": "in {{days}} days",
+    "daysAgo": "{{days}}d ago",
+    "closes": "closes {{day}}",
+    "closesLabel": "Closes",
+    "next": "{{holder}}: {{step}}",
+    "readyToSubmit": "Ready to submit",
+    "openLink": "Open link",
+    "titlePlaceholder": "What closes?",
+    "linkPlaceholder": "Link",
+    "save": "Add",
+    "saving": "Saving…",
+    "cancel": "Cancel",
+    "stepPlaceholder": "New step",
+    "stepOwner": "Who does it",
+    "stepDue": "Finish by",
+    "addStep": "Add step",
+    "removeStep": "Remove step: {{step}}",
+    "sharedWith": "also for {{titles}}",
+    "markSubmitted": "Mark submitted",
+    "submittedPlaceholder": "Proof: confirmation number, link or email",
+    "submittedSend": "Mark submitted",
+    "skip": "Skip",
+    "skippedPlaceholder": "Why skip it?",
+    "skippedSend": "Skip it",
+    "reopen": "Reopen",
+    "holder": {
+      "human": "You",
+      "camp": "Camp"
+    },
+    "risk": {
+      "onTrack": "on track",
+      "atRisk": "at risk",
+      "late": "late"
+    },
+    "phase": {
+      "missed": "missed",
+      "submitted": "submitted",
+      "skipped": "skipped"
+    },
+    "problem": {
+      "late": "late",
+      "dueSoon": "due soon",
+      "parked": "card parked past this day",
+      "noCard": "no card yet",
+      "cardMissing": "card is gone",
+      "noSteps": "No steps planned"
+    }
   }
 }

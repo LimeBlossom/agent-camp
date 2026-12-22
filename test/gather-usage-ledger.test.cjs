@@ -89,7 +89,7 @@ test('gatherUsageLedger: filters Claude cost-ledger to the 7-day window and dedu
         output: 5000,
         cache_read: 200000,
         cache_creation: 0,
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         usd: 1.50
       }),
       // Recent session snapshot 1 (2 days ago)
@@ -101,7 +101,7 @@ test('gatherUsageLedger: filters Claude cost-ledger to the 7-day window and dedu
         output: 500,
         cache_read: 20000,
         cache_creation: 100,
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         usd: 0.15
       }),
       // Recent session snapshot 2 (1 day ago, higher cumulative numbers -> wins for sess-recent-1)
@@ -113,7 +113,7 @@ test('gatherUsageLedger: filters Claude cost-ledger to the 7-day window and dedu
         output: 1200,
         cache_read: 50000,
         cache_creation: 200,
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         usd: 0.35
       }),
       // Another agent inside 7-day window (3 days ago)
@@ -125,7 +125,7 @@ test('gatherUsageLedger: filters Claude cost-ledger to the 7-day window and dedu
         output: 400,
         cache_read: 12000,
         cache_creation: 0,
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         usd: 0.10
       })
     ];
@@ -293,7 +293,7 @@ test('gatherUsageLedger: unifies multiple agents and engines, sorted by totalTok
         output: 5000,
         cache_read: 55000,
         cache_creation: 0,
-        model: 'claude-sonnet-5-5',
+        model: 'claude-sonnet-5-6',
         usd: 0.85
       }) + '\n'
     );

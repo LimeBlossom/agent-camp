@@ -18,6 +18,10 @@ const tapPath = path.join(os.tmpdir(), `camp-suite-${process.pid}.tap`);
 // A failing run keeps its TAP in the real temp root on purpose, so the leak note leaves it out.
 const tmp = openSuiteTmp(parent, root, os.tmpdir(), [path.basename(tapPath)]);
 const files = process.argv.slice(2);
+const orphanGuard = require('../test-support/orphan-guard.cjs');
+// Names this run in every test file's CAMP_TEST_RUN tag, so a process one of them left behind is found after the run by its environment.
+const ORPHAN_GRACE_MS = 1500;
+const RUN_ROOT = `run-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
 const reporters = ['--test-reporter=spec', '--test-reporter-destination=stdout', '--test-reporter=tap', `--test-reporter-destination=${tapPath}`];
 // CAMP_SUITE_WATCHDOG_POLL_MS lets a test push the watchdog out of reach, to prove the wrapper's own signal handler does the cleanup.
 const POLL_MS = Number(process.env.CAMP_SUITE_WATCHDOG_POLL_MS) || 500;
@@ -64,7 +68,7 @@ async function takeSuiteLock() {
 takeSuiteLock().then(() => {
 for (const [sig, handler] of waitHandlers) process.removeListener(sig, handler);
 const child = spawn(process.execPath, [...tmp.nodeArgs, '--test', `--test-timeout=${TEST_TIMEOUT_MS}`, ...reporters, ...(files.length ? files : fs.readdirSync(path.join(root, 'test')).filter((f) => f.endsWith('.test.cjs')).sort().map((f) => path.join('test', f)))],
-  { cwd: root, stdio: 'inherit', detached: true, env: { ...process.env, TMPDIR: tmp.dir, CAMP_SUITE_LOCK: SUITE_LOCK_OFF, ...tmp.env } });
+  { cwd: root, stdio: 'inherit', detached: true, env: { ...process.env, TMPDIR: tmp.dir, CAMP_SUITE_LOCK: SUITE_LOCK_OFF, CAMP_TEST_RUN_ROOT: RUN_ROOT, ...tmp.env } });
 spawn(process.execPath, ['-e', watchdog, String(process.pid), String(child.pid), parent, tapPath, String(POLL_MS)], { detached: true, stdio: 'ignore' }).unref();
 function killGroup(sig) { try { process.kill(-child.pid, sig); } catch { /* group already gone */ } }
 let timedOut = false;
@@ -108,7 +112,20 @@ function failedTests(tap) {
 child.on('close', (code) => {
   clearTimeout(bound);
   clearInterval(startPoll);
+  // A file killed outright (timeout, SIGKILL) never ran its own check; what its descendants left behind is found here: by
+  // tag, and by session (child.pid is the session id of every descendant that did not setsid), which catches one whose
+  // environment was scrubbed. This runs before the group kill, which would otherwise end them unreported.
+  // The grace lets a helper that exits when its parent does (an IPC child) finish dying before it counts as left behind.
+  const orphans = orphanGuard.reapSurvivors((t) => t.startsWith(RUN_ROOT + '/'), ORPHAN_GRACE_MS, child.pid);
   killGroup('SIGKILL');
+  if (orphans.length) {
+    const byFile = new Map();
+    for (const o of orphans) {
+      const file = o.tag === null ? '(untagged: environment scrubbed)' : o.tag.slice(RUN_ROOT.length + 1).split('#')[0];
+      byFile.set(file, [...(byFile.get(file) ?? []), o]);
+    }
+    for (const [file, list] of byFile) console.error(`\nFAILED: ${file} left ${list.length} process(es) running after the run, now killed:\n  ${orphanGuard.describe(list)}`);
+  }
   const status = timedOut ? 124 : code;
   let failed = [];
   try { failed = failedTests(fs.readFileSync(tapPath, 'utf8')); } catch { /* no TAP written: the run died before reporting */ }
@@ -121,6 +138,6 @@ child.on('close', (code) => {
   const note = realLeakNote(finished);
   if (note) console.error(note);
   if (leak) console.error(leak);
-  process.exit(status !== 0 ? (status ?? 1) : leak ? 1 : 0);
+  process.exit(status !== 0 ? (status ?? 1) : leak || orphans.length ? 1 : 0);
 });
 });

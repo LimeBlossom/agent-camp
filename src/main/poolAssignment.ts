@@ -3,7 +3,7 @@ import { isCardBlocked } from '../shared/waitingOn';
 import { currentStep } from '../shared/cardSteps';
 import { isCardNeed } from '../shared/cardNeeds';
 import { openCards, sortOpenCards } from '../shared/openCards';
-import { doneAwaitsBoss, poolKinds, poolNeeds, poolWorkError, queuedPoolCard, stepKind, type PoolCard, type PoolKind } from '../shared/poolCard';
+import { doneAwaitsBoss, poolKinds, poolNeeds, poolWorkError, poolStepKind, queuedPoolCard, type PoolCard, type PoolKind } from '../shared/poolCard';
 import { isBlockedByDeps } from '../shared/taskDeps';
 import { hasOpenAsk } from '../shared/taskLedger';
 import { isTestsOnlyRole } from '../shared/agentRole';
@@ -56,7 +56,7 @@ const isWaitingOnLime = hasOpenAsk;
 
 /** Whether a worker's projects, kinds and needs fit one card; planPoolClaim and diagnosePoolNoProposal both use it. */
 export function workerFitsCard(w: Pick<PoolWorker, 'projects' | 'kinds' | 'needs'>, card: PoolCard): boolean {
-  const kind = stepKind(currentStep(card));
+  const kind = poolStepKind(currentStep(card));
   const kinds = poolKinds(card);
   return w.projects.includes(card.project as string) && kinds.every((k) => w.kinds.includes(k)) &&
     poolNeeds(card).every((n) => w.needs?.includes(n)) && kinds.some((k) => k === kind);
@@ -178,7 +178,7 @@ export function diagnosePoolNoProposal<T extends PoolCard>(cards: readonly T[], 
     const projectsMatch = queued.some((c) => w.projects.includes(c.project as string));
     const kindsMatch = queued.some((c) => {
       const kinds = poolKinds(c);
-      const kind = stepKind(currentStep(c));
+      const kind = poolStepKind(currentStep(c));
       return kinds.every((k) => w.kinds.includes(k)) && kinds.some((k) => k === kind);
     });
     const needsMatch = queued.some((c) => poolNeeds(c).every((n) => w.needs?.includes(n)));

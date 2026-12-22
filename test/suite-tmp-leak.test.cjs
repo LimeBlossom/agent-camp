@@ -40,7 +40,7 @@ test('a folder left in the per-run TMPDIR is reported, and the run folder is rem
 test('tool noise in the per-run TMPDIR is not a leak', (t) => {
   const wt = worktreeWithPreload(t);
   const tmp = openSuiteTmp(makeTempDir(t, 'md-suite-tmp-parent-'), wt, makeTempDir(t, 'md-suite-tmp-real-'));
-  for (const n of ['node-compile-cache', 'claude-1000', 'com.google.Chrome.AbC123', '.com.google.Chrome.E35X30', 'camp-deps-leases', 'camp-preflight', 'md-load-ts-1000']) fs.mkdirSync(path.join(tmp.dir, n));
+  for (const n of ['node-compile-cache', 'claude-1000', 'com.google.Chrome.AbC123', '.com.google.Chrome.E35X30', 'camp-deps-leases', 'camp-preflight', 'md-load-ts-1000', 'camp-deps-leases-3650617', 'claude-1000-3636596', 'node-compile-cache-3652770']) fs.mkdirSync(path.join(tmp.dir, n));
   assert.deepEqual(tmp.finish().leaks, []);
 });
 
@@ -102,6 +102,13 @@ const rig = (t, files) => {
 };
 const testsCheck = (r) => r.checks.find((c) => c.name === 'tests');
 const TEST = (body) => "const t = require('node:test'); const fs = require('node:fs'), os = require('node:os'), path = require('node:path'); t('x', () => {" + body + "});";
+
+test('nodeSuite fails when two test files leave a same-named folder behind', (t) => {
+  const body = TEST("fs.mkdirSync(path.join(os.tmpdir(), 'md-bypass-1'), { recursive: true }); fs.writeFileSync(path.join(os.tmpdir(), 'md-bypass-1', 'f'), 'x')");
+  const r = testsCheck(mergePreflight(rig(t, { 'a.test.cjs': body, 'b.test.cjs': body })));
+  assert.equal(r.status, 'fail', r.detail);
+  assert.match(r.detail, /leaked temp folders.*md-bypass-1.*md-bypass-1/);
+});
 
 test('nodeSuite fails when a test leaves a folder behind, and passes when mkdtemp is left to the preload', (t) => {
   const leaky = mergePreflight(rig(t, { 'a.test.cjs': TEST("fs.mkdirSync(path.join(os.tmpdir(), 'md-bypass-1'))") }));

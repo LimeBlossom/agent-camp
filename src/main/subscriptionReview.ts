@@ -33,7 +33,7 @@ export async function runSubscriptionReview(tree: string, prompt: string, d: Sub
   if (!engine) return null;
   const full = SYSTEM + '\n\n' + prompt;
   const args = engine.id === 'claude'
-    ? ['-p', '--allowedTools', 'Read,Grep,Glob', '--disallowedTools', 'Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task', '--permission-mode', 'dontAsk', '--model', 'claude-sonnet-5-5']
+    ? ['-p', '--allowedTools', 'Read,Grep,Glob', '--disallowedTools', 'Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task', '--permission-mode', 'dontAsk', '--model', 'claude-sonnet-5-6']
     : ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-'];
   let r: { code: number | null; stdout: string };
   try { r = await d.exec(engine.bin, args, { cwd: tree, timeoutSec: d.timeoutSec, input: full }); }

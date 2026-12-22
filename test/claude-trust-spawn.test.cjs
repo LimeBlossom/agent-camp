@@ -7,6 +7,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const ts = require('typescript');
+const loadTs = require('../test-support/load-ts.cjs');
+const { agentLabel, withAgentSessionName } = loadTs('src/main/agentSessionName.ts');
 
 const GLOBALS = new Set(['console', 'Object', 'Array', 'JSON', 'String', 'Error', 'Promise', 'Set', 'Map', 'Date', 'Math',
   'Number', 'Boolean', 'Symbol', 'RegExp', 'undefined', 'NaN', 'Infinity', 'parseInt', 'parseFloat', 'isNaN', 'Buffer',
@@ -49,6 +51,8 @@ function harness({ trust, injCwd }) {
     }, { get: (t, k) => (k in t ? t[k] : noop) }),
     ensureClaudePermissionsAccepted: (cwd) => { trusted.push(cwd); return trust(cwd); },
     argsWithAutoModeFlag: (a) => [...a],
+    agentLabel,
+    withAgentSessionName,
     knowledge: { active: () => false, env: () => ({}) },
     memory: { active: () => false, env: () => ({}) },
     mergeRepos: () => ({}),

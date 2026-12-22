@@ -25,9 +25,8 @@ const callersOf = (kind) => Object.entries(CALLERS()).filter(([, v]) => v.kind =
 const EXPLICIT = ['act:archive-agent', 'card-close', 'done-release'];
 const cause = (caller, reason = 'because') => ({ caller, reason });
 
-// Every HiveManager prunes os.tmpdir()'s done-precheck-* dirs older than 10 min by Date.now (DonePrechecks ctor), and
-// these tests freeze Date.now a month ahead, so in a shared tmp they deleted the precheck worktree running them (and any
-// other card's). A private TMPDIR leaves that sweep only this file's own dirs.
+// Every HiveManager prunes os.tmpdir()'s precheck dirs whose owner process is gone (DonePrechecks ctor). A private TMPDIR
+// leaves that prune only this file's own dirs.
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-cause-5570-'));
 process.env.TMPDIR = TMP;
 test.after(() => rmTree(TMP));
@@ -36,7 +35,7 @@ let clock = 1_800_000_000_000;
 const realNow = Date.now;
 test.beforeEach(() => { clock = 1_800_000_000_000; Date.now = () => clock; });
 test.afterEach(() => { Date.now = realNow; });
-// A HiveManager's constructor prunes stale tmp dirs by Date.now; build it on the real clock so the frozen one never reaches that sweep.
+// Built on the real clock, so the frozen one never reaches the constructor.
 const newHive = (home) => { const frozen = Date.now; Date.now = realNow; try { return new HiveManager(() => home, () => true); } finally { Date.now = frozen; } };
 
 async function rig(t, extra = {}) {
@@ -664,8 +663,8 @@ test('F4: mainSpawn writes the lastPtyOfAgent tombstone at the one ptyToAgent.se
   for (const rel of ['src/main/mainPty.ts', 'src/main/mainSpawn.ts', 'src/main/mainPool.ts']) assert.doesNotMatch(read(rel), /lastPtyOfAgent\.(delete|clear)\(/);
 });
 
-test(`0: a HiveManager built under the frozen clock leaves a fresh done-precheck dir alone | the ctor tmp prune sees the real clock`, async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'done-precheck-'));
+test(`0: a HiveManager built under the frozen clock leaves a live run's done-precheck dir alone | the ctor tmp prune reads the owner, not the clock`, async (t) => {
+  const dir = loadTs('src/main/campTempDir.ts').campTempDir('done-precheck');
   t.after(() => rmTree(dir));
   await rig(t);
   assert.ok(fs.existsSync(dir), 'frozen Date.now (a month ahead) made the ctor prune delete a live precheck dir');

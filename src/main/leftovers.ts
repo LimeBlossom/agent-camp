@@ -36,6 +36,9 @@ export interface Leftover {
   pushed?: boolean;
   /** Worktrees only: commits on HEAD that no tracking ref of `remote` has; null when unknown. */
   unpushed?: number | null;
+  /** Worktrees only: HEAD is contained in a local branch (refs/heads), so the commits stay
+   *  reachable after the tree goes even when no branch is checked out here. */
+  onLocalBranch?: boolean;
   /** Worktrees only: uncommitted or untracked files. */
   dirty?: boolean;
 }
@@ -289,11 +292,13 @@ export async function scanLeftovers(
       const reason = await judge(d, repo, mainRef, wt.path, wt.head, touched, true);
       if (!reason) continue;
       const push = await pushState(d, wt.path, wt.head, wt.branch, rs);
+      const onLocalBranch = !wt.branch && ((await d.git(repo, ['for-each-ref', '--contains', wt.head, '--format=%(refname)', 'refs/heads']))?.trim() ?? '') !== '';
       out.push({
         kind: 'worktree', path: wt.path, of: repo, ...(wt.branch ? { branch: wt.branch } : {}),
         ...(reason === 'merged' ? { into: mainRef, audit: await auditWorktree(d, wt.path, opts) } : {}),
         reason, lastTouchedMs: touched, sizeBytes: null,
         head: wt.head, ...(def ? { remote: def.remote } : {}), pushed: push.pushed, unpushed: push.unpushed,
+        ...(onLocalBranch ? { onLocalBranch } : {}),
         dirty: reason === 'merged' ? false : !(await isClean(d, wt.path))
       });
     }

@@ -14,6 +14,8 @@ export const ALLOW_QUERY_TIMEOUT_MS = 1_000;
 /** A child that dies sooner than this after its spawn is not respawned on its own (crash loop);
  *  the next proxy start (the stall ladder's restart) spawns a fresh one. */
 export const CHILD_MIN_UPTIME_MS = 5_000;
+/** Consecutive young child deaths whose proxies main restarts (onLost); the next one is logged and left dead. A child that outlives CHILD_MIN_UPTIME_MS resets the count. */
+export const MAX_YOUNG_RESTARTS = 3;
 
 export type ToChild =
   | { t: 'start'; id: number; kind: 'jail'; sock: string; loopbackPorts: readonly number[]; connectTimeoutMs?: number; allow: readonly string[] }
@@ -41,12 +43,19 @@ export interface JailProxyHostOptions {
   script: string;
   execPath?: string;
   /** One row per unexpected child exit. */
-  log?: (row: { kind: 'jail-proxy-child-exit'; code: number | null; signal: string | null; proxies: number; respawn: boolean }) => void;
+  /** Called with the sockets of proxies a child death dropped: no respawn (it died inside CHILD_MIN_UPTIME_MS) or a respawn whose relaunch failed, so their owner can start them again on a fresh child. */
+  onLost?: (socks: string[]) => void;
+  /** Clock for the child-uptime rule; tests freeze it so load cannot age a child past CHILD_MIN_UPTIME_MS. */
+  now?: () => number;
+  log?: (row:
+    | { kind: 'jail-proxy-child-exit'; code: number | null; signal: string | null; proxies: number; respawn: boolean }
+    | { kind: 'jail-proxy-restart-capped'; proxies: number; youngDeaths: number }) => void;
 }
 
 export class JailProxyHost {
   private child: ChildProcess | null = null;
   private spawnedAt = 0;
+  private youngDeaths = 0;
   private seq = 0;
   private readonly live = new Map<number, Live>();
   private readonly starting = new Map<number, { resolve: () => void; reject: (e: Error) => void }>();
@@ -120,7 +129,7 @@ export class JailProxyHost {
       stdio: ['ignore', 'ignore', 'inherit', 'ipc'], env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }
     });
     this.child = child;
-    this.spawnedAt = Date.now();
+    this.spawnedAt = (this.opts.now ?? Date.now)();
     child.on('message', (m: ToHost) => this.onMessage(m));
     child.on('error', (e) => console.error('[jail-proxy-host] child error:', e?.message || e));
     child.once('exit', (code, signal) => this.onExit(child, code, signal));
@@ -132,17 +141,26 @@ export class JailProxyHost {
     this.child = null;
     for (const [, s] of this.starting) s.reject(new Error(`jail proxy child exited (${signal ?? code})`));
     this.starting.clear();
-    const respawn = this.live.size > 0 && Date.now() - this.spawnedAt >= CHILD_MIN_UPTIME_MS;
+    const survived = (this.opts.now ?? Date.now)() - this.spawnedAt >= CHILD_MIN_UPTIME_MS;
+    this.youngDeaths = survived ? 0 : this.youngDeaths + 1;
+    const respawn = this.live.size > 0 && survived;
     console.error(`[jail-proxy-host] child exited (${signal ?? code}) with ${this.live.size} proxies; respawn: ${respawn}`);
     try { this.opts.log?.({ kind: 'jail-proxy-child-exit', code, signal, proxies: this.live.size, respawn }); } catch { /* best-effort */ }
     if (!respawn) {
+      const lost = [...this.live.values()].map((e) => e.spec.sock);
       this.live.clear();
+      if (lost.length && this.youngDeaths > MAX_YOUNG_RESTARTS) {
+        try { this.opts.log?.({ kind: 'jail-proxy-restart-capped', proxies: lost.length, youngDeaths: this.youngDeaths }); } catch { /* best-effort */ }
+      } else if (lost.length) {
+        try { this.opts.onLost?.(lost); } catch { /* best-effort */ }
+      }
       return;
     }
     for (const [id, entry] of this.live) {
       this.launch(id, entry.spec).catch((e) => {
-        this.live.delete(id);
+        if (!this.live.delete(id)) return; // onExit already reported it
         console.error('[jail-proxy-host] respawned proxy failed:', e?.message || e);
+        try { this.opts.onLost?.([entry.spec.sock]); } catch { /* best-effort */ }
       });
     }
   }

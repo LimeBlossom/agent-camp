@@ -11,7 +11,7 @@ const { createAgentPicker } = loadTs('src/main/agentPick.ts');
 const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 
 const NOW = Date.parse('2026-12-13T14:14:00Z');
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
 const TIERS = { top: [], strong: [OPUS], medium: [SONNET], light: [] };
 const ESC = { reason: 'send-back', detail: 'wrong approach', tier: 'strong' };
@@ -39,7 +39,7 @@ test('a pinned Sonnet escalated to strong picks Opus, reason escalation', () => 
   const { log, choose } = rig({ escalation: ESC });
   const pick = choose();
   assert.equal(pick.entry.model, 'claude-opus-5-5');
-  assert.match(pick.reason, /pin claude\/claude-sonnet-5-5.* ignored: card escalated to strong/);
+  assert.match(pick.reason, /pin claude\/claude-sonnet-5-6.* ignored: card escalated to strong/);
   const row = log.find((r) => r.kind === 'model-pick');
   assert.equal(row.assignmentReason, 'escalation');
   assert.ok(!row.pinned);
@@ -47,7 +47,7 @@ test('a pinned Sonnet escalated to strong picks Opus, reason escalation', () => 
 
 test('a pinned Sonnet with no escalation still picks Sonnet', () => {
   const { choose } = rig();
-  assert.equal(choose().entry.model, 'claude-sonnet-5-5');
+  assert.equal(choose().entry.model, 'claude-sonnet-5-6');
 });
 
 test('an escalation to a blocked strong tier mails the Boss once per card and step', () => {

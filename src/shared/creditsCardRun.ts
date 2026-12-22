@@ -7,13 +7,13 @@ export const CREDITS_CARD_MODES = ['readonly', 'edit'] as const;
 export type CreditsCardMode = typeof CREDITS_CARD_MODES[number];
 
 export const CREDITS_CARD_MODELS = [
-  'claude-sonnet-5-5',
-  'claude-opus-5-5',
+  'claude-sonnet-5-6',
+  'claude-opus-5-6',
   'claude-haiku-5-5'
 ] as const;
 
 export const CREDITS_CARD_DEFAULT_MODE: CreditsCardMode = 'readonly';
-export const CREDITS_CARD_DEFAULT_MODEL = 'claude-sonnet-5-5';
+export const CREDITS_CARD_DEFAULT_MODEL = 'claude-sonnet-5-6';
 export const CREDITS_CARD_DEFAULT_BUDGET_USD = 1.0;
 export const CREDITS_CARD_MAX_BUDGET_USD = 25.0;
 export const CREDITS_CARD_DEFAULT_MAX_TURNS = 40;

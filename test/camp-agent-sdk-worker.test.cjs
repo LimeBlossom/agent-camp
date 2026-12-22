@@ -174,7 +174,7 @@ test('buildAgentSdkPayload: defaults, config caps, per-wake override, resume ses
   assert.equal(p.maxBudgetUsd, 0.75);
   assert.equal(p.maxTurns, 12);
   assert.equal(p.sessionId, 'abc');
-  assert.equal(p.model, 'claude-sonnet-5-5');
+  assert.equal(p.model, 'claude-sonnet-5-6');
   const q = buildAgentSdkPayload(req({ maxBudgetUsd: 2, maxTurns: 3 }), { homeDir: '/h' });
   assert.equal(q.maxBudgetUsd, 2);
   assert.equal(q.maxTurns, 3);
@@ -275,7 +275,7 @@ test('agent-sdk is opt-in: only chosen when an engines list names it', () => {
   assert.equal(none.engine.id, 'claude');
   const named = ec.parseEngineList(['agent-sdk']);
   assert.deepEqual(named, ['agent-sdk']);
-  assert.equal(ec.engineFor('claude', 'claude-sonnet-5-5'), 'claude');
+  assert.equal(ec.engineFor('claude', 'claude-sonnet-5-6'), 'claude');
   const blocked = ec.chooseEngine(['agent-sdk'], {}, () => true, (e) => e.id === 'agent-sdk');
   assert.equal(blocked, null);
 });

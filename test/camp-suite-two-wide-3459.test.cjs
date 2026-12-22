@@ -58,9 +58,15 @@ function floor(t, branches) {
   return { hive, repo, plan, land };
 }
 
-/** A suite runner that counts how many run at once; each waits up to 400 ms for a second one to start. */
-function counting(f) {
+/** Stress check: 64 busy-loops on 32 cores, `node --test` repeated. The old timer-based runner failed 4/16 and 1/12; this gate 0/16 and 0/12.
+ *  A suite runner that counts how many run at once; each waits for a second one to start, or for c.release() when given a gate. */
+function counting(f, gated = false) {
   const c = { calls: 0, running: 0, peak: 0 };
+  let open;
+  const gate = new Promise((r) => { open = r; });
+  const firstRan = new Promise((r) => { c.onFirst = r; });
+  c.firstRan = firstRan;
+  c.release = open;
   let second;
   const started = new Promise((r) => { second = r; });
   f.hive.campSuiteRunner = async () => {
@@ -68,15 +74,17 @@ function counting(f) {
     c.running++;
     c.peak = Math.max(c.peak, c.running);
     if (c.running === 2) second();
-    await Promise.race([started, sleep(400)]);
-    await sleep(20);
+    if (c.calls === 1) c.onFirst();
+    // Ungated: a second suite starting (or the 400 ms bound on one target) frees the run. Gated: only the test does.
+    await (gated ? gate : Promise.race([started, sleep(400)]));
     c.running--;
     return { ok: true, line: 'camp green' };
   };
   return c;
 }
 
-const untilDone = async (done, n) => { for (let i = 0; i < 300 && done.length < n; i++) await sleep(10); };
+// No deadline of its own: the test runner's timeout bounds a hang, a loaded machine cannot cut the wait short.
+const untilDone = async (done, n) => { while (done.length < n) await sleep(10); };
 
 test('two Camp suites on different targets run at once', async (t) => {
   const f = floor(t, [['w/a', 'lime/local'], ['w/b', 'dev']]);
@@ -90,13 +98,16 @@ test('two Camp suites on different targets run at once', async (t) => {
 
 test('a job never runs beside one on its own target, and lands on the merge before it', async (t) => {
   const f = floor(t, [['w/a', 'lime/local'], ['w/b', 'lime/local']]);
-  const c = counting(f);
+  const c = counting(f, true);
   const results = {};
   const done = [];
   f.hive.queueCampSuite(f.plan('w/a'), () => true, (e) => { f.land('w/a')(e); results['w/a'] = e; done.push('w/a'); });
   // w/b arrives while w/a's lone suite runs, so no batch covers it.
-  for (let i = 0; i < 200 && c.calls < 1; i++) await sleep(5);
+  await c.firstRan;
   f.hive.queueCampSuite(f.plan('w/b'), () => true, (e) => { f.land('w/b')(e); results['w/b'] = e; done.push('w/b'); });
+  // Let the lane see w/b while w/a's suite is still held, then free it.
+  for (let i = 0; i < 20; i++) await new Promise((r) => setImmediate(r));
+  c.release();
   await untilDone(done, 2);
   assert.equal(c.peak, 1, 'two suites ran on one target at once');
   assert.deepEqual(done, ['w/a', 'w/b']);

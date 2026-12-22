@@ -37,7 +37,13 @@ const diffPrompt = 'Review the change in .merge-review/COMMIT.diff. The working 
   'Read every available changed file for context, then output your findings and a one-line verdict. ' +
   'When .merge-review/CARD.md exists, it is the card this change was made for: check each step it asks for against the diff. ' +
   'A step the diff does not do, or whose tests do not exercise the behaviour the step asks for (calling the changed code, not only matching its source text), is blocking; ' +
-  'a step listed as declared without a test is not a finding for that reason alone.';
+  'a step listed as declared without a test is not a finding for that reason alone. ' +
+  'Deflake bar: when the CARD.md id or title starts with "deflake" (any case), a forced-delay or stress repro that fails on the parent, ' +
+  'or a named race replaced by a deterministic wait (a sleep turned into polling on state), is enough proof. ' +
+  'A missing proof that the natural flake shows on the parent, or a repro called synthetic, is a "non-blocking" finding at most, never "blocking". ' +
+  'Still "blocking" on a deflake card: weakened or skipped assertions, or a new fixed sleep (see test/no-fixed-sleeps.test.cjs). ' +
+  'Visual approval bar: when CARD.md says "Lime approved the visual change from an embedded review image", his approval of the stills is the proof of the look. A finding that only says no check shows the symptom on the parent (a coverage-only finding) is "non-blocking" at most. ' +
+  'Still "blocking": broken code, a compile error, a wrong file, or a regression outside the approved look.';
 // A design review (card 2228) brings its own prompt; the table and brief are in it.
 const promptFile = join(tree, '.merge-review', 'PROMPT.md');
 const prompt = existsSync(promptFile) ? readFileSync(promptFile, 'utf8') : diffPrompt;

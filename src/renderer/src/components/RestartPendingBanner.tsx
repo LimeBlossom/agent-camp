@@ -42,6 +42,14 @@ export function RestartPendingBanner() {
           {shutdown ? 'Cancel shutdown' : 'Cancel restart'}
         </PixelButton>
       )}
+      {shutdown && !state.firedAt && (
+        <PixelButton variant="secondary" size="sm" onClick={() => {
+          if (!window.confirm(SHUTDOWN_NOW_CONFIRM)) return;
+          void window.cth.shutdownCampNow().then((r) => setError(r.ok ? null : r.error ?? 'Shutdown failed.'));
+        }}>
+          Shutdown now
+        </PixelButton>
+      )}
     </div>
   );
 }
@@ -109,3 +117,4 @@ export function ShutdownWhenIdleButton() {
 }
 
 const SHUTDOWN_CONFIRM = 'Shut Camp down once no agent is working? New work is held until then, and Camp quits instead of restarting.';
+const SHUTDOWN_NOW_CONFIRM = 'Shut Camp down now? Agents wrap up their step, then Camp quits. Nothing restarts.';

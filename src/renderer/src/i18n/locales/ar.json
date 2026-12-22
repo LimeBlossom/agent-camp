@@ -457,7 +457,8 @@
       "activity": "النشاط",
       "skills": "المهارات",
       "workers": "العمّال",
-      "results": "النتائج"
+      "results": "النتائج",
+      "opportunities": "الفرص"
     },
     "terminalFullscreen": "الطرفية مفتوحة بملء الشاشة. اضغط Esc لإعادتها.",
     "noTerminal": "{{name}} ليس لديه طرفية حيّة.",
@@ -1389,6 +1390,9 @@
     "retired": "متقاعدون",
     "noDescription": "(لا وصف على هذه البطاقة)",
     "modelsLabel": "النماذج التي أنجزت العمل",
+    "vaultPassLabel": "أمين الخزنة",
+    "vaultPassSent": "يعالج البطاقة",
+    "vaultPassQueued": "في قائمة الانتظار",
     "focusLabel": "وقت التركيز",
     "humanQA": "أسئلة وأجوبة بشرية",
     "dependsOn": "يعتمد على",
@@ -1561,5 +1565,60 @@
     "headlessTitle": "دون طرفية (Agent SDK)",
     "headlessDesc": "يعمل {{name}} دون طرفية عبر Agent SDK، لذا لا توجد نافذة طرفية. يستيقظ تلقائيًا للبطاقات والرسائل، ويُسجَّل إخراجه ولا يظهر في لوحة.",
     "bossHeadlessTitle": "Boss دون طرفية (احتياطي Agent SDK): نفدت محركات PTY لديه، فيعمل على مفتاح Console مع إيقاف إدخال الطرفية"
+  },
+  "opportunities": {
+    "add": "إضافة فرصة",
+    "empty": "لا توجد فرص مفتوحة",
+    "ended": "منتهية",
+    "loadError": "تعذرت قراءة الفرص: {{error}}",
+    "today": "اليوم",
+    "tomorrow": "غدًا",
+    "inDays": "الأيام المتبقية: {{days}}",
+    "daysAgo": "الأيام المنقضية: {{days}}",
+    "closes": "يغلق في {{day}}",
+    "closesLabel": "يغلق في",
+    "next": "{{holder}}: {{step}}",
+    "readyToSubmit": "جاهزة للتقديم",
+    "openLink": "فتح الرابط",
+    "titlePlaceholder": "ما الذي سيغلق؟",
+    "linkPlaceholder": "الرابط",
+    "save": "إضافة",
+    "saving": "جارٍ الحفظ…",
+    "cancel": "إلغاء",
+    "stepPlaceholder": "خطوة جديدة",
+    "stepOwner": "من ينفذها",
+    "stepDue": "موعد الإنجاز",
+    "addStep": "إضافة خطوة",
+    "removeStep": "إزالة الخطوة: {{step}}",
+    "sharedWith": "أيضًا من أجل {{titles}}",
+    "markSubmitted": "وضع علامة تم التقديم",
+    "submittedPlaceholder": "الإثبات: رقم تأكيد أو رابط أو بريد",
+    "submittedSend": "وضع علامة تم التقديم",
+    "skip": "تخطٍّ",
+    "skippedPlaceholder": "لماذا التخطي؟",
+    "skippedSend": "تخطي الفرصة",
+    "reopen": "إعادة الفتح",
+    "holder": {
+      "human": "أنت",
+      "camp": "Camp"
+    },
+    "risk": {
+      "onTrack": "في الموعد",
+      "atRisk": "في خطر",
+      "late": "متأخرة"
+    },
+    "phase": {
+      "missed": "فاتت",
+      "submitted": "تم التقديم",
+      "skipped": "تم التخطي"
+    },
+    "problem": {
+      "late": "متأخرة",
+      "dueSoon": "موعدها قريب",
+      "parked": "البطاقة مؤجلة بعد هذا الموعد",
+      "noCard": "لا توجد بطاقة بعد",
+      "cardMissing": "البطاقة غير موجودة",
+      "noSteps": "لا توجد خطوات مخططة"
+    }
   }
 }

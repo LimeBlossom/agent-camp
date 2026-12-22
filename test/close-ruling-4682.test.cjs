@@ -68,7 +68,7 @@ function harness(hiveRoot) {
   };
 }
 
-test('close_ruling is a camp-propose tool taking cardId and answer, and it is the only tool that closes a card', () => {
+test('close_ruling is a camp-propose tool taking cardId and answer, and answer_ask still sets no status', () => {
   assert.equal(RULINGS_PROJECT, 'Rulings');
   const tool = PROPOSE_MCP_TOOLS.find((t) => t.name === 'close_ruling');
   assert.ok(tool, 'close_ruling is listed');

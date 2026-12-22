@@ -120,17 +120,17 @@ test('a red close names the fix-card route: create or name a fix card and set de
   const r = closeIt(f, c, `${MODEL_TEST} is red. ${RED}`);
   assert.equal(r.ok, false);
   assert.equal(r.cause, 'tests');
-  assert.match(r.reason, /No merge passes with known red tests/);
+  assert.match(r.reason, /No merge passes with red tests/);
   assert.match(r.reason, /dependsOn/);
 });
 
 test('the Camp suite refusal names the failing tests and the fix-card route', (t) => {
   const f = fixture(t, { landed: false });
-  const evidence = { repo: f.repo, base: f.base, candidate: f.tips[APPROVED], target: 'lime/local', branch: APPROVED, worktree: f.root, result: { ok: false, reason: 'tests failed', failing: [MODEL_TEST] } };
+  const evidence = { repo: f.repo, base: f.base, candidate: f.tips[APPROVED], target: 'lime/local', branch: APPROVED, worktree: f.root, result: { ok: false, reason: 'tests failed', failing: [MODEL_TEST], redOnTarget: [MODEL_TEST] } };
   const deps = { repos: { GT: '', HoHo: '', Camp: f.repo } };
   const cc = card({ project: 'PokeCamp', branch: APPROVED });
   const r = handleHarnessFfMerge(WORKER, doneMsg('ready'), [cc], deps, [{ id: WORKER, name: WORKER }], true, evidence);
   assert.equal(r.ok, false);
   assert.match(r.reason, new RegExp(MODEL_TEST));
-  assert.match(r.reason, /create \(or name\) a card that fixes them and set dependsOn/);
+  assert.match(r.reason, /Camp filed a card that fixes them.*set dependsOn/);
 });

@@ -14,7 +14,7 @@ const { sessionModel } = loadTs('src/shared/liveModel.ts');
 test('tile model line: a live session shows its model display name only', () => {
   assert.equal(tileModelLine('pty-1', 'claude-opus-5-5'), 'Opus 5.5');
   assert.equal(tileModelLine('pty-1', 'claude-opus-5-5[1m]'), 'Opus 5.5', 'the context-window suffix is not part of the name');
-  assert.equal(tileModelLine('pty-1', 'claude-sonnet-5-5-20261001'), 'Sonnet 5.5');
+  assert.equal(tileModelLine('pty-1', 'claude-sonnet-5-6-20261001'), 'Sonnet 5.6');
   assert.equal(tileModelLine('pty-1', 'gpt-6.2-sol'), 'gpt-6.2-sol');
   assert.equal(tileModelLine('pty-1', 'Claude Opus 4.6 (Thinking)'), 'Opus 4.6 Thinking');
 });
@@ -26,7 +26,7 @@ test('tile model line: blank with no session or no model', () => {
 });
 
 test('session model: the log wins, else the model the harness launched, else none', () => {
-  assert.equal(sessionModel('claude-sonnet-5-5', 'claude-opus-5-5'), 'claude-sonnet-5-5');
+  assert.equal(sessionModel('claude-sonnet-5-6', 'claude-opus-5-5'), 'claude-sonnet-5-6');
   assert.equal(sessionModel(null, 'Claude Opus 4.6 (Thinking)'), 'Claude Opus 4.6 (Thinking)', 'agy keeps no log: launched model');
   assert.equal(sessionModel(null, undefined), null);
   assert.equal(sessionModel(null, '  '), null);

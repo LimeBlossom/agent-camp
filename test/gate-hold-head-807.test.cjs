@@ -14,7 +14,17 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
-const { GateHoldTable, GATE_HOLD_MAX_ATTEMPTS } = loadTs('src/main/gateHolds.ts');
+const { AsyncGitReads, GitReadPending } = loadTs('src/main/asyncGitReads.ts');
+const { GateHoldTable, GATE_HOLD_MAX_ATTEMPTS, GATE_HOLD_RETRY_MS } = loadTs('src/main/gateHolds.ts');
+/** The router treats a git read as fresh only when it started at or after the done file's mtime, which is real time. A fake clock that started at load time falls behind real time as the file runs, so no read ever counts as fresh and every pass re-reads git until the fake clock catches up (each later test spun longer: 1 s, 3 s, 7 s, 19 s, 240 s). Starting the fake clock this far ahead keeps every read fresh. */
+const FAKE_LEAD_MS = 24 * 60 * 60 * 1000;
+/** The hold code reads Date.now() for retryAt and waits(). A wall clock let a stall under load pass the 5 minute
+ *  window mid-test, so a held row came due and the suite ran again. This clock moves 1 ms per read, never with real
+ *  time: a row comes due only when a test expires it, and each read is later than the one before. */
+const REAL_START = Date.now();
+const START = REAL_START + FAKE_LEAD_MS;
+const clock = { reads: 0 };
+Date.now = () => { clock.reads += 1; return START + clock.reads; };
 const TARGET = 'lime/local';
 const BRANCH = 'w1/feature';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -22,6 +32,25 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function waitFor(cond) {
   while (!cond()) await sleep(10);
 }
+/** The invariant FAKE_LEAD_MS exists for, through the router's own freshness check: a done file written a moment after load
+ *  (its mtime is real time, set 1 s ahead so no gap of milliseconds decides it) must not make a git read look stale. With a
+ *  clock that started at load time the read stays pending and git is spawned on every pass (the 240 s test 5). */
+test('a git read started on the fake clock counts as fresh for a done file written after load', () => {
+  const p = path.join(os.tmpdir(), `gate-hold-807-clock-${process.pid}`);
+  fs.writeFileSync(p, 'x');
+  const wrote = new Date(REAL_START + 1000);
+  fs.utimesSync(p, wrote, wrote);
+  const mtime = fs.statSync(p).mtimeMs;
+  fs.rmSync(p);
+  let spawns = 0;
+  const reads = new AsyncGitReads(() => {}, async () => { spawns += 1; return { status: 0, stdout: 'ok', stderr: '' }; });
+  const pass = () => { try { return reads.read('/repo', ['rev-parse', 'HEAD'], mtime, true); } catch (e) { if (e instanceof GitReadPending) return null; throw e; } };
+  assert.equal(pass(), null);
+  return Promise.all(reads.inFlight()).then(() => {
+    assert.ok(pass(), 'the settled read is fresh');
+    assert.equal(spawns, 1);
+  });
+});
 const git = (...args) => {
   const r = spawnSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' });
   if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr || r.stdout}`);
@@ -91,22 +120,16 @@ const heldFiles = (f) => Object.keys(f.holds()).filter((k) => !k.startsWith('__'
 /** Every job queued or running has finished (a landing is awaited in quiet: suiteLaneLanding keeps its settled promise, so its size never returns to 0), so nothing is left that could still write a hold row or call the runner. */
 const jobsIdle = (h) => h.campSuitePending === 0 && h.runningSuites.size === 0 && h.suiteJobInFlight.size === 0;
 /** Routes until the router's reads, prechecks and suite jobs have all landed (no sleep): a pass that starts nothing new ends it. */
-/** Rows hold until a test expires them: pin every retryAt out of reach so the real 5 minute window never decides a run, however long a stall lasts. */
-const pinRows = (f) => {
-  if (f.expired) return; // a test expired rows on purpose; they must stay due until it pins or re-expires them
-  for (const p of Object.keys(f.hive.gateHolds.snapshot())) f.hive.gateHolds.get(p).retryAt = Number.MAX_SAFE_INTEGER;
-  for (const r of headRows(f)) r.retryAt = Number.MAX_SAFE_INTEGER;
-};
 const quiet = async (f) => {
   for (let i = 0; i < 20; i += 1) {
     await f.hive.routeSettled();
-    pinRows(f);
     await waitFor(() => jobsIdle(f.hive));
     await Promise.all([...f.hive.suiteLaneLanding.values()]);
     await waitFor(() => jobsIdle(f.hive));
     const n = f.calls.n;
     await f.hive.routeSettled();
     f.hive.flushWritesSync();
+    assert.ok(clock.reads < GATE_HOLD_RETRY_MS, 'clock reads alone can never make a held row due');
     if (f.calls.n === n && jobsIdle(f.hive)) return;
   }
   assert.fail('routing never went quiet');
@@ -114,7 +137,7 @@ const quiet = async (f) => {
 const settle = async (f, n) => { await quiet(f); assert.ok(f.calls.n >= n, 'runner called'); };
 
 const headRows = (f) => [...f.hive.gateHolds.heads.values()];
-const expireHeads = (f) => { f.expired = true; f.dueNow(f.hive); for (const r of headRows(f)) r.retryAt = 0; };
+const expireHeads = (f) => { f.dueNow(f.hive); for (const r of headRows(f)) r.retryAt = 0; };
 const TIMEOUT = () => { throw new Error('Camp suite timed out after 1000 ms'); };
 
 test('first run could-not-verify records a head row keyed on the rebased head and holds file a', async (t) => {
@@ -136,7 +159,8 @@ test("two outbox files one head runs the suite once and holds b with a's reason"
   assert.equal(f.calls.n, 1, 'one suite run for two files');
   const rows = heldFiles(f).map((k) => f.holds()[k]);
   assert.ok(rows.every((r) => r.state === 'held' && /timed out/.test(r.reason)));
-  assert.equal(rows[0].retryAt, rows[1].retryAt, 'B keeps the head row retryAt');
+  assert.equal(rows[0].retryAt, headRows(f)[0].retryAt, 'A keeps the head row retryAt');
+  assert.equal(rows[1].retryAt, headRows(f)[0].retryAt, 'B keeps the head row retryAt');
   assert.equal(rows[0].headKey, rows[1].headKey);
   await quiet(f);
   assert.equal(f.calls.n, 1);

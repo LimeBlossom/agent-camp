@@ -325,6 +325,7 @@ test('bundled vaultLine and spawnQueueLine are concise pointers, with detailed h
     `bundled vaultLine should be a concise pointer (<= 160 chars), got ${vaultPromptLine.length}: "${vaultPromptLine}"`
   );
   assert.match(vaultPromptLine, /PROTOCOL\.md/, 'vaultLine in prompt must point to PROTOCOL.md');
+  assert.match(vaultPromptLine, /on the card/, 'vaultLine sends knowledge to the card, which the harness hands to the keeper');
   assert.doesNotMatch(
     vaultPromptLine,
     /<UTC yyyymmddThhmmssZ>/,

@@ -20,8 +20,25 @@ const git = (cwd, ...args) => {
   return r.stdout.trim();
 };
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/**
+ * 'pending' when p has not settled by the next macrotask. A hold's then-chain runs on microtasks, which all run before
+ * setImmediate, so this answers from the hold's state, not from how long a loaded machine takes to act on it.
+ */
+const pending = (p) => Promise.race([Promise.resolve(p).then(() => 'settled', () => 'settled'), new Promise((r) => setImmediate(r)).then(() => 'pending')]);
 
+/** The base commit and one commit per branch in one git fast-import, then one checkout of master: 3 spawns a floor. */
+function buildRepo(repo, branches) {
+  git(repo, 'init', '-q', '-b', 'master');
+  const when = `${Math.floor(Date.now() / 1000)} +0000`;
+  const data = (text) => `data ${Buffer.byteLength(text)}\n${text}\n`;
+  const commit = (ref, from, file, text) =>
+    `commit ${ref}\ncommitter Test <test@example.com> ${when}\n${data(text.trim())}${from ? `from ${from}\n` : ''}M 100644 inline ${file}\n${data(text)}`;
+  let stream = commit('refs/heads/master', '', 'base.txt', 'base\n');
+  for (const b of branches) stream += commit(`refs/heads/${b}`, 'refs/heads/master', `${b.replace('/', '-')}.txt`, b + '\n');
+  const r = spawnSync('git', ['-C', repo, 'fast-import', '--quiet'], { input: stream, encoding: 'utf8' });
+  if (r.status !== 0) throw new Error(`git fast-import failed: ${r.stderr || r.stdout}`);
+  git(repo, 'reset', '-q', '--hard', 'master');
+}
 
 /** A manual clock for hive.landingTimers: armed bounds fire only when advance() passes their deadline. */
 function manualTimers() {
@@ -67,13 +84,7 @@ function floor(t, branches, opts = {}) {
     const cards = branches.map((b) => ({ id: cardOf(b), title: b, status: 'doing', assignee: 'w1', branch: b }));
     fs.writeFileSync(path.join(home, 'hive', 'tasks.json'), JSON.stringify({ tasks: [...cards, ...(opts.cards ?? [])] }));
     fs.mkdirSync(repo);
-    git(repo, 'init', '-q', '-b', 'master');
-    fs.writeFileSync(path.join(repo, 'base.txt'), 'base\n'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'base');
-    for (const b of branches) {
-      git(repo, 'checkout', '-q', '-b', b, 'master');
-      fs.writeFileSync(path.join(repo, `${b.replace('/', '-')}.txt`), b + '\n'); git(repo, 'add', '.'); git(repo, 'commit', '-qm', b);
-    }
-    git(repo, 'checkout', '-q', 'master');
+    buildRepo(repo, branches);
   }
   const hive = new HiveManager(() => home);
   hive.setFfMergeDeps({ repos: { Camp: repo, GT: repo } });
@@ -145,6 +156,10 @@ function floor(t, branches, opts = {}) {
     },
     seq(b) { return hive.campSuiteSeqByBranch.get(`${repo}\0master\0${b}`); },
     expect(b, lane = 'camp') { return hive.gtBatchExpect.get(`${lane}\0${repo}\0${b}`); },
+    /** The lane's landing hold: 'pending' while a merge, a saved-green merge or a review hold keeps the next job out. */
+    laneHeld(gt = false) { return pending(hive.suiteLaneLanding.get(gt)); },
+    /** The suite jobs under test in the lane, with their landings ('settled' when there are none). */
+    inFlight(gt = false) { return pending(Promise.all([...(hive.suiteJobInFlight.get(gt) ?? [])].map((j) => j.done))); },
     missed(kind = 'camp-batch-verdict-missed') { return logs.filter((e) => e.kind === kind).map((e) => `${e.branch}:${e.reason}`); },
     restart() { return floor(t, branches, { ...opts, home }); }
   };
@@ -274,4 +289,4 @@ const case8 = (outcome, kept) => async (t) => {
   assert.equal(!!f.expect('w/b'), kept);
 };
 
-module.exports = { HiveManager, git, sleep, until, manualTimers, cardOf, floor, greenInReview, batchOfThree, reviewHeld, case1, savedGreenReplay, case2, case3, case4, case5, aThenD, case6, case7, case8 };
+module.exports = { HiveManager, git, pending, until, manualTimers, cardOf, floor, greenInReview, batchOfThree, reviewHeld, case1, savedGreenReplay, case2, case3, case4, case5, aThenD, case6, case7, case8 };

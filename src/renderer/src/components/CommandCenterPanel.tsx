@@ -9,6 +9,7 @@ import { MessageQueueComposer } from './MessageQueueComposer';
 import { TasksKanban } from './TasksKanban';
 import { AskMeTab, parse as parseTasks } from './AskMeTab';
 import { ResultsTab } from './ResultsTab';
+import { OpportunitiesTab } from './OpportunitiesTab';
 import { unseenResultCount } from '@shared/resultsFeed';
 import { BacklogTab } from './BacklogTab';
 import { TriggersTab } from './triggers/TriggersTab';
@@ -64,7 +65,7 @@ import { bossHeadless, sdkAgentView } from '../../../shared/sdkAgentView';
 // whole surface lives in ./triggers (see src/shared/triggers.ts for the contract).
 const FEEDBACK_BADGE_POLL_MS = 5000;
 
-type CCTab = 'feedback' | 'terminal' | 'floor' | 'tasks' | 'human' | 'results' | 'backlog' | 'triggers' | 'trigger-history'
+type CCTab = 'feedback' | 'terminal' | 'floor' | 'tasks' | 'human' | 'opportunities' | 'results' | 'backlog' | 'triggers' | 'trigger-history'
   | 'memory' | 'graph' | 'activity' | 'skills' | 'workers';
 
 /** Fallback denominator for the per-agent token meter when no floor token budget
@@ -88,6 +89,7 @@ const TABS: { key: CCTab; labelKey: string; icon: Parameters<typeof Icon>[0]['na
   { key: 'floor', labelKey: 'commandCenter.tabs.floor', icon: 'mcp' },
   { key: 'tasks', labelKey: 'commandCenter.tabs.tasks', icon: 'check' },
   { key: 'human', labelKey: 'commandCenter.tabs.human', icon: 'bell' },
+  { key: 'opportunities', labelKey: 'commandCenter.tabs.opportunities', icon: 'clock' },
   { key: 'results', labelKey: 'commandCenter.tabs.results', icon: 'ledger' },
   { key: 'feedback', labelKey: 'commandCenter.tabs.feedback', icon: 'info' },
   { key: 'backlog', labelKey: 'commandCenter.tabs.backlog', icon: 'folder' },
@@ -137,6 +139,15 @@ export function CommandCenterPanel({ agent, fullscreen = false }: { agent: Agent
     const timer = window.setInterval(poll, FEEDBACK_BADGE_POLL_MS);
     return () => window.clearInterval(timer);
   }, [tab]);
+  // Open opportunities at risk or late, for the tab badge.
+  const [riskyOpportunities, setRiskyOpportunities] = useState(0);
+  useEffect(() => {
+    // An unreadable file keeps the last count: a badge that clears would read as nothing at risk.
+    const poll = () => { void window.cth.hiveOpportunities().then((r) => { if (r.views) setRiskyOpportunities(r.views.filter((v) => v.phase === 'open' && v.risk !== 'onTrack').length); }).catch(() => undefined); };
+    poll();
+    const timer = window.setInterval(poll, FEEDBACK_BADGE_POLL_MS);
+    return () => window.clearInterval(timer);
+  }, []);
   const visibleTabs = TABS.filter((t) => t.key !== 'trigger-history' || showHistory);
 
   // External tab requests (the office task board → 'tasks', the boss-room
@@ -337,6 +348,9 @@ export function CommandCenterPanel({ agent, fullscreen = false }: { agent: Agent
             }}
           >
             <Icon name={tabDef.icon} /> {t(tabDef.labelKey)}
+            {tabDef.key === 'opportunities' && riskyOpportunities > 0 && (
+              <span data-testid="opportunities-badge" style={{ background: 'var(--cth-coral)', color: 'var(--cth-on-accent)', fontSize: 11, padding: '0 5px', minWidth: 14, textAlign: 'center' }}>{riskyOpportunities}</span>
+            )}
             {tabDef.key === 'results' && unseenResults > 0 && tab !== 'results' && (
               <span data-testid="results-badge" style={{ background: 'var(--cth-coral)', color: 'var(--cth-on-accent)', fontSize: 11, padding: '0 5px', minWidth: 14, textAlign: 'center' }}>{unseenResults}</span>
             )}
@@ -382,6 +396,7 @@ export function CommandCenterPanel({ agent, fullscreen = false }: { agent: Agent
         {tab === 'floor' && <FloorTab seed={dispatchSeed} />}
         {tab === 'tasks' && <TasksKanban />}
         {tab === 'human' && <AskMeTab />}
+        {tab === 'opportunities' && <OpportunitiesTab />}
         {tab === 'results' && <ResultsTab />}
         {tab === 'feedback' && <FeedbackPanel />}
         {tab === 'backlog' && <BacklogTab />}

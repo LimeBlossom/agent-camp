@@ -15,7 +15,7 @@ const { cardWalkFields, resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
 const NOW = Date.parse('2026-12-04T12:00:00Z');
 const FABLE = { provider: 'claude', model: 'claude-fable-5-2' };
 const OPUS = { provider: 'claude', model: 'claude-opus-5-5' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const HAIKU = { provider: 'claude', model: 'claude-haiku-5-5' };
 const LISTS = { top: [FABLE], strong: [OPUS], medium: [SONNET], light: [HAIKU] };
 const cand = (e) => ({ engine: e.model, label: `${e.provider}/${e.model}` });
@@ -31,7 +31,7 @@ const cardNoDifficulty = (escalation) => ({
 });
 
 test('a card with no difficulty and a send-back escalation walks the escalation tier first', () => {
-  const card = cardNoDifficulty({ reason: 'wrong approach twice', source: 'send-back', tier: 'strong', from: 'claude-sonnet-5-5', step: 1 });
+  const card = cardNoDifficulty({ reason: 'wrong approach twice', source: 'send-back', tier: 'strong', from: 'claude-sonnet-5-6', step: 1 });
   const fields = cardWalkFields(card);
   assert.equal(fields.difficulty, undefined, 'the card carries no difficulty');
   assert.equal(fields.escalation?.tier, 'strong', 'the escalation survives cardWalkFields at any difficulty');

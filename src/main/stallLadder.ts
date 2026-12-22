@@ -1,3 +1,4 @@
+import { readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { handedOffCard } from '../shared/settleHandoff';
 import type { NoProgressWatch } from './quotaWatch';
 import { joinNote } from './taskPatch';
@@ -107,6 +108,15 @@ export function stallGate<P>(o: { pending: P | null; isBoss: boolean; live: bool
   const ladderPending = quiet ? null : o.pending;
   const idleFirst = usesIdleWindow({ watched: ladderPending !== null, isBoss: o.isBoss, live: o.live, atRest, nudgedKey: o.nudgedKey, pendingKey: o.pendingKey });
   return { quiet, ladderPending, idleFirst };
+}
+
+/** While the session's own card is open, the nudge may name only that card (one card per session) and a restart resumes
+ *  it, so the agent's other cards are not this session's stall: they drop from the ladder's work. `nameable` is what the
+ *  nudge may name among `open`; empty (its card is finished) or all of `open` (untracked, resident) leaves `pending` alone. */
+export function ladderWorkForSession<P extends { taskIds: string[]; messageIds: string[] }>(pending: P | null, o: { open: readonly string[]; nameable: readonly string[] }): P | null {
+  if (!pending || !o.nameable.length || o.nameable.length >= o.open.length) return pending;
+  const taskIds = pending.taskIds.filter((id) => o.nameable.includes(id));
+  return taskIds.length || pending.messageIds.length ? { ...pending, taskIds } : null;
 }
 
 interface TodoCard { id?: unknown; status?: unknown; assignee?: unknown; startedAt?: unknown; backloggedAt?: unknown; handedOff?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown; workerWait?: unknown }
@@ -429,4 +439,101 @@ export function createStallActs<T>(agentId: string, deps: StallActDeps<T>): Stal
     release: (ids) => deps.release(agentId, ids),
     escalate: (reason, work) => deps.escalate(agentId, reason, work)
   };
+}
+
+/** How long an agent may stay quiet-waiting on an unchanged card set before the Boss is asked again. */
+export const QUIET_HELD_ESCALATE_MS = 60 * 60_000;
+
+/** One agent's quiet-wait record: the card set it waits on, when Camp first saw it quiet, and whether the escalation went out. */
+export interface QuietHold { key: string; since: number; escalated: boolean }
+
+/** The quiet-wait decision for one beat. `first` is the one-time notice (the set is new), `escalate` is the second
+ *  notice once the same set has stayed quiet past QUIET_HELD_ESCALATE_MS. The returned record replaces the stored one. */
+export function quietHoldStep(rec: QuietHold | undefined, key: string, now: number, escalateMs = QUIET_HELD_ESCALATE_MS): { rec: QuietHold; first: boolean; escalate: boolean; heldMs: number } {
+  if (!rec || rec.key !== key) return { rec: { key, since: now, escalated: false }, first: true, escalate: false, heldMs: 0 };
+  const heldMs = now - rec.since;
+  const escalate = !rec.escalated && heldMs >= escalateMs;
+  return { rec, first: false, escalate, heldMs };
+}
+
+/** The record after the escalation request went out; the caller commits it only once the send is ok. */
+export function quietHoldEscalated(rec: QuietHold): QuietHold { return { ...rec, escalated: true }; }
+
+/** The file the quiet holds persist in, under the hive root, so a restart keeps `since` and `escalated`. */
+export const QUIET_HOLDS_FILE = 'quiet-holds.json';
+
+/** Drop holds whose agent was not visited this beat (left the roster, card closed or declined). True when any went. */
+export function sweepQuietHolds(holds: Map<string, QuietHold>, visited: ReadonlySet<string>): boolean {
+  let changed = false;
+  for (const id of [...holds.keys()]) if (!visited.has(id)) { holds.delete(id); changed = true; }
+  return changed;
+}
+
+/** Load the holds; a missing, corrupt or wrong-shaped file gives an empty map, and bad entries are dropped. */
+export function readQuietHolds(path: string): Map<string, QuietHold> {
+  const out = new Map<string, QuietHold>();
+  try {
+    const raw = JSON.parse(readFileSync(path, 'utf8')) as unknown;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+    for (const [id, v] of Object.entries(raw as Record<string, unknown>)) {
+      const r = v as Partial<QuietHold> | null;
+      if (r && typeof r === 'object' && typeof r.key === 'string' && typeof r.since === 'number' && Number.isFinite(r.since) && typeof r.escalated === 'boolean') out.set(id, { key: r.key, since: r.since, escalated: r.escalated });
+    }
+  } catch { /* a missing or corrupt file means no holds */ }
+  return out;
+}
+
+/** Write the holds atomically (temp file, then rename); never throws, a failed write leaves the old file whole. */
+export function writeQuietHolds(path: string, holds: ReadonlyMap<string, QuietHold>, fsOverride: { renameSync?: typeof renameSync } = {}): void {
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(Object.fromEntries(holds)));
+    (fsOverride.renameSync ?? renameSync)(tmp, path);
+  } catch { /* side work: the next beat writes again */ }
+}
+
+/** The request mail's body: the cards and how long they have been held. */
+export function quietHeldBody(name: string, id: string, cards: readonly string[], heldMs: number): string {
+  const mins = Math.round(heldMs / 60_000);
+  return `${name} (${id}) has held ${cards.join(', ') || 'its mail'} for ${mins} min with no work, and Camp no longer nudges it. It is out of the pool while it holds them. Decide: park each card (waitingOn), reassign it, or release it.`;
+}
+
+/** Everything one agent's quiet beat touches, so the beat runs the same code under test as in Camp. */
+export interface QuietBeatDeps {
+  holds: Map<string, QuietHold>;
+  agentId: string; name: string; waitKey: string; now: number;
+  taskIds: string[]; messageIds: string[];
+  /** Card ids of this agent's pending cards that are in doing. */
+  doingIds: string[];
+  appendLog: (row: Record<string, unknown>) => void;
+  send: (msg: Record<string, unknown>) => void;
+  patchTask: (id: string, patch: Record<string, unknown>) => void;
+  told: Map<string, string>;
+}
+
+/** The park that takes a held doing card out of doing: the Boss owes the next move, so the worker counts as idle. */
+export function quietHoldParkPatch(name: string, heldMs: number, now: number): Record<string, unknown> {
+  return { bossTriage: { at: new Date(now).toISOString(), reason: `${name} held this card ${Math.round(heldMs / 60_000)} min with no work after its stall nudge`, waitingOn: 'boss' } };
+}
+
+/** One quiet beat: the first notice, then past QUIET_HELD_ESCALATE_MS the request to the Boss and the park of the held
+ *  doing cards. The escalated flag commits only after the send succeeds. True when the holds changed. */
+export function runQuietBeat(d: QuietBeatDeps): boolean {
+  const step = quietHoldStep(d.holds.get(d.agentId), d.waitKey, d.now);
+  let dirty = step.first;
+  d.holds.set(d.agentId, step.rec);
+  d.told.set(d.agentId, d.waitKey);
+  if (step.first) {
+    d.appendLog({ kind: 'stall-quiet-waiting', agentId: d.agentId, cards: d.taskIds, messages: d.messageIds });
+    d.send({ to: 'boss', act: 'inform', bossKind: 'nudge-no-work', subject: `${d.name} answered its nudge with no work: its cards wait on something`, body: `${d.name} (${d.agentId}) ran a turn after the stall nudge and changed nothing on ${d.taskIds.join(', ') || 'its mail'}. Camp stops nudging it for these until they change. Tell it to park each card with waitingOn (restart, card or date), hold it with dependsOn or an ask, answer it, or reassign it.`, requires_reply: false });
+  } else if (step.escalate) {
+    d.appendLog({ kind: 'stall-quiet-held', agentId: d.agentId, cards: d.taskIds, heldMs: step.heldMs });
+    try {
+      d.send({ to: 'boss', act: 'request', subject: `${d.name} has held its cards ${Math.round(step.heldMs / 60_000)} min with no work`, body: quietHeldBody(d.name, d.agentId, d.taskIds, step.heldMs), requires_reply: true });
+      d.holds.set(d.agentId, quietHoldEscalated(step.rec));
+      dirty = true;
+      for (const id of d.doingIds) { try { d.patchTask(id, quietHoldParkPatch(d.name, step.heldMs, d.now)); } catch { /* side work: the Boss request already names the card */ } }
+    } catch { /* not committed: the next beat retries the request */ }
+  }
+  return dirty;
 }

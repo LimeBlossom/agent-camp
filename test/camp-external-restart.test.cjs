@@ -111,7 +111,7 @@ function runSuite(args) {
 test('external command exercises isolated process groups, start proof and failure diagnostics', () => {
   const result = runSuite([SUITE_FILE]);
   assert.equal(result.status, 0, result.error?.message ?? result.stderr);
-  assert.match(result.stderr, /Ran 14 tests/);
+  assert.match(result.stderr, /Ran 22 tests/);
 });
 
 // Under load a fixture reap with a 2 s wait(timeout=) raised TimeoutExpired (about 1 run in 3 on a
@@ -131,5 +131,47 @@ const NO_TIMED_REAP = [
 test('the external-restart suite reaps its fixtures without a wall-clock deadline', () => {
   const result = runSuite(['-c', NO_TIMED_REAP]);
   assert.equal(result.status, 0, result.error?.message ?? result.stderr);
-  assert.match(result.stderr, /Ran 14 tests/);
+  assert.match(result.stderr, /Ran 22 tests/);
+});
+
+// Popen returns while the exec is still finishing, and /proc/<pid>/environ reads empty until it is done
+// (1 failed gate run in the field). This replays that window by state, not by timer: the first reads of
+// every environ file come back empty, so a fixture that does not wait for the exec cannot be matched to its image.
+const EMPTY_ENVIRON_READS = 5;
+const ENVIRON_NOT_YET_EXECED = [
+  'import pathlib, runpy',
+  'real = pathlib.Path.read_bytes',
+  'seen = {}',
+  'def read_bytes(self):',
+  '    if self.name == "environ" and self.parent.parent == pathlib.Path("/proc"):',
+  '        seen[self] = seen.get(self, 0) + 1',
+  `        if seen[self] <= ${EMPTY_ENVIRON_READS}: return b""`,
+  '    return real(self)',
+  'pathlib.Path.read_bytes = read_bytes',
+  `runpy.run_path(${JSON.stringify(SUITE_FILE)}, run_name="__main__")`
+].join('\n');
+
+test('the external-restart suite waits for the fixture exec before it reads environ', () => {
+  const result = runSuite(['-c', ENVIRON_NOT_YET_EXECED]);
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+  assert.match(result.stderr, /Ran 22 tests/);
+});
+
+test('Camp starts its crash guard outside its own scope and hears when the guard fails', async t => {
+  const { startCrashGuard } = loadTs('src/main/campCrashGuard.ts');
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'crash-guard-'));
+  const bin = path.join(home, 'bin');
+  fs.mkdirSync(bin);
+  fs.writeFileSync(path.join(bin, 'systemd-run'), `#!/bin/sh\nprintf '%s\\n' "$@" > '${home}/argv'\nexit 2\n`, { mode: 0o755 });
+  const log = path.join(home, 'log.jsonl');
+  fs.writeFileSync(log, 'x'.repeat(37));
+  const oldPath = process.env.PATH;
+  process.env.PATH = `${bin}:${oldPath}`;
+  t.after(() => { process.env.PATH = oldPath; rmTree(home); });
+  const alive = setInterval(() => {}, 1000); // the guard is unref'd, so it does not hold this process open
+  t.after(() => clearInterval(alive));
+  const reason = await new Promise(resolve => startCrashGuard({ pid: 4242, log, installDir: home, script: '/repo/camp-restart', onFailure: resolve }));
+  assert.match(reason, /camp-restart ended \(2\)/);
+  assert.deepEqual(fs.readFileSync(path.join(home, 'argv'), 'utf8').trim().split('\n'),
+    ['--user', '--scope', '--collect', '--slice=camp-ui.slice', '-q', '/repo/camp-restart', '--after-crash', '4242', '37']);
 });

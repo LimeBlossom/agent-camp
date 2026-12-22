@@ -13,29 +13,42 @@ const { migrateModel, isCatalogModel, isRetiredModel, resolveNamedModel } = load
 const ids = (c) => c.providers.antigravity.map((m) => m.id);
 const label = (c, id) => c.providers.antigravity.find((m) => m.id === id)?.label;
 
-test('Carbon variants and Orchestrator Carbon carry the CLI ids and labels', () => {
+test('Carbon models are retired from the list; Orchestrator Carbon stays', () => {
   assert.equal(label(catalog, 'gemini-pro-orchestrator'), 'Orchestrator (Carbon)');
-  assert.equal(label(catalog, 'Gemini 4 Carbon (High)'), 'Gemini 4 Carbon · High');
-  assert.equal(label(catalog, 'Gemini 4 Carbon (Medium)'), 'Gemini 4 Carbon · Med');
-  assert.equal(label(catalog, 'Gemini 4 Carbon (Low)'), 'Gemini 4 Carbon · Low');
+  for (const id of ['Gemini 4 Carbon (High)', 'Gemini 4 Carbon (Medium)', 'Gemini 4 Carbon (Low)']) {
+    assert.ok(!ids(catalog).includes(id), id);
+  }
 });
 
-test('Orchestrator Argon uses the live CLI id, and the old id is retired to it', () => {
-  assert.equal(label(catalog, 'gemini-pro-orchestrator-argon'), 'Orchestrator (Argon)');
+test('Orchestrator Argon is retired to Orchestrator Neon, and so is the g1-pro id', () => {
+  assert.ok(!ids(catalog).includes('gemini-pro-orchestrator-argon'));
   assert.ok(!ids(catalog).includes('gemini-pro-orchestrator-g1-pro'));
   assert.ok(isRetiredModel('antigravity', 'gemini-pro-orchestrator-g1-pro'));
-  assert.equal(migrateModel('antigravity', 'gemini-pro-orchestrator-g1-pro'), 'gemini-pro-orchestrator-argon');
-  assert.equal(resolveNamedModel('antigravity', 'gemini-pro-orchestrator-g1-pro').model, 'gemini-pro-orchestrator-argon');
-  assert.ok(isCatalogModel('antigravity', 'gemini-pro-orchestrator-argon'));
+  assert.ok(isRetiredModel('antigravity', 'gemini-pro-orchestrator-argon'));
+  assert.equal(migrateModel('antigravity', 'gemini-pro-orchestrator-g1-pro'), 'gemini-pro-orchestrator-neon');
+  assert.equal(resolveNamedModel('antigravity', 'gemini-pro-orchestrator-g1-pro').model, 'gemini-pro-orchestrator-neon');
+  assert.equal(migrateModel('antigravity', 'gemini-pro-orchestrator-argon'), 'gemini-pro-orchestrator-neon');
+  assert.ok(isCatalogModel('antigravity', 'gemini-pro-orchestrator-neon'));
 });
 
 test('the orchestrators stay; direct Argon and Flash entries are retired (card 2255)', () => {
-  for (const id of ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator-argon']) assert.ok(ids(catalog).includes(id), id);
+  for (const id of ['gemini-pro-orchestrator-neon', 'gemini-pro-orchestrator']) assert.ok(ids(catalog).includes(id), id);
   for (const id of ['Gemini 4 Argon (High)', 'Gemini 4 Argon (Medium)', 'Gemini 4 Argon (Low)',
     'Gemini 3.8 Flash (High)', 'Gemini 3.8 Flash (Medium)', 'Gemini 3.8 Flash (Low)'])
     assert.ok(!ids(catalog).includes(id), id);
 });
 
-test('the published catalog carries the same Antigravity list', () => {
-  assert.deepEqual(published.providers.antigravity, catalog.providers.antigravity);
+test('the Helium models are listed as unverified, with a speciality saying so', () => {
+  for (const [id, text] of [['gemini-helium-low', 'Low'], ['gemini-helium-medium', 'Med'], ['gemini-helium-high', 'High'], ['gemini-helium-xhigh', 'xHigh']]) {
+    assert.equal(label(catalog, id), `Gemini Helium · ${text}`, id);
+  }
+  assert.match(catalog.speciality['gemini-helium'].strengths, /no in-house findings yet/);
+});
+
+test('no retired-map target is itself a retired ID', () => {
+  for (const [provider, map] of Object.entries(catalog.retired)) {
+    for (const [from, to] of Object.entries(map)) {
+      assert.ok(!isRetiredModel(provider, to), `${provider} ${from} -> ${to} is retired`);
+    }
+  }
 });

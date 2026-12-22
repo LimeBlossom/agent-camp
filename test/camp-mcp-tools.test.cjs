@@ -841,6 +841,7 @@ test('mergeBranch pushes the target to its upstream and keeps the merge when the
 test('CAMP_MCP_TOOLS exposes every tool with correct schemas', () => {
   const toolNames = CAMP_MCP_TOOLS.map((t) => t.name).sort();
   const expectedTools = [
+    'save_opportunity',
     'ask_lime',
     'ask_human',
     'create_card',

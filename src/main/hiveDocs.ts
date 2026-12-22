@@ -44,6 +44,8 @@ export function renderCommandsMd(): string {
     '- **slash** commands act ONLY on your own session — you CANNOT run them on another agent\'s terminal.',
     '- **cli** commands run in your shell (Bash) and can target the fleet, spawn, or query.',
     '',
+    'Bug origins (which agent, model and step kind wrote the bugs that cost fix cards, with the fix spend): run `node scripts/bug-origin-report.cjs <hive-root>` in the Camp repo. Read-only.',
+    '',
     'To MONITOR the other agents in this hive, read `fleet.json` in the hive root (live per-agent tokens, cost, status, last tool, breaker level, inbox backlog) plus `registry.json` — `claude agents` does NOT list your hive siblings. Use `claude -p "..." --output-format json` for a one-off headless query.',
     ''
   ];
@@ -89,6 +91,8 @@ finding) ALSO goes into \`vault-inbox/\` as one new markdown file named
 \`<UTC yyyymmddThhmmssZ>-<your-id>-<slug>.md\`, shaped as \`vault-inbox/README.md\`
 shows. File it when you learn it; do not check whether the vault already has it. The vault keeper
 drains the folder, sorts new from known and writes the vault. Never edit or move another entry. Open to-dos stay on cards.
+When a card that merged work closes, the harness hands that card to the vault keeper as its last stage: the whole
+card, one card at a time, and the keeper's verdict lands on the card. Put rulings, lessons and research on the card; file here only what no card holds.
 
 ## Sending a message
 For a single send with a correlated result, run \`hive-send <recipient> <act> <subject> <body>\`. It waits for \`outbox/.receipts/<id>.json\`; outcomes are delivered, refused, or timeout. A timeout is ambiguous: check that id in \`log.jsonl\` before retrying. A \`message\` row with the same id and recipient in \`delivered\` confirms delivery; a \`drop\` row explains a refusal. The router may already have consumed the outbox file, so its absence is not a send result. Before documenting a failed send in memory, run \`hive-send --check-memory <path-to-memory.md>\`; it flags matching delivered log rows and prints the row.
@@ -406,6 +410,10 @@ human rather than retry. Route work to an agent already on the floor first eithe
 // Stamp the origin from the hook process's inherited environment.
 export const STAMP_POOL_LAUNCH = `payload.pool_launch_id = payload.hook_event_name === 'SessionStart' ? process.env.${POOL_LAUNCH_ENV} : undefined;`;
 
+// Fail-open guard shared by the four shims. Production: exit empty after 5 s of silence. HIVE_HOOK_SHIM_WAIT_MS=0 removes the timer
+// so the shim ends only on the server's verdict (reply, close or socket error); any other number replaces the 5 s.
+export const HOOK_SHIM_FAIL_OPEN_JS = `if (process.env.HIVE_HOOK_SHIM_WAIT_MS !== '0') setTimeout(() => process.exit(0), Number(process.env.HIVE_HOOK_SHIM_WAIT_MS) || 5000).unref();`;
+
 export const HOOK_SHIM = `#!/usr/bin/env node
 'use strict';
 const net = require('net');
@@ -450,7 +458,7 @@ process.stdin.on('end', () => {
     if (resp) process.stdout.write(resp);
     process.exit(0);
   });
-  setTimeout(() => process.exit(0), 5000).unref();
+  ${HOOK_SHIM_FAIL_OPEN_JS}
 });
 `;
 
@@ -525,7 +533,7 @@ process.stdin.on('end', () => {
     process.exit(0);
   };
   campRequest(net, sock, payload, (r) => { resp = r; done(); });
-  setTimeout(() => process.exit(0), 5000).unref();
+  ${HOOK_SHIM_FAIL_OPEN_JS}
 });
 `;
 
@@ -877,7 +885,7 @@ process.stdin.on('end', () => {
     process.exit(0);
   };
   campRequest(net, sock, payload, (r) => { resp = r; done(); });
-  setTimeout(() => process.exit(0), 5000).unref();
+  ${HOOK_SHIM_FAIL_OPEN_JS}
 });
 `;
 
@@ -950,7 +958,7 @@ process.stdin.on('end', () => {
     process.exit(0);
   };
   campRequest(net, sock, payload, (r) => { resp = r; done(); });
-  setTimeout(() => process.exit(0), 5000).unref();
+  ${HOOK_SHIM_FAIL_OPEN_JS}
 });
 `;
 

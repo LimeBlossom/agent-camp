@@ -45,6 +45,7 @@ process.env.TMPDIR = TMP;
 const { guardShellCommand, guardPatch, AGENT_GUARDS } = loadTs('src/main/agentGuard.ts');
 const { buildCore, guardDenialRates, CORE_DENIAL_THRESHOLD, CORE_CAP, CORE_RATE_WINDOW_DAYS } = loadTs('src/main/contextPack.ts');
 const { VISUAL_CHECK_TIERS } = loadTs('src/shared/workKind.ts');
+const { MEMORY_GUARD_ID, MEMORY_GUARD_PROMPT_LINE, MEMORY_READ_COMMANDS, memoryCommandRefusal } = loadTs('src/main/memoryGuard.ts');
 
 const ctx = (over = {}) => ({ cwd: SCRATCH, home: HOME, env: {}, deleteRoots: [SCRATCH, TMP], pushRepos: [path.join(HOME, '.claude')], isBoss: false, ...over });
 const DAY = 86_400_000;
@@ -144,4 +145,30 @@ test('the core stays under CORE_CAP even with every guard firing', () => {
   for (const word of ['inform', 'patch_my_card', 'finish_card', 'memory.md', 'hive-ack']) {
     assert.ok(core.includes(word), `the capped core still carries protocol essential "${word}"`);
   }
+});
+
+test('the memory.md guard joins the core when its denial rate clears the threshold', () => {
+  assert.equal(MEMORY_GUARD_ID, 'memory-inplace');
+  const n = Math.ceil(CORE_DENIAL_THRESHOLD * CORE_RATE_WINDOW_DAYS);
+  const entry = (guard) => ({ kind: 'guard-deny', ts: NOW - DAY, guard, reason: 'Denied by Camp: a shell command naming memory.md may only read it' });
+  const logged = (k, guard) => Array.from({ length: k }, () => entry(guard));
+  const at = guardDenialRates(logged(n, MEMORY_GUARD_ID), NOW);
+  assert.ok(at[MEMORY_GUARD_ID] >= CORE_DENIAL_THRESHOLD, JSON.stringify(at));
+  assert.ok(buildCore({ rates: at }).includes(MEMORY_GUARD_PROMPT_LINE), 'at the threshold the core carries the line');
+  const under = guardDenialRates(logged(n - 1, MEMORY_GUARD_ID), NOW);
+  assert.ok(!buildCore({ rates: under }).includes(MEMORY_GUARD_PROMPT_LINE), 'under the threshold it does not');
+  const legacy = guardDenialRates(logged(n, undefined), NOW);
+  assert.ok(legacy[MEMORY_GUARD_ID] >= CORE_DENIAL_THRESHOLD, 'an entry with no guard field is attributed from its reason text');
+});
+
+test('the memory.md promptLine is one line under 300 chars and names every reader the guard allows and the tools that work', () => {
+  assert.ok(!MEMORY_GUARD_PROMPT_LINE.includes('\n'));
+  assert.ok(MEMORY_GUARD_PROMPT_LINE.length < 300, String(MEMORY_GUARD_PROMPT_LINE.length));
+  for (const c of MEMORY_READ_COMMANDS) {
+    assert.match(MEMORY_GUARD_PROMPT_LINE, new RegExp('(^|[^\\w-])' + c + '($|[^\\w-])'), c);
+    const sample = c === 'sed' ? 'sed -n p memory.md' : c === 'jq' ? 'jq . memory.md' : c + ' memory.md';
+    assert.equal(memoryCommandRefusal(sample), null, 'the guard allows: ' + sample);
+  }
+  for (const w of ['Edit/Write', 'echo/printf >>', 'hive-archive --move']) assert.ok(MEMORY_GUARD_PROMPT_LINE.includes(w), w);
+  assert.ok(memoryCommandRefusal('cat memory.md && python3 fix.py'), 'a chained non-read is refused');
 });

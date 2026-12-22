@@ -14,7 +14,7 @@ const rmTree = require('../test-support/rm-tree.cjs');
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 
 const {
-  UnityBroker, unityShutdownStarted, UNITY_HUNG_AFTER_WORK_MINUTES_DEFAULT, UNITY_STALL_MINUTES_DEFAULT
+  UnityBroker, unityShutdownStarted, unityCleanBatchmodeExit, UNITY_HUNG_AFTER_WORK_MINUTES_DEFAULT, UNITY_STALL_MINUTES_DEFAULT
 } = loadTs('src/main/unityBroker.ts');
 const LINUX = { skip: process.platform !== 'linux' };
 
@@ -31,6 +31,10 @@ const SHUTDOWN_TAIL = [
   'Memory Statistics:',
   '##utp:{"type":"MemoryLeaks","version":2,"phase":"Immediate","time":1796657327688,"processId":2}'
 ].join('\n');
+// Card 563: the tail of webgl-release-475's unity.log, which logged a clean exit and then lingered.
+const CLEAN_EXIT_TAIL = ['Build Finished, Result: Success.', SHUTDOWN_TAIL, 'Exiting batchmode successfully now!'].join('\n');
+const FAILED_BUILD_TAIL = ['Build Finished, Result: Failure.', SHUTDOWN_TAIL, 'Exiting batchmode successfully now!'].join('\n');
+const NONZERO_EXIT_TAIL = [SHUTDOWN_TAIL, 'Exiting batchmode successfully now!', 'Application will exit with return code 2'].join('\n');
 const MID_RUN_TAIL = [
   'Start importing Assets/_Project/Materials/UIElements/FishRT.renderTexture using Guid(4baa3e36998444340acf911536a43805)',
   'Asset Pipeline Refresh (id=a0f36c1561cf3eadc9aeef53fef97231): Total: 0.078 seconds',
@@ -87,6 +91,9 @@ function runRig(t, unityScript, extra = {}) {
   return { run, notes, logs };
 }
 
+// Same as below, but Unity's log also carries the lines of a clean batchmode exit (or a failed build) before it spins.
+const spinsAfter = (lines) => WRITES_THEN_SPINS.replace("'Input System module state", "'" + lines + "Input System module state");
+
 // Writes its frames, logs Unity's shutdown, records its pid, then spins at full CPU without another log line.
 const WRITES_THEN_SPINS = [
   '#!/bin/sh',
@@ -105,6 +112,14 @@ test('unityShutdownStarted: true for a log that reached Unity\'s shutdown, false
   assert.equal(unityShutdownStarted(MID_RUN_TAIL), false);
   assert.equal(unityShutdownStarted(''), false);
   assert.equal(unityShutdownStarted('Debug.Log: Cleanup mono happens later\n'), false, 'only the line Unity writes itself counts');
+});
+
+test('unityCleanBatchmodeExit: needs the success exit line and no failed build or nonzero exit', () => {
+  assert.equal(unityCleanBatchmodeExit(CLEAN_EXIT_TAIL), true);
+  assert.equal(unityCleanBatchmodeExit(SHUTDOWN_TAIL), false, 'shutdown with no success line');
+  assert.equal(unityCleanBatchmodeExit(FAILED_BUILD_TAIL), false);
+  assert.equal(unityCleanBatchmodeExit(NONZERO_EXIT_TAIL), false);
+  assert.equal(unityCleanBatchmodeExit(''), false);
 });
 
 test('the hung-after-work window defaults to 2 minutes, far below the generic stall window', () => {
@@ -137,6 +152,24 @@ test('the agent is told its output exists, with the results folder, not that the
   assert.doesNotMatch(mail[0].subject, /failed/);
   assert.ok(mail[0].body.includes(resDir), mail[0].body);
   assert.match(mail[0].body, /f0000\.jpg/);
+});
+
+test('a run that logged a clean batchmode exit then lingers is killed but reported ok, with a note', LINUX, async (t) => {
+  const h = runRig(t, spinsAfter('Build Finished, Result: Success.\\n') .replace("Memory Statistics:\\n'", "Memory Statistics:\\nExiting batchmode successfully now!\\n'"));
+  const { out, resDir } = await h.run('lingers-ok');
+  const pid = Number(fs.readFileSync(path.join(resDir, 'frames', '.pid'), 'utf8'));
+  assert.equal(await waitDead(pid), true, 'the lingering process is gone');
+  assert.equal(out.result.ok, true, JSON.stringify(out.result));
+  assert.equal(out.result.outputKept, undefined);
+  assert.match(out.result.reason, /exited batchmode successfully but the process lingered .*killed/);
+  assert.match(h.notes[0].subject, /finished/);
+});
+
+test('a run that logged a failed build then lingers stays failed as hung after work', LINUX, async (t) => {
+  const h = runRig(t, spinsAfter('Build Finished, Result: Failure.\\n').replace("Memory Statistics:\\n'", "Memory Statistics:\\nExiting batchmode successfully now!\\n'"));
+  const { out } = await h.run('lingers-failed');
+  assert.equal(out.result.ok, false);
+  assert.match(out.result.reason, /^hung after work; output kept/);
 });
 
 test('a quiet run that has not logged its shutdown is not killed by the hung-after-work window', LINUX, async (t) => {
@@ -194,7 +227,7 @@ test('a hung run whose card cannot take its result is mailed, and the still-bloc
 });
 
 // Send-back 1, point 2: a run adopted after a Camp restart that logs its shutdown then goes quiet is hung after work too.
-test('an adopted run that logged its shutdown and went quiet is killed as hung after work, output kept', LINUX, async (t) => {
+async function adoptedHungRun(t, logText, args) {
   const { spawn, spawnSync } = require('node:child_process');
   const root = tmp('unity-hung-adopt-');
   t.after(() => rmTree(root));
@@ -205,9 +238,9 @@ test('an adopted run that logged its shutdown and went quiet is killed as hung a
   fs.mkdirSync(path.dirname(running), { recursive: true });
   fs.mkdirSync(resultsDir, { recursive: true });
   fs.mkdirSync(path.join(root, 'proj'), { recursive: true });
-  fs.writeFileSync(running, '{}');
+  fs.writeFileSync(running, JSON.stringify(args ? { args } : {}));
   const log = path.join(resultsDir, 'unity.log');
-  fs.writeFileSync(log, SHUTDOWN_TAIL);
+  fs.writeFileSync(log, logText);
   const old = new Date(Date.now() - 5 * 60_000);
   fs.utimesSync(log, old, old);
   fs.writeFileSync(path.join(resultsDir, 'owner.json'), JSON.stringify({
@@ -233,8 +266,35 @@ test('an adopted run that logged its shutdown and went quiet is killed as hung a
   for (let i = 0; i < 150 && !result(); i++) { await broker.tick(); if (!result()) await new Promise((r) => setTimeout(r, 20)); }
   const res = result();
   assert.ok(res, 'the adopted run has a result');
+  return res;
+}
+
+
+test('an adopted run that logged its shutdown and went quiet is killed as hung after work, output kept', LINUX, async (t) => {
+  const res = await adoptedHungRun(t, SHUTDOWN_TAIL);
   assert.equal(res.ok, false);
   assert.equal(res.adopted, true);
   assert.equal(res.outputKept, true);
+  assert.match(res.reason, /^hung after work; output kept/);
+});
+
+test('an adopted run whose log shows a clean batchmode exit before the hang kill is ok, with a note', LINUX, async (t) => {
+  const res = await adoptedHungRun(t, CLEAN_EXIT_TAIL);
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.adopted, true);
+  assert.equal(res.outputKept, undefined);
+  assert.match(res.reason, /exited batchmode successfully but the process lingered .*killed/);
+});
+
+test('an adopted -runTests run with a clean exit line but no results.xml is failed, not ok', LINUX, async (t) => {
+  const res = await adoptedHungRun(t, CLEAN_EXIT_TAIL, ['-runTests', '-batchmode']);
+  assert.equal(res.ok, false, JSON.stringify(res));
+  assert.match(res.reason, /no results\.xml was written/);
+  assert.match(res.reason, /adopted/);
+});
+
+test('an adopted run whose log shows a failed build before the hang kill stays failed', LINUX, async (t) => {
+  const res = await adoptedHungRun(t, FAILED_BUILD_TAIL);
+  assert.equal(res.ok, false);
   assert.match(res.reason, /^hung after work; output kept/);
 });

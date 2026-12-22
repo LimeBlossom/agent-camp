@@ -5,6 +5,7 @@ require('../test-support/fixture-identity.cjs');
 // Card 2186: a done refused for a missing piece (typed tokens, testsReady, a typechecking worktree) is held by the harness,
 // the worker is mailed only the missing piece, and the done is replayed when the piece lands. One held done per card.
 
+const { handledDones } = require('../test-support/done-mail.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -34,7 +35,7 @@ async function floor(t, card) {
   const outbox = path.join(home, 'hive', 'agents', 'w1', 'outbox');
   const send = (name, msg) => fs.writeFileSync(path.join(outbox, name), JSON.stringify(msg));
   const done = (id, extra = {}) => ({ act: 'done', to: 'boss', subject: id + ' done', body: 'Implemented ' + id, ...extra });
-  const bossDones = () => hive.inbox('god-1').filter((m) => m.from === 'w1' && m.act === 'done');
+  const bossDones = () => handledDones(hive).filter((m) => m.from === 'w1' && m.act === 'done');
   const workerMail = () => hive.inbox('w1');
   return { hive, home, send, done, bossDones, workerMail };
 }
@@ -160,7 +161,7 @@ test('a held done survives a Camp restart and is replayed when its piece lands',
   const restarted = new HiveManager(() => f.home);
   f.send('b-tokens.json', { to: 'harness', act: 'task-patch', body: { id: 'camp-1', tokens: T_SAME } });
   restarted.routeOnce();
-  assert.equal(restarted.inbox('god-1').filter((m) => m.from === 'w1' && m.act === 'done').length, 1, 'the restarted harness replays the held done');
+  assert.equal(handledDones(restarted).filter((m) => m.from === 'w1' && m.act === 'done').length, 1, 'the restarted harness replays the held done');
   assert.equal(restarted.inbox('w1').length, 1, 'the worker is not mailed again');
 });
 

@@ -24,14 +24,35 @@ import { REVIEW_VERDICTS_ACT, findingIdsForCard, mayScoreReviewVerdicts, mergesO
 import { RUN_CREDITS_CARD_ACT, validateCreditsCardRunRequest } from '../shared/creditsCardRun';
 import { RosterStore } from './roster';
 import { lastRosterRow, unarchivedRosterRow } from './rosterRestore';
-import { type StepsCard, onLastStep, stepChange } from '../shared/cardSteps';
+import { type StepsCard, onLastStep, stepAdvanceAgent, stepChange } from '../shared/cardSteps';
 import { agentStamp } from './agentTime';
-import { branchInWorkerNamespace } from './doneCard';
+import { branchInWorkerNamespace, senderWorkerName } from './doneCard';
 import { cardRelationError, editCardRelations } from '../shared/cardRelations';
 import { artifactNeedFor } from './artifactCard';
 import { cleanupMergedWorktree } from './approvedMerge';
 import { dispatcherEditRefusal } from '../shared/bossLane';
 import { hiveScratchRoot } from './workspacePaths';
+import { VAULT_PASS_ACT, nextVaultPass, pendingPassFor, vaultPassBrief, vaultPassForWake, vaultPassRequest, vaultPassWakeReason } from './vaultPass';
+import { mkdirSync, statSync, writeFileSync } from 'node:fs';
+import { approvalSourceOf } from './bossHoldRouting';
+import { projectEntry } from './projects';
+import {
+  VISUAL_VERDICT_ACT,
+  type VisualMergeSource,
+  type VisualVerdict,
+  type VisualVerdictVoidCause,
+  cardNeedsVisualVerdict,
+  commitTimestampMs,
+  hasValidVisualPass,
+  isVisualReviewerRole,
+  noVisualVerdictInstruction,
+  resolveBranchTipSha,
+  sha256File,
+  visualVerdictOf,
+  visualVerdictRequest
+} from './visualVerdict';
+import { keeperOf } from './vaultKeeper';
+import { vaultPassOf } from '../shared/vaultPass';
 import { isBacklogged } from '../shared/backlog';
 import { isNextPriority } from '../shared/taskPriority';
 import { isTier } from '../shared/modelTiers';
@@ -47,6 +68,7 @@ import { unityWaitingCardIds } from './unityBroker';
 import { MAX_CAMP_SUITE_RETRIES, UNPARSEABLE, isAwaitedReceiptId, sentNotesAppend, stamp, type HiveMessage, type HiveTask, type TaskEditOutcome } from './hiveTypes';
 import type { HiveManager } from './hive';
 import { verdictsLanded } from './verdictsReady';
+import { pruneDoneCardBranches } from './mergedBranchPrune';
 
 
 
@@ -198,7 +220,17 @@ export function planTaskEdit(this: HiveManager, sender: string, act: TaskAct, ra
   if (plan.ok && plan.kind === 'patch' && before && before.status !== 'done' && plan.patch.status === 'done'
     && (plan.patch.merge ?? before.merge) !== false) {
     const card = { ...before, ...plan.patch };
-    if (needsLimeApproval(card) && !cardBranchIntegrated(card, this.ffRepoDeps())) plan = { ok: false, id: plan.id, reason: approvalPendingReason(card as unknown as Record<string, unknown>) };
+    const integrated = cardBranchIntegrated(card, this.ffRepoDeps());
+    if (needsLimeApproval(card) && !integrated) plan = { ok: false, id: plan.id, reason: approvalPendingReason(card as unknown as Record<string, unknown>) };
+    if (plan.ok && !integrated) {
+      const rawCard = card as unknown as Record<string, unknown>;
+      const src = approvalSourceOf(rawCard) ?? visualSourceForCard(this.root(), card, undefined, assigneeBranchNames(this, card));
+      if (cardNeedsVisualVerdict(rawCard, src)) {
+        const tip = this.syncVisualVerdictHead(card, src);
+        const pass = hasValidVisualPass(rawCard, tip);
+        if (!pass.ok) plan = { ok: false, id: plan.id, reason: noVisualVerdictInstruction(card.id, tip, pass.reason) };
+      }
+    }
   }
   return { plan, ledger, isBoss, before, dependentsBefore };
 }
@@ -268,13 +300,24 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
     this.withdrawReviewWaitAsk(String(plan.id));
     this.replayReviewHeldDone(String(plan.id));
   }
+  // A body sent as a JSON string is applied as its parsed object, so the mail and the ask check read the same fields.
+  const sentBody = (() => { if (typeof body !== 'string') return body; try { return JSON.parse(body) as unknown; } catch { return undefined; } })();
   if (plan.ok && plan.kind === 'patch' && applied && before) {
     // A body sent as a JSON string is applied as its parsed object, so the mail reads the same fields.
-    const sentBody = (() => { if (typeof body !== 'string') return body; try { return JSON.parse(body) as unknown; } catch { return undefined; } })();
     const addition = bossAdditionMail({ ...before, ...plan.patch }, { sender, isBoss, godId: this.registry().godId ?? 'god', before }, sentBody);
     if (addition) this.send({ to: addition.to, act: 'inform', subject: addition.subject, body: addition.body }, 'harness');
   }
-  const reason = plan.ok ? (applied ? undefined : 'the ledger changed under the edit; send it again') : plan.reason;
+  let reason = plan.ok ? (applied ? undefined : 'the ledger changed under the edit; send it again') : plan.reason;
+  // An ask the ledger did not keep is refused, never ok: read the live card back for the planned ask (card 663).
+  if (!reason && plan.ok && plan.kind === 'patch' && applied && Array.isArray(plan.patch.humanQA)) {
+    const asked = [...plan.patch.humanQA].reverse().find((e) => e && (e as { askedBy?: string }).askedBy === sender) as { q?: string } | undefined;
+    const bodyAsk = (sentBody && typeof sentBody === 'object' ? (sentBody as { humanQAAppend?: unknown }).humanQAAppend : undefined);
+    if (asked && bodyAsk !== undefined) {
+      const live = this.cardRecord(String(plan.id)) as unknown as { humanQA?: { q?: string; dismissedAt?: string }[] } | null;
+      const kept = Array.isArray(live?.humanQA) && live.humanQA.some((e) => e?.q === asked.q && !e.dismissedAt);
+      if (!kept) reason = `card ${String(plan.id)} did not keep the new ask; it was dropped or superseded, send it again`;
+    }
+  }
   if (plan.ok && plan.kind === 'patch' && applied && before?.status === 'doing' && before.assignee
     && ((plan.patch.status && plan.patch.status !== 'doing') || plan.patch.review || plan.patch.humanQA || plan.patch.backloggedAt || plan.patch.parkedAt || plan.patch.unityBroker)) {
     this.releaseHeldAnswer(before.assignee);
@@ -301,7 +344,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
   }
   if (plan.ok && plan.kind === 'patch' && applied && plan.patch.stepsDone && before) {
     const change = stepChange(before, { ...before, ...(plan.patch as Partial<HiveTask>) });
-    if (change) try { this.stepObserver?.(sender, plan.id, change.from, change.to); } catch (e) { console.error('[step] observer failed:', e); }
+    if (change) try { this.stepObserver?.(stepAdvanceAgent(sender, plan.patch as { designReview?: { bossOverride?: unknown } }, before.assignee), plan.id, change.from, change.to); } catch (e) { console.error('[step] observer failed:', e); }
   }
   if (plan.ok && plan.kind === 'patch' && applied && (plan.patch as { designReview?: { state?: unknown } }).designReview?.state === 'pending') {
     try { this.designReviewObserver?.(String(plan.id)); } catch (e) { console.error('[design-review] observer failed:', e); }
@@ -641,6 +684,184 @@ export function applyUnarchiveAgentMessage(this: HiveManager, sender: string, bo
 
 /** A `review-verdicts` outbox message from a worker's scorer: checked against the published scorecard,
  *  then written to merge-review-verdicts.json by the harness. A refusal is logged and mailed to `sender`. */
+/** The hive's vault keeper when vault-inbox/KEEPER names an agent the registry knows; null otherwise. */
+export function vaultKeeperId(this: HiveManager): string | null {
+  const root = this.root();
+  const keeper = root ? keeperOf(root) : null;
+  return keeper && this.registry().agents[keeper] ? keeper : null;
+}
+
+/** The keeper's start prompt text: the closed card its pump wake named, whole. Null for any other agent or any other wake. */
+export function vaultPassStartText(this: HiveManager, agentId: string, wakeReason: string | undefined): string | null {
+  if (agentId !== this.vaultKeeperId()) return null;
+  const head = vaultPassForWake((this.readLedger() ?? []) as unknown[], wakeReason);
+  return head ? vaultPassBrief(head.card) : null;
+}
+
+/** Starts the keeper fresh on the oldest closed card that waits for its vault pass, when it has no live session. Returns the card id. */
+export function pumpVaultPasses(this: HiveManager, o: { now?: number } = {}): string | null {
+  const keeper = this.vaultKeeperId();
+  const root = this.root();
+  if (!keeper || !root || this.isClosingActive() || this.hasLivePty(keeper)) return null;
+  const now = o.now ?? Date.now();
+  const head = nextVaultPass((this.readLedger() ?? []) as unknown[], { now });
+  if (!head) return null;
+  const id = String(head.card.id);
+  const attempts = (head.pass.attempts ?? 0) + 1;
+  try {
+    mkdirSync(join(root, 'wake-requests'), { recursive: true });
+    writeFileSync(join(root, 'wake-requests', keeper + '.json'), JSON.stringify({ reason: vaultPassWakeReason(id) }), { flag: 'wx' });
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') this.appendLog({ kind: 'vault-pass-start-failed', ok: false, id, detail: String(e) });
+    return null;
+  }
+  this.patchTask(id, { vaultPass: { ...head.pass, sentAt: new Date(now).toISOString(), attempts } });
+  this.appendLog({ kind: 'vault-pass-started', id, to: keeper, attempt: attempts });
+  return id;
+}
+
+/** The keeper's verdict on a card's vault pass: it lands on the card and the keeper's session ends. The next pump starts a fresh one on the next card. */
+export function applyVaultPassMessage(this: HiveManager, sender: string, body: unknown, receiptId?: unknown): void {
+  const check = vaultPassRequest(body);
+  let error: string | undefined = check.ok ? undefined : check.error;
+  if (check.ok && sender !== this.vaultKeeperId()) error = 'only the vault keeper records a vault pass';
+  if (check.ok && !error) {
+    const card = ((this.readLedger() ?? []) as Array<{ id?: unknown }>).find((c) => c?.id === check.id);
+    const pass = vaultPassOf(card);
+    if (!card) error = 'no live card ' + check.id;
+    else if (pass?.state !== 'pending') error = 'card ' + check.id + ' has no vault pass waiting: it was reopened or already has a verdict';
+    else if (!this.patchTask(check.id, { vaultPass: { ...pass, state: 'done', verdict: check.verdict, doneAt: new Date().toISOString() } })) error = 'card ' + check.id + ' could not be saved';
+  }
+  const id = check.ok ? check.id : undefined;
+  const awaited = this.writeEditReceipt(sender, receiptId, VAULT_PASS_ACT, body, error ? { ok: false, reason: error, id } : { ok: true, id, note: 'verdict recorded' });
+  this.appendLog({ kind: VAULT_PASS_ACT, from: sender, ok: !error, ...(id ? { id } : {}), ...(error ? { reason: error } : { verdict: check.ok ? check.verdict : '' }) });
+  if (error && !awaited) {
+    try { this.deliver(this.normalize({ to: sender, act: 'inform', subject: VAULT_PASS_ACT + ' refused: ' + error, body: error, requires_reply: false }, 'harness'), sender); } catch { /* sender folder gone */ }
+  }
+  if (!error) this.vaultKeeperParker?.(sender);
+}
+
+/** The branch prefixes the merge path tries for the card's assignee: its roster name and its worker id name. */
+function assigneeBranchNames(mgr: HiveManager, card: HiveTask): string[] {
+  const id = typeof card.assignee === 'string' ? card.assignee : '';
+  if (!id) return [];
+  let name: string | undefined;
+  try { name = mgr.registry?.().agents?.[id]?.name; } catch { name = undefined; }
+  return [...new Set([name, senderWorkerName(id)].filter((n): n is string => !!n).map((n) => n.toLowerCase()))];
+}
+
+/** Resolve a card's merge source from its approvalSourceOf, typed branch or the assignee's <worker>/<card id> branch, and projects.json. */
+function visualSourceForCard(hiveRoot: string | null, card: HiveTask, hint?: VisualMergeSource, assigneeNames: readonly string[] = []): VisualMergeSource | undefined {
+  const raw = card as unknown as Record<string, unknown>;
+  const existing = approvalSourceOf(raw, (hint ?? {}) as Record<string, unknown>);
+  if (existing) return existing;
+  const project = typeof card.project === 'string' && card.project.trim() ? card.project.trim() : undefined;
+  const proj = hiveRoot && project ? projectEntry(hiveRoot, project) : undefined;
+  const repo = hint?.repo ?? hint?.worktree ?? (proj?.ok ? proj.entry.repo ?? undefined : undefined);
+  const target = hint?.target ?? (proj?.ok ? proj.entry.base ?? undefined : undefined);
+  const typed = hint?.branch ?? (typeof card.branch === 'string' && card.branch.trim() ? card.branch.trim() : undefined)
+    ?? (typeof raw.resolvedBranch === 'string' && raw.resolvedBranch.trim() ? raw.resolvedBranch.trim() : undefined);
+  // The merge path also merges the assignee's <worker>/<card id> branch, so recording and the gates resolve it too.
+  const branch = typed ?? (repo && card.id ? assigneeNames.map((n) => `${n}/${card.id}`).find((b) => !!resolveBranchTipSha(repo, b)) : undefined);
+  if (!repo && !branch) return undefined;
+  return { repo, worktree: repo, branch, target, head: hint?.head };
+}
+
+/** Clear card.visualVerdict and log a visual-verdict-voided row with cause. No-op when no verdict exists. */
+export function voidVisualVerdict(this: HiveManager, cardId: string, cause: VisualVerdictVoidCause, detail?: Record<string, unknown>): boolean {
+  const ledger = (this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[];
+  const card = ledger.find((t) => !!t && t.id === cardId);
+  const prior = visualVerdictOf(card);
+  if (!card || !prior) return false;
+  if (!this.patchTask(cardId, { visualVerdict: undefined })) return false;
+  this.appendLog({ kind: 'visual-verdict-voided', id: cardId, cause, prior, ...(detail ?? {}) });
+  return true;
+}
+
+/** Resolve the live branch tip for `card` and void visualVerdict with cause head-moved only when git resolves a
+ *  tip that differs from visualVerdict.head. When git fails, preserves visualVerdict and returns null (fail-closed). */
+export function syncVisualVerdictHead(this: HiveManager, card: HiveTask, source?: VisualMergeSource): string | null {
+  const src = visualSourceForCard(this.root(), card, source, assigneeBranchNames(this, card));
+  const repo = src?.repo ?? src?.worktree ?? '';
+  const branch = src?.branch ?? '';
+  if (!repo || !branch) return null;
+  const tip = resolveBranchTipSha(repo, branch);
+  if (!tip) return null;
+  const prior = visualVerdictOf(card);
+  if (prior && prior.head !== tip) {
+    this.voidVisualVerdict(card.id, 'head-moved', { oldHead: prior.head, newHead: tip });
+  }
+  return tip;
+}
+
+/** Harness-owned visual verdict recording (card 650): validates visual-reviewer role, open card, exact current
+ *  branch tip, image mtime >= commit timestamp (fail-closed on git/stat error), and stores SHA-256 on the card. */
+export function applyVisualVerdictMessage(this: HiveManager, sender: string, body: unknown, receiptId?: unknown): void {
+  const check = visualVerdictRequest(body);
+  let error: string | undefined = check.ok ? undefined : check.error;
+  const reg = this.registry();
+  if (!error && !isVisualReviewerRole(reg.agents[sender]?.role)) {
+    error = 'only a visual reviewer (e.g. Snivy) may record visual verdicts';
+  }
+  let stored: VisualVerdict | undefined;
+  if (check.ok && !error) {
+    const ledger = (this.readLedger() ?? []) as HiveTask[];
+    const card = ledger.find((c) => c?.id === check.id);
+    if (!card) error = `no live card ${check.id}`;
+    else if (card.status === 'done') error = `card ${check.id} is already done`;
+    else {
+      const src = visualSourceForCard(this.root(), card, undefined, assigneeBranchNames(this, card));
+      const repo = src?.repo ?? src?.worktree ?? '';
+      const branch = src?.branch ?? '';
+      const tip = repo && branch ? resolveBranchTipSha(repo, branch) : null;
+      if (!tip) error = `could not resolve branch head for ${check.id} (${branch || 'no branch'} in ${repo || 'no repo'})`;
+      else if (!tip.startsWith(check.head)) error = `head ${check.head.slice(0, 8)} does not match current branch tip ${tip.slice(0, 8)}`;
+      else {
+        const commitMs = commitTimestampMs(repo, tip);
+        if (commitMs === null) error = `could not read commit timestamp for ${tip.slice(0, 8)} in ${repo}`;
+        else {
+          let mtimeMs: number | null = null;
+          try {
+            const st = statSync(check.imagePath);
+            if (!st.isFile()) error = `imagePath ${check.imagePath} is not a file`;
+            else mtimeMs = st.mtimeMs;
+          } catch {
+            error = `imagePath ${check.imagePath} cannot be read`;
+          }
+          if (!error && mtimeMs !== null && mtimeMs < commitMs) {
+            error = `image predates head commit ${tip.slice(0, 8)} (image mtime ${new Date(mtimeMs).toISOString()} < commit ${new Date(commitMs).toISOString()})`;
+          }
+          if (!error) {
+            const sha = sha256File(check.imagePath);
+            if (!sha) error = `failed to hash image ${check.imagePath}`;
+            else {
+              stored = {
+                verdict: check.verdict,
+                by: sender,
+                head: tip,
+                imagePath: check.imagePath,
+                imageSha256: sha,
+                at: new Date().toISOString(),
+                question: check.question
+              };
+              if (!this.patchTask(check.id, { visualVerdict: stored })) {
+                error = `card ${check.id} could not be saved`;
+                stored = undefined;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  const id = check.ok ? check.id : undefined;
+  const awaited = this.writeEditReceipt(sender, receiptId, VISUAL_VERDICT_ACT, body, error ? { ok: false, reason: error, id } : { ok: true, id, note: `visual verdict ${stored?.verdict} recorded` });
+  this.appendLog({ kind: VISUAL_VERDICT_ACT, from: sender, ok: !error, ...(id ? { id } : {}), ...(error ? { reason: error } : { verdict: stored?.verdict, head: stored?.head, imageSha256: stored?.imageSha256 }) });
+  if (error && !awaited) {
+    try { this.deliver(this.normalize({ to: sender, act: 'inform', subject: `${VISUAL_VERDICT_ACT} refused: ${error}`, body: error, requires_reply: false }, 'harness'), sender); } catch { /* sender folder gone */ }
+  }
+}
+
 export function applyReviewVerdictsMessage(this: HiveManager, sender: string, body: unknown, receiptId?: unknown): void {
   const root = this.root() ?? null;
   const check = reviewVerdictsRequest(body, scorecardFindingIds(root ?? undefined, this.store));
@@ -1137,14 +1358,41 @@ export function markJobWaiting(this: HiveManager, cardId: string, agentId: strin
 
 
 
+/** Card 564: a card the worker restart-parked: no assignee, releasedBy names the worker, the park is a restart. */
+function isOwnRestartPark(card: HiveTask, agentId: string): boolean {
+  return !card.assignee && (card as { releasedBy?: unknown }).releasedBy === agentId && (card as { workerWait?: { kind?: string } }).workerWait?.kind === 'restart';
+}
+
+/** Card 564: ends the worker's own restart park like a release: the park goes, the worker holds the card again. */
+export function releaseOwnRestartPark(this: HiveManager, cardId: string, agentId: string, note: string): boolean {
+  const card = this.cardRecord(cardId) as (HiveTask & { notes?: unknown }) | null;
+  if (!card || !isOwnRestartPark(card, agentId)) return false;
+  return this.patchTask(cardId, { workerWait: undefined, releasedBy: undefined, assignee: agentId, notes: joinNote(card.notes, `${agentStamp(new Date())} ${note}`) ?? card.notes } as Partial<Omit<HiveTask, 'id'>>);
+}
+
 /** Card 2493: a long job's result lands on its card. With move, the wait ends and the card moves to todo (a fresh
  *  session starts from it, 2478); without, the entry is only recorded (another job still holds the card). A card
  *  that is done, someone else's, or already holds this result is not touched. */
 export function recordJobResult(this: HiveManager, o: { agentId: string; cardId: string; entry: JobResult; move: boolean }): 'moved' | 'recorded' | 'not-applied' {
   const card = this.cardRecord(o.cardId) as (HiveTask & { notes?: unknown }) | null;
-  if (!card || card.assignee !== o.agentId || card.status === 'done') return 'not-applied';
+  if (!card || card.status === 'done') return 'not-applied';
+  // Card 564: the worker's own restart park holds the card with assignee '' while its run is in flight; the result ends the park.
+  const parked = isOwnRestartPark(card, o.agentId);
+  if (card.assignee !== o.agentId && !parked) return 'not-applied';
   const jobResults = appendJobResult(card.jobResults, o.entry);
   if (!jobResults) return 'not-applied';
+  if (parked) {
+    const restore = { jobResults, workerWait: undefined, releasedBy: undefined, assignee: o.agentId } as Partial<HiveTask>;
+    if (!o.move) return this.patchTask(o.cardId, { jobResults } as Partial<Omit<HiveTask, 'id'>>) ? 'recorded' : 'not-applied';
+    const held = (card as { backloggedAt?: unknown; supersededBy?: unknown; parkedFrom?: unknown }).backloggedAt || card.supersededBy || (card as { parkedFrom?: unknown }).parkedFrom !== undefined;
+    const line = `${o.entry.kind} ${o.entry.id} ${o.entry.ok ? 'passed' : 'failed'}: the result is on the card (jobResults)`;
+    if (!held && card.status !== 'blocked' && this.patchTask(o.cardId, { ...restore, status: 'todo', unityBroker: undefined, notes: joinNote(card.notes, `${agentStamp(new Date())} ${line}`) ?? card.notes } as Partial<Omit<HiveTask, 'id'>>)) {
+      this.startOrRequeueTodoCard(o.cardId, o.agentId);
+      return 'moved';
+    }
+    this.releaseOwnRestartPark(o.cardId, o.agentId, 'park released: its Unity run ended and the card could not take the result.');
+    return 'not-applied';
+  }
   if (!o.move) return this.patchTask(o.cardId, { jobResults } as Partial<Omit<HiveTask, 'id'>>) ? 'recorded' : 'not-applied';
   const line = `${o.entry.kind} ${o.entry.id} ${o.entry.ok ? 'passed' : 'failed'}: the result is on the card (jobResults)`;
   return this.cardMove(o.cardId, line, { jobResults, unityBroker: undefined }) ? 'moved' : 'not-applied';
@@ -1253,20 +1501,30 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
   } else if (before.status === 'done' && card.status !== 'done') {
     card.doneAt = undefined;
   }
+  // The keeper stage: a reopened card leaves the keeper's queue, and a card that merged work joins it when it closes.
+  if (card.status !== 'done' && card.vaultPass?.state === 'pending') card.vaultPass = undefined;
+  const queuedPass = patch.vaultPass === undefined ? pendingPassFor(before, card, now) : null;
+  if (queuedPass && this.vaultKeeperId()) card.vaultPass = queuedPass;
   next[index] = card;
   const editsRelations = patch.related !== undefined || patch.supersededBy !== undefined;
   if (editsRelations && cardRelationError(tasks, id, patch.related, patch.supersededBy)) return false;
   const saved = editsRelations ? editCardRelations(next, { ...card }, { ...before }, now) as HiveTask[] : next;
   const ok = this.writeTasks(saved);
+  if (ok && queuedPass && saved[index].vaultPass === queuedPass) this.appendLog({ kind: 'vault-pass-queued', id, sha: queuedPass.sha });
   // Card 869: a review card that ends clears the reviewer stamp it left on its parent (only if the stamp is its own).
   const closedReviewOf = ok && before.reviewOf?.card && !REVIEW_CARD_TERMINAL.has(String(before.status)) && REVIEW_CARD_TERMINAL.has(String(saved[index].status)) ? before.reviewOf.card : undefined;
   if (closedReviewOf) {
-    const cleared = clearReviewerStampFor(saved, closedReviewOf, id);
-    if (cleared !== saved && this.writeTasks(cleared)) this.appendLog({ kind: 'review-stamp-cleared', cleared: [closedReviewOf], reviewCard: id, via: 'close' });
+    // Card 453: a stored verdict is applied, or the review reissued, instead of dropping the record.
+    // It falls through either way: the close tail below (dependents, spawned cards, branches) still runs.
+    if (this.settleDeadReview(closedReviewOf, 'close', id) === 'none') {
+      const cleared = clearReviewerStampFor(saved, closedReviewOf, id);
+      if (cleared !== saved && this.writeTasks(cleared)) this.appendLog({ kind: 'review-stamp-cleared', cleared: [closedReviewOf], reviewCard: id, via: 'close' });
+    }
   }
   if (ok && before.status !== 'done' && saved[index].status === 'done') {
     this.autoUnblockDependents();
     this.archiveSpawnedOnClose(id, saved);
+    pruneDoneCardBranches(saved[index] as unknown as Record<string, unknown>, { bases: this.ffRepoDeps().bases, log: (e) => this.appendLog(e) });
     // Card 2441: a card closed or dropped mid-review closes its open review card, so a late accept merges nothing.
     if (!before.reviewOf) {
       for (const rc of this.openReviewCardsOf(id)) {
@@ -1356,7 +1614,7 @@ export function unparkClosingTimeCards(this: HiveManager): string[] {
 /** Lifts the worker waits that ended (card 2400): restart waits at a Camp start (appStart), a date wait once
  *  `now` reaches it, a card wait once that card is done, an engine wait once that engine's turn is read after the park.
  *  Each card gets a note saying what changed; returns the ids. */
-export function releaseWorkerWaits(this: HiveManager, opts: { now: string; appStart?: boolean; engineTurns?: EngineTurns }): string[] {
+export function releaseWorkerWaits(this: HiveManager, opts: { now: string; appStart?: boolean; engineTurns?: EngineTurns; runHeld?: ReadonlySet<string> }): string[] {
   const ledger = (this.ledgerBatch?.tasks ?? this.readLedger()) as HiveTask[] | null;
   if (!ledger) return [];
   const plan = releaseWorkerWaitsPlan(ledger, opts);

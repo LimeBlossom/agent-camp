@@ -120,6 +120,22 @@ function assertPushFailure(f, route, head) {
   ]);
 }
 
+/** Drives the Camp suite queue and routing until `isDone` holds: the queue promise alone can pause while a later routing pass
+ *  still queues the follow-up work (same race as harness-ff-merge-target's settleCampSuite). */
+async function settleCampSuite(hive, isDone) {
+  for (;;) {
+    let last;
+    do {
+      last = hive.campSuiteQueue;
+      await last;
+      await hive.routeSettled();
+    } while (last !== hive.campSuiteQueue);
+    if (isDone()) return;
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+const LATE_QUEUE_MS = 30;
 for (const route of ['auto-merge', 'close', 'review-passed', 'held-done']) {
   test(`${route} files one push-failure ASK ME after writing the card outcome`, async (t) => {
     const repos = makeRepos(t, { campSuite: true });
@@ -132,6 +148,10 @@ for (const route of ['auto-merge', 'close', 'review-passed', 'held-done']) {
       ...(route === 'review-passed' ? { reviewPassed } : {}),
       ...(route === 'held-done' ? { status: 'doing', testsReady: { branch: BRANCH, worktree: repos.wt, head, then: 'handoff', uncovered: [], declaredAt: new Date().toISOString() } } : {})
     } });
+    // Forced interleaving: the first suite job is queued a macrotask late, as a later routing pass can queue it. A bare
+    // `await campSuiteQueue` returns before the job exists (the target is not landed yet); settleCampSuite waits it out.
+    { const queue = f.hive.queueCampSuite.bind(f.hive); let late = true;
+      f.hive.queueCampSuite = (...a) => { if (!late) return queue(...a); late = false; setTimeout(() => queue(...a), LATE_QUEUE_MS); }; }
     const bossPatch = async (body) => {
       fs.writeFileSync(path.join(f.hive.root(), 'agents', 'god-1', 'outbox', 'card-patch.json'),
         JSON.stringify({ to: 'harness', act: 'task-patch', body: { id: 'c', ...body } }));
@@ -151,8 +171,9 @@ for (const route of ['auto-merge', 'close', 'review-passed', 'held-done']) {
         await f.hive.routeSettled();
       }
     }
-    await f.hive.campSuiteQueue;
-    await f.hive.routeSettled();
+    await settleCampSuite(f.hive, () => f.head() === head
+      && f.hive.logTail(100).some((e) => e.kind === 'land-push')
+      && (route === 'auto-merge' || f.get().status === 'done'));
 
     assert.equal(f.head(), head);
     assert.equal(repos.remoteHead(), repos.base);

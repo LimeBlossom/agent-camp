@@ -53,7 +53,7 @@ export function installHiveHost(rt: HostRuntime): { onStall(row: unknown): void 
     if (!ptyManager) { known = new Map(wins.map((w) => [w.webContents.id, w])); return; }
     const live = new Set(wins.map((w) => w.webContents.id));
     // A closed floor must not leave its terminals running headless (mainWindow.ts 'closed' in-process).
-    for (const [id, w] of known) if (!live.has(id) && isFloor(w)) { try { ptyManager.killByOwner(w.webContents as never); } catch { /* best-effort */ } }
+    for (const [id, w] of known) if (!live.has(id) && isFloor(w)) { try { ptyManager.killByOwner(w.webContents as never, { caller: 'floor-window-closed', reason: 'a floor window closed' }); } catch { /* best-effort */ } }
     known = new Map(wins.map((w) => [w.webContents.id, w]));
     const sink = wins.find((w) => !isFloor(w)) ?? null;
     if (sink && sink.webContents.id !== sinkId) { sinkId = sink.webContents.id; ptyManager.attachWebContents(sink.webContents as never); }

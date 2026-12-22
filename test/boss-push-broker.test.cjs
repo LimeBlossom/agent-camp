@@ -169,3 +169,46 @@ test('a refused push on a card files an ASK ME as well as the inform; without a 
   send('b', { repo: '/r', branch: 'main' });
   hive.routeOnce();
   assert.equal(asks.length, 1, 'no card, no ASK ME');});
+
+test('a linked worktree of an in-scope repo is pushed as its main repo', (t) => {
+  const f = fixture(t, 'https://github.com/' + OWNER + '/game.git');
+  const wt = path.join(f.base, 'game-wt');
+  git('-C', f.repo, 'worktree', 'add', '-q', '-b', 'feat', wt);
+  const s = pushStub();
+  const r = runBossPush({ repo: wt, branch: 'main' }, { repos: [f.repo], owners: [OWNER] }, { push: s.push });
+  assert.equal(r.ok, true);
+  assert.deepEqual(s.calls, [[f.repo, 'main']]);
+});
+
+test('a scope entry that is a linked worktree or a repo subfolder still admits its repo', (t) => {
+  const f = fixture(t, 'https://github.com/' + OWNER + '/game.git');
+  const wt = path.join(f.base, 'game-wt');
+  git('-C', f.repo, 'worktree', 'add', '-q', '-b', 'feat', wt);
+  const s = pushStub();
+  assert.equal(runBossPush({ repo: wt, branch: 'main' }, { repos: [wt], owners: [OWNER] }, { push: s.push }).ok, true);
+  assert.equal(runBossPush({ repo: f.repo, branch: 'main' }, { repos: [wt], owners: [OWNER] }, { push: s.push }).ok, true);
+  const sub = path.join(f.repo, 'sub');
+  require('node:fs').mkdirSync(sub);
+  assert.equal(runBossPush({ repo: f.repo, branch: 'main' }, { repos: [sub], owners: [OWNER] }, { push: s.push }).ok, true);
+});
+
+test('a new branch with no upstream is pushed to the only remote, never reported as a no-op success', (t) => {
+  const f = fixture(t, 'https://github.com/' + OWNER + '/game.git');
+  git('-C', f.repo, 'branch', 'feat');
+  const s = pushStub();
+  const r = runBossPush({ repo: f.repo, branch: 'feat' }, { repos: [f.repo], owners: [OWNER] }, { push: s.push });
+  assert.equal(r.ok, true);
+  assert.equal(r.push, 'pushed');
+  assert.deepEqual(s.calls, [[f.repo, 'feat']]);
+  assert.equal(git('-C', f.repo, 'config', 'branch.feat.remote').stdout.trim(), 'origin');
+});
+
+test('a no-upstream branch with several remotes or no such branch comes back ok:false', (t) => {
+  const f = fixture(t, 'https://github.com/' + OWNER + '/game.git');
+  git('-C', f.repo, 'branch', 'feat');
+  const s = pushStub();
+  assert.equal(runBossPush({ repo: f.repo, branch: 'nope' }, { repos: [f.repo], owners: [OWNER] }, { push: s.push }).ok, false);
+  git('-C', f.repo, 'remote', 'add', 'other', 'https://github.com/' + OWNER + '/x.git');
+  assert.equal(runBossPush({ repo: f.repo, branch: 'feat' }, { repos: [f.repo], owners: [OWNER] }, { push: s.push }).ok, false);
+  assert.deepEqual(s.calls, []);
+});

@@ -417,7 +417,7 @@ export async function ephemeralWorkerTick(): Promise<void> {
         rec.releasing = true;
         rec.outcome = 'done';
         console.log(`[worker] ${workerId} signaled done — releasing`);
-        ptyManager.kill(workerId);
+        ptyManager.kill(workerId, { caller: 'spawn-requests', reason: 'spawn request ended the worker pty' });
         teardownPty(workerId, { caller: 'worker-reap:done', reason: 'worker signaled done' });
         continue;
       }
@@ -435,7 +435,7 @@ export async function ephemeralWorkerTick(): Promise<void> {
             renderMessageTemplate(hive.root(), 'workerReapedTokenCap', { workerId, used: used.toLocaleString(), tokenCap: tokenCap.toLocaleString() }, BUNDLED_MESSAGE_TEMPLATES.workerReapedTokenCap),
             rec.slack
           );
-          ptyManager.kill(workerId);
+          ptyManager.kill(workerId, { caller: 'spawn-requests', reason: 'spawn request ended the worker pty' });
           teardownPty(workerId, { caller: 'worker-reap:token-cap', reason: 'worker reaped at its token cap' });
           continue;
         }
@@ -455,7 +455,7 @@ export async function ephemeralWorkerTick(): Promise<void> {
           renderMessageTemplate(hive.root(), 'workerReapedIdle', { workerId, idleMinutes: Math.round(idleMs / 60000), capMinutes: Math.round(idleTimeoutMs / 60000) }, BUNDLED_MESSAGE_TEMPLATES.workerReapedIdle),
           rec.slack
         );
-        ptyManager.kill(workerId);
+        ptyManager.kill(workerId, { caller: 'spawn-requests', reason: 'spawn request ended the worker pty' });
         teardownPty(workerId, { caller: 'worker-reap:idle', reason: 'worker reaped idle' });
       }
     }

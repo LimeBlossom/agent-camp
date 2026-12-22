@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { readClaudeResetGrants } from './claudeLimits';
 import { noticeKey } from './agyRefusals';
 import { startupHasUsage, noProgressPendingWork, campHeldCardIds, noProgressQuotaBlocked, IDLE_NO_PROGRESS_MS, noProgressReason, agyTrustStartup, noProgressReasonFor, CODEX_TRUST_STALL_REASON, noProgressMail } from './quotaWatch';
-import { type StallRow, stallGate, answeredWithoutWork, unstartedTodoCardIds, createStallActs, runStallLadderBeat } from './stallLadder';
+import { type StallRow, stallGate, answeredWithoutWork, runQuietBeat, sweepQuietHolds, readQuietHolds, writeQuietHolds, QUIET_HOLDS_FILE, unstartedTodoCardIds, createStallActs, runStallLadderBeat, ladderWorkForSession } from './stallLadder';
 import { AgyRefusalTerminal } from './agyRefusalTerminal';
 import { hardStepEntry, walkGroupOf, pickByTier, pickAgentEntry } from './tierPick';
 import { parseReservations } from '../shared/reservations';
@@ -38,7 +38,7 @@ import { liveWorkers, teardownPty } from './mainPty';
 import { lastWorkAt, liveWebContents, ptyForAgent } from './mainBeats';
 import { cardDifficulty, engineWindows, exhaustedEngines, nextOpenCard } from './mainIpc';
 import { agentAtRest, closingTime, logStallRung, releaseStalled, restartStalled } from './mainStall';
-import { agentLimitHit, agentLimitHitAsync, agentRestarter, agentSessionLog, agentWalk, agyRefusals, agyTrustWatch, bossStallGate, candidateFor, checkpointMail, checkpointRestarts, claudeFallbackFor, claudeResetGrantNotices, codexResetCreditNotices, currentForNotice, engineReadings, ensureRefusalsLoaded, HANDOFF_LOG_BYTES, holdDormantHardStep, idleStallNudged, ladderNudges, type LimitAgentView, limitHits, limitLockNotices, limitRosterAgents, limitTargets, limitWaits, liveSessions, modelActivityAt, modelSwitcher, noProgressWatch, offTranscriptUsage, pendingSwitches, previouslyExhausted, quietWaitTold, quotaBlockedFor, readTailText, refreshAgyRefusals, refusalTerminals, refusedEntry, reservationExpiryNotices, restoredAt, stallLadder, stallNudgeHandler, SWITCH_REPROPOSE_MS, expireSwitchHold, switchingHeld, failedLimitSwitchPtys, switchHoldClock, clearCheckpointRestart } from './mainEngine';
+import { agentLimitHit, agentLimitHitAsync, agentRestarter, agentSessionLog, agentWalk, agyRefusals, agyTrustWatch, bossStallGate, candidateFor, checkpointMail, checkpointRestarts, claudeFallbackFor, claudeResetGrantNotices, codexResetCreditNotices, currentForNotice, engineReadings, ensureRefusalsLoaded, HANDOFF_LOG_BYTES, holdDormantHardStep, idleStallNudged, ladderNudges, type LimitAgentView, limitHits, limitLockNotices, limitRosterAgents, limitTargets, limitWaits, liveSessions, modelActivityAt, modelSwitcher, noProgressWatch, offTranscriptUsage, pendingSwitches, previouslyExhausted, quietWaitTold, quietHolds, quotaBlockedFor, readTailText, refreshAgyRefusals, refusalTerminals, refusedEntry, reservationExpiryNotices, restoredAt, stallLadder, stallNudgeHandler, SWITCH_REPROPOSE_MS, expireSwitchHold, switchingHeld, failedLimitSwitchPtys, switchHoldClock, clearCheckpointRestart } from './mainEngine';
 import { agentSdkScheduler, creditsLedger, unityBroker } from './mainBrokers';
 
 export let limitStopTimer: ReturnType<typeof setTimeout> | null = null;
@@ -447,8 +447,14 @@ export async function limitBeat(): Promise<void> {
   }
   // Per-beat stall ladder (stallLadder.ts, card 2233). Rows are built one agent at a time, so an agent's facts are read
   // only when the loop reaches it, and the reason and the rung's work are built only when the watch fires.
+  const quietHoldsPath = hive.root() ? join(hive.root()!, QUIET_HOLDS_FILE) : '';
+  let quietHoldsLoaded = quietHolds.size > 0;
   function* stallRows(): Generator<StallRow<NonNullable<ReturnType<typeof noProgressPendingWork>>>> {
+    if (!quietHoldsLoaded) { quietHoldsLoaded = true; for (const [id, rec] of readQuietHolds(quietHoldsPath)) quietHolds.set(id, rec); }
+    const visited = new Set<string>();
+    let holdsDirty = false;
     for (const a of [...live, ...dormant]) {
+      visited.add(a.id);
       const sdkEnrolled = (): boolean => (readConfig().agentSdkAgents ?? []).includes(a.id);
       const paused = reg.agents[a.id]?.onHold || closingTime.isActive() || (switchingHeld(a.id) && !sdkEnrolled());
       const provider = reg.agents[a.id]?.provider;
@@ -460,7 +466,9 @@ export async function limitBeat(): Promise<void> {
       const activity = stallLadder.state(a.id) === 'ok' ? Math.max(workActivity, session?.atMs ?? 0) : workActivity;
       const found = paused ? null : noProgressPendingWork(a.id, beatTasks ??= tasksOf(hive.tasks()), hive.inbox(a.id), unityBroker.waitingCardIds(a.id), campHeldCardIds(a.id, beatTasks, hive, checkpointRestarts.has(a.id)));
       // A card set the Boss was told is stuck gets no rungs until it changes or the Boss acts (card 2401).
-      const pending = found && ladderPendingAfterHold(found, stuckEscalator.holds(a.id, openCards(a.id, beatTasks as unknown as NudgeCard[])));
+      const open = found ? openCards(a.id, beatTasks as unknown as NudgeCard[]) : [];
+      const held = found && ladderPendingAfterHold(found, stuckEscalator.holds(a.id, open));
+      const pending = held && ladderWorkForSession(held, { open: open.map((c) => String(c.id)), nameable: todoNudger.nudgeCards(a.id, open).map((c) => String(c.id)) });
       const pendingKey = pending ? [...pending.taskIds, ...pending.messageIds].join(',') : '';
       const waitKey = pending ? `${pendingKey}|${cardSetKey((beatTasks as unknown as NudgeCard[]).filter((t) => pending.taskIds.includes(String(t?.id))))}` : '';
       const lastActivityAt = (): number => { const q = todoNudger.quietMs(a.id, now); return q === null ? 0 : now - q; };
@@ -469,12 +477,16 @@ export async function limitBeat(): Promise<void> {
         atRest: () => agentAtRest(a.id, beatTasks as unknown as NudgeCard[]),
         answered: () => answeredWithoutWork(ladderNudges.get(a.id), waitKey, lastActivityAt(), lastWorkAt(a.id), true),
       });
-      if (quiet && pending && quietWaitTold.get(a.id) !== waitKey) {
-        quietWaitTold.set(a.id, waitKey);
+      if (quiet && pending) {
         const name = reg.agents[a.id]?.name ?? a.id;
-        hive.appendLog({ kind: 'stall-quiet-waiting', agentId: a.id, cards: pending.taskIds, messages: pending.messageIds });
-        hive.send({ to: 'boss', act: 'inform', bossKind: 'nudge-no-work', subject: `${name} answered its nudge with no work: its cards wait on something`, body: `${name} (${a.id}) ran a turn after the stall nudge and changed nothing on ${pending.taskIds.join(', ') || 'its mail'}. Camp stops nudging it for these until they change. Tell it to park each card with waitingOn (restart, card or date), hold it with dependsOn or an ask, answer it, or reassign it.`, requires_reply: false }, 'harness');
-      }
+        const doingIds = pending.taskIds.filter((id) => String((beatTasks as unknown as NudgeCard[]).find((t) => String(t?.id) === id)?.status) === 'doing');
+        if (runQuietBeat({
+          holds: quietHolds, agentId: a.id, name, waitKey, now, taskIds: pending.taskIds, messageIds: pending.messageIds, doingIds, told: quietWaitTold,
+          appendLog: (row) => hive.appendLog(row as never),
+          send: (m) => { hive.send(m as never, 'harness'); },
+          patchTask: (id, patch) => { hive.patchTask(id, patch as never); }
+        })) holdsDirty = true;
+      } else if (!quiet && quietHolds.delete(a.id)) holdsDirty = true;
       const quotaBlocked = (): boolean => noProgressQuotaBlocked(sdkEnrolled(), quotaBlockedFor(a.id, a.current, now, exhaustedEngines(now)));
       yield {
         id: a.id,
@@ -528,6 +540,8 @@ export async function limitBeat(): Promise<void> {
         })
       };
     }
+    if (sweepQuietHolds(quietHolds, visited)) holdsDirty = true;
+    if (holdsDirty) writeQuietHolds(quietHoldsPath, quietHolds);
   }
     checkFirstTurns(live, now);
   runStallLadderBeat(noProgressWatch, stallLadder, now, stallRows(), { held: turnsHeld });
@@ -577,7 +591,7 @@ export function installLimits(): void {
     if (closingTime.isActive()) return { ok: false, error: 'wrap-up' };
     pendingSwitches.delete(agentId);
     if (p.toEntry) limitTargets.set(agentId, { entry: p.toEntry, atMs: Date.now() });
-    ptyManager.kill(ptyId);
+    ptyManager.kill(ptyId, { caller: 'limits', reason: 'usage-limit handling ended the session' });
     teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:limit-switch', reason: 'engine limit switch parks the PTY' });
     const verdict = restartVerdict(agentId, p, nextOpenCard(agentId)?.id, hive.registry().godId);
     if (!verdict.run) {

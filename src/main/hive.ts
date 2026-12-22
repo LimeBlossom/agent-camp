@@ -82,8 +82,10 @@ import * as hiveReview from './hiveReview';
 import * as friction from './friction';
 import * as reviewWaitRoute from './reviewWaitRoute';
 import * as hiveAutoMerge from './hiveAutoMerge';
+import * as landedClose from './landedClose';
 import * as playerTextGate from './playerTextGate';
 import * as hiveSizeSkip from './hiveSizeSkip';
+import * as hiveVerdictOnly from './hiveVerdictOnly';
 import * as hiveTaskMessages from './hiveTaskMessages';
 import * as hiveContext from './hiveContext';
 import * as hiveBossHold from './hiveBossHold';
@@ -388,6 +390,8 @@ export class HiveManager {
   /** Main's at-rest check (between turns); unset, a live agent counts as mid-turn. */
   agentAtRestSource: ((agentId: string) => boolean) | null = null;
   closingTimeSource: (() => boolean) | null = null;
+  /** Main's end of the keeper's session once its verdict is recorded (mainServices). */
+  vaultKeeperParker: ((agentId: string) => void) | null = null;
   /** Merge-only floor mode (config mergeOnly), read live so a toggle holds the next start. */
   mergeOnlySource: (() => boolean) | null = null;
   mergeOnlySkips = new MergeOnlySkipLog();
@@ -415,6 +419,8 @@ export class HiveManager {
   /** Card 2182: the done held at "awaits Boss review", by card id; the Boss's reviewPassed at its head replays it. */
   reviewHeldDones = new Map<string, ReviewHeldDone>();
   lastAwaitsReview: string | null = null;
+  /** Card 453: the card whose reviewer verdict is being applied; its review card closing then is the verdict, not a dead record. */
+  verdictInFlight: string | null = null;
   /** Set while a done's merge attempt skipped on an approval hold, so the done still opens its code review. */
   lastApprovalHeld = false;
   /** Card 2441: set when the last autoFfMergeOnDone took the done into the merge path (its merge review runs or ran). */
@@ -552,6 +558,7 @@ export class HiveManager {
   setPoolWorkerNeedsSource(...a: Parameters<typeof hivePool.setPoolWorkerNeedsSource>) { return hivePool.setPoolWorkerNeedsSource.call(this, ...a); }
   setPoolWorkerCountSource(...a: Parameters<typeof hivePool.setPoolWorkerCountSource>) { return hivePool.setPoolWorkerCountSource.call(this, ...a); }
   setPoolEnrollSink(...a: Parameters<typeof hivePool.setPoolEnrollSink>) { return hivePool.setPoolEnrollSink.call(this, ...a); }
+  setPoolBrokerRunSource(...a: Parameters<typeof hivePool.setPoolBrokerRunSource>) { return hivePool.setPoolBrokerRunSource.call(this, ...a); }
   setPoolOwnerRestartSource(...a: Parameters<typeof hivePool.setPoolOwnerRestartSource>) { return hivePool.setPoolOwnerRestartSource.call(this, ...a); }
   onPoolLedgerChange(...a: Parameters<typeof hivePool.onPoolLedgerChange>) { return hivePool.onPoolLedgerChange.call(this, ...a); }
 
@@ -562,6 +569,7 @@ export class HiveManager {
   poolLedgerChanged?: () => void;
   poolOwnerPaused?: (id: string) => boolean;
   poolOwnerRestarting?: (id: string) => boolean;
+  poolBrokerRun?: (id: string, cardId: string) => boolean;
   poolOwnerFence?: (id: string) => void;
   isAgentUnavailable(...a: Parameters<typeof hivePool.isAgentUnavailable>) { return hivePool.isAgentUnavailable.call(this, ...a); }
   isAgentUnavailableOrOff(...a: Parameters<typeof hivePool.isAgentUnavailableOrOff>) { return hivePool.isAgentUnavailableOrOff.call(this, ...a); }
@@ -918,6 +926,7 @@ export class HiveManager {
   readonly queuedBranchCards = new Map<string, hiveSuiteLanding.QueuedBranchCard>();
   suiteLandingWait(...a: Parameters<typeof hiveSuiteLanding.suiteLandingWait>) { return hiveSuiteLanding.suiteLandingWait.call(this, ...a); }
   settleSuiteLanding(...a: Parameters<typeof hiveSuiteLanding.settleSuiteLanding>) { return hiveSuiteLanding.settleSuiteLanding.call(this, ...a); }
+  settleReviewedLanding(...a: Parameters<typeof hiveSuiteLanding.settleReviewedLanding>) { return hiveSuiteLanding.settleReviewedLanding.call(this, ...a); }
   releaseReviewHold(...a: Parameters<typeof hiveSuiteLanding.releaseReviewHold>) { return hiveSuiteLanding.releaseReviewHold.call(this, ...a); }
   clearBranchQueueState(...a: Parameters<typeof hiveSuiteLanding.clearBranchQueueState>) { return hiveSuiteLanding.clearBranchQueueState.call(this, ...a); }
   noteSuiteQueued(...a: Parameters<typeof hiveSuiteLanding.noteSuiteQueued>) { return hiveSuiteLanding.noteSuiteQueued.call(this, ...a); }
@@ -987,6 +996,8 @@ export class HiveManager {
     try { return hiveRework.routeHumanAnswer.call(this, ...a); } finally { this.approveBounced = false; }
   }
   suiteFlakeSeen(...a: Parameters<typeof flakeCard.suiteFlakeSeen>) { return flakeCard.suiteFlakeSeen.call(this, ...a); }
+  originSource(...a: Parameters<typeof flakeCard.originSource>) { return flakeCard.originSource.call(this, ...a); }
+  fileKnownRedFixCard(...a: Parameters<typeof flakeCard.fileKnownRedFixCard>) { return flakeCard.fileKnownRedFixCard.call(this, ...a); }
   isLive(...a: Parameters<typeof hiveRework.isLive>) { return hiveRework.isLive.call(this, ...a); }
   cardMove(...a: Parameters<typeof hiveRework.cardMove>) { return hiveRework.cardMove.call(this, ...a); }
   workerFitsPoolCard(...a: Parameters<typeof hiveRework.workerFitsPoolCard>) { return hiveRework.workerFitsPoolCard.call(this, ...a); }
@@ -1197,6 +1208,7 @@ export class HiveManager {
   requeueReviewCards(...a: Parameters<typeof hiveReview.requeueReviewCards>) { return hiveReview.requeueReviewCards.call(this, ...a); }
   validReviewWait(...a: Parameters<typeof reviewWaitRoute.validReviewWait>) { return reviewWaitRoute.validReviewWait.call(this, ...a); }
   routeReviewWait(...a: Parameters<typeof reviewWaitRoute.routeReviewWait>) { return reviewWaitRoute.routeReviewWait.call(this, ...a); }
+  refreshReviewWaitAsk(...a: Parameters<typeof reviewWaitRoute.refreshReviewWaitAsk>) { return reviewWaitRoute.refreshReviewWaitAsk.call(this, ...a); }
   revalidateReviewWait(...a: Parameters<typeof reviewWaitRoute.revalidateReviewWait>) { return reviewWaitRoute.revalidateReviewWait.call(this, ...a); }
   clearReviewWait(...a: Parameters<typeof reviewWaitRoute.clearReviewWait>) { return reviewWaitRoute.clearReviewWait.call(this, ...a); }
   withdrawReviewWaitAsk(...a: Parameters<typeof reviewWaitRoute.withdrawReviewWaitAsk>) { return reviewWaitRoute.withdrawReviewWaitAsk.call(this, ...a); }
@@ -1276,6 +1288,7 @@ export class HiveManager {
   setSizeSkipDeps(...a: Parameters<typeof hiveSizeSkip.setSizeSkipDeps>) { return hiveSizeSkip.setSizeSkipDeps.call(this, ...a); }
   revokeSizeSkip(...a: Parameters<typeof hiveSizeSkip.revokeSizeSkip>) { return hiveSizeSkip.revokeSizeSkip.call(this, ...a); }
   sizeSkipCtx(...a: Parameters<typeof hiveSizeSkip.sizeSkipCtx>) { return hiveSizeSkip.sizeSkipCtx.call(this, ...a); }
+  verdictOnlyStep(...a: Parameters<typeof hiveVerdictOnly.verdictOnlyStep>) { return hiveVerdictOnly.verdictOnlyStep.call(this, ...a); }
   sizeSkipStep(...a: Parameters<typeof hiveSizeSkip.sizeSkipStep>) { return hiveSizeSkip.sizeSkipStep.call(this, ...a); }
   revokeOrphanSizeSkip(...a: Parameters<typeof hiveSizeSkip.revokeOrphanSizeSkip>) { return hiveSizeSkip.revokeOrphanSizeSkip.call(this, ...a); }
   liveSizeSkip(...a: Parameters<typeof hiveSizeSkip.liveSizeSkip>) { return hiveSizeSkip.liveSizeSkip.call(this, ...a); }
@@ -1311,6 +1324,7 @@ export class HiveManager {
   sweepHeldAsks(...a: Parameters<typeof hiveAutoMerge.sweepHeldAsks>) { return hiveAutoMerge.sweepHeldAsks.call(this, ...a); }
   noteCarriedApproval(...a: Parameters<typeof hiveAutoMerge.noteCarriedApproval>) { return hiveAutoMerge.noteCarriedApproval.call(this, ...a); }
   markCardMerged(...a: Parameters<typeof hiveAutoMerge.markCardMerged>) { return hiveAutoMerge.markCardMerged.call(this, ...a); }
+  closeIfLanded(...a: Parameters<typeof landedClose.closeIfLanded>) { return landedClose.closeIfLanded.call(this, ...a); }
   dirtyCardFiles(...a: Parameters<typeof hiveAutoMerge.dirtyCardFiles>) { return hiveAutoMerge.dirtyCardFiles.call(this, ...a); }
   setRedOnBaseDeps(...a: Parameters<typeof hiveAutoMerge.setRedOnBaseDeps>) { return hiveAutoMerge.setRedOnBaseDeps.call(this, ...a); }
   checkRedOnBase(...a: Parameters<typeof hiveAutoMerge.checkRedOnBase>) { return hiveAutoMerge.checkRedOnBase.call(this, ...a); }
@@ -1343,6 +1357,13 @@ export class HiveManager {
   applyArchiveAgentMessage(...a: Parameters<typeof hiveTaskMessages.applyArchiveAgentMessage>) { return hiveTaskMessages.applyArchiveAgentMessage.call(this, ...a); }
   applyUnarchiveAgentMessage(...a: Parameters<typeof hiveTaskMessages.applyUnarchiveAgentMessage>) { return hiveTaskMessages.applyUnarchiveAgentMessage.call(this, ...a); }
   applyReviewVerdictsMessage(...a: Parameters<typeof hiveTaskMessages.applyReviewVerdictsMessage>) { return hiveTaskMessages.applyReviewVerdictsMessage.call(this, ...a); }
+  applyVaultPassMessage(...a: Parameters<typeof hiveTaskMessages.applyVaultPassMessage>) { return hiveTaskMessages.applyVaultPassMessage.call(this, ...a); }
+  applyVisualVerdictMessage(...a: Parameters<typeof hiveTaskMessages.applyVisualVerdictMessage>) { return hiveTaskMessages.applyVisualVerdictMessage.call(this, ...a); }
+  voidVisualVerdict(...a: Parameters<typeof hiveTaskMessages.voidVisualVerdict>) { return hiveTaskMessages.voidVisualVerdict.call(this, ...a); }
+  syncVisualVerdictHead(...a: Parameters<typeof hiveTaskMessages.syncVisualVerdictHead>) { return hiveTaskMessages.syncVisualVerdictHead.call(this, ...a); }
+  vaultPassStartText(...a: Parameters<typeof hiveTaskMessages.vaultPassStartText>) { return hiveTaskMessages.vaultPassStartText.call(this, ...a); }
+  pumpVaultPasses(...a: Parameters<typeof hiveTaskMessages.pumpVaultPasses>) { return hiveTaskMessages.pumpVaultPasses.call(this, ...a); }
+  vaultKeeperId(...a: Parameters<typeof hiveTaskMessages.vaultKeeperId>) { return hiveTaskMessages.vaultKeeperId.call(this, ...a); }
   applyClearPinMessage(...a: Parameters<typeof hiveTaskMessages.applyClearPinMessage>) { return hiveTaskMessages.applyClearPinMessage.call(this, ...a); }
   applyCapturePageMessage(...a: Parameters<typeof hiveTaskMessages.applyCapturePageMessage>) { return hiveTaskMessages.applyCapturePageMessage.call(this, ...a); }
 
@@ -1370,6 +1391,7 @@ export class HiveManager {
   activeCardsOf(...a: Parameters<typeof hiveTaskMessages.activeCardsOf>) { return hiveTaskMessages.activeCardsOf.call(this, ...a); }
   markJobWaiting(...a: Parameters<typeof hiveTaskMessages.markJobWaiting>) { return hiveTaskMessages.markJobWaiting.call(this, ...a); }
   recordJobResult(...a: Parameters<typeof hiveTaskMessages.recordJobResult>) { return hiveTaskMessages.recordJobResult.call(this, ...a); }
+  releaseOwnRestartPark(...a: Parameters<typeof hiveTaskMessages.releaseOwnRestartPark>) { return hiveTaskMessages.releaseOwnRestartPark.call(this, ...a); }
   recordUnityWait(...a: Parameters<typeof hiveTaskMessages.recordUnityWait>) { return hiveTaskMessages.recordUnityWait.call(this, ...a); }
   startedSessionOn(...a: Parameters<typeof hiveTaskMessages.startedSessionOn>) { return hiveTaskMessages.startedSessionOn.call(this, ...a); }
   blockCardWithNote(...a: Parameters<typeof hiveTaskMessages.blockCardWithNote>) { return hiveTaskMessages.blockCardWithNote.call(this, ...a); }
@@ -1407,6 +1429,7 @@ export class HiveManager {
   sweepOrphanedVerifying(...a: Parameters<typeof hiveContext.sweepOrphanedVerifying>) { return hiveContext.sweepOrphanedVerifying.call(this, ...a); }
   migrateBackloggedDoingCards(...a: Parameters<typeof hiveContext.migrateBackloggedDoingCards>) { return hiveContext.migrateBackloggedDoingCards.call(this, ...a); }
   migrateDailyReviewOrigins(...a: Parameters<typeof hiveContext.migrateDailyReviewOrigins>) { return hiveContext.migrateDailyReviewOrigins.call(this, ...a); }
+  settleDeadReview(...a: Parameters<typeof hiveContext.settleDeadReview>) { return hiveContext.settleDeadReview.call(this, ...a); }
   clearDeadReviewStamps(...a: Parameters<typeof hiveContext.clearDeadReviewStamps>) { return hiveContext.clearDeadReviewStamps.call(this, ...a); }
   clearStaleReviewHolds(...a: Parameters<typeof hiveContext.clearStaleReviewHolds>) { return hiveContext.clearStaleReviewHolds.call(this, ...a); }
   routeBossHold(...a: Parameters<typeof hiveBossHold.routeBossHold>) { return hiveBossHold.routeBossHold.call(this, ...a); }

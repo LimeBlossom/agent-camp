@@ -8,7 +8,7 @@ import { REQUEST_JOB_TOOL, fileJobRequest, requestJobTool } from './jobRequest';
 export const CLAUDE_HELPER_TOOL = 'claude_helper';
 /** Cheap models a Claude worker's helper and a card's exploration run on (card 2479): its own model would save nothing per token. */
 export const HELPER_MODEL_FAST = 'claude-haiku-5-5';
-export const HELPER_MODEL_CAPABLE = 'claude-sonnet-5-5';
+export const HELPER_MODEL_CAPABLE = 'claude-sonnet-5-6';
 /** Code and design reading needs judgment (Sonnet); the other kinds are lookups (Haiku). */
 const CAPABLE_KINDS: ReadonlySet<string> = new Set(['code', 'design', 'coverage']);
 export function helperModelForKind(kind?: string): string {

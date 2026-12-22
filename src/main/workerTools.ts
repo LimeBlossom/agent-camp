@@ -12,17 +12,23 @@ import { spawnSync } from 'node:child_process';
 import { TESTS_READY_EVIDENCE_MAX_CHARS, TOKENS_SHAPE, tokensError } from '../shared/closeFields';
 import { WORKER_WAIT_FORMS, workerWaitShapeError } from '../shared/waitingOn';
 import { branchCarries } from './cardClone';
-import { isReviewerRole } from '../shared/reviewReport';
+import { isReviewerRole, reviewReportError } from '../shared/reviewReport';
+import { cardSteps } from '../shared/cardSteps';
 import { FRICTION_ACT } from './friction';
 import { reviewVerdictsRequest, scorecardFindingIds } from './reviewVerdicts';
+import { VAULT_PASS_ACT, vaultPassRequest } from './vaultPass';
+import { VISUAL_VERDICT_ACT, isVisualReviewerRole, visualVerdictRequest } from './visualVerdict';
+import { keeperOf } from './vaultKeeper';
 import { projectEntry } from './projects';
 import { swapScreenshots } from './screenshotSwap';
 import { isMountLink } from './mountLinks';
+import { noRepoCard } from './noRepoCard';
 import { awaitQueuedEdit, sendMsg, type McpToolDefinition, type McpToolResponse } from './campTools';
 
 /** The one address a worker's done goes to. */
 const BOSS_ADDRESS = 'boss';
 const SUBJECT_MAX_CHARS = 100;
+const COMMIT_TITLE_MAX_CHARS = 70;
 const GIT_TIMEOUT_MS = 60_000;
 
 export const WORKER_PATCH_FIELDS = ['id', 'status', 'notesAppend', 'brief', 'briefAppend', 'result', 'escalate', 'stepDone', 'tokens', 'waitingOn', 'symptomCheck', 'cannotReproduce'] as const;
@@ -40,8 +46,9 @@ export const WORKER_MCP_TOOLS: McpToolDefinition[] = [
         brief: { type: 'string', description: 'Handoff brief: what was done, where, how it was checked' },
         summary: { type: 'string', description: 'One-line outcome; the commit message when commitMessage is not given, and the done subject' },
         paths: { type: 'array', items: { type: 'string' }, description: 'Repo-relative files to stage and commit; omit when everything is already staged or committed' },
-        commitMessage: { type: 'string', description: 'Commit message (default: summary)' },
+        commitMessage: { type: 'string', description: `Commit message: a title of at most ${COMMIT_TITLE_MAX_CHARS} characters, a blank line, then 5-7 one-line bullets (default: summary, refused when its first line is longer)` },
         uncovered: { type: 'array', description: 'Tests-only handoff: one entry per original step the tests do not cover ([] when every step has a test)', items: { type: 'object', properties: { step: { type: 'number' }, why: { type: 'string' } }, required: ['step', 'why'] } },
+        testsHead: { type: 'string', description: 'Tests-only handoff, sent with uncovered: the commit that holds your failing tests, when your worktree is already past it (the fix is committed on top). Must be that commit or an ancestor of your head; the base check runs there. Default: the newest commit whose whole diff from the base touches only test/ paths, else your worktree head.' },
         evidence: { type: 'string', description: `Tests-only handoff, sent with uncovered: the pasted run of these tests against the old code (failing, or hung and killed), or with your fix reverted, as text; at most ${TESTS_READY_EVIDENCE_MAX_CHARS} characters. Needed when the diff changes only test files and the tests pass on the merge base.` },
         tokens: { type: 'object', description: TOKENS_SHAPE, properties: { net: { type: 'string', enum: ['lower', 'same', 'higher'] }, adds: { type: 'string' }, removes: { type: 'string' }, payer: { type: 'string' }, reason: { type: 'string' } }, required: ['net', 'adds', 'removes', 'payer', 'reason'] },
         testsRun: { type: 'string', description: 'What you ran and the result, verbatim counts' },
@@ -132,15 +139,73 @@ export const REVIEWER_MCP_TOOLS: McpToolDefinition[] = [
   }
 ];
 
-/** The tools a worker session lists: the shared worker tools, plus review_verdict when the agent's registry role is Code Reviewer. */
+/** The vault keeper's verdict on a closed card the harness handed it (vaultPass.ts). Offered to the agent vault-inbox/KEEPER names. */
+export const KEEPER_MCP_TOOLS: McpToolDefinition[] = [
+  {
+    name: 'vault_pass',
+    description: 'Record your verdict on a closed card the harness sent you for its vault pass. Returns once the harness recorded it or refused it; the next waiting card is sent after that.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The card id from the vault pass mail' },
+        verdict: { type: 'string', description: 'One line: "written <note> <commit sha>", "known <where the vault already has it>" or "cut <why nothing here belongs in the vault>"' }
+      },
+      required: ['id', 'verdict']
+    }
+  }
+];
+
+/** The visual reviewer's harness-owned verdict on a card's still (visualVerdict.ts). Offered to visual reviewers only. */
+export const VISUAL_REVIEWER_MCP_TOOLS: McpToolDefinition[] = [
+  {
+    name: 'visual_verdict',
+    description: 'Record your visual PASS or FAIL on a card at its current branch head against an exact still image. The harness hashes the image, checks it postdates the head commit, and stores the verdict on the card.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: 'The card id' },
+        verdict: { type: 'string', enum: ['PASS', 'FAIL'], description: 'PASS or FAIL' },
+        head: { type: 'string', description: 'Git commit SHA of the branch head being judged' },
+        imagePath: { type: 'string', description: 'Absolute path to the full still image you judged' },
+        question: { type: 'string', description: 'What visual check or question you judged' }
+      },
+      required: ['id', 'verdict', 'head', 'imagePath', 'question']
+    }
+  }
+];
+
+/** Card 522: the typed review is listed on finish_card to reviewers only, so workers do not pay for it. */
+const REVIEW_FIELD = { type: 'object', description: 'Reviewers only, required on a review card: your typed review {card, head, verdict: accept | send_back, fixes, escalate, coverage, tokens, leftovers, reviewVerdicts, optional needs_boss}; it rides on the done and closes the review card. The review card text gives the exact shape. No commit or brief patch happens for a review card.' };
+
+/** The tools a worker session lists: the shared worker tools, plus review_verdict when the agent's registry role is Code Reviewer, vault_pass for the vault keeper, and visual_verdict for visual reviewers. */
 export function workerToolsFor(hiveRoot: string, agentId: string): McpToolDefinition[] {
-  return isReviewer(hiveRoot, agentId) ? [...WORKER_MCP_TOOLS, ...REVIEWER_MCP_TOOLS] : WORKER_MCP_TOOLS;
+  const reviewer = isReviewer(hiveRoot, agentId);
+  const visualReviewer = isVisualReviewer(hiveRoot, agentId);
+  const own = [
+    ...(reviewer ? REVIEWER_MCP_TOOLS : []),
+    ...(keeperOf(hiveRoot) === agentId ? KEEPER_MCP_TOOLS : []),
+    ...(visualReviewer ? VISUAL_REVIEWER_MCP_TOOLS : [])
+  ];
+  if (!reviewer) return own.length ? [...WORKER_MCP_TOOLS, ...own] : WORKER_MCP_TOOLS;
+  const base = WORKER_MCP_TOOLS.map((tool) => {
+    if (tool.name !== 'finish_card') return tool;
+    const schema = tool.inputSchema as { properties: Record<string, unknown> };
+    return { ...tool, inputSchema: { ...schema, properties: { ...schema.properties, review: REVIEW_FIELD } } };
+  }) as McpToolDefinition[];
+  return [...base, ...own];
 }
 
 function isReviewer(hiveRoot: string, agentId: string): boolean {
   try {
     const reg = JSON.parse(fs.readFileSync(path.join(hiveRoot, 'registry.json'), 'utf8')) as { agents?: Record<string, { role?: unknown }> };
     return isReviewerRole(reg.agents?.[agentId]?.role);
+  } catch { return false; }
+}
+
+function isVisualReviewer(hiveRoot: string, agentId: string): boolean {
+  try {
+    const reg = JSON.parse(fs.readFileSync(path.join(hiveRoot, 'registry.json'), 'utf8')) as { agents?: Record<string, { role?: unknown }> };
+    return isVisualReviewerRole(reg.agents?.[agentId]?.role);
   } catch { return false; }
 }
 
@@ -159,7 +224,7 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim
 const asResponse = (ok: boolean, text: string): McpToolResponse => ({ ...(ok ? {} : { isError: true }), content: [{ type: 'text', text }] });
 const refuse = (reason: string): McpToolResponse => asResponse(false, reason);
 
-interface CardRow { id?: string; assignee?: string; status?: string; branch?: string; resolvedBranch?: string; project?: string; testsReady?: { branch?: string; worktree?: string } }
+interface CardRow { reviewOf?: { card?: string; head?: string }; id?: string; assignee?: string; status?: string; branch?: string; resolvedBranch?: string; project?: string; testsReady?: { branch?: string; worktree?: string } }
 
 function readCard(hiveRoot: string, id: string): { card?: CardRow; error?: string } {
   try {
@@ -250,6 +315,33 @@ function commitWorktreeError(ctx: WorkerToolContext, cwd: string): string | unde
     return `the branch in ${cwd} was moved from another worktree: its files still hold ${last.out.slice(0, 9)} but HEAD is now ${head.out.slice(0, 9)}, so committing would revert the move. ${todo}`;
   }
   return undefined;
+}
+
+/** Card 424: bases a branch forks from, the order redOnBase resolves them in. */
+const TESTS_BASE_REFS = ['refs/heads/lime/local', 'refs/heads/main', 'refs/heads/master'];
+const TESTS_DIR_PREFIX = 'test/';
+
+/**
+ * Card 424: the commit a testsReady declares by default. The newest commit, walking up from the merge base, whose whole
+ * diff from the base touches only test/ paths; a worktree already at the fix commit on top still declares the tests
+ * commit under it. The worktree head when no such commit exists (the head itself is the tests commit, or none is tests-only).
+ */
+function testsPrefixHead(cwd: string, sha: string): string {
+  const ref = TESTS_BASE_REFS.find((r) => git(cwd, ['rev-parse', '--verify', '--quiet', r]).ok);
+  const mb = ref ? git(cwd, ['merge-base', sha, ref]) : undefined;
+  if (!mb?.ok || !mb.out) return sha;
+  const commits = git(cwd, ['rev-list', '--reverse', `${mb.out}..${sha}`]);
+  if (!commits.ok) return sha;
+  let last = sha;
+  let found = false;
+  for (const c of commits.out.split('\n').filter(Boolean)) {
+    const diff = git(cwd, ['diff', '--name-only', mb.out, c]);
+    const paths = diff.out.split('\n').filter(Boolean);
+    if (!diff.ok || !paths.length || !paths.every((p) => p.startsWith(TESTS_DIR_PREFIX))) break;
+    last = c;
+    found = true;
+  }
+  return found ? last : sha;
 }
 
 function git(cwd: string, args: string[]): { ok: boolean; out: string; raw: string } {
@@ -351,8 +443,60 @@ async function awaited(name: string, payload: Record<string, unknown>, file: str
   return awaitQueuedEdit(name, queued, payload, opts);
 }
 
+/** How long finish_card waits on the done's own receipt: the done gates answer a refusal before they rename the file away. */
+const DONE_REFUSAL_WAIT_MS = 15_000;
+const DONE_REFUSAL_POLL_MS = 25;
+
+/**
+ * Queues the done with a receiptId and waits for a harness refusal. The wait ends at the first receipt, or when the harness has taken the file
+ * (renamed it away) with no refusal. The done is never withdrawn: a held or accepted done stays the harness's, so finish_card reports success.
+ */
+async function queueDone(outboxDir: string, slug: string, payload: Record<string, unknown>, opts: WorkerToolOpts): Promise<McpToolResponse | undefined> {
+  const id = receiptId();
+  const file = queue(outboxDir, slug, { ...payload, receiptId: id });
+  const receiptPath = path.join(outboxDir, '.receipts', `${id}.json`);
+  const end = Date.now() + (opts.timeoutMs ?? DONE_REFUSAL_WAIT_MS);
+  const read = (): { outcome?: string; reason?: string } | undefined => {
+    try { const r = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as { outcome?: string; reason?: string }; try { fs.unlinkSync(receiptPath); } catch { /* best effort */ } return r; } catch { return undefined; }
+  };
+  for (;;) {
+    const r = read();
+    if (r) return r.outcome === 'refused' ? asResponse(false, JSON.stringify({ ok: false, reason: r.reason ?? 'the harness refused the done', note: 'done refused', tool: 'finish_card' })) : undefined;
+    if (!fs.existsSync(file)) { const late = read(); return late?.outcome === 'refused' ? asResponse(false, JSON.stringify({ ok: false, reason: late.reason ?? 'the harness refused the done', note: 'done refused', tool: 'finish_card' })) : undefined; }
+    if (Date.now() >= end) return undefined;
+    await new Promise((resolve) => setTimeout(resolve, opts.pollMs ?? DONE_REFUSAL_POLL_MS));
+  }
+}
+
+/** A harness refusal reaches the worker as {ok:false, reason} with the harness's reason verbatim, the shape patch_card returns. */
+function harnessRefusal(prefix: string, r: McpToolResponse): McpToolResponse {
+  return asResponse(false, JSON.stringify({ ok: false, reason: refusedReason(r), note: prefix, tool: 'finish_card' }));
+}
+
 function refusedReason(r: McpToolResponse): string {
   try { const j = JSON.parse(r.content[0].text) as { reason?: string; error?: string }; return j.reason ?? j.error ?? r.content[0].text; } catch { return r.content[0].text; }
+}
+
+/** A review card has no branch of its own: the typed review rides on the done and handleReviewerDone closes the card. */
+function finishReviewCard(args: Record<string, unknown>, ctx: WorkerToolContext, cardId: string, summary: string, brief: string): McpToolResponse {
+  const reviewed = readCard(ctx.hiveRoot, cardId).card?.reviewOf;
+  const src = readCard(ctx.hiveRoot, String(reviewed?.card)).card;
+  if (!src) return refuse(`the reviewed card ${reviewed?.card} cannot be read, so the step count is unknown. Nothing was sent.`);
+  let review: unknown = args.review;
+  if (typeof review === 'string') { try { review = JSON.parse(review); } catch { review = undefined; } }
+  if (!review || typeof review !== 'object' || Array.isArray(review)) {
+    return refuse(`${cardId} is a review card: finish_card needs the review parameter, your typed review object {card, head, verdict, fixes, escalate, coverage, tokens, leftovers, reviewVerdicts}. Nothing was committed or sent.`);
+  }
+  const steps = cardSteps(src as never);
+  const bad = reviewReportError(review, { steps: steps.length, titles: steps.map((x) => x.title) });
+  if (bad) return refuse(`${bad}. Nothing was sent.`);
+  const about = (review as { card?: string; head?: string }).card;
+  if (about !== reviewed?.card) return refuse(`review.card is ${about}, but ${cardId} reviews ${reviewed?.card}. Nothing was sent.`);
+  const head = (review as { head?: string }).head;
+  if (reviewed?.head && head !== reviewed.head) return refuse(`review.head is ${head}, but ${cardId} reviews head ${reviewed.head}. Nothing was sent.`);
+  const outboxDir = ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox');
+  queue(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: `${summary}\n${brief}`, review });
+  return asResponse(true, `review sent on ${cardId}; the harness closes the review card and records the verdict, or mails you the refusal`);
 }
 
 export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
@@ -362,10 +506,11 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   if (!cardId) return refuse('finish_card needs cardId');
   if (!brief) return refuse('finish_card needs a brief: what was done, where, and how it was checked. Nothing was committed or sent.');
   if (!summary) return refuse('finish_card needs a summary line. Nothing was committed or sent.');
-  const bad = pathsError(args.paths) ?? uncoveredError(args.uncovered) ?? evidenceError(args.evidence, args.uncovered);
+  const bad = pathsError(args.paths) ?? uncoveredError(args.uncovered) ?? evidenceError(args.evidence, args.uncovered) ?? (args.testsHead !== undefined && !Array.isArray(args.uncovered) ? 'testsHead goes with uncovered: testsReady is sent only with uncovered, so pass uncovered ([] when every step has a test) with the testsHead' : undefined);
   if (bad) return refuse(`${bad}. Nothing was committed or sent.`);
   const own = ownCardError(ctx, cardId);
   if (own) return refuse(`${own}. Nothing was committed or sent.`);
+  if (readCard(ctx.hiveRoot, cardId).card?.reviewOf && isReviewer(ctx.hiveRoot, ctx.agentId)) return finishReviewCard(args, ctx, cardId, summary, brief);
   if (args.tokens !== undefined) {
     const err = tokensError(args.tokens) ?? ((args.tokens as { limeApproval?: unknown }).limeApproval !== undefined ? 'tokens.limeApproval is the harness\'s to write; leave it out' : undefined);
     if (err) return refuse(`${err}. Nothing was committed or sent.`);
@@ -373,6 +518,19 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   const outboxDir = ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox');
   const inboxDir = ctx.inboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'inbox');
 
+  // A card with no project, branch or tests handoff, run from a non-git scratch dir, has no repo work: record the result and close with no merge.
+  if (noRepoCard(readCard(ctx.hiveRoot, cardId).card) && !git(ctx.cwd, ['rev-parse', '--git-dir']).ok) {
+    if (Array.isArray(args.uncovered)) return refuse('uncovered sends tests-ready, which needs a git branch; this card has none. Nothing was committed or sent.');
+    const noRepoPatch = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body: { id: cardId, brief, result: summary, ...(args.tokens !== undefined ? { tokens: args.tokens } : {}) } };
+    const noRepoFile = queue(outboxDir, `patch-${cardId}`, noRepoPatch);
+    const noRepoPatched = await awaited('patch_card', noRepoPatch, noRepoFile, opts);
+    if (noRepoPatched.isError) return harnessRefusal('brief not written, done not sent', noRepoPatched);
+    const noRepoTests = str(args.testsRun);
+    const noRepoDone = await queueDone(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, noRepo: true, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: [summary, 'No repo work (no project or branch); closes with merge:false.', ...(noRepoTests ? [`Tests: ${noRepoTests}`] : []), 'Brief is on the card.'].join('\n') }, opts);
+    if (noRepoDone) return noRepoDone;
+    const noRepoAck = ackInbox(inboxDir, cardId, Array.isArray(args.ack) ? (args.ack as unknown[]).filter((a): a is string => typeof a === 'string') : []);
+    return asResponse(true, `no repo work; brief written; done sent to the Boss (closes with no merge); ${noRepoAck.filed} inbox notice(s) filed${noRepoAck.kept.length ? `; action-required kept (hive-ack <id> --action): ${noRepoAck.kept.join(', ')}` : ''}.`);
+  }
   const bound = cardWorktree(ctx, cardId);
   if (bound.error) return refuse(`${bound.error}. Nothing was committed or sent.`);
   const cwd = bound.cwd;
@@ -394,29 +552,43 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
 
   let committed = false;
   const toAdd = (args.paths as string[] | undefined) ?? [];
+  const message = str(args.commitMessage) ?? summary;
+  const title = message.split('\n')[0];
+  if ((toAdd.length || stagedPaths(cwd).length) && title.length > COMMIT_TITLE_MAX_CHARS) {
+    return refuse(`the commit title is ${title.length} characters; keep it under ${COMMIT_TITLE_MAX_CHARS + 1}. Pass commitMessage: a short title, a blank line, then 5-7 one-line bullets. Nothing was committed or sent.`);
+  }
   if (toAdd.length) {
     const add = git(cwd, ['add', '--', ...toAdd]);
     if (!add.ok) return refuse(`git add failed: ${add.out}`);
   }
   if (stagedPaths(cwd).length) {
-    const commit = git(cwd, ['commit', '-m', str(args.commitMessage) ?? summary]);
+    const commit = git(cwd, ['commit', '-m', message]);
     if (!commit.ok) return refuse(`git commit failed: ${commit.out}`);
     committed = true;
   }
   const head = git(cwd, ['rev-parse', 'HEAD']);
   if (!head.ok) return refuse(`git rev-parse failed: ${head.out}`);
   const sha = head.out;
+  let declaredHead = Array.isArray(args.uncovered) ? testsPrefixHead(cwd, sha) : sha;
+  if (args.testsHead !== undefined) {
+    // Card 424: the declared tests commit, not the worktree HEAD, so a worktree already at the fix is still checked at the tests.
+    const named = str(args.testsHead);
+    const full = named ? git(cwd, ['rev-parse', '--verify', '--quiet', `${named}^{commit}`]) : undefined;
+    if (!full?.ok || !full.out || !git(cwd, ['merge-base', '--is-ancestor', full.out, sha]).ok) return refuse(`testsHead ${String(args.testsHead)} is not a commit at or below your head ${sha.slice(0, 9)} in ${cwd}. Nothing was sent.`);
+    declaredHead = full.out;
+  }
 
   const patchBody: Record<string, unknown> = { id: cardId, brief, result: summary, ...(args.tokens !== undefined ? { tokens: args.tokens } : {}) };
-  if (Array.isArray(args.uncovered)) patchBody.testsReady = { branch: branch.out, worktree: cwd, head: sha, uncovered: args.uncovered, ...(str(args.evidence) ? { evidence: str(args.evidence) } : {}) };
+  if (Array.isArray(args.uncovered)) patchBody.testsReady = { branch: branch.out, worktree: cwd, head: declaredHead, uncovered: args.uncovered, ...(str(args.evidence) ? { evidence: str(args.evidence) } : {}) };
   const patchPayload = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body: patchBody };
   const patchFile = queue(outboxDir, `patch-${cardId}`, patchPayload);
   const patched = await awaited('patch_card', patchPayload, patchFile, opts);
-  if (patched.isError) return refuse(`${committed ? `committed ${sha.slice(0, 9)}, ` : ''}brief not written, done not sent: ${refusedReason(patched)}`);
+  if (patched.isError) return harnessRefusal(`${committed ? `committed ${sha.slice(0, 9)}, ` : ''}brief not written, done not sent`, patched);
 
   const tests = str(args.testsRun);
   const doneBody = [summary, `Branch ${branch.out} @ ${sha}${committed ? ' (committed by finish_card)' : ''}.`, ...(tests ? [`Tests: ${tests}`] : []), 'Brief is on the card.'].join('\n');
-  queue(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: doneBody });
+  const doneRefused = await queueDone(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: doneBody }, opts);
+  if (doneRefused) return doneRefused;
 
   const extra = Array.isArray(args.ack) ? (args.ack as unknown[]).filter((a): a is string => typeof a === 'string') : [];
   const acked = ackInbox(inboxDir, cardId, extra);
@@ -507,12 +679,30 @@ export async function reviewVerdictTool(args: Record<string, unknown>, ctx: Work
   return awaited('review_verdict', payload, file, opts);
 }
 
+export async function vaultPassTool(args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
+  if (keeperOf(ctx.hiveRoot) !== ctx.agentId) return refuse('vault_pass is for the vault keeper; other agents put what they learn on their card');
+  const check = vaultPassRequest({ id: args.id, verdict: args.verdict });
+  if (!check.ok) return refuse(`${check.error}; nothing was queued`);
+  const payload = { to: 'harness', act: VAULT_PASS_ACT, subject: `vault pass ${check.id}`, receiptId: receiptId(), body: { id: check.id, verdict: check.verdict } };
+  const file = queue(ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox'), `vault-pass-${check.id.replace(/[^A-Za-z0-9]+/g, '-')}`, payload);
+  return awaited('vault_pass', payload, file, opts);
+}
+
 function swapOwn(a: Record<string, unknown>, ctx: WorkerToolContext): McpToolResponse {
   const cardId = str(a.card_id) ?? '';
   const bad = ownCardError(ctx, cardId);
   if (bad) return refuse(bad);
   const r = swapScreenshots({ hiveRoot: ctx.hiveRoot, cardId, images: Array.isArray(a.images) ? a.images.map(String) : [] });
   return { ...(r.ok ? {} : { isError: true }), content: [{ type: 'text', text: JSON.stringify(r) }] };
+}
+
+export async function visualVerdictTool(args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
+  if (!isVisualReviewer(ctx.hiveRoot, ctx.agentId)) return refuse('visual_verdict is only for visual reviewer agents (e.g. Snivy)');
+  const check = visualVerdictRequest(args);
+  if (!check.ok) return refuse(`${check.error}; nothing was queued`);
+  const payload = { to: 'harness', act: VISUAL_VERDICT_ACT, subject: `visual verdict ${check.id}`, receiptId: receiptId(), body: { id: check.id, verdict: check.verdict, head: check.head, imagePath: check.imagePath, question: check.question } };
+  const file = queue(ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox'), `visual-verdict-${check.id.replace(/[^A-Za-z0-9]+/g, '-')}`, payload);
+  return awaited('visual_verdict', payload, file, opts);
 }
 
 export async function handleWorkerToolCall(name: string, args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
@@ -524,6 +714,8 @@ export async function handleWorkerToolCall(name: string, args: Record<string, un
       case 'swap_screenshots': return swapOwn(args, ctx);
       case 'report_friction': return reportFrictionTool(args, ctx);
       case 'review_verdict': return await reviewVerdictTool(args, ctx, opts);
+      case 'vault_pass': return await vaultPassTool(args, ctx, opts);
+      case 'visual_verdict': return await visualVerdictTool(args, ctx, opts);
       default: return refuse(`Unknown tool: ${name}`);
     }
   } catch (e) {

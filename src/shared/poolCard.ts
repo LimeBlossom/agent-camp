@@ -30,11 +30,19 @@ const generic = (kind: unknown): kind is PoolKind => kind === 'code' || kind ===
 /** A step with no kind is the default 'work' step and counts as code, like a card with no kind. */
 export const stepKind = (step: { kind?: unknown }): unknown => step.kind ?? 'code';
 
+/** The worker kind a step needs, or undefined for a step no pool worker takes. Card 601: a design step is the same
+ *  worker's reasoning work as code, so it needs a code worker (the deflake and known-red fix cards start with one). */
+export function poolStepKind(step: { kind?: unknown }): PoolKind | undefined {
+  const kind = stepKind(step);
+  if (kind === 'design') return 'code';
+  return generic(kind) ? kind : undefined;
+}
+
 export function poolKinds(card: PoolCard): PoolKind[] {
   if (card.kind != null && !generic(card.kind)) return [];
   if (card.steps != null && stepsError(card.steps)) return [];
-  const kinds = cardSteps(card).map(stepKind);
-  return kinds.every(generic) ? kinds : [];
+  const kinds = cardSteps(card).map(poolStepKind);
+  return kinds.every((k): k is PoolKind => k !== undefined) ? kinds : [];
 }
 
 /** `closing` is a patch that closes the card (status done) or supersedes it: the card leaves the pool's work, so the
@@ -67,7 +75,7 @@ export function previousAssignee(card: PoolCard & { notes?: unknown }): string {
 export function needsChosenWorker(card: PoolCard): boolean {
   if (card.steps != null && stepsError(card.steps)) return false;
   if (card.kind != null && !generic(card.kind) && typeof card.kind === 'string') return true;
-  return cardSteps(card).some((step) => !generic(stepKind(step)));
+  return cardSteps(card).some((step) => poolStepKind(step) === undefined);
 }
 
 /** The capabilities a worker is configured for; undefined when the worker is not modelled (a manual assignee outside the pool config). */

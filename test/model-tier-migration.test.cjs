@@ -10,7 +10,7 @@ const c = (model) => ({ provider: 'claude', model });
 const agy = (model) => ({ provider: 'antigravity', model });
 const codex = (model) => ({ provider: 'codex', model });
 const OPUS = c('claude-opus-5-5');
-const SONNET = c('claude-sonnet-5-5');
+const SONNET = c('claude-sonnet-5-6');
 const FABLE = c('claude-fable-5-2');
 
 /** The camp's roster ladders and current engines as fleet.json showed them on 2026-11-20. */
@@ -20,8 +20,8 @@ const LIVE = {
     { id: 'piplup', provider: 'antigravity', model: 'Gemini 3.8 Flash (Medium)', models: [SONNET, codex('gpt-6-luna'), agy('Gemini 3.8 Flash (Medium)')] },
     { id: 'scorbunny', provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, SONNET, agy('Gemini 4 Argon (Medium)'), codex('gpt-6.2-sol')] },
     { id: 'bulbasaur', provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, agy('claude-opus-5-5-medium')] },
-    { id: 'grookey', provider: 'claude', model: 'claude-sonnet-5-5', models: [SONNET, agy('claude-sonnet-5-5-medium')] },
-    { id: 'fennekin', provider: 'claude', model: 'claude-sonnet-5-5', models: [agy('claude-sonnet-5-5-medium'), SONNET] },
+    { id: 'grookey', provider: 'claude', model: 'claude-sonnet-5-6', models: [SONNET, agy('claude-sonnet-5-5-medium')] },
+    { id: 'fennekin', provider: 'claude', model: 'claude-sonnet-5-6', models: [agy('claude-sonnet-5-5-medium'), SONNET] },
     { id: 'chikorita', provider: 'claude', model: 'claude-opus-5-5', models: [OPUS, SONNET] },
     { id: 'quaxly', provider: 'antigravity', model: 'Gemini 3.8 Flash (High)', models: [agy('Gemini 3.8 Flash (High)'), codex('gpt-6-luna')] },
     { id: 'snivy', provider: 'claude', model: 'claude-opus-5-5', models: [agy('Gemini 4 Argon (Medium)'), OPUS] },
@@ -45,7 +45,7 @@ test('the live fleet migrates to one list per tier, ordered by how agents ranked
     'antigravity/claude-opus-5-5-medium', 'antigravity/claude-opus-5-5-high'
   ]);
   assert.deepEqual(tiers.top.map(label), ['claude/claude-fable-5-2']);
-  assert.deepEqual(tiers.medium.map(label), ['claude/claude-sonnet-5-5', 'antigravity/claude-sonnet-5-5-medium']);
+  assert.deepEqual(tiers.medium.map(label), ['claude/claude-sonnet-5-6', 'antigravity/claude-sonnet-5-5-medium']);
   assert.deepEqual(tiers.light.map(label), ['antigravity/Gemini 3.8 Flash (High)', 'codex/gpt-6-luna', 'antigravity/Gemini 3.8 Flash (Medium)']);
 });
 
@@ -110,7 +110,7 @@ test('two caps on one model merge to the lower; an uncapped listing keeps the ca
 
 test('archived agents do not shape the lists', () => {
   const { tiers, agentTiers } = planTierMigration({
-    agents: [{ id: 'old', archived: true, provider: 'codex', model: 'gpt-6-luna', models: [codex('gpt-6-luna')] }, { id: 'a', provider: 'claude', model: 'claude-sonnet-5-5' }]
+    agents: [{ id: 'old', archived: true, provider: 'codex', model: 'gpt-6-luna', models: [codex('gpt-6-luna')] }, { id: 'a', provider: 'claude', model: 'claude-sonnet-5-6' }]
   });
   assert.deepEqual(tiers.light, []);
   assert.equal(agentTiers.old, undefined);

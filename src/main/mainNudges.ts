@@ -252,7 +252,7 @@ export function installNudges(): void {
     const wake = (f.cards.length > 0 || f.hasMail) && !holdsDormantWake(restartPending.state(), { live: false, hasMail: f.hasMail, cards: f.cards });
     if (!f.cards.length) agentPicker.forget(agentId);
     pendingCardCloses.delete(agentId);
-    ptyManager.kill(ptyId);
+    ptyManager.kill(ptyId, { caller: 'nudges', reason: 'a nudge flow ended the session' });
     teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:card-close-park', reason: 'session closed after its cards closed' });
     hive.appendLog({ kind: 'card-close', agentId, reason, next: f.cards.map((c) => String(c.id)) });
     console.log('[card-close]', agentId, reason, wake ? 'waking fresh' : 'parked');
@@ -284,7 +284,7 @@ export function installNudges(): void {
     if (!f.eligible || !f.canClose || !ptyId) return { closed: false, live };
     if (f.cards.some((c) => c.status === 'doing')) return { closed: false, live };
     lastModelClose.set(agentId, now);
-    ptyManager.kill(ptyId);
+    ptyManager.kill(ptyId, { caller: 'nudges', reason: 'a nudge flow ended the session' });
     teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:model-close-park', reason: 'session closed after its model finished its cards' });
     hive.appendLog({ kind: 'model-close', agentId, live, allowed: onList.map(entryLabel) });
     console.log('[model-close]', agentId, 'was running', live, 'outside', onList.map(entryLabel).join(', '));

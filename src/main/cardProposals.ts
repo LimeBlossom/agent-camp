@@ -2,8 +2,10 @@
  * Card proposals from Claude sessions outside the hive. A session calls propose_card on the
  * camp-propose MCP (campProposeMcpServer.ts), which drops one JSON file into
  * <hive>/card-proposals/. Main drains that folder into Boss mail; the Boss decides whether
- * a card exists. Outside sessions never get create_card. The same server lists open ASK MEs
- * and relays Lime's answer to one (askRelay.ts).
+ * a card exists. Outside sessions never get create_card. revise_proposal rewrites a proposal that
+ * is still in that folder. The same server lists open ASK MEs,
+ * relays Lime's answer to one (askRelay.ts), closes a Rulings card (rulingClose.ts) and takes a
+ * report that outside work finished a card (outsideDone.ts).
  */
 
 import * as fs from 'node:fs';
@@ -13,6 +15,8 @@ import type { HiveMessage } from './hive';
 import { DEFAULT_DROP_FOLDERS, processDropFolder } from './dropFolders';
 import { listOpenAsks, writeAskAnswer } from './askRelay';
 import { writeRulingClose } from './rulingClose';
+import { writeOutsideDone } from './outsideDone';
+import { SAVE_OPPORTUNITY, SAVE_OPPORTUNITY_TOOL, saveOpportunity } from './opportunityTool';
 import { CARD_PROPOSALS_DIR, PROPOSAL_WHEN, readProposalWhen, type ProposalWhen } from './proposalWhen';
 
 export { CARD_PROPOSALS_DIR, PROPOSAL_WHEN, readProposalWhen, type ProposalWhen } from './proposalWhen';
@@ -26,12 +30,13 @@ export interface CardProposal {
   when?: ProposalWhen;
   source: string;
   proposedAt: string;
+  revisedAt?: string;
 }
 
 export const PROPOSE_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'propose_card',
-    description: 'Propose a Poke Camp card for work too large to do now, such as a structural fix for recurring friction. The Boss decides whether it becomes a card and who takes it.',
+    description: 'Propose a Poke Camp card for work too large to do now, such as a structural fix for recurring friction. The Boss decides whether it becomes a card and who takes it. It works whether Camp is open or closed: a proposal waits in the queue until the Boss next reads it, so never hold one back or relaunch Camp to send it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -41,6 +46,21 @@ export const PROPOSE_MCP_TOOLS: McpToolDefinition[] = [
         priority: { type: 'string', description: 'Suggested priority: high, medium, or low. "next" (ahead of high) only when Lime himself asked for it on this item.' },
       },
       required: ['title', 'description', 'project']
+    }
+  },
+  {
+    name: 'revise_proposal',
+    description: 'Change a card proposal that is still queued, before the Boss has read it. Give the file propose_card returned and only the fields to change. Camp mails the queue to the Boss within a minute while it runs, so this mostly applies while Camp is closed. A proposal the Boss already has is refused; send a new propose_card saying what changed instead.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        proposal: { type: 'string', description: 'The proposal file: the path propose_card returned, or its file name' },
+        title: { type: 'string', description: 'New title' },
+        description: { type: 'string', description: 'New description, whole: it replaces the old one' },
+        project: { type: 'string', enum: VALID_PROJECTS as unknown as string[], description: 'New project name' },
+        priority: { type: 'string', description: 'New suggested priority: high, medium, or low' }
+      },
+      required: ['proposal']
     }
   },
   {
@@ -71,15 +91,29 @@ export const PROPOSE_MCP_TOOLS: McpToolDefinition[] = [
       },
       required: ['cardId', 'answer']
     }
-  }
+  },
+  {
+    name: 'report_card_done',
+    description: "Report that this session finished the work a card covers. With limeApproval, and a card nobody in the hive holds (todo, unassigned or the Boss's, no branch, no review, no open ASK ME), Camp closes the card within seconds with the report as its result. Any other report is noted on the card and mailed to the Boss, who reviews it and closes the card. Refuses an unknown card, a card already done and a Rulings card (use close_ruling). Returns the card id and title so you can confirm it was the right card.",
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cardId: { type: 'string', description: 'Id of the card the work covers' },
+        result: { type: 'string', description: 'What was done: the commits, the checks run and their results, and anything left open' },
+        limeApproval: { type: 'string', description: "Lime's approving words about this work, given in this session. Leave it out when he has not approved it; never write it for him." }
+      },
+      required: ['cardId', 'result']
+    }
+  },
+  SAVE_OPPORTUNITY_TOOL
 ];
 
-/** The propose tool with its `project` enum read from `<hive>/projects.json`. */
+/** The tools, with each `project` enum read from `<hive>/projects.json`. */
 export function getProposeMcpTools(hiveRoot?: string): McpToolDefinition[] {
   const projects = [...getValidProjects(hiveRoot)];
   return PROPOSE_MCP_TOOLS.map((tool) => ({
     ...tool,
-    ...(tool.name === 'propose_card'
+    ...(tool.inputSchema.properties.project
       ? { inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, project: { ...(tool.inputSchema.properties.project as object), enum: projects } } } }
       : {})
   }));
@@ -120,6 +154,58 @@ export function writeProposal(
   return { ok: true, path: file };
 }
 
+/** The drain matches *.json only, so a proposal under this suffix is out of its reach while it is rewritten. */
+const REVISING_SUFFIX = '.revising';
+
+/**
+ * Rewrites a proposal that still waits in card-proposals. The file is first renamed out of the drain's
+ * match, so the drain cannot mail the old text and then file the new text as sent.
+ */
+export function reviseProposal(
+  hiveRoot: string,
+  args: Record<string, unknown>,
+  now = new Date()
+): { ok: boolean; path?: string; error?: string } {
+  const name = path.basename(str(args.proposal));
+  if (!name || name.startsWith('.') || !name.endsWith('.json')) return { ok: false, error: 'proposal is required: the file path or name propose_card returned' };
+  const changes: Partial<CardProposal> = {};
+  for (const field of ['title', 'description', 'project', 'priority'] as const) {
+    if (args[field] !== undefined) changes[field] = str(args[field]);
+  }
+  if (!Object.keys(changes).length) return { ok: false, error: 'give at least one of title, description, project, priority to change' };
+  if (changes.title === '') return { ok: false, error: 'title cannot be emptied' };
+  if (changes.description === '') return { ok: false, error: 'description cannot be emptied' };
+  if (changes.project !== undefined && !getValidProjects(hiveRoot).includes(changes.project)) {
+    return { ok: false, error: `project must be one of: ${getValidProjects(hiveRoot).join(', ')}` };
+  }
+  const dir = path.join(hiveRoot, CARD_PROPOSALS_DIR);
+  const file = path.join(dir, name);
+  const held = `${file}${REVISING_SUFFIX}`;
+  // A revise that died mid-rewrite leaves the proposal under the held name, where the drain never looks.
+  if (fs.existsSync(held) && !fs.existsSync(file)) fs.renameSync(held, file);
+  try {
+    fs.renameSync(file, held);
+  } catch {
+    if (fs.existsSync(path.join(dir, '.done', name))) {
+      return { ok: false, error: `${name} already reached the Boss, so it can no longer be revised. Send a new propose_card titled "Update: <its title>" saying what changed.` };
+    }
+    return { ok: false, error: `no queued proposal ${name} in ${dir}` };
+  }
+  try {
+    const queued: unknown = JSON.parse(fs.readFileSync(held, 'utf8'));
+    if (!queued || typeof queued !== 'object' || Array.isArray(queued)) throw new Error(`${name} is not a proposal`);
+    const revised = { ...(queued as CardProposal), ...changes, revisedAt: now.toISOString() };
+    if (revised.priority === '') delete revised.priority;
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(revised, null, 2), 'utf8');
+    fs.renameSync(`${file}.tmp`, file);
+    fs.rmSync(held);
+    return { ok: true, path: file };
+  } catch (e) {
+    if (!fs.existsSync(file)) fs.renameSync(held, file);
+    return { ok: false, error: `could not revise ${name}: ${e instanceof Error ? e.message : String(e)}` };
+  }
+}
+
 /** Sends each pending proposal to the Boss and moves it to .done; a proposal that fails to send stays for the next tick. */
 export function drainProposals(hiveRoot: string, deliver: (msg: Partial<HiveMessage>) => void): number {
   const lane = DEFAULT_DROP_FOLDERS.find((f) => f.dir === CARD_PROPOSALS_DIR)!;
@@ -135,7 +221,11 @@ export function handleProposeMcpCall(
   try {
     if (toolName === 'propose_card') {
       const r = writeProposal(context.hiveRoot, args, context.cwd);
-      return r.ok ? text(`Proposed. The Boss will see it within a minute while Poke Camp runs (${r.path}).`) : text(r.error ?? 'failed', true);
+      return r.ok ? text(`Proposed (${r.path}). It is queued: the Boss reads it within a minute while Camp runs, or when Camp next starts if it is closed. Nothing more to do.`) : text(r.error ?? 'failed', true);
+    }
+    if (toolName === 'revise_proposal') {
+      const r = reviseProposal(context.hiveRoot, args);
+      return r.ok ? text(`Revised. The Boss gets this version when Camp next mails the queue (${r.path}).`) : text(r.error ?? 'failed', true);
     }
     if (toolName === 'list_open_asks') {
       const asks = listOpenAsks(context.hiveRoot);
@@ -153,6 +243,17 @@ export function handleProposeMcpCall(
       return r.ok
         ? text(`Close queued for ruling card ${r.cardId} (${r.title}). Camp records the answer as its result and marks it done within seconds.`)
         : text(r.error ?? 'failed', true);
+    }
+    if (toolName === 'report_card_done') {
+      const r = writeOutsideDone(context.hiveRoot, { cardId: args.cardId, result: args.result, limeApproval: args.limeApproval }, context.cwd);
+      if (!r.ok) return text(r.error ?? 'failed', true);
+      return text(r.approved
+        ? `Report queued for card ${r.cardId} (${r.title}). While Camp runs it closes the card within seconds if nobody in the hive holds it; otherwise the Boss gets the report to review.`
+        : `Report queued for card ${r.cardId} (${r.title}). It carries no approval from Lime, so the Boss gets it to review and close while Camp runs.`);
+    }
+    if (toolName === SAVE_OPPORTUNITY) {
+      const r = saveOpportunity(context.hiveRoot, args, context.cwd);
+      return text(r.text, !r.ok);
     }
     return text(`Unknown tool: ${toolName}`, true);
   } catch (e) {

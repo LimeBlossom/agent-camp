@@ -6,14 +6,31 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
-const { CAMP_BATCH_SIZE_MAX, GATE_CONFLICT_STACKS_MAX, git, batchFloor, drained, reviewFloor } = require('../test-support/camp-batch-gate-fixture.cjs');
+const { CAMP_BATCH_SIZE_MAX, GATE_CONFLICT_STACKS_MAX, git, batchFloor, drained, drainedAll, reviewFloor } = require('../test-support/camp-batch-gate-fixture.cjs');
+
+test('drained waits for a lane link queued after the first snapshot, which a one-shot await of campSuiteQueue misses', async () => {
+  const { HiveManager } = require('../test-support/camp-batch-gate-fixture.cjs');
+  const hive = Object.create(HiveManager.prototype);
+  hive.campSuiteLane = hive.campSuiteLane2 = hive.gtSuiteLane = hive.campMergeLane = Promise.resolve();
+  let release; const late = new Promise((r) => { release = r; });
+  const snapshot = hive.campSuiteQueue;
+  let lateDone = false;
+  // A job running inside the snapshot links its next turn (a bisect half) after the snapshot was taken.
+  snapshot.then(() => { hive.campMergeLane = late.then(() => { lateDone = true; }); });
+  await snapshot;
+  assert.equal(lateDone, false, 'a one-shot await returns before the late link settles');
+  const waiting = drained(hive);
+  release();
+  await waiting;
+  assert.equal(lateDone, true);
+});
 
 test('a red Camp batch bisects: only the bad done is declined', async (t) => {
   const f = batchFloor(t, ['w/a', 'w/b', 'w/c'], 'w-b.txt');
   const logs = [];
   const log = f.hive.appendLog.bind(f.hive);
   f.hive.appendLog = (e) => { logs.push(e); return log(e); };
-  await f.hive.campSuiteQueue;
+  await drained(f.hive);
   assert.equal(logs.find((e) => e.kind === 'suite-finished' && e.branch === 'w/a').suiteRuns, logs.find((e) => e.kind === 'camp-batch-gate').runs);
   assert.deepEqual(f.gates[0], ['w-a.txt', 'w-b.txt', 'w-c.txt']);
   assert.equal(f.results['w/a'].result?.ok, true, JSON.stringify(f.results['w/a']));
@@ -109,8 +126,7 @@ test('early conflict runs in different files resolve side by side, within the st
     await sideBySide;
     try { return await real(plan, prepared, ...rest); } finally { active--; }
   };
-  await drained(f.hive);
-  await f.hive.earlyConflictChain;
+  await drainedAll(f.hive);
   assert.ok(peak > 1, `peak ${peak}`);
   assert.ok(peak <= GATE_CONFLICT_STACKS_MAX, `peak ${peak}`);
   assert.equal(f.hive.conflictStacks.length, 3);

@@ -753,3 +753,69 @@ test('work 3: createStallNudgeHandler guards re-entrancy and re-reads live state
     assert.equal(h.nudges.length, 0);
   }
 });
+
+// Card 813: a proxy child that dies young took its proxies (and their proxy.sock listeners) with it; nothing started them again.
+test('a young proxy child death reports the lost sockets and the registry restarts them on a fresh child', async (t) => {
+  const { mkdtempSync: mk, rmSync: rm, writeFileSync: wf } = require('node:fs');
+  const { ROOT, JailProxyHost } = require('../test-support/jail-proxy-off-main-fixture.cjs');
+  const { JailProxyRegistry } = jailProxyMod;
+  const dir = realpathSync(mk(join(jailFixtureRoot(), 'jail-lost-')));
+  const script = join(dir, 'child.cjs');
+  wf(script, `require(${JSON.stringify(join(ROOT, 'test-support/load-ts.cjs'))})('src/main/jailProxyChild.ts');\n`);
+  const sock = join(dir, 'proxy.sock');
+  let onLostCalls;
+  const lost = new Promise((res) => { onLostCalls = res; });
+  const host = new JailProxyHost({ script, now: () => 0, onLost: (socks) => onLostCalls(socks) });
+  t.after(() => { host.dispose(); rm(dir, { recursive: true, force: true }); });
+  const reg = new JailProxyRegistry();
+  const open = (cfg) => host.startJail({ sock: cfg.sock, allow: () => ['example.com'], loopbackPorts: [], onDeny() {} });
+  const cfg = { ptyId: 'p1', sock, provider: 'claude', netDir: dir, loopbackPorts: [], localOnly: false };
+  assert.equal(await reg.start('w1', cfg, open), null);
+  assert.equal((await jailProxyMod.probeJailProxy(sock)).ok, true);
+
+  host.child.kill('SIGKILL');
+  assert.deepEqual(await lost, [sock]);
+  assert.equal((await jailProxyMod.probeJailProxy(sock)).ok, false, 'the dead child left no answering proxy.sock');
+
+  const ids = await reg.restartBySocks([sock], (id, c) => open(c));
+  assert.deepEqual(ids, ['w1']);
+  assert.equal((await jailProxyMod.probeJailProxy(sock)).ok, true, 'the restarted proxy answers on the same socket');
+});
+
+// Card 813 send-back 2: a child that keeps dying young is restarted a bounded number of times, then logged and left dead.
+test('consecutive young proxy child deaths are capped, logged, and leave the socket non-answering', async (t) => {
+  const { mkdtempSync: mk, rmSync: rm, writeFileSync: wf } = require('node:fs');
+  const { ROOT, JailProxyHost } = require('../test-support/jail-proxy-off-main-fixture.cjs');
+  const { MAX_YOUNG_RESTARTS } = require('../test-support/load-ts.cjs')('src/main/jailProxyHost.ts');
+  const { JailProxyRegistry } = jailProxyMod;
+  const dir = realpathSync(mk(join(jailFixtureRoot(), 'jail-cap-')));
+  const script = join(dir, 'child.cjs');
+  wf(script, `require(${JSON.stringify(join(ROOT, 'test-support/load-ts.cjs'))})('src/main/jailProxyChild.ts');\n`);
+  const sock = join(dir, 'proxy.sock');
+  const rows = [];
+  let lostCalls = 0;
+  let settle; const capped = new Promise((res) => { settle = res; });
+  let restarts = Promise.resolve();
+  const reg = new JailProxyRegistry();
+  const open = (cfg) => host.startJail({ sock: cfg.sock, allow: () => ['example.com'], loopbackPorts: [], onDeny() {} });
+  const host = new JailProxyHost({
+    script,
+    now: () => 0,
+    log: (row) => { rows.push(row); if (row.kind === 'jail-proxy-restart-capped') settle(); },
+    onLost: (socks) => { lostCalls++; restarts = restarts.then(() => reg.restartBySocks(socks, (id, c) => open(c))); }
+  });
+  t.after(() => { host.dispose(); rm(dir, { recursive: true, force: true }); });
+  const cfg = { ptyId: 'p1', sock, provider: 'claude', netDir: dir, loopbackPorts: [], localOnly: false };
+  assert.equal(await reg.start('w1', cfg, open), null);
+  for (;;) {
+    const before = rows.length;
+    host.child.kill('SIGKILL');
+    // wait for this death's row (state, not a clock), then for any restart it triggered
+    while (rows.length === before) await new Promise((r) => setImmediate(r));
+    await restarts;
+    if (rows.some((r) => r.kind === 'jail-proxy-restart-capped')) break;
+  }
+  await capped;
+  assert.equal(lostCalls, MAX_YOUNG_RESTARTS, 'onLost fires at most MAX_YOUNG_RESTARTS times in a row');
+  assert.equal((await jailProxyMod.probeJailProxy(sock)).ok, false, 'the entry is left non-answering');
+});

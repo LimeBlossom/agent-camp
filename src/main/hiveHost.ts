@@ -2,6 +2,7 @@
 // (CAMP_HIVE_HOST=1) and the whole hive backend (HiveManager, its timers, HookServer, brokers) runs here, so a
 // blocking hive timer never freezes window and input handling in main. Nothing that imports electronBridge may load
 // before setHostContext: the bridge picks its Electron shims at module load. Hence the dynamic import below.
+import './campTmpRoot';
 import { createHostRuntime, type HostPort, type HostRuntime } from './hostRuntime';
 import { createHostDesktopSeam } from './hostDesktopSeam';
 import { setHostContext, syncWindows, rpc, rpcReply, appEvent, setHostExitHook, type HostInit } from './hostElectron';

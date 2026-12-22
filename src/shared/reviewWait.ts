@@ -151,6 +151,25 @@ export function clearReviewerStampFor<T extends Card>(ledger: readonly T[], pare
   return ledger.map((t) => (t === p ? clearStamp(t) : t));
 }
 
+export type DeadReviewSettle = { action: 'none' } | { action: 'accept' | 'reissue' } | { action: 'send_back'; report: Record<string, unknown> };
+
+/** Card 453: what a reviewer-stage record owes when its review card is missing or closed. A stored verdict at the
+ *  open round and head is applied (accept, send_back); anything else clears the record so the review is reissued.
+ *  'none': the card is closed, not in the reviewer stage, passed, or its review card is still live. */
+export function settleDeadReview(ledger: readonly Card[], source: string): DeadReviewSettle {
+  const p = ledger.find((t) => t?.id === source);
+  const none: DeadReviewSettle = { action: 'none' };
+  if (!p || p.status === 'done' || REVIEW_CARD_TERMINAL.has(String(p.status)) || p.reviewPassed || p.review?.stage !== 'reviewer') return none;
+  const rc = p.review.reviewCard ? ledger.find((x) => x?.id === p.review?.reviewCard) : undefined;
+  if (rc && !REVIEW_CARD_TERMINAL.has(String(rc.status))) return none;
+  if (!p.review.reviewCard && stampNeeded(p)) return none; // an accept already applied: the stamp stays for the merge replay
+  const rep = p.reviewReport as { verdict?: unknown; round?: unknown; head?: unknown } | undefined;
+  const sameRound = !!rep && rep.round === p.review.round && (!p.review.head || rep.head === p.review.head);
+  if (sameRound && rep.verdict === 'accept' && p.review.by && p.review.reviewCard) return { action: 'accept' };
+  if (sameRound && rep.verdict === 'send_back') return { action: 'send_back', report: rep as Record<string, unknown> };
+  return { action: 'reissue' };
+}
+
 /** Startup sweep: drops every reviewer stamp whose review card is missing or closed. Idempotent. */
 export function clearDeadReviewerStamps<T extends Card>(ledger: readonly T[]): { ledger: T[]; cleared: string[] } {
   const cleared: string[] = [];

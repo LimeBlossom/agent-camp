@@ -258,6 +258,8 @@ export interface StartWork {
   owned?: readonly OwnedStartTask[];
   /** Card 2492: what Camp already knows about the first card; a worker's start carries it (never the Boss's). */
   packet?: StartPacket;
+  /** The vault keeper's start: the closed card it is started on (main/vaultPass.ts vaultPassBrief). */
+  vaultPass?: string;
 }
 
 export const START_WORK_LIST_LIMIT = 12;
@@ -355,13 +357,14 @@ function bundledStartPromptText(w: StartWork): string {
       if (t.bossNotes?.length) steps.push(`From the Boss on card \`${t.id}\` (its newest notes):\n${t.bossNotes.map((n) => `- ${clip(n, BOSS_NOTE_LINE_CHARS)}`).join('\n')}`);
       if (t.jobResults?.length) steps.push(`Job results on card \`${t.id}\` (newest last; the full output is at each path):\n${t.jobResults.join('\n')}`);
     }
-  } else {
+  } else if (!w.vaultPass) {
     const waiting = owned.filter((c) => c.waitingOn.length).slice(0, START_WORK_LIST_LIMIT);
     const wait = 'Reply "ready" in one line and wait; do not read any other file until a message arrives.';
     steps.push(waiting.length
       ? `Your open cards all wait on someone else: ${waiting.map((c) => `\`${c.id}\` (waiting on ${c.waitingOn.join(', ')})`).join('; ')}. Do not work them now. ${wait}`
       : `Nothing is assigned to you yet. ${wait}`);
   }
+  if (w.vaultPass && !w.isGod) steps.push(`Your work: a closed card for its vault pass.\n${w.vaultPass.trim()}`);
   return [`START (${w.isGod ? 'boss boot' : 'your work'}):`, ...steps.map((s, i) => `${i + 1}. ${s}`)].join('\n');
 }
 

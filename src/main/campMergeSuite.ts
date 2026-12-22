@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rmdir } from 'node:fs/promises';
+import { chmod, readdir, rm, rmdir } from 'node:fs/promises';
+import { campTempDirAsync } from './campTempDir';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -12,6 +13,7 @@ import { acquireSuiteLock, SUITE_LOCK_OFF } from './suiteLock';
 import { leakDetail, openSuiteTmp, realLeakNote, type SuiteTmp } from './suiteTmp';
 import { linkWorktreeDeps } from './worktreeDeps';
 import type { GateResolution } from './gateResolution';
+import type { TargetHeld } from './targetUpstream';
 
 export interface CampSuitePlan {
   repo: string;
@@ -30,13 +32,13 @@ export class SuiteLeakError extends Error {
   constructor(message: string, readonly leaks: readonly string[]) { super(message); }
 }
 export const suiteLeakLabel = (folder: string): string => `suite temp leak: ${folder}`;
-export type CampSuiteResult = { ok: true; line: string } | { ok: false; reason: string; failing: string[]; messages?: SuiteRedMessage[]; /** The test files of the failing tests, for a bisect that reruns only them. */ files?: string[] };
+export type CampSuiteResult = { ok: true; line: string } | { ok: false; reason: string; failing: string[]; /** Card 601: the failing tests the target is red on too (not caused by the candidate), the only ones a fix card is filed for. */ redOnTarget?: string[]; messages?: SuiteRedMessage[]; /** The test files of the failing tests, for a bisect that reruns only them. */ files?: string[] };
 /** A declined red test with the assertion message node reported, for the gate log (never mailed). */
 export interface SuiteRedMessage { label: string; message: string }
 export const SUITE_RED_MESSAGE_MAX = 600;
 /** `conflict` marks a failed rebase that stopped with unmerged paths (a real conflict), as opposed to one that could not run at all. */
 export interface CampSuiteConflict { files: string[] }
-export type CampSuiteEvidence = CampSuitePlan & ({ result: CampSuiteResult } | { rebaseFailure: string; conflict?: CampSuiteConflict });
+export type CampSuiteEvidence = CampSuitePlan & ({ result: CampSuiteResult } | { rebaseFailure: string; conflict?: CampSuiteConflict; targetHeld?: TargetHeld });
 
 import { execInGroup } from './jobDeadline';
 const exec = promisify(execFile);
@@ -200,8 +202,24 @@ function guardedGitStep<T>(repo: string, head: string, options: CampSuiteOptions
   });
 }
 
+/** Make every folder under `dir` writable again: a test that leaves a read-only folder blocks both git and rm. */
+async function makeWritable(dir: string): Promise<void> {
+  await chmod(dir, 0o700).catch(() => undefined);
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) if (entry.isDirectory()) await makeWritable(join(dir, entry.name));
+}
+
+/** Remove the scratch folder even when the worktree remove failed and left files in it. */
+async function removeScratch(scratch: string): Promise<void> {
+  try { await rmdir(scratch); return; } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw error;
+  }
+  await makeWritable(scratch);
+  await rm(scratch, { recursive: true, force: true });
+}
+
 export async function runSnapshot(node: string, repo: string, head: string, options?: CampSuiteOptions, signal?: AbortSignal, files?: readonly string[]): Promise<SuiteRun> {
-  const scratch = await mkdtemp(join(tmpdir(), 'camp-merge-suite-'));
+  const scratch = await campTempDirAsync('merge-suite');
   const tree = join(scratch, 'snapshot');
   activeSnapshots.set(repo, [...(activeSnapshots.get(repo) ?? []), head]);
   const bareBefore = await readCoreBare(repo);
@@ -242,7 +260,7 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
       if (added) await withRepoGitLock(repo, () => restoreCoreBareIfFlipped(repo, head, bareBefore, options));
       if (added) await guardedGitStep(repo, head, options, () => exec('git', ['-C', repo, 'worktree', 'remove', '--force', tree], { env: cleanGitEnv() }));
     } finally {
-      try { await rmdir(scratch); } finally {
+      try { await removeScratch(scratch); } finally {
         // A suite that flipped core.bare is caught here on every path, a throw from the run or the setup included.
         try { await withRepoGitLock(repo, () => restoreCoreBareIfFlipped(repo, head, bareBefore, options)); } finally {
           const left = (activeSnapshots.get(repo) ?? []).filter((rev, i, all) => i !== all.indexOf(head));
@@ -408,8 +426,10 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
       }
     }
     const regressions = suiteRegressions(failures, baseFailures);
+    const baseKeys = new Set(baseFailures.map((failure) => failure.key));
+    const redOnTarget = regressions.filter((failure) => failure.comparable && !failure.mustPass && baseKeys.has(failure.key)).map(({ label }) => label);
     return regressions.length
-      ? { ok: false, reason: `${options?.files ? 'Camp suite on the failing files' : 'Full Camp suite'} found regressions against ${plan.base.slice(0, 8)}:\n${regressions.map(({ label }) => `- ${label}`).join('\n')}`, failing: regressions.map(({ label }) => label), messages: regressions.flatMap(({ label, message }) => message ? [{ label, message }] : []), files: [...new Set(regressions.map((failure) => failureFileAndTest(failure).file))] }
+      ? { ok: false, reason: `${options?.files ? 'Camp suite on the failing files' : 'Full Camp suite'} found regressions against ${plan.base.slice(0, 8)}:\n${regressions.map(({ label }) => `- ${label}`).join('\n')}`, failing: regressions.map(({ label }) => label), ...(redOnTarget.length ? { redOnTarget } : {}), messages: regressions.flatMap(({ label, message }) => message ? [{ label, message }] : []), files: [...new Set(regressions.map((failure) => failureFileAndTest(failure).file))] }
       : { ok: true, line: `${command}: ${candidate.tests} tests, ${candidate.failed} failed (also failing on target)` };
   } catch (error) {
     if (error instanceof SuiteLeakError) return { ok: false, reason: `Full Camp suite on ${revision.slice(0, 8)}: ${error.message}`, failing: error.leaks.map(suiteLeakLabel) };

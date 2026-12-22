@@ -27,7 +27,7 @@ const NOW = Date.parse('2026-12-06T01:00:00Z');
 const NOW_ISO = '2026-12-06T01:00:00Z';
 const ASTRA = { provider: 'codex', model: 'gpt-6.2-astra' };
 const FABLE = { provider: 'claude', model: 'claude-fable-5-2' };
-const SONNET = { provider: 'claude', model: 'claude-sonnet-5-5' };
+const SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
 const ENGINE = { claude: 'claude', codex: 'codex', antigravity: 'agy' };
 const reading = (percent) => ({ percent, rankPercent: percent, rankWindow: '7d', window: '7d' });
 

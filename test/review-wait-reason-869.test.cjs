@@ -253,8 +253,8 @@ test('patchTask: closing the review card drops the parent reviewer stamp, only i
   assert.equal(hive.patchTask('rv-old', { status: 'done' }), true);
   assert.equal(rd('p2').review.reviewCard, 'rv-new', 'a late round-1 close keeps round 2 stamp');
   assert.equal(hive.patchTask('rv1', { status: 'done' }), true);
-  assert.equal(rd('p1').review?.by, undefined);
-  assert.equal(rd('p1').review?.stage, undefined);
+  // Card 453: the dead card's record is cleared and the review reissued; this fixture has no reviewer, so it parks as no-reviewer.
+  assert.notEqual(rd('p1').review?.stage, 'reviewer');
   assert.equal(rd('p1').review?.reviewCard, undefined);
   assert.equal(rd('p1').review?.head, 'abc1234', 'head and requestedAt survive');
 });

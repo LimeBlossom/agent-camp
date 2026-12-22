@@ -11,6 +11,9 @@ const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
  *  phrase older cards still carry. Anchored, so 'awaiting review, will merge later' is untouched (card 1847). */
 export const MERGE_WAIT_LINE = new RegExp(`${escapeRe(MERGE_WAIT_NOTE)}|${escapeRe(HAND_MERGE_NOTE)}\\b|\\bawaiting (?:boss )?merge\\b(?:\\s*\\(auto: done message\\))?`, 'i');
 
+/** The send-back-cap hold's wording ("held after N send-backs"): a card carrying it waits for the Boss, merged or not. */
+export const HELD_AFTER_SEND_BACKS = /held after \d+ send-backs?/i;
+
 export const AWAITING_MERGE = /awaiting\b.*?\bmerge/i;
 const NOT_AWAITING = /\b(?:not|no longer)\s+awaiting\b/i;
 
