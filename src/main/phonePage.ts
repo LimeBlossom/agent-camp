@@ -1,6 +1,6 @@
 import { parsePhoneMarkdown, phoneMediaNode } from './phoneMarkdown';
 import { DEFAULT_APP_TITLE } from '../shared/themePack';
-import { askSortOrDefault, compareByDate, DATE_SORTS, SORT_LABELS } from '../shared/tasksFilter';
+import { dateSortOrDefault, compareByDate, DATE_SORTS, SORT_LABELS } from '../shared/tasksFilter';
 import { DAILY_REVIEW_KIND, DAILY_REVIEW_LABEL } from '../shared/cardOrigin';
 
 /** The phone view's single page (served by phone.ts). Self-contained: inline
@@ -186,10 +186,10 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     try { if (p) localStorage.setItem(PROJECT_KEY, p); else localStorage.removeItem(PROJECT_KEY); } catch (e) {}
   }
   var ASK_SORT_KEY = 'md-phone-askSort';
-  var askSortOrDefault = (${askSortOrDefault.toString()});
-  var askSort = (function () { try { return askSortOrDefault(localStorage.getItem(ASK_SORT_KEY)); } catch (e) { return 'newest'; } })();
+  var dateSortOrDefault = (${dateSortOrDefault.toString()});
+  var askSort = (function () { try { return dateSortOrDefault(localStorage.getItem(ASK_SORT_KEY)); } catch (e) { return 'newest'; } })();
   function setAskSort(s) {
-    askSort = askSortOrDefault(s);
+    askSort = dateSortOrDefault(s);
     try { if (askSort !== 'newest') localStorage.setItem(ASK_SORT_KEY, askSort); else localStorage.removeItem(ASK_SORT_KEY); } catch (e) {}
   }
   var BACKLOG_PROJECT_KEY = 'md-phone-backlogProject';

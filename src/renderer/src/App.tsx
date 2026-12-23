@@ -3,6 +3,7 @@ import { useStore, selectedAgent } from '@/store/store';
 import { startMockLoop, stopMockLoop } from '@/store/mockEvents';
 import type { HarnessConfig } from '@/store/config';
 import { DEFAULT_ORG_TRIGGER } from '@shared/triggers';
+import { whenHiveAnswers, type HiveHostView } from '@shared/whenHiveAnswers';
 import { OfficeFloor } from '@/scene/office/OfficeFloor';
 import { useHive } from '@/hooks/useHive';
 import { useResolvedGodName } from '@/hooks/useResolvedGodName';
@@ -44,6 +45,13 @@ import { useDesktopPublisher, useLastReplies } from '@/desktop/mirror';
 
 // Injected at build time from package.json (see electron.vite.config.ts).
 declare const __APP_VERSION__: string;
+
+const HIVE_RETRY_PAUSE_MS = 1000;
+const hiveHost: HiveHostView = {
+  status: () => window.cth.hiveHostStatus(),
+  onStatus: (cb) => window.cth.onHiveHostStatus(cb),
+  pause: () => new Promise((resolve) => { setTimeout(resolve, HIVE_RETRY_PAUSE_MS); })
+};
 
 export function App() {
   useDesktopPublisher();
@@ -108,11 +116,11 @@ export function App() {
     return () => window.removeEventListener('cth:open-settings', onOpenSettings);
   }, []);
 
-  // Initial config load
+  // Initial config load. Every effect that starts the Boss, workers and terminals waits on it.
   useEffect(() => {
     let cancelled = false;
-    window.cth.getConfig().then(c => {
-      if (cancelled) return;
+    void whenHiveAnswers(() => window.cth.getConfig(), hiveHost, () => cancelled).then(c => {
+      if (cancelled || !c) return;
       setConfig(c);
       if (c.autoOpenHive === true && c.harnessHome) setHiveOpened(true);
       // Mirror the Free Flow flag into the store so the composer mic button shows
@@ -168,13 +176,14 @@ export function App() {
     });
     // Pull anything that arrived before this subscription existed (cold-start
     // deep links; packaged renderers load too fast for push-on-load).
-    void window.cth.drainPendingHires?.().then((queued) => {
+    let cancelled = false;
+    void whenHiveAnswers(async () => window.cth.drainPendingHires?.(), hiveHost, () => cancelled).then((queued) => {
       if (queued && queued.length > 0) {
         enqueuePendingHires(queued);
         setAddAgentOpen(true);
       }
     });
-    return unsub;
+    return () => { cancelled = true; unsub?.(); };
   }, [enqueuePendingHires, setAddAgentOpen]);
   useEffect(() => window.cth.onHireError?.((info) => {
     console.error('[hire] import failed:', info.error);

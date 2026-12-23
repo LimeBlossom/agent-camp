@@ -16,7 +16,7 @@ export const DRAIN_CAP_MS = 5 * 60_000;
 export const DRAIN_POLL_MS = 1_000;
 /** Card 857: how long a restart waits for the in-flight batch gate (completed batches took 16 to 30 minutes). */
 export const DRAIN_GATE_CAP_MS = 25 * 60_000;
-/** The camp lane's batch gate in flight (HiveManager.batchGateRun). */
+/** A suite lane gate in flight (HiveManager.batchGateRun). */
 export interface DrainGate { since: number; branch: string }
 
 /** A live agent as index.ts sees it at restart time. */
@@ -94,8 +94,10 @@ function toolDrainVerdict(input: { inToolCall: readonly OpenToolCall[]; unityAge
 export interface RestartResumerDeps {
   root: () => string | null; bossId: () => string | null; live: () => ResumeLiveAgent[];
   openCalls: (nowMs: number) => OpenToolCall[]; unityAgents: () => Iterable<string>; log: (e: Record<string, unknown>) => void;
-  /** The camp lane's batch gate in flight, or null. */
+  /** The oldest suite lane gate in flight, or null. */
   batchGate?: () => DrainGate | null;
+  /** Ends the lane runs when the drain stops waiting at its gate cap. */
+  cutGate?: () => void;
   now?: () => number; sleep?: (ms: number) => Promise<void>;
 }
 
@@ -122,6 +124,7 @@ export class RestartResumer {
       const v = drainVerdict({ inToolCall: this.deps.openCalls(nowMs), unityAgents: this.deps.unityAgents(), requestedAtMs, nowMs, gate });
       if (isCancelled()) return { ...v, ready: false, cancelled: true };
       if (v.ready) {
+        if (v.gateCapped) this.deps.cutGate?.();
         this.deps.log({ kind: 'restart-drain', waitedMs: nowMs - start, capped: v.capped, cut: v.cut, gateWaitMs: gateSince === null ? 0 : nowMs - gateSince, gateCapped: !!v.gateCapped });
         return v;
       }

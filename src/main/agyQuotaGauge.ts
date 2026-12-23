@@ -1,5 +1,5 @@
 /** Cached agy quota reading, refreshed every 5 minutes and on demand (at most once a minute). */
-import { AGY_PROBE_EVERY_MS, agyProbeLogEvent, type AgyQuota } from './agyQuotaParse';
+import { AGY_PROBE_EVERY_MS, agyProbeLogEvent, agySignedOutAfter, type AgyQuota } from './agyQuotaParse';
 
 const MIN_ON_DEMAND_GAP_MS = 60_000;
 
@@ -8,6 +8,7 @@ export type AgyProbe = (cwd: string) => Promise<{ quota: AgyQuota } | { error: s
 export class AgyQuotaGauge {
   private last: AgyQuota | null = null;
   private lastError: string | null = null;
+  private signedOut = false;
   private failures = 0;
   private lastAttempt = 0;
   private running: Promise<void> | null = null;
@@ -21,8 +22,8 @@ export class AgyQuotaGauge {
     private readonly every = AGY_PROBE_EVERY_MS
   ) {}
 
-  get(): { quota: AgyQuota | null; error: string | null } {
-    return { quota: this.last, error: this.lastError };
+  get(): { quota: AgyQuota | null; error: string | null; signedOut: boolean } {
+    return { quota: this.last, error: this.lastError, signedOut: this.signedOut };
   }
 
   refresh(force = false): Promise<void> {
@@ -47,6 +48,7 @@ export class AgyQuotaGauge {
     this.failures = error === null ? 0 : this.failures + 1;
     const event = agyProbeLogEvent(this.lastError, error, this.failures, this.last?.at);
     this.lastError = error;
+    this.signedOut = agySignedOutAfter(this.signedOut, error);
     if (event) this.log(event);
   }
 

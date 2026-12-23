@@ -6,6 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
+const HARM = require('../test-support/camp-harm.cjs');
 const { computeWaitingOn, ID, REVIEWER, TOKENS, quiet, commit, CARD, floor } = require('../test-support/reviewer-closeout-2441-fixture.cjs');
 
 // ---- step 3: send back -----------------------------------------------------
@@ -89,7 +90,7 @@ test('T12: each reviewer leftover becomes its own pool card related to the sourc
   const f = await floor(t);
   f.done();
   await f.waitReview();
-  const r = f.accept({ leftovers: [{ title: 'Tidy the feature loader', scenario: 'loading an empty feature file returns the wrong flag' }, { title: 'Rename the feature flag', scenario: 'a flag named twice shadows the first' }] });
+  const r = f.accept({ leftovers: [{ title: 'Tidy the feature loader', scenario: 'loading an empty feature file returns the wrong flag', ...HARM }, { title: 'Rename the feature flag', scenario: 'a flag named twice shadows the first', ...HARM }] });
   f.report(r);
   await f.settled(() => f.card().status === 'done', 'the close');
   await quiet(f);

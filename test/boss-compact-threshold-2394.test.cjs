@@ -35,7 +35,8 @@ const {
   CLAUDE_AUTOCOMPACT_BUFFER_TOKENS,
   CLAUDE_MIN_AUTO_COMPACT_WINDOW,
   contextLaunch,
-  workerContextEnv
+  workerContextEnv,
+  WORKER_SUBAGENT_MODEL,
 } = loadTs('src/main/workerLaunch.ts');
 const { sdkWakeRequestFor } = loadTs('src/main/bossWakeRequest.ts');
 const { buildAgentSdkPayload } = loadTs('src/main/agentSdkWorker.ts');
@@ -95,7 +96,7 @@ test('providers with no auto-compact limit Camp can set get nothing', () => {
 });
 
 test('the worker cap is unchanged: workers keep 250000, the Boss is not given the worker cap', () => {
-  assert.deepEqual(workerContextEnv('claude', false, 'w1'), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000' });
+  assert.deepEqual(workerContextEnv('claude', false, 'w1'), { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000', CLAUDE_CODE_SUBAGENT_MODEL: WORKER_SUBAGENT_MODEL });
   assert.deepEqual(workerContextEnv('claude', true, 'god'), {});
 });
 
@@ -121,7 +122,7 @@ test('a Codex Boss spawn prepends the budget limit before any prompt (Codex read
 
 test('a worker spawn gets the worker cap and never the Boss budget', () => {
   const out = contextLaunch(spawnOpts({ hive: { isGod: false, id: 'w1' } }), 'claude', rule());
-  assert.deepEqual(out.env, { HIVE_AGENT_ID: 'x', CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000' });
+  assert.deepEqual(out.env, { HIVE_AGENT_ID: 'x', CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000', CLAUDE_CODE_SUBAGENT_MODEL: WORKER_SUBAGENT_MODEL });
   assert.deepEqual(contextLaunch(spawnOpts({ hive: { isGod: false, id: 'w1' } }), 'codex', rule()).args, ['--model', 'm', 'prompt']);
 });
 

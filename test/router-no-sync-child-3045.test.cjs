@@ -293,7 +293,7 @@ test('a re-queued Camp suite done with a kept queue place settles with no sync c
   const full = path.join(hive.root(), 'agents', 'w1', 'outbox', 'done-1.json');
   const seqKey = `${repos.repo}\0${TARGET}\0${BRANCH}`;
   hive.campSuiteSeqByBranch.set(seqKey, { seq: 1, cardId: 'c', head });
-  hive.suiteLandingWait(full, { gtLane: false, repo: repos.repo, target: TARGET, branch: BRANCH, cardId: 'c', head });
+  hive.suiteLandingWait(full, { gtLane: false, repo: repos.repo, target: TARGET, branch: BRANCH, cardId: 'c', evidence: { candidate: head } });
   const trap = syncChildTrap(t);
 
   // As hiveRouting does for a job result that re-queues the done: the instruction's candidate is the head the next job tests.

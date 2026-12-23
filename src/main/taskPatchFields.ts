@@ -76,6 +76,13 @@ export const WAITING_ON_UNITY = 'unity';
 /** A worker's status "blocked" is refused: blocked is derived from a wait, and a worker sets one with waitingOn. */
 export const BLOCKED_STATUS_REFUSAL = `status "blocked" is derived from a wait, never set by hand. Park a card that waits on something outside you with ${WORKER_WAIT_FORMS}; it leaves your open cards and comes back when the wait ends. For a pick from Lime, message boss the decision instead`;
 
+/** YYYY-MM-DD, optionally with a time and zone, naming a real day: Date.parse alone reads "Jan 5" as 2001 and rolls Feb 30 into March. */
+function isIsoDeadline(v: unknown): boolean {
+  if (typeof v !== 'string') return false;
+  const day = /^(\d{4}-\d{2}-\d{2})(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/.exec(v)?.[1];
+  return day !== undefined && !Number.isNaN(Date.parse(v)) && new Date(day).toJSON()?.startsWith(day) === true;
+}
+
 /** The first field with a wrong type, as a reason, or null. */
 export function badField(b: Raw, allowBlocked = false): string | null {
   if (b.status !== undefined && !(TASK_STATUSES as readonly unknown[]).includes(b.status) && !(allowBlocked && b.status === 'blocked')) {
@@ -91,6 +98,7 @@ export function badField(b: Raw, allowBlocked = false): string | null {
   if (b.cannotReproduce !== undefined && !(isRaw(b.cannotReproduce) && typeof b.cannotReproduce.reason === 'string' && b.cannotReproduce.reason.trim().length >= 20)) return 'cannotReproduce must be {reason}: at least 20 characters on what you ran on the parent and what it showed';
   if (b.dirtyWorktreeResolution !== undefined && b.dirtyWorktreeResolution !== null && b.dirtyWorktreeResolution !== 'keep' && b.dirtyWorktreeResolution !== 'discard') return 'dirtyWorktreeResolution must be "keep", "discard" or null';
   for (const f of ['result', 'description', 'assignee', 'project', 'notes', 'brief']) if (b[f] !== undefined && typeof b[f] !== 'string') return `${f} must be text`;
+  if (b.deadline !== undefined && b.deadline !== null && !isIsoDeadline(b.deadline)) return 'deadline must be an ISO date or null';
   if (b.nickname !== undefined && b.nickname !== null) {
     if (typeof b.nickname !== 'string') return 'nickname must be text';
     const trimmed = b.nickname.trim();

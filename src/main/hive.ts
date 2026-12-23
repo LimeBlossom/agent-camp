@@ -71,11 +71,13 @@ import * as hivePrompts from './hivePrompts';
 import * as hiveRouting from './hiveRouting';
 import * as hivePool from './hivePool';
 import * as hiveMerge from './hiveMerge';
+import type { SuiteLaneRun } from './suiteLaneRuns';
 import type { MergeFinishedInput, MergeRunningInput } from '../shared/mergeProgress';
 import * as hiveSuiteLanding from './hiveSuiteLanding';
 import * as hiveInfraHold from './hiveInfraHold';
 import * as hiveRework from './hiveRework';
 import * as flakeCard from './flakeCard';
+import * as redBaselineCard from './redBaselineCard';
 import * as hiveModelRuns from './hiveModelRuns';
 import * as hiveDoneGates from './hiveDoneGates';
 import * as hiveReview from './hiveReview';
@@ -287,6 +289,38 @@ export class HiveManager {
   setArchived(...a: Parameters<typeof hiveSetup.setArchived>) { return hiveSetup.setArchived.call(this, ...a); }
   archiveOnExit(...a: Parameters<typeof hiveSetup.archiveOnExit>) { return hiveSetup.archiveOnExit.call(this, ...a); }
   setDormancy(...a: Parameters<typeof hiveSetup.setDormancy>) { return hiveSetup.setDormancy.call(this, ...a); }
+  /** Card 639: what an agent has done since its last prompt that lets a Stop pass with a card still doing. */
+  private readonly exitEntries = new Map<string, Map<string, { cardId: string | null; kind: string; answered?: boolean }>>();
+  private readonly exitSessions = new Map<string, string>();
+  /** Stop blocks sent since the last prompt or tool call (the gate blocks once, then lets the turn end). */
+  readonly workerStopBlocks = new Map<string, number>();
+  exitSignals(agentId: string): Array<{ cardId: string | null; kind: string }> { return [...(this.exitEntries.get(agentId)?.values() ?? [])].map(({ cardId, kind }) => ({ cardId, kind })); }
+  /** The harness accepted an ask or a done: this agent has spoken for the card (null covers every doing card). */
+  recordExit(agentId: string, cardId: string | null, kind: string): void {
+    let set = this.exitEntries.get(agentId);
+    if (!set) this.exitEntries.set(agentId, set = new Map());
+    set.set(`${cardId ?? ''}\u0000${kind}`, { cardId, kind });
+  }
+  /** A prompt reached the agent (hook or harness delivery): the turn it starts owes a fresh exit. */
+  onPromptDelivered(agentId: string, sessionId?: string): void {
+    this.exitEntries.delete(agentId); this.workerStopBlocks.delete(agentId);
+    if (sessionId) this.exitSessions.set(agentId, sessionId);
+  }
+  /** A new session id is a new run: earlier exits do not carry over. */
+  noteSession(agentId: string, sessionId?: string): void {
+    if (!sessionId) return;
+    const prior = this.exitSessions.get(agentId);
+    if (prior === undefined) this.exitSessions.set(agentId, sessionId);
+    else if (prior !== sessionId) this.onPromptDelivered(agentId, sessionId);
+  }
+  /** The Boss answered this agent's ask about a card. Its entry keeps covering the Stop while another ask is still open;
+   *  once every ask is answered the set is empty and the next Stop is gated again. */
+  answerAsk(agentId: string, cardId: string): void {
+    const set = this.exitEntries.get(agentId); if (!set) return;
+    for (const e of set.values()) if (e.cardId === cardId) e.answered = true;
+    if ([...set.values()].every((e) => e.answered)) this.exitEntries.delete(agentId);
+  }
+  setOnHold(id: string, hold: boolean) { return this.setAgentHold(id, hold); }
   setAgentHold(...a: Parameters<typeof hiveSetup.setAgentHold>) { return hiveSetup.setAgentHold.call(this, ...a); }
   codexSandboxOf(...a: Parameters<typeof hiveSetup.codexSandboxOf>) { return hiveSetup.codexSandboxOf.call(this, ...a); }
   setCodexSandbox(...a: Parameters<typeof hiveSetup.setCodexSandbox>) { return hiveSetup.setCodexSandbox.call(this, ...a); }
@@ -399,6 +433,8 @@ export class HiveManager {
   poolWorkerConfigSource?: (id: string) => { projects: readonly string[]; kinds: readonly string[]; needs?: readonly string[] } | undefined;
   poolWorkerNeedsSource?: (id: string) => readonly string[] | undefined;
   poolEnrollSink?: (id: string, role: string) => void;
+  /** Told each log row's kind after it is queued for log.jsonl. */
+  logSink?: (kind: unknown) => void;
   closingSessionInfo: { active: boolean; startedAt: number; generation: number } = {
     active: false,
     startedAt: 0,
@@ -838,7 +874,7 @@ export class HiveManager {
   readonly conflictResolveWaiters: (() => void)[] = [];
   conflictStackFor(...a: Parameters<typeof hiveMerge.conflictStackFor>) { return hiveMerge.conflictStackFor.call(this, ...a); }
   withConflictSlot<T>(run: () => Promise<T>): Promise<T> { return hiveMerge.withConflictSlot.call(this, run) as Promise<T>; }
-  readonly campSuiteJobs: { cardId?: string; run: (opts?: { conflictOnly?: boolean; stack?: GateConflictStack }) => Promise<void>; /** Card 853: a batch pass already judged this job's conflict. */ conflictHandled?: boolean; position: number; branch: string; target: string; agentId?: string; repo?: string; /** Set on a WWR gate job: its repo. */ gtRepo?: string; /** How many later jobs ran ahead of it (SUITE_JOB_PASSED_OVER_MAX). */ passedOver?: number }[] = [];
+  readonly campSuiteJobs: { cardId?: string; /** The outbox done it judges; a Boss close has none. */ full?: string; run: (opts?: { conflictOnly?: boolean; stack?: GateConflictStack }) => Promise<void>; /** Card 853: a batch pass already judged this job's conflict. */ conflictHandled?: boolean; position: number; branch: string; target: string; agentId?: string; repo?: string; /** Set on a WWR gate job: its repo. */ gtRepo?: string; /** How many later jobs ran ahead of it (SUITE_JOB_PASSED_OVER_MAX). */ passedOver?: number }[] = [];
   cardForSuiteBranch(...a: Parameters<typeof hiveMerge.cardForSuiteBranch>) { return hiveMerge.cardForSuiteBranch.call(this, ...a); }
   nextCampSuiteJob(...a: Parameters<typeof hiveMerge.nextCampSuiteJob>) { return hiveMerge.nextCampSuiteJob.call(this, ...a); }
   suiteOrderInputs(...a: Parameters<typeof hiveMerge.suiteOrderInputs>) { return hiveMerge.suiteOrderInputs.call(this, ...a); }
@@ -870,9 +906,11 @@ export class HiveManager {
   batchLandAt = CAMP_BATCH_LAND_AT;
   /** Repo, tip and base of each done a batch declined with named failures; later batches on that base leave that tip out. */
   readonly batchDeclinedTips = new Set<string>();
-  /** Card 857: the camp lane's batch gates in flight, one per running gate (3459: two Camp suites can run at once). */
+  /** Suite process runs in flight on either lane; a capped drain ends them. */
+  readonly suiteLaneRuns = new Set<SuiteLaneRun>();
+  /** Card 857: both lanes' gates in flight, one per running gate (3459: two Camp suites can run at once). */
   readonly batchGateRuns = new Set<{ since: number; branch: string }>();
-  /** The oldest batch gate in flight, or null once none runs; a restart or close drain waits for it. */
+  /** The oldest gate in flight, or null once none runs; a restart or close drain waits for it. */
   get batchGateRun(): { since: number; branch: string } | null {
     let oldest: { since: number; branch: string } | null = null;
     for (const r of this.batchGateRuns) if (!oldest || r.since < oldest.since) oldest = r;
@@ -996,6 +1034,7 @@ export class HiveManager {
     try { return hiveRework.routeHumanAnswer.call(this, ...a); } finally { this.approveBounced = false; }
   }
   suiteFlakeSeen(...a: Parameters<typeof flakeCard.suiteFlakeSeen>) { return flakeCard.suiteFlakeSeen.call(this, ...a); }
+  redBaselineSeen(...a: Parameters<typeof redBaselineCard.redBaselineSeen>) { return redBaselineCard.redBaselineSeen.call(this, ...a); }
   originSource(...a: Parameters<typeof flakeCard.originSource>) { return flakeCard.originSource.call(this, ...a); }
   fileKnownRedFixCard(...a: Parameters<typeof flakeCard.fileKnownRedFixCard>) { return flakeCard.fileKnownRedFixCard.call(this, ...a); }
   isLive(...a: Parameters<typeof hiveRework.isLive>) { return hiveRework.isLive.call(this, ...a); }
@@ -1225,6 +1264,8 @@ export class HiveManager {
 
   noReviewerMailed = false;
   cleanupRetryAt = 0;
+  /** Card id to when its passed-review closeout was last kept. */
+  readonly keptCloseoutAt = new Map<string, number>();
   harnessCardId(...a: Parameters<typeof hiveReview.harnessCardId>) { return hiveReview.harnessCardId.call(this, ...a); }
   openReviewCard(...a: Parameters<typeof hiveReview.openReviewCard>) { return hiveReview.openReviewCard.call(this, ...a); }
   reviewerPassedAtTip(...a: Parameters<typeof hiveReview.reviewerPassedAtTip>) { return hiveReview.reviewerPassedAtTip.call(this, ...a); }

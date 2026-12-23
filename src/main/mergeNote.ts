@@ -14,6 +14,12 @@ export const MERGE_WAIT_LINE = new RegExp(`${escapeRe(MERGE_WAIT_NOTE)}|${escape
 /** The send-back-cap hold's wording ("held after N send-backs"): a card carrying it waits for the Boss, merged or not. */
 export const HELD_AFTER_SEND_BACKS = /held after \d+ send-backs?/i;
 
+/** Card 798: the send-back cap hold ("held after N send-backs"): the head carries findings no worker has fixed, so no harness route lands it. Other holds (no base, stale branch) clear on a fresh accept. */
+export function heldAfterSendBacks(card: { bossTriage?: { reason?: unknown } | null }): boolean {
+  const r = card.bossTriage?.reason;
+  return typeof r === 'string' && HELD_AFTER_SEND_BACKS.test(r);
+}
+
 export const AWAITING_MERGE = /awaiting\b.*?\bmerge/i;
 const NOT_AWAITING = /\b(?:not|no longer)\s+awaiting\b/i;
 

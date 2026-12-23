@@ -2,6 +2,7 @@
 
 import { TOKENS_SHAPE } from '../shared/closeFields';
 import { WORK_KIND_GUIDE } from '../shared/workKind';
+import { HARM_EVIDENCE_SCHEMA, HARM_SCHEMA } from '../shared/campCardBar';
 import { ANSWERS_SCHEMA, STEPS_SCHEMA, LANE_SCHEMA, TESTS_SCHEMA, APPROVAL_REQUIRED_SCHEMA, CARD_RELATION_FIELDS, VALID_PROJECTS, CREATE_STATUSES, type McpToolDefinition } from './campToolSchemas';
 
 export const CREATE_CARD_TOOL: McpToolDefinition = {
@@ -26,6 +27,8 @@ export const CREATE_CARD_TOOL: McpToolDefinition = {
       tests: TESTS_SCHEMA,
       lane: LANE_SCHEMA,
       bugFix: { type: 'boolean', description: 'Bug fix: its close needs video' },
+      harm: HARM_SCHEMA,
+      harmEvidence: HARM_EVIDENCE_SCHEMA,
       approvalRequired: APPROVAL_REQUIRED_SCHEMA,
       dependsOn: { type: 'array', items: { type: 'string' }, description: 'Ids of existing cards this card waits on; it does not start until they are done' },
       id: { type: 'string', description: 'Custom task ID' },
@@ -91,6 +94,7 @@ export const PATCH_CARD_TOOL: McpToolDefinition = {
       fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the work may touch; merge refuses changes outside them' },
       resultsAppend: { type: 'object', description: 'Add a Results tab entry: {text, label: "answer"|"check", images?, videos?}', properties: { text: { type: 'string' }, label: { type: 'string', enum: ['answer', 'check'] }, images: { type: 'array', items: { type: 'string' } }, videos: { type: 'array', items: { type: 'string' } } }, required: ['text', 'label'] },
       difficultyReason: { type: 'string', description: 'Why the difficulty was set' },
+      deadline: { type: ['string', 'null'], description: 'ISO date the answer to this ask gates (a festival submission, a run); feeds the ASK ME priority; null clears it' },
       engine: { type: ['string', 'null'], description: 'Model override ("provider/model", or null to clear) from Lime\'s words; requires engineQuote' },
       engineQuote: { type: 'string', description: 'Exact quote of Lime\'s answer requesting the engine' },
       netAllow: { type: 'array', items: { type: 'string' }, description: 'Host names the assignee may reach' },
@@ -112,7 +116,7 @@ export const DISPATCH_TOOL: McpToolDefinition = {
   inputSchema: {
     type: 'object',
     properties: {
-      card: { description: 'Card ID string or card creation object' },
+      card: { description: 'Card ID string or card creation object (a new PokeCamp code card needs harm and harmEvidence, as in create_card)' },
       assignee: { type: 'string', description: 'Agent ID to dispatch to' },
       contract: { description: '4-part contract string or {objective, output, tools, boundaries} object' },
       project: { type: 'string', enum: VALID_PROJECTS as unknown as string[], description: 'Project name' }

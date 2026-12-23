@@ -14,6 +14,7 @@ import { joinNote, planTaskMessage } from './taskPatch';
 import { askCostKey, costKey, costLine, costMarker, withCost } from './askCost';
 import type { HiveTask, ReviewWait } from './hiveTypes';
 import type { HiveManager } from './hive';
+import { dropSentBackWork } from './sentBackWork';
 
 export type ReviewWaitCause = 'close-declined' | 'close-refused' | 'close-declined-late' | 'legacy-review' | 'approved-merge-failed' | 'infra-hold-cap'
   | 'net-higher-hold' | 'auto-merge-refused' | 'done-deferred' | 'ambiguous-approve' | 'approval-no-action' | 'done-auto-block' | 'tests-ready'
@@ -85,7 +86,7 @@ export function resendOwner(hive: HiveManager, card: HiveTask): string {
 }
 
 /** Hands a card whose review the harness could not settle to the next actor; returns the route taken. */
-export function routeReviewWait(this: HiveManager, cardId: string, opts: Opts): ReviewRoute | undefined {
+export function routeReviewWait(this: HiveManager, cardId: string, opts: Opts): ReviewRoute | 'kept' | undefined {
   const card = cardOf(this, cardId);
   if (!card) return undefined;
   if (closed(card)) { this.clearReviewWait(cardId); return undefined; }
@@ -98,7 +99,7 @@ export function routeReviewWait(this: HiveManager, cardId: string, opts: Opts): 
   if (route === 'worker' && (!agent || agent.isGod || agent.archived || assignee === this.bossId() || isReviewerRole(agent.role))) route = 'pool';
   const from = (card.review as { by?: unknown } | undefined)?.by;
   const reason = opts.reason?.trim() || defaultReason(opts.cause);
-  let taken: ReviewRoute = route;
+  let taken: ReviewRoute | 'kept' = route;
   if (route === 'worker') toWorker(this, card, assignee, opts.cause, reason);
   else if (route === 'pool') toPool(this, card, reason);
   else if (route === 'lime') toLime(this, card, reason, opts.head);
@@ -163,10 +164,12 @@ function toLime(hive: HiveManager, card: HiveTask, reason: string, head?: string
   hive.patchTask(card.id, { ...askPatch, ...action, review: { by: 'lime', requestedAt: now, asks, ...keep } } as Partial<Omit<HiveTask, 'id'>>);
 }
 
-function toReviewer(hive: HiveManager, card: HiveTask, reason: string, head?: string): ReviewRoute {
+function toReviewer(hive: HiveManager, card: HiveTask, reason: string, head?: string): ReviewRoute | 'kept' {
   const prev = card.review as Partial<ReviewWait> | undefined;
   const passed = card.reviewPassed as { repo?: string; branch?: string; worktree?: string; target?: string } | undefined;
   const h = head ?? prev?.head;
+  // A sent-back head waits on its worker: neither a reviewer nor Lime is asked about it.
+  if (dropSentBackWork(hive, 'review-open', { cardId: card.id, head: h, dir: passed?.worktree ?? passed?.repo })) return 'kept';
   // No reviewer to open a card for: ask Lime directly instead of staging a no-reviewer wait and its Boss mail.
   if (!hive.reviewerId(card.project)) { toLime(hive, card, `no reviewer available (${reason})`, h); return 'lime'; }
   const id = hive.openReviewCard(card.id, { ...(h ? { head: h } : {}), ...(passed?.repo ? { repo: passed.repo, branch: passed.branch, worktree: passed.worktree, target: passed.target } : {}), note: `Routed to review: ${reason}` });
@@ -192,7 +195,7 @@ export function revalidateReviewWait(this: HiveManager, cardId: string, event: R
       this.appendLog({ kind: 'review-wait-revalidated', id: cardId, event, from: 'lime', to: 'lime' });
       return 'lime';
     }
-    let to: ReviewRoute | undefined;
+    let to: ReviewRoute | 'kept' | undefined;
     if (answered !== undefined) {
       to = /^\s*(yes|y|ok|okay|approve[ds]?|go|merge|ship)\b/i.test(answered)
         ? this.routeReviewWait(cardId, { cause: 'lime-answered', reason: `Lime said: ${answered.slice(0, 200)}` })
@@ -210,7 +213,7 @@ export function revalidateReviewWait(this: HiveManager, cardId: string, event: R
   const from = typeof r.by === 'string' ? r.by : null;
   const open = this.openReviewCardsOf(cardId);
   const live = open.find((rc) => typeof rc.assignee === 'string' && this.reviewerLive(rc.assignee));
-  let to: ReviewRoute | undefined;
+  let to: ReviewRoute | 'kept' | undefined;
   if (live) {
     this.patchTask(cardId, { review: { ...(r as ReviewWait), by: live.assignee as string, stage: 'reviewer', reviewCard: live.id } });
     to = 'reviewer';

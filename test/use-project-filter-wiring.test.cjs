@@ -42,7 +42,7 @@ function mount({ saved, projects = ['PokeCamp', 'WWR'], hiveProjects } = {}) {
       '@/store/store': { useStore: () => undefined },
       '@/markdown/MarkdownPreview': { MarkdownPreview: 'MarkdownPreview' },
       './TasksKanban': { openQuestion: () => null, waitsOnHuman: () => false },
-      './askMeOrder': { compareByNewestAsk: () => 0 },
+      '@shared/askPriority': loadTs('src/shared/askPriority.ts'),
       '@shared/tasksFilter': tasksFilter,
       '@shared/difficulty': { shownDifficulty: () => null },
       '@shared/mergeAsk': { hasMergeAction: () => false },

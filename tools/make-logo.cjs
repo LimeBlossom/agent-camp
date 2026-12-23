@@ -8,8 +8,7 @@
  * 16px favicon to print. Every raster below is generated from the same geometry,
  * never traced back from a PNG.
  *
- * Grown out of the PH thumbnail (tools/make-ph-thumbnail.cjs): same sprite, same
- * flat brand ground, reframed as a mark.
+ * The mark is the sprite on a flat brand ground.
  *
  * Writes, from one source:
  *   docs/logo.svg          source of truth (full bleed, ink border)
@@ -91,7 +90,7 @@ function centreEyes(base) {
 // bust is cut by the frame instead of floating above the bottom edge.
 const CROP_ROWS = 28;
 
-// Framing lifted from the thumbnail, whose proportions are the ones that work:
+// Framing proportions that work:
 // the FIGURE (14 columns wide, x2..x15 — not the full 18-wide sprite box) spans
 // 58% of the frame, with 5% air above the hair. That leaves the brand yellow
 // reading as a field, which matters — at small sizes the yellow is recognised

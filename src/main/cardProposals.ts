@@ -18,10 +18,11 @@ import { writeRulingClose } from './rulingClose';
 import { writeOutsideDone } from './outsideDone';
 import { SAVE_OPPORTUNITY, SAVE_OPPORTUNITY_TOOL, saveOpportunity } from './opportunityTool';
 import { CARD_PROPOSALS_DIR, PROPOSAL_WHEN, readProposalWhen, type ProposalWhen } from './proposalWhen';
+import { campCardBarError, harmFieldsOf, harmShapeError, HARM_EVIDENCE_SCHEMA, HARM_SCHEMA, type CardHarmFields } from '../shared/campCardBar';
 
 export { CARD_PROPOSALS_DIR, PROPOSAL_WHEN, readProposalWhen, type ProposalWhen } from './proposalWhen';
 
-export interface CardProposal {
+export interface CardProposal extends CardHarmFields {
   title: string;
   description: string;
   project: string;
@@ -44,6 +45,8 @@ export const PROPOSE_MCP_TOOLS: McpToolDefinition[] = [
         description: { type: 'string', description: 'Objective, what it would remove or fix, and the evidence' },
         project: { type: 'string', enum: VALID_PROJECTS as unknown as string[], description: 'Project name' },
         priority: { type: 'string', description: 'Suggested priority: high, medium, or low. "next" (ahead of high) only when Lime himself asked for it on this item.' },
+        harm: HARM_SCHEMA,
+        harmEvidence: HARM_EVIDENCE_SCHEMA
       },
       required: ['title', 'description', 'project']
     }
@@ -58,7 +61,9 @@ export const PROPOSE_MCP_TOOLS: McpToolDefinition[] = [
         title: { type: 'string', description: 'New title' },
         description: { type: 'string', description: 'New description, whole: it replaces the old one' },
         project: { type: 'string', enum: VALID_PROJECTS as unknown as string[], description: 'New project name' },
-        priority: { type: 'string', description: 'New suggested priority: high, medium, or low' }
+        priority: { type: 'string', description: 'New suggested priority: high, medium, or low' },
+        harm: HARM_SCHEMA,
+        harmEvidence: HARM_EVIDENCE_SCHEMA
       },
       required: ['proposal']
     }
@@ -121,6 +126,11 @@ export function getProposeMcpTools(hiveRoot?: string): McpToolDefinition[] {
 
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 
+/** An "Update ..." proposal reports on a card that exists, so it needs no harm of its own. */
+const UPDATE_TITLE = /^update\b/i;
+const proposalBarError = (p: { title: string; project: string; harm?: unknown; harmEvidence?: unknown }): string | undefined =>
+  UPDATE_TITLE.test(p.title) ? harmShapeError(p) : campCardBarError(p);
+
 let proposalSeq = 0;
 
 export function writeProposal(
@@ -142,8 +152,10 @@ export function writeProposal(
   // Only Lime puts a card in the Backlog: a proposer cannot ask for it, even quoting him (the Boss asks Lime on the card).
   if (when === 'backlog') return { ok: false, error: 'when "backlog" is refused: only Lime puts a card in the Backlog. Propose it without when; if Lime said backlog, quote him in the description and the Boss asks him on the card.' };
   if (when && !(PROPOSAL_WHEN as readonly string[]).includes(when)) return { ok: false, error: `when, if given, must be: ${PROPOSAL_WHEN.join(', ')}` };
+  const barErr = proposalBarError({ title, project, harm: args.harm, harmEvidence: args.harmEvidence });
+  if (barErr) return { ok: false, error: barErr };
   if (!hiveRoot || !fs.existsSync(hiveRoot)) return { ok: false, error: `hive root not found: ${hiveRoot || '(HIVE_ROOT unset)'}` };
-  const proposal: CardProposal = { title, description, project, ...(priority ? { priority } : {}), when: 'now', source, proposedAt: now.toISOString() };
+  const proposal: CardProposal = { title, description, project, ...(priority ? { priority } : {}), ...harmFieldsOf(args), when: 'now', source, proposedAt: now.toISOString() };
   const dir = path.join(hiveRoot, CARD_PROPOSALS_DIR);
   fs.mkdirSync(dir, { recursive: true });
   proposalSeq = (proposalSeq + 1) % 1_000_000;
@@ -172,7 +184,11 @@ export function reviseProposal(
   for (const field of ['title', 'description', 'project', 'priority'] as const) {
     if (args[field] !== undefined) changes[field] = str(args[field]);
   }
-  if (!Object.keys(changes).length) return { ok: false, error: 'give at least one of title, description, project, priority to change' };
+  const shapeErr = harmShapeError(args);
+  if (shapeErr) return { ok: false, error: shapeErr };
+  if (args.harm !== undefined) changes.harm = args.harm as CardProposal['harm'];
+  if (args.harmEvidence !== undefined) changes.harmEvidence = str(args.harmEvidence);
+  if (!Object.keys(changes).length) return { ok: false, error: 'give at least one of title, description, project, priority, harm, harmEvidence to change' };
   if (changes.title === '') return { ok: false, error: 'title cannot be emptied' };
   if (changes.description === '') return { ok: false, error: 'description cannot be emptied' };
   if (changes.project !== undefined && !getValidProjects(hiveRoot).includes(changes.project)) {
@@ -196,6 +212,8 @@ export function reviseProposal(
     if (!queued || typeof queued !== 'object' || Array.isArray(queued)) throw new Error(`${name} is not a proposal`);
     const revised = { ...(queued as CardProposal), ...changes, revisedAt: now.toISOString() };
     if (revised.priority === '') delete revised.priority;
+    const barErr = proposalBarError(revised);
+    if (barErr) throw new Error(barErr);
     fs.writeFileSync(`${file}.tmp`, JSON.stringify(revised, null, 2), 'utf8');
     fs.renameSync(`${file}.tmp`, file);
     fs.rmSync(held);

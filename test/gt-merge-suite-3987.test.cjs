@@ -226,3 +226,13 @@ test('a single queued done runs the gate once and is declined on red', async () 
   assert.deepEqual(out.declined.map((d) => d.item), ['a']);
   assert.equal(g.runs.length, 1);
 });
+
+test('a crash on the base run is marked onTarget; a crash on the candidate run is not', async () => {
+  const red = snap({ editMode: lane(20, [fail('EditMode', GEAR)]) });
+  const baseCrash = await runGtMergeSuite({ repo: '/wwr', base: 'base', candidate: 'cand' }, { runSnapshot: runner({ cand: red, base: new Error('Unity exited 255 with no editmode-results.xml') }).runSnapshot });
+  assert.equal(baseCrash.ok, false);
+  assert.equal(baseCrash.onTarget, true);
+  const candCrash = await runGtMergeSuite({ repo: '/wwr', base: 'base', candidate: 'cand' }, { runSnapshot: runner({ cand: new Error('Unity exited 255 with no editmode-results.xml'), base: snap() }).runSnapshot });
+  assert.equal(candCrash.ok, false);
+  assert.equal(candCrash.onTarget, undefined);
+});

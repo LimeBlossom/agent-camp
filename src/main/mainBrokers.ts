@@ -9,6 +9,7 @@ import { AgentSdkWorkerEngine } from './agentSdkWorker';
 import { sdkWakeRequestFor } from './bossWakeRequest';
 import { agentSdkReceiptStore } from './agentSdkReceiptStore';
 import { sdkWakeModelFor, AgentSdkScheduler } from './agentSdkScheduler';
+import { logRows } from './jsonlFollow';
 import { creditsSpendFromLog, SessionCostMeter } from './sdkSessionCost';
 import { appendCappedLog } from './paneLog';
 import { CreditsCardRunner, type CreditsCardRecord } from './creditsCardRunner';
@@ -381,14 +382,7 @@ export let gamingModeMonitor!: ReturnType<typeof createGamingModeMonitor>;
 export const creditsLedgerPath = (): string => join(app.getPath('userData'), 'credits-ledger.json');
 /** Every credits-usage row in log.jsonl as the spend it adds, read once to seed the ledger. */
 export function loggedCreditsUsage(): Array<{ ts: number; costUsd: number }> {
-  const parsed: Array<Record<string, unknown>> = [];
-  let text = '';
-  try { text = readFileSync(join(hive.root() ?? '', 'log.jsonl'), 'utf8'); } catch { return []; }
-  for (const line of text.split('\n')) {
-    if (!line.includes('"credits-usage"')) continue;
-    try { parsed.push(JSON.parse(line) as Record<string, unknown>); } catch { /* torn line */ }
-  }
-  return creditsSpendFromLog(parsed);
+  return creditsSpendFromLog(logRows(hive.root() ?? '').rows('credits-usage'));
 }
 export let creditsLedger!: CreditsLedger;
 export let creditsJobBroker!: CreditsJobBroker;

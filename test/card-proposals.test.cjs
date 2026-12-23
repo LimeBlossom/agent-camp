@@ -1,5 +1,6 @@
 'use strict';
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -23,7 +24,7 @@ function tmpHive() {
   return { dir, hiveRoot: path.join(dir, 'hive') };
 }
 
-const valid = { title: 'Hot-reload the camp hooks', description: 'Edits need a restart today.', project: 'PokeCamp', when: 'now' };
+const valid = { title: 'Hot-reload the camp hooks', description: 'Edits need a restart today.', project: 'PokeCamp', ...HARM, when: 'now' };
 
 test('writeProposal writes one JSON file into card-proposals with the source session folder', () => {
   const { dir, hiveRoot } = tmpHive();
@@ -156,7 +157,7 @@ function draftFrom(when) {
   const file = fs.readdirSync(path.join(hiveRoot, CARD_PROPOSALS_DIR, '.done'))[0];
   const outboxDir = path.join(dir, 'outbox');
   fs.mkdirSync(outboxDir, { recursive: true });
-  const made = createCard({ hiveRoot, title: 'T', project: 'PokeCamp', assignment: 'pool', kind: 'code', fromProposal: file, outboxDir });
+  const made = createCard({ hiveRoot, title: 'T', project: 'PokeCamp', ...HARM, assignment: 'pool', kind: 'code', fromProposal: file, outboxDir });
   return { dir, sent, made, file };
 }
 const planned = (made) => planTaskMessage({ act: 'task-create', isBoss: true, sender: 'boss', body: made.createPayload.body, tasks: [], now: '2026-12-05T10:00:00Z', knownAgentIds: [] });
@@ -183,7 +184,7 @@ test('a backlog proposal mail carries its file as the typed proposalFile field, 
     assert.ok(sent[0].body.includes(onDisk[0]), 'the body names the same file as the typed field');
     const outboxDir = path.join(dir, 'outbox');
     fs.mkdirSync(outboxDir, { recursive: true });
-    const made = createCard({ hiveRoot, title: valid.title, project: 'PokeCamp', assignment: 'pool', kind: 'code', fromProposal: sent[0].proposalFile, outboxDir });
+    const made = createCard({ hiveRoot, title: valid.title, project: 'PokeCamp', ...HARM, assignment: 'pool', kind: 'code', fromProposal: sent[0].proposalFile, outboxDir });
     assert.equal(made.ok, false, 'the Boss cannot shelve at create: Lime owns the Backlog');
     assert.match(made.error, /only Lime shelves/);
   } finally { rmTree(dir); }
@@ -214,7 +215,7 @@ const OLD_DRAIN_MS = 3 * DAY_MS;
 function bossCreateTitled(dir, hiveRoot, title) {
   const outboxDir = path.join(dir, 'outbox');
   fs.mkdirSync(outboxDir, { recursive: true });
-  return createCard({ hiveRoot, title, project: 'PokeCamp', assignment: 'pool', kind: 'code', outboxDir });
+  return createCard({ hiveRoot, title, project: 'PokeCamp', ...HARM, assignment: 'pool', kind: 'code', outboxDir });
 }
 
 test('create_card with the title of an undrained backlog proposal is refused, naming its file', () => {
@@ -283,7 +284,7 @@ test('create_card with fromProposal and no hive root is refused, and the cwd is 
   delete process.env.HIVE_ROOT;
   const { dir } = tmpHive();
   try {
-    const made = createCard({ title: 'T', project: 'PokeCamp', assignment: 'pool', fromProposal: 'anything.json', outboxDir: dir });
+    const made = createCard({ title: 'T', project: 'PokeCamp', ...HARM, assignment: 'pool', fromProposal: 'anything.json', outboxDir: dir });
     assert.equal(made.ok, false);
     assert.match(made.error, /hive root/i);
   } finally {
@@ -297,10 +298,10 @@ test('a proposal queued with no valid when is read as now: its card is not shelv
   try {
     const pdir = path.join(hiveRoot, CARD_PROPOSALS_DIR);
     fs.mkdirSync(pdir, { recursive: true });
-    fs.writeFileSync(path.join(pdir, 'old.json'), JSON.stringify({ title: 'Pre-timing proposal', description: 'd', project: 'PokeCamp', source: '/x', proposedAt: '2026-12-01T00:00:00.000Z' }));
+    fs.writeFileSync(path.join(pdir, 'old.json'), JSON.stringify({ title: 'Pre-timing proposal', description: 'd', project: 'PokeCamp', ...HARM, source: '/x', proposedAt: '2026-12-01T00:00:00.000Z' }));
     const made = bossCreateTitled(dir, hiveRoot, 'Pre-timing proposal');
     assert.equal(made.ok, true, made.error);
-    const withFile = createCard({ hiveRoot, title: 'Pre-timing proposal', project: 'PokeCamp', assignment: 'pool', kind: 'code', fromProposal: 'old.json', outboxDir: path.join(dir, 'outbox') });
+    const withFile = createCard({ hiveRoot, title: 'Pre-timing proposal', project: 'PokeCamp', ...HARM, assignment: 'pool', kind: 'code', fromProposal: 'old.json', outboxDir: path.join(dir, 'outbox') });
     assert.equal(withFile.ok, true, withFile.error);
     assert.equal(withFile.createPayload.body.backloggedAt, undefined);
     assert.equal(withFile.createPayload.body.status, undefined);
@@ -311,7 +312,7 @@ test('an unknown fromProposal is refused', () => {
   const { dir, hiveRoot } = tmpHive();
   try {
     fs.mkdirSync(hiveRoot, { recursive: true });
-    assert.match(createCard({ hiveRoot, title: 'T', project: 'PokeCamp', assignment: 'pool', fromProposal: 'nope.json', outboxDir: dir }).error, /proposal/);
+    assert.match(createCard({ hiveRoot, title: 'T', project: 'PokeCamp', ...HARM, assignment: 'pool', fromProposal: 'nope.json', outboxDir: dir }).error, /proposal/);
   } finally { rmTree(dir); }
 });
 
@@ -320,7 +321,7 @@ function mailFor(extra) {
   try {
     const pdir = path.join(hiveRoot, CARD_PROPOSALS_DIR);
     fs.mkdirSync(pdir, { recursive: true });
-    fs.writeFileSync(path.join(pdir, 'p.json'), JSON.stringify({ title: 'Mail check', description: 'd', project: 'PokeCamp', source: '/x', proposedAt: '2026-12-01T00:00:00.000Z', ...extra }));
+    fs.writeFileSync(path.join(pdir, 'p.json'), JSON.stringify({ title: 'Mail check', description: 'd', project: 'PokeCamp', ...HARM, source: '/x', proposedAt: '2026-12-01T00:00:00.000Z', ...extra }));
     const sent = [];
     drainProposals(hiveRoot, (m) => sent.push(m));
     return sent[0].body;

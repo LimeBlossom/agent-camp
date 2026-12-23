@@ -2,6 +2,7 @@
 
 // Card 2113: a card cannot be assigned to a switched-off agent (the refusal names the pool), the
 // Boss prompt roster marks it OFF, and a started code card can go back to the pool.
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -17,7 +18,7 @@ const { HiveManager } = loadTs('src/main/hive.ts');
 const NOW = '2026-12-06T18:00:00Z';
 const card = (extra = {}) => ({
   id: 'c1', title: 'c1', status: 'todo', dependsOn: [], priority: 'medium', createdAt: NOW,
-  project: 'PokeCamp', kind: 'code', assignment: 'manual', assignee: 'ada', ...extra
+  project: 'PokeCamp', ...HARM, kind: 'code', assignment: 'manual', assignee: 'ada', ...extra
 });
 const plan = (act, body, tasks, extra = {}) => planTaskMessage({
   act, body, tasks, sender: 'god', isBoss: true, now: NOW, bossId: 'god',
@@ -34,7 +35,7 @@ test('task-patch to a switched-off assignee is refused and names the pool', () =
 });
 
 test('task-create with a switched-off assignee is refused and names the pool', () => {
-  const r = plan('task-create', { title: 't', project: 'PokeCamp', kind: 'code', assignee: 'squirtle', assignment: 'manual' }, []);
+  const r = plan('task-create', { title: 't', project: 'PokeCamp', ...HARM, kind: 'code', assignee: 'squirtle', assignment: 'manual' }, []);
   assert.equal(r.ok, false);
   assert.match(r.reason, /switched off/);
   assert.match(r.reason, /pool/);

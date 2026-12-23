@@ -1,6 +1,7 @@
 // Types, constants and small pure helpers of the Hive (split out of hive.ts by card 4500).
 import type { AgentMcp } from '../shared/agentMcp';
 import type { BossMailKind } from '../shared/bossLane';
+import type { CardHarm } from '../shared/campCardBar';
 import type { CardOrigin } from '../shared/cardOrigin';
 import type { HiveStore } from './hiveSeams';
 import type { AgentProvider } from '../shared/agentProvider';
@@ -89,6 +90,8 @@ export interface HiveMessage {
   /** A harness copy of an accepted done (outbox review-accepted-<card>.json, written by replayReviewedDone). It is bound to
    *  the card it names and never re-bound to the session's card (card 3093). */
   replay?: true;
+  /** Harness-set on its own send-backs: the head judged, recorded when the card itself names none. */
+  reworkHead?: string;
   /** A card-proposals mail's typed proposal file name: what create_card takes as fromProposal. */
   proposalFile?: string;
   /** Harness notices that require action or tracked recovery before filing. */
@@ -223,13 +226,18 @@ export interface HiveTask {
   replayedHead?: string;
   /** Full Camp suites run at one patch key (card 5585); `logged` once a suite-repeat row was written for it. */
   suiteRuns?: { key: string; runs: number; logged?: boolean };
-  reviewOf?: { card: string; repo?: string; branch?: string; head?: string; worktree?: string; target?: string; round: number; findings: Array<{ id?: string; text: string }> };
+  reviewOf?: { card: string; repo?: string; branch?: string; head?: string; worktree?: string; target?: string; round: number; findings: Array<{ id?: string; text: string }>; sentBackMark?: string };
+  /** On the one open card that asks a reviewer for the verdicts merged cards still owe: the ids of those cards (owedVerdicts.ts). */
+  owedVerdictsFor?: string[];
   /** Card 2441: the reviewer's last typed report, and one line per review round. */
   reviewReport?: Record<string, unknown>;
   reviewHistory?: Array<{ round: number; head?: string; verdict: string; by: string; at: string; repo?: string; branch?: string; leftoverCards?: string[]; doneKey?: string }>;
   reviewSendBacks?: number;
   /** Set on a card filed from a review's leftovers: its own review files no further leftover cards. */
   leftoverOf?: string;
+  /** Why a Camp code card earned its place (shared/campCardBar), and what showed it. */
+  harm?: CardHarm;
+  harmEvidence?: string;
   /** Who set reviewVerdicts: a close counts them only when it is the reviewer (card 2441). */
   reviewVerdictsBy?: string;
   /** Card 799: "<finding ids>@<last merge sha>" of the verdicts-recorded mail already sent to the Boss. */
@@ -294,6 +302,8 @@ export interface HiveTask {
   /** Set by ask_lime on_approve: the merge the harness runs when Lime approves the
    *  question in `approveAction.q` (approvedMerge.ts). Cleared once spent. */
   approveAction?: ApproveAction;
+  /** A real date the answer gates (ISO), read by the ASK ME priority (card 658). */
+  deadline?: string;
   /** The approveAction a non-approving answer spent: the Boss recording Lime's later approving words restores it (askRelay boss-recorded). */
   spentApproveAction?: ApproveAction;
   /** Lime's recorded approval of the merge ask (head and patch ids); outlives approveAction (card 2157). */
@@ -301,7 +311,7 @@ export interface HiveTask {
   /** Conflicts the merge gate resolved on a scratch copy and had reviewed (gateConflict.ts): the resolved head inherits the review and approval of the head it came from. Harness-written, never an input. */
   gateResolutions?: GateResolution[];
   /** Card 3961: a merge ask held off ASK ME until its head has a merge review with no unresolved blocking finding. */
-  heldAsk?: { entry: HumanQA; action: ApproveAction; since: string; blockedHead?: string; failedHead?: string };
+  heldAsk?: { entry: HumanQA; action: ApproveAction; since: string; blockedHead?: string; failedHead?: string; sentBackMark?: string };
   /** Card 827: the done held at the merge gate while Lime rules on wording the card did not ask for (keep or cut). */
   playerTextHold?: { strings: string[]; head: string; q: string; askedAt: string; owner?: string; done?: PlayerTextDone };
   /** Card 827: strings Lime kept, and strings she cut; both outlive a reassign, since Lime ruled on the words. */
@@ -375,6 +385,9 @@ export interface AgentMeta {
   capabilities?: string[];
   cwd: string;
   isGod?: boolean;
+  /** The cards a spawned worker exists for (spawn-request cardId/cards). When the last of them closes the
+   *  worker is archived (card 2009). Absent for a legacy spawn, which is never retired by a close. */
+  spawnedFor?: string[];
   /** Michael's prep assistant — enriches prompts and forwards them to Michael.
    *  Send-only: excluded from broadcast fan-out so it never drains an inbox. */
   isAssistant?: boolean;
@@ -400,9 +413,6 @@ export interface RegistryAgent extends AgentMeta {
   dormant?: boolean;
   /** Set by the Boss's unarchive: the agent stays dormant, surviving roster syncs and restarts, until the renderer roster lists it. */
   unarchiveHold?: boolean;
-  /** The cards a spawned worker exists for (spawn-request cardId/cards). When the last of them closes the
-   *  worker is archived (card 2009). Absent for a legacy spawn, which is never retired by a close. */
-  spawnedFor?: string[];
   /** The human has this agent 1:1 and Michael must leave it alone until they
    *  flip it back. Held agents stay ACTIVE and keep their terminal — this is
    *  "do not dispatch to them", not "they are gone", which is why it is its own
@@ -829,7 +839,7 @@ export function suiteDeclineDetail(head: string, failing: readonly string[]): st
 /** A done refused during a base check: where it waits (renamed to archived) and where it goes back (full). */
 export type HeldDone = { from: string; full: string; archived: string };
 /** A done held for a missing piece: the piece the harness waits for, and for a typecheck hold the worktree head it last checked. */
-export type PieceHeldDone = HeldDone & { piece: 'tokens' | 'testsReady' | 'typecheck' | 'symptomCheck'; head?: string; heldAt?: string; bossAskedAt?: string; unverifiedLogged?: boolean; reason?: string; mailKey?: string };
+export type PieceHeldDone = HeldDone & { piece: 'tokens' | 'testsReady' | 'typecheck' | 'symptomCheck'; head?: string; heldAt?: string; bossAskedAt?: string; unverifiedLogged?: boolean; reason?: string; mailKey?: string; readPending?: boolean };
 /** How a held done's missing piece reads in the card note the Boss sees (Boss note 12-07: tell the Boss of a held done). */
 export const PIECE_LABEL: Record<PieceHeldDone['piece'], string> = { tokens: 'typed tokens', testsReady: 'testsReady', typecheck: 'a commit that typechecks', symptomCheck: 'a symptom check' };
 export const PIECE_HOLD_NOTE = 'Your done is held, not lost: the harness replays it itself when this lands, so send only this and no done again.';

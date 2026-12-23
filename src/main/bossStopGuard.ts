@@ -477,6 +477,7 @@ function checkCampFollowup(
     reason: 'Your reply reports a Camp failure and proposes a fix. Check the board for an open card covering the fix. '
       + 'If one exists, cite its id in backticks next to the follow-up, using patch_card to add missing details. '
       + 'Otherwise use create_card (or a task-create to the harness outbox) and cite the new id. '
+      + 'A Camp problem that lost no work, blocked no merge and cost Lime no time gets no card: say so in one line. '
       + 'Honor any user scope limit and leave closed cards closed.'
   };
 }
@@ -604,6 +605,6 @@ function bugBlock(what: string): StopBlock {
     continuationLimit: 1,
     reason: `This turn named ${what} with no forward progress. Create a card for the defect itself `
       + '(create_card, or task-create to the outbox) or cite an open card that covers it in backticks. '
-      + 'A workaround card does not count.'
+      + 'A workaround card does not count. A Camp problem that lost no work, blocked no merge and cost Lime no time gets no card: say so in one line.'
   };
 }

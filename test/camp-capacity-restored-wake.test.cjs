@@ -547,6 +547,8 @@ function createLimitBeatHarness(overrides = {}) {
     IDLE_NO_PROGRESS_MS: 2 * 60_000,
     unstartedTodoCardIds: loadTs('src/main/stallLadder.ts').unstartedTodoCardIds,
     stallGate: loadTs('src/main/stallLadder.ts').stallGate,
+    stallWorkFor: loadTs('src/main/stallWork.ts').stallWorkFor,
+    StallSkipLog: loadTs('src/main/stallWork.ts').StallSkipLog,
     noProgressPendingWork,
     campHeldCardIds,
     ladderPendingAfterHold: loadTs('src/main/stuckEscalation.ts').ladderPendingAfterHold,

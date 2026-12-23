@@ -2,13 +2,14 @@
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
 import { type CardFocus, addFocusSegment, backfillFocus } from '../shared/focusedTime';
 import { type CardModelRun, closeAgentOpenRuns, closeSessionRuns, openSessionRun, recordModelRun } from '../shared/cardModels';
-import { type MergeLink, findingIdsForCard, judgedFindingIds, mergeLinkPatch, mergesOf, owedFindings, owedFindingsOf, owedVerdictFindings, ownedFindingLines, verdictsOwedLine, withOwedFindings } from './reviewVerdicts';
+import { type MergeLink, findingIdsForCard, holdsMergeLink, judgedFindingIds, mergeLinkPatch, mergesOf, owedFindings, owedFindingsOf, owedVerdictFindings, ownedFindingLines, verdictsOwedLine, withOwedFindings } from './reviewVerdicts';
 import { type StepsCard, currentStep } from '../shared/cardSteps';
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { planTaskMessage } from './taskPatch';
 import { FOCUS_BACKFILL_TAIL_BYTES, type HiveMessage, type HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
+import { dropSentBackWork } from './sentBackWork';
 import { cardOwner, handedOffInRun } from '../shared/settleHandoff';
 
 
@@ -225,6 +226,11 @@ export function recordLandedFindings(this: HiveManager, fresh: ReadonlyArray<{ i
 export function sendBackForLandedFindings(this: HiveManager, card: HiveTask, blocking: ReadonlyArray<{ id: string; text: string }>): boolean {
   const worker = cardOwner(card);
   if (!worker) return false;
+  const merges = mergesOf(card as unknown as Record<string, unknown>);
+  if (merges.length && merges.every((c) => dropSentBackWork(this, 'landed-findings', { cardId: card.id, head: c.sha, dir: c.repo }))) {
+    this.appendCardNote(card.id, `merge review findings on a head already sent back: ${blocking.map((f) => `${f.id}: ${f.text}`).join('; ')}`);
+    return false;
+  }
   const subject = `Rework ${card.id}: blocking merge review findings`;
   const body = `The merge review of this card's merged commit found blocking issue(s). Fix them on this card's branch and hand it back; the Boss judges each "fixed" at close:\n${blocking.map((f) => `${f.id}: ${f.text}`).join('\n')}`;
   const out = this.applyRework('harness', { id: 'merge-review', from: 'harness', to: worker, act: 'request', subject, body, rework: card.id, escalate: false, timestamp: new Date().toISOString() } as unknown as HiveMessage);
@@ -246,6 +252,8 @@ export function owedMailBlock(this: HiveManager, card: HiveTask | undefined): st
 export function recordCardMerge(this: HiveManager, cardId: string, link: MergeLink): void {
   try {
     const ledger = this.ledgerBatch?.tasks ?? this.readLedger() ?? [];
+    const card = (ledger as HiveTask[]).find((t) => t?.id === cardId);
+    if (card && holdsMergeLink(card as unknown as Record<string, unknown>, link)) return;
     const p = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now: new Date().toISOString(), body: mergeLinkPatch(cardId, link) });
     if (p.ok && p.kind === 'patch') this.patchTask(cardId, p.patch as Partial<Omit<HiveTask, 'id'>>);
   } catch { /* a missing link only means the close cannot see the findings */ }

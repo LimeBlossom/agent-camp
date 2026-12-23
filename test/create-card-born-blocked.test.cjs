@@ -5,6 +5,7 @@
  * it as todo and never wakes its assignee for it (the create-then-block race of 2026-11-29).
  */
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
@@ -14,7 +15,7 @@ const { planTaskMessage, taskCardHowToBoss } = loadTs('src/main/taskPatch.ts');
 const { TodoNudger, openCards } = loadTs('src/main/todoNudge.ts');
 const { isCardBlocked } = loadTs('src/shared/waitingOn.ts');
 
-const base = { title: 'T', assignee: 'charmander-mv1d931e', project: 'PokeCamp', outboxDir: '/o' };
+const base = { title: 'T', assignee: 'charmander-mv1d931e', project: 'PokeCamp', ...HARM, outboxDir: '/o' };
 const Q = '**Should Charmander fix the guard?** Yes or no.';
 
 function capture() {
@@ -74,7 +75,7 @@ test('the create_card MCP call passes status and the ask through', (t) => {
   assert.ok(tool.inputSchema.properties.question_md, 'create_card lists question_md');
   assert.ok(tool.inputSchema.properties.answers, 'create_card lists answers');
   assert.match(tool.description, /waiting|blocked/i);
-  const out = handleCampMcpCall('create_card', { title: 'T', assignee: 'charmander-mv1d931e', project: 'PokeCamp', question_md: Q, answers: 'yes_no' },
+  const out = handleCampMcpCall('create_card', { title: 'T', assignee: 'charmander-mv1d931e', project: 'PokeCamp', ...HARM, question_md: Q, answers: 'yes_no' },
     { outboxDir: require('../test-support/temp-dir.cjs').makeTempDir(t, 'md-born-blocked-') });
   assert.equal(out.isError, undefined, out.content?.[0]?.text);
   assert.match(out.content[0].text, /humanQAAppend|todo/);
@@ -83,7 +84,7 @@ test('the create_card MCP call passes status and the ask through', (t) => {
 test('the harness keeps a created card derived-blocked with its ask', () => {
   const now = '2026-11-29T20:45:09.000Z';
   const plan = planTaskMessage({ act: 'task-create', sender: 'god', isBoss: true, tasks: [], now,
-    body: { id: 'c1', title: 'T', assignee: 'charmander-mv1d931e', project: 'PokeCamp', humanQAAppend: { q: Q, answers: 'yes_no' } } });
+    body: { id: 'c1', title: 'T', assignee: 'charmander-mv1d931e', project: 'PokeCamp', ...HARM, humanQAAppend: { q: Q, answers: 'yes_no' } } });
   assert.equal(plan.ok, true, plan.reason);
   assert.equal(plan.card.status, 'todo');
   assert.equal(isCardBlocked(plan.card, [plan.card]), true);
@@ -93,7 +94,7 @@ test('the harness keeps a created card derived-blocked with its ask', () => {
 
 test('a task-create carrying an ask is born derived-blocked even when it says todo', () => {
   const plan = planTaskMessage({ act: 'task-create', sender: 'god', isBoss: true, tasks: [], now: '2026-11-29T20:45:09.000Z',
-    body: { id: 'c1', title: 'T', assignee: 'charmander-mv1d931e', project: 'PokeCamp', status: 'todo', humanQAAppend: { q: Q, answers: 'yes_no' } } });
+    body: { id: 'c1', title: 'T', assignee: 'charmander-mv1d931e', project: 'PokeCamp', ...HARM, status: 'todo', humanQAAppend: { q: Q, answers: 'yes_no' } } });
   assert.equal(plan.ok, true, plan.reason);
   assert.equal(plan.card.status, 'todo');
   assert.equal(isCardBlocked(plan.card, [plan.card]), true);

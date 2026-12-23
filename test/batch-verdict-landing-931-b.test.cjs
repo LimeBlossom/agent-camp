@@ -17,7 +17,7 @@ test('merge child settling after the expiry released the lane is a no-op', async
   const armed = [];
   f.hive.landingTimers = { set(fn, ms) { armed.push({ fn, ms }); return armed.length; }, clear() {} };
   f.hive.campSuiteJobBoundMs = 60;
-  const mk = (b) => ({ gtLane: false, repo: f.repo, target: 'master', branch: b, cardId: 'card-' + b, head: 'h' });
+  const mk = (b) => ({ gtLane: false, repo: f.repo, target: 'master', branch: b, cardId: 'card-' + b, evidence: { candidate: 'h' } });
   const race = (p) => Promise.race([p.then(() => 'settled'), new Promise((r) => setImmediate(r)).then(() => 'pending')]);
   const first = f.hive.suiteLandingWait('/o/first.json', mk('w/x'));
   assert.equal(armed.length, 1);

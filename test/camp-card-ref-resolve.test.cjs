@@ -3,6 +3,7 @@
 // Card 2053: a bare card number, or an id whose timestamp is wrong, resolves to the one card whose -NNNN
 // suffix matches. An unknown suffix is refused as before; an ambiguous one is refused with its candidates.
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -20,7 +21,7 @@ const OTHER = 'task-20261206072335-2053';
 const WRONG_TS = 'task-20261206004608-2041';
 const card = (id, extra = {}) => ({
   id, title: id, status: 'todo', priority: 'medium', dependsOn: [],
-  createdAt: NOW, assignee: 'worker-1', project: 'PokeCamp', ...extra
+  createdAt: NOW, assignee: 'worker-1', project: 'PokeCamp', ...HARM, ...extra
 });
 const bossPatch = (body, tasks) => planTaskMessage({ act: 'task-patch', sender: 'god-1', isBoss: true, tasks, now: NOW, body });
 
@@ -61,7 +62,7 @@ test('a full id that exists is taken as typed, even when another card shares its
 test('a dependsOn given as a bare number is stored as the full id on a new card', () => {
   const plan = planTaskMessage({
     act: 'task-create', sender: 'god-1', isBoss: true, now: NOW, tasks: [card(REAL)],
-    body: { title: 'New', project: 'PokeCamp', assignee: 'worker-1', dependsOn: ['2041'] }
+    body: { title: 'New', project: 'PokeCamp', ...HARM, assignee: 'worker-1', dependsOn: ['2041'] }
   });
   assert.equal(plan.ok, true, plan.reason);
   assert.deepEqual(plan.card.dependsOn, [REAL]);
@@ -120,7 +121,7 @@ test('patch_card with an ambiguous suffix is refused and lists the candidates', 
 
 test('create_card resolves a bare-number dependsOn and related to full ids', (t) => {
   const { root, outboxDir } = tempHive(t, [card(REAL), card(OTHER)]);
-  const res = mcpResult(handleCampMcpCall('create_card', { title: 'New', project: 'PokeCamp', assignee: 'worker-1', dependsOn: ['2041'], related: ['2053'] }, { hiveRoot: root, agentId: 'god', outboxDir }));
+  const res = mcpResult(handleCampMcpCall('create_card', { title: 'New', project: 'PokeCamp', ...HARM, assignee: 'worker-1', dependsOn: ['2041'], related: ['2053'] }, { hiveRoot: root, agentId: 'god', outboxDir }));
   assert.equal(res.ok, true, res.error);
   const body = outboxBody(outboxDir).body;
   assert.deepEqual(body.dependsOn, [REAL]);

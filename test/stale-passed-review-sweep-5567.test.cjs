@@ -200,6 +200,24 @@ test('a marker on a worktree an open card now uses keeps the worktree and the ma
   assert.equal(logs('passed-review-closeout-kept').length, 1);
 });
 
+test('a kept closeout whose merge the card already records writes no ledger, and is not tried again on the next pass', async (t) => {
+  const { f, hive, get, logs } = await floor(t, (f) => [
+    card('marked', undefined, { status: 'done', passedReviewCloseout: { ...f.rp }, merges: [{ sha: f.head, repo: f.repo, target: TARGET }] }),
+    card('reuser', undefined, { status: 'doing', assignee: 'w1', brief: 'Branch ' + f.rp.branch + ' (worktree ' + f.wt + ')', branch: f.rp.branch })
+  ]);
+  let ledgerWrites = 0;
+  hive.onPoolLedgerChange(() => { ledgerWrites++; });
+  await hive.settleStalePassedReviews();
+  assert.equal(ledgerWrites, 0, 'a write here schedules another pass, which would write again');
+  assert.equal(get('marked').updatedAt, NOW);
+  assert.deepEqual(get('marked').passedReviewCloseout, f.rp);
+  await hive.settleStalePassedReviews();
+  assert.equal(logs('passed-review-closeout-kept').length, 1, 'the second pass leaves the kept worktree alone');
+  hive.keptCloseoutAt.clear();
+  await hive.settleStalePassedReviews();
+  assert.equal(logs('passed-review-closeout-kept').length, 2, 'it is tried again once the wait is over');
+});
+
 test('a repeat pass writes nothing, and the stall mail lists no passed-review group', async (t) => {
   const { hive } = await floor(t, (f) => [card('stale', f.rp), card('also', f.rp, { id: 'also' })]);
   assert.ok(poolStallCauses(hive.tasks().tasks, STATE).some((c) => /passed review/.test(c)), 'the group is listed before the sweep');

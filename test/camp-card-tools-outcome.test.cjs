@@ -4,6 +4,7 @@
 // ok:true for an edit that was refused or never applied. The tool queues the edit with a
 // receiptId and waits for outbox/.receipts/<receiptId>.json.
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -33,7 +34,7 @@ function rig(t) {
   }, 10);
   return { root, outbox, queued, harness };
 }
-const ARGS = { title: 'T', project: 'PokeCamp', assignee: 'charmander-mv1d931e', id: 'card-x' };
+const ARGS = { title: 'T', project: 'PokeCamp', ...HARM, assignee: 'charmander-mv1d931e', id: 'card-x' };
 
 test('an applied create returns the real card id and the applied card', async (t) => {
   const r = rig(t);
@@ -92,15 +93,15 @@ test('the harness answers a task-create edit with a receipt: refused carries rea
     await hive.routeOnce();
     return JSON.parse(fs.readFileSync(path.join(outbox, '.receipts', `${id}.json`), 'utf8'));
   };
-  const bad = await send('r-bad', { id: 'c-bad', title: 'x', project: 'PokeCamp', priority: 'low', description: 'd', assignment: 'pool', netAllow: 'example.com' });
+  const bad = await send('r-bad', { id: 'c-bad', title: 'x', project: 'PokeCamp', ...HARM, priority: 'low', description: 'd', assignment: 'pool', netAllow: 'example.com' });
   assert.equal(bad.outcome, 'refused');
   assert.match(bad.reason, /netAllow must be a list/);
   assert.equal(bad.payload.id, 'c-bad');
-  const good = await send('r-good', { id: 'c-good', title: 'x', project: 'PokeCamp', priority: 'low', description: 'd', assignee: 'god-1' });
+  const good = await send('r-good', { id: 'c-good', title: 'x', project: 'PokeCamp', ...HARM, priority: 'low', description: 'd', assignee: 'god-1' });
   assert.equal(good.outcome, 'applied');
   assert.equal(good.id, 'c-good');
 });
 
 test('a pool card with no kind counts as code and is accepted', () => {
-  assert.equal(poolWorkError({ id: 'c', project: 'PokeCamp', assignment: 'pool' }), undefined);
+  assert.equal(poolWorkError({ id: 'c', project: 'PokeCamp', ...HARM, assignment: 'pool' }), undefined);
 });

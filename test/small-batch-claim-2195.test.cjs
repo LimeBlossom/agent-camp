@@ -1,6 +1,7 @@
 'use strict';
 // Card task-20261207064927-2195: lane on create and the batch close. Card 2478 drops the batch claim:
 // a small card is claimed alone and gets its own fresh session, like every card.
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -16,7 +17,7 @@ const { createCard } = loadTs('src/main/campTools.ts');
 const { renderTaskView } = loadTs('src/main/taskViews.ts');
 
 const NOW = Date.parse('2026-12-07T08:00:00Z');
-const small = (id, extra = {}) => ({ id, title: id, status: 'todo', dependsOn: [], priority: 'high', createdAt: new Date(NOW - 60_000).toISOString(), project: 'PokeCamp', assignment: 'pool', kind: 'code', lane: 'small', tokens: { net: 'same', adds: 'none', removes: 'a session', payer: 'worker', reason: 'small' }, ...extra });
+const small = (id, extra = {}) => ({ id, title: id, status: 'todo', dependsOn: [], priority: 'high', createdAt: new Date(NOW - 60_000).toISOString(), project: 'PokeCamp', ...HARM, assignment: 'pool', kind: 'code', lane: 'small', tokens: { net: 'same', adds: 'none', removes: 'a session', payer: 'worker', reason: 'small' }, ...extra });
 const worker = (id) => ({ id, dormant: true, restorable: true, role: 'Developer', kinds: ['code'], projects: ['PokeCamp'] });
 const pilot = (workers) => ({ workers, nowMs: NOW });
 
@@ -56,17 +57,17 @@ test('the session start lists only the claimed small card, with no batch rule to
 });
 
 test('lane small is accepted and kept by task-create and by create_card; a bad lane is refused', (t) => {
-  const made = planTaskMessage({ act: 'task-create', body: { title: 'x', project: 'PokeCamp', assignment: 'pool', kind: 'code', lane: 'small' }, tasks: [], sender: 'god', isBoss: true, now: '2026-12-07T08:00:00Z', knownAgentIds: new Set(['god']), bossId: 'god' });
+  const made = planTaskMessage({ act: 'task-create', body: { title: 'x', project: 'PokeCamp', ...HARM, assignment: 'pool', kind: 'code', lane: 'small' }, tasks: [], sender: 'god', isBoss: true, now: '2026-12-07T08:00:00Z', knownAgentIds: new Set(['god']), bossId: 'god' });
   assert.equal(made.ok, true, made.reason);
   assert.equal(made.card.lane, 'small');
-  const bad = planTaskMessage({ act: 'task-create', body: { title: 'x', project: 'PokeCamp', assignment: 'pool', kind: 'code', lane: 'huge' }, tasks: [], sender: 'god', isBoss: true, now: '2026-12-07T08:00:00Z', knownAgentIds: new Set(['god']), bossId: 'god' });
+  const bad = planTaskMessage({ act: 'task-create', body: { title: 'x', project: 'PokeCamp', ...HARM, assignment: 'pool', kind: 'code', lane: 'huge' }, tasks: [], sender: 'god', isBoss: true, now: '2026-12-07T08:00:00Z', knownAgentIds: new Set(['god']), bossId: 'god' });
   assert.equal(bad.ok, false);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'md-lane-'));
   t.after(() => rmTree(root));
-  const res = createCard({ hiveRoot: root, outboxDir: path.join(root, 'outbox'), title: 'x', project: 'PokeCamp', assignment: 'pool', lane: 'small' });
+  const res = createCard({ hiveRoot: root, outboxDir: path.join(root, 'outbox'), title: 'x', project: 'PokeCamp', ...HARM, assignment: 'pool', lane: 'small' });
   assert.equal(res.ok, true, res.error);
   assert.equal(res.createPayload.body.lane, 'small');
-  assert.equal(createCard({ hiveRoot: root, outboxDir: path.join(root, 'outbox'), title: 'x', project: 'PokeCamp', assignment: 'pool', lane: 'huge' }).ok, false);
+  assert.equal(createCard({ hiveRoot: root, outboxDir: path.join(root, 'outbox'), title: 'x', project: 'PokeCamp', ...HARM, assignment: 'pool', lane: 'huge' }).ok, false);
 });
 
 test('a small claim is one card, and skips a card with an unknown need', (t) => {

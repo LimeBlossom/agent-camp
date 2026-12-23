@@ -1,0 +1,185 @@
+'use strict';
+
+// Work queued for a head that was then sent back is dropped: a waiting done never costs a suite run, and a review
+// result, landed finding, held ask or approved run for that head is not routed onward.
+// Rows: task-20261221221759-656 (12-21, sent back twice at 58abf66), task-20261216133947-796 (12-20, re-queued done
+// ran 10.3 min) and deflake-review-passed-held-done-2182-mxw2nun6 (12-20, landed replay ran again for 18.5 min).
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
+const { memoryHive } = require('../test-support/memory-hive.cjs');
+
+const HEAD = '58abf66' + 'a'.repeat(33);
+const NEWER = '151f508' + 'c'.repeat(33);
+const BASE = 'b'.repeat(40);
+const fakeGit = (cwd, args) => {
+  if (args[0] === 'rev-parse') return { status: 0, stdout: (String(args[args.length - 1]).includes('lime/local') ? BASE : HEAD) + '\n', stderr: '' };
+  if (args[0] === 'merge-base' && args[1] === '--is-ancestor') return { status: args[2] === BASE ? 0 : 1, stdout: '', stderr: '' };
+  return { status: 0, stdout: '', stderr: '' };
+};
+const flush = () => new Promise((r) => setImmediate(r));
+async function pass(hive, pred) { for (let i = 0; i < 100 && !pred(); i++) { hive.routeOnce(); await flush(); } }
+
+async function floor(t, card = {}) {
+  const m = memoryHive({ git: fakeGit });
+  const hive = m.hive;
+  hive.gitRead = fakeGit;
+  hive.setFfMergeDeps({ repos: { Camp: m.home, GT: m.home }, git: fakeGit });
+  await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: m.home, isGod: true });
+  await hive.ensureAgent({ id: 'reviewer', name: 'Reviewer', provider: 'claude', cwd: m.home, role: 'Code Reviewer' });
+  await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: m.home });
+  const ready = { branch: 'w1/c', worktree: m.home, head: HEAD, then: 'handoff', uncovered: 'none', declaredAt: '2026-12-21T23:00:00.000Z' };
+  const base = { id: 'c', title: 'Card c', assignee: 'w1', status: 'doing', project: 'PokeCamp', dependsOn: [], createdAt: '2026-12-21T22:00:00.000Z', testsReady: ready };
+  hive.writeTasks([{ ...base, ...card }]);
+  const card_ = () => hive.readLedger().find((c) => c.id === 'c');
+  const rows = (kind) => hive.logTail(500).filter((r) => r.kind === kind);
+  const sendBack = (by = 'reviewer') => hive.applyRework(by, hive.normalize({ to: 'w1', act: 'request', subject: 'Rework c', body: 'fix it', rework: 'c', escalate: false }, by));
+  /** A suite queue whose first job stays running until release(), with the card's job waiting behind it. */
+  const runs = [];
+  let release;
+  const held = new Promise((r) => { release = r; });
+  hive.campSuiteRunner = async () => { if (runs.push('run') === 1) await held; return { ok: true, line: 'green' }; };
+  const plan = (branch) => ({ repo: '/camp', target: 'lime/local', branch, worktree: '.', base: BASE, candidate: HEAD });
+  t.after(() => release());
+  const queueWaiting = (file, msg) => {
+    const full = m.agentDir('w1') + '/outbox/' + file;
+    m.send('w1', file, msg);
+    hive.queueCampSuite(plan('w9/first'), () => true, () => {});
+    hive.campSuiteOutbox.set(full, null);
+    hive.queueCampSuite(plan('w1/c'), () => m.exists(full), () => {}, undefined, { agentId: 'w1', full, cardId: 'c' });
+    return full;
+  };
+  const finish = async () => { release(); await hive.campSuiteQueue; };
+  return { m, hive, card: card_, rows, sendBack, queueWaiting, finish, runs, ready };
+}
+
+const DONE = { to: 'god', act: 'done', subject: 'c done', body: 'ready for merge.', cardId: 'c' };
+
+async function assertDroppedBeforeItsRun(f, full, refusalKind) {
+  await pass(f.hive, () => !f.m.exists(full));
+  assert.equal(f.rows(refusalKind).length, 1, 'refused while the job waits: ' + JSON.stringify(f.hive.logTail(8)));
+  assert.equal(f.rows('suite-job-dropped').length, 1, JSON.stringify(f.hive.logTail(8)));
+  assert.equal(f.rows('suite-job-dropped')[0].reason, refusalKind);
+  assert.equal(f.hive.campSuiteOutbox.has(full), false);
+  await f.finish();
+  assert.equal(f.runs.length, 1, 'only the job already running ran a suite');
+  assert.equal(f.hive.campSuitePending, 0);
+}
+
+test('796: a waiting done for a card re-queued to the pool is refused before its suite run', async (t) => {
+  const f = await floor(t, { assignment: 'pool' });
+  const full = f.queueWaiting('done.json', DONE);
+  assert.equal(f.sendBack('god').requeued, true);
+  await assertDroppedBeforeItsRun(f, full, 'done-refused-requeued');
+});
+
+test('2182: a replayed done for a card that already landed is archived before its suite run', async (t) => {
+  const f = await floor(t, { review: { requestedAt: '2026-12-20T19:00:00.000Z' } });
+  const replay = { ...DONE, subject: 'c reviewed' };
+  const full = f.queueWaiting('review-accepted-c.json', replay);
+  f.hive.replayFileHashes.set(full, crypto.createHash('sha256').update(f.m.read(full)).digest('hex'));
+  f.hive.writeTasks(f.hive.readLedger().map((c) => ({ ...c, status: 'done' })));
+  await assertDroppedBeforeItsRun(f, full, 'review-replay-moot');
+});
+
+test('656: a waiting done at a sent-back head is refused before its suite run', async (t) => {
+  const f = await floor(t);
+  const full = f.queueWaiting('done.json', DONE);
+  assert.equal(f.sendBack().ok, true);
+  await assertDroppedBeforeItsRun(f, full, 'done-refused-sent-back');
+});
+
+test('a waiting done stays queued while nothing makes it dead', async (t) => {
+  const f = await floor(t);
+  const full = f.queueWaiting('done.json', DONE);
+  await pass(f.hive, () => false);
+  assert.equal(f.m.exists(full), true);
+  assert.equal(f.rows('suite-job-dropped').length, 0);
+});
+
+const REVIEW = { id: 'rv', title: 'Review c', assignee: 'reviewer', status: 'doing', project: 'WWR', dependsOn: [], createdAt: '2026-12-21T23:35:00.000Z', reviewOf: { card: 'c', head: HEAD, branch: 'w1/c', round: 1, findings: [] } };
+
+/** 656's card had no typed branch: the send-back's head is only on the open review. */
+async function branchless(t, extra = {}) {
+  const f = await floor(t, { project: 'WWR', testsReady: undefined, ...extra });
+  f.hive.writeTasks([...f.hive.readLedger(), REVIEW]);
+  assert.equal(f.sendBack().ok, true);
+  return f;
+}
+
+test('656: a send-back of a card with no typed branch records the head under review', async (t) => {
+  const f = await branchless(t);
+  assert.equal(f.card().sentBackHead?.head, HEAD);
+});
+
+const SEND_BACK = { verdict: 'send_back', fixes: [], leftovers: [], coverage: [], escalate: false };
+const ACCEPT = { ...SEND_BACK, verdict: 'accept' };
+const sentBack = async (t, card) => { const f = await floor(t, card); assert.equal(f.sendBack().ok, true); return f; };
+
+test('no review opens for a sent-back head, and one log row says so', async (t) => {
+  const f = await sentBack(t);
+  const cards = f.hive.readLedger().length;
+  const info = { head: HEAD, repo: f.m.home, branch: 'w1/c', worktree: f.m.home, target: 'lime/local' };
+  assert.equal(f.hive.openReviewCard('c', info), undefined);
+  assert.equal(f.hive.openReviewCard('c', info), undefined);
+  assert.equal(f.hive.readLedger().length, cards);
+  assert.deepEqual(f.rows('sent-back-work-dropped').map((r) => [r.id, r.what, r.head]), [['c', 'review-open', HEAD]]);
+  assert.equal(f.hive.routeReviewWait('c', { cause: 'done-auto-block', head: HEAD }), 'kept', 'and Lime is not asked instead');
+});
+
+test('a newer head is still reviewed', async (t) => {
+  const f = await sentBack(t);
+  assert.ok(f.hive.openReviewCard('c', { head: NEWER, repo: f.m.home, branch: 'w1/c', worktree: f.m.home, target: 'lime/local' }));
+  assert.equal(f.rows('sent-back-work-dropped').length, 0);
+});
+
+test('a review verdict for a sent-back head neither sends back again nor accepts', async (t) => {
+  const f = await sentBack(t);
+  const rc = { id: 'rv', reviewOf: REVIEW.reviewOf };
+  f.hive.reviewSendBack(f.card(), SEND_BACK, 'reviewer', HEAD);
+  f.hive.reviewAccept(f.card(), rc, ACCEPT, 'reviewer');
+  assert.equal(f.card().sendBacks, 1);
+  assert.equal(f.card().reviewSendBacks, undefined);
+  assert.equal(f.card().reviewPassed, undefined);
+  assert.deepEqual(f.rows('sent-back-work-dropped').map((r) => r.what), ['review-send-back', 'review-accept']);
+});
+
+test('a review opened before a send-back that could name no head is dropped', async (t) => {
+  const f = await floor(t, { project: 'WWR', testsReady: undefined });
+  const rc = { id: 'rv', reviewOf: { card: 'c', round: 1, findings: [], sentBackMark: '0:' } };
+  assert.equal(f.sendBack('god').ok, true);
+  f.hive.reviewAccept(f.card(), rc, ACCEPT, 'reviewer');
+  assert.equal(f.card().reviewPassed, undefined);
+  assert.equal(f.rows('sent-back-work-dropped').length, 1);
+});
+
+test('landed findings on a sent-back head are noted, not sent back twice', async (t) => {
+  const f = await sentBack(t, { merges: [{ sha: HEAD, repo: '/camp', target: 'lime/local' }] });
+  assert.equal(f.hive.sendBackForLandedFindings(f.card(), [{ id: 'F1', text: 'broken' }]), false);
+  assert.equal(f.card().sendBacks, 1);
+  assert.match(JSON.stringify(f.card().notes), /F1: broken/);
+});
+
+const ASK = { entry: { q: 'Merge c?', askedAt: '2026-12-21T23:00:00.000Z' }, action: { type: 'merge', repo: '/camp', worktree: '/nope', branch: 'w1/c', target: 'lime/local', head: HEAD }, since: '2026-12-21T23:00:00.000Z' };
+
+test('a merge ask held for a sent-back head does not reach Lime', async (t) => {
+  const f = await sentBack(t, { heldAsk: ASK });
+  f.hive.setMergeReviewer({ reviewStatus: () => ({ state: 'clean' }) });
+  await f.hive.driveHeldAsk('c');
+  assert.equal(f.card().humanQA, undefined);
+  assert.deepEqual(f.rows('sent-back-work-dropped').map((r) => r.what), ['held-ask']);
+});
+
+test('an approved test run that finishes after a send-back does not send back again', async (t) => {
+  const f = await floor(t);
+  let finish;
+  const action = { ...ASK.action, q: 'Merge c?' };
+  f.hive.holdApprovedRun(f.card(), action, 'good', new Promise((r) => { finish = r; }));
+  const settled = f.hive.approvedRuns.get('/camp').settled;
+  assert.equal(f.sendBack().ok, true);
+  finish({ kind: 'review-blocked', head: HEAD, blocking: ['broken'] });
+  await settled;
+  assert.equal(f.card().sendBacks, 1);
+  assert.deepEqual(f.rows('sent-back-work-dropped').map((r) => r.what), ['approved-run']);
+});

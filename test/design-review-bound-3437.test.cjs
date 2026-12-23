@@ -4,9 +4,8 @@
 // 12-09: each round found new edge arms, the table grew to 35 rows, the harness escalated the model every round from
 // the third, and the tests step then refused finish_card because 32 rows had no test.
 // The bound: the reviewer tags each finding with a scope. "outside" (a path the card's fix does not change) never
-// sends back, at any round; it goes to a follow-up card the harness files. "new" (a gap the previous round could not
-// have seen, on a row or path its table did not have) sends back only in rounds 1 and 2; from round 3 it goes to the
-// follow-up card too. A round whose blocking findings all go to the follow-up passes and advances. A design
+// sends back, at any round; it goes to a follow-up card the harness files. "new" (a gap the previous findings did not
+// list) sends back only in round 1 (designNewScopeLastRound); from round 2 it is deferred too. A round whose blocking findings all go to the follow-up passes and advances. A design
 // send-back never escalates the model: the model is not failing, the target moves.
 
 const test = require('node:test');
@@ -64,8 +63,8 @@ function harness(round, reviewOut, depsOver = {}, cardOver = {}) {
 
 // --- the bound -------------------------------------------------------------------------------------------------
 
-test('new scope is bounded after round 2', () => {
-  assert.equal(review().DESIGN_NEW_SCOPE_LAST_ROUND, 2);
+test('new scope is bounded after round 1', () => {
+  assert.equal(review().DESIGN_NEW_SCOPE_LAST_ROUND, 1);
 });
 
 test('a round-3 review whose blocking findings are all new scope passes with a follow-up card: no send-back, step advances', async () => {
@@ -107,13 +106,11 @@ test('a mixed round sends back only the in-scope findings and files the rest as 
   assert.equal(calls.advances.length, 0);
 });
 
-test('in rounds 1 and 2 a new-scope finding still sends back', async () => {
-  for (const round of [1, 2]) {
-    const { r, calls } = harness(round, out([blocking('heldDone has no path for a closed card', 'new')]));
-    await r.run('c1');
-    assert.equal(calls.sendBacks.length, 1, `round ${round}`);
-    assert.equal(calls.followUps.length, 0, `round ${round}`);
-  }
+test('in round 1 a new-scope finding still sends back', async () => {
+  const { r, calls } = harness(1, out([blocking('heldDone has no path for a closed card', 'new')]));
+  await r.run('c1');
+  assert.equal(calls.sendBacks.length, 1);
+  assert.equal(calls.followUps.length, 0);
 });
 
 test('a finding with no scope tag counts as in scope and sends back, as before card 3437', async () => {

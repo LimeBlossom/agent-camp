@@ -2,6 +2,7 @@
 
 require('../test-support/fixture-identity.cjs');
 // Card task-20261205200646-1972: art cards always run hard (Lime 2026-12-05: "felt requires hard").
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
@@ -11,7 +12,7 @@ const { currentStep, cardSteps } = loadTs('src/shared/cardSteps.ts');
 const { isArtCard, artDifficultyError, namesArtWork, artCodeKindError } = loadTs('src/shared/workKind.ts');
 const { cardWalkFields, tierWalk } = loadTs('src/shared/modelTiers.ts');
 
-const create = (body) => planTaskMessage({ act: 'task-create', body: { title: 'Bag of Bricks icon', project: 'PokeCamp', ...body }, sender: 'god', isBoss: true, tasks: [], now: '2026-12-05T20:00:00Z' });
+const create = (body) => planTaskMessage({ act: 'task-create', body: { title: 'Bag of Bricks icon', project: 'PokeCamp', ...HARM, ...body }, sender: 'god', isBoss: true, tasks: [], now: '2026-12-05T20:00:00Z' });
 const patch = (card, body) => planTaskMessage({ act: 'task-patch', body: { id: 'a', ...body }, sender: 'god', isBoss: true, tasks: [{ id: 'a', title: 'T', status: 'todo', dependsOn: [], ...card }], now: '2026-12-05T20:00:00Z' });
 
 test('isArtCard: an art kind or an art step; art words alone only hint (card art-keyword-false-hit)', () => {
@@ -20,7 +21,7 @@ test('isArtCard: an art kind or an art step; art words alone only hint (card art
   assert.equal(isArtCard({ kind: 'code', project: 'WWR', title: 'Felt icon for the bag' }), false, 'words never make a card art');
   assert.equal(namesArtWork({ project: 'WWR', title: 'Felt icon for the bag' }), true);
   assert.equal(namesArtWork({ project: 'ChillSeekers', description: 'a new sprite sheet' }), true);
-  assert.equal(namesArtWork({ project: 'PokeCamp', title: 'felt icon' }), false, 'other projects: no hint');
+  assert.equal(namesArtWork({ project: 'PokeCamp', ...HARM, title: 'felt icon' }), false, 'other projects: no hint');
   assert.equal(isArtCard({ kind: 'code', project: 'WWR', title: 'fix the build' }), false);
 });
 

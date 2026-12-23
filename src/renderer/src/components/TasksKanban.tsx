@@ -95,6 +95,8 @@ export interface HiveTask {
   verifying?: { branch: string; since: string };
   /** A pending merge approval; kept loose like main/phone.ts. doneAwaitsBoss and mergeAsk read it. */
   approveAction?: unknown;
+  /** A real date (ISO) the answer gates; the ASK ME priority reads it (card 658). */
+  deadline?: string;
   difficulty?: 'easy' | 'normal' | 'hard';
   sendBacks?: number;
   /** Work kind, ordered steps, finished steps and the tests signal: the inputs of shared/cardSteps.ts. */
@@ -204,6 +206,7 @@ export function parseTasks(raw: unknown): HiveTask[] {
       ...(t.verifying && typeof t.verifying === 'object'
         ? { verifying: t.verifying as HiveTask['verifying'] } : {}),
       ...(t.approveAction && typeof t.approveAction === 'object' ? { approveAction: t.approveAction } : {}),
+      ...(typeof t.deadline === 'string' ? { deadline: t.deadline } : {}),
       kind: typeof t.kind === 'string' ? t.kind : undefined,
       steps: Array.isArray(t.steps) ? t.steps : undefined,
       stepsDone: Array.isArray(t.stepsDone) ? t.stepsDone : undefined,

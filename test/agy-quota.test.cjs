@@ -204,13 +204,14 @@ test('a signed-out agy reaches the title bar as a notice, not an empty gauge', (
   for (const screen of ['You are currently not signed in.', 'Select login method\n 1. Google']) {
     const err = agyFirstScreenError(classifyAgyScreen(screen));
     assert.equal(err, AGY_SIGNED_OUT_ERROR);
-    assert.equal(agyChipNotice(err), 'agy signed out');
+    assert.equal(agyChipNotice({ quota: null, error: err, signedOut: true }), 'agy signed out');
     assert.match(err, /click/);
   }
   assert.equal(agyFirstScreenError('trust'), 'agy asked to trust its folder');
   assert.equal(agyFirstScreenError('timeout'), 'agy did not reach its prompt (timeout)');
-  assert.equal(agyChipNotice(agyFirstScreenError('timeout')), null);
-  assert.equal(agyChipNotice(null), null);
+  assert.equal(agyChipNotice({ quota: null, error: agyFirstScreenError('timeout'), signedOut: false }), 'agy no reading');
+  assert.equal(agyChipNotice({ quota: { at: 1, pools: [] }, error: agyFirstScreenError('timeout'), signedOut: false }), null);
+  assert.equal(agyChipNotice({ quota: null, error: null, signedOut: false }), null);
 });
 
 test('the signed-out text names the click, not a plain agy run', () => {
@@ -352,8 +353,33 @@ test('the agyQuota:signIn handler refreshes the real gauge when the terminal clo
 test('a signed-out error after an earlier reading still gets the sign-in notice', () => {
   const { agyChipNotice, AGY_SIGNED_OUT_ERROR } = loadTs('src/main/agyQuotaParse.ts');
   const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/agyQuota.ts'), 'utf8');
-  assert.match(src, /agyQuota:notice', \(\) => \{ const g = gauge\.get\(\); return agyChipNotice\(g\.error\)/);
-  assert.equal(agyChipNotice(AGY_SIGNED_OUT_ERROR), 'agy signed out');
+  assert.match(src, /agyQuota:notice', \(\) => agyChipNotice\(gauge\.get\(\)\)/);
+  assert.equal(agyChipNotice({ quota: { at: 1, pools: [] }, error: AGY_SIGNED_OUT_ERROR, signedOut: true }), 'agy signed out');
+});
+
+test('the agy probe runs in the agent scope at low CPU but normal disk priority', () => {
+  const { wrapAgentCommand, AGY_PROBE_PRIORITY } = loadTs('src/main/agentScope.ts');
+  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/agyQuota.ts'), 'utf8');
+  assert.match(src, /inAgentScope\(bin, \[\], AGY_PROBE_PRIORITY\)/);
+  const run = wrapAgentCommand('agy', [], { scope: false, tools: { nice: 'nice', ionice: 'ionice' }, priority: AGY_PROBE_PRIORITY });
+  assert.deepEqual([run.file, ...run.args], ['nice', '-n', '10', 'ionice', '-c', '2', 'agy']);
+});
+
+test('the sign-in button survives a probe that never reached a known screen', async () => {
+  const { AgyQuotaGauge } = loadTs('src/main/agyQuotaGauge.ts');
+  const { agyChipNotice, agyFirstScreenError, AGY_NO_POOLS_ERROR } = loadTs('src/main/agyQuotaParse.ts');
+  const signedOut = { error: agyFirstScreenError('signed-out') };
+  const unknown = { error: agyFirstScreenError('unknown') };
+  const run = async (results) => {
+    const g = new AgyQuotaGauge(async () => results.shift(), () => '/t');
+    while (results.length) await g.refresh(true);
+    return agyChipNotice(g.get());
+  };
+  assert.equal(await run([signedOut, unknown]), 'agy signed out');
+  assert.equal(await run([{ quota: { at: 1, pools: [] } }, signedOut, unknown]), 'agy signed out');
+  assert.equal(await run([unknown]), 'agy no reading');
+  assert.equal(await run([signedOut, { quota: { at: 1, pools: [] } }, unknown]), null);
+  assert.equal(await run([signedOut, { error: AGY_NO_POOLS_ERROR }]), 'agy no reading');
 });
 
 test('the chip click calls the sign-in and surfaces its error', async () => {

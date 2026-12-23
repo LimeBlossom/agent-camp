@@ -24,10 +24,14 @@ const loadTs = require('../test-support/load-ts.cjs');
 const { scanLeftovers, formatLeftovers } = loadTs('src/main/leftovers.ts');
 const { SCRATCH_SCAN_DEPTH, formatReclaim, runReclaim, runScratchHolding, vaultCitedScratchPaths } = loadTs('src/main/scratchReclaim.ts');
 
+const { scratchWaits } = loadTs('src/shared/scratchWaits.ts');
+
 const readJson = (f) => JSON.parse(fs.readFileSync(f, 'utf8'));
 
 async function main() {
-  const registered = readJson(configFile).registeredRepos ?? [];
+  const config = readJson(configFile);
+  const registered = config.registeredRepos ?? [];
+  const waits = scratchWaits(config.scratchCleanup);
   const registry = readJson(path.join(hiveDir, 'registry.json')).agents ?? {};
   const agentIds = Object.keys(registry);
   const agentNames = Object.values(registry).map((a) => a.name ?? '');
@@ -41,14 +45,14 @@ async function main() {
   const nowMs = Date.now();
   const cited = vaultCitedScratchPaths(registered.filter((r) => fs.existsSync(path.join(r, '.obsidian'))), scratch, agentIds);
   const log = () => { throw new Error('a dry run logged an action'); };
-  const reclaim = await runReclaim(list, { scratchRoot: scratch, agents, tasks, cited, dryRun: true, nowMs, log });
+  const reclaim = await runReclaim(list, { scratchRoot: scratch, agents, tasks, cited, dryRun: true, nowMs, waits, log });
   const holding = await runScratchHolding({ scratchRoot: scratch, agentIds, agents, tasks, cited, dryRun: true, nowMs, log });
 
   if (jsonFile) fs.writeFileSync(jsonFile, `${JSON.stringify({ cited, reclaim, holding }, null, 2)}\n`);
   const removed = new Set(reclaim.removed.map((r) => r.path));
   const out = [
     formatReclaim(reclaim, holding, HOME) ?? 'Scratch clean-up: nothing to do.',
-    formatLeftovers(list.filter((l) => !removed.has(l.path)), HOME)
+    formatLeftovers(list.filter((l) => !removed.has(l.path)), HOME, nowMs, waits.finishedMs)
   ].filter(Boolean);
   process.stdout.write(`${out.join('\n\n')}\n`);
 }

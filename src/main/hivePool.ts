@@ -13,6 +13,7 @@ import { randomBytes } from 'node:crypto';
 import type { HiveTask } from './hiveTypes';
 import { oneLine } from './hiveDocs';
 import type { HiveManager } from './hive';
+import { CLEANUP_RETRY_EVERY_MS } from './cleanupRetry';
 import { closeoutWorker, passedReviewSweep, sweepExpectHolds, sweepTaskPatch, type SweepCard } from './stalePassedReview';
 import { defaultGit, resolveRepoKind, targetBranch } from './harnessFfMerge';
 import type { ReviewPassed } from './reviewPassedMerge';
@@ -414,19 +415,23 @@ export function passedReviewTarget(this: HiveManager, card: SweepCard): { repo: 
 
 
 
-/** Each done card's passedReviewCloseout marker: remove its landed worktree and branch, then drop the marker once removed (kept ones retry next pass). */
+/** Each done card's passedReviewCloseout marker: remove its landed worktree and branch, then drop the marker once removed. A kept one is tried again
+ *  after CLEANUP_RETRY_EVERY_MS, since each try runs git over the whole worktree. */
 export function settlePassedReviewCloseouts(this: HiveManager, gitCmd: typeof defaultGit): void {
     const marked = ((this.readLedger() as HiveTask[] | null) ?? []).filter((c) => c?.status === 'done' && !!c.passedReviewCloseout);
+    const now = Date.now();
     for (const card of marked) {
+      if (now - (this.keptCloseoutAt.get(card.id) ?? 0) < CLEANUP_RETRY_EVERY_MS) continue;
       const m = card.passedReviewCloseout!;
       const cleanup = this.postMergeCloseout({ ...m, review: false, picked: true, workerId: closeoutWorker(m.worktree) }, 'passed-review-closeout', card.id);
       if (cleanup.removed) {
         // The closeout confirmed every commit of the branch is in the target by patch id.
         try { gitCmd(m.repo, ['branch', '-D', m.branch]); } catch { /* a leftover branch is harmless */ }
       } else {
+        this.keptCloseoutAt.set(card.id, now);
         this.appendLog({ kind: 'passed-review-closeout-kept', id: card.id, worktree: m.worktree, reason: cleanup.reason });
       }
-      // Keep the marker while the branch is still there, so the next pass retries the closeout. A disabled cleanup
+      // Keep the marker while the branch is still there, so a later pass retries the closeout. A disabled cleanup
       // never removes anything, so its marker is dropped rather than retried forever.
       if (cleanup.removed || cleanup.disabled) this.patchTask(card.id, { passedReviewCloseout: undefined } as Partial<Omit<HiveTask, 'id'>>);
     }

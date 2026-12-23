@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { readClaudeResetGrants } from './claudeLimits';
 import { noticeKey } from './agyRefusals';
 import { startupHasUsage, noProgressPendingWork, campHeldCardIds, noProgressQuotaBlocked, IDLE_NO_PROGRESS_MS, noProgressReason, agyTrustStartup, noProgressReasonFor, CODEX_TRUST_STALL_REASON, noProgressMail } from './quotaWatch';
-import { type StallRow, stallGate, answeredWithoutWork, runQuietBeat, sweepQuietHolds, readQuietHolds, writeQuietHolds, QUIET_HOLDS_FILE, unstartedTodoCardIds, createStallActs, runStallLadderBeat, ladderWorkForSession } from './stallLadder';
+import { type StallRow, stallGate, answeredWithoutWork, runQuietBeat, sweepQuietHolds, readQuietHolds, writeQuietHolds, QUIET_HOLDS_FILE, unstartedTodoCardIds, createStallActs, runStallLadderBeat } from './stallLadder';
 import { AgyRefusalTerminal } from './agyRefusalTerminal';
 import { hardStepEntry, walkGroupOf, pickByTier, pickAgentEntry } from './tierPick';
 import { parseReservations } from '../shared/reservations';
@@ -29,7 +29,7 @@ import { readConfig } from './config';
 import { redactSecrets } from './hiveTypes';
 import { isCreditsOnly } from './creditsOnly';
 import { WORKER_WAKE_IDLE_MS } from './workerWake';
-import { ladderPendingAfterHold } from './stuckEscalation';
+import { stallWorkFor, StallSkipLog } from './stallWork';
 import { openCards, type NudgeCard, cardSetKey } from './todoNudge';
 import { tasksOf, dormantWakeReason } from '../shared/dormantWake';
 import type { AgentProvider } from '../shared/agentProvider';
@@ -269,7 +269,7 @@ export async function limitBeat(): Promise<void> {
   const walkOf = (a: LimitAgentView, w = a.pinned ? null : agentWalk(a, now)): { list: AgentModelEntry[]; groups: string[] } => {
     if (w?.difficulty === 'hard') {
       const eligible = w.walk.filter((x) => hardStepEntry(w, x.entry));
-      return { list: eligible.map((x) => x.entry), groups: eligible.map((x) => x.preferred ? 'reserved' : x.tier) };
+      return { list: eligible.map((x) => x.entry), groups: eligible.map((x) => x.fallback ? 'art fallback' : x.preferred ? 'reserved' : x.tier) };
     }
     const own = !w?.walk.length ? { list: [a.current], groups: [a.tier as string] } : { list: w.walk.map((x) => x.entry), groups: w.walk.map((x) => walkGroupOf(w, x)) };
     // Claude entries off the walk last: while one has room the agent is not held at a limit.
@@ -449,6 +449,7 @@ export async function limitBeat(): Promise<void> {
   // only when the loop reaches it, and the reason and the rung's work are built only when the watch fires.
   const quietHoldsPath = hive.root() ? join(hive.root()!, QUIET_HOLDS_FILE) : '';
   let quietHoldsLoaded = quietHolds.size > 0;
+  const stallSkipLog = new StallSkipLog();
   function* stallRows(): Generator<StallRow<NonNullable<ReturnType<typeof noProgressPendingWork>>>> {
     if (!quietHoldsLoaded) { quietHoldsLoaded = true; for (const [id, rec] of readQuietHolds(quietHoldsPath)) quietHolds.set(id, rec); }
     const visited = new Set<string>();
@@ -464,11 +465,17 @@ export async function limitBeat(): Promise<void> {
       const workActivity = Math.max(lastWorkAt(a.id), modelActivityAt(a.id, usage ? usage.input + usage.output + usage.cacheRead + usage.cacheCreation : 0, now));
       // session.atMs gives a fresh normal session a startup window while ok, but must not reset an active stall episode after restart.
       const activity = stallLadder.state(a.id) === 'ok' ? Math.max(workActivity, session?.atMs ?? 0) : workActivity;
-      const found = paused ? null : noProgressPendingWork(a.id, beatTasks ??= tasksOf(hive.tasks()), hive.inbox(a.id), unityBroker.waitingCardIds(a.id), campHeldCardIds(a.id, beatTasks, hive, checkpointRestarts.has(a.id)));
-      // A card set the Boss was told is stuck gets no rungs until it changes or the Boss acts (card 2401).
-      const open = found ? openCards(a.id, beatTasks as unknown as NudgeCard[]) : [];
-      const held = found && ladderPendingAfterHold(found, stuckEscalator.holds(a.id, open));
-      const pending = held && ladderWorkForSession(held, { open: open.map((c) => String(c.id)), nameable: todoNudger.nudgeCards(a.id, open).map((c) => String(c.id)) });
+      const rowTasks = beatTasks ??= tasksOf(hive.tasks());
+      const open = openCards(a.id, rowTasks as unknown as NudgeCard[]);
+      const { pending, skip } = stallWorkFor({
+        agentId: a.id, paused: !!paused, tasks: rowTasks, inbox: hive.inbox(a.id),
+        waitingOnRun: unityBroker.waitingCardIds(a.id), campHeld: campHeldCardIds(a.id, rowTasks, hive, checkpointRestarts.has(a.id)),
+        // A card set the Boss was told is stuck gets no rungs until it changes or the Boss acts (card 2401).
+        stuckHeld: open.length > 0 && stuckEscalator.holds(a.id, open),
+        nameable: todoNudger.nudgeCards(a.id, open).map((c) => String(c.id))
+      });
+      const skipRow = stallSkipLog.note(a.id, open.length ? String(open[0].id) : '', skip);
+      if (skipRow) hive.appendLog({ kind: 'stall-watch-skip', ...skipRow } as never);
       const pendingKey = pending ? [...pending.taskIds, ...pending.messageIds].join(',') : '';
       const waitKey = pending ? `${pendingKey}|${cardSetKey((beatTasks as unknown as NudgeCard[]).filter((t) => pending.taskIds.includes(String(t?.id))))}` : '';
       const lastActivityAt = (): number => { const q = todoNudger.quietMs(a.id, now); return q === null ? 0 : now - q; };

@@ -79,7 +79,7 @@ function text(t) {
   return n;
 }
 
-function createPhonePage(state, { initialStorage = {} } = {}) {
+function createPhonePage(state, { initialStorage = {}, search = '' } = {}) {
   const body = new MockNode('BODY');
   const byId = {};
   for (const id of ['stamp', 'main', 'askBadge']) {
@@ -107,7 +107,7 @@ function createPhonePage(state, { initialStorage = {} } = {}) {
 
   const ctx = {
     document,
-    location: { hash: '#test-tok', pathname: '/', search: '' },
+    location: { hash: '#test-tok', pathname: '/', search },
     history: { replaceState() {} },
     localStorage: {
       getItem: (k) => (k in storage ? storage[k] : null),
@@ -241,4 +241,18 @@ test('invalid stored askSort falls back to newest and project filter combines wi
   p.askSortBtn('oldest').click();
   p.projectChip('PokeCamp').click();
   assert.deepEqual(p.askTitles(), ['Oldest Ask', 'Middle Ask'], 'project filter keeps active oldest-first sort');
+});
+
+test('desktop-only priority sort is ignored: ?askSort=priority and a stored priority both stay newest-first', async () => {
+  const p = await boot(baseState(), { search: '?askSort=priority' });
+  p.tab('ask');
+  assert.equal(p.storage['md-phone-askSort'], undefined, 'priority is not stored');
+  assert.ok(p.askSortBtn('newest').className.includes('on'));
+  assert.ok(!p.askSortBtn('oldest').className.includes('on'));
+  assert.deepEqual(p.askTitles(), ['Newest Ask', 'Middle Ask', 'Oldest Ask', 'Undated Ask']);
+
+  const p2 = await boot(baseState(), { initialStorage: { 'md-phone-askSort': 'priority' } });
+  p2.tab('ask');
+  assert.ok(p2.askSortBtn('newest').className.includes('on'));
+  assert.deepEqual(p2.askTitles(), ['Newest Ask', 'Middle Ask', 'Oldest Ask', 'Undated Ask']);
 });

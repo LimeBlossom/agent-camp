@@ -50,9 +50,8 @@ export const STANDUP_MARK_KV_KEY = 'missions.opsStandup.lastDelivered';
 export function sendOpsStandup(m: ScheduledMission): void {
   const hiveRoot = hive.root();
   if (!hiveRoot) { sendOpsStandupWith(m, null, false, null); return; }
-  const input = {
-    hiveRoot, registeredRepos: readConfig().registeredRepos ?? [], scratchRoot: hiveScratchRoot(), home: homedir(), strayDirs: strayWatchDirs()
-  };
+  const { registeredRepos = [], scratchCleanup } = readConfig();
+  const input = { hiveRoot, registeredRepos, scratchRoot: hiveScratchRoot(), home: homedir(), strayDirs: strayWatchDirs(), scratchCleanup };
   const log = (e: Record<string, unknown>): void => { try { hive.appendLog(e); } catch { /* best-effort */ } };
   void runStandupScanOffMain(input, log, { script: join(__dirname, 'standupScanChild.js') }).then(
     (r) => sendOpsStandupWith(m, r.leftovers, r.cleanup, r.head),

@@ -65,7 +65,7 @@ test('a WWR gate that never ends is abandoned at its bound and told to stop', as
   f.hive.gtSuiteJobBoundMs = 40;
   let signal;
   f.hive.gtSuiteRunner = (plan, options) => { signal = options?.signal; return new Promise(() => {}); };
-  const outcome = await f.hive.runGtGate({ repo: '/wwr', base: BASE, candidate: TIP }).then(() => 'resolved', (e) => e.message);
+  const outcome = await f.hive.runGtGate({ repo: '/wwr', base: BASE, candidate: TIP }, 'main').then(() => 'resolved', (e) => e.message);
   assert.match(outcome, /WWR gate timed out/);
   assert.equal(signal?.aborted, true, 'the runner is aborted, so its broker request is withdrawn or cancelled');
 });

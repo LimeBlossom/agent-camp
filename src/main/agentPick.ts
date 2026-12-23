@@ -77,9 +77,11 @@ interface Memo { entry: AgentModelEntry; kind?: string; difficulty?: string; wal
 
 /** Claude entries from every tier, cheapest tier first, each once: where a pick lands when
  *  nothing on the agent's own walk has room. */
-export function claudeFallback(tiers: ModelTiers): AgentModelEntry[] {
+export function claudeFallback(tiers: ModelTiers, isGod = false): AgentModelEntry[] {
   const out: AgentModelEntry[] = [];
-  for (const t of ['light', 'medium', 'strong', 'top'] as const) {
+  const cheapestFirst = ['light', 'medium', 'strong', 'top'] as const;
+  // The Boss takes the strongest Claude model it may run.
+  for (const t of isGod ? [...cheapestFirst].reverse() : cheapestFirst) {
     for (const e of tiers[t] ?? []) if (e.provider === 'claude' && !out.some((o) => sameEntry(o, e))) out.push(e);
   }
   return out;
@@ -196,7 +198,7 @@ export function createAgentPicker(deps: AgentPickDeps) {
     const readings = deps.readings();
     const hard = walk.difficulty === 'hard';
     const pinApplies = pin && !pinAway && (!hard || !!hardStepEntry(walk, pin.entry));
-    const cardEngineParsed = typeof card?.engine === 'string' && card.engine.trim() ? parseModelEntry(card.engine) : null;
+    const cardEngineParsed = !isGod && typeof card?.engine === 'string' && card.engine.trim() ? parseModelEntry(card.engine) : null;
     const cardEngine = cardEngineParsed?.ok ? cardEngineParsed.entry : null;
     const cardEngineLabel = cardEngine ? entryLabel(cardEngine) : undefined;
 
@@ -279,6 +281,13 @@ export function createAgentPicker(deps: AgentPickDeps) {
 }
 
 export type AgentPicker = ReturnType<typeof createAgentPicker>;
+
+/** The entry a recorded session reopens on. The Boss takes its tier's pick when that runs on the same engine,
+ *  so a restart does not keep it on a lighter model; another engine could not reopen the session. */
+export function resumeEntryOnTier(recorded: AgentModelEntry, isGod: boolean, pick: () => AgentModelEntry | null): AgentModelEntry {
+  const own = isGod ? pick() : null;
+  return own && own.provider === recorded.provider ? own : recorded;
+}
 
 /** The entry a session waiting to resume after a Camp restart comes back on, or null to fall through to the pick.
  *  The Boss never resumes on a model its ruling refuses (a Fable recorded before the ruling). */

@@ -1,5 +1,6 @@
 import type { Reservation } from '../shared/reservations';
 import type { PacerSettings } from '../shared/claudePacer';
+import type { ScratchWaitSettings } from '../shared/scratchWaits';
 import type { EngineConfig } from './engineChoice';
 import type { BossInboxNudgeConfig } from '../shared/bossInboxBatch';
 import { setTimingsConfigReader, type TimingsConfig } from './timings';
@@ -303,7 +304,8 @@ export interface HarnessConfig {
   mergeOnly?: boolean;
   /** Where Unity Hub installs editors, for the Unity broker. Unset = ~/Unity/Hub/Editor. */
   unityEditorRoot?: string;
-  /** Agent Unity runs at once (Lime 11-21: 2, so his editor makes 3). Unset = 2. */
+  /** Agent Unity runs at once. Unset = 3. All Unity instances on the machine, Lime's editor included, stay at 3
+   *  (Unity Editor terms 2.8), so two agent runs start while his editor is open. */
   unityMaxConcurrent?: number;
   /** Unity broker holds new runs below this MemAvailable in GB; 0 disables. Unset = 8. */
   unityMinMemAvailableGb?: number;
@@ -313,6 +315,27 @@ export interface HarnessConfig {
   unityStallMinutes?: number;
   /** Seconds between one agent's Unity run starts. Unset = 300. */
   unityAgentCooldownSec?: number;
+  /** Seconds a Unity slot freed by a merge-gate run is kept from agents for the gate's next request; 0 disables.
+   *  Unset or not a whole number of 0 or more = 30. */
+  unityGateHoldSec?: number;
+  /** WWR repo paths the merge gate never reads: a target move that changes only these keeps a finished green run.
+   *  A trailing slash names a folder. Unset = GT_SUITE_INERT_PATHS_DEFAULT; an entry the gate reads is refused. */
+  gtSuiteInertPaths?: string[];
+  /** Files the WWR gate reads that the target may change under a finished green run before the gate runs again; up to
+   *  this many, a clean merge of the tested change lands on that green. Unset or not a whole number of 1 or more = 40. */
+  gtGreenCarryMaxFiles?: number;
+  /** Regexes naming the player builds and lightmap bakes of which one runs at a time, each tried against executeMethod and
+   *  the joined args. Unset, empty or an invalid regex = UNITY_HEAVY_PATTERNS_DEFAULT. */
+  unityHeavyMethods?: string[];
+  /** A Unity run is ended at this multiple of the longest recent successful run of its game and executeMethod, counted
+   *  from the end of its first asset refresh, when that is under the timeout it asked for; 0 disables. Unset or negative = 3. */
+  unityHistoryLimitMultiplier?: number;
+  /** Seconds below which that history limit never goes. Unset or below 1 = 1200. */
+  unityHistoryLimitFloorSec?: number;
+  /** Successful runs of a kind before the history limit applies. Unset or not a positive whole number = 5. */
+  unityHistoryMinRuns?: number;
+  /** Successful runs of a kind the history limit looks back over. Unset or not a positive whole number = 20. */
+  unityHistoryWindow?: number;
   /** Gitignored folders a worker checkout lacks, per repo: origin is the checkout's remote.origin.url, source the main
    *  checkout the folders are read from (read-only), folders paths inside the project. Unset = none. */
   unityGitignoredAssets?: Array<{ origin: string; source: string; folders: string[] }>;
@@ -341,8 +364,11 @@ export interface HarnessConfig {
   godTier?: Tier;
   /** The Boss's persisted pin. */
   godPin?: AgentModelEntry;
-  /** Art kinds run on this provider only and it runs art kinds only; null lifts the pin. */
+  /** Art kinds run on this provider and it runs art kinds only; null lifts the pin. */
   artProvider?: string | null;
+  /** The model an art kind (image-making excepted when it is Claude) takes when artProvider has no room.
+   *  Unset = Fable (shared/modelTiers.ts artWalkSettings); null makes art wait for artProvider. */
+  artFallback?: AgentModelEntry | null;
   /** Per-server consent state for the default MCP bundle, keyed by catalog id.
    *  Seeded from MCP_CATALOG (safe-readonly ON, write/secret OFF); the user flips
    *  these in Settings. A server is wired into an agent only when enabled here. */
@@ -425,6 +451,12 @@ export interface HarnessConfig {
    *  the default is 0 = UNLIMITED — the mechanism is wired but never throttles
    *  unless someone explicitly sets a positive cap (per request or here). */
   defaultWorkerTokenCap?: number;
+  /** Hours covered by the short window of <hive>/speed-summary.md. A whole number above 0; unset or anything else means 24. */
+  speedSummaryShortHours?: number;
+  /** Days covered by the long window of speed-summary.md. A whole number above 0; unset or anything else means 7. */
+  speedSummaryLongDays?: number;
+  /** Unity methods listed per window of speed-summary.md, busiest first. A whole number above 0; unset or anything else means 5. */
+  speedSummaryTopMethods?: number;
   /** Circuit-breaker thresholds (Lane A #6.6b). Unset = conservative defaults. */
   circuitBreaker?: CircuitBreakerConfig;
   /** Live timing cadences and caps for engine loops, beats and guardrails. */
@@ -445,6 +477,8 @@ export interface HarnessConfig {
    *  and ask the worker to delete its own non-git scratch. Default ON (Lime 2026-11-20);
    *  an explicit false in config.json keeps it off. */
   harnessMergeCleanup?: boolean;
+  /** Hours of quiet before the hourly scratch clean-up acts (shared/scratchWaits.ts). */
+  scratchCleanup?: ScratchWaitSettings;
   /** Auto-update from GitHub releases (v0.3.4). Default ON. Packaged builds
    *  check on boot + every ~6h, download in the background, and show a
    *  "restart to update" toast — installation is always user-initiated. OFF
@@ -586,6 +620,11 @@ export interface HarnessConfig {
    *  DECIDED: 16 KB. */
   reflectMinBytes?: number;
 
+  // ─── Design review ────────────────────────────────────────────────────────
+  /** Last design review round in which a gap the previous round did not list sends the design back; later ones become
+   *  tests-step requirements. Unit: rounds. Unset, or not a whole number of at least 1, means 1. */
+  designNewScopeLastRound?: number;
+
   // ─── Drop folder notifiers ────────────────────────────────────────────────
   /** Config-declared drop folders run by the generic ticker (replaces hand-written pollers). */
   dropFolders?: DropFolderConfig[];
@@ -593,6 +632,11 @@ export interface HarnessConfig {
   // ─── Message routes ───────────────────────────────────────────────────────
   /** Message routing table mapping engine lifecycle/webhook/heartbeat events to agent recipients. */
   routes?: MessageRoutesConfig;
+
+  // ─── Done precheck ────────────────────────────────────────────────────────
+  /** Test files (test/<name>.test.cjs) the Camp done precheck runs whatever the branch changed. Unset, or any other
+   *  shape = DEFAULT_DONE_PRECHECK_STATIC_TESTS (donePrecheckStatic.ts); [] runs none. */
+  donePrecheckStaticTests?: string[];
 }
 
 const DEFAULTS: HarnessConfig = {
@@ -846,6 +890,19 @@ export function readConfigField<K extends keyof HarnessConfig>(field: K): Harnes
     if (configCache?.key === `${p}:${s.mtimeMs}:${s.size}:${s.ino}`) return structuredClone(configCache.config[field]);
   } catch { /* readConfig handles the missing file */ }
   return readConfig()[field];
+}
+
+export const DEFAULT_SPEED_SUMMARY_SHORT_HOURS = 24;
+export const DEFAULT_SPEED_SUMMARY_LONG_DAYS = 7;
+export const DEFAULT_SPEED_SUMMARY_TOP_METHODS = 5;
+
+export function getSpeedSummarySettings(c: HarnessConfig): { shortHours: number; longDays: number; topMethods: number } {
+  const count = (v: unknown, fallback: number): number => typeof v === 'number' && Number.isInteger(v) && v > 0 ? v : fallback;
+  return {
+    shortHours: count(c.speedSummaryShortHours, DEFAULT_SPEED_SUMMARY_SHORT_HOURS),
+    longDays: count(c.speedSummaryLongDays, DEFAULT_SPEED_SUMMARY_LONG_DAYS),
+    topMethods: count(c.speedSummaryTopMethods, DEFAULT_SPEED_SUMMARY_TOP_METHODS)
+  };
 }
 
 export function readConfig(): HarnessConfig {

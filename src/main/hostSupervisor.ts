@@ -50,6 +50,10 @@ export interface HostSupervisorOptions {
   appendStallRow(row: unknown): void;
   /** Host-to-main messages the supervisor does not own (renderer sends, RPCs): handed on with the live handle. */
   onOther?(m: HostMessage, handle: HostHandle): void;
+  /** What the silent host is stuck on, read just before the hang kill and put on the hang row. */
+  describeHang?(pid: number | undefined, silentMs: number): Record<string, unknown>;
+  /** Read before the hang kill, while the terminals are still the host's children; ends them when called after it. */
+  heldTerminals?(pid: number | undefined): () => Record<string, unknown>;
   pingMs?: number;
   busyMs?: number;
   hangMs?: number;
@@ -83,6 +87,9 @@ export interface HostSupervisor {
 interface Inflight { ch: string; t0: number; resolve(v: unknown): void; reject(e: Error): void }
 interface Queued { kind: 'invoke' | 'send'; ch: string; args: unknown[]; sender?: HostSender; resolve(v: unknown): void; reject(e: Error): void; timer: unknown }
 
+/** A host silent this long is killed, with every terminal it holds. Synchronous work in the host must time out well inside it. */
+export const HOST_HANG_MS = 120_000;
+
 export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
   // Timers are unref'd where the clock allows it: a supervisor never keeps a node process alive on its own.
   const clock: HostClock = {
@@ -92,7 +99,7 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
   };
   const pingMs = o.pingMs ?? 2000;
   const busyMs = o.busyMs ?? 5000;
-  const hangMs = o.hangMs ?? 120000;
+  const hangMs = o.hangMs ?? HOST_HANG_MS;
   const initMs = o.initMs ?? 30000;
   const queueMs = o.queueMs ?? 10000;
   const quitMs = o.quitMs ?? 5000;
@@ -208,10 +215,18 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
     const h = host;
     if (!h) return;
     clear('ping'); clear('up');
-    safeLog('hive-host-hang', { silentMs, inflight: [...inflightMap.values()].map((f) => f.ch) });
-    rejectInflight('hive restarting');
+    let stuckOn: Record<string, unknown> = {};
+    try { stuckOn = o.describeHang?.(h.pid, silentMs) ?? {}; } catch { /* evidence only: the kill goes on */ }
+    const inflight = [...inflightMap.values()].map((f) => f.ch);
+    // Down before the log: a row posted to the hung host dies with it.
     setState('down', { why: 'hang' });
+    safeLog('hive-host-hang', { silentMs, inflight, ...stuckOn });
+    rejectInflight('hive restarting');
+    let endTerminals: (() => Record<string, unknown>) | undefined;
+    try { endTerminals = o.heldTerminals?.(h.pid); } catch { /* the kill goes on */ }
     killHost(h);
+    // An agent that outlives its host cannot be reached by the next one, which starts a second copy beside it.
+    try { if (endTerminals) safeLog('hive-host-terminals-ended', endTerminals()); } catch { /* the restart goes on */ }
     // Wait for the old process to go (or killWaitMs) so two hosts never hold the hook port or the db at once.
     let done = false;
     const proceed = (): void => {
@@ -348,7 +363,7 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
       if (st === 'ready' && host) sendNow(q); else enqueue(q);
     },
     post(m) {
-      if (!host || st === 'failed') return false;
+      if (!host || st === 'failed' || st === 'down') return false;
       try { host.postMessage(m); return true; } catch { return false; }
     },
     async hostRestart() {

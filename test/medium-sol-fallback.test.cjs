@@ -9,7 +9,7 @@ const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
 const { createAgentPicker } = loadTs('src/main/agentPick.ts');
 const { engineFor } = loadTs('src/main/engineChoice.ts');
-const { parseModelTiers, resolveAgentWalk, tierOfEntry, validateModelTiers } = loadTs('src/shared/modelTiers.ts');
+const { artWalkSettings, parseModelTiers, resolveAgentWalk, tierOfEntry, validateModelTiers } = loadTs('src/shared/modelTiers.ts');
 const { parseReservations } = loadTs('src/shared/reservations.ts');
 const { entryLabel } = loadTs('src/shared/modelEntry.ts');
 
@@ -38,7 +38,7 @@ function pick({
   const bindings = {
     readConfig: () => ({ modelTiers: tiers, reservations }),
     isLocalOnlyAgent: loadTs('src/main/localEngine.ts').isLocalOnlyAgent,
-    parseModelTiers, resolveAgentWalk, parseReservations,
+    artWalkSettings, parseModelTiers, resolveAgentWalk, parseReservations,
     forCardOf: () => card,
     exclusionFor: () => (e) => excluded.includes(e.model) ? 'cannot run on this worker' : null,
     localHealth: { usable: () => false }

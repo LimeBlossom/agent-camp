@@ -22,7 +22,7 @@ const DENYLIST_ROT13 = [
 const escapeRegex = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 const DENY_RE = new RegExp(`(?:${DENYLIST_ROT13.map(rot13).map(escapeRegex).join('|')})`, 'i');
 
-const SKIP_DIRS = new Set(['.git', 'node_modules', 'out', 'research']);
+const SKIP_DIRS = new Set(['.git', 'node_modules', 'out']);
 const isSkippedDir = (name) => SKIP_DIRS.has(name) || name.startsWith('dist');
 const unescapeText = (text) => text.replace(/\\[nrtbfv0]/g, ' ');
 
@@ -32,7 +32,9 @@ function walkFiles(rootDir) {
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
-        if (!isSkippedDir(entry.name)) walk(fullPath);
+        // public-export.sh removes only the root research/ folder; nested ones ship.
+        const removedByExport = dir === rootDir && entry.name === 'research';
+        if (!removedByExport && !isSkippedDir(entry.name)) walk(fullPath);
       } else if (entry.isFile() && entry.name !== '.git') {
         out.push(fullPath);
       }
@@ -70,11 +72,34 @@ module.exports = {
   rot13,
   findLeak,
   auditTree,
+  brandWarnings,
 };
+
+// Upstream branding is a warning, never a failure: the app's source still carries the
+// upstream name, so only public-facing text is scanned. Credit between the markers is exempt,
+// as are the hire manifest format id (munder-difflin/hire@1) and the deep-link scheme (munderdifflin://).
+const BRAND_RE = /munder[\s_-]?diffl(?!in\/hire@|in:\/\/)/i;
+const PUBLIC_TEXT_RE = /^(?:[^/]+\.md|\.github\/.+|docs\/.+\.(?:md|html|txt)|build\/release-notes\.md)$/;
+const CREDIT_RE = /<!-- upstream-credit -->[\s\S]*?<!-- \/upstream-credit -->/g;
+
+function brandWarnings(dir) {
+  const warnings = [];
+  for (const fullPath of walkFiles(dir)) {
+    const rel = path.relative(dir, fullPath).split(path.sep).join('/');
+    if (!PUBLIC_TEXT_RE.test(rel)) continue;
+    // Blank the credit sections but keep their newlines, so line numbers stay true.
+    const text = fs.readFileSync(fullPath, 'utf8').replace(CREDIT_RE, (s) => s.replace(/[^\n]/g, ''));
+    text.split('\n').forEach((line, i) => {
+      if (BRAND_RE.test(line)) warnings.push(`${rel}:${i + 1}: upstream branding outside a credit section`);
+    });
+  }
+  return warnings;
+}
 
 if (require.main === module) {
   const targetDir = path.resolve(process.argv[2] || path.join(__dirname, '..'));
   const offenders = auditTree(targetDir);
+  for (const line of brandWarnings(targetDir)) console.warn(`WARN ${line}`);
   if (offenders.length > 0) {
     console.error(`public-export-audit FAILED (${offenders.length} file(s)):`);
     for (const line of offenders) console.error(`  ${line}`);

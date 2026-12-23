@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { formatLeftovers, scanLeftovers, triageLeftovers, type ScanRoot } from './leftovers';
 import { SCRATCH_SCAN_DEPTH, formatReclaim, runReclaim, runScratchHolding, vaultCitedScratchPaths } from './scratchReclaim';
 import { sweepTmpWorktrees } from './tmpWorktreeSweep';
+import { scratchWaits, type ScratchWaitSettings } from '../shared/scratchWaits';
 import { obsidianVaults } from './workspacePaths';
 import { formatStrayFiles, scanStrayFiles } from './strayFiles';
 
@@ -17,7 +18,7 @@ export const STRAY_BASELINE_FILE = 'stray-baseline.json';
 /** A scan that has not finished by then is stopped, and the standup goes out without its section. */
 export const STANDUP_SCAN_TIMEOUT_MS = 15 * 60_000;
 
-export interface StandupScanInput { hiveRoot: string; registeredRepos: string[]; scratchRoot: string; home: string; strayDirs: string[] }
+export interface StandupScanInput { hiveRoot: string; registeredRepos: string[]; scratchRoot: string; home: string; strayDirs: string[]; scratchCleanup?: ScratchWaitSettings }
 /** `leftovers` is the tail section, `head` the scratch clean-up report, `cleanup` whether the tail lists something to act on now. */
 export interface StandupScanResult { leftovers: string | null; cleanup: boolean; head: string | null }
 type LogRow = Record<string, unknown>;
@@ -39,6 +40,7 @@ export async function scanForStandup(input: StandupScanInput, log: (row: LogRow)
   let copiesSinceMs: number | undefined;
   try { copiesSinceMs = (await stat(hiveRoot)).birthtimeMs || undefined; } catch { /* lists every copy */ }
   const roots: ScanRoot[] = [...registered, join(home, 'src'), { path: scratch, depth: SCRATCH_SCAN_DEPTH }];
+  const waits = scratchWaits(input.scratchCleanup);
   let safeLeftovers = 0;
   const leftovers = scanLeftovers(roots, agentNames, { copiesSinceMs, tasks, agents })
     .then(async (list) => {
@@ -48,12 +50,12 @@ export async function scanForStandup(input: StandupScanInput, log: (row: LogRow)
       try { cited = vaultCitedScratchPaths(obsidianVaults(registered), scratch, agentIds); } catch (e) {
         skipped = `Scratch clean-up skipped: the vault could not be read for cited paths (${String((e as Error).message ?? e)}).`;
       }
-      const reclaim = cited && await runReclaim(list, { scratchRoot: scratch, agents, tasks, cited, dryRun: false, nowMs, log });
+      const reclaim = cited && await runReclaim(list, { scratchRoot: scratch, agents, tasks, cited, dryRun: false, nowMs, waits, log });
       const holding = cited && await runScratchHolding({ scratchRoot: scratch, agentIds, agents, tasks, cited, dryRun: false, nowMs, log });
       const removed = new Set([...(reclaim?.removed ?? []), ...(reclaim?.archived ?? [])].map((r) => r.path));
       const rest = list.filter((l) => !removed.has(l.path));
-      safeLeftovers = triageLeftovers(rest, nowMs).safe.length;
-      return { head: [skipped, formatReclaim(reclaim, holding, home)].filter(Boolean).join('\n\n') || null, tail: formatLeftovers(rest, home) };
+      safeLeftovers = triageLeftovers(rest, nowMs, waits.finishedMs).safe.length;
+      return { head: [skipped, formatReclaim(reclaim, holding, home)].filter(Boolean).join('\n\n') || null, tail: formatLeftovers(rest, home, nowMs, waits.finishedMs) };
     })
     .catch((e) => { console.error('[standup] leftover scan', e); return null; });
   try { sweepTmpWorktrees({ log }); } catch (e) { console.error('[standup] tmp worktree sweep', e); }

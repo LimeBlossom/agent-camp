@@ -3,7 +3,7 @@ import * as os from 'node:os';
 import type { HiveManager } from './hive';
 import type { HiveTask } from './hiveTypes';
 import { type BugOrigin, cardInfoFrom, lookupOrigin, mergeLinksOf } from './bugOrigin';
-import { readFileSync, statSync } from 'node:fs';
+import { matchingLines } from './jsonlFollow';
 import { join } from 'node:path';
 
 import { DEFLAKE_TITLE_PREFIX } from '../shared/cardSteps';
@@ -99,22 +99,20 @@ export function fileKnownRedFixCard(this: HiveManager, declinedId: string, faili
   return fixId;
 }
 
-function logTextOf(h: HiveManager): string {
+/** The model-pick rows cardInfoFrom looks through, the queued ones last. A row landing mid-read can appear twice, which its last-match search ignores. */
+function modelPickText(h: HiveManager): string {
   const root = h.root();
   if (!root) return '';
   const path = join(root, 'log.jsonl');
-  let onDisk = '';
-  try { onDisk = readFileSync(path, 'utf8'); } catch { /* no log yet */ }
-  let size = 0;
-  try { size = statSync(path).size; } catch { /* no log yet */ }
-  return h.appends.withUnwritten(path, onDisk, size);
+  const queued = h.appends.unwritten(path);
+  return [...matchingLines(path, ['"kind":"model-pick"']), queued].join('\n');
 }
 
 /** Card 615: the origin a new fix card is filed with. Never throws: a failed lookup is unknown with its reason. */
 function originFor(h: HiveManager, ledger: readonly HiveTask[], testFile: string, where?: { repo?: string; target?: string }, mergeCardId?: string | null): BugOrigin {
   try {
     const src = where?.repo && where.target ? { repo: where.repo, target: where.target } : h.originSource(mergeCardId ?? undefined);
-    return lookupOrigin({ repo: src.repo, target: src.target, testFile, links: mergeLinksOf(ledger), cardInfo: cardInfoFrom(ledger, logTextOf(h)) });
+    return lookupOrigin({ repo: src.repo, target: src.target, testFile, links: mergeLinksOf(ledger), cardInfo: cardInfoFrom(ledger, modelPickText(h)) });
   } catch (e) {
     return { candidates: [], unknown: `no origin source: ${e instanceof Error ? e.message : String(e)}`.slice(0, 200) };
   }

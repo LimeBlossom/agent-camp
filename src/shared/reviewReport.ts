@@ -4,6 +4,7 @@
  * so the harness can act on a verdict with no Boss turn.
  */
 
+import { CARD_HARMS, harmFieldsOf, harmShapeError, type CardHarmFields } from './campCardBar';
 import { coverageStepsOf, tokensError } from './closeFields';
 
 export const REVIEWER_ROLE = 'Code Reviewer';
@@ -28,7 +29,7 @@ export function isReviewerRole(role: unknown): boolean {
 export type ReviewVerdict = 'accept' | 'send_back';
 export interface ReviewFix { where: string; scenario: string; expected: string }
 /** An out-of-scope defect in shipped behaviour: the title and the input or state that gives a wrong result today. */
-export interface ReviewLeftover { title: string; scenario: string }
+export interface ReviewLeftover extends CardHarmFields { title: string; scenario: string }
 export interface ReviewReport {
   card: string;
   head: string;
@@ -95,7 +96,7 @@ export function reviewReportShape(reviewCardId: string, cardId: string, steps: r
     + '"fixes": [{"where", "scenario", "expected"}] (at least one on a send_back), "escalate": false | {"reason"}, '
     + `"coverage": [{"step": <number>, "evidence"}] (an accept needs one entry for each of ${cardId}'s steps: ${numbered}), `
     + '"tokens": {"net": "lower" | "same" | "higher", "adds", "removes", "payer", "reason"} (all five non-empty; write "none" where nothing applies), '
-    + '"leftovers": [{"title", "scenario"}] (only an out-of-scope defect in behaviour that ships, with the input or state and the wrong result it gives today; a missing test for working behaviour, a comment, docblock, import or naming point, a tidy, a "could/consider" idea or a race with no reproducing scenario is neither a leftover nor a send-back reason; [] if none), "reviewVerdicts": {"<sha>#<n>": ' + REPORT_VERDICT_FORMS.join(' | ') + '} (every merge-review finding listed; a bare "real" is refused), '
+    + '"leftovers": [{"title", "scenario", "harm"?, "harmEvidence"?}] (only an out-of-scope defect in behaviour that ships, with the input or state and the wrong result it gives today; a missing test for working behaviour, a comment, docblock, import or naming point, a tidy, a "could/consider" idea or a race with no reproducing scenario is neither a leftover nor a send-back reason; on a PokeCamp card a leftover gets its own card only with "harm": ' + CARD_HARMS.map((h) => `"${h}"`).join(' | ') + ' and "harmEvidence", where it was seen, else it stays a note; [] if none), "reviewVerdicts": {"<sha>#<n>": ' + REPORT_VERDICT_FORMS.join(' | ') + '} (every merge-review finding listed; a bare "real" is refused), '
     + 'optional "needs_boss": {"reason"} for a question only the Boss can answer}.';
 }
 
@@ -130,6 +131,8 @@ export function reviewReportError(r: unknown, opts: ReviewStepsOpts): string | u
     if (!Array.isArray(r.leftovers)) return 'review.leftovers must be a list of {title, scenario}';
     for (const l of r.leftovers) {
       if (!isObj(l) || !text(l.title) || !text(l.scenario)) return 'each review leftover needs a title and a scenario (the input or state and the wrong result it gives today); drop a nit instead of listing it';
+      const harmErr = harmShapeError(l);
+      if (harmErr) return `review leftover "${l.title.trim()}": ${harmErr}`;
       if (NO_LEFTOVER.test(l.title.trim())) return `review.leftovers lists "${l.title.trim()}" as a leftover; use [] for none`;
     }
   }
@@ -215,5 +218,5 @@ export function parseReviewReport(msg: { review?: unknown; body?: unknown } | un
   const raw = Array.isArray(x.coverage) ? (x.coverage as Raw[]) : [];
   const steps = coverageSteps(raw);
   const coverage = raw.map((c, i) => ({ ...c, step: steps[i] })).filter((c) => c.step !== undefined);
-  return { ok: true, report: { ...(x as unknown as ReviewReport), leftovers: Array.isArray(x.leftovers) ? (x.leftovers as ReviewLeftover[]).map((l) => ({ title: l.title.trim(), scenario: l.scenario.trim() })) : [], coverage: coverage as unknown as ReviewReport['coverage'] } };
+  return { ok: true, report: { ...(x as unknown as ReviewReport), leftovers: Array.isArray(x.leftovers) ? (x.leftovers as ReviewLeftover[]).map((l) => ({ title: l.title.trim(), scenario: l.scenario.trim(), ...harmFieldsOf(l) })) : [], coverage: coverage as unknown as ReviewReport['coverage'] } };
 }

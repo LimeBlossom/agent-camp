@@ -18,6 +18,7 @@ export function appendLog(this: HiveManager, event: Record<string, unknown>): vo
   if (!root) return;
   const row = { ts: Date.now(), ...event };
   this.appends.append(join(root, 'log.jsonl'), JSON.stringify(row) + '\n');
+  try { this.logSink?.(event.kind); } catch { /* side work never fails a log write */ }
   const turn = this.turnTracker.feed(row);
   if (turn) this.recordFocusedTurn({ agentId: turn.agentId, sessionId: turn.pick?.sessionId, start: turn.start, end: turn.end, model: turn.pick?.model, effort: turn.pick?.effort });
   // Card 3530: a refusal the harness logs is also one friction row (records and surfaces only).

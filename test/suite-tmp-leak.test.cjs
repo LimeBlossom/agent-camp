@@ -44,6 +44,32 @@ test('tool noise in the per-run TMPDIR is not a leak', (t) => {
   assert.deepEqual(tmp.finish().leaks, []);
 });
 
+// The child stands in for the merge-eval child: no preload, still holding its rebase scratch when the test file exits.
+const HOLDER = `
+  const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-tmp-rebase-' + process.pid + '.x.x-'));
+  process.stdout.write('held');
+  setTimeout(() => fs.rmSync(d, { recursive: true, force: true }), 500);
+`;
+
+test('a test file that exits while a child still holds a rebase scratch waits for it instead of stranding it', (t) => {
+  const run = makeTempDir(t, 'md-suite-tmp-run-');
+  const file = path.join(makeTempDir(t, 'md-suite-tmp-file-'), 'early.test.cjs');
+  fs.writeFileSync(file, `
+    const { spawn } = require('node:child_process');
+    require('node:test')('returns before its child is done', (t, done) => {
+      const child = spawn(process.execPath, ['-e', ${JSON.stringify(HOLDER)}], { stdio: ['ignore', 'pipe', 'ignore'] });
+      child.stdout.once('data', () => { child.stdout.destroy(); child.unref(); done(); });
+    });
+  `);
+  const env = { ...process.env, TMPDIR: run };
+  delete env.NODE_TEST_CONTEXT;
+  delete env.NODE_OPTIONS;
+  const r = spawnSync(process.execPath, ['--require', path.join(ROOT, 'test-support/tmp-cleanup.cjs'), '--test', file], { env, encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.deepEqual(fs.readdirSync(run).filter((n) => n.startsWith('camp-tmp-')), []);
+});
+
 test('a clean run reports nothing', (t) => {
   const wt = worktreeWithPreload(t);
   const parent = makeTempDir(t, 'md-suite-tmp-parent-');

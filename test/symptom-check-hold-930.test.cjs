@@ -152,6 +152,7 @@ test('stale branchSha holds the done', async (t) => {
   assert.equal(f.bossDones().length, 0);
   assert.equal(f.workerMail().length, 1);
   assert.match(f.workerMail()[0].body, /branchSha|stale|head/i);
+  assert.equal(JSON.parse(fs.readFileSync(f.heldFile(), 'utf8'))['fix-1'].readPending, undefined, 'a real refusal is not a pending read');
 });
 
 test('parentSha not ancestor holds the done', async (t) => {
@@ -189,7 +190,9 @@ test('pending head read keeps the hold without a verdict', async (t) => {
   assert.equal(f.bossDones().length, 0);
   assert.equal(f.workerMail().length, 0);
   assert.equal(f.hive.cardRecord('fix-1').symptomCheckVerified, undefined);
-  assert.equal(JSON.parse(fs.readFileSync(f.heldFile(), 'utf8'))['fix-1'].piece, 'symptomCheck', 'held under the symptomCheck piece');
+  const held = JSON.parse(fs.readFileSync(f.heldFile(), 'utf8'))['fix-1'];
+  assert.equal(held.piece, 'symptomCheck', 'held under the symptomCheck piece');
+  assert.equal(held.readPending, true, 'the suite lane sweep must know this done is coming back');
 });
 
 function age(f) {

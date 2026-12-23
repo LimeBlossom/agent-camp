@@ -8,7 +8,7 @@
 // - queueCampSuite(plan, isCurrent, onResult, workerIdle, meta, onGateFailure): meta may carry {cardId, full,
 //   replay}. onResult may return a promise; run() holds its lane on it (as holdSuiteLaneFor does) so the next job does
 //   not read the target until it settles.
-// - suiteLandingWait(full, ctx) -> Promise, ctx {gtLane, repo, target, branch, cardId, head}; suiteLandingWaits: Map.
+// - suiteLandingWait(full, ctx) -> Promise, ctx {gtLane, repo, target, branch, cardId, evidence}; suiteLandingWaits: Map.
 //   settleSuiteLanding(full, outcome), outcome one of merged | declined | failed | held-for-boss | reviewer |
 //   review-deferred | requeued | gate-held | gate-dropped | infra-unknown | file-gone. Bound: campSuiteJobBoundMs,
 //   logs suite-lane-hold-expired {full}. A new wait for the same full settles the old one.

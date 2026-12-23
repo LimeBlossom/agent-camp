@@ -95,7 +95,7 @@ export function cardWalkFields(card: (StepsCard & { escalation?: unknown }) | nu
  *  every tier below it, then the tiers above it, nearest first, up to the ceiling.
  *  An escalated card puts its escalation tier (top when unset) in front; an art kind
  *  (splat, visual-judgment, image-making) puts top in front; nothing else ever walks top.
- *  With artProvider set, resolveAgentWalk runs an art kind on that provider only, and that provider on art only. */
+ *  With artProvider set, resolveAgentWalk runs an art kind on that provider, then on artFallback, and that provider on art only. */
 export function tierWalk(agentTier: Tier, difficulty?: Difficulty, escalation?: Escalation, kind?: WorkKind, isGod = false): Tier[] {
   const own: AgentTier = isGod ? asAgentTier(agentTier) : 'strong';
   const start: AgentTier = difficulty === 'hard' ? 'strong' : difficulty === 'easy' ? 'light' : isGod ? own : 'medium';
@@ -173,6 +173,8 @@ export interface WalkEntry {
   tier: Tier;
   /** A reservation keeps this entry for the card's kind, so it goes first. */
   preferred?: boolean;
+  /** The art fallback: its own group, tried only when every entry before it is full. */
+  fallback?: boolean;
 }
 
 export interface AgentWalk {
@@ -215,8 +217,17 @@ export interface WalkInput {
   kind?: WorkKind;
   /** Why this agent cannot run an entry, or null when it can. */
   exclusion?: (e: AgentModelEntry) => string | null;
-  /** Art kinds run on this provider only, and it runs art kinds only (config artProvider, Lime 2026-12-11). */
+  /** Art kinds run on this provider, and it runs art kinds only (config artProvider, Lime 2026-12-11). */
   artProvider?: string;
+  /** With artProvider set, where an art kind goes when that provider has no room (config artFallback, Lime 2026-12-22). */
+  artFallback?: AgentModelEntry;
+}
+
+/** The art settings of a config, as resolveAgentWalk takes them. An absent or malformed artFallback is Fable; null turns it off. */
+export function artWalkSettings(cfg: { artProvider?: string | null; artFallback?: unknown }): Pick<WalkInput, 'artProvider' | 'artFallback'> {
+  if (!cfg.artProvider) return {};
+  if (cfg.artFallback === null) return { artProvider: cfg.artProvider };
+  return { artProvider: cfg.artProvider, artFallback: cleanModelList([cfg.artFallback])[0] ?? FABLE_ENTRY };
 }
 
 /** Whether a step of this kind may ever run on a Claude engine: image-making may not, so it waits for its reserved engines. */
@@ -232,7 +243,9 @@ export function walkMayFallToClaude(walk: Pick<AgentWalk, 'kind' | 'reservedOnly
 /** The agent's ordered entries for a fresh start: the tier walk, minus what its placement
  *  rules out, widened to the remaining tiers when that leaves nothing, then reservations
  *  applied over the walk (entries reserved for the card's kind first, from any tier). */
-export function resolveAgentWalk(input: WalkInput): AgentWalk {
+export function resolveAgentWalk(given: WalkInput): AgentWalk {
+  // The Boss holds cards it does not work, so a card's kind never shapes its walk.
+  const input: WalkInput = given.isGod ? { ...given, kind: undefined } : given;
   const art = isArtWorkKind(input.kind);
   const pin = input.artProvider;
   const kindRule = (e: AgentModelEntry): string | null =>
@@ -297,7 +310,15 @@ export function resolveAgentWalk(input: WalkInput): AgentWalk {
   const claudeBarred = input.kind !== undefined && !kindMayUseClaude(input.kind) && ordered.some((w) => w.entry.provider !== 'claude');
   // A kind with runnable reserved engines never leaves them: a full one waits for its reset.
   const reservedOnly = preferred.length > 0;
-  const walk = reservedOnly ? preferred : claudeBarred ? ordered.filter((w) => w.entry.provider !== 'claude') : ordered;
+  const walk: WalkEntry[] = reservedOnly ? preferred : claudeBarred ? ordered.filter((w) => w.entry.provider !== 'claude') : [...ordered];
+  const fallback = pin && art && !reservedOnly ? input.artFallback : undefined;
+  if (fallback && (fallback.provider !== 'claude' || kindMayUseClaude(input.kind)) && !walk.some((w) => sameEntry(w.entry, fallback))) {
+    const why = input.exclusion?.(fallback) ?? null;
+    const tier = tierOfEntry(input.tiers, fallback) ?? 'top';
+    for (let i = excluded.length - 1; i >= 0; i--) if (sameEntry(excluded[i].entry, fallback)) excluded.splice(i, 1);
+    if (why) excluded.push({ entry: fallback, tier, reason: why });
+    else walk.push({ entry: fallback, tier, fallback: true });
+  }
   const kindBlocked = !walk.length && excluded.some((x) => kindRule(x.entry) !== null)
     ? `nothing this agent can run is allowed for ${art ? input.kind : 'non-art'} work: art runs on ${pin} only and ${pin} runs art only`
     : undefined;

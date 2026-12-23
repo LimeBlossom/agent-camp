@@ -27,6 +27,11 @@ export function mergeLinkPatch(cardId: string, link: MergeLink): Record<string, 
   return { id: cardId, mergesAppend: { sha: link.sha, repo: link.repo, target: link.target } };
 }
 
+/** Whether the card already records this merge, by the same match mergesAppend dedupes on. */
+export function holdsMergeLink(card: Record<string, unknown>, link: MergeLink): boolean {
+  return mergesOf(card).some((m) => m.sha === link.sha.toLowerCase() && m.repo === link.repo);
+}
+
 /** Whether two commit ids name the same commit: one must be a prefix of the other, at least MIN_SHA_PREFIX long. */
 function sameCommit(a: string, b: string): boolean {
   const x = a.toLowerCase();
@@ -36,21 +41,29 @@ function sameCommit(a: string, b: string): boolean {
   return short.length >= MIN_SHA_PREFIX && long.startsWith(short);
 }
 
-/** Ids of the published merge-review findings on the commits the card's typed merges recorded. */
+/** Ids of the merge-review findings on the commits the card's typed merges recorded: the published ones, and the ones
+ *  the card itself holds, since the published scorecard keeps only the newest findings of the whole floor. */
 export function findingIdsForCard(root: string | undefined, card: Record<string, unknown>, store: VerdictStore = fsStore): string[] {
   if (!root) return [];
   const links = mergesOf(card);
   if (!links.length) return [];
+  const own = owedFindingsOf(card).map((f) => f.id).filter((id) => links.some((l) => sameCommit(id.split('#')[0], l.sha)));
   let list: Array<{ id?: unknown; head?: unknown; repo?: unknown }>;
-  try { list = JSON.parse(store.readText(path.join(root, 'merge-review-scorecard.json'))); } catch { return []; }
-  if (!Array.isArray(list)) return [];
-  return list
+  try { list = JSON.parse(store.readText(path.join(root, 'merge-review-scorecard.json'))); } catch { return own; }
+  if (!Array.isArray(list)) return own;
+  const published = list
     .filter((f) => typeof f?.id === 'string' && typeof f.head === 'string' && f.head.length > 0
       && links.some((l) => (f.repo === undefined || f.repo === l.repo) && sameCommit(f.head as string, l.sha)))
     .map((f) => f.id as string);
+  return [...new Set([...published, ...own])];
 }
 
-/** Every finding id on the published scorecard; a worker's verdict may name only these. */
+/** Every finding id a verdict may name: the published scorecard's, and those the cards hold after the scorecard dropped them. */
+export function judgeableFindingIds(root: string | undefined, cards: readonly unknown[], store: VerdictStore = fsStore): string[] {
+  return [...new Set([...scorecardFindingIds(root, store), ...cards.filter(isRecord).flatMap((c) => owedFindingsOf(c).map((f) => f.id))])];
+}
+
+/** Every finding id on the published scorecard. */
 export function scorecardFindingIds(root: string | undefined, store: VerdictStore = fsStore): string[] {
   if (!root) return [];
   try {

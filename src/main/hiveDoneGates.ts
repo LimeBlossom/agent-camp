@@ -8,7 +8,7 @@ import { type ReviewPassed, type ReviewPassedAttempt, attemptReviewPassedMerge }
 import { type StepsCard, cardSteps, isCoverageCard, isTestsStep } from '../shared/cardSteps';
 import { pruneDoneCardBranches } from './mergedBranchPrune';
 import { cardReviewPassedAtTip, deriveDoneTokens, resolveRepoKind, targetBranch, warmDoneRenders } from './harnessFfMerge';
-import { cardWithId, cardsAssignedTo, cardsRequeuedFrom, doneTypedCardId, mentionsCardId, resolveDoneCardCached, resolveHeldDoneCard } from './doneCard';
+import { cardWithId, cardsAssignedTo, resolveDoneCardCached, resolveHeldDoneCard } from './doneCard';
 import { coverageText, tokensReviewText } from '../shared/closeFields';
 import { checkpointSettledFor, coversNoStep, settledOnRedDeclaredRun } from './testsCheckpoint';
 import { doneTestsReadyRefusal, landedClaim } from './doneTestsReady';
@@ -22,6 +22,7 @@ import { isTestsOnlyRole } from '../shared/agentRole';
 import { join } from 'node:path';
 import { landNote } from './mergeLandPush';
 import { messageNamesCard } from './redOnBase';
+import { requeuedCardOfDone, sentBackDone } from './deadDone';
 import { precheckKey, type PrecheckJob } from './donePrecheck';
 import { precheckLane } from './donePrecheckVerdict';
 import { planTaskMessage, sentBackWorkHead } from './taskPatch';
@@ -336,6 +337,8 @@ export function holdDoneForPiece(this: HiveManager, cardId: string, piece: Piece
   if (prior) this.appendLog({ kind: 'held-done-superseded', id: cardId, from: prior.from, file: prior.archived });
   if (prior) this.noteSupersededHeldDone(cardId, prior.from, `waiting on ${prior.piece}`);
   this.pieceHeldDones.set(cardId, { ...done, piece, head });
+  // A held done is an accepted one (the worker is told not to resend it): the Stop gate counts it as this agent's exit.
+  this.recordExit(done.from, cardId, 'done');
   this.savePieceHeldDones();
   // A resent done on the same piece replaces the held one: the card already says it waits, so it is noted once.
   if (prior?.piece !== piece) try { this.appendCardNote(cardId, `done held: waiting on ${PIECE_LABEL[piece]} from ${done.from}; replays itself when it lands`); } catch { /* the hold stands; the worker mail says it */ }
@@ -392,23 +395,9 @@ export function headAtOrBefore(this: HiveManager, worktree: string, head: string
  *  commits, so it is refused, not merged, with one mail naming the send-back. True when it refused the done. */
 export function refuseDoneAtSentBackWorkHead(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean {
   const sender = msg.from;
-  const reg = this.registry();
-  if (sender === reg.godId || reg.agents[sender]?.isGod || msg.act !== 'done') return false;
-  this.openLedgerBatch();
-  const godId = reg.godId ?? 'god';
-  if (typeof msg.to !== 'string' || !isBossMailTarget(msg.to, godId)) return false;
-  const r = resolveDoneCardCached(sender, msg as Parameters<typeof resolveDoneCardCached>[1], this.ledgerBatch?.tasks ?? [], this.wakeCardsForDone(sender, msg, writtenAtMs));
-  const card = r.card as unknown as HiveTask | undefined;
-  const sent = card?.sentBackHead;
-  if (!card || !sent || card.merge === false || card.status === 'done') return false;
-  // A card with no testsReady/approveAction worktree still has its branch: find its worktree (or the repo) from that.
-  const recorded = card.testsReady?.worktree ?? (card.approveAction as { worktree?: unknown } | undefined)?.worktree;
-  const info = typeof recorded === 'string' ? {} : this.reviewMergeInfo(card);
-  const worktree = typeof recorded === 'string' ? recorded : info.worktree ?? info.repo;
-  if (!worktree) return false;
-  const recordedBranch = card.testsReady?.branch ?? (card.approveAction as { branch?: unknown } | undefined)?.branch;
-  const head = typeof recorded === 'string' ? this.worktreeHead(worktree, typeof recordedBranch === 'string' ? recordedBranch : undefined) : info.head ?? this.worktreeHead(worktree);
-  if (!head || !this.headAtOrBefore(worktree, head, sent.head)) return false;
+  const dead = sentBackDone(this, msg, writtenAtMs);
+  if (!dead) return false;
+  const { card, sent, head } = dead;
   const id = String(card.id);
   const reason = `card ${id}: this head was sent back at ${sent.at}; send a done with the fixes. This done cites no commit past ${sent.head.slice(0, 9)}, so nothing was merged and the Boss was not told.`;
   this.appendLog({ kind: 'done-refused-sent-back', from: sender, id, head, sentBackHead: sent.head, sentBackAt: sent.at, reason });
@@ -576,12 +565,8 @@ export function replayPieceHeldDones(this: HiveManager): number {
  *  and its fixes are the next holder's. True when it refused the done. */
 export function refuseDoneOnRequeuedCard(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, full: string, archived: string): boolean {
   const sender = msg.from;
-  if (msg.act !== 'done') return false;
   const tasks = (this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[];
-  const typed = doneTypedCardId(msg);
-  const subject = typeof msg.subject === 'string' ? msg.subject : '';
-  const card = (cardsRequeuedFrom(tasks, sender) as readonly unknown[] as readonly HiveTask[]).find((t) => cardOwner(t) !== sender && t.status !== 'done'
-    && (typed !== undefined ? t.id === typed : mentionsCardId(subject, t.id)));
+  const card = requeuedCardOfDone(tasks, sender, msg);
   if (!card) return false;
   const holder = card.assignee ? `${card.assignee} holds it now` : 'no worker has claimed it yet';
   const reason = `card ${card.id} went back to the pool on a send-back and is no longer yours (${holder}); the fixes are in its brief for whoever holds it, so drop this done`;
@@ -768,9 +753,12 @@ function precheckGate(this: HiveManager, msg: HiveMessage, partial: Partial<Hive
     targetHead = now;
   }
   const id = String(r.card.id);
-  const { refusal, evidence } = taken.verdict;
+  const { refusal, evidence, missingStatic, unjudgedStatic } = taken.verdict;
+  const first = this.donePrechecks.firstReport(key);
+  if (first && missingStatic) this.appendLog({ kind: 'done-precheck-static-missing', id, branch: info.branch, head: info.head, files: missingStatic });
+  if (first && unjudgedStatic) this.appendLog({ kind: 'done-precheck-static-base-unknown', id, branch: info.branch, head: info.head, targetHead, files: unjudgedStatic });
   if (!refusal) {
-    if (this.donePrechecks.firstReport(key)) this.appendLog({ kind: 'done-precheck-passed', from: sender, id, branch: info.branch, head: info.head, target: info.target, targetHead, evidence });
+    if (first) this.appendLog({ kind: 'done-precheck-passed', from: sender, id, branch: info.branch, head: info.head, target: info.target, targetHead, evidence });
     return false;
   }
   const reason = `card ${id}: this done is refused because ${refusal}\nNothing was merged or parked and the Boss was not told.`;

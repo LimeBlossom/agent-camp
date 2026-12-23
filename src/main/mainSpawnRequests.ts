@@ -247,7 +247,8 @@ export async function processSpawnRequest(filePath: string): Promise<void> {
     name: typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim() : `Worker ${reqId.slice(0, 12)}`,
     provider: raw.provider,
     role: 'worker',
-    cwd
+    cwd,
+    ...(spawnedFor.cards.length ? { spawnedFor: spawnedFor.cards } : {})
   };
   // Phase 2: grant this worker a broker capability over the currently-enabled
   // integrations and inject the broker URL + a per-worker capability TOKEN (a handle,

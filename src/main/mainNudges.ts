@@ -537,14 +537,16 @@ export function refuseCardClose(agentId: string, reason: string): { ok: false; e
  *  handles that freeze during true system sleep and must be re-armed on wake. */
 /** Public sync (card 2230): a cheap rev-parse each hour; the day gate inside runPublicSync limits it to one attempt a day. */
 export const PUBLIC_SYNC_BEAT_MS = 60 * 60_000;
-export function runPublicSyncBeat(): void {
+let publicSyncRunning = false;
+export async function runPublicSyncBeat(): Promise<void> {
   const root = hive.root();
   const repo = mergeRepos(root).Camp;
-  if (!hive.enabled() || !root || !repo) return;
+  if (publicSyncRunning || !hive.enabled() || !root || !repo) return;
+  publicSyncRunning = true;
   try {
-    runPublicSync(createPublicSyncDeps({
+    await runPublicSync(createPublicSyncDeps({
       repo, exportScript: join(repo, 'scripts', 'public-export.sh'), stateFile: join(root, 'public-sync.json'),
       fileCard: fileCampFailureCard, log: (row) => hive.appendLog(row as never)
     }));
-  } catch (e) { console.error('[public-sync]', e); }
+  } catch (e) { console.error('[public-sync]', e); } finally { publicSyncRunning = false; }
 }

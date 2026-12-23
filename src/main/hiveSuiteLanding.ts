@@ -23,7 +23,9 @@ export interface SuiteLandingWaitEntry { ctx: SuiteLandingCtx; resolve: () => vo
 export interface BatchReviewHold { cardId: string; branch: string; head: string; repo: string; gtLane: boolean; resolve: () => void; timer: unknown; token: number }
 export interface BatchExpect { tip: string; base: string; priorTips: string[]; batch: number; accepted: boolean }
 /** A suite-green.json row keyed repo, base and branch head: the green a replay at the same head on the same target reuses. */
-export interface GreenHeadRow { line: string; at: string; candidate: string; branch: string; cardId?: string; assignee?: string; tier?: string }
+export interface GreenHeadRow { line: string; at: string; candidate: string; branch: string; cardId?: string; assignee?: string; tier?: string; ranOn?: GreenRun }
+/** The base, candidate and line of the gate run behind a green that was carried to a later target (gtGreenCarry.ts). */
+export interface GreenRun { base: string; candidate: string; line: string }
 /** The card state a done's queue state was recorded under; a change drops the state on the routeOnce sweep. */
 export interface QueuedBranchCard { cardId: string; branch: string; repo: string; target: string; assignee?: string; tier: string; inReview?: boolean }
 
@@ -32,7 +34,7 @@ const TERMINAL: ReadonlySet<SuiteLandingOutcome> = new Set(['merged', 'declined'
 
 const tierOf = (card: HiveTask | null | undefined): string => (card?.escalation ? JSON.stringify(card.escalation) : '');
 const laneName = (gtLane: boolean): 'gt' | 'camp' => (gtLane ? 'gt' : 'camp');
-const isHeadRow = (v: unknown): v is GreenHeadRow => !!v && typeof v === 'object' && typeof (v as GreenHeadRow).candidate === 'string' && typeof (v as GreenHeadRow).branch === 'string';
+export const isHeadRow = (v: unknown): v is GreenHeadRow => !!v && typeof v === 'object' && typeof (v as GreenHeadRow).candidate === 'string' && typeof (v as GreenHeadRow).branch === 'string';
 
 /** How stale a review hold's branch-head read may be on the routeOnce sweep. */
 const REVIEW_HOLD_HEAD_READ_MS = 15_000;
@@ -49,8 +51,14 @@ function tipOf(hive: HiveManager, repo: string, ref: string): string {
   return r.status === 0 ? r.stdout.trim() : '';
 }
 
-/** The landing wait of one done whose suite result is routing: the lane's next job reads the target only after it settles. */
-export function suiteLandingWait(this: HiveManager, full: string, ctx: SuiteLandingCtx): Promise<void> {
+/** The branch ref a suite job left: untouched when it rebased in scratch (rebasedFrom), else moved to its candidate. */
+export const branchTipAfterJob = (evidence: { candidate: string; rebasedFrom?: string }): string => evidence.rebasedFrom ?? evidence.candidate;
+
+/** The landing wait of one done whose suite result is routing: the lane's next job reads the target only after it settles.
+ *  The head comes from the job's evidence: the queued head predates the job's own rebase. */
+export function suiteLandingWait(this: HiveManager, full: string, input: Omit<SuiteLandingCtx, 'head'> & { evidence: { candidate: string; rebasedFrom?: string } }): Promise<void> {
+  const { evidence, ...rest } = input;
+  const ctx: SuiteLandingCtx = { ...rest, head: branchTipAfterJob(evidence) };
   const old = this.suiteLandingWaits.get(full);
   if (old) { this.landingTimers.clear(old.timer); this.suiteLandingWaits.delete(full); old.resolve(); }
   this.suiteLandingCtx.set(full, ctx);
@@ -220,7 +228,7 @@ export function savedGreenHead(this: HiveManager, plan: QueuedCampSuite, cardId:
 /** The suite-green.json row for a green done's head: written beside the tree-keyed row, evicted with it. */
 export function greenHeadRow(this: HiveManager, evidence: { repo: string; base: string; candidate: string; rebasedFrom?: string }, branch: string, cardId: string | undefined, line: string): [string, GreenHeadRow] {
   const card = cardId ? this.cardRecord(cardId) as HiveTask | null : null;
-  const head = evidence.rebasedFrom ?? evidence.candidate;
+  const head = branchTipAfterJob(evidence);
   return [`${evidence.repo}\0${evidence.base}\0${head}`, { line, at: new Date().toISOString(), candidate: evidence.candidate, branch, ...(cardId ? { cardId } : {}), ...(card && cardOwner(card) ? { assignee: cardOwner(card) } : {}), tier: tierOf(card) }];
 }
 
@@ -241,7 +249,10 @@ export function batchVerdictMissReason(this: HiveManager, repo: string, target: 
 /** End of routeOnce: settles waits whose done file vanished, drops the queue state of closed, reassigned or escalated
  *  cards and of closed review rounds with no accept replay, and releases review holds whose head moved. */
 export function sweepSuiteQueueState(this: HiveManager): void {
-  for (const full of [...this.suiteLandingWaits.keys()]) if (!existsSync(full)) this.settleSuiteLanding(full, 'file-gone');
+  // A done set aside only for its symptom-check head read comes back on the replay pass: its landing still holds the lane.
+  this.loadPieceHeldDones();
+  const readHeld = new Set([...this.pieceHeldDones.values()].filter((h) => h.readPending).map((h) => h.full));
+  for (const full of [...this.suiteLandingWaits.keys()]) if (!existsSync(full) && !readHeld.has(full)) this.settleSuiteLanding(full, 'file-gone');
   const rows = this.root() ? this.loadSavedGreenSuites() : {};
   const headRows = Object.values(rows as Record<string, unknown>).filter(isHeadRow).filter((v) => v.cardId);
   if (!this.queuedBranchCards.size && !this.batchReviewHolds.size && !headRows.length) return;

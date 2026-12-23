@@ -12,6 +12,9 @@ export type TasksSort = 'default' | 'newest' | 'oldest';
 export const TASKS_SORTS: readonly TasksSort[] = ['default', 'newest', 'oldest'];
 export type DateSort = 'newest' | 'oldest';
 export const DATE_SORTS: readonly DateSort[] = ['newest', 'oldest'];
+/** The desktop ASK ME sorts: the date sorts plus the computed priority (card 658). */
+export type AskSort = DateSort | 'priority';
+export const ASK_SORTS: readonly AskSort[] = ['newest', 'oldest', 'priority'];
 
 export const SORT_LABELS: Record<TasksSort, string> = {
   default: 'Default',
@@ -155,9 +158,15 @@ export function compareByDate(aIso: string | undefined, bIso: string | undefined
   return sort === 'newest' ? bx - ax : ax - bx;
 }
 
-/** The ASK ME sort a stored value names: oldest only when oldest was chosen, else newest (the default).
+/** The ASK ME sort a stored value names: oldest or priority when chosen, else newest (the default).
  *  phonePage.ts embeds this function's source in the page, so its body must stay self-contained. */
-export function askSortOrDefault(stored: unknown): DateSort {
+export function askSortOrDefault(stored: unknown): AskSort {
+  return stored === 'oldest' || stored === 'priority' ? stored : 'newest';
+}
+
+/** The date-only ASK ME sort the phone keeps: 'priority' is desktop-only, so it falls back to newest.
+ *  phonePage.ts embeds this function's source in the page, so its body must stay self-contained. */
+export function dateSortOrDefault(stored: unknown): DateSort {
   return stored === 'oldest' ? 'oldest' : 'newest';
 }
 

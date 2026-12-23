@@ -135,6 +135,19 @@ export function reapTreesNow(pids: readonly number[], graceMs = QUIT_REAP_GRACE_
   }
 }
 
+/** The terminals pid holds: its direct children that lead their own session on a tty. Its helpers and detached
+ *  jobs have no tty, so the crash guard and Unity's display are never among them. */
+export function heldTerminalPids(pid: number | undefined, psText?: string): number[] {
+  if (!pid || process.platform === 'win32') return [];
+  const text = psText ?? String(spawnSync('ps', ['-axo', 'pid=,ppid=,sid=,tty='], { timeout: 2_000 }).stdout ?? '');
+  const out: number[] = [];
+  for (const line of text.split('\n')) {
+    const m = line.match(/^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\S+)/);
+    if (m && Number(m[2]) === pid && m[1] === m[3] && !m[4].startsWith('?')) out.push(Number(m[1]));
+  }
+  return out;
+}
+
 export function ensureKilled(pid: number | undefined, graceMs = KILL_GRACE_MS): void {
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return;
   if (process.platform === 'win32') {

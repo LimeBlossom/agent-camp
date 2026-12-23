@@ -2,6 +2,7 @@
 
 // Card priority "next": above high, set at Lime's request by Lime (kanban IPC), the Boss or a card proposal; never by a worker or the harness.
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -64,7 +65,7 @@ const plan = (act, body, who) => planTaskMessage({ act, body, tasks: [card], now
 
 test('the Boss can create or patch a card to next', () => {
   const boss = { sender: 'god', isBoss: true };
-  const created = plan('task-create', { title: 'X', project: 'PokeCamp', priority: 'next' }, boss);
+  const created = plan('task-create', { title: 'X', project: 'PokeCamp', ...HARM, priority: 'next' }, boss);
   assert.equal(created.ok, true, created.reason);
   const patched = plan('task-patch', { id: 'a', priority: 'next' }, boss);
   assert.equal(patched.ok, true, patched.reason);
@@ -89,7 +90,7 @@ test('a card proposal can suggest next', () => {
   try {
     const hiveRoot = path.join(dir, 'hive');
     fs.mkdirSync(hiveRoot, { recursive: true });
-    const res = writeProposal(hiveRoot, { title: 'T', description: 'D', project: 'PokeCamp', when: 'now', priority: 'next' }, '/src');
+    const res = writeProposal(hiveRoot, { title: 'T', description: 'D', project: 'PokeCamp', ...HARM, when: 'now', priority: 'next' }, '/src');
     assert.equal(res.ok, true, res.error);
     assert.equal(JSON.parse(fs.readFileSync(res.path, 'utf8')).priority, 'next');
   } finally { rmTree(dir); }
@@ -101,7 +102,7 @@ test('a proposal file that says next reaches the Boss as suggested priority next
     const hiveRoot = path.join(dir, 'hive');
     const folder = DEFAULT_DROP_FOLDERS.find((f) => f.dir === 'card-proposals');
     fs.mkdirSync(path.join(hiveRoot, 'card-proposals'), { recursive: true });
-    fs.writeFileSync(path.join(hiveRoot, 'card-proposals', 'p.json'), JSON.stringify({ title: 'T', description: 'D', project: 'PokeCamp', when: 'now', priority: 'next' }));
+    fs.writeFileSync(path.join(hiveRoot, 'card-proposals', 'p.json'), JSON.stringify({ title: 'T', description: 'D', project: 'PokeCamp', ...HARM, when: 'now', priority: 'next' }));
     const sent = [];
     processDropFolder({ hiveRoot, folder, deliver: (m) => sent.push(m), isAgentKnown: () => true, now: 1_000_000, state: {} });
     assert.equal(sent.length, 1);
@@ -115,14 +116,14 @@ async function floor(t) {
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
-  hive.writeTasks([{ id: 'src', title: 'Source card', assignee: 'w1', status: 'doing', project: 'PokeCamp', priority: 'next', dependsOn: [], createdAt: '2026-12-01T00:00:00Z' }]);
+  hive.writeTasks([{ id: 'src', title: 'Source card', assignee: 'w1', status: 'doing', project: 'PokeCamp', ...HARM, priority: 'next', dependsOn: [], createdAt: '2026-12-01T00:00:00Z' }]);
   const find = (id) => hive.tasks().tasks.find((x) => x.id === id);
   return { hive, find };
 }
 
 test('Lime and the Boss set next; a worker, the harness and an edit with no actor are refused', async (t) => {
   const { hive, find } = await floor(t);
-  hive.writeTasks([{ id: 'c', title: 'C', assignee: 'w1', status: 'todo', project: 'PokeCamp', priority: 'high', dependsOn: [], createdAt: '2026-12-01T00:00:00Z' }]);
+  hive.writeTasks([{ id: 'c', title: 'C', assignee: 'w1', status: 'todo', project: 'PokeCamp', ...HARM, priority: 'high', dependsOn: [], createdAt: '2026-12-01T00:00:00Z' }]);
   assert.equal(hive.patchTask('c', { priority: 'next' }), false);
   assert.equal(find('c').priority, 'high');
   assert.equal(hive.patchTask('c', { priority: 'next' }, { actor: 'harness' }), false);
@@ -136,7 +137,7 @@ test('Lime and the Boss set next; a worker, the harness and an edit with no acto
 
 test('review leftovers and follow-up cards take no priority from the card they came from', async (t) => {
   const { hive, find } = await floor(t);
-  const [leftover] = hive.fileReviewLeftovers(find('src'), [{ title: 'Fix the thing', scenario: 'input X gives Y today' }]);
+  const [leftover] = hive.fileReviewLeftovers(find('src'), [{ title: 'Fix the thing', scenario: 'input X gives Y today', ...HARM }]);
   assert.ok(find(leftover), 'the leftover exists');
   assert.equal(find(leftover).priority, 'low');
   const design = hive.followUpFromDesignReview('src', ['a finding']);

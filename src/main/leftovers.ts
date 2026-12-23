@@ -4,6 +4,7 @@ import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { integratedInto, worktreeIsGcSafe } from './git';
 import { realChanges } from './unityNoise';
+import { scratchWaits } from '../shared/scratchWaits';
 import { IGNORED_DIRS_ARGS, IGNORED_FILES_ARGS, NonCacheFiles, agentsWithCwdUnder, openCardsReferencing, outermostEntries, processCwdsUnder, quoteNames, splitZ } from './worktreeCloseout';
 
 /** A folder the hive probably left behind. `worktree` is a linked git worktree,
@@ -135,6 +136,25 @@ export async function findProjects(roots: ScanRoot[]): Promise<Found> {
   return { repos: [...repos.values()].sort(), unity: [...unity.values()].sort() };
 }
 
+/** Every git checkout of a Unity project (worktree or clone) at most `depth` below `root`, whatever its state. */
+export async function unityCheckouts(root: string, depth: number): Promise<string[]> {
+  const out: string[] = [];
+  const walk = async (dir: string, level: number): Promise<void> => {
+    if (await existsAsync(join(dir, '.git'))) {
+      if (isUnityProject(dir)) out.push(dir);
+      return;
+    }
+    if (level >= depth) return;
+    let entries;
+    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
+    for (const e of entries) {
+      if (e.isDirectory() && !e.name.startsWith('.') && !SKIP_DIRS.has(e.name)) await walk(join(dir, e.name), level + 1);
+    }
+  };
+  await walk(resolve(root), 0);
+  return out.sort();
+}
+
 interface WorktreeEntry { path: string; head: string; branch?: string }
 
 function parseWorktrees(porcelain: string): WorktreeEntry[] {
@@ -150,7 +170,7 @@ function parseWorktrees(porcelain: string): WorktreeEntry[] {
 }
 
 /** HEAD's commit time or the index's mtime, whichever is later. */
-async function lastTouched(d: LeftoverDeps, path: string): Promise<number> {
+export async function lastTouched(d: LeftoverDeps, path: string): Promise<number> {
   const ct = Number((await d.git(path, ['log', '-1', '--format=%ct']))?.trim()) * 1000 || 0;
   const gitDir = (await d.git(path, ['rev-parse', '--absolute-git-dir']))?.trim();
   return Math.max(ct, gitDir ? mtime(join(gitDir, 'index')) : 0);
@@ -365,22 +385,22 @@ function day(ms: number): string {
 
 /** A merged, clean worktree touched this recently may be a fresh one for a new card
  *  (its branch still sits at main), so it is not called safe yet. */
-export const SAFE_QUIET_MS = DAY_MS;
+export const SAFE_QUIET_MS = scratchWaits().finishedMs;
 
 const mergedWorktree = (l: Leftover): boolean => l.kind === 'worktree' && l.reason === 'merged';
 
 /** Split leftovers into the ones safe to remove without asking (a linked worktree whose
  *  HEAD is already in main, with a clean tree, a passed closeout audit, quiet for
- *  SAFE_QUIET_MS), merged worktrees whose audit failed or never ran (needsAudit), and
+ *  `quietMs`), merged worktrees whose audit failed or never ran (needsAudit), and
  *  the stale rest, which need their owner's say. */
-export function triageLeftovers(list: Leftover[], nowMs: number): { safe: Leftover[]; needsAudit: Leftover[]; stale: Leftover[] } {
+export function triageLeftovers(list: Leftover[], nowMs: number, quietMs = SAFE_QUIET_MS): { safe: Leftover[]; needsAudit: Leftover[]; stale: Leftover[] } {
   const safe: Leftover[] = [];
   const needsAudit: Leftover[] = [];
   const stale: Leftover[] = [];
   for (const l of list) {
     if (!mergedWorktree(l)) stale.push(l);
     else if (l.audit?.ok !== true) needsAudit.push(l);
-    else (nowMs - l.lastTouchedMs >= SAFE_QUIET_MS ? safe : stale).push(l);
+    else (nowMs - l.lastTouchedMs >= quietMs ? safe : stale).push(l);
   }
   return { safe, needsAudit, stale };
 }
@@ -388,10 +408,10 @@ export function triageLeftovers(list: Leftover[], nowMs: number): { safe: Leftov
 /** The standup's Leftovers section, or null when there is nothing to list. Only the safe
  *  set is listed, each with its remove command; the stale rest is one count line. Paths
  *  under `home` are shown with `~`. */
-export function formatLeftovers(list: Leftover[], home: string, nowMs = Date.now()): string | null {
+export function formatLeftovers(list: Leftover[], home: string, nowMs = Date.now(), quietMs = SAFE_QUIET_MS): string | null {
   if (!list.length) return null;
   const tilde = (p: string): string => (home && p.startsWith(home + '/') ? `~${p.slice(home.length)}` : p);
-  const { safe, needsAudit, stale } = triageLeftovers(list, nowMs);
+  const { safe, needsAudit, stale } = triageLeftovers(list, nowMs, quietMs);
   const lines = safe.slice(0, REPORT_MAX_LINES).map((l) => {
     // git refuses a plain remove of a tree holding submodules; --force is what works, and it
     // deletes their unpushed commits too, so the note says to confirm they are pushed first.

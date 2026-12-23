@@ -135,7 +135,7 @@ async function withJsonLines(command, args, env, probe) {
   }
 }
 
-const agyProbeEnv = () => ({ ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
+const agyProbeEnv = () => ({ ...process.env, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1', AGY_CLI_DISABLE_AUTO_UPDATE: 'true' });
 async function listModels(provider) {
   if (provider === 'antigravity') return parseAgyModels(await run('agy', ['models'], { env: agyProbeEnv() }));
   if (provider === 'claude') {

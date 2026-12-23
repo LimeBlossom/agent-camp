@@ -2,6 +2,7 @@
 
 require('../test-support/fixture-identity.cjs');
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -324,7 +325,7 @@ test('card schema/validation: bad fence value is refused by patch_card and creat
     const resCreateBad = createCard({
       title: 'New Task',
       assignee: 'quaxly-mvnvoaig',
-      project: 'PokeCamp',
+      project: 'PokeCamp', ...HARM,
       fence: 'not-an-array',
       outboxDir
     });
@@ -335,7 +336,7 @@ test('card schema/validation: bad fence value is refused by patch_card and creat
     const resCreateValid = createCard({
       title: 'New Task',
       assignee: 'quaxly-mvnvoaig',
-      project: 'PokeCamp',
+      project: 'PokeCamp', ...HARM,
       fence: ['src/main/campTools.ts'],
       outboxDir
     });

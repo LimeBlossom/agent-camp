@@ -1,10 +1,15 @@
 # Hire manifest spec — `munder-difflin/hire@1`
 
 A **hire manifest** is a small JSON document describing a role-configured agent for the
-[Munder Difflin](https://github.com/chaitanyagiri/munder-difflin) multi-agent harness:
+Camp multi-agent harness:
 its name, sprite, provider, model, command flags, goal, capability tags, and token budget.
 Because it's just JSON, a role can be shared as a file, hosted in a community gallery,
 and imported into anyone's office with one click.
+
+<!-- upstream-credit -->
+Camp is a fork of [Munder Difflin](https://github.com/chaitanyagiri/munder-difflin) by
+chaitanyagiri, where this format began; the `munder-difflin/hire@1` identifier keeps that name.
+<!-- /upstream-credit -->
 
 ## Example
 

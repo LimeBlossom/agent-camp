@@ -10,9 +10,9 @@
  *
  * Runs in the Electron main process.
  */
-import { holdsWorker } from '../shared/settleHandoff';
+import { holdsWorker, heldCards } from '../shared/settleHandoff';
 import { createServer, type Server } from 'node:net';
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { Notification } from './electronBridge';
@@ -39,6 +39,7 @@ import { agyGuardDeny } from './agyGuard';
 import { blenderGuardDeny } from './blenderGuard';
 import { protectedKeeperFiledCopies, verifiedKeeperOriginals } from './vaultKeeper';
 import { memoryWriteConflict } from './hiveSendReceipt';
+import { matchingLines } from './jsonlFollow';
 import { MEMORY_GUARD_ID, memoryInPlaceEditDeny, memoryWriteEnded, memoryWriteStarted } from './memoryGuard';
 import { checkBossStopGuard } from './bossStopGuard';
 import { LostSendWatch, denyReasonFor } from './lostSend';
@@ -153,9 +154,25 @@ export function bossPushScope(root: string, cfg: HarnessConfig | null | undefine
   return { repos, owners };
 }
 
+/** Card 639: a worker whose turn ends with a card still doing and no exit is told once. */
+const MAX_WORKER_STOP_BLOCKS = 1;
+
 export class HookServer {
   /** Consecutive bossAskMeGuard Stop blocks per agent (loop-breaker). */
   private bossAskBlocks = new Map<string, number>();
+  /** The first doing card this agent holds that nothing covers: no Camp or Boss wait, no accepted ask or done since its prompt. */
+  private silentDoingCard(agentId: string): string | null {
+    if (this.hive.registry?.()?.agents?.[agentId]?.onHold) return null;
+    const ledger = this.hive.tasks?.() as { tasks?: Array<Record<string, unknown>> } | undefined;
+    if (!ledger) return null;
+    const exits = this.hive.exitSignals?.(agentId) ?? [];
+    for (const t of heldCards(agentId, (ledger.tasks ?? []) as never[]) as Array<Record<string, unknown>>) {
+      if (t.baseCheck) continue;
+      if (exits.some((e) => e.cardId === null || e.cardId === t.id)) continue;
+      return String(t.id);
+    }
+    return null;
+  }
   /** Agents whose outbox-writing command a guard denied (lostSend.ts). */
   readonly lostSends = new LostSendWatch();
   /** Budgets handed to every studio hook run; a test on a starved machine widens them so a slow hook is not dropped. */
@@ -311,8 +328,11 @@ export class HookServer {
     }
     const possibleMemoryEdit = command.includes('memory.md') && /(?:>>?|\btee\b|\bsed\s+-i\b|apply_patch|\*\*\* (?:Update|Add) File:)/.test(command);
     const conflict = possibleMemoryEdit ? memoryWriteConflict(command, ctx.env.AGENT_DIR, () => {
-      try { return readFileSync(join(root, 'log.jsonl'), 'utf8'); }
-      catch { return ''; }
+      const log = join(root, 'log.jsonl');
+      const messages = matchingLines(log, ['"kind":"message"']);
+      if (messages.length) return messages.join('\n');
+      // A log with rows but no messages is still a log; only a missing or empty one reads as unavailable.
+      return statSync(log, { throwIfNoEntry: false })?.size ? '{}' : '';
     }) : null;
     if (conflict) {
       const reason = `Denied by Camp: memory edit says send ${conflict.id} failed, but the delivery log contradicts it: ${JSON.stringify(conflict.row)}`;
@@ -591,6 +611,9 @@ export class HookServer {
       this.breaker?.recordCompactEnd(agentId);
     }
 
+    if (agentId && event === 'UserPromptSubmit') this.hive.onPromptDelivered?.(agentId, p.session_id);
+    else if (agentId) this.hive.noteSession?.(agentId, p.session_id);
+    if (agentId && (event === 'PreToolUse' || event === 'PostToolUse')) this.hive.workerStopBlocks?.delete(agentId);
     if (agentId && (event === 'UserPromptSubmit' || event === 'PreToolUse'
       || event === 'PostToolUse' || event === 'PostToolUseFailure')) {
       this.bossAskBlocks.delete(agentId);
@@ -618,6 +641,18 @@ export class HookServer {
           console.warn(`[hooks] bossAskMeGuard: releasing ${agentId} after ${continuationLimit} consecutive blocks`);
         } else {
           this.bossAskBlocks.delete(agentId);
+        }
+      }
+      if (event === 'Stop' && !this.hive.isGod(agentId)) {
+        const open = this.silentDoingCard(agentId);
+        if (open) {
+          // Block once per quiet stretch: a false positive must not trap the agent.
+          const n = (this.hive.workerStopBlocks?.get(agentId) ?? 0) + 1;
+          if (n <= MAX_WORKER_STOP_BLOCKS) {
+            this.hive.workerStopBlocks?.set(agentId, n);
+            this.emit(agentId, event, p, true);
+            return { decision: 'block', reason: `card ${open} is still doing: send finish_card with your result, or tell boss what blocks it` };
+          }
         }
       }
       const stopProvider = this.hive.agentProvider?.(agentId) ?? p.provider ?? 'claude';

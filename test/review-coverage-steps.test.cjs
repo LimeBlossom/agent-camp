@@ -68,7 +68,7 @@ test('a leftover needs a title and a scenario; "none" and a bare string are refu
 
 test('the review card states the leftover bar', () => {
   const shape = reviewReportShape('rv1', 'c', [{ title: 'work' }]);
-  assert.match(shape, /"leftovers": \[\{"title", "scenario"\}\]/);
+  assert.match(shape, /"leftovers": \[\{"title", "scenario", "harm"\?, "harmEvidence"\?\}\]/);
   assert.match(shape, /neither a leftover nor a send-back reason/);
 });
 

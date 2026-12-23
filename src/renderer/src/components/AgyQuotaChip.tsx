@@ -4,11 +4,11 @@
  * Percent USED of each window, like the other chips (agy itself reports remaining);
  * a pool is out when EITHER of its windows is full. Main reads it from a hidden
  * throwaway agy every 5 minutes (src/main/agyQuota.ts); hovering asks for a fresh
- * reading, at most once a minute. Hidden when there is no reading.
+ * reading, at most once a minute. Without a reading it is a button that opens agy to sign in.
  */
 import { useEffect, useState } from 'react';
 import type { AgyQuota } from '../../../preload';
-import { AGY_SIGNED_OUT_TIP } from '../../../main/agyQuotaParse';
+import { AGY_NO_READING_NOTICE, AGY_NO_READING_TIP, AGY_SIGNED_OUT_TIP } from '../../../main/agyQuotaParse';
 import { runAgySignIn } from '../../../shared/agySignInClick';
 import { refreshInMs } from '../../../shared/agyRefresh';
 import { usageChipStyle, usageColorForRemaining } from './usageChipStyle';
@@ -78,6 +78,7 @@ export function AgyQuotaChip() {
   // A sign-out after an earlier reading still shows the sign-in chip, not the stale numbers.
   if (notice || !quota || quota.pools.length === 0) {
     if (!notice) return null;
+    const tip = notice === AGY_NO_READING_NOTICE ? AGY_NO_READING_TIP : AGY_SIGNED_OUT_TIP;
     const signIn = (): void => {
       void runAgySignIn(window.cth.agyQuotaSignIn, setSignInError);
     };
@@ -85,7 +86,7 @@ export function AgyQuotaChip() {
       <button
         type="button"
         onClick={signIn}
-        title={signInError ? `${AGY_SIGNED_OUT_TIP}\n\nCould not open it: ${signInError}` : AGY_SIGNED_OUT_TIP}
+        title={signInError ? `${tip}\n\nCould not open it: ${signInError}` : tip}
         style={{ ...usageChipStyle, cursor: 'pointer', background: 'none', border: 'none', padding: 0, font: 'inherit' }}
       >
         <span style={{ color: 'var(--cth-ink-500)' }}>agy</span>

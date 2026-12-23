@@ -3,8 +3,13 @@
 import { ASK_KINDS, RESULT_LABELS } from '../shared/resultsFeed';
 import { WORK_KINDS } from '../shared/workKind';
 import { DIFFICULTIES } from '../shared/difficulty';
+import { CARD_NEEDS } from '../shared/cardNeeds';
 
 export const YES_NO = 'yes_no';
+
+export const FENCE_ERROR = 'fence must be a list of non-empty strings.';
+export const DEPENDS_ON_ERROR = 'dependsOn must be a list of existing card ids.';
+export const NEEDS_ERROR = `needs must be a list of ${CARD_NEEDS.join(', ')}, or null to clear it.`;
 
 export const VALID_PROJECTS = [
   'HoverboardHostile',

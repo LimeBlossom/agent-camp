@@ -9,6 +9,7 @@ import {
   DONE_PRECHECK_CACHE_MAX, DONE_PRECHECK_CONCURRENCY, DONE_PRECHECK_GIT_TIMEOUT_MS, DONE_PRECHECK_TEST_TIMEOUT_MS,
   precheckVerdict, type PrecheckLane, type PrecheckVerdict, type RebaseResult, type TestRunResult
 } from './donePrecheckVerdict';
+import { newStaticFailures, staticTestList, type StaticRunResult } from './donePrecheckStatic';
 
 export interface PrecheckJob {
   repo: string;
@@ -25,7 +26,15 @@ export interface PrecheckOptions {
   /** Where the throwaway done-precheck-* dirs go; os.tmpdir() by default. */
   tmpRoot?: string;
   testTimeoutMs?: number;
+  /** The tree-scanning tests to run whatever the branch changed; see staticTestList for unset. */
+  staticTests?: unknown;
+  /** Static runs of target tips, shared so each (target sha, file) runs once. */
+  baseRuns?: BaseRuns;
 }
+
+/** A static test on a target tip: its red run, or why there is none to compare with. */
+type BaseRun = { output: string; tree: string } | 'green' | 'absent' | 'unknown';
+export type BaseRuns = Map<string, Promise<BaseRun>>;
 
 const PRECHECK_KIND = 'done-precheck';
 /** The name before precheck dirs named their owner. */
@@ -102,7 +111,7 @@ async function rebaseIn(wt: string, targetHead: string): Promise<RebaseResult | 
   return { ok: false, files, detail: `${r.stdout}${r.stderr}`.trim() };
 }
 
-/** Runs the changed test files with node --test in the rebased tree, in a process group killed at the timeout. */
+/** Runs test files with node --test in the tree at wt, in a process group killed at the timeout. */
 async function runTests(repo: string, wt: string, files: string[], timeoutMs: number): Promise<TestRunResult> {
   const modules = path.join(repo, 'node_modules');
   if (fs.existsSync(modules) && !fs.existsSync(path.join(wt, 'node_modules'))) fs.symlinkSync(modules, path.join(wt, 'node_modules'), 'dir');
@@ -117,13 +126,54 @@ async function runTests(repo: string, wt: string, files: string[], timeoutMs: nu
 const gitRepo = (repo: string, args: string[]) =>
   exec('git', ['-C', repo, ...args], { cwd: repo, env: cleanGitEnv(), timeout: DONE_PRECHECK_GIT_TIMEOUT_MS });
 
-/** The whole precheck for one (branch head, target head): rebase in a throwaway worktree, then the changed tests on the camp lane.
+/** Runs each static test on its own in the rebased tree; a red one is compared with the same test on the target tip
+ *  (checked out at baseWt), so only what the branch introduced refuses it. */
+async function runStatic(job: PrecheckJob, wt: string, baseWt: string, files: string[], timeoutMs: number, baseRuns: BaseRuns): Promise<StaticRunResult> {
+  const result: StaticRunResult = { ran: files, failed: [], redOnTarget: [], unrunnable: [], unjudged: [] };
+  const runs = await Promise.all(files.map(async (file) => ({ file, run: await runTests(job.repo, wt, [file], timeoutMs) })));
+  let checkout: Promise<boolean> | null = null;
+  const onTarget = async (file: string): Promise<BaseRun> => {
+    checkout ??= gitRepo(job.repo, ['worktree', 'add', '--detach', baseWt, job.targetHead]).then((r) => !r.error);
+    if (!(await checkout)) return 'unknown';
+    if (!fs.existsSync(path.join(baseWt, file))) return 'absent';
+    const run = await runTests(job.repo, baseWt, [file], timeoutMs);
+    return run.state === 'pass' ? 'green' : run.state === 'fail' ? { output: run.output, tree: baseWt } : 'unknown';
+  };
+  try {
+    for (const { file, run } of runs) {
+      if (run.state === 'unrunnable') result.unrunnable.push({ file, why: run.why });
+      if (run.state !== 'fail') continue;
+      const key = `${job.repo}\0${job.targetHead}\0${file}`;
+      let pending = baseRuns.get(key);
+      if (!pending) {
+        pending = onTarget(file).catch((): BaseRun => 'unknown');
+        baseRuns.set(key, pending);
+        if (baseRuns.size > DONE_PRECHECK_CACHE_MAX) baseRuns.delete(baseRuns.keys().next().value!);
+      }
+      const base = await pending;
+      const entries = base === 'unknown' ? null : newStaticFailures({ output: run.output, tree: wt }, typeof base === 'string' ? null : base);
+      if (!entries) {
+        baseRuns.delete(key);
+        result.unjudged.push(file);
+      } else if (entries.length) result.failed.push({ file, entries, output: run.output });
+      else result.redOnTarget.push(file);
+    }
+  } finally {
+    if (checkout && (await checkout)) await gitRepo(job.repo, ['worktree', 'remove', '--force', baseWt]);
+  }
+  return result;
+}
+
+/** The whole precheck for one (branch head, target head): rebase in a throwaway worktree, then on the camp lane the changed
+ *  tests and, when those pass, the static tests.
  *  Never throws; a setup failure lets the done through. A conflict is left to the merge gate. The worktree, its rebase and
  *  its dir are removed whatever happens; stale ones from a killed run or a restart are pruned first. */
 export async function runDonePrecheck(job: PrecheckJob, opts: PrecheckOptions = {}): Promise<PrecheckVerdict> {
   const tmpRoot = opts.tmpRoot ?? os.tmpdir();
   const testTimeoutMs = opts.testTimeoutMs ?? DONE_PRECHECK_TEST_TIMEOUT_MS;
-  const input = { lane: job.lane, branch: job.branch, target: job.target, targetHead: job.targetHead, rebase: null as RebaseResult | null, changedTests: [] as string[], testRun: null as TestRunResult | null };
+  const input = { lane: job.lane, branch: job.branch, target: job.target, targetHead: job.targetHead, rebase: null as RebaseResult | null, changedTests: [] as string[], testRun: null as TestRunResult | null, staticRun: null as StaticRunResult | null };
+  const staticTests = staticTestList(opts.staticTests);
+  let missingStatic: string[] = [];
   pruneStalePrecheckDirs(tmpRoot);
   await gitRepo(job.repo, ['worktree', 'prune']);
   let dir: string | null = null;
@@ -139,12 +189,18 @@ export async function runDonePrecheck(job: PrecheckJob, opts: PrecheckOptions = 
     if (input.rebase?.ok && job.lane === 'camp') {
       const base = await gitRepo(job.repo, ['merge-base', job.targetHead, job.head]);
       const changed = base.error ? null : await changedTests(job.repo, job.head, base.stdout.trim());
-      if (changed) {
-        input.changedTests = changed.files;
-        input.testRun = await runTests(job.repo, wt, changed.files, testTimeoutMs);
+      // A changed test that is also listed runs as a static one, so what the target already fails is not held against it.
+      const own = changed?.files.filter((f) => !staticTests.includes(f)) ?? [];
+      if (own.length) {
+        input.changedTests = own;
+        input.testRun = await runTests(job.repo, wt, own, testTimeoutMs);
       }
+      const present = staticTests.filter((f) => fs.existsSync(path.join(wt, f)));
+      missingStatic = staticTests.filter((f) => !present.includes(f));
+      if (present.length && input.testRun?.state !== 'fail') input.staticRun = await runStatic(job, wt, path.join(dir, 'base'), present, testTimeoutMs, opts.baseRuns ?? new Map());
     }
-    return precheckVerdict(input);
+    const unjudged = input.staticRun?.unjudged ?? [];
+    return { ...precheckVerdict(input), ...(missingStatic.length ? { missingStatic } : {}), ...(unjudged.length ? { unjudgedStatic: unjudged } : {}) };
   } catch (e) {
     return { refusal: null, evidence: `precheck skipped: ${e instanceof Error ? e.message : String(e)}` };
   } finally {
@@ -165,9 +221,12 @@ export class DonePrechecks {
   private readonly runs = new Map<string, { settled: boolean; settledAt: number; verdict: PrecheckVerdict; reported: boolean; done: Promise<void> }>();
   private readonly queued: Array<() => void> = [];
   private running = 0;
+  /** The configured static test list, read as each run starts. */
+  staticTests: () => unknown = () => undefined;
+  private readonly baseRuns: BaseRuns = new Map();
 
   constructor(
-    private readonly run: (job: PrecheckJob) => Promise<PrecheckVerdict> = runDonePrecheck,
+    private readonly run?: (job: PrecheckJob) => Promise<PrecheckVerdict>,
     private readonly maxRunning = DONE_PRECHECK_CONCURRENCY,
     /** Called after each run settles, so the router routes the waiting done at once instead of at its next timer tick. */
     private readonly onSettle: () => void = () => {},
@@ -188,7 +247,7 @@ export class DonePrechecks {
       this.queued.push(() => {
         this.running++;
         let started: Promise<PrecheckVerdict>;
-        try { started = this.run(job); } catch (e) { started = Promise.reject(e); }
+        try { started = this.run ? this.run(job) : runDonePrecheck(job, { staticTests: this.staticTests(), baseRuns: this.baseRuns }); } catch (e) { started = Promise.reject(e); }
         started.then(
           (verdict) => { fresh.verdict = verdict; },
           (e) => { fresh.verdict = { refusal: null, evidence: `precheck skipped: ${e instanceof Error ? e.message : String(e)}` }; }

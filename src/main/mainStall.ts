@@ -13,6 +13,7 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { join, resolve, sep, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { resolveCommand as resolveCliCommand, userShellPath } from './shellEnv';
+import { agyCliEnv } from './agySignIn';
 import { abortPendingRestart } from './updater';
 import { drainCampFailures } from './campFailureDrop';
 import { createCampFailureFiler, deliverStallNudge, restartStalledAgent, releaseStalledCards, releaseNote, appendCardNote } from './stallLadder';
@@ -43,6 +44,7 @@ import { sendTodoNudge } from './mainNudges';
 import { agentSdkWorker } from './mainBrokers';
 import { type QuitVia, createCampQuit } from './campQuit';
 import { createCloseDrain, createConfirmCloseHandler, drainBatchGate } from './closeDrain';
+import { cutSuiteLanes } from './suiteLaneRuns';
 import { createQuitWatchdog, createTeardownAndQuit } from './quitWatchdog';
 import { createQuitForExternalRestart } from './campExternalRestart';
 import { DRAIN_GATE_CAP_MS } from './restartResume';
@@ -72,7 +74,7 @@ export let agyModelsInFlight: Promise<string> | null = null;
 export function readAgyModels(): Promise<string> {
   agyModelsInFlight ??= new Promise<string>((resolve, reject) => {
     execFile(resolveCliCommand('agy'), ['models'], {
-      env: { ...process.env, PATH: userShellPath(), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
+      env: { ...agyCliEnv(process.env, userShellPath()), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' },
       encoding: 'utf8',
       windowsHide: true,
       timeout: 5000,
@@ -381,7 +383,7 @@ const teardownAndQuitWith = createTeardownAndQuit<QuitVia>({ setQuitting: (q) =>
 /** Card 857: a confirmed close holds the merge lanes and waits for the in-flight batch gate before it quits. */
 const closeDrain = createCloseDrain({
   hive: { get gateDrainHolds() { return hive.gateDrainHolds; }, holdGateDrain: (o) => hive.holdGateDrain(o), releaseGateDrain: (o) => hive.releaseGateDrain(o) },
-  drain: (requestedAtMs, isCancelled) => drainBatchGate(requestedAtMs, isCancelled, () => hive.batchGateRun),
+  drain: (requestedAtMs, isCancelled) => drainBatchGate(requestedAtMs, isCancelled, () => hive.batchGateRun, { onCap: () => cutSuiteLanes(hive, 'close') }),
   quit: (via) => (via === 'close' ? teardownAndQuit('close') : teardownAndQuit('close-now')),
   setQuitting: (quitting) => { hive.quitting = quitting; }
 });
@@ -430,7 +432,7 @@ export const quitForExternalRestart = createQuitForExternalRestart({
   cancelShutdown: () => cancelCampShutdown(),
   holdLane: () => hive.holdGateDrain('external'),
   releaseLane: () => hive.releaseGateDrain('external'),
-  drain: () => drainBatchGate(Date.now(), () => false, () => hive.batchGateRun),
+  drain: () => drainBatchGate(Date.now(), () => false, () => hive.batchGateRun, { onCap: () => cutSuiteLanes(hive, 'external') }),
   log: (row) => hive.appendLog(row),
   parkAndQuit: () => parkAndQuitForExternalRestart(),
   onError: (error) => console.error('[camp-restart] external restart:', error)

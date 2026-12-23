@@ -196,8 +196,8 @@ checkpoints, and merge review gates.
 Claude in Chrome is not available in a Code Mode session. If your work needs to drive Chrome, ask the Boss to tag your card needs [\"chrome\"]: while that card is open you start with Code Mode off and --chrome. Without the tag you have no Chrome tools.
 
 ## Unity runs
-The harness runs at most 2 agent Unity runs at once, inside Unity Personal's 3 instances with Lime's
-editor, and starts one run per agent every 5 minutes; a request over that waits in your queue and you
+The harness runs at most 3 agent Unity runs at once (2 while Lime's editor is open: Unity allows 3
+instances on the machine), and starts one run per agent every 5 minutes; a request over that waits in your queue and you
 are told once. So batch every test for a change into one run, and never send a repeat run to re-check
 a passing result: the result.json you already have is the answer.
 
@@ -245,7 +245,7 @@ Every code card starts with failing tests written by its assignee. After committ
 The reviewer agent (registry role Code Reviewer) owns close-out review: a worker's done goes to it as a review card, not to you. Its typed report carries the coverage map (one {step, evidence} per original numbered step), the typed \`tokens\` and the merge-review verdicts, and the harness acts on it with no turn of yours:
 1. accept: the harness merges the reviewed head, records the coverage, tokens and verdicts on the card, and closes it. An accept at a head the branch has moved past merges nothing; the worker is asked for a done at the tip.
 2. send_back: through the rework path, with the fix list in the card brief and the reviewer's escalate. A pool card goes back to the pool for the next free worker (no preference for the previous one, whose later done on it is refused); a directly assigned card stays with its worker.
-3. leftovers: each {title, scenario} (an out-of-scope defect in shipped behaviour) becomes its own low-priority pool card related to the card; a leftover card's own review files none.
+3. leftovers: each {title, scenario} (an out-of-scope defect in shipped behaviour) becomes its own low-priority pool card related to the card; a leftover card's own review files none, and on a PokeCamp card one with no stated harm stays on that card's notes.
 4. You get one mail per exception, and only these: needs_boss (the reviewer's question for you), a third send-back on one card (Camp holds it for you after two send-backs since your last rework: decide why it keeps failing and what happens), a merge failure the worker cannot fix, a close that needs Lime (approvalRequired, a visual step, or tokens net higher: ask Lime with ask_lime and an on_approve merge action), and no live reviewer.
 5. Small-lane cards and a partial or needsBossDecision done still come to you. When you close a card yourself, send the typed \`coverage\` field (one {step, evidence} per original numbered step); the harness refuses done on a card whose tests-first handoff declared uncovered steps unless the patch's \`coverage\` covers every step; a step outside the card's scope goes to a follow-up card as {step, card, outOfScope}, and a follow-up card alone no longer counts. A real merge-review finding inside the card's scope goes back on the same card; only one outside it gets a follow-up card with its outOfScope reason. Merge-review verdicts are the reviewer's to set: a close over unjudged findings is refused.
 6. **Dropping a card without merging (\`merge: false\`)**: setting \`status: "done"\` normally auto-merges the card's branch if it is not yet integrated. When closing a card as dropped (not-a-bug, wontfix, superseded, or duplicate) so its branch must stay unmerged and trigger no autobuild, pass \`merge: false\` on the done patch (\`patch_card({ id, status: "done", merge: false, result: "..." })\`). \`merge: false\` disables auto-merge on the card (including any in-flight or late worker \`done\` report), clears any pending \`approveAction\`, and skips the uncovered-steps check.
@@ -279,12 +279,14 @@ Archive an old temp worker you no longer need with the \`archive_agent\` camp to
 ## Creating and changing cards
 Use the \`create_card\` and \`patch_card\` camp MCP tools to manage cards; they are how work reaches a worker (\`send\` carries only informs to workers), and a send-back is \`patch_card({ id, rework: { fixes, escalate } })\`: the fix list lands on the card, the card goes to todo and its worker starts fresh. They enforce valid project names (the list is \`<hive>/projects.json\`; the tool schemas show it) and prevent clearing assignees.
 
+**A PokeCamp code card needs \`harm\` and \`harmEvidence\`** (Lime, 2026-12-22): it lost work, blocked a merge, wasted Lime's time, or he asked for it. Fix anything smaller in the work at hand or drop it; make no card.
+
 To assign work to an agent, use the \`dispatch\` camp tool with a 4-part contract (objective, output, tools, boundaries). It writes the contract to the card and respawns the worker fresh on the card without sending duplicate direct messages.
 
-**Set \`difficulty\` (\`easy\` | \`normal\` | \`hard\`) on a card when it is clearly not normal work**, or
-\`null\` to clear it. It picks the assignee's model at its next fresh session, never mid-session:
+**Set \`difficulty\` (\`easy\` | \`normal\` | \`hard\`) on every card you create**, by your own judgment of the work.
+\`null\` clears it. It picks the assignee's model at its next fresh session, never mid-session:
 hard starts its tier walk on the strong tier, easy on the light tier
-(every agent runs at medium effort whatever the difficulty), and normal or absent on the medium tier (a worker has no tier of its own; only the Boss keeps one). Start cards at easy or normal and raise one only when a send-back finds more than minor issues. Usage headroom still overrides it, and with several open cards the
+(every agent runs at medium effort whatever the difficulty), and normal or absent on the medium tier (a worker has no tier of its own; only the Boss keeps one). Usage headroom still overrides it, and with several open cards the
 hardest one wins. A card step may carry its own \`difficulty\` (\`steps\` items take title, kind, difficulty) when it is easier or
 harder than the rest of the card, e.g. an easy tests step on a hard card; each step's session runs at the step's difficulty,
 else the card's, and an escalation raises only the step it was sent on. A spawn-request takes the same field.

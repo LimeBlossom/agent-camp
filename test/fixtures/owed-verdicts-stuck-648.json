@@ -1,0 +1,956 @@
+[
+ {
+  "id": "task-20261215034430-lolw1x",
+  "title": "Queued checkpoint restart that later fails drops the held done with no implement session",
+  "status": "todo",
+  "assignment": "pool",
+  "kind": "code",
+  "priority": "low",
+  "project": "PokeCamp",
+  "dependsOn": [],
+  "coverage": [
+   {
+    "step": 1,
+    "evidence": "test/tests-checkpoint-restart-failed-lolw1x.test.cjs: unit tests plus two wiring tests (timeout recovers once; applied restart not recovered) run the real mainE"
+   },
+   {
+    "step": 2,
+    "evidence": "testsCheckpoint.ts restartFailed/restartSettled with recoverable map; mainEngine expireSwitchHold calls restartFailed for checkpoint-restart holds; clearCheckpo"
+   }
+  ],
+  "tokens": {
+   "net": "same",
+   "adds": "one worker tell on a timed-out queued restart",
+   "removes": "none",
+   "payer": "worker",
+   "reason": "rare timeout path replaces a lost held done with a continue note; no new wakes"
+  },
+  "merges": [
+   {
+    "sha": "0cbb591219ffae293175e53e177542da79d8355b",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   },
+   {
+    "sha": "b6c525c8e9b383ee25bdb2a4afc61f6f80058c7f",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   },
+   {
+    "sha": "e3cc05e9e9c2208b659801ff89315362a6462288",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   }
+  ],
+  "mergeReview": {
+   "findings": [
+    {
+     "id": "0cbb59121#1",
+     "file": "src/main/testsCheckpoint.ts",
+     "line": 195,
+     "text": "src/main/testsCheckpoint.ts:195 restartFailed trusts holder, which is not cleared when a pending restart later applies. A later step-boundary restart timeout (s"
+    },
+    {
+     "id": "0cbb59121#2",
+     "file": "test/tests-checkpoint-restart-failed-lolw1x.test.cjs",
+     "line": 87,
+     "text": "test/tests-checkpoint-restart-failed-lolw1x.test.cjs:87 tests call restartFailed directly; none exercise expireSwitchHold or its hold==='checkpoint-restart' gat"
+    },
+    {
+     "id": "0cbb59121#3",
+     "file": "src/main/testsCheckpoint.ts",
+     "line": 195,
+     "text": "src/main/testsCheckpoint.ts:195 restartFailed does not release the mail hold itself; it relies on checkpointMail.drop in expireSwitchHold running first, which i"
+    },
+    {
+     "id": "b6c525c8e#1",
+     "file": "test/tests-checkpoint-restart-failed-lolw1x.test.cjs",
+     "line": 54,
+     "text": "test/tests-checkpoint-restart-failed-lolw1x.test.cjs:54 test calls cp.restartSettled directly and never exercises the changed mainEngine.ts:904-908/918 wiring ("
+    },
+    {
+     "id": "b6c525c8e#2",
+     "file": "src/main/mainEngine.ts",
+     "line": 918,
+     "text": "src/main/mainEngine.ts:918 no test that a real timeout via expireSwitchHold still recovers after the timedOut flag is passed"
+    }
+   ]
+  },
+  "replayedHead": "1ad591f1a44e3d16654a116306815acf1eab5345",
+  "review": {
+   "by": "rowlet-mxh3q88p",
+   "requestedAt": "2026-12-15T23:15:09.269Z",
+   "stage": "reviewer",
+   "round": 5,
+   "head": "1ad591f1a44e3d16654a116306815acf1eab5345",
+   "merged": {
+    "head": "e3cc05e9e9c2208b659801ff89315362a6462288",
+    "target": "lime/local"
+   }
+  },
+  "reviewPassed": {
+   "repo": "{{REPO}}",
+   "branch": "grookey/task-20261215034430-lolw1x",
+   "target": "lime/local",
+   "head": "1ad591f1a44e3d16654a116306815acf1eab5345",
+   "step": 2,
+   "tokens": {
+    "net": "same",
+    "adds": "one worker tell on a timed-out queued restart",
+    "removes": "none",
+    "payer": "worker",
+    "reason": "rare timeout path replaces a lost held done with a continue note; no new wakes"
+   },
+   "coverage": [
+    {
+     "step": 1,
+     "evidence": "test/tests-checkpoint-restart-failed-lolw1x.test.cjs: unit tests plus two wiring tests (timeout recovers once; applied restart not recovered) run the real mainE"
+    },
+    {
+     "step": 2,
+     "evidence": "testsCheckpoint.ts restartFailed/restartSettled with recoverable map; mainEngine expireSwitchHold calls restartFailed for checkpoint-restart holds; clearCheckpo"
+    }
+   ]
+  }
+ },
+ {
+  "id": "deflake-review-card-kept-on-newer-done-mxq54ir7",
+  "title": "Deflake test/review-card-kept-on-newer-done.test.cjs",
+  "status": "todo",
+  "assignment": "pool",
+  "priority": "high",
+  "project": "PokeCamp",
+  "dependsOn": [],
+  "coverage": [
+   {
+    "step": 1,
+    "evidence": "82f12565c adds h.routeOnce() at start of quiet(); 3 runs 21/21 pass"
+   }
+  ],
+  "tokens": {
+   "net": "same",
+   "adds": "none",
+   "removes": "none",
+   "payer": "none",
+   "reason": "test-only change"
+  },
+  "merges": [
+   {
+    "sha": "26e995b7077ff5712f6ebcc91a39b0fcf38bc85c",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   },
+   {
+    "sha": "d92ba57512df4236ca627240e58e4ad9f0da2925",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   }
+  ],
+  "mergeReview": {
+   "findings": [
+    {
+     "id": "62205dae7#1",
+     "file": "test/review-card-kept-on-newer-done.test.cjs",
+     "line": 36,
+     "text": "test/review-card-kept-on-newer-done.test.cjs:36-47 quiet() depends on HiveManager members routeSettled, approvedRunsIdle, suiteLaneLanding, approvedRuns, campSu"
+    },
+    {
+     "id": "62205dae7#2",
+     "text": "test/review-card-kept-on-newer-done.test.cjs:whole change: no check shows the flake on the parent and not on the branch (no loaded or stress run, no injected de"
+    },
+    {
+     "id": "62205dae7#3",
+     "file": "test/review-card-kept-on-newer-done.test.cjs",
+     "line": 36,
+     "text": "test/review-card-kept-on-newer-done.test.cjs:36-47 quiet() may return on its first pass when the idle counters are already zero. The 'nothing happened' assertio"
+    },
+    {
+     "id": "32aad564d#1",
+     "file": "merge-review/CARD.md",
+     "line": 15,
+     "text": ".merge-review/CARD.md:15 flake was not reproduced on the parent, so there is no check showing the symptom on the parent and not on the branch; the sleep-to-quie"
+    },
+    {
+     "id": "32aad564d#2",
+     "file": "test/review-card-kept-on-newer-done.test.cjs",
+     "line": 39,
+     "text": "test/review-card-kept-on-newer-done.test.cjs:39-43 quiet() relies on hive members (routeSettled, approvedRunsIdle, suiteLaneLanding, approvedRuns, campSuitePend"
+    },
+    {
+     "id": "32aad564d#3",
+     "file": "test/review-card-kept-on-newer-done.test.cjs",
+     "line": 199,
+     "text": "test/review-card-kept-on-newer-done.test.cjs:199-202 refused-report checks use quiet() with no positive signal the router consumed the outbox message, so they c"
+    },
+    {
+     "id": "26e995b70#1",
+     "file": "test/review-card-kept-on-newer-done.test.cjs",
+     "line": 36,
+     "text": "test/review-card-kept-on-newer-done.test.cjs:36-45 (used at 179,366,409,454 and 202,316,340,488) quiet() only waits for work already in flight and no longer for"
+    },
+    {
+     "id": "26e995b70#2",
+     "file": "test/review-card-kept-on-newer-done.test.cjs",
+     "line": 39,
+     "text": "test/review-card-kept-on-newer-done.test.cjs:39-43 quiet() relies on hive internals (routeSettled, approvedRunsIdle, suiteLaneLanding, campSuitePending===0, run"
+    },
+    {
+     "id": "d92ba5751#1",
+     "file": "test/review-card-kept-on-newer-done.test.cjs",
+     "line": 38,
+     "text": "test/review-card-kept-on-newer-done.test.cjs:38 the added h.routeOnce() in quiet() is presented as a stability fix, but nothing shows the symptom on the parent "
+    }
+   ]
+  },
+  "replayedHead": "82f12565c2ade935a92ebc143579cc426e202b04",
+  "review": {
+   "by": "sprigatito-mxf73ds5",
+   "requestedAt": "2026-12-16T19:22:36.052Z",
+   "stage": "reviewer",
+   "round": 4,
+   "head": "82f12565c2ade935a92ebc143579cc426e202b04",
+   "merged": {
+    "head": "d92ba57512df4236ca627240e58e4ad9f0da2925",
+    "target": "lime/local"
+   }
+  },
+  "reviewPassed": {
+   "repo": "{{REPO}}",
+   "branch": "tepig/deflake-review-card-kept-on-newer-done-mxq54ir7",
+   "target": "lime/local",
+   "head": "82f12565c2ade935a92ebc143579cc426e202b04",
+   "step": 1,
+   "tokens": {
+    "net": "same",
+    "adds": "none",
+    "removes": "none",
+    "payer": "none",
+    "reason": "test-only change"
+   },
+   "coverage": [
+    {
+     "step": 1,
+     "evidence": "82f12565c adds h.routeOnce() at start of quiet(); 3 runs 21/21 pass"
+    }
+   ]
+  }
+ },
+ {
+  "id": "deflake-worktree-closeout-mxq54isk",
+  "title": "Deflake test/worktree-closeout.test.cjs",
+  "status": "todo",
+  "assignment": "pool",
+  "priority": "high",
+  "project": "PokeCamp",
+  "dependsOn": [],
+  "coverage": [
+   {
+    "step": 1,
+    "evidence": "autoMerged(hive,f,closed) waits for !existsSync(wt) in the auto-close test; 39/39 pass in 3 runs"
+   }
+  ],
+  "tokens": {
+   "net": "same",
+   "adds": "none",
+   "removes": "none",
+   "payer": "none",
+   "reason": "test-only change"
+  },
+  "merges": [
+   {
+    "sha": "187b22f28a34280fa215a178bf4a743c55b49287",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   }
+  ],
+  "mergeReview": {
+   "findings": [
+    {
+     "id": "b810b2c5e#1",
+     "file": "test/worktree-closeout.test.cjs",
+     "line": 224,
+     "text": "test/worktree-closeout.test.cjs:224 flake fix has no check showing the symptom on the parent and not on the branch; Result only says 'Deflaked'"
+    },
+    {
+     "id": "b810b2c5e#2",
+     "file": "test/worktree-closeout.test.cjs",
+     "line": 226,
+     "text": "test/worktree-closeout.test.cjs:226 autoMerged is an unbounded for(;;) loop; if the merge never lands the test hangs until the outer timeout with no diagnostic"
+    },
+    {
+     "id": "b810b2c5e#3",
+     "file": "test/worktree-closeout.test.cjs",
+     "line": 230,
+     "text": "test/worktree-closeout.test.cjs:230 wait condition is target HEAD == f.head, but tests then assert on closeout side effects (worktree removal, log/mail), which "
+    },
+    {
+     "id": "4fc620d9f#1",
+     "file": "test/worktree-closeout.test.cjs",
+     "line": 224,
+     "text": "test/worktree-closeout.test.cjs:224 no check shows the flake on the parent and not on the branch; the diff only rewrites the wait (autoMerged) with an untested "
+    },
+    {
+     "id": "4fc620d9f#2",
+     "file": "test/worktree-closeout.test.cjs",
+     "line": 271,
+     "text": "test/worktree-closeout.test.cjs:271 autoMerged exits once HEAD equals f.head, but the test then asserts the worktree was removed; closeout may finish after the "
+    },
+    {
+     "id": "4fc620d9f#3",
+     "file": "test/worktree-closeout.test.cjs",
+     "line": 219,
+     "text": "test/worktree-closeout.test.cjs:219 unbounded for(;;) loop turns a real merge regression into a timeout hang instead of an assertion failure"
+    },
+    {
+     "id": "187b22f28#1",
+     "file": "test/worktree-closeout.test.cjs",
+     "line": 226,
+     "text": "test/worktree-closeout.test.cjs:226 autoMerged() loops forever with no iteration or time bound; if the auto-merge never lands the test hangs until the runner ti"
+    }
+   ]
+  },
+  "replayedHead": "187b22f28a34280fa215a178bf4a743c55b49287",
+  "review": {
+   "by": "rowlet-mxh3q88p",
+   "requestedAt": "2026-12-16T18:59:26.721Z",
+   "stage": "reviewer",
+   "round": 2,
+   "head": "187b22f28a34280fa215a178bf4a743c55b49287",
+   "merged": {
+    "head": "187b22f28a34280fa215a178bf4a743c55b49287",
+    "target": "lime/local"
+   }
+  },
+  "reviewPassed": {
+   "repo": "{{REPO}}",
+   "branch": "tepig/deflake-worktree-closeout-mxq54isk",
+   "target": "lime/local",
+   "head": "187b22f28a34280fa215a178bf4a743c55b49287",
+   "step": 1,
+   "tokens": {
+    "net": "same",
+    "adds": "none",
+    "removes": "none",
+    "payer": "none",
+    "reason": "test-only change"
+   },
+   "coverage": [
+    {
+     "step": 1,
+     "evidence": "autoMerged(hive,f,closed) waits for !existsSync(wt) in the auto-close test; 39/39 pass in 3 runs"
+    }
+   ]
+  }
+ },
+ {
+  "id": "task-20261216130633-814",
+  "title": "Deflake test/size-skip-routing-1485.test.cjs (whole-file failure in the gate)",
+  "status": "todo",
+  "assignment": "pool",
+  "priority": "high",
+  "project": "PokeCamp",
+  "dependsOn": [],
+  "coverage": [
+   {
+    "step": 1,
+    "evidence": "43/43 pass across the 3 split files at d77567e; the waitFor deadline and sleep(500) were removed, with f.settle replacing the fixed sleep."
+   }
+  ],
+  "tokens": {
+   "net": "same",
+   "adds": "none",
+   "removes": "none",
+   "payer": "none",
+   "reason": "test-only change, no sessions, wakes, mails or nudges"
+  },
+  "merges": [
+   {
+    "sha": "d77567e1d19da113bf420cd1650525e08b15cf5c",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   }
+  ],
+  "mergeReview": {
+   "findings": [
+    {
+     "id": "c534384fd#1",
+     "text": ".merge-review/CARD.md steps 1-2: the gate TAP was not found and the failure was not reproduced (the old file passed 43/43 under load), so no check shows the sym"
+    },
+    {
+     "id": "c534384fd#2",
+     "file": "test/size-skip-routing-1485-b.test.cjs",
+     "line": 248,
+     "text": "test/size-skip-routing-1485-b.test.cjs:248 (and fixture waitFor at test-support/size-skip-routing-1485-fixture.cjs:154): the fixed sleep(500) and the wall-clock"
+    },
+    {
+     "id": "c534384fd#3",
+     "file": "test-support/size-skip-routing-1485-fixture.cjs",
+     "line": 30,
+     "text": "test-support/size-skip-routing-1485-fixture.cjs:30-32 loads hive.ts and mutates process.env at require time; parts import many unused names"
+    },
+    {
+     "id": "d77567e1d#1",
+     "file": "test-support/size-skip-routing-1485-fixture.cjs",
+     "line": 155,
+     "text": "test-support/size-skip-routing-1485-fixture.cjs:155 waitFor has no deadline and drops its 'what' label, so a never-true condition hangs until a runner timeout t"
+    },
+    {
+     "id": "d77567e1d#2",
+     "file": "test/size-skip-routing-1485-b.test.cjs",
+     "line": 250,
+     "text": "test/size-skip-routing-1485-b.test.cjs:250 the negative wait changed from sleep(500) to five routeOnce/flush rounds, so a late review-skipped-small log at head "
+    }
+   ]
+  },
+  "replayedHead": "d77567e1d19da113bf420cd1650525e08b15cf5c",
+  "review": {
+   "by": "sprigatito-mxf73ds5",
+   "requestedAt": "2026-12-16T18:58:50.284Z",
+   "stage": "reviewer",
+   "round": 2,
+   "head": "d77567e1d19da113bf420cd1650525e08b15cf5c",
+   "merged": {
+    "head": "d77567e1d19da113bf420cd1650525e08b15cf5c",
+    "target": "lime/local"
+   }
+  },
+  "reviewPassed": {
+   "repo": "{{REPO}}",
+   "branch": "bulbasaur/task-20261216130633-814",
+   "target": "lime/local",
+   "head": "d77567e1d19da113bf420cd1650525e08b15cf5c",
+   "step": 1,
+   "tokens": {
+    "net": "same",
+    "adds": "none",
+    "removes": "none",
+    "payer": "none",
+    "reason": "test-only change, no sessions, wakes, mails or nudges"
+   },
+   "coverage": [
+    {
+     "step": 1,
+     "evidence": "43/43 pass across the 3 split files at d77567e; the waitFor deadline and sleep(500) were removed, with f.settle replacing the fixed sleep."
+    }
+   ]
+  }
+ },
+ {
+  "id": "deflake-accepted-review-already-integrated-5582-b-mxq5edke",
+  "title": "Deflake test/accepted-review-already-integrated-5582-b.test.cjs",
+  "status": "todo",
+  "assignment": "pool",
+  "priority": "high",
+  "project": "PokeCamp",
+  "dependsOn": [],
+  "coverage": [
+   {
+    "step": 1,
+    "evidence": "All new Date()/Date.now() uses in the 9 tests replaced by NOW offsets with Date mocked; 3 consecutive runs 9/9 pass."
+   }
+  ],
+  "tokens": {
+   "net": "same",
+   "adds": "none",
+   "removes": "none",
+   "payer": "none",
+   "reason": "test-only change, no sessions, mails or nudges"
+  },
+  "merges": [
+   {
+    "sha": "804f8bf540f2a249e32316d19d53fd4d53318abf",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   }
+  ],
+  "mergeReview": {
+   "findings": [
+    {
+     "id": "3739b981b#1",
+     "file": "test/accepted-review-already-integrated-5582-b.test.cjs",
+     "line": 63,
+     "text": "test/accepted-review-already-integrated-5582-b.test.cjs:63-130 (and .merge-review/CARD.md:15) the change only splits the file to 'stay under the per-file cap un"
+    },
+    {
+     "id": "3739b981b#2",
+     "file": "test/accepted-review-already-integrated-5582-b.test.cjs",
+     "line": 6,
+     "text": "test/accepted-review-already-integrated-5582-b.test.cjs:6-11 and test/accepted-review-already-integrated-5582-d.test.cjs:6-14 copy-pasted header leaves many unu"
+    },
+    {
+     "id": "3739b981b#3",
+     "file": "test/accepted-review-already-integrated-5582-d.test.cjs",
+     "line": 176,
+     "text": "test/accepted-review-already-integrated-5582-d.test.cjs:176 file ends on a dangling truncated comment for followup-5582-3 with no tests (carried over from the o"
+    },
+    {
+     "id": "804f8bf54#1",
+     "file": "test/accepted-review-already-integrated-5582-d.test.cjs",
+     "line": 176,
+     "text": "test/accepted-review-already-integrated-5582-d.test.cjs:176 file ends with a truncated 'Card followup-5582-3' comment and no tests under it; the followup-5582-3"
+    },
+    {
+     "id": "804f8bf54#2",
+     "file": "test/accepted-review-already-integrated-5582-d.test.cjs",
+     "line": 8,
+     "text": "test/accepted-review-already-integrated-5582-d.test.cjs:8-14 many imports (os, execFileSync, TOKENS, git, seedReviews, addCommit, floorOpen, loopMails, reviewCo"
+    }
+   ]
+  },
+  "replayedHead": "804f8bf540f2a249e32316d19d53fd4d53318abf",
+  "review": {
+   "by": "sprigatito-mxf73ds5",
+   "requestedAt": "2026-12-16T19:00:21.116Z",
+   "stage": "reviewer",
+   "round": 2,
+   "head": "804f8bf540f2a249e32316d19d53fd4d53318abf",
+   "merged": {
+    "head": "804f8bf540f2a249e32316d19d53fd4d53318abf",
+    "target": "lime/local"
+   }
+  },
+  "reviewPassed": {
+   "repo": "{{REPO}}",
+   "branch": "grookey/deflake-accepted-review-already-integrated-5582-b-mxq5edke",
+   "target": "lime/local",
+   "head": "804f8bf540f2a249e32316d19d53fd4d53318abf",
+   "step": 1,
+   "tokens": {
+    "net": "same",
+    "adds": "none",
+    "removes": "none",
+    "payer": "none",
+    "reason": "test-only change, no sessions, mails or nudges"
+   },
+   "coverage": [
+    {
+     "step": 1,
+     "evidence": "All new Date()/Date.now() uses in the 9 tests replaced by NOW offsets with Date mocked; 3 consecutive runs 9/9 pass."
+    }
+   ]
+  }
+ },
+ {
+  "id": "deflake-camp-batch-gate-c-mxq5ednc",
+  "title": "Deflake test/camp-batch-gate-c.test.cjs",
+  "status": "todo",
+  "assignment": "pool",
+  "priority": "high",
+  "project": "PokeCamp",
+  "dependsOn": [],
+  "coverage": [
+   {
+    "step": 1,
+    "evidence": "689324d4d removes the real-time waits in the card-853 test and adds guards that the resolve is pending and started; 6/6 local runs green (7 pass)."
+   }
+  ],
+  "tokens": {
+   "net": "same",
+   "adds": "none",
+   "removes": "none",
+   "payer": "none",
+   "reason": "test-only change, no sessions, wakes, mails or nudges"
+  },
+  "merges": [
+   {
+    "sha": "689324d4defd24908bbcbb1f2ed8258045212fc6",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   }
+  ],
+  "mergeReview": {
+   "findings": [
+    {
+     "id": "d8acef950#1",
+     "file": "test/camp-batch-gate-c.test.cjs",
+     "line": 91,
+     "text": "test/camp-batch-gate-c.test.cjs:91-110 no demonstration that the flake reproduces on the parent and not on the branch; the racing step isn't identified, and the"
+    },
+    {
+     "id": "d8acef950#2",
+     "file": "test/camp-batch-gate-c.test.cjs",
+     "line": 104,
+     "text": "test/camp-batch-gate-c.test.cjs:104-106 the card-853 test may no longer exercise a resolve finishing after the queue emptied: release() runs after drained, whic"
+    },
+    {
+     "id": "d8acef950#3",
+     "file": "test/camp-batch-gate-c.test.cjs",
+     "line": 106,
+     "text": "test/camp-batch-gate-c.test.cjs:106 convoluted unbounded do-while with await in the condition; a stuck queue shows up as a timeout, not an assertion failure"
+    },
+    {
+     "id": "689324d4d#1",
+     "file": "test/camp-batch-gate-c.test.cjs",
+     "line": 110,
+     "text": "test/camp-batch-gate-c.test.cjs:110-111 asserts campSuitePending===1 and resolve still parked after drained(); depends on drained() not waiting for detached ear"
+    },
+    {
+     "id": "689324d4d#2",
+     "file": "test/camp-batch-gate-c.test.cjs",
+     "line": 113,
+     "text": "test/camp-batch-gate-c.test.cjs:113 unbounded do/while with side-effecting ternary; if w/x never re-runs, it spins until the runner timeout rather than failing "
+    }
+   ]
+  },
+  "replayedHead": "689324d4defd24908bbcbb1f2ed8258045212fc6",
+  "review": {
+   "by": "sprigatito-mxf73ds5",
+   "requestedAt": "2026-12-16T20:21:41.326Z",
+   "stage": "reviewer",
+   "round": 2,
+   "head": "689324d4defd24908bbcbb1f2ed8258045212fc6",
+   "merged": {
+    "head": "689324d4defd24908bbcbb1f2ed8258045212fc6",
+    "target": "lime/local"
+   }
+  },
+  "reviewPassed": {
+   "repo": "{{REPO}}",
+   "branch": "grookey/deflake-camp-batch-gate-c-mxq5ednc",
+   "target": "lime/local",
+   "head": "689324d4defd24908bbcbb1f2ed8258045212fc6",
+   "step": 1,
+   "tokens": {
+    "net": "same",
+    "adds": "none",
+    "removes": "none",
+    "payer": "none",
+    "reason": "test-only change, no sessions, wakes, mails or nudges"
+   },
+   "coverage": [
+    {
+     "step": 1,
+     "evidence": "689324d4d removes the real-time waits in the card-853 test and adds guards that the resolve is pending and started; 6/6 local runs green (7 pass)."
+    }
+   ]
+  }
+ },
+ {
+  "id": "deflake-gate-hold-head-807-mxqaqxbw",
+  "title": "Deflake test/gate-hold-head-807.test.cjs",
+  "status": "todo",
+  "assignment": "pool",
+  "priority": "high",
+  "project": "PokeCamp",
+  "dependsOn": [],
+  "coverage": [
+   {
+    "step": 1,
+    "evidence": "Test-local Date.now clock replaces pinRows. Parent test fails 3/12 under stall-clock preload; branch passes 12/12 with and without it."
+   }
+  ],
+  "tokens": {
+   "net": "same",
+   "adds": "none",
+   "removes": "none",
+   "payer": "none",
+   "reason": "test-only change, no sessions, wakes or mails"
+  },
+  "merges": [
+   {
+    "sha": "f1a901e230d811bc33d6389b3f0e0f42dff2bf2e",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   }
+  ],
+  "mergeReview": {
+   "findings": [
+    {
+     "id": "d6099e454#1",
+     "file": "test/gate-hold-head-807.test.cjs",
+     "line": 14,
+     "text": "test/gate-hold-head-807.test.cjs:14 deflake fix with no check showing the flake on the parent and not on the branch; root cause of the original red is not ident"
+    },
+    {
+     "id": "d6099e454#2",
+     "file": "test/gate-hold-head-807.test.cjs",
+     "line": 113,
+     "text": "test/gate-hold-head-807.test.cjs:113 tests that do not expire the head row (e.g. 'two outbox files one head runs the suite once', calls.n === 1) still depend on"
+    },
+    {
+     "id": "d6099e454#3",
+     "file": "test/gate-hold-head-807.test.cjs",
+     "line": 19,
+     "text": "test/gate-hold-head-807.test.cjs:19 waitFor has no deadline and no failure message, so a job that never lands hangs until the per-file timeout with no diagnosti"
+    },
+    {
+     "id": "f1a901e23#1",
+     "file": "test/gate-hold-head-807.test.cjs",
+     "line": 95,
+     "text": "test/gate-hold-head-807.test.cjs:95-98 pinRows sets all file and head rows to MAX_SAFE_INTEGER on every quiet(), so the retryAt equality asserts at :139 and :24"
+    },
+    {
+     "id": "f1a901e23#2",
+     "file": "test/gate-hold-head-807.test.cjs",
+     "line": 14,
+     "text": "test/gate-hold-head-807.test.cjs:14-21 flake fix has no check showing the symptom on the parent and not on the branch; the diff only removes caps, pins retryAt "
+    },
+    {
+     "id": "f1a901e23#3",
+     "file": "test/gate-hold-head-807.test.cjs",
+     "line": 22,
+     "text": "test/gate-hold-head-807.test.cjs:22-24 waitFor has no deadline; a job that never drains hangs until the per-file timeout with no assertion message"
+    },
+    {
+     "id": "f1a901e23#4",
+     "file": "test/gate-hold-head-807.test.cjs",
+     "line": 96,
+     "text": "test/gate-hold-head-807.test.cjs:96 f.expired disables pinning permanently, so tests that call expireHeads still depend on the real 5 minute window for later ro"
+    },
+    {
+     "id": "f1a901e23#5",
+     "file": "test/gate-hold-head-807.test.cjs",
+     "line": 93,
+     "text": "test/gate-hold-head-807.test.cjs:93 the doc comment for quiet is orphaned above pinRows"
+    }
+   ]
+  },
+  "replayedHead": "18a2ce6f7eed9aa2a169b99f61a35fa951eee71d",
+  "review": {
+   "by": "rowlet-mxh3q88p",
+   "requestedAt": "2026-12-16T21:40:34.074Z",
+   "stage": "reviewer",
+   "round": 3,
+   "head": "18a2ce6f7eed9aa2a169b99f61a35fa951eee71d",
+   "merged": {
+    "head": "77a50b864ff0ee7fcf3767ed62da21a190214e55",
+    "target": "lime/local"
+   }
+  },
+  "reviewPassed": {
+   "repo": "{{REPO}}",
+   "branch": "tepig/deflake-gate-hold-head-807-mxqaqxbw",
+   "target": "lime/local",
+   "head": "18a2ce6f7eed9aa2a169b99f61a35fa951eee71d",
+   "step": 1,
+   "tokens": {
+    "net": "same",
+    "adds": "none",
+    "removes": "none",
+    "payer": "none",
+    "reason": "test-only change, no sessions, wakes or mails"
+   },
+   "coverage": [
+    {
+     "step": 1,
+     "evidence": "Test-local Date.now clock replaces pinRows. Parent test fails 3/12 under stall-clock preload; branch passes 12/12 with and without it."
+    }
+   ]
+  }
+ },
+ {
+  "id": "deflake-reviewer-closeout-2441-mxqcwj1v",
+  "title": "Deflake test/reviewer-closeout-2441.test.cjs",
+  "status": "todo",
+  "assignment": "pool",
+  "priority": "high",
+  "project": "PokeCamp",
+  "dependsOn": [],
+  "coverage": [
+   {
+    "step": 1,
+    "evidence": "Read the diff of 0a45a605570e168a7cd4427d1cb95af242b0e76e (test/reviewer-closeout-2441.test.cjs, test-support/reviewer-closeout-2441-fixture.cjs). Ran node --te"
+   }
+  ],
+  "tokens": {
+   "net": "same",
+   "adds": "none",
+   "removes": "none",
+   "payer": "none",
+   "reason": "test-only change; no session starts, wakes, mails or nudges in the diff"
+  },
+  "merges": [
+   {
+    "sha": "0a45a605570e168a7cd4427d1cb95af242b0e76e",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   }
+  ],
+  "mergeReview": {
+   "findings": [
+    {
+     "id": "0a45a6055#1",
+     "file": "test/reviewer-closeout-2441.test.cjs",
+     "line": 151,
+     "text": "test/reviewer-closeout-2441.test.cjs:151 T8b rewritten to expect merge+close on a base-red suite; the 'failing suite is sent back to the worker' path is no long"
+    },
+    {
+     "id": "0a45a6055#2",
+     "file": "test-support/reviewer-closeout-2441-fixture.cjs",
+     "line": 45,
+     "text": "test-support/reviewer-closeout-2441-fixture.cjs:45 settled() ignores `what` and loops without bound; a never-true condition (including quiet) now hangs to the r"
+    },
+    {
+     "id": "0a45a6055#3",
+     "file": "test-support/reviewer-closeout-2441-fixture.cjs",
+     "line": 149,
+     "text": "test-support/reviewer-closeout-2441-fixture.cjs:149 waitFor is still exported though the test file no longer imports it"
+    }
+   ]
+  },
+  "replayedHead": "0a45a605570e168a7cd4427d1cb95af242b0e76e",
+  "review": {
+   "by": "rowlet-mxh3q88p",
+   "requestedAt": "2026-12-20T18:15:58.801Z",
+   "stage": "reviewer",
+   "round": 2,
+   "head": "0a45a605570e168a7cd4427d1cb95af242b0e76e",
+   "merged": {
+    "head": "0a45a605570e168a7cd4427d1cb95af242b0e76e",
+    "target": "lime/local"
+   }
+  },
+  "reviewPassed": {
+   "repo": "{{REPO}}",
+   "branch": "grookey/deflake-reviewer-closeout-2441-mxqcwj1v",
+   "target": "lime/local",
+   "head": "0a45a605570e168a7cd4427d1cb95af242b0e76e",
+   "step": 1,
+   "tokens": {
+    "net": "same",
+    "adds": "none",
+    "removes": "none",
+    "payer": "none",
+    "reason": "test-only change; no session starts, wakes, mails or nudges in the diff"
+   },
+   "coverage": [
+    {
+     "step": 1,
+     "evidence": "Read the diff of 0a45a605570e168a7cd4427d1cb95af242b0e76e (test/reviewer-closeout-2441.test.cjs, test-support/reviewer-closeout-2441-fixture.cjs). Ran node --te"
+    }
+   ]
+  }
+ },
+ {
+  "id": "task-20261221010415-564",
+  "title": "A Camp restart must not release a card whose Unity run was adopted and is still running",
+  "status": "todo",
+  "assignment": "pool",
+  "kind": "code",
+  "priority": "medium",
+  "project": "PokeCamp",
+  "dependsOn": [],
+  "steps": [
+   {
+    "title": "design",
+    "kind": "design"
+   },
+   {
+    "title": "tests",
+    "kind": "code"
+   },
+   {
+    "title": "implement",
+    "kind": "code"
+   }
+  ],
+  "coverage": [
+   {
+    "step": 1,
+    "evidence": "Design: restart release gated by runHeld from unityWaitingCardIds (mainServices.ts, waitingOn.ts); result ends park in recordJobResult"
+   },
+   {
+    "step": 2,
+    "evidence": "test/restart-park-adopted-run-564.test.cjs and -broker.test.cjs cover plan, hive landing, adopted success/failure/stale/restart-twice, other-owner; 16 pass"
+   },
+   {
+    "step": 3,
+    "evidence": "Implemented in waitingOn.ts, hiveTaskMessages.ts, unityBroker.ts reportToCard, mainServices.ts; tests pass at head"
+   }
+  ],
+  "tokens": {
+   "net": "same",
+   "adds": "none",
+   "removes": "none",
+   "payer": "none",
+   "reason": "No sessions, wakes, mails or prompt text added; a plan filter and a result-landing branch only."
+  },
+  "merges": [
+   {
+    "sha": "c044863ff3eee6d84e1a6e3baa4632b64c78e7c9",
+    "repo": "{{REPO}}",
+    "target": "lime/local"
+   }
+  ],
+  "mergeReview": {
+   "findings": [
+    {
+     "id": "85496e267#1",
+     "file": "src/main/hiveTaskMessages.ts",
+     "line": 1225,
+     "text": "src/main/hiveTaskMessages.ts:1225 parked recordJobResult refuses status 'blocked'; a card parked after markJobWaiting may still be blocked+unityBroker, so resul"
+    },
+    {
+     "id": "85496e267#2",
+     "file": "src/main/mainServices.ts",
+     "line": 601,
+     "text": "src/main/mainServices.ts:601 unguarded iteration of hive.tasks().tasks; a null ledger throws and the catch skips all worker-wait releases at app start"
+    },
+    {
+     "id": "85496e267#3",
+     "file": "src/main/mainServices.ts",
+     "line": 603,
+     "text": "src/main/mainServices.ts:603 runHeld counts queued, not-yet-running request files too, so a stale request file keeps a restart park forever"
+    },
+    {
+     "id": "c044863ff#1",
+     "file": "src/main/hiveTaskMessages.ts",
+     "line": 1235,
+     "text": "src/main/hiveTaskMessages.ts:1235 recordJobResult on an own restart park returns 'not-applied' without releasing the park when appendJobResult returns null (dup"
+    }
+   ]
+  },
+  "replayedHead": "c044863ff3eee6d84e1a6e3baa4632b64c78e7c9",
+  "reviewVerdicts": {
+   "85496e267#1": {
+    "verdict": "real",
+    "missed": true
+   },
+   "85496e267#2": {
+    "verdict": "real",
+    "missed": true
+   },
+   "85496e267#3": "false"
+  },
+  "reviewVerdictsBy": "sprigatito-mxf73ds5",
+  "review": {
+   "by": "sprigatito-mxf73ds5",
+   "requestedAt": "2026-12-21T01:49:20.141Z",
+   "stage": "reviewer",
+   "round": 2,
+   "head": "c044863ff3eee6d84e1a6e3baa4632b64c78e7c9",
+   "merged": {
+    "head": "c044863ff3eee6d84e1a6e3baa4632b64c78e7c9",
+    "target": "lime/local"
+   }
+  },
+  "reviewPassed": {
+   "repo": "{{REPO}}",
+   "branch": "bulbasaur/task-20261221010415-564",
+   "target": "lime/local",
+   "head": "c044863ff3eee6d84e1a6e3baa4632b64c78e7c9",
+   "step": 3,
+   "tokens": {
+    "net": "same",
+    "adds": "none",
+    "removes": "none",
+    "payer": "none",
+    "reason": "No sessions, wakes, mails or prompt text added; a plan filter and a result-landing branch only."
+   },
+   "coverage": [
+    {
+     "step": 1,
+     "evidence": "Design: restart release gated by runHeld from unityWaitingCardIds (mainServices.ts, waitingOn.ts); result ends park in recordJobResult"
+    },
+    {
+     "step": 2,
+     "evidence": "test/restart-park-adopted-run-564.test.cjs and -broker.test.cjs cover plan, hive landing, adopted success/failure/stale/restart-twice, other-owner; 16 pass"
+    },
+    {
+     "step": 3,
+     "evidence": "Implemented in waitingOn.ts, hiveTaskMessages.ts, unityBroker.ts reportToCard, mainServices.ts; tests pass at head"
+    }
+   ]
+  }
+ }
+]

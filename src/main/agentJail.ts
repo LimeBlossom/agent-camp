@@ -52,6 +52,7 @@ const PROVIDER_STATE: Record<string, {
     readOnly: ['.gemini/antigravity-cli/hooks.json'],
     // agy keeps its login in the desktop keyring, reached over the session bus that hideRun hides; without this every
     // jailed agy starts signed out and never answers. The file store needs one `agy` sign-in run with this env set.
+    // Every other agy launch must set it too: a keyring run that renews its login empties the file store.
     env: { AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' }
   },
   // CODEX_HOME is <agentDir>/.codex (hive.installCodexHooks), already writable. Its session

@@ -11,6 +11,8 @@ export interface GateHold {
   branch: string;
   state: 'held' | 'retried';
   attempts: number;
+  /** Failures of the target's run, counted apart so they do not spend the branch's attempts. */
+  targetAttempts?: number;
   reason: string;
   since: string;
   retryAt: number;
@@ -21,12 +23,14 @@ export interface GateHold {
 }
 
 /** A could-not-verify result kept for one repo|target|head: sibling outbox files at that head share it. */
-export interface HeadHold { runs: number; retryAt: number; reason: string; branch?: string; capLogged?: boolean }
+export interface HeadHold { runs: number; retryAt: number; reason: string; branch?: string; capLogged?: boolean; onTarget?: boolean }
 
 /** Wait between gate-side failures of one done. */
 export const GATE_HOLD_RETRY_MS = 5 * 60_000;
 /** Gate-side failures one done may take before it is declined as before: a suite that always hangs is the branch's. */
 export const GATE_HOLD_MAX_ATTEMPTS = 4;
+/** Target-run failures one done may wait through: enough for a flaky target to come back, bounded so a target that never verifies still ends the hold. */
+export const GATE_HOLD_MAX_TARGET_ATTEMPTS = 12;
 
 /** Done-file path to hold. Persisted by the caller so a Camp restart keeps the holds. */
 export class GateHoldTable {
@@ -49,9 +53,9 @@ export class GateHoldTable {
   fileSnapshot(): Record<string, unknown> { return { ...this.snapshot(), ...(this.heads.size ? { __heads: Object.fromEntries(this.heads) } : {}) }; }
 
   /** One more suite run at this head could not verify; the row keeps the run count and the shared retry time. */
-  failHead(key: string, branch: string, reason: string, now: number): HeadHold {
+  failHead(key: string, branch: string, reason: string, now: number, onTarget = false): HeadHold {
     const prior = this.heads.get(key);
-    const row: HeadHold = { runs: (prior?.runs ?? 0) + 1, retryAt: now + GATE_HOLD_RETRY_MS, reason, branch };
+    const row: HeadHold = { runs: (prior?.runs ?? 0) + (onTarget ? 0 : 1), retryAt: now + GATE_HOLD_RETRY_MS, reason, branch, ...(onTarget ? { onTarget } : {}) };
     this.heads.set(key, row);
     return row;
   }
@@ -67,12 +71,13 @@ export class GateHoldTable {
   paths(): string[] { return [...this.rows.keys()]; }
 
   /** A gate-side failure: held for the next retry, or dropped once the cap is spent. */
-  fail(path: string, info: { cardId?: string; branch: string; reason: string; headKey?: string; headRef?: string }, now: number, retryAt?: number): 'held' | 'dropped' {
+  fail(path: string, { onTarget, ...info }: { cardId?: string; branch: string; reason: string; headKey?: string; headRef?: string; onTarget?: boolean }, now: number, retryAt?: number): 'held' | 'dropped' {
     const prior = this.rows.get(path);
-    const attempts = (prior?.attempts ?? 0) + 1;
-    if (attempts > GATE_HOLD_MAX_ATTEMPTS) { this.rows.delete(path); return 'dropped'; }
+    const attempts = (prior?.attempts ?? 0) + (onTarget ? 0 : 1);
+    const targetAttempts = (prior?.targetAttempts ?? 0) + (onTarget ? 1 : 0);
+    if (attempts > GATE_HOLD_MAX_ATTEMPTS || targetAttempts > GATE_HOLD_MAX_TARGET_ATTEMPTS) { this.rows.delete(path); return 'dropped'; }
     this.rows.set(path, {
-      path, ...info, state: 'held', attempts,
+      path, ...info, state: 'held', attempts, ...(targetAttempts ? { targetAttempts } : {}),
       since: prior?.since ?? new Date(now).toISOString(), retryAt: retryAt ?? now + GATE_HOLD_RETRY_MS
     });
     return 'held';

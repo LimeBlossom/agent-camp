@@ -121,9 +121,21 @@ export function agentScopeAvailable(): boolean {
  */
 export const BACKGROUND_PRIORITY = { nice: 10, ioClass: 3 } as const;
 
+/**
+ * Camp's own package build: low CPU priority, normal disk class. The idle class made it 1.6x slower on a
+ * loaded disk (330 s vs 204 s, 235 s vs 149 s), and a build killed at its time bound leaves every merged fix uninstalled.
+ */
+export const BUILD_PRIORITY = { nice: 10, ioClass: 2 } as const;
+
+/** The agy quota probe: a short run judged by how fast agy draws. The idle disk class held its first screen back
+ *  up to 14.3 s against 0.4 s, and longer waits ended the probe with nothing read. */
+export const AGY_PROBE_PRIORITY = { nice: 10, ioClass: 2 } as const;
+
+export interface SpawnPriority { nice: number; ioClass: number }
+
 export interface PriorityTools { nice: string | null; ionice: string | null }
 
-export function backgroundPriorityPrefix(tools: PriorityTools, p = BACKGROUND_PRIORITY): string[] {
+export function backgroundPriorityPrefix(tools: PriorityTools, p: SpawnPriority = BACKGROUND_PRIORITY): string[] {
   return [
     ...(tools.nice ? [tools.nice, '-n', String(p.nice)] : []),
     ...(tools.ionice ? [tools.ionice, '-c', String(p.ioClass)] : [])
@@ -132,18 +144,18 @@ export function backgroundPriorityPrefix(tools: PriorityTools, p = BACKGROUND_PR
 
 /** Rewrite (file, args) to run at background priority; unchanged when neither tool exists. */
 export function wrapForBackgroundPriority(
-  file: string, args: string[], tools: PriorityTools
+  file: string, args: string[], tools: PriorityTools, priority: SpawnPriority = BACKGROUND_PRIORITY
 ): { file: string; args: string[] } {
-  const prefix = backgroundPriorityPrefix(tools);
+  const prefix = backgroundPriorityPrefix(tools, priority);
   if (prefix.length === 0) return { file, args };
   return { file: prefix[0], args: [...prefix.slice(1), file, ...args] };
 }
 
 /** Agent scope outermost, then priority, then the command; nice and ionice exec in place. */
 export function wrapAgentCommand(
-  file: string, args: string[], opts: { scope: boolean; tools: PriorityTools }
+  file: string, args: string[], opts: { scope: boolean; tools: PriorityTools; priority?: SpawnPriority }
 ): { file: string; args: string[] } {
-  const inner = wrapForBackgroundPriority(file, args, opts.tools);
+  const inner = wrapForBackgroundPriority(file, args, opts.tools, opts.priority);
   return wrapForAgentScope(inner.file, inner.args, opts.scope);
 }
 
@@ -175,9 +187,14 @@ export function inBackgroundPriority(file: string, args: string[]): { file: stri
   return wrapForBackgroundPriority(file, args, backgroundPriorityTools());
 }
 
+/** Camp's package build at BUILD_PRIORITY, with the live probe. */
+export function inBuildPriority(file: string, args: string[]): { file: string; args: string[] } {
+  return wrapForBackgroundPriority(file, args, backgroundPriorityTools(), BUILD_PRIORITY);
+}
+
 /** Agent scope plus background priority, with the live probes. */
-export function inAgentScope(file: string, args: string[]): { file: string; args: string[] } {
-  return wrapAgentCommand(file, args, { scope: agentScopeAvailable(), tools: backgroundPriorityTools() });
+export function inAgentScope(file: string, args: string[], priority?: SpawnPriority): { file: string; args: string[] } {
+  return wrapAgentCommand(file, args, { scope: agentScopeAvailable(), tools: backgroundPriorityTools(), priority });
 }
 
 /** Named Unity scope plus background priority, with optional gaming-mode cgroup bounds. */

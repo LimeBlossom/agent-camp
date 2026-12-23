@@ -1,5 +1,6 @@
 'use strict';
 // Card task-20261207064927-2195: small cards get a small pipeline (card 2478: one card per claim, no batches).
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
@@ -12,7 +13,7 @@ const { doneTestsReadyRefusal } = loadTs('src/main/doneTestsReady.ts');
 
 const NOW = Date.parse('2026-12-07T08:00:00Z');
 const iso = (minAgo) => new Date(NOW - minAgo * 60_000).toISOString();
-const card = (id, extra = {}) => ({ id, title: id, status: 'todo', dependsOn: [], priority: 'medium', createdAt: iso(1), project: 'PokeCamp', assignment: 'pool', kind: 'code', lane: 'small', ...extra });
+const card = (id, extra = {}) => ({ id, title: id, status: 'todo', dependsOn: [], priority: 'medium', createdAt: iso(1), project: 'PokeCamp', ...HARM, assignment: 'pool', kind: 'code', lane: 'small', ...extra });
 const worker = (id) => ({ id, dormant: true, restorable: true, role: 'Developer', kinds: ['code'], projects: ['PokeCamp', 'Other'] });
 const state = (extra = {}) => ({ workers: [worker('ada')], nowMs: NOW, ...extra });
 const hasTests = (c) => cardSteps(c).some(isTestsStep);
@@ -26,7 +27,7 @@ test('a small card has no tests step and no checkpoint', () => {
 });
 
 test('lane is a Boss field: small or null, nothing else', () => {
-  const make = (body) => planTaskMessage({ act: 'task-create', body: { title: 'T', project: 'PokeCamp', ...body }, sender: 'god', isBoss: true, tasks: [], now: '2026-12-07T08:00:00Z' });
+  const make = (body) => planTaskMessage({ act: 'task-create', body: { title: 'T', project: 'PokeCamp', ...HARM, ...body }, sender: 'god', isBoss: true, tasks: [], now: '2026-12-07T08:00:00Z' });
   assert.equal(make({ lane: 'small' }).card.lane, 'small');
   assert.equal(make({ lane: 'big' }).ok, false);
 });

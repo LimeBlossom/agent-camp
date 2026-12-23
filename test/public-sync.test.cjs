@@ -26,9 +26,9 @@ function world(over = {}) {
   return { deps, calls, cards, logs, state: () => state };
 }
 
-test('clean export makes ONE commit named "Sync with Camp <date>", pushes fast-forward, records the sha', () => {
+test('clean export makes ONE commit named "Sync with Camp <date>", pushes fast-forward, records the sha', async () => {
   const w = world();
-  const r = runPublicSync(w.deps);
+  const r = await runPublicSync(w.deps);
   assert.equal(r.result, 'published');
   assert.deepEqual(w.calls.filter((c) => c.startsWith('commit') || c === 'push'), [
     'commit:' + PUBLIC_SYNC_MESSAGE_PREFIX + ' 2026-12-09', 'push'
@@ -38,9 +38,9 @@ test('clean export makes ONE commit named "Sync with Camp <date>", pushes fast-f
   assert.equal(w.cards.length, 0);
 });
 
-test('an audit hit stops before any commit or push and files exactly one card with the hits', () => {
+test('an audit hit stops before any commit or push and files exactly one card with the hits', async () => {
   const w = world({ build: { ok: false, kind: 'audit', detail: 'a.txt: denylisted identifier (x in rot13)' } });
-  const r = runPublicSync(w.deps);
+  const r = await runPublicSync(w.deps);
   assert.equal(r.result, 'audit-hit');
   assert.equal(w.calls.some((c) => c.startsWith('commit') || c === 'push'), false);
   assert.equal(w.cards.length, 1);
@@ -49,18 +49,18 @@ test('an audit hit stops before any commit or push and files exactly one card wi
   assert.equal(w.state().failedSha, 'bbbb111');
 });
 
-test('a red public test stops the publish like an audit hit', () => {
+test('a red public test stops the publish like an audit hit', async () => {
   const w = world({ build: { ok: false, kind: 'tests', detail: '# fail 1' } });
-  const r = runPublicSync(w.deps);
+  const r = await runPublicSync(w.deps);
   assert.equal(r.result, 'tests-red');
   assert.equal(w.calls.some((c) => c.startsWith('commit') || c === 'push'), false);
   assert.equal(w.cards.length, 1);
   assert.match(w.cards[0].body, /# fail 1/);
 });
 
-test('a rejected push files one card, records the failure, and never retries with force', () => {
+test('a rejected push files one card, records the failure, and never retries with force', async () => {
   const w = world({ push: { ok: false, rejected: true, detail: 'non-fast-forward' } });
-  const r = runPublicSync(w.deps);
+  const r = await runPublicSync(w.deps);
   assert.equal(r.result, 'push-rejected');
   assert.equal(w.cards.length, 1);
   assert.match(w.cards[0].body, /non-fast-forward/);
@@ -68,37 +68,37 @@ test('a rejected push files one card, records the failure, and never retries wit
   assert.equal(w.state().lastSha, undefined);
 });
 
-test('nothing changed since the last published sha skips without building', () => {
+test('nothing changed since the last published sha skips without building', async () => {
   const w = world({ state: { lastSha: 'bbbb111', lastDay: '2026-12-08' } });
-  assert.equal(runPublicSync(w.deps).result, 'skipped-unchanged');
+  assert.equal((await runPublicSync(w.deps)).result, 'skipped-unchanged');
   assert.deepEqual(w.calls, []);
 });
 
-test('at most one attempt a day, even for a newer sha', () => {
+test('at most one attempt a day, even for a newer sha', async () => {
   const w = world({ state: { lastSha: 'aaaa000', lastDay: '2026-12-09' } });
-  assert.equal(runPublicSync(w.deps).result, 'skipped-today');
+  assert.equal((await runPublicSync(w.deps)).result, 'skipped-today');
   assert.deepEqual(w.calls, []);
 });
 
-test('a sha that already failed does not refile its card the next day; a new sha retries', () => {
+test('a sha that already failed does not refile its card the next day; a new sha retries', async () => {
   const stale = world({ state: { lastSha: 'aaaa000', lastDay: '2026-12-08', failedSha: 'bbbb111' } });
-  assert.equal(runPublicSync(stale.deps).result, 'skipped-failed-same-sha');
+  assert.equal((await runPublicSync(stale.deps)).result, 'skipped-failed-same-sha');
   assert.equal(stale.cards.length, 0);
   const fresh = world({ head: 'dddd333', state: { lastSha: 'aaaa000', lastDay: '2026-12-08', failedSha: 'bbbb111' } });
-  assert.equal(runPublicSync(fresh.deps).result, 'published');
+  assert.equal((await runPublicSync(fresh.deps)).result, 'published');
 });
 
-test('an export identical to published main records the sha without a commit or push', () => {
+test('an export identical to published main records the sha without a commit or push', async () => {
   const w = world({ commit: { ok: true, changed: false } });
-  assert.equal(runPublicSync(w.deps).result, 'nothing-to-commit');
+  assert.equal((await runPublicSync(w.deps)).result, 'nothing-to-commit');
   assert.equal(w.calls.includes('push'), false);
   assert.equal(w.state().lastSha, 'bbbb111');
 });
 
-test('a throwing dep files a card instead of escaping the beat', () => {
+test('a throwing dep files a card instead of escaping the beat', async () => {
   const w = world();
   w.deps.buildExport = () => { throw new Error('disk full'); };
-  const r = runPublicSync(w.deps);
+  const r = await runPublicSync(w.deps);
   assert.equal(r.result, 'error');
   assert.equal(w.cards.length, 1);
   assert.match(w.cards[0].body, /disk full/);

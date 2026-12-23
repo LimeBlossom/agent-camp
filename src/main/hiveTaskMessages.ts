@@ -20,7 +20,7 @@ import type { NudgeCard } from './todoNudge';
 import { type QueuedCampSuite, approvalPendingReason, cardBranchIntegrated, closeMergeOutcome, needsLimeApproval, resolveRepoKind } from './harnessFfMerge';
 import { RESTART_AGENT_ACT, validateRestartRequest } from './agentRestart';
 import { RESTART_CAMP_ACT, type RestartResult, validateCampRestart } from './campRestart';
-import { REVIEW_VERDICTS_ACT, findingIdsForCard, mayScoreReviewVerdicts, mergesOf, reviewVerdictsRequest, scorecardFindingIds, writeReviewVerdicts } from './reviewVerdicts';
+import { REVIEW_VERDICTS_ACT, findingIdsForCard, judgeableFindingIds, mayScoreReviewVerdicts, mergesOf, reviewVerdictsRequest, writeReviewVerdicts } from './reviewVerdicts';
 import { RUN_CREDITS_CARD_ACT, validateCreditsCardRunRequest } from '../shared/creditsCardRun';
 import { RosterStore } from './roster';
 import { lastRosterRow, unarchivedRosterRow } from './rosterRestore';
@@ -58,6 +58,7 @@ import { isNextPriority } from '../shared/taskPriority';
 import { isTier } from '../shared/modelTiers';
 import { join, resolve } from 'node:path';
 import { mainCheckoutOf } from './worktreeCloseout';
+import { harmFieldsOf } from '../shared/campCardBar';
 import { proposalCreateFields } from './proposalWhen';
 import { reviewerSeatIdsOf } from '../shared/reviewReport';
 import { REVIEW_CARD_TERMINAL, clearReviewerStampFor } from '../shared/reviewWait';
@@ -68,6 +69,7 @@ import { unityWaitingCardIds } from './unityBroker';
 import { MAX_CAMP_SUITE_RETRIES, UNPARSEABLE, isAwaitedReceiptId, sentNotesAppend, stamp, type HiveMessage, type HiveTask, type TaskEditOutcome } from './hiveTypes';
 import type { HiveManager } from './hive';
 import { verdictsLanded } from './verdictsReady';
+import { settleOwedVerdicts } from './owedVerdicts';
 import { pruneDoneCardBranches } from './mergedBranchPrune';
 
 
@@ -182,7 +184,7 @@ export function withProposalShelving(this: HiveManager, act: TaskAct, body: unkn
   const made = proposalCreateFields(root, named.trim());
   if (!made.ok) return { body, error: made.error };
   if (made.when === 'backlog') return { body, error: BACKLOG_PROPOSAL_REFUSAL };
-  return { body: { ...(body as Record<string, unknown>), ...made.fields } };
+  return { body: { ...(body as Record<string, unknown>), ...made.fields, ...harmFieldsOf(body) } };
 }
 
 
@@ -864,7 +866,7 @@ export function applyVisualVerdictMessage(this: HiveManager, sender: string, bod
 
 export function applyReviewVerdictsMessage(this: HiveManager, sender: string, body: unknown, receiptId?: unknown): void {
   const root = this.root() ?? null;
-  const check = reviewVerdictsRequest(body, scorecardFindingIds(root ?? undefined, this.store));
+  const check = reviewVerdictsRequest(body, judgeableFindingIds(root ?? undefined, this.readLedger() ?? [], this.store));
   let error: string | undefined = check.ok ? undefined : check.error;
   // Card 2441: merge-review verdicts are the reviewer's to set once the floor has one.
   const seats = reviewerSeatIdsOf(this.registry().agents as never);
@@ -887,7 +889,7 @@ export function applyReviewVerdictsMessage(this: HiveManager, sender: string, bo
 
 
 
-/** Patches each card owning a verdict's finding with the reviewer's verdicts for it (merged with the same reviewer's earlier ones). */
+/** Patches each card owning a verdict's finding with the reviewer's verdicts for it (merged with the ones a reviewer recorded earlier). */
 export function recordVerdictsOnOwningCards(this: HiveManager, root: string, by: string, verdicts: Record<string, unknown>): void {
   const cards = ((this.tasks() as { tasks?: HiveTask[] }).tasks ?? []);
   for (const card of cards) {
@@ -895,7 +897,7 @@ export function recordVerdictsOnOwningCards(this: HiveManager, root: string, by:
     const owned = findingIdsForCard(root, card as unknown as Record<string, unknown>, this.store).filter((id) => Object.prototype.hasOwnProperty.call(verdicts, id));
     if (!owned.length) continue;
     const prior = (card as { reviewVerdicts?: unknown }).reviewVerdicts;
-    const kept = card.reviewVerdictsBy === by && prior && typeof prior === 'object' && !Array.isArray(prior) ? prior as Record<string, unknown> : {};
+    const kept = reviewerSeatIdsOf(this.registry().agents as never).includes(String(card.reviewVerdictsBy)) && prior && typeof prior === 'object' && !Array.isArray(prior) ? prior as Record<string, unknown> : {};
     const mine = Object.fromEntries(owned.map((id) => [id, verdicts[id]]));
     this.patchTask(card.id, { reviewVerdicts: { ...kept, ...mine }, reviewVerdictsBy: by } as Partial<HiveTask>);
   }
@@ -1536,6 +1538,7 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
   if (ok && patch.humanQA && before.status !== 'done' && !patch.supersededBy) this.mailDismissedAsks(before, card);
   // Card 799: the last owed merge-review verdict landing closes the card in the harness or tells the Boss once.
   if (ok && (patch as Record<string, unknown>).reviewVerdicts !== undefined) verdictsLanded.call(this, id);
+  if (ok && ((patch as Record<string, unknown>).reviewVerdicts !== undefined || (before.status !== 'done' && saved[index].status === 'done'))) settleOwedVerdicts.call(this, id);
   if (ok && opts.actor && this.freezeInterruptHook) {
     const reg = this.registry();
     const canFreeze = opts.actor === 'lime' || opts.actor === reg.godId || !!reg.agents[opts.actor]?.isGod;

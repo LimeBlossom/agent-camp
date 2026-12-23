@@ -33,6 +33,12 @@ import { inReview } from './mergeNote';
 import { isWebBuild, webLibraryStore, webLibraryHolder, heldWebLibrary, settleWebLibrary, swapInWebLibrary } from './webLibrary';
 import { realAssetSource, makeMountPoints, removeMountPoints, gitignoredAssetMounts, orphanMetaReason, withIgnoredOrphanFolders, mirrorEmptyFolders, type GitignoredAssets, type AssetMount } from './unityAssetMounts';
 export * from './unityAssetMounts';
+import { bwrapArgv, earlyoomJournalArgs, earlyoomKillLine, earlyoomReason, parseDisplayLine, playerPrefsDir, unityCommand, unityEnv, unityLogProblem, unityUserDirs, UNITY_TESTS_FAILED_EXIT } from './unityLaunch';
+export * from './unityLaunch';
+import { DeferLog } from './unityDeferLog';
+import { GateHold } from './unityGateHold';
+import { RunHistory, FIRST_REFRESH_END_MARKER, type HistoryLimitSettings, type LimitClock } from './unityHistory';
+import { HeavyRuns, type UnityProcessSeen } from './unityHeavy';
 
 /** The disk and signal boundary of the broker: every fs read/write and liveness probe goes through here. Real by default; tests swap in an in-memory fake with setBrokerOs. */
 export type BrokerDisk = Pick<typeof nodeFs, 'copyFileSync' | 'existsSync' | 'mkdirSync' | 'readFileSync' | 'readdirSync' | 'realpathSync' | 'renameSync' | 'statSync' | 'lstatSync' | 'writeFileSync' | 'unlinkSync' | 'openSync' | 'closeSync' | 'accessSync' | 'readSync'>;
@@ -375,51 +381,6 @@ export function testFailureReason(args: string[] | undefined, resultsDir: string
 
 /** The end of unity.log that the cause classifier reads: the fatal lines are near the end. */
 const UNITY_LOG_TAIL_BYTES = 512 * 1024;
-/** How many distinct compile errors a failure reason names. */
-const COMPILE_ERRORS_NAMED = 3;
-const COMPILE_ERROR = /^(\S[^\r\n(]*\.cs)\((\d+),(\d+)\): error (CS\d{4}): (.*)$/gm;
-
-export interface UnityLogProblem { reason: string; environment: boolean }
-
-/** Unity's exit code when its test run finished with failing tests. Such a log belongs to the
- *  tests, so an early line in it is not the cause of the failure. */
-const UNITY_TESTS_FAILED_EXIT = 2;
-/** A package resolve that Unity reports as fatal: the header, then one line per package. */
-const PACKAGE_RESOLVE_HEADER = /An error occurred while resolving packages|Failed to resolve packages/;
-const PACKAGE_UNREACHABLE = /^\s*([a-z][\w-]*(?:\.[\w-]+)+)(?: \(dependency\))?: Cannot connect to '([^']+)' \(error code: ([A-Z0-9_]+)\)/m;
-
-/** The first fatal cause in a Unity log as one line, or null. Compile errors come first, since
- *  a run that compiled resolved its packages. Then the package cache is not writable, the
- *  package registry is out of reach, no licence. The cache and registry causes are sandbox
- *  causes (environment); a retry cannot pass them. "Network is unreachable" is not a cause on
- *  its own: Unity logs it on runs that succeed. A run that exited with failing tests is never
- *  classified, since its log's early lines are not its failure. */
-export function unityLogProblem(log: string, exitCode: number | null = null): UnityLogProblem | null {
-  if (exitCode === UNITY_TESTS_FAILED_EXIT) return null;
-  const errors = new Map<string, string>();
-  for (const m of log.matchAll(COMPILE_ERROR)) {
-    if (m[1].startsWith('Library/PackageCache/')) continue; // editor-only package noise; the run still passes with it
-    const key = `${m[1]}:${m[2]} error ${m[4]}`;
-    if (!errors.has(key)) errors.set(key, `${key}: ${m[5]}`);
-  }
-  if (errors.size > 0) {
-    const named = [...errors.values()].slice(0, COMPILE_ERRORS_NAMED);
-    return { environment: false, reason: `compile errors: ${errors.size} total; first: ${named.join('; ')}` };
-  }
-  // A package resolve that hits a read-only file system on Unity's package database (a upm folder, under ~/.cache/Unity or elsewhere) is the sandbox cache.
-  const cache = /Cache is unavailable: cannot write to cache directory \[([^\]]+)\]|EROFS: read-only file system, access '([^']*\/\.cache\/Unity\/[^']*)'|Failed to resolve packages: EROFS[^\n]*?\baccess '?([^\s']*\/upm\/[^\s']*)/.exec(log);
-  if (cache) {
-    return { environment: true, reason: `package cache not writable: ${cache[1] ?? cache[2] ?? cache[3]}; packages cannot resolve in the sandbox` };
-  }
-  const registry = PACKAGE_RESOLVE_HEADER.test(log) ? PACKAGE_UNREACHABLE.exec(log) : null;
-  if (registry) {
-    return { environment: true, reason: `package registry unreachable: cannot connect to ${registry[2]} (${registry[3]}) while resolving ${registry[1]}; the sandbox has no network, so packages must come from the package cache` };
-  }
-  if (/No valid (?:Unity )?(?:Editor )?licen[sc]e/i.test(log)) {
-    return { environment: false, reason: 'licence failure: Unity found no valid licence for this run' };
-  }
-  return null;
-}
 
 /** The last UNITY_LOG_TAIL_BYTES of a log, whole lines only, or '' when it cannot be read. */
 export function readLogTail(path: string): string {
@@ -444,27 +405,6 @@ export function readLogTail(path: string): string {
     }
     return text;
   } catch { return ''; }
-}
-
-const EARLYOOM_KILL = /earlyoom.*sending SIG(?:TERM|KILL) to process \d+ uid \d+ "Unity/;
-
-/** The earlyoom journal line that killed a Unity run, or null. The victim is matched by the
- *  run's time window (the caller passes only journal text since the run started) and the
- *  process name "Unity", never by pid: Unity's pid lives inside bwrap's pid namespace and
- *  does not match the host pid earlyoom logs. */
-export function earlyoomKillLine(journal: string): string | null {
-  return journal.split('\n').find((l) => EARLYOOM_KILL.test(l))?.trim() ?? null;
-}
-
-/** journalctl args that list earlyoom kill lines since the epoch-ms. "earlyoom" is the
- *  SYSLOG_IDENTIFIER, so it is selected with -t; --grep only sees the MESSAGE field. */
-export function earlyoomJournalArgs(sinceMs: number): string[] {
-  return ['--since', `@${Math.floor(sinceMs / 1000)}`, '--no-pager', '-o', 'short-iso', '-t', 'earlyoom', '--grep', 'sending SIG'];
-}
-
-/** The earlyoom kill reason, quoting the journal line. */
-export function earlyoomReason(line: string): string {
-  return `killed by earlyoom (low memory), not a test failure; retry when memory is free. Journal: ${line}`;
 }
 
 /** The request's env, refusing keys that could steer the loader, the sandbox, Unity's own
@@ -496,8 +436,8 @@ export function isUnityComm(comm: string): boolean {
 }
 
 /** Running Unity editors, direct or Hub-launched, and the real -projectPath each was given. */
-export function listUnityProcesses(procRoot = '/proc'): Array<{ pid: number; projectPath?: string }> {
-  const out: Array<{ pid: number; projectPath?: string }> = [];
+export function listUnityProcesses(procRoot = '/proc'): UnityProcessSeen[] {
+  const out: UnityProcessSeen[] = [];
   let entries: string[] = [];
   try { entries = disk.readdirSync(procRoot); } catch { return out; }
   for (const e of entries) {
@@ -510,7 +450,8 @@ export function listUnityProcesses(procRoot = '/proc'): Array<{ pid: number; pro
       if (argv.some((a) => a.startsWith('AssetImportWorker'))) continue;
       let projectPath = i >= 0 ? argv[i + 1] : undefined;
       if (projectPath) { try { projectPath = disk.realpathSync(projectPath); } catch { /* keep as given */ } }
-      out.push({ pid: Number(e), projectPath });
+      const runs = argv.some((a) => a === '-executeMethod' || a === '-testPlatform');
+      out.push({ pid: Number(e), projectPath, ...(runs ? { argv } : {}) });
     } catch { /* process exited mid-scan */ }
   }
   return out;
@@ -573,7 +514,9 @@ export const LOAD_SCAN_MAX_READ_BYTES = 8 * 1024 * 1024;
 export function runScanKey(id: string, startedMs: number): string { return `${id}@${startedMs}`; }
 
 /** Forget a log's scan state (the run ended). */
-export function dropLoadScan(logPath: string): void { loadScan.delete(logPath); }
+export function dropLoadScan(logPath: string): void {
+  for (const marker of [PROJECT_LOADED_MARKER, FIRST_REFRESH_END_MARKER]) loadScan.delete(`${logPath}\n${marker}`);
+}
 
 function readRange(logPath: string, start: number, len: number): Buffer {
   const buf = Buffer.alloc(len);
@@ -589,23 +532,24 @@ function readRange(logPath: string, start: number, len: number): Buffer {
   return buf.subarray(0, got);
 }
 
-/** True once unity.log shows the project finished loading (the tests can start). Reads only what was appended since the last call, at most LOAD_SCAN_MAX_READ_BYTES. */
-export function projectLoadFinished(logPath: string, runKey = ''): boolean {
-  let seen = loadScan.get(logPath);
+/** True once unity.log shows the marker, by default that the project finished loading (the tests can start). Reads only what was appended since the last call, at most LOAD_SCAN_MAX_READ_BYTES. */
+export function projectLoadFinished(logPath: string, runKey = '', marker = PROJECT_LOADED_MARKER): boolean {
+  const scanned = `${logPath}\n${marker}`;
+  let seen = loadScan.get(scanned);
   if (!seen || seen.runKey !== runKey) seen = { runKey, offset: 0, done: false };
   try {
     const size = disk.statSync(logPath).size;
     if (size < seen.offset) seen.offset = 0; // shrank under the same run: rescan from the start
     if (!seen.done) {
       // Back up one marker length so a marker split across two reads is still found.
-      const start = Math.max(0, seen.offset - PROJECT_LOADED_MARKER.length);
+      const start = Math.max(0, seen.offset - marker.length);
       const end = Math.min(size, start + LOAD_SCAN_MAX_READ_BYTES);
       if (end > start) {
-        seen.done = readRange(logPath, start, end - start).toString('utf8').includes(PROJECT_LOADED_MARKER);
+        seen.done = readRange(logPath, start, end - start).toString('utf8').includes(marker);
         seen.offset = end;
       }
     }
-    loadScan.set(logPath, seen);
+    loadScan.set(scanned, seen);
     if (loadScan.size > LOAD_SCAN_CAP) loadScan.delete(loadScan.keys().next().value as string);
     return seen.done;
   } catch { return false; }
@@ -900,73 +844,6 @@ export function clearSandboxPidFiles(projectReal: string): string[] {
   return removed;
 }
 
-/** Where Unity on Linux keeps this project's PlayerPrefs (editor and player alike):
- *  ~/.config/unity3d/<companyName>/<productName>, from ProjectSettings.asset. Every clone
- *  of a game shares it, so concurrent runs would read and overwrite each other's settings. */
-export function playerPrefsDir(home: string, projectSettingsText: string): string | null {
-  const field = (k: string): string | null => {
-    const m = new RegExp(`^\\s*${k}:\\s*(.+?)\\s*$`, 'm').exec(projectSettingsText);
-    const v = m?.[1]?.replace(/^['"]|['"]$/g, '').trim();
-    return v && !/[/\\]|^\.\.?$/.test(v) ? v : null;
-  };
-  const company = field('companyName');
-  const product = field('productName');
-  return company && product ? join(home, '.config', 'unity3d', company, product) : null;
-}
-
-/** Unity's per-user folders that must stay writable inside the sandbox. ~/.cache/Unity is the
- *  package manager's cache (UPM): read-only there, a run cannot resolve its packages. */
-export function unityUserDirs(home: string, narrowCache: boolean): string[] {
-  return [
-    join(home, '.config', 'unity3d'),
-    join(home, '.local', 'share', 'unity3d'),
-    narrowCache ? join(home, '.cache', 'unity3d') : join(home, '.cache'),
-    ...(narrowCache ? [join(home, '.cache', 'Unity')] : [])
-  ];
-}
-
-
-/** The bwrap argv: the whole filesystem read-only, the GPU nodes and X socket passed in,
- *  and only the project, the results folder and Unity's user dirs writable. */
-export function bwrapArgv(o: {
-  project: string;
-  resultsDir: string;
-  userDirs: string[];
-  gpuNodes: string[];
-  /** The private display's socket, /tmp/.X11-unix/X<n>; never the whole directory. */
-  x11Socket: string | null;
-  /** A network namespace of its own, so :0's abstract socket (@/tmp/.X11-unix/X0) is out of reach. */
-  unshareNet: boolean;
-  /** Sound-server sockets to cover. A read-only bind still lets Unity connect to them,
-   *  so the game's music would play on the user's speakers. */
-  audioSockets?: string[];
-  /** Sound-server socket folders (PulseAudio's) to cover with an empty tmpfs. */
-  audioDirs?: string[];
-  /** Folders laid over a user-dir path for this run only, after the user dirs are bound. */
-  overlays?: Array<{ src: string; dst: string; ro?: boolean }>;
-  command: string[];
-}): string[] {
-  return [
-    '--ro-bind', '/', '/',
-    '--dev', '/dev',
-    ...o.gpuNodes.flatMap((d) => ['--dev-bind', d, d]),
-    '--proc', '/proc',
-    '--tmpfs', '/tmp',
-    '--setenv', 'TMPDIR', '/tmp',
-    ...(o.audioDirs ?? []).flatMap((d) => ['--tmpfs', d]),
-    ...(o.audioSockets ?? []).flatMap((s) => ['--ro-bind', '/dev/null', s]),
-    ...(o.x11Socket ? ['--bind', o.x11Socket, o.x11Socket] : []),
-    '--bind', o.project, o.project,
-    '--bind', o.resultsDir, o.resultsDir,
-    ...o.userDirs.flatMap((d) => ['--bind', d, d]),
-    ...(o.overlays ?? []).flatMap((m) => [m.ro ? '--ro-bind' : '--bind', m.src, m.dst]),
-    '--unshare-pid',
-    ...(o.unshareNet ? ['--unshare-net'] : []),
-    // No --die-with-parent: a run outlives a Camp restart and the next broker adopts it (card 2417).
-    '--',
-    ...o.command
-  ];
-}
 
 /** The user's PipeWire and PulseAudio sockets under XDG_RUNTIME_DIR, so bwrapArgv can cover
  *  them. Only paths that exist are returned: bwrap fails on a mount target that is missing. */
@@ -975,52 +852,6 @@ export function audioMounts(runtimeDir: string | undefined): { audioSockets: str
   const audioSockets = ['pipewire-0', 'pipewire-0-manager'].map((n) => join(runtimeDir, n)).filter((s) => disk.existsSync(s));
   const audioDirs = [join(runtimeDir, 'pulse')].filter((d) => disk.existsSync(d));
   return { audioSockets, audioDirs };
-}
-
-/** The Unity argv the harness always builds. -force-vulkan is not optional: on a private
- *  display GL falls back to llvmpipe, Vulkan reaches the real GPU. */
-export function unityCommand(editor: string, project: string, logPath: string, method: string | undefined, extra: string[]): string[] {
-  return [
-    editor,
-    '-batchmode',
-    '-force-vulkan',
-    '-projectPath', project,
-    '-logFile', logPath,
-    ...(method ? ['-executeMethod', method] : []),
-    ...extra
-  ];
-}
-
-/** Unity's environment: the harness env, the request's env, then the private display. The
- *  user's X cookie and any Wayland socket are dropped so only display :n is offered. */
-export function unityEnv(base: NodeJS.ProcessEnv, requested: Record<string, string>, display: number, outDir: string): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(base)) if (typeof v === 'string') env[k] = v;
-  Object.assign(env, requested);
-  delete env.XAUTHORITY;
-  delete env.WAYLAND_DISPLAY;
-  // Belt and braces with the covered sockets: point both sound clients at nothing.
-  env.PULSE_SERVER = 'unix:/nonexistent';
-  env.PIPEWIRE_REMOTE = '/nonexistent';
-  env.DISPLAY = `:${display}`;
-  env.MD_UNITY_OUT = outDir;
-  // Games that honour this flag send no telemetry while this is set; a request cannot unset it.
-  env.LBS_NO_TELEMETRY = '1';
-  return env;
-}
-
-/** The helper's first line: "DISPLAY <n> <server pid>" or "ERROR <reason>". Display 0 is
- *  refused even if a server reported it: that is the user's screen. */
-export function parseDisplayLine(line: string): { ok: true; display: number; serverPid: number } | { ok: false; reason: string } {
-  const t = line.trim();
-  const m = /^DISPLAY (\d+) (\d+)$/.exec(t);
-  if (m) {
-    const display = Number(m[1]);
-    if (display === 0) return { ok: false, reason: 'the private display came up as :0' };
-    return { ok: true, display, serverPid: Number(m[2]) };
-  }
-  if (t.startsWith('ERROR ')) return { ok: false, reason: t.slice(6) };
-  return { ok: false, reason: t ? `unexpected output from the display helper: ${t.slice(0, 200)}` : 'the display helper exited without starting a display' };
 }
 
 /** First executable file named <name> on PATH. */
@@ -1243,6 +1074,11 @@ export interface BrokerDeps {
   maxConcurrent?(): number | undefined;
   /** Seconds between one agent's run starts; read at each request. Unset = the default. */
   agentCooldownSec?(): number | undefined;
+  /** Regexes naming player builds and bakes; read at each request. Unset = UNITY_HEAVY_PATTERNS_DEFAULT. */
+  heavyMethods?(): unknown;
+  historyLimit?(): HistoryLimitSettings;
+  /** Seconds a slot freed by a gate run is kept from agents for the gate's next request; 0 disables. Unset = UNITY_GATE_HOLD_DEFAULT_SEC. */
+  gateHoldSec?(): number | undefined;
   /** Unity editors on the machine; defaults to a /proc scan. */
   unityProcesses?(): Array<{ pid: number; projectPath?: string }>;
   /** System journal text since the epoch-ms; the app runs journalctl. Unset = no earlyoom check. */
@@ -1289,8 +1125,8 @@ export interface BrokerDeps {
   scopeRetryDelaysMs?: number[];
 }
 
-/** Lime 11-21: his own editor plus 2 agent runs, inside Unity Personal's 3 instances. */
-export const UNITY_MAX_CONCURRENT_DEFAULT = 2;
+/** Lime 12-22: three agent runs. UNITY_MACHINE_INSTANCE_LIMIT still counts his editor, so two start while it is open. */
+export const UNITY_MAX_CONCURRENT_DEFAULT = 3;
 export const UNITY_AGENT_COOLDOWN_DEFAULT_SEC = 300;
 export const UNITY_MACHINE_INSTANCE_LIMIT = 3;
 /** One agent editor is ~5 GB; below this a new start risks swap thrash. */
@@ -1331,6 +1167,9 @@ function defaultSetScopeProperties(unit: string, props: string[]): Promise<void>
   });
 }
 
+const requestId = (filePath: string): string =>
+  basename(filePath).replace(/\.json$/i, '').replace(/[^A-Za-z0-9._-]/g, '-').replace(/^\.+/, '') || 'request';
+
 export class UnityBroker {
   /** Real project path → the run holding it. One broker run per project. */
   private readonly running = new Map<string, string>();
@@ -1340,6 +1179,10 @@ export class UnityBroker {
   private readonly runInfo = new Map<string, { id: string; agentId: string; startedMs: number; timeoutSec: number }>();
   /** Stops the spawned Unity of a project's run in flight, by project path. */
   private readonly runCancels = new Map<string, () => void>();
+  private readonly defers = new DeferLog((row) => this.deps.log(row));
+  private readonly heavy = new HeavyRuns(() => this.deps.heavyMethods?.());
+  private readonly gateHold = new GateHold(() => this.deps.gateHoldSec?.(), () => this.now());
+  private readonly history = new RunHistory(() => this.deps.hiveRoot(), () => disk, () => this.deps.historyLimit?.());
   private ticking = false;
   private recovered = false;
   /** Runs left by the Camp before a restart, keyed agent/req; checked on every tick until Unity exits. */
@@ -1406,6 +1249,13 @@ export class UnityBroker {
         this.finishUnrecordedOrphans(root, orphaned);
       }
       this.checkAdopted();
+      // System runs (the merge gate) first: agents share its slots and asset source, and scanned first they took every freed slot.
+      const preflightQueue = join(root, 'unity-preflight', 'requests');
+      let pfFiles: string[] = [];
+      try { pfFiles = disk.readdirSync(preflightQueue).filter((f) => f.endsWith('.json')).sort(); } catch { /* no preflight queue yet */ }
+      for (const f of pfFiles) {
+        this.handlePreflight(join(preflightQueue, f)).catch((e) => console.error('[unity] preflight request failed:', e));
+      }
       for (const id of ids) {
         const queue = join(agentsDir, id, 'unity-requests');
         let files: string[] = [];
@@ -1413,12 +1263,6 @@ export class UnityBroker {
         for (const f of files) {
           this.handle(id, join(queue, f)).catch((e) => console.error('[unity] request failed:', e));
         }
-      }
-      const preflightQueue = join(root, 'unity-preflight', 'requests');
-      let pfFiles: string[] = [];
-      try { pfFiles = disk.readdirSync(preflightQueue).filter((f) => f.endsWith('.json')).sort(); } catch { /* no preflight queue yet */ }
-      for (const f of pfFiles) {
-        this.handlePreflight(join(preflightQueue, f)).catch((e) => console.error('[unity] preflight request failed:', e));
       }
     } finally {
       this.ticking = false;
@@ -1442,10 +1286,14 @@ export class UnityBroker {
   /** Validates, runs and reports one request file. Everything up to claiming the file runs
    *  synchronously, so a concurrent tick can never pick the same file twice. */
   handle(agentId: string, filePath: string): Promise<HandleOutcome> {
+    return this.defers.watch({ agentId }, filePath, requestId(filePath), this.take(agentId, filePath));
+  }
+
+  private take(agentId: string, filePath: string): Promise<HandleOutcome> {
     const root = this.deps.hiveRoot();
     if (!root) return Promise.resolve({ status: 'deferred', reason: 'hive disabled' });
     const agentDir = join(root, 'agents', agentId);
-    const reqId = (basename(filePath).replace(/\.json$/i, '').replace(/[^A-Za-z0-9._-]/g, '-').replace(/^\.+/, '')) || 'request';
+    const reqId = requestId(filePath);
     const reject = (reason: string): Promise<HandleOutcome> =>
       Promise.resolve(this.finish(agentId, reqId, filePath, null, agentDir, { ok: false, exitCode: null, reason, durationSec: 0, logPath: null, outputs: [] }));
 
@@ -1509,7 +1357,7 @@ export class UnityBroker {
     }
     // Before the asset scans below: each lists every tracked .meta of the project and blocks this process, which
     // also carries every agent terminal's keystrokes.
-    const waiting = this.slotBusyReason(agentId) ?? this.stillWaiting(filePath);
+    const waiting = this.slotBusyReason(agentId) ?? this.heavyBusyReason(req.executeMethod, req.args) ?? this.stillWaiting(filePath);
     if (waiting) return Promise.resolve(this.deferWithNotice(agentId, reqId, filePath, waiting));
     const assets = withIgnoredOrphanFolders(project.value, this.deps.gitignoredAssets?.(project.value) ?? null);
     mirrorEmptyFolders(project.value, assets);
@@ -1558,6 +1406,7 @@ export class UnityBroker {
       return Promise.resolve({ status: 'deferred', reason: `could not claim the request (${String(e)})` });
     }
     this.running.set(project.value, `${agentId}/${reqId}`);
+    this.heavy.note(`${agentId}/${reqId}`, req.executeMethod, req.args);
     if (assetSource) this.runningAssetSources.set(assetSource, `${agentId}/${reqId}`);
     this.lastStart.set(agentId, this.now());
     this.deferNotified.delete(filePath);
@@ -1569,6 +1418,7 @@ export class UnityBroker {
     // later request for it is deferred until the app restarts (a full disk did this).
     let swapped: string | null;
     const timeoutSec = clampTimeoutSec(req.timeoutSec);
+    const { kind, limit } = this.history.cap(project.value, method.value, args.value, timeoutSec, this.heavy.isHeavy(req.executeMethod, req.args));
     const startedMs = this.now();
     try {
       disk.mkdirSync(resultsDir, { recursive: true });
@@ -1614,7 +1464,7 @@ export class UnityBroker {
     this.runInfo.set(project.value, { id: `${agentId}/${reqId}`, agentId, startedMs, timeoutSec });
     const logPath = join(resultsDir, 'unity.log');
     const command = unityCommand(editor.value.editor, project.value, logPath, method.value, args.value);
-    this.deps.log({ kind: 'unity-run-start', agentId, reqId, project: project.value, unity: editor.value.version, executeMethod: method.value ?? null, timeoutSec });
+    this.deps.log({ kind: 'unity-run-start', agentId, reqId, project: project.value, unity: editor.value.version, executeMethod: method.value ?? null, timeoutSec, historyLimitSec: limit?.sec });
     clearSandboxPidFiles(project.value);
     const seeding = (async () => { try {
       // The worktree's own main checkout first, then the configured gitignored-assets source; seeding never overwrites, so a later source only fills gaps.
@@ -1630,7 +1480,7 @@ export class UnityBroker {
         runStartMs = this.now();
         updateRunOwner(resultsDir, { startedMs: runStartMs });
         this.runInfo.set(project.value, { id: `${agentId}/${reqId}`, agentId, startedMs: runStartMs, timeoutSec });
-        return this.run(bwrap, project.value, resultsDir, command, env.value, timeoutSec, assetMounts);
+        return this.run(bwrap, project.value, resultsDir, command, env.value, timeoutSec, assetMounts, limit);
       })
       .then(async (r) => {
         let problem = r.ok ? testRunProblem(args.value, resultsDir) : null;
@@ -1652,6 +1502,8 @@ export class UnityBroker {
             problem = testFailureReason(args.value, resultsDir);
           }
         }
+        if (limit?.fired && r.reason?.startsWith('timed out')) r.reason += limit.note;
+        if (r.ok && !problem && !r.reason) this.history.record(kind, r.durationSec);
         return this.finish(agentId, reqId, claimed, resultsDir, agentDir,
           { ...r, ...(problem ? { ok: false, reason: problem } : {}), ...(environment ? { environment } : {}), logPath, outputs: [] });
       })
@@ -1670,11 +1522,15 @@ export class UnityBroker {
   /** Validates, runs and reports one system preflight request from <hiveRoot>/unity-preflight/requests.
    *  Respects the run cap, project lock, memory gate, and unity-hold without per-agent cooldown or inbox mail. */
   handlePreflight(filePath: string): Promise<HandleOutcome> {
+    return this.defers.watch({ gate: 'unity-preflight' }, filePath, requestId(filePath), this.takePreflight(filePath));
+  }
+
+  private takePreflight(filePath: string): Promise<HandleOutcome> {
     const root = this.deps.hiveRoot();
     if (!root) return Promise.resolve({ status: 'deferred', reason: 'hive disabled' });
     const preflightDir = join(root, 'unity-preflight');
     const resultsBase = join(realHiveRoot(root), 'unity-preflight', 'results');
-    const reqId = (basename(filePath).replace(/\.json$/i, '').replace(/[^A-Za-z0-9._-]/g, '-').replace(/^\.+/, '')) || 'request';
+    const reqId = requestId(filePath);
     const reject = (reason: string): Promise<HandleOutcome> =>
       Promise.resolve(this.finishPreflight(reqId, filePath, null, preflightDir, { ok: false, exitCode: null, reason, durationSec: 0, logPath: null, outputs: [] }));
 
@@ -1705,7 +1561,7 @@ export class UnityBroker {
     if (this.running.has(projectReal)) {
       return Promise.resolve({ status: 'deferred', reason: `broker run ${this.running.get(projectReal)} holds ${projectReal}` });
     }
-    const waiting = this.machineSlotBusyReason() ?? this.stillWaiting(filePath); // before the scans, as in handle()
+    const waiting = this.machineSlotBusyReason() ?? this.heavyBusyReason(req.executeMethod, req.args) ?? this.stillWaiting(filePath); // before the scans, as in handle()
     if (waiting) return Promise.resolve({ status: 'deferred', reason: waiting });
     const assets = withIgnoredOrphanFolders(projectReal, this.deps.gitignoredAssets?.(projectReal) ?? null);
     mirrorEmptyFolders(projectReal, assets);
@@ -1738,6 +1594,7 @@ export class UnityBroker {
       return Promise.resolve({ status: 'deferred', reason: `could not claim the request (${String(e)})` });
     }
     this.running.set(projectReal, `unity-preflight/${reqId}`);
+    this.heavy.note(`unity-preflight/${reqId}`, req.executeMethod, req.args);
     if (assetSource) this.runningAssetSources.set(assetSource, `unity-preflight/${reqId}`);
     const releaseLocks = (): void => {
       this.running.delete(projectReal);
@@ -1780,6 +1637,7 @@ export class UnityBroker {
     this.runInfo.set(projectReal, { id: `unity-preflight/${reqId}`, agentId: 'unity-preflight', startedMs, timeoutSec });
     const logPath = join(resultsDir, 'unity.log');
     const command = unityCommand(editor.value.editor, projectReal, logPath, method.value, args.value);
+    this.gateHold.gateRunStarted();
     this.deps.log({ kind: 'unity-preflight-start', reqId, project: projectReal, unity: editor.value.version, executeMethod: method.value ?? null, timeoutSec });
     clearSandboxPidFiles(projectReal);
     return this.run(bwrap, projectReal, resultsDir, command, env.value, timeoutSec, assetMounts)
@@ -1792,6 +1650,7 @@ export class UnityBroker {
           const cause = unityLogProblem(tail, r.exitCode);
           if (cause) { problem = cause.reason; environment = cause.environment; }
         }
+        this.gateHold.gateRunEnded();
         return this.finishPreflight(reqId, claimed, resultsDir, preflightDir,
           { ...r, ...(problem ? { ok: false, reason: problem } : {}), ...(environment ? { environment } : {}), logPath, outputs: [] });
       })
@@ -1877,8 +1736,14 @@ export class UnityBroker {
   }
 
   private now(): number { return this.deps.now?.() ?? Date.now(); }
-  private unityProcesses(): Array<{ pid: number; projectPath?: string }> {
+  private unityProcesses(): UnityProcessSeen[] {
     return (this.deps.unityProcesses ?? listUnityProcesses)();
+  }
+
+  /** Why a player build or lightmap bake waits for another one, or null. */
+  private heavyBusyReason(method: unknown, args: unknown): string | null {
+    return this.heavy.busyReason(method, args, this.running.values(),
+      () => this.unityProcesses().filter((p) => !(p.projectPath && this.running.has(p.projectPath))));
   }
 
   /** Why no run may start for this agent yet, or null: its cooldown, the agent-run cap, or
@@ -1894,7 +1759,8 @@ export class UnityBroker {
         return `cooldown: ${agentId} started a Unity run ${ago}s ago; its next run may start in ${left}s`;
       }
     }
-    return this.machineSlotBusyReason();
+    return this.machineSlotBusyReason()
+      ?? this.gateHold.agentBusyReason(this.running.size, nonNegativeInt(this.deps.maxConcurrent?.(), UNITY_MAX_CONCURRENT_DEFAULT));
   }
 
   /** True when another agent or the preflight queue has a request file queued (claimed runs sit in .running/).
@@ -1989,7 +1855,7 @@ export class UnityBroker {
    *  falls back to the user's display. */
   private async run(
     bwrap: string, project: string, resultsDir: string, command: string[],
-    requestedEnv: Record<string, string>, timeoutSec: number, assetMounts: AssetMount[] = []
+    requestedEnv: Record<string, string>, timeoutSec: number, assetMounts: AssetMount[] = [], limit: LimitClock | null = null
   ): Promise<Omit<UnityResult, 'logPath' | 'outputs'>> {
     const display = await (this.deps.startDisplay ? this.deps.startDisplay() : this.defaultDisplay());
     if ('error' in display) {
@@ -1998,7 +1864,7 @@ export class UnityBroker {
     try {
       return await this.runOnDisplay(bwrap, project, resultsDir, command,
         unityEnv(process.env, requestedEnv, display.display, resultsDir), timeoutSec, display.socket, assetMounts,
-        (pgid) => display.watch?.(pgid, this.helperReapAtMs(resultsDir, timeoutSec), this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC));
+        (pgid) => display.watch?.(pgid, this.helperReapAtMs(resultsDir, timeoutSec), this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC), limit);
     } finally {
       await display.stop();
     }
@@ -2044,7 +1910,7 @@ export class UnityBroker {
   private runOnDisplay(
     bwrap: string, project: string, resultsDir: string, command: string[],
     env: Record<string, string>, timeoutSec: number, x11Socket: string, assetMounts: AssetMount[] = [],
-    onSpawn?: (pgid: number) => void
+    onSpawn?: (pgid: number) => void, limit?: LimitClock | null
   ): Promise<Omit<UnityResult, 'logPath' | 'outputs'>> {
     const home = this.deps.home ?? homedir();
     const userDirs = unityUserDirs(home, this.deps.narrowCache ?? true);
@@ -2098,14 +1964,19 @@ export class UnityBroker {
       });
       const stallWatch = io.setInterval(() => {
         if (timedOut || stalledMin !== null || hungMin !== null || cancelled) return;
-        const { minutes: min, loading } = effectiveStallMinutes(this.deps.stallMinutes?.(), command.includes('-runTests'), join(resultsDir, 'unity.log'), this.deps.loadStallMinutes?.(), runScanKey(this.runInfo.get(project)?.id ?? '', started));
-        const hung = hungMinutesFor(this.deps.hungAfterWorkMinutes?.());
-        const quiet = runQuietVerdict(resultsDir, project, started, this.deps.stallNow?.() ?? this.now(), hung, min);
-        if (quiet === 'hung') hungMin = hung;
-        else if (quiet === 'stall') {
-          stalledMin = min;
-          if (loading) stalledNote = loadStallNote(join(resultsDir, 'unity.log'));
-        } else return;
+        const unityLog = join(resultsDir, 'unity.log');
+        const scanKey = runScanKey(this.runInfo.get(project)?.id ?? '', started);
+        if (limit?.over(() => projectLoadFinished(unityLog, scanKey, FIRST_REFRESH_END_MARKER), this.now())) timedOut = true;
+        else {
+          const { minutes: min, loading } = effectiveStallMinutes(this.deps.stallMinutes?.(), command.includes('-runTests'), unityLog, this.deps.loadStallMinutes?.(), scanKey);
+          const hung = hungMinutesFor(this.deps.hungAfterWorkMinutes?.());
+          const quiet = runQuietVerdict(resultsDir, project, started, this.deps.stallNow?.() ?? this.now(), hung, min);
+          if (quiet === 'hung') hungMin = hung;
+          else if (quiet === 'stall') {
+            stalledMin = min;
+            if (loading) stalledNote = loadStallNote(unityLog);
+          } else return;
+        }
         killGroup('SIGTERM');
         hardKill = io.setTimeout(() => killGroup('SIGKILL'), (this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC) * 1000);
       }, this.deps.stallCheckMs?.() ?? 30_000);
@@ -2133,7 +2004,7 @@ export class UnityBroker {
           : hungClean ? hungCleanNote(hungMin as number)
           : hungMin !== null ? hungAfterWorkReason(hungMin)
           : stalledMin !== null ? `stalled: no progress (unity.log, console.log or Library) for ${stalledMin} minutes${stalledNote}; the process group was killed`
-          : timedOut ? `timed out after ${timeoutSec}s; the process group was killed`
+          : timedOut ? `timed out after ${limit?.fired ? limit.sec : timeoutSec}s; the process group was killed`
           : cancelled ? 'cancelled by its requester; the process group was killed'
           : code !== 0 ? (signal ? `Unity was killed by ${signal}` : `Unity exited with code ${code}; see unity.log`)
           : undefined;
@@ -2412,7 +2283,8 @@ export class UnityBroker {
       : join(agentDir, 'unity-requests', '.running', `${o.reqId}.json`);
     if (!disk.existsSync(requestPath)) return false;
     const id = `${o.agentId}/${o.reqId}`;
-    const req = readJsonOrNull(requestPath) as { args?: unknown } | null;
+    const req = readJsonOrNull(requestPath) as { args?: unknown; executeMethod?: unknown } | null;
+    this.heavy.note(id, req?.executeMethod, req?.args);
     const args = Array.isArray(req?.args) ? req.args.filter((a): a is string => typeof a === 'string') : undefined;
     const extra = extraOwner(readJsonOrNull(join(o.resultsDir, 'owner.json')));
     this.adopted.set(id, { ...o, ...run, ...extra, agentDir, requestPath, ...(args ? { args } : {}), stopping: null, hardKillAtMs: null });
@@ -2493,7 +2365,7 @@ export class UnityBroker {
       result = { ...adoptedExitResult(tail, run.args, run.resultsDir), durationSec };
     }
     const full = { ...result, adopted: true, logPath: disk.existsSync(logPath) ? logPath : null, outputs: [] };
-    if (run.agentId === 'unity-preflight') this.finishPreflight(run.reqId, run.requestPath, run.resultsDir, run.agentDir, full);
+    if (run.agentId === 'unity-preflight') { this.gateHold.gateRunEnded(); this.finishPreflight(run.reqId, run.requestPath, run.resultsDir, run.agentDir, full); }
     else this.finish(run.agentId, run.reqId, run.requestPath, run.resultsDir, run.agentDir, full);
   }
 

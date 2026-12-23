@@ -128,7 +128,8 @@ test('setCardPatchGate card-start-refused guarantees fresh-session close on idle
     openCards,
     cardStartRefusal,
     tasksOf: (l) => l,
-    restartPendingRefusal, restartPending: restartPendingOff
+    restartPendingRefusal, restartPending: restartPendingOff,
+    mergeOnlyOn: () => false
   };
   vm.createContext(ctx);
   vm.runInContext(ts.transpileModule(snippet, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);

@@ -63,9 +63,48 @@ export function agyFirstScreenError(first: AgyScreen | 'timeout' | 'exited'): st
   return `agy did not reach its prompt (${first})`;
 }
 
-/** Title-bar text for a gauge with no reading: only a signed-out agy is the user's to fix. */
-export function agyChipNotice(error: string | null): string | null {
-  return error === AGY_SIGNED_OUT_ERROR ? 'agy signed out' : null;
+/** The first screen that settles the probe. agy shows its signed-out text while a stored login is still loading,
+ *  so signed-out counts only once it has held for `settleMs`; ready and trust count at once. */
+export async function firstAgyScreen(
+  read: () => AgyScreen,
+  o: { startMs: number; settleMs: number; sleep: (ms: number) => Promise<void>; now: () => number; exited: () => boolean }
+): Promise<AgyScreen> {
+  const end = o.now() + o.startMs;
+  let kind: AgyScreen = 'unknown';
+  let signedOutAt: number | null = null;
+  while (o.now() < end && !o.exited()) {
+    kind = read();
+    if (kind === 'ready' || kind === 'trust') return kind;
+    if (kind !== 'signed-out') signedOutAt = null;
+    else if (signedOutAt === null) signedOutAt = o.now();
+    else if (o.now() - signedOutAt >= o.settleMs) return kind;
+    await o.sleep(200);
+  }
+  return kind;
+}
+
+/** Failures past agy's prompt. agy only gets there signed in, so these end a signed-out state. */
+export const AGY_NO_QUOTA_MENU_ERROR = 'the /quota menu entry did not appear';
+export const AGY_NO_POOLS_ERROR = 'the quota panel did not show both pools';
+
+/** Whether agy counts as signed out after a probe. A probe that never reached a screen it knows says
+ *  nothing about the login, so the earlier answer stands. */
+export function agySignedOutAfter(before: boolean, error: string | null): boolean {
+  if (error === AGY_SIGNED_OUT_ERROR) return true;
+  if (error === null || error === AGY_NO_QUOTA_MENU_ERROR || error === AGY_NO_POOLS_ERROR) return false;
+  return before;
+}
+
+export const AGY_SIGNED_OUT_NOTICE = 'agy signed out';
+export const AGY_NO_READING_NOTICE = 'agy no reading';
+
+/** Chip tooltip when no probe has read agy yet. */
+export const AGY_NO_READING_TIP = 'Camp has not been able to read agy yet. Click to open a terminal running agy and check its login there; Camp checks again when it closes.';
+
+/** Title-bar text that replaces the quota numbers, or null to show them (or nothing before the first probe ends). */
+export function agyChipNotice(g: { quota: AgyQuota | null; error: string | null; signedOut: boolean }): string | null {
+  if (g.signedOut) return AGY_SIGNED_OUT_NOTICE;
+  return g.error !== null && !g.quota ? AGY_NO_READING_NOTICE : null;
 }
 
 export function classifyAgyScreen(text: string): AgyScreen {

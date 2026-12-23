@@ -42,10 +42,26 @@ const runTmp = os.tmpdir();
 const fileRoot = fileTag ? fs.mkdtempSync(path.join(runTmp, 'file-')) : null;
 if (fileRoot) process.env.TMPDIR = fileRoot;
 
+// The merge-eval child finishes its rebase after its parent is gone, and it has no preload to record its scratch
+// folder. Renaming that folder away below would strand it, so wait while its live owner still has it.
+const REBASE_SCRATCH = /^camp-tmp-rebase-(\d+)\./;
+const running = (pid) => {
+  try { return !/^\d+ \(.*\) Z/s.test(fs.readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return false; }
+};
+const awaitRebases = (root) => {
+  const busy = () => fs.readdirSync(root).some((name) => {
+    const pid = Number(REBASE_SCRATCH.exec(name)?.[1]);
+    return pid && pid !== process.pid && !made.has(path.join(root, name)) && running(pid);
+  });
+  // Required only here: fixtures copy this preload on its own.
+  if (busy()) require('./wait.cjs').untilSync(() => !busy());
+};
+
 process.on('exit', () => {
   // Anything made in the file root without mkdtemp (a plain mkdir under os.tmpdir()) is a leak: hand it to the run's folder so the leak check sees it.
   if (fileRoot) {
     try {
+      awaitRebases(fileRoot);
       for (const name of fs.readdirSync(fileRoot)) {
         const abs = path.join(fileRoot, name);
         if (made.has(abs)) continue;

@@ -131,7 +131,7 @@ function floor(t, branches, opts = {}) {
         wake();
         if (o.onResult) o.onResult(evidence);
         if (o.wait === false) return undefined;
-        return hive.suiteLandingWait(full, { gtLane, repo, target: 'master', branch: b, cardId, head: plan.candidate });
+        return hive.suiteLandingWait(full, { gtLane, repo, target: 'master', branch: b, cardId, evidence });
       }, undefined, { cardId, full, ...(o.replay ? { replay: true } : {}) }, undefined, o.onGateFailure);
       return full;
     },

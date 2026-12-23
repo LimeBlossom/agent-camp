@@ -24,12 +24,17 @@ type Card = {
   id?: string; status?: string; verifying?: unknown; approveAction?: unknown; approvalRequired?: unknown; bossTriage?: unknown;
   priority?: unknown; dependsOn?: unknown;
   review?: { head?: string; requestedAt?: string; by?: string; stage?: string; reviewCard?: string; round?: number };
-  reviewOf?: unknown; humanQA?: unknown; reviewPassed?: unknown; reviewReport?: unknown;
+  reviewOf?: unknown; humanQA?: unknown; reviewPassed?: unknown; reviewReport?: unknown; owedVerdictsFor?: unknown; assignee?: unknown;
 };
 type Job = { cardId?: string; branch?: string; gtRepo?: string; passedOver?: number };
 
 /** A review card in one of these statuses will never review again. */
 export const REVIEW_CARD_TERMINAL: ReadonlySet<string> = new Set(['done', 'failed', 'declined', 'cancelled', 'reassigned']);
+
+/** The open card collecting the merge-review verdicts that `cardId` owes, or undefined. */
+export function owedVerdictsCardOf<T extends { status?: unknown; owedVerdictsFor?: unknown }>(ledger: readonly T[], cardId: string | undefined): T | undefined {
+  return cardId ? ledger.find((t) => Array.isArray(t?.owedVerdictsFor) && t.owedVerdictsFor.includes(cardId) && !REVIEW_CARD_TERMINAL.has(String(t.status))) : undefined;
+}
 
 export type SuiteCap = 'same-tip' | 'repeat-declined';
 export type SuiteOrderCtx = { batchOrder?: readonly string[]; priority: ReadonlyMap<string, unknown>; depended: ReadonlySet<string>; passedOverMax?: number; capOf?: (job: any) => SuiteCap | undefined; skip?: (job: any) => boolean };
@@ -101,6 +106,8 @@ export function reviewWait(card: Card, ledger: readonly Card[], queue: readonly 
   if (r?.stage === 'reviewer') {
     const rc = r.reviewCard ? ledger.find((t) => t?.id === r.reviewCard) : undefined;
     if (rc && !REVIEW_CARD_TERMINAL.has(String(rc.status))) return { kind: 'reviewer', agent: String(r.by ?? ''), reviewCard: String(r.reviewCard) };
+    const owed = owedVerdictsCardOf(ledger, card.id);
+    if (owed) return { kind: 'reviewer', agent: String(owed.assignee ?? ''), reviewCard: String(owed.id) };
     return stranded('stale reviewer stamp: its review card is closed or missing');
   }
   if (r?.stage === 'no-reviewer') return stranded('no reviewer seat to take the review');

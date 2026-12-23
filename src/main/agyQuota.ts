@@ -12,11 +12,11 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { ipcMain } from './electronBridge';
 import { resolveCommand, userShellPath } from './shellEnv';
-import { inAgentScope } from './agentScope';
+import { AGY_PROBE_PRIORITY, inAgentScope } from './agentScope';
 import { agyCliEnv, agySignInHandler } from './agySignIn';
 import { AgyQuotaGauge } from './agyQuotaGauge';
 import { ensureKilled } from './procKill';
-import { agyChipNotice, agyFirstScreenError, agyQuotaForEngines, classifyAgyScreen, parseAgyQuota, type AgyQuota, type AgyScreen } from './agyQuotaParse';
+import { AGY_NO_POOLS_ERROR, AGY_NO_QUOTA_MENU_ERROR, agyChipNotice, agyFirstScreenError, agyQuotaForEngines, classifyAgyScreen, firstAgyScreen, parseAgyQuota, type AgyQuota, type AgyScreen } from './agyQuotaParse';
 
 const COLS = 120;
 const ROWS = 60;
@@ -36,14 +36,14 @@ export function trustedAgyWorkspace(preferred: Array<string | null | undefined>)
 
 /** One probe: spawn, /quota, read, /exit. Resolves with the reading or a short reason
  *  (never screen text, which carries the account email). */
-export function probeAgyQuota(cwd: string, timeoutMs = 60_000): Promise<{ quota: AgyQuota } | { error: string }> {
+export function probeAgyQuota(cwd: string, timeoutMs = 90_000): Promise<{ quota: AgyQuota } | { error: string }> {
   const bin = resolveCommand('agy');
   return new Promise((resolve) => {
     // Workers run jailed, so the probe must read their token store; a keyring pass here hid 10 signed-out workers.
     const env = agyCliEnv(process.env, userShellPath());
     let p: pty.IPty;
     try {
-      const run = inAgentScope(bin, []);
+      const run = inAgentScope(bin, [], AGY_PROBE_PRIORITY);
       p = pty.spawn(run.file, run.args, { name: 'xterm-256color', cols: COLS, rows: ROWS, cwd, env });
     } catch (e) {
       resolve({ error: `could not start agy (${e instanceof Error ? e.message : String(e)})` });
@@ -94,10 +94,10 @@ export function probeAgyQuota(cwd: string, timeoutMs = 60_000): Promise<{ quota:
       resolve(result);
     };
     void (async () => {
-      const first = await waitFor(['ready', 'trust', 'signed-out'], 30_000);
+      const first = await firstAgyScreen(() => classifyAgyScreen(screen()), { startMs: 60_000, settleMs: 10_000, sleep, now: Date.now, exited: () => exited });
       if (first !== 'ready') return finish({ error: agyFirstScreenError(first) }, false);
       p.write('/quota');
-      if ((await waitFor(['menu-quota'], 5000)) !== 'menu-quota') return finish({ error: 'the /quota menu entry did not appear' }, false);
+      if ((await waitFor(['menu-quota'], 5000)) !== 'menu-quota') return finish({ error: AGY_NO_QUOTA_MENU_ERROR }, false);
       p.write('\r');
       const end = Math.min(Date.now() + 20_000, deadline);
       while (Date.now() < end && !exited) {
@@ -105,7 +105,7 @@ export function probeAgyQuota(cwd: string, timeoutMs = 60_000): Promise<{ quota:
         if (q) return finish({ quota: q }, true);
         await sleep(250);
       }
-      return finish({ error: 'the quota panel did not show both pools' }, true);
+      return finish({ error: AGY_NO_POOLS_ERROR }, true);
     })();
   });
 }
@@ -126,7 +126,7 @@ export function initAgyQuota(
   lastGauge = gauge;
   ipcMain.handle('agyQuota:get', () => gauge.get().quota);
   ipcMain.handle('agyQuota:refresh', async () => { await gauge.refresh(false); return gauge.get().quota; });
-  ipcMain.handle('agyQuota:notice', () => { const g = gauge.get(); return agyChipNotice(g.error); });
+  ipcMain.handle('agyQuota:notice', () => agyChipNotice(gauge.get()));
   ipcMain.handle('agyQuota:signIn', agySignInHandler(gauge, {
     cwd: () => trustedAgyWorkspace(preferredWorkspaces()), bin: resolveCommand('agy'), baseEnv: process.env,
     path: userShellPath, terminal: () => process.env.TERMINAL

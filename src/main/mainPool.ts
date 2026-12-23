@@ -42,6 +42,7 @@ import { stalledAgents } from './standupGate';
 import { MERGE_ONLY_REFUSAL, mergeOnlyHolds, mergeOnlyHoldsWake } from '../shared/mergeOnly';
 import { publishMergeOnly, readMergeOnly, syncMergeOnlyFile } from './mergeOnly';
 import { PoolStallWatch, PoolStallMail, StartInFlightWatch, type PoolState, workerOnlyWaitsOnLime, planPoolClaim, settlePoolPass } from './poolAssignment';
+import { oneRunPerTurn } from './poolPassScheduler';
 import { workerNeeds } from '../shared/cardNeeds';
 import { enrollmentFor, notInPool } from './poolEnroll';
 import { poolOwnerBlocker } from '../shared/poolOwnerSettled';
@@ -58,6 +59,7 @@ import { lastSlackUrl, slackServer, startSlackServer, stopSlackServer, stopWebho
 import { type AgentSpawnOptions, jailRefusals } from './mainSpawn';
 import { engineWindows, exhaustedEngines, explicitWakeDispatches, forCardOf, liveSessionCard, nextOpenCard, sanitizeContextRule } from './mainIpc';
 import { createShutdownGate } from './shutdownGate';
+import { cutSuiteLanes } from './suiteLaneRuns';
 import { agentAtRest, campInstallDir, campMaintenanceBlockers, campShutdown, cancelCampShutdown, closingTime, mailCampBoss, setCampShutdown, startCampRestartWatchdog, teardownAndQuit } from './mainStall';
 import { agentRestarter, agentWalk, candidateFor, checkpointRestarts, engineReadings, exclusionFor, limitHeld, limitRosterAgents, limitWaits, liveSessions, pendingSwitches, quotaBlockedFor, readTailText, switchAgentView } from './mainEngine';
 import { liveModelOf, writeHandoff } from './mainLimits';
@@ -107,6 +109,7 @@ export function installPool(): void {
     openCalls: (nowMs) => toolCalls.calls(nowMs),
     unityAgents: () => unityBroker.activeRuns().map((r) => r.agentId),
     batchGate: () => hive.batchGateRun,
+    cutGate: () => cutSuiteLanes(hive, 'restart'),
     log: (e) => hive.appendLog(e)
   });
   bootResume = new BootResume({
@@ -205,6 +208,7 @@ export function installPool(): void {
   hive.setModelTiersSource(() => parseModelTiers(readConfig().modelTiers));
   hive.setCurrentEntrySource((id) => switchAgentView(id)?.current);
   hive.setMergeOnlySource(mergeOnlyOn);
+  hive.donePrechecks.staticTests = () => readConfig().donePrecheckStaticTests;
   hive.setApprovedMergeDeps({ cleanup: () => readConfig().harnessMergeCleanup === true });
   hive.setCardPatchedObserver((sender, cardId) => stuckEscalator.cardPatched(sender, cardId));
   hive.setCardPatchGate((sender, cardId, patch, ledger) => {
@@ -969,19 +973,15 @@ export function wakeModeFor(agentId: string): ReturnType<typeof closingTime.wake
   return mode === 'normal' && todoNudger.holdMail(agentId) ? 'skip' : mode;
 }
 
-export let poolPassScheduled = false;
 export let poolStallWatch!: PoolStallWatch;
 export let poolStallMail!: PoolStallMail;
 const warnedNotInPool = new Set<string>();
 export let poolStartWatch!: StartInFlightWatch;
 
+const requestPoolPass = oneRunPerTurn(() => runPoolPass(), (error) => console.error('[pool] assignment pass failed:', error));
+
 export function schedulePoolPass(): void {
-  if (poolPassScheduled) return;
-  poolPassScheduled = true;
-  queueMicrotask(() => {
-    poolPassScheduled = false;
-    try { runPoolPass(); } catch (error) { console.error('[pool] assignment pass failed:', error); }
-  });
+  requestPoolPass();
 }
 
 /** Ids of the ptys with a running process, as ptyManager sees them. */

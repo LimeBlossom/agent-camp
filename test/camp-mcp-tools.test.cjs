@@ -2,6 +2,7 @@
 
 require('../test-support/fixture-identity.cjs');
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -266,7 +267,7 @@ test('numbered references need their list in the ask', () => {
 
 test('createCard refuses a question_md with a gap line too', () => {
   const res = createCard({
-    title: 'Merge?', assignee: 'charmander-xyz', project: 'PokeCamp',
+    title: 'Merge?', assignee: 'charmander-xyz', project: 'PokeCamp', ...HARM,
     questionMd: '**Merge the branch?**\n\nNot checked: the save migration.\n\n- Merge\n- Hold',
     answers: ['Merge', 'Hold'],
     outboxDir: '/tmp/no-outbox', writeFileFn: () => {}
@@ -405,7 +406,7 @@ test('createCard enforces required assignee and valid project from VALID_PROJECT
     // Missing assignee
     const missingAssignee = createCard({
       title: 'Fix health bar jitter',
-      project: 'PokeCamp',
+      project: 'PokeCamp', ...HARM,
       outboxDir
     });
     assert.equal(missingAssignee.ok, false);
@@ -434,7 +435,7 @@ test('createCard enforces required assignee and valid project from VALID_PROJECT
     const res = createCard({
       title: 'Fix health bar jitter on boss encounter',
       description: 'Clamp interpolation delta time when frame rate drops',
-      project: 'PokeCamp',
+      project: 'PokeCamp', ...HARM,
       priority: 'high',
       assignee: 'charmander-xyz',
       difficulty: 'normal',
@@ -563,7 +564,7 @@ test('dispatchTask writes contract into card description/brief and sends NO dire
       card: 'existing-card-456',
       assignee: 'bulbasaur-abc',
       contract: '(1) OBJECTIVE: Rebake maps\n(2) OUTPUT: Prefabs\n(3) TOOLS: Unity\n(4) BOUNDARIES: No scene edits',
-      project: 'PokeCamp',
+      project: 'PokeCamp', ...HARM,
       hiveRoot: tmpDir,
       outboxDir
     });
@@ -697,7 +698,7 @@ test('floorSummary returns compact roster and open cards in a few hundred tokens
     }));
     fs.writeFileSync(path.join(hiveRoot, 'tasks.json'), JSON.stringify({
       tasks: [
-        { id: 'card-1', title: 'Fix bug', status: 'doing', project: 'PokeCamp', assignee: 'worker-1' },
+        { id: 'card-1', title: 'Fix bug', status: 'doing', project: 'PokeCamp', ...HARM, assignee: 'worker-1' },
         { id: 'card-2', title: 'Add feature', status: 'todo', project: 'WWR', assignee: 'worker-2' },
         { id: 'card-3', title: 'Old completed task', status: 'done', project: 'Studio', assignee: 'worker-1' }
       ]
@@ -898,7 +899,7 @@ test('handleCampMcpCall dispatches to all tools correctly', () => {
     const createResp = handleCampMcpCall('create_card', {
       title: 'MCP card title',
       assignee: 'quaxly-mvnvoaig',
-      project: 'PokeCamp'
+      project: 'PokeCamp', ...HARM
     }, context);
     assert.equal(createResp.isError, undefined);
     assert.equal(JSON.parse(createResp.content[0].text).ok, true);

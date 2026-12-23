@@ -1,5 +1,6 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { harmFieldsOf } from '../shared/campCardBar';
 import { originFromSource, type CardOrigin } from '../shared/cardOrigin';
 
 export const CARD_PROPOSALS_DIR = 'card-proposals';
@@ -34,13 +35,13 @@ export function readProposalOrigin(hiveRoot: string, fileName: string): CardOrig
   return origin ? { ...origin, proposal: fileName } : undefined;
 }
 
-/** The fields a card made from this proposal gains (its origin), and the proposal's timing so a caller can refuse an
+/** The fields a card made from this proposal gains (its origin and stated harm), and the proposal's timing so a caller can refuse an
  *  old backlog one. Every create path (create_card, an outbox task-create, a title match) takes them from here. */
 export function proposalCreateFields(hiveRoot: string, fileName: string): { ok: true; when: ProposalWhen; fields: Record<string, unknown> } | { ok: false; error: string } {
   const when = readProposalWhen(hiveRoot, fileName);
   if (!when) return { ok: false, error: `no card proposal ${fileName}` };
   const origin = readProposalOrigin(hiveRoot, fileName);
-  return { ok: true, when, fields: origin ? { origin } : {} };
+  return { ok: true, when, fields: { ...(origin ? { origin } : {}), ...harmFieldsOf(readProposal(hiveRoot, fileName) ?? {}) } };
 }
 
 /** A drained proposal still matches a create_card with its title for this long (by proposedAt). */

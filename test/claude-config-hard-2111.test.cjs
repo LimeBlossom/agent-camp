@@ -1,6 +1,7 @@
 'use strict';
 // Card task-20261206183028-2111: a card fenced to ~/.claude (claude-config) always runs hard
 // (Lime 2026-12-06, card 1871: "claude-config work should always be tagged as hard difficulty").
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -15,7 +16,7 @@ const { isClaudeConfigFence, withClaudeConfigDifficulty } = loadTs('src/main/cla
 const CFG = ['~/.claude/hooks/**'];
 const RULING = /claude-config work should always be tagged as hard difficulty/;
 const NOW = '2026-12-06T20:00:00Z';
-const create = (body) => planTaskMessage({ act: 'task-create', body: { title: 'Hook tweak', project: 'PokeCamp', ...body }, sender: 'god', isBoss: true, tasks: [], now: NOW });
+const create = (body) => planTaskMessage({ act: 'task-create', body: { title: 'Hook tweak', project: 'PokeCamp', ...HARM, ...body }, sender: 'god', isBoss: true, tasks: [], now: NOW });
 const patch = (card, body) => planTaskMessage({ act: 'task-patch', body: { id: 'a', ...body }, sender: 'god', isBoss: true, tasks: [{ id: 'a', title: 'T', status: 'todo', dependsOn: [], ...card }], now: NOW });
 
 test('a ~/.claude fence is the claude-config fence; any other fence is not', () => {

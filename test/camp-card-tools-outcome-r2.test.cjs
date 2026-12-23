@@ -3,6 +3,7 @@
 // Review fixes for the awaited camp edit tools: a rejection still answers, a late receipt is not
 // lost, stale receipts are swept, and send(rework)/archive/clear-pin/restart return the outcome.
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -14,7 +15,7 @@ const rmTree = require('../test-support/rm-tree.cjs');
 const { handleCampMcpCallAwaited, settleToolCall } = loadTs('src/main/campTools.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 
-const ARGS = { title: 'T', project: 'PokeCamp', assignee: 'charmander-mv1d931e', id: 'card-x' };
+const ARGS = { title: 'T', project: 'PokeCamp', ...HARM, assignee: 'charmander-mv1d931e', id: 'card-x' };
 
 function rig(t) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'card-tools-r2-'));
@@ -111,7 +112,7 @@ test('the real harness answers an applied task-patch with the applied fields', a
 
 test('a receiptId that is not a plain token writes no receipt anywhere', async (t) => {
   const f = await hive(t, []);
-  fs.writeFileSync(path.join(f.outbox, 'bad.json'), JSON.stringify({ to: 'harness', act: 'task-create', receiptId: '../../escape', body: { id: 'z', title: 'Z', assignee: 'w1', project: 'PokeCamp', priority: 'low', description: 'd' } }));
+  fs.writeFileSync(path.join(f.outbox, 'bad.json'), JSON.stringify({ to: 'harness', act: 'task-create', receiptId: '../../escape', body: { id: 'z', title: 'Z', assignee: 'w1', project: 'PokeCamp', ...HARM, priority: 'low', description: 'd' } }));
   await f.h.routeOnce();
   assert.equal(fs.existsSync(path.join(f.home, 'hive', 'agents', 'escape.json')), false);
   const rd = path.join(f.outbox, '.receipts');

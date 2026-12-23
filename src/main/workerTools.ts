@@ -15,7 +15,7 @@ import { branchCarries } from './cardClone';
 import { isReviewerRole, reviewReportError } from '../shared/reviewReport';
 import { cardSteps } from '../shared/cardSteps';
 import { FRICTION_ACT } from './friction';
-import { reviewVerdictsRequest, scorecardFindingIds } from './reviewVerdicts';
+import { judgeableFindingIds, reviewVerdictsRequest } from './reviewVerdicts';
 import { VAULT_PASS_ACT, vaultPassRequest } from './vaultPass';
 import { VISUAL_VERDICT_ACT, isVisualReviewerRole, visualVerdictRequest } from './visualVerdict';
 import { keeperOf } from './vaultKeeper';
@@ -224,7 +224,7 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim
 const asResponse = (ok: boolean, text: string): McpToolResponse => ({ ...(ok ? {} : { isError: true }), content: [{ type: 'text', text }] });
 const refuse = (reason: string): McpToolResponse => asResponse(false, reason);
 
-interface CardRow { reviewOf?: { card?: string; head?: string }; id?: string; assignee?: string; status?: string; branch?: string; resolvedBranch?: string; project?: string; testsReady?: { branch?: string; worktree?: string } }
+interface CardRow { reviewOf?: { card?: string; head?: string }; owedVerdictsFor?: string[]; id?: string; assignee?: string; status?: string; branch?: string; resolvedBranch?: string; project?: string; testsReady?: { branch?: string; worktree?: string } }
 
 function readCard(hiveRoot: string, id: string): { card?: CardRow; error?: string } {
   try {
@@ -232,6 +232,11 @@ function readCard(hiveRoot: string, id: string): { card?: CardRow; error?: strin
     const card = (raw.tasks ?? []).find((t) => t && t.id === id);
     return card ? { card } : { error: `no card ${id}` };
   } catch { return { error: 'cannot read tasks.json; try again' }; }
+}
+
+/** Every card on the ledger; empty when tasks.json cannot be read. */
+function readCards(hiveRoot: string): CardRow[] {
+  try { return (JSON.parse(fs.readFileSync(path.join(hiveRoot, 'tasks.json'), 'utf8')) as { tasks?: CardRow[] }).tasks ?? []; } catch { return []; }
 }
 
 /** Why this card is not the worker's own, or undefined. */
@@ -510,6 +515,7 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   if (bad) return refuse(`${bad}. Nothing was committed or sent.`);
   const own = ownCardError(ctx, cardId);
   if (own) return refuse(`${own}. Nothing was committed or sent.`);
+  if (readCard(ctx.hiveRoot, cardId).card?.owedVerdictsFor) return refuse(`${cardId} needs no finish_card: record a verdict for every finding it lists, and Camp closes it when the last one lands. Nothing was sent.`);
   if (readCard(ctx.hiveRoot, cardId).card?.reviewOf && isReviewer(ctx.hiveRoot, ctx.agentId)) return finishReviewCard(args, ctx, cardId, summary, brief);
   if (args.tokens !== undefined) {
     const err = tokensError(args.tokens) ?? ((args.tokens as { limeApproval?: unknown }).limeApproval !== undefined ? 'tokens.limeApproval is the harness\'s to write; leave it out' : undefined);
@@ -672,7 +678,7 @@ export async function reviewVerdictTool(args: Record<string, unknown>, ctx: Work
   const value = card || args.missed === true
     ? { verdict, ...(card ? { card } : {}), ...(outOfScope ? { outOfScope } : {}), ...(args.missed === true ? { missed: true } : {}) }
     : verdict;
-  const check = reviewVerdictsRequest({ verdicts: { [finding]: value } }, scorecardFindingIds(ctx.hiveRoot));
+  const check = reviewVerdictsRequest({ verdicts: { [finding]: value } }, judgeableFindingIds(ctx.hiveRoot, readCards(ctx.hiveRoot)));
   if (!check.ok) return refuse(`${check.error}; nothing was queued`);
   const payload = { to: 'harness', act: 'review-verdicts', subject: `review verdict ${finding}`, receiptId: receiptId(), body: { verdicts: check.verdicts } };
   const file = queue(ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox'), `review-verdict-${finding.replace(/[^A-Za-z0-9]+/g, '-')}`, payload);

@@ -3,6 +3,7 @@
 // FYI notices go to a digest the Boss reads in its next real inbox nudge; the harness
 // handles the mechanical types itself; the Boss's own task edits are validated in-turn.
 // Table: hive/research/boss-wake-diet/classification.md.
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -24,7 +25,7 @@ const { runOpsStandup, standupProblems, standupSweepDeps } = loadTs('src/main/st
 const HEAD = 'f'.repeat(40);
 const TOKENS = { net: 'lower', adds: 'none', removes: 'a Boss close turn', payer: 'boss', reason: 'no close turn' };
 const COVERAGE = [{ step: 1, evidence: 'abc1234 test t1' }];
-const card = (extra = {}) => ({ id: 'c1', title: 'c1', status: 'doing', assignee: 'w1', dependsOn: [], project: 'PokeCamp', kind: 'code', steps: [{ title: 'work', kind: 'code' }], tokens: TOKENS, coverage: COVERAGE, createdAt: '2026-12-07T00:00:00Z', ...extra });
+const card = (extra = {}) => ({ id: 'c1', title: 'c1', status: 'doing', assignee: 'w1', dependsOn: [], project: 'PokeCamp', ...HARM, kind: 'code', steps: [{ title: 'work', kind: 'code' }], tokens: TOKENS, coverage: COVERAGE, createdAt: '2026-12-07T00:00:00Z', ...extra });
 
 async function floor(t, cards = [], bossId = 'god') {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-wake-diet-'));
@@ -267,9 +268,9 @@ test('an outbox task-create from the Boss accepts fromProposal, as create_card d
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, 'p-now.json'), JSON.stringify({ title: 'Now card', when: 'now' }));
   fs.writeFileSync(path.join(dir, 'p-later.json'), JSON.stringify({ title: 'Later card', when: 'backlog' }));
-  assert.equal(planTaskMessage({ act: 'task-create', sender: 'god', isBoss: true, tasks: [], now: '2026-12-08T12:00:00Z', body: { id: 'n1', title: 'Now card', description: 'd', project: 'PokeCamp', fromProposal: 'p-now.json' } }).ok, true);
-  outbox('god', 'c1.json', { to: 'harness', act: 'task-create', body: { id: 'n1', title: 'Now card', description: 'd', project: 'PokeCamp', fromProposal: 'p-now.json' } });
-  outbox('god', 'c2.json', { to: 'harness', act: 'task-create', body: { id: 'n2', title: 'Later card', description: 'd', project: 'PokeCamp', fromProposal: 'p-later.json' } });
+  assert.equal(planTaskMessage({ act: 'task-create', sender: 'god', isBoss: true, tasks: [], now: '2026-12-08T12:00:00Z', body: { id: 'n1', title: 'Now card', description: 'd', project: 'PokeCamp', ...HARM, fromProposal: 'p-now.json' } }).ok, true);
+  outbox('god', 'c1.json', { to: 'harness', act: 'task-create', body: { id: 'n1', title: 'Now card', description: 'd', project: 'PokeCamp', ...HARM, fromProposal: 'p-now.json' } });
+  outbox('god', 'c2.json', { to: 'harness', act: 'task-create', body: { id: 'n2', title: 'Later card', description: 'd', project: 'PokeCamp', ...HARM, fromProposal: 'p-later.json' } });
   await hive.routeOnce();
   const cards = hive.tasks().tasks;
   const n1 = cards.find((c) => c.id === 'n1');

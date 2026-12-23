@@ -62,18 +62,6 @@ export function guardDenialRates(log: Iterable<GuardLogEntry>, nowMs: number): P
   return rates;
 }
 
-/** guard-deny entries from a log.jsonl, skipping every other line unparsed. */
-export function readGuardDenials(logPath: string): GuardLogEntry[] {
-  let text: string;
-  try { text = fs.readFileSync(logPath, 'utf8'); } catch { return []; }
-  const out: GuardLogEntry[] = [];
-  for (const line of text.split('\n')) {
-    if (!line.includes('"guard-deny"')) continue;
-    try { out.push(JSON.parse(line) as GuardLogEntry); } catch { /* a torn line */ }
-  }
-  return out;
-}
-
 /** The worker core: protocol, the promptLine of every guard firing at or above the threshold, VISUAL_CHECK_TIERS. */
 export function buildCore(opts: { rates: Partial<Record<string, number>>; protocol?: string }): string {
   const lines = (Object.keys(CORE_GUARDS) as CoreGuardId[])

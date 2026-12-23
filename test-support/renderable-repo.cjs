@@ -28,7 +28,7 @@ function seedRepo() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-render-seed-'));
   process.on('exit', () => rmTree(dir));
   git('init', '-q', '-b', 'lime/local', dir);
-  const files = spawnSync('git', ['-C', ROOT, 'ls-files', '-z', '--', ...RENDER_PATHS], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).stdout.split('\0').filter(Boolean);
+  const files = spawnSync('git', ['-C', ROOT, 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', ...RENDER_PATHS], { encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 }).stdout.split('\0').filter(Boolean);
   for (const rel of files) {
     const from = path.join(ROOT, rel);
     if (!fs.existsSync(from)) continue;

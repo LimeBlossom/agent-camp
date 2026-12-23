@@ -15,6 +15,7 @@ function fakeManager(src) {
   const mgr = {
     noReviewerMailed: false,
     reviewLedger: () => [src],
+    cardRecord: () => src,
     openReviewCardsOf: () => [],
     reviewerLive: () => true,
     reviewerId: () => 'sprig',

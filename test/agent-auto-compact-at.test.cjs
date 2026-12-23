@@ -21,7 +21,8 @@ require.cache[electron] = { id: electron, filename: electron, loaded: true, expo
 
 const { readConfig, setAgentAutoCompactAt, writeConfig } = loadTs('src/main/config.ts');
 const {
-  contextLaunch, CLAUDE_AUTOCOMPACT_BUFFER_TOKENS, CLAUDE_MIN_AUTO_COMPACT_WINDOW, MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT
+  contextLaunch, CLAUDE_AUTOCOMPACT_BUFFER_TOKENS, CLAUDE_MIN_AUTO_COMPACT_WINDOW, MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT,
+  WORKER_SUBAGENT_MODEL,
 } = loadTs('src/main/workerLaunch.ts');
 
 test.after(() => fs.rmSync(userData, { recursive: true, force: true }));
@@ -52,7 +53,7 @@ test('the minimum point is the one whose window is Claude Code\'s minimum window
 
 test('a Claude worker with a point gets window = point + buffer, replacing the 250k cap', () => {
   const out = contextLaunch(spawnOpts(), 'claude', undefined, 120000);
-  assert.deepEqual(out.env, { HIVE_AGENT_ID: 'x', CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(120000 + CLAUDE_AUTOCOMPACT_BUFFER_TOKENS) });
+  assert.deepEqual(out.env, { HIVE_AGENT_ID: 'x', CLAUDE_CODE_AUTO_COMPACT_WINDOW: String(120000 + CLAUDE_AUTOCOMPACT_BUFFER_TOKENS), CLAUDE_CODE_SUBAGENT_MODEL: WORKER_SUBAGENT_MODEL });
   assert.deepEqual(out.args, ['--model', 'm', 'prompt']);
 });
 

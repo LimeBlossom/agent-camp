@@ -60,7 +60,7 @@ function fakeHive() {
   return { hive, timers, kinds: (k) => log.filter((r) => r.kind === k) };
 }
 
-const ctxOf = (branch, extra = {}) => ({ gtLane: false, repo: '/repo', target: 'master', branch, cardId: 'card-' + branch, head: 'h-' + branch, ...extra });
+const ctxOf = (branch, extra = {}) => ({ gtLane: false, repo: '/repo', target: 'master', branch, cardId: 'card-' + branch, evidence: { candidate: 'h-' + branch }, ...extra });
 const track = (p) => { const s = { done: false }; p.then(() => { s.done = true; }); return s; };
 const flush = () => new Promise((r) => setImmediate(r));
 

@@ -13,6 +13,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { engineFor, type EngineId } from './engineChoice';
 import { readAgyTotals } from './agyUsage';
+import { JsonlFollower, logRows } from './jsonlFollow';
 
 export interface UsageRecord {
   agentId: string;
@@ -91,23 +92,26 @@ function parseLines(text: string): Record<string, any>[] {
   return out;
 }
 
-/** Parse a Codex JSONL rollout into a cumulative session UsageRecord. */
-export function parseCodexRollout(text: string, agentId?: string): UsageRecord | null {
-  let model: string | null = null;
-  let sessionId: string | null = null;
-  let usage: Record<string, any> | null = null;
-  for (const line of parseLines(text)) {
-    const p = line.payload ?? {};
-    if (line.type === 'session_meta') sessionId = p.session_id ?? p.id ?? sessionId;
-    else if (line.type === 'turn_context' && typeof p.model === 'string') model = p.model;
-    else if (line.type === 'event_msg') {
-      if (p.type === 'thread_settings_applied' && typeof p.thread_settings?.model === 'string') {
-        model = p.thread_settings.model;
-      } else if (p.type === 'token_count' && p.info?.total_token_usage) {
-        usage = p.info.total_token_usage;
-      }
+/** The only rollout rows the fold below reads. An unlisted row costs a byte search, not a parse. */
+const ROLLOUT_NEEDLES = ['"session_meta"', '"turn_context"', '"thread_settings_applied"', '"token_count"'];
+
+interface RolloutFold { model: string | null; sessionId: string | null; usage: Record<string, any> | null }
+const emptyRollout = (): RolloutFold => ({ model: null, sessionId: null, usage: null });
+
+function foldRollout(f: RolloutFold, line: Record<string, any>): void {
+  const p = line.payload ?? {};
+  if (line.type === 'session_meta') f.sessionId = p.session_id ?? p.id ?? f.sessionId;
+  else if (line.type === 'turn_context' && typeof p.model === 'string') f.model = p.model;
+  else if (line.type === 'event_msg') {
+    if (p.type === 'thread_settings_applied' && typeof p.thread_settings?.model === 'string') {
+      f.model = p.thread_settings.model;
+    } else if (p.type === 'token_count' && p.info?.total_token_usage) {
+      f.usage = p.info.total_token_usage;
     }
   }
+}
+
+function rolloutRecord({ model, sessionId, usage }: RolloutFold, agentId?: string): UsageRecord | null {
   if (!usage) return null;
   const input = num(usage.input_tokens);
   const output = num(usage.output_tokens);
@@ -125,6 +129,13 @@ export function parseCodexRollout(text: string, agentId?: string): UsageRecord |
     totalTokens: num(usage.total_tokens) || input + output,
     usd: null
   };
+}
+
+/** Parse a Codex JSONL rollout into a cumulative session UsageRecord. */
+export function parseCodexRollout(text: string, agentId?: string): UsageRecord | null {
+  const f = emptyRollout();
+  for (const line of parseLines(text)) foldRollout(f, line);
+  return rolloutRecord(f, agentId);
 }
 
 /** Convert agy conversation totals into a UsageRecord. */
@@ -147,29 +158,34 @@ export function ingestAgyUsage(
   };
 }
 
+function costRecord(l: Record<string, any>): UsageRecord | null {
+  if (typeof l.agent_id !== 'string') return null;
+  const input = num(l.input);
+  const output = num(l.output);
+  const cacheRead = num(l.cache_read);
+  const cacheCreation = num(l.cache_creation);
+  return {
+    agentId: l.agent_id,
+    sessionId: typeof l.session_id === 'string' ? l.session_id : null,
+    engine: 'claude',
+    model: typeof l.model === 'string' ? l.model : null,
+    input,
+    output,
+    cacheRead,
+    cacheCreation,
+    totalTokens: input + output + cacheRead + cacheCreation,
+    usd: typeof l.usd === 'number' ? l.usd : null
+  };
+}
+const costKey = (r: UsageRecord): string => `${r.agentId}\0${r.sessionId ?? ''}`;
+
 /** Parse Claude cost-ledger.jsonl text into UsageRecords. */
 export function parseCostLedger(text: string): UsageRecord[] {
   // Lines are cumulative samples, so the last one per session wins.
   const latest = new Map<string, UsageRecord>();
   for (const l of parseLines(text)) {
-    if (typeof l.agent_id !== 'string') continue;
-    const input = num(l.input);
-    const output = num(l.output);
-    const cacheRead = num(l.cache_read);
-    const cacheCreation = num(l.cache_creation);
-    const sessionId = typeof l.session_id === 'string' ? l.session_id : null;
-    latest.set(`${l.agent_id}\0${sessionId ?? ''}`, {
-      agentId: l.agent_id,
-      sessionId,
-      engine: 'claude',
-      model: typeof l.model === 'string' ? l.model : null,
-      input,
-      output,
-      cacheRead,
-      cacheCreation,
-      totalTokens: input + output + cacheRead + cacheCreation,
-      usd: typeof l.usd === 'number' ? l.usd : null
-    });
+    const r = costRecord(l);
+    if (r) latest.set(costKey(r), r);
   }
   return [...latest.values()];
 }
@@ -220,15 +236,82 @@ export function usageLedgerTable(rows: readonly UsageLedgerRow[]): string {
   return lines.join('\n');
 }
 
-/**
- * Gather real usage files (Claude cost-ledger.jsonl, Codex session rollouts, and Antigravity SQLite dbs)
- * for the last N days (default 7), aggregating into per-agent, per-engine UsageLedgerRow entries.
- */
 /** The real per-user engine homes; only the production caller should use these. */
 export function userUsageHomes(): Pick<GatherUsageOptions, 'userCodexHome' | 'agyHome'> {
   return { userCodexHome: join(homedir(), '.codex'), agyHome: join(homedir(), '.gemini', 'antigravity-cli') };
 }
 
+const ROLLOUT_HEAD_BYTES = 65536;
+
+/** One rollout file's running fold: each pass reads only what Codex appended since the last. */
+class RolloutUsage {
+  private fold = emptyRollout();
+  private readonly follower: JsonlFollower;
+  constructor(path: string) {
+    this.follower = new JsonlFollower(path, ROLLOUT_NEEDLES, (text) => {
+      for (const line of parseLines(text)) foldRollout(this.fold, line);
+    }, () => { this.fold = emptyRollout(); });
+  }
+  async record(agentId: string): Promise<UsageRecord | null> {
+    await this.follower.catchUp();
+    return rolloutRecord(this.fold, agentId);
+  }
+}
+
+/** The newest cumulative sample per session of one cost ledger. */
+class CostSamples {
+  private latest = new Map<string, { ts: number; record: UsageRecord }>();
+  private readonly follower: JsonlFollower;
+  constructor(path: string) {
+    this.follower = new JsonlFollower(path, ['"agent_id"'], (text) => {
+      for (const line of parseLines(text)) {
+        const record = costRecord(line);
+        const ts = num(line.ts);
+        if (record && ts >= (this.latest.get(costKey(record))?.ts ?? 0)) this.latest.set(costKey(record), { ts, record });
+      }
+    }, () => this.latest.clear());
+  }
+  async since(cutoff: number): Promise<UsageRecord[]> {
+    await this.follower.catchUp();
+    return [...this.latest.values()].filter((s) => s.ts >= cutoff).map((s) => s.record);
+  }
+}
+
+/** What earlier passes already read, kept for the life of the process and dropped once a rollout leaves the window. */
+const rollouts = new Map<string, RolloutUsage>();
+const costSamples = new Map<string, CostSamples>();
+/** Which hive agent a user-home rollout belongs to; null for none. Its session_meta line never changes. */
+const rolloutAgents = new Map<string, string | null>();
+
+/** The agent named by the workspace in a rollout's first lines, from the head alone: most rollouts in the user's own home belong to no hive agent. */
+async function rolloutAgent(file: string): Promise<string | null> {
+  const known = rolloutAgents.get(file);
+  if (known !== undefined) return known;
+  const fh = await fsp.open(file, 'r').catch(() => null);
+  if (!fh) return null;
+  const buf = Buffer.alloc(ROLLOUT_HEAD_BYTES);
+  const { bytesRead } = await fh.read(buf, 0, ROLLOUT_HEAD_BYTES, 0).catch(() => ({ bytesRead: 0 }));
+  await fh.close();
+  const head = buf.subarray(0, bytesRead).toString('utf8');
+  const meta = parseLines(head.slice(0, head.lastIndexOf('\n') + 1)).find((l) => l.type === 'session_meta');
+  const cwd = meta?.payload?.cwd;
+  const agent = typeof cwd === 'string' ? /[\\/]agents[\\/]([^\\/]+)/.exec(cwd)?.[1] ?? null : null;
+  // A file still being started may not hold its first line yet, so only a settled answer is kept.
+  if (meta || bytesRead === ROLLOUT_HEAD_BYTES) rolloutAgents.set(file, agent);
+  return agent;
+}
+
+function kept<T>(map: Map<string, T>, key: string, make: () => T): T {
+  let v = map.get(key);
+  if (v === undefined) { v = make(); map.set(key, v); }
+  return v;
+}
+
+/**
+ * Gather real usage files (Claude cost-ledger.jsonl, Codex session rollouts, and Antigravity SQLite dbs)
+ * for the last N days (default 7), aggregating into per-agent, per-engine UsageLedgerRow entries.
+ * The first pass in a process reads every file in the window, in chunks; later ones read only what was appended.
+ */
 export async function gatherUsageLedger(opts: GatherUsageOptions): Promise<UsageLedgerRow[]> {
   if (!opts?.userCodexHome || !opts?.agyHome) throw new TypeError('gatherUsageLedger needs userCodexHome and agyHome');
   const nowMs = opts.nowMs ?? Date.now();
@@ -237,62 +320,56 @@ export async function gatherUsageLedger(opts: GatherUsageOptions): Promise<Usage
   const { agyHome, userCodexHome } = opts;
   const readTotals = opts.readAgyTotals ?? readAgyTotals;
 
-  const readText = (p: string) => fsp.readFile(p, 'utf8').catch(() => '');
   const inWindow = async (p: string) => {
     const st = await fsp.stat(p).catch(() => null);
     return st !== null && st.mtimeMs >= cutoff;
   };
-  const inputs: UsageLedgerInputs = { codexRollouts: [], agyConversations: [] };
+  const records: UsageRecord[] = [];
+  const addRollout = async (file: string, agentId: string) => {
+    const r = await kept(rollouts, file, () => new RolloutUsage(file)).record(agentId);
+    if (r) records.push(r);
+  };
+  /** The rollouts under dir touched inside the window; what was kept for the others is dropped. */
+  const recentRollouts = async (dir: string): Promise<string[]> => {
+    const out: string[] = [];
+    for (const file of await listRollouts(dir)) {
+      if (await inWindow(file)) out.push(file);
+      else { rollouts.delete(file); rolloutAgents.delete(file); }
+    }
+    return out;
+  };
 
   if (hiveRoot) {
-    // Claude: only samples inside the window; the last per session still wins.
-    const ledger = await readText(join(hiveRoot, 'cost-ledger.jsonl'));
-    inputs.costLedgerText = parseLines(ledger)
-      .filter((l) => num(l.ts) >= cutoff)
-      .map((l) => JSON.stringify(l))
-      .join('\n');
-
     for (const id of await fsp.readdir(join(hiveRoot, 'agents')).catch(() => [] as string[])) {
-      for (const file of await listRollouts(join(hiveRoot, 'agents', id, '.codex', 'sessions'))) {
-        if (!(await inWindow(file))) continue;
-        inputs.codexRollouts!.push({ agentId: id, text: await readText(file) });
-      }
+      for (const file of await recentRollouts(join(hiveRoot, 'agents', id, '.codex', 'sessions'))) await addRollout(file, id);
     }
   }
 
   // The user's own Codex home holds rollouts for agents run with the default home;
   // the session cwd names the agent's workspace.
-  for (const file of await listRollouts(join(userCodexHome, 'sessions'))) {
-    if (!(await inWindow(file))) continue;
-    // Read only the head to find the cwd; most rollouts here belong to no hive agent.
-    const fh = await fsp.open(file, 'r').catch(() => null);
-    if (!fh) continue;
-    const buf = Buffer.alloc(65536);
-    const { bytesRead } = await fh.read(buf, 0, 65536, 0).catch(() => ({ bytesRead: 0 }));
-    await fh.close();
-    const head = buf.subarray(0, bytesRead).toString('utf8');
-    const cwd = parseLines(head.slice(0, head.lastIndexOf('\n') + 1)).find((l) => l.type === 'session_meta')?.payload?.cwd;
-    const m = typeof cwd === 'string' && hiveRoot ? /[\\/]agents[\\/]([^\\/]+)/.exec(cwd) : null;
-    const text = m ? await readText(file) : '';
-    if (m) inputs.codexRollouts!.push({ agentId: m[1], text });
+  for (const file of await recentRollouts(join(userCodexHome, 'sessions'))) {
+    const agentId = hiveRoot ? await rolloutAgent(file) : null;
+    if (agentId) await addRollout(file, agentId);
   }
 
   if (hiveRoot) {
     // agy conversations carry no agent name; log.jsonl session events map them.
+    const dbs = new Set(await fsp.readdir(join(agyHome, 'conversations')).catch(() => [] as string[]));
     const agentBySession = new Map<string, string>();
-    for (const l of parseLines(await readText(join(hiveRoot, 'log.jsonl')))) {
-      if (l.kind === 'session' && typeof l.agentId === 'string' && typeof l.sessionId === 'string') {
-        agentBySession.set(l.sessionId, l.agentId);
-      }
+    for (const l of await logRows(hiveRoot).rowsAsync('session')) {
+      if (typeof l.agentId === 'string' && typeof l.sessionId === 'string') agentBySession.set(l.sessionId, l.agentId);
     }
     for (const [sessionId, agentId] of agentBySession) {
+      if (!dbs.has(`${sessionId}.db`)) continue;
       const db = join(agyHome, 'conversations', `${sessionId}.db`);
       if (!(await inWindow(db))) continue;
       const totals = readTotals(db);
-      if (totals) inputs.agyConversations!.push({ agentId, sessionId, totals });
+      if (totals) records.push(ingestAgyUsage(agentId, totals, { sessionId }));
     }
+    const ledger = join(hiveRoot, 'cost-ledger.jsonl');
+    records.push(...await kept(costSamples, ledger, () => new CostSamples(ledger)).since(cutoff));
   }
-  return summarizeUsageLedger(inputs);
+  return summarizeUsageLedger({ records });
 }
 
 async function listRollouts(dir: string): Promise<string[]> {

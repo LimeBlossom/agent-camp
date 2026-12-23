@@ -76,9 +76,9 @@ function harness(t, deps = {}) {
     ...deps
   });
   let n = 0;
-  const request = (agent, project) => {
+  const request = (agent, project, body = { args: ['-quit'] }) => {
     const f = path.join(hive, 'agents', agent, 'unity-requests', `r${++n}.json`);
-    fs.writeFileSync(f, JSON.stringify({ project, args: ['-quit'] }));
+    fs.writeFileSync(f, JSON.stringify({ project, ...body }));
     return f;
   };
   const ranCount = () => fio.children.length;
@@ -93,25 +93,27 @@ function harness(t, deps = {}) {
   return { home, hive, projects, broker, notes, logs, clock, request, ranCount, waitRan, letGo };
 }
 
-test('defaults: 2 concurrent agent runs, 300 s per-agent cooldown, 3 Unity instances on the machine', () => {
-  assert.equal(UNITY_MAX_CONCURRENT_DEFAULT, 2);
+test('defaults: 3 concurrent agent runs, 300 s per-agent cooldown, 3 Unity instances on the machine', () => {
+  assert.equal(UNITY_MAX_CONCURRENT_DEFAULT, 3);
   assert.equal(UNITY_AGENT_COOLDOWN_DEFAULT_SEC, 300);
   assert.equal(UNITY_MACHINE_INSTANCE_LIMIT, 3);
 });
 
-test('a 3rd concurrent run is deferred, left in the queue, and runs once a slot frees', linuxOnly, async (t) => {
+test('three agent runs start by default; a 4th is deferred, left in the queue, and runs once a slot frees', linuxOnly, async (t) => {
   const h = harness(t, { agentCooldownSec: () => 0 });
   const p1 = h.broker.handle('a1', h.request('a1', h.projects[0]));
   const p2 = h.broker.handle('a2', h.request('a2', h.projects[1]));
-  const f3 = h.request('a3', h.projects[2]);
-  const third = await h.broker.handle('a3', f3);
-  assert.equal(third.status, 'deferred');
-  assert.match(third.reason, /2 agent Unity runs are running \(cap 2\)/);
-  assert.equal(fs.existsSync(f3), true, 'the deferred request stays queued, not failed');
-  assert.equal(fs.existsSync(path.join(path.dirname(f3), '.failed', path.basename(f3))), false);
+  const p3 = h.broker.handle('a3', h.request('a3', h.projects[2]));
+  await h.waitRan(3);
+  const f4 = h.request('a4', h.projects[3]);
+  const fourth = await h.broker.handle('a4', f4);
+  assert.equal(fourth.status, 'deferred');
+  assert.match(fourth.reason, /3 agent Unity runs are running \(cap 3\)/);
+  assert.equal(fs.existsSync(f4), true, 'the deferred request stays queued, not failed');
+  assert.equal(fs.existsSync(path.join(path.dirname(f4), '.failed', path.basename(f4))), false);
   h.letGo();
-  await Promise.all([p1, p2]);
-  const again = await h.broker.handle('a3', f3);
+  await Promise.all([p1, p2, p3]);
+  const again = await h.broker.handle('a4', f4);
   assert.equal(again.status, 'done');
   assert.equal(again.result.ok, true, JSON.stringify(again.result));
 });
@@ -394,4 +396,175 @@ test('a request waiting on another run\'s asset source is scanned once, then run
   await first;
   const again = await h.broker.handle('a2', f2);
   assert.equal(again.status, 'done', JSON.stringify(again));
+});
+
+/** The outcome of a request that answers at once, or 'started' for one now running a Unity. */
+const atOnce = (p) => Promise.race([p, new Promise((r) => setImmediate(() => r({ status: 'started' })))]);
+
+// The four bake/build overlaps that hard-locked the machine on 12-20 were these methods, on different projects.
+const BAKE = { executeMethod: 'GravityTactics.Editor.MapBakeTool.BakeMapsFromEnv', args: ['-quit'] };
+const BUILD = { executeMethod: 'BuildScripts.BuildWebGLRelease', args: ['-quit', '-buildTarget', 'WebGL'] };
+
+test('one heavy run at a time: a player build waits for a lightmap bake on another project, a light run does not', linuxOnly, async (t) => {
+  const h = harness(t, { agentCooldownSec: () => 0 });
+  const bake = h.broker.handle('a1', h.request('a1', h.projects[0], BAKE));
+  const f2 = h.request('a2', h.projects[1], BUILD);
+  const build = await atOnce(h.broker.handle('a2', f2));
+  assert.equal(build.status, 'deferred');
+  assert.match(build.reason, /heavy run a1\/r1 \(GravityTactics\.Editor\.MapBakeTool\.BakeMapsFromEnv\) is running/);
+  assert.equal(fs.existsSync(f2), true, 'the deferred build stays queued');
+  const light = h.broker.handle('a3', h.request('a3', h.projects[2], { executeMethod: 'WorkshopSceneBuilder.Build' }));
+  await h.waitRan(2);
+  h.letGo();
+  await Promise.all([bake, light]);
+  assert.equal((await h.broker.handle('a2', f2)).status, 'done');
+});
+
+test('the merge gate\'s heavy request waits for a heavy run too', linuxOnly, async (t) => {
+  const h = harness(t, { agentCooldownSec: () => 0 });
+  const bake = h.broker.handle('a1', h.request('a1', h.projects[0], BAKE));
+  const dir = path.join(h.hive, 'unity-preflight', 'requests');
+  fs.mkdirSync(dir, { recursive: true });
+  const f = path.join(dir, 'gate.json');
+  fs.writeFileSync(f, JSON.stringify({ project: h.projects[1], ...BUILD }));
+  const gate = await atOnce(h.broker.handlePreflight(f));
+  assert.equal(gate.status, 'deferred');
+  assert.match(gate.reason, /heavy run a1\/r1/);
+  h.letGo();
+  await bake;
+});
+
+test('a heavy Unity the broker did not start holds a heavy request back, not a light one', linuxOnly, async (t) => {
+  const argv = ['/U', '-batchmode', '-projectPath', '/elsewhere', '-executeMethod', 'BuildScripts.BuildLinuxTest'];
+  const h = harness(t, { agentCooldownSec: () => 0, unityProcesses: () => [{ pid: 77, projectPath: '/elsewhere', argv }] });
+  const heavy = await atOnce(h.broker.handle('a1', h.request('a1', h.projects[0], BAKE)));
+  assert.equal(heavy.status, 'deferred');
+  assert.match(heavy.reason, /heavy run Unity process 77 outside the broker \(BuildScripts\.BuildLinuxTest\) is running/);
+  const light = h.broker.handle('a2', h.request('a2', h.projects[1]));
+  h.letGo();
+  assert.equal((await light).status, 'done');
+});
+
+test('listUnityProcesses keeps the argv of a process that runs a method, so a foreign build can be told apart', (t) => {
+  const root = tmp(t, 'md-unity-proc-');
+  const add = (pid, args) => {
+    fs.mkdirSync(path.join(root, pid), { recursive: true });
+    fs.writeFileSync(path.join(root, pid, 'comm'), 'Unity\n');
+    fs.writeFileSync(path.join(root, pid, 'cmdline'), args.join('\0'));
+  };
+  add('11', ['/U', '-projectPath', '/p', '-executeMethod', 'BuildScripts.BuildWebGLTest']);
+  add('12', ['/U', '-projectPath', '/q']);
+  const found = listUnityProcesses(root);
+  assert.equal(found.find((p) => p.pid === 11).argv.includes('BuildScripts.BuildWebGLTest'), true);
+  assert.equal('argv' in found.find((p) => p.pid === 12), false);
+});
+
+test('a heavy run adopted after a Camp restart still holds the next heavy one back', linuxOnly, async (t) => {
+  const h = harness(t, { agentCooldownSec: () => 0 });
+  const resultsDir = path.join(h.home, 'adopted-results');
+  const running = path.join(h.hive, 'agents', 'a1', 'unity-requests', '.running');
+  fs.mkdirSync(resultsDir, { recursive: true });
+  fs.mkdirSync(running, { recursive: true });
+  fs.writeFileSync(path.join(running, 'old.json'), JSON.stringify({ project: h.projects[0], ...BAKE }));
+  fs.writeFileSync(path.join(resultsDir, 'owner.json'), JSON.stringify({ startedMs: h.clock.now, timeoutSec: 3600, project: h.projects[0] }));
+  assert.equal(h.broker.adopt(h.hive, { agentId: 'a1', reqId: 'old', resultsDir, pid: 1, pgid: 1 }), true);
+  const build = await atOnce(h.broker.handle('a2', h.request('a2', h.projects[1], BUILD)));
+  assert.equal(build.status, 'deferred');
+  assert.match(build.reason, /heavy run a1\/old/);
+});
+
+const deferRows = (h) => h.logs.filter((e) => e.kind === 'unity-defer');
+
+test('a deferred request writes one unity-defer row, and another only when the reason changes', linuxOnly, async (t) => {
+  let cap = 1;
+  const h = harness(t, { agentCooldownSec: () => 0, maxConcurrent: () => cap });
+  const running = h.broker.handle('a1', h.request('a1', h.projects[0]));
+  const f = h.request('a2', h.projects[1]);
+  await h.broker.handle('a2', f);
+  await h.broker.handle('a2', f);
+  assert.deepEqual(deferRows(h), [{ kind: 'unity-defer', reqId: 'r2', agentId: 'a2', reason: '1 agent Unity runs are running (cap 1); this one starts when a slot frees' }]);
+  cap = 0;
+  await h.broker.handle('a2', f);
+  assert.equal(deferRows(h).length, 2);
+  assert.match(deferRows(h)[1].reason, /cap 0/);
+  h.letGo();
+  await running;
+});
+
+test('seconds counting down in a cooldown reason do not write a new row each tick', linuxOnly, async (t) => {
+  const h = harness(t);
+  const running = h.broker.handle('a1', h.request('a1', h.projects[0]));
+  h.request('a2', h.projects[2]); // another agent waits, so the cooldown holds
+  const f = h.request('a1', h.projects[1]);
+  await h.broker.handle('a1', f);
+  h.clock.now += 5000;
+  await h.broker.handle('a1', f);
+  assert.equal(deferRows(h).length, 1);
+  assert.match(deferRows(h)[0].reason, /^cooldown: /);
+  h.letGo();
+  await running;
+});
+
+test('a deferred merge-gate request is logged as the gate', linuxOnly, async (t) => {
+  let limit = 3;
+  const h = harness(t, { unityProcesses: () => Array.from({ length: limit === 0 ? 3 : 0 }, (_, i) => ({ pid: i + 1 })) });
+  const queue = path.join(h.hive, 'unity-preflight', 'requests');
+  fs.mkdirSync(queue, { recursive: true });
+  const f = path.join(queue, 'gate1.json');
+  fs.writeFileSync(f, JSON.stringify({ project: h.projects[0], args: ['-quit'] }));
+  const running = h.broker.handle('a1', h.request('a1', h.projects[1]));
+  limit = 0;
+  const out = await h.broker.handlePreflight(f);
+  assert.equal(out.status, 'deferred', JSON.stringify(out));
+  const row = deferRows(h).find((e) => e.reqId === 'gate1');
+  assert.deepEqual([row.gate, row.agentId], ['unity-preflight', undefined]);
+  h.letGo();
+  await running;
+});
+
+const gateRequest = (h, name) => {
+  const f = path.join(h.hive, 'unity-preflight', 'requests', name + '.json');
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  fs.writeFileSync(f, JSON.stringify({ project: h.projects[0], args: ['-quit'] }));
+  return f;
+};
+
+test('the slot a gate run frees is kept for the gate\'s next request, then given up', linuxOnly, async (t) => {
+  const { UNITY_GATE_HOLD_DEFAULT_SEC } = loadTs('src/main/unityGateHold.ts');
+  const h = harness(t, { agentCooldownSec: () => 0, maxConcurrent: () => 1 });
+  h.letGo();
+  assert.equal((await h.broker.handlePreflight(gateRequest(h, 'g1'))).result.ok, true);
+  const waiting = h.request('a1', h.projects[1]);
+  const held = await h.broker.handle('a1', waiting);
+  assert.equal(held.status, 'deferred', JSON.stringify(held));
+  assert.match(held.reason, /kept for the merge gate's next run/);
+  assert.equal((await h.broker.handlePreflight(gateRequest(h, 'g2'))).result.ok, true, 'the gate takes the kept slot');
+  h.clock.now += UNITY_GATE_HOLD_DEFAULT_SEC * 1000 - 1;
+  assert.equal((await h.broker.handle('a1', waiting)).status, 'deferred', 'still inside the hold');
+  h.clock.now += 1;
+  assert.equal((await h.broker.handle('a1', waiting)).result.ok, true, 'the hold ended with no gate request');
+});
+
+test('with two slots the hold keeps one and agents may fill the other', linuxOnly, async (t) => {
+  const h = harness(t, { agentCooldownSec: () => 0 });
+  h.letGo();
+  assert.equal((await h.broker.handlePreflight(gateRequest(h, 'g1'))).result.ok, true);
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[1]))).result.ok, true);
+});
+
+test('unityGateHoldSec 0 turns the hold off and a bad value means the default', linuxOnly, async (t) => {
+  const cfg = { sec: 0 };
+  const h = harness(t, { agentCooldownSec: () => 0, maxConcurrent: () => 1, gateHoldSec: () => cfg.sec });
+  h.letGo();
+  assert.equal((await h.broker.handlePreflight(gateRequest(h, 'g1'))).result.ok, true);
+  assert.equal((await h.broker.handle('a1', h.request('a1', h.projects[1]))).result.ok, true, 'no hold at 0');
+  for (const bad of [-5, 1.5, 'x', null]) {
+    cfg.sec = bad;
+    assert.equal((await h.broker.handlePreflight(gateRequest(h, 'g' + String(bad)))).result.ok, true);
+    assert.equal((await h.broker.handle('a2', h.request('a2', h.projects[2]))).status, 'deferred', String(bad));
+    cfg.sec = 0;
+    assert.equal((await h.broker.handlePreflight(gateRequest(h, 'r' + String(bad)))).result.ok, true);
+  }
+  const { unityBrokerConfigDeps } = loadTs('src/main/unityBrokerConfig.ts');
+  assert.equal(unityBrokerConfigDeps(() => ({ unityGateHoldSec: 45 })).gateHoldSec(), 45);
 });

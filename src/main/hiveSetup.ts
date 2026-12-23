@@ -5,7 +5,8 @@ import { CAMP_EFFORT } from '../shared/effort';
 import { CARD_NEEDS, type CardNeed, cardNeedsOf, chromeLaunch } from '../shared/cardNeeds';
 import { CLAUDE_HOOK_ADAPTER, codexClaudeHookCommands } from './claudeHookAdapter';
 import { CODEX_SUBAGENT_CATALOG, catalogFetchedAt, codexNoSubagentArgs, disableCodexSubagents, stripSubagentCatalog } from '../shared/codexSubagents';
-import { CORE_CAP, EMPTY_LAYER, WORKER_PACK_CAP, type ContextManifest, type KindLayer, agentNames, agentServersFirst, buildCore, buildPack, buildPackParts, guardDenialRates, manifestLint, manifestLintToMail, MANIFEST_LINT_MAILED_FILE, CONTEXT_MANIFEST_FILE, memoryFileNames, readGuardDenials, skillNames, workerAgentMcp, workerDisallowedTools, workerSkillOverrides } from './contextPack';
+import { logRows } from './jsonlFollow';
+import { CORE_CAP, EMPTY_LAYER, WORKER_PACK_CAP, type ContextManifest, type KindLayer, agentNames, agentServersFirst, buildCore, buildPack, buildPackParts, guardDenialRates, manifestLint, manifestLintToMail, MANIFEST_LINT_MAILED_FILE, CONTEXT_MANIFEST_FILE, memoryFileNames, skillNames, workerAgentMcp, workerDisallowedTools, workerSkillOverrides } from './contextPack';
 import { agyConfigHasCamp } from './campRole';
 import { CardContextError, priorAssigneeLine } from './cardClone';
 import { type ChildProcess, spawn } from 'node:child_process';
@@ -36,7 +37,6 @@ import { preferredAgentRole } from '../shared/agentRole';
 import { BOSS_WEB_TOOLS, CORE_RATES_TTL_MS, PROTOCOL_STAMP_FILES, PROXY_BIND_ATTEMPTS, PROXY_BIND_BACKOFF_MS, ensureMineIgnore, writeIfChangedIn, type AgentMeta, type HiveMessage, type HiveTask, type McpDefaultsMap, type Registry, type SpawnInjection, type WorkerContext } from './hiveTypes';
 import { COMMANDS_MD, GEMINI_HOOK_SHIM, HIVE_BLENDER_SH, HOOK_SHIM, PROTOCOL_MD, PROXY_BRIDGE_SHIM, listCodexHooks, protocolBossMarkdown } from './hiveDocs';
 import type { HiveManager } from './hive';
-
 
 /** Write the `node` shim described above. Best-effort: on failure the dir is
  *  simply absent from PATH and behavior is exactly as before. */
@@ -172,7 +172,7 @@ export function ensureHive(this: HiveManager): void {
   // log.jsonl gets the structured, non-sensitive fields; the dump stays local.
   const want = ['fleet.json', 'fleet.json.tmp', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.camp-activity/', '.DS_Store',
     // Card 5368: the migration's full tasks.json backup and the archive lock stay local.
-    'tasks.json.bak-archive-*', 'tasks-archive.lock'];
+    'tasks.json.bak-archive-*', 'tasks-archive.lock', 'speed-summary.md', 'speed-summary.md.tmp', 'unity-run-history.json'];
   let lines: string[] = [];
   if (this.store.exists(gitignore)) { try { lines = this.store.readText(gitignore).split('\n'); } catch { lines = []; } }
   const missing = want.filter((w) => !lines.includes(w));
@@ -425,7 +425,6 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   if (meta.isGod) reg.godId = meta.id;
   this.atomicWriteJson(join(root, 'registry.json'), reg);
   if (!prev && !meta.isGod && !meta.isAssistant && !meta.directAssignOnly) this.poolEnrollSink?.(meta.id, role);
-  this.appendLog({ kind: 'spawn', agentId: meta.id, name: meta.name, isGod: !!meta.isGod });
   if (meta.isGod) this.scheduleCampMcpCheck(meta);
   if (meta.isGod && this.standingDispatcher) this.ensureDispatcher(root);
   // Only logs on an invalid cwd (rare) — not a per-spawn line, so no log spam.
@@ -436,6 +435,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   this.refreshTaskViews(true);
   // Read before the spawn: a fresh session's first turn gets exactly this work.
   const fresh = this.startPrompt(meta, dir, root);
+  this.appendLog({ kind: 'spawn', agentId: meta.id, name: meta.name, isGod: !!meta.isGod, cardId: meta.isGod ? undefined : fresh.cardId ?? reg.agents[meta.id].spawnedFor?.[0] });
   let start: { text: string; typeIt: boolean; input: StartWork; cardId?: string } = opts.resumePrompt ? { text: opts.resumePrompt, typeIt: true, input: fresh.input } : fresh;
   // A Claude session sees the start text only when it is typed; other engines always get it. A resume prompt names no mail.
   this.nudges.startSession(meta.id, !opts.resumePrompt && (start.typeIt || !isClaudeProvider(meta.provider ?? 'claude')) ? fresh.namedIds : []);
@@ -1545,7 +1545,7 @@ export function lintManifestOnce(this: HiveManager, manifest: ContextManifest): 
 export function coreRates(this: HiveManager, root: string): Partial<Record<string, number>> {
   const now = Date.now();
   if (!this.coreRatesCache || now - this.coreRatesCache.at > CORE_RATES_TTL_MS) {
-    this.coreRatesCache = { at: now, rates: guardDenialRates(readGuardDenials(join(root, 'log.jsonl')), now) };
+    this.coreRatesCache = { at: now, rates: guardDenialRates(logRows(root).rows('guard-deny'), now) };
   }
   return this.coreRatesCache.rates;
 }

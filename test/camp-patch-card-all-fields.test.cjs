@@ -3,6 +3,7 @@
 // Live 2026-11-30: the Boss sent patch_card resultsAppend; the tool's schema lacked it,
 // stripped it silently and the harness refused an {id}-only patch as "nothing to change".
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -50,7 +51,7 @@ test('create_card and patch_card carry approvalRequired onto the ledger', (t) =>
     act, body, tasks, sender: 'boss', isBoss: true, now: 'now'
   });
   const created = handleCampMcpCall('create_card', {
-    id: 'c', title: 'Review UI', project: 'PokeCamp', assignee: 'worker', approvalRequired: true
+    id: 'c', title: 'Review UI', project: 'PokeCamp', ...HARM, assignee: 'worker', approvalRequired: true
   }, ctx);
   const create = plan(JSON.parse(created.content[0].text).createPayload, []);
   assert.equal(create.card.approvalRequired, true);

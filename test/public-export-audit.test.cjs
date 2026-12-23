@@ -9,7 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
 
-const { DENYLIST_ROT13, rot13, auditTree } = require('../scripts/public-export-audit.cjs');
+const { DENYLIST_ROT13, rot13, auditTree, brandWarnings } = require('../scripts/public-export-audit.cjs');
 
 const REPO_ROOT = path.join(__dirname, '..');
 const AUDIT_CLI = path.join(REPO_ROOT, 'scripts', 'public-export-audit.cjs');
@@ -85,4 +85,52 @@ test('current repo tree contains no denylisted machine, studio, or telemetry ide
     [],
     'scrub denylisted machine/studio/telemetry identifiers from the repo so public exports stay clean'
   );
+});
+
+test('research/ is skipped only at the tree root, as the export removes only that one', () => {
+  withTempDir((dir) => {
+    fs.mkdirSync(path.join(dir, 'research'));
+    fs.writeFileSync(path.join(dir, 'research', 'x.md'), 'Munder Difflin\n');
+    fs.mkdirSync(path.join(dir, 'docs', 'research'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'docs', 'research', 'x.html'), '<h1>Munder Difflin</h1>\n');
+
+    assert.deepEqual(brandWarnings(dir), ['docs/research/x.html:1: upstream branding outside a credit section']);
+
+    const [term] = DENYLIST_ROT13.map(rot13);
+    fs.writeFileSync(path.join(dir, 'research', 'x.md'), term);
+    fs.writeFileSync(path.join(dir, 'docs', 'research', 'x.html'), term);
+    const offenders = auditTree(dir);
+    assert.equal(offenders.length, 1);
+    assert.match(offenders[0], /^docs\/research\/x\.html:/);
+  });
+});
+
+test('upstream branding in public text is a warning, with the credit section exempt', () => {
+  withTempDir((dir) => {
+    fs.writeFileSync(path.join(dir, 'README.md'), [
+      '# Camp',
+      '<!-- upstream-credit -->',
+      'A fork of Munder Difflin.',
+      '<!-- /upstream-credit -->',
+      'Spec id: munder-difflin/hire@1',
+      'Welcome to Munder Difflin',
+    ].join('\n'));
+    fs.mkdirSync(path.join(dir, 'docs'));
+    fs.writeFileSync(path.join(dir, 'docs', 'X.md'), 'parked by Munder Difflin\n');
+    fs.mkdirSync(path.join(dir, 'docs', 'hires', 'spec'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'docs', 'hires', 'spec', 'X.md'), 'Open munderdifflin://hire\nA role for Munder Difflin\n');
+    fs.mkdirSync(path.join(dir, 'src'));
+    fs.writeFileSync(path.join(dir, 'src', 'title.ts'), "export const T = 'Munder Difflin';\n");
+
+    assert.deepEqual(brandWarnings(dir).sort(), [
+      'README.md:6: upstream branding outside a credit section',
+      'docs/X.md:1: upstream branding outside a credit section',
+      'docs/hires/spec/X.md:2: upstream branding outside a credit section',
+    ]);
+    assert.deepEqual(auditTree(dir), [], 'branding never fails the export');
+
+    const cli = spawnSync(process.execPath, [path.join(REPO_ROOT, 'scripts', 'public-export-audit.cjs'), dir], { encoding: 'utf8' });
+    assert.equal(cli.status, 0);
+    assert.match(cli.stderr, /WARN README\.md:6/);
+  });
 });

@@ -32,7 +32,7 @@ export class SuiteLeakError extends Error {
   constructor(message: string, readonly leaks: readonly string[]) { super(message); }
 }
 export const suiteLeakLabel = (folder: string): string => `suite temp leak: ${folder}`;
-export type CampSuiteResult = { ok: true; line: string } | { ok: false; reason: string; failing: string[]; /** Card 601: the failing tests the target is red on too (not caused by the candidate), the only ones a fix card is filed for. */ redOnTarget?: string[]; messages?: SuiteRedMessage[]; /** The test files of the failing tests, for a bisect that reruns only them. */ files?: string[] };
+export type CampSuiteResult = { ok: true; line: string } | { ok: false; reason: string; failing: string[]; /** Card 601: the failing tests the target is red on too (not caused by the candidate), the only ones a fix card is filed for. */ redOnTarget?: string[]; messages?: SuiteRedMessage[]; /** The test files of the failing tests, for a bisect that reruns only them. */ files?: string[]; /** The target's run could not verify, not the candidate's: the hold does not charge the branch. */ onTarget?: true };
 /** A declined red test with the assertion message node reported, for the gate log (never mailed). */
 export interface SuiteRedMessage { label: string; message: string }
 export const SUITE_RED_MESSAGE_MAX = 600;
@@ -41,6 +41,7 @@ export interface CampSuiteConflict { files: string[] }
 export type CampSuiteEvidence = CampSuitePlan & ({ result: CampSuiteResult } | { rebaseFailure: string; conflict?: CampSuiteConflict; targetHeld?: TargetHeld });
 
 import { execInGroup } from './jobDeadline';
+import type { FileTime } from './suiteRowFields';
 const exec = promisify(execFile);
 /** Per-test limit: the slowest test in a green full run took 28.6 s under 16-way load (card 852), so 120 s is about 4x that. */
 export const SUITE_TEST_TIMEOUT_MS = 120_000;
@@ -53,6 +54,8 @@ export default async function* (events) {
   for await (const { type, data } of events) {
     if (type === 'test:summary' && !data.file) {
       yield JSON.stringify({ type, counts: data.counts }) + '\\n';
+    } else if (type === 'test:complete' && data.nesting === 0 && data.file?.endsWith(data.name)) {
+      yield JSON.stringify({ type: 'file-time', file: data.file, ms: data.details?.duration_ms }) + '\\n';
     } else if (type === 'test:start' || type === 'test:fail') {
       const { name, nesting, file, todo } = data;
       const { failureType, exitCode, signal, message: errorMessage, cause } = data.details?.error ?? {};
@@ -69,6 +72,7 @@ export interface SuiteRun {
   tests: number;
   failed: number;
   failures: SuiteFailure[];
+  fileTimes?: FileTime[];
 }
 
 /** Test files that must pass on every merge: a red base never excuses them, because the Boss's MCP server
@@ -81,11 +85,14 @@ export const MUST_PASS_TEST_FILES: ReadonlySet<string> = new Set([
 export function parseRun(cwd: string, stdout: string, status: number): SuiteRun {
   const failures: SuiteFailure[] = [];
   const ancestry: string[] = [];
+  const fileTimes: FileTime[] = [];
   let summary: { tests: number; failed: number } | undefined;
   for (const line of stdout.trim().split('\n')) {
     const event = JSON.parse(line);
     if (event.type === 'test:summary') {
       summary = event.counts;
+    } else if (event.type === 'file-time') {
+      fileTimes.push([relative(cwd, resolve(cwd, event.file)), event.ms]);
     } else if (event.type === 'test:start') {
       ancestry.length = event.nesting;
       ancestry.push(event.name);
@@ -103,7 +110,7 @@ export function parseRun(cwd: string, stdout: string, status: number): SuiteRun 
   const totals = summary && { tests: summary.tests, failed: summary.failed };
   const incomplete = suiteIncompleteReason({ totals, exitStatus: status, failures: failures.length });
   if (incomplete || !totals) throw new Error(`the test runner did not report a complete suite: ${incomplete ?? 'no plan line: it printed no totals'}`);
-  return { tests: totals.tests, failed: totals.failed, failures };
+  return { tests: totals.tests, failed: totals.failed, failures, ...(fileTimes.length ? { fileTimes } : {}) };
 }
 
 /** The `node --test` arguments of a gate run. A test over the timeout fails red (testTimeoutFailure) naming itself. */
@@ -316,6 +323,8 @@ export interface CampSuiteOptions {
   runSnapshot?: (repo: string, head: string, signal?: AbortSignal, files?: readonly string[]) => Promise<SuiteRun>;
   /** Called once per suite run with how its take of the host suite lock went (suiteLock.ts). */
   onSuiteLock?: (info: { held: boolean; waitedMs: number }) => void;
+  /** Called after the candidate's run, not a rerun or a base run, with how long each test file took. */
+  onRun?: (info: { candidate: string; fileTimes: readonly FileTime[] }) => void;
   /** Aborts the run in flight (the gate job timed out). */
   signal?: AbortSignal;
   /** Runs only these test files instead of the whole suite (a narrowed batch bisect). */
@@ -376,6 +385,7 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
     const baselineSnapshot = options?.runSnapshot ?? ((repo: string, head: string, signal?: AbortSignal, files?: readonly string[]) => runSnapshot(node, repo, head, { ...options, failOnLeak: false }, signal, files));
     // One suite at a time: candidate, then the rerun of its red files, then the base, each only if the one before left failures.
     const candidate = await snapshot(plan.repo, revision, options?.signal, options?.files);
+    options?.onRun?.({ candidate: plan.candidate, fileTimes: candidate.fileTimes ?? [] });
     if (candidate.failures.length === 0) {
       return { ok: true, line: `${command}: ${candidate.tests} tests, ${candidate.failed} failed` };
     }
@@ -433,6 +443,6 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
       : { ok: true, line: `${command}: ${candidate.tests} tests, ${candidate.failed} failed (also failing on target)` };
   } catch (error) {
     if (error instanceof SuiteLeakError) return { ok: false, reason: `Full Camp suite on ${revision.slice(0, 8)}: ${error.message}`, failing: error.leaks.map(suiteLeakLabel) };
-    return { ok: false, reason: `Full Camp suite could not verify ${revision.slice(0, 8)}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`, failing: [] };
+    return { ok: false, reason: `Full Camp suite could not verify ${revision.slice(0, 8)}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`, failing: [], ...(revision === plan.base && plan.base !== plan.candidate ? { onTarget: true as const } : {}) };
   }
 }

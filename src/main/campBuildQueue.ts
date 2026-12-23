@@ -3,7 +3,7 @@ import { access, readlink } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { loadavg, cpus } from 'node:os';
 import { promisify } from 'node:util';
-import { inBackgroundPriority } from './agentScope';
+import { inBuildPriority } from './agentScope';
 
 const exec = promisify(execFile);
 const target = 'refs/heads/lime/local';
@@ -182,7 +182,7 @@ export class CampBuildQueue {
       : (await exec('git', ['-C', repo, 'show', `${sha}:local-build.sh`], { timeout: gitTimeoutMs })).stdout;
     const timeoutMs = this.options.buildTimeoutMs ?? defaultBuildTimeoutMs;
     const status = await new Promise<number | null>((resolve, reject) => {
-      const run = inBackgroundPriority('bash', ['-s', '--', 'autobuild', repo, sha, installDir]);
+      const run = inBuildPriority('bash', ['-s', '--', 'autobuild', repo, sha, installDir]);
       const child = spawn(run.file, run.args, {
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: true,

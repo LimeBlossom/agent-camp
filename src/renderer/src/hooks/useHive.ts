@@ -415,16 +415,7 @@ export function useHive(config: HarnessConfig | null): void {
     let cancelled = false;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
     useStore.getState().setGodStatus('booting');
-    const t = setTimeout(async () => {
-      if (cancelled) return;
-      const live = await window.cth.listPtys().catch(() => []);
-      if (live.some((p) => p.id === GOD_PTY)) { // already running — keep restored entry
-        if (!cancelled) useStore.getState().setGodStatus('ready');
-        return;
-      }
-      // Synchronous guard (no await between check and set) → exactly one spawn.
-      if (cancelled || godSpawning.current) return;
-      godSpawning.current = true;
+    const startBoss = async (): Promise<void> => {
       useStore.getState().removeAgent(GOD_ID); // clear any stale restored entry
 
       // A prior rename (Edit Agent panel → renameAgent() → hive.ts's renameAgent())
@@ -458,9 +449,8 @@ export function useHive(config: HarnessConfig | null): void {
         resume: false,
         hive: { id: GOD_ID, name: godName, provider: godProvider, cwd: config.harnessHome!, isGod: true, role: 'orchestrator (boss)' }
       });
-      if (cancelled) { godSpawning.current = false; return; }
+      if (cancelled) return;
       if (!res.ok) {
-        godSpawning.current = false;
         if (res.held) {
           // Keep godStatus='booting' while the Boss SDK wake runs and retry so the Boss terminal starts once it ends.
           const delay = bossHoldRetryDelay(godHoldAttempts.current++);
@@ -527,6 +517,25 @@ export function useHive(config: HarnessConfig | null): void {
         } catch { /* PTY may have died during startup */ }
         finally { bootGraceUntil.current[GOD_ID] = 0; }
       })();
+    };
+    const t = setTimeout(async () => {
+      if (cancelled) return;
+      const live = await window.cth.listPtys().catch(() => []);
+      if (live.some((p) => p.id === GOD_PTY)) { // already running — keep restored entry
+        if (!cancelled) useStore.getState().setGodStatus('ready');
+        return;
+      }
+      // Synchronous guard (no await between check and set) → exactly one spawn.
+      if (cancelled || godSpawning.current) return;
+      godSpawning.current = true;
+      try {
+        await startBoss();
+      } catch (e) {
+        console.warn('[boss] start failed', e);
+        if (!cancelled) useStore.getState().setGodStatus('failed');
+      } finally {
+        godSpawning.current = false; // a flag left set would refuse every later respawn in this window
+      }
     }, 1200);
     return () => { cancelled = true; clearTimeout(t); if (retryTimer) clearTimeout(retryTimer); };
   }, [config?.onboardingComplete, config?.harnessHome, godEpoch]);
@@ -1017,7 +1026,6 @@ export function useHive(config: HarnessConfig | null): void {
       disposeTerminal(a.ptyId);
       if (a.isGod) {
         useStore.getState().removeAgent(a.id);
-        godSpawning.current = false;
         setGodEpoch((n) => n + 1);
       } else {
         useStore.getState().sleepAgent(a.id);

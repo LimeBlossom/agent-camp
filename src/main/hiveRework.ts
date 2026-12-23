@@ -347,7 +347,8 @@ export function buildReworkPatch(this: HiveManager, sender: string, msg: HiveMes
     ...(review ? { reviewSendBacks } : {}),
     sendBackHistory: [...(Array.isArray(card.sendBackHistory) ? card.sendBackHistory : []), { answer, when: now }]
   };
-  const rejected = this.cardWorkHead(card);
+  // A branchless card names no work head of its own; unrecorded, work queued for the rejected head goes on.
+  const rejected = this.cardWorkHead(card) ?? msg.reworkHead ?? this.openReviewCardsOf(cardId).map((t) => t.reviewOf?.head).find(Boolean) ?? (card.review as { head?: string } | undefined)?.head;
   if (rejected) patch.sentBackHead = { head: rejected, at: now, by: sender };
   const landed = landedTestsStep(card as unknown as StepsCard & Record<string, unknown>, sender, now);
   if (landed) patch.stepsDone = [...(Array.isArray(card.stepsDone) ? card.stepsDone : []), landed] as HiveTask['stepsDone'];

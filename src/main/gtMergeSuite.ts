@@ -37,7 +37,12 @@ export interface GtSnapshotRun {
   editMode: SuiteRun | null;
 }
 
+/** The tests the target itself fails, as the gate's baseline run found them. */
+export interface GtRedBaseline { repo: string; base: string; lanes: GtLanes; failing: string[] }
+
 export interface GtSuiteOptions {
+  /** Told of a red baseline; a throw from it never changes the gate result. */
+  onRedBaseline?: (red: GtRedBaseline) => void;
   /** Runs the three lanes on one committed snapshot; tests fake it. */
   runSnapshot?: (repo: string, head: string, signal?: AbortSignal, lanes?: GtLanes) => Promise<GtSnapshotRun>;
   /** The paths that differ between base and candidate; tests fake it. Null when git could not say. */
@@ -170,11 +175,15 @@ export async function runGtMergeSuite(plan: CampSuitePlan, options?: GtSuiteOpti
     if (failures.length === 0) return { ok: true, line: laneSummary(candidate) };
     revision = plan.base;
     const base = await baselineRun(plan.repo, plan.base, lanes, () => snapshot(plan.repo, plan.base, options?.signal, lanes));
-    const regressions = suiteRegressions(failures, snapshotFailures(base));
+    const onTarget = snapshotFailures(base);
+    if (onTarget.length) {
+      try { options?.onRedBaseline?.({ repo: plan.repo, base: plan.base, lanes, failing: onTarget.map((f) => f.label) }); } catch { /* the verdict stands */ }
+    }
+    const regressions = suiteRegressions(failures, onTarget);
     if (regressions.length === 0) {
       revision = plan.candidate;
       if (candidate.editMode?.tests === 0) throw new Error('EditMode ran no tests because Unity compilation failed');
-      return { ok: true, line: `${laneSummary(candidate)} (also failing on target)` };
+      return { ok: true, line: `${laneSummary(candidate)} ${GT_RED_BASELINE_NOTE}` };
     }
     return {
       ok: false,
@@ -183,7 +192,7 @@ export async function runGtMergeSuite(plan: CampSuitePlan, options?: GtSuiteOpti
       messages: regressions.flatMap(({ label, message }) => (message ? [{ label, message }] : []))
     };
   } catch (error) {
-    return { ok: false, reason: `WWR gate could not verify ${revision.slice(0, 8)}: ${firstLine(error)}`, failing: [] };
+    return { ok: false, reason: `WWR gate could not verify ${revision.slice(0, 8)}: ${firstLine(error)}`, failing: [], ...(revision === plan.base && plan.base !== plan.candidate ? { onTarget: true as const } : {}) };
   }
 }
 
@@ -250,7 +259,9 @@ export async function bisectGtBatchNarrowed<T>(items: readonly T[], gate: (items
   }
 }
 
-type GitCmd = (cwd: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
+export type GitCmd = (cwd: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
+/** Ends the line of a green whose failures the target has too: such a green answers for that target only. */
+export const GT_RED_BASELINE_NOTE = '(also failing on target)';
 const BATCH_COMMIT_IDENTITY = ['-c', 'user.name=Camp', '-c', 'user.email=camp@localhost'];
 
 /** The tree of a commit; the gate's verdict depends on it alone. */
@@ -381,6 +392,8 @@ export function brokerEditModeRunner(queue: () => BrokerQueue | null, options: B
     if (!q) throw new Error('the hive is disabled, so the Unity broker cannot run EditMode');
     const reqId = `gt-gate-${clock.now()}-${Math.random().toString(36).slice(2, 8)}`;
     await q.submit(reqId, { project, args: ['-runTests', '-testPlatform', 'EditMode', '-testResults', EDITMODE_RESULTS_NAME], timeoutSec: GT_EDITMODE_TIMEOUT_SEC });
+    // A capped quit drain aborts and exits at once, before the next poll could stop Unity.
+    signal?.addEventListener('abort', () => options.cancel?.(reqId), { once: true });
     const queuedAt = clock.now();
     let claimedAt: number | null = null;
     let abandoned: { why: string; at: number } | null = null;

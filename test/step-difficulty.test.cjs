@@ -6,6 +6,7 @@
 // the top model. A step's own difficulty picks its session's model and effort, the card's
 // is the fallback, and an escalation raises only the step it was sent on.
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -209,7 +210,7 @@ test('an escalation stored without a step has expired, and one on the current st
 test('create_card and patch_card accept steps[].difficulty and refuse an invalid one', () => {
   const { createCard, patchCard, CAMP_MCP_TOOLS } = loadTs('src/main/campTools.ts');
   const writeFileFn = () => {};
-  const made = createCard({ title: 'T', assignee: 'charmander-mv1d931e', project: 'PokeCamp', kind: 'code', difficulty: 'hard', steps: KEYED, outboxDir: '/o', writeFileFn });
+  const made = createCard({ title: 'T', assignee: 'charmander-mv1d931e', project: 'PokeCamp', ...HARM, kind: 'code', difficulty: 'hard', steps: KEYED, outboxDir: '/o', writeFileFn });
   assert.equal(made.ok, true, made.error);
   assert.deepEqual(made.createPayload.body.steps, KEYED);
   const patched = patchCard({ id: 'c1', steps: KEYED, outboxDir: '/o', writeFileFn });
@@ -248,6 +249,8 @@ test('the Boss prompt texts that describe steps mention a step difficulty', asyn
   const proto = fs.readFileSync(path.join(home, 'hive', 'PROTOCOL-BOSS.md'), 'utf8');
   const section = proto.slice(proto.indexOf('**Set `difficulty`'), proto.indexOf('**Set `kind`'));
   assert.match(section, /step/, 'the difficulty guide says a step can carry its own');
+  assert.match(section, /on every card you create\*\*, by your own judgment/);
+  assert.doesNotMatch(section, /Start cards at|raise one only|clearly not normal/, 'no standing offset on the Boss\'s difficulty');
 });
 
 test("the step view carries a step's difficulty only when it differs from the card's", () => {

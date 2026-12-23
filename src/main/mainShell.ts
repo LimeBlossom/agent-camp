@@ -21,6 +21,8 @@ import { isDev, setBootDev } from './mainBoot';
 import { imageRpc } from './hostImageRpc';
 import { decryptAllSecrets, setSecret, deleteSecret } from './integrations';
 import { createHostSupervisor, type HostState } from './hostSupervisor';
+import { hangEvidence } from './hostHangEvidence';
+import { heldTerminalPids, reapTreesNow } from './procKill';
 import { utilityHostHandle } from './hostTransport';
 import { desktopEnqueueRpc, forwardDesktopPublishes, withDesktopState } from './hostDesktopSeam';
 import { installHostForwarders, hostMessageRouter } from './hostForwarders';
@@ -170,6 +172,8 @@ export function installMainShell(): void {
     init: initSnapshot,
     clock: { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id as NodeJS.Timeout) },
     log: (kind, fields) => log({ kind, ...fields }),
+    describeHang: (pid, silentMs) => hangEvidence(pid, silentMs),
+    heldTerminals: (pid) => { const pids = heldTerminalPids(pid); return () => { reapTreesNow(pids); return { pids }; }; },
     onStatus: (s) => {
       lastStatus = s;
       if (s.state === 'down' || s.state === 'failed') hostPtys = { n: 0, owners: {} };

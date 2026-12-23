@@ -123,7 +123,8 @@ test('a WebGL build waits while another worktree is building in the store Librar
   await h.run(h.proj.A, WEB);
   fs.writeFileSync(path.join(h.proj.B, 'slow'), '');
   const running = h.run(h.proj.B, WEB);
-  const waiting = await h.run(h.proj.A, WEB);
+  // Not a heavy method, so the store lock is what holds it.
+  const waiting = await h.run(h.proj.A, { args: ['-quit', '-buildTarget', 'WebGL'] });
   assert.equal(waiting.status, 'deferred');
   assert.match(waiting.reason, /holds the shared WebGL Library/);
   const done = await running;

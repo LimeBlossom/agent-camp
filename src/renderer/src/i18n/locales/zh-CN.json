@@ -1364,6 +1364,7 @@
     "sortDefault": "默认",
     "sortNewest": "最新优先",
     "sortOldest": "最早优先",
+    "sortPriority": "优先级",
     "clearFilters": "清除",
     "colTodo": "待办",
     "colDoing": "进行中",

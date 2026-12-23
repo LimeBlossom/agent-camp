@@ -91,7 +91,7 @@ export const DEFAULT_DROP_FOLDERS: readonly DropFolderConfig[] = [
     to: 'boss',
     subject: 'Card proposal: {{title}}',
     body: [
-      'A Claude session outside the hive proposes a card. Create it with create_card (you pick the assignee), fold it into an existing card, or drop it. Nothing replies to the proposer.',
+      'A Claude session outside the hive proposes a card. Create it with create_card (you pick the assignee), fold it into an existing card, or drop it. Drop a nit-pick: a PokeCamp card is only for lost work, a blocked merge, Lime\'s time wasted or something Lime asked for. Nothing replies to the proposer.',
       '',
       'Project: {{project}}',
       'Proposal file: {{filename}}',

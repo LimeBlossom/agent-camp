@@ -26,6 +26,7 @@ import { bossJailOn } from './bossJail';
 import { UNITY_RESULTS_PRUNE_EVERY_MS, pruneUnityResults, unityResultsDirs } from './unityResultsPrune';
 import { execFile, execFileSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { logRows } from './jsonlFollow';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { Session as InspectorSession } from 'node:inspector';
@@ -140,11 +141,9 @@ export function installServices(): void {
     verdicts: () => { try { return JSON.parse(readFileSync(join(hive.root() ?? '', 'merge-review-verdicts.json'), 'utf8')) as MergeReviewVerdicts; } catch { return {}; } },
     authorOf: (q) => reviewAuthorOf((hive.tasks() as { tasks?: unknown }).tasks, q),
     cardInfo: (id) => { const c = (hive.tasks() as { tasks?: Array<{ id?: string; status?: string; project?: string }> }).tasks?.find((t) => t?.id === id); return c ? { status: c.status, project: c.project } : undefined; },
-    reviewHistory: () => readFileSync(join(hive.root() ?? '', 'log.jsonl'), 'utf8').split('\n').filter((l) => l.includes('"kind":"merge-review"')).flatMap((l) => {
-      try {
-        const e = JSON.parse(l) as { kind?: string; ts?: number; repo?: string; head?: string; ok?: boolean; findings?: number; costUsd?: number; cardId?: string; assignee?: string };
-        return e.kind === 'merge-review' && e.head && e.repo ? [{ repo: e.repo, head: e.head, at: e.ts ?? 0, ok: !!e.ok, findings: e.findings ?? 0, costUsd: e.costUsd ?? 0, cardId: e.cardId, assignee: e.assignee }] : [];
-      } catch { return []; }
+    reviewHistory: () => logRows(hive.root() ?? '').rows('merge-review').flatMap((row) => {
+      const e = row as { ts?: number; repo?: string; head?: string; ok?: boolean; findings?: number; costUsd?: number; cardId?: string; assignee?: string };
+      return e.head && e.repo ? [{ repo: e.repo, head: e.head, at: e.ts ?? 0, ok: !!e.ok, findings: e.findings ?? 0, costUsd: e.costUsd ?? 0, cardId: e.cardId, assignee: e.assignee }] : [];
     }),
     publishFindings: (f) => { writeFileSync(join(hive.root() ?? '', 'merge-review-scorecard.json'), JSON.stringify(f, null, 1)); },
     findingsLanded: (f) => hive.recordLandedFindings(f),
@@ -168,6 +167,7 @@ export function installServices(): void {
   hive.setMergeListener((m) => { void mergeReviewer.onMerged(m); void wwrReferenceRegen.onMerged(m); });
   designReview = createDesignReview({
     now: () => Date.now(),
+    newScopeLastRound: () => readConfig().designNewScopeLastRound,
     card: (id) => ((hive.tasks() as { tasks?: Array<Record<string, unknown>> }).tasks ?? []).find((t) => t?.id === id) ?? null,
     runReview: routedRunReview<DesignReviewJob>({
       refusal: reviewCreditRefusal,
@@ -570,6 +570,7 @@ export function bootstrapHiveServices(): void {
   try { const swept = hive.sweepOpenAskCards(); if (swept.length) console.log(`[open-ask-sweep] blocked ${swept.length} card(s) with an open Lime ask: ${swept.join(', ')}`); } catch (e) { console.error('[open-ask-sweep] failed:', e); }
   syncDormancyWithRoster(true); // roster agents sleep until they have work; stale entries archive
   try { mkdirSync(join(hive.root()!, 'wake-requests'), { recursive: true }); } catch { /* no hive root yet */ }
+  void logRows(hive.root() ?? '').rowsAsync('session'); // the first pass over log.jsonl, in chunks, before a caller needs it at once
   hive.startRouter();
   startCampBuildQueue();
   void wwrReferenceRegen.request(); // commits made into GT while Camp was down

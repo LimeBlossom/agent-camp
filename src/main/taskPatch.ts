@@ -13,6 +13,7 @@ import { testsReadyThen } from '../shared/agentRole';
 import { singleCardAssignmentRefusal, singleCardWakeRefusal } from '../shared/spawnedWorkers';
 import { claudeConfigHardCard, claudeConfigRaiseEntry, type DifficultyRaised } from './claudeConfigFence';
 import { artCodeKindError, artDifficultyError, artKindHintError, artOutputFiles, isArtCard } from '../shared/workKind';
+import { campCardBarError, harmShapeError } from '../shared/campCardBar';
 import { cardSteps, currentStep, type StepsCard } from '../shared/cardSteps';
 import { isBacklogged } from '../shared/backlog';
 import { hasOpenAsk } from '../shared/openAsk';
@@ -121,6 +122,8 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
       const depVal = validateDependencies(newId, b.dependsOn as string[], cards as TaskLike[]);
       if (!depVal.valid) return { ok: false, id: newId, reason: depVal.reason ?? 'invalid dependencies' };
     }
+    const barErr = m.sender === 'harness' || m.sender === 'human' ? harmShapeError(b) : campCardBarError(b);
+    if (barErr) return { ok: false, id: newId, reason: barErr };
     const rest = withAppends({}, b, m.now, m.sender) as Raw;
     const card: Raw = { id: newId, status: 'todo', dependsOn: [], createdAt: m.now, ...rest };
     if (card.status === 'doing' && isBacklogged(card)) card.status = 'todo';
@@ -280,7 +283,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   if (b.symptomCheck !== undefined && card.symptomCheckVerified !== undefined) patch.symptomCheckVerified = undefined;
   if (patch.sendBacks !== undefined) {
     // Card 2450: the head sent back, so a done at it (or before it) is refused rather than merged again.
-    const rejected = sentBackWorkHead(card, m.worktreeHead);
+    const rejected = sentBackWorkHead(card, m.worktreeHead) ?? (card.review as { head?: string } | undefined)?.head;
     if (rejected) patch.sentBackHead = { head: rejected, at: m.now, by: m.sender };
   }
   if (m.isBoss && (b.status === 'todo' || b.status === 'doing')) {

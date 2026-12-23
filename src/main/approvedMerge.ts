@@ -11,6 +11,7 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { HOST_HANG_MS } from './hostSupervisor';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -194,7 +195,7 @@ export function approveReplyLine(a: Pick<ApproveAction, 'branch' | 'target' | 'h
 export { type ApproveClass, APPROVE_ALLOWLIST, classifyApproveAnswer, classifyAskAnswer } from '../shared/askAnswerClass';
 
 /** A git child that stalls (a lock, a dead mount) must not hold the router: it fails the call instead. */
-const GIT_SYNC_TIMEOUT_MS = 120_000;
+export const GIT_SYNC_TIMEOUT_MS = HOST_HANG_MS / 4;
 export type GitResult = { status: number; stdout: string; stderr: string };
 export type ApprovedGitRunner = (cwd: string, args: string[], input?: string) => GitResult;
 /** The real adapter: one spawnSync of git -C cwd. */

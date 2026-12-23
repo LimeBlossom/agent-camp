@@ -47,6 +47,7 @@ import { withClaudeConfigDifficulty } from './claudeConfigFence';
 import { BOSS_DIGEST_BODY_CHARS, BOSS_DIGEST_FILE, DROP_NOTICE_HEAD_CHARS, HOP_CAP, MAX_CAMP_SUITE_RETRIES, OUTBOX_SETTLE_MS, REVIEW_ACCEPTED_FILE, isAwaitedReceiptId, repairLiteralLineBreaksInJsonStrings, sha256Hex, shortRand, stamp, withPriorityLevel, type AgentMeta, type HiveMessage, type HiveTask, type MessageAct, type Registry } from './hiveTypes';
 import { oneLine } from './hiveDocs';
 import type { HiveManager } from './hive';
+import { isReviewReplayFile, waitingDoneDead } from './deadDone';
 import { suiteLandingOutcome } from './hiveSuiteLanding';
 import { isDeepStrictEqual } from 'node:util';
 import { computeWaitingOn } from '../shared/waitingOn';
@@ -644,7 +645,17 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         this.suiteLandingCtx.delete(full);
         continue;
       }
-      if (this.campSuiteOutbox.get(full) === null) { noteOutboxSkip(this, full, id, 'camp-suite-queued', this.suiteLandingCtx.get(full)?.branch ? { branch: this.suiteLandingCtx.get(full)?.branch } : undefined); continue; }
+      if (this.campSuiteOutbox.get(full) === null) {
+        const landing = this.suiteLandingCtx.get(full);
+        const dead = waitingDoneDead(this, id, f, full);
+        if (!dead) { noteOutboxSkip(this, full, id, 'camp-suite-queued', landing?.branch ? { branch: landing.branch } : undefined); continue; }
+        // The queued job stays: its run sees the done gone and counts itself out. The refusal below archives the done.
+        this.campSuiteOutbox.delete(full);
+        this.campSuiteRetries.delete(full);
+        this.suiteLandingCtx.delete(full);
+        this.clearVerifying(full);
+        this.appendLog({ kind: 'suite-job-dropped', branch: landing?.branch ?? null, target: landing?.target ?? null, card: dead.card, from: id, file: f, reason: dead.reason });
+      }
       this.loadGateHolds();
       if (this.gateHoldWaits(full)) { noteOutboxSkip(this, full, id, 'gate-hold'); continue; }
       const wait = this.typecheckWaits.get(full);
@@ -811,7 +822,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         if (msg.act === 'done' && isWrapUpAck(msg.subject)) msg.act = 'inform';
         if (msg.act === 'done') {
           if (msg.rework) this.withGitReads(writtenAtMs, () => this.refuseRework(id, partial, msg));
-          if (REVIEW_ACCEPTED_FILE.test(f) && msg.cardId && f.startsWith(`review-accepted-${msg.cardId}`) && !this.settleReviewReplay(id, msg, outbox, f, full)) {
+          if (isReviewReplayFile(f, msg.cardId) && !this.settleReviewReplay(id, msg, outbox, f, full)) {
             routed++;
             continue;
           }
@@ -830,6 +841,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
           throw new Error(workMailRefusal(msg.to));
         } else {
           this.routeMessage(msg);
+          if (msg.act === 'request' || msg.act === 'query' || msg.act === 'propose') this.recordExit(id, msg.cardId ?? null, msg.act);
         }
         this.store.rename(full, join(outbox, '.sent', f)); // archive, don't reprocess
         routed++;
@@ -1036,10 +1048,10 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
             }
             this.campSuiteOutbox.set(full, result);
             // The lane holds until this result's merge lands or is declined: the next job must not read a stale target.
-            const wait = this.suiteLandingWait(full, { gtLane: instruction.kind === 'GT', repo: instruction.repo, target: instruction.target, branch: instruction.branch, ...(pendingCard ? { cardId: pendingCard } : {}), head: instruction.candidate });
+            const wait = this.suiteLandingWait(full, { gtLane: instruction.kind === 'GT', repo: instruction.repo, target: instruction.target, branch: instruction.branch, ...(pendingCard ? { cardId: pendingCard } : {}), evidence: result });
             this.routeOnce();
             return wait;
-          }, undefined, { agentId: msg.from, full, ...(pendingCard ? { cardId: pendingCard } : {}), ...(pendingCard && this.replayedReviewDones.has(pendingCard) ? { replay: true } : {}) }, (message, head) => {
+          }, undefined, { agentId: msg.from, full, ...(pendingCard ? { cardId: pendingCard } : {}), ...(pendingCard && this.replayedReviewDones.has(pendingCard) ? { replay: true } : {}) }, (message, head, onTarget) => {
             if (this.root() !== root || !this.store.exists(full)) {
               this.campSuiteOutbox.delete(full);
               this.campSuiteRetries.delete(full);
@@ -1051,7 +1063,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
             // The head ran its suite the most times it may: no row for this file, it is declined as a dropped hold is.
             const capped = head?.cap === true;
             if (capped) this.gateHolds.end(full);
-            const state = capped ? 'dropped' : this.gateHolds.fail(full, { ...(cardId ? { cardId } : {}), branch: instruction.branch, reason: message, ...(head ? { headKey: head.headKey, headRef: head.headRef } : {}) }, Date.now(), head?.retryAt);
+            const state = capped ? 'dropped' : this.gateHolds.fail(full, { ...(cardId ? { cardId } : {}), branch: instruction.branch, reason: message, ...(head ? { headKey: head.headKey, headRef: head.headRef } : {}), ...(onTarget ? { onTarget } : {}) }, Date.now(), head?.retryAt);
             this.saveGateHolds();
             this.revokeSizeSkip(cardId, 'gate-unknown');
             if (state === 'dropped') {

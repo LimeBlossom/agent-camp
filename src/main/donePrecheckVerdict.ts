@@ -1,4 +1,5 @@
 import { TESTS_READY_EVIDENCE_MAX_CHARS } from '../shared/closeFields';
+import type { StaticRunResult } from './donePrecheckStatic';
 
 /** Longest test output a refusal carries, newest end kept: the same cap a testsReady evidence has. */
 export const DONE_PRECHECK_OUTPUT_MAX_CHARS = TESTS_READY_EVIDENCE_MAX_CHARS;
@@ -16,7 +17,7 @@ export const DONE_PRECHECK_CONCURRENCY = 2;
 export const DONE_PRECHECK_CACHE_MAX = 256;
 
 
-/** camp: rebase check, then the branch's changed node tests. rebase-only: the rebase check alone (kept for callers; no kind maps to it). */
+/** camp: rebase check, then the branch's changed node tests and the static tests. rebase-only: the rebase check alone (kept for callers; no kind maps to it). */
 export type PrecheckLane = 'camp' | 'rebase-only';
 
 /** The lane a card's repo kind gets, or null when the precheck does not apply. GT is skipped: its lane only ever refused
@@ -41,6 +42,8 @@ export interface PrecheckInput {
   changedTests: readonly string[];
   /** null when no run was made. */
   testRun: TestRunResult | null;
+  /** null or absent when no static test ran. */
+  staticRun?: StaticRunResult | null;
 }
 
 export interface PrecheckVerdict {
@@ -48,6 +51,10 @@ export interface PrecheckVerdict {
   refusal: string | null;
   /** What to record on the log when the done proceeds. */
   evidence: string | null;
+  /** Listed static tests the checkout does not have. */
+  missingStatic?: string[];
+  /** Red static tests let through because the target gave nothing to compare with. */
+  unjudgedStatic?: string[];
 }
 
 /** The last `max` characters of `text`, trimmed. */
@@ -78,14 +85,34 @@ export function precheckVerdict(i: PrecheckInput): PrecheckVerdict {
   if (!i.rebase.ok) return { refusal: null, evidence: `precheck skipped: conflicts with ${onto} in ${i.rebase.files.length} file(s); the merge gate resolves or declines` };
   const rebased = `rebased clean onto ${onto}`;
   if (i.lane === 'rebase-only') return { refusal: null, evidence: `${rebased}; tests not run on this lane` };
-  if (!i.changedTests.length || !i.testRun) return { refusal: null, evidence: `${rebased}; no changed test files` };
   const files = i.changedTests.join(' ');
-  if (i.testRun.state === 'unrunnable') return { refusal: null, evidence: `${rebased}; changed tests not run: ${i.testRun.why}` };
-  if (i.testRun.state === 'fail') {
+  const fix = `Rebase onto ${i.target}, fix the failures, commit, then send your done again.`;
+  if (i.testRun?.state === 'fail') {
     return {
-      refusal: `branch ${i.branch} rebased onto ${onto} fails its own changed tests (${files}). Verbatim output:\n${tailChars(i.testRun.output)}\nRebase onto ${i.target}, fix the failures, commit, then send your done again.`,
+      refusal: `branch ${i.branch} rebased onto ${onto} fails its own changed tests (${files}). Verbatim output:\n${tailChars(i.testRun.output)}\n${fix}`,
       evidence: null
     };
   }
-  return { refusal: null, evidence: `${rebased}; changed tests green (${files}): ${parseTestSummary(i.testRun.output) ?? 'exit 0'}` };
+  const failed = i.staticRun?.failed ?? [];
+  if (failed.length) {
+    return {
+      refusal: `branch ${i.branch} rebased onto ${onto} fails static checks (${failed.map((f) => f.file).join(' ')}). New on this branch:\n${tailChars(failed.flatMap((f) => f.entries).join('\n'))}\nVerbatim output:\n${tailChars(failed.map((f) => f.output).join('\n'))}\n${fix}`,
+      evidence: null
+    };
+  }
+  const changed = !i.changedTests.length || !i.testRun ? 'no changed test files'
+    : i.testRun.state === 'unrunnable' ? `changed tests not run: ${i.testRun.why}`
+      : `changed tests green (${files}): ${parseTestSummary(i.testRun.output) ?? 'exit 0'}`;
+  return { refusal: null, evidence: [rebased, changed, ...staticEvidence(i.staticRun, i.target)].join('; ') };
+}
+
+function staticEvidence(run: StaticRunResult | null | undefined, target: string): string[] {
+  if (!run?.ran.length) return [];
+  const green = run.ran.length - run.redOnTarget.length - run.unrunnable.length - run.unjudged.length;
+  return [
+    `static checks green (${green} ${green === 1 ? 'file' : 'files'})`,
+    ...(run.redOnTarget.length ? [`already red on ${target}, nothing new: ${run.redOnTarget.join(' ')}`] : []),
+    ...(run.unjudged.length ? [`red, not compared with ${target}: ${run.unjudged.join(' ')}`] : []),
+    ...(run.unrunnable.length ? [`static checks not run: ${run.unrunnable.map((u) => `${u.file} (${u.why})`).join(' ')}`] : [])
+  ];
 }

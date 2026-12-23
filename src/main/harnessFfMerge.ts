@@ -34,6 +34,7 @@ export type RepoKind = SupportedRepoKind | (string & {});
 
 export interface HarnessFfMergeDeps {
   localOnlyAgents?: string[] | (() => string[]);
+  gtSuiteInertPaths?: () => unknown; gtGreenCarryMaxFiles?: () => unknown; // the settings, read at each WWR gate job (gtSuiteKey.ts, gtGreenCarry.ts)
   /** The complete repo map (the hive fills it from projects.json, see mergeRepos): a kind left out has no repo. */
   repos?: {
     GT?: string;

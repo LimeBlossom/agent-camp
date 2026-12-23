@@ -16,8 +16,11 @@ const { scanLeftovers, findProjects, defaultBranch, LEFTOVER_IDLE_DAYS, SAFE_QUI
 const { worktreeIsGcSafe } = loadTs('src/main/git.ts');
 const {
   runReclaim, runScratchHolding, formatReclaim, vaultCitedScratchPaths, isProtected, realReclaimDeps,
-  CACHE_IDLE_DAYS, HOLD_IDLE_DAYS, PURGE_HELD_DAYS, HOLDING_DIR, SCRATCH_SCAN_DEPTH
+  HOLD_IDLE_DAYS, PURGE_HELD_DAYS, HOLDING_DIR, SCRATCH_SCAN_DEPTH
 } = loadTs('src/main/scratchReclaim.ts');
+const { scratchWaits, DEFAULT_FINISHED_HOURS, DEFAULT_UNITY_CACHE_HOURS } = loadTs('src/shared/scratchWaits.ts');
+const HOUR = DAY / 24;
+const CACHE_IDLE_DAYS = scratchWaits().unityCacheMs / DAY;
 
 // ── 5. lossless Unity cache reclaim ───────────────────────────────────────────
 
@@ -61,7 +64,7 @@ test('runReclaim leaves Unity caches alone when the tree is recent, live, or cit
   for (const p of [live, cited, dry]) { age(p, CACHE_IDLE_DAYS + 2); ageWorktree(p, CACHE_IDLE_DAYS + 2); }
   const now = Date.now() + (CACHE_IDLE_DAYS + 3) * DAY;
   // `fresh` keeps a Library written "now" relative to the clock.
-  fs.utimesSync(path.join(fresh, 'Library'), new Date(now - DAY), new Date(now - DAY));
+  fs.utimesSync(path.join(fresh, 'Library'), new Date(now - HOUR), new Date(now - HOUR));
   ageWorktree(fresh, CACHE_IDLE_DAYS + 2);
   const agents = [{ id: 'w1', cwd: live }];
   const list = await scanLeftovers([f.repo], [], { agents }, deps(now));
@@ -75,6 +78,62 @@ test('runReclaim leaves Unity caches alone when the tree is recent, live, or cit
     assert.ok(!report.caches.some((c) => c.path === p));
   }
   assert.equal(fs.existsSync(path.join(dry, 'Library')), false);
+});
+
+/** A worktree on its own branch with unmerged work: scanLeftovers does not list it until it has sat idle for days. */
+function unmergedUnity(f, name) {
+  const p = f.wt(name);
+  put(p, 'Assets/a.cs');
+  put(p, 'ProjectSettings/ProjectSettings.asset', 'PlayerSettings:\n  productName: Game\n');
+  git(p, 'add', 'Assets', 'ProjectSettings');
+  git(p, 'commit', '-qm', 'unity');
+  put(p, 'Assets/wip.cs', 'uncommitted\n');
+  put(p, 'Library/big.bin');
+  return p;
+}
+
+test('an unmerged Unity worktree the leftover scan does not list loses its Library after the default wait, and nothing else', async (t) => {
+  const f = fixture(t);
+  const u = unmergedUnity(f, 'unity-busy-branch');
+  const early = await reclaim(f, { days: (DEFAULT_UNITY_CACHE_HOURS / 2) / 24 });
+  assert.equal(early.report.caches.length, 0, 'kept inside the wait');
+  const { report, list } = await reclaim(f, { days: (DEFAULT_UNITY_CACHE_HOURS + 1) / 24 });
+  assert.equal(list.length, 0, 'the leftover scan does not list it');
+  assert.deepEqual(report.caches.map((c) => c.path), [u]);
+  assert.equal(fs.existsSync(path.join(u, 'Library')), false);
+  assert.equal(fs.readFileSync(path.join(u, 'Assets', 'wip.cs'), 'utf8'), 'uncommitted\n', 'uncommitted work stays');
+});
+
+test('a Unity run dated only by Library/ArtifactDB keeps the cache', async (t) => {
+  const f = fixture(t);
+  const u = unmergedUnity(f, 'unity-ran');
+  put(u, 'Library/ArtifactDB');
+  const days = (DEFAULT_UNITY_CACHE_HOURS + 1) / 24;
+  const ran = new Date(Date.now() + days * DAY - HOUR);
+  fs.utimesSync(path.join(u, 'Library', 'ArtifactDB'), ran, ran);
+  const { report } = await reclaim(f, { days });
+  assert.equal(report.caches.length, 0);
+  assert.ok(fs.existsSync(path.join(u, 'Library')));
+});
+
+test('a live run out of time starts no cache delete; a dry run still lists every one', async (t) => {
+  const f = fixture(t);
+  const u = unmergedUnity(f, 'unity-late');
+  const base = { scratchRoot: f.scratch, agents: [], tasks: [], cited: [], nowMs: Date.now() + DAY, cacheBudgetMs: 0, log: () => {} };
+  assert.deepEqual((await runReclaim([], { ...base, dryRun: true })).caches.map((c) => c.path), [u]);
+  assert.equal((await runReclaim([], { ...base, dryRun: false })).caches.length, 0);
+  assert.ok(fs.existsSync(path.join(u, 'Library')));
+});
+
+test('scratchCleanup hours set both waits; a bad value falls back to its default', async (t) => {
+  assert.deepEqual(scratchWaits({ finishedHours: 6, unityCacheHours: 1 }), { finishedMs: 6 * HOUR, unityCacheMs: HOUR });
+  const dflt = { finishedMs: DEFAULT_FINISHED_HOURS * HOUR, unityCacheMs: DEFAULT_UNITY_CACHE_HOURS * HOUR };
+  for (const bad of [0, -1, 0.1, NaN, Infinity, 1e9, '3', null]) assert.deepEqual(scratchWaits({ finishedHours: bad, unityCacheHours: bad }), dflt, String(bad));
+  const f = fixture(t);
+  const u = unmergedUnity(f, 'unity-long-wait');
+  const { report } = await reclaim(f, { days: 5 / 24, waits: scratchWaits({ unityCacheHours: 10 }) });
+  assert.equal(report.caches.length, 0);
+  assert.ok(fs.existsSync(path.join(u, 'Library')));
 });
 
 // ── 7. non-git scratch: hold, then purge ──────────────────────────────────────

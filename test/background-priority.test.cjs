@@ -98,9 +98,15 @@ test('a child spawned through inAgentScope runs at the background nice and IO cl
   assert.match(io, /^idle/);
 });
 
-test('the Camp autobuild runs at background priority too', () => {
+test('the Camp autobuild runs at build priority: low CPU, normal disk class', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/campBuildQueue.ts'), 'utf8');
-  assert.match(src, /inBackgroundPriority\('bash'/);
+  assert.match(src, /inBuildPriority\('bash'/);
+  const { inBuildPriority, BUILD_PRIORITY } = loadTs('src/main/agentScope.ts');
+  assert.equal(BUILD_PRIORITY.nice, BACKGROUND_PRIORITY.nice);
+  const tools = backgroundPriorityTools();
+  if (!tools.nice || !tools.ionice) return;
+  const io = inBuildPriority('ionice', []);
+  assert.match(execFileSync(io.file, io.args, { encoding: 'utf8' }).trim(), /^best-effort/);
 });
 
 test('inBackgroundPriority carries the nice and ionice prefix and keeps the command argv intact', () => {

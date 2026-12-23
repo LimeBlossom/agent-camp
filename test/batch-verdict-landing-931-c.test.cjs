@@ -75,7 +75,7 @@ test('lane hold expires after the job bound', async (t) => {
 
 test('second wait for the same done settles the first', async (t) => {
   const f = floor(t, []);
-  const ctx = { gtLane: false, repo: f.repo, target: 'master', branch: 'w/x', cardId: 'card-x', head: 'h' };
+  const ctx = { gtLane: false, repo: f.repo, target: 'master', branch: 'w/x', cardId: 'card-x', evidence: { candidate: 'h' } };
   const first = f.hive.suiteLandingWait('/o/done.json', ctx);
   const second = f.hive.suiteLandingWait('/o/done.json', ctx);
   let secondSettled = false;
@@ -162,7 +162,7 @@ test('review hold ignores other dones', async (t) => {
 
 test('second review hold supersedes the first', async (t) => {
   const f = await reviewHeld(t);
-  const ctx = { gtLane: false, repo: f.repo, target: 'master', branch: 'w/a', cardId: cardOf('w/a'), head: f.tip('w/a') };
+  const ctx = { gtLane: false, repo: f.repo, target: 'master', branch: 'w/a', cardId: cardOf('w/a'), evidence: { candidate: f.tip('w/a') } };
   f.hive.batchLandingOrder.set(false, ['w/b', 'w/c']);
   f.hive.suiteLandingWait('/o/second.json', ctx);
   f.hive.settleSuiteLanding('/o/second.json', 'review-deferred');

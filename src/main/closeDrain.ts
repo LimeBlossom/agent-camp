@@ -76,14 +76,17 @@ export function createConfirmCloseHandler(deps: { cancelCampShutdown: () => void
   };
 }
 
-/** The close drain: polls until no batch gate is in flight, the close is dismissed, or DRAIN_GATE_CAP_MS passes. */
-export async function drainBatchGate(requestedAtMs: number, isCancelled: () => boolean, gate: () => unknown, opts: { now?: () => number; sleep?: (ms: number) => Promise<void> } = {}): Promise<{ ready: boolean; capped: boolean; cancelled?: boolean }> {
+/** The close drain: polls until no gate is in flight, the close is dismissed, or DRAIN_GATE_CAP_MS passes (then onCap). */
+export async function drainBatchGate(requestedAtMs: number, isCancelled: () => boolean, gate: () => unknown, opts: { now?: () => number; sleep?: (ms: number) => Promise<void>; onCap?: () => void } = {}): Promise<{ ready: boolean; capped: boolean; cancelled?: boolean }> {
   const now = opts.now ?? Date.now;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   for (;;) {
     if (isCancelled()) return { ready: false, capped: false, cancelled: true };
     if (!gate()) return { ready: true, capped: false };
-    if (now() - requestedAtMs >= DRAIN_GATE_CAP_MS) return { ready: true, capped: true };
+    if (now() - requestedAtMs >= DRAIN_GATE_CAP_MS) {
+      opts.onCap?.();
+      return { ready: true, capped: true };
+    }
     await sleep(DRAIN_POLL_MS);
   }
 }

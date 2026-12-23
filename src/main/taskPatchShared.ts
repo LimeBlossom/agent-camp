@@ -36,10 +36,10 @@ export const WORKER_PATCH = new Set(['id', 'status', 'notesAppend', 'result', 'n
 /** The video gate and review verdicts are the Boss's alone: a worker that could store them would pass its own close gate or judge findings on its own card. */
 const VIDEO_FIELDS = ['videoEvidence', 'noVideoReason'];
 /** The Boss may also re-plan a card. */
-export const BOSS_PATCH = new Set([...WORKER_PATCH, ...VIDEO_FIELDS, 'title', 'description', 'bugFix', 'assignee', 'assignment', 'preferredAssignee', 'priority', 'project', 'dependsOn', 'notes', 'humanQAAppend', 'resultsAppend', 'difficulty', 'difficultyReason', 'engine', 'engineQuote', 'backlogQuote', 'kind', 'kindReason', 'needs', 'backloggedAt', 'fence', 'netAllow', 'approveAction', 'reviewPassed', 'approvalRequired', 'merge', 'steps', 'tests', 'lane', 'related', 'supersededBy', 'reviewVerdicts', 'mergesAppend', 'dirtyWorktreeResolution', 'designRows', 'writingLoadAccept']);
+export const BOSS_PATCH = new Set([...WORKER_PATCH, ...VIDEO_FIELDS, 'title', 'description', 'bugFix', 'assignee', 'assignment', 'preferredAssignee', 'priority', 'project', 'dependsOn', 'notes', 'humanQAAppend', 'resultsAppend', 'difficulty', 'deadline', 'difficultyReason', 'engine', 'engineQuote', 'backlogQuote', 'kind', 'kindReason', 'needs', 'backloggedAt', 'fence', 'netAllow', 'approveAction', 'reviewPassed', 'approvalRequired', 'merge', 'steps', 'tests', 'lane', 'related', 'supersededBy', 'reviewVerdicts', 'mergesAppend', 'dirtyWorktreeResolution', 'designRows', 'writingLoadAccept']);
 /** Every field a task-patch may carry (the Boss's set); the patch_card tool derives its schema check from this. */
 export const BOSS_PATCH_FIELDS: readonly string[] = [...BOSS_PATCH];
-export const BOSS_CREATE = new Set([...BOSS_PATCH].filter((f) => f !== 'notesAppend' && f !== 'briefAppend' && f !== 'resultsAppend' && f !== 'mergesAppend' && f !== 'approveAction' && f !== 'reviewPassed' && f !== 'testsReady' && f !== 'stepDone' && f !== 'merge' && f !== 'waitingOn').concat('origin'));
+export const BOSS_CREATE = new Set([...BOSS_PATCH].filter((f) => f !== 'notesAppend' && f !== 'briefAppend' && f !== 'resultsAppend' && f !== 'mergesAppend' && f !== 'approveAction' && f !== 'reviewPassed' && f !== 'testsReady' && f !== 'stepDone' && f !== 'merge' && f !== 'waitingOn').concat('origin', 'harm', 'harmEvidence'));
 
 export type TaskPlan =
   | { ok: true; kind: 'patch'; id: string; patch: Raw; fields: string[]; difficultyRaised?: DifficultyRaised; thenIgnored?: { sent: string; kept: TestsThen }; parkReleased?: { until: string } }

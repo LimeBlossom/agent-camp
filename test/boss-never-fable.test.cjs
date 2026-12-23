@@ -1,8 +1,8 @@
 'use strict';
 
 // Lime 2026-12-11 14:12 CST: the Boss never runs on Fable. The Boss's walk has no Fable
-// entry (the next non-Fable entry of its tier wins instead), and a card engine or manual
-// pick naming Fable for the Boss is refused with the reason. Workers keep Fable.
+// entry (the next non-Fable entry of its tier wins instead), a card engine never
+// moves the Boss, and a manual pick naming Fable is refused with the reason. Workers keep Fable.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -71,10 +71,9 @@ test('a worker pick over the same tiers is unchanged: Fable first', () => {
   assert.ok(!walk.excluded.some((x) => isFable(x.entry)));
 });
 
-test('a card engine naming Fable for the Boss is refused with the reason', () => {
+test('a card engine naming Fable never moves the Boss; a worker takes it', () => {
   const r = picker(TIERS, { engine: 'claude/claude-fable-5-2' }).choose({ agentId: 'god', isGod: true, current: OPUS });
-  assert.ok(!isFable(r.entry), r.reason);
-  assert.match(r.reason, /card engine claude\/claude-fable-5-2 refused: .*never runs on Fable/);
+  assert.deepEqual(r.entry, OPUS, r.reason);
   const w = picker(TIERS, { engine: 'claude/claude-fable-5-2' }).choose({ agentId: 'w', isGod: false, current: OPUS });
   assert.deepEqual(w.entry, FABLE, w.reason);
 });

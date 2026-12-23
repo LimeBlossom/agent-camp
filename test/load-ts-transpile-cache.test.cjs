@@ -80,17 +80,36 @@ test('processes writing the same new entry at once all load it and leave no temp
 // The flake: scans and temp-file checks read the folders every other suite writes and sweeps, so a neighbor's
 // activity changed what this test saw. Isolation is provable: a load here must leave nothing in those shared folders.
 const sharedDirs = [path.resolve(__dirname, '..', 'node_modules', '.cache', 'md-load-ts'), path.join(os.tmpdir(), `md-load-ts-${typeof process.getuid === 'function' ? process.getuid() : 'u'}`)];
-const sharedEntriesContaining = (marker) => sharedDirs.flatMap((dir) => {
+// The repo cache is never pruned, so read only files written since the load; the slack covers the coarse file clock.
+const MTIME_SLACK_MS = 2000;
+const sharedEntriesContaining = (dirs, marker, since) => dirs.flatMap((dir) => {
   let names = [];
   try { names = fs.readdirSync(dir); } catch { return []; }
-  return names.map((n) => path.join(dir, n)).filter((f) => { try { return fs.readFileSync(f, 'utf8').includes(marker); } catch { return false; } });
+  return names.map((n) => path.join(dir, n)).filter((f) => {
+    try { return fs.statSync(f).mtimeMs >= since - MTIME_SLACK_MS && fs.readFileSync(f, 'utf8').includes(marker); } catch { return false; }
+  });
 });
 test('loads under the private cache dir leave nothing in the folders other suites share', (t) => {
+  const since = Date.now();
   const marker = 'marker' + crypto.randomBytes(6).toString('hex');
   const file = fixture(t, `export const value: string = '${marker}';\n`);
   assert.equal(loadInChild(file).stdout, marker);
   assert.equal(entriesContaining(marker).length, 1);
-  assert.deepEqual(sharedEntriesContaining(marker), []);
+  assert.deepEqual(sharedEntriesContaining(sharedDirs, marker, since), []);
+});
+
+test('the shared-folder scan reads only files written since the load began', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'load-ts-shared-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const marker = 'marker' + crypto.randomBytes(6).toString('hex');
+  const old = path.join(dir, 'old.js');
+  fs.writeFileSync(old, marker);
+  const past = new Date(Date.now() - 60 * 60_000);
+  fs.utimesSync(old, past, past);
+  const since = Date.now();
+  const fresh = path.join(dir, 'fresh.js');
+  fs.writeFileSync(fresh, marker);
+  assert.deepEqual(sharedEntriesContaining([dir], marker, since), [fresh]);
 });
 
 test('without the override the cache dirs are the repo cache, then the per-user temp cache', () => {

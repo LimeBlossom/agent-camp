@@ -22,6 +22,7 @@
  *    c) Safe against race conditions and avoids accidentally unblocking cards waiting on human QA.
  */
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -398,7 +399,7 @@ test('createCard: forwards dependsOn array in task-create outbox payload', (t) =
   const res = createCard({
     title: 'WWR Mound Mockup',
     assignee: 'snivy',
-    project: 'PokeCamp',
+    project: 'PokeCamp', ...HARM,
     dependsOn: ['proposal-123'],
     hiveRoot,
     outboxDir

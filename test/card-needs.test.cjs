@@ -16,6 +16,7 @@
  * 6. create_card and patch_card pass needs through.
  */
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -69,7 +70,7 @@ test('the Boss sets needs on patch and create; a bad value or a worker is refuse
   const emptied = plan({ id: 'c', needs: [] }, true, [card('c', 'todo', { needs: ['unity'] })]);
   assert.ok('needs' in emptied.patch && emptied.patch.needs === undefined, '[] clears too');
 
-  const created = plan({ id: 'n', title: 'New', assignee: 'a1', project: 'PokeCamp', needs: ['unity'] }, true, [], 'task-create');
+  const created = plan({ id: 'n', title: 'New', assignee: 'a1', project: 'PokeCamp', ...HARM, needs: ['unity'] }, true, [], 'task-create');
   assert.equal(created.ok, true, created.reason);
   assert.deepEqual(created.card.needs, ['unity']);
 });
@@ -102,7 +103,7 @@ test('create_card and patch_card pass needs through, and refuse a bad value', ()
   const writeFileFn = (p, c) => writes.push(c);
   const hiveRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'md-card-needs-tools-'));
   try {
-    const c = createCard({ hiveRoot, title: 'T', assignee: 'a1', project: 'PokeCamp', needs: ['unity'], outboxDir: hiveRoot, writeFileFn });
+    const c = createCard({ hiveRoot, title: 'T', assignee: 'a1', project: 'PokeCamp', ...HARM, needs: ['unity'], outboxDir: hiveRoot, writeFileFn });
     assert.equal(c.ok, true, c.error);
     assert.deepEqual(c.createPayload.body.needs, ['unity']);
     const p = patchCard({ hiveRoot, id: 'x', needs: ['network'], outboxDir: hiveRoot, writeFileFn });

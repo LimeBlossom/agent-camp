@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { until } = require('../test-support/wait.cjs');
 
 const {
   UnityBroker,
@@ -1208,6 +1209,24 @@ test('handlePreflight serializes on the same gitignored asset source and preserv
   assert.equal(outPf.status, 'done');
   assert.equal(outPf.result.ok, true, JSON.stringify(outPf.result));
   assert.equal(fs.existsSync(path.join(clone2, 'Assets', 'Protofactor')), true, 'preflight must leave checkout-owned empty folder in place');
+});
+
+test('a tick starts the queued merge-gate preflight before an agent run that wants the same asset source', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = path.join(tmp('gia-pf-first-'), 'Main');
+  fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
+  fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.meta'), '1\n');
+  const h = multiCloneHarness(t, { gitignoredAssets: () => ({ source: main, folders: ['Assets/Protofactor'] }) });
+  const clone1 = unityProject(path.join(h.ws, 'Clone1'));
+  const clone2 = unityProject(path.join(h.ws, 'Clone2'));
+  const agentReq = h.request('a1', 'r1.json', { project: clone1, args: ['-quit'] });
+  const pfReq = h.preflightRequest('gt-gate-1.json', { project: clone2, args: ['-quit'] });
+
+  await h.broker.tick();
+  assert.equal(fs.existsSync(pfReq), false, 'the gate preflight claims the shared asset source first');
+  assert.equal(fs.existsSync(agentReq), true, 'the agent run waits for the gate run');
+
+  await until(async () => { await h.broker.tick(); return !fs.existsSync(agentReq); });
+  await until(() => h.broker.running.size === 0);
 });
 
 test('a preflight holding a gitignored asset source makes an agent run mounting from it wait until it ends (card 2349)', { skip: process.platform !== 'linux' }, async (t) => {

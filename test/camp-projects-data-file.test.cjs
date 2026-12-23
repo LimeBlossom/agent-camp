@@ -1,5 +1,6 @@
 'use strict';
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -155,7 +156,7 @@ test('createCard falls back to bundled VALID_PROJECTS when projects.json is miss
     const resMissingBundled = createCard({
       title: 'PokeCamp task',
       assignee: 'quaxly-mvnvoaig',
-      project: 'PokeCamp',
+      project: 'PokeCamp', ...HARM,
       hiveRoot,
       outboxDir
     });
@@ -175,7 +176,7 @@ test('createCard falls back to bundled VALID_PROJECTS when projects.json is miss
     const resMalformedBundled = createCard({
       title: 'PokeCamp task with malformed projects.json',
       assignee: 'quaxly-mvnvoaig',
-      project: 'PokeCamp',
+      project: 'PokeCamp', ...HARM,
       hiveRoot,
       outboxDir
     });
@@ -227,7 +228,7 @@ test('patchCard validates project against <hive>/projects.json and falls back on
     fs.writeFileSync(path.join(hiveRoot, 'projects.json'), 'not json', 'utf8');
     const resFallback = patchCard({
       id: 'card-001',
-      project: 'PokeCamp',
+      project: 'PokeCamp', ...HARM,
       hiveRoot,
       outboxDir
     });
@@ -338,7 +339,7 @@ test('writeProposal validates project against <hive>/projects.json and falls bac
     const resFallback = writeProposal(hiveRoot, {
       title: 'PokeCamp proposal with malformed file',
       description: 'Desc',
-      project: 'PokeCamp',
+      project: 'PokeCamp', ...HARM,
       when: 'now'
     }, '/src/test');
     assert.equal(resFallback.ok, true, 'Should fall back to bundled projects and accept PokeCamp');

@@ -7,6 +7,7 @@
  * card landed todo with dependsOn [] because the create dropped the field).
  */
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -31,7 +32,7 @@ function create(root, args) {
   const outboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'create-card-out-'));
   const res = handleCampMcpCall('create_card', {
     title: 'Stop any bug progress',
-    project: 'PokeCamp',
+    project: 'PokeCamp', ...HARM,
     assignee: 'charmander-mv1d931e',
     ...args
   }, { hiveRoot: root, agentId: 'boss', outboxDir });

@@ -9,14 +9,16 @@ import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { SAFE_QUIET_MS, auditWorktree, realLeftoverDeps, type Leftover, type LeftoverDeps } from './leftovers';
+import { auditWorktree, lastTouched, realLeftoverDeps, unityCheckouts, type Leftover, type LeftoverDeps } from './leftovers';
 import { agentsWithCwdUnder, openCardsReferencing, processCwdsUnder, realpathOrNull } from './worktreeCloseout';
 import { describeChanges, realChanges } from './unityNoise';
+import { scratchWaits, type ScratchWaits } from '../shared/scratchWaits';
 import { campTempDir } from './campTempDir';
 import { gitlinkPaths, removeArchivedWorktree, removeCleanWorktree, submoduleDropBlockers } from './worktreeRemove';
 
-/** A Unity worktree untouched this long loses its Library/, Temp/ and obj/ (tools rebuild them). */
-export const CACHE_IDLE_DAYS = 7;
+/** A live run starts no further cache after this long and leaves the rest to the next one: STANDUP_SCAN_TIMEOUT_MS
+ *  kills the scan's process, and a kill inside a delete leaves half a Library. */
+export const CACHE_PASS_BUDGET_MS = 8 * 60_000;
 /** Non-git scratch untouched this long moves to the dated holding folder. */
 export const HOLD_IDLE_DAYS = 14;
 /** A holding-folder entry is deleted this long after the day it was moved there. */
@@ -38,6 +40,8 @@ const ARCHIVE_GIT_MAX_BUFFER = 256 * 1024 * 1024;
 const ARCHIVE_IDENT = { GIT_AUTHOR_NAME: 'Camp', GIT_AUTHOR_EMAIL: 'camp@localhost', GIT_COMMITTER_NAME: 'Camp', GIT_COMMITTER_EMAIL: 'camp@localhost' };
 
 const UNITY_CACHE_DIRS = ['Library', 'Temp', 'obj'];
+/** Written by a Unity run, so their mtimes date the last one even when git saw nothing. */
+const UNITY_RUN_MARKS = ['Library', 'Library/ArtifactDB', 'Library/SourceAssetDB', 'Temp'];
 const DAY_MS = 86_400_000;
 const FIND_TIMEOUT_MS = 300_000;
 /** Lines listed per report section before the rest collapse into one line (kept trees are never capped). */
@@ -53,6 +57,10 @@ export interface ReclaimOptions {
   cited: string[];
   dryRun: boolean;
   nowMs: number;
+  /** Idle time each step needs; the defaults when absent. */
+  waits?: ScratchWaits;
+  /** Tests only: CACHE_PASS_BUDGET_MS when absent. */
+  cacheBudgetMs?: number;
   log: (event: Record<string, unknown>) => void;
 }
 
@@ -153,22 +161,23 @@ function ownerOf(p: string, scratchRoot: string): string | null {
   return rel.split(sep)[0] || null;
 }
 
-/** Why `dir` is in use: a registered agent's cwd, a process cwd, or a process naming it on its command line. */
-function inUse(dir: string, agents: Array<{ id: string; cwd?: string }>): string[] {
+/** Why `dir` is in use: a registered agent's cwd, a process cwd, or a process naming it on its command line
+ *  (under any spelling of `scratchRoot` when given). */
+function inUse(dir: string, agents: Array<{ id: string; cwd?: string }>, scratchRoot?: string): string[] {
   const why: string[] = [];
   const ids = agentsWithCwdUnder(dir, agents);
   if (ids.length) why.push(`agent ${ids.join(', ')} has its cwd in it`);
   const procs = processCwdsUnder(dir);
   if ('error' in procs) why.push(procs.error);
   else if (procs.pids.length) why.push(`process ${procs.pids.slice(0, 5).join(', ')} has its cwd in it`);
-  const named = processesNaming(dir);
+  const named = processesNaming(dir, scratchRoot ? [join(basename(scratchRoot), relative(realish(scratchRoot), realish(dir)))] : []);
   if (named.length) why.push(`process ${named.slice(0, 5).join(', ')} names it on its command line`);
   return why;
 }
 
 /** Pids whose command line contains `dir` in either spelling (a Unity run's -projectPath). */
-function processesNaming(dir: string): number[] {
-  const needles = [...new Set([resolve(dir), realpathOrNull(dir) ?? resolve(dir)])];
+function processesNaming(dir: string, also: string[] = []): number[] {
+  const needles = [...new Set([resolve(dir), realpathOrNull(dir) ?? resolve(dir), ...also])];
   let names: string[];
   try { names = readdirSync('/proc'); } catch { return []; }
   const pids: number[] = [];
@@ -372,28 +381,29 @@ async function cacheDirs(p: string, d: LeftoverDeps): Promise<string[]> {
   return dirs;
 }
 
-/** Remove finished worktrees under the scratch root and reclaim idle Unity caches.
+/** Remove finished worktrees under the scratch root, then reclaim the idle Unity caches of every checkout left there.
  *  A worktree is removed only when its commits are on a kept branch or the remote, its tree is clean, it has
- *  been quiet SAFE_QUIET_MS, it is not cited by the vault, and the full closeout audit
+ *  been quiet `waits.finishedMs`, it is not cited by the vault, and the full closeout audit
  *  passes again right before `git worktree remove` (--force only for a tree holding submodules,
  *  after they are checked; the branch is kept).
  *  A worktree or clone holding work not on the remote is archived as a ref in its local repo and then removed (archiveCheckout).
  *  A dry run reports the same plan and changes nothing. */
 export async function runReclaim(list: Leftover[], o: ReclaimOptions, d: ReclaimDeps = realReclaimDeps): Promise<ReclaimReport> {
   const r: ReclaimReport = { dryRun: o.dryRun, removed: [], archived: [], caches: [], kept: [], skipped: [], protected: [], failed: [] };
+  const waits = o.waits ?? scratchWaits();
   for (const l of list) {
     if (l.kind === 'copy' || (l.kind === 'clone' && l.reason === 'orphan')) continue;
     const owner = ownerOf(l.path, o.scratchRoot);
     if (!owner || !existsSync(l.path)) continue;
     if (isProtected(l.path, o.cited)) { r.protected.push({ path: l.path, owner }); continue; }
-    const quiet = o.nowMs - l.lastTouchedMs >= SAFE_QUIET_MS;
+    const quiet = o.nowMs - l.lastTouchedMs >= waits.finishedMs;
     if (l.kind === 'clone') {
       if (quiet) await archiveCheckout(l, owner, o, d, r);
       continue;
     }
     const work = workNotOnRemote(l);
     if (work.length) {
-      if (quiet && await archiveCheckout(l, owner, o, d, r)) continue;
+      if (quiet) await archiveCheckout(l, owner, o, d, r);
     } else if (quiet) {
       const blockers = await removalBlockers(l, o, d.leftover);
       if (blockers.length) r.skipped.push({ path: l.path, owner, why: blockers });
@@ -404,32 +414,44 @@ export async function runReclaim(list: Leftover[], o: ReclaimOptions, d: Reclaim
           const entry = { path: l.path, of: l.of, ...(l.branch ? { branch: l.branch } : {}), ...(l.head ? { head: l.head } : {}), sizeBytes: l.sizeBytes };
           r.removed.push(entry);
           if (!o.dryRun) o.log({ kind: 'leftover-removed', ...entry });
-          continue;
         }
       }
     }
-    await reclaimCaches(l, owner, o, d, r);
+  }
+  const gone = new Set([...r.removed, ...r.archived].map((x) => realish(x.path)));
+  const oldestFirst = (await unityCheckouts(o.scratchRoot, SCRATCH_SCAN_DEPTH))
+    .map((p) => ({ p, at: mtimeOr0(join(p, 'Library')) })).sort((a, b) => a.at - b.at);
+  const startedMs = Date.now();
+  for (const { p } of oldestFirst) {
+    if (!o.dryRun && Date.now() - startedMs >= (o.cacheBudgetMs ?? CACHE_PASS_BUDGET_MS)) break;
+    const owner = ownerOf(p, o.scratchRoot);
+    if (owner && !gone.has(realish(p)) && !isProtected(p, o.cited)) await reclaimCaches(p, owner, waits.unityCacheMs, o, d, r);
   }
   return r;
 }
 
-async function reclaimCaches(l: Leftover, owner: string, o: ReclaimOptions, d: ReclaimDeps, r: ReclaimReport): Promise<void> {
-  if (!isUnityProject(l.path)) return;
-  const touched = Math.max(l.lastTouchedMs, ...UNITY_CACHE_DIRS.slice(0, 2).map((n) => mtimeOr0(join(l.path, n))));
-  if (o.nowMs - touched < CACHE_IDLE_DAYS * DAY_MS) return;
-  if (inUse(l.path, o.agents).length) return;
-  const dirs = await cacheDirs(l.path, d.leftover);
+async function reclaimCaches(path: string, owner: string, idleMs: number, o: ReclaimOptions, d: ReclaimDeps, r: ReclaimReport): Promise<void> {
+  const busy = async (): Promise<boolean> => {
+    const touched = Math.max(await lastTouched(d.leftover, path), ...UNITY_RUN_MARKS.map((n) => mtimeOr0(join(path, n))));
+    return o.nowMs - touched < idleMs || inUse(path, o.agents, o.scratchRoot).length > 0;
+  };
+  if (await busy()) return;
+  const dirs = await cacheDirs(path, d.leftover);
   if (!dirs.length) return;
+  const sizes = new Map<string, number>();
+  for (const name of dirs) sizes.set(name, (await d.leftover.sizeOf(join(path, name))) ?? 0);
+  // Measuring can take minutes, long enough for a Unity run to start here.
+  if (await busy()) return;
   let freed = 0;
   for (const name of dirs) {
-    const dir = join(l.path, name);
-    const size = (await d.leftover.sizeOf(dir)) ?? 0;
+    const dir = join(path, name);
+    const size = sizes.get(name) ?? 0;
     const err = o.dryRun ? null : await d.remove(dir);
     if (err) { r.failed.push({ path: dir, error: err }); continue; }
     freed += size;
   }
-  r.caches.push({ path: l.path, owner, dirs, freedBytes: freed });
-  if (!o.dryRun) o.log({ kind: 'leftover-cache-reclaimed', path: l.path, dirs, freedBytes: freed });
+  r.caches.push({ path, owner, dirs, freedBytes: freed });
+  if (!o.dryRun) o.log({ kind: 'leftover-cache-reclaimed', path, dirs, freedBytes: freed });
 }
 
 /** A path in the holding folder that is not taken yet. */

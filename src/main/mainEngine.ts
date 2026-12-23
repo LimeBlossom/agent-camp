@@ -22,7 +22,7 @@ import { StallLadder, type LadderNudge, type QuietHold, createStallNudgeHandler 
 import { fleetHoldReason } from './fleetEngine';
 import { AgyRefusalTerminal } from './agyRefusalTerminal';
 import { hardStepEntry, hardStepEntryHasRoom } from './tierPick';
-import { type Tier, type AgentWalk, resolveAgentWalk, parseModelTiers, agentTierOf, HARD_MODEL_WAIT, isTier, TIERS, needsTierMigration, withTopTier, planTierMigration } from '../shared/modelTiers';
+import { type Tier, type AgentWalk, resolveAgentWalk, artWalkSettings, parseModelTiers, agentTierOf, HARD_MODEL_WAIT, isTier, TIERS, needsTierMigration, withTopTier, planTierMigration } from '../shared/modelTiers';
 import { parseReservations } from '../shared/reservations';
 import { ReservationExpiryNotices } from './reservationExpiry';
 import { isLocalOnlyAgent, isLocalModel, LOCAL_ENTRY } from './localEngine';
@@ -34,7 +34,7 @@ import { createTestsCheckpoint, headHoldsFix } from './testsCheckpoint';
 import { branchChangedFiles } from './approvedMerge';
 import { redAtHead } from './redOnBase';
 import { createCheckpointMail } from './restartGuard';
-import { createAgentPicker, claudeFallback, restartResumeEntry } from './agentPick';
+import { createAgentPicker, claudeFallback, restartResumeEntry, resumeEntryOnTier } from './agentPick';
 import { createStepBoundary } from './stepBoundary';
 import { type CurrentStep, reservedPinError, currentStep } from '../shared/cardSteps';
 import modelCatalogData from '../shared/modelCatalog.json';
@@ -158,7 +158,7 @@ export function agentWalk(a: { id: string; isGod: boolean; tier: Tier }, nowMs: 
     ...(escalation ? { escalation } : {}),
     nowMs,
     exclusion: exclusionFor(a.id, a.isGod),
-    ...(cfg.artProvider ? { artProvider: cfg.artProvider } : {}),
+    ...artWalkSettings(cfg),
     ...(forCard ? { reservations: parseReservations(cfg.reservations), kind: step?.kind } : {})
   });
   return walk;
@@ -339,8 +339,9 @@ export function installEngine(): void {
     const recorded = bootResume.pending(agentId);
     const recordedEntry = restartResumeEntry(recorded, current, isGod, exclusionFor(agentId, true));
     if (recordedEntry) {
+      const entry = resumeEntryOnTier(recordedEntry, isGod, () => agentPicker.choose({ agentId, isGod, current, live: !!ptyForAgent(agentId) }).entry);
       if (!ptyForAgent(agentId)) hive.notePickedCard(agentId, sessionCard(agentId)?.id);
-      return { entry: recordedEntry, quotaBlocked: false, reason: 'resuming its session after the Camp restart', excluded: [] };
+      return { entry, quotaBlocked: false, reason: 'resuming its session after the Camp restart', excluded: [] };
     }
     const pick = agentPicker.choose({ agentId, isGod, current, live: !!ptyForAgent(agentId) });
     // The start prompt names this card first, so the model and the session work the same card (card 2271).
@@ -810,7 +811,7 @@ export const LIMIT_TARGET_TTL_MS = 5 * 60_000;
 /** Claude entries an agent may use when its own walk has no room (agentPick claudeFallback), minus what cannot run for it. */
 export function claudeFallbackFor(agentId: string, isGod: boolean): AgentModelEntry[] {
   const out = exclusionFor(agentId, isGod);
-  return claudeFallback(parseModelTiers(readConfig().modelTiers)).filter((e) => !out(e));
+  return claudeFallback(parseModelTiers(readConfig().modelTiers), isGod).filter((e) => !out(e));
 }
 /** Session-log tails already parsed, by path; re-read only when size or mtime changes. */
 export const limitLogCache = new Map<string, { size: number; mtimeMs: number; hit: LimitHit | null }>();
@@ -1150,7 +1151,7 @@ export function limitRosterAgents(): { live: LimitAgentView[]; dormant: LimitAge
     const current: AgentModelEntry = fixed ?? { provider, ...(model ? { model } : {}) };
     const tier = agentTierOf(isGod ? cfg.godTier : a.tier, tiers, current);
     const pin = cleanModelList([isGod ? cfg.godPin : a.pin])[0];
-    const walk = resolveAgentWalk({ tiers, agentTier: tier, isGod, nowMs: 0, ...(cfg.artProvider ? { artProvider: cfg.artProvider } : {}) }).walk.map((w) => w.entry);
+    const walk = resolveAgentWalk({ tiers, agentTier: tier, isGod, nowMs: 0, ...artWalkSettings(cfg) }).walk.map((w) => w.entry);
     return {
       id: a.id,
       name: typeof a.name === 'string' ? a.name : a.id,

@@ -100,7 +100,9 @@ test('one stored-preference rule: newest unless oldest was chosen, on both views
   assert.equal(askSortOrDefault('newest'), 'newest');
   assert.equal(askSortOrDefault(null), 'newest');
   assert.equal(askSortOrDefault('bogus'), 'newest');
-  assert.ok(PHONE_PAGE.includes(askSortOrDefault.toString()), 'phone page embeds the shared rule');
+  const { dateSortOrDefault } = tasksFilter;
+  assert.equal(dateSortOrDefault('priority'), 'newest', 'the phone rule ignores the desktop-only priority');
+  assert.ok(PHONE_PAGE.includes(dateSortOrDefault.toString()), 'phone page embeds the date-only rule');
   assert.match(TAB, /askSortOrDefault\(window\.localStorage\.getItem\(ASK_SORT_KEY\)\)/);
 });
 

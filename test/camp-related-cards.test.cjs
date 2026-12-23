@@ -1,5 +1,6 @@
 'use strict';
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -18,7 +19,7 @@ const NOW = '2026-11-30T12:00:00.000Z';
 const ask = (q) => ({ q, askedAt: NOW });
 const card = (id, extra = {}) => ({
   id, title: id, status: 'todo', priority: 'medium', dependsOn: [],
-  createdAt: NOW, assignee: 'worker-1', project: 'PokeCamp', ...extra
+  createdAt: NOW, assignee: 'worker-1', project: 'PokeCamp', ...HARM, ...extra
 });
 
 async function floor(t, tasks) {
@@ -46,7 +47,7 @@ async function floor(t, tasks) {
 
 test('outbox create and patch maintain symmetric links, including removals', async (t) => {
   const { send, get } = await floor(t, [card('first'), card('second')]);
-  send('task-create', { id: 'new-card', title: 'New', assignee: 'worker-1', project: 'PokeCamp', related: ['first'] });
+  send('task-create', { id: 'new-card', title: 'New', assignee: 'worker-1', project: 'PokeCamp', ...HARM, related: ['first'] });
   assert.deepEqual(get('new-card')?.related, ['first']);
   assert.deepEqual(get('first').related, ['new-card']);
 
@@ -61,7 +62,7 @@ for (const field of ['related', 'supersededBy']) {
     const { send, hive, get, bossMail } = await floor(t, [card('source')]);
     const before = hive.tasks().tasks;
     const value = field === 'related' ? ['missing-card'] : 'missing-card';
-    send('task-create', { id: 'invalid', title: 'Invalid', assignee: 'worker-1', project: 'PokeCamp', [field]: value });
+    send('task-create', { id: 'invalid', title: 'Invalid', assignee: 'worker-1', project: 'PokeCamp', ...HARM, [field]: value });
     send('task-patch', { id: 'source', title: 'Changed', [field]: value });
     assert.equal(get('invalid'), undefined);
     assert.deepEqual(hive.tasks().tasks, before);
@@ -78,7 +79,7 @@ test('MCP create_card and patch_card expose and apply both relation fields', asy
     assert.equal(properties.supersededBy?.type, 'string', name);
   }
   const create = handleCampMcpCall('create_card', {
-    id: 'created', title: 'Created', assignee: 'worker-1', project: 'PokeCamp',
+    id: 'created', title: 'Created', assignee: 'worker-1', project: 'PokeCamp', ...HARM,
     related: ['peer'], supersededBy: 'replacement'
   }, context);
   assert.ok(!create.isError, create.content[0].text);
@@ -100,7 +101,7 @@ test('MCP create_card and patch_card expose and apply both relation fields', asy
 test('MCP rejects unknown relation IDs before queueing an edit', async (t) => {
   const { context } = await floor(t, [card('source')]);
   for (const [name, args] of [
-    ['create_card', { title: 'Created', assignee: 'worker-1', project: 'PokeCamp' }],
+    ['create_card', { title: 'Created', assignee: 'worker-1', project: 'PokeCamp', ...HARM }],
     ['patch_card', { id: 'source' }]
   ]) {
     for (const relation of [{ related: ['missing'] }, { supersededBy: 'missing' }]) {

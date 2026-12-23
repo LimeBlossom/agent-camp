@@ -4,7 +4,8 @@ import { PixelBadge } from './PixelBadge';
 import { useStore } from '@/store/store';
 import { MarkdownPreview } from '@/markdown/MarkdownPreview';
 import { type HiveTask, type HumanQA, openQuestion, waitsOnHuman } from './TasksKanban';
-import { askSortOrDefault, boardProjectCounts, DATE_SORTS, type DateSort, settleSavedProject, sortByDate } from '@shared/tasksFilter';
+import { ASK_SORTS, type AskSort, askSortOrDefault, boardProjectCounts, settleSavedProject, sortByDate } from '@shared/tasksFilter';
+import { askPriority, sortAsksByPriority } from '@shared/askPriority';
 import { type Difficulty, shownDifficulty } from '@shared/difficulty';
 import { hasMergeAction } from '@shared/mergeAsk';
 import { backlogMailBody, backlogPatch, dependentsTree } from '@shared/backlog';
@@ -62,7 +63,7 @@ export function openAsks(t: HiveTask): HumanQA[] {
 
 const PROJECT_KEY = 'cth.askMeProject';
 const ASK_SORT_KEY = 'cth.askMeSort';
-const SORT_KEYS: Record<DateSort, string> = { newest: 'kanban.sortNewest', oldest: 'kanban.sortOldest' };
+const SORT_KEYS: Record<AskSort, string> = { newest: 'kanban.sortNewest', oldest: 'kanban.sortOldest', priority: 'kanban.sortPriority' };
 
 export function ProjectChip({ label, count, on, onClick }: { label: string; count?: number; on: boolean; onClick: () => void }) {
   return (
@@ -117,13 +118,32 @@ export function ProjectFilter({ filter, total }: { filter: ReturnType<typeof use
   );
 }
 
-/** Newest first / Oldest first, the phone's ASK ME sort row in the desktop's chips. */
-export function AskSortControl({ sort, onChange }: { sort: DateSort; onChange: (s: DateSort) => void }) {
+/** The saved ASK ME sort: newest is the default and is stored as no key; a reload reads the choice back. */
+export function useAskSort(): [AskSort, (s: AskSort) => void] {
+  const [askSort, setAskSortState] = useState<AskSort>(() => {
+    try { return askSortOrDefault(window.localStorage.getItem(ASK_SORT_KEY)); } catch { return 'newest'; }
+  });
+  const setAskSort = (s: AskSort): void => {
+    setAskSortState(s);
+    try { if (s === 'newest') window.localStorage.removeItem(ASK_SORT_KEY); else window.localStorage.setItem(ASK_SORT_KEY, s); } catch { /* per-viewer nicety only */ }
+  };
+  return [askSort, setAskSort];
+}
+
+/** The small score badge on an ask; hovering it gives the one-line breakdown. */
+export function AskPriorityBadge({ prio }: { prio: { score: number; breakdown: string } }) {
+  return (
+    <span title={prio.breakdown} style={{ flexShrink: 0, fontFamily: 'var(--cth-font-mono)', fontSize: 11, padding: '1px 6px', color: 'var(--cth-ink-700)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300, var(--cth-ink-100))' }}>{prio.score}</span>
+  );
+}
+
+/** New / Oldest / Priority: the phone's ASK ME sort row in the desktop's chips, plus the computed priority (card 658). */
+export function AskSortControl({ sort, onChange }: { sort: AskSort; onChange: (s: AskSort) => void }) {
   const { t: translate } = useTranslation();
   return (
     <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
       <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, color: 'var(--cth-ink-500)' }}>{translate('askMe.sortLabel')}</span>
-      {DATE_SORTS.map((s) => (
+      {ASK_SORTS.map((s) => (
         <ProjectChip key={s} label={translate(SORT_KEYS[s])} on={sort === s} onClick={() => onChange(s)} />
       ))}
     </div>
@@ -222,14 +242,11 @@ export function AskMeTab() {
   // The phone's ASK ME order (card 2148): each card by its open ask (openQuestion, the predicate
   // waitsOnHuman uses), newest or oldest first, undated last. Only this outer list is sorted; a
   // card's humanQA history stays chronological.
-  const [askSort, setAskSortState] = useState<DateSort>(() => {
-    try { return askSortOrDefault(window.localStorage.getItem(ASK_SORT_KEY)); } catch { return 'newest'; }
-  });
-  const setAskSort = (s: DateSort): void => {
-    setAskSortState(s);
-    try { if (s === 'oldest') window.localStorage.setItem(ASK_SORT_KEY, s); else window.localStorage.removeItem(ASK_SORT_KEY); } catch { /* per-viewer nicety only */ }
-  };
-  const allWaiting = sortByDate(tasks.filter(waitsOnHuman), askSort, (t) => openQuestion(t)?.askedAt);
+  const [askSort, setAskSort] = useAskSort();
+  const nowMs = Date.now();
+  const allWaiting = askSort === 'priority'
+    ? sortAsksByPriority(tasks.filter(waitsOnHuman), tasks, nowMs, openQuestion)
+    : sortByDate(tasks.filter(waitsOnHuman), askSort, (t) => openQuestion(t)?.askedAt);
   const filter = useProjectFilter(PROJECT_KEY, allWaiting);
   const { project, shown: waiting } = filter;
 
@@ -316,12 +333,14 @@ export function AskMeTab() {
       {waiting.map((t) => {
         const asks = openAsks(t);
         const stuck = dependentsTree(t.id, tasks);
+        const prio = askPriority(t, openQuestion(t), tasks, nowMs);
         return (
           <div key={t.id} style={{
             background: 'var(--cth-paper-100)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-100)',
             display: 'flex', flexDirection: 'column'
           }}>
             <CardHeader task={t} assignee={nameFor(t.assignee)} difficulty={shownDifficulty(t)}>
+              <AskPriorityBadge prio={prio} />
               <button
                 onClick={() => void sendToBacklog(t)}
                 disabled={sending === t.id}

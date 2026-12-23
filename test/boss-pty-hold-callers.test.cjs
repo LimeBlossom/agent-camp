@@ -135,6 +135,7 @@ function loadUseHive(spawnPtyImpl) {
   let refIdx = 0;
   const refSlots = [];
   let powerResumeCb = null;
+  let bossRespawnCb = null;
   let livePtys = [];
   let currentHookCleanup = null;
 
@@ -157,6 +158,7 @@ function loadUseHive(spawnPtyImpl) {
     hivePendingRequests: async () => [],
     hiveTakeWakeRequests: async () => [],
     onPowerResume: (cb) => { powerResumeCb = cb; return () => { powerResumeCb = null; }; },
+    onHiveBossRespawnDue: (cb) => { bossRespawnCb = cb; return () => { bossRespawnCb = null; }; },
     rosterReadSync: () => null
   };
   globalThis.window = {
@@ -168,6 +170,8 @@ function loadUseHive(spawnPtyImpl) {
       }
     })
   };
+
+  const hiveWindow = globalThis.window;
 
   const origLoad = Module._load;
   Module._load = function (req, parent, isMain) {
@@ -202,7 +206,7 @@ function loadUseHive(spawnPtyImpl) {
           options = {};
           unicode = { activeVersion: '' };
           parser = { registerOscHandler: () => ({ dispose: () => {} }), registerCsiHandler: () => ({ dispose: () => {} }) };
-          element = { dataset: {}, querySelector: () => null };
+          element = { dataset: {}, querySelector: () => null, querySelectorAll: () => [] };
           loadAddon() {}
           open() {}
           reset() {}
@@ -278,7 +282,9 @@ function loadUseHive(spawnPtyImpl) {
       errors,
       setLivePtys: (v) => { livePtys = v; },
       firePowerResume: (dead) => powerResumeCb?.({ dead }),
+      askBossRespawn: () => bossRespawnCb({ agentId: 'god' }),
       reset: (nextSpawnPty) => {
+        globalThis.window = hiveWindow; // loadRestoreTeam installs its own
         currentSpawnPty = nextSpawnPty;
         errors.length = 0;
         livePtys = [];
@@ -523,4 +529,57 @@ test('restore note for a mixed restored, held and failed run names each and says
   assert.match(note, /1 held while SDK Boss runs/);
   assert.match(note, /restore again once its wake ends/, 'says the held Boss is not auto-retried');
   assert.match(note, /1 failed.*w2: binary missing/);
+});
+
+/** Main asks for the Boss, then the renderer's 1200ms boot delay runs out. */
+async function askRespawn(t, ctx) {
+  await ctx.askBossRespawn();
+  await flushMicrotasks();
+  t.mock.timers.tick(1200);
+  await flushMicrotasks();
+}
+
+// 2026-12-22: the Boss started at 2:55 pm, its host died (hive-host-exit why=hang) at 3:25 pm, and boss-respawn-due then
+// logged every minute with no spawn.
+test('a Boss lost with its host is started again in the window that already started it once', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let calls = 0;
+  const ctx = loadUseHive(async () => { calls++; ctx.setLivePtys([{ id: 'pty-god' }]); return { ok: true, id: 'pty-god' }; });
+  let unmount;
+  t.after(() => { unmount?.(); ctx.cleanup(); t.mock.timers.reset(); });
+  ctx.useStore.setState({ agents: [], godStatus: 'booting' });
+  unmount = ctx.runHook();
+  t.mock.timers.tick(1200);
+  await flushMicrotasks();
+  assert.equal(calls, 1);
+
+  await askRespawn(t, ctx);
+  assert.equal(calls, 1, 'a live Boss is left alone');
+
+  for (const expected of [2, 3]) {
+    ctx.setLivePtys([]);
+    await askRespawn(t, ctx);
+    assert.equal(calls, expected);
+    assert.equal(ctx.useStore.getState().godStatus, 'ready');
+  }
+});
+
+test('a Boss start rejected by a dying host is failed, then retried on the next ask', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let calls = 0;
+  const ctx = loadUseHive(async () => {
+    if (++calls === 1) throw new Error('hive host exited');
+    return { ok: true, id: 'pty-god' };
+  });
+  let unmount;
+  t.after(() => { unmount?.(); ctx.cleanup(); t.mock.timers.reset(); });
+  ctx.useStore.setState({ agents: [], godStatus: 'booting' });
+  unmount = ctx.runHook();
+  t.mock.timers.tick(1200);
+  await flushMicrotasks();
+  assert.equal(ctx.useStore.getState().godStatus, 'failed');
+
+  await askRespawn(t, ctx);
+  assert.equal(calls, 2);
+  assert.equal(ctx.useStore.getState().godStatus, 'ready');
 });

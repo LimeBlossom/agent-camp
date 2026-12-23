@@ -3,6 +3,7 @@
 // Unit art (splat, visual-judgment, image-making) walks top without manual escalation and runs
 // on Codex only (Lime 2026-12-11, replacing the 2026-11-22 Fable fallback): with Codex full it waits.
 
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
@@ -273,7 +274,7 @@ test('task-create and task-patch refuse kind "code" on WWR/HoverboardHostile/Chi
   // Non-game projects (e.g. PokeCamp) are NOT refused
   const campOk = planTaskMessage({
     act: 'task-create',
-    body: { id: 'camp-export-1', title: 'Export metrics', project: 'PokeCamp', assignee: 'bulbasaur', kind: 'code' },
+    body: { id: 'camp-export-1', title: 'Export metrics', project: 'PokeCamp', ...HARM, assignee: 'bulbasaur', kind: 'code' },
     sender: 'god', isBoss: true, tasks: [], now: '2026-11-22T23:00:00Z'
   });
   assert.equal(campOk.ok, true);

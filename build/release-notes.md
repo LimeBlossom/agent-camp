@@ -1,5 +1,3 @@
-- **The interface speaks Chinese and Arabic.** Set it in Settings.
-- **Updates install themselves.** Download, restart, done.
-- **Fonts ship inside the app.** No Google Fonts fetch on launch.
-- **Hardened how engine commands launch.**
-- **Settings has one Save button.** Connections get their own tab.
+- **Public docs now describe Camp.** The upstream website and blog are gone.
+- **Theme packs.** Load office themes from the user-data folder.
+- **No published binaries.** Build Camp from source.

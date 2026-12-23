@@ -116,10 +116,10 @@ export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessag
   const done = { from: sender, full, archived };
   if (sweptVerified.get(this)?.delete(full)) return false;
   const replayed = this.pieceReplayedFiles.delete(full);
-  const refuse = (reason: string, mailKey?: string): PieceHeldDone => {
+  const refuse = (reason: string, mailKey?: string, readPending?: boolean): PieceHeldDone => {
     this.appendLog({ kind: 'done-held-symptom-check', from: sender, id, reason });
     this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason });
-    const held = hold(this, id, done, { reason });
+    const held = hold(this, id, done, { reason, ...(readPending ? { readPending } : {}) });
     if (mailKey && !replayed) tellWorker(this, id, held, mailKey, reason);
     this.store.rename(full, archived);
     this.savePieceHeldDones();
@@ -129,7 +129,7 @@ export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessag
   if (bad) { refuse(workerReason(id, bad, card.symptomCheck === undefined), bad); return true; }
   let verdict: Verdict | undefined;
   // A head read still in flight holds the done with no verdict and no mail; the replay sweep reads it.
-  if (this.gitPends(writtenAtMs, () => { verdict = verifyAtHead(this, card); })) { refuse(`card ${id}: the branch head read is pending`); return true; }
+  if (this.gitPends(writtenAtMs, () => { verdict = verifyAtHead(this, card); })) { refuse(`card ${id}: the branch head read is pending`, undefined, true); return true; }
   const v = verdict as Verdict;
   if (v.ok) { recordVerified(this, card, v.head); return false; }
   if (v.stale) { refuse(workerReason(id, v.reason, false), v.reason); return true; }
@@ -143,8 +143,9 @@ export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessag
 export function symptomPieceLanded(this: HiveManager, held: PieceHeldDone, card: HiveTask): boolean {
   if (!isFixCard(card as unknown as Raw)) return true;
   const bad = symptomCheckError(card.symptomCheck);
-  if (bad) { held.reason = bad; tellWorker(this, card.id, held, bad, workerReason(card.id, bad, card.symptomCheck === undefined)); this.savePieceHeldDones(); return false; }
+  if (bad) { held.reason = bad; delete held.readPending; tellWorker(this, card.id, held, bad, workerReason(card.id, bad, card.symptomCheck === undefined)); this.savePieceHeldDones(); return false; }
   const v = verifyAtHead(this, card);
+  delete held.readPending;
   if (v.ok) {
     recordVerified(this, card, v.head);
     if (!sweptVerified.has(this)) sweptVerified.set(this, new Set());

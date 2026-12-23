@@ -47,7 +47,7 @@ import { projectEntry, projectNames } from './projects';
 import { readProjectFocus, validateProjectFocus, writeProjectFocus } from './projectFocus';
 import { workedByLine, type CardModelRun } from '../shared/cardModels';
 import { ASK_KINDS, RESULT_LABELS, isResultLabel, questionShapedResult } from '../shared/resultsFeed';
-import { CARD_NEEDS, isCardNeeds } from '../shared/cardNeeds';
+import { isCardNeeds } from '../shared/cardNeeds';
 import { reworkEscalateError } from '../shared/reworkEscalate';
 import { asksForWork, isSpawnWorkerId, workMailRefusal } from '../shared/workMail';
 import { isBossMailAlias } from './bossMail';
@@ -69,14 +69,15 @@ import { CAPTURE_WAIT_MS } from './pageCapture';
 import { runThroughWorktreeRace } from './gitWorktreeRace';
 import { withRepoMergeLock } from './repoMergeLock';
 import { missingNumberedItems } from './askNumberedRefs';
-import { CREATE_STATUSES, YES_NO, type McpToolDefinition } from './campToolSchemas';
+import { IMAGE_EXT, unlabeledImagesError } from './askImageLabels';
+import { campCardBarError, harmFieldsOf } from '../shared/campCardBar';
+import { CREATE_STATUSES, DEPENDS_ON_ERROR, FENCE_ERROR, NEEDS_ERROR, YES_NO, type McpToolDefinition } from './campToolSchemas';
 import { CAMP_MCP_TOOLS, getCampMcpTools, getValidProjects } from './campToolRegistry';
 
 export { VALID_PROJECTS, type ValidProject, type McpToolDefinition } from './campToolSchemas';
-export { CAMP_MCP_TOOLS, getCampMcpTools, getValidProjects };
+export { CAMP_MCP_TOOLS, getCampMcpTools, getValidProjects, unlabeledImagesError };
 
 const MAX_ASK_CHARS = 700;
-const IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|svg)$/i;
 
 export interface ValidateQuestionResult {
   valid: boolean;
@@ -454,6 +455,7 @@ export interface CreateCardOptions {
   lane?: unknown;
   approvalRequired?: unknown;
   bugFix?: unknown;
+  harm?: unknown; harmEvidence?: unknown;
   /** Proposal file the card comes from: the card gains its origin; never shelves it (an old backlog proposal is refused). */
   fromProposal?: string;
   /** todo or blocked; an ask makes it blocked. */
@@ -474,31 +476,6 @@ export interface CreateCardResult {
 }
 
 /** The ask a new card carries, or why it cannot be asked. */
-const IMAGE_REFS = /!\[([^\]]*)\]\(\s*(?:<([^>]+)>|([^)\s]+))(?:\s+"[^"]*")?\s*\)|`([^`\s]+)`/g;
-
-/** Card 2220: Lime tells the pictures of a decision apart by their labels (the alt text, shown
- *  under each picture). Two or more pictures need a distinct, non-empty label each. */
-export function unlabeledImagesError(md: string): string | undefined {
-  const pictured = new Set<string>();
-  const refs: { src: string; label: string | null }[] = [];
-  for (const m of md.matchAll(IMAGE_REFS)) {
-    if (m[4] !== undefined) refs.push({ src: m[4].trim(), label: null });
-    else {
-      const src = (m[2] ?? m[3]).trim();
-      pictured.add(src);
-      refs.push({ src, label: m[1].trim() });
-    }
-  }
-  // A backticked copy of a pictured path is copyable text, not another picture.
-  const labels = refs.filter((r) => IMAGE_EXT.test(r.src) && (r.label !== null || !pictured.has(r.src))).map((r) => r.label ?? '');
-  if (labels.length < 2) return undefined;
-  const missing = labels.filter((l) => !l).length;
-  const repeated = [...new Set(labels.filter((l, i) => l && labels.indexOf(l) !== i))];
-  if (!missing && !repeated.length) return undefined;
-  const why = [missing ? `${missing} without a label` : '', repeated.length ? `label repeated: ${repeated.join(', ')}` : ''].filter(Boolean).join('; ');
-  return `This decision shows ${labels.length} images (${why}). Give each a distinct label as its alt text, e.g. ![A merged](a.png) and ![B split](b.png); it shows under the picture. Attached images take their file name as the label.`;
-}
-
 function createAsk(opts: CreateCardOptions): { error?: string; ask?: { q: string; answers: unknown } } {
   const q = opts.questionMd?.trim();
   if (!q) return opts.answers !== undefined ? { error: 'answers need the question_md they answer.' } : {};
@@ -508,11 +485,8 @@ function createAsk(opts: CreateCardOptions): { error?: string; ask?: { q: string
   return bad ? { error: bad } : { ask: { q, answers: opts.answers } };
 }
 
-const FENCE_ERROR = 'fence must be a list of non-empty strings.';
-const DEPENDS_ON_ERROR = 'dependsOn must be a list of existing card ids.';
-const NEEDS_ERROR = `needs must be a list of ${CARD_NEEDS.join(', ')}, or null to clear it.`;
 
-function createBody(c: { id?: string; title: string; description?: string; project?: string; priority?: string; assignee?: string; difficulty?: string; kind?: string; kindReason?: string; fence?: unknown; needs?: unknown; steps?: unknown; tests?: unknown; lane?: unknown; dependsOn?: string[] }): Record<string, unknown> {
+function createBody(c: { id?: string; title: string; description?: string; project?: string; priority?: string; assignee?: string; difficulty?: string; kind?: string; kindReason?: string; fence?: unknown; needs?: unknown; steps?: unknown; tests?: unknown; lane?: unknown; harm?: unknown; harmEvidence?: unknown; dependsOn?: string[] }): Record<string, unknown> {
   const body: Record<string, unknown> = {};
   for (const k of ['id', 'title', 'description', 'project', 'priority', 'assignee', 'difficulty', 'kind', 'kindReason'] as const) {
     const v = c[k];
@@ -524,6 +498,7 @@ function createBody(c: { id?: string; title: string; description?: string; proje
   if (Array.isArray(c.steps)) body.steps = c.steps;
   if (typeof c.tests === 'boolean') body.tests = c.tests;
   if (c.lane === 'small') body.lane = c.lane;
+  for (const k of ['harm', 'harmEvidence'] as const) if (c[k] !== undefined) body[k] = c[k];
   return body;
 }
 
@@ -627,7 +602,9 @@ export function createCard(typed: CreateCardOptions): CreateCardResult {
   // Card 2227: fromProposal, or an open proposal with this title, gives the card its origin; old backlog ones are refused.
   const linked = createCardProposalFields(root, opts.fromProposal?.trim(), opts.title, BACKLOG_PROPOSAL_REFUSAL);
   if (!linked.ok) return { ok: false, error: linked.error };
-  Object.assign(body, linked.fields);
+  Object.assign(body, linked.fields, harmFieldsOf(opts));
+  const barErr = campCardBarError(body);
+  if (barErr) return { ok: false, error: barErr };
   const createPayload = { to: 'harness', act: 'task-create', receiptId: newReceiptId(), body };
   const outboxPath = writeOutbox(opts.outboxDir ?? '', `create-${body.id ?? 'card'}`, createPayload, opts.writeFileFn);
   return { ok: true, cardId: body.id as string | undefined, createPayload, outboxPath };
@@ -849,7 +826,7 @@ export interface WorkContract {
 
 export interface DispatchOptions {
   hiveRoot?: string;
-  card: string | { id?: string; title: string; project?: string; description?: string; priority?: string; difficulty?: string; kind?: string; kindReason?: string };
+  card: string | { id?: string; title: string; project?: string; description?: string; priority?: string; difficulty?: string; kind?: string; kindReason?: string; harm?: unknown; harmEvidence?: unknown };
   assignee: string;
   contract: string | WorkContract;
   project?: string;
@@ -930,6 +907,8 @@ export function dispatchTask(opts: DispatchOptions): DispatchResult {
       project: proj,
       description: fullDesc
     });
+    const barErr = campCardBarError(body);
+    if (barErr) return { ok: false, error: barErr };
     cardId = typeof body.id === 'string' ? body.id : '';
     if (!cardId) return { ok: false, error: 'A dispatched new card needs an id so it can be tracked.' };
     body.brief = contractText;
@@ -1718,6 +1697,7 @@ export function handleCampMcpCall(
           lane: args.lane,
           approvalRequired: args.approvalRequired,
           bugFix: args.bugFix,
+          harm: args.harm, harmEvidence: args.harmEvidence,
           status: str(args.status),
           questionMd: str(args.question_md),
           answers: args.answers,

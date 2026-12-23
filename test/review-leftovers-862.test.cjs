@@ -59,7 +59,7 @@ test('openReviewCard: an unmerged hold older than the last accepted round no lon
     const card = { id: 'c1', kind: 'code', status: 'doing',
       bossExceptions: [{ kind: 'unmerged', key: 'unmerged:rc:b@h', at: exAt }],
       reviewHistory: [{ round: 1, verdict: 'accept', by: 'r', at: '2026-12-01T10:00:00.000Z', doneKey: noCodeDoneKey(done) }] };
-    const hive = { reviewLedger: () => [card], openReviewCardsOf: () => [], appendLog: (e) => log.push(e) };
+    const hive = { reviewLedger: () => [card], cardRecord: () => card, openReviewCardsOf: () => [], appendLog: (e) => log.push(e) };
     return { hive, log };
   };
   const old = mk('2026-11-30T10:00:00.000Z');

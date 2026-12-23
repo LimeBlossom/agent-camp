@@ -46,10 +46,11 @@ export interface TierPick {
 }
 
 const SOL_GROUP = 'strong (Sol fallback)';
-/** The group an entry of `walk` belongs to: reserved, its tier, or the Sol fallback's own step so two Strong groups never read alike. */
-export const walkGroupOf = (walk: Pick<AgentWalk, 'mediumFallback'>, w: { entry: AgentModelEntry; tier: Tier; preferred?: boolean }): string =>
-  w.preferred ? 'reserved' : w.tier === 'strong' && walk.mediumFallback && sameEntry(w.entry, walk.mediumFallback) ? SOL_GROUP : w.tier;
-const groupLabel = (g: string): string => (g === 'reserved' ? 'reserved' : `tier ${g}`);
+const ART_FALLBACK_GROUP = 'art fallback';
+/** The group an entry of `walk` belongs to: reserved, the art fallback, its tier, or the Sol fallback's own step so two Strong groups never read alike. */
+export const walkGroupOf = (walk: Pick<AgentWalk, 'mediumFallback'>, w: { entry: AgentModelEntry; tier: Tier; preferred?: boolean; fallback?: boolean }): string =>
+  w.fallback ? ART_FALLBACK_GROUP : w.preferred ? 'reserved' : w.tier === 'strong' && walk.mediumFallback && sameEntry(w.entry, walk.mediumFallback) ? SOL_GROUP : w.tier;
+const groupLabel = (g: string): string => (g === 'reserved' ? 'reserved' : g === ART_FALLBACK_GROUP ? g : `tier ${g}`);
 const MEDIUM_NEAR_CUTOFF_POINTS = 5;
 
 /** The runnable, reservation-filtered walk is authoritative for hard-step overrides. */

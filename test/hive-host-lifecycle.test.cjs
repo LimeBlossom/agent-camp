@@ -150,6 +150,53 @@ test('hive-host: pong silent 120s kills and restarts host', async (t) => {
   assert.equal(r.hosts.length, 2, 'a hang goes down the crash path and restarts after the first backoff');
 });
 
+test('hive-host: the hang row names what the host is stuck on and is not posted to the hung host', async (t) => {
+  const file = [];
+  let sup = null;
+  const r = await started(t, {
+    // As mainShell does: through the host when it takes the post, else straight to the file.
+    log: (kind, fields) => { if (!sup || !sup.post({ t: 'app-event', name: 'camp-log', args: [{ kind, ...fields }] })) file.push({ kind, ...fields }); },
+    describeHang: (_pid, silentMs) => ({ children: [{ cmd: 'git log -p', silentMs }] }),
+  });
+  sup = r.sup;
+  r.state.autoPong = false;
+  await r.clock.advance(121000);
+  const row = file.find((l) => l.kind === 'hive-host-hang');
+  assert.ok(row, 'the hang row reached the file');
+  assert.equal(row.children[0].cmd, 'git log -p');
+  assert.equal(r.hosts[0].killed, true);
+});
+
+test('hive-host: a hang ends the terminals the host held, after the host and before the next one starts', async (t) => {
+  const order = [];
+  const r = rig(t, {
+    heldTerminals: () => { order.push('read:' + r.hosts[0].killed); return () => { order.push('end:' + r.hosts[0].killed + ':' + r.hosts.length); return { pids: [7] }; }; },
+  });
+  r.sup.start();
+  await r.clock.advance(1);
+  r.state.autoPong = false;
+  await r.clock.advance(125000);
+  assert.equal(order.length, 2, JSON.stringify(order));
+  assert.match(order[0], /^read:(false|0|undefined)$/);
+  assert.match(order[1], /^end:(true|1):1$/);
+  assert.deepEqual(r.logs.find((l) => l.kind === 'hive-host-terminals-ended')?.pids, [7]);
+});
+
+test('hive-host: hang evidence lists only the children started since the silence', () => {
+  const { hangEvidence } = loadTs('src/main/hostHangEvidence.ts');
+  const proc = (pid, ppid, startSec, state, ...argv) => ({ pid, ppid, pgid: pid, state, starttimeTicks: startSec * 100, argv });
+  const got = hangEvidence(10, 120000, () => [
+    proc(10, 1, 100, 'S', 'camp'), proc(11, 10, 200, 'S', 'claude'), proc(12, 10, 875, 'D', 'git', 'log', '-p'), proc(13, 99, 880, 'R', 'other'),
+  ], () => 1000);
+  assert.deepEqual(got, { hostState: 'S', children: [{ pid: 12, ageSec: 125, state: 'D', cmd: 'git log -p' }] });
+});
+
+test('hive-host: a stuck synchronous git call gives up well before the host is killed for silence', () => {
+  const { HOST_HANG_MS } = lib();
+  const { GIT_SYNC_TIMEOUT_MS } = loadTs('src/main/approvedMerge.ts');
+  assert.ok(GIT_SYNC_TIMEOUT_MS * 2 < HOST_HANG_MS, GIT_SYNC_TIMEOUT_MS + ' vs ' + HOST_HANG_MS);
+});
+
 test('hive-host: crash rejects in-flight, restarts with backoff, caps to failed', async (t) => {
   const r = await started(t);
   const p = r.sup.invoke('hive:cardClose', ['c1']);

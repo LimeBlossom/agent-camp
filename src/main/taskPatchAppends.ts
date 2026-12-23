@@ -72,6 +72,7 @@ export function withAppends(card: Raw, b: Raw, now: string, sender: string, full
     if (artifactNeeds) out.needs = artifactNeeds;
   }
   if (out.backloggedAt === null) out.backloggedAt = undefined;
+  if (out.deadline === null) out.deadline = undefined;
   // Card 858: no bare review; the router hands these to a reviewer (a parked done) or the pool (a tests handoff) this pass.
   if (doneAutoBlock) {
     out.review = { by: ROUTE_PENDING, cause: 'done-auto-block', requestedAt: now };

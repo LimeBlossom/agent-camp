@@ -6,7 +6,7 @@ import { codexSandboxLevelFor, applyCodexNetwork, applyCodexSandbox } from '../s
 import { hiveScratchRoot, mergeRepos, workerCwdRefusal } from './workspacePaths';
 import { SDK_AGENT_SPAWN_REFUSAL, bossSpawnHoldFor, routeSdkAgentSpawn, sdkAgentSpawnDeps } from './agentSdkScheduler';
 import { resultKickoff } from './bootResume';
-import { type JailProfile, jailPlan, jailAvailable, installJailNet, jailLoopbackPorts, JAIL_PROXY_PORT, PROVIDER_NET_HOSTS, reportJailDeny, JAIL_NET_SOCK, isJailed, jailSupports } from './agentJail';
+import { type JailProfile, jailPlan, jailAvailable, installJailNet, jailLoopbackPorts, JAIL_PROXY_PORT, PROVIDER_NET_HOSTS, reportJailDeny, JAIL_NET_SOCK, isJailed, jailSupports, jailProviderEnv } from './agentJail';
 import { bossLoopbackPorts, bossProxyHooks, bossJailOn, gitRemoteUrls, bossNetHosts, bossJailRefusal } from './bossJail';
 import { JailRefusals, jailRefusalNotice } from './jailRefusals';
 import { JailProxyRegistry, type JailProxyOptions, type JailProxyHandle, type JailProxyConfig, type JailProxyConnectFailInfo } from './jailProxy';
@@ -1234,7 +1234,7 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
     opts.env = { ...(opts.env ?? {}), ...nonInteractiveEnv };
   }
   if (opts.hive && claudeProvider) opts.env = { ...opts.env, DISABLE_AUTOUPDATER: '1', ...claudeSessionCacheEnv(opts.hive.id, hive) };
-  if (opts.hive && provider === 'antigravity') opts.env = { ...opts.env, AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
+  if (opts.hive && provider === 'antigravity') opts.env = { ...opts.env, ...jailProviderEnv('antigravity'), AGY_CLI_DISABLE_AUTO_UPDATE: 'true' };
   // ── BYOK keys + per-provider config for the non-Claude CLI engines (v0.3.1) ──
   // OpenCode / Crush / pi / qwen read BYOK API keys from standard env vars and, for
   // the local-LLM path, a per-provider base URL. Keys are write-only in the broker

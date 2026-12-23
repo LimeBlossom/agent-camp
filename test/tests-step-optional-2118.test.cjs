@@ -1,5 +1,6 @@
 'use strict';
 // Card task-20261206192322-2118: the tests step is an optional part of every card (default on for code only).
+const HARM = require('../test-support/camp-harm.cjs');
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
@@ -11,7 +12,7 @@ const { artDifficultyError } = loadTs('src/shared/workKind.ts');
 
 const NOW = '2026-12-06T20:00:00Z';
 const hasTests = (c) => cardSteps(c).some(isTestsStep);
-const create = (body) => planTaskMessage({ act: 'task-create', body: { title: 'T', project: 'PokeCamp', ...body }, sender: 'god', isBoss: true, tasks: [], now: NOW });
+const create = (body) => planTaskMessage({ act: 'task-create', body: { title: 'T', project: 'PokeCamp', ...HARM, ...body }, sender: 'god', isBoss: true, tasks: [], now: NOW });
 const patch = (card, body) => planTaskMessage({ act: 'task-patch', body: { id: 'a', ...body }, sender: 'god', isBoss: true, tasks: [{ id: 'a', title: 'T', status: 'todo', dependsOn: [], ...card }], now: NOW });
 
 test('tests defaults by kind: on for code, off for every other kind', () => {

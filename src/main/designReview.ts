@@ -35,11 +35,15 @@ export interface DesignReviewDeps {
   fileFollowUp: (cardId: string, findings: string[]) => { ok: boolean; cardId?: string; reason?: string };
   /** Parks the card for the Boss instead of another send-back (DESIGN_REVIEW_ROUND_CAP). */
   holdForBoss: (cardId: string, round: number, findings: string[]) => void;
+  /** The designNewScopeLastRound setting, read at each review. */
+  newScopeLastRound?: () => unknown;
 }
 
-/** Card 3437: the last round in which a "new" finding (on a row or path the previous table did not have) still
- *  sends the design back; from the next round it goes to the follow-up card, so the review converges. */
-export const DESIGN_NEW_SCOPE_LAST_ROUND = 2;
+/** Default of the designNewScopeLastRound setting: the last round in which a "new" finding (a gap the previous
+ *  findings did not list) still sends the design back; from the next round it is deferred, so the review converges. */
+export const DESIGN_NEW_SCOPE_LAST_ROUND = 1;
+
+const newScopeLastRound = (set: unknown): number => (Number.isInteger(set) && (set as number) >= 1 ? (set as number) : DESIGN_NEW_SCOPE_LAST_ROUND);
 
 /** The round from which a still-blocking design goes to the Boss instead of back to the worker: "fix" findings have no
  *  bound of their own, and card 1183 ran 27 rounds in 67 minutes. A Boss rework allows one more round. */
@@ -129,8 +133,10 @@ const ROOT_CAUSE_RULES: readonly string[] = [
   'A row whose cause class is test-only or environment is not blocked for its test-side fix; do not block it for lacking a design change.',
 ];
 
-export function designReviewPrompt(cardId: string, brief: string, rows: readonly DesignRow[], prior: { round?: number; priorFindings?: readonly string[]; priorRows?: readonly DesignRow[]; moved?: { card: string; items: readonly string[] }; rootCause?: boolean } = {}): string {
+export function designReviewPrompt(cardId: string, brief: string, rows: readonly DesignRow[], prior: { round?: number; priorFindings?: readonly string[]; priorRows?: readonly DesignRow[]; moved?: { card: string; items: readonly string[] }; rootCause?: boolean; lastNewRound?: number } = {}): string {
   const round = prior.round ?? 1;
+  const lastNew = newScopeLastRound(prior.lastNewRound);
+  const newRule = lastNew === 1 ? 'Only round 1 can send a new gap back, so list every gap now; later rounds check the gaps listed.' : `New gaps send back through round ${lastNew}, so list every gap early.`;
   const carried = (prior.priorFindings ?? []).filter((f) => !prior.moved || !movedOut(f, prior.moved.items));
   const movedNote = prior.moved ? ['', `Already moved to card ${prior.moved.card} by the Boss (out of scope here; never a finding, drop it if you see it):`, ...prior.moved.items.map((t) => `- ${t}`)] : [];
   const previous = round > 1 ? [
@@ -142,7 +148,7 @@ export function designReviewPrompt(cardId: string, brief: string, rows: readonly
     'Judge the rows against the paths the fix changes. Blocking findings: a missing path (a way the state is set, read or cleared that has no row, such as a declined, failed, escalated, reassigned or closed card, infra-unknown, or a Camp restart); state that can outlive what it was computed for (a stored value still trusted after the input it was computed from changed); a path with no test, or a test name that would not exercise the path.',
     `Every blocking finding needs a "scenario" field: the concrete state or order of events, and the wrong outcome the planned design gives in it (a card left stuck, mail or a merge lost, a stale value trusted, a broken path whose test still passes). A finding you cannot give that scenario for is a nit: leave it out. Camp drops a blocking finding with no scenario.`,
     'Not findings: wording, naming, table formatting, a row that looks cut off in the brief (the Table below is the one under review), asking for one test per status or per interleaving when one named test already exercises the path, and rows that are fine. The working directory may hold no code; judge the table and the brief.',
-    `Give every finding a "scope" field: "fix" for a gap on a path the fix changes that the previous round's table already had (or any gap in round 1 that is not outside); "new" for a gap on a row or path the previous round's table did not have; "outside" for a path the card's fix does not change. Outside findings, and new ones after round ${DESIGN_NEW_SCOPE_LAST_ROUND}, go to a follow-up card instead of back to the worker.`,
+    `Give every finding a "scope" field: "fix" for a listed gap still open or badly closed (in round 1, any gap not outside); "new" for a gap the previous findings did not list; "outside" for a path the card\'s fix does not change. ${newRule}`,
     ...(prior.rootCause ? ROOT_CAUSE_RULES : []),
     '', 'Table:', tableOf(rows), ...previous, '', 'Card brief:', withoutDesignTables(brief, BRIEF_TABLE_MARKER).slice(0, BRIEF_CAP_CHARS),
   ].join('\n');
@@ -168,7 +174,8 @@ export function createDesignReview(deps: DesignReviewDeps) {
     const related = Array.isArray(c.related) ? c.related.filter((x): x is string => typeof x === 'string') : [];
     const titled = (id: string, t: string): boolean => String(deps.card(id)?.title ?? '').toLowerCase().startsWith(`${t.toLowerCase()}:`);
     const moved = outOfScopeItems(brief, (t) => !!deps.card(t) || related.some((id) => id === t || id.endsWith(`-${t}`) || titled(id, t)));
-    try { out = await deps.runReview({ cardId, prompt: designReviewPrompt(cardId, brief, dr.rows, { ...dr, moved, rootCause: String(cardSteps(c)[dr.step - 1]?.title ?? '').toLowerCase() === ROOT_CAUSE_STEP_TITLE }), brief, rows: dr.rows }); }
+    const lastNew = newScopeLastRound(deps.newScopeLastRound?.());
+    try { out = await deps.runReview({ cardId, prompt: designReviewPrompt(cardId, brief, dr.rows, { ...dr, lastNewRound: lastNew, moved, rootCause: String(cardSteps(c)[dr.step - 1]?.title ?? '').toLowerCase() === ROOT_CAUSE_STEP_TITLE }), brief, rows: dr.rows }); }
     catch (e) { error = (e as Error)?.message ?? String(e); }
     const at = new Date(deps.now()).toISOString();
     const cur = deps.card(cardId);
@@ -211,7 +218,7 @@ export function createDesignReview(deps: DesignReviewDeps) {
     // Card 471: a finding the Boss moved to an existing card is not this card's to block on.
     const blockingItems = moved ? allBlocking.filter((i) => !movedOut(i.text, moved.items)) : allBlocking;
     if (blockingItems.length < allBlocking.length) deps.ledger({ kind: 'design-review-moved-out', card: cardId, to: moved?.card, dropped: allBlocking.length - blockingItems.length });
-    const deferred = (i: { scope?: string }) => i.scope === 'outside' || (i.scope === 'new' && round > DESIGN_NEW_SCOPE_LAST_ROUND);
+    const deferred = (i: { scope?: string }) => i.scope === 'outside' || (i.scope === 'new' && round > lastNew);
     const blocking = blockingItems.filter((i) => !deferred(i)).map((i) => i.text);
     const shown = blockingItems.filter((i) => !deferred(i)).map((i) => (i.scenario ? `${i.text} (scenario: ${i.scenario})` : i.text));
     const toFollow = blockingItems.filter(deferred).map((i) => i.text);
@@ -256,7 +263,7 @@ export function createDesignReview(deps: DesignReviewDeps) {
     const mark = `Design review round ${round} leftovers`;
     const brief = typeof cur.brief === 'string' ? cur.brief : '';
     if (!brief.includes(`## ${mark}`)) {
-      const entry = `## ${mark} (tests-step requirement)\nCamp's design review round ${round} found these gaps outside its fix's scope or new after round ${DESIGN_NEW_SCOPE_LAST_ROUND}. Cover each with a test in the tests step; add no design rows for them:\n${findings.map((t, i) => `${i + 1}. ${t}`).join('\n')}`;
+      const entry = `## ${mark} (tests-step requirement)\nCamp's design review round ${round} found these gaps outside its fix's scope or raised too late to send it back. Cover each with a test in the tests step; add no design rows for them:\n${findings.map((t, i) => `${i + 1}. ${t}`).join('\n')}`;
       deps.patchCard(cardId, { brief: `${brief}${brief ? '\n\n' : ''}${entry}` });
       const assignee = String(cur.assignee ?? '');
       if (assignee) deps.tell(assignee, cardId, `Design review of ${cardId} left ${findings.length} finding(s) outside the design's scope. They are now in your brief under "${mark}" as a tests-step requirement; no follow-up card was filed.`, `Design review leftovers for ${cardId}`);

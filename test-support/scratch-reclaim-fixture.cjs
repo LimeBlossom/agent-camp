@@ -16,7 +16,7 @@ const { scanLeftovers, findProjects, defaultBranch, LEFTOVER_IDLE_DAYS, SAFE_QUI
 const { worktreeIsGcSafe } = loadTs('src/main/git.ts');
 const {
   runReclaim, runScratchHolding, formatReclaim, vaultCitedScratchPaths, isProtected, realReclaimDeps,
-  CACHE_IDLE_DAYS, HOLD_IDLE_DAYS, PURGE_HELD_DAYS, HOLDING_DIR, SCRATCH_SCAN_DEPTH
+  HOLD_IDLE_DAYS, PURGE_HELD_DAYS, HOLDING_DIR, SCRATCH_SCAN_DEPTH
 } = loadTs('src/main/scratchReclaim.ts');
 
 const DAY = 86_400_000;
@@ -100,11 +100,11 @@ function fixture(t) {
 
 
 /** Scan, then run the reclaim step `days` after now. */
-async function reclaim(f, { days = 2, dryRun = false, agents = [], tasks = [], cited = [], log } = {}) {
+async function reclaim(f, { days = 2, dryRun = false, agents = [], tasks = [], cited = [], waits, log } = {}) {
   const now = Date.now() + days * DAY;
   const list = await scanLeftovers([f.repo], [], { tasks, agents }, deps(now));
   const events = [];
-  const report = await runReclaim(list, { scratchRoot: f.scratch, agents, tasks, cited, dryRun, nowMs: now, log: log ?? ((e) => events.push(e)) });
+  const report = await runReclaim(list, { scratchRoot: f.scratch, agents, tasks, cited, dryRun, nowMs: now, waits, log: log ?? ((e) => events.push(e)) });
   return { report, events, list };
 }
 

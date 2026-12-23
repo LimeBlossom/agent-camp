@@ -14,7 +14,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
-const { GateHoldTable, GATE_HOLD_MAX_ATTEMPTS, GATE_HOLD_RETRY_MS } = loadTs('src/main/gateHolds.ts');
+const { GateHoldTable, GATE_HOLD_MAX_ATTEMPTS, GATE_HOLD_MAX_TARGET_ATTEMPTS, GATE_HOLD_RETRY_MS } = loadTs('src/main/gateHolds.ts');
 const TARGET = 'lime/local';
 const BRANCH = 'w1/feature';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -158,6 +158,32 @@ test('GateHoldTable: held, retried and ended rows', () => {
   assert.equal(table.end('/p'), true);
   assert.equal(table.end('/p'), false);
 });
+test('a target run that could not verify keeps the hold without spending the branch attempts, then merges', async (t) => {
+  const failures = GATE_HOLD_MAX_ATTEMPTS + 1;
+  const f = await floor(t, (n) => (n <= failures
+    ? { ok: false, reason: 'WWR gate could not verify 60723c8d: Unity exited 255', failing: [], onTarget: true }
+    : GREEN));
+  for (let i = 1; i <= failures; i += 1) {
+    f.hive.routeOnce();
+    await waitFor(() => f.calls.n === i && Object.values(f.holds())[0]?.targetAttempts === i);
+    assert.equal(Object.values(f.holds())[0].attempts, 0, 'the branch keeps every attempt');
+    f.dueNow(f.hive);
+  }
+  assert.doesNotMatch(f.logText(), /"state":"dropped"/);
+  f.hive.routeOnce();
+  await waitFor(() => f.merged());
+  assert.equal(f.calls.n, failures + 1);
+});
+
+test('GateHoldTable: target failures have their own cap', () => {
+  const table = new GateHoldTable();
+  for (let i = 1; i <= GATE_HOLD_MAX_TARGET_ATTEMPTS; i += 1) assert.equal(table.fail('/p', { branch: 'b', reason: 'r', onTarget: true }, 1000), 'held');
+  assert.equal(table.get('/p').attempts, 0);
+  assert.equal(table.fail('/p', { branch: 'b', reason: 'r' }, 1000), 'held', 'a branch-side failure still counts from zero');
+  assert.equal(table.get('/p').attempts, 1);
+  assert.equal(table.fail('/p', { branch: 'b', reason: 'r', onTarget: true }, 1000), 'dropped');
+});
+
 test('a runCampMergeSuite verdict of ok:false with empty failing (leak or runner crash) holds the done', async (t) => {
   const f = await floor(t, (n) => (n === 1
     ? { ok: false, reason: 'Full Camp suite could not verify abc12345: suite leaked temp folders: camp-launch-x', failing: [] }

@@ -25,7 +25,12 @@ export function verdictsLanded(this: HiveManager, id: string): void {
   const merges = mergesOf(card as unknown as Raw);
   const mark = `${owedFindingsOf(card).map((f) => f.id).join(',')}@${String((merges[merges.length - 1] as unknown as Raw).sha ?? '')}`;
   if ((card as unknown as Raw).verdictsReadyMark === mark) return;
-  const outcome = this.closeAfterMerge('harness', card, true, false);
+  // A replayed accept whose close was refused only for these verdicts closes the way it was first tried, from that accept.
+  const last = merges[merges.length - 1];
+  const replayed = !!card.reviewPassed && card.replayedHead === card.reviewPassed.head;
+  const verdict = replayed ? this.closeVerdictOf(card) : undefined;
+  const waitsOnLime = verdict?.close === false && verdict.who === 'lime';
+  const outcome = replayed && !waitsOnLime && this.closeReplayedReviewDone(id, last.sha, last.target, true) ? 'closed' : this.closeAfterMerge('harness', (this.cardRecord(id) as HiveTask | null) ?? card, true, false);
   this.appendLog({ kind: 'verdicts-complete', id, outcome });
   // 'worker': the worker's own paperwork closes it; 'lime': an approval is pending that the Boss cannot give.
   if (outcome !== 'boss') return;

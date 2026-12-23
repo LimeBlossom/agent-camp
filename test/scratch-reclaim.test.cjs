@@ -16,7 +16,7 @@ const { scanLeftovers, findProjects, defaultBranch, LEFTOVER_IDLE_DAYS, SAFE_QUI
 const { worktreeIsGcSafe } = loadTs('src/main/git.ts');
 const {
   runReclaim, runScratchHolding, formatReclaim, vaultCitedScratchPaths, isProtected, realReclaimDeps,
-  CACHE_IDLE_DAYS, HOLD_IDLE_DAYS, PURGE_HELD_DAYS, HOLDING_DIR, SCRATCH_SCAN_DEPTH
+  HOLD_IDLE_DAYS, PURGE_HELD_DAYS, HOLDING_DIR, SCRATCH_SCAN_DEPTH
 } = loadTs('src/main/scratchReclaim.ts');
 
 // ── 1. default branch ─────────────────────────────────────────────────────────

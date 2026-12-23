@@ -181,7 +181,7 @@ test('a reservation drops its engine from every tier for other kinds and for no 
 });
 
 test('reserved-for-kind entries go first, from whatever tier holds them', () => {
-  const walk = resolveAgentWalk({ isGod: true, tiers: TIER_LISTS, agentTier: 'medium', nowMs: NOW, reservations: CODEX_FOR_VISUAL, kind: 'visual-judgment' });
+  const walk = resolveAgentWalk({ tiers: TIER_LISTS, agentTier: 'medium', nowMs: NOW, reservations: CODEX_FOR_VISUAL, kind: 'visual-judgment' });
   assert.deepEqual(models(walk).slice(0, 2), ['gpt-6.2-astra', 'gpt-6-luna']);
   assert.equal(walk.walk[0].preferred, true);
   const p = pick(walk, { 'claude-sonnet-5-6': { percent: 0 } });

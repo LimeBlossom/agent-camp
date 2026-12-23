@@ -7,8 +7,10 @@ import { sortOpenCards, type NudgeCard } from './todoNudge';
 import { isSmallCard } from '../shared/smallLane';
 import { queuedPoolCard } from '../shared/poolCard';
 import { owedVerdictFindings, verdictsOwedLine } from './reviewVerdicts';
+import { owedVerdictsCardOf } from '../shared/reviewWait';
 
 export interface TaskViewCard extends NudgeCard {
+  owedVerdictsFor?: string[];
   assignment?: 'pool' | 'manual';
   project?: string;
   sendBacks?: number;
@@ -45,7 +47,7 @@ export function renderTaskView(o: { tasks: readonly TaskViewCard[]; agentId: str
     const owner = t.assignee || (t.assignment === 'pool' ? 'Pool' : 'unassigned');
     // A card the worker cannot start yet shows its headline only; hive-card reads the rest (card 2395).
     const parked = !isBoss && (blocked || waiting.length > 0);
-    const owed = verdictsOwedLine(owedVerdictFindings(t, o.judged ?? new Set()).map((f) => f.id));
+    const owed = verdictsWith(t, tasks) ?? verdictsOwedLine(owedVerdictFindings(t, o.judged ?? new Set()).map((f) => f.id));
     return [
       `- \`${t.id}\` ${displayStatus}${t.project ? ` [${t.project}]` : ''}${isBoss ? ` @${owner}` : ''}: ${t.title ?? ''} [${priorityLevel(t.priority)}; ${t.difficulty ?? 'normal'}${t.kind ? `; ${t.kind}` : ''}${Array.isArray(t.needs) && t.needs.length ? `; needs ${t.needs.join(', ')}` : ''}; ${stepLabel(currentStep(t))}; send-backs ${t.sendBacks ?? 0}]${waiting.length ? ` waiting on ${waiting.map((d) => `\`${d}\``).join(', ')}` : waitLabels.length ? ` waiting on ${waitLabels.join(', ')}` : ''}`,
       !isBoss && !parked && isSmallCard(t as { lane?: unknown }) ? `  small lane: ONE commit for this card (its failing test plus its fix, message names the card id); send "escalate" if it turns out bigger` : '',
@@ -61,6 +63,12 @@ export function renderTaskView(o: { tasks: readonly TaskViewCard[]; agentId: str
     + (done ? `\n\n${done} done card(s) not listed.` : '') + '\n';
 }
 
+/** The line for a merged card whose owed verdicts a reviewer holds on the open owed-verdicts card, or undefined. */
+function verdictsWith(t: TaskViewCard, tasks: readonly TaskViewCard[]): string | undefined {
+  const batch = owedVerdictsCardOf(tasks, t.id);
+  return batch ? `verdicts with ${batch.id}` : undefined;
+}
+
 /** Why a card waits on the Boss's decision, or null when it does not: a boss-triage hold, a dead holder's
  *  dirty worktree only the Boss can keep or discard, or a blocked card with no recorded wait. */
 function waitsOnBoss(t: TaskViewCard, tasks: readonly TaskViewCard[], judged: ReadonlySet<string>): string | null {
@@ -71,7 +79,7 @@ function waitsOnBoss(t: TaskViewCard, tasks: readonly TaskViewCard[], judged: Re
   if (dirty) return waitLabel(dirty);
   if ((t.status === 'blocked' || isCardBlocked(t, tasks)) && waits.length === 0) return 'blocked, no wait';
   // Only a Boss close can judge these, and nothing else moves the card while they are owed.
-  if (t.status !== 'doing') {
+  if (t.status !== 'doing' && !verdictsWith(t, tasks)) {
     const owed = verdictsOwedLine(owedVerdictFindings(t, judged).map((f) => f.id));
     if (owed) return owed;
   }
@@ -89,8 +97,9 @@ export function renderBossDecisionView(o: { tasks: readonly TaskViewCard[]; task
     `- \`${t.id}\` ${why}${t.project ? ` [${t.project}]` : ''} @${owner(t)}: ${cut(squash(t.title ?? ''), DESCRIPTION_MAX)} [${priorityLevel(t.priority)}]`;
   const waiting = open.flatMap((t) => { const why = waitsOnBoss(t, tasks, judged); return why ? [line(t, why)] : []; });
   const doing = open.filter((t) => t.status === 'doing' && !waitsOnBoss(t, tasks, judged)).map((t) => line(t, 'doing'));
+  const withReviewer = open.flatMap((t) => { const why = t.status !== 'doing' && !waitsOnBoss(t, tasks, judged) ? verdictsWith(t, tasks) : undefined; return why ? [line(t, why)] : []; });
   const head = `# Cards for the Decider\n\n_Written by the harness from tasks.json; do not edit. Cards waiting on your decision, then cards in progress. Every other open card is Pichu's and is in my-tasks.md. Read one card with \`hive-card <id>\` (whole JSON in ${o.tasksPath})._\n\n`;
   const section = (title: string, rows: string[]): string => `## ${title}\n\n${rows.length ? rows.join('\n') : '_None._'}\n`;
-  if (!waiting.length && !doing.length) return `${head}_Nothing waits on you._\n`;
-  return `${head}${section('Waiting on you', waiting)}\n${section('In progress', doing)}`;
+  if (!waiting.length && !doing.length && !withReviewer.length) return `${head}_Nothing waits on you._\n`;
+  return `${head}${section('Waiting on you', waiting)}\n${section('In progress', doing)}${withReviewer.length ? `\n${section('With the reviewer', withReviewer)}` : ''}`;
 }

@@ -20,7 +20,7 @@ const git = (cwd, ...a) => { const r = spawnSync('git', ['-C', cwd, '-c', 'user.
 // buildExport spawns its own `node --test`; inside this test runner the inherited NODE_TEST_CONTEXT would make that child skip its
 // files. The export dir is made with mkdtempSync(tmpdir()), so it gets a folder of our own, removed with the test (a red export
 // leaves its dir behind otherwise).
-function buildIn(t, f) {
+async function buildIn(t, f) {
   const savedCtx = process.env.NODE_TEST_CONTEXT;
   const savedTmp = process.env.TMPDIR;
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'md-public-sync-4051-tmp-'));
@@ -28,7 +28,7 @@ function buildIn(t, f) {
   f.scratch = scratch;
   delete process.env.NODE_TEST_CONTEXT;
   process.env.TMPDIR = scratch;
-  try { return f.deps.buildExport(f.sha); } finally {
+  try { return await f.deps.buildExport(f.sha); } finally {
     if (savedCtx !== undefined) process.env.NODE_TEST_CONTEXT = savedCtx;
     if (savedTmp !== undefined) process.env.TMPDIR = savedTmp; else delete process.env.TMPDIR;
   }
@@ -54,16 +54,16 @@ function fixture(t, testBody) {
   return { root, repo, deps, sha: git(repo, 'rev-parse', 'HEAD') };
 }
 
-test('a public test that needs a dev dependency passes in the export, and no node_modules link is left in it', (t) => {
+test('a public test that needs a dev dependency passes in the export, and no node_modules link is left in it', async (t) => {
   const f = fixture(t, "const test = require('node:test'); const assert = require('node:assert/strict');\ntest('dev dep resolves', () => assert.equal(require('devdep'), 42));\n");
-  const built = buildIn(t, f);
+  const built = await buildIn(t, f);
   assert.equal(built.ok, true, built.detail);
   assert.equal(fs.existsSync(path.join(built.dir, 'node_modules')), false, 'the link is removed before the export is committed');
   assert.equal(git(built.dir, 'status', '--porcelain'), '', 'the export tree is clean');
   assert.ok(!git(built.dir, 'ls-files').split('\n').some((p) => p.startsWith('node_modules')), 'node_modules is not in the export commit');
 });
 
-test('a public test that fails for its own reason still stops the sync, and no node_modules link is left in the export', (t) => {
+test('a public test that fails for its own reason still stops the sync, and no node_modules link is left in the export', async (t) => {
   // The red test records where devdep resolved from, so the assertion below knows the link was there during the run.
   const seen = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'md-public-sync-4051-seen-')), 'resolved.txt');
   t.after(() => rmTree(path.dirname(seen)));
@@ -72,7 +72,7 @@ test('a public test that fails for its own reason still stops the sync, and no n
   // The path goes in by env, not into the test body: the export audit rejects a body that carries this machine's tmp path.
   process.env.PUBLIC_SYNC_SEEN_FILE = seen;
   t.after(() => { delete process.env.PUBLIC_SYNC_SEEN_FILE; });
-  const built = buildIn(t, f);
+  const built = await buildIn(t, f);
   assert.equal(built.ok, false, built.detail);
   assert.equal(built.kind, 'tests');
   // A red result carries no dir, so find the export under the scratch TMPDIR that buildIn gave mkdtempSync.
@@ -82,4 +82,13 @@ test('a public test that fails for its own reason still stops the sync, and no n
   // require.resolve gives the real path; the export has no node_modules of its own, so a resolve at all means the link was there.
   assert.equal(fs.readFileSync(seen, 'utf8'), fs.realpathSync(path.join(f.repo, 'node_modules', 'devdep', 'index.js')), 'devdep resolved through the link during the run');
   assert.throws(() => fs.lstatSync(link), { code: 'ENOENT' }, 'the link is removed after a red run');
+});
+
+test('the sync leaves the event loop free while its children run: this process carries every terminal', async (t) => {
+  const f = fixture(t, "const test = require('node:test');\ntest('ok', () => {});\n");
+  let settled = false;
+  const building = buildIn(t, f).finally(() => { settled = true; });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(settled, false, 'other work ran before the export finished');
+  assert.equal((await building).ok, true);
 });

@@ -1364,6 +1364,7 @@
     "sortDefault": "Default",
     "sortNewest": "Newest first",
     "sortOldest": "Oldest first",
+    "sortPriority": "Priority",
     "clearFilters": "clear",
     "colTodo": "TODO",
     "colDoing": "DOING",

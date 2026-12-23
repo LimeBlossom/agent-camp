@@ -23,9 +23,11 @@ import { isBossMailTarget } from './bossMail';
 import { isSmallCard } from '../shared/smallLane';
 import { join, resolve } from 'node:path';
 import { raceDeadline } from './jobDeadline';
+import { gateRunOutsideQueue, laneSuiteRun } from './suiteLaneRuns';
 import { reviewerSeatIdsOf } from '../shared/reviewReport';
 import { spawnSync } from 'node:child_process';
 import { HELD_ASK_SWEEP_MS, MAX_PRE_MERGE_REVIEWS, queueDeclineRecord, suiteDeclineDetail, type HiveMessage, type HiveTask, type HumanQA } from './hiveTypes';
+import { dropSentBackWork, sendBackMark } from './sentBackWork';
 import type { HiveManager } from './hive';
 import { closeIfLanded } from './landedClose';
 import { writingReviewInput } from './playerTextGate';
@@ -252,7 +254,7 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
       if (plan) {
         try {
           const fresh = await this.resolveConflictAtGate(plan, await this.prepareSuiteOffMain(plan), initial.cardId, sender);
-          evidence = 'rebaseFailure' in fresh || 'result' in fresh ? fresh : plan.kind === 'GT' ? { ...fresh, result: await this.runGtGate(fresh) } : { ...fresh, result: await runCampMergeSuite(fresh, { onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onSuiteFlake: (flake) => this.suiteFlakeSeen(initial.cardId ?? null, flake), onSuiteLock: (lock) => this.logSuiteLock(initial.cardId ?? null, lock) }) };
+          evidence = 'rebaseFailure' in fresh || 'result' in fresh ? fresh : { ...fresh, result: await gateRunOutsideQueue(this, initial.branch, () => plan.kind === 'GT' ? this.runGtGate(fresh, plan.target) : laneSuiteRun(this, 'camp', fresh, (abort) => runCampMergeSuite(fresh, { signal: abort.signal, onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onSuiteFlake: (flake) => this.suiteFlakeSeen(initial.cardId ?? null, flake), onSuiteLock: (lock) => this.logSuiteLock(initial.cardId ?? null, lock) }))) };
           if (initial.cardId && plan.kind !== 'GT' && !('rebaseFailure' in fresh || 'result' in fresh)) this.suiteRan(initial.cardId, initial.branch, patchKeyOf(initial.repo, fresh.candidate, initial.target));
           if (abandoned.value) return;
           head = 'candidate' in fresh ? fresh.candidate : current;
@@ -284,7 +286,7 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
       const subject = `Rework ${initial.cardId ?? initial.branch}: blocking merge review findings`;
       const body = `Merge review found blocking issue(s) on ${initial.branch} @ ${head.slice(0, 8)}:\n${fixList}`;
       const reworkOutcome = initial.cardId
-        ? this.applyRework('harness', { id: 'merge-review', from: 'harness', to: sender, act: 'request', subject, body, rework: initial.cardId, escalate: false, timestamp: new Date().toISOString() } as unknown as HiveMessage)
+        ? this.applyRework('harness', { id: 'merge-review', from: 'harness', to: sender, act: 'request', subject, body, rework: initial.cardId, reworkHead: headFrom ?? head, escalate: false, timestamp: new Date().toISOString() } as unknown as HiveMessage)
         : undefined;
       if (initial.cardId && reworkOutcome && !reworkOutcome.ok) {
         return this.holdForBoss(sender, godId, initial, 'blocking merge review finding(s); send-back refused', `${sender}'s ${initial.branch} @ ${head.slice(0, 8)} had ${rev.blocking.length} blocking finding(s) (${rev.blocking.map((f) => f.text).join('; ')}), but rework could not be applied: ${reworkOutcome.reason}`);
@@ -744,7 +746,7 @@ export function holdMergeAskForReview(this: HiveManager, patch: Record<string, u
   const entry = patch.humanQA[patch.humanQA.length - 1] as HumanQA;
   patch.humanQA = before?.humanQA;
   patch.approveAction = before?.approveAction;
-  patch.heldAsk = { entry, action, since: new Date().toISOString() };
+  patch.heldAsk = { entry, action, since: new Date().toISOString(), ...(before ? { sentBackMark: sendBackMark(before) } : {}) };
   if (patch.status === 'blocked' && before?.status !== 'blocked') delete patch.status;
   this.appendLog({ kind: 'merge-ask-held', id: before?.id ?? null, branch: action.branch, head: action.head, review: state });
   return true;
@@ -761,6 +763,9 @@ export async function driveHeldAsk(this: HiveManager, cardId: string): Promise<v
   if (card.playerTextHold || card.writingLoadHold) return;
   const action = held.action;
   const tip = branchTipOf(action.worktree, action.branch) || action.head;
+  const dead = (mark: string | undefined): boolean => dropSentBackWork(this, 'held-ask', { cardId, head: tip, dir: action.worktree, mark });
+  if (dead(held.sentBackMark)) return;
+  const queuedMark = sendBackMark(card);
   const reviewer = this.mergeReviewer;
   const status = reviewer ? reviewer.reviewStatus(action.repo, tip) : { state: 'unavailable' as const };
   if (status.state === 'clean' || status.state === 'unavailable') { this.releaseHeldAsk(card, tip); return; }
@@ -770,7 +775,7 @@ export async function driveHeldAsk(this: HiveManager, cardId: string): Promise<v
     if (held.blockedHead === tip) return;
     const worker = cardOwner(card);
     const body = `The merge ask for ${action.branch} is held off ASK ME: the merge review of ${tip.slice(0, 8)} found blocking issue(s). Fix them on the branch; the ask goes to Lime, pinned to the fixed head, once its review is clean:\n${status.blocking.join('\n')}`;
-    const out = this.applyRework('harness', { id: 'merge-review', from: 'harness', to: worker, act: 'request', subject: `Rework ${card.id}: blocking merge review findings`, body, rework: card.id, escalate: false, timestamp: new Date().toISOString() } as unknown as HiveMessage);
+    const out = this.applyRework('harness', { id: 'merge-review', from: 'harness', to: worker, act: 'request', subject: `Rework ${card.id}: blocking merge review findings`, body, rework: card.id, reworkHead: tip, escalate: false, timestamp: new Date().toISOString() } as unknown as HiveMessage);
     const now = ((this.readLedger() ?? []) as HiveTask[]).find((t) => t?.id === cardId);
     if (now?.heldAsk) this.patchTask(cardId, { heldAsk: { ...now.heldAsk, blockedHead: tip } } as Partial<Omit<HiveTask, 'id'>>);
     this.appendLog({ kind: 'merge-ask-held-blocked', id: cardId, branch: action.branch, head: tip, findings: status.blocking.length, reworked: out.ok });
@@ -792,6 +797,7 @@ export async function driveHeldAsk(this: HiveManager, cardId: string): Promise<v
   } catch { /* the status read below decides */ } finally {
     this.heldAskRuns.delete(cardId);
   }
+  if (dead(queuedMark)) return;
   const after = reviewer.reviewStatus(action.repo, tip).state;
   if (after !== 'none' && after !== 'pending') await this.driveHeldAsk(cardId);
 }
