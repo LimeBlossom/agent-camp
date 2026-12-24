@@ -102,11 +102,12 @@ for (const [name, engine, expected] of [['below strong', SONNET, OPUS], ['a loca
   });
 }
 
-test('hard card engine on the strong walk with no quota falls through with a note', () => {
+test('hard card engine on the strong walk with no quota waits for that engine', () => {
   const { choose } = picker({ card: { ...HARD, engine: `${OPUS.provider}/${OPUS.model}` }, readings: { [OPUS.model]: spent } });
   const result = choose();
-  assert.deepEqual(result.entry, SOL);
-  assert.match(result.reason, /card engine .* ignored: no available quota/);
+  assert.equal(result.entry, null);
+  assert.equal(result.quotaBlocked, true);
+  assert.match(result.reason, /waiting for card engine .* \(no available quota\)/);
 });
 
 test('hard fresh start still honours an eligible strong pin', () => {
@@ -184,7 +185,8 @@ test('direct worker resume cannot reach process setup with a model below the har
     isLocalOnlyAgent: loadTs('src/main/localEngine.ts').isLocalOnlyAgent,
     inferAgentProvider,
     isClaudeProvider: (p) => p === 'claude',
-    cardDifficulty: () => 'hard',
+    hive: { launchCard: () => ({ difficulty: 'hard' }) },
+    cardWalkFields: loadTs('src/shared/modelTiers.ts').cardWalkFields,
     isGodAgent: () => false,
     agentWalk: () => choose().walk,
     hardStepEntry,

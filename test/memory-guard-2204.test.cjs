@@ -8,6 +8,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -49,7 +50,7 @@ async function floor(t) {
   const agentDir = (id) => path.join(home, 'hive', 'agents', id);
   const log = async () => {
     await hive.flushWrites();
-    return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    return logText(hive).trim().split('\n').map((l) => JSON.parse(l));
   };
   return { hive, fire, agentDir, log };
 }

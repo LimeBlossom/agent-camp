@@ -84,6 +84,22 @@ function ensureBuildCurrent(opts) {
   fs.writeFileSync(stampPath(opts.appRoot), key || UNVERIFIED_STAMP);
 }
 
+/** A test Camp started from inside an agent must not inherit the live hive's socket, root, agent id or palace. */
+function scrubHiveEnv(env) {
+  for (const key of Object.keys(env)) if (/^(HIVE|AGENT|MD|MEMPALACE)_/.test(key)) delete env[key];
+  return env;
+}
+
+const STAGE_PREFIX = 'ui-screenshot stage: ';
+const OUTPUT_TAIL_CHARS = 4000;
+// True once the app itself is on screen. index.html ships the splash inside #root, and App draws one
+// empty div until its config loads, so "#root has children" holds before there is anything to capture.
+const APP_RENDERED_JS = `Boolean(
+  !document.getElementById('cth-splash') &&
+  document.getElementById('root')?.firstElementChild?.children.length > 0
+)`;
+const stage = (name) => process.stderr.write(`${STAGE_PREFIX}${name}\n`);
+
 function parseArgs(argv) {
   const opts = {
     outDir: path.resolve(process.cwd(), 'ui-screenshots'),
@@ -134,21 +150,24 @@ function parseArgs(argv) {
   return opts;
 }
 
-// Pids of live processes whose environment names this run's temp dir. Linux only: other
-// platforms return null and the caller says so.
+// Pids of live processes whose environment or command line names this run's temp dir. Both are read
+// because Electron's main process writes its process title over its environment, leaving only
+// --user-data-dir to find it by. Linux only: other platforms return null and the caller says so.
 function runPids(runDir) {
   if (!fs.existsSync('/proc/self/environ')) return null;
   const marker = `${RUN_MARKER_ENV}=${runDir}`;
+  const inRunDir = runDir + path.sep;
+  const read = (pid, file) => {
+    try {
+      return fs.readFileSync(path.join('/proc', pid, file), 'latin1');
+    } catch {
+      return ''; // exited between the listing and the read, or not ours to read
+    }
+  };
   const pids = [];
   for (const entry of fs.readdirSync('/proc')) {
-    if (!/^\d+$/.test(entry)) continue;
-    let environ;
-    try {
-      environ = fs.readFileSync(path.join('/proc', entry, 'environ'), 'latin1');
-    } catch {
-      continue; // exited between the listing and the read
-    }
-    if (environ.split('\0').includes(marker)) pids.push(Number(entry));
+    if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+    if (read(entry, 'environ').split('\0').includes(marker) || read(entry, 'cmdline').includes(inRunDir)) pids.push(Number(entry));
   }
   return pids;
 }
@@ -203,7 +222,7 @@ function runLauncher() {
   const opts = parseArgs(process.argv.slice(2));
   if (opts.help) {
     process.stdout.write(
-      'Usage: ui-screenshot [--out <dir>] [--view main] [--view settings:<tab>] [--view tasks] [--view ask[:newest|oldest]] [--view queue-hold[:hold]] [--view queue-released] [--app <repo-root>] [--width 1440] [--height 900] [--no-rebuild] [--tasks-fixture <file>] [--tasks-view <json>]\n'
+      'Usage: ui-screenshot [--out <dir>] [--view main] [--view settings:<tab>] [--view tasks] [--view ask[:newest|oldest]] [--view queue-hold[:hold]] [--view queue-released] [--view restart-banner] [--app <repo-root>] [--width 1440] [--height 900] [--no-rebuild] [--tasks-fixture <file>] [--tasks-view <json>]\n'
     );
     return;
   }
@@ -252,7 +271,7 @@ function runLauncher() {
       )
     );
 
-    const env = { ...process.env };
+    const env = scrubHiveEnv({ ...process.env });
     delete env.ELECTRON_RUN_AS_NODE;
     delete env.DISPLAY;
     delete env.WAYLAND_DISPLAY;
@@ -281,19 +300,28 @@ function runLauncher() {
       __filename,
     ];
 
-    const res = spawnSync(electronBin, args, {
-      cwd: opts.appRoot,
-      env,
-      encoding: 'utf8',
-      timeout: opts.timeoutMs,
-    });
-
-    if (res.error) {
-      throw res.error;
+    // Output goes to a file, not a pipe: processes the app leaves behind inherit it, and a pipe would keep
+    // spawnSync waiting on them long after Electron exited (they are reaped below).
+    const logPath = path.join(tmpRoot, 'electron.log');
+    const logFd = fs.openSync(logPath, 'w');
+    let res;
+    try {
+      res = spawnSync(electronBin, args, {
+        cwd: opts.appRoot,
+        env,
+        stdio: ['ignore', logFd, logFd],
+        timeout: opts.timeoutMs,
+      });
+    } finally {
+      fs.closeSync(logFd);
     }
-    if (res.status !== 0) {
-      const detail = [res.stdout, res.stderr].filter(Boolean).join('\n').trim();
-      throw new Error(`Electron screenshot child exited with ${res.status}${detail ? `:\n${detail}` : ''}`);
+
+    if (res.error || res.status !== 0) {
+      const output = fs.readFileSync(logPath, 'utf8').trim();
+      const stages = output.split('\n').filter((line) => line.startsWith(STAGE_PREFIX));
+      const last = stages.length ? stages[stages.length - 1].slice(STAGE_PREFIX.length) : 'none (Electron never ran the capture script)';
+      const what = res.error?.code === 'ETIMEDOUT' ? `did not finish in ${opts.timeoutMs} ms` : res.error ? res.error.message : `exited with ${res.status}`;
+      throw new Error(`Electron screenshot child ${what}; last stage passed: ${last}${output ? `\n${output.slice(-OUTPUT_TAIL_CHARS)}` : ''}`);
     }
   } finally {
     reapRunProcesses(tmpRoot);
@@ -372,8 +400,8 @@ function runElectronChild() {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
   async function waitForMainWindow() {
-    const deadline = Date.now() + 25000;
-    while (Date.now() < deadline) {
+    // No deadline of its own, here or in waitForRenderedApp: --timeout is the one limit on a slow start.
+    for (;;) {
       const win = trackedWindows.find((w) => !w.isDestroyed());
       if (win) {
         if (win.webContents.isLoading()) {
@@ -386,24 +414,21 @@ function runElectronChild() {
       }
       await sleep(50);
     }
-    throw new Error('Timed out waiting for BrowserWindow');
   }
 
   async function waitForRenderedApp(win) {
-    const deadline = Date.now() + 15000;
-    while (Date.now() < deadline) {
+    for (;;) {
       const ready = await win.webContents
         .executeJavaScript(
-          `(() => {
-            const root = document.getElementById('root');
-            return Boolean(root && root.children.length > 0);
-          })()`
+          APP_RENDERED_JS
         )
         .catch(() => false);
-      if (ready) break;
+      if (ready) {
+        await sleep(opts.waitMs);
+        return;
+      }
       await sleep(100);
     }
-    await sleep(opts.waitMs);
   }
 
   async function captureStablePng(win) {
@@ -417,8 +442,11 @@ function runElectronChild() {
 
   electron.app.whenReady().then(async () => {
     try {
+      stage('app ready');
       const win = await waitForMainWindow();
+      stage('window loaded');
       await waitForRenderedApp(win);
+      stage('app rendered');
 
       for (const view of opts.views) {
         if (view === 'main') {
@@ -437,6 +465,13 @@ function runElectronChild() {
             `window.dispatchEvent(new CustomEvent('cth:open-settings', { detail: { section: ${JSON.stringify(section)} } }));`
           );
           await sleep(350);
+        } else if (view === 'restart-banner') {
+          // A restart wrap-up over an unfired shutdown while Merge Only is on (the fullest stack), pushed over the channels the renderer listens to:
+          // starting a real wrap-up with no agents would restart the app at once.
+          win.webContents.send('hive:campWrapUp', { kind: 'restart', cancellable: true });
+          win.webContents.send('hive:restartPending', { kind: 'shutdown', since: new Date().toISOString(), by: 'lime', inFlight: [], working: [], waiting: ['Wrap-up is running.'] });
+          win.webContents.send('hive:mergeOnly', true);
+          await sleep(500);
         } else if (view === 'tasks') {
           // Opens the Command Center's tasks tab; a --tasks-view preset is written first, so the
           // panel mounts with it (the same key TasksKanban reads on mount).
@@ -517,6 +552,7 @@ function runElectronChild() {
         const png = await captureStablePng(win);
         const outPath = path.join(opts.outDir, viewToFilename(view));
         fs.writeFileSync(outPath, png);
+        stage(`captured ${view}`);
       }
 
       electron.app.exit(0);
@@ -534,7 +570,7 @@ function runElectronChild() {
 if (process.env.CAMP_UI_SHOT_CHILD === '1') {
   runElectronChild();
 } else if (require.main !== module) {
-  module.exports = { reapRunProcesses };
+  module.exports = { reapRunProcesses, scrubHiveEnv, RUN_MARKER_ENV, APP_RENDERED_JS };
 } else {
   try {
     runLauncher();

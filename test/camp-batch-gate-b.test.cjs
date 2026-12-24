@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const { CAMP_BATCH_SIZE_MAX, CAMP_BATCH_SIZE_MIN, git, batchFloor, drainedAll, reviewFloor } = require('../test-support/camp-batch-gate-fixture.cjs');
+const { CAMP_BATCH_SIZE_MAX, CAMP_BATCH_SIZE_MIN, git, batchFloor, drainedAll, cardFloor } = require('../test-support/camp-batch-gate-fixture.cjs');
 
 test('passed dones of a batch land in batch order even when card priority would interleave them', async (t) => {
   const card = (priority) => ({ tasks: [{ id: 'card-c', title: 'c', status: 'doing', priority, branch: 'w/c' }] });
@@ -38,30 +38,9 @@ test('with a deep queue, a covered done waits for the merge before it, so its ca
   for (const b of branches) assert.ok(git(f.repo, 'ls-tree', '--name-only', 'master').split('\n').includes(`${b.replace('/', '-')}.txt`), b);
 });
 
-test('a review-bound head screens with the review-bound dones; the dones that merge batch on their own and land', async (t) => {
-  const branches = ['w/a', 'w/b', 'w/c', 'w/d'];
-  const f = reviewFloor(t, branches, ['w/a', 'w/c']);
-  await drainedAll(f.hive);
-  assert.deepEqual(f.gates, [['w-a.txt', 'w-c.txt'], ['w-b.txt', 'w-d.txt']]);
-  assert.deepEqual(f.logs.filter((e) => e.kind === 'camp-batch-gate').map((e) => e.branches), [['w/a', 'w/c'], ['w/b', 'w/d']]);
-  assert.deepEqual(f.logs.filter((e) => e.kind === 'camp-batch-verdict-used').map((e) => e.branch), ['w/c', 'w/d']);
-  for (const b of branches) assert.equal(f.results[b].result?.ok, true, b);
-  assert.deepEqual(git(f.repo, 'ls-tree', '--name-only', 'master').split('\n').sort(), ['base.txt', 'w-b.txt', 'w-d.txt']);
-});
-
-test('a screen verdict is dropped once the reviewer passed at the tip, and the done runs its real gate', async (t) => {
-  const f = reviewFloor(t, ['w/a', 'w/c'], ['w/a', 'w/c']);
-  f.duringFirstGate = () => f.passed.add('card-c');
-  await drainedAll(f.hive);
-  assert.deepEqual(f.gates, [['w-a.txt', 'w-c.txt'], ['w-c.txt']]);
-  assert.deepEqual(f.logs.filter((e) => e.kind === 'camp-batch-verdict-used').map((e) => e.branch), []);
-  assert.deepEqual(f.logs.filter((e) => e.kind === 'camp-batch-verdict-screen-dropped').map((e) => e.branch), ['w/c']);
-  assert.equal(f.results['w/c'].result?.ok, true);
-});
-
-test('unit: close then reopen -> no record. Each green kind (solo gate, cached batch verdict used, screen verdict, review-bound green opening a review) at count 2 -> record gone, next decline starts at 1', async (t) => {
+test('unit: close then reopen -> no record. Each green kind (solo gate, cached batch verdict used) at count 2 -> record gone, next decline starts at 1', async (t) => {
   const rec = (b) => ({ queueDecline: { branch: b, head: 'f'.repeat(40), count: 2, at: new Date(Date.now() - 3600e3).toISOString() } });
-  const f = reviewFloor(t, ['w/a', 'w/b', 'w/c', 'w/d', 'w/e'], ['w/a', 'w/c'], 'w-e.txt', { cardExtra: rec });
+  const f = cardFloor(t, ['w/a', 'w/b', 'w/c', 'w/d', 'w/e'], 'w-e.txt', { cardExtra: rec });
   await drainedAll(f.hive);
   for (const b of ['w/a', 'w/b', 'w/c', 'w/d']) {
     assert.equal(f.results[b].result?.ok, true, b);

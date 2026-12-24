@@ -46,9 +46,9 @@ test('real snapshots of one repo run side by side and leave it clean with core.b
   const options = { onCoreBareRestored: (info) => flips.push(info) };
   const runs = await Promise.all([
     runSnapshot(process.execPath, repo, head, options),
-    runSnapshot(process.execPath, repo, base, { ...options, failOnLeak: false }),
+    runSnapshot(process.execPath, repo, base, options),
     runSnapshot(process.execPath, repo, head, options),
-    runSnapshot(process.execPath, repo, base, { ...options, failOnLeak: false }),
+    runSnapshot(process.execPath, repo, base, options),
   ]);
   for (const run of runs) { assert.equal(run.failures.length, 0); assert.equal(run.tests, 1); }
   assert.deepEqual(flips, []);

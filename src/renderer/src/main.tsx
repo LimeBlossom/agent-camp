@@ -8,10 +8,12 @@ import { DesktopTalk } from './desktop/DesktopTalk';
 import { snipView } from './snip/view';
 import { SnipOverlay } from './snip/SnipOverlay';
 import { SnipNote } from './snip/SnipNote';
-import { branding } from './branding';
+import { branding, onBrandingChange } from './branding';
 import './design/global.css';
 import { setAppName } from './i18n';
 import { loadInstalledThemePacks } from './scene/office/themePacks';
+import { recoverThemePack, watchForMissingPack } from './scene/office/themePackRecovery';
+import { hiveHost } from './hiveHost';
 import { startInputLagProbe } from './perf/inputLagProbe';
 import { installRendererErrorForwarding } from './rendererErrors';
 import { installUiShotHook } from './uiShotHook';
@@ -40,6 +42,7 @@ function applyBranding(): void {
   setAppName(title);
 }
 applyBranding();
+onBrandingChange(applyBranding);
 
 if (desktopView) document.documentElement.classList.add('cth-desktop');
 if (desktopView || snipView) document.getElementById('cth-splash')?.remove();
@@ -58,4 +61,14 @@ void loadInstalledThemePacks(window.cth).then(() => {
         : snipView === 'snip' ? <SnipOverlay /> : snipView === 'snipNote' ? <SnipNote /> : <App />}
     </StrictMode>
   );
+  watchForMissingPack({
+    wanted: () => useStore.getState().officeTheme,
+    subscribe: (cb) => useStore.subscribe(cb),
+    recover: (id) => void recoverThemePack(id, {
+      api: window.cth,
+      host: hiveHost,
+      recovered: () => useStore.getState().themePacksChanged(),
+      gaveUp: (pack) => useStore.getState().setThemePackProblem(pack),
+    }),
+  });
 });

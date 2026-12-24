@@ -9,7 +9,10 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { until } = require('../test-support/wait.cjs');
 const { reader, LOAD_TS, OLD, done, open, makeHive, liveTasks, archFile, archLines, seen, BASE, runHiveCard } = require('../test-support/done-archive-sweep-5368-fixture.cjs');
+
+const WAIT_CJS = require.resolve('../test-support/wait.cjs');
 
 test('crash 5: a reopen between the append and the rewrite keeps the card live, counted once, as reopened', async (t) => {
   const { mgr, root } = makeHive(t, BASE());
@@ -38,21 +41,78 @@ test('crash 2: a torn final archive line is skipped by the reader and truncated 
   assert.deepEqual(lines.map((l) => JSON.parse(l).id).sort(), ['earlier', 'old-a', 'old-b']);
 });
 
-test('crash 6: two processes appending at once never interleave or tear a line', async (t) => {
+/** Writers in a scratch dir, one process each: `run` appends every batch with the shipped appendArchiveLines. */
+function appendRig(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-done-archive-append-'));
-  t.after(() => rmTree(dir));
+  const children = [];
+  t.after(() => { for (const c of children) c.kill('SIGKILL'); rmTree(dir); });
   const file = path.join(dir, 'tasks-archive.jsonl');
-  const script = (tag) => `const { appendArchiveLines } = require(${JSON.stringify(LOAD_TS)})('src/main/doneArchive.ts');
-for (let i = 0; i < 200; i++) appendArchiveLines(${JSON.stringify(file)}, [{ id: '${tag}-' + i, status: 'done', notes: 'n'.repeat(3000) }], '${OLD}', { lockWaitMs: Infinity });`;
-  const run = (tag) => new Promise((res) => {
-    const c = spawn(process.execPath, ['-e', script(tag)], { cwd: path.join(__dirname, '..'), stdio: 'inherit' });
-    c.on('exit', (code, signal) => res(signal ? `signal ${signal}` : code));
+  const run = (batches, opts) => {
+    const script = `const fs = require('node:fs');
+const { untilSync } = require(${JSON.stringify(WAIT_CJS)});
+const { appendArchiveLines } = require(${JSON.stringify(LOAD_TS)})('src/main/doneArchive.ts');
+for (const ids of ${JSON.stringify(batches)}) {
+  const cards = ids.map((id) => ({ id, status: 'done', notes: 'n'.repeat(3000) }));
+  appendArchiveLines(${JSON.stringify(file)}, cards, '${OLD}', { lockWaitMs: Infinity, ${opts} });
+}`;
+    const child = spawn(process.execPath, ['-e', script], { cwd: path.join(__dirname, '..'), stdio: 'inherit' });
+    children.push(child);
+    const w = { child, code: undefined };
+    w.exited = new Promise((res) => child.on('exit', (code, signal) => { w.code = signal ? `signal ${signal}` : code; res(w.code); }));
+    w.mark = path.join(dir, 'tasks-archive.lock.wait.' + child.pid);
+    return w;
+  };
+  const archived = () => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).id);
+  return { dir, file, run, archived };
+}
+
+test('crash 6: a second process appends nothing while the first is mid-append, then both batches land whole', async (t) => {
+  const { dir, run, archived } = appendRig(t);
+  const paused = path.join(dir, 'paused');
+  const go = path.join(dir, 'go');
+  const ids = (tag) => [0, 1, 2].map((i) => tag + '-' + i);
+  // a stops under the lock, between its first and second line
+  const a = run([ids('a')], `corruptLine: (line) => {
+    if (JSON.parse(line).id === 'a-1') { fs.writeFileSync(${JSON.stringify(paused)}, ''); untilSync(() => fs.existsSync(${JSON.stringify(go)})); }
+    return line;
+  }`);
+  await until(() => a.code !== undefined || fs.existsSync(paused));
+  assert.equal(a.code, undefined, 'a is paused mid-append');
+
+  // b's mark exists before its first retry; a later mtime is written only after a retry was refused
+  const b = run([ids('b')], '');
+  const markTime = () => fs.statSync(b.mark, { throwIfNoEntry: false })?.mtimeMs;
+  let first;
+  await until(() => {
+    const now = markTime();
+    first ??= now;
+    return b.code !== undefined || (now !== undefined && now !== first);
   });
-  const codes = await Promise.all([run('a'), run('b')]);
-  assert.deepEqual(codes, [0, 0]);
-  const ids = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).id);
-  assert.equal(ids.length, 400);
-  assert.equal(new Set(ids).size, 400);
+  assert.deepEqual(archived(), ['a-0'], 'b appended nothing while a holds the lock');
+  assert.equal(b.code, undefined, 'b still waits');
+
+  fs.writeFileSync(go, '');
+  assert.deepEqual(await Promise.all([a.exited, b.exited]), [0, 0]);
+  assert.deepEqual(archived(), [...ids('a'), ...ids('b')]);
+});
+
+test('crash 6: two processes parked on one lock append repeated batches with none lost or interleaved', async (t) => {
+  const { file, run, archived } = appendRig(t);
+  const { tryLock, unlock, lockFileFor } = require(LOAD_TS)('src/main/doneArchive.ts');
+  const lock = lockFileFor(file);
+  const batches = (tag) => [0, 1, 2, 3, 4].map((b) => Array.from({ length: 20 }, (_, i) => tag + '-' + b + '-' + i));
+
+  assert.ok(tryLock(lock));
+  const writers = [run(batches('a'), ''), run(batches('b'), '')];
+  await until(() => writers.every((w) => w.code !== undefined || fs.existsSync(w.mark)));
+  assert.deepEqual(writers.map((w) => w.code), [undefined, undefined], 'both wait for the lock');
+  unlock(lock);
+  assert.deepEqual(await Promise.all(writers.map((w) => w.exited)), [0, 0]);
+
+  const got = archived();
+  const want = [...batches('a'), ...batches('b')];
+  assert.equal(got.length, 200);
+  for (const batch of want) assert.deepEqual(got.slice(got.indexOf(batch[0]), got.indexOf(batch[0]) + batch.length), batch);
 });
 
 test('hive-card prefers the live copy, falls back to the archive, and tolerates a torn tail', (t) => {
@@ -108,7 +168,7 @@ appendArchiveLines(${JSON.stringify(file)}, [{ id: 'late', status: 'done' }], '$
   const exited = new Promise((res) => waiter.on('exit', (code, signal) => res(signal ? `signal ${signal}` : code)));
   t.after(() => waiter.kill('SIGKILL'));
   // wait on state: the waiter has announced itself, so it is inside the wait and has not given up
-  while (!fs.readdirSync(dir).some((n) => n.includes('.wait.'))) await new Promise((r) => setImmediate(r));
+  await until(() => waiter.exitCode !== null || fs.readdirSync(dir).some((n) => n.includes('.wait.')));
   assert.equal(waiter.exitCode, null);
   holder.kill('SIGKILL');
   assert.equal(await exited, 0);

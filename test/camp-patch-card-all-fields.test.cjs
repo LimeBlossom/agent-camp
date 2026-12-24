@@ -43,6 +43,14 @@ test('the patch_card schema lists every field the harness validator accepts', ()
   for (const f of BOSS_PATCH_FIELDS) assert.ok(f in tool.inputSchema.properties, `schema lacks ${f}`);
 });
 
+test('both card schemas list every known need', () => {
+  const { CARD_NEEDS } = loadTs('src/shared/cardNeeds.ts');
+  for (const name of ['create_card', 'patch_card']) {
+    const tool = CAMP_MCP_TOOLS.find((t) => t.name === name);
+    assert.deepEqual(tool.inputSchema.properties.needs.items.enum, [...CARD_NEEDS], name);
+  }
+});
+
 test('create_card and patch_card carry approvalRequired onto the ledger', (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'approval-card-'));
   t.after(() => rmTree(root));

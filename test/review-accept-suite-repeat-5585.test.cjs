@@ -11,6 +11,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { cardReviewPassedAtTip, patchKeyOf } = loadTs('src/main/harnessFfMerge.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -240,8 +241,7 @@ async function hiveFloor(t, tasks) {
   f.card = (id) => f.hive.reviewLedger().find((c) => c.id === id);
   f.rows = (kind) => {
     f.hive.appends.flushSync();
-    const file = path.join(home, 'hive', 'log.jsonl');
-    return (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []).filter((r) => r.kind === kind);
+    return logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.kind === kind);
   };
   return f;
 }

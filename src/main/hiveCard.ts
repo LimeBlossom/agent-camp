@@ -14,7 +14,7 @@ const RESULT_MAX = 1500;
 const ASK_MAX = 600;
 const SHOWN = new Set(['id', 'title', 'status', 'assignee', 'project', 'priority', 'difficulty', 'kind', 'steps', 'stepsDone', 'currentStep',
   'dependsOn', 'related', 'needs', 'netAllow', 'attachments', 'description', 'brief', 'result', 'notes', 'humanQA', 'testsReady', 'sendBacks',
-  'createdAt', 'updatedAt']);
+  'createdAt', 'updatedAt', 'unityBroker']);
 const args = process.argv.slice(2);
 const full = args.includes('--full');
 const ids = args.filter((a) => a !== '--full');
@@ -26,9 +26,30 @@ catch (e) { process.stderr.write('hive-card: cannot read ' + path.join(root, 'ta
 const list = (v) => Array.isArray(v) ? v.map((x) => typeof x === 'string' ? x : JSON.stringify(x)).join(', ') : String(v);
 const tail = (s, n) => s.length > n ? '[' + (s.length - n) + ' older chars left out]\\n...' + s.slice(-n) : s;
 const head = (s, n) => s.length > n ? s.slice(0, n) + '... [' + (s.length - n) + ' more chars]' : s;
+/** A card parked on a Unity run (unityBroker) shows the park only while the broker still holds a request for it. */
+function unityRequestLive(t) {
+  const agentDir = path.join(root, 'agents', String(t.assignee));
+  for (const d of ['unity-requests', 'job-requests']) {
+    for (const dir of [path.join(agentDir, d), path.join(agentDir, d, '.running')]) {
+      let files = [];
+      try { files = fs.readdirSync(dir); } catch (e) { continue; }
+      for (const f of files) {
+        if (!f.endsWith('.json')) continue;
+        try { const r = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')); if (r && r.cardId === t.id) return true; } catch (e) { /* torn file */ }
+      }
+    }
+  }
+  return false;
+}
+function clockCst(park) {
+  const at = park && typeof park.at === 'string' ? new Date(park.at) : null;
+  if (!at || isNaN(at.getTime())) return 'an unknown time';
+  return at.toLocaleTimeString('en-GB', { timeZone: 'America/Chicago', hour: '2-digit', minute: '2-digit', hour12: false });
+}
 function compact(t) {
   const out = [];
   out.push('# ' + t.id + ' [' + (t.status || '?') + '] ' + (t.title || ''));
+  if (t.unityBroker && unityRequestLive(t)) out.push('parked on a Unity run since ' + clockCst(t.unityBroker) + ' CST');
   out.push(['assignee', 'project', 'priority', 'difficulty', 'kind', 'sendBacks', 'createdAt', 'updatedAt']
     .filter((k) => t[k] !== undefined && t[k] !== null && t[k] !== '').map((k) => k + ' ' + t[k]).join('; '));
   if (Array.isArray(t.steps) && t.steps.length) {

@@ -48,6 +48,12 @@ export function themeChoices(): ThemeChoice[] {
   return [...BUILT_IN_CHOICES, ...loaded.values()];
 }
 
+/** A theme id that names an installed pack which is not registered. A built-in
+ *  choice without content falls back to the office on purpose. */
+export function packMissing(id: ThemeId): boolean {
+  return !loaded.has(id) && !BUILT_IN_CHOICES.some((c) => c.id === id);
+}
+
 const MIME: Record<string, string> = {
   png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
   ttf: 'font/ttf', otf: 'font/otf', woff: 'font/woff', woff2: 'font/woff2',
@@ -56,7 +62,9 @@ const MIME: Record<string, string> = {
 function assetSource(api: ThemePackApi, id: string): PackAssetSource {
   const urls = new Map<string, Promise<string>>();
   const bytes = async (rel: string): Promise<Uint8Array> => {
-    const b = await api.themePackAsset(id, rel);
+    const b = await api.themePackAsset(id, rel).catch((e: Error) => {
+      throw new Error(`theme pack '${id}': cannot read ${rel}: ${e.message}`);
+    });
     if (!b) throw new Error(`theme pack '${id}': cannot read ${rel}`);
     return b;
   };

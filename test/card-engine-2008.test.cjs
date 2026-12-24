@@ -14,6 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { handleCampMcpCall, CAMP_MCP_TOOLS } = loadTs('src/main/campTools.ts');
@@ -186,7 +187,7 @@ test('pickAgentEntry puts cardEngine first regardless of tier, balance, or fresh
   assert.deepEqual(pick.entry, ASTRA);
 });
 
-test('pickAgentEntry falls back to walk when cardEngine is blocked', () => {
+test('pickAgentEntry waits for cardEngine when it is blocked', () => {
   const tiers = { top: [ASTRA], strong: [FABLE], medium: [SONNET], light: [] };
   const walk = resolveAgentWalk({ tiers, agentTier: 'strong', nowMs: NOW, difficulty: 'normal' });
   const readings = { claude: reading(10), codex: reading(100) };
@@ -198,8 +199,9 @@ test('pickAgentEntry falls back to walk when cardEngine is blocked', () => {
     candidateOf: (e) => ({ engine: ENGINE[e.provider], label: `${e.provider}/${e.model}`, blocked: e.provider === 'codex' })
   });
   assert.equal(pick.cardEngine, undefined);
-  assert.deepEqual(pick.entry, SONNET);
-  assert.match(pick.reason, /card engine codex\/gpt-6\.2-astra ignored/i);
+  assert.equal(pick.entry, null);
+  assert.equal(pick.quotaBlocked, true);
+  assert.match(pick.reason, /waiting for card engine codex\/gpt-6\.2-astra/i);
 });
 
 test('createAgentPicker picks card.engine over memo and balance, and logs card-engine', () => {
@@ -265,7 +267,7 @@ test('HiveManager logs card-engine with quote to log.jsonl when Boss patches eng
   const card = hive.tasks().tasks.find((x) => x.id === 'snip-20261129-231059');
   assert.equal(card.engine, 'codex/gpt-6.2-astra');
 
-  const logLines = fs.readFileSync(path.join(hive.root(), 'log.jsonl'), 'utf8')
+  const logLines = logText(hive)
     .trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   const ev = logLines.find((r) => r.kind === 'card-engine' && r.id === 'snip-20261129-231059');
   assert.ok(ev, 'log.jsonl should have a card-engine event');

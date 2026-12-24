@@ -10,7 +10,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { ownerWatchSource } = require('../test-support/owner-watch.cjs');
+const { hungTestSource } = require('../test-support/parked-fixtures.cjs');
 const {
   rejectPush,
   stageCampSuite,
@@ -68,7 +68,7 @@ test('approvalNewCommitsNote names only the commits past what Lime approved, and
 
 const carriedRows = async (f) => {
   await f.hive.flushWrites();
-  return fs.readFileSync(path.join(f.hive.root(), 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.kind === 'lime-approval-carried');
+  return logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.kind === 'lime-approval-carried');
 };
 
 test('an auto-merge that lands a head past the one Lime approved logs lime-approval-carried and notes the card', async (t) => {
@@ -108,6 +108,7 @@ test('an auto-merge on a card Lime never approved writes no carried-approval row
 // ── Review fixes (card 2170): empty picks, mid-run conflicts, busy bounces, scratch leaks, the test-run process group ──
 
 const SLOW_TEST = "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst fs = require('node:fs');\ntest('slow feature file', async () => {\n  await new Promise((r) => setTimeout(r, 1500));\n  assert.equal(fs.existsSync('src/feature.txt'), true);\n});\n";
+const { logText } = require('../test-support/hive-log.cjs');
 /** Scratch worktrees an approved cherry-pick opened that git still lists on `repo`. */
 const scratchTrees = (repo) => git('-C', repo, 'worktree', 'list', '--porcelain').split('\n').filter((l) => l.startsWith('worktree ') && /camp-(tmp-)?approved-/.test(l));
 const rebaseRequests = (f) => f.hive.inbox('w1').filter((m) => m.act === 'request' && /rebase/i.test(m.subject + ' ' + m.body));
@@ -235,7 +236,7 @@ test('a scoped run past its timeout is killed with every process it started', as
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-approved-timeout-'));
   t.after(() => rmTree(dir));
   const pidFile = path.join(dir, 'grandchild.pid');
-  put(dir, 'test/hang.test.cjs', `const { spawn } = require('node:child_process');\nconst fs = require('node:fs');\nconst test = require('node:test');\ntest('hangs', async () => {\n  const c = spawn(process.execPath, ['-e', ${JSON.stringify(ownerWatchSource())}], { stdio: 'ignore' });\n  fs.writeFileSync(${JSON.stringify(pidFile)}, String(c.pid));\n  await new Promise(() => {});\n});\n${ownerWatchSource()}\n`);
+  put(dir, 'test/hang.test.cjs', hungTestSource(pidFile));
   const started = Date.now();
   const r = await runApprovedTests(dir, ['test/hang.test.cjs'], { timeoutMs: 3000 });
   assert.equal(r.ok, false);

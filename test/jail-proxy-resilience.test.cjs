@@ -5,11 +5,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
-const { existsSync, mkdtempSync, rmSync, realpathSync } = require('node:fs');
+const { existsSync, mkdtempSync, readFileSync, rmSync, realpathSync } = require('node:fs');
 const { join } = require('node:path');
 const { spawn } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const { jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
+const { until } = require('../test-support/wait.cjs');
+const { holdDeadlines, lateDial } = require('../test-support/held-deadline.cjs');
 
 const { installJailNet, JAIL_NET_SCRIPT } = loadTs('src/main/agentJail.ts');
 const jailProxyMod = loadTs('src/main/jailProxy.ts');
@@ -27,19 +29,25 @@ async function freePort() {
   return port;
 }
 
-/** Wait until every pattern matches the child's stderr; the deadline only bounds the wait. */
-async function waitForStderr(getStderr, patterns, deadlineMs = STDERR_WAIT_MS) {
-  const deadline = Date.now() + deadlineMs;
-  while (!patterns.every((p) => p.test(getStderr())) && Date.now() < deadline) {
-    await new Promise((res) => setTimeout(res, STDERR_POLL_MS));
-  }
+/** Resolves once every pattern matches the child's stderr. */
+async function waitForStderr(getStderr, patterns) {
+  await until(() => patterns.every((p) => p.test(getStderr())));
   return getStderr();
 }
-const STDERR_WAIT_MS = 5000;
-const STDERR_POLL_MS = 10;
-const UPSTREAM_CONNECT_SETTLE_MS = 50;
-const RECOVER_WAIT_MS = 5000;
-const LATE_REQUEST_TIMEOUT_MS = 1000;
+const HELD_DEADLINE = join(__dirname, '..', 'test-support', 'held-deadline.cjs');
+/** jail-net's deadline in tests: the preload holds it, so the number only names which timer to hold. */
+const HELD_CONNECT_MS = '150';
+/** How late the recovery upstream connects: past jail-net's deadline, so work 2 fails unless that deadline is held. */
+const LATE_UPSTREAM_MS = 2 * Number(HELD_CONNECT_MS);
+/** The command jail-net runs once every listener is bound; it lives until its stdin closes. */
+const READY_COMMAND = "process.stdout.write('ready\\n'); process.stdin.resume();";
+
+/** Hold the given delays in this process for the rest of the test. */
+function holdInTest(t, delays) {
+  const held = holdDeadlines(delays);
+  t.after(() => held.restore());
+  return held;
+}
 
 /** Real net.Socket that never connects (simulates a SYN-blackholed upstream without fake EventEmitters). */
 function realHangingNetSocket() {
@@ -48,63 +56,83 @@ function realHangingNetSocket() {
   return sock;
 }
 
-/** Resolve true once 127.0.0.1:port accepts a TCP connection. */
-function acceptsTcp(port) {
-  return new Promise((res) => {
-    const c = net.createConnection(port, '127.0.0.1');
-    c.once('connect', () => { c.destroy(); res(true); });
-    c.once('error', () => res(false));
-  });
-}
-
 /**
- * Spawn jail-net.cjs directly on loopback (no bwrap required) on fresh ports and wait until every port accepts TCP.
+ * Spawn jail-net.cjs directly on loopback (no bwrap required) on fresh ports and wait for the command it runs once all
+ * its listeners are bound. With JAIL_NET_CONNECT_TIMEOUT_MS set, that deadline is held: it fires only on fire().
  * freePort releases its port before the child binds it, so a parallel process can take it in between: on EADDRINUSE,
  * spawn again on new ports.
  */
 async function spawnJailNet(t, dir, sock, envExtra = {}, loopPortCount = 0) {
   installJailNet(dir);
+  const holdMs = envExtra.JAIL_NET_CONNECT_TIMEOUT_MS;
   for (let attempt = 1; ; attempt++) {
     const proxyPort = await freePort();
     const loopPorts = [];
     for (let i = 0; i < loopPortCount; i++) loopPorts.push(await freePort());
     const child = spawn(
       process.execPath,
-      [join(dir, JAIL_NET_SCRIPT), sock, String(proxyPort), loopPorts.join(','), '--', process.execPath, '-e', 'setTimeout(() => {}, 10000)'],
-      { env: { ...process.env, ...envExtra }, stdio: ['ignore', 'ignore', 'pipe'] }
+      [...(holdMs ? ['--require', HELD_DEADLINE] : []), join(dir, JAIL_NET_SCRIPT), sock, String(proxyPort), loopPorts.join(','), '--', process.execPath, '-e', READY_COMMAND],
+      { env: { ...process.env, ...envExtra, ...(holdMs ? { HELD_DEADLINE_MS: holdMs } : {}) }, stdio: ['pipe', 'pipe', 'pipe', 'ipc'] }
     );
+    let stdout = '';
     let stderr = '';
+    let upstreamConnects = 0;
+    const fired = [];
+    child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
     child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
-    t.after(async () => {
-      if (child.exitCode === null) {
-        try { child.kill('SIGTERM'); } catch { /* gone */ }
-        await new Promise((res) => {
-          const g = setTimeout(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } res(); }, 500);
-          child.once('exit', () => { clearTimeout(g); res(); });
-        });
-      }
-      child.stderr?.destroy();
-      child.unref();
+    child.on('message', (m) => {
+      if (m.upstream) upstreamConnects++;
+      else fired.push(m.fired);
     });
-    const exited = new Promise((res) => child.once('exit', res));
-    const deadline = Date.now() + JAIL_NET_LISTEN_WAIT_MS;
-    const pendingPorts = [proxyPort, ...loopPorts];
-    while (pendingPorts.length && child.exitCode === null && Date.now() < deadline) {
-      if (await acceptsTcp(pendingPorts[0])) pendingPorts.shift();
-      else await new Promise((res) => setTimeout(res, 25));
+    const closed = new Promise((res) => child.once('close', res));
+    t.after(async () => {
+      child.stdin.end();
+      if (child.exitCode === null) child.kill('SIGTERM');
+      await closed;
+    });
+    child.stdin.on('error', () => { /* child already gone */ });
+    await until(() => stdout.includes('ready') || child.exitCode !== null);
+    if (child.exitCode === null) {
+      return {
+        child,
+        getStderr: () => stderr,
+        proxyPort,
+        loopPorts,
+        upstreamConnects: () => upstreamConnects,
+        /** Fire the held deadline; resolves with how many timers were waiting on it. */
+        async fire() {
+          const n = fired.length;
+          child.send({ fire: true });
+          await until(() => fired.length > n);
+          return fired[n];
+        }
+      };
     }
-    if (!pendingPorts.length && child.exitCode === null) return { child, getStderr: () => stderr, proxyPort, loopPorts };
-    if (child.exitCode !== null) {
-      await exited;
-      if (!child.stderr.closed) await new Promise((res) => child.stderr.once('close', res).once('error', res));
-      if (/EADDRINUSE/.test(stderr) && attempt < JAIL_NET_SPAWN_ATTEMPTS) continue;
-      throw new Error(`jail-net exited early (${child.exitCode}): ${stderr}`);
-    }
-    throw new Error(`jail-net did not listen on ${pendingPorts.join(',')}: ${stderr}`);
+    await closed;
+    if (/EADDRINUSE/.test(stderr) && attempt < JAIL_NET_SPAWN_ATTEMPTS) continue;
+    throw new Error(`jail-net exited early (${child.exitCode}): ${stderr}`);
   }
 }
-const JAIL_NET_LISTEN_WAIT_MS = 3000;
 const JAIL_NET_SPAWN_ATTEMPTS = 5;
+
+/** Connect to a jail-net port, send request (if any) and collect the reply until the connection closes. */
+function client(port, request) {
+  const c = net.createConnection(port, '127.0.0.1');
+  const state = { socket: c, out: '', isClosed: false };
+  state.closed = new Promise((res) => c.once('close', res)).then(() => { state.isClosed = true; return state.out; });
+  c.on('data', (d) => { state.out += d.toString('latin1'); });
+  c.on('error', () => { /* close follows */ });
+  if (request) c.write(request);
+  return state;
+}
+const connectRequest = (host) => `CONNECT ${host}:443 HTTP/1.1\r\nHost: ${host}:443\r\n\r\n`;
+
+// A deadline here would make a test depend on how fast the host is: hold the code's deadline and wait on state.
+test('this file sets no timer and reads no clock', () => {
+  const source = readFileSync(__filename, 'utf8');
+  assert.doesNotMatch(source, /setTimeout\(/);
+  assert.doesNotMatch(source, /Date\.now\(/);
+});
 
 test('work 1: a hanging slow upstream (real net.Socket) times out cleanly while a second CONNECT is still accepted and relayed', async (t) => {
   const dir = realpathSync(mkdtempSync(join(jailFixtureRoot(), 'jail-proxy-slow-')));
@@ -119,6 +147,7 @@ test('work 1: a hanging slow upstream (real net.Socket) times out cleanly while 
 
   const slowSockets = [];
   const failures = [];
+  const held = holdInTest(t, [150]);
   const proxy = await startJailProxy({
     sock,
     allow: () => ['allowed.test'],
@@ -145,54 +174,34 @@ test('work 1: a hanging slow upstream (real net.Socket) times out cleanly while 
 
   const { proxyPort } = await spawnJailNet(t, dir, sock);
 
-  const slowDone = new Promise((res, rej) => {
-    const c = net.createConnection(proxyPort, '127.0.0.1');
-    let out = '';
-    const guard = setTimeout(() => { c.destroy(); rej(new Error('slow CONNECT never timed out')); }, 1500);
-    c.on('data', (d) => { out += d.toString('latin1'); });
-    c.on('close', () => { clearTimeout(guard); res(out); });
-    c.on('error', () => { clearTimeout(guard); res(out); });
-    c.write('CONNECT slow.allowed.test:443 HTTP/1.1\r\nHost: slow.allowed.test:443\r\n\r\n');
-  });
+  const slow = client(proxyPort, connectRequest('slow.allowed.test'));
+  await until(() => slowSockets.length === 1);
 
-  await new Promise((res) => setTimeout(res, 20));
+  const fast = client(proxyPort, connectRequest('fast.allowed.test'));
+  await until(() => fast.out.includes('\r\n\r\n'));
+  assert.match(fast.out, /^HTTP\/1\.[01] 200/);
+  fast.socket.write('ping');
+  await until(() => fast.out.includes('pong'));
+  fast.socket.destroy();
 
-  const fastReply = await new Promise((res, rej) => {
-    const c = net.createConnection(proxyPort, '127.0.0.1');
-    let buf = '';
-    let established = false;
-    const guard = setTimeout(() => { c.destroy(); rej(new Error('second CONNECT timed out while slow upstream held')); }, 1000);
-    c.on('data', (d) => {
-      buf += d.toString('latin1');
-      if (!established && buf.includes('\r\n\r\n')) {
-        established = true;
-        assert.match(buf, /^HTTP\/1\.[01] 200/);
-        c.write('ping');
-      } else if (established && buf.includes('pong')) {
-        clearTimeout(guard);
-        c.destroy();
-        res(buf);
-      }
-    });
-    c.on('error', (e) => { clearTimeout(guard); rej(e); });
-    c.write('CONNECT fast.allowed.test:443 HTTP/1.1\r\nHost: fast.allowed.test:443\r\n\r\n');
-  });
-  assert.ok(fastReply.includes('pong'));
-
-  const slowOut = await slowDone;
-  assert.match(slowOut, /^HTTP\/1\.[01] 504/);
+  assert.equal(failures.length, 0, 'the accepted CONNECT must not fail');
+  assert.equal(slow.isClosed, false, 'the slow CONNECT waits for its deadline');
+  // The fast CONNECT cleared its own deadline on connect; only the slow one is left.
+  assert.equal(held.fire(), 1);
+  assert.match(await slow.closed, /^HTTP\/1\.[01] 504/);
   assert.equal(slowSockets.length, 1);
   assert.equal(slowSockets[0].destroyed, true, 'hanging upstream net.Socket must be destroyed on timeout');
   assert.equal(failures.length, 1);
   assert.equal(failures[0].host, 'slow.allowed.test');
   assert.equal(failures[0].reason, 'timeout');
-  assert.ok(failures[0].durationMs >= 100, `expected durationMs >= 100, got ${failures[0].durationMs}`);
+  assert.equal(typeof failures[0].durationMs, 'number');
 });
 
 test('work 1: closing client before upstream connects destroys the real net.Socket (no leak)', async (t) => {
   const dir = realpathSync(mkdtempSync(join(jailFixtureRoot(), 'jail-proxy-leak-')));
   const sock = join(dir, 'proxy.sock');
   const created = [];
+  holdInTest(t, [5000]);
   const proxy = await startJailProxy({
     sock,
     allow: () => ['allowed.test'],
@@ -210,12 +219,11 @@ test('work 1: closing client before upstream connects destroys the real net.Sock
 
   const c = net.createConnection(sock);
   t.after(() => c.destroy());
-  c.write('CONNECT slow.allowed.test:443 HTTP/1.1\r\nHost: slow.allowed.test:443\r\n\r\n');
-  await new Promise((res) => setTimeout(res, 30));
-  assert.equal(created.length, 1);
+  c.write(connectRequest('slow.allowed.test'));
+  await until(() => created.length === 1);
   c.destroy();
-  await new Promise((res) => setTimeout(res, 50));
-  assert.equal(created[0].destroyed, true, 'upstream net.Socket leaked after client closed');
+  // The deadline is held and never fired, so only the client's close can destroy the upstream.
+  await until(() => created[0].destroyed);
 });
 
 test('work 2: failed upstream connect logs one line with host and duration; allowlist boundary stays enforced', async (t) => {
@@ -271,49 +279,39 @@ test('work 2: jail-net.cjs logs on missing sock, times out on a hanging (accept-
   const sock = join(dir, 'proxy.sock');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
 
-  const { getStderr, proxyPort, loopPorts: [loopPort] } = await spawnJailNet(t, dir, sock, { JAIL_NET_CONNECT_TIMEOUT_MS: '150' }, 1);
+  const { getStderr, proxyPort, fire, loopPorts: [loopPort] } = await spawnJailNet(t, dir, sock, { JAIL_NET_CONNECT_TIMEOUT_MS: HELD_CONNECT_MS }, 1);
 
   // 1) Missing socket -> logs connect failure.
-  await new Promise((res) => {
-    const c = net.createConnection(proxyPort, '127.0.0.1');
-    const guard = setTimeout(() => { c.destroy(); res(); }, 1000);
-    c.on('close', () => { clearTimeout(guard); res(); });
-    c.on('error', () => { clearTimeout(guard); res(); });
-    c.write('CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\n\r\n');
-  });
-  // The readiness probes can log their own ENOENT lines first, so look for this request's line among them.
+  await client(proxyPort, connectRequest('daily-cloudcode-pa.googleapis.com')).closed;
+  // The request may not have been read when the ENOENT lands, so the line can name the sock instead.
   const missingLine = /jail-net: connect failed (daily-cloudcode-pa\.googleapis\.com:443|\S*proxy\.sock) \(ENOENT\) after \d+ms/;
   assert.match(await waitForStderr(getStderr, [missingLine]), missingLine);
 
   // 2) Real hanging (accept-but-never-reply) unix socket -> BOTH non-preface (proxyPort) and preface (loopPort) time out and log.
   const hungSockets = [];
-  const hungServer = net.createServer((s) => { hungSockets.push(s); });
+  let received = '';
+  const hungServer = net.createServer((s) => {
+    hungSockets.push(s);
+    s.on('data', (d) => { received += d.toString('latin1'); });
+  });
   await new Promise((res) => hungServer.listen(sock, res));
   t.after(() => {
     for (const s of hungSockets) s.destroy();
     hungServer.close();
   });
 
-  // 2a) Non-preface HTTP proxy path against hanging unix socket.
-  const t0 = Date.now();
-  await new Promise((res, rej) => {
-    const c = net.createConnection(proxyPort, '127.0.0.1');
-    const guard = setTimeout(() => { c.destroy(); rej(new Error('non-preface hanging socket never timed out')); }, 1000);
-    c.on('close', () => { clearTimeout(guard); res(); });
-    c.on('error', () => { clearTimeout(guard); res(); });
-    c.write('CONNECT hung-http.googleapis.com:443 HTTP/1.1\r\nHost: hung-http.googleapis.com:443\r\n\r\n');
-  });
-  assert.ok(Date.now() - t0 >= 100, 'non-preface timeout should wait ~150ms');
-
-  // 2b) Preface loopback-port path against hanging unix socket.
-  const t1 = Date.now();
-  await new Promise((res, rej) => {
-    const c = net.createConnection(loopPort, '127.0.0.1');
-    const guard = setTimeout(() => { c.destroy(); rej(new Error('preface hanging socket never timed out')); }, 1000);
-    c.on('close', () => { clearTimeout(guard); res(); });
-    c.on('error', () => { clearTimeout(guard); res(); });
-  });
-  assert.ok(Date.now() - t1 >= 100, 'preface timeout should wait ~150ms');
+  // 2a) Non-preface HTTP proxy path, then 2b) the preface loopback-port path. The deadline fires only once the
+  // hung upstream holds the request, so jail-net has named its target and the connection is waiting on the timer alone.
+  for (const [port, request, seen] of [
+    [proxyPort, connectRequest('hung-http.googleapis.com'), 'CONNECT hung-http.googleapis.com:443'],
+    [loopPort, '', `CONNECT 127.0.0.1:${loopPort}`]
+  ]) {
+    const c = client(port, request);
+    await until(() => received.includes(seen));
+    assert.equal(c.isClosed, false, 'the hung connection waits for its deadline');
+    assert.equal(await fire(), 1);
+    await c.closed;
+  }
 
   const hungHttpLine = /jail-net: connect failed hung-http\.googleapis\.com:443 \(timeout\) after \d+ms/;
   const hungPrefaceLine = new RegExp(`jail-net: connect failed 127\\.0\\.0\\.1:${loopPort} \\(timeout\\) after \\d+ms`);
@@ -331,24 +329,14 @@ test('work 2: jail-net.cjs logs on missing sock, times out on a hanging (accept-
     allow: () => ['googleapis.com'],
     loopbackPorts: [],
     onDeny: () => {},
-    connectTo: () => ({ host: '127.0.0.1', port: okServer.address().port })
+    connectTimeoutMs: 0,
+    connectTo: () => ({ host: '127.0.0.1', port: okServer.address().port }),
+    dial: lateDial(LATE_UPSTREAM_MS)
   });
   t.after(() => { proxy.close(); okServer.close(); });
 
-  // The child's 150ms connect timeout also applies here, and a loaded host can exceed it on one attempt, so
-  // retry until a CONNECT is relayed; the deadline only bounds that wait.
-  const recoverDeadline = Date.now() + RECOVER_WAIT_MS;
-  let recovered = '';
-  while (!/^HTTP\/1\.[01] 200/.test(recovered) && Date.now() < recoverDeadline) {
-    recovered = await new Promise((res) => {
-      const c = net.createConnection(proxyPort, '127.0.0.1');
-      let out = '';
-      c.on('data', (d) => { out += d.toString('latin1'); });
-      c.on('close', () => res(out));
-      c.on('error', () => res(out));
-      c.write('CONNECT daily-cloudcode-pa.googleapis.com:443 HTTP/1.1\r\nHost: daily-cloudcode-pa.googleapis.com:443\r\n\r\n');
-    });
-  }
+  // jail-net's deadline is never fired here, so one CONNECT relays however long the proxy takes.
+  const recovered = await client(proxyPort, connectRequest('daily-cloudcode-pa.googleapis.com')).closed;
   assert.match(recovered, /^HTTP\/1\.[01] 200/);
   assert.ok(recovered.includes('alive'));
 });
@@ -357,28 +345,27 @@ test('jail-net.cjs names the CONNECT target in its timeout log when the upstream
   const dir = realpathSync(mkdtempSync(join(jailFixtureRoot(), 'jail-net-late-request-')));
   const sock = join(dir, 'proxy.sock');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  // Longer than the hang tests: the request is written only after the upstream accepted, and it must arrive
-  // before the timer fires for the log to be able to name it.
-  const { getStderr, proxyPort } = await spawnJailNet(t, dir, sock, { JAIL_NET_CONNECT_TIMEOUT_MS: String(LATE_REQUEST_TIMEOUT_MS) });
+  const { getStderr, proxyPort, fire, upstreamConnects } = await spawnJailNet(t, dir, sock, { JAIL_NET_CONNECT_TIMEOUT_MS: HELD_CONNECT_MS });
 
   const hungSockets = [];
-  let accepted;
-  const upstreamAccepted = new Promise((res) => { accepted = res; });
-  const hungServer = net.createServer((s) => { hungSockets.push(s); accepted(); });
+  let received = '';
+  const hungServer = net.createServer((s) => {
+    hungSockets.push(s);
+    s.on('data', (d) => { received += d.toString('latin1'); });
+  });
   await new Promise((res) => hungServer.listen(sock, res));
   t.after(() => {
     for (const s of hungSockets) s.destroy();
     hungServer.close();
   });
 
-  const c = net.createConnection(proxyPort, '127.0.0.1');
-  const closed = new Promise((res) => { c.on('close', res); c.on('error', res); });
-  await upstreamAccepted;
-  // Give jail-net time to handle its own upstream connect first. This sets the ordering under test only:
-  // with the target parsed after connect, a slower forwarder still logs the target, so the wait cannot turn this red.
-  await new Promise((res) => setTimeout(res, UPSTREAM_CONNECT_SETTLE_MS));
-  c.write('CONNECT late-request.googleapis.com:443 HTTP/1.1\r\nHost: late-request.googleapis.com:443\r\n\r\n');
-  await closed;
+  // The request is written only after jail-net's upstream connected, so it has to name the target from later bytes.
+  const c = client(proxyPort, '');
+  await until(() => upstreamConnects() === 1);
+  c.socket.write(connectRequest('late-request.googleapis.com'));
+  await until(() => received.includes('late-request'));
+  assert.equal(await fire(), 1);
+  await c.closed;
 
   const lateLine = /jail-net: connect failed late-request\.googleapis\.com:443 \(timeout\) after \d+ms/;
   assert.match(await waitForStderr(getStderr, [lateLine]), lateLine);
@@ -401,15 +388,14 @@ test('work 2: jail-net.cjs non-preface path preserves an early client half-close
   await new Promise((res) => echoOnEnd.listen(sock, res));
   t.after(() => { echoOnEnd.close(); rmSync(dir, { recursive: true, force: true }); });
 
-  const { proxyPort } = await spawnJailNet(t, dir, sock, { JAIL_NET_CONNECT_TIMEOUT_MS: '1000' });
+  const { proxyPort } = await spawnJailNet(t, dir, sock, { JAIL_NET_CONNECT_TIMEOUT_MS: HELD_CONNECT_MS });
 
   const reply = await new Promise((res, rej) => {
     const c = net.createConnection(proxyPort, '127.0.0.1');
     let out = '';
-    const guard = setTimeout(() => { c.destroy(); rej(new Error('half-close request hung (FIN lost)')); }, 1000);
     c.on('data', (d) => { out += d.toString('latin1'); });
-    c.on('end', () => { clearTimeout(guard); res(out); });
-    c.on('error', (e) => { clearTimeout(guard); rej(e); });
+    c.on('end', () => res(out));
+    c.on('error', rej);
     // Half-close immediately on connect (before or during jail-net's unix connect).
     c.end('GET http://example.test/ping HTTP/1.1\r\nHost: example.test\r\n\r\n');
   });
@@ -428,6 +414,9 @@ test('work 3: probeJailProxy checks proxy liveness without dialing upstream, and
   const dir = realpathSync(mkdtempSync(join(jailFixtureRoot(), 'jail-proxy-probe-')));
   const sock = join(dir, 'proxy.sock');
   t.after(() => rmSync(dir, { recursive: true, force: true }));
+
+  // Every probe and proxy deadline is held: none expires unless this test fires it.
+  const held = holdInTest(t, [120, 200, 500, jailProxyMod.DEFAULT_CONNECT_PROBE_TIMEOUT_MS]);
 
   // 1) Missing socket -> unreachable.
   const dead = await jailProxyMod.probeJailProxy(sock, undefined, { timeoutMs: 200 });
@@ -465,7 +454,10 @@ test('work 3: probeJailProxy checks proxy liveness without dialing upstream, and
     jailProxyMod.DEFAULT_CONNECT_PROBE_TIMEOUT_MS > jailProxyMod.DEFAULT_CONNECT_TIMEOUT_MS,
     `DEFAULT_CONNECT_PROBE_TIMEOUT_MS (${jailProxyMod.DEFAULT_CONNECT_PROBE_TIMEOUT_MS}) must exceed DEFAULT_CONNECT_TIMEOUT_MS (${jailProxyMod.DEFAULT_CONNECT_TIMEOUT_MS})`
   );
-  const hungUp = await jailProxyMod.probeJailProxy(sock, 'daily-cloudcode-pa.googleapis.com');
+  const hung = jailProxyMod.probeJailProxy(sock, 'daily-cloudcode-pa.googleapis.com');
+  await until(() => dialCalls === 1);
+  assert.equal(held.fire(120), 1);
+  const hungUp = await hung;
   assert.equal(hungUp.ok, false);
   assert.match(hungUp.reason, /504/);
   assert.equal(hungUp.unreachable, false);
@@ -493,7 +485,10 @@ test('work 3: probeJailProxy checks proxy liveness without dialing upstream, and
   await new Promise((res) => silentSock.listen(sock, res));
   t.after(() => { for (const s of silentClients) s.destroy(); silentSock.close(); });
 
-  const silent = await jailProxyMod.probeJailProxy(sock, undefined, { timeoutMs: 120 });
+  const silentProbe = jailProxyMod.probeJailProxy(sock, undefined, { timeoutMs: 120 });
+  await until(() => silentClients.length === 1);
+  assert.equal(held.fire(120), 1);
+  const silent = await silentProbe;
   assert.equal(silent.ok, false);
   assert.equal(silent.reason, 'timeout');
   assert.equal(silent.unreachable, true);

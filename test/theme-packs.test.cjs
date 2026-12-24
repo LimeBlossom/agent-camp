@@ -14,6 +14,7 @@ const { execFileSync } = require('node:child_process');
 const { resolveObjectURL } = require('node:buffer');
 const loadTs = require('../test-support/load-ts.cjs');
 const { writeFixturePack, manifest, pngSize, MEMBERS } = require('../test-support/theme-pack-fixture.cjs');
+const { withFakeDom } = require('../test-support/fake-theme-dom.cjs');
 
 const root = path.join(__dirname, '..');
 const main = () => loadTs('src/main/themePacks.ts');
@@ -124,43 +125,6 @@ test('main: the app title is neutral without a branded pack and the pack title w
 
 // ─── renderer: registering packs as themes ──────────────────────────────────
 
-/** Browser bits the cast builder touches, faked: <img> reads the real PNG size
- *  from its blob URL, canvases record draws and report opaque pixels. */
-function withFakeDom(fn) {
-  const saved = { document: globalThis.document, Image: globalThis.Image, HTMLCanvasElement: globalThis.HTMLCanvasElement };
-  const draws = [];
-  class FakeCanvas {
-    constructor() { this.width = 0; this.height = 0; }
-    getContext() {
-      const canvas = this;
-      return {
-        imageSmoothingEnabled: true,
-        drawImage: (...args) => draws.push(args),
-        getImageData: () => ({ data: new Uint8ClampedArray(canvas.width * canvas.height * 4).fill(255) }),
-        isContextLost: () => false,
-      };
-    }
-  }
-  class FakeImage {
-    set src(url) {
-      this._src = url;
-      const blob = resolveObjectURL(url);
-      if (!blob) { setImmediate(() => this.onerror?.(new Error(`no blob for ${url}`))); return; }
-      blob.arrayBuffer().then((buf) => {
-        const { width, height } = pngSize(Buffer.from(buf));
-        Object.assign(this, { width, height, naturalWidth: width, complete: true });
-        this.onload?.();
-      });
-    }
-    get src() { return this._src; }
-  }
-  globalThis.HTMLCanvasElement = FakeCanvas;
-  globalThis.Image = FakeImage;
-  globalThis.document = { createElement: () => new FakeCanvas() };
-  return Promise.resolve(fn(draws)).finally(() => Object.assign(globalThis, saved));
-}
-
-/** The preload API the renderer uses, backed by the real main-process scan. */
 function apiFor(themesDir) {
   const m = main();
   return {

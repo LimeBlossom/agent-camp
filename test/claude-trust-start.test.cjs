@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 
 // ensureClaudePermissionsAccepted() writes below os.homedir(). Redirect both
@@ -80,4 +81,59 @@ test('writes through a rename: no temp file is left and other projects are kept'
 
 test('no folder to trust is trivially trusted', () => {
   assert.equal(ensureClaudePermissionsAccepted().trusted, true);
+});
+
+const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, '-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { stdio: 'ignore' });
+const readProjects = () => JSON.parse(fs.readFileSync(projectConfigPath, 'utf8')).projects;
+const trusted = (dir) => readProjects()[dir]?.hasTrustDialogAccepted === true;
+function repoWithWorktrees(main, ...worktrees) {
+  fs.mkdirSync(main, { recursive: true });
+  git(main, 'init', '-q');
+  git(main, 'commit', '-q', '--allow-empty', '-m', 'i');
+  for (const wt of worktrees) git(main, 'worktree', 'add', '-q', '-b', path.basename(wt), wt);
+}
+
+// Card 691: another running claude wrote its older copy of ~/.claude.json over the file after Camp's
+// read-back, and the worker exited on "Trust this repository?". Claude Code (2.1.357, 2.1.358) starts
+// a worktree without the prompt when either the worktree or its main checkout is trusted, and the
+// main checkout's entry, written once, is in every copy loaded since.
+test('a worktree stays trusted when an older copy of the config lands after the check', (t) => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(home, 'repos-')));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const [main, first, second] = ['main', 'first', 'second'].map((n) => path.join(base, n));
+  repoWithWorktrees(main, first, second);
+
+  assert.equal(ensureClaudePermissionsAccepted(first).trusted, true);
+  const olderCopy = fs.readFileSync(projectConfigPath, 'utf8');
+  assert.equal(ensureClaudePermissionsAccepted(second).trusted, true);
+  assert.equal(trusted(second), true, 'the worktree keeps its own entry');
+  fs.writeFileSync(projectConfigPath, olderCopy, 'utf8');
+
+  assert.equal(trusted(second), false, 'the overwrite dropped the worktree entry');
+  assert.equal(trusted(main), true, 'the main checkout is still trusted, so the start does not prompt');
+  assert.equal(trusted(base), false, 'no parent folder is trusted');
+});
+
+test('a worktree of a repo at the home folder does not trust the home folder', (t) => {
+  const wt = fs.mkdtempSync(path.join(os.tmpdir(), 'md-claude-trust-homewt-')) + '/wt';
+  t.after(() => {
+    fs.rmSync(path.join(home, '.git'), { recursive: true, force: true });
+    fs.rmSync(path.dirname(wt), { recursive: true, force: true });
+  });
+  repoWithWorktrees(home, wt);
+
+  assert.equal(ensureClaudePermissionsAccepted(wt).trusted, true);
+  assert.equal(trusted(wt), true);
+  assert.equal(trusted(home), false);
+});
+
+test('a folder inside a plain checkout trusts only itself', (t) => {
+  const main = fs.realpathSync(fs.mkdtempSync(path.join(home, 'plain-')));
+  t.after(() => fs.rmSync(main, { recursive: true, force: true }));
+  repoWithWorktrees(main);
+  const sub = path.join(main, 'sub');
+  fs.mkdirSync(sub);
+
+  assert.equal(ensureClaudePermissionsAccepted(sub).trusted, true);
+  assert.deepEqual(Object.keys(readProjects()), [sub]);
 });

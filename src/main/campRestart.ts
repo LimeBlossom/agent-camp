@@ -280,7 +280,8 @@ export function repointFailedCurrent(currentPath: string, failedSha: string, rol
 
 interface WatchdogOptions extends Pick<WatchdogRequest, 'token' | 'execPath' | 'rollbackPath' | 'expectedSha'> {
   timeoutMs: number;
-  waitForOldExit: () => Promise<void>;
+  /** False when another Camp started meanwhile, so nothing is left to launch. */
+  waitForOldExit: () => Promise<boolean | void>;
   beforeLaunch?: () => Promise<void>;
   launch: (path: string) => Promise<{ describe(): string; dispose?(): void } | void>;
   stopReplacement: () => Promise<void>;
@@ -297,10 +298,27 @@ interface WatchdogOptions extends Pick<WatchdogRequest, 'token' | 'execPath' | '
 /** A rollback launched on the 12-08 restart took 102 s to log app-start on a loaded machine. */
 export const CAMP_READY_TIMEOUT_MS = 180_000;
 
+const OLD_EXIT_KILL_MS = 20_000;
+
+/** Waits until the old Camp is gone, however long its exit waits on the disk: it has quit by now, so giving up here leaves
+ *  no Camp at all. One that outlives OLD_EXIT_KILL_MS is killed. False when somebody else started a Camp during the wait. */
+export async function waitForOldCampExit(o: {
+  running: () => boolean; kill: () => void; otherStarted: () => boolean; now: () => number; wait: () => Promise<void>;
+}): Promise<boolean> {
+  const killAt = o.now() + OLD_EXIT_KILL_MS;
+  let killed = false;
+  while (o.running()) {
+    if (o.otherStarted()) return false;
+    if (!killed && o.now() >= killAt) { killed = true; o.kill(); }
+    await o.wait();
+  }
+  return !o.otherStarted();
+}
+
 export async function runCampRestartWatchdog(options: WatchdogOptions): Promise<void> {
   const { token, execPath, rollbackPath, expectedSha, fileFailure } = options;
   try {
-    await options.waitForOldExit();
+    if (await options.waitForOldExit() === false) return;
   } catch (error) {
     fileFailure('Camp restart did not complete', String(error));
     return;

@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { readProcEntries, readProcUptime, type ProcEntry } from './agentJobs';
 
 const CLK_TCK = 100;
@@ -11,6 +12,15 @@ export interface HangEvidence extends Record<string, unknown> {
   hostState?: string;
   /** Direct children started since about when the host went silent; a synchronous child process is one of them. */
   children: { pid: number; ageSec: number; state: string; cmd: string }[];
+}
+
+/** True when the process's main thread is in an uninterruptible wait, which for the host is a disk read or write. */
+export function waitsOnDisk(pid: number | undefined, read: (path: string) => string = (p) => readFileSync(p, 'utf8')): boolean {
+  if (!pid) return false;
+  try {
+    const stat = read(`/proc/${pid}/stat`);
+    return stat.slice(stat.lastIndexOf(')') + 2).startsWith('D');
+  } catch { return false; }
 }
 
 export function hangEvidence(

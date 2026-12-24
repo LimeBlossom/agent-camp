@@ -4,6 +4,8 @@ import { hasOpenHumanQA } from './autoUnblockDependents';
 import { imageLinks } from './screenshotSwap';
 import { costLine, costMarker } from './askCost';
 import { isArtCard } from '../shared/workKind';
+import { workedByLine } from '../shared/cardModels';
+import type { HiveTask } from './hiveTypes';
 import { type ApproveAction, approveReplyLine, validateApproveAction } from './approvedMerge';
 
 type Raw = Record<string, unknown>;
@@ -54,16 +56,23 @@ export function noReviewImageInstruction(cardId: string): string {
 }
 
 /** The task-patch body that opens a Lime approval ask on the card, the same shape ask_lime on_approve writes. */
-export function approvalAskBody(card: { id: string; title?: unknown; tokens?: unknown }, o: { reason: string; netHigher: boolean; action?: ApproveAction; images?: string[]; videos?: string[] }): Raw {
+export function approvalAskBody(card: { id: string; title?: unknown; tokens?: unknown }, o: { reason: string; netHigher: boolean; action?: ApproveAction; images?: string[]; videos?: string[]; worker?: string }): Raw {
   const title = str(card.title) ?? card.id;
   const reply = o.action ? approveReplyLine(o.action) : 'Answer yes to approve.';
   const cost = costLine(card.tokens as never);
-  const q = `**${title}: approve the merge?**\n\nThe harness held it: ${o.reason}.${cost ? `\n\n${cost}` : ''}\n\n${reply}${o.images?.length ? `\n\n${o.images.map((p) => `![review](${p})`).join('\n')}` : ''}${o.videos?.length ? `\n\n${o.videos.map((p) => `\`${p}\``).join('\n')}` : ''}\n\n${costMarker(card.tokens as never)}`;
+  const q = `**${title}: approve the merge?**\n\nThe harness held it: ${o.reason}.${o.worker ? `\n\n${o.worker}` : ''}${cost ? `\n\n${cost}` : ''}\n\n${reply}${o.images?.length ? `\n\n${o.images.map((p) => `![review](${p})`).join('\n')}` : ''}${o.videos?.length ? `\n\n${o.videos.map((p) => `\`${p}\``).join('\n')}` : ''}\n\n${costMarker(card.tokens as never)}`;
   return {
     id: card.id,
     humanQAAppend: { q, ...(o.action ? {} : { answers: 'yes_no' }), ...(o.netHigher ? { tokensAsk: true } : {}) },
     ...(o.action ? { approveAction: o.action } : {})
   };
+}
+
+/** Who did the work and on which model(s), for the merge ask (ask_lime adds the same model line). */
+export function approvalWorkerLine(card: { models?: HiveTask['models'] }, owner: string, nameOf: (id: string) => string): string {
+  const agents = [...new Set((card.models ?? []).map((r) => r.agent).filter(Boolean))];
+  const names = (agents.length ? agents : owner ? [owner] : []).map(nameOf).join(', ');
+  return `${names ? `Worker: ${names}. ` : ''}${workedByLine(card.models) || 'Model(s) that did this work: not recorded'}`;
 }
 
 /** The note a stale-branch card goes back with. */

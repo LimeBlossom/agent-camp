@@ -36,7 +36,7 @@ const commit = (dir, rel, text) => {
   git('-C', dir, 'commit', '-qm', rel);
 };
 
-test('a WWR gate that never ends after the target moved during the review declines the merge instead of hanging', async (t) => {
+test('a WWR gate that never ends after the target moved past the first gate declines the merge instead of hanging', async (t) => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'md-gt-moved-'));
   t.after(() => rmTree(tmp));
   const repo = path.join(tmp, 'wwr');
@@ -65,7 +65,6 @@ test('a WWR gate that never ends after the target moved during the review declin
     gates.push({ plan, signal: options?.signal });
     return gates.length === 1 ? Promise.resolve({ ok: true, line: 'wwr gate green' }) : new Promise(() => {});
   };
-  let reviews = 0;
   let stored = {};
   const reviewer = new MergeReviewer({
     repos: () => [repo],
@@ -73,8 +72,6 @@ test('a WWR gate that never ends after the target moved during the review declin
     now: () => Date.parse('2026-12-11T10:00:00Z'),
     git: (cwd, args) => git('-C', cwd, ...args),
     runReview: async () => {
-      // The target moves while the first review runs.
-      if (++reviews === 1) commit(repo, 'other.txt', 'someone else landed\n');
       return { ok: true, stdout: 'REVIEW_BEGIN\nNo defects found.\n```json\n{"findings":[]}\n```\nREVIEW_END\nCREDITS_USAGE {"route":"agent-sdk-review","cost_usd":0.01,"num_turns":1}\n' };
     },
     notifyBoss: () => {},
@@ -86,6 +83,13 @@ test('a WWR gate that never ends after the target moved during the review declin
     saveState: (s) => { stored = JSON.parse(JSON.stringify(s)); }
   });
   hive.setMergeReviewer(reviewer);
+  // The target moves after the first gate's green, before the merge reads it.
+  const ffMerge = hive.ffMergeOffMain.bind(hive);
+  let moved = false;
+  hive.ffMergeOffMain = (...args) => {
+    if (gates.length === 1 && args[5] === true && !moved) { moved = true; commit(repo, 'other.txt', 'someone else landed\n'); }
+    return ffMerge(...args);
+  };
 
   hive.writeTasks([{
     id: 'c', title: 'Card', assignee: 'w1', status: 'doing', project: 'WWR', branch: BRANCH, steps: [{ title: 'work', kind: 'code' }], tokens: { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'boss', reason: 'fixture' }, dependsOn: [],

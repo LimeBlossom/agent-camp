@@ -7,7 +7,7 @@ const { describe } = test;
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { ID, sleep, git, commit, A, floor, nothingToMerge, accepted, heldText } = require('../test-support/merge-every-project-1240-review-fixture.cjs');
+const { ID, git, commit, A, floor, nothingToMerge, accepted, heldText } = require('../test-support/merge-every-project-1240-review-fixture.cjs');
 
 const B = 'w1/task-b';
 
@@ -47,7 +47,7 @@ test('T5 demake card, done names an unmerged branch, no typed branch: merged or 
   const f = await floor(t);
   const head = f.head();
   await f.drive();
-  await f.settled(15000);
+  await f.settled();
   nothingToMerge(f);
   const held = (await f.unmergedMails()).length > 0;
   assert.ok(f.onBase(head) || held, 'the branch is on main or the Boss was told it is held');
@@ -75,7 +75,7 @@ test('T6f same accept twice: one mail; head moved: a second mail; merged elsewhe
   await f.drive();
   assert.equal((await f.unmergedMails()).length, 1);
   await f.reaccept();
-  await f.settled(3000);
+  await f.settled();
   assert.equal((await f.unmergedMails()).length, 1, 'same state, one mail');
   commit(f.wts[A], 'more.txt', 'more\n');
   await f.reaccept();
@@ -96,7 +96,7 @@ test('T6h accept on a card that is already done is a no-op: no mail, stays done'
   const fields = () => JSON.stringify({ coverage: f.card().coverage, tokens: f.card().tokens, reviewPassed: f.card().reviewPassed });
   const was = fields();
   await f.reaccept();
-  await f.settled(3000);
+  await f.settled();
   assert.equal((await f.unmergedMails()).length, before);
   assert.ok(f.isDone());
   assert.equal(fields(), was, 'an accept on a closed card writes no coverage, tokens or reviewPassed');
@@ -110,7 +110,7 @@ test('T6k restart: the hold persists in tasks.json and the same accept after a r
   await f.restart();
   assert.deepEqual(f.unmergedKeys(), [key]);
   await f.reaccept();
-  await f.settled(3000);
+  await f.settled();
   assert.equal((await f.unmergedMails()).length, 1, 'no duplicate mail after the restart');
   assert.ok(!f.isDone());
 });
@@ -228,7 +228,7 @@ test('T8f branch moved after the accept: the unreviewed commit never reaches mai
   const moved = f.head();
   assert.notEqual(moved, f.reviewed);
   f.release();
-  await f.settled(15000);
+  await f.settled();
   assert.ok(!f.onBase(moved), 'the unreviewed head is not on main');
   const main = f.tip('main');
   const mergedReviewed = main === f.reviewed;
@@ -254,14 +254,14 @@ test('T9b replaying twice closes once: the Boss gets one done mail', async (t) =
   const h = await f.restart();
   await h.resumeReviewWaits();
   await f.until(() => f.isDone(), 'the close');
-  await f.settled(2000);
+  await f.settled();
   // The held-done close files no Boss mail today (the legacy WWR path neither), so "closes once" is the one close row.
   const first = f.bossMails().length;
   const closes = async () => (await f.logs()).filter((r) => r.kind === 'review-held-done-closed' && r.id === ID).length;
   assert.equal(await closes(), 1, 'the card closed once');
   h.replayReviewedDone(ID);
   await h.resumeReviewWaits();
-  await f.settled(2000);
+  await f.settled();
   assert.equal(f.bossMails().length, first, 'no second done mail');
   assert.equal(await closes(), 1, 'no second close');
   assert.equal(f.tip('main'), f.reviewed);

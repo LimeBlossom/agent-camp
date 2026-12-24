@@ -133,6 +133,31 @@ test('known-red fix card attaches origin candidates from the declined card repo'
   assert.ok(fix.bugOrigin.candidates.some((c) => c.sha === f.a && c.card === 'task-a'));
 });
 
+test('a first-time merge card\'s flake origin comes from the gate repo', (t) => {
+  const f = repoFixture(t);
+  const other = repoFixture(t);
+  // task-new has no merge link yet, and the newest link on the ledger is another repo's.
+  const h = floor(t, f, [cardA(f), cardB(other), { id: 'task-new', title: 'first merge', status: 'doing' }]);
+  delete h.hive.originSource; // the real one, not the floor's seam
+  h.hive.suiteFlakeSeen('task-new', { file: FILE, test: TEST_NAME }, { repo: f.repo, target: 'main' });
+  const fix = h.all().find((c) => String(c.title).startsWith('Deflake '));
+  assert.equal(fix.bugOrigin.repo, f.repo);
+});
+
+test('a flake with no gate repo records an unknown origin, never another card\'s repo', (t) => {
+  const f = repoFixture(t);
+  // Absent altogether, and each half alone: half a gate answer is not one.
+  for (const where of [undefined, { repo: f.repo }, { target: 'main' }]) {
+    const h = floor(t, f, [cardB(f), { id: 'task-new', title: 'first merge', status: 'doing' }]);
+    delete h.hive.originSource;
+    h.hive.suiteFlakeSeen('task-new', { file: FILE, test: TEST_NAME }, where);
+    const fix = h.all().find((c) => String(c.title).startsWith('Deflake '));
+    assert.deepEqual(fix.bugOrigin.candidates, []);
+    assert.equal(fix.bugOrigin.repo, undefined);
+    assert.match(fix.bugOrigin.unknown, /no origin source/);
+  }
+});
+
 test('origin lookup failure files the fix card with unknown and a reason', (t) => {
   const f = repoFixture(t);
   const h = floor(t, f, [cardA(f), cardB(f)]);

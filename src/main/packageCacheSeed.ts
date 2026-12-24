@@ -41,9 +41,9 @@ const SEED_ONE = 'cp -a --reflink=auto -- "$1" "$2" && mv -T -- "$2" "$3" || { r
 /** Same as seedPackageCache but the copy runs as an async child, so a large or cross-device cache never blocks the event loop.
  *  `confine` wraps each copy's argv (the broker passes a bwrap that binds only the worktree writable): the symlink checks
  *  in planSeed run before the copy, and an agent can swap a link into its worktree while the copy runs. */
-export async function seedPackageCacheAsync(repo: string, worktree: string, confine: (argv: string[]) => string[] = (a) => a): Promise<string[]> {
+export async function seedPackageCacheAsync(repo: string, worktree: string, confine: (argv: string[]) => string[] = (a) => a, shared?: SharedSeed): Promise<string[]> {
   const seeded: string[] = [];
-  for (const j of planSeed(repo, worktree)) {
+  for (const j of planSeed(repo, worktree, shared)) {
     const [cmd, ...args] = confine(['sh', '-c', SEED_ONE, 'sh', j.src, tempName(j.dest), j.dest]);
     const code = await new Promise<number | null>((resolve) => {
       const child = spawn(cmd, args, { stdio: 'ignore' });
@@ -62,6 +62,9 @@ export function seedConfineArgv(bwrap: string, worktree: string): (argv: string[
     '--unshare-all', '--die-with-parent', '--', ...argv];
 }
 
+/** A checkout on a shared Library: seed into its own layer, skipping what the snapshot below already has. */
+export interface SharedSeed { library: string; under: string }
+
 interface SeedJob { entry: string; src: string; dest: string }
 
 const TEMP_MARK = '.seeding-';
@@ -71,17 +74,18 @@ function isSymlink(p: string): boolean { try { return fs.lstatSync(p).isSymbolic
 
 /** The entries still missing from the worktree's cache. Empty when the worktree's Library or PackageCache is a symlink:
  *  the worktree is agent-writable, and a host-side copy through a planted link would write outside it. */
-function planSeed(repo: string, worktree: string): SeedJob[] {
+function planSeed(repo: string, worktree: string, shared?: SharedSeed): SeedJob[] {
   const jobs: SeedJob[] = [];
   try {
     const lock = JSON.parse(fs.readFileSync(path.join(worktree, 'Packages', 'packages-lock.json'), 'utf8')) as { dependencies?: Record<string, { source?: string }> };
     const gitNames = Object.entries(lock.dependencies ?? {}).filter(([, v]) => CACHED_PACKAGE_SOURCES.has(String(v?.source))).map(([k]) => k);
     const hostCache = path.join(repo, 'Library', 'PackageCache');
-    const wtLibrary = path.join(worktree, 'Library');
+    const wtLibrary = shared?.library ?? path.join(worktree, 'Library');
     const wtCache = path.join(wtLibrary, 'PackageCache');
     if (!gitNames.length || !fs.existsSync(hostCache) || path.resolve(hostCache) === path.resolve(wtCache)) return jobs;
     if (isSymlink(wtLibrary) || isSymlink(wtCache)) return jobs;
-    const wanted = fs.readdirSync(hostCache).filter((e) => gitNames.some((n) => e.startsWith(n + '@')) && !fs.existsSync(path.join(wtCache, e)));
+    const wanted = fs.readdirSync(hostCache).filter((e) => gitNames.some((n) => e.startsWith(n + '@')) && !fs.existsSync(path.join(wtCache, e))
+      && !(shared && fs.existsSync(path.join(shared.under, 'PackageCache', e))));
     if (!wanted.length) return jobs;
     fs.mkdirSync(wtCache, { recursive: true });
     if (isSymlink(wtLibrary) || isSymlink(wtCache)) return jobs;

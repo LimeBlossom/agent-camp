@@ -1,9 +1,16 @@
 /** Cached agy quota reading, refreshed every 5 minutes and on demand (at most once a minute). */
 import { AGY_PROBE_EVERY_MS, agyProbeLogEvent, agySignedOutAfter, type AgyQuota } from './agyQuotaParse';
+import { agyProbeEngineDown } from './engineOutage';
 
 const MIN_ON_DEMAND_GAP_MS = 60_000;
 
 export type AgyProbe = (cwd: string) => Promise<{ quota: AgyQuota } | { error: string }>;
+
+/** The probe, tried a second time at once when it says the agy CLI is down: that answer holds agy for every agent. */
+export const retryDownProbe = (probe: AgyProbe): AgyProbe => async (cwd) => {
+  const first = await probe(cwd);
+  return 'error' in first && agyProbeEngineDown(first.error) ? probe(cwd) : first;
+};
 
 export class AgyQuotaGauge {
   private last: AgyQuota | null = null;

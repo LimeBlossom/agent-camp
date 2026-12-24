@@ -3,6 +3,7 @@
 // blocking hive timer never freezes window and input handling in main. Nothing that imports electronBridge may load
 // before setHostContext: the bridge picks its Electron shims at module load. Hence the dynamic import below.
 import './campTmpRoot';
+import { createStartCheck } from './startCheck';
 import { createHostRuntime, type HostPort, type HostRuntime } from './hostRuntime';
 import { createHostDesktopSeam } from './hostDesktopSeam';
 import { setHostContext, syncWindows, rpc, rpcReply, appEvent, setHostExitHook, type HostInit } from './hostElectron';
@@ -54,5 +55,6 @@ const rt: HostRuntime = createHostRuntime(port, {
   }).then(() => { setTimeout(() => process.exit(0), 50); }),
 });
 
-process.on('uncaughtException', (e) => { console.error('[hive-host] uncaught', e); });
-process.on('unhandledRejection', (e) => { console.error('[hive-host] unhandled rejection', e); });
+const startCheck = createStartCheck();
+process.on('uncaughtException', (e) => { console.error('[hive-host] uncaught', e); startCheck.fail(e); });
+process.on('unhandledRejection', (e) => { console.error('[hive-host] unhandled rejection', e); startCheck.fail(e); });

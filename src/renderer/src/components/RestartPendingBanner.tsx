@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { PixelButton } from './PixelButton';
-import type { RestartPendingState } from '../../../preload';
+import type { CampWrapUp, RestartPendingState } from '../../../preload';
+import { wrapUpBanner } from '../../../shared/campWrapUp';
 import { restartPendingStatus } from '../../../shared/restartPendingStatus';
 
 function useRestartPending(): RestartPendingState | null {
@@ -14,15 +15,20 @@ function useRestartPending(): RestartPendingState | null {
   return state;
 }
 
-/** Shown under the title bar while a Camp restart or shutdown waits for the floor to go idle. */
-export function RestartPendingBanner() {
-  const state = useRestartPending();
-  const [error, setError] = useState<string | null>(null);
-  if (!state) return null;
-  const shutdown = state.kind === 'shutdown';
-  const status = restartPendingStatus(state);
+function useCampWrapUp(): CampWrapUp | null {
+  const [state, setState] = useState<CampWrapUp | null>(null);
+  useEffect(() => {
+    let live = true;
+    void window.cth.campWrapUp?.().then((s) => { if (live) setState(s); });
+    const off = window.cth.onCampWrapUp?.((s) => setState(s));
+    return () => { live = false; off?.(); };
+  }, []);
+  return state;
+}
+
+function BannerFrame({ title, text, children }: { title: string; text: string; children?: ReactNode }) {
   return (
-    <div role="status" style={{
+    <div role="status" data-testid="restart-banner" style={{
       background: 'var(--cth-coral-light)',
       boxShadow: 'inset 0 0 0 1.5px var(--cth-ink-500), inset 0 0 0 4px var(--cth-coral)',
       padding: '8px 12px',
@@ -30,11 +36,37 @@ export function RestartPendingBanner() {
       color: 'var(--cth-ink-900)'
     }}>
       <span style={{ fontFamily: 'var(--cth-font-display)', fontSize: 8, lineHeight: '12px', textTransform: 'uppercase', whiteSpace: 'nowrap' }}>
-        {shutdown ? 'Shutdown pending' : 'Restart pending'}
+        {title}
       </span>
       <span style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 13, lineHeight: '18px', flex: 1, minWidth: 0 }}>
-        New work is held. {status}{error ? ` ${error}` : ''}
+        {text}
       </span>
+      {children}
+    </div>
+  );
+}
+
+/** Shown under the title bar while a Camp restart or shutdown waits: for the floor to go idle (pending), or on a wrap-up. */
+export function RestartPendingBanner() {
+  const state = useRestartPending();
+  const campWrapUp = useCampWrapUp();
+  const wrapUp = wrapUpBanner(campWrapUp);
+  const [error, setError] = useState<string | null>(null);
+  const wrapUpFrame = wrapUp && (
+    <BannerFrame title={wrapUp.title} text={wrapUp.text}>
+      {wrapUp.cancelLabel && (
+        <PixelButton variant="secondary" size="sm" onClick={() => { void window.cth.cancelClosingTime(); }}>
+          {wrapUp.cancelLabel}
+        </PixelButton>
+      )}
+    </BannerFrame>
+  );
+  // A fired switch is its own wrap-up, and a shutdown wrapping up is the one still waiting: one banner each.
+  if (!state || (!state.firedAt && state.kind === 'shutdown' && campWrapUp?.kind === 'shutdown')) return wrapUpFrame;
+  const shutdown = state.kind === 'shutdown';
+  const status = restartPendingStatus(state);
+  const pendingFrame = (
+    <BannerFrame title={shutdown ? 'Shutdown pending' : 'Restart pending'} text={`New work is held. ${status}${error ? ` ${error}` : ''}`}>
       {!state.firedAt && (
         <PixelButton variant="secondary" size="sm" onClick={() => {
           void window.cth.setRestartPending(false).then((r) => setError(r.ok ? null : r.error ?? 'Cancel failed.'));
@@ -42,7 +74,7 @@ export function RestartPendingBanner() {
           {shutdown ? 'Cancel shutdown' : 'Cancel restart'}
         </PixelButton>
       )}
-      {shutdown && !state.firedAt && (
+      {shutdown && !state.firedAt && !wrapUp && (
         <PixelButton variant="secondary" size="sm" onClick={() => {
           if (!window.confirm(SHUTDOWN_NOW_CONFIRM)) return;
           void window.cth.shutdownCampNow().then((r) => setError(r.ok ? null : r.error ?? 'Shutdown failed.'));
@@ -50,8 +82,10 @@ export function RestartPendingBanner() {
           Shutdown now
         </PixelButton>
       )}
-    </div>
+    </BannerFrame>
   );
+  if (state.firedAt) return pendingFrame;
+  return <>{wrapUpFrame}{pendingFrame}</>;
 }
 
 /** Title-bar control: restart Camp now (drain, then resume in place), the same path as restart_camp when:now. Asks first. */
@@ -60,7 +94,10 @@ export function RestartNowButton() {
   const idleTip = 'Restart Camp now: agents wrap up, then resume in place';
   const [tip, setTip] = useState(idleTip);
   const [busy, setBusy] = useState(false);
-  if (state) return null;
+  const wrapUp = useCampWrapUp();
+  // A cancelled wrap-up brings the button back ready to press again.
+  useEffect(() => { if (!wrapUp) setBusy(false); }, [wrapUp]);
+  if (state || wrapUp) return null;
   return (
     <button
       className="cth-titlebar-nodrag cth-tip"
@@ -93,7 +130,8 @@ export function ShutdownWhenIdleButton() {
   const label = 'Shut down when idle';
   const idleTip = 'Shut Camp down once no agent is working';
   const [tip, setTip] = useState(idleTip);
-  if (state) return null;
+  const wrapUp = useCampWrapUp();
+  if (state || wrapUp) return null;
   return (
     <button
       className="cth-titlebar-nodrag cth-tip"

@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
 
 const { planTierMigration, needsTierMigration, resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
+// An agy slug carries the effort, so two efforts of one model are one entry.
+const { sameEntry } = loadTs('src/shared/modelEntry.ts');
 
 const c = (model) => ({ provider: 'claude', model });
 const agy = (model) => ({ provider: 'antigravity', model });
@@ -41,12 +43,11 @@ test('a config with no modelTiers needs the migration; one with them does not', 
 test('the live fleet migrates to one list per tier, ordered by how agents ranked each model', () => {
   const { tiers } = planTierMigration(LIVE);
   assert.deepEqual(tiers.strong.map(label), [
-    'claude/claude-opus-5-5', 'antigravity/Gemini 4 Argon (Medium)', 'codex/gpt-6.2-sol',
-    'antigravity/claude-opus-5-5-medium', 'antigravity/claude-opus-5-5-high'
+    'claude/claude-opus-5-5', 'antigravity/Gemini 4 Argon (Medium)', 'antigravity/claude-opus-5-5-high', 'codex/gpt-6.2-sol'
   ]);
   assert.deepEqual(tiers.top.map(label), ['claude/claude-fable-5-2']);
   assert.deepEqual(tiers.medium.map(label), ['claude/claude-sonnet-5-6', 'antigravity/claude-sonnet-5-5-medium']);
-  assert.deepEqual(tiers.light.map(label), ['antigravity/Gemini 3.8 Flash (High)', 'codex/gpt-6-luna', 'antigravity/Gemini 3.8 Flash (Medium)']);
+  assert.deepEqual(tiers.light.map(label), ['antigravity/Gemini 3.8 Flash (Medium)', 'codex/gpt-6-luna']);
 });
 
 test('each agent takes the tier of its ladder\'s first entry; the Boss gets godTier', () => {
@@ -62,7 +63,7 @@ test('no agent loses its working engine: the current engine is on its own normal
   const { tiers, agentTiers, godTier } = planTierMigration(LIVE);
   const check = (id, a, tier) => {
     const walk = resolveAgentWalk({ tiers, agentTier: tier, nowMs: 0 });
-    assert.ok(walk.walk.some((w) => w.entry.provider === a.provider && w.entry.model === a.model), `${id} keeps ${label(a)}`);
+    assert.ok(walk.walk.some((w) => sameEntry(w.entry, a)), `${id} keeps ${label(a)}`);
   };
   for (const a of LIVE.agents) check(a.id, a, agentTiers[a.id]);
   check('god', LIVE.god, godTier);
@@ -70,9 +71,9 @@ test('no agent loses its working engine: the current engine is on its own normal
 
 test('every entry on any old ladder is on exactly one tier list', () => {
   const { tiers } = planTierMigration(LIVE);
-  const all = [...tiers.top, ...tiers.strong, ...tiers.medium, ...tiers.light].map(label);
-  assert.equal(new Set(all).size, all.length);
-  for (const a of [LIVE.god, ...LIVE.agents]) for (const e of a.models) assert.ok(all.includes(label(e)), label(e));
+  const all = [...tiers.top, ...tiers.strong, ...tiers.medium, ...tiers.light];
+  for (const e of all) assert.equal(all.filter((o) => sameEntry(o, e)).length, 1, label(e));
+  for (const a of [LIVE.god, ...LIVE.agents]) for (const e of a.models) assert.ok(all.some((o) => sameEntry(o, e)), label(e));
 });
 
 test('an agent with no ladder takes the tier of its current model, which joins the lists', () => {

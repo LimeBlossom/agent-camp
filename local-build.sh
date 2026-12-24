@@ -58,6 +58,10 @@ JS
   [[ $listed == *'"propose_card"'* && $listed != failed:* ]] ||
     { echo "local-build: the staged propose MCP does not list its tools when run on its own: $listed" >&2; return 2; }
 
+  # The launcher moves only onto a package that has been started once: hidden, sandboxed away from the live Camp.
+  # Exit 77 (not checked, the box too busy) goes back to the build queue, which retries.
+  node tools/camp-start-check.cjs "$swap_work/image.AppImage" "$swap_work/start-check" >&2 || return
+
   image="$install/builds/PokeCamp-$sha.AppImage"
   current="$install/current.AppImage"
   previous=$(realpath -e -- "$current" 2>/dev/null || true)
@@ -84,6 +88,19 @@ JS
     rm -rf -- "$dir" || echo "local-build: could not prune $dir" >&2
   done
 
+  # last-good names the newest package that passed the start check: at this point the one before this install.
+  local -A protected=()
+  local exe last_good
+  last_good=$(realpath -e -- "$install/last-good.AppImage" 2>/dev/null || true)
+  [ -z "$last_good" ] || protected[$last_good]=1
+  # A running Camp's AppImage runtime executes its image file; a removed image cannot be a rollback.
+  for exe in /proc/[0-9]*/exe; do
+    exe=$(readlink -- "$exe" 2>/dev/null) || continue
+    [[ $exe != "$install/builds/"* ]] || protected[$exe]=1
+  done
+  ln -s -- "$image" "$swap_work/last-good.AppImage"
+  mv -Tf -- "$swap_work/last-good.AppImage" "$install/last-good.AppImage"
+
   keep=1
   if [ "$previous" != "$image" ] && [[ $previous == "$install/builds/"* ]]; then
     keep=2
@@ -93,6 +110,7 @@ JS
     name=${file##*/}
     [[ $name =~ ^PokeCamp-[a-f0-9]{40}\.AppImage$ ]] || continue
     [ "$file" != "$image" ] && [ "$file" != "$previous" ] || continue
+    [ -z "${protected[$file]:-}" ] || continue
     if [ "$keep" -lt 3 ]; then
       keep=$((keep + 1))
     else

@@ -2,7 +2,8 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { execFileSync, spawnSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
+const { once } = require('node:events');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -145,6 +146,39 @@ test('uncommitted src/ edits make a stamped build stale again', () => {
   }
 });
 
+function captureWithFakeElectron(script, extraEnv = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-ui-shot-fake-'));
+  try {
+    const app = makeFixtureApp(root);
+    fs.writeFileSync(path.join(app, 'node_modules', '.bin', 'electron'), `#!/bin/sh\n${script}\n`, { mode: 0o755 });
+    const res = spawnSync(process.execPath, [SCRIPT, '--app', app, '--out', path.join(root, 'shots'), '--view', 'main'], {
+      cwd: ROOT,
+      env: { ...screenshotEnv(), ...extraEnv },
+      encoding: 'utf8',
+      timeout: REAL_CAPTURE_TIMEOUT_MS,
+    });
+    return { status: res.status, stderr: res.stderr || '' };
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// The app leaves a standup scan and CLI probes behind; they inherit Electron's output.
+test('a process Electron leaves holding its output does not stall the capture', { skip: process.platform !== 'linux' }, () => {
+  const res = captureWithFakeElectron('sleep 600 &\nexit 0');
+  assert.equal(res.status, 0, res.stderr);
+});
+
+test('a failed capture names the last stage the child passed', () => {
+  const res = captureWithFakeElectron("echo 'ui-screenshot stage: window loaded' >&2\nexit " + FAKE_ELECTRON_EXIT);
+  assert.match(res.stderr, /exited with 3; last stage passed: window loaded/);
+});
+
+test('the capture does not hand the live hive to the test Camp', () => {
+  const res = captureWithFakeElectron('echo "sock=${HIVE_SOCK:-none} agent=${AGENT_ID:-none}" >&2\nexit 3', { HIVE_SOCK: '/live.sock', AGENT_ID: 'live' });
+  assert.match(res.stderr, /sock=none agent=none/);
+});
+
 test('a child the capture leaves running is killed before its temp dir is removed', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-ui-shot-orphan-'));
   try {
@@ -254,8 +288,39 @@ test('scripts/ui-screenshot captures main and settings:Voice PNGs with no DISPLA
   }
 });
 
+// Without the fix the sleeper is never killed, so this limit is what ends the red run.
+const REAP_TEST_TIMEOUT_MS = 30 * 1000;
+// Electron's main process writes its process title over its environment, so /proc/<pid>/environ no longer holds the
+// run marker and only the command line still names the run dir.
+test('the reap kills a process whose command line, not its environment, names the run dir', { skip: process.platform !== 'linux', timeout: REAP_TEST_TIMEOUT_MS }, async (t) => {
+  const run = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-ui-shot-argv-'));
+  const env = { ...process.env };
+  delete env.CAMP_UI_SHOT_RUN;
+  const child = spawn(process.execPath, ['-e', 'process.stdout.write("up"); setInterval(() => {}, 1000)', '--', `--user-data-dir=${path.join(run, 'userData')}`], { env, stdio: ['ignore', 'pipe', 'ignore'] });
+  t.after(() => {
+    child.kill('SIGKILL');
+    fs.rmSync(run, { recursive: true, force: true });
+  });
+  await once(child.stdout, 'data');
+  const exited = once(child, 'exit');
+  reapRunProcesses(run);
+  assert.strictEqual((await exited)[1], 'SIGKILL');
+});
+
 // Card lo3leb: the reap's error names only processes it signaled. These drive reapRunProcesses with a scripted process table.
-const { reapRunProcesses } = require(SCRIPT);
+const { reapRunProcesses, APP_RENDERED_JS } = require(SCRIPT);
+
+test('the capture waits for the app, not for the splash or the config placeholder', () => {
+  const html = fs.readFileSync(path.join(ROOT, 'src', 'renderer', 'index.html'), 'utf8');
+  assert.match(html, /<div id="root">\s*<div id="cth-splash">/, 'the shipped page fills #root before React does');
+  const rendered = (splash, screen) => require('node:vm').runInNewContext(APP_RENDERED_JS, {
+    document: { getElementById: (id) => (id === 'cth-splash' ? splash : { firstElementChild: splash || screen }) },
+  });
+  const splash = { children: ['mark', 'title', 'hint'] };
+  assert.equal(rendered(splash, null), false, 'splash still up');
+  assert.equal(rendered(null, { children: [] }), false, 'App draws one empty div until its config loads');
+  assert.equal(rendered(null, { children: ['title bar'] }), true, 'the app is on screen');
+});
 
 function fakeIo(scans, { timeoutMs = 100 } = {}) {
   let t = 0;
@@ -320,4 +385,54 @@ test('child mode under Electron reaches runElectronChild', { skip: fs.existsSync
   }
   assert.ok(output.includes(`Cannot find module '${expected}'`), `expected the child to try loading ${expected}; output:\n${output}`);
   assert.match(output, /at runElectronChild /);
+});
+
+// Child mode against a stand-in Electron whose clock jumps CLOCK_STEP_MS on every read, so a
+// startup that is slow by the clock costs no real time. The window arrives late and the app renders later.
+const CLOCK_STEP_MS = 20000;
+const SLOW_STARTUP_PRELOAD = `
+const Module = require('node:module');
+let now = 0;
+Date.now = () => (now += ${CLOCK_STEP_MS});
+let polls = 0;
+class BrowserWindow {
+  constructor() {
+    this.webContents = {
+      isLoading: () => false,
+      executeJavaScript: async (js) => (js.includes('cth-splash') ? ++polls > 2 : undefined),
+      capturePage: async () => ({ toPNG: () => Buffer.from('png') }),
+    };
+  }
+  isDestroyed() { return false; }
+}
+const app = { whenReady: async () => {}, exit: (code) => process.exit(code) };
+const origLoad = Module._load;
+Module._load = function (request, ...rest) {
+  return request === 'electron' ? { app, BrowserWindow } : origLoad.call(this, request, ...rest);
+};
+`;
+
+test('a window and a render that arrive late are still captured: --timeout is the only limit', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ui-shot-slow-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const preload = path.join(root, 'preload.cjs');
+  fs.writeFileSync(preload, SLOW_STARTUP_PRELOAD);
+  fs.mkdirSync(path.join(root, 'out', 'main'), { recursive: true });
+  fs.writeFileSync(
+    path.join(root, 'out', 'main', 'index.js'),
+    "const { BrowserWindow } = require('electron');\nsetImmediate(() => new BrowserWindow());\n"
+  );
+  const outDir = path.join(root, 'shots');
+  fs.mkdirSync(outDir);
+  const res = spawnSync(process.execPath, ['-r', preload, SCRIPT], {
+    env: {
+      ...screenshotEnv(),
+      CAMP_UI_SHOT_CHILD: '1',
+      CAMP_UI_SHOT_OPTS: JSON.stringify({ appRoot: root, outDir, views: ['main'], waitMs: 1 }),
+    },
+    encoding: 'utf8',
+    timeout: REAL_CAPTURE_TIMEOUT_MS,
+  });
+  assert.equal(res.status, 0, res.stderr);
+  assert.match(res.stderr, /stage: app rendered/);
 });

@@ -173,38 +173,38 @@ test('every hook installer routes through the launcher — none left on bare nod
   }
 });
 
-test('every Codex session launches at medium whatever the user config or an agent option says', async (t) => {
+test('every Codex session launches at the Camp effort (default high) whatever the user config or an agent option says', async (t) => {
   const { home, harness } = isolatedHomes(t);
   fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
   const globalPath = path.join(home, '.codex/config.toml');
-  const inherited = 'model_reasoning_effort = "high"\n[projects."/project"]\ntrust_level = "trusted"\n';
+  const inherited = 'model_reasoning_effort = "low"\n[projects."/project"]\ntrust_level = "trusted"\n';
   fs.writeFileSync(globalPath, inherited);
   const hive = new HiveManager(() => harness);
   hive.ensureHive();
   const dir = path.join(harness, 'hive/agents/a1');
   const workerHome = hive.installCodexHooks(dir, 'a1');
   const read = () => fs.readFileSync(path.join(workerHome, 'config.toml'), 'utf8');
-  assert.match(read(), /^model_reasoning_effort = "medium"$/m);
+  assert.match(read(), /^model_reasoning_effort = "high"$/m);
   assert.equal((read().match(/^model_reasoning_effort\s*=/gm) || []).length, 1);
   assert.equal(fs.readFileSync(globalPath, 'utf8'), inherited, 'the user config is never edited');
   hive.trustOwnCodexHooks = async () => {};
-  const injection = await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'codex', cwd: home }, { effort: 'xhigh' });
-  assert.ok(injection.args.includes('model_reasoning_effort="medium"'), 'an effort option cannot raise Codex');
-  assert.match(read(), /^model_reasoning_effort = "medium"$/m);
+  const injection = await hive.ensureAgent({ id: 'a1', name: 'A', provider: 'codex', cwd: home }, {});
+  assert.ok(injection.args.includes('model_reasoning_effort="high"'), 'the launch arg carries the Camp effort');
+  assert.match(read(), /^model_reasoning_effort = "high"$/m);
 });
 
-test('every Claude session writes effortLevel medium into its settings, the Boss on a hard card included', async (t) => {
+test('every Claude session writes the Camp effort into its settings, the Boss on a hard card included', async (t) => {
   const home = tmpHome();
   t.after(() => rmTree(home));
   const hive = new HiveManager(() => home);
   for (const [id, isGod] of [['a1', false], ['god', true]]) {
-    await hive.ensureAgent({ id, name: id, provider: 'claude', cwd: home, ...(isGod ? { isGod: true } : {}) }, { effort: 'xhigh', difficulty: 'hard' });
+    await hive.ensureAgent({ id, name: id, provider: 'claude', cwd: home, ...(isGod ? { isGod: true } : {}) }, { difficulty: 'hard' });
     const settings = JSON.parse(fs.readFileSync(path.join(home, 'hive/agents', id, 'settings.json'), 'utf8'));
-    assert.equal(settings.effortLevel, 'medium', id);
+    assert.equal(settings.effortLevel, 'high', id);
   }
 });
 
-test('Codex never inherits a user config effort above medium', (t) => {
+test('Codex never inherits a user config effort over the Camp setting', (t) => {
   const { home, harness } = isolatedHomes(t);
   fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
   fs.writeFileSync(path.join(home, '.codex/config.toml'), 'model_reasoning_effort = "xhigh"\n');
@@ -212,7 +212,7 @@ test('Codex never inherits a user config effort above medium', (t) => {
   hive.ensureHive();
   const workerHome = hive.installCodexHooks(path.join(harness, 'hive/agents/a1'), 'a1');
   const text = fs.readFileSync(path.join(workerHome, 'config.toml'), 'utf8');
-  assert.match(text, /^model_reasoning_effort = "medium"$/m);
+  assert.match(text, /^model_reasoning_effort = "high"$/m);
   assert.equal((text.match(/^model_reasoning_effort\s*=/gm) || []).length, 1);
 });
 

@@ -24,6 +24,8 @@ export function agyProbeEngineDown(error: string | null | undefined): boolean {
 
 export interface FirstTurnFacts {
   sessionAtMs: number;
+  /** When the CLI reached SessionStart; a slow start's window runs from there, not from the spawn. */
+  readyAtMs?: number;
   /** Last model output (token growth) for the agent; at or before sessionAtMs means none in this session. */
   activityAt: number;
   nowMs: number;
@@ -46,13 +48,13 @@ export class FirstTurnWatch {
   check(agentId: string, f: FirstTurnFacts): 'answered' | 'failed' | null {
     if (this.settled(agentId, f.sessionAtMs)) return null;
     if (f.activityAt > f.sessionAtMs) { this.judged.set(agentId, f.sessionAtMs); return 'answered'; }
-    if (f.nowMs - f.sessionAtMs < (f.windowMs ?? FIRST_TURN_MS)) return null;
+    if (f.nowMs - Math.max(f.sessionAtMs, f.readyAtMs ?? 0) < (f.windowMs ?? FIRST_TURN_MS)) return null;
     this.judged.set(agentId, f.sessionAtMs);
     return !f.isBoss && f.pending && !f.switchPending && !f.quotaBlocked ? 'failed' : null;
   }
 }
 
-/** Engine holds: per worker for ENGINE_FAILURE_HOLD_MS after a failed session, and for every agent while the latest
+/** Engine holds: per worker for the `engineHoldMs` timing after a failed session, and for every agent while the latest
  *  agy probe says the CLI is down. Logs one engine-unavailable row per engine per outage. */
 interface Breaker { until: number; failures: number; trialAgent?: string; trialUntil?: number }
 /** What survives a Camp restart: the breakers, so a relaunch does not send workers back onto a silent engine. */
@@ -63,9 +65,12 @@ export class EngineOutages {
   /** Per engine, across workers: closed only by an answer from a session on that engine. */
   private breakers = new Map<string, Breaker>();
   private probeDown: string | null = null;
+  /** `agent|engine` -> when a silent first turn that was let off (the engine was answering others) stops counting. */
+  private letOff = new Map<string, number>();
   /** Engines with an outage logged and not yet ended by an answer or a passing probe. */
   private open = new Set<string>();
-  constructor(private deps: { log: (row: Record<string, unknown>) => void; persist?: EngineOutageStore }) {
+  /** `usableEngines`: the engines a worker could be started on now, engine holds aside. */
+  constructor(private deps: { log: (row: Record<string, unknown>) => void; persist?: EngineOutageStore; usableEngines?: (agentId: string, nowMs: number) => readonly string[]; holdMs?: () => number }) {
   }
   private hydrated = false;
   /** Read the saved breakers on first use: the hive root is not known when Camp builds this. */
@@ -88,12 +93,22 @@ export class EngineOutages {
     this.open.add(engine);
     this.deps.log({ kind: 'engine-unavailable', engine, reason, ...(agentId ? { agentId } : {}) });
   }
-  workerFailed(agentId: string, engine: string, reason: string, nowMs: number): void {
+  /** `answering`: another session on `engine` answered while this one was silent, so the fault is this start's and
+   *  the worker keeps the engine. `once`: only the first time in a hold length, for a caller that would otherwise
+   *  restart the same worker for ever. agy holds regardless. */
+  workerFailed(agentId: string, engine: string, reason: string, nowMs: number, opts: { answering?: boolean; once?: boolean } = {}): void {
     this.hydrate();
+    const holdMs = this.deps.holdMs?.() ?? ENGINE_FAILURE_HOLD_MS;
+    const key = `${agentId}|${engine}`;
+    if (opts.answering && !isAgy(engine) && !(opts.once && (this.letOff.get(key) ?? 0) > nowMs)) {
+      if (opts.once) this.letOff.set(key, nowMs + holdMs);
+      this.deps.log({ kind: 'engine-hold-skipped', engine, agentId, reason });
+      return;
+    }
     const engines = isAgy(engine) ? [...AGY_ENGINES] : [engine];
     const m = this.holds.get(agentId) ?? new Map<string, number>();
     for (const e of engines) {
-      m.set(e, nowMs + ENGINE_FAILURE_HOLD_MS);
+      m.set(e, nowMs + holdMs);
       if (isAgy(e)) {
         const prev = this.breakers.get(e);
         // Workers that fail together inside one cooldown share it; only a failure past the cooldown (a trial) doubles.
@@ -126,12 +141,23 @@ export class EngineOutages {
     }
     if (changed) this.save();
   }
+  /** A worker's own hold steers it to another engine. With none to go to it would only sit out the cooldown, on an
+   *  engine that may be answering everyone else, so then the hold does not apply. */
+  private ownHoldApplies(agentId: string, engine: string, nowMs: number): boolean {
+    const until = this.holds.get(agentId)?.get(engine);
+    if (until === undefined || nowMs >= until) return false;
+    const usable = this.deps.usableEngines?.(agentId, nowMs);
+    if (!usable) return true;
+    return usable.some((e) => e !== engine && nowMs >= (this.holds.get(agentId)?.get(e) ?? 0) && !this.blocksEveryone(agentId, e, nowMs));
+  }
   blocks(agentId: string, engine: string | undefined, nowMs: number): boolean {
     if (!engine) return false;
     this.hydrate();
+    return this.ownHoldApplies(agentId, engine, nowMs) || this.blocksEveryone(agentId, engine, nowMs);
+  }
+  /** The holds shared by all workers: a down agy CLI and an open breaker (whose trial worker alone may pass). */
+  private blocksEveryone(agentId: string, engine: string, nowMs: number): boolean {
     if (this.probeDown && isAgy(engine)) return true;
-    const until = this.holds.get(agentId)?.get(engine);
-    if (until !== undefined && nowMs < until) return true;
     const b = this.breakers.get(engine);
     if (!b) return false;
     if (nowMs < b.until) return true;

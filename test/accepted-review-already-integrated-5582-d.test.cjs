@@ -9,14 +9,13 @@ const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const { CARD, TOKENS, git, floor, seedReviews, addCommit, floorOpen, loopMails, reviewCount, closeReviews, HiveManager, REVIEW_LOOP_LIMIT } = require('../test-support/accepted-review-5582-fixture.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 // Follow-up 5582-2: only an open card (todo, doing, blocked) is closed on an accept; a terminal or unknown status is not.
 
 function closeRows(f) {
   f.hive.flushWritesSync();
-  const file = path.join(f.hive.root(), 'log.jsonl');
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, 'utf8').split('\n').filter((l) => l.includes('review-held-done-closed'));
+  return logText(f.hive).split('\n').filter((l) => l.includes('review-held-done-closed'));
 }
 // Count landPush calls; the closed card must not even try to push.
 function countPush(f) {

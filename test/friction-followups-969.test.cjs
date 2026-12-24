@@ -17,6 +17,7 @@ const cloneGit = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'u
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const filedDigest = require('../test-support/boss-digest.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { FRICTION_FILE, FRICTION_STATE_FILE, FRICTION_DIGEST_COUNT, FRICTION_QUIET_MS, normalizeFrictionReason } = loadTs('src/main/friction.ts');
@@ -138,7 +139,7 @@ test('friction_handled from a non-Boss agent is refused at the tool and at the r
   await r.send(WORKER, 'forged', { to: 'harness', act: 'friction-handled', body: { reason: 'x y', card: 'c' } });
   assert.ok(!fs.existsSync(path.join(r.hive.root(), FRICTION_STATE_FILE)) || !r.state().reasons['x y']?.handled);
   await r.hive.appends.flush();
-  assert.match(fs.readFileSync(path.join(r.hive.root(), 'log.jsonl'), 'utf8'), /friction-handled-refused/);
+  assert.match(logText(r.hive), /friction-handled-refused/);
 });
 
 // ---- 4. exact digest count ----

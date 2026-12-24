@@ -16,6 +16,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { normalizePoolEdit } = loadTs('src/main/taskPatch.ts');
@@ -160,7 +161,7 @@ test('3d: fallback waits for a worker with every required capability before assi
   assert.equal(card('c-video').assignee, 'w4');
   assert.deepEqual(starts, [['w4', 'c-video']]);
   await hive.flushWrites();
-  const log = fs.readFileSync(path.join(hive.root(), 'log.jsonl'), 'utf8').trim().split('\n').map(JSON.parse);
+  const log = logText(hive).trim().split('\n').map(JSON.parse);
   assert.deepEqual(log.filter((row) => row.kind === 'pool-reassign').map(({ id, from, to }) => ({ id, from, to })), [
     { id: 'c-video', from: 'w1', to: 'w4' }
   ]);

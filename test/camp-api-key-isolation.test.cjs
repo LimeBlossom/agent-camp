@@ -21,6 +21,7 @@ const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { backendKeyEnvFor } = loadTs('src/main/backendKeys.ts');
 const { buildPtyEnv } = loadTs('src/main/ptyEnv.ts');
@@ -107,7 +108,7 @@ test('a credits-only agent whose proxy never binds is refused, not routed direct
   await assert.rejects(spawnCrush(hive, true), (e) => e.name === 'CreditsOnlyRouteError' && /Crush Worker/.test(e.message));
   assert.ok(!events.some(([ch]) => ch === 'hive:degraded'), 'not a degraded spawn: no spawn at all');
   await hive.flushWrites();
-  const log = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const log = logText(hive).trim().split('\n').map((l) => JSON.parse(l));
   assert.ok(log.some((e) => e.kind === 'credits-only-refused' && e.agentId === 'crush-1'));
 });
 

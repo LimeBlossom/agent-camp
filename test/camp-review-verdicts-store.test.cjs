@@ -12,6 +12,7 @@ const rmTree = require('../test-support/rm-tree.cjs');
 const { findingIdsForCard, writeReviewVerdicts, reviewVerdictsRequest, REVIEW_VERDICTS_ACT } = loadTs('src/main/reviewVerdicts.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { run, FINDINGS_FILE, VERDICTS_FILE } = require('../tools/merge-review-score.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const NOW = '2026-12-05T12:00:00.000Z';
 const SHA = 'abcdef1234567890';
@@ -237,7 +238,7 @@ test('a Boss done whose verdicts file is unreadable still closes the card and lo
   assert.equal(f.get('c1').status, 'done');
   assert.equal(fs.readFileSync(f.verdictsFile(), 'utf8'), corrupt, 'the unreadable file is not overwritten');
   await f.hive.flushWrites();
-  const log = fs.readFileSync(path.join(f.hiveRoot, 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const log = logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.ok(log.some((e) => e.kind === 'review-verdicts' && e.from === 'god-1' && e.cardId === 'c1' && e.ok === false && /unreadable/.test(e.reason)));
 });
 

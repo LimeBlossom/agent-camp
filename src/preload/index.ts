@@ -12,6 +12,7 @@ import type { AgentModelEntry } from '../shared/modelBalance';
 import type { ModelTiers, Tier } from '../shared/modelTiers';
 import type { AgentMcp } from '../shared/agentMcp';
 import type { LimitWaits } from '../shared/limitHold';
+import type { PoolIdleReport } from '../shared/poolIdle';
 import type { ClaudeLimits } from '../main/claudeLimits';
 export type { ClaudeLimits } from '../main/claudeLimits';
 import type { SnipHotkeyStatus } from '../main/snipHotkey';
@@ -24,6 +25,8 @@ import type { AgyQuota } from '../main/agyQuotaParse';
 export type { AgyQuota } from '../main/agyQuotaParse';
 import type { HireManifest } from '../shared/hire';
 import type { RestartPendingState } from '../main/restartPending';
+import type { CampWrapUp } from '../shared/campWrapUp';
+export type { CampWrapUp } from '../shared/campWrapUp';
 export type { RestartPendingState } from '../main/restartPending';
 export type { HireManifest } from '../shared/hire';
 import type { IntegrationRecord, IntegrationTemplate } from '../shared/integrations';
@@ -42,6 +45,7 @@ import type { HookEvent } from '../shared/hookEvents';
 import type { AgentJob, AgentJobClearResult, AgentJobKillNotice } from '../shared/agentJobsView';
 export type { AgentJob, AgentJobClearResult, AgentJobKillNotice } from '../shared/agentJobsView';
 import type { BossCodexCompactDue } from '../shared/contextPressure';
+import type { EffortLevel } from '../shared/effort';
 export type { HookEvent } from '../shared/hookEvents';
 import type { LocalSkill, CatalogSkill } from '../main/skills';
 export type { LocalSkill, CatalogSkill } from '../main/skills';
@@ -135,6 +139,7 @@ export interface HumanQA {
 
 /** A card on the task kanban, persisted to hive/tasks.json. */
 export interface HiveTask {
+  effort?: EffortLevel;
   /** Which model ran each worker session on this card (harness-recorded). */
   models?: CardModelRun[];
   /** Focused clock time per model (card 2393). */
@@ -274,6 +279,7 @@ export interface HarnessConfig {
   godModel?: string;
   /** Camp-wide model tiers (shared/modelTiers.ts), edited in Settings > AI Engines. */
   modelTiers?: ModelTiers;
+  effort?: EffortLevel;
   /** The Boss's camp tier; unset reads as the tier holding its current engine. */
   godTier?: Tier;
   /** The Boss's persisted pin. */
@@ -847,6 +853,13 @@ const api = {
     ipcRenderer.on('hive:limitWaits', listener);
     return () => ipcRenderer.removeListener('hive:limitWaits', listener);
   },
+  /** Why each idle pool worker is idle, and the headline while cards wait. */
+  hivePoolIdle: (): Promise<PoolIdleReport> => ipcRenderer.invoke('hive:poolIdle'),
+  onHivePoolIdle: (cb: (report: PoolIdleReport) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, payload: PoolIdleReport) => cb(payload);
+    ipcRenderer.on('hive:poolIdle', listener);
+    return () => ipcRenderer.removeListener('hive:poolIdle', listener);
+  },
   /** Main wrote a handoff and wants the agent moved off its spent provider; answer with
    *  hiveLimitSwitch, then sleep and wake the agent (the Boss: respawn it). */
   onHiveLimitSwitchDue: (cb: (e: { agentId: string; isGod: boolean }) => void): (() => void) => {
@@ -1180,6 +1193,12 @@ const api = {
     const listener = (_e: IpcRendererEvent, on: boolean) => cb(on);
     ipcRenderer.on('hive:mergeOnly', listener);
     return () => ipcRenderer.removeListener('hive:mergeOnly', listener);
+  },
+  campWrapUp: (): Promise<CampWrapUp | null> => ipcRenderer.invoke('hive:campWrapUp'),
+  onCampWrapUp: (cb: (state: CampWrapUp | null) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, state: CampWrapUp | null) => cb(state);
+    ipcRenderer.on('hive:campWrapUp', listener);
+    return () => ipcRenderer.removeListener('hive:campWrapUp', listener);
   },
   onRestartPending: (cb: (state: RestartPendingState | null) => void): (() => void) => {
     const listener = (_e: IpcRendererEvent, state: RestartPendingState | null) => cb(state);
@@ -1576,6 +1595,13 @@ const api = {
   clearAgentPin: (agentId: string): Promise<boolean> => ipcRenderer.invoke('engine:clearPin', agentId),
   /** Pin the agent to one model entry the way the phone does: it switches now or at the next quiet moment. */
   pinAgentModel: (agentId: string, entry: { provider: string; model?: string }): Promise<{ ok: boolean; error?: string; noop?: boolean; restartFailed?: boolean }> => ipcRenderer.invoke('engine:pinModel', agentId, entry),
+  /** The pick waiting for the agent's quiet point (null: none); the stored pin changes only once it applies. */
+  queuedPick: (agentId: string): Promise<{ provider: AgentProvider; model?: string } | null> => ipcRenderer.invoke('engine:queuedPick', agentId),
+  onQueuedPickChanged: (cb: (agentId: string) => void): (() => void) => {
+    const listener = (_e: unknown, agentId: string) => cb(agentId);
+    ipcRenderer.on('engine:queuedPickChanged', listener);
+    return () => ipcRenderer.removeListener('engine:queuedPickChanged', listener);
+  },
   /** Put back the pin a failed Engine Apply replaced (null: no pin). Skips the switch-choices check. */
   restoreAgentPin: (agentId: string, entry: { provider: string; model?: string } | null): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('engine:restorePin', agentId, entry),
     /** Fresh-start pick over the agent's camp tier walk (main engine:chooseForAgent); null for a bad request. */

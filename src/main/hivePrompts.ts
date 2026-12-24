@@ -360,6 +360,14 @@ export function sessionCard(this: HiveManager, agentId: string): (NudgeCard & Wa
   return sessionCards(agentId, this.ledgerTasks() as Array<NudgeCard & WakeTask>, this.inbox(agentId))[0];
 }
 
+/** The card a launch in progress is for: the model pick's card until the start prompt consumes it, then the
+ *  card that prompt named. A card filed or moved in front meanwhile is not this launch's. */
+export function launchCard(this: HiveManager, agentId: string): (NudgeCard & WakeTask) | undefined {
+  const id = this.pickedCards.get(agentId) ?? this.sessionCardIds.get(agentId);
+  const open = sessionCards(agentId, this.ledgerTasks() as Array<NudgeCard & WakeTask>, this.inbox(agentId));
+  return open.find((c) => c.id === id) ?? open[0];
+}
+
 /** Drop an ended session's card state, so the maps hold live sessions only (card 2312).
  *  Called where a PTY or agent-sdk session ends, and by archive and dormancy. */
 export function forgetSession(this: HiveManager, agentId: string): void {

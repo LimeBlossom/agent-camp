@@ -4,6 +4,7 @@ import { ASK_KINDS, RESULT_LABELS } from '../shared/resultsFeed';
 import { WORK_KINDS } from '../shared/workKind';
 import { DIFFICULTIES } from '../shared/difficulty';
 import { CARD_NEEDS } from '../shared/cardNeeds';
+import { EFFORT_LEVELS } from '../shared/effort';
 
 export const YES_NO = 'yes_no';
 
@@ -77,7 +78,7 @@ export const STEPS_SCHEMA = {
   type: ['array', 'null'],
   items: {
     type: 'object',
-    properties: { title: { type: 'string' }, kind: { type: 'string', enum: [...WORK_KINDS] }, difficulty: { type: 'string', enum: [...DIFFICULTIES] } },
+    properties: { title: { type: 'string' }, kind: { type: 'string', enum: [...WORK_KINDS] }, difficulty: { type: 'string', enum: [...DIFFICULTIES] }, effort: { type: 'string', enum: [...EFFORT_LEVELS], description: 'Effort for this step\'s sessions; empty follows the card, then the setting' } },
     required: ['title', 'kind'],
     additionalProperties: false
   },

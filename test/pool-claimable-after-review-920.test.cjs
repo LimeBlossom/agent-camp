@@ -11,6 +11,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { stageCampSuite } = require('../test-support/camp-merge-suite.cjs');
 const { TARGET, PRUNED_HEAD, git, gitRunner, campRepo } = require('../test-support/passed-review-5567.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { poolWorkError } = loadTs('src/shared/poolCard.ts');
@@ -48,9 +49,7 @@ async function openHive(home, f, gitDep) {
 function views(home, hive) {
   const get = (id) => hive.tasks().tasks.find((c) => c.id === id);
   const logs = (kind) => {
-    const p = path.join(home, 'hive', 'log.jsonl');
-    if (!fs.existsSync(p)) return [];
-    return fs.readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } }).filter((r) => r.kind === kind);
+    return logText(hive).split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } }).filter((r) => r.kind === kind);
   };
   return { get, logs };
 }

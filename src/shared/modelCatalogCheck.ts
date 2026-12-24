@@ -3,6 +3,7 @@
  *  describing a model is a data edit. Retirement is per provider: a Cursor slug that
  *  looks like a retired Codex one is Cursor's own. */
 import catalog from './modelCatalog.json';
+import { EFFORT_LEVELS, type EffortLevel } from './effort';
 
 interface Speciality { strengths: string; weaknesses?: string; source: string }
 interface CatalogData {
@@ -57,23 +58,26 @@ export function isCatalogModel(provider: string, model: string): boolean {
   return catalogRow(provider, model) !== undefined;
 }
 
-/** agy carries the effort in the slug, and every Camp agent runs at medium (Lime, 2026-12-08):
- *  a slug at another effort moves to the same model's medium slug when the catalog has one. */
-function atMediumEffort(provider: string, model: string): string {
+/** agy carries the effort in the slug: the same model's slug at `level`, or at the highest level
+ *  below it that the catalog has. Applied at launch, so the saved tiers keep their own slug. A
+ *  model with no effort suffix or no such row is unchanged. */
+export function atEffort(provider: string, model: string, level: EffortLevel): string {
   if (provider !== 'antigravity') return model;
   const p = parts(model);
-  if (!p.effort || p.effort === 'medium') return model;
-  const slug = `${p.family}-medium${p.oneM ? ONE_M : ''}`;
-  const row = catalogRow(provider, slug);
-  return row === undefined ? model : p.label ? row : slug;
+  if (!p.effort) return model;
+  for (let i = EFFORT_LEVELS.indexOf(level); i >= 0; i--) {
+    const slug = `${p.family}-${EFFORT_LEVELS[i]}${p.oneM ? ONE_M : ''}`;
+    const row = catalogRow(provider, slug);
+    if (row !== undefined) return p.label ? row : slug;
+  }
+  return model;
 }
 
 /** A retired model's current successor, keeping its effort, 1M window and form where the
- *  catalog offers them, then moved to medium effort on agy; anything else is returned unchanged. */
+ *  catalog offers them; anything else is returned unchanged. */
 export function migrateModel(provider: string, model: string | undefined): string | undefined {
   if (!model) return model;
-  const successor = migrateRetired(provider, model);
-  return atMediumEffort(provider, successor);
+  return migrateRetired(provider, model);
 }
 
 function migrateRetired(provider: string, model: string): string {

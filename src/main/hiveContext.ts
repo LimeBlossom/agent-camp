@@ -1,6 +1,6 @@
 // HiveManager: worker context, roster, fleet snapshot and migrations.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
-import { CardContextError, type LiveHolder, type PriorAssignee, branchHeldWaitEnds, cardBranch, cardCloneRequest, cloneFolder, ensureCardClone, gitRun, movedTestsReady, rescuedCardId } from './cardClone';
+import { CardContextError, type LiveHolder, type PriorAssignee, branchHeldWaitEnds, cardBranch, cardCloneRequest, cloneFolder, ensureCardClone, gitRun, movedTestsReady, queuedRunsFor, rescuedCardId } from './cardClone';
 import { type CardResult, RESULT_LABELS, type ResultLabel, isCardResult, isResultLabel } from '../shared/resultsFeed';
 import { HIVE_SCRATCH_NAME } from './strayFiles';
 import { type KindLayer, agentNames, kindLayer, readContextManifest, skillNames } from './contextPack';
@@ -632,7 +632,7 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
       throw new CardContextError(`Cannot start ${meta.name} on card ${id}: its pool launch could not be recorded.`);
     }
     // The agent cannot start until the cause is dealt with, so every refusal is mailed (once).
-    const refuse = (error: string, dirty?: { path: string; count: number; deadHolder?: boolean; files?: string[]; holder?: string; branch?: string; head?: string }, hold?: boolean, busy?: { holder: string; path: string; branch: string }): never => {
+    const refuse = (error: string, dirty?: { path: string; count: number; deadHolder?: boolean; files?: string[]; holder?: string; branch?: string; head?: string; keep?: boolean }, hold?: boolean, busy?: { holder: string; path: string; branch: string }): never => {
       const why = error.replace(/\.$/, '');
       if (hold) this.cloneHolds.set(meta.id, id);
       // A dirty prior-holder worktree is a typed wait on the card, so the pool skips it until something changes.
@@ -642,7 +642,7 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
       if (busy && card.assignment === 'pool' && !card.branchHeldWait) this.patchTask(id, { branchHeldWait: { ...busy, since: new Date().toISOString() } });
       this.lastCloneRefusal.set(meta.id, { card: id, error: why, kind: dirty ? 'dirty' : busy ? 'live' : 'held', at: new Date().toISOString() });
       this.appendLog({ kind: 'card-clone-failed', agentId: meta.id, card: id, error: why });
-      const sig = dirty ? `${dirty.path}|${dirty.count}` : why;
+      const sig = dirty ? `${dirty.path}|${dirty.count}|${why}` : why;
       const key = `${meta.id}|${id}`;
       if (this.spawnRefusalSeen.get(key) !== sig) {
         this.spawnRefusalSeen.set(key, sig);
@@ -655,7 +655,7 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
           });
         } else {
           this.send(dirty
-          ? { to: 'god', act: 'inform', bossKind: 'cannot-start-card', subject: `${meta.name} cannot start card ${id}: uncommitted work in ${dirty.path}`, body: `${why}. ${dirty.path} holds ${dirty.count} uncommitted files; commit or clear them, then the spawn can go ahead.` }
+          ? { to: 'god', act: 'inform', bossKind: 'cannot-start-card', subject: `${meta.name} cannot start card ${id}: uncommitted work in ${dirty.path}`, body: `${why}. ${dirty.path} holds ${dirty.count} uncommitted files; ${dirty.keep ? `commit or clear them, or record patch_card id=${id} dirtyWorktreeResolution="keep" to start ${meta.name} without them.` : 'commit or clear them, then the spawn can go ahead.'}` }
           : { to: 'god', act: 'inform', bossKind: 'cannot-start-card', subject: `${meta.name} cannot start card ${id}`, body: `${why}.${hold ? ` A retry cannot fix this, so automatic wakes wait; once it is fixed, wake ${meta.name}.` : ''}` });
         }
       }
@@ -748,14 +748,16 @@ export async function liftDirtyWaits(this: HiveManager): Promise<void> {
 
 
 
-/** Ends every branch-held wait whose holder has left the branch's worktree, is no longer live, or is at rest on another card; the pool pass calls it before it plans a claim. */
+/** Ends every branch-held wait that branchHeldWaitEnds says is over; the pool pass calls it before it plans a claim. */
 export async function liftBranchHeldWaits(this: HiveManager): Promise<void> {
   for (const card of (this.tasks() as { tasks?: HiveTask[] }).tasks ?? []) {
     const w = card.branchHeldWait;
     if (!w || card.status === 'done') continue;
     const head = await gitRun(w.path, ['rev-parse', '--abbrev-ref', 'HEAD']);
     const live = this.liveHolder(w.holder);
-    if (branchHeldWaitEnds({ checkedOut: head.out?.trim() ?? null, live }, w.branch, String(card.id))) this.patchTask(card.id, { branchHeldWait: undefined });
+    const root = this.root();
+    const queuedUnity = root ? queuedRunsFor(root)(w.holder, w.path) : 0;
+    if (branchHeldWaitEnds({ checkedOut: head.out?.trim() ?? null, live, queuedUnity }, w.branch, String(card.id))) this.patchTask(card.id, { branchHeldWait: undefined });
   }
 }
 

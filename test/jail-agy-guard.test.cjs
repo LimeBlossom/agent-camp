@@ -10,6 +10,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { agyGuardDeny } = loadTs('src/main/agyGuard.ts');
 
@@ -59,8 +60,7 @@ async function floor(t) {
   const reason = (r) => r && r.hookSpecificOutput && r.hookSpecificOutput.permissionDecisionReason;
   const log = async () => {
     await hive.flushWrites();
-    const f = path.join(home, 'hive', 'log.jsonl');
-    return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    return logText(hive).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   };
   return { fire, decision, reason, log };
 }

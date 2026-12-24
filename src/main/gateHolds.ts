@@ -20,10 +20,18 @@ export interface GateHold {
   headKey?: string;
   /** The branch ref when the hold was made; the hold ends early once the ref moves off it. */
   headRef?: string;
+  /** The test files that ran past the time limit, when they are all that kept the gate from judging (card 693). */
+  timeouts?: string[];
+  /** Retries put off because the machine was busy, since the last suite run. */
+  busyWaits?: number;
+  /** A timeout hold that spent its attempts: the Boss was told, and it waits for a new done file or a moved branch. */
+  parked?: true;
+  /** The done file's mtime when it was parked, so the same file sent again is a new try. */
+  parkedMtimeMs?: number;
 }
 
 /** A could-not-verify result kept for one repo|target|head: sibling outbox files at that head share it. */
-export interface HeadHold { runs: number; retryAt: number; reason: string; branch?: string; capLogged?: boolean; onTarget?: boolean }
+export interface HeadHold { runs: number; retryAt: number; reason: string; branch?: string; capLogged?: boolean; onTarget?: boolean; timeouts?: string[] }
 
 /** Wait between gate-side failures of one done. */
 export const GATE_HOLD_RETRY_MS = 5 * 60_000;
@@ -31,6 +39,8 @@ export const GATE_HOLD_RETRY_MS = 5 * 60_000;
 export const GATE_HOLD_MAX_ATTEMPTS = 4;
 /** Target-run failures one done may wait through: enough for a flaky target to come back, bounded so a target that never verifies still ends the hold. */
 export const GATE_HOLD_MAX_TARGET_ATTEMPTS = 12;
+/** Retries of one timeout hold a busy machine may put off before the suite runs anyway: half an hour at GATE_HOLD_RETRY_MS. */
+export const GATE_HOLD_MAX_BUSY_WAITS = 6;
 
 /** Done-file path to hold. Persisted by the caller so a Camp restart keeps the holds. */
 export class GateHoldTable {
@@ -53,9 +63,9 @@ export class GateHoldTable {
   fileSnapshot(): Record<string, unknown> { return { ...this.snapshot(), ...(this.heads.size ? { __heads: Object.fromEntries(this.heads) } : {}) }; }
 
   /** One more suite run at this head could not verify; the row keeps the run count and the shared retry time. */
-  failHead(key: string, branch: string, reason: string, now: number, onTarget = false): HeadHold {
+  failHead(key: string, branch: string, reason: string, now: number, onTarget = false, timeouts?: string[]): HeadHold {
     const prior = this.heads.get(key);
-    const row: HeadHold = { runs: (prior?.runs ?? 0) + (onTarget ? 0 : 1), retryAt: now + GATE_HOLD_RETRY_MS, reason, branch, ...(onTarget ? { onTarget } : {}) };
+    const row: HeadHold = { runs: (prior?.runs ?? 0) + (onTarget ? 0 : 1), retryAt: now + GATE_HOLD_RETRY_MS, reason, branch, ...(onTarget ? { onTarget } : {}), ...(timeouts ? { timeouts } : {}) };
     this.heads.set(key, row);
     return row;
   }
@@ -71,7 +81,7 @@ export class GateHoldTable {
   paths(): string[] { return [...this.rows.keys()]; }
 
   /** A gate-side failure: held for the next retry, or dropped once the cap is spent. */
-  fail(path: string, { onTarget, ...info }: { cardId?: string; branch: string; reason: string; headKey?: string; headRef?: string; onTarget?: boolean }, now: number, retryAt?: number): 'held' | 'dropped' {
+  fail(path: string, { onTarget, ...info }: { cardId?: string; branch: string; reason: string; headKey?: string; headRef?: string; onTarget?: boolean; timeouts?: string[] }, now: number, retryAt?: number): 'held' | 'dropped' {
     const prior = this.rows.get(path);
     const attempts = (prior?.attempts ?? 0) + (onTarget ? 0 : 1);
     const targetAttempts = (prior?.targetAttempts ?? 0) + (onTarget ? 1 : 0);
@@ -83,10 +93,30 @@ export class GateHoldTable {
     return 'held';
   }
 
+  /** A timeout hold that spent its attempts. True when no other done file of the head is parked yet, so the Boss is told once per head. */
+  park(path: string, info: { cardId?: string; branch: string; reason: string; headKey?: string; headRef?: string; timeouts: string[] }, now: number, parkedMtimeMs?: number): boolean {
+    const first = !info.headKey || ![...this.rows.values()].some((row) => row.parked && row.path !== path && row.headKey === info.headKey);
+    this.rows.set(path, { path, ...info, state: 'held', attempts: GATE_HOLD_MAX_ATTEMPTS, since: new Date(now).toISOString(), retryAt: now, parked: true, ...(parkedMtimeMs === undefined ? {} : { parkedMtimeMs }) });
+    return first;
+  }
+
+  /** Puts a due timeout hold off once more because the machine is busy; false once that bound is spent. */
+  waitBusy(path: string, now: number): boolean {
+    const row = this.rows.get(path);
+    if (!row?.timeouts || row.state !== 'held' || now < row.retryAt || (row.busyWaits ?? 0) >= GATE_HOLD_MAX_BUSY_WAITS) return false;
+    row.busyWaits = (row.busyWaits ?? 0) + 1;
+    row.retryAt = now + GATE_HOLD_RETRY_MS;
+    return true;
+  }
+
+  /** Whether a held done still stands for this head. With none left, a done sent again for a spent timeout head is a new try. */
+  headInUse(headKey: string): boolean { return [...this.rows.values()].some((row) => row.headKey === headKey); }
+
   /** True while the done must stay out of routing; the first call after retryAt marks it retried and lets it through. */
   waits(path: string, now: number): boolean {
     const row = this.rows.get(path);
     if (!row) return false;
+    if (row.parked) return true;
     if (row.state === 'retried' || now >= row.retryAt) { row.state = 'retried'; return false; }
     return true;
   }

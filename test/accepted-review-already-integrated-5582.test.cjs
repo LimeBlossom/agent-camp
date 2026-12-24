@@ -63,7 +63,7 @@ test('a fresh Hive read from the ledger closes the card and opens no review (exi
 test('an alreadyMerged result without a head does not close a card holding an accept', async (t) => {
   const f = await floor(t);
   const msg = f.hive.normalize({ to: 'boss', act: 'done', subject: `${CARD} done`, cardId: CARD, body: `Branch bulbasaur/${CARD} @ ${f.tip}.` }, 'bulbasaur');
-  f.hive.presetFfResult = { result: { ok: false, skipped: true, repo: f.repo, branch: `bulbasaur/${CARD}`, target: 'lime/local', reason: 'already on lime/local', cardId: CARD, alreadyMerged: true } };
+  f.hive.presetFfResult = { result: { kind: 'skipped', ok: false, skipped: true, repo: f.repo, branch: `bulbasaur/${CARD}`, target: 'lime/local', reason: 'already on lime/local', cardId: CARD, alreadyMerged: true } };
   f.hive.autoFfMergeOnDone('bulbasaur', msg, undefined, false);
   assert.notEqual(f.card().status, 'done', JSON.stringify(f.card()));
 });
@@ -121,7 +121,7 @@ for (const [kind, extra] of Object.entries(KINDS)) {
   test('a ' + kind + ' merge result with a held accept does not close the card', async (t) => {
     const f = await floor(t);
     const msg = f.hive.normalize({ to: 'boss', act: 'done', subject: CARD + ' done', cardId: CARD, body: 'Branch bulbasaur/' + CARD + ' @ ' + f.tip + '.' }, 'bulbasaur');
-    f.hive.presetFfResult = { result: { skipped: false, repo: f.repo, branch: 'bulbasaur/' + CARD, target: 'lime/local', cardId: CARD, head: f.tip, ...extra } };
+    f.hive.presetFfResult = { result: { kind: 'declined', gate: 1, cause: 'merge', repo: f.repo, branch: 'bulbasaur/' + CARD, target: 'lime/local', cardId: CARD, head: f.tip, ...extra } };
     f.hive.autoFfMergeOnDone('bulbasaur', msg, undefined, false);
     assert.notEqual(f.card().status, 'done', JSON.stringify(f.card()));
   });

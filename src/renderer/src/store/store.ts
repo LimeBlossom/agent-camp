@@ -328,6 +328,12 @@ interface State {
    *  on switch). OfficeFloor depends on this and rebuilds the scene on change. */
   officeTheme: ThemeId;
   setOfficeTheme: (theme: ThemeId) => void;
+  /** Counts theme packs loaded after the first render, so subscribers re-read the registry. */
+  themeRevision: number;
+  themePacksChanged: () => void;
+  /** A theme pack config names that would not load, until Lime dismisses the notice. */
+  themePackProblem: ThemeId | null;
+  setThemePackProblem: (id: ThemeId | null) => void;
   /** Mirror of config.webhookTriggers — the inbound HTTP endpoints. Webhooks are
    *  editable from BOTH Settings → Connections and the Triggers tab, so neither
    *  surface keeps its own copy: both render off this list and both call the
@@ -1000,6 +1006,10 @@ export const useStore = create<State>((set, get) => ({
   setHasGroqKey: (has) => set({ hasGroqKey: has }),
   officeTheme: 'office',
   setOfficeTheme: (theme) => set({ officeTheme: theme }),
+  themeRevision: 0,
+  themePacksChanged: () => set((s) => ({ themeRevision: s.themeRevision + 1 })),
+  themePackProblem: null,
+  setThemePackProblem: (id) => set({ themePackProblem: id }),
   webhookTriggers: [],
   setWebhookTriggers: (list) => set({ webhookTriggers: list }),
   // A copy, not the shared DEFAULT_ORG_TRIGGER instance — main takes the same

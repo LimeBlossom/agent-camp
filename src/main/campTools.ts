@@ -45,6 +45,8 @@ import { UNITY_HOLD_FILE } from './unityBroker';
 import { hiveScratchRoot } from './workspacePaths';
 import { projectEntry, projectNames } from './projects';
 import { readProjectFocus, validateProjectFocus, writeProjectFocus } from './projectFocus';
+import { checkSetEffort, SET_EFFORT_ACT } from '../shared/setEffort';
+import { createBody } from './campCreateBody';
 import { workedByLine, type CardModelRun } from '../shared/cardModels';
 import { ASK_KINDS, RESULT_LABELS, isResultLabel, questionShapedResult } from '../shared/resultsFeed';
 import { isCardNeeds } from '../shared/cardNeeds';
@@ -455,6 +457,8 @@ export interface CreateCardOptions {
   lane?: unknown;
   approvalRequired?: unknown;
   bugFix?: unknown;
+  effort?: unknown;
+  effortReason?: unknown;
   harm?: unknown; harmEvidence?: unknown;
   /** Proposal file the card comes from: the card gains its origin; never shelves it (an old backlog proposal is refused). */
   fromProposal?: string;
@@ -485,22 +489,6 @@ function createAsk(opts: CreateCardOptions): { error?: string; ask?: { q: string
   return bad ? { error: bad } : { ask: { q, answers: opts.answers } };
 }
 
-
-function createBody(c: { id?: string; title: string; description?: string; project?: string; priority?: string; assignee?: string; difficulty?: string; kind?: string; kindReason?: string; fence?: unknown; needs?: unknown; steps?: unknown; tests?: unknown; lane?: unknown; harm?: unknown; harmEvidence?: unknown; dependsOn?: string[] }): Record<string, unknown> {
-  const body: Record<string, unknown> = {};
-  for (const k of ['id', 'title', 'description', 'project', 'priority', 'assignee', 'difficulty', 'kind', 'kindReason'] as const) {
-    const v = c[k];
-    if (typeof v === 'string' && v.trim()) body[k] = v.trim();
-  }
-  if (Array.isArray(c.dependsOn)) body.dependsOn = c.dependsOn;
-  if (isFence(c.fence)) body.fence = c.fence.map((g) => g.trim());
-  if (isCardNeeds(c.needs)) body.needs = c.needs;
-  if (Array.isArray(c.steps)) body.steps = c.steps;
-  if (typeof c.tests === 'boolean') body.tests = c.tests;
-  if (c.lane === 'small') body.lane = c.lane;
-  for (const k of ['harm', 'harmEvidence'] as const) if (c[k] !== undefined) body[k] = c[k];
-  return body;
-}
 
 const hiveJson = (hiveRoot: string | undefined, file: string): Record<string, unknown> | null => {
   const root = hiveRoot || process.env.HIVE_ROOT || '';
@@ -1178,9 +1166,18 @@ export function floorSummary(opts: FloorOptions): FloorResult {
 }
 
 /** Boss-only: write or clear `<hive>/project-focus.json`; main's pool pass reads it. */
-export function setFocus(opts: { hiveRoot: string; agentId: string; args: Record<string, unknown> }): { ok: boolean; error?: string; focus?: string | null } {
+export function setFocus(opts: { hiveRoot: string; agentId: string; args: Record<string, unknown>; outboxDir: string }): { ok: boolean; error?: string; focus?: string | null; effortQueued?: string } {
   const boss = readJsonFile(path.join(opts.hiveRoot, 'registry.json'))?.godId;
   if (typeof boss !== 'string' || opts.agentId !== boss) return { ok: false, error: 'set_focus is for the Boss only' };
+  if (opts.args.effort !== undefined || opts.args.effortQuote !== undefined) {
+    const effort = checkSetEffort(opts.args);
+    if (!effort.ok) return effort;
+    // An effort-only call leaves the focus as it is.
+    const focus = opts.args.project === undefined ? { ok: true } : setFocus({ ...opts, args: { project: opts.args.project } });
+    if (!focus.ok) return focus;
+    const effortQueued = writeOutbox(opts.outboxDir, 'set-effort', { to: 'harness', act: SET_EFFORT_ACT, body: { effort: effort.effort, effortQuote: effort.quote } });
+    return { ...focus, ok: true, effortQueued };
+  }
   const check = validateProjectFocus(opts.args.project, getValidProjects(opts.hiveRoot));
   if (!check.ok) return check;
   writeProjectFocus(opts.hiveRoot, check.project, opts.agentId);
@@ -1697,6 +1694,8 @@ export function handleCampMcpCall(
           lane: args.lane,
           approvalRequired: args.approvalRequired,
           bugFix: args.bugFix,
+          effort: args.effort,
+          effortReason: args.effortReason,
           harm: args.harm, harmEvidence: args.harmEvidence,
           status: str(args.status),
           questionMd: str(args.question_md),
@@ -1838,7 +1837,7 @@ export function handleCampMcpCall(
       case 'unity_hold':
         return reply(setUnityHold({ hiveRoot: context.hiveRoot, agentId: context.agentId, args }));
       case 'set_focus':
-        return reply(setFocus({ hiveRoot: context.hiveRoot, agentId: context.agentId, args }));
+        return reply(setFocus({ hiveRoot: context.hiveRoot, agentId: context.agentId, args, outboxDir }));
       case 'answer_ask': {
         const r = writeAskAnswer(context.hiveRoot, { cardId: args.card_id, answer: args.answer }, context.agentId, new Date(), args.recorded === true ? BOSS_RECORDED_VIA : BOSS_CHAT_VIA);
         return r.ok

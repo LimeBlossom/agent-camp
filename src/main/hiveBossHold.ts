@@ -3,16 +3,92 @@
 import { type BossHoldCause, classifyBossHold, openBossHolds, bossHoldsSection as holdsSectionText } from '../shared/bossHold';
 import * as fs from 'node:fs';
 import { copyAndEmbedImages } from './campTools';
-import { mergeAskOwed, approvalAskBody, approvalReviewMedia, askNeedsMedia, noReviewImageInstruction, approvalSourceOf, rebaseInstruction } from './bossHoldRouting';
+import { mergeAskOwed, approvalAskBody, approvalReviewMedia, approvalWorkerLine, askNeedsMedia, noReviewImageInstruction, approvalSourceOf, rebaseInstruction } from './bossHoldRouting';
 import { hasOpenAsk } from '../shared/openAsk';
 import { declaresNetHigher } from './harnessFfMerge';
 import { cardAuthor, cardOwner } from '../shared/settleHandoff';
 import { planTaskMessage } from './taskPatch';
 import { cardNeedsVisualVerdict, hasValidVisualPass, noVisualVerdictInstruction } from './visualVerdict';
+import { isLeftoverMergeAsk, isMergeAskText, retireAsk } from './limeFailedAsk';
+import { isBacklogged } from '../shared/backlog';
+import { isCardBlocked } from './autoUnblockDependents';
 import type { HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
 
 export interface BossHoldRoute { reason: string; source?: Record<string, unknown> }
+
+interface AskRefusal { why: 'no-visual-verdict' | 'no-review-image'; note: string; reason?: string }
+
+/** The media a merge ask on `card` must show, or why today's rules refuse to post it. Posting and the Camp-start recheck share it. */
+function mergeAskMedia(hive: HiveManager, card: HiveTask, raw: Record<string, unknown>, action: ReturnType<typeof approvalSourceOf>): { images: string[]; videos: string[] } | { refusal: AskRefusal } {
+  let judgedImage: string | undefined;
+  // Card 650: visual cards require a valid Snivy PASS at the current resolved branch head before asking Lime.
+  if (cardNeedsVisualVerdict(raw, action)) {
+    const tip = hive.syncVisualVerdictHead(card, action);
+    const fresh = ((hive.ledgerBatch?.tasks ?? hive.readLedger() ?? []) as HiveTask[]).find((t) => !!t && t.id === card.id) ?? card;
+    const pass = hasValidVisualPass(fresh as unknown as Record<string, unknown>, tip);
+    if (!pass.ok) return { refusal: { why: 'no-visual-verdict', note: noVisualVerdictInstruction(card.id, tip, pass.reason), reason: pass.reason } };
+    judgedImage = pass.verdict.imagePath;
+  }
+  if (!askNeedsMedia(raw) && !judgedImage) return { images: [], videos: [] };
+  const media = approvalReviewMedia(raw as never, hive.root() ?? '', (p) => fs.existsSync(p));
+  const images = judgedImage ? [judgedImage, ...media.images.filter((p) => p !== judgedImage)] : media.images;
+  // A visual or bug-fix ask with nothing to look at is refused: the worker adds review images, then sends done again.
+  return images.length || media.videos.length ? { images, videos: media.videos } : { refusal: { why: 'no-review-image', note: noReviewImageInstruction(card.id) } };
+}
+
+/** Puts the instruction on the card and hands it back to its worker; an unowned card only gets the note, once. */
+function returnRefused(hive: HiveManager, cardId: string, note: string): boolean {
+  const ledger = (hive.ledgerBatch?.tasks ?? hive.readLedger() ?? []) as HiveTask[];
+  const card = ledger.find((t) => !!t && t.id === cardId);
+  if (!card) return false;
+  if (cardOwner(card)) return hive.cardMove(cardId, note, { bossTriage: undefined });
+  // Re-refused with the instruction already on the card: do not stack the same note again.
+  const noted = JSON.stringify((card as { notes?: unknown }).notes ?? '').includes(JSON.stringify(note).slice(1, -1));
+  if (noted) return hive.patchTask(cardId, { review: undefined, bossTriage: undefined });
+  const np = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now: new Date().toISOString(), body: { id: cardId, notesAppend: note } });
+  return np.ok && np.kind === 'patch' && hive.patchTask(cardId, { ...(np.patch as Partial<Omit<HiveTask, 'id'>>), review: undefined, bossTriage: undefined });
+}
+
+/** Card 596, at Camp start: withdraws every open merge ask the harness wrote that today's posting rules would refuse, or
+ *  whose card is already back with its worker. Asks Lime answered or the Boss wrote are never touched. Returns the card ids. */
+export function recheckOpenMergeAsks(this: HiveManager): string[] {
+  const out: string[] = [];
+  for (const { id } of (this.readLedger() ?? []) as HiveTask[]) {
+    const read = (): HiveTask | undefined => ((this.readLedger() ?? []) as HiveTask[]).find((t) => t?.id === id);
+    const card = read();
+    if (!card || card.status === 'done' || isBacklogged(card)) continue;
+    for (const ask of (card.humanQA ?? []).filter((e) => !e.a && !e.dismissedAt && e.askedBy === 'harness' && isMergeAskText(e.q))) {
+      try {
+        const leftover = isLeftoverMergeAsk(card, ask);
+        let refusal: { why: string; note: string; reason?: string } | undefined;
+        if (leftover) refusal = { why: 'leftover', note: `${id}: the open merge ask was withdrawn because this card was already sent back. Fix what the send-back names, then send your done again.` };
+        else {
+          // The ask itself is not evidence that the card had an earlier image ask; the media it embeds does count as shown.
+          const raw = { ...card, humanQA: (card.humanQA ?? []).filter((e) => e !== ask), brief: `${card.brief ?? ''}\n${ask.q}` } as unknown as Record<string, unknown>;
+          const media = mergeAskMedia(this, card, raw, card.approveAction?.q === ask.q ? card.approveAction : approvalSourceOf(raw));
+          if ('refusal' in media) refusal = media.refusal;
+        }
+        if (!refusal) continue;
+        // A leftover ask's card already has its instructions; only one still blocked on the ask has to move.
+        const stays = leftover && (card.status !== 'blocked' || isCardBlocked(card, (this.readLedger() ?? []) as HiveTask[]));
+        if (!stays && !returnRefused(this, id, refusal.note) && !this.requeuePoolCard(id, refusal.note, { approveAction: undefined })) continue;
+        const after = read();
+        if (!after) continue;
+        const humanQA = retireAsk(after, ask.q, new Date().toISOString(), 'Withdrawn at Camp start: the posting rules refuse this ask.');
+        const patch: Partial<HiveTask> = {
+          ...(humanQA ? { humanQA } : {}),
+          ...(after.approveAction?.q === ask.q ? { approveAction: undefined } : {}),
+          ...((after.review as { by?: unknown } | undefined)?.by === 'lime' ? { review: undefined } : {})
+        };
+        if (Object.keys(patch).length) this.patchTask(id, patch as Partial<Omit<HiveTask, 'id'>>);
+        this.appendLog({ kind: 'merge-ask-withdrawn', id, why: refusal.why, ...(refusal.reason ? { reason: refusal.reason } : {}) });
+        out.push(id);
+      } catch (e) { console.error(`[merge-ask-recheck] ${id} failed:`, e); }
+    }
+  }
+  return out;
+}
 
 /** Sends one held card where it can be acted on. True when routed (the caller skips the Boss hold and mail); false leaves the hold to the caller. */
 export function routeBossHold(this: HiveManager, cardId: string, cause: BossHoldCause, o: BossHoldRoute): boolean {
@@ -31,57 +107,27 @@ export function routeBossHold(this: HiveManager, cardId: string, cause: BossHold
     const action = approvalSourceOf(raw, o.source);
     let images: string[] = [];
     let videos: string[] = [];
-    let judgedImage: string | undefined;
-    // Card 650: visual cards require a valid Snivy PASS at the current resolved branch head before asking Lime.
-    if (cardNeedsVisualVerdict(raw, action)) {
-      const tip = this.syncVisualVerdictHead(card, action);
-      const fresh = ((this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[]).find((t) => !!t && t.id === cardId) ?? card;
-      const pass = hasValidVisualPass(fresh as unknown as Record<string, unknown>, tip);
-      if (!pass.ok) {
-        const note = noVisualVerdictInstruction(cardId, tip, pass.reason);
-        const noted = JSON.stringify((fresh as { notes?: unknown }).notes ?? '').includes(JSON.stringify(note).slice(1, -1));
-        if (cardOwner(fresh)) { if (!this.cardMove(cardId, note, { bossTriage: undefined })) return false; }
-        else if (noted) { if (!this.patchTask(cardId, { review: undefined, bossTriage: undefined })) return false; }
-        else {
-          const np = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now, body: { id: cardId, notesAppend: note } });
-          if (!np.ok || np.kind !== 'patch' || !this.patchTask(cardId, { ...(np.patch as Partial<Omit<HiveTask, 'id'>>), review: undefined, bossTriage: undefined })) return false;
-        }
-        this.appendLog({ kind: 'boss-hold-refused', id: cardId, cause, why: 'no-visual-verdict', reason: pass.reason });
-        return true;
-      }
-      judgedImage = pass.verdict.imagePath;
-    }
-    if (askNeedsMedia(raw) || judgedImage) {
-      const hiveRoot = this.root() ?? '';
-      const media = approvalReviewMedia(raw as never, hiveRoot, (p) => fs.existsSync(p));
-      const allImages = judgedImage ? [judgedImage, ...media.images.filter((p) => p !== judgedImage)] : media.images;
-      let problem = allImages.length || media.videos.length ? '' : noReviewImageInstruction(cardId);
-      if (!problem) {
-        // Same checks ask_lime runs: size, no upscaled capture; the copies land where Lime's views serve media.
-        try {
-          const copied = copyAndEmbedImages({ hiveRoot, agentId: 'harness', questionMd: '', images: allImages, videos: media.videos, refuseUnreadable: true });
-          images = copied.copiedPaths.slice(0, allImages.length);
-          videos = copied.copiedPaths.slice(allImages.length);
-        } catch (e) {
-          problem = `${cardId}: the harness cannot ask Lime to approve the merge: ${(e as Error).message} Fix the image named, then send your done again.`;
-        }
-      }
-      // A visual or bug-fix ask with nothing to look at is refused: the worker adds review images, then sends done again.
-      if (problem) {
-        const note = problem;
-        // Re-refused with the instruction already on the card: do not stack the same note again.
-        const noted = JSON.stringify((card as { notes?: unknown }).notes ?? '').includes(JSON.stringify(note).slice(1, -1));
-        if (cardOwner(card)) { if (!this.cardMove(cardId, note, { bossTriage: undefined })) return false; }
-        else if (noted) { if (!this.patchTask(cardId, { review: undefined, bossTriage: undefined })) return false; }
-        else {
-          const np = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now, body: { id: cardId, notesAppend: note } });
-          if (!np.ok || np.kind !== 'patch' || !this.patchTask(cardId, { ...(np.patch as Partial<Omit<HiveTask, 'id'>>), review: undefined, bossTriage: undefined })) return false;
-        }
-        this.appendLog({ kind: 'boss-hold-refused', id: cardId, cause, why: 'no-review-image' });
-        return true;
+    const media = mergeAskMedia(this, card, raw, action);
+    let refused = 'refusal' in media ? media.refusal : undefined;
+    if (!refused && 'images' in media && (media.images.length || media.videos.length)) {
+      // Same checks ask_lime runs: size, no upscaled capture; the copies land where Lime's views serve media.
+      try {
+        const copied = copyAndEmbedImages({ hiveRoot: this.root() ?? '', agentId: 'harness', questionMd: '', images: media.images, videos: media.videos, refuseUnreadable: true });
+        images = copied.copiedPaths.slice(0, media.images.length);
+        videos = copied.copiedPaths.slice(media.images.length);
+      } catch (e) {
+        refused = { why: 'no-review-image', note: `${cardId}: the harness cannot ask Lime to approve the merge: ${(e as Error).message} Fix the image named, then send your done again.` };
       }
     }
-    const body = approvalAskBody(card, { reason: o.reason, netHigher, action, images, videos });
+    // A refused ask goes back to its worker with the fix; the next done asks again.
+    if (refused) {
+      if (!returnRefused(this, cardId, refused.note)) return false;
+      this.appendLog({ kind: 'boss-hold-refused', id: cardId, cause, why: refused.why, ...(refused.reason ? { reason: refused.reason } : {}) });
+      return true;
+    }
+    const agents = this.registry().agents;
+    const worker = approvalWorkerLine(card, cardOwner(card), (id) => agents[id]?.name ?? id);
+    const body = approvalAskBody(card, { reason: o.reason, netHigher, action, images, videos, worker });
     const plan = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now, body });
     if (!plan.ok || plan.kind !== 'patch') return false;
     if (!this.patchTask(cardId, { ...(plan.patch as Partial<Omit<HiveTask, 'id'>>), review: undefined, bossTriage: undefined, ...(netHigher ? { approvalRequired: true } : {}) })) return false;

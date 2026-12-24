@@ -29,6 +29,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -437,7 +438,7 @@ test('fix 9: the maximum Codex worker core stays under CORE_CAP with every guard
   const parts = f.hive.injectedPromptParts(meta, path.join(f.root, 'agents', meta.id), f.root, true, true);
   const core = buildCore({ rates: f.hive.coreRates(f.root), protocol: parts.stable.split(f.root).join(PRODUCTION_HIVE_ROOT) });
   assert.ok(core.length <= CORE_CAP, `the maximum Codex worker core is ${core.length} chars, cap ${CORE_CAP}`);
-  for (const rule of ['-runTests', '-force-vulkan', 'BWRAP*', '5 min', 'cp -a --reflink=auto', 'result.json', 'MD_UNITY_OUT', 'PlayerPrefs', 'SetCustomRenderingResolution', 'EnterPlaymode', 'RenderTexture', 'ReadPixels']) {
+  for (const rule of ['-runTests', '-force-vulkan', 'BWRAP*', '5 min', 'Never copy a Library', 'result.json', 'MD_UNITY_OUT', 'PlayerPrefs', 'SetCustomRenderingResolution', 'EnterPlaymode', 'RenderTexture', 'ReadPixels']) {
     assert.ok(parts.stable.includes(rule), `the compact Unity instructions retain ${rule}`);
   }
 });
@@ -460,7 +461,7 @@ test('ruling (Lime 12-07, B): two consecutive cards for one agent get their own 
 /* camp-spawn-dirty-worktree-park: leftovers on another card's branch are parked there, not a
  * refusal the harness retries every minute. */
 
-const logOf = (f, kind) => fs.readFileSync(path.join(f.root, 'log.jsonl'), 'utf8').split('\n').filter(Boolean)
+const logOf = (f, kind) => logText(f.hive).split('\n').filter(Boolean)
   .map((l) => JSON.parse(l)).filter((e) => e.kind === kind);
 const spySend = (f) => {
   const sent = [];

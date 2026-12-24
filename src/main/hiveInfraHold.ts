@@ -1,7 +1,7 @@
 // HiveManager: card 5370, an approved merge that failed for an infrastructure cause keeps Lime's approval
 // (approveAction.infraHold) and the scan retries it without asking again, up to the cap in mergeInfraHold.ts.
 import { type ApproveAction, type SettledAttempt, bossExceptionNote, classifyApproveAnswer, patchIds, resolveBranchTip } from './approvedMerge';
-import { type InfraCause, type InfraHold, type InfraHoldKind, CAP_ATTEMPTS, backoffMs, capReached, classifyInfra, errnoCause, recordHold } from './mergeInfraHold';
+import { type InfraCause, type InfraHold, type InfraHoldKind, CAP_ATTEMPTS, REVIEW_RERUN_ATTEMPTS, backoffMs, capReached, classifyInfra, errnoCause, recordHold } from './mergeInfraHold';
 import { resolveHeldDoneCard } from './doneCard';
 import { cardOwner } from '../shared/settleHandoff';
 import { planTaskMessage } from './taskPatch';
@@ -138,6 +138,11 @@ export async function retryInfraHolds(this: HiveManager, now: number = Date.now(
       if (retry.infraHold?.kind === 'tests-pending') {
         retry = { ...retry, infraHold: { ...retry.infraHold, kind: 'exception' } };
         this.patchTask(t.id, { approveAction: retry } as Partial<Omit<HiveTask, 'id'>>);
+      }
+      // Nothing else reruns a stored failed review, so a retry would read it again until the cap and Lime's yes never landed.
+      if (retry.infraHold && retry.infraHold.attempts <= REVIEW_RERUN_ATTEMPTS && this.mergeReviewer?.reviewStatus(retry.repo, retry.head).state === 'failed') {
+        this.holdForMergeReview(t, retry, gated.answer, retry.head);
+        continue;
       }
       this.mergeApprovedCard(t, retry, gated.answer);
     } catch (e) {

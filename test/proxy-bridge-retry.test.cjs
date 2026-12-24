@@ -12,6 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -59,7 +60,7 @@ test('a bind that never succeeds is retried, then surfaced: spawn result, log.js
   assert.ok(degradedEvt, 'renderer told');
   assert.equal(degradedEvt[1].agentId, 'crush-1');
   await hive.flushWrites();
-  const log = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const log = logText(hive).trim().split('\n').map((l) => JSON.parse(l));
   const entry = log.find((e) => e.kind === 'proxy-degraded');
   assert.ok(entry, 'log.jsonl records the degradation');
   assert.equal(entry.agentId, 'crush-1');

@@ -22,6 +22,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -435,7 +436,7 @@ test('HookServer allows routine Boss pushes to projects.json / registeredRepos L
   assert.equal(decision(await fire('bulb-1', 'Bash', { command: `HIVE_GUARD_OVERRIDE="bypass" git -C ${vaultRepo} push` })), 'deny');
 
   await hive.flushWrites();
-  const log = fs.readFileSync(path.join(hiveDir, 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const log = logText(hive).trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(log.filter((e) => e.kind === 'guard-override').length, 0, 'routine Boss pushes must not log guard-override');
   const godDenies = log.filter((e) => e.kind === 'guard-deny' && e.agentId === 'god');
   assert.equal(godDenies.length, 6);

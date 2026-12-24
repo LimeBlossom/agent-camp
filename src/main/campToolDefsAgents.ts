@@ -1,5 +1,6 @@
 /** Camp MCP tool definitions, agents area (send, floor, who, agent lifecycle, focus). Moved from campTools.ts. */
 
+import { EFFORT_LEVELS } from '../shared/effort';
 import { type McpToolDefinition } from './campToolSchemas';
 
 export const SEND_TOOL: McpToolDefinition = {
@@ -93,10 +94,13 @@ export const CLEAR_PIN_TOOL: McpToolDefinition = {
 
 export const SET_FOCUS_TOOL: McpToolDefinition = {
   name: 'set_focus',
-  description: 'Boss only: set or clear the project focus. The pool starts focus-project cards before any other; an idle worker still takes another project\'s card when no focus card fits it, and cards in progress are untouched. Pass project null to clear. Shown in the floor summary.',
+  description: 'Boss only: set or clear the project focus. The pool starts focus-project cards before any other; an idle worker still takes another project\'s card when no focus card fits it, and cards in progress are untouched. Pass project null to clear. Shown in the floor summary. Also changes the effort setting every agent\'s next session runs at (effort plus effortQuote; omit project to leave the focus).',
   inputSchema: {
     type: 'object',
-    properties: { project: { type: ['string', 'null'], description: 'A project name from projects.json, or null for no focus' } },
-    required: ['project']
+    properties: {
+      project: { type: ['string', 'null'], description: 'A project name from projects.json, or null for no focus' },
+      effort: { type: 'string', enum: [...EFFORT_LEVELS], description: 'The effort setting' },
+      effortQuote: { type: 'string', description: 'Exact quote of Lime ordering that effort' }
+    }
   }
 };

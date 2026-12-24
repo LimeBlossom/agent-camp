@@ -35,8 +35,14 @@ test('the detector counts the fixed waits the deflake cards removed', () => {
     "const { setTimeout } = require('node:timers/promises'); await setTimeout(200);",
     'const sleep = (ms) => new Promise((r) => setTimeout(r, ms));',
     'Atomics.wait(view, 0, 0, 250);',
-    'await delay(WATCH_SETTLE_MS);'
+    'await delay(WATCH_SETTLE_MS);',
+    '(python3 -m http.server 8765 >/dev/null 2>&1 &); sleep 1; chrome',
+    'server & sleep 0.5 && curl "$url"'
   ]) assert.ok(countFixedSleeps(line) > 0, line);
+});
+
+test('the detector counts a literal-delay abort timer', () => {
+  for (const line of ['setTimeout(() => ac.abort(), 500);', 'setTimeout(() => { this.ac.abort(); }, 1_000);']) assert.equal(countFixedSleeps(line), 1, line);
 });
 
 test('the detector leaves condition waits, child-process source and comments alone', () => {
@@ -47,6 +53,8 @@ test('the detector leaves condition waits, child-process source and comments alo
     'const run = sleeper(t);',
     "const timer = setTimeout(() => reject(new Error('timed out')), 5000);",
     '// await sleep(300);',
+    'make && sleep 1',
+    'echo ready >&2; sleep 1',
     'function sleep(ms) {'
   ]) assert.equal(countFixedSleeps(line), 0, line);
 });

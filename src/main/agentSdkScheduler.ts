@@ -6,6 +6,7 @@
  * `agentSdkAgents` config list are enrolled; nobody else is ever woken here.
  */
 
+import type { EffortLevel } from '../shared/effort';
 import { createHash } from 'node:crypto';
 import { currentStep, type StepsCard } from '../shared/cardSteps';
 import { dormantWakeReason, START_WORK_LIST_LIMIT, type WakeMessage, type WakeTask } from '../shared/dormantWake';
@@ -23,6 +24,7 @@ interface SdkTask extends WakeTask, StepsCard {
   description?: string;
   brief?: string;
   sendBacks?: number;
+  engine?: string;
 }
 
 type SdkMessage = WakeMessage & { rework?: string; subject?: string };
@@ -133,8 +135,13 @@ function usdOfWake(p?: { priced: Map<string, number> }): number {
 export interface AgentSdkSchedulerDeps {
   /** Agents explicitly enrolled in the engine (config `agentSdkAgents`). */
   enrolled: () => string[];
-  /** Optional per-agent model chosen when the SDK worker was created. */
-  modelOf?: (agentId: string) => string | undefined;
+  /** The model for this wake; `card` is its lead card, absent when only mail woke the agent. */
+  modelOf?: (agentId: string, card?: SdkTask) => string | undefined;
+  /** The effort for this wake, read for the same lead card as the model. */
+  effortOf?: (agentId: string, card?: SdkTask) => EffortLevel;
+  /** Why the wake must wait for the engine set on its lead card, or null when it may start. Asked on every beat, so it
+   *  must not write a pick row. */
+  engineWait?: (agentId: string, card?: SdkTask) => string | null;
   /** True while the agent must not be woken (closing time, a held limit, paused). */
   held?: (agentId: string) => boolean;
   /** The settled spend per worker, persisted by the app; in memory when none is given. */
@@ -236,7 +243,7 @@ export function fleetActivityFor(
   return fleetActivity({ provider, hasUsage: !!usage, usageTs: usage?.ts, sdk: s.isRunning(agentId) ? sdkWakeActivity(s, agentId, now) : undefined, now });
 }
 
-import type { AgentPickRequest } from './agentPick';
+import type { AgentPickRequest, PickCard } from './agentPick';
 import type { AgentModelEntry } from '../shared/modelEntry';
 
 export interface SdkWakeModelDeps {
@@ -247,18 +254,23 @@ export interface SdkWakeModelDeps {
   roster: () => ReadonlyArray<{ id: string; isGod?: boolean; current?: AgentModelEntry }>;
   /** The agent picker, called silently (no boss mail for an ignored pin). */
   choose: (req: AgentPickRequest & { report: false }) => { entry: AgentModelEntry | null };
+  /** For a wake with no card: the card to pick for instead of the agent's next one, when that one waits on its set engine. */
+  cardlessPick?: (agentId: string) => PickCard | undefined;
   /** A failed pick falls back to the configured model; this is told once per agent. */
   onError: (agentId: string, error: unknown) => void;
 }
 
 /** The model a headless wake runs on: the picker's entry for the agent (with the Boss's own tier walk when it is the Boss),
- *  else the configured `agentSdkModels` fallback. Never throws: a failed pick must not fail the wake. */
-export function sdkWakeModelFor(agentId: string, d: SdkWakeModelDeps): string | undefined {
+ *  else the configured `agentSdkModels` fallback. Never throws: a failed pick must not fail the wake.
+ *  A wait for a card's set engine is decided before the wake starts (AgentSdkSchedulerDeps.engineWait), which leaves
+ *  that card out; a wake left with mail alone must not be picked for it either (cardlessPick). */
+export function sdkWakeModelFor(agentId: string, d: SdkWakeModelDeps, card?: PickCard): string | undefined {
   const configured = d.configured(agentId);
   if (d.localOnly(agentId)) return configured;
   try {
     const view = d.roster().find((v) => v.id === agentId);
-    return sdkWakeModel(d.choose({ agentId, isGod: view?.isGod === true, current: view?.current, report: false }).entry, configured);
+    const own = card ?? d.cardlessPick?.(agentId);
+    return sdkWakeModel(d.choose({ agentId, isGod: view?.isGod === true, current: view?.current, report: false, ...(own ? { card: own } : {}) }).entry, configured);
   } catch (e) {
     d.onError(agentId, e);
     return configured;
@@ -286,6 +298,8 @@ export class AgentSdkScheduler {
   private readonly wakeSpans = new Map<string, Array<{ startMs: number; endMs?: number; cards: string[] }>>();
   /** The hold reason last logged for each Boss, so a held Boss logs once per hold (card 1904). */
   private readonly bossHeldReason = new Map<string, string>();
+  /** The reason last logged for each agent's card waiting on its set engine (keyed agent|card), so a wait logs once. */
+  private readonly engineWaitLogged = new Map<string, string>();
   /** How each worker's last wake ended, shown while it is idle. */
   private readonly outcomes = new Map<string, SdkLastWake>();
   private readonly costs: SdkCostTotals;
@@ -419,6 +433,21 @@ export class AgentSdkScheduler {
     return ms;
   }
 
+  /** True while `card` must wait for the engine set on it. A check that throws holds the card too:
+   *  starting could put it on an engine Lime did not choose. */
+  private waitsForCardEngine(agentId: string, card: SdkTask): boolean {
+    let reason: string | null;
+    try { reason = this.deps.engineWait?.(agentId, card) ?? null; }
+    catch (e) { reason = `the card engine check failed: ${e instanceof Error ? e.message : String(e)}`; }
+    const key = `${agentId}|${card.id ?? ''}`;
+    if (!reason) { this.engineWaitLogged.delete(key); return false; }
+    if (this.engineWaitLogged.get(key) !== reason) {
+      this.engineWaitLogged.set(key, reason);
+      this.deps.log({ kind: 'agent-sdk-engine-wait', agentId, ...(card.id ? { card: card.id } : {}), reason });
+    }
+    return true;
+  }
+
   private saveCompleted(agentId: string, scope: string, key: string, work: CompletedWork): void {
     this.completed.set(key, work);
     try {
@@ -507,7 +536,14 @@ export class AgentSdkScheduler {
         const id = String(m.id ?? '?');
         return messageIds.has(id) && !delivered.has(id);
       });
-      const rework = newMail.find(isRework);
+      // A card waiting on its set engine is left out of the wake; the agent's other cards and mail still go.
+      const waits = (card: SdkTask): boolean => {
+        const held = this.waitsForCardEngine(agentId, card);
+        // The engine can come back with no card or mail change, so the wait must not count as an idle beat.
+        if (held) anyTransientSkip = true;
+        return held;
+      };
+      const rework = newMail.find((m) => isRework(m) && !runnable.some((t) => t.id === m.rework && waits(t)));
       const reworkCard = rework && runnable.find((t) => t.id === rework.rework);
       // The first card is the one the start prompt directs the worker to take.
       // Keep other rework targets queued for their own fresh wake.
@@ -518,7 +554,7 @@ export class AgentSdkScheduler {
       const work = runnable.filter((t) => {
         const id = String(t.id ?? '?');
         const unchanged = receipts.get(id) === fingerprints.get(id);
-        return t !== reworkCard && (!unchanged || (retries.has(id) && dueRetry(id)));
+        return t !== reworkCard && (!unchanged || (retries.has(id) && dueRetry(id))) && !waits(t);
       });
       if (reworkCard) work.unshift(reworkCard);
       const retry = work.map((t) => String(t.id ?? '?')).filter((id) => retries.has(id) && receipts.get(id) === fingerprints.get(id));
@@ -565,7 +601,7 @@ export class AgentSdkScheduler {
       d.pane(agentId, toPaneText(`\n── agent-sdk wake: ${pick.kind} ──\n`));
       woken.push((async () => {
         try {
-          const res = await d.wake({ agentId, wake: pick.kind, cwd, prompt: d.prompt(agentId, pick, { tasks: work, messages, retry }), model: d.modelOf?.(agentId), fresh: pick.kind === 'rework', signal: stopper.signal, ...(pick.boss ? { boss: true } : {}), ...(pick.taskIds[0] ? { cardId: pick.taskIds[0] } : {}) });
+          const res = await d.wake({ agentId, wake: pick.kind, cwd, prompt: d.prompt(agentId, pick, { tasks: work, messages, retry }), model: d.modelOf?.(agentId, work[0]), effort: d.effortOf?.(agentId, work[0]), fresh: pick.kind === 'rework', signal: stopper.signal, ...(pick.boss ? { boss: true } : {}), ...(pick.taskIds[0] ? { cardId: pick.taskIds[0] } : {}) });
           if (res.ok) {
             this.failures.delete(agentId);
             this.lastFailure.delete(agentId);

@@ -13,7 +13,7 @@ test('T4b ChillSeekersDemake branch that conflicts with main: nothing merged, a 
   commit(f.repo, 'src/w1-task-a-0.txt', 'main wrote the same file\n');
   const before = f.tip();
   await f.drive();
-  await f.settled(15000);
+  await f.settled();
   assert.equal(f.tip(), before, 'main is untouched');
   assert.ok(!f.isDone(), 'the card is not closed');
   assert.match(await f.rebaseSignal(), /rebase|rebuild on top/i, 'the worker is asked to rebase');

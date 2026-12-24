@@ -67,4 +67,8 @@ test('a Codex worker started after the Boss gets camp_helper and the worker-role
   assert.doesNotMatch(table(config, 'mcp_servers.camp.env'), /CAMP_BOSS_ID/);
   assert.ok(table(config, 'mcp_servers.camp_helper'), 'camp_helper must remain registered for workers');
   assertTomlValue(table(config, 'mcp_servers.camp_helper.env'), 'AGENT_ID', 'worker');
+  // Card 580: connects took up to 21 s under load, against limits of 20 s (Codex) and 30 s (Claude).
+  assert.match(table(config, 'mcp_servers.camp'), /startup_timeout_sec = 120/);
+  assert.match(table(config, 'mcp_servers.camp_helper'), /startup_timeout_sec = 120/);
+  assert.equal(injection.env.MCP_TIMEOUT, '120000');
 });

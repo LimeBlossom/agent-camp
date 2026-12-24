@@ -150,6 +150,32 @@ test('hive-host: pong silent 120s kills and restarts host', async (t) => {
   assert.equal(r.hosts.length, 2, 'a hang goes down the crash path and restarts after the first backoff');
 });
 
+// Hive log 2026-12-23 02:40 and 03:54: the host was killed at 121 s of silence in state D on a starved disk, ending 12 and 10 terminals.
+test('hive-host: a silent host waiting on disk gets the longer limit, then is still killed', async (t) => {
+  const r = await started(t, { waitsOnDisk: () => true });
+  r.state.autoPong = false;
+  await r.clock.advance(300000);
+  assert.equal(r.hosts[0].killed, false, 'a disk wait is not a hang at 2 min');
+  await r.clock.advance(lib().HOST_DISK_HANG_MS - 300000 + 4000);
+  assert.equal(r.hosts[0].killed, true, 'it is killed once the longer limit passes');
+});
+
+test('hive-host: a silent host that rarely waits on disk is killed at the normal limit', async (t) => {
+  let n = 0;
+  const r = await started(t, { waitsOnDisk: () => n++ % 4 === 0 });
+  r.state.autoPong = false;
+  await r.clock.advance(125000);
+  assert.equal(r.hosts[0].killed, true);
+});
+
+test('hive-host: the disk wait is read from the state field, past a process name with brackets', () => {
+  const { waitsOnDisk } = loadTs('src/main/hostHangEvidence.ts');
+  assert.equal(waitsOnDisk(5, () => '5 (camp (host) x) D 1 5'), true);
+  assert.equal(waitsOnDisk(5, () => '5 (D) S 1 5'), false);
+  assert.equal(waitsOnDisk(5, () => { throw new Error('gone'); }), false);
+  assert.equal(waitsOnDisk(undefined), false);
+});
+
 test('hive-host: the hang row names what the host is stuck on and is not posted to the hung host', async (t) => {
   const file = [];
   let sup = null;

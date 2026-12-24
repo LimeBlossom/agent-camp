@@ -217,12 +217,13 @@ const short = (sha: string): string => sha.slice(0, 8);
 const GENERATED_PATHSPEC = ['--', '.', ':(exclude,glob)**/*.dll', ':(exclude,glob)**/*.pdb', ':(exclude,glob)**/*.exe'];
 
 /** Patch ids of the commits in range. Generated binaries are excluded unless withGenerated (the legacy ids older approvals recorded). */
-export function patchIds(repo: string, range: string, withGenerated = false): string[] | null {
+export function patchIds(repo: string, range: string, withGenerated = false, inOrder = false): string[] | null {
   const log = git(repo, ['log', '-p', '--no-color', '--no-merges', '--no-ext-diff', '--format=medium', range, ...(withGenerated ? [] : GENERATED_PATHSPEC)]);
   if (log.status !== 0) return null;
   const ids = git(repo, ['patch-id', '--stable'], log.stdout);
   if (ids.status !== 0) return null;
-  return ids.stdout.split('\n').map((l) => l.split(' ')[0]).filter(Boolean).sort();
+  const found = ids.stdout.split('\n').map((l) => l.split(' ')[0]).filter(Boolean);
+  return inOrder ? found : found.sort();
 }
 
 const shortBranch = (b: string): string => b.replace(/^refs\/heads\//, '');

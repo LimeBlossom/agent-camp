@@ -58,7 +58,7 @@ test('a Core run whose test host was killed is no verdict, though its TRX has gr
 });
 
 test('the reference regen runs every command it starts in an agent scope', () => {
-  assert.match(fs.readFileSync(path.join(SRC, 'mainServices.ts'), 'utf8'), /run: execRunner\(inAgentScope\)/);
+  assert.match(fs.readFileSync(path.join(SRC, 'mainServices.ts'), 'utf8'), /run: execRunner\(\(file, args\) => inAgentScope\(file, args, \w+\)\)/);
 });
 
 test('no main-process code starts dotnet outside a scope', () => {
@@ -66,7 +66,7 @@ test('no main-process code starts dotnet outside a scope', () => {
   for (const name of fs.readdirSync(SRC, { recursive: true })) {
     if (!name.endsWith('.ts')) continue;
     for (const m of fs.readFileSync(path.join(SRC, name), 'utf8').matchAll(/(\w+)\(\s*['"`]dotnet\b/g)) {
-      if (!['inAgentScope', 'inJobScope', 'findOnPath'].includes(m[1].replace(/^.*\./, ''))) bare.push(`${name}: ${m[0]}`);
+      if (!['inAgentScope', 'inGateScope', 'inJobScope', 'findOnPath'].includes(m[1].replace(/^.*\./, ''))) bare.push(`${name}: ${m[0]}`);
     }
   }
   assert.deepEqual(bare, []);

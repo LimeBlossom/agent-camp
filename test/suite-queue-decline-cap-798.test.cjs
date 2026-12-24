@@ -13,6 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const types = loadTs('src/main/hiveTypes.ts');
@@ -41,7 +42,7 @@ function floor(t, tasks, tips = {}) {
   const queue = (branch, cardId, agentId) => hive.queueCampSuite(
     { repo: home, target: 'lime/local', branch, worktree: home, base: '1', candidate: '2' },
     () => true, () => order.push(branch), undefined, cardId ? { cardId, ...(agentId ? { agentId } : {}) } : undefined);
-  const rows = () => fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const rows = () => logText(hive).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   const card = (id) => JSON.parse(fs.readFileSync(ledger, 'utf8')).tasks.find((c) => c.id === id);
   const setCard = (id, patch) => {
     const all = JSON.parse(fs.readFileSync(ledger, 'utf8'));

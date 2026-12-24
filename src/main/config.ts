@@ -7,6 +7,7 @@ import { setTimingsConfigReader, type TimingsConfig } from './timings';
 import { invalidateAgentTimeZone, setAgentTimeZoneReader } from './agentTime';
 import { app } from './electronBridge';
 import { watchFiles } from './watchFiles';
+import { mainCheckoutOf } from './worktreeCloseout';
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve as resolvePath, sep } from 'node:path';
 import { homedir } from 'node:os';
@@ -27,6 +28,8 @@ import type { ModelTiers, Tier } from '../shared/modelTiers';
 import { migrateModelCommand, migrateModelList } from '../shared/modelMigration';
 import { isCatalogModel, migrateModel } from '../shared/modelCatalogCheck';
 import { LOCAL_MODEL } from '../shared/localModel';
+import type { EffortLevel } from '../shared/effort';
+import { setEffortReader, setEffortWriter } from './effortSetting';
 import {
   DEFAULT_CONTEXT_TRIGGER,
   DEFAULT_ORG_TRIGGER,
@@ -304,6 +307,11 @@ export interface HarnessConfig {
   mergeOnly?: boolean;
   /** Where Unity Hub installs editors, for the Unity broker. Unset = ~/Unity/Hub/Editor. */
   unityEditorRoot?: string;
+  /** Folder for the Unity Library snapshots that checkouts share, best on a fast drive. Unset, or missing on disk =
+   *  md-shared-library under the scratch root. */
+  unitySharedLibraryRoot?: string;
+  /** Days before a shared Library snapshot is retaken; 0 turns sharing off. Unset or a bad value = 7. */
+  unitySharedLibraryRefreshDays?: number;
   /** Agent Unity runs at once. Unset = 3. All Unity instances on the machine, Lime's editor included, stay at 3
    *  (Unity Editor terms 2.8), so two agent runs start while his editor is open. */
   unityMaxConcurrent?: number;
@@ -318,6 +326,9 @@ export interface HarnessConfig {
   /** Seconds a Unity slot freed by a merge-gate run is kept from agents for the gate's next request; 0 disables.
    *  Unset or not a whole number of 0 or more = 30. */
   unityGateHoldSec?: number;
+  /** CPU weight of the merge gate's WWR Core lane scope in agents.slice; worker scopes have 100. Unset or not a whole
+   *  number from 1 to 10000 = 500. */
+  gateCpuWeight?: number;
   /** WWR repo paths the merge gate never reads: a target move that changes only these keeps a finished green run.
    *  A trailing slash names a folder. Unset = GT_SUITE_INERT_PATHS_DEFAULT; an entry the gate reads is refused. */
   gtSuiteInertPaths?: string[];
@@ -336,6 +347,44 @@ export interface HarnessConfig {
   unityHistoryMinRuns?: number;
   /** Successful runs of a kind the history limit looks back over. Unset or not a positive whole number = 20. */
   unityHistoryWindow?: number;
+  /** GB at which unity.slice, which all Unity runs share, is throttled, and its hard limit; each run's scope carries the
+   *  same bound. Unset = 12 and 14; high not below max, or either not above 0, gives both defaults. */
+  unitySliceMemoryHighGb?: number;
+  unitySliceMemoryMaxGb?: number;
+  /** Swap unity.slice may use, GB. Unset or negative = 4. */
+  unitySliceSwapMaxGb?: number;
+  /** CPU and IO weight of unity.slice (agents.slice has 50). Unset or not a whole number from 1 to 10000 = 25. */
+  unitySliceWeight?: number;
+  /** GB a run is expected to hold when its kind (game and executeMethod) has no history: most runs, then player builds
+   *  and lightmap bakes. Unset or not above 0 = 5 and 11. */
+  unityExpectedGbDefault?: number;
+  unityExpectedGbHeavy?: number;
+  /** Recent runs of a kind whose largest peak is its expected memory. Unset or not a positive whole number = 10. */
+  unityMemoryHistoryRuns?: number;
+  /** Runs that may start ahead of a request waiting for memory before the memory is held for it. Unset or negative = 2. */
+  unityMemoryMaxPasses?: number;
+  /** An agent's Unity request (same project, executeMethod, args, env and code) that failed this many times in a row
+   *  the same way is refused; 0 disables. Unset or not a whole number of 0 or more = 2. */
+  unityRepeatFailureLimit?: number;
+  /** 1-minute load per core at which a failed run is blamed on the machine: failures all above it are not refused;
+   *  0 ignores load. Unset or negative = 4. */
+  unityOverloadLoadPerCore?: number;
+  /** Disk pressure (/proc/pressure/io "some avg10", percent) at which a timed-out or stalled run is blamed on the machine;
+   *  0 ignores the disk. Unset or outside 0 to 100 = 60. */
+  unityOverloadIoPressure?: number;
+  /** Look-capture rounds one card may take for an effect or animation: all captures in one code state are one round.
+   *  0 disables. Unset or not a whole number of 0 or more = 1. */
+  unityCaptureLimit?: number;
+  /** The same for UI captures. Unset = 2. */
+  unityUiCaptureLimit?: number;
+  /** Regexes naming the executeMethods that capture to judge a look. Unset, empty or an invalid regex = UNITY_CAPTURE_METHODS_DEFAULT. */
+  unityCaptureMethods?: string[];
+  /** The ones of those that are UI captures. Unset, empty or an invalid regex = UNITY_UI_CAPTURE_METHODS_DEFAULT. */
+  unityUiCaptureMethods?: string[];
+  /** Repos (the folder holding the git common dir) the capture limit applies to. Unset = ["GravityTactics"]. */
+  unityCaptureLimitProjects?: string[];
+  /** Seconds each git read for the capture limit may take before the run goes unlimited. Unset = 20. */
+  unityCaptureGitTimeoutSec?: number;
   /** Gitignored folders a worker checkout lacks, per repo: origin is the checkout's remote.origin.url, source the main
    *  checkout the folders are read from (read-only), folders paths inside the project. Unset = none. */
   unityGitignoredAssets?: Array<{ origin: string; source: string; folders: string[] }>;
@@ -360,6 +409,9 @@ export interface HarnessConfig {
   /** Camp-wide model tiers (shared/modelTiers.ts), set by Lime in Settings > AI Engines;
    *  the Boss cannot edit them. */
   modelTiers?: ModelTiers;
+  /** Effort every agent's next session launches at unless its card or step says otherwise;
+   *  unset is high (shared/effort.ts). */
+  effort?: EffortLevel;
   /** The Boss's camp tier; unset reads as the tier holding its current engine. */
   godTier?: Tier;
   /** The Boss's persisted pin. */
@@ -940,6 +992,8 @@ function readConfigFromDisk(p: string): HarnessConfig {
 
 setTimingsConfigReader(readConfig);
 setAgentTimeZoneReader(() => readConfig().timeZone);
+setEffortReader(() => readConfigField('effort'));
+setEffortWriter((effort) => { writeConfig({ effort }); });
 
 /** Remove retired model selections on config reads without rewriting history. Boss
  *  recovery candidates and default-model recovery must match their effective provider. */
@@ -1292,11 +1346,22 @@ function trustedCwdForms(cwd: string): string[] {
  *  our read and our rename, dropping the entry; the re-read after each write catches that. */
 const TRUST_WRITE_ATTEMPTS = 3;
 
+/** A linked worktree also gets its main checkout trusted. Claude Code accepts either entry, and the
+ *  main one, written once, is in every later copy of the file, so a running `claude` that writes its
+ *  older copy back after our check cannot bring the prompt back (card 691). Never home or above. */
+function claudeTrustForms(home: string, cwd: string): string[] {
+  const forms = trustedCwdForms(cwd);
+  const main = mainCheckoutOf(cwd);
+  if (!main) return forms;
+  const mainForms = trustedCwdForms(main);
+  return holdsHome(mainForms, trustedCwdForms(resolvePath(home))) ? forms : [...forms, ...mainForms];
+}
+
 /** Trust `cwd` in ~/.claude.json and confirm the entry is on disk. The reason says why not. */
 function ensureClaudeProjectTrust(home: string, cwd: string): { trusted: boolean; reason?: string } {
   const p = join(home, '.claude.json');
   const tmp = `${p}.camp-${process.pid}.tmp`;
-  const forms = trustedCwdForms(cwd);
+  const forms = claudeTrustForms(home, cwd);
   const allTrusted = (c: ClaudeConfig): boolean => forms.every((f) => c.projects?.[f]?.hasTrustDialogAccepted === true);
   const read = (): ClaudeConfig => {
     if (!existsSync(p)) return {};

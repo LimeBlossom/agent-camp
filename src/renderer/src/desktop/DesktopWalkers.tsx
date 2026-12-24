@@ -14,6 +14,7 @@ import { CharacterSprite, type AnimState, type Direction } from '@/scene/office/
 import { ThoughtBubble } from '@/scene/office/ThoughtBubble';
 import { setBubbleStyle } from '@/scene/office/bubbleStyle';
 import { loadBubbleStyle, loadTheme } from '@/scene/office/themeLoader';
+import { getTheme } from '@/scene/office/themeRegistry';
 import { createTickerPauseGate } from '@/scene/office/tickerPause';
 
 /** Stroll speed, in unscaled sprite pixels per second. */
@@ -62,6 +63,8 @@ export function DesktopWalkers({ scale, onShape, onPick }: {
   onPickRef.current = onPick;
   const hostRef = useRef<HTMLDivElement | null>(null);
   const officeTheme = useStore((s) => s.officeTheme);
+  // Changes when the named theme's pack registers late, so the scene rebuilds.
+  const themeConfig = useStore((s) => getTheme(s.officeTheme));
   const gamingMode = useStore((s) => s.gamingMode);
   const pauseGateRef = useRef(createTickerPauseGate());
   useEffect(() => { pauseGateRef.current.setPaused(gamingMode); }, [gamingMode]);
@@ -226,7 +229,7 @@ export function DesktopWalkers({ scale, onShape, onPick }: {
       walkers.clear();
       try { app.destroy(true, { children: true }); } catch { /* init never finished */ }
     };
-  }, [officeTheme, scale]);
+  }, [officeTheme, themeConfig, scale]);
 
   return <div ref={hostRef} style={{ position: 'absolute', inset: 0, overflow: 'hidden', imageRendering: 'pixelated' }} />;
 }

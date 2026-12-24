@@ -86,3 +86,47 @@ test('a long summary is fine when nothing is committed', async (t) => {
   const res = await finishCard({ cardId: CARD, brief: 'b', summary: LONG, uncovered: [] }, r.ctx, fast);
   assert.ok(!res.isError, res.content[0].text);
 });
+
+test('an AI co-author line in commitMessage is left out of the commit, the rest is kept', async (t) => {
+  const r = rig(t, onPc);
+  dirty(r);
+  const msg = 'Add b\n\n- one bullet\n- two bullet\n\nCo-authored-by: Claude <noreply@anthropic.com>';
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 'Add b', paths: ['b.txt'], commitMessage: msg }, r.ctx, fast);
+  assert.ok(!res.isError, res.content[0].text);
+  const body = git(path.join(r.root, 'pc'), 'log', '-1', '--format=%B').stdout;
+  assert.equal(body.trim(), 'Add b\n\n- one bullet\n- two bullet');
+  assert.doesNotMatch(body, /co-authored-by/i);
+});
+
+test('a person co-author line in commitMessage stays in the commit', async (t) => {
+  const r = rig(t, onPc);
+  dirty(r);
+  const msg = 'Add b\n\n- one bullet\n\nCo-authored-by: Jane Doe <jane@example.com>';
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 'Add b', paths: ['b.txt'], commitMessage: msg }, r.ctx, fast);
+  assert.ok(!res.isError, res.content[0].text);
+  const body = git(path.join(r.root, 'pc'), 'log', '-1', '--format=%B').stdout;
+  assert.match(body, /Co-authored-by: Jane Doe <jane@example.com>/);
+});
+
+test('an AI co-author line on top does not leave a blank title that slips past the length check', async (t) => {
+  const r = rig(t, onPc);
+  dirty(r);
+  const commitMessage = 'Co-Authored-By: Claude <noreply@anthropic.com>\n\n' + LONG;
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's', commitMessage, paths: ['b.txt'] }, r.ctx, fast);
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /commit title is 71 characters/);
+  assert.equal(lastSubject(r), 'pc');
+});
+
+for (const field of ['commitMessage', 'summary']) {
+  test(`a ${field} that is only an AI co-author line is refused by name, before any write`, async (t) => {
+    const r = rig(t, onPc);
+    dirty(r);
+    const args = { cardId: CARD, brief: 'b', summary: 's', paths: ['b.txt'], [field]: 'Co-Authored-By: Claude <noreply@anthropic.com>' };
+    const res = await finishCard(args, r.ctx, fast);
+    assert.equal(res.isError, true);
+    assert.match(res.content[0].text, new RegExp(field + ' holds only an AI co-author line'));
+    assert.equal(r.seen.length, 0);
+    assert.equal(lastSubject(r), 'pc');
+  });
+}

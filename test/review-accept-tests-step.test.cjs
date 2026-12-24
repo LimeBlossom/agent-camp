@@ -11,6 +11,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -63,8 +64,7 @@ async function setup(t, { typed, checkpoint } = {}) {
   const get = (id) => (hive.readLedger() ?? []).find((x) => x.id === id);
   const log = () => {
     hive.flushWritesSync();
-    const f = path.join(home, 'hive', 'log.jsonl');
-    return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    return logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   };
   const accept = () => hive.reviewAccept(get(ID), get(RC), { card: ID, head: typed ? head : undefined, verdict: 'accept', coverage: [{ step: 1, evidence: 'test/x.test.cjs' }, { step: 2, evidence: 'test/x.test.cjs' }] }, 'sprig');
   const replayed = () => fs.existsSync(path.join(outbox, 'review-accepted-' + ID + '.json'));

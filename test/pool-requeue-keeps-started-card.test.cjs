@@ -25,6 +25,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -69,8 +70,7 @@ async function setupFloor(t, status = 'todo') {
 
 async function poolRequeues(hive) {
   await hive.flushWrites();
-  const file = path.join(hive.root(), 'log.jsonl');
-  const log = fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const log = logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   return log.filter((e) => e.kind === 'pool-requeue').map((e) => e.id);
 }
 

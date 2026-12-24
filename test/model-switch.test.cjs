@@ -44,6 +44,16 @@ test('a quiet live agent is switched at once: persisted, restarted, in flight', 
   assert.equal(sw.status('worker'), null);
 });
 
+test('a restart marked now does not wait for a busy session to go quiet, but still respects Camp closing', async () => {
+  const busy = rig({ quiet: false });
+  assert.equal((await busy.sw.freshRestart('worker', 'x')).state, 'pending');
+  assert.equal((await busy.sw.freshRestart('worker', 'camp tools missing', { now: true })).state, 'switching');
+  assert.equal(busy.s.restarts.length, 1);
+  const closing = rig({ closing: true });
+  assert.equal((await closing.sw.freshRestart('worker', 'camp tools missing', { now: true })).state, 'pending');
+  assert.equal(closing.s.restarts.length, 0);
+});
+
 test('a timed-out checkpoint restart drops its retry and one-shot pin', async () => {
   const { s, sw } = rig();
   assert.equal((await sw.freshRestart('worker', 'checkpoint')).state, 'switching');

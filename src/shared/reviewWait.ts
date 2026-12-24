@@ -12,13 +12,14 @@ export const STRANDED_SEE = 'task-20261214052744-858';
 
 export type WaitReason =
   | { kind: 'merge-suite'; lane: 'camp' | 'gt'; pos: number; of: number }
+  | { kind: 'merge-review' }
   | { kind: 'reviewer'; agent: string; reviewCard: string }
   | { kind: 'boss-review' }
   | { kind: 'merge-approval' }
   | { kind: 'stranded'; why: string; see: string };
 
 export type WaitKind = WaitReason['kind'];
-export const WAIT_KINDS: readonly WaitKind[] = ['merge-suite', 'reviewer', 'boss-review', 'merge-approval', 'stranded'];
+export const WAIT_KINDS: readonly WaitKind[] = ['merge-suite', 'merge-review', 'reviewer', 'boss-review', 'merge-approval', 'stranded'];
 
 type Card = {
   id?: string; status?: string; verifying?: unknown; approveAction?: unknown; approvalRequired?: unknown; bossTriage?: unknown;
@@ -111,7 +112,8 @@ export function reviewWait(card: Card, ledger: readonly Card[], queue: readonly 
     return stranded('stale reviewer stamp: its review card is closed or missing');
   }
   if (r?.stage === 'no-reviewer') return stranded('no reviewer seat to take the review');
-  if (r?.stage === 'merge-review') return stranded('accepted, not queued for the merge suite');
+  // Before its accept a card is in the merge review that opens its review card; after it, only the queue is left.
+  if (r?.stage === 'merge-review') return card.reviewPassed ? stranded('accepted, not queued for the merge suite') : { kind: 'merge-review' };
   if (r?.by === 'lime') return stranded('Lime stamp without an open ask');
   if (r) return { kind: 'boss-review' };
   return { kind: 'merge-approval' };
@@ -121,6 +123,7 @@ export function reviewWait(card: Card, ledger: readonly Card[], queue: readonly 
 export function waitReasonLine(r: WaitReason): string {
   switch (r.kind) {
     case 'merge-suite': return `Merge suite (${r.lane}): ${r.pos} of ${r.of}`;
+    case 'merge-review': return 'Merge review running, before the queue';
     case 'reviewer': return `Reviewer ${r.agent} on ${r.reviewCard}`;
     case 'boss-review': return 'Boss review';
     case 'merge-approval': return 'Merge approval (Lime)';
@@ -209,5 +212,5 @@ export function reviewWaitView(tasks: readonly Card[], queue: readonly Job[], in
 
 /** Short labels for the Review column header chips. */
 export const WAIT_KIND_LABEL: Record<WaitKind, string> = {
-  'merge-suite': 'suite', reviewer: 'reviewer', 'boss-review': 'Boss', 'merge-approval': 'approval', stranded: 'stranded',
+  'merge-suite': 'suite', 'merge-review': 'review', reviewer: 'reviewer', 'boss-review': 'Boss', 'merge-approval': 'approval', stranded: 'stranded',
 };

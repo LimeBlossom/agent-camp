@@ -31,7 +31,7 @@ function fakeReviewer(status) {
   };
 }
 
-async function floor(t) {
+async function floor(t, card = {}) {
   const repos = { tip: () => repos.cur, cur: TIP, commit: () => { repos.cur = FIXED; } };
   const git = fakeGitRunner([
     [/^rev-parse/, () => repos.cur + '\n'],
@@ -46,8 +46,8 @@ async function floor(t) {
   hive.setFfMergeDeps({ repos: { GT: '/floor/no-gt', HoHo: '/floor/no-hoho' }, git });
   hive.setApprovedMergeDeps({ scratchRoot: '/scratch', cleanup: () => false });
   hive.writeTasks([{
-    id: 'c', title: 'Card', assignee: 'w1', status: 'doing', project: 'PokeCamp', steps: [{ title: 'work', kind: 'code' }], dependsOn: [],
-    createdAt: '2026-12-10T00:00:00Z', brief: 'feature on w1/feature', notes: 'worker done', tokens: TOKENS
+    id: 'c', title: 'Card', assignee: 'w1', status: 'todo', project: 'PokeCamp', steps: [{ title: 'work', kind: 'code' }], dependsOn: [],
+    createdAt: '2026-12-10T00:00:00Z', brief: 'feature on w1/feature', notes: 'worker done', tokens: TOKENS, ...card
   }]);
   const get = () => hive.tasks().tasks.find((x) => x.id === 'c');
   const openAsks = () => (get().humanQA ?? []).filter((e) => !e.a && !e.dismissedAt);
@@ -59,7 +59,13 @@ async function floor(t) {
     }));
     await hive.routeSettled();
   };
-  return { hive, get, openAsks, bossAsk, repos };
+  // The worker's done to the Boss, as it reaches the harness.
+  const workerDone = async () => {
+    store.writeText('/floor/hive/agents/w1/outbox/done-1.json', JSON.stringify({ to: 'god-1', act: 'done', subject: 'c done', body: 'c: done' }));
+    await hive.routeSettled();
+    await settle();
+  };
+  return { hive, get, openAsks, bossAsk, workerDone, repos };
 }
 
 test('(a) a merge ask on a head whose merge review has a blocking finding is held, not shown, and the card goes back', async (t) => {
@@ -102,32 +108,44 @@ test('(a) a merge ask whose review has not run is held until the review lands cl
   assert.equal(f.get().approveAction.head, tip);
 });
 
-test('(a) a merge ask whose review failed to run is held, the Boss told once, and it goes up when a fixed head is clean', async (t) => {
+test('(a) a failed merge review is retried once on the same head, then the ask goes to Lime', async (t) => {
   const f = await floor(t);
   const tip = f.repos.tip();
   const rv = fakeReviewer({ [tip]: { state: 'failed' } });
   f.hive.setMergeReviewer(rv);
   await f.bossAsk(tip);
   await settle();
-  assert.equal(f.openAsks().length, 0, 'a failed review keeps the ask off ASK ME');
-  assert.equal(f.get().approveAction, undefined, 'no live approve action while held');
-  assert.equal(f.get().heldAsk?.failedHead, tip, 'the failed head is recorded so the exception is sent once');
-  assert.deepEqual(rv.calls, [], 'a failed review is not started again');
-  const mails = () => f.hive.bossDigest().filter((l) => /failed to run/.test(l));
-  assert.equal(mails().length, 1, 'the Boss hears once that the review failed');
+  assert.deepEqual(rv.calls, [tip], 'the failed review is rerun');
+  assert.equal(f.openAsks().length, 0, 'held while the retry runs');
   await f.hive.sweepHeldAsks(0);
   await settle();
-  assert.equal(mails().length, 1, 'a repeat sweep on the same tip stays quiet');
-  assert.equal(f.openAsks().length, 0);
+  assert.equal(f.openAsks().length, 0, 'a sweep during the retry does not release');
 
-  f.repos.commit();
-  const fixed = f.repos.tip();
-  rv.status[fixed] = { state: 'clean' };
+  rv.release();
+  await settle();
+  assert.deepEqual(rv.calls, [tip], 'one retry only');
+  assert.equal(f.openAsks().length, 1, 'a second failure on the same head sends the ask to Lime');
+  assert.equal(f.get().approveAction.head, tip);
+  assert.equal(f.get().heldAsk, undefined);
+  assert.equal(f.hive.bossDigest().filter((l) => /failed to run/.test(l)).length, 1, 'the Boss is told once');
+});
+
+test('a held ask whose review cannot run (infra) is tried once per sweep, not in a loop', async (t) => {
+  const f = await floor(t);
+  const tip = f.repos.tip();
+  const rv = fakeReviewer({ [tip]: { state: 'infra', reason: 'credit exhausted' } });
+  const runs = rv.reviewBranch;
+  // The cap ends an unbounded rerun, so the parent fails on the count instead of hanging.
+  rv.reviewBranch = (o) => { if (rv.calls.length >= 5) rv.status[tip] = { state: 'clean' }; return runs(o); };
+  rv.release();
+  f.hive.setMergeReviewer(rv);
+  await f.bossAsk(tip);
+  await settle();
+  assert.equal(rv.calls.length, 1);
+  assert.equal(f.openAsks().length, 0, 'still held: there is no verdict');
   await f.hive.sweepHeldAsks(0);
   await settle();
-  assert.equal(f.openAsks().length, 1, 'the held ask is shown once the moved head is clean');
-  assert.equal(f.get().approveAction.head, fixed);
-  assert.equal(f.get().heldAsk, undefined);
+  assert.equal(rv.calls.length, 2, 'the next sweep tries again');
 });
 
 test('(a) a merge ask whose review is unavailable is shown at once, not held', async (t) => {
@@ -149,4 +167,54 @@ test('a merge ask whose head is already clean is shown at once', async (t) => {
   await f.bossAsk(tip);
   assert.equal(f.openAsks().length, 1);
   assert.equal(f.get().heldAsk, undefined);
+});
+
+// A held ask waits for the worker who is working on its card.
+for (const [name, card] of [
+  ['a card in progress', { status: 'doing' }],
+  ['a claimed pool card', { status: 'todo', assignment: 'pool', claimId: 'claim-1' }]
+]) {
+  test(`a held ask on ${name} is not released until the worker's done, then goes out at the finished head`, async (t) => {
+    const f = await floor(t, card);
+    const tip = f.repos.tip();
+    const rv = fakeReviewer({ [tip]: { state: 'pending' } });
+    f.hive.setMergeReviewer(rv);
+    await f.bossAsk(tip);
+    await settle();
+    rv.status[tip] = { state: 'clean' };
+    await f.hive.sweepHeldAsks(0);
+    await settle();
+    assert.equal(f.openAsks().length, 0, 'the old head is not asked while the worker works');
+    assert.equal(f.get().assignee, 'w1', 'the worker keeps the card');
+    assert.equal(f.get().status, card.status);
+    assert.equal(f.get().claimId, card.claimId);
+    assert.ok(f.get().heldAsk);
+
+    f.repos.commit();
+    const fixed = f.repos.tip();
+    rv.status[fixed] = { state: 'pending' };
+    await f.workerDone();
+    await f.hive.sweepHeldAsks(0);
+    await settle();
+    assert.equal(f.openAsks().length, 0, 'the finished head still waits on its review');
+    rv.status[fixed] = { state: 'clean' };
+    await f.hive.sweepHeldAsks(0);
+    await settle();
+    assert.equal(f.openAsks().length, 1);
+    assert.equal(f.get().approveAction.head, fixed);
+    assert.equal(f.get().heldAsk, undefined);
+  });
+}
+
+test('a held ask on a card nobody is working on is released when its review passes', async (t) => {
+  const f = await floor(t, { assignee: undefined });
+  const tip = f.repos.tip();
+  const rv = fakeReviewer({ [tip]: { state: 'pending' } });
+  f.hive.setMergeReviewer(rv);
+  await f.bossAsk(tip);
+  await settle();
+  rv.status[tip] = { state: 'clean' };
+  await f.hive.sweepHeldAsks(0);
+  await settle();
+  assert.equal(f.openAsks().length, 1);
 });

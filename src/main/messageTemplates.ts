@@ -35,8 +35,8 @@ export const BUNDLED_MESSAGE_TEMPLATES: Readonly<Record<Exclude<MessageTemplateK
     'executeMethod needs -quit unless it exits Unity; never with -runTests. timeoutSec: 600 default, 3600 max. ' +
     'Env: uppercase keys only; ban LD_*, PATH, HOME, DISPLAY, XAUTHORITY, UNITY_*, BWRAP*. ' +
     'Queue: 1 run/project, max 2 concurrent, 1 start/agent/5 min; extras wait. Group each change\'s tests; never rerun a pass. ' +
-    'Reject open projects and cross-tree hardlinked Libraries. Seed worktree Library: ' +
-    'cp -a --reflink=auto, never cp -al. Then end your turn: the result lands on your card (jobResults) and a fresh session starts on it; never wait or poll. Result: result.json ' +
+    'Reject open projects and cross-tree hardlinked Libraries. Never copy a Library into a worktree: ' +
+    'a run without one gets a shared warm one. Then end your turn: the result lands on your card (jobResults) and a fresh session starts on it; never wait or poll. Result: result.json ' +
     '{ok, exitCode, reason, durationSec, logPath, outputs}, unity.log and MD_UNITY_OUT. Writes only in project/MD_UNITY_OUT. ' +
     'PlayerPrefs: copy user values per run; discard after. Screenshots (ScreenCapture null in batch): ' +
     'PlayModeWindow.SetCustomRenderingResolution precedes EditorApplication.EnterPlaymode; switch root canvases ' +

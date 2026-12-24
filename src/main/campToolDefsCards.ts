@@ -2,6 +2,8 @@
 
 import { TOKENS_SHAPE } from '../shared/closeFields';
 import { WORK_KIND_GUIDE } from '../shared/workKind';
+import { CARD_NEEDS, CARD_NEEDS_DESCRIPTION } from '../shared/cardNeeds';
+import type { BossPatchField } from './taskPatchShared';
 import { HARM_EVIDENCE_SCHEMA, HARM_SCHEMA } from '../shared/campCardBar';
 import { ANSWERS_SCHEMA, STEPS_SCHEMA, LANE_SCHEMA, TESTS_SCHEMA, APPROVAL_REQUIRED_SCHEMA, CARD_RELATION_FIELDS, VALID_PROJECTS, CREATE_STATUSES, type McpToolDefinition } from './campToolSchemas';
 
@@ -20,9 +22,11 @@ export const CREATE_CARD_TOOL: McpToolDefinition = {
       assignment: { type: 'string', enum: ['pool', 'manual'], description: 'Use pool in place of assignee for generic code, research or neural-net' },
       preferredAssignee: { type: 'string', description: 'Optional preferred worker ID for a pool card' },
       difficulty: { type: 'string', description: 'easy, normal, or hard' },
+      effort: { type: ['string', 'null'], description: 'Reasoning effort for this card\'s sessions only (low, medium, high, xhigh, max; null clears to the Camp setting); requires effortReason' },
+      effortReason: { type: 'string', description: 'Why, in a few words' },
       kind: { type: 'string', description: WORK_KIND_GUIDE },
       kindReason: { type: 'string', description: 'Required to override kind "code" on WWR/HoverboardHostile/ChillSeekers cards naming splat, felt, sprite, strip or export, or kind image-making on a Claude-engine assignee (image work goes to an image worker with engines ["codex@50"] or the agy image-generator route)' },
-      needs: { type: ['array', 'null'], items: { type: 'string', enum: ['unity', 'network', 'chrome'] }, description: 'Capabilities the work needs: "unity" (Unity batch runs through the broker), "network" (Codex sandbox network), "chrome" (Claude in Chrome: Code Mode off, --chrome). The assignee gets them while the card is open; null clears' },
+      needs: { type: ['array', 'null'], items: { type: 'string', enum: [...CARD_NEEDS] }, description: CARD_NEEDS_DESCRIPTION },
       steps: STEPS_SCHEMA,
       tests: TESTS_SCHEMA,
       lane: LANE_SCHEMA,
@@ -63,9 +67,11 @@ export const PATCH_CARD_TOOL: McpToolDefinition = {
       assignment: { type: 'string', enum: ['pool', 'manual'], description: 'Pin with manual and an assignee, or explicitly queue eligible unstarted work with pool' },
       preferredAssignee: { type: ['string', 'null'], description: 'Preferred pool worker ID, or null to clear' },
       difficulty: { type: 'string', description: 'easy, normal, or hard' },
+      effort: { type: ['string', 'null'], description: 'Reasoning effort for this card\'s sessions only (low, medium, high, xhigh, max; null clears to the Camp setting); requires effortReason' },
+      effortReason: { type: 'string', description: 'Why, in a few words' },
       kind: { type: 'string', description: WORK_KIND_GUIDE },
       kindReason: { type: 'string', description: 'Required to override kind "code" on WWR/HoverboardHostile/ChillSeekers cards naming splat, felt, sprite, strip or export, or kind image-making on a Claude-engine assignee (image work goes to an image worker with engines ["codex@50"] or the agy image-generator route)' },
-      needs: { type: ['array', 'null'], items: { type: 'string', enum: ['unity', 'network'] }, description: 'Capabilities the work needs: "unity" (Unity batch runs through the broker), "network" (Codex sandbox network). The assignee gets them while the card is open; null clears' },
+      needs: { type: ['array', 'null'], items: { type: 'string', enum: [...CARD_NEEDS] }, description: CARD_NEEDS_DESCRIPTION },
       dirtyWorktreeResolution: { type: ['string', 'null'], enum: ['keep', 'discard', null] },
       designRows: { type: 'array', items: { type: 'string' }, description: 'Narrow a passed design: the test names of the rows to keep' },
       writingLoadAccept: { type: 'boolean', enum: [true], description: 'Accept the commits held as "game-writing load could not be verified"; the merge resumes' },
@@ -78,8 +84,11 @@ export const PATCH_CARD_TOOL: McpToolDefinition = {
       brief: { type: 'string', description: 'Handoff brief' },
       briefAppend: { type: 'string', description: 'Append brief line' },
       result: { type: 'string', description: 'Outcome summary' },
+      symptomCheck: { type: 'object', description: 'Fix card proof' },
+      cannotReproduce: { type: 'object', description: 'Fix card: {reason}' },
       tokens: { type: 'object', description: 'Token cost, required to close a PokeCamp card (net higher waits for Lime to approve the ask; the harness records it): ' + TOKENS_SHAPE, properties: { net: { type: 'string', enum: ['lower', 'same', 'higher'] }, adds: { type: 'string' }, removes: { type: 'string' }, payer: { type: 'string' }, reason: { type: 'string' } }, required: ['net', 'adds', 'removes', 'payer', 'reason'] },
       bugFix: { type: 'boolean', description: 'Bug fix: its close needs video' },
+      captureGrant: { type: 'number', description: 'Total extra Unity look captures for this card' },
       videoEvidence: { type: 'string', description: 'Absolute game video path' },
       noVideoReason: { type: 'string', description: 'Why no video applies' },
       coverage: { type: 'array', description: 'Closing a tests-first card whose handoff left uncovered steps: one entry per numbered step, {step, evidence} (shipped commit and its test); a step inside the card\'s scope that is not done goes back to its worker (send the card back), and only a step outside it is {step, card, outOfScope} (the follow-up card naming this one, and why the step lies outside it)', items: { type: 'object', properties: { step: { type: 'number' }, evidence: { type: 'string' }, card: { type: 'string' }, outOfScope: { type: 'string' } }, required: ['step'] } },
@@ -90,7 +99,7 @@ export const PATCH_CARD_TOOL: McpToolDefinition = {
       dependsOn: { type: 'array', items: { type: 'string' }, description: 'Card dependencies' },
       backloggedAt: { type: ['string', 'null'], description: 'ISO time to shelve (only when Lime said backlog on this card; requires backlogQuote), or null to un-backlog' },
       backlogQuote: { type: 'string', description: 'Exact quote of Lime\'s answer on this card saying backlog; Camp refuses a shelve whose quote is not in the card\'s answers' },
-      waitingOn: { type: 'null', description: 'Lift a park; needs notesAppend' },
+      waitingOn: { type: 'null', description: 'Lift a park; needs notesAppend.' },
       fence: { type: 'array', items: { type: 'string' }, description: 'Path globs the work may touch; merge refuses changes outside them' },
       resultsAppend: { type: 'object', description: 'Add a Results tab entry: {text, label: "answer"|"check", images?, videos?}', properties: { text: { type: 'string' }, label: { type: 'string', enum: ['answer', 'check'] }, images: { type: 'array', items: { type: 'string' } }, videos: { type: 'array', items: { type: 'string' } } }, required: ['text', 'label'] },
       difficultyReason: { type: 'string', description: 'Why the difficulty was set' },
@@ -105,7 +114,7 @@ export const PATCH_CARD_TOOL: McpToolDefinition = {
       stepDone: { type: 'object', description: 'Finish a step {step, summary}' },
       escalate: { type: 'object', description: 'Escalate model tier {reason}' },
       rework: { type: 'object', description: 'Send the card back to its worker: fixes (the fix list, kept on the card); escalate false for small errors or {reason} when the model failed (moves it up a tier). The card goes to todo and a fresh session starts', properties: { fixes: { type: 'string' }, escalate: { oneOf: [{ type: 'boolean', enum: [false] }, { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'] }] } }, required: ['fixes', 'escalate'] }
-    },
+    } satisfies Record<BossPatchField, object> & Record<string, object>,
     required: ['id']
   }
 };

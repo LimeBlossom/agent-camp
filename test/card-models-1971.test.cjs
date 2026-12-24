@@ -48,6 +48,19 @@ function engine(stdout, runs) {
   });
 }
 
+test('an SDK wake records the effort it launched with on its doing card', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-698-sdk-'));
+  t.after(() => rmTree(home));
+  const hive = new HiveManager(() => home);
+  await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
+  hive.writeTasks([{ id: 'c1', title: 'x', status: 'doing', assignee: 'w1', dependsOn: [], priority: 'next', createdAt: new Date().toISOString() }]);
+  const runs = [];
+  await engine('CREDITS_USAGE {"num_turns":1}', runs).wake({ agentId: 'w1', wake: 'doing', cwd: '/wt', prompt: 'p', model: 'claude-sonnet-5-6', effort: 'xhigh' });
+  hive.recordCardModelRun(runs[0]);
+  const c1 = hive.tasks().tasks.find((x) => x.id === 'c1');
+  assert.equal(c1.models[0].effort, 'xhigh');
+});
+
 test('a finished wake reports the actual model, not the requested one, with start and end', async () => {
   const runs = [];
   const out = 'CREDITS_USAGE ' + JSON.stringify({ num_turns: 2, models_used: ['claude-opus-4-7'] });

@@ -79,9 +79,11 @@ if (payload.env && typeof payload.env === 'object') {
   }
 }
 // The Boss budget as Claude Code's auto-compact window; a size the CLI would ignore is not sent.
+// It also rides in the inline settings env, which outranks any settings file's env (card 708).
+const settingsEnv = {};
 const MIN_AUTO_COMPACT_WINDOW = 100_000;
 if (Number.isInteger(payload.autoCompactWindow) && payload.autoCompactWindow >= MIN_AUTO_COMPACT_WINDOW) {
-  env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(payload.autoCompactWindow);
+  settingsEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW = env.CLAUDE_CODE_AUTO_COMPACT_WINDOW = String(payload.autoCompactWindow);
 }
 
 const emit = (ev) => console.log('WORKER_EVENT ' + redact(JSON.stringify(ev)));
@@ -132,8 +134,9 @@ try {
       permissionMode: 'dontAsk',
       settingSources: [],
       // No Claude/Anthropic co-author trailer on the worker's commits (Lime's rule for every repo).
-      settings: { attribution: { commit: '', pr: '' } },
+      settings: { attribution: { commit: '', pr: '' }, ...(Object.keys(settingsEnv).length ? { env: settingsEnv } : {}) },
       maxTurns,
+      ...(typeof payload?.effort === 'string' ? { effort: payload.effort } : {}),
       maxBudgetUsd,
       persistSession: true,
       ...(sessionId ? { resume: sessionId } : {})

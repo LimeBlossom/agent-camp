@@ -69,6 +69,17 @@ test('card 1917: an unexplained heartbeat row says why no cause is named, and re
   assert.equal(reports[1].repeats, 3, 'the suppressed count rides on the next row');
 });
 
+// Seen at boot: a 145 ms host stall, then a 6 s freeze 2 s later. The freeze had no row in log.jsonl.
+test('a much longer stall is not folded into a short one logged seconds before it', () => {
+  const { probe, reports, advance } = clockProbe();
+  probe.heartbeatGap(0, 145);
+  advance(2000);
+  probe.heartbeatGap(2000, 6000);
+  assert.deepEqual(reports.map((r) => r.ms), [145, 6000]);
+  probe.heartbeatGap(8000, 7000);
+  assert.equal(reports.length, 2, 'a stall of much the same size is still folded');
+});
+
 test('a short anonymous timer is named by its call site, not a bare "timeout"', () => {
   const { probe, reports, advance } = clockProbe();
   const realTimeout = globalThis.setTimeout;

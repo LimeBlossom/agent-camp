@@ -18,6 +18,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { planPoolClaim } = loadTs('src/main/poolAssignment.ts');
@@ -65,8 +66,7 @@ async function floor(t, { busy = true, reviewer = false, card: cardExtra = { rev
   const rework = (sender) => send(sender, { to: 'w1', act: 'request', subject: 'send-back 1', body: FIX, rework: 'c', escalate: false });
   const logRows = async (kind) => {
     await hive.flushWrites();
-    const file = path.join(hive.root(), 'log.jsonl');
-    return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => !kind || r.kind === kind);
+    return logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => !kind || r.kind === kind);
   };
   const claim = (who) => {
     const state = { workers: [poolWorker(who)] };

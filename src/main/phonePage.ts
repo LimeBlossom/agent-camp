@@ -1285,7 +1285,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
       if (taskStatus === 'review' && data.reviewWaitCounts) {
         var rwc = data.reviewWaitCounts;
         var rwParts = [];
-        [['merge-suite', 'suite'], ['reviewer', 'reviewer'], ['boss-review', 'Boss'], ['merge-approval', 'approval'], ['stranded', 'stranded']].forEach(function (k) {
+        [['merge-suite', 'suite'], ['merge-review', 'review'], ['reviewer', 'reviewer'], ['boss-review', 'Boss'], ['merge-approval', 'approval'], ['stranded', 'stranded']].forEach(function (k) {
           if (rwc[k[0]]) rwParts.push(rwc[k[0]] + ' ' + k[1]);
         });
         if (rwParts.length) wrap.appendChild(el('div', 'tcount', 'Review waiting on: ' + rwParts.join(' · ')));

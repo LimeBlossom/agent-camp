@@ -56,6 +56,13 @@ test('visualApprovalCovers present: approved image, all commits dated at or befo
   assert.equal(covers(card, repo), false);
 });
 
+test('visualApprovalCovers reads the custom option label the ask flagged as approving; the other label does not approve', () => {
+  const repo = fixture();
+  const labels = { answers: ['Take A', 'Take B'], approves: ['Take A'] };
+  assert.equal(covers(cardOf({ ...labels, a: 'Take A' }), repo), true);
+  assert.equal(covers(cardOf({ ...labels, a: 'Take B' }), repo), false);
+});
+
 test('visualApprovalCovers absent (a) an ordinary commit after the answer', () => {
   const repo = fixture();
   commit(repo, 'logic.txt', AFTER);

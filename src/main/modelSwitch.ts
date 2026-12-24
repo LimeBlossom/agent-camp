@@ -48,6 +48,8 @@ export interface ModelSwitchDeps {
    *  `why.repick`: the fresh start walks its tiers, so `to` is not where it lands. */
   restart(id: string, from: string, to: string, why?: { reason: string; repick: boolean }): Promise<boolean>;
   ledger(event: Record<string, unknown>): void;
+  /** The queue changed for `id`: open windows re-read `queuedPick`. */
+  queueChanged?(id: string): void;
   /** Why a pin to `entry` may not be set for `id` now (shared/cardSteps.ts reservedPinError), or null. */
   pinRefusal?(id: string, entry: AgentModelEntry): string | null | undefined;
 }
@@ -64,7 +66,11 @@ interface Queued { entry: AgentModelEntry; reason: string; confirmBoss: boolean;
 export type PinSource = 'session' | 'fresh-restart' | 'stored';
 
 export function createModelSwitcher(deps: ModelSwitchDeps) {
-  const queue = new Map<string, Queued>();
+  /** Every add and removal tells the windows, so no queue path can leave them showing a stale pick. */
+  const queue = new (class extends Map<string, Queued> {
+    set(id: string, q: Queued): this { super.set(id, q); deps.queueChanged?.(id); return this; }
+    delete(id: string): boolean { const had = super.delete(id); if (had) deps.queueChanged?.(id); return had; }
+  })();
   const pins = new Map<string, AgentModelEntry>();
   /** Pins set by a fresh restart: they hold only that restart's own fresh start. */
   const oneShot = new Set<string>();
@@ -78,6 +84,15 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
     return q ? { to: entryLabel(q.entry), state: q.proposedAt === undefined ? 'pending' : 'switching' } : null;
   };
 
+  /** The pick still waiting for its quiet point, which the stored pin does not show yet. */
+  const queuedPick = (id: string): AgentModelEntry | null => {
+    const q = queue.get(id);
+    return q && !q.stored ? q.entry : null;
+  };
+
+  /** Clearing the pin drops the pick too. A stored switch or a fresh restart still waiting stays queued. */
+  const cancelPick = (id: string): boolean => !!queuedPick(id) && queue.delete(id);
+
   /** Store, pin and record the switch, then restart a live agent. Returns the state it reached. */
   async function apply(id: string, q: Queued): Promise<'pending' | 'switching' | 'applied'> {
     const a = deps.agent(id);
@@ -88,6 +103,7 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
       q.stored = true;
       deps.persistPin(id, q.entry);
       setPin(id, q.entry);
+      deps.queueChanged?.(id);
       deps.ledger({ kind: 'model-switch', agentId: id, chosen: to, previous: from, changed: true, reason: q.reason, state: a.live ? 'restart' : 'next-wake' });
     }
     if (q.fresh && !q.logged) {
@@ -156,7 +172,7 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
    *  point, renderer sleep and wake), with nothing stored. The current entry is pinned for
    *  that restart's own fresh start only, so a later card still walks its tiers; with
    *  `repick` (the card's step changed kind) nothing is held and the fresh start walks. */
-  async function freshRestart(agentId: string, reason: string, opts: { repick?: boolean } = {}): Promise<SwitchResult> {
+  async function freshRestart(agentId: string, reason: string, opts: { repick?: boolean; now?: boolean } = {}): Promise<SwitchResult> {
     const a = deps.agent(agentId);
     if (!a) return { ok: false, code: 'unknown-agent', error: 'unknown agent' };
     const from = entryLabel(a.current);
@@ -165,7 +181,8 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
     const q: Queued = { entry: a.current, reason, confirmBoss: false, stored: true, fresh: true, ...(opts.repick ? { repick: true } : {}) };
     if (a.live) {
       queue.set(agentId, q);
-      if (!ready(agentId, true)) return { ok: true, state: 'pending', from, to: from };
+      // `now`: the session cannot work (no camp tools), so there is no quiet moment worth waiting for.
+      if (opts.now ? deps.closing() : !ready(agentId, true)) return { ok: true, state: 'pending', from, to: from };
     }
     return { ok: true, state: await apply(agentId, q), from, to: from };
   }
@@ -173,6 +190,8 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
   /** Apply queued switches whose terminal has gone quiet; send unanswered proposals again. */
   async function tick(): Promise<void> {
     for (const [id, q] of [...queue]) {
+      // Cancelled or replaced while an earlier agent's restart was awaited.
+      if (queue.get(id) !== q) continue;
       const a = deps.agent(id);
       if (!a || !a.live) { queue.delete(id); continue; }
       if (q.proposedAt !== undefined) {
@@ -217,7 +236,7 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
   /** Drop the session pin, as clearing the persisted one does. */
   function clearPin(id: string): void { pins.delete(id); oneShot.delete(id); }
 
-  return { switchAgentModel, restorePin, freshRestart, tick, completed, failed, status, pinned, pinnedEntry, restartOn, clearPin };
+  return { switchAgentModel, restorePin, freshRestart, tick, completed, failed, status, queuedPick, cancelPick, pinned, pinnedEntry, restartOn, clearPin };
 }
 
 export type ModelSwitcher = ReturnType<typeof createModelSwitcher>;

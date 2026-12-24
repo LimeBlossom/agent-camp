@@ -36,13 +36,14 @@ import { allowQuit, clearMissionTimers, integrationBroker, knowledge, memory, pe
 import { openFloor } from './mainWindow';
 import { clearContextTimers, liveWebContents, ptyForAgent, skillsResourceDir } from './mainBeats';
 import { stopSlackServer, stopWebhookDoneObserver, stopWebhookServer } from './mainSlack';
-import { closingWorkerStatus, restartCampNow } from './mainPool';
+import { closingWorkerStatus, restartCampNow, sendCampWrapUp } from './mainPool';
+import { createCampWrapUp } from '../shared/campWrapUp';
 import { agentRestarter, liveSessions, stallLadder } from './mainEngine';
 import { writeHandoff } from './mainLimits';
 import { campBuildQueue, nudgeWorker, stopEphemeralWorkerWatcher } from './mainServices';
 import { sendTodoNudge } from './mainNudges';
 import { agentSdkWorker } from './mainBrokers';
-import { type QuitVia, createCampQuit } from './campQuit';
+import { type QuitVia, createCampQuit, quitLog } from './campQuit';
 import { createCloseDrain, createConfirmCloseHandler, drainBatchGate } from './closeDrain';
 import { cutSuiteLanes } from './suiteLaneRuns';
 import { createQuitWatchdog, createTeardownAndQuit } from './quitWatchdog';
@@ -377,7 +378,7 @@ export function teardownAndQuit(via: QuitVia): void {
 }
 
 const quitWatchdog = createQuitWatchdog({ exit: (code) => app.exit(code) });
-const campQuit = createCampQuit({ log: (e) => hive.appendLog(e), teardown: () => teardownNow() });
+const campQuit = createCampQuit({ log: quitLog(() => hive.root()), teardown: () => teardownNow() });
 const teardownAndQuitWith = createTeardownAndQuit<QuitVia>({ setQuitting: (q) => { hive.quitting = q; }, watchdog: quitWatchdog, quit: (via) => campQuit(via) });
 
 /** Card 857: a confirmed close holds the merge lanes and waits for the in-flight batch gate before it quits. */
@@ -430,8 +431,8 @@ export const quitForExternalRestart = createQuitForExternalRestart({
   setHiveQuitting: (value) => { hive.quitting = value; },
   watchdog: quitWatchdog,
   cancelShutdown: () => cancelCampShutdown(),
-  holdLane: () => hive.holdGateDrain('external'),
-  releaseLane: () => hive.releaseGateDrain('external'),
+  holdLane: () => { hive.holdGateDrain('external'); campWrapUp.external(true); },
+  releaseLane: () => { hive.releaseGateDrain('external'); campWrapUp.external(false); },
   drain: () => drainBatchGate(Date.now(), () => false, () => hive.batchGateRun, { onCap: () => cutSuiteLanes(hive, 'external') }),
   log: (row) => hive.appendLog(row),
   parkAndQuit: () => parkAndQuitForExternalRestart(),
@@ -521,6 +522,7 @@ export function releaseStalled(agentId: string, ids: string[]): void {
 export function cancelCampShutdown(): void {
   const shutdown = campShutdown;
   campShutdown = undefined;
+  campWrapUp.wrapUp(undefined);
   shutdown?.cancel();
 }
 
@@ -577,4 +579,8 @@ export function agentAtRest(agentId: string, tasks: readonly NudgeCard[] = tasks
 /** Other modules assign campShutdown through this setter (an import cannot be assigned). */
 export function setCampShutdown(value: typeof campShutdown): void {
   campShutdown = value;
+  campWrapUp.wrapUp(value?.label);
 }
+
+/** What the restart banner draws; see campWrapUp.ts. */
+export const campWrapUp = createCampWrapUp((state) => sendCampWrapUp(state));

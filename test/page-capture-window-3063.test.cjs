@@ -9,6 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 // A fake electron: one session and one BrowserWindow whose webContents the test drives.
 const made = { sessions: [], windows: [] };
@@ -199,7 +200,7 @@ async function routeRig(t) {
     const inbox = path.join(root, 'agents', 'worker', 'inbox');
     return fs.readdirSync(inbox).filter((f) => f.endsWith('.json')).map((f) => JSON.parse(fs.readFileSync(path.join(inbox, f), 'utf8')));
   };
-  const logRows = () => fs.readFileSync(path.join(root, 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.kind === 'capture-page');
+  const logRows = () => logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((l) => l.kind === 'capture-page');
   // The capture chain is promise-only (the test hooks do no I/O), so one macrotask turn lets every
   // microtask finish; then the queued log appends are flushed to disk. No clock involved.
   const settle = async () => { hive.routeOnce(); await new Promise((r) => setImmediate(r)); hive.flushWritesSync(); };

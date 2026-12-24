@@ -1,6 +1,7 @@
 import { noProgressPendingWork } from './quotaWatch';
 import { ladderPendingAfterHold } from './stuckEscalation';
 import { ladderWorkForSession } from './stallLadder';
+import { cardSetKey } from './todoNudge';
 
 /** Why a doing card gave the stall ladder no work. There is no pool reason: the ladder covers any agent holding a doing card. */
 export type StallSkip = 'paused' | 'unity-run' | 'camp-hold' | 'base-check' | 'stuck-hold';
@@ -20,8 +21,25 @@ export interface StallWorkInput {
 
 type Pending = NonNullable<ReturnType<typeof noProgressPendingWork>>;
 
-/** The stall ladder's work for one agent, and the filter that dropped its doing card when it got none. */
-export function stallWorkFor(i: StallWorkInput): { pending: Pending | null; skip: StallSkip | null } {
+export interface StallWork {
+  pending: Pending | null;
+  skip: StallSkip | null;
+  /** The pending set's ids; empty when nothing is pending. */
+  pendingKey: string;
+  /** The pending set plus its cards' states: it changes when a pending card does. */
+  waitKey: string;
+}
+
+/** The stall ladder's work for one agent, its keys, and the filter that dropped its doing card when it got none. */
+export function stallWorkFor(i: StallWorkInput): StallWork {
+  const { pending, skip } = filteredWork(i);
+  if (!pending) return { pending, skip, pendingKey: '', waitKey: '' };
+  const pendingKey = [...pending.taskIds, ...pending.messageIds].join(',');
+  const waitKey = `${pendingKey}|${cardSetKey(i.tasks.filter((t) => pending.taskIds.includes(String(t?.id))))}`;
+  return { pending, skip, pendingKey, waitKey };
+}
+
+function filteredWork(i: StallWorkInput): Pick<StallWork, 'pending' | 'skip'> {
   const doing = i.tasks.filter((t) => t.assignee === i.agentId && t.status === 'doing').map((t) => String(t.id));
   const hasDoing = doing.length > 0;
   if (i.paused) return { pending: null, skip: hasDoing ? 'paused' : null };

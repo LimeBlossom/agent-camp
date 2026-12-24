@@ -2,11 +2,16 @@ import { spawn } from 'node:child_process';
 
 const KILL_GRACE_MS = 2000;
 
+/** `reason` when it is raceDeadline's own rejection, so an abort that passes it on can be told from any other. */
+export function deadlineError(reason: unknown): Error | undefined {
+  return (reason as { deadline?: boolean } | null)?.deadline ? (reason as Error) : undefined;
+}
+
 /** Settle with `promise`, or reject once `ms` pass. The job is not stopped here; this only frees whatever awaits it. */
 export function raceDeadline<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${Math.max(1, Math.round(ms / 60000))} min`)), ms);
+    timer = setTimeout(() => reject(Object.assign(new Error(`${label} timed out after ${Math.max(1, Math.round(ms / 60000))} min`), { deadline: true })), ms);
   });
   return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }

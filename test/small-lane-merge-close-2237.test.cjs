@@ -9,6 +9,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { until } = require('../test-support/wait.cjs');
 const { renderableRepo, commitEdits, git, toolDescriptionGrows, toolDescriptionShrinks, wakeCallAdded } = require('../test-support/renderable-repo.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -190,29 +191,15 @@ function rangeRepo(t, cardId, edits) {
   return { repo: r.repo, before, head, result: { repo: r.repo, branch: r.branch, head, target: TARGET, before, cardId } };
 }
 
-test('T6 real: the harness prices before..head itself (deriveRangeTokens, promptTextRangeDelta); nothing is stubbed', (t) => {
-  const plain = rangeRepo(t, 'card-a', {});
-  const shrink = rangeRepo(t, 'card-a', toolDescriptionShrinks);
-  const grow = rangeRepo(t, 'card-a', toolDescriptionGrows);
-  const wake = rangeRepo(t, 'card-a', wakeCallAdded);
-  assert.equal(deriveRangeTokens(plain.repo, plain.before, plain.head)?.net, 'same');
-  assert.equal(deriveRangeTokens(shrink.repo, shrink.before, shrink.head)?.net, 'lower');
-  assert.equal(deriveRangeTokens(grow.repo, grow.before, grow.head)?.net, 'higher');
-  assert.equal(deriveRangeTokens(wake.repo, wake.before, wake.head), undefined, 'wake code cannot be priced');
-  const { hive } = ledger(t, [small('card-a')]);
-  assert.equal(hive.measureMergeNet(shrink), 'lower');
-  assert.equal(hive.measureMergeNet(grow), 'higher');
-  assert.equal(hive.measureMergeNet(wake), null);
-});
-
-test('T6 real close: the measured price decides over the worker claim, with no stubbed measurement', async (t) => {
+test('T6 real: the harness prices before..head itself and that price decides over the worker claim; nothing is stubbed', async (t) => {
   const cases = [
-    { files: toolDescriptionShrinks, worker: 'lower', closes: true },
-    { files: toolDescriptionGrows, worker: 'lower', closes: false, why: /token net is higher/ },
-    { files: wakeCallAdded, worker: 'same', closes: false, why: /could not price/ },
+    { files: toolDescriptionShrinks, worker: 'lower', closes: true, net: 'lower' },
+    { files: toolDescriptionGrows, worker: 'lower', closes: false, net: 'higher', why: /token net is higher/ },
+    { files: wakeCallAdded, worker: 'same', closes: false, net: undefined, why: /could not price/ },
   ];
   for (const c of cases) {
     const m = rangeRepo(t, 'card-a', c.files);
+    assert.equal(deriveRangeTokens(m.repo, m.before, m.head)?.net, c.net);
     const { hive, read } = ledger(t, [small('card-a', { tokens: { net: c.worker, adds: 'a', removes: 'r', payer: 'worker', reason: 'x' } })]);
     const sent = [];
     hive.send = (msg) => { sent.push(msg); };
@@ -223,22 +210,16 @@ test('T6 real close: the measured price decides over the worker claim, with no s
   }
 });
 
-async function settle(cond, ms = 20_000) {
-  const end = Date.now() + ms;
-  while (!cond() && Date.now() < end) await new Promise((r) => setTimeout(r, 50));
-}
-
 test('T9 route and replay: the merge record closes a small card; a replayed merge neither reopens nor re-mails', async (t) => {
-  const m = rangeRepo(t, 'card-a', {});
+  const m = mergedRepo(t, 'card-a', 'red');
   const { hive, read } = ledger(t, [small('card-a')]);
-  const sent = [];
-  hive.send = (msg) => { sent.push(msg); };
+  const sent = wire(hive);
   const merge = { ...m.result, testLine: 'ok' };
   hive.recordAutoMergeSuccess('ada', 'god', merge);
-  await settle(() => read()[0].status === 'done');
+  await until(() => hive.smallCloseInFlight.size === 0);
   assert.equal(read()[0].status, 'done', 'the merge route reaches closeSmallAfterMerge');
   hive.recordAutoMergeSuccess('ada', 'god', merge);
-  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(hive.smallCloseInFlight.size, 0, 'a replay of a closed card starts no close');
   assert.equal(read()[0].status, 'done');
   assert.equal(sent.filter((x) => x.to === 'god').length, 0, 'a replayed merge of a closed small card tells the Boss nothing');
 });
@@ -246,12 +227,12 @@ test('T9 route and replay: the merge record closes a small card; a replayed merg
 test('T9 replay of a held merge: the Boss hears about one held head once, the card records why', async (t) => {
   const m = mergedRepo(t, 'card-a', 'green');
   const { hive, read } = ledger(t, [small('card-a')]);
-  const sent = [];
-  hive.send = (msg) => { sent.push(msg); };
+  const sent = wire(hive);
   const merge = { ...m.result, testLine: 'ok' };
   hive.recordAutoMergeSuccess('ada', 'god', merge);
-  await settle(() => sent.length > 0);
+  await until(() => hive.smallCloseInFlight.size === 0);
   hive.recordAutoMergeSuccess('ada', 'god', merge);
+  assert.equal(hive.smallCloseInFlight.size, 0, 'a replay of a held merge starts no close');
   await hive.closeSmallAfterMerge('ada', 'god', read()[0], m.result);
   assert.equal(read()[0].status, 'doing');
   assert.equal(sent.filter((x) => x.to === 'god').length, 1, 'one inform per held head, replays included');

@@ -59,6 +59,19 @@ test('gt lane holds until its merge lands', async (t) => {
   assert.equal(f.kinds('gt-batch-verdict-used').length, 1);
 });
 
+test('a merge that takes the gt lane while the next job already waits still lands before that job starts', async (t) => {
+  const f = floor(t, ['w/a', 'w/b']);
+  f.queue('w/a', { gt: true }); f.queue('w/b', { gt: true });
+  await until(() => f.results['w/a']);
+  let landed;
+  f.hive.holdSuiteLaneFor(true, new Promise((r) => { landed = r; }));
+  f.merge('w/a');
+  assert.equal(await f.laneHeld(true), 'pending');
+  assert.equal(f.started('w/b'), 0, 'w/b would test against the target from before the merge');
+  landed();
+  await until(() => f.results['w/b']);
+});
+
 test('saved green merge holds the suite lane until it lands', async (t) => {
   const f = await savedGreenReplay(t);
   assert.equal(await f.laneHeld(), 'pending', 'the saved-green merge holds the lane');

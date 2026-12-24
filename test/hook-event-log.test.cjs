@@ -6,6 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -25,7 +26,7 @@ async function floor(t) {
   const fire = (payload) => server.handle({ agent_id: 'quaxly-1', session_id: 's1', ...payload });
   const events = async () => {
     await hive.flushWrites();
-    return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n')
+    return logText(hive).trim().split('\n')
       .map((l) => JSON.parse(l)).filter((e) => e.kind === 'hook-event');
   };
   return { fire, events };

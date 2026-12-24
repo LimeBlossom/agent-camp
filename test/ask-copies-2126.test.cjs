@@ -119,7 +119,7 @@ test('a fresh ask re-asked after an answer stays open', () => {
   assert.equal(out.card.humanQA[1].dismissedAt, undefined);
 });
 
-test('the desktop and phone answer (withAnswer) settles identical open copies and leaves dismissed ones alone', () => {
+test('the desktop answer (withAnswer) settles identical open copies and leaves dismissed ones alone', () => {
   const open = { q: Q, askedAt: NEW_ASK };
   const qa = [
     { q: Q, askedAt: OLD_ASK },

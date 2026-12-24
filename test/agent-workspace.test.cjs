@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -240,7 +241,7 @@ test('a Claude agent gets the startable catalog servers in its --mcp-config file
   assert.match(prompt, /MCP servers: .*munder-context7/);
   assert.doesNotMatch(prompt, /munder-fetch/);
   await hive.flushWrites();
-  const drops = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n')
+  const drops = logText(hive).trim().split('\n')
     .map((l) => JSON.parse(l)).filter((e) => e.kind === 'mcp-drop' && e.agentId === 'c2');
   assert.deepEqual(drops.map((e) => [e.server, e.reason]).sort(),
     [['db', 'not configured: DATABASE_URL is empty'], ['fetch', 'exited 1 before answering']]);

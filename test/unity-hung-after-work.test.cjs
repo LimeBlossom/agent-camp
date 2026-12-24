@@ -101,7 +101,8 @@ const WRITES_THEN_SPINS = [
   'for i in 0 1 2; do echo frame > "$MD_UNITY_OUT/frames/f000$i.jpg"; done',
   'echo $$ > "$MD_UNITY_OUT/frames/.pid"',
   "printf 'Input System module state changed to: Shutdown.\\nCleanup mono\\nMemory Statistics:\\n' > \"$6\"",
-  'while :; do :; done',
+  // Ends with this test process, so a killed run cannot leave it spinning.
+  `while kill -0 ${process.pid} 2>/dev/null; do :; done`,
   ''
 ].join('\n');
 

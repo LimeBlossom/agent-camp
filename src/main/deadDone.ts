@@ -1,7 +1,8 @@
 // Why a worker's done will be refused. The router's early drop of a done waiting on a suite and the refusals
 // themselves share these, so the two cannot disagree.
 import { cardOwner, replayAuthor } from '../shared/settleHandoff';
-import { cardsRequeuedFrom, doneTypedCardId, mentionsCardId, resolveDoneCardCached } from './doneCard';
+import { evidenceSupplied } from './limeFailedAsk';
+import { cardsRequeuedFrom, doneBranchClaims, doneTypedCardId, mentionsCardId, resolveDoneCardCached } from './doneCard';
 import { isBossMailTarget } from './bossMail';
 import { REVIEW_ACCEPTED_FILE, type HiveMessage, type HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
@@ -41,11 +42,18 @@ export function sentBackDone(hive: HiveManager, msg: HiveMessage, writtenAtMs: n
   // A card with no testsReady/approveAction worktree still has its branch: find its worktree (or the repo) from that.
   const recorded = card.testsReady?.worktree ?? (card.approveAction as { worktree?: unknown } | undefined)?.worktree;
   const info = typeof recorded === 'string' ? {} : hive.reviewMergeInfo(card, msg);
+  // Card 596: a failed merge ask spent its action. It still names the failed branch, unless the done names another one.
+  const spent = typeof recorded !== 'string' && !info.head && sent.by === 'lime' ? card.spentApproveAction : undefined;
+  if (spent) {
+    const claims = doneBranchClaims(msg);
+    const tip = claims.length && !claims.includes(spent.branch) ? undefined : hive.worktreeHead(spent.worktree, spent.branch);
+    return tip && hive.headAtOrBefore(spent.worktree, tip, sent.head) && !evidenceSupplied(card, tip) ? { card, sent, head: tip } : undefined;
+  }
   const worktree = typeof recorded === 'string' ? recorded : info.worktree ?? info.repo;
   if (!worktree) return undefined;
   const recordedBranch = card.testsReady?.branch ?? (card.approveAction as { branch?: unknown } | undefined)?.branch;
   const head = typeof recorded === 'string' ? hive.worktreeHead(worktree, typeof recordedBranch === 'string' ? recordedBranch : undefined) : info.head ?? hive.worktreeHead(worktree);
-  if (!head || !hive.headAtOrBefore(worktree, head, sent.head)) return undefined;
+  if (!head || !hive.headAtOrBefore(worktree, head, sent.head) || evidenceSupplied(card, head)) return undefined;
   return { card, sent, head };
 }
 

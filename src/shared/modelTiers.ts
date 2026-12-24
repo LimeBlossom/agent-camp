@@ -41,7 +41,14 @@ export interface Escalation {
   tier?: Tier;
   /** The model the failed round ran on. */
   from?: string;
+  /** Card 596: no tier below this one is walked, not even as a fallback. */
+  floor?: Tier;
 }
+
+/** The higher of two tiers. */
+export const higherTier = (a: Tier, b: Tier): Tier => (rank(a) <= rank(b) ? a : b);
+/** One tier up, capped at top. */
+export const stepUp = (t: Tier): Tier => TIERS[Math.max(0, rank(t) - 1)];
 
 /** Where an escalation moves a card: one tier above the model the failed round ran on,
  *  capped at top; top when that model is unknown. `to` names the tier's first model. */
@@ -49,7 +56,7 @@ export interface EscalationTarget { tier: Tier; from?: string; to: string }
 
 export function escalationTarget(tiers: ModelTiers, failed: AgentModelEntry | undefined): EscalationTarget {
   const at = failed ? (tierOfEntry(tiers, failed) ?? defaultTierFor(failed.model)) : undefined;
-  const tier: Tier = at ? TIERS[Math.max(0, rank(at) - 1)] : 'top';
+  const tier: Tier = at ? stepUp(at) : 'top';
   const first = (tiers[tier] ?? [])[0];
   return { tier, ...(failed ? { from: failed.model ?? entryLabel(failed) } : {}), to: first ? (first.model ?? entryLabel(first)) : TIER_LABEL[tier] };
 }
@@ -65,7 +72,7 @@ export function escalationLine(by: string, reason: string, target: EscalationTar
  *  The send-back count never escalates. */
 export function cardEscalation(card: (StepsCard & { escalation?: unknown }) | null | undefined): Escalation | undefined {
   if (!card) return undefined;
-  const e = card.escalation as { reason?: unknown; source?: unknown; tier?: unknown; from?: unknown; step?: unknown } | null | undefined;
+  const e = card.escalation as { reason?: unknown; source?: unknown; tier?: unknown; from?: unknown; step?: unknown; floor?: unknown } | null | undefined;
   const why = e?.reason;
   if (typeof why !== 'string' || !why.trim()) return undefined;
   // An escalation applies to the step it was sent on only. One stored before steps existed
@@ -74,7 +81,8 @@ export function cardEscalation(card: (StepsCard & { escalation?: unknown }) | nu
   return {
     reason: e?.source === 'send-back' ? 'send-back' : 'self', detail: why.trim(),
     ...(isTier(e?.tier) ? { tier: e.tier } : {}),
-    ...(typeof e?.from === 'string' && e.from ? { from: e.from } : {})
+    ...(typeof e?.from === 'string' && e.from ? { from: e.from } : {}),
+    ...(isTier(e?.floor) ? { floor: e.floor } : {})
   };
 }
 
@@ -102,14 +110,21 @@ export function tierWalk(agentTier: Tier, difficulty?: Difficulty, escalation?: 
   const s = rank(start);
   const ceiling = Math.min(s, rank(own));
   const walk = [...TIERS.slice(s), ...TIERS.slice(ceiling, s).reverse()];
-  const front: Tier | undefined = isArtWorkKind(kind) ? 'top' : escalation ? (escalation.tier ?? 'top') : undefined;
-  const order = front ? [front, ...walk.filter((t) => t !== front)] : walk;
+  const floor = escalation?.floor;
+  // An escalation with a floor only keeps a tier: one below the step's own start does not pull the start down.
+  const raised = escalation && !(floor && escalation.tier && rank(escalation.tier) > s) ? (escalation.tier ?? 'top') : undefined;
+  const front: Tier | undefined = isArtWorkKind(kind) ? 'top' : raised;
+  const order = (front ? [front, ...walk.filter((t) => t !== front)] : walk).filter((t) => atOrAbove(t, floor));
   return difficulty === 'hard' ? order.filter(aboveHardFloor) : order;
 }
 
+const atOrAbove = (tier: Tier, floor: Tier | undefined): boolean => !floor || rank(tier) <= rank(floor);
 const aboveHardFloor = (tier: Tier): boolean => rank(tier) <= rank('strong');
 
 export const HARD_MODEL_WAIT = 'Waiting for an eligible strong or top model for the hard step';
+export const CARD_ENGINE_WAIT = 'Waiting for the engine set on its card';
+/** A dormant agent's action line that says which model it waits for. */
+export const isModelWait = (action: string | undefined): action is string => action === HARD_MODEL_WAIT || action === CARD_ENGINE_WAIT;
 
 /** The stored tier lists as known entries. A model may sit in several tiers; a repeat
  *  inside one tier and anything malformed are dropped. */
@@ -299,7 +314,7 @@ export function resolveAgentWalk(given: WalkInput): AgentWalk {
   const active = reservations.filter((r) => isReservationActive(r, nowMs));
   const coveredForKind = (e: AgentModelEntry) => input.kind !== undefined && active.some((r) => reservationCovers(r, e));
   const everywhere = applyReservations(
-    TIERS.filter((tier) => !hard || aboveHardFloor(tier))
+    TIERS.filter((tier) => (!hard || aboveHardFloor(tier)) && atOrAbove(tier, escalated?.floor))
       .flatMap((tier) => (input.tiers[tier] ?? []).filter((entry) => !exclusionOf(entry)).map((entry) => ({ entry, tier }))),
     reservations, input.kind, nowMs, (w) => w.entry
   );

@@ -7,6 +7,7 @@ const os = require('node:os');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const path = require('node:path');
+const { until } = require('../test-support/wait.cjs');
 const { pathToFileURL } = require('node:url');
 const { spawn } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
@@ -152,10 +153,6 @@ test('phone floor updates the model on polling and removes it when no longer rep
 const browser = process.env.PHONE_TEST_BROWSER || ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find((p) => fs.existsSync(p));
 // One shared Chrome run measures both widths; isolate HOME/XDG/DBus/DISPLAY so Chrome never
 // blocks on ~/.config, dconf, X11, or a host D-Bus session under full-suite load.
-// A healthy run prints the dump in about 2s, so a first attempt that is silent after 10s is a stalled
-// launch: cut it early and retry instead of waiting out a long timer (attempts x ms stays well under
-// the suite's per-test budget even when two attempts stall).
-const BROWSER_ATTEMPT_MS = 10000;
 // The profile lives on tmpfs when there is one: Chrome's startup and shutdown fsyncs on the profile are
 // what stall under disk writeback, and a RAM-backed profile has no disk to wait on.
 // Chrome bundles a fontconfig whose cache format the system cache lacks, so a fresh XDG_CACHE_HOME makes every launch
@@ -172,22 +169,21 @@ function fontCacheDir() {
 const FONT_CACHE_DIR = fontCacheDir();
 const PROFILE_ROOT = fs.existsSync('/dev/shm') ? '/dev/shm' : os.tmpdir();
 // --dump-dom prints the whole document and only then shuts Chrome down. That shutdown makes serial
-// fsyncs on the profile, and on the merge gate's disk-backed TMPDIR under suite load it outlasted
-// BROWSER_ATTEMPT_MS with the complete result already printed (a hang with stdout=819). So the
+// fsyncs on the profile, and on the merge gate's disk-backed TMPDIR under suite load it took longer
+// than the launch deadline this test once set, with the complete result already printed. So the
 // closing tag ends the run: the dump is the result, and the browser is killed rather than awaited.
 const DUMP_END = /<\/html>\s*$/;
-// A cold headless Chrome can also stall before printing anything under heavy host disk writeback
-// (stdout empty, D-Bus connect and NameHasOwner errors on stderr). That stall is a launch
-// fault, not a layout result, so only the hang is retried; a bad layout still fails at once.
-const BROWSER_LAUNCH_ATTEMPTS = 4;
-// After the kill, a Chrome stuck in uninterruptible fsync can outlive the signal; a wedged disk fails
-// the test after this wait instead of hanging it.
-const BROWSER_KILL_WAIT_MS = 5000;
-// opts lets a test swap the binary, the kill and the wait.
+// No deadline, retry or kill wait: on a loaded host a launch is slow, not stuck, and any wall-clock
+// bound set here turns that into a red. The runner's per-test timeout is the only cap. The browser runs
+// detached, so both ways that cap ends a launch have to take its process group along: t.signal when
+// only the test times out, process exit when `node --test` ends the whole file.
+// opts lets a test swap the binary and the kill, and hear the stderr as it arrives.
+const VIRTUAL_TIME_BUDGET_MS = 1000;
 function launchBrowser(host, profile, opts = {}) {
   const bin = opts.browser || browser;
-  const killWaitMs = opts.killWaitMs ?? BROWSER_KILL_WAIT_MS;
+  const { signal } = opts;
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     // Chrome puts its SingletonSocket under TMPDIR, and a unix socket path tops out near 108 bytes; the suite's nested
     // TMPDIR is longer than that and Chrome aborts at launch. The profile sits on a short root, so it is TMPDIR too.
     const env = { ...process.env, HOME: profile, XDG_CONFIG_HOME: profile, XDG_CACHE_HOME: FONT_CACHE_DIR, TMPDIR: profile };
@@ -196,62 +192,130 @@ function launchBrowser(host, profile, opts = {}) {
       '--no-first-run', '--no-default-browser-check', `--user-data-dir=${profile}`,
       '--disable-background-networking', '--disable-component-update', '--disable-extensions',
       '--disable-sync', '--disable-crash-reporter', '--mute-audio', '--enable-logging=stderr',
-      '--dump-dom', '--virtual-time-budget=1000', '--window-size=800,1000',
+      '--dump-dom', `--virtual-time-budget=${VIRTUAL_TIME_BUDGET_MS}`, '--window-size=800,1000',
       pathToFileURL(host).href], { env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
     let stdout = '', stderr = '', outcome = null;
-    const killGroup = opts.kill ? () => opts.kill(child) : () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } };
-    let exitWait;
-    const deliver = () => { clearTimeout(timeout); clearTimeout(exitWait); outcome.error ? reject(outcome.error) : resolve(outcome.dom); };
-    // A finished dump or a hung attempt decides the run at once and kills the browser; the outcome is
-    // delivered when the browser has exited, so the caller never removes a profile a live Chrome holds.
-    const decide = (result) => { if (outcome) return; outcome = result; clearTimeout(timeout); killGroup();
-      exitWait = setTimeout(() => { outcome = { error: new Error(`browser did not exit ${killWaitMs}ms after kill`) }; deliver(); }, killWaitMs); };
-    const timeout = setTimeout(() => decide({ error: new Error(`browser hung for ${BROWSER_ATTEMPT_MS}ms (stdout=${stdout.length}): ${stderr.slice(-2000)}`) }), BROWSER_ATTEMPT_MS);
+    const killGroup = () => { try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); } };
+    const kill = opts.kill ? () => opts.kill(child) : killGroup;
+    const deliver = () => { signal?.removeEventListener('abort', cancel); process.removeListener('exit', killGroup); outcome.error ? reject(outcome.error) : resolve(outcome.dom); };
+    // A finished dump decides the run at once and kills the browser; the outcome is delivered when
+    // the browser has exited, so the caller never removes a profile a live Chrome holds.
+    const decide = (result) => { if (outcome) return; outcome = result; kill(); };
+    // A cancel always kills the real group, also after a dump whose kill has not taken.
+    function cancel() {
+      outcome ??= { error: new Error(`browser cancelled (stdout=${stdout.length}): ${stderr.slice(-2000)}`) };
+      killGroup();
+    }
+    signal?.addEventListener('abort', cancel, { once: true });
+    // test-support/load-ts.cjs turns the runner's SIGTERM into process.exit, so 'exit' is the last chance.
+    process.once('exit', killGroup);
     child.stdout.on('data', (s) => { stdout += s; if (DUMP_END.test(stdout)) decide({ dom: stdout }); });
-    child.stderr.on('data', (s) => { stderr += s; });
-    child.on('error', (err) => { if (!outcome) outcome = { error: err }; deliver(); });
+    child.stderr.on('data', (s) => { stderr += s; opts.onStderr?.(stderr); });
+    child.on('error', (err) => { outcome ??= { error: err }; deliver(); });
     child.on('exit', () => { if (outcome) deliver(); });
     // A browser that ends by itself first is judged once all its output is read.
     child.on('close', (code) => {
-      if (!outcome) outcome = code === 0 ? { dom: stdout } : { error: new Error(`browser exit ${code}: ${stderr.slice(-2000)}`) };
+      outcome ??= code === 0 ? { dom: stdout } : { error: new Error(`browser exit ${code}: ${stderr.slice(-2000)}`) };
       deliver();
     });
   });
 }
-test('launchBrowser fails clearly when the browser outlives the kill', async () => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-kill-'));
-  const fake = path.join(dir, 'fake-browser.sh');
-  fs.writeFileSync(fake, '#!/bin/sh\necho "<html></html>"\nexec sleep 30\n', { mode: 0o755 });
-  let child;
+// A fake browser: a node script, so a test can gate what it prints and when it exits.
+function fakeBrowser(dir, body) {
+  const file = path.join(dir, 'fake-browser');
+  fs.writeFileSync(file, `#!${process.execPath}\n'use strict';\nconst fs = require('node:fs');\n${body}\n`, { mode: 0o755 });
+  return file;
+}
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch (err) { return err.code === 'EPERM'; } };
+const skipFake = process.platform === 'win32' && 'the fake browser is a POSIX shebang script';
+// Settles to a value either way, so a launch that rejects early never goes unhandled.
+const settled = (promise) => promise.then((dom) => ({ dom }), (error) => ({ error }));
+
+test('launchBrowser waits for a slow browser dump however long it takes', { skip: skipFake }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-slow-'));
+  const up = path.join(dir, 'up'), gate = path.join(dir, 'gate');
+  const fake = fakeBrowser(dir, `fs.writeFileSync(${JSON.stringify(up)}, '');
+(function wait() { if (fs.existsSync(${JSON.stringify(gate)})) return fs.writeSync(1, '<html>slow</html>'); setTimeout(wait, 10); })();`);
   try {
-    const started = Date.now();
-    await assert.rejects(
-      launchBrowser('/x/host.html', dir, { browser: fake, killWaitMs: 300, kill: (c) => { child = c; } }),
-      /browser did not exit 300ms after kill/);
-    assert.ok(Date.now() - started < 5000, 'must reject within the bounded wait');
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let done = false;
+    const launch = settled(launchBrowser('/x/host.html', dir, { browser: fake, signal: t.signal })).finally(() => { done = true; });
+    t.mock.timers.tick(10 * 60 * 1000);
+    t.mock.timers.reset();
+    // A launch that already gave up has killed the fake, which may never have written `up`.
+    await until(() => done || fs.existsSync(up));
+    fs.writeFileSync(gate, '');
+    assert.deepEqual(await launch, { dom: '<html>slow</html>' });
   } finally {
-    if (child) try { process.kill(child.pid, 'SIGKILL'); } catch {}
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('launchBrowser waits for a killed browser to exit however long it takes', { skip: skipFake }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-exit-'));
+  const fake = fakeBrowser(dir, `fs.writeSync(1, '<html></html>'); setInterval(() => {}, 1000);`);
+  let child, asked = false, done = false;
+  try {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    // The kill is withheld: the exit happens only when this test lets it.
+    const launch = settled(launchBrowser('/x/host.html', dir, { browser: fake, signal: t.signal, kill: (c) => { child = c; asked = true; } }))
+      .finally(() => { done = true; });
+    while (!asked && !done) await new Promise((r) => setImmediate(r));
+    t.mock.timers.tick(10 * 60 * 1000);
+    await new Promise((r) => setImmediate(r));
+    assert.equal(done, false, 'nothing may be delivered while the browser is still running');
+    child.kill('SIGKILL');
+    assert.deepEqual(await launch, { dom: '<html></html>' });
+  } finally {
+    if (child) child.kill('SIGKILL');
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('launchBrowser kills the browser group and names the cancel when its signal aborts', { skip: skipFake }, async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-cancel-'));
+  const pids = path.join(dir, 'pids');
+  const fake = fakeBrowser(dir, `const g = require('node:child_process').spawn('sleep', ['300'], { stdio: 'ignore' });
+fs.writeSync(2, 'fake browser stuck\\n');
+fs.writeFileSync(${JSON.stringify(pids + '.tmp')}, JSON.stringify([process.pid, g.pid]));
+fs.renameSync(${JSON.stringify(pids + '.tmp')}, ${JSON.stringify(pids)});
+setInterval(() => {}, 1000);`);
+  const cancel = new AbortController();
+  let started = [], heard = false, done = false;
+  try {
+    const launch = settled(launchBrowser('/x/host.html', dir, { browser: fake, signal: AbortSignal.any([cancel.signal, t.signal]), onStderr: (s) => { heard = s.includes('fake browser stuck'); } }))
+      .finally(() => { done = true; });
+    // stderr and the pid file arrive separately, so seeing the file does not mean the line has been read.
+    await until(() => done || (heard && fs.existsSync(pids)));
+    started = JSON.parse(fs.readFileSync(pids, 'utf8'));
+    cancel.abort();
+    const { error } = await launch;
+    assert.match(String(error && error.message), /^browser cancelled \(stdout=0\): [\s\S]*fake browser stuck/);
+    await until(() => !started.some(alive));
+  } finally {
+    for (const pid of started) try { process.kill(pid, 'SIGKILL'); } catch {}
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 // Chrome bundles its own fontconfig (cache format 11, while the system cache in /var/cache is format 9),
 // so a cache dir inside the per-launch profile makes every launch rescan every installed font: about
-// 400 font files read from disk, which stalled past BROWSER_ATTEMPT_MS on all four attempts under the
+// 400 font files read from disk, which stalled launches for tens of seconds under the
 // merge gate's IO load (stdout=0). Launches must share one font cache that outlives the profile.
-test('launchBrowser points Chrome\'s TMPDIR at the profile, not the suite\'s long TMPDIR', async () => {
+test('launchBrowser points Chrome\'s TMPDIR at the profile, not the suite\'s long TMPDIR', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-sock-'));
   const fake = path.join(dir, 'fake-browser.sh');
   fs.writeFileSync(fake, '#!/bin/sh\necho "<html>$TMPDIR</html>"\n', { mode: 0o755 });
   try {
     const profile = path.join(dir, 'chrome-a');
     fs.mkdirSync(profile);
-    const dom = await launchBrowser('/x/host.html', profile, { browser: fake });
+    const dom = await launchBrowser('/x/host.html', profile, { browser: fake, signal: t.signal });
     assert.equal(dom.trim().replace(/^<html>|<\/html>$/g, ''), profile);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
-test('launchBrowser gives every launch the same font cache, outside its profile', async () => {
+test('launchBrowser gives every launch the same font cache, outside its profile', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phone-cache-'));
   const fake = path.join(dir, 'fake-browser.sh');
   fs.writeFileSync(fake, '#!/bin/sh\necho "<html>$XDG_CACHE_HOME</html>"\n', { mode: 0o755 });
@@ -272,7 +336,43 @@ test('launchBrowser gives every launch the same font cache, outside its profile'
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
-test('long model ID keeps name and status inside the phone row at narrow widths', { skip: !browser && 'Chrome/Chromium unavailable; set PHONE_TEST_BROWSER' }, async () => {
+const skipLayout = !browser && 'Chrome/Chromium unavailable; set PHONE_TEST_BROWSER';
+// Writes host.html with one iframe per width over phone.html, runs one Chrome on it and returns the
+// measurements each iframe posted, keyed by viewport width.
+async function measureLayout(dir, widths, signal) {
+  const host = path.join(dir, 'host.html');
+  fs.writeFileSync(host, `<script>var results = {}; addEventListener('message', function (ev) {
+    results[ev.data.viewport] = ev.data;
+    if (Object.keys(results).length === ${widths.length}) {
+      var out = document.createElement('pre'); out.id = 'geometry';
+      out.textContent = JSON.stringify(results); document.body.appendChild(out);
+    }
+  });</script>${widths.map((w) => `<iframe style="border:0;width:${w}px;height:844px" src="phone.html#secret"></iframe>`).join('')}`);
+  const output = await launchBrowser(host, fs.mkdtempSync(path.join(dir, 'chrome-')), { signal });
+  const match = output.match(/<pre id="geometry">([^<]+)<\/pre>/);
+  assert.ok(match, 'browser must report layout measurements');
+  return JSON.parse(match[1]);
+}
+// Chrome's helper processes were killed mid-shutdown and can finish one last write as they die.
+const removeLayoutDir = (dir) => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+
+// --virtual-time-budget counts virtual time only, so wall time spent in page script cannot expire it.
+// Each iframe burns by the clock (Date.now runs on during a synchronous script) for longer than the whole budget.
+test('headless layout dump keeps geometry when the iframes burn wall time', { skip: skipLayout }, async (t) => {
+  const widths = [320, 390];
+  const BURN_MS = VIRTUAL_TIME_BUDGET_MS * 1.5;
+  const dir = fs.mkdtempSync(path.join(PROFILE_ROOT, 'phone-burn-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'phone.html'), `<script>var from = Date.now(), burned = 0; while (burned < ${BURN_MS}) burned = Date.now() - from;
+      setTimeout(function () { parent.postMessage({ viewport: innerWidth, burned: burned }, '*'); }, 300);</script>`);
+    const results = await measureLayout(dir, widths, t.signal);
+    assert.deepEqual(Object.keys(results).map(Number), widths);
+    for (const width of widths) assert.ok(results[width].burned >= BURN_MS, `${width}px burned ${results[width].burned}ms`);
+  } finally {
+    removeLayoutDir(dir);
+  }
+});
+test('long model ID keeps name and status inside the phone row at narrow widths', { skip: skipLayout }, async (t) => {
   const model = 'gpt-' + 'long-model-identifier-'.repeat(16);
   // The page renders only after this stubbed fetch resolves; a delay past the old fixed 100ms probe timer makes the race deterministic (fails on the parent, passes with the render wait).
   const FETCH_DELAY_MS = 300;
@@ -313,24 +413,7 @@ test('long model ID keeps name and status inside the phone row at narrow widths'
   fs.writeFileSync(path.join(dir, 'phone.html'), html);
   try {
     const widths = [320, 390];
-    const host = path.join(dir, 'host.html');
-    fs.writeFileSync(host, `<script>var results = {}; addEventListener('message', function (ev) {
-      results[ev.data.viewport] = ev.data;
-      if (Object.keys(results).length === ${widths.length}) {
-        var out = document.createElement('pre'); out.id = 'geometry';
-        out.textContent = JSON.stringify(results); document.body.appendChild(out);
-      }
-    });</script>${widths.map((w) => `<iframe style="border:0;width:${w}px;height:844px" src="phone.html#secret"></iframe>`).join('')}`);
-    let output;
-    for (let attempt = 1; ; attempt++) {
-      const profile = fs.mkdtempSync(path.join(dir, 'chrome-'));
-      try { output = await launchBrowser(host, profile); break; } catch (err) {
-        if (attempt >= BROWSER_LAUNCH_ATTEMPTS || !/^browser hung for/.test(err.message)) throw err;
-      }
-    }
-    const match = output.match(/<pre id="geometry">([^<]+)<\/pre>/);
-    assert.ok(match, 'browser must report layout measurements');
-    const results = JSON.parse(match[1]);
+    const results = await measureLayout(dir, widths, t.signal);
     for (const width of widths) {
       const result = results[width];
       assert.ok(result, `missing layout measurement for ${width}px`);
@@ -341,7 +424,6 @@ test('long model ID keeps name and status inside the phone row at narrow widths'
       }
     }
   } finally {
-    // Chrome's helper processes were killed mid-shutdown and can finish one last write as they die.
-    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    removeLayoutDir(dir);
   }
 });

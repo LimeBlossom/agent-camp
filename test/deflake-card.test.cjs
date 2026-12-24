@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { cardSteps, isTestsStep } = loadTs('src/shared/cardSteps.ts');
@@ -20,7 +21,7 @@ async function floor(t) {
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   hive.writeTasks([{ id: 'task-merging', title: 'Some merge', status: 'doing', project: 'PokeCamp', priority: 'high', dependsOn: [] }]);
   const deflakes = () => hive.tasks().tasks.filter((x) => x.title === `Deflake ${FILE}`);
-  const logRows = () => { hive.appends.flushSync(); return fs.readFileSync(path.join(hive.root(), 'log.jsonl'), 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l)); };
+  const logRows = () => { hive.appends.flushSync(); return logText(hive).split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l)); };
   const logKinds = () => logRows().map((r) => r.kind);
   return { hive, deflakes, logKinds, logRows };
 }

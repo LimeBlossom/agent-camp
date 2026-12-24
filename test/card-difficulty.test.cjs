@@ -7,7 +7,7 @@ const { indexSource } = require('../test-support/main-source.cjs');
 
 const { hardestOpenDifficulty, engineOrderFor, isDifficulty } = loadTs('src/shared/difficulty.ts');
 const { tierWalk } = loadTs('src/shared/modelTiers.ts');
-const { CAMP_EFFORT, launchEffort, ledgerEffort } = loadTs('src/shared/effort.ts');
+const { DEFAULT_EFFORT, launchEffort, ledgerEffort } = loadTs('src/shared/effort.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { summarizeLedger } = loadTs('src/main/engineLedger.ts');
 
@@ -37,14 +37,14 @@ test('spawn engines keep the request order; hard only sends weak engines to the 
   assert.deepEqual(engineOrderFor(engines, undefined), engines);
 });
 
-test('every Claude and Codex session launches at medium; agy carries effort in its slug and passes none', () => {
-  assert.equal(CAMP_EFFORT, 'medium');
-  assert.equal(launchEffort('claude'), 'medium');
-  assert.equal(launchEffort('codex'), 'medium');
-  assert.equal(launchEffort('antigravity'), undefined);
-  assert.equal(ledgerEffort('claude'), 'medium');
-  assert.equal(ledgerEffort('codex'), 'medium');
-  assert.equal(ledgerEffort('antigravity'), 'default');
+test('every Claude and Codex session launches at the given effort; agy carries it in its slug and passes none', () => {
+  assert.equal(DEFAULT_EFFORT, 'high');
+  assert.equal(launchEffort('claude', 'high'), 'high');
+  assert.equal(launchEffort('codex', 'low'), 'low');
+  assert.equal(launchEffort('antigravity', 'high'), undefined);
+  assert.equal(ledgerEffort('claude', 'high'), 'high');
+  assert.equal(ledgerEffort('codex', 'low'), 'low');
+  assert.equal(ledgerEffort('antigravity', 'high'), 'default');
 });
 
 test('difficulty no longer maps to an effort', () => {
@@ -99,7 +99,7 @@ test('fresh session difficulty follows the next card, including priority and doi
   assert.equal(ctx.cardDifficulty('bulb'), undefined, 'later cards cannot override an unset current card');
 });
 
-test('the Boss on a hard card launches at medium and the ledger records what the launch used', () => {
+test('the Boss on a hard card launches at the set effort and the ledger records what the launch used', () => {
   const fs = require('node:fs');
   const path = require('node:path');
   const ts = require('typescript');
@@ -108,11 +108,11 @@ test('the Boss on a hard card launches at medium and the ledger records what the
   const fn = source.match(/function spawnEffort\(id: string, provider: string\): EffortLevel \| undefined \{[\s\S]*?\n\}/)[0];
   const decl = "const spawnedEffort = new Map<string, string>();";
   assert.ok(source.includes(decl));
-  const ctx = { launchEffort, ledgerEffort };
+  const ctx = { launchEffort, ledgerEffort, effortFor: () => 'high', sessionCard: () => undefined };
   vm.createContext(ctx);
   vm.runInContext(ts.transpileModule(decl + '\n' + fn + '\nthis.spawnEffort = spawnEffort; this.spawnedEffort = spawnedEffort;', { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText, ctx);
-  assert.equal(ctx.spawnEffort('god', 'claude'), 'medium');
-  assert.equal(ctx.spawnedEffort.get('god'), 'medium', 'a hard card used to record "default" while launching xhigh');
+  assert.equal(ctx.spawnEffort('god', 'claude'), 'high');
+  assert.equal(ctx.spawnedEffort.get('god'), 'high', 'a hard card used to record "default" while launching xhigh');
   assert.equal(ctx.spawnEffort('w1', 'antigravity'), undefined);
   assert.equal(ctx.spawnedEffort.get('w1'), 'default');
 });

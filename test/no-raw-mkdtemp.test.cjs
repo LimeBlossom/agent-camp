@@ -15,7 +15,6 @@ const HELPER = path.join('src', 'main', 'campTempDir.ts');
 const ALLOWED = {
   'src/main/campAppImageLaunch.ts': 'holds only the stderr log of a detached AppImage launch, disposed by the launcher; no worktree',
   'src/main/codexHelperInspection.ts': 'private jail /tmp (asserted in the function), removed in the same finally; no worktree',
-  'src/main/gtMergeSuite.ts': 'a run folder inside the reused md-gt-gate tree, owned by that gate and cleared by it',
   'src/main/hiveShot.ts': 'a Chrome profile whose socket path must stay short; no worktree',
   'src/main/mainServices.ts': 'review trees under the hive scratch root, reclaimed by scratchReclaim, not the temp root',
   'src/main/mergePreflight.ts': 'the preflight run-report folder under camp-preflight, kept 24 h on purpose as evidence',

@@ -19,6 +19,7 @@ require.cache[electron] = {
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { HookServer } = loadTs('src/main/hooks.ts');
+const { HOOK_FRAME_JS } = loadTs('src/main/hookFrame.ts');
 
 const REFUSAL = "error: cannot lock ref 'refs/heads/lime/local': Read-only file system";
 
@@ -33,10 +34,13 @@ async function serverWith(t, agents, { projects = [{ name: 'PokeCamp', repo: '/r
   return new HookServer(hive, () => null, () => ({ notifications: false }));
 }
 
-const post = (agentId, over = {}) => ({
+const campFrame = new Function(`${HOOK_FRAME_JS}\nreturn campFrame;`)();
+
+/** The payload as the server gets it: framed by the shim's own code, which drops undeclared fields. */
+const post = (agentId, over = {}) => JSON.parse(campFrame({
   hook_event_name: 'PostToolUseFailure', agent_id: agentId, session_id: 'sess-1', tool_name: 'Bash', tool_use_id: 'toolu_1',
   tool_input: { command: 'git branch -f lime/local HEAD' }, error: REFUSAL, ...over
-});
+}).text);
 
 const contextOf = (res) => (res && res.hookSpecificOutput && res.hookSpecificOutput.additionalContext) || '';
 
@@ -54,6 +58,15 @@ test('a worker whose base update was refused gets the merge-tool line, on a fail
   assert.match(failure, /finish_card/);
   const ok = contextOf(await server.handle(post('grookey-1', { hook_event_name: 'PostToolUse', error: undefined, tool_response: { stderr: REFUSAL } })));
   assert.match(ok, /merge tool/);
+});
+
+test('a Claude worker\'s generated settings send failed tool calls to the shim', async (t) => {
+  const server = await serverWith(t, AGENTS);
+  const settings = JSON.parse(fs.readFileSync(path.join(server.hive.root(), 'agents', 'grookey-1', 'settings.json'), 'utf8'));
+  const failure = settings.hooks.PostToolUseFailure;
+  assert.ok(failure, 'without this entry Claude never runs the shim for a failed call, so the notice cannot fire');
+  assert.equal(failure[0].matcher, '*');
+  assert.match(failure[0].hooks[0].command, /cth-hook\.cjs/);
 });
 
 test('the Boss never gets the worker text', async (t) => {

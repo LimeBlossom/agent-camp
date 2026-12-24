@@ -45,6 +45,7 @@ const {
   makeRepos,
   floor
 } = require('../test-support/approved-merge-fixture.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 
 // ── The answer classifier ────────────────────────────────────────────────────
@@ -337,7 +338,7 @@ test('target moved, the pick conflicts, the worker is archived: the card moves t
   assert.match(f.get().notes, /conflict/i);
   assert.deepEqual(f.fresh, [['w2', 'c']], 'the new worker starts fresh on the card');
   await f.hive.flushWrites();
-  const rows = fs.readFileSync(path.join(f.hive.root(), 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const rows = logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.ok(rows.some((r) => r.kind === 'approved-merge-rebase' && r.id === 'c'), 'the rebase is logged');
   assert.equal(f.bossMail().length, 1, 'the Boss hears it');
 });
@@ -635,7 +636,7 @@ test('target moved, the pick conflicts, the worker is switched OFF: the card mov
   assert.ok(f.get().approveAction.pendingRebase, 'the approval is held for the retry');
   assert.deepEqual(f.fresh, [['w2', 'c']], 'the new worker starts fresh on the card');
   await f.hive.flushWrites();
-  const rows = fs.readFileSync(path.join(f.hive.root(), 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const rows = logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.ok(rows.some((r) => r.kind === 'approved-merge-rebase' && r.id === 'c'), 'the rebase is logged');
 });
 
@@ -653,7 +654,7 @@ test('target moved, the pick conflicts, the worker is on hold: the card moves to
   assert.ok(f.get().approveAction.pendingRebase, 'the approval is held for the retry');
   assert.deepEqual(f.fresh, [['w2', 'c']], 'the new worker starts fresh on the card');
   await f.hive.flushWrites();
-  const rows = fs.readFileSync(path.join(f.hive.root(), 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const rows = logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.ok(rows.some((r) => r.kind === 'approved-merge-rebase' && r.id === 'c'), 'the rebase is logged');
 });
 

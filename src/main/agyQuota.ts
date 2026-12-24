@@ -14,7 +14,7 @@ import { ipcMain } from './electronBridge';
 import { resolveCommand, userShellPath } from './shellEnv';
 import { AGY_PROBE_PRIORITY, inAgentScope } from './agentScope';
 import { agyCliEnv, agySignInHandler } from './agySignIn';
-import { AgyQuotaGauge } from './agyQuotaGauge';
+import { AgyQuotaGauge, retryDownProbe } from './agyQuotaGauge';
 import { ensureKilled } from './procKill';
 import { AGY_NO_POOLS_ERROR, AGY_NO_QUOTA_MENU_ERROR, agyChipNotice, agyFirstScreenError, agyQuotaForEngines, classifyAgyScreen, firstAgyScreen, parseAgyQuota, type AgyQuota, type AgyScreen } from './agyQuotaParse';
 
@@ -112,6 +112,10 @@ export function probeAgyQuota(cwd: string, timeoutMs = 90_000): Promise<{ quota:
 
 let lastGauge: AgyQuotaGauge | null = null;
 
+export function agySignedOut(): boolean {
+  return lastGauge?.get().signedOut === true;
+}
+
 export function readLastAgyQuota(): AgyQuota | null {
   return lastGauge ? lastGauge.get().quota : null;
 }
@@ -122,7 +126,7 @@ export function initAgyQuota(
   preferredWorkspaces: () => Array<string | null | undefined>,
   log: (event: Record<string, unknown>) => void
 ): () => AgyQuota | null {
-  const gauge = new AgyQuotaGauge(probeAgyQuota, () => trustedAgyWorkspace(preferredWorkspaces()), log);
+  const gauge = new AgyQuotaGauge(retryDownProbe(probeAgyQuota),() => trustedAgyWorkspace(preferredWorkspaces()), log);
   lastGauge = gauge;
   ipcMain.handle('agyQuota:get', () => gauge.get().quota);
   ipcMain.handle('agyQuota:refresh', async () => { await gauge.refresh(false); return gauge.get().quota; });

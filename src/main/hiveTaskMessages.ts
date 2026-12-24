@@ -4,7 +4,7 @@ import { AGENT_CONFIG_ACT, type AgentBalancerState, type AgentModelEntry, type A
 import { cardAuthor, cardOwner } from '../shared/settleHandoff';
 import { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT, openCardsFor, validateArchiveRequest, validateUnarchiveRequest } from '../shared/agentArchive';
 import { type AgentProvider, inferAgentProvider } from '../shared/agentProvider';
-import { BACKLOG_PROPOSAL_REFUSAL, type TaskAct, type TaskPlan, bossAdditionMail, joinNote, normalizePoolEdit, planTaskMessage, taskRefusalBody, unparkPlan } from './taskPatch';
+import { BACKLOG_PROPOSAL_REFUSAL, type TaskAct, type TaskPlan, bossAdditionMail, joinNote, type PoolEditSources, checkPoolEdit, planTaskMessage, taskRefusalBody, unparkPlan } from './taskPatch';
 import { BOSS_PUSH_ACT, type BossPushResult, validateBossPush } from './bossPush';
 import { CAPTURE_MAX_CONCURRENT, CAPTURE_PAGE_ACT, type CapturePageRequest, validateCapturePageRequest } from '../shared/pageCapture';
 import { CLEAR_PIN_ACT, type ClearPinResult, validateClearPinRequest } from '../shared/agentClearPin';
@@ -30,6 +30,7 @@ import { branchInWorkerNamespace, senderWorkerName } from './doneCard';
 import { cardRelationError, editCardRelations } from '../shared/cardRelations';
 import { artifactNeedFor } from './artifactCard';
 import { cleanupMergedWorktree } from './approvedMerge';
+import { carryToReviewedHead } from './symptomHold';
 import { dispatcherEditRefusal } from '../shared/bossLane';
 import { hiveScratchRoot } from './workspacePaths';
 import { VAULT_PASS_ACT, nextVaultPass, pendingPassFor, vaultPassBrief, vaultPassForWake, vaultPassRequest, vaultPassWakeReason } from './vaultPass';
@@ -189,6 +190,13 @@ export function withProposalShelving(this: HiveManager, act: TaskAct, body: unkn
 
 
 
+/** What the pool check reads, for the plan and the write alike. */
+export function poolEditSources(this: HiveManager): PoolEditSources {
+  return { knownAgentIds: this.knownPoolWorkers(), poolOwnerSettled: this.poolOwnerSettled, bossId: this.bossId(), ownerQuotaBlocked: this.ownerQuotaBlocked, agentOff: this.agentOff, workerNeeds: this.poolWorkerNeedsSource };
+}
+
+
+
 /** Every check of a task edit that changes nothing: the plan, then the holds that can refuse it. */
 export function planTaskEdit(this: HiveManager, sender: string, act: TaskAct, rawBody: unknown, doneAutoBlock = false): { plan: TaskPlan; ledger: unknown[] | null; isBoss: boolean; before: HiveTask | undefined; dependentsBefore: HiveTask[] } {
   const reg = this.registry();
@@ -200,7 +208,7 @@ export function planTaskEdit(this: HiveManager, sender: string, act: TaskAct, ra
   const body = shelved.body;
   const dispatcherRefusal = dispatcher ? dispatcherEditRefusal(act, body) : null;
   let plan: TaskPlan = dispatcherRefusal ? { ok: false, reason: dispatcherRefusal } : shelved.error ? { ok: false, reason: shelved.error } : ledger
-    ? planTaskMessage({ act, body, sender, senderRole: reg.agents[sender]?.role, isBoss, doneAutoBlock, tasks: ledger, now: new Date().toISOString(), closingTime, knownAgentIds: this.knownPoolWorkers(), workerNeeds: this.poolWorkerNeedsSource, poolOwnerSettled: this.poolOwnerSettled, ownerQuotaBlocked: this.ownerQuotaBlocked, agentOff: this.agentOff, bossId: this.bossId(), poolWorkers: this.poolWorkerCountSource?.(), spawnedWorkers: this.spawnedWorkersList(), escalationTarget: (card) => this.escalationTargetFor(card.assignee), dirtyFiles: (card) => this.dirtyCardFiles(sender, card), reviewFindingIds: (card) => findingIdsForCard(this.root() ?? undefined, card), reviewerId: reviewerSeatIdsOf(reg.agents as never), branchHead: (d) => this.suiteDeclineBranchHead(d.repo, d.branch), unityInFlight: (agentId, cardId) => unityWaitingCardIds(this.root(), agentId).has(cardId) })
+    ? planTaskMessage({ act, body, sender, senderRole: reg.agents[sender]?.role, isBoss, doneAutoBlock, tasks: ledger, now: new Date().toISOString(), closingTime, ...this.poolEditSources(), poolWorkers: this.poolWorkerCountSource?.(), spawnedWorkers: this.spawnedWorkersList(), escalationTarget: (card) => this.escalationTargetFor(card.assignee), dirtyFiles: (card) => this.dirtyCardFiles(sender, card), reviewFindingIds: (card) => findingIdsForCard(this.root() ?? undefined, card), reviewerId: reviewerSeatIdsOf(reg.agents as never), branchHead: (d) => this.suiteDeclineBranchHead(d.repo, d.branch), unityInFlight: (agentId, cardId) => unityWaitingCardIds(this.root(), agentId).has(cardId), dirtyHolderLive: (cardId) => { const holder = (ledger as HiveTask[] | null)?.find((t) => t?.id === cardId)?.dirtyWorktreeWait?.holder; return holder && this.isLive(holder) ? holder : null; } })
     : { ok: false, reason: 'tasks.json is unreadable right now; send the same message again in a minute' };
   if (plan.ok && plan.kind === 'patch' && !isBoss && plan.patch.stepsDone) {
     const hold = this.baseCheckHold(sender, plan.id);
@@ -272,13 +280,16 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
   const body = rawBody;
   const newNetHigherHold = plan.ok && plan.kind === 'patch' && plan.patch.approvalRequired === true && before?.approvalRequired !== true && !isBoss;
   let applied = false;
+  // Why the write refused; left unset when the card is simply gone from the ledger.
+  let refusal: string | undefined;
+  const refused = (why: string): void => { refusal = why; };
   let closeOutcome: TaskEditOutcome | null = null;
   let closeNote = '';
   const askHeld = plan.ok && plan.kind === 'patch' && this.holdMergeAskForReview(plan.patch as Record<string, unknown>, before);
   if (plan.ok) {
     applied = plan.kind === 'create'
-      ? this.addTask(plan.card as unknown as HiveTask)
-      : this.patchTask(plan.id, plan.patch as Partial<Omit<HiveTask, 'id'>>, isBoss ? { actor: sender, note: sentNotesAppend(body) } : undefined);
+      ? this.addTask(plan.card as unknown as HiveTask, refused)
+      : this.patchTask(plan.id, plan.patch as Partial<Omit<HiveTask, 'id'>>, { ...(isBoss ? { actor: sender, note: sentNotesAppend(body) } : {}), refused });
   }
   if (plan.ok && plan.kind === 'patch' && applied) this.cardPatchedObserver?.(sender, String(plan.id));
   if (plan.ok && applied && plan.difficultyRaised) this.appendLog({ kind: 'claude-config-difficulty-raised', from: sender, cardId: String(plan.id), sent: plan.difficultyRaised.from, to: 'hard' });
@@ -309,7 +320,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
     const addition = bossAdditionMail({ ...before, ...plan.patch }, { sender, isBoss, godId: this.registry().godId ?? 'god', before }, sentBody);
     if (addition) this.send({ to: addition.to, act: 'inform', subject: addition.subject, body: addition.body }, 'harness');
   }
-  let reason = plan.ok ? (applied ? undefined : 'the ledger changed under the edit; send it again') : plan.reason;
+  let reason = plan.ok ? (applied ? undefined : refusal ?? 'the ledger changed under the edit; send it again') : plan.reason;
   // An ask the ledger did not keep is refused, never ok: read the live card back for the planned ask (card 663).
   if (!reason && plan.ok && plan.kind === 'patch' && applied && Array.isArray(plan.patch.humanQA)) {
     const asked = [...plan.patch.humanQA].reverse().find((e) => e && (e as { askedBy?: string }).askedBy === sender) as { q?: string } | undefined;
@@ -404,7 +415,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
     if (suite && typeof suite !== 'string') {
       const root = this.root();
       const queueCloseSuite = (plan: QueuedCampSuite, retries: number): void => {
-        this.queueCampSuite(plan, () => this.root() === root, (evidence) => {
+        this.queueCampSuite(this.clearForBossClose(plan), () => this.root() === root, (evidence) => {
           if (this.root() !== root) return;
           const card = (this.readLedger() as HiveTask[] | null)?.find((task) => task.id === cardId);
           if (card?.status !== 'done' || card.merge === false || card.assignee !== assignee) return;
@@ -482,7 +493,9 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
       return { ...outcome, note: `stays todo: waits on ${handedOffWaitLabel(now, tasks)}` };
     }
   }
-  if (!reason) return closeNote ? { ...outcome, note: closeNote } : outcome;
+  // A Unity park keeps the card doing (taskPatch.ts): the reply says so, so the worker does not park again.
+  const parkedOnUnity = !reason && plan.ok && plan.kind === 'patch' && (plan.patch as { unityBroker?: unknown }).unityBroker !== undefined;
+  if (!reason) return closeNote ? { ...outcome, note: closeNote } : parkedOnUnity ? { ...outcome, note: 'parked on your Unity run: the card stays doing and no re-park is needed' } : outcome;
   const refusalMail = { subject: `${act} refused${plan.id ? ` for ${plan.id}` : ''}: ${reason}`, body: taskRefusalBody(act, body, reason) };
   if (!awaited) this.deliverTaskRefusalMail(sender, refusalMail);
   return awaited ? { ...outcome, refusalMail } : outcome;
@@ -1307,26 +1320,33 @@ export function readLedger(this: HiveManager): unknown[] | null {
 
 
 
+export const LEDGER_WRITE_FAILED = 'tasks.json could not be written; send it again in a minute';
+
+
+
 /** Append one card against the latest on-disk ledger. Renderer callers must
  *  use this instead of re-writing a collection they read before another
  *  source (webhook, Slack, god, voice) added work. Idempotent by task id. */
-export function addTask(this: HiveManager, task: HiveTask): boolean {
+export function addTask(this: HiveManager, task: HiveTask, refused?: (why: string) => void): boolean {
+  const refuse = (why: string): false => { refused?.(why); return false; };
   if (task.assignment !== undefined || task.preferredAssignee !== undefined) {
     task = { ...task };
-    if (normalizePoolEdit({}, task as unknown as Record<string, unknown>, this.knownPoolWorkers())) return false;
+    const poolError = checkPoolEdit({}, task as unknown as Record<string, unknown>, this.poolEditSources(), false);
+    if (poolError) return refuse(poolError);
   }
   const artifactNeeds = artifactNeedFor(task);
   if (artifactNeeds) task = { ...task, needs: artifactNeeds as HiveTask['needs'] };
-  if (this.archiveHold) { const queued = task; this.archiveHold.push(() => { this.addTask(queued); }); return true; }
+  if (this.archiveHold) { const queued = task; this.archiveHold.push(() => { this.addTask(queued, refused); }); return true; }
   const ledger = this.tasks() as { tasks?: HiveTask[] };
   const tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
-  if (tasks.some((current) => current?.id === task.id)) return false;
+  if (tasks.some((current) => current?.id === task.id)) return refuse(`a card with id ${task.id} already exists`);
   // An id taken in the archive is taken (card 5368).
-  if (this.doneArchiveIndex()?.has(task.id)) return false;
+  if (this.doneArchiveIndex()?.has(task.id)) return refuse(`id ${task.id} belongs to an archived card`);
   const next = [...tasks, task];
-  if (task.related === undefined && task.supersededBy === undefined) return this.writeTasks(next);
-  if (cardRelationError(tasks, task.id, task.related, task.supersededBy)) return false;
-  return this.writeTasks(editCardRelations(next, { ...task }, undefined, new Date().toISOString()) as HiveTask[]);
+  if (task.related === undefined && task.supersededBy === undefined) return this.writeTasks(next) || refuse(LEDGER_WRITE_FAILED);
+  const relationError = cardRelationError(tasks, task.id, task.related, task.supersededBy);
+  if (relationError) return refuse(relationError);
+  return this.writeTasks(editCardRelations(next, { ...task }, undefined, new Date().toISOString()) as HiveTask[]) || refuse(LEDGER_WRITE_FAILED);
 }
 
 
@@ -1436,7 +1456,8 @@ export function blockCardWithNote(this: HiveManager, id: string, note: string, e
 /** Patch one card against the latest on-disk ledger, preserving unrelated
  *  cards and fields (notably webhook.tokenHash and Slack thread metadata). */
 /** `opts.actor` names who made a deliberate edit (the Boss, Lime): a doing card it freezes interrupts the assignee. */
-export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<HiveTask, 'id'>>, opts: { actor?: string; note?: string } = {}): boolean {
+export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<HiveTask, 'id'>>, opts: { actor?: string; note?: string; refused?: (why: string) => void } = {}): boolean {
+  const refuse = (why: string): false => { opts.refused?.(why); return false; };
   // A migration holds the ledger: the patch lands after it, on whatever ledger it leaves (card 5368).
   if (this.archiveHold) { this.archiveHold.push(() => { this.patchTask(id, patch, opts); }); return true; }
   const ledger = this.tasks() as { tasks?: HiveTask[] };
@@ -1451,11 +1472,12 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
     index = tasks.length - 1;
   }
   const before = tasks[index];
-  if (isNextPriority(patch.priority) && opts.actor !== 'lime' && !this.isBossActor(opts.actor)) return false;
-  if (before.supersededBy && (patch.humanQA || patch.merge === true || (patch.status && patch.status !== 'done'))) return false;
+  if (isNextPriority(patch.priority) && opts.actor !== 'lime' && !this.isBossActor(opts.actor)) return refuse('only Lime or the Boss may set next priority');
+  if (before.supersededBy && (patch.humanQA || patch.merge === true || (patch.status && patch.status !== 'done'))) return refuse(`card ${id} is superseded by ${before.supersededBy}; it takes no new ask, merge or status other than done`);
   if (before.assignment === 'pool' || patch.assignment !== undefined || patch.preferredAssignee !== undefined) {
     patch = { ...patch };
-    if (normalizePoolEdit({ ...before }, patch, this.knownPoolWorkers(), this.poolOwnerSettled, this.bossId())) return false;
+    const poolError = checkPoolEdit({ ...before }, patch, this.poolEditSources(), this.isBossLaneActor(opts.actor));
+    if (poolError) return refuse(poolError);
   }
   const next = tasks.slice();
   const card: HiveTask = { ...before, ...patch, id };
@@ -1507,11 +1529,16 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
   if (card.status !== 'done' && card.vaultPass?.state === 'pending') card.vaultPass = undefined;
   const queuedPass = patch.vaultPass === undefined ? pendingPassFor(before, card, now) : null;
   if (queuedPass && this.vaultKeeperId()) card.vaultPass = queuedPass;
+  // Card 711: a review head or a verified head that is a same-patch rebase of the checked commit carries the check.
+  const carried = patch.reviewPassed || patch.symptomCheckVerified ? carryToReviewedHead(this, card) : undefined;
   next[index] = card;
   const editsRelations = patch.related !== undefined || patch.supersededBy !== undefined;
-  if (editsRelations && cardRelationError(tasks, id, patch.related, patch.supersededBy)) return false;
+  const relationError = editsRelations ? cardRelationError(tasks, id, patch.related, patch.supersededBy) : undefined;
+  if (relationError) return refuse(relationError);
   const saved = editsRelations ? editCardRelations(next, { ...card }, { ...before }, now) as HiveTask[] : next;
   const ok = this.writeTasks(saved);
+  if (!ok) opts.refused?.(LEDGER_WRITE_FAILED);
+  if (ok && carried) this.appendCardNote(id, carried);
   if (ok && queuedPass && saved[index].vaultPass === queuedPass) this.appendLog({ kind: 'vault-pass-queued', id, sha: queuedPass.sha });
   // Card 869: a review card that ends clears the reviewer stamp it left on its parent (only if the stamp is its own).
   const closedReviewOf = ok && before.reviewOf?.card && !REVIEW_CARD_TERMINAL.has(String(before.status)) && REVIEW_CARD_TERMINAL.has(String(saved[index].status)) ? before.reviewOf.card : undefined;

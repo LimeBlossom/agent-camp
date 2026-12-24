@@ -12,6 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { KillLedger, suspectsFromPs } = loadTs('src/main/killLedger.ts');
@@ -26,7 +27,7 @@ async function freshHive(t) {
 
 async function exitRows(home, hive) {
   await hive.flushWrites();
-  return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').split('\n').filter(Boolean)
+  return logText(hive).split('\n').filter(Boolean)
     .map((l) => JSON.parse(l)).filter((r) => r.kind === 'agent-exit');
 }
 

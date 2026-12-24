@@ -73,6 +73,8 @@ export interface AgentCardProps {
   badgeTitle?: string;
   /** Why the agent is stopped while it owns a doing card (stoppedWhy); replaces the context line. */
   stoppedWhy?: string;
+  /** Why this idle worker has no card (usePoolIdle). */
+  idleLine?: string;
   /** The one-click ways to clear it; shown with stoppedWhy. */
   onStoppedFix?: (action: 'nudge' | 'restart') => void;
   /** "Interrupted 17:42 CST by Boss (killed 2)" (shared/agentInterruptView.ts); shown in the note row while it lasts. */
@@ -91,7 +93,7 @@ const fmtBig = (n: number): string =>
 export function AgentCard({
   name, character, accent, status, ptyId, project, description, toolsBlocked, halted, onClearHalt, jobs, jobKillNotice, jobClearError, onClearJobs, action, progress = 0,
   contextTokens, contextLimit, loadContextRead, selected, isGod, onClick, onRename,
-  doingCount = 0, cardName, onTaskNoteClick, draggable, note, onEditNote, modelLabel, contextNa, badgeLabel, badgeTitle, stoppedWhy, onStoppedFix, interruptLine
+  doingCount = 0, cardName, onTaskNoteClick, draggable, note, onEditNote, modelLabel, contextNa, badgeLabel, badgeTitle, stoppedWhy, onStoppedFix, interruptLine, idleLine
 }: AgentCardProps) {
   const { t } = useTranslation();
   const [hover, setHover] = useState(false);
@@ -183,9 +185,11 @@ export function AgentCard({
   const jobBadge = agentJobsBadge({ status, halted, jobs, now });
   const effectiveBadgeLabel = badgeLabel ?? jobBadge?.label;
   const effectiveBadgeTitle = badgeTitle ?? jobBadge?.title;
-  const infoLine = jobInfoLine ?? stoppedWhy ?? tileInfoLine({ status, action, cardName, description, project });
+  const shownIdleLine = jobInfoLine || stoppedWhy ? undefined : idleLine;
+  const infoLine = jobInfoLine ?? stoppedWhy ?? shownIdleLine ?? tileInfoLine({ status, action, cardName, description, project });
   const infoTitle = jobInfoLine && jobs?.length
     ? agentJobsTooltip(jobs, now)
+    : shownIdleLine ? `${shownIdleLine} · ${project}`
     : `${description?.trim() ? `${description.trim()} · ` : ''}${project}${action && status !== 'idle' ? ` · ${action}` : ''}`;
   const noteFirstLine = (note ?? '').split('\n').find((l) => l.trim()) ?? '';
   // Shrinks before the note's 48px floor, so a long model name never hides the note.
@@ -338,8 +342,13 @@ export function AgentCard({
 
             {/* Context line: action while working, description while idle. */}
             <div
+              data-idle-line={shownIdleLine ? '1' : undefined}
               title={infoTitle}
-              style={{
+              style={shownIdleLine ? {
+                // Two lines, so a reason is never cut off on the fixed-size card.
+                fontSize: 10.5, lineHeight: '12px', color: 'var(--cth-ink-700)',
+                height: 24, flexShrink: 0, overflow: 'hidden', overflowWrap: 'anywhere'
+              } : {
                 fontSize: 11, lineHeight: '14px',
                 color: 'var(--cth-ink-500)',
                 whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis'

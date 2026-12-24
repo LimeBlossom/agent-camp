@@ -1,14 +1,22 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { copyFile, mkdir, mkdtemp, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
+import { existsSync, lstatSync } from 'node:fs';
+import { copyFile, mkdir, readFile, readdir, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { suiteRegressions, type CampSuitePlan, type CampSuiteResult, type SuiteFailure, type SuiteRun } from './campMergeSuite';
+import { gateRequestSettled, newGateRequestId } from './gateRequests';
+import { BROKER_CLAIM_WAIT_MS, brokerQueueWait } from './brokerQueueWait';
 import { cleanGitEnv } from './suiteNode';
-import { inAgentScope } from './agentScope';
-import { execInGroup } from './jobDeadline';
+import { inGateScope } from './agentScope';
+import { execGateJob, NO_BUILD_SERVERS } from './gateJob';
+import { campTempDirAsync } from './campTempDir';
+import { currentGateCpuWeight, RUN_FOLDER_KIND, sweepRunFolders, timedLane, type GateLaneRow } from './gtGateLane';
+import { errorText, judgeCore, laneResults, outputTail, voidedRunError } from './gtLaneOutput';
+import { seedGateVendorFiles } from './gtGateSeed';
+import type { GitignoredAssets } from './unityAssetMounts';
+import type { HeldLibrary } from './sharedLibrary';
 
 // Card 3987: Camp gates a WWR (GT) merge itself. On the candidate and on the base head it runs the Core fast suite,
 // reads the Unity compile errors and runs EditMode, then declines only the failures the base does not already have.
@@ -30,6 +38,17 @@ export function touchesUnity(paths: readonly string[]): boolean {
   return paths.some((p) => GT_UNITY_INPUTS.some((dir) => p.startsWith(dir)));
 }
 
+/** Where a gate run's time goes. core overlaps the two Unity phases. */
+export type GtPhase = 'checkout' | 'seed' | 'core' | 'unity-wait' | 'unity-run';
+export type GtPhaseReporter = (event: { phase: GtPhase; state: 'start' | 'end' }) => void;
+
+/** Reports the start of a phase and returns what reports its end. A reporter that throws never touches the gate. */
+function startPhase(onPhase: GtPhaseReporter | undefined, phase: GtPhase): () => void {
+  const report = (state: 'start' | 'end'): void => { try { onPhase?.({ phase, state }); } catch { /* timing only */ } };
+  report('start');
+  return () => report('end');
+}
+
 /** One committed snapshot of the WWR tree, gated. editMode is null when the snapshot ran the Core lane only. */
 export interface GtSnapshotRun {
   compileErrors: string[];
@@ -44,11 +63,19 @@ export interface GtSuiteOptions {
   /** Told of a red baseline; a throw from it never changes the gate result. */
   onRedBaseline?: (red: GtRedBaseline) => void;
   /** Runs the three lanes on one committed snapshot; tests fake it. */
-  runSnapshot?: (repo: string, head: string, signal?: AbortSignal, lanes?: GtLanes) => Promise<GtSnapshotRun>;
+  runSnapshot?: (repo: string, head: string, signal?: AbortSignal, lanes?: GtLanes, onPhase?: GtPhaseReporter) => Promise<GtSnapshotRun>;
+  /** Told when each phase of a snapshot starts and ends. */
+  onPhase?: GtPhaseReporter;
   /** The paths that differ between base and candidate; tests fake it. Null when git could not say. */
   changedPaths?: (repo: string, base: string, candidate: string) => string[] | null;
+  /** The tree of a commit; tests fake it. Null when git could not say. */
+  treeOf?: (repo: string, commit: string) => string | null;
   /** Aborts both runs (the gate job timed out). */
   signal?: AbortSignal;
+  /** Told the whole output behind a "could not verify" whose reason keeps only the first line. */
+  onUnverified?: (failed: { repo: string; revision: string; output: string }) => void;
+  /** Told how each lane of each snapshot ran (the default runner only). */
+  onLane?: (row: GateLaneRow) => void;
 }
 
 const failure = (lane: GtLane, name: string, message?: string): SuiteFailure => ({
@@ -130,17 +157,24 @@ function laneSummary(run: GtSnapshotRun): string {
 const BASELINE_CACHE_SIZE = 8;
 const baselineRuns = new Map<string, Promise<GtSnapshotRun>>();
 
-/** A base head's gate result depends on that sha alone, so candidates against one base share one run. A failed run is
- *  dropped so the next candidate retries it. */
-function baselineRun(repo: string, base: string, lanes: GtLanes, run: () => Promise<GtSnapshotRun>): Promise<GtSnapshotRun> {
-  const key = `${repo}\0${base}\0${lanes}`;
+const baselineKey = (repo: string, tree: string, lanes: GtLanes): string => `${repo}\0${tree}\0${lanes}`;
+
+function keepBaselineRun(key: string, run: Promise<GtSnapshotRun>): void {
+  baselineRuns.delete(key);
+  baselineRuns.set(key, run);
+  while (baselineRuns.size > BASELINE_CACHE_SIZE) baselineRuns.delete(baselineRuns.keys().next().value as string);
+}
+
+/** A base's gate result depends on its tree alone, so candidates against one base share one run, and an accepted
+ *  candidate's run answers for the base once it has landed. A failed run is dropped so the next candidate retries it. */
+function baselineRun(repo: string, tree: string, lanes: GtLanes, run: () => Promise<GtSnapshotRun>): Promise<GtSnapshotRun> {
+  const key = baselineKey(repo, tree, lanes);
   // A full base run also answers a Core-only candidate.
-  const cached = baselineRuns.get(key) ?? (lanes === 'core' ? baselineRuns.get(`${repo}\0${base}\0all`) : undefined);
+  const cached = baselineRuns.get(key) ?? (lanes === 'core' ? baselineRuns.get(baselineKey(repo, tree, 'all')) : undefined);
   if (cached) return cached;
   const fresh = run();
-  baselineRuns.set(key, fresh);
+  keepBaselineRun(key, fresh);
   fresh.catch(() => { if (baselineRuns.get(key) === fresh) baselineRuns.delete(key); });
-  while (baselineRuns.size > BASELINE_CACHE_SIZE) baselineRuns.delete(baselineRuns.keys().next().value as string);
   return fresh;
 }
 
@@ -148,11 +182,19 @@ export function clearGtBaselineRuns(): void {
   baselineRuns.clear();
 }
 
-const firstLine = (error: unknown): string => (error instanceof Error ? error.message : String(error)).split('\n')[0];
+const firstLine = (error: unknown): string => errorText(error).split('\n')[0];
 
 function gitChangedPaths(repo: string, base: string, candidate: string): string[] | null {
   try {
     return execFileSync('git', ['-C', repo, 'diff', '--name-only', '--no-renames', base, candidate], { env: cleanGitEnv(), encoding: 'utf8', maxBuffer: OUTPUT_MAX_BUFFER }).split('\n').filter(Boolean);
+  } catch {
+    return null;
+  }
+}
+
+function gitTree(repo: string, commit: string): string | null {
+  try {
+    return execFileSync('git', ['-C', repo, 'rev-parse', '--verify', '--quiet', `${commit}^{tree}`], { env: cleanGitEnv(), encoding: 'utf8' }).trim() || null;
   } catch {
     return null;
   }
@@ -166,15 +208,21 @@ export function gtLanesFor(plan: CampSuitePlan, changedPaths: GtSuiteOptions['ch
 
 /** Gate one WWR candidate against its base head. Only a red candidate waits for the base run. */
 export async function runGtMergeSuite(plan: CampSuitePlan, options?: GtSuiteOptions): Promise<CampSuiteResult> {
-  const snapshot = options?.runSnapshot ?? defaultGtSnapshotRunner();
+  const snapshot = options?.runSnapshot ?? defaultGtSnapshotRunner(options?.onLane);
   let revision = plan.candidate;
   try {
     const lanes = gtLanesFor(plan, options?.changedPaths);
-    const candidate = await snapshot(plan.repo, plan.candidate, options?.signal, lanes);
+    const candidate = await snapshot(plan.repo, plan.candidate, options?.signal, lanes, options?.onPhase);
     const failures = snapshotFailures(candidate);
-    if (failures.length === 0) return { ok: true, line: laneSummary(candidate) };
+    // Without a readable tree the commit stands in: it still names one tree, it just matches no other commit.
+    const treeOf = (commit: string): string => (options?.treeOf ?? gitTree)(plan.repo, commit) ?? commit;
+    const accepted = (): void => keepBaselineRun(baselineKey(plan.repo, treeOf(plan.candidate), lanes), Promise.resolve(candidate));
+    if (failures.length === 0) {
+      accepted();
+      return { ok: true, line: laneSummary(candidate) };
+    }
     revision = plan.base;
-    const base = await baselineRun(plan.repo, plan.base, lanes, () => snapshot(plan.repo, plan.base, options?.signal, lanes));
+    const base = await baselineRun(plan.repo, treeOf(plan.base), lanes, () => snapshot(plan.repo, plan.base, options?.signal, lanes, options?.onPhase));
     const onTarget = snapshotFailures(base);
     if (onTarget.length) {
       try { options?.onRedBaseline?.({ repo: plan.repo, base: plan.base, lanes, failing: onTarget.map((f) => f.label) }); } catch { /* the verdict stands */ }
@@ -183,6 +231,7 @@ export async function runGtMergeSuite(plan: CampSuitePlan, options?: GtSuiteOpti
     if (regressions.length === 0) {
       revision = plan.candidate;
       if (candidate.editMode?.tests === 0) throw new Error('EditMode ran no tests because Unity compilation failed');
+      accepted();
       return { ok: true, line: `${laneSummary(candidate)} ${GT_RED_BASELINE_NOTE}` };
     }
     return {
@@ -192,6 +241,10 @@ export async function runGtMergeSuite(plan: CampSuitePlan, options?: GtSuiteOpti
       messages: regressions.flatMap(({ label, message }) => (message ? [{ label, message }] : []))
     };
   } catch (error) {
+    const output = errorText(error);
+    if (output.includes('\n')) {
+      try { options?.onUnverified?.({ repo: plan.repo, revision, output }); } catch { /* the verdict stands */ }
+    }
     return { ok: false, reason: `WWR gate could not verify ${revision.slice(0, 8)}: ${firstLine(error)}`, failing: [], ...(revision === plan.base && plan.base !== plan.candidate ? { onTarget: true as const } : {}) };
   }
 }
@@ -289,8 +342,15 @@ export function chainGtCandidate(repo: string, base: string, tips: readonly stri
 
 export interface GtSnapshotDeps {
   /** Runs EditMode on a project folder through the Unity broker (its slot limit, never -nographics) and writes the
-   *  NUnit results to resultsXml. Resolves the Unity log text; rejects when the broker refused or the run failed. */
-  runEditMode: (project: string, resultsXml: string, signal?: AbortSignal) => Promise<{ log: string }>;
+   *  NUnit results to resultsXml. Resolves the Unity log text, and the broker's reason when no results were written;
+   *  rejects when the broker refused or the run failed. */
+  runEditMode: (project: string, resultsXml: string, signal?: AbortSignal, onPhase?: GtPhaseReporter) => Promise<{ log: string; reason?: string | null }>;
+  onLane?: (row: GateLaneRow) => void;
+  /** The gitignored asset folders the tree lacks, copied into it before EditMode (card 575). */
+  vendorAssets?: (tree: string) => GitignoredAssets | null;
+  /** A quiet snapshot to copy in place of the repo's Library while Unity has the repo open; null = copy the repo's own. */
+  holdQuietLibrary?: (repo: string) => HeldLibrary | null;
+  onPhase?: GtPhaseReporter;
   /** Folder for scratch trees (default the OS temp dir). */
   scratchRoot?: string;
   /** Bound on the Core lane. */
@@ -298,22 +358,25 @@ export interface GtSnapshotDeps {
 }
 
 const exec = promisify(execFile);
-const CORE_TIMEOUT_MS = 20 * 60_000;
 const OUTPUT_MAX_BUFFER = 64 * 1024 * 1024;
 
 let editModeRunner: GtSnapshotDeps['runEditMode'] | null = null;
 let snapshotScratchRoot: string | undefined;
+let snapshotVendorAssets: GtSnapshotDeps['vendorAssets'];
+let snapshotHoldQuietLibrary: GtSnapshotDeps['holdQuietLibrary'];
 /** index.ts wires the Unity broker in; until then the EditMode lane cannot run and the gate cannot verify. */
-export function setGtEditModeRunner(run: GtSnapshotDeps['runEditMode'] | null, scratchRoot?: string): void {
+export function setGtEditModeRunner(run: GtSnapshotDeps['runEditMode'] | null, scratchRoot?: string, vendorAssets?: GtSnapshotDeps['vendorAssets'], holdQuietLibrary?: GtSnapshotDeps['holdQuietLibrary']): void {
   editModeRunner = run;
   snapshotScratchRoot = scratchRoot;
+  snapshotVendorAssets = vendorAssets;
+  snapshotHoldQuietLibrary = holdQuietLibrary;
 }
 
 /** The broker's bound on the EditMode run itself, once it has started. */
 export const GT_EDITMODE_TIMEOUT_SEC = 3600;
+/** The Core lane runs beside EditMode, so a shorter bound saves nothing and voids a slow run on a loaded machine. */
+export const CORE_TIMEOUT_MS = GT_EDITMODE_TIMEOUT_SEC * 1000;
 const BROKER_POLL_MS = 5_000;
-/** How long a request may sit unclaimed (the broker's slots or the project held) before the lane gives up. */
-const BROKER_CLAIM_WAIT_MS = 45 * 60_000;
 /** How long after the broker's own timeout a claimed run may still owe its result. */
 const BROKER_RESULT_GRACE_MS = 5 * 60_000;
 /** How long an abandoned, claimed run gets to die and report before the lane stops waiting for it. */
@@ -387,64 +450,105 @@ export function brokerEditModeRunner(queue: () => BrokerQueue | null, options: B
   const cancelSettleMs = options.cancelSettleMs ?? BROKER_CANCEL_SETTLE_MS;
   const clock = options.clock ?? realClock;
   const minutes = (ms: number): number => Math.max(1, Math.round(ms / 60_000));
-  return async (project, resultsXml, signal) => {
+  return async (project, resultsXml, signal, onPhase) => {
     const q = queue();
     if (!q) throw new Error('the hive is disabled, so the Unity broker cannot run EditMode');
-    const reqId = `gt-gate-${clock.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    await q.submit(reqId, { project, args: ['-runTests', '-testPlatform', 'EditMode', '-testResults', EDITMODE_RESULTS_NAME], timeoutSec: GT_EDITMODE_TIMEOUT_SEC });
-    // A capped quit drain aborts and exits at once, before the next poll could stop Unity.
-    signal?.addEventListener('abort', () => options.cancel?.(reqId), { once: true });
-    const queuedAt = clock.now();
-    let claimedAt: number | null = null;
-    let abandoned: { why: string; at: number } | null = null;
-    while (!q.reported(reqId)) {
-      if (claimedAt === null && !q.waiting(reqId)) claimedAt = clock.now();
-      if (!abandoned) {
-        const why = signal?.aborted ? 'the gate was cancelled'
-          : claimedAt === null && clock.now() - queuedAt > claimWaitMs ? `the Unity broker did not start it within ${minutes(claimWaitMs)} min`
-          : claimedAt !== null && clock.now() - claimedAt > resultWaitMs ? `the Unity broker reported no result within ${minutes(resultWaitMs)} min of starting it`
-          : null;
-        if (why) {
-          // Unclaimed, the request is withdrawn and the broker never starts it. A failed withdraw means the broker holds it.
-          if (claimedAt === null && await q.withdraw(reqId)) throw new Error(`EditMode run ${reqId} abandoned: ${why}`);
-          abandoned = { why, at: clock.now() };
+    const reqId = newGateRequestId(clock.now());
+    let endPhase: (() => void) | undefined;
+    let running = false;
+    try {
+      await q.submit(reqId, { project, args: ['-runTests', '-testPlatform', 'EditMode', '-testResults', EDITMODE_RESULTS_NAME], timeoutSec: GT_EDITMODE_TIMEOUT_SEC });
+      endPhase = startPhase(onPhase, 'unity-wait');
+      // A capped quit drain aborts and exits at once, before the next poll could stop Unity.
+      signal?.addEventListener('abort', () => options.cancel?.(reqId), { once: true });
+      const queueWait = brokerQueueWait(() => clock.now(), claimWaitMs, resultWaitMs);
+      let abandoned: { why: string; at: number } | null = null;
+      while (!q.reported(reqId)) {
+        const { claimed, overdue } = queueWait(() => q.waiting(reqId));
+        if (claimed && !running) {
+          running = true;
+          endPhase();
+          endPhase = startPhase(onPhase, 'unity-run');
         }
+        if (!abandoned) {
+          const why = signal?.aborted ? 'the gate was cancelled'
+            : !overdue ? null
+            : claimed ? `the Unity broker reported no result within ${minutes(resultWaitMs)} min of starting it`
+            : `the Unity broker did not start it within ${minutes(claimWaitMs)} min`;
+          if (why) {
+            // Unclaimed, the request is withdrawn and the broker never starts it. A failed withdraw means the broker holds it.
+            if (!claimed && await q.withdraw(reqId)) throw new Error(`EditMode run ${reqId} abandoned: ${why}`);
+            abandoned = { why, at: clock.now() };
+          }
+        }
+        if (abandoned) {
+          // Claimed: Unity is (or is about to be) running in the project folder. Stop it so its slot frees now, and wait
+          // for its result so the caller touches the folder only after Unity is gone.
+          options.cancel?.(reqId);
+          if (clock.now() - abandoned.at > cancelSettleMs) break;
+        }
+        await clock.sleep(pollMs);
       }
-      if (abandoned) {
-        // Claimed: Unity is (or is about to be) running in the project folder. Stop it so its slot frees now, and wait
-        // for its result so the caller touches the folder only after Unity is gone.
-        options.cancel?.(reqId);
-        if (clock.now() - abandoned.at > cancelSettleMs) break;
-      }
-      await clock.sleep(pollMs);
+      if (abandoned) throw new Error(`EditMode run ${reqId} abandoned: ${abandoned.why}`);
+      const { reason, log, xml } = await q.collect(reqId, resultsXml);
+      // A killed run (stall, timeout, cancel) leaves a partial log and no results: report the broker's cause, not a log with no test lines.
+      if (!xml && (!log || /^(stalled|timed out|cancelled)/.test(reason ?? ''))) throw new Error([`Unity broker EditMode run ${reqId} failed: ${reason ?? 'no log and no results'}`, ...outputTail('Unity log', log)].join('\n'));
+      return xml ? { log } : { log, reason };
+    } finally {
+      endPhase?.();
+      gateRequestSettled(reqId);
     }
-    if (abandoned) throw new Error(`EditMode run ${reqId} abandoned: ${abandoned.why}`);
-    const { reason, log, xml } = await q.collect(reqId, resultsXml);
-    // A killed run (stall, timeout, cancel) leaves a partial log and no results: report the broker's cause, not a log with no test lines.
-    if (!xml && (!log || /^(stalled|timed out|cancelled)/.test(reason ?? ''))) throw new Error(`Unity broker EditMode run ${reqId} failed: ${reason ?? 'no log and no results'}`);
-    return { log };
   };
 }
 
-function defaultGtSnapshotRunner(): (repo: string, head: string, signal?: AbortSignal, lanes?: GtLanes) => Promise<GtSnapshotRun> {
-  return (repo, head, signal, lanes = 'all') => {
+function defaultGtSnapshotRunner(onLane?: GtSuiteOptions['onLane']): NonNullable<GtSuiteOptions['runSnapshot']> {
+  return (repo, head, signal, lanes = 'all', onPhase) => {
     if (!editModeRunner && lanes === 'all') return Promise.reject(new Error('no Unity broker is wired for the EditMode lane'));
-    return runGtSnapshot(repo, head, { runEditMode: editModeRunner ?? (() => Promise.reject(new Error('no Unity broker'))), scratchRoot: snapshotScratchRoot }, signal, lanes);
+    return runGtSnapshot(repo, head, { runEditMode: editModeRunner ?? (() => Promise.reject(new Error('no Unity broker'))), scratchRoot: snapshotScratchRoot, onLane, vendorAssets: snapshotVendorAssets, holdQuietLibrary: snapshotHoldQuietLibrary, onPhase }, signal, lanes);
   };
 }
 
 const gateTreeQueues = new Map<string, Promise<unknown>>();
 
+/** Present in a gate root while a Core build there has no verdict yet; a run that was killed leaves it behind. */
+const CORE_UNFINISHED_FILE = 'core-build-unfinished';
+
+/** Removes bin and obj of each .NET project at the top of the gate worktree, never through a link. Not `git clean -X`,
+ *  which also takes the ignored asset folders its pathspec does not name. */
+async function clearCoreBuildOutput(tree: string): Promise<void> {
+  for (const project of await readdir(tree, { withFileTypes: true })) {
+    if (!project.isDirectory()) continue;
+    const dir = join(tree, project.name);
+    if (!(await readdir(dir)).some((name) => name.endsWith('.csproj'))) continue;
+    for (const output of ['bin', 'obj']) await rm(join(dir, output), { recursive: true, force: true });
+  }
+}
+
+/** Where a repo's persistent gate worktree (tree/) lives. */
+export const gtGateRoot = (scratchRoot: string, repo: string): string =>
+  join(scratchRoot, 'md-gt-gate', createHash('sha1').update(repo).digest('hex').slice(0, 12));
+
 /** Run the WWR gate on one committed snapshot, leaving the live checkout alone. Each repo has one persistent gate
  *  worktree under the scratch root: every snapshot checks its head out there, so Unity imports the Library once and
- *  later runs reuse it. The Library is copied from the repo only when the gate worktree is first made (a full copy
- *  when the scratch root is on another disk). Snapshots of one repo run one at a time. */
+ *  later runs reuse it. The Library is copied only when the gate worktree is first made, or when it holds a link instead of
+ *  a Library of its own (a full copy when the scratch root is on another disk). Snapshots of one repo run one at a time. */
 export function runGtSnapshot(repo: string, head: string, deps: GtSnapshotDeps, signal?: AbortSignal, lanes: GtLanes = 'all'): Promise<GtSnapshotRun> {
-  const gateRoot = join(deps.scratchRoot ?? tmpdir(), 'md-gt-gate', createHash('sha1').update(repo).digest('hex').slice(0, 12));
+  const gateRoot = gtGateRoot(deps.scratchRoot ?? tmpdir(), repo);
   const run = (gateTreeQueues.get(gateRoot) ?? Promise.resolve()).catch(() => undefined).then(() => gtSnapshotInTree(repo, head, gateRoot, deps, signal, lanes));
   gateTreeQueues.set(gateRoot, run);
   void run.catch(() => undefined).then(() => { if (gateTreeQueues.get(gateRoot) === run) gateTreeQueues.delete(gateRoot); });
   return run;
+}
+
+/** Gives the gate worktree a Library folder of its own. The trailing /. copies what a symlinked source points to, not the link. */
+async function copyGateLibrary(repo: string, tree: string, deps: GtSnapshotDeps, signal: AbortSignal | undefined): Promise<void> {
+  const held = deps.holdQuietLibrary?.(repo) ?? null;
+  try {
+    const source = held?.library ?? join(repo, 'Library');
+    if (existsSync(source)) await exec('cp', ['-a', '--reflink=auto', `${source}/.`, join(tree, 'Library')], { signal });
+  } finally {
+    held?.release();
+  }
 }
 
 async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, deps: GtSnapshotDeps, signal: AbortSignal | undefined, lanes: GtLanes): Promise<GtSnapshotRun> {
@@ -452,36 +556,87 @@ async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, de
   const tree = join(gateRoot, 'tree');
   const git = (cwd: string, args: string[]): Promise<unknown> => exec('git', ['-C', cwd, ...args], { env: cleanGitEnv(), signal, maxBuffer: OUTPUT_MAX_BUFFER });
   await mkdir(gateRoot, { recursive: true });
-  if (existsSync(join(tree, '.git'))) {
-    await git(tree, ['checkout', '--force', '--detach', head]);
-    // Files an earlier head's run left untracked; ignored folders (Library) stay.
-    await git(tree, ['clean', '-fd']);
-  } else {
-    await rm(tree, { recursive: true, force: true });
-    await git(repo, ['worktree', 'prune']);
-    await git(repo, ['worktree', 'add', '--detach', tree, head]);
-    if (existsSync(join(repo, 'Library'))) await exec('cp', ['-a', '--reflink=auto', join(repo, 'Library'), join(tree, 'Library')], { signal });
-  }
-  const scratch = await mkdtemp(join(gateRoot, 'run-'));
+  await sweepRunFolders(gateRoot);
+  const checkedOut = startPhase(deps.onPhase, 'checkout');
   try {
+    if (existsSync(join(tree, '.git'))) {
+      // Asked before git clean, which removes a link the repo's "Library/" ignore line does not match.
+      const linked = lstatSync(join(tree, 'Library'), { throwIfNoEntry: false })?.isSymbolicLink() ?? false;
+      if (linked) await unlink(join(tree, 'Library'));
+      await git(tree, ['checkout', '--force', '--detach', head]);
+      // Files an earlier head's run left untracked; ignored folders (Library) stay.
+      await git(tree, ['clean', '-fd']);
+      if (linked) await copyGateLibrary(repo, tree, deps, signal);
+    } else {
+      await rm(tree, { recursive: true, force: true });
+      await git(repo, ['worktree', 'prune']);
+      await git(repo, ['worktree', 'add', '--detach', tree, head]);
+      await copyGateLibrary(repo, tree, deps, signal);
+    }
+  } finally {
+    checkedOut();
+  }
+  if (lanes === 'all' && deps.vendorAssets) {
+    const seeded = startPhase(deps.onPhase, 'seed');
+    try {
+      const assets = deps.vendorAssets(tree);
+      if (assets) await seedGateVendorFiles(tree, assets, join(gateRoot, 'seeded-folders.json'), signal);
+    } catch (error) {
+      // The broker then mounts what is missing, as before the copy: slower, never a different verdict.
+      console.warn(`[gt-gate] vendor files not copied into ${tree}: ${firstLine(error)}`);
+    } finally {
+      seeded();
+    }
+  }
+  // A build killed part way leaves output that later incremental builds trust, with test libraries missing for good.
+  const unfinished = join(gateRoot, CORE_UNFINISHED_FILE);
+  if (existsSync(unfinished)) await clearCoreBuildOutput(tree);
+  const scratch = await campTempDirAsync(RUN_FOLDER_KIND, gateRoot);
+  try {
+    await writeFile(unfinished, head);
     const trx = join(scratch, 'core.trx');
-    const dotnet = inAgentScope('dotnet', ['test', join(tree, GT_CORE_PROJECT), '--filter', GT_CORE_FILTER, '-v', 'q', '--logger', `trx;LogFileName=${trx}`]);
-    const coreRun = execInGroup(dotnet.file, dotnet.args, { cwd: tree, signal, timeoutMs: deps.coreTimeoutMs ?? CORE_TIMEOUT_MS, maxBuffer: OUTPUT_MAX_BUFFER })
-      .catch((error: { code?: unknown }) => { if (typeof error?.code !== 'number') throw error; });
+    const cpuWeight = currentGateCpuWeight();
+    // The console logger names each test as it finishes: all a run stopped part way leaves, as its TRX is written at the end.
+    const dotnet = inGateScope('dotnet', ['test', join(tree, GT_CORE_PROJECT), '--filter', GT_CORE_FILTER, '-v', 'q', '--logger', `trx;LogFileName=${trx}`, '--logger', 'console;verbosity=normal'], cpuWeight);
+    // A lane that ends without a verdict voids the run, so it stops the other lane instead of holding the queue for it.
+    const lanesAbort = new AbortController();
+    let voidedBy: { reason: unknown } | null = null;
+    const voidRun = (reason: unknown): never => {
+      voidedBy ??= { reason };
+      lanesAbort.abort();
+      throw reason;
+    };
+    const laneSignal = signal ? AbortSignal.any([signal, lanesAbort.signal]) : lanesAbort.signal;
+    const coreTimeoutMs = deps.coreTimeoutMs ?? CORE_TIMEOUT_MS;
+    const coreDoneAt = startPhase(deps.onPhase, 'core');
+    const coreExec = execGateJob(dotnet, { cwd: tree, env: { ...process.env, ...NO_BUILD_SERVERS }, signal: laneSignal, timeoutMs: coreTimeoutMs, maxBuffer: OUTPUT_MAX_BUFFER });
+    const coreJudged = judgeCore(coreExec, { trx, finishedTests: join(gateRoot, 'core-unfinished-tests.log'), timeoutMs: coreTimeoutMs, signal: laneSignal }, parseTrxResults)
+      .then(async (core) => {
+        await rm(unfinished, { force: true });
+        return core;
+      });
+    const coreRun = timedLane(coreJudged, { lane: 'Core', head, results: (core) => core, stopped: (e) => (e as { aborted?: boolean }).aborted === true, report: deps.onLane, cpuWeight })
+      .catch(voidRun)
+      .finally(coreDoneAt);
     const resultsXml = join(scratch, 'editmode-results.xml');
     if (lanes === 'core') {
-      await coreRun;
-      return { compileErrors: [], core: parseTrxResults(await readFile(trx, 'utf8')), editMode: null };
+      return { compileErrors: [], core: await coreRun, editMode: null };
     }
-    const editRun = deps.runEditMode(tree, resultsXml, signal);
+    const editJudged = deps.runEditMode(tree, resultsXml, laneSignal, deps.onPhase).catch(voidRun).then(async ({ log, reason }) => {
+      const compileErrors = unityCompileErrors(log);
+      const editMode = compileErrors.length && !existsSync(resultsXml) ? { tests: 0, failed: 0, failures: [] }
+        : await laneResults(resultsXml, parseNUnitResults, 'EditMode wrote no results', `Unity: ${reason ?? 'exit 0'}`, [['Unity log', log]]);
+      return { compileErrors, editMode };
+    });
+    const editRun = timedLane(editJudged, { lane: 'EditMode', head, results: (done) => done.editMode, stopped: (e) => laneSignal.aborted && (signal?.aborted === true || voidedBy?.reason !== e), report: deps.onLane });
     // Both lanes settle before the tree is released to the next snapshot, also when one of them failed.
     const [coreDone, editDone] = await Promise.allSettled([coreRun, editRun]);
+    const voided = voidedBy as { reason: unknown } | null;
+    if (voided) throw voidedRunError(voided.reason, coreDone);
     if (coreDone.status === 'rejected') throw coreDone.reason;
     if (editDone.status === 'rejected') throw editDone.reason;
-    const core = parseTrxResults(await readFile(trx, 'utf8'));
-    const compileErrors = unityCompileErrors(editDone.value.log);
-    const editMode = compileErrors.length && !existsSync(resultsXml) ? { tests: 0, failed: 0, failures: [] } : parseNUnitResults(await readFile(resultsXml, 'utf8'));
-    return { compileErrors, core, editMode };
+    const { compileErrors, editMode } = editDone.value;
+    return { compileErrors, core: coreDone.value, editMode };
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }

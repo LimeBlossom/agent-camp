@@ -13,15 +13,41 @@ const root = path.join(__dirname, '..');
 const { openSuiteTmp, leakDetail, realLeakNote } = loadTs('src/main/suiteTmp.ts');
 const { SUITE_TEST_TIMEOUT_MS } = loadTs('src/main/campMergeSuite.ts');
 const { acquireSuiteLock, suiteLockFile, SUITE_LOCK_NOTICE_MS, SUITE_LOCK_OFF } = loadTs('src/main/suiteLock.ts');
-const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'camp-suite-run-'));
-const tapPath = path.join(os.tmpdir(), `camp-suite-${process.pid}.tap`);
+const { chooseCampTmpRoot } = loadTs('src/main/campTmpChoice.ts');
+const TMPFS_MAGIC = 0x01021994;
+/** Camp's own temp root when this run would land in a /tmp on disk, which a full suite saturates until tests time out. A /tmp in memory (an agent's jail) stays. */
+function suiteBase() {
+  const now = os.tmpdir();
+  try {
+    if (!process.env.CAMP_TMPDIR && fs.statfsSync(now).type === TMPFS_MAGIC) return now;
+    const root = chooseCampTmpRoot({ env: process.env, platform: process.platform, home: launchHome, currentTmp: fs.realpathSync(now) });
+    if (!root) return now;
+    fs.mkdirSync(root, { recursive: true });
+    fs.accessSync(root, fs.constants.W_OK);
+    return root;
+  } catch { return now; }
+}
+const base = suiteBase();
+const KEPT_TAPS = 20;
+const TAP_NAME = /^camp-suite-(\d+)\.tap$/;
+// This folder is not cleared at boot as /tmp is: keep the newest failing TAPs, and any whose run is still going.
+function pruneTaps() {
+  const mtime = (f) => { try { return fs.statSync(path.join(base, f)).mtimeMs; } catch { return 0; } };
+  const alive = (f) => { try { process.kill(Number(TAP_NAME.exec(f)[1]), 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+  const old = fs.readdirSync(base).filter((f) => TAP_NAME.test(f)).sort((a, b) => mtime(b) - mtime(a)).slice(KEPT_TAPS);
+  for (const f of old) if (!alive(f)) fs.rmSync(path.join(base, f), { force: true });
+}
+try { pruneTaps(); } catch { /* the run matters more */ }
+const parent = fs.mkdtempSync(path.join(base, 'camp-suite-run-'));
+const tapPath = path.join(base, `camp-suite-${process.pid}.tap`);
 // A failing run keeps its TAP in the real temp root on purpose, so the leak note leaves it out.
-const tmp = openSuiteTmp(parent, root, os.tmpdir(), [path.basename(tapPath)]);
+const tmp = openSuiteTmp(parent, root, base, [path.basename(tapPath)]);
 const files = process.argv.slice(2);
 const orphanGuard = require('../test-support/orphan-guard.cjs');
 // Names this run in every test file's CAMP_TEST_RUN tag, so a process one of them left behind is found after the run by its environment.
 const ORPHAN_GRACE_MS = 1500;
-const RUN_ROOT = `run-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
+// Under an outer run's root, so that run (src/main/gateJob.ts) still finds what this one leaves when it is killed.
+const RUN_ROOT = `${process.env.CAMP_TEST_RUN_ROOT ? `${process.env.CAMP_TEST_RUN_ROOT}/` : ''}run-${process.pid}-${Math.random().toString(36).slice(2, 10)}`;
 const reporters = ['--test-reporter=spec', '--test-reporter-destination=stdout', '--test-reporter=tap', `--test-reporter-destination=${tapPath}`];
 // CAMP_SUITE_WATCHDOG_POLL_MS lets a test push the watchdog out of reach, to prove the wrapper's own signal handler does the cleanup.
 const POLL_MS = Number(process.env.CAMP_SUITE_WATCHDOG_POLL_MS) || 500;
@@ -35,12 +61,15 @@ try { os.setPriority(Math.max(os.getPriority(0), BACKGROUND_NICE)); } catch { /*
 // The suite runs in its own process group, and a detached watchdog (its own session, so a group kill of the wrapper does not
 // reach it) kills that group once the wrapper pid is gone. That is the only thing that reaps the suite after a SIGKILL.
 const watchdog = `
-const [wrapper, group, dir, tap, poll] = process.argv.slice(1);
+const [wrapper, group, dir, tap, poll, root, runRoot] = process.argv.slice(1);
 const alive = () => { try { process.kill(Number(wrapper), 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 const timer = setInterval(() => {
   if (alive()) return;
   clearInterval(timer);
   try { process.kill(-Number(group), 'SIGKILL'); } catch {}
+  // A process that left the group: by its tag, then by the run's folders, read before they go.
+  try { require(root + '/test-support/orphan-guard.cjs').reapSurvivors((t) => t.startsWith(runRoot + '/'), 0, Number(group)); } catch {}
+  try { require(root + '/test-support/load-ts.cjs')('src/main/suiteTmp.ts').reapDeadRun(dir); } catch {}
   // The close handler removes dir before it exits and keeps a failing run's TAP, so a dir still here means the wrapper died
   // without reaching close, and only then is the TAP an orphan.
   const fs = require('node:fs');
@@ -69,7 +98,7 @@ takeSuiteLock().then(() => {
 for (const [sig, handler] of waitHandlers) process.removeListener(sig, handler);
 const child = spawn(process.execPath, [...tmp.nodeArgs, '--test', `--test-timeout=${TEST_TIMEOUT_MS}`, ...reporters, ...(files.length ? files : fs.readdirSync(path.join(root, 'test')).filter((f) => f.endsWith('.test.cjs')).sort().map((f) => path.join('test', f)))],
   { cwd: root, stdio: 'inherit', detached: true, env: { ...process.env, TMPDIR: tmp.dir, CAMP_SUITE_LOCK: SUITE_LOCK_OFF, CAMP_TEST_RUN_ROOT: RUN_ROOT, ...tmp.env } });
-spawn(process.execPath, ['-e', watchdog, String(process.pid), String(child.pid), parent, tapPath, String(POLL_MS)], { detached: true, stdio: 'ignore' }).unref();
+spawn(process.execPath, ['-e', watchdog, String(process.pid), String(child.pid), parent, tapPath, String(POLL_MS), root, RUN_ROOT], { detached: true, stdio: 'ignore' }).unref();
 function killGroup(sig) { try { process.kill(-child.pid, sig); } catch { /* group already gone */ } }
 let timedOut = false;
 function killAtBound() { timedOut = true; console.error(`\nrun-suite: killed after ${SUITE_TIMEOUT_SEC}s (CAMP_SUITE_TIMEOUT_SEC)`); killGroup('SIGKILL'); }
@@ -134,10 +163,12 @@ child.on('close', (code) => {
   else fs.rmSync(tapPath, { force: true });
   const finished = tmp.finish();
   fs.rmSync(parent, { recursive: true, force: true });
+  const strays = finished.orphans ?? [];
+  if (strays.length) console.error(`\nFAILED: the run left ${strays.length} process(es) running outside its session, now killed:\n  ${orphanGuard.describe(strays)}`);
   const leak = leakDetail(finished);
   const note = realLeakNote(finished);
   if (note) console.error(note);
   if (leak) console.error(leak);
-  process.exit(status !== 0 ? (status ?? 1) : leak || orphans.length ? 1 : 0);
+  process.exit(status !== 0 ? (status ?? 1) : leak || orphans.length || strays.length ? 1 : 0);
 });
 });

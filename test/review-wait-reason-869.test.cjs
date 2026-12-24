@@ -68,10 +68,15 @@ test('stranded test: stale reviewer stamp (review card done or missing) links 85
 
 test('stranded: no reviewer seat, accepted but not queued, no recorded waiter', () => {
   const a = parent({ review: stamp({ stage: 'no-reviewer' }) });
-  const b = parent({ review: stamp({ stage: 'merge-review' }) });
+  const b = parent({ review: stamp({ stage: 'merge-review' }), reviewPassed: { head: 'abc1234' } });
   assert.match(reviewWait(a, [a], []).why, /no reviewer seat/);
   assert.match(reviewWait(b, [b], []).why, /accepted, not queued/);
   assert.equal(reviewWait(b, [b], []).see, SEE);
+});
+
+test('merge-review: a card in the review before the queue is waiting on it, not stranded', () => {
+  const p = parent({ review: stamp({ stage: 'merge-review' }) });
+  assert.deepEqual(reviewWait(p, [p], []), { kind: 'merge-review' });
 });
 
 test('a card outside the Review column has no reason', () => {
@@ -84,13 +89,13 @@ test('every kind has a line, and counts are keyed by kind', () => {
     { kind: 'merge-suite', lane: 'camp', pos: 2, of: 5 },
     { kind: 'reviewer', agent: 'rev-agent', reviewCard: 'rv1' },
     { kind: 'boss-review' }, { kind: 'merge-approval' },
-    { kind: 'stranded', why: 'x', see: SEE },
+    { kind: 'stranded', why: 'x', see: SEE }, { kind: 'merge-review' },
   ];
   const lines = rs.map(waitReasonLine);
   assert.match(lines[0], /2.*5/);
   assert.match(lines[1], /rev-agent/); assert.match(lines[1], /rv1/);
   assert.match(lines[4], new RegExp(SEE));
-  assert.equal(new Set(lines).size, 5);
+  assert.equal(new Set(lines).size, 6);
   const c = waitReasonCounts([...rs, { kind: 'boss-review' }]);
   assert.equal(c['boss-review'], 2);
   assert.equal(c['merge-suite'], 1);

@@ -9,6 +9,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('./load-ts.cjs');
 const rmTree = require('./rm-tree.cjs');
+const { logText } = require('./hive-log.cjs');
 
 const { HiveManager, REVIEW_LOOP_LIMIT } = loadTs('src/main/hive.ts');
 
@@ -110,4 +111,10 @@ function seedReviews(f, n, createdAt) {
   f.hive.writeTasks([...f.hive.tasks().tasks.map((x) => (x.id === CARD ? { ...x, status: 'doing', branch: undefined, reviewPassed: undefined } : x)), ...rows]);
 }
 
-module.exports = { CARD, TOKENS, git, floor, seedReviews, addCommit, floorOpen, loopMails, reviewCount, closeReviews, HiveManager, REVIEW_LOOP_LIMIT };
+const OP_ROW = 'accept-close-skipped-git-error';
+function skipRows(f) {
+  f.hive.flushWritesSync();
+  return logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.kind === OP_ROW);
+}
+
+module.exports = { CARD, TOKENS, git, floor, seedReviews, addCommit, floorOpen, loopMails, reviewCount, closeReviews, HiveManager, REVIEW_LOOP_LIMIT, OP_ROW, skipRows };

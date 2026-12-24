@@ -37,7 +37,7 @@ async function waitFor(cond, what, ms = 30_000) {
 }
 // No work left in flight: routed to the end, no approved-merge run, suite job or landing pending. Replaces fixed sleeps
 // before a "nothing else happened" assertion, so the check no longer depends on how fast the box is.
-const jobsIdle = (h) => h.approvedRuns.size === 0 && h.campSuitePending === 0 && h.runningSuites.size === 0 && h.suiteJobInFlight.size === 0;
+const jobsIdle = (h) => h.approvedRuns.size === 0 && h.queueReviews.size === 0 && h.campSuitePending === 0 && h.runningSuites.size === 0 && h.suiteJobInFlight.size === 0;
 // Drives the floor until `cond` holds. Each round settles the hive's own in-flight work (routing, git reads, suite and
 // merge jobs) and there is no wall-clock budget of its own: a done under load takes as long as its real suite run
 // takes, and a fixed 30s window flaked on that. A condition that never holds ends at the test runner's timeout.

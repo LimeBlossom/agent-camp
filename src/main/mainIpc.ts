@@ -15,7 +15,9 @@ import { ipcRetireVerdict } from './archive-cause';
 import { newPhoneToken, startPhoneServer } from './phone';
 import { actionSince } from './agentActionClock';
 import { type FeedbackReport, listFeedbackReports, createFeedbackCardPayload, dismissFeedbackReport, saveFeedbackNote } from '../shared/feedbackBoard';
-import { type EffortLevel, launchEffort, ledgerEffort } from '../shared/effort';
+import { type EffortLevel, isEffortLevel, launchEffort, ledgerEffort } from '../shared/effort';
+import { atEffort } from '../shared/modelCatalogCheck';
+import { effortFor } from './effortSetting';
 import { queueHoldLogEntry } from '../shared/queueHold';
 import { reviewWaitView } from '../shared/reviewWait';
 import type { Difficulty } from '../shared/difficulty';
@@ -84,8 +86,13 @@ import { bootstrapHiveServices, runAgentSdkBeat, sdkEnrolledNow, stopEphemeralWo
 // ─── IPC: theme packs ───────────────────────────────────────────────────────
 // Installed office themes in <userData>/themes (see main/themePacks.ts). The list
 // rescans, so a pack installed while the app runs shows up on the next reload.
+function themePackWarn(reason: string): void {
+  console.warn(reason);
+  if (hive.enabled()) hive.appendLog({ kind: 'theme-pack-skipped', reason });
+}
+
 export function rescanThemePacks(): InstalledThemePack[] {
-  const packs = scanThemePacks(themePacksDir(app.getPath('userData')));
+  const packs = scanThemePacks(themePacksDir(app.getPath('userData')), themePackWarn);
   setInstalledThemePacks(packs);
   return packs;
 }
@@ -95,8 +102,11 @@ export function installIpc(): void {
   ipcMain.handle('themePacks:list', (): InstalledThemePack[] => rescanThemePacks());
   ipcMain.handle('themePacks:asset', (_evt, id: unknown, rel: unknown): Buffer | null => {
     if (typeof id !== 'string' || typeof rel !== 'string') return null;
-    if (!installedThemePacks().some((p) => p.id === id)) return null;
-    return readThemePackAsset(themePacksDir(app.getPath('userData')), id, rel);
+    if (!installedThemePacks().some((p) => p.id === id)) {
+      themePackWarn(`[themePacks] cannot read '${rel}' of theme pack '${id}': not in the last scan`);
+      return null;
+    }
+    return readThemePackAsset(themePacksDir(app.getPath('userData')), id, rel, themePackWarn);
   });
 
   // ─── IPC: config ────────────────────────────────────────────────────────────
@@ -125,6 +135,7 @@ export function installIpc(): void {
       if (!v.ok) { console.warn('[config] modelTiers refused:', v.reason); patch = { ...patch, modelTiers: undefined }; delete patch.modelTiers; }
       else patch = { ...patch, modelTiers: v.tiers };
     }
+    if (patch && 'effort' in patch && !isEffortLevel(patch.effort)) { console.warn('[config] effort refused:', patch.effort); patch = { ...patch }; delete patch.effort; }
     const next = writeConfig(patch);
     exportWorkspaceRoot(next, process.env, LAUNCH_WORKSPACE_ROOT);
     // Live opt-in/out from Settings → Privacy (TELEMETRY.md).
@@ -976,9 +987,17 @@ export function cardStep(agentId: string): CurrentStep | null {
 /** The effort a spawn launches at, the value hive writes into the session's settings and argv;
  *  recorded for the ledger rows written after the spawn. */
 export function spawnEffort(id: string, provider: string): EffortLevel | undefined {
-  const level = launchEffort(provider);
-  spawnedEffort.set(id, ledgerEffort(provider));
-  return level;
+  const level = effortFor(sessionCard(id));
+  spawnedEffort.set(id, ledgerEffort(provider, level));
+  return launchEffort(provider, level);
+}
+/** agy's effort rides in its slug: moves this launch's --model in place, leaving the saved tiers alone. */
+export function agySlugAtEffort(id: string, provider: string, args: string[] | undefined): void {
+  const at = provider === 'antigravity' ? args?.indexOf('--model') ?? -1 : -1;
+  if (!args || at < 0 || !args[at + 1]) return;
+  const level = effortFor(sessionCard(id));
+  args[at + 1] = atEffort(provider, args[at + 1], level);
+  spawnedEffort.set(id, ledgerEffort(provider, level, args[at + 1]));
 }
 /** The effort each session last launched at, for the ledger rows written after the spawn. */
 export const spawnedEffort = new Map<string, string>();

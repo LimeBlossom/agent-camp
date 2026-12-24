@@ -31,6 +31,25 @@ function runner(byHead) {
 
 test.beforeEach(() => clearGtBaselineRuns());
 
+test('an accepted candidate that landed is the next base without a second run; a declined one is not', async () => {
+  const red = { tests: 5, failed: 1, failures: [{ key: 'old', label: 'EditMode: Old.Red', comparable: true, mustPass: false }] };
+  const worse = { tests: 5, failed: 2, failures: [...red.failures, { key: 'new', label: 'EditMode: New.Red', comparable: true, mustPass: false }] };
+  const calls = [];
+  const runSnapshot = async (repo, head) => {
+    calls.push(head);
+    return { compileErrors: [], core: { tests: 9, failed: 0, failures: [] }, editMode: head === 'declined' ? worse : red };
+  };
+  // The merge gave the accepted candidate a new commit with the same tree.
+  const treeOf = (repo, commit) => (commit === 'landed' ? 'tree of first' : `tree of ${commit}`);
+  const gate = (base, candidate) => runGtMergeSuite({ repo: '/wwr', base, candidate }, { runSnapshot, treeOf, changedPaths: () => null });
+  assert.equal((await gate('master', 'first')).ok, true);
+  assert.equal((await gate('landed', 'second')).ok, true);
+  assert.deepEqual(calls, ['first', 'master', 'second'], 'the landed base was not run again');
+  assert.equal((await gate('landed', 'declined')).ok, false);
+  assert.equal((await gate('declined', 'third')).ok, true);
+  assert.deepEqual(calls.slice(3), ['declined', 'third', 'declined'], 'a declined candidate is no baseline');
+});
+
 test('the Core fast filter excludes Slow tests', () => {
   assert.equal(GT_CORE_FILTER, 'Category!=Slow');
 });
@@ -235,4 +254,12 @@ test('a crash on the base run is marked onTarget; a crash on the candidate run i
   const candCrash = await runGtMergeSuite({ repo: '/wwr', base: 'base', candidate: 'cand' }, { runSnapshot: runner({ cand: new Error('Unity exited 255 with no editmode-results.xml'), base: snap() }).runSnapshot });
   assert.equal(candCrash.ok, false);
   assert.equal(candCrash.onTarget, undefined);
+});
+
+// Card 575: the gate job hears which phase the snapshot runner is in.
+test('the snapshot runner gets the gate job\'s phase reporter', async () => {
+  const seen = [];
+  const onPhase = () => {};
+  await runGtMergeSuite({ repo: '/wwr', base: 'base', candidate: 'cand' }, { onPhase, runSnapshot: async (repo, head, signal, lanes, report) => { seen.push(report); return snap(); } });
+  assert.deepEqual(seen, [onPhase]);
 });

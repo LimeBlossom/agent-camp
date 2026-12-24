@@ -346,6 +346,30 @@ test('Unity asset import workers are not counted as editors', (t) => {
   assert.deepEqual(listUnityProcesses(proc).map((p) => p.pid), [20]);
 });
 
+test('a script named Unity, as Camp\'s own tests start, is not counted', (t) => {
+  const proc = tmp(t, 'md-unity-proc-fake-');
+  const bins = '/fake/bins';
+  fs.mkdirSync(bins, { recursive: true });
+  const add = (pid, exe) => {
+    fs.mkdirSync(path.join(proc, String(pid)), { recursive: true });
+    fs.writeFileSync(path.join(proc, String(pid), 'comm'), 'Unity\n');
+    fs.writeFileSync(path.join(proc, String(pid), 'cmdline'), '/x/Unity\0-projectPath\0/p\0');
+    fs.writeFileSync(path.join(bins, exe), '');
+    fs.symlinkSync(path.join(bins, exe), path.join(proc, String(pid), 'exe'));
+  };
+  add(40, 'bash');
+  add(41, 'Unity');
+  assert.deepEqual(listUnityProcesses(proc).map((p) => p.pid), [41]);
+});
+
+test('an exiting Unity process with no arguments left is not counted', (t) => {
+  const proc = tmp(t, 'md-unity-proc-exit-');
+  fs.mkdirSync(path.join(proc, '30'));
+  fs.writeFileSync(path.join(proc, '30', 'comm'), 'Unity\n');
+  fs.writeFileSync(path.join(proc, '30', 'cmdline'), '');
+  assert.deepEqual(listUnityProcesses(proc), []);
+});
+
 test('PROTOCOL.md tells workers to batch tests into one Unity run and not rerun a passing one', () => {
   const src = hiveSource();
   const start = src.indexOf('const PROTOCOL_MD = `');
@@ -366,7 +390,7 @@ test('unityMaxConcurrent and unityAgentCooldownSec reach the broker from the liv
 // with it every agent terminal's keystrokes, 22% of the time (stall rows, 2026-12-21).
 const QUEUED_TICKS = 20;
 
-test('a request waiting for a slot is never scanned', linuxOnly, async (t) => {
+test('a request waiting for a slot is measured once, not on every tick', linuxOnly, async (t) => {
   const scans = [];
   const h = harness(t, { maxConcurrent: () => 0, gitignoredAssets: (p) => { scans.push(p); return null; } });
   const queued = h.request('a1', h.projects[0]);
@@ -375,7 +399,7 @@ test('a request waiting for a slot is never scanned', linuxOnly, async (t) => {
   fs.writeFileSync(preflight, JSON.stringify({ project: h.projects[1], args: ['-quit'] }));
   for (let i = 0; i < QUEUED_TICKS; i++) await h.broker.tick();
   assert.equal(fs.existsSync(queued) && fs.existsSync(preflight), true, 'both requests stay queued');
-  assert.deepEqual(scans, []);
+  assert.deepEqual(scans.sort(), [h.projects[0], h.projects[1]].sort(), 'one walk each finds a checkout too thin to mount');
 });
 
 test('a request waiting on another run\'s asset source is scanned once, then runs when that run ends', linuxOnly, async (t) => {
@@ -489,6 +513,14 @@ test('a deferred request writes one unity-defer row, and another only when the r
   assert.match(deferRows(h)[1].reason, /cap 0/);
   h.letGo();
   await running;
+});
+
+test('a changing count of live instances does not write a new row each tick', linuxOnly, async (t) => {
+  let seen = 3;
+  const h = harness(t, { agentCooldownSec: () => 0, unityProcesses: () => Array.from({ length: seen }, (_, i) => ({ pid: 900 + i, projectPath: `/other/${i}` })) });
+  const f = h.request('a1', h.projects[0]);
+  for (seen of [3, 5, 4]) assert.equal((await h.broker.handle('a1', f)).status, 'deferred');
+  assert.equal(deferRows(h).length, 1);
 });
 
 test('seconds counting down in a cooldown reason do not write a new row each tick', linuxOnly, async (t) => {

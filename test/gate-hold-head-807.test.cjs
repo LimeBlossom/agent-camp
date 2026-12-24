@@ -12,6 +12,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText: hiveLogText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { AsyncGitReads, GitReadPending } = loadTs('src/main/asyncGitReads.ts');
@@ -100,7 +101,7 @@ async function floor(t, runner) {
     to: 'boss', act: 'done', subject: 'c done',
     body: `Branch: ${BRANCH}\nnode --test test/ok.test.cjs: 1 passed, 0 failed\nTokens: no change to turns, wakes, mails, nudges or prompt text per merge, net: same because only feature code changed.`
   }));
-  const logText = () => { try { return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8'); } catch { return ''; } };
+  const logText = () => { try { return hiveLogText(hive); } catch { return ''; } };
   const merged = () => spawnSync('git', ['-C', repo, 'cat-file', '-e', `${TARGET}:feature.txt`]).status === 0;
   const holdsFile = path.join(home, 'hive', 'gate-holds.json');
   const holds = () => (fs.existsSync(holdsFile) ? JSON.parse(fs.readFileSync(holdsFile, 'utf8')) : {});

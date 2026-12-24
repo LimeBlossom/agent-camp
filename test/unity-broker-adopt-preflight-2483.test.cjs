@@ -17,15 +17,16 @@ const rmTree = require('../test-support/rm-tree.cjs');
 const { UnityBroker } = loadTs('src/main/unityBroker.ts');
 
 const EXIT_TAIL = (code) => `Application will exit with return code ${code}\n`;
+const { until } = require('../test-support/wait.cjs');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-function rig(t, { live }) {
+function rig(t, { live, reqId = 'req-1' }) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'unity-pf-adopt-')));
   t.after(() => rmTree(root));
   const hive = path.join(root, 'hive');
-  const resultsDir = path.join(hive, 'unity-preflight', 'results', 'req-1');
-  const running = path.join(hive, 'unity-preflight', 'requests', '.running', 'req-1.json');
+  const resultsDir = path.join(hive, 'unity-preflight', 'results', reqId);
+  const running = path.join(hive, 'unity-preflight', 'requests', '.running', `${reqId}.json`);
   fs.mkdirSync(path.dirname(running), { recursive: true });
   fs.mkdirSync(resultsDir, { recursive: true });
   fs.mkdirSync(path.join(hive, 'agents'), { recursive: true });
@@ -82,4 +83,30 @@ test('a preflight run that ended while no Camp ran gets its real result from uni
   assert.ok(result, JSON.stringify(r.logs));
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.adopted, true);
+});
+
+// Hive log 2026-12-23 03:07: gate run gt-gate-1798015507435-e03j10 was adopted after a restart, and the new Camp's own
+// gate request waited on "broker run unity-preflight/gt-gate-1798015507435-e03j10 holds" the gate worktree.
+test('a merge gate run whose Camp ended is stopped, not kept for nobody', async (t) => {
+  const r = rig(t, { live: true, reqId: 'gt-gate-1798015507435-e03j10' });
+  await until(async () => { await r.broker.tick(); return r.result(); });
+  assert.equal(alive(r.pid), false, 'its Unity is stopped');
+  assert.match(r.result()?.reason ?? '', /merge gate that asked for this run ended/);
+  assert.equal(fs.existsSync(r.running), false);
+});
+
+test('a queued merge gate request from an ended Camp is withdrawn, and an awaited one is not', async (t) => {
+  const { gateRequestAbandoned, gateRequestSettled, newGateRequestId } = loadTs('src/main/gateRequests.ts');
+  const r = rig(t, { live: false });
+  const queue = path.join(r.hive, 'unity-preflight', 'requests');
+  fs.writeFileSync(path.join(queue, 'gt-gate-1798013957265-sp1ozt.json'), '{}');
+  await r.broker.tick();
+  assert.equal(fs.existsSync(path.join(queue, 'gt-gate-1798013957265-sp1ozt.json')), false);
+  const failed = JSON.parse(fs.readFileSync(path.join(r.hive, 'unity-preflight', 'results', 'gt-gate-1798013957265-sp1ozt', 'result.json'), 'utf8'));
+  assert.match(failed.reason, /merge gate that asked for this run ended/);
+  const mine = newGateRequestId(1);
+  assert.equal(gateRequestAbandoned(mine), false);
+  gateRequestSettled(mine);
+  assert.equal(gateRequestAbandoned(mine), true);
+  assert.equal(gateRequestAbandoned('req-1'), false);
 });

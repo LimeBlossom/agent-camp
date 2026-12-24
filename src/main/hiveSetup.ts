@@ -1,16 +1,19 @@
+import { capabilitiesOf, renameAgent } from './hiveWorkspace';
+import { JAIL_PROXY_ENV_VARS } from './agentJail';
+export { workspaceOf, capabilitiesOf, brokerAgent, setWorkspace, renameAgent } from './hiveWorkspace';
 // HiveManager: hive and agent folder setup, shims and hook installs for Claude, Codex and Gemini.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
 import { AGENT_MCP_IDS, type AgentMcp, type AgentMcpId, claudeMcpConfig, cleanAgentMcp, enabledAgentMcp, setCodexMcpServers } from '../shared/agentMcp';
-import { CAMP_EFFORT } from '../shared/effort';
+import { effortFor, settingEffort } from './effortSetting'; import type { EffortLevel } from '../shared/effort';
 import { CARD_NEEDS, type CardNeed, cardNeedsOf, chromeLaunch } from '../shared/cardNeeds';
-import { CLAUDE_HOOK_ADAPTER, codexClaudeHookCommands } from './claudeHookAdapter';
-import { CODEX_SUBAGENT_CATALOG, catalogFetchedAt, codexNoSubagentArgs, disableCodexSubagents, stripSubagentCatalog } from '../shared/codexSubagents';
+import { CLAUDE_HOOK_ADAPTER } from './claudeHookAdapter';
+import { CODEX_SUBAGENT_CATALOG, codexNoSubagentArgs, disableCodexSubagents } from '../shared/codexSubagents';
 import { logRows } from './jsonlFollow';
 import { CORE_CAP, EMPTY_LAYER, WORKER_PACK_CAP, type ContextManifest, type KindLayer, agentNames, agentServersFirst, buildCore, buildPack, buildPackParts, guardDenialRates, manifestLint, manifestLintToMail, MANIFEST_LINT_MAILED_FILE, CONTEXT_MANIFEST_FILE, memoryFileNames, skillNames, workerAgentMcp, workerDisallowedTools, workerSkillOverrides } from './contextPack';
 import { agyConfigHasCamp } from './campRole';
 import { CardContextError, priorAssigneeLine } from './cardClone';
 import { type ChildProcess, spawn } from 'node:child_process';
-import { type CodexSandboxLevel, isCodexSandboxLevel, mergeHookTrust, normalizeCodexSandbox, setSandboxWorkspaceWrite, setTomlTableKey, setTopLevelTomlKey, trustOwnHooks } from '../shared/codexSandbox';
+import { type CodexSandboxLevel, isCodexSandboxLevel, mergeHookTrust, normalizeCodexSandbox, setSandboxWorkspaceWrite, setTomlTableKey, setTopLevelTomlKey } from '../shared/codexSandbox';
 import { CreditsOnlyRouteError, creditsKeyHelper } from './creditsOnly';
 import { type ArchiveCause, archiveRefusal, causeFields, causeProblem } from './archive-cause';
 import { HIVE_ACK_CJS, hiveAckSh } from './hiveAck';
@@ -34,9 +37,12 @@ import { expandTilde } from './fs';
 import { hiveScratchRoot } from './workspacePaths';
 import { homedir } from 'node:os';
 import { preferredAgentRole } from '../shared/agentRole';
-import { BOSS_WEB_TOOLS, CORE_RATES_TTL_MS, PROTOCOL_STAMP_FILES, PROXY_BIND_ATTEMPTS, PROXY_BIND_BACKOFF_MS, ensureMineIgnore, writeIfChangedIn, type AgentMeta, type HiveMessage, type HiveTask, type McpDefaultsMap, type Registry, type SpawnInjection, type WorkerContext } from './hiveTypes';
-import { COMMANDS_MD, GEMINI_HOOK_SHIM, HIVE_BLENDER_SH, HOOK_SHIM, PROTOCOL_MD, PROXY_BRIDGE_SHIM, listCodexHooks, protocolBossMarkdown } from './hiveDocs';
+import { BOSS_WEB_TOOLS, CORE_RATES_TTL_MS, MCP_STARTUP_TIMEOUT_MS, PROTOCOL_STAMP_FILES, PROXY_BIND_ATTEMPTS, PROXY_BIND_BACKOFF_MS, ensureMineIgnore, writeIfChangedIn, type AgentMeta, type HiveMessage, type HiveTask, type McpDefaultsMap, type Registry, type SpawnInjection, type WorkerContext } from './hiveTypes';
+import { COMMANDS_MD, GEMINI_HOOK_SHIM, HIVE_BLENDER_SH, HOOK_SHIM, PROTOCOL_MD, PROXY_BRIDGE_SHIM, protocolBossMarkdown } from './hiveDocs';
 import type { HiveManager } from './hive';
+
+// The HiveManager delegates call these through hiveSetup: test/hive-split-surface.test.cjs holds a delegate's text to the merge base.
+export { claudeHooksForCodex, codexHookTrustSources, helperMcpEntry, trustOwnCodexHooks, withCampWorkerServer, withClaudeHelperServer, writeSubagentCatalog } from './hiveCodexSetup';
 
 /** Write the `node` shim described above. Best-effort: on failure the dir is
  *  simply absent from PATH and behavior is exactly as before. */
@@ -172,7 +178,7 @@ export function ensureHive(this: HiveManager): void {
   // log.jsonl gets the structured, non-sensitive fields; the dump stays local.
   const want = ['fleet.json', 'fleet.json.tmp', 'hooks.sock', 'cost-ledger.jsonl', 'crashes/', '.camp-activity/', '.DS_Store',
     // Card 5368: the migration's full tasks.json backup and the archive lock stay local.
-    'tasks.json.bak-archive-*', 'tasks-archive.lock', 'speed-summary.md', 'speed-summary.md.tmp', 'unity-run-history.json'];
+    'tasks.json.bak-archive-*', 'tasks-archive.lock', 'speed-summary.md', 'speed-summary.md.tmp', 'unity-run-history.json', 'unity-repeat-history.json'];
   let lines: string[] = [];
   if (this.store.exists(gitignore)) { try { lines = this.store.readText(gitignore).split('\n'); } catch { lines = []; } }
   const missing = want.filter((w) => !lines.includes(w));
@@ -457,7 +463,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     AGENT_DIR: dir,
     // Games that honour this flag send no telemetry, so a game an
     // agent launches from its shell never lands in the player data.
-    LBS_NO_TELEMETRY: '1'
+    LBS_NO_TELEMETRY: '1', MCP_TIMEOUT: String(MCP_STARTUP_TIMEOUT_MS)
   };
   // The bundled-node launcher, so an agent can run the hive's .cjs helpers (KG
   // CLI, Slack reply helper) even when `node` is not on its PATH. Invoking the
@@ -539,7 +545,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
             const camp = meta.isGod ? this.campMcpEntry(root, opts) : undefined;
             if (camp) camp.env.AGENT_ID = meta.id;
             env.CODEX_HOME = this.installCodexHooks(dir, meta.id, writable, this.capabilitiesOf(meta.id).network, workerAgentMcp(work?.layer, AGENT_MCP_IDS, enabledAgentMcp(prev?.mcp)), spawnCwd, work ? work.layer : undefined, camp);
-            preArgs.push('-c', `model_reasoning_effort=${JSON.stringify(CAMP_EFFORT)}`);
+            preArgs.push('-c', `model_reasoning_effort=${JSON.stringify(effortFor(this.sessionCard(meta.id)))}`);
             if (meta.isGod) preArgs.push('-c', 'web_search="disabled"');
             const catalog = join(env.CODEX_HOME, CODEX_SUBAGENT_CATALOG);
             preArgs.push(...codexNoSubagentArgs(existsSync(catalog) ? catalog : null));
@@ -803,7 +809,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
       ...realOf(ownScratch),
       ...(spawnCwd ? gitDirsOf(spawnCwd) : [])
     ]);
-    const settings = this.hookSettings(shim, opts.theme, writable, opts.sandbox !== false, opts.disableBundledSkills === true && !meta.isGod) as Record<string, unknown>;
+    const settings = this.hookSettings(shim, opts.theme, writable, opts.sandbox !== false, opts.disableBundledSkills === true && !meta.isGod, effortFor(this.sessionCard(meta.id))) as Record<string, unknown>;
     if (opts.consoleKeyHelper) settings.apiKeyHelper = creditsKeyHelper(process.platform);
     // Lime's rule: no Claude co-author trailer on commits or PR text, in any repo.
     settings.attribution = { commit: '', pr: '' };
@@ -814,6 +820,9 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     const perms = ws?.permissions ? { permissions: { ...(settings.permissions as object | undefined), ...(ws.permissions as object) } } : {};
     this.writeJson(settingsPath, ws ? { ...settings, ...ws, ...perms } : settings);
     args.push('--settings', settingsPath);
+    // Claude Code ignores effortLevel 'max' in settings; only the flag runs it.
+    const sessionEffort = effortFor(this.sessionCard(meta.id));
+    if (sessionEffort === 'max') args.push('--effort', 'max');
   }
   return { args, env, ...placed, ...(kickoff ? { kickoff } : {}) };
 }
@@ -1107,123 +1116,6 @@ export function setCodexSandbox(this: HiveManager, id: string, level: unknown): 
 
 
 
-/** The agent's main folder, extra folders and Unity flag, from the registry entry. */
-export function workspaceOf(this: HiveManager, id: string): { cwd: string; extraDirs: string[]; unity: boolean; network: boolean; mcp: AgentMcp } | null {
-  const agent = this.root() ? this.registry().agents[id] : undefined;
-  if (!agent) return null;
-  return { cwd: agent.cwd, extraDirs: extraDirsOf(agent), unity: agent.unity === true, network: this.capabilitiesOf(id).network, mcp: cleanAgentMcp(agent.mcp) };
-}
-
-
-
-/** What the agent may use this session: its registry override flag, or the needs of any
- *  of its cards that is not done. `from` says which granted each. */
-export function capabilitiesOf(this: HiveManager, id: string): Record<CardNeed, boolean> & { from: Record<CardNeed, string[]> } {
-  const agent = this.root() ? this.registry().agents[id] : undefined;
-  const ledger = this.root() ? this.readLedger() ?? [] : [];
-  const cards = cardNeedsOf(ledger, id).cards;
-  const out = { from: {} } as Record<CardNeed, boolean> & { from: Record<CardNeed, string[]> };
-  for (const n of CARD_NEEDS) {
-    // Network comes from open cards only: the per-agent flag is gone from Edit Agent, so a stale one grants nothing.
-    const override = n === 'unity' && agent?.[n] === true;
-    const from = [...(override ? ['agent override'] : []), ...cards[n].map((c) => `card ${c}`)];
-    out[n] = from.length > 0;
-    out.from[n] = from;
-  }
-  return out;
-}
-
-
-
-/** The broker's view of an agent: its workspace with Unity as granted by capabilitiesOf. */
-export function brokerAgent(this: HiveManager, id: string): { cwd: string; extraDirs: string[]; unity: boolean } | null {
-  const ws = this.workspaceOf(id);
-  return ws ? { cwd: ws.cwd, extraDirs: ws.extraDirs, unity: this.capabilitiesOf(id).unity } : null;
-}
-
-
-
-/** Stores a workspace edit on the registry entry: a new main folder (when `cwd` is given;
- *  it must exist), the extra folders and the Unity flag. Applies on the next spawn. The
- *  renderer roster holds the cwd a spawn actually uses, so the caller updates it too. */
-export function setWorkspace(this: HiveManager, id: string, patch: { cwd?: unknown; extraDirs?: unknown; unity?: unknown; mcp?: unknown }): { ok: boolean; cwd?: string; error?: string } {
-  const root = this.root();
-  if (!root) return { ok: false, error: 'hive disabled (no harnessHome)' };
-  let cwd: string | undefined;
-  if (patch.cwd !== undefined) {
-    if (typeof patch.cwd !== 'string' || !patch.cwd.trim()) return { ok: false, error: 'Folder is required' };
-    cwd = expandTilde(patch.cwd.trim());
-    const v = this.cwdValidity(cwd);
-    if (!v.valid) return { ok: false, error: `Folder ${v.issue === 'not-absolute' ? 'must be an absolute path' : 'does not exist'}: ${cwd}` };
-  }
-  try {
-    const reg = this.registry();
-    const agent = reg.agents[id];
-    if (!agent) return { ok: false, error: 'Agent not found' };
-    if (cwd !== undefined) { agent.cwd = cwd; agent.cwdValid = true; }
-    if (patch.extraDirs !== undefined) {
-      agent.extraDirs = cleanExtraDirs(patch.extraDirs).map(expandTilde);
-      delete agent.codexExtraDirs;
-    }
-    if (typeof patch.unity === 'boolean') {
-      agent.unity = patch.unity;
-      if (patch.unity) mkdirSync(join(this.agentDir(id), 'unity-requests'), { recursive: true });
-    }
-    if (patch.mcp !== undefined) agent.mcp = { ...cleanAgentMcp(agent.mcp), ...cleanAgentMcp(patch.mcp) };
-    this.atomicWriteJson(join(root, 'registry.json'), reg);
-    this.appendLog({ kind: 'workspace', agentId: id, cwd: agent.cwd, extraDirs: agent.extraDirs ?? [], unity: agent.unity === true, mcp: enabledAgentMcp(agent.mcp) });
-    this.commit(`hive: workspace ${id}`);
-    return { ok: true, cwd: agent.cwd };
-  } catch (e) {
-    return { ok: false, error: e instanceof Error ? e.message : String(e) };
-  }
-}
-
-
-
-export function renameAgent(this: HiveManager, id: string, name: string): { ok: boolean; name?: string; error?: string } {
-  const root = this.root();
-  if (!root) return { ok: false, error: 'hive disabled (no harnessHome)' };
-
-  const nextName = name.trim();
-  if (!nextName) return { ok: false, error: 'Name is required' };
-
-  try {
-    const reg = this.registry();
-    const agent = reg.agents[id];
-    if (!agent) return { ok: false, error: 'Agent not found' };
-    if (agent.name === nextName) return { ok: true, name: nextName };
-
-    const previousName = agent.name;
-    agent.name = nextName;
-    this.writeJson(join(root, 'registry.json'), reg);
-
-    // fleet.json is ephemeral and may not exist yet. When it does, keep its
-    // display name in lockstep with the registry so rosterContext() is fresh.
-    const fleetPath = join(root, 'fleet.json');
-    if (this.snapshots.latest(fleetPath) !== undefined || existsSync(fleetPath)) {
-      try {
-        const fleet = this.readFleet<{ agents?: Array<{ id?: string; name?: string }> }>(root);
-        if (Array.isArray(fleet.agents)) {
-          const row = fleet.agents.find((candidate) => candidate.id === id);
-          if (row) {
-            row.name = nextName;
-            this.writeFleetSnapshot(fleet);
-          }
-        }
-      } catch { /* periodic snapshot will repair a malformed/stale fleet file */ }
-    }
-
-    this.appendLog({ kind: 'rename', agentId: id, previousName, name: nextName });
-    this.commit(`hive: rename ${id}`);
-    return { ok: true, name: nextName };
-  } catch {
-    return { ok: false, error: 'Could not rename agent' };
-  }
-}
-
-
-
 /**
  * Persist the agent's Claude Code session_id (Lane A #6.6a). Captured from hook
  * payloads; written only when it actually changes (a new session), so this is a
@@ -1275,7 +1167,7 @@ export function sandboxWritableDirs(this: HiveManager, meta: AgentMeta, dir: str
 
 
 
-export function hookSettings(this: HiveManager, shim: string, theme?: 'light' | 'dark', writableDirs: string[] = [], sandbox = true, disableBundledSkills = false): unknown {
+export function hookSettings(this: HiveManager, shim: string, theme?: 'light' | 'dark', writableDirs: string[] = [], sandbox = true, disableBundledSkills = false, effort: EffortLevel = settingEffort()): unknown {
   // Bundled node, NOT bare `node` — see nodeLauncherPath(). Claude runs each of
   // these through `sh -c` with a stripped PATH, where `node` is often absent.
   const cmd = this.nodeRun(shim);
@@ -1296,8 +1188,8 @@ export function hookSettings(this: HiveManager, shim: string, theme?: 'light' | 
     // listens. The terminal reports the current theme the moment the CLI enables
     // 2031, so startup still matches without pinning anything.
     ...(theme ? { theme: 'auto' } : {}),
-    // Every Camp agent runs at CAMP_EFFORT, so the user's global effortLevel never applies.
-    effortLevel: CAMP_EFFORT,
+    // The Camp setting or the card's override, so the user's global effortLevel never applies.
+    effortLevel: effort,
     ...(disableBundledSkills ? { disableBundledSkills: true } : {}),
     // lot-map opens a side pane in any session 144+ columns wide and cannot be
     // closed. Lime wants it in his own terminals, not in Camp. --settings merges
@@ -1331,6 +1223,8 @@ export function hookSettings(this: HiveManager, shim: string, theme?: 'light' | 
       SubagentStop: [entry()],
       PreToolUse: [entry('*')],
       PostToolUse: [entry('*')],
+      // Claude reports a failed call here, never through PostToolUse.
+      PostToolUseFailure: [entry('*')],
       UserPromptSubmit: [entry()],
       Notification: [entry()],
       SessionStart: [entry()],
@@ -1728,7 +1622,7 @@ export function installCodexHooks(this: HiveManager, dir: string, agentId: strin
     // Likewise its "switch to a cheaper model?" prompt after a usage limit: the Enter of
     // the next typed message picks "Switch", moving the worker off its allowed models.
     config = setTomlTableKey(config, 'notice', 'hide_rate_limit_model_nudge', true);
-    config = setTopLevelTomlKey(config, 'model_reasoning_effort', CAMP_EFFORT);
+    config = setTopLevelTomlKey(config, 'model_reasoning_effort', effortFor(this.sessionCard(agentId)));
     // The agent's network switch must override a network_access inherited from the
     // user's config.toml; the roots repeat the `--add-dir` flags.
     config = setSandboxWorkspaceWrite(config, writableRoots, network);
@@ -1736,6 +1630,14 @@ export function installCodexHooks(this: HiveManager, dir: string, agentId: strin
     config = disableCodexSubagents(config, this.writeSubagentCatalog(home, userHome));
     config = this.withClaudeHelperServer(config, agentId, cwd ?? dir);
     if (!camp) config = this.withCampWorkerServer(config, agentId, cwd ?? dir);
+    // Both Camp servers get the shared startup allowance. Codex starts an MCP server with a
+    // few default variables only, so env_vars names the jail's proxy ones for camp_helper:
+    // the helper's Claude child has no other route out.
+    const startup = `startup_timeout_sec = ${MCP_STARTUP_TIMEOUT_MS / 1000}\n`;
+    config = config
+      .replace(/(^\[mcp_servers\.camp_helper\]\n(?:[^[\n].*\n)*?)startup_timeout_sec = 20\ntool_timeout_sec = 1800\n/m,
+        (_m, head: string) => `${head}${startup}tool_timeout_sec = 1800\nenv_vars = ${JSON.stringify(JAIL_PROXY_ENV_VARS)}\n`)
+      .replace(/(^\[mcp_servers\.camp\]\n(?:[^[\n].*\n)*?)startup_timeout_sec = 20\n/m, (_m, head: string) => `${head}${startup}`);
     // Codex can resolve a linked checkout to the main repo when checking trust.
     // Set both paths before launch, while the hive can still write this file.
     if (cwd) {
@@ -1761,124 +1663,4 @@ export function installCodexHooks(this: HiveManager, dir: string, agentId: strin
     this.exposeCodexDataDirs(home, userHome, agentId);
   } catch (e) { console.error('[hive] installCodexHooks failed:', e); }
   return home;
-}
-
-
-
-/** Writes the freshest models cache (the user's or the agent's own) with no multi-agent
- *  model into the agent's CODEX_HOME; returns its path, or null with no cache to copy. */
-export function writeSubagentCatalog(this: HiveManager, home: string, userHome: string): string | null {
-  const caches = [join(userHome, 'models_cache.json'), join(home, 'models_cache.json')]
-    .map((p) => { try { return readFileSync(p, 'utf8'); } catch { return null; } })
-    .filter((t): t is string => t !== null)
-    .sort((a, b) => catalogFetchedAt(b) - catalogFetchedAt(a));
-  for (const text of caches) {
-    const stripped = stripSubagentCatalog(text);
-    if (!stripped) continue;
-    const p = join(home, CODEX_SUBAGENT_CATALOG);
-    writeFileSync(p, stripped, 'utf8');
-    return p;
-  }
-  return null;
-}
-
-
-
-/** The camp_helper stdio server entry a Claude worker's mcp.json carries. */
-export function helperMcpEntry(this: HiveManager, agentId: string): { command: string; args: string[]; env: Record<string, string> } {
-  const root = this.root();
-  const env: Record<string, string> = { ELECTRON_RUN_AS_NODE: '1', AGENT_ID: agentId, ...(root ? { AGENT_DIR: join(root, 'agents', agentId) } : {}) };
-  const sock = this.sockPath();
-  if (sock) env.CAMP_HOOK_SOCK = sock;
-  return { command: process.execPath, args: [join(__dirname, 'claudeHelperMcpServer.js')], env };
-}
-
-
-
-/** The `[mcp_servers.camp_helper]` table: the Codex agent's Camp helper,
- *  in place of Codex's own subagents. A helper run lasts minutes, past Codex's 60 s default. */
-export function withClaudeHelperServer(this: HiveManager, config: string, agentId: string, cwd: string): string {
-  const kept = config.split('\n');
-  const out: string[] = [];
-  let dropping = false;
-  for (const line of kept) {
-    const h = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/.exec(line);
-    if (h) dropping = /^mcp_servers\.("camp_helper"|camp_helper)(\.|$)/.test(h[1]);
-    if (!dropping) out.push(line);
-  }
-  const env: Record<string, string> = { ELECTRON_RUN_AS_NODE: '1', AGENT_ID: agentId };
-  const sock = this.sockPath();
-  if (sock) env.CAMP_HOOK_SOCK = sock;
-  env.CODEX_HOME = join(this.agentDir(agentId), '.codex');
-  // request_job files under the agent folder (card 2493), as the Claude worker's helper entry already gets it.
-  env.AGENT_DIR = this.agentDir(agentId);
-  const script = join(__dirname, 'claudeHelperMcpServer.js');
-  const body = out.join('\n');
-  return `${body}${body.endsWith('\n') || body === '' ? '' : '\n'}\n[mcp_servers.camp_helper]\ncommand = ${JSON.stringify(process.execPath)}\nargs = ${JSON.stringify([script])}\ncwd = ${JSON.stringify(cwd)}\nstartup_timeout_sec = 20\ntool_timeout_sec = 1800\n\n[mcp_servers.camp_helper.env]\n${Object.entries(env).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join('\n')}\n`;
-}
-
-
-
-/** The `[mcp_servers.camp]` table: a Codex worker's finish_card, patch_my_card and inform (card 2480), the same server a Claude worker's mcp.json carries. */
-export function withCampWorkerServer(this: HiveManager, config: string, agentId: string, cwd: string): string {
-  const out: string[] = [];
-  let dropping = false;
-  for (const line of config.split('\n')) {
-    const h = /^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(#.*)?$/.exec(line);
-    if (h) dropping = /^mcp_servers\.("camp"|camp)(\.|$)/.test(h[1]);
-    if (!dropping) out.push(line);
-  }
-  const entry = this.campMcpEntry(this.root() ?? '', {});
-  const env: Record<string, string> = { ...entry.env, AGENT_ID: agentId, CAMP_ROLE: 'worker' };
-  const body = out.join('\n');
-  return `${body}${body.endsWith('\n') || body === '' ? '' : '\n'}\n[mcp_servers.camp]\ncommand = ${JSON.stringify(process.execPath)}\nargs = ${JSON.stringify(entry.args)}\ncwd = ${JSON.stringify(cwd)}\nstartup_timeout_sec = 20\ntool_timeout_sec = 120\n\n[mcp_servers.camp.env]\n${Object.entries(env).map(([k, v]) => `${k} = ${JSON.stringify(v)}`).join('\n')}\n`;
-}
-
-
-
-/** Marks the hooks this hive wrote into a worker's config.toml as trusted, so Codex never
- *  stops a worker at its hook-review prompt for them. Codex fingerprints a hook from its
- *  definition and reports the fingerprint in `hooks/list`, so we ask it rather than
- *  computing one. Only commands under the hive's bin folder count as ours. Best-effort: a
- *  failed listing leaves the worker to Codex's normal prompt. */
-export async function trustOwnCodexHooks(this: HiveManager, home: string): Promise<void> {
-  const root = this.root();
-  if (!root || process.platform === 'win32') return;
-  const bin = join(root, 'bin');
-  try {
-    const hooks = await listCodexHooks(home);
-    if (!hooks.length) return;
-    const configPath = join(home, 'config.toml');
-    const cfg = readFileSync(configPath, 'utf8');
-    const next = trustOwnHooks(cfg, hooks, (command) => command.includes(bin));
-    if (next !== cfg) writeFileSync(configPath, next, 'utf8');
-  } catch (e) { console.error('[hive] trusting codex hooks failed:', e); }
-}
-
-
-
-/** Every Codex agent's config.toml in the hive, as hook-trust sources for mergeHookTrust. */
-export function codexHookTrustSources(this: HiveManager, agentsDir: string): Array<{ text: string; mtimeMs: number }> {
-  const out: Array<{ text: string; mtimeMs: number }> = [];
-  let names: string[] = [];
-  try { names = readdirSync(agentsDir); } catch { return out; }
-  for (const n of names) {
-    const p = join(agentsDir, n, '.codex', 'config.toml');
-    try { out.push({ text: readFileSync(p, 'utf8'), mtimeMs: statSync(p).mtimeMs }); } catch { /* not a codex agent */ }
-  }
-  return out;
-}
-
-
-
-/** Codex hook entries for the user's Claude hooks, from ~/.claude/settings.json. */
-export function claudeHooksForCodex(this: HiveManager): Array<{ event: string; command: string }> {
-  const root = this.root();
-  const adapter = root ? join(root, 'bin', 'claude-hook-adapter.cjs') : null;
-  if (!adapter || !existsSync(adapter)) return [];
-  let settings: unknown;
-  try {
-    settings = JSON.parse(readFileSync(join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude'), 'settings.json'), 'utf8'));
-  } catch { return []; }
-  return codexClaudeHookCommands(settings, this.nodeRun(adapter));
 }

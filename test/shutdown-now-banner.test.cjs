@@ -26,7 +26,7 @@ test('main handler runs the when:now shutdown and clears the pending state only 
 
 test('banner shows Shutdown now only for a pending, unfired shutdown, and asks first', () => {
   const src = read('src/renderer/src/components/RestartPendingBanner.tsx');
-  assert.match(src, /\{shutdown && !state\.firedAt && \(/);
+  assert.match(src, /\{shutdown && !state\.firedAt && !wrapUp && \(/);
   assert.match(src, /Shutdown now/);
   assert.match(src, /window\.confirm\(SHUTDOWN_NOW_CONFIRM\)/);
   assert.match(src, /window\.cth\.shutdownCampNow\(\)/);

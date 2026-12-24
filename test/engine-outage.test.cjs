@@ -121,6 +121,21 @@ test('EngineOutages: a first-turn failure holds that engine for that worker only
   assert.ok(ENGINE_FAILURE_HOLD_MS >= 15 * MIN, 'long enough to outlast a re-pick or two');
 });
 
+test('EngineOutages: a worker with no other engine to go to is not held (12-23 03:23: 28 min idle on a Claude-only walk)', () => {
+  const { EngineOutages } = outage();
+  const engines = { grookey: ['claude'], quaxly: ['claude', 'codex'] };
+  const o = new EngineOutages({ log: () => {}, usableEngines: (id) => engines[id] });
+  o.workerFailed('grookey', 'claude', 'Spawned but no SessionStart in 3 min', T0);
+  o.workerFailed('quaxly', 'claude', 'Spawned but no SessionStart in 3 min', T0);
+  assert.equal(o.blocks('grookey', 'claude', T0 + MIN), false, 'nowhere else to go: start it again');
+  assert.equal(o.blocks('quaxly', 'claude', T0 + MIN), true, 'codex is free, so it goes there');
+  o.workerFailed('quaxly', 'codex', 'no model output in the first turn', T0 + MIN);
+  assert.equal(o.blocks('quaxly', 'claude', T0 + 2 * MIN), false, 'both held: neither hold leaves it idle');
+  assert.equal(o.blocks('quaxly', 'codex', T0 + 2 * MIN), false);
+  o.workerFailed('grookey', 'agy', 'no model output in the first turn', T0);
+  assert.equal(o.blocks('grookey', 'agy', T0 + MIN), true, 'the shared agy breaker still holds');
+});
+
 test('EngineOutages: a silent agy session holds every agy engine, for all workers (one CLI behind both)', () => {
   const { EngineOutages } = outage();
   const o = new EngineOutages({ log: () => {} });
@@ -279,6 +294,8 @@ function extract(names, bindings) {
     assert.ok(node, 'production function ' + name + ' exists in src/main/index.ts');
     return node.getText(indexAst);
   }).join('\n');
+  // Module state the extracted bodies read; a test overrides what it cares about.
+  bindings = { modelGrowthAt: new Map(), limitRosterAgents: () => ({ live: [], dormant: [] }), spawnStallWatch: { starting: () => false, readyAt: () => undefined }, ...bindings };
   const compiled = ts.transpileModule(bodies, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
   return new Function(...Object.keys(bindings), compiled + '\nreturn { ' + names.join(', ') + ' };')(...Object.values(bindings));
 }
@@ -316,7 +333,7 @@ test('index.ts: engineFailed holds the engine, clears the stall ladder and resta
   const { EngineOutages } = outage();
   const engineOutages = new EngineOutages({ log: () => {} });
   const calls = { cleared: [], restarts: [], nudges: [] };
-  const fns = extract(['engineFailed'], {
+  const fns = extract(['engineAnsweredSince', 'engineFailed'], {
     engineOutages,
     stallLadder: { clear: (id) => calls.cleared.push(id) },
     agentRestarter: { restart: (god, opts) => { calls.restarts.push({ god, ...opts }); return Promise.resolve(); } },
@@ -364,7 +381,7 @@ test('index.ts: each agy probe outcome reaches the engine holds', () => {
 
 // ---- checkFirstTurns: which sessions, which activity source (index.ts body, run with stub bindings) ----------------
 
-function firstTurnHarness({ walk = ['codex', 'claude'], usage = undefined, held = false, switching = false } = {}) {
+function firstTurnHarness({ walk = ['codex', 'claude'], usage = undefined, held = false, switching = false, starting = false, peer = false } = {}) {
   const { EngineOutages, FirstTurnWatch, FIRST_TURN_MS } = outage();
   const { startupHasUsage } = loadTs('src/main/quotaWatch.ts');
   const rows = [];
@@ -380,11 +397,12 @@ function firstTurnHarness({ walk = ['codex', 'claude'], usage = undefined, held 
     { id: 'god', isGod: true, tier: 'strong', current: entries.claude }
   ];
   const sample = { current: usage };
-  const fns = extract(['modelActivityAt', 'engineFailed', 'checkFirstTurns'], {
+  const fns = extract(['modelActivityAt', 'engineAnsweredSince', 'engineFailed', 'checkFirstTurns'], {
     hive: {
       registry: () => ({ godId: 'god', agents: { bulbasaur: { provider: 'codex', sessionId: 's1' }, god: { provider: 'claude', isGod: true } } }),
       tasks: () => ({}), inbox: () => [], appendLog: (r) => rows.push(r)
     },
+    spawnStallWatch: { starting: () => starting, readyAt: () => undefined },
     liveSessions: new Map([['bulbasaur', { atMs: T0, provider: 'codex', cwd: '/w' }], ['god', { atMs: T0, provider: 'claude', cwd: '/g' }]]),
     firstTurnWatch: new FirstTurnWatch(),
     closingTime: { isActive: () => false },
@@ -406,6 +424,9 @@ function firstTurnHarness({ walk = ['codex', 'claude'], usage = undefined, held 
     agentWalk: () => ({ walk: walk.map((e) => ({ entry: entries[e] })) }),
     stallLadder: { clear: () => {} },
     agentRestarter: { restart: (god, opts) => { restarts.push({ god, ...opts }); return Promise.resolve(); } },
+    // `peer`: another codex session whose tokens rose after the silent one started.
+    limitRosterAgents: () => ({ live: peer ? [{ id: 'ivysaur', current: entries.codex }] : [], dormant: [] }),
+    modelGrowthAt: new Map(peer ? [['ivysaur', T0 + MIN]] : []),
     console
   });
   const beat = (nowMs) => fns.checkFirstTurns(live, nowMs);
@@ -424,7 +445,7 @@ test('checkFirstTurns: only a worker with pending work, no switch and no quota b
   const ids = ['idle', 'quota', 'switching', 'ready'];
   const live = ids.map((id) => ({ id, isGod: false, tier: 'medium', current: agy }));
   const sessions = new Map(ids.map((id) => [id, { atMs: now - 1000, provider: 'antigravity', cwd: '/w' }]));
-  const fns = extract(['modelActivityAt', 'engineFailed', 'checkFirstTurns'], {
+  const fns = extract(['modelActivityAt', 'engineAnsweredSince', 'engineFailed', 'checkFirstTurns'], {
     hive: {
       registry: () => ({ godId: 'god', agents: Object.fromEntries(ids.map((id) => [id, { provider: 'antigravity', sessionId: id }])) }),
       tasks: () => ({}), inbox: () => [], appendLog: () => {}
@@ -537,4 +558,143 @@ test('checkFirstTurns: a limit-held worker is left to the limit path; with no ot
   assert.equal(alone.restarts.length, 0, 'a restart would land on the same engine');
   assert.equal(alone.engineOutages.blocks('bulbasaur', 'codex', T0 + alone.FIRST_TURN_MS), true, 'the hold is still recorded');
   assert.ok(alone.rows.some((r) => r.kind === 'first-turn-failed' && r.restart === false));
+});
+
+// ---- one stalled start is not an outage while the engine answers others (12-23 03:19) -------------------------------
+
+function hold(deps = {}) {
+  const { EngineOutages } = outage();
+  const rows = [];
+  return { rows, o: new EngineOutages({ log: (r) => rows.push(r), ...deps }) };
+}
+
+test('a silent start on an engine that is answering others holds nothing; a silent engine is held', () => {
+  const { o, rows } = hold();
+  o.workerFailed('grookey', 'claude', 'no SessionStart', T0, { answering: true });
+  assert.equal(o.blocks('grookey', 'claude', T0 + MIN), false);
+  assert.deepEqual(rows.map((r) => r.kind), ['engine-hold-skipped']);
+  o.workerFailed('grookey', 'claude', 'no SessionStart', T0, { answering: false });
+  assert.equal(o.blocks('grookey', 'claude', T0 + MIN), true);
+  assert.equal(rows.at(-1).kind, 'engine-unavailable');
+});
+
+test('a first turn is let off once per hold length, then the worker is held', () => {
+  const { o } = hold();
+  o.workerFailed('a', 'claude', 'silent', T0, { answering: true, once: true });
+  o.workerFailed('a', 'claude', 'silent', T0 + MIN, { answering: true, once: true });
+  assert.equal(o.blocks('a', 'claude', T0 + 2 * MIN), true);
+  o.workerFailed('b', 'claude', 'silent', T0 + MIN, { answering: true, once: true });
+  assert.equal(o.blocks('b', 'claude', T0 + 2 * MIN), false, 'counted per worker');
+});
+
+test('agy holds and breaks whatever else is answering', () => {
+  const { o } = hold();
+  o.workerFailed('a', 'agy', 'silent', T0, { answering: true });
+  assert.equal(o.blocks('a', 'agy', T0 + MIN), true);
+  assert.equal(o.blocks('other', 'agy-claude', T0 + MIN), true);
+});
+
+test('the hold length is read at each failure; the agy breaker cooldown is not it', () => {
+  const { ENGINE_FAILURE_HOLD_MS } = outage();
+  let holdMs = 2 * MIN;
+  const { o } = hold({ holdMs: () => holdMs });
+  o.workerFailed('a', 'claude', 'silent', T0);
+  assert.equal(o.blocks('a', 'claude', T0 + MIN), true);
+  assert.equal(o.blocks('a', 'claude', T0 + 3 * MIN), false);
+  holdMs = 10 * MIN;
+  o.workerFailed('a', 'claude', 'silent', T0);
+  assert.equal(o.blocks('a', 'claude', T0 + 9 * MIN), true);
+  o.workerFailed('b', 'agy', 'silent', T0);
+  assert.equal(o.blocks('other', 'agy', T0 + ENGINE_FAILURE_HOLD_MS - MIN), true);
+});
+
+test('engineHoldMs is a timing: a bad value falls back to the default', () => {
+  const { getTimings, DEFAULT_TIMINGS } = loadTs('src/main/timings.ts');
+  const { ENGINE_FAILURE_HOLD_MS } = outage();
+  assert.equal(DEFAULT_TIMINGS.engineHoldMs, ENGINE_FAILURE_HOLD_MS);
+  assert.equal(getTimings({ timings: { engineHoldMs: 5 * MIN } }).engineHoldMs, 5 * MIN);
+  for (const bad of ['5', -1, 0, NaN, 1e12]) assert.equal(getTimings({ timings: { engineHoldMs: bad } }).engineHoldMs, ENGINE_FAILURE_HOLD_MS, String(bad));
+});
+
+test('engineAnsweredSince: only another live session on that engine whose tokens rose after the start', () => {
+  const growth = new Map();
+  const fns = extract(['modelActivityAt', 'engineAnsweredSince'], {
+    engineFor,
+    modelActivity: new Map(),
+    modelGrowthAt: growth,
+    limitRosterAgents: () => ({ live: ['a', 'b', 'c'].map((id) => ({ id, current: id === 'c' ? { provider: 'codex', model: 'gpt-6.2-sol' } : { provider: 'claude', model: 'claude-opus-5-5' } })), dormant: [] })
+  });
+  fns.modelActivityAt('b', 500, T0 + MIN);
+  assert.equal(fns.engineAnsweredSince('claude', 'a', T0), false, 'a first sighting of old tokens is not an answer');
+  fns.modelActivityAt('b', 600, T0 + 2 * MIN);
+  assert.equal(fns.engineAnsweredSince('claude', 'a', T0), true);
+  assert.equal(fns.engineAnsweredSince('claude', 'a', T0 + 3 * MIN), false, 'not since the start');
+  assert.equal(fns.engineAnsweredSince('claude', 'b', T0), false, 'its own output does not count');
+  assert.equal(fns.engineAnsweredSince('claude', 'a', undefined), false);
+  growth.clear();
+  fns.modelActivityAt('c', 1, T0); fns.modelActivityAt('c', 2, T0 + 2 * MIN);
+  assert.equal(fns.engineAnsweredSince('claude', 'a', T0), false, 'another engine does not count');
+});
+
+test('a 0 placeholder followed by an old transcript total is not an answer', () => {
+  const fns = extract(['modelActivityAt', 'engineAnsweredSince'], {
+    engineFor,
+    modelActivity: new Map(),
+    modelGrowthAt: new Map(),
+    limitRosterAgents: () => ({ live: [{ id: 'b', current: { provider: 'claude', model: 'claude-opus-5-5' } }], dormant: [] })
+  });
+  fns.modelActivityAt('b', 0, T0);
+  fns.modelActivityAt('b', 50000, T0 + MIN);
+  assert.equal(fns.engineAnsweredSince('claude', 'a', T0), false, 'no usage sample yet, then the resumed total');
+  fns.modelActivityAt('b', 0, T0 + 2 * MIN);
+  fns.modelActivityAt('b', 50000, T0 + 3 * MIN);
+  assert.equal(fns.engineAnsweredSince('claude', 'a', T0), false, 'a total that dropped to 0 and came back');
+  fns.modelActivityAt('b', 50100, T0 + 4 * MIN);
+  assert.equal(fns.engineAnsweredSince('claude', 'a', T0), true);
+});
+
+// Both checkFirstTurns paths: a restart onto another engine, and no other engine on the walk.
+for (const walk of [['codex', 'claude'], ['codex']]) {
+  test(`checkFirstTurns: a silent first turn holds no engine while another session on it answers (walk ${walk.join(',')})`, () => {
+    for (const peer of [true, false]) {
+      const h = firstTurnHarness({ walk, peer });
+      const now = T0 + h.FIRST_TURN_MS + MIN;
+      h.beat(now);
+      assert.equal(h.evidence.length, 1, 'the first turn failed');
+      assert.equal(h.engineOutages.blocks('bulbasaur', 'codex', now + MIN), !peer, 'peer answering: ' + peer);
+    }
+  });
+}
+
+test('the spawn-stall restart holds no engine while another session on it answers', () => {
+  const watch = nodes((n) => ts.isNewExpression(n) && n.expression.getText(indexAst) === 'SpawnStallWatch')[0];
+  const restart = watch.arguments[0].properties.find((p) => p.name?.getText(indexAst) === 'restart').initializer.getText(indexAst);
+  const compiled = ts.transpileModule('const restart = ' + restart, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const spawnedAt = Date.now() - 3 * MIN;
+  for (const [answeredAt, blocked] of [[spawnedAt + MIN, false], [spawnedAt - MIN, true]]) {
+    const { EngineOutages } = outage();
+    const engineOutages = new EngineOutages({ log: () => {} });
+    const { engineFailed } = extract(['engineAnsweredSince', 'engineFailed'], {
+      engineOutages, engineFor,
+      modelGrowthAt: new Map([['b', answeredAt]]),
+      limitRosterAgents: () => ({ live: [{ id: 'b', current: { provider: 'codex', model: 'gpt-6.2-sol' } }], dormant: [] }),
+      stallLadder: { clear: () => {} },
+      agentRestarter: { restart: () => Promise.resolve() },
+      hive: { registry: () => ({ godId: 'god' }) },
+      console
+    });
+    new Function('engineFailed', 'currentEngineOf', compiled + '\nreturn restart;')(engineFailed, () => 'codex')('a', 'no SessionStart', spawnedAt);
+    assert.equal(engineOutages.blocks('a', 'codex', Date.now() + MIN), blocked);
+  }
+});
+
+test('the first-turn window waits for SessionStart and runs from it', () => {
+  const { FirstTurnWatch, FIRST_TURN_MS } = outage();
+  const w = new FirstTurnWatch();
+  const f = (nowMs, readyAtMs) => ({ sessionAtMs: T0, readyAtMs, activityAt: 0, nowMs, isBoss: false, pending: true, quotaBlocked: false });
+  assert.equal(w.check('a', f(T0 + FIRST_TURN_MS + MIN, T0 + 8 * MIN)), null);
+  assert.equal(w.check('a', f(T0 + 8 * MIN + FIRST_TURN_MS, T0 + 8 * MIN)), 'failed');
+  const starting = firstTurnHarness({ usage: codexSample(T0 + 1000, 0), starting: true });
+  starting.beat(T0 + 30 * MIN);
+  assert.equal(starting.restarts.length, 0, 'still starting: the stall watch owns it');
 });

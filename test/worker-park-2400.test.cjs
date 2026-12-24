@@ -257,6 +257,8 @@ test('every patch body a nudge shows is accepted from a worker, and the waiting 
   assert.doesNotMatch(WAITING_CARD_LINE, /"blocked"/);
 });
 
+const stringsIn = (v) => typeof v === 'string' ? [v] : v && typeof v === 'object' ? Object.values(v).flatMap(stringsIn) : [];
+
 // Card 2400 rework (Lime 12-08): park instructions travel only in the nudge; always-loaded text gains none.
 test('the park form rides in the nudge, not in the standing prompt or the tool schema', () => {
   const { CORE_PROTOCOL_ESSENTIALS } = loadTs('src/main/contextPack.ts');
@@ -271,7 +273,8 @@ test('the park form rides in the nudge, not in the standing prompt or the tool s
       isGod: false, memoryPath: 'm', archivePath: 'a', memoryChars: 0, myTasksPath: 't', tasksPath: 'tj', inboxDir: 'i',
       tasks: [{ id: 'a', status: 'todo', title: 'a' }], messages: []
     }),
-    CAMP_MCP_TOOLS: JSON.stringify(CAMP_MCP_TOOLS),
+    // Each string on its own: over the stringified array, "waitingOn" reaches a later field's "ISO date".
+    CAMP_MCP_TOOLS: stringsIn(CAMP_MCP_TOOLS).join('.\n'),
   };
   for (const [name, text] of Object.entries(standing)) assert.doesNotMatch(text, PARK_FORM, name + ' carries park instructions');
   const patchCard = CAMP_MCP_TOOLS.find((t) => t.name === 'patch_card');

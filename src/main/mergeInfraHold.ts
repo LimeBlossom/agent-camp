@@ -45,6 +45,9 @@ export function backoffMs(attempts: number): number {
   return BACKOFF_MIN[Math.min(Math.max(attempts, 1), BACKOFF_MIN.length) - 1] * MIN;
 }
 
+/** A held merge's failed review is rerun only while its attempts are within one pass of the backoff ladder. */
+export const REVIEW_RERUN_ATTEMPTS = BACKOFF_MIN.length;
+
 export const CAP_ATTEMPTS = 48;
 export const CAP_AGE_MS = 48 * 60 * MIN;
 /** A hold stops retrying after 48 attempts or 48 h from its first failure; the Boss gets the exception. */

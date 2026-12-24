@@ -387,7 +387,7 @@ function createLimitBeatHarness(overrides = {}) {
   const { noProgressPendingWork, campHeldCardIds } = loadTs('src/main/quotaWatch.ts');
   const source = indexSource();
   const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
-  const fnNames = ['engineWindows', 'exhaustedEngines', 'engineReadings', 'refusedEntry', 'currentForNotice', 'candidateFor', 'holdDormantHardStep', 'limitBeat'];
+  const fnNames = ['engineWindows', 'exhaustedEngines', 'engineReadings', 'refusedEntry', 'currentForNotice', 'candidateFor', 'pinUsable', 'engineSetOnCard', 'dormantCardEngine', 'holdDormantCardEngine', 'holdDormantHardStep', 'stallWorkOf', 'limitBeat'];
   const bodies = fnNames.map((name) => {
     const node = ast.statements.find((n) => ts.isFunctionDeclaration(n) && n.name?.text === name);
     assert.ok(node, `production function ${name} exists in src/main/index.ts`);
@@ -505,6 +505,15 @@ function createLimitBeatHarness(overrides = {}) {
     hardStepEntry: tierPick.hardStepEntry,
     isLocalModel: loadTs('src/main/localEngine.ts').isLocalModel,
     HARD_MODEL_WAIT: loadTs('src/shared/modelTiers.ts').HARD_MODEL_WAIT,
+    CARD_ENGINE_WAIT: loadTs('src/shared/modelTiers.ts').CARD_ENGINE_WAIT,
+    cardEngineSkip: tierPick.cardEngineSkip,
+    parseModelEntry: loadTs('src/shared/modelEntry.ts').parseModelEntry,
+    isGodAgent: () => false,
+    creditsOnlyEntry: () => (overrides.creditsOnly ? CARD_SONNET : null),
+    isAgentSdkAgent: () => !!overrides.sdk,
+    sessionCard: () => (overrides.cardEngine ? { id: 'card-1', engine: overrides.cardEngine } : undefined),
+    exclusionFor: () => () => null,
+    localDown: () => false,
     walkMayFallToClaude: loadTs('src/shared/modelTiers.ts').walkMayFallToClaude,
     entryLabel: (e) => `${e.provider}/${e.model ?? 'default'}`,
     writeHandoff: async () => {},
@@ -552,7 +561,7 @@ function createLimitBeatHarness(overrides = {}) {
     noProgressPendingWork,
     campHeldCardIds,
     ladderPendingAfterHold: loadTs('src/main/stuckEscalation.ts').ladderPendingAfterHold,
-    stuckEscalator: { holds: () => false },
+    stuckEscalator: { holds: () => false, sweepMoved: () => {} },
     ladderWorkForSession: loadTs('src/main/stallLadder.ts').ladderWorkForSession,
     todoNudger: { nudgeCards: (_id, cards) => [...cards], quietMs: () => null },
     openCards: loadTs('src/main/todoNudge.ts').openCards,
@@ -674,6 +683,100 @@ test('dormant hard work publishes one hold with an empty walk and releases it wh
   assert.equal(h.limitWaits.has('fuecoco'), false);
   assert.deepEqual(views().at(-1), {});
   assert.equal(h.ipcSent.some((m) => m.channel === 'hive:limitResume' || m.channel === 'hive:limitSwitchDue'), false);
+});
+
+const CARD_SOL = { provider: 'codex', model: 'gpt-6.2-sol' };
+const CARD_SONNET = { provider: 'claude', model: 'claude-sonnet-5-6' };
+const codexAt = (updatedAt, percent) => ({
+  updatedAt,
+  fiveHour: { percent, windowMinutes: 300, resetsAt: (updatedAt + 3_600_000) / 1000 },
+  ordinaryUsageAllowed: percent < 100
+});
+
+for (const [who, creditsOnly, held] of [['assistant', false, true], ['credits-only worker', true, false]]) {
+  test(`a pinned dormant ${who} ${held ? 'keeps' : 'does not take'} the hold for the engine set on its card`, async () => {
+    const now = 1_700_000_060_000;
+    const h = createLimitBeatHarness({
+      now,
+      codexSample: codexAt(now, 100),
+      cardEngine: 'codex/gpt-6.2-sol',
+      creditsOnly,
+      roster: {
+        live: [],
+        dormant: [{ id: 'fuecoco', name: 'Fuecoco', isGod: false, pinned: true, current: CARD_SONNET, tier: 'medium', walk: [CARD_SONNET] }]
+      }
+    });
+    h.limitWaits.set('fuecoco', { provider: 'codex', refused: false, reason: 'Waiting for the engine set on its card' });
+    await h.limitBeat();
+    await h.limitBeat();
+    assert.equal(h.limitWaits.has('fuecoco'), held);
+  });
+}
+
+test('a dormant worker holds for the engine set on its card and is released when that engine is back', async () => {
+  const now = 1_700_000_060_000;
+  const h = createLimitBeatHarness({
+    now,
+    codexSample: codexAt(now, 100),
+    cardEngine: 'codex/gpt-6.2-sol',
+    roster: {
+      live: [],
+      dormant: [{ id: 'fuecoco', name: 'Fuecoco', isGod: false, pinned: false, current: CARD_SONNET, tier: 'medium', walk: [CARD_SONNET] }]
+    }
+  });
+  await h.limitBeat();
+  assert.equal(h.limitWaits.get('fuecoco')?.reason, 'Waiting for the engine set on its card', 'Sonnet has room but is not the set engine');
+
+  h.setNow(now + 20_000);
+  h.setCodexSample(codexAt(now + 20_000, 12));
+  await h.limitBeat();
+  assert.equal(h.limitWaits.has('fuecoco'), false, 'the set engine has room: the worker may start');
+});
+
+test('a dormant SDK worker takes no hold for the engine set on its card, so its other card is still delivered', async () => {
+  const now = 1_700_000_060_000;
+  const h = createLimitBeatHarness({
+    now,
+    sdk: true,
+    cardEngine: 'codex/gpt-6.2-sol',
+    codexSample: codexAt(now, 100),
+    claudeSample: { ts: now, rateLimit: { fiveHour: { usedPct: 10, resetsAt: (now + 3_600_000) / 1000 } } },
+    roster: { live: [], dormant: [{ id: 'fuecoco', name: 'Fuecoco', isGod: false, pinned: false, current: CARD_SONNET, tier: 'medium', walk: [CARD_SONNET] }] }
+  });
+  await h.limitBeat();
+  assert.equal(h.limitWaits.has('fuecoco'), false);
+  const { AgentSdkScheduler } = loadTs('src/main/agentSdkScheduler.ts');
+  const cards = [
+    { id: 'card-1', assignee: 'fuecoco', status: 'todo', engine: 'codex/gpt-6.2-sol' },
+    { id: 'card-2', assignee: 'fuecoco', status: 'todo' }
+  ];
+  const wakes = [];
+  await new AgentSdkScheduler({
+    enrolled: () => ['fuecoco'], cwdOf: () => '/wt', tasks: () => cards, inbox: () => [], prompt: () => 'p', now: () => now,
+    held: (id) => h.limitWaits.has(id), engineWait: (_id, card) => !!card?.engine, stateVersion: () => 'v',
+    modelOf: () => 'claude-sonnet-5-6', pane: () => {}, log: () => {}, onRefused: () => {},
+    wake: async (req) => { wakes.push(req.cardId); return { ok: true, exit: 'done', text: '', turns: 1, resumed: false, dormant: false }; }
+  }).tick();
+  assert.deepEqual(wakes, ['card-2']);
+});
+
+test('a live worker on the engine set on its card waits at the limit instead of switching', async () => {
+  const now = 1_700_000_060_000;
+  const roster = {
+    live: [{ id: 'fuecoco', name: 'Fuecoco', isGod: false, pinned: false, current: CARD_SOL, tier: 'medium', walk: [CARD_SOL, CARD_SONNET] }],
+    dormant: []
+  };
+  const run = async (cardEngine) => {
+    const claudeSample = { updatedAt: now, fiveHour: { percent: 10, resetsAt: (now + 3_600_000) / 1000 } };
+    const h = createLimitBeatHarness({ now, codexSample: codexAt(now, 100), claudeSample, roster, cardEngine });
+    await h.limitBeat();
+    return h;
+  };
+  const held = await run('codex/gpt-6.2-sol');
+  assert.equal(held.pendingSwitches.has('fuecoco'), false);
+  assert.equal(held.limitWaits.has('fuecoco'), true);
+  const free = await run(undefined);
+  assert.equal(free.pendingSwitches.get('fuecoco')?.to, 'claude/claude-sonnet-5-6', 'with no set engine the limit switch is unchanged');
 });
 
 test('a dormant Medium worker can leave its Claude limit hold when Sol has room', async () => {

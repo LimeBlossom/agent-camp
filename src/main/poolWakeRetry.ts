@@ -1,5 +1,6 @@
 import { SDK_AGENT_SPAWN_REFUSAL } from './agentSdkScheduler';
 import { doneAwaitsBoss } from '../shared/poolCard';
+import type { IdleReasonCode } from '../shared/poolIdle';
 /** Pooled wakes refused at launch (card 1895). A refusal names the condition that failed, and the
  *  refused claim is released so the next pool pass claims the card again instead of leaving the
  *  worker sessionless. Pure helpers; index.ts supplies the facts and the timer. */
@@ -220,9 +221,22 @@ export async function settlePooledSpawn<T extends { ok: boolean; refusalCode?: s
 }
 
 /** Whether a worker is on hold for the pool: the broker-side flags, or a refused pooled wake still in its hold. */
-export function poolWorkerOnHold(p: {
+export function poolWorkerOnHold(p: PoolHoldFlags): boolean {
+  return poolWorkerHoldWhy(p) !== null;
+}
+
+export interface PoolHoldFlags {
   agentOnHold: boolean; paused: boolean; halted: boolean; autoDeliveryPaused: boolean;
   breakerLevel: string; wakeMode: string; held: boolean;
-}): boolean {
-  return p.agentOnHold || p.paused || p.halted || p.autoDeliveryPaused || p.breakerLevel !== 'healthy' || p.wakeMode !== 'normal' || p.held;
+}
+
+/** Which flag holds a worker off the pool, or null; the window's idle line names it. */
+export function poolWorkerHoldWhy(p: PoolHoldFlags): IdleReasonCode | null {
+  if (p.agentOnHold) return 'onHold';
+  if (p.halted) return 'halted';
+  if (p.paused) return 'paused';
+  if (p.autoDeliveryPaused) return 'delivery';
+  if (p.breakerLevel !== 'healthy') return 'breaker';
+  if (p.wakeMode !== 'normal') return 'wakeMode';
+  return p.held ? 'wakeRefused' : null;
 }

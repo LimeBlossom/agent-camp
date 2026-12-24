@@ -39,6 +39,7 @@ const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { planPoolClaim } = loadTs('src/main/poolAssignment.ts');
@@ -165,8 +166,7 @@ async function setupFloor(t, { live = ['w1'], unavailable = [], tasks = [] } = {
 
 async function readLog(hive) {
   await hive.flushWrites();
-  const file = path.join(hive.root(), 'log.jsonl');
-  return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  return logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
 }
 
 function wireOwner(hive, { paused = [], live = [] } = {}) {

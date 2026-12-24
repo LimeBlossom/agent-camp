@@ -11,6 +11,7 @@ const gitTimeoutMs = 30_000;
 const defaultBuildTimeoutMs = 15 * 60_000;
 const exitTipMoved = 75;
 const exitAlreadyInstalled = 76;
+const exitNotChecked = 77;
 const killGraceMs = 5_000;
 const defaultRetryMs = 60_000;
 /** build() result for a tip the script found already installed: nothing to retry. */
@@ -22,6 +23,8 @@ const defaultRetryMaxWaitMs = 30 * 60_000;
 
 /** A build killed at its time bound: the box was likely too loaded, so it is worth one retry. */
 export class BuildTimeoutError extends Error {}
+/** local-build.sh could not start-check the package in time: not installed, and retried like a killed build. */
+export class BuildNotCheckedError extends BuildTimeoutError {}
 const packageName = /^PokeCamp-([a-f0-9]{40})\.AppImage$/;
 
 type Options = {
@@ -109,7 +112,8 @@ export class CampBuildQueue {
       } catch (error) {
         if (error instanceof BuildTimeoutError && !isRetry) {
           // The wait runs from the kill, which lands one build bound after this poll's `now`.
-          this.retry = { sha: tip, since: now + (this.options.buildTimeoutMs ?? defaultBuildTimeoutMs) };
+          const boundMs = error instanceof BuildNotCheckedError ? 0 : this.options.buildTimeoutMs ?? defaultBuildTimeoutMs;
+          this.retry = { sha: tip, since: now + boundMs };
           this.options.log({ kind: 'build-retry-scheduled', sha: tip, tail: String(error.message).slice(-8192) });
           return;
         }
@@ -212,6 +216,7 @@ export class CampBuildQueue {
         if (handle.cancelled) resolve(exitTipMoved);
         else if (timedOut) reject(new BuildTimeoutError(`local-build.sh exceeded the ${Math.round(timeoutMs / 1000)}s build bound and was killed\n${tail}`));
         else if (code === 0 || code === exitTipMoved || code === exitAlreadyInstalled) resolve(code);
+        else if (code === exitNotChecked) reject(new BuildNotCheckedError(`local-build.sh: build not checked\n${tail}`));
         else reject(new Error(`local-build.sh exited with ${code ?? signal}\n${tail}`));
       });
       child.stdin.end(script);

@@ -2,8 +2,8 @@
 
 type Who = { agentId: string } | { gate: 'unity-preflight' };
 
-/** Seconds, GB and memory pressure move between ticks without the reason changing. */
-const sameReason = (reason: string): string => reason.replace(/\b\d+(\.\d+)?(?=s\b| GB\b)/g, '#').replace(/avg10 [\d.]+/, 'avg10 #');
+/** Seconds, GB, memory pressure and the number of live instances move between ticks without the reason changing. */
+const sameReason = (reason: string): string => reason.replace(/\b\d+(\.\d+)?(?=s\b| GB\b)/g, '#').replace(/avg10 [\d.]+/, 'avg10 #').replace(/^\d+(?= Unity instances| agent Unity runs)/, '#');
 
 export class DeferLog {
   private readonly last = new Map<string, string>();

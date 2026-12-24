@@ -11,9 +11,10 @@ const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
+const { until } = require('../test-support/wait.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
-const { mergePreflightAsync, releaseCompileScript } = loadTs('src/main/mergePreflight.ts');
+const { mergePreflightAsync, mergePreflightInPlace, releaseCompileScript } = loadTs('src/main/mergePreflight.ts');
 const { handleCampMcpCallAwaited } = loadTs('src/main/campTools.ts');
 const { UnityBroker } = loadTs('src/main/unityBroker.ts');
 
@@ -42,7 +43,8 @@ function rig(t, {
   brokenBwrap = false,
   gitPackage = false,
   ignoredPlugin = false,
-  heavyAssets = false
+  heavyAssets = false,
+  noBroker = false
 } = {}) {
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-pf-rc-')));
   const release = path.join(tmp, 'release');
@@ -137,7 +139,7 @@ ${unityScript}
     readMemoryPressure: () => 'some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n'
   });
 
-  const timer = setInterval(() => { void broker.tick(); }, 25);
+  const timer = setInterval(() => { if (!noBroker) void broker.tick(); }, 25);
   t.after(() => clearInterval(timer));
 
   const ranLines = () => (fs.existsSync(marker) ? fs.readFileSync(marker, 'utf8').trim().split('\n').filter(Boolean) : []);
@@ -423,4 +425,43 @@ test('a changed gitignored plugin dll invalidates the cached pass (card louwgm)'
   fs.writeFileSync(path.join(wt, 'Assets/Demigiant/DOTween/DOTween.dll'), 'dll v2');
   assert.equal(rc(await mergePreflightAsync(opts)).status, 'pass');
   assert.equal(ranLines().length, 2, 'a plugin change must recompile');
+});
+
+/** The test plays the broker and owns the clock: polls counts the preflight's clock reads. */
+function queuedPreflight(t) {
+  const r = rig(t, { noBroker: true });
+  const real = Date.now.bind(Date);
+  const clock = { offset: 0, reads: 0 };
+  t.mock.method(Date, 'now', () => { clock.reads++; return real() + clock.offset; });
+  const requests = path.join(r.hive, 'unity-preflight', 'requests');
+  const queued = () => (fs.existsSync(requests) ? fs.readdirSync(requests).filter((f) => f.endsWith('.json')) : []);
+  const done = { result: null };
+  const run = mergePreflightInPlace(r.opts).then((res) => (done.result = res));
+  const polls = async () => { const at = clock.reads; await until(() => done.result || clock.reads > at + 5); };
+  return { ...r, clock, requests, queued, done, run, polls };
+}
+
+test('release-compile\'s result deadline counts from the claim, so time queued does not fail it', linuxOnly, async (t) => {
+  const q = queuedPreflight(t);
+  await until(() => q.queued().length === 1);
+  const [name] = q.queued();
+  q.clock.offset = 11 * 60_000;
+  await q.polls();
+  assert.equal(q.done.result, null, JSON.stringify(q.done.result && rc(q.done.result)));
+  fs.mkdirSync(path.join(q.requests, '.running'), { recursive: true });
+  fs.renameSync(path.join(q.requests, name), path.join(q.requests, '.running', name));
+  await q.polls();
+  assert.equal(q.done.result, null);
+  put(q.hive, `unity-preflight/results/${name.slice(0, -5)}/result.json`, JSON.stringify({ ok: true, durationSec: 3 }));
+  assert.equal(rc(await q.run).status, 'pass');
+});
+
+test('release-compile withdraws a request the broker never claims', linuxOnly, async (t) => {
+  const q = queuedPreflight(t);
+  await until(() => q.queued().length === 1);
+  q.clock.offset = 46 * 60_000;
+  const check = rc(await q.run);
+  assert.equal(check.status, 'fail');
+  assert.match(check.detail, /did not start it within 45 min/);
+  assert.equal(q.queued().length, 0);
 });

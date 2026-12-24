@@ -52,7 +52,7 @@ function mergeHive({ review, inflight, ffResult, reviewLands }) {
   return { hive, state };
 }
 
-const gatePass = { ok: true, repo: '/r', branch: 'b1', head: CAND, target: 'main', cardId: 'c1' };
+const gatePass = { kind: 'passed', ok: true, repo: '/r', branch: 'b1', head: CAND, target: 'main', cardId: 'c1' };
 const ffMerged = { ...gatePass, onTarget: true };
 
 // answered: what the router hands suiteLandingOutcome (its ffAnswer); the in-place path has none and reads git.
@@ -115,6 +115,7 @@ test('close during review with blocking findings: the merged head is recorded as
     mergeReviewer: { reviewBranch: async () => ({ ok: true, blocking: [{ text: 'bad' }], nonBlocking: [], findings: [] }) },
     readLedger: () => [],
     reviewerPassedAtTip: () => false,
+    mergeReviewedAt: () => false,
     cancelMergeForSendBack: () => false,
     recordOwedFindings() {},
     holdPlayerText: () => false,

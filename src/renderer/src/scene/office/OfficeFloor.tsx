@@ -13,6 +13,7 @@ import { MessageEnvelope, type MessageAct } from './MessageEnvelope';
 import { hexToNumber, DEFAULT_CHARACTER } from './cast';
 import { pickSoloLine, pickExchange, taskSeedLine, type BreakSpot } from './cafeteriaLines';
 import { colors } from '@/design/tokens';
+import { getTheme } from './themeRegistry';
 import { loadTheme, loadPropTextures, loadBubbleStyle, resolveThemeMap, themeTilesetUrls } from './themeLoader';
 import { setBubbleStyle } from './bubbleStyle';
 import {
@@ -202,6 +203,8 @@ export function OfficeFloor() {
   // The active office theme (store mirror of config.officeTheme). Changing it
   // tears down and rebuilds the whole scene on the new map/cast (see deps below).
   const officeTheme = useStore((s) => s.officeTheme);
+  // Changes when the named theme's pack registers late, so the scene rebuilds.
+  const themeConfig = useStore((s) => getTheme(s.officeTheme));
   // Headless Agent SDK workers have no PTY: the floor draws them from this polled snapshot (floorAgents.ts).
   const sdkState = useSdkState();
   useEffect(() => { setFloorSdkState(sdkState); }, [sdkState]);
@@ -2101,7 +2104,7 @@ export function OfficeFloor() {
       appRef.current = null;
       while (host.firstChild) host.removeChild(host.firstChild);
     };
-  }, [officeTheme, glGeneration, i18n.language]);
+  }, [officeTheme, themeConfig, glGeneration, i18n.language]);
 
   return (
     <div

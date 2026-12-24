@@ -12,6 +12,7 @@ const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const filedDigest = require('../test-support/boss-digest.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { planPoolClaim } = loadTs('src/main/poolAssignment.ts');
@@ -138,8 +139,7 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
   f.reportFrom = (agent, review, cardId) => writeOut(agent, { to: 'boss', act: 'done', cardId: cardId || (f.openReview() || {}).id, subject: 'review ' + ID + ' @' + String(review.head).slice(0, 7) + ': ' + review.verdict, body: 'typed review attached', review });
   f.log = () => {
     f.hive.appends.flushSync(); // appendLog is queued off-thread; unflushed rows read as missing under load
-    const p = path.join(root(), 'log.jsonl');
-    return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } }) : [];
+    return logText(f.hive).split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } });
   };
   f.movedMail = () => [REVIEWER, 'sprig2'].flatMap((a) => f.inbox(a)).filter((m) => /moved to/.test(String(m.subject)));
   return f;

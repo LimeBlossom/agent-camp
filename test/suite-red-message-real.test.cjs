@@ -10,12 +10,13 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
-const { REPORTER, parseRun, SUITE_RED_MESSAGE_MAX } = loadTs('src/main/campMergeSuite.ts');
+const { REPORTER, parseRun, runCampMergeSuite, SUITE_RED_MESSAGE_MAX, SUITE_RED_COMPARE_MAX } = loadTs('src/main/campMergeSuite.ts');
 
 // The reporter node runs for the gate, the parse of its events and the truncation, against a real failing run.
-test('the reporter hands the thrown error\'s message (the assertion text, cut at the cap) through parseRun', (t) => {
+test('the reporter hands the thrown error\'s message (the assertion text, cut at the compare cap) through parseRun, and the gate cuts it again for the log', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-red-msg-'));
   t.after(() => rmTree(dir));
   fs.mkdirSync(path.join(dir, 'test'));
@@ -23,7 +24,7 @@ test('the reporter hands the thrown error\'s message (the assertion text, cut at
     const test = require('node:test');
     const assert = require('node:assert/strict');
     test('plain', () => { assert.equal('blocked', 'idle'); });
-    test('long', () => { throw new Error('the long failure ' + 'x'.repeat(2000)); });
+    test('long', () => { throw new Error('the long failure ' + 'x'.repeat(${SUITE_RED_COMPARE_MAX})); });
     test('passes', () => {});
   `);
   const env = { ...process.env };
@@ -36,7 +37,11 @@ test('the reporter hands the thrown error\'s message (the assertion text, cut at
   assert.match(by.plain.message, /blocked/);
   assert.match(by.plain.message, /idle/);
   assert.match(by.long.message, /^the long failure x+$/);
-  assert.equal(by.long.message.length, SUITE_RED_MESSAGE_MAX, 'cut at the cap');
+  assert.equal(by.long.message.length, SUITE_RED_COMPARE_MAX, 'cut at the compare cap');
+  const declined = await runCampMergeSuite({ repo: dir, candidate: 'cand', base: 'base' },
+    { runSnapshot: async (_repo, head) => (head === 'cand' ? parsed : { ...parsed, failed: 0, failures: [] }) });
+  const logged = declined.messages.find((m) => m.label.endsWith('long'));
+  assert.equal(logged.message, by.long.message.slice(0, SUITE_RED_MESSAGE_MAX), 'cut at the log cap');
 });
 
 async function suiteFloor(t) {
@@ -67,7 +72,7 @@ async function suiteFloor(t) {
       body: 'Branch: w1/feature\nnode --test test/ok.test.cjs: 1 passed, 0 failed\nTokens: no change to turns, wakes, mails, nudges or prompt text per merge, net: same because only feature code changed.' }));
     hive.routeOnce();
   };
-  const logRows = () => { try { return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+  const logRows = () => { try { return logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
   return { hive, sendDone, logRows };
 }
 

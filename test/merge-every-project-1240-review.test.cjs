@@ -4,14 +4,14 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { sleep, git, commit, DEMAKE, A, floor, nothingToMerge, accepted, heldText } = require('../test-support/merge-every-project-1240-review-fixture.cjs');
+const { git, commit, DEMAKE, A, floor, nothingToMerge, accepted, heldText } = require('../test-support/merge-every-project-1240-review-fixture.cjs');
 
 test('T4b-control legacy WWR branch that conflicts with master: nothing merged, a rebase request, card open', async (t) => {
   const f = await floor(t, { legacy: true, typed: true });
   commit(f.repo, 'src/w1-task-a-0.txt', 'master wrote the same file\n');
   const before = f.tip('master');
   await f.drive();
-  await f.settled(15000);
+  await f.settled();
   assert.equal(f.tip('master'), before);
   assert.ok(!f.isDone());
   assert.match(await f.rebaseSignal(), /rebase|rebuild on top/i);
@@ -42,7 +42,7 @@ test('T6g reviewer send-back on a card with an unmerged claimed branch: rework p
   await f.driveToReview();
   f.report(f.sendBack());
   await f.until(() => (f.card().reviewHistory || []).length === 1, 'the send-back recorded');
-  await sleep(500);
+  await f.settled();
   assert.equal((await f.unmergedMails()).length, 0);
   assert.ok(!f.isDone());
 });

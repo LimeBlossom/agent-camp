@@ -46,7 +46,7 @@ export function buildModelPick(i: ModelPickInput): Record<string, unknown> {
     const c = i.candidateOf(w.entry);
     const u = used(c, i.readings);
     const base = { entry: entryLabel(w.entry), ...(u !== undefined ? { used: u } : {}) };
-    if (pick.cardEngine) return { entry: base.entry, why: 'card-engine' as const };
+    if (pick.cardEngine || pick.cardEngineSkipped?.waits) return { entry: base.entry, why: 'card-engine' as const };
     if (pick.pinned) return { entry: base.entry, why: 'pinned' as const };
     if (c.blocked) return { ...base, why: 'hold' as const };
     const max = w.entry.maxPercent;
@@ -65,6 +65,7 @@ export function buildModelPick(i: ModelPickInput): Record<string, unknown> {
     ...(i.previous ? { previous: i.previous } : {}),
     ...(pick.pinned ? { pinned: true } : {}),
     ...(pick.cardEngine ? { cardEngine: true } : {}),
+    ...(pick.cardEngineSkipped ? { cardEngineSkipped: pick.cardEngineSkipped } : {}),
     ...(pick.quotaBlocked ? { quotaBlocked: true } : {}),
     ...(pick.full ? { allFull: true } : {}),
     skipped,

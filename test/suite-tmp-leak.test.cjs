@@ -140,7 +140,97 @@ test('nodeSuite fails when a test leaves a folder behind, and passes when mkdtem
   const leaky = mergePreflight(rig(t, { 'a.test.cjs': TEST("fs.mkdirSync(path.join(os.tmpdir(), 'md-bypass-1'))") }));
   const bad = testsCheck(leaky);
   assert.equal(bad.status, 'fail', bad.detail);
-  assert.match(bad.detail, /leaked temp folders.*md-bypass-1/);
+  assert.match(bad.detail, /leaked temp folders.*md-bypass-1 \(test\/a\.test\.cjs\)/);
   const tidy = mergePreflight(rig(t, { 'a.test.cjs': TEST("fs.mkdtempSync(path.join(os.tmpdir(), 'md-fine-'))") }));
   assert.equal(testsCheck(tidy).status, 'pass', testsCheck(tidy).detail);
+});
+
+// A leak's name in the run's folder is claimed before it is moved. These run real preload processes, with a second
+// one started inside the first's exit handler, so two files exit "together" without any timing.
+const PRELOAD = path.join(ROOT, 'test-support/tmp-cleanup.cjs');
+const LEAKS = {
+  folder: { make: "fs.mkdirSync(leak)", claim: 'mkdirSync' },
+  file: { make: "fs.writeFileSync(leak, path.basename(__filename))", claim: 'writeFileSync' }
+};
+// HOOK_CALL: the fs call on the run folder's 'md-left' before which HOOK_SECOND runs. EXDEV: no move into the run folder works.
+const HOOK = `const fs = require('node:fs'), path = require('node:path');
+const { spawnSync } = require('node:child_process');
+const { HOOK_CALL: call, HOOK_SECOND: second, EXDEV } = process.env;
+const run = process.env.RUN; // TMPDIR is the file's own root by now
+if (call) {
+  const real = fs[call], note = fs.writeFileSync;
+  let fired = false;
+  fs[call] = function (...args) {
+    if (!fired && args[call === 'renameSync' ? 1 : 0] === path.join(run, 'md-left')) {
+      fired = true;
+      const env = { ...process.env, TMPDIR: run };
+      delete env.HOOK_CALL;
+      const r = spawnSync(process.execPath, ['--require', ${JSON.stringify(PRELOAD)}, '--require', __filename, second], { env, encoding: 'utf8' });
+      note(run + '.fired', String(r.status));
+    }
+    return real.apply(this, args);
+  };
+}
+if (EXDEV) {
+  const rename = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if (path.dirname(to) === run) throw Object.assign(new Error('cross-device'), { code: 'EXDEV' });
+    return rename(from, to);
+  };
+}
+`;
+
+function leakRig(t, kind) {
+  // Short, so each file's root sits inside the run folder and the move is a real rename, however deep os.tmpdir() is.
+  const dir = fs.mkdtempSync(path.join(process.platform === 'win32' ? os.tmpdir() : '/tmp', 'md-claim-'));
+  t.after(() => rmTree(dir));
+  const run = path.join(dir, 'run');
+  const ledger = path.join(dir, 'ledger');
+  fs.mkdirSync(run);
+  put(dir, 'hook.cjs', HOOK);
+  for (const n of ['a.cjs', 'b.cjs']) put(dir, n, `const fs = require('node:fs'), os = require('node:os'), path = require('node:path');
+const leak = path.join(os.tmpdir(), 'md-left');
+${LEAKS[kind].make};\n`);
+  const leak = (name, extra = {}) => {
+    const env = { ...process.env, TMPDIR: run, RUN: run, CAMP_SUITE_TMP_LEDGER: ledger, NODE_TEST_CONTEXT: 'child', ...extra };
+    delete env.NODE_OPTIONS;
+    const r = spawnSync(process.execPath, ['--require', PRELOAD, '--require', path.join(dir, 'hook.cjs'), path.join(dir, name)], { env, encoding: 'utf8' });
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+  };
+  /** The run folder's entries, each with the test file its one owner row names. */
+  const reported = () => {
+    const rows = fs.readFileSync(ledger + '-owners', 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((row) => row.name === 'md-left');
+    const entries = fs.readdirSync(run).sort();
+    assert.deepEqual(rows.map((row) => path.basename(row.dir)).sort(), entries, 'one owner row per entry');
+    return entries.map((entry) => ({ entry, file: path.basename(rows.find((row) => path.basename(row.dir) === entry).file) }));
+  };
+  return { dir, run, leak, reported };
+}
+
+for (const kind of ['folder', 'file']) {
+  test(`two exiting test files that leak a same-named ${kind} are both reported`, (t) => {
+    for (const call of ['renameSync', LEAKS[kind].claim]) {
+      const { dir, run, leak, reported } = leakRig(t, kind);
+      leak('a.cjs', { HOOK_CALL: call, HOOK_SECOND: path.join(dir, 'b.cjs') });
+      assert.equal(fs.existsSync(run + '.fired') && fs.readFileSync(run + '.fired', 'utf8'), '0', `the second file ran before ${call}`);
+      const got = reported();
+      assert.equal(got.length, 2, JSON.stringify(got));
+      assert.match(got[1].entry, /^md-left-\d+$/);
+      assert.deepEqual(got.map((g) => g.file).sort(), ['a.cjs', 'b.cjs']);
+      if (kind === 'file') assert.deepEqual(got.map((g) => fs.readFileSync(path.join(run, g.entry), 'utf8')), got.map((g) => g.file));
+    }
+  });
+}
+
+test('a leak whose move fails is reported once under its claimed name', (t) => {
+  for (const kind of ['folder', 'file']) {
+    const { leak, reported } = leakRig(t, kind);
+    leak('a.cjs', { EXDEV: '1' });
+    assert.deepEqual(reported(), [{ entry: 'md-left', file: 'a.cjs' }]);
+    leak('b.cjs', { EXDEV: '1' });
+    const got = reported();
+    assert.equal(got.length, 2, JSON.stringify(got));
+    assert.match(got[1].entry, /^md-left-\d+$/);
+    assert.equal(got[1].file, 'b.cjs');
+  }
 });

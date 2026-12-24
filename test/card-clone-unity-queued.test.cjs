@@ -77,6 +77,7 @@ test('a released holder with queued Unity runs keeps its checkout', async (t) =>
   const got = await ensureCardClone(f.req({ queuedUnityRuns: (id) => (id === 'fx-2' ? 1 : 0) }));
   assert.ok(!('cwd' in got), 'the holder checkout must not be released');
   assert.match(got.error, /fx-2/);
+  assert.deepEqual(got.busyHolder, { holder: 'fx-2', path: holderDir, branch: 'fx/card-b' }, 'a typed wait, so the pool offers the worker another card');
   assert.equal(git(holderDir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'fx/card-b');
 });
 

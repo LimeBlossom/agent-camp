@@ -75,7 +75,7 @@ export function answerPlayerTextHold(this: HiveManager, task: HiveTask, q: strin
   const body = `Lime cut ${hold.strings.map((s) => `«${s}»`).join(', ')}; remove it from ${hold.done?.initial.branch ?? 'the branch'}, then send your done again.`;
   const out = this.applyRework('harness', { id: 'player-text-cut', from: 'harness', to: worker, act: 'request', subject: `Rework ${task.id}: Lime cut wording`, body, rework: task.id, escalate: false, timestamp: new Date().toISOString() } as unknown as HiveMessage);
   this.appendLog({ kind: 'player-text-cut', id: task.id, strings: hold.strings, ok: !!out?.ok });
-  return out && !out.ok ? `Lime cut wording on ${task.id}, but the send-back was refused: ${out.reason ?? 'unknown'}; send it back yourself.` : `Lime cut wording on ${task.id}; sent back to ${worker}.`;
+  return out && !out.ok ? `Lime cut wording on ${task.id}, but the send-back was refused: ${out.reason ?? 'unknown'}; send it back yourself.` : `Lime cut wording on ${task.id}; sent back to ${worker || 'the pool'}.`;
 }
 
 /** Restart-safe: re-drives dones released by keep or a Boss accept, and drops holds (dismissing the open ask) on closed or reassigned cards. */

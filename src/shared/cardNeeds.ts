@@ -2,6 +2,8 @@
  *  not a per-agent flag). Any of an agent's cards that is not done grants its needs. */
 export const CARD_NEEDS = ['unity', 'network', 'chrome'] as const;
 export type CardNeed = typeof CARD_NEEDS[number];
+/** The `needs` field's tool text, one copy so create_card and patch_card cannot drift. */
+export const CARD_NEEDS_DESCRIPTION = 'Capabilities the work needs: "unity" (Unity batch runs), "network" (Codex sandbox network), "chrome" (Claude in Chrome). Held while the card is open; null clears';
 
 export function isCardNeed(v: unknown): v is CardNeed {
   return typeof v === 'string' && (CARD_NEEDS as readonly string[]).includes(v);

@@ -9,6 +9,7 @@ const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { planPoolClaim, PoolStallWatch, settlePoolPass } = loadTs('src/main/poolAssignment.ts');
@@ -303,8 +304,7 @@ test('(d) case-5: done held in campSuiteOutbox counts as reported immediately (n
 
   // Verify suite-queued log events with increasing queue positions.
   await hive.appends?.flush?.();
-  const logPath = path.join(home, 'hive', 'log.jsonl');
-  const rows = fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const rows = logText(hive).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   const queuedRows = rows.filter((r) => r.kind === 'suite-queued');
   assert.equal(queuedRows.length, 2, 'must log suite-queued for both queued dones');
   assert.equal(queuedRows[0].position, 1);

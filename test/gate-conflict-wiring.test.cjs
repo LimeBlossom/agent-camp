@@ -13,6 +13,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText: hiveLogText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const TARGET = 'lime/local';
@@ -57,8 +58,9 @@ async function floor(t, { review = REVIEW_OK, resolve = (cwd) => { fs.writeFileS
   const home = path.join(tmp, 'home');
   fs.mkdirSync(home);
   const state = { agents: [], suites: [] };
+  let latest; // the newest boot: only its own queue holds the rows still in flight
   const boot = async () => {
-    const hive = new HiveManager(() => home);
+    const hive = latest = new HiveManager(() => home);
     await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
     await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
     hive.setFfMergeDeps({ repos: { Camp: repo, GT: path.join(home, 'no-gt'), HoHo: path.join(home, 'no-hoho') }, scratchRoot: scratch });
@@ -81,7 +83,7 @@ async function floor(t, { review = REVIEW_OK, resolve = (cwd) => { fs.writeFileS
     to: 'boss', act: 'done', subject: 'c done',
     body: `Branch: ${BRANCH}\nnode --test test/ok.test.cjs: 1 passed, 0 failed\nTokens: no change to turns, wakes, mails, nudges or prompt text per merge, net: same because only feature code changed.`
   }));
-  const logText = () => { try { return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8'); } catch { return ''; } };
+  const logText = () => { try { return hiveLogText(latest); } catch { return ''; } };
   const logged = (kind) => logText().split('\n').filter((l) => l.includes(`"kind":"${kind}"`)).map((l) => JSON.parse(l));
   const merged = () => spawnSync('git', ['-C', repo, 'cat-file', '-e', `${TARGET}:feature.txt`]).status === 0;
   return { hive, boot, state, doneFile, logText, logged, merged, repo, wt, original, home };
@@ -152,6 +154,7 @@ test('a resolution recorded on the card is reused after a restart: no second age
   for (const p of Object.keys(holds)) if (p !== '__heads') holds[p].retryAt = 0;
   for (const h of Object.values(holds.__heads ?? {})) h.retryAt = 0;
   fs.writeFileSync(holdsFile, JSON.stringify(holds));
+  await f.hive.flushWrites(); // the first process's rows are on disk before the second reads them
   const again = await f.boot();
   again.routeOnce();
   await waitFor(() => f.merged());

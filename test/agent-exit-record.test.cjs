@@ -26,6 +26,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -35,9 +36,7 @@ function tmpHome() {
 
 async function readLog(home, hive) {
   await hive.flushWrites();
-  const p = path.join(home, 'hive', 'log.jsonl');
-  if (!fs.existsSync(p)) return [];
-  return fs.readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  return logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
 }
 
 async function freshHive(t) {
@@ -94,7 +93,7 @@ test('raw output goes to a gitignored crashes/ file, NOT into log.jsonl', async 
   const rows = (await readLog(home, hive)).filter((r) => r.kind === 'agent-exit');
   assert.equal(rows.length, 1);
 
-  const raw = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8');
+  const raw = logText(hive);
   assert.ok(!raw.includes(secret), 'log.jsonl must never carry raw provider output');
 
   const tailPath = rows[0].tailPath;

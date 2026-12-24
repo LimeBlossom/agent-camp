@@ -42,7 +42,7 @@ test('2c: a merge refused after a passing review holds the card and mails the Bo
   assert.match(f.bossMail()[0].body, /dirty|refused|could not be merged/i);
 });
 
-test('2b: the merge stays inside the Camp suite queue until it lands', async (t) => {
+test('2b: a pending review leaves the suite queue free, and the merge lands once it passes', async (t) => {
   const repos = makeRepos(t);
   const featureHead = git('-C', repos.wt, 'rev-parse', 'HEAD');
   const g = gate();
@@ -50,15 +50,11 @@ test('2b: the merge stays inside the Camp suite queue until it lands', async (t)
 
   f.workerDone();
   await waitFor(() => f.jobs.length > 0);
-  let later = false;
-  const q = f.hive.campSuiteQueue.then(() => { later = true; });
-  await sleep(300);
-  assert.equal(later, false, 'a later suite must wait while the review is pending');
+  await f.hive.campSuiteQueue;
+  assert.equal(f.hive.campSuitePending, 0, 'nothing is queued while the review is pending');
+  assert.equal(f.targetHead(), repos.base);
   g.open();
   await waitFor(() => f.targetHead() === featureHead);
-  await q;
-  assert.equal(f.targetHead(), featureHead);
-  assert.equal(later, true);
 });
 
 test('4c: a branch that keeps moving is reviewed at most 3 times, then goes to the Boss unmerged', async (t) => {

@@ -20,6 +20,12 @@ const os = require('node:os');
 const path = require('node:path');
 const net = require('node:net');
 const { spawn } = require('node:child_process');
+const { reapRunProcesses, scrubHiveEnv, RUN_MARKER_ENV } = require('../scripts/ui-screenshot');
+
+// A whole run measured 42 s at load 54 on 32 cores (2026-12-23). The limit stays under the suite's 120 s per file,
+// so a stuck run fails here, naming the stage it did not finish.
+const OUTER_LIMIT_MS = 110_000;
+let waitingFor = 'electron start';
 
 const root = path.join(__dirname, '..');
 if (process.platform !== 'linux') { console.log('  ok  (skipped: linux only)'); process.exit(0); }
@@ -28,9 +34,12 @@ if (!fs.existsSync(path.join(root, 'out', 'main', 'hiveHost.js'))) { console.log
 const electronBin = require('electron');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const freePort = () => new Promise((res) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); });
+// Steps that wait outside until() name themselves here, so the outer limit reports the right one.
+const stage = (what) => { waitingFor = what; };
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 async function until(what, fn, ms = 60000, every = 200) {
+  waitingFor = what;
   const end = Date.now() + ms;
   let last;
   while (Date.now() < end) {
@@ -72,7 +81,7 @@ function cdp(wsUrl) {
   for (const d of [home, userData, hive]) fs.mkdirSync(d, { recursive: true });
   fs.writeFileSync(path.join(userData, 'config.json'), JSON.stringify({ harnessHome: hive, autoUpdate: false }));
   const port = await freePort();
-  const env = { ...process.env, HOME: home, CAMP_E2E_OFFSCREEN: '1' };
+  const env = scrubHiveEnv({ ...process.env, HOME: home, CAMP_E2E_OFFSCREEN: '1', [RUN_MARKER_ENV]: tmp });
   for (const k of ['DISPLAY', 'WAYLAND_DISPLAY', 'NODE_TEST_CONTEXT', 'NODE_OPTIONS', 'ELECTRON_RUN_AS_NODE', 'CAMP_HIVE_IN_PROCESS', 'CAMP_HIVE_HOST', 'ELECTRON_RENDERER_URL']) delete env[k];
   const child = spawn(electronBin, ['.', '--ozone-platform=headless', '--disable-gpu', '--no-sandbox', '--disable-dev-shm-usage',
     '--user-data-dir=' + userData, '--remote-debugging-port=' + port], { cwd: root, env, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -84,6 +93,27 @@ function cdp(wsUrl) {
   let page = null;
   let hostPid = null;
   const logRows = () => { try { return fs.readFileSync(path.join(hive, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+
+  // Every process this run starts carries the marker, so orphans (standup scan, CLI probes) are killed too.
+  const cleanUp = () => {
+    try { page?.close(); } catch { /* closed */ }
+    // A failed stage leaves Camp running, and its open handle would keep this test waiting on it.
+    child.kill('SIGKILL');
+    child.stdout.destroy();
+    child.stderr.destroy();
+    try { reapRunProcesses(tmp); } catch (e) { console.error(e.message); process.exitCode = 1; }
+    fs.rmSync(tmp, { recursive: true, force: true });
+  };
+  const fail = (message) => {
+    console.error('FAIL  ' + message + '\n--- electron output (tail) ---\n' + output.slice(-4000)
+      + '\n--- log.jsonl (tail) ---\n' + logRows().slice(-15).map((r) => JSON.stringify(r).slice(0, 300)).join('\n'));
+    process.exitCode = 1;
+  };
+  const outer = setTimeout(() => {
+    fail('outer limit of ' + OUTER_LIMIT_MS + ' ms: did not finish stage "' + waitingFor + '"');
+    cleanUp();
+    process.exit(1);
+  }, OUTER_LIMIT_MS);
 
   try {
     const target = await until('renderer page', async () => {
@@ -98,10 +128,18 @@ function cdp(wsUrl) {
     hostPid = ready.pid;
     assert.ok(alive(hostPid), 'host pid ' + hostPid + ' is alive');
     // A hive-bound call answers while the host is up.
+    stage('config:get from the host');
     const cfg = await page.eval('window.cth.getConfig().then((c) => c.harnessHome)');
     assert.strictEqual(cfg, hive, 'config:get answered by the host');
 
+    // The probe logs one row per label per window, so a startup stall on a loaded machine would swallow the
+    // freeze row. Freeze only after the window of every hive stall row so far has passed.
+    const windowMs = Number(/STALL_REPORT_WINDOW_MS = ([\d_]+)/.exec(fs.readFileSync(path.join(root, 'src', 'main', 'stallProbe.ts'), 'utf8'))[1].replace(/_/g, ''));
+    await until('earlier hive stall rows to leave the report window', () =>
+      logRows().every((r) => r.kind !== 'main-stall' || r.proc !== 'hive' || Date.now() - r.ts > windowMs), 60000, 500);
+
     // Freeze the host: from main's side, a hive timer blocking for 5.5 s.
+    stage('IPC while the host is frozen');
     process.kill(hostPid, 'SIGSTOP');
     const frozenAt = Date.now();
     await page.eval('(window.__q = window.cth.getConfig().then(() => Date.now(), (e) => "err:" + e.message), 1)');
@@ -120,13 +158,15 @@ function cdp(wsUrl) {
     const busy = await page.eval('window.cth.hiveHostStatus()');
     assert.strictEqual(busy.state, 'busy', 'main reports the blocked host as busy');
     process.kill(hostPid, 'SIGCONT');
+    stage('queued call answer after SIGCONT');
     const answered = await page.eval('window.__q', 20000);
     assert.ok(typeof answered === 'number', 'the queued hive call answered after the host resumed: ' + answered);
     console.log('  ok  req 6: main-local IPC stays fast while the host blocks; the hive call queued and answered after');
 
     // req 5: the host's own StallProbe (installed by the real boot path) logged its frozen heartbeat.
-    const hiveStall = await until('hive stall row', () => logRows().find((r) => r.kind === 'main-stall' && r.proc === 'hive' && r.what === 'heartbeat' && r.ms >= 4000), 20000, 500);
-    console.log('  ok  req 5: hive host StallProbe row proc=hive ' + hiveStall.ms + ' ms');
+    // The probe names the freeze after whatever it was timing when the host stopped, and 'heartbeat' only when that was nothing.
+    const hiveStall = await until('hive stall row', () => logRows().find((r) => r.kind === 'main-stall' && r.proc === 'hive' && r.ts >= frozenAt && r.ms >= 4000), 20000, 500);
+    console.log('  ok  req 5: hive host StallProbe row proc=hive ' + hiveStall.what + ' ' + hiveStall.ms + ' ms');
 
     // req 4: kill the host; main shows it down, restarts it and logs the exit.
     const t0 = Date.now();
@@ -145,13 +185,9 @@ function cdp(wsUrl) {
     await until('host exit', () => !alive(hostPid), 10000, 200);
     console.log('  ok  SIGTERM: Camp and the hive host exited (' + JSON.stringify(exited) + ')');
   } catch (e) {
-    console.error('FAIL  ' + e.message + '\n--- electron output (tail) ---\n' + output.slice(-4000)
-      + '\n--- log.jsonl (tail) ---\n' + logRows().slice(-15).map((r) => JSON.stringify(r).slice(0, 300)).join('\n'));
-    process.exitCode = 1;
+    fail(e.message);
   } finally {
-    try { page?.close(); } catch { /* closed */ }
-    if (hostPid && alive(hostPid)) { try { process.kill(hostPid, 'SIGCONT'); process.kill(hostPid, 'SIGKILL'); } catch { /* gone */ } }
-    if (!exited) { try { child.kill('SIGKILL'); } catch { /* gone */ } }
-    fs.rmSync(tmp, { recursive: true, force: true });
+    clearTimeout(outer);
+    cleanUp();
   }
 })();

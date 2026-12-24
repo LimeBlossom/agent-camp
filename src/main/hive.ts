@@ -22,7 +22,8 @@
 import type { AgentBalancerPatch, AgentBalancerState, AgentModelEntry } from '../shared/modelBalance';
 import { AppendQueue, LatestWriter } from './asyncFileWriter';
 import { nodeAsyncGit, nodeHiveStore, type HiveStore } from './hiveSeams';
-import { type ApproveAction, patchIds } from './approvedMerge';
+import { type ApproveAction, git as approvedGit, patchIds } from './approvedMerge';
+import { isCleanRebaseOf } from './cleanRebase';
 import { AsyncGitReads } from './asyncGitReads';
 import type { BossPushRequest, BossPushResult } from './bossPush';
 import type { CampRestartRequest, RestartResult } from './campRestart';
@@ -84,6 +85,7 @@ import * as hiveReview from './hiveReview';
 import * as friction from './friction';
 import * as reviewWaitRoute from './reviewWaitRoute';
 import * as hiveAutoMerge from './hiveAutoMerge';
+import * as hiveQueueReview from './hiveQueueReview';
 import * as landedClose from './landedClose';
 import * as playerTextGate from './playerTextGate';
 import * as hiveSizeSkip from './hiveSizeSkip';
@@ -286,7 +288,13 @@ export class HiveManager {
   dormancyPlan(...a: Parameters<typeof hiveSetup.dormancyPlan>) { return hiveSetup.dormancyPlan.call(this, ...a); }
   holdUnarchived(...a: Parameters<typeof hiveSetup.holdUnarchived>) { return hiveSetup.holdUnarchived.call(this, ...a); }
   clearUnarchiveHold(...a: Parameters<typeof hiveSetup.clearUnarchiveHold>) { return hiveSetup.clearUnarchiveHold.call(this, ...a); }
-  setArchived(...a: Parameters<typeof hiveSetup.setArchived>) { return hiveSetup.setArchived.call(this, ...a); }
+  /** Main's hook for an archived agent: its queued launch is cancelled. */
+  onArchived: ((id: string) => void) | null = null;
+  setArchived(...a: Parameters<typeof hiveSetup.setArchived>) {
+    const changed = hiveSetup.setArchived.call(this, ...a);
+    if (a[1] && this.registry().agents[a[0]]?.archived) this.onArchived?.(a[0]);
+    return changed;
+  }
   archiveOnExit(...a: Parameters<typeof hiveSetup.archiveOnExit>) { return hiveSetup.archiveOnExit.call(this, ...a); }
   setDormancy(...a: Parameters<typeof hiveSetup.setDormancy>) { return hiveSetup.setDormancy.call(this, ...a); }
   /** Card 639: what an agent has done since its last prompt that lets a Stop pass with a card still doing. */
@@ -365,6 +373,7 @@ export class HiveManager {
   sessionCardMap(...a: Parameters<typeof hivePrompts.sessionCardMap>) { return hivePrompts.sessionCardMap.call(this, ...a); }
   notePickedCard(...a: Parameters<typeof hivePrompts.notePickedCard>) { return hivePrompts.notePickedCard.call(this, ...a); }
   sessionCard(...a: Parameters<typeof hivePrompts.sessionCard>) { return hivePrompts.sessionCard.call(this, ...a); }
+  launchCard(...a: Parameters<typeof hivePrompts.launchCard>) { return hivePrompts.launchCard.call(this, ...a); }
   forgetSession(...a: Parameters<typeof hivePrompts.forgetSession>) { return hivePrompts.forgetSession.call(this, ...a); }
   noteWakeReason(...a: Parameters<typeof hivePrompts.noteWakeReason>) { return hivePrompts.noteWakeReason.call(this, ...a); }
   ledgerTasks(...a: Parameters<typeof hivePrompts.ledgerTasks>) { return hivePrompts.ledgerTasks.call(this, ...a); }
@@ -825,6 +834,7 @@ export class HiveManager {
   loadGateHolds(...a: Parameters<typeof hiveMerge.loadGateHolds>) { return hiveMerge.loadGateHolds.call(this, ...a); }
   saveGateHolds(...a: Parameters<typeof hiveMerge.saveGateHolds>) { return hiveMerge.saveGateHolds.call(this, ...a); }
   endGateHold(...a: Parameters<typeof hiveMerge.endGateHold>) { return hiveMerge.endGateHold.call(this, ...a); }
+  gateMachineBusy(...a: Parameters<typeof hiveMerge.gateMachineBusy>) { return hiveMerge.gateMachineBusy.call(this, ...a); }
   gateHoldWaits(...a: Parameters<typeof hiveMerge.gateHoldWaits>) { return hiveMerge.gateHoldWaits.call(this, ...a); }
   /** Camp suite jobs judge in two slots and route one at a time on campMergeLane (card 3459). WWR gate jobs (Unity, often
    *  15 to 30 minutes) merge into another repo than Camp's, so they get their own serial lane and never hold Camp merges. */
@@ -1050,6 +1060,7 @@ export class HiveManager {
   refuseRework(...a: Parameters<typeof hiveRework.refuseRework>) { return hiveRework.refuseRework.call(this, ...a); }
   applyRework(...a: Parameters<typeof hiveRework.applyRework>) { return hiveRework.applyRework.call(this, ...a); }
   sendBackCapHold(...a: Parameters<typeof hiveRework.sendBackCapHold>) { return hiveRework.sendBackCapHold.call(this, ...a); }
+  mailRefusedSendBack(...a: Parameters<typeof hiveRework.mailRefusedSendBack>) { return hiveRework.mailRefusedSendBack.call(this, ...a); }
   busyCardOf(...a: Parameters<typeof hiveRework.busyCardOf>) { return hiveRework.busyCardOf.call(this, ...a); }
   releaseHeldAnswer(...a: Parameters<typeof hiveRework.releaseHeldAnswer>) { return hiveRework.releaseHeldAnswer.call(this, ...a); }
   reopenResultCard(...a: Parameters<typeof hiveRework.reopenResultCard>) { return hiveRework.reopenResultCard.call(this, ...a); }
@@ -1303,7 +1314,7 @@ export class HiveManager {
     const reviewed = patchIds(rpCwd, `${rpBase}..${rp.head}`);
     if (!tip || !reviewed) return false;
     const seen = new Set(reviewed);
-    return tip.every((id) => seen.has(id));
+    return tip.every((id) => seen.has(id)) || isCleanRebaseOf(cwd, rp.head, info.head, info.target, approvedGit);
   }
   cancelMergeForSendBack(...a: Parameters<typeof hiveReview.cancelMergeForSendBack>) { return hiveReview.cancelMergeForSendBack.call(this, ...a); }
   refuseDoneAtSentBackHead(...a: Parameters<typeof hiveReview.refuseDoneAtSentBackHead>) { return hiveReview.refuseDoneAtSentBackHead.call(this, ...a); }
@@ -1343,6 +1354,13 @@ export class HiveManager {
   readonly preMergeInFlight = new Set<string>();
   /** A Boss close that arrived during a review: the review then merges its reviewed head instead of sending a rework. */
   readonly preMergeCloseRequested = new Set<string>();
+  /** Reviews running before the queue, per repo+branch, and the head (with its patches) each branch last passed one at. */
+  readonly queueReviews = new Map<string, hiveQueueReview.QueueReview>();
+  readonly mergeReviewed = new Map<string, { head: string; patch?: string }>();
+  clearForQueue(...a: Parameters<typeof hiveQueueReview.clearForQueue>) { return hiveQueueReview.clearForQueue.call(this, ...a); }
+  clearForBossClose(...a: Parameters<typeof hiveQueueReview.clearForBossClose>) { return hiveQueueReview.clearForBossClose.call(this, ...a); }
+  mergeReviewedAt(...a: Parameters<typeof hiveQueueReview.mergeReviewedAt>) { return hiveQueueReview.mergeReviewedAt.call(this, ...a); }
+  reviewBeforeQueue(...a: Parameters<typeof hiveQueueReview.reviewBeforeQueue>) { return hiveQueueReview.reviewBeforeQueue.call(this, ...a); }
   holdForBoss(...a: Parameters<typeof hiveAutoMerge.holdForBoss>) { return hiveAutoMerge.holdForBoss.call(this, ...a); }
   runPreMergeReviewAndFinish(...a: Parameters<typeof hiveAutoMerge.runPreMergeReviewAndFinish>) { return hiveAutoMerge.runPreMergeReviewAndFinish.call(this, ...a); }
   followDoneBranch(...a: Parameters<typeof hiveAutoMerge.followDoneBranch>) { return hiveAutoMerge.followDoneBranch.call(this, ...a); }
@@ -1427,6 +1445,7 @@ export class HiveManager {
   passedReviewTarget(...a: Parameters<typeof hivePool.passedReviewTarget>) { return hivePool.passedReviewTarget.call(this, ...a); }
   settlePassedReviewCloseouts(...a: Parameters<typeof hivePool.settlePassedReviewCloseouts>) { return hivePool.settlePassedReviewCloseouts.call(this, ...a); }
   claimPoolTask(...a: Parameters<typeof hivePool.claimPoolTask>) { return hivePool.claimPoolTask.call(this, ...a); }
+  poolEditSources() { return hiveTaskMessages.poolEditSources.call(this); }
   addTask(...a: Parameters<typeof hiveTaskMessages.addTask>) { return hiveTaskMessages.addTask.call(this, ...a); }
   cardRecord(...a: Parameters<typeof hiveTaskMessages.cardRecord>) { return hiveTaskMessages.cardRecord.call(this, ...a); }
   activeCardsOf(...a: Parameters<typeof hiveTaskMessages.activeCardsOf>) { return hiveTaskMessages.activeCardsOf.call(this, ...a); }
@@ -1474,6 +1493,7 @@ export class HiveManager {
   clearDeadReviewStamps(...a: Parameters<typeof hiveContext.clearDeadReviewStamps>) { return hiveContext.clearDeadReviewStamps.call(this, ...a); }
   clearStaleReviewHolds(...a: Parameters<typeof hiveContext.clearStaleReviewHolds>) { return hiveContext.clearStaleReviewHolds.call(this, ...a); }
   routeBossHold(...a: Parameters<typeof hiveBossHold.routeBossHold>) { return hiveBossHold.routeBossHold.call(this, ...a); }
+  recheckOpenMergeAsks(...a: Parameters<typeof hiveBossHold.recheckOpenMergeAsks>) { return hiveBossHold.recheckOpenMergeAsks.call(this, ...a); }
   sweepBossHolds(...a: Parameters<typeof hiveBossHold.sweepBossHolds>) { return hiveBossHold.sweepBossHolds.call(this, ...a); }
   bossHoldsSection(...a: Parameters<typeof hiveBossHold.bossHoldsSection>) { return hiveBossHold.bossHoldsSection.call(this, ...a); }
   markResultsSeen(...a: Parameters<typeof hiveContext.markResultsSeen>) { return hiveContext.markResultsSeen.call(this, ...a); }

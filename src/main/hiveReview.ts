@@ -6,6 +6,7 @@ import { campCardBarError, harmFieldsOf } from '../shared/campCardBar';
 import { cardOwner, replayAuthor } from '../shared/settleHandoff';
 import { staleReplayOf } from './deadDone';
 import { coversSentBack, dropSentBackWork, sendBackMark } from './sentBackWork';
+import { evidenceSupplied } from './limeFailedAsk';
 import { resendOwner } from './reviewWaitRoute';
 import { PIN_LANE, isPinLeftover, isSmallCard } from '../shared/smallLane';
 import { REVIEW_VERDICTS_ACT, judgedFindingIds, owedFindingsOf, owedVerdictFindings, ownedFindingLines, reviewVerdictsRequest, scorecardFindingIds, writeReviewVerdicts } from './reviewVerdicts';
@@ -201,7 +202,7 @@ export function openReviewCard(this: HiveManager, cardId: string, info: { repo?:
   const src = tasks.find((t) => t.id === cardId);
   if (!src || src.status === 'done') return undefined;
   // Card 417: a branch already on the target closes as merged, not reviewed.
-  if (closeIfLanded.call(this, cardId, info.target) === 'closed') return undefined;
+  if (closeIfLanded.call(this, cardId, info) === 'closed') return undefined;
   // No review opens on failing tests: a tests-step card's next move is the implement step (refuseDoneAtTestsStep).
   // Card 868/797: a caller with no head (untyped done) is judged by the testsReady branch tip.
   const openHeld = atTestsStep.call(this, src, info.head, [info.repo, info.worktree]);
@@ -523,7 +524,7 @@ export function fileReviewLeftovers(this: HiveManager, src: HiveTask, leftovers:
 /** A send_back goes through the rework path a Boss rework takes: the fix list, the reviewer's escalate; a pool card returns to the pool. */
 export function reviewSendBack(this: HiveManager, src: HiveTask, r: ReviewReport, by: string, head: string | undefined, mark?: string): void {
   // Card 417: a branch already on the target closes as merged, not sent back.
-  if (closeIfLanded.call(this, src.id) === 'closed') return;
+  if (closeIfLanded.call(this, src.id, { head }) === 'closed') return;
   if (dropSentBackWork(this, 'review-send-back', { cardId: src.id, head, mark })) return;
   const assignee = cardOwner(src);
   const n = (typeof src.reviewSendBacks === 'number' ? src.reviewSendBacks : 0) + 1;
@@ -1052,7 +1053,7 @@ export function refuseDoneAtSentBackHead(this: HiveManager, card: HiveTask): boo
   const last = Array.isArray(card.reviewHistory) ? card.reviewHistory[card.reviewHistory.length - 1] : undefined;
   if (!last || last.verdict !== 'send_back' || !last.head || !last.repo || !last.branch || !cardOwner(card)) return false;
   const tip = this.resolveBranchHead(last.repo, last.branch);
-  if (tip !== last.head) return false;
+  if (tip !== last.head || evidenceSupplied(card, tip)) return false;
   this.appendLog({ kind: 'review-done-refused', id: card.id, head: tip, reason: 'head already sent back' });
   this.send({ to: cardOwner(card), act: 'inform', subject: `${card.id}: ${tip.slice(0, 7)} was sent back by the reviewer`, body: `The reviewer sent back ${last.branch} @ ${tip.slice(0, 7)}; this done names the same head, so no new review opened. Commit the fixes from the send-back, then send a new done.` }, 'harness');
   return true;

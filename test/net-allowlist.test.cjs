@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { netDecision, urlHostsOf, hostAllowed } = loadTs('src/main/netAllow.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
@@ -105,7 +106,7 @@ test('PreToolUse logs a denied host without mailing the Boss', async (t) => {
   const r = await fire('quaxly-1', 'read_url_content', { Url: 'https://evil.example/page' });
   assert.equal(decision(r), 'deny');
   await hive.flushWrites();
-  const logged = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.kind === 'net-deny');
+  const logged = logText(hive).trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.kind === 'net-deny');
   assert.equal(logged.length, 1);
   assert.deepEqual(logged[0].hosts, ['evil.example']);
   assert.equal(logged[0].taskId, 'res-1');
@@ -163,7 +164,7 @@ test('an unresolvable host is denied without a boss netAllow request or a host i
   assert.match(reason(r), /not resolvable statically/);
   assert.equal(bossMail().filter((m) => /net allow/i.test(m.subject)).length, 0);
   await hive.flushWrites();
-  const logged = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.kind === 'net-deny');
+  const logged = logText(hive).trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.kind === 'net-deny');
   assert.equal(logged.length, 1);
   assert.deepEqual(logged[0].hosts, []);
 });

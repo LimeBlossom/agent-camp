@@ -105,6 +105,51 @@ export function gitignoredAssetMounts(project: string, assets: GitignoredAssets 
   return { ok: true, value: out };
 }
 
+/** bwrap's own cap on its arguments, measured on 0.9.0: "Exceeded maximum number of arguments 9000". */
+const BWRAP_MAX_ARGS = 9000;
+/** The kernel's cap on argv plus environment, strings and pointers together (getconf ARG_MAX, 8 MiB stack). */
+const ARG_MAX_BYTES = 2 * 1024 * 1024;
+/** What the mounts must leave for the rest: bwrap's fixed binds, the overlays, the Unity command and the wrappers. */
+const NON_MOUNT_ARGS = 200;
+const NON_MOUNT_BYTES = 64 * 1024;
+/** execve counts an 8-byte pointer for each argument and environment entry. */
+const POINTER_BYTES = 8;
+/** bwrap takes a mount as flag, source, destination. */
+const ARGS_PER_MOUNT = 3;
+/** Missing files a refusal names before it gives the count alone. */
+const MISSING_FILES_NAMED = 3;
+/** A project's own script that copies the gitignored art it lacks and never overwrites. */
+const ART_FILL_SCRIPT = 'scripts/unity-art.sh';
+/** Starts every mount-limit reason, so a gate can tell it from a compile failure. */
+export const MOUNT_LIMIT_PREFIX = 'half-filled checkout: ';
+
+/** The files under `src` that the checkout lacks at `dst`. A folder bind stands for every one of them. */
+function missingFiles({ src, dst, file }: AssetMount): string[] {
+  if (file) return [dst];
+  let entries: Dirent[];
+  try { entries = os_.fs.readdirSync(src, { withFileTypes: true }); } catch { return []; }
+  return entries.flatMap((e) => {
+    const to = join(dst, e.name);
+    if (e.isDirectory()) return missingFiles({ src: join(src, e.name), dst: to });
+    return e.isFile() && !os_.fs.existsSync(to) ? [to] : [];
+  });
+}
+
+/** Why `mounts` would not fit on the bwrap command line, with the way to fill the checkout, or null. */
+export function mountLimitReason(project: string, source: string, mounts: AssetMount[], env: Record<string, string | undefined>): string | null {
+  const stringBytes = (s: string): number => Buffer.byteLength(s) + 1 + POINTER_BYTES;
+  let bytes = NON_MOUNT_BYTES;
+  for (const [k, v] of Object.entries(env)) if (v !== undefined) bytes += stringBytes(`${k}=${v}`);
+  for (const m of mounts) bytes += stringBytes('--bind') + stringBytes(m.src) + stringBytes(m.dst);
+  if (NON_MOUNT_ARGS + mounts.length * ARGS_PER_MOUNT <= BWRAP_MAX_ARGS && bytes <= ARG_MAX_BYTES) return null;
+  const files = mounts.flatMap(missingFiles);
+  const named = files.slice(0, MISSING_FILES_NAMED).map((f) => relative(project, f)).join(', ');
+  const fix = os_.fs.existsSync(join(project, ART_FILL_SCRIPT))
+    ? `Run \`bash ${join(project, ART_FILL_SCRIPT)} ${project}\``
+    : `Copy the missing files from the main checkout ${source} into ${project}`;
+  return `${MOUNT_LIMIT_PREFIX}${project} lacks ${files.length} gitignored art files (${named}, ...), too many to mount one by one. ${fix}, then submit again.`;
+}
+
 /** Unity owns the .meta files under these roots; a tracked .meta elsewhere (Tools/) is never imported. */
 const UNITY_META_ROOTS = /^(Assets|Packages)\//;
 const META_SUFFIX = '.meta';
@@ -250,4 +295,46 @@ export function assetsForProject(entries: unknown, project: string): GitignoredA
   if (!hit || typeof hit.source !== 'string' || !Array.isArray(hit.folders)) return null;
   if (!hit.folders.every((f) => typeof f === 'string')) return null;
   return { source: hit.source, folders: hit.folders as string[] };
+}
+
+/** Tells one filing of a request from the next under the same name; null once the file is gone. */
+function requestStamp(filePath: string): string | null {
+  try {
+    const s = os_.fs.statSync(filePath);
+    return `${s.ino}:${s.mtimeMs}:${s.size}`;
+  } catch { return null; }
+}
+
+/** Plans a request's asset mounts and refuses those that would not fit on the bwrap command line. */
+export class AssetMountPlanner {
+  /** Request file -> the stamp of the content whose mounts were measured, so a queued request is walked once, not every
+   *  tick. A request refiled or rewritten under the same name has a new stamp, however the old one ended. */
+  private readonly measured = new Map<string, string>();
+
+  constructor(private readonly assetsOf: (project: string) => GitignoredAssets | null) {}
+
+  /** The run's asset mounts, or why they do not fit. */
+  fitting(filePath: string, project: string, assets: GitignoredAssets | null, env: Record<string, string>): ReturnType<typeof gitignoredAssetMounts> {
+    const planned = gitignoredAssetMounts(project, assets);
+    if (!planned.ok || !assets) return planned;
+    this.remember(filePath);
+    const tooMany = mountLimitReason(project, assets.source, planned.value, { ...process.env, ...env });
+    return tooMany ? { ok: false, reason: tooMany } : planned;
+  }
+
+  private remember(filePath: string): void {
+    const stamp = requestStamp(filePath);
+    if (stamp !== null) this.measured.set(filePath, stamp);
+  }
+
+  /** Why a waiting request could never launch, so it is refused now rather than after hours in the queue. One walk of
+   *  the listed folders per request and no .meta listing, since this blocks the process. Launch plans again, so a
+   *  checkout that changes meanwhile is still caught; other planning refusals wait for launch. */
+  queuedRefusal(filePath: string, project: string, env: Record<string, string>): string | null {
+    const stamp = requestStamp(filePath);
+    if (stamp === null || this.measured.get(filePath) === stamp) return null;
+    this.measured.set(filePath, stamp);
+    const planned = this.fitting(filePath, project, this.assetsOf(project), env);
+    return !planned.ok && planned.reason.startsWith(MOUNT_LIMIT_PREFIX) ? planned.reason : null;
+  }
 }

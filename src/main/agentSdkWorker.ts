@@ -9,6 +9,7 @@
  * pane stream, credits-usage metering, and dormant/exit handling.
  */
 
+import type { EffortLevel } from '../shared/effort';
 import { join } from 'node:path';
 import type { JailPlan } from './agentJail';
 
@@ -46,6 +47,7 @@ export interface AgentSdkWakeRequest {
   mcpServers?: Record<string, unknown>;
   /** CLAUDE_CODE_AUTO_COMPACT_WINDOW for the run (the Boss budget); the runner drops CLAUDE_* keys from env. */
   autoCompactWindow?: number;
+  effort?: EffortLevel;
 }
 
 export type AgentSdkExit = 'done' | 'error' | 'refused' | 'aborted';
@@ -69,6 +71,8 @@ export interface AgentSdkRunRecord {
   models: string[];
   /** No model came back from the runner; `models` is the requested one. */
   requestedOnly?: boolean;
+  /** The effort the wake launched with. */
+  effort?: EffortLevel;
   start: string;
   end: string;
 }
@@ -132,6 +136,7 @@ export interface AgentSdkPayload {
   env?: Record<string, string>;
   mcpServers?: Record<string, unknown>;
   autoCompactWindow?: number;
+  effort?: EffortLevel;
 }
 
 const posNum = (v: unknown): number | undefined => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : undefined);
@@ -156,7 +161,8 @@ export function buildAgentSdkPayload(
     ...(opts.sessionId ? { sessionId: opts.sessionId } : {}),
     ...(req.env ? { env: req.env } : {}),
     ...(req.mcpServers ? { mcpServers: req.mcpServers } : {}),
-    ...(req.autoCompactWindow !== undefined ? { autoCompactWindow: req.autoCompactWindow } : {})
+    ...(req.autoCompactWindow !== undefined ? { autoCompactWindow: req.autoCompactWindow } : {}),
+    ...(req.effort ? { effort: req.effort } : {})
   };
 }
 
@@ -313,7 +319,7 @@ export class AgentSdkWorkerEngine {
       try {
         const named = parsed.models?.length ? parsed.models : undefined;
         const asked = req.model?.trim() || defaults.model?.trim() || AGENT_SDK_DEFAULT_MODEL;
-        d.onRun?.({ agentId: req.agentId, wake: req.wake, models: named ?? [asked], ...(named ? {} : { requestedOnly: true }), start: startedAt, end: new Date((d.now ?? Date.now)()).toISOString() });
+        d.onRun?.({ agentId: req.agentId, wake: req.wake, models: named ?? [asked], ...(named ? {} : { requestedOnly: true }), ...(req.effort ? { effort: req.effort } : {}), start: startedAt, end: new Date((d.now ?? Date.now)()).toISOString() });
       } catch { /* the card record never fails a wake */ }
       let dormant = false;
       if (ok) {

@@ -32,7 +32,7 @@ import { TaskAct, Raw, WORKER_PATCH, BOSS_PATCH, BOSS_CREATE, TaskPlan, TaskMess
 import { reviewVerdictsCloseError, CLOSING_REFUSAL, DONE_REFUSAL, SUITE_DECLINE_REFUSAL, GATE_REBASE_REFUSAL, SUITE_DECLINE_UNREADABLE_REFUSAL, openSuiteDecline, CLOSED_REFUSAL, DIRTY_REFUSAL, BRIEF_REFUSAL, withPatchSteps, sentBackWorkHead, screenshotCloseError, limeYesOnCard, limeAnswerQuoted, tokensCloseError, netHigherVerdict, netHigherApproved, tokenApprovalAskOpen, fixCloseError, fileOnDisk, followUpError, uncoveredRefusal, BACKLOG_QUOTE_REFUSAL, BACKLOG_REFUSAL } from './taskPatchGates';
 import { parseBody, WAITING_ON_UNITY, BLOCKED_STATUS_REFUSAL, badField, planStepDone, planDesignRows, designTestsError } from './taskPatchFields';
 import { BossNote, BOSS_NOTES_KEEP, withAppends } from './taskPatchAppends';
-import { NO_POOL_WORKERS_REFUSAL, switchedOffRefusal, normalizePoolEdit, endMergeAsk, endHarnessHeadAsks, dismissMootMergeAsk, planPark, filesBetweenCommits } from './taskPatchPool';
+import { NO_POOL_WORKERS_REFUSAL, switchedOffRefusal, checkPoolEdit, endMergeAsk, endHarnessHeadAsks, dismissMootMergeAsk, planPark, filesBetweenCommits } from './taskPatchPool';
 
 export { mediaPathInProse } from './taskPatchFields';
 export { joinNote, TASK_ACTS, APPROVAL_ANSWER, TASK_STATUSES, isTaskAct, BOSS_PATCH_FIELDS } from './taskPatchShared';
@@ -42,8 +42,8 @@ export type { AutoCloseCtx, AutoCloseVerdict } from './taskPatchGates';
 export { TESTS_READY_THEN, isQAAnswers } from './taskPatchFields';
 export { BOSS_NOTES_KEEP } from './taskPatchAppends';
 export type { BossNote } from './taskPatchAppends';
-export { switchedOffRefusal, normalizePoolEdit, endMergeAsk, endHarnessHeadAsks, passedTests, notCatchingBugReason, redOnBaseReopen } from './taskPatchPool';
-export type { PoolOwnerCheck, RedOnBaseReopen } from './taskPatchPool';
+export { switchedOffRefusal, normalizePoolEdit, checkPoolEdit, endMergeAsk, endHarnessHeadAsks, passedTests, notCatchingBugReason, redOnBaseReopen } from './taskPatchPool';
+export type { PoolEditSources, PoolOwnerCheck, RedOnBaseReopen } from './taskPatchPool';
 
 export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   const derivedThen = testsReadyThen(m.senderRole);
@@ -73,6 +73,9 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   }
   // The Boss sets next when Lime asks for it; a worker and the harness never do.
   if (isNextPriority(b.priority) && !(m.isBoss && m.sender !== 'harness')) return { ok: false, id, reason: NEXT_PRIORITY_REFUSAL };
+  if (!m.isBoss && (b.effort !== undefined || (Array.isArray(b.steps) && b.steps.some((s) => isRaw(s) && s.effort !== undefined)))) {
+    return { ok: false, id, reason: 'only the Boss and Lime set effort, on a card or a step' };
+  }
   const allowed = m.act === 'task-create' ? BOSS_CREATE : m.isBoss ? BOSS_PATCH : WORKER_PATCH;
   const extra = Object.keys(b).filter((k) => !allowed.has(k));
   if (extra.length) return { ok: false, id, reason: `field${extra.length > 1 ? 's' : ''} not allowed: ${extra.join(', ')} (allowed: ${[...allowed].join(', ')})` };
@@ -94,6 +97,11 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   if (m.act === 'task-patch' && !m.isBoss && b.status === 'blocked' && !allowBlocked) return { ok: false, id, reason: BLOCKED_STATUS_REFUSAL };
   const bad = badField(b, allowBlocked);
   if (bad) return { ok: false, id, reason: bad };
+  const liveHolder = b.dirtyWorktreeResolution === 'discard' && id ? m.dirtyHolderLive?.(id) : null;
+  if (liveHolder) return { ok: false, id, reason: `dirtyWorktreeResolution "discard" is refused: ${liveHolder} is live, and its worktree is never removed while it runs. Record "keep" instead: it starts the card without those files and touches nothing` };
+  if (b.effort !== undefined && m.sender !== 'harness' && m.sender !== 'human' && !text(b.effortReason)) {
+    return { ok: false, id, reason: 'setting effort requires effortReason: say why in a few words' };
+  }
   if (b.engine !== undefined && b.engine !== null && m.sender !== 'harness' && m.sender !== 'human' && !text(b.engineQuote)) {
     return { ok: false, id, reason: 'setting engine requires engineQuote: quote Lime\'s own words requesting that model' };
   }
@@ -136,7 +144,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
     }
     // Open humanQA derives blocked via computeWaitingOn; no stored status change needed.
     if (b.supersededBy !== undefined) Object.assign(card, { status: 'done', merge: false });
-    const assignmentError = normalizePoolEdit({}, card, m.knownAgentIds, undefined, m.bossId, m.isBoss, false, m.workerNeeds);
+    const assignmentError = checkPoolEdit({}, card, m, m.isBoss);
     if (assignmentError) return { ok: false, id: newId, reason: assignmentError };
     if (typeof card.assignee === 'string' && card.assignee && m.agentOff?.(card.assignee)) return { ok: false, id: newId, reason: switchedOffRefusal(card.assignee) };
     if (card.assignment === 'pool' && card.status === 'todo' && m.poolWorkers === 0) return { ok: false, id: newId, reason: NO_POOL_WORKERS_REFUSAL };
@@ -294,7 +302,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
     if (typeof declined?.count === 'number') patch.declineCapBase = declined.count;
     // Card 3390: a send-back ends every Boss wait, the merge ask included; one left would flip the card back to todo.
     // Card 642: and the old head's harness asks, first, so the merge ask gets supersededBy and the note, not dismissedAt alone.
-    endHarnessHeadAsks(card, patch, m.now);
+    endHarnessHeadAsks(card, patch, m.now, m.sender !== 'harness');
     if (b.approveAction === undefined) endMergeAsk(card, patch, m.now);
   }
   // Only the Boss's own notesAppend is Boss-authored; harness bookkeeping lines never are.
@@ -352,7 +360,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
     return { ok: false, id, reason: 'waitingOn "unity" needs a Unity run of yours in flight on an open card' };
   }
   if (b.waitingOn === WAITING_ON_UNITY && b.status !== undefined && b.status !== 'blocked') {
-    return { ok: false, id, reason: `waitingOn "unity" is a wait on a blocked card: drop status "${String(b.status)}" from the patch, or send status "blocked"` };
+    return { ok: false, id, reason: `waitingOn "unity" parks a doing card: drop status "${String(b.status)}" from the patch` };
   }
   const park = planPark(card, b, m, id, patch);
   if (typeof park === 'string') return { ok: false, id, reason: park };
@@ -398,10 +406,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
     workers);
   if (wake) return { ok: false, id, reason: wake };
   if (m.isBoss) {
-    // A switched-off owner runs nothing either, so it holds the card like a quota-blocked one and one patch releases a doing card (card camp-release-doing-card-from-off-agent).
-    const ownerHeld = typeof card.assignee === 'string' && card.assignee !== '' &&
-      (m.ownerQuotaBlocked?.(card.assignee) === true || m.agentOff?.(card.assignee) === true);
-    const assignmentError = normalizePoolEdit(card, patch, m.knownAgentIds, m.poolOwnerSettled, m.bossId, m.isBoss, ownerHeld, m.workerNeeds);
+    const assignmentError = checkPoolEdit(card, patch, m, true);
     if (assignmentError) return { ok: false, id, reason: assignmentError };
   }
   // A worker's then is not its choice: a value that differs from the derived one is ignored and reported (card 2172).

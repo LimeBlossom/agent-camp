@@ -35,7 +35,7 @@ import { seedSessionTranscript, resolveSessionCwd } from './transcript';
 import { analytics, isRendererMessageSurface, type SpawnFailReason } from './analytics';
 import * as integrations from './integrations';
 import { INTEGRATION_TEMPLATES, secretRefFor, validateBaseUrl, resolveUpstreamUrl, buildAuthHeaders } from '../shared/integrations';
-import { contextLaunch } from './workerLaunch';
+import { contextLaunch, withSettingsEnv } from './workerLaunch';
 import { openCards, type NudgeCard, isTerminalUserInput } from './todoNudge';
 import { mailWakesAgent, tasksOf, putPickedFirst } from '../shared/dormantWake';
 import { compactAtFor, PICHU_ID, PICHU_MODEL, PIKACHU_COMPACT_FLOOR_TOKENS, shouldCompactAfterDecision } from '../shared/bossLane';
@@ -46,10 +46,10 @@ import { chooseInstallRung, buildMissingCliScript } from './cliInstall';
 import { nodeIsUsable, detectNodeVersion, resolveNodeInstaller } from './nodeInstall';
 import { spawnRefusalReason, refusedGateResult } from './spawnGateResult';
 import { settlePooledSpawn } from './poolWakeRetry';
-import { armPoolStartupTimer, clearPoolStartupTimer, control, heldStarts, hive, hookServer, logPoolStartup, pendingInstallRelaunch, POOL_STARTUP_OBSERVATION_MS, poolStartupLifecycle, ptyManager, ptyToAgent, lastPtyOfAgent, restartPending, roster, sessionWork, spawns, spawnStallWatch, todoNudger, workerWake } from './mainBoot';
+import { armPoolStartupTimer, clearPoolStartupTimer, control, heldStarts, hive, hookServer, logPoolStartup, pendingInstallRelaunch, POOL_STARTUP_OBSERVATION_MS, poolStartupLifecycle, ptyManager, ptyToAgent, lastPtyOfAgent, restartPending, roster, sessionWork, spawns, spawnStallWatch, todoNudger, workerWake, launchPacer } from './mainBoot';
 import { knowledge, memory, persist, syncKeepAwake, teardownPty, worktreeOrigins, worktreePaths, externalRestartQuitting } from './mainPty';
 import { breakerToast, contextRule, emitContextTrigger, ptyForAgent, skillsResourceDir, syncDormancyWithRoster } from './mainBeats';
-import { agentJobManager, explicitWakeDispatches, forCardOf, nextOpenCard, spawnEffort, spawnModelArg } from './mainIpc';
+import { agentJobManager, explicitWakeDispatches, forCardOf, nextOpenCard, agySlugAtEffort, spawnEffort, spawnModelArg } from './mainIpc';
 import { bootResume, checkRestartPending, doingCardIds, poolWakeError, poolWakeRetry } from './mainPool';
 import { agentLiveModel, checkpointRestarts, confirmedModels, hardLaunchError, limitWaits, liveSessions, pendingSwitches } from './mainEngine';
 import { liveModelOf } from './mainLimits';
@@ -185,7 +185,8 @@ export function installSpawn(): void {
   });
   ipcMain.handle('pty:kill', (_evt, id: string) => {
     if (typeof id !== 'string') return { ok: false, error: 'invalid id' };
-    return killPtySession(id);
+    // A launch still waiting its turn has no process yet.
+    return launchPacer.cancel(id) ? { ok: true } : killPtySession(id);
   });
   ipcMain.handle('pty:list', () => ptyManager.list());
   /** Stop a pty's process and tear down its tab; shared by pty:kill and archive_agent endSession. */
@@ -683,8 +684,21 @@ export async function spawnAgentCoreRaw(opts: AgentSpawnOptions, owner: Electron
   });
   if (!gate.release) return refusedGateResult(gate, opts.hive?.id, bossId, (row) => hive.appendLog(row));
   const release = gate.release;
+  let sdkRouted = false;
   try {
-    const result = await spawnAgentProcess(opts, owner);
+    // Claude and Codex sessions start a camp server, whose tool list frees the next launch.
+    const provider = hive.agentProvider?.(opts.hive?.id ?? '') ?? opts.provider ?? 'claude';
+    const pacedId = opts.hive && hive.enabled?.() && (isClaudeProvider(provider as AgentProvider) || provider === 'codex') ? opts.hive.id : undefined;
+    let late: AgentSpawnResult | undefined;
+    const result = !pacedId ? await spawnAgentProcess(opts, owner) : await launchPacer.run(pacedId, opts.id, async () => {
+      // The wait can take minutes, so a pooled wake is checked again before it starts.
+      const stale = externalRestartQuitting ? { reason: 'Camp is restarting.' } : poolWakeError(opts);
+      if (stale) return (late = { ok: false, error: stale.reason, ...('code' in stale ? { refusalCode: stale.code } : {}) });
+      return spawnAgentProcess(opts, owner);
+    });
+    if (!result) return { ok: false, error: 'The launch was cancelled while it waited its turn.' };
+    if (result === late) return result;
+    sdkRouted = !result.ok && result.error === SDK_AGENT_SPAWN_REFUSAL;
     // A boot resume whose spawn never came up falls back like an engine exit.
     if (!result.ok && opts.hive) void bootResume.noteExit(opts.hive.id);
     // The session is up and its fresh start names the agent's first open card: that card is doing now.
@@ -696,9 +710,11 @@ export async function spawnAgentCoreRaw(opts: AgentSpawnOptions, owner: Electron
   }
   finally {
     release();
-    if (opts.poolClaimId && opts.hive && !ptyForAgent(opts.hive.id)) {
-      const id = opts.hive.id;
-      restoreDormancyAfterRefusedSpawn({ pooled: true, id, hasPty: false, agent: hive.registry().agents[id], restorable: roster.read()?.restorable, setDormancy: (r) => hive.setDormancy(r, { caller: 'spawn-refused:restore', reason: 'spawn refused; restoring dormant state' }) });
+    // Any refused launch, pooled or not: a worker left dormant:false with no PTY is seen by neither the pool nor
+    // the wake loop. An SDK worker has no PTY by design, and another launch still in flight owns the outcome.
+    const id = opts.hive?.id;
+    if (id && !sdkRouted && !externalRestartQuitting && !ptyForAgent(id) && spawnStallWatch.spawnsInFlight(id) <= 1) {
+      restoreDormancyAfterRefusedSpawn({ id, hasPty: false, agent: hive.registry().agents[id], restorable: roster.read()?.restorable, setDormancy: (r) => hive.setDormancy(r, { caller: 'spawn-refused:restore', reason: 'spawn refused; restoring dormant state' }) });
       syncDormancyWithRoster(false);
     }
     checkRestartPending();
@@ -990,6 +1006,7 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
   if (opts.hive && hive.enabled()) {
     try {
       spawnEffort(opts.hive.id, provider);
+      agySlugAtEffort(opts.hive.id, provider, opts.args);
       const inj = await hive.ensureAgent(
         { ...opts.hive, cwd: opts.cwd, provider },
         {
@@ -1272,8 +1289,7 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
     }
     opts.env = { ...(opts.env ?? {}), ...extra };
   }
-  // Apply after model selection and hive injection so every launch path gets the worker cap,
-  // and the Boss's own CLI compacts at the Boss budget (the hourly /compact tick alone let it run past it).
+  // After model selection and hive injection, so every launch path gets its cap; withSettingsEnv below makes it win over the user's settings.
   Object.assign(opts, contextLaunch(opts, provider, contextRule('compact'), compactAtFor(agentId, readConfig().agentAutoCompactAt?.[agentId])));
   if (localOnly !== isLocalOnlyAgent(readConfig(), agentId)) {
     return { ok: false, error: 'Local-only policy changed during launch. Retry the launch.' };
@@ -1311,6 +1327,7 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
     ? poolStartupLifecycle.spawned({ agentId: opts.hive.id, claimId: opts.poolClaimId, ptyId: opts.id, spawnedAt: Date.now() })
     : undefined;
   if (poolSpawnRecord) opts.env = { ...opts.env, [POOL_LAUNCH_ENV]: poolSpawnRecord.launchId };
+  if (claudeProvider) opts.args = withSettingsEnv(opts.args ?? [], opts.env, hive.root(), (p, v) => hive.writeJson(p, v));
   preTrustAgyLaunch(provider, opts);
   const res = ptyManager.spawn({ ...opts, creditsOnly: creditsOnlyRun, localOnly }, owner);
   if (poolSpawnRecord) {

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import { usePoolIdle } from '@/hooks/usePoolIdle';
 import { PixelBadge } from './PixelBadge';
 import { PixelButton } from './PixelButton';
 import { PtyTerminalView } from './PtyTerminalView';
@@ -651,6 +652,7 @@ function SidebarRow({
 }) {
   const { t } = useTranslation();
   const rtl = useRtl();
+  const idleLine = usePoolIdle().lineFor(agent.id, agent.status);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const noteRef = useRef<HTMLDivElement>(null);
   const [notePosition, setNotePosition] = useState<{ left: number; top: number } | null>(null);
@@ -773,6 +775,11 @@ function SidebarRow({
               }}
             >✎</span>
           </div>
+          {idleLine && (
+            <div data-idle-line="1" style={{
+              fontSize: Math.max(9, scale.name - 3), lineHeight: 1.35, color: 'var(--cth-ink-700)', overflowWrap: 'anywhere'
+            }}>{idleLine}</div>
+          )}
           {/* WHAT this agent is, at a glance. The roster used to carry only a
               name, a portrait and a status dot — enough to tell rows apart, not
               enough to answer "which model is this on, where is it working, and

@@ -49,10 +49,10 @@ export class RunHistory {
   ) {}
 
   /** The limit under the asked timeout, when the run's kind has enough successful runs to set one. */
-  cap(project: string, method: string | null | undefined, args: string[], askedSec: number, heavy: boolean): RunCap {
+  cap(project: string, method: string | null | undefined, args: string[], askedSec: number, heavy: boolean, sharedWarm = false): RunCap {
     const kind = method && !heavy && !args.includes('-runTests') ? this.kindOf(project, method) : null;
     const asked = { kind, limit: null };
-    if (!kind || !this.disk().existsSync(join(project, 'Library', 'ArtifactDB'))) return asked;
+    if (!kind || !(sharedWarm || this.disk().existsSync(join(project, 'Library', 'ArtifactDB')))) return asked;
     const s = this.settings() ?? {};
     const multiplier = atLeast(s.multiplier, 0, UNITY_HISTORY_LIMIT_MULTIPLIER_DEFAULT);
     const seen = (this.load()[kind] ?? []).slice(-count(s.window, UNITY_HISTORY_WINDOW_DEFAULT));

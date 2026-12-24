@@ -4,6 +4,7 @@
  * only "no engine at all" skips, loudly.
  */
 import { claudeHelperArgv, helperConclusion, type HelperRun } from './claudeHelper';
+import { settingEffort } from './effortSetting';
 import { NO_REVIEW_ENGINE, runSubscriptionReview, type SubscriptionExec } from './subscriptionReview';
 
 export interface ReviewOut { ok: boolean; stdout: string; /** Card 1480: the credit path got a credit refusal; the caller re-runs on an engine. */ creditRefused?: boolean }
@@ -49,7 +50,7 @@ export const DIFF_REVIEW_PROMPT = 'Review the change in .merge-review/COMMIT.dif
 /** Runs the review prompt on the Claude CLI, read-only, in the prepared tree. Never throws. */
 export async function runEngineReview(o: { prompt: string; cwd: string; run: HelperRun; signal?: AbortSignal }): Promise<ReviewOut> {
   try {
-    const argv = claudeHelperArgv({ task: `${ENGINE_SYSTEM}\n\n${o.prompt}`, model: ENGINE_REVIEW_MODEL, mode: 'read' });
+    const argv = claudeHelperArgv({ task: `${ENGINE_SYSTEM}\n\n${o.prompt}`, model: ENGINE_REVIEW_MODEL, mode: 'read', effort: settingEffort() });
     const res = await o.run(argv, o.cwd, o.signal ? { signal: o.signal } : undefined);
     const c = helperConclusion(res.stdout);
     if (res.code !== 0 || !c.ok || !c.text.trim()) return { ok: false, stdout: `engine review failed (exit ${res.code})` };
@@ -81,7 +82,7 @@ export async function runDesignReviewOnEngine(d: {
   exec: SubscriptionExec;
 }): Promise<ReviewOut> {
   if (d.engine === CLAUDE_CLI_ENGINE) return runEngineReview({ prompt: d.prompt, cwd: d.cwd, run: d.run, signal: d.signal });
-  const ran = await runSubscriptionReview(d.cwd, d.prompt, { find: d.find, timeoutSec: d.timeoutSec, exec: d.exec });
+  const ran = await runSubscriptionReview(d.cwd, d.prompt, { find: d.find, timeoutSec: d.timeoutSec, exec: d.exec, effort: settingEffort() });
   return ran ?? { ok: false, stdout: `${NO_REVIEW_ENGINE}: neither claude nor codex is installed` };
 }
 

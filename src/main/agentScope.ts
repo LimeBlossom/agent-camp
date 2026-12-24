@@ -1,12 +1,14 @@
-import { spawnSync } from 'child_process';
+import { execFile, spawnSync } from 'child_process';
+import { randomBytes } from 'crypto';
 import { existsSync } from 'fs';
 import { delimiter, join } from 'path';
+import { UNITY_SLICE, systemdGb, unitySliceLimits, type UnitySliceLimits } from './unitySlice';
 
 /**
  * Linux only: start agent work in its own systemd scope under `agents.slice`, so the
  * camp UI (launched into `camp-ui.slice`) keeps CPU, IO and memory headroom when
- * agents and their Unity builds load the machine. Children inherit the parent's
- * cgroup, so without this every agent would land in the UI's slice.
+ * agents load the machine. Children inherit the parent's cgroup, so without this every
+ * agent would land in the UI's slice. Unity runs get their own slice, see unitySlice.ts.
  *
  * `systemd-run --scope` execs the command in place, so the pid node-pty or
  * child_process reports is the agent's own pid and kill/pgid logic is unchanged.
@@ -36,26 +38,33 @@ export function agentScopePrefix(slice = AGENT_SLICE): string[] {
   ];
 }
 
+/** A merge gate step: a named job scope with an agent's caps, but ahead of worker scopes (weight 100) for the CPU. */
+export function gateScopePrefix(cpuWeight: number, unit: string, slice = AGENT_SLICE): string[] {
+  return jobScopePrefix(unit, slice).flatMap((a) => (a === '--' ? [`--property=CPUWeight=${cpuWeight}`, '--'] : [a]));
+}
+
 export const UNITY_GAMING_LIMITS = {
   cpuQuota: '150%',
   memoryHigh: '6G',
   cpuWeight: '10'
 } as const;
 
-/** Properties applied to a live or newly spawned Unity scope during gaming mode, or cleared when it ends. */
-export function unityGamingProperties(gamingMode: boolean): string[] {
+/** Properties of a live or newly spawned Unity scope: tight during gaming mode, else its normal bound. */
+export function unityGamingProperties(gamingMode: boolean, limits: UnitySliceLimits = unitySliceLimits()): string[] {
+  const max = `MemoryMax=${systemdGb(limits.maxGb)}`;
   return gamingMode
     ? [
         `CPUQuota=${UNITY_GAMING_LIMITS.cpuQuota}`,
-        `MemoryHigh=${UNITY_GAMING_LIMITS.memoryHigh}`,
+        `MemoryHigh=${parseInt(UNITY_GAMING_LIMITS.memoryHigh, 10) < limits.highGb ? UNITY_GAMING_LIMITS.memoryHigh : systemdGb(limits.highGb)}`,
+        max,
         `CPUWeight=${UNITY_GAMING_LIMITS.cpuWeight}`
       ]
-    : ['CPUQuota=', 'MemoryHigh=', 'CPUWeight=100'];
+    : ['CPUQuota=', `MemoryHigh=${systemdGb(limits.highGb)}`, max, 'CPUWeight=100'];
 }
 
-/** Named systemd-run prefix for a Unity broker run; bounds CPU/memory only while gamingMode is active. */
-export function unityScopePrefix(unit: string, gamingMode: boolean, slice = AGENT_SLICE): string[] {
-  const props = gamingMode ? unityGamingProperties(true).map((p) => `--property=${p}`) : [];
+/** Named systemd-run prefix for a Unity broker run: always memory-bound, CPU-quotaed only while gamingMode is active. */
+export function unityScopePrefix(unit: string, gamingMode: boolean, limits?: UnitySliceLimits, slice = UNITY_SLICE): string[] {
+  const props = unityGamingProperties(gamingMode, limits).filter((p) => !p.endsWith('=') && (gamingMode || !p.startsWith('CPUWeight='))).map((p) => `--property=${p}`);
   return ['--user', '--scope', '--quiet', '--collect', `--slice=${slice}`, `--unit=${unit}`, ...props, '--'];
 }
 
@@ -76,10 +85,19 @@ export function inJobScope(unit: string, file: string, args: string[]): { file: 
   return { file: 'systemd-run', args: [...jobScopePrefix(unit), inner.file, ...inner.args] };
 }
 
+const SCOPE_KILL_TIMEOUT_MS = 5000;
+const scopeKillArgs = (unit: string): string[] => ['--user', 'kill', '--signal=SIGKILL', `${unit}.scope`];
+
 /** SIGKILL every process in the job's scope, reparented or setsid'd ones included. A no-op when the scope is gone. */
 export function killJobScope(unit: string): void {
   if (process.platform !== 'linux') return;
-  try { spawnSync('systemctl', ['--user', 'kill', '--signal=SIGKILL', `${unit}.scope`], { timeout: 5000, stdio: 'ignore' }); } catch { /* no systemd */ }
+  try { spawnSync('systemctl', scopeKillArgs(unit), { timeout: SCOPE_KILL_TIMEOUT_MS, stdio: 'ignore' }); } catch { /* no systemd */ }
+}
+
+/** killJobScope without blocking Camp's main thread; never rejects. */
+export function killJobScopeAsync(unit: string): Promise<void> {
+  if (process.platform !== 'linux') return Promise.resolve();
+  return new Promise((resolve) => { execFile('systemctl', scopeKillArgs(unit), { timeout: SCOPE_KILL_TIMEOUT_MS }, () => resolve()); });
 }
 
 /** Rewrite (file, args) to run inside an agent scope; unchanged when `enabled` is false. */
@@ -111,21 +129,24 @@ export function agentScopeAvailable(): boolean {
 }
 
 /**
- * CPU and IO priority for every agent and hive job, so Lime's games, editor and desktop
+ * CPU and IO priority for hive jobs nobody waits on, so Lime's games, editor and desktop
  * win contention while idle cores still go to agents. Set at spawn because `ulimit -e`
  * is 0 on a typical Linux host: an unprivileged process can lower priority but never raise it.
  * `nice` is relative (an agent's own children land at 19). ioClass 3 = idle: the mq-deadline
- * scheduler ignores the levels inside best-effort, so only a lower class yields the disk. It cannot
- * starve a job: mq-deadline serves a waiting idle request after prio_aging_expire (10 s).
+ * scheduler ignores the levels inside best-effort, so only a lower class yields the disk. On a busy disk each
+ * idle read waits up to prio_aging_expire (10 s), so only work that nobody waits on belongs here.
  * Never a negative nice or ioClass 1 (realtime).
  */
 export const BACKGROUND_PRIORITY = { nice: 10, ioClass: 3 } as const;
 
 /**
- * Camp's own package build: low CPU priority, normal disk class. The idle class made it 1.6x slower on a
- * loaded disk (330 s vs 204 s, 235 s vs 149 s), and a build killed at its time bound leaves every merged fix uninstalled.
- */
+ * Camp's own package build and every merge gate step: low CPU priority, normal disk class. The idle class made it 1.6x slower on a
+ * loaded disk (330 s vs 204 s, 235 s vs 149 s), and a build killed at its time bound leaves every merged fix uninstalled. */
 export const BUILD_PRIORITY = { nice: 10, ioClass: 2 } as const;
+
+/** An agent CLI and what its turns run: low CPU priority, normal disk class. Starting a CLI takes hundreds of page reads. In the
+ *  idle class on a busy disk no agent, the Boss included, started within the 3 minute limit, and each was restarted into the same wait. */
+export const AGENT_PRIORITY = { nice: 10, ioClass: 2 } as const;
 
 /** The agy quota probe: a short run judged by how fast agy draws. The idle disk class held its first screen back
  *  up to 14.3 s against 0.4 s, and longer waits ended the probe with nothing read. */
@@ -187,21 +208,32 @@ export function inBackgroundPriority(file: string, args: string[]): { file: stri
   return wrapForBackgroundPriority(file, args, backgroundPriorityTools());
 }
 
-/** Camp's package build at BUILD_PRIORITY, with the live probe. */
+/** Camp's package build and merge gate steps at BUILD_PRIORITY, with the live probe. */
 export function inBuildPriority(file: string, args: string[]): { file: string; args: string[] } {
   return wrapForBackgroundPriority(file, args, backgroundPriorityTools(), BUILD_PRIORITY);
 }
 
-/** Agent scope plus background priority, with the live probes. */
-export function inAgentScope(file: string, args: string[], priority?: SpawnPriority): { file: string; args: string[] } {
+/** Agent scope plus the priority the caller names, with the live probes. */
+export function inAgentScope(file: string, args: string[], priority: SpawnPriority): { file: string; args: string[] } {
   return wrapAgentCommand(file, args, { scope: agentScopeAvailable(), tools: backgroundPriorityTools(), priority });
 }
 
-/** Named Unity scope plus background priority, with optional gaming-mode cgroup bounds. */
+/** A gate step's command and the scope to kill when it ends; `unit` is null when scopes are unavailable. */
+export interface GateCommand { file: string; args: string[]; unit: string | null }
+
+/** The merge gate's own scope at BUILD_PRIORITY, with the live probes. Run it with execGateJob (gateJob.ts), which kills the scope. */
+export function inGateScope(file: string, args: string[], cpuWeight: number): GateCommand {
+  const inner = wrapForBackgroundPriority(file, args, backgroundPriorityTools(), BUILD_PRIORITY);
+  if (!agentScopeAvailable()) return { ...inner, unit: null };
+  const unit = jobScopeUnit('gate', randomBytes(8).toString('hex'));
+  return { file: 'systemd-run', args: [...gateScopePrefix(cpuWeight, unit), inner.file, ...inner.args], unit };
+}
+
+/** Named Unity scope plus the agent priority (a starved run holds one of the few Unity slots, and the merge gate waits for one), with memory bounds (tighter in gaming mode). */
 export function inUnityScope(
-  unit: string, gamingMode: boolean, file: string, args: string[]
+  unit: string, gamingMode: boolean, file: string, args: string[], limits?: UnitySliceLimits
 ): { file: string; args: string[]; scoped: boolean } {
-  const inner = wrapForBackgroundPriority(file, args, backgroundPriorityTools());
+  const inner = wrapForBackgroundPriority(file, args, backgroundPriorityTools(), AGENT_PRIORITY);
   if (!agentScopeAvailable()) return { ...inner, scoped: false };
-  return { file: 'systemd-run', args: [...unityScopePrefix(unit, gamingMode), inner.file, ...inner.args], scoped: true };
+  return { file: 'systemd-run', args: [...unityScopePrefix(unit, gamingMode, limits), inner.file, ...inner.args], scoped: true };
 }

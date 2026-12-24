@@ -14,6 +14,7 @@ import type { CardResult } from '../shared/resultsFeed';
 import type { CardStep } from '../shared/cardSteps';
 import type { CodexSandboxLevel } from '../shared/codexSandbox';
 import type { Difficulty } from '../shared/difficulty';
+import type { EffortLevel } from '../shared/effort';
 import type { FfMergeEval } from './mergeEvalHost';
 import type { GateResolution } from './gateResolution';
 import type { JobResult } from '../shared/jobResults';
@@ -277,6 +278,9 @@ export interface HiveTask {
   /** easy | normal | hard (shared/difficulty.ts): picks the model of the
    *  assignee's next fresh session. Absent picks as if the field did not exist. */
   difficulty?: Difficulty;
+  /** Reasoning effort for this card's sessions only (shared/effort.ts); unset follows the Camp setting. */
+  effort?: EffortLevel;
+  effortHistory?: Array<{ old: string | null; new: string | null; who: string; when: string; reason: string }>;
   /** WORK_KINDS (shared/workKind.ts): which engines the
    *  camp's reservations keep for this card. Absent matches no reservation. */
   kind?: WorkKind;
@@ -296,8 +300,12 @@ export interface HiveTask {
   /** The worker a send-back took this pool card from (card 2409): its later done on the card is refused. */
   requeuedFrom?: string;
   sendBackHistory?: Array<{ answer: string; when: string }>;
+  /** Unity look-capture rounds the Boss or Lime added to this card (unityCaptureLimit). */
+  captureGrant?: number;
+  /** Lime's last result reply: it starts a new capture count. */
+  limeFeedbackAt?: string;
   /** `step` is the step it was sent on; it raises only that step (shared/modelTiers.ts cardEscalation). */
-  escalation?: { reason: string; by: string; at: string; source?: 'send-back'; tier?: Tier; from?: string; step?: number } | null;
+  escalation?: { reason: string; by: string; at: string; source?: 'send-back'; tier?: Tier; from?: string; step?: number; floor?: Tier } | null;
   escalationHistory?: Array<{ who: string; when: string; reason: string }>;
   /** Set by ask_lime on_approve: the merge the harness runs when Lime approves the
    *  question in `approveAction.q` (approvedMerge.ts). Cleared once spent. */
@@ -327,7 +335,7 @@ export interface HiveTask {
   reviewPassed?: ReviewPassed;
   /** Card 930: a fix card's proof (symptomCheck.ts), the head the harness verified it at, and a worker's cannot-reproduce note. */
   symptomCheck?: import('./symptomCheck').SymptomCheck;
-  symptomCheckVerified?: { head: string; at: string };
+  symptomCheckVerified?: { head: string; at: string; carriedFrom?: string; heads?: string[] };
   cannotReproduce?: { reason: string };
   /** Card 5567: a landed passed review closed this card; its worktree closeout is still owed (retried each pool pass). */
   passedReviewCloseout?: PassedReviewCloseout;
@@ -346,7 +354,7 @@ export interface HiveTask {
   queueDecline?: QueueDecline;
   /** Harness-owned: the head of the work the Boss or a reviewer last sent back (card 2450). A done at this head or an
    *  ancestor of it is refused, not merged: the worker has sent no new commits since. */
-  sentBackHead?: { head: string; at: string; by: string };
+  sentBackHead?: { head: string; at: string; by: string; /** Lime only missed the evidence: a newer visual PASS lets this head back (limeFailedAsk.ts). */ evidenceOnly?: true };
   /** Harness-owned: the worker's done for this card is held at the Camp merge gate. While set the card is a typed wait
    *  (shared/waitingOn.ts), so it is not the worker's current card. */
   verifying?: { branch: string; since: string };
@@ -563,6 +571,8 @@ export const BATCH_REVIEW_HOLD_MS = 20 * 60_000;
 export const CAMP_SUITE_SEQ_KEPT = 500;
 /** How long a measured guard denial rate is reused before log.jsonl is read again. */
 export const CORE_RATES_TTL_MS = 3_600_000;
+/** How long a CLI waits for an MCP server to start. Its 30 s default was missed; camp connects took up to 21 s on a good day. */
+export const MCP_STARTUP_TIMEOUT_MS = 120_000;
 /** Filesystem- and sort-safe timestamp, e.g. 2026-05-30T14-03-11-123Z. */
 export const TESTS_FIRST_PROMPT_TEXT = 'TESTS FIRST: every code card starts with failing tests written by its assignee, who implements the same card after declaring `testsReady` (the harness sets then "implement" and restarts it fresh on its current model).';
 

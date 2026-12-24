@@ -46,6 +46,16 @@ export function classifyApproveAnswer(a: string): ApproveClass {
   return 'change';
 }
 
+/** Card 596: an ambiguous answer that is a flat no ("No", "Not good enough", "Don't merge this"). A no that waits on something, or
+ *  that carries a go-ahead, is still ambiguous. classifyApproveAnswer reads all of these the same as before. */
+export function isPlainRejection(a: string): boolean {
+  const n = normAnswer(a);
+  return /^(?:no|nope|nah|not|reject(?:ed)?|don'?t|do not|bad)\b/.test(n) && !n.includes('?')
+    && !/^(?:no (?:problems?|objections?|issues?|worries|concerns?|rush)|not bad|(?:don'?t|do not) (?:wait|hold|worry|bother|ask))\b/.test(n)
+    && !/\b(?:until|unless|yet|sure|once|after|when|if)\b/.test(n)
+    && !/^no\b.*\b(?:go ahead|merge it|ship it|it'?s fine|looks good|approved)\b/.test(n);
+}
+
 /** classifyApproveAnswer for an answer to the ask `entry`: an option label the ask flagged as approving (ask_lime approve_answers)
  *  approves exactly, whatever the label says; any other answer reads as before. */
 export function classifyAskAnswer(entry: { approves?: unknown } | undefined, a: string): ApproveClass {

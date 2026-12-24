@@ -14,6 +14,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText: hiveLogText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const TARGET = 'lime/local';
@@ -98,7 +99,7 @@ async function floor(t) {
     assert.equal(hive.campSuiteJobs.length, 2, 'both dones queued behind the gate');
     open();
   };
-  const logText = () => { try { return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8'); } catch { return ''; } };
+  const logText = () => { try { return hiveLogText(hive); } catch { return ''; } };
   const rows = () => logText().split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } });
   const onTarget = (file) => spawnSync('git', ['-C', repo, 'cat-file', '-e', `${TARGET}:${file}`]).status === 0;
   return Object.assign(f, { hive, runs, rows, logText, onTarget, repo });

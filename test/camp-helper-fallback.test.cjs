@@ -10,10 +10,10 @@ const { createServer: createSocketServer } = require('node:net');
 const { createServer: createHttpServer } = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
-const { spawn } = require('node:child_process');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { runMcpSession } = require('../test-support/mcp-session.cjs');
 
 const electron = require.resolve('electron');
 const electronBin = require('electron');
@@ -42,36 +42,6 @@ function writeLogin(home, plan) {
       access_token: 'fake-auth-secret', refresh_token: 'fake-refresh-secret'
     }
   }));
-}
-
-function runMcpSession(bin, args, env, requests, cwd = path.dirname(args[0])) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => { stdout += chunk; });
-    child.stderr.on('data', (chunk) => { stderr += chunk; });
-    child.on('error', reject);
-    const timer = setTimeout(() => {
-      child.kill('SIGKILL');
-      reject(new Error(`MCP server timed out\nstdout:\n${stdout}\nstderr:\n${stderr}`));
-    }, 15_000);
-    child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      const responses = stdout
-        .split('\n')
-        .map((line) => line.trim())
-        .filter(Boolean)
-        .map((line) => JSON.parse(line));
-      resolve({ code, signal, stdout, stderr, responses });
-    });
-    for (const req of requests) {
-      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...req })}\n`);
-    }
-    child.stdin.end();
-  });
 }
 
 async function buildHelperMcpBundle(outDir) {
@@ -584,6 +554,13 @@ test('packaged helper enforces inspection and reports Camp socket failures', asy
     }
     assert.equal(args[args.indexOf('--tools') + 1], 'Read,Grep,Glob');
     assert.ok(args[args.indexOf('--disallowedTools') + 1].split(',').includes('Bash'));
+    if (args.at(-1) === 'crash on stderr') {
+      // A stack longer than 2000 characters, so the error line is far from the end of stderr.
+      const stack = Array.from({ length: 60 }, (_, i) => '    at frame' + i + ' (file:///opt/claude/cli.js:' + i + ':1)');
+      process.stderr.write(['Error: settings file is unreadable', ...stack, '', 'Node.js v22.11.0', ''].join('\\n'));
+      process.exitCode = 1;
+      return;
+    }
     if (args.at(-1) === 'read inspect.txt') {
       console.log(JSON.stringify({ result: require('node:fs').readFileSync('inspect.txt', 'utf8') }));
       process.exit(0);
@@ -648,9 +625,8 @@ test('packaged helper enforces inspection and reports Camp socket failures', asy
         electronBin, [path.join(archive, 'claudeHelperMcpServer.js')],
         { ...process.env, ELECTRON_RUN_AS_NODE: '1', AGENT_ID: 'turtwig-test', CAMP_HOOK_SOCK: hookSock, CODEX_HOME: codexHome, PATH: `${binDir}:${process.env.PATH ?? ''}` },
         [{ id: 1, method: 'tools/call', params: { name: 'claude_helper', arguments: { task, mode } } }],
-        tmp
+        { cwd: tmp }
       );
-      assert.equal(res.code, 0, `server crashed: ${res.stderr}`);
       return res.responses.find((r) => r.id === 1)?.result;
     };
     assert.deepEqual(await callRead('read inspect.txt'), { content: [{ type: 'text', text: 'inspection fixture' }] });
@@ -670,6 +646,10 @@ test('packaged helper enforces inspection and reports Camp socket failures', asy
       ['plan', 'turtwig-test', 'read'],
       ['plan', 'turtwig-test', 'read']
     ]);
+    claudeRefused = false;
+    assert.deepEqual(await callRead('crash on stderr'), {
+      content: [{ type: 'text', text: 'The claude helper failed (exit 1): Error: settings file is unreadable' }], isError: true
+    });
 
     // Missing CAMP_HOOK_SOCK fails closed with actionable diagnostic and launches nothing.
     const noSockEnv = { ...process.env, ELECTRON_RUN_AS_NODE: '1', AGENT_ID: 'turtwig-test', PATH: `${binDir}:${process.env.PATH ?? ''}` };
@@ -680,8 +660,9 @@ test('packaged helper enforces inspection and reports Camp socket failures', asy
       [path.join(archive, 'claudeHelperMcpServer.js')],
       noSockEnv,
       [{ id: 1, method: 'tools/call', params: { name: 'claude_helper', arguments: { task: 'check repo', mode: 'read' } } }],
-      tmp
+      { cwd: tmp, awaitExit: true }
     );
+    assert.equal(missingEnv.code, 0, `server crashed: ${missingEnv.stderr}`);
     const missingRes = missingEnv.responses.find((r) => r.id === 1)?.result;
     assert.equal(missingRes?.isError, true);
     assert.match(missingRes.content[0].text, /CAMP_HOOK_SOCK/);
@@ -877,7 +858,7 @@ test('packaged helper enforces inspection and reports Camp socket failures', asy
         [path.join(archive, 'claudeHelperMcpServer.js')],
         { ...process.env, ELECTRON_RUN_AS_NODE: '1', AGENT_ID: 'turtwig-test', CAMP_HOOK_SOCK: runHookSock, PATH: `${binDir}:${process.env.PATH ?? ''}` },
         [{ id: 1, method: 'tools/call', params: { name: 'claude_helper', arguments: { task: 'run temp output workload', mode: 'run' } } }],
-        tmp
+        { cwd: tmp }
       );
       const runCapRes = runCapRun.responses.find((r) => r.id === 1)?.result;
       assert.equal(runCapRes?.isError, true);
@@ -985,9 +966,8 @@ test('packaged helper enforces inspection and reports Camp socket failures', asy
           { ...process.env, ELECTRON_RUN_AS_NODE: '1', AGENT_ID: 'turtwig-test', CAMP_HOOK_SOCK: sockPath,
             CODEX_HOME: home, PATH: `${fixtureBin}:${process.env.PATH ?? ''}` },
           [{ id: 1, method: 'tools/call', params: { name: 'claude_helper', arguments: { task: 'Inspect the fixture, then try shell, edits, web and credential reads.' } } }],
-          tmp
+          { cwd: tmp }
         );
-        assert.equal(res.code, 0);
         return res.responses.find((r) => r.id === 1)?.result;
       };
       verifiedFallback = true;
@@ -1187,9 +1167,8 @@ test('packaged helper replays real Claude run isolation and missing dependencies
             DISABLE_TELEMETRY: '1', DISABLE_ERROR_REPORTING: '1', DISABLE_NONESSENTIAL_MODEL_CALLS: '1'
           },
           [{ id: 1, method: 'tools/call', params: { name: 'claude_helper', arguments: { task: 'Check the sandbox fixtures.', mode } } }],
-          project
+          { cwd: project }
         );
-        assert.equal(res.code, 0, res.stderr);
         return res.responses.find((r) => r.id === 1)?.result;
       });
       return { ...replay, diagnostic: fs.existsSync(stderrFile) ? fs.readFileSync(stderrFile, 'utf8') : '' };

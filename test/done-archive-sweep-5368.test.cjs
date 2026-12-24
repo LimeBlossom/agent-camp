@@ -38,36 +38,42 @@ test('concurrent takeover of a stale lock never loses a line', async (t) => {
   // A pid no kernel hands out (above Linux's pid_max ceiling of 2^22), so it cannot be reused by a live process.
   const deadPid = 2 ** 31 - 1;
   assert.throws(() => process.kill(deadPid, 0), { code: 'ESRCH' }, 'seeded stale pid must not name any process');
-  const script = (tag) => `const load = require('./test-support/load-ts.cjs'); const { appendArchiveLines } = load('src/main/doneArchive.ts');
+  // Children block the runner's per-test timeout cannot reach: kill them when this test or its process ends.
+  const running = new Set();
+  const killAll = () => { for (const c of running) c.kill('SIGKILL'); };
+  process.once('exit', killAll);
+  t.after(killAll);
+  // fsync is a no-op in the children: this asserts mutual exclusion, not durability, and 480 real flushes under the
+  // lock tie the duration to the host's disk latency. They are serialised by the lock, so at 250 ms per flush the
+  // test with real flushes passes the gate's 120 s per-test limit.
+  const script = (tag) => `require('fs').fsyncSync = () => {};
+const load = require('./test-support/load-ts.cjs'); const { appendArchiveLines } = load('src/main/doneArchive.ts');
 require('fs').writeFileSync(${JSON.stringify(path.join(dir, 'ready-'))} + '${tag}', '');
-while (!require('fs').existsSync(${JSON.stringify(path.join(dir, 'go'))})) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+require('fs').readFileSync(0);
 for (let i = 0; i < 40; i++) appendArchiveLines(${JSON.stringify(file)}, [{ id: '${tag}-' + i, status: 'done' }], '${OLD}', { lockWaitMs: Infinity });`;
   for (let round = 0; round < 3; round++) {
     fs.rmSync(file, { force: true });
-    fs.rmSync(path.join(dir, 'go'), { force: true });
     for (const tag of TAGS) fs.rmSync(path.join(dir, 'ready-' + tag), { force: true });
     fs.writeFileSync(lock, JSON.stringify({ pid: deadPid, startedAt: new Date().toISOString() }));
+    const procs = [];
     const kids = TAGS.map((tag) => new Promise((res) => {
-      const c = spawn(process.execPath, ['-e', script(tag)], { cwd: path.join(__dirname, '..'), stdio: 'inherit' });
-      t.after(() => c.kill());
-      c.on('exit', res);
+      const c = spawn(process.execPath, ['-e', script(tag)], { cwd: path.join(__dirname, '..'), stdio: ['pipe', 'inherit', 'inherit'] });
+      procs.push(c);
+      running.add(c);
+      c.stdin.on('error', () => {}); // a child that died early is reported by its exit code
+      c.on('exit', (code) => { running.delete(c); res(code); });
     }));
-    // Release only once every child has loaded the module and is parked at the gate: state, not a sleep.
-    // The hang timer and an early child exit both bound this wait, so a child that dies before ready fails the test.
-    let hung;
-    const bound = new Promise((_, rej) => { hung = setTimeout(() => rej(new Error('children hung')), 90_000); });
+    // Release only once every child has loaded the module and is parked on stdin: state, not a sleep.
+    // An early child exit ends this wait, so a child that dies before ready fails the test.
     let stop = false;
-    const ready = (async () => {
-      await until(() => stop || TAGS.every((tag) => fs.existsSync(path.join(dir, 'ready-' + tag))));
-    })();
+    const ready = until(() => stop || TAGS.every((tag) => fs.existsSync(path.join(dir, 'ready-' + tag))));
     const early = Promise.race(kids.map((k, i) => k.then((code) => {
       if (!fs.existsSync(path.join(dir, 'ready-' + TAGS[i]))) throw new Error('child ' + TAGS[i] + ' exited (' + code + ') before ready');
       return new Promise(() => {});
     })));
-    await Promise.race([ready, early, bound]).catch((e) => { clearTimeout(hung); throw e; }).finally(() => { stop = true; });
-    fs.writeFileSync(path.join(dir, 'go'), '');
-    const codes = await Promise.race([Promise.all(kids), bound])
-      .finally(() => clearTimeout(hung));
+    await Promise.race([ready, early]).finally(() => { stop = true; });
+    for (const c of procs) c.stdin.end();
+    const codes = await Promise.all(kids);
     assert.deepEqual(codes, [0, 0, 0, 0]);
     const ids = fs.readFileSync(file, 'utf8').trim().split('\n').map((l) => JSON.parse(l).id);
     assert.equal(new Set(ids).size, 160, 'round ' + round + ': every line landed once');

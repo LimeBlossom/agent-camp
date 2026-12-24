@@ -4,7 +4,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { CAMP_BATCH_RUNS_MAX, CAMP_BATCH_SIZE_MAX, git, batchFloor, drained, reviewFloor } = require('../test-support/camp-batch-gate-fixture.cjs');
+const { CAMP_BATCH_RUNS_MAX, CAMP_BATCH_SIZE_MAX, git, batchFloor, drained, cardFloor } = require('../test-support/camp-batch-gate-fixture.cjs');
 
 test('three queued Camp dones run the suite once, the others take the cached verdict', async (t) => {
   const f = batchFloor(t, ['w/a', 'w/b', 'w/c']);
@@ -29,29 +29,13 @@ test('a lone Camp done runs its own suite as before', async (t) => {
   assert.equal(f.results['w/a'].result?.line, 'camp green');
 });
 
-test('held review-bound members of a landing batch get verdicts that leave out the earlier held members', async (t) => {
-  const branches = ['w/b', 'w/c', 'w/d', 'w/e'];
-  const f = reviewFloor(t, branches, ['w/c', 'w/e']);
+// Card 877: the declined entry drops when the done's own job finishes on its batch verdict.
+test('a red batch member is declined alone, and a resend of the same tip is batched again', async (t) => {
+  const f = cardFloor(t, ['w/a', 'w/b', 'w/c'], 'w-b.txt');
   await drained(f.hive);
-  assert.equal(f.gates.length, 1, JSON.stringify(f.gates));
-  assert.deepEqual(f.logs.filter((e) => e.kind === 'camp-batch-verdict-used').map((e) => e.branch), ['w/d', 'w/c', 'w/e']);
-  assert.deepEqual(f.logs.filter((e) => e.kind === 'camp-batch-verdict-missed'), []);
-  for (const b of branches) assert.equal(f.results[b].result?.ok, true, b);
-  assert.deepEqual(git(f.repo, 'ls-tree', '--name-only', 'master').split('\n').sort(), ['base.txt', 'w-b.txt', 'w-d.txt']);
-});
-
-test('a red screen member is declined alone; the landing window is unchanged and the review window shrinks', async (t) => {
-  const f = reviewFloor(t, ['w/a', 'w/b', 'w/c'], ['w/a', 'w/b', 'w/c'], 'w-b.txt');
-  await drained(f.hive);
-  assert.equal(f.gates[0].length, 3, JSON.stringify(f.gates));
   assert.equal(f.results['w/a'].result?.ok, true);
   assert.equal(f.results['w/c'].result?.ok, true);
-  assert.equal(f.results['w/b'].result?.ok, false);
   assert.deepEqual(f.results['w/b'].result.failing, ['EditMode: Broken.By.w-b.txt']);
-  assert.equal(f.hive.batchWindow.get(`camp\0${f.repo}`), undefined, 'a screen batch never moves the landing window');
-  const review = f.hive.batchWindow.get(`camp\0${f.repo}\0review`);
-  assert.ok(typeof review === 'number' && review < CAMP_BATCH_SIZE_MAX, `review window ${review}`);
-  // Card 877: the declined entry drops when the done's own job finishes (here on the screen verdict), so a resend is batched again.
   f.queue('w/b');
   await drained(f.hive);
   assert.deepEqual(f.logs.filter((e) => e.kind === 'camp-batch-gate-declined-head-alone').map((e) => e.branch), []);

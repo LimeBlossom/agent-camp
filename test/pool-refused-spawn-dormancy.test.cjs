@@ -39,11 +39,16 @@ test('the spawn door restores dormancy for a refused pooled spawn with no PTY', 
   assert.deepEqual(calls, [{ dormant: ['b'], archived: [] }]);
 });
 
-test('the spawn door leaves dormancy alone when a PTY came up, the spawn was not pooled, or the agent is not restorable', () => {
+test('the spawn door restores dormancy for a refused spawn that was not pooled', () => {
+  const calls = [];
+  restoreDormancyAfterRefusedSpawn({ ...POOLED, pooled: false, setDormancy: (r) => calls.push(r) });
+  assert.deepEqual(calls, [{ dormant: ['b'], archived: [] }]);
+});
+
+test('the spawn door leaves dormancy alone when a PTY came up or the agent is not restorable', () => {
   const calls = [];
   const setDormancy = (r) => calls.push(r);
   restoreDormancyAfterRefusedSpawn({ ...POOLED, hasPty: true, setDormancy });
-  restoreDormancyAfterRefusedSpawn({ ...POOLED, pooled: false, setDormancy });
   restoreDormancyAfterRefusedSpawn({ ...POOLED, restorable: [{ id: 'other' }], setDormancy });
   restoreDormancyAfterRefusedSpawn({ ...POOLED, restorable: undefined, setDormancy });
   assert.deepEqual(calls, []);

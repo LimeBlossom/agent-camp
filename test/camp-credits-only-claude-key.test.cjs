@@ -25,6 +25,7 @@ const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const credits = loadTs('src/main/creditsOnly.ts');
 const { creditsOnlySpawnCheck, creditsOnlyClaudeEnv, CREDITS_KEY_ENV, creditsKeyHelper } = credits;
@@ -146,7 +147,7 @@ test('a credits-only Claude agent with no settings file to carry the helper is r
     (e) => e.name === 'CreditsOnlyRouteError' && /NoSock/.test(e.message)
   );
   await hive.flushWrites();
-  const log = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const log = logText(hive).trim().split('\n').map((l) => JSON.parse(l));
   assert.ok(log.some((e) => e.kind === 'credits-only-refused' && e.agentId === 'w3'));
 });
 

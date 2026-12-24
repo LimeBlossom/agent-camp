@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import type { HarnessConfig } from './config';
 import { SPAWN_STALL_DEFAULT_MIN } from './spawnStall';
+import { ENGINE_FAILURE_HOLD_MS, ENGINE_FAILURE_HOLD_MAX_MS } from './engineOutage';
 
 /**
  * Poll cadences and guardrail caps for the camp engine. Lime-owned, read from
@@ -44,6 +45,8 @@ export interface TimingsConfig {
   restartRecentActivityMs?: number;
   /** A spawned PTY agent with no SessionStart this long is a stalled start: evidence saved, one restart, then a Boss mail. */
   spawnStallMs?: number;
+  /** How long a failed session keeps its worker off that engine; the agy breaker's cooldown is not this. */
+  engineHoldMs?: number;
   /** Breaker: consecutive identical tool calls before steering. */
   repeatedToolLimit?: number;
   /** Breaker: consecutive api_error / retry events before steering. */
@@ -87,6 +90,7 @@ export const DEFAULT_TIMINGS: Readonly<ResolvedTimings> = Object.freeze({
   stallAfterMs: 45 * 60_000,
   restartRecentActivityMs: 10 * 60_000,
   spawnStallMs: SPAWN_STALL_DEFAULT_MIN * 60_000,
+  engineHoldMs: ENGINE_FAILURE_HOLD_MS,
   repeatedToolLimit: 8,
   errorStormLimit: 5,
   tokenVelocityPerMin: 60_000,
@@ -115,6 +119,7 @@ const MINIMUM: Readonly<Record<TimingKey, number>> = {
   stallAfterMs: MIN_WINDOW_MS,
   restartRecentActivityMs: MIN_WINDOW_MS,
   spawnStallMs: MIN_WINDOW_MS,
+  engineHoldMs: MIN_WINDOW_MS,
   repeatedToolLimit: 1,
   errorStormLimit: 1,
   tokenVelocityPerMin: 1,
@@ -125,7 +130,7 @@ const MINIMUM: Readonly<Record<TimingKey, number>> = {
   claudeResetGrantFinalAlertLeadMs: MIN_WINDOW_MS
 };
 
-const MAXIMUM: Partial<Record<TimingKey, number>> = { standupRefreshPercent: 100 };
+const MAXIMUM: Partial<Record<TimingKey, number>> = { standupRefreshPercent: 100, engineHoldMs: ENGINE_FAILURE_HOLD_MAX_MS };
 
 function accept(key: TimingKey, v: unknown): number | undefined {
   if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;

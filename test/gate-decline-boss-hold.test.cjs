@@ -13,6 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText: hiveLogText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const types = loadTs('src/main/hiveTypes.ts');
@@ -39,7 +40,7 @@ function floor(t, tasks) {
     fs.writeFileSync(ledger, JSON.stringify(a));
   };
   const logText = async () => { await hive.appends?.flush?.(); return readLog(); };
-  const readLog = () => { try { return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8'); } catch { return ''; } };
+  const readLog = () => { try { return hiveLogText(hive); } catch { return ''; } };
   return { hive, home, card, all, setCard, sent, logText };
 }
 

@@ -25,8 +25,16 @@ export interface TierPickInput {
   pinSource?: PinSource;
   /** Lime's explicit model override on the card; wins first regardless of tier, balance, or pin. */
   cardEngine?: AgentModelEntry | null;
-  /** Set when the card engine may not run for this agent at all: it is skipped and the reason noted. */
+  /** Set when the card engine may not run for this agent at all: the pick waits and names the reason. */
   cardEngineRefusal?: string;
+}
+
+/** Why the card's set engine was not started. `waits`: nothing else may start in its place. */
+export interface CardEngineSkip {
+  entry: string;
+  why: 'refused' | 'blocked' | 'no-quota' | 'hard-step';
+  detail?: string;
+  waits: boolean;
 }
 
 export interface TierPick {
@@ -41,6 +49,8 @@ export interface TierPick {
   full?: boolean;
   pinned?: boolean;
   cardEngine?: boolean;
+  /** Set when the card names an engine and this pick is not it. */
+  cardEngineSkipped?: CardEngineSkip;
   /** Where the pin came from, set whenever there was one, honoured or not. */
   pinSource?: PinSource;
 }
@@ -64,6 +74,37 @@ export function hardStepEntryHasRoom(input: Pick<TierPickInput, 'candidateOf' | 
   return !c.blocked && (c.engine ? input.readings[c.engine]?.percent ?? 0 : 0) < (entry.maxPercent ?? 100);
 }
 
+/** Why the card's set engine cannot start now, or null when it can. Only an engine the hard step
+ *  rules out gives way to the walk; every other reason is a wait for that engine. */
+export function cardEngineSkip(
+  input: Pick<TierPickInput, 'walk' | 'candidateOf' | 'readings' | 'cardEngineRefusal'>,
+  engine: AgentModelEntry
+): CardEngineSkip | null {
+  const entry = entryLabel(engine);
+  if (input.cardEngineRefusal) return { entry, why: 'refused', detail: input.cardEngineRefusal, waits: true };
+  if (input.walk.difficulty === 'hard') {
+    const onHardWalk = hardStepEntry(input.walk, engine);
+    if (!onHardWalk) return { entry, why: 'hard-step', waits: false };
+    if (!hardStepEntryHasRoom(input, onHardWalk)) return { entry, why: 'no-quota', waits: true };
+    return null;
+  }
+  return input.candidateOf(engine).blocked ? { entry, why: 'blocked', waits: true } : null;
+}
+
+const CARD_ENGINE_SKIP_TEXT: Record<CardEngineSkip['why'], string> = {
+  refused: 'refused', blocked: 'out or refused', 'no-quota': 'no available quota', 'hard-step': 'ineligible for the hard step'
+};
+
+function cardEngineWait(input: TierPickInput, engine: AgentModelEntry, skip: CardEngineSkip): TierPick {
+  const id = input.candidateOf(engine).engine;
+  const at = id ? input.readings[id]?.roomAtMs : undefined;
+  const next = at !== undefined && Number.isFinite(at) && at > input.nowMs
+    ? `next room in ${minutesUntil(at, input.nowMs)} (${skip.entry})`
+    : 'next room: when its next check passes';
+  const why = `${CARD_ENGINE_SKIP_TEXT[skip.why]}${skip.detail ? `: ${skip.detail}` : ''}`;
+  return { entry: null, index: -1, quotaBlocked: true, cardEngineSkipped: skip, reason: `waiting for card engine ${skip.entry} (${why}); ${next}` };
+}
+
 /** Distinct groups in walk order, each with the indices that belong to it. */
 function groupsOf(groups: readonly string[]): Array<{ group: string; idx: number[] }> {
   const out: Array<{ group: string; idx: number[] }> = [];
@@ -85,8 +126,8 @@ export function pinOutrankedBy(walk: AgentWalk, pin: AgentModelEntry): Tier | un
   return TIERS.indexOf(to) < TIERS.indexOf(own) ? to : undefined;
 }
 
-/** A persistent agent's fresh-start pick. In order: a usable pin; the first group
- *  (reserved entries, then each walked tier) whose balancer finds room, with a measured
+/** A persistent agent's fresh-start pick. In order: the card's set engine, or a wait for it;
+ *  a usable pin; the first group (reserved entries, then each walked tier) whose balancer finds room, with a measured
  *  headroom comparison for the configured Medium-to-Sol fallback; when every entry
  *  is capped, spent or refused, a wait naming each tier's meters and the next room; else
  *  the entry past the soft cutoff whose room comes back first. */
@@ -94,21 +135,17 @@ export function pickAgentEntry(input: TierPickInput): TierPick {
   const { walk, readings, nowMs } = input;
   const src = input.pinSource ? ` (${input.pinSource})` : '';
   const pinNote: string[] = [];
-  if (input.cardEngine && input.cardEngineRefusal) {
-    pinNote.push(`card engine ${entryLabel(input.cardEngine)} refused: ${input.cardEngineRefusal}`);
-  } else if (input.cardEngine) {
-    const onHardWalk = walk.difficulty === 'hard' ? hardStepEntry(walk, input.cardEngine) : undefined;
-    if (walk.difficulty === 'hard' && !onHardWalk) pinNote.push(`card engine ${entryLabel(input.cardEngine)} ignored: ineligible for the hard step`);
-    else if (onHardWalk && !hardStepEntryHasRoom(input, onHardWalk)) pinNote.push(`card engine ${entryLabel(input.cardEngine)} ignored: no available quota`);
-    else if (!input.candidateOf(input.cardEngine).blocked) {
-      const at = walk.walk.findIndex((w) => entryLabel(w.entry) === entryLabel(input.cardEngine!));
-      return {
-        entry: input.cardEngine, ...(at >= 0 ? { tier: walk.walk[at].tier } : {}), index: -1, cardEngine: true, quotaBlocked: false,
-        reason: `card engine ${entryLabel(input.cardEngine)}`
-      };
-    }
-    else pinNote.push(`card engine ${entryLabel(input.cardEngine)} ignored: blocked`);
+  const skipped = input.cardEngine ? cardEngineSkip(input, input.cardEngine) : null;
+  if (input.cardEngine && !skipped) {
+    const at = walk.walk.findIndex((w) => entryLabel(w.entry) === entryLabel(input.cardEngine!));
+    return {
+      entry: input.cardEngine, ...(at >= 0 ? { tier: walk.walk[at].tier } : {}), index: -1, cardEngine: true, quotaBlocked: false,
+      reason: `card engine ${entryLabel(input.cardEngine)}`
+    };
   }
+  if (input.cardEngine && skipped?.waits) return cardEngineWait(input, input.cardEngine, skipped);
+  if (skipped) pinNote.push(`card engine ${skipped.entry} ignored: ${CARD_ENGINE_SKIP_TEXT[skipped.why]}`);
+  const withSkip = (p: TierPick): TierPick => (skipped ? { ...p, cardEngineSkipped: skipped } : p);
   const outranked = input.pin ? pinOutrankedBy(walk, input.pin) : undefined;
   if (input.pin && outranked) pinNote.push(`pin ${entryLabel(input.pin)}${src} ignored: card escalated to ${outranked}`);
   else if (input.pin) {
@@ -119,15 +156,15 @@ export function pickAgentEntry(input: TierPickInput): TierPick {
     else if (onHardWalk && !hardStepEntryHasRoom(input, onHardWalk)) pinNote.push(`pin ${entryLabel(input.pin)}${src} ignored: no available quota`);
     else if (!input.candidateOf(input.pin).blocked) {
       const at = walk.walk.findIndex((w) => entryLabel(w.entry) === entryLabel(input.pin!));
-      return {
+      return withSkip({
         entry: input.pin, ...(at >= 0 ? { tier: walk.walk[at].tier } : {}), index: -1, pinned: true, quotaBlocked: false,
         ...(input.pinSource ? { pinSource: input.pinSource } : {}),
         reason: `pinned to ${entryLabel(input.pin)}${src}`
-      };
+      });
     }
   }
   const withPin = (p: TierPick): TierPick => (input.pin && input.pinSource ? { ...p, pinSource: input.pinSource } : p);
-  return withPin(walkPick(input, pinNote));
+  return withPin(withSkip(walkPick(input, pinNote)));
 }
 
 function mediumHeadroomIndex(input: TierPickInput, cands: readonly Candidate[], medium: number): number {

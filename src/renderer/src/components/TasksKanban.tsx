@@ -17,6 +17,8 @@ import { Icon } from './Icon';
 import { useStore } from '@/store/store';
 import { MarkdownPreview } from '@/markdown/MarkdownPreview';
 import { useRtl } from '@/i18n/useDirection';
+import { isEffortLevel, type EffortLevel } from '@shared/effort';
+import { CardEffortLabel, CardEffortPicker } from './CardEffort';
 import { useCardFiles } from './cardFiles';
 import { OpenAskAnswer } from './OpenAskAnswer';
 import { CardRelations } from './CardRelations';
@@ -98,6 +100,7 @@ export interface HiveTask {
   /** A real date (ISO) the answer gates; the ASK ME priority reads it (card 658). */
   deadline?: string;
   difficulty?: 'easy' | 'normal' | 'hard';
+  effort?: EffortLevel;
   sendBacks?: number;
   /** Work kind, ordered steps, finished steps and the tests signal: the inputs of shared/cardSteps.ts. */
   kind?: string;
@@ -167,6 +170,9 @@ export function parseTasks(raw: unknown): HiveTask[] {
       title: typeof t.title === 'string' ? t.title : '(untitled)',
       nickname: typeof t.nickname === 'string' && t.nickname.trim() ? t.nickname.trim() : undefined,
       description: typeof t.description === 'string' ? t.description : undefined,
+      ...(t.difficulty === 'easy' || t.difficulty === 'normal' || t.difficulty === 'hard' ? { difficulty: t.difficulty } : {}),
+      ...(isEffortLevel(t.effort) ? { effort: t.effort } : {}),
+      ...(typeof t.sendBacks === 'number' ? { sendBacks: t.sendBacks } : {}),
       ...(Array.isArray(t.models) && t.models.length ? { models: t.models.filter((m): m is CardModelRun => !!m && typeof m === 'object' && typeof (m as CardModelRun).model === 'string') } : {}),
       ...(focusLabel(t.focus) ? { focus: t.focus as CardFocus } : {}),
       assignee: typeof t.assignee === 'string' ? t.assignee : undefined,
@@ -565,7 +571,7 @@ export function TaskCard({ task, accent, assigneeName, waiting, wait, onOpenCard
             color: 'var(--cth-ink-900)',
             display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden'
           }}>{task.title}</span>
-          <span style={{ fontSize: 9, color: 'var(--cth-ink-500)' }}>{task.difficulty ?? 'normal'} · send-backs {task.sendBacks ?? 0}</span>
+          <span style={{ fontSize: 9, color: 'var(--cth-ink-500)' }}>{task.difficulty ?? 'normal'} · <CardEffortLabel task={task} /> · send-backs {task.sendBacks ?? 0}</span>
           {wait && (
             <span data-wait-kind={wait.kind} style={{
               fontSize: 10, lineHeight: '13px', padding: '1px 3px', color: 'var(--cth-ink-900)',
@@ -705,6 +711,7 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
                 style={{ ...inputStyle, width: 'auto', padding: '1px 4px', fontSize: 11 }}>
                 {PRIORITY_CHIPS.map(({ level, key }) => <option key={level} value={level}>{t(key)}</option>)}
               </select>
+              <CardEffortPicker task={task} />
               <span style={{ marginLeft: 'auto', fontSize: 10, color: 'var(--cth-ink-500)', fontFamily: 'var(--cth-font-display)' }}>
                 {isNaN(created.getTime()) ? '' : created.toLocaleString()}
               </span>
@@ -802,6 +809,7 @@ export function TaskDetail({ task, all, assigneeName, onMove, onAssign, onClose 
                   <span style={{ fontFamily: 'var(--cth-font-display)', fontSize: 8, flexShrink: 0 }}>{st.state === 'current' ? '>' : st.state === 'done' ? 'x' : ' '}</span>
                   <span>{stepLabel({ ...st, total: steps.length })}</span>
                   {st.difficulty && <span style={{ fontSize: 9, color: 'var(--cth-ink-500)' }}>{st.difficulty}</span>}
+                  {st.effort && <span style={{ fontSize: 9, color: 'var(--cth-ink-500)' }}>effort {st.effort}</span>}
                 </div>
               ))}
             </div>

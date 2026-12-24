@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { cleanGitEnv } from './suiteNode';
-import type { GitCmd } from './gtMergeSuite';
+import type { GitCmd, GtPhase, GtPhaseReporter } from './gtMergeSuite';
 
 /** Slowest test files a suite-finished row names; keeps the row small. */
 export const SUITE_ROW_SLOWEST_FILES = 20;
@@ -11,6 +11,31 @@ export type FileTime = [file: string, ms: number];
 
 /** What one merge queue job's suite runs add to its suite-finished row. */
 export class SuiteRowNote {
+  private readonly spent = new Map<GtPhase, number>();
+  private readonly open = new Map<GtPhase, number>();
+
+  /** One WWR gate phase starting or ending (card 575). */
+  readonly phase: GtPhaseReporter = ({ phase, state }) => {
+    const since = this.open.get(phase);
+    if (state === 'start') {
+      if (since === undefined) this.open.set(phase, Date.now());
+    } else if (since !== undefined) {
+      this.open.delete(phase);
+      this.spent.set(phase, (this.spent.get(phase) ?? 0) + Date.now() - since);
+    }
+  };
+
+  /** The phases running now, joined. */
+  openPhases(): string {
+    return [...this.open.keys()].join('+') || 'between phases';
+  }
+
+  /** phaseMs for the row, a phase still running counted up to now; empty when no phase was reported. */
+  phaseFields(): { phaseMs?: Record<string, number> } {
+    const total = new Map(this.spent);
+    for (const [phase, since] of this.open) total.set(phase, (total.get(phase) ?? 0) + Date.now() - since);
+    return total.size ? { phaseMs: Object.fromEntries(total) } : {};
+  }
   private readonly runs: { commit: string; narrowed: boolean; times?: readonly FileTime[] }[] = [];
 
   ran(commit: string, narrowed: boolean): void { this.runs.push({ commit, narrowed }); }

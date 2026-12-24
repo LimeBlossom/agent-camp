@@ -26,6 +26,17 @@ export function staticTestList(value: unknown): readonly string[] {
   return Array.isArray(value) && value.every((v) => typeof v === 'string' && TEST_PATH.test(v)) ? value : DEFAULT_DONE_PRECHECK_STATIC_TESTS;
 }
 
+/** The identity lines of one failing test's error message: diff markers, colour codes and tsc positions removed. */
+export function errorEntries(name: string, block: readonly string[]): string[] {
+  const entries: string[] = [];
+  for (const raw of block) {
+    // A tsc position moves with any edit above it, so it is not part of the error's identity.
+    const line = raw.replace(/\x1b\[[\d;]*m/g, '').trim().replace(/^[+-](\s+|$)/, '').replace(/,$/, '').replace(/\(\d+,\d+\)/g, '');
+    if (line && !/^([[\]]|- \[\]|\[\]|actual - expected)$/.test(line)) entries.push(`${name}: ${line}`);
+  }
+  return entries;
+}
+
 /** Each line of each failing test's error block in a TAP run, under that test's name. */
 function failureEntries(tap: string, tree: string): string[] {
   const entries: string[] = [];
@@ -39,11 +50,7 @@ function failureEntries(tap: string, tree: string): string[] {
     const scalar = /^[|>]-?$/.test(error[2]);
     const block = scalar ? [] : [error[2]];
     while (scalar && i + 1 < lines.length && (!lines[i + 1].trim() || lines[i + 1].search(/\S/) > error[1].length)) block.push(lines[++i]);
-    for (const raw of block) {
-      // A tsc position moves with any edit above it, so it is not part of the error's identity.
-      const line = raw.trim().replace(/^[+-]\s+/, '').replace(/,$/, '').replace(/\(\d+,\d+\)/g, '');
-      if (line && !/^([[\]]|- \[\]|actual - expected)$/.test(line)) entries.push(`${name}: ${line}`);
-    }
+    entries.push(...errorEntries(name, block));
     name = '';
   }
   return entries;
@@ -58,6 +65,21 @@ const UNREADABLE = 'the run failed with no readable failure line';
 /** The runner's word for a file that crashed or exited: it says nothing about why. */
 const opaque = (entry: string): boolean => entry === UNREADABLE || entry.endsWith(": 'test failed'");
 
+/** The branch entries the target does not have: a line matches when only its numbers differ and none has grown. */
+export function unmatchedEntries(branch: readonly string[], target: readonly string[]): string[] {
+  const theirs = [...target];
+  return branch.filter((entry) => {
+    const at = theirs.findIndex((other) => {
+      if (opaque(entry) || shape(other) !== shape(entry)) return false;
+      const was = numbers(other);
+      return numbers(entry).every((n, i) => n <= was[i]);
+    });
+    if (at < 0) return true;
+    theirs.splice(at, 1);
+    return false;
+  });
+}
+
 /** The failure lines of the branch run that the target's run of the same test does not already have. The same line with
  *  no number grown is the target's (an over-limit file left alone or shrunk); null base means the target is green.
  *  Null when both crashed with nothing to tell the crashes apart. */
@@ -68,16 +90,7 @@ export function newStaticFailures(branch: StaticOutput, base: StaticOutput | nul
   };
   const theirs = base ? read(base) : [];
   const crashedOnBase = theirs.some(opaque);
-  const fresh = read(branch).filter((entry) => {
-    const at = theirs.findIndex((other) => {
-      if (opaque(entry) || shape(other) !== shape(entry)) return false;
-      const was = numbers(other);
-      return numbers(entry).every((n, i) => n <= was[i]);
-    });
-    if (at < 0) return true;
-    theirs.splice(at, 1);
-    return false;
-  });
+  const fresh = unmatchedEntries(read(branch), theirs);
   return crashedOnBase && fresh.length && fresh.every(opaque) ? null : fresh;
 }
 

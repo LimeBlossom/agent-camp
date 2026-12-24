@@ -206,7 +206,8 @@ test('the boss boot reads memory and pending mail only', () => {
 });
 
 test('a Codex spawn carries its work on argv; a Claude spawn returns it as the kickoff', async (t) => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-start-'));
+  // `k1` sits in the path on purpose: the prompts carry it, and a random suffix spelled a card id by chance.
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'md-start-k1-'));
   t.after(() => rmTree(home));
   const hive = new HiveManager(() => home);
   hive.ensureHive();
@@ -235,7 +236,7 @@ test('a Codex spawn carries its work on argv; a Claude spawn returns it as the k
   assert.match(kl.kickoff, /## description\nDo the thing/);
   assert.match(kl.kickoff, /Brief:\nPrior work on branch b1/);
   const sys = kl.args[kl.args.indexOf('--append-system-prompt') + 1];
-  assert.doesNotMatch(sys, /k1/, 'the system prompt stays volatile-free');
+  assert.doesNotMatch(sys, /`k1`|Claude card|Do the thing|Prior work on branch b1/, 'the system prompt stays volatile-free');
 
   fs.writeFileSync(path.join(root, 'tasks.json'), JSON.stringify({ tasks: [] }));
   const idle = await hive.ensureAgent({ id: 'kl', name: 'Kl', provider: 'claude', cwd: home });

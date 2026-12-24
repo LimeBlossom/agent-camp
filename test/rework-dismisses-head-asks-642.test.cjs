@@ -71,6 +71,17 @@ test('a Yes on a retired ask routes no merge and no review; another reply reache
   assert.equal(other.boss, true);
 });
 
+test('an approval with a change request on a retired ask is mailed to the Boss', async (t) => {
+  for (const reply of ['looks good but fix the title', 'approved, but rename the button']) {
+    const f = await floor(t, [MERGE_Q]);
+    const r = f.hive.applyTaskMessage('god-1', 'task-patch', { id: 'c', rework: { fixes: 'New design.', escalate: false } });
+    assert.equal(r.ok, true, r.reason);
+    assert.ok(f.card().humanQA[0].supersededBy, 'the ask is retired');
+    assert.deepEqual(f.hive.routeHumanAnswer('c', MERGE_Q, reply), { assignee: null, boss: true }, reply);
+    assert.ok(f.hive.inbox('god-1').some((m) => String(m.body).includes(reply)), 'the Boss has the reply in its inbox');
+  }
+});
+
 test('a rework of a card whose merge ask carries approveAction stamps supersededBy and the note; a Yes routes nothing', async (t) => {
   const f = await floor(t, [MERGE_Q]);
   f.hive.writeTasks([{ ...f.card(), approveAction: { type: 'merge', repo: '/r', worktree: '/w', branch: 'b', target: 'lime/local', head: 'abc1234', q: MERGE_Q, tokensAtAsk: null } }]);

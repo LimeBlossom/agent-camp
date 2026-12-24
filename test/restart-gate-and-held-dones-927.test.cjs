@@ -11,6 +11,7 @@ const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { stageCampSuite } = require('../test-support/camp-merge-suite.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -70,7 +71,7 @@ async function floor(t) {
     done: { to: 'god', act: 'done', subject: CARD + ' done', body: 'Fix on ' + BRANCH + ' @ ' + tip + ' (worktree ' + wt + ').\n# tests 3\n# pass 3\n# fail 0', tokens: TOKENS },
     reviewPassed: (head) => ({ to: 'harness', act: 'task-patch', body: { id: CARD, reviewPassed: { repo, worktree: wt, branch: BRANCH, target: TARGET, head } } }),
     settle: async (ms, until = () => false) => { const end = Date.now() + ms; while (Date.now() < end && !until()) { await hive.routeSettled(); await new Promise((r) => setTimeout(r, 20)); } },
-    log: () => fs.readFileSync(path.join(hiveRoot, 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l))
+    log: () => logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l))
   };
   return f;
 }

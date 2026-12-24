@@ -11,6 +11,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { until } = require('../test-support/wait.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -289,13 +290,26 @@ test('a timed-out exploration through withExploration ledgers its spend and note
   });
 });
 
-test('runHelperCommand kills the child when its signal aborts', async () => {
+/** Runs `setup` (child source that fills `out`) in a helper child that then idles, aborts only once the child reports ready, and returns both. */
+async function abortWhenReady(t, setup, { delayMs = 0 } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-abort-'));
+  t.after(() => rmTree(dir));
+  const ready = path.join(dir, 'ready');
+  const script = `const fs=require('fs');const run=()=>{const out={};${setup};fs.writeFileSync(${JSON.stringify(ready + '.tmp')},JSON.stringify(out));fs.renameSync(${JSON.stringify(ready + '.tmp')},${JSON.stringify(ready)})};setTimeout(run,${delayMs});setInterval(()=>{},1000)`;
   const ac = new AbortController();
-  const started = Date.now();
-  const p = runHelperCommand({ command: process.execPath, args: ['-e', 'console.log("hi");setTimeout(()=>{},60000)'] }, os.tmpdir(), { signal: ac.signal });
-  setTimeout(() => ac.abort(), 300);
-  const out = await p;
-  assert.ok(Date.now() - started < 20000);
+  let settled = null;
+  const p = runHelperCommand({ command: process.execPath, args: ['-e', script] }, os.tmpdir(), { signal: ac.signal });
+  p.then((r) => { settled = r; }, (err) => { settled = { error: String(err) }; });
+  t.after(() => ac.abort());
+  await until(() => fs.existsSync(ready) || settled);
+  assert.ok(fs.existsSync(ready), `child never became ready: ${JSON.stringify(settled)}`);
+  const report = JSON.parse(fs.readFileSync(ready, 'utf8'));
+  ac.abort();
+  return { out: await p, report };
+}
+
+test('runHelperCommand kills the child when its signal aborts', { timeout: 60000 }, async (t) => {
+  const { out } = await abortWhenReady(t, '');
   assert.equal(out.code, null);
 });
 
@@ -309,19 +323,17 @@ test('runHelperCommand removes its abort listener when the child exits or fails 
   assert.equal(getEventListeners(ac.signal, 'abort').length, 0);
 });
 
-test('runHelperCommand kills the grandchildren too when its signal aborts', async () => {
-  const ac = new AbortController();
-  const grand = "require('child_process').spawn(process.execPath,['-e','setTimeout(()=>{},60000)'],{stdio:'ignore'})";
-  const script = `const g=${grand};process.stdout.write(String(g.pid));setTimeout(()=>{},60000)`;
-  const p = runHelperCommand({ command: process.execPath, args: ['-e', script] }, os.tmpdir(), { signal: ac.signal });
-  setTimeout(() => ac.abort(), 500);
-  const out = await p;
-  const pid = Number(out.stdout.trim());
-  assert.ok(pid > 0, out.stdout);
+async function grandchildDies(t, opts) {
+  const setup = "const g=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'ignore'});out.pid=g.pid";
+  let pid = 0;
   const alive = () => { try { process.kill(pid, 0); return true; } catch { return false; } };
-  const deadline = Date.now() + 5000;
-  while (alive() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
-  const survived = alive();
-  if (survived) process.kill(pid, 'SIGKILL');
-  assert.equal(survived, false, 'grandchild outlived the abort');
-});
+  t.after(() => { if (pid && alive()) process.kill(pid, 'SIGKILL'); });
+  const { report } = await abortWhenReady(t, setup, opts);
+  pid = report.pid;
+  assert.ok(pid > 0, JSON.stringify(report));
+  await until(() => !alive());
+}
+
+test('runHelperCommand kills the grandchildren too when its signal aborts', { timeout: 60000 }, (t) => grandchildDies(t));
+
+test('runHelperCommand kills the grandchildren too when child setup is slow', { timeout: 60000 }, (t) => grandchildDies(t, { delayMs: 1000 }));

@@ -32,12 +32,16 @@ export function isTaskAct(act: unknown): act is TaskAct {
 export type Raw = Record<string, unknown>;
 
 /** Fields a worker may send for a card assigned to it. */
-export const WORKER_PATCH = new Set(['id', 'status', 'notesAppend', 'result', 'nickname', 'brief', 'briefAppend', 'testsReady', 'stepDone', 'escalate', 'tokens', 'coverage', 'waitingOn', 'symptomCheck', 'cannotReproduce']);
+const WORKER_FIELD_NAMES = ['id', 'status', 'notesAppend', 'result', 'nickname', 'brief', 'briefAppend', 'testsReady', 'stepDone', 'escalate', 'tokens', 'coverage', 'waitingOn', 'symptomCheck', 'cannotReproduce'] as const;
+export const WORKER_PATCH = new Set<string>(WORKER_FIELD_NAMES);
 /** The video gate and review verdicts are the Boss's alone: a worker that could store them would pass its own close gate or judge findings on its own card. */
-const VIDEO_FIELDS = ['videoEvidence', 'noVideoReason'];
+const VIDEO_FIELDS = ['videoEvidence', 'noVideoReason'] as const;
 /** The Boss may also re-plan a card. */
-export const BOSS_PATCH = new Set([...WORKER_PATCH, ...VIDEO_FIELDS, 'title', 'description', 'bugFix', 'assignee', 'assignment', 'preferredAssignee', 'priority', 'project', 'dependsOn', 'notes', 'humanQAAppend', 'resultsAppend', 'difficulty', 'deadline', 'difficultyReason', 'engine', 'engineQuote', 'backlogQuote', 'kind', 'kindReason', 'needs', 'backloggedAt', 'fence', 'netAllow', 'approveAction', 'reviewPassed', 'approvalRequired', 'merge', 'steps', 'tests', 'lane', 'related', 'supersededBy', 'reviewVerdicts', 'mergesAppend', 'dirtyWorktreeResolution', 'designRows', 'writingLoadAccept']);
-/** Every field a task-patch may carry (the Boss's set); the patch_card tool derives its schema check from this. */
+const REPLAN_FIELDS = ['title', 'description', 'bugFix', 'assignee', 'assignment', 'preferredAssignee', 'priority', 'project', 'dependsOn', 'notes', 'humanQAAppend', 'resultsAppend', 'difficulty', 'deadline', 'difficultyReason', 'effort', 'effortReason', 'engine', 'engineQuote', 'backlogQuote', 'kind', 'kindReason', 'needs', 'backloggedAt', 'fence', 'netAllow', 'approveAction', 'reviewPassed', 'approvalRequired', 'merge', 'steps', 'tests', 'lane', 'related', 'supersededBy', 'reviewVerdicts', 'mergesAppend', 'dirtyWorktreeResolution', 'designRows', 'writingLoadAccept', 'captureGrant'] as const;
+/** Typed so the patch_card schema fails to compile while it lacks one of these. */
+export type BossPatchField = typeof WORKER_FIELD_NAMES[number] | typeof VIDEO_FIELDS[number] | typeof REPLAN_FIELDS[number];
+export const BOSS_PATCH = new Set<string>([...WORKER_FIELD_NAMES, ...VIDEO_FIELDS, ...REPLAN_FIELDS]);
+/** Every field a task-patch may carry (the Boss's set); the patch_card tool checks arguments against this. */
 export const BOSS_PATCH_FIELDS: readonly string[] = [...BOSS_PATCH];
 export const BOSS_CREATE = new Set([...BOSS_PATCH].filter((f) => f !== 'notesAppend' && f !== 'briefAppend' && f !== 'resultsAppend' && f !== 'mergesAppend' && f !== 'approveAction' && f !== 'reviewPassed' && f !== 'testsReady' && f !== 'stepDone' && f !== 'merge' && f !== 'waitingOn').concat('origin', 'harm', 'harmEvidence'));
 
@@ -92,6 +96,8 @@ export interface TaskMessageInput {
   branchHead?: (decline: { repo: string; branch: string; head: string }) => BranchHeadRead;
   /** True when the sender has a Unity request queued or running for this card. */
   unityInFlight?: (agentId: string, cardId: string) => boolean;
+  /** The live holder of the card's dirty prior worktree, when one is recorded: a discard is refused while it runs. */
+  dirtyHolderLive?: (cardId: string) => string | null;
   /** Uncommitted and untracked files (ignored ones excluded) in the card's worktree; a
    *  worker's handoff is refused while any remain. Without it nothing is checked. */
   dirtyFiles?: (card: Raw) => readonly string[];

@@ -27,6 +27,8 @@ export interface AgentPickRequest {
   report?: boolean;
   /** The agent has a live session now: a pick that differs from it is decided once and applies at its next fresh start (card 1919). */
   live?: boolean;
+  /** The card this start works, when the caller already chose it (a headless wake's lead card); absent, nextCard decides. */
+  card?: PickCard;
 }
 
 export interface PickCard extends StepsCard { id?: string; sendBacks?: number; engine?: string }
@@ -71,6 +73,8 @@ export interface AgentPickResult {
   excluded: Array<{ entry: AgentModelEntry; reason: string }>;
   walk: AgentWalk;
   kept: boolean;
+  /** The pick is a wait for the engine set on the card. */
+  cardEngineWait?: boolean;
 }
 
 interface Memo { entry: AgentModelEntry; kind?: string; difficulty?: string; walkKey: string; cardId?: string; cardEngine?: string }
@@ -167,7 +171,7 @@ export function createAgentPicker(deps: AgentPickDeps) {
   function choose(req: AgentPickRequest): AgentPickResult {
     const { agentId, isGod, current } = req;
     if (!req.live) deferredPicks.delete(agentId);
-    const card = deps.nextCard(agentId);
+    const card = req.card ?? deps.nextCard(agentId);
     const step = card ? currentStep(card) : null;
     const label = step ? stepLabel(step) : 'no open card';
     const walk = deps.walk(agentId, step, card, req);
@@ -220,11 +224,13 @@ export function createAgentPicker(deps: AgentPickDeps) {
       cardEngineRefusal: cardEngine ? deps.exclusion?.(agentId, cardEngine) ?? undefined : undefined
     });
     const claudeOk = walkMayFallToClaude(walk);
-    if (!hard && claudeOk && pick.quotaBlocked && !walk.blocked) pick = waitFallback(agentId, pick, walk, candidateOf);
+    // A wait for the card's set engine takes no fallback: Lime chose that engine for the card.
+    const cardEngineWait = pick.cardEngineSkipped?.waits === true;
+    if (!hard && claudeOk && pick.quotaBlocked && !walk.blocked && !cardEngineWait) pick = waitFallback(agentId, pick, walk, candidateOf);
     // The local model ranks after the Claude fallback: it is kept only when no Claude entry has room either.
     else if (!hard && claudeOk && pick.entry && isLocalEntry(pick.entry)) pick = claudeRoom(agentId, pick, walk, candidateOf) ?? pick;
     const outranked = pin ? pinOutrankedBy(walk, pin.entry) : undefined;
-    if (pin && outranked && pick.tier !== outranked && req.report !== false) reportEscalatedPin(agentId, pin, outranked, pick, step, card?.id);
+    if (pin && outranked && !cardEngineWait && pick.tier !== outranked && req.report !== false) reportEscalatedPin(agentId, pin, outranked, pick, step, card?.id);
     // A live session keeps its model when the pick differs: the change is decided once per step and applies at the next fresh start.
     if (req.live && pick.entry && current && !pick.quotaBlocked && !sameEntry(pick.entry, current)) {
       const key = `${card?.id ?? ''}|${step?.kind ?? ''}|${step?.difficulty ?? ''}|${entryLabel(pick.entry)}`;
@@ -257,6 +263,7 @@ export function createAgentPicker(deps: AgentPickDeps) {
       reason, pickedTier: pick.tier,
       ...(pin ? { pin: entryLabel(pin.entry), pinSource: pin.source, pinHonoured: pick.pinned === true } : {}),
       ...(pick.cardEngine ? { cardEngine: true } : {}),
+      ...(pick.cardEngineSkipped ? { cardEngineSkipped: pick.cardEngineSkipped } : {}),
       excluded: excluded.length ? excluded.map((x) => `${entryLabel(x.entry)}: ${x.reason}`) : undefined,
       ...escalationLedger(walk, pick),
       ...deps.ledgerExtras?.(agentId, pick.entry, walk)
@@ -271,7 +278,7 @@ export function createAgentPicker(deps: AgentPickDeps) {
     if (!isGod && !pick.quotaBlocked && req.report !== false) noteSwitchLoop(agentId, base, pick.entry, current);
     if (!isGod && pick.entry && !pick.quotaBlocked) memos.set(agentId, { entry: pick.entry, kind: step?.kind, difficulty: step?.difficulty, walkKey: key, ...(card?.id ? { cardId: card.id } : {}), ...(cardEngineLabel ? { cardEngine: cardEngineLabel } : {}) });
     else memos.delete(agentId);
-    return { entry: pick.entry, quotaBlocked: pick.quotaBlocked, reason, excluded, walk, kept: false };
+    return { entry: pick.entry, quotaBlocked: pick.quotaBlocked, reason, excluded, walk, kept: false, ...(cardEngineWait ? { cardEngineWait: true } : {}) };
   }
 
   /** The agent idled or its pin was cleared: its next fresh start walks again. */

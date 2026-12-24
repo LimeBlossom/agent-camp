@@ -2,6 +2,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { SHORT_CACHE_ENV } from '../shared/claudeCacheEnv';
 import { claudeHelperArgv, helperModelForKind, helperStreamOf, type HelperRun, type HelperUsage } from './claudeHelper';
+import { settingEffort } from './effortSetting';
 
 /** Heads the findings on the card's brief; its presence means the card was already explored. */
 export const EXPLORATION_MARKER = 'EXPLORATION (throwaway helper, findings only):';
@@ -95,7 +96,7 @@ export const EXPLORATION_KILL_GRACE_MS = 5000;
 export async function exploreCard(o: { card: ExplorationCard; cwd: string; run: HelperRun; timeoutMs?: number; runGit?: GitRun }): Promise<ExplorationResult | null> {
   const model = helperModelForKind(o.card.kind);
   const history = await explorationGitHistory(o.card, o.cwd, o.runGit);
-  const argv = claudeHelperArgv({ task: explorationTask(o.card, history), model, mode: 'read', stream: true });
+  const argv = claudeHelperArgv({ task: explorationTask(o.card, history), model, mode: 'read', stream: true, effort: settingEffort() });
   const timers: ReturnType<typeof setTimeout>[] = [];
   const after = (ms: number) => new Promise<null>((resolve) => { timers.push(setTimeout(() => resolve(null), ms)); });
   const ac = new AbortController();

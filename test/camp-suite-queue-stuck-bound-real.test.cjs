@@ -11,6 +11,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText: hiveLogText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { MergeReviewer } = loadTs('src/main/mergeReview.ts');
@@ -76,7 +77,7 @@ async function floor(t, runReview) {
     hive.routeOnce();
   };
   const bossMail = () => hive.inbox('god-1').filter((m) => m.from === 'w1');
-  const logText = () => { try { return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8'); } catch { return ''; } };
+  const logText = () => { try { return hiveLogText(hive); } catch { return ''; } };
   return { hive, done, bossMail, logText, repo };
 }
 
@@ -105,7 +106,7 @@ test('a hung merge review times out, goes to the Boss as a timeout (not untested
   let later = false;
   await Promise.race([f.hive.campSuiteQueue.then(() => { later = true; }), new Promise((r) => { setTimeout(r, 5000).unref(); })]);
   assert.equal(later, true, 'the queue settled so the next job can run');
-  await waitFor(() => /"suite-finished"[^\n]*"timeout"/.test(f.logText()), 10_000);
+  await waitFor(() => /"queue-review-finished"[^\n]*"timeout"/.test(f.logText()), 10_000);
 });
 
 test('a merge review that finishes after its timeout does not merge the branch the Boss now holds', async (t) => {

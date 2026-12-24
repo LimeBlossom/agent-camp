@@ -149,7 +149,7 @@ test('broker stall kill: a silent run is killed as "stalled:", ok:false, not bla
   const h = runRig(t, '#!/bin/sh\n: > "$6"\nsleep 30\n', { stallMinutes: () => 0.002, stallCheckMs: () => { checks++; return 20; } });
   const { out, resDir } = await h.run('stall1');
   assert.equal(out.result.ok, false);
-  assert.match(out.result.reason, /^stalled: no progress \(unity\.log, console\.log or Library\) for 0\.002 minutes/);
+  assert.match(out.result.reason, /^stalled: no progress \(unity\.log, console\.log, results folder or Library\) for 0\.002 minutes/);
   assert.doesNotMatch(out.result.reason, /no log output/, 'Library and console output count as progress, so the reason must not say otherwise');
   assert.match(out.result.reason, /^(timed out|stalled|could not start|bwrap failed)/, 'the reason keeps the not-our-kill prefix');
   const saved = JSON.parse(fs.readFileSync(path.join(resDir, 'result.json'), 'utf8'));
@@ -191,7 +191,7 @@ describe('Stall progress is judged on an injected clock', { concurrency: true },
     const h = frozenStallRig(t, ':');
     const { out } = await h.run('none1');
     assert.equal(out.result.ok, false, JSON.stringify(out.result));
-    assert.match(out.result.reason, /^stalled: no progress \(unity\.log, console\.log or Library\) for 60 minutes/);
+    assert.match(out.result.reason, /^stalled: no progress \(unity\.log, console\.log, results folder or Library\) for 60 minutes/);
   });
 });
 

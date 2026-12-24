@@ -9,6 +9,9 @@ import { hasExactBossBudget } from '../shared/contextPressure';
 import type { ContextRule } from '../shared/triggers';
 import { CLAUDE_AUTOCOMPACT_BUFFER_TOKENS, CLAUDE_MIN_AUTO_COMPACT_WINDOW, MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT } from '../shared/autoCompact';
 
+/** Run on the finished launch env, after the local engine and credits layers, so the settings file carries what the launch really uses. */
+export { withSettingsEnv } from './launchSettingsEnv';
+
 export interface WorkerLaunch {
   /** The executable name alone — what the PTY layer resolves and spawns. */
   bin: string;

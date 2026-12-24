@@ -371,7 +371,7 @@ test('bwrap argv covers the sound-server sockets so Unity plays no audio', () =>
 
 // End-to-end through handle() with a stand-in bwrap (runs the command after `--`) and a
 // stand-in Unity, so the queue, results, archive, inbox and log paths run for real.
-function harness(t, { unity = true, unityScript, displayError, resultsRoot, journal, assets, cwd, packageCacheSource } = {}) {
+function harness(t, { unity = true, unityScript, displayError, resultsRoot, journal, assets, cwd, packageCacheSource, maxConcurrent } = {}) {
   const displays = { started: 0, stopped: 0 };
   const watched = [];
   const reapAts = [];
@@ -402,6 +402,7 @@ function harness(t, { unity = true, unityScript, displayError, resultsRoot, jour
     agentCooldownSec: () => 0,
     unityProcesses: () => [],
     ...(assets ? { gitignoredAssets: () => assets } : {}),
+    ...(maxConcurrent ? { maxConcurrent } : {}),
     ...(packageCacheSource ? { packageCacheSource: () => packageCacheSource } : {}),
     ...(journal ? { earlyoomJournal: journal } : {}),
     startDisplay: async () => {
@@ -417,6 +418,78 @@ function harness(t, { unity = true, unityScript, displayError, resultsRoot, jour
   };
   return { home, hive, ws, proj, queue, broker, notes, logs, request, displays, watched, reapAts };
 }
+
+/** A main checkout with `total` art files; `project` holds all but the first `missing`. */
+function halfFilledArt(t, project, total, missing) {
+  const main = tmp('md-unity-half-');
+  t.after(() => fs.rmSync(main, { recursive: true, force: true }));
+  for (const root of [main, project]) fs.mkdirSync(path.join(root, 'Assets/Art'), { recursive: true });
+  for (let i = 0; i < total; i++) {
+    fs.writeFileSync(path.join(main, 'Assets/Art', `a${i}.png`), '');
+    if (i >= missing) fs.writeFileSync(path.join(project, 'Assets/Art', `a${i}.png`), '');
+  }
+  return { source: main, folders: ['Assets/Art'] };
+}
+
+const resultOf = (h, id) => JSON.parse(fs.readFileSync(path.join(h.hive, 'agents', 'a1', 'unity-results', id, 'result.json'), 'utf8'));
+
+for (const [name, maxConcurrent] of [['with a free slot', undefined], ['while every slot is taken', () => 0]]) {
+  test(`a half-filled checkout is refused ${name}, with no run started`, { skip: process.platform !== 'linux' }, async (t) => {
+    const assets = { source: '', folders: [] };
+    const h = harness(t, { assets, maxConcurrent });
+    Object.assign(assets, halfFilledArt(t, h.proj, 3001, 3000));
+    const out = await h.broker.handle('a1', h.request('half.json', { project: h.proj, args: ['-quit'] }));
+    assert.equal(out.status, 'done', JSON.stringify(out));
+    assert.match(resultOf(h, 'half').reason, /lacks 3000 gitignored art files/);
+    assert.equal(h.logs.some((e) => e.kind === 'unity-run-start'), false);
+    assert.equal(h.displays.started, 0);
+  });
+}
+
+test('a queued request is checked again at launch when its checkout lost files meanwhile', { skip: process.platform !== 'linux' }, async (t) => {
+  const assets = { source: '', folders: [] };
+  let slots = 0;
+  const h = harness(t, { assets, maxConcurrent: () => slots });
+  Object.assign(assets, halfFilledArt(t, h.proj, 3001, 2));
+  const f = h.request('later.json', { project: h.proj, args: ['-quit'] });
+  assert.equal((await h.broker.handle('a1', f)).status, 'deferred');
+  for (let i = 0; i < 3001; i++) fs.rmSync(path.join(h.proj, 'Assets/Art', `a${i}.png`), { force: true });
+  fs.writeFileSync(path.join(h.proj, 'Assets/Art/a3000.png'), '');
+  slots = 2;
+  assert.equal((await h.broker.handle('a1', f)).status, 'done');
+  assert.match(resultOf(h, 'later').reason, /lacks 3000 gitignored art files/);
+});
+
+test('a few missing files are still mounted and run', { skip: process.platform !== 'linux' }, async (t) => {
+  const assets = { source: '', folders: [] };
+  const h = harness(t, { assets });
+  Object.assign(assets, halfFilledArt(t, h.proj, 5, 3));
+  await h.broker.handle('a1', h.request('few.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(resultOf(h, 'few').ok, true, resultOf(h, 'few').reason);
+});
+
+test('a refiled request of the same name is measured again while queued', { skip: process.platform !== 'linux' }, async (t) => {
+  const assets = { source: '', folders: [] };
+  const h = harness(t, { assets, maxConcurrent: () => 0 });
+  Object.assign(assets, halfFilledArt(t, h.proj, 3001, 2));
+  const f = h.request('again.json', { project: h.proj, args: ['-quit'] });
+  assert.equal((await h.broker.handle('a1', f)).status, 'deferred');
+  fs.rmSync(f);
+  for (let i = 0; i < 3000; i++) fs.rmSync(path.join(h.proj, 'Assets/Art', `a${i}.png`), { force: true });
+  const out = await h.broker.handle('a1', h.request('again.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done', JSON.stringify(out));
+  assert.match(resultOf(h, 'again').reason, /lacks 3000 gitignored art files/);
+});
+
+test('a preflight run on a half-filled checkout is refused with the same reason', { skip: process.platform !== 'linux' }, async (t) => {
+  const assets = { source: '', folders: [] };
+  const h = multiCloneHarness(t, { gitignoredAssets: () => assets });
+  const clone = unityProject(path.join(h.ws, 'Clone1'));
+  Object.assign(assets, halfFilledArt(t, clone, 3001, 3000));
+  const out = await h.broker.handlePreflight(h.preflightRequest('pf1.json', { project: clone, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  assert.match(out.result.reason, /lacks 3000 gitignored art files/);
+});
 
 test('a valid request runs, lists its outputs, archives to .done and tells the agent', { skip: process.platform !== 'linux' }, async (t) => {
   const h = harness(t);
@@ -522,10 +595,23 @@ test('a Library hardlinked to another tree (cp -al) is refused before Unity star
   assert.match(sharedLibraryReason(h.proj), /hardlinked to another tree \(SourceAssetDB have/);
   const out = await h.broker.handle('a1', h.request('lnk.json', { project: h.proj, args: ['-quit'] }));
   assert.equal(out.result.ok, false);
-  assert.match(out.result.reason, /hardlinked to another tree.*cp -a --reflink=auto/);
+  assert.match(out.result.reason, /hardlinked to another tree.*Delete it: Camp gives/);
   assert.equal(fs.existsSync(path.join(h.proj, 'unity-ran')), false, 'Unity never ran');
   assert.equal(fs.existsSync(path.join(h.queue, '.failed', 'lnk.json')), true);
   assert.equal(sharedLibraryReason(path.join(h.ws, 'NoLibrary')), null, 'no Library is not a refusal');
+});
+
+test('a symlinked Library is refused: it is another tree\'s asset database', async (t) => {
+  const h = harness(t);
+  const other = path.join(h.ws, 'Main', 'Library');
+  fs.mkdirSync(other, { recursive: true });
+  fs.writeFileSync(path.join(other, 'ArtifactDB'), 'main');
+  fs.symlinkSync(other, path.join(h.proj, 'Library'));
+  assert.match(sharedLibraryReason(h.proj), /is a link to .*Main.*Delete it: Camp gives/);
+  const out = await h.broker.handle('a1', h.request('sym.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.result.ok, false);
+  assert.match(out.result.reason, /is a link to/);
+  assert.equal(fs.existsSync(path.join(h.proj, 'unity-ran')), false, 'Unity never ran');
 });
 
 test('the Unity flag off rejects, whatever the file says about who asked', async (t) => {
@@ -929,18 +1015,18 @@ test('earlyoomJournalArgs selects by identifier (-t) and greps the message, neve
   assert.ok(args.includes('@1700000000'));
 });
 
-test('a broker-launched Unity (and so LightBaker under it) runs at the background nice and IO class', { skip: process.platform !== 'linux' }, async (t) => {
-  const { BACKGROUND_PRIORITY } = loadTs('src/main/agentScope.ts');
+test('a broker-launched Unity (and so LightBaker under it) runs at low CPU priority and the normal disk class, so it never holds a Unity slot starved', { skip: process.platform !== 'linux' }, async (t) => {
+  const { AGENT_PRIORITY } = loadTs('src/main/agentScope.ts');
   const h = harness(t, { unityScript: '#!/bin/sh\ncut -d")" -f2 /proc/$$/stat | cut -d" " -f18 > "$MD_UNITY_OUT/nice.txt"\n(ionice -p $$ || echo none) > "$MD_UNITY_OUT/ionice.txt"\nexit 0\n' });
   const out = await h.broker.handle('a1', h.request('prio.json', { project: h.proj, args: ['-quit'] }));
   assert.equal(out.status, 'done');
   const resDir = path.join(h.hive, 'agents', 'a1', 'unity-results', 'prio');
   const stat = fs.readFileSync('/proc/self/stat', 'utf8');
   const ownNice = Number(stat.slice(stat.lastIndexOf(')') + 2).split(' ')[16]);
-  assert.equal(Number(fs.readFileSync(path.join(resDir, 'nice.txt'), 'utf8').trim()), Math.min(19, ownNice + BACKGROUND_PRIORITY.nice));
+  assert.equal(Number(fs.readFileSync(path.join(resDir, 'nice.txt'), 'utf8').trim()), Math.min(19, ownNice + AGENT_PRIORITY.nice));
   const io = fs.readFileSync(path.join(resDir, 'ionice.txt'), 'utf8').trim();
   if (io === 'none') { t.diagnostic('ionice unavailable; IO class not checked'); return; }
-  assert.match(io, /^idle/);
+  assert.match(io, /^best-effort/);
 });
 
 // A -runTests run that exits 2 after Unity finished its test run reports the failed counts
@@ -1219,7 +1305,8 @@ test('a tick starts the queued merge-gate preflight before an agent run that wan
   const clone1 = unityProject(path.join(h.ws, 'Clone1'));
   const clone2 = unityProject(path.join(h.ws, 'Clone2'));
   const agentReq = h.request('a1', 'r1.json', { project: clone1, args: ['-quit'] });
-  const pfReq = h.preflightRequest('gt-gate-1.json', { project: clone2, args: ['-quit'] });
+  const { newGateRequestId } = loadTs('src/main/gateRequests.ts');
+  const pfReq = h.preflightRequest(`${newGateRequestId(1)}.json`, { project: clone2, args: ['-quit'] });
 
   await h.broker.tick();
   assert.equal(fs.existsSync(pfReq), false, 'the gate preflight claims the shared asset source first');
@@ -1571,4 +1658,21 @@ test('a failing copy leaves no half package for later runs to skip', { skip: pro
   try { await h.broker.handle('a1', h.request('half.json', { project: h.proj, args: ['-quit'] })); } finally { process.env.PATH = oldPath; }
   const cache = path.join(h.proj, 'Library', 'PackageCache');
   assert.deepEqual(fs.existsSync(cache) ? fs.readdirSync(cache) : [], [], 'no partial entry or temp folder remains');
+});
+
+test('a freed slot goes to the oldest queued request across agents, not the agent or file that sorts first', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = multiCloneHarness(t, {});
+  const now = Date.now() / 1000;
+  const age = (f, sec) => { fs.utimesSync(f, now - sec, now - sec); return f; };
+  const newest = age(h.request('a1', 'a.json', { project: unityProject(path.join(h.ws, 'Clone1')), args: ['-quit'] }), 0);
+  const middle = age(h.request('a1', 'z.json', { project: unityProject(path.join(h.ws, 'Clone2')), args: ['-quit'] }), 60);
+  const oldest = age(h.request('z9', 'b.json', { project: unityProject(path.join(h.ws, 'Clone3')), args: ['-quit'] }), 120);
+
+  await h.broker.tick();
+  assert.equal(fs.existsSync(oldest), false, 'the oldest request, from the agent that sorts last, takes a slot');
+  assert.equal(fs.existsSync(middle), false, 'the next oldest takes the other slot, though its file name sorts after the newest');
+  assert.equal(fs.existsSync(newest), true, 'the newest request waits for a slot');
+
+  await until(async () => { await h.broker.tick(); return !fs.existsSync(newest); });
+  await until(() => h.broker.running.size === 0);
 });

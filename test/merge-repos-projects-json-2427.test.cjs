@@ -14,6 +14,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 // The packaged app's environment: none of the launch-shell variables the old defaults read.
 for (const key of ['GT_REPO_PATH', 'HOHO_REPO_PATH', 'CAMP_REPO_PATH', 'MD_WORKSPACE_ROOT']) delete process.env[key];
@@ -89,7 +90,7 @@ async function sendDone(home, hive, wt) {
   await hive.flushWrites();
 }
 
-const logRows = (home) => fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+const logRows = (hive) => logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
 
 test('mergeRepos takes each kind from its projects.json entry and ignores the old env variables', (t) => {
   const hiveRoot = path.join(tempDir(t, 'md-2427-hive-'), 'hive');
@@ -136,7 +137,7 @@ test('a projects.json repo missing from disk is a config error to the Boss namin
   assert.equal(hive.inbox('god').filter((m) => /AUTO-MERGE REFUSED/.test(m.subject ?? '')).length, 0);
   assert.deepEqual(hive.inbox('w1').filter((m) => /does not exist/.test(`${m.subject}\n${m.body}`)), [], 'the worker is not told its branch is missing');
   await hive.flushWrites();
-  const row = logRows(home).find((r) => r.kind === 'auto-merge-config-error');
+  const row = logRows(hive).find((r) => r.kind === 'auto-merge-config-error');
   assert.ok(row, 'the log records a config error');
   assert.equal(row.project, 'WWR');
   assert.equal(row.repo, missing);

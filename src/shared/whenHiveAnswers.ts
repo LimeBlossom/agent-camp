@@ -12,7 +12,7 @@ export interface HiveHostView {
 }
 
 /** Resolves once the host takes calls. Subscribes before it asks, so a host that comes up in between is not missed. */
-function hiveUp(host: HiveHostView): Promise<void> {
+export function hiveUp(host: HiveHostView): Promise<void> {
   return new Promise((resolve) => {
     let off: (() => void) | null = null;
     let done = false;

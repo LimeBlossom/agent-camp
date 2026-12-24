@@ -8,11 +8,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync } = require('node:child_process');
-const { CARD, TOKENS, git, floor, seedReviews, addCommit, floorOpen, loopMails, reviewCount, closeReviews, HiveManager, REVIEW_LOOP_LIMIT } = require('../test-support/accepted-review-5582-fixture.cjs');
+const { CARD, TOKENS, git, floor, seedReviews, addCommit, floorOpen, loopMails, reviewCount, closeReviews, HiveManager, REVIEW_LOOP_LIMIT, OP_ROW, skipRows } = require('../test-support/accepted-review-5582-fixture.cjs');
 
 // by 'rev-parse --git-dir' and the accept head still on the merged head); a git error is neither, it never closes.
 const cp = require('node:child_process');
-const OP_ROW = 'accept-close-skipped-git-error';
 
 // Intercepts spawnSync only for the guard helpers (tipOnMerged, acceptedHeadOnMerged); rule(argv) -> result | undefined = real git.
 function stubGuard(t, rule) {
@@ -34,13 +33,6 @@ function stubGuard(t, rule) {
 const refOf = (b) => 'refs/heads/' + b + '^{commit}';
 const onRef = (args, b) => args.includes('rev-parse') && args.includes(refOf(b));
 const onAncestor = (args) => args.includes('merge-base') && args.includes('--is-ancestor');
-
-function skipRows(f) {
-  f.hive.flushWritesSync();
-  const file = path.join(f.home, 'hive', 'log.jsonl');
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.kind === OP_ROW);
-}
 
 // A reassigned card: the accept is worker A's (tepig), the card's branch is worker B's (bulbasaur).
 // The done names the sender's own branch, so worker B's branch is always live; only A's branch can be gone.
@@ -165,7 +157,7 @@ test('T11 a declined merge result performs no tip lookup and writes no row', asy
   reassigned(f);
   const calls = stubGuard(t, () => undefined);
   const msg = f.hive.normalize({ to: 'boss', act: 'done', subject: CARD + ' done', cardId: CARD, body: 'Branch bulbasaur/' + CARD + ' @ ' + f.tip + '.' }, 'bulbasaur');
-  f.hive.presetFfResult = { result: { skipped: false, repo: f.repo, branch: B, target: 'lime/local', cardId: CARD, head: f.tip, ok: false, reason: 'declined' } };
+  f.hive.presetFfResult = { result: { kind: 'declined', gate: 1, cause: 'merge', repo: f.repo, branch: B, target: 'lime/local', cardId: CARD, head: f.tip, ok: false, reason: 'declined' } };
   f.hive.autoFfMergeOnDone('bulbasaur', msg, undefined, false);
   assert.equal(calls.length, 0);
   assert.equal(skipRows(f).length, 0);

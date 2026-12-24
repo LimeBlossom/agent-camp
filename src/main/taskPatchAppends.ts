@@ -39,6 +39,8 @@ export function withAppends(card: Raw, b: Raw, now: string, sender: string, full
     out.testsReady = { branch: b.testsReady.branch, worktree: b.testsReady.worktree, head: fullHead ?? b.testsReady.head, then: derivedThen, uncovered: normalizeUncovered(b.testsReady.uncovered), ...(typeof b.testsReady.evidence === 'string' ? { evidence: b.testsReady.evidence.trim() } : {}), ...(b.testsReady.kind === TEST_FIX_KIND ? { kind: TEST_FIX_KIND } : {}), declaredAt: now };
   }
   delete out.difficultyReason;
+  delete out.effortReason;
+  if (out.effort === null) out.effort = undefined;
   delete out.engineQuote;
   delete out.backlogQuote;
   if (out.difficulty === null) out.difficulty = undefined;
@@ -140,6 +142,10 @@ export function withAppends(card: Raw, b: Raw, now: string, sender: string, full
     out.difficultyHistory = [...history, { old: card.difficulty ?? null, new: b.difficulty ?? null, who: sender, when: now, reason: typeof b.difficultyReason === 'string' ? b.difficultyReason : '' }];
     // A difficulty change re-decides the walk, so an escalation on the card ends with it.
     if (card.escalation) out.escalation = null;
+  }
+  if (b.effort !== undefined && (b.effort ?? null) !== (card.effort ?? null)) {
+    const history = Array.isArray(card.effortHistory) ? card.effortHistory : [];
+    out.effortHistory = [...history, { old: card.effort ?? null, new: b.effort, who: sender, when: now, reason: typeof b.effortReason === 'string' ? b.effortReason : '' }];
   }
   if ((b.status === 'todo' || b.status === 'doing') && card.status === 'done') {
     out.sendBacks = (typeof card.sendBacks === 'number' ? card.sendBacks : 0) + 1;

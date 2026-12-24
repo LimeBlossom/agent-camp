@@ -9,6 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -27,7 +28,7 @@ async function floor(t) {
     await hive.routeOnce();
   };
   const card = () => hive.tasks().tasks.find((x) => x.id === 'c');
-  const ignored = () => (hive.flushWritesSync(), fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').split('\n').filter(Boolean)
+  const ignored = () => (hive.flushWritesSync(), logText(hive).split('\n').filter(Boolean)
     .map((l) => JSON.parse(l)).filter((r) => r.kind === 'rework-ignored'));
   return { send, card, ignored };
 }

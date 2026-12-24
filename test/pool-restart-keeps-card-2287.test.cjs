@@ -9,6 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -32,8 +33,7 @@ async function floor(t) {
   const read = () => hive.tasks().tasks.find((x) => x.id === 'c');
   const requeues = async () => {
     await hive.flushWrites();
-    const file = path.join(hive.root(), 'log.jsonl');
-    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.kind === 'pool-requeue') : [];
+    return logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => r.kind === 'pool-requeue');
   };
   return { hive, state, read, requeues };
 }

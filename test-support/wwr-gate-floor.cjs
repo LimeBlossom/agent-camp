@@ -9,6 +9,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('./load-ts.cjs');
 const rmTree = require('./rm-tree.cjs');
+const { logText } = require('./hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const TARGET = 'master';
@@ -76,7 +77,7 @@ async function camp(f, inert, opts = {}) {
     await hive.flushWrites();
     return evidence;
   };
-  const rows = (kind) => fs.readFileSync(path.join(f.home, 'hive', 'log.jsonl'), 'utf8').split('\n').filter(Boolean)
+  const rows = (kind) => logText(hive).split('\n').filter(Boolean)
     .map((l) => JSON.parse(l)).filter((e) => e.kind === kind);
   return { hive, runs, suite, rows };
 }

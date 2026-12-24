@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 // Mock Electron app.getPath('userData') for config.ts tests
 const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-camp-reload-userdata-'));
@@ -268,7 +269,7 @@ test('Item 3: ensureHive keeps and logs edited protocols with recorded bundle ha
     'ensureHive must not overwrite an edited COMMANDS.md'
   );
   await hive.flushWrites();
-  const kept = fs.readFileSync(path.join(hiveRoot, 'log.jsonl'), 'utf8').trim().split('\n')
+  const kept = logText(hive).trim().split('\n')
     .filter(Boolean).map(JSON.parse).filter((event) => event.kind === 'protocol-file-kept');
   assert.deepEqual(kept.map((event) => event.file).sort(), ['COMMANDS.md', 'PROTOCOL-BOSS.md', 'PROTOCOL.md']);
 });

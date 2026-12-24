@@ -135,6 +135,37 @@ export function parseDisplayLine(line: string): { ok: true; display: number; ser
   return { ok: false, reason: t ? `unexpected output from the display helper: ${t.slice(0, 200)}` : 'the display helper exited without starting a display' };
 }
 
+/** Entries a Unity notice's outputs line names before it says how many more (card 2395): a frame
+ *  dump used to put thousands of names into one inbox message (90-256 KB). */
+export const UNITY_NOTICE_OUTPUTS_SHOWN = 20;
+
+/** The notice's outputs line, '' when there are none. Up to UNITY_NOTICE_OUTPUTS_SHOWN outputs are named
+ *  as before; past that, top-level files are named, each folder of several files becomes
+ *  `name/ (N files)`, and the line points at result.json, which still lists every file. */
+export function unityOutputsLine(dir: string, outputs: readonly string[], resultPath: string): string {
+  if (!outputs.length) return '';
+  if (outputs.length <= UNITY_NOTICE_OUTPUTS_SHOWN) return `Outputs (${dir}): ${outputs.join(', ')}`;
+  const folders = new Map<string, string[]>();
+  const order: Array<{ file: string } | { folder: string }> = [];
+  for (const o of outputs) {
+    const slash = o.indexOf('/');
+    if (slash < 0) { order.push({ file: o }); continue; }
+    const top = o.slice(0, slash);
+    const list = folders.get(top);
+    if (list) { list.push(o); continue; }
+    folders.set(top, [o]);
+    order.push({ folder: top });
+  }
+  const named = order.map((e) => {
+    if ('file' in e) return e.file;
+    const list = folders.get(e.folder) ?? [];
+    return list.length === 1 ? list[0] : `${e.folder}/ (${list.length} files)`;
+  });
+  const more = named.length - UNITY_NOTICE_OUTPUTS_SHOWN;
+  return `Outputs (${dir}, ${outputs.length} files; the full list is "outputs" in ${resultPath}): `
+    + named.slice(0, UNITY_NOTICE_OUTPUTS_SHOWN).join(', ') + (more > 0 ? `, and ${more} more` : '');
+}
+
 /** How many distinct compile errors a failure reason names. */
 const COMPILE_ERRORS_NAMED = 3;
 const COMPILE_ERROR = /^(\S[^\r\n(]*\.cs)\((\d+),(\d+)\): error (CS\d{4}): (.*)$/gm;

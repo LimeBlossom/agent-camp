@@ -26,23 +26,31 @@ test('a card without the wait is not blocked by it', () => {
 });
 
 test('the wait holds while the holder is mid-turn on the branch', () => {
-  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: { card: 'other', atRest: false, atRestKnown: true } }, B, '854'), false);
+  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: { card: 'other', atRest: false, atRestKnown: true }, queuedUnity: 0 }, B, '854'), false);
 });
 
 test('the wait holds while the holder is at rest on this same card', () => {
-  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: { card: '854', atRest: true, atRestKnown: true } }, B, '854'), false);
+  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: { card: '854', atRest: true, atRestKnown: true }, queuedUnity: 0 }, B, '854'), false);
 });
 
 test('the wait ends when the holder is at rest on another card', () => {
-  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: { card: 'other', atRest: true, atRestKnown: true } }, B, '854'), true);
+  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: { card: 'other', atRest: true, atRestKnown: true }, queuedUnity: 0 }, B, '854'), true);
 });
 
 test('the wait ends when the holder is no longer live', () => {
-  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: null }, B, '854'), true);
+  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: null, queuedUnity: 0 }, B, '854'), true);
 });
 
 test('the wait ends when the worktree is gone or off the branch', () => {
   const live = { card: 'other', atRest: false, atRestKnown: true };
-  assert.equal(branchHeldWaitEnds({ checkedOut: null, live }, B, '854'), true);
-  assert.equal(branchHeldWaitEnds({ checkedOut: 'HEAD', live }, B, '854'), true);
+  assert.equal(branchHeldWaitEnds({ checkedOut: null, live, queuedUnity: 0 }, B, '854'), true);
+  assert.equal(branchHeldWaitEnds({ checkedOut: 'HEAD', live, queuedUnity: 0 }, B, '854'), true);
+});
+
+test('the wait holds while a Unity run is queued there, whatever the holder does, and ends with the run', () => {
+  const live = { card: 'other', atRest: true, atRestKnown: true };
+  assert.equal(branchHeldWaitEnds({ checkedOut: B, live, queuedUnity: 1 }, B, '854'), false);
+  assert.equal(branchHeldWaitEnds({ checkedOut: B, live: null, queuedUnity: 1 }, B, '854'), false);
+  assert.equal(branchHeldWaitEnds({ checkedOut: B, live, queuedUnity: 0 }, B, '854'), true);
+  assert.equal(branchHeldWaitEnds({ checkedOut: 'HEAD', live, queuedUnity: 1 }, B, '854'), true);
 });

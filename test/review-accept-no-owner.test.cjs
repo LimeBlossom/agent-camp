@@ -14,6 +14,7 @@ const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const filedDigest = require('../test-support/boss-digest.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 // Fixed commit dates: two fixture repos built the same way get the same shas, so dedupe keys compare across floors.
@@ -154,8 +155,7 @@ async function floor(t, opts = {}) {
   f.rebaseSignal = async () => f.workerText() + '\n' + f.bossText() + '\n' + String((f.card() || {}).notes) + '\n' + (await f.logs()).map((r) => r.reason || '').join('\n');
   f.logs = async () => {
     await f.hive.flushWrites();
-    const file = path.join(root(), 'log.jsonl');
-    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    return logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   };
   f.unmergedMails = async () => (await f.logs()).filter((r) => r.kind === 'review-boss-exception' && r.exception === 'unmerged' && r.id === ID);
   f.heldRows = async () => (await f.logs()).filter((r) => r.kind === 'review-held-unmerged');

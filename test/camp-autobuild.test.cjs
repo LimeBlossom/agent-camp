@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync, spawnSync } = require('node:child_process');
+const { execFileSync, spawn, spawnSync } = require('node:child_process');
 // The swap tests pack real asar archives, so they need the repo's node_modules linked into this worktree.
 let asar;
 try { asar = require('@electron/asar'); } catch (e) {
@@ -80,7 +80,12 @@ const PROPOSE_SERVER = [
 ].join('\n');
 const proposeDir = f => path.join(f.installDir, 'propose-mcp');
 
+// Stands in for tools/camp-start-check.cjs (its own tests: camp-start-check.test.cjs); FIXTURE_CHECK is its exit code.
+const START_CHECK = "process.exit(Number(process.env.FIXTURE_CHECK || 0));\n";
+
 async function stageImage(f, embeddedSha, proposeServer = PROPOSE_SERVER) {
+  fs.mkdirSync(path.join(f.stage, 'tools'), { recursive: true });
+  fs.writeFileSync(path.join(f.stage, 'tools', 'camp-start-check.cjs'), START_CHECK);
   const outMain = path.join(f.stage, 'out', 'main');
   fs.mkdirSync(outMain, { recursive: true });
   fs.writeFileSync(path.join(outMain, 'campProposeMcpServer.js'), proposeServer);
@@ -356,4 +361,61 @@ test('autobuild says why it refuses a SHA that is not hex, instead of exiting si
   const res = spawnSync('bash', [buildScript, 'autobuild', f.repo, 'lime/local', f.installDir], { encoding: 'utf8' });
   assert.equal(res.status, 2);
   assert.match(res.stderr, /lime\/local/);
+});
+
+for (const [name, code] of [['fails the start check', 1], ['cannot be start-checked in time', 77]]) {
+  test('a build that ' + name + ' leaves the launcher, the builds and the propose MCP alone', async t => {
+    const f = fixture(t);
+    const tip = await advance(f, 'boss');
+    const old = ['1', '2', '3'].map(n => f.image(n.repeat(40)));
+    for (const image of old) fs.writeFileSync(image, 'older package');
+    const before = fs.readdirSync(f.builds).sort();
+    const result = swap(f, tip, await stageImage(f, tip), { FIXTURE_CHECK: String(code) });
+    assert.equal(result.status, code, result.stderr);
+    assert.equal(fs.readlinkSync(f.launcher), f.image(f.base));
+    assert.deepEqual(fs.readdirSync(f.builds).sort(), before);
+    assert.equal(fs.existsSync(proposeDir(f)), false);
+  });
+}
+
+test('clean-up keeps the running image and the last build that passed the start check', async t => {
+  const f = fixture(t);
+  const running = f.image('1'.repeat(40));
+  const lastGood = f.image('2'.repeat(40));
+  fs.copyFileSync('/bin/sleep', running);
+  fs.chmodSync(running, 0o755);
+  fs.writeFileSync(lastGood, 'last good package');
+  for (const [i, image] of [running, lastGood].entries()) fs.utimesSync(image, i + 1, i + 1);
+  fs.symlinkSync(lastGood, path.join(f.installDir, 'last-good.AppImage'));
+  const newer = ['3', '4', '5'].map(n => f.image(n.repeat(40)));
+  for (const image of newer) fs.writeFileSync(image, 'newer package');
+  const child = spawn(running, ['infinity']);
+  t.after(() => child.kill('SIGKILL'));
+  await new Promise((resolve, reject) => child.once('spawn', resolve).once('error', reject));
+  const tip = await advance(f, 'boss');
+  const result = swap(f, tip, await stageImage(f, tip));
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(fs.existsSync(running), 'removed the running image');
+  assert.ok(fs.existsSync(lastGood), 'removed the last good image');
+  assert.equal(fs.readlinkSync(path.join(f.installDir, 'last-good.AppImage')), f.image(tip));
+  assert.deepEqual(newer.map(image => fs.existsSync(image)), [false, false, true], 'unprotected images are still pruned');
+});
+
+test('a start that was not checked is retried, then mailed as a failed build, never installed', async t => {
+  const f = fixture(t);
+  const { buildQueue, events, mail } = queue(f, undefined, {
+    buildScript: async () => 'exit 77', loadPerCore: () => 0, buildTimeoutMs: 600_000
+  });
+  await buildQueue.poll(0);
+  const tip = await advance(f, 'boss');
+  await buildQueue.poll(1);
+  await buildQueue.poll(settleMs + 1);
+  assert.equal(mail.length, 0);
+  assert.equal(events.at(-1).kind, 'build-retry-scheduled');
+  assert.match(events.at(-1).tail, /not checked/);
+  await buildQueue.poll(2 * settleMs);
+  assert.equal(mail.length, 1);
+  assert.match(mail[0].subject, new RegExp('build failed at ' + tip.slice(0, 8)));
+  assert.match(mail[0].body, /not checked/);
+  assert.equal(fs.readlinkSync(f.launcher), f.image(f.base));
 });

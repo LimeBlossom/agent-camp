@@ -1,9 +1,10 @@
 import * as pty from 'node-pty';
 import { hiddenClaudeArgs } from './hiddenClaudeArgs';
+import { settingEffort } from './effortSetting';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { resolveCommand, userShellPath } from './shellEnv';
-import { inAgentScope } from './agentScope';
+import { AGENT_PRIORITY, inAgentScope } from './agentScope';
 import { expandTilde } from './fs';
 import { projectDir } from './transcript';
 import { ensureKilled } from './procKill';
@@ -114,7 +115,7 @@ export function runHiddenClaude(prompt: string, opts: HiddenClaudeOptions): Prom
     const disallowed = opts.disallowedTools ?? ['Edit', 'Write', 'NotebookEdit'];
     const addDirs = (opts.addDirs ?? []).filter((d) => d && existsSync(d));
 
-    const args = hiddenClaudeArgs({ model: opts.model, disallowedTools: disallowed, addDirs });
+    const args = hiddenClaudeArgs({ model: opts.model, disallowedTools: disallowed, addDirs, effort: settingEffort() });
 
     const bootCapMs = opts.bootCapMs ?? 7000;
     const idleMs = opts.idleMs ?? 3500;
@@ -127,7 +128,7 @@ export function runHiddenClaude(prompt: string, opts: HiddenClaudeOptions): Prom
     const winWrap = process.platform === 'win32' && !/\.(exe|com)$/i.test(exe);
     const { file: spawnFile, args: spawnArgs } = winWrap
       ? { file: process.env.ComSpec || 'cmd.exe', args: ['/c', exe, ...args] }
-      : inAgentScope(exe, args);
+      : inAgentScope(exe, args, AGENT_PRIORITY);
     let ptyProc: pty.IPty;
     try {
       ptyProc = pty.spawn(spawnFile, spawnArgs, {

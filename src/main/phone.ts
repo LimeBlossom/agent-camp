@@ -41,6 +41,7 @@ import { secretSlotBackend } from './backendKeys';
 import { sdkAgentView, sdkCardStatus, sdkRowFacts, type SdkStateSnapshot } from '../shared/sdkAgentView';
 import { currentCard, isWorking } from '../shared/agentCurrentCard';
 import { isQuestionAnswer } from '../shared/askAnswerClass';
+import { answerOpenAsks } from '../shared/taskLedger';
 import type { AgentJob, AgentJobClearResult, AgentJobKillNotice } from '../shared/agentJobsView';
 export { stripAnsi, tailLines } from './phoneTranscript';
 
@@ -583,7 +584,7 @@ async function answer(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean; er
   if (open.secret !== undefined) return { ok: false, error: 'Camp updated: reload this page to answer', reload: true };
   // A question is not an answer (card 656): the ask stays open and the router mails it to the Boss.
   if (!isQuestionAnswer(open, text)) {
-    const qa = (task.humanQA ?? []).map((e) => (e === open ? { ...e, a: text, answeredAt: new Date().toISOString() } : e));
+    const qa = answerOpenAsks(task.humanQA ?? [], open, { a: text, answeredAt: new Date().toISOString() }, true);
     if (!deps.patchTask(task.id, { humanQA: qa })) return { ok: false, error: 'task changed; refresh' };
   }
   if (deps.routeAnswer) deps.routeAnswer(task.id, open.q, text);
@@ -606,7 +607,7 @@ async function saveSecret(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean
   let stored: { ok: boolean };
   try { stored = deps.saveBackendKey(backend, value); } catch { stored = { ok: false }; }
   if (!stored.ok) return { ok: false, error: 'could not save the key' };
-  const qa = (task.humanQA ?? []).map((e) => (e === open ? { ...e, a: SECRET_SAVED, answeredAt: new Date().toISOString() } : e));
+  const qa = answerOpenAsks(task.humanQA ?? [], open, { a: SECRET_SAVED, answeredAt: new Date().toISOString() }, true);
   if (!deps.patchTask(task.id, { humanQA: qa })) return { ok: false, error: 'key saved, but the card changed; refresh' };
   if (deps.routeAnswer) deps.routeAnswer(task.id, open.q, SECRET_SAVED);
   else deps.sendToGod(`HUMAN ANSWER on task "${task.title ?? task.id}"`, humanAnswerBody(task, open.q, SECRET_SAVED));

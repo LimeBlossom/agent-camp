@@ -6,18 +6,18 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { inBackgroundPriority } from './agentScope';
-import { CAMP_EFFORT } from '../shared/effort';
+import { DEFAULT_EFFORT, type EffortLevel } from '../shared/effort';
 import { isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { TextDecoder } from 'node:util';
 
 /** The `-c` overrides of the inspection app-server; effort is Camp's, never the user's global Codex setting. */
-export function codexInspectionConfig(modelCatalog: string): string[] {
+export function codexInspectionConfig(modelCatalog: string, effort: EffortLevel = DEFAULT_EFFORT): string[] {
   return [
     'web_search="disabled"', 'project_doc_max_bytes=0', 'agents.enabled=false', 'approval_policy="never"',
     'cli_auth_credentials_store="file"', 'analytics.enabled=false', 'feedback.enabled=false',
     'mcp_servers={}', 'tools.experimental_request_user_input.enabled=false',
-    `model_reasoning_effort=${JSON.stringify(CAMP_EFFORT)}`,
+    `model_reasoning_effort=${JSON.stringify(effort)}`,
     `model_catalog_json=${JSON.stringify(modelCatalog)}`,
     ...DISABLED_FEATURES.map((name) => `features.${name}=false`)
   ];
@@ -113,7 +113,7 @@ const inspectionTools = [
 ];
 
 export async function runCodexInspection(
-  command: string, task: string, model: string, workspace: string, home: string | undefined
+  command: string, task: string, model: string, workspace: string, home: string | undefined, effort?: EffortLevel
 ): Promise<string | undefined> {
   if (!CODEX_INSPECTION_MODELS.includes(model) || !codexInspectionReady(command, home)) return;
   const auth = personalLogin(home);
@@ -142,7 +142,7 @@ export async function runCodexInspection(
       experimental_supported_tools: [], supports_search_tool: false
     }] }), { mode: 0o600, flag: 'wx' });
     writeFileSync(join(codexHome, 'auth.json'), auth, { mode: 0o600, flag: 'wx' });
-    const config = codexInspectionConfig(modelCatalog);
+    const config = codexInspectionConfig(modelCatalog, effort);
     const args = ['app-server', '--stdio', '--strict-config', ...config.flatMap((value) => ['-c', value])];
     const root = openSync(realpathSync(workspace), readFlags | constants.O_DIRECTORY);
     try {

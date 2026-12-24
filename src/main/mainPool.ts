@@ -6,6 +6,7 @@ import { launchAppImageAfterExit } from './campAppImageLaunch';
 import { relaunchCamp } from './campRelaunch';
 import { readCampBuildSha, type CampRestartRequest, type RestartResult, weeklyModelCheckPaths, CampRestartController } from './campRestart';
 import { type RestartPendingKind, type FloorWork, type FloorLive, withRunningSdkWakes, floorWork, type RestartPendingState, restartPendingRefusal, holdsDormantWake } from './restartPending';
+import type { CampWrapUp } from '../shared/campWrapUp';
 import { beginCampActivity } from './campActivity';
 import { sdkCreditQuotaBlocked } from './creditsLedger';
 import { projectEntry } from './projects';
@@ -16,9 +17,14 @@ import { existsSync, readdirSync, statSync, rmSync, readFileSync } from 'node:fs
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { pickAgentEntry } from './tierPick';
-import { parseModelTiers } from '../shared/modelTiers';
+import { poolIdleReport } from './poolIdleReasons';
+import { EMPTY_IDLE_REPORT, type IdleReason, type PoolIdleReport } from '../shared/poolIdle';
+import { agySignedOut } from './agyQuota';
+import type { PoolCard } from '../shared/poolCard';
+import type { ExhaustionMap } from './providerLimits';
+import { parseModelTiers, HARD_MODEL_WAIT, CARD_ENGINE_WAIT } from '../shared/modelTiers';
 import { isLocalOnlyAgent } from './localEngine';
-import { getEngineThresholds, engineFor } from './engineChoice';
+import { getEngineThresholds, engineFor, type EngineId } from './engineChoice';
 import { entryLabel } from '../shared/modelBalance';
 import { parseModelEntry } from '../shared/modelEntry';
 import { wakeModeBatch } from './wakeModeBatch';
@@ -41,12 +47,12 @@ import type { AgentProvider } from '../shared/agentProvider';
 import { stalledAgents } from './standupGate';
 import { MERGE_ONLY_REFUSAL, mergeOnlyHolds, mergeOnlyHoldsWake } from '../shared/mergeOnly';
 import { publishMergeOnly, readMergeOnly, syncMergeOnlyFile } from './mergeOnly';
-import { PoolStallWatch, PoolStallMail, StartInFlightWatch, type PoolState, workerOnlyWaitsOnLime, planPoolClaim, settlePoolPass } from './poolAssignment';
+import { PoolStallWatch, PoolStallMail, StartInFlightWatch, type PoolState, type PoolWorker, workerOnlyWaitsOnLime, planPoolClaim, settlePoolPass } from './poolAssignment';
 import { oneRunPerTurn } from './poolPassScheduler';
 import { workerNeeds } from '../shared/cardNeeds';
 import { enrollmentFor, notInPool } from './poolEnroll';
 import { poolOwnerBlocker } from '../shared/poolOwnerSettled';
-import { liveSessionOwners, otherLiveSession, poolWakeRefusal, PoolWakeRetry, releasableClaimCards, poolClaimReleasePatch, poolWorkerOnHold } from './poolWakeRetry';
+import { liveSessionOwners, otherLiveSession, poolWakeRefusal, PoolWakeRetry, releasableClaimCards, poolClaimReleasePatch, poolWorkerHoldWhy } from './poolWakeRetry';
 import { queuedPoolCard } from '../shared/poolCard';
 import { isOpenAsk } from '../shared/taskLedger';
 import { claudePacerVerdict } from '../shared/claudePacer';
@@ -56,12 +62,12 @@ import { breaker, control, hive, hookServer, pendingInstallRelaunch, ptyManager,
 import { allowQuit, allWindows, clearMissionTimers, integrationBroker, memory, persist, reflector, setAllowQuit, syncMissions, teardownPty } from './mainPty';
 import { clearContextTimers, crashTracker, liveWebContents, ptyForAgent, slackReplyScriptPath, syncContextTriggers } from './mainBeats';
 import { lastSlackUrl, slackServer, startSlackServer, stopSlackServer, stopWebhookDoneObserver } from './mainSlack';
-import { type AgentSpawnOptions, jailRefusals } from './mainSpawn';
+import { type AgentSpawnOptions, creditsOnlyEntry, jailRefusals } from './mainSpawn';
 import { engineWindows, exhaustedEngines, explicitWakeDispatches, forCardOf, liveSessionCard, nextOpenCard, sanitizeContextRule } from './mainIpc';
 import { createShutdownGate } from './shutdownGate';
 import { cutSuiteLanes } from './suiteLaneRuns';
-import { agentAtRest, campInstallDir, campMaintenanceBlockers, campShutdown, cancelCampShutdown, closingTime, mailCampBoss, setCampShutdown, startCampRestartWatchdog, teardownAndQuit } from './mainStall';
-import { agentRestarter, agentWalk, candidateFor, checkpointRestarts, engineReadings, exclusionFor, limitHeld, limitRosterAgents, limitWaits, liveSessions, pendingSwitches, quotaBlockedFor, readTailText, switchAgentView } from './mainEngine';
+import { agentAtRest, campInstallDir, campMaintenanceBlockers, campShutdown, campWrapUp, cancelCampShutdown, closingTime, mailCampBoss, setCampShutdown, startCampRestartWatchdog, teardownAndQuit } from './mainStall';
+import { agentRestarter, agentWalk, candidateFor, checkpointRestarts, engineReadings, exclusionFor, limitHeld, limitRosterAgents, limitWaits, liveSessions, pendingSwitches, quotaBlockedFor, readTailText, sdkCardEngineWait, switchAgentView } from './mainEngine';
 import { liveModelOf, writeHandoff } from './mainLimits';
 import { agentOffNow, agentSdkScheduler, creditsLedger, isAgentSdkAgent, unityBroker } from './mainBrokers';
 import { stopEphemeralWorkerWatcher } from './mainServices';
@@ -125,6 +131,7 @@ export function installPool(): void {
   });
 
   ipcMain.handle('hive:restartPending', () => restartPending.state());
+  ipcMain.handle('hive:campWrapUp', () => campWrapUp.state());
   ipcMain.handle('hive:mergeOnly', () => mergeOnlyOn());
   ipcMain.handle('hive:setMergeOnly', (_evt, on: unknown): { ok: boolean; on: boolean } => {
     if (typeof on !== 'boolean') return { ok: false, on: mergeOnlyOn() };
@@ -259,7 +266,8 @@ export function installPool(): void {
       const wrapUpLabel = campShutdown?.label;
       cancelCampShutdown();
       if (wrapUpLabel) mailCampBoss(`Camp ${wrapUpLabel} cancelled`, 'The operator cancelled wrap-up.');
-      restartPending.cancel('lime', 'wrap-up cancelled');
+      // Cancelling a restart leaves a shutdown still waiting for idle: it has its own Cancel button.
+      if (wrapUpLabel !== 'restart' || restartPending.state()?.firedAt) restartPending.cancel('lime', 'wrap-up cancelled');
     }
   });
   poolStallWatch = new PoolStallWatch();
@@ -357,6 +365,7 @@ export function installPool(): void {
   });
   ipcMain.handle('hive:wakeMode', (_evt, id: unknown) => (typeof id === 'string' ? wakeModeFor(id) : 'normal'));
   // One batched read per renderer tick (card 1896): the nudge loop and the dormant wakes ask once, not once per agent.
+  ipcMain.handle('hive:poolIdle', (): PoolIdleReport => poolIdle);
   ipcMain.handle('hive:wakeModes', (_evt, ids: unknown) => wakeModeBatch(ids, (id) => wakeModeFor(id)));
 
   /** The renderer could not start a worker a wake request named: refile it under .failed/ with
@@ -883,6 +892,12 @@ export function checkRestartPending(): void {
   }, RESTART_PENDING_CHECK_MS);
 }
 
+export function sendCampWrapUp(state: CampWrapUp | null): void {
+  for (const w of allWindows) {
+    try { if (!w.isDestroyed()) w.webContents.send('hive:campWrapUp', state); } catch { /* window closing */ }
+  }
+}
+
 export function sendRestartPending(state: RestartPendingState | null): void {
   for (const w of allWindows) {
     try { if (!w.isDestroyed()) w.webContents.send('hive:restartPending', state); } catch { /* window closing */ }
@@ -1038,12 +1053,49 @@ export function syncProjectFocus(): void {
 /** Last pacer state runPoolPass logged, so the log gets one row per change rather than one per pass. */
 let claudePacerHeld = false;
 
+let poolIdle: PoolIdleReport = EMPTY_IDLE_REPORT;
+
+/** Sends the window the idle reasons when they change. */
+function sendPoolIdle(report: PoolIdleReport): void {
+  if (JSON.stringify(report) === JSON.stringify(poolIdle)) return;
+  poolIdle = report;
+  try { liveWebContents()?.send('hive:poolIdle', report); } catch { /* window torn down */ }
+}
+
+/** Side work: a failure here is logged and never stops the pool pass. */
+function publishPoolIdle(cards: readonly HiveTask[], state: PoolState, skipped: Record<string, 'pinned' | 'keptRunning'>, claimed?: string): void {
+  try {
+    sendPoolIdle(poolIdleReport(cards, state, { skipped, claimed }));
+  } catch (e) {
+    console.error('[pool] idle reasons failed:', e);
+  }
+}
+
+/** An exhausted engine as a reason; a placeholder reset (awaiting restoration) shows no time. */
+function spentReason(engine: EngineId, exhaustion: ExhaustionMap, now: number): IdleReason {
+  const untilMs = exhaustion[engine]?.untilMs;
+  return { code: 'quota', provider: engine, ...(untilMs !== undefined && untilMs - now > 60_000 ? { untilMs } : {}) };
+}
+
+/** What limitHeld means for this worker: a model wait, a usage limit, or Camp switching its model. */
+function poolQuotaReason(id: string): IdleReason {
+  const wait = limitWaits.snapshot()[id];
+  if (!wait) return { code: 'switching' };
+  if (wait.reason === HARD_MODEL_WAIT) return { code: 'hardWait' };
+  if (wait.reason === CARD_ENGINE_WAIT) return { code: 'cardWait' };
+  if (wait.provider === 'antigravity' && agySignedOut()) return { code: 'agySignedOut' };
+  if (wait.provider === 'unknown') return { code: 'limit' };
+  const untilMs = wait.resetAtMs;
+  return { code: 'quota', provider: wait.provider, ...(untilMs !== undefined && untilMs > Date.now() ? { untilMs } : {}) };
+}
+
 export function runPoolPass(): void {
   const root = hive.root();
   const cfg = readConfig();
   const settings = cfg.poolAssignment;
   if (!root) {
     poolStallWatch.reset();
+    sendPoolIdle(EMPTY_IDLE_REPORT);
     return;
   }
   const reg0 = hive.registry();
@@ -1061,10 +1113,6 @@ export function runPoolPass(): void {
   void hive.settleStalePassedReviews().catch((e) => console.error('[pool] settling passed reviews failed:', e));
   const cards = tasksOf(hive.tasks()) as HiveTask[];
   const queued = cards.filter((card) => card.status === 'todo' && queuedPoolCard(card));
-  if (!queued.length) {
-    poolStallWatch.reset();
-    return;
-  }
   const reg = hive.registry();
   poolWakeRetry.prune((id) => !!reg.agents[id] && !reg.agents[id].archived);
   const rosterSnapshot = roster.read();
@@ -1087,6 +1135,7 @@ export function runPoolPass(): void {
     claudePacerHeld = pacer.hold;
     hive.appendLog({ kind: 'claude-pacer', hold: pacer.hold, ...(weekly ? { percent: weekly.percent } : {}), ...(pacer.allowedPercent !== undefined ? { allowedPercent: Math.round(pacer.allowedPercent) } : {}), ...(pacer.reason ? { reason: pacer.reason } : {}) });
   }
+  const skipped: Record<string, 'pinned' | 'keptRunning'> = {};
   const state: PoolState = {
     focus: readProjectFocus(root),
     closingTime: allowQuit || closingTime.isActive(),
@@ -1105,9 +1154,10 @@ export function runPoolPass(): void {
       const view = restorable.get(id) ?? liveViews.get(id);
       // An SDK worker has no PTY roster row: the SDK scheduler wakes it from its todo cards.
       const sdk = isAgentSdkAgent(id);
-      if (!agent || agent.archived || agent.isGod || id === reg.godId || agent.isAssistant || view?.pinned ||
-          keepRunning.has(id) || (!sdk && !view) || !Array.isArray(access?.kinds) ||
-          !Array.isArray(access?.projects)) return [];
+      if (!agent || agent.archived || agent.isGod || id === reg.godId || agent.isAssistant ||
+          !Array.isArray(access?.kinds) || !Array.isArray(access?.projects)) return [];
+      if (view?.pinned || keepRunning.has(id)) { skipped[id] = view?.pinned ? 'pinned' : 'keptRunning'; return []; }
+      if (!sdk && !view) return [];
       const controlState = control.snapshot(id);
       const pendingWake = existsSync(join(root, 'wake-requests', `${id}.json`));
       const sdkRunning = sdk && agentSdkScheduler.isRunning(id);
@@ -1117,6 +1167,11 @@ export function runPoolPass(): void {
       const startPending = poolStartWatch.observe(id, pendingWake || spawns.active().includes(id) || toolCalls.active().includes(id) ||
         pendingInstallRelaunch.has(id) || pendingCardCloses.has(id) || Date.now() < dispatchedUntil, now);
       const transitionInFlight = startPending || limitHeld(id);
+      const holdWhy = sdkReserveHeld ? 'reserve' as const : poolWorkerHoldWhy({
+        agentOnHold: !!agent.onHold, paused: controlState.paused, halted: controlState.halted,
+        autoDeliveryPaused: controlState.autoDeliveryPaused, breakerLevel: breaker.levelFor(id),
+        wakeMode: wakeModeFor(id), held: poolWakeRetry.isHeld(id)
+      });
       return [{
         id, role: agent.role, kinds: access.kinds, projects: access.projects,
         needs: workerNeeds(access.needs).needs,
@@ -1124,42 +1179,62 @@ export function runPoolPass(): void {
         live: sdk ? sdkRunning : rosterLive.has(id),
         idle: idleLive,
         startInFlight: idleLive ? transitionInFlight : (startPending || otherLiveSession(id, '', ptyToAgent, livePtyIds()) || liveSessions.has(id) || limitHeld(id) || sdkRunning),
+        // A mid-tool-call worker is working, not starting.
+        startPending: startPending && !toolCalls.active().includes(id),
         wakingMail: hive.inbox(id).some(mailWakesAgent),
-        onHold: sdkReserveHeld || poolWorkerOnHold({
-          agentOnHold: !!agent.onHold, paused: controlState.paused, halted: controlState.halted,
-          autoDeliveryPaused: controlState.autoDeliveryPaused, breakerLevel: breaker.levelFor(id),
-          wakeMode: wakeModeFor(id), held: poolWakeRetry.isHeld(id)
-        }),
-        quotaHeld: limitHeld(id)
+        onHold: holdWhy !== null,
+        holdWhy: holdWhy ?? undefined,
+        quotaHeld: limitHeld(id),
+        quota: limitHeld(id) ? poolQuotaReason(id) : undefined
       }];
     }),
-    canLaunch: (worker, card) => {
-      if (!projectEntry(root, String(card.project)).ok || jailRefusals.held(worker.id, card.id) ||
-          hive.cloneRefusalHeld(worker.id, card.id)) return false;
-      // The SDK scheduler holds its own gates (closing, limits, pause) and picks its model per wake.
-      if (isAgentSdkAgent(worker.id)) return true;
-      const view = restorable.get(worker.id) ?? liveViews.get(worker.id);
-      if (!view) return false;
-      const walk = agentWalk(view, now, true, currentStep(card));
-      if (isLocalOnlyAgent(cfg, worker.id)) {
-        return false;
-      }
-      const cardEng = typeof card.engine === 'string' && card.engine.trim() ? parseModelEntry(card.engine) : null;
-      const why = exclusionFor(worker.id, false);
-      const pick = pickAgentEntry({
-        walk, readings, nowMs: now, thresholds, pin: view.pin,
-        cardEngine: cardEng?.ok ? cardEng.entry : null,
-        candidateOf: (entry) => {
-          const candidate = candidateFor(entry, worker.id);
-          return { ...candidate, blocked: candidate.blocked || isExhausted(exhaustion, candidate.engine, now) ||
-            !!why(entry) || (pacer.hold && candidate.engine === 'claude') };
-        }
-      });
-      return !!pick.entry && !pick.quotaBlocked && !isExhausted(exhaustion, engineFor(pick.entry.provider, pick.entry.model), now);
-    }
+    canLaunch: (worker, card) => launchRefusal(worker, card) === null,
+    launchRefusal: (worker, card) => launchRefusal(worker, card)
   };
+  const launchRefusal = (worker: PoolWorker, card: PoolCard): IdleReason | null => {
+    if (!projectEntry(root, String(card.project)).ok) return { code: 'projectBroken', project: String(card.project) };
+    if (jailRefusals.held(worker.id, card.id) || hive.cloneRefusalHeld(worker.id, card.id)) return { code: 'cardRefused' };
+    // A credits-only agent runs its anchor whatever engine a card names, as in the picker.
+    const cardEng = !creditsOnlyEntry(worker.id) && typeof card.engine === 'string' && card.engine.trim() ? parseModelEntry(card.engine) : null;
+    // The SDK scheduler holds its own gates (closing, limits, pause) and picks its model per wake.
+    // It runs Claude only, so a card set to another provider is not its to claim; one set to Claude waits while that engine is out.
+    if (isAgentSdkAgent(worker.id)) {
+      if (!cardEng?.ok) return null;
+      if (cardEng.entry.provider !== 'claude') return { code: 'otherEngine' };
+      return sdkCardEngineWait(worker.id, card, now, exhaustion) ? spentReason('claude', exhaustion, now) : null;
+    }
+    const view = restorable.get(worker.id) ?? liveViews.get(worker.id);
+    if (!view) return { code: 'noModel' };
+    const walk = agentWalk(view, now, true, currentStep(card));
+    if (isLocalOnlyAgent(cfg, worker.id)) {
+      return { code: 'noModel' };
+    }
+    const why = exclusionFor(worker.id, false);
+    const pick = pickAgentEntry({
+      walk, readings, nowMs: now, thresholds, pin: view.pin,
+      cardEngine: cardEng?.ok ? cardEng.entry : null,
+      cardEngineRefusal: cardEng?.ok ? why(cardEng.entry) ?? undefined : undefined,
+      candidateOf: (entry) => {
+        const candidate = candidateFor(entry, worker.id);
+        return { ...candidate, blocked: candidate.blocked || isExhausted(exhaustion, candidate.engine, now) ||
+          !!why(entry) || (pacer.hold && candidate.engine === 'claude') };
+      }
+    });
+    if (pick.entry && !pick.quotaBlocked && !isExhausted(exhaustion, engineFor(pick.entry.provider, pick.entry.model), now)) return null;
+    const tried = [...(cardEng?.ok ? [cardEng.entry] : []), ...walk.walk.map((w) => w.entry)].map((e) => engineFor(e.provider, e.model));
+    if (tried.some((e) => e?.startsWith('agy')) && agySignedOut()) return { code: 'agySignedOut' };
+    const out = tried.flatMap((e) => (e && isExhausted(exhaustion, e, now) ? [e] : []))
+      .sort((x, y) => exhaustion[x]!.untilMs - exhaustion[y]!.untilMs)[0];
+    if (out) return spentReason(out, exhaustion, now);
+    return { code: pacer.hold && tried.includes('claude') ? 'pacer' : 'noModel' };
+  };
+  if (!queued.length) {
+    poolStallWatch.reset();
+    publishPoolIdle(cards, state, skipped);
+    return;
+  }
   const proposal = planPoolClaim(cards, state);
-  settlePoolPass({
+  const claimed = settlePoolPass({
     cards, state, proposal, queuedCount: queued.length, now, watch: poolStallWatch, stallMail: poolStallMail,
     mailBoss: (subject, body) => mailCampBoss(subject, body, { bossKind: 'pool-stalled' }),
     claim: (card, assignee, st) => hive.claimPoolTask(card, assignee, st),
@@ -1168,6 +1243,7 @@ export function runPoolPass(): void {
     warn: (m) => console.warn(m),
     noteTasksChanged
   });
+  publishPoolIdle(cards, state, skipped, claimed ? proposal?.assignee : undefined);
 }
 // Context the agent's live session has re-read over the last 7 days, for the
 // card gauge's tooltip. Same transcript path as hive:agentContext.

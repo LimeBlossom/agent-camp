@@ -21,7 +21,7 @@ export const MAX_HOOK_FRAME_BYTES = 256 * 1024;
 export const HOOK_PAYLOAD_FIELDS = [
   'hook_event_name', 'agent_id', 'provider', 'helper_mode', 'reset_at_ms', 'session_id',
   'pool_launch_id', 'transcript_path', 'last_assistant_message', 'context_window', 'rate_limits',
-  'cwd', 'tool_name', 'tool_input', 'tool_response', 'tool_use_id', 'scratchpad_dir',
+  'cwd', 'tool_name', 'tool_input', 'tool_response', 'error', 'tool_use_id', 'scratchpad_dir',
   'stop_hook_active', 'prompt', 'source', 'notification_type', 'message', 'model', 'input',
   'output', 'cache_read', 'cache_creation', 'truncated', 'saved_output'
 ] as const;

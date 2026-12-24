@@ -8,7 +8,7 @@ import { KillLedger, type KillRecord, type KillWhy } from './killLedger';
 import { expandTilde } from './fs';
 import { buildPtyEnv } from './ptyEnv';
 import { captureFromLoginShell, isSafeCommandName, userShellPath } from './shellEnv';
-import { inAgentScope } from './agentScope';
+import { AGENT_PRIORITY, inAgentScope } from './agentScope';
 import { withJail, type JailPlan } from './agentJail';
 
 /** APPEND the hive's bundled-node dir (`<HIVE_ROOT>/bin/runtime`, which holds a
@@ -714,7 +714,7 @@ export class PtyManager {
       if (opts.jail && !Array.isArray(spawnArgs)) return { ok: false, error: 'the agent sandbox cannot wrap a cmd.exe spawn' };
       if (Array.isArray(spawnArgs)) {
         ({ file, args: spawnArgs } = withJail(file, spawnArgs, opts.jail));
-        ({ file, args: spawnArgs } = inAgentScope(file, spawnArgs));
+        ({ file, args: spawnArgs } = inAgentScope(file, spawnArgs, AGENT_PRIORITY));
       }
       const proc = pty.spawn(file, spawnArgs, {
         name: 'xterm-256color',
@@ -849,6 +849,11 @@ export class PtyManager {
     } catch (e) {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
+  }
+
+  /** Identity of the live session on this id: a new object for each spawn, since kill() + spawn() reuses the id. */
+  sessionRef(id: string): object | undefined {
+    return this.sessions.get(id)?.proc;
   }
 
   list(): Array<{ id: string; cwd: string; command: string; pid: number; lastOutputAt: number; hasOutput: boolean }> {

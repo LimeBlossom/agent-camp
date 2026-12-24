@@ -11,12 +11,15 @@ import { isAbsolute } from 'node:path';
 import { createInterface } from 'node:readline';
 import { getHelperMcpTools, handleHelperMcpCall, HELPER_REASON_CODES, type HelperMode, type HelperPlan, type HelperRun } from './claudeHelper';
 import { runCodexInspection } from './codexHelperInspection';
+import { isEffortLevel } from '../shared/effort';
 import { localSpawnEnv } from './localEngine';
 import { SHORT_CACHE_ENV } from '../shared/claudeCacheEnv';
 
 const PROTOCOL_VERSION = '2024-11-05';
 const HOOK_TIMEOUT_MS = 5_000;
 const MAX_RESPONSE_BYTES = 16 * 1024;
+/** The CLI's error is near the end of its stderr, above a crash's stack and property dump; the rest is not kept. */
+const STDERR_TAIL_CHARS = 16_000;
 const sock = process.env.CAMP_HOOK_SOCK ?? process.env.HIVE_SOCK;
 const agentId = process.env.AGENT_ID;
 
@@ -35,9 +38,10 @@ const run: HelperRun = (argv, cwd) => new Promise((resolve, reject) => {
   const child = spawn(argv.command, argv.args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '';
   child.stdout.on('data', (d) => { stdout += String(d); });
-  child.stderr.resume();
+  let stderr = '';
+  child.stderr.on('data', (d) => { stderr = (stderr + String(d)).slice(-STDERR_TAIL_CHARS); });
   child.on('error', reject);
-  child.on('close', (code) => resolve({ code, stdout }));
+  child.on('close', (code) => resolve({ code, stdout, stderr }));
 });
 
 function campRequest(event: string, fields: Record<string, unknown> = {}): Promise<unknown> {
@@ -79,7 +83,8 @@ async function resolvePlan(mode: HelperMode): Promise<HelperPlan> {
     reasonCodes: Array.isArray(plan.reasonCodes)
       ? plan.reasonCodes.filter((code): code is NonNullable<HelperPlan['reasonCodes']>[number] => HELPER_REASON_CODES.includes(code as typeof HELPER_REASON_CODES[number])).slice(0, 8)
       : undefined,
-    codexCommand: typeof plan.codexCommand === 'string' && isAbsolute(plan.codexCommand) ? plan.codexCommand : undefined
+    codexCommand: typeof plan.codexCommand === 'string' && isAbsolute(plan.codexCommand) ? plan.codexCommand : undefined,
+    effort: isEffortLevel(plan.effort) ? plan.effort : undefined
   };
 }
 
@@ -101,8 +106,8 @@ async function handle(req: Rpc): Promise<void> {
       const args = (params?.arguments && typeof params.arguments === 'object' ? params.arguments : {}) as Record<string, unknown>;
       send({ id, result: await handleHelperMcpCall(name, args, {
         run, cwd: process.cwd(), resolvePlan, agentDir: process.env.AGENT_DIR || undefined,
-        inspectWithCodex: async (task, model, codexCommand) => codexCommand
-          ? runCodexInspection(codexCommand, task, model, process.cwd(), process.env.CODEX_HOME)
+        inspectWithCodex: async (task, model, codexCommand, effort) => codexCommand
+          ? runCodexInspection(codexCommand, task, model, process.cwd(), process.env.CODEX_HOME, effort)
           : undefined,
         onUsage: async (usage) => { await campRequest('HelperUsage', { model: usage.model, input: usage.input, output: usage.output, cache_read: usage.cacheRead, cache_creation: usage.cacheCreation });  },
         onRefusal: async ({ provider, model, local }, message, resetAtMs) => {

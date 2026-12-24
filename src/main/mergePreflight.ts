@@ -1,15 +1,17 @@
 import { spawn, spawnSync, type SpawnSyncOptions } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { MergeEvalHost } from './mergeEvalHost';
+import { BROKER_CLAIM_WAIT_MS, brokerQueueWait } from './brokerQueueWait';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { inBackgroundPriority } from './agentScope';
+import { inBuildPriority } from './agentScope';
 import { campTempDir } from './campTempDir';
 import { openSuiteTmp, leakDetail, realLeakNote } from './suiteTmp';
 import { cleanGitEnv, gitTextEnv, STRIPPED_GIT_ENV_VARS, suiteNode } from './suiteNode';
 import { acquireWorktreeDepsSync } from './worktreeDeps';
 import { execGit } from './asyncGitReads';
+import { MOUNT_LIMIT_PREFIX } from './unityAssetMounts';
 import { runThroughWorktreeRace } from './gitWorktreeRace';
 import { suiteIncompleteReason, TODO_DIRECTIVE } from './suiteCompletion';
 
@@ -79,6 +81,12 @@ const AI_CO_AUTHOR = /^\s*co-authored-by:.*\b(?:claude|anthropic)\b/i;
 /** The AI co-author trailer lines in one commit message, trimmed. */
 export function aiCoAuthorTrailers(message: string): string[] {
   return message.split('\n').filter((l) => AI_CO_AUTHOR.test(l)).map((l) => l.trim());
+}
+
+/** The message with its AI co-author lines dropped (the gate's own rule), and blank lines left at either end; a message without one is returned as it was. */
+export function stripAiCoAuthor(message: string): string {
+  if (!aiCoAuthorTrailers(message).length) return message;
+  return message.split('\n').filter((l) => !AI_CO_AUTHOR.test(l)).join('\n').trim();
 }
 
 export type GitRun = (cwd: string, args: string[]) => { status: number | null; stdout: string; stderr: string };
@@ -151,6 +159,8 @@ export function summarizeTap(tap: string): { tests?: number; pass?: number; fail
 
 export const NODE_SUITE_MAX_TIMEOUT_SEC = 3600;
 const TAP_READ_CAP = 32 * 1024 * 1024;
+/** The longest delay a Node timer holds; a longer one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 /** A finite positive timeout, else the default; never above the cap. */
 export function boundedSuiteTimeoutSec(v: unknown): number {
@@ -171,17 +181,18 @@ function readTap(file: string): string {
   } finally { fs.closeSync(fd); }
 }
 
-/** Runs inside the live supervisor process. The supervisor is the leader of its own process group (the caller
+/** Runs one command inside the live supervisor process: the node suite and a testCommand both go through it. The supervisor is the leader of its own process group (the caller
  *  starts it with setsid) and stays alive until it has killed that group, so the group id it signals always
  *  belongs to it: the numeric id is never used after its leader is gone. It enforces the timeout itself and
  *  records the outcome in a status file the caller reads. */
 const SUPERVISOR_SOURCE = `'use strict';
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
-const [, , timeoutMs, cwd, tapFile, statusFile, ...files] = process.argv;
-const out = fs.openSync(tapFile, 'wx', 0o600);
+const [, , timeoutMs, cwd, outFile, statusFile, file, ...args] = process.argv;
+const out = fs.openSync(outFile, 'wx', 0o600);
 const env = { ...process.env };
 delete env.NODE_TEST_CONTEXT;
+delete env.ELECTRON_RUN_AS_NODE;
 for (const k of ${JSON.stringify(STRIPPED_GIT_ENV_VARS)}) delete env[k];
 let timedOut = false;
 // Containment if this supervisor is killed without cleaning up: a watchdog in the same group holds the read end of
@@ -190,9 +201,7 @@ let timedOut = false;
 const dog = spawn(process.execPath, ['-e', "process.stdin.resume(); process.stdin.on('end', () => { try { process.kill(-Number(process.argv[1]), 'SIGKILL'); } catch {} process.exit(0); });", String(process.pid)], { stdio: ['pipe', 'ignore', 'ignore'] });
 dog.unref(); dog.stdin.unref();
 dog.on('error', () => {});
-const preload = process.env.CAMP_SUITE_REQUIRE ? ['--require', process.env.CAMP_SUITE_REQUIRE] : [];
-delete env.CAMP_SUITE_REQUIRE;
-const child = spawn(process.execPath, [...preload, '--test', '--test-reporter=tap', ...files], { cwd, env, stdio: ['ignore', out, out] });
+const child = spawn(file, args, { cwd, env, stdio: ['ignore', out, out] });
 const finish = (status, signal) => {
   try { fs.writeFileSync(statusFile, JSON.stringify({ status, signal, timedOut }), { mode: 0o600 }); } catch {}
   // Last act: kill everything left in this process group, then the supervisor itself.
@@ -237,6 +246,51 @@ export function selectSuiteFiles(worktree: string, selected: readonly string[]):
   return { files, unknown };
 }
 
+interface SupervisedRun {
+  /** The supervisor script and its arguments, to be run by a node binary. */
+  argv: [script: string, ...rest: string[]];
+  statusFile: string;
+}
+
+/** Writes the supervisor into the run's private folder, to run `command` with its output going to `outFile`. */
+function supervised(own: string, cwd: string, timeoutSec: number, outFile: string, command: readonly string[]): SupervisedRun {
+  const script = path.join(own, 'supervisor.cjs');
+  const statusFile = path.join(own, 'status.json');
+  fs.writeFileSync(script, SUPERVISOR_SOURCE, { mode: 0o600 });
+  return { argv: [script, String(Math.min(timeoutSec * 1000, MAX_TIMER_MS)), cwd, outFile, statusFile, ...command], statusFile };
+}
+
+/** Waits for the supervisor (with a backstop that stops it) and reads what it recorded; `st` is absent when it recorded nothing. */
+function runSupervisor(launch: { file: string; args: string[] }, statusFile: string, cwd: string, env: NodeJS.ProcessEnv, timeoutSec: number): {
+  run: ReturnType<typeof spawnSync>;
+  st?: { status?: number | null; signal?: string | null; timedOut?: boolean; error?: string };
+} {
+  const run = spawnSync(launch.file, launch.args,
+    { cwd, env, stdio: 'ignore', detached: true, timeout: Math.min((timeoutSec + 15) * 1000, MAX_TIMER_MS), killSignal: 'SIGKILL' } as SpawnSyncOptions); // detached works in spawnSync but is missing from its typings
+  try { return { run, st: JSON.parse(fs.readFileSync(statusFile, 'utf8')) }; } catch { return { run }; }
+}
+
+/** A shell step of preflight (the testCommand, the typecheck), run under the supervisor so that at the time limit
+ *  everything it started is stopped, its own children included; the whole output stays in a log file. `command` is the
+ *  step's sh call at build priority, `label` what the check says was run. */
+function shellCheck(name: 'tests' | 'typecheck', label: string, command: { file: string; args: string[] }, worktree: string, timeoutSec: number): PreflightCheck {
+  const failed = (detail: string): PreflightCheck => ({ name, status: 'fail', detail });
+  try {
+    const own = makeRunDir();
+    const log = path.join(own, `${name}.log`);
+    const { argv, statusFile } = supervised(own, worktree, timeoutSec, log, [command.file, ...command.args]);
+    const { run, st } = runSupervisor({ file: process.execPath, args: argv }, statusFile, worktree, { ...cleanGitEnv(), ELECTRON_RUN_AS_NODE: '1' }, timeoutSec);
+    const tail = fs.existsSync(log) ? readTap(log).trim().slice(-OUTPUT_TAIL_CHARS) : '';
+    const unfinished = (why: string): PreflightCheck => failed(`${label}: ${name} did not finish: ${why}\nLast output:\n${tail}\nFull log: ${log}`);
+    if (!st) return unfinished(`no result from the supervisor (${run.error ? run.error.message : `exit ${run.status}`})`);
+    if (st.error) return failed(`${label}: ${st.error}`);
+    if (st.timedOut) return unfinished(`timed out after ${timeoutSec}s; the command and everything in its process group was stopped`);
+    return { name, status: st.status === 0 ? 'pass' : 'fail', detail: `${label} exited ${st.status ?? st.signal}\n${tail}` };
+  } catch (e) {
+    return failed(`${label}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+}
+
 /** The standard Node suite as one bounded run under a live supervisor: stdin is /dev/null and output goes
  *  straight to a TAP file in a fresh private directory this function creates (the caller never picks the
  *  destination). The supervisor owns the process group and the timeout; this function only waits for it
@@ -271,18 +325,13 @@ function runNodeSuiteOnce(worktree: string, timeoutSecIn: unknown, fixedDirs: re
     const own = makeRunDir();
     const suiteTmp = openSuiteTmp(own, worktree, os.tmpdir(), [PREFLIGHT_RUNS_DIR]);
     tap = path.join(own, 'suite.tap');
-    const statusFile = path.join(own, 'status.json');
-    const script = path.join(own, 'supervisor.cjs');
-    fs.writeFileSync(script, SUPERVISOR_SOURCE, { mode: 0o600 });
     const env = cleanGitEnv();
     delete env.NODE_TEST_CONTEXT;
     env.TMPDIR = suiteTmp.dir;
-    if (suiteTmp.nodeArgs.length) env.CAMP_SUITE_REQUIRE = suiteTmp.nodeArgs[1];
-    const lowRun = inBackgroundPriority(node, [script, String(timeoutSec * 1000), worktree, tap, statusFile, ...files]);
-    const run = spawnSync(lowRun.file, lowRun.args,
-      { cwd: worktree, env, stdio: 'ignore', detached: true, timeout: (timeoutSec + 15) * 1000, killSignal: 'SIGKILL' } as SpawnSyncOptions); // detached works in spawnSync but is missing from its typings
-    let st: { status?: number | null; signal?: string | null; timedOut?: boolean; error?: string } | undefined;
-    try { st = JSON.parse(fs.readFileSync(statusFile, 'utf8')); } catch { /* no result */ }
+    Object.assign(env, suiteTmp.env);
+    const { argv: [script, ...rest], statusFile } = supervised(own, worktree, timeoutSec, tap, [node, ...suiteTmp.nodeArgs, '--test', '--test-reporter=tap', ...files]);
+    const lowRun = inBuildPriority(node, [script, ...rest]);
+    const { run, st } = runSupervisor(lowRun, statusFile, worktree, env, timeoutSec);
     const finished = suiteTmp.finish();
     const leak = leakDetail(finished);
     const note = realLeakNote(finished);
@@ -292,7 +341,7 @@ function runNodeSuiteOnce(worktree: string, timeoutSecIn: unknown, fixedDirs: re
     const log = `\nTAP: ${tap}`;
     if (!st) return failCheck(`node suite ended without a result from its supervisor (${run.error ? run.error.message : `exit ${run.status}`})${failedText}${log}`);
     if (st.error) return failCheck(`node suite could not run: ${st.error}${log}`);
-    if (st.timedOut) return failCheck(`node suite timed out after ${timeoutSec}s (${sum.ok} ok, ${sum.failed.length} not ok so far)${failedText}${log}`);
+    if (st.timedOut) return failCheck(`node suite timed out after ${timeoutSec}s, so the tests did not finish (${sum.ok} ok, ${sum.failed.length} not ok so far)${failedText}\nLast output:\n${readTap(tap).trim().slice(-OUTPUT_TAIL_CHARS)}${log}`);
     const incomplete = suiteIncompleteReason({
       totals: sum.tests === undefined ? undefined : { tests: sum.tests, failed: sum.fail ?? 0 },
       exitStatus: st.status ?? null,
@@ -386,14 +435,7 @@ export function releaseCompileScript(worktree: string): string | null {
 /** `npm run typecheck` in the worker's tree, with the repo's node_modules linked in as the tests get them. Runs on every
  *  preflight that finds the script, whatever testCommand says, so a merge cannot land a branch that does not compile. */
 export function typecheckChecks(repo: string, worktree: string): PreflightCheck[] {
-  return withWorktreeDeps(repo, worktree, () => {
-    const typecheckRun = inBackgroundPriority('sh', ['-c', 'npm run typecheck']);
-    const run = spawnSync(typecheckRun.file, typecheckRun.args, { cwd: worktree, env: cleanGitEnv(), encoding: 'utf8', timeout: TYPECHECK_TIMEOUT_SEC * 1000, maxBuffer: 64 * 1024 * 1024 });
-    const tail = `${run.stdout ?? ''}${run.stderr ?? ''}`.trim().slice(-OUTPUT_TAIL_CHARS);
-    return [run.error
-      ? { name: 'typecheck' as const, status: 'fail' as const, detail: `npm run typecheck: ${run.error.message}\n${tail}` }
-      : { name: 'typecheck' as const, status: run.status === 0 ? 'pass' as const : 'fail' as const, detail: `npm run typecheck exited ${run.status}\n${tail}` }];
-  });
+  return withWorktreeDeps(repo, worktree, () => [shellCheck('typecheck', 'npm run typecheck', inBuildPriority('sh', ['-c', 'npm run typecheck']), worktree, TYPECHECK_TIMEOUT_SEC)]);
 }
 
 /** `npm run typecheck` in a worktree as a child the caller does not wait on; the timeout kills its process group. */
@@ -403,7 +445,7 @@ function typecheckRunAsync(worktree: string): Promise<PreflightCheck> {
     let settled = false;
     const finish = (check: PreflightCheck): void => { if (!settled) { settled = true; resolve(check); } };
     const keep = (b: Buffer): void => { tail = (tail + b.toString('utf8')).slice(-OUTPUT_TAIL_CHARS); };
-    const run = inBackgroundPriority('sh', ['-c', 'npm run typecheck']);
+    const run = inBuildPriority('sh', ['-c', 'npm run typecheck']);
     let child: ReturnType<typeof spawn>;
     try {
       child = spawn(run.file, run.args, { cwd: worktree, env: cleanGitEnv(), stdio: ['ignore', 'pipe', 'pipe'], detached: true });
@@ -653,14 +695,7 @@ export function mergePreflight(o: PreflightOptions): PreflightResult {
     checks.push({ name: 'tests', status: 'fail', detail: 'not run: the worktree is not at the branch tip (see worktree-tip)' });
   } else if (o.testCommand) {
     const testCommand = o.testCommand;
-    checks.push(...withWorktreeDeps(o.repo, o.worktree, () => {
-      const testRun = inBackgroundPriority('sh', ['-c', testCommand]);
-      const run = spawnSync(testRun.file, testRun.args, { cwd: o.worktree, env: cleanGitEnv(), encoding: 'utf8', timeout: (o.testTimeoutSec ?? DEFAULT_TEST_TIMEOUT_SEC) * 1000, maxBuffer: 64 * 1024 * 1024 });
-      const tail = `${run.stdout ?? ''}${run.stderr ?? ''}`.trim().slice(-OUTPUT_TAIL_CHARS);
-      return [run.error
-        ? { name: 'tests', status: 'fail' as const, detail: `${testCommand}: ${run.error.message}\n${tail}` }
-        : { name: 'tests', status: run.status === 0 ? 'pass' as const : 'fail' as const, detail: `${testCommand} exited ${run.status}\n${tail}` }];
-    }));
+    checks.push(...withWorktreeDeps(o.repo, o.worktree, () => [shellCheck('tests', testCommand, inBuildPriority('sh', ['-c', testCommand]), o.worktree!, o.testTimeoutSec || DEFAULT_TEST_TIMEOUT_SEC)]));
   } else if (suite) {
     checks.push(...nodeSuiteChecks(o.repo, o.worktree, o.testTimeoutSec, o.onSuiteFlake, o.nodeSuiteFiles));
   } else {
@@ -787,6 +822,7 @@ export function releaseCompileFailDetail(reason: string, errLines: string): stri
   if (/^project .+ does not exist$/.test(reason)) {
     return `release-compile setup error (not a compile failure): ${reason}; the temporary compile project was missing when the broker ran it. Re-run merge_preflight.`;
   }
+  if (reason.startsWith(MOUNT_LIMIT_PREFIX)) return `release-compile setup error (not a compile failure): ${reason}`;
   return errLines ? `${reason}\n${errLines}` : reason;
 }
 
@@ -878,7 +914,7 @@ async function runReleaseCompileOn(o: PreflightOptions, project: string | undefi
   }, null, 2) + '\n', 'utf8');
   fs.renameSync(tmpPath, reqPath);
 
-  const deadline = Date.now() + timeoutSec * 1000 + 30_000;
+  const queueWait = brokerQueueWait(() => Date.now(), BROKER_CLAIM_WAIT_MS, timeoutSec * 1000 + 30_000);
   for (;;) {
     try {
       if (fs.existsSync(resultPath)) {
@@ -895,9 +931,12 @@ async function runReleaseCompileOn(o: PreflightOptions, project: string | undefi
         return { name: 'release-compile', status: 'fail', detail: releaseCompileFailDetail(head, errLines) };
       }
     } catch { /* retry on next poll if result.json was not ready */ }
-    if (Date.now() >= deadline) {
-      try { fs.unlinkSync(reqPath); } catch { /* already claimed */ }
-      return { name: 'release-compile', status: 'fail', detail: `ReleaseCompileCheck.Run timed out after ${timeoutSec}s waiting for Unity broker result` };
+    const { claimed, overdue } = queueWait(() => fs.existsSync(reqPath));
+    if (overdue) {
+      if (claimed) return { name: 'release-compile', status: 'fail', detail: `ReleaseCompileCheck.Run timed out after ${timeoutSec}s waiting for Unity broker result` };
+      let startedMeanwhile = false;
+      try { fs.unlinkSync(reqPath); } catch (e) { startedMeanwhile = (e as NodeJS.ErrnoException).code === 'ENOENT'; }
+      if (!startedMeanwhile) return { name: 'release-compile', status: 'fail', detail: `ReleaseCompileCheck.Run timed out: the Unity broker did not start it within ${Math.round(BROKER_CLAIM_WAIT_MS / 60_000)} min` };
     }
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }

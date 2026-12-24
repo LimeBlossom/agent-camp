@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { sessionCards, mailedCardId } = loadTs('src/shared/dormantWake.ts');
 const { currentCard, cardTagsFor } = loadTs('src/shared/agentCurrentCard.ts');
@@ -98,9 +99,7 @@ test('logCardSwitch skips pre-existing doing cards and logs a newly started card
   // Async flush: flushWritesSync skips an append already in flight, so a busy machine missed the line.
   const readSwitches = async () => {
     await hive.flushWrites();
-    const logPath = path.join(root, 'log.jsonl');
-    if (!fs.existsSync(logPath)) return [];
-    return fs.readFileSync(logPath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.kind === 'session-card-switch');
+    return logText(hive).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.kind === 'session-card-switch');
   };
   assert.equal((await readSwitches()).length, 0, 'pre-existing doing card must not log a switch');
 

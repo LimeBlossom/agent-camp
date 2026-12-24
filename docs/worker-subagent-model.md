@@ -14,3 +14,8 @@ of CLAUDE_CODE_SUBAGENT_MODEL, so Camp never guaranteed it.
 Fix: workers now launch with `CLAUDE_CODE_SUBAGENT_MODEL=sonnet` (`WORKER_SUBAGENT_MODEL`). The local engine
 still overrides it with its own model afterwards (localSpawnEnv). The cheap-model helper of card 2479 is a separate
 route and is untouched.
+
+Correction (card task-20261222153213-708): the launch env alone did not guarantee it. The `env` block of
+~/.claude/settings.json overrides the process env, so the user's value won. `withSettingsEnv`
+(src/main/launchSettingsEnv.ts) now also puts every CLAUDE_CODE_* launch value in the `--settings` env, which
+outranks both.

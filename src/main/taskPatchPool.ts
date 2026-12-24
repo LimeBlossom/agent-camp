@@ -5,6 +5,7 @@ import { isCoverageCard, type StepsCard } from '../shared/cardSteps';
 import { headOnBranch, git as approvedGit } from './approvedMerge';
 import { TEST_FIX_KIND, type RedOnBaseResult } from './redOnBase';
 import { askCostKey } from './askCost';
+import { isMergeAskText } from './limeFailedAsk';
 import { cardOwner, handedOffWait } from '../shared/settleHandoff';
 import { needsChosenWorker, poolRefusalFix, poolWorkError, type PoolCard, type WorkerNeedsLookup } from '../shared/poolCard';
 import { computeWaitingOn, planWorkerWait, workerWaitOf } from '../shared/waitingOn';
@@ -41,6 +42,25 @@ function releaseRefusal(before: Raw, oldOwner: string, bossOwned: boolean, resul
 }
 
 const POOL_GATE_FIELDS = ['assignment', 'assignee', 'status', 'reviewPassed', 'approveAction', 'netAllow', 'needs', 'supersededBy'];
+
+/** Everything the pool check reads besides the card and the edit. */
+export interface PoolEditSources {
+  knownAgentIds?: ReadonlySet<string>;
+  poolOwnerSettled?: PoolOwnerCheck;
+  bossId?: string;
+  ownerQuotaBlocked?: (id: string) => boolean;
+  agentOff?: (id: string) => boolean;
+  workerNeeds?: WorkerNeedsLookup;
+}
+
+/** The one way the plan and the write run the pool check, so they cannot be given different inputs
+ *  (card task-20261222002632-628: the write passed fewer and refused what the plan had allowed). */
+export function checkPoolEdit(before: Raw, edit: Raw, sources: PoolEditSources, bossSender: boolean): string | undefined {
+  const owner = typeof before.assignee === 'string' ? before.assignee : '';
+  // A switched-off owner runs nothing either, so it holds the card like a quota-blocked one and one patch releases a doing card (card camp-release-doing-card-from-off-agent).
+  const ownerHeld = owner !== '' && (sources.ownerQuotaBlocked?.(owner) === true || sources.agentOff?.(owner) === true);
+  return normalizePoolEdit(before, edit, sources.knownAgentIds, sources.poolOwnerSettled, sources.bossId, bossSender, ownerHeld, sources.workerNeeds);
+}
 
 export function normalizePoolEdit(before: Raw, edit: Raw, known?: ReadonlySet<string>, settled?: PoolOwnerCheck, bossId?: string, bossSender = false, ownerHeld = false, workerNeeds?: WorkerNeedsLookup): string | undefined {
   if (edit.assignment !== undefined && edit.assignment !== 'pool' && edit.assignment !== 'manual') return 'assignment must be pool or manual';
@@ -124,15 +144,19 @@ const SENT_BACK_NOTE = 'Retired: the head this ask was about was sent back, so a
 const LEGACY_WAIT_TAG = 'review wait:';
 
 /** Asks the harness wrote about a head (merge, review wait) carry a costKey marker; Lime's and the Boss's own asks never do. */
-export function isHarnessHeadAsk(q: unknown, cardId: unknown): boolean {
-  return typeof q === 'string' && (askCostKey(q) !== undefined || q.startsWith(`${String(cardId)} ${LEGACY_WAIT_TAG}`));
+export function isHarnessHeadAsk(e: Raw, cardId: unknown): boolean {
+  return typeof e.q === 'string' && (askCostKey(e.q) !== undefined || e.q.startsWith(`${String(cardId)} ${LEGACY_WAIT_TAG}`)
+    || (e.askedBy === 'harness' && isMergeAskText(e.q)));
 }
 
-/** Card 642: a send-back retires every open harness ask about the old head, supersededBy the send-back, with a note. */
-export function endHarnessHeadAsks(card: Raw, patch: Raw, now: string): void {
+/** Card 642: a send-back retires every open harness ask about the old head, supersededBy the send-back, with a note.
+ *  Card 596: `anyAuthor` (a rework, or the Boss's own send-back) also retires a merge ask the Boss wrote, but never one this patch adds. */
+export function endHarnessHeadAsks(card: Raw, patch: Raw, now: string, anyAuthor = false): void {
+  const before = new Set((Array.isArray(card.humanQA) ? card.humanQA : []).map((e) => (isRaw(e) ? e.q : undefined)));
+  const ends = (e: unknown): e is Raw => isRaw(e) && !e.a && !e.dismissedAt && (isHarnessHeadAsk(e, card.id) || (anyAuthor && before.has(e.q) && isMergeAskText(e.q)));
   const qa = Array.isArray(patch.humanQA) ? patch.humanQA : Array.isArray(card.humanQA) ? card.humanQA : null;
-  if (!qa || !qa.some((e) => isRaw(e) && !e.a && !e.dismissedAt && isHarnessHeadAsk(e.q, card.id))) return;
-  patch.humanQA = qa.map((e) => (isRaw(e) && !e.a && !e.dismissedAt && isHarnessHeadAsk(e.q, card.id) ? { ...e, dismissedAt: now, supersededBy: now, note: SENT_BACK_NOTE } : e));
+  if (!qa || !qa.some(ends)) return;
+  patch.humanQA = qa.map((e) => (ends(e) ? { ...e, dismissedAt: now, supersededBy: now, note: SENT_BACK_NOTE } : e));
 }
 
 /** A card's pending merge ask whose head already sits in its target is moot: the merge is

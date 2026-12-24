@@ -13,6 +13,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const TARGET = 'lime/local';
@@ -60,7 +61,7 @@ async function camp(f, verdict = { ok: true, line: GREEN }) {
     const base = git('-C', f.repo, 'rev-parse', TARGET);
     hive.queueCampSuite({ repo: f.repo, target: TARGET, branch: BRANCH, worktree: f.wt, candidate: head, base }, () => true, resolve);
   });
-  const outcomes = () => fs.readFileSync(path.join(f.home, 'hive', 'log.jsonl'), 'utf8').split('\n').filter(Boolean)
+  const outcomes = () => logText(f.hive).split('\n').filter(Boolean)
     .map((l) => JSON.parse(l)).filter((e) => e.kind === 'suite-finished').map((e) => e.outcome);
   return { runs, suite, outcomes, flush: () => hive.flushWrites?.() };
 }

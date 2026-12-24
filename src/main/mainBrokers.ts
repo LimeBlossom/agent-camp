@@ -39,15 +39,20 @@ import * as integrations from './integrations';
 import type { NudgeCard } from './todoNudge';
 import { dormantWakeReason, tasksOf, startPromptText, startTaskOf, ownedStartCards, type WakeTask } from '../shared/dormantWake';
 import { unityBrokerConfigDeps } from './unityBrokerConfig';
-import { setGtEditModeRunner, brokerEditModeRunner, fileBrokerQueue } from './gtMergeSuite';
+import type { GitignoredAssets } from './unityAssetMounts';
+import { setGtEditModeRunner, brokerEditModeRunner, fileBrokerQueue, gtGateRoot } from './gtMergeSuite';
+import { setGateCpuWeightSource } from './gtGateLane';
 import { agentSwitchedOff } from '../shared/agentOff';
 import { control, hive, promptSubmits, ptyManager, roster, sessionWork, turnsHeld } from './mainBoot';
 import { allWindows } from './mainPty';
 import { contextRule, liveWebContents, ptyForAgent } from './mainBeats';
 import { agentJail, jailRefusals, startAgentJailProxy, stopAgentJailProxy } from './mainSpawn';
+import { sessionCard } from './mainIpc';
 import { agentAtRest, closingTime } from './mainStall';
 import { mergeOnlyHoldsAgent, poolWakeRetry } from './mainPool';
-import { agentPicker, limitHeld, limitRosterAgents } from './mainEngine';
+import { agentPicker, limitHeld, limitRosterAgents, sdkCardEngineWait } from './mainEngine';
+import type { PickCard } from './agentPick';
+import { effortFor } from './effortSetting';
 import { bossSdkGate, MERGE_REVIEW_DEFAULT_SDK_DIR } from './mainServices';
 
 // ─── Drop folders ───────────────────────────────────────────────────────────
@@ -65,6 +70,10 @@ export function installBrokers(): void {
     () => closingTime.isActive(),
     (id) => id === 'boss' || id === 'broadcast' || !!hive.registry().agents[id]
   );
+  // The broker mounts these into a run; the WWR gate copies them into its own tree first (card 575).
+  const assetDeps = {
+    gitignoredAssets: (project: string): GitignoredAssets | null => assetsForProject(readConfig().unityGitignoredAssets, project) ?? (hive.root() ? vendorAssetsForProject(hive.root() as string, project) : null)
+  };
   unityBroker = new UnityBroker({
     hiveRoot: () => hive.root(),
     agent: (id) => hive.brokerAgent(id),
@@ -78,8 +87,10 @@ export function installBrokers(): void {
     recordUnityWait: (id) => hive.recordUnityWait(id),
     activeCardsOf: (id) => hive.activeCardsOf(id),
     ...unityBrokerConfigDeps(readConfig),
-    gitignoredAssets: (project) => assetsForProject(readConfig().unityGitignoredAssets, project) ?? (hive.root() ? vendorAssetsForProject(hive.root() as string, project) : null),
+    ...assetDeps,
     resultsRoot: () => hiveScratchRoot(),
+    // The gate's tree stands in while the user's editor holds the main checkout open.
+    sharedLibrarySources: (repo) => [repo, join(gtGateRoot(hiveScratchRoot(), repo), 'tree')],
     gamingMode: () => gamingModeMonitor.isActive(),
     earlyoomJournal: (sinceMs) => new Promise<string>((resolve, reject) => {
       execFile('journalctl', earlyoomJournalArgs(sinceMs),
@@ -87,7 +98,8 @@ export function installBrokers(): void {
     })
   });
   // Card 3987: the WWR merge gate's EditMode lane runs through the broker's system queue, under its slot limit.
-  setGtEditModeRunner(brokerEditModeRunner(() => { const root = hive.root(); return root ? fileBrokerQueue(root) : null; }, { cancel: (reqId) => unityBroker.cancelPreflight(reqId) }), hiveScratchRoot());
+  setGtEditModeRunner(brokerEditModeRunner(() => { const root = hive.root(); return root ? fileBrokerQueue(root) : null; }, { cancel: (reqId) => unityBroker.cancelPreflight(reqId) }), hiveScratchRoot(), assetDeps.gitignoredAssets, (repo) => unityBroker.holdGateLibrary(repo));
+  setGateCpuWeightSource(() => readConfig().gateCpuWeight);
   gamingModeMonitor = createGamingModeMonitor({
     onChange: (active) => {
       void unityBroker.setGamingMode(active);
@@ -218,7 +230,9 @@ export function installBrokers(): void {
   });
   agentSdkScheduler = new AgentSdkScheduler({
     enrolled: () => (readConfig().agentSdkAgents ?? []).filter((id) => hive.registry().agents[id] && !hive.registry().agents[id].archived),
-    modelOf: (id) => sdkWakeModelOf(id),
+    modelOf: (id, card) => sdkWakeModelOf(id, card),
+    effortOf: (id, card) => effortFor(card ?? sessionCard(id)),
+    engineWait: (id, card) => sdkCardEngineWait(id, card),
     held: (id) => turnsHeld() || closingTime.isActive() || mergeOnlyHoldsAgent(id) || limitHeld(id) || control.snapshot(id).paused || control.snapshot(id).halted,
     costs: sdkCostTotals,
     reserveRefusal: () => creditsLedger.reserveRefusal('sdk-wake'),
@@ -467,7 +481,7 @@ export function rosterEntryOf(agentId: string): AgentModelEntry {
   return view?.current ?? { provider: hive.registry().agents[agentId]?.provider ?? 'claude' };
 }
 /** The headless wake's model (main/agentSdkScheduler.ts sdkWakeModelFor), wired to the live roster and picker. */
-export function sdkWakeModelOf(agentId: string): string | undefined {
+export function sdkWakeModelOf(agentId: string, card?: PickCard): string | undefined {
   const cfg = readConfig();
   const rosterAtStart = rosterEntryOf(agentId);
   const model = sdkWakeModelFor(agentId, {
@@ -475,12 +489,16 @@ export function sdkWakeModelOf(agentId: string): string | undefined {
     localOnly: (id) => isLocalOnlyAgent(cfg, id),
     roster: () => { const r = limitRosterAgents(); return [...r.live, ...r.dormant]; },
     choose: (req) => agentPicker.choose(req),
+    cardlessPick: (id) => {
+      const next = sdkCardEngineWait(id) ? sessionCard(id) : undefined;
+      return next && { ...next, engine: undefined };
+    },
     onError: (id, e) => {
       if (sdkModelPickErrorsLogged.has(id)) return;
       sdkModelPickErrorsLogged.add(id);
       hive.appendLog({ kind: 'agent-sdk-pick-error', agentId: id, error: e instanceof Error ? e.message : String(e) });
     }
-  });
+  }, card);
   sdkWakeEntries.set(agentId, { entry: sdkWakeEntry(model), rosterAtStart });
   return model;
 }

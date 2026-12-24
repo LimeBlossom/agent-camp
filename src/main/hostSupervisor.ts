@@ -52,11 +52,15 @@ export interface HostSupervisorOptions {
   onOther?(m: HostMessage, handle: HostHandle): void;
   /** What the silent host is stuck on, read just before the hang kill and put on the hang row. */
   describeHang?(pid: number | undefined, silentMs: number): Record<string, unknown>;
+  /** True while the kernel has the host waiting on disk. Sampled each ping while it is silent: a host starved of disk is slow, not hung. */
+  waitsOnDisk?(pid: number | undefined): boolean;
   /** Read before the hang kill, while the terminals are still the host's children; ends them when called after it. */
   heldTerminals?(pid: number | undefined): () => Record<string, unknown>;
   pingMs?: number;
   busyMs?: number;
   hangMs?: number;
+  /** The limit in place of hangMs for a host that spent at least half its silence waiting on disk. */
+  diskHangMs?: number;
   initMs?: number;
   queueMs?: number;
   quitMs?: number;
@@ -89,6 +93,8 @@ interface Queued { kind: 'invoke' | 'send'; ch: string; args: unknown[]; sender?
 
 /** A host silent this long is killed, with every terminal it holds. Synchronous work in the host must time out well inside it. */
 export const HOST_HANG_MS = 120_000;
+/** Killing a disk-starved host restarts every agent on the same starved disk, so it gets longer before that. */
+export const HOST_DISK_HANG_MS = 600_000;
 
 export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
   // Timers are unref'd where the clock allows it: a supervisor never keeps a node process alive on its own.
@@ -100,6 +106,7 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
   const pingMs = o.pingMs ?? 2000;
   const busyMs = o.busyMs ?? 5000;
   const hangMs = o.hangMs ?? HOST_HANG_MS;
+  const diskHangMs = Math.max(hangMs, o.diskHangMs ?? HOST_DISK_HANG_MS);
   const initMs = o.initMs ?? 30000;
   const queueMs = o.queueMs ?? 10000;
   const quitMs = o.quitMs ?? 5000;
@@ -116,6 +123,8 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
   let startedAt = 0;
   let autoStart = false;
   let lastPong = 0;
+  /** State samples taken since the last pong, and how many found the host waiting on disk. */
+  let silence = { samples: 0, disk: 0 };
   let nextId = 0;
   let backoffIdx = 0;
   let crashes: number[] = [];
@@ -220,7 +229,7 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
     const inflight = [...inflightMap.values()].map((f) => f.ch);
     // Down before the log: a row posted to the hung host dies with it.
     setState('down', { why: 'hang' });
-    safeLog('hive-host-hang', { silentMs, inflight, ...stuckOn });
+    safeLog('hive-host-hang', { silentMs, inflight, diskSamples: silence.disk, samples: silence.samples, ...stuckOn });
     rejectInflight('hive restarting');
     let endTerminals: (() => Record<string, unknown>) | undefined;
     try { endTerminals = o.heldTerminals?.(h.pid); } catch { /* the kill goes on */ }
@@ -244,7 +253,12 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
     timers.ping = undefined;
     if (!host || (st !== 'ready' && st !== 'busy')) return;
     const silent = clock.now() - lastPong;
-    if (silent >= hangMs) { onHang(silent); return; }
+    if (silent >= busyMs) {
+      silence.samples++;
+      try { if (o.waitsOnDisk?.(host.pid)) silence.disk++; } catch { /* unread counts as not waiting */ }
+    }
+    const starved = silence.disk > 0 && silence.disk * 2 >= silence.samples;
+    if (silent >= (starved ? diskHangMs : hangMs)) { onHang(silent); return; }
     if (silent >= busyMs && st === 'ready') {
       safeLog('hive-host-busy', { ms: silent, inflight: [...inflightMap.values()].map((f) => f.ch) });
       setState('busy', { ms: silent });
@@ -260,6 +274,7 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
         if (st !== 'starting') return;
         clear('init');
         lastPong = clock.now();
+        silence = { samples: 0, disk: 0 };
         safeLog('hive-host-start', { pid: h.pid ?? null, ms: clock.now() - startedAt });
         setState('ready');
         timers.ping = clock.setTimeout(pingTick, pingMs);
@@ -270,6 +285,7 @@ export function createHostSupervisor(o: HostSupervisorOptions): HostSupervisor {
       }
       case 'pong': {
         lastPong = clock.now();
+        silence = { samples: 0, disk: 0 };
         if (st === 'busy') { setState('ready'); drain(); }
         return;
       }

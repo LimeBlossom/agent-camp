@@ -24,8 +24,10 @@ export interface StallReport {
   proc?: string;
 }
 
-/** One row per `what` per this many ms; the rows in between are counted onto the next one. */
+/** One row per `what` per this many ms (more only for a much worse one); the rows in between are counted onto the next. */
 export const STALL_REPORT_WINDOW_MS = 10_000;
+/** A stall this many times the one that opened the window gets its own row, so a startup blip cannot hide a freeze. */
+const STALL_WORSE_FACTOR = 2;
 const UNATTRIBUTED_WHY = 'no timed run overlapped this gap: a promise continuation, fs watcher or GC pause the probe does not wrap';
 
 export const STALL_REPORT_MS = 100;
@@ -63,7 +65,7 @@ export class StallProbe {
   private recent: { at: number; what: string; ms: number }[] = [];
   /** Every timed run of the last RUN_KEEP_MS, however short: a gap is often many runs under the report threshold. */
   private runs: { at: number; what: string; ms: number }[] = [];
-  private window = new Map<string, { at: number; dropped: number }>();
+  private window = new Map<string, { at: number; ms: number; dropped: number }>();
   private gapListeners: Array<(ms: number) => void> = [];
 
   constructor(
@@ -122,12 +124,12 @@ export class StallProbe {
       .map(([what, s]) => (s.n === 1 ? `${what} ${Math.round(s.ms)}ms` : `${what} ${s.n} runs ${Math.round(s.ms)}ms`));
   }
 
-  /** Sends at most one row per `what` per window; the dropped ones are counted onto the next row. */
+  /** One row per `what` per window, unless one is much worse; the dropped ones are counted onto the next row. */
   private emit(r: StallReport, at: number): void {
     const w = this.window.get(r.what);
-    if (w && at - w.at < STALL_REPORT_WINDOW_MS) { w.dropped++; return; }
+    if (w && at - w.at < STALL_REPORT_WINDOW_MS && r.ms < w.ms * STALL_WORSE_FACTOR) { w.dropped++; return; }
     const repeats = w?.dropped ?? 0;
-    this.window.set(r.what, { at, dropped: 0 });
+    this.window.set(r.what, { at, ms: r.ms, dropped: 0 });
     this.report(repeats ? { ...r, repeats, proc: this.proc } : { ...r, proc: this.proc });
   }
 

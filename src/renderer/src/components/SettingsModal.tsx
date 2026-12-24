@@ -22,6 +22,7 @@ import { McpDefaultsSettings } from './McpDefaultsSettings';
 import { IntegrationsRegistry } from './IntegrationsRegistry';
 import { AiEnginesSettings } from './AiEnginesSettings';
 import { ModelTiersEditor } from './ModelTiersEditor';
+import { EffortSetting } from './EffortSetting';
 import {
   isArabicTerminalEnabled,
   isArabicTerminalFollowingLanguage,
@@ -1288,6 +1289,10 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                       <div style={{ height: 1, background: 'var(--cth-ink-300)' }} />
 
                       <AiEnginesSettings config={config} />
+
+                      <div style={{ height: 1, background: 'var(--cth-ink-300)' }} />
+
+                      <EffortSetting config={config} />
 
                       <div style={{ height: 1, background: 'var(--cth-ink-300)' }} />
 

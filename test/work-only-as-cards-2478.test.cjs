@@ -15,6 +15,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { TodoNudger, openCards } = loadTs('src/main/todoNudge.ts');
@@ -48,8 +49,7 @@ async function floor(t, { live = ['w1'], cards } = {}) {
   const fromHarness = (agent) => hive.inbox(agent).filter((m) => m.from === 'harness');
   const log = async () => {
     await hive.flushWrites();
-    const file = path.join(home, 'hive', 'log.jsonl');
-    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    return logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   };
   return { hive, home, state, fresh, card, send, fromHarness, log };
 }

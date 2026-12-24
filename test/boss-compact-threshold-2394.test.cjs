@@ -218,6 +218,11 @@ test('the SDK runner hands autoCompactWindow to the Claude process env', (t) => 
   assert.equal(runRunner(base, { autoCompactWindow: 153_000 }).env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, '153000');
 });
 
+test('the SDK runner also passes the window in its inline settings env, which outranks a settings file (card 708)', (t) => {
+  assert.deepEqual(runRunner(tmp(t), { autoCompactWindow: 153_000 }).settings.env, { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '153000' });
+  assert.equal(runRunner(tmp(t), {}).settings.env, undefined);
+});
+
 test('the SDK runner sets no window without the field, and payload.env still cannot set CLAUDE_* keys', (t) => {
   const base = tmp(t);
   const options = runRunner(base, { env: { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '999999' } });

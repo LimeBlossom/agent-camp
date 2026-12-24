@@ -2,11 +2,13 @@
  * Card 5561: a design review that credit refuses runs on a subscription engine instead (Claude CLI on the plan,
  * else Codex), reading the same prompt and printing the merge-review.mjs format so parseReview reads it unchanged.
  */
+import { DEFAULT_EFFORT, type EffortLevel } from '../shared/effort';
+
 export const NO_REVIEW_ENGINE = 'no review engine available';
 export type SubscriptionEngineId = 'claude' | 'codex';
 export interface SubscriptionEngine { id: SubscriptionEngineId; bin: string }
 export interface SubscriptionExec { (bin: string, args: string[], opts: { cwd: string; timeoutSec: number; input?: string }): Promise<{ code: number | null; stdout: string }> }
-export interface SubscriptionReviewDeps { find: (name: string) => string | null; exec: SubscriptionExec; timeoutSec: number }
+export interface SubscriptionReviewDeps { find: (name: string) => string | null; exec: SubscriptionExec; timeoutSec: number; effort?: EffortLevel }
 
 const ORDER: SubscriptionEngineId[] = ['claude', 'codex'];
 
@@ -33,8 +35,8 @@ export async function runSubscriptionReview(tree: string, prompt: string, d: Sub
   if (!engine) return null;
   const full = SYSTEM + '\n\n' + prompt;
   const args = engine.id === 'claude'
-    ? ['-p', '--allowedTools', 'Read,Grep,Glob', '--disallowedTools', 'Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task', '--permission-mode', 'dontAsk', '--model', 'claude-sonnet-5-6']
-    : ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-'];
+    ? ['-p', '--allowedTools', 'Read,Grep,Glob', '--disallowedTools', 'Bash,Write,Edit,NotebookEdit,WebFetch,WebSearch,Task', '--permission-mode', 'dontAsk', '--model', 'claude-sonnet-5-6', '--settings', JSON.stringify({ effortLevel: d.effort ?? DEFAULT_EFFORT }), ...(d.effort === 'max' ? ['--effort', 'max'] : [])]
+    : ['exec', '--sandbox', 'read-only', '--skip-git-repo-check', '-c', `model_reasoning_effort=${JSON.stringify(d.effort ?? DEFAULT_EFFORT)}`, '-'];
   let r: { code: number | null; stdout: string };
   try { r = await d.exec(engine.bin, args, { cwd: tree, timeoutSec: d.timeoutSec, input: full }); }
   catch (e) { return { ok: false, stdout: `${engine.id} failed to run: ${(e as Error)?.message ?? e}`, engine: engine.id }; }

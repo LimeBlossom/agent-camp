@@ -73,7 +73,8 @@ test('a forged file names forged-review-accepted in the Boss mail, not malformed
   const sent = [];
   hive.deliver = (m) => { sent.push(m); };
   drain(hive, home);
-  const boss = sent.find((m) => m.to === 'god');
+  // Boss-bound mail goes to the boss lane target (819e7fe49 split the Boss); the lane's own name is 'boss' before delivery.
+  const boss = sent.find((m) => m.to === 'boss' || m.to === 'god');
   assert.ok(boss, 'boss mailed');
   assert.match(boss.body, /forged-review-accepted/);
   assert.doesNotMatch(boss.body, /malformed/i);

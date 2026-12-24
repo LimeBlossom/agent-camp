@@ -512,8 +512,8 @@ export interface QuietBeatDeps {
 }
 
 /** The park that takes a held doing card out of doing: the Boss owes the next move, so the worker counts as idle. */
-export function quietHoldParkPatch(name: string, heldMs: number, now: number): Record<string, unknown> {
-  return { bossTriage: { at: new Date(now).toISOString(), reason: `${name} held this card ${Math.round(heldMs / 60_000)} min with no work after its stall nudge`, waitingOn: 'boss' } };
+export function quietHoldParkPatch(name: string, heldMs: number, now: number, after = 'its stall nudge'): Record<string, unknown> {
+  return { bossTriage: { at: new Date(now).toISOString(), reason: `${name} held this card ${Math.round(heldMs / 60_000)} min with no work after ${after}`, waitingOn: 'boss' } };
 }
 
 /** One quiet beat: the first notice, then past QUIET_HELD_ESCALATE_MS the request to the Boss and the park of the held

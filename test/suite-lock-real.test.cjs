@@ -14,7 +14,7 @@ const path = require('node:path');
 const { spawn, spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { ownerWatchSource, ownerWaitShell } = require('../test-support/owner-watch.cjs');
+const { holderSource, flockHolderArgs } = require('../test-support/parked-fixtures.cjs');
 
 const { acquireSuiteLock, suiteLockFile } = loadTs('src/main/suiteLock.ts');
 const { runCampMergeSuite, clearBaselineRuns } = loadTs('src/main/campMergeSuite.ts');
@@ -88,7 +88,7 @@ test('a wait past its bound fails open: the taker runs without the lock and says
 test('a plain flock(1) holder in another process group blocks the taker, and its SIGKILL frees the lock', async (t) => {
   const { env, file } = lockFixture(t);
   fs.writeFileSync(file, '');
-  const holder = spawn('flock', ['-x', file, 'sh', '-c', `echo held; ${ownerWaitShell()}`], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+  const holder = spawn('flock', flockHolderArgs(file), { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
   t.after(() => { try { process.kill(-holder.pid, 'SIGKILL'); } catch { /* gone */ } });
   let out = '';
   holder.stdout.on('data', (chunk) => { out += chunk; });
@@ -105,11 +105,7 @@ test('a plain flock(1) holder in another process group blocks the taker, and its
 test('a holder process that is SIGKILLed frees the lock without a release', async (t) => {
   const { env, dir } = lockFixture(t);
   const script = path.join(dir, 'hold.cjs');
-  fs.writeFileSync(script, `
-const loadTs = require(${JSON.stringify(path.join(__dirname, '..', 'test-support', 'load-ts.cjs'))});
-const { acquireSuiteLock } = loadTs('src/main/suiteLock.ts');
-acquireSuiteLock({ env: process.env }).then((lock) => { console.log(lock.held ? 'held' : 'not held'); ${ownerWatchSource()} });
-`);
+  fs.writeFileSync(script, holderSource());
   const holder = spawn(process.execPath, [script], { env: { ...process.env, ...env, NODE_TEST_CONTEXT: undefined }, stdio: ['ignore', 'pipe', 'inherit'] });
   t.after(() => { try { holder.kill('SIGKILL'); } catch { /* gone */ } });
   let out = '';

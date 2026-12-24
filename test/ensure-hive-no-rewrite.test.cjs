@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-ensure-nowrite-ud-'));
 const electron = require.resolve('electron');
@@ -40,8 +41,16 @@ test('a repeat ensureHive rewrites no shim or protocol file and logs a kept prot
   const touched = files.filter((f) => fs.statSync(f).mtimeMs > old.getTime() + 1000);
   assert.deepEqual(touched, []);
   await hive.flushWrites();
-  const log = fs.readFileSync(path.join(root, 'log.jsonl'), 'utf8');
+  const log = logText(hive);
   assert.equal(log.split('\n').filter((l) => l.includes('protocol-file-kept')).length, 1);
+});
+
+test('the hive repo ignores the unity history files', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-ensure-nowrite-'));
+  t.after(() => rmTree(dir));
+  new HiveManager(() => dir).ensureHive();
+  const ignored = fs.readFileSync(path.join(dir, 'hive', '.gitignore'), 'utf8').split('\n');
+  for (const f of ['unity-run-history.json', 'unity-repeat-history.json']) assert.ok(ignored.includes(f), f);
 });
 
 test('a changed shim body is still refreshed', (t) => {

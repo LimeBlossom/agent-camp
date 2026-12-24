@@ -13,6 +13,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 for (const key of ['GT_REPO_PATH', 'HOHO_REPO_PATH', 'CAMP_REPO_PATH', 'MD_WORKSPACE_ROOT']) delete process.env[key];
 
@@ -257,8 +258,7 @@ const demakeCard = (over = {}) => ({
 });
 const logRows = async (hive) => {
   await hive.flushWrites();
-  const f = path.join(hive.root(), 'log.jsonl');
-  return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  return logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
 };
 
 // ─── T1b: hiveReview ─────────────────────────────────────────────────────────

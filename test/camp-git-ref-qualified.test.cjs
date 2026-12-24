@@ -17,7 +17,8 @@ const { spawnSync } = require('node:child_process');
 const rmTree = require('../test-support/rm-tree.cjs');
 
 const SRC_DIR = path.join(__dirname, '..', 'src', 'main');
-const ALLOWED = new Set(['harnessFfMerge.ts']);
+// INTEGRATION_BRANCH moved from harnessFfMerge.ts to harnessFfMergeRepo.ts (same one line, same allowance).
+const ALLOWED = new Set(['harnessFfMergeRepo.ts']);
 const BARE = "'lime/local'";
 
 test('no Camp main source passes the bare lime/local literal outside INTEGRATION_BRANCH', () => {

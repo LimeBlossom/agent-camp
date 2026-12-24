@@ -1,9 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { useStore, selectedAgent } from '@/store/store';
 import { startMockLoop, stopMockLoop } from '@/store/mockEvents';
 import type { HarnessConfig } from '@/store/config';
 import { DEFAULT_ORG_TRIGGER } from '@shared/triggers';
-import { whenHiveAnswers, type HiveHostView } from '@shared/whenHiveAnswers';
+import { whenHiveAnswers } from '@shared/whenHiveAnswers';
 import { OfficeFloor } from '@/scene/office/OfficeFloor';
 import { useHive } from '@/hooks/useHive';
 import { useResolvedGodName } from '@/hooks/useResolvedGodName';
@@ -40,21 +40,17 @@ import { TaskDetailOverlay } from '@/components/TaskDetailOverlay';
 import { IdePanel } from '@/ide/IdePanel';
 import { useHoldOptionToTalk } from '@/freeflow/holdOption';
 import { useGamingMode } from '@/hooks/useGamingMode';
-import { branding } from './branding';
+import { branding, onBrandingChange } from './branding';
+import { hiveHost } from './hiveHost';
+import { ThemePackBanner } from '@/components/ThemePackBanner';
 import { useDesktopPublisher, useLastReplies } from '@/desktop/mirror';
 
 // Injected at build time from package.json (see electron.vite.config.ts).
 declare const __APP_VERSION__: string;
 
-const HIVE_RETRY_PAUSE_MS = 1000;
-const hiveHost: HiveHostView = {
-  status: () => window.cth.hiveHostStatus(),
-  onStatus: (cb) => window.cth.onHiveHostStatus(cb),
-  pause: () => new Promise((resolve) => { setTimeout(resolve, HIVE_RETRY_PAUSE_MS); })
-};
-
 export function App() {
   useDesktopPublisher();
+  const brand = useSyncExternalStore(onBrandingChange, branding);
   const [phoneTip, setPhoneTip] = useState('Copy the phone view link');
   useLastReplies();
   // Point every {{godName}} string at the orchestrator's real, renameable name.
@@ -298,6 +294,7 @@ export function App() {
           main's updater pushes a status. */}
       <UpdateToast />
       <HiveHostBanner />
+      <ThemePackBanner />
       <MediaNotice />
       {/* Title bar */}
       <div
@@ -315,8 +312,8 @@ export function App() {
         }}
       >
         <img
-          src={branding().logo}
-          alt={branding().title}
+          src={brand.logo}
+          alt={brand.title}
           style={{ height: 20, width: 'auto', display: 'block' }}
         />
         {/* v0.3.7: the version is no longer inert text — it doubles as the

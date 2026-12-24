@@ -9,6 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -30,7 +31,7 @@ async function floor(t, idle) {
     JSON.stringify({ to: 'w1', act: 'request', subject: 'rework', body: 'again', rework: 'c', escalate: false }), 'utf8');
   await hive.routeOnce();
   hive.flushWritesSync();
-  const log = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const log = logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   return { fresh, log };
 }
 

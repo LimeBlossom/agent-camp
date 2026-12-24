@@ -10,6 +10,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -73,8 +74,7 @@ async function floor(t, repos, { review = {}, card = {} } = {}) {
   const head = () => git('-C', repos.repo, 'rev-parse', 'HEAD');
   const log = () => {
     hive.flushWritesSync();
-    const p = path.join(home, 'hive', 'log.jsonl');
-    return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    return logText(hive).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   };
   const bossMail = () => hive.inbox('god-1').filter((m) => m.from !== 'w1');
   return { hive, home, get, workerDone, head, log, bossMail, reviewed };

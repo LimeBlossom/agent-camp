@@ -16,6 +16,7 @@ const vm = require('node:vm');
 const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -148,7 +149,7 @@ function createCreateWindowHarness(t) {
 
   async function readLogEvents() {
     await realHive.flushWrites();
-    const raw = fs.readFileSync(path.join(realHive.root(), 'log.jsonl'), 'utf8');
+    const raw = logText(realHive);
     return raw.split('\n').filter(Boolean).map((line) => JSON.parse(line));
   }
 

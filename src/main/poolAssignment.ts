@@ -3,6 +3,7 @@ import { isCardBlocked } from '../shared/waitingOn';
 import { currentStep } from '../shared/cardSteps';
 import { isCardNeed } from '../shared/cardNeeds';
 import { openCards, sortOpenCards } from '../shared/openCards';
+import type { IdleReason, IdleReasonCode } from '../shared/poolIdle';
 import { doneAwaitsBoss, poolKinds, poolNeeds, poolWorkError, poolStepKind, queuedPoolCard, type PoolCard, type PoolKind } from '../shared/poolCard';
 import { isBlockedByDeps } from '../shared/taskDeps';
 import { hasOpenAsk } from '../shared/taskLedger';
@@ -23,9 +24,14 @@ export interface PoolWorker {
   /** Live session is idle at prompt with no active turn and can close cleanly for a new card. */
   idle?: boolean;
   startInFlight?: boolean;
+  /** A wake or spawn is really on its way; startInFlight is also set by any live session, working or not. */
+  startPending?: boolean;
   onHold?: boolean;
   quotaHeld?: boolean;
   wakingMail?: boolean;
+  /** For the window's idle line: which limit or switch holds it, and which flag set onHold. */
+  quota?: IdleReason;
+  holdWhy?: IdleReasonCode;
 }
 
 export interface PoolState {
@@ -37,6 +43,8 @@ export interface PoolState {
   onMergeOnlySkip?: (cardId: string) => void;
   workers: readonly PoolWorker[];
   canLaunch?: (worker: PoolWorker, card: PoolCard) => boolean;
+  /** Why canLaunch is false, for the window's idle line. */
+  launchRefusal?: (worker: PoolWorker, card: PoolCard) => IdleReason | null;
   /** Logs a card refused for an unknown need (once per card and need, not on every claim pass). */
   warn?: (line: string) => void;
   /** Project whose cards are tried before any other; other projects' cards still go to a worker no focus card fits. */
@@ -139,6 +147,14 @@ export function planPoolClaim<T extends PoolCard>(cards: readonly T[], state: Po
   return null;
 }
 
+/** Queued cards a claim could start now, apart from which worker takes them; the diagnosis and the idle reasons both count these. */
+export function readyPoolCards<T extends PoolCard>(cards: readonly T[], state: PoolState): T[] {
+  return sortOpenCards(cards.filter((c) => c.status === 'todo' && queuedPoolCard(c)), cards)
+    .filter((card) => card.id && typeof card.project === 'string' && !mergeOnlyHolds(!!state.mergeOnly, card) && !card.supersededBy && !card.heldAnswer &&
+      !(card as { workerWait?: unknown }).workerWait && !isCardBlocked(card, cards) && !isWaitingOnLime(card) &&
+      !poolNeeds(card).some((n) => !isCardNeed(n)));
+}
+
 export interface PoolWorkerDiagnosis {
   id: string;
   idle: boolean;
@@ -163,10 +179,7 @@ export interface PoolNoProposalDiagnosis {
 
 /** `probeLaunch: false` skips state.canLaunch (a model pick per worker and card), leaving canLaunch true and no canLaunchFalse blocker. */
 export function diagnosePoolNoProposal<T extends PoolCard>(cards: readonly T[], state: PoolState, { probeLaunch = true }: { probeLaunch?: boolean } = {}): PoolNoProposalDiagnosis {
-  const queued = sortOpenCards(cards.filter((c) => c.status === 'todo' && queuedPoolCard(c)), cards)
-    .filter((card) => card.id && typeof card.project === 'string' && !mergeOnlyHolds(!!state.mergeOnly, card) && !card.supersededBy && !card.heldAnswer &&
-      !isCardBlocked(card, cards) && !isWaitingOnLime(card) &&
-      !poolNeeds(card).some((n) => !isCardNeed(n)));
+  const queued = readyPoolCards(cards, state);
 
   const workers: PoolWorkerDiagnosis[] = state.workers.map((w) => {
     const idle = !!((w.dormant && !w.live) || (w.live && w.idle));
@@ -274,8 +287,8 @@ const waitingPoolCard = (c: PoolCard, cards: readonly PoolCard[]): boolean =>
     !(c as { workerWait?: unknown }).workerWait;
 
 /** Unblocked todo pool cards the pool refuses outright (poolWorkError), which the claim queue never counts. */
-export const refusedPoolCount = (cards: readonly PoolCard[]): number =>
-  cards.filter((c) => c.status === 'todo' && c.assignment === 'pool' && !!poolWorkError(c) && waitingPoolCard(c, cards)).length;
+export const refusedPoolCount = (cards: readonly PoolCard[], mergeOnly = false): number =>
+  cards.filter((c) => c.status === 'todo' && c.assignment === 'pool' && !!poolWorkError(c) && !mergeOnlyHolds(mergeOnly, c) && waitingPoolCard(c, cards)).length;
 
 /** Why a pool card the claim pass cannot start is stuck, or null when it is not a stall cause (blocked, busy fit). */
 function stallCause(c: PoolCard, cards: readonly PoolCard[], workers: readonly PoolWorker[]): string | null {
@@ -297,9 +310,10 @@ function stallCause(c: PoolCard, cards: readonly PoolCard[], workers: readonly P
 }
 
 /** The pool's todo cards it cannot start, grouped by cause, largest first, with a few card ids each. */
-export function poolStallCauses(cards: readonly PoolCard[], state: PoolState): string[] {
+export function poolStallCauses(cards: readonly PoolCard[], state: PoolState, skipMergeOnlyHeld = false): string[] {
   const groups = new Map<string, string[]>();
   for (const c of cards) {
+    if (skipMergeOnlyHeld && mergeOnlyHolds(!!state.mergeOnly, c)) continue;
     const cause = stallCause(c, cards, state.workers);
     if (cause) groups.set(cause, [...(groups.get(cause) ?? []), c.id as string]);
   }

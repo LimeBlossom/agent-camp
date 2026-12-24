@@ -1,4 +1,5 @@
 import type { BossInboxNudgeConfig } from '@shared/bossInboxBatch';
+import type { EffortLevel } from '@shared/effort';
 // Mirrors src/main/config.ts. Kept as a renderer-side type-only module
 // so we don't have to reach into the preload package to type-check.
 import {
@@ -61,6 +62,8 @@ export interface KnowledgeGraphConfig {
 }
 
 export interface HarnessConfig {
+  /** Mirrors main's HarnessConfig.effort. */
+  effort?: EffortLevel;
   onboardingComplete: boolean;
   /** Self-identified audience from the first onboarding screen ('technical' vs
    *  'non-technical') — drives the copy register across onboarding. Mirrors

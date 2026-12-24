@@ -103,10 +103,22 @@ const SUITE_HANG_CEILING_MS = 100000;
 const SUITE_FILE = 'test-support/camp-external-restart.py';
 
 function runSuite(args) {
-  return spawnSync('python3', ['-B', ...args], {
-    cwd: path.resolve(__dirname, '..'), encoding: 'utf8', timeout: SUITE_HANG_CEILING_MS, killSignal: 'SIGKILL'
-  });
+  // A killed Python never runs its own cleanup, so its temp folders go in one this process removes.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'ext-restart-'));
+  try {
+    return spawnSync('python3', ['-B', ...args], {
+      cwd: path.resolve(__dirname, '..'), encoding: 'utf8', timeout: SUITE_HANG_CEILING_MS, killSignal: 'SIGKILL', env: { ...process.env, TMPDIR: tmp }
+    });
+  } finally { rmTree(tmp); }
 }
+
+test('a killed fixture suite leaves no folder in the test file temp root', () => {
+  const strays = () => fs.readdirSync(os.tmpdir()).filter((name) => /^tmp\w{8}$/.test(name));
+  const before = strays();
+  const result = runSuite(['-c', 'import os, signal, tempfile; d = tempfile.TemporaryDirectory(); os.kill(os.getpid(), signal.SIGKILL)']);
+  assert.equal(result.signal, 'SIGKILL', result.stderr);
+  assert.deepEqual(strays().filter((name) => !before.includes(name)), []);
+});
 
 test('external command exercises isolated process groups, start proof and failure diagnostics', () => {
   const result = runSuite([SUITE_FILE]);

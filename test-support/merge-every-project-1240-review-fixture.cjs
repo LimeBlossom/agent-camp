@@ -11,6 +11,8 @@ const { spawnSync } = require('node:child_process');
 const loadTs = require('./load-ts.cjs');
 const rmTree = require('./rm-tree.cjs');
 const filedDigest = require('./boss-digest.cjs');
+const { until } = require('./wait.cjs');
+const { logText } = require('./hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -27,10 +29,6 @@ const REVIEWER = 'sprig';
 const TOKENS = { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'worker', reason: 'fixture' };
 
 const CLEAN = { ok: true, skipped: false, blocking: [], nonBlocking: [], findings: [] };
-
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-// A stuck floor fails here; a loaded one never reaches it. The gate's per-file cap (120s) is the outer bound.
-const HANG_CEILING_MS = 90000;
 
 const git = (...args) => {
   const r = spawnSync('git', ['-c', 'user.name=T', '-c', 'user.email=t@example.com', ...args], { encoding: 'utf8' });
@@ -161,37 +159,35 @@ async function floor(t, opts = {}) {
   f.rebaseSignal = async () => f.workerText() + '\n' + f.bossText() + '\n' + String((f.card() || {}).notes) + '\n' + (await f.logs()).map((r) => r.reason || '').join('\n');
   f.logs = async () => {
     await f.hive.flushWrites();
-    const file = path.join(root(), 'log.jsonl');
-    return fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    return logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   };
   f.unmergedMails = async () => (await f.logs()).filter((r) => r.kind === 'review-boss-exception' && r.exception === 'unmerged' && r.id === ID);
   f.heldRows = async () => (await f.logs()).filter((r) => r.kind === 'review-held-unmerged');
   f.isDone = () => (f.card() || {}).status === 'done';
   f.closedNothing = () => f.isDone() && /nothing to merge/i.test(String((f.card() || {}).result));
   // Drives the floor to its outcome: each turn routes to the end (routeSettled awaits every in-flight git read, merge
-  // evaluation and typecheck) before the condition is read, so progress never waits on a clock. ms is a hang ceiling
-  // that only a stuck floor reaches, not a bound the floor must beat.
-  f.until = async (cond, what, ms = HANG_CEILING_MS) => {
-    const end = Date.now() + ms;
-    for (;;) {
+  // evaluation and typecheck) before the condition is read, so progress never waits on a clock. No deadline.
+  // `what` goes to stderr as the wait starts: the runner forwards it live, so a wait killed by the file cap is named.
+  f.until = (cond, what) => {
+    process.stderr.write(`f.until: waiting for ${what}\n`);
+    return until(async () => {
       try { await f.hive.routeSettled(); } catch { /* keep driving */ }
-      if (await cond()) return;
-      if (Date.now() >= end) break;
-      await sleep(20);
-    }
-    assert.ok(await cond(), 'timed out waiting for ' + what);
+      return cond();
+    });
   };
-  // Waits for the accept to land: the card closes, or a hold / a mail / a rebase request shows. Returns without
-  // failing on a quiet floor so the test's own assertions name the wrong behaviour.
-  f.settled = async (ms = 12000) => {
-    const end = Date.now() + ms;
-    while (Date.now() < end) {
-      try { await f.hive.routeSettled(); } catch { /* keep polling */ }
-      if (f.isDone() || (await f.unmergedMails()).length || /changed since|moved since|gone since|rebase|CONFIG|projects\.json/i.test(f.bossText() + f.workerText())) break;
-      await sleep(100);
-    }
-    await sleep(400);
-    try { await f.hive.routeSettled(); } catch { /* quiet */ }
+  // Returns once the harness is quiescent: no suite lane, queued job or pre-merge review left. It guesses no end
+  // state, so the test's own assertions name the wrong behaviour, negative ones included.
+  f.idle = async () => {
+    try { await f.hive.routeSettled(); } catch { /* keep polling */ }
+    const queue = f.hive.campSuiteQueue;
+    let ran = false;
+    const done = () => { ran = true; };
+    Promise.all([queue, f.hive.earlyConflictChain]).then(done, done);
+    await new Promise((r) => setImmediate(r));
+    return ran && queue === f.hive.campSuiteQueue && !f.hive.campSuitePending && !f.hive.campSuiteJobs.length && !f.hive.preMergeInFlight.size;
+  };
+  f.settled = async () => {
+    await until(f.idle);
     await f.hive.flushWrites();
   };
   // done -> (review opens -> accept) ; a floor whose done is refused before any review just settles.
@@ -242,4 +238,4 @@ async function accepted(t, opts = {}) {
 
 const heldText = (f) => f.bossText() + '\n' + f.workerText();
 
-module.exports = { HiveManager, ID, REVIEWER, TOKENS, CLEAN, sleep, git, gitOk, commit, DEMAKE, A, floor, nothingToMerge, accepted, heldText };
+module.exports = { HiveManager, ID, REVIEWER, TOKENS, CLEAN, git, gitOk, commit, DEMAKE, A, floor, nothingToMerge, accepted, heldText };

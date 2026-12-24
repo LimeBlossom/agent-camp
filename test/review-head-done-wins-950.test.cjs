@@ -11,6 +11,7 @@ const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const filedDigest = require('../test-support/boss-digest.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 // Every HiveManager prunes os.tmpdir()'s done-precheck-* dirs older than 10 min (DonePrechecks ctor), so in a shared tmp the
 // floors this file builds delete a long-running gate run's live precheck worktree. A private TMPDIR leaves that sweep only this file's own dirs.
@@ -125,8 +126,8 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
   f.bossDigest = () => filedDigest(f.hive, 'god-1').filter((m) => JSON.stringify(m).includes(ID));
   f.accept = (extra = {}) => ({ card: ID, head: f.head(), verdict: 'accept', fixes: [], escalate: false, coverage: [{ step: 1, evidence: 'feature.txt added' }], tokens: TOKENS, leftovers: [], ...extra });
   f.sendBack = (extra = {}) => ({ card: ID, head: f.head(), verdict: 'send_back', fixes: [{ where: 'feature.txt:1', scenario: 'an empty feature file', expected: 'a guard that refuses the empty file' }], escalate: false, coverage: [], leftovers: [], ...extra });
-  f.refusals = () => fs.readFileSync(path.join(root(), 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.kind === 'review-report' && e.ok === false);
-  f.logKinds = (kind) => fs.readFileSync(path.join(root(), 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.kind === kind);
+  f.refusals = () => logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.kind === 'review-report' && e.ok === false);
+  f.logKinds = (kind) => logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.kind === kind);
   f.waitRefusal = (n) => waitFor(() => f.refusals().length >= n, 'refusal ' + n);
   f.waitReview = () => waitFor(() => !!f.openReview(), 'the review card');
   return f;

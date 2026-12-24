@@ -4,17 +4,16 @@ import { providerEmitsSessionStart } from './spawnStall';
 
 export interface DormancyAgent { dormant?: boolean; archived?: boolean; isGod?: boolean }
 
-/** After a pooled spawn that left no PTY behind, puts the never-started agent back to dormant when its roster
- *  says it is restorable. Anything else (a PTY came up, the spawn was not pooled) leaves dormancy alone. */
+/** After a spawn that left no PTY behind, puts the never-started agent back to dormant when its roster
+ *  says it is restorable. A spawn that brought up a PTY leaves dormancy alone. */
 export function restoreDormancyAfterRefusedSpawn(a: {
-  pooled: boolean;
   id: string | undefined;
   hasPty: boolean;
   agent: DormancyAgent | undefined;
   restorable: unknown;
   setDormancy: (r: { dormant: string[]; archived: string[] }) => void;
 }): void {
-  if (!a.pooled || !a.id || a.hasPty) return;
+  if (!a.id || a.hasPty) return;
   const restore = agentsToRestoreAfterRefusedSpawn(a.id, a.agent, { live: false, restorable: rosterIdsOf(a.restorable).includes(a.id) });
   if (restore.dormant.length) a.setDormancy(restore);
 }

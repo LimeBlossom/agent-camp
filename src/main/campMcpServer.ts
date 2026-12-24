@@ -7,11 +7,16 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
+import { setMergeEvalEntry } from './mergeEvalHost';
 import { getCampMcpTools, handleCampMcpCallAwaited, settleToolCall } from './campTools';
 import { handleWorkerToolCall, workerToolsFor } from './workerTools';
 import { campRoleFor } from './campRole';
 import { queueToolGateRefusal } from './friction';
 import { DISPATCHER_TOOL_REFUSAL, dispatcherMayCall } from '../shared/bossLane';
+
+// merge_preflight runs for minutes. It runs in the merge evaluation child, built beside this entry, so this process's one
+// thread keeps answering the other tools.
+setMergeEvalEntry(join(__dirname, 'mergeEvalChild.js'));
 
 const PROTOCOL_VERSION = '2024-11-05';
 const hiveRoot = process.env.HIVE_ROOT ?? '';
@@ -26,13 +31,14 @@ const isWorker = role === 'worker';
 const isDispatcher = role === 'dispatcher';
 const isOwner = role === 'owner';
 
-/** Camp's health check reads this to tell a Boss whose camp server never started. */
-function checkIn(): void {
+/** camp-mcp.json: Camp's health check reads it to tell a Boss whose camp server never started.
+ *  camp-tools.json: this session has its tool list, so the launch pacer may start the next one. */
+function checkIn(file: 'camp-mcp.json' | 'camp-tools.json'): void {
   if (!hiveRoot || !agentId) return;
   try {
     const dir = join(hiveRoot, 'agents', agentId);
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, 'camp-mcp.json'), JSON.stringify({ pid: process.pid, at: new Date().toISOString(), agentId }));
+    writeFileSync(join(dir, file), JSON.stringify({ pid: process.pid, at: new Date().toISOString(), agentId }));
   } catch { /* the health check reports the missing check-in */ }
 }
 
@@ -47,13 +53,14 @@ function handle(req: Rpc): void {
   if (id === undefined || id === null) return;
   switch (method) {
     case 'initialize':
-      if (isOwner && !isWorker && !isDispatcher) checkIn();
+      if (isOwner && !isWorker && !isDispatcher) checkIn('camp-mcp.json');
       send({ id, result: { protocolVersion: PROTOCOL_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'camp', version: '1.0.0' } } });
       return;
     case 'ping':
       send({ id, result: {} });
       return;
     case 'tools/list':
+      if (isWorker || isDispatcher || isOwner) checkIn('camp-tools.json');
       send({ id, result: { tools: isWorker ? workerToolsFor(hiveRoot, agentId) : isDispatcher ? getCampMcpTools(hiveRoot).filter((t) => dispatcherMayCall(t.name)) : isOwner ? getCampMcpTools(hiveRoot) : [] } });
       return;
     case 'tools/call': {

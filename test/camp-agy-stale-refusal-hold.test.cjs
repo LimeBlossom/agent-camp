@@ -43,6 +43,7 @@ function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
     'currentForNotice',
     'candidateFor',
     'holdDormantHardStep',
+    'stallWorkOf',
     'limitBeat'
   ];
   const bodies = fnNames.map((name) => {
@@ -163,6 +164,10 @@ function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
     hardStepEntry: tierPick.hardStepEntry,
     isLocalModel,
     HARD_MODEL_WAIT,
+    engineSetOnCard: () => undefined,
+    dormantCardEngine: () => null,
+    isAgentSdkAgent: () => false,
+    holdDormantCardEngine: () => assert.fail('no card here sets an engine'),
     entryLabel: (e) => `${e.provider}/${e.model ?? 'default'}`,
     writeHandoff: async () => {},
     limitLockNotices: new providerLimits.LimitLockNotices(() => false, () => {}),
@@ -225,6 +230,7 @@ function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
     // Card 2410: engine holds read by candidateFor; the first-turn check runs at the top-level, outside these cases.
     engineOutages: new (loadTs('src/main/engineOutage.ts').EngineOutages)({ log: () => {} }),
     checkFirstTurns: () => {},
+    stuckEscalator: { holds: () => false, sweepMoved: () => {} },
     console: { log: () => {}, error: () => {}, warn: () => {} }
   };
 

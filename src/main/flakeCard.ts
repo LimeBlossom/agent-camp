@@ -39,12 +39,28 @@ export function rootCauseBrief(intro: string, tests: readonly string[]): string 
   ].join('\n');
 }
 
-function evidenceLine(test: string, mergeCardId: string | null): string {
-  return `- ${test} (${new Date().toISOString()}, ${mergeCardId ?? 'no card'})`;
+function evidenceLine(test: string, mergeCardId: string | null, message?: string): string {
+  return `- ${test} (${new Date().toISOString()}, ${mergeCardId ?? 'no card'})${message ? `: ${message}` : ''}`;
+}
+
+/** What follows `- <test> (` on that test's own evidence line. The date keeps test `a` off the line of test `a (b)`. */
+const EVIDENCE_TAIL = /^(\d{4}-\d\d-\d\dT[\d:.]+Z, [^)]*\))(?:: (.*))?$/;
+
+/** The description with this sighting on the test's one line, or undefined when it says nothing new. */
+function withSighting(description: string, test: string, mergeCardId: string | null, message?: string): string | undefined {
+  const lines = description.replace(/\s+$/, '').split('\n');
+  const prefix = `- ${test} (`;
+  const at = lines.findIndex((l) => l.startsWith(prefix) && EVIDENCE_TAIL.test(l.slice(prefix.length)));
+  if (at < 0) return [...lines, evidenceLine(test, mergeCardId, message)].join('\n');
+  const [, firstSeen, shown] = EVIDENCE_TAIL.exec(lines[at].slice(prefix.length)) as RegExpExecArray;
+  if (!message || shown === message) return undefined;
+  // The list is headed "first seen": the date and merge card stay, only the message is the newest.
+  lines[at] = `${prefix}${firstSeen}: ${message}`;
+  return lines.join('\n');
 }
 
 /** Logs a gate flake and files or extends the one open deflake card for its file. */
-export function suiteFlakeSeen(this: HiveManager, mergeCardId: string | null, rawFlake: { file: string; test: string; gateFlakes?: number; gateFileLevelOnly?: boolean; gateIndex?: number; gateFiles?: string[] }): void {
+export function suiteFlakeSeen(this: HiveManager, mergeCardId: string | null, rawFlake: { file: string; test: string; message?: string; gateFlakes?: number; gateFileLevelOnly?: boolean; gateIndex?: number; gateFiles?: string[] }, where: { repo?: string; target?: string } | undefined): void {
   const { gateFlakes = 1, gateFileLevelOnly = false, gateIndex = 0, gateFiles = [], ...flake } = rawFlake;
   this.appendLog({ kind: 'suite-flake', cardId: mergeCardId, ...flake });
   if (!flake.file) return;
@@ -57,16 +73,16 @@ export function suiteFlakeSeen(this: HiveManager, mergeCardId: string | null, ra
   const ledger = (this.readLedger() ?? []) as HiveTask[];
   const open = ledger.find((t) => !!t && t.status !== 'done' && t.title === title);
   if (open) {
-    const description = String(open.description ?? '');
-    if (description.split('\n').some((l) => l.startsWith(`- ${flake.test} (`))) return;
-    if (this.patchTask(open.id, { description: `${description.replace(/\s+$/, '')}\n${evidenceLine(flake.test, mergeCardId)}` } as Partial<Omit<HiveTask, 'id'>>)) {
+    const description = withSighting(String(open.description ?? ''), flake.test, mergeCardId, flake.message);
+    if (description === undefined) return;
+    if (this.patchTask(open.id, { description } as Partial<Omit<HiveTask, 'id'>>)) {
       this.appendLog({ kind: 'deflake-card-extended', id: open.id, file: flake.file, test: flake.test });
     }
     return;
   }
   const slug = flake.file.replace(/^.*\//, '').replace(/\.test\.c?[jt]s$/, '').replace(/[^a-zA-Z0-9-]+/g, '-');
   const id = `deflake-${slug}-${Date.now().toString(36)}`;
-  const card = { id, title, description: `${deflakeBrief(flake.file)}\n${evidenceLine(flake.test, mergeCardId)}`, brief: rootCauseBrief(deflakeBrief(flake.file), [flake.test]), steps: [...ROOT_CAUSE_STEPS].map((x) => ({ ...x })), bugOrigin: originFor(this, ledger, flake.file, undefined, mergeCardId), assignment: 'pool', project: 'PokeCamp', status: 'todo', dependsOn: [], priority: DEFLAKE_PRIORITY, tests: false, createdAt: new Date().toISOString() } as HiveTask;
+  const card = { id, title, description: `${deflakeBrief(flake.file)}\n${evidenceLine(flake.test, mergeCardId, flake.message)}`, brief: rootCauseBrief(deflakeBrief(flake.file), [flake.test]), steps: [...ROOT_CAUSE_STEPS].map((x) => ({ ...x })), bugOrigin: originFor(this, ledger, flake.file, where, mergeCardId), assignment: 'pool', project: 'PokeCamp', status: 'todo', dependsOn: [], priority: DEFLAKE_PRIORITY, tests: false, createdAt: new Date().toISOString() } as HiveTask;
   if (this.addTask(card)) this.appendLog({ kind: 'deflake-card-filed', id, file: flake.file, test: flake.test });
 }
 
@@ -118,11 +134,12 @@ function originFor(h: HiveManager, ledger: readonly HiveTask[], testFile: string
   }
 }
 
-/** The repo and target a fix card's origin is searched in: the filing merge card's newest link, else the ledger's. */
+/** The repo and target a fix card's origin is searched in when the caller has none: the filing merge card's newest
+ *  link. Never another card's link, which can name another project's repo. */
 export function originSource(this: HiveManager, cardId?: string): { repo: string; target: string } {
   const ledger = (this.readLedger() ?? []) as HiveTask[];
   const own = cardId ? mergeLinksOf(ledger.filter((c) => !!c && c.id === cardId)) : [];
-  const link = own[own.length - 1] ?? mergeLinksOf(ledger).slice(-1)[0];
-  if (!link) throw new Error('no merge link on the ledger names a repo');
+  const link = own[own.length - 1];
+  if (!link) throw new Error('the gate named no repo and the merge card has no merge link');
   return { repo: link.repo, target: link.target };
 }

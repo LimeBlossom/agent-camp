@@ -40,8 +40,9 @@ function commit(repo, at, rel, text) {
 /** main holds base (dated before the card); BRANCH forks from it with two commits dated after. `shape` decides how main
  *  holds them: 'ancestor' fast-forwards them, 'picked' cherry-picks them (new shas, same patches), 'new' takes only
  *  the first, 'empty' gives the branch no commit of its own. `card` replaces the card fields (a legacy card passes only
- *  what an old card had). */
-async function floor(t, shape, card) {
+ *  what an old card had). `projects` (repo -> entries) writes projects.json and wires the hive as the app does, with no
+ *  pinned repo map; without it the map is pinned. */
+async function floor(t, shape, card, { projects } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'landed-417-'));
   t.after(() => rmTree(root));
   const home = path.join(root, 'home');
@@ -65,7 +66,10 @@ async function floor(t, shape, card) {
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'bulbasaur', name: 'Bulbasaur', provider: 'claude', cwd: home });
-  hive.setFfMergeDeps({ repos: { HoHo: repo } });
+  if (projects) {
+    fs.writeFileSync(path.join(hive.root(), 'projects.json'), JSON.stringify(projects(repo)));
+    hive.setFfMergeDeps({ localOnlyAgents: () => [] });
+  } else hive.setFfMergeDeps({ repos: { HoHo: repo } });
   let reviews = 0;
   hive.setMergeReviewer({ reviewBranch: async () => { reviews += 1; return { ok: true, skipped: false, blocking: [], nonBlocking: [] }; } });
   hive.writeTasks([card ?? {
@@ -100,6 +104,27 @@ test('a fast-forwarded head closes at the pre-merge review with no review run', 
   await f.hive.flushWrites();
   assert.equal(f.reviews(), 0, 'no model review ran');
   assertClosed(f);
+});
+
+const projectCard = (project) => ({
+  id: CARD, title: 'landed card', assignee: 'bulbasaur', status: 'todo', project, branch: BRANCH, dependsOn: [],
+  createdAt: CREATED_AT, steps: [{ title: 'work', kind: 'code' }], tokens: TOKENS, notes: 'bulbasaur: done sent'
+});
+
+test('wired as the app wires it (projects.json, no pinned repo map), a landed card closes', async (t) => {
+  const f = await floor(t, 'ancestor', projectCard('HoverboardHostile'), { projects: (repo) => [{ name: 'HoverboardHostile', repo, base: TARGET }] });
+  assert.equal(f.openReview(), undefined, 'no review card opens');
+  assertClosed(f);
+});
+
+test('a send-back reads the target from the projects.json base, not from the branch the main tree has checked out', async (t) => {
+  const f = await floor(t, 'ancestor', projectCard('Side Game'), { projects: (repo) => [{ name: 'Side Game', repo, base: 'trunk' }] });
+  // The work is on trunk only: the checked-out main goes back to the base commit.
+  git(f.repo, LATER_AT, 'branch', 'trunk', TARGET);
+  git(f.repo, LATER_AT, 'reset', '-q', '--hard', f.base);
+  f.sendBack();
+  assertClosed(f);
+  assert.equal(f.cardNow().review.merged.target, 'trunk');
 });
 
 test('a cherry-picked equivalent closes when a review card would open', async (t) => {
@@ -165,4 +190,59 @@ test('a head with no work past the base, or a card older than the target, stays 
   old.hive.patchTask(CARD, { createdAt: CREATED_AT, review: undefined });
   assert.equal(old.openReview(), undefined);
   assertClosed(old);
+});
+
+const ROUND2 = `${BRANCH}-round2`;
+/** The card's own branch landed, the card was reopened, and the worker's new commit sits on a second branch. */
+async function reopened(t) {
+  const f = await floor(t, 'ancestor');
+  git(f.repo, LATER_AT, 'checkout', '-q', '-b', ROUND2);
+  const head = commit(f.repo, LATER_AT, 'round2.txt', 'round 2\n');
+  git(f.repo, LATER_AT, 'checkout', '-q', TARGET);
+  const done = { id: 'm2', from: 'bulbasaur', to: 'god', act: 'done', subject: 'Done ' + CARD, body: 'Implemented on branch ' + ROUND2 + ' @ ' + head.slice(0, 8), timestamp: new Date().toISOString(), writtenAt: Date.now() };
+  const initial = { repo: f.repo, branch: ROUND2, head, target: TARGET, testLine: '# pass 1', cardId: CARD };
+  const landRound2 = () => git(f.repo, LATER_AT, 'merge', '--ff-only', '-q', ROUND2);
+  return { ...f, tip: head, done, initial, landRound2 };
+}
+function assertOpen(f, why) {
+  assert.notEqual(f.cardNow().status, 'done', why);
+  assert.equal(f.closes().length, 0, why);
+}
+
+test('a reopened card whose new work is on a second branch opens a review; once that lands it closes at the new head', async (t) => {
+  const f = await reopened(t);
+  f.hive.openReviewCard(CARD, { ...f.initial });
+  assertOpen(f, 'the held branch and head are not on the target');
+  f.landRound2();
+  f.hive.patchTask(CARD, { review: undefined });
+  assert.equal(f.hive.openReviewCard(CARD, { ...f.initial }), undefined);
+  assertClosed(f);
+});
+
+test('a review opened from a done alone reads the second branch from the done', async (t) => {
+  const f = await reopened(t);
+  f.hive.openReviewCard(CARD, { done: f.done });
+  assertOpen(f, 'the done names a branch that is not on the target');
+});
+
+test('a send-back of a head on the second branch goes to the worker', async (t) => {
+  const f = await reopened(t);
+  f.hive.reviewSendBack(f.cardNow(), { fixes: [{ where: 'a.txt', scenario: 's', expected: 'e' }], escalate: false }, 'reviewer', f.tip);
+  assertOpen(f, 'the reviewed head is not on the target');
+  assert.equal(f.cardNow().reviewSendBacks, 1, 'the send-back went through');
+});
+
+test('the pre-merge review runs on the second branch', async (t) => {
+  const f = await reopened(t);
+  await f.hive.runPreMergeReviewAndFinish('bulbasaur', 'god', f.done, f.initial, f.hive.readLedger(), [{ id: 'god', name: 'Boss' }, { id: 'bulbasaur', name: 'Bulbasaur' }], false);
+  await f.hive.flushWrites();
+  assert.equal(f.reviews(), 1, 'the new head is reviewed');
+  assert.notEqual(f.cardNow().review?.merged?.head, f.own.at(-1), 'the old head is not recorded as the merge');
+  assert.equal(f.closes().length, 0);
+});
+
+test('a hold on the second branch stays held', async (t) => {
+  const f = await reopened(t);
+  f.hive.holdForBoss('bulbasaur', 'god', f.initial, 'not merged', 'the merge was refused');
+  assertOpen(f, 'the held branch is not on the target');
 });

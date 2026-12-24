@@ -13,6 +13,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText: hiveLogText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { MergeReviewer } = loadTs('src/main/mergeReview.ts');
@@ -104,7 +105,7 @@ async function floor(t, { withReviewer, review = 'VERDICT: {"ok": true, "why": "
       JSON.stringify({ to: 'boss', act: 'done', subject: 'c done', body: 'Branch: ' + BRANCH + '\n' + GREEN_TEST + '\n' + TOKEN_REVIEW }));
     hive.routeOnce();
   };
-  const logText = () => { try { return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8'); } catch { return ''; } };
+  const logText = () => { try { return hiveLogText(hive); } catch { return ''; } };
   const card = () => hive.cardRecord('c');
   const targetHead = () => git('-C', repo, 'rev-parse', TARGET);
   return { hive, repo, wt, original, targetBefore, agents, suites, reviews, workerDone, logText, card, targetHead };

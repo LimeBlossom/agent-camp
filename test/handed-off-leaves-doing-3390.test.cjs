@@ -16,6 +16,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { computeWaitingOn } = loadTs('src/shared/waitingOn.ts');
@@ -50,7 +51,7 @@ async function floor(t, c = card('c', CLAIM), more = []) {
 }
 
 const kinds = (f, c) => computeWaitingOn(c, f.hive.tasks().tasks).map((w) => w.kind);
-const log = (f) => (f.hive.appends.flushSync(), fs.readFileSync)(path.join(f.hive.root(), 'log.jsonl'), 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
+const log = (f) => logText(f.hive).split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l));
 
 /** The hand-off contract: out of doing, no claim, the control card untouched. */
 function assertLeftDoing(f, status = 'todo') {

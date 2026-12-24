@@ -15,6 +15,7 @@ const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { CAMP_MCP_TOOLS, handleCampMcpCall } = loadTs('src/main/campTools.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -161,9 +162,7 @@ async function routerRig(t) {
       .map((f) => JSON.parse(fs.readFileSync(path.join(root, 'agents', id, 'inbox', f), 'utf8')));
   const logEvents = () => {
     hive.flushWritesSync();
-    const p = path.join(root, 'log.jsonl');
-    if (!fs.existsSync(p)) return [];
-    return fs.readFileSync(p, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    return logText(hive).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   };
 
   return { hive, roster, switcher, cfg, send, inbox, logEvents, getHookCalls: () => hookCalls };

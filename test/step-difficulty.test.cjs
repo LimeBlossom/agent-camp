@@ -65,7 +65,7 @@ test('an invalid step difficulty is refused, naming the step and the allowed val
     assert.match(err, /steps\[1\]/);
     assert.match(err, /easy, normal, hard/);
   }
-  assert.match(stepsError([{ title: 'x', kind: 'code', effort: 'high' }]), /title, kind and difficulty/);
+  assert.match(stepsError([{ title: 'x', kind: 'code', model: 'x' }]), /title, kind, difficulty and effort/);
 });
 
 // 2. The current step's difficulty picks the model; the card's is the fallback.

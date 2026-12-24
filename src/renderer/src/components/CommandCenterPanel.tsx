@@ -51,6 +51,7 @@ import { agentModelLabel } from '@shared/modelLabel';
 import type { AgentModelEntry } from '@shared/modelEntry';
 import { useRtl } from '@/i18n/useDirection';
 import { FeedbackPanel } from './FeedbackPanel';
+import { WithQueuedPin } from './QueuedPin';
 import { useLiveModelCatalog } from '@/hooks/useLiveModelCatalog';
 import { useSdkState } from '@/hooks/useSdkState';
 import { bossHeadless, sdkAgentView } from '../../../shared/sdkAgentView';
@@ -1088,30 +1089,34 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
               return (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }} data-testid="boss-pin">
                   <span style={{ fontSize: 11, color: 'var(--cth-ink-500)', flexShrink: 0 }}>Pin</span>
-                  {bossPin && (
-                    <>
+                  <WithQueuedPin
+                    agentId={a.id} name={a.name} pin={bossPin}
+                    stored={bossPin && (
                       <span style={{ fontSize: 12, color: 'var(--cth-ink-900)', overflowWrap: 'anywhere' }}>
                         {tierEntryText(bossPin)}
                         {pinExclusion && <span style={{ color: 'var(--cth-coral)' }}> (not used: {pinExclusion})</span>}
                       </span>
-                      <PixelButton variant="secondary" size="sm" title={`Clear the pin on ${entryLabel(bossPin)}`} onClick={() => { showErr(''); void window.cth.clearAgentPin(a.id); }}>clear pin</PixelButton>
-                    </>
-                  )}
-                  <select
-                    value=""
-                    disabled={pinChoices.length === 0}
-                    onChange={(e) => {
-                      const choice = pinChoices.find((c) => pinKey(c) === e.target.value);
-                      if (!choice) return;
-                      showErr('');
-                      void window.cth.pinAgentModel(a.id, { provider: choice.provider, ...(choice.model ? { model: choice.model } : {}) })
-                        .then((r) => { if (!r.ok) showErr(r.error ?? 'pin refused'); });
-                    }}
-                    style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, padding: '2px 4px', background: 'var(--cth-cream-100)', color: 'var(--cth-ink-900)', border: 'none', boxShadow: 'inset 0 0 0 1px var(--cth-ink-100)' }}
-                  >
-                    <option value="">{bossPin ? 'pin another…' : 'none: pin a model…'}</option>
-                    {pinChoices.map((c) => <option key={pinKey(c)} value={pinKey(c)}>{tierEntryText(c)}</option>)}
-                  </select>
+                    )}
+                    clear={(title) => (
+                      <PixelButton variant="secondary" size="sm" title={title} onClick={() => { showErr(''); void window.cth.clearAgentPin(a.id); }}>clear pin</PixelButton>
+                    )}
+                  >{(placeholder) => (<>
+                    <select
+                      value=""
+                      disabled={pinChoices.length === 0}
+                      onChange={(e) => {
+                        const choice = pinChoices.find((c) => pinKey(c) === e.target.value);
+                        if (!choice) return;
+                        showErr('');
+                        void window.cth.pinAgentModel(a.id, { provider: choice.provider, ...(choice.model ? { model: choice.model } : {}) })
+                          .then((r) => { if (!r.ok) showErr(r.error ?? 'pin refused'); });
+                      }}
+                      style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, padding: '2px 4px', background: 'var(--cth-cream-100)', color: 'var(--cth-ink-900)', border: 'none', boxShadow: 'inset 0 0 0 1px var(--cth-ink-100)' }}
+                    >
+                      <option value="">{placeholder}</option>
+                      {pinChoices.map((c) => <option key={pinKey(c)} value={pinKey(c)}>{tierEntryText(c)}</option>)}
+                    </select>
+                  </>)}</WithQueuedPin>
                 </div>
               );
             })()}

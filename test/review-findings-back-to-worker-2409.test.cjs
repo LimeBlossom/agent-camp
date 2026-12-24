@@ -12,6 +12,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
 const { reviewVerdictOf } = loadTs('src/shared/closeFields.ts');
@@ -192,7 +193,7 @@ function liveWorker(f) {
   f.hive.setFreshStartHook((agentId, cardId, repick) => { fresh.push([agentId, cardId, repick]); });
   return fresh;
 }
-const reworkRows = (f) => (f.hive.flushWritesSync(), fs.readFileSync(path.join(f.home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n')
+const reworkRows = (f) => (f.hive.flushWritesSync(), logText(f.hive).trim().split('\n')
   .map((l) => JSON.parse(l)).filter((r) => r.kind === 'rework' && r.id === 'c1'));
 
 test(`review send-back ${REVIEW_ESCALATE_AT} restarts a live worker with a model repick and logs the escalation`, async (t) => {

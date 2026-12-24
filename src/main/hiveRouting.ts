@@ -1,6 +1,8 @@
 // HiveManager: message routing (normalize, routeMessage, drainOutboxes, drop notices, writeTasks).
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
 import { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT } from '../shared/agentArchive';
+import { applySetEffort, SET_EFFORT_ACT } from '../shared/setEffort';
+import { saveEffort, settingEffort } from './effortSetting';
 import { ARCHIVE_FILE } from '../shared/doneArchiveRead';
 import { ARCHIVE_LOCK, DONE_ARCHIVE_FIRST_SWEEP_MS, DONE_ARCHIVE_SWEEP_MS, DoneArchiveIndex, type DoneArchiveMigration, type DoneArchiveSweep, fsyncPath, sweepArchive, tryLock, unlock, verifyMigration } from './doneArchive';
 import { BOSS_PUSH_ACT } from './bossPush';
@@ -577,7 +579,7 @@ export function tellSenderOfDrop(this: HiveManager, sender: string, file: string
     const hit = cards.filter((c) => raw.includes(c as string) || file.includes(c as string));
     const named = hit.length ? hit : cards;
     this.routeMessage(this.normalize({
-      to: 'boss',
+      to: godId,
       act: 'inform',
       bossKind: 'dropped-done',
       subject: `${sender}'s done was dropped (${file}): not delivered`,
@@ -717,6 +719,15 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
           const receiptWritten = this.writeEditReceipt(id, receiptId, partial.act, partial.body, outcome);
           // The waiting tool answers the refusal from its receipt; mail it only when no receipt got written.
           if (!receiptWritten && outcome.refusalMail) this.deliverTaskRefusalMail(id, outcome.refusalMail);
+          this.store.rename(full, join(outbox, '.sent', f));
+          routed++;
+          continue;
+        }
+        if ((partial.act as string | undefined) === SET_EFFORT_ACT) {
+          const applied = this.isGod(id)
+            ? applySetEffort(partial.body, { current: settingEffort, save: saveEffort, log: (row) => this.appendLog({ kind: 'effort-set', agentId: id, ...row }) })
+            : { ok: false, error: 'the effort setting is the Boss\'s to change' };
+          if (!applied.ok) this.appendLog({ kind: 'effort-set-refused', agentId: id, reason: applied.error });
           this.store.rename(full, join(outbox, '.sent', f));
           routed++;
           continue;
@@ -968,6 +979,23 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     let landing: 'reviewer' | 'review-deferred' | 'declined' | null = null;
     // The merge child's answer for this done, so the landing settle reads no git on the router path (card 3045).
     let ffAnswer: HiveManager['presetFfResult'] = null;
+    let reported = !!evidence;
+    const finishDone = (alreadyReported: boolean): void => {
+      this.ffEvals.delete(full);
+      this.campSuiteOutbox.delete(full);
+      this.campSuiteRetries.delete(full);
+      this.clearVerifying(full);
+      this.endGateHold(full, 'released');
+      if (routedCard) this.appendLog({ kind: 'done-to-reviewer', from: msg.from, id: routedCard.id, subject: msg.subject ?? '' });
+      else this.routeMessage(msg, alreadyReported ? { doneAlreadyReported: true } : undefined);
+      if (msg.rework) {
+        const reworked = this.withGitReads(writtenAtMs, () => this.applyRework(msg.from, msg));
+        this.writeEditReceipt(msg.from, (partial as { receiptId?: unknown }).receiptId, 'rework', { rework: msg.rework, to: msg.to, subject: msg.subject }, reworked);
+      }
+      this.store.rename(full, archived);
+      routed++;
+      this.fileRepliedInbox(msg.from, partial, msg.to, writtenAtMs);
+    };
     try {
       this.wakeCardsForDone(msg.from, msg, writtenAtMs);
       // Card 3045: the merge evaluation's git runs in the merge child; the done waits here until it answers.
@@ -1012,6 +1040,9 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
       if (typeof instruction === 'string') msg.body = `${msg.body ?? ''}\n\n${instruction}`;
       if (instruction && typeof instruction !== 'string') {
         const retries = evidence ? (this.campSuiteRetries.get(full) ?? 0) + 1 : 0;
+        // Review comes before the queue: with no clearance the done is reviewed now, outside the suite lane.
+        const reviewCard = pendingCard ?? routedCard?.id;
+        const cleared = retries > MAX_CAMP_SUITE_RETRIES ? null : this.clearForQueue(instruction, reviewCard, !!routedCard);
         if (retries > MAX_CAMP_SUITE_RETRIES) {
           const reason = 'The target or worker commit kept moving during the full Camp suite. Send a fresh done for the current commits.';
           const doneCard = msg.cardId ?? pendingCard ?? this.wakeCardsForDone(msg.from, msg, writtenAtMs)[0];
@@ -1019,7 +1050,26 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
           if (doneCard && !this.returnDeclinedToPool({ branch: instruction.branch, reason, cardId: doneCard }, msg.from)) this.cardMove(doneCard, `${mail.subject}: ${mail.body}`);
           msg.body = `${msg.body ?? ''}\n\nAuto-merge declined: ${reason}`;
           landing = 'declined';
+        } else if (!cleared) {
+          const plan = instruction;
+          const root = this.root();
+          if (!reported) try { this.doneReportedObserver?.(msg.from); } catch { /* observer error */ }
+          reported = true;
+          const step = this.reviewBeforeQueue(plan, { msg, ...(reviewCard ? { cardId: reviewCard } : {}), reviewBound: !!routedCard, waiter: { full, finish: () => {
+            if (this.root() === root && this.store.exists(full)) { finishDone(true); return; }
+            this.campSuiteOutbox.delete(full);
+            this.campSuiteRetries.delete(full);
+            this.clearVerifying(full);
+          } } });
+          if (step === 'waiting') {
+            if (evidence) this.settleSuiteLanding(full, 'requeued', plan.candidate);
+            pending = true;
+            this.campSuiteOutbox.set(full, null);
+            noteOutboxSkip(this, full, msg.from, 'review-before-queue', { branch: plan.branch });
+            if (pendingCard) this.markVerifying(full, pendingCard, plan.branch);
+          }
         } else {
+          const instruction = cleared;
           if (retries > 0) this.campSuiteRetries.set(full, retries);
           // A re-queue settles the open landing wait first, so the queue place follows the head the job left.
           if (evidence) this.settleSuiteLanding(full, 'requeued', instruction.candidate);
@@ -1029,7 +1079,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
           this.campSuiteOutbox.set(full, null);
           noteOutboxSkip(this, full, msg.from, 'camp-suite-queued', { branch: instruction.branch });
           if (pendingCard) this.markVerifying(full, pendingCard, instruction.branch);
-          if (!evidence) try { this.doneReportedObserver?.(msg.from); } catch { /* observer error */ }
+          if (!reported && cleared.cleared !== 'merge-review') try { this.doneReportedObserver?.(msg.from); } catch { /* observer error */ }
           const root = this.root();
           this.queueCampSuite(instruction, () => {
             if (this.root() !== root || !this.store.exists(full)) {
@@ -1051,7 +1101,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
             const wait = this.suiteLandingWait(full, { gtLane: instruction.kind === 'GT', repo: instruction.repo, target: instruction.target, branch: instruction.branch, ...(pendingCard ? { cardId: pendingCard } : {}), evidence: result });
             this.routeOnce();
             return wait;
-          }, undefined, { agentId: msg.from, full, ...(pendingCard ? { cardId: pendingCard } : {}), ...(pendingCard && this.replayedReviewDones.has(pendingCard) ? { replay: true } : {}) }, (message, head, onTarget) => {
+          }, undefined, { agentId: msg.from, full, ...(pendingCard ? { cardId: pendingCard } : {}), ...(pendingCard && this.replayedReviewDones.has(pendingCard) ? { replay: true } : {}) }, (message, head, onTarget, timeouts) => {
             if (this.root() !== root || !this.store.exists(full)) {
               this.campSuiteOutbox.delete(full);
               this.campSuiteRetries.delete(full);
@@ -1063,10 +1113,19 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
             // The head ran its suite the most times it may: no row for this file, it is declined as a dropped hold is.
             const capped = head?.cap === true;
             if (capped) this.gateHolds.end(full);
-            const state = capped ? 'dropped' : this.gateHolds.fail(full, { ...(cardId ? { cardId } : {}), branch: instruction.branch, reason: message, ...(head ? { headKey: head.headKey, headRef: head.headRef } : {}), ...(onTarget ? { onTarget } : {}) }, Date.now(), head?.retryAt);
+            const state = capped ? 'dropped' : this.gateHolds.fail(full, { ...(cardId ? { cardId } : {}), branch: instruction.branch, reason: message, ...(head ? { headKey: head.headKey, headRef: head.headRef } : {}), ...(onTarget ? { onTarget } : {}), ...(timeouts ? { timeouts } : {}) }, Date.now(), head?.retryAt);
             this.saveGateHolds();
             this.revokeSizeSkip(cardId, 'gate-unknown');
-            if (state === 'dropped') {
+            if (state === 'dropped' && timeouts) {
+              // Card 693: timed-out files say nothing about the branch, so a spent hold is parked and the Boss told once, never declined.
+              const first = this.gateHolds.park(full, { ...(cardId ? { cardId } : {}), branch: instruction.branch, reason: message, ...(head ? { headKey: head.headKey, headRef: head.headRef } : {}), timeouts }, Date.now(), this.store.stat(full)?.mtimeMs);
+              this.saveGateHolds();
+              this.settleSuiteLanding(full, 'gate-held');
+              this.appendLog({ kind: 'gate-hold', state: 'parked', path: full, ...(cardId ? { id: cardId } : {}), branch: instruction.branch, reason: message });
+              this.campSuiteOutbox.delete(full);
+              this.campSuiteRetries.delete(full);
+              if (first) this.send({ to: this.registry().godId ?? 'god', act: 'inform', subject: `${cardId ?? instruction.branch}: the merge gate could not verify the branch`, body: `${instruction.branch} is not merged and not declined: these test files ran past the time limit on every try, and nothing shows the branch caused it: ${timeouts.join(', ')}. The done stays held. Sending it again or moving the branch starts new tries.` }, 'harness');
+            } else if (state === 'dropped') {
               // One head-cap line per head: the files it drops after the first say nothing new.
               const capRow = capped && head ? this.gateHolds.heads.get(head.headKey) : undefined;
               if (capRow && !capRow.capLogged) {
@@ -1093,20 +1152,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     } finally {
       if (!pending) {
         if (evidence) this.settleSuiteLanding(full, landing ?? (routedCard ? 'reviewer' : suiteLandingOutcome(this, full, evidence, ffAnswer)));
-        this.ffEvals.delete(full);
-        this.campSuiteOutbox.delete(full);
-        this.campSuiteRetries.delete(full);
-        this.clearVerifying(full);
-        this.endGateHold(full, 'released');
-        if (routedCard) this.appendLog({ kind: 'done-to-reviewer', from: msg.from, id: routedCard.id, subject: msg.subject ?? '' });
-        else this.routeMessage(msg, evidence ? { doneAlreadyReported: true } : undefined);
-        if (msg.rework) {
-          const reworked = this.withGitReads(writtenAtMs, () => this.applyRework(msg.from, msg));
-          this.writeEditReceipt(msg.from, (partial as { receiptId?: unknown }).receiptId, 'rework', { rework: msg.rework, to: msg.to, subject: msg.subject }, reworked);
-        }
-        this.store.rename(full, archived);
-        routed++;
-        this.fileRepliedInbox(msg.from, partial, msg.to, writtenAtMs);
+        finishDone(reported);
       }
     }
     if (pending) continue;

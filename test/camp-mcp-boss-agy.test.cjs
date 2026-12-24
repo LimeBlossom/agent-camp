@@ -11,6 +11,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 
@@ -37,10 +38,8 @@ function fixture(t) {
 
 const readServers = (p) => JSON.parse(fs.readFileSync(p, 'utf8')).mcpServers;
 const promptOf = (inj) => inj.args.join('\n');
-const logKinds = (hiveHome) => {
-  const p = path.join(hiveHome, 'hive', 'log.jsonl');
-  if (!fs.existsSync(p)) return [];
-  return fs.readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+const logKinds = (hive) => {
+  return logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
 };
 
 test('an agy Boss spawn registers the camp server in agy\'s user mcp_config.json, keeping the user\'s servers', async (t) => {
@@ -101,8 +100,8 @@ test('a Boss whose camp server never checks in is logged as camp-mcp-missing and
   hive.emit = (ch, payload) => { if (ch === 'hive:degraded') raised.push(payload); };
   hive.setCampMcpCheckDelayMs(30);
   await hive.ensureAgent({ id: 'god', name: 'Michael', isGod: true, provider: 'antigravity', cwd: hiveHome });
-  for (let i = 0; i < 300 && !logKinds(hiveHome).some((e) => e.kind === 'camp-mcp-missing'); i++) await new Promise((r) => setTimeout(r, 20));
-  const missing = logKinds(hiveHome).filter((e) => e.kind === 'camp-mcp-missing');
+  for (let i = 0; i < 300 && !logKinds(hive).some((e) => e.kind === 'camp-mcp-missing'); i++) await new Promise((r) => setTimeout(r, 20));
+  const missing = logKinds(hive).filter((e) => e.kind === 'camp-mcp-missing');
   assert.equal(missing.length, 1, 'exactly one camp-mcp-missing log line');
   assert.equal(missing[0].agentId, 'god');
   assert.equal(missing[0].provider, 'antigravity');
@@ -124,7 +123,7 @@ test('a Boss whose camp server checked in after the spawn is healthy', async (t)
   fs.writeFileSync(beat, JSON.stringify({ pid: 1, at: new Date().toISOString(), agentId: 'god' }));
   await new Promise((r) => setTimeout(r, 150));
   assert.equal(hive.campMcpHealth('god').ok, true);
-  assert.deepEqual(logKinds(hiveHome).filter((e) => e.kind === 'camp-mcp-missing'), []);
+  assert.deepEqual(logKinds(hive).filter((e) => e.kind === 'camp-mcp-missing'), []);
   assert.deepEqual(raised, []);
 });
 
@@ -146,5 +145,5 @@ test('workers get no camp health check', async (t) => {
   hive.setCampMcpCheckDelayMs(20);
   await hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'claude', cwd: hiveHome });
   await new Promise((r) => setTimeout(r, 80));
-  assert.deepEqual(logKinds(hiveHome).filter((e) => e.kind === 'camp-mcp-missing'), []);
+  assert.deepEqual(logKinds(hive).filter((e) => e.kind === 'camp-mcp-missing'), []);
 });

@@ -6,6 +6,8 @@
  * nudges for that set until it changes or the Boss acts (mails the worker, or patches one of its cards).
  */
 import { agentStamp } from './agentTime';
+import { tasksOf } from '../shared/dormantWake';
+import { quietHoldParkPatch } from './stallLadder';
 import type { NudgeCard } from './todoNudge';
 
 export const STUCK_NUDGE_LIMIT = 3;
@@ -30,6 +32,8 @@ interface StuckRecord {
   times: number[];
   /** Set once the Boss has been asked; the set's nudges are held from then on. */
   escalatedAt?: number;
+  /** Doing cards the escalation parked, with the park's `at` stamp so a lift clears only that park. */
+  parked?: Array<{ id: string; at: string }>;
 }
 
 export interface StuckEscalationDeps {
@@ -37,7 +41,24 @@ export interface StuckEscalationDeps {
   log(row: Record<string, unknown>): void;
   name(agentId: string): string;
   now?: () => number;
+  /** Card 631: parks a held doing card (bossTriage, waitingOn boss) like the card 655 quiet-hold path. */
+  patchTask?(id: string, patch: Record<string, unknown>): void;
+  /** The `at` stamp of the card's current bossTriage, if any. */
+  cardTriageAt?(id: string): string | undefined;
+  /** The card's current status and assignee, so a park outlived by its card's move can be cleared. */
+  cardState?(id: string): { status?: string; assignee?: string } | undefined;
   store?: { read(): unknown; write(state: unknown): void };
+}
+
+/** The park's reads and writes against the live task ledger. */
+export function ledgerParkDeps(hive: { tasks(): unknown; patchTask(id: string, patch: never): unknown }): Pick<StuckEscalationDeps, 'patchTask' | 'cardTriageAt' | 'cardState'> {
+  const find = (id: string): { status?: string; assignee?: string; bossTriage?: { at?: string } } | undefined =>
+    tasksOf(hive.tasks()).find((t) => String(t?.id) === id) as ReturnType<typeof find>;
+  return {
+    patchTask: (id, patch) => { hive.patchTask(id, patch as never); },
+    cardTriageAt: (id) => find(id)?.bossTriage?.at,
+    cardState: find
+  };
 }
 
 function isStuckRecord(v: unknown): v is StuckRecord {
@@ -65,7 +86,13 @@ export class StuckEscalator {
   /** True while the Boss has been asked about exactly this set and has not acted. */
   holds(agentId: string, cards: readonly NudgeCard[]): boolean {
     const rec = this.records.get(agentId);
+    if (rec) this.dropMovedParks(agentId, rec);
     return !!rec && rec.escalatedAt !== undefined && rec.key === stuckSetKey(cards);
+  }
+
+  /** Beat-level sweep: drops moved parks for every record, so a worker with no work left or gone still frees a released card. */
+  sweepMoved(): void {
+    for (const [agentId, rec] of this.records) this.dropMovedParks(agentId, rec);
   }
 
   /** The worker's last turn-end text, quoted in the request. */
@@ -74,22 +101,45 @@ export class StuckEscalator {
   }
 
   bossActed(agentId: string): void {
-    if (this.records.delete(agentId)) this.save();
+    const rec = this.records.get(agentId);
+    if (!rec) return;
+    this.records.delete(agentId);
+    this.unpark(rec);
+    this.save();
   }
 
   /** Direct Boss mail to a held worker lifts its hold; harness, peer and broadcast mail do not. */
   routed(msg: { from?: string; to?: string }, targets: readonly string[], godId: string): void {
     if (msg.from !== godId || msg.to === 'broadcast') return;
     for (const target of targets) {
-      if (this.records.get(target)?.escalatedAt !== undefined) this.bossActed(target);
+      const rec = this.records.get(target);
+      if (rec && (rec.escalatedAt !== undefined || rec.parked?.length)) this.bossActed(target);
     }
   }
 
   /** A patch by anyone but the held worker on one of its held cards lifts the hold. */
   cardPatched(sender: string, cardId: string): void {
     for (const [agentId, rec] of [...this.records]) {
-      if (agentId !== sender && rec.escalatedAt !== undefined && rec.cards.includes(cardId)) this.bossActed(agentId);
+      const held = (rec.escalatedAt !== undefined && rec.cards.includes(cardId)) || rec.parked?.some((p) => p.id === cardId);
+      if (agentId !== sender && held) this.bossActed(agentId);
+      else if (agentId === sender) this.dropMovedParks(agentId, rec);
     }
+  }
+
+  /** A parked card that left doing or changed hands (late finish, release) loses its park; the hold stays.
+   *  A park someone else lifted or replaced is forgotten, so a later escalation can park the card again. */
+  private dropMovedParks(agentId: string, rec: StuckRecord): void {
+    if (!rec.parked?.length) return;
+    const kept: NonNullable<StuckRecord['parked']> = [];
+    for (const p of rec.parked) {
+      const s = this.deps.cardState?.(p.id);
+      if (this.deps.cardTriageAt && this.deps.cardTriageAt(p.id) !== p.at) continue;
+      if (s && (s.status !== 'doing' || (s.assignee !== undefined && s.assignee !== agentId))) this.unpark({ ...rec, parked: [p] });
+      else kept.push(p);
+    }
+    if (kept.length === rec.parked.length) return;
+    rec.parked = kept;
+    this.save();
   }
 
   /** Count one typed todo nudge; the limit-th for an unchanged set asks the Boss. */
@@ -98,7 +148,9 @@ export class StuckEscalator {
     const key = stuckSetKey(cards);
     const old = this.records.get(agentId);
     if (old?.key === key && old.escalatedAt !== undefined) return;
-    const rec: StuckRecord = old?.key === key ? old : { key, cards: cards.map((c) => String(c.id)), times: [] };
+    // A new set resets the count, not the parks: only a Boss action or the card moving may clear one.
+    if (old) this.dropMovedParks(agentId, old);
+    const rec: StuckRecord = old?.key === key ? old : { key, cards: cards.map((c) => String(c.id)), times: [], parked: old?.parked };
     rec.times.push(now);
     this.records.set(agentId, rec);
     if (rec.times.length >= STUCK_NUDGE_LIMIT) {
@@ -120,6 +172,34 @@ export class StuckEscalator {
     ].join(' ');
     this.deps.send({ to: 'boss', act: 'request', bossKind: 'worker-stuck', subject: `${name} is stuck`, body });
     this.deps.log({ kind: 'stuck-escalation', agentId, cards: rec.cards, nudges: rec.times.length });
+    this.park(agentId, cards, rec);
+  }
+
+  /** Park each doing card with the card 655 park; a failed patch leaves the Boss request as the record. */
+  private park(agentId: string, cards: readonly NudgeCard[], rec: StuckRecord): void {
+    if (!this.deps.patchTask) return;
+    const now = (this.deps.now ?? Date.now)();
+    const name = this.deps.name(agentId);
+    const heldMs = now - (rec.times[0] ?? now);
+    for (const c of cards) {
+      if (String(c.status) !== 'doing') continue;
+      if (rec.parked?.some((p) => p.id === String(c.id))) continue;
+      try {
+        if (this.deps.cardTriageAt?.(String(c.id)) !== undefined) continue; // a review or merge hold stays the card's own
+        const patch = quietHoldParkPatch(name, heldMs, now, `${rec.times.length} nudges`);
+        this.deps.patchTask(String(c.id), patch);
+        (rec.parked ??= []).push({ id: String(c.id), at: (patch.bossTriage as { at: string }).at });
+      } catch { /* side work: the Boss request already names the card */ }
+    }
+  }
+
+  /** Lifting the hold clears the parks this escalation wrote, and only those. */
+  private unpark(rec: StuckRecord): void {
+    for (const p of rec.parked ?? []) {
+      try {
+        if (this.deps.cardTriageAt?.(p.id) === p.at) this.deps.patchTask?.(p.id, { bossTriage: undefined });
+      } catch { /* side work */ }
+    }
   }
 
   private save(): void {

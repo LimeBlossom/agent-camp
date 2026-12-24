@@ -89,16 +89,10 @@ async function drainedAll(hive) {
   }
 }
 
-// Card 798: review-bound dones no longer gate one by one. A review-bound head gates with the other review-bound dones
-// queued (a "screen" batch); each accepted member's verdict is kept at its own tree on the base (it opens a review
-// card instead of landing, so no prefix applies) and flagged screen. A screen verdict is used only while the done is
-// still review-bound.
-function reviewFloor(t, branches, reviewBound, redFile, opts = {}) {
+// A batch floor whose branches each have a card; opts.cardExtra(branch) adds fields to it.
+function cardFloor(t, branches, redFile, opts = {}) {
   const cards = branches.map((b) => ({ id: `card-${b.slice(2)}`, title: b, status: 'doing', branch: b, ...(opts.cardExtra?.(b) ?? {}) }));
-  const f = batchFloor(t, branches, redFile, { cards, unmerged: reviewBound, ...opts });
-  f.passed = new Set();
-  f.hive.reviewWaitingOnMerge = (id) => reviewBound.some((b) => id === `card-${b.slice(2)}`);
-  f.hive.reviewerPassedAtTip = (id) => f.passed.has(id);
+  const f = batchFloor(t, branches, redFile, { cards, ...opts });
   f.logs = [];
   const log = f.hive.appendLog.bind(f.hive);
   f.hive.appendLog = (e) => { f.logs.push(e); return log(e); };
@@ -106,4 +100,4 @@ function reviewFloor(t, branches, reviewBound, redFile, opts = {}) {
   return f;
 }
 
-module.exports = { HiveManager, CAMP_BATCH_RUNS_MAX, CAMP_BATCH_SIZE_MAX, CAMP_BATCH_SIZE_MIN, GATE_CONFLICT_STACKS_MAX, git, batchFloor, drained, drainedAll, reviewFloor };
+module.exports = { HiveManager, CAMP_BATCH_RUNS_MAX, CAMP_BATCH_SIZE_MAX, CAMP_BATCH_SIZE_MIN, GATE_CONFLICT_STACKS_MAX, git, batchFloor, drained, drainedAll, cardFloor };

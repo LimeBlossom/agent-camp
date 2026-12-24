@@ -9,6 +9,7 @@ const path = require('node:path');
 const ts = require('typescript');
 const React = require('react');
 const loadTs = require('../test-support/load-ts.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { mailedCardId, sessionCards } = loadTs('src/shared/dormantWake.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -52,8 +53,7 @@ async function hiveWith(t, { subject, picked } = {}) {
   }
   const readLog = () => {
     hive.flushWritesSync();
-    const p = path.join(root, 'log.jsonl');
-    return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    return logText(hive).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   };
   return { hive, home, root, readLog };
 }

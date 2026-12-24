@@ -14,6 +14,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { poolWorkError } = loadTs('src/shared/poolCard.ts');
@@ -31,8 +32,7 @@ function floor(t, tasks) {
   const card = (id) => JSON.parse(fs.readFileSync(ledger, 'utf8')).tasks.find((c) => c.id === id);
   const rows = async () => {
     await hive.appends?.flush?.();
-    const p = path.join(home, 'hive', 'log.jsonl');
-    return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    return logText(hive).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   };
   return { hive, home, card, rows };
 }

@@ -29,17 +29,18 @@ import { readConfig } from './config';
 import { redactSecrets } from './hiveTypes';
 import { isCreditsOnly } from './creditsOnly';
 import { WORKER_WAKE_IDLE_MS } from './workerWake';
-import { stallWorkFor, StallSkipLog } from './stallWork';
-import { openCards, type NudgeCard, cardSetKey } from './todoNudge';
+import { StallSkipLog } from './stallWork';
+import { type NudgeCard } from './todoNudge';
 import { tasksOf, dormantWakeReason } from '../shared/dormantWake';
 import type { AgentProvider } from '../shared/agentProvider';
-import { engineOutages, firstTurnWatch, hive, ptyManager, ptyToAgent, readCodexLimits, stuckEscalator, telemetry, todoNudger, turnsHeld } from './mainBoot';
+import { engineOutages, firstTurnWatch, hive, ptyManager, ptyToAgent, readCodexLimits, spawnStallWatch, stuckEscalator, telemetry, todoNudger, turnsHeld } from './mainBoot';
 import { liveWorkers, teardownPty } from './mainPty';
 import { lastWorkAt, liveWebContents, ptyForAgent } from './mainBeats';
 import { cardDifficulty, engineWindows, exhaustedEngines, nextOpenCard } from './mainIpc';
+import { creditsOnlyEntry } from './mainSpawn';
 import { agentAtRest, closingTime, logStallRung, releaseStalled, restartStalled } from './mainStall';
-import { agentLimitHit, agentLimitHitAsync, agentRestarter, agentSessionLog, agentWalk, agyRefusals, agyTrustWatch, bossStallGate, candidateFor, checkpointMail, checkpointRestarts, claudeFallbackFor, claudeResetGrantNotices, codexResetCreditNotices, currentForNotice, engineReadings, ensureRefusalsLoaded, HANDOFF_LOG_BYTES, holdDormantHardStep, idleStallNudged, ladderNudges, type LimitAgentView, limitHits, limitLockNotices, limitRosterAgents, limitTargets, limitWaits, liveSessions, modelActivityAt, modelSwitcher, noProgressWatch, offTranscriptUsage, pendingSwitches, previouslyExhausted, quietWaitTold, quietHolds, quotaBlockedFor, readTailText, refreshAgyRefusals, refusalTerminals, refusedEntry, reservationExpiryNotices, restoredAt, stallLadder, stallNudgeHandler, SWITCH_REPROPOSE_MS, expireSwitchHold, switchingHeld, failedLimitSwitchPtys, switchHoldClock, clearCheckpointRestart } from './mainEngine';
-import { agentSdkScheduler, creditsLedger, unityBroker } from './mainBrokers';
+import { agentLimitHit, agentLimitHitAsync, agentRestarter, agentSessionLog, agentWalk, agyRefusals, agyTrustWatch, bossStallGate, candidateFor, checkpointMail, checkpointRestarts, claudeFallbackFor, claudeResetGrantNotices, codexResetCreditNotices, currentForNotice, engineReadings, ensureRefusalsLoaded, HANDOFF_LOG_BYTES, dormantCardEngine, holdDormantCardEngine, holdDormantHardStep, engineSetOnCard, idleStallNudged, ladderNudges, type LimitAgentView, limitHits, limitLockNotices, limitRosterAgents, limitTargets, limitWaits, liveSessions, modelActivityAt, modelGrowthAt, modelSwitcher, noProgressWatch, offTranscriptUsage, pendingSwitches, previouslyExhausted, quietWaitTold, quietHolds, quotaBlockedFor, readTailText, refreshAgyRefusals, refusalTerminals, refusedEntry, reservationExpiryNotices, restoredAt, stallLadder, stallNudgeHandler, stallWorkOf, SWITCH_REPROPOSE_MS, expireSwitchHold, switchingHeld, failedLimitSwitchPtys, switchHoldClock, clearCheckpointRestart } from './mainEngine';
+import { agentSdkScheduler, creditsLedger, isAgentSdkAgent, unityBroker } from './mainBrokers';
 
 export let limitStopTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -99,10 +100,17 @@ export function currentEngineOf(agentId: string): EngineId | undefined {
   return entry ? engineFor(entry.provider, entry.model) : undefined;
 }
 
+/** Another live session on `engine` produced model output after `sinceMs`, while `agentId`'s start was silent. */
+export function engineAnsweredSince(engine: string, agentId: string, sinceMs: number | undefined): boolean {
+  if (sinceMs === undefined) return false;
+  return limitRosterAgents().live.some((a) => a.id !== agentId && (modelGrowthAt.get(a.id) ?? 0) > sinceMs
+    && engineFor(a.current.provider, a.current.model) === engine);
+}
+
 /** Card 2410: `engine` never answered `agentId`'s session. Hold it for that worker and restart onto the next engine
  *  on its walk; no nudge, and the stall ladder starts over on the new session. */
-export function engineFailed(agentId: string, engine: string | undefined, reason: string, nowMs = Date.now()): void {
-  if (engine) engineOutages.workerFailed(agentId, engine, reason, nowMs);
+export function engineFailed(agentId: string, engine: string | undefined, reason: string, nowMs = Date.now(), silent: { sinceMs?: number; once?: boolean } = {}): void {
+  if (engine) engineOutages.workerFailed(agentId, engine, reason, nowMs, { answering: engineAnsweredSince(engine, agentId, silent.sinceMs), once: silent.once });
   stallLadder.clear(agentId);
   const god = hive.registry().godId;
   if (!god) return;
@@ -137,6 +145,8 @@ export function checkFirstTurns(live: readonly LimitAgentView[], now: number): v
   for (const a of live) {
     const session = liveSessions.get(a.id);
     if (!session || a.isGod || firstTurnWatch.settled(a.id, session.atMs)) continue;
+    // A CLI still starting has had no turn: the spawn-stall watch owns it until SessionStart or its own verdict.
+    if (spawnStallWatch.starting(a.id)) continue;
     if (reg.agents[a.id]?.onHold || closingTime.isActive() || (readConfig().agentSdkAgents ?? []).includes(a.id)) continue;
     const provider = reg.agents[a.id]?.provider;
     const usage = telemetry.snapshot().usage.find((u) => u.agentId === a.id)
@@ -150,6 +160,7 @@ export function checkFirstTurns(live: readonly LimitAgentView[], now: number): v
     engineOutages.trialStarted(a.id, engine, now, () => hasPending() && !switchingHeld(a.id) && !isQuotaBlocked());
     const verdict = firstTurnWatch.check(a.id, {
       sessionAtMs: session.atMs,
+      readyAtMs: spawnStallWatch.readyAt(a.id),
       activityAt: tokens > 0 ? modelActivityAt(a.id, tokens, now) : 0,
       nowMs: now,
       isBoss: false,
@@ -166,8 +177,9 @@ export function checkFirstTurns(live: readonly LimitAgentView[], now: number): v
       return other !== engine && !engineOutages.blocks(a.id, other, now);
     });
     saveFirstTurnEvidence(a.id, engine, reason, now);
-    if (elsewhere) { engineFailed(a.id, engine, reason, now); continue; }
-    if (engine) engineOutages.workerFailed(a.id, engine, reason, now);
+    const silent = { sinceMs: session.atMs, once: true };
+    if (elsewhere) { engineFailed(a.id, engine, reason, now, silent); continue; }
+    if (engine) engineOutages.workerFailed(a.id, engine, reason, now, { answering: engineAnsweredSince(engine, a.id, silent.sinceMs), once: true });
     hive.appendLog({ kind: 'first-turn-failed', agentId: a.id, engine, restart: false, why: 'every other engine on its walk is held' } as never);
   }
 }
@@ -286,7 +298,10 @@ export async function limitBeat(): Promise<void> {
     const cfg = readConfig();
     const creditsOnly = isCreditsOnly(cfg, a.id);
     const canSwitch = mayLeave && !creditsOnly;
-    const allowSwitch = canSwitch && !isLocalOnlyAgent(cfg, a.id);
+    // A worker on the engine set on its card waits there: a switch would only end its session.
+    const cardEngine = engineSetOnCard(a.id);
+    const onCardEngine = !!cardEngine && sameEntry(cardEngine, a.current);
+    const allowSwitch = canSwitch && !isLocalOnlyAgent(cfg, a.id) && !onCardEngine;
     const walk = a.pinned ? null : agentWalk(a, now);
     const { list, groups } = walkOf(a, walk);
     const cands = list.map((e) => {
@@ -395,6 +410,11 @@ export async function limitBeat(): Promise<void> {
       continue;
     }
     const walk = a.pinned ? null : agentWalk(a, now);
+    // A pinned assistant still takes its card's engine, as in the picker; only a credits-only agent ignores it.
+    // A hold skips an SDK worker whole, so its scheduler leaves out just the waiting card instead.
+    const cardEngine = creditsOnlyEntry(a.id) || isAgentSdkAgent(a.id) ? null : dormantCardEngine(a.id, walk ?? agentWalk(a, now), map, now);
+    if (cardEngine === 'wait') { holdDormantCardEngine(a.id); continue; }
+    if (cardEngine === 'ready') { if (!closingTime.isActive()) limitWaits.delete(a.id); continue; }
     if (walk?.difficulty === 'hard') {
       const pick = pickAgentEntry({ walk, readings, nowMs: now, thresholds, candidateOf: (e) => {
         const c = candidateFor(e, a.id);
@@ -454,10 +474,10 @@ export async function limitBeat(): Promise<void> {
     if (!quietHoldsLoaded) { quietHoldsLoaded = true; for (const [id, rec] of readQuietHolds(quietHoldsPath)) quietHolds.set(id, rec); }
     const visited = new Set<string>();
     let holdsDirty = false;
+    stuckEscalator.sweepMoved();
     for (const a of [...live, ...dormant]) {
       visited.add(a.id);
       const sdkEnrolled = (): boolean => (readConfig().agentSdkAgents ?? []).includes(a.id);
-      const paused = reg.agents[a.id]?.onHold || closingTime.isActive() || (switchingHeld(a.id) && !sdkEnrolled());
       const provider = reg.agents[a.id]?.provider;
       const session = liveSessions.get(a.id);
       const usage = telemetry.snapshot().usage.find((u) => u.agentId === a.id)
@@ -465,19 +485,9 @@ export async function limitBeat(): Promise<void> {
       const workActivity = Math.max(lastWorkAt(a.id), modelActivityAt(a.id, usage ? usage.input + usage.output + usage.cacheRead + usage.cacheCreation : 0, now));
       // session.atMs gives a fresh normal session a startup window while ok, but must not reset an active stall episode after restart.
       const activity = stallLadder.state(a.id) === 'ok' ? Math.max(workActivity, session?.atMs ?? 0) : workActivity;
-      const rowTasks = beatTasks ??= tasksOf(hive.tasks());
-      const open = openCards(a.id, rowTasks as unknown as NudgeCard[]);
-      const { pending, skip } = stallWorkFor({
-        agentId: a.id, paused: !!paused, tasks: rowTasks, inbox: hive.inbox(a.id),
-        waitingOnRun: unityBroker.waitingCardIds(a.id), campHeld: campHeldCardIds(a.id, rowTasks, hive, checkpointRestarts.has(a.id)),
-        // A card set the Boss was told is stuck gets no rungs until it changes or the Boss acts (card 2401).
-        stuckHeld: open.length > 0 && stuckEscalator.holds(a.id, open),
-        nameable: todoNudger.nudgeCards(a.id, open).map((c) => String(c.id))
-      });
+      const { pending, skip, pendingKey, waitKey, open } = stallWorkOf(a.id, beatTasks ??= tasksOf(hive.tasks()), !!reg.agents[a.id]?.onHold);
       const skipRow = stallSkipLog.note(a.id, open.length ? String(open[0].id) : '', skip);
       if (skipRow) hive.appendLog({ kind: 'stall-watch-skip', ...skipRow } as never);
-      const pendingKey = pending ? [...pending.taskIds, ...pending.messageIds].join(',') : '';
-      const waitKey = pending ? `${pendingKey}|${cardSetKey((beatTasks as unknown as NudgeCard[]).filter((t) => pending.taskIds.includes(String(t?.id))))}` : '';
       const lastActivityAt = (): number => { const q = todoNudger.quietMs(a.id, now); return q === null ? 0 : now - q; };
       const { quiet, ladderPending, idleFirst } = stallGate({
         pending, isBoss: !!a.isGod, live: live.includes(a), nudgedKey: idleStallNudged.get(a.id), pendingKey,

@@ -2,14 +2,15 @@
 // sent back or held. The base is worked out, never stored: the target's commit as of the card's createdAt. Landed means
 // the head is not an ancestor of that base or of the branch's creation point (the branch did real work) and every commit in base..head is on the target
 // (an ancestor, or a patch-identical copy). Eligibility (status, last step, the close gates) is decided before any write;
-// anything unreadable or refused leaves the card on its normal path.
+// anything unreadable or refused leaves the card on its normal path. A reopened card can keep its old landed branch while
+// the new work sits on another one, so the branch and head the caller is acting on must count as landed too.
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import type { HiveManager } from './hive';
 import type { HiveTask } from './hiveTypes';
 import { landedIn, type GitRun } from './stalePassedReview';
 import { planTaskMessage } from './taskPatch';
-import { cardRepoEntry } from './claudeConfigFence';
+import { resolveRepoKind, targetBranch } from './harnessFfMerge';
 import { currentStep } from '../shared/cardSteps';
 
 export type LandedCloseOutcome = 'closed' | 'not-landed';
@@ -32,24 +33,46 @@ function atLastStep(card: HiveTask): boolean {
   return cur.number === cur.total;
 }
 
-/** The head to close on and the target it is on, or undefined when the card does not count as landed. */
-function landedHead(hive: HiveManager, card: HiveTask, targetOverride?: string): { head: string; target: string; base: string; repo: string; branch: string } | undefined {
-  const project = String((card as { project?: unknown }).project);
-  const repo = hive.ffMergeDeps?.repos?.[project];
+/** What the caller is acting on: the branch and head it would review, send back or hold, its merge target, and the done
+ *  that names the branch when the caller has none. Required, so no caller closes a card without saying what it holds. */
+export interface HeldWork { branch?: string; head?: string; target?: string; done?: { from?: string; subject?: string; body?: string } }
+
+/** The head to close on and the target it is on, or undefined when the card or the held work does not count as landed. */
+function landedHead(hive: HiveManager, card: HiveTask, held: HeldWork): { head: string; target: string; base: string; branch: string } | undefined {
+  // The live repo map is keyed by merge kind ('Camp'), not project name ('PokeCamp'), and ffMergeDeps.repos is set only in tests.
+  const deps = typeof hive.ffRepoDeps === 'function' ? hive.ffRepoDeps() : undefined;
+  const kind = resolveRepoKind(card as unknown as Record<string, unknown>, '', null, deps?.repos);
+  const repo = kind ? deps?.repos?.[kind] : undefined;
   const branch = typeof card.branch === 'string' ? card.branch : '';
   const createdMs = Date.parse(String((card as { createdAt?: unknown }).createdAt ?? ''));
-  if (!repo || !branch || !Number.isFinite(createdMs) || !existsSync(repo)) return undefined;
-  // The caller's merge target, else the project's configured base, else the main tree's branch.
-  const root = typeof hive.root === 'function' ? hive.root() : null;
-  const configured = root ? cardRepoEntry(root, project, (card as { fence?: unknown }).fence) : undefined;
-  const target = targetOverride || (configured?.ok ? configured.entry.base : '') || gitIn(repo, ['symbolic-ref', '--short', '-q', 'HEAD']).stdout.trim();
+  if (!kind || !repo || !branch || !Number.isFinite(createdMs) || !existsSync(repo)) return undefined;
+  // The caller's merge target, else the branch the merge gate merges this kind into.
+  const target = held.target || targetBranch(kind, deps?.bases);
   if (!target) return undefined;
-  const ref = branch.startsWith('refs/') ? branch : `refs/heads/${branch}`;
-  const head = gitIn(repo, ['rev-parse', '--verify', '-q', `${ref}^{commit}`]).stdout.trim();
-  if (!head) return undefined;
   // The target as of the card's creation; none (the card predates the target's history) fails closed.
   const base = gitIn(repo, ['rev-list', '-1', `--before=${new Date(createdMs).toISOString()}`, target]).stdout.trim();
   if (!base) return undefined;
+  const own = landedTip(repo, branch, base, target);
+  if (!own) return undefined;
+  // What the caller did not say is read from the done, the way a review picks its branch and head.
+  const named = held.branch && held.head ? {} : hive.reviewMergeInfo(card, held.done ?? card.review?.done);
+  const heldBranch = held.branch || named.branch || branch;
+  const heldHead = held.head || named.head;
+  const head = heldBranch === branch ? own : landedTip(repo, heldBranch, base, target);
+  if (!head || (heldHead && !onTarget(repo, heldHead, target))) return undefined;
+  return { head, target, base, branch: heldBranch };
+}
+
+/** landedIn, with unreadable git (an unknown sha included) counted as not landed. */
+function onTarget(repo: string, head: string, target: string): boolean {
+  try { return landedIn(gitIn, repo, head, target); } catch { return false; }
+}
+
+/** The branch's tip when it did work of its own since `base` and all of it is on the target. */
+function landedTip(repo: string, branch: string, base: string, target: string): string | undefined {
+  const ref = branch.startsWith('refs/') ? branch : `refs/heads/${branch}`;
+  const head = gitIn(repo, ['rev-parse', '--verify', '-q', `${ref}^{commit}`]).stdout.trim();
+  if (!head) return undefined;
   // A head at or behind the base did no work of its own and is never closed as merged.
   const behind = gitIn(repo, ['merge-base', '--is-ancestor', head, base]);
   if (behind.status !== 1) return undefined;
@@ -57,23 +80,19 @@ function landedHead(hive: HiveManager, card: HiveTask, targetOverride?: string):
   // commits of its own). The branch's oldest reflog entry is its creation point; none readable fails closed.
   const created = gitIn(repo, ['reflog', 'show', '--format=%H', ref]).stdout.trim().split('\n').filter(Boolean).pop();
   if (!created || gitIn(repo, ['merge-base', '--is-ancestor', head, created]).status !== 1) return undefined;
-  try {
-    return landedIn(gitIn, repo, head, target) ? { head, target, base, repo, branch } : undefined;
-  } catch {
-    return undefined;
-  }
+  return onTarget(repo, head, target) ? head : undefined;
 }
 
 /** Closes a card whose branch is already on the target: done, merge record and note in one patch, then the merge
  *  bookkeeping. A card held for the Boss (bossTriage) closes too: its work is on the target, so the hand merge it waits
  *  for has nothing left to merge. Owed merge-review verdicts refuse the close (the same gate a Boss close takes) and the
  *  card stays on its normal path; the refusal is logged. Idempotent: a done card is not touched. */
-export function closeIfLanded(this: HiveManager, cardId: string, targetOverride?: string): LandedCloseOutcome {
+export function closeIfLanded(this: HiveManager, cardId: string, heldWork: HeldWork): LandedCloseOutcome {
   // Fail closed on a host without card storage (a bare test stand-in): nothing to close.
   if (typeof this.cardRecord !== 'function') return 'not-landed';
   const card = this.cardRecord(cardId) as HiveTask | null | undefined;
   if (!card || !OPEN_STATUSES.includes(String(card.status ?? '')) || !atLastStep(card)) return 'not-landed';
-  const landed = landedHead(this, card, targetOverride);
+  const landed = landedHead(this, card, heldWork);
   if (!landed) return 'not-landed';
   const { head, target, base } = landed;
   const held = card.bossTriage ? ` (it was held for the Boss: ${String((card.bossTriage as { reason?: unknown }).reason ?? 'no reason')})` : '';

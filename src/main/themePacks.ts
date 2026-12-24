@@ -20,26 +20,34 @@ export function themePacksDir(userDataDir: string): string {
   return join(userDataDir, 'themes');
 }
 
+type Warn = (msg: string) => void;
+const consoleWarn: Warn = (m) => console.warn(m);
+
 /** Absolute path of a regular file inside the pack, or null if it is missing,
- *  not a file, or resolves (through `..` or a symlink) outside the pack. */
-function resolveInPack(themesDir: string, id: string, rel: string): string | null {
-  if (!isValidPackId(id) || !isSafeRelativePath(rel)) return null;
+ *  not a file, or resolves (through `..` or a symlink) outside the pack. `why`
+ *  hears the reason for a null. */
+function resolveInPack(themesDir: string, id: string, rel: string, why: Warn = () => {}): string | null {
+  if (!isValidPackId(id) || !isSafeRelativePath(rel)) { why('unsafe pack id or path'); return null; }
   try {
     const root = realpathSync(join(themesDir, id));
     const file = realpathSync(join(root, rel));
-    if (!file.startsWith(root + sep) || !statSync(file).isFile()) return null;
+    if (!file.startsWith(root + sep)) { why('resolves outside the pack'); return null; }
+    if (!statSync(file).isFile()) { why('not a file'); return null; }
     return file;
-  } catch {
+  } catch (e) {
+    why((e as Error).message);
     return null;
   }
 }
 
-export function readThemePackAsset(themesDir: string, id: string, rel: string): Buffer | null {
-  const file = resolveInPack(themesDir, id, rel);
+export function readThemePackAsset(themesDir: string, id: string, rel: string, warn: Warn = consoleWarn): Buffer | null {
+  const why: Warn = (reason) => warn(`[themePacks] cannot read '${rel}' of theme pack '${id}': ${reason}`);
+  const file = resolveInPack(themesDir, id, rel, why);
   if (!file) return null;
   try {
     return readFileSync(file);
-  } catch {
+  } catch (e) {
+    why((e as Error).message);
     return null;
   }
 }
@@ -51,8 +59,10 @@ function isTiledMap(m: unknown): boolean {
 }
 
 function loadPack(themesDir: string, dirName: string): InstalledThemePack {
-  const manifestFile = resolveInPack(themesDir, dirName, 'manifest.json');
-  if (!manifestFile) throw new Error('no manifest.json');
+  let reason = '';
+  const why: Warn = (r) => { reason ||= r; };
+  const manifestFile = resolveInPack(themesDir, dirName, 'manifest.json', why);
+  if (!manifestFile) throw new Error(`no manifest.json (${reason})`);
   let raw: unknown;
   try {
     raw = JSON.parse(readFileSync(manifestFile, 'utf8'));
@@ -62,8 +72,8 @@ function loadPack(themesDir: string, dirName: string): InstalledThemePack {
   const checked = validateThemePackManifest(raw, dirName);
   if (!checked.ok) throw new Error(checked.error);
   const manifest = checked.manifest;
-  const missing = packFiles(manifest).filter((f) => !resolveInPack(themesDir, dirName, f));
-  if (missing.length) throw new Error(`missing file(s): ${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ` and ${missing.length - 5} more` : ''}`);
+  const missing = packFiles(manifest).filter((f) => !resolveInPack(themesDir, dirName, f, why));
+  if (missing.length) throw new Error(`missing file(s): ${missing.slice(0, 5).join(', ')}${missing.length > 5 ? ` and ${missing.length - 5} more` : ''} (${reason})`);
   const mapRaw = readFileSync(resolveInPack(themesDir, dirName, manifest.map)!, 'utf8');
   let map: { tilesets?: unknown[] };
   try {
@@ -78,14 +88,16 @@ function loadPack(themesDir: string, dirName: string): InstalledThemePack {
   return { id: manifest.id, manifest, mapRaw };
 }
 
-export function scanThemePacks(themesDir: string, warn: (msg: string) => void = (m) => console.warn(m)): InstalledThemePack[] {
+export function scanThemePacks(themesDir: string, warn: Warn = consoleWarn): InstalledThemePack[] {
   let names: string[];
   try {
     names = readdirSync(themesDir, { withFileTypes: true })
       .filter((d) => d.isDirectory() || d.isSymbolicLink())
       .map((d) => d.name)
       .sort();
-  } catch {
+  } catch (e) {
+    // No themes folder is the normal state without packs; anything else hides every pack.
+    if ((e as NodeJS.ErrnoException).code !== 'ENOENT') warn(`[themePacks] cannot read the themes folder ${themesDir}: ${(e as Error).message}`);
     return [];
   }
   const packs: InstalledThemePack[] = [];

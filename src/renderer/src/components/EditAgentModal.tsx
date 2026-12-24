@@ -6,6 +6,7 @@ import { agentMcpSupported } from '@shared/agentMcp';
 import { entryExclusion, entryLabel, type AgentModelEntry } from '@shared/modelBalance';
 import { AGENT_TIERS, TIER_LABEL, agentTierOf, parseModelTiers, resolveAgentWalk, walkStepLabel, type Tier } from '@shared/modelTiers';
 import { tierEntryText } from './ModelTiersEditor';
+import { WithQueuedPin } from './QueuedPin';
 import { PixelPanel } from './PixelPanel';
 import { PixelButton } from './PixelButton';
 import { SpritePortrait } from './SpritePortrait';
@@ -301,27 +302,31 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
 
               <Row label="Pin" plain>
                 <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }} data-testid="agent-pin">
-                  {pin && (
-                    <>
+                  <WithQueuedPin
+                    agentId={agent.id} name={agent.name} pin={pin}
+                    stored={pin && (
                       <span style={{ fontSize: 12, color: 'var(--cth-ink-900)', minWidth: 0, overflowWrap: 'anywhere' }}>
                         {tierEntryText(pin)}
                         {pinExclusion && <span style={{ color: 'var(--cth-coral)' }}> (not used: {pinExclusion})</span>}
                       </span>
-                      <button type="button" onClick={() => void window.cth.clearAgentPin(agent.id)} title={`Clear the pin on ${entryLabel(pin)}`} style={chipStyle(false, accent)}>clear pin</button>
-                    </>
-                  )}
-                  <select
-                    value=""
-                    disabled={pinChoices.length === 0}
-                    onChange={(e) => {
-                      const choice = pinChoices.find((c) => pinKey(c) === e.target.value);
-                      if (choice) void window.cth.pinAgentModel(agent.id, { provider: choice.provider, ...(choice.model ? { model: choice.model } : {}) });
-                    }}
-                    style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, padding: '2px 4px', background: 'var(--cth-cream-100)', color: 'var(--cth-ink-900)', border: 'none', boxShadow: 'inset 0 0 0 1px var(--cth-ink-100)' }}
-                  >
-                    <option value="">{pin ? 'pin another…' : 'none: pin a model…'}</option>
-                    {pinChoices.map((c) => <option key={pinKey(c)} value={pinKey(c)}>{tierEntryText(c)}</option>)}
-                  </select>
+                    )}
+                    clear={(title) => (
+                      <button type="button" onClick={() => void window.cth.clearAgentPin(agent.id)} title={title} style={chipStyle(false, accent)}>clear pin</button>
+                    )}
+                  >{(placeholder) => (<>
+                    <select
+                      value=""
+                      disabled={pinChoices.length === 0}
+                      onChange={(e) => {
+                        const choice = pinChoices.find((c) => pinKey(c) === e.target.value);
+                        if (choice) void window.cth.pinAgentModel(agent.id, { provider: choice.provider, ...(choice.model ? { model: choice.model } : {}) });
+                      }}
+                      style={{ fontFamily: 'var(--cth-font-ui)', fontSize: 12, padding: '2px 4px', background: 'var(--cth-cream-100)', color: 'var(--cth-ink-900)', border: 'none', boxShadow: 'inset 0 0 0 1px var(--cth-ink-100)' }}
+                    >
+                      <option value="">{placeholder}</option>
+                      {pinChoices.map((c) => <option key={pinKey(c)} value={pinKey(c)}>{tierEntryText(c)}</option>)}
+                    </select>
+                  </>)}</WithQueuedPin>
                 </div>
               </Row>
             </Section>

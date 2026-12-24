@@ -2,6 +2,7 @@
 // Every place a result for a head is routed onward asks dropSentBackWork first (test/sent-back-work.test.cjs).
 import type { HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
+import { evidenceSupplied } from './limeFailedAsk';
 
 /** Which send-back was the card's latest when a piece of work was queued. */
 export function sendBackMark(card: HiveTask): string {
@@ -11,7 +12,7 @@ export function sendBackMark(card: HiveTask): string {
 /** Whether `head` is the card's sent-back head or an ancestor of it. */
 export function coversSentBack(hive: HiveManager, card: HiveTask, head: string, dir?: string): boolean {
   const sent = card.sentBackHead;
-  if (!sent) return false;
+  if (!sent || evidenceSupplied(card, head)) return false;
   const at = dir ?? card.testsReady?.worktree ?? (card.approveAction as { worktree?: string } | undefined)?.worktree;
   return head === sent.head || (!!at && hive.headAtOrBefore(at, head, sent.head));
 }

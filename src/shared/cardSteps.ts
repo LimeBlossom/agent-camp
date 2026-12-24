@@ -6,12 +6,13 @@
  * testsReady, every other step with a stepsDone entry (taskPatch.ts stepDone).
  */
 import { entryLabel, type AgentModelEntry } from './modelEntry';
+import { effortLevelsError, isEffortLevel, type EffortLevel } from './effort';
 import { DIFFICULTIES, isDifficulty, type Difficulty } from './difficulty';
 import { describeReservation, isReservationActive, reservationCovers, type Reservation } from './reservations';
 import { isArtCard, isWorkKind, workKindError, type WorkKind } from './workKind';
 
-/** `difficulty` picks this step's model; without it the card's applies. */
-export interface CardStep { title: string; kind?: WorkKind; difficulty?: Difficulty }
+/** `difficulty` picks this step's model and `effort` its effort; without them the card's apply. */
+export interface CardStep { title: string; kind?: WorkKind; difficulty?: Difficulty; effort?: EffortLevel }
 
 export interface CurrentStep extends CardStep {
   /** 1-based place in the list. */
@@ -76,7 +77,7 @@ export function wantsTests(card: StepsCard): boolean {
 
 /** The card's steps: its own list, else one step of the card's kind, with tests (code) first when the card wants them. */
 export function cardSteps(card: StepsCard): CardStep[] {
-  if (isStepList(card.steps)) return card.steps.map((s) => ({ title: s.title.trim(), kind: s.kind, ...(s.difficulty ? { difficulty: s.difficulty } : {}) }));
+  if (isStepList(card.steps)) return card.steps.map((s) => ({ title: s.title.trim(), kind: s.kind, ...(s.difficulty ? { difficulty: s.difficulty } : {}), ...(s.effort ? { effort: s.effort } : {}) }));
   const kind = isWorkKind(card.kind) ? card.kind : undefined;
   const own: CardStep = kind ? { title: kind, kind } : { title: 'work' };
   if (kind === 'coverage') return [{ title: TESTS_TITLE, kind }];
@@ -102,7 +103,7 @@ export function currentStep(card: StepsCard): CurrentStep {
   // Art steps run hard (Lime 2026-12-05: "felt requires hard"); an art card's tests step runs normal unless it sets its own.
   const art = isArtCard(card as Parameters<typeof isArtCard>[0]);
   const difficulty = art ? s.difficulty ?? (isTestsStep(s) ? ART_TESTS_DIFFICULTY : 'hard') : s.difficulty ?? (isDifficulty(card.difficulty) ? card.difficulty : undefined);
-  return { number: i + 1, total: list.length, title: s.title, ...(s.kind ? { kind: s.kind } : {}), tests: isTestsStep(s), ...(difficulty ? { difficulty } : {}) };
+  return { number: i + 1, total: list.length, title: s.title, ...(s.kind ? { kind: s.kind } : {}), tests: isTestsStep(s), ...(difficulty ? { difficulty } : {}), ...(s.effort ? { effort: s.effort } : {}) };
 }
 
 /** Whether the card is on its last step: every step before it is finished. */
@@ -118,7 +119,7 @@ export function stepsView(card: StepsCard): StepView[] {
     const number = i + 1;
     const state = number === cur ? 'current' : stepIsDone(card, s, number, done) ? 'done' : 'todo';
     const own = s.difficulty && s.difficulty !== card.difficulty ? { difficulty: s.difficulty } : {};
-    return { number, title: s.title, ...(s.kind ? { kind: s.kind } : {}), ...own, state };
+    return { number, title: s.title, ...(s.kind ? { kind: s.kind } : {}), ...own, ...(s.effort ? { effort: s.effort } : {}), state };
   });
 }
 
@@ -134,8 +135,8 @@ export function stepChange(before: StepsCard, after: StepsCard): { from: Current
   return stepLabel(from) === stepLabel(to) ? null : { from, to };
 }
 
-const STEPS_FORM = 'steps must be a non-empty list of {"title": "<text>", "kind": "<work kind>", "difficulty"?: "easy|normal|hard"}, or null to clear it';
-const STEP_KEYS = ['title', 'kind', 'difficulty'];
+const STEPS_FORM = 'steps must be a non-empty list of {"title": "<text>", "kind": "<work kind>", "difficulty"?: "easy|normal|hard", "effort"?: "low|medium|high|xhigh|max"}, or null to clear it';
+const STEP_KEYS = ['title', 'kind', 'difficulty', 'effort'];
 
 /** Why `v` is not a step list, or undefined when it is one. */
 export function stepsError(v: unknown): string | undefined {
@@ -146,10 +147,13 @@ export function stepsError(v: unknown): string | undefined {
     const at = `steps[${i}]`;
     if (!s || typeof s !== 'object' || Array.isArray(s)) return `${STEPS_FORM}; ${at} is not an object`;
     const extra = Object.keys(s).filter((k) => !STEP_KEYS.includes(k));
-    if (extra.length) return `steps take only title, kind and difficulty; ${at} also has ${extra.join(', ')}`;
+    if (extra.length) return `steps take only title, kind, difficulty and effort; ${at} also has ${extra.join(', ')}`;
     const { title, kind } = s as { title?: unknown; kind?: unknown };
     if ('difficulty' in s && !isDifficulty((s as { difficulty?: unknown }).difficulty)) {
       return `a step's difficulty is one of ${DIFFICULTIES.join(', ')}, or left out for the card's; ${at} has ${JSON.stringify((s as { difficulty?: unknown }).difficulty)}`;
+    }
+    if ('effort' in s && !isEffortLevel((s as { effort?: unknown }).effort)) {
+      return `a step's ${effortLevelsError((s as { effort?: unknown }).effort)}, or left out for the card's; ${at}`;
     }
     if (typeof title !== 'string' || !title.trim()) return `steps need a title; ${at} has none`;
     if (!isWorkKind(kind)) return `steps need a kind; ${at}: ${workKindError(kind)}`;

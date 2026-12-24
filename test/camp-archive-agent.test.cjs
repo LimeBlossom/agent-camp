@@ -14,6 +14,7 @@ const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT, openCardsFor, validateArchiveRequest } = loadTs('src/shared/agentArchive.ts');
@@ -238,7 +239,7 @@ test('endSession: a live idle worker is ended then archived; without it refused;
   assert.equal(reg().agents['crystal-bite'].archived, true);
   assert.ok(emitted.some((e) => e.channel === 'hive:agentArchived' && e.payload?.id === 'crystal-bite'));
   await hive.flushCommits();
-  const logged = fs.readFileSync(path.join(hive.root(), 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const logged = logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   assert.ok(logged.some((r) => r.kind === ARCHIVE_AGENT_ACT && r.ok === true && r.agentId === 'crystal-bite' && r.endSession === true));
 });
 

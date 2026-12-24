@@ -20,7 +20,7 @@ import { findOnPath, unityWaitingCardIds } from './unityBroker';
 import { CLAUDE_CLI_ENGINE, runEngineReview, DIFF_REVIEW_PROMPT, ENGINE_REVIEW_TIMEOUT_MS, routedRunReview, routeReview, designReviewEngine, runDesignReviewOnEngine } from './reviewRoute';
 import { runHelperCommand } from './cardExploration';
 import { JobRunner } from './jobRunner';
-import { inAgentScope, inJobScope, killJobScope } from './agentScope';
+import { BACKGROUND_PRIORITY, inAgentScope, inJobScope, killJobScope } from './agentScope';
 import { jailArgv } from './agentJail';
 import { bossJailOn } from './bossJail';
 import { UNITY_RESULTS_PRUNE_EVERY_MS, pruneUnityResults, unityResultsDirs } from './unityResultsPrune';
@@ -154,7 +154,7 @@ export function installServices(): void {
     gt: () => { const p = mergeProjects(hive.root()); return { repo: p.repos.GT ?? '', branch: p.bases.GT ?? 'master' }; },
     vault: () => soleVault(readConfig().registeredRepos ?? []),
     dotnet: () => findOnPath('dotnet'),
-    run: execRunner(inAgentScope),
+    run: execRunner((file, args) => inAgentScope(file, args, BACKGROUND_PRIORITY)),
     makeScratch: () => { mkdirSync(hiveScratchRoot(), { recursive: true }); return mkdtempSync(join(hiveScratchRoot(), 'wwr-reference-')); },
     removeScratch: (dir) => { rmSync(dir, { recursive: true, force: true }); },
     loadState: () => { try { return JSON.parse(readFileSync(wwrReferenceStatePath(), 'utf8')); } catch { return {}; } },
@@ -550,6 +550,11 @@ export function bootstrapHiveServices(): void {
     const cleared = hive.clearStaleReviewHolds();
     if (cleared.length) console.log(`[stale-review-holds] cleared ${cleared.length} unassigned pool card hold(s): ${cleared.join(', ')}`);
   } catch (e) { console.error('[stale-review-holds] failed:', e); }
+  // Before the holds and the open-ask sweep, which would keep a card blocked on an ask this withdraws.
+  try {
+    const withdrawn = hive.recheckOpenMergeAsks();
+    if (withdrawn.length) console.log(`[merge-ask-recheck] withdrew ${withdrawn.length} merge ask(s): ${withdrawn.join(', ')}`);
+  } catch (e) { console.error('[merge-ask-recheck] failed:', e); }
   try {
     const routed = hive.sweepBossHolds();
     if (routed.length) console.log(`[boss-hold-sweep] routed ${routed.length} Boss hold(s) off the Boss: ${routed.join(', ')}`);

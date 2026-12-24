@@ -7,6 +7,7 @@
 
 import * as fs from 'node:fs';
 import { INTEGRATION_BRANCH } from './harnessFfMerge';
+import { stripAiCoAuthor } from './mergePreflight';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { TESTS_READY_EVIDENCE_MAX_CHARS, TOKENS_SHAPE, tokensError } from '../shared/closeFields';
@@ -558,7 +559,9 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
 
   let committed = false;
   const toAdd = (args.paths as string[] | undefined) ?? [];
-  const message = str(args.commitMessage) ?? summary;
+  // The merge gate refuses AI co-author trailers; leave them out of the commit so the gate never sees them.
+  const message = stripAiCoAuthor(str(args.commitMessage) ?? summary);
+  if (!message) return refuse(`${str(args.commitMessage) ? 'commitMessage' : 'summary'} holds only an AI co-author line. Write a title. Nothing was committed or sent.`);
   const title = message.split('\n')[0];
   if ((toAdd.length || stagedPaths(cwd).length) && title.length > COMMIT_TITLE_MAX_CHARS) {
     return refuse(`the commit title is ${title.length} characters; keep it under ${COMMIT_TITLE_MAX_CHARS + 1}. Pass commitMessage: a short title, a blank line, then 5-7 one-line bullets. Nothing was committed or sent.`);

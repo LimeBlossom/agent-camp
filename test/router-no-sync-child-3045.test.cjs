@@ -17,6 +17,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 // The harness rebase (in the merge child, which inherits this environment) commits as the fixture identity.
 require('../test-support/fixture-identity.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { mergePreflightAsync } = loadTs('src/main/mergePreflight.ts');
@@ -104,7 +105,7 @@ async function setupFloor(t, repos, { card = {}, done = true } = {}) {
   const outbox = path.join(home, 'hive', 'agents', 'w1', 'outbox');
   if (done) fs.writeFileSync(path.join(outbox, 'done-1.json'), JSON.stringify(DONE));
   const pendingDones = () => fs.readdirSync(outbox).filter((f) => f.endsWith('.json'));
-  const logged = (kind) => logRows(home).some((row) => row.kind === kind);
+  const logged = (kind) => logRows(hive).some((row) => row.kind === kind);
   const cardNow = () => JSON.parse(fs.readFileSync(path.join(home, 'hive', 'tasks.json'), 'utf8')).tasks.find((c) => c.id === 'c');
   return { hive, home, outbox, pendingDones, logged, cardNow };
 }
@@ -114,10 +115,8 @@ const DONE = {
   body: `Branch: ${BRANCH}\nnode --test test/ok.test.cjs: 1 passed, 0 failed\nTokens: no change to turns, wakes, mails, nudges or prompt text, net: same because only feature code changed.`
 };
 
-function logRows(home) {
-  const file = path.join(home, 'hive', 'log.jsonl');
-  if (!fs.existsSync(file)) return [];
-  return fs.readFileSync(file, 'utf8').split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
+function logRows(hive) {
+  return logText(hive).split('\n').filter(Boolean).flatMap((l) => { try { return [JSON.parse(l)]; } catch { return []; } });
 }
 
 /** Runs router passes (as Camp's interval does) with the trap armed until `settled` holds or a sync call is caught. */

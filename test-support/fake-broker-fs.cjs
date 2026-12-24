@@ -44,7 +44,7 @@ function fakeBrokerFs(seed = {}) {
     utimesSync: (p, _a, m) => { const k = path.resolve(p); if (!files.has(k) && !dirs.has(k) && !links.has(k)) throw enoent('utime', p); mtimes.set(k, Number(m) * 1000); },
     symlinkSync: (target, p) => { const k = path.resolve(p); mkdirp(path.dirname(k)); links.set(k, target); },
     rmSync: (p) => { const k = path.resolve(p); const under = (x) => x === k || x.startsWith(k + '/'); for (const x of [...files.keys()]) if (under(x)) files.delete(x); for (const x of [...links.keys()]) if (under(x)) links.delete(x); for (const x of [...dirs]) if (under(x)) dirs.delete(x); },
-    realpathSync: (p) => { stat(p); return path.resolve(p); },
+    realpathSync: (p) => { const k = path.resolve(p); if (links.has(k)) { const to = path.resolve(path.dirname(k), links.get(k)); stat(to); return to; } stat(p); return k; },
     renameSync: (a, b) => { const k = path.resolve(a); if (!files.has(k)) throw enoent('rename', a); files.set(path.resolve(b), files.get(k)); files.delete(k); },
     unlinkSync: (p) => { if (!files.delete(path.resolve(p))) throw enoent('unlink', p); },
     copyFileSync: (a, b) => { fsx.writeFileSync(b, fsx.readFileSync(a, 'utf8')); },

@@ -308,18 +308,18 @@ test('main -> preload -> store -> OfficeFloor/DesktopWalkers gamingMode wiring i
   assert.match(desktopWalkers, /gamingMode/);
 });
 
-test('unityScopePrefix applies cgroup CPU/memory limits only while gamingMode is active', () => {
+test('unityScopePrefix bounds memory always and tightens only while gamingMode is active', () => {
   const { unityScopePrefix } = loadTs('src/main/agentScope.ts');
 
   const normal = unityScopePrefix('unity-broker-1.scope', false);
-  assert.ok(normal.includes('--slice=agents.slice'));
+  assert.ok(normal.includes('--slice=unity.slice'));
   assert.ok(normal.includes('--unit=unity-broker-1.scope'));
   assert.equal(normal.some((a) => a.startsWith('--property=CPUQuota=')), false);
-  assert.equal(normal.some((a) => a.startsWith('--property=MemoryHigh=')), false);
+  assert.ok(normal.includes('--property=MemoryHigh=12G'));
   assert.equal(normal.at(-1), '--');
 
   const gaming = unityScopePrefix('unity-broker-1.scope', true);
-  assert.ok(gaming.includes('--slice=agents.slice'));
+  assert.ok(gaming.includes('--slice=unity.slice'));
   assert.ok(gaming.includes('--unit=unity-broker-1.scope'));
   assert.ok(gaming.some((a) => /^--property=CPUQuota=\d+%$/.test(a)));
   assert.ok(gaming.some((a) => /^--property=MemoryHigh=\d+[GM]$/.test(a)));

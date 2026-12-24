@@ -7,11 +7,15 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const { hiveSource } = require('../test-support/main-source.cjs');
+const ts = require('typescript');
+const { hiveSource, indexSource } = require('../test-support/main-source.cjs');
 
-const { runStallLadderBeat, StallLadder } = loadTs('src/main/stallLadder.ts');
-const { NoProgressWatch, NO_PROGRESS_MS, IDLE_NO_PROGRESS_MS } = loadTs('src/main/quotaWatch.ts');
-const { todoNudgeText, WAITING_CARD_LINE, cardStartRefusal } = loadTs('src/main/todoNudge.ts');
+const stallLadderMod = loadTs('src/main/stallLadder.ts');
+const { runStallLadderBeat, StallLadder } = stallLadderMod;
+const { NoProgressWatch, NO_PROGRESS_MS, IDLE_NO_PROGRESS_MS, noProgressPendingWork, campHeldCardIds } = loadTs('src/main/quotaWatch.ts');
+const { todoNudgeText, WAITING_CARD_LINE, cardStartRefusal, cardSetKey, openCards } = loadTs('src/main/todoNudge.ts');
+const { stallWorkFor, StallSkipLog } = loadTs('src/main/stallWork.ts');
+const { tasksOf } = loadTs('src/shared/dormantWake.ts');
 const { answeredWithoutWork, createStallNudgeHandler, stallGate } = loadTs('src/main/stallLadder.ts');
 
 const T0 = 1_000_000;
@@ -80,6 +84,64 @@ test('a worker escalating its own card is restarted fresh on it; a real ladder n
   assert.equal(answeredWithoutWork(rec, 'a|s1', 200, 50, true), true, 'turn after nudge, no work: waiting');
   assert.equal(answeredWithoutWork(rec, 'a|s1', 200, 150, true), false, 'it did work: keep laddering');
   assert.equal(idle.get('w'), 'a');
+});
+
+/** main's own readState (the nudge) and stallRows (the beat), run over one stub scope. */
+function liftNudgeAndBeat(scope) {
+  const sf = ts.createSourceFile('index.ts', indexSource(), ts.ScriptTarget.Latest, true);
+  const found = {};
+  (function walk(n) {
+    if (ts.isFunctionDeclaration(n) && ['stallRows', 'stallWorkOf'].includes(n.name?.text)) found[n.name.text] = n;
+    if (ts.isPropertyAssignment(n) && n.name.getText(sf) === 'readState') found.readState = n.initializer;
+    ts.forEachChild(n, walk);
+  })(sf);
+  assert.ok(found.readState && found.stallRows, 'main has the nudge\'s readState and the beat\'s stallRows');
+  const source = `${found.stallWorkOf?.getText(sf) ?? ''}\n${found.stallRows.getText(sf)}\nconst readState = ${found.readState.getText(sf)};`;
+  const js = ts.transpileModule(source, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const names = new Proxy(scope, {
+    has: (t, k) => typeof k === 'string' && (k in t || !(k in globalThis)),
+    get: (t, k) => {
+      if (k === Symbol.unscopables) return undefined;
+      if (k in t) return t[k];
+      throw new ReferenceError(`main code reads ${String(k)}: give the test scope a stub for it`);
+    }
+  });
+  return new Function('scope', `with (scope) {\n${js}\nreturn { readState, stallRows };\n}`)(names);
+}
+
+test('a worker with two doing cards goes quiet after it answers the nudge: the nudge and the beat key the same work', async () => {
+  const doing = (id) => ({ id, title: id, assignee: 'w', status: 'doing' });
+  const live = [{ id: 'w', name: 'W', isGod: false, current: {} }];
+  const reg = { godId: 'god', agents: { w: { name: 'W', provider: 'claude' } } };
+  const ladderNudges = new Map(); const idleStallNudged = new Map();
+  const scope = {
+    ...stallLadderMod, noProgressPendingWork, campHeldCardIds, cardSetKey, openCards, stallWorkFor, tasksOf, IDLE_NO_PROGRESS_MS,
+    live, dormant: [], reg, now: 0, beatTasks: undefined, ladderNudges, idleStallNudged,
+    quietHolds: new Map(), quietHoldsLoaded: true, quietHoldsPath: '', quietWaitTold: new Map(), stallSkipLog: new StallSkipLog(), writeQuietHolds: () => {},
+    hive: { registry: () => reg, tasks: () => ({ tasks: [doing('A'), doing('B')] }), inbox: () => [], appendLog: () => {}, send: () => {}, patchTask: () => true },
+    limitRosterAgents: () => ({ live, dormant: [] }), liveSessions: new Map(), readConfig: () => ({}),
+    closingTime: { isActive: () => false }, switchingHeld: () => false, checkpointRestarts: new Map(),
+    unityBroker: { waitingCardIds: () => new Set() }, stuckEscalator: { holds: () => false, sweepMoved: () => {} },
+    // The session was started for A, so a nudge may name only A.
+    todoNudger: { nudgeCards: (_id, cards) => cards.filter((c) => c.id === 'A'), quietMs: () => 1000 },
+    telemetry: { snapshot: () => ({ usage: [] }) }, offTranscriptUsage: () => undefined, lastWorkAt: () => 50, modelActivityAt: () => 0,
+    stallLadder: { state: () => 'ok' }, agentAtRest: () => true,
+    stallNudgeHandler: { nudge: async () => 'nudge' }, restartStalled: () => {}, releaseStalled: () => {}
+  };
+  const { readState, stallRows } = liftNudgeAndBeat(scope);
+  const [before] = [...stallRows()];
+  assert.deepEqual(before.pending.taskIds, ['A'], 'the beat watches only the session card');
+  const handler = createStallNudgeHandler({
+    getProxy: () => undefined, probe: async () => ({ ok: true, durationMs: 0 }), restartProxy: async () => null, readState,
+    recordIdleNudged: (id, k) => idleStallNudged.set(id, k), recordLadderNudge: (id, r) => ladderNudges.set(id, r),
+    sendNudge: () => true, logProxyRestart: () => {}
+  });
+  assert.equal(await handler.nudge('w', 'no model activity'), 'nudge');
+  // A minute later the worker has run a turn (quietMs) and done no work.
+  scope.now = ladderNudges.get('w').at + 60_000;
+  const [after] = [...stallRows()];
+  assert.equal(after.pending, null, 'the beat matches the recorded nudge and stops watching the worker');
+  assert.equal(after.thresholdMs, undefined, 'the short idle window is not used twice for the same work');
 });
 
 test('the beat gate: short window once per pending set, quiet agents drop out, atRest runs lazily and once', () => {

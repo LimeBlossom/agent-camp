@@ -16,6 +16,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 Object.assign(process.env, { GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.com', GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.com' });
@@ -172,7 +173,7 @@ test('failed head read holds the done as unverified', async (t) => {
   assert.equal(f.workerMail().length, 0, 'the worker did nothing wrong: no inform');
   const saved = JSON.parse(fs.readFileSync(f.heldFile(), 'utf8'));
   assert.equal(saved['fix-1'].piece, 'symptomCheck');
-  f.hive.appends.flushSync(); const log = fs.readFileSync(path.join(f.home, 'hive', 'log.jsonl'), 'utf8').split('\n').filter((l) => l.includes('symptom-check-unverified'));
+  f.hive.appends.flushSync(); const log = logText(f.hive).split('\n').filter((l) => l.includes('symptom-check-unverified'));
   assert.equal(log.length, 1, 'logged once per hold');
 });
 
@@ -236,6 +237,28 @@ test('removed worktree, rebased branch with the same patch: verified, not stale'
   r.git('update-ref', 'refs/keep/old', r.head);
   f.done(); await f.pass(); await f.pass();
   assert.notEqual(pieceOf(f), 'symptomCheck', 'same patch id is the accepted change');
+});
+
+test('a rebase that only changed the lines around the fix keeps the check, recorded at the reviewed head', async (t) => {
+  const r = repo(t);
+  const lines = (over) => Array.from({ length: 12 }, (_, i) => over[i + 1] ?? `line ${i + 1}`).join('\n') + '\n';
+  const put = (over, msg) => { fs.writeFileSync(path.join(r.dir, 'b.txt'), lines(over)); r.git('add', 'b.txt'); r.git('commit', '-qm', msg); };
+  r.git('checkout', '-q', 'main'); put({}, 'lines');
+  const parent = r.git('rev-parse', 'HEAD');
+  r.git('checkout', '-q', '-B', 'w1/fix-1'); put({ 6: 'the fix' }, 'fix');
+  const head = r.git('rev-parse', 'HEAD');
+  r.git('checkout', '-q', 'main'); put({ 4: 'main moved' }, 'main moves');
+  r.git('checkout', '-q', 'w1/fix-1'); r.git('rebase', '-q', 'main');
+  const f = await floor(t, { ...r, head }, {
+    symptomCheck: sc({ parent, head }), symptomCheckVerified: { head, at: '2026-12-15T00:00:00Z' }, project: 'PokeCamp',
+    reviewPassed: { repo: r.dir, worktree: r.dir, branch: 'w1/fix-1', target: 'main', head, step: 1 }
+  });
+  listProject(f);
+  f.hive.setFfMergeDeps({ repos: { Camp: r.dir }, bases: { Camp: 'main' } });
+  f.done(); await f.pass(); await f.pass();
+  assert.notEqual(pieceOf(f), 'symptomCheck', 'the fix is unchanged, so its check still holds');
+  assert.equal(f.workerMail().filter((m) => /symptom check/.test(m.subject)).length, 0);
+  assert.equal(f.hive.cardRecord('fix-1').symptomCheckVerified?.head ?? head, head);
 });
 
 test('removed worktree and missing branch: held, the Boss asked once', async (t) => {

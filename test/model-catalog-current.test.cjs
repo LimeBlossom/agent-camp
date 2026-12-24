@@ -80,11 +80,11 @@ test('legacy names resolve to their current successor', () => {
   // agy keeps the form it was given.
   // Retired agy models (card 2255): Flash moves to Hydrogen, Argon and GPT-OSS to Neon.
   assert.equal(migrateModel('antigravity', 'Gemini 3.8 Flash (Medium)'), 'gemini-4-hydrogen-medium');
-  assert.equal(migrateModel('antigravity', 'gemini-3.5-flash-low'), 'gemini-4-hydrogen-medium');
-  assert.equal(migrateModel('antigravity', 'Gemini 4 Argon (High)'), 'gemini-4-neon-medium');
-  assert.equal(migrateModel('antigravity', 'Gemini 4 Carbon (High)'), 'gemini-4-neon-medium');
+  assert.equal(migrateModel('antigravity', 'gemini-3.5-flash-low'), 'gemini-4-hydrogen-low');
+  assert.equal(migrateModel('antigravity', 'Gemini 4 Argon (High)'), 'gemini-4-neon-high');
+  assert.equal(migrateModel('antigravity', 'Gemini 4 Carbon (High)'), 'gemini-4-neon-high');
   assert.equal(migrateModel('antigravity', 'Gemini 4 Carbon (Medium)'), 'gemini-4-neon-medium');
-  assert.equal(migrateModel('antigravity', 'Gemini 4 Carbon (Low)'), 'gemini-4-neon-medium');
+  assert.equal(migrateModel('antigravity', 'Gemini 4 Carbon (Low)'), 'gemini-4-neon-low');
   assert.equal(migrateModel('antigravity', 'GPT-OSS 120B (Medium)'), 'gemini-4-neon-medium');
   assert.equal(migrateModel('grok', 'grok-4.5'), 'grok-4.7');
 });
@@ -115,7 +115,7 @@ test('saved rosters, ladders and commands move off retired models on every provi
     models: [{ provider: 'claude', model: 'claude-opus-4-8' }, { provider: 'antigravity', model: 'Gemini 3.5 Flash (High)' }, { provider: 'claude', model: 'claude-opus-5-5' }]
   });
   assert.equal(agent.model, 'claude-sonnet-5-6');
-  assert.deepEqual(agent.models, [{ provider: 'claude', model: 'claude-opus-5-6' }, { provider: 'antigravity', model: 'gemini-4-hydrogen-medium' }]);
+  assert.deepEqual(agent.models, [{ provider: 'claude', model: 'claude-opus-5-6' }, { provider: 'antigravity', model: 'gemini-4-hydrogen-high' }]);
   const current = { id: 'y', provider: 'claude', model: 'claude-opus-5-6' };
   assert.equal(migrateAgentModels(current), current, 'nothing to move returns the same object');
   assert.equal(migrateModelCommand('codex --model gpt-5.6-sol -a never'), 'codex --model gpt-6.2-sol -a never');
@@ -153,14 +153,14 @@ test('reading config moves the Boss and the tiers off retired models but leaves 
   assert.equal(cfg.defaultModel, 'claude-sonnet-5');
   assert.equal(cfg.godModel, 'claude-opus-5-6[1m]');
   assert.deepEqual(cfg.modelTiers.strong, [{ provider: 'codex', model: 'gpt-6.3-astra' }]);
-  assert.deepEqual(cfg.modelTiers.light, [{ provider: 'antigravity', model: 'gemini-4-hydrogen-medium' }]);
+  assert.deepEqual(cfg.modelTiers.light, [{ provider: 'antigravity', model: 'gemini-4-hydrogen-low' }]);
 });
 
-test('agy slugs at another effort move to the same model at medium, in the form given; one with no medium slug stays', () => {
-  assert.equal(migrateModel('antigravity', 'gemini-4-hydrogen-low'), 'gemini-4-hydrogen-medium');
-  assert.equal(migrateModel('antigravity', 'gemini-4-neon-xhigh'), 'gemini-4-neon-medium');
-  assert.equal(migrateModel('antigravity', 'claude-opus-5-5-high'), 'claude-opus-5-5-medium');
-  assert.equal(migrateModel('antigravity', 'gemini-4-hydrogen-high'), 'gemini-4-hydrogen-medium');
+test('saved agy slugs keep their effort, which the launch replaces; same-model rungs still collapse', () => {
+  assert.equal(migrateModel('antigravity', 'gemini-4-hydrogen-low'), 'gemini-4-hydrogen-low');
+  assert.equal(migrateModel('antigravity', 'gemini-4-neon-xhigh'), 'gemini-4-neon-xhigh');
+  assert.equal(migrateModel('antigravity', 'claude-opus-5-5-high'), 'claude-opus-5-5-high');
+  assert.equal(migrateModel('antigravity', 'gemini-4-hydrogen-high'), 'gemini-4-hydrogen-high');
   assert.equal(migrateModel('antigravity', 'gemini-pro-orchestrator-neon'), 'gemini-pro-orchestrator-neon');
   assert.equal(migrateModel('claude', 'claude-opus-5-6-high'), 'claude-opus-5-6-high', 'only agy carries effort in the slug');
   // A rung that becomes a duplicate of an earlier one is dropped.

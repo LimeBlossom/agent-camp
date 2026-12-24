@@ -16,6 +16,7 @@ const { HiveManager } = loadTs('src/main/hive.ts');
 
 const GREEN_TEST = "require('node:test')('passes on the base', () => {});\n";
 const RED_TEST = "const t = require('node:test'); const a = require('node:assert'); t('needs the fix', () => a.equal(require('../src/v.cjs')(), 2));\n";
+const { logText } = require('../test-support/hive-log.cjs');
 
 function repo(testBody) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'held-done-'));
@@ -108,9 +109,8 @@ test('a done held during a null verdict (no base to check against, the verdict p
 
 const redOnBaseModule = loadTs('src/main/redOnBase.ts');
 const heldFiles = (hive, cardId) => (hive.heldDones.get(cardId) ?? []);
-const logKinds = (home) => {
-  const p = path.join(home, 'hive', 'log.jsonl');
-  return fs.existsSync(p) ? fs.readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l).kind) : [];
+const logKinds = (hive) => {
+  return logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l).kind);
 };
 
 test('a green refusal whose reopen patch fails still drops the held done (never replays it)', async (t) => {
@@ -191,7 +191,7 @@ test('a held done whose archived file is gone does not stop the settle, and the 
   await f.hive.redOnBaseSettled();
   assert.equal(f.bossDones().length, 0, 'nothing to apply once the file is gone');
   await f.hive.flushWrites();
-  assert.ok(logKinds(f.home).includes('held-done-replay-failed'), 'the failed replay is logged');
+  assert.ok(logKinds(f.hive).includes('held-done-replay-failed'), 'the failed replay is logged');
 });
 
 test('a base check that throws reaches the catch path: the held done is applied while the card still holds its testsReady', async (t) => {

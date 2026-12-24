@@ -4,7 +4,7 @@ import { closeSync, fstatSync, openSync, readFileSync, readSync, readdirSync, st
 import { performance } from 'node:perf_hooks';
 import { basename, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { CAMP_READY_TIMEOUT_MS as READY_TIMEOUT_MS, isCampRestartReplacement, repointFailedCurrent, runCampRestartWatchdog, weeklyModelCheckPaths, type WatchdogRequest } from './campRestart';
+import { CAMP_READY_TIMEOUT_MS as READY_TIMEOUT_MS, isCampRestartReplacement, repointFailedCurrent, runCampRestartWatchdog, waitForOldCampExit, weeklyModelCheckPaths, type WatchdogRequest } from './campRestart';
 import { processIdentity } from './campActivity';
 import { deliverWatchdogOutcome } from './campFailureDrop';
 
@@ -61,16 +61,18 @@ function startupReader(logPath: string): () => Record<string, unknown>[] {
 
 async function run(request: WatchdogRequest, root: string, oldPid: number, oldIdentity: string, readStartupEvents: () => Record<string, unknown>[]): Promise<void> {
   const wait = () => delay(POLL_MS);
+  // Rows from before the quit (a host restart logs app-start too) say nothing about a second Camp.
+  while (readStartupEvents().length) { /* skip to the end of the log */ }
   await runCampRestartWatchdog({
     ...request,
     timeoutMs: READY_TIMEOUT_MS,
-    waitForOldExit: async () => {
-      const deadline = performance.now() + 20_000;
-      while (oldIdentity && processIdentity(oldPid) === oldIdentity) {
-        if (performance.now() >= deadline) throw new Error('The previous Camp process did not exit.');
-        await wait();
-      }
-    },
+    waitForOldExit: () => waitForOldCampExit({
+      running: () => processIdentity(oldPid) === oldIdentity,
+      kill: () => { try { process.kill(oldPid, 'SIGKILL'); } catch { /* gone already */ } },
+      otherStarted: () => readStartupEvents().some((event) => event?.kind === 'app-start'),
+      now: () => performance.now(),
+      wait,
+    }),
     beforeLaunch: request.weeklyModelCheck ? () => new Promise<void>((resolve, reject) => {
       execFile(weeklyModelCheckPaths().launcher, ['apply'], {
         env: { ...process.env, HIVE_ROOT: root },

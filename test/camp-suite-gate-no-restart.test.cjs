@@ -13,6 +13,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText: hiveLogText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { runCampMergeSuite, clearBaselineRuns } = loadTs('src/main/campMergeSuite.ts');
@@ -76,7 +77,7 @@ async function floor(t, onSuite, report) {
     body: `Branch: ${BRANCH}\nnode --test test/ok.test.cjs: 1 passed, 0 failed\nTokens: no change to turns, wakes, mails, nudges or prompt text per merge, net: same because only feature code changed.`
   }));
   hive.routeOnce();
-  const logText = () => { try { return fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8'); } catch { return ''; } };
+  const logText = () => { try { return hiveLogText(hive); } catch { return ''; } };
   const merged = () => spawnSync('git', ['-C', repo, 'cat-file', '-e', `${TARGET}:feature.txt`]).status === 0;
   return { runs, logText, merged, repo };
 }
@@ -228,7 +229,7 @@ test('two real snapshots of one repo run in parallel and leave it clean with cor
   const options = { onCoreBareRestored: (info) => flips.push(info), onSnapshotSetup: (info) => setups.push(info) };
   const [a, b] = await Promise.all([
     runSnapshot(process.execPath, repo, head, options),
-    runSnapshot(process.execPath, repo, base, { ...options, failOnLeak: false }),
+    runSnapshot(process.execPath, repo, base, options),
   ]);
   assert.equal(a.failures.length, 0);
   assert.equal(b.failures.length, 0);

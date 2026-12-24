@@ -11,6 +11,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { planPoolClaim } = loadTs('src/main/poolAssignment.ts');
@@ -115,7 +116,7 @@ test('a card with no review wait is still not the worker current card while it v
   assert.equal(c.review, undefined, 'the fixture card gets no auto-block review');
   assert.equal(f.claim()?.cardId, 'n');
   release();
-  await waitFor(() => /"suite-finished"/.test(fs.readFileSync(path.join(f.home, 'hive', 'log.jsonl'), 'utf8')) || f.card().verifying === undefined);
+  await waitFor(() => /"suite-finished"/.test(logText(f.hive)) || f.card().verifying === undefined);
 });
 
 test('a gate pass merges the branch and clears verifying', async (t) => {

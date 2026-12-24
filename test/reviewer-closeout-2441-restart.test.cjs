@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { planPoolClaim, computeWaitingOn, TARGET, BRANCH, ID, REVIEWER, sleep, waitFor, quiet, git, CARD, DONE_STORED, floor } = require('../test-support/reviewer-closeout-2441-fixture.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 // A restart drains the old hive first: two hives working one home and one ledger is a race the real Camp never has.
 const restart = async (f) => { await quiet(f); f.hive = await f.open(); };
@@ -159,7 +160,7 @@ test('2446: the router drops the reviewer\'s mail to a worker with a drop row na
   f.done();
   await f.waitReview();
   f.report(f.accept(), { to: 'w1', act: 'inform', cardId: undefined, subject: 'a word with the worker' });
-  const logRows = () => fs.readFileSync(path.join(f.home, 'hive', 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const logRows = () => logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l));
   await waitFor(() => logRows().some((r) => r.kind === 'drop' && /reviewer-mail-boss-only/.test(r.reason || '')), 'the drop row');
   await quiet(f);
   assert.deepEqual(f.inbox('w1').filter((m) => m.subject === 'a word with the worker'), []);

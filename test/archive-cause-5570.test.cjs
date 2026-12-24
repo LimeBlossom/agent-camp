@@ -13,6 +13,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const stubHiveGit = require('../test-support/stub-hive-git.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -31,12 +32,21 @@ const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-cause-5570-'));
 process.env.TMPDIR = TMP;
 test.after(() => rmTree(TMP));
 
+// Every git start in this file, whatever spawns it: a shim first on PATH logs the call, then runs the real git.
+const GIT_STARTS = path.join(TMP, 'git-starts.log');
+if (process.platform !== 'win32') {
+  const bin = fs.mkdtempSync(path.join(TMP, 'shim-'));
+  const real = process.env.PATH.split(path.delimiter).map((d) => path.join(d, 'git')).find((p) => fs.existsSync(p));
+  fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\necho "$*" >> '${GIT_STARTS}'\nexec '${real}' "$@"\n`, { mode: 0o755 });
+  process.env.PATH = bin + path.delimiter + process.env.PATH;
+}
+
 let clock = 1_800_000_000_000;
 const realNow = Date.now;
 test.beforeEach(() => { clock = 1_800_000_000_000; Date.now = () => clock; });
 test.afterEach(() => { Date.now = realNow; });
 // Built on the real clock, so the frozen one never reaches the constructor.
-const newHive = (home) => { const frozen = Date.now; Date.now = realNow; try { return new HiveManager(() => home, () => true); } finally { Date.now = frozen; } };
+const newHive = (home) => { const frozen = Date.now; Date.now = realNow; try { return stubHiveGit(new HiveManager(() => home, () => true)); } finally { Date.now = frozen; } };
 
 async function rig(t, extra = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'archive-cause-'));
@@ -48,8 +58,7 @@ async function rig(t, extra = {}) {
   const rows = async (kind) => {
     await hive.flushCommits();
     try { await hive.appends.flush(); } catch { /* writer without flush */ }
-    const f = path.join(hive.root(), 'log.jsonl');
-    const all = fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+    const all = logText(hive).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
     return kind ? all.filter((r) => r.kind === kind && r.agentId === 'charm') : all;
   };
   const archive = (c = cause('pty-exit')) => hive.setArchived('charm', true, c);
@@ -282,6 +291,7 @@ test(`13b: dormant:true teardown on an ALREADY-ARCHIVED agent (silent unarchive 
 // Runs the real teardownPty source (extracted from mainPty.ts, so its supersededBy derivation is what executes)
 // against a real HiveManager; every other collaborator is a no-op stub.
 const ts = require('typescript');
+const { logText } = require('../test-support/hive-log.cjs');
 function loadTeardown(hive, extra = {}) {
   const full = read('src/main/mainPty.ts');
   const start = full.indexOf('export function teardownPty(');
@@ -668,4 +678,18 @@ test(`0: a HiveManager built under the frozen clock leaves a live run's done-pre
   t.after(() => rmTree(dir));
   await rig(t);
   assert.ok(fs.existsSync(dir), 'frozen Date.now (a month ahead) made the ctor prune delete a live precheck dir');
+});
+
+// Last, so the log also holds every earlier test's starts.
+test('git: rig, archive, flush and a restart start no git process | real hive git under gate load timed this file out', { skip: process.platform === 'win32' && 'sh shim' }, async (t) => {
+  const { hive, home, archive, rows } = await rig(t);
+  // The stubbed init leaves no .git, and without one a flush returns before it reaches gitAsync.
+  fs.mkdirSync(path.join(hive.root(), '.git'), { recursive: true });
+  archive(cause('act:archive-agent'));
+  await rows('archive');
+  const again = newHive(home);
+  await again.ensureAgent({ id: 'charm', name: 'Charm', provider: 'claude', cwd: home });
+  await again.flushCommits();
+  const starts = fs.existsSync(GIT_STARTS) ? fs.readFileSync(GIT_STARTS, 'utf8').trim().split('\n') : [];
+  assert.deepEqual([starts.length, starts.slice(0, 3)], [0, []]);
 });

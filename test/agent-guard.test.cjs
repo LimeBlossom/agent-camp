@@ -26,6 +26,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const electron = require.resolve('electron');
 require.cache[electron] = {
@@ -251,7 +252,7 @@ test('the boss override passes and is written to log.jsonl; a worker using it is
   assert.notEqual(decision(await fire('god-1', 'Bash', { command: cmd })), 'deny');
   assert.equal(decision(await fire('bulb-1', 'Bash', { command: cmd })), 'deny');
   await hive.flushWrites();
-  const log = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const log = logText(hive).trim().split('\n').map((l) => JSON.parse(l));
   const hit = log.filter((e) => e.kind === 'guard-override');
   assert.equal(hit.length, 1);
   assert.equal(hit[0].agentId, 'god-1');
@@ -265,7 +266,7 @@ test('a guard-deny log entry names the AGENT_GUARDS id that denied, so denial ra
   const { home, hive, fire, decision } = await floor(t);
   assert.equal(decision(await fire('bulb-1', 'Bash', { command: 'git push origin HEAD' })), 'deny');
   await hive.flushWrites();
-  const log = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const log = logText(hive).trim().split('\n').map((l) => JSON.parse(l));
   const hit = log.find((e) => e.kind === 'guard-deny' && e.agentId === 'bulb-1');
   assert.ok(hit, 'the deny is logged');
   assert.ok(Object.hasOwn(AGENT_GUARDS ?? {}, hit.guard), `guard-deny carries guard ${JSON.stringify(hit.guard)}, not an AGENT_GUARDS id`);
@@ -322,7 +323,7 @@ test('Camp denies Codex apply_patch deletes outside scratch, as a tool or a shel
   assert.notEqual(decision(await fire('snivy-1', 'apply_patch', { command: patch('*** Delete File: wt/x.cs') }, SNIVY)), 'deny');
   assert.notEqual(decision(await fire('snivy-1', 'apply_patch', { command: patch(`*** Update File: ${OUTSIDE}/a.cs`, '@@', '-x', '+y') }, SNIVY)), 'deny');
   await hive.flushWrites();
-  const log = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const log = logText(hive).trim().split('\n').map((l) => JSON.parse(l));
   assert.ok(log.some((e) => e.kind === 'guard-deny' && e.agentId === 'snivy-1' && /a\.cs/.test(e.command)));
 });
 

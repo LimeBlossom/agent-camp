@@ -323,3 +323,36 @@ test('a restart-resumed session with no activity is nudged like any quiet doing 
   });
   assert.deepEqual(r.pending.taskIds, ['K']);
 });
+
+// --- Card 2026-12-23 unity park: a doing card parked on a Unity run passes while its request is still queued or running ---
+
+const PARK = { unityBroker: { at: '2026-12-23T18:00:00Z' } };
+/** Files a Unity request for card cardId under the worker's queue; dir is '' (queued) or '.running'. */
+function queueRequest(f, agent, cardId, dir = '') {
+  const d = path.join(f.home, 'hive', 'agents', agent, 'unity-requests', dir);
+  fs.mkdirSync(d, { recursive: true });
+  fs.writeFileSync(path.join(d, 'req-' + cardId + '.json'), JSON.stringify({ cardId, executeMethod: 'X.Y.Z' }), 'utf8');
+}
+
+test('a doing card parked on a Unity run with the request queued does not block the Stop', async (t) => {
+  const f = await floor(t, [doing('A', PARK)]);
+  queueRequest(f, 'w1', 'A');
+  await passes(await f.stop(), f);
+});
+
+test('a doing card parked on a Unity run with the request running does not block the Stop', async (t) => {
+  const f = await floor(t, [doing('A', PARK)]);
+  queueRequest(f, 'w1', 'A', '.running');
+  await passes(await f.stop(), f);
+});
+
+test('a doing card whose park has no request left still blocks the Stop', async (t) => {
+  const f = await floor(t, [doing('A', PARK)]);
+  blocked(await f.stop(), 'A');
+});
+
+test('a parked card with a live request and a plain doing card blocks on the plain one', async (t) => {
+  const f = await floor(t, [doing('A', PARK), doing('B')]);
+  queueRequest(f, 'w1', 'A');
+  blocked(await f.stop(), 'B');
+});

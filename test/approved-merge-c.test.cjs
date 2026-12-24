@@ -452,6 +452,42 @@ test('approved with a failed merge review: nothing merges, the approval is held 
   assert.equal(rv.calls.length, 0, 'a failed review is not started again inline');
 });
 
+for (const rerun of ['clean', 'failed']) {
+  test(`yes on an ask released after two failed reviews: the retry scan reruns the review (${rerun})`, async (t) => {
+    const repos = makeRepos(t);
+    const tip = git('-C', repos.wt, 'rev-parse', 'HEAD');
+    const action = { type: 'merge', repo: repos.repo, worktree: repos.wt, branch: BRANCH, target: TARGET, head: tip, q: Q, tokensAtAsk: TOKENS_FIELD };
+    const heldAsk = { entry: { q: Q, askedAt: '2026-11-12T00:00:00Z' }, action, since: '2026-11-12T00:00:00Z', failedHead: tip };
+    const f = await floor(t, repos, { action: null, card: { humanQA: [], heldAsk } });
+    const calls = [];
+    let state = 'failed';
+    f.hive.setMergeReviewer({
+      reviewStatus: () => ({ state }),
+      reviewBranch: async (o) => { calls.push(o.head); state = rerun; return { ok: true, head: o.head, findings: [], blocking: [], nonBlocking: [], text: '' }; }
+    });
+    await f.hive.driveHeldAsk('c');
+    assert.equal(f.get().approveAction?.head, tip, 'the ask reached Lime');
+    const before = f.head();
+    f.answer('good');
+    await f.idle();
+    assert.equal(f.head(), before, 'nothing lands on a failed review');
+    // Each scan is past every backoff step and well inside the cap.
+    for (let scan = 1; scan <= 6; scan++) {
+      await f.hive.retryInfraHolds(Date.now() + scan * 2 * 60 * 60_000);
+      await f.idle();
+    }
+    if (rerun === 'clean') {
+      assert.deepEqual(calls, [tip]);
+      assert.equal(f.head(), tip, "Lime's yes lands once the rerun passes");
+      assert.equal(f.get().status, 'done');
+    } else {
+      assert.equal(calls.length, 2, 'reruns stop after one pass of the backoff ladder');
+      assert.equal(f.head(), before);
+      assert.equal(f.get().approveAction?.infraHold?.cause, 'review-service');
+    }
+  });
+}
+
 test('approved with the merge review unavailable: the merge lands without waiting', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);

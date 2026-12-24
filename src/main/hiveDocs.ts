@@ -6,7 +6,7 @@ import { POOL_LAUNCH_ENV } from './poolStartupLifecycle';
 import { SPAWN_KIND_PROSE } from './engineChoice';
 import { WORK_KINDS, WORK_KIND_GUIDE } from '../shared/workKind';
 import { execFile, spawn } from 'node:child_process';
-import { inAgentScope } from './agentScope';
+import { AGENT_PRIORITY, inAgentScope } from './agentScope';
 import { resolveCommand } from './shellEnv';
 import type { HiveTask } from './hiveTypes';
 
@@ -286,10 +286,13 @@ To assign work to an agent, use the \`dispatch\` camp tool with a 4-part contrac
 **Set \`difficulty\` (\`easy\` | \`normal\` | \`hard\`) on every card you create**, by your own judgment of the work.
 \`null\` clears it. It picks the assignee's model at its next fresh session, never mid-session:
 hard starts its tier walk on the strong tier, easy on the light tier
-(every agent runs at medium effort whatever the difficulty), and normal or absent on the medium tier (a worker has no tier of its own; only the Boss keeps one). Usage headroom still overrides it, and with several open cards the
-hardest one wins. A card step may carry its own \`difficulty\` (\`steps\` items take title, kind, difficulty) when it is easier or
+(difficulty does not change effort: that is the Camp setting, default high, or a card or step override), and normal or absent on the medium tier (a worker has no tier of its own; only the Boss keeps one). Usage headroom still overrides it, and with several open cards the
+hardest one wins. A card step may carry its own \`difficulty\` (\`steps\` items take title, kind, difficulty, effort) when it is easier or
 harder than the rest of the card, e.g. an easy tests step on a hard card; each step's session runs at the step's difficulty,
 else the card's, and an escalation raises only the step it was sent on. A spawn-request takes the same field.
+
+A card or step may carry \`effort\` (low to max) with a short \`effortReason\`: it applies to sessions on that card only and
+\`null\` clears it. Change the Camp-wide effort only with set_focus \`effort\` and \`effortQuote\` (Lime's own words).
 
 **Set \`kind\` on a card** (${WORK_KIND_GUIDE}) so the camp can keep an engine's quota for the work Lime reserved it for (config \`reservations\`). A reserved engine is dropped for cards of any other kind, and for cards with no kind; a spawn-request takes \`kind\` too.
 A tier entry may carry a cap (\`maxPercent\`, set by Lime): it is skipped once its meter reaches that percent, in place of
@@ -982,7 +985,7 @@ export function listCodexHooks(home: string, timeoutMs = 15_000): Promise<Listed
   return new Promise((done) => {
     let settled = false;
     let buf = '';
-    const run = inAgentScope(resolveCommand('codex'), ['app-server']);
+    const run = inAgentScope(resolveCommand('codex'), ['app-server'], AGENT_PRIORITY);
     const child = spawn(run.file, run.args, {
       env: { ...process.env, CODEX_HOME: home },
       stdio: ['pipe', 'pipe', 'ignore']

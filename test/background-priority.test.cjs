@@ -8,6 +8,7 @@ const { spawn, execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 
 const {
+  AGENT_PRIORITY,
   BACKGROUND_PRIORITY,
   backgroundPriorityPrefix,
   wrapForBackgroundPriority,
@@ -86,16 +87,21 @@ async function waitForComm(child, comm) {
   throw new Error(`pid ${child.pid} exited before becoming ${comm}`);
 }
 
-test('a child spawned through inAgentScope runs at the background nice and IO class, same pid', { skip: process.platform !== 'linux' }, async (t) => {
-  const child = spawn(...(() => { const r = inAgentScope('sleep', [LONG_SLEEP_SECONDS]); return [r.file, r.args]; })(), { stdio: 'ignore' });
+for (const [name, priority, io] of [['a hive job', BACKGROUND_PRIORITY, /^idle/], ['an agent', AGENT_PRIORITY, /^best-effort/]]) test(`${name} spawned through inAgentScope runs at its own nice and IO class, same pid`, { skip: process.platform !== 'linux' }, async (t) => {
+  const child = spawn(...(() => { const r = inAgentScope('sleep', [LONG_SLEEP_SECONDS], priority); return [r.file, r.args]; })(), { stdio: 'ignore' });
   t.after(() => { try { child.kill('SIGKILL'); } catch { /* gone */ } });
   await waitForComm(child, 'sleep');
   // Same pid: the spawned process itself became sleep, it did not hand off to a different one.
   assert.equal(child.exitCode, null);
-  assert.equal(niceOf(child.pid), Math.min(MAX_NICE, niceOf(process.pid) + BACKGROUND_PRIORITY.nice));
+  assert.equal(niceOf(child.pid), Math.min(MAX_NICE, niceOf(process.pid) + priority.nice));
   if (backgroundPriorityTools().ionice === null) { t.diagnostic('ionice unavailable; IO class not checked'); return; }
-  const io = execFileSync('ionice', ['-p', String(child.pid)], { encoding: 'utf8' }).trim();
-  assert.match(io, /^idle/);
+  assert.match(execFileSync('ionice', ['-p', String(child.pid)], { encoding: 'utf8' }).trim(), io);
+});
+
+test('every agent CLI Camp starts gets the normal disk class: the idle class starved the start on a busy disk', () => {
+  const read = (f) => fs.readFileSync(path.join(__dirname, '..', 'src/main', f), 'utf8');
+  for (const f of ['pty.ts', 'hiddenClaude.ts', 'hiveDocs.ts']) assert.match(read(f), /inAgentScope\(.*, AGENT_PRIORITY\)/, f);
+  assert.match(read('memory.ts'), /inAgentScope\(.*, BACKGROUND_PRIORITY\)/);
 });
 
 test('the Camp autobuild runs at build priority: low CPU, normal disk class', () => {
@@ -120,15 +126,17 @@ test('inBackgroundPriority carries the nice and ionice prefix and keeps the comm
   assert.deepEqual(r.args.slice(-3), ['/bin/x', 'a', 'b c']);
 });
 
-test('every Camp batch spawn (merge suite, preflight node suite, typecheck, test command, Codex inspection) goes through inBackgroundPriority', () => {
+test('every merge gate step (both suites, preflight node suite, typecheck, test command) runs at build priority; Codex inspection stays in the background', () => {
   const read = (f) => fs.readFileSync(path.join(__dirname, '..', f), 'utf8');
   const suite = read('src/main/campMergeSuite.ts');
-  assert.match(suite, /inBackgroundPriority\(node, args\)/);
+  assert.match(suite, /inGateScope\(node, args, currentGateCpuWeight\(\)\)/);
   assert.doesNotMatch(suite, /exec\(node,/);
   const pre = read('src/main/mergePreflight.ts');
-  assert.match(pre, /inBackgroundPriority\(node, \[script/);
-  assert.match(pre, /inBackgroundPriority\('sh', \['-c', 'npm run typecheck'\]\)/);
-  assert.match(pre, /inBackgroundPriority\('sh', \['-c', testCommand\]\)/);
+  assert.match(pre, /inBuildPriority\(node, \[script/);
+  assert.match(pre, /inBuildPriority\('sh', \['-c', 'npm run typecheck'\]\)/);
+  assert.match(pre, /inBuildPriority\('sh', \['-c', testCommand\]\)/);
   assert.doesNotMatch(pre, /spawnSync\(node,|spawnSync\('sh'/);
+  assert.match(read('src/main/gtMergeSuite.ts'), /inGateScope\('dotnet', .*, cpuWeight\)/);
+  assert.match(read('src/main/agentScope.ts'), /function inGateScope\(.*\n.*backgroundPriorityTools\(\), BUILD_PRIORITY\)/);
   assert.match(read('src/main/codexHelperInspection.ts'), /inBackgroundPriority\(o\.command, o\.args\)/);
 });

@@ -303,9 +303,10 @@ export function unityQueuedRuns(agentDir: string, worktree: string): number {
 /** Sub-workers' worktrees sit at `<scratch>/worktrees/<workerId>` (worktreeRoot.ts), agents' at
  *  `<scratch>/<agentId>/...`. */
 const WORKER_TREES = 'worktrees';
-/** Whether a branch-held wait is over: the worktree is gone or off the branch, the holder is not live, or it is between turns on another card. */
-export function branchHeldWaitEnds(s: { checkedOut: string | null; live: LiveHolder | null }, branch: string, cardId: string): boolean {
+/** Whether a branch-held wait is over: the worktree is gone or off the branch, or no Unity run is queued or running there and the holder is not live or is between turns on another card. */
+export function branchHeldWaitEnds(s: { checkedOut: string | null; live: LiveHolder | null; queuedUnity: number }, branch: string, cardId: string): boolean {
   if (s.checkedOut !== branch) return true;
+  if (s.queuedUnity > 0) return false;
   if (!s.live) return true;
   return s.live.atRest && s.live.card !== cardId;
 }
@@ -334,7 +335,7 @@ async function fetchedBase(repo: string, base?: string): Promise<string> {
 export interface CloneRefusal {
   error: string;
   /** Set when uncommitted work is what blocks the card, so someone is told to clean it up. */
-  dirty?: { path: string; count: number; deadHolder?: boolean; files?: string[]; holder?: string; branch?: string; head?: string };
+  dirty?: { path: string; count: number; deadHolder?: boolean; files?: string[]; holder?: string; branch?: string; head?: string; keep?: boolean };
   /** Set when retrying cannot help (a park git refused, a broken tree, a failed worktree add),
    *  so automatic wakes wait for the Boss instead of re-spawning on the same failure. */
   hold?: boolean;
@@ -463,12 +464,13 @@ async function priorWork(o: CloneRequest): Promise<{ prior?: PriorAssignee } | C
     if (branch !== o.branch) {
       const n = await dirtyCount(path);
       if (n > 0) {
+        // keep leaves every file and the worktree where they are, so it is honoured for a live holder too.
+        if (o.dirtyResolution === 'keep') {
+          prior ??= { holder, branch };
+          continue;
+        }
         const live = o.liveHolder?.(holder) ?? null;
         if (!live) {
-          if (o.dirtyResolution === 'keep') {
-            prior ??= { holder, branch };
-            continue;
-          }
           if (o.dirtyResolution === 'discard') {
             await git(o.repo, ['worktree', 'remove', '--force', path]);
             continue;
@@ -478,7 +480,9 @@ async function priorWork(o: CloneRequest): Promise<{ prior?: PriorAssignee } | C
             dirty: { path, count: n, deadHolder: true, files: await dirtyFiles(path), holder, branch, head: await headOf(path) }
           };
         }
-        return { error: `${holder} left ${n} uncommitted files in ${path} on branch ${branch} of this card; ${o.branch} would start without them, so ask ${holder} to commit them (or move them) before ${ownId} takes the card`, dirty: { path, count: n, holder, branch, head: await headOf(path) } };
+        // discard never touches a live holder's worktree, whole or per file: refuse, and say why and what to record instead.
+        if (o.dirtyResolution === 'discard') return { error: `discard was not applied: ${holder} is live, and its worktree is never removed while it runs; ${ownId} would start without ${n} uncommitted files in ${path} on branch ${branch}. Record keep to start without them, or ask ${holder} to commit them`, dirty: { path, count: n, holder, branch, head: await headOf(path), keep: true } };
+        return { error: `${holder} left ${n} uncommitted files in ${path} on branch ${branch} of this card; ${o.branch} would start without them, so ask ${holder} to commit them (or move them) before ${ownId} takes the card`, dirty: { path, count: n, holder, branch, head: await headOf(path), keep: true } };
       }
     }
     prior ??= { holder, branch };
@@ -612,7 +616,7 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
       return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which has a live session on card ${card}; it must finish before ${ownId} can take the card`, busyHolder };
     }
     const queued = o.queuedUnityRuns?.(holder, path) ?? 0;
-    if (queued > 0) return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which has ${queued} Unity runs queued or running there; they must finish before ${ownId} can take that worktree, and the start is retried on a later wake` };
+    if (queued > 0) return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which has ${queued} Unity runs queued or running there; they must finish before ${ownId} can take that worktree, and the start is retried on a later wake`, busyHolder };
     const n = await dirtyCount(path);
     if (n > 0) {
       if (!live) {
@@ -632,7 +636,12 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
           dirty: { path, count: n, deadHolder: true, files: await dirtyFiles(path), holder, branch: o.branch, head: await headOf(path) }
         };
       }
-      return { ...dirty(path, n, `branch ${o.branch} is checked out at ${path} with ${n} uncommitted files; its owner must commit them before ${ownId} can take the card`), dirty: { path, count: n, holder, branch: o.branch, head: await headOf(path) } };
+      // keep falls through to the detach below: it moves only HEAD off the branch, at the same commit, so files and index stay.
+      if (o.dirtyResolution !== 'keep') {
+        const at = { path, count: n, holder, branch: o.branch, head: await headOf(path), keep: true };
+        if (o.dirtyResolution === 'discard') return { error: `discard was not applied: ${holder} is live, and its worktree is never removed while it runs; ${path} holds ${n} uncommitted files on ${o.branch}. Record keep to start ${ownId} without them, or ask ${holder} to commit them`, dirty: at };
+        return { error: `branch ${o.branch} is checked out at ${path} with ${n} uncommitted files; its owner must commit them before ${ownId} can take the card`, dirty: at };
+      }
     }
     // The card's folder moves to its new holder, Library and all; a move git refuses (another
     // filesystem, submodules) falls back to releasing the branch, and the card gets a new worktree.

@@ -4,33 +4,10 @@
 // replace opts.cwd with the card worktree / scratch folder before the trust call).
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const path = require('node:path');
-const ts = require('typescript');
 const loadTs = require('../test-support/load-ts.cjs');
+const { spawnWith, noop } = require('../test-support/spawn-agent-process.cjs');
 const { agentLabel, withAgentSessionName } = loadTs('src/main/agentSessionName.ts');
 
-const GLOBALS = new Set(['console', 'Object', 'Array', 'JSON', 'String', 'Error', 'Promise', 'Set', 'Map', 'Date', 'Math',
-  'Number', 'Boolean', 'Symbol', 'RegExp', 'undefined', 'NaN', 'Infinity', 'parseInt', 'parseFloat', 'isNaN', 'Buffer',
-  'setTimeout', 'clearTimeout', 'process', 'Intl', 'WeakMap', 'WeakSet', 'URL', 'Reflect']);
-
-// spawnAgentProcess with its module scope replaced: bindings we name are real, every other free name is a
-// do-nothing function, so the body runs to the trust call and stops at the first value it cannot get.
-function spawnWith(bindings) {
-  const file = path.join(__dirname, '..', 'src', 'main', 'mainSpawn.ts');
-  const source = fs.readFileSync(file, 'utf8');
-  const ast = ts.createSourceFile('mainSpawn.ts', source, ts.ScriptTarget.Latest, true);
-  const fn = ast.statements.find((n) => ts.isFunctionDeclaration(n) && n.name?.text === 'spawnAgentProcess');
-  const code = ts.transpileModule(fn.getText(ast).replace(/^export\s+/, ''), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  const noop = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : noop), apply: () => undefined });
-  const scope = new Proxy({}, {
-    has: (_t, k) => typeof k === 'string' && !GLOBALS.has(k) && k !== 'arguments' && k !== 'opts' && k !== 'owner',
-    get: (_t, k) => (k === Symbol.unscopables ? undefined : (k in bindings ? bindings[k] : noop))
-  });
-  return new Function('scope', 'with (scope) {' + code + '\nreturn spawnAgentProcess; }')(scope);
-}
-
-const noop = new Proxy(function () {}, { get: (_t, k) => (k === Symbol.toPrimitive ? () => '' : noop), apply: () => undefined });
 function harness({ trust, injCwd }) {
   const logs = [];
   const trusted = [];

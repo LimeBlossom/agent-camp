@@ -3,6 +3,7 @@
 import { type BugOrigin, type OriginGit, ROOT_CAUSE_STEP_TITLE, applyOriginPlan, defaultOriginGit, planOriginRow } from './bugOrigin';
 import { DIFFICULTIES, isDifficulty } from '../shared/difficulty';
 import { laneError } from '../shared/smallLane';
+import { effortLevelsError, isEffortLevel } from '../shared/effort';
 import { parseModelEntry } from '../shared/modelEntry';
 import { secretSlotBackend } from './backendKeys';
 import { isWorkKind, workKindError } from '../shared/workKind';
@@ -94,6 +95,7 @@ export function badField(b: Raw, allowBlocked = false): string | null {
     if (bad) return bad;
   }
   if (b.bugFix !== undefined && typeof b.bugFix !== 'boolean') return 'bugFix must be true or false';
+  if (b.captureGrant !== undefined && !(Number.isInteger(b.captureGrant) && (b.captureGrant as number) >= 0)) return 'captureGrant must be a whole number of 0 or more';
   if (b.symptomCheck !== undefined) { const bad = symptomCheckShapeError(b.symptomCheck); if (bad) return bad; }
   if (b.cannotReproduce !== undefined && !(isRaw(b.cannotReproduce) && typeof b.cannotReproduce.reason === 'string' && b.cannotReproduce.reason.trim().length >= 20)) return 'cannotReproduce must be {reason}: at least 20 characters on what you ran on the parent and what it showed';
   if (b.dirtyWorktreeResolution !== undefined && b.dirtyWorktreeResolution !== null && b.dirtyWorktreeResolution !== 'keep' && b.dirtyWorktreeResolution !== 'discard') return 'dirtyWorktreeResolution must be "keep", "discard" or null';
@@ -108,6 +110,8 @@ export function badField(b: Raw, allowBlocked = false): string | null {
   }
   if (b.priority !== undefined && !isTaskPriority(typeof b.priority === 'string' ? b.priority.trim().toLowerCase() : b.priority)) return `priority must be one of ${AGENT_PRIORITIES.join(', ')}`;
   if (b.difficulty !== undefined && b.difficulty !== null && !isDifficulty(b.difficulty)) return `difficulty must be one of ${DIFFICULTIES.join(', ')}, or null to clear it`;
+  if (b.effort !== undefined && b.effort !== null && !isEffortLevel(b.effort)) return `${effortLevelsError(b.effort)}, or null to clear it`;
+  if (b.effortReason !== undefined && typeof b.effortReason !== 'string') return 'effortReason must be text';
   if (b.kind !== undefined && b.kind !== null && !isWorkKind(b.kind)) return `${workKindError(b.kind)}, or null to clear it`;
   if (b.needs !== undefined && b.needs !== null && !isCardNeeds(b.needs)) return `needs must be a list of ${CARD_NEEDS.join(', ')}, or null to clear it`;
   if (b.backloggedAt !== undefined && b.backloggedAt !== null && !text(b.backloggedAt)) return 'backloggedAt must be an ISO time, or null to bring the card back';

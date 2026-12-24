@@ -195,6 +195,17 @@ test('a camp-tmp folder named for a dead owner is swept with no marker file, and
   assert.equal(fs.existsSync(liveDir), true);
 });
 
+test('a test file root is swept once the test process in its name is gone, and only then', (t) => {
+  const f = fixture(t);
+  const root = (pid) => { const d = path.join(f.tmp, `_${pid.toString(36)}-Ab3dE9`); fs.mkdirSync(path.join(d, 'x'), { recursive: true }); return d; };
+  const gone = root(4194304), live = root(process.pid);
+  sweep(f, { dryRun: true });
+  assert.equal(fs.existsSync(gone), true, 'a dry run removes nothing');
+  sweep(f);
+  assert.equal(fs.existsSync(gone), false);
+  assert.equal(fs.existsSync(live), true);
+});
+
 test('a kind with hyphens and digits parses back, and a kind that could spoof the owner is refused', () => {
   const o = { pid: 4242, start: '99', pidns: '4026531836' };
   for (const kind of ['rebase', 'preflight-wt', 'red-on-base', 'gate-2-x', 'a1']) {

@@ -69,3 +69,59 @@ test('a WWR gate that never ends is abandoned at its bound and told to stop', as
   assert.match(outcome, /WWR gate timed out/);
   assert.equal(signal?.aborted, true, 'the runner is aborted, so its broker request is withdrawn or cancelled');
 });
+
+// Card 575: the suite-finished row carries the time per phase, and a run far past its usual time names the phase it
+// is in. The clock is node's mock timers, so nothing here waits.
+const MIN = 60_000;
+const PLAN = { repo: '/wwr', kind: 'GT', target: 'master', branch: 'w/gt', worktree: '.', base: BASE, candidate: TIP };
+
+/** A queued GT job whose runner is inside `phase` and ends only when released. */
+async function running(t, phase, onGateFailure) {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+  const f = floor();
+  const rows = [];
+  const append = f.hive.appendLog.bind(f.hive);
+  f.hive.appendLog = (row) => { rows.push(row); return append(row); };
+  let release;
+  let began;
+  const started = new Promise((r) => { began = r; });
+  f.hive.gtSuiteRunner = (plan, options) => {
+    options.onPhase?.({ phase: 'checkout', state: 'start' });
+    options.onPhase?.({ phase: 'checkout', state: 'end' });
+    options.onPhase?.({ phase, state: 'start' });
+    began();
+    return new Promise((r) => { release = () => { options.onPhase?.({ phase, state: 'end' }); r({ ok: true, line: 'wwr green' }); }; });
+  };
+  f.hive.queueCampSuite(PLAN, () => true, (e) => f.results.push(e), undefined, undefined, onGateFailure);
+  await started;
+  const of = (kind) => rows.filter((row) => row.kind === kind);
+  return { ...f, of, release: () => release() };
+}
+
+test('a WWR run past 20 minutes logs one row naming the phase it is in', async (t) => {
+  const f = await running(t, 'unity-wait');
+  t.mock.timers.tick(19 * MIN);
+  assert.equal(f.of('gt-suite-slow').length, 0);
+  t.mock.timers.tick(2 * MIN);
+  assert.equal(f.of('gt-suite-slow').length, 1);
+  assert.equal(f.of('gt-suite-slow')[0].branch, 'w/gt');
+  assert.match(f.of('gt-suite-slow')[0].phase, /unity-wait/);
+  assert.doesNotMatch(f.of('gt-suite-slow')[0].phase, /checkout/);
+  t.mock.timers.tick(30 * MIN);
+  f.release();
+  await f.hive.campSuiteQueue;
+  assert.equal(f.of('gt-suite-slow').length, 1, 'once per run');
+  const row = f.of('suite-finished')[0];
+  assert.equal(row.phaseMs['unity-wait'], 51 * MIN);
+  assert.equal(row.phaseMs.checkout, 0);
+});
+
+test('a WWR run that hits its bound still logs the time of the phase it was in', async (t) => {
+  const f = await running(t, 'unity-run', () => {});
+  const bound = f.hive.gtSuiteJobBoundMs;
+  t.mock.timers.tick(bound);
+  await f.hive.campSuiteQueue;
+  const row = f.of('suite-finished')[0];
+  assert.equal(row.outcome, 'timeout');
+  assert.equal(row.phaseMs['unity-run'], bound);
+});

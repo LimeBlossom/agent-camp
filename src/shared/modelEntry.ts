@@ -1,6 +1,7 @@
 /** One entry of a model list (a camp tier, a pin, a spawn's engine): which CLI and
  *  which model, with an optional usage cap. Pure helpers shared by modelBalance and
  *  modelTiers. */
+import { modelFamily } from './modelCatalogCheck';
 import { AGENT_PROVIDER_PRESETS, isAgentProvider, providerPreset, type AgentProvider } from './agentProvider';
 
 export interface AgentModelEntry {
@@ -17,7 +18,10 @@ export function isMaxPercent(v: unknown): v is number {
 }
 
 export function sameEntry(a: AgentModelEntry, b: AgentModelEntry): boolean {
-  return a.provider === b.provider && (a.model ?? '') === (b.model ?? '');
+  if (a.provider !== b.provider) return false;
+  // An agy slug carries the effort, which the setting rewrites at launch: match the model.
+  if (a.provider === 'antigravity') return modelFamily(a.model ?? '') === modelFamily(b.model ?? '');
+  return (a.model ?? '') === (b.model ?? '');
 }
 
 export function entryLabel(e: AgentModelEntry): string {

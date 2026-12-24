@@ -90,11 +90,12 @@ test('stepChange names the step a patch finished and the one now current', () =>
   assert.equal(stepChange(before, { ...before, notes: 'x' }), null);
 });
 
-function rig(agent = AGENT, needsHardRepick) {
+function rig(agent = AGENT, needsHardRepick, baseEffort) {
   const s = { handoffs: [], fresh: [], ledger: [], told: [] };
   const b = boundary().createStepBoundary({
     agent: () => agent,
     needsHardRepick,
+    baseEffort,
     writeHandoff: async (id, ctx) => { s.handoffs.push({ id, ctx }); },
     announce: (id, cardId, text) => { s.told.push({ id, cardId, text }); },
     switcher: { freshRestart: async (id, reason, opts) => { s.fresh.push({ id, reason, opts }); return { ok: true, state: 'switching' }; } },
@@ -149,4 +150,16 @@ test('a landed stepDone reaches the step boundary', () => {
   assert.ok(/stepChange\(/.test(hive), 'hive.ts finds the step change with stepChange');
   const main = indexSource();
   assert.ok(/hive\.setStepObserver\([^]*?stepBoundary\.onStepAdvance\(/.test(main), 'index.ts wires the observer to stepBoundary.onStepAdvance');
+});
+
+test('a step boundary where the effective effort differs restarts; equal effective effort does not', async () => {
+  const a = { number: 1, total: 2, title: 'a', kind: 'code', tests: false };
+  const b2 = { number: 2, total: 2, title: 'b', kind: 'code', tests: false };
+  const run = async (from, to, card = 'high') => { const r = rig(AGENT, undefined, () => card); return [(await r.b.onStepAdvance('charmander', 'px', from, to)).restarted, r.s]; };
+  const [up, s] = await run(a, { ...b2, effort: 'max' });
+  assert.equal(up, true);
+  assert.equal(s.fresh[0].opts.repick, true);
+  assert.equal((await run({ ...a, effort: 'low' }, b2))[0], true);
+  assert.equal((await run({ ...a, effort: 'high' }, b2))[0], false);
+  assert.equal((await run(a, b2))[0], false);
 });

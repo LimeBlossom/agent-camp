@@ -11,11 +11,15 @@ import { createPromptSubmitWatch } from '../shared/promptSubmit';
 import { mergeRepos, hiveScratchRoot, exportWorkspaceRoot } from './workspacePaths';
 import { stopAllUnityDisplays } from './unityBroker';
 import { exploreCard, runHelperCommand } from './cardExploration';
-import { writeFileSync, existsSync, readFileSync, renameSync } from 'node:fs';
+import { writeFileSync, existsSync, readFileSync, renameSync, statSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { PtyManager } from './pty';
 import { SpawnStallWatch } from './spawnStall';
+import { CampToolsWatch } from './campToolsWatch';
+import { LaunchPacer } from './launchPacer';
+import { machineIsLoaded, sampleProcessTree } from './startSample';
 import { PoolStartupLifecycle, type PoolStartupRecord, type PoolSpawnRecord } from './poolStartupLifecycle';
 import { initAutoUpdater } from './updater';
 import { initClaudeLimits } from './claudeLimits';
@@ -37,7 +41,7 @@ import { RosterStore, startRosterWatcher } from './roster';
 import { ControlRegistry, type ControlWork } from './control';
 import { sessionWorkOf } from '../shared/openCards';
 import { WorkerWakeWatchdog } from './workerWake';
-import { StuckEscalator } from './stuckEscalation';
+import { StuckEscalator, ledgerParkDeps } from './stuckEscalation';
 import { type NudgeCard, TodoNudger } from './todoNudge';
 import { tasksOf } from '../shared/dormantWake';
 import { allowQuit, allWindows, persist, syncKeepAwake, syncMissions, externalRestartQuitting } from './mainPty';
@@ -48,7 +52,7 @@ import { type AgentSpawnOptions, maybeCompactBossAfterDecision, maybeTriggerResi
 import { armSnipHotkey, ensurePhoneServer, rescanThemePacks } from './mainIpc';
 import { CAMP_FAILURE_DRAIN_MS, drainCampFailureDrops, fileCampFailureCard, mailCampBoss, teardownAndQuit, quitForExternalRestart, campShutdown } from './mainStall';
 import { bootResume, checkRestartPending, schedulePoolPass, sendRestartPending, shutdownCampNow, shutdownGate } from './mainPool';
-import { campHelperPlan, liveSessions, migrateModelTiers, noteCampHelperRefusal, readAgyContext, testsCheckpoint } from './mainEngine';
+import { campHelperPlanAtEffort, holdForRestart, modelSwitcher, liveSessions, migrateModelTiers, noteCampHelperRefusal, readAgyContext, testsCheckpoint, usableEnginesOf } from './mainEngine';
 import { currentEngineOf, engineFailed, runLimitBeat, scheduleLimitBeat } from './mainLimits';
 import { gamingModeMonitor } from './mainBrokers';
 import { bootstrapHiveServices, campStartupRestart, jobRunner, logCampStartup, releaseWorkerWaits, runAgentSdkBeat, WORKER_WAKE_POLL_MS, externalRestartPath, externalStartupToken } from './mainServices';
@@ -88,6 +92,8 @@ export function installBoot(): void {
   ptyManager = new PtyManager();
   poolStartupLifecycle = new PoolStartupLifecycle({ observationMs: POOL_STARTUP_OBSERVATION_MS });
   engineOutages = new EngineOutages({
+    usableEngines: (agentId, nowMs) => usableEnginesOf(agentId, nowMs),
+    holdMs: () => liveTimings().engineHoldMs,
     log: (row) => { try { hive.appendLog(row as never); } catch { /* best-effort */ } },
     // Breakers outlive a Camp relaunch (44 app-start rows on 12-12): an engine stays held until a session on it answers.
     persist: {
@@ -96,6 +102,23 @@ export function installBoot(): void {
     }
   });
   firstTurnWatch = new FirstTurnWatch();
+  launchPacer = new LaunchPacer({
+    now: () => Date.now(),
+    sessionRef: (ptyId) => ptyManager.sessionRef(ptyId),
+    toolsUpSince: (agentId, sinceMs) => {
+      const root = hive.root();
+      try { return !!root && statSync(join(root, 'agents', agentId, 'camp-tools.json')).mtimeMs >= sinceMs; } catch { return false; }
+    },
+    schedule: (fn, ms) => { setTimeout(fn, ms); },
+    log: (row) => hive.appendLog(row)
+  });
+  campToolsWatch = new CampToolsWatch({
+    read: (path) => readFile(path, 'utf8'),
+    isBoss: (agentId) => agentId === hive.registry().godId,
+    restart: async (agentId, reason) => (await holdForRestart(agentId, modelSwitcher.freshRestart(agentId, reason, { now: true }))).ok,
+    mailBoss: (agentId, subject, body) => hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false }, 'harness'),
+    log: (row) => hive.appendLog(row)
+  });
   spawnStallWatch = new SpawnStallWatch({
     now: () => Date.now(),
     schedule: (fn, ms) => { const t = setTimeout(fn, ms); t.unref?.(); return () => clearTimeout(t); },
@@ -116,7 +139,12 @@ export function installBoot(): void {
     },
     log: (row) => hive.appendLog(row as never),
     // A CLI that never reached SessionStart is an engine failure: the restart lands on another engine (card 2410).
-    restart: (agentId, reason) => engineFailed(agentId, currentEngineOf(agentId), reason),
+    restart: (agentId, reason, spawnedAt) => engineFailed(agentId, currentEngineOf(agentId), reason, Date.now(), { sinceMs: spawnedAt }),
+    sample: (_agentId, ptyId) => {
+      const pid = ptyManager.list().find((p) => p.id === ptyId)?.pid;
+      return pid ? sampleProcessTree(pid) : null;
+    },
+    machineLoaded: () => machineIsLoaded(),
     mailBoss: (agentId, subject, body) => hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false }, 'harness')
   });
   hive = new HiveManager(
@@ -128,6 +156,7 @@ export function installBoot(): void {
     }
   );
   hive.freezeCachedReads = !app.isPackaged;
+  hive.onArchived = (id) => { launchPacer.cancel(id); };
   hive.logSink = createSpeedSummary({
     root: () => hive.root(), settings: () => getSpeedSummarySettings(readConfig()), now: Date.now,
     flushed: () => hive.appends.flush(), log: (row) => hive.appendLog(row)
@@ -187,6 +216,7 @@ export function installBoot(): void {
     send: (msg) => hive.send(msg, 'harness'),
     log: (row) => hive.appendLog(row),
     name: (agentId) => hive.registry().agents[agentId]?.name ?? agentId,
+    ...ledgerParkDeps(hive),
     store: {
       read: () => {
         const p = stuckEscalationPath();
@@ -225,6 +255,7 @@ export function installBoot(): void {
       toolCalls.note(agentId, event, tool, Date.now(), call);
       if (agentId && event === 'PostToolUse') hive.noteToolCall(agentId);
       if (agentId) bootResume.noteHookEvent(agentId);
+      if (agentId && event !== 'PreToolUse') void campToolsWatch.note(agentId, event, sessionId, hookServer.transcriptPath(agentId), source);
       checkRestartPending();
       if (event === 'Stop') {
         scheduleLimitBeat();
@@ -242,8 +273,9 @@ export function installBoot(): void {
       }
     },
     (id) => liveSessions.get(id)?.provider === 'codex' ? readCodexContext(id) : readAgyContext(id),
-    { plan: campHelperPlan, refusal: noteCampHelperRefusal, usage: (agentId, usage) => hive.appendHelperLedger(agentId, usage) }
+    { plan: campHelperPlanAtEffort, refusal: noteCampHelperRefusal, usage: (agentId, usage) => hive.appendHelperLedger(agentId, usage) }
   );
+  hookServer.toolGate = (agentId, sessionId, path) => campToolsWatch.note(agentId, 'PreToolUse', sessionId, path);
   hive.setExplorer((card, cwd) => exploreCard({ card, cwd, run: runHelperCommand }));
 }
 export let isDev!: boolean;
@@ -259,6 +291,8 @@ export let engineOutages!: EngineOutages;
 export let firstTurnWatch!: FirstTurnWatch;
 /** A spawned agent that never fires SessionStart: evidence, one restart, then a Boss mail (main/spawnStall.ts). */
 export let spawnStallWatch!: SpawnStallWatch;
+export let launchPacer!: LaunchPacer;
+export let campToolsWatch!: CampToolsWatch;
 export function logPoolStartup(record: PoolStartupRecord): void {
   try { hive.appendLog({ ...record, kind: `pool-startup-${record.kind}` }); }
   catch { console.warn('[pool-startup] diagnostic log append failed'); }

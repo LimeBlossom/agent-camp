@@ -24,7 +24,7 @@ const { NoProgressWatch } = loadTs('src/main/quotaWatch.ts');
 const { createTestsCheckpoint } = loadTs('src/main/testsCheckpoint.ts');
 const { TodoNudger, openCards, todoNudgeText } = loadTs('src/main/todoNudge.ts');
 const { planPoolClaim, settlePoolPass, PoolStallMail, PoolStallWatch, StartInFlightWatch, workerOnlyWaitsOnLime } = loadTs('src/main/poolAssignment.ts');
-const { poolWakeRefusal, poolWorkerOnHold } = loadTs('src/main/poolWakeRetry.ts');
+const { poolWakeRefusal, poolWorkerOnHold, poolWorkerHoldWhy } = loadTs('src/main/poolWakeRetry.ts');
 const { rosterIdsOf, mailWakesAgent } = loadTs('src/shared/dormantWake.ts');
 const { queuedPoolCard } = loadTs('src/shared/poolCard.ts');
 const { batchConfig } = loadTs('src/shared/smallLane.ts');
@@ -358,7 +358,7 @@ function poolRig(t) {
     },
     readConfig: () => ({ poolAssignment: { workers: { grookey: { kinds: ['code'], projects: ['PokeCamp'] } } } }),
     poolStallWatch: new PoolStallWatch(), poolStallMail: new PoolStallMail(), poolStartWatch: new StartInFlightWatch(() => {}),
-    tasksOf: (all) => all, queuedPoolCard, workerNeeds, batchConfig, workerOnlyWaitsOnLime, mailWakesAgent, poolWorkerOnHold,
+    tasksOf: (all) => all, queuedPoolCard, workerNeeds, batchConfig, workerOnlyWaitsOnLime, mailWakesAgent, poolWorkerOnHold, poolWorkerHoldWhy, publishPoolIdle: () => {}, poolQuotaReason: () => undefined, agySignedOut: () => false, spentReason: () => ({ code: 'quota' }),
     planPoolClaim, settlePoolPass,
     poolWakeRetry: { prune: () => {}, isHeld: off },
     roster: { read: () => ({ agents: [], restorable: [{ id: 'grookey' }] }) },
@@ -372,7 +372,7 @@ function poolRig(t) {
     pendingInstallRelaunch: new Set(), pendingCardCloses: new Set(), limitHeld: off, otherLiveSession: off,
     ptyToAgent: new Map(), livePtyIds: () => [], liveSessions: new Map(),
     breaker: { levelFor: () => 'healthy' }, wakeModeFor: () => 'normal',
-    projectEntry: () => ({ ok: true }), jailRefusals: { held: off },
+    projectEntry: () => ({ ok: true }), jailRefusals: { held: off }, creditsOnlyEntry: () => null,
     agentWalk: () => [], currentStep: () => undefined, isLocalOnlyAgent: off, parseModelEntry: () => ({ ok: false }),
     pickAgentEntry: () => ({ entry: { provider: 'claude', model: 'm' }, quotaBlocked: false }),
     candidateFor: () => ({ blocked: false, engine: 'claude' }), isExhausted: off, exclusionFor: () => off, engineFor: () => 'claude',
@@ -392,6 +392,121 @@ test('(c) main\'s pool pass claims no card under the hold, and claims it once th
   r.hold(false);
   r.runPoolPass();
   assert.deepEqual(r.s.claims, [`${NEXT}->grookey`], 'released: the same pass claims the card');
+});
+
+/** poolRig with the real picker, a queued card set to `engine` and a walk whose Claude entry has room. */
+function setEngineRig(t, engine = 'antigravity/gemini-4-neon-medium') {
+  const r = poolRig(t);
+  const state = { down: false, refusal: null, sdk: false };
+  const { pickAgentEntry } = loadTs('src/main/tierPick.ts');
+  const { parseModelEntry, entryLabel } = loadTs('src/shared/modelEntry.ts');
+  const { resolveAgentWalk } = loadTs('src/shared/modelTiers.ts');
+  const sonnet = { provider: 'claude', model: 'claude-sonnet-5-6' };
+  const [queued] = r.scope.hive.tasks();
+  r.scope.hive.tasks = () => [{ ...queued, engine }];
+  Object.assign(r.scope, {
+    pickAgentEntry, parseModelEntry,
+    agentWalk: () => resolveAgentWalk({ tiers: { top: [], strong: [], medium: [sonnet], light: [] }, agentTier: 'medium', nowMs: T0 }),
+    candidateFor: (e) => ({ engine: e.provider === 'antigravity' ? 'agy' : 'claude', label: entryLabel(e), blocked: state.down && e.provider === 'antigravity' }),
+    exclusionFor: () => (e) => (e.provider === 'antigravity' ? state.refusal : null),
+    isAgentSdkAgent: () => state.sdk
+  });
+  return { ...r, state };
+}
+
+test('the pool leaves a card alone while its set engine is out or refused, and claims it once the engine is back', (t) => {
+  const r = setEngineRig(t);
+  r.state.down = true;
+  r.runPoolPass();
+  assert.deepEqual(r.s.claims, [], 'engine out: Claude has room and is still not used');
+  Object.assign(r.state, { down: false, refusal: 'agy is not installed' });
+  r.runPoolPass();
+  assert.deepEqual(r.s.claims, [], 'engine refused for this worker');
+  r.state.refusal = null;
+  r.runPoolPass();
+  assert.deepEqual(r.s.claims, [`${NEXT}->grookey`]);
+});
+
+test('the pool gives no SDK worker a card set to an engine that is not Claude', (t) => {
+  const r = setEngineRig(t);
+  r.state.sdk = true;
+  r.runPoolPass();
+  assert.deepEqual(r.s.claims, []);
+});
+
+/** setEngineRig for an SDK worker, with main's own sdkCardEngineWait; `state.claudeOut` takes Claude out. */
+function sdkEngineRig(t, engine) {
+  const r = setEngineRig(t, engine);
+  Object.assign(r.state, { sdk: true, claudeOut: false });
+  const { cardEngineSkip } = loadTs('src/main/tierPick.ts');
+  const { entryLabel } = loadTs('src/shared/modelEntry.ts');
+  Object.assign(r.scope, {
+    cardEngineSkip, entryLabel, isGodAgent: () => false, creditsOnlyEntry: () => null, workerTierForCurrent: () => 'medium',
+    sessionCard: () => undefined, pinUsable: (_id, _god, e) => !(r.state.claudeOut && e.provider === 'claude')
+  });
+  const { sdkCardEngineWait } = liftMain(['function engineSetOnCard(', 'function dormantCardEngine(', 'function sdkCardEngineWait('], ['sdkCardEngineWait'], r.scope);
+  r.scope.sdkCardEngineWait = sdkCardEngineWait;
+  return r;
+}
+
+test('the pool gives an SDK worker no card whose Claude engine is out, and claims it once that engine is back', (t) => {
+  const r = sdkEngineRig(t, 'claude/claude-opus-5-5');
+  r.state.claudeOut = true;
+  r.runPoolPass();
+  assert.deepEqual(r.s.claims, [], 'engine out');
+  r.state.claudeOut = false;
+  r.runPoolPass();
+  assert.deepEqual(r.s.claims, [`${NEXT}->grookey`]);
+});
+
+test('the pool still gives an SDK worker a card with no set engine while Claude is out', (t) => {
+  const r = sdkEngineRig(t, undefined);
+  r.scope.hive.tasks = ((tasks) => () => tasks().map(({ engine: _engine, ...card }) => card))(r.scope.hive.tasks);
+  r.state.claudeOut = true;
+  r.runPoolPass();
+  assert.deepEqual(r.s.claims, [`${NEXT}->grookey`]);
+});
+
+test('the pool gives a credits-only worker a card whose set engine is out: the picker ignores that engine for it', (t) => {
+  for (const [rig, engine] of [[setEngineRig, undefined], [sdkEngineRig, 'claude/claude-opus-5-5'], [sdkEngineRig, 'antigravity/gemini-4-neon-medium']]) {
+    const r = rig(t, engine);
+    Object.assign(r.state, { down: true, refusal: 'agy is not installed', claudeOut: true });
+    r.scope.creditsOnlyEntry = () => ({ provider: 'claude', model: 'claude-sonnet-5-6' });
+    r.runPoolPass();
+    assert.deepEqual(r.s.claims, [`${NEXT}->grookey`], `${rig.name} ${engine}`);
+  }
+});
+
+test('main starts no headless wake for a card whose set engine is out or is not Claude, and starts it once it can', async (t) => {
+  const { AgentSdkScheduler } = loadTs('src/main/agentSdkScheduler.ts');
+  const r = sdkEngineRig(t, undefined);
+  const engineWait = liftOption('const agentSdkScheduler = new AgentSdkScheduler({', 'engineWait', r.scope);
+  const card = { id: NEXT, assignee: 'grookey', status: 'todo', engine: 'claude/claude-opus-5-5' };
+  const wakes = [];
+  const logs = [];
+  const failures = [];
+  const s = new AgentSdkScheduler({
+    enrolled: () => ['grookey'], cwdOf: () => '/wt', tasks: () => [card], inbox: () => [], prompt: () => 'p', now: () => T0,
+    stateVersion: () => 'unchanged', engineWait, modelOf: () => 'claude-sonnet-5-6', pane: () => {}, log: (e) => logs.push(e),
+    onRefused: (id) => failures.push(id),
+    wake: async (req) => { wakes.push(req.cardId); return { ok: true, exit: 'done', text: '', turns: 1, resumed: false, dormant: false }; }
+  });
+  r.state.claudeOut = true;
+  await s.tick();
+  await s.tick();
+  assert.deepEqual(wakes, [], 'the configured fallback model is not used');
+  const waits = logs.filter((e) => e.kind === 'agent-sdk-engine-wait');
+  assert.equal(waits.length, 1, 'one row per wait, not one per beat');
+  assert.equal(waits[0].card, NEXT);
+  assert.match(waits[0].reason, /claude\/claude-opus-5-5 is out or refused/);
+  assert.deepEqual([failures, s.holdRemainingMs('grookey'), s.lastWakeFailure('grookey')], [[], 0, undefined], 'a wait is no failure');
+  r.state.claudeOut = false;
+  card.engine = 'antigravity/gemini-4-neon-medium';
+  await s.tick();
+  assert.deepEqual(wakes, [], 'a set engine the SDK cannot run is not swapped for Claude');
+  card.engine = 'claude/claude-opus-5-5';
+  await s.tick();
+  assert.deepEqual(wakes, [NEXT], 'the engine is back: the wake starts though no card or mail changed');
 });
 
 test('(c) main\'s pooled wake is refused under the hold, and goes once it lifts', (t) => {

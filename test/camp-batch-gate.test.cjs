@@ -6,7 +6,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
-const { CAMP_BATCH_SIZE_MAX, GATE_CONFLICT_STACKS_MAX, git, batchFloor, drained, drainedAll, reviewFloor } = require('../test-support/camp-batch-gate-fixture.cjs');
+const { CAMP_BATCH_SIZE_MAX, GATE_CONFLICT_STACKS_MAX, git, batchFloor, drained, drainedAll, cardFloor } = require('../test-support/camp-batch-gate-fixture.cjs');
 
 test('drained waits for a lane link queued after the first snapshot, which a one-shot await of campSuiteQueue misses', async () => {
   const { HiveManager } = require('../test-support/camp-batch-gate-fixture.cjs');
@@ -42,20 +42,20 @@ test('a red Camp batch bisects: only the bad done is declined', async (t) => {
 });
 
 test('a batch whose suite leaks a temp folder bisects to the leaking done and declines it alone', async (t) => {
-  const { runCampMergeSuite, SuiteLeakError, suiteLeakLabel } = loadTs('src/main/campMergeSuite.ts');
+  const { runCampMergeSuite, suiteLeakLabel } = loadTs('src/main/campMergeSuite.ts');
   const f = batchFloor(t, ['w/a', 'w/b', 'w/c', 'w/d']);
   const logs = [];
   const log = f.hive.appendLog.bind(f.hive);
   f.hive.appendLog = (e) => { logs.push(e); return log(e); };
   f.hive.campSuiteRunner = (plan) => runCampMergeSuite(plan, { runSnapshot: async (repo, head) => {
-    if (git(repo, 'ls-tree', '--name-only', head).split('\n').includes('w-c.txt')) throw new SuiteLeakError('the suite leaked temp folders (left in the per-run TMPDIR, 1: shot-cache)', ['shot-cache']);
+    if (git(repo, 'ls-tree', '--name-only', head).split('\n').includes('w-c.txt')) return { tests: 1, failed: 0, failures: [], leaks: [{ name: 'shot-cache' }] };
     return { tests: 1, failed: 0, failures: [] };
   } });
   await drained(f.hive);
   const batch = logs.find((e) => e.kind === 'camp-batch-gate');
   assert.equal(batch.stopped, undefined, JSON.stringify(batch));
   assert.deepEqual(batch.declined, ['w/c'], JSON.stringify(batch));
-  assert.deepEqual(f.results['w/c'].result.failing, [suiteLeakLabel('shot-cache')]);
+  assert.deepEqual(f.results['w/c'].result.failing, [suiteLeakLabel({ name: 'shot-cache' })]);
   for (const b of ['w/a', 'w/b', 'w/d']) assert.equal(f.results[b].result?.ok, true, b);
   assert.deepEqual(git(f.repo, 'ls-tree', '--name-only', 'master').split('\n').sort(), ['base.txt', 'w-a.txt', 'w-b.txt', 'w-d.txt']);
 });
@@ -69,22 +69,8 @@ test('a queue deeper than the batch window gates in windows, and every passed do
   for (const b of branches) assert.equal(f.results[b].result?.ok, true, b);
 });
 
-test('five review-bound dones share one screen gate instead of five solo gates (card 798)', async (t) => {
-  const branches = ['w/a', 'w/b', 'w/c', 'w/d', 'w/e'];
-  const f = reviewFloor(t, branches, branches);
-  await drained(f.hive);
-  assert.equal(f.gates.length, 1, JSON.stringify(f.gates));
-  assert.deepEqual(f.gates[0], ['w-a.txt', 'w-b.txt', 'w-c.txt', 'w-d.txt', 'w-e.txt']);
-  const batches = f.logs.filter((e) => e.kind === 'camp-batch-gate');
-  assert.equal(batches.length, 1);
-  assert.equal(batches[0].screen, true, JSON.stringify(batches[0]));
-  assert.deepEqual(f.logs.filter((e) => e.kind === 'camp-batch-verdict-used').map((e) => e.branch), ['w/b', 'w/c', 'w/d', 'w/e'], 'screened members take their verdict in batch order');
-  for (const b of branches) assert.equal(f.results[b].result?.ok, true, b);
-  assert.deepEqual(git(f.repo, 'ls-tree', '--name-only', 'master').split('\n'), ['base.txt'], 'nothing review-bound lands');
-});
-
 test('a green on another branch does not clear a record kept for a different branch', async (t) => {
-  const f = reviewFloor(t, ['w/a'], [], null, { cardExtra: () => ({ queueDecline: { branch: 'w/old', head: 'f'.repeat(40), count: 2, at: new Date(Date.now() - 3600e3).toISOString() } }) });
+  const f = cardFloor(t, ['w/a'], null, { cardExtra: () => ({ queueDecline: { branch: 'w/old', head: 'f'.repeat(40), count: 2, at: new Date(Date.now() - 3600e3).toISOString() } }) });
   await drained(f.hive);
   assert.equal(f.results['w/a'].result?.ok, true);
   assert.equal(f.card('card-a').queueDecline?.branch, 'w/old');

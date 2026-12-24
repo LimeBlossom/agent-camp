@@ -22,6 +22,7 @@ export const BOSS_MAIL_KIND_LANE = {
   'merge-review-findings': 'decider',
   'held-after-sendbacks': 'decider',
   'send-back-cap': 'decider',
+  'send-back-refused': 'decider',
   'gate-decline-cap': 'decider',
   'design-round-cap': 'decider',
   'reviewer-decision': 'decider',

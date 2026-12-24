@@ -20,6 +20,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('./load-ts.cjs');
 const rmTree = require('./rm-tree.cjs');
+const { logText } = require('./hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { owedFindings } = loadTs('src/main/reviewVerdicts.ts');
@@ -139,7 +140,7 @@ async function floor(t, { card = {}, noBranch = false } = {}) {
   f.openReview = () => f.reviewCards().find((c) => c.status !== 'done');
   f.skipped = () => (typeof f.hive.skippedDoneOf === 'function' ? f.hive.skippedDoneOf(ID) : 'skippedDoneOf missing');
   f.logRows = () => {
-    try { return fs.readFileSync(path.join(root(), 'log.jsonl'), 'utf8').split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
+    try { return logText(f.hive).split('\n').filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; }
   };
   f.flush = async () => { if (f.hive.appends && typeof f.hive.appends.flush === 'function') await f.hive.appends.flush(); };
   f.skipLogs = () => f.logRows().filter((r) => r.kind === 'review-skipped-small' && r.id === ID);

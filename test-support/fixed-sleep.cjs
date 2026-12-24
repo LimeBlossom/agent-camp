@@ -11,7 +11,11 @@ const PATTERNS = [
   /\bnew\s+Promise\s*\(\s*\(?\s*\w*\s*\)?\s*=>\s*\{?\s*setTimeout\s*\(/g,
   /(?<!function\s+)(?<![.\w])(?:sleep|delay|pause)(?:Ms|Sync)?\s*\(/g,
   /\bawait\s+(?:\w+\.)?setTimeout\s*\(/g,
-  /\bAtomics\.wait\s*\(/g
+  /\bAtomics\.wait\s*\(/g,
+  // An abort on a literal delay is a readiness wait in disguise: it assumes the work has started by then.
+  /\bsetTimeout\s*\(\s*\(\s*\)\s*=>\s*\{?\s*[\w.]+\.abort\(\)\s*;?\s*\}?\s*,\s*\d[\d_]*\s*\)/g,
+  // A shell string that backgrounds a job, then sleeps instead of waiting for it to be ready.
+  /(?<![&>|])&(?![&>\d])\s*\)?\s*;?\s*sleep\s+[\d.]+/g
 ];
 const COMMENT = /^\s*(\/\/|\*|\/\*)/;
 

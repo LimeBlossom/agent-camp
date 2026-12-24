@@ -74,7 +74,8 @@ const OUTPUT_TAIL_CHARS = 4000;
 const MAX_BUFFER_BYTES = 64 * 1024 * 1024;
 
 /** A nested node --test inside a test run would inherit NODE_TEST_CONTEXT and report to the parent instead of exiting nonzero. */
-export const runEnv = (): NodeJS.ProcessEnv => { const e = cleanGitEnv(); delete e.NODE_TEST_CONTEXT; return e; };
+// FORCE_COLOR (set in every agent shell) would put escape codes in the TAP that is matched and mailed.
+export const runEnv = (): NodeJS.ProcessEnv => { const e = cleanGitEnv(); delete e.NODE_TEST_CONTEXT; delete e.FORCE_COLOR; return e; };
 
 interface Exec { error: ExecFileException | null; stdout: string; stderr: string }
 /** Async on purpose: the run takes seconds, and the caller is Camp's main thread. */

@@ -35,7 +35,7 @@ function floor(options = {}, onTick = () => {}) {
   };
   const clock = { now: () => now, sleep: async (ms) => { now += ms; onTick(now, broker); } };
   const run = brokerEditModeRunner(() => queue, { pollMs: POLL_MS, clock, ...options });
-  return { broker, run: (signal) => run('/wwr/tree', '/out.xml', signal) };
+  return { broker, run: (signal, onPhase) => run('/wwr/tree', '/out.xml', signal, onPhase) };
 }
 
 const outcome = (promise) => promise.then(() => 'resolved', (e) => e.message);
@@ -137,4 +137,25 @@ test('the file queue renames a whole request into place and reads the run back',
   const out = path.join(root, 'out.xml');
   assert.deepEqual(await q.collect('r1', out), { reason: 'exit 2', log: 'log text', xml: true });
   assert.equal(fs.readFileSync(out, 'utf8'), '<test-run/>');
+});
+
+// Card 575: the wait for a Unity slot and the run itself are timed apart.
+const phaseLog = () => { const events = []; return { events, onPhase: ({ phase, state }) => events.push(phase + ' ' + state) }; };
+
+test('the lane reports its slot wait and its run as separate phases', async () => {
+  const seen = phaseLog();
+  let id = null;
+  const f = floor({}, (now, broker) => {
+    if (now === 3 * POLL_MS) id = broker.claim().id;
+    if (now === 5 * POLL_MS) broker.report(id, { reason: 'exit 0', log: 'ok', xml: true });
+  });
+  await f.run(undefined, seen.onPhase);
+  assert.deepEqual(seen.events, ['unity-wait start', 'unity-wait end', 'unity-run start', 'unity-run end']);
+});
+
+test('a run the broker never starts closes its wait phase', async () => {
+  const seen = phaseLog();
+  const f = floor({ claimWaitMs: 2 * POLL_MS });
+  await outcome(f.run(undefined, seen.onPhase));
+  assert.deepEqual(seen.events, ['unity-wait start', 'unity-wait end']);
 });

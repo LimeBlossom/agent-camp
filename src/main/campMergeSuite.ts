@@ -5,12 +5,13 @@ import { campTempDirAsync } from './campTempDir';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { inBackgroundPriority } from './agentScope';
+import { inGateScope } from './agentScope';
 import { DEFAULT_TEST_TIMEOUT_SEC } from './mergePreflight';
 import { cleanGitEnv, suiteNodeAsync } from './suiteNode';
 import { suiteIncompleteReason } from './suiteCompletion';
 import { acquireSuiteLock, SUITE_LOCK_OFF } from './suiteLock';
-import { leakDetail, openSuiteTmp, realLeakNote, type SuiteTmp } from './suiteTmp';
+import { DEFAULT_DONE_PRECHECK_STATIC_TESTS, errorEntries, unmatchedEntries } from './donePrecheckStatic';
+import { leakLabel, leaksBeyond, leaksDetail, openSuiteTmp, realLeakNote, suiteLeaks, type SuiteLeak, type SuiteTmp } from './suiteTmp';
 import { linkWorktreeDeps } from './worktreeDeps';
 import type { GateResolution } from './gateResolution';
 import type { TargetHeld } from './targetUpstream';
@@ -27,23 +28,34 @@ export interface CampSuitePlan {
 
 /** A verdict: a green line, or a decline with its prose reason for the mail and the typed names of the failing tests
  *  (empty when the suite could not verify at all). The card records the names, never a parse of the reason. */
-/** A temp folder the candidate's suite left behind: the candidate's to fix, so it is a named red like a failing test. */
-export class SuiteLeakError extends Error {
-  constructor(message: string, readonly leaks: readonly string[]) { super(message); }
+/** A temp folder the candidate caused is the candidate's to fix, so it is a named red like a failing test. */
+export const suiteLeakLabel = (leak: SuiteLeak): string => `suite temp leak: ${leakLabel(leak)}`;
+/** What the gate learned about one red file, for the log rows. target and confirm are set only for a file still timing out after the rerun. */
+export interface SuiteRedFile {
+  file: string;
+  timeout: boolean;
+  rerun: 'green' | 'timeout' | 'red' | 'error' | 'untrusted' | 'not-run';
+  rerunError?: string;
+  target?: 'green' | 'timeout' | 'red' | 'absent' | 'untrusted';
+  /** The branch's run after the target finished the file. */
+  confirm?: 'green' | 'timeout' | 'red' | 'error' | 'untrusted';
 }
-export const suiteLeakLabel = (folder: string): string => `suite temp leak: ${folder}`;
-export type CampSuiteResult = { ok: true; line: string } | { ok: false; reason: string; failing: string[]; /** Card 601: the failing tests the target is red on too (not caused by the candidate), the only ones a fix card is filed for. */ redOnTarget?: string[]; messages?: SuiteRedMessage[]; /** The test files of the failing tests, for a bisect that reruns only them. */ files?: string[]; /** The target's run could not verify, not the candidate's: the hold does not charge the branch. */ onTarget?: true };
+export type CampSuiteResult = { ok: true; line: string; reds?: SuiteRedFile[] } | { ok: false; reason: string; failing: string[]; /** Card 601: the failing tests the target is red on too (not caused by the candidate), the only ones a fix card is filed for. */ redOnTarget?: string[]; messages?: SuiteRedMessage[]; /** The test files of the failing tests, for a bisect that reruns only them. */ files?: string[]; /** The target's run could not verify, not the candidate's: the hold does not charge the branch. */ onTarget?: true; /** Only whole-file timeouts are left and none is shown to be the branch's: held, never declined (card 693). */ unverified?: true; reds?: SuiteRedFile[] };
 /** A declined red test with the assertion message node reported, for the gate log (never mailed). */
 export interface SuiteRedMessage { label: string; message: string }
 export const SUITE_RED_MESSAGE_MAX = 600;
+/** What the reporter keeps for comparing a failure with the target's: a static test lists every offender after its
+ *  first line, and a cut list reads as a smaller one. */
+export const SUITE_RED_COMPARE_MAX = 20_000;
 /** `conflict` marks a failed rebase that stopped with unmerged paths (a real conflict), as opposed to one that could not run at all. */
 export interface CampSuiteConflict { files: string[] }
 export type CampSuiteEvidence = CampSuitePlan & ({ result: CampSuiteResult } | { rebaseFailure: string; conflict?: CampSuiteConflict; targetHeld?: TargetHeld });
 
-import { execInGroup } from './jobDeadline';
+import { execGateJob } from './gateJob';
+import { currentGateCpuWeight } from './gtGateLane';
 import type { FileTime } from './suiteRowFields';
 const exec = promisify(execFile);
-/** Per-test limit: the slowest test in a green full run took 28.6 s under 16-way load (card 852), so 120 s is about 4x that. */
+/** node caps each whole test file at this, and each test in it. 120 s is about 4x the slowest test of a green full run (28.6 s under 16-way load, card 852), so a file of many tests can pass it on a loaded machine (card 693). */
 export const SUITE_TEST_TIMEOUT_MS = 120_000;
 const SUITE_COMMAND = `node --test --test-timeout=${SUITE_TEST_TIMEOUT_MS} test/*.test.cjs`;
 const TEST_CONCURRENCY = 16;
@@ -59,20 +71,24 @@ export default async function* (events) {
     } else if (type === 'test:start' || type === 'test:fail') {
       const { name, nesting, file, todo } = data;
       const { failureType, exitCode, signal, message: errorMessage, cause } = data.details?.error ?? {};
-      const message = String(cause?.message ?? errorMessage ?? '').slice(0, ${SUITE_RED_MESSAGE_MAX});
+      const message = String(cause?.message ?? errorMessage ?? '').slice(0, ${SUITE_RED_COMPARE_MAX});
       yield JSON.stringify({ type, name, nesting, file, failureType, exitCode, signal, todo, message }) + '\\n';
     }
   }
 }
 `)}`;
 
-export interface SuiteFailure { key: string; label: string; comparable: boolean; mustPass: boolean; message?: string; /** The failure is the whole test file (it exited, or its file-level test timed out), not one assertion. */ fileLevel?: boolean }
+export interface SuiteFailure { key: string; label: string; comparable: boolean; mustPass: boolean; message?: string; /** The failure is the whole test file (it exited, or its file-level test timed out), not one assertion. */ fileLevel?: boolean; /** The whole file ran past the time limit: it says nothing about its tests. */ timeout?: boolean }
 
 export interface SuiteRun {
   tests: number;
   failed: number;
   failures: SuiteFailure[];
   fileTimes?: FileTime[];
+  /** Temp folders the run left behind, for the caller to judge (blamedLeaks). */
+  leaks?: SuiteLeak[];
+  /** Requested test files this commit does not have. */
+  absent?: string[];
 }
 
 /** Test files that must pass on every merge: a red base never excuses them, because the Boss's MCP server
@@ -104,7 +120,7 @@ export function parseRun(cwd: string, stdout: string, status: number): SuiteRun 
       const label = fileExited ? `${file} (test file exited)` : `${file}: ${names.join(' > ')}`;
       const comparable = event.failureType === 'testCodeFailure' && !fileExited;
       const fileLevel = fileExited || (names.length === 1 && !!event.file && resolve(cwd, event.name) === resolve(cwd, event.file));
-      failures.push({ key: JSON.stringify([file, names]), label, comparable, fileLevel, mustPass: MUST_PASS_TEST_FILES.has(file), ...(event.message ? { message: event.message } : {}) });
+      failures.push({ key: JSON.stringify([file, names]), label, comparable, fileLevel, ...(fileLevel && event.failureType === 'testTimeoutFailure' ? { timeout: true } : {}), mustPass: MUST_PASS_TEST_FILES.has(file), ...(event.message ? { message: event.message } : {}) });
     }
   }
   const totals = summary && { tests: summary.tests, failed: summary.failed };
@@ -113,7 +129,7 @@ export function parseRun(cwd: string, stdout: string, status: number): SuiteRun 
   return { tests: totals.tests, failed: totals.failed, failures, ...(fileTimes.length ? { fileTimes } : {}) };
 }
 
-/** The `node --test` arguments of a gate run. A test over the timeout fails red (testTimeoutFailure) naming itself. */
+/** The `node --test` arguments of a gate run. A test or whole file over the timeout fails red (testTimeoutFailure) naming itself. */
 export function suiteTestArgs(files: readonly string[] = [SUITE_GLOB], timeoutMs = SUITE_TEST_TIMEOUT_MS): string[] {
   return ['--test', `--test-concurrency=${TEST_CONCURRENCY}`, `--test-timeout=${timeoutMs}`, `--test-reporter=${REPORTER}`, ...files];
 }
@@ -131,8 +147,7 @@ async function runSuite(node: string, cwd: string, suiteTmp: SuiteTmp, signal?: 
   let status = 0;
   let stderr: string;
   try {
-    const run = inBackgroundPriority(node, args);
-    ({ stdout, stderr } = await execInGroup(run.file, run.args, { cwd, env, timeoutMs: DEFAULT_TEST_TIMEOUT_SEC * 1000, signal }));
+    ({ stdout, stderr } = await execGateJob(inGateScope(node, args, currentGateCpuWeight()), { cwd, env, timeoutMs: DEFAULT_TEST_TIMEOUT_SEC * 1000, signal }));
   } catch (error) {
     const failure = error as { code?: number | string; stdout?: string; stderr?: string; killed?: boolean; aborted?: boolean; signal?: string | null };
     if (failure.aborted) throw new Error('the suite run was aborted');
@@ -231,8 +246,7 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
   activeSnapshots.set(repo, [...(activeSnapshots.get(repo) ?? []), head]);
   const bareBefore = await readCoreBare(repo);
   let added = false;
-  let leak: string | null = null;
-  let leaked: readonly string[] = [];
+  let leaks: SuiteLeak[] = [];
   try {
     const setupStart = Date.now();
     await guardedGitStep(repo, head, options, () => exec('git', ['-C', repo, 'worktree', 'add', '--quiet', '--detach', tree, head], { env: cleanGitEnv() }));
@@ -242,7 +256,8 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
     options?.onSnapshotSetup?.({ repo, revision: head, setupMs: Date.now() - setupStart });
     // A base snapshot can predate a test file the candidate added: node fails the whole run on a missing file.
     const present = files?.filter((file) => existsSync(join(tree, file)));
-    if (present && present.length === 0) return { tests: 0, failed: 0, failures: [] };
+    const absent = files?.filter((file) => !present?.includes(file)) ?? [];
+    if (present && present.length === 0) return { tests: 0, failed: 0, failures: [], absent };
     const lock = await acquireSuiteLock({ signal });
     options?.onSuiteLock?.({ held: lock.held, waitedMs: lock.waitedMs });
     const suiteTmp = openSuiteTmp(scratch, tree);
@@ -250,17 +265,13 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
     try { run = await runSuite(node, tree, suiteTmp, signal, present); } finally {
       lock.release();
       const finished = suiteTmp.finish();
-      leak = leakDetail(finished);
-      leaked = finished.leaks;
+      leaks = suiteLeaks(finished);
       const note = realLeakNote(finished);
       if (note) console.error(`[camp-merge-suite] ${note}`);
     }
-    // A leak is the candidate's to fix, so it stops the merge; on the baseline run it is only logged.
     // A suite that flips core.bare (outside any git step above) is caught here, while the tree still exists.
     await withRepoGitLock(repo, () => restoreCoreBareIfFlipped(repo, head, bareBefore, options));
-    if (leak && options?.failOnLeak !== false) throw new SuiteLeakError(leak, leaked);
-    if (leak) console.error(`[camp-merge-suite] ${leak}`);
-    return run;
+    return { ...run, ...(leaks.length ? { leaks } : {}), ...(absent.length ? { absent } : {}) };
   } finally {
     try {
       // A suite or deps step that threw skipped the restore above; restore against the original value before the remove step reads it as "before".
@@ -278,6 +289,14 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
   }
 }
 
+/** How a static test's failure key starts (parseRun: the file, then the names). GT keys never match. */
+const STATIC_KEY_STARTS = DEFAULT_DONE_PRECHECK_STATIC_TESTS.map((file) => `[${JSON.stringify(file)},`);
+
+/** Every line of a static test's message with the run's own paths masked (the two runs use different snapshot dirs);
+ *  numbers stay, because a grown one is what the branch added. */
+const listedEntries = (message: string): string[] =>
+  errorEntries('', message.replace(/(?<![\w.@+-])(?:\/[\w.@+-]+){2,}/g, '<path>').split('\n'));
+
 /** A failure message with run-specific parts (paths, shas, numbers) masked, so the same break on two runs compares equal. */
 export function failureSignature(message: string | undefined): string | undefined {
   if (message === undefined) return undefined;
@@ -290,17 +309,20 @@ export function failureSignature(message: string | undefined): string | undefine
 
 /** Candidate failures that the target does not already have. A must-pass failure is always a regression. A test red
  *  on both sides is excused only when both runs failed it with the same signature: a new break in a test that was
- *  already red is still a regression. A side with no message cannot be compared, so the test name alone decides. */
+ *  already red is still a regression. A side with no message cannot be compared, so the test name alone decides.
+ *  A static test keeps its first line while its list grows, so its whole message is compared, as in the done precheck. */
 export function suiteRegressions(candidate: readonly SuiteFailure[], baseline: readonly SuiteFailure[]): SuiteFailure[] {
   const existing = new Map<string, (string | undefined)[]>();
   for (const failure of baseline) {
-    if (failure.comparable && !failure.mustPass) existing.set(failure.key, [...(existing.get(failure.key) ?? []), failureSignature(failure.message)]);
+    if (failure.comparable && !failure.mustPass) existing.set(failure.key, [...(existing.get(failure.key) ?? []), failure.message]);
   }
   return candidate.filter((failure) => {
     if (failure.mustPass || !failure.comparable) return true;
     const seen = existing.get(failure.key) ?? [];
-    const mine = failureSignature(failure.message);
-    const at = seen.findIndex((sig) => sig === undefined || mine === undefined || sig === mine);
+    const mine = failure.message;
+    const listed = STATIC_KEY_STARTS.some((start) => failure.key.startsWith(start));
+    const at = seen.findIndex((theirs) => theirs === undefined || mine === undefined
+      || (listed ? unmatchedEntries(listedEntries(mine), listedEntries(theirs)).length === 0 : failureSignature(theirs) === failureSignature(mine)));
     if (at < 0) return true;
     seen.splice(at, 1);
     return false;
@@ -314,8 +336,6 @@ export interface CoreBareRestoredInfo {
 }
 
 export interface CampSuiteOptions {
-  /** Default true. The baseline run passes false: a leak there is not the candidate's. */
-  failOnLeak?: boolean;
   onCoreBareRestored?: (info: CoreBareRestoredInfo) => void;
   /** Called once a snapshot worktree is added and its deps linked, with how long that took. */
   onSnapshotSetup?: (info: { repo: string; revision: string; setupMs: number }) => void;
@@ -331,15 +351,24 @@ export interface CampSuiteOptions {
   files?: readonly string[];
   /** Reruns only the named test files on one snapshot. Absent while runSnapshot is faked, so such tests see no rerun. */
   rerunFiles?: (repo: string, head: string, files: string[]) => Promise<SuiteRun>;
-  /** Called once per failure a green rerun excused, so a flake never passes unseen. */
   /** Called once per excused failure; each carries its gate run's shape so the receiver can tell a load event from one flaky test. */
-  onSuiteFlake?: (flake: { file: string; test: string; gateFlakes?: number; gateFileLevelOnly?: boolean; gateIndex?: number; gateFiles?: string[] }) => void;
+  onSuiteFlake?: (flake: { file: string; test: string; message?: string; gateFlakes?: number; gateFileLevelOnly?: boolean; gateIndex?: number; gateFiles?: string[] }) => void;
 }
 
 function failureFileAndTest(failure: SuiteFailure): { file: string; test: string } {
   const [file, names] = JSON.parse(failure.key) as [string, string[]];
   return { file, test: names.join(' > ') };
 }
+
+/** How one file came out of a run of named files. A file that hit the time limit did not finish, whatever assertions failed before it: 'timeout', never 'red'. A run that ran nothing, or counted a failure it did not pin to one of its files, proves nothing. */
+function fileOutcome(run: SuiteRun, files: readonly string[], file: string): 'green' | 'timeout' | 'red' | 'absent' | 'untrusted' {
+  if (run.absent?.includes(file)) return 'absent';
+  const attributed = run.failures.length > 0 || run.failed === 0;
+  if (run.tests === 0 || !attributed || !run.failures.every((failure) => files.includes(failureFileAndTest(failure).file))) return 'untrusted';
+  const own = run.failures.filter((failure) => failureFileAndTest(failure).file === file);
+  return !own.length ? 'green' : own.some((failure) => failure.timeout) ? 'timeout' : 'red';
+}
+const RERUN_ERROR_MAX = 300;
 
 const BASELINE_CACHE_SIZE = 8;
 interface BaselineEntry { promise: Promise<SuiteRun>; controller: AbortController; holders: number; settled: boolean }
@@ -375,74 +404,163 @@ function baselineRun(repo: string, base: string, files: readonly string[], run: 
 export function clearBaselineRuns(): void {
   baselineRuns.clear();
 }
+
+const leakFiles = (leaks: readonly SuiteLeak[] | undefined): string[] => [...new Set((leaks ?? []).flatMap((leak) => leak.file ?? []))].sort();
+
+/** The leaks the candidate caused: one no test file owns (nothing clears the candidate), one from a test file it changed,
+ *  or one an untouched file makes beyond the base's own leaks, when a rerun of the candidate goes beyond them too (a
+ *  change under src/ or test-support/ caused it). Folders are compared one by one, so a file that already leaks on the
+ *  base cannot cover a new leak. Any other leak is the target's or a flake. A rerun that cannot run throws, so the gate
+ *  reports that it could not verify instead of guessing. */
+async function blamedLeaks(plan: CampSuitePlan, leaks: readonly SuiteLeak[], rerun: ((files: string[]) => Promise<SuiteRun>) | undefined, onBase: (files: string[]) => Promise<SuiteRun>): Promise<SuiteLeak[]> {
+  const { stdout } = leaks.some((leak) => leak.file)
+    ? await exec('git', ['-C', plan.repo, 'diff', '--name-only', '--no-renames', '-z', `${plan.base}...${plan.candidate}`], { env: cleanGitEnv() })
+    : { stdout: '' };
+  const changed = new Set(stdout.split('\0'));
+  const untouched = leakFiles(leaks).filter((file) => !changed.has(file));
+  const again = rerun && untouched.length ? (await rerun(untouched)).leaks ?? [] : [];
+  const repeated = leakFiles(again).filter((file) => untouched.includes(file));
+  const target = repeated.length ? (await onBase(repeated)).leaks ?? [] : [];
+  const beyondAgain = leakFiles(leaksBeyond(again, target));
+  const beyond = new Set(leaksBeyond(leaks, target).filter((leak) => leak.file && beyondAgain.includes(leak.file)));
+  return leaks.filter((leak) => !leak.file || changed.has(leak.file) || beyond.has(leak));
+}
+
 /** Run the gate on committed snapshots, leaving both live checkouts available. */
 export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuiteOptions): Promise<CampSuiteResult> {
   let revision = plan.candidate;
+  let reds: SuiteRedFile[] = [];
+  let onlyTimeouts = false;
   try {
     const node = await suiteNodeAsync();
     const snapshot = options?.runSnapshot ?? ((repo: string, head: string, signal?: AbortSignal, files?: readonly string[]) => runSnapshot(node, repo, head, options, signal, files));
     const command = options?.files ? `node --test ${options.files.join(' ')}` : SUITE_COMMAND;
-    const baselineSnapshot = options?.runSnapshot ?? ((repo: string, head: string, signal?: AbortSignal, files?: readonly string[]) => runSnapshot(node, repo, head, { ...options, failOnLeak: false }, signal, files));
+    const rerunFiles = options?.rerunFiles ?? (options?.runSnapshot ? undefined : (repo: string, head: string, files: string[]) => runSnapshot(node, repo, head, options, options?.signal, files));
+    const onBase = async (redFiles: readonly string[]): Promise<SuiteRun> => {
+      if (options?.signal?.aborted) throw new Error('the suite run was aborted');
+      const files = [...new Set(redFiles)].sort();
+      revision = plan.base;
+      const baseline = baselineRun(plan.repo, plan.base, files, (signal) => snapshot(plan.repo, plan.base, signal, files));
+      baseline.promise.catch(() => undefined);
+      const onAbort = (): void => baseline.release();
+      options?.signal?.addEventListener('abort', onAbort, { once: true });
+      try {
+        return await baseline.promise;
+      } finally {
+        options?.signal?.removeEventListener('abort', onAbort);
+        baseline.release();
+      }
+    };
     // One suite at a time: candidate, then the rerun of its red files, then the base, each only if the one before left failures.
     const candidate = await snapshot(plan.repo, revision, options?.signal, options?.files);
     options?.onRun?.({ candidate: plan.candidate, fileTimes: candidate.fileTimes ?? [] });
+    const fileOf = (failure: SuiteFailure): string => failureFileAndTest(failure).file;
+    reds = [...new Set(candidate.failures.map(fileOf))].map((file) => ({ file, timeout: candidate.failures.some((failure) => failure.timeout && fileOf(failure) === file), rerun: 'not-run' as const }));
+    const redOf = (file: string): SuiteRedFile | undefined => reds.find((red) => red.file === file);
+    if (candidate.leaks?.length) {
+      const blamed = await blamedLeaks(plan, candidate.leaks, rerunFiles && ((files) => rerunFiles(plan.repo, plan.candidate, files)), onBase);
+      revision = plan.candidate;
+      const excused = candidate.leaks.filter((leak) => !blamed.includes(leak));
+      const gateFiles = leakFiles(excused);
+      gateFiles.forEach((file, gateIndex) => options?.onSuiteFlake?.({
+        file, test: excused.filter((leak) => leak.file === file).map(suiteLeakLabel).join(', '), gateFlakes: gateFiles.length, gateIndex, gateFiles
+      }));
+      if (blamed.length) return { ok: false, reason: `Full Camp suite on ${revision.slice(0, 8)}: ${leaksDetail(blamed)}`, failing: blamed.map(suiteLeakLabel), ...(reds.length ? { reds } : {}) };
+    }
     if (candidate.failures.length === 0) {
       return { ok: true, line: `${command}: ${candidate.tests} tests, ${candidate.failed} failed` };
     }
     let failures = candidate.failures;
-    const rerunFiles = options?.rerunFiles ?? (options?.runSnapshot ? undefined : (repo: string, head: string, files: string[]) => runSnapshot(node, repo, head, { ...options, failOnLeak: false }, options?.signal, files));
+    const reportFlakes = (excused: readonly SuiteFailure[]): void => {
+      const found = excused.map((failure) => ({ ...failureFileAndTest(failure), ...(failure.message ? { message: failure.message.replace(/\s+/g, ' ').trim() } : {}) }));
+      // The load signals count distinct files: one file with many failing tests is one flake, not a load event.
+      const gateFiles = [...new Set(found.map((g) => g.file))];
+      const gateFileLevelOnly = excused.every((failure) => failure.fileLevel);
+      found.forEach((f, gateIndex) => options?.onSuiteFlake?.({ ...f, gateFlakes: gateFiles.length, gateFileLevelOnly, gateIndex, gateFiles }));
+    };
+    const greenOnRerun = (count: number): CampSuiteResult => ({ ok: true, line: `${command}: ${candidate.tests} tests, ${candidate.failed} failed (${count} flaky, green on rerun)`, reds });
     const flaky = failures.filter((failure) => !failure.mustPass);
+    let excusedCount = 0;
     if (rerunFiles && flaky.length) {
+      const files = [...new Set(flaky.map(fileOf))];
       try {
-        const files = [...new Set(flaky.map((failure) => failureFileAndTest(failure).file))];
         const rerun = await rerunFiles(plan.repo, plan.candidate, files);
         // A file is green only if the rerun ran tests and reported no failure in it, a crash included: a crash
         // carries a different key, so absence of the original key proves nothing. Files are judged one by one, so a
         // file red on the target too cannot hold back another file's flake; a failure the rerun counted but did not
         // pin to one of its files leaves every file unproven.
-        const stillRed = new Set(rerun.failures.map((failure) => failureFileAndTest(failure).file));
-        const attributed = rerun.failures.length > 0 || rerun.failed === 0;
-        const trusted = rerun.tests > 0 && attributed && [...stillRed].every((file) => files.includes(file));
-        const excused = flaky.filter((failure) => trusted && !stillRed.has(failureFileAndTest(failure).file));
-        failures = failures.filter((failure) => !excused.includes(failure));
-        const found = excused.map(failureFileAndTest);
-        // The load signals count distinct files: one file with many failing tests is one flake, not a load event.
-        const gateFiles = [...new Set(found.map((g) => g.file))];
-        const gateFileLevelOnly = excused.every((failure) => failure.fileLevel);
-        found.forEach((f, gateIndex) => options?.onSuiteFlake?.({ ...f, gateFlakes: gateFiles.length, gateFileLevelOnly, gateIndex, gateFiles }));
-        if (failures.length === 0) {
-          return { ok: true, line: `${command}: ${candidate.tests} tests, ${candidate.failed} failed (${excused.length} flaky, green on rerun)` };
+        for (const file of files) {
+          const outcome = fileOutcome(rerun, files, file);
+          Object.assign(redOf(file) ?? {}, { rerun: outcome === 'absent' ? 'untrusted' : outcome });
         }
+        const excused = flaky.filter((failure) => redOf(fileOf(failure))?.rerun === 'green');
+        // A timed-out file that finishes red on the rerun is judged by its assertions alone; one that times out again keeps both.
+        const finished = reds.filter((red) => red.timeout && red.rerun === 'red').map((red) => red.file);
+        const reached = reds.filter((red) => red.timeout && ['red', 'timeout'].includes(red.rerun)).map((red) => red.file);
+        const known = new Set(failures.map((failure) => failure.key));
+        failures = [
+          ...failures.filter((failure) => !excused.includes(failure) && !(failure.timeout && finished.includes(fileOf(failure)))),
+          ...rerun.failures.filter((failure) => !failure.timeout && reached.includes(fileOf(failure)) && !known.has(failure.key))
+        ];
+        excusedCount = excused.length;
+        reportFlakes(excused);
+        if (failures.length === 0) return greenOnRerun(excusedCount);
       } catch (error) {
-        console.error(`[camp-merge-suite] rerun of failing files failed: ${error instanceof Error ? error.message : String(error)}`);
+        const rerunError = (error instanceof Error ? error.message : String(error)).slice(0, RERUN_ERROR_MAX);
+        for (const file of files) Object.assign(redOf(file) ?? {}, { rerun: 'error', rerunError });
+        console.error(`[camp-merge-suite] rerun of failing files failed: ${rerunError}`);
       }
     }
+    // Card 693: a whole-file timeout blames the branch only when the target finishes the file between branch runs that do not.
+    const timeouts = failures.filter((failure) => failure.timeout);
+    const judged = failures.filter((failure) => !failure.timeout);
+    onlyTimeouts = timeouts.length > 0 && judged.length === 0;
+    const hung = [...new Set(timeouts.filter((failure) => !failure.mustPass && redOf(fileOf(failure))?.rerun === 'timeout').map(fileOf))];
     // Only a failure the base can excuse needs the base, and only its file needs to run there.
-    const excusable = failures.filter((failure) => failure.comparable && !failure.mustPass);
+    const excusable = judged.filter((failure) => failure.comparable && !failure.mustPass);
     let baseFailures: readonly SuiteFailure[] = [];
-    if (excusable.length) {
+    const baseFiles = [...new Set([...excusable.map(fileOf), ...hung])].sort();
+    if (baseFiles.length) {
+      const base = await onBase(baseFiles);
+      baseFailures = base.failures;
+      for (const file of hung) Object.assign(redOf(file) ?? {}, { target: fileOutcome(base, baseFiles, file) });
+      revision = plan.candidate;
+    }
+    let regressions = suiteRegressions(judged, baseFailures);
+    const confirmFiles = hung.filter((file) => ['green', 'red', 'absent'].includes(redOf(file)?.target ?? ''));
+    let open = timeouts;
+    if (!regressions.length && confirmFiles.length) {
       if (options?.signal?.aborted) throw new Error('the suite run was aborted');
-      const files = [...new Set(excusable.map((failure) => failureFileAndTest(failure).file))].sort();
-      revision = plan.base;
-      const baseline = baselineRun(plan.repo, plan.base, files, (signal) => baselineSnapshot(plan.repo, plan.base, signal, files));
-      baseline.promise.catch(() => undefined);
-      const onAbort = (): void => baseline.release();
-      options?.signal?.addEventListener('abort', onAbort, { once: true });
       try {
-        baseFailures = (await baseline.promise).failures;
-      } finally {
-        options?.signal?.removeEventListener('abort', onAbort);
-        baseline.release();
+        const confirm = await snapshot(plan.repo, plan.candidate, options?.signal, confirmFiles);
+        for (const file of confirmFiles) {
+          const outcome = fileOutcome(confirm, confirmFiles, file);
+          Object.assign(redOf(file) ?? {}, { confirm: outcome === 'absent' ? 'untrusted' : outcome });
+        }
+        const confirmed = (failure: SuiteFailure): string | undefined => redOf(fileOf(failure))?.confirm;
+        const cleared = timeouts.filter((failure) => confirmed(failure) === 'green');
+        excusedCount += cleared.length;
+        if (cleared.length) reportFlakes(cleared);
+        regressions = [
+          ...timeouts.filter((failure) => confirmed(failure) === 'timeout'),
+          ...suiteRegressions(confirm.failures.filter((failure) => ['red', 'timeout'].includes(confirmed(failure) ?? '') && !failure.timeout), baseFailures)
+        ];
+        open = timeouts.filter((failure) => !['green', 'timeout', 'red'].includes(confirmed(failure) ?? ''));
+      } catch (error) {
+        if (options?.signal?.aborted) throw error;
+        for (const file of confirmFiles) Object.assign(redOf(file) ?? {}, { confirm: 'error' });
+        console.error(`[camp-merge-suite] confirming run of timed-out files failed: ${error instanceof Error ? error.message : String(error)}`);
       }
     }
-    const regressions = suiteRegressions(failures, baseFailures);
-    const baseKeys = new Set(baseFailures.map((failure) => failure.key));
-    const redOnTarget = regressions.filter((failure) => failure.comparable && !failure.mustPass && baseKeys.has(failure.key)).map(({ label }) => label);
-    return regressions.length
-      ? { ok: false, reason: `${options?.files ? 'Camp suite on the failing files' : 'Full Camp suite'} found regressions against ${plan.base.slice(0, 8)}:\n${regressions.map(({ label }) => `- ${label}`).join('\n')}`, failing: regressions.map(({ label }) => label), ...(redOnTarget.length ? { redOnTarget } : {}), messages: regressions.flatMap(({ label, message }) => message ? [{ label, message }] : []), files: [...new Set(regressions.map((failure) => failureFileAndTest(failure).file))] }
-      : { ok: true, line: `${command}: ${candidate.tests} tests, ${candidate.failed} failed (also failing on target)` };
+    if (regressions.length) {
+      const baseKeys = new Set(baseFailures.map((failure) => failure.key));
+      const redOnTarget = regressions.filter((failure) => failure.comparable && !failure.mustPass && baseKeys.has(failure.key)).map(({ label }) => label);
+      return { ok: false, reason: `${options?.files ? 'Camp suite on the failing files' : 'Full Camp suite'} found regressions against ${plan.base.slice(0, 8)}:\n${regressions.map(({ label }) => `- ${label}`).join('\n')}`, failing: regressions.map(({ label }) => label), ...(redOnTarget.length ? { redOnTarget } : {}), messages: regressions.flatMap(({ label, message }) => message ? [{ label, message: message.slice(0, SUITE_RED_MESSAGE_MAX) }] : []), files: [...new Set(regressions.map(fileOf))], reds };
+    }
+    if (open.length) return { ok: false, unverified: true, reason: `Full Camp suite could not verify ${plan.candidate.slice(0, 8)}: whole test files ran past the time limit: ${[...new Set(open.map(fileOf))].join(', ')}`, failing: [], reds };
+    if (!judged.length) return greenOnRerun(excusedCount);
+    return { ok: true, line: `${command}: ${candidate.tests} tests, ${candidate.failed} failed (also failing on target)`, reds };
   } catch (error) {
-    if (error instanceof SuiteLeakError) return { ok: false, reason: `Full Camp suite on ${revision.slice(0, 8)}: ${error.message}`, failing: error.leaks.map(suiteLeakLabel) };
-    return { ok: false, reason: `Full Camp suite could not verify ${revision.slice(0, 8)}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`, failing: [], ...(revision === plan.base && plan.base !== plan.candidate ? { onTarget: true as const } : {}) };
+    return { ok: false, reason: `Full Camp suite could not verify ${revision.slice(0, 8)}: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`, failing: [], ...(revision === plan.base && plan.base !== plan.candidate ? { onTarget: true as const } : {}), ...(onlyTimeouts ? { unverified: true as const } : {}), ...(reds.length ? { reds } : {}) };
   }
 }

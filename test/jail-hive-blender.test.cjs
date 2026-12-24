@@ -14,6 +14,7 @@ const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { blenderGuardDeny } = loadTs('src/main/blenderGuard.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -68,7 +69,7 @@ test('a jailed agent running flatpak run org.blender.Blender is refused and guar
     'an agent outside the jail can still use flatpak run');
 
   await hive.flushWrites();
-  const log = fs.readFileSync(path.join(home, 'hive', 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  const log = logText(hive).trim().split('\n').map((l) => JSON.parse(l));
   assert.ok(log.some((e) => e.kind === 'guard-deny' && e.agentId === 'char-1' && /org\.blender\.Blender/.test(e.command)));
 });
 

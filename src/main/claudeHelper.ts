@@ -1,7 +1,8 @@
 /** Headless Camp helper. Keep this module Electron-free for the stdio MCP entry point. */
 import type { AgentModelEntry } from '../shared/modelEntry';
 import { LOCAL_MODEL } from '../shared/localModel';
-import { CAMP_EFFORT } from '../shared/effort';
+import { redactSecrets } from '../shared/sdkAgentView';
+import { DEFAULT_EFFORT, type EffortLevel } from '../shared/effort';
 import { isLimitText, parseResetTime, stripAnsi } from './providerLimits';
 import { REQUEST_JOB_TOOL, fileJobRequest, requestJobTool } from './jobRequest';
 
@@ -38,7 +39,7 @@ export type HelperMode = 'read' | 'run';
 export type HelperArgvMode = HelperMode | 'edit';
 export interface HelperArgv { command: string; args: string[]; local?: boolean }
 /** `signal` aborts the run: the child is killed and the run resolves with whatever stdout it had buffered. */
-export type HelperRun = (argv: HelperArgv, cwd: string, opts?: { signal?: AbortSignal }) => Promise<{ code: number | null; stdout: string }>;
+export type HelperRun = (argv: HelperArgv, cwd: string, opts?: { signal?: AbortSignal }) => Promise<{ code: number | null; stdout: string; stderr?: string }>;
 export interface HelperCandidate {
   provider: 'claude' | 'codex';
   model?: string;
@@ -53,7 +54,7 @@ export const HELPER_REASON_CODES = [
   'codex_run_mode_unsupported'
 ] as const;
 export type HelperReasonCode = typeof HELPER_REASON_CODES[number];
-export interface HelperPlan { candidates: HelperCandidate[]; reason?: string; reasonCodes?: HelperReasonCode[]; codexCommand?: string }
+export interface HelperPlan { candidates: HelperCandidate[]; reason?: string; reasonCodes?: HelperReasonCode[]; codexCommand?: string; effort?: EffortLevel }
 interface HelperRefusal { label: string; resetAtMs?: number }
 const HELPER_LIMIT_TEXT = /hit your (?:(?:usage|weekly|daily|session|5-hour|five-hour) )?limit|\b429\b.*\brate.limit\b/i;
 export const CODEX_READ_LIMITATION = 'Codex read/search-only mode requires a supported Codex model, CLI 0.172.0, and a network-jailed Linux session with a personal Codex login';
@@ -69,9 +70,25 @@ function planRefusalDetails(plan: HelperPlan): string {
   return gateSummary + guidance;
 }
 
+/** Room for one CLI error line; a longer one is cut, not dropped. */
+const FAILURE_DETAIL_MAX = 300;
+
+/** A line that names an error, as Node and Bun print it. Anchored, so a crash's quoted source line does not match. */
+const ERROR_LINE = /^(?:Uncaught )?(?:\w*Error|error|panic)(?: \[\w+\])?:/;
+
+/** Why a helper run failed: the CLI's own error result, else its stderr's error line or last line. Credentials are redacted. */
+function failureDetail(out: { stdout: string; stderr?: string }): string {
+  const data = parseResultLine(out.stdout);
+  const reported = data?.is_error && typeof data.result === 'string' ? data.result : '';
+  const lines = stripAnsi(out.stderr ?? '').trimEnd().split('\n');
+  const stderrLine = [...lines].reverse().find((line) => ERROR_LINE.test(line)) ?? lines[lines.length - 1];
+  const text = redactSecrets(reported || stderrLine).replace(/\s+/g, ' ').trim();
+  return text ? `: ${text.slice(0, FAILURE_DETAIL_MAX)}` : '';
+}
+
 const READ_TOOLS = ['Read', 'Grep', 'Glob'];
 const NEVER_TOOLS = ['Edit', 'Write', 'NotebookEdit', 'Agent', 'WebFetch', 'WebSearch'];
-const CLAUDE_READ_SETTINGS = { disableClaudeAiConnectors: true, disableAllHooks: true, effortLevel: CAMP_EFFORT };
+const CLAUDE_READ_SETTINGS = { disableClaudeAiConnectors: true, disableAllHooks: true };
 const CLAUDE_RUN_SETTINGS = {
   ...CLAUDE_READ_SETTINGS,
   sandbox: {
@@ -84,7 +101,7 @@ const CLAUDE_RUN_SETTINGS = {
 };
 
 /** stream: print stream-json lines (needs --verbose) so a killed run still shows the usage of each turn it finished. */
-export function claudeHelperArgv(o: { task: string; model?: string; mode?: HelperArgvMode; local?: boolean; stream?: boolean; editRoot?: string }): HelperArgv {
+export function claudeHelperArgv(o: { task: string; model?: string; mode?: HelperArgvMode; local?: boolean; stream?: boolean; editRoot?: string; effort?: EffortLevel }): HelperArgv {
   const run = o.mode === 'run';
   const edit = o.mode === 'edit';
   if (edit && !(o.editRoot && o.editRoot.startsWith('/') && !/[,()*]/.test(o.editRoot))) throw new Error('edit mode needs editRoot: the absolute real path of the one tree it may edit');
@@ -102,7 +119,8 @@ export function claudeHelperArgv(o: { task: string; model?: string; mode?: Helpe
       ...(o.stream ? ['--output-format', 'stream-json', '--verbose'] : ['--output-format', 'json']),
       '--safe-mode', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
       '--no-session-persistence', '--permission-mode', 'dontAsk',
-      '--settings', JSON.stringify(run ? CLAUDE_RUN_SETTINGS : CLAUDE_READ_SETTINGS),
+      '--settings', JSON.stringify({ ...(run ? CLAUDE_RUN_SETTINGS : CLAUDE_READ_SETTINGS), effortLevel: o.effort ?? DEFAULT_EFFORT }),
+      ...(o.effort === 'max' ? ['--effort', 'max'] : []),
       '--tools', tools.join(','),
       '--allowedTools', allowed.join(','),
       '--disallowedTools', denied.join(','),
@@ -301,7 +319,7 @@ export async function handleHelperMcpCall(name: string, args: Record<string, unk
   agentDir?: string;
   cwd: string;
   resolvePlan: (mode: HelperMode) => Promise<HelperPlan>;
-  inspectWithCodex?: (task: string, model: string, command: string | undefined) => Promise<string | undefined>;
+  inspectWithCodex?: (task: string, model: string, command: string | undefined, effort?: EffortLevel) => Promise<string | undefined>;
   onUsage?: (usage: HelperUsage) => Promise<void>;
   onRefusal?: (candidate: HelperCandidate, reason: string, resetAtMs?: number) => Promise<void>;
 }): Promise<{ content: Array<{ type: 'text'; text: string }>; isError?: boolean }> {
@@ -328,7 +346,7 @@ export async function handleHelperMcpCall(name: string, args: Record<string, unk
     : undefined;
   const inspect = async (model: string, command: string | undefined) => {
     try {
-      const text = await deps.inspectWithCodex?.(task, model, command);
+      const text = await deps.inspectWithCodex?.(task, model, command, plan.effort);
       if (text) return { content: [{ type: 'text' as const, text }] };
     } catch { /* Provider output can contain authentication and config diagnostics. */ }
     return fail('The Codex inspection helper could not complete the read');
@@ -342,16 +360,19 @@ export async function handleHelperMcpCall(name: string, args: Record<string, unk
     }
     return fail('No eligible Camp helper provider');
   }
-  const argv = claudeHelperArgv({ ...candidate, task, mode });
+  const argv = claudeHelperArgv({ ...candidate, task, mode, effort: plan.effort });
   let out: Awaited<ReturnType<HelperRun>>;
   try { out = await deps.run(argv, deps.cwd); }
-  catch { return fail('The Claude helper could not start'); }
+  catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return fail(`The Claude helper could not start${code ? ` (${code})` : ''}`);
+  }
   const conclusion = helperConclusion(out.stdout);
   const usage = helperUsageOf(out.stdout, candidate.model ?? '');
   if (usage) { try { await deps.onUsage?.(usage); } catch { /* A ledger miss never fails the read. */ } }
   if (out.code === 0 && conclusion.ok) return { content: [{ type: 'text', text: conclusion.text }] };
   const refusal = claudeRefusal(parseResultLine(out.stdout));
-  if (!refusal || out.code === null) return fail(`The claude helper failed (exit ${out.code ?? 'by signal'})`);
+  if (!refusal || out.code === null) return fail(`The claude helper failed (exit ${out.code ?? 'by signal'})${failureDetail(out)}`);
   try { await deps.onRefusal?.(candidate, refusal.label, refusal.resetAtMs); } catch { /* Preserve the refusal if Camp disconnects. */ }
   if (fallback) {
     // Quota and the caller's network eligibility can change during the Claude request.

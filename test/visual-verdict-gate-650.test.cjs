@@ -15,6 +15,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { planTaskMessage } = loadTs('src/main/taskPatch.ts');
@@ -107,9 +108,7 @@ function setupFloor(t, cards, opts = {}) {
   const card = (id = 'c650') => readCards().find((c) => c.id === id);
   const logRows = () => {
     hive.flushWritesSync();
-    const p = path.join(hiveDir, 'log.jsonl');
-    if (!fs.existsSync(p)) return [];
-    return fs.readFileSync(p, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
+    return logText(hive).trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   };
   const sendOutbox = (agentId, filename, payload) => {
     fs.writeFileSync(path.join(hiveDir, 'agents', agentId, 'outbox', filename), JSON.stringify(payload));

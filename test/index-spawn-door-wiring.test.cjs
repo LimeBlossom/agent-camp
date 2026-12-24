@@ -14,13 +14,15 @@ const { liftFunctions, liftConstructorArg } = require('../test-support/index-chu
 const { agentsToRestoreAfterRefusedSpawn, rosterIdsOf } = loadTs('src/shared/dormantWake.ts');
 const { providerEmitsSessionStart } = loadTs('src/main/spawnStall.ts');
 const { reportSpawnOutcome, restoreDormancyAfterRefusedSpawn } = loadTs('src/main/spawnWiring.ts');
+const { LaunchPacer } = loadTs('src/main/launchPacer.ts');
 const { unityBrokerConfigDeps } = loadTs('src/main/unityBrokerConfig.ts');
 
-function door({ ptyLive = false, spawnResult = { ok: true }, provider, restorable = ['b'], agent = { dormant: false, archived: false } } = {}) {
+function door({ ptyLive = false, spawnResult = { ok: true }, provider, restorable = ['b'], agent = { dormant: false, archived: false }, extra = {} } = {}) {
   const calls = { setDormancy: [], spawned: [], accepted: [], refused: [], sync: 0, released: 0 };
   const scope = {
     explicitWakeDispatches: new Map(),
     externalRestartQuitting: false,
+    SDK_AGENT_SPAWN_REFUSAL: 'sdk-agent-refusal',
     poolWakeError: () => null,
     hive: {
       registry: () => ({ godId: 'boss', agents: { b: agent } }),
@@ -57,6 +59,7 @@ function door({ ptyLive = false, spawnResult = { ok: true }, provider, restorabl
     logSpawnRefusal: (id, why) => calls.refused.push([id, why]),
     spawnStallWatch: {
       spawnBegan: () => () => {},
+      spawnsInFlight: () => 1,
       spawnAccepted: (id) => calls.accepted.push(id),
       spawned: (...a) => calls.spawned.push(a)
     },
@@ -66,6 +69,9 @@ function door({ ptyLive = false, spawnResult = { ok: true }, provider, restorabl
     nextOpenCard: () => ({ id: 'card-1' }),
     liveTimings: () => ({})
   };
+  const { enabled, ...stubs } = extra;
+  Object.assign(scope, stubs);
+  if (enabled) scope.hive.enabled = enabled;
   const fns = liftFunctions(['spawnAgentCore', 'spawnAgentCoreRaw'], scope);
   return { fns, calls };
 }
@@ -80,13 +86,20 @@ test('a refused pooled spawn with no PTY puts the never-started agent back to do
   assert.equal(calls.released, 1);
 });
 
-test('a pooled spawn that reached a live PTY, or a non-pooled spawn, leaves dormancy alone', async () => {
+test('a spawn that reached a live PTY leaves dormancy alone', async () => {
   const live = door({ ptyLive: true });
   await live.fns.spawnAgentCore(pooled, null);
   assert.deepEqual(live.calls.setDormancy, []);
-  const plain = door({ spawnResult: { ok: false, error: 'x' } });
-  await plain.fns.spawnAgentCore({ id: 'pty-b', hive: { id: 'b' } }, null);
-  assert.deepEqual(plain.calls.setDormancy, []);
+  await live.fns.spawnAgentCore({ id: 'pty-b', hive: { id: 'b' } }, null);
+  assert.deepEqual(live.calls.setDormancy, []);
+});
+
+// Live 2026-12-23: a refused launch left a worker dormant:false with no PTY, which neither the pool nor the
+// wake loop looks at, with cards ready.
+test('a refused non-pooled spawn with no PTY puts the agent back to dormant too', async () => {
+  const { fns, calls } = door({ spawnResult: { ok: false, error: 'refused late' } });
+  await fns.spawnAgentCore({ id: 'pty-b', hive: { id: 'b' } }, null);
+  assert.deepEqual(calls.setDormancy, [{ dormant: ['b'], archived: [] }]);
 });
 
 test('the spawn-stall watch arms for a provider whose bridge emits SessionStart', async () => {
@@ -114,7 +127,7 @@ test('a refused spawn logs one refusal and arms nothing', async () => {
 test('the unityBroker config reads unityStallMinutes live from readConfig', () => {
   let cfg = { unityStallMinutes: 7 };
   class Stub {}
-  const deps = liftConstructorArg('unityBroker', new Proxy({ UnityBroker: Stub, readConfig: () => cfg, unityBrokerConfigDeps }, {
+  const deps = liftConstructorArg('unityBroker', new Proxy({ UnityBroker: Stub, readConfig: () => cfg, unityBrokerConfigDeps, assetDeps: {} }, {
     has: () => true,
     get: (t, k) => (k in t ? t[k] : (k === Symbol.unscopables ? undefined : undefined))
   }));
@@ -123,4 +136,75 @@ test('the unityBroker config reads unityStallMinutes live from readConfig', () =
   assert.equal(deps.stallMinutes(), 0, 'a later config change is read, not captured at construction');
   cfg = {};
   assert.equal(deps.stallMinutes(), undefined, 'unset falls through to the broker default');
+});
+
+/** The real pacer with one slot, taken by `first` until `free()`; `nextStarts()` says whether the slot is free again. */
+function onePacer() {
+  const sessions = new Map();
+  const ticks = [];
+  const launchPacer = new LaunchPacer({ now: () => 1000, sessionRef: (id) => sessions.get(id), toolsUpSince: () => false, schedule: (fn) => ticks.push(fn), log: () => {}, slots: 1 });
+  const flush = () => new Promise((r) => setImmediate(r));
+  void launchPacer.run('first', 'pty-first', async () => { sessions.set('pty-first', {}); return { ok: true }; });
+  return {
+    sessions, launchPacer, flush,
+    free: async () => { sessions.delete('pty-first'); for (const fn of ticks.splice(0)) fn(); await flush(); },
+    nextStarts: async () => { let started = false; void launchPacer.run('next', 'pty-next', async () => { started = true; return { ok: true }; }); await flush(); return started; }
+  };
+}
+function pacedDoor(pacer, spawnAgentProcess, extra = {}) {
+  return door({ provider: 'claude', extra: { enabled: () => true, isClaudeProvider: (p) => p === 'claude', launchPacer: pacer.launchPacer, spawnAgentProcess, ...extra } }).fns;
+}
+
+test('the spawn door waits for a launch slot before the process starts, and a refused spawn frees it', async () => {
+  for (const ok of [true, false]) {
+    const pacer = onePacer();
+    let ran = 0;
+    const fns = pacedDoor(pacer, async () => { ran++; if (ok) pacer.sessions.set('pty-b', {}); return ok ? { ok: true } : { ok: false, error: 'x' }; });
+    const done = fns.spawnAgentCore({ id: 'pty-b', hive: { id: 'b' } }, null);
+    await pacer.flush();
+    assert.equal(ran, 0, 'the slot is taken');
+    await pacer.free();
+    assert.equal((await done).ok, ok);
+    assert.equal(ran, 1);
+    assert.equal(await pacer.nextStarts(), !ok);
+  }
+});
+
+test('a pooled wake that goes stale while queued for a launch slot is not started', async () => {
+  const pacer = onePacer();
+  let queued = false;
+  let ran = 0;
+  const fns = pacedDoor(pacer, async () => { ran++; return { ok: true }; }, { poolWakeError: () => (queued ? { reason: 'no longer ready', code: 'other' } : undefined) });
+  const done = fns.spawnAgentCore(pooled, null);
+  await pacer.flush();
+  queued = true;
+  await pacer.free();
+  const res = await done;
+  assert.deepEqual([res.ok, res.error, res.refusalCode, ran], [false, 'no longer ready', 'other', 0]);
+  assert.equal(await pacer.nextStarts(), true);
+});
+
+test('a launch cancelled while queued for a slot is not started', async () => {
+  const pacer = onePacer();
+  let ran = 0;
+  const fns = pacedDoor(pacer, async () => { ran++; return { ok: true }; });
+  const done = fns.spawnAgentCore({ id: 'pty-b', hive: { id: 'b' } }, null);
+  await pacer.flush();
+  assert.equal(pacer.launchPacer.cancel('pty-b'), true);
+  const res = await done;
+  assert.equal(res.ok, false);
+  assert.match(res.error, /cancelled/);
+  await pacer.free();
+  assert.equal(ran, 0);
+  assert.equal(await pacer.nextStarts(), true);
+});
+
+test('a spawn that rejects frees its launch slot', async () => {
+  const pacer = onePacer();
+  const fns = pacedDoor(pacer, async () => { throw new Error('boot resume failed'); });
+  const done = assert.rejects(fns.spawnAgentCore(pooled, null), /boot resume failed/);
+  await pacer.flush();
+  await pacer.free();
+  await done;
+  assert.equal(await pacer.nextStarts(), true);
 });

@@ -16,7 +16,7 @@
 import { existsSync, statSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
-import { inAgentScope } from './agentScope';
+import { BACKGROUND_PRIORITY, inAgentScope } from './agentScope';
 import { ensureKilled } from './procKill';
 import { quarantineDirsToReap, quarantineStampMs, nextMineDelayMs } from './palaceReap';
 import { ensurePalaceScope, isMempalaceArgv } from './palaceScope';
@@ -385,7 +385,7 @@ export class MemoryManager {
         return;
       }
       // stdin closed (mempalace can prompt); mempalace dedups so re-mining is safe.
-      const run = inAgentScope(bin, ['mine', stageDir, '--wing', id, '--agent', id]);
+      const run = inAgentScope(bin, ['mine', stageDir, '--wing', id, '--agent', id], BACKGROUND_PRIORITY);
       const proc = spawn(run.file, run.args, {
         env: this.childEnv(), stdio: ['ignore', 'ignore', 'pipe'], detached: true
       });

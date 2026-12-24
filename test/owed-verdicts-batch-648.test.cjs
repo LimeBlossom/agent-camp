@@ -15,6 +15,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { finishCard, reviewVerdictTool } = loadTs('src/main/workerTools.ts');
@@ -57,7 +58,7 @@ async function floor(t, { reviewers = [REVIEWER] } = {}) {
   f.refuse = (id) => { const r = hive.closeReplayedReviewDone(id, f.card(id).merges.at(-1).sha, 'lime/local', true); hive.flushWritesSync(); return r; };
   f.owed = (c) => c.mergeReview.findings.map((x) => x.id).filter((id) => c.merges.some((m) => m.sha.startsWith(id.split('#')[0])));
   f.judge = (verdicts, by = REVIEWER) => { hive.applyReviewVerdictsMessage(by, { verdicts }); hive.flushWritesSync(); };
-  f.log = () => fs.readFileSync(path.join(hive.root(), 'log.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+  f.log = () => logText(hive).trim().split('\n').map((l) => JSON.parse(l));
   f.bossMails = () => mails.filter((m) => m.to === 'god-1' || m.to === 'god' || m.to === 'boss');
   f.route = (from, msg) => {
     fs.writeFileSync(path.join(hive.root(), 'agents', from, 'outbox', 'm-' + Math.random().toString(36).slice(2) + '.json'), JSON.stringify(msg));

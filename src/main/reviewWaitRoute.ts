@@ -102,7 +102,7 @@ export function routeReviewWait(this: HiveManager, cardId: string, opts: Opts): 
   let taken: ReviewRoute | 'kept' = route;
   if (route === 'worker') toWorker(this, card, assignee, opts.cause, reason);
   else if (route === 'pool') toPool(this, card, reason);
-  else if (route === 'lime') toLime(this, card, reason, opts.head);
+  else if (route === 'lime') taken = toLime(this, card, reason, opts.head, opts.cause);
   else taken = toReviewer(this, card, reason, opts.head);
   this.appendLog({ kind: 'review-wait-routed', id: cardId, cause: opts.cause, route: taken, from: typeof from === 'string' ? from : null });
   return taken;
@@ -136,7 +136,10 @@ function toPool(hive: HiveManager, card: HiveTask, reason: string): void {
   hive.patchTask(card.id, { status: 'todo', assignee: undefined, review: undefined, reviewPassed: undefined, ...hint, notes: joinNote((card as { notes?: unknown }).notes, `harness: back to the pool: ${reason}`) } as unknown as Partial<Omit<HiveTask, 'id'>>);
 }
 
-function toLime(hive: HiveManager, card: HiveTask, reason: string, head?: string): void {
+/** Causes about a merge Lime already approved: the card no longer waits for that look. */
+const AFTER_APPROVAL_CAUSES = new Set<string>(['approved-merge-failed', 'infra-hold-cap']);
+
+function toLime(hive: HiveManager, card: HiveTask, reason: string, head?: string, cause = ''): ReviewRoute {
   const now = new Date().toISOString();
   const prev = card.review as Partial<ReviewWait> | undefined;
   const asks = (prev?.by === 'lime' && typeof prev.asks === 'number' ? prev.asks : 0) + 1;
@@ -145,9 +148,20 @@ function toLime(hive: HiveManager, card: HiveTask, reason: string, head?: string
     hive.patchTask(card.id, { review: { by: 'lime', requestedAt: now, asks, ...keep }, notes: joinNote((card as { notes?: unknown }).notes, `harness: waits on Lime's answer: ${reason}`) } as Partial<Omit<HiveTask, 'id'>>);
     // Card 663: the open ask states the cost it was written with; a changed cost rewrites it (a Boss ask is left alone).
     hive.refreshReviewWaitAsk(card.id);
-    return;
+    return 'lime';
   }
   const who = card.assignee || resendOwner(hive, card) || '';
+  // Card 596: a card held for Lime's look gets the merge ask under its media rules, never "send it to a reviewer?".
+  if (card.approvalRequired === true && !AFTER_APPROVAL_CAUSES.has(cause)) {
+    const routed = hive.routeBossHold(card.id, 'approval', { reason, source: hive.reviewMergeInfo(card) });
+    const after = cardOf(hive, card.id);
+    if (after && hasOpenAsk(after)) return 'lime';
+    if (routed) return 'worker';
+    const none = `${reason}; the harness found no branch to ask Lime about, so name it in your done`;
+    if (!who) { toPool(hive, card, none); return 'pool'; }
+    toWorker(hive, card, who, 'no-merge-source', none);
+    return 'worker';
+  }
   const title = typeof card.title === 'string' && card.title.trim() ? card.title.trim() : card.id;
   const cost = costLine(card.tokens);
   const q = `**${title}: send it to a reviewer?**\n\n${ASK_REASON} ${reason}.${cost ? `\n\n${cost}` : ''}\n\nYes sends it to a reviewer (an accept merges through the gate). No: send it back to ${who || 'the Boss'}.\n\n${costMarker(card.tokens)}`;
@@ -156,12 +170,13 @@ function toLime(hive: HiveManager, card: HiveTask, reason: string, head?: string
     // Never rebuild the whole humanQA from this snapshot: it could overwrite a Boss ask appended since. The card goes back to its worker.
     hive.appendLog({ kind: 'review-ask-refused', id: card.id, reason: p.ok ? 'no patch' : p.reason });
     if (who) toWorker(hive, card, who, 'ask-refused', `the ask to Lime could not be written (${p.ok ? 'no patch' : p.reason})`);
-    return;
+    return who ? 'worker' : 'lime';
   }
   const askPatch = p.patch as Partial<HiveTask>;
   // An ambiguous answer to an approved-merge ask is asked again: a plain yes on the new ask still runs that merge.
   const action = card.approveAction ? { approveAction: { ...card.approveAction, q, infraHold: card.approveAction.infraHold } } : {};
   hive.patchTask(card.id, { ...askPatch, ...action, review: { by: 'lime', requestedAt: now, asks, ...keep } } as Partial<Omit<HiveTask, 'id'>>);
+  return 'lime';
 }
 
 function toReviewer(hive: HiveManager, card: HiveTask, reason: string, head?: string): ReviewRoute | 'kept' {
@@ -171,12 +186,11 @@ function toReviewer(hive: HiveManager, card: HiveTask, reason: string, head?: st
   // A sent-back head waits on its worker: neither a reviewer nor Lime is asked about it.
   if (dropSentBackWork(hive, 'review-open', { cardId: card.id, head: h, dir: passed?.worktree ?? passed?.repo })) return 'kept';
   // No reviewer to open a card for: ask Lime directly instead of staging a no-reviewer wait and its Boss mail.
-  if (!hive.reviewerId(card.project)) { toLime(hive, card, `no reviewer available (${reason})`, h); return 'lime'; }
+  if (!hive.reviewerId(card.project)) return toLime(hive, card, `no reviewer available (${reason})`, h);
   const id = hive.openReviewCard(card.id, { ...(h ? { head: h } : {}), ...(passed?.repo ? { repo: passed.repo, branch: passed.branch, worktree: passed.worktree, target: passed.target } : {}), note: `Routed to review: ${reason}` });
   const after = cardOf(hive, card.id);
   if (id && after && hive.validReviewWait(after)) return 'reviewer';
-  toLime(hive, after ?? card, `no reviewer available (${reason})`, h);
-  return 'lime';
+  return toLime(hive, after ?? card, `no reviewer available (${reason})`, h);
 }
 
 /** Re-checks a card's review wait after something it depends on changed; reroutes it when it no longer holds. */

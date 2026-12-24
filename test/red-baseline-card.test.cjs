@@ -9,6 +9,7 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { runGtMergeSuite, clearGtBaselineRuns } = loadTs('src/main/gtMergeSuite.ts');
@@ -36,7 +37,7 @@ async function floor(t, runs, changed = ['Assets/a.cs']) {
   });
   const gate = (base, candidate) => hive.runGtGate({ repo: REPO, base, candidate }, 'master');
   const cards = () => hive.tasks().tasks.filter((c) => c.redBaseline);
-  const logRows = () => { hive.appends.flushSync(); return fs.readFileSync(path.join(hive.root(), 'log.jsonl'), 'utf8').split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l)); };
+  const logRows = () => { hive.appends.flushSync(); return logText(hive).split('\n').filter((l) => l.trim()).map((l) => JSON.parse(l)); };
   return { hive, gate, cards, logRows, state };
 }
 

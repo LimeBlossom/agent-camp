@@ -21,7 +21,7 @@ require.cache[electron] = {
 
 const { stripSubagentCatalog, disableCodexSubagents, codexNoSubagentArgs, CODEX_SUBAGENT_CATALOG } = loadTs('src/shared/codexSubagents.ts');
 const { claudeHelperArgv, helperConclusion, getHelperMcpTools, handleHelperMcpCall, CLAUDE_HELPER_TOOL } = loadTs('src/main/claudeHelper.ts');
-const { jailPlan, PROVIDER_NET_HOSTS } = loadTs('src/main/agentJail.ts');
+const { jailPlan, installJailNet, PROVIDER_NET_HOSTS } = loadTs('src/main/agentJail.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 
 const CACHE = JSON.stringify({
@@ -210,4 +210,89 @@ test('a Codex agent is told to use claude_helper, never Codex subagents', async 
     assert.match(prompt, /^SUBAGENTS[^\n]*\nHow: the `claude_helper` tool/m);
     assert.doesNotMatch(prompt, /How: the Agent tool/);
   });
+});
+
+// --- 3. The helper reaches the network from a jail, and says why when it cannot ---
+
+// Codex starts an MCP server with a small default environment, so the jail's proxy variables must be
+// named in env_vars; without them the Claude child had no route out and exited 1 after ~3 minutes.
+test('the Codex camp_helper table forwards every proxy variable the jail relay sets', async () => {
+  await withHome(async (home) => {
+    fs.mkdirSync(path.join(home, 'net'));
+    const relay = fs.readFileSync(installJailNet(path.join(home, 'net')), 'utf8');
+    const set = [...new Set(relay.match(/\b(?:[A-Z]+_PROXY|[a-z]+_proxy)(?=:)/g))];
+    assert.ok(set.includes('HTTPS_PROXY') && set.includes('NO_PROXY'), relay);
+    const hive = new HiveManager(() => home);
+    await hive.ensureAgent({ id: 'x3', name: 'X', provider: 'codex', cwd: home });
+    const table = (/^\[mcp_servers\.camp_helper\]\n([\s\S]*?)(?=^\[)/m.exec(cfgOf(home, 'x3')) ?? [])[1] ?? '';
+    const forwarded = JSON.parse((/^env_vars = (\[.*\])$/m.exec(table) ?? [])[1] ?? '[]');
+    for (const name of set) assert.ok(forwarded.includes(name), `${name} is not forwarded: ${table}`);
+  });
+});
+
+const failureText = async (run) => {
+  const res = await handleHelperMcpCall('claude_helper', { task: 't' }, {
+    cwd: '/', resolvePlan: async () => ({ candidates: [{ provider: 'claude', model: 'm' }] }), run
+  });
+  assert.equal(res.isError, true);
+  return res.content[0].text;
+};
+
+test('a failed helper run reports the CLI error from its result line', async () => {
+  const stdout = JSON.stringify({ type: 'result', is_error: true, result: "API Error: Can't reach the API server (ENOTFOUND)" });
+  assert.equal(await failureText(async () => ({ code: 1, stdout })),
+    "The claude helper failed (exit 1): API Error: Can't reach the API server (ENOTFOUND)");
+});
+
+test('a helper that printed no result reports the last line of stderr, without credentials', async () => {
+  const key = 'sk-ant-' + 'a'.repeat(24);
+  const text = await failureText(async () => ({ code: 1, stdout: '', stderr: `noise\nsettings are invalid for Bearer ${key}\n` }));
+  assert.equal(text, 'The claude helper failed (exit 1): settings are invalid for Bearer [redacted]');
+});
+
+test('a credential in the CLI result line is redacted too', async () => {
+  const key = 'sk-ant-' + 'a'.repeat(24);
+  const stdout = JSON.stringify({ type: 'result', is_error: true, result: `API Error: rejected key ${key}` });
+  assert.equal(await failureText(async () => ({ code: 1, stdout })),
+    'The claude helper failed (exit 1): API Error: rejected key [redacted]');
+});
+
+test('a crashed helper reports the line naming the error, not the runtime version', async () => {
+  const stderr = [
+    'file:///opt/claude/cli.js:12', "    throw new Error('Cannot read settings');", '    ^', '',
+    'Error: Cannot read settings', '    at loadSettings (file:///opt/claude/cli.js:12:11)',
+    '    at async main (file:///opt/claude/cli.js:40:3)', '', 'Node.js v22.11.0', ''
+  ].join('\n');
+  assert.equal(await failureText(async () => ({ code: 1, stdout: '', stderr })),
+    'The claude helper failed (exit 1): Error: Cannot read settings');
+  for (const line of ["TypeError: x is not a function", "Error [ERR_MODULE_NOT_FOUND]: Cannot find module 'x'", 'error: Cannot find package "x"']) {
+    assert.equal(await failureText(async () => ({ code: 1, stdout: '', stderr: `${line}\n\nBun v1.3.0 (Linux x64)\n` })),
+      `The claude helper failed (exit 1): ${line}`);
+  }
+});
+
+test('a nested error object under the message does not replace the message', async () => {
+  const stderr = [
+    'Error: 400 invalid request',
+    '    at makeRequest (file:///app/cli.js:12:34)',
+    '    at async run (file:///app/cli.js:56:7) {',
+    '  status: 400,',
+    '  error: {',
+    "    type: 'invalid_request_error'",
+    '  }',
+    '}',
+    'Node.js v22.11.0',
+  ].join('\n');
+  assert.equal(await failureText(async () => ({ code: 1, stdout: '', stderr })),
+    'The claude helper failed (exit 1): Error: 400 invalid request');
+});
+
+test('a long CLI error is cut to 300 characters', async () => {
+  const text = await failureText(async () => ({ code: 1, stdout: '', stderr: 'x'.repeat(1000) }));
+  assert.equal(text, `The claude helper failed (exit 1): ${'x'.repeat(300)}`);
+});
+
+test('a helper that cannot start names the spawn error', async () => {
+  assert.equal(await failureText(async () => { throw Object.assign(new Error('spawn claude ENOENT'), { code: 'ENOENT' }); }),
+    'The Claude helper could not start (ENOENT)');
 });

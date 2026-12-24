@@ -1,5 +1,6 @@
 import { existsSync, readFileSync, writeFileSync, renameSync } from 'node:fs';
 import { createHash } from 'node:crypto';
+import { modelFamily } from '../shared/modelCatalogCheck';
 import { hitUntil, type LimitHit, type AgyRefusal } from './providerLimits';
 
 export interface ModelRefusal extends LimitHit {
@@ -13,6 +14,9 @@ export interface ModelRefusal extends LimitHit {
 export function modelKey(model: string): string {
   return model.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 }
+
+/** A refusal holds the model at every effort its slug can carry. */
+const familyKey = (model: string): string => modelFamily(modelKey(model));
 
 export function noticeKey(r: ModelRefusal): string {
   return createHash('sha256').update(`${r.agentId}:${r.model}:${r.errorId}`).digest('hex').slice(0, 24);
@@ -79,12 +83,12 @@ export class AgyRefusalStore {
 
   active(model: string | undefined, now: number): ModelRefusal | undefined {
     if (!model) return undefined;
-    return [...this.records.values()].filter((r) => r.model === modelKey(model) && hitUntil(r) > now)
+    return [...this.records.values()].filter((r) => familyKey(r.model) === familyKey(model) && hitUntil(r) > now)
       .sort((a, b) => b.atMs - a.atMs)[0];
   }
 
   forAgent(agentId: string, model: string | undefined, now: number): ModelRefusal | undefined {
-    return [...this.records.values()].filter((r) => r.agentId === agentId && (!model || r.model === modelKey(model)) && hitUntil(r) > now)
+    return [...this.records.values()].filter((r) => r.agentId === agentId && (!model || familyKey(r.model) === familyKey(model)) && hitUntil(r) > now)
       .sort((a, b) => b.atMs - a.atMs)[0];
   }
 

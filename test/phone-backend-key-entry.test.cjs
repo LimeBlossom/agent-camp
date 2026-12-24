@@ -126,6 +126,33 @@ test('Save writes the value through the backend key store; the card and every hi
   assert.ok(!PHONE_PAGE.includes(VALUE));
 });
 
+test('Save settles every open copy of the secret ask', async () => {
+  const ask = { q: Q, askedAt: '2026-12-01T00:00:00Z', secret: SLOT };
+  const tasks = [{ ...keyCard(), humanQA: [ask, { ...ask, askedAt: '2026-12-01T01:00:00Z' }] }];
+  const p = phone(tasks);
+  const r = await p.request('/api/secret', { taskId: 'pilot', q: Q, value: VALUE });
+  assert.equal(r.body.ok, true, r.body.error);
+  assert.deepEqual(tasks[0].humanQA.map((e) => e.a), ['Saved', 'Saved']);
+});
+
+test('a phone answer settles every open copy of the question, and no other entry', async () => {
+  const at = '2026-12-01T00:00:00Z';
+  const plain = 'Red or blue?';
+  const dismissed = { q: plain, askedAt: at, dismissedAt: at };
+  const other = { q: 'Which size?', askedAt: at };
+  const answered = { q: plain, askedAt: at, a: 'Green', answeredAt: at };
+  const tasks = [{ ...keyCard(), humanQA: [{ q: plain, askedAt: at }, dismissed, other, answered, { q: plain, askedAt: '2026-12-01T01:00:00Z' }] }];
+  const p = phone(tasks);
+  const r = await p.request('/api/answer', { taskId: 'pilot', q: plain, text: 'Blue' });
+  assert.equal(r.body.ok, true, r.body.error);
+  const qa = tasks[0].humanQA;
+  assert.equal(qa[4].a, 'Blue');
+  assert.equal(qa[0].a, 'Blue', 'the older open copy takes the same answer');
+  assert.equal(qa[0].answeredAt, qa[4].answeredAt);
+  assert.deepEqual([qa[1], qa[2], qa[3]], [dismissed, other, answered], 'dismissed, different and answered entries are untouched');
+  assert.equal(p.routed.length, 1, 'the answer is routed once');
+});
+
 test('empty or whitespace input is rejected and nothing is stored or answered', async () => {
   for (const value of ['', '   ', '\n\t']) {
     const tasks = [keyCard()];

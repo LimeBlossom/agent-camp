@@ -15,6 +15,7 @@ import { campTempDir } from './campTempDir';
 import type { CampSuitePlan } from './campMergeSuite';
 import { runHelperCommand } from './cardExploration';
 import { claudeHelperArgv, helperConclusion, type HelperRun } from './claudeHelper';
+import { settingEffort } from './effortSetting';
 import { GATE_REBASE, GATE_REBASE_ARGS, type GateResolution } from './gateResolution';
 import { cleanGitEnv } from './suiteNode';
 
@@ -81,7 +82,7 @@ export function claudeGateAgent(run: HelperRun = runHelperCommand): GateAgent {
   return async ({ role, model, prompt, cwd, timeoutMs }) => {
     let argv;
     try {
-      argv = claudeHelperArgv({ task: prompt, model, ...(role === 'resolver' ? { mode: 'edit' as const, editRoot: realpathSync(cwd) } : { mode: 'read' as const }) });
+      argv = claudeHelperArgv({ task: prompt, model, effort: settingEffort(), ...(role === 'resolver' ? { mode: 'edit' as const, editRoot: realpathSync(cwd) } : { mode: 'read' as const }) });
     } catch (error) {
       return { ok: false, reason: `could not build the ${role} command: ${(error instanceof Error ? error.message : String(error)).slice(0, REASON_MAX_CHARS)}` };
     }

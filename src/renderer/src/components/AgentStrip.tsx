@@ -7,7 +7,7 @@ import { Icon } from './Icon';
 import { useStore, type Agent } from '@/store/store';
 import { inferAgentProvider, providerPreset, type HarnessConfig } from '@/store/config';
 import { shortModelName, tileModelLine } from '@shared/modelLabel';
-import { HARD_MODEL_WAIT } from '@shared/modelTiers';
+import { isModelWait } from '@shared/modelTiers';
 import { sameModel } from '@shared/liveModel';
 import { useRestoreTeam } from '@/hooks/useRestoreTeam';
 import { useAgentInterrupts } from '@/hooks/useAgentInterrupts';
@@ -15,6 +15,7 @@ import { interruptTileLine } from '@shared/agentInterruptView';
 import { clearAgentJobsFromTile } from '@shared/agentJobsView';
 import { agentJobsTileApi, agentJobsTileStore } from '@/hooks/agentJobsTiles';
 import { useSdkState } from '@/hooks/useSdkState';
+import { usePoolIdle } from '@/hooks/usePoolIdle';
 import { bossHeadless, sdkAgentView, sdkCardStatus, sdkContextOf, sdkRowFacts, sdkRowLine } from '../../../shared/sdkAgentView';
 import { useRtl } from '@/i18n/useDirection';
 import { cardTagsFor, isWorking, stoppedWhy, type CardTag } from '@shared/agentCurrentCard';
@@ -38,6 +39,7 @@ export function AgentStrip({ config }: AgentStripProps) {
     return () => { alive = false; clearInterval(timer); };
   }, []);
   const sdkState = useSdkState();
+  const poolIdle = usePoolIdle();
   // A headless SDK wake's badge: SDK, stalled, or working (none for an agent that is not an SDK worker).
   const sdkBadgeLabel = (sdk: ReturnType<typeof sdkAgentView>): string | undefined =>
     !sdk.isSdk || sdk.status !== 'working' ? undefined : sdk.stalled ? t('sdkAgent.stalled') : t('sdkAgent.working');
@@ -48,6 +50,13 @@ export function AgentStrip({ config }: AgentStripProps) {
     `${providerPreset(inferAgentProvider(a.command, a.provider)).label} · ${a.liveModel ?? a.model ?? 'default model'}${a.liveModel && a.model && !sameModel(a.liveModel, a.model) ? ` (launched as ${a.model})` : ''}${usage7d[a.id] ? `\n7d: ${usage7d[a.id]}` : ''}`;
   const agents = useStore(s => s.agents);
   const restorableAgents = useStore(s => s.restorableAgents);
+  // A worker's reason names who it is about, so it cannot read as a fact about the cards.
+  const headlineCause = (): string => {
+    const { cause, who } = poolIdle.headline!;
+    if (!who.length) return cause;
+    const only = who.length === 1 ? [...agents, ...restorableAgents].find((a) => a.id === who[0])?.name : undefined;
+    return `${only ?? t('poolIdle.workers', { count: who.length })}: ${cause}`;
+  };
   const selectedId = useStore(s => s.selectedId);
   const select = useStore(s => s.select);
   const setAddAgentOpen = useStore(s => s.setAddAgentOpen);
@@ -209,6 +218,22 @@ export function AgentStrip({ config }: AgentStripProps) {
       minHeight: 112,
       alignItems: 'center'
     }}>
+      {/* Cards wait and none is being picked up: the one main cause, ahead of the workers. */}
+      {poolIdle.headline && (
+        <div
+          data-idle-headline="1"
+          role="status"
+          title={`${poolIdle.headline.title}. ${headlineCause()}`}
+          style={{
+            flexShrink: 0, width: 300, height: 78, boxSizing: 'border-box', padding: '6px 8px', overflow: 'hidden',
+            background: 'var(--cth-paper-100)', boxShadow: 'inset 0 0 0 2px var(--cth-coral)',
+            fontSize: 11, lineHeight: '14px', color: 'var(--cth-ink-900)', overflowWrap: 'anywhere'
+          }}
+        >
+          <div style={{ fontWeight: 700, marginBottom: 2 }}>{poolIdle.headline.title}</div>
+          <div>{headlineCause()}</div>
+        </div>
+      )}
       {agents.map(a => {
         // One SDK view per card: the status, the badge and the row line all read it.
         const sdk = sdkAgentView(a.id, sdkState);
@@ -255,6 +280,7 @@ export function AgentStrip({ config }: AgentStripProps) {
             character={a.character}
             accent={a.accent}
             status={sdkCardStatus(a.status, sdk)}
+            idleLine={poolIdle.lineFor(a.id, sdkCardStatus(a.status, sdk))}
             badgeLabel={sdkShortBadge(sdkLabel)}
             badgeTitle={sdkLabel}
             ptyId={a.ptyId}
@@ -309,7 +335,7 @@ export function AgentStrip({ config }: AgentStripProps) {
         <div
           key={`dormant-${a.id}`}
           ref={(el) => { cardRefs.current[a.id] = el; }}
-          title={a.action === HARD_MODEL_WAIT ? a.action : `${t('agentStrip.dormantCardTip', { name: a.name })}\n${agentTitle(a)}`}
+          title={isModelWait(a.action) ? a.action : `${t('agentStrip.dormantCardTip', { name: a.name })}\n${agentTitle(a)}`}
           style={{ flexShrink: 0, opacity: restoreBusy ? 0.45 : sdk.status === 'working' ? 1 : 0.7 }}
         >
           <AgentCard
@@ -317,6 +343,7 @@ export function AgentStrip({ config }: AgentStripProps) {
             character={a.character}
             accent={a.accent}
             status={sdk.status}
+            idleLine={poolIdle.lineFor(a.id, sdk.status)}
             badgeLabel={sdkShortBadge(sdkLabel)}
             badgeTitle={sdkLabel}
             project={a.project}
@@ -325,7 +352,7 @@ export function AgentStrip({ config }: AgentStripProps) {
             jobKillNotice={a.jobKillNotice}
             jobClearError={a.jobClearError}
             onClearJobs={() => { void clearAgentJobsFromTile(agentJobsTileApi, agentJobsTileStore, a.id); }}
-            action={a.action === HARD_MODEL_WAIT ? a.action : sdk.isSdk ? (sdkRowLine(sdkRowFacts(a.id, sdkState)) || t('sdkAgent.headlessTitle')) : t('agentStrip.dormantInfo')}
+            action={isModelWait(a.action) ? a.action : sdk.isSdk ? (sdkRowLine(sdkRowFacts(a.id, sdkState)) || t('sdkAgent.headlessTitle')) : t('agentStrip.dormantInfo')}
             progress={sdkCtx?.progress ?? 0}
             contextTokens={sdkCtx?.tokens}
             contextLimit={sdkCtx?.limit}

@@ -50,6 +50,7 @@ import { baseRefNotice, baseRefFailureText } from './baseRefNotice';
 import { projectBases } from './projects';
 import { CHROME_NET_HOSTS, cardNeedsOf } from '../shared/cardNeeds';
 import { cutHidesCommand, MAX_HOOK_FRAME_BYTES } from './hookFrame';
+import { unityWaitingCardIds } from './unityBroker';
 
 /** Bytes of a rejected frame searched for the sender's agent id and event name. */
 const REJECTED_FRAME_PREFIX_BYTES = 4096;
@@ -77,6 +78,8 @@ interface HookPayload {
   tool_input?: unknown;
   /** PostToolUse only: what the tool returned (REPL {code,result,stdout,stderr}, Bash {stdout,stderr,isImage,...}). */
   tool_response?: unknown;
+  /** PostToolUseFailure only: the failed call's error text. */
+  error?: unknown;
   /** "toolu_..." for a model call, "repl_..." for a call made inside a REPL script. */
   tool_use_id?: string;
   /** The Claude session's scratchpad folder, where cut outputs and image previews are written. */
@@ -157,6 +160,9 @@ export function bossPushScope(root: string, cfg: HarnessConfig | null | undefine
 /** Card 639: a worker whose turn ends with a card still doing and no exit is told once. */
 const MAX_WORKER_STOP_BLOCKS = 1;
 
+/** How often the server checks that its socket file is still there. */
+const SOCKET_CHECK_MS = 5_000;
+
 export class HookServer {
   /** Consecutive bossAskMeGuard Stop blocks per agent (loop-breaker). */
   private bossAskBlocks = new Map<string, number>();
@@ -166,8 +172,12 @@ export class HookServer {
     const ledger = this.hive.tasks?.() as { tasks?: Array<Record<string, unknown>> } | undefined;
     if (!ledger) return null;
     const exits = this.hive.exitSignals?.(agentId) ?? [];
+    // A card parked on a Unity run or job is covered while the broker still holds its request (queued or running).
+    const waiting = unityWaitingCardIds(this.hive.root(), agentId);
     for (const t of heldCards(agentId, (ledger.tasks ?? []) as never[]) as Array<Record<string, unknown>>) {
       if (t.baseCheck) continue;
+      const parked = (t.unityBroker !== undefined && t.unityBroker !== null) || t.openBrokerRequest === true;
+      if (parked && waiting.has(String(t.id))) continue;
       if (exits.some((e) => e.cardId === null || e.cardId === t.id)) continue;
       return String(t.id);
     }
@@ -221,9 +231,13 @@ export class HookServer {
     }
   ) {}
 
+  private socketCheck?: ReturnType<typeof setInterval>;
+
   start(): void {
     const sock = this.hive.sockPath();
     if (!sock || this.server) return;
+    this.socketCheck ??= setInterval(() => this.restoreSocket(), SOCKET_CHECK_MS);
+    this.socketCheck.unref?.();
     // Clear a stale socket file left by a previous run.
     try { if (existsSync(sock)) rmSync(sock); } catch { /* noop */ }
 
@@ -272,7 +286,19 @@ export class HookServer {
     this.server.listen(sock);
   }
 
+  /** Listens again when the socket file is gone: the server stays up on a deleted file, and no agent can reach it. */
+  restoreSocket(): void {
+    const sock = this.hive.sockPath();
+    if (!sock || process.platform === 'win32' || !this.server?.listening || existsSync(sock)) return;
+    try { this.server.close(); } catch { /* noop */ }
+    this.server = null;
+    this.start();
+    this.hive.appendLog({ kind: 'hook-socket-restored' });
+  }
+
   stop(): void {
+    clearInterval(this.socketCheck);
+    this.socketCheck = undefined;
     try { this.server?.close(); } catch { /* noop */ }
     this.server = null;
     this.agyAdvisories.clear();
@@ -473,6 +499,9 @@ export class HookServer {
     return { allow, taskId };
   }
 
+  /** Holds a PreToolUse until main has checked the session; a string denies the call with that reason. */
+  toolGate?: (agentId: string, sessionId: string | undefined, transcriptPath: string | undefined) => Promise<string | undefined>;
+
   private async handle(p: HookPayload): Promise<unknown> {
     const agentId = p.agent_id ?? undefined;
     const event = p.hook_event_name ?? 'Unknown';
@@ -486,10 +515,10 @@ export class HookServer {
       return {};
     }
     const poolLaunchId = event === 'SessionStart' && typeof p.pool_launch_id === 'string' ? p.pool_launch_id : undefined;
-    this.onEvent?.(agentId, event, p.message ?? (event === 'Stop' ? p.last_assistant_message : undefined), p.source, p.session_id, poolLaunchId, p.tool_name, event === 'PreToolUse' ? toolCallStart(p.tool_name, p.tool_input) : undefined);
     if (agentId && typeof p.transcript_path === 'string' && p.transcript_path) {
       this.transcriptPaths.set(agentId, p.transcript_path);
     }
+    this.onEvent?.(agentId, event, p.message ?? (event === 'Stop' ? p.last_assistant_message : undefined), p.source, p.session_id, poolLaunchId, p.tool_name, event === 'PreToolUse' ? toolCallStart(p.tool_name, p.tool_input) : undefined);
     if (agentId && event === 'PreToolUse') {
       const command = shellCommandOf(p.tool_name, p.tool_input) ?? p.tool_name;
       if (command) this.inFlight.set(agentId, command); else this.inFlight.delete(agentId);
@@ -692,6 +721,12 @@ export class HookServer {
       }
     }
 
+    const held = event === 'PreToolUse' && agentId ? await this.toolGate?.(agentId, p.session_id, this.transcriptPaths.get(agentId)) : undefined;
+    if (held) {
+      this.emit(agentId, event, p);
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: held } };
+    }
+
     const agySession = p.provider === 'antigravity' && agentId && p.session_id
       ? JSON.stringify([agentId, p.session_id]) : null;
     if (event === 'PreInvocation' && agySession) {
@@ -771,7 +806,7 @@ export class HookServer {
     if ((event === 'PostToolUse' || event === 'PostToolUseFailure') && agentId && !this.hive.isGod(agentId) && !this.hive.isReviewerAgent?.(agentId)) {
       const root = typeof this.hive.root === 'function' ? this.hive.root() : null;
       const bases = root ? [...new Set(projectBases(root).map((b) => b.base))] : [];
-      if (bases.length) baseRefContext = baseRefNotice([baseRefFailureText(p), (p as { tool_name?: unknown }).tool_name === 'Bash' ? (p as { error?: unknown }).error : undefined], bases);
+      if (bases.length) baseRefContext = baseRefNotice([baseRefFailureText(p), p.tool_name === 'Bash' ? p.error : undefined], bases);
     }
 
     // Keep god's roster CURRENT. fleet.json is always fresh on disk, but god's

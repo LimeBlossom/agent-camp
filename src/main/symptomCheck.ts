@@ -114,9 +114,12 @@ export function symptomCloseError(id: string, card: Raw, b: Raw): FixCloseError 
   if (bad) return { kind: 'symptom', reason: `card ${id} cannot be closed: it fixes a reported defect. ${bad}` };
   const head = reviewedHead(card);
   if (!head) return { kind: 'unverified', reason: `card ${id} cannot be closed: its symptomCheck is unverified, no reviewed head is recorded (infra-unknown)` };
+  const v = card.symptomCheckVerified;
+  // A check carried across same-patch rebases holds at the head it ran on and every head it was carried to.
+  if (isRaw(v) && typeof v.carriedFrom === 'string' && [v.head, v.carriedFrom, ...(Array.isArray(v.heads) ? v.heads : [])].includes(head)
+    && v.carriedFrom.toLowerCase().startsWith((check as SymptomCheck).branchSha.toLowerCase())) return undefined;
   const stale = staleShaError(check as SymptomCheck, head, true);
   if (stale) return { kind: 'symptom', reason: `card ${id} cannot be closed: ${stale}` };
-  const v = card.symptomCheckVerified;
   const at = isRaw(v) && typeof v.head === 'string' ? v.head : undefined;
   if (!at) return { kind: 'unverified', reason: `card ${id} cannot be closed: its symptomCheck is unverified, the harness has not checked it against the branch head (infra-unknown)` };
   if (at !== head) return { kind: 'unverified', reason: `card ${id} cannot be closed: its symptomCheck was verified at head ${at.slice(0, 12)}, not the reviewed head ${head.slice(0, 12)}` };

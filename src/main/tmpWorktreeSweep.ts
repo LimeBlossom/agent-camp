@@ -10,6 +10,7 @@ import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { CAMP_TEMP_PREFIX, isOrphan, parseCampTempName, processCwds } from './campTempDir';
+import { shortFileRootPid } from './suiteTmp';
 import { removeCleanWorktree, spawnGit, type GitRun } from './worktreeRemove';
 
 /** mkdtemp prefixes of the folders made before campTempDir put an owner in each name. */
@@ -64,6 +65,15 @@ export function sweepTmpWorktrees(o: TmpSweepOptions): TmpSweepReport {
   try { names = readdirSync(tmp); } catch { return report; }
   let cwds: readonly string[] | null | undefined = o.cwds;
   for (const name of names) {
+    const testPid = shortFileRootPid(name);
+    if (testPid !== null) {
+      // A test file's temp root whose run was killed before it could clean up. It names its owner, and holds no worktree of a real repo.
+      const root = join(tmp, name);
+      if (existsSync(`/proc/${testPid}`) || !existsSync('/proc/self') || o.skip?.has(root) || !isRealDir(root)) continue;
+      try { if (!o.dryRun) rmSync(root, { recursive: true, force: true }); report.removed.push({ path: root, of: null }); }
+      catch (e) { report.failed.push({ path: root, error: String((e as Error).message ?? e) }); }
+      continue;
+    }
     const marked = parseCampTempName(name) !== null;
     const legacy = LEGACY_TMP_PREFIXES.some((p) => name.startsWith(p)) || name.startsWith(CAMP_TEMP_PREFIX);
     if (!marked && !legacy) continue;

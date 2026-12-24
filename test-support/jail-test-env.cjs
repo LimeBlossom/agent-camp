@@ -27,7 +27,8 @@ function liveJailSkip(jailed = JAILED, haveBwrap = true) {
 
 /** Parent folder for jail fixtures: /var/tmp outside a jail (its /tmp is a private tmpfs), /tmp inside one. */
 function jailFixtureRoot(jailed = JAILED) {
-  return jailed ? os.tmpdir() : (process.env.JAIL_TEST_TMP || '/var/tmp');
+  // Not os.tmpdir() when jailed: the suite nests TMPDIR too deep for a unix socket path (107 bytes).
+  return jailed ? '/tmp' : (process.env.JAIL_TEST_TMP || '/var/tmp');
 }
 
 module.exports = { insideJail, JAILED, liveJailSkip, jailFixtureRoot };

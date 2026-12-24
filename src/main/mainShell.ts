@@ -13,6 +13,7 @@ import { RosterStore } from './roster';
 import { registerDesktopMode, isDesktopSender, publishedState, enqueueToPrimary, onDesktopPublish } from './desktop';
 import { initAutoUpdater } from './updater';
 import { createSnipWindows } from './snip';
+import { createStartCheck } from './startCheck';
 import { installMainLocalIpc, setHostControl, setRosterSource } from './mainLocalIpc';
 import { setStallSink } from './stallProbeInstall';
 import { createWindow, floorWindows, installAppMenu, mainWindow, openFloor, setWindowHooks } from './mainWindow';
@@ -21,7 +22,8 @@ import { isDev, setBootDev } from './mainBoot';
 import { imageRpc } from './hostImageRpc';
 import { decryptAllSecrets, setSecret, deleteSecret } from './integrations';
 import { createHostSupervisor, type HostState } from './hostSupervisor';
-import { hangEvidence } from './hostHangEvidence';
+import { hangEvidence, waitsOnDisk } from './hostHangEvidence';
+import { otherInstance } from './instanceLock';
 import { heldTerminalPids, reapTreesNow } from './procKill';
 import { utilityHostHandle } from './hostTransport';
 import { desktopEnqueueRpc, forwardDesktopPublishes, withDesktopState } from './hostDesktopSeam';
@@ -44,8 +46,13 @@ export function installMainShell(): void {
   }
   if (!app.requestSingleInstanceLock()) { setAllowQuit(true); app.quit(); return; }
 
-  process.on('uncaughtException', (err) => console.error('[main] uncaught exception:', err));
-  process.on('unhandledRejection', (reason) => console.error('[main] unhandled rejection:', reason));
+  const startCheck = createStartCheck();
+  process.on('uncaughtException', (err) => { console.error('[main] uncaught exception:', err); startCheck.fail(err); });
+  process.on('unhandledRejection', (reason) => { console.error('[main] unhandled rejection:', reason); startCheck.fail(reason); });
+  app.on('render-process-gone', (_e, _wc, details) => startCheck.fail('the window process ended: ' + details.reason));
+  app.on('web-contents-created', (_e, wc) => wc.on('did-fail-load', (_ev, code, text, _url, isMainFrame) => {
+    if (isMainFrame) startCheck.fail(`the window failed to load: ${text} (${code})`);
+  }));
 
   const persist = new PersistStore();
   let hostPtys = { n: 0, owners: {} as Record<string, number> };
@@ -79,7 +86,7 @@ export function installMainShell(): void {
     attachPrimary: () => pushWindows(),
     floorClosed: () => pushWindows(),
     log,
-    rendererLoaded: () => { appEvent('camp-renderer-load'); },
+    rendererLoaded: () => { startCheck.pageLoaded(); appEvent('camp-renderer-load'); },
     rendererNav: () => { appEvent('camp-renderer-nav'); },
     boundsGet: () => persist.getKv('window.bounds'),
     boundsSet: (b) => persist.setKv('window.bounds', b as never),
@@ -173,9 +180,12 @@ export function installMainShell(): void {
     clock: { now: () => Date.now(), setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id as NodeJS.Timeout) },
     log: (kind, fields) => log({ kind, ...fields }),
     describeHang: (pid, silentMs) => hangEvidence(pid, silentMs),
+    waitsOnDisk: (pid) => waitsOnDisk(pid),
     heldTerminals: (pid) => { const pids = heldTerminalPids(pid); return () => { reapTreesNow(pids); return { pids }; }; },
     onStatus: (s) => {
       lastStatus = s;
+      if (s.state === 'ready') startCheck.hostReady();
+      if (s.state === 'down' || s.state === 'failed') startCheck.fail('hive host ' + s.state + ': ' + String(s.error ?? s.reason ?? ''));
       if (s.state === 'down' || s.state === 'failed') hostPtys = { n: 0, owners: {} };
       if (s.state === 'ready' && startupLink) { appEvent('open-url', [EVT, startupLink]); startupLink = undefined; }
       for (const w of liveWindows()) { if (!w.webContents.isDestroyed()) w.webContents.send(HOST_STATUS_EVENT, s); }
@@ -221,6 +231,8 @@ export function installMainShell(): void {
   }
 
   app.whenReady().then(() => {
+    const owner = otherInstance(app.getPath('userData'), process.pid);
+    if (owner) { harnessLog({ kind: 'second-camp-refused', pid: process.pid, owner }); app.exit(0); return; }
     try { persist.open(); } catch (e) { console.error('[db] open failed:', e); }
     initAutoUpdater(() => {
       const w = mainWindow && !mainWindow.isDestroyed() ? mainWindow : liveWindows()[0];

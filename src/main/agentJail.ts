@@ -596,6 +596,8 @@ function branchRefWritable(plan: Pick<JailPlan, 'baseRefsReadOnly' | 'baseRefOwn
 
 /** The proxy port inside the jail's own network namespace, so it never collides. */
 export const JAIL_PROXY_PORT = 18080;
+/** The proxy variables the jail relay sets. A CLI that hands a child a trimmed environment must forward these. */
+export const JAIL_PROXY_ENV_VARS = ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy'];
 export const JAIL_NET_SCRIPT = 'jail-net.cjs';
 export const JAIL_NET_SOCK = 'proxy.sock';
 

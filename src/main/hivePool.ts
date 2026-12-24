@@ -17,6 +17,7 @@ import { CLEANUP_RETRY_EVERY_MS } from './cleanupRetry';
 import { closeoutWorker, passedReviewSweep, sweepExpectHolds, sweepTaskPatch, type SweepCard } from './stalePassedReview';
 import { defaultGit, resolveRepoKind, targetBranch } from './harnessFfMerge';
 import type { ReviewPassed } from './reviewPassedMerge';
+import { LEDGER_WRITE_FAILED } from './hiveTaskMessages';
 
 
 
@@ -163,16 +164,17 @@ export function isPoolAssigneeNotFree(this: HiveManager, agentId: string, cardId
 
 
 
-export function requeuePoolCard(this: HiveManager, cardId: string, note: string, extra: Partial<HiveTask> = {}): boolean {
+export function requeuePoolCard(this: HiveManager, cardId: string, note: string, extra: Partial<HiveTask> = {}, refused?: (why: string) => void): boolean {
+  const refuse = (why: string): false => { refused?.(why); return false; };
   const ledger = this.readLedger();
-  if (!ledger) return false;
+  if (!ledger) return refuse('tasks.json could not be read; send it again in a minute');
   const tasks = ledger as HiveTask[];
   const idx = tasks.findIndex((t) => t?.id === cardId);
-  if (idx < 0) return false;
+  if (idx < 0) return refuse('the ledger changed under the re-queue; send it again');
   const before = tasks[idx];
-  if (before.assignment !== 'pool' || before.status === 'done') return false;
+  if (before.assignment !== 'pool' || before.status === 'done') return refuse(`${cardId} is not an open pool card`);
   // Card 635: the owner's Unity run for this card is still in flight, so the card stays with it.
-  if (holdsBrokerWait(before) && before.assignee && this.poolBrokerRun?.(before.assignee, before.id) === true) return false;
+  if (holdsBrokerWait(before) && before.assignee && this.poolBrokerRun?.(before.assignee, before.id) === true) return refuse(`${before.assignee}'s Unity run for ${cardId} is still in flight; send it again when it ends`);
   const baseNotes = (extra as { notes?: unknown }).notes !== undefined ? (extra as { notes?: unknown }).notes : (before as { notes?: unknown }).notes;
   const notes = note ? (joinNote(baseNotes, note) ?? baseNotes) : (baseNotes ?? '');
   const nextCard = {
@@ -192,10 +194,11 @@ export function requeuePoolCard(this: HiveManager, cardId: string, note: string,
     ...(notes ? { notes } : {})
   } as HiveTask;
   // The pool never claims such a card, so re-queueing it would leave it unowned in todo for good; the caller keeps it with its worker.
-  if (poolWorkError(nextCard as PoolCard)) return false;
+  const workError = poolWorkError(nextCard as PoolCard);
+  if (workError) return refuse(workError);
   const next = tasks.slice();
   next[idx] = nextCard;
-  return this.writeTasks(next);
+  return this.writeTasks(next) || refuse(LEDGER_WRITE_FAILED);
 }
 
 
