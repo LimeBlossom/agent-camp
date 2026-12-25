@@ -33,7 +33,7 @@ function makeRepo(t, branch = 'wally/a1') {
 
 function passFor(head, imagePath) {
   const sha = crypto.createHash('sha256').update(fs.readFileSync(imagePath)).digest('hex');
-  return { verdict: 'PASS', by: 'snivy', head, imagePath, imageSha256: sha, at: new Date().toISOString(), question: 'review' };
+  return { verdict: 'PASS', by: 'snivy', head, imagePath, imageSha256: sha, at: new Date().toISOString(), question: 'review', depicts: 'none: flame effect' };
 }
 
 function floor(t, card, source) {

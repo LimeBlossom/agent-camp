@@ -14,7 +14,8 @@
 import * as fs from 'node:fs';
 import { TOKENS_SHAPE, stripLimeApproval, tokensError, tokensHasApproval } from '../shared/closeFields';
 import { closeFieldsReason, netHigherApproved } from './taskPatch';
-import { approvalPendingReason, declaresNetHigher, deriveDiffTokens, harnessDerivedTokens, headBreaksPromptRender, liftStaleHold, needsLimeApproval, promptTextDelta, renderBrokenByBranch } from './harnessFfMerge';
+import { approvalPendingReason, declaresNetHigher, deriveDiffTokens, harnessDerivedTokens, headBreaksPromptRender, liftStaleHold, needsLimeApproval, promptTextDelta, renderBrokenByBranch, typedMergeBranch, type LookAt } from './harnessFfMerge';
+import { cardOwner } from '../shared/settleHandoff';
 import { fenceFromCard, isFence, pathsOutsideFence } from './mergeFence';
 import { findingIdsForCard, mergeLinkPatch } from './reviewVerdicts';
 import * as path from 'node:path';
@@ -23,30 +24,28 @@ import { createHash } from 'node:crypto';
 import { RESTART_AGENT_ACT, validateRestartRequest } from './agentRestart';
 import { INTERRUPT_AGENT_ACT, validateInterruptRequest } from './agentInterrupt';
 import { RESTART_CAMP_ACT, validateCampRestart } from './campRestart';
-import { readRestartPending, restartPendingLines } from './restartPending';
-import { readMergeOnly } from './mergeOnly';
-import { mergeOnlyLines } from '../shared/mergeOnly';
 import { beginCampActivity, campActivityInProgress } from './campActivity';
 import { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT, openCardsFor, validateArchiveRequest, validateUnarchiveRequest } from '../shared/agentArchive';
 import { CLEAR_PIN_ACT, validateClearPinRequest } from '../shared/agentClearPin';
 import { FRICTION_HANDLED_TOOL, frictionHandledRequest } from './friction';
 import { CREDITS_CARD_MODES, RUN_CREDITS_CARD_ACT, validateCreditsCardRunRequest } from '../shared/creditsCardRun';
-import { stalledAgents } from './standupGate';
-import { cardColumnsOf, computeWaitingOn, waitLabel } from '../shared/waitingOn';
-import { liveTimings } from './timings';
 import { pushTarget } from './pushTarget';
 import { BOSS_PUSH_ACT, validateBossPush } from './bossPush';
 import { mergePreflight, mergePreflightAsync, resolveTargetRef } from './mergePreflight';
 import { approveReplyLine, cleanupMergedWorktree, headOnBranch, approvalNewCommitsNote, limeApprovalCovers, resolveBranchTip, validateApproveAction, type ApproveAction, type CleanupResult } from './approvedMerge';
-import { cardNeedsVisualVerdict, hasValidVisualPass, noVisualVerdictInstruction } from './visualVerdict';
-import { approveAnswersError, limeApprovalError } from './askApproveAnswers';
+import { cardHasMergeSource, cardNeedsVisualVerdict, hasValidVisualPass, noVisualVerdictInstruction } from './visualVerdict';
+import { approveAnswersError, limeApprovalError, missingApproveAnswersError } from './askApproveAnswers';
+import { isVisualAskText } from '../shared/visualAsk';
 import { inReview } from './mergeNote';
 import { UNITY_HOLD_FILE } from './unityBroker';
 import { hiveScratchRoot } from './workspacePaths';
 import { projectEntry, projectNames } from './projects';
-import { readProjectFocus, validateProjectFocus, writeProjectFocus } from './projectFocus';
+import { validateProjectFocus, writeProjectFocus } from './projectFocus';
 import { checkSetEffort, SET_EFFORT_ACT } from '../shared/setEffort';
 import { createBody } from './campCreateBody';
+import { floorSummary, type FloorOptions } from './campFloorSummary';
+export { floorSummary };
+export type { FloorOptions, FloorResult } from './campFloorSummary';
 import { workedByLine, type CardModelRun } from '../shared/cardModels';
 import { ASK_KINDS, RESULT_LABELS, isResultLabel, questionShapedResult } from '../shared/resultsFeed';
 import { isCardNeeds } from '../shared/cardNeeds';
@@ -270,6 +269,7 @@ export interface AskLimeOptions {
   onApprove?: unknown;
   /** Typed Token cost for a merge decision; written onto the card with the ask. */
   tokens?: unknown;
+  /** The labels of `answers` that approve; required (or []) with option labels and media on a card with a merge. */
   approveAnswers?: unknown;
   /** Reads the branch tip to pin; tests inject it. */
   resolveHeadFn?: (worktree: string, branch: string) => string | null;
@@ -356,7 +356,9 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
     const card = existingCard(opts.hiveRoot, opts.cardId.trim());
     if (card?.project !== 'PokeCamp') return { ok: false, error: 'tokens is the Token cost of a PokeCamp card; this card is not on file as PokeCamp.' };
   }
-  const aaErr = approveAnswersError(opts, badAnswers(opts.answers, opts.questionMd));
+  // A video counts as the ledger will read it: by the name its copy gets in the question.
+  const visual = isVisualAskText(opts.questionMd) || !!opts.images?.length || !!opts.videos?.some((v) => isVisualAskText(`\`/${path.basename(v)}\``));
+  const aaErr = approveAnswersError(opts, visual, badAnswers(opts.answers, opts.questionMd));
   if (aaErr) return { ok: false, error: aaErr };
   let action: ApproveAction | undefined;
   let judgedImage: string | undefined;
@@ -375,7 +377,7 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
     }
     const card = existingCard(opts.hiveRoot, opts.cardId.trim());
     if (card && cardNeedsVisualVerdict(card as Record<string, unknown>, action)) {
-      const pass = hasValidVisualPass(card as Record<string, unknown>, action.head);
+      const pass = hasValidVisualPass(card as Record<string, unknown>, action.head, action);
       if (!pass.ok) return { ok: false, error: noVisualVerdictInstruction(opts.cardId.trim(), action.head, pass.reason) };
       judgedImage = pass.verdict.imagePath;
     }
@@ -384,6 +386,10 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
   const images = judgedImage && !opts.questionMd.includes(judgedImage) && !(opts.images ?? []).includes(judgedImage)
     ? [judgedImage, ...(opts.images ?? [])]
     : opts.images;
+  if (opts.kind === 'decision' && !secret && (visual || judgedImage)) {
+    const missing = missingApproveAnswersError(opts.answers, opts.approveAnswers, opts.onApprove);
+    if (missing && (action || cardHasMerge(opts.hiveRoot, opts.cardId.trim()))) return { ok: false, error: missing };
+  }
   let embedded: CopyAndEmbedResult;
   try {
     const relocated = relocateQuestionMedia({ hiveRoot: opts.hiveRoot, agentId: opts.agentId, cardId: opts.cardId, questionMd: opts.questionMd, existsFn: opts.existsFn, copyFn: opts.copyFn, mkdirFn: opts.mkdirFn });
@@ -448,7 +454,7 @@ export interface CreateCardOptions {
   kindReason?: string;
   id?: string;
   dependsOn?: string[];
-  related?: unknown;
+  waitUntil?: unknown; related?: unknown;
   supersededBy?: unknown;
   fence?: unknown;
   needs?: unknown;
@@ -459,6 +465,8 @@ export interface CreateCardOptions {
   bugFix?: unknown;
   effort?: unknown;
   effortReason?: unknown;
+  /** Project whose merges the card blocks; see focusFirst. */
+  blocksMergesOf?: unknown;
   harm?: unknown; harmEvidence?: unknown;
   /** Proposal file the card comes from: the card gains its origin; never shelves it (an old backlog proposal is refused). */
   fromProposal?: string;
@@ -488,7 +496,6 @@ function createAsk(opts: CreateCardOptions): { error?: string; ask?: { q: string
   const bad = badAnswers(opts.answers, q) ?? unlabeledImagesError(q);
   return bad ? { error: bad } : { ask: { q, answers: opts.answers } };
 }
-
 
 const hiveJson = (hiveRoot: string | undefined, file: string): Record<string, unknown> | null => {
   const root = hiveRoot || process.env.HIVE_ROOT || '';
@@ -537,6 +544,20 @@ function existingCard(hiveRoot: string | undefined, id: string): Record<string, 
   return (Array.isArray(tasks) ? tasks : []).find((t) => t && t.id === id);
 }
 
+/** True when card `id` has a merge an answer can hold: one recorded on the card, or the branch in its project's repo that the merge
+ *  path would pick for its worker (<worker>/<card id>) with no branch recorded. */
+function cardHasMerge(hiveRoot: string, id: string): boolean {
+  const card = existingCard(hiveRoot, id);
+  if (!card || card.merge === false) return false;
+  if (cardHasMergeSource(card)) return true;
+  const project = typeof card.project === 'string' ? projectEntry(hiveRoot, card.project) : undefined;
+  const repo = project?.ok ? project.entry.repo : null;
+  if (!repo) return false;
+  const agents = (hiveJson(hiveRoot, 'registry.json')?.agents ?? {}) as Record<string, { name?: string } | null>;
+  const roster = Object.entries(agents).map(([agentId, a]) => ({ id: agentId, name: a?.name }));
+  return typedMergeBranch(repo, card, cardOwner(card), roster) !== null;
+}
+
 /** imageMakingEngineError for a card's kind and assignee, either of which may come from the card on file. */
 function cardImageEngineError(hiveRoot: string | undefined, c: { kind?: unknown; assignee?: unknown; kindReason?: unknown }): string | undefined {
   if (c.kind !== 'image-making' || typeof c.assignee !== 'string' || !c.assignee.trim()) return undefined;
@@ -569,6 +590,8 @@ export function createCard(typed: CreateCardOptions): CreateCardResult {
   if (!projects.includes(opts.project.trim())) {
     return { ok: false, error: `Invalid project "${opts.project}". Must be one of: ${projects.join(', ')}` };
   }
+  const mark = validateProjectFocus(opts.blocksMergesOf, projects);
+  if (!mark.ok) return { ok: false, error: mark.error };
   const artKindErr = artCodeKindError({ project: opts.project, title: opts.title, description: opts.description, kind: opts.kind, kindReason: opts.kindReason });
   if (artKindErr) return { ok: false, error: artKindErr };
   const imageErr = cardImageEngineError(opts.hiveRoot, opts);
@@ -585,6 +608,7 @@ export function createCard(typed: CreateCardOptions): CreateCardResult {
   if (relationError) return { ok: false, error: relationError };
   if (typeof opts.approvalRequired === 'boolean') body.approvalRequired = opts.approvalRequired;
   if (typeof opts.bugFix === 'boolean') body.bugFix = opts.bugFix;
+  if (opts.waitUntil !== undefined) body.waitUntil = opts.waitUntil;
   if (ask) body.humanQAAppend = ask;
   const root = opts.hiveRoot || process.env.HIVE_ROOT || '';
   // Card 2227: fromProposal, or an open proposal with this title, gives the card its origin; old backlog ones are refused.
@@ -601,6 +625,8 @@ export function createCard(typed: CreateCardOptions): CreateCardResult {
 export const create_card = createCard;
 
 export interface PatchCardOptions {
+  /** Project whose merges the card blocks; null clears it. */
+  blocksMergesOf?: unknown;
   /** Typed Token cost; see shared/closeFields. */
   tokens?: unknown;
   coverage?: unknown;
@@ -629,7 +655,7 @@ export interface PatchCardOptions {
   related?: unknown;
   supersededBy?: unknown;
   backloggedAt?: string | null;
-  fence?: unknown;
+  waitUntil?: unknown; fence?: unknown;
   needs?: unknown;
   steps?: unknown;
   /** Other task-patch fields, passed through to the harness unchanged (resultsAppend, netAllow, ...). */
@@ -723,6 +749,8 @@ export function patchCard(typed: PatchCardOptions): PatchCardResult {
   if (opts.merge !== undefined && typeof opts.merge !== 'boolean') {
     return { ok: false, error: 'merge must be a boolean.' };
   }
+  const mark = validateProjectFocus(opts.blocksMergesOf, projects);
+  if (!mark.ok) return { ok: false, error: mark.error };
 
   const artKindErr = artCodeKindError({ project: opts.project, title: opts.title, description: opts.description, kind: opts.kind, kindReason: opts.kindReason });
   if (artKindErr) return { ok: false, error: artKindErr };
@@ -752,8 +780,10 @@ export function patchCard(typed: PatchCardOptions): PatchCardResult {
   if (opts.humanQAAppend && typeof opts.humanQAAppend === 'object') body.humanQAAppend = opts.humanQAAppend;
   if (Array.isArray(opts.dependsOn)) body.dependsOn = opts.dependsOn;
   if ('backloggedAt' in opts) body.backloggedAt = opts.backloggedAt ?? null;
+  if ('waitUntil' in opts) body.waitUntil = opts.waitUntil ?? null;
   if (isFence(opts.fence)) body.fence = opts.fence.map((g) => g.trim());
   if (opts.needs === null || isCardNeeds(opts.needs)) body.needs = opts.needs;
+  if (opts.blocksMergesOf !== undefined) body.blocksMergesOf = mark.project;
   if (opts.steps === null || Array.isArray(opts.steps)) body.steps = opts.steps;
   for (const [k, v] of Object.entries(opts.passthrough ?? {})) if (v !== undefined && !(k in body)) body[k] = v;
 
@@ -1014,18 +1044,6 @@ export function sendMsg(opts: SendMessageOptions): SendMessageResult {
 
 export const send = sendMsg;
 
-export interface FloorOptions {
-  hiveRoot?: string;
-}
-
-export interface FloorResult {
-  ok: boolean;
-  summary: string;
-  rosterCount: number;
-  openCardCount: number;
-  error?: string;
-}
-
 export interface WhoResult {
   ok: boolean;
   line?: string;
@@ -1064,105 +1082,6 @@ export function whoLookup(opts: { hiveRoot?: string; agent: string }): WhoResult
   if (doing) parts.push(`doing ${doing.id}`);
   else if (open.length) parts.push(`${open.length} todo`);
   return { ok: true, line: parts.join(' | ') };
-}
-
-/** A board this small is listed card by card; a bigger one is summarised by column with only doing and blocked cards named. */
-const FLOOR_LIST_ALL_MAX = 30;
-const FLOOR_LIST_CAP = 60;
-
-export function floorSummary(opts: FloorOptions): FloorResult {
-  const hiveRoot = opts.hiveRoot || process.env.HIVE_ROOT || '';
-  let fleetAgents: Array<Record<string, unknown>> = [];
-  let regAgents: Record<string, Record<string, unknown>> = {};
-  let allTasks: Array<Record<string, unknown>> = [];
-  let openTasks: Array<Record<string, unknown>> = [];
-
-  const fleetPath = path.join(hiveRoot, 'fleet.json');
-  if (fs.existsSync(fleetPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(fleetPath, 'utf8'));
-      if (Array.isArray(parsed.agents)) fleetAgents = parsed.agents;
-    } catch { /* unreadable */ }
-  }
-
-  const regPath = path.join(hiveRoot, 'registry.json');
-  if (fs.existsSync(regPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(regPath, 'utf8'));
-      if (parsed.agents && typeof parsed.agents === 'object') regAgents = parsed.agents;
-    } catch { /* unreadable */ }
-  }
-
-  const tasksPath = path.join(hiveRoot, 'tasks.json');
-  if (fs.existsSync(tasksPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(tasksPath, 'utf8'));
-      if (Array.isArray(parsed.tasks)) {
-        allTasks = parsed.tasks.filter((t: any) => t && typeof t === 'object');
-        openTasks = allTasks.filter((t: any) => t.status !== 'done' && t.status !== 'closed');
-      }
-    } catch { /* unreadable */ }
-  }
-
-  const stalled = stalledAgents({ agents: fleetAgents }, { tasks: openTasks }, liveTimings().stallAfterMs / 1000);
-  const banner = [...restartPendingLines(readRestartPending(hiveRoot)), ...mergeOnlyLines(!!hiveRoot && readMergeOnly(hiveRoot))];
-  const focus = hiveRoot ? readProjectFocus(hiveRoot) : null;
-  const focusLine = focus ? [`FOCUS: ${focus} (the pool starts its cards first; prefer them when you dispatch)`, ''] : [];
-  const lines: string[] = [...banner, ...(banner.length ? [''] : []), ...focusLine, 'ROSTER:'];
-  if (fleetAgents.length > 0) {
-    for (const a of fleetAgents) {
-      const id = String(a.id ?? '');
-      const name = String(a.name ?? regAgents[id]?.name ?? id);
-      const role = String(a.role ?? regAgents[id]?.role ?? 'agent');
-      const state = a.dormant ? 'dormant' : a.hasProcess === false ? 'no process' : String(a.status ?? 'active');
-      const model = a.model ? String(a.model) : '';
-      const breaker = a.breaker ? `breaker: ${a.breaker}` : '';
-      const inbox = a.inboxBacklog !== undefined ? `inbox: ${a.inboxBacklog}` : '';
-      const stallCard = stalled.get(id);
-      const stall = stallCard ? `STALLED on ${stallCard} (restart_agent)` : '';
-      const jail = a.jailRefused && typeof a.jailRefused === 'object' ? `DOWN: sandbox refused spawn: ${String((a.jailRefused as { error?: unknown }).error)}` : '';
-      const details = [state, model, breaker, inbox, stall, jail].filter(Boolean).join(' | ');
-      lines.push(`- ${name} [${id}] (${role}) | ${details}`);
-    }
-  } else {
-    for (const [id, a] of Object.entries(regAgents)) {
-      lines.push(`- ${a.name ?? id} [${id}] (${a.role ?? 'agent'}) | ${a.dormant ? 'dormant' : 'active'}`);
-    }
-  }
-
-  lines.push('', `OPEN CARDS (${openTasks.length}):`);
-  const columnOf = cardColumnsOf(allTasks);
-  const counts: Record<string, number> = {};
-  const cardLines: Array<{ column: string; line: string }> = [];
-  for (const t of openTasks) {
-    const id = String(t.id ?? '');
-    const column = columnOf(t);
-    counts[column] = (counts[column] ?? 0) + 1;
-    let status: string = column;
-    if (column === 'blocked') {
-      const waits = computeWaitingOn(t, allTasks);
-      status = waits.length === 0 ? 'blocked, no wait' : `blocked on ${waits.slice(0, 3).map(waitLabel).join(', ')}${waits.length > 3 ? `, +${waits.length - 3}` : ''}`;
-    }
-    const project = String(t.project ?? 'NoProject');
-    const assignee = String(t.assignee || (t.assignment === 'pool' ? 'Pool' : 'unassigned'));
-    const title = String(t.title ?? '');
-    cardLines.push({ column, line: `- [${id}] ${status} (${assignee}) [${project}] ${title}` });
-  }
-  if (cardLines.length <= FLOOR_LIST_ALL_MAX) {
-    for (const c of cardLines) lines.push(c.line);
-  } else {
-    lines.push(`By column: ${Object.entries(counts).map(([k, n]) => `${n} ${k}`).join(', ')}. Listed: doing and blocked cards only (read a card with hive-card).`);
-    const shown = cardLines.filter((c) => c.column === 'doing' || c.column === 'blocked');
-    for (const c of shown.slice(0, FLOOR_LIST_CAP)) lines.push(c.line);
-    if (shown.length > FLOOR_LIST_CAP) lines.push(`... ${shown.length - FLOOR_LIST_CAP} more doing/blocked cards not listed`);
-  }
-
-  return {
-    ok: true,
-    summary: lines.join('\n'),
-    rosterCount: fleetAgents.length || Object.keys(regAgents).length,
-    openCardCount: openTasks.length
-  };
 }
 
 /** Boss-only: write or clear `<hive>/project-focus.json`; main's pool pass reads it. */
@@ -1377,9 +1296,10 @@ function mergeLedgerTasks(hiveRoot: string): readonly unknown[] {
   }
 }
 
-/** True when the card still waits on Lime: an open ask or a visual decision always does; a bare approvalRequired hold ends when the tokens approval lands. */
-function approvalHeld(card: Record<string, unknown>): boolean {
-  return needsLimeApproval({ ...card, approvalRequired: card.approvalRequired === true && !tokensHasApproval(card.tokens) });
+/** True when the card still waits on Lime: an open ask always does, a visual decision until an approving answer covers the head
+ *  (`at`), and a bare approvalRequired hold until the tokens approval lands. */
+function approvalHeld(card: Record<string, unknown>, at: LookAt): boolean {
+  return needsLimeApproval({ ...card, approvalRequired: card.approvalRequired === true && !tokensHasApproval(card.tokens) }, at);
 }
 
 /** The refusal for a card whose approval is pending: nothing merges until Lime answers or the hold is cleared. */
@@ -1391,7 +1311,7 @@ function approvalPendingRefusal(cardId: string, card: Record<string, unknown>): 
 function preflightApprovalHold(hiveRoot: string, cardId: string | undefined, repo = '', target = '', branch = ''): string | null {
   if (!cardId) return null;
   const card = liftStaleHold(mergeLedgerTasks(hiveRoot).find((t) => (t as { id?: unknown } | null)?.id === cardId) as Record<string, unknown> | undefined, repo, target, branch);
-  if (!card || !approvalHeld(card)) return null;
+  if (!card || !approvalHeld(card, { repo, target, head: `refs/heads/${branch.replace(/^refs\/heads\//, '')}` })) return null;
   if (repo && target && branch && limeApprovalCovers(card, repo, target, `refs/heads/${branch.replace(/^refs\/heads\//, '')}`, branch)) return null;
   return approvalPendingRefusal(cardId, card) + approvalNewCommitsNote(card, repo, target, `refs/heads/${branch.replace(/^refs\/heads\//, '')}`);
 }
@@ -1401,7 +1321,7 @@ function netHigherMergeHold(tasks: readonly unknown[], cardId: string, repo: str
   const card = liftStaleHold(tasks.find((t) => (t as { id?: unknown } | null)?.id === cardId) as Record<string, unknown> | undefined, repo, targetRef, branch);
   // Lime's recorded approval covers the head she approved and any rebase of it (same patch ids), card 2157.
   if (card && limeApprovalCovers(card, repo, targetRef, incoming, branch)) return null;
-  if (card && approvalHeld(card)) return approvalPendingRefusal(cardId, card) + approvalNewCommitsNote(card, repo, targetRef, incoming);
+  if (card && approvalHeld(card, { repo, target: targetRef, head: incoming })) return approvalPendingRefusal(cardId, card) + approvalNewCommitsNote(card, repo, targetRef, incoming);
   if (!card || card.project !== 'PokeCamp' || netHigherApproved(card) || tokensHasApproval(card.tokens)) return null;
   const bare = branch.replace(/^refs\/heads\//, ''), measured = promptTextDelta(repo, targetRef, bare), delta = measured ?? 0;
   // An unpriceable head (unrenderable or wake code) cannot keep a derived net, as handleHarnessFfMerge holds (2200, lopl96);
@@ -1442,9 +1362,9 @@ export function resolveMergeCard(tasks: readonly unknown[], branch: string): { c
 }
 
 /** Asks Camp main to push the target (bossPush.ts checks and pushes). A write failure reports as a failed push. */
-function queueBrokerPush(outboxDir: string, repo: string, branch: string, card?: string): { push: 'queued' | 'failed'; pushError?: string } {
+function queueBrokerPush(outboxDir: string, repo: string, branch: string, card?: string, merged?: string): { push: 'queued' | 'failed'; pushError?: string } {
   try {
-    writeOutbox(outboxDir, BOSS_PUSH_ACT, { to: 'harness', act: BOSS_PUSH_ACT, receiptId: newReceiptId(), body: { repo, branch, ...(card ? { card } : {}) } });
+    writeOutbox(outboxDir, BOSS_PUSH_ACT, { to: 'harness', act: BOSS_PUSH_ACT, receiptId: newReceiptId(), body: { repo, branch, ...(card ? { card } : {}), ...(merged ? { merged } : {}) } });
     return { push: 'queued' };
   } catch (e) { return { push: 'failed', pushError: `could not queue the push for Camp: ${e instanceof Error ? e.message : String(e)}` }; }
 }
@@ -1460,6 +1380,8 @@ export function mergeBranch(opts: MergeOptions): MergeResult {
   if (!opts.repo || !opts.branch || !opts.target) {
     return { ok: false, error: 'repo, branch, and target are required (worktree is optional).' };
   }
+  // `refs/heads/x` and `x` are one target: the push, the merge links, the cleanup and the merge listener all take the bare name.
+  opts = { ...opts, target: resolveTargetRef(opts.target).branch };
 
   // The merge is recorded on the card it names; without a cardId, on the card that owns the branch.
   const linked: { cardId?: string; note: string } = opts.cardId
@@ -1592,7 +1514,7 @@ export function mergeBranch(opts: MergeOptions): MergeResult {
   if (!('landed' in locked.value)) return locked.value;
   const { mode, tip, newHead, alreadyPresent } = locked.value;
   const pushed: { push: NonNullable<MergeResult['push']>; pushError?: string } = opts.brokerPush && opts.outboxDir
-    ? queueBrokerPush(opts.outboxDir, opts.repo, opts.target, linkCardId)
+    ? queueBrokerPush(opts.outboxDir, opts.repo, opts.target, linkCardId, newHead || tip)
     : pushTarget(opts.repo, opts.target);
   // Card 2232: a failed push keeps the merge (nothing is forced or rewound); Camp files the ASK ME and the result says so.
   let askError: string | undefined;
@@ -1605,11 +1527,11 @@ export function mergeBranch(opts: MergeOptions): MergeResult {
   }
   if (linkCardId && opts.outboxDir) {
     // The typed merge link: the harness folds it into the card's merges[] so the close can find the merge-review findings.
-    try { writeOutbox(opts.outboxDir, `merge-link-${linkCardId}`, { to: 'harness', act: 'task-patch', body: mergeLinkPatch(linkCardId, { sha: tip, repo: opts.repo, target: opts.target }) }); } catch { /* the close then has no link and refuses nothing it cannot see */ }
+    try { writeOutbox(opts.outboxDir, `merge-link-${linkCardId}`, { to: 'harness', act: 'task-patch', body: mergeLinkPatch(linkCardId, { sha: tip, repo: opts.repo, target: opts.target, source: tip }) }); } catch { /* the close then has no link and refuses nothing it cannot see */ }
   }
   if (linkCardId && opts.outboxDir && newHead && newHead !== tip) {
     // A cherry-pick lands a new sha: link it too, so the close finds the merge on the target.
-    try { writeOutbox(opts.outboxDir, `merge-link-landed-${linkCardId}`, { to: 'harness', act: 'task-patch', body: mergeLinkPatch(linkCardId, { sha: newHead, repo: opts.repo, target: opts.target }) }); } catch { /* the source link above still stands */ }
+    try { writeOutbox(opts.outboxDir, `merge-link-landed-${linkCardId}`, { to: 'harness', act: 'task-patch', body: mergeLinkPatch(linkCardId, { sha: newHead, repo: opts.repo, target: opts.target, source: tip }) }); } catch { /* the source link above still stands */ }
   }
   return { ok: true, newHead, mode, ...(alreadyPresent.length ? { alreadyPresent } : {}), ...pushed, ...(askError ? { askError } : {}), ...closeoutAfterMerge(opts, tip), ...(linkCardId ? { card: linkCardId } : { cardNote: linked.note }) };
 }
@@ -1697,17 +1619,18 @@ export function handleCampMcpCall(
           effort: args.effort,
           effortReason: args.effortReason,
           harm: args.harm, harmEvidence: args.harmEvidence,
+          blocksMergesOf: args.blocksMergesOf,
           status: str(args.status),
           questionMd: str(args.question_md),
           answers: args.answers,
           dependsOn: args.dependsOn as string[] | undefined,
-          outboxDir
+          waitUntil: args.waitUntil, outboxDir
         }));
       }
       case 'patch_card': {
         const unknown = Object.keys(args).filter((k) => !BOSS_PATCH_FIELDS.includes(k) && k !== 'rework');
         if (unknown.length) return reply({ ok: false, error: `patch_card has no field ${unknown.join(', ')}; fields: ${BOSS_PATCH_FIELDS.join(', ')}` });
-        const handled = new Set(['id', 'status', 'title', 'description', 'project', 'priority', 'assignee', 'difficulty', 'kind', 'kindReason', 'notes', 'notesAppend', 'brief', 'briefAppend', 'result', 'merge', 'humanQAAppend', 'dependsOn', 'backloggedAt', 'fence', 'needs', 'steps', 'related', 'supersededBy']);
+        const handled = new Set(['id', 'status', 'title', 'description', 'project', 'priority', 'assignee', 'difficulty', 'kind', 'kindReason', 'notes', 'notesAppend', 'brief', 'briefAppend', 'result', 'merge', 'humanQAAppend', 'dependsOn', 'backloggedAt', 'waitUntil', 'fence', 'needs', 'steps', 'related', 'supersededBy', 'blocksMergesOf']);
         const passthrough = Object.fromEntries(Object.entries(args).filter(([k]) => !handled.has(k)));
         return reply(patchCard({
           passthrough,
@@ -1716,6 +1639,7 @@ export function handleCampMcpCall(
           id: str(args.id) ?? '',
           related: args.related,
           supersededBy: args.supersededBy,
+          blocksMergesOf: args.blocksMergesOf as string | null | undefined,
           status: str(args.status),
           title: str(args.title),
           description: str(args.description),
@@ -1734,7 +1658,7 @@ export function handleCampMcpCall(
           humanQAAppend: typeof args.humanQAAppend === 'object' && args.humanQAAppend !== null ? args.humanQAAppend as Record<string, unknown> : undefined,
           dependsOn: Array.isArray(args.dependsOn) ? args.dependsOn.filter((d): d is string => typeof d === 'string') : undefined,
           ...('backloggedAt' in args ? { backloggedAt: args.backloggedAt === null ? null : str(args.backloggedAt) } : {}),
-          fence: args.fence,
+          ...('waitUntil' in args ? { waitUntil: args.waitUntil } : {}), fence: args.fence,
           needs: args.needs,
           steps: args.steps,
           outboxDir
@@ -1878,7 +1802,6 @@ export function handleCampMcpCall(
   }
 }
 
-
 /** A failing test file the preflight rerun excused goes to log.jsonl as a suite-flake row, so a flake that
  *  let a merge through stays countable. A write failure never fails the preflight. */
 export function suiteFlakeLogger(hiveRoot: string, args: Record<string, unknown>): (flake: { file: string; test: string }) => void {
@@ -1996,7 +1919,7 @@ export async function awaitQueuedEdit(
     }
   };
   const waitBudgetMs = toolName === 'capture_page' ? CAPTURE_WAIT_MS
-    : toolName === 'restart_agent' || toolName === 'interrupt_agent' || toolName === 'restart_camp' ? RESTART_WAIT_MS
+    : toolName === 'restart_agent' || toolName === 'interrupt_agent' || toolName === 'restart_camp' || toolName === 'visual_verdict' ? RESTART_WAIT_MS
     : EDIT_WAIT_MS;
   const first = await wait(opts.timeoutMs ?? waitBudgetMs);
   if (first) return finish(first);

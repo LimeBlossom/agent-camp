@@ -153,7 +153,8 @@ function loadUseHive(spawnPtyImpl) {
     gitIsRepo: async () => false,
     killPty: async () => ({ ok: true }),
     spawnPty: (...a) => currentSpawnPty(...a),
-    writePty: () => {},
+    submitPty: () => {},
+    installSettled: async () => null,
     hiveLiveModels: async () => ({}),
     hivePendingRequests: async () => [],
     hiveTakeWakeRequests: async () => [],
@@ -582,4 +583,24 @@ test('a Boss start rejected by a dying host is failed, then retried on the next 
   await askRespawn(t, ctx);
   assert.equal(calls, 2);
   assert.equal(ctx.useStore.getState().godStatus, 'ready');
+});
+
+test('a Boss whose spawn was its installer is failed when the install ends without an agent', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const ctx = loadUseHive(async () => ({ ok: true, id: 'pty-god' }));
+  const { installSettled, submitPty } = window.cth;
+  let unmount;
+  t.after(() => { unmount?.(); ctx.cleanup(); Object.assign(window.cth, { installSettled, submitPty }); t.mock.timers.reset(); });
+  let settle;
+  const installing = new Promise((resolve) => { settle = resolve; });
+  const typed = [];
+  Object.assign(window.cth, { installSettled: () => installing, submitPty: async (...args) => { typed.push(args); return { ok: true }; } });
+  ctx.useStore.setState({ agents: [], godStatus: 'booting' });
+  unmount = ctx.runHook();
+  t.mock.timers.tick(1200);
+  await flushMicrotasks();
+  settle({ ok: false, error: 'the install terminal closed' });
+  await flushMicrotasks();
+  assert.equal(ctx.useStore.getState().godStatus, 'failed');
+  assert.deepEqual(typed, []);
 });

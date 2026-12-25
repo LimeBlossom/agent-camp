@@ -6,13 +6,16 @@ import { type TaskLike, isBlockedByDeps } from '../shared/taskDeps';
 import { cardSteps } from '../shared/cardSteps';
 import { isBacklogged } from '../shared/backlog';
 import { isDeepStrictEqual } from 'node:util';
+import { type WakeMessage, type WakeReason, type WakeTask, dormantWakeReason } from '../shared/dormantWake';
 import { readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { joinNote } from './taskPatch';
 import { randomBytes } from 'node:crypto';
-import type { HiveTask } from './hiveTypes';
+import { type HiveTask, PARK_RETURN_RESERVE_MS } from './hiveTypes';
+import { answeredParker } from '../shared/settleHandoff';
 import { oneLine } from './hiveDocs';
 import type { HiveManager } from './hive';
+import { claudeMovedSinceSendBack } from './sentBackWork';
 import { CLEANUP_RETRY_EVERY_MS } from './cleanupRetry';
 import { closeoutWorker, passedReviewSweep, sweepExpectHolds, sweepTaskPatch, type SweepCard } from './stalePassedReview';
 import { defaultGit, resolveRepoKind, targetBranch } from './harnessFfMerge';
@@ -150,16 +153,43 @@ export function isPoolCardOffItsWorker(this: HiveManager, card: HiveTask, ledger
 /** The worker is mid-rework on a sent-back card (card 3105): it has a live session, or its branch moved past the
  *  head that was sent back. A re-queue would clear the assignee and refuse its done as "not your card". */
 export function hasStartedOnSendBack(this: HiveManager, card: HiveTask): boolean {
-  if (this.isLive(card.assignee ?? '') && !workerHasBusyCards(card.assignee ?? '', this.readLedger() as HiveTask[] ?? [], card.id)) return true;
+  if (this.isLive(card.assignee ?? '') && !workerHasBusyCards(card.assignee ?? '', this.readLedger() as HiveTask[] ?? [], (a, c) => this.doneHeld(a, c), true, card.id)) return true;
   const sent = card.sentBackHead?.head;
   const head = sent ? this.cardWorkHead(card) : undefined;
-  return !!head && head !== sent;
+  return !!head && (head !== sent || claudeMovedSinceSendBack(card));
 }
 
 
 
 export function isPoolAssigneeNotFree(this: HiveManager, agentId: string, cardId: string, ledger: HiveTask[]): boolean {
-  return (this.isLive(agentId) && workerHasBusyCards(agentId, ledger, cardId)) || this.isAgentUnavailableOrOff(agentId);
+  return (this.isLive(agentId) && workerHasBusyCards(agentId, ledger, (a, c) => this.doneHeld(a, c), true, cardId)) || this.isAgentUnavailableOrOff(agentId);
+}
+
+
+
+/** A park that ended in this write gives the card back to the worker who parked it. A parker on another card has it
+ *  held for a while (preferredUntil), then the pool may have it; a held, archived or switched-off one holds nothing.
+ *  Every writer that lifts a park goes through here. `starts` are the cards to start once the write is stored. */
+export function returnAnsweredParks(this: HiveManager, current: unknown[], merged: HiveTask[], now: string): { cards: HiveTask[]; starts: Array<[string, string]> } {
+  const parked = new Set((current as Array<HiveTask | null>).filter((c) => c?.workerWait).map((c) => c!.id));
+  const cards = merged.slice();
+  const starts: Array<[string, string]> = [];
+  cards.forEach((card, i) => {
+    if (!card || !parked.has(card.id)) return;
+    const parker = answeredParker(card);
+    if (!parker || !this.registry().agents[parker] || this.isAgentUnavailableOrOff(parker)) return;
+    // Reads `cards`, so a second park ending in the same write sees the first one already back.
+    if (workerHasBusyCards(parker, cards as PoolCard[], (a, c) => this.doneHeld(a, c), this.isLive(parker), card.id)) {
+      const preferredUntil = new Date(Date.parse(now) + PARK_RETURN_RESERVE_MS).toISOString();
+      cards[i] = { ...card, preferredAssignee: parker, preferredUntil };
+      this.appendLog({ kind: 'park-held', id: card.id, for: parker, until: preferredUntil });
+      return;
+    }
+    cards[i] = { ...card, assignee: parker, releasedBy: undefined, preferredUntil: undefined } as HiveTask;
+    this.appendLog({ kind: 'park-returned', id: card.id, to: parker });
+    if (!isBacklogged(card) && !card.supersededBy) starts.push([card.id, parker]);
+  });
+  return { cards, starts };
 }
 
 
@@ -218,9 +248,30 @@ export function fallbackWorkerFor(this: HiveManager, card: HiveTask, ledger: Hiv
 
 
 
-/** Whether the agent's outbox holds an unrouted done for the card (file `...-done-<card>.json`). */
+/** Whether the agent's outbox holds an unrouted done for the card (file `...-done-<card>.json`, the id
+ *  spelled as finish_card writes a file name). */
 export function outboxHoldsDone(agentDir: string, cardId: string): boolean {
-  try { return readdirSync(join(agentDir, 'outbox')).some((f) => f.endsWith(`-done-${cardId}.json`)); } catch { return false; }
+  const end = `-done-${cardId.replace(/[^A-Za-z0-9_-]/g, '_')}.json`;
+  try { return readdirSync(join(agentDir, 'outbox')).some((f) => f.endsWith(end)); } catch { return false; }
+}
+
+export function doneHeld(this: HiveManager, agentId: string, cardId: string): boolean {
+  return outboxHoldsDone(this.agentDir(agentId), cardId);
+}
+
+/** `open` cards of `agentId`, split for an offer: Camp may name, start, wake for or pool `cards`; a card whose
+ *  done still waits in the outbox for its checks is finished work, in `heldCards`. Read from the outbox on
+ *  every call, so a refused or withdrawn done makes its card startable at once. */
+export function offerCards<T extends { id?: unknown }>(this: HiveManager, agentId: string, open: readonly T[]): { cards: T[]; heldCards?: T[] } {
+  const heldCards = open.filter((c) => this.doneHeld(agentId, String(c.id)));
+  return heldCards.length ? { cards: open.filter((c) => !heldCards.includes(c)), heldCards } : { cards: [...open] };
+}
+
+/** Why `agentId` is woken for its own work, or null: dormantWakeReason without the cards whose done is held.
+ *  Every main-process wake decision for a worker's own cards asks this; it says nothing about whether the
+ *  worker is free for other work. */
+export function ownWorkReason(this: HiveManager, agentId: string, tasks: readonly unknown[], inbox: readonly WakeMessage[]): WakeReason | null {
+  return dormantWakeReason(agentId, tasks as readonly WakeTask[], inbox, (id) => this.doneHeld(agentId, id));
 }
 
 /** Re-queue pool cards whose assignee is unavailable (doing cards of onHold/quota-held/paused
@@ -233,18 +284,18 @@ export function reclaimUnavailablePoolCards(this: HiveManager): string[] {
   const reg = this.registry();
   // Card 851: a finished done still in the owner's outbox means the card is not stalled. Route those
   // dones FIRST, then judge every card from the ledger as the drain left it (never a pre-drain copy).
-  const doneHeld = new Set<string>();
+  const routing = new Set<string>();
   for (const t of before) {
     if (t && t.assignment === 'pool' && t.assignee && t.status === 'doing' && !reg.agents[t.assignee]?.isGod
-      && outboxHoldsDone(this.agentDir(t.assignee), t.id)) doneHeld.add(t.id);
+      && this.doneHeld(t.assignee, t.id)) routing.add(t.id);
   }
   const guard = this as { reclaimRouting?: boolean };
   const root = this.root();
-  if (doneHeld.size && root && !guard.reclaimRouting) {
+  if (routing.size && root && !guard.reclaimRouting) {
     guard.reclaimRouting = true;
     try { this.drainOutboxes(join(root, 'agents')); } catch { /* the next pass retries */ } finally { guard.reclaimRouting = false; }
   }
-  const ledger = doneHeld.size ? this.readLedger() : before;
+  const ledger = routing.size ? this.readLedger() : before;
   if (!ledger) return [];
   const tasks = ledger as HiveTask[];
   const released: string[] = [];
@@ -273,7 +324,7 @@ export function reclaimUnavailablePoolCards(this: HiveManager): string[] {
     // A doing card on an unavailable owner is still reclaimed (fenced) below.
     if (t.status !== 'doing' && t.testsReady?.head && !reg.agents[t.assignee]?.archived) continue;
     // Its done was routed (or a gate still holds it) on this pass: the card stays with its owner; the next pass re-judges it.
-    if (doneHeld.has(t.id) || (t.status === 'doing' && outboxHoldsDone(this.agentDir(t.assignee), t.id))) continue;
+    if (routing.has(t.id) || this.doneHeld(t.assignee, t.id)) continue;
     let note = '';
     let source = '';
     if (t.status === 'todo' && !t.heldAnswer && needsChosenWorker(t as PoolCard) && this.isAgentUnavailableOrOff(t.assignee)
@@ -426,7 +477,7 @@ export function settlePassedReviewCloseouts(this: HiveManager, gitCmd: typeof de
     for (const card of marked) {
       if (now - (this.keptCloseoutAt.get(card.id) ?? 0) < CLEANUP_RETRY_EVERY_MS) continue;
       const m = card.passedReviewCloseout!;
-      const cleanup = this.postMergeCloseout({ ...m, review: false, picked: true, workerId: closeoutWorker(m.worktree) }, 'passed-review-closeout', card.id);
+      const cleanup = this.postMergeCloseout({ ...m, source: m.head, review: false, picked: true, workerId: closeoutWorker(m.worktree) }, 'passed-review-closeout', card.id);
       if (cleanup.removed) {
         // The closeout confirmed every commit of the branch is in the target by patch id.
         try { gitCmd(m.repo, ['branch', '-D', m.branch]); } catch { /* a leftover branch is harmless */ }

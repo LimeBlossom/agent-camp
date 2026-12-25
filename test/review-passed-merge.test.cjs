@@ -237,11 +237,11 @@ test('a card with no recorded passed review is untouched by a rebase done', asyn
 
 // ── The merge review range: old target tip to the new head of this merge ───
 
-test('a review-passed merge hands the merge listener the old target tip as the review base', async (t) => {
+test('a review-passed merge hands the merge review listener the old target tip as the review base', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
   const seen = [];
-  f.hive.setMergeListener((m) => seen.push(m));
+  f.hive.setMergeReviewListener((m) => seen.push(m));
   commit(repos.repo, 'other.txt', 'someone else merged first\n');
   const oldTip = git('-C', repos.repo, 'rev-parse', 'HEAD');
   git('-C', repos.wt, 'rebase', '-q', TARGET);
@@ -306,4 +306,23 @@ test('a passed review whose commit conflicts with the moved target falls back wi
   const fb = f.log().filter((e) => e.kind === 'review-passed-fallback').at(-1);
   assert.match(fb.reason, /conflict/, 'the reason names the conflict');
   assert.doesNotMatch(fb.reason, /still does not fast-forward/);
+});
+
+test('cleanup on: a branch rebased after the review and picked with drifted context loses its worktree', async (t) => {
+  const repos = makeRepos(t);
+  const lines = (changed) => Array.from({ length: 10 }, (_, i) => changed[i + 1] ?? `line ${i + 1}`).join('\n') + '\n';
+  commit(repos.repo, 'src/lines.txt', lines({}));
+  git('-C', repos.wt, 'rebase', '-q', TARGET);
+  commit(repos.wt, 'src/lines.txt', lines({ 5: 'the worker changed this' }));
+  const f = await floor(t, repos);
+  f.hive.setApprovedMergeDeps({ scratchRoot: repos.scratch, cleanup: () => true });
+  commit(repos.repo, 'other.txt', 'someone else merged first\n');
+  git('-C', repos.wt, 'rebase', '-q', TARGET);
+  commit(repos.repo, 'src/lines.txt', lines({ 3: 'someone else changed this' }));
+
+  await f.workerDone(`c done: branch ${BRANCH} rebased.\n${GREEN}`);
+  await f.hive.approvedRunsIdle();
+  assert.equal(f.hive.tasks().tasks.find((x) => x.id === 'c').status, 'done');
+  assert.match(git('-C', repos.repo, 'cherry', TARGET, BRANCH), /^\+ /m, 'the drifted context leaves a commit with no patch-id twin');
+  assert.ok(!fs.existsSync(repos.wt), JSON.stringify(f.log().filter((r) => /cleanup/.test(r.kind))));
 });

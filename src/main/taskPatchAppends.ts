@@ -10,6 +10,7 @@ import { escalationLine, type EscalationTarget } from '../shared/modelTiers';
 import { cardSteps, currentStep } from '../shared/cardSteps';
 import { retireSupersededAsks } from '../shared/taskLedger';
 import { TEST_FIX_KIND } from './redOnBase';
+import { type MergeLink, withMergeLink } from './reviewVerdicts';
 import { stripLimeApproval } from '../shared/closeFields';
 import { joinNote, Raw, isRaw, text } from './taskPatchShared';
 import { normalizeUncovered, isQAAnswers } from './taskPatchFields';
@@ -23,17 +24,20 @@ export const BOSS_NOTES_KEEP = 4;
 /** Copy the plain fields of `b` that `apply` folds in specially. */
 function plainFields(b: Raw): Raw {
   const out: Raw = {};
-  for (const [k, v] of Object.entries(b)) if (k !== 'id' && k !== 'notesAppend' && k !== 'briefAppend' && k !== 'humanQAAppend' && k !== 'resultsAppend' && k !== 'mergesAppend') out[k] = v;
+  for (const [k, v] of Object.entries(b)) if (k !== 'id' && k !== 'notesAppend' && k !== 'briefAppend' && k !== 'humanQAAppend' && k !== 'resultsAppend' && k !== 'mergesAppend' && k !== 'keepPriorResult') out[k] = v;
   delete out.escalate;
   delete out.stepDone;
   delete out.waitingOn;
   delete out.bossNotes;
+  delete out.pendingGate;
+  delete out.triageResolved;
   delete out.designRows;
+  delete out.withdrawAsk;
   return out;
 }
 
 
-export function withAppends(card: Raw, b: Raw, now: string, sender: string, fullHead?: string, target?: (card: Raw) => EscalationTarget | undefined, derivedThen: TestsThen = 'implement', doneAutoBlock = false): Raw | string {
+export function withAppends(card: Raw, b: Raw, now: string, sender: string, fullHead?: string, target?: (card: Raw) => EscalationTarget | undefined, derivedThen: TestsThen = 'implement', doneAutoBlock = false, bossWrote = false): Raw | string {
   const out = plainFields(b);
   if (isRaw(b.testsReady)) {
     out.testsReady = { branch: b.testsReady.branch, worktree: b.testsReady.worktree, head: fullHead ?? b.testsReady.head, then: derivedThen, uncovered: normalizeUncovered(b.testsReady.uncovered), ...(typeof b.testsReady.evidence === 'string' ? { evidence: b.testsReady.evidence.trim() } : {}), ...(b.testsReady.kind === TEST_FIX_KIND ? { kind: TEST_FIX_KIND } : {}), declaredAt: now };
@@ -59,6 +63,8 @@ export function withAppends(card: Raw, b: Raw, now: string, sender: string, full
   }
   if (out.kind === null) out.kind = undefined;
   if (out.lane === null) out.lane = undefined;
+  // Stored trimmed, as the check reads it: focusFirst compares with ===. Blank clears.
+  if (out.blocksMergesOf !== undefined) out.blocksMergesOf = String(out.blocksMergesOf ?? '').trim() || undefined;
   if (out.reviewPassed === null) out.reviewPassed = undefined;
   if (out.testsReady === null) out.testsReady = undefined;
   if (out.steps === null) out.steps = undefined;
@@ -104,6 +110,14 @@ export function withAppends(card: Raw, b: Raw, now: string, sender: string, full
     if (joined === undefined) return 'this card\'s notes are not text or a list; ask the Boss to change them';
     out.notes = joined as typeof out.notes;
   }
+  // The summary replaces `result` (the declared-run parser reads it). The card's own text moves here, not as a
+  // notesAppend, so words like "review pending" in it are never read as the worker declaring a gate.
+  const replaced = b.keepPriorResult === true && text(card.result) ? card.result.trim() : '';
+  if (replaced && !String(b.result).includes(replaced)) {
+    const joined = joinNote(out.notes !== undefined ? out.notes : card.notes, `Result before finish_card:\n${replaced}`);
+    if (joined === undefined) return 'this card\'s notes are not text or a list; ask the Boss to change them';
+    out.notes = joined as typeof out.notes;
+  }
   if (b.briefAppend !== undefined) {
     const prior = out.brief !== undefined ? out.brief : card.brief;
     if (prior !== undefined && prior !== null && typeof prior !== 'string') return 'this card\'s brief is not text; ask the Boss to change them';
@@ -118,13 +132,13 @@ export function withAppends(card: Raw, b: Raw, now: string, sender: string, full
     if (qa.tokensAsk === true) entry.tokensAsk = true;
     if (Array.isArray(qa.approves)) entry.approves = qa.approves;
     if (secretSlotBackend(qa.secret)) entry.secret = qa.secret;
+    // Set here only, never read from the body: a merge, tokens or key ask is no pick, and approveAction clears later.
+    if (bossWrote && b.approveAction === undefined && !entry.tokensAsk && !entry.secret) entry.owedAsk = true;
     out.humanQA = retireSupersededAsks({ humanQA: [...prior, entry] }, now).card.humanQA;
   }
   if (isRaw(b.mergesAppend)) {
-    const prior = Array.isArray(card.merges) ? card.merges as Raw[] : [];
     const m = b.mergesAppend;
-    const sha = String(m.sha).toLowerCase();
-    out.merges = prior.some((x) => x.sha === sha && x.repo === m.repo) ? prior : [...prior, { sha, repo: String(m.repo), target: String(m.target) }];
+    out.merges = withMergeLink(Array.isArray(card.merges) ? card.merges as MergeLink[] : [], { sha: String(m.sha), repo: String(m.repo), target: String(m.target), ...(m.source ? { source: String(m.source) } : {}) });
   }
   if (isRaw(b.resultsAppend)) {
     const prior = Array.isArray(card.results) ? card.results : [];
@@ -151,6 +165,7 @@ export function withAppends(card: Raw, b: Raw, now: string, sender: string, full
     out.sendBacks = (typeof card.sendBacks === 'number' ? card.sendBacks : 0) + 1;
     const why = typeof b.notesAppend === 'string' && b.notesAppend.trim() ? b.notesAppend.trim() : `reopened by ${sender}`;
     out.sendBackHistory = [...(Array.isArray(card.sendBackHistory) ? card.sendBackHistory : []), { answer: why, when: now }];
+    if (card.heldAsk) out.heldAsk = undefined;
     // A send-back ends the escalation of the round it sends back; an escalate below sets a new one.
     if (card.escalation) out.escalation = null;
   }

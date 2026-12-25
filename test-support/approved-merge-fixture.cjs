@@ -2,7 +2,7 @@
 
 require('./fixture-identity.cjs');
 
-const test = require('node:test');
+const nodeTest = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -10,6 +10,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('./load-ts.cjs');
 const rmTree = require('./rm-tree.cjs');
+const { until } = require('./wait.cjs');
 const { stageCampSuite } = require('./camp-merge-suite.cjs');
 
 const { classifyApproveAnswer, APPROVE_ALLOWLIST, approvedTestFiles, limeApprovalFor, limeApprovalCovers, approvalNewCommitsNote, runApprovedTests, pruneApprovedScratch, killTestRun } = loadTs('src/main/approvedMerge.ts');
@@ -26,12 +27,18 @@ const TOKEN_REVIEW = loadTs('src/shared/closeFields.ts').tokensReviewText(TOKENS
 const PASS_TEST_FILE = "const test = require('node:test');\nconst assert = require('node:assert/strict');\ntest('passes', () => assert.equal(1, 1));\n";
 const RED_TEST = "const test = require('node:test');\nconst assert = require('node:assert/strict');\nconst fs = require('node:fs');\ntest('no other file', () => assert.equal(fs.existsSync('other.txt'), false));\n";
 const TIP = '0123456789abcdef0123456789abcdef01234567';
+// node's --test-timeout bounds a whole file and every case here drives real git, so one file holds only so many.
+const MAX_CASES_PER_FILE = 16;
+function cappedTest(register) {
+  let count = 0;
+  return (...args) => {
+    if (++count > MAX_CASES_PER_FILE) throw new Error(`over ${MAX_CASES_PER_FILE} cases in one approved-merge file: split it`);
+    return register(...args);
+  };
+}
+const test = cappedTest(nodeTest);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let doneSeq = 0;
-// Waits on a state, not a duration: no wall-clock deadline, so a loaded machine cannot overrun it. A real hang ends at the gate's per-file timeout.
-async function until(cond) {
-  while (!cond()) await sleep(5);
-}
 // Fires the held rebase's timeout by hand: the floor arms a long timer (never reached) and the test runs its expiry itself.
 const TIMER_NEVER_FIRES_MS = 3600000;
 function expireHeldRebase(f) {
@@ -134,6 +141,9 @@ function rejectPush(repos) {
 
 
 module.exports = {
+  test,
+  cappedTest,
+  MAX_CASES_PER_FILE,
   rejectPush,
   stageCampSuite,
   classifyApproveAnswer,

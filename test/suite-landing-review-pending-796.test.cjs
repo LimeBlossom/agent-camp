@@ -43,7 +43,7 @@ function mergeHive({ review, inflight, ffResult, reviewLands }) {
   Object.assign(hive, {
     lastMergeFlowStarted: false, presetFfResult: { result: ffResult },
     mergeReviewer: review ? {} : null, preMergeInFlight: new Set(inflight ? ['/r\0b1'] : []), preMergeCloseRequested: new Set(),
-    campSuiteJobBoundMs: 60000, ledgerBatch: null, logs: [],
+    campSuiteJobBoundMs: 60000, gateHeldMs: () => 0, ledgerBatch: null, logs: [],
     registry: () => ({ godId: 'god', agents: { w: { name: 'w' } } }),
     openLedgerBatch() {}, ffDeps: () => ({}), wakeCardsForDone: () => [], writtenAtOf: () => 0, recordResolvedCampBranch() {},
     appendLog(e) { hive.logs.push(e.kind); }, holdSuiteLaneFor() {}, patchTask() {}, recordAutoMergeSuccess() {},

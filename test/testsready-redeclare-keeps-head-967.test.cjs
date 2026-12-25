@@ -42,7 +42,7 @@ const redeclare = (c, wt, head) => planTaskMessage({
   act: 'task-patch', sender: 'w1', isBoss: false, now: NOW, tasks: [c],
   body: { id: 'c1', testsReady: { branch: 'w1/red', worktree: wt, head, then: 'implement', uncovered: [] } },
 });
-const judge = (wt, ready, head) => judgeTestsStepHead(git, ready, head, [wt]);
+const judge = (wt, ready, head) => judgeTestsStepHead(git, ready, head, [wt], () => false);
 
 test('re-declare at an implementation commit keeps head A; a later test-only done is not held', () => {
   const { wt, A } = repo();
@@ -65,6 +65,40 @@ test('a card with only test commits past its tests head is still held', () => {
   const { wt, A } = repo();
   const C = commit(wt, 'test/y.test.cjs', 'c', 'more tests');
   assert.equal(judge(wt, { head: A, branch: 'w1/red' }, C).held, 'tests-only-past-head');
+});
+
+// A takeover leaves testsReady with a head and a worktree but no branch.
+test('with no branch recorded the recorded worktree\'s HEAD is judged, never a repo\'s', () => {
+  const { wt, A } = repo();
+  const ready = { head: A, worktree: wt };
+  assert.equal(judge(wt, ready).held, 'tests-head');
+  assert.equal(judge(wt, { head: A }).held, 'tip-unresolved', 'a repo HEAD is not the card\'s work');
+  const B = commit(wt, 'src/impl.ts', 'impl', 'impl');
+  assert.deepEqual(judge(wt, ready), { held: undefined, head: B, repo: wt });
+});
+
+test('with no branch recorded, implement commits on the inherited branch count for a branch built on it', () => {
+  const { wt, A } = repo();
+  commit(wt, 'src/impl.ts', 'impl', 'impl');
+  git(wt, ['checkout', '-q', '-b', 'w2/own']);
+  commit(wt, 'test/y.test.cjs', 'c', 'more tests');
+  assert.equal(judge(wt, { head: A, worktree: wt, formerBranch: 'w1/red' }).held, undefined);
+});
+
+test('with no branch recorded, a rebased copy of the tests commit with its stub is still held', () => {
+  const lines = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
+  const wt = fs.mkdtempSync(path.join(os.tmpdir(), 'r967-'));
+  git(wt, ['init', '-q', '-b', 'main']);
+  commit(wt, 'src/lib.rs', lines.join('\n') + '\n', 'base');
+  git(wt, ['checkout', '-q', '-b', 'w1/red']);
+  fs.mkdirSync(path.join(wt, 'test'));
+  fs.writeFileSync(path.join(wt, 'test', 'x.test.cjs'), 'a');
+  const A = commit(wt, 'src/lib.rs', [...lines, 'stub'].join('\n') + '\n', 'tests and stub');
+  git(wt, ['checkout', '-q', 'main']);
+  commit(wt, 'src/lib.rs', ['ONE', ...lines.slice(1)].join('\n') + '\n', 'base moves');
+  git(wt, ['checkout', '-q', '-b', 'w2/own']);
+  assert.equal(git(wt, ['-c', 'user.name=t', '-c', 'user.email=t@t', 'cherry-pick', A]).status, 0);
+  assert.equal(judge(wt, { head: A, worktree: wt, formerBranch: 'w1/red' }).held, 'tests-only-past-head');
 });
 
 test('a test-only re-declare past the checkpoint moves the head', () => {

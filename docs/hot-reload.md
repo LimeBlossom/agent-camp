@@ -11,7 +11,7 @@ change while Poke Camp is running:
 | `<harnessHome>/roster.json` | After a 100 ms debounce; saved fields on existing agent cards refresh while terminal status stays live. |
 | `<hive>/registry.json` | After a 100 ms debounce; existing cards refresh their names and roles. |
 | `<hive>/prompts/worker.md` and `boss.md` | On the next agent spawn. Missing/unreadable files use the bundled prompt. |
-| External `camp` MCP JavaScript entry point | On the next Claude Boss spawn. Its modules are loaded in that new child process. |
+| External `camp` MCP JavaScript entry point | On the next spawn of an agent that gets the camp tools. Its modules are loaded in that new child process. |
 | `<hive>/prompts/sections/<key>.md` | On the next agent spawn. See `docs/camp-prompt-overrides.md`. |
 | `<hive>/prompts/messages/<key>.md` | On the next message of that kind. A blank file, or one naming a placeholder that message lacks, uses the bundled text. |
 | Renderer build named by `campRendererDir` or `campRendererPath` (config), or `CAMP_RENDERER_DIR` / `CAMP_RENDERER_PATH` (env) | On Ctrl/Cmd+R in a floor window. A directory resolves to its `index.html`; a missing path uses the bundled renderer. Terminals stay alive, but each terminal keeps only its current screen: scrollback is lost. The preload script is always the bundled one. |

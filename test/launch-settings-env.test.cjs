@@ -14,9 +14,15 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const { spawnWith, noop } = require('../test-support/spawn-agent-process.cjs');
+const stubHiveGit = require('../test-support/stub-hive-git.cjs');
 
 const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'md-settings-env-'));
-test.after(() => fs.rmSync(userData, { recursive: true, force: true }));
+const hives = [];
+// A hive writes and commits behind its caller, so drain every one before removing the folder it writes into.
+test.after(async () => {
+  for (const hive of hives) await hive.flushCommits();
+  fs.rmSync(userData, { recursive: true, force: true });
+});
 const electron = require.resolve('electron');
 require.cache[electron] = {
   id: electron, filename: electron, loaded: true,
@@ -41,7 +47,8 @@ const windowOf = (compactAt) => String(compactAt + CLAUDE_AUTOCOMPACT_BUFFER_TOK
 /** One launch through the real spawnAgentProcess: the args and env that reach the PTY, and the settings file they name. */
 async function launch(meta, { rule, local, creditsOnly, env } = {}) {
   const home = fs.mkdtempSync(path.join(userData, 'home-'));
-  const hive = new HiveManager(() => home);
+  const hive = stubHiveGit(new HiveManager(() => home));
+  hives.push(hive);
   const spawned = [];
   const spawn = spawnWith({
     expandTilde: (s) => s,
@@ -144,4 +151,13 @@ test('the settings env is taken after the credits-only env: a dropped provider s
   assert.equal(env.CLAUDE_CODE_USE_BEDROCK, undefined);
   assert.equal(settings.env.CLAUDE_CODE_USE_BEDROCK, undefined);
   assert.equal(settings.env[WINDOW], '250000');
+});
+
+test('a launch leaves no git history behind to race the teardown', async () => {
+  await launch({ id: 'w3', name: 'W' });
+  const hive = hives.at(-1);
+  assert.equal(fs.existsSync(path.join(hive.root(), '.git')), false);
+  assert.deepEqual(hive.pendingCommits, []);
+  assert.equal(hive.commitTimer, null);
+  assert.equal(hive.committing, null);
 });

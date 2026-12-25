@@ -7,6 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 
 const { mountLimitReason, gitignoredAssetMounts } = loadTs('src/main/unityAssetMounts.ts');
@@ -19,9 +20,9 @@ function tmp(t, prefix) {
 }
 
 /** A main checkout with `total` art files and a checkout holding all but `missing` of them. */
-function halfFilled(t, total, missing) {
+function halfFilled(t, total, missing, clonePrefix = 'ml-clone-') {
   const source = tmp(t, 'ml-main-');
-  const project = tmp(t, 'ml-clone-');
+  const project = tmp(t, clonePrefix);
   for (const root of [source, project]) fs.mkdirSync(path.join(root, 'Assets/Art'), { recursive: true });
   for (let i = 0; i < total; i++) {
     fs.writeFileSync(path.join(source, 'Assets/Art', `a${i}.png`), '');
@@ -46,8 +47,19 @@ test('a project with scripts/unity-art.sh is told to run it', (t) => {
   fs.mkdirSync(path.join(project, 'scripts'));
   fs.writeFileSync(path.join(project, 'scripts/unity-art.sh'), '');
   const reason = mountLimitReason(project, source, mounts, {});
-  assert.ok(reason.includes(`bash ${project}/scripts/unity-art.sh ${project}`), reason);
+  assert.ok(reason.includes(`bash '${project}/scripts/unity-art.sh' '${project}'`), reason);
 });
+
+for (const [name, clonePrefix] of [['a space', 'ml Game Jams-'], ['a single quote', "ml Sam's-"]]) {
+  test(`the suggested command runs as pasted for a checkout path holding ${name}`, { skip: process.platform === 'win32' }, (t) => {
+    const { source, project, mounts } = halfFilled(t, 3001, 3000, clonePrefix);
+    fs.mkdirSync(path.join(project, 'scripts'));
+    fs.writeFileSync(path.join(project, 'scripts/unity-art.sh'), 'printf %s "$1"\n');
+    const reason = mountLimitReason(project, source, mounts, {});
+    const command = /Run `(.*)`, then/.exec(reason)[1];
+    assert.equal(execFileSync('bash', ['-c', command], { encoding: 'utf8', stdio: 'pipe' }), project);
+  });
+}
 
 /** A main checkout with `folders` art subfolders of one file each, all absent from the checkout, plus `loose` missing files. */
 function missingSubfolders(t, folders, loose) {

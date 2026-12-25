@@ -156,10 +156,10 @@ test('item 5: quoted text that mentions > memory.md is not denied; heredocs and 
     'grep -c "> memory.md" log.txt',
     'echo x >> memory.md',
     'mv /tmp/x.md notes.md',
+    "cat <<'EOF' > notes.txt\nnever > memory.md\nnor sed -i 1d memory.md\nEOF",
     'echo hi 2>&1 | cat memory.md'
   ]) assert.equal(memoryInPlaceEditDeny(c), null, c);
   for (const c of [
-    "cat <<'EOF' > notes.txt\nnever > memory.md\nnor sed -i 1d memory.md\nEOF",
     'tee -a memory.md < note.txt',
     'cp memory.md /tmp/backup.md',
     'dd if=memory.md of=/tmp/copy'

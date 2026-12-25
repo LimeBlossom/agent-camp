@@ -119,7 +119,7 @@ export class CampBuildQueue {
         }
         const tail = String(error instanceof Error ? error.message : error).slice(-8192);
         this.options.log({ kind: 'build-error', sha: tip, tail });
-        this.options.mailBoss(`Poke Camp build failed at ${tip.slice(0, 8)}`,
+        this.options.mailBoss(`Camp build failed at ${tip.slice(0, 8)}`,
           `Build of ${tip} failed. The launcher keeps its last good package.\n\n${tail}`);
       }
     } finally {

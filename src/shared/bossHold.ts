@@ -7,6 +7,7 @@ export type BossHoldCause = 'approval' | 'tests-head' | 'stale-branch';
 export type BossHoldClass = BossHoldCause | 'boss';
 
 import { hasOpenAsk } from './openAsk';
+import { cardHold } from './owedQuestion';
 
 interface HeldCard { bossTriage?: { reason?: unknown } | null }
 
@@ -28,25 +29,30 @@ export function classifyBossHold(card: HeldCard, cause?: BossHoldCause): BossHol
 /** Who must act on a hold. 'lime' = the card waits on Lime's approval; the writer sets it on bossTriage. */
 export type BossHoldWaiter = 'lime' | 'boss';
 
+/** Holds written before `waitingOn` existed fall back to the reason prose for who waits. */
+export function holdWaiter(hold: { reason?: unknown; waitingOn?: unknown }): BossHoldWaiter {
+  const reason = typeof hold.reason === 'string' ? hold.reason : '';
+  return hold.waitingOn === 'lime' || (hold.waitingOn === undefined && APPROVAL.test(reason)) ? 'lime' : 'boss';
+}
+
 export interface BossHoldLine { id: string; at: string; title: string; reason: string; waitingOn?: BossHoldWaiter; openAsk?: boolean }
 
 /** Open cards held for the Boss, oldest first. */
 export function openBossHolds(tasks: readonly unknown[]): BossHoldLine[] {
   const out: BossHoldLine[] = [];
   for (const t of tasks) {
-    const c = t as { id?: unknown; status?: unknown; title?: unknown; humanQA?: unknown; bossTriage?: { at?: unknown; reason?: unknown; waitingOn?: unknown } | null } | null;
-    if (!c || typeof c.id !== 'string' || c.status === 'done' || !c.bossTriage || typeof c.bossTriage !== 'object') continue;
+    const c = t as { id?: unknown; status?: unknown; title?: unknown; humanQA?: unknown } | null;
+    if (!c || typeof c.id !== 'string' || c.status === 'done') continue;
+    const hold = cardHold(c, tasks);
+    if (!hold) continue;
     // hasOpenAsk here and in taskLedger agree: an entry with q, no answer, not dismissed.
-    // Holds written before the field existed fall back to the reason prose for who waits.
-    const reasonText = typeof c.bossTriage.reason === 'string' ? c.bossTriage.reason : '';
-    const waitingOn: BossHoldWaiter = c.bossTriage.waitingOn === 'lime' || (c.bossTriage.waitingOn === undefined && APPROVAL.test(reasonText)) ? 'lime' : 'boss';
     out.push({
       id: c.id,
-      waitingOn,
+      waitingOn: holdWaiter(hold),
       openAsk: hasOpenAsk(c),
-      at: typeof c.bossTriage.at === 'string' ? c.bossTriage.at : '',
+      at: typeof hold.at === 'string' ? hold.at : '',
       title: typeof c.title === 'string' ? c.title : '',
-      reason: typeof c.bossTriage.reason === 'string' && c.bossTriage.reason.trim() ? c.bossTriage.reason.trim() : 'no reason recorded'
+      reason: typeof hold.reason === 'string' && hold.reason.trim() ? hold.reason.trim() : 'no reason recorded'
     });
   }
   return out.sort((a, b) => (a.at || '~').localeCompare(b.at || '~') || a.id.localeCompare(b.id));

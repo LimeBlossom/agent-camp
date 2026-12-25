@@ -11,12 +11,13 @@ const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { CAMP_MCP_TOOLS } = loadTs('src/main/campTools.ts');
 const hiveTs = hiveSource();
+const { UNCOVERED_CLAIM } = loadTs('src/main/taskPatchGates.ts');
 
 const docStart = hiveTs.indexOf('function protocolBossMarkdown');
 // Template-literal escapes (backslash before a backtick or quote) are dropped so the text reads as an agent sees it.
 const unescape = (s) => s.replace(/\\(.)/g, '$1');
 const doc = unescape(hiveTs.slice(docStart, hiveTs.indexOf('return PROTOCOL_BOSS_MD;', docStart)));
-const promptLine = unescape(hiveTs.split('\n').find((l) => l.includes('You are the BOSS / ORCHESTRATOR')) || '');
+const promptLine = unescape(hiveTs.split('\n').find((l) => l.includes('You are the BOSS / ORCHESTRATOR')) || '').replace('${UNCOVERED_CLAIM}', () => UNCOVERED_CLAIM);
 
 test('both Boss texts were found', () => {
   assert.ok(doc.length > 1000, 'protocolBossMarkdown body');

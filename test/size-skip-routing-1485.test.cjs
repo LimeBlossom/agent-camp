@@ -85,3 +85,37 @@ test('a 5-line done on a card with owed findings opens a review card', (t) => re
 test('a 5-line done on a card with review.by opens a review card', (t) => refusedByCard(t, 'review.by'));
 test('a 5-line done on a card needing Lime approval opens a review card', (t) => refusedByCard(t, 'Lime approval'));
 test('a 5-line done on a card with netHigherHeld opens a review card', (t) => refusedByCard(t, 'net higher'));
+
+// ---- a card whose branch is only in resolvedBranch (627) ----
+
+test('a small done that names the recorded branch skips the review', async (t) => {
+  const f = await floor(t, { noBranch: true, card: { resolvedBranch: BRANCH } });
+  const head = f.work(5);
+  f.done(DONE_BODY);
+  await f.waitFor(() => f.reviewCards().length || (f.landed(head) && f.card().status === 'done'), 'the merge and close, or a review');
+  assert.equal(f.reviewCards().length, 0);
+  assert.equal(f.skipLogs().length, 1);
+  assert.equal(f.skipLogs()[0].head, head);
+});
+
+test('a small done on the sender\'s own recorded branch skips the review without naming it', async (t) => {
+  const own = 'w1/' + ID;
+  const f = await floor(t, { noBranch: true, card: { resolvedBranch: own } });
+  git('-C', f.wt, 'checkout', '-qb', own);
+  const head = f.work(5);
+  f.done();
+  await f.waitFor(() => f.reviewCards().length || (f.landed(head) && f.card().status === 'done'), 'the merge and close, or a review');
+  assert.equal(f.reviewCards().length, 0);
+  assert.equal(f.skipLogs().length, 1);
+  assert.equal(f.skipLogs()[0].head, head);
+});
+
+test('a small done that names nothing opens a review when only an earlier done recorded the branch', async (t) => {
+  const f = await floor(t, { noBranch: true, card: { resolvedBranch: BRANCH } });
+  const head = f.work(5);
+  f.done();
+  await f.waitFor(() => f.openReview() || f.landed(head), 'the review card');
+  assert.ok(f.openReview());
+  assert.equal(f.landed(head), false);
+  assert.equal(f.skipLogs().length, 0);
+});

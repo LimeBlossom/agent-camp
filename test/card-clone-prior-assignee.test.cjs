@@ -58,6 +58,18 @@ test('a dirty worktree on a zero-commit card branch of another agent refuses the
   assert.ok(fs.existsSync(path.join(f.oldDir, 'wip.txt')), 'the old agent\'s file is untouched');
 });
 
+test('the agent\'s own dirty worktree under another scratch root is taken with its files, not refused as a dead holder', async (t) => {
+  const f = fixture(t);
+  const otherRoot = path.join(f.tmp, 'other-scratch');
+  const mine = path.join(otherRoot, 'new-1', 'repo-Legacy');
+  git(f.repo, 'worktree', 'add', '-q', '-b', 'new/card-x', mine, 'main');
+  fs.writeFileSync(path.join(mine, 'wip.txt'), 'unsaved\n');
+  const got = await ensureCardClone(f.req({ scratchRoots: [path.join(f.tmp, 'scratch'), otherRoot] }));
+  assert.ok('cwd' in got, JSON.stringify(got));
+  assert.equal(fs.readFileSync(path.join(got.cwd, 'wip.txt'), 'utf8'), 'unsaved\n');
+  assert.equal(git(got.cwd, 'rev-parse', '--abbrev-ref', 'HEAD'), 'new/card-x');
+});
+
 test('a clean zero-commit worktree of another agent does not block the start and is named as prior', async (t) => {
   const f = fixture(t);
   const got = await ensureCardClone(f.req());
@@ -81,6 +93,12 @@ test('movedTestsReady points the worktree at the new clone when the branch is th
   assert.equal(movedTestsReady(ready, 'b/card-x', '/old/wt'), null);
   assert.equal(movedTestsReady(ready, 'other/card-x', '/new/wt'), null);
   assert.equal(movedTestsReady(undefined, 'b/card-x', '/new/wt'), null);
+});
+
+test('movedTestsReady follows the new clone when a takeover dropped the branch', () => {
+  const ready = { branch: undefined, worktree: '/old/wt', head: 'abc', then: 'implement', declaredAt: 't' };
+  assert.deepEqual(movedTestsReady(ready, 'b/card-x', '/new/wt'), { ...ready, worktree: '/new/wt' });
+  assert.equal(movedTestsReady(ready, 'b/card-x', '/old/wt'), null);
 });
 
 test('priorAssigneeLine names the prior holder and branch', () => {

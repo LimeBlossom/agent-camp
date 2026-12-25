@@ -46,7 +46,8 @@ export function reviewReason(card: Raw, limeApproval: string, isBoss: (agentId: 
   const assignee = str(card.assignee);
   if (assignee && !isBoss(assignee)) return assignee + ' holds the card';
   if (card.assignment === 'pool') return 'the card is in the worker pool';
-  if (str(card.branch) || str(card.resolvedBranch)) return 'the card has a branch, which a close from outside would leave unmerged';
+  const formerBranch = Array.isArray(card.priorBranches) && card.priorBranches.length > 0;
+  if (str(card.branch) || str(card.resolvedBranch) || formerBranch) return 'the card has a branch, which a close from outside would leave unmerged';
   if (card.review || card.reviewOf) return 'the card is in review';
   if (openQuestion(card)) return 'the card has an open ASK ME';
   return '';

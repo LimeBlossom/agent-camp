@@ -187,6 +187,14 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
     return { ok: true, state: await apply(agentId, q), from, to: from };
   }
 
+  /** A fresh restart still waiting for its quiet point walks the tiers instead of holding the entry it was queued on. */
+  function repickQueued(agentId: string): void {
+    const q = queue.get(agentId);
+    if (!q?.fresh || q.proposedAt !== undefined) return;
+    q.repick = true;
+    if (oneShot.has(agentId)) clearPin(agentId);
+  }
+
   /** Apply queued switches whose terminal has gone quiet; send unanswered proposals again. */
   async function tick(): Promise<void> {
     for (const [id, q] of [...queue]) {
@@ -236,7 +244,7 @@ export function createModelSwitcher(deps: ModelSwitchDeps) {
   /** Drop the session pin, as clearing the persisted one does. */
   function clearPin(id: string): void { pins.delete(id); oneShot.delete(id); }
 
-  return { switchAgentModel, restorePin, freshRestart, tick, completed, failed, status, queuedPick, cancelPick, pinned, pinnedEntry, restartOn, clearPin };
+  return { switchAgentModel, restorePin, freshRestart, repickQueued, tick, completed, failed, status, queuedPick, cancelPick, pinned, pinnedEntry, restartOn, clearPin };
 }
 
 export type ModelSwitcher = ReturnType<typeof createModelSwitcher>;

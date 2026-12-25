@@ -12,6 +12,7 @@ import { currentStep, stepLabel, type CurrentStep, type StepsCard } from '../sha
 import { entryLabel, parseModelEntry, sameEntry, type AgentModelEntry } from '../shared/modelEntry';
 import { walkMayFallToClaude, type AgentWalk } from '../shared/modelTiers';
 import { describeReservation, reservationCovers } from '../shared/reservations';
+import { isSonnetOrBelow, type NoSonnetWork } from '../shared/noSonnet';
 import { balanceEngines, type Candidate, type EngineReadings, type EngineThresholds } from './engineChoice';
 import type { ModelTiers } from '../shared/modelTiers';
 import type { PinSource } from './modelSwitch';
@@ -58,6 +59,8 @@ export interface AgentPickDeps {
   reportSwitchLoop?(agentId: string, text: string): void;
   /** The card clone refusal that last stopped this agent's fresh start on this card, if any: the real cause of a pick that never spawns. */
   cloneRefusal?(agentId: string, cardId: string): { error: string; kind: string } | null;
+  /** Write a line on a card: a writing step that could not start on the writing model. */
+  noteCard?(cardId: string, note: string): void;
   /** Tell the Boss a pin was ignored because a reservation keeps its engine from this step. */
   reportPin(agentId: string, text: string): void;
   /** Extra fields for the ledger row. */
@@ -162,7 +165,7 @@ export function createAgentPicker(deps: AgentPickDeps) {
     const claude = claudeRoom(agentId, pick, walk, candidateOf);
     if (claude) return claude;
     const target = deps.limitTarget?.(agentId);
-    if (target && deps.usable(agentId, target)) {
+    if (target && !(walk.noSonnet && isSonnetOrBelow(target)) && deps.usable(agentId, target)) {
       return { entry: target, index: -1, quotaBlocked: false, reason: `${pick.reason}; kept the limit-switch target ${entryLabel(target)}` };
     }
     return pick;
@@ -208,7 +211,7 @@ export function createAgentPicker(deps: AgentPickDeps) {
 
     const memo = isGod ? undefined : memos.get(agentId);
     const hardMemo = hard && memo ? hardStepEntry(walk, memo.entry) : undefined;
-    if (memo && !pinApplies && (walkMayFallToClaude(walk) || memo.entry.provider !== 'claude') && memo.cardEngine === cardEngineLabel && memo.kind === step?.kind && memo.difficulty === step?.difficulty && memo.walkKey === key
+    if (memo && !pinApplies && (walkMayFallToClaude(walk) || memo.entry.provider !== 'claude' || walk.walk.some((w) => sameEntry(w.entry, memo.entry))) && memo.cardEngine === cardEngineLabel && memo.kind === step?.kind && memo.difficulty === step?.difficulty && memo.walkKey === key
       && !!current && sameEntry(memo.entry, current)
       && (hard ? !!hardMemo && hardStepEntryHasRoom({ candidateOf, readings }, hardMemo) : deps.usable(agentId, memo.entry))) {
       const reason = `${label}; kept this session's pick from ${memo.cardId ?? 'its first start'}`;
@@ -232,7 +235,7 @@ export function createAgentPicker(deps: AgentPickDeps) {
     const outranked = pin ? pinOutrankedBy(walk, pin.entry) : undefined;
     if (pin && outranked && !cardEngineWait && pick.tier !== outranked && req.report !== false) reportEscalatedPin(agentId, pin, outranked, pick, step, card?.id);
     // A live session keeps its model when the pick differs: the change is decided once per step and applies at the next fresh start.
-    if (req.live && pick.entry && current && !pick.quotaBlocked && !sameEntry(pick.entry, current)) {
+    if (req.live && pick.entry && current && !pick.quotaBlocked && !sameEntry(pick.entry, current) && !(walk.noSonnet && isSonnetOrBelow(current))) {
       const key = `${card?.id ?? ''}|${step?.kind ?? ''}|${step?.difficulty ?? ''}|${entryLabel(pick.entry)}`;
       const first = deferredPicks.get(agentId) !== key;
       deferredPicks.set(agentId, key);
@@ -255,6 +258,15 @@ export function createAgentPicker(deps: AgentPickDeps) {
         kind: 'agent-pick-error', ...base,
         error: `every engine on the walk is ruled out for ${agentId} (${excluded.map((x) => `${entryLabel(x.entry)}: ${x.reason}`).join('; ') || 'none configured'}); keeping ${current ? `current engine ${entryLabel(current)}${why ? ` is ruled out too (${why.reason})` : ''}` : 'no current engine'}`
       });
+    }
+    const writing = walk.writingEntry;
+    if (writing && card?.id && pick.entry && !sameEntry(pick.entry, writing)) {
+      const key = `${agentId}|writing|${card.id}|${step?.number ?? ''}|${entryLabel(pick.entry)}`;
+      if (!reported.has(key)) {
+        reported.add(key);
+        const why = walk.excluded.find((x) => sameEntry(x.entry, writing))?.reason;
+        deps.noteCard?.(card.id, `Writing ${label} starts on ${entryLabel(pick.entry)}, not ${entryLabel(writing)}: ${why ?? pick.reason}`);
+      }
     }
     deps.ledger({
       kind: 'agent-pick', ...base, chosen: pick.entry ? entryLabel(pick.entry) : null,
@@ -302,11 +314,14 @@ export function restartResumeEntry(
   recorded: { engine: string; model?: string | null } | null,
   current: AgentModelEntry | undefined,
   isGod: boolean,
-  refused: (e: AgentModelEntry) => unknown
+  refused: (e: AgentModelEntry) => unknown,
+  /** A recorded Sonnet is not resumed on work that never runs on it; the pick chooses instead. */
+  noSonnet: NoSonnetWork | undefined
 ): AgentModelEntry | null {
   if (!recorded) return null;
   const entry: AgentModelEntry = current && current.provider === recorded.engine
     ? current
     : { provider: recorded.engine as AgentModelEntry['provider'], ...(recorded.model ? { model: recorded.model } : {}) };
+  if (noSonnet && isSonnetOrBelow(entry)) return null;
   return isGod && refused(entry) ? null : entry;
 }

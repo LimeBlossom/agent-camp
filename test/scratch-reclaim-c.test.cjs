@@ -68,7 +68,7 @@ test('runReclaim leaves Unity caches alone when the tree is recent, live, or cit
   ageWorktree(fresh, CACHE_IDLE_DAYS + 2);
   const agents = [{ id: 'w1', cwd: live }];
   const list = await scanLeftovers([f.repo], [], { agents }, deps(now));
-  const base = { scratchRoot: f.scratch, agents, tasks: [], cited: [cited], nowMs: now, log: () => {} };
+  const base = { scratchRoot: f.scratch, hiveRoot: path.join(f.scratch, 'no-hive'), agents, tasks: [], cited: [cited], nowMs: now, log: () => {} };
   const dryReport = await runReclaim(list, { ...base, dryRun: true });
   assert.ok(fs.existsSync(path.join(dry, 'Library')), 'a dry run deletes nothing');
   assert.ok(dryReport.caches.some((c) => c.path === dry), 'but lists it');
@@ -104,6 +104,63 @@ test('an unmerged Unity worktree the leftover scan does not list loses its Libra
   assert.equal(fs.readFileSync(path.join(u, 'Assets', 'wip.cs'), 'utf8'), 'uncommitted\n', 'uncommitted work stays');
 });
 
+/** A hive whose queue folder `queue` holds one request with the text `body`. */
+function hiveWith(f, queue, body) {
+  const hive = path.join(f.root, 'hive');
+  put(hive, path.join(queue, 'r1.json'), body);
+  return hive;
+}
+
+// 2026-12-23: the 09:21 pass deleted the Library of projects whose runs (unity-576-red-r2, roster-stills-refresh-1,
+// firebolt-film-plate-2 and others) had been queued since between 01:47 and 07:02; each run then imported everything again.
+for (const queue of ['agents/a1/unity-requests', 'agents/a1/unity-requests/.running', 'unity-preflight/requests']) {
+  test(`a project with a request in ${queue} keeps its Library however long the run waits`, async (t) => {
+    const f = fixture(t);
+    const u = unmergedUnity(f, 'unity-queued');
+    const link = path.join(f.root, 'link');
+    fs.symlinkSync(f.scratch, link);
+    const hiveRoot = hiveWith(f, queue, JSON.stringify({ project: path.join(link, path.relative(f.scratch, u)) }));
+    const { report } = await reclaim(f, { days: 3, hiveRoot });
+    assert.deepEqual(report.caches, []);
+    assert.ok(fs.existsSync(path.join(u, 'Library')));
+    fs.rmSync(path.join(hiveRoot, queue, 'r1.json'));
+    assert.deepEqual((await reclaim(f, { days: 3, hiveRoot })).report.caches.map((c) => c.path), [u], 'reclaimed once nothing waits');
+  });
+}
+
+test('a request naming its project relative to the agent folder keeps that Library', async (t) => {
+  const f = fixture(t);
+  const u = unmergedUnity(f, 'unity-relative');
+  const queue = 'agents/a1/unity-requests';
+  const hiveRoot = hiveWith(f, queue, JSON.stringify({ project: ' unity-relative ' }));
+  const agents = [{ id: 'a1', cwd: f.own }];
+  assert.deepEqual((await reclaim(f, { days: 3, hiveRoot, agents })).report.caches, []);
+  assert.ok(fs.existsSync(path.join(u, 'Library')));
+  assert.deepEqual((await reclaim(f, { days: 3, hiveRoot, agents: [] })).report.caches, [], 'kept when the agent folder is unknown');
+  fs.rmSync(path.join(hiveRoot, queue, 'r1.json'));
+  assert.deepEqual((await reclaim(f, { days: 3, hiveRoot, agents })).report.caches.map((c) => c.path), [u], 'reclaimed once nothing waits');
+});
+
+test('a queue with a request that cannot be read keeps every Library', async (t) => {
+  const f = fixture(t);
+  const u = unmergedUnity(f, 'unity-unknown');
+  const { report } = await reclaim(f, { days: 3, hiveRoot: hiveWith(f, 'agents/a1/unity-requests', '{"project": ') });
+  assert.deepEqual(report.caches, []);
+  assert.ok(fs.existsSync(path.join(u, 'Library')));
+});
+
+test('a finished worktree with a Unity request waiting is not removed', async (t) => {
+  const f = fixture(t);
+  const w = f.wt('finished');
+  commit(w, 'a.txt', 'x');
+  f.land('finished');
+  age(w, 5); ageWorktree(w, 5);
+  const { report } = await reclaim(f, { days: 5, hiveRoot: hiveWith(f, 'agents/a1/unity-requests', JSON.stringify({ project: w })) });
+  assert.deepEqual([...report.removed, ...report.archived], []);
+  assert.ok(fs.existsSync(w));
+  assert.equal((await reclaim(f, { days: 5 })).report.removed.length, 1, 'removed when nothing waits');
+});
+
 test('a Unity run dated only by Library/ArtifactDB keeps the cache', async (t) => {
   const f = fixture(t);
   const u = unmergedUnity(f, 'unity-ran');
@@ -119,7 +176,7 @@ test('a Unity run dated only by Library/ArtifactDB keeps the cache', async (t) =
 test('a live run out of time starts no cache delete; a dry run still lists every one', async (t) => {
   const f = fixture(t);
   const u = unmergedUnity(f, 'unity-late');
-  const base = { scratchRoot: f.scratch, agents: [], tasks: [], cited: [], nowMs: Date.now() + DAY, cacheBudgetMs: 0, log: () => {} };
+  const base = { scratchRoot: f.scratch, hiveRoot: path.join(f.scratch, 'no-hive'), agents: [], tasks: [], cited: [], nowMs: Date.now() + DAY, cacheBudgetMs: 0, log: () => {} };
   assert.deepEqual((await runReclaim([], { ...base, dryRun: true })).caches.map((c) => c.path), [u]);
   assert.equal((await runReclaim([], { ...base, dryRun: false })).caches.length, 0);
   assert.ok(fs.existsSync(path.join(u, 'Library')));
@@ -156,7 +213,7 @@ test('runScratchHolding moves idle non-git scratch to a dated holding folder, th
   age(path.join(h.own, 'old-log.txt'), HOLD_IDLE_DAYS + 1);
   const now = Date.now();
   const events = [];
-  const opts = { scratchRoot: h.scratch, agentIds: [AGENT], agents: [], cited: [], dryRun: false, nowMs: now, log: (e) => events.push(e) };
+  const opts = { scratchRoot: h.scratch, hiveRoot: path.join(h.scratch, 'no-hive'), agentIds: [AGENT], agents: [], cited: [], dryRun: false, nowMs: now, log: (e) => events.push(e) };
   const first = await runScratchHolding(opts);
   const day = new Date(now).toISOString().slice(0, 10);
   const heldClips = path.join(h.scratch, HOLDING_DIR, day, AGENT, 'old-clips');
@@ -190,7 +247,7 @@ test('runScratchHolding never moves git work, a live cwd, an open card\'s path, 
   put(h.own, 'carded/x.txt');
   for (const n of ['has-repo', 'has-worktree-file', 'live', 'cited', 'parent', 'dry', 'carded']) age(path.join(h.own, n), HOLD_IDLE_DAYS + 1);
   const base = {
-    scratchRoot: h.scratch, agentIds: [AGENT], agents: [{ id: 'w1', cwd: path.join(h.own, 'live') }],
+    scratchRoot: h.scratch, hiveRoot: path.join(h.scratch, 'no-hive'), agentIds: [AGENT], agents: [{ id: 'w1', cwd: path.join(h.own, 'live') }],
     tasks: [{ id: 'c1', status: 'doing', notes: `output in ${path.join(h.own, 'carded')}` }],
     cited: [path.join(h.own, 'cited'), path.join(h.own, 'parent', 'child', 'x.txt')], nowMs: Date.now(), log: () => {}
   };
@@ -209,7 +266,7 @@ test('runScratchHolding only touches registered agents\' folders, never the hold
   put(h.scratch, 'loose.log');
   age(path.join(h.scratch, 'unowned-pre-hive'), HOLD_IDLE_DAYS + 1);
   age(path.join(h.scratch, 'loose.log'), HOLD_IDLE_DAYS + 1);
-  const r = await runScratchHolding({ scratchRoot: h.scratch, agentIds: [AGENT], agents: [], cited: [], dryRun: false, nowMs: Date.now(), log: () => {} });
+  const r = await runScratchHolding({ scratchRoot: h.scratch, hiveRoot: path.join(h.scratch, 'no-hive'), agentIds: [AGENT], agents: [], cited: [], dryRun: false, nowMs: Date.now(), log: () => {} });
   assert.equal(r.held.length, 0);
   assert.ok(fs.existsSync(path.join(h.scratch, 'unowned-pre-hive', 'old', 'x.txt')));
   assert.ok(fs.existsSync(path.join(h.scratch, 'loose.log')));

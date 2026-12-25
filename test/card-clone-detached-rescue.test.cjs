@@ -76,6 +76,41 @@ test('a detached HEAD on a commit some branch already holds makes no rescue bran
   assert.equal(git(f.repo, 'branch', '--list', '*rescue*'), '');
 });
 
+test('a detached HEAD with an unbranched commit and uncommitted files parks them on the rescue branch and the card starts', async (t) => {
+  const f = fixture(t);
+  const sha = await detachedWithCommit(f, 'feat: the work (card card-a)');
+  fs.writeFileSync(path.join(f.dir, 'work.txt'), 'edited\n');
+  fs.writeFileSync(path.join(f.dir, 'staged.txt'), 'staged\n');
+  git(f.dir, 'add', 'staged.txt');
+  fs.writeFileSync(path.join(f.dir, 'loose.txt'), 'loose\n');
+
+  const got = await ensureCardClone(f.req());
+  assert.ok('cwd' in got, JSON.stringify(got));
+  assert.equal(git(f.dir, 'rev-parse', '--abbrev-ref', 'HEAD'), 'fx/card-b');
+  assert.equal(git(f.dir, 'status', '--porcelain'), '');
+  const branch = 'fx-1/rescue-' + sha.slice(0, 7);
+  assert.equal(git(f.repo, 'rev-parse', branch + '^'), sha, 'no commit is lost');
+  for (const [file, text] of [['work.txt', 'edited'], ['staged.txt', 'staged'], ['loose.txt', 'loose']]) {
+    assert.equal(git(f.repo, 'show', branch + ':' + file), text, file + ' is kept');
+  }
+  assert.deepEqual(got.parked, { branch, sha: git(f.repo, 'rev-parse', branch), count: 3 });
+  assert.equal(got.rescued && got.rescued.sha, sha);
+});
+
+test('when the park of a rescued detached HEAD is refused, the files and the commit stay', async (t) => {
+  const f = fixture(t);
+  const sha = await detachedWithCommit(f, 'feat: the work');
+  fs.writeFileSync(path.join(f.dir, 'loose.txt'), 'loose\n');
+  const hook = path.join(f.repo, '.git', 'hooks', 'pre-commit');
+  fs.writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+
+  const got = await ensureCardClone(f.req());
+  assert.equal(got.hold, true, JSON.stringify(got));
+  assert.equal(git(f.repo, 'rev-parse', 'fx-1/rescue-' + sha.slice(0, 7)), sha);
+  assert.equal(fs.readFileSync(path.join(f.dir, 'loose.txt'), 'utf8'), 'loose\n');
+  assert.equal(git(f.dir, 'status', '--porcelain'), '?? loose.txt');
+});
+
 test('the rescued commit message names its card by a known id', () => {
   assert.equal(rescuedCardId('fix: x (card task-2026-lolwcz)', ['task-1', 'task-2026-lolwcz']), 'task-2026-lolwcz');
   assert.equal(rescuedCardId('nothing here', ['task-1']), null);

@@ -124,7 +124,7 @@ test('the scan and the reclaim step never run a network git command', async (t) 
   const base = deps(now);
   const recording = { ...base, git: (cwd, args) => { calls.push(args.join(' ')); return base.git(cwd, args); } };
   const list = await scanLeftovers([f.repo], [], {}, recording);
-  const report = await runReclaim(list, { scratchRoot: f.scratch, agents: [], tasks: [], cited: [], dryRun: false, nowMs: now, log: () => {} }, { ...realReclaimDeps, leftover: recording });
+  const report = await runReclaim(list, { scratchRoot: f.scratch, hiveRoot: path.join(f.scratch, 'no-hive'), agents: [], tasks: [], cited: [], dryRun: false, nowMs: now, log: () => {} }, { ...realReclaimDeps, leftover: recording });
   assert.deepEqual(calls.filter((c) => /^(fetch|ls-remote|pull|push|remote (update|show|set-head -a))\b/.test(c)), []);
   assert.deepEqual(report.removed.map((r) => r.path), [done], 'the pushed merge is still judged pushed with the remote unreachable');
   assert.deepEqual(report.archived.map((r) => r.path), [idle], 'the unpushed tree is archived into its local repo, with no network command');

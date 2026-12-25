@@ -22,7 +22,7 @@ export type WaitKind = WaitReason['kind'];
 export const WAIT_KINDS: readonly WaitKind[] = ['merge-suite', 'merge-review', 'reviewer', 'boss-review', 'merge-approval', 'stranded'];
 
 type Card = {
-  id?: string; status?: string; verifying?: unknown; approveAction?: unknown; approvalRequired?: unknown; bossTriage?: unknown;
+  id?: string; status?: string; verifying?: unknown; approveAction?: unknown; approvalRequired?: unknown; bossTriage?: unknown; askHold?: unknown;
   priority?: unknown; dependsOn?: unknown;
   review?: { head?: string; requestedAt?: string; by?: string; stage?: string; reviewCard?: string; round?: number };
   reviewOf?: unknown; humanQA?: unknown; reviewPassed?: unknown; reviewReport?: unknown; owedVerdictsFor?: unknown; assignee?: unknown;
@@ -103,7 +103,7 @@ export function reviewWait(card: Card, ledger: readonly Card[], queue: readonly 
   const r = card.review;
   if (card.approvalRequired === true || (card.approveAction && !r)) return { kind: 'merge-approval' };
   if (r?.by === 'lime' && hasOpenAsk(card)) return { kind: 'merge-approval' };
-  if (card.bossTriage) return { kind: 'boss-review' };
+  if (card.bossTriage || card.askHold) return { kind: 'boss-review' };
   if (r?.stage === 'reviewer') {
     const rc = r.reviewCard ? ledger.find((t) => t?.id === r.reviewCard) : undefined;
     if (rc && !REVIEW_CARD_TERMINAL.has(String(rc.status))) return { kind: 'reviewer', agent: String(r.by ?? ''), reviewCard: String(r.reviewCard) };

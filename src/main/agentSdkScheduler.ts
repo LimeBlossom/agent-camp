@@ -70,6 +70,16 @@ function taskFingerprint(task: SdkTask): string {
   return createHash('sha256').update(JSON.stringify(work)).digest('hex');
 }
 
+/** The receipt to store, each part capped at its newest entries. */
+function completedWorkOf(receipts: ReadonlyMap<string, string>, delivered: ReadonlySet<string>, retries: ReadonlyMap<string, { count: number; until: number }>): CompletedWork {
+  return {
+    version: COMPLETED_WORK_VERSION,
+    tasks: [...receipts].slice(-COMPLETED_WORK_HISTORY_LIMIT),
+    messages: [...delivered].slice(-COMPLETED_WORK_HISTORY_LIMIT),
+    incomplete: [...retries].slice(-COMPLETED_WORK_HISTORY_LIMIT).map(([id, v]) => [id, v.count, v.until])
+  };
+}
+
 /** A give-up record ends with the card: closed, or no longer this agent's. A blocked card keeps it. */
 function givenUpIsOver(card: SdkTask, agentId: string): boolean {
   return card.assignee !== agentId || card.status === 'done';
@@ -144,6 +154,8 @@ export interface AgentSdkSchedulerDeps {
   engineWait?: (agentId: string, card?: SdkTask) => string | null;
   /** True while the agent must not be woken (closing time, a held limit, paused). */
   held?: (agentId: string) => boolean;
+  /** True while the agent's done for the card waits in its outbox: finished work, no reason to wake. */
+  doneHeld?: (agentId: string, cardId: string) => boolean;
   /** The settled spend per worker, persisted by the app; in memory when none is given. */
   costs?: SdkCostTotals;
   /** The agent's worktree, or undefined when it has none usable. */
@@ -256,6 +268,8 @@ export interface SdkWakeModelDeps {
   choose: (req: AgentPickRequest & { report: false }) => { entry: AgentModelEntry | null };
   /** For a wake with no card: the card to pick for instead of the agent's next one, when that one waits on its set engine. */
   cardlessPick?: (agentId: string) => PickCard | undefined;
+  /** Moves a wake's model off Sonnet when the agent's work never runs on it. */
+  lift(agentId: string, model: string | undefined): string | undefined;
   /** A failed pick falls back to the configured model; this is told once per agent. */
   onError: (agentId: string, error: unknown) => void;
 }
@@ -270,7 +284,8 @@ export function sdkWakeModelFor(agentId: string, d: SdkWakeModelDeps, card?: Pic
   try {
     const view = d.roster().find((v) => v.id === agentId);
     const own = card ?? d.cardlessPick?.(agentId);
-    return sdkWakeModel(d.choose({ agentId, isGod: view?.isGod === true, current: view?.current, report: false, ...(own ? { card: own } : {}) }).entry, configured);
+    const model = sdkWakeModel(d.choose({ agentId, isGod: view?.isGod === true, current: view?.current, report: false, ...(own ? { card: own } : {}) }).entry, configured);
+    return d.lift ? d.lift(agentId, model) : model;
   } catch (e) {
     d.onError(agentId, e);
     return configured;
@@ -498,7 +513,7 @@ export class AgentSdkScheduler {
       }
       const isBoss = boss !== undefined && agentId === boss.id;
       const inbox = d.inbox(agentId);
-      const why = dormantWakeReason(agentId, tasks, inbox);
+      const why = dormantWakeReason(agentId, tasks, inbox, (id) => d.doneHeld?.(agentId, id) === true);
       const taskIds = new Set(why?.taskIds);
       const messageIds = new Set(why?.messageIds);
       const runnable = tasks.filter((t) => taskIds.has(String(t.id ?? '?')));
@@ -520,13 +535,15 @@ export class AgentSdkScheduler {
         else if (t && gaveUpOn.blocked && (t.status === 'todo' || t.status === 'doing')) {
           receipts.delete(gaveUpOn.cardId);
           this.givenUpCards.delete(agentId);
-          this.saveCompleted(agentId, scope, key, {
-            version: COMPLETED_WORK_VERSION,
-            tasks: [...receipts].slice(-COMPLETED_WORK_HISTORY_LIMIT),
-            messages: [...delivered].slice(-COMPLETED_WORK_HISTORY_LIMIT),
-            incomplete: [...retries].slice(-COMPLETED_WORK_HISTORY_LIMIT).map(([id, v]) => [id, v.count, v.until])
-          });
+          this.saveCompleted(agentId, scope, key, completedWorkOf(receipts, delivered, retries));
         }
+      }
+      // A held done ends the wait of an earlier wake: if it leaves the outbox unaccepted, its card is startable at once.
+      // Saved, so a done withdrawn while Camp is down frees its card too. The attempt count stays.
+      const finished = [...receipts.keys()].filter((id) => byId.get(id)?.assignee === agentId && d.doneHeld?.(agentId, id) === true);
+      if (finished.length) {
+        for (const id of finished) receipts.delete(id);
+        this.saveCompleted(agentId, scope, key, completedWorkOf(receipts, delivered, retries));
       }
       for (const id of [...retries.keys()]) {
         const t = byId.get(id);
@@ -614,11 +631,13 @@ export class AgentSdkScheduler {
             // snapshot, lead or not, so an unfinished one is held for its retry interval. Mail or a new card
             // phase arriving mid-wake is still eligible.
             const listed = pick.taskIds.slice(0, START_WORK_LIST_LIMIT);
+            // A card whose done is held gets none: the outbox holds it, and it is startable once the done leaves unaccepted.
+            const finished = new Set(listed.filter((id) => d.doneHeld?.(agentId, id) === true));
             for (const id of listed) {
               const fingerprint = fingerprints.get(id);
               if (fingerprint) {
                 receipts.delete(id);
-                receipts.set(id, fingerprint);
+                if (!finished.has(id)) receipts.set(id, fingerprint);
               }
             }
             const ended = (d.now ?? Date.now)();
@@ -628,6 +647,7 @@ export class AgentSdkScheduler {
               const unfinished = !!card && (card.status === 'todo' || card.status === 'doing')
                 && dispatched !== undefined && taskFingerprint(card) === dispatched;
               if (!unfinished) { retries.delete(id); this.lastError.delete(`${agentId}\0${id}`); continue; }
+              if (finished.has(id)) { this.lastError.delete(`${agentId}\0${id}`); continue; }
               // A non-lead keeps its count and gets its retry deadline: it is held, not re-picked every beat,
               // and is led once it is due and first in line.
               if (id !== lead) { retries.set(id, { count: retries.get(id)?.count ?? 0, until: ended + AGENT_SDK_INCOMPLETE_RETRY_MS }); continue; }
@@ -643,12 +663,7 @@ export class AgentSdkScheduler {
               else retries.set(id, { count: attempt, until: ended + AGENT_SDK_INCOMPLETE_RETRY_MS });
             }
             for (const id of pick.messageIds.slice(0, START_WORK_LIST_LIMIT)) delivered.add(id);
-            this.saveCompleted(agentId, scope, key, {
-              version: COMPLETED_WORK_VERSION,
-              tasks: [...receipts].slice(-COMPLETED_WORK_HISTORY_LIMIT),
-              messages: [...delivered].slice(-COMPLETED_WORK_HISTORY_LIMIT),
-              incomplete: [...retries].slice(-COMPLETED_WORK_HISTORY_LIMIT).map(([id, v]) => [id, v.count, v.until])
-            });
+            this.saveCompleted(agentId, scope, key, completedWorkOf(receipts, delivered, retries));
           } else {
             this.lastFailure.set(agentId, { exit: res.exit, error: res.error ?? '', at: (this.deps.now ?? Date.now)() });
             if (pick.taskIds[0]) this.lastError.set(`${agentId}\0${pick.taskIds[0]}`, res.error ?? '');

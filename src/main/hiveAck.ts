@@ -1,3 +1,6 @@
+/** Process claim (test/process-claims.test.cjs): how an agent files its mail. */
+export const ACK_CLAIM = 'File routine mail with `hive-ack <id>...`; action-required notices need `hive-ack <id> --action "action or tracked recovery"`.';
+
 /**
  * `<hive>/bin/runtime/hive-ack <id>...`: files handled inbox messages into inbox/.done in
  * one call. Camp's agent guard refuses a delete under `$AGENT_DIR/inbox`, so without this

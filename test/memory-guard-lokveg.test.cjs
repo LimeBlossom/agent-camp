@@ -10,15 +10,18 @@ const { memoryInPlaceEditDeny, memoryCommandRefusal, MEMORY_EDIT_DENY } = loadTs
 const denied = (c) => assert.ok(memoryInPlaceEditDeny(c), 'should be denied: ' + JSON.stringify(c));
 const allowed = (c) => assert.equal(memoryInPlaceEditDeny(c), null, 'should be allowed: ' + JSON.stringify(c) + ' (' + memoryCommandRefusal(c) + ')');
 
-test('heredocs with any delimiter quoting are denied, with a substitution in the body or not', () => {
+test('a quoted heredoc is data for cat: only the command that prints it is judged (card 672)', () => {
   for (const c of [
     'cat <<\\EOF\n$(sed -i 1d memory.md)\nEOF',
-    'cat <<E\\OF\n$(sed -i 1d memory.md)\nEOF',
     'cat <<-\\EOF\n\t$(sed -i 1d memory.md)\n\tEOF',
-    'cat << \\EOF\n$(sed -i 1d memory.md)\nEOF',
+    "cat <<'EOF'\nonly mentions memory.md\nEOF"
+  ]) allowed(c);
+});
+
+test('a substitution in an unquoted heredoc body runs, so it is judged', () => {
+  for (const c of [
     'cat <<EOF\n$(\nsed -i s/a/b/ memory.md\n)\nEOF',
     'cat <<EOF\n`\nsed -i s/a/b/ memory.md\n`\nEOF',
-    "cat <<'EOF'\nonly mentions memory.md\nEOF",
     'cat <<< "x" >> memory.md'
   ]) denied(c);
 });
@@ -176,7 +179,7 @@ test('round 4: allowlisted options still pass', () => {
 });
 
 test('the deny message names the Edit tool and hive-archive', () => {
-  assert.equal(memoryInPlaceEditDeny('sed -i 1d memory.md'), MEMORY_EDIT_DENY);
+  assert.ok(memoryInPlaceEditDeny('sed -i 1d memory.md').startsWith(MEMORY_EDIT_DENY));
   assert.match(MEMORY_EDIT_DENY, /Edit/);
   assert.match(MEMORY_EDIT_DENY, /hive-archive --move/);
 });

@@ -16,6 +16,12 @@ export function asksForWork(act: unknown, rework?: unknown): boolean {
   return typeof act === 'string' && WORK_ACTS.includes(act) && !rework;
 }
 
+/** Process claim (test/process-claims.test.cjs). Prompts and docs interpolate it. */
+export const WORK_AS_CARD_CLAIM = 'Work reaches a worker only as a card, so request, query and propose go to boss.';
+
+/** Process claim (test/work-only-as-cards-2478.test.cjs): the acts asksForWork lets through. The refusal states it too. */
+export const SEND_ACTS_CLAIM = 'send carries only inform, agree, refuse or done to a worker';
+
 export function workMailRefusal(to: string): string {
-  return `work reaches ${to} only as a card: create_card or patch_card (a send-back is patch_card rework); send carries only inform, agree, refuse or done to a worker`;
+  return `work reaches ${to} only as a card: create_card or patch_card (a send-back is patch_card rework); ${SEND_ACTS_CLAIM}`;
 }

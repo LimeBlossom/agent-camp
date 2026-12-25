@@ -68,7 +68,7 @@ function harness(provider, confirmAt, { stale = false, foreignAt = 0 } = {}) {
     writeChains: new Map(),
     waitForTerminalReady: async () => {},
     ptyPayload,
-    window: { cth: { writePty: async (...args) => write(...args) } },
+    window: { cth: { submitPty: async (...args) => write(...args), installSettled: async () => null } },
     useStore: { getState: () => ({ agents: [{ id: agentId, ptyId, provider }] }) }
   }).submitToPty;
   const wakeSender = functions(main, ['nudgeWorker'], {
@@ -141,7 +141,7 @@ for (const route of ['renderer', 'watchdog']) {
 // it already starts a turn and must not acquire a second typed START prompt.
 test('startup Boss orientation and worker seed use the serialized renderer sender', () => {
   // The order (seed, then kickoff, else the orientation unless on argv) is bossBootPrompts' (test/restart-boot-resume.test.cjs).
-  assert.match(renderer, /bossBootPrompts\(\{ resumed: resumedGod, kickoff: res\.kickoff, seedPrompt: res\.seedPrompt, startDelivered: res\.startDelivered/);
+  assert.match(renderer, /bossBootPrompts\(\{ resumed: resumedGod, kickoff: started\.kickoff, seedPrompt: started\.seedPrompt, startDelivered: started\.startDelivered/);
   assert.match(renderer, /for \(const prompt of prompts\) \{[\s\S]*?await submitToPty\(GOD_PTY, prompt, godProvider\)/);
   assert.match(renderer, /submitToPty\(\s*ptyId,\s*seed,\s*inferAgentProvider\(live\.command, live\.provider\)/);
 });

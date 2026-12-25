@@ -33,7 +33,8 @@ function cards() {
     { id: 'open-ask', title: 'Waiting on Lime', project: 'WWR', status: 'todo', humanQA: [{ q: 'Ship it?', askedAt: '2026-12-19T00:00:00.000Z' }] },
     { id: 'pool-card', title: 'In the pool', project: 'WWR', status: 'todo', assignment: 'pool' },
     { id: 'ruling', title: 'A ruling', project: 'Rulings', status: 'todo', assignee: BOSS },
-    { id: 'closed', title: 'Closed already', project: 'WWR', status: 'done', result: 'earlier' }
+    { id: 'closed', title: 'Closed already', project: 'WWR', status: 'done', result: 'earlier' },
+    { id: 'former-branch', title: 'Taken over from a worker', project: 'WWR', status: 'todo', assignee: BOSS, priorBranches: ['bulbasaur/former-branch'] }
   ];
 }
 
@@ -170,6 +171,7 @@ test('an approved report on a card the hive holds goes to the Boss with the reas
     ['worker-todo', /charmander-mv1d931e holds the card/],
     ['worker-doing', /the card is doing/],
     ['has-branch', /branch/],
+    ['former-branch', /the card has a branch/],
     ['in-review', /in review/],
     ['open-ask', /open ASK ME/],
     ['pool-card', /worker pool/]
@@ -273,6 +275,8 @@ test('reviewReason is empty only for an approved, idle, branchless todo card', (
   assert.match(reviewReason(cards()[0], '', isBoss), /no approval/);
   assert.match(reviewReason({ ...cards()[0], status: 'blocked' }, APPROVAL, isBoss), /blocked/);
   assert.match(reviewReason(cards()[8], APPROVAL, isBoss), /Rulings/);
+  assert.match(reviewReason({ ...cards()[0], priorBranches: ['bulbasaur/x'] }, APPROVAL, isBoss), /has a branch/);
+  assert.equal(reviewReason({ ...cards()[0], priorBranches: [] }, APPROVAL, isBoss), '');
 });
 
 test('the Boss mails carry the card, the source, the report and Lime\'s words', () => {

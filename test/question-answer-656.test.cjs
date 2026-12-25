@@ -2,20 +2,16 @@
 
 require('../test-support/fixture-identity.cjs');
 
-const test = require('node:test');
 const assert = require('node:assert/strict');
-const http = require('node:http');
-const os = require('node:os');
 const path = require('node:path');
-const { EventEmitter } = require('node:events');
 const loadTs = require('../test-support/load-ts.cjs');
-const { makeRepos, floor, git, Q } = require('../test-support/approved-merge-fixture.cjs');
+const { phoneAnswer } = require('../test-support/phone-answer.cjs');
+const { test, makeRepos, floor, git, Q } = require('../test-support/approved-merge-fixture.cjs');
 
 const { classifyApproveAnswer } = loadTs('src/main/approvedMerge.ts');
 const { answerAsk } = loadTs('src/shared/answerAsk.ts');
 const { hasOpenAsk } = loadTs('src/shared/openAsk.ts');
 const { writeAskAnswer, applyAskAnswers } = loadTs('src/main/askRelay.ts');
-const { startPhoneServer } = loadTs('src/main/phone.ts');
 
 const QUESTION = 'What other considerations were decided against?';
 const ASKED_AT = '2026-11-12T00:00:00Z';
@@ -38,38 +34,6 @@ async function desk(f, text, q = Q) {
     patchTask: async (id, patch) => ({ ok: f.hive.patchTask(id, patch) }),
     humanAnswer: async (id, qq, a) => { f.routed = f.hive.routeHumanAnswer(id, qq, a); return f.routed; },
   }, card, open, text);
-}
-
-/** The phone intake: POST /api/answer on a phone server whose deps are the floor's ledger and router. */
-function phoneAnswer(f, body) {
-  let handler;
-  const deps = {
-    token: () => 'tok',
-    state: () => ({ agents: [] }),
-    tasks: () => f.hive.tasks(),
-    patchTask: (id, patch) => f.hive.patchTask(id, patch),
-    sendToGod: () => { throw new Error('routeAnswer is wired'); },
-    routeAnswer: (id, q, a) => { f.hive.routeHumanAnswer(id, q, a); },
-    enqueue: () => true,
-    roots: () => [],
-  };
-  const originalCreate = http.createServer, originalInterfaces = os.networkInterfaces;
-  try {
-    os.networkInterfaces = () => ({ tailscale0: [{ family: 'IPv4', address: '100.64.0.1', internal: false }] });
-    http.createServer = (cb) => { handler = cb; return { on() {}, listen() {} }; };
-    assert.ok(startPhoneServer(deps));
-  } finally {
-    http.createServer = originalCreate;
-    os.networkInterfaces = originalInterfaces;
-  }
-  return new Promise((resolve, reject) => {
-    const req = new EventEmitter();
-    Object.assign(req, { url: '/api/answer', method: 'POST', headers: { authorization: 'Bearer tok' } });
-    req.destroy = () => reject(new Error('request destroyed'));
-    handler(req, { writeHead() {}, setHeader() {}, end(raw) { try { resolve(JSON.parse(raw)); } catch (e) { reject(e); } } });
-    req.emit('data', Buffer.from(JSON.stringify(body)));
-    req.emit('end');
-  });
 }
 
 /** The ask_lime relay intake: a queued answer file applied by applyAskAnswers on the floor's hive. */
@@ -126,7 +90,7 @@ for (const [shape, { q, opts }] of Object.entries(SHAPES)) {
 test('a question from the phone leaves the merge ask open and mails the Boss once', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos);
-  assert.deepEqual(await phoneAnswer(f, { taskId: 'c', q: Q, text: QUESTION }), { ok: true });
+  assert.deepEqual(await phoneAnswer(f.hive, { taskId: 'c', q: Q, text: QUESTION }), { ok: true });
   await f.idle();
   assertQuestionHeld(f, Q, 1);
 });

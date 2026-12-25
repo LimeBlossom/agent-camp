@@ -26,12 +26,16 @@ LOG_BLOCK_BYTES = 64 * 1024
 STDERR_TAIL_BYTES = 2000
 BUILD_NAME = re.compile(r"PokeCamp-([a-f0-9]{40})\.AppImage")
 UI_SLICE = "camp-ui.slice"
+AGENT_SLICE = "agents.slice"
+AGENT_ENV = ("AGENT_ID", "HIVE_ROOT", "AGENT_DIR")
+SCOPE_PROBE_TIMEOUT_SEC = 10
 CRASH_LIMIT = 3
 CRASH_WINDOW_SEC = 30 * 60
 CRASH_PROBE_TIMEOUT_SEC = 30
 TOKEN_FORMAT = re.compile(r"[a-f0-9]{32}")
-CAMP_EXE_NAMES = {"munder-difflin", "poke-camp"}
+CAMP_EXE_NAMES = {"camp", "munder-difflin", "poke-camp"}
 PROC = Path("/proc")
+SELF = Path(__file__).resolve()
 # Chromium zeroes environ, so APPIMAGE is unreadable; the image is found via mounts and the runtime fd.
 DELETED = " (deleted)"
 
@@ -172,7 +176,7 @@ def stop_camp(request_path, pid, pgid, token, log):
             return
         cap = drain_cap_sec(log, token)
         if cap is not None:
-            print(f"Camp is waiting for its batch gate (up to {cap / 60:.0f} min)", flush=True)
+            say(f"Camp is waiting for its batch gate (up to {cap / 60:.0f} min)")
             if wait_until(gone, cap + DRAIN_GRACE_SEC):
                 return
         try:
@@ -248,7 +252,7 @@ def await_start(log, lock, stderr, child, token, sha):
         return child_exited or ready(remaining)
 
     if wait_until(done, CAMP_READY_TIMEOUT_SEC) and not child_exited:
-        print(f"up on build {sha}")
+        say(f"up on build {sha}")
         return
     with stderr.open("rb") as file:
         file.seek(max(0, file.seek(0, os.SEEK_END) - STDERR_TAIL_BYTES))
@@ -261,7 +265,44 @@ def await_start(log, lock, stderr, child, token, sha):
                        f"{tail or '(empty)'}\nlast main-stall: {json.dumps(stall) if stall else '(none found)'}")
 
 
-def launch(launcher, repo, token, stderr):
+def say(text):
+    """Print for whoever started this; the agent that did can be gone by now, and a restart must not stop on that."""
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass
+
+
+def scope_error():
+    """Why systemd-run cannot make a scope in the UI slice here, or None when it can."""
+    try:
+        probe = subprocess.run(["systemd-run", "--user", "--scope", f"--slice={UI_SLICE}", "-q", "--", sys.executable, "-c", ""],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=SCOPE_PROBE_TIMEOUT_SEC, check=False)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return str(error)
+    return None if probe.returncode == 0 else probe.stderr.strip() or f"systemd-run exited {probe.returncode}"
+
+
+def leave_agent(argv):
+    """An agent's session ends with Camp, so a restart run from one starts itself again outside it and waits.
+    Returns that second start's exit code, or None when this is not an agent's shell and the restart runs here."""
+    if "AGENT_ID" not in os.environ:
+        return None
+    env = {key: value for key, value in os.environ.items() if key not in AGENT_ENV}
+    command = [sys.executable, str(SELF), *argv]
+    scope = Path((PROC / "self" / "cgroup").read_text().strip().rsplit("::", 1)[-1])
+    if AGENT_SLICE in scope.parts:
+        error = scope_error()
+        if error is None:
+            command = ["systemd-run", "--user", "--scope", f"--slice={UI_SLICE}", "-q", "--", *command]
+        elif scope.name.startswith("camp-agent-"):
+            print(f"camp-restart: this session ends with Camp and cannot be left, so Camp was not asked to quit: {error}",
+                  file=sys.stderr)
+            return 1
+    return subprocess.run(command, env=env, start_new_session=True, check=False).returncode
+
+
+def launch(launcher, repo, token, stderr, scoped=None):
     env = dict(os.environ, CAMP_REPO_PATH=str(repo))
     mount = env.get("APPDIR")
     for key in ("APPIMAGE", "APPDIR", "ARGV0", "OWD", "ELECTRON_RUN_AS_NODE"):
@@ -277,8 +318,11 @@ def launch(launcher, repo, token, stderr):
     Path(env["TMPDIR"]).mkdir(parents=True, exist_ok=True)
     # A scope execs the command in place, so the child pid stays the leader of the isolated group.
     # OOMPolicy: the default (stop) ends all of Camp when the kernel kills any one of its children.
-    return subprocess.Popen(["systemd-run", "--user", "--scope", f"--slice={UI_SLICE}", "-q",
-                             "--property=OOMPolicy=continue", launcher, f"--camp-external-restart={token}"], env=env, cwd=Path.home(),
+    # Without a systemd that works Camp starts directly: a Camp outside its slice beats no Camp.
+    if scoped is None:
+        scoped = scope_error() is None
+    prefix = ["systemd-run", "--user", "--scope", f"--slice={UI_SLICE}", "-q", "--property=OOMPolicy=continue"] if scoped else []
+    return subprocess.Popen([*prefix, launcher, f"--camp-external-restart={token}"], env=env, cwd=Path.home(),
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=stderr,
                             start_new_session=True)
 
@@ -321,12 +365,13 @@ def restart(install, profile, repo, crashed=None):
             pass
         if crashed:
             request_quit(request_path, crashed, token)  # the replacement parks the floor, as after a forced stop
+    scoped = scope_error() is None  # asked while the old Camp still runs
     with tempfile.NamedTemporaryFile(dir=install, prefix="camp-restart-stderr-", suffix=".log", delete=False) as stderr:
         if old:
             stop_camp(request_path, *old, token, log)
         if running_camp(lock, builds):
             raise RuntimeError("Another Camp instance acquired the lock during shutdown")
-        child = launch(launcher, repo, token, stderr)
+        child = launch(launcher, repo, token, stderr, scoped)
     await_start(log, lock, Path(stderr.name), child, token, sha)
 
 
@@ -359,7 +404,7 @@ def take_crash_slot(path, now):
 def notify(subject, body, urgency):
     print(f"{subject}: {body}", flush=True)
     try:
-        subprocess.run(["notify-send", f"--urgency={urgency}", "--app-name=Poke Camp", subject, body],
+        subprocess.run(["notify-send", f"--urgency={urgency}", "--app-name=Camp", subject, body],
                        capture_output=True, timeout=CRASH_PROBE_TIMEOUT_SEC, check=False)
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"camp-restart: notify-send: {error}", flush=True)
@@ -416,7 +461,7 @@ def after_crash(pid, offset, install, profile, repo):
             if owner and owner != pid and process_info(owner):
                 return 0
             if not take_crash_slot(install / "crash-restarts.json", time.time()):
-                subject = "Poke Camp crashed and stayed down"
+                subject = "Camp crashed and stayed down"
                 body = (f"It was restarted {CRASH_LIMIT} times in {CRASH_WINDOW_SEC // 60} minutes, so it was not "
                         f"started again. Start it with munder-difflin. Last failed start: {failure or 'none'}")
                 notify(subject, body, "critical")
@@ -428,7 +473,7 @@ def after_crash(pid, offset, install, profile, repo):
                 failure = error
                 print(f"camp-restart: restart after a crash: {error}", flush=True)
                 continue
-        notify("Poke Camp crashed and was restarted",
+        notify("Camp crashed and was restarted",
                f"Camp main pid {pid} ended with no camp-quit row in log.jsonl. "
                "Look at coredumpctl and the journal for that pid.",
                "normal")
@@ -442,7 +487,9 @@ def main():
         return 2
     home = Path.home()
     install = home / ".local" / "share" / "pokecamp"
-    profile = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / "munder-difflin"
+    config = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config"))
+    legacy = config / "munder-difflin"  # src/main/appIdentity.ts: an install under the old name keeps its folder
+    profile = legacy if legacy.is_dir() else config / "Camp"
     repo = Path(__file__).resolve().parent.parent
     if guard:
         global PROBE_TIMEOUT_SEC
@@ -450,6 +497,9 @@ def main():
         os.closerange(3, os.sysconf("SC_OPEN_MAX"))  # Electron leaks fds on the AppImage mount
         return after_crash(int(sys.argv[2]), int(sys.argv[3]), install, profile, repo)
     try:
+        left = leave_agent(sys.argv[1:])
+        if left is not None:
+            return left
         with (install / ".external-restart.lock").open("a") as recovery_lock:
             fcntl.flock(recovery_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with (install / ".build.lock").open("a") as build_lock:

@@ -4,7 +4,7 @@
 // pack and serves its files; the renderer turns it into a ThemeConfig.
 
 export const THEME_PACK_FORMAT = 1;
-export const DEFAULT_APP_TITLE = 'Munder Difflin';
+export const DEFAULT_APP_TITLE = 'Camp';
 
 /** Themes compiled into the app. A pack may not take one of these ids. */
 export const BUILT_IN_THEME_IDS = ['office', 'friends', 'brooklyn99', 'siliconvalley', 'got', 'hogwarts'] as const;

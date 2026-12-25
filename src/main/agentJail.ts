@@ -330,11 +330,18 @@ function gitMetaOf(trees: string[]): { paths: string[]; error?: string } {
  *  (a mount point cannot be renamed or removed, so the worker cannot move the pinned folder aside). When the base sits
  *  directly in refs/heads, that whole folder is read-only and only the worker's own branch folder (`own`, the agent
  *  name) is bound writable inside it. Known limit: that grant is the whole `refs/heads/<name>` folder, so the worker can also create or move sibling branches under its own name (and the whole prefix of any branch checked out in the worker's scratch, e.g. tepig/ for a card it inherited; never the base, never a prefix not checked out there). A per-branch bind cannot work: git renames `<branch>.lock` over the ref inside the folder. A base held only in packed-refs is written loose first (same sha), since a
- *  loose ref outranks packed-refs. A repo with no such branch is skipped. Each pinned folder gets a dot-file sentinel
- *  (git skips dot entries when it reads loose refs): git outside removes a ref folder once it is empty (pack-refs --prune,
- *  gc, branch -D), and removing a folder detaches the mounts on it in every namespace, so the sentinel keeps it non-empty. */
-/** Name of the file that keeps a pinned base-ref folder non-empty (see baseRefPinsOf). */
+ *  loose ref outranks packed-refs. A repo with no such branch is skipped. */
+/** Name of the file that keeps a bound ref folder non-empty (see keptRefDir). */
 export const JAIL_PIN_SENTINEL = '.jail-pin';
+
+/** A ref folder the jail binds, pinned or granted: made if missing and given a dot-file sentinel (git skips dot entries
+ *  when it reads loose refs). Git outside removes a ref folder once it is empty (pack-refs --prune, gc, branch -D), which
+ *  detaches the mounts on it in every namespace. Returns the real path, or null when there is no such folder. */
+function keptRefDir(dir: string): string | null {
+  // 'wx': a worker can write its own branch folder, so a symlink left in the sentinel's place is never written through.
+  try { mkdirSync(dir, { recursive: true }); writeFileSync(join(dir, JAIL_PIN_SENTINEL), '', { flag: 'wx' }); } catch { /* sentinel already there, or no folder: judged by real() */ }
+  return real(dir);
+}
 
 /** First ref folder of each branch checked out in a linked worktree of gitDir that sits inside the scratch.
  *  A card keeps its branch when it changes hands, so the holder may be on another agent's prefix (card 1465). */
@@ -399,7 +406,7 @@ function baseRefPinsOf(bases: Array<{ repo: string; base: string }>, ownDir: str
         if (!existsSync(ref)) continue;
       }
     }
-    const holder = real(dirname(ref));
+    const holder = keptRefDir(dirname(ref));
     if (!holder) continue;
     const heads = join(gitDir, 'refs', 'heads');
     for (let d = join(gitDir, 'refs'), parts = ['heads', ...base.split('/').slice(0, -1)]; parts.length; d = join(d, parts.shift() as string)) {
@@ -409,14 +416,11 @@ function baseRefPinsOf(bases: Array<{ repo: string; base: string }>, ownDir: str
     const above = pins.filter((d) => d !== holder);
     pins.length = 0;
     pins.push(...above);
-    try { if (!existsSync(join(holder, JAIL_PIN_SENTINEL))) writeFileSync(join(holder, JAIL_PIN_SENTINEL), ''); } catch { /* the pin still holds until git empties the folder */ }
     if (!refs.includes(holder)) refs.push(holder);
     if (holder === heads) {
       const dirs = [ownDir, ...scratchBranchDirs(gitDir, scratch)].filter((d) => d && !/[\/]/.test(d) && d !== '.' && d !== '..');
       for (const d of dirs) {
-        const mine = join(heads, d);
-        try { mkdirSync(mine, { recursive: true }); } catch { /* skipped below */ }
-        const r = real(mine);
+        const r = keptRefDir(join(heads, d));
         if (r && !own.includes(r)) own.push(r);
       }
     }

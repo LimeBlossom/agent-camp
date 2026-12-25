@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { CAMP_TEMP_PREFIX, isOrphan, parseCampTempName, processCwds } from './campTempDir';
 import { shortFileRootPid } from './suiteTmp';
-import { removeCleanWorktree, spawnGit, type GitRun } from './worktreeRemove';
+import { removeArchivedWorktree, removeCleanWorktree, spawnGit, type GitRun } from './worktreeRemove';
 
 /** mkdtemp prefixes of the folders made before campTempDir put an owner in each name. */
 export const LEGACY_TMP_PREFIXES = [
@@ -100,8 +100,8 @@ export function sweepTmpWorktrees(o: TmpSweepOptions): TmpSweepReport {
           if (h.status === 0 && h.stdout.trim()) head = h.stdout.trim();
           let gone = removeCleanWorktree(repo, tree, run);
           if (!gone.ok) {
-            const forced = run(repo, ['worktree', 'remove', '--force', tree]);
-            gone = forced.status === 0 ? { ok: true } : { ok: false, error: (forced.stderr || forced.stdout).trim() || gone.error };
+            const forced = removeArchivedWorktree(repo, tree, run);
+            gone = forced.ok ? forced : { ok: false, error: forced.error || gone.error };
           }
           run(repo, ['worktree', 'prune']);
           if (!gone.ok && existsSync(tree)) { report.failed.push({ path: tree, error: gone.error }); continue; }

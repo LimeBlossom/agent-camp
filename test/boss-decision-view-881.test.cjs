@@ -24,7 +24,7 @@ const ledger = [
   card('held', 'todo', { bossTriage: { at: '2026-12-14T00:00:00Z', reason: 'needs a ruling' } }),
   card('stuck-no-wait', 'blocked'),
   card('dirty-dead', 'todo', { dirtyWorktreeWait: { holder: 'gone-1', path: '/wt/x', since: '2026-12-14T00:00:00Z', deadHolder: true } }),
-  card('dirty-live', 'todo', { dirtyWorktreeWait: { holder: 'bulba', path: '/wt/y', since: '2026-12-14T00:00:00Z' } }),
+  card('dirty-live', 'todo', { dirtyWorktreeWait: { holder: 'squirt', path: '/wt/y', since: '2026-12-14T00:00:00Z' } }),
   card('finished', 'done')
 ];
 

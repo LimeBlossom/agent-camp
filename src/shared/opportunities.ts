@@ -217,16 +217,22 @@ function changeStep(state: OpportunityState, opp: Opportunity, c: StepChange, ct
   }
   if (c.cardId !== undefined && cardId !== (step.cardId ?? '')) {
     if (cardId && !ctx.cards.some((t) => isRaw(t) && t.id === cardId)) refuse(`unknown card: ${cardId}`);
+    // The tick belonged to the old card.
+    if (cardId && step.cardId) delete step.doneAt;
     if (cardId) step.cardId = cardId; else delete step.cardId;
   }
+  let unlinked = '';
   if (c.done !== undefined) {
     if (step.cardId && !step.doneAt) refuse(`step "${step.title}" is done when its card ${step.cardId} closes`);
     if (c.done) step.doneAt ??= ctx.now.toISOString(); else delete step.doneAt;
+    // A closed card would tick it again, so unticking says that card did not do the step.
+    const card = !c.done && step.cardId ? cardOf(step.cardId, ctx.cards) : undefined;
+    if (!c.done && step.cardId && (!card || card.status === 'done')) { unlinked = step.cardId; delete step.cardId; }
   }
   const said: string[] = [];
   if (!known) state.steps.push(step);
   if (!opp.steps.includes(step.id)) { opp.steps.push(step.id); said.push(`step added: ${step.title}`); }
-  else if (before !== JSON.stringify(step)) said.push(c.done === undefined ? `step changed: ${step.title}` : `step ${c.done ? 'done' : 'undone'}: ${step.title}`);
+  else if (before !== JSON.stringify(step)) said.push(c.done === undefined ? `step changed: ${step.title}` : `step ${c.done ? 'done' : 'undone'}: ${step.title}${unlinked ? ` (unlinked ${unlinked})` : ''}`);
   return said;
 }
 
@@ -270,6 +276,8 @@ export interface StepView {
   due: string;
   daysLeft: number;
   done: boolean;
+  /** Whose step it is. */
+  owner: StepOwner;
   /** Who can move it now: a Camp card with an open question to the human is the human's. */
   holder: StepOwner;
   cardId?: string;
@@ -318,7 +326,7 @@ function stepView(step: OpportunityStep, opp: Opportunity, state: OpportunitySta
     : daysLeft <= STEP_SOON_DAYS ? 'dueSoon'
     : undefined;
   const sharedWith = state.opportunities.filter((o) => o.id !== opp.id && !o.outcome && o.closes >= today && o.steps.includes(step.id)).map((o) => o.title);
-  return { id: step.id, title: step.title, due, daysLeft, done, holder, ...(step.cardId ? { cardId: str(card?.id) || step.cardId } : {}), ...(problem ? { problem } : {}), sharedWith };
+  return { id: step.id, title: step.title, due, daysLeft, done, owner: step.owner, holder, ...(step.cardId ? { cardId: str(card?.id) || step.cardId } : {}), ...(problem ? { problem } : {}), sharedWith };
 }
 
 function opportunityView(opp: Opportunity, state: OpportunityState, cards: readonly unknown[], today: string): OpportunityView {

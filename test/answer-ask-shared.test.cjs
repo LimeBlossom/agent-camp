@@ -54,7 +54,8 @@ test('an empty answer does nothing', async () => {
 test('both surfaces use the shared path and the card no longer says to use the ASK ME tab', () => {
   const src = (f) => fs.readFileSync(path.join(__dirname, '..', 'src/renderer/src/components', f), 'utf8');
   assert.match(src('AskMeTab.tsx'), /OpenAskAnswer/);
-  assert.match(src('OpenAskAnswer.tsx'), /answerAsk\(/);
+  assert.match(src('OpenAskAnswer.tsx'), /window\.cth\.hiveAnswerAsk\(/);
+  assert.match(fs.readFileSync(path.join(__dirname, '..', 'src/main/answerAskIpc.ts'), 'utf8'), /await answerAsk\(/, 'the handler records through the shared path');
   assert.match(src('TasksKanban.tsx'), /OpenAskAnswer/);
   assert.doesNotMatch(src('TasksKanban.tsx'), /kanban\.awaitingAnswer/);
   const en = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'src/renderer/src/i18n/locales/en.json'), 'utf8'));

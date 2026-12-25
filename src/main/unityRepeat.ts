@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import type { MachineLoad } from './unityLoad';
 import { UNITY_OOM_REASON } from './unityMemory';
+import { isStartupHang } from './unityStartupHang';
 
 export const UNITY_REPEAT_FAILURE_LIMIT_DEFAULT = 2;
 /** 1-minute load per core from which a failure is blamed on the machine. The 12-23 failing windows ran at 6.4 to 7.6. */
@@ -42,6 +43,8 @@ export function outcomeOf(r: FinishedRun): 'pass' | FailureKind | null {
   if (r.ok) return 'pass';
   if (r.environment) return null;
   const reason = r.reason ?? '';
+  // A hang at editor startup happens before any of the request's code, so it says nothing about the request.
+  if (isStartupHang(reason)) return null;
   if (/^(timed out|stalled|hung after work)/.test(reason)) return 'hang';
   // The kernel can kill a child process and leave Unity to exit with a plain code 1.
   if (reason.startsWith(UNITY_OOM_REASON) || /earlyoom/i.test(reason)) return null;

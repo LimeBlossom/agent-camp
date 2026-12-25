@@ -17,7 +17,7 @@ function hiveFor(repo) {
     lastMergeFlowStarted: false,
     presetFfResult: { result: { kind: 'passed', ok: true, repo, branch: 'b1', head: CAND, target: 'master', cardId: 'c1' } },
     mergeReviewer: {}, preMergeInFlight: new Set(), preMergeCloseRequested: new Set(),
-    campSuiteJobBoundMs: 60000, ledgerBatch: null,
+    campSuiteJobBoundMs: 60000, gateHeldMs: () => 0, ledgerBatch: null,
     registry: () => ({ godId: 'god', agents: { w: { name: 'w' } } }),
     openLedgerBatch() {}, ffDeps: () => ({ repos: { GT: '/gt', Camp: '/camp' } }), wakeCardsForDone: () => [], writtenAtOf: () => 0,
     recordResolvedCampBranch() {}, appendLog() {}, patchTask() {}, recordAutoMergeSuccess() {}, settleReviewedLanding() {},

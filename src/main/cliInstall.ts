@@ -70,8 +70,18 @@ export function buildMissingCliScript(
   const label = info.label;
   const docs = info.docsUrl;
   const rule = '------------------------------------------------------------';
+  // Nothing is installed until a person types y here: Camp starts agents by itself
+  // (at boot, in test and screenshot runs), and none of those may install software.
+  const declined = 'Nothing was installed. Restart the agent to be asked again.';
 
   if (platform === 'win32') {
+    // findstr compares the whole `__go=y` line: no quotes or delayed expansion needed.
+    const confirm = [
+      'set __go=',
+      'set /p __go=  Type y and press Enter to install: ',
+      `set __go | findstr /i /x /c:__go=y >nul || (echo   ${declined} & exit /b 1)`,
+      'echo.'
+    ];
     // ONE cmd.exe line: `&` chains steps, `^&` prints a literal ampersand, and the
     // script carries NO double-quotes (it is wrapped verbatim in `/d /s /c "..."`).
     // We avoid `if errorlevel` branching (untestable here) — a combined success/
@@ -83,6 +93,7 @@ export function buildMissingCliScript(
         `echo   installer cannot run yet. Installing Node ${nodeInstaller.version} ^(+ npm^) first,`,
         'echo   straight from nodejs.org, checksum-verified.',
         'echo.',
+        ...confirm,
         ...nodeSteps,
         'echo.'
       );
@@ -97,6 +108,7 @@ export function buildMissingCliScript(
         `echo     ${cmd}`,
         `echo ${rule}`,
         'echo.',
+        ...(nodeSteps ? [] : confirm),
         cmd,
         'echo.',
         'echo   [done] If it succeeded, the agent launches automatically.',
@@ -124,6 +136,12 @@ export function buildMissingCliScript(
   // unix ($SHELL -lc <script>): one statement per line, single-quoted echo text so
   // no shell metacharacter expands. We avoid `!` so any shell with history
   // expansion never fires. npm is found via the interactive PATH spawn() injects.
+  const confirm = [
+    `printf '  Type y and press Enter to install: '`,
+    `read -r __go || __go=''`,
+    `case $__go in y|Y) ;; *) echo '  ${declined}'; exit 1 ;; esac`,
+    `echo ''`
+  ];
   const lines: string[] = [
     `echo ''`,
     `echo '${rule}'`,
@@ -139,6 +157,7 @@ export function buildMissingCliScript(
       `echo '  installer cannot run yet. Installing Node ${nodeInstaller.version} (+ npm) first,'`,
       `echo '  straight from nodejs.org, checksum-verified.'`,
       `echo ''`,
+      ...confirm,
       ...nodeSteps,
       `echo ''`
     );
@@ -160,6 +179,7 @@ export function buildMissingCliScript(
       `echo '    ${cmd}'`,
       `echo '${rule}'`,
       `echo ''`,
+      ...(nodeSteps ? [] : confirm),
       cmd,
       `__clirc=$?`,
       `echo ''`,

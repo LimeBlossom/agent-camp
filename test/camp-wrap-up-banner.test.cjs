@@ -16,11 +16,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const read = (p) => fs.readFileSync(path.join(__dirname, '..', p), 'utf8');
 const compile = (text) => ts.transpileModule(text, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } }).outputText;
 
-function shared() {
-  const module = { exports: {} };
-  new Function('module', 'exports', compile(read('src/shared/campWrapUp.ts')))(module, module.exports);
-  return module.exports;
-}
+const shared = () => loadTs('src/shared/campWrapUp.ts');
 
 const source = indexSource();
 const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
@@ -48,9 +44,9 @@ function signal() {
 
 function shutdownSetters() {
   const s = signal();
-  const fns = new Function('campWrapUp', 'restartPending', `let campShutdown;
+  const fns = new Function('campWrapUp', 'restartPending', 'campRestarts', `let campShutdown;
     ${compile(['setCampShutdown', 'cancelCampShutdown'].map((n) => named(n, stallAst)).join('\n'))}
-    return { setCampShutdown, cancelCampShutdown };`)(s.campWrapUp, untouchable);
+    return { setCampShutdown, cancelCampShutdown };`)(s.campWrapUp, untouchable, { cancel: () => false });
   return { ...s, ...fns };
 }
 
@@ -84,7 +80,7 @@ test('an install restart (tools/camp-restart) sets the banner for its drain and 
   let deps;
   load(['quitForExternalRestart'], {
     createQuitForExternalRestart: (d) => { deps = d; return () => {}; },
-    DRAIN_GATE_CAP_MS: 1, externalRestartQuitting: false, allowQuit: false,
+    externalRestartQuitting: false, allowQuit: false,
     setExternalRestartQuitting: () => {}, setAllowQuit: () => {}, quitWatchdog: {},
     hive: { holdGateDrain: () => {}, releaseGateDrain: () => {} },
     restartPending: untouchable, campWrapUp: s.campWrapUp
@@ -194,8 +190,23 @@ test('a shutdown wrap-up over an unfired shutdown reads as one banner that cance
   assert.doesNotMatch(html, /New work is held/);
 });
 
+test('the banner says work goes on until the tool phase of a restart or shutdown (card 914)', () => {
+  const banner = mountRestartBanner();
+  banner.signal.restart('gate');
+  assert.match(banner.html(), /Restart pending[\s\S]*merge test\. Work goes on\.[\s\S]*<button>Cancel restart<\/button>/);
+  banner.signal.restart('tools');
+  assert.match(banner.html(), /Agents are wrapping up/);
+  banner.signal.restart(undefined);
+  assert.equal(banner.html(), '');
+  banner.pending({ ...PENDING_SHUTDOWN, phase: 'gate' });
+  assert.match(banner.html(), /Shutdown pending[\s\S]*merge test\. Work goes on\./);
+  assert.doesNotMatch(banner.html(), /New work is held/);
+  banner.pending({ ...PENDING_SHUTDOWN, phase: 'tools' });
+  assert.match(banner.html(), /New work is held\./);
+});
+
 /** The production Cancel handler of a wrap-up, run against a wrap-up label and a pending state. */
-function cancelWrapUp(label, state) {
+function cancelWrapUp(label, state, { wrappingUp = true, cancelled = [], mails = [] } = {}) {
   let call;
   const find = (n) => {
     if (ts.isCallExpression(n) && n.arguments[0]?.text === 'app:cancelClosingTime') call = n;
@@ -206,7 +217,7 @@ function cancelWrapUp(label, state) {
   const cleared = [];
   new Function('closingTime', 'campShutdown', 'cancelCampShutdown', 'mailCampBoss', 'restartPending',
     compile(`(${call.arguments[1].getText(ast)})();`))(
-    { cancel: () => true }, label && { label }, () => {}, () => {},
+    { cancel: () => wrappingUp }, label && { label }, (by) => { cancelled.push(by); }, (subject) => { mails.push(subject); },
     { state: () => state, cancel: (_by, reason) => { cleared.push(reason); } });
   return cleared;
 }
@@ -215,6 +226,16 @@ test('cancelling a restart wrap-up keeps an unfired shutdown and its hold', () =
   assert.deepEqual(cancelWrapUp('restart', PENDING_SHUTDOWN), []);
   assert.deepEqual(cancelWrapUp('shutdown', PENDING_SHUTDOWN), ['wrap-up cancelled']);
   assert.deepEqual(cancelWrapUp('shutdown', { ...PENDING_SHUTDOWN, firedAt: 'x' }), ['wrap-up cancelled']);
+});
+
+test('the banner cancels a restart that has no wrap-up yet, and only a shutdown is mailed from here', () => {
+  const seen = { wrappingUp: false, cancelled: [], mails: [] };
+  assert.deepEqual(cancelWrapUp(undefined, null, seen), []);
+  assert.deepEqual(seen.cancelled, ['lime']);
+  cancelWrapUp('restart', null, { ...seen, wrappingUp: true });
+  assert.deepEqual(seen.mails, [], 'the restart mails its own cancel');
+  cancelWrapUp('shutdown', null, { ...seen, wrappingUp: true });
+  assert.deepEqual(seen.mails, ['Camp shutdown cancelled']);
 });
 
 test('the restart banner and Merge Only both draw at once', () => {

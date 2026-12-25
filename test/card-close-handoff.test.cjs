@@ -121,6 +121,7 @@ test('setCardPatchGate card-start-refused guarantees fresh-session close on idle
   const ctx = {
     hive: {
       setCardPatchGate: (fn) => { gate = fn; },
+      offerCards: (_id, cards) => ({ cards }),
       appendLog: (entry) => logs.push(entry)
     },
     todoNudgeFacts: facts,

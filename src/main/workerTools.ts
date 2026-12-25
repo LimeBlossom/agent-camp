@@ -5,16 +5,23 @@
  * outbox file is written. Workers never set a card done: finish_card sends the done to the Boss.
  */
 
+import { sessionFolderGone } from './sessionFolder';
 import * as fs from 'node:fs';
+import { FINISH_CARD_CLAIM } from './finishCardClaim';
 import { INTEGRATION_BRANCH } from './harnessFfMerge';
+import { branchExists, branchIntegratedIn, defaultGit, isAnotherWorkersBranch, landableBranch, typedMergeBranch } from './harnessFfMergeRepo';
+import { OWED_QUESTION_SHAPE, parseOwedQuestion } from '../shared/owedQuestion';
 import { stripAiCoAuthor } from './mergePreflight';
+import { mentionsCardId } from './doneCard';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { TESTS_READY_EVIDENCE_MAX_CHARS, TOKENS_SHAPE, tokensError } from '../shared/closeFields';
 import { WORKER_WAIT_FORMS, workerWaitShapeError } from '../shared/waitingOn';
-import { branchCarries } from './cardClone';
+import { heldPieceHint, mayPatchHeldPiece, type HeldPieceRecord } from '../shared/heldPiece';
+import { branchCarries, cardText, cloneFolder, namedCardBranches } from './cardClone';
 import { isReviewerRole, reviewReportError } from '../shared/reviewReport';
 import { cardSteps } from '../shared/cardSteps';
+import { ownParkedCard } from '../shared/settleHandoff';
 import { FRICTION_ACT } from './friction';
 import { judgeableFindingIds, reviewVerdictsRequest } from './reviewVerdicts';
 import { VAULT_PASS_ACT, vaultPassRequest } from './vaultPass';
@@ -23,7 +30,9 @@ import { keeperOf } from './vaultKeeper';
 import { projectEntry } from './projects';
 import { swapScreenshots } from './screenshotSwap';
 import { isMountLink } from './mountLinks';
+import { shellQuote } from './unityAssetMounts';
 import { noRepoCard } from './noRepoCard';
+import { claudeChangeShapeError } from './claudeProposal';
 import { awaitQueuedEdit, sendMsg, type McpToolDefinition, type McpToolResponse } from './campTools';
 
 /** The one address a worker's done goes to. */
@@ -33,26 +42,28 @@ const COMMIT_TITLE_MAX_CHARS = 70;
 const GIT_TIMEOUT_MS = 60_000;
 
 export const WORKER_PATCH_FIELDS = ['id', 'status', 'notesAppend', 'brief', 'briefAppend', 'result', 'escalate', 'stepDone', 'tokens', 'waitingOn', 'symptomCheck', 'cannotReproduce'] as const;
-/** A worker only ever moves its own card to doing; done is the Boss's. */
+/** A worker only ever moves its own card to doing (CLOSE_CLAIM in taskPatchGates.ts). */
 const WORKER_STATUSES = ['doing'];
 
 export const WORKER_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'finish_card',
-    description: 'Finish your card in one call: commits the named paths (and anything already staged), writes your brief, sends the done (with the tests-ready handoff when uncovered is given) to the Boss and files the card\'s inbox notices. Refuses, writing nothing, when the tree has dirty files outside paths and the staged set (the list comes back), or when brief or summary is empty. Returns one line: what landed, or the first thing that failed. Never pushes: Camp merges and pushes. tokens (Token cost) ride on the done when your diff adds or removes session starts, wakes, mails or nudges.',
+    description: `Finish your card in one call: ${FINISH_CARD_CLAIM}. Already staged files are committed too. Refuses, writing nothing, on dirty files outside paths and the staged set, or an empty brief or summary. Never pushes: Camp merges and pushes. tokens (Token cost) ride on the done when your diff adds or removes session starts, wakes, mails or nudges.`,
     inputSchema: {
       type: 'object',
       properties: {
         cardId: { type: 'string', description: 'Your card id' },
         brief: { type: 'string', description: 'Handoff brief: what was done, where, how it was checked' },
-        summary: { type: 'string', description: 'One-line outcome; the commit message when commitMessage is not given, and the done subject' },
+        summary: { type: 'string', description: 'One-line outcome: the done subject and default commit message' },
         paths: { type: 'array', items: { type: 'string' }, description: 'Repo-relative files to stage and commit; omit when everything is already staged or committed' },
-        commitMessage: { type: 'string', description: `Commit message: a title of at most ${COMMIT_TITLE_MAX_CHARS} characters, a blank line, then 5-7 one-line bullets (default: summary, refused when its first line is longer)` },
+        claudeChange: { type: 'object', description: 'A ~/.claude change: {dir: your own clone of it in your scratch folder, base: the full SHA you cloned, paths: files relative to ~/.claude, [] to withdraw}. Camp applies it after the review accepts' },
+        commitMessage: { type: 'string', description: `Commit message: a title of at most ${COMMIT_TITLE_MAX_CHARS} characters, a blank line, then 5-7 one-line bullets (default: summary)` },
         uncovered: { type: 'array', description: 'Tests-only handoff: one entry per original step the tests do not cover ([] when every step has a test)', items: { type: 'object', properties: { step: { type: 'number' }, why: { type: 'string' } }, required: ['step', 'why'] } },
-        testsHead: { type: 'string', description: 'Tests-only handoff, sent with uncovered: the commit that holds your failing tests, when your worktree is already past it (the fix is committed on top). Must be that commit or an ancestor of your head; the base check runs there. Default: the newest commit whose whole diff from the base touches only test/ paths, else your worktree head.' },
+        testsHead: { type: 'string', description: 'Tests-only handoff, sent with uncovered: the commit that holds your failing tests, when the fix is already committed on top. The base check runs there. Default: the newest commit whose whole diff from the base touches only test/ paths, else your worktree head.' },
         evidence: { type: 'string', description: `Tests-only handoff, sent with uncovered: the pasted run of these tests against the old code (failing, or hung and killed), or with your fix reverted, as text; at most ${TESTS_READY_EVIDENCE_MAX_CHARS} characters. Needed when the diff changes only test files and the tests pass on the merge base.` },
         tokens: { type: 'object', description: TOKENS_SHAPE, properties: { net: { type: 'string', enum: ['lower', 'same', 'higher'] }, adds: { type: 'string' }, removes: { type: 'string' }, payer: { type: 'string' }, reason: { type: 'string' } }, required: ['net', 'adds', 'removes', 'payer', 'reason'] },
         testsRun: { type: 'string', description: 'What you ran and the result, verbatim counts' },
+        owedQuestion: { type: 'object', description: 'The work ends in a question for Lime: {question, options: [labels]}. The card stays open until he is asked', properties: { question: { type: 'string' }, options: { type: 'array', items: { type: 'string' } } } },
         ack: { type: 'array', items: { type: 'string' }, description: 'Extra inbox message ids to file (messages naming the card are filed anyway)' }
       },
       required: ['cardId', 'brief', 'summary']
@@ -160,7 +171,7 @@ export const KEEPER_MCP_TOOLS: McpToolDefinition[] = [
 export const VISUAL_REVIEWER_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'visual_verdict',
-    description: 'Record your visual PASS or FAIL on a card at its current branch head against an exact still image. The harness hashes the image, checks it postdates the head commit, and stores the verdict on the card.',
+    description: 'Record your visual PASS or FAIL on a card at its current branch head against an exact still image. The harness hashes the image, checks it postdates the head commit, and stores the verdict on the card. For art that depicts a thing, the harness itself asks fresh blind viewers what blindImagePath shows (up to 40 s): too few naming it records a FAIL, and the same image is never asked again. Judge the whole picture afresh on every re-gate, not only the last fix list.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -168,9 +179,13 @@ export const VISUAL_REVIEWER_MCP_TOOLS: McpToolDefinition[] = [
         verdict: { type: 'string', enum: ['PASS', 'FAIL'], description: 'PASS or FAIL' },
         head: { type: 'string', description: 'Git commit SHA of the branch head being judged' },
         imagePath: { type: 'string', description: 'Absolute path to the full still image you judged' },
-        question: { type: 'string', description: 'What visual check or question you judged' }
+        question: { type: 'string', description: 'What visual check or question you judged' },
+        depicts: { type: 'string', description: 'Accepted names of the thing the art shows ("crowbar|pry bar"), or "none: <what it shows>" for effects and layout' },
+        blindImagePath: { type: 'string', description: 'PASS on a thing: that thing alone at the size the player sees, with no title or labels; imagePath and this are both PNG' },
+        referenceImagePath: { type: 'string', description: 'On a thing: a photo of the real thing, or the approved concept for an invented creature' },
+        comparison: { type: 'string', description: 'On a thing: shape and construction as a whole, side by side with the reference. A FAIL says what looks wrong and compared with what; leave pixel measurements to the artist' }
       },
-      required: ['id', 'verdict', 'head', 'imagePath', 'question']
+      required: ['id', 'verdict', 'head', 'imagePath', 'question', 'depicts']
     }
   }
 ];
@@ -225,7 +240,7 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim
 const asResponse = (ok: boolean, text: string): McpToolResponse => ({ ...(ok ? {} : { isError: true }), content: [{ type: 'text', text }] });
 const refuse = (reason: string): McpToolResponse => asResponse(false, reason);
 
-interface CardRow { reviewOf?: { card?: string; head?: string }; owedVerdictsFor?: string[]; id?: string; assignee?: string; status?: string; branch?: string; resolvedBranch?: string; project?: string; testsReady?: { branch?: string; worktree?: string } }
+interface CardRow { brief?: unknown; notes?: unknown; result?: unknown; reviewOf?: { card?: string; head?: string }; owedVerdictsFor?: string[]; id?: string; assignee?: string; status?: string; branch?: string; resolvedBranch?: string; project?: string; testsReady?: { branch?: string; worktree?: string } }
 
 function readCard(hiveRoot: string, id: string): { card?: CardRow; error?: string } {
   try {
@@ -241,21 +256,88 @@ function readCards(hiveRoot: string): CardRow[] {
 }
 
 /** Why this card is not the worker's own, or undefined. */
-function ownCardError(ctx: WorkerToolContext, id: string): string | undefined {
+function ownCardError(ctx: WorkerToolContext, id: string, parkedToo = false): string | undefined {
   const { card, error } = readCard(ctx.hiveRoot, id);
   if (!card) return error;
-  if (card.assignee !== ctx.agentId) return `card ${id} belongs to ${card.assignee ?? 'nobody'}, not you`;
+  if (parkedToo && ownParkedCard(card, ctx.agentId, Date.now())) return undefined;
+  if (card.assignee !== ctx.agentId) {
+    const hint = heldPieceHint(heldDoneOn(ctx.hiveRoot, id), ctx.agentId, card.assignee);
+    return `card ${id} belongs to ${card.assignee || 'nobody'}, not you${hint ? `; ${hint}` : ''}`;
+  }
   return undefined;
+}
+
+/** The done held on this card (held-dones.json), or undefined. */
+function heldDoneOn(hiveRoot: string, id: string): HeldPieceRecord | undefined {
+  try {
+    return (JSON.parse(fs.readFileSync(path.join(hiveRoot, 'held-dones.json'), 'utf8')) as Record<string, HeldPieceRecord>)[id];
+  } catch { return undefined; }
 }
 
 const INTEGRATION_BRANCHES: string[] = Object.values(INTEGRATION_BRANCH);
 
+/** Every worktree of the repo `anchor` sits in that is still on disk and on a branch; none when it is no repo. */
+function branchWorktrees(anchor: string): Array<{ dir: string; branch: string }> {
+  const list = git(anchor, ['worktree', 'list', '--porcelain']);
+  if (!list.ok) return [];
+  const found: Array<{ dir: string; branch: string }> = [];
+  let dir: string | undefined;
+  for (const line of list.out.split('\n')) {
+    if (line.startsWith('worktree ')) dir = line.slice('worktree '.length);
+    else if (line.startsWith('branch refs/heads/') && dir && fs.existsSync(dir)) found.push({ dir, branch: line.slice('branch refs/heads/'.length) });
+  }
+  return found;
+}
+
+/** The git commands that put a card's branch in a worktree of the worker's own. The session folder is fixed
+ *  at start, so no refusal may ask the worker to call from another one. Each prunes first, as a card
+ *  start does: a deleted folder still registered keeps its branch. */
+function checkOutCommands(ctx: WorkerToolContext, cardId: string, repo: string, branch: string): string {
+  const dir = path.join(ownScratch(ctx) ?? path.dirname(ctx.cwd), cloneFolder(repo, cardId));
+  const worktree = `git -C ${shellQuote(repo)} worktree`;
+  return `${worktree} prune && ${worktree} add ${shellQuote(dir)} ${shellQuote(branch)}, or if that folder is already there, ${worktree} prune && git -C ${shellQuote(dir)} checkout ${shellQuote(branch)}`;
+}
+
+/** Why no worktree can be picked for a card that records no branch, and how the worker makes one. */
+function noCardWorktree(ctx: WorkerToolContext, cardId: string, repo: string, here: string): string {
+  const own = ownScratch(ctx);
+  return `card ${cardId} names no branch, ${here}, and no worktree ${own ? `of yours under ${own}` : `of ${repo}`} is on a branch of the card. Check one out and call finish_card again: ${checkOutCommands(ctx, cardId, repo, '<branch>')}; <branch> holds your commits and has ${cardId} in its name, such as <your-name>/${cardId}`;
+}
+
+/** The hive's agents as branch names are judged against; null when the registry cannot be read. */
+function branchRoster(ctx: WorkerToolContext): { id: string; name?: string }[] | null {
+  try {
+    const agents: Record<string, { name?: string }> = JSON.parse(fs.readFileSync(path.join(ctx.hiveRoot, 'registry.json'), 'utf8')).agents ?? {};
+    return Object.entries(agents).map(([id, a]) => ({ id, name: a?.name }));
+  } catch { return null; }
+}
+
+/** The branch finish_card works in for a card naming `named`: the merge path's pick, so a done never binds a branch the
+ *  merge passes over. A branch with nothing past the target yet is kept where it is checked out: the work to commit is
+ *  there. A named branch of the caller's that does not exist stays named, to be refused rather than swapped. */
+function mergeableBranch(ctx: WorkerToolContext, card: CardRow | undefined, repo: string, named: string, target: string, checkedOut: (b: string) => boolean): string | undefined {
+  const roster = branchRoster(ctx);
+  if (!roster) return named;
+  const others = isAnotherWorkersBranch(named, ctx.agentId, roster);
+  if (!others && !branchExists(repo, named, '')) return named;
+  const typed = typedMergeBranch(repo, card ?? null, ctx.agentId, roster, undefined, undefined, target || undefined);
+  // Another worker's branch the merge passes over is no place to commit: the caller's own is found by name.
+  if (!typed && others) return undefined;
+  const pick = typed ?? named;
+  // Another worker's branch is never a candidate again once the merge path picks past it.
+  const candidates = others ? [pick] : [pick, named];
+  const holdsWork = (b: string): boolean => !!target && branchExists(repo, b, '') && !branchIntegratedIn(repo, b, target, defaultGit);
+  return candidates.find(holdsWork) ?? candidates.find(checkedOut) ?? landableBranch(repo, card ?? null, null, pick, target) ?? pick;
+}
+
 /** The worktree finish_card works in: where the card's own branch (testsReady, else card.branch) is checked out, found from the
- *  session cwd's repo or the card's recorded worktree. The card's project repo (projects.json) is searched before the cwd's repo. A card naming no branch uses the cwd. A named branch checked out nowhere,
- *  or a named project with no usable projects.json entry, is refused, never answered with the cwd's head. */
-function cardWorktree(ctx: WorkerToolContext, cardId: string): { cwd: string; error?: undefined } | { cwd: string; error: string } {
+ *  card's recorded worktree and project repo (projects.json), else the session cwd's repo. A named branch checked out nowhere,
+ *  or a named project with no usable projects.json entry, is refused, never answered with the cwd's head.
+ *  A card naming no branch is found by name: the worker's own worktree on a branch of the card (as a card start names
+ *  one, or card.resolvedBranch); two are refused. With none, the session cwd serves if it is on a work branch. */
+function cardWorktree(ctx: WorkerToolContext, cardId: string): { cwd: string; branch?: string; error?: undefined } | { cwd: string; branch?: undefined; error: string } {
   const card = readCard(ctx.hiveRoot, cardId).card;
-  const want = str(card?.testsReady?.branch) ?? str(card?.branch);
+  const cardNamed = str(card?.testsReady?.branch) ?? str(card?.branch);
   const project = str(card?.project);
   const projectRepo = project ? projectEntry(ctx.hiveRoot, project) : undefined;
   const repoPath = projectRepo?.ok ? projectRepo.entry.repo ?? undefined : undefined;
@@ -264,29 +346,52 @@ function cardWorktree(ctx: WorkerToolContext, cardId: string): { cwd: string; er
     : repoPath && !fs.existsSync(repoPath) ? `project ${project}'s repo ${repoPath} does not exist`
     : repoPath && !git(repoPath, ['rev-parse', '--git-dir']).ok ? `project ${project}'s repo ${repoPath} is not a git repository` : undefined;
   if (lookupGap) return { cwd: ctx.cwd, error: `card ${cardId}: ${lookupGap}; fix its projects.json entry, then run finish_card again` };
-  if (!want) {
-    // No branch to check the cwd against: the integration branch or a detached head is certainly not the card's work.
-    const here = git(ctx.cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
-    const on = here.ok ? here.out : '';
-    if (on === 'HEAD' || INTEGRATION_BRANCHES.includes(on)) return { cwd: ctx.cwd, error: `card ${cardId} names no branch and ${ctx.cwd} is ${on === 'HEAD' ? 'on a detached head' : `on ${on}`}, so its head is not the card's work; set the card's branch (patch_my_card) or run finish_card from the worktree holding the card's branch` };
-    return { cwd: ctx.cwd };
-  }
   // The card's own repos come first: a same-named branch in the session repo must not win.
   const recorded = str(card?.testsReady?.worktree);
   // The session repo is searched only when the card names neither a recorded worktree nor a project repo.
   const named = [recorded, repoPath].filter((a): a is string => !!a);
   const anchors = (named.length ? named : [ctx.cwd]).filter(a => fs.existsSync(a));
-  for (const anchor of anchors) {
-    const list = git(anchor, ['worktree', 'list', '--porcelain']);
-    if (!list.ok) continue;
-    let dir: string | undefined;
-    for (const line of list.out.split('\n')) {
-      if (line.startsWith('worktree ')) dir = line.slice('worktree '.length);
-      else if (line === `branch refs/heads/${want}` && dir) return { cwd: dir };
+  const checkedOut = (b: string): boolean => anchors.some(a => branchWorktrees(a).some(w => w.branch === b));
+  const target = (projectRepo?.ok ? projectRepo.entry.base : undefined) ?? '';
+  const want = cardNamed && repoPath && fs.existsSync(repoPath) ? mergeableBranch(ctx, card, repoPath, cardNamed, target, checkedOut) : cardNamed;
+  /** The caller's own worktrees on a branch of the card, as folder to branch. */
+  const ownCardWorktrees = (): Map<string, string> => {
+    const own = ownScratch(ctx);
+    const inOwn = (dir: string): boolean => !own || fs.realpathSync(dir).startsWith(fs.realpathSync(own) + path.sep);
+    const text = cardText(card ?? {});
+    const hits = new Map<string, string>();
+    for (const { dir, branch } of anchors.flatMap(branchWorktrees)) {
+      if ((branch === card?.resolvedBranch || namedCardBranches([branch], cardId, text).size) && inOwn(dir)) hits.set(dir, branch);
     }
+    return hits;
+  };
+  // A former worker's branch never beats the one the caller has checked out for the card.
+  const roster = branchRoster(ctx) ?? [];
+  const others = (branch: string): boolean => isAnotherWorkersBranch(branch, ctx.agentId, roster);
+  if (want && others(want) && ownScratch(ctx)) {
+    const [hit, more] = [...ownCardWorktrees()].filter(([, branch]) => !others(branch));
+    if (hit && !more) return { cwd: hit[0], branch: hit[1] };
+  }
+  if (!want) {
+    const hits = ownCardWorktrees();
+    if (hits.size > 1) return { cwd: ctx.cwd, error: `card ${cardId} names no branch and ${hits.size} worktrees are on a branch of it: ${[...hits].map(([dir, branch]) => `${dir} (on ${branch})`).join(', ')}. Run git -C <folder> checkout --detach in each one you are not finishing, then call finish_card again` };
+    const [hit] = hits;
+    if (hit) return { cwd: hit[0], branch: hit[1] };
+    if (cardNamed) return { cwd: ctx.cwd, error: `card ${cardId} records branch ${cardNamed}, another worker's, and no worktree of yours is on a branch of the card. Check one out and call finish_card again: ${checkOutCommands(ctx, cardId, repoPath ?? ctx.cwd, '<branch>')}; <branch> holds your commits and has ${cardId} in its name, such as <your-name>/${cardId}` };
+    // Nothing to go by: the integration branch or a detached head is certainly not the card's work,
+    // and a project card's session folder that is no repo holds none either.
+    const here = git(ctx.cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
+    const on = here.ok ? here.out : '';
+    const off = !here.ok ? (repoPath ? 'is not a git worktree' : undefined) : on === 'HEAD' ? 'is on a detached head' : INTEGRATION_BRANCHES.includes(on) ? `is on ${on}` : undefined;
+    if (off) return { cwd: ctx.cwd, error: noCardWorktree(ctx, cardId, repoPath ?? ctx.cwd, `${ctx.cwd} ${off}`) };
+    return { cwd: ctx.cwd };
+  }
+  for (const anchor of anchors) {
+    const found = branchWorktrees(anchor).find((w) => w.branch === want);
+    if (found) return { cwd: found.dir };
   }
   const searched = [recorded && `the card's recorded worktree ${recorded}`, repoPath && `project ${project}'s repo ${repoPath}`, !named.length && `the session repo ${ctx.cwd}`].filter(Boolean).join(', ');
-  return { cwd: ctx.cwd, error: `card ${cardId} is on branch ${want}, which is not checked out in ${searched}; run finish_card from the worktree holding that branch` };
+  return { cwd: ctx.cwd, error: `card ${cardId} is on branch ${want}, which is not checked out in ${searched}; check it out and call finish_card again: ${checkOutCommands(ctx, cardId, repoPath ?? anchors[0] ?? ctx.cwd, want)}` };
 }
 
 /** git status over a tree with ~13k deleted files is several MB; Node's 1 MiB default made it fail. */
@@ -348,6 +453,30 @@ function testsPrefixHead(cwd: string, sha: string): string {
     found = true;
   }
   return found ? last : sha;
+}
+
+/** Git's own trailer count for `text` (`interpret-trailers --parse`), or null when git fails. */
+function trailerCount(cwd: string, text: string): number | null {
+  const r = spawnSync('git', ['interpret-trailers', '--parse', '--no-divider'], { cwd, input: text, encoding: 'utf8', timeout: GIT_TIMEOUT_MS });
+  if (r.status !== 0) return null;
+  return r.stdout.split('\n').filter((l) => l.trim() !== '').length;
+}
+
+/**
+ * The message with "(card <id>)" as its own paragraph. When git reads the last paragraph as a trailer block
+ * (Co-authored-by, Signed-off-by), the card line goes above that block so the trailers still count; otherwise it is last.
+ * The title paragraph is never the block, so it stays first. Null when git cannot tell.
+ */
+function withCardLine(cwd: string, message: string, cardId: string): string | null {
+  const card = `(card ${cardId})`;
+  const text = message.trim();
+  const paras = text.split(/\n\s*\n/);
+  if (paras.length < 2) return `${text}\n\n${card}`;
+  const whole = trailerCount(cwd, message);
+  const block = trailerCount(cwd, `${paras[0]}\n\n${paras[paras.length - 1]}`);
+  if (whole === null || block === null) return null;
+  if (whole === 0 || block !== whole) return `${text}\n\n${card}`;
+  return [...paras.slice(0, -1), card, paras[paras.length - 1]].join('\n\n');
 }
 
 function git(cwd: string, args: string[]): { ok: boolean; out: string; raw: string } {
@@ -454,25 +583,45 @@ const DONE_REFUSAL_WAIT_MS = 15_000;
 const DONE_REFUSAL_POLL_MS = 25;
 
 /**
- * Queues the done with a receiptId and waits for a harness refusal. The wait ends at the first receipt, or when the harness has taken the file
- * (renamed it away) with no refusal. The done is never withdrawn: a held or accepted done stays the harness's, so finish_card reports success.
+ * Queues the done with a receiptId and waits for a harness refusal. The wait ends at the first final receipt, or when the harness has taken the file
+ * (renamed it away) with no refusal. A 'held' receipt is not final: the harness replaces it with a refusal, or removes it when the done replays.
+ * The done is never withdrawn: a held or accepted done stays the harness's, so finish_card reports success, with `held` when it is still held.
  */
-async function queueDone(outboxDir: string, slug: string, payload: Record<string, unknown>, opts: WorkerToolOpts): Promise<McpToolResponse | undefined> {
+async function queueDone(outboxDir: string, slug: string, payload: Record<string, unknown>, opts: WorkerToolOpts): Promise<{ refused?: McpToolResponse; held?: string }> {
   const id = receiptId();
   const file = queue(outboxDir, slug, { ...payload, receiptId: id });
   const receiptPath = path.join(outboxDir, '.receipts', `${id}.json`);
   const end = Date.now() + (opts.timeoutMs ?? DONE_REFUSAL_WAIT_MS);
-  const read = (): { outcome?: string; reason?: string } | undefined => {
-    try { const r = JSON.parse(fs.readFileSync(receiptPath, 'utf8')) as { outcome?: string; reason?: string }; try { fs.unlinkSync(receiptPath); } catch { /* best effort */ } return r; } catch { return undefined; }
+  type Receipt = { outcome?: string; reason?: string };
+  const drop = (): void => { try { fs.unlinkSync(receiptPath); } catch { /* best effort */ } };
+  // A receipt that will be replaced (held, or caught half-written) stays on disk: unlinking it could take the final one.
+  const read = (): Receipt | undefined => {
+    let text: string;
+    try { text = fs.readFileSync(receiptPath, 'utf8'); } catch { return undefined; }
+    let r: Receipt;
+    try { r = JSON.parse(text) as Receipt; } catch { return { outcome: 'unreadable' }; }
+    if (r.outcome !== 'held') drop();
+    return r;
   };
   for (;;) {
-    const r = read();
-    if (r) return r.outcome === 'refused' ? asResponse(false, JSON.stringify({ ok: false, reason: r.reason ?? 'the harness refused the done', note: 'done refused', tool: 'finish_card' })) : undefined;
-    if (!fs.existsSync(file)) { const late = read(); return late?.outcome === 'refused' ? asResponse(false, JSON.stringify({ ok: false, reason: late.reason ?? 'the harness refused the done', note: 'done refused', tool: 'finish_card' })) : undefined; }
-    if (Date.now() >= end) return undefined;
+    let r = read();
+    if (!r && !fs.existsSync(file)) {
+      r = read();
+      if (!r) return {};
+    }
+    if (r?.outcome === 'refused') return { refused: asResponse(false, JSON.stringify({ ok: false, reason: r.reason ?? 'the harness refused the done', note: 'done refused', tool: 'finish_card' })) };
+    if (r && r.outcome !== 'held' && r.outcome !== 'unreadable') return {};
+    if (Date.now() >= end) {
+      if (r?.outcome !== 'held') return {};
+      drop();
+      return { held: r.reason ?? 'the harness is holding the done' };
+    }
     await new Promise((resolve) => setTimeout(resolve, opts.pollMs ?? DONE_REFUSAL_POLL_MS));
   }
 }
+
+/** How finish_card's last line names where the done is. */
+const doneSentLine = (held: string | undefined): string => (held ? `done held, not yet with the Boss (${held.replace(/\s+/g, ' ')})` : 'done sent to the Boss');
 
 /** A harness refusal reaches the worker as {ok:false, reason} with the harness's reason verbatim, the shape patch_card returns. */
 function harnessRefusal(prefix: string, r: McpToolResponse): McpToolResponse {
@@ -512,10 +661,16 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   if (!cardId) return refuse('finish_card needs cardId');
   if (!brief) return refuse('finish_card needs a brief: what was done, where, and how it was checked. Nothing was committed or sent.');
   if (!summary) return refuse('finish_card needs a summary line. Nothing was committed or sent.');
+  const owedQuestion = parseOwedQuestion(args.owedQuestion);
+  if (args.owedQuestion !== undefined && !owedQuestion) return refuse(`${OWED_QUESTION_SHAPE}. Nothing was committed or sent.`);
+  const owed = owedQuestion ? { owedQuestion } : {};
   const bad = pathsError(args.paths) ?? uncoveredError(args.uncovered) ?? evidenceError(args.evidence, args.uncovered) ?? (args.testsHead !== undefined && !Array.isArray(args.uncovered) ? 'testsHead goes with uncovered: testsReady is sent only with uncovered, so pass uncovered ([] when every step has a test) with the testsHead' : undefined);
   if (bad) return refuse(`${bad}. Nothing was committed or sent.`);
   const own = ownCardError(ctx, cardId);
-  if (own) return refuse(`${own}. Nothing was committed or sent.`);
+  // The testsReady hold mail names this call, also for a card since released from the worker: then it sends that piece alone.
+  const heldTests = own !== undefined && Array.isArray(args.uncovered) && mayPatchHeldPiece(heldDoneOn(ctx.hiveRoot, cardId), ctx.agentId, readCard(ctx.hiveRoot, cardId).card?.assignee, ['testsReady']);
+  if (own && !heldTests) return refuse(`${own}. Nothing was committed or sent.`);
+  if (heldTests && (args.tokens !== undefined || args.owedQuestion !== undefined || args.claudeChange !== undefined)) return refuse(`${own}: only the testsReady your held done waits for goes through, so leave out tokens, owedQuestion and claudeChange. Nothing was committed or sent.`);
   if (readCard(ctx.hiveRoot, cardId).card?.owedVerdictsFor) return refuse(`${cardId} needs no finish_card: record a verdict for every finding it lists, and Camp closes it when the last one lands. Nothing was sent.`);
   if (readCard(ctx.hiveRoot, cardId).card?.reviewOf && isReviewer(ctx.hiveRoot, ctx.agentId)) return finishReviewCard(args, ctx, cardId, summary, brief);
   if (args.tokens !== undefined) {
@@ -525,18 +680,24 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   const outboxDir = ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox');
   const inboxDir = ctx.inboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'inbox');
 
+  if (args.claudeChange !== undefined) {
+    const err = Array.isArray(args.uncovered) ? 'claudeChange goes with the finished card, not the tests-only handoff' : claudeChangeShapeError(args.claudeChange);
+    if (err) return refuse(`${err}. Nothing was committed or sent.`);
+  }
+  const claude = args.claudeChange !== undefined ? { claudeChange: args.claudeChange } : {};
+
   // A card with no project, branch or tests handoff, run from a non-git scratch dir, has no repo work: record the result and close with no merge.
   if (noRepoCard(readCard(ctx.hiveRoot, cardId).card) && !git(ctx.cwd, ['rev-parse', '--git-dir']).ok) {
     if (Array.isArray(args.uncovered)) return refuse('uncovered sends tests-ready, which needs a git branch; this card has none. Nothing was committed or sent.');
-    const noRepoPatch = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body: { id: cardId, brief, result: summary, ...(args.tokens !== undefined ? { tokens: args.tokens } : {}) } };
+    const noRepoPatch = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body: { id: cardId, brief, result: summary, keepPriorResult: true, ...(args.tokens !== undefined ? { tokens: args.tokens } : {}) } };
     const noRepoFile = queue(outboxDir, `patch-${cardId}`, noRepoPatch);
     const noRepoPatched = await awaited('patch_card', noRepoPatch, noRepoFile, opts);
     if (noRepoPatched.isError) return harnessRefusal('brief not written, done not sent', noRepoPatched);
     const noRepoTests = str(args.testsRun);
-    const noRepoDone = await queueDone(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, noRepo: true, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: [summary, 'No repo work (no project or branch); closes with merge:false.', ...(noRepoTests ? [`Tests: ${noRepoTests}`] : []), 'Brief is on the card.'].join('\n') }, opts);
-    if (noRepoDone) return noRepoDone;
+    const noRepoDone = await queueDone(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, ...owed, ...claude, noRepo: true, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: [summary, 'No repo work (no project or branch); closes with merge:false.', ...(noRepoTests ? [`Tests: ${noRepoTests}`] : []), 'Brief is on the card.'].join('\n') }, opts);
+    if (noRepoDone.refused) return noRepoDone.refused;
     const noRepoAck = ackInbox(inboxDir, cardId, Array.isArray(args.ack) ? (args.ack as unknown[]).filter((a): a is string => typeof a === 'string') : []);
-    return asResponse(true, `no repo work; brief written; done sent to the Boss (closes with no merge); ${noRepoAck.filed} inbox notice(s) filed${noRepoAck.kept.length ? `; action-required kept (hive-ack <id> --action): ${noRepoAck.kept.join(', ')}` : ''}.`);
+    return asResponse(true, `no repo work; brief written; ${doneSentLine(noRepoDone.held)} (closes with no merge); ${noRepoAck.filed} inbox notice(s) filed${noRepoAck.kept.length ? `; action-required kept (hive-ack <id> --action): ${noRepoAck.kept.join(', ')}` : ''}.`);
   }
   const bound = cardWorktree(ctx, cardId);
   if (bound.error) return refuse(`${bound.error}. Nothing was committed or sent.`);
@@ -544,8 +705,10 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   const branch = git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD']);
   if (!branch.ok) return refuse(`${cwd} is not a git worktree: ${branch.out}`);
   const typed = readCard(ctx.hiveRoot, cardId).card;
-  if (!branchCarries(branch.out, cardId) && branch.out !== typed?.branch && branch.out !== typed?.resolvedBranch && branch.out !== typed?.testsReady?.branch) {
-    return refuse(`the worktree is on ${branch.out}, which is not ${cardId}'s branch (<agent>/${cardId}). Check out the card's branch first. Nothing was committed or sent.`);
+  if (!branchCarries(branch.out, cardId) && branch.out !== bound.branch && branch.out !== typed?.branch && branch.out !== typed?.resolvedBranch && branch.out !== typed?.testsReady?.branch) {
+    // Only a card naming no branch gets here; the session folder may hold another card's work, so it is not switched.
+    const repo = (typed?.project ? projectEntry(ctx.hiveRoot, typed.project) : undefined);
+    return refuse(`${noCardWorktree(ctx, cardId, (repo?.ok && repo.entry.repo) || cwd, `${cwd} is on ${branch.out}, which is not ${cardId}'s branch`)}. Nothing was committed or sent.`);
   }
   const dirty = dirtyPaths(cwd);
   if (!dirty) return refuse('git status failed in the worktree');
@@ -560,9 +723,9 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   let committed = false;
   const toAdd = (args.paths as string[] | undefined) ?? [];
   // The merge gate refuses AI co-author trailers; leave them out of the commit so the gate never sees them.
-  const message = stripAiCoAuthor(str(args.commitMessage) ?? summary);
-  if (!message) return refuse(`${str(args.commitMessage) ? 'commitMessage' : 'summary'} holds only an AI co-author line. Write a title. Nothing was committed or sent.`);
-  const title = message.split('\n')[0];
+  const stripped = stripAiCoAuthor(str(args.commitMessage) ?? summary);
+  if (!stripped) return refuse(`${str(args.commitMessage) ? 'commitMessage' : 'summary'} holds only an AI co-author line. Write a title. Nothing was committed or sent.`);
+  const title = stripped.split('\n')[0];
   if ((toAdd.length || stagedPaths(cwd).length) && title.length > COMMIT_TITLE_MAX_CHARS) {
     return refuse(`the commit title is ${title.length} characters; keep it under ${COMMIT_TITLE_MAX_CHARS + 1}. Pass commitMessage: a short title, a blank line, then 5-7 one-line bullets. Nothing was committed or sent.`);
   }
@@ -571,6 +734,9 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
     if (!add.ok) return refuse(`git add failed: ${add.out}`);
   }
   if (stagedPaths(cwd).length) {
+    // The close rule finds a card's commits by its id in the message, so the commit always names the card.
+    const message = mentionsCardId(stripped, cardId) ? stripped : withCardLine(cwd, stripped, cardId);
+    if (message === null) return refuse('git interpret-trailers failed on the commit message; the commit was not made.');
     const commit = git(cwd, ['commit', '-m', message]);
     if (!commit.ok) return refuse(`git commit failed: ${commit.out}`);
     committed = true;
@@ -587,21 +753,22 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
     declaredHead = full.out;
   }
 
-  const patchBody: Record<string, unknown> = { id: cardId, brief, result: summary, ...(args.tokens !== undefined ? { tokens: args.tokens } : {}) };
+  const patchBody: Record<string, unknown> = { id: cardId, brief, result: summary, keepPriorResult: true, ...(args.tokens !== undefined ? { tokens: args.tokens } : {}) };
   if (Array.isArray(args.uncovered)) patchBody.testsReady = { branch: branch.out, worktree: cwd, head: declaredHead, uncovered: args.uncovered, ...(str(args.evidence) ? { evidence: str(args.evidence) } : {}) };
-  const patchPayload = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body: patchBody };
+  const patchPayload = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body: heldTests ? { id: cardId, testsReady: patchBody.testsReady } : patchBody };
   const patchFile = queue(outboxDir, `patch-${cardId}`, patchPayload);
   const patched = await awaited('patch_card', patchPayload, patchFile, opts);
   if (patched.isError) return harnessRefusal(`${committed ? `committed ${sha.slice(0, 9)}, ` : ''}brief not written, done not sent`, patched);
+  if (heldTests) return asResponse(true, `testsReady sent for ${cardId}${committed ? ` (committed ${sha.slice(0, 9)})` : ''}; your held done replays itself. The card is not yours, so no brief, result or new done was written.`);
 
   const tests = str(args.testsRun);
   const doneBody = [summary, `Branch ${branch.out} @ ${sha}${committed ? ' (committed by finish_card)' : ''}.`, ...(tests ? [`Tests: ${tests}`] : []), 'Brief is on the card.'].join('\n');
-  const doneRefused = await queueDone(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: doneBody }, opts);
-  if (doneRefused) return doneRefused;
+  const sent = await queueDone(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, ...owed, ...claude, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: doneBody }, opts);
+  if (sent.refused) return sent.refused;
 
   const extra = Array.isArray(args.ack) ? (args.ack as unknown[]).filter((a): a is string => typeof a === 'string') : [];
   const acked = ackInbox(inboxDir, cardId, extra);
-  return asResponse(true, `${committed ? `committed ${sha.slice(0, 9)} on ${branch.out}` : `no new commit (head ${sha.slice(0, 9)} on ${branch.out})`}; brief written; done sent to the Boss${Array.isArray(args.uncovered) ? ' with tests-ready' : ''}; ${acked.filed} inbox notice(s) filed${acked.kept.length ? `; action-required kept (hive-ack <id> --action): ${acked.kept.join(', ')}` : ''}.`);
+  return asResponse(true, `${committed ? `committed ${sha.slice(0, 9)} on ${branch.out}` : `no new commit (head ${sha.slice(0, 9)} on ${branch.out})`}; brief written; ${doneSentLine(sent.held)}${Array.isArray(args.uncovered) ? ' with tests-ready' : ''}; ${acked.filed} inbox notice(s) filed${acked.kept.length ? `; action-required kept (hive-ack <id> --action): ${acked.kept.join(', ')}` : ''}.`);
 }
 
 export async function patchMyCard(args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
@@ -609,8 +776,9 @@ export async function patchMyCard(args: Record<string, unknown>, ctx: WorkerTool
   if (unknown.length) return refuse(`patch_my_card has no field ${unknown.join(', ')}; fields: ${WORKER_PATCH_FIELDS.join(', ')}`);
   const id = str(args.id);
   if (!id) return refuse('patch_my_card needs id');
-  const own = ownCardError(ctx, id);
-  if (own) return refuse(own);
+  const own = ownCardError(ctx, id, true);
+  const sentFields = Object.keys(args).filter((k) => k !== 'id' && args[k] !== undefined);
+  if (own && !mayPatchHeldPiece(heldDoneOn(ctx.hiveRoot, id), ctx.agentId, readCard(ctx.hiveRoot, id).card?.assignee, sentFields)) return refuse(own);
   const body: Record<string, unknown> = { id };
   if (args.status !== undefined) {
     if (typeof args.status !== 'string' || !WORKER_STATUSES.includes(args.status)) return refuse(`status must be one of ${WORKER_STATUSES.join(', ')}: Camp closes a card after review and merge (finish_card sends your done)`);
@@ -709,13 +877,15 @@ export async function visualVerdictTool(args: Record<string, unknown>, ctx: Work
   if (!isVisualReviewer(ctx.hiveRoot, ctx.agentId)) return refuse('visual_verdict is only for visual reviewer agents (e.g. Snivy)');
   const check = visualVerdictRequest(args);
   if (!check.ok) return refuse(`${check.error}; nothing was queued`);
-  const payload = { to: 'harness', act: VISUAL_VERDICT_ACT, subject: `visual verdict ${check.id}`, receiptId: receiptId(), body: { id: check.id, verdict: check.verdict, head: check.head, imagePath: check.imagePath, question: check.question } };
+  const payload = { to: 'harness', act: VISUAL_VERDICT_ACT, subject: `visual verdict ${check.id}`, receiptId: receiptId(), body: (({ ok: _ok, ...verdict }) => verdict)(check) };
   const file = queue(ctx.outboxDir ?? path.join(ctx.hiveRoot, 'agents', ctx.agentId, 'outbox'), `visual-verdict-${check.id.replace(/[^A-Za-z0-9]+/g, '-')}`, payload);
   return awaited('visual_verdict', payload, file, opts);
 }
 
 export async function handleWorkerToolCall(name: string, args: Record<string, unknown>, ctx: WorkerToolContext, opts: WorkerToolOpts = {}): Promise<McpToolResponse> {
   try {
+    const gone = name === 'finish_card' || name === 'patch_my_card' ? sessionFolderGone(ctx.cwd) : undefined;
+    if (gone) return refuse(gone);
     switch (name) {
       case 'finish_card': return await finishCard(args, ctx, opts);
       case 'patch_my_card': return await patchMyCard(args, ctx, opts);

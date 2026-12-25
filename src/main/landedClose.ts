@@ -7,6 +7,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import type { HiveManager } from './hive';
+import { claudeUnreviewed } from './hiveClaudeChange';
 import type { HiveTask } from './hiveTypes';
 import { landedIn, type GitRun } from './stalePassedReview';
 import { planTaskMessage } from './taskPatch';
@@ -38,7 +39,7 @@ function atLastStep(card: HiveTask): boolean {
 export interface HeldWork { branch?: string; head?: string; target?: string; done?: { from?: string; subject?: string; body?: string } }
 
 /** The head to close on and the target it is on, or undefined when the card or the held work does not count as landed. */
-function landedHead(hive: HiveManager, card: HiveTask, held: HeldWork): { head: string; target: string; base: string; branch: string } | undefined {
+function landedHead(hive: HiveManager, card: HiveTask, held: HeldWork): { head: string; target: string; base: string; branch: string; repo: string } | undefined {
   // The live repo map is keyed by merge kind ('Camp'), not project name ('PokeCamp'), and ffMergeDeps.repos is set only in tests.
   const deps = typeof hive.ffRepoDeps === 'function' ? hive.ffRepoDeps() : undefined;
   const kind = resolveRepoKind(card as unknown as Record<string, unknown>, '', null, deps?.repos);
@@ -60,7 +61,7 @@ function landedHead(hive: HiveManager, card: HiveTask, held: HeldWork): { head: 
   const heldHead = held.head || named.head;
   const head = heldBranch === branch ? own : landedTip(repo, heldBranch, base, target);
   if (!head || (heldHead && !onTarget(repo, heldHead, target))) return undefined;
-  return { head, target, base, branch: heldBranch };
+  return { head, target, base, branch: heldBranch, repo };
 }
 
 /** landedIn, with unreadable git (an unknown sha included) counted as not landed. */
@@ -91,7 +92,8 @@ export function closeIfLanded(this: HiveManager, cardId: string, heldWork: HeldW
   // Fail closed on a host without card storage (a bare test stand-in): nothing to close.
   if (typeof this.cardRecord !== 'function') return 'not-landed';
   const card = this.cardRecord(cardId) as HiveTask | null | undefined;
-  if (!card || !OPEN_STATUSES.includes(String(card.status ?? '')) || !atLastStep(card)) return 'not-landed';
+  // An unreviewed ~/.claude change is work the target cannot show.
+  if (!card || !OPEN_STATUSES.includes(String(card.status ?? '')) || !atLastStep(card) || claudeUnreviewed(card)) return 'not-landed';
   const landed = landedHead(this, card, heldWork);
   if (!landed) return 'not-landed';
   const { head, target, base } = landed;
@@ -106,14 +108,14 @@ export function closeIfLanded(this: HiveManager, cardId: string, heldWork: HeldW
     this.appendLog({ kind: 'landed-close-refused', id: cardId, head, target, reason: p.ok ? `unexpected plan ${p.kind}` : p.reason });
     return 'not-landed';
   }
-  const review = { ...((card.review as Record<string, unknown> | undefined) ?? {}), merged: { head, target } } as HiveTask['review'];
+  const review = { ...((card.review as Record<string, unknown> | undefined) ?? {}), merged: { head, target, source: head, repo: landed.repo } } as HiveTask['review'];
   const closed = this.patchTask(cardId, { ...(p.patch as Partial<Omit<HiveTask, 'id'>>), review, reviewPassed: undefined, bossTriage: undefined });
   if (!closed) {
     this.appendLog({ kind: 'landed-close-refused', id: cardId, head, target, reason: 'the ledger changed under the close' });
     return 'not-landed';
   }
   // Merge bookkeeping (suite runs, replays, a hand-merge wait line) after the close; it works on any status.
-  this.markCardMerged(cardId, head, target);
+  this.markCardMerged(cardId, head, target, head);
   this.appendLog({ kind: 'landed-close', id: cardId, head, target, base, held: !!card.bossTriage });
   return 'closed';
 }

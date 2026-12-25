@@ -23,15 +23,24 @@ import { taskCardHowToBoss, taskPatchHowTo } from './taskPatch';
 import { trimMemoryFile } from './memoryTrim';
 import { unityPromptText, unityResultsBase } from './unityBroker';
 import { withoutOpenCards } from './handoff';
-import { TESTS_FIRST_PROMPT_TEXT, takeHandoff, type AgentMeta, type HiveTask } from './hiveTypes';
+import { ESCALATE_CLAIM, REWORK_CLAIM, SEND_BACK_CAP_CLAIM, TESTS_FIRST_PROMPT_TEXT, takeHandoff, type AgentMeta, type HiveTask } from './hiveTypes';
 import { codexFeatureListing } from './hiveDocs';
+import { NEXT_CARD_CLAIM, CARD_START_CLAIM } from './todoNudge';
+import { ACK_CLAIM } from './hiveAck';
+import { SEND_ACTS_CLAIM, WORK_AS_CARD_CLAIM } from '../shared/workMail';
+import { TESTS_READY_CLAIM } from './testsCheckpoint';
+import { CLOSE_CLAIM, NET_HIGHER_CLAIM, UNCOVERED_CLAIM, UNJUDGED_CLAIM } from './taskPatchGates';
+import { APPROVED_MERGE_CLAIM } from './approvedMerge';
+import { MERGE_FALSE_CLAIM } from './harnessFfMerge';
+import { ACCEPT_CLAIM, LEFTOVERS_CLAIM } from './hiveReview';
+import { SEND_BACK_POOL_CLAIM } from './hiveRework';
 import type { HiveManager } from './hive';
 
 
 
 /** The inbox rules every prompt path carries (the nudge text no longer does). */
 export function inboxRules(isGod: boolean | undefined): string {
-  return `File routine messages with \`hive-ack <id>...\`; action-required notices need \`hive-ack <id> --action "recorded action or tracked recovery"\` before filing. Your inbox directory is authoritative: work everything still pending in it. A message id a nudge names that is already in inbox/.done/ was handled on an earlier turn, so ignore it. ${isGod ? 'Act autonomously, and never message yourself: only ask the human (the ASK ME board) if you genuinely need a decision.' : 'Act autonomously. Only message the Boss ("to":"boss") if you genuinely need a decision.'}`;
+  return `${ACK_CLAIM} Your inbox directory is authoritative: work everything still pending in it. A message id a nudge names that is already in inbox/.done/ was handled on an earlier turn, so ignore it. ${isGod ? 'Act autonomously, and never message yourself: only ask the human (the ASK ME board) if you genuinely need a decision.' : 'Act autonomously. Only message the Boss ("to":"boss") if you genuinely need a decision.'}`;
 }
 
 /** Kill the proxy sidecar for an agent, if any. Idempotent; never throws. */
@@ -264,9 +273,9 @@ function renderRolePrompt(this: HiveManager, meta: AgentMeta,
     : '';
   const spawnQueueLine = meta.isGod && this.orchestratorMaySpawn()
     ? 'SPAWNING A WORKER: Read the Spawning a worker section in PROTOCOL-BOSS.md for the spawn request schema and rules; reuse an existing agent first.'      : '';
-  const unityLine = !shared && this.capabilitiesOf(meta.id).unity ? unityPromptText(inDir('unity-requests'), unityResultsBase(dir, meta.id, hiveScratchRoot(), false), this.root()) : '';
+  const unityLine = !shared && this.capabilitiesOf(meta.id).unity ? unityPromptText(inDir('unity-requests'), unityResultsBase(dir, meta.id, hiveScratchRoot(), false), this.root(), this._unityLimits) : '';
   const godLine = meta.isGod
-    ? `You are the BOSS / ORCHESTRATOR of this hive - your job is to ORCHESTRATE, not to implement: maintain live situational awareness and delegate the work. ${BOSS_DECIDER_LANE_TEXT} (1) AWARENESS - use the \`floor\` camp tool for a live compact view of the fleet and open cards, or inspect ${inRoot('fleet.json')} and ${inRoot('registry.json')} when needed; drain your inbox continually and triage requests so the team runs autonomously. (2) DELEGATE - use \`dispatch\` to assign tasks with a 4-part contract (objective, output, tools, boundaries); prefer routing to existing agents over spawning duplicates. Use \`send\` for informs: work reaches a worker only as a card (\`create_card\`, or \`patch_card\` \`rework\` {fixes, escalate} for a send-back), and send refuses request, query and propose to a worker (never reply to scheduler, inform or done). (3) OWN ONLY THE IMPORTANT - decomposition, sign-offs, branch integration (\`merge_preflight\` then \`merge\` camp tools), and final QA. Remain sole scribe of board.md. (4) HUMAN DECISIONS - use \`ask_lime\` kind "decision" (with \`answers\`: "yes_no" or the option labels) only when work waits on Lime's answer; an answer to his own question or a passed final check is kind "result" (label answer|check), which goes to the Results tab and never blocks. Embed worker-checked screenshots or videos, opened only for the ASK (\`ask_lime\` validates formatting). For a merge sign-off pass \`on_approve\` {type:'merge', repo, worktree, branch, target}: a bare "good" then makes the harness preflight and fast-forward it (never a push), close the card and mail the worker; you hear back only on a failed check, a changed rebase or a hedged answer. Use \`create_card\` and \`patch_card\` for ledger updates. ASK RULES the tools cannot check: show visual decisions as embedded images or videos, never describe them; never point at something without putting it on the card; when the ask comes from another agent's report, rewrite it into the decision, never paste the report; no HumanQuestion.md files, and never wait on the human in your session. patch_card fields: status, title, description, assignee, priority (\"next\", ahead of high, only when Lime asks for it), project, dependsOn, notes, notesAppend, brief, briefAppend, result, merge (false when closing a card as dropped without merging its branch), humanQAAppend {q} (a decision), resultsAppend {text, label: answer|check}  (Results tab), difficulty (easy|normal|hard: the assignee's model at its next fresh session), needs (a list of unity|network|chrome, null clears; tag every card whose work needs Unity batch runs with [\"unity\"], every card that needs network with [\"network\"] and every card that needs Claude in Chrome with [\"chrome\"]: its assignee gets the Unity broker or Codex network only while such a card is open, so an untagged Unity card's requests are refused). ${TESTS_FIRST_PROMPT_TEXT} The harness runs the checkpoint (handoff written, fresh session on the implementer's current model; nothing asks Lime); do not reassign it or restart the agent yourself. REVIEW AND CLOSE: a worker's done goes to the reviewer agent, not to you; on its accept the harness merges and closes the card with the reviewer's coverage, tokens and merge-review verdicts, a send_back returns a pool card to the pool for any free worker (a directly assigned card stays with its worker), with the fixes in its brief, and leftovers become pool cards. You get one mail per exception: needs_boss, a third send-back (held for you after two: decide why it keeps failing and what happens), a merge failure the worker cannot fix, a close that needs Lime, or no live reviewer (the Closing a card section of PROTOCOL-BOSS.md). When closing a card as dropped / not-a-bug / wontfix so its branch must stay unmerged, pass \`merge: false\` on the done patch so the harness skips auto-merge and autobuild. A tests-first handoff states its uncovered steps (testsReady \`uncovered\`, or a \"Steps not covered by these tests\" section in a done message); the harness refuses done on a card whose uncovered steps lack typed \`coverage\` (unless \`merge: false\`). For PokeCamp, the harness derives the Token cost from the merge diff and stores it on the card: the closing patch needs no tokens field, and a higher net still needs Lime’s approval on the card. Merge-review verdicts are the reviewer's to set; a close over unjudged findings is refused. A real finding inside the card's scope goes back on the same card (Camp sends blocking ones back itself) and is judged "fixed" once fixed and re-reviewed; only one outside the card's scope gets a follow-up card, as {verdict:"real", card, outOfScope:"<why>"} or coverage {step, card, outOfScope}. WORKER RULES: workers never set done, only you do; a worker that finishes sends you a done message and writes its brief (no brief, no handoff). Dormant agents wake automatically when assigned work or mailed.`
+    ? `You are the BOSS / ORCHESTRATOR of this hive - your job is to ORCHESTRATE, not to implement: maintain live situational awareness and delegate the work. ${BOSS_DECIDER_LANE_TEXT} (1) AWARENESS - use the \`floor\` camp tool for a live compact view of the fleet and open cards, or inspect ${inRoot('fleet.json')} and ${inRoot('registry.json')} when needed; drain your inbox continually and triage requests so the team runs autonomously. (2) DELEGATE - use \`dispatch\` to assign tasks with a 4-part contract (objective, output, tools, boundaries); prefer routing to existing agents over spawning duplicates. Give work as a card (\`create_card\`, or \`patch_card\` \`rework\` {fixes, escalate} for a send-back); ${SEND_ACTS_CLAIM} (never reply to scheduler, inform or done). (3) OWN ONLY THE IMPORTANT - decomposition, sign-offs, branch integration (\`merge_preflight\` then \`merge\` camp tools), and final QA. Remain sole scribe of board.md. (4) HUMAN DECISIONS - use \`ask_lime\` kind "decision" (with \`answers\`: "yes_no" or the option labels) only when work waits on Lime's answer; an answer to his own question or a passed final check is kind "result" (label answer|check), which goes to the Results tab and never blocks. Embed worker-checked screenshots or videos, opened only for the ASK (\`ask_lime\` validates formatting). For a merge sign-off pass \`on_approve\` {type:'merge', repo, worktree, branch, target}: ${APPROVED_MERGE_CLAIM}; you hear back only on a failed check, a changed rebase or a hedged answer. Use \`create_card\` and \`patch_card\` for ledger updates. ASK RULES the tools cannot check: show visual decisions as embedded images or videos, never describe them; never point at something without putting it on the card; when the ask comes from another agent's report, rewrite it into the decision, never paste the report; no HumanQuestion.md files, and never wait on the human in your session. patch_card fields: status, title, description, assignee, priority (\"next\", ahead of high, only when Lime asks for it), project, dependsOn, notes, notesAppend, brief, briefAppend, result, merge (false when closing a card as dropped without merging its branch), humanQAAppend {q} (a decision), resultsAppend {text, label: answer|check}  (Results tab), difficulty (easy|normal|hard: the assignee's model at its next fresh session), needs (a list of unity|network|chrome, null clears; tag every card whose work needs Unity batch runs with [\"unity\"], every card that needs network with [\"network\"] and every card that needs Claude in Chrome with [\"chrome\"]: its assignee gets the Unity broker or Codex network only while such a card is open, so an untagged Unity card's requests are refused). ${TESTS_FIRST_PROMPT_TEXT} The harness runs the checkpoint (${TESTS_READY_CLAIM}); do not reassign it or restart the agent yourself. REVIEW AND CLOSE: a worker's done goes to the reviewer agent, not to you; ${ACCEPT_CLAIM}, ${SEND_BACK_POOL_CLAIM}, with the fixes in its brief, and ${LEFTOVERS_CLAIM}. You get one mail per exception: needs_boss, ${SEND_BACK_CAP_CLAIM} (decide why it keeps failing and what happens), a merge failure the worker cannot fix, a close that needs Lime, or no live reviewer (PROTOCOL-BOSS.md, Closing a card). When closing a card as dropped / not-a-bug / wontfix, ${MERGE_FALSE_CLAIM}. A tests-first handoff states its uncovered steps (testsReady \`uncovered\`, or a \"Steps not covered by these tests\" section in a done message); ${UNCOVERED_CLAIM}. For PokeCamp, the harness derives the Token cost from the merge diff and stores it on the card: closing needs no tokens field, and ${NET_HIGHER_CLAIM}. ${UNJUDGED_CLAIM}. A real finding inside the card's scope goes back on the same card (Camp sends blocking ones back itself) and is judged "fixed" once fixed and re-reviewed; only one outside the card's scope gets a follow-up card, as {verdict:"real", card, outOfScope:"<why>"} or coverage {step, card, outOfScope}. WORKER RULES: ${CLOSE_CLAIM} A finishing worker writes its brief (no brief, no handoff). Dormant agents wake automatically when assigned work or mailed.`
     : meta.isDispatcher
     ? DISPATCHER_PROMPT_TEXT
     : meta.isAssistant
@@ -313,11 +322,11 @@ function renderRolePrompt(this: HiveManager, meta: AgentMeta,
     `1. At the START of a task, read ${inDir('memory.md')}. A card session's first prompt already carries its card, messages and branch state, so do not re-read them; otherwise the start message, an inbox nudge or a Stop-hook notice names the pending files in ${inDir('inbox')} and the task ids. Never reread ${inDir('inbox', '.done')}. ${inboxRules(meta.isGod)}`,
     `2. ${inDir('memory.md')} is a short CURRENT digest, under ${MEMORY_DIGEST_CAP} chars: durable facts, decisions, open threads. When it outgrows that, move older lines out with \`hive-archive --move "<fixed text>"\` (never Read the archive, it is megabytes) and keep memory.md a digest. Before recording a send failure, check it with \`hive-send --check-memory ${inDir('memory.md')}\`; a confirmed delivery is a \`message\` row in \`log.jsonl\` listing the recipient in \`delivered\`. For one message with a receipt, run \`hive-send <recipient> <act> <subject> <body>\`; it reports delivered, refused, or timeout. Check the id in \`log.jsonl\` before retrying a timeout.`,
     meta.isGod || meta.isDispatcher
-      ? `3. To ask another agent for something or share information, write ONE message JSON into ${inDir('outbox')}: {"to":"<agent-id>|boss|broadcast","act":"request|inform|propose|query|agree|refuse|done","subject":"...","body":"..."}, optionally "conversation" and "in_reply_to". Work reaches a worker only as a card, so request, query and propose go to boss. To send one of the recipient's cards back (a failed review, a rework request), add "rework":"<card-id>" and "escalate":false for small errors (a fix list), or "escalate":{"reason":"..."} when the model could not handle the problem (wrong approach, the same failure repeated); only the latter moves a card up one tier from the model that failed, and a rework without escalate is refused. The harness moves the card to todo and starts the recipient fresh on it. Only request, query and propose expect a reply; never reply to inform or done. NEVER write into another agent's folder: the orchestrator delivers your outbox.`
-      : `3. To ask another agent for something or share information, use \`inform {to, subject, body}\` for information and \`hive-send boss request|query|propose <subject> <body>\` to ask. Work reaches a worker only as a card, so request, query and propose go to boss. To send one of the recipient's cards back (a failed review, a rework request), add "rework":"<card-id>" and "escalate":false for small errors (a fix list), or "escalate":{"reason":"..."} when the model could not handle the problem (wrong approach, the same failure repeated); only the latter moves a card up one tier from the model that failed, and a rework without escalate is refused. The harness moves the card to todo and starts the recipient fresh on it. A send-back is a message JSON in ${inDir('outbox')}. Only request, query and propose expect a reply; never reply to inform or done. NEVER write into another agent's folder: the orchestrator delivers your messages.`,
+      ? `3. To ask another agent for something or share information, write ONE message JSON into ${inDir('outbox')}: {"to":"<agent-id>|boss|broadcast","act":"request|inform|propose|query|agree|refuse|done","subject":"...","body":"..."}, optionally "conversation" and "in_reply_to". ${WORK_AS_CARD_CLAIM} To send one of the recipient's cards back (a failed review, a rework request), add "rework":"<card-id>" and "escalate":false for small errors (a fix list), or "escalate":{"reason":"..."} when the model could not handle the problem (wrong approach, the same failure repeated). ${ESCALATE_CLAIM} ${REWORK_CLAIM} Only request, query and propose expect a reply; never reply to inform or done. NEVER write into another agent's folder: the orchestrator delivers your outbox.`
+      : `3. To ask another agent for something or share information, use \`inform {to, subject, body}\` for information and \`hive-send boss request|query|propose <subject> <body>\` to ask. ${WORK_AS_CARD_CLAIM} To send one of the recipient's cards back (a failed review, a rework request), add "rework":"<card-id>" and "escalate":false for small errors (a fix list), or "escalate":{"reason":"..."} when the model could not handle the problem (wrong approach, the same failure repeated). ${ESCALATE_CLAIM} ${REWORK_CLAIM} A send-back is a message JSON in ${inDir('outbox')}. Only request, query and propose expect a reply; never reply to inform or done. NEVER write into another agent's folder: the orchestrator delivers your messages.`,
     meta.isGod
       ? '4. At the END of a task, update memory.md so future-you remembers.'
-      : '4. At the END of a task, update memory.md so future-you remembers. Each card starts in a fresh session: when you end a turn with a todo card to start next (and none "doing"), the harness closes this session and starts a new one on that card. Never set your next card to "doing" in the turn that finished the last one: that edit is refused, so end the turn instead. Before ending a turn after finishing or blocking a card, make sure its status (patch_my_card or finish_card, see 5), any open question for the human (sent to boss for the ASK ME card) and memory.md say where things stand. After finish_card and an updated memory.md, the harness also closes a finished last card; later mail wakes you fresh on that handoff.',
+      : '4. At the END of a task, update memory.md so future-you remembers. ' + NEXT_CARD_CLAIM + ' ' + CARD_START_CLAIM + ' Before ending a turn after finishing or blocking a card, make sure its status (patch_my_card or finish_card, see 5), any open question for the human (sent to boss for the ASK ME card) and memory.md say where things stand. After finish_card and an updated memory.md, the harness also closes a finished last card; later mail wakes you fresh on that handoff.',
     section('ledgerLine', ledgerLine),
     { volatile: meta.isGod ? undefined : 'END OF TURN: end each turn with one short line: what you sent or did, card id, sha7. Do not restate it. A turn asking Lime something in the terminal may run longer.' },
     section('guardrailsLine', guardrailsLine),
@@ -357,14 +366,14 @@ export function sessionCardMap(this: HiveManager): Record<string, string> { retu
 /** The card a fresh session for `agentId` would start on: the first card its start prompt names,
  *  so the model pick and the prompt read one card (cards 2271, 2312). Undefined when only mail woke it. */
 export function sessionCard(this: HiveManager, agentId: string): (NudgeCard & WakeTask) | undefined {
-  return sessionCards(agentId, this.ledgerTasks() as Array<NudgeCard & WakeTask>, this.inbox(agentId))[0];
+  return this.offerCards(agentId, sessionCards(agentId, this.ledgerTasks() as Array<NudgeCard & WakeTask>, this.inbox(agentId))).cards[0];
 }
 
 /** The card a launch in progress is for: the model pick's card until the start prompt consumes it, then the
  *  card that prompt named. A card filed or moved in front meanwhile is not this launch's. */
 export function launchCard(this: HiveManager, agentId: string): (NudgeCard & WakeTask) | undefined {
   const id = this.pickedCards.get(agentId) ?? this.sessionCardIds.get(agentId);
-  const open = sessionCards(agentId, this.ledgerTasks() as Array<NudgeCard & WakeTask>, this.inbox(agentId));
+  const open = this.offerCards(agentId, sessionCards(agentId, this.ledgerTasks() as Array<NudgeCard & WakeTask>, this.inbox(agentId))).cards;
   return open.find((c) => c.id === id) ?? open[0];
 }
 
@@ -400,6 +409,41 @@ export function ledgerTasks(this: HiveManager): Array<Partial<HiveTask> & { note
 
 
 
+/** The cards a session starting now is handed, the first of them its own, recorded as such. */
+export function pickStartCards(this: HiveManager, agentId: string, tasks: ReturnType<typeof ledgerTasks>, inbox: ReturnType<HiveManager['inbox']>, picked?: string) {
+  const why = dormantWakeReason(agentId, tasks, []);
+  // In the order the next-card nudge uses, so the first one listed is the one to start.
+  let open = why ? this.offerCards(agentId, sessionCards(agentId, tasks as Array<NudgeCard & WakeTask>, inbox)).cards : [];
+  // The mailed card is what the session follows, so it outranks a pick left from an earlier wake (card 2312).
+  const mailed = mailedCardId(open, inbox);
+  open = putPickedFirst(open, mailed ?? picked);
+  if (open[0]?.id) {
+    this.sessionCardIds.set(agentId, open[0].id);
+    this.sessionBaselineDoing.set(
+      agentId,
+      new Set(tasks.filter((t) => t.assignee === agentId && t.status === 'doing' && typeof t.id === 'string').map((t) => t.id as string))
+    );
+    this.sessionSeq.set(agentId, (this.sessionSeq.get(agentId) ?? 0) + 1);
+  } else {
+    this.sessionCardIds.delete(agentId);
+    this.sessionBaselineDoing.delete(agentId);
+  }
+  const owned = this.offerCards(agentId, ownedStartCards(agentId, tasks as Array<NudgeCard & WakeTask>)).cards;
+  return { open, owned, mailed };
+}
+
+
+
+/** The launch's card left the agent while its folder was prepared: the same start, for the cards it holds now.
+ *  The handoff and the Boss's wake reason were read once, so they are carried over, not read again. */
+export function repickStart<S extends { text: string; input: StartWork; cardId?: string }>(this: HiveManager, meta: AgentMeta, start: S): S {
+  const { open, owned } = this.pickStartCards(meta.id, this.ledgerTasks(), this.inbox(meta.id));
+  const input: StartWork = { ...start.input, tasks: open.map((t) => startTaskOf(t)), owned, packet: undefined };
+  return { ...start, input, text: startPromptText(input), cardId: open[0]?.id ? String(open[0].id) : undefined };
+}
+
+
+
 /** The start prompt for a fresh spawn: the agent's work by id (open cards, pending
  *  mail, the Boss's wake reason) and the memory.md archive step when it is over the
  *  cap. `typeIt` says whether an idle-until-typed CLI (Claude) needs it typed: not for
@@ -407,27 +451,10 @@ export function ledgerTasks(this: HiveManager): Array<Partial<HiveTask> & { note
 export function startPrompt(this: HiveManager, meta: AgentMeta, dir: string, root: string): { text: string; typeIt: boolean; input: StartWork; namedIds: string[]; cardId?: string } {
   const tasks = this.ledgerTasks();
   const inbox = this.inbox(meta.id);
-  const why = dormantWakeReason(meta.id, tasks, []);
-  // In the order the next-card nudge uses, so the first one listed is the one to start.
-  let open = why ? sessionCards(meta.id, tasks as Array<NudgeCard & WakeTask>, inbox) : [];
   const picked = this.pickedCards.get(meta.id);
   this.pickedCards.delete(meta.id);
-  // The mailed card is what the session follows, so it outranks a pick left from an earlier wake (card 2312).
-  const mailed = mailedCardId(open, inbox);
-  open = putPickedFirst(open, mailed ?? picked);
-  if (open[0]?.id) {
-    this.sessionCardIds.set(meta.id, open[0].id);
-    this.sessionBaselineDoing.set(
-      meta.id,
-      new Set(tasks.filter((t) => t.assignee === meta.id && t.status === 'doing' && typeof t.id === 'string').map((t) => t.id as string))
-    );
-    this.sessionSeq.set(meta.id, (this.sessionSeq.get(meta.id) ?? 0) + 1);
-  } else {
-    this.sessionCardIds.delete(meta.id);
-    this.sessionBaselineDoing.delete(meta.id);
-  }
+  const { open, owned, mailed } = this.pickStartCards(meta.id, tasks, inbox, picked);
   if (picked && !mailed && open[0]?.id !== picked) this.appendLog({ kind: 'pick-card-mismatch', agentId: meta.id, picked, prompt: open[0]?.id ?? null });
-  const owned = ownedStartCards(meta.id, tasks as Array<NudgeCard & WakeTask>);
   // Wake and pick share one rule, so this never fires; if they drift, the prompt still lists the cards.
   const unpicked = open.length ? [] : owned.filter((c) => !c.waitingOn.length).map((c) => c.id);
   if (unpicked.length) {

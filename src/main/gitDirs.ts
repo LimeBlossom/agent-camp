@@ -29,6 +29,23 @@ export function gitDirsOf(tree: string): string[] {
   return out;
 }
 
+/** The sha `ref` (HEAD or refs/...) names in the working tree at `tree`, read from the ref files so no child runs.
+ *  Undefined when those files do not say (a missing tree or branch, a reftable repo). */
+export function refOnDisk(tree: string, ref: string): string | undefined {
+  const dirs = gitDirsOf(tree);
+  if (!dirs.length) return undefined;
+  // A linked worktree keeps its own HEAD and shares refs through the common dir, which gitDirsOf lists last.
+  const common = dirs[dirs.length - 1];
+  const read = (path: string): string | undefined => { try { return readFileSync(path, 'utf8'); } catch { return undefined; } };
+  let name = ref;
+  if (ref === 'HEAD') {
+    const head = read(join(dirs[0], 'HEAD'))?.trim();
+    if (!head?.startsWith('ref: ')) return head;
+    name = head.slice('ref: '.length);
+  }
+  return read(join(common, name))?.trim() || read(join(common, 'packed-refs'))?.split('\n').find((l) => l.endsWith(` ${name}`))?.split(' ')[0];
+}
+
 /** The root of the repo holding `dir` (dir itself or its nearest ancestor with a .git),
  *  or null. Never climbs to `ceiling` from below it: a home folder that is itself a repo
  *  would otherwise make every agent under it able to write the home repo's git dir. */

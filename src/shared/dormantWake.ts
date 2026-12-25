@@ -77,15 +77,20 @@ export function tasksOf(ledger: unknown): WakeTask[] {
  * `inbox/.done/`). A broadcast does not count: one reaches a dormant agent's disk
  * only when sent with `includeDormant`, and it is a floor-wide notice, not work
  * for that agent.
+ *
+ * `finished` names cards whose done waits in the outbox for its checks: they stay open in the ledger but are
+ * no work to wake for. Main passes it (HiveManager.ownWorkReason); the window cannot see the outbox.
  */
 export function dormantWakeReason(
   agentId: string,
   tasks: readonly WakeTask[],
-  inbox: readonly WakeMessage[]
+  inbox: readonly WakeMessage[],
+  finished?: (taskId: string) => boolean
 ): WakeReason | null {
   const taskIds = tasks
     .filter((t) => t.assignee === agentId && WORKING_STATUSES.has(String(t.status)) && !isCardBlocked(t, tasks))
-    .map((t) => String(t.id ?? '?'));
+    .map((t) => String(t.id ?? '?'))
+    .filter((id) => !finished?.(id));
   const messageIds = inbox
     .filter(mailWakesAgent)
     .map((m) => String(m.id ?? '?'));

@@ -35,7 +35,7 @@ import { seedSessionTranscript, resolveSessionCwd } from './transcript';
 import { analytics, isRendererMessageSurface, type SpawnFailReason } from './analytics';
 import * as integrations from './integrations';
 import { INTEGRATION_TEMPLATES, secretRefFor, validateBaseUrl, resolveUpstreamUrl, buildAuthHeaders } from '../shared/integrations';
-import { contextLaunch, withSettingsEnv } from './workerLaunch';
+import { contextLaunch, launchOffSonnet, withSettingsEnv } from './workerLaunch';
 import { openCards, type NudgeCard, isTerminalUserInput } from './todoNudge';
 import { mailWakesAgent, tasksOf, putPickedFirst } from '../shared/dormantWake';
 import { compactAtFor, PICHU_ID, PICHU_MODEL, PIKACHU_COMPACT_FLOOR_TOKENS, shouldCompactAfterDecision } from '../shared/bossLane';
@@ -43,6 +43,7 @@ import { claudeSessionCacheEnv } from '../shared/claudeCacheEnv';
 import { reportSpawnOutcome, restoreDormancyAfterRefusedSpawn } from './spawnWiring';
 import { type AgentProvider, inferAgentProvider, isClaudeProvider, providerPreset, installInfoForProvider, argsWithAutoModeFlag, nonInteractiveEnvForProvider } from '../shared/agentProvider';
 import { chooseInstallRung, buildMissingCliScript } from './cliInstall';
+import { beginInstall, installSettled } from './installWait';
 import { nodeIsUsable, detectNodeVersion, resolveNodeInstaller } from './nodeInstall';
 import { spawnRefusalReason, refusedGateResult } from './spawnGateResult';
 import { settlePooledSpawn } from './poolWakeRetry';
@@ -51,7 +52,8 @@ import { knowledge, memory, persist, syncKeepAwake, teardownPty, worktreeOrigins
 import { breakerToast, contextRule, emitContextTrigger, ptyForAgent, skillsResourceDir, syncDormancyWithRoster } from './mainBeats';
 import { agentJobManager, explicitWakeDispatches, forCardOf, nextOpenCard, agySlugAtEffort, spawnEffort, spawnModelArg } from './mainIpc';
 import { bootResume, checkRestartPending, doingCardIds, poolWakeError, poolWakeRetry } from './mainPool';
-import { agentLiveModel, checkpointRestarts, confirmedModels, hardLaunchError, limitWaits, liveSessions, pendingSwitches } from './mainEngine';
+import { agentLiveModel, checkpointRestarts, confirmedModels, hardLaunchError, limitWaits, liveSessions, noSonnetFor, pendingSwitches } from './mainEngine';
+import { parseModelTiers } from '../shared/modelTiers';
 import { liveModelOf } from './mainLimits';
 import { agentSdkScheduler, agentSdkWorker, creditsCardRunner, creditsLedger, sdkSpawnRefusalLogged } from './mainBrokers';
 import { runAgentSdkBeat } from './mainServices';
@@ -161,11 +163,12 @@ export function installSpawn(): void {
     }
   });
   creditsNotices = new CreditsOnlyNotices();
-  ipcMain.handle('pty:write', (_evt, id: string, data: string) => {
+  ipcMain.handle('pty:installSettled', (_evt, id: string) => installSettled(String(id)));
+  ipcMain.handle('pty:write', (_evt, id: string, data: string, byCamp?: boolean) => {
     if (typeof id !== 'string' || typeof data !== 'string') return { ok: false, error: 'invalid args' };
     const agentId = ptyToAgent.get(id);
     todoNudger.noteInput(agentId, data);
-    const result = ptyManager.write(id, data);
+    const result = byCamp ? ptyManager.write(id, data) : ptyManager.writeKeys(id, data);
     if (result.ok && agentId && liveSessions.get(agentId)?.provider === 'codex'
         && hive.isGod(agentId) && data && isTerminalUserInput(data)) {
       // A Stop or renderer reload can arrive while someone is still typing.
@@ -914,6 +917,7 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
       // to replace.
       if (res.ok && rung.command) {
         pendingInstallRelaunch.set(opts.id, { opts, owner, bin, rung: rung.kind });
+        beginInstall(opts.id);
         // The auto-installer PTY is running; agent_install_finished on its exit says
         // whether it actually produced an agent (rung is non-manual here by construction).
         analytics.track('agent_install_started', { provider, rung: rung.kind });
@@ -1205,6 +1209,18 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
       ...(resumeNotFound ? { resumeNotFound: true } : {})
     };
   }
+  // Game design and writing never start on Sonnet, whatever chose the model above (shared/noSonnet.ts).
+  const sonnetBan = opts.hive && !opts.hive.isGod ? noSonnetFor(agentId) : undefined;
+  if (sonnetBan) {
+    const up = launchOffSonnet({ command: opts.command, args: opts.args ?? [] }, provider, parseModelTiers(readConfig().modelTiers), sonnetBan);
+    if ('error' in up) {
+      logSpawnRefusal(agentId, up.error);
+      return { ok: false, error: up.error };
+    }
+    opts.command = up.command;
+    opts.args = up.args;
+    if (up.lifted) hive.appendLog({ kind: 'sonnet-lifted', agentId, work: sonnetBan, ...up.lifted });
+  }
   // Remember which agent owns this PTY so closing the tab can archive it. A
   // live terminal means active — ensureAgent above already cleared `archived`.
   if (opts.hive?.id) {
@@ -1222,7 +1238,7 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
     workerWake.noteSpawn(opts.id);
     try {
       // The session's one card is the one its start prompt names (card 2478), so the gate and the prompt agree.
-      const cards = putPickedFirst(openCards(opts.hive.id, tasksOf(hive.tasks()) as NudgeCard[]), hive.sessionCardOf(opts.hive.id));
+      const cards = putPickedFirst(hive.offerCards(opts.hive.id, openCards(opts.hive.id, tasksOf(hive.tasks()) as NudgeCard[])).cards, hive.sessionCardOf(opts.hive.id));
       todoNudger.begin(opts.hive.id, cards.map((c) => String(c.id)), cards.filter((c) => c.status === 'doing').map((c) => String(c.id)));
     }
     catch { todoNudger.forget(opts.hive.id); }
@@ -1291,6 +1307,8 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
   }
   // After model selection and hive injection, so every launch path gets its cap; withSettingsEnv below makes it win over the user's settings.
   Object.assign(opts, contextLaunch(opts, provider, contextRule('compact'), compactAtFor(agentId, readConfig().agentAutoCompactAt?.[agentId])));
+  // Its subagents follow the session's own model rather than the Sonnet worker default.
+  if (sonnetBan && opts.env) delete opts.env.CLAUDE_CODE_SUBAGENT_MODEL;
   if (localOnly !== isLocalOnlyAgent(readConfig(), agentId)) {
     return { ok: false, error: 'Local-only policy changed during launch. Retry the launch.' };
   }

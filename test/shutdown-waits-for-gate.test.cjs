@@ -85,7 +85,9 @@ test('wiring: shutdown holds before wrap-up, drains before teardown, releases on
   assert.ok(shutdown.indexOf('shutdownGate.drain(') < shutdown.indexOf("teardownAndQuit('close')"), 'drain precedes teardown');
   assert.match(shutdown, /cancel: \(\) => \{[^}]*shutdownGate\.release\(\)/);
   assert.match(pool.slice(pool.indexOf('function setRestartPending('), pool.indexOf('export function currentFloorWork')), /shutdownGate\.hold\(\)/);
-  assert.match(pool, /restartResumer\.drain\(requestedAtMs, isCancelled\)/, 'the restart drain, not a second one');
-  assert.match(pool, /gates: \[\.\.\.hive\.batchGateRuns\]/);
+  assert.match(pool, /restartResumer\.waitGate\(isCancelled\)[\s\S]{0,120}restartResumer\.drainTools\(/, "the restart's waits, not a second drain");
+  const floor = pool.slice(pool.indexOf('export function currentFloorWork'), pool.indexOf('export function parkQuietSessions'));
+  assert.match(floor, /const gates = hive\.runningGates\(\)/);
+  assert.equal(floor.match(/return \{ \.\.\.work,[^}]*gates \}/g)?.length, 2, 'the gate is on every reading, a busy floor too');
   assert.match(read('src/main/mainBoot.ts'), /released: \(\) => \{ shutdownGate\.releasePending\(\(\) => campShutdown\?\.label === 'shutdown'\)/);
 });

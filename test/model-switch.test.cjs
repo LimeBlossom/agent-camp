@@ -54,6 +54,18 @@ test('a restart marked now does not wait for a busy session to go quiet, but sti
   assert.equal(closing.s.restarts.length, 0);
 });
 
+test('an escalation on a restart still queued drops its pin on the old entry; one already asked for is left alone', async () => {
+  const busy = rig({ quiet: false });
+  assert.equal((await busy.sw.freshRestart('worker', 'checkpoint')).state, 'pending');
+  assert.ok(busy.sw.pinned('worker', () => true));
+  busy.sw.repickQueued('worker');
+  assert.equal(busy.sw.pinned('worker', () => true), null);
+  const asked = rig();
+  assert.equal((await asked.sw.freshRestart('worker', 'checkpoint')).state, 'switching');
+  asked.sw.repickQueued('worker');
+  assert.ok(asked.sw.pinned('worker', () => true));
+});
+
 test('a timed-out checkpoint restart drops its retry and one-shot pin', async () => {
   const { s, sw } = rig();
   assert.equal((await sw.freshRestart('worker', 'checkpoint')).state, 'switching');

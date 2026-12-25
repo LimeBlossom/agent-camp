@@ -218,3 +218,27 @@ test('a held ask on a card nobody is working on is released when its review pass
   await settle();
   assert.equal(f.openAsks().length, 1);
 });
+
+test('(a) a merge ask held for its review is kept when the card has an older Boss ask withdrawn (camp-held-ask-reported-as-lost)', async (t) => {
+  const f = await floor(t, { humanQA: [{ q: 'Old ask?', askedBy: 'god-1', askedAt: '2026-12-24T18:00:00Z', dismissedAt: '2026-12-24T19:19:00Z' }] });
+  f.hive.setMergeReviewer(fakeReviewer({}));
+  const body = { id: 'c', humanQAAppend: { q: `${Q}\n\n${approveReplyLine({ branch: BRANCH, target: TARGET, head: f.repos.tip() })}` }, approveAction: { type: 'merge', repo: REPO, worktree: WT, branch: BRANCH, target: TARGET, head: f.repos.tip() } };
+  const r = f.hive.applyTaskMessage('god-1', 'task-patch', JSON.stringify(body));
+  assert.equal(r.ok, true, String(r.reason));
+  assert.equal(r.reason, undefined);
+  assert.equal(f.get().heldAsk?.entry?.q, body.humanQAAppend.q, 'the new ask is kept on the card as heldAsk');
+});
+
+test('(a) a held merge ask that its drive releases at a clean fixed head before the check is kept (camp-held-ask-reported-as-lost)', async (t) => {
+  const f = await floor(t, { humanQA: [{ q: 'Old ask?', askedBy: 'god-1', askedAt: '2026-12-24T18:00:00Z', dismissedAt: '2026-12-24T19:19:00Z' }] });
+  const rv = fakeReviewer({});
+  f.hive.setMergeReviewer(rv);
+  f.repos.commit();
+  rv.status[f.repos.tip()] = { state: 'clean' };
+  const body = { id: 'c', humanQAAppend: { q: `${Q}\n\n${approveReplyLine({ branch: BRANCH, target: TARGET, head: TIP })}` }, approveAction: { type: 'merge', repo: REPO, worktree: WT, branch: BRANCH, target: TARGET, head: TIP } };
+  const r = f.hive.applyTaskMessage('god-1', 'task-patch', JSON.stringify(body));
+  await settle();
+  assert.equal(r.ok, true, String(r.reason));
+  assert.equal(r.reason, undefined);
+  assert.equal((f.get().humanQA ?? []).filter((e) => e.q?.startsWith('**Merge the feature?**')).length, 1, 'the released ask is on the card once');
+});

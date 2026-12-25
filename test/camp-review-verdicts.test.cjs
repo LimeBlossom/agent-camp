@@ -112,7 +112,7 @@ test('the Boss merge tool given a card id records the merge on the card; without
   assert.equal(files.length, 1);
   const msg = JSON.parse(fs.readFileSync(path.join(outbox, files[0]), 'utf8'));
   assert.equal(msg.to, 'harness'); assert.equal(msg.act, 'task-patch');
-  assert.deepEqual(msg.body, { id: 'c1', mergesAppend: { sha: tip, repo, target: 'main' } });
+  assert.deepEqual(msg.body, { id: 'c1', mergesAppend: { sha: tip, repo, target: 'main', source: tip } });
   fs.rmSync(outbox, { recursive: true });
   assert.equal(run(undefined).ok, true);
   assert.equal(fs.existsSync(outbox), false);

@@ -170,5 +170,6 @@ test('the memory.md promptLine is one line under 300 chars and names every reade
     assert.equal(memoryCommandRefusal(sample), null, 'the guard allows: ' + sample);
   }
   for (const w of ['Edit/Write', 'echo/printf >>', 'hive-archive --move']) assert.ok(MEMORY_GUARD_PROMPT_LINE.includes(w), w);
-  assert.ok(memoryCommandRefusal('cat memory.md && python3 fix.py'), 'a chained non-read is refused');
+  assert.ok(memoryCommandRefusal('cat memory.md && python3 fix.py memory.md'), 'a chained non-read naming memory.md is refused');
+  assert.equal(memoryCommandRefusal('cat memory.md && python3 fix.py'), null, 'an unrelated chained command passes');
 });

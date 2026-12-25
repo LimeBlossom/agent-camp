@@ -84,7 +84,7 @@ async function reclaim(f, { dryRun = false, days = LEFTOVER_IDLE_DAYS + 3, rdeps
   const now = Date.now() + days * DAY;
   const found = list ?? await scanLeftovers([f.repo], [], {}, deps(now));
   const events = [];
-  const report = await runReclaim(found, { scratchRoot: f.scratch, agents: [], tasks: [], cited: [], dryRun, nowMs: now, log: (e) => events.push(e) }, rdeps);
+  const report = await runReclaim(found, { scratchRoot: f.scratch, hiveRoot: path.join(f.scratch, 'no-hive'), agents: [], tasks: [], cited: [], dryRun, nowMs: now, log: (e) => events.push(e) }, rdeps);
   return { report, events };
 }
 const archiveRefs = (repo) => git(repo, 'for-each-ref', '--format=%(refname)', ARCHIVE_REF_PREFIX + '/').split('\n').filter(Boolean);

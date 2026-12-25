@@ -104,7 +104,7 @@ async function setupFloor(t, repos, runReview, { enabled = true } = {}) {
     saveState: (s) => { stored = JSON.parse(JSON.stringify(s)); }
   });
   hive.setMergeReviewer?.(reviewer);
-  hive.setMergeListener((m) => { void reviewer.onMerged(m); });
+  hive.setMergeReviewListener((m) => { void reviewer.onMerged(m); });
 
   hive.writeTasks([{
     id: 'c', title: 'Card', assignee: 'w1', status: 'doing', project: 'PokeCamp', branch: BRANCH, steps: [{ title: 'work', kind: 'code' }], tokens: { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'boss', reason: 'fixture' },  dependsOn: [],

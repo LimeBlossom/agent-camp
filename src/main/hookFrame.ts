@@ -31,6 +31,8 @@ export const RESPONSE_TOOLS = Object.keys(CUT_PARTS);
 
 /** Bytes kept free under the limit while cutting, for the `truncated` list itself. */
 const CUT_SLACK_BYTES = 2048;
+/** A shim with no guarded call exits empty after this much silence from Camp. */
+const SHIM_FAIL_OPEN_MS = 5000;
 /** A string this short is never cut. */
 const MIN_CUT_CHARS = 1024;
 
@@ -50,6 +52,11 @@ export function cutHidesCommand(toolName: string | undefined, truncated: unknown
  *     PreToolUse whose connection closes with no answer (an oversized frame the server
  *     dropped) finishes with campDeny instead of a silent allow. No connection at all (Camp
  *     not running) still exits 0 as before.
+ *     It also owns the shim's time limit. HIVE_HOOK_GUARD_WAIT_MS (or guardWaitMs, for a shim
+ *     no Claude session uses) marks a PreToolUse as guarded: no answer in that time refuses the
+ *     call. Anything else, and every Claude session, exits empty after 5 s of silence.
+ *     HIVE_HOOK_SHIM_WAIT_MS replaces either wait; 0 removes the timer, so the shim ends only
+ *     on the server's verdict (reply, close or socket error).
  */
 export const HOOK_FRAME_JS = `
 const CAMP_FIELDS = ${JSON.stringify(HOOK_PAYLOAD_FIELDS)};
@@ -126,9 +133,10 @@ function campFrame(raw) {
 function campDeny(reason) {
   return JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: reason } });
 }
-function campRequest(net, sock, payload, finish) {
+function campRequest(net, sock, payload, finish, guardWaitMs) {
   const f = campFrame(payload);
   const pre = payload.hook_event_name === 'PreToolUse';
+  const guardWait = pre ? Number(process.env.HIVE_HOOK_GUARD_WAIT_MS) || guardWaitMs || 0 : 0;
   let resp = '';
   let connected = false;
   let finished = false;
@@ -142,13 +150,28 @@ function campRequest(net, sock, payload, finish) {
     }
     finish(resp);
   };
+  const refuse = (why) => {
+    if (finished) return;
+    finished = true;
+    finish(campDeny('Denied by Camp: ' + why + ', so this call was not checked and did not run. This is not a refusal of the call itself: try the same call again.'));
+  };
+  const wait = process.env.HIVE_HOOK_SHIM_WAIT_MS;
+  if (wait !== '0') setTimeout(() => {
+    if (guardWait) refuse('the safety check timed out'); else process.exit(0);
+  }, Number(wait) || guardWait || ${SHIM_FAIL_OPEN_MS}).unref();
+  // Camp not running (no socket, or nobody listening on it) must not stop a worker.
+  const unreachable = (e) => {
+    const code = e && e.code;
+    if (guardWait && code !== 'ENOENT' && code !== 'ECONNREFUSED') refuse('the safety check could not be reached (' + (code || e) + ')');
+    else process.exit(0);
+  };
   try {
     const c = net.createConnection(sock, () => { connected = true; c.write(f.text + '\\n'); });
     c.setEncoding('utf8');
     c.on('data', (d) => { resp += d; });
     c.on('end', () => end(false));
     c.on('close', () => end(false));
-    c.on('error', () => { if (connected && pre) end(true); else process.exit(0); });
-  } catch (_) { process.exit(0); }
+    c.on('error', (e) => { if (connected && pre) end(true); else unreachable(e); });
+  } catch (e) { unreachable(e); }
 }
 `;

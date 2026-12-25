@@ -41,6 +41,7 @@ import {
 } from '../shared/triggers';
 import type { DropFolderConfig } from './dropFolders';
 import type { MessageRoutesConfig } from './messageRoutes';
+import type { StudioHookLimits } from './studioHookLimits';
 
 /** A recurring auto-dispatched mission fired on an interval by the scheduler. */
 export interface ScheduledMission {
@@ -219,6 +220,8 @@ export interface KnowledgeGraphConfig {
 export interface HarnessConfig {
   /** IANA zone every agent-facing time is rendered in (e.g. America/Chicago). Unset = America/Chicago. */
   timeZone?: string;
+  /** Fresh viewers per visual PASS on object art and how many must name it (card 582). Unset = 2 of 3. */
+  visualBlindVotes?: { count?: number; need?: number };
   /** Operator-owned worker pool settings. Omitted settings use the defaults. */
   poolAssignment?: {
     workers?: Record<string, { kinds: Array<'code' | 'research' | 'neural-net'>; projects: string[]; needs?: Array<'unity' | 'network' | 'chrome'> }>;  };
@@ -251,6 +254,9 @@ export interface HarnessConfig {
   /** Agent ids whose whole CLI process runs in the bubblewrap jail (main/agentJail.ts).
    *  Unset or empty: nobody. */
   sandboxedAgents?: string[];
+  /** Folders under ~/.claude that workers may propose changes to (main/claudeProposal.ts), relative to it.
+   *  Unset: ["bin/daily-review"]. The live folder stays read-only in the jail. */
+  claudeWritableDirs?: string[];
   /** Agents permitted to run only on the local Ollama alias inside the jail. */
   localOnlyAgents?: string[];
   /** Agents opted in to stay resident on one warm PTY across idle and card boundaries,
@@ -321,6 +327,15 @@ export interface HarnessConfig {
   unityMaxMemPressureAvg10?: number;
   /** Minutes without log, console or Library activity before a Unity run is killed as hung; 0 disables. Unset = 15 (45 for -runTests). */
   unityStallMinutes?: number;
+  /** Minutes without progress before a Unity run that hung while starting the editor is killed and run once more by itself;
+   *  0 disables. Unset = 2. */
+  unityStartupStallMinutes?: number;
+  /** The same for a Unity run still in its first asset import, which the timeout a request asks for does not count;
+   *  0 disables. Unset, negative or above 1440 = 30. */
+  unityImportStallMinutes?: number;
+  /** Minutes after its start at which an agent's Unity run is ended, import included; a merge-gate run also ends at the
+   *  timeout it asked for. Read when a run starts. Unset, not above 0 or above 1440 = 120. */
+  unityRunLimitMinutes?: number;
   /** Seconds between one agent's Unity run starts. Unset = 300. */
   unityAgentCooldownSec?: number;
   /** Seconds a Unity slot freed by a merge-gate run is kept from agents for the gate's next request; 0 disables.
@@ -335,6 +350,9 @@ export interface HarnessConfig {
   /** Files the WWR gate reads that the target may change under a finished green run before the gate runs again; up to
    *  this many, a clean merge of the tested change lands on that green. Unset or not a whole number of 1 or more = 40. */
   gtGreenCarryMaxFiles?: number;
+  /** Time limits in ms of the safety hooks Camp runs for non-Claude workers: guardMs, adviceMs, adviceTotalMs, shimMs.
+   *  Unset keys = STUDIO_HOOK_LIMITS_DEFAULT; a bad value or key = all defaults. shimMs applies from a worker's next start. */
+  studioHookLimits?: Partial<StudioHookLimits>;
   /** Regexes naming the player builds and lightmap bakes of which one runs at a time, each tried against executeMethod and
    *  the joined args. Unset, empty or an invalid regex = UNITY_HEAVY_PATTERNS_DEFAULT. */
   unityHeavyMethods?: string[];

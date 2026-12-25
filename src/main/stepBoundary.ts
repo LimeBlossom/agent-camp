@@ -9,6 +9,9 @@ import type { SwitchResult } from './modelSwitch';
 
 export interface StepAgentView { id: string; name: string; isGod: boolean; live: boolean }
 
+/** Process claim (test/process-claims.test.cjs). Prompts and docs interpolate it. */
+export const STEP_CLAIM = 'a next step of another kind, or one needing a stronger engine, starts in a fresh session with a harness handoff';
+
 export interface StepBoundaryDeps {
   agent(id: string): StepAgentView | null;
   needsHardRepick?(id: string): boolean;

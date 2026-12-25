@@ -25,8 +25,12 @@ function ledger(workers) {
 }
 const ask = (text, over = {}) => engineLedgerAsk(text, NOW, { readings: {}, openAskExists: false, ...over });
 
-test('code, research, writing, design, neural-net, coverage and unknown kinds never get codex', () => {
-  for (const k of ['code', 'research', 'writing', 'design', 'neural-net', 'coverage', undefined, 'not-a-kind']) {
+test('writing starts on agy, where the writing model runs, and never gets codex', () => {
+  assert.deepEqual(defaultEnginesForKind('writing'), ['agy', 'claude', 'agy-claude']);
+});
+
+test('code, research, design, game-design, neural-net, coverage and unknown kinds never get codex', () => {
+  for (const k of ['code', 'research', 'design', 'game-design', 'neural-net', 'coverage', undefined, 'not-a-kind']) {
     const e = defaultEnginesForKind(k);
     assert.deepEqual(e, ['claude', 'agy-claude', 'agy'], String(k));
     assert.equal(e.includes('codex'), false);

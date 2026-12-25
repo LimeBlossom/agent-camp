@@ -13,7 +13,8 @@ import { cardNickname } from '@shared/cardNickname';
 import { linkCardIds, siblingRoots } from '@/markdown/mdLinks';
 import { useRtl } from '@/i18n/useDirection';
 import { useCardFiles } from './cardFiles';
-import { OpenAskAnswer } from './OpenAskAnswer';
+import { OlderAskAnswer, OpenAskAnswer } from './OpenAskAnswer';
+import { UnsentReplies } from './UnsentReplies';
 import { CardRelations } from './CardRelations';
 
 export { useCardFiles };
@@ -219,8 +220,6 @@ export function AskMeTab() {
   const agents = useStore((s) => s.agents);
   const restorable = useStore((s) => s.restorableAgents);
   const [tasks, setTasks] = useState<HiveTask[]>([]);
-  // Drafts live in the STORE (keyed by task id): switching tabs unmounts this
-  // view, and a half-typed answer must survive the round trip.
   const openTaskDetail = useStore((s) => s.openTaskDetail);
   const { rootsFor, openFile } = useCardFiles();
   const [sending, setSending] = useState<string | null>(null);
@@ -315,6 +314,7 @@ export function AskMeTab() {
     // memory viewer uses. Pixelify Sans (font-ui) is too chunky for prose like
     // questions and answers. Display/badge bits keep their explicit faces.
     <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', background: 'var(--cth-paper-200)', padding: 10, display: 'flex', flexDirection: 'column', gap: 10, fontFamily: 'var(--cth-font-mono)' }}>
+      <UnsentReplies tasks={tasks} />
       <ProjectFilter filter={filter} total={allWaiting.length} />
       {allWaiting.length > 0 && <AskSortControl sort={askSort} onChange={setAskSort} />}
       {waiting.length === 0 && project && allWaiting.length > 0 && (
@@ -332,6 +332,7 @@ export function AskMeTab() {
       )}
       {waiting.map((t) => {
         const asks = openAsks(t);
+        const answered = (humanQA: HumanQA[]) => setTasks((all) => all.map((x) => (x.id === t.id ? { ...x, humanQA } : x)));
         const stuck = dependentsTree(t.id, tasks);
         const prio = askPriority(t, openQuestion(t), tasks, nowMs);
         return (
@@ -396,6 +397,7 @@ export function AskMeTab() {
                     <div style={{ fontSize: 11, color: 'var(--cth-ink-500)', marginBottom: 2 }}>{askedWhen(open.askedAt)}</div>
                   )}
                   <MarkdownPreview source={linkCardIds(open.q, tasks.map((x) => x.id))} variant="card" roots={[...rootsFor(t), ...siblingRoots(rootsFor(t), open.q)]} onOpenFile={openFile} onOpenCard={openTaskDetail} />
+                  {open !== openQuestion(t) && <OlderAskAnswer task={t} open={open} onAnswered={answered} />}
                 </div>
               ))}
 
@@ -404,7 +406,7 @@ export function AskMeTab() {
                 task={t}
                 open={openQuestion(t)!}
                 merge={hasMergeAction(t, openQuestion(t))}
-                onAnswered={(humanQA) => setTasks((all) => all.map((x) => (x.id === t.id ? { ...x, humanQA } : x)))}
+                onAnswered={answered}
               >
                 {(t.humanQA?.filter((e) => e.a).length ?? 0) > 0 && (
                   <button

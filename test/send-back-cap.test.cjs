@@ -70,3 +70,42 @@ test('design rounds do not count toward the cap', async (t) => {
   assert.equal(harness(2).ok, true);
   assert.equal(card().bossTriage, undefined);
 });
+
+const LISTS = {
+  top: [{ provider: 'claude', model: 'claude-fable-5-2' }], strong: [{ provider: 'claude', model: 'claude-opus-5-6' }],
+  medium: [{ provider: 'claude', model: 'claude-sonnet-5-6' }], light: [{ provider: 'claude', model: 'claude-haiku-5-5' }]
+};
+
+test('ESCALATE_CLAIM: only a reason or the third Camp review send-back escalates the card, and a rework without escalate is refused', async (t) => {
+  const { ESCALATE_CLAIM, SEND_BACK_CAP_CLAIM } = loadTs('src/main/hiveTypes.ts');
+  assert.match(ESCALATE_CLAIM, /^Only \{"reason"\} or Camp review send-back 3\+ starts the next session .*; a rework without escalate is refused\.$/);
+  assert.equal(SEND_BACK_CAP_CLAIM, 'a third send-back (held for you after 2 since your last rework)');
+  const f = await floor(t);
+  f.hive.setModelTiersSource(() => LISTS);
+  f.harness(1); f.harness(2);
+  assert.ok(!f.card().escalation, 'two review send-backs do not escalate');
+  assert.equal(f.harness(3).ok, false, 'the next one is held');
+  f.bossRework();
+  assert.ok(!f.card().escalation, 'a Boss rework with escalate false does not');
+  assert.equal(f.harness(4).ok, true);
+  assert.ok(f.card().escalation, 'the third review send-back that lands escalates');
+
+  const g = await floor(t);
+  g.hive.setModelTiersSource(() => LISTS);
+  const send = (extra) => g.hive.applyRework('god-1', { id: 'r', from: 'god-1', to: 'w1', act: 'request', subject: 's', body: 'b', rework: 'c', timestamp: new Date().toISOString(), ...extra });
+  assert.equal(send({ escalate: { reason: 'wrong approach' } }).ok, true);
+  assert.ok(g.card().escalation, 'a reason escalates on the first send-back');
+
+  const h = await floor(t);
+  fs.writeFileSync(path.join(h.hive.root(), 'agents', 'god-1', 'outbox', 'no-escalate.json'), JSON.stringify({ to: 'w1', act: 'request', subject: 's', body: 'b', rework: 'c' }), 'utf8');
+  h.hive.routeOnce();
+  assert.equal(h.card().status, 'doing', 'refused: the card did not move');
+  assert.ok(!h.card().sendBacks);
+});
+
+test('ONE_TIER_UP_CLAIM: an escalated card starts one tier above the failed model, capped at top', () => {
+  const { ONE_TIER_UP_CLAIM, escalationTarget } = loadTs('src/shared/modelTiers.ts');
+  assert.equal(ONE_TIER_UP_CLAIM, 'one tier above the model that failed (capped at top)');
+  const next = { light: 'medium', medium: 'strong', strong: 'top', top: 'top' };
+  for (const [from, to] of Object.entries(next)) assert.equal(escalationTarget(LISTS, LISTS[from][0]).tier, to, from);
+});

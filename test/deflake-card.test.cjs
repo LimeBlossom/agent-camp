@@ -112,3 +112,53 @@ test('a deflake card has no tests step even when tests is stored true; a normal 
   }
   assert.equal(cardSteps({ id: 'task-2', title: 'Add a thing', kind: 'code' }).some(isTestsStep), true);
 });
+
+// A whole-file timeout on an overloaded machine is the machine's: no test edit can fix it. The flake carries the load
+// read when the file timed out; the machine passed to suiteFlakeSeen is the one at report time, and never decides it.
+const timeoutAt = (load1) => ({ file: FILE, test: FILE, message: 'test timed out after 120000ms', timeout: true, load: { load1, cpus: 32 } });
+const timedOut = timeoutAt(175);
+const calmTimedOut = timeoutAt(8);
+const OVERLOADED = () => ({ load1: 175, cpus: 32 });
+const CALM = () => ({ load1: 8, cpus: 32 });
+
+test('a whole-file timeout on an overloaded machine logs gate-load and files no card', async (t) => {
+  const { hive, deflakes, logKinds, logRows } = await floor(t);
+  hive.suiteFlakeSeen('task-merging', timedOut, undefined, CALM);
+  assert.equal(deflakes().length, 0);
+  assert.ok(logKinds().includes('suite-flake'), 'the flake is still logged');
+  const [row, ...more] = logRows().filter((r) => r.kind === 'gate-load');
+  assert.equal(more.length, 0);
+  assert.equal(row.load1, 175);
+  assert.equal(row.cpus, 32);
+  assert.deepEqual(row.files, [FILE]);
+});
+
+test('a whole-file timeout on an overloaded machine does not extend an open card', async (t) => {
+  const { hive, deflakes, logKinds } = await floor(t);
+  hive.suiteFlakeSeen(null, { file: FILE, test: 'a' }, undefined, CALM);
+  const before = deflakes()[0].description;
+  hive.suiteFlakeSeen('task-merging', timedOut, undefined, OVERLOADED);
+  assert.equal(deflakes()[0].description, before);
+  assert.equal(logKinds().includes('deflake-card-extended'), false);
+});
+
+test('a whole-file timeout without overload still files a card', async (t) => {
+  const { hive, deflakes } = await floor(t);
+  hive.suiteFlakeSeen('task-merging', timeoutAt(32), undefined, OVERLOADED);
+  assert.equal(deflakes().length, 1);
+});
+
+test('a failed assertion and a crash still file a card on an overloaded machine', async (t) => {
+  const { hive, deflakes } = await floor(t);
+  hive.suiteFlakeSeen('task-merging', { file: FILE, test: 'a', message: 'expected 1' }, undefined, OVERLOADED);
+  hive.suiteFlakeSeen('task-merging', { file: 'test/crash.test.cjs', test: 'test/crash.test.cjs', message: 'test failed' }, undefined, OVERLOADED);
+  assert.equal(deflakes().length, 1);
+  assert.equal(hive.tasks().tasks.filter((x) => x.title === 'Deflake test/crash.test.cjs').length, 1);
+});
+
+test('a timeout whose load was not read files a card', async (t) => {
+  const { hive, deflakes } = await floor(t);
+  const { load, ...unread } = calmTimedOut;
+  hive.suiteFlakeSeen('task-merging', unread, undefined, OVERLOADED);
+  assert.equal(deflakes().length, 1);
+});

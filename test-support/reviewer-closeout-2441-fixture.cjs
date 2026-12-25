@@ -118,9 +118,10 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
     fs.writeFileSync(path.join(dir, 'm-' + Date.now() + '-' + Math.random().toString(36).slice(2) + '.json'), JSON.stringify(msg));
     f.sends.push(Promise.resolve(f.hive.routeOnce()));
   };
-  f.done = () => writeOut('w1', {
+  f.done = (extra = {}) => writeOut('w1', {
     to: 'boss', act: 'done', subject: ID + ' done', cardId: ID,
-    body: 'Branch: ' + BRANCH + '\nnode --test test/ok.test.cjs: 1 passed, 0 failed\nTokens: no change to turns, wakes, mails, nudges or prompt text, net: same because only feature code changed.'
+    body: 'Branch: ' + BRANCH + '\nnode --test test/ok.test.cjs: 1 passed, 0 failed\nTokens: no change to turns, wakes, mails, nudges or prompt text, net: same because only feature code changed.',
+    ...extra
   });
   f.ledger = () => f.hive.readLedger();
   f.card = (id = ID) => f.ledger().find((c) => c.id === id);

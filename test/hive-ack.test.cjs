@@ -13,7 +13,6 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { hiveSource } = require('../test-support/main-source.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { HookServer } = loadTs('src/main/hooks.ts');
@@ -102,8 +101,10 @@ test('the wake nudges tell workers to ack with hive-ack as the session prompt sa
   assert.match(inboxNudgeText(['m1']), /ack with hive-ack as your session prompt says/);
   const h = await hiveIn(t);
   assert.match(fs.readFileSync(path.join(h.root, 'PROTOCOL.md'), 'utf8'), /hive-ack <id>/);
-  const src = hiveSource();
-  const rule1 = src.split('\n').find((l) => l.includes('1. At the START of a task'));
-  assert.match(rule1, /inboxRules\(/, 'the start-of-task rule in every agent prompt carries the inbox rules');
-  assert.match(src, /function inboxRules[\s\S]*?hive-ack <id>/, 'inboxRules names hive-ack');
+  const home = path.dirname(h.root);
+  for (const isGod of [false, true]) {
+    const prompt = new HiveManager(() => home).injectedPrompt({ id: 'bulb-1', name: 'Bulb', provider: 'codex', cwd: home, isGod }, path.join(h.root, 'agents', 'bulb-1'), h.root, false, false, undefined, '');
+    const rule1 = prompt.split('\n').find((l) => l.includes('1. At the START of a task'));
+    assert.match(rule1, /hive-ack <id>/, 'the start-of-task rule in every agent prompt names hive-ack');
+  }
 });

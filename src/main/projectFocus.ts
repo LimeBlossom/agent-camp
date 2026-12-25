@@ -31,8 +31,9 @@ export function writeProjectFocus(hiveRoot: string, project: string | null, setB
   fs.renameSync(tmp, file);
 }
 
-/** Moves cards of the focus project to the front, each group keeping its order. No focus returns the list as given. */
-export function focusFirst<T extends { project?: unknown }>(cards: readonly T[], focus: string | null | undefined): T[] {
+/** Cards marked as blocking the focus project's merges, then the focus project's cards, then the rest, each group keeping its order. No focus returns the list as given. */
+export function focusFirst<T extends { project?: unknown; blocksMergesOf?: unknown }>(cards: readonly T[], focus: string | null | undefined): T[] {
   if (!focus) return [...cards];
-  return [...cards.filter((c) => c.project === focus), ...cards.filter((c) => c.project !== focus)];
+  const rank = (c: T): number => c.blocksMergesOf === focus ? 0 : c.project === focus ? 1 : 2;
+  return [...cards].sort((a, b) => rank(a) - rank(b));
 }

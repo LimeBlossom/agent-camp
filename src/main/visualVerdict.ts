@@ -10,7 +10,10 @@ import * as fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { isArtCard } from '../shared/workKind';
 import { approveAsked } from '../shared/approveAsked';
+import { isVisualAskText } from '../shared/visualAsk';
 import { approvalSourceOf } from './bossHoldRouting';
+import { GENERATED_PATHSPEC, git as approvedGit } from './approvedMerge';
+import { compareRebase } from './cleanRebase';
 
 export const VISUAL_VERDICT_ACT = 'visual-verdict';
 
@@ -22,7 +25,67 @@ export interface VisualVerdict {
   imageSha256: string;
   at: string;
   question: string;
+  /** The thing the art depicts ("crowbar|pry bar": accepted names), or "none: <what it shows>" for effects and layout. */
+  depicts?: string;
+  /** What looks right or wrong, compared with the reference. */
+  comparison?: string;
+  reference?: VisualImage;
+  blind?: VisualBlindNaming;
+  /** Other `depicts` this card's blind answers were asked under, so a rename cannot pass unseen. */
+  earlierDepicts?: string[];
 }
+
+export interface VisualImage { imagePath: string; imageSha256: string }
+
+/** What fresh sessions, shown only the player-size image, said it was (card 582). The harness runs them (visualBlind.ts). */
+export interface VisualBlindNaming extends VisualImage { answers: string[]; need: number; head: string; at: string; model: string }
+
+/** The answers kept on the card under the image's hash (`blindHeard`): an image is asked once, so no resend rolls again.
+ *  It outlives a voided verdict. */
+export interface VisualBlindHeard extends VisualImage { answers: string[]; need: number; at: string; model: string; depicts: string[] }
+
+/** One answer is luck: on the rejected crowbar icon 1 fresh session in 9 said "A rusty crowbar." */
+export const BLIND_VOTES = { count: 3, need: 2 };
+
+export function blindVotes(cfg?: { count?: number; need?: number }): { count: number; need: number } {
+  const { count, need } = { ...BLIND_VOTES, ...cfg };
+  return Number.isInteger(count) && Number.isInteger(need) && need >= 1 && need <= count ? { count, need } : BLIND_VOTES;
+}
+
+export function blindHeardOf(card: unknown): VisualBlindHeard[] {
+  return isRaw(card) && Array.isArray(card.blindHeard) ? (card.blindHeard as VisualBlindHeard[]) : [];
+}
+
+const NO_OBJECT_RE = /^none\b/i;
+const PIXEL_MEASUREMENT_RE = /\d\s*-?\s*(?:px|pixels?)\b/i;
+
+/** True when `depicts` names a recognizable thing, so a PASS needs a blind naming and a reference. */
+export function depictsObject(depicts: string): boolean {
+  return !NO_OBJECT_RE.test(depicts);
+}
+
+const words = (s: string): string => ` ${s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `;
+
+/** Any of these in the first line of a blind answer means it is not a naming: "A crowbar, not a cane." names two things. */
+const NEGATION_RE = / (?:not|no|never|none|nothing|nor|neither|without|unlike|cannot) /;
+
+/** True when the first line of a blind answer names one of the things in `depicts` as whole words (plural allowed).
+ *  The line is refused outright when it holds any negation word or a question mark, so the rule never has to work out
+ *  which mention is the negated one: "Not a crowbar.", "A crowbar? No, a cane." and "A crowbar, not a cane." name nothing. */
+export function blindNamingMatches(depicts: string, answer: string): boolean {
+  const line = answer.trim().split('\n')[0];
+  if (line.includes('?')) return false;
+  const said = words(line.replace(/n['’]t\b/gi, ' not'));
+  if (NEGATION_RE.test(said)) return false;
+  return depicts.split(/[|,]/).map(words).filter((n) => n.trim()).some((n) =>
+    [n, `${n.trimEnd()}s `, `${n.trimEnd()}es `].some((form) => said.includes(form)));
+}
+
+export function blindAnswersPass(depicts: string, answers: string[], need: number): boolean {
+  return need >= 1 && answers.filter((a) => blindNamingMatches(depicts, a)).length >= need;
+}
+
+export const quotedAnswers = (answers: string[]): string => answers.map((a) => `"${a}"`).join(', ');
 
 export type VisualVerdictVoidCause = 'lime-non-approval' | 'reviewer-send-back' | 'boss-rework' | 'head-moved';
 
@@ -41,10 +104,11 @@ export type VisualGitRunner = (cwd: string, args: string[]) => GitLikeResult;
 const VISUAL_REVIEWER_ROLE_RE = /\b(?:visual\s+(?:taste|critic|reviewer)|image\s+verification)\b/i;
 const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
-const VISUAL_ASK_MEDIA_RE = /!\[[^\]]*\]\([^)]+\)|(?:^|[\s`("'\[])\/[^\s`)"'\]<>]+\.(?:png|jpe?g|webp|mp4|webm)(?=$|[\s`)"'\].,;:])/i;
 
 /** Player-visible asset paths whose diff makes a code card require a visual verdict (coordinating with card 644). */
 export const PLAYER_VISIBLE_ASSET_RE = /(?:^|\/)(?:Assets\/.*\.(?:png|jpe?g|psd|mat|prefab|unity|shader|shadergraph|vfx|anim|controller|fbx|glb|gltf)|StreamingAssets\/.*\.(?:png|jpe?g|webp|mp4|webm))$/i;
+
+const NAMED_FILES_MAX = 3;
 
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
 const isRaw = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -65,8 +129,13 @@ export function isVisualReviewerRole(role: unknown): boolean {
 }
 
 /** Validate a visual-verdict request payload from the visual_verdict tool or outbox act. */
+export type VisualVerdictRequest = {
+  id: string; verdict: 'PASS' | 'FAIL'; head: string; imagePath: string; question: string;
+  depicts: string; blindImagePath: string; referenceImagePath: string; comparison: string;
+};
+
 export function visualVerdictRequest(body: unknown):
-  | { ok: true; id: string; verdict: 'PASS' | 'FAIL'; head: string; imagePath: string; question: string }
+  | ({ ok: true } & VisualVerdictRequest)
   | { ok: false; error: string } {
   if (!isRaw(body)) return { ok: false, error: 'visual-verdict body must be an object' };
   const id = str(body.id);
@@ -79,7 +148,25 @@ export function visualVerdictRequest(body: unknown):
   if (!HEX_SHA_RE.test(head)) return { ok: false, error: 'visual-verdict requires a git commit sha for head' };
   if (!imagePath) return { ok: false, error: 'visual-verdict requires imagePath' };
   if (!question) return { ok: false, error: 'visual-verdict requires question' };
-  return { ok: true, id, verdict, head, imagePath, question };
+  const depicts = str(body.depicts);
+  const blindImagePath = str(body.blindImagePath);
+  const referenceImagePath = str(body.referenceImagePath);
+  const comparison = str(body.comparison);
+  if (!depicts) return { ok: false, error: 'visual-verdict requires depicts: the name(s) of the thing the art shows ("crowbar|pry bar"), or "none: <what it shows>" for effects and layout' };
+  if (!depictsObject(depicts)) {
+    if (!/^none\s*:\s*\S/i.test(depicts)) return { ok: false, error: 'visual-verdict depicts "none" must say what the image shows: "none: <what it shows>"' };
+  } else {
+    const missing = [
+      ...(verdict === 'PASS' && !blindImagePath ? ['blindImagePath (the object alone at the size the player sees, with no title or labels)'] : []),
+      ...(!referenceImagePath ? ['referenceImagePath (a photo of the real thing, or the approved concept)'] : []),
+      ...(!comparison ? ['comparison (shape and construction as a whole, against the reference)'] : [])
+    ];
+    if (missing.length) return { ok: false, error: `visual-verdict ${verdict} on ${depicts} requires ${missing.join(', ')}` };
+  }
+  if (verdict === 'FAIL' && PIXEL_MEASUREMENT_RE.test(comparison)) {
+    return { ok: false, error: 'visual-verdict FAIL comparison must say what looks wrong and compared with what; leave each pixel measurement to the artist' };
+  }
+  return { ok: true, id, verdict, head, imagePath, question, depicts, blindImagePath, referenceImagePath, comparison };
 }
 
 /** Extract a well-formed VisualVerdict from a card, or undefined. */
@@ -94,7 +181,44 @@ export function visualVerdictOf(card: unknown): VisualVerdict | undefined {
   const at = str(v.at);
   const question = str(v.question);
   if (!verdict || !by || !head || !imagePath || !imageSha256 || !at || !question) return undefined;
-  return { verdict, by, head, imagePath, imageSha256, at, question };
+  const depicts = str(v.depicts);
+  const comparison = str(v.comparison);
+  const image = (x: unknown): x is Raw => isRaw(x) && !!str(x.imagePath) && !!str(x.imageSha256);
+  return {
+    verdict, by, head, imagePath, imageSha256, at, question,
+    ...(depicts ? { depicts } : {}),
+    ...(comparison ? { comparison } : {}),
+    ...(image(v.reference) ? { reference: v.reference as unknown as VisualImage } : {}),
+    ...(image(v.blind) && Array.isArray(v.blind.answers) ? { blind: v.blind as unknown as VisualBlindNaming } : {}),
+    ...(Array.isArray(v.earlierDepicts) ? { earlierDepicts: v.earlierDepicts.map(str) } : {})
+  };
+}
+
+/** One verdict per recorder and picture, the newest; on equal stamps the later entry. */
+export function newestPerPicture(verdicts: readonly VisualVerdict[]): VisualVerdict[] {
+  const by = new Map<string, VisualVerdict>();
+  for (const v of verdicts) {
+    const key = `${v.by} ${v.imageSha256}`;
+    const kept = by.get(key);
+    if (!kept || Date.parse(v.at) >= Date.parse(kept.at)) by.set(key, v);
+  }
+  return [...by.values()];
+}
+
+/** Every verdict recorded on the card: card.visualVerdict is only the last call and voids clear it, so card.visualVerdicts
+ *  keeps them all. */
+export function visualVerdictsOf(card: unknown): VisualVerdict[] {
+  if (!isRaw(card)) return [];
+  const kept = Array.isArray(card.visualVerdicts) ? card.visualVerdicts : [];
+  return [...kept.map((visualVerdict) => visualVerdictOf({ visualVerdict })), visualVerdictOf(card)]
+    .filter((v): v is VisualVerdict => v !== undefined);
+}
+
+/** The card fields a new verdict writes. The ledger is the one read now: the blind naming settles later, and another
+ *  picture's verdict may have landed since the request. */
+export function verdictPatch(ledger: unknown[], cardId: string, v: VisualVerdict): { visualVerdict: VisualVerdict; visualVerdicts: VisualVerdict[] } {
+  const card = ledger.find((c) => isRaw(c) && c.id === cardId);
+  return { visualVerdict: v, visualVerdicts: newestPerPicture([...visualVerdictsOf(card), v]) };
 }
 
 /** Resolve the full 40-char commit SHA of `branch` in `repo`, or null on any git error. */
@@ -128,7 +252,7 @@ export function sha256File(filePath: string, readFile: (p: string) => Buffer = (
 /** True when any humanQA entry on the card embedded an image or video ask. */
 export function cardHasPriorImageAsk(card: Raw): boolean {
   if (!Array.isArray(card.humanQA)) return false;
-  return card.humanQA.some((e) => isRaw(e) && typeof e.q === 'string' && VISUAL_ASK_MEDIA_RE.test(e.q));
+  return card.humanQA.some((e) => isRaw(e) && isVisualAskText(e.q));
 }
 
 /** True when a Lime ask `q` on `task` is a visual ask or merge-approval ask (so a non-approval answer voids visualVerdict).
@@ -137,7 +261,16 @@ export function isVisualOrMergeAsk(task: Raw, q: string): boolean {
   if (approveAsked(task, q)) return true;
   if (isRaw(task.approveAction) && task.approveAction.q === q) return true;
   if (isRaw(task.spentApproveAction) && task.spentApproveAction.q === q) return true;
-  return VISUAL_ASK_MEDIA_RE.test(q);
+  return isVisualAskText(q);
+}
+
+/** True when `card` itself records a merge an answer can hold: a merge source or branch, or a head Snivy judged. A worker's branch
+ *  that no field names is not seen here; campTools cardHasMerge looks for it in the repo. */
+export function cardHasMergeSource(card: Raw): boolean {
+  if (card.merge === false) return false;
+  const source = approvalSourceOf(card);
+  return !!(source?.branch || source?.head || str(card.branch)) || !!visualVerdictOf(card) || !!str(card.resolvedBranch)
+    || (isRaw(card.testsReady) && !!str(card.testsReady.branch));
 }
 
 /** True when `card` needs a valid Snivy visual PASS at its current head before a merge ask or done-with-merge.
@@ -166,12 +299,60 @@ export function cardNeedsVisualVerdict(card: Raw, source?: VisualMergeSource, gi
   return false;
 }
 
-/** Check whether `card` holds a valid Snivy PASS for `resolvedHead` whose judged image still matches its recorded SHA-256. */
+/** A PASS judged at `from` that counts at `to`, a rebase of it. */
+export interface VisualCarry { from: string; to: string }
+export type VisualPass = { ok: true; verdict: VisualVerdict; carried?: VisualCarry } | { ok: false; reason: string };
+
+/** Files the game never draws (docs, agent rules, tests) and built outputs: a change to them alone leaves the picture as judged. */
+const UNDRAWN_PATHSPEC = [
+  ...GENERATED_PATHSPEC,
+  ':(exclude,glob)*.md', ':(exclude,glob)docs/**/*.md', ':(exclude,glob)**/.claude/**',
+  ':(exclude,glob)**/test/**', ':(exclude,glob)**/tests/**', ':(exclude,glob)**/Tests/**'
+];
+
+/** The card note for a carried PASS. */
+export function carriedPassNote(carry: VisualCarry): string {
+  return `Snivy's visual PASS was carried from ${carry.from.slice(0, 7)} to ${carry.to.slice(0, 7)}: the drawn files have the same ordered patches, and the new base changed none of them.`;
+}
+
+/** Null when a PASS judged at `judged` still holds at `tip`, else why not: the same ordered patches over the drawn files, and no
+ *  asset the branch changes (its .meta counted with it) was also changed by a new base. */
+function carryRefusal(judged: string, tip: string, source: VisualMergeSource | undefined): string | null {
+  const repo = str(source?.repo) || str(source?.worktree);
+  const target = str(source?.target);
+  if (!repo || !target) return 'no repo and target are known to compare the patches in';
+  const match = compareRebase(repo, judged, tip, target, approvedGit, { pathspec: UNDRAWN_PATHSPEC, emptyIsReadable: true });
+  if (match.kind === 'unreadable') return match.reason;
+  if (match.kind !== 'same-patches') return `the patches past ${target} are not the ones Snivy judged`;
+  const read = (args: string[]): string | null => {
+    const r = approvedGit(repo, args);
+    return r.status === 0 ? r.stdout : null;
+  };
+  const oldBase = read(['merge-base', target, judged])?.trim();
+  const newBase = read(['merge-base', target, tip])?.trim();
+  if (!oldBase || !newBase) return `the base of the branch on ${target} cannot be read`;
+  const changed = (from: string, to: string): string[] | null =>
+    read(['diff', '--name-only', '-z', '--no-renames', from, to, ...UNDRAWN_PATHSPEC])?.split('\0').filter(Boolean) ?? null;
+  const baseFiles = changed(oldBase, newBase);
+  const branchFiles = changed(newBase, tip);
+  if (!baseFiles || !branchFiles) return 'the files the new base changed cannot be read';
+  // Unity keeps an asset's import settings in its .meta: a change to either one changes what that asset draws.
+  const asset = (f: string): string => f.replace(/\.meta$/, '');
+  const own = new Set(branchFiles.map(asset));
+  const shared = [...new Set(baseFiles.map(asset))].filter((f) => own.has(f));
+  if (!shared.length) return null;
+  const more = shared.length > NAMED_FILES_MAX ? ` and ${shared.length - NAMED_FILES_MAX} more` : '';
+  return `the patches match, but the new base changed files this branch changes: ${shared.slice(0, NAMED_FILES_MAX).join(', ')}${more}`;
+}
+
+/** Check whether `card` holds a valid Snivy PASS for `resolvedHead` whose judged image still matches its recorded SHA-256.
+ *  `carried` is set when the PASS was judged at an earlier head that `resolvedHead` rebases; the caller records it. */
 export function hasValidVisualPass(
   card: Raw,
   resolvedHead: string | null | undefined,
+  source: VisualMergeSource | undefined,
   deps?: { readFile?: (p: string) => Buffer }
-): { ok: true; verdict: VisualVerdict } | { ok: false; reason: string } {
+): VisualPass {
   const tip = str(resolvedHead).toLowerCase();
   if (!tip || !FULL_SHA_RE.test(tip)) {
     return { ok: false, reason: 'branch head is unreadable; cannot verify visual PASS' };
@@ -179,17 +360,26 @@ export function hasValidVisualPass(
   const v = visualVerdictOf(card);
   if (!v) return { ok: false, reason: `no visual PASS recorded for head ${tip.slice(0, 7)}` };
   if (v.verdict !== 'PASS') return { ok: false, reason: `visual verdict at ${tip.slice(0, 7)} is ${v.verdict}, not PASS` };
-  if (v.head !== tip) return { ok: false, reason: `visual PASS is for ${v.head.slice(0, 7)}, not current head ${tip.slice(0, 7)}` };
+  const moved = v.head !== tip;
+  const refusal = moved ? carryRefusal(v.head, tip, source) : null;
+  if (refusal) return { ok: false, reason: `visual PASS is for ${v.head.slice(0, 7)}, not current head ${tip.slice(0, 7)}: ${refusal}` };
   const digest = sha256File(v.imagePath, deps?.readFile);
   if (!digest || digest !== v.imageSha256) {
     return { ok: false, reason: `judged image ${v.imagePath} is missing or changed since Snivy judged it (SHA-256 mismatch)` };
   }
-  return { ok: true, verdict: v };
+  if (!v.depicts) return { ok: false, reason: 'visual PASS does not say what the art depicts' };
+  if (depictsObject(v.depicts)) {
+    if (!v.reference) return { ok: false, reason: 'visual PASS has no reference image' };
+    if (!v.blind || v.blind.head !== v.head) return { ok: false, reason: `visual PASS has no blind naming for head ${tip.slice(0, 7)}` };
+    if (!blindAnswersPass(v.depicts, v.blind.answers, v.blind.need)) return { ok: false, reason: `blind naming ${quotedAnswers(v.blind.answers)} does not match ${v.depicts}` };
+    if (sha256File(v.blind.imagePath, deps?.readFile) !== v.blind.imageSha256) return { ok: false, reason: `blind image ${v.blind.imagePath} is missing or changed since it was named` };
+  }
+  return { ok: true, verdict: v, ...(moved ? { carried: { from: v.head, to: tip } } : {}) };
 }
 
 /** Fixed instruction sent back to the worker when a visual card lacks a valid Snivy PASS at its current head. */
 export function noVisualVerdictInstruction(cardId: string, head?: string | null, detail?: string): string {
   const headText = head ? ` ${head.slice(0, 7)}` : '';
   const detailText = detail ? ` (${detail})` : '';
-  return `${cardId}: the harness cannot ask Lime or merge because there is no valid Snivy visual PASS for current head${headText}${detailText}. Capture a full still at this head, get Snivy's visual_verdict PASS on it, then send your done again.`;
+  return `${cardId}: the harness cannot ask Lime or merge because there is no valid Snivy visual PASS for current head${headText}${detailText}. Capture a full still at this head, get Snivy's visual_verdict PASS on it, then send your done again. Art that depicts a thing also needs a player-size image of it alone and a real reference.`;
 }

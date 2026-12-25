@@ -63,9 +63,8 @@ The manifest format is defined and documented in
 Camp is a fork of [Munder Difflin](https://github.com/chaitanyagiri/munder-difflin) by Chaitanya Giri
 ([@chaitanyagiri](https://github.com/chaitanyagiri)), who wrote the harness Camp
 is built on, with the people listed in [CONTRIBUTORS.md](./CONTRIBUTORS.md).
-Camp is maintained separately and is not endorsed by the upstream project. Parts
-of the app, including its package name, window title and icon, still use the
-Munder Difflin name. It is a parody and is not affiliated with NBC's *The Office*.
+Camp is maintained separately and is not endorsed by the upstream project. The upstream
+name, Munder Difflin, is a parody and is not affiliated with NBC's *The Office*.
 
 The source code is under the [MIT License](./LICENSE), Copyright (c) 2026
 Chaitanya Giri.

@@ -52,6 +52,7 @@ function mount({ saved, projects = ['PokeCamp', 'WWR'], hiveProjects } = {}) {
       '@/i18n/useDirection': { useRtl: () => false },
       './cardFiles': { useCardFiles: () => ({}) },
       './OpenAskAnswer': { OpenAskAnswer: 'OpenAskAnswer' },
+      './UnsentReplies': { UnsentReplies: 'UnsentReplies' },
       './CardRelations': { CardRelations: 'CardRelations' }
     };
     assert.ok(name in deps, `unstubbed dependency: ${name}`);

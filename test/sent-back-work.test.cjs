@@ -164,7 +164,9 @@ test('landed findings on a sent-back head are noted, not sent back twice', async
 const ASK = { entry: { q: 'Merge c?', askedAt: '2026-12-21T23:00:00.000Z' }, action: { type: 'merge', repo: '/camp', worktree: '/nope', branch: 'w1/c', target: 'lime/local', head: HEAD }, since: '2026-12-21T23:00:00.000Z' };
 
 test('a merge ask held for a sent-back head does not reach Lime', async (t) => {
-  const f = await sentBack(t, { heldAsk: ASK });
+  const f = await sentBack(t);
+  // The send-back itself drops a held ask (held-ask-approved-1002); this is the guard for one still on the card.
+  f.hive.patchTask('c', { heldAsk: ASK });
   f.hive.setMergeReviewer({ reviewStatus: () => ({ state: 'clean' }) });
   await f.hive.driveHeldAsk('c');
   assert.equal(f.card().humanQA, undefined);

@@ -1,4 +1,7 @@
-import { DRAIN_GATE_CAP_MS, DRAIN_POLL_MS } from './restartResume';
+import { DRAIN_POLL_MS } from './restartResume';
+
+/** How long a window close waits for the merge test in flight before it cuts it. Only a close has a cap: Lime is waiting. */
+export const CLOSE_GATE_CAP_MS = 25 * 60_000;
 
 /** The lane hold a close drain takes and releases (HiveManager). */
 export interface CloseDrainHive {
@@ -76,14 +79,23 @@ export function createConfirmCloseHandler(deps: { cancelCampShutdown: () => void
   };
 }
 
-/** The close drain: polls until no gate is in flight, the close is dismissed, or DRAIN_GATE_CAP_MS passes (then onCap). */
+/** Lime's wrap-up (the close modal): a restart still waiting is cancelled first, so its lane hold is gone and it can never
+ *  relaunch the Camp Lime is closing. */
+export function createWrapUpHandler<T>(deps: { cancelRestart: () => unknown; start: () => T }): () => T {
+  return () => {
+    deps.cancelRestart();
+    return deps.start();
+  };
+}
+
+/** The close drain: polls until no gate is in flight, the close is dismissed, or CLOSE_GATE_CAP_MS passes (then onCap). */
 export async function drainBatchGate(requestedAtMs: number, isCancelled: () => boolean, gate: () => unknown, opts: { now?: () => number; sleep?: (ms: number) => Promise<void>; onCap?: () => void } = {}): Promise<{ ready: boolean; capped: boolean; cancelled?: boolean }> {
   const now = opts.now ?? Date.now;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   for (;;) {
     if (isCancelled()) return { ready: false, capped: false, cancelled: true };
     if (!gate()) return { ready: true, capped: false };
-    if (now() - requestedAtMs >= DRAIN_GATE_CAP_MS) {
+    if (now() - requestedAtMs >= CLOSE_GATE_CAP_MS) {
       opts.onCap?.();
       return { ready: true, capped: true };
     }

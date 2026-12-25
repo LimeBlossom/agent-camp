@@ -33,6 +33,9 @@ export interface CheckpointAgentView {
   live: boolean;
 }
 
+/** Process claim (test/process-claims.test.cjs): what a testsReady handoff starts. Prompts and docs interpolate it. */
+export const TESTS_READY_CLAIM = 'handoff written, fresh session on the implementer\'s current model; nothing asks Lime; no restart when nothing is left to implement';
+
 export interface CheckpointDeps {
   agent(id: string): CheckpointAgentView | null;
   /** `result` is the worker's finish_card summary, written in the same patch as testsReady: its declared run. */

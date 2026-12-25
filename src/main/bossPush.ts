@@ -15,8 +15,9 @@ export const BOSS_PUSH_ACT = 'push-branch';
 /** A plain branch name: no leading dash, no refspec or revision syntax. */
 const BRANCH_NAME = /^[A-Za-z0-9_][A-Za-z0-9_./-]*$/;
 
-/** `card`: the card the push belongs to; a refused or failed push files its ASK ME there. */
-export interface BossPushRequest { repo: string; branch: string; card?: string }
+/** `card`: the card the push belongs to; a refused or failed push files its ASK ME there.
+ *  `merged`: the head the merge tool just landed on `branch`, which Camp main tells the merge listener. */
+export interface BossPushRequest { repo: string; branch: string; card?: string; merged?: string }
 export interface BossPushScope { repos: readonly string[]; owners: readonly string[] }
 export type BossPushResult = { ok: true; push: PushOutcome['push'] } | { ok: false; error: string };
 
@@ -27,7 +28,8 @@ export function validateBossPush(sender: string, godId: string | null, body: unk
   const branch = typeof b.branch === 'string' ? b.branch.trim() : '';
   if (!repo || !branch) return { ok: false, error: 'push-branch needs repo and branch.' };
   const card = typeof b.card === 'string' ? b.card.trim() : '';
-  return { ok: true, request: { repo, branch, ...(card ? { card } : {}) } };
+  const merged = typeof b.merged === 'string' && /^[0-9a-f]{40}$/.test(b.merged) ? b.merged : '';
+  return { ok: true, request: { repo, branch, ...(card ? { card } : {}), ...(merged ? { merged } : {}) } };
 }
 
 function real(p: string): string {

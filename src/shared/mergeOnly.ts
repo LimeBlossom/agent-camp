@@ -7,6 +7,7 @@ export interface MergeOnlyCard {
   status?: string;
   branch?: unknown;
   resolvedBranch?: unknown;
+  priorBranches?: unknown;
   testsReady?: unknown;
   reviewPassed?: unknown;
   approveAction?: unknown;
@@ -36,7 +37,7 @@ const positive = (v: unknown): boolean => typeof v === 'number' && v > 0;
 /** True when the card has work in flight toward the merge queue: not todo, or any marker of earlier work or a claim. */
 export function hasWorkInFlight(card: MergeOnlyCard): boolean {
   if (card.status !== 'todo') return true;
-  return set(card.branch) || set(card.resolvedBranch) || set(card.stepsDone) || set(card.reviewHistory) ||
+  return set(card.branch) || set(card.resolvedBranch) || set(card.priorBranches) || set(card.stepsDone) || set(card.reviewHistory) ||
     !!(card.testsReady || card.reviewPassed || card.approveAction || card.sentBackHead || card.queueDecline || card.suiteDecline ||
       card.reviewOf || card.review || card.handedOff || card.heldAnswer || card.claimId || card.claimedAt || card.claimStartedAt ||
       (card.preferredAssignee && card.preferredUntil) || card.dirtyWorktreeWait || card.branchHeldWait) ||

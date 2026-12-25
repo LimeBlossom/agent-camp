@@ -112,6 +112,11 @@ export function onLastStep(card: StepsCard): boolean {
   return cur.number === cur.total;
 }
 
+/** A card that judges a picture: its kind, or any of its steps. */
+export function isVisualGate(card: StepsCard): boolean {
+  return card.kind === 'visual-judgment' || cardSteps(card).some((s) => s.kind === 'visual-judgment');
+}
+
 export function stepsView(card: StepsCard): StepView[] {
   const cur = currentStep(card).number;
   const done = doneSteps(card);

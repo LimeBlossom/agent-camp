@@ -68,7 +68,7 @@ test('job lifecycle [row 8]: concurrent clears run one kill and share its result
     cardForAgent: () => 'missing-card-id',
     snapshot: () => ({ entries: procs.filter((p) => !deadPids.has(p.pid)), uptimeSec, nowMs }),
     now: () => nowMs,
-    sleep: async () => new Promise((r) => setTimeout(r, 15)),
+    sleep: async () => new Promise((r) => setImmediate(r)),
     graceMs: 15,
     defaultCeilingMs: 60_000,
     selfPid: 100,
@@ -135,6 +135,10 @@ const parentOf = (pid) => Number(procField(pid, 1));
 // A zombie awaiting its reaper is dead for our purposes; kill(pid, 0) still says alive.
 const isRunning = (pid) => { const st = procField(pid, 0); return st !== undefined && st !== 'Z' && st !== 'X'; };
 const waitFor = until;
+// A forked child keeps its parent's command line until execve, and reads empty during it.
+const execed = (pid) => waitFor(() => {
+  try { return fs.readFileSync('/proc/' + pid + '/cmdline', 'utf8').startsWith('/bin/sleep\0'); } catch { return false; }
+});
 const exited = (proc) => new Promise((r) => (proc.exitCode !== null || proc.signalCode !== null ? r() : proc.once('exit', r)));
 
 test('real Linux E2E: stopped agent job survives plain stop; clear control kills it and only it; guard kills orphan past ceiling', {
@@ -181,6 +185,7 @@ test('real Linux E2E: stopped agent job survives plain stop; clear control kills
   const childA = await a.childPidPromise;
   const childB = await b.childPidPromise;
   const childC = await c.childPidPromise;
+  for (const pid of [childA, childB, childC]) await execed(pid);
 
   const shellOf = new Map([[childA, parentOf(childA)], [childB, parentOf(childB)], [childC, parentOf(childC)]]);
   // Settled = the agent is reaped and its shell is gone, so the sleep has been reparented.
@@ -250,7 +255,7 @@ test('real Linux E2E: stopped agent job survives plain stop; clear control kills
   assert.equal(logs.length, 1);
   assert.equal(logs[0].agentId, 'agent-a');
   assert.ok(logs[0].pids.includes(childA));
-  assert.match(logs[0].command, /sleep/);
+  assert.equal(logs[0].command, '/bin/sleep 60');
   assert.equal(logs[0].trigger, 'manual');
 
   // 3) Stop Agent C -> job survives -> advance clock past ceiling -> runaway guard kills real orphan
@@ -324,6 +329,7 @@ test('real Linux E2E [row 7]: a job started after the last poll of a session who
   await waitFor(() => parentOf(child) !== root.pid);
   liveRoots.delete(agentId);
   assert.equal(isAlive(child), true, 'the background job survives its PTY');
+  await execed(child);
 
   mgr.markSessionEnded(agentId);
   assert.deepEqual(mgr.sync()[agentId]?.map((j) => j.pid), [child], 'the untracked job is adopted and shown');
@@ -335,7 +341,7 @@ test('real Linux E2E [row 7]: a job started after the last poll of a session who
   assert.equal(isRunning(child), false, 'clear kills the adopted job');
   assert.equal(isAlive(process.pid), true);
   assert.equal(logs.length, 1);
-  assert.match(logs[0].command, /sleep 60/);
+  assert.equal(logs[0].command, '/bin/sleep 60');
 });
 
 test('phone server and page show running background jobs and Clear jobs control posting to /api/clear-jobs', async () => {

@@ -28,7 +28,8 @@ const tail = (s, n) => s.length > n ? '[' + (s.length - n) + ' older chars left 
 const head = (s, n) => s.length > n ? s.slice(0, n) + '... [' + (s.length - n) + ' more chars]' : s;
 /** A card parked on a Unity run (unityBroker) shows the park only while the broker still holds a request for it. */
 function unityRequestLive(t) {
-  const agentDir = path.join(root, 'agents', String(t.assignee));
+  // A card released to the pool has no assignee; its request is still filed under the worker that released it.
+  const agentDir = path.join(root, 'agents', String(t.assignee || t.releasedBy || ''));
   for (const d of ['unity-requests', 'job-requests']) {
     for (const dir of [path.join(agentDir, d), path.join(agentDir, d, '.running')]) {
       let files = [];
@@ -44,12 +45,15 @@ function unityRequestLive(t) {
 function clockCst(park) {
   const at = park && typeof park.at === 'string' ? new Date(park.at) : null;
   if (!at || isNaN(at.getTime())) return 'an unknown time';
-  return at.toLocaleTimeString('en-GB', { timeZone: 'America/Chicago', hour: '2-digit', minute: '2-digit', hour12: false });
+  // The zone is named for the date itself (CST or CDT), not fixed to CST.
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/Chicago', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZoneName: 'short' }).formatToParts(at);
+  const got = (type) => (parts.find((p) => p.type === type) || {}).value || '';
+  return got('hour') + ':' + got('minute') + ' ' + got('timeZoneName');
 }
 function compact(t) {
   const out = [];
   out.push('# ' + t.id + ' [' + (t.status || '?') + '] ' + (t.title || ''));
-  if (t.unityBroker && unityRequestLive(t)) out.push('parked on a Unity run since ' + clockCst(t.unityBroker) + ' CST');
+  if (t.unityBroker && unityRequestLive(t)) out.push('parked on a Unity run since ' + clockCst(t.unityBroker));
   out.push(['assignee', 'project', 'priority', 'difficulty', 'kind', 'sendBacks', 'createdAt', 'updatedAt']
     .filter((k) => t[k] !== undefined && t[k] !== null && t[k] !== '').map((k) => k + ' ' + t[k]).join('; '));
   if (Array.isArray(t.steps) && t.steps.length) {

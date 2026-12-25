@@ -14,14 +14,13 @@ const { spawn, spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
-const { UnityBroker } = loadTs('src/main/unityBroker.ts');
+const { UnityBroker, groupRunsLog } = loadTs('src/main/unityBroker.ts');
 
 const EXIT_TAIL = (code) => `Application will exit with return code ${code}\n`;
-const { until } = require('../test-support/wait.cjs');
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const { until, untilSync } = require('../test-support/wait.cjs');
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
-function rig(t, { live, reqId = 'req-1' }) {
+async function rig(t, { live, reqId = 'req-1' }) {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'unity-pf-adopt-')));
   t.after(() => rmTree(root));
   const hive = path.join(root, 'hive');
@@ -50,15 +49,17 @@ function rig(t, { live, reqId = 'req-1' }) {
     child.unref();
     pid = child.pid;
     t.after(() => { try { process.kill(-pid, 'SIGKILL'); } catch { /* gone */ } });
+    // Adoption reads the child's cmdline through /proc, which spawn() returning does not promise.
+    await until(() => groupRunsLog(pid, resultsDir));
   }
   const result = () => { try { return JSON.parse(fs.readFileSync(path.join(resultsDir, 'result.json'), 'utf8')); } catch { return null; } };
   return { hive, resultsDir, running, logs, broker, pid, result };
 }
 
 test('a preflight run alive across a restart is adopted, then its result reaches the preflight', async (t) => {
-  const r = rig(t, { live: true });
+  const r = await rig(t, { live: true });
   await r.broker.tick();
-  await sleep(200);
+  assert.equal(r.broker.adopted.get('unity-preflight/req-1')?.stopping, null, 'the adopted run is not being stopped');
   assert.equal(alive(r.pid), true, 'the preflight run keeps running');
   assert.equal(r.result(), null, 'no result until Unity exits');
   assert.equal(fs.existsSync(r.running), true);
@@ -66,9 +67,8 @@ test('a preflight run alive across a restart is adopted, then its result reaches
   assert.ok(r.logs.some((e) => e.kind === 'unity-run-adopted' && e.agentId === 'unity-preflight'));
   fs.writeFileSync(path.join(r.resultsDir, 'unity.log'), 'Running\n' + EXIT_TAIL(0));
   process.kill(-r.pid, 'SIGKILL');
-  for (let i = 0; i < 100 && !r.result(); i++) { await r.broker.tick(); if (!r.result()) await sleep(20); }
+  await until(async () => { await r.broker.tick(); return r.result(); });
   const result = r.result();
-  assert.ok(result, 'the adopted preflight run got a result');
   assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(result.adopted, true);
   assert.equal(fs.existsSync(r.running), false);
@@ -76,7 +76,7 @@ test('a preflight run alive across a restart is adopted, then its result reaches
 });
 
 test('a preflight run that ended while no Camp ran gets its real result from unity.log', async (t) => {
-  const r = rig(t, { live: false });
+  const r = await rig(t, { live: false });
   fs.writeFileSync(path.join(r.resultsDir, 'unity.log'), EXIT_TAIL(0));
   await r.broker.tick();
   const result = r.result();
@@ -88,16 +88,23 @@ test('a preflight run that ended while no Camp ran gets its real result from uni
 // Hive log 2026-12-23 03:07: gate run gt-gate-1798015507435-e03j10 was adopted after a restart, and the new Camp's own
 // gate request waited on "broker run unity-preflight/gt-gate-1798015507435-e03j10 holds" the gate worktree.
 test('a merge gate run whose Camp ended is stopped, not kept for nobody', async (t) => {
-  const r = rig(t, { live: true, reqId: 'gt-gate-1798015507435-e03j10' });
-  await until(async () => { await r.broker.tick(); return r.result(); });
-  assert.equal(alive(r.pid), false, 'its Unity is stopped');
+  const reqId = 'gt-gate-1798015507435-e03j10';
+  const r = await rig(t, { live: true, reqId });
+  await r.broker.tick();
+  // Checked first: the blocking wait below never ends if no stop was sent.
+  assert.equal(r.broker.adopted.get(`unity-preflight/${reqId}`)?.stopping?.why, 'abandoned');
+  // The run is this test's own child. Blocking Node until it has exited, without reaping it, makes the next
+  // tick write the result beside a zombie on every run, so its death is waited for, not assumed.
+  untilSync(() => !groupRunsLog(r.pid, r.resultsDir));
+  await r.broker.tick();
   assert.match(r.result()?.reason ?? '', /merge gate that asked for this run ended/);
+  await until(() => !alive(r.pid)); // its Unity is stopped
   assert.equal(fs.existsSync(r.running), false);
 });
 
 test('a queued merge gate request from an ended Camp is withdrawn, and an awaited one is not', async (t) => {
   const { gateRequestAbandoned, gateRequestSettled, newGateRequestId } = loadTs('src/main/gateRequests.ts');
-  const r = rig(t, { live: false });
+  const r = await rig(t, { live: false });
   const queue = path.join(r.hive, 'unity-preflight', 'requests');
   fs.writeFileSync(path.join(queue, 'gt-gate-1798013957265-sp1ozt.json'), '{}');
   await r.broker.tick();

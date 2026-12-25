@@ -9,9 +9,11 @@ const loadTs = require('../test-support/load-ts.cjs');
 const { installFakeDisk } = require('../test-support/unity-fake-disk.cjs');
 const { fakeBrokerIo } = require('../test-support/fake-broker-io.cjs');
 const { hiveSource } = require('../test-support/main-source.cjs');
+const { statedLimits } = require('../test-support/unity-stated-limits.cjs');
 
 const {
   UnityBroker,
+  unityPromptText,
   listUnityProcesses,
   UNITY_MAX_CONCURRENT_DEFAULT,
   UNITY_AGENT_COOLDOWN_DEFAULT_SEC,
@@ -599,4 +601,43 @@ test('unityGateHoldSec 0 turns the hold off and a bad value means the default', 
   }
   const { unityBrokerConfigDeps } = loadTs('src/main/unityBrokerConfig.ts');
   assert.equal(unityBrokerConfigDeps(() => ({ unityGateHoldSec: 45 })).gateHoldSec(), 45);
+});
+
+test('UNITY_LIMITS_CLAIM: the prompt states the run cap, the editor slot and the start spacing the broker applies', linuxOnly, async (t) => {
+  const { UNITY_LIMITS_CLAIM } = loadTs('src/main/unityBrokerConfig.ts');
+  assert.equal(UNITY_LIMITS_CLAIM, "max 3 at once (2 if Lime's editor is open), 1/agent/5 min if others wait");
+  const h = harness(t, { unityProcesses: () => [{ pid: 100, projectPath: '/lime/WWR' }] });
+  const p1 = h.broker.handle('a1', h.request('a1', h.projects[0]));
+  const p2 = h.broker.handle('a2', h.request('a2', h.projects[1]));
+  await h.waitRan(2);
+  const f3 = h.request('a3', h.projects[2]);
+  assert.equal((await h.broker.handle('a3', f3)).status, 'deferred', 'the editor takes the third slot');
+  h.letGo();
+  await Promise.all([p1, p2]);
+  const again = h.request('a1', h.projects[0]);
+  assert.match((await h.broker.handle('a1', again)).reason, /cooldown/, 'a3 waits, so a1 is spaced');
+  h.clock.now += 300_000;
+  assert.equal((await h.broker.handle('a1', again)).status, 'done', 'five minutes later it runs');
+});
+
+test('a changed run cap and start spacing are the ones the prompt states and the broker applies', linuxOnly, async (t) => {
+  const { unityBrokerConfigDeps } = loadTs('src/main/unityBrokerConfig.ts');
+  const tuning = unityBrokerConfigDeps(() => ({ unityMaxConcurrent: 2, unityAgentCooldownSec: 60 }));
+  const stated = statedLimits(unityPromptText('/requests', '/results', null, tuning));
+  assert.equal(stated.text, 'max 2 at once, 1/agent/1 min if others wait');
+
+  const h = harness(t, { maxConcurrent: tuning.maxConcurrent, agentCooldownSec: tuning.agentCooldownSec });
+  const agents = ['a1', 'a2', 'a3'];
+  const runs = [];
+  for (let i = 0; i < stated.cap; i++) runs.push(h.broker.handle(agents[i], h.request(agents[i], h.projects[i])));
+  await h.waitRan(stated.cap);
+  const over = await h.broker.handle('a3', h.request('a3', h.projects[2]));
+  assert.equal(over.status, 'deferred', 'one more than the stated cap waits');
+  h.letGo();
+  await Promise.all(runs);
+  const again = h.request('a1', h.projects[0]);
+  h.clock.now += (stated.cooldownSec - 1) * 1000;
+  assert.match((await h.broker.handle('a1', again)).reason, /cooldown/, 'a second short of the stated spacing');
+  h.clock.now += 1000;
+  assert.equal((await h.broker.handle('a1', again)).status, 'done', 'at the stated spacing it runs');
 });

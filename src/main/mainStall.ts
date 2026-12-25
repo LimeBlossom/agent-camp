@@ -36,7 +36,7 @@ import { allowQuit, clearMissionTimers, integrationBroker, knowledge, memory, pe
 import { openFloor } from './mainWindow';
 import { clearContextTimers, liveWebContents, ptyForAgent, skillsResourceDir } from './mainBeats';
 import { stopSlackServer, stopWebhookDoneObserver, stopWebhookServer } from './mainSlack';
-import { closingWorkerStatus, restartCampNow, sendCampWrapUp } from './mainPool';
+import { campRestarts, closingWorkerStatus, restartCampNow, sendCampWrapUp } from './mainPool';
 import { createCampWrapUp } from '../shared/campWrapUp';
 import { agentRestarter, liveSessions, stallLadder } from './mainEngine';
 import { writeHandoff } from './mainLimits';
@@ -47,8 +47,8 @@ import { type QuitVia, createCampQuit, quitLog } from './campQuit';
 import { createCloseDrain, createConfirmCloseHandler, drainBatchGate } from './closeDrain';
 import { cutSuiteLanes } from './suiteLaneRuns';
 import { createQuitWatchdog, createTeardownAndQuit } from './quitWatchdog';
-import { createQuitForExternalRestart } from './campExternalRestart';
-import { DRAIN_GATE_CAP_MS } from './restartResume';
+import { createQuitForExternalRestart, externalRestartCapMs } from './campExternalRestart';
+import { waitForGate } from './restartResume';
 import type { BossMailKind } from '../shared/bossLane';
 
 // ─── IPC: model catalog (runtime data, re-read per picker open) ─────────────
@@ -310,7 +310,7 @@ export function installStall(): void {
   ipcMain.handle('history:search', (_evt, query: unknown, limit: unknown) =>
     persist.searchHistory(typeof query === 'string' ? query : '', typeof limit === 'number' ? limit : undefined));
   // Kill: terminate the PTYs and quit now. No wrap-up mail, no wait on the batch gate or the orchestrator.
-  ipcMain.handle('app:confirmClose', createConfirmCloseHandler({ cancelCampShutdown, closingTime: { cancel: () => closingTime.cancel() }, closeDrain: { kill: () => closeDrain.kill() } }));
+  ipcMain.handle('app:confirmClose', createConfirmCloseHandler({ cancelCampShutdown: () => cancelCampShutdown('lime', 'the operator closed Camp'), closingTime: { cancel: () => closingTime.cancel() }, closeDrain: { kill: () => closeDrain.kill() } }));
   ipcMain.handle('app:cancelClose', () => {
     // The modal closes on the renderer side. The one thing main owes anybody here
     // is the truth about a restart-to-install: if this quit was one, it has just
@@ -365,7 +365,7 @@ export function installStall(): void {
   });
 
   hive.setRestartCampHook((sender, request) => {
-    if (request.cancel) return restartPending.cancel(sender) ? { ok: true } : { ok: false, error: 'Nothing is pending to cancel.' };
+    if (request.cancel) return campRestarts.cancel(sender, 'the Boss cancelled it') || restartPending.cancel(sender) ? { ok: true } : { ok: false, error: 'Nothing is pending to cancel.' };
     return restartCampNow(sender, request);
   });
 }
@@ -424,16 +424,22 @@ export function parkExternalRestartAgents(ids: string[]): void {
 }
 
 export const quitForExternalRestart = createQuitForExternalRestart({
-  capMs: DRAIN_GATE_CAP_MS,
+  get capMs() { return externalRestartCapMs(hive); },
   quitting: () => externalRestartQuitting || allowQuit,
   setExternalRestartQuitting,
   setAllowQuit,
   setHiveQuitting: (value) => { hive.quitting = value; },
   watchdog: quitWatchdog,
-  cancelShutdown: () => cancelCampShutdown(),
+  cancelShutdown: () => {
+    const reason = 'an install restart (tools/camp-restart) replaced it';
+    cancelCampShutdown('external', reason);
+    closingTime.cancel(true);
+    restartPending.cancel('external', reason);
+  },
   holdLane: () => { hive.holdGateDrain('external'); campWrapUp.external(true); },
   releaseLane: () => { hive.releaseGateDrain('external'); campWrapUp.external(false); },
-  drain: () => drainBatchGate(Date.now(), () => false, () => hive.batchGateRun, { onCap: () => cutSuiteLanes(hive, 'external') }),
+  // The gate ends at its lane's own bound, so this wait has no cap and cuts nothing.
+  drain: () => waitForGate({ gate: () => hive.batchGateRun, isCancelled: () => false }).then(() => ({ capped: false })),
   log: (row) => hive.appendLog(row),
   parkAndQuit: () => parkAndQuitForExternalRestart(),
   onError: (error) => console.error('[camp-restart] external restart:', error)
@@ -519,18 +525,21 @@ export function releaseStalled(agentId: string, ids: string[]): void {
 }
 
 
-export function cancelCampShutdown(): void {
+/** Cancels a running shutdown, and a restart whatever its phase. */
+export function cancelCampShutdown(by: string, reason: string): void {
   const shutdown = campShutdown;
   campShutdown = undefined;
   campWrapUp.wrapUp(undefined);
   shutdown?.cancel();
+  campRestarts.cancel(by, reason);
 }
 
 export function finishClosingTime(): void {
   const shutdown = campShutdown;
   if (!shutdown) { if (!allowQuit) void closeDrain.confirm(); return; } // wrap-up conclusion waits out an in-flight batch gate
   void finishCampShutdown(shutdown, () => campShutdown === shutdown, (error) => {
-    cancelCampShutdown();
+    // A restart that fails ends and mails itself (campRestartRequest.ts), so only a shutdown gets here.
+    cancelCampShutdown('harness', error);
     closingTime.cancel(true);
     mailCampBoss(`Camp ${shutdown.label} aborted`, error);
     restartPending.cancel('harness', 'restart aborted');

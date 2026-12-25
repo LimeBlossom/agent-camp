@@ -3,11 +3,13 @@
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync, realpathSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { hasOpenHumanQA } from './autoUnblockDependents';
-import { mergesOf } from './reviewVerdicts';
-import { senderWorkerName } from './doneCard';
+import { cloneFolder } from './cardClone';
+import { madeFrom, mergesOf } from './reviewVerdicts';
+import { doneBranchClaims, senderWorkerName } from './doneCard';
 import { isClaudeConfigFence } from './claudeConfigFence';
+import { GitReadPending } from './asyncGitReads';
 
 export type SupportedRepoKind = 'GT' | 'HoHo' | 'Camp';
 /** A merge kind: a legacy kind, or the name of another projects.json project with a repo (card 1240). */
@@ -98,10 +100,59 @@ export function workerBranchPrefixes(sender: string, roster: readonly RosterEntr
     .map((n) => n.toLowerCase()))];
 }
 
+/** The names of the other roster workers: a branch under one of them is another worker's. Empty with no sender to judge by. */
+function otherWorkerNames(sender: string, roster: readonly RosterEntry[] | undefined): Set<string> {
+  const mine = workerBranchPrefixes(sender, roster);
+  return new Set((sender ? roster ?? [] : []).filter((a) => a.id !== sender).flatMap((a) => [a.name, senderWorkerName(a.id)])
+    .filter((n): n is string => !!n).map((n) => n.toLowerCase()).filter((n) => !mine.includes(n)));
+}
+
+export function isAnotherWorkersBranch(branch: string, sender: string, roster: readonly RosterEntry[] | undefined): boolean {
+  return otherWorkerNames(sender, roster).has(branch.split('/')[0].toLowerCase());
+}
+
+/** The card's branches checked out in a worker's card worktree (<scratch>/<worker>/<cloneFolder>). */
+function cardWorktrees(repo: string, cardId: string, gitCmd: typeof defaultGit): { worker: string; branch: string }[] {
+  if (!cardId) return [];
+  // Extra evidence only: a git that cannot list worktrees leaves the card fields to answer.
+  let res: ReturnType<typeof defaultGit>;
+  // A read still in flight is not an answer: the router asks again once it lands.
+  try { res = gitCmd(repo, ['worktree', 'list', '--porcelain']); } catch (e) { if (e instanceof GitReadPending) throw e; return []; }
+  if (res.status !== 0) return [];
+  const folder = cloneFolder(repo, cardId);
+  return String(res.stdout).split(/\r?\n\r?\n/).flatMap((block) => {
+    const dir = /^worktree (.+)$/m.exec(block)?.[1]?.trim();
+    const branch = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1]?.trim();
+    return dir && branch && basename(dir) === folder && branch.split('/').includes(cardId) ? [{ worker: basename(dirname(dir)), branch }] : [];
+  });
+}
+
+/** The other workers' `<name>/<card id>` branches the repo has: a card that changed hands leaves its work on one. */
+function formerBranches(repo: string, cardId: string, sender: string, roster: readonly RosterEntry[] | undefined, gitCmd: typeof defaultGit): string[] {
+  return cardId ? [...otherWorkerNames(sender, roster)].map((n) => `${n}/${cardId}`).filter((b) => branchExists(repo, b, '', gitCmd)) : [];
+}
+
+/** The card's branches that exist but typedMergeBranch passes over as another worker's, for a refusal to name. */
+export function skippedCardBranches(
+  repo: string,
+  card: { id?: unknown; branch?: unknown; resolvedBranch?: unknown; approveAction?: unknown; reviewPassed?: unknown } | null,
+  sender: string,
+  roster: readonly RosterEntry[] | undefined,
+  gitCmd = defaultGit
+): string[] {
+  const of = (v: unknown): unknown => (isRaw(v) ? v.branch : undefined);
+  const fields = [card?.branch, card?.resolvedBranch, of(card?.approveAction), of(card?.reviewPassed)]
+    .filter((b): b is string => typeof b === 'string' && isValidBranch(b)).map(cleanBranch);
+  const found = fields.filter((b) => isAnotherWorkersBranch(b, sender, roster) && branchExists(repo, b, '', gitCmd));
+  return [...new Set([...found, ...formerBranches(repo, typeof card?.id === 'string' ? card.id : '', sender, roster, gitCmd)])];
+}
+
 /**
- * The branch a worker's done merges (every project, close or handoff), from typed fields only, first existing match of: the
- * card's branch, the branch the harness recorded when a done resolved it (`resolvedBranch`), the assignee's own
- * `<worker>/<card id>` branch, then the card's testsReady branch (a tests-first implementer commits on it). Report prose
+ * The one answer to "which branch holds this card's work", for the merge path, the review, the visual verdict and
+ * finish_card. First existing match of: the card's branch, the branch Lime was asked to approve, the accepted review's
+ * branch, the branch checked out in the worker's own card worktree, the branch the harness recorded when an earlier done
+ * resolved it (`resolvedBranch`, first when it is stacked on the checked-out one), the worker's `<worker>/<card id>` branch, the card's testsReady branch (a tests-first implementer commits on it), then the one branch
+ * another worker's card worktree or name holds. Report prose
  * never names it, so a branch or a hash in the done text cannot become the source (card task-20261205151957-1908).
  */
 export function typedMergeBranch(
@@ -110,7 +161,9 @@ export function typedMergeBranch(
   sender: string,
   roster: readonly RosterEntry[] | undefined,
   gitCmd = defaultGit,
-  target?: string
+  target?: string,
+  /** What "unmerged" is judged against; unlike `target` it asks nothing about a recorded merge. */
+  base = target
 ): string | null {
   const ready = isRaw(card?.testsReady) ? card.testsReady : null;
   const passed = isRaw(card?.reviewPassed) ? card.reviewPassed : null;
@@ -119,28 +172,56 @@ export function typedMergeBranch(
   const cardId = typeof card?.id === 'string' ? card.id : '';
   const workerNames = workerBranchPrefixes(sender, roster);
   const conventional = cardId ? workerNames.map((n) => `${n}/${cardId}`) : [];
+  const held = cardWorktrees(repo, cardId, gitCmd);
+  const on = held.find((w) => w.worker === sender)?.branch ?? null;
   // A reassigned card keeps the former assignee's branch in its fields; one naming another roster worker is stale (4940).
-  const others = new Set((roster ?? []).filter((a) => a.id !== sender).flatMap((a) => [a.name, senderWorkerName(a.id)])
-    .filter((n): n is string => !!n).map((n) => n.toLowerCase()).filter((n) => !workerNames.includes(n)));
+  const others = otherWorkerNames(sender, roster);
+  const acceptedAtTip = (b: string): boolean => {
+    const tip = typeof passed?.head === 'string' && passed.head ? resolveCommit(repo, `refs/heads/${b}`, gitCmd) : null;
+    if (!tip || resolveCommit(repo, passed!.head as string, gitCmd) !== tip) return false;
+    // An accept that already landed is a finished round: the current worker's done must not merge it again (card 5582).
+    const target = typeof passed!.target === 'string' ? passed!.target : '';
+    return !target || (!!resolveCommit(repo, `refs/heads/${target}`, gitCmd) && !branchIntegratedIn(repo, b, target, gitCmd));
+  };
   // Stale whether or not the sender's own branch exists: a former assignee's branch alone resolves nothing (lor9jd).
-  const stale = (b: string) => others.has(b.split('/')[0].toLowerCase());
-  const declared = [...named(card?.branch), ...named(card?.resolvedBranch), ...named(approve?.branch)].filter((b) => !stale(b));
+  // Not stale: the branch the sender is on, or one still at the head a review accepted, whoever's name it carries.
+  const stale = (b: string) => others.has(b.split('/')[0].toLowerCase()) && b !== on && !acceptedAtTip(b);
+  const holds = (a: string, b: string) => gitCmd(repo, ['merge-base', '--is-ancestor', `refs/heads/${a}`, `refs/heads/${b}`]).status === 0;
+  const declared = [...named(card?.branch), ...named(approve?.branch)].filter((b) => !stale(b));
+  // resolvedBranch is an earlier done's record, not a field anyone set: the branch the worker is on is newer, unless the
+  // record is stacked on it.
+  const record = named(card?.resolvedBranch).filter((b) => !stale(b) && branchExists(repo, b, '', gitCmd));
+  const recordFirst = !on || record.some((b) => holds(on, b));
   // A recorded merge already on the target means the card's work landed. A declared branch that still holds unmerged
   // work is merged; otherwise the close reports an integrated branch (worktree and head, no gate). The worker's convention
   // branch is never picked as unmerged work then, since it may be a superseded round (card 1962).
   if (target && card && recordedMergeOnTarget(card as Record<string, unknown>, repo, target, gitCmd)) {
     const exists = (b: string) => branchExists(repo, b, '', gitCmd);
-    const unmerged = [...declared, ...named(ready?.branch)].find((b) => exists(b) && !branchIntegratedIn(repo, b, target, gitCmd));
+    // A convention branch checked out there can be that superseded round too, so only another name counts.
+    const mine = on && !conventional.includes(on) ? [on] : [];
+    const recorded = recordFirst ? [...record, ...mine] : [...mine, ...record];
+    const unmerged = [...declared, ...recorded, ...named(ready?.branch)].find((b) => exists(b) && !branchIntegratedIn(repo, b, target, gitCmd));
     if (unmerged) return unmerged;
-    return [...declared, ...conventional].find((b) => exists(b) && branchIntegratedIn(repo, b, target, gitCmd)) ?? null;
+    return [...declared, ...recorded, ...conventional].find((b) => exists(b) && branchIntegratedIn(repo, b, target, gitCmd)) ?? null;
   }
   // A tests-first implementer that does not follow the worker convention commits on the card's testsReady branch.
   // The branch the reviewer accepted outranks the worker's convention branch, which can be an older round's.
-  const own = [...declared, ...named(passed?.branch).filter((b) => !stale(b)), ...conventional, ...named(ready?.branch)].find((b) => branchExists(repo, b, '', gitCmd));
-  if (own) return own;
-  // A card that moved between workers can have no typed branch field and no branch of the sender's. Another roster
-  // worker's <name>/<card id> branch, checked with git, is then the card's branch when it is the only one (card 1212).
-  const former = cardId ? [...others].map((n) => `${n}/${cardId}`).filter((b) => branchExists(repo, b, '', gitCmd)) : [];
+  const onBranch = on ? [on] : [];
+  const own = [...declared, ...named(passed?.branch).filter((b) => !stale(b)), ...(recordFirst ? [...record, ...onBranch] : [...onBranch, ...record]), ...conventional, ...named(ready?.branch)]
+    .find((b) => branchExists(repo, b, '', gitCmd));
+  if (own) {
+    // Work stacked on what a field names is the newer work: the worker moved on top of it.
+    return on && on !== own && holds(own, on) && !holds(on, own) ? on : own;
+  }
+  // A card that moved between workers can have no typed branch field and no branch of the sender's. The one branch other
+  // roster workers' card folders hold is then the card's branch, unless a field names work it does not contain; else
+  // their one <name>/<card id> branch (card 1212).
+  const elsewhere = [...new Set(held.filter((w) => w.worker !== sender && roster?.some((a) => a.id === w.worker)).map((w) => w.branch))];
+  const recorded = [...named(card?.branch), ...named(card?.resolvedBranch), ...named(approve?.branch)];
+  if (elsewhere.length === 1 && recorded.every((b) => !branchExists(repo, b, '', gitCmd) || holds(b, elsewhere[0]))) return elsewhere[0];
+  let former = formerBranches(repo, cardId, sender, roster, gitCmd);
+  // Of several, one with nothing past the base holds no work to hide behind.
+  if (former.length > 1 && base) former = former.filter((b) => !branchIntegratedIn(repo, b, base, gitCmd));
   return former.length === 1 ? former[0] : null;
 }
 
@@ -150,6 +231,18 @@ export function typedCardBranches(card: { branch?: unknown; testsReady?: unknown
   return [card?.branch, ready?.branch]
     .filter((b): b is string => typeof b === 'string' && isValidBranch(b))
     .map(cleanBranch);
+}
+
+/** True when `branch` is known only from an earlier done's record: the card types no branch, this done does not name it and
+ *  it is not the sender's own <worker>/<card id>. Such a done is reviewed, never size-skipped or merged first (card 1485). */
+export function branchOnlyRecorded(
+  card: { id?: unknown; branch?: unknown; resolvedBranch?: unknown; testsReady?: unknown },
+  done: { from: string; subject?: unknown; body?: unknown },
+  branch: string | undefined
+): boolean {
+  if (!branch || typedCardBranches(card).length > 0) return false;
+  if (typeof card.resolvedBranch !== 'string' || cleanBranch(card.resolvedBranch) !== branch) return false;
+  return branch !== `${senderWorkerName(done.from)}/${String(card.id)}` && !doneBranchClaims(done).map(cleanBranch).includes(branch);
 }
 
 /** Full sha of `rev` in `repo`, or null when it names no commit there. */
@@ -168,6 +261,67 @@ export function branchIntegratedIn(repo: string, branch: string, target: string,
   try { return gitCmd(repo, ['merge-base', '--is-ancestor', `refs/heads/${branch}`, target]).status === 0; } catch { return false; }
 }
 
+/** The branch a done works on when the one picked from the card's fields has nothing to land: it never hides unlanded work.
+ *  First a branch the done names that the card records (a former assignee's resolved branch too), then the branch of the
+ *  card's unlanded accept, then, for a done that is no close on a card with no recorded merge on the target, any recorded branch holding unlanded
+ *  work. Prose alone never picks a branch. A picked
+ *  branch git cannot judge is kept, and no picked branch stays none (a former assignee's branch alone resolves nothing). */
+export function landableBranch(
+  repo: string,
+  card: { branch?: unknown; resolvedBranch?: unknown; testsReady?: unknown; approveAction?: unknown; reviewPassed?: unknown } | null,
+  done: { subject?: unknown; body?: unknown } | null | undefined,
+  picked: string | null,
+  target: string,
+  gitCmd = defaultGit,
+  closing = false
+): string | null {
+  if (!card || !repo || !target || !existsSync(repo)) return picked;
+  // git's own answer: 0 on the target, 1 not on it, undefined for a missing ref or a git error.
+  const onTarget = (rev: string): number | undefined => {
+    try { const s = gitCmd(repo, ['merge-base', '--is-ancestor', rev, target]).status; return s === 0 || s === 1 ? s : undefined; } catch { return undefined; }
+  };
+  const unlanded = (b: string): boolean => onTarget(`refs/heads/${b}`) === 1;
+  if (picked && onTarget(`refs/heads/${picked}`) !== 0 && branchExists(repo, picked, '', gitCmd)) return picked;
+  const recorded = [card.branch, card.resolvedBranch, isRaw(card.testsReady) ? card.testsReady.branch : null, isRaw(card.approveAction) ? card.approveAction.branch : null]
+    .filter((b): b is string => typeof b === 'string' && isValidBranch(b)).map(cleanBranch);
+  const claims = done ? doneBranchClaims(done).map(cleanBranch) : [];
+  const named = recorded.find((b) => claims.includes(b) && unlanded(b));
+  if (named) return named;
+  const passed = isRaw(card.reviewPassed) ? card.reviewPassed : null;
+  if (passed && typeof passed.branch === 'string' && isValidBranch(passed.branch) && typeof passed.head === 'string' && passed.head
+    && (!passed.target || passed.target === target) && onTarget(passed.head) === 1 && unlanded(cleanBranch(passed.branch))) return cleanBranch(passed.branch);
+  // A close, or a card whose recorded merge is on the target, revives no record that was never accepted or named.
+  if (!picked || closing || recordedMergeOnTarget(card as Record<string, unknown>, repo, target, gitCmd)) return picked;
+  return recorded.find(unlanded) ?? picked;
+}
+
+/** Why `branch` must not land: the card's review accepted another branch, whose head is still off the target. Null when no
+ *  such accept is recorded, or `branch` is at the accepted head or has nothing to land. */
+export function acceptedElsewhere(repo: string, card: { reviewPassed?: unknown } | null, branch: string, target: string, gitCmd = defaultGit): string | null {
+  const passed = isRaw(card?.reviewPassed) ? card.reviewPassed : null;
+  if (!passed || typeof passed.branch !== 'string' || typeof passed.head !== 'string' || !passed.head || cleanBranch(passed.branch) === branch) return null;
+  const head = resolveCommit(repo, passed.head, gitCmd);
+  const tip = resolveCommit(repo, `refs/heads/${branch}`, gitCmd);
+  if (!head || !tip || head === tip || [head, tip].some((c) => gitCmd(repo, ['merge-base', '--is-ancestor', c, target]).status !== 1)) return null;
+  return `the review accepted ${passed.branch} at ${head.slice(0, 8)}, but this done would merge ${branch} at ${tip.slice(0, 8)}, so nothing merged: check out the branch that holds the work and run finish_card again so the reviewer sees what merges`;
+}
+
+/** The branch a card merges: the typed pick, moved off one with nothing to land. The review, the merge and the visual
+ *  verdict read it here, so they cannot disagree. */
+export function cardMergeBranch(
+  repo: string,
+  card: Parameters<typeof typedMergeBranch>[1],
+  done: Parameters<typeof landableBranch>[2],
+  sender: string,
+  roster: readonly RosterEntry[] | undefined,
+  target: string,
+  gitCmd = defaultGit,
+  closing = false
+): string | null {
+  const typed = typedMergeBranch(repo, card, sender, roster, gitCmd, closing ? target : undefined, target);
+  return landableBranch(repo, card, done, typed, target, gitCmd, closing);
+}
+
 /** The full sha of a merge recorded on the card (card.merges) for this repo and target that is reachable from `target`, or null.
  *  A link recorded for another repo or another target is not this close's merge, even when its sha is on `target`.
  *  With `handoffHead` (card 2049) a link counts only when its commit has the handoff's patch id: an unrelated earlier
@@ -184,6 +338,13 @@ export function recordedMergeOnTarget(card: Record<string, unknown> | null, repo
     if (!handoffHead || patchIdOf(repo, full, gitCmd) === headPatch) return full;
   }
   return null;
+}
+
+/** The landed commit of the card's recorded merge made from `tip`, when `target` holds it: the branch is landed though the
+ *  target has none of its commits or patches (the gate resolved a conflict). */
+export function recordedLandingOf(card: Record<string, unknown> | null, repo: string, target: string, tip: string, gitCmd: typeof defaultGit): string | null {
+  const merges = mergesOf(card ?? {}).filter((m) => madeFrom(m, tip));
+  return merges.length ? recordedMergeOnTarget({ ...card, merges }, repo, target, gitCmd) : null;
 }
 
 /** Tip of `branch` in `repo`, or in its worktree when that is a separate clone. */

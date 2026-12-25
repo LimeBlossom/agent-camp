@@ -107,7 +107,7 @@ function janitorFixture(t) {
   return { repo, scratch, testsWt };
 }
 
-const reclaimOpts = (scratch, now) => ({ scratchRoot: scratch, agents: [], tasks: [], cited: [], dryRun: false, nowMs: now, log: () => {} });
+const reclaimOpts = (scratch, now) => ({ scratchRoot: scratch, hiveRoot: path.join(scratch, 'no-hive'), agents: [], tasks: [], cited: [], dryRun: false, nowMs: now, log: () => {} });
 
 test('the janitor treats a handoff worktree whose commits landed by patch id as on the remote and removes it', async (t) => {
   const f = janitorFixture(t);

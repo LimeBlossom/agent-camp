@@ -25,6 +25,7 @@ import { describeChanges, realChangesSync } from './unityNoise';
 import { GIT_SYNC_MAX_BUFFER, removeCleanWorktree } from './worktreeRemove';
 import { withRepoMergeLock } from './repoMergeLock';
 import { agentsWithCwdUnder, ignoredNonCache, openCardsReferencing, processCwdsUnder, quoteNames, realpathOrNull } from './worktreeCloseout';
+import { removeWorktreeGuarded } from './worktreeGuard';
 
 export interface PendingRebase {
   approvedAt: string;
@@ -187,6 +188,9 @@ export function branchChangedFiles(worktree: string, branch: string, head: strin
   throw new Error(`no base branch (lime/local, main, master) that ${head.slice(0, 8)} forks from`);
 }
 
+/** Process claim (test/process-claims.test.cjs): what Lime's "good" on an on_approve ask does. */
+export const APPROVED_MERGE_CLAIM = 'a bare "good" then makes the harness preflight, fast-forward and push the target and close the card';
+
 /** The fixed reply line appended to the question, so Lime knows the word that merges. */
 export function approveReplyLine(a: Pick<ApproveAction, 'branch' | 'target' | 'head'>): string {
   return `Reply **good** to merge \`${a.branch}\` @ \`${short(a.head)}\` into \`${a.target}\` (fast-forward only, then the harness pushes the target to its upstream, never forced). Any other reply goes to the worker as a change request.`;
@@ -214,7 +218,7 @@ export const git: ApprovedGitRunner = (cwd, args, input) => activeGit(cwd, args,
 const short = (sha: string): string => sha.slice(0, 8);
 
 /** Generated build outputs: a rebase that rebuilds them changes the diff, not what Lime approved (card 928). */
-const GENERATED_PATHSPEC = ['--', '.', ':(exclude,glob)**/*.dll', ':(exclude,glob)**/*.pdb', ':(exclude,glob)**/*.exe'];
+export const GENERATED_PATHSPEC = ['--', '.', ':(exclude,glob)**/*.dll', ':(exclude,glob)**/*.pdb', ':(exclude,glob)**/*.exe'];
 
 /** Patch ids of the commits in range. Generated binaries are excluded unless withGenerated (the legacy ids older approvals recorded). */
 export function patchIds(repo: string, range: string, withGenerated = false, inOrder = false): string[] | null {
@@ -329,7 +333,8 @@ export function approvalNewCommitsNote(card: { limeApproval?: unknown } | null |
 
 /** An attempt that has settled: the merge landed, needs the worker, or the harness gave up. */
 export type SettledAttempt =
-  | { kind: 'merged'; head: string; before: string; mode?: 'fast-forward' | 'cherry-pick'; worktreeProblem?: WorktreeProblem }
+  /** `tip`, set on a cherry-pick, is the branch head whose commits were copied to `head`. */
+  | { kind: 'merged'; head: string; before: string; mode?: 'fast-forward' | 'cherry-pick'; tip?: string; worktreeProblem?: WorktreeProblem }
   | { kind: 'already-merged'; head: string; tip: string; worktreeProblem?: WorktreeProblem }
   /** `why` is why the harness could not land the commits itself (a conflict, a red test, a moved target); the worker gets it. */
   | { kind: 'needs-rebase'; approvedHead: string; patchIds: string[]; why: string }
@@ -613,7 +618,7 @@ function landByCherryPick(repo: string, target: string, tip: string, branch: str
       }
       const head = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
       if (head !== picked) return { kind: 'exception', reason: `${target} is at ${short(head)} after the merge, expected ${short(picked)}` };
-      return { kind: 'merged', head, before: start, mode: 'cherry-pick', ...(worktreeProblem ? { worktreeProblem } : {}) };
+      return { kind: 'merged', head, before: start, mode: 'cherry-pick', tip, ...(worktreeProblem ? { worktreeProblem } : {}) };
     } finally {
       dropScratch(repo, scratch);
     }
@@ -648,7 +653,7 @@ function pickIsEmpty(scratch: string): boolean {
 function dropScratch(repo: string, scratch: string): void {
   const link = path.join(scratch, 'node_modules');
   try { if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link); } catch { /* no link */ }
-  git(repo, ['worktree', 'remove', '--force', scratch]);
+  removeWorktreeGuarded(scratch, { reason: 'cherry-pick scratch tree', force: 1 }, (a) => git(repo, a));
   fs.rmSync(path.dirname(scratch), { recursive: true, force: true });
   git(repo, ['worktree', 'prune']);
 }
@@ -711,19 +716,24 @@ export interface CloseoutOptions {
   /** Registered agents: one working in the tree keeps it. */
   agents?: Array<{ id: string; cwd?: string }>;
   /** The branch was cherry-picked onto the target (its tip is not the merged head): it is clean when every commit it adds
-   *  has a patch-identical copy in the target, rather than its tip being the merged head. */
+   *  has a patch-identical copy in the target, or its tip is `source` and `head` is on the target. */
   picked?: boolean;
   /** A tests-first handoff tree: its branch was copied onto the merged branch, never merged
    *  itself, so instead of a tip at `head` it needs every commit patch-contained in `target`. */
   handoff?: boolean;
   /** A dropped card (closed without a merge): the branch is not merged; its kept local branch holds the tip. */
   dropped?: boolean;
+  /** The head the merge was made from. The harness can land it as other commits (a resolved conflict, a cherry-pick),
+   *  so a tree still at `source` has landed once `head` is on `target`. */
+  source?: string;
 }
 
 /** The one post-merge closeout. Removes the worker's worktree only when every check holds:
  *  it sits inside `<scratchRoot>/<workerId>/`, git lists it on the merged branch and
- *  unlocked, it has no changes or untracked files, its tip is the merged head, the branch
- *  is an ancestor of the target, no registered agent or running process works in it, no
+ *  unlocked, it has no changes or untracked files, its tip is the merged head and the branch
+ *  an ancestor of the target (or its tip is `source` and the merged head is on the target; with `picked`, patch-identical
+ *  copies of its commits also do),
+ *  no registered agent or running process works in it, no
  *  open card names it, and its ignored files are all regenerable caches. Regenerable Unity noise
  *  (.meta rewrites, embedded package copies, lock drift) does not count as a change. With `dropped`
  *  the merged-into-target checks give way to one: the local branch, which is kept, holds the tip. `git worktree
@@ -758,17 +768,23 @@ export function cleanupMergedWorktree(o: CloseoutOptions): CleanupResult {
   if (real.length) return keep(`it has uncommitted or untracked files: ${describeChanges(real)}`);
   const wtHead = git(wt, ['rev-parse', 'HEAD']).stdout.trim();
   const ref = git(o.repo, ['rev-parse', '--verify', '-q', `refs/heads/${o.branch}`]).stdout.trim();
+  let byPatch = true;
   if (o.dropped) {
     if (!wtHead || wtHead !== ref) return keep(`its checkout ${short(wtHead)} is not the tip of ${o.branch} (${short(ref)})`);
   } else if (o.handoff) {
     if (!wtHead || wtHead !== ref) return keep(`its checkout ${short(wtHead)} is not the tip of ${o.branch} (${short(ref)})`);
-    if (!landedIn(o.repo, `refs/heads/${o.branch}`, o.target)) return keep(`${o.branch} has commits not landed in ${o.target} (no patch-identical copy)`);
+    // A resolved landing matches no patch id on the target: its handoff is found in what it was made from.
+    const viaSource = !!o.source && isAncestor(o.repo, o.head, o.target) && landedIn(o.repo, `refs/heads/${o.branch}`, o.source);
+    if (!viaSource && !landedIn(o.repo, `refs/heads/${o.branch}`, o.target)) return keep(`${o.branch} has commits not landed in ${o.target} (no patch-identical copy)`);
   } else if (o.picked) {
     if (!wtHead || wtHead !== ref) return keep(`its checkout ${short(wtHead)} is not the tip of ${o.branch} (${short(ref)})`);
-    if (!landedIn(o.repo, `refs/heads/${o.branch}`, o.target)) return keep(`${o.branch} has commits not landed in ${o.target} (no patch-identical copy)`);
+    // A clean pick beside drifted context matches no patch id: the head the harness picked has landed all the same.
+    byPatch = landedIn(o.repo, `refs/heads/${o.branch}`, o.target);
+    if (!byPatch && !(wtHead === o.source && isAncestor(o.repo, o.head, o.target))) return keep(`${o.branch} has commits not landed in ${o.target} (no patch-identical copy)`);
   } else {
-    if (wtHead !== o.head || ref !== o.head) return keep(`its tip moved after the merge (${short(wtHead)}, branch ${short(ref)}, merged ${short(o.head)})`);
-    if (git(o.repo, ['merge-base', '--is-ancestor', `refs/heads/${o.branch}`, o.target]).status !== 0) return keep(`${o.branch} is not merged into ${o.target}`);
+    const atSource = !!o.source && wtHead === o.source && ref === o.source;
+    if (!atSource && (wtHead !== o.head || ref !== o.head)) return keep(`its tip moved after the merge (${short(wtHead)}, branch ${short(ref)}, merged ${short(o.head)})`);
+    if (!isAncestor(o.repo, atSource ? o.head : `refs/heads/${o.branch}`, o.target)) return keep(`${o.branch} is not merged into ${o.target}`);
   }
 
   const agents = agentsWithCwdUnder(wt, o.agents ?? []);
@@ -788,16 +804,20 @@ export function cleanupMergedWorktree(o: CloseoutOptions): CleanupResult {
   const rm = removeCleanWorktree(o.repo, wt, git);
   if (!rm.ok) return keep(`git worktree remove refused: ${rm.error}`);
   if (o.dropped) return { removed: true, reason: `dropped card, clean, ${o.branch} kept locally, only regenerable ignored files` };
-  if (o.handoff) return { removed: true, reason: 'landed in the target by patch id, clean, only regenerable ignored files' };
-  return { removed: true, reason: o.picked ? 'cherry-picked onto the target by patch id, clean, only regenerable ignored files' : 'merged, clean, tip unchanged, only regenerable ignored files' };
+  if (o.handoff) return { removed: true, reason: 'landed by patch id, clean, only regenerable ignored files' };
+  return { removed: true, reason: o.picked ? `cherry-picked onto the target ${byPatch ? 'by patch id' : 'from this head'}, clean, only regenerable ignored files` : 'merged, clean, tip unchanged, only regenerable ignored files' };
 }
 
+
+function isAncestor(repo: string, commit: string, of: string): boolean {
+  return git(repo, ['merge-base', '--is-ancestor', commit, of]).status === 0;
+}
 
 /** `branch` is in `target`: an ancestor, or every commit it adds has a patch-identical
  *  commit there (`git cherry` marks each '-'). A merge commit has no single patch, so any
  *  one keeps it. Fails closed on a git error. */
 function landedIn(repo: string, branch: string, target: string): boolean {
-  if (git(repo, ['merge-base', '--is-ancestor', branch, target]).status === 0) return true;
+  if (isAncestor(repo, branch, target)) return true;
   const merges = git(repo, ['rev-list', '--count', '--merges', `${target}..${branch}`]);
   if (merges.status !== 0 || parseInt(merges.stdout.trim(), 10) !== 0) return false;
   const cherry = git(repo, ['cherry', target, branch]);
@@ -844,7 +864,7 @@ export function mergedWorkerBody(card: CardRef, action: ApproveAction, answer: s
   ];
   if (worktreeProblem) {
     lines.push(worktreeProblem.broken
-      ? `Your worktree needs repair before its next card: ${worktreeProblem.detail}. Run node tools/worktree-submodule-doctor.cjs ${action.repo} from a Poke Camp checkout to relink its submodules.`
+      ? `Your worktree needs repair before its next card: ${worktreeProblem.detail}. Run node tools/worktree-submodule-doctor.cjs ${action.repo} from a Camp checkout to relink its submodules.`
       : `Your worktree was not clean at the merge (it did not block it): ${worktreeProblem.detail}.`);
   }
   if (cleanup?.disabled) {

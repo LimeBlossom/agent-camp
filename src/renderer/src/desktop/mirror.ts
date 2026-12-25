@@ -5,8 +5,9 @@
  * persist the roster, and a desktop window must not write one (main refuses it
  * anyway, see src/main/desktop.ts).
  */
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useStore, type Agent } from '@/store/store';
+import { followAnswers } from '@/store/answerDrafts';
 
 interface DesktopState {
   agents: Agent[];
@@ -46,8 +47,21 @@ export function useDesktopPublisher(): void {
       useStore.getState().enqueueMessage(agentId, text);
       void window.cth.trackMessageSent('composer');
     });
-    return () => { unsub(); off(); offEnqueue(); if (timer) clearTimeout(timer); };
+    // Replies typed in the desktop ASK ME pop-up are kept here: its own storage ends with Camp.
+    const answers = followAnswers(useStore.getState, window.cth);
+    return () => { unsub(); off(); offEnqueue(); answers.off(); if (timer) clearTimeout(timer); };
   }, []);
+}
+
+/** Desktop ASK ME: share drafts and sends with the primary. False until this window holds them, so nothing typed is replaced. */
+export function useSharedAnswers(): boolean {
+  const [ready, setReady] = useState(false);
+  useEffect(() => {
+    const answers = followAnswers(useStore.getState, window.cth);
+    void answers.ready.then(() => setReady(true));
+    return answers.off;
+  }, []);
+  return ready;
 }
 
 /** Desktop windows: follow the primary's published slice. */

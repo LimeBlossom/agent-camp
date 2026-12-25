@@ -5,32 +5,28 @@
  * writes to. A reply typed while a send is in flight must survive the send settling, and the
  * Merge press must not wipe a reply being typed. Component code runs with stubbed hooks and no
  * DOM (the same harness as desktop-backlog-interactions.test.cjs); the store is a zustand store
- * with the same answerDrafts slice as src/renderer/src/store/store.ts.
+ * on the real answerDrafts slice, and window.cth calls the real main-side handler over a fake hive.
  */
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const loadTs = require('../test-support/load-ts.cjs');
-const { makeStore, mount, flush } = require('../test-support/open-ask-answer-harness.cjs');
+const { makeStore, fakeHive, cthOver, mount, flush } = require('../test-support/open-ask-answer-harness.cjs');
 
 const ASKED = '2026-12-05T01:00:00Z';
 const Q = 'Which colour for the header?';
 const open = { q: Q, askedAt: ASKED };
 const task = { id: 'card-1', title: 'Card', status: 'blocked', assignee: 'w1', humanQA: [open] };
 
-const { MERGE_ANSWER } = loadTs('src/shared/mergeAsk.ts');
-
+const { askDraftKey } = loadTs('src/shared/askDrafts.ts');
+const KEY = askDraftKey(task.id, open);
 
 test('a reply typed while the send is in flight survives the send settling', async () => {
   const store = makeStore();
-  store.getState().setAnswerDraft(task.id, 'Use the blue header');
+  store.getState().setAnswerDraft(KEY, 'Use the blue header');
   let land;
   const inFlight = new Promise((resolve) => { land = resolve; });
-  const cth = {
-    hivePatchTask: () => inFlight.then(() => ({ ok: true })),
-    hiveHumanAnswer: async () => ({ ok: true })
-  };
-  const ui = mount(store, cth);
+  const ui = mount(store, cthOver(fakeHive([task]), () => inFlight));
   const props = { task, open, onAnswered() {} };
 
   let tree = await ui.settle(props);
@@ -43,16 +39,16 @@ test('a reply typed while the send is in flight survives the send settling', asy
   await flush();
   tree = await ui.settle(props);
 
-  assert.equal(store.getState().answerDrafts[task.id], 'Use the blue header, and the border too',
+  assert.equal(store.getState().answerDrafts[KEY], 'Use the blue header, and the border too',
     'the reply typed during the send is kept');
   assert.equal(ui.boxOf(tree).props.value, 'Use the blue header, and the border too');
 });
 
 test('a sent reply with nothing typed after it is cleared from the store', async () => {
   const store = makeStore();
-  store.getState().setAnswerDraft(task.id, 'Use the blue header');
-  const cth = { hivePatchTask: async () => ({ ok: true }), hiveHumanAnswer: async () => ({ ok: true }) };
-  const ui = mount(store, cth);
+  store.getState().setAnswerDraft(KEY, 'Use the blue header');
+  const hive = fakeHive([task]);
+  const ui = mount(store, cthOver(hive));
   const props = { task, open, onAnswered() {} };
 
   const tree = await ui.settle(props);
@@ -60,14 +56,14 @@ test('a sent reply with nothing typed after it is cleared from the store', async
   await flush();
   await ui.settle(props);
 
-  assert.equal(store.getState().answerDrafts[task.id], '');
+  assert.equal(hive.card(task.id).humanQA[0].a, 'Use the blue header');
+  assert.equal(store.getState().answerDrafts[KEY], '');
 });
 
 test('a Merge press leaves a reply typed in the box alone', async () => {
   const store = makeStore();
-  store.getState().setAnswerDraft(task.id, 'half a sentence');
-  const cth = { hivePatchTask: async () => ({ ok: true }), hiveHumanAnswer: async () => ({ ok: true }) };
-  const ui = mount(store, cth);
+  store.getState().setAnswerDraft(KEY, 'half a sentence');
+  const ui = mount(store, cthOver(fakeHive([task])));
   const props = { task, open, merge: true, onAnswered() {} };
 
   const tree = await ui.settle(props);
@@ -77,14 +73,14 @@ test('a Merge press leaves a reply typed in the box alone', async () => {
   await flush();
   await ui.settle(props);
 
-  assert.equal(store.getState().answerDrafts[task.id], 'half a sentence');
+  assert.equal(store.getState().answerDrafts[KEY], 'half a sentence');
 });
 
-test('a throw from onAnswered after the send landed leaves the sent draft cleared, and the box idle', async () => {
+test('a throw from onAnswered after the send landed leaves the sent draft cleared, and the box idle', async (t) => {
+  t.mock.method(console, 'error', () => {});
   const store = makeStore();
-  store.getState().setAnswerDraft(task.id, 'Use the blue header');
-  const cth = { hivePatchTask: async () => ({ ok: true }), hiveHumanAnswer: async () => ({ ok: true }) };
-  const ui = mount(store, cth);
+  store.getState().setAnswerDraft(KEY, 'Use the blue header');
+  const ui = mount(store, cthOver(fakeHive([task])));
   const props = { task, open, onAnswered() { throw new Error('boom'); } };
 
   let tree = await ui.settle(props);
@@ -92,6 +88,7 @@ test('a throw from onAnswered after the send landed leaves the sent draft cleare
   await flush();
   tree = await ui.settle(props);
 
-  assert.equal(store.getState().answerDrafts[task.id], '', 'the answer was saved, so the draft is not kept for a retry');
+  assert.equal(store.getState().answerDrafts[KEY], '', 'the answer was saved, so the draft is not kept for a retry');
   assert.equal(ui.boxOf(tree).props.busy, false);
+  assert.equal(ui.alertOf(tree), undefined, 'a recorded reply is not reported as unsent');
 });

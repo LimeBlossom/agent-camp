@@ -22,6 +22,7 @@ export function routeOnce(this: HiveManager): number {
   if (this.routeDepth++ === 0) this.passMemo = {};
   try { return this.routePass(); } finally {
     if (this.routeDepth === 1) try { this.sweepSuiteQueueState(); } catch (e) { console.error('[suite queue sweep]', e); }
+    if (this.routeDepth === 1) try { this.restartForUnreadReworks(); } catch (e) { console.error('[unread rework sweep]', e); }
     // Card 858: a review wait with no one to act (bare, 'boss', a gone reviewer, a lost ask) is rerouted every pass.
     if (this.routeDepth === 1) try { this.rerouteBareReviews(); } catch (e) { console.error('[review wait sweep]', e); }
     if (--this.routeDepth === 0) { this.reviewerMemo = null; this.passMemo = null; }

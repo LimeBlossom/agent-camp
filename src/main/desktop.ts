@@ -13,13 +13,15 @@
  * main refuse their roster writes. The renderer store writes roster.json from
  * inside its actions, and a desktop window's copy of the roster is a mirror; a
  * click on a character (`select`) would otherwise overwrite the real roster
- * with it.
+ * with it. Their localStorage ends with Camp for the same reason, so a reply
+ * typed in the ASK ME pop-up is passed to the primary, which saves it.
  */
 import { app, BrowserWindow, ipcMain, screen, session, type WebContents } from 'electron';
 import { join } from 'node:path';
 import { loadRendererView } from './campRenderer';
 import { brandTitle } from './themePacks';
 import { noteActions } from './agentActionClock';
+import { changeAnswer, readAnswerChange, readAnswers, type SavedAnswers } from '../shared/askDrafts';
 
 type Popup = 'askme' | 'talk';
 type View = 'strip' | Popup;
@@ -39,6 +41,11 @@ let lastState: unknown = null;
 let talkTarget: string | null = null;
 /** The primary window's renderer, which publishes state and enqueues messages. */
 let publisher: WebContents | null = null;
+/**
+ * The primary's unsent replies, for the ASK ME pop-up; null until the primary has sent them. Never part of
+ * `lastState`, which the phone view reads. The primary's localStorage is the copy that outlives Camp.
+ */
+let answers: SavedAnswers | null = null;
 
 /** The primary's latest published store slice, for the desktop windows and the phone view. */
 export function publishedState(): unknown { return lastState; }
@@ -243,4 +250,23 @@ export function registerDesktopMode(opts: { rendererUrl: string | undefined }): 
   });
 
   ipcMain.handle('desktop:getState', () => lastState);
+
+  // A reloaded primary takes main's copy: it may have missed changes from the pop-up while it was loading.
+  ipcMain.handle('desktop:answers', (evt, saved: unknown) => {
+    const primary = evt.sender.session === session.defaultSession;
+    if (!primary && !isDesktopSender(evt.sender)) return null;
+    if (answers || !primary) return answers;
+    answers = readAnswers(saved);
+    return null;
+  });
+
+  ipcMain.on('desktop:answerChange', (evt, raw: unknown) => {
+    const fromPopup = isDesktopSender(evt.sender);
+    const change = readAnswerChange(raw);
+    if (!change || (!fromPopup && evt.sender.session !== session.defaultSession)) return;
+    // Before the primary's first copy there is nothing to change; an empty one here would replace its saved drafts.
+    if (answers) changeAnswer(answers, change);
+    const other = fromPopup ? publisher : alive(popups.askme) ? popups.askme.webContents : null;
+    if (other && !other.isDestroyed()) other.send('desktop:answerChange', change);
+  });
 }

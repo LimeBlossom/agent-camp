@@ -36,14 +36,21 @@ import { bwrapArgv, earlyoomJournalArgs, earlyoomKillLine, earlyoomReason, playe
 export * from './unityLaunch';
 import { disk, groupAlive, os_ } from './unityBrokerOs';
 export { setBrokerOs, type BrokerDisk, type BrokerOs } from './unityBrokerOs';
+import { UNITY_MACHINE_INSTANCE_LIMIT, type UnityLimitSource, unityLimits, unityLimitsText } from './unityBrokerConfig';
+export { UNITY_AGENT_COOLDOWN_DEFAULT_SEC, UNITY_MACHINE_INSTANCE_LIMIT, UNITY_MAX_CONCURRENT_DEFAULT } from './unityBrokerConfig';
 import { listUnityProcesses } from './unityProcesses';
 export * from './unityProcesses';
 import { audioMounts, pickDisplayServer, realBrokerIo, startPrivateDisplay, UNITY_KILL_GRACE_DEFAULT_SEC, type BrokerIo, type PrivateDisplay } from './unityDisplay';
 export * from './unityDisplay';
+import { LOAD_SCAN_CAP, dropLoadScan, effectiveStallMinutes, loadStallNote, readLogFrom, runScanKey, stallMinutesFor } from './unityLoadScan';
+import { keepStartupHangLog, rerunStartupHang, saveStartupHangState, startupStallWindow, STARTUP_HANG_FILES, STARTUP_HANG_NOTE } from './unityStartupHang';
+export * from './unityLoadScan';
 import { DeferLog } from './unityDeferLog';
 import { GateHold } from './unityGateHold';
 import { ABANDONED_GATE_REASON, gateRequestAbandoned } from './gateRequests';
-import { RunHistory, FIRST_REFRESH_END_MARKER, type HistoryLimitSettings, type LimitClock } from './unityHistory';
+import { RunHistory, LimitClock, type HistoryLimitSettings } from './unityHistory';
+import { RunClock, importStallMinutesFor, runLimitSecFor, type RunPart, type StopNote } from './unityImport';
+import { requestProjectPath } from './unityWaiting';
 import { HeavyRuns, type UnityProcessSeen } from './unityHeavy';
 import { UnityMemory, type RunMemory, type RunMemoryPlan, type UnityCgroup, type UnityMemorySettings } from './unityMemory';
 import type { UnitySliceLimits } from './unitySlice';
@@ -57,15 +64,15 @@ import type { GitRun } from './unityCodeState';
 
 export const UNITY_TIMEOUT_DEFAULT_SEC = 600;
 export const UNITY_TIMEOUT_MAX_SEC = 3600;
-/** How long past a run's timeout its display helper waits before reaping the run itself (no Camp
- *  came back to do it). An adopting Camp stops it at the timeout and SIGKILLs after its kill grace,
+/** How long past a run's latest end its display helper waits before reaping the run itself (no Camp
+ *  came back to do it). An adopting Camp stops it at that end and SIGKILLs after its kill grace,
  *  so it records "timed out" well before the helper steps in. */
 export const UNITY_HELPER_REAP_SLACK_SEC = 30;
 export const DEFAULT_UNITY_EDITOR_ROOT = join(homedir(), 'Unity', 'Hub', 'Editor');
 const BWRAP = '/usr/bin/bwrap';
 const GPU_NODES = ['/dev/dri', '/dev/nvidia0', '/dev/nvidiactl', '/dev/nvidia-modeset', '/dev/nvidia-uvm', '/dev/nvidia-uvm-tools'];
 /** Files the harness writes into a results folder; everything else there is an output. */
-const HARNESS_FILES = new Set(['result.json', 'unity.log', 'console.log', 'owner.json', 'boss-watch.json']);
+const HARNESS_FILES = new Set(['result.json', 'unity.log', 'console.log', 'owner.json', 'boss-watch.json', ...STARTUP_HANG_FILES]);
 /** In a run's results folder: the Boss notice still owed for the card the run's worker blocked on it. Written when the
  *  card is still blocked at finish, marked notified once the Boss hears (or the card is no longer blocked), so a Camp
  *  restart reads it back and reports the card once. */
@@ -196,6 +203,11 @@ export interface UnityResult {
   adopted?: boolean;
   /** Killed as hung after Unity logged its shutdown: the run's work and outputs are complete and kept. */
   outputKept?: boolean;
+  /** Set when the log shows a first asset import: its length and how many assets it started on. */
+  importSec?: number;
+  importedAssets?: number;
+  /** The part a run with an import was in when it timed out or stalled. */
+  ranOut?: RunPart;
 }
 
 type Checked<T> = { ok: true; value: T } | { ok: false; reason: string };
@@ -210,8 +222,7 @@ export function isInside(child: string, parent: string): boolean {
  *  folders after symlinks and `..` are resolved. A relative project resolves against cwd. */
 export function resolveProjectInWorkspace(project: unknown, cwd: string, extraDirs: string[]): Checked<string> {
   if (typeof project !== 'string' || !project.trim()) return { ok: false, reason: 'missing "project"' };
-  const p = expandTilde(project.trim());
-  const abs = isAbsolute(p) ? p : resolve(expandTilde(cwd), p);
+  const abs = requestProjectPath(project, cwd);
   let real: string;
   try { real = disk.realpathSync(abs); } catch { return { ok: false, reason: `project ${abs} does not exist` }; }
   const roots = [cwd, ...extraDirs].flatMap((r) => {
@@ -433,9 +444,6 @@ export function clampTimeoutSec(v: unknown): number {
   return Math.min(UNITY_TIMEOUT_MAX_SEC, Math.max(1, Math.round(v)));
 }
 
-/** Seconds without log growth before a run counts as hung (Lime 2026-12-05: a frozen run held the slot 25 min). */
-export const UNITY_STALL_MINUTES_DEFAULT = 15;
-
 /** Minutes of no progress after Unity logs its shutdown before the run is killed as hung after work (card unity-exit-hang:
  *  bump-ice-1 wrote all its frames, logged "Cleanup mono", then spun 14 min until the timeout). */
 export const UNITY_HUNG_AFTER_WORK_MINUTES_DEFAULT = 2;
@@ -470,87 +478,6 @@ export function unityShutdownStarted(logText: string): boolean {
     const line = raw.replace(/\r$/, '');
     return line === 'Cleanup mono' || line.startsWith('##utp:{"type":"MemoryLeaks"');
   });
-}
-
-/** Stall window when the request does not set one: a -runTests run (compile, import, play-mode tests) is quiet far longer than a short batch call. */
-export const UNITY_STALL_MINUTES_TESTS_DEFAULT = 45;
-
-/** Minutes of silence allowed while a -runTests Unity is still loading the project (before "[Project] Loading completed"). A healthy load logs within a minute or two;
- *  the 2026-12-13 GT gate hangs (two runs) both went silent right after "Unloading 22 Unused Serialized files" and sat 45 minutes holding the slot. */
-export const UNITY_LOAD_STALL_MINUTES_DEFAULT = 10;
-
-const PROJECT_LOADED_MARKER = '[Project] Loading completed';
-/** Per log: the run that owns the state, where its last scan stopped, and whether the marker was seen (it stays seen). Keeps each tick to the bytes appended since the last one.
- *  The state belongs to one run: a different run key, or the run ending (dropLoadScan), starts the next scan at offset 0 with the marker unseen, whatever the old log held. */
-const loadScan = new Map<string, { runKey: string; offset: number; done: boolean }>();
-/** Most bytes one projectLoadFinished call reads; a larger unscanned log resumes at the saved offset on the next call, so no tick reads an unbounded log. */
-export const LOAD_SCAN_MAX_READ_BYTES = 8 * 1024 * 1024;
-
-/** The scan key of a run: its id and launch time. */
-export function runScanKey(id: string, startedMs: number): string { return `${id}@${startedMs}`; }
-
-/** Forget a log's scan state (the run ended). */
-export function dropLoadScan(logPath: string): void {
-  for (const marker of [PROJECT_LOADED_MARKER, FIRST_REFRESH_END_MARKER]) loadScan.delete(`${logPath}\n${marker}`);
-}
-
-function readRange(logPath: string, start: number, len: number): Buffer {
-  const buf = Buffer.alloc(len);
-  const fd = disk.openSync(logPath, 'r');
-  let got = 0;
-  try {
-    while (got < len) {
-      const n = disk.readSync(fd, buf, got, len - got, start + got);
-      if (n === 0) break;
-      got += n;
-    }
-  } finally { disk.closeSync(fd); }
-  return buf.subarray(0, got);
-}
-
-/** True once unity.log shows the marker, by default that the project finished loading (the tests can start). Reads only what was appended since the last call, at most LOAD_SCAN_MAX_READ_BYTES. */
-export function projectLoadFinished(logPath: string, runKey = '', marker = PROJECT_LOADED_MARKER): boolean {
-  const scanned = `${logPath}\n${marker}`;
-  let seen = loadScan.get(scanned);
-  if (!seen || seen.runKey !== runKey) seen = { runKey, offset: 0, done: false };
-  try {
-    const size = disk.statSync(logPath).size;
-    if (size < seen.offset) seen.offset = 0; // shrank under the same run: rescan from the start
-    if (!seen.done) {
-      // Back up one marker length so a marker split across two reads is still found.
-      const start = Math.max(0, seen.offset - marker.length);
-      const end = Math.min(size, start + LOAD_SCAN_MAX_READ_BYTES);
-      if (end > start) {
-        seen.done = readRange(logPath, start, end - start).toString('utf8').includes(marker);
-        seen.offset = end;
-      }
-    }
-    loadScan.set(scanned, seen);
-    if (loadScan.size > LOAD_SCAN_CAP) loadScan.delete(loadScan.keys().next().value as string);
-    return seen.done;
-  } catch { return false; }
-}
-const LOAD_SCAN_CAP = 64;
-
-/** The stall window for a run now: the normal one, cut to the load window while a -runTests run has not finished loading its project. A configured value is final. */
-export function effectiveStallMinutes(configured: number | undefined, runTests: boolean, logPath: string, loadMinutes = UNITY_LOAD_STALL_MINUTES_DEFAULT, runKey = ''): { minutes: number; loading: boolean } {
-  const base = stallMinutesFor(configured, runTests);
-  const explicit = typeof configured === 'number' && Number.isFinite(configured) && configured >= 0;
-  if (base > 0 && runTests && !explicit && loadMinutes > 0 && loadMinutes < base && !projectLoadFinished(logPath, runKey)) return { minutes: loadMinutes, loading: true };
-  return { minutes: base, loading: false };
-}
-
-/** The suffix a load-phase stall reason carries: where the log stopped. */
-export function loadStallNote(logPath: string): string {
-  let last = '';
-  try { last = disk.readFileSync(logPath, 'utf8').split('\n').map((l) => l.trim()).filter(Boolean).pop() ?? ''; } catch { /* no log */ }
-  return ` (Unity hung while loading the project, before "[Project] Loading completed"; unity.log ends at: "${last.slice(0, 160) || 'nothing'}")`;
-}
-
-/** Minutes without progress before a run is killed as hung: the config value (0 disables) else the default for the run's kind. */
-export function stallMinutesFor(configured: number | undefined, runTests: boolean): number {
-  if (typeof configured === 'number' && Number.isFinite(configured) && configured >= 0) return configured;
-  return runTests ? UNITY_STALL_MINUTES_TESTS_DEFAULT : UNITY_STALL_MINUTES_DEFAULT;
 }
 
 /** A run's last sign of life: unity.log, the console log, a file it wrote into its results folder, or anything new in the project's Library (a long import writes there while the log is quiet). Walks both folders. */
@@ -605,7 +532,7 @@ export function writeRunOwner(resultsDir: string, run?: RunOwnerInfo): void {
 export interface RunOwnerExtra { mounts?: AssetMount[]; createdMounts?: string[]; scopeUnit?: string; memory?: RunMemoryPlan; /** The upper folder of the run's shared Library layer. */ library?: string }
 
 /** Merges `patch` into the run's owner.json; a missing or unreadable file is left alone. */
-export function updateRunOwner(resultsDir: string, patch: RunOwnerExtra & { startedMs?: number; repeat?: unknown }): void {
+export function updateRunOwner(resultsDir: string, patch: RunOwnerExtra & { startedMs?: number; repeat?: unknown; importEndedMs?: number }): void {
   try {
     const file = join(resultsDir, 'owner.json');
     const cur = JSON.parse(disk.readFileSync(file, 'utf8'));
@@ -692,6 +619,9 @@ interface AdoptedRun extends OrphanRun, RunOwnerInfo, RunOwnerExtra {
   /** Why the broker is stopping it, once it is. */
   stopping: { why: 'timeout' } | { why: 'stall'; minutes: number; note?: string } | { why: 'hung'; minutes: number } | { why: 'abandoned' } | null;
   hardKillAtMs: number | null;
+  clock: RunClock;
+  /** The part the run was in when the broker timed it out or found it stalled. */
+  stopNote: StopNote | null;
 }
 
 const ADOPTED_SUFFIX = ' (run adopted after a Camp restart)';
@@ -799,12 +729,13 @@ export function clearSandboxPidFiles(projectReal: string): string[] {
 }
 
 /** The paragraph an agent granted Unity (card needs or override flag) gets in its hive protocol. */
-export function unityPromptText(requestsDir: string, resultsDir: string, hiveRoot?: string | null): string {
+export function unityPromptText(requestsDir: string, resultsDir: string, hiveRoot?: string | null, limits: UnityLimitSource = {}): string {
   return renderMessageTemplate(hiveRoot, 'unityPrompt', {
     requestsDir,
     resultsDir,
     requestsFile: join(requestsDir, '<id>.json'),
-    resultsFile: join(resultsDir, '<id>')
+    resultsFile: join(resultsDir, '<id>'),
+    limits: unityLimitsText(limits)
   }, BUNDLED_MESSAGE_TEMPLATES.unityPrompt);
 }
 
@@ -906,6 +837,12 @@ export interface BrokerDeps extends SharedLibraryBrokerDeps {
   hungAfterWorkMinutes?(): number | undefined;
   /** Minutes of silence allowed while a -runTests Unity is still loading its project (default 10). */
   loadStallMinutes?(): number | undefined;
+  /** Minutes without progress before a run hung at editor startup is ended and run once more; 0 disables. Unset = UNITY_STARTUP_STALL_MINUTES_DEFAULT. */
+  startupStallMinutes?(): number | undefined;
+  /** Minutes without progress before a run still in its first asset import is ended; 0 disables. Unset = UNITY_IMPORT_STALL_MINUTES_DEFAULT. */
+  importStallMinutes?(): number | undefined;
+  /** Minutes from its start at which a run is ended, import included; read when it starts or is adopted. Unset = UNITY_RUN_LIMIT_MINUTES_DEFAULT. */
+  runLimitMinutes?(): number | undefined;
   /** Ms between hung-log checks. Unset = 30000. */
   stallCheckMs?(): number | undefined;
   /** The clock the hung-log check compares file mtimes with. Unset = Date.now; tests inject one (card 3939). */
@@ -937,10 +874,6 @@ export interface BrokerDeps extends SharedLibraryBrokerDeps {
   scopeRetryDelaysMs?: number[];
 }
 
-/** Lime 12-22: three agent runs. UNITY_MACHINE_INSTANCE_LIMIT still counts his editor, so two start while it is open. */
-export const UNITY_MAX_CONCURRENT_DEFAULT = 3;
-export const UNITY_AGENT_COOLDOWN_DEFAULT_SEC = 300;
-export const UNITY_MACHINE_INSTANCE_LIMIT = 3;
 /** One agent editor is ~5 GB; below this a new start risks swap thrash. */
 export const UNITY_MIN_MEM_AVAILABLE_GB_DEFAULT = 8;
 export const UNITY_MAX_MEM_PSI_AVG10_DEFAULT = 10;
@@ -960,10 +893,6 @@ export function parseMemAvailableGb(text: string): number | null {
 export function parseMemPsiSomeAvg10(text: string): number | null {
   const m = /^some\b[^\n]*\bavg10=(\d+(?:\.\d+)?)/m.exec(text);
   return m ? Number(m[1]) : null;
-}
-
-function nonNegativeInt(v: unknown, fallback: number): number {
-  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fallback;
 }
 
 export type HandleOutcome =
@@ -988,9 +917,10 @@ export class UnityBroker {
   /** Real gitignored-asset source path → the run holding writable mounts from it. */
   private readonly runningAssetSources = new Map<string, string>();
   /** The same runs with start and timeout, for the standup. */
-  private readonly runInfo = new Map<string, { id: string; agentId: string; startedMs: number; timeoutSec: number }>();
+  private readonly runInfo = new Map<string, { id: string; agentId: string; startedMs: number; timeoutSec: number; clock?: RunClock }>();
   /** Stops the spawned Unity of a project's run in flight, by project path. */
   private readonly runCancels = new Map<string, () => void>();
+  private readonly withdrawn = new Set<string>(); // preflight run ids whose requester gave up: no Unity starts for them
   private readonly defers = new DeferLog((row) => this.deps.log(row));
   private readonly heavy = new HeavyRuns(() => this.deps.heavyMethods?.());
   private readonly captures = new CaptureLimit({
@@ -1374,7 +1304,7 @@ export class UnityBroker {
         runStartMs = this.now();
         updateRunOwner(resultsDir, { startedMs: runStartMs, ...(mark ? { repeat: mark } : {}) });
         this.runInfo.set(project.value, { id: `${agentId}/${reqId}`, agentId, startedMs: runStartMs, timeoutSec });
-        return this.run(bwrap, project.value, resultsDir, command, env.value, timeoutSec, assetMounts, limit, layer);
+        return this.run(bwrap, project.value, resultsDir, command, env.value, timeoutSec, runLimitSecFor(this.deps.runLimitMinutes?.(), timeoutSec, false), assetMounts, limit, layer);
       })
       .then(async (r) => {
         let problem = r.ok ? testRunProblem(args.value, resultsDir) : null;
@@ -1445,7 +1375,7 @@ export class UnityBroker {
 
     if (typeof req.project !== 'string' || !req.project.trim()) return reject('missing "project"');
     let projectReal: string;
-    try { projectReal = disk.realpathSync(expandTilde(req.project.trim())); } catch { return reject(`project ${req.project} does not exist`); }
+    try { projectReal = disk.realpathSync(requestProjectPath(req.project, '.')); } catch { return reject(`project ${req.project} does not exist`); }
     const editor = unityEditorFor(projectReal, this.deps.editorRoot?.() || DEFAULT_UNITY_EDITOR_ROOT);
     if (!editor.ok) return reject(editor.reason);
     const method = checkExecuteMethod(req.executeMethod);
@@ -1497,7 +1427,7 @@ export class UnityBroker {
     if (assetSource) this.runningAssetSources.set(assetSource, `unity-preflight/${reqId}`);
     const releaseLocks = (): void => {
       this.memory.drop(`unity-preflight/${reqId}`);
-      this.running.delete(projectReal);
+      this.running.delete(projectReal); this.withdrawn.delete(`unity-preflight/${reqId}`);
       if (assetSource) this.runningAssetSources.delete(assetSource);
     };
     const timeoutSec = clampTimeoutSec(req.timeoutSec);
@@ -1542,7 +1472,7 @@ export class UnityBroker {
     this.gateHold.gateRunStarted();
     this.deps.log({ kind: 'unity-preflight-start', reqId, project: projectReal, unity: editor.value.version, executeMethod: method.value ?? null, timeoutSec });
     clearSandboxPidFiles(projectReal);
-    return this.run(bwrap, projectReal, resultsDir, command, env.value, timeoutSec, assetMounts)
+    return this.run(bwrap, projectReal, resultsDir, command, env.value, timeoutSec, runLimitSecFor(this.deps.runLimitMinutes?.(), timeoutSec, true), assetMounts)
       .then((r) => {
         let problem: string | null = null;
         let environment = false;
@@ -1565,22 +1495,23 @@ export class UnityBroker {
       });
   }
 
-  /** Stops a system preflight run its requester gave up on, so it frees its slot now and not at its timeout. False
-   *  when no Unity of that request is running yet (still queued, or already finished). */
+  /** Stops a system preflight run its requester gave up on, so it frees its slot now and not at its timeout. With no
+   *  Unity up yet, none is started. False when the request holds no slot (still queued, or already finished). */
   cancelPreflight(reqId: string): boolean {
     for (const [project, id] of this.running) {
       if (id !== `unity-preflight/${reqId}`) continue;
-      const cancel = this.runCancels.get(project);
-      if (!cancel) return false;
-      cancel();
+      this.withdrawn.add(id);
+      this.runCancels.get(project)?.();
       return true;
     }
     return false;
   }
 
-  /** Runs in flight, with how long each has been held and its timeout. */
+  /** Runs in flight, with how long each has been held and the seconds from its start by which it ends (more than it
+   *  asked for once its log shows an import). */
   activeRuns(): Array<{ id: string; agentId: string; startedMs: number; ageSec: number; timeoutSec: number }> {
-    return [...this.runInfo.values()].map((r) => ({ id: r.id, agentId: r.agentId, startedMs: r.startedMs, ageSec: Math.round((this.now() - r.startedMs) / 1000), timeoutSec: r.timeoutSec }));
+    return [...this.runInfo.values()].map((r) => ({ id: r.id, agentId: r.agentId, startedMs: r.startedMs, ageSec: Math.round((this.now() - r.startedMs) / 1000),
+      timeoutSec: r.clock ? Math.round((r.clock.endsAtMs() - r.clock.startedMs) / 1000) : r.timeoutSec }));
   }
 
   /** Why this run must wait for another run sharing the same writable gitignored-asset source,
@@ -1651,7 +1582,7 @@ export class UnityBroker {
   /** Why no run may start for this agent yet, or null: its cooldown, the agent-run cap, or
    *  the machine's Unity instance limit. A request held back here stays in the queue. */
   private slotBusyReason(agentId: string): string | null {
-    const cooldownMs = nonNegativeInt(this.deps.agentCooldownSec?.(), UNITY_AGENT_COOLDOWN_DEFAULT_SEC) * 1000;
+    const cooldownMs = unityLimits(this.deps).cooldownSec * 1000;
     const last = this.lastStart.get(agentId);
     if (last !== undefined && this.now() - last < cooldownMs) {
       const ago = Math.floor((this.now() - last) / 1000);
@@ -1662,7 +1593,7 @@ export class UnityBroker {
       }
     }
     return this.machineSlotBusyReason()
-      ?? this.gateHold.agentBusyReason(this.running.size, nonNegativeInt(this.deps.maxConcurrent?.(), UNITY_MAX_CONCURRENT_DEFAULT));
+      ?? this.gateHold.agentBusyReason(this.running.size, unityLimits(this.deps).maxConcurrent);
   }
 
   /** True when another agent or the preflight queue has a request file queued (claimed runs sit in .running/).
@@ -1698,7 +1629,7 @@ export class UnityBroker {
 
   /** Machine-wide run cap, Unity instance limit, and memory gate shared by agent and preflight queues. */
   private machineSlotBusyReason(): string | null {
-    const max = nonNegativeInt(this.deps.maxConcurrent?.(), UNITY_MAX_CONCURRENT_DEFAULT);
+    const max = unityLimits(this.deps).maxConcurrent;
     if (this.running.size >= max) {
       return `${this.running.size} agent Unity runs are running (cap ${max}); this one starts when a slot frees`;
     }
@@ -1761,11 +1692,37 @@ export class UnityBroker {
     return { status: 'deferred', reason };
   }
 
+  /** One launch, and a second by itself when the editor hung at startup: the caller sees one run, so it is counted once. */
+  private run(bwrap: string, project: string, resultsDir: string, command: string[], requestedEnv: Record<string, string>, timeoutSec: number,
+    overallSec: number, assetMounts: AssetMount[] = [], limit: LimitClock | null = null, layer: SharedLayer | null = null): Promise<Omit<UnityResult, 'logPath' | 'outputs'>> {
+    const runId = this.running.get(project) ?? '';
+    return rerunStartupHang(
+      (attempt) => this.runOnce(bwrap, project, resultsDir, command, requestedEnv, timeoutSec, overallSec, assetMounts,
+        attempt === 1 || !limit ? limit : new LimitClock(limit.sec, limit.note), layer),
+      () => {
+        const startedMs = this.now();
+        keepStartupHangLog(resultsDir);
+        updateRunOwner(resultsDir, { startedMs, importEndedMs: undefined }); // an adopting Camp times the rerun
+        const info = this.runInfo.get(project);
+        if (info) info.startedMs = startedMs;
+        const owner = readJsonOrNull(join(resultsDir, 'owner.json')) as { memory?: RunMemoryPlan } | null;
+        if (owner?.memory) this.memory.start(runId, owner.memory); // the first attempt's end released it
+        clearSandboxPidFiles(project);
+      },
+      (r) => this.deps.log({ kind: 'unity-startup-rerun', runId, project, ok: r.ok, reason: r.reason }), () => this.withdrawn.has(runId));
+  }
+
+  /** Before a startup hang is killed: saves what its processes are doing and logs what else was running. */
+  private noteStartupHang(runId: string, project: string, resultsDir: string, roots: number[], minutes: number): void {
+    const others = [...this.running.values()].filter((v) => v !== runId);
+    this.deps.log({ kind: 'unity-startup-hang', runId, project, minutes, others, ...saveStartupHangState(roots, resultsDir), ...this.loadRow() });
+  }
+
   /** Brings up the run's private display, runs Unity on it, and always takes it down. Never
    *  falls back to the user's display. */
-  private async run(
+  private async runOnce(
     bwrap: string, project: string, resultsDir: string, command: string[],
-    requestedEnv: Record<string, string>, timeoutSec: number, assetMounts: AssetMount[] = [], limit: LimitClock | null = null,
+    requestedEnv: Record<string, string>, timeoutSec: number, overallSec: number, assetMounts: AssetMount[] = [], limit: LimitClock | null = null,
     layer: SharedLayer | null = null
   ): Promise<Omit<UnityResult, 'logPath' | 'outputs'>> {
     const display = await (async () => (this.deps.startDisplay ? this.deps.startDisplay() : this.defaultDisplay()))().catch((e) => ({ error: String(e) }));
@@ -1773,9 +1730,11 @@ export class UnityBroker {
       return { ok: false, exitCode: null, reason: `could not start a private display, so Unity was not run: ${display.error}`, durationSec: 0 };
     }
     try {
+      if (this.withdrawn.has(this.running.get(project) ?? '')) return { ok: false, exitCode: null, reason: 'cancelled by its requester before Unity started', durationSec: 0 };
       return await this.runOnDisplay(bwrap, project, resultsDir, command,
         unityEnv(process.env, requestedEnv, display.display, resultsDir), timeoutSec, display.socket, assetMounts,
-        (pgid) => display.watch?.(pgid, this.helperReapAtMs(resultsDir, timeoutSec), this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC), limit, layer);
+        (pgid, endsAtMs) => display.watch?.(pgid, endsAtMs === undefined ? this.helperReapAtMs(resultsDir, overallSec) : endsAtMs + UNITY_HELPER_REAP_SLACK_SEC * 1000,
+          this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC), limit, layer, overallSec);
     } catch (e) {
       // Rejecting here would skip finish(), and the claimed request would sit in .running with no result.
       return { ok: false, exitCode: null, reason: `could not start Unity (${e instanceof Error ? e.message : String(e)})`, durationSec: 0 };
@@ -1784,11 +1743,12 @@ export class UnityBroker {
     }
   }
 
-  /** When the display helper reaps this run if no Camp is left to: the owner.json start (the
-   *  clock an adopting Camp times out on) plus the timeout and the slack. */
-  private helperReapAtMs(resultsDir: string, timeoutSec: number): number {
+  /** When the display helper reaps this run if no Camp is left to: the owner.json start (the clock an adopting Camp
+   *  times out on) plus the overall limit and the slack. Not the asked timeout: the helper cannot see an import, and
+   *  a Camp may be gone before the run's log shows one. */
+  private helperReapAtMs(resultsDir: string, overallSec: number): number {
     const startedMs = adoptableOwner(readJsonOrNull(join(resultsDir, 'owner.json')))?.startedMs ?? this.now();
-    return startedMs + (timeoutSec + UNITY_HELPER_REAP_SLACK_SEC) * 1000;
+    return startedMs + (overallSec + UNITY_HELPER_REAP_SLACK_SEC) * 1000;
   }
 
   private defaultDisplay(): Promise<PrivateDisplay | { error: string }> {
@@ -1824,7 +1784,9 @@ export class UnityBroker {
   private runOnDisplay(
     bwrap: string, project: string, resultsDir: string, command: string[],
     env: Record<string, string>, timeoutSec: number, x11Socket: string, assetMounts: AssetMount[] = [],
-    onSpawn?: (pgid: number) => void, limit?: LimitClock | null, layer: SharedLayer | null = null
+    /** Called at the spawn, and again with the run's end each time its import moves that. */
+    onSpawn?: (pgid: number, endsAtMs?: number) => void, limit?: LimitClock | null, layer: SharedLayer | null = null,
+    overallSec: number = runLimitSecFor(this.deps.runLimitMinutes?.(), timeoutSec, false)
   ): Promise<Omit<UnityResult, 'logPath' | 'outputs'>> {
     const home = this.deps.home ?? homedir();
     const userDirs = unityUserDirs(home, this.deps.narrowCache ?? true);
@@ -1872,36 +1834,59 @@ export class UnityBroker {
       let stalledMin: number | null = null;
       let hungMin: number | null = null;
       let stalledNote = '';
+      let stopNote: StopNote | null = null;
       let cancelled = false;
-      this.runCancels.set(project, () => {
-        if (cancelled || timedOut || stalledMin !== null || hungMin !== null) return;
-        cancelled = true;
+      const unityLog = join(resultsDir, 'unity.log');
+      const clock = new RunClock({ startedMs: started, timeoutSec, overallSec, read: (offset) => readLogFrom(unityLog, offset) });
+      const info = this.runInfo.get(project);
+      if (info) info.clock = clock;
+      const stopping = (): boolean => timedOut || stalledMin !== null || hungMin !== null || cancelled;
+      const endRun = (): void => {
+        if (timedOut || stalledMin !== null) stopNote = clock.stopNote(this.now(), timedOut && !limit?.fired);
         killGroup('SIGTERM');
         hardKill = io.setTimeout(() => killGroup('SIGKILL'), (this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC) * 1000);
+      };
+      let timer: ReturnType<typeof setTimeout>;
+      const armTimer = (nowMs: number): void => { timer = io.setTimeout(onTime, Math.max(0, clock.endsAtMs() - nowMs)); };
+      /** Reads the log for the import; true when that moved the run's end, which sets the timer anew. */
+      const followImport = (): boolean => {
+        const nowMs = this.now();
+        if (!clock.follow(nowMs)) return false;
+        io.clearTimeout(timer);
+        armTimer(nowMs);
+        if (clock.importEndedMs !== null) updateRunOwner(resultsDir, { importEndedMs: clock.importEndedMs });
+        if (child.pid) onSpawn?.(child.pid, clock.endsAtMs());
+        return true;
+      };
+      const onTime = (): void => {
+        if (stopping() || followImport()) return;
+        timedOut = true;
+        endRun();
+      };
+      armTimer(started);
+      this.runCancels.set(project, () => {
+        if (stopping()) return;
+        cancelled = true;
+        endRun();
       });
       const stallWatch = io.setInterval(() => {
-        if (timedOut || stalledMin !== null || hungMin !== null || cancelled) return;
-        const unityLog = join(resultsDir, 'unity.log');
+        if (stopping()) return;
+        followImport();
         const scanKey = runScanKey(this.runInfo.get(project)?.id ?? '', started);
-        if (limit?.over(() => projectLoadFinished(unityLog, scanKey, FIRST_REFRESH_END_MARKER), this.now())) timedOut = true;
+        if (limit?.over(() => clock.importEndedMs !== null, this.now())) timedOut = true;
         else {
-          const { minutes: min, loading } = effectiveStallMinutes(this.deps.stallMinutes?.(), command.includes('-runTests'), unityLog, this.deps.loadStallMinutes?.(), scanKey);
+          const { minutes: min, loading, startup } = this.stallWindow(clock, command.includes('-runTests'), unityLog, scanKey);
           const hung = hungMinutesFor(this.deps.hungAfterWorkMinutes?.());
           const quiet = runQuietVerdict(resultsDir, project, started, this.deps.stallNow?.() ?? this.now(), hung, min);
           if (quiet === 'hung') hungMin = hung;
           else if (quiet === 'stall') {
             stalledMin = min;
-            if (loading) stalledNote = loadStallNote(unityLog);
+            if (startup) this.noteStartupHang(this.running.get(project) ?? '', project, resultsDir, child.pid ? [child.pid] : [], min);
+            stalledNote = startup ? STARTUP_HANG_NOTE : loading ? loadStallNote(unityLog) : '';
           } else return;
         }
-        killGroup('SIGTERM');
-        hardKill = io.setTimeout(() => killGroup('SIGKILL'), (this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC) * 1000);
+        endRun();
       }, this.deps.stallCheckMs?.() ?? 30_000);
-      const timer = io.setTimeout(() => {
-        timedOut = true;
-        killGroup('SIGTERM');
-        hardKill = io.setTimeout(() => killGroup('SIGKILL'), (this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC) * 1000);
-      }, timeoutSec * 1000);
       const settle = (code: number | null, signal: NodeJS.Signals | null, err?: Error): void => {
         if (run.scoped) this.activeScopes.delete(unitName);
         this.runCancels.delete(project);
@@ -1920,20 +1905,32 @@ export class UnityBroker {
         const ok = hungClean || (!err && !timedOut && stalledMin === null && hungMin === null && !cancelled && code === 0);
         const memory: RunMemory = this.memory.end(this.running.get(project) ?? '', { ok, code, signal, ourKill: timedOut || stalledMin !== null || hungMin !== null || cancelled });
         const { oomReason, ...peaks } = memory;
+        // The limit as it stood when the run was ended: reading the rest of the log below can move it.
+        const endedAtSec = limit?.fired ? limit.sec : clock.limitSec();
+        const ranOutIn = stopNote?.text ?? '';
+        clock.follow(this.now());
         const reason = oomReason ? oomReason
           : err ? `bwrap failed to start (${err.message})`
           : hungClean ? hungCleanNote(hungMin as number)
           : hungMin !== null ? hungAfterWorkReason(hungMin)
-          : stalledMin !== null ? `stalled: no progress (unity.log, console.log, results folder or Library) for ${stalledMin} minutes${stalledNote}; the process group was killed`
-          : timedOut ? `timed out after ${limit?.fired ? limit.sec : timeoutSec}s; the process group was killed`
+          : stalledMin !== null ? `stalled: no progress (unity.log, console.log, results folder or Library) for ${stalledMin} minutes${stalledNote}; the process group was killed${ranOutIn}`
+          : timedOut ? `timed out after ${endedAtSec}s; the process group was killed${ranOutIn}`
           : cancelled ? 'cancelled by its requester; the process group was killed'
           : code !== 0 ? (signal ? `Unity was killed by ${signal}` : `Unity exited with code ${code}; see unity.log`)
           : undefined;
-        done({ ok, exitCode: code, ...peaks, ...(reason ? { reason } : {}), ...(hungMin !== null && !err && !hungClean ? { outputKept: true } : {}), durationSec });
+        done({ ok, exitCode: code, ...peaks, ...clock.facts(this.now()), ...(stopNote ? { ranOut: stopNote.ranOut } : {}), ...(reason ? { reason } : {}), ...(hungMin !== null && !err && !hungClean ? { outputKept: true } : {}), durationSec });
       };
       child.once('error', (e) => settle(null, null, e));
       child.once('exit', (code, signal) => settle(code, signal));
     });
+  }
+
+  /** The stall window for a run now: its import has one of its own. */
+  private stallWindow(clock: RunClock, runTests: boolean, unityLog: string, scanKey: string): { minutes: number; loading: boolean; startup?: boolean } {
+    const startup = startupStallWindow(this.deps.startupStallMinutes?.(), stallMinutesFor(this.deps.stallMinutes?.(), runTests), unityLog, scanKey);
+    if (startup !== null) return { minutes: startup, loading: false, startup: true };
+    if (clock.importing) return { minutes: importStallMinutesFor(this.deps.importStallMinutes?.()), loading: false };
+    return effectiveStallMinutes(this.deps.stallMinutes?.(), runTests, unityLog, this.deps.loadStallMinutes?.(), scanKey);
   }
 
   /** Writes result.json, archives the request, tells the agent and logs the run. */
@@ -1952,7 +1949,8 @@ export class UnityBroker {
     this.repeat.note((readJsonOrNull(join(dir, 'owner.json')) as { repeat?: unknown } | null)?.repeat, agentId, reqId, result, resultPath);
     this.deps.log({
       kind: 'unity-run', agentId, reqId, ok: result.ok, exitCode: result.exitCode,
-      reason: result.reason ?? null, durationSec: result.durationSec, resultPath, peakGb: result.peakGb, heldPeakGb: result.heldPeakGb, ...this.loadRow()
+      reason: result.reason ?? null, durationSec: result.durationSec, resultPath, peakGb: result.peakGb, heldPeakGb: result.heldPeakGb,
+      importSec: result.importSec, importedAssets: result.importedAssets, ranOut: result.ranOut, ...this.loadRow()
     });
     const head = result.ok ? 'finished' : result.outputKept ? 'hung after work; output kept' : 'failed';
     const outcome = cardId ? this.reportToCard(agentId, cardId, reqId, resultPath, result) : { carded: false, line: '' };
@@ -2212,13 +2210,19 @@ export class UnityBroker {
     const req = readJsonOrNull(requestPath) as { args?: unknown; executeMethod?: unknown } | null;
     this.heavy.note(id, req?.executeMethod, req?.args);
     const args = Array.isArray(req?.args) ? req.args.filter((a): a is string => typeof a === 'string') : undefined;
-    const extra = extraOwner(readJsonOrNull(join(o.resultsDir, 'owner.json')));
-    this.adopted.set(id, { ...o, ...run, ...extra, agentDir, requestPath, ...(args ? { args } : {}), stopping: null, hardKillAtMs: null });
+    const owner = readJsonOrNull(join(o.resultsDir, 'owner.json')) as { importEndedMs?: unknown } | null;
+    const extra = extraOwner(owner);
+    const clock = new RunClock({
+      startedMs: run.startedMs, timeoutSec: run.timeoutSec, overallSec: runLimitSecFor(this.deps.runLimitMinutes?.(), run.timeoutSec, preflight),
+      read: (offset) => readLogFrom(join(o.resultsDir, 'unity.log'), offset),
+      importEndedMs: typeof owner?.importEndedMs === 'number' ? owner.importEndedMs : null
+    });
+    this.adopted.set(id, { ...o, ...run, ...extra, agentDir, requestPath, ...(args ? { args } : {}), stopping: null, hardKillAtMs: null, clock, stopNote: null });
     this.running.set(run.project, id);
     // A mount binds <source>/x onto <project>/x, so any one of them gives the source the run holds.
     const mount = extra.mounts?.[0];
     if (mount) this.runningAssetSources.set(realAssetSource(resolve(mount.src, relative(mount.dst, run.project))), id);
-    this.runInfo.set(run.project, { id, agentId: o.agentId, startedMs: run.startedMs, timeoutSec: run.timeoutSec });
+    this.runInfo.set(run.project, { id, agentId: o.agentId, startedMs: run.startedMs, timeoutSec: run.timeoutSec, clock });
     this.restoreMemory(id, readJsonOrNull(join(o.resultsDir, 'owner.json')));
     this.deps.log({ kind: 'unity-run-adopted', agentId: o.agentId, reqId: o.reqId, pgid: o.pgid, project: run.project });
     // The run's scope was bounded by the Camp before the restart: bring it to the mode now in force.
@@ -2242,17 +2246,23 @@ export class UnityBroker {
           continue;
         }
         const stallLog = join(run.resultsDir, 'unity.log');
-        const { minutes: stallMin, loading } = effectiveStallMinutes(this.deps.stallMinutes?.(), !!run.args?.includes('-runTests'), stallLog, this.deps.loadStallMinutes?.(), runScanKey(`${run.agentId}/${run.reqId}`, run.startedMs));
+        if (run.clock.follow(now) && run.clock.importEndedMs !== null) updateRunOwner(run.resultsDir, { importEndedMs: run.clock.importEndedMs });
+        const { minutes: stallMin, loading, startup } = this.stallWindow(run.clock, !!run.args?.includes('-runTests'), stallLog, runScanKey(`${run.agentId}/${run.reqId}`, run.startedMs));
         const hung = hungMinutesFor(this.deps.hungAfterWorkMinutes?.());
         if (gateRequestAbandoned(run.reqId)) run.stopping = { why: 'abandoned' };
-        else if (now - run.startedMs > run.timeoutSec * 1000) run.stopping = { why: 'timeout' };
+        else if (now > run.clock.endsAtMs()) run.stopping = { why: 'timeout' };
         else {
           // The live stall watch's rule (card unity-exit-hang): a shutdown line plus a quiet log is hung after work.
           const quiet = runQuietVerdict(run.resultsDir, run.project, run.startedMs, now, hung, stallMin);
           if (quiet === 'hung') run.stopping = { why: 'hung', minutes: hung };
-          else if (quiet === 'stall') run.stopping = { why: 'stall', minutes: stallMin, ...(loading ? { note: loadStallNote(stallLog) } : {}) };
+          else if (quiet === 'stall') {
+            // An adopted run has no launch to repeat: it is recorded and ended, without a rerun.
+            if (startup) this.noteStartupHang(`${run.agentId}/${run.reqId}`, run.project, run.resultsDir, live, stallMin);
+            run.stopping = { why: 'stall', minutes: stallMin, ...(startup ? { note: STARTUP_HANG_NOTE } : loading ? { note: loadStallNote(stallLog) } : {}) };
+          }
         }
         if (run.stopping) {
+          if (run.stopping.why === 'timeout' || run.stopping.why === 'stall') run.stopNote = run.clock.stopNote(now, run.stopping.why === 'timeout');
           for (const g of live) signalGroup(g, 'SIGTERM');
           run.hardKillAtMs = now + (this.deps.killGraceSec ?? UNITY_KILL_GRACE_DEFAULT_SEC) * 1000;
         }
@@ -2284,10 +2294,10 @@ export class UnityBroker {
     let result: Omit<UnityResult, 'logPath' | 'outputs'>;
     if (run.stopping) {
       const why = run.stopping.why === 'timeout'
-        ? `timed out after ${run.timeoutSec}s; the process group was killed`
+        ? `timed out after ${run.clock.limitSec()}s; the process group was killed${run.stopNote?.text ?? ''}`
         : run.stopping.why === 'abandoned' ? ABANDONED_GATE_REASON
         : run.stopping.why === 'hung' ? hungAfterWorkReason(run.stopping.minutes)
-        : `stalled: no progress (unity.log, console.log, results folder or Library) for ${run.stopping.minutes} minutes${run.stopping.note ?? ''}; the process group was killed`;
+        : `stalled: no progress (unity.log, console.log, results folder or Library) for ${run.stopping.minutes} minutes${run.stopping.note ?? ''}; the process group was killed${run.stopNote?.text ?? ''}`;
       const hungMinutes = run.stopping.why === 'hung' ? run.stopping.minutes : null;
       const cleanProblem = hungMinutes !== null && unityCleanBatchmodeExit(tail) ? testRunProblem(run.args, run.resultsDir) : null;
       result = hungMinutes !== null && unityCleanBatchmodeExit(tail)
@@ -2299,7 +2309,8 @@ export class UnityBroker {
       result = { ...adoptedExitResult(tail, run.args, run.resultsDir), durationSec };
     }
     const { oomReason, ...peaks } = this.memory.end(`${run.agentId}/${run.reqId}`, { ok: result.ok, code: result.exitCode, ourKill: !!run.stopping });
-    const full = { ...result, ...peaks, ...(oomReason ? { reason: oomReason + ADOPTED_SUFFIX } : {}), adopted: true, logPath: disk.existsSync(logPath) ? logPath : null, outputs: [] };
+    run.clock.follow(nowMs);
+    const full = { ...result, ...peaks, ...run.clock.facts(nowMs), ...(run.stopNote ? { ranOut: run.stopNote.ranOut } : {}), ...(oomReason ? { reason: oomReason + ADOPTED_SUFFIX } : {}), adopted: true, logPath: disk.existsSync(logPath) ? logPath : null, outputs: [] };
     if (run.agentId === 'unity-preflight') { this.gateHold.gateRunEnded(); this.finishPreflight(run.reqId, run.requestPath, run.resultsDir, run.agentDir, full); }
     else this.finish(run.agentId, run.reqId, run.requestPath, run.resultsDir, run.agentDir, full);
   }

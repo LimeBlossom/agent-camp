@@ -84,5 +84,50 @@ test('a done whose only branch is named in prose is refused back to the worker, 
   assert.equal(out.refused, true, JSON.stringify(out));
   assert.equal(out.cardId, CARD);
   assert.match(out.reason, /no typed branch/);
-  assert.match(out.reason, /branch field/);
+  assert.match(out.reason, /grookey\/wwr-typed-branch-1/);
+  assertNamesNoUnwritableField(out.reason);
+});
+
+// A worker writes no card branch field (WORKER_PATCH_FIELDS): a refusal may only name git steps and testsReady.
+const assertNamesNoUnwritableField = (reason) =>
+  assert.doesNotMatch(reason, /\bfield\b|card's branch|set (its|the card)|resolvedBranch|approveAction|reviewPassed/, reason);
+
+const CONVENTION = `grookey/${CARD}`;
+const CONTINUATION = `${CONVENTION}-c2`;
+const worktreeOf = (repo, branch) => path.join(path.dirname(repo), branch.replace(/\//g, '-'));
+const run = (repo, d) => handleHarnessFfMerge(WORKER, d, [card()], { repos: { GT: repo, HoHo: '' } }, roster);
+
+test('a continuation branch refused for no typed branch merges once the refusal\'s own git step is run', (t) => {
+  const repo = makeGT(t, [CONTINUATION]);
+  const refused = run(repo, done(`Branch ${CONTINUATION} @ abc1234`));
+  assert.equal(refused.refused, true, JSON.stringify(refused));
+  assertNamesNoUnwritableField(refused.reason);
+  const step = /\(git (checkout -b [^\s,)]+)/.exec(refused.reason);
+  assert.ok(step, refused.reason);
+  git('-C', worktreeOf(repo, CONTINUATION), ...step[1].split(' '));
+  const again = run(repo, done(`Branch ${CONVENTION} @ abc1234`));
+  assert.equal(again.branch, CONVENTION, JSON.stringify(again));
+  assert.doesNotMatch(again.reason ?? '', /no typed branch|as its branch/);
+});
+
+test('a done on a continuation while the card merges its convention branch is refused with a step the worker can take', (t) => {
+  const repo = makeGT(t, [CONVENTION, CONTINUATION]);
+  const refused = run(repo, done(`Branch ${CONTINUATION} @ abc1234`));
+  assert.equal(refused.refused, true, JSON.stringify(refused));
+  assert.match(refused.reason, /as its branch/);
+  assert.match(refused.reason, /merge/);
+  assertNamesNoUnwritableField(refused.reason);
+  git('-C', worktreeOf(repo, CONVENTION), 'merge', '-q', '--no-edit', CONTINUATION);
+  const again = run(repo, done(`Branch ${CONVENTION} @ abc1234`));
+  assert.equal(again.branch, CONVENTION, JSON.stringify(again));
+  assert.doesNotMatch(again.reason ?? '', /no typed branch|as its branch/);
+});
+
+test('a declared branch that does not exist is refused with the git step that makes it', (t) => {
+  const repo = makeGT(t, [CONTINUATION]);
+  const declared = card({ branch: CONVENTION });
+  const out = handleHarnessFfMerge(WORKER, done(`Branch ${CONTINUATION} @ abc1234`), [declared], { repos: { GT: repo, HoHo: '' } }, roster);
+  assert.equal(out.refused, true, JSON.stringify(out));
+  assertNamesNoUnwritableField(out.reason);
+  assert.ok(out.reason.includes(`git checkout -b ${CONVENTION}`), out.reason);
 });

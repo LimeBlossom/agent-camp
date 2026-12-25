@@ -42,6 +42,10 @@ class ExternalRestartTest(unittest.TestCase):
         self.browser = self.home / "munder-difflin"
         shutil.copy("/usr/bin/sleep", self.browser)
         self.addCleanup(patch.stopall)
+        # main() starts itself again outside an agent's session; this suite is often run from one.
+        patch.dict(os.environ).start()
+        for key in CLI["AGENT_ENV"]:
+            os.environ.pop(key, None)
         # Every bound is a ceiling the passing paths never reach, so a loaded machine cannot turn a pass
         # into a miss. A test that needs a wait to expire sets it to 0: wait_until then expires without
         # running a single check, whatever the scheduler does.
@@ -224,6 +228,21 @@ class ExternalRestartTest(unittest.TestCase):
         self.assertIn("fixture has no app-start", output.getvalue())
         self.assertIn('last main-stall: {"kind": "main-stall", "what": "fixture", "ms": 99}', output.getvalue())
 
+    def test_the_profile_is_the_old_folder_when_it_exists_else_camp(self):
+        config = self.home / "xdg"
+        config.mkdir()
+        profiles = []
+
+        def record(_install, profile, _repo):
+            profiles.append(profile)
+
+        with patch.dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(config)), \
+                patch.object(sys, "argv", [str(COMMAND)]), patch.dict(CLI, restart=record):
+            self.assertEqual(CLI["main"](), 0)
+            (config / "munder-difflin").mkdir()
+            self.assertEqual(CLI["main"](), 0)
+        self.assertEqual(profiles, [config / "Camp", config / "munder-difflin"])
+
     def test_retry_without_a_running_camp_reuses_the_pending_token(self):
         self.request.write_text(json.dumps({"pid": 99999, "token": TOKEN}))
         self.image.write_text("#!/bin/sh\nexit 0\n")
@@ -235,7 +254,7 @@ class ExternalRestartTest(unittest.TestCase):
             (bin_dir / tool).write_text("#!/bin/sh\nexit 0\n")
             (bin_dir / tool).chmod(0o755)
         with patch.dict(os.environ, HOME=str(self.home), PATH=f"{bin_dir}:{os.environ['PATH']}"), \
-                patch.dict(CLI, launch=lambda l, r, token, s: tokens.append(token) or subprocess.Popen(["true"]),
+                patch.dict(CLI, launch=lambda l, r, token, s, _scoped: tokens.append(token) or subprocess.Popen(["true"]),
                            await_start=lambda *a: None):
             CLI["restart"](self.install, self.profile, Path("."))
         self.assertEqual(tokens, [TOKEN])
@@ -260,6 +279,84 @@ class ExternalRestartTest(unittest.TestCase):
         self.assertEqual(pid, child.pid)
         self.assertEqual((pgid, sid), (child.pid, child.pid))
         self.assertNotEqual(pgid, os.getpgrp())
+
+    def leave_agent(self, scope, systemd_run=None):
+        """Run leave_agent as an agent's shell would, from the given cgroup scope. Returns (code, second start or None, stderr)."""
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        if systemd_run:
+            (bin_dir / "systemd-run").write_text(f"#!/bin/sh\n{systemd_run}\n")
+            (bin_dir / "systemd-run").chmod(0o755)
+        proc = self.home / "proc"
+        (proc / "self").mkdir(parents=True)
+        (proc / "self/cgroup").write_text(f"0::/user.slice/user-1000.slice/user@1000.service/{scope}\n")
+        record = self.home / "second.json"
+        again = self.home / "again.py"
+        again.write_text("import json, os, sys\n"
+                         f"open({str(record)!r}, 'w').write(json.dumps([dict(os.environ), os.getpgrp(), os.getsid(0), sys.argv[1:]]))\n"
+                         "sys.exit(5)\n")
+        env = dict(HOME=str(self.home), PATH=str(bin_dir), AGENT_ID="tepig", HIVE_ROOT="/hive", AGENT_DIR="/hive/agents/tepig")
+        error = io.StringIO()
+        with patch.dict(os.environ, env, clear=True), patch.dict(CLI, PROC=proc, SELF=again), redirect_stderr(error):
+            code = CLI["leave_agent"]([])
+        return code, json.loads(record.read_text()) if record.exists() else None, error.getvalue()
+
+    RUN_REST = 'echo "$@" > "$HOME/moved"; while [ "${1#-}" != "$1" ]; do if [ "$1" = -- ]; then shift; break; fi; shift; done; exec "$@"'
+
+    def assert_free_of_the_agent(self, second):
+        env, pgid, sid, _ = second
+        self.assertFalse({"AGENT_ID", "HIVE_ROOT", "AGENT_DIR"} & env.keys(), "the next Camp's sweep would match it")
+        self.assertNotEqual(pgid, os.getpgrp(), "Camp ends the agent's group when it quits")
+        self.assertNotEqual(sid, os.getsid(0))
+
+    def test_from_a_bound_agent_the_restart_moves_to_the_ui_slice(self):
+        code, second, _ = self.leave_agent("agents.slice/camp-agent-tepig-1-1.scope", self.RUN_REST)
+        self.assertEqual(code, 5, "the second start's own exit code")
+        self.assert_free_of_the_agent(second)
+        self.assertIn("--slice=camp-ui.slice", (self.home / "moved").read_text())
+
+    def test_from_an_agent_without_systemd_the_restart_still_runs(self):
+        code, second, _ = self.leave_agent("app.slice/terminal.scope")
+        self.assertEqual(code, 5)
+        self.assert_free_of_the_agent(second)
+
+    def test_a_failed_move_out_of_an_unbound_scope_falls_back(self):
+        code, second, _ = self.leave_agent("agents.slice/run-u7.scope", "exit 1")
+        self.assertEqual(code, 5)
+        self.assert_free_of_the_agent(second)
+
+    def test_a_failed_move_out_of_a_bound_scope_refuses_before_the_quit(self):
+        code, second, error = self.leave_agent("agents.slice/camp-agent-tepig-1-1.scope", "echo no bus >&2; exit 1")
+        self.assertNotIn(code, (0, None))
+        self.assertIsNone(second, "the lifeline would end it halfway and leave Camp down")
+        self.assertIn("camp-restart:", error)
+
+    def test_a_person_at_a_terminal_restarts_in_place(self):
+        with patch.dict(os.environ):
+            for key in ("AGENT_ID", "HIVE_ROOT", "AGENT_DIR"):
+                os.environ.pop(key, None)
+            self.assertIsNone(CLI["leave_agent"]([]))
+
+    def test_nothing_is_asked_to_quit_when_the_second_start_took_over(self):
+        restarts = []
+        with patch.dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.profile.parent)), \
+                patch.object(sys, "argv", [str(COMMAND)]), \
+                patch.dict(CLI, leave_agent=lambda _argv: 7, restart=lambda *a, **k: restarts.append(a)):
+            self.assertEqual(CLI["main"](), 7)
+        self.assertEqual(restarts, [])
+
+    def test_launch_without_systemd_starts_camp_directly(self):
+        bin_dir = self.home / "bin"
+        bin_dir.mkdir()
+        record = self.home / "argv"
+        launcher = self.home / "launcher"
+        launcher.write_text(f'#!/bin/sh\necho "$@" > {record}\n')
+        launcher.chmod(0o755)
+        stderr = (self.home / "err").open("wb")
+        self.addCleanup(stderr.close)
+        with patch.dict(os.environ, HOME=str(self.home), PATH=str(bin_dir)):
+            CLI["launch"](launcher, Path("/repo"), TOKEN, stderr).wait()
+        self.assertEqual(record.read_text().split(), [f"--camp-external-restart={TOKEN}"])
 
     def guard(self, browser, offset, end, starts=lambda **_: None, desktop=0):
         """Run after_crash against a fixture Camp; end(browser) runs once the guard waits on it. Returns (code, starts)."""

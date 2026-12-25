@@ -12,6 +12,13 @@ when none is set, a hint the pool reads only when that worker is free and eligib
 
 A small batch member keeps its shared claimId (3390 rule e) but still loses its assignee.
 
+Parks are the exception to "whatever comes next is a pool card": when a park ends, however it was lifted, the write
+gives the card back to the worker who parked it (`releasedBy`, `returnAnsweredParks` in writeTasks). A parker on another
+card has it held for `PARK_RETURN_RESERVE_MS` (`preferredUntil`), then the pool may have it; a held, archived or
+switched-off parker holds nothing. Routing wins over the return: a parked card that gets a hint for another worker, or
+stops being a pool card, is not given back (a hint left from before the park is dropped when the card is released).
+The parker may also patch its own parked card while the park is open, or while the card is held for it.
+
 ## State | path | test
 
 | state | path | test |
@@ -19,7 +26,7 @@ A small batch member keeps its shared claimId (3390 rule e) but still loses its 
 | worker done awaiting review (autoBlockOnDone) | settleHandoff rule e (writeTasks) | H1: a worker done clears the assignee in the write that leaves doing; handedOff.by keeps the author |
 | testsReady then:handoff | taskPatch withAppends, then settleHandoff | H2: a testsReady hand-off drops the author's open-card count by one and the pool claims the card for a different worker once the Boss wait ends |
 | merge ask, merge suite (markVerifying), close not merged (holdForBoss) | settleHandoff rule e | H3: the merge ask, markVerifying and holdForBoss each clear the assignee in the write that leaves doing |
-| worker park (waitingOn) | settleHandoff rule e; planPoolClaim skips workerWait | H4: a worker park clears the assignee; the pool skips the parked card until the park lifts |
+| worker park (waitingOn) | settleHandoff rule e; planPoolClaim skips workerWait | H4: a worker park clears the assignee; the pool skips the parked card, and the lifted park gives it back to the parker |
 | unassigned card waiting on the Boss | planPoolClaim skips doneAwaitsBoss | P1: the pool never claims an unassigned card that waits on the Boss (review, verifying, merge ask) |
 | send-back by message (applyRework, buildReworkPatch) | owner = assignee, else handedOff.by; pool requeue, preferredAssignee hint | S1: applyRework to the author of a handed-off card is accepted; the card goes back to the pool unassigned with the author as a hint |
 | send-back by cardMove | no assignee is not a refusal when handedOff.by names the author | S2: cardMove on a handed-off card with no assignee sends it back to the pool unassigned |

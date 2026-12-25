@@ -100,11 +100,11 @@ function fixture(t) {
 
 
 /** Scan, then run the reclaim step `days` after now. */
-async function reclaim(f, { days = 2, dryRun = false, agents = [], tasks = [], cited = [], waits, log } = {}) {
+async function reclaim(f, { days = 2, dryRun = false, agents = [], tasks = [], cited = [], waits, log, hiveRoot = path.join(f.scratch, 'no-hive') } = {}) {
   const now = Date.now() + days * DAY;
   const list = await scanLeftovers([f.repo], [], { tasks, agents }, deps(now));
   const events = [];
-  const report = await runReclaim(list, { scratchRoot: f.scratch, agents, tasks, cited, dryRun, nowMs: now, waits, log: log ?? ((e) => events.push(e)) });
+  const report = await runReclaim(list, { scratchRoot: f.scratch, hiveRoot, agents, tasks, cited, dryRun, nowMs: now, waits, log: log ?? ((e) => events.push(e)) });
   return { report, events, list };
 }
 

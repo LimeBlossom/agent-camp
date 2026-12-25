@@ -9,6 +9,7 @@ import type { ApproveAction, LimeApproval } from './approvedMerge';
 import type { CardFocus } from '../shared/focusedTime';
 import type { CardModelRun } from '../shared/cardModels';
 import type { HandedOff } from '../shared/settleHandoff';
+import type { HeldPiece } from '../shared/heldPiece';
 import type { CardNeed } from '../shared/cardNeeds';
 import type { CardResult } from '../shared/resultsFeed';
 import type { CardStep } from '../shared/cardSteps';
@@ -16,7 +17,7 @@ import type { CodexSandboxLevel } from '../shared/codexSandbox';
 import type { Difficulty } from '../shared/difficulty';
 import type { EffortLevel } from '../shared/effort';
 import type { FfMergeEval } from './mergeEvalHost';
-import type { GateResolution } from './gateResolution';
+import type { GateRebase, GateResolution } from './gateResolution';
 import type { JobResult } from '../shared/jobResults';
 import type { KindLayer } from './contextPack';
 import type { PriorAssignee } from './cardClone';
@@ -24,9 +25,9 @@ import type { ReviewPassed } from './reviewPassedMerge';
 import type { PassedReviewCloseout } from './stalePassedReview';
 import type { ReworkEscalate } from '../shared/reworkEscalate';
 import { type TaskPriority, priorityLevel } from '../shared/taskPriority';
-import type { Tier } from '../shared/modelTiers';
+import { ONE_TIER_UP_CLAIM, type Tier } from '../shared/modelTiers';
 import type { VaultPass } from '../shared/vaultPass';
-import type { VisualVerdict } from './visualVerdict';
+import type { VisualBlindHeard, VisualVerdict } from './visualVerdict';
 import type { WorkKind } from '../shared/workKind';
 import type { WorkerWait } from '../shared/waitingOn';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -119,6 +120,8 @@ export interface HiveMessage {
   partial?: boolean;
   /** A worker's done that asks the Boss to rule before merging. */
   needsBossDecision?: { q: string };
+  /** A done whose work ends in a question for Lime: the card stays open until an ask is recorded. */
+  owedQuestion?: { question: string; options: string[] };
   /** Camp code's name for a Boss-bound mail (shared/bossLane.ts): it fixes the Decider or Dispatcher lane. Dropped from an agent's outbox. */
   bossKind?: BossMailKind;
 }
@@ -138,7 +141,7 @@ export interface ReviewWait {
   reviewCard?: string;
   done?: { from: string; subject: string; body: string };
   doneAt?: number;
-  merged?: { head: string; target: string };
+  merged?: { head: string; target: string; source?: string; repo?: string };
   /** Lime asks opened for this wait (a lost ask is asked again once). */
   asks?: number;
   /** With by ROUTE_PENDING: the cause the router routes on. */
@@ -165,7 +168,9 @@ export interface HumanQA {
   answers?: 'yes_no' | string[];
   /** The ask carried the card's typed tokens field (ask_lime tokens): Lime's Yes records tokens.limeApproval when the net is higher. */
   tokensAsk?: boolean;
-  /** Option labels (of `answers`) that approve the merge or the net-higher cost: ask_lime approve_answers. */
+  /** Set by Camp when the Boss writes a plain question to Lime: the only ask that counts as a card's owed question. */
+  owedAsk?: boolean;
+  /** Option labels (of `answers`) that approve the merge, the net-higher cost or the picture shown: ask_lime approve_answers. [] when none does; unset on an ask that never said. */
   approves?: string[];
 }
 
@@ -227,24 +232,36 @@ export interface HiveTask {
   replayedHead?: string;
   /** Full Camp suites run at one patch key (card 5585); `logged` once a suite-repeat row was written for it. */
   suiteRuns?: { key: string; runs: number; logged?: boolean };
-  reviewOf?: { card: string; repo?: string; branch?: string; head?: string; worktree?: string; target?: string; round: number; findings: Array<{ id?: string; text: string }>; sentBackMark?: string };
+  reviewOf?: { card: string; repo?: string; branch?: string; head?: string; worktree?: string; target?: string; round: number; findings: Array<{ id?: string; text: string }>; sentBackMark?: string; /** The ~/.claude commit this review reads. */ claudeHead?: string };
   /** On the one open card that asks a reviewer for the verdicts merged cards still owe: the ids of those cards (owedVerdicts.ts). */
   owedVerdictsFor?: string[];
   /** Card 2441: the reviewer's last typed report, and one line per review round. */
   reviewReport?: Record<string, unknown>;
-  reviewHistory?: Array<{ round: number; head?: string; verdict: string; by: string; at: string; repo?: string; branch?: string; leftoverCards?: string[]; doneKey?: string }>;
+  owedQuestion?: { question: string; options: string[]; at?: string; settled?: { reason: string; at: string; by: string } };
+  /** A harness close found the owed question unasked: the work is finished and the card waits for the Boss's close. */
+  askHold?: boolean;
+  reviewHistory?: Array<{ round: number; head?: string; verdict: string; by: string; at: string; repo?: string; branch?: string; target?: string; leftoverCards?: string[]; doneKey?: string }>;
+  /** A harness close waits on git: the accepted head could not be compared with the target; retried each minute. */
+  acceptCheckHeld?: string;
+  /** Set with it when the held close was a replayed done: the retry runs that close again, with its push. */
+  acceptCheckReplay?: { head: string; target: string; alreadyOnTarget: boolean; heldAccept?: HiveTask['reviewPassed'] };
   reviewSendBacks?: number;
   /** Set on a card filed from a review's leftovers: its own review files no further leftover cards. */
   leftoverOf?: string;
   /** Why a Camp code card earned its place (shared/campCardBar), and what showed it. */
   harm?: CardHarm;
   harmEvidence?: string;
+  /** Project whose merges this card blocks: while that project is the focus, the pool claims it first. */
+  blocksMergesOf?: string;
   /** Who set reviewVerdicts: a close counts them only when it is the reviewer (card 2441). */
   reviewVerdictsBy?: string;
   /** Card 799: "<finding ids>@<last merge sha>" of the verdicts-recorded mail already sent to the Boss. */
   verdictsReadyMark?: string;
   /** The card's branch, its typed coverage map and typed tokens (written by the reviewer's accept or the Boss's close). */
   branch?: string;
+  /** Harness-owned: branches of earlier workers dropped from this card when it changed hands (branchTakeover.ts). A card
+   *  start removes each one whose commits are all on the base or the new holder's branch, and names the rest to the worker. */
+  priorBranches?: string[];
   coverage?: Array<{ step: number; evidence: string }>;
   tokens?: object;
   /** Card 2441: the Boss exceptions already mailed for this card, one per key. */
@@ -261,6 +278,10 @@ export interface HiveTask {
   vaultPass?: VaultPass;
   /** Harness-owned: Snivy's visual PASS/FAIL tied to branch head and judged image SHA-256 (visualVerdict.ts). */
   visualVerdict?: VisualVerdict;
+  /** Harness-owned: every picture's newest verdict (visualVerdictsOf); voids leave it, so a FAIL stays on record. */
+  visualVerdicts?: VisualVerdict[];
+  /** Harness-owned: the blind answers per image hash (visualVerdict.ts); never cleared with the verdict. */
+  blindHeard?: VisualBlindHeard[];
   /** Outcome summary, surfaced by the Slack done-notifier when this card reaches
    *  'done'. Optional; the notifier falls back to description/title. */
   result?: string;
@@ -318,6 +339,8 @@ export interface HiveTask {
   limeApproval?: LimeApproval;
   /** Conflicts the merge gate resolved on a scratch copy and had reviewed (gateConflict.ts): the resolved head inherits the review and approval of the head it came from. Harness-written, never an input. */
   gateResolutions?: GateResolution[];
+  /** Worker heads the merge gate rebased by moving the worker's branch, oldest first. Harness-written, never an input. */
+  gateRebases?: GateRebase[];
   /** Card 3961: a merge ask held off ASK ME until its head has a merge review with no unresolved blocking finding. */
   heldAsk?: { entry: HumanQA; action: ApproveAction; since: string; blockedHead?: string; failedHead?: string; sentBackMark?: string };
   /** Card 827: the done held at the merge gate while Lime rules on wording the card did not ask for (keep or cut). */
@@ -333,6 +356,8 @@ export interface HiveTask {
   playerTextRedrive?: PlayerTextDone;
   /** The Boss's passed review (reviewPassedMerge.ts): a rebase-only done merges with no second pass. Cleared once spent. */
   reviewPassed?: ReviewPassed;
+  /** Harness-owned: the ~/.claude change the worker's done proposed (hiveClaudeChange.ts). */
+  claudeChange?: import('./claudeProposal').ClaudeChange;
   /** Card 930: a fix card's proof (symptomCheck.ts), the head the harness verified it at, and a worker's cannot-reproduce note. */
   symptomCheck?: import('./symptomCheck').SymptomCheck;
   symptomCheckVerified?: { head: string; at: string; carriedFrom?: string; heads?: string[] };
@@ -354,7 +379,7 @@ export interface HiveTask {
   queueDecline?: QueueDecline;
   /** Harness-owned: the head of the work the Boss or a reviewer last sent back (card 2450). A done at this head or an
    *  ancestor of it is refused, not merged: the worker has sent no new commits since. */
-  sentBackHead?: { head: string; at: string; by: string; /** Lime only missed the evidence: a newer visual PASS lets this head back (limeFailedAsk.ts). */ evidenceOnly?: true };
+  sentBackHead?: { head: string; at: string; by: string; /** Lime only missed the evidence: a newer visual PASS lets this head back (limeFailedAsk.ts). */ evidenceOnly?: true; /** Heads merged or accepted by the send-back (sentBackWork.ts). */ known?: string[]; /** The ~/.claude files (ClaudeChange.files, '' for none) sent back with this head. */ claude?: string[]; /** The other ~/.claude files a review accepted with this head since. */ claudeAccepted?: string };
   /** Harness-owned: the worker's done for this card is held at the Camp merge gate. While set the card is a typed wait
    *  (shared/waitingOn.ts), so it is not the worker's current card. */
   verifying?: { branch: string; since: string };
@@ -364,6 +389,8 @@ export interface HiveTask {
   baseCheck?: { by: string; since: string };
   /** Harness-owned: a human answer held back because `for` was busy on another card; released when it is free. */
   heldAnswer?: { for: string; since: string };
+  /** A send-back `for`'s running session has not read (hiveRework.ts): refuses its done and is restarted fresh once between turns. */
+  reworkUnread?: { for: string; by: string; repick?: boolean };
   /** A worker's "red tests committed" signal (taskPatch.ts testsReady): the branch and head the failing tests sit on. */
   testsReady?: { branch: string; worktree: string; head: string; then: 'implement' | 'handoff'; uncovered?: string | { step: number; why: string }[]; evidence?: string; kind?: 'test-fix'; declaredAt: string };
   /** Ordered steps, each with its own work kind (shared/cardSteps.ts); absent means the card's kind, with tests (code) first when tests is on (code default). */
@@ -371,7 +398,9 @@ export interface HiveTask {
   /** Boss resolution for a dead/archived holder's dirty worktree on this card. */
   dirtyWorktreeResolution?: 'keep' | 'discard' | null;
   /** Set when a prior holder's uncommitted work refused this card's start (hive.workerContextFor): a typed wait (shared/waitingOn.ts) until the holder's worktree is clean, its branch head moves or the Boss records a resolution. */
-  dirtyWorktreeWait?: { holder: string; path: string; branch: string; head?: string; count: number; deadHolder: boolean; since: string };
+  dirtyWorktreeWait?: { holder: string; path: string; branch: string; head?: string; count: number; deadHolder: boolean; since: string; hash?: string; parkFailed?: boolean };
+  /** Holder worktrees the Boss answered keep for, as they were then (cardPark.applyAnswer). */
+  dirtyWorktreeKept?: Array<{ path: string; head: string; hash: string }>;
   /** Set when a live agent's worktree holds this card's branch and refused its start: a typed wait until that agent is gone, at rest off this card, or off the branch (liftBranchHeldWaits). */
   branchHeldWait?: { holder: string; path: string; branch: string; since: string };
   /** Steps a worker finished with stepDone (taskPatch.ts); a tests step finishes with testsReady instead. */
@@ -484,6 +513,8 @@ export interface WorkerContext {
   branch?: string;
   /** Another agent that held this card's work before. */
   prior?: PriorAssignee;
+  /** The card's branches whose commits are on neither `branch` nor the base. */
+  otherBranches?: string[];
   /** null when context-manifest.json could not be read: the worker runs on the core alone. */
   layer: KindLayer | null;
   /** Every user skill name, for Claude's skillOverrides. */
@@ -541,6 +572,9 @@ export const CAMP_BATCH_SIZE_MIN = 2;
 export const GATE_RESOLVE_FORK_AGE_MAX_MS = 24 * 60 * 60 * 1000;
 /** How long a card the gate declined stays reserved for the worker whose branch it is (preferredUntil). */
 export const DECLINE_RESERVE_MS = 5 * 60_000;
+/** How long a card whose park ended stays reserved for a parker that is on another card. In log.jsonl, 3 of 4 gaps
+ *  between one worker's pool claims are under 14 minutes (n=4473). */
+export const PARK_RETURN_RESERVE_MS = 15 * 60_000;
 /** Gate declines with failing tests a branch takes since the Boss last lifted a hold; the one reaching it holds the card for the Boss (Lime 12-15). */
 export const GATE_DECLINE_BOSS_AT = 2;
 /** Conflict stacks the gate resolves at once; each run holds a scratch worktree and a resolver or reviewer agent. */
@@ -574,7 +608,7 @@ export const CORE_RATES_TTL_MS = 3_600_000;
 /** How long a CLI waits for an MCP server to start. Its 30 s default was missed; camp connects took up to 21 s on a good day. */
 export const MCP_STARTUP_TIMEOUT_MS = 120_000;
 /** Filesystem- and sort-safe timestamp, e.g. 2026-05-30T14-03-11-123Z. */
-export const TESTS_FIRST_PROMPT_TEXT = 'TESTS FIRST: every code card starts with failing tests written by its assignee, who implements the same card after declaring `testsReady` (the harness sets then "implement" and restarts it fresh on its current model).';
+export const TESTS_FIRST_PROMPT_TEXT = 'TESTS FIRST: every code card starts with failing tests written by its assignee, who implements the same card after declaring `testsReady` (the harness sets then "implement").';
 
 export function withPriorityLevel(entry: unknown): unknown {
   if (!entry || typeof entry !== 'object' || typeof (entry as { priority?: unknown }).priority !== 'number') return entry;
@@ -838,7 +872,7 @@ export function sentNotesAppend(body: unknown): string | undefined {
   return typeof note === 'string' && note.trim() ? note.trim() : undefined;
 }
 
-export interface TaskEditOutcome { ok: boolean; id?: string; reason?: string; card?: unknown; applied?: unknown; note?: string; requeued?: boolean; refusalMail?: { subject: string; body: string } }
+export interface TaskEditOutcome { ok: boolean; /** Refused for now only: a 'held' receipt, which a later one replaces. */ held?: boolean; id?: string; reason?: string; card?: unknown; applied?: unknown; note?: string; requeued?: boolean; refusalMail?: { subject: string; body: string } }
 
 /** The mail detail for a recorded suite decline: the declined head, then the failing names (or that none were named). */
 export function suiteDeclineDetail(head: string, failing: readonly string[]): string {
@@ -848,9 +882,15 @@ export function suiteDeclineDetail(head: string, failing: readonly string[]): st
 
 /** A done refused during a base check: where it waits (renamed to archived) and where it goes back (full). */
 export type HeldDone = { from: string; full: string; archived: string };
-/** A done held for a missing piece: the piece the harness waits for, and for a typecheck hold the worktree head it last checked. */
-export type PieceHeldDone = HeldDone & { piece: 'tokens' | 'testsReady' | 'typecheck' | 'symptomCheck'; head?: string; heldAt?: string; bossAskedAt?: string; unverifiedLogged?: boolean; reason?: string; mailKey?: string; readPending?: boolean };
+/** A done held for a missing piece: the piece the harness waits for, and for a typecheck hold the worktree head it last checked.
+ *  todoSendBacks: the card is in todo for a reason other than a send-back (a job result, a park), and had this many sendBackHistory
+ *  entries then; the hold stands in todo until that count grows. */
+export type PieceHeldDone = HeldDone & { piece: HeldPiece; head?: string; heldAt?: string; bossAskedAt?: string; unverifiedLogged?: boolean; reason?: string; mailKey?: string; readPending?: boolean; todoSendBacks?: number; sendBacks?: number; readSince?: number; readFor?: string; receiptId?: string; known?: { check: string; head: string; reason: string } };
+/** A merge landed on a base branch: what the merge listeners are told. */
+export interface MergeNotice { repo: string; branch: string; target: string; head: string; before?: string }
+
 /** How a held done's missing piece reads in the card note the Boss sees (Boss note 12-07: tell the Boss of a held done). */
+
 export const PIECE_LABEL: Record<PieceHeldDone['piece'], string> = { tokens: 'typed tokens', testsReady: 'testsReady', typecheck: 'a commit that typechecks', symptomCheck: 'a symptom check' };
 export const PIECE_HOLD_NOTE = 'Your done is held, not lost: the harness replays it itself when this lands, so send only this and no done again.';
 /** A done kept for the Boss's review of its head (card 2182): the card id it was held on. */
@@ -865,6 +905,11 @@ export const REVIEW_LOOP_WINDOW_MS = 60 * 60 * 1000;
 export const REVIEW_SEND_BACK_BOSS_AT = 3;
 /** Send-backs from anyone but the Boss a card takes since the Boss last reworked it; the next one is held for the Boss (Lime 12-12). */
 export const REVIEW_SEND_BACK_CAP = 2;
+
+/** Process claims (test/process-claims.test.cjs): what a send-back does. hiveRework.ts runs it; the text sits here because hiveRework imports hiveDocs. */
+export const ESCALATE_CLAIM = `Only {"reason"} or Camp review send-back ${REVIEW_ESCALATE_AT}+ starts the next session ${ONE_TIER_UP_CLAIM}; a rework without escalate is refused.`;
+export const REWORK_CLAIM = 'The harness moves the card to todo and starts the recipient fresh on it.';
+export const SEND_BACK_CAP_CLAIM = `a third send-back (held for you after ${REVIEW_SEND_BACK_CAP} since your last rework)`;
 
 /** A Camp review send-back (sender harness) that reaches REVIEW_ESCALATE_AT escalates; any other sender decides its own. */
 export function reviewEscalation(sender: string, sendBacks: number): { reason: string } | undefined {

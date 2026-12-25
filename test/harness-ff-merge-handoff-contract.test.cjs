@@ -278,6 +278,15 @@ test('a worker cannot move a Boss-closed card back to blocked or doing', () => {
 
 // ─── (d) a pending review holds the auto-merge ──────────────────────────────
 
+// The card as the real patch path leaves it after one note; only a worker's note types a pending gate.
+const noted = (sender, note) => {
+  const before = card({ kind: 'code' });
+  const plan = planTaskMessage({ act: 'task-patch', body: { id: before.id, notesAppend: note }, sender, isBoss: sender !== 'w1', tasks: [before], now: 'n' });
+  assert.equal(plan.ok, true, plan.reason);
+  const { id, status, branch, ...typed } = { ...before, ...plan.patch };
+  return typed;
+};
+
 test('review gates: open humanQA, art kind and a declared gate hold the merge; a plain code card still merges', (t) => {
   const cases = [
     ['unanswered humanQA', { humanQA: [{ q: 'wording?' }] }, 'Branch worker/feature-1\n' + GREEN, /approval pending/],
@@ -285,15 +294,12 @@ test('review gates: open humanQA, art kind and a declared gate hold the merge; a
     ['art kind splat', { kind: 'splat' }, 'Branch worker/feature-1\n' + GREEN, /art kind/],
     ['art kind visual-judgment', { kind: 'visual-judgment' }, 'Branch worker/feature-1\n' + GREEN, /approval pending/],
     ['declared Snivy gate', {}, 'Branch worker/feature-1\n' + GREEN + '\nSnivy taste gate requested; Lime review ask after that', /pending review gate/],
-    ['awaiting Lime in notes', { notes: ['awaiting Lime wording'] }, 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
-    ['harness rework note quoting review pending', { kind: 'code', notes: ['rework from harness: merge review findings: hiveAutoMerge.ts:616 only mails the Boss "review pending"'] }, 'Branch worker/feature-1\n' + GREEN, null],
-    ['multi-line harness rework quoting review pending still merges', { kind: 'code', notes: ['rework from harness: fix\nMerge review found: only mails the Boss "review pending"'] }, 'Branch worker/feature-1\n' + GREEN, null],
-    ['multi-line boss note quoting review pending still merges', { kind: 'code', notes: ['Boss: ok\nthe old gate said review pending'] }, 'Branch worker/feature-1\n' + GREEN, null],
-    ['worker note after a send-back still holds', { kind: 'code', notes: ['rework from harness: fix', 'Snivy gate requested'] }, 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
-    ['worker line after a string send-back note still holds', { kind: 'code', notes: 'rework from harness: fix\nSnivy gate requested' }, 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
-    ['worker line after a string boss note still holds', { kind: 'code', notes: 'Boss: ok\nSnivy gate requested' }, 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
-    ['string harness note quoting review pending still merges', { kind: 'code', notes: 'rework from harness: fix\nMerge review found: only mails "review pending"' }, 'Branch worker/feature-1\n' + GREEN, null],
-    ['plain code card', { kind: 'code' }, 'Branch worker/feature-1\n' + GREEN, null]
+    ['worker note awaiting Lime', noted('w1', 'awaiting Lime wording'), 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
+    ['worker note opening with Harness holds', noted('w1', 'Harness change ready; Snivy gate requested'), 'Branch worker/feature-1\n' + GREEN, /pending review gate/],
+    ['harness rework note quoting review pending still merges', noted('harness', 'rework from harness: merge review findings:\nhiveAutoMerge.ts:616 only mails the Boss "review pending"'), 'Branch worker/feature-1\n' + GREEN, null],
+    ['boss note quoting review pending still merges', noted('god', 'the old gate said review pending'), 'Branch worker/feature-1\n' + GREEN, null],
+    ['a send-back ends the worker gate', { ...noted('w1', 'Snivy gate requested'), sendBacks: 1 }, 'Branch worker/feature-1\n' + GREEN, null],
+    ['a design send-back ends the worker gate', { ...noted('w1', 'Snivy gate requested'), designReview: { round: 1 } }, 'Branch worker/feature-1\n' + GREEN, null],
   ];
   for (const [name, over, body, held] of cases) {
     const { mainRepo, wt, deps } = makeRepos(t);

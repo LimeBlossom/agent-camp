@@ -310,3 +310,45 @@ test('W19: the circuit breaker steers the current card with an inform, not a req
     assert.match(m.body, /looping on the same edit/);
   }
 });
+
+test('NEXT_CARD_CLAIM and CARD_START_CLAIM: a finished card closes the session for the next; starting that one here is refused', () => {
+  const { NEXT_CARD_CLAIM, CARD_START_CLAIM } = loadTs('src/main/todoNudge.ts');
+  assert.match(NEXT_CARD_CLAIM, /finish or park a card, end your turn: each card starts in its own fresh session, and the harness restarts you on the next one/);
+  assert.match(CARD_START_CLAIM, /next card to "doing" yourself is refused/);
+  const s = session([card('a', 'doing'), card('b')]);
+  s.nudger.begin('bulba', ['a', 'b'], ['a']);
+  s.state.ledger = [card('a', 'done'), card('b')];
+  assert.equal(s.nudger.mayWork('bulba', 'b', s.state.ledger), false);
+  s.stop();
+  assert.equal(s.closes.length, 1);
+  assert.ok(s.closes[0].includes('b'));
+});
+
+test('WORK_AS_CARD_CLAIM: request, query and propose to a worker are refused; to boss they arrive', async (t) => {
+  assert.match(loadTs('src/shared/workMail.ts').WORK_AS_CARD_CLAIM, /only as a card, so request, query and propose go to boss/);
+  const f = await floor(t);
+  for (const act of ['request', 'query', 'propose']) {
+    f.send('w1', { to: 'w2', act, subject: act, body: 'b' });
+    f.send('w1', { to: 'boss', act, subject: act, body: 'b' });
+  }
+  assert.equal(f.hive.inbox('w2').length, 0);
+  assert.deepEqual(f.hive.inbox('god-1').filter((m) => m.from === 'w1').map((m) => m.act).sort(), ['propose', 'query', 'request']);
+});
+
+test('REWORK_CLAIM: a send-back moves the card to todo and hands its worker a fresh start', async (t) => {
+  assert.match(loadTs('src/main/hiveTypes.ts').REWORK_CLAIM, /moves the card to todo and starts the recipient fresh on it/);
+  const f = await floor(t);
+  f.send('god-1', { to: 'w1', act: 'request', subject: 'fix', body: 'fix it', rework: 'c', escalate: false });
+  assert.equal(f.card('c').status, 'todo');
+  assert.deepEqual(f.fresh.map((x) => x.slice(0, 2)), [['w1', 'c']]);
+});
+
+test('SEND_ACTS_CLAIM names exactly the acts that reach a worker, and the refusal states it', () => {
+  const { SEND_ACTS_CLAIM, asksForWork, workMailRefusal } = loadTs('src/shared/workMail.ts');
+  for (const act of ['inform', 'agree', 'refuse', 'done']) {
+    assert.match(SEND_ACTS_CLAIM, new RegExp('\\b' + act + '\\b'));
+    assert.equal(asksForWork(act), false, act);
+  }
+  for (const act of ['request', 'query', 'propose']) assert.equal(asksForWork(act), true, act);
+  assert.ok(workMailRefusal('w1').includes(SEND_ACTS_CLAIM));
+});

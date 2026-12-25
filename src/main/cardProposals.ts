@@ -37,7 +37,7 @@ export interface CardProposal extends CardHarmFields {
 export const PROPOSE_MCP_TOOLS: McpToolDefinition[] = [
   {
     name: 'propose_card',
-    description: 'Propose a Poke Camp card for work too large to do now, such as a structural fix for recurring friction. The Boss decides whether it becomes a card and who takes it. It works whether Camp is open or closed: a proposal waits in the queue until the Boss next reads it, so never hold one back or relaunch Camp to send it.',
+    description: 'Propose a Camp card for work too large to do now, such as a structural fix for recurring friction. The Boss decides whether it becomes a card and who takes it. It works whether Camp is open or closed: a proposal waits in the queue until the Boss next reads it, so never hold one back or relaunch Camp to send it.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -70,7 +70,7 @@ export const PROPOSE_MCP_TOOLS: McpToolDefinition[] = [
   },
   {
     name: 'list_open_asks',
-    description: 'List Poke Camp cards with an open ASK ME question for Lime: card id, title, status, assignee and the question. Read-only.',
+    description: 'List Camp cards with an open ASK ME question for Lime: card id, title, status, assignee and the question. Read-only.',
     inputSchema: { type: 'object', properties: {} }
   },
   {

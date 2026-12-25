@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { useStore } from '@/store/store';
 import { useRtl } from '@/i18n/useDirection';
 import { isComposingKey } from '@shared/imeGuard';
-import type { OpportunityChange, OpportunityRisk, OpportunityView, StepOwner, StepView } from '@shared/opportunities';
+import { STEP_OWNERS, type OpportunityChange, type OpportunityRisk, type OpportunityView, type StepChange, type StepOwner, type StepView } from '@shared/opportunities';
 import { AnswerBox } from './AnswerBox';
 import { PixelButton } from './PixelButton';
 
@@ -58,7 +58,7 @@ export function OpportunitiesTab() {
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: 8, overflowY: 'auto', height: '100%', fontFamily: 'var(--cth-font-ui)', color: 'var(--cth-ink-900)' }}>
       {adding
-        ? <AddForm onClose={() => setAdding(false)} onSaved={refresh} />
+        ? <EntryForm onClose={() => setAdding(false)} onSaved={refresh} />
         : <div><PixelButton size="sm" onClick={() => setAdding(true)}>{t('opportunities.add')}</PixelButton></div>}
       {error && <div role="alert" style={{ fontSize: 12, color: 'var(--cth-danger, #b42318)' }}>{t('opportunities.loadError', { error })}</div>}
       {views && !open.length && <div style={{ ...quiet, padding: '16px 4px' }}>{t('opportunities.empty')}</div>}
@@ -125,9 +125,11 @@ function Details({ view: v, onSaved }: { view: OpportunityView; onSaved: () => P
   const { save, busy, alert } = useSave(onSaved);
   const [box, setBox] = useState<Box | null>(null);
   const drafts = useStore((s) => s.answerDrafts);
+  const [editing, setEditing] = useState(false);
   const setDraft = useStore((s) => s.setAnswerDraft);
   const live = v.phase === 'open';
   const editable = live || v.phase === 'missed';
+  const unfinished = v.steps.filter((s) => !s.done);
   const draftKey = `opportunity:${v.id}:${box}`;
   const send = async () => {
     const text = (drafts[draftKey] ?? '').trim();
@@ -136,17 +138,20 @@ function Details({ view: v, onSaved }: { view: OpportunityView; onSaved: () => P
   };
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '8px 9px', boxShadow: 'inset 0 1px 0 var(--cth-ink-100)' }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontSize: 12 }}>
-        {editable && <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>{t('opportunities.closesLabel')}<DayInput value={v.closes} disabled={busy} onCommit={(closes) => save({ id: v.id, closes })} /></label>}
-        {v.kind && <span>{v.kind}</span>}
-        {v.project && <span>{v.project}</span>}
-        {v.url && <button style={linkButton} title={v.url} onClick={() => void window.cth.openExternal(v.url!)}>{t('opportunities.openLink')}</button>}
-      </div>
-      {v.notes && <div dir="auto" style={{ fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{v.notes}</div>}
+      {editing ? <EntryForm view={v} onClose={() => setEditing(false)} onSaved={onSaved} /> : <>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontSize: 12 }}>
+          {editable && <label style={{ display: 'flex', alignItems: 'center', gap: 6 }}>{t('opportunities.closesLabel')}<DayInput value={v.closes} disabled={busy} onCommit={(closes) => save({ id: v.id, closes })} /></label>}
+          {v.kind && <span>{v.kind}</span>}
+          {v.project && <span>{v.project}</span>}
+          {v.url && <button style={linkButton} title={v.url} onClick={() => void window.cth.openExternal(v.url!)}>{t('opportunities.openLink')}</button>}
+        </div>
+        {v.notes && <div dir="auto" style={{ fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{v.notes}</div>}
+      </>}
       {v.outcome && <div dir="auto" style={{ fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{v.outcome.kind === 'submitted' ? v.outcome.proof : v.outcome.reason}</div>}
-      {v.steps.map((s) => <StepRow key={s.id} step={s} opportunityId={v.id} live={live} busy={busy} save={save} />)}
+      {v.steps.map((s) => <StepRow key={s.id} step={s} opportunityId={v.id} live={live} editable={editable} busy={busy} save={save} />)}
       {live && <AddStep opportunityId={v.id} closes={v.closes} busy={busy} save={save} />}
       {alert}
+      {box === 'submitted' && unfinished.length > 0 && <div role="status" style={{ fontSize: 12, color: 'var(--cth-ink-900)' }}><span style={chip(RISK_COLOR.atRisk)}>{t('opportunities.stillOpen')}</span> {unfinished.map((s) => s.title).join(', ')}</div>}
       {box ? (
         <AnswerBox
           key={box}
@@ -166,6 +171,7 @@ function Details({ view: v, onSaved }: { view: OpportunityView; onSaved: () => P
         <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
           {editable && <PixelButton variant="primary" size="sm" onClick={() => setBox('submitted')}>{t('opportunities.markSubmitted')}</PixelButton>}
           {live && <button style={linkButton} onClick={() => setBox('skipped')}>{t('opportunities.skip')}</button>}
+          {editable && !editing && <button style={linkButton} onClick={() => setEditing(true)}>{t('opportunities.edit')}</button>}
           {!editable && <button style={linkButton} disabled={busy} onClick={() => void save({ id: v.id, reopen: true })}>{t('opportunities.reopen')}</button>}
         </div>
       )}
@@ -173,20 +179,23 @@ function Details({ view: v, onSaved }: { view: OpportunityView; onSaved: () => P
   );
 }
 
-function StepRow({ step: s, opportunityId, live, busy, save }: { step: StepView; opportunityId: string; live: boolean; busy: boolean; save: Save }) {
+function StepRow({ step: s, opportunityId, live, editable, busy, save }: { step: StepView; opportunityId: string; live: boolean; editable: boolean; busy: boolean; save: Save }) {
   const { t } = useTranslation();
   const words = useWords();
   const openTaskDetail = useStore((st) => st.openTaskDetail);
-  const change = (fields: { done?: boolean; due?: string; remove?: boolean }) => save({ id: opportunityId, steps: [{ id: s.id, ...fields }] });
+  const [editing, setEditing] = useState(false);
+  const change = (fields: Omit<StepChange, 'id'>) => save({ id: opportunityId, steps: [{ id: s.id, ...fields }] });
   const title: CSSProperties = { fontSize: 13, overflowWrap: 'anywhere', textDecoration: s.done ? 'line-through' : undefined, color: s.done ? 'var(--cth-ink-500)' : 'var(--cth-ink-900)' };
+  if (editing) return <StepForm step={s} busy={busy} change={change} onClose={() => setEditing(false)} />;
   return (
     <div style={{ display: 'flex', alignItems: 'flex-start', gap: 8 }}>
       <input
         type="checkbox"
         aria-label={s.title}
         checked={s.done}
-        // A step with a card is done when the card closes.
-        disabled={!live || busy || !!s.cardId}
+        // A step with a card is done when the card closes. Unticking it unlinks that card.
+        disabled={!live || busy || (!!s.cardId && !s.done)}
+        title={s.cardId && s.done ? t('opportunities.untickHint') : undefined}
         onChange={(e) => void change({ done: e.target.checked })}
         style={{ margin: '3px 0 0' }}
       />
@@ -204,7 +213,51 @@ function StepRow({ step: s, opportunityId, live, busy, save }: { step: StepView;
       {live && !s.done
         ? <DayInput value={s.due} label={t('opportunities.stepDue')} disabled={busy} onCommit={(due) => change({ due })} />
         : <span style={quiet}>{words.day(s.due)}</span>}
-      {live && !s.done && <button style={linkButton} disabled={busy} aria-label={t('opportunities.removeStep', { step: s.title })} title={t('opportunities.removeStep', { step: s.title })} onClick={() => void change({ remove: true })}>×</button>}
+      {editable && <button style={{ ...linkButton, textDecoration: 'none', fontSize: 15, padding: '0 4px' }} disabled={busy} aria-label={t('opportunities.editStep', { step: s.title })} title={t('opportunities.editStep', { step: s.title })} onClick={() => setEditing(true)}>✎</button>}
+    </div>
+  );
+}
+
+/** Every field of one step. Sends only what changed; the old card's tick goes with the old card. */
+function StepForm({ step: s, busy, change, onClose }: { step: StepView; busy: boolean; change: (fields: Omit<StepChange, 'id'>) => Promise<boolean>; onClose: () => void }) {
+  const { t } = useTranslation();
+  const words = useWords();
+  const rtl = useRtl();
+  // The values the form opened with: a poll that moves `s` underneath must not count as Lime's edit.
+  const [was] = useState(s);
+  const [title, setTitle] = useState(s.title);
+  const [owner, setOwner] = useState<StepOwner>(s.owner);
+  const [due, setDue] = useState(s.due);
+  const [cardId, setCardId] = useState(s.cardId ?? '');
+  const done = async (ok: Promise<boolean>) => { if (await ok) onClose(); };
+  const send = () => {
+    const fields = {
+      ...(title.trim() !== was.title ? { title } : {}),
+      ...(owner !== was.owner ? { owner } : {}),
+      ...(due !== was.due ? { due } : {}),
+      ...(cardId.trim() !== (was.cardId ?? '') ? { cardId: cardId.trim() } : {})
+    };
+    if (Object.keys(fields).length) void done(change(fields));
+    else onClose();
+  };
+  return (
+    <div
+      style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', padding: 6, background: 'var(--cth-paper-100)' }}
+      onKeyDown={(e) => {
+        if (isComposingKey(e)) return;
+        if (e.key === 'Escape') onClose();
+        if (e.key === 'Enter' && e.target instanceof HTMLInputElement) send();
+      }}
+    >
+      <input autoFocus dir={rtl ? 'auto' : undefined} value={title} aria-label={t('opportunities.stepPlaceholder')} onChange={(e) => setTitle(e.target.value)} style={{ ...field, flex: '1 1 100%' }} />
+      <select value={owner} aria-label={t('opportunities.stepOwner')} onChange={(e) => setOwner(e.target.value as StepOwner)} style={field}>
+        {STEP_OWNERS.map((o) => <option key={o} value={o}>{words.holder(o)}</option>)}
+      </select>
+      <input type="date" value={due} aria-label={t('opportunities.stepDue')} onChange={(e) => setDue(e.target.value)} style={field} />
+      <input value={cardId} dir="ltr" placeholder={t('opportunities.cardPlaceholder')} aria-label={t('opportunities.cardPlaceholder')} onChange={(e) => setCardId(e.target.value)} style={{ ...field, flex: '1 1 180px' }} />
+      <PixelButton size="sm" disabled={!title.trim() || busy} onClick={send}>{t('opportunities.saveEdit')}</PixelButton>
+      <button style={linkButton} onClick={onClose}>{t('opportunities.cancel')}</button>
+      <button style={{ ...linkButton, marginInlineStart: 'auto' }} disabled={busy} aria-label={t('opportunities.removeStep', { step: s.title })} onClick={() => void done(change({ remove: true }))}>{t('opportunities.remove')}</button>
     </div>
   );
 }
@@ -261,30 +314,36 @@ function AddStep({ opportunityId, closes, busy, save }: { opportunityId: string;
   );
 }
 
-function AddForm({ onClose, onSaved }: { onClose: () => void; onSaved: () => Promise<void> }) {
+/** Adds an entry, or edits `view`. Editing sends only what changed; an emptied link, project or note is removed. */
+function EntryForm({ view: v, onClose, onSaved }: { view?: OpportunityView; onClose: () => void; onSaved: () => Promise<void> }) {
   const { t } = useTranslation();
   const rtl = useRtl();
   const { save, busy, alert } = useSave(onSaved);
-  const [title, setTitle] = useState('');
-  const [closes, setCloses] = useState('');
-  const [url, setUrl] = useState('');
-  const ready = !!title.trim() && !!closes;
-  const add = async () => {
-    if (ready && await save({ title, closes, ...(url.trim() ? { url } : {}) })) onClose();
+  // Frozen at open, as in StepForm.
+  const [was] = useState({ title: v?.title ?? '', closes: v?.closes ?? '', url: v?.url ?? '', project: v?.project ?? '', notes: v?.notes ?? '' });
+  const [draft, setDraft] = useState(was);
+  const set = (key: keyof typeof was) => (e: { target: { value: string } }) => setDraft((d) => ({ ...d, [key]: e.target.value }));
+  const ready = !!draft.title.trim() && !!draft.closes;
+  const send = async () => {
+    if (!ready) return;
+    const changed = Object.fromEntries(Object.entries(draft).filter(([k, value]) => value.trim() !== was[k as keyof typeof was]));
+    if (!Object.keys(changed).length || await save({ ...(v ? { id: v.id } : {}), ...changed })) onClose();
   };
   return (
     <div
       style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: 9, background: 'var(--cth-paper-100)', boxShadow: 'inset 0 0 0 1px var(--cth-ink-300)' }}
       onKeyDown={(e) => { if (!isComposingKey(e) && e.key === 'Escape') onClose(); }}
     >
-      <input autoFocus dir={rtl ? 'auto' : undefined} value={title} placeholder={t('opportunities.titlePlaceholder')} onChange={(e) => setTitle(e.target.value)} style={field} />
+      <input autoFocus dir={rtl ? 'auto' : undefined} value={draft.title} placeholder={t('opportunities.titlePlaceholder')} aria-label={t('opportunities.titlePlaceholder')} onChange={set('title')} style={field} />
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>{t('opportunities.closesLabel')}<input type="date" value={closes} onChange={(e) => setCloses(e.target.value)} style={field} /></label>
-        <input value={url} placeholder={t('opportunities.linkPlaceholder')} onChange={(e) => setUrl(e.target.value)} style={{ ...field, flex: '1 1 160px' }} />
+        <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>{t('opportunities.closesLabel')}<input type="date" value={draft.closes} onChange={set('closes')} style={field} /></label>
+        <input value={draft.url} placeholder={t('opportunities.linkPlaceholder')} aria-label={t('opportunities.linkPlaceholder')} onChange={set('url')} style={{ ...field, flex: '1 1 160px' }} />
+        {v && <input dir={rtl ? 'auto' : undefined} value={draft.project} placeholder={t('opportunities.projectPlaceholder')} aria-label={t('opportunities.projectPlaceholder')} onChange={set('project')} style={{ ...field, flex: '1 1 120px' }} />}
       </div>
+      {v && <textarea dir="auto" rows={3} value={draft.notes} placeholder={t('opportunities.notesPlaceholder')} aria-label={t('opportunities.notesPlaceholder')} onChange={set('notes')} style={{ ...field, resize: 'vertical' }} />}
       {alert}
       <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-        <PixelButton variant="primary" size="sm" disabled={!ready || busy} onClick={() => void add()}>{busy ? t('opportunities.saving') : t('opportunities.save')}</PixelButton>
+        <PixelButton variant="primary" size="sm" disabled={!ready || busy} onClick={() => void send()}>{busy ? t('opportunities.saving') : t(v ? 'opportunities.saveEdit' : 'opportunities.save')}</PixelButton>
         <button style={linkButton} onClick={onClose}>{t('opportunities.cancel')}</button>
       </div>
     </div>

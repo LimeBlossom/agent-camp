@@ -1,7 +1,6 @@
 {
-  "test-support/approved-merge-fixture.cjs": 2,
+  "test-support/approved-merge-fixture.cjs": 1,
   "test-support/auto-merge-timing-ruling-fixture.cjs": 2,
-  "test-support/batch-verdict-restart-857-fixture.cjs": 1,
   "test-support/jail-proxy-off-main-fixture.cjs": 1,
   "test-support/jail-proxy-stream-client.cjs": 2,
   "test-support/orphan-guard.cjs": 1,
@@ -10,7 +9,6 @@
   "test-support/rm-tree.cjs": 1,
   "test-support/size-skip-routing-1485-fixture.cjs": 2,
   "test/agent-current-card-started-todo.test.cjs": 3,
-  "test/agent-jobs-clear-guard.test.cjs": 1,
   "test/agent-jobs-review-2407.test.cjs": 1,
   "test/agent-jobs.test.cjs": 1,
   "test/answer-hold.test.cjs": 1,
@@ -19,7 +17,6 @@
   "test/async-file-writer.test.cjs": 1,
   "test/background-priority.test.cjs": 1,
   "test/batch-head-released-card-826.test.cjs": 4,
-  "test/batch-verdict-restart-857-b.test.cjs": 1,
   "test/boss-wake-diet-2396.test.cjs": 3,
   "test/camp-appimage-launch-fds.test.cjs": 1,
   "test/camp-auto-merge-timing-ruling-b.test.cjs": 4,
@@ -71,7 +68,6 @@
   "test/hive-interrupt-agent.test.cjs": 1,
   "test/hive-send.test.cjs": 2,
   "test/hooks-framing.test.cjs": 3,
-  "test/jail-base-ref-3986.test.cjs": 2,
   "test/jail-ledger-readonly.test.cjs": 2,
   "test/jail-proxy-off-main-stream.test.cjs": 2,
   "test/jail-proxy-off-main.test.cjs": 5,
@@ -114,13 +110,11 @@
   "test/tests-checkpoint.test.cjs": 1,
   "test/unity-broker-adopt-2417.test.cjs": 4,
   "test/unity-broker-adopt-2482.test.cjs": 6,
-  "test/unity-broker-adopt-preflight-2483.test.cjs": 3,
   "test/unity-broker-orphans.test.cjs": 1,
   "test/unity-broker-reap-r2.test.cjs": 5,
   "test/unity-broker.test.cjs": 2,
   "test/unity-display-handoff-2417.test.cjs": 3,
   "test/unity-display-reap-2481.test.cjs": 6,
   "test/unity-handoff-reuse-2484.test.cjs": 4,
-  "test/unity-hung-after-work.test.cjs": 2,
-  "test/worktree-repair-followups.test.cjs": 1
+  "test/unity-hung-after-work.test.cjs": 2
 }

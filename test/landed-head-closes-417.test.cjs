@@ -133,7 +133,8 @@ test('a cherry-picked equivalent closes when a review card would open', async (t
   assertClosed(f);
 });
 
-test('one new commit still reviews and is sent back; once it lands the card closes', async (t) => {
+// Card task-20261224032902-765: the sent-back head landing later is not an answer to the send-back.
+test('one new commit still reviews and is sent back; that head landing later does not close the card', async (t) => {
   const f = await floor(t, 'new');
   await f.preMerge();
   await f.hive.flushWrites();
@@ -145,8 +146,9 @@ test('one new commit still reviews and is sent back; once it lands the card clos
   assert.equal(f.closes().length, 0);
   f.landRest();
   f.sendBack();
-  assertClosed(f);
-  assert.equal(f.cardNow().reviewSendBacks, 1, 'the landed send-back is not counted');
+  assert.equal(f.cardNow().status, 'todo', 'the fix list is still owed');
+  assert.equal(f.closes().length, 0);
+  assert.equal(f.cardNow().reviewSendBacks, 1, 'the repeat send-back is not counted');
 });
 
 test('a legacy card held for the Boss (no steps, tokens or stored base) closes at the send-back', async (t) => {

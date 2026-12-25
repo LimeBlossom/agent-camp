@@ -17,14 +17,15 @@ const SIZE_TEST_MARK = /size[\s_-]?test/i;
 const PNG_SIG = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
 const SAMPLES_PER_PIXEL: Record<number, number> = { 0: 1, 2: 3, 3: 1, 4: 2, 6: 4 };
 
-interface Raster { width: number; height: number; bytesPerPixel: number; data: Buffer }
+export interface Raster { width: number; height: number; bytesPerPixel: number; data: Buffer; palette?: Buffer }
 
 /** Decodes an 8-bit non-interlaced PNG; null for anything else (the check then stays silent). */
 // Upscale detection is PNG-only by decision: a JPEG's lossy 8x8 blocks never repeat exactly, so the exact-block test cannot see an upscaled JPEG and there is no JPEG decoder in the tree. JPEG still gets the size rule.
-function decodePng(buf: Buffer): Raster | null {
+export function decodePng(buf: Buffer): Raster | null {
   if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIG)) return null;
   let width = 0, height = 0, colorType = -1, ok = false;
   const idat: Buffer[] = [];
+  let palette: Buffer | undefined;
   for (let p = 8; p + 8 <= buf.length;) {
     const len = buf.readUInt32BE(p);
     const type = buf.toString('ascii', p + 4, p + 8);
@@ -32,7 +33,8 @@ function decodePng(buf: Buffer): Raster | null {
     if (type === 'IHDR') {
       width = body.readUInt32BE(0); height = body.readUInt32BE(4); colorType = body[9];
       ok = body[8] === 8 && body[12] === 0 && colorType in SAMPLES_PER_PIXEL;
-    } else if (type === 'IDAT') idat.push(body);
+    } else if (type === 'PLTE') palette = body;
+    else if (type === 'IDAT') idat.push(body);
     else if (type === 'IEND') break;
     p += 12 + len;
   }
@@ -62,7 +64,7 @@ function decodePng(buf: Buffer): Raster | null {
       out[dst + i] = v & 255;
     }
   }
-  return { width, height, bytesPerPixel: bpp, data: out };
+  return { width, height, bytesPerPixel: bpp, data: out, ...(colorType === 3 ? { palette } : {}) };
 }
 
 /** Pixel size of a PNG or JPEG, null when the header is not one. */

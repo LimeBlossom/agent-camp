@@ -49,7 +49,7 @@ test('a visual-judgment card with a branch still gets the ask', (t) => {
   const f = floor(t, gate({ brief: '![review](research/g1/review.png)' }));
   const img = path.join(f.hive.root(), 'research', 'g1', 'review.png');
   const sha = crypto.createHash('sha256').update(fs.readFileSync(img)).digest('hex');
-  f.hive.patchTask('g1', { visualVerdict: { verdict: 'PASS', by: 'snivy', head, imagePath: img, imageSha256: sha, at: new Date().toISOString(), question: 'ok?' } });
+  f.hive.patchTask('g1', { visualVerdict: { verdict: 'PASS', by: 'snivy', head, imagePath: img, imageSha256: sha, at: new Date().toISOString(), question: 'ok?', depicts: 'none: flame effect' } });
   const source = { repo: dir, worktree: dir, branch: 'wally/g1', target: 'lime/local', head };
   assert.equal(f.hive.routeBossHold('g1', 'approval', { reason: 'r', source }), true);
   assert.equal(f.card().humanQA.length, 1);

@@ -88,8 +88,9 @@ export function editCardRelations(
       heldAnswer: undefined, parkedFrom: undefined, parkedAt: undefined
     };
     if (sourceAsk) {
+      // Camp's own dismissal carries supersededBy, as a retired ask does: it is not Lime dismissing the ask.
       source.humanQA = (card.humanQA as unknown[]).map((ask) => (
-        isQuestion(ask) && isOpen(ask) ? { ...ask, dismissedAt: now } : ask
+        isQuestion(ask) && isOpen(ask) ? { ...ask, dismissedAt: now, supersededBy: now } : ask
       ));
     }
     const suffix = sourceAsk ? (moved ? `; open ask moved to ${targetId}` : '; open ask dropped') : '';

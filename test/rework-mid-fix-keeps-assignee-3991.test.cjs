@@ -64,7 +64,12 @@ async function floor(t, { card: cardExtra = {}, live = ['w1', 'w2'], unavailable
     await hive.flushWrites();
     return logText(hive).split('\n').filter(Boolean).map((l) => JSON.parse(l)).filter((r) => !kind || r.kind === kind);
   };
-  return { hive, card, send, rework, logRows, starts };
+  // The restart the send-back asked for: the worker's next spawn reads the card (card 795).
+  const freshSession = async () => {
+    fs.writeFileSync(path.join(home, 'hive', 'projects.json'), JSON.stringify([{ name: 'PokeCamp', repo: null }]));
+    await hive.ensureAgent({ id: 'w1', name: 'Worker1', provider: 'claude', cwd: home, role: 'Developer' });
+  };
+  return { hive, card, send, rework, logRows, starts, freshSession };
 }
 
 test('a Boss send-back while the worker is mid-fix on the pool card keeps the assignee and restarts it fresh', async (t) => {
@@ -90,6 +95,7 @@ test('the worker\'s done after a kept send-back is accepted, not refused as some
   const f = await floor(t);
   await f.rework();
   f.hive.reclaimUnavailablePoolCards();
+  await f.freshSession();
   f.hive.patchTask('c', { status: 'doing' });
   await f.send('w1', { to: 'god-1', act: 'done', subject: 'c done', body: 'fixed.', cardId: 'c' });
   const refused = (await f.logRows()).filter((r) => /refused/.test(String(r.kind)) && r.from === 'w1');

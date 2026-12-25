@@ -14,6 +14,7 @@ const rmTree = require('../test-support/rm-tree.cjs');
 const { logText } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
+const { campRoleFor } = loadTs('src/main/campRole.ts');
 
 function fixture(t) {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'md-camp-mcp-agy-')));
@@ -33,8 +34,27 @@ function fixture(t) {
   const hiveHome = path.join(base, 'hive-x');
   const mcpConfig = path.join(home, '.gemini', 'config', 'mcp_config.json');
   fs.writeFileSync(mcpConfig, JSON.stringify({ mcpServers: { blender: { command: 'uvx', args: ['blender-mcp'] } } }, null, 2));
-  return { home, hiveHome, mcpConfig, hive: new HiveManager(() => hiveHome) };
+  return { base, home, hiveHome, mcpConfig, hive: campAt(base, 'mount-new', hiveHome) };
 }
+
+/** A Camp whose camp server script sits in its own mount folder, as each AppImage launch's does. */
+function campAt(base, mount, hiveHome) {
+  const script = path.join(base, mount, 'campMcpServer.js');
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, '');
+  const hive = new HiveManager(() => hiveHome);
+  hive.setCampMcpServerPath(script);
+  return hive;
+}
+
+const WORKER = { id: 'quaxly-1', name: 'Quaxly', provider: 'antigravity' };
+const BLENDER = { command: 'uvx', args: ['blender-mcp'] };
+const captureLog = (hive) => {
+  const rows = [];
+  const appendLog = hive.appendLog.bind(hive);
+  hive.appendLog = (row, ...rest) => { rows.push(row); return appendLog(row, ...rest); };
+  return rows;
+};
 
 const readServers = (p) => JSON.parse(fs.readFileSync(p, 'utf8')).mcpServers;
 const promptOf = (inj) => inj.args.join('\n');
@@ -66,15 +86,76 @@ test('an agy Boss is told it has the camp tools', async (t) => {
   assert.match(promptOf(inj), /MCP servers:[^\n]*\bcamp\b/);
 });
 
-test('an agy worker spawn does not register camp, and refuses with card-tools-missing when none is registered (card 651)', async (t) => {
+test('an agy worker spawn under a Claude Boss replaces an old build\'s camp path, keeping the user\'s servers', async (t) => {
+  const { base, hiveHome, mcpConfig, hive } = fixture(t);
+  hive.setUserConfigHome(os.homedir());
+  const gone = path.join(base, 'mount-old');
+  fs.writeFileSync(mcpConfig, JSON.stringify({
+    theme: 'kept',
+    mcpServers: { blender: BLENDER, camp: { command: path.join(gone, 'camp'), args: [path.join(gone, 'campMcpServer.js')], env: { CAMP_BOSS_ID: 'god' } } }
+  }));
+  await hive.ensureAgent({ id: 'god', name: 'Michael', isGod: true, provider: 'claude', cwd: hiveHome });
+  await hive.ensureAgent({ ...WORKER, cwd: hiveHome });
+  const { blender, camp } = readServers(mcpConfig);
+  assert.deepEqual(blender, BLENDER);
+  assert.equal(JSON.parse(fs.readFileSync(mcpConfig, 'utf8')).theme, 'kept');
+  assert.equal(camp.command, process.execPath);
+  assert.deepEqual(camp.args, [hive.campMcpServerScript()]);
+  assert.equal(camp.env.CAMP_BOSS_ID, 'god', 'the entry is keyed to the Boss, never to the worker that wrote it');
+  assert.equal(camp.env.AGENT_ID, undefined);
+});
+
+test('an agy worker spawn with no Boss registered never leaves the entry open to Boss tools', async (t) => {
   const { hiveHome, mcpConfig, hive } = fixture(t);
   hive.setUserConfigHome(os.homedir());
-  const rows = [];
-  const appendLog = hive.appendLog.bind(hive);
-  hive.appendLog = (row, ...rest) => { rows.push(row); return appendLog(row, ...rest); };
-  await assert.rejects(hive.ensureAgent({ id: 'quaxly-1', name: 'Quaxly', provider: 'antigravity', cwd: hiveHome }), /no card tools/);
+  await hive.ensureAgent({ ...WORKER, cwd: hiveHome });
+  const { env } = readServers(mcpConfig).camp;
+  assert.equal(campRoleFor({ ...env, AGENT_ID: WORKER.id }), 'worker');
+  assert.equal(campRoleFor(env), 'none');
+});
+
+test('an agy session resumed after a Camp restart gets the new build\'s path before it starts', async (t) => {
+  const { base, hiveHome, mcpConfig } = fixture(t);
+  const before = campAt(base, 'mount-old', hiveHome);
+  before.setUserConfigHome(os.homedir());
+  await before.ensureAgent({ ...WORKER, cwd: hiveHome });
+  const oldScript = readServers(mcpConfig).camp.args[0];
+  assert.equal(oldScript, before.campMcpServerScript());
+  rmTree(path.join(base, 'mount-old'));
+
+  const after = campAt(base, 'mount-restarted', hiveHome);
+  after.setUserConfigHome(os.homedir());
+  await after.ensureAgent({ ...WORKER, cwd: hiveHome }, { resumePrompt: 'Camp restarted. Continue where you left off.' });
+  const script = readServers(mcpConfig).camp.args[0];
+  assert.notEqual(script, oldScript);
+  assert.equal(script, after.campMcpServerScript());
+  assert.ok(fs.existsSync(script));
+});
+
+test('an agy worker spawn is refused with the path when the camp script does not exist', async (t) => {
+  const { base, hiveHome, mcpConfig, hive } = fixture(t);
+  hive.setUserConfigHome(os.homedir());
+  const missing = path.join(base, 'no-such-mount', 'campMcpServer.js');
+  hive.campMcpServerScript = () => missing;
+  const rows = captureLog(hive);
+  await assert.rejects(hive.ensureAgent({ ...WORKER, cwd: hiveHome }), (e) => {
+    assert.ok(e.message.includes(`script ${missing} does not exist`), e.message);
+    assert.match(e.message, /no card tools/);
+    return true;
+  });
+  assert.ok(rows.some((e) => e.kind === 'card-tools-missing' && e.reason.includes(missing)), JSON.stringify(rows.map((e) => e.kind)));
+  assert.deepEqual(readServers(mcpConfig).blender, BLENDER);
+});
+
+test('an agy worker spawn is refused, and the file left alone, when mcp_config.json does not parse', async (t) => {
+  const { hiveHome, mcpConfig, hive } = fixture(t);
+  hive.setUserConfigHome(os.homedir());
+  const text = '{ // my servers\n  "mcpServers": {} }';
+  fs.writeFileSync(mcpConfig, text);
+  const rows = captureLog(hive);
+  await assert.rejects(hive.ensureAgent({ ...WORKER, cwd: hiveHome }), /not valid JSON.*no card tools/);
   assert.ok(rows.some((e) => e.kind === 'card-tools-missing'), JSON.stringify(rows.map((e) => e.kind)));
-  assert.equal(readServers(mcpConfig).camp, undefined);
+  assert.equal(fs.readFileSync(mcpConfig, 'utf8'), text);
 });
 
 test('an agy worker spawned after the Boss is not told it has the camp tools', async (t) => {

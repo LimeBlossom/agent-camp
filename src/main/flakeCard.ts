@@ -59,14 +59,24 @@ function withSighting(description: string, test: string, mergeCardId: string | n
   return lines.join('\n');
 }
 
+export interface MachineLoad { load1: number; cpus: number }
+const machineLoad = (): MachineLoad => ({ load1: os.loadavg()[0], cpus: os.cpus().length });
+
 /** Logs a gate flake and files or extends the one open deflake card for its file. */
-export function suiteFlakeSeen(this: HiveManager, mergeCardId: string | null, rawFlake: { file: string; test: string; message?: string; gateFlakes?: number; gateFileLevelOnly?: boolean; gateIndex?: number; gateFiles?: string[] }, where: { repo?: string; target?: string } | undefined): void {
+export function suiteFlakeSeen(this: HiveManager, mergeCardId: string | null, rawFlake: { file: string; test: string; message?: string; timeout?: boolean; /** The load when the file timed out. */ load?: MachineLoad; gateFlakes?: number; gateFileLevelOnly?: boolean; gateIndex?: number; gateFiles?: string[] }, where: { repo?: string; target?: string } | undefined, machine: () => MachineLoad = machineLoad): void {
   const { gateFlakes = 1, gateFileLevelOnly = false, gateIndex = 0, gateFiles = [], ...flake } = rawFlake;
   this.appendLog({ kind: 'suite-flake', cardId: mergeCardId, ...flake });
   if (!flake.file) return;
   if (gateFlakes > GATE_LOAD_FLAKE_LIMIT || (gateFileLevelOnly && gateFlakes >= GATE_LOAD_FILE_LEVEL_MIN)) {
     // One gate-load row per gate run, written by its first flake; no per-file deflake cards.
-    if (gateIndex === 0) this.appendLog({ kind: 'gate-load', cardId: mergeCardId, flakes: gateFlakes, fileLevelOnly: gateFileLevelOnly, files: gateFiles, load1: os.loadavg()[0], cpus: os.cpus().length });
+    if (gateIndex === 0) this.appendLog({ kind: 'gate-load', cardId: mergeCardId, flakes: gateFlakes, fileLevelOnly: gateFileLevelOnly, files: gateFiles, ...machine() });
+    return;
+  }
+  // A whole file past the time limit on an overloaded machine is the machine's: no test edit fixes it, so no card.
+  // The load is the one read when the file timed out: by now the overload may be over, or a new one begun.
+  const load = flake.timeout ? flake.load : undefined;
+  if (load && load.load1 > load.cpus) {
+    this.appendLog({ kind: 'gate-load', cardId: mergeCardId, flakes: gateFlakes, fileLevelOnly: gateFileLevelOnly, files: [flake.file], ...load });
     return;
   }
   const title = deflakeTitle(flake.file);

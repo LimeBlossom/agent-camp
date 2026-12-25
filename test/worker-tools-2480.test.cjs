@@ -258,6 +258,73 @@ test('finish_card succeeds when the harness takes the done without a refusal (ca
   assert.notEqual(res.isError, true);
 });
 
+/** A harness that takes the done and answers 'held'; `then(receiptPath)` runs once finish_card has had time to read it. */
+function holdDone(t, r, then) {
+  const harness = setInterval(() => {
+    for (const f of fs.readdirSync(r.outbox).filter((n) => n.includes('done-'))) {
+      const p = path.join(r.outbox, f);
+      const receipt = path.join(r.outbox, '.receipts', JSON.parse(fs.readFileSync(p, 'utf8')).receiptId + '.json');
+      fs.writeFileSync(receipt, JSON.stringify({ outcome: 'held', reason: 'held, send no done again' }));
+      fs.unlinkSync(p);
+      const read = fs.readFileSync;
+      // The tool reads this receipt at least once before the harness settles it.
+      fs.readFileSync = (file, ...a) => {
+        const out = read(file, ...a);
+        if (file === receipt) { fs.readFileSync = read; then?.(receipt); }
+        return out;
+      };
+      t.after(() => { fs.readFileSync = read; });
+    }
+  }, 2);
+  t.after(() => clearInterval(harness));
+}
+
+test('finish_card waits past a held receipt and returns the verdict that replaces it', async (t) => {
+  const r = rig(t);
+  holdDone(t, r, (receipt) => fs.writeFileSync(receipt, JSON.stringify({ outcome: 'refused', reason: 'parentSha 7a108f2b2 is not an ancestor' })));
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, r.ctx, fast);
+  assert.equal(res.isError, true);
+  assert.equal(JSON.parse(res.content[0].text).reason, 'parentSha 7a108f2b2 is not an ancestor');
+});
+
+test('finish_card succeeds when a held done replays', async (t) => {
+  const r = rig(t);
+  holdDone(t, r, (receipt) => fs.unlinkSync(receipt));
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, r.ctx, fast);
+  assert.ok(!res.isError, res.content[0].text);
+  assert.match(res.content[0].text, /done sent to the Boss/);
+});
+
+test('finish_card reports a done still held at its deadline as held, not refused', async (t) => {
+  const r = rig(t);
+  holdDone(t, r);
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, r.ctx, fast);
+  assert.ok(!res.isError, res.content[0].text);
+  assert.match(res.content[0].text, /done held, not yet with the Boss \(held, send no done again\)/);
+});
+
+test('a worker whose done is held on an unassigned card is told why and what to send, not only that the card is not theirs', async (t) => {
+  const r = rig(t);
+  fs.writeFileSync(path.join(r.root, 'tasks.json'), JSON.stringify({ tasks: [{ id: CARD, status: 'todo', assignee: '' }] }));
+  fs.writeFileSync(path.join(r.root, 'held-dones.json'), JSON.stringify({ [CARD]: { from: AGENT, piece: 'symptomCheck', reason: 'parentSha is stale', full: '/x', archived: '/y' } }));
+  const res = await finishCard({ cardId: CARD, brief: 'b', summary: 's' }, r.ctx, fast);
+  assert.equal(res.isError, true);
+  assert.match(res.content[0].text, /held \(parentSha is stale\).*send no done again.*symptomCheck or cannotReproduce with patch_my_card/);
+  assert.deepEqual(r.files(), []);
+});
+
+test('patch_my_card sends the piece a held done waits for on a card with no assignee, and nothing else', async (t) => {
+  const r = rig(t);
+  fs.writeFileSync(path.join(r.root, 'tasks.json'), JSON.stringify({ tasks: [{ id: CARD, status: 'blocked', assignee: '' }] }));
+  fs.writeFileSync(path.join(r.root, 'held-dones.json'), JSON.stringify({ [CARD]: { from: AGENT, piece: 'symptomCheck', full: '/x', archived: '/y' } }));
+  const other = await patchMyCard({ id: CARD, notesAppend: 'mine?' }, r.ctx, fast);
+  assert.equal(other.isError, true);
+  assert.deepEqual(r.files(), []);
+  const res = await patchMyCard({ id: CARD, cannotReproduce: 'no display on this machine' }, r.ctx, fast);
+  assert.ok(!res.isError, res.content[0].text);
+  assert.equal(JSON.parse(res.content[0].text).applied.cannotReproduce, 'no display on this machine', 'the patch reached the harness');
+});
+
 test('patch_my_card refuses malformed fields with the reason and writes no outbox file', async (t) => {
   const r = rig(t);
   const bad = [
@@ -277,6 +344,27 @@ test('patch_my_card refuses malformed fields with the reason and writes no outbo
     assert.match(res.content[0].text, re, JSON.stringify(args));
   }
   assert.deepEqual(r.files(), []);
+});
+
+test('patch_my_card sends the piece a held done waits for on an unassigned card, and nothing else', async (t) => {
+  const r = rig(t);
+  const put = (card, from) => {
+    fs.writeFileSync(path.join(r.root, 'tasks.json'), JSON.stringify({ tasks: [{ id: CARD, status: 'todo', ...card }] }));
+    fs.writeFileSync(path.join(r.root, 'held-dones.json'), JSON.stringify({ [CARD]: { from, piece: 'symptomCheck', full: '/x', archived: '/y' } }));
+  };
+  const symptomCheck = { command: 'run' };
+  const send = (args) => patchMyCard({ id: CARD, ...args }, r.ctx, fast);
+  put({ assignee: '' }, AGENT);
+  const res = await send({ symptomCheck });
+  assert.ok(!res.isError, res.content[0].text);
+  assert.deepEqual(r.seen.map((p) => p.body), [{ id: CARD, symptomCheck }]);
+  assert.match((await send({ symptomCheck, notesAppend: 'x' })).content[0].text, /not you/);
+  assert.match((await send({})).content[0].text, /not you/);
+  put({ assignee: '' }, 'someone');
+  assert.match((await send({ symptomCheck })).content[0].text, /not you/);
+  put({ assignee: 'someone' }, AGENT);
+  assert.match((await send({ symptomCheck })).content[0].text, /not you/);
+  assert.equal(r.seen.length, 1);
 });
 
 test('patch_my_card sends a valid patch and returns the harness outcome', async (t) => {

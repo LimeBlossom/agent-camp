@@ -11,6 +11,7 @@ import { defaultTierFor, HARD_MODEL_WAIT, TIERS, type AgentWalk, type Escalation
 import { isLocalModel } from './localEngine';
 import { describeReservation, reservationCovers } from '../shared/reservations';
 import type { PinSource } from './modelSwitch';
+import { isSonnetOrBelow, sonnetRefusal } from '../shared/noSonnet';
 
 export interface TierPickInput {
   walk: AgentWalk;
@@ -32,7 +33,7 @@ export interface TierPickInput {
 /** Why the card's set engine was not started. `waits`: nothing else may start in its place. */
 export interface CardEngineSkip {
   entry: string;
-  why: 'refused' | 'blocked' | 'no-quota' | 'hard-step';
+  why: 'sonnet' | 'refused' | 'blocked' | 'no-quota' | 'hard-step';
   detail?: string;
   waits: boolean;
 }
@@ -57,10 +58,11 @@ export interface TierPick {
 
 const SOL_GROUP = 'strong (Sol fallback)';
 const ART_FALLBACK_GROUP = 'art fallback';
+const WRITING_GROUP = 'writing model';
 /** The group an entry of `walk` belongs to: reserved, the art fallback, its tier, or the Sol fallback's own step so two Strong groups never read alike. */
-export const walkGroupOf = (walk: Pick<AgentWalk, 'mediumFallback'>, w: { entry: AgentModelEntry; tier: Tier; preferred?: boolean; fallback?: boolean }): string =>
-  w.fallback ? ART_FALLBACK_GROUP : w.preferred ? 'reserved' : w.tier === 'strong' && walk.mediumFallback && sameEntry(w.entry, walk.mediumFallback) ? SOL_GROUP : w.tier;
-const groupLabel = (g: string): string => (g === 'reserved' ? 'reserved' : g === ART_FALLBACK_GROUP ? g : `tier ${g}`);
+export const walkGroupOf = (walk: Pick<AgentWalk, 'mediumFallback'>, w: { entry: AgentModelEntry; tier: Tier; preferred?: boolean; fallback?: boolean; writingModel?: boolean }): string =>
+  w.fallback ? ART_FALLBACK_GROUP : w.writingModel ? WRITING_GROUP : w.preferred ? 'reserved' : w.tier === 'strong' && walk.mediumFallback && sameEntry(w.entry, walk.mediumFallback) ? SOL_GROUP : w.tier;
+const groupLabel = (g: string): string => (g === 'reserved' ? 'reserved' : g === ART_FALLBACK_GROUP || g === WRITING_GROUP ? g : `tier ${g}`);
 const MEDIUM_NEAR_CUTOFF_POINTS = 5;
 
 /** The runnable, reservation-filtered walk is authoritative for hard-step overrides. */
@@ -74,13 +76,14 @@ export function hardStepEntryHasRoom(input: Pick<TierPickInput, 'candidateOf' | 
   return !c.blocked && (c.engine ? input.readings[c.engine]?.percent ?? 0 : 0) < (entry.maxPercent ?? 100);
 }
 
-/** Why the card's set engine cannot start now, or null when it can. Only an engine the hard step
- *  rules out gives way to the walk; every other reason is a wait for that engine. */
+/** Why the card's set engine cannot start now, or null when it can. An engine the hard step rules out,
+ *  or one this work never runs on, gives way to the walk; every other reason is a wait for that engine. */
 export function cardEngineSkip(
   input: Pick<TierPickInput, 'walk' | 'candidateOf' | 'readings' | 'cardEngineRefusal'>,
   engine: AgentModelEntry
 ): CardEngineSkip | null {
   const entry = entryLabel(engine);
+  if (input.walk.noSonnet && isSonnetOrBelow(engine)) return { entry, why: 'sonnet', detail: sonnetRefusal(input.walk.noSonnet), waits: false };
   if (input.cardEngineRefusal) return { entry, why: 'refused', detail: input.cardEngineRefusal, waits: true };
   if (input.walk.difficulty === 'hard') {
     const onHardWalk = hardStepEntry(input.walk, engine);
@@ -92,7 +95,7 @@ export function cardEngineSkip(
 }
 
 const CARD_ENGINE_SKIP_TEXT: Record<CardEngineSkip['why'], string> = {
-  refused: 'refused', blocked: 'out or refused', 'no-quota': 'no available quota', 'hard-step': 'ineligible for the hard step'
+  sonnet: 'below the model this work needs', refused: 'refused', blocked: 'out or refused', 'no-quota': 'no available quota', 'hard-step': 'ineligible for the hard step'
 };
 
 function cardEngineWait(input: TierPickInput, engine: AgentModelEntry, skip: CardEngineSkip): TierPick {
@@ -135,6 +138,7 @@ export function pickAgentEntry(input: TierPickInput): TierPick {
   const { walk, readings, nowMs } = input;
   const src = input.pinSource ? ` (${input.pinSource})` : '';
   const pinNote: string[] = [];
+  const refused = (e: AgentModelEntry): string | null => (walk.noSonnet && isSonnetOrBelow(e) ? sonnetRefusal(walk.noSonnet) : null);
   const skipped = input.cardEngine ? cardEngineSkip(input, input.cardEngine) : null;
   if (input.cardEngine && !skipped) {
     const at = walk.walk.findIndex((w) => entryLabel(w.entry) === entryLabel(input.cardEngine!));
@@ -144,10 +148,11 @@ export function pickAgentEntry(input: TierPickInput): TierPick {
     };
   }
   if (input.cardEngine && skipped?.waits) return cardEngineWait(input, input.cardEngine, skipped);
-  if (skipped) pinNote.push(`card engine ${skipped.entry} ignored: ${CARD_ENGINE_SKIP_TEXT[skipped.why]}`);
+  if (skipped) pinNote.push(`card engine ${skipped.entry} ignored: ${skipped.why === 'sonnet' ? skipped.detail : CARD_ENGINE_SKIP_TEXT[skipped.why]}`);
   const withSkip = (p: TierPick): TierPick => (skipped ? { ...p, cardEngineSkipped: skipped } : p);
   const outranked = input.pin ? pinOutrankedBy(walk, input.pin) : undefined;
   if (input.pin && outranked) pinNote.push(`pin ${entryLabel(input.pin)}${src} ignored: card escalated to ${outranked}`);
+  else if (input.pin && refused(input.pin)) pinNote.push(`pin ${entryLabel(input.pin)}${src} ignored: ${refused(input.pin)}`);
   else if (input.pin) {
     const reservedBy = walk.reservedAway.find((r) => reservationCovers(r, input.pin!));
     const onHardWalk = walk.difficulty === 'hard' ? hardStepEntry(walk, input.pin) : undefined;

@@ -19,7 +19,7 @@ const ladder = [{ provider: 'codex', model: 'gpt-6.2-astra' }, { provider: 'clau
 const run = (entries, reservations, kind, now = NOW) => applyReservations(entries, reservations, kind, now);
 
 test('work kinds are a closed set with a guard', () => {
-  assert.deepEqual([...WORK_KINDS], ['code', 'visual-judgment', 'image-making', 'video', 'splat', 'research', 'writing', 'design', 'neural-net', 'coverage']);
+  assert.deepEqual([...WORK_KINDS], ['code', 'visual-judgment', 'image-making', 'video', 'splat', 'research', 'writing', 'design', 'game-design', 'neural-net', 'coverage']);
   assert.equal(isWorkKind('writing'), true);
   assert.equal(isWorkKind('splat'), true);
   assert.equal(isWorkKind('bogus'), false);

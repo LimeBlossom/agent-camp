@@ -1,6 +1,6 @@
 /** The Unity broker's private-display helper (python3), written to <hive>/bin/unity-display.py
  *  before each run. Kept as a string so it ships inside the app bundle with no extra resource. */
-export const UNITY_DISPLAY_HELPER = String.raw`# Private X display for one Unity broker run (written by Munder Difflin; do not edit).
+export const UNITY_DISPLAY_HELPER = String.raw`# Private X display for one Unity broker run (written by Camp; do not edit).
 # Prints "DISPLAY <n> <server pid>" once the server accepts connections, or "ERROR <reason>".
 # Holds the server until stdin closes (the harness ended the run or died), then stops it.
 # A "WATCH <pgid>" line names the run's process group: if stdin closes while that group

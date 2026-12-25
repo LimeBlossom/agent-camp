@@ -78,6 +78,8 @@ if (payload.env && typeof payload.env === 'object') {
     if (typeof v === 'string' && !/^(ANTHROPIC_|CLAUDE_|CAMP_CONSOLE_KEY$)/.test(k)) env[k] = v;
   }
 }
+// Whose session this is comes from Camp: the sweep after a crash finds the claude child by these two.
+for (const k of ['AGENT_ID', 'HIVE_ROOT']) if (process.env[k]) env[k] = process.env[k];
 // The Boss budget as Claude Code's auto-compact window; a size the CLI would ignore is not sent.
 // It also rides in the inline settings env, which outranks any settings file's env (card 708).
 const settingsEnv = {};

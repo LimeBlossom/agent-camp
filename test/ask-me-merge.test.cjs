@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
-const { mount, makeStore, flush } = require('../test-support/open-ask-answer-harness.cjs');
+const { mount, makeStore, fakeHive, cthOver, flush } = require('../test-support/open-ask-answer-harness.cjs');
 
 const { MERGE_ANSWER, hasMergeAction, draftAfterSend } = loadTs('src/shared/mergeAsk.ts');
 const { answerAsk } = loadTs('src/shared/answerAsk.ts');
@@ -90,22 +90,19 @@ test('the desktop ASK ME board passes the merge flag and the answer box sends go
   const answer = read('src/renderer/src/components/OpenAskAnswer.tsx');
   assert.match(tab, /<OpenAskAnswer\s+task=\{t\}\s+open=\{openQuestion\(t\)!\}\s+merge=\{hasMergeAction\(t, openQuestion\(t\)\)\}/);
   assert.match(answer, /merge\?: boolean/);
-  assert.match(answer, /onClick=\{\(\) => void submit\(MERGE_ANSWER\)\}/, 'the Merge button submits the merge answer');
+  assert.match(answer, /onClick=\{\(\) => void submit\(MERGE_ANSWER, true\)\}/, 'the Merge button submits the merge answer');
   const submitBody = answer.slice(answer.indexOf('const submit = async'), answer.indexOf('const send = '));
-  assert.match(submitBody, /\banswerAsk\(/, 'submit, the one answer path, calls answerAsk');
+  assert.match(submitBody, /window\.cth\.hiveAnswerAsk\(/, 'submit, the one answer path, calls the hive:answerAsk handler');
+  assert.match(read('src/main/answerAskIpc.ts'), /\bawait answerAsk\(/, 'which records through the shared answerAsk');
   assert.match(answer, /const send = \(\) => submit\(draft\)/, 'the typed send goes through submit');
   assert.match(answer, /onSend=\{\(\) => void send\(\)\}/, 'the send button and Ctrl+Enter go through send');
 });
 
 test('pressing Merge through the mounted answer box sends good on the shared answer path', async () => {
   const store = makeStore();
-  const patches = [];
-  const humanAnswers = [];
-  const cth = {
-    hivePatchTask: async (id, patch) => { patches.push({ id, patch }); return { ok: true }; },
-    hiveHumanAnswer: async (id, q, a) => { humanAnswers.push({ id, q, a }); return { ok: true }; }
-  };
-  const ui = mount(store, cth);
+  const hive = fakeHive([mergeCard]);
+  const { patches, routed: humanAnswers } = hive;
+  const ui = mount(store, cthOver(hive));
   const open = mergeCard.humanQA[0];
   const props = { task: mergeCard, open, merge: true, onAnswered() {} };
 
@@ -158,4 +155,14 @@ test('a send settles the draft after it resolves: a reply typed during the send 
   const failed = { drafts: { c: MERGE_ANSWER } };
   await sendAndSettle(async () => null, { read: () => failed.drafts.c, write: (d) => { failed.drafts.c = d; } }, MERGE_ANSWER);
   assert.equal(failed.drafts.c, MERGE_ANSWER, 'a send that saved nothing keeps the draft for a retry');
+});
+
+// ask-reply-survives.test.cjs runs the calls that keep a reply; these are the lines that make them happen in the app.
+test('the app windows still call the start-up settle, share their drafts and draw the unsent list', () => {
+  const src = (file) => read(`src/renderer/src/${file}`);
+  assert.match(src('App.tsx'), /useEffect\(\(\) => \{[^}]*settleSendsAtStart\(useStore\.getState, window\.cth, hiveHost/);
+  assert.match(src('desktop/mirror.ts'), /followAnswers\(useStore\.getState, window\.cth\)[\s\S]*followAnswers\(useStore\.getState, window\.cth\)/);
+  assert.match(src('desktop/DesktopAskMe.tsx'), /useSharedAnswers\(\)/);
+  assert.match(src('components/AskMeTab.tsx'), /<UnsentReplies tasks=\{tasks\} \/>/);
+  assert.match(src('components/AskMeTab.tsx'), /<OlderAskAnswer /);
 });

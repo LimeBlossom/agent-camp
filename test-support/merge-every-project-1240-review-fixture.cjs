@@ -193,9 +193,9 @@ async function floor(t, opts = {}) {
   // done -> (review opens -> accept) ; a floor whose done is refused before any review just settles.
   f.drive = async (names) => {
     f.done(names);
-    // Card 3523: a released card whose merge declines goes back to the pool with the decline in its notes, no mail.
-    const pooledDecline = () => { const c = f.card() || {}; return c.status === 'todo' && !c.assignee && /declined/.test(String(c.notes)); };
-    await f.until(() => !!f.openReview() || f.bossText().length > 0 || f.isDone() || pooledDecline(), 'a review card, a Boss mail, a close or a pooled decline');
+    // A released card whose merge declines goes back to its worker with the decline in its notes, no mail.
+    const cardDecline = () => { const c = f.card() || {}; return c.status === 'todo' && !!c.assignee && /declined|rebuild on top/i.test(String(c.notes)); };
+    await f.until(() => !!f.openReview() || f.bossText().length > 0 || f.isDone() || cardDecline(), 'a review card, a Boss mail, a close or a declined card');
     if (f.openReview()) f.report(f.accept());
     await f.settled();
   };

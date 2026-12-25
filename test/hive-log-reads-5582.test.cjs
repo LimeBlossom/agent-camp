@@ -73,6 +73,7 @@ const ALLOWED = {
   'test/jsonl-follow.test.cjs': 1,
   'test/merge-review-by-model.test.cjs': 1,
   'test/palace-compact.test.cjs': 1,
+  'test/session-dies-with-camp.electron.test.cjs': 1,
   'test/snip-4-context.test.cjs': 2,
   'test/speed-summary.test.cjs': 1,
   'test/standup-scan-off-main-2421.test.cjs': 1,

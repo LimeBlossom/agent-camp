@@ -5,7 +5,8 @@ import { mkdirSync, renameSync, unlinkSync, existsSync, readdirSync, readFileSyn
 import { join, basename, isAbsolute } from 'node:path';
 import { isSafeCommandName } from './shellEnv';
 import { pickAgentEntry } from './tierPick';
-import { cardWalkFields } from '../shared/modelTiers';
+import { cardWalkFields, parseModelTiers } from '../shared/modelTiers';
+import { agyOn, isSonnetOrBelow, noSonnetWork, WRITING_ENTRY } from '../shared/noSonnet';
 import { isWorkKind, workKindError } from '../shared/workKind';
 import { applyReservations, parseReservations } from '../shared/reservations';
 import { isWeakModel } from '../shared/modelStrength';
@@ -22,7 +23,7 @@ import { unlinkWorktreeDeps } from './worktreeDeps';
 import type { AgentMeta } from './hive';
 import { liveTimings, armLive } from './timings';
 import * as integrations from './integrations';
-import { buildWorkerLaunch } from './workerLaunch';
+import { buildWorkerLaunch, launchOffSonnet } from './workerLaunch';
 import { renderMessageTemplate, BUNDLED_MESSAGE_TEMPLATES } from './messageTemplates';
 import { inferAgentProvider, providerPreset } from '../shared/agentProvider';
 import { hive, liveTimers, ptyManager, ptyToAgent, restartPending, usageProvider, turnsHeld } from './mainBoot';
@@ -155,7 +156,11 @@ export async function processSpawnRequest(filePath: string): Promise<void> {
   if (raw.kind !== undefined && !isWorkKind(raw.kind)) { fail(`"kind": ${workKindError(raw.kind)}`); return; }
   // Card 2235: Camp, not the Boss, picks the engines from the work kind; a named list or CLI still wins,
   // and a hard card keeps the tier walk Lime configured.
-  const kindEngines = spawnRequestEngines({ hard, engines: raw.engines, command: raw.command, provider: raw.provider, kind: raw.kind });
+  const askedModel = raw.model;
+  const tiers = parseModelTiers(cfgSpawn.modelTiers);
+  const agy = agyOn(tiers);
+  const sonnetBan = noSonnetWork({ kind: step?.kind ?? raw.kind, project: (card as { project?: unknown } | undefined)?.project });
+  const kindEngines = spawnRequestEngines({ hard, engines: raw.engines, command: raw.command, provider: raw.provider, kind: raw.kind }, agy);
   if (kindEngines) raw.engines = kindEngines;
   const imageErr = imageMakingSpawnError({ ...raw, defaultCommand: cfgSpawn.defaultCommand });
   if (imageErr) { fail(imageErr); return; }
@@ -193,7 +198,9 @@ export async function processSpawnRequest(filePath: string): Promise<void> {
     raw.model = pick.entry.model;
     engineNote = pick.reason;
   } else if (engines.length && !raw.command && !raw.provider) {
-    const chosen = chooseSpawnEngine(engines, engineReadings(Date.now(), cfgSpawn), (p) => ptyManager.isCommandAvailable(providerPreset(p).defaultCommand), (e) => refusedEntry({ provider: e.provider, model: raw.model ?? e.model }), { engines: cfgSpawn.engines, thresholds: getEngineThresholds(cfgSpawn) });
+    const chosen = chooseSpawnEngine(engines, engineReadings(Date.now(), cfgSpawn), (p) => ptyManager.isCommandAvailable(providerPreset(p).defaultCommand), (e) => refusedEntry({ provider: e.provider, model: raw.model ?? e.model })
+      // With agy off a Sonnet engine there has nothing to be lifted to, so it is passed over.
+      || (!!sonnetBan && !agy && e.provider === 'antigravity' && isSonnetOrBelow({ provider: e.provider, model: raw.model ?? e.model })), { engines: cfgSpawn.engines, thresholds: getEngineThresholds(cfgSpawn) });
     if ('error' in chosen) { fail(chosen.error); return; }
     if ('wait' in chosen) {
       hardSpawnRetryAt.set(filePath, Date.now() + HARD_SPAWN_RETRY_MS);
@@ -212,6 +219,17 @@ export async function processSpawnRequest(filePath: string): Promise<void> {
   const namedModel = resolveNamedModel(inferAgentProvider(raw.command, raw.provider), raw.model);
   raw.model = namedModel.model;
   const modelNote = namedModel.note ?? '';
+  if (sonnetBan) {
+    const provider = inferAgentProvider(raw.command, raw.provider);
+    // Writing on agy starts on the writing model, not the engine's own default.
+    if (sonnetBan === 'writing' && agy && provider === 'antigravity' && !askedModel) raw.model = WRITING_ENTRY.model;
+    const up = launchOffSonnet({ command: raw.command ?? '', args: raw.model ? ['--model', raw.model] : [] }, provider, tiers, sonnetBan);
+    if ('error' in up) { fail(up.error); return; }
+    if (up.lifted) {
+      if (raw.command) raw.command = up.command;
+      raw.model = up.lifted.to;
+    }
+  }
   let launch: ReturnType<typeof buildWorkerLaunch>;
   try {
     launch = buildWorkerLaunch({

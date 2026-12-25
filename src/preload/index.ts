@@ -5,6 +5,7 @@ import type { MergeProgressSnapshot } from '../shared/mergeProgress';
 import type { CardFocus } from '../shared/focusedTime';
 import type { AgentProvider } from '../shared/agentProvider';
 import type { BacklogAddResult } from '../shared/backlog';
+import type { AnswerAskResult, AnswerChange, AskReplyFailureReport, SavedAnswers } from '../shared/askDrafts';
 import type { InstalledThemePack } from '../shared/themePack';
 import type { TaskPriority } from '../shared/taskPriority';
 import type { OpportunityChange, OpportunityView } from '../shared/opportunities';
@@ -609,6 +610,12 @@ const api = {
     ipcRenderer.invoke('agent-sdk:create', opts),
   writePty: (id: string, data: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('pty:write', id, data),
+  /** Text Camp types itself (prompts, nudges). Refused while the terminal is running an installer. */
+  submitPty: (id: string, data: string): Promise<{ ok: boolean; error?: string }> =>
+    ipcRenderer.invoke('pty:write', id, data, true),
+  /** Resolves once no installer holds this pty id: null if none did, else the relaunch result. */
+  installSettled: (id: string): Promise<{ ok: boolean; error?: string; resumed?: boolean; kickoff?: string; seedPrompt?: string; startDelivered?: boolean } | null> =>
+    ipcRenderer.invoke('pty:installSettled', id),
   resizePty: (id: string, cols: number, rows: number): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('pty:resize', id, cols, rows),
   redrawPty: (id: string): Promise<{ ok: boolean; error?: string }> =>
@@ -822,6 +829,10 @@ const api = {
   hiveWakeMode: (id: string): Promise<'normal' | 'closing' | 'skip'> => ipcRenderer.invoke('hive:wakeMode', id),
   /** Every listed agent's wake mode in one read (card 1896). Ids not answered are normal. */
   hiveWakeModes: (ids: string[]): Promise<Record<string, 'normal' | 'closing' | 'skip'>> => ipcRenderer.invoke('hive:wakeModes', ids),
+  /** hiveWakeModes for waking dormant workers: 'skip' also when a worker's only cards have a held done. */
+  hiveDormantWakeModes: (ids: string[]): Promise<Record<string, 'normal' | 'closing' | 'skip'>> => ipcRenderer.invoke('hive:dormantWakeModes', ids),
+  /** The pool claim a dormant wake of this agent carries; main skips a card whose done is held. */
+  hivePoolClaim: (id: string): Promise<string | undefined> => ipcRenderer.invoke('hive:poolClaim', id),
   /** A wake request this window could not act on: main refiles it under wake-requests/.failed. */
   hiveWakeRequestFailed: (id: string, reason: string): Promise<boolean> => ipcRenderer.invoke('hive:wakeRequestFailed', id, reason),
   /** A roster worker's CLI died on its own; the floor puts it back to sleep. */
@@ -1014,9 +1025,12 @@ const api = {
     ipcRenderer.invoke('history:search', query, limit),
   hiveSend: (msg: Partial<HiveMessage>, from?: string): Promise<{ ok: boolean; error?: string; message?: HiveMessage }> =>
     ipcRenderer.invoke('hive:send', msg, from),
-  /** An ASK ME answer already saved on the card: the harness unblocks it and mails the assignee. */
-  hiveHumanAnswer: (taskId: string, q: string, a: string): Promise<{ ok: boolean; error?: string; assignee?: string | null; boss?: boolean }> =>
-    ipcRenderer.invoke('hive:humanAnswer', taskId, q, a),
+  /** Answer one open ask: main records it on the card, unblocks the card and mails the assignee, in one call. */
+  hiveAnswerAsk: (taskId: string, q: string, text: string, askedAt?: string): Promise<AnswerAskResult> =>
+    ipcRenderer.invoke('hive:answerAsk', taskId, q, text, askedAt),
+  /** Log a reply main never confirmed. Carries the card id and length, never the text. */
+  hiveAskReplyFailed: (failure: AskReplyFailureReport): Promise<{ ok: boolean }> =>
+    ipcRenderer.invoke('hive:askReplyFailed', failure),
 
   onHiveHookEvent: (
     cb: (e: HookEvent) => void
@@ -1677,6 +1691,15 @@ const api = {
     const listener = (_e: IpcRendererEvent, state: unknown) => cb(state);
     ipcRenderer.on('desktop:state', listener);
     return () => ipcRenderer.removeListener('desktop:state', listener);
+  },
+  /** Primary and desktop ASK ME: main's copy of the unsent replies, or null to keep this window's own. */
+  desktopAnswers: (saved: SavedAnswers): Promise<SavedAnswers | null> => ipcRenderer.invoke('desktop:answers', saved),
+  /** Primary and desktop ASK ME: a draft or send changed here; main passes it to the other window. */
+  desktopAnswerChange: (change: AnswerChange): void => ipcRenderer.send('desktop:answerChange', change),
+  onDesktopAnswerChange: (cb: (change: AnswerChange) => void): (() => void) => {
+    const listener = (_e: IpcRendererEvent, change: AnswerChange) => cb(change);
+    ipcRenderer.on('desktop:answerChange', listener);
+    return () => ipcRenderer.removeListener('desktop:answerChange', listener);
   },
   /** An agent's last reply, read from its transcript when it stops. */
   onHiveLastReply: (cb: (e: { agentId: string; text: string }) => void): (() => void) => {

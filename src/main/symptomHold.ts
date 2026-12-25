@@ -2,9 +2,11 @@
 // symptom check proves the fix at the current branch head. The worker is mailed once for a check it owes; a git read
 // that fails is infra-unknown: held with no worker mail, and the Boss is asked once when the hold ages or the worker
 // says it cannot reproduce. The harness records symptomCheckVerified {head} so the close gate can compare heads.
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { resolveDoneCardCached } from './doneCard';
 import { isBossMailTarget } from './bossMail';
-import { GIT_NO_DIR_STATUS, PIECE_HOLD_NOTE, type HeldDone, type HiveMessage, type HiveTask, type PieceHeldDone } from './hiveTypes';
+import { GIT_NO_DIR_STATUS, PIECE_HOLD_NOTE, isAwaitedReceiptId, type HeldDone, type HiveMessage, type HiveTask, type PieceHeldDone } from './hiveTypes';
 import { SYMPTOM_CHECK_HOW, isFixCard, reviewedHead, staleShaError, symptomCheckError, type SymptomCheck } from './symptomCheck';
 import type { HiveManager } from './hive';
 import { GitReadPending } from './asyncGitReads';
@@ -12,26 +14,33 @@ import { handedOffWait } from '../shared/settleHandoff';
 import { git, patchIds } from './approvedMerge';
 import { isCleanRebaseOf } from './cleanRebase';
 import { resolveRepoKind, targetBranch } from './harnessFfMerge';
+import { refOnDisk } from './gitDirs';
 
 /** How long a symptom hold waits before the Boss is asked about it (once per hold). */
 export const SYMPTOM_HOLD_ASK_MS = 4 * 60 * 60 * 1000;
 
-type Verdict = { ok: true; head: string; carriedFrom?: string } | { ok: false; stale: boolean; reason: string };
+/** A refusal carries the head it was judged at, when one was read. */
+type Verdict = { ok: true; head: string; carriedFrom?: string } | { ok: false; stale: boolean; reason: string; head?: string };
 type Raw = Record<string, unknown>;
 /** Held dones the replay sweep just verified at the head: the replayed done passes without a second read (no hold/replay loop). */
 const sweptVerified = new WeakMap<HiveManager, Set<string>>();
 
-/** The check judged against the branch head read from git: stale is the worker's, a failed read is infra-unknown. */
-function verifyAtHead(hive: HiveManager, card: HiveTask): Verdict {
-  const check = card.symptomCheck as SymptomCheck;
+/** Where the card's branch head is read: no worktree when none is recorded. */
+function headSource(hive: HiveManager, card: HiveTask): { worktree: string | undefined; ref: string } {
   const ready = (card.testsReady ?? {}) as { worktree?: unknown; branch?: unknown };
   const recorded = typeof ready.worktree === 'string' ? ready.worktree : undefined;
   // A removed worktree still has its branch: read the same refs from the repo (they are shared), so the replay needs no Boss turn.
-  // The repo comes from config alone: any git read before the two below would start in an earlier pass than they do and never be trusted with them.
+  // The repo comes from config alone: a git read here would put off the two below by a pass.
   const repo = recorded && hive.store.exists(recorded) ? undefined : repoOf(hive, card)?.repo;
   const worktree = repo && hive.store.exists(repo) ? repo : recorded;
+  return { worktree, ref: typeof ready.branch === 'string' ? `refs/heads/${ready.branch}` : 'HEAD' };
+}
+
+/** The check judged against the branch head read from git: stale is the worker's, a failed read is infra-unknown. */
+function verifyAtHead(hive: HiveManager, card: HiveTask): Verdict {
+  const check = card.symptomCheck as SymptomCheck;
+  const { worktree, ref } = headSource(hive, card);
   if (!worktree) return { ok: false, stale: false, reason: `card ${card.id}: no worktree is recorded, so the branch head cannot be read (infra-unknown)` };
-  const ref = typeof ready.branch === 'string' ? `refs/heads/${ready.branch}` : 'HEAD';
   // Both reads start in the same pass: a pass trusts only reads begun since the last one, so reads issued one after
   // the other would leapfrog stale forever. The ancestor check reads the ref, not the sha, for the same reason.
   let pending: unknown;
@@ -44,13 +53,13 @@ function verifyAtHead(hive: HiveManager, card: HiveTask): Verdict {
   // 0 is an ancestor, 1 is not; anything else (an unknown sha, a missing dir) is a read error, not worker staleness.
   if (anc.status !== 0 && anc.status !== 1) {
     const why = anc.status === GIT_NO_DIR_STATUS && !hive.store.exists(worktree) ? 'the worktree is missing' : `git merge-base exited ${anc.status}`;
-    return { ok: false, stale: false, reason: `card ${card.id}: parentSha ${check.parentSha} could not be checked in worktree ${worktree}: ${why} (infra-unknown)` };
+    return { ok: false, stale: false, head, reason: `card ${card.id}: parentSha ${check.parentSha} could not be checked in worktree ${worktree}: ${why} (infra-unknown)` };
   }
   const stale = staleShaError(check, head, anc.status === 0);
   if (!stale) return { ok: true, head };
   const carry = samePatchCarry(hive, card, worktree, check, head);
   if (carry && 'from' in carry) return { ok: true, head, carriedFrom: carry.from };
-  return { ok: false, stale: true, reason: `card ${card.id}: ${stale}${carry ? `; ${carry.unreadable}` : ''}` };
+  return { ok: false, stale: true, head, reason: `card ${card.id}: ${stale}${carry ? `; ${carry.unreadable}` : ''}` };
 }
 
 /** The card's repo and target branch from config (no git read, so it is safe inside a pending-read pass). */
@@ -127,14 +136,22 @@ function recordVerified(hive: HiveManager, card: HiveTask, { head, carriedFrom }
   if (carriedFrom) hive.appendCardNote(card.id, carryNote(carriedFrom, head));
 }
 
+/** How many times the card was sent back; every rework adds one entry, no other move does. */
+export const sendBackCount = (card: HiveTask): number => card.sendBackHistory?.length ?? 0;
+
+/** Whether the card sits in todo as open work, not as a hand-off waiting on review (card 919: stored todo too). */
+export const inTodo = (card: HiveTask): boolean => card.status === 'todo' && !handedOffWait(card as Parameters<typeof handedOffWait>[0]);
+
 /** Holds the done under the symptomCheck piece, keeping the first hold's clock and Boss ask when a newer done replaces it. */
-function hold(hive: HiveManager, cardId: string, done: HeldDone, extra: Partial<PieceHeldDone>): PieceHeldDone {
+function hold(hive: HiveManager, card: HiveTask, done: HeldDone, extra: Partial<PieceHeldDone>): PieceHeldDone {
+  const cardId = String(card.id);
   hive.loadPieceHeldDones();
   const prior = hive.pieceHeldDones.get(cardId);
-  const kept = prior?.piece === 'symptomCheck' ? { heldAt: prior.heldAt, bossAskedAt: prior.bossAskedAt, unverifiedLogged: prior.unverifiedLogged, mailKey: prior.mailKey } : {};
+  const kept = prior?.piece === 'symptomCheck' ? { heldAt: prior.heldAt, bossAskedAt: prior.bossAskedAt, unverifiedLogged: prior.unverifiedLogged, mailKey: prior.mailKey, known: prior.known } : {};
   hive.holdDoneForPiece(cardId, 'symptomCheck', done);
   const held = hive.pieceHeldDones.get(cardId)!;
-  Object.assign(held, { heldAt: new Date().toISOString() }, kept, extra);
+  // A done sent on a todo card is newer than whatever put the card there: only a later send-back drops it.
+  Object.assign(held, { heldAt: new Date().toISOString() }, kept, inTodo(card) ? { todoSendBacks: sendBackCount(card) } : {}, extra);
   hive.savePieceHeldDones();
   return held;
 }
@@ -156,6 +173,57 @@ function logUnverified(hive: HiveManager, cardId: string, held: PieceHeldDone, r
   hive.appendLog({ kind: 'symptom-check-unverified', id: cardId, from: held.from, reason });
 }
 
+/** The commits a check names: the sweep's head reads stand for them. */
+const checkKey = (card: HiveTask): string => { const c = card.symptomCheck as Partial<SymptomCheck> | undefined; return `${c?.parentSha} ${c?.branchSha}`; };
+
+/** What a refusal was found for: the whole check at one head. A change to either makes it void. */
+const knownFor = (card: HiveTask, head: string, reason: string): NonNullable<PieceHeldDone['known']> =>
+  ({ check: createHash('sha256').update(JSON.stringify(card.symptomCheck) ?? '').digest('hex'), head, reason });
+
+/** The known reason, if it was found for the check on the card at the head the branch is on now. */
+function stillKnown(hive: HiveManager, card: HiveTask, known: PieceHeldDone['known']): string | undefined {
+  const { worktree, ref } = headSource(hive, card);
+  const head = worktree ? refOnDisk(worktree, ref) : undefined;
+  if (!known || !head) return undefined;
+  const now = knownFor(card, head, known.reason);
+  return known.check === now.check && known.head === now.head ? known.reason : undefined;
+}
+
+/** The receipt's words for a verdict: the reason, and that no done is to be sent again. */
+const heldAnswer = (reason: string): string => `${reason}\n${PIECE_HOLD_NOTE}`;
+
+function pendingAnswer(id: string, known: string | undefined): string {
+  const held = 'Your done is held, not lost, and replays itself, so send no done again.';
+  return known
+    ? `${known}\nThat is what the last branch head read found for this same check at this same head; it is being read again. ${held}`
+    : `card ${id}: your symptom check is being compared with the branch head. ${held} If the check is stale you are told what to fix.`;
+}
+
+/** The verdict replaces the 'held' receipt a finish_card may still be waiting on. */
+export function answerHeldReceipt(hive: HiveManager, held: PieceHeldDone, reason: string): void {
+  if (!held.receiptId) return;
+  hive.writeEditReceipt(held.from, held.receiptId, 'send', null, { ok: false, reason });
+  delete held.receiptId;
+}
+
+/** The done replays: the gates after this one answer it, so its 'held' receipt goes. */
+export function clearHeldReceipt(hive: HiveManager, held: PieceHeldDone): void {
+  if (!held.receiptId) return;
+  try { hive.store.remove(join(hive.agentDir(held.from), 'outbox', '.receipts', `${held.receiptId}.json`)); } catch { /* finish_card then reports the done as held, which it was */ }
+  delete held.receiptId;
+}
+
+/** The notBefore of a held done's head reads in the sweep. It stays put until their answer is used: a pass that arrives
+ *  while a read runs must not make that answer too old for the pass after it. A changed symptom check may name a newer
+ *  commit, so it moves. */
+export function heldReadSince(hive: HiveManager, held: PieceHeldDone, card: HiveTask): number {
+  const key = checkKey(card);
+  if (held.readFor !== undefined && held.readFor !== key) held.readSince = hive.passStartedAt;
+  held.readFor = key;
+  held.readSince ??= hive.heldReadsSince;
+  return held.readSince;
+}
+
 /** Checkpoint A: a worker's done on a fix card with no symptom check valid at the branch head is held. True when held. */
 export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean {
   const sender = msg.from;
@@ -171,24 +239,34 @@ export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessag
   const done = { from: sender, full, archived };
   if (sweptVerified.get(this)?.delete(full)) return false;
   const replayed = this.pieceReplayedFiles.delete(full);
-  const refuse = (reason: string, mailKey?: string, readPending?: boolean): PieceHeldDone => {
+  const receiptId = (partial as { receiptId?: unknown }).receiptId;
+  const refuse = (reason: string, { mailKey, pending, head }: { mailKey?: string; pending?: string; head?: string } = {}): PieceHeldDone => {
     this.appendLog({ kind: 'done-held-symptom-check', from: sender, id, reason });
-    this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason });
-    const held = hold(this, id, done, { reason, ...(readPending ? { readPending } : {}) });
+    // 'held' is not final: finish_card waits on, and the sweep's verdict replaces it.
+    this.writeEditReceipt(sender, receiptId, 'send', null, pending ? { ok: false, held: true, reason: pending } : { ok: false, reason: heldAnswer(reason) });
+    const held = hold(this, card, done, {
+      reason, readFor: checkKey(card),
+      ...(pending ? { readPending: true, readSince: writtenAtMs, ...(isAwaitedReceiptId(receiptId) ? { receiptId } : {}) } : head ? { known: knownFor(card, head, reason) } : {})
+    });
     if (mailKey && !replayed) tellWorker(this, id, held, mailKey, reason);
     this.store.rename(full, archived);
     this.savePieceHeldDones();
     return held;
   };
   const bad = symptomCheckError(card.symptomCheck);
-  if (bad) { refuse(workerReason(id, bad, card.symptomCheck === undefined), bad); return true; }
+  if (bad) { refuse(workerReason(id, bad, card.symptomCheck === undefined), { mailKey: bad }); return true; }
   let verdict: Verdict | undefined;
   // A head read still in flight holds the done with no verdict and no mail; the replay sweep reads it.
-  if (this.gitPends(writtenAtMs, () => { verdict = verifyAtHead(this, card); })) { refuse(`card ${id}: the branch head read is pending`, undefined, true); return true; }
+  if (this.gitPends(writtenAtMs, () => { verdict = verifyAtHead(this, card); })) {
+    this.loadPieceHeldDones();
+    const known = stillKnown(this, card, this.pieceHeldDones.get(id)?.known);
+    refuse(known ?? `card ${id}: the branch head read is pending`, { pending: pendingAnswer(id, known) });
+    return true;
+  }
   const v = verdict as Verdict;
   if (v.ok) { recordVerified(this, card, v); return false; }
-  if (v.stale) { refuse(workerReason(id, v.reason, false), v.reason); return true; }
-  const held = refuse(v.reason);
+  if (v.stale) { refuse(workerReason(id, v.reason, false), { mailKey: v.reason, head: v.head }); return true; }
+  const held = refuse(v.reason, { head: v.head });
   logUnverified(this, id, held, v.reason);
   this.savePieceHeldDones();
   return true;
@@ -197,8 +275,21 @@ export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessag
 /** Whether a symptomCheck hold can replay: the card is no longer a fix card, or its check is valid at the branch head. */
 export function symptomPieceLanded(this: HiveManager, held: PieceHeldDone, card: HiveTask): boolean {
   if (!isFixCard(card as unknown as Raw)) return true;
+  /** The answer is used: a waiting finish_card and the next resend get it, and the next look reads the head again. */
+  const answer = (reason: string, head?: string): void => {
+    if (head) held.known = knownFor(card, head, reason);
+    answerHeldReceipt(this, held, heldAnswer(reason));
+  };
   const bad = symptomCheckError(card.symptomCheck);
-  if (bad) { held.reason = bad; delete held.readPending; tellWorker(this, card.id, held, bad, workerReason(card.id, bad, card.symptomCheck === undefined)); this.savePieceHeldDones(); return false; }
+  if (bad) {
+    const reason = workerReason(card.id, bad, card.symptomCheck === undefined);
+    held.reason = bad;
+    delete held.readPending;
+    answer(reason);
+    tellWorker(this, card.id, held, bad, reason);
+    this.savePieceHeldDones();
+    return false;
+  }
   const v = verifyAtHead(this, card);
   delete held.readPending;
   if (v.ok) {
@@ -207,20 +298,26 @@ export function symptomPieceLanded(this: HiveManager, held: PieceHeldDone, card:
     sweptVerified.get(this)!.add(held.full);
     return true;
   }
-  if (v.stale) { held.reason = v.reason; tellWorker(this, card.id, held, v.reason, workerReason(card.id, v.reason, false)); } else logUnverified(this, card.id, held, v.reason);
+  const reason = v.stale ? workerReason(card.id, v.reason, false) : v.reason;
+  answer(reason, v.head);
+  if (v.stale) { held.reason = v.reason; tellWorker(this, card.id, held, v.reason, reason); } else logUnverified(this, card.id, held, v.reason);
   this.savePieceHeldDones();
   return false;
 }
 
 /** Once per hold, the Boss is asked about a symptom hold that has aged or whose worker cannot reproduce the defect.
- *  Returns true when the held record changed. A card sent back (todo) drops the hold. */
+ *  Returns true when the held record changed. A card sent back (todo) drops the hold; one a job result or its worker's park moved to todo keeps it. */
 export function symptomHoldSweep(this: HiveManager, cardId: string, held: PieceHeldDone, card: HiveTask, now = Date.now()): 'drop' | boolean {
-  // Card 919: a card handed off waiting on review is stored todo; its held done still replays when the piece lands.
-  if (card.status === 'todo' && !handedOffWait(card as Parameters<typeof handedOffWait>[0])) return 'drop';
-  if (held.bossAskedAt) return false;
+  let changed = false;
+  // A worker's own park stores the card as todo, which is not a send-back either.
+  if (inTodo(card) && card.workerWait && held.todoSendBacks === undefined) { held.todoSendBacks = sendBackCount(card); changed = true; }
+  if (inTodo(card) && held.todoSendBacks !== sendBackCount(card)) return 'drop';
+  // The mark covers one stay in todo: once the card leaves it, the next move back to todo is judged afresh.
+  if (card.status !== 'todo' && held.todoSendBacks !== undefined) { delete held.todoSendBacks; changed = true; }
+  if (held.bossAskedAt) return changed;
   const cannot = card.cannotReproduce?.reason;
   const aged = held.heldAt ? now - Date.parse(held.heldAt) >= SYMPTOM_HOLD_ASK_MS : false;
-  if (!cannot && !aged) return false;
+  if (!cannot && !aged) return changed;
   const godId = this.registry().godId ?? 'god';
   const body = cannot
     ? `card ${cardId}: ${held.from} says it cannot reproduce the reported defect on the parent, so its done is held with no symptomCheck: "${cannot}". Decide: set bugFix false if it is not a fix, send it back with what to run, or close it yourself.`

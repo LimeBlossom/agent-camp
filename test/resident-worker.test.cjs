@@ -386,6 +386,19 @@ test('cross-repo resident card outside live jail git mounts falls back to clean 
   assert.equal(ignored.length, 0);
 });
 
+test('the resident nudge carries the note on the card\'s other branches', async () => {
+  const sent = [];
+  await deliverResidentTodoNudge({
+    agentId: 'turtwig',
+    cards: [{ id: 'c2', status: 'todo', title: 'Next card' }],
+    outboxDir: '/tmp/outbox',
+    prepareCard: async () => ({ ok: true, cwd: '/tmp/scratch/repo', branch: 'turtwig/c2', branchNote: 'OTHER BRANCHES OF THIS CARD: beta/c2' }),
+    isAliveAndIdle: () => true,
+    sendNudge: (text) => { sent.push(text); return true; }
+  });
+  assert.match(sent[0], /OTHER BRANCHES OF THIS CARD: beta\/c2/);
+});
+
 test('todoNudgeText reflects resident session semantics and prepared workspace when opted in', () => {
   const normal = todoNudgeText([{ id: 'c1', status: 'todo', title: 'Normal card' }], '/tmp/outbox');
   assert.match(normal, /each card starts in its own fresh session/);

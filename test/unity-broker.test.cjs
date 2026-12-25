@@ -8,6 +8,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
+const { releaseCompileFailDetail } = loadTs('src/main/mergePreflight.ts');
 const { until } = require('../test-support/wait.cjs');
 
 const {
@@ -491,6 +492,21 @@ test('a preflight run on a half-filled checkout is refused with the same reason'
   assert.match(out.result.reason, /lacks 3000 gitignored art files/);
 });
 
+test('a queued preflight run on a half-filled checkout is refused, takes no slot and is not the branch\'s failure', { skip: process.platform !== 'linux' }, async (t) => {
+  const assets = { source: '', folders: [] };
+  const h = multiCloneHarness(t, { gitignoredAssets: () => assets, maxConcurrent: () => 0 });
+  const clone = unityProject(path.join(h.ws, 'Clone1'));
+  Object.assign(assets, halfFilledArt(t, clone, 3001, 3000));
+  const request = h.preflightRequest('pf-queued.json', { project: clone, args: ['-quit'] });
+  const out = await h.broker.handlePreflight(request);
+  assert.equal(out.status, 'done', JSON.stringify(out));
+  assert.match(out.result.reason, /lacks 3000 gitignored art files/);
+  assert.match(out.result.reason, /Copy the missing files from the main checkout/);
+  assert.match(releaseCompileFailDetail(out.result.reason, ''), /^release-compile setup error \(not a compile failure\): /);
+  assert.equal(h.logs.some((e) => e.kind === 'unity-run-start'), false);
+  assert.equal(fs.existsSync(request), false, 'the request must not stay queued');
+});
+
 test('a valid request runs, lists its outputs, archives to .done and tells the agent', { skip: process.platform !== 'linux' }, async (t) => {
   const h = harness(t);
   const f = h.request('r1.json', { project: h.proj, executeMethod: 'ProbeUI.Run', args: ['-quit'], env: { PROBE: '1' } });
@@ -513,14 +529,15 @@ test('a valid request runs, lists its outputs, archives to .done and tells the a
   assert.deepEqual(h.logs.map((e) => e.kind), ['unity-run-start', 'unity-run']);
 });
 
-test('a run tells its display helper when to reap it without a Camp: owner start + timeout + the slack (card 2481)', { skip: process.platform !== 'linux' }, async (t) => {
+test('a run tells its display helper when to reap it without a Camp: owner start + the overall limit + the slack (card 2481)', { skip: process.platform !== 'linux' }, async (t) => {
   const h = harness(t, { unityScript: '#!/bin/sh\ncut -d" " -f5 /proc/$$/stat > "$6"\nexit 0\n' });
   const out = await h.broker.handle('a1', h.request('reap.json', { project: h.proj, args: ['-quit'], timeoutSec: 120 }));
   assert.equal(out.status, 'done');
   const owner = JSON.parse(fs.readFileSync(path.join(h.hive, 'agents', 'a1', 'unity-results', 'reap', 'owner.json'), 'utf8'));
   assert.equal(owner.timeoutSec, 120);
-  assert.deepEqual(h.reapAts, [owner.startedMs + 120 * 1000 + UNITY_HELPER_REAP_SLACK_SEC * 1000],
-    'the helper reaps only after an adopting Camp would have timed the run out itself');
+  const { UNITY_RUN_LIMIT_MINUTES_DEFAULT } = loadTs('src/main/unityImport.ts');
+  assert.deepEqual(h.reapAts, [owner.startedMs + UNITY_RUN_LIMIT_MINUTES_DEFAULT * 60 * 1000 + UNITY_HELPER_REAP_SLACK_SEC * 1000],
+    'the helper reaps only after an adopting Camp would have timed the run out itself, which for a run still importing is the overall limit');
 });
 
 test('a run names its process group to its display and records its start, timeout and project in owner.json (card 2417)', { skip: process.platform !== 'linux' }, async (t) => {
@@ -683,6 +700,107 @@ test('the load window does not apply once the project loaded, or to a run that i
   // A later run on the same path with no marker gets the load window again.
   fs.writeFileSync(log, 'Unloading only, a new run\n'.repeat(5));
   assert.deepEqual(mins(undefined, true, k3), { minutes: 10, loading: true });
+});
+
+const MODE_LINE = '[MODES] Loading mode Default (0) for mode-current-id-x';
+/** Hangs where the real hung logs end: after the mode load, before the first asset unload. */
+const STARTUP_HANG = `printf '${MODE_LINE}\\nUnloading 22 Unused Serialized files (Serialized files now loaded: 0)\\n' > "$6"\nsleep 30 &\nsleep 30\n`;
+/** The first launch hangs at startup; the rerun finds the hung log kept beside it and finishes. */
+const HANGS_ONCE = `#!/bin/sh\nif [ -f "$(dirname "$6")/unity.startup-hang.log" ]; then echo 'Unloading 5 unused Assets / (1 MB).' > "$6"; exit 0; fi\n${STARTUP_HANG}`;
+
+function startupHarness(t, unityScript) {
+  const h = harness(t, { unityScript });
+  h.broker.deps.startupStallMinutes = () => 0.01;
+  h.broker.deps.stallCheckMs = () => 100;
+  return h;
+}
+const rowsOf = (h, kind) => h.logs.filter((e) => e.kind === kind);
+
+test('a hang at editor startup is killed on the short window and rerun once by itself, counted as one run', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = startupHarness(t, HANGS_ONCE);
+  const out = await h.broker.handle('a1', h.request('startup.json', { project: h.proj, timeoutSec: 60 }));
+  assert.equal(out.result.ok, true, out.result.reason);
+  assert.deepEqual([rowsOf(h, 'unity-startup-hang').length, rowsOf(h, 'unity-run').length, h.notes.length], [1, 1, 1], 'one hang row, one run, one mail');
+  assert.equal(rowsOf(h, 'unity-startup-rerun')[0].ok, true);
+  const dir = path.join(h.hive, 'agents', 'a1', 'unity-results', 'startup');
+  assert.match(fs.readFileSync(path.join(dir, 'unity.startup-hang.log'), 'utf8'), /Unused Serialized/);
+  const state = fs.readFileSync(rowsOf(h, 'unity-startup-hang')[0].state, 'utf8');
+  assert.match(state, /== process \d+: sleep 30/, 'the hung processes are listed');
+  assert.match(state, /-- threads[^\n]*\n\d+ sleep S /);
+  assert.match(state, /-- open files\n0 /);
+  assert.ok(!out.result.outputs.some((o) => /startup-hang/.test(o)), 'the evidence files are not outputs of the run');
+});
+
+test('a second hang at startup goes to the worker as a failure that names startup, after exactly two launches', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = startupHarness(t, `#!/bin/sh\n${STARTUP_HANG}`);
+  const out = await h.broker.handle('a1', h.request('twice.json', { project: h.proj, timeoutSec: 60 }));
+  assert.match(out.result.reason, /^stalled: .*hung while starting the editor.*twice in a row/);
+  assert.equal(rowsOf(h, 'unity-startup-hang').length, 2);
+  assert.equal(rowsOf(h, 'unity-startup-rerun')[0].ok, false);
+  assert.equal(h.displays.started, 2);
+  const { outcomeOf } = loadTs('src/main/unityRepeat.ts');
+  assert.equal(outcomeOf(out.result), null, 'a startup hang does not count toward the repeat limit');
+});
+
+// The requester may give up while the request holds its slot with no Unity up, or while one is being killed.
+for (const [when, launches, arm] of [
+  ['while its first display starts', 0, (h, cancel) => atDisplayStart(h, 1, cancel)],
+  ['while its startup hang is being killed', 1, (h, cancel) => atHangRow(h, cancel)],
+  ['between the hung attempt and the rerun', 1, (h, cancel) => atDisplayStop(h, cancel)],
+  ['while the rerun\'s display starts', 1, (h, cancel) => atDisplayStart(h, 2, cancel)],
+]) {
+  test(`a system run withdrawn ${when} starts no more Unity and frees its slot`, { skip: process.platform !== 'linux' }, async (t) => {
+    const h = startupHarness(t, `#!/bin/sh\necho x >> "$MD_UNITY_OUT/launched"\n${STARTUP_HANG}`);
+    const q = path.join(h.hive, 'unity-preflight', 'requests');
+    fs.mkdirSync(q, { recursive: true });
+    const f = path.join(q, 'gate1.json');
+    fs.writeFileSync(f, JSON.stringify({ project: h.proj, args: ['-quit'], timeoutSec: 60 }));
+    const answers = [];
+    arm(h, () => answers.push(h.broker.cancelPreflight('gate1')));
+    const out = await h.broker.handlePreflight(f);
+    assert.deepEqual(answers, [true], 'the cancel was taken');
+    const marks = path.join(h.hive, 'unity-preflight', 'results', 'gate1', 'launched');
+    assert.equal(fs.existsSync(marks) ? fs.readFileSync(marks, 'utf8').trim().split('\n').length : 0, launches);
+    assert.equal(out.result.ok, false);
+    assert.match(out.result.reason, /^(cancelled by its requester|stalled)/);
+    assert.equal(h.displays.stopped, h.displays.started, 'every display came down');
+    assert.deepEqual(h.broker.activeRuns(), []);
+    assert.equal(h.broker.cancelPreflight('gate1'), false, 'the slot is free');
+  });
+}
+
+/** Runs `cancel` while the nth private display is coming up. */
+function atDisplayStart(h, nth, cancel) {
+  const start = h.broker.deps.startDisplay;
+  h.broker.deps.startDisplay = async () => { const d = await start(); if (h.displays.started === nth) cancel(); return d; };
+}
+/** Runs `cancel` as the first attempt's display comes down: its result is settled and no rerun has started. */
+function atDisplayStop(h, cancel) {
+  const start = h.broker.deps.startDisplay;
+  h.broker.deps.startDisplay = async () => {
+    const d = await start();
+    return { ...d, stop: async () => { if (h.displays.stopped === 0) cancel(); await d.stop(); } };
+  };
+}
+/** Runs `cancel` once the hang's kill is under way. */
+function atHangRow(h, cancel) {
+  h.broker.deps.log = (e) => {
+    h.logs.push(e);
+    if (e.kind === 'unity-startup-hang') setImmediate(cancel);
+  };
+}
+
+test('past the first asset unload, or with the setting at 0, a silent run keeps the normal window and is not rerun', { skip: process.platform !== 'linux' }, async (t) => {
+  const past = startupHarness(t, `#!/bin/sh\nprintf '${MODE_LINE}\\nUnloading 5691 unused Assets / (3.8 MB).\\n' > "$6"\nsleep 30 &\nsleep 30\n`);
+  const off = startupHarness(t, `#!/bin/sh\n${STARTUP_HANG}`);
+  off.broker.deps.startupStallMinutes = () => 0;
+  for (const h of [past, off]) {
+    h.broker.deps.stallMinutes = () => 0.02;
+    const out = await h.broker.handle('a1', h.request('quiet.json', { project: h.proj, timeoutSec: 60 }));
+    assert.match(out.result.reason, /for 0\.02 minutes/);
+    assert.doesNotMatch(out.result.reason, /starting the editor/);
+    assert.deepEqual([rowsOf(h, 'unity-startup-hang').length, h.displays.started], [0, 1]);
+  }
 });
 
 test('a lock file no live Unity holds is cleared when the next run is submitted', { skip: process.platform !== 'linux' }, async (t) => {
@@ -1165,7 +1283,7 @@ test('a listed gitignored folder is bound writable (--bind, not --ro-bind) so Un
   assert.deepEqual(argv.slice(i - 1, i + 2), ['--bind', src, dst], 'gitignored asset folder must be bound writable (--bind)');
 });
 
-function multiCloneHarness(t, { unityScript, gitignoredAssets, unityProcesses }) {
+function multiCloneHarness(t, { unityScript, gitignoredAssets, unityProcesses, maxConcurrent }) {
   const home = tmp('md-unity-multi-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
   const hive = path.join(home, 'hive');
@@ -1177,16 +1295,17 @@ function multiCloneHarness(t, { unityScript, gitignoredAssets, unityProcesses })
   fs.mkdirSync(path.dirname(bin), { recursive: true });
   fs.writeFileSync(bin, unityScript ?? '#!/bin/sh\nsleep 0.4\nexit 0\n', { mode: 0o755 });
   const notes = [];
+  const logs = [];
   const broker = new UnityBroker(withFixedMemory({
     hiveRoot: () => hive,
     agent: (id) => ({ unity: true, cwd: ws, extraDirs: [] }),
     notify: (id, subject, body) => notes.push({ id, subject, body }),
-    log: () => {},
+    log: (e) => logs.push(e),
     editorRoot: () => path.join(home, 'Editor'),
     bwrapPath: bwrap,
     home: path.join(home, 'userhome'),
     killGraceSec: 1,
-    maxConcurrent: () => 2,
+    maxConcurrent: maxConcurrent ?? (() => 2),
     agentCooldownSec: () => 0,
     unityProcesses: unityProcesses ?? (() => []),
     gitignoredAssets,
@@ -1206,7 +1325,7 @@ function multiCloneHarness(t, { unityScript, gitignoredAssets, unityProcesses })
     fs.writeFileSync(f, JSON.stringify(body));
     return f;
   };
-  return { home, hive, ws, broker, notes, request, preflightRequest };
+  return { logs, home, hive, ws, broker, notes, request, preflightRequest };
 }
 
 test('two clones mounting gitignored assets from the same source are serialized; different sources still run together', { skip: process.platform !== 'linux' }, async (t) => {

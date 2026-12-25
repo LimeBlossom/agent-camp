@@ -24,6 +24,25 @@ function withTempDir(fn) {
   }
 }
 
+test('audit allows the public repo address and no other use of the login in it', () => {
+  // Built from parts so this file holds the login only inside the allowed address.
+  const address = 'LimeBlossom/agent-camp';
+  const login = address.split('/')[0];
+  const leaks = (text) => withTempDir((dir) => {
+    fs.writeFileSync(path.join(dir, 'a.txt'), text);
+    return auditTree(dir).length > 0;
+  });
+
+  for (const ok of [address, `https://github.com/${address}.git`, `https://github.com/${address}#readme`,
+    `https://github.com/${address}/releases`, `'${address}'\n`, `see ${address}.`]) {
+    assert.equal(leaks(ok), false, ok);
+  }
+  for (const bad of [login, `${login}/other-repo`, `${address}-x`, `${address}_x`, `${address}.x`, `${address}.gitx`,
+    `x${address}`, address.toLowerCase(), `${address} by ${login}`]) {
+    assert.equal(leaks(bad), true, bad);
+  }
+});
+
 test('audit denylist catches all four terms case-insensitively in contents, escapes, and filenames', () => {
   assert.equal(DENYLIST_ROT13.length, 4);
   const terms = DENYLIST_ROT13.map(rot13);

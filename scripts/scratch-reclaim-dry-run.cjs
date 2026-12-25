@@ -16,7 +16,9 @@ const opt = (name, dflt) => {
   return i >= 0 && args[i + 1] ? path.resolve(args[i + 1]) : dflt;
 };
 const hiveDir = opt('--hive', path.join(HOME, 'HarnessAgents', 'hive'));
-const configFile = opt('--config', path.join(HOME, '.config', 'munder-difflin', 'config.json'));
+const legacyProfile = path.join(HOME, '.config', 'munder-difflin'); // src/main/appIdentity.ts
+const profile = fs.statSync(legacyProfile, { throwIfNoEntry: false })?.isDirectory() ? legacyProfile : path.join(HOME, '.config', 'Camp');
+const configFile = opt('--config', path.join(profile, 'config.json'));
 const scratch = opt('--scratch', process.env.MD_HIVE_SCRATCH_ROOT || path.join(HOME, '.hive-scratch'));
 const jsonFile = opt('--json', null);
 

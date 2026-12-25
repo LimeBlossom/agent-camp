@@ -4,6 +4,7 @@
 // re-measures.
 
 import { needsLimeApproval } from './harnessFfMerge';
+import { branchOnlyRecorded } from './harnessFfMergeRepo';
 import { owedFindingsOf } from './reviewVerdicts';
 import { isSmallCard } from '../shared/smallLane';
 import { mergeReviewStamp } from './mergeReviewStamp';
@@ -44,6 +45,7 @@ type Measured = { repo: string; branch: string; head: string; diff: SizeDiff } |
 function measure(this: HiveManager, card: HiveTask, msg: HiveMessage): Measured {
   const info = this.reviewMergeInfo(card, msg);
   if (!info.repo || !info.branch || !info.head || !info.target) return { fail: 'the done names no branch to measure' };
+  if (branchOnlyRecorded(card, msg, info.branch)) return { fail: 'only an earlier done names the branch' };
   const { repo, branch, head, target } = info;
   const read: SizeSkipRead = this.sizeSkipDeps.read ?? ((_k, run) => run());
   const base = read('merge-base', () => {

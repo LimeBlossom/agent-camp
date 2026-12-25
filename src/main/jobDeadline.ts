@@ -7,11 +7,15 @@ export function deadlineError(reason: unknown): Error | undefined {
   return (reason as { deadline?: boolean } | null)?.deadline ? (reason as Error) : undefined;
 }
 
+export function deadlinePassed(ms: number, label: string): Error {
+  return Object.assign(new Error(`${label} timed out after ${Math.max(1, Math.round(ms / 60000))} min`), { deadline: true });
+}
+
 /** Settle with `promise`, or reject once `ms` pass. The job is not stopped here; this only frees whatever awaits it. */
 export function raceDeadline<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: NodeJS.Timeout | undefined;
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(Object.assign(new Error(`${label} timed out after ${Math.max(1, Math.round(ms / 60000))} min`), { deadline: true })), ms);
+    timer = setTimeout(() => reject(deadlinePassed(ms, label)), ms);
   });
   return Promise.race([promise, deadline]).finally(() => clearTimeout(timer));
 }

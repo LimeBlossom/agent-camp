@@ -1,4 +1,5 @@
 import { isBacklogged } from './backlog';
+import { cardHold } from './owedQuestion';
 import { doneAwaitsBoss } from './poolCard';
 import { getUnmetDependencies, type TaskLike } from './taskDeps';
 
@@ -22,7 +23,7 @@ export type WaitingOnEntry =
   | { kind: 'boss-triage'; at: string; reason?: string }
   /** The harness is running the card's new tests against the merge base (card 2504): the worker waits for the checkpoint's fresh session. */
   | { kind: 'harness-check'; check: 'red-on-base'; since: string }
-  /** A prior holder's uncommitted work blocks the start: mustAct names who clears it (the holder commits, or the Boss records keep or discard). */
+  /** Another worker's uncommitted work blocks the start (never the assignee's own): mustAct names who clears it (the holder commits, or the Boss records keep or discard). */
   | { kind: 'dirty-worktree'; mustAct: 'holder' | 'boss'; holder: string; path: string; since: string }
   /** A live agent's worktree holds the card's branch: the pool waits for that agent instead of reclaiming the card every pass. */
   | { kind: 'branch-held'; holder: string; path: string; since: string };
@@ -74,13 +75,14 @@ const stripAt = (w: Raw): Raw => { const { at: _at, ...rest } = w; return rest; 
 const cardOpen = (id: string, cards: readonly Raw[]): boolean => cards.some((c) => c.id === id && c.status !== 'done');
 
 /** How waitsIn sees the rest of the board: a card's unmet dependsOn ids, and whether a card id is open. */
-type BoardIndex = { unmetDeps: (card: Raw) => string[]; isOpen: (id: string) => boolean };
+type BoardIndex = { unmetDeps: (card: Raw) => string[]; isOpen: (id: string) => boolean; cards: readonly unknown[] };
 
 /** For one card: getUnmetDependencies keeps its id index cached per ledger array, so a per-card call does not rescan the board. */
 const ledgerBoard = (allTasks: readonly unknown[]): BoardIndex => ({
   // The ledger array itself is the index key; getUnmetDependencies skips non-card entries.
   unmetDeps: (card) => getUnmetDependencies(card as TaskLike, allTasks as readonly TaskLike[]),
   isOpen: (id) => openInLedger(id, allTasks),
+  cards: allTasks,
 });
 
 /** id -> positions in one ledger array, so a per-card isOpen does not rescan the board. Each hit is checked against the
@@ -116,6 +118,7 @@ const indexBoard = (allTasks: readonly unknown[]): BoardIndex => {
   return {
     unmetDeps: (card) => (card.dependsOn as string[]).filter((id) => byId.get(id)?.status !== 'done'),
     isOpen: (id) => openIds.has(id),
+    cards: allTasks,
   };
 };
 
@@ -182,11 +185,12 @@ function waitsIn(card: unknown, board: BoardIndex): WaitingOnEntry[] {
     waits.push({ kind: 'closing-time', at: card.parkedAt });
   }
 
-  if (isRaw(card.bossTriage)) {
+  const hold = cardHold(card, board.cards);
+  if (hold) {
     waits.push({
       kind: 'boss-triage',
-      at: typeof card.bossTriage.at === 'string' ? card.bossTriage.at : '',
-      ...(typeof card.bossTriage.reason === 'string' ? { reason: card.bossTriage.reason } : {}),
+      at: typeof hold.at === 'string' ? hold.at : '',
+      ...(typeof hold.reason === 'string' ? { reason: hold.reason } : {}),
     });
   }
 
@@ -195,7 +199,7 @@ function waitsIn(card: unknown, board: BoardIndex): WaitingOnEntry[] {
   }
 
   const dirty = card.dirtyWorktreeWait;
-  if (isRaw(dirty) && !dirtyResolved(card)) {
+  if (isRaw(dirty) && !dirtyResolved(card) && !holderIsAssignee(card, dirty)) {
     waits.push({
       kind: 'dirty-worktree',
       mustAct: dirty.deadHolder === true ? 'boss' : 'holder',
@@ -236,6 +240,9 @@ export function waitLabel(w: WaitingOnEntry): string {
 
 /** A recorded keep or discard ends the dirty-worktree wait. */
 const dirtyResolved = (card: Raw): boolean => card.dirtyWorktreeResolution === 'keep' || card.dirtyWorktreeResolution === 'discard';
+
+/** The card is assigned to the worker whose files these are: it starts in that worktree, so it waits on nobody. */
+const holderIsAssignee = (card: Raw, dirty: Raw): boolean => hasText(dirty.holder) && dirty.holder === card.assignee;
 
 /** Derived blocked state: any non-done card with at least one active wait. */
 export function isCardBlocked(card: unknown, allTasks: readonly unknown[]): boolean {

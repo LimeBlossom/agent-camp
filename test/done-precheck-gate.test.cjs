@@ -14,6 +14,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { until } = require('../test-support/wait.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { DonePrechecks } = loadTs('src/main/donePrecheck.ts');
@@ -123,7 +124,41 @@ async function floor(t) {
     for (let i = 0; i < 1500 && fs.existsSync(file); i++) { hive.routeOnce(); await sleep(20); }
     return !fs.existsSync(file);
   };
-  return { hive, repo, wt, outbox, runs, release, writeTask, workerDone, logRows, mail, head, leftOutbox };
+  return { home, routeQuiet, hive, repo, wt, outbox, runs, release, writeTask, workerDone, logRows, mail, head, leftOutbox };
+}
+
+// The accept replays the done after it released a pool card; a small batch keeps its worker but still waits on review.
+// A red precheck on the moved target then asks for a new done, which only the card's holder can send.
+for (const [name, batch] of [['a released pool card', false], ['a small batch card', true]]) {
+  test(`an accepted done refused by the precheck gives ${name} back to its sender`, async (t) => {
+    const f = await floor(t);
+    await f.hive.ensureAgent({ id: 'sprig', name: 'Sprigatito', provider: 'claude', cwd: f.home, role: 'Code Reviewer' });
+    f.hive.setMergeReviewer({ reviewBranch: async () => ({ ok: true, skipped: false, blocking: [], nonBlocking: [], findings: [] }) });
+    f.writeTask({ assignment: 'pool', ...(batch ? { claimId: 'batch-1' } : {}) });
+    if (batch) f.hive.writeTasks([...f.hive.readLedger(), { id: 'next-card', title: 'Next', status: 'doing', assignee: 'w1', assignment: 'pool', claimId: 'batch-1', project: 'PokeCamp' }]);
+    const card = () => f.hive.readLedger().find((c) => c.id === 'c');
+    const review = () => f.hive.readLedger().find((c) => c.kind === 'review' && c.reviewOf && c.reviewOf.card === 'c');
+    await f.workerDone('done-first.json');
+    await f.release(f.head(), PASS);
+    await until(() => { f.hive.routeOnce(); return review(); });
+    assert.equal(card().assignee, batch ? 'w1' : '', batch ? 'the batch kept its worker' : 'the done released the card');
+
+    commit(f.repo, 'other.txt', 'the target moved during review\n');
+    git('-C', f.repo, 'push', '-q', 'origin', TARGET);
+    const outbox = path.join(f.home, 'hive', 'agents', 'sprig', 'outbox');
+    fs.mkdirSync(outbox, { recursive: true });
+    const verdict = { card: 'c', head: f.head(), verdict: 'accept', fixes: [], escalate: false, coverage: [{ step: 1, evidence: 'ok' }], tokens: { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'boss', reason: 'fixture' }, leftovers: [] };
+    fs.writeFileSync(path.join(outbox, 'verdict.json'), JSON.stringify({ to: 'boss', act: 'done', cardId: review().id, subject: 'review c: accept', body: 'typed review attached', review: verdict }));
+    await until(() => { f.hive.routeOnce(); return f.hive.precheckWaits.size; });
+    await f.release(f.head(), RED);
+
+    assert.equal(f.logRows('done-refused-precheck').length, 1, JSON.stringify(f.hive.logTail(20)));
+    const { assignee, status, review: wait, notes } = card();
+    assert.deepEqual({ assignee, status, wait }, { assignee: 'w1', status: 'todo', wait: undefined });
+    assert.match(notes, /precheck against lime\/local fails/);
+    commit(f.wt, 'src/fix.txt', 'fixed\n');
+    await f.workerDone('done-second.json');
+  });
 }
 
 test('a red precheck refuses the done back to its sender and archives the outbox file', async (t) => {
@@ -136,6 +171,26 @@ test('a red precheck refuses the done back to its sender and archives the outbox
   assert.match(f.mail('w1'), /Done refused on c: precheck/);
   assert.ok(!fs.existsSync(path.join(f.outbox, 'done-red.json')));
   assert.equal(f.hive.precheckWaits.size, 0);
+});
+
+test('a second done refused by the precheck while the review is open leaves that review running', async (t) => {
+  const f = await floor(t);
+  await f.hive.ensureAgent({ id: 'sprig', name: 'Sprigatito', provider: 'claude', cwd: f.home, role: 'Code Reviewer' });
+  f.hive.setMergeReviewer({ reviewBranch: async () => ({ ok: true, skipped: false, blocking: [], nonBlocking: [], findings: [] }) });
+  f.writeTask({ assignment: 'pool' });
+  const card = () => f.hive.readLedger().find((c) => c.id === 'c');
+  await f.workerDone('done-first.json');
+  await f.release(f.head(), PASS);
+  await until(() => { f.hive.routeOnce(); return f.hive.openReviewCardsOf('c').length; });
+  assert.equal(card().assignee, '', 'the done released the card');
+
+  commit(f.repo, 'other.txt', 'the target moved during review\n');
+  git('-C', f.repo, 'push', '-q', 'origin', TARGET);
+  await f.workerDone('done-again.json');
+  await f.release(f.head(), RED);
+  assert.match(f.mail('w1'), /Done refused on c: precheck/);
+  assert.equal(f.hive.openReviewCardsOf('c').length, 1, 'the accept or the send-back hands the card back, not this refusal');
+  assert.equal(card().assignee, '');
 });
 
 test('gate unit (stubbed doneprecheck): pending, card set done/reassigned, settle -> no inform, no archive by the precheck, waits empty (card set done)', async (t) => {

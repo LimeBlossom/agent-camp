@@ -1,9 +1,10 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
-const { mkdtempSync, rmSync, mkdirSync, writeFileSync } = require('node:fs');
+const { mkdtempSync, mkdirSync, writeFileSync } = require('node:fs');
 const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 
+const fs = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
 const { AgentSdkScheduler } = loadTs('src/main/agentSdkScheduler.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
@@ -32,7 +33,7 @@ describe('main-stall incremental guards (card 1986)', () => {
       hive.writeFleetSnapshot(snap3);
       assert.equal(writes, 2, 'unchanged agents/hiveCommit after >=10s should rewrite fleet.json to advance ts');
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 

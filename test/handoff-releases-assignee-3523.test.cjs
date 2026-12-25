@@ -168,14 +168,15 @@ test('H3: the merge ask, markVerifying and holdForBoss each clear the assignee i
   }
 });
 
-test('H4: a worker park clears the assignee; the pool skips the parked card until the park lifts', async (t) => {
+test('H4: a worker park clears the assignee; the pool skips the parked card, and the lifted park gives it back to the parker', async (t) => {
   const f = await floor(t);
   const out = f.hive.applyTaskMessage('w1', 'task-patch', { id: 'c', waitingOn: { kind: 'restart', why: 'the new jail build' } });
   const c = assertReleased(f);
   assert.ok(c.workerWait, 'parked: ' + JSON.stringify(out));
   assert.equal(claimOf(f), null, 'a parked card is not claimed');
   f.hive.applyTaskMessage('god-1', 'task-patch', { id: 'c', waitingOn: null, notesAppend: 'park lifted' });
-  assert.deepEqual(claimOf(f), { cardId: 'c', assignee: 'w3' });
+  assert.equal(f.get('c').assignee, 'w1');
+  assert.equal(claimOf(f), null, 'not the pool\'s to give out');
 });
 
 test('P1: the pool never claims an unassigned card that waits on the Boss (review, verifying, merge ask)', () => {

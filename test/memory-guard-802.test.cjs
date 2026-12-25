@@ -16,9 +16,12 @@ test('commands denied on 12-15 that never named memory.md pass', () => {
   for (const c of seeds.notNamingMemory) allowed(c);
 });
 
-test('a bare * or dir/* word stays refused when the line is not a plain read: bash can expand it to memory.md', () => {
-  assert.equal(seeds.bareWildcard.length, 3);
-  for (const c of seeds.bareWildcard) denied(c);
+test('a bare * or dir/* word is refused only when a command writes through it: bash can expand it to memory.md', () => {
+  // Card 672: the first and last lines only read; the middle one removes scratchpad/p/*.
+  const [read, remove, list] = seeds.bareWildcard;
+  allowed(read);
+  denied(remove);
+  allowed(list);
 });
 
 test('the 12-15 in-place edits of memory.md are still refused', () => {
@@ -61,7 +64,7 @@ test('a brace or class that cannot reach memory.md does not name it', () => {
 });
 
 test('lines that literally name memory.md keep their old fate', () => {
-  denied("cat <<'EOF'\nmentions memory.md\nEOF");
+  allowed("cat <<'EOF'\nmentions memory.md\nEOF");
   denied('sed -i 1d memory.md');
   denied('echo "unterminated memory.md');
   denied("cat 'memory'.md > x; sed -i 1d memory.md");

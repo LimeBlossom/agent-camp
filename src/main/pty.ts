@@ -8,7 +8,7 @@ import { KillLedger, type KillRecord, type KillWhy } from './killLedger';
 import { expandTilde } from './fs';
 import { buildPtyEnv } from './ptyEnv';
 import { captureFromLoginShell, isSafeCommandName, userShellPath } from './shellEnv';
-import { AGENT_PRIORITY, inAgentScope } from './agentScope';
+import { agentSessions, inTerminalScope } from './agentSession';
 import { withJail, type JailPlan } from './agentJail';
 
 /** APPEND the hive's bundled-node dir (`<HIVE_ROOT>/bin/runtime`, which holds a
@@ -75,6 +75,8 @@ interface PtySession {
    *  never leaks into another. Null falls back to the default attached sink
    *  (the primary window), preserving single-window behavior. */
   owner: WebContents | null;
+  /** Running a CLI installer (a shellScript spawn), not an agent: see write(). */
+  installer: boolean;
   /** Epoch ms of the most recent byte this PTY emitted (bumped in onData). The
    *  heartbeat (Lane A #1) reads this for two things: floor-quiet detection (an
    *  agent printing/thinking counts as activity even before it writes a hive
@@ -714,18 +716,29 @@ export class PtyManager {
       if (opts.jail && !Array.isArray(spawnArgs)) return { ok: false, error: 'the agent sandbox cannot wrap a cmd.exe spawn' };
       if (Array.isArray(spawnArgs)) {
         ({ file, args: spawnArgs } = withJail(file, spawnArgs, opts.jail));
-        ({ file, args: spawnArgs } = inAgentScope(file, spawnArgs, AGENT_PRIORITY));
+      }
+      // Inherited env minus the parent Claude session's identity markers, then the app's defaults
+      // and locale, then per-agent values. ptyEnv.ts says why the strip exists and is prefix-based.
+      let env = buildPtyEnv(process.env, userPath, opts.env, process.platform, { creditsOnly: opts.creditsOnly === true, localOnly: opts.localOnly === true });
+      const sessions = agentSessions();
+      const agentId = opts.env?.AGENT_ID;
+      let unit: string | undefined;
+      if (!agentId) {
+        delete env.AGENT_ID; // Camp started from an agent's shell: this terminal is not that agent
+        if (Array.isArray(spawnArgs)) ({ file, args: spawnArgs } = inTerminalScope(file, spawnArgs));
+      } else if (Array.isArray(spawnArgs)) {
+        const session = sessions.prepare({ agentId, file, args: spawnArgs, env });
+        if (!session.ok) return session;
+        ({ file, args: spawnArgs, env, unit } = session);
       }
       const proc = pty.spawn(file, spawnArgs, {
         name: 'xterm-256color',
         cols: opts.cols ?? 100,
         rows: opts.rows ?? 30,
         cwd: opts.cwd,
-        // Inherited env minus the parent Claude session's identity markers,
-        // then the app's defaults and locale, then per-agent values — see
-        // ptyEnv.ts for why the strip exists and why it is prefix-based.
-        env: buildPtyEnv(process.env, userPath, opts.env, process.platform, { creditsOnly: opts.creditsOnly === true, localOnly: opts.localOnly === true })
+        env
       });
+      if (agentId) sessions.started({ agentId, pid: proc.pid, unit });
 
       // Capture THIS session object so the proc's callbacks can tell whether the
       // id still belongs to them. A model change / restart does kill()+spawn()
@@ -744,6 +757,7 @@ export class PtyManager {
         hasOutput: false,
         tail: '',
         scrollback: '',
+        installer: typeof opts.shellScript === 'string',
         owner
       };
       this.sessions.set(opts.id, session);
@@ -763,6 +777,7 @@ export class PtyManager {
         try { this.outputObserver?.(opts.id, data, session.tail); } catch { /* never throw out of onData */ }
       });
       proc.onExit(({ exitCode, signal }) => {
+        sessions.ended(proc.pid);
         // Stale exit from a process whose id was reclaimed (kill()+respawn) — do
         // NOT touch the live session or tell the renderer the new pty died.
         if (this.sessions.get(opts.id) !== session) return;
@@ -795,7 +810,15 @@ export class PtyManager {
     }
   }
 
+  /** Camp typing to an agent. An installer terminal holds no agent, and whatever it
+   *  asks (a confirmation, a sudo password) only a person may answer. */
   write(id: string, data: string): { ok: boolean; error?: string } {
+    if (this.sessions.get(id)?.installer) return { ok: false, error: `pty ${id} is running an installer, not an agent` };
+    return this.writeKeys(id, data);
+  }
+
+  /** A person's own input from the terminal view. Never for text Camp composed. */
+  writeKeys(id: string, data: string): { ok: boolean; error?: string } {
     const s = this.sessions.get(id);
     if (!s) return { ok: false, error: `no pty: ${id}` };
     try {
@@ -844,6 +867,7 @@ export class PtyManager {
       this.noteKill(id, pid, why);
       s.proc.kill();
       ensureKilled(pid); // verify + sweep the process group so no PID leaks
+      agentSessions().ended(pid);
       this.sessions.delete(id);
       return { ok: true };
     } catch (e) {
@@ -915,6 +939,7 @@ export class PtyManager {
       }
     }
     if (!sweepNow) reapTreesNow([...this.sessions.values()].map((s) => s.proc.pid));
+    for (const s of this.sessions.values()) agentSessions().ended(s.proc.pid);
     this.sessions.clear();
   }
 }

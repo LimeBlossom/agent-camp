@@ -11,11 +11,9 @@ import type { OpenToolCall } from './restartPending';
 export const RESTART_RESUME_FILE = 'restart-resume.json';
 /** A tool call open longer than this holds the restart; a shorter one is cut. */
 export const DRAIN_TOOL_CALL_MS = 30_000;
-/** The longest a restart waits, counted from the request. */
+/** The longest a restart waits for tool calls, counted from the start of its tool phase (the wrap-up). */
 export const DRAIN_CAP_MS = 5 * 60_000;
 export const DRAIN_POLL_MS = 1_000;
-/** Card 857: how long a restart waits for the in-flight batch gate (completed batches took 16 to 30 minutes). */
-export const DRAIN_GATE_CAP_MS = 25 * 60_000;
 /** A suite lane gate in flight (HiveManager.batchGateRun). */
 export interface DrainGate { since: number; branch: string }
 
@@ -29,7 +27,9 @@ export interface RestartResumeRow {
 export interface RestartResumeFile { version: 1; writtenAt: string; restartToken: string | null; fromSha: string | null; toSha: string | null; agents: RestartResumeRow[] }
 export interface RestartMeta { restartToken?: string | null; fromSha?: string | null; toSha?: string | null }
 export interface DrainCall { agentId: string; tool: string | null; openMs: number }
-export interface DrainVerdict { ready: boolean; capped: boolean; holding: DrainCall[]; cut: DrainCall[]; cancelled?: boolean; gateCapped?: boolean }
+export interface DrainVerdict { ready: boolean; capped: boolean; holding: DrainCall[]; cut: DrainCall[]; cancelled?: boolean }
+/** What a restart waited for before its tool phase, for the restart-drain row. */
+export interface PriorWaits { gateWaitMs: number; settleMs: number }
 
 /** True when the engine's preset can reopen a session by id (a resume flag or subcommand). */
 export function engineCanResume(engine: string): boolean {
@@ -74,15 +74,7 @@ export function readRestartResume(root: string): RestartResumeFile | null {
 
 /** Ready once no call outside a Unity run has been open over DRAIN_TOOL_CALL_MS, or at the cap.
  *  `cut` lists the calls a restart now would cut. */
-export function drainVerdict(input: { inToolCall: readonly OpenToolCall[]; unityAgents: Iterable<string>; requestedAtMs: number; nowMs: number; gate?: DrainGate | null }): DrainVerdict {
-  const tools = toolDrainVerdict(input);
-  if (!input.gate) return tools;
-  // An in-flight batch gate holds the restart past the tool cap, up to its own cap (card 857).
-  if (input.nowMs - input.requestedAtMs >= DRAIN_GATE_CAP_MS) return { ...tools, ready: true, gateCapped: true };
-  return { ...tools, ready: false };
-}
-
-function toolDrainVerdict(input: { inToolCall: readonly OpenToolCall[]; unityAgents: Iterable<string>; requestedAtMs: number; nowMs: number }): DrainVerdict {
+export function drainVerdict(input: { inToolCall: readonly OpenToolCall[]; unityAgents: Iterable<string>; requestedAtMs: number; nowMs: number }): DrainVerdict {
   const unity = new Set(input.unityAgents);
   const all = input.inToolCall.map((c): DrainCall => ({ agentId: c.agentId, tool: c.tools?.[0] ?? null, openMs: c.openMs ?? 0 }));
   const holding = all.filter((c) => !unity.has(c.agentId) && c.openMs > DRAIN_TOOL_CALL_MS);
@@ -91,13 +83,26 @@ function toolDrainVerdict(input: { inToolCall: readonly OpenToolCall[]; unityAge
   return { ready: false, capped: false, holding, cut: all.filter((c) => !holding.includes(c)) };
 }
 
+const realSleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Waits until no suite lane gate is in flight, or the restart is cancelled. It has no cap of its own: each lane ends its
+ *  run at its own bound (card 914). */
+export async function waitForGate(deps: { gate: () => unknown; isCancelled: () => boolean; now?: () => number; sleep?: (ms: number) => Promise<void> }): Promise<{ cancelled: boolean; gateWaitMs: number }> {
+  const now = deps.now ?? Date.now;
+  const sleep = deps.sleep ?? realSleep;
+  const start = now();
+  for (;;) {
+    if (deps.isCancelled()) return { cancelled: true, gateWaitMs: now() - start };
+    if (!deps.gate()) return { cancelled: false, gateWaitMs: now() - start };
+    await sleep(DRAIN_POLL_MS);
+  }
+}
+
 export interface RestartResumerDeps {
   root: () => string | null; bossId: () => string | null; live: () => ResumeLiveAgent[];
   openCalls: (nowMs: number) => OpenToolCall[]; unityAgents: () => Iterable<string>; log: (e: Record<string, unknown>) => void;
   /** The oldest suite lane gate in flight, or null. */
   batchGate?: () => DrainGate | null;
-  /** Ends the lane runs when the drain stops waiting at its gate cap. */
-  cutGate?: () => void;
   now?: () => number; sleep?: (ms: number) => Promise<void>;
 }
 
@@ -112,20 +117,21 @@ export class RestartResumer {
   resumable(): Set<string> {
     return new Set(this.snapshot().agents.filter((a) => a.resumable).map((a) => a.agentId));
   }
-  /** Polls until drainVerdict is ready or the restart is cancelled; logs restart-drain once. */
-  async drain(requestedAtMs: number, isCancelled: () => boolean = () => false): Promise<DrainVerdict> {
+  /** The gate phase: waits for the suite lane gate in flight. Turns and spawns go on meanwhile. */
+  waitGate(isCancelled: () => boolean): Promise<{ cancelled: boolean; gateWaitMs: number }> {
+    return waitForGate({ gate: () => this.deps.batchGate?.() ?? null, isCancelled, now: () => this.now(), sleep: this.deps.sleep });
+  }
+  /** The tool phase: polls until drainVerdict is ready or the restart is cancelled; logs restart-drain once. startedAtMs is
+   *  when new turns began to be held. */
+  async drainTools(startedAtMs: number, isCancelled: () => boolean = () => false, prior: PriorWaits = { gateWaitMs: 0, settleMs: 0 }): Promise<DrainVerdict> {
     const start = this.now();
-    let gateSince: number | null = null;
-    const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+    const sleep = this.deps.sleep ?? realSleep;
     for (;;) {
       const nowMs = this.now();
-      const gate = this.deps.batchGate?.() ?? null;
-      if (gate && gateSince === null) gateSince = nowMs;
-      const v = drainVerdict({ inToolCall: this.deps.openCalls(nowMs), unityAgents: this.deps.unityAgents(), requestedAtMs, nowMs, gate });
+      const v = drainVerdict({ inToolCall: this.deps.openCalls(nowMs), unityAgents: this.deps.unityAgents(), requestedAtMs: startedAtMs, nowMs });
       if (isCancelled()) return { ...v, ready: false, cancelled: true };
       if (v.ready) {
-        if (v.gateCapped) this.deps.cutGate?.();
-        this.deps.log({ kind: 'restart-drain', waitedMs: nowMs - start, capped: v.capped, cut: v.cut, gateWaitMs: gateSince === null ? 0 : nowMs - gateSince, gateCapped: !!v.gateCapped });
+        this.deps.log({ kind: 'restart-drain', waitedMs: nowMs - start, capped: v.capped, cut: v.cut, gateWaitMs: prior.gateWaitMs, settleMs: prior.settleMs, turnHeldMs: nowMs - startedAtMs });
         return v;
       }
       await sleep(DRAIN_POLL_MS);

@@ -7,10 +7,14 @@ import { agentStamp } from './agentTime';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pickCards, type BoardCard, type HandoffCard, type HandoffMail, type HandoffRepo } from './handoff';
 
 const MAX_REPOS = 3;
+/** Checkouts git is run in, newest activity first. Workers keep 80 and more, and only MAX_REPOS are shown. */
+const MAX_REPOS_READ = 8;
+/** What git writes on a commit, checkout, add or reset. */
+const GIT_ACTIVITY_FILES = ['index', 'HEAD', 'logs/HEAD'];
 const MAX_MAIL = 6;
 /** Newest files parsed per mail folder; inbox/.done runs to hundreds. */
 const MAIL_SCAN = 40;
@@ -76,6 +80,23 @@ async function worktreeDirs(scratchRoot: string, agentId: string): Promise<strin
   }
 }
 
+/** When the checkout was last worked in, from file times alone: no git process. */
+async function lastActivity(dir: string): Promise<number> {
+  const dotGit = join(dir, '.git');
+  let gitDir = dotGit;
+  try {
+    // A linked worktree's .git is a file naming its real git dir.
+    if ((await stat(dotGit)).isFile()) gitDir = resolve(dir, (await readFile(dotGit, 'utf8')).replace(/^gitdir:/, '').trim());
+  } catch { /* unreadable: the folder's own time still counts */ }
+  const times = await Promise.all([dir, ...GIT_ACTIVITY_FILES.map((f) => join(gitDir, f))].map((p) => stat(p).then((s) => s.mtimeMs, () => 0)));
+  return Math.max(...times);
+}
+
+async function newestCheckouts(dirs: string[]): Promise<string[]> {
+  const dated = await Promise.all(dirs.map(async (dir) => ({ dir, at: await lastActivity(dir) })));
+  return dated.sort((a, b) => b.at - a.at).slice(0, MAX_REPOS_READ).map((d) => d.dir);
+}
+
 /** Git state of the agent's worktrees, dirty or unpushed ones first, then by newest HEAD. */
 export async function gatherRepos(dirs: string[], fallbackDir?: string, exclude: string[] = []): Promise<HandoffRepo[]> {
   const seen = new Set<string>();
@@ -101,7 +122,7 @@ export async function gatherRepos(dirs: string[], fallbackDir?: string, exclude:
       headAt: Number(headAt.trim()) || 0
     });
   };
-  for (const dir of dirs) await visit(dir);
+  await Promise.all(dirs.map(visit));
   if (!found.length && fallbackDir) await visit(fallbackDir);
   found.sort((a, b) => Number(b.busy) - Number(a.busy) || b.headAt - a.headAt);
   return found.slice(0, MAX_REPOS).map((f) => f.repo);
@@ -159,8 +180,10 @@ export async function gatherHandoff(input: GatherInput): Promise<Gathered> {
     memoryLine(agentDir),
     worktreeDirs(input.scratchRoot, input.agentId)
   ]);
+  // The session log's hints are always read: it names what the session worked on.
+  const dirs = [...await newestCheckouts(worktrees), ...(input.extraDirs ?? [])];
   // The hive repo's status is every agent's churn, never this card's state.
-  const repos = await gatherRepos([...worktrees, ...(input.extraDirs ?? [])], input.fallbackDir, [input.hiveRoot]);
+  const repos = await gatherRepos(dirs, input.fallbackDir, [input.hiveRoot]);
   return { cards, hiddenBlocked, mail, memory, repos };
 }
 

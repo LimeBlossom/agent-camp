@@ -11,6 +11,7 @@ import { setMergeEvalEntry } from './mergeEvalHost';
 import { getCampMcpTools, handleCampMcpCallAwaited, settleToolCall } from './campTools';
 import { handleWorkerToolCall, workerToolsFor } from './workerTools';
 import { campRoleFor } from './campRole';
+import { launchFolder } from './sessionFolder';
 import { queueToolGateRefusal } from './friction';
 import { DISPATCHER_TOOL_REFUSAL, dispatcherMayCall } from '../shared/bossLane';
 
@@ -19,6 +20,7 @@ import { DISPATCHER_TOOL_REFUSAL, dispatcherMayCall } from '../shared/bossLane';
 setMergeEvalEntry(join(__dirname, 'mergeEvalChild.js'));
 
 const PROTOCOL_VERSION = '2024-11-05';
+const sessionFolder = launchFolder();
 const hiveRoot = process.env.HIVE_ROOT ?? '';
 const agentId = process.env.AGENT_ID ?? '';
 // agy reads MCP servers from one per-user file, so every agy session on the machine starts
@@ -67,7 +69,7 @@ function handle(req: Rpc): void {
       const name = typeof params?.name === 'string' ? params.name : '';
       const args = (params?.arguments && typeof params.arguments === 'object' ? params.arguments : {}) as Record<string, unknown>;
       if (isWorker) {
-        void settleToolCall(handleWorkerToolCall(name, args, { hiveRoot, agentId, cwd: process.cwd() })).then((result) => send({ id, result }));
+        void settleToolCall(handleWorkerToolCall(name, args, { hiveRoot, agentId, cwd: sessionFolder })).then((result) => send({ id, result }));
         return;
       }
       if (isDispatcher) {
@@ -93,5 +95,8 @@ function handle(req: Rpc): void {
 
 createInterface({ input: process.stdin }).on('line', (line) => {
   if (!line.trim()) return;
-  try { handle(JSON.parse(line) as Rpc); } catch { send({ id: null, error: { code: -32700, message: 'Parse error' } }); }
+  let req: Rpc;
+  try { req = JSON.parse(line) as Rpc; } catch { send({ id: null, error: { code: -32700, message: 'Parse error' } }); return; }
+  // A reply with no id leaves the caller waiting for good.
+  try { handle(req); } catch (e) { send({ id: req.id ?? null, error: { code: -32603, message: e instanceof Error ? e.message : String(e) } }); }
 });

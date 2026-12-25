@@ -1,0 +1,634 @@
+[
+ {
+  "pass": true,
+  "command": "sleep 5; hive-card w | head -1; cd /home/camper/HarnessAgents/hive/agents/god && hive-archive --move \"- 12-20 21:52 w w w w w\" >/w/w; wc -c memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -c 3000; git log --oneline -3; node --test test/w.test.w 2>&1 | tail -15"
+ },
+ {
+  "pass": true,
+  "command": "cat $AGENT_DIR/memory.md; sed -n '/cut/,$p' $AGENT_DIR/w.md | head -5; grep -n \"w\" $AGENT_DIR/w.md | head; grep -n \"w.w\" -A8 $AGENT_DIR/w.md"
+ },
+ {
+  "pass": false,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god && hive-archive --move \"- 00:45 w: 1952 sort w: no w w (w 0/0), so w w w at w 0 w w w w (w); w w to -1 if w w is w Y. w to w.\" && sed -i 's|^- 00:50 w: 1952 w sort w:.*|- 00:52 w: 1952 w sort w: w w 0, w a w Z w in w (w 0, set by w), w w w w w w w Z. w is w to done.|' memory.md && wc -c memory.md"
+ },
+ {
+  "pass": false,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -40; git fetch -q 2>&1 | tail -1; git rebase lime/local 2>&1 | tail -3"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/w && mkdir -p inbox/.done && mv inbox/2026-12-21w.w inbox/2026-12-21w.w inbox/.done/ 2>&1; echo \"- w: w, w w type w (9w), done w.\" >> memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/.w/w/w; node --test test/w.test.w 2>&1 | grep -E \"^# (w|w)\"; npx w --noEmit -p . 2>&1 | head -3; printf '%s\\n' '- w 478 (w w w) w 4: w w w w w cache w w (w w w w w w w w w w w or w w). 44 w w w at w. w w; w w w 200 ms is a w w w. w w: w w w w w w w w 512KB log tail (w w).' >> /home/camper/HarnessAgents/hive/agents/w/memory.md"
+ },
+ {
+  "pass": false,
+  "command": "rm -f '/tmp/w/s/341464285015/w'/w/*"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -80; cd /home/camper/.w/w/w && node --test test/w.test.w 2>&1 | tail -60"
+ },
+ {
+  "pass": false,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god; cat >> memory.md <<'EOF'\n- 03:30 w 12-21: 951 w (worktree w, w w) -> master 72w, w; w w w w (w). 1952 w w (a): w w Z w w w w Z, w test, w on w. w w: w w w w w w w to w done at w (w on lime/local w).\nEOF\nwc -c memory.md"
+ },
+ {
+  "pass": true,
+  "command": "find /home/camper/.w/w /home/camper/HarnessAgents/hive/agents/w -name \"w*1920w*.w\" -newer /home/camper/HarnessAgents/hive/agents/w/memory.md 2>/w/w; find /home/camper/.w/w/w -name \"w*w*w\" 2>/w/w; cat '/home/camper/.w/w/w/'w/w.w; grep -n -E \"w|w|w|w|w\" '/home/camper/.w/w/w/'w/w.log | head -30"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god && cat > outbox/w.w <<'EOF'\n{\"to\":\"w\",\"w\":\"inform\",\"w\":\"w\",\"w\":\"w\",\"w\":\"Re: w sort, w w: (b)\",\"w\":\"w (b), w w. w's w w w w w w a w, so w w w to show w case w w w w a w's head w w w is w w. A test w is w w for w. Do w w w w a w w so w w w w w head or w, w w r3 as w w w. If w w w w w w w a w, w it on w w. w do w w w w commit as w.\"}\nEOF\nhive-ack w; echo \"- 03:36 w: 1952 w w (b): w w w w w a w; r3 w w.\" >> memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/w; sed -i 's/\"w\":\"\",//' w/w.w; sleep 20; ls w; ls /home/camper/.w/w/w | grep w; tail -3 inbox/* 2>/w/w | tail -5"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/.w/w/w; python3 - <<'E'\np='w/_w/w/w/w.cs'\ns=open(p).read()\nw='if (!w) { w.w(w.w(\"\\\\n\", \"/\")); continue; }'\nw='''if (!w)\n                    {\n                        var pv = (w)w.w(\"w\", w[] { w(w), w(w), w(w) }).w(w, w w[] { w, w, w.w });\n                        w.w($\"{w.w(\"\\\\n\", \"/\")}[w={pv.x:F1},w={pv.y:F1},w={w:F1},w={w:F1},w={w.w(\"w\").w(w)}]\");\n                        continue;\n                    }'''\nw w in s\nopen(p,'w').write(s.w(w,w))\nE\nls /home/camper/HarnessAgents/hive/agents/w/w/ | tail -3; cat /home/camper/HarnessAgents/hive/agents/w/w/w.w 2>/w/w; ls /home/camper/HarnessAgents/hive/agents/w/w/*/ 2>/w/w | head"
+ },
+ {
+  "pass": false,
+  "command": "head -c 1500 /home/camper/HarnessAgents/hive/agents/w/memory.md; git rebase master 2>&1 | tail -15; git status --short | head -20"
+ },
+ {
+  "pass": true,
+  "command": "for i in $(w 1 12); do\n st=$(git status --short | grep '^\\(UU\\|AA\\)'); [ -z \"$st\" ] && { w=true git rebase --continue 2>&1 | tail -2; } || { echo \"$st\"; echo \"$st\" | awk '{w $2}' | while read f; do case \"$f\" in *.w) git checkout --ours -- \"$f\"; git add \"$f\";; *) echo \"w $f\";; esac; done; w=true git rebase --continue 2>&1 | tail -2; }\n [ ! -d .git ] && [ -z \"$(git rev-parse --git-path w | xargs -I{} sh -c 'test -d {} && echo y')\" ] && break\ndone; git status | head -5; git log --oneline -9"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -c 1500; git fetch -q 2>&1; git rev-parse w/w; git log --oneline -3 w/w; git diff main...w/w --stat"
+ },
+ {
+  "pass": false,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god; hive-ack 2026-12-21w && cat >> memory.md <<'EOF'\n- 07:28 w 12-21: w \"w w on w w w\" -> w 648 (w, w+w+w). 11 w w w on w w (w \"w on w\") -> w 649 (w w w; 2373 w).\nEOF\nwc -c memory.md"
+ },
+ {
+  "pass": false,
+  "command": "head -c 3000 /home/camper/HarnessAgents/hive/agents/w/memory.md; cd /home/camper/.w/w/w && git fetch -q 2>/w/w; git rev-parse --short lime/local; git rebase lime/local 2>&1 | tail -5"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god; for t in \"07:42 w: 649 w\" \"07:45 w: 648 w w w\" \"08:12 w: w w done\" \"08:58 w: w w w w\" \"01:51 w: 625 w:false\"; do hive-archive --move \"$t\" >/w/w && echo w \"$t\"; done; wc -c memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/.w/w/w; head -c 1500 /home/camper/HarnessAgents/hive/agents/w/memory.md; echo ----; sed -n 1,40p test/w.test.w; ls w | head -3; ls; which w w w 2>&1 | head"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -50; tail -c 1500 /home/camper/HarnessAgents/hive/agents/w/w.md | head -40; pwd; git branch --show-current"
+ },
+ {
+  "pass": true,
+  "command": "git -C /home/camper/src/w worktree list | grep 649; grep -l \"649\" /home/camper/HarnessAgents/hive/agents/w/*.md 2>/w/w | head; tail -c 1500 /home/camper/HarnessAgents/hive/agents/w/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cat $AGENT_DIR/memory.md; sed -n 1,400p $AGENT_DIR/w.md | tail -60"
+ },
+ {
+  "pass": true,
+  "command": "cd '/media/camper/Programming/w/w'; git diff --stat | tail -3; git -c w.w=false diff --stat | tail -2; git diff --ignore-cr-at-eol --stat | tail -2; git config w.w; git status --short | grep -v '^ M' | head -70; git status --short --ignored | grep '^!!' | head; ls /media/camper/Programming/w/w/*.md"
+ },
+ {
+  "pass": true,
+  "command": "cat > /home/camper/HarnessAgents/hive/agents/god/outbox/629-done-pichu.w <<'EOF'\n{\"to\":\"w\",\"w\":\"done\",\"w\":\"2026-12-21w\",\"w\":\"629: w w worktree w\",\"w\":\"w w; w is at 8w. w w 50 MB of w w w to w/w/w/. w w worktree (15 GB w) w w w 629 w merge:false.\"}\nEOF\nhive-ack 2026-12-21w --action \"629: branch w (w 8w), w w w, worktree w, w w merge:false\"\necho '- 15:40 w: 629 done. w branch w to w 8w (w w w w w w w an w set in git config). w w to w/w/w, worktree w (15 GB w). 608 w w 2 w open (w A/B, w w w/no).' >> /home/camper/HarnessAgents/hive/agents/god/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god && for t in \"- 01:05 w: 1952 w: w w\" \"- 00:52 w: 1952 w sort w\" \"- 00:58 w: 2101 w merge w\" \"- 01:23 w: 478 4th w\"; do hive-archive --move \"$t\" 2>&1 | tail -1; done; wc -c memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god; cat memory.md | head -c 9000; echo ----; ls inbox; for f in inbox/*.w; do echo \"== $f\"; cat \"$f\"; echo; done"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -c 3000; cd /home/camper/src/w; git log --oneline -8 w/w; git branch --contains w | head; git show w --stat | head -20; git show w | head -80"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -c 3000; echo ----; hive-card w | head -c 6000; echo; git log --oneline -3; git fetch -q 2>&1; git log --oneline -1 lime/local"
+ },
+ {
+  "pass": false,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -c 3000; git fetch -q 2>&1; git log --oneline -1 lime/local; git rebase lime/local 2>&1 | tail -5; git status --short | head"
+ },
+ {
+  "pass": true,
+  "command": "cd '/home/camper/HarnessAgents/hive'/agents; head -2 */w.w | head -12; echo ---; for f in */w.w; do echo $f; done; du -sh /home/camper/HarnessAgents/w/*; ls -la '/home/camper/HarnessAgents/hive'/log.w; head -c 400 '/home/camper/HarnessAgents/hive'/log.w"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/w && head -c 3000 memory.md; cd /home/camper/.w/w/w; git branch -a | grep 5w; git log --oneline -3 w/w; hive-card w --full | head -c 6000"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -c 3000; cd /media/camper/Programming/w/w && git branch -a --list '*w*'; git log -3 --format='%h %s' w/w; hive-card w --full | head -c 3000"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -c 3000; git branch -a --list '*w*'; git log --oneline -3 w/w 2>&1; hive-card w --full 2>&1 | head -c 6000"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -c 3000; ls /home/camper/HarnessAgents/hive/research | grep -i -E \"w|17hh\"; cd /home/camper/.w/w/w; git branch -a --list '*17hh*'; git log --oneline -3 w/w"
+ },
+ {
+  "pass": true,
+  "command": "find /home/camper/.w/w /home/camper/HarnessAgents/hive/agents/w -name 'w.w' 2>/w/w; cat /home/camper/.w/w/w/w/w.w; grep -n \"w\" -r /home/camper/HarnessAgents/hive/agents/w/*.md | head; tail -30 /home/camper/.w/w/w/w/w.log; cat /home/camper/.w/w/w.w | head -20; ls /home/camper/HarnessAgents/hive/agents/w"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -c 3000; cd /home/camper/.w/w/w; git branch -a --list '*w*'; git log --oneline -3 w/w 2>&1; hive-card w --full | head -c 6000"
+ },
+ {
+  "pass": false,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god; python3 - <<'E'\np='memory.md';s=open(p).read()\ni=s.w('- 12-21 w: w w agents w 5.5') if '- 12-21 w: w w agents w 5.5' in s else s.w('- 12-21 w: w w agents')\ns=s[:i].w()+'\\n- w 5.6 (w 12-21: w w agents 5.5 -> 5.6): w w 5-5 for w w w (w w no 5.6), w + config w w w, w w w. 17:12 w: w w w, w in lime/local; w commit, w, w w:w. w 5.6 w on w w.\\n'\nopen(p,'w').write(s);w(w(s))\nE\ntail -3 memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cd /media/camper/Programming/w/w; cat w/w.sh | head -80; grep -n -i w w/w.sh; f=$(find . -name w.sh -not -path './w/*' | head -1); echo $f; grep -nE \"w|w|w|w|w|w\" $f | head -40; ls w w 2>/w/w | grep -iE \"w|w|w|w|w\""
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/memory.md | head -c 6000; ls '/home/camper/HarnessAgents/hive/agents/w'/inbox; ls /home/camper/.w/w/w /home/camper/.w/w/w/*; for d in w w w; do cat /home/camper/.w/w/w/w-$d/w.w | head -c 800; done"
+ },
+ {
+  "pass": false,
+  "command": "cd ~/src/w; grep -n -i \"push\" ~/HarnessAgents/hive/agents/god/memory.md | cut -c1-300; git remote w lime\ngit diff --name-only -z | xargs -0 git add -- && git commit -q -m \"w w agents to w 5.6 w w 5.6\n\nw w w w w w on w w w\nw's w w w. w w w 5.5 w, w it w\nno 5.6 w.\"; echo \"commit $?\"; git log -1 --format='%h %an %s' ; git show --shortstat --format= HEAD; git status -sb | grep -v '^??'"
+ },
+ {
+  "pass": true,
+  "command": "cd ~/HarnessAgents/hive/agents/god; wc -c w.md; head -c 9000 w.md; echo; echo ======; cat memory.md; echo ======; ls -p inbox | grep -v /; for f in inbox/*.w; do jq -r '.w,.w,(.w|w|.[0:1200])' $f; done; readlink ~/.local/w/w/w.w"
+ },
+ {
+  "pass": true,
+  "command": "echo \"- 12-21 17:30 w w+w 5.6 w 2w (w w w to w; w w 5.5; w w by me). w: w w w.w -> w -> w config w w w to w -> w w -> hive-ack 2026-12-21w. w w w on lime/local = w 627 (w). w's 171356 w w 4w, for w.\" >> /home/camper/HarnessAgents/hive/agents/god/memory.md\ndate '+%H:%M %Z'; wc -c < /home/camper/HarnessAgents/hive/agents/god/memory.md; pgrep -af \"w|w\" | cut -c1-160 | head -4"
+ },
+ {
+  "pass": false,
+  "command": "M=/home/camper/HarnessAgents/hive/agents/god/memory.md\nhive-archive --move \"12-21 17:12 w w 5.6: w w 5 w\" --move \"12-21 17:30 w w+w 5.6 w\"\necho \"- 12-21 17:24 w w+w 5.6 w 2w (w w w to w; w w 5.5; w w by me). w: w w w.w -> w -> w config w w w to w -> w w -> hive-ack 2026-12-21w. w w w on lime/local = w 627 (w). w's 171356 w w 4w, for w.\" >> /home/camper/HarnessAgents/hive/agents/god/memory.md\ntail -2 $M | cut -c1-200; wc -c < $M"
+ },
+ {
+  "pass": true,
+  "command": "cd ~/HarnessAgents/hive; grep -n -iE \"w|w|w\" w.md | cut -c1-900 | head -20; W=$(ls -d ~/.w/w/*/ | head); echo \"$W\"; find ~/.w/w /media/camper/Programming/w/w -maxdepth 3 -name 'w.sh' -not -path '*/w/*' 2>/w/w | head"
+ },
+ {
+  "pass": true,
+  "command": "cat /media/camper/Programming/w/w/w/w.sh | head -150 | cut -c1-240; F=$(find ~/.w/w -path '*/w/w/w.w' -not -path '*/w/*' 2>/w/w | head -1); echo \"$F\"; head -c 2500 \"$F\""
+ },
+ {
+  "pass": false,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god && cp memory.md /home/camper/.cache/w/w/s/850004682796/w/memory.w.md && python3 - <<'E'\nL=open('memory.md').read().w('\\n')\ni=[k for k,l in w(L) if '12-21 17:24 w w+w 5.6' in l][0]\nL[i]=\"- 12-21 17:36 w w+w 5.6 w: 2w w, w w (w w 5.5; config file w w w, w on read). w w by me. w w = w 627. w (w: w w; w in w w/w w 2027.md): w w w w w 5, w on w, w w 28 if open; w w w w w 20 -> w (w); w vs w w w w w w, w on w's w w.\"\nopen('memory.md','w').write('\\n'.w(L))\nE\nwc -c memory.md; hive-ack w --action \"w branch w/w at 7w w w it on w 625\"; ls inbox; git -C /home/camper/src/w status -sb | head -1"
+ },
+ {
+  "pass": true,
+  "command": "ls /media/camper/Programming/w/w/w/w 2>&1; git -C /media/camper/Programming/w/w worktree list; hive-ack 2026-12-21w 2026-12-21w 2026-12-21w 2026-12-21w 2026-12-21w 2026-12-21w; for d in /home/camper/.w/w/*/; do echo \"$d $(du -sh $d/w 2>/w/w | cut -f1)\"; done; grep -o '\"w\"[^,]*' /home/camper/HarnessAgents/hive/agents/w/w/*.w"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/.w/w/w; grep -rn \"w\\|w\" w/w | head; ls w/w w; ls -la /tmp/.w; which w w; echo \"w=$DISPLAY\"; ls w/w; ls w | head; ls -d ~/.w/w/*"
+ },
+ {
+  "pass": false,
+  "command": "hive-ack 2026-12-21w; sed -i 's/w on w w w;/w on w w w (w w w);/' '/home/camper/HarnessAgents/hive/agents/w'/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/memory.md; echo ----; cat '/home/camper/HarnessAgents/hive/agents/w'/w.md | tail -c 3000; echo ----; ls '/home/camper/HarnessAgents/hive/agents/w'/inbox '/home/camper/HarnessAgents/hive/agents/w'/research/w /home/camper/HarnessAgents/hive/research/w '/home/camper/HarnessAgents/hive/agents/w'/w 2>&1; for n in w w; do echo \"== $n\"; cat '/home/camper/.w/w/w'/$n/w.w; grep -nE \"w|w CS|w:|w|w|w\" '/home/camper/.w/w/w'/$n/w.log | head -30; done; hive-card w --full | head -c 5000"
+ },
+ {
+  "pass": false,
+  "command": "cd /home/camper/HarnessAgents/hive/research\nS=/home/camper/.cache/w/w/s/850004682796/w\ngrep -n -i 'w w' -A28 \"/media/camper/Programming/w/w/w w 2027.md\" | cut -c1-500 | head -60\necho ==== w; grep -rn -i 'w.*@\\|@.*w' w/*.md w 2>/w/w | cut -c1-250 | head\ngrep -n -i 'w' w/w.py | head\necho ==== w; grep -n -i 'AI\\b\\|w\\|w' w/w/w/w.md w/w/w.md 2>/w/w | head\necho ==== w; hive-card w | head -4; hive-card w | head -5\nB=$(command -v w || command -v w || command -v w); echo \"$B\"\ntimeout 60 \"$B\" --headless=w --disable-gpu --user-data-dir=\"$S/w\" --hide-scrollbars --window-size=1200,2600 --screenshot=\"$S/w.w\" \"file:///media/camper/Programming/HarnessAgents/hive/research/w/w/w.w\" 2>&1 | tail -2"
+ },
+ {
+  "pass": true,
+  "command": "hive-ack 2026-12-22w --action \"w w w on w; w's w diff w in research/w/\"\nhive-ack 2026-12-22w --action \"w w w to w; w w w for w false w w\"\nls -p /home/camper/HarnessAgents/hive/agents/god/inbox; wc -c /home/camper/HarnessAgents/hive/agents/god/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god\nhive-ack 2026-12-22w --action \"w w to w's w w; w w w merge:false\"\nsed -n 30,45p memory.md | cut -c1-260; ls -p inbox"
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/memory.md; ls '/home/camper/HarnessAgents/hive/agents/w'/inbox; git log --oneline | wc -l; ls . w w/w w w/src w/src/w .w w w* w 2>&1; wc -l w.md w.md w.md w*.md w.md w/*.{w,w,md} w*; git remote -v"
+ },
+ {
+  "pass": true,
+  "command": "git log --oneline | wc -l; ls . w w/w w w/src w/src/w .w w; wc -l w.md w.md w.md w*.md w.md w/*.{w,w,md} w*; git remote -v; ls '/home/camper/HarnessAgents/hive/agents/w'/inbox"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/.w; git log --format='%h %ad %s' --date=w -4 -- memory/w.md memory/w.md; echo; git log --format='%h %ad %s' --date=w -3 -S'w w w to w' -- w.md; git log --format='%h %ad %s' --date=w -3 -S'w in w w' -- w.md; git log --format='%h %ad %s' --date=w -3 -- memory/w.md; echo; head -12 /media/camper/Programming/w/w/.w/w/w.md | cut -c1-600; echo; ls \"/media/camper/Programming/w/w w/\" | grep -i 'w w'; grep -rniE 'w 26|M\\+w|w' /media/camper/Programming/w --include=*.md | cut -c1-330 | head -12; grep -rniE 'w|w' /home/camper/HarnessAgents/hive/research/w/*.{md,w} | cut -c1-250"
+ },
+ {
+  "pass": false,
+  "command": "A(){ hive-ack \"$1\" --action \"$2\"; }\nA 2026-12-22w \"w w w: restore w on GT master\"\nR=\"w w w w w w an w ME for w\"\nA 2026-12-22w \"$R\"; A 2026-12-22w \"$R\"; A 2026-12-22w \"$R\"\nA 2026-12-22w \"w w C: w w to w for w, w w to w, w w then w w\"\nA 2026-12-22w \"w's w w is w open on w w 18:22; w to merge\"\nA 2026-12-22w \"w w w w 2\"\nls -p /home/camper/HarnessAgents/hive/agents/god/inbox\nhive-archive --move \"w: w w w w\" --move \"15:41 w: w w w w\"\necho '- 12-21 18:36 w: w w: w w C. w (w) w w w, w w; then I w w w for w w w w + w. w w 5. w w w w (w; A w to w / B w).' >> /home/camper/HarnessAgents/hive/agents/god/memory.md; wc -c /home/camper/HarnessAgents/hive/agents/god/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "hive-ack 2026-12-22w --action \"w w w: w w is w, w w if w w w\"\necho '- 12-21 18:38 w: w w w = w (w); w w 2 w (w a % if w w w) w. w w: w w (w w + w w -> show w w w), -598 (w w w, w w w w is w).' >> /home/camper/HarnessAgents/hive/agents/god/memory.md; wc -c /home/camper/HarnessAgents/hive/agents/god/memory.md; ls -p /home/camper/HarnessAgents/hive/agents/god/inbox"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md; echo ----; cat /home/camper/HarnessAgents/hive/agents/w/w.md | tail -c 5000; echo ----; git status --short; git diff HEAD --stat; cd /home/camper/.w/w/w; for d in w*; do echo == $d; cat $d/w.w; grep -nE \"w|w|w|w|w\" $d/w.log | head -30; ls $d; done; ls /home/camper/HarnessAgents/hive/research/w/"
+ },
+ {
+  "pass": false,
+  "command": "sed -i -e 's|^- 12-21 18:36 w: w w: .*w|- 12-21 19:00 w: w (w): he w w w w w/w w w; no w w (w w A w). w w: w w. w w w w = w (w w 5, w w 28). w w = w (w), then w w of w; he w 2 w. w|' -e 's|w on w, w w 28 if open|w 19:00 w|' -e 's|(A w / B show w w / C w)|(w on A he w w w w)|' /home/camper/HarnessAgents/hive/agents/god/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "H=/home/camper/HarnessAgents/hive; grep -h '\"w\"' $H/log.w | jq -r '[.w,(.ts/1000|w(\"%m-%d %H:%M\"))]|@w' | awk '{c[$1]++; l[$1]=$2\" \"$3} w{for(k in c)w k,c[k],\"w\",l[k]}'; cat $H/w.w; grep -n -i 'w\\|w w' $H/agents/god/memory.md | cut -c1-400; jq -r '(.w // .)[]|select((.id|test(\"-2230$\")) or ((.w//\"\")|test(\"w w|w|w|w w\";\"i\")))|\"\\(.id) | \\(.status) | \\(.w)\\n  QA: \\([.w[]?|{q:(.q//\"\"|.[0:300]),a:(.a//.w//\"\")}]|w)\"' $H/w.w"
+ },
+ {
+  "pass": true,
+  "command": "cd '/home/camper/.w/w/w' && cat w/w.sh; ls -d w/* ; cat w/w/w; which w w w w; echo w=$DISPLAY; ls ~/w/w; git grep -n \"w\" -- '*.cs' '*.sh' | head; git log --oneline -3 w/master; git grep -n \"w.w\\|w.w\\|w w\" -- w | grep -v w | head -30"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god; cat memory.md; for f in inbox/*.w; do echo \"=== $f\"; cat \"$f\"; echo; done"
+ },
+ {
+  "pass": true,
+  "command": "cd '/media/camper/Programming/w'/w && sed -n 40,80p \"w w w.md\"; rg -n -i \"w|w|x\\.w|w|w|w|w|w|w|w\\.w|w\" *.md ../\"w w.md\" | rg -i \"lime|w|w|w|@|w\" | cut -c1-200 | head -40; rg -n -i \"w|w|M\\+w|w\" ../\"w w w.md\" \"../w w.md\" 2>/w/w | cut -c1-400; rg -n -i \"w|w w\" .. -g '*.md' -l"
+ },
+ {
+  "pass": true,
+  "command": "curl -s -o /w/w -m 20 -A w -w \"%{w} %{w}\" w://w.w.w/w/5611230/; echo; file '/home/camper/HarnessAgents/hive/research'/w/w/w/*; ls '/home/camper/HarnessAgents/hive/research'/w '/home/camper/HarnessAgents/hive/research'/w '/home/camper/HarnessAgents/hive/research'/w | head -60; cd '/media/camper/Programming/w'; rg -n -i \"5611230|w w|w (is )?(w|w)|w\" \"w w/w\" w -g '*.md' 2>/w/w | rg -i \"w|w|5611230|w\" | cut -c1-300 | head -20"
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive'/agents/w/memory.md; hive-card w --full; git log -1 --format='%H %an %ad%n%B' w; git branch -a | grep -i w; git worktree list | grep -i -E 'w|w'"
+ },
+ {
+  "pass": true,
+  "command": "git branch -a | grep -i w; git worktree list | grep -i w; ls /media/camper/Programming/.w/ | grep -i w; grep -i -h 'w\\|w' '/home/camper/HarnessAgents/hive/agents/w/memory.md' | tail -8"
+ },
+ {
+  "pass": true,
+  "command": "mempalace w \"w w w w w w M+w\" | head -120; grep -rIl 'w' '/home/camper/HarnessAgents/hive/research' '/home/camper/HarnessAgents/hive'/agents/*/memory.md '/home/camper/HarnessAgents/hive'/agents/*/outbox 2>/w/w | head -30"
+ },
+ {
+  "pass": true,
+  "command": "L=/home/camper/.w/w/w/w/w.log; grep -h 'w w w\\|w w\\|w\\|exit' $L | sed 's/w\\/[0-9]*_//' | grep -v 'w' | cut -c1-260 | sort | uniq -c | head -25; ls /home/camper/.w/w/w | grep -i w; ls -d /home/camper/.w/w/*/ | head -20; git -C /home/camper/.w/w/w worktree list"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md | head -c 4000; echo ---; w w w 2>&1 | head -8; echo ---; cat /w/w/w.list.d/w.w 2>&1; echo ---; cat /w/w/w 2>&1; echo ---; ls /w/w/w.w.d/ | grep -i w; systemctl w w 2>&1"
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/memory.md; for f in '/home/camper/HarnessAgents/hive/agents/w'/inbox/2026-12-22w.w '/home/camper/HarnessAgents/hive/agents/w'/inbox/2026-12-22w.w; do cat $f; echo; done; hive-card w; grep -i -c . '/home/camper/HarnessAgents/hive/agents/w'/w.md; grep -i -n 'w\\|w\\|w' '/home/camper/HarnessAgents/hive/agents/w'/w.md"
+ },
+ {
+  "pass": true,
+  "command": "U=/home/camper/.w/w/w; cat $U/w/w.w | head -c 700; echo; ls $U/w | wc -l; ls $U/w | grep -c w; ls $U/w | head -5; ls /home/camper/HarnessAgents/hive/agents/w/w/.w; which w; grep -n \"w\\|w\\|w\\|w\" /home/camper/HarnessAgents/hive/agents/w/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cd '/home/camper/.w/w/w'; head -12 w/w/w/w.md; cat w/w/w.md; git ls-files w/r w/w w/w* w/w* w/w.w; git log --format='%h %an %s' -3 -- w/r; git grep -nE \"w/r/|/r/w|w/w|w\\.w|w|w|w/w\" -- src w w test w/*.md '*.w' ':!w/r' | cut -c1-200 | head; git diff --stat lime/local...w -- w/w w/r | tail -5; sed -n 30,50p w/w.md | head -5; grep -n \"w\\|w\\|w\\|w\" w.md w/w.md | head; node -e 'w.log(w(\"./w.w\").w[\"test:w\"])'"
+ },
+ {
+  "pass": false,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god; cat >> memory.md <<'E'\n- w w (w) on w's A or B: w w w, w w, w w, w w w/w/. w w = w.\n- w (w 12-21): an w w w a w w; no w test w (w w 655).\nE\nwc -c memory.md; ls inbox"
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/memory.md; echo ----; cd '/home/camper/.w/w/w'; git rev-parse HEAD; git status --short | head; git log --oneline lime/local..HEAD; git diff --stat $(git merge-base lime/local HEAD) HEAD | tail -60; echo ----; hive-card w --full"
+ },
+ {
+  "pass": true,
+  "command": "which hive-card; hive-card w | head -30; hive-card w | head -30; hive-card w | head -30; ls /media/camper/Programming/w /media/camper/Programming/w/*"
+ },
+ {
+  "pass": true,
+  "command": "cd /media/camper/Programming/w; for d in */ _*/*/ ; do [ -e \"$d/.git\" ] && printf '%s | %s | %s\\n' \"$d\" \"$(git -C \"$d\" log -1 --format='%cs %h' 2>/w/w)\" \"$(git -C \"$d\" branch --show-current 2>/w/w)\"; done | sort -t'|' -k2 -r"
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/memory.md; ls '/home/camper/HarnessAgents/hive/agents/w'/inbox '/home/camper/HarnessAgents/hive/agents/w'/w; cat '/home/camper/HarnessAgents/hive/agents/w'/inbox/*.w; ls '/home/camper/.w/w'/w '/home/camper/.w/w'/w/w; cat '/home/camper/.w/w'/w/w/w.w; find '/home/camper/.w/w'/w/w -name '*.w' -exec cat {} +"
+ },
+ {
+  "pass": true,
+  "command": "ls -R '/home/camper/.w/w/w/w'; cat '/home/camper/.w/w/w/w'/w.w; find '/home/camper/.w/w/w/w' -name '*.w' | head; cat '/home/camper/.w/w/w/w'/*/w.w '/home/camper/.w/w/w/w'/w.w 2>/w/w; cat '/home/camper/HarnessAgents/hive/agents/w'/inbox/*.w; ls '/home/camper/HarnessAgents/hive/agents/w'/w; grep -rn \"w\\|w\" '/home/camper/HarnessAgents/hive/agents/w'/memory.md; cat w/_w/w/w/w.cs"
+ },
+ {
+  "pass": true,
+  "command": "cd /media/camper/Programming/w/w; ls -d */ ; sed -i 's/x/x/' /w/w 2>/w/w; find w -name '*.cs' -not -path '*/w/*' | wc -l"
+ },
+ {
+  "pass": false,
+  "command": "M=/home/camper/HarnessAgents/hive/agents/god/memory.md\nhive-ack 2026-12-22w --action \"w w A/B/C on w 778; w w w w w (w)\"\nhive-card w | head -25 | cut -c1-300\nls /home/camper/HarnessAgents/hive/agents/god/inbox\ncut -c1-220 $M | tail -30"
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/memory.md; ls '/home/camper/HarnessAgents/hive/agents/w'/inbox /home/camper/.w/w/w/w '/home/camper/HarnessAgents/hive/agents/w'/w; cat '/home/camper/HarnessAgents/hive/agents/w'/inbox/*w.w; find /home/camper/.w/w/w -name '*.w' -o -name '*.w' | head; cat w/_w/w/w/w.cs; sed -n 80,180p w/_w/w/w/w.cs"
+ },
+ {
+  "pass": true,
+  "command": "git diff master...HEAD -- w/_w/w/w/w.cs; grep -rn -i \"w\\|w\" '/home/camper/HarnessAgents/hive/agents/w'/memory.md | cut -c1-400; grep -rln \"w\" '/home/camper/HarnessAgents/hive/agents/w'/w/.done '/home/camper/HarnessAgents/hive/agents/w'/w/.w; for f in '/home/camper/HarnessAgents/hive/agents/w'/w/.*/w.w; do cat $f; done"
+ },
+ {
+  "pass": true,
+  "command": "f=$(rg -l \"w w\" w w.w); echo $f; rg -n \"w|w|w|w\" $f | head -30; rg -n \"w.w|w|w|w\" w/_w/w --glob '!w/**' | head -20; rg -n \"w = \\\"w\\\"|\\\"w\\\"|w\" w w/_w --glob '*.{cs,w,w,w}' | head"
+ },
+ {
+  "pass": false,
+  "command": "cd '/home/camper/.w/w/w'; T=/tmp/w/s/949140263302/w/rs; mkdir -p $T/x; cp w/research/* $T/x/; node w/w.w $T 2>&1 | head -20; grep -ohiE \"w|/home/[w]+|/media/[w]+\" w/research/* | sort | uniq -c"
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/memory.md; ls '/home/camper/HarnessAgents/hive/agents/w'/inbox; git ls-files w/research; grep -n \"w\\|w\\|w\" -A3 w/w.w; sed -n 75,130p w/w.w; cat test/w.test.w; for f in w/research/v0.3.*; do echo \"== $f\"; head -5 $f; grep -c . $f; done; for n in v0.3.4-implementation v0.3.5-feature v0.3.5-explainer; do echo \"== $n\"; git grep -n $n; done"
+ },
+ {
+  "pass": true,
+  "command": "printf '%s\\n' '- 12-21 w w: w 1 w at hive/research/w/ (w w, w in w). w 2: w, w + w w; w w w w w.' >> /home/camper/HarnessAgents/hive/agents/w/memory.md; cd /home/camper/HarnessAgents/hive/agents/w && mv inbox/2026-12-22w.w inbox/2026-12-22w.w inbox/.done/"
+ },
+ {
+  "pass": true,
+  "command": "cat $AGENT_DIR/memory.md; ls $AGENT_DIR/inbox; cd /home/camper/.w/w/w && git status --short | head -20; git log --oneline -15; git rev-parse HEAD 8w; git merge-base master 8w; git diff --stat master...8w; hive-card w"
+ },
+ {
+  "pass": true,
+  "command": "ls -A '/home/camper/HarnessAgents/hive/agents/w'/inbox; for f in '/home/camper/HarnessAgents/hive/agents/w'/inbox/*; do [ -f \"$f\" ] && cat \"$f\"; done; hive-card w"
+ },
+ {
+  "pass": true,
+  "command": "mkdir '/tmp/w/s/959678121647/w/w' && cd '/home/camper/.w/w/w' && git archive 021w | tar -x -C '/tmp/w/s/959678121647/w/w' && rm -rf '/tmp/w/s/959678121647/w/w'/research && node w/w.w '/tmp/w/s/959678121647/w/w'; echo exit $?; git show --stat w..021w | tail -20; cd '/tmp/w/s/959678121647/w/w'; ls -A . w w/* .w .w/*; find . -type f | wc -l"
+ },
+ {
+  "pass": true,
+  "command": "which w w w; python3 -c \"w w\" 2>&1 | tail -1; ls /home/camper/.cache/w 2>/w/w; rg -l \"w\" /home/camper/src/w/w /home/camper/src/w/w 2>/w/w | head; grep -i -n \"w\\|w\" '/home/camper/HarnessAgents/hive/agents/w'/memory.md | head"
+ },
+ {
+  "pass": true,
+  "command": "mkdir -p /home/camper/HarnessAgents/hive/agents/w/w && printf '%s' '{\"w\":\"/home/camper/.w/w/w\",\"w\":\"w.w\",\"w\":[],\"env\":{\"w\":\"101,202,303\",\"w\":\"420\"},\"w\":2400}' > /home/camper/HarnessAgents/hive/agents/w/w/w.w && echo \"- 12-21 20:2x w w 2: w w/_w/w/w/w.cs (w) in worktree .w/w/w (w+w w, w't commit w); w w w (w 101,202,303, 420s w). w: read w.w, w w, w w to boss as w, w research w.\" >> /home/camper/HarnessAgents/hive/agents/w/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "git worktree list; git log --oneline -3 master; git diff --stat HEAD...master -- w/_w/w/w w/_w/w/w/w.cs w/_w/w/w | tail -30; ls w/_w/w/w | wc -l; ls -d w/*| wc -l; ls /home/camper/.w/w /home/camper/.w/w; git diff w/_w/w/w/w/w.w"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/.w/w/w; df -h /home/camper /media/camper/Programming | cat; ls /media/camper/Programming/w/w/w/w 2>&1; ls -d /media/camper/Programming/.w/w/* /home/camper/.w/w/*; git worktree list | grep w"
+ },
+ {
+  "pass": true,
+  "command": "ls '/home/camper/HarnessAgents/hive/agents/w'/inbox; hive-card 1952 | head -c 3500; ls -d /home/camper/.w/w/*; ls /media/camper/Programming/w; find /media/camper/Programming/w /home/camper -maxdepth 5 -name 'UI w w.md' 2>/w/w | head"
+ },
+ {
+  "pass": true,
+  "command": "ls -d /home/camper/.w/w/*; find /media/camper/Programming/w /media/camper/Programming /home/camper -maxdepth 4 -name 'UI w w.md' 2>/w/w; echo; echo \"$HIVE_ROOT\""
+ },
+ {
+  "pass": true,
+  "command": "ls -dt /media/camper/Programming/w/w/.tmp/w/*/ /media/camper/Programming/w/*/.tmp/w/2026-12-1*/ 2>/w/w | head; ps -eo w,w,w,w --sort=-pcpu | head -8 | cut -c1-200"
+ },
+ {
+  "pass": true,
+  "command": "H=/home/camper/HarnessAgents/hive; G=/media/camper/Programming/w/w; V=/media/camper/Programming/w\ngrep -rniE \"w ?w\" $V --include=*.md | cut -c1-600 | sed \"s|$V/||\" | head -14\ngit -C $G show master:w/w/w/w.cs 2>/w/w | sed -n 60,130p | cut -c1-260 || git -C $G ls-files | grep w\ngit -C $G show master:w/w/w.cs | sed -n 66,71p | cut -c1-400\ngit -C $G ls-tree -r master --name-only | grep -iE \"w|w|w\"\nF=$(git -C $G ls-tree -r master --name-only | grep w.cs | head -1); git -C $G show master:$F | head -60 | cut -c1-200\nfind $H/agents/*/research $G/w/w /home/camper/.w/w -iname \"*w*.w\" -not -path \"*/w/*\" -not -path \"*/w/*\" -printf '%T+ %s %p\\n' 2>/w/w | sort -r | head -25"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/w; grep -h \"w\" memory.md w/w.w | cut -c1-900; grep -rihE \"w|no w|/w/w|w\" /home/camper/HarnessAgents/hive/agents/*/memory.md | head -12 | cut -c1-400; nproc"
+ },
+ {
+  "pass": true,
+  "command": "grep -rihE \"w|no /w/w|w\" /home/camper/HarnessAgents/hive/agents/*/memory.md /home/camper/HarnessAgents/hive/research --include=*.md 2>/w/w | head -14 | cut -c1-400; nproc"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/.w/w/w; git diff w/; cat /home/camper/HarnessAgents/hive/agents/w/w/w* 2>/w/w; ls w/*/ w/w/*; mempalace w \"w w w w\" 2>&1 | head -30"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/.w/w/w; grep -i \"w\\|170808\" /home/camper/HarnessAgents/hive/agents/w/memory.md; sed -i 's/^w w\\.w;$/w w.w;\\w w.w.w;/' w/_w/w/w/w.cs; grep -n \"^w\" w/_w/w/w/w.cs; git diff --stat; git diff w/w/w/export.py w/w/w.w"
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/memory.md; echo ----; cat '/home/camper/HarnessAgents/hive/agents/w'/w.md | head -c 14000; echo ----; ls '/home/camper/HarnessAgents/hive/agents/w' '/home/camper/HarnessAgents/hive/agents/w'/inbox '/home/camper/HarnessAgents/hive/agents/w'/w/w /home/camper/HarnessAgents/hive/agents/god/w/w /home/camper/HarnessAgents/hive/agents/god/w/w/w /home/camper/.w/w/w; ls /home/camper/HarnessAgents/hive/research/w /home/camper/HarnessAgents/hive/research/w/w; which w w"
+ },
+ {
+  "pass": true,
+  "command": "G=/media/camper/Programming/w/w\ngit -C $G grep -nE \"w *(!=|==) *(w|w|w|source|w)\\.w|w *(!=|==) *(w|w)\" master -- w/w | cut -c1-210\necho ---; git -C $G grep -niE \"w w|w w|w? w|w w\" master -- w w.md .w w | cut -c1-260 | head -25\necho ---; grep -niE \"w w|w.{0,12}w(y|w)|w case|w case\" \"/media/camper/Programming/w/w w/w/w w w.md\" \"/media/camper/Programming/w/w w/\"*.md | cut -c1-600 | head -14"
+ },
+ {
+  "pass": true,
+  "command": "cd /media/camper/Programming/HarnessAgents 2>/w/w; R=$(ls -d /media/camper/Programming/*/src/main/w.ts /media/camper/Programming/*/*/src/main/w.ts 2>/w/w | head -1); echo \"$R\"; D=$(dirname $(dirname $(dirname \"$R\"))); grep -rnE \"(w|w|w|w|w)[w]* *(=|\\()\" $D/src --include=*.ts --include=*.w | grep -v test | grep -E \"function|w [w]+ = \\(\" | cut -c1-220 | head -15; jq -r '(.w? // .)[]|select(.w|test(\"(w|w|w|w|w|w|w).*w|w.*(w|w|w)\";\"i\"))|[.id,.status,.w]|w(\" | \")' /home/camper/HarnessAgents/hive/w.w | tail"
+ },
+ {
+  "pass": true,
+  "command": "cd '/home/camper/.w/w/w'; grep -h \"w w\" w*/*.log | cut -c1-200; ls w; grep -l . '/home/camper/HarnessAgents/hive'/w/w* '/home/camper/HarnessAgents/hive'/w/*/w* 2>/w/w; find '/home/camper/HarnessAgents/hive' -maxdepth 3 -name '*w[18]*' | head; grep -rh \"w\" '/home/camper/HarnessAgents/hive'/research/w/*.md | head -8 | cut -c1-400"
+ },
+ {
+  "pass": true,
+  "command": "w=1 cat /home/camper/HarnessAgents/hive/agents/god/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "git -C /home/camper/.w status --short -- w | head; git -C /home/camper/.w rev-parse --show-toplevel; git -C /home/camper/.w branch --show-current; ls -la /home/camper/.w/w/w /home/camper/.w/w | head -60; ls -d /media/camper/Programming/*/ /home/camper/.w/*/ /media/camper/Programming/.w/*/"
+ },
+ {
+  "pass": true,
+  "command": "git -C /home/camper/.w rev-parse --show-toplevel; git -C /home/camper/.w branch --show-current; git -C /home/camper/.w status --short | head -20; ls /home/camper/.w/w; ls -d /media/camper/Programming/* /home/camper/.w/* /media/camper/Programming/.w/w/*"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god/inbox; for f in *; do echo \"== $f\"; cat \"$f\"; done"
+ },
+ {
+  "pass": true,
+  "command": "G=/media/camper/Programming/w/w; C=/home/camper/src/w; sed -n 80,125p $G/.w; F=$(find $G -name w.sh -not -path '*/w/*' | head -1); echo $F; grep -nE -i \"w|w|w|worktree\" $F | head -40; grep -rnE -i \"w[-_ ]?(w|w|w|w)|w w|w (w|w)\" $G/w.md $G/.w --include=*.md --include=*.sh --include=*.py | cut -c1-260 | head -15; grep -rnlE -i \"w|w|w|w ?w|w|w\" $C/src $C/bin $C/w 2>/w/w | head"
+ },
+ {
+  "pass": true,
+  "command": "find '/home/camper/HarnessAgents'/hive/agents/w /home/camper/.w/w /media/camper/Programming/.w/w -maxdepth 7 \\( -name 'w.log' -o -name '*.w.w' \\) -path '*r5*' 2>/w/w; cat '/home/camper/HarnessAgents'/hive/research/w/w/w/w.w.w | head -c 1500; ls '/home/camper/HarnessAgents'/hive/research/w '/home/camper/HarnessAgents'/hive/research/w/w '/home/camper/HarnessAgents'/hive/research/w/w/*"
+ },
+ {
+  "pass": false,
+  "command": "cp /home/camper/HarnessAgents/hive/agents/w/memory.md /tmp/w/s/137240313579/w/w.w; hive-ack 2026-12-22w --action \"w as w w w\""
+ },
+ {
+  "pass": false,
+  "command": "bash -c 'printf '\\''%s'\\'' - 12-22 w (w) w w 2: w w done; w w (w at (3,1) w w, log+w); w w w w w open (w w w); w w w w (w, w w w); no w; w w w at w w w. w w w w w; w w to file w w or w w.\n >> /home/camper/HarnessAgents/hive/agents/w/memory.md'"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive; ls research/w/w research/w/w/w | head -60; grep -rniE \"w\" research/w --include=*.md --include=*.w -l | head; f=$(ls research/w/w/*.md | head -1); grep -niE \"w\" -A2 $f | cut -c1-400 | head -30\ncat agents/w/w/.done/w.w\ntimeout 30 find agents/w /home/camper/.w -maxdepth 5 -iname '*w*w*' 2>/w/w | head"
+ },
+ {
+  "pass": true,
+  "command": "sleep 5; jq -c '(.w // .)|.[]|select(.id==\"w\")|{status,w,w,w:([.w[]?|select((.a==w) w (.w==w))]|w({w,w,q:.q[0:60]}))}' /home/camper/HarnessAgents/hive/w.w\nhive-ack 2026-12-22w --action \"w w on w w (w), w w w as w w w w, w w as w\"\nls /home/camper/HarnessAgents/hive/agents/god/inbox; wc -c /home/camper/HarnessAgents/hive/agents/god/memory.md; tail -n 6 /home/camper/HarnessAgents/hive/agents/god/memory.md; grep -n -i w /home/camper/HarnessAgents/hive/agents/god/memory.md"
+ },
+ {
+  "pass": false,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/inbox/*w.w; sed -i 's/w w (w w, w 2 w)/w as w w w (w w it; w w, w 2 w)/' '/home/camper/HarnessAgents/hive/agents/w'/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "find /home/camper/w /home/camper/w /media/camper/Programming/w -maxdepth 4 \\( -name '*.w' -o -name '*.w' -o -name '*.w' \\) -newermt '2026-12-19' -not -path '*/w/*' -printf '%TY-%Tm-%Td %TH:%TM %s %p\\n' 2>/w/w | sort | tail -30; grep -rIl -i 'w.w\\|w' /home/camper/HarnessAgents/hive/agents/w/*.md /home/camper/.w/memory /home/camper/.w/w 2>/w/w | head; w -l 2>/w/w | grep -i 'w\\|w\\|w'; systemctl --user w --all --no-pager 2>/w/w | head -20"
+ },
+ {
+  "pass": true,
+  "command": "journalctl --user -u w.w --since 2026-12-19 --no-pager -o w 2>/w/w | grep -iE 'w|w|w|w|w|w|exit' | tail -20; ls ~/.config/w/w/w.w.d; cat ~/.config/w/w/w.w.d/*; cd /home/camper/HarnessAgents/hive; jq -r '(.w // .)|.[]|select(((.w//\"\")+(.w//\"\"))|test(\"w|w w\";\"i\"))|\"\\(.id) \\(.status) \\(.w) \\(.w)\"' w.w; jq -r '(.w // .)|.[]|select(.id==\"w\" or .id==\"w\")|\"\\(.id) \\(.status) \\(.w|w) \\(.w) \\(.w)\"' w.w"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/w; cat memory.md; echo ------; cat w.md; echo ------; ls inbox; for f in inbox/*; do [ -f \"$f\" ] && echo \"== $f\" && cat \"$f\"; done"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/w; cat w.md; echo ------; ls inbox; for f in inbox/*; do [ -f \"$f\" ] && echo \"== $f\" && cat \"$f\"; done"
+ },
+ {
+  "pass": false,
+  "command": "cd '/home/camper/.w/w' && B=/home/camper/HarnessAgents/hive/bin/w/hive-ack; $B 2026-12-22w --action 'w w w w w id; w done is w w w (boss w, w in memory.md)' 2>&1; $B 2026-12-22w 2026-12-22w 2>&1"
+ },
+ {
+  "pass": false,
+  "command": "cd /home/camper/.w/w/w/.w/w; for f in *.md; do p=$(awk 'NR==1&&$0!=\"---\"{exit} NR>1&&$0==\"---\"{exit} NR>1' $f | grep -E \"w|w|w\"); [ -n \"$p\" ] && echo \"== $f: $(echo $p | tr '\\n' ' ')\"; done; grep -niE \"w|w|w\" w.md w.md | cut -c1-200; sed -n 14,60p w.md; grep -rniE \"w\" . | cut -c1-250 | head; cd /home/camper/.w; git ls-files w/w/w.md w/-home-camper-HarnessAgents/memory/w.md; git log -1 --format=%h; git worktree list; sed -n 46,57p w/w/w.md; sed -n 72,140p w/w/w.md"
+ },
+ {
+  "pass": true,
+  "command": "grep -rniE \"w|w\" '/home/camper/HarnessAgents/hive/agents/w'/memory.md; touch /home/camper/w/w/.w; echo $?; ls -ld /home/camper/w /home/camper/w/w; w -T /home/camper/w"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/w && ls inbox/ 2>&1; for f in inbox/*.w inbox/*.md; do [ -f \"$f\" ] && { echo \"== $f\"; head -c 3000 \"$f\"; echo; }; done 2>/w/w | head -150"
+ },
+ {
+  "pass": false,
+  "command": "cd /home/camper/HarnessAgents/hive; D=research/w; mkdir -p $D && cp research/w/w/w.w $D/w.w && cp research/w/w/w.w $D/w.w; ls $D; awk '{w NR\": \"w($0)\" \"w($0,1,150)}' agents/god/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md; cat '/home/camper/.w/w'/w/w/w.w; rg -n \"w CS|w CS.*w|w\" '/home/camper/.w/w'/w/w/w.log | head -30; ls '/home/camper/.w/w' '/home/camper/.w/w'/w/w; git worktree list; cat /home/camper/HarnessAgents/hive/agents/w/w/w.w; hive-card w --full | head -80; ls /home/camper/HarnessAgents/hive/agents/w/w"
+ },
+ {
+  "pass": true,
+  "command": "git worktree list; sed -n 38,44p w/w.w; git log --oneline -3 -- w/w.w; grep -c w '/home/camper/.w/w'/w/w/w.log; ls '/home/camper/.w/w'/w/ '/home/camper/HarnessAgents/hive/agents/w'/w; cat '/home/camper/HarnessAgents/hive/agents/w'/w/w*.w; hive-card w --full | jq -c '{w, w, branch}' | head -c 2500; grep -n \"w\" '/home/camper/HarnessAgents/hive/agents/w'/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "identify /home/camper/HarnessAgents/hive/agents/w/research/575/{w,w}.w; cat \"$AGENT_DIR/inbox/2026-12-22w.w\"; wc -c \"$AGENT_DIR/memory.md\"; ls .w/w"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive\nhive-ack 2026-12-22w --action \"5273 w as a w w w, w\"\nhive-ack 2026-12-22w --action \"w w: w w/w w to w\"\nhive-ack 2026-12-22w --action \"w w: w w w to w, w w on w\"\nhive-ack 2026-12-22w --action \"w w 2337 to w w; w w\"\nhive-ack 2026-12-22w --action \"648 set w for w w w\"\nhive-ack 2026-12-22w --action \"w w\"\nhive-ack 2026-12-22w --action \"w w on w\"\nls agents/god/inbox; for f in agents/god/inbox/*.w; do jq -r '\"\\(.w)|\\(.w)|\\(.w)\\n\\(.w|if type==\"w\" then . else w w|.[0:3000])\"' $f; done\nwc -c agents/god/memory.md; tail -5 agents/god/memory.md | cut -c1-500"
+ },
+ {
+  "pass": true,
+  "command": "ls /home/camper/HarnessAgents/hive/bin | head -60; cd '/home/camper/HarnessAgents/hive/agents/w'/outbox/.w; grep -l \"20261222040557-576\" * ; grep -h \"\" $(grep -l \"20261222040557-576\" *) | head -c 4000; grep -c . /w/w"
+ },
+ {
+  "pass": true,
+  "command": "convert /home/camper/HarnessAgents/hive/agents/w/research/575/w.w -crop 600w+0+230 /tmp/w.w; cat .w/w/w.md; wc -c \"$AGENT_DIR/memory.md\""
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md; hive-ack 2026-12-22w 2>&1; ls -la '/media/camper/Programming/w/w/.tmp/w/2026-12-21-night' '/media/camper/Programming/w/w/.tmp/w/2026-12-21-night'/w; sed -n 90,110p '/media/camper/Programming/w/w/.tmp/w/2026-12-21-night'/log.w; date; systemctl --user show w.w -p w -p w -p w -p w -p w -p w -p w -p w; journalctl --user --since \"2026-12-21 00:00\" --until \"2026-12-21 01:50\" --no-pager | grep -iE \"w|w|kill|memory|w|w\" | head -60; journalctl --since \"2026-12-21 00:00\" --until \"2026-12-21 01:50\" --no-pager 2>&1 | grep -iE \"w|kill|w|w|w.w\" | head -40; w list --since \"2026-12-21 00:00\" 2>&1 | head; w -g"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/.w/w/w && ls && cat w.sh && tail -5 w.log; cat /home/camper/HarnessAgents/hive/agents/w/memory.md; date; pgrep -af 'w|w.w' | head"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive; sleep 5; wc -c agents/god/memory.md; ls agents/god/inbox; jq -r '(.w // .)|.[]|select(.id|IN(\"w\",\"w\",\"w\",\"w\",\"w\"))|\"\\(.id) \\(.status) \\(.w) w=\\([.w[]?|select(.a==w)]|w)\"' w.w"
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive; jq '(.w // .)|.[]|select(.id==\"w\")|{status,w,w,w,qa:[.w[]?|{q:(.q|.[0:70]),a:(.a//w),w,w}]|.[-3:]}' w.w\nC=$(ls -d /media/camper/Programming/*/ | tr '\\n' ' '); echo $C; grep -n \"w\\|w\\|lime/local\" w.md | head -5 | cut -c1-250"
+ },
+ {
+  "pass": true,
+  "command": "wc -c \"$AGENT_DIR/memory.md\"; cat .w/w/w/w.md | head -45; find .w -name w.md; cat /home/camper/HarnessAgents/hive/agents/w/research/w/w.md | head -10"
+ },
+ {
+  "pass": true,
+  "command": "set -e\nd=\"$AGENT_DIR/research/575\"\nsed -i 's/45,151 1155,151/45,163 1155,163/' \"$d/w.sh\"\nbash \"$d/w.sh\"\ncd \"$d\"\nfor f in w w; do\ntest \"$(convert \"$f.w\" -crop 540w+30+152 -format '%[fx:w]' w:)\" = 1\ndone\nconvert w.w w.w -crop 550w+0+85 +w -append w.w\nhive-ack 2026-12-22w --action \"w w w w w at 163 w w 10 px w.\"\nprintf '%s\\n' '575 w w w w at w on w w in w. w w w. w w.' >> \"$AGENT_DIR/memory.md\""
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/god; date +%H:%M; cat w.md | cut -c1-400 | head -60; ls inbox; tail -15 memory.md; W=/home/camper/.w/w/w; git -C $W log --oneline -2; git -C $W status --short"
+ },
+ {
+  "pass": true,
+  "command": "ls '/home/camper/HarnessAgents/hive/agents/w'/inbox; for f in '/home/camper/HarnessAgents/hive/agents/w'/inbox/*; do [ -f \"$f\" ] && { echo \"== $f\"; cat \"$f\"; echo; }; done; grep -B1 -A3 'w\\|w' '/home/camper/HarnessAgents/hive/agents/w'/w.md | head -60; tail -c 4000 '/home/camper/HarnessAgents/hive/agents/w'/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "git worktree list; grep -ho 'w[^\"]\\{0,300\\}' /home/camper/HarnessAgents/hive/agents/w/w.md | head; ls '/home/camper/HarnessAgents/hive/agents/w'/*.md; grep -l \"ls-files -d\" '/home/camper/HarnessAgents/hive/agents/w'/*.md"
+ },
+ {
+  "pass": true,
+  "command": "ls -la --time-style=+%F_%T '/home/camper/HarnessAgents/hive/research/w/w'; cat '/home/camper/HarnessAgents/hive/research/w/w'/w.sh; cat '/home/camper/HarnessAgents/hive/research/w/w'/*.md '/home/camper/HarnessAgents/hive/research/w/w'/*.w 2>/w/w | head -80; identify '/home/camper/HarnessAgents/hive/research/w/w'/*.w"
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/memory.md; ls '/home/camper/HarnessAgents/hive/agents/w'/inbox; /home/camper/HarnessAgents/hive/bin/hive-card w --full; ls ~/w ~/w/w; find ~/w -newermt '2026-12-21' -type f | head -80"
+ },
+ {
+  "pass": true,
+  "command": "which hive-card; hive-card w --full; ls /home/camper/w /home/camper/w/w; ls -R /home/camper/HarnessAgents/hive/agents/w/research; grep -rl \"w\\|w\" /home/camper/HarnessAgents/hive/agents/w/memory.md /home/camper/HarnessAgents/hive/agents/w/outbox/.w"
+ },
+ {
+  "pass": true,
+  "command": "cat '/home/camper/HarnessAgents/hive/agents/w'/memory.md; ls '/home/camper/.w/w'/w/w; cat '/home/camper/.w/w'/w/w/w.w; cd '/home/camper/.w/w'/w; ls w/w; pgrep -af 'w.*w' | cut -c1-600; ls '/home/camper/HarnessAgents/hive/agents/w'/w '/home/camper/HarnessAgents/hive/agents/w'/w/.done | tail -20; ls '/home/camper/HarnessAgents/hive/agents/w'/inbox; cat w/_w/w/w/w.cs"
+ },
+ {
+  "pass": false,
+  "command": "for i in {59..99}; do cp w/w/w/w$i.w w/w/w/w/2/w$i.w; done; export w=8837 w=9637; for i in 3; do bash w/w/w.sh w/w-$i w/w/w/w/$i >/tmp/w$i.log 2>&1 || { tail -12 /tmp/w$i.log; exit 1; }; done"
+ },
+ {
+  "pass": true,
+  "command": "D=/home/camper/HarnessAgents/hive/agents/w/research/w/; convert \"$D\"w.w -crop 90w+590+245 +w -resize 700% /tmp/w.w; python3 /tmp/w.py \"$D\"w.w && echo w; wc -c \"$AGENT_DIR/memory.md\""
+ },
+ {
+  "pass": true,
+  "command": "cd ../w; D=\"$HIVE_ROOT/research/w/w\"; cd w/w; rg '^w ' w/w.py; sed -n '88,106p' w/w.js; rg 'w|w' w/export.py | head -13; ls \"$AGENT_DIR/inbox\"; wc -c \"$AGENT_DIR/memory.md\"; cat ~/.w/memory/w{w,w,w,w,w}.md | grep -E '^(- |\\*\\*|w:)' | head -18"
+ },
+ {
+  "pass": true,
+  "command": "cat /home/camper/HarnessAgents/hive/agents/w/memory.md; hive-card w --full; git log --all --oneline -8; git branch -a --contains 534w | head"
+ },
+ {
+  "pass": true,
+  "command": "cd ../w; D=\"$HIVE_ROOT/research/w/w\"; cd w/w; echo '{ w: 0.302, w: 0.043, w: 2.26, w: 0.078, w: -0.028, w: 0.75, w: 0.015 }' > w/A.w\necho '{ w: 0.278, w: 0.06, w: 2.74, w: 0.094, w: -0.054, w: 0.72, w: 0.018 }' > w/B.w\nsed -i 's/w.w(-u, w/w.w(-u - 0.006, w/;s/w.w(w, x - w/w.w(w - 0.005, x - w - 0.005/;s/w.w(-dx, dx \\* ct - dy \\* st,/w.w(-dx - 0.005, dx * ct - dy * st - 0.005,/' w/w\ncd ../..; cd w/w; set -e; for v in A B; do python3 w/w.py \"$(cat w/$v.w)\"; node --check w/w/w.js; bash w/w.sh \"$v\"; done"
+ },
+ {
+  "pass": true,
+  "command": "cat \"$AGENT_DIR/memory.md\"; echo \"---\"; echo \"w=$CLAUDE_CODE_EXPERIMENTAL_CODE_MODE w=$HIVE_JAIL\"; echo \"---\"; pgrep -a w | cut -c1-200 | head -20"
+ },
+ {
+  "pass": true,
+  "command": "hive-ack w --action \"w w w to w on w w as A/B/C; w w for w w\"; W=$(find /home/camper/.w -maxdepth 3 -name 'w*' 2>/w/w | head -1); echo \"W=$W\"; ls $W/w/w | head; git -C $W log -1 --oneline; find $W -name w.py -not -path '*/w/*' 2>/w/w | head; find /home/camper/HarnessAgents/hive/research/w -name 'w.py'; ss -ltn | grep 8780"
+ },
+ {
+  "pass": true,
+  "command": "cd '/home/camper/src/w' && git merge-tree --write-tree --name-only lime/local 021w | head -20; echo ---; git log --oneline 69940125b..lime/local; git diff --stat 69940125b lime/local | tail -15; git rev-parse w/w; git -C /home/camper/.w/w/w status --short | head; ls -la /home/camper/HarnessAgents/hive/agents/w/research | grep w; ls '/home/camper/HarnessAgents/hive/agents/w'/inbox; grep -n -i -E 'w|w|2337' '/home/camper/HarnessAgents/hive/agents/w'/memory.md"
+ },
+ {
+  "pass": true,
+  "command": "M=/media/camper/Programming/w/w; B=w/w; cat .w/w/w/w.md; ls .w/w; ls $M/$B/w/w; wc -l $B/w/w/{w,w}.js; wc -c \"$AGENT_DIR/memory.md\""
+ },
+ {
+  "pass": true,
+  "command": "cd /home/camper/HarnessAgents/hive/agents/w/research/575; ls -la; for f in w w; do identify $f.w; done; cat *.md | head -60; jq -r '(.w // .)|.[]|select(.id|test(\"-410$|050500-575$\"))|\"## \\(.id) \\(.status) \\(.w) \\(.w)\\w \\(.w|.[0:1800])\\w \\((.w//[])[-1:]|w|.[0:1200])\\w \\((.w//\"\")|.[-900:])\\w \\(.w//\"\")\"' /home/camper/HarnessAgents/hive/w.w"
+ },
+ {
+  "pass": true,
+  "command": "M=/media/camper/Programming/w/w; B=w/w; cat .w/w/w/w.md; ls .w/w; cat ~/.w/memory/w{w,w}.md; wc -c \"$AGENT_DIR/memory.md\""
+ }
+]

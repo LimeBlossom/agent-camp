@@ -1,11 +1,16 @@
 // Camp restart, wake modes and pool pass (split out of index.ts by card 4500)
+import { agentSdkWorker } from './mainBrokers';
+import { HIVE_SCRATCH_NAME } from './strayFiles';
+import { hiveScratchRoot } from './workspacePaths';
+import { watchSessionFolders } from './worktreeGuard';
 import { holdsWorker } from '../shared/settleHandoff';
 import { app, ipcMain, shell, campPid, campArgv } from './electronBridge';
 import { isDesktopSender } from './desktop';
 import { launchAppImageAfterExit } from './campAppImageLaunch';
 import { relaunchCamp } from './campRelaunch';
-import { readCampBuildSha, type CampRestartRequest, type RestartResult, weeklyModelCheckPaths, CampRestartController } from './campRestart';
-import { type RestartPendingKind, type FloorWork, type FloorLive, withRunningSdkWakes, floorWork, type RestartPendingState, restartPendingRefusal, holdsDormantWake } from './restartPending';
+import { readCampBuildSha, type CampRestartRequest, type RestartResult, weeklyModelCheckPaths, CampRestartController, campRestartPrecheck } from './campRestart';
+import { createCampRestarts, shutdownRefusal } from './campRestartRequest';
+import { type RestartPendingKind, type FloorWork, type FloorLive, withRunningSdkWakes, floorWork, type RestartPendingState, restartPendingRefusal, holdsDormantWake, parkedToEnd } from './restartPending';
 import type { CampWrapUp } from '../shared/campWrapUp';
 import { beginCampActivity } from './campActivity';
 import { sdkCreditQuotaBlocked } from './creditsLedger';
@@ -63,9 +68,9 @@ import { allowQuit, allWindows, clearMissionTimers, integrationBroker, memory, p
 import { clearContextTimers, crashTracker, liveWebContents, ptyForAgent, slackReplyScriptPath, syncContextTriggers } from './mainBeats';
 import { lastSlackUrl, slackServer, startSlackServer, stopSlackServer, stopWebhookDoneObserver } from './mainSlack';
 import { type AgentSpawnOptions, creditsOnlyEntry, jailRefusals } from './mainSpawn';
-import { engineWindows, exhaustedEngines, explicitWakeDispatches, forCardOf, liveSessionCard, nextOpenCard, sanitizeContextRule } from './mainIpc';
-import { createShutdownGate } from './shutdownGate';
-import { cutSuiteLanes } from './suiteLaneRuns';
+import { engineWindows, exhaustedEngines, explicitWakeDispatches, forCardOf, liveSessionCard, nextOpenCard, poolClaimOf, sanitizeContextRule } from './mainIpc';
+import { createShutdownGate, shutdownNowRoute } from './shutdownGate';
+import { createWrapUpHandler } from './closeDrain';
 import { agentAtRest, campInstallDir, campMaintenanceBlockers, campShutdown, campWrapUp, cancelCampShutdown, closingTime, mailCampBoss, setCampShutdown, startCampRestartWatchdog, teardownAndQuit } from './mainStall';
 import { agentRestarter, agentWalk, candidateFor, checkpointRestarts, engineReadings, exclusionFor, limitHeld, limitRosterAgents, limitWaits, liveSessions, pendingSwitches, quotaBlockedFor, readTailText, sdkCardEngineWait, switchAgentView } from './mainEngine';
 import { liveModelOf, writeHandoff } from './mainLimits';
@@ -100,10 +105,14 @@ export function resumeLiveAgents(): ResumeLiveAgent[] {
 
 export let restartResumer!: RestartResumer;
 
-/** Shutdown's lane hold and drain, the same sequence a restart runs in CampRestartController.complete. */
+/** Shutdown's lane hold and drain, through the restart's own waits. The switch has already waited for the gate; this one
+ *  catches a job whose lane link had fired before the hold. */
 export const shutdownGate = createShutdownGate(
   { holdGateDrain: (o) => hive.holdGateDrain(o), releaseGateDrain: (o) => hive.releaseGateDrain(o) },
-  (requestedAtMs, isCancelled) => restartResumer.drain(requestedAtMs, isCancelled)
+  async (startedAtMs, isCancelled) => {
+    const { gateWaitMs } = await restartResumer.waitGate(isCancelled);
+    return restartResumer.drainTools(startedAtMs + gateWaitMs, isCancelled, { gateWaitMs, settleMs: 0 });
+  }
 );
 
 /** Load-time steps of index.ts, run in their original order (index.ts calls installPool). */
@@ -115,7 +124,6 @@ export function installPool(): void {
     openCalls: (nowMs) => toolCalls.calls(nowMs),
     unityAgents: () => unityBroker.activeRuns().map((r) => r.agentId),
     batchGate: () => hive.batchGateRun,
-    cutGate: () => cutSuiteLanes(hive, 'restart'),
     log: (e) => hive.appendLog(e)
   });
   bootResume = new BootResume({
@@ -142,7 +150,7 @@ export function installPool(): void {
   ipcMain.handle('hive:stoppedAgentFix', async (_evt, agentId: unknown, action: unknown): Promise<{ ok: boolean; error?: string }> => {
     if (typeof agentId !== 'string' || !hive.registry().agents[agentId]) return { ok: false, error: 'unknown agent' };
     if (action === 'nudge') {
-      const cards = todoNudger.nudgeCards(agentId, openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[]));
+      const cards = todoNudger.nudgeCards(agentId, hive.offerCards(agentId, openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[])).cards);
       if (!cards.length) return { ok: false, error: 'no open card this session may work: restart it for a fresh session' };
       return (await sendTodoNudge(agentId, cards, { manual: true })) ? { ok: true } : { ok: false, error: 'the nudge could not be queued' };
     }
@@ -157,13 +165,15 @@ export function installPool(): void {
   /** Lime's switch in the title bar: true holds new work and shuts down once idle, false cancels. */
   ipcMain.handle('hive:setRestartPending', (_evt, on: unknown, kind: unknown): RestartResult => {
     if (on === true) return kind === 'shutdown' ? setRestartPending('lime', 'shutdown') : { ok: false, error: 'Only a shutdown waits for idle: restart Camp now.' };
-    if (on === false) return restartPending.cancel('lime') ? { ok: true } : { ok: false, error: 'No Camp restart is pending.' };
+    if (on === false) return campRestarts.cancel('lime', 'the operator cancelled it') || restartPending.cancel('lime') ? { ok: true } : { ok: false, error: 'No Camp restart is pending.' };
     return { ok: false, error: 'invalid' };
   });
   /** Lime's Restart button: the restart_camp when:now path (drain, then resume in place). */
   ipcMain.handle('hive:restartCampNow', (): Promise<RestartResult> => Promise.resolve(restartCampNow('lime', { when: 'now' })));
-  /** Shutdown now: the shutdown_camp when:now path (drain, then quit). The pending hold clears only once Camp accepts it. */
+  /** Shutdown now: the shutdown_camp when:now path (drain, then quit). The pending hold clears only once Camp accepts it.
+   *  While a merge test runs it is the pending shutdown, which quits once that test and the running turns end. */
   ipcMain.handle('hive:shutdownCampNow', (): Promise<RestartResult> => {
+    if (shutdownNowRoute({ force: false, gates: hive.runningGates().map((r) => r.branch) }) === 'pending') return Promise.resolve(setRestartPending('lime', 'shutdown'));
     const result = shutdownCampNow('lime', { when: 'now' }, false, shutdownNowAtRest(ptyManager.list(), ptyToAgent));
     if (result.ok) restartPending.cancel('lime', 'shutdown-now');
     return Promise.resolve(result);
@@ -189,6 +199,28 @@ export function installPool(): void {
   });
   // Broadcasts reach only these agents (plus dormant ones on an includeDormant opt-in).
   hive.setLiveAgentSource(() => liveSessionOwners(ptyToAgent, livePtyIds()));
+  // A worktree folder of a live or starting session is never removed or moved (worktreeGuard.ts).
+  watchSessionFolders({
+    sessions: () => {
+      const agents = hive.registry().agents;
+      const starting = new Set(spawns.active());
+      // The folder each session runs in: a card session's is its card worktree, while its registry cwd stays its workspace.
+      const running: { agentId: string; cwd: string | null }[] = ptyManager.list().flatMap(({ id, cwd }) => {
+        const agentId = ptyToAgent.get(id);
+        return agentId ? [{ agentId, cwd }] : [];
+      });
+      for (const agentId of Object.keys(agents)) {
+        const cwd = agentSdkWorker.runCwd(agentId);
+        if (cwd !== null) running.push({ agentId, cwd });
+      }
+      // A session still starting may have no process yet.
+      for (const agentId of starting) if (!running.some((r) => r.agentId === agentId)) running.push({ agentId, cwd: agents[agentId]?.cwd ?? null });
+      return running.map(({ agentId, cwd }) => ({ agentId, cwd, starting: starting.has(agentId), card: hive.sessionCardOf(agentId) ?? null }));
+    },
+    starting: () => spawns.active(),
+    scratchRoots: () => [hiveScratchRoot(), join(homedir(), HIVE_SCRATCH_NAME)],
+    log: (row) => hive.appendLog(row)
+  });
   hive.setLivePtyCheck((agentId) => [...ptyToAgent.values()].includes(agentId));
   hive.setAgentIdleSource((id) => todoNudger.isIdle(id));
   hive.setAgentAtRestSource((id) => agentAtRest(id));
@@ -241,13 +273,16 @@ export function installPool(): void {
     const allowed = todoNudger.mayWork(sender, cardId, openCards(sender, tasksOf(ledger) as NudgeCard[]));
     if (allowed || patch.status !== 'doing') return null;
     hive.appendLog({ kind: 'card-start-refused', agentId: sender, card: cardId });
-    return cardStartRefusal(cardId, openCards(sender, tasksOf(ledger) as NudgeCard[]).filter((c) => c.status === 'doing' && String(c.id) !== cardId).map((c) => String(c.id)));
+    return cardStartRefusal(cardId, hive.offerCards(sender, openCards(sender, tasksOf(ledger) as NudgeCard[])).cards.filter((c) => c.status === 'doing' && String(c.id) !== cardId).map((c) => String(c.id)));
   });
-  ipcMain.handle('app:startClosingTime', async () => {
-    todoNudger.cancelAll();
-    if (!closingTime.isActive()) await parkIdleWorkers();
-    return closingTime.start();
-  });
+  ipcMain.handle('app:startClosingTime', createWrapUpHandler({
+    cancelRestart: () => campRestarts.cancel('lime', 'the operator is closing Camp'),
+    start: async () => {
+      todoNudger.cancelAll();
+      if (!closingTime.isActive()) await parkIdleWorkers();
+      return closingTime.start();
+    }
+  }));
 
   ipcMain.handle('hive:idlePark', (evt, agentId: unknown, refuse: unknown): boolean => {
     if (typeof agentId !== 'string' || isDesktopSender(evt.sender)) return false;
@@ -262,10 +297,12 @@ export function installPool(): void {
     return true;
   });
   ipcMain.handle('app:cancelClosingTime', () => {
-    if (closingTime.cancel()) {
-      const wrapUpLabel = campShutdown?.label;
-      cancelCampShutdown();
-      if (wrapUpLabel) mailCampBoss(`Camp ${wrapUpLabel} cancelled`, 'The operator cancelled wrap-up.');
+    const wrapUpLabel = campShutdown?.label;
+    const wrappingUp = closingTime.cancel();
+    // A restart still waiting for a merge test has no wrap-up to cancel. Its own cancel mails the Boss.
+    cancelCampShutdown('lime', 'the operator cancelled it');
+    if (wrappingUp) {
+      if (wrapUpLabel === 'shutdown') mailCampBoss(`Camp ${wrapUpLabel} cancelled`, 'The operator cancelled wrap-up.');
       // Cancelling a restart leaves a shutdown still waiting for idle: it has its own Cancel button.
       if (wrapUpLabel !== 'restart' || restartPending.state()?.firedAt) restartPending.cancel('lime', 'wrap-up cancelled');
     }
@@ -284,7 +321,8 @@ export function installPool(): void {
     hasSession: (agentId) => otherLiveSession(agentId, '', ptyToAgent, livePtyIds()),
     releaseClaim: (agentId, claimId) => {
       // A small-lane batch (card 2195) shares one claim id: every card of it goes back, not just the first found.
-      const cards = releasableClaimCards(tasksOf(hive.tasks()) as HiveTask[], agentId, claimId);
+      // A card whose done waits in the outbox is finished work: it never goes back to the pool.
+      const { cards } = hive.offerCards(agentId, releasableClaimCards(tasksOf(hive.tasks()) as HiveTask[], agentId, claimId));
       for (const card of cards) {
         hive.patchTask(String(card.id), poolClaimReleasePatch() as Partial<HiveTask>);
         hive.appendLog({ kind: 'pool-claim-released', agentId, card: String(card.id) });
@@ -364,9 +402,11 @@ export function installPool(): void {
     hive.releaseNudgeIds(agentId, ids, closing === true);
   });
   ipcMain.handle('hive:wakeMode', (_evt, id: unknown) => (typeof id === 'string' ? wakeModeFor(id) : 'normal'));
+  ipcMain.handle('hive:poolClaim', (_evt, id: unknown) => (typeof id === 'string' ? poolClaimOf(id) : undefined));
   // One batched read per renderer tick (card 1896): the nudge loop and the dormant wakes ask once, not once per agent.
   ipcMain.handle('hive:poolIdle', (): PoolIdleReport => poolIdle);
   ipcMain.handle('hive:wakeModes', (_evt, ids: unknown) => wakeModeBatch(ids, (id) => wakeModeFor(id)));
+  ipcMain.handle('hive:dormantWakeModes', (_evt, ids: unknown) => wakeModeBatch(ids, (id) => dormantWakeModeFor(id)));
 
   /** The renderer could not start a worker a wake request named: refile it under .failed/ with
    *  the reason, so the Boss sees a refusal instead of a .done that started nothing. */
@@ -711,54 +751,75 @@ export async function ensureRestartHandoff(agentId: string, record: RestartResum
 
 export let bootResume!: BootResume;
 
-/** Wrap up and restart on current.AppImage; `sender` itself never counts as mid-step. */
-export function restartCampNow(sender: string, request: CampRestartRequest): RestartResult | Promise<RestartResult> {
+/** Merges, builds and spawns under way, which a restart waits for. */
+const campSettling = (): string[] => {
   const root = hive.root();
-  if (!root || allowQuit || closingTime.isActive()) return { ok: false, error: 'Camp is already closing.' };
-  const maintenanceBlockers = (): string[] => campMaintenanceBlockers(root, { spawning: spawns.active() });
-  const weekly = weeklyModelCheckPaths();
-  const resumable = restartResumer.resumable();
-  const controller = new CampRestartController({
-    platform: process.platform, packaged: app.isPackaged, appImage: process.env.APPIMAGE,
-    installDir: campInstallDir, oldSha: readCampBuildSha(app.getAppPath()), args: campArgv,
-    weeklyModelCheck: existsSync(weekly.pending) && existsSync(weekly.launcher),
-    getBlockers: () => campWorkerBlockers(sender, resumable).concat(maintenanceBlockers()),
-    startWatchdog: (payload) => startCampRestartWatchdog(payload, root),
-    teardownAndQuit,
-    // Card 857: the lanes stay held from before the drain until the quit; the drain waits for the batch gate.
-    holdGate: () => hive.holdGateDrain('restart'),
-    releaseGate: () => hive.releaseGateDrain('restart'),
-    setQuitting: (quitting) => { hive.quitting = quitting; },
-    drain: (requestedAtMs, isCancelled) => restartResumer.drain(requestedAtMs, isCancelled),
-    writeResumeRecord: (meta) => { restartResumer.write(meta); },
-    beginShutdown: (complete, cancel) => {
-      const release = beginCampActivity(root, 'restart');
-      try {
-        const blockers = request.force ? [] : maintenanceBlockers();
-        if (blockers.length) { release(); return { ok: false, error: blockers.join(' ') }; }
-        todoNudger.cancelAll();
-        const result = closingTime.start('restart', { resumable });
-        if (!result.ok) { release(); return { ok: false, error: result.error ?? 'Wrap-up could not start.' }; }
-        process.once('exit', release);
-        setCampShutdown({
-          label: 'restart',
-          complete: async () => {
-            const blockers = request.force ? [] : maintenanceBlockers();
-            return blockers.length ? { ok: false, error: blockers.join(' ') } : complete();
-          },
-          cancel: () => { process.removeListener('exit', release); release(); cancel(); }
-        });
-        return { ok: true };
-      } catch (error) { release(); throw error; }
-    }
-  });
-  return controller.request(request);
+  return root ? campMaintenanceBlockers(root, { spawning: spawns.active() }) : ['No hive root.'];
+};
+
+const runningBuild = () => ({
+  platform: process.platform, packaged: app.isPackaged, appImage: process.env.APPIMAGE,
+  installDir: campInstallDir, oldSha: readCampBuildSha(app.getAppPath())
+});
+
+/** The one owner of a restart Camp asked for itself, from the request to the quit (campRestartRequest.ts). */
+export const campRestarts = createCampRestarts({
+  precheck: () => (closingTime.isActive() ? { ok: false, error: 'Camp is already closing.' } : campRestartPrecheck(runningBuild())),
+  blockers: (by) => campWorkerBlockers(by, restartResumer.resumable()).concat(campSettling()),
+  hold: () => hive.holdGateDrain('restart'),
+  release: () => hive.releaseGateDrain('restart'),
+  gate: () => hive.batchGateRun,
+  takeMarker: () => {
+    const release = beginCampActivity(hive.root() as string, 'restart');
+    process.once('exit', release);
+    return () => { process.removeListener('exit', release); release(); };
+  },
+  settling: campSettling,
+  resumable: () => restartResumer.resumable(),
+  startWrapUp: (resumable) => {
+    todoNudger.cancelAll();
+    const started = closingTime.start('restart', { resumable });
+    if (!started.ok) return { ok: false, error: started.error ?? 'Wrap-up could not start.' };
+    setCampShutdown({ label: 'restart', complete: () => campRestarts.complete(), cancel: () => {} });
+    return { ok: true };
+  },
+  endWrapUp: () => {
+    if (campShutdown?.label === 'restart') setCampShutdown(undefined);
+    closingTime.cancel(true);
+  },
+  drainTools: (startedAtMs, isCancelled, waited) => restartResumer.drainTools(startedAtMs, isCancelled, waited),
+  fire: (isCancelled) => {
+    const weekly = weeklyModelCheckPaths();
+    return new CampRestartController({
+      ...runningBuild(), args: campArgv,
+      weeklyModelCheck: existsSync(weekly.pending) && existsSync(weekly.launcher),
+      getBlockers: () => [],
+      startWatchdog: (payload) => startCampRestartWatchdog(payload, hive.root() as string),
+      teardownAndQuit,
+      setQuitting: (quitting) => { hive.quitting = quitting; },
+      writeResumeRecord: (meta) => { restartResumer.write(meta); },
+      isCancelled
+    }).request({});
+  },
+  shutdownPending: () => !!restartPending.state() || campShutdown?.label === 'shutdown',
+  externalPending: () => hive.gateDrainHolds.has('external'),
+  publish: (state) => campWrapUp.restart(state?.phase),
+  log: (row) => hive.appendLog(row as Parameters<typeof hive.appendLog>[0]),
+  mailBoss: mailCampBoss
+});
+
+/** Restart on current.AppImage once the running merge test ends; `sender` itself never counts as mid-step. */
+export function restartCampNow(sender: string, request: CampRestartRequest): Promise<RestartResult> {
+  if (!hive.root() || allowQuit) return Promise.resolve({ ok: false, error: 'Camp is already closing.' });
+  return campRestarts.request(sender, { force: request.force });
 }
 
 /** Wrap up and quit Camp: the restart's wrap-up, then teardown, and no second process starts. Same blockers and
  *  release as a restart; a shutdown needs no AppImage, so nothing is prechecked. */
 export function shutdownCampNow(sender: string, request: CampRestartRequest, floorIdle = false, atRest: ReadonlySet<string> = new Set()): RestartResult {
   const root = hive.root();
+  const refused = shutdownRefusal({ restart: campRestarts.current(), external: hive.gateDrainHolds.has('external') });
+  if (refused) return { ok: false, error: refused };
   if (!root || allowQuit || closingTime.isActive()) return { ok: false, error: 'Camp is already closing.' };
   const maintenanceBlockers = (): string[] => campMaintenanceBlockers(root, { spawning: spawns.active() });
   const blockers = request.force ? [] : [...campWorkerBlockers(sender, atRest), ...maintenanceBlockers()];
@@ -790,7 +851,7 @@ export function mergeOnlyOn(): boolean { return readConfig().mergeOnly === true;
 
 /** True when merge-only holds every open card of a dormant agent and no mail wakes it. */
 export function mergeOnlyHoldsAgent(agentId: string): boolean {
-  return mergeOnlyOn() && mergeOnlyHoldsWake(true, { live: false, hasMail: hive.inbox(agentId).some(mailWakesAgent), cards: openCards(agentId, wakeModeTasks()) });
+  return mergeOnlyOn() && mergeOnlyHoldsWake(true, { live: false, hasMail: hive.inbox(agentId).some(mailWakesAgent), cards: hive.offerCards(agentId, openCards(agentId, wakeModeTasks())).cards });
 }
 
 /** Lime's own switch, from the desktop banner or the phone page. */
@@ -831,10 +892,16 @@ export function setMergeOnly(on: boolean, by: string): void {
 }
 
 export function setRestartPending(by: string, kind: RestartPendingKind): RestartResult {
+  const refused = shutdownRefusal({ restart: campRestarts.current(), external: hive.gateDrainHolds.has('external') });
+  if (refused) return { ok: false, error: refused };
   if (!hive.root() || allowQuit || closingTime.isActive()) return { ok: false, error: 'Camp is already closing.' };
   const set = restartPending.set(by, tasksOf(hive.tasks()) as NudgeCard[], currentFloorWork(), kind);
-  if (set.ok) shutdownGate.hold();
-  return set.ok ? { ok: true } : set;
+  if (!set.ok) return set;
+  // On an idle floor the switch has already fired, and a refused fire leaves nothing to hold for.
+  if (restartPending.state()) shutdownGate.hold();
+  // A quiet floor sends no hook event, so the request starts its own check.
+  checkRestartPending();
+  return { ok: true };
 }
 
 /** Who is still working, for the idle check and the banner. Maintenance is read only
@@ -858,12 +925,13 @@ export function currentFloorWork(): FloorWork {
   const work = floorWork({
     live, bossId: reg.godId ?? null, tasks, agents: reg.agents, inToolCall, unityRuns: unityBroker.activeRuns(), maintenance: []
   });
-  if (work.working.length || work.inToolCall.length) return work;
+  const gates = hive.runningGates().map((r) => r.branch);
+  if (work.working.length || work.inToolCall.length) return { ...work, gates };
   let maintenance: string[];
   try {
-    maintenance = root ? campMaintenanceBlockers(root, { spawning: spawns.active(), wrapUp: closingTime.isActive(), gates: [...hive.batchGateRuns].map((r) => r.branch) }) : ['No hive root.'];
+    maintenance = root ? campMaintenanceBlockers(root, { spawning: spawns.active(), wrapUp: closingTime.isActive(), gates }) : ['No hive root.'];
   } catch (e) { maintenance = [String(e)]; }
-  return { ...work, maintenance };
+  return { ...work, maintenance, gates };
 }
 
 /** A pending restart ends the sessions of agents parked at their prompt with only todo cards;
@@ -883,12 +951,13 @@ export const RESTART_PENDING_RECHECK_MS = 15_000;
 export let restartPendingTimer: ReturnType<typeof setTimeout> | undefined;
 /** Hook events come in bursts and each check reads tasks.json: coalesce them. */
 export function checkRestartPending(): void {
-  if (!turnsHeld() || restartPendingTimer) return;
+  if (!restartPending.state() || restartPendingTimer) return;
   restartPendingTimer = setTimeout(() => {
     restartPendingTimer = undefined;
-    try { const work = currentFloorWork(); parkQuietSessions(work); restartPending.check(work); } catch (e) { console.error('[restart-pending] check failed:', e); }
-    // A quiet agent sends no hook event: look again until it parks or the restart fires.
-    if (turnsHeld() && !restartPending.state()?.firedAt) restartPendingTimer = setTimeout(() => { restartPendingTimer = undefined; checkRestartPending(); }, RESTART_PENDING_RECHECK_MS);
+    try { const work = currentFloorWork(); parkQuietSessions({ ...work, parked: parkedToEnd(restartPending.state(), work) }); restartPending.check(work); } catch (e) { console.error('[restart-pending] check failed:', e); }
+    // Neither a quiet agent nor a merge test that ends sends a hook event: look again until the switch fires.
+    const state = restartPending.state();
+    if (state && !state.firedAt) restartPendingTimer = setTimeout(() => { restartPendingTimer = undefined; checkRestartPending(); }, RESTART_PENDING_RECHECK_MS);
   }, RESTART_PENDING_CHECK_MS);
 }
 
@@ -979,13 +1048,20 @@ export function wakeModeFor(agentId: string): ReturnType<typeof closingTime.wake
     cards: openCards(agentId, wakeModeTasks())
   })) return 'skip';
   if (mode === 'normal' && mergeOnlyOn() && mergeOnlyHoldsWake(true, {
-    live: !!ptyForAgent(agentId), hasMail: hive.inbox(agentId).some(mailWakesAgent), cards: openCards(agentId, wakeModeTasks())
+    live: !!ptyForAgent(agentId), hasMail: hive.inbox(agentId).some(mailWakesAgent), cards: hive.offerCards(agentId, openCards(agentId, wakeModeTasks())).cards
   })) return 'skip';
   const cardId = mode === 'normal' ? forCardOf(agentId)?.id : undefined;
   if (mode === 'normal' && crashTracker.held(agentId)) return 'skip';
   if (mode === 'normal' && jailRefusals.held(agentId, cardId)) return 'skip';
   if (mode === 'normal' && hive.cloneRefusalHeld(agentId, cardId)) return 'skip';
   return mode === 'normal' && todoNudger.holdMail(agentId) ? 'skip' : mode;
+}
+
+/** The window's mode for waking a dormant worker: also 'skip' when its own cards hold no work, every one's done
+ *  still waiting in its outbox, and no mail waits. Only this wake asks: the worker stays free for the pool. */
+export function dormantWakeModeFor(agentId: string): ReturnType<typeof wakeModeFor> {
+  const mode = wakeModeFor(agentId);
+  return mode === 'normal' && !hive.ownWorkReason(agentId, wakeModeTasks(), hive.inbox(agentId)) ? 'skip' : mode;
 }
 
 export let poolStallWatch!: PoolStallWatch;
@@ -1136,10 +1212,12 @@ export function runPoolPass(): void {
     hive.appendLog({ kind: 'claude-pacer', hold: pacer.hold, ...(weekly ? { percent: weekly.percent } : {}), ...(pacer.allowedPercent !== undefined ? { allowedPercent: Math.round(pacer.allowedPercent) } : {}), ...(pacer.reason ? { reason: pacer.reason } : {}) });
   }
   const skipped: Record<string, 'pinned' | 'keptRunning'> = {};
+  const doneHeld = (id: string, cardId: string): boolean => hive.doneHeld(id, cardId);
   const state: PoolState = {
     focus: readProjectFocus(root),
     closingTime: allowQuit || closingTime.isActive(),
     restartPending: turnsHeld(),
+    doneHeld,
     mergeOnly: mergeOnlyOn(),
     onMergeOnlySkip: (cardId) => hive.noteMergeOnlySkip(cardId, 'pool-claim'),
     notInPool: missing,
@@ -1162,7 +1240,7 @@ export function runPoolPass(): void {
       const pendingWake = existsSync(join(root, 'wake-requests', `${id}.json`));
       const sdkRunning = sdk && agentSdkScheduler.isRunning(id);
       const sdkReserveHeld = sdk && creditsLedger.reserveRefusal('sdk-wake') !== null;
-      const idleLive = !sdk && !agent.dormant && !!liveViews.get(id) && todoNudger.isIdleForPool(id, now, workerOnlyWaitsOnLime(id, cards)) && !!todoNudgeFacts(id).canClose;
+      const idleLive = !sdk && !agent.dormant && !!liveViews.get(id) && todoNudger.isIdleForPool(id, now, workerOnlyWaitsOnLime(id, cards, doneHeld)) && !!todoNudgeFacts(id).canClose;
       const dispatchedUntil = explicitWakeDispatches.get(id) ?? 0;
       const startPending = poolStartWatch.observe(id, pendingWake || spawns.active().includes(id) || toolCalls.active().includes(id) ||
         pendingInstallRelaunch.has(id) || pendingCardCloses.has(id) || Date.now() < dispatchedUntil, now);
@@ -1205,7 +1283,7 @@ export function runPoolPass(): void {
     }
     const view = restorable.get(worker.id) ?? liveViews.get(worker.id);
     if (!view) return { code: 'noModel' };
-    const walk = agentWalk(view, now, true, currentStep(card));
+    const walk = agentWalk(view, now, true, card);
     if (isLocalOnlyAgent(cfg, worker.id)) {
       return { code: 'noModel' };
     }

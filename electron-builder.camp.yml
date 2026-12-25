@@ -1,5 +1,4 @@
 extends: ./electron-builder.yml
-productName: Poke Camp
 publish:
   - provider: generic
     url: http://127.0.0.1:9/no-updates

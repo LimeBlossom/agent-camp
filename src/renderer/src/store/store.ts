@@ -27,6 +27,7 @@ import { clearRunStateForExitedPty, patchAgentById } from './agentPatch';
 import { archiveFromLists, dismissFromLists, reopenFromLists } from './archiveLists';
 import { sleepFromLists, type SleepOptions } from './sleepLists';
 import { withoutLiveControl } from './liveControl';
+import { type AnswerDraftSlice, answerDraftSlice, browserStorage, shareAnswerChange } from './answerDrafts';
 
 export type ToolKind =
   | 'Read' | 'Edit' | 'Write' | 'Bash' | 'WebFetch' | 'WebSearch'
@@ -202,7 +203,7 @@ export type SidebarTab = 'terminal' | 'messages' | 'traces' | 'git';
  *  don't see the "add agent" prompt before Michael has clocked in. */
 export type GodStatus = 'booting' | 'ready' | 'failed';
 
-interface State {
+interface State extends AnswerDraftSlice {
   agents: Agent[];
   /** Agents whose terminal was closed — retained + flagged, kept off the active
    *  roster/floor. The hive registry retains them durably; this mirrors them for
@@ -306,10 +307,6 @@ interface State {
    *  "assign" from anywhere in the app). seq-keyed like ccTabRequest. */
   dispatchSeedRequest: { text: string; seq: number } | null;
   requestDispatchSeed: (text: string) => void;
-  /** Unsent ASK ME answer drafts, keyed by task id — so switching tabs (which
-   *  unmounts the ask-me view) doesn't eat a half-typed answer. */
-  answerDrafts: Record<string, string>;
-  setAnswerDraft: (taskId: string, text: string) => void;
   /** Unsent composer drafts, per agent — so switching agents (which remounts the
    *  composer) doesn't eat what the user was typing. */
   drafts: Record<string, string>;
@@ -994,9 +991,7 @@ export const useStore = create<State>((set, get) => ({
   dispatchSeedRequest: null,
   requestDispatchSeed: (text) =>
     set((s) => ({ dispatchSeedRequest: { text, seq: (s.dispatchSeedRequest?.seq ?? 0) + 1 } })),
-  answerDrafts: {},
-  setAnswerDraft: (taskId, text) =>
-    set((s) => ({ answerDrafts: { ...s.answerDrafts, [taskId]: text } })),
+  ...answerDraftSlice(set, browserStorage(), shareAnswerChange),
   drafts: {},
   setDraft: (agentId, text) =>
     set((s) => ({ drafts: { ...s.drafts, [agentId]: text } })),

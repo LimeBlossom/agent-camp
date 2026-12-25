@@ -17,6 +17,7 @@ import { WORKER_WAIT_FORMS, workerWaitShapeError } from '../shared/waitingOn';
 import { isCardOrigin } from '../shared/cardOrigin';
 import { TESTS_READY_EVIDENCE_MAX_CHARS } from '../shared/closeFields';
 import { symptomCheckShapeError } from './symptomCheck';
+import { isVisualAskText } from '../shared/visualAsk';
 import { isDesignStep, parseDesignTable, NO_DESIGN_TABLE, NO_DESIGN_ROWS, designRowsMissing, designPartsMissing, type DesignRow } from '../shared/designTable';
 import { TASK_STATUSES, Raw, isRaw, text } from './taskPatchShared';
 
@@ -125,9 +126,9 @@ export function badField(b: Raw, allowBlocked = false): string | null {
     if (qa.answers !== undefined && !isQAAnswers(qa.answers)) return 'humanQAAppend answers must be "yes_no" or two or more option labels';
     if (qa.tokensAsk !== undefined && typeof qa.tokensAsk !== 'boolean') return 'humanQAAppend tokensAsk must be true or false';
     if (qa.approves !== undefined) {
-      if (!Array.isArray(qa.approves) || !qa.approves.length || !qa.approves.every((l) => typeof l === 'string' && l.trim())) return 'humanQAAppend approves must be a list of option labels';
+      if (!Array.isArray(qa.approves) || (!qa.approves.length && isRaw(b.approveAction)) || !qa.approves.every((l) => typeof l === 'string' && l.trim())) return 'humanQAAppend approves must be a list of option labels';
       if (!isQAAnswers(qa.answers) || qa.answers === 'yes_no' || !(qa.approves as string[]).every((l) => (qa.answers as string[]).includes(l))) return 'humanQAAppend approves must be option labels from its answers';
-      if (qa.tokensAsk !== true && !isRaw(b.approveAction)) return 'humanQAAppend approves needs an on_approve merge or tokens on the same ask';
+      if (qa.tokensAsk !== true && !isRaw(b.approveAction) && !isVisualAskText(qa.q)) return 'humanQAAppend approves needs an on_approve merge, tokens or an image on the same ask';
     }
     if (qa.answers === undefined && qa.secret === undefined && !isRaw(b.approveAction)) return 'humanQAAppend without answers, approveAction (on_approve) or secret is not a decision Lime can answer on the phone or desktop; ask it with ask_lime kind "decision" and answers "yes_no" or the option labels (create_card question_md + answers), or send the note as resultsAppend';
     if (qa.secret !== undefined) {
@@ -138,6 +139,7 @@ export function badField(b: Raw, allowBlocked = false): string | null {
   if (b.mergesAppend !== undefined) {
     const m = b.mergesAppend;
     if (!isRaw(m) || typeof m.sha !== 'string' || !/^[0-9a-f]{7,40}$/i.test(m.sha) || !text(m.repo) || !text(m.target)) return 'mergesAppend must be {"sha": "<commit>", "repo": "<path>", "target": "<branch>"}';
+    if (m.source !== undefined && (typeof m.source !== 'string' || !/^[0-9a-f]{40}$/i.test(m.source))) return 'mergesAppend source must be the full sha of the head the merge was made from';
   }
   if (b.resultsAppend !== undefined) {
     const r = b.resultsAppend;

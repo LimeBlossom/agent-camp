@@ -2,6 +2,7 @@
 // refuses Pichu's close request for a card that still owes verdicts. Both read the one close gate, never a copy of it.
 import { mergesOf, owedFindingsOf } from './reviewVerdicts';
 import { reviewVerdictsCloseError } from './taskPatchGates';
+import { unlandedAcceptLine } from './acceptLanded';
 import { reviewerSeatIdsOf } from '../shared/reviewReport';
 import { PICHU_ID } from '../shared/bossLane';
 import type { HiveManager } from './hive';
@@ -40,10 +41,11 @@ export function verdictsLanded(this: HiveManager, id: string): void {
     this.appendLog({ kind: 'verdicts-mark-refused', id });
     return;
   }
+  const unlanded = unlandedAcceptLine.call(this, (this.cardRecord(id) as HiveTask | null) ?? card, String((last as unknown as Raw).sha ?? ''));
   this.send({
     to: this.registry().godId ?? 'god', act: 'inform', bossKind: 'verdicts-recorded',
     subject: `${id}: all ${n} verdicts recorded, ready to close`,
-    body: `${id} is merged and every merge-review verdict is recorded (${n}). The harness could not close it itself; the close is yours.`
+    body: `${id} is merged and every merge-review verdict is recorded (${n}). The harness could not close it itself; the close is yours.${unlanded ? ` ${unlanded}` : ''}`
   }, 'harness');
 }
 

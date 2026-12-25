@@ -44,10 +44,15 @@ function walkFiles(rootDir) {
   return out;
 }
 
+// The one allowed use of a denylisted name (Lime's ruling, card 598): the public repo's own
+// address, which the updater and repo links need. Exact and case-sensitive; only ".git" may extend it.
+const PUBLIC_REPO = 'LimeBlossom/agent-camp';
+const PUBLIC_REPO_RE = new RegExp(`(?<![\\w-])${PUBLIC_REPO}(?=(?:\\.git)?(?!\\.?[\\w-]))`, 'g');
+
 function findLeak(text, relPath) {
   const pathHit = DENY_RE.exec(relPath);
   if (pathHit) return pathHit[0];
-  const contentHit = DENY_RE.exec(unescapeText(text));
+  const contentHit = DENY_RE.exec(unescapeText(text).replace(PUBLIC_REPO_RE, ''));
   if (contentHit) return contentHit[0];
   return null;
 }
@@ -67,6 +72,7 @@ function auditTree(rootDir) {
 }
 
 module.exports = {
+  identityBrandOffenders: (dir) => identityBrandOffenders(dir),
   DENYLIST_ROT13,
   DENY_RE,
   rot13,
@@ -96,9 +102,26 @@ function brandWarnings(dir) {
   return warnings;
 }
 
+// The files that name the installed app must carry Camp's name, so these fail the audit.
+// The deep-link scheme and hire format id stay, as does the credit (package.json's author).
+const IDENTITY_FILES = ['package.json', 'src/renderer/index.html', 'src/shared/themePack.ts', 'src/shared/updateState.ts'];
+const IDENTITY_DIR = 'src/renderer/src/i18n/locales';
+const OLD_NAME_RE = /munder[ -]difflin(?!\/hire@)|munderdifflin(?!:\/\/|\s*$)|munderdiffl(?!in)|poke camp/i;
+
+function identityBrandOffenders(rootDir) {
+  const list = (rel) => (fs.existsSync(path.join(rootDir, rel)) ? fs.readdirSync(path.join(rootDir, rel)) : []);
+  const files = [
+    ...IDENTITY_FILES,
+    ...list('.').filter((name) => /^electron-builder.*\.yml$/.test(name)),
+    ...list(IDENTITY_DIR).map((name) => `${IDENTITY_DIR}/${name}`),
+  ].filter((rel) => fs.existsSync(path.join(rootDir, rel)));
+  return files.flatMap((rel) => fs.readFileSync(path.join(rootDir, rel), 'utf8').split('\n')
+    .flatMap((line, i) => (OLD_NAME_RE.test(line) ? [`${rel}:${i + 1}: old app name`] : [])));
+}
+
 if (require.main === module) {
   const targetDir = path.resolve(process.argv[2] || path.join(__dirname, '..'));
-  const offenders = auditTree(targetDir);
+  const offenders = [...auditTree(targetDir), ...identityBrandOffenders(targetDir)];
   for (const line of brandWarnings(targetDir)) console.warn(`WARN ${line}`);
   if (offenders.length > 0) {
     console.error(`public-export-audit FAILED (${offenders.length} file(s)):`);

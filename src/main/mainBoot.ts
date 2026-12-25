@@ -44,7 +44,7 @@ import { WorkerWakeWatchdog } from './workerWake';
 import { StuckEscalator, ledgerParkDeps } from './stuckEscalation';
 import { type NudgeCard, TodoNudger } from './todoNudge';
 import { tasksOf } from '../shared/dormantWake';
-import { allowQuit, allWindows, persist, syncKeepAwake, syncMissions, externalRestartQuitting } from './mainPty';
+import { allowQuit, allWindows, persist, syncKeepAwake, syncMissions } from './mainPty';
 import { createWindow, installAppMenu, mainWindow } from './mainWindow';
 import { breakerToast, liveWebContents, ptyForAgent, runBreakerBeat, slackReplyConfigPath, syncContextTriggers, writeFleetSnapshot } from './mainBeats';
 import { enabledWebhookEndpoints, gotInstanceLock, handleHireLink, startSlackServer, startWebhookServer } from './mainSlack';
@@ -166,6 +166,8 @@ export function installBoot(): void {
   // Card 3045: the router's merge evaluation and merge preflights run in this child entry, built beside index.js.
   setMergeEvalEntry(join(__dirname, 'mergeEvalChild.js'));
   hive.setUserConfigHome(homedir());
+  hive.readStudioHookLimits = () => readConfig().studioHookLimits;
+  hive.blindVotesConfig = () => readConfig().visualBlindVotes;
   control = new ControlRegistry(ev => hive.appendLog(ev));
   control.onChange((agentId, s) => {
     try { liveWebContents()?.send('control:changed', { agentId, paused: s.paused, halted: s.halted, version: s.version }); } catch { /* window tore down */ }
@@ -564,7 +566,8 @@ export function installBoot2(): void {
     if (process.platform === 'linux' && app.isPackaged) {
       try { watchExternalRestart(externalRestartPath, campPid, (request) => { void quitForExternalRestart(request); }); }
       catch (error) { console.error('[camp-restart] watch:', error); }
-      if (externalRestartQuitting) return;
+      // Set at once when a request was already waiting; the quit flag follows the drain.
+      if (hive.gateDrainHolds.has('external')) return;
     }
     armSnipHotkey();
     configWatcher = startConfigWatcher({ onReload: (config) => {

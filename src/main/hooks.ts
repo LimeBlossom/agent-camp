@@ -43,7 +43,8 @@ import { matchingLines } from './jsonlFollow';
 import { MEMORY_GUARD_ID, memoryInPlaceEditDeny, memoryWriteEnded, memoryWriteStarted } from './memoryGuard';
 import { checkBossStopGuard } from './bossStopGuard';
 import { LostSendWatch, denyReasonFor } from './lostSend';
-import { runStudioHooks, type StudioHookOptions } from './studioHooks';
+import { checkFailedDeny, runStudioHooks, type StudioHookEvent, type StudioHookInput, type StudioHookOptions, type StudioHookResult } from './studioHooks';
+import { studioHookLimits, type StudioHookLimits } from './studioHookLimits';
 import type { HelperMode, HelperPlan } from './claudeHelper';
 import { capSpillRead, discardShimSaves, excerptToolOutput, ImagePreviews, TOOL_OUTPUT_DIR, type ImageResize } from './contextSavers';
 import { baseRefNotice, baseRefFailureText } from './baseRefNotice';
@@ -102,6 +103,9 @@ interface HookPayload {
   truncated?: string[];
   saved_output?: Record<string, { file?: string; chars?: number; lines?: number }>;
 }
+
+/** Engines whose bridge closes its side right after sending (hiveDocs PI_EXTENSION, OPENCODE_PLUGIN): a hang-up there refused nothing. */
+const SEND_ONLY_BRIDGES = new Set<string>(['pi', 'opencode']);
 
 /** The agent id and event name in the first bytes of a frame (shims send them first). */
 function frameSender(prefix: Buffer): { agentId: string | null; event: string | null } {
@@ -185,14 +189,17 @@ export class HookServer {
   }
   /** Agents whose outbox-writing command a guard denied (lostSend.ts). */
   readonly lostSends = new LostSendWatch();
-  /** Budgets handed to every studio hook run; a test on a starved machine widens them so a slow hook is not dropped. */
+  /** Replaces the studioHookLimits setting for every studio hook run; a test on a starved machine widens the limits here. */
   studioHookOptions: StudioHookOptions = {};
+  private refusedHookLimits: string | undefined;
   private codexBossResume: { agentId: string; sessionId: string } | null = null;
   /** agent|event → when its last hook-event line was written and how many were skipped since. */
   private hookEventLogged = new Map<string, { ts: number; suppressed: number }>();
   private server: Server | null = null;
   // PreToolUse cannot return context without changing Antigravity's permission decision.
   private agyAdvisories = new Map<string, { expiresAt: number; messages: Set<string> }>();
+  /** agy sessions whose Boss already got the roster this turn; cleared at Stop so the next turn gets a fresh one. */
+  private agyRosterSent = new Set<string>();
   /** agentId → the live session's transcript file, learned from hook payloads.
    *  Lets the harness read per-agent telemetry (e.g. current context size)
    *  even when several agents share one cwd. */
@@ -276,9 +283,12 @@ export class HookServer {
         pending = Buffer.alloc(0);
         let payload: HookPayload = {};
         try { payload = JSON.parse(frame); } catch { /* ignore */ }
+        const startedAt = Date.now();
+        let replied = false;
+        conn.on('close', () => { if (!replied) this.logShimGaveUp(payload, Date.now() - startedAt); });
         let res: unknown = {};
-        try { res = await this.handle(payload); } catch { res = {}; }
-        if (!conn.destroyed) conn.end(JSON.stringify(res ?? {}));
+        try { res = await this.handle(payload); } catch (e) { res = this.checkFailed(payload, e, Date.now() - startedAt); }
+        if (!conn.destroyed) conn.end(JSON.stringify(res ?? {}), (err?: Error | null) => { if (!err) replied = true; });
       });
       conn.on('error', () => { /* shim hung up — ignore */ });
     });
@@ -302,6 +312,7 @@ export class HookServer {
     try { this.server?.close(); } catch { /* noop */ }
     this.server = null;
     this.agyAdvisories.clear();
+    this.agyRosterSent.clear();
     this.codexBossResume = null;
     const sock = this.hive.sockPath();
     try { if (sock && existsSync(sock)) rmSync(sock); } catch { /* noop */ }
@@ -347,7 +358,7 @@ export class HookServer {
       bossPushOwners,
       isBoss
     };
-    const memoryDeny = shell !== null ? memoryInPlaceEditDeny(shell) : null;
+    const memoryDeny = shell !== null ? memoryInPlaceEditDeny(shell, root) : null;
     if (memoryDeny) {
       this.hive.appendLog({ kind: 'guard-deny', agentId, command, reason: memoryDeny, guard: MEMORY_GUARD_ID });
       return this.denied(agentId, command, memoryDeny);
@@ -571,6 +582,9 @@ export class HookServer {
       this.hive.appendLog({ kind: 'hook-frame-truncated', agentId: agentId ?? null, event, tool: p.tool_name ?? null, fields: p.truncated });
     }
 
+    // The turn ends here even when HALT returns early below, so the next turn gets a fresh roster.
+    if (event === 'Stop' && agentId && p.provider === 'antigravity' && p.session_id) this.agyRosterSent.delete(JSON.stringify([agentId, p.session_id]));
+
     // 7C.3 — a graceful operator HALT overrides everything (incl. the inbox
     // drain below): stop the agent CLEANLY at this hook boundary rather than
     // killing the PTY. session_id is in the payload for a later --resume.
@@ -686,7 +700,7 @@ export class HookServer {
       }
       const stopProvider = this.hive.agentProvider?.(agentId) ?? p.provider ?? 'claude';
       if (event === 'Stop' && stopProvider !== 'claude') {
-        const studioStop = await runStudioHooks('Stop', p, this.studioHookOptions);
+        const studioStop = await this.studioHooks('Stop', p, agentId, stopProvider);
         if (studioStop?.decision === 'block') {
           this.emit(agentId, event, p, true);
           return studioStop.response;
@@ -732,9 +746,19 @@ export class HookServer {
     if (event === 'PreInvocation' && agySession) {
       const pending = this.agyAdvisories.get(agySession);
       this.agyAdvisories.delete(agySession);
-      if (pending && pending.expiresAt > Date.now()) {
+      // agy has no SessionStart/UserPromptSubmit, so the Boss gets its roster (with ctx NN%) on the
+      // first PreInvocation of each turn; later PreInvocations in the same turn stay quiet.
+      const agyRoster = agentId && this.hive.isGod(agentId) && !this.agyRosterSent.has(agySession)
+        ? this.hive.rosterContext((id) => this.contextFor(id)) : null;
+      if (agyRoster) {
+        if (this.agyRosterSent.size >= MAX_AGY_ADVISORY_SESSIONS) this.agyRosterSent.clear();
+        this.agyRosterSent.add(agySession);
+      }
+      const live = pending && pending.expiresAt > Date.now() ? [...pending.messages] : [];
+      const parts = [agyRoster, ...live].filter(Boolean);
+      if (parts.length) {
         this.emit(agentId, event, p);
-        return { hookSpecificOutput: { hookEventName: event, additionalContext: [...pending.messages].join('\n\n') } };
+        return { hookSpecificOutput: { hookEventName: event, additionalContext: parts.join('\n\n') } };
       }
     }
 
@@ -748,7 +772,7 @@ export class HookServer {
       const provider = this.hive.agentProvider?.(agentId) ?? p.provider ?? 'claude';
       if (provider !== 'claude' || this.hive.isGod(agentId)) discardShimSaves(p.saved_output);
       if (provider !== 'claude') {
-        const studio = await runStudioHooks('PreToolUse', { ...p, engine: provider }, this.studioHookOptions);
+        const studio = await this.studioHooks('PreToolUse', { ...p, engine: provider }, agentId, provider);
         if (studio?.decision === 'deny') {
           this.hive.appendLog({ kind: 'guard-deny', agentId, tool: p.tool_name, reason: studio.reason, guard: studio.script ?? null });
           this.emit(agentId, event, p);
@@ -792,7 +816,7 @@ export class HookServer {
       const provider = this.hive.agentProvider?.(agentId) ?? p.provider ?? 'claude';
       if (provider !== 'claude' || this.hive.isGod(agentId)) discardShimSaves(p.saved_output);
       if (provider !== 'claude') {
-        const studio = await runStudioHooks('PostToolUse', p, this.studioHookOptions);
+        const studio = await this.studioHooks('PostToolUse', p, agentId, provider);
         if (studio?.additionalContext) studioPostContext = studio.additionalContext;
       } else if (!this.hive.isGod(agentId)) {
         const safeId = agentId.replace(/[^A-Za-z0-9_-]/g, '_');
@@ -894,8 +918,70 @@ export class HookServer {
     } catch { /* notifications unsupported on this platform — ignore */ }
   }
 
+  /** The agent and engine of a tool call Camp guards for a non-Claude worker; null for any other event. */
+  private guardedCall(p: HookPayload): { agentId: string; engine: string } | null {
+    // A frame can be any JSON, null included.
+    const agentId = p?.agent_id;
+    if (!agentId || p.hook_event_name !== 'PreToolUse') return null;
+    const engine = this.hive.agentProvider?.(agentId) ?? p.provider ?? 'claude';
+    return engine === 'claude' || SEND_ONLY_BRIDGES.has(engine) ? null : { agentId, engine };
+  }
+
+  /** The answer when handle() threw: a guarded call is refused, anything else passes. */
+  private checkFailed(p: HookPayload, e: unknown, ms: number): unknown {
+    const guarded = this.guardedCall(p);
+    if (!guarded) return {};
+    const detail = e instanceof Error ? e.message : String(e);
+    try {
+      this.hive.appendLog({
+        kind: 'studio-hook-unanswered', ...guarded, event: 'PreToolUse', tool: p.tool_name, hook: 'camp', hookKind: 'guard',
+        reason: 'error', ms, refused: true, detail
+      });
+    } catch (err) { console.error('[hive] could not log a failed safety check:', err); }
+    return checkFailedDeny(detail);
+  }
+
+  /** A non-Claude shim that closed a PreToolUse before Camp's answer reached it has refused the call. */
+  private logShimGaveUp(p: HookPayload, ms: number): void {
+    const guarded = this.guardedCall(p);
+    if (!guarded) return;
+    this.hive.appendLog({
+      kind: 'studio-hook-unanswered', ...guarded, event: 'PreToolUse', tool: p.tool_name, hook: 'camp-shim', hookKind: 'guard',
+      reason: 'shim-gave-up', ms, limitMs: this.hookLimits().shimMs, refused: true
+    });
+  }
+
+  private hookLimits(): StudioHookLimits {
+    const { limits, refused } = studioHookLimits(this.getConfig()?.studioHookLimits);
+    if (refused !== this.refusedHookLimits) {
+      this.refusedHookLimits = refused;
+      if (refused !== undefined) this.hive.appendLog({ kind: 'studio-hook-limits-refused', used: limits, reason: refused });
+    }
+    return limits;
+  }
+
+  /** Runs the studio hooks of one event with the configured limits; each hook that gave no answer gets a log row. */
+  private studioHooks(event: StudioHookEvent, input: StudioHookInput, agentId: string | undefined, engine: string): Promise<StudioHookResult | null> {
+    const limits = this.hookLimits();
+    const own = this.studioHookOptions;
+    return runStudioHooks(event, input, {
+      perHookTimeoutMs: limits.adviceMs,
+      totalBudgetMs: limits.adviceTotalMs,
+      guardBudgetMs: limits.guardMs,
+      ...own,
+      onWarn: (w) => {
+        this.hive.appendLog({
+          kind: 'studio-hook-unanswered', agentId, engine, event, tool: input.tool_name, hook: w.script, hookKind: w.kind,
+          reason: w.reason, ms: w.ms, limitMs: w.limitMs, refused: w.refused, detail: w.detail
+        });
+        own.onWarn?.(w);
+      },
+      onUnlisted: (hook) => this.hive.appendLog({ kind: 'studio-hook-unlisted', event: 'PreToolUse', hook })
+    });
+  }
+
   /** Tell the renderer a tool call was gated/denied (#7C.1) so it can surface it
-   *  (toast / control strip) — distinct from the avatar hook stream. */
+   *  (toast / control strip). Distinct from the avatar hook stream. */
   private emitControl(agentId: string, tool: string | undefined, reason: string | undefined): void {
     this.getWebContents()?.send('control:approvalRequest', { agentId, tool, reason });
   }

@@ -475,10 +475,10 @@ function createLimitBeatHarness(overrides = {}) {
       inbox: () => [],
       appendLog: (evt) => logged.push(evt),
       root: () => null,
-      send: () => {}
+      send: () => {},
+      ownWorkReason: () => 'doing-card'
     },
     tasksOf: (t) => t.tasks ?? [],
-    dormantWakeReason: () => 'doing-card',
     closingTime: { isActive: () => closingActive },
     turnsHeld: () => false,
     ptyForAgent: (id) => ptyToAgent.get('pty-fuecoco') === id ? 'pty-fuecoco' : null,

@@ -84,11 +84,14 @@ export function getEngineThresholds(config: EngineConfig = {}): EngineThresholds
  *  (Lime 11-19); art kinds keep the Codex-first walk, which Codex reserves quota for. */
 const CLAUDE_FIRST: EngineId[] = ['claude', 'agy-claude', 'agy'];
 const CODEX_FIRST: EngineId[] = ['codex', 'claude', 'agy-claude', 'agy'];
+/** Writing starts on the writing model, which runs on agy (Lime 2026-11-28). */
+const AGY_FIRST: EngineId[] = ['agy', 'claude', 'agy-claude'];
 export const KIND_ENGINES: Record<WorkKind, readonly EngineId[]> = {
   code: CLAUDE_FIRST,
   research: CLAUDE_FIRST,
-  writing: CLAUDE_FIRST,
+  writing: AGY_FIRST,
   design: CLAUDE_FIRST,
+  'game-design': CLAUDE_FIRST,
   'neural-net': CLAUDE_FIRST,
   coverage: CLAUDE_FIRST,
   splat: CODEX_FIRST,
@@ -97,9 +100,11 @@ export const KIND_ENGINES: Record<WorkKind, readonly EngineId[]> = {
   video: CODEX_FIRST
 };
 
-/** The engines a spawn of this kind walks; an absent or unknown kind is code. */
-export function defaultEnginesForKind(kind: unknown): EngineId[] {
-  return [...(isWorkKind(kind) ? KIND_ENGINES[kind] : KIND_ENGINES.code)];
+/** The engines a spawn of this kind walks; an absent or unknown kind is code. With agy off
+ *  (shared/noSonnet.ts agyOn) writing walks none of the agy engines. */
+export function defaultEnginesForKind(kind: unknown, agy = true): EngineId[] {
+  const engines = isWorkKind(kind) ? KIND_ENGINES[kind] : KIND_ENGINES.code;
+  return kind === 'writing' && !agy ? engines.filter((e) => !e.startsWith('agy')) : [...engines];
 }
 
 /**
@@ -107,14 +112,14 @@ export function defaultEnginesForKind(kind: unknown): EngineId[] {
  * keeps the tier walk Lime configured, so only a non-hard request with none of those gets the
  * kind defaults (undefined means "leave the request's engines alone").
  */
-export function spawnRequestEngines(req: { hard: boolean; engines?: unknown; command?: unknown; provider?: unknown; kind?: unknown }): EngineId[] | undefined {
+export function spawnRequestEngines(req: { hard: boolean; engines?: unknown; command?: unknown; provider?: unknown; kind?: unknown }, agy = true): EngineId[] | undefined {
   if (req.hard || req.engines !== undefined || req.command || req.provider) return undefined;
-  return defaultEnginesForKind(req.kind);
+  return defaultEnginesForKind(req.kind, agy);
 }
 
 /** What the Boss reads about engines: Camp picks them, so only kind and difficulty are taught. */
 export const SPAWN_KIND_PROSE = `Camp picks the engine from \`kind\` (${WORK_KINDS.join('|')}): code, research, writing, design and neural-net
-never run on Codex; art kinds start on Codex, but only when the worker's own judgment of a look or the images it
+never run on Codex; writing starts on Neon while agy is in the model tiers, art kinds start on Codex, but only when the worker's own judgment of a look or the images it
 makes are the deliverable: a visual check is code, and ${VISUAL_CHECK_POINTER}. \`difficulty\` (easy|normal|hard)
 picks the model tier. Name \`provider\` only to override; Lime's engine reservations still apply.`;
 

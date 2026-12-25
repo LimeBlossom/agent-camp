@@ -18,13 +18,13 @@ const NEGATIVE = /^(?:no|nope|nah|not|wait|hold|reject(?:ed)?|don'?t|do not|bad)
 /** Allowlist words that, followed by more words, hedge an approval ("good but fix X"): for the Boss, not the worker. */
 const HEDGE_LEADS = ['good', 'approve', 'approved', 'merge', 'lgtm', 'looks good', 'ship it', 'merge it', "it's fine", 'fine', 'ok', 'okay', 'yes'];
 
-/** Trim, lowercase, straight apostrophes, collapsed spaces; markdown quotes and trailing . ! and emoji dropped. */
+/** Straight apostrophes, trimmed, opening markdown quotes dropped; case and line breaks kept. */
+const cleanAnswer = (a: string): string => a.replace(/[\u2018\u2019]/g, "'").trim().replace(/^[\s`'"*_]+/, '');
+
+/** cleanAnswer, lowercase, collapsed spaces; trailing markdown quotes, . ! and emoji dropped. */
 const normAnswer = (a: string): string =>
-  a
-    .replace(/[\u2018\u2019]/g, "'")
-    .trim()
+  cleanAnswer(a)
     .toLowerCase()
-    .replace(/^[\s`'"*_]+/, '')
     .replace(/[\s`'"*_.!\p{Extended_Pictographic}\u200d\ufe0f]+$/u, '')
     .replace(/\s+/g, ' ');
 
@@ -56,16 +56,92 @@ export function isPlainRejection(a: string): boolean {
     && !/^no\b.*\b(?:go ahead|merge it|ship it|it'?s fine|looks good|approved)\b/.test(n);
 }
 
-/** classifyApproveAnswer for an answer to the ask `entry`: an option label the ask flagged as approving (ask_lime approve_answers)
- *  approves exactly, whatever the label says; any other answer reads as before. */
-export function classifyAskAnswer(entry: { approves?: unknown } | undefined, a: string): ApproveClass {
-  const approves = Array.isArray(entry?.approves) ? entry.approves : [];
-  const n = normAnswer(a);
-  if (n && approves.some((l) => typeof l === 'string' && normAnswer(l) === n)) return 'approve';
-  return classifyApproveAnswer(a);
+interface AskOptions { answers?: unknown; approves?: unknown }
+
+const labelsOf = (v: unknown): string[] => (Array.isArray(v) ? v.filter((l): l is string => typeof l === 'string' && !!normAnswer(l)) : []);
+
+/** What may follow a picked label: the end, a space, closing punctuation or a dash. Not "B-roll", "B's" or "1.5". */
+const LABEL_END = /^(?:$|\s|[.,](?!\d)|[;:!?)\]*_`"\u2013\u2014]|-(?=\s)|'(?!\p{L}))/u;
+/** "A darker one" opens with an article, not with option A. */
+const ARTICLE = /^\s+\p{L}/u;
+
+/** The option an answer opens with and the words after it. The longest label wins, so "Publish later" is not "Publish". */
+function pickedOption(labels: string[], a: string): { label: string; rest: string } | undefined {
+  const text = cleanAnswer(a);
+  for (const label of [...labels].sort((x, y) => y.length - x.length)) {
+    const key = cleanAnswer(label);
+    if (text.slice(0, key.length).toLowerCase() !== key.toLowerCase()) continue;
+    const rest = text.slice(key.length);
+    if (!LABEL_END.test(rest) || (key.toLowerCase() === 'a' && ARTICLE.test(rest))) continue;
+    return { label, rest };
+  }
+  return undefined;
+}
+
+/** True when `text` names `label` as its own word. A one-letter label matches in its own case only ("a" is a word). */
+function namesLabel(text: string, label: string): boolean {
+  const key = cleanAnswer(label);
+  const escaped = key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?<![\\p{L}\\p{N}])${escaped}(?![\\p{L}\\p{N}])`, key.length === 1 ? 'u' : 'iu').test(text);
+}
+
+/** Whole remarks that may follow a picked option and leave it as it is. Words not known here go to the Boss: that costs one Boss
+ *  turn, while a change request read as a remark merges work Lime did not approve. */
+const REMARKS: ReadonlySet<string> = new Set([
+  ...APPROVE_ALLOWLIST, 'please', 'thanks', 'thank you', 'thx', 'as is', 'as-is', 'as shown', 'great', 'perfect', 'nice', 'nice work', 'good work', 'great work',
+  'looks great', 'looks nice', 'love it', 'i love it', 'i like it', 'i like this one'
+]);
+/** A reason for the pick, as a closed phrase: "B because it reads better". Free words after "because" could carry a request. */
+const REASON = /^because (?:(?:it|that|this) )?(?:reads|looks|sounds|feels|works|flows|is) (?:(?:much|way|a lot) )?(?:better|clearer|cleaner|nicer|right|good|great)$/;
+/** Punctuation between a label, or a comma, and the words after it. */
+const LEAD_PUNCTUATION = /^[\s,:)\]*_`"\u2013\u2014-]+/;
+
+/** True when `words` say nothing about how the option should be: empty, a known remark, or a plain reason for the pick. */
+function harmlessWords(words: string): boolean {
+  const n = normAnswer(words.replace(LEAD_PUNCTUATION, ''));
+  return !n || REMARKS.has(n) || REASON.test(n);
+}
+
+/** True unless every part of the words after a picked option is known to leave it as it is, so the answer is the Boss's to read.
+ *  Closed lists only: reading free English as harmless has merged work Lime asked to have changed. */
+function limitsPick(rest: string, others: string[]): boolean {
+  return others.some((l) => namesLabel(rest, l)) || !rest.split(/[.!;,\n]+/).every(harmlessWords);
+}
+
+/** True when an answer to the ask `entry` opens with an offered label that the ask does not mark as approving. */
+export function picksOtherLabel(entry: AskOptions | undefined, a: string): boolean {
+  const approves = labelsOf(entry?.approves);
+  const pick = pickedOption([...labelsOf(entry?.answers), ...approves], a);
+  return !!pick && !approves.some((l) => normAnswer(l) === normAnswer(pick.label));
+}
+
+/** True when `a` picks an approving label and says more than a remark: the Boss reads it, and the visual PASS of the work stands. */
+export function hedgesApprovingPick(entry: AskOptions | undefined, a: string): boolean {
+  const approves = labelsOf(entry?.approves);
+  const pick = pickedOption([...labelsOf(entry?.answers), ...approves], a);
+  return !!pick && !picksOtherLabel(entry, a) && classifyAskAnswer(entry, a) === 'ambiguous';
+}
+
+/** classifyApproveAnswer for an answer to the ask `entry`. An ask that states which of its option labels approve (ask_lime
+ *  approve_answers) gives a picked label its meaning: an approving one approves, alone or with words known to leave it as it is, and
+ *  with any other words is ambiguous, for the Boss; any other label never approves. An ask without `approves` reads the answer alone. */
+export function classifyAskAnswer(entry: AskOptions | undefined, a: string): ApproveClass {
+  const read = classifyApproveAnswer(a);
+  if (!Array.isArray(entry?.approves)) return read;
+  const approving = new Set(labelsOf(entry.approves).map(normAnswer));
+  if (approving.has(normAnswer(a))) return 'approve';
+  const labels = [...new Set([...labelsOf(entry.answers), ...labelsOf(entry.approves)])];
+  const pick = pickedOption(labels, a);
+  if (pick && approving.has(normAnswer(pick.label))) {
+    if (pick.rest.includes('?')) return read === 'question' ? 'question' : 'ambiguous';
+    return limitsPick(pick.rest, labels.filter((l) => l !== pick.label)) ? 'ambiguous' : 'approve';
+  }
+  if (read !== 'approve') return read;
+  if (pick) return 'change';
+  return approving.size ? 'approve' : 'ambiguous';
 }
 
 /** True when `text` asks a question rather than answering the ask `entry`: the intake leaves the ask open and unanswered. */
 export function isQuestionAnswer(entry: object | undefined, text: string): boolean {
-  return classifyAskAnswer(entry as { approves?: unknown } | undefined, text) === 'question';
+  return classifyAskAnswer(entry as AskOptions | undefined, text) === 'question';
 }

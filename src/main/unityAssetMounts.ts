@@ -135,6 +135,9 @@ function missingFiles({ src, dst, file }: AssetMount): string[] {
   });
 }
 
+/** One bash word that reads back as `s`, whatever it holds. */
+export const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`;
+
 /** Why `mounts` would not fit on the bwrap command line, with the way to fill the checkout, or null. */
 export function mountLimitReason(project: string, source: string, mounts: AssetMount[], env: Record<string, string | undefined>): string | null {
   const stringBytes = (s: string): number => Buffer.byteLength(s) + 1 + POINTER_BYTES;
@@ -145,7 +148,7 @@ export function mountLimitReason(project: string, source: string, mounts: AssetM
   const files = mounts.flatMap(missingFiles);
   const named = files.slice(0, MISSING_FILES_NAMED).map((f) => relative(project, f)).join(', ');
   const fix = os_.fs.existsSync(join(project, ART_FILL_SCRIPT))
-    ? `Run \`bash ${join(project, ART_FILL_SCRIPT)} ${project}\``
+    ? `Run \`bash ${shellQuote(join(project, ART_FILL_SCRIPT))} ${shellQuote(project)}\``
     : `Copy the missing files from the main checkout ${source} into ${project}`;
   return `${MOUNT_LIMIT_PREFIX}${project} lacks ${files.length} gitignored art files (${named}, ...), too many to mount one by one. ${fix}, then submit again.`;
 }

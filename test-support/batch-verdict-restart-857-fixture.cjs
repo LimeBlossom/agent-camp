@@ -9,6 +9,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('./load-ts.cjs');
 const rmTree = require('./rm-tree.cjs');
+const { until: waitUntil } = require('./wait.cjs');
 
 require('./fixture-identity.cjs');
 
@@ -32,18 +33,10 @@ const git = (cwd, ...args) => {
   return r.stdout.trim();
 };
 
-const tick = (ms = 25) => new Promise((resolve) => setTimeout(resolve, ms));
-
 // Waits for the queue itself to drain, not a timer; the test runner timeout is the backstop.
 const settle = (hive) => hive.campSuiteQueue;
-// Every gate sleeps this long when slowGateMs is set: longer than the old 2500ms settle tick; the old 3000ms until fails on the gates that run in sequence, so a wall-clock wait fails deterministically.
-const SLOW_GATE_MS = 2600;
-
-// Waits on the condition itself with no deadline: the test runner's own timeout bounds a hang, so load can't turn a slow wait into a wrong assertion.
-const untilTrue = async (cond) => { while (!cond()) await tick(10); };
-
-// No deadline either: the runner's timeout bounds a hang, so load cannot turn a slow wait into a silent false.
-const until = async (cond) => { await untilTrue(cond); return true; };
+// until() from wait.cjs, returning true so a test can assert on it. No deadline: the runner's timeout bounds a hang.
+const until = async (cond) => { await waitUntil(cond); return true; };
 
 // A repo with master (w/a, w/b, w/c, w/d branches) and dev (x/1, x/2), and a hive home. newHive() is one Camp process:
 // calling it again after a hold is the restart (the same files, a fresh in-memory state).
@@ -91,7 +84,6 @@ function floor(t, opts = {}) {
       hive.gates.push(files);
       if (name) hive.started.push(name);
       hive.marker = hive.batchGateRun;
-      if (o.slowGateMs) await tick(o.slowGateMs);
       if (o.onGate) o.onGate(hive, plan, files);
       if (name && o.block.includes(name)) await new Promise((resolve) => { hive.unblock[name] = resolve; });
       if (o.throwOn && files.includes(o.throwOn)) throw new Error('gate crashed');
@@ -134,7 +126,9 @@ const declineThenMoveMain = async (t) => {
   return f;
 };
 
-const { DRAIN_CAP_MS, DRAIN_GATE_CAP_MS, DRAIN_POLL_MS, drainVerdict, RestartResumer } = resumeModule;
+const { DRAIN_CAP_MS, DRAIN_POLL_MS, drainVerdict, RestartResumer } = resumeModule;
+// Card 914: only a window close has a gate cap.
+const DRAIN_GATE_CAP_MS = closeModule.CLOSE_GATE_CAP_MS;
 
 // ── the hold on the lane while Camp drains ───────────────────────────────────────────────────────────────────────
 
@@ -209,7 +203,7 @@ function externalDrain(hive, over = {}) {
   const logs = [];
   const flags = { quitting: true };
   const run = () => extModule.drainForExternalRestart({
-    token: 'tok', capMs: resumeModule.DRAIN_GATE_CAP_MS,
+    token: 'tok', capMs: DRAIN_GATE_CAP_MS,
     hold: () => hive.holdGateDrain('external'),
     release: () => { hive.releaseGateDrain('external'); flags.quitting = false; },
     drain: async () => { await until(() => !hive.batchGateRun, 5000); return { capped: false }; },
@@ -235,7 +229,7 @@ function externalQuit(hive, over = {}) {
   const campQuit = quitModule.createCampQuit({ log: (row) => logs.push(row), teardown: () => { throw new Error('teardown failed'); } });
   const teardownAndQuit = watchdogModule.createTeardownAndQuit({ setQuitting: (q) => { hive.quitting = q; }, watchdog, quit: (via) => campQuit(via) });
   const quitFor = extModule.createQuitForExternalRestart({
-    capMs: resumeModule.DRAIN_GATE_CAP_MS,
+    capMs: DRAIN_GATE_CAP_MS,
     quitting: () => flags.externalRestartQuitting || flags.allowQuit,
     setExternalRestartQuitting: (v) => { flags.externalRestartQuitting = v; },
     setAllowQuit: (v) => { flags.allowQuit = v; },
@@ -254,4 +248,4 @@ function externalQuit(hive, over = {}) {
   return { quitFor, flags, logs, errors, exits, timers, watchdog, teardownAndQuit };
 }
 
-module.exports = { HiveManager, soft, resumeModule, closeModule, quitModule, watchdogModule, CampRestartController, git, tick, SLOW_GATE_MS, settle, until, untilTrue, floor, used, skipped, declineThenMoveMain, DRAIN_CAP_MS, DRAIN_GATE_CAP_MS, DRAIN_POLL_MS, drainVerdict, RestartResumer, heldFloor, controllerFixture, createCloseDrain, closeFixture, extModule, externalDrain, externalQuit };
+module.exports = { HiveManager, soft, resumeModule, closeModule, quitModule, watchdogModule, CampRestartController, git, settle, until, floor, used, skipped, declineThenMoveMain, DRAIN_CAP_MS, DRAIN_GATE_CAP_MS, DRAIN_POLL_MS, drainVerdict, RestartResumer, heldFloor, controllerFixture, createCloseDrain, closeFixture, extModule, externalDrain, externalQuit };

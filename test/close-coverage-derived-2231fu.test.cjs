@@ -65,7 +65,7 @@ test('a merged card closes with the derived coverage written on it and no mail t
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
-  hive.writeTasks([{ createdAt: '2026-12-12T00:00:00Z', ...card({ testsReady: ready([{ step: 3, why: 'docs only' }]), reviewPassed: passed() }) }]);
+  hive.writeTasks([{ createdAt: '2026-12-12T00:00:00Z', ...card({ testsReady: ready([{ step: 3, why: 'docs only' }]), reviewPassed: passed(), replayedHead: REVIEWED, merges: [{ sha: REVIEWED, repo: '/r', target: 'lime/local' }] }) }]);
   hive.reviewFindingIdsOf = () => [];
   const sent = [];
   hive.send = (m) => { sent.push(m); };

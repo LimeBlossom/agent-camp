@@ -211,9 +211,6 @@ PY
   return { claudeDir, hooksDir, tracePath, readTrace, clearTrace };
 }
 
-const STUDIO_HOOK_TEST_TIMEOUT_MS = 30_000;
-const STUDIO_HOOK_TEST_BUDGET_MS = 60_000;
-
 async function setupFloor(t, { agentId = 'charmander-1', provider = 'antigravity', isGod = false, tasks = [], control } = {}) {
   const home = tmpDir();
   t.after(() => rmTree(home));
@@ -228,7 +225,10 @@ async function setupFloor(t, { agentId = 'charmander-1', provider = 'antigravity
   const hive = new HiveManager(() => home);
   hive.setUserConfigHome(home);
   fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
-  fs.writeFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({ mcpServers: { camp: { command: 'node', args: ['s.js'] } } }));
+  // The agy spawn check needs a camp script that exists; the bundled one is only in a build.
+  const campScript = path.join(home, 'camp-server.js');
+  fs.writeFileSync(campScript, '');
+  hive.setCampMcpServerPath(campScript);
   await hive.ensureAgent({
     id: agentId,
     name: isGod ? 'Boss' : 'Charmander',
@@ -238,15 +238,23 @@ async function setupFloor(t, { agentId = 'charmander-1', provider = 'antigravity
   });
   fs.writeFileSync(path.join(hive.root(), 'tasks.json'), JSON.stringify({ tasks }), 'utf8');
   const server = new HookServer(hive, () => null, () => CONFIG, control);
-  // Real hooks time out at 2.5 s / 4 s and fail open; a starved full suite must not drop one, so the budgets are wide here.
-  server.studioHookOptions = { perHookTimeoutMs: STUDIO_HOOK_TEST_TIMEOUT_MS, totalBudgetMs: STUDIO_HOOK_TEST_BUDGET_MS };
+  // Real hooks have time limits (studioHookLimits.ts). These tests wait for the hook to end, however slow the machine: 0 is execFile's "no timeout".
+  server.studioHookOptions = { perHookTimeoutMs: 0, totalBudgetMs: Infinity, guardBudgetMs: Infinity };
   return { home, hive, server, fixture };
 }
 
 // The shims fail open after 5 s of silence; HIVE_HOOK_SHIM_WAIT_MS=0 removes that timer so the shim ends on the server's verdict (reply or close), never on a clock.
-function runShimOnce(shimPath, args, { env, stdin }) {
+// A shim its test did not wait out (failed assertion, test timeout) is killed, so it cannot hold the file open.
+// A shim that never exits is no pass condition to wait on: the hang guard kills it (status null fails the test) inside the 120 s file limit, so no test needs a timeout of its own.
+const SHIM_HANG_GUARD_MS = 60000;
+const liveShims = new Set();
+test.afterEach(() => { for (const child of liveShims) child.kill('SIGKILL'); });
+
+function runShimOnce(shimPath, args, { env, stdin, nodeArgs = [] }) {
   return new Promise((resolve, reject) => {
-    const child = spawn(process.execPath, [shimPath, ...args], { env: { ...process.env, HIVE_HOOK_SHIM_WAIT_MS: '0', ...env } });
+    const child = spawn(process.execPath, [...nodeArgs, shimPath, ...args], { env: { ...process.env, HIVE_HOOK_SHIM_WAIT_MS: '0', ...env }, timeout: SHIM_HANG_GUARD_MS, killSignal: 'SIGKILL' });
+    liveShims.add(child);
+    child.on('close', () => liveShims.delete(child));
     let stdout = '';
     let stderr = '';
     child.stdout.setEncoding('utf8');
@@ -261,35 +269,35 @@ function runShimOnce(shimPath, args, { env, stdin }) {
 
 const runShim = runShimOnce;
 
-// A UDS server that records each request and answers only when the test releases it.
+// A UDS server that holds each connection and answers only when the test releases it.
 async function holdingServer(dir) {
   const net = require('node:net');
   const sock = path.join(dir, 'hold.sock');
-  const held = [];
-  const arrivals = [];
-  let onArrival = null;
-  const server = net.createServer((c) => {
-    c.setEncoding('utf8');
-    c.on('data', () => {
-      held.push(c);
-      arrivals.push(c);
-      if (onArrival) { const f = onArrival; onArrival = null; f(); }
-    });
-    c.on('error', () => {});
+  const conns = [];
+  let waiter = null;
+  const settle = () => {
+    const hit = waiter && conns.find((c) => c.text.includes(waiter.marker));
+    if (hit) { waiter.resolve(hit.socket); waiter = null; }
+  };
+  const server = net.createServer((socket) => {
+    const conn = { socket, text: '' };
+    conns.push(conn);
+    socket.setEncoding('utf8');
+    socket.on('data', (d) => { conn.text += d; settle(); });
+    socket.on('error', () => {});
   });
   await new Promise((r) => server.listen(sock, r));
   return {
     sock,
-    held,
-    arrivals,
-    nextArrival: (seen) => (arrivals.length > seen ? Promise.resolve() : new Promise((r) => { onArrival = r; })),
-    close: () => new Promise((r) => { for (const c of held) c.destroy(); server.close(r); })
+    // The connection whose request carries this marker. A shim that already gave up cannot be mistaken for it.
+    connectionFrom: (marker) => new Promise((resolve) => { waiter = { marker, resolve }; settle(); }),
+    close: () => new Promise((r) => { for (const c of conns) c.socket.destroy(); server.close(r); })
   };
 }
 
-function shimEnv(sock, wait) {
-  return { AGENT_ID: 'a1', HIVE_SOCK: sock, HIVE_HOOK_SHIM_WAIT_MS: wait };
-}
+// Preloaded into a shim: logs the delay of every timer it arms, so a test reads which fail-open timer ran without timing it.
+const TIMER_SPY = "const fs = require('fs'); const real = global.setTimeout;\n"
+  + "global.setTimeout = (fn, ms, ...rest) => { fs.appendFileSync(process.env.SHIM_TIMER_LOG, ms + '\\n'); return real(fn, ms, ...rest); };\n";
 
 const SHIM_STOP_CASES = [
   ['HOOK_SHIM', [], { hook_event_name: 'Stop' }],
@@ -298,26 +306,41 @@ const SHIM_STOP_CASES = [
   ['GROK_HOOK_SHIM', [], { hook_event_name: 'stop' }]
 ];
 for (const [name, args, payload] of SHIM_STOP_CASES) {
-  test(`${name}: HIVE_HOOK_SHIM_WAIT_MS replaces the 5 s fail-open timer and 0 removes it`, { timeout: 4000 }, async () => {
+  test(`${name}: HIVE_HOOK_SHIM_WAIT_MS replaces the 5 s fail-open timer and 0 removes it`, async () => {
     const docs = loadTs('src/main/hiveDocs.ts');
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'shim-wait-'));
     const srv = await holdingServer(dir);
     try {
       const shimPath = path.join(dir, 'shim.cjs');
       fs.writeFileSync(shimPath, docs[name]);
-      // 1 ms timer: the shim gives up while the server still holds the connection (state: held socket not closed).
-      const quick = await runShimOnce(shimPath, args, { env: shimEnv(srv.sock, '1'), stdin: payload });
-      assert.equal(quick.status, 0);
-      assert.equal(quick.stdout, '');
-      // 0: no timer. The server answers only after the 1 ms shim above has exited, so the verdict is what ends this one.
-      const seen = srv.arrivals.length;
-      const waiting = runShimOnce(shimPath, args, { env: shimEnv(srv.sock, '0'), stdin: payload });
-      await srv.nextArrival(seen);
-      const last = srv.held[srv.held.length - 1];
-      last.end('{"continue":false,"stopReason":"late"}');
-      const res = await waiting;
+      const spy = path.join(dir, 'timer-spy.cjs');
+      fs.writeFileSync(spy, TIMER_SPY);
+      const run = (agentId, wait) => {
+        const log = path.join(dir, `${agentId}.timers`);
+        const done = runShimOnce(shimPath, args, {
+          env: { AGENT_ID: agentId, HIVE_SOCK: srv.sock, HIVE_HOOK_SHIM_WAIT_MS: wait, SHIM_TIMER_LOG: log },
+          stdin: payload,
+          nodeArgs: ['--require', spy]
+        });
+        return { done, timers: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n').map(Number) : []) };
+      };
+      // 1 ms timer: the server never answers this one, so only its timer can end it.
+      const quick = run('quick-shim', '1');
+      const gaveUp = await quick.done;
+      assert.equal(gaveUp.status, 0);
+      assert.equal(gaveUp.stdout, '');
+      assert.deepEqual(quick.timers(), [1]);
+      // 0: no timer is armed, so the verdict is what ends this one.
+      const waiting = run('waiting-shim', '0');
+      const socket = await Promise.race([
+        srv.connectionFrom('waiting-shim'),
+        waiting.done.then((r) => assert.fail(`shim exited before the verdict: status ${r.status} ${r.stderr}`))
+      ]);
+      socket.end('{"continue":false,"stopReason":"late"}');
+      const res = await waiting.done;
       assert.equal(res.status, 0);
       assert.equal(JSON.parse(res.stdout).stopReason, 'late');
+      assert.deepEqual(waiting.timers(), []);
     } finally {
       await srv.close();
       rmTree(dir);
@@ -1029,58 +1052,47 @@ test('HookServer trusts hive.agentProvider over spoofed p.provider=claude', asyn
   assert.equal(res?.hookSpecificOutput?.permissionDecision, 'deny');
 });
 
-test('runStudioHooks invokes onWarn when a hook times out or errors', async (t) => {
-  const { home, fixture } = await setupFloor(t, { agentId: 'charmander-agy', provider: 'antigravity' });
-  const { runStudioHooks } = loadTs('src/main/studioHooks.ts');
-
-  // Isolate the timeout from the other fixture hooks: only git-guard.sh is
-  // registered for PreToolUse, so no preceding hook can spend the total budget.
-  // (Budget exhaustion by a preceding hook is covered by its own test below.)
+// Registers only these scripts for PreToolUse, in order, so no other fixture hook spends the time under test.
+function registerOnly(fixture, scripts) {
   const settingsPath = path.join(fixture.claudeDir, 'settings.json');
   const settings = JSON.parse(fs.readFileSync(settingsPath, 'utf8'));
-  settings.hooks.PreToolUse = [
-    { matcher: 'Bash', hooks: [{ type: 'command', command: `bash "${path.join(fixture.hooksDir, 'git-guard.sh')}"` }] }
-  ];
+  settings.hooks.PreToolUse = scripts.map((s) => ({ matcher: 'Bash', hooks: [{ type: 'command', command: `bash "${path.join(fixture.hooksDir, s)}"` }] }));
   fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), 'utf8');
-  const slowScript = path.join(fixture.hooksDir, 'git-guard.sh');
-  fs.writeFileSync(slowScript, '#!/usr/bin/env bash\nsleep 1\nexit 0\n', { mode: 0o755 });
+}
+const NEVER_ANSWERS = '#!/usr/bin/env bash\nexec tail -f /dev/null\n';
 
-  const warnings = [];
-  await runStudioHooks(
-    'PreToolUse',
-    { cwd: home, tool_name: 'run_command', tool_input: { CommandLine: 'echo hi' } },
-    { perHookTimeoutMs: 60, totalBudgetMs: 200, onWarn: (w) => warnings.push(w) }
-  );
-  assert.ok(warnings.some((w) => w.reason === 'timeout' && w.script === 'git-guard.sh'), `expected timeout warning, got ${JSON.stringify(warnings)}`);
-});
-
-test('runStudioHooks reports budget exhaustion when an earlier hook consumes the total budget', async (t) => {
+test('runStudioHooks invokes onWarn when a hook times out', async (t) => {
   const { home, fixture } = await setupFloor(t, { agentId: 'charmander-agy', provider: 'antigravity' });
   const { runStudioHooks } = loadTs('src/main/studioHooks.ts');
-
-  // The full fixture load: private-path-guard.py runs first and sleeps past the
-  // whole 200 ms budget, so it is killed (a timeout warning) and the budget is
-  // spent. The runner then stops with a budget warning for the next Bash hook,
-  // credential-dump-guard.py, and git-guard.sh never runs.
-  writeExecutable(path.join(fixture.hooksDir, 'private-path-guard.py'), '#!/usr/bin/env python3\nimport time\ntime.sleep(1)\n');
-  const slowScript = path.join(fixture.hooksDir, 'git-guard.sh');
-  fs.writeFileSync(slowScript, '#!/usr/bin/env bash\nsleep 1\nexit 0\n', { mode: 0o755 });
+  registerOnly(fixture, ['git-guard.sh']);
+  writeExecutable(path.join(fixture.hooksDir, 'git-guard.sh'), NEVER_ANSWERS);
 
   const warnings = [];
-  await runStudioHooks(
+  const res = await runStudioHooks(
+    'PreToolUse',
+    { cwd: home, tool_name: 'run_command', tool_input: { CommandLine: 'echo hi' } },
+    { guardBudgetMs: 60, onWarn: (w) => warnings.push(w) }
+  );
+  assert.equal(res?.decision, 'deny');
+  assert.deepEqual(warnings.map((w) => [w.script, w.kind, w.reason]), [['git-guard.sh', 'guard', 'timeout']]);
+});
+
+test('runStudioHooks reports budget exhaustion when an earlier advice hook consumes the advice budget', async (t) => {
+  const { home, fixture } = await setupFloor(t, { agentId: 'charmander-agy', provider: 'antigravity' });
+  const { runStudioHooks } = loadTs('src/main/studioHooks.ts');
+  // The first run of the advice hook is killed at the budget, so nothing is left for the second.
+  registerOnly(fixture, ['vault-write-reminder.sh', 'vault-write-reminder.sh']);
+  writeExecutable(path.join(fixture.hooksDir, 'vault-write-reminder.sh'), NEVER_ANSWERS);
+
+  const warnings = [];
+  const res = await runStudioHooks(
     'PreToolUse',
     { cwd: home, tool_name: 'run_command', tool_input: { CommandLine: 'echo hi' } },
     { perHookTimeoutMs: 500, totalBudgetMs: 200, onWarn: (w) => warnings.push(w) }
   );
-  // private-path-guard.py is first and is killed at the budget, so its warning is
-  // 'timeout' (the normal case). On a slow host the budget can already be gone
-  // before it is spawned, which reports it as 'budget' instead. Either is fine;
-  // what matters is that the first warning is that hook and a budget warning
-  // follows.
-  assert.equal(warnings[0]?.script, 'private-path-guard.py', `expected private-path-guard.py to be the first warning, got ${JSON.stringify(warnings)}`);
-  assert.ok(warnings[0]?.reason === 'timeout' || warnings[0]?.reason === 'budget', `expected private-path-guard.py timeout or budget, got ${JSON.stringify(warnings)}`);
-  assert.ok(warnings.some((w) => w.reason === 'budget'), `expected a budget warning once the total budget was spent, got ${JSON.stringify(warnings)}`);
-  assert.ok(!warnings.some((w) => w.script === 'git-guard.sh'), `git-guard.sh should not run after the budget is spent, got ${JSON.stringify(warnings)}`);
+  assert.equal(res, null, 'skipped advice never refuses the call');
+  assert.deepEqual(warnings.map((w) => [w.script, w.kind, w.reason]),
+    [['vault-write-reminder.sh', 'advice', 'timeout'], ['vault-write-reminder.sh', 'advice', 'budget']]);
 });
 
 test('runStudioHooks ignores EPIPE when a hook exits before reading a >64KB stdin payload', async (t) => {

@@ -174,10 +174,10 @@ test('resumable(): the live agents that have a session on an engine that can res
   assert.deepEqual([...r.resumable()].sort(), ['god', 'w1']);
 });
 
-test('drain() polls each second until no call older than 30 s is open, then logs one restart-drain row', async () => {
+test('drainTools() polls each second until no call older than 30 s is open, then logs one restart-drain row', async () => {
   let polls = 0;
   const h = resumer({ openCalls: () => (++polls <= 3 ? [{ agentId: 'w1', tools: ['Bash'], openMs: 45 * SEC }] : []) });
-  const v = await h.r.drain(NOW);
+  const v = await h.r.drainTools(NOW);
   assert.equal(v.ready, true);
   assert.equal(v.capped, false);
   assert.deepEqual(h.sleeps, [DRAIN_POLL_MS, DRAIN_POLL_MS, DRAIN_POLL_MS]);
@@ -188,10 +188,10 @@ test('drain() polls each second until no call older than 30 s is open, then logs
   assert.deepEqual(rows[0].cut, []);
 });
 
-test('drain() stops at the cap counted from the request, and logs the calls it cut', async () => {
+test('drainTools() stops at the cap counted from the start of the tool phase, and logs the calls it cut', async () => {
   const h = resumer({ openCalls: () => [{ agentId: 'w1', tools: ['Bash'], openMs: 10 * 60 * SEC }] });
   const requestedAtMs = NOW - 4 * 60 * SEC; // wrap-up for unresumable agents already took 4 min
-  const v = await h.r.drain(requestedAtMs);
+  const v = await h.r.drainTools(requestedAtMs);
   assert.equal(v.ready, true);
   assert.equal(v.capped, true);
   assert.equal(h.nowOf(), requestedAtMs + DRAIN_CAP_MS, 'one minute of drain left after a 4-minute wrap-up');
@@ -200,10 +200,10 @@ test('drain() stops at the cap counted from the request, and logs the calls it c
   assert.deepEqual(row.cut, [{ agentId: 'w1', tool: 'Bash', openMs: 10 * 60 * SEC }]);
 });
 
-test('drain() ends at once when the restart is cancelled', async () => {
+test('drainTools() ends at once when the restart is cancelled', async () => {
   let cancelled = false;
   const h = resumer({ openCalls: () => { cancelled = true; return [{ agentId: 'w1', tools: ['Bash'], openMs: 45 * SEC }]; } });
-  const v = await h.r.drain(NOW, () => cancelled);
+  const v = await h.r.drainTools(NOW, () => cancelled);
   assert.equal(v.cancelled, true);
   assert.ok(h.sleeps.length <= 1, 'no polling after the cancel');
 });

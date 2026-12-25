@@ -227,6 +227,190 @@ test('card 1183: a checkpoint settled for the old assignee leaves the reassigned
   assert.deepEqual(fired, [['squirtle', CARD, f.head]]);
 });
 
+// Totodile, task-20261224053211-795: a spare `<card>-merged` branch at an older head bounded every implement commit.
+test('a spare branch of the same card at an older head does not hide the implement commits', async (t) => {
+  const f = await floor(t);
+  f.hive.settleTestsCheckpoint(CARD, 'Checkpoint: failing tests committed; implementing in a fresh session.', 'restart', f.head);
+  await f.hive.routeSettled();
+  f.commit('src/fix.ts');
+  git(f.wt, 'branch', BRANCH + '-merged');
+  f.commit('test/c.test.cjs');
+  await f.sendDone('done.json');
+  const tail = JSON.stringify(f.hive.logTail(30));
+  assert.equal(f.rows('done-refused-tests-step').length, 0, tail);
+  assert.equal(f.reviewOpened(), true, tail);
+});
+
+// A takeover past the tests step drops testsReady.branch (it is in the former worker's namespace); the new worker's
+// finished done must still resolve to a head, on whichever branch the work is.
+const NEW = 'squirtle';
+const OWN = 'squirtle/tests-step-done';
+async function takenOver(t) {
+  const f = await floor(t);
+  assert.ok(f.hive.patchTask(CARD, { assignee: NEW }));
+  f.hive.settleTestsCheckpoint(CARD, 'Checkpoint: failing tests committed; implementing in a fresh session.', 'restart');
+  const card = () => f.hive.tasks().tasks.find((c) => c.id === CARD);
+  assert.equal(card().testsReady.branch, undefined, 'the takeover dropped the branch');
+  assert.equal(card().testsReady.formerBranch, BRANCH);
+  assert.equal(card().testsCheckpoint.assignee, NEW);
+  const repo = path.join(path.dirname(f.wt), 'repo');
+  // The gate on its own, for a card whose repo the harness knows (the merge path needs none of it).
+  const knownRepo = () => {
+    fs.writeFileSync(path.join(path.dirname(f.wt), 'home', 'hive', 'projects.json'), JSON.stringify([{ name: 'TestProj', repo, base: 'main' }]));
+    assert.ok(f.hive.patchTask(CARD, { project: 'TestProj' }));
+  };
+  const gate = () => {
+    const outbox = path.join(path.dirname(f.wt), 'home', 'hive', 'agents', NEW, 'outbox');
+    fs.mkdirSync(path.join(outbox, '.sent'), { recursive: true });
+    fs.writeFileSync(path.join(outbox, 'gate.json'), '{}');
+    const msg = { from: NEW, to: 'god', act: 'done', subject: CARD + ' done', body: 'ready.', cardId: CARD };
+    return f.hive.refuseDoneAtTestsStep(msg, msg, Date.now(), path.join(outbox, 'gate.json'), path.join(outbox, '.sent', 'gate.json'));
+  };
+  return { ...f, repo, card, knownRepo, gate };
+}
+
+test('takeover: a done with the implementation on the inherited branch routes to review', async (t) => {
+  const f = await takenOver(t);
+  f.commit('src/fix.ts');
+  await f.sendDone('done.json', NEW);
+  const tail = JSON.stringify(f.hive.logTail(30));
+  assert.equal(f.rows('done-refused-tests-step').length, 0, tail);
+  assert.equal(f.reviewOpened(), true, tail);
+});
+
+test('takeover: a done with the implementation on the new worker\'s own branch routes to review', async (t) => {
+  const f = await takenOver(t);
+  git(f.wt, 'checkout', '-q', '-b', OWN);
+  f.commit('src/fix.ts');
+  await f.sendDone('done.json', NEW);
+  const tail = JSON.stringify(f.hive.logTail(30));
+  assert.equal(f.rows('done-refused-tests-step').length, 0, tail);
+  assert.equal(f.reviewOpened(), true, tail);
+});
+
+test('takeover: a done with no commit past the tests head is still refused', async (t) => {
+  const f = await takenOver(t);
+  await f.sendDone('done.json', NEW);
+  const tail = JSON.stringify(f.hive.logTail(30));
+  assert.equal(f.reviewOpened(), false, tail);
+  const refused = f.rows('done-refused-tests-step');
+  assert.equal(refused.length, 1, tail);
+  assert.equal(JSON.parse(refused[0]).reason, 'tests-head', 'refused for what the head holds, not for an unresolved tip');
+});
+
+// Send-back 1: main moves while the card changes hands, and the new worker's head is a commit of the target that holds
+// none of this card's work. Other cards' merged files are not this card's implement commits.
+function moveBase(f) {
+  const repo = path.join(path.dirname(f.wt), 'repo');
+  put(repo, 'src/other-card.ts', 'export const other = 1;\n');
+  git(repo, 'add', '.');
+  git(repo, 'commit', '-qm', 'another card');
+  return repo;
+}
+async function refusedWithNoWork(f, from = NEW) {
+  await f.sendDone('done.json', from);
+  const tail = JSON.stringify(f.hive.logTail(30));
+  assert.equal(f.reviewOpened(), false, tail);
+  assert.equal(f.rows('done-refused-tests-step').length, 1, tail);
+}
+
+test('takeover: a new branch cut from a moved base with no work is still refused', async (t) => {
+  const f = await takenOver(t);
+  moveBase(f);
+  git(f.wt, 'checkout', '-q', '-b', OWN, 'main');
+  await refusedWithNoWork(f);
+});
+
+test('takeover: a recorded worktree cut from a moved base with no work is still refused', async (t) => {
+  const f = await takenOver(t);
+  const repo = moveBase(f);
+  const own = path.join(path.dirname(f.wt), 'squirtle-wt');
+  git(repo, 'worktree', 'add', '-q', '-b', OWN, own, 'main');
+  const card = f.hive.tasks().tasks.find((c) => c.id === CARD);
+  assert.ok(f.hive.patchTask(CARD, { testsReady: { ...card.testsReady, worktree: own } }));
+  await refusedWithNoWork(f);
+});
+
+test('takeover: the configured base holds a no-work head when the main checkout names no branch', async (t) => {
+  const f = await takenOver(t);
+  const repo = moveBase(f);
+  f.knownRepo();
+  git(f.wt, 'checkout', '-q', '-b', OWN, 'main');
+  git(repo, 'checkout', '-q', '--detach');
+  await refusedWithNoWork(f);
+});
+
+test('a tests branch reset onto a moved base with no work is still refused', async (t) => {
+  const f = await floor(t);
+  f.hive.settleTestsCheckpoint(CARD, 'Checkpoint: failing tests committed; implementing in a fresh session.', 'restart', f.head);
+  await f.hive.routeSettled();
+  moveBase(f);
+  git(f.wt, 'reset', '-q', '--hard', 'main');
+  await refusedWithNoWork(f, WORKER);
+});
+
+test('takeover: work from a moved base that never took the tests commit still routes to review', async (t) => {
+  const f = await takenOver(t);
+  moveBase(f);
+  git(f.wt, 'checkout', '-q', '-b', OWN, 'main');
+  f.commit('src/fix.ts');
+  await f.sendDone('done.json', NEW);
+  const tail = JSON.stringify(f.hive.logTail(30));
+  assert.equal(f.rows('done-refused-tests-step').length, 0, tail);
+  assert.equal(f.reviewOpened(), true, tail);
+});
+
+test('takeover: work already landed on the base is not held, by sha or as a rebased copy', async (t) => {
+  for (const land of ['merge', 'rebase']) {
+    const f = await takenOver(t);
+    const repo = path.join(path.dirname(f.wt), 'repo');
+    f.commit('src/fix.ts');
+    if (land === 'rebase') {
+      moveBase(f);
+      git(f.wt, 'checkout', '-q', '-b', OWN);
+      git(f.wt, 'rebase', '-q', 'main');
+    }
+    git(repo, 'merge', '-q', '--ff-only', land === 'rebase' ? OWN : BRANCH);
+    assert.equal(f.gate(), false, land + ': ' + JSON.stringify(f.hive.logTail(30)));
+  }
+});
+
+test('takeover: a done with only more tests past the tests head is still refused', async (t) => {
+  const f = await takenOver(t);
+  f.commit('test/more.test.cjs');
+  await f.sendDone('done.json', NEW);
+  const tail = JSON.stringify(f.hive.logTail(30));
+  assert.equal(f.reviewOpened(), false, tail);
+  assert.equal(f.rows('done-refused-tests-step').length, 1, tail);
+});
+
+test('takeover: the inherited branch the harness started the new worker on is judged when the recorded worktree is gone', async (t) => {
+  const f = await takenOver(t);
+  f.knownRepo();
+  assert.ok(f.hive.patchTask(CARD, { workBranch: { branch: BRANCH, worker: NEW } }));
+  f.commit('src/fix.ts');
+  git(f.repo, 'worktree', 'remove', '--force', f.wt);
+  assert.equal(f.gate(), false, JSON.stringify(f.hive.logTail(30)));
+});
+
+test('takeover: the new worker\'s own branch in another worktree is judged, reviewed and merged', async (t) => {
+  const { typedMergeBranch } = loadTs('src/main/harnessFfMerge.ts');
+  const f = await takenOver(t);
+  f.knownRepo();
+  assert.ok(f.hive.patchTask(CARD, { workBranch: { branch: BRANCH, worker: NEW } }));
+  const own = path.join(path.dirname(f.wt), 'squirtle-wt');
+  git(f.repo, 'worktree', 'add', '-q', '-b', OWN, own, BRANCH);
+  put(own, 'src/fix.ts', 'export const x = 1;\n');
+  git(own, 'add', '.');
+  git(own, 'commit', '-qm', 'implement');
+  const info = f.hive.reviewMergeInfo(f.card(), { from: NEW, subject: CARD + ' done', body: 'ready.' });
+  assert.equal(info.branch, OWN, 'the review opens at the new worker\'s branch');
+  assert.equal(info.head, git(own, 'rev-parse', 'HEAD'));
+  const roster = [{ id: WORKER, name: 'Bulbasaur' }, { id: NEW, name: 'Squirtle' }];
+  assert.equal(typedMergeBranch(f.repo, f.card(), NEW, roster), OWN, 'the merge uses the new worker\'s branch');
+  assert.equal(f.gate(), false, JSON.stringify(f.hive.logTail(30)));
+});
+
 test('card 1183: done on a card truly on its tests step is refused as before with no restart', async (t) => {
   const f = await floor(t, { then: 'handoff' });
   const fired = [];

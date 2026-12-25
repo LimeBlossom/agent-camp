@@ -63,6 +63,13 @@ export function poolWorkError(card: PoolCard, closing = false): string | undefin
 
 const REQUEUE_NOTE = /re-queued to pool: (\S+) (?:not free|unavailable)/g;
 
+/** The worker a card is held for while its preferredUntil has not passed, else null. */
+export function reservedFor(card: { preferredAssignee?: unknown; preferredUntil?: unknown }, now: number): string | null {
+  if (typeof card.preferredAssignee !== 'string' || !card.preferredAssignee || typeof card.preferredUntil !== 'string') return null;
+  const until = Date.parse(card.preferredUntil);
+  return Number.isFinite(until) && until > now ? card.preferredAssignee : null;
+}
+
 /** The worker a card last sat with: its assignee, else the last "re-queued to pool: X" note, else its preferred assignee. */
 export function previousAssignee(card: PoolCard & { notes?: unknown }): string {
   if (typeof card.assignee === 'string' && card.assignee) return card.assignee;
@@ -106,13 +113,16 @@ export function poolNeeds(card: PoolCard): string[] {
   return Array.isArray(card.needs) ? card.needs.filter((n): n is string => typeof n === 'string') : [];
 }
 
-/** A card whose done waits on the Boss or Lime is not pool work: every automatic pool path leaves it on its assignee
+/** A card held for the question it owes Lime (askHold) is finished work and waits the same way.
+ *  A card whose done waits on the Boss or Lime is not pool work: every automatic pool path leaves it on its assignee
  *  with its wait (card 2428). The waits are a Boss review (card.review, kept after an auto-merge until the Boss closes
- *  the card), the Camp merge gate (card.verifying) and a merge ask (card.approveAction). merges[] alone does not
+ *  the card), the Camp merge gate (card.verifying), a merge ask (card.approveAction) and a Boss hold that keeps the
+ *  done (bossTriage.done; a quiet-hold park keeps none, so it stays its worker's). merges[] alone does not
  *  count: it keeps every earlier round's merge, so a card sent back after a merge (a rework or a Boss todo/doing patch
  *  clears review) or a later step of a multi-step card is ordinary work again. */
-export function doneAwaitsBoss(card: { review?: unknown; verifying?: unknown; approveAction?: unknown }): boolean {
-  return !!card.review || !!card.verifying || !!card.approveAction;
+export function doneAwaitsBoss(card: { review?: unknown; verifying?: unknown; approveAction?: unknown; askHold?: unknown; bossTriage?: unknown }): boolean {
+  const hold = card.bossTriage as { done?: unknown } | undefined;
+  return !!card.review || !!card.verifying || !!card.approveAction || !!card.askHold || !!hold?.done;
 }
 
 export function queuedPoolCard(card: PoolCard): boolean {

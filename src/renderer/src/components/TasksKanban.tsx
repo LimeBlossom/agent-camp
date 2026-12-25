@@ -89,6 +89,8 @@ export interface HiveTask {
   vaultPass?: VaultPass;
   parkedAt?: string;
   bossTriage?: { at?: string; reason?: string };
+  askHold?: boolean;
+  owedQuestion?: unknown;
   unityBroker?: unknown;
   /** A worker's park (restart, card or date); computeWaitingOn derives the Blocked column from it. */
   workerWait?: unknown;
@@ -190,7 +192,11 @@ export function parseTasks(raw: unknown): HiveTask[] {
         ? (t.humanQA as unknown[])
           .filter((e): e is Record<string, unknown> => !!e && typeof e === 'object' && typeof (e as { q?: unknown }).q === 'string')
           .map((e) => ({
+            // An answer saves these entries back, so a field dropped here is lost from the ledger.
+            ...(e as Partial<HumanQA>),
             q: e.q as string,
+            // Without it the card detail offers a plain reply box for a key ask, and the key is saved as a draft.
+            ...(e.secret !== undefined ? { secret: String(e.secret) } : {}),
             a: typeof e.a === 'string' ? e.a : undefined,
             askedAt: typeof e.askedAt === 'string' ? e.askedAt : undefined,
             answeredAt: typeof e.answeredAt === 'string' ? e.answeredAt : undefined,
@@ -206,6 +212,8 @@ export function parseTasks(raw: unknown): HiveTask[] {
       ...(vaultPassOf(t) ? { vaultPass: vaultPassOf(t) as VaultPass } : {}),
       ...(typeof t.parkedAt === 'string' && t.parkedAt ? { parkedAt: t.parkedAt } : {}),
       ...(t.bossTriage && typeof t.bossTriage === 'object' ? { bossTriage: t.bossTriage as HiveTask['bossTriage'] } : {}),
+      // Held for its question to Lime: cardHold and doneAwaitsBoss read these.
+      ...(t.askHold === true ? { askHold: true, owedQuestion: t.owedQuestion } : {}),
       ...(t.unityBroker !== undefined ? { unityBroker: t.unityBroker } : {}),
       ...(t.workerWait && typeof t.workerWait === 'object' ? { workerWait: t.workerWait } : {}),
       ...(typeof t.openBrokerRequest === 'boolean' ? { openBrokerRequest: t.openBrokerRequest } : {}),

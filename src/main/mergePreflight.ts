@@ -606,7 +606,7 @@ export function makeSnapshotWorktree(repo: string, branch: string): { dir: strin
   return {
     dir,
     remove: () => {
-      git(repo, ['worktree', 'remove', '--force', dir]);
+      removeWorktreeGuarded(dir, { reason: 'merge preflight tree', force: 1 }, (a) => git(repo, a));
       git(repo, ['worktree', 'prune']);
       fs.rmSync(parent, { recursive: true, force: true });
     }
@@ -727,6 +727,7 @@ function releaseCompileErrorLines(logPath: string | null | undefined): string {
 
 export { seedPackageCache } from './packageCacheSeed';
 import { seedPackageCache } from './packageCacheSeed';
+import { removeWorktreeGuarded } from './worktreeGuard';
 
 /** Asset Store plugins (e.g. Assets/Demigiant) are gitignored, so a throwaway worktree lacks them and the compile fails
  *  with CS0246. Link every ignored entry under Assets/ that the main checkout has and the worktree lacks, derived from

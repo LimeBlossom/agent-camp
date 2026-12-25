@@ -1,12 +1,15 @@
 // HiveManager: card 5370, an approved merge that failed for an infrastructure cause keeps Lime's approval
 // (approveAction.infraHold) and the scan retries it without asking again, up to the cap in mergeInfraHold.ts.
-import { type ApproveAction, type SettledAttempt, bossExceptionNote, classifyApproveAnswer, patchIds, resolveBranchTip } from './approvedMerge';
+import { type ApproveAction, type SettledAttempt, bossExceptionNote, classifyAskAnswer, patchIds, resolveBranchTip } from './approvedMerge';
 import { type InfraCause, type InfraHold, type InfraHoldKind, CAP_ATTEMPTS, REVIEW_RERUN_ATTEMPTS, backoffMs, capReached, classifyInfra, errnoCause, recordHold } from './mergeInfraHold';
 import { resolveHeldDoneCard } from './doneCard';
 import { cardOwner } from '../shared/settleHandoff';
 import { planTaskMessage } from './taskPatch';
 import type { HiveMessage, HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
+import { acceptCheckSettled } from './acceptLanded';
+import { mergesOf, owedFindingsOf } from './reviewVerdicts';
+import { verdictsLanded } from './verdictsReady';
 
 type Outcome = { assignee: string | null; boss: boolean };
 
@@ -84,7 +87,7 @@ function dropHold(hive: HiveManager, card: HiveTask, action: ApproveAction, why:
 export function infraRetryGate(this: HiveManager, card: HiveTask, action: ApproveAction): { action: ApproveAction; answer: string } | null {
   const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
   const own = qa.filter((e) => e?.q === action.q).pop();
-  if (!own || typeof own.a !== 'string' || classifyApproveAnswer(own.a) !== 'approve') {
+  if (!own || typeof own.a !== 'string' || classifyAskAnswer(own, own.a) !== 'approve') {
     dropHold(this, card, action, 'superseded', 'Infra-held merge superseded by a newer ask: the harness stopped retrying and waits for Lime\'s answer to it.', true);
     return null;
   }
@@ -118,6 +121,7 @@ export function infraRetryGate(this: HiveManager, card: HiveTask, action: Approv
 export async function retryInfraHolds(this: HiveManager, now: number = Date.now()): Promise<void> {
   for (const t of (this.readLedger() ?? []) as HiveTask[]) {
     if (!t || typeof t !== 'object' || t.status === 'done') continue;
+    if (t.acceptCheckHeld) retryAcceptClose.call(this, t);
     const action = t.approveAction;
     const h = action?.infraHold;
     if (!action || !h) continue;
@@ -148,6 +152,24 @@ export async function retryInfraHolds(this: HiveManager, now: number = Date.now(
     } catch (e) {
       this.appendLog({ kind: 'approved-merge-exception', id: t.id, branch: action.branch, target: action.target, reason: `retrying the infra-held merge threw: ${e instanceof Error ? e.message : String(e)}` });
     }
+  }
+}
+
+/** A close git could not check: once it answers, the close runs again by the route that owns it. */
+function retryAcceptClose(this: HiveManager, t: HiveTask): void {
+  try {
+    if (!acceptCheckSettled.call(this, t)) return;
+    const card = this.cardRecord(t.id) as HiveTask | null;
+    const replay = t.acceptCheckReplay;
+    if (replay) {
+      this.closeReplayedReviewDone(t.id, replay.head, replay.target, replay.alreadyOnTarget, undefined, replay.heldAccept);
+      return;
+    }
+    if (!card || !mergesOf(card as unknown as Record<string, unknown>).length) return;
+    if (owedFindingsOf(card).length) verdictsLanded.call(this, t.id);
+    else this.closeAfterMerge('harness', card);
+  } catch (e) {
+    this.appendLog({ kind: 'accept-check-retry-failed', id: t.id, reason: e instanceof Error ? e.message : String(e) });
   }
 }
 

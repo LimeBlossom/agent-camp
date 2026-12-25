@@ -4,7 +4,7 @@ import { settingEffort } from './effortSetting';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { resolveCommand, userShellPath } from './shellEnv';
-import { AGENT_PRIORITY, inAgentScope } from './agentScope';
+import { agentSessions } from './agentSession';
 import { expandTilde } from './fs';
 import { projectDir } from './transcript';
 import { ensureKilled } from './procKill';
@@ -126,21 +126,20 @@ export function runHiddenClaude(prompt: string, opts: HiddenClaudeOptions): Prom
     // `claude` shim directly (ERROR_BAD_EXE_FORMAT, error 193) — route non-.exe
     // targets through cmd.exe. A real claude.exe (WinGet) launches directly. (#22)
     const winWrap = process.platform === 'win32' && !/\.(exe|com)$/i.test(exe);
-    const { file: spawnFile, args: spawnArgs } = winWrap
-      ? { file: process.env.ComSpec || 'cmd.exe', args: ['/c', exe, ...args] }
-      : inAgentScope(exe, args, AGENT_PRIORITY);
     let ptyProc: pty.IPty;
     try {
-      ptyProc = pty.spawn(spawnFile, spawnArgs, {
+      const session = agentSessions().prepare({
+        agentId: null,
+        ...(winWrap ? { file: process.env.ComSpec || 'cmd.exe', args: ['/c', exe, ...args] } : { file: exe, args }),
+        env: { ...process.env, PATH: userShellPath(), ...(opts.env ?? {}) } as Record<string, string>
+      });
+      if (!session.ok) { resolve(session); return; }
+      ptyProc = pty.spawn(session.file, session.args, {
         name: 'xterm-color',
         cols: 220,
         rows: 50,
         cwd: opts.cwd,
-        env: {
-          ...process.env,
-          PATH: userShellPath(),
-          ...(opts.env ?? {}),
-        } as Record<string, string>,
+        env: session.env,
       });
     } catch (e) {
       resolve({ ok: false, error: e instanceof Error ? e.message : String(e) });

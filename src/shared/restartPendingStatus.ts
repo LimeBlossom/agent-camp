@@ -1,3 +1,18 @@
+/** Where a pending restart or shutdown stands: waiting for the merge test in flight, then for merges, builds and spawns
+ *  under way, then for tool calls. Only the last holds new work. */
+export type RestartPhase = 'gate' | 'settle' | 'tools';
+
+export function restartPhaseText(phase: RestartPhase): string {
+  if (phase === 'gate') return 'Waiting for the running merge test. Work goes on.';
+  if (phase === 'settle') return 'Waiting for merges, builds and agent starts under way. Work goes on.';
+  return 'No new turns start.';
+}
+
+/** What a pending switch holds, for the banner and the phone page. */
+export function restartHoldText(phase: RestartPhase | undefined): string {
+  return !phase || phase === 'tools' ? 'New work is held.' : restartPhaseText(phase);
+}
+
 /** The restart-pending status line, for the floor tool (main) and the floor view banner. */
 export interface RestartPendingStatusInput {
   /** job and eta (a clock like "16:00 CST") name the long job a holder waits on and when it ends at the latest. */

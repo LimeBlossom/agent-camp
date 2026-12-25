@@ -37,7 +37,7 @@ import { providerKeyRef } from './backendKeys';
 import { SdkCostTotals } from './sdkCostTotals';
 import * as integrations from './integrations';
 import type { NudgeCard } from './todoNudge';
-import { dormantWakeReason, tasksOf, startPromptText, startTaskOf, ownedStartCards, type WakeTask } from '../shared/dormantWake';
+import { tasksOf, startPromptText, startTaskOf, ownedStartCards, type WakeTask } from '../shared/dormantWake';
 import { unityBrokerConfigDeps } from './unityBrokerConfig';
 import type { GitignoredAssets } from './unityAssetMounts';
 import { setGtEditModeRunner, brokerEditModeRunner, fileBrokerQueue, gtGateRoot } from './gtMergeSuite';
@@ -50,7 +50,8 @@ import { agentJail, jailRefusals, startAgentJailProxy, stopAgentJailProxy } from
 import { sessionCard } from './mainIpc';
 import { agentAtRest, closingTime } from './mainStall';
 import { mergeOnlyHoldsAgent, poolWakeRetry } from './mainPool';
-import { agentPicker, limitHeld, limitRosterAgents, sdkCardEngineWait } from './mainEngine';
+import { agentPicker, limitHeld, limitRosterAgents, noSonnetFor, sdkCardEngineWait } from './mainEngine';
+import { liftOffSonnet, parseModelTiers } from '../shared/modelTiers';
 import type { PickCard } from './agentPick';
 import { effortFor } from './effortSetting';
 import { bossSdkGate, MERGE_REVIEW_DEFAULT_SDK_DIR } from './mainServices';
@@ -74,6 +75,8 @@ export function installBrokers(): void {
   const assetDeps = {
     gitignoredAssets: (project: string): GitignoredAssets | null => assetsForProject(readConfig().unityGitignoredAssets, project) ?? (hive.root() ? vendorAssetsForProject(hive.root() as string, project) : null)
   };
+  // The same live config the broker below reads, so an agent's prompt states the limits the broker applies.
+  hive.setUnityLimits(unityBrokerConfigDeps(readConfig));
   unityBroker = new UnityBroker({
     hiveRoot: () => hive.root(),
     agent: (id) => hive.brokerAgent(id),
@@ -216,7 +219,7 @@ export function installBrokers(): void {
     },
     log: (event) => hive.appendLog(event),
     onRun: (r) => hive.recordCardModelRun(r),
-    hasMoreWork: (id) => dormantWakeReason(id, tasksOf(hive.tasks()), hive.inbox(id)) !== null,
+    hasMoreWork: (id) => hive.ownWorkReason(id, tasksOf(hive.tasks()), hive.inbox(id)) !== null,
     started: (id, cardId) => {
       control.sessionStarted(id, sessionWork(id, cardId));
       hive.startedSessionOn(id, cardId);
@@ -234,6 +237,7 @@ export function installBrokers(): void {
     effortOf: (id, card) => effortFor(card ?? sessionCard(id)),
     engineWait: (id, card) => sdkCardEngineWait(id, card),
     held: (id) => turnsHeld() || closingTime.isActive() || mergeOnlyHoldsAgent(id) || limitHeld(id) || control.snapshot(id).paused || control.snapshot(id).halted,
+    doneHeld: (id, cardId) => hive.doneHeld(id, cardId),
     costs: sdkCostTotals,
     reserveRefusal: () => creditsLedger.reserveRefusal('sdk-wake'),
     cwdOf: (id) => {
@@ -252,7 +256,8 @@ export function installBrokers(): void {
       const parts = [
         String(mtime(join(root, 'tasks.json'))),
         boss ? `${boss.id}:${boss.exhausted}:${boss.ptyLive}` : '',
-        ...enrolled.map((id) => `${id}:${mtime(join(root, 'agents', id, 'inbox'))}`)
+        // The outbox too: a held done that is withdrawn makes its card startable again.
+        ...enrolled.map((id) => `${id}:${mtime(join(root, 'agents', id, 'inbox'))}:${mtime(join(root, 'agents', id, 'outbox'))}`)
       ];
       return parts.join('|');
     },
@@ -268,7 +273,7 @@ export function installBrokers(): void {
         tasks: tasks.map((t) => startTaskOf(t)),
         messages: messages.map((m) => ({ ...m, id: String(m.id ?? '?') })),
         hiveRoot: root,
-        owned: ownedStartCards(id, tasksOf(hive.tasks()) as Array<NudgeCard & WakeTask>)
+        owned: hive.offerCards(id, ownedStartCards(id, tasksOf(hive.tasks()) as Array<NudgeCard & WakeTask>)).cards
       }) + `\n\n[WAKE] This is a ${pick.kind} wake on the headless agent-sdk engine. Report steps and outbox mail through the hive CLI as usual, then stop when the work is done.` + retryNote;
     },
     wake: (req) => agentSdkWorker.wake(sdkWakeRequestFor(req, {
@@ -336,7 +341,7 @@ export function startDropFolderWatcher(): void {
 
 // ─── Relayed ASK ME answers ─────────────────────────────────────────────────
 // answer_ask on the camp-propose or camp MCP queues into <hive>/ask-answers/; this applies
-// each one through the same patchTask + routeHumanAnswer path as hive:humanAnswer.
+// each one through the same patchTask + routeHumanAnswer path as hive:answerAsk.
 export const ASK_RELAY_POLL_MS = 5_000;
 export function askRelayTick(): void {
   const root = hive.root();
@@ -492,6 +497,11 @@ export function sdkWakeModelOf(agentId: string, card?: PickCard): string | undef
     cardlessPick: (id) => {
       const next = sdkCardEngineWait(id) ? sessionCard(id) : undefined;
       return next && { ...next, engine: undefined };
+    },
+    lift: (id, m) => {
+      // No model means the SDK worker's own default, which is Sonnet. Judged on the wake's lead card.
+      if (!noSonnetFor(id, card)) return m;
+      return liftOffSonnet(parseModelTiers(cfg.modelTiers), { provider: 'claude', ...(m ? { model: m } : {}) })?.model ?? m;
     },
     onError: (id, e) => {
       if (sdkModelPickErrorsLogged.has(id)) return;

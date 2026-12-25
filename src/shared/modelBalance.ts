@@ -250,7 +250,7 @@ export function planAgentConfigMessage(m: AgentConfigInput): AgentConfigPlan {
     const tiers = m.tiers;
     const agentTier = parsedTier ?? (tiers ? agentTierOf(agent.tier, tiers, primaryEntry) : agent.tier);
     const walk = tiers && agentTier
-      ? resolveAgentWalk({ tiers, agentTier, isGod: agent.isGod, nowMs: 0, exclusion: (e) => entryExclusion(e, agent.placement) }).walk.map((w) => w.entry)
+      ? resolveAgentWalk({ tiers, agentTier, isGod: agent.isGod, nowMs: 0, noSonnet: undefined, exclusion: (e) => entryExclusion(e, agent.placement) }).walk.map((w) => w.entry)
       : [];
     const engineChanged = hasProvider || hasModel;
     const command = engineChanged

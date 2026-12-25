@@ -2,7 +2,6 @@
 
 require('../test-support/fixture-identity.cjs');
 
-const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -11,6 +10,7 @@ const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const {
+  test,
   rejectPush,
   stageCampSuite,
   classifyApproveAnswer,
@@ -136,115 +136,6 @@ async function settleCampSuite(hive, isDone) {
 }
 
 const LATE_QUEUE_MS = 30;
-for (const route of ['auto-merge', 'close', 'review-passed', 'held-done']) {
-  test(`${route} files one push-failure ASK ME after writing the card outcome`, async (t) => {
-    const repos = makeRepos(t, { campSuite: true });
-    rejectPush(repos);
-    const head = git('-C', repos.wt, 'rev-parse', 'HEAD');
-    const reviewPassed = { repo: repos.repo, worktree: repos.wt, branch: BRANCH, target: TARGET, head };
-    const brief = `Branch ${BRANCH} @ ${head} (worktree ${repos.wt}).`;
-    const f = await floor(t, repos, { camp: true, action: null, card: {
-      brief, humanQA: [], branch: BRANCH,
-      ...(route === 'review-passed' ? { reviewPassed } : {}),
-      ...(route === 'held-done' ? { status: 'doing', testsReady: { branch: BRANCH, worktree: repos.wt, head, then: 'handoff', uncovered: [], declaredAt: new Date().toISOString() } } : {})
-    } });
-    // Forced interleaving: the first suite job is queued a macrotask late, as a later routing pass can queue it. A bare
-    // `await campSuiteQueue` returns before the job exists (the target is not landed yet); settleCampSuite waits it out.
-    { const queue = f.hive.queueCampSuite.bind(f.hive); let late = true;
-      f.hive.queueCampSuite = (...a) => { if (!late) return queue(...a); late = false; setTimeout(() => queue(...a), LATE_QUEUE_MS); }; }
-    const bossPatch = async (body) => {
-      fs.writeFileSync(path.join(f.hive.root(), 'agents', 'god-1', 'outbox', 'card-patch.json'),
-        JSON.stringify({ to: 'harness', act: 'task-patch', body: { id: 'c', ...body } }));
-      await f.hive.routeSettled();
-    };
-    const doneText = `${brief}\n# tests 1\n# pass 1\n# fail 0`;
-    if (route === 'close') {
-      await bossPatch({ status: 'done', result: 'Boss approved the close', tokens: TOKENS_FIELD });
-    } else if (route === 'review-passed') {
-      f.hive.mergeReviewPassedOnDone('w1', f.hive.normalize({ to: 'boss', act: 'done', subject: 'c done', body: doneText }, 'w1'));
-      await f.idle();
-    } else {
-      await f.workerDone(doneText);
-      if (route === 'held-done') {
-        assert.equal(f.head(), repos.base, 'the done is held until Boss review');
-        await bossPatch({ reviewPassed });
-        await f.hive.routeSettled();
-      }
-    }
-    await settleCampSuite(f.hive, () => f.head() === head
-      && f.hive.logTail(100).some((e) => e.kind === 'land-push')
-      && (route === 'auto-merge' || f.get().status === 'done'));
-
-    assert.equal(f.head(), head);
-    assert.equal(repos.remoteHead(), repos.base);
-    // The plain auto-merge lands the branch and leaves the close to the Boss: its card write is the merge note.
-    if (route === 'auto-merge') assert.match(f.get().notes, /merged \w+ into lime\/local/);
-    else assert.equal(f.get().status, 'done');
-    if (route === 'close') {
-      assert.equal(f.get().closeMerge.state, 'merged');
-      assert.equal(f.get().result, 'Boss approved the close');
-    } else if (route === 'held-done' || route === 'review-passed') {
-      assert.match(f.get().result, /Push of .* failed/);
-    }
-    // The held done replays through the auto-merge, which already pushed: the close reuses that land, so one push.
-    assertPushFailure(f, route === 'held-done' ? 'auto-merge' : route, head);
-  });
-}
-
-test('a push failure asks again after Lime answers, including on the same head', async (t) => {
-  const repos = makeRepos(t);
-  rejectPush(repos);
-  const f = await floor(t, repos);
-  f.answer('good');
-  await f.idle();
-  const head = f.head();
-  const ask = () => f.hive.landPush('approved-merge', repos.repo, TARGET, head, 'c');
-  ask();
-  assert.equal(f.get().humanQA.length, 2, 'a repeated failure shares the open question');
-  const question = f.get().humanQA[1].q;
-  f.answer('Leave local', question);
-  ask();
-  assert.equal(f.get().humanQA.length, 3);
-  assert.equal(f.get().humanQA[1].a, 'Leave local');
-  assert.equal(f.get().humanQA[2].q, question);
-  assert.equal(f.get().humanQA[2].a, undefined);
-});
-
-test('a repeated push failure with no card, or a refused card patch, mails the Boss once', async (t) => {
-  const repos = makeRepos(t);
-  rejectPush(repos);
-  const f = await floor(t, repos, { action: null, card: { humanQA: [] } });
-  git('-C', repos.repo, 'merge', '--ff-only', BRANCH);
-  const head = f.head();
-  const pushMail = () => f.bossMail().filter((m) => m.subject === 'Push failed after a merge');
-  for (const cardId of [undefined, 'missing-card']) {
-    f.hive.landPush('merge-tool', repos.repo, TARGET, head, cardId);
-    f.hive.landPush('merge-tool', repos.repo, TARGET, head, cardId);
-  }
-  assert.equal(pushMail().length, 2, 'one mail for no card, one for the unknown card');
-  f.hive.patchTask = () => false;
-  f.hive.landPush('close', repos.repo, TARGET, head, 'c');
-  f.hive.landPush('close', repos.repo, TARGET, head, 'c');
-  assert.equal(pushMail().length, 3, 'the refused-patch fallback mails once');
-  assert.deepEqual(f.get().humanQA, []);
-});
-
-test('a push of an unrelated target does not re-mail a still-failing push with no card', async (t) => {
-  const repos = makeRepos(t);
-  fs.writeFileSync(path.join(repos.remote, 'hooks', 'pre-receive'),
-    `#!/bin/sh\nwhile read old new ref; do [ "$ref" = "refs/heads/${TARGET}" ] && { echo "rejected by test hook" >&2; exit 1; }; done\nexit 0\n`, { mode: 0o755 });
-  const f = await floor(t, repos, { action: null, card: { humanQA: [] } });
-  git('-C', repos.repo, 'merge', '--ff-only', BRANCH);
-  const head = f.head();
-  const pushMail = () => f.bossMail().filter((m) => m.subject === 'Push failed after a merge');
-  assert.equal(f.hive.landPush('merge-tool', repos.repo, TARGET, head).state, 'push-failed');
-  assert.equal(pushMail().length, 1);
-  git('-C', repos.repo, 'branch', 'other', head);
-  git('-C', repos.repo, 'push', '-u', 'origin', 'other');
-  assert.equal(f.hive.landPush('merge-tool', repos.repo, 'other', head).state, 'pushed');
-  assert.equal(f.hive.landPush('merge-tool', repos.repo, TARGET, head).state, 'push-failed');
-  assert.equal(pushMail().length, 1, 'the Boss is not mailed again for the still-failing target');
-});
 
 test('a rejected push queued before quit is filed once by a fresh router', async (t) => {
   const repos = makeRepos(t);
@@ -261,22 +152,6 @@ test('a rejected push queued before quit is filed once by a fresh router', async
   restarted.startRouter();
   restarted.stopRouter();
   assertPushFailure(f, 'close', head);
-});
-
-test('an approved merge push is never forced and a rejected push is asked to Lime, leaving the target merged', async (t) => {
-  const repos = makeRepos(t);
-  rejectPush(repos);
-  const f = await floor(t, repos);
-  const branchHead = git('-C', repos.wt, 'rev-parse', 'HEAD');
-  assert.deepEqual(f.answer('good'), { assignee: 'w1', boss: false });
-  await f.idle();
-  assert.equal(f.head(), branchHead, 'the target stays fast-forwarded (no undo, no force)');
-  assert.equal(repos.remoteHead(), repos.base, 'the remote is untouched');
-  assert.equal(f.get().status, 'done');
-  assert.equal(f.bossMail().length, 0, 'Camp asks Lime; the Boss is not mailed to push by hand');
-  assert.match(f.get().result, /push failed/i);
-  assertPushFailure(f, 'approved-merge', branchHead);
-  for (const m of f.hive.inbox('w1')) assert.doesNotMatch(m.body, /push failed|pushed|rejected by test hook/i, 'Camp files the push failure as an ASK ME for Lime');
 });
 
 for (const upToDate of [false, true]) {
@@ -302,27 +177,6 @@ for (const upToDate of [false, true]) {
   });
 }
 
-test('an approved merge with no upstream pushes nothing and says so', async (t) => {
-  const repos = makeRepos(t);
-  git('-C', repos.repo, 'branch', '--unset-upstream');
-  const f = await floor(t, repos);
-  const branchHead = git('-C', repos.wt, 'rev-parse', 'HEAD');
-  assert.deepEqual(f.answer('good'), { assignee: 'w1', boss: false });
-  await f.idle();
-  assert.equal(f.head(), branchHead);
-  assert.equal(repos.remoteHead(), repos.base, 'nothing to push to');
-  assert.equal(f.get().status, 'done');
-  assert.match(f.get().result, /no upstream/i);
-  assert.equal(f.hive.inbox('w1').length, 0);
-});
-
-test('the approve ask text no longer says nothing is pushed', () => {
-  const { approveReplyLine } = loadTs('src/main/approvedMerge.ts');
-  const line = approveReplyLine({ type: 'merge', repo: '/r', worktree: '/w', branch: BRANCH, target: TARGET, head: TIP });
-  assert.doesNotMatch(line, /nothing is pushed/i);
-  assert.match(line, /push/i);
-});
-
 // ── Not an approve ──────────────────────────────────────────────────────────
 
 test('an ambiguous or negative answer goes to the Boss with the card untouched', async (t) => {
@@ -336,79 +190,6 @@ test('an ambiguous or negative answer goes to the Boss with the card untouched',
     assert.equal(f.hive.inbox('w1').length, 0);
     assert.equal(f.bossMail().length, 1);
   }
-});
-
-// Card 3523: the hand-off released the card, so a change request sends it back to the pool, its author preferred.
-test('a change request sends the released card back to the pool with the answer in its notes, its author preferred', async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos);
-  f.answer('make the tail longer');
-  await f.idle();
-  assert.equal(f.head(), repos.base);
-  assert.equal(f.get().status, 'todo');
-  assert.ok(!f.get().assignee, 'back in the pool');
-  assert.equal(f.get().preferredAssignee, 'w1');
-  assert.match(String(f.get().notes), /make the tail longer/);
-  assert.equal(f.hive.inbox('w1').length, 0, 'the worker is not mailed');
-  assert.equal(f.get().approveAction, undefined, 'a send-back spends the action');
-});
-
-test('an action bound to an older question is ignored', async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos, { action: { q: '**An older question?**' } });
-  f.answer('good');
-  await f.idle();
-  assert.equal(f.head(), repos.base, 'no merge from a stale action');
-});
-
-// ── Fallback: answers on cards in merge review without an action ─────────────
-
-test('fallback: an approve on a card in merge review without an action goes to the Boss and does not reopen it', async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos, { action: null, card: { review: { requestedAt: '2026-11-12T00:00:00Z' } } });
-  assert.deepEqual(f.answer('good'), { assignee: null, boss: true });
-  await f.idle();
-  assert.equal(f.get().status !== 'done' && isCardBlocked(f.get(), [f.get()]), true);
-  assert.equal(f.hive.inbox('w1').length, 0);
-  assert.equal(f.bossMail().length, 1);
-});
-
-test('fallback: any other answer on a card in merge review keeps it blocked and notifies Boss only', async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos, { action: null, card: { review: { requestedAt: '2026-11-12T00:00:00Z' } } });
-  const r = f.answer('make the tail longer');
-  await f.idle();
-  assert.deepEqual(r, { assignee: null, boss: true });
-  assert.equal(f.get().status !== 'done' && isCardBlocked(f.get(), [f.get()]), true);
-  assert.equal(f.hive.inbox('w1').length, 0);
-  assert.equal(f.bossMail().length, 1);
-});
-
-test('ask_lime warns when asking a decision on a card in merge review without on_approve', (t) => {
-  const hiveRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'md-ask-await-'));
-  t.after(() => fs.rmSync(hiveRoot, { recursive: true, force: true }));
-  fs.writeFileSync(path.join(hiveRoot, 'tasks.json'), JSON.stringify({
-    tasks: [{ id: 'c-await', title: 't', status: 'blocked', review: { requestedAt: '2026-11-12T00:00:00Z' }, notes: ['awaiting boss merge'] }]
-  }));
-  const res = askLime({
-    hiveRoot,
-    agentId: 'boss',
-    cardId: 'c-await',
-    kind: 'decision',
-    questionMd: '**Merge this?** Ready.',
-    answers: 'yes_no'
-  });
-  assert.equal(res.ok, true);
-  assert.match(res.warning ?? '', /merge review and has no on_approve/i);
-  assert.match(res.warning ?? '', /rebase \+ retry/i);
-});
-
-test('fallback: a card not awaiting merge keeps the old routing (worker only)', async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos, { action: null, card: { notes: 'worker asked a question' } });
-  assert.deepEqual(f.answer('make the tail longer'), { assignee: 'w1', boss: false });
-  await f.idle();
-  assert.equal(f.bossMail().length, 0);
 });
 
 // ── Post-merge cleanup, behind the flag ─────────────────────────────────────
@@ -428,44 +209,6 @@ test('cleanup on: a clean merged worktree in the worker scratch is removed and t
   assert.match(mail.body, /size/i);
 });
 
-test('cleanup on: untracked files in the worker worktree do not stop the fast-forward, and the worktree is kept', async (t) => {
-  const repos = makeRepos(t);
-  const f = await floor(t, repos, { cleanup: true });
-  put(repos.wt, 'scratch-notes.txt', 'mine\n');
-  assert.deepEqual(f.answer('good'), { assignee: 'w1', boss: false });
-  await f.idle();
-  assert.equal(f.head(), git('-C', repos.wt, 'rev-parse', 'HEAD'));
-  assert.ok(fs.existsSync(path.join(repos.wt, 'scratch-notes.txt')), 'nothing deleted');
-  assert.match(f.hive.inbox('w1').at(-1).body, /kept your worktree/);
-  assert.match(f.hive.inbox('w1').at(-1).body, /untracked: scratch-notes\.txt/);
-});
-
-test('cleanupMergedWorktree keeps a merged worktree that gained untracked files, changes or commits after the merge', (t) => {
-  const { cleanupMergedWorktree } = loadTs('src/main/approvedMerge.ts');
-  const repos = makeRepos(t);
-  const head = git('-C', repos.wt, 'rev-parse', 'HEAD');
-  git('-C', repos.repo, 'merge', '-q', '--ff-only', head);
-  const o = { repo: repos.repo, worktree: repos.wt, branch: BRANCH, target: TARGET, head, workerId: 'w1', scratchRoot: repos.scratch };
-
-  put(repos.wt, 'scratch-notes.txt', 'mine\n');
-  let r = cleanupMergedWorktree(o);
-  assert.equal(r.removed, false);
-  assert.match(r.reason, /untracked/);
-  fs.unlinkSync(path.join(repos.wt, 'scratch-notes.txt'));
-
-  put(repos.wt, 'base.txt', 'edited\n');
-  r = cleanupMergedWorktree(o);
-  assert.equal(r.removed, false);
-  assert.match(r.reason, /uncommitted/);
-  git('-C', repos.wt, 'checkout', '-q', '--', 'base.txt');
-
-  commit(repos.wt, 'src/later.txt', 'after the merge\n');
-  r = cleanupMergedWorktree(o);
-  assert.equal(r.removed, false);
-  assert.match(r.reason, /tip moved/);
-  assert.ok(fs.existsSync(repos.wt), 'every refusal leaves the worktree in place');
-});
-
 test('cleanup on: a branch that already landed in a target that moved on still gets its clean worktree removed', async (t) => {
   const repos = makeRepos(t);
   const f = await floor(t, repos, { cleanup: true });
@@ -476,23 +219,6 @@ test('cleanup on: a branch that already landed in a target that moved on still g
   assert.equal(f.get().status, 'done');
   assert.match(f.get().result, /already/);
   assert.equal(fs.existsSync(repos.wt), false, 'worktree removed');
-});
-
-test('every module reads the scratch root from the one MD_HIVE_SCRATCH_ROOT setting', () => {
-  const dir = path.join(__dirname, '..', 'src', 'main');
-  const offenders = fs.readdirSync(dir).filter((f) => f.endsWith('.ts'))
-    .filter((f) => /process\.env\.HIVE_SCRATCH_ROOT\b/.test(fs.readFileSync(path.join(dir, f), 'utf8')));
-  assert.deepEqual(offenders, []);
-});
-
-test("cleanup on: a worktree outside the worker's own scratch folder is kept", async (t) => {
-  const repos = makeRepos(t, { worker: 'w2' });
-  const f = await floor(t, repos, { cleanup: true });
-  f.answer('good');
-  await f.idle();
-  assert.equal(f.get().status, 'done');
-  assert.ok(fs.existsSync(repos.wt), 'another agent folder is never touched');
-  assert.match(f.hive.inbox('w1').at(-1).body, /kept/i);
 });
 
 test('a second good on a merge card whose action is spent does not merge again', async (t) => {
@@ -509,30 +235,6 @@ test('a second good on a merge card whose action is spent does not merge again',
   assert.equal(second.boss, true, 'the second good goes to the Boss, who decides');
   assert.equal(f.head(), merged, 'the target does not move again');
   assert.equal(f.hive.inbox('w1').length, mailBefore, 'the worker gets no second merge mail');
-});
-
-test('Lime\'s good on a net higher card whose tokens moved after the ask records no approval and merges nothing', async (t) => {
-  const repos = makeRepos(t);
-  const higher = { ...TOKENS_FIELD, net: 'higher', adds: 'one wake' };
-  const f = await floor(t, repos, { card: { tokens: higher, approvalRequired: true, netHigherHeld: true }, action: { tokensAtAsk: TOKENS_FIELD } });
-  const before = f.head();
-  const r = f.answer('good');
-  assert.equal(r.boss, true, 'the Boss is mailed');
-  assert.equal(f.get().tokens.limeApproval, undefined, 'Lime approved tokens he was not shown');
-  assert.equal(f.get().status, 'blocked');
-  assert.equal(f.head(), before, 'the target does not move');
-  assert.match(f.bossMail().map((m) => m.body).join('\n'), /Token cost changed after the ask/);
-});
-
-test('Lime\'s good on a net higher ask still stands when only the tokens text changed after the ask', async (t) => {
-  const repos = makeRepos(t);
-  const higher = { ...TOKENS_FIELD, net: 'higher', adds: 'one wake' };
-  const f = await floor(t, repos, { card: { tokens: higher, approvalRequired: true, netHigherHeld: true } });
-  f.hive.writeTasks(f.hive.tasks().tasks.map((x) => x.id !== 'c' ? x : { ...x, tokens: { ...higher, adds: 'three wakes', reason: 'rederived from the diff' } }));
-  f.answer('good');
-  await f.idle();
-  assert.equal(f.get().status, 'done');
-  assert.match(f.get().tokens.limeApproval, /^Lime approved the merge ask/);
 });
 
 test('Lime approving the ask of a net higher card is the only thing that records tokens.limeApproval', async (t) => {
@@ -587,4 +289,3 @@ test('target moves while the picked tests run: nothing untested lands on it, the
   assert.match(f.get().notes, /moved/);
   assert.equal(f.hive.inbox('w1').length, 0, 'the worker is not mailed');
 });
-

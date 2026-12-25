@@ -258,13 +258,19 @@ export function formatPaneLine(line: string): string | null {
 const RESUME_MISS_RE = /no conversation found|session.*not found|could not resume/i;
 
 export class AgentSdkWorkerEngine {
-  private readonly active = new Set<string>();
+  /** Running wakes: agent id to the folder the run works in. */
+  private readonly active = new Map<string, string>();
 
   constructor(private readonly deps: AgentSdkWorkerDeps) {}
 
   /** True while this agent's headless wake is running (the PTY Boss spawn waits on it). */
   isActive(agentId: string): boolean {
     return this.active.has(agentId);
+  }
+
+  /** The folder this agent's running wake works in, or null. */
+  runCwd(agentId: string): string | null {
+    return this.active.get(agentId) ?? null;
   }
 
   async wake(req: AgentSdkWakeRequest): Promise<AgentSdkWakeResult> {
@@ -281,7 +287,7 @@ export class AgentSdkWorkerEngine {
     if (!d.hasKey()) return refuse('agent-sdk worker refused: no Console key is stored as apikey:anthropic, and it never falls back to the subscription');
     const defaults = d.defaults?.() ?? {};
 
-    this.active.add(req.agentId);
+    this.active.set(req.agentId, req.cwd);
     let jail: { plan?: JailPlan; release: () => void } | undefined;
     try {
       // A headless Boss wake is not a worker: it never takes the worker jail.

@@ -1,5 +1,5 @@
 import { isBacklogged } from './backlog';
-import { doneAwaitsBoss, poolWorkError, type PoolCard } from './poolCard';
+import { doneAwaitsBoss, poolWorkError, reservedFor, type PoolCard } from './poolCard';
 
 /** Card 3390: when the card's done went to the Boss and who handed it off. by is null when the card was reassigned
  *  after the hand-off (or in the same write), so no agent's run binds it. */
@@ -10,7 +10,7 @@ export interface HandedOff {
 
 type Card = {
   status?: unknown; assignee?: unknown; handedOff?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown; testsReady?: unknown;
-  workerWait?: unknown; assignment?: unknown; preferredAssignee?: unknown; releasedBy?: unknown; claimId?: unknown; claimedAt?: unknown; claimStartedAt?: unknown;
+  workerWait?: unknown; bossTriage?: unknown; assignment?: unknown; preferredAssignee?: unknown; releasedBy?: unknown; claimId?: unknown; claimedAt?: unknown; claimStartedAt?: unknown;
 };
 
 /** The pool claim fields a hand-off releases (rule e). */
@@ -20,7 +20,7 @@ export const CLAIM_FIELDS = ['claimId', 'claimedAt', 'claimStartedAt'] as const;
  *  (approveAction.pendingRebase), which is the worker's own rebase work and runs as doing. A testsReady is read through
  *  the review it brings: a then:handoff testsReady sets review {head} in the same patch (taskPatch withAppends), and a
  *  then:implement one is the same worker's next step, live work that stays doing until its done adds a review. */
-export function handedOffWait(card: { kind?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown }): boolean {
+export function handedOffWait(card: { kind?: unknown; review?: unknown; verifying?: unknown; approveAction?: unknown; askHold?: unknown; bossTriage?: unknown }): boolean {
   // Card 919: a review card is the wait itself; one that waited on review would wait on itself and never wake its reviewer.
   if (card.kind === 'review') return false;
   if (card.review || card.verifying) return true;
@@ -84,6 +84,25 @@ export function cardAuthor(card: Card | undefined): string {
 export function replayAuthor(card: Card | undefined): string {
   const from = (card?.review as { done?: { from?: unknown } } | undefined)?.done?.from;
   return cardAuthor(card) || (typeof from === 'string' ? from : '');
+}
+
+/** A released card a later write routed away from its parker: a hint for someone else, or no longer the pool's. */
+function routedElsewhere(card: Card, parker: string): boolean {
+  return card.assignment !== 'pool' || (!!card.preferredAssignee && card.preferredAssignee !== parker);
+}
+
+/** The worker to give a card back to once its park has ended: the one rule e released it from. '' while the card is
+ *  done, still waits, somebody holds it, or it was routed elsewhere. */
+export function answeredParker(card: Card): string {
+  if (card.status === 'done' || card.workerWait || card.handedOff || handedOffWait(card) || assigneeOf(card)) return '';
+  const parker = releasedByOf(card) ?? '';
+  return routedElsewhere(card, parker) ? '' : parker;
+}
+
+/** A card this worker parked and nobody holds, still parked or held for it since the park ended: its patch takes it back. */
+export function ownParkedCard(card: Card, agentId: string, now: number): boolean {
+  if (card.status === 'done' || card.handedOff || handedOffWait(card) || assigneeOf(card) || releasedByOf(card) !== agentId || routedElsewhere(card, agentId)) return false;
+  return !!card.workerWait || reservedFor(card, now) === agentId;
 }
 
 /** Card 3523: whether the pool could claim this card once rule e releases it (a project, generic steps, no netAllow).
@@ -166,6 +185,11 @@ export function settleHandoff<T extends Card>(before: Card | undefined, card: T,
   // with its worker: released, nobody would pick it up. The merge ask and passed review a waiting card carries do not count.
   if (out.status !== 'done' && !opts.sharedClaim && poolReleasable(out) && (waits || !!out.workerWait) && assigneeOf(out)) {
     out.releasedBy = assigneeOf(out);
+    // A hint from before the park is spent; one this write or a later one sets is routing.
+    if (out.workerWait && out.preferredAssignee === before?.preferredAssignee) {
+      delete out.preferredAssignee;
+      delete (out as { preferredUntil?: unknown }).preferredUntil;
+    }
     out.assignee = '';
     out.assignment = 'pool';
     released = true;

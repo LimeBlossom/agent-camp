@@ -1,5 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { ACK_CLAIM } from './hiveAck';
+import { FINISH_CARD_CLAIM } from './finishCardClaim';
 import { AGENT_GUARDS, type GuardId } from './agentGuard';
 import { MEMORY_GUARD_ID, MEMORY_GUARD_PROMPT_LINE } from './memoryGuard';
 import { VISUAL_CHECK_TIERS, WORK_KINDS } from '../shared/workKind';
@@ -17,9 +19,9 @@ export const CONTEXT_MANIFEST_FILE = 'context-manifest.json';
 
 /** The protocol a worker needs every call, used when the caller has no fuller protocol text. */
 export const CORE_PROTOCOL_ESSENTIALS = [
-  'HIVE PROTOCOL: read your memory.md at the start; your card, messages and branch state arrive in the first prompt, so do not re-read them; never reread inbox/.done; file routine inbox mail with `hive-ack <id>...`, and action-required notices with `hive-ack <id> --action "..."`.',
-  'Tell another agent something with the camp tool inform {to, subject, body}; change your card with patch_my_card. tasks.json is read-only.',
-  'At the end of a task update memory.md, then call finish_card once: it commits, writes your brief, sends the Boss your done and files the card\'s inbox notices.'
+  'HIVE PROTOCOL: read memory.md first; the first prompt carries card, messages and branch state, so do not re-read them; never reread inbox/.done. ' + ACK_CLAIM,
+  'Message an agent with inform {to, subject, body}; change your card with patch_my_card. tasks.json is read-only.',
+  'At the end update memory.md, then finish_card once: ' + FINISH_CARD_CLAIM + '.'
 ].join('\n');
 
 const DAY_MS = 86_400_000;

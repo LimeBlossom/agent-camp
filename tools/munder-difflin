@@ -3,7 +3,7 @@ set -eu
 
 app="$HOME/.local/share/pokecamp/current.AppImage"
 if [ ! -x "$app" ]; then
-  printf 'Poke Camp AppImage is missing or not executable: %s\n' "$app" >&2
+  printf 'Camp AppImage is missing or not executable: %s\n' "$app" >&2
   exit 1
 fi
 
@@ -14,6 +14,6 @@ mkdir -p -- "$TMPDIR"
 # OOMPolicy: the default (stop) ends all of Camp when the kernel kills any one of its children.
 if ! systemd-run --user --scope --slice=camp-ui.slice -q --property=OOMPolicy=continue setsid -f "$app" "$@" \
   </dev/null >/dev/null 2>&1; then
-  printf 'Could not start Poke Camp in camp-ui.slice.\n' >&2
+  printf 'Could not start Camp in camp-ui.slice.\n' >&2
   exit 1
 fi

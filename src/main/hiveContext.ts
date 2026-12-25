@@ -1,10 +1,12 @@
 // HiveManager: worker context, roster, fleet snapshot and migrations.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
-import { CardContextError, type LiveHolder, type PriorAssignee, branchHeldWaitEnds, cardBranch, cardCloneRequest, cloneFolder, ensureCardClone, gitRun, movedTestsReady, queuedRunsFor, rescuedCardId } from './cardClone';
+import { CardContextError, type CloneRefusal, type LiveHolder, type BranchRequest, type PriorAssignee, branchContains, branchHeldWaitEnds, cardBranch, cardCloneRequest, cardText, cardRows, cloneFolder, dirtyHash, ensureCardClone, gitRun, holderExemption, realRequest, movedTestsReady, otherBranchesLine, otherCardBranches, queuedRunsFor, realLoose, rescuedCardId } from './cardClone';
+import { unmergedBranches } from './branchTakeover';
 import { type CardResult, RESULT_LABELS, type ResultLabel, isCardResult, isResultLabel } from '../shared/resultsFeed';
 import { HIVE_SCRATCH_NAME } from './strayFiles';
 import { type KindLayer, agentNames, kindLayer, readContextManifest, skillNames } from './contextPack';
 import { type NudgeCard, openCards } from './todoNudge';
+import { putPickedFirst } from '../shared/dormantWake';
 import { type StepsCard, currentStep } from '../shared/cardSteps';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { cardRepoEntry, claudeConfigDir } from './claudeConfigFence';
@@ -19,14 +21,16 @@ import { isShutdownOrder } from './closingTime';
 import { linkWorktreeDeps } from './worktreeDeps';
 import { isLegacyBlocked, migrateBlockedCards } from './autoUnblockDependents';
 import { RESULTS_MIGRATION_FILE, STALE_WRAPUP_MAX_AGE_MS, readTailLines, stamp, type AgentMeta, type HiveMessage, type HiveTask, type WorkerContext } from './hiveTypes';
+import { PRE_TOOL_ENGINE_TIMEOUT_SEC } from './studioHookLimits';
 import { AGY_HOOK_SHIM, GROK_HOOK_SHIM, OPENCODE_PLUGIN, PI_EXTENSION } from './hiveDocs';
 import type { HiveManager } from './hive';
 import { joinNote } from './taskPatch';
 import { computeWaitingOn } from '../shared/waitingOn';
 import { clearDeadReviewerStamps, clearReviewerStampFor, settleDeadReview as deadReviewVerdict } from '../shared/reviewWait';
 import { CLAIM_FIELDS, cardOwner, handedOffWait, poolReleasable, sharedClaimIds } from '../shared/settleHandoff';
-import { withoutMountLinks } from './mountLinks';
 import type { KillRecord, ProcRow } from './killLedger';
+import { sessionStarting } from './worktreeGuard';
+import { applyAnswer, gateHolders, parkHolders, type HolderRequest } from './cardPark';
 
 
 
@@ -546,13 +550,13 @@ export function installAgyHooks(this: HiveManager): void {
     : this.nodeRun(shim, event);
   // agy's PreInvocation/PostInvocation/Stop take handlers flat, not in Claude's
   // `{ hooks: [...] }` group; agy 1.2 rejects the whole file otherwise
-  // ("command hook must specify 'command'") and no hook fires at all. No
-  // `timeout`: agy documents only its 30s default, not what 0 means.
+  // ("command hook must specify 'command'") and no hook fires at all. `timeout` is in
+  // seconds (default 30); only PreToolUse sets it, to outlast the shim's own limit.
   const handler = (event: string) => ({ type: 'command', command: command(event) });
-  const tool = (event: string) => ({ matcher: '*', hooks: [handler(event)] });
+  const tool = (event: string, limit = {}) => ({ matcher: '*', hooks: [{ ...handler(event), ...limit }] });
   const plain = handler;
   const group = {
-    PreToolUse: [tool('PreToolUse')],
+    PreToolUse: [tool('PreToolUse', { timeout: PRE_TOOL_ENGINE_TIMEOUT_SEC })],
     PostToolUse: [tool('PostToolUse')],
     PreInvocation: [plain('PreInvocation')],
     PostInvocation: [plain('PostInvocation')],
@@ -575,7 +579,7 @@ export function installAgyHooks(this: HiveManager): void {
 
 
 /** Prepare a resident worker's next card clone/branch without spawning a new PTY. */
-export async function prepareResidentCard(this: HiveManager, agentId: string): Promise<{ ok: true; cwd: string; branch?: string } | { ok: false; error: string }> {
+export async function prepareResidentCard(this: HiveManager, agentId: string): Promise<{ ok: true; cwd: string; branch?: string; branchNote?: string } | { ok: false; error: string }> {
   const root = this.root();
   const meta = this.registry().agents[agentId];
   if (!root || !meta || meta.isGod || meta.isAssistant) {
@@ -583,7 +587,8 @@ export async function prepareResidentCard(this: HiveManager, agentId: string): P
   }
   try {
     const work = await this.workerContext(meta, root, false);
-    return { ok: true, cwd: work.cwd, ...(work.branch ? { branch: work.branch } : {}) };
+    const branchNote = otherBranchesLine(work.otherBranches);
+    return { ok: true, cwd: work.cwd, ...(work.branch ? { branch: work.branch } : {}), ...(branchNote ? { branchNote } : {}) };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
@@ -593,10 +598,35 @@ export async function prepareResidentCard(this: HiveManager, agentId: string): P
 
 /** The worker's start folder and kind layer. Throws CardContextError when its card's project
  *  has no projects.json entry, so the spawn fails instead of starting in the home folder. */
-export function workerContext(this: HiveManager, meta: AgentMeta, root: string, withLayer: boolean): Promise<WorkerContext> {
-  const cards = openCards(meta.id, this.ledgerTasks() as NudgeCard[]) as Array<NudgeCard & StepsCard & Record<string, unknown>>;
+export function workerContext(this: HiveManager, meta: AgentMeta, root: string, withLayer: boolean, named?: string): Promise<WorkerContext> {
+  // The card the start prompt names (a pick or a mail) is the one whose folder the session needs.
+  const cards = putPickedFirst(this.offerCards(meta.id, openCards(meta.id, this.ledgerTasks() as NudgeCard[])).cards, named) as Array<NudgeCard & StepsCard & Record<string, unknown>>;
   if (cards.length < 2) return this.workerContextFor(meta, root, withLayer, cards[0]); // no fallback to try: add no async hop
   return this.workerContextFallback(meta, root, withLayer, cards);
+}
+
+
+
+/** The agent no longer holds this card as work to do: it was moved, closed, or set aside. */
+export function cardLeft(this: HiveManager, agentId: string, cardId: string): boolean {
+  return !this.ledgerTasks().some((t) => t.id === cardId && t.assignee === agentId && (t.status === 'todo' || t.status === 'doing'));
+}
+
+
+
+/** The card this session started on has left the agent, and the one it holds now starts in another folder:
+ *  nothing run from this session can finish it. */
+export function sessionStranded(this: HiveManager, agentId: string, cwd: string): boolean {
+  const started = this.sessionCardIds.get(agentId);
+  const root = this.root();
+  if (!started || !root || !this.cardLeft(agentId, started)) return false;
+  const next = this.offerCards(agentId, openCards(agentId, this.ledgerTasks() as NudgeCard[])).cards[0] as (NudgeCard & Record<string, unknown>) | undefined;
+  const project = typeof next?.project === 'string' ? next.project.trim() : '';
+  const r = next && project ? cardRepoEntry(root, project, next.fence) : undefined;
+  // A card whose project cannot be read has no folder to compare, and its start would be refused: keep the session.
+  if (!next || !r?.ok) return false;
+  const own = join(hiveScratchRoot(), agentId);
+  return realLoose(r.entry.repo ? join(own, cloneFolder(r.entry.repo, String(next.id))) : own) !== realLoose(cwd);
 }
 
 
@@ -618,11 +648,27 @@ export async function workerContextFallback(this: HiveManager, meta: AgentMeta, 
 
 
 
+/** The card's priorBranches with commits none of `holders` has; the others leave the card. */
+async function settlePriorBranches(hive: HiveManager, id: string, repo: string, holders: readonly string[]): Promise<string[]> {
+  const listed = (): string[] => (hive.cardRecord(id) as HiveTask | null)?.priorBranches ?? [];
+  const checked = listed();
+  if (!checked.length) return [];
+  const unmerged = await unmergedBranches(repo, checked, holders);
+  const settled = checked.filter((b) => !unmerged.includes(b));
+  if (settled.length) {
+    // Read again: the card can change hands while git runs, which adds names.
+    const left = listed().filter((b) => !settled.includes(b));
+    hive.patchTask(id, { priorBranches: left.length ? left : undefined });
+  }
+  return unmerged;
+}
+
 export async function workerContextFor(this: HiveManager, meta: AgentMeta, root: string, withLayer: boolean, card: (NudgeCard & StepsCard & Record<string, unknown>) | undefined): Promise<WorkerContext> {
   const own = join(hiveScratchRoot(), meta.id);
   let cwd = own;
   let preparedBranch: string | undefined;
   let prior: PriorAssignee | undefined;
+  let otherBranches: string[] = [];
   if (card) {
     const id = String(card.id ?? '');
     // Worktree setup can yield before the worker sends its doing patch.
@@ -632,25 +678,28 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
       throw new CardContextError(`Cannot start ${meta.name} on card ${id}: its pool launch could not be recorded.`);
     }
     // The agent cannot start until the cause is dealt with, so every refusal is mailed (once).
-    const refuse = (error: string, dirty?: { path: string; count: number; deadHolder?: boolean; files?: string[]; holder?: string; branch?: string; head?: string; keep?: boolean }, hold?: boolean, busy?: { holder: string; path: string; branch: string }): never => {
+    const refuse = async (error: string, dirty?: CloneRefusal['dirty'], hold?: boolean, busy?: CloneRefusal['busyHolder']): Promise<never> => {
       const why = error.replace(/\.$/, '');
       if (hold) this.cloneHolds.set(meta.id, id);
       // A dirty prior-holder worktree is a typed wait on the card, so the pool skips it until something changes.
-      if (dirty?.holder && !card.dirtyWorktreeWait) {
-        this.patchTask(id, { dirtyWorktreeWait: { holder: dirty.holder, path: dirty.path, branch: dirty.branch ?? '', ...(dirty.head ? { head: dirty.head } : {}), count: dirty.count, deadHolder: dirty.deadHolder === true, since: new Date().toISOString() } });
+      // A recorded wait on this agent's own files blocks nothing (shared/waitingOn.ts), so another holder's replaces it.
+      // A failed park or discard asks its own question; writing a question drops any answer to an earlier one.
+      const asked = asTask(this.cardRecord(id))?.dirtyWorktreeWait;
+      if (dirty?.holder && (!asked || dirty.parkFailed || (asked.holder === meta.id && dirty.holder !== meta.id))) {
+        this.patchTask(id, { dirtyWorktreeResolution: undefined, dirtyWorktreeWait: { holder: dirty.holder, path: dirty.path, branch: dirty.branch ?? '', ...(dirty.head ? { head: dirty.head } : {}), hash: await dirtyHash(dirty.path), count: dirty.count, deadHolder: dirty.deadHolder === true, ...(dirty.parkFailed ? { parkFailed: true } : {}), since: new Date().toISOString() } });
       }
-      if (busy && card.assignment === 'pool' && !card.branchHeldWait) this.patchTask(id, { branchHeldWait: { ...busy, since: new Date().toISOString() } });
+      if (busy && card.assignment === 'pool' && asTask(this.cardRecord(id))?.branchHeldWait?.path !== busy.path) this.patchTask(id, { branchHeldWait: { ...busy, since: new Date().toISOString() } });
       this.lastCloneRefusal.set(meta.id, { card: id, error: why, kind: dirty ? 'dirty' : busy ? 'live' : 'held', at: new Date().toISOString() });
       this.appendLog({ kind: 'card-clone-failed', agentId: meta.id, card: id, error: why });
       const sig = dirty ? `${dirty.path}|${dirty.count}|${why}` : why;
       const key = `${meta.id}|${id}`;
       if (this.spawnRefusalSeen.get(key) !== sig) {
         this.spawnRefusalSeen.set(key, sig);
-        if (dirty?.deadHolder) {
+        if (dirty?.deadHolder || dirty?.parkFailed) {
           const fileList = dirty.files?.length ? `\nDirty files:\n${dirty.files.map((f) => `  ${f}`).join('\n')}` : '';
           this.send({
             to: 'god', act: 'inform', card: id, bossKind: 'cannot-start-card',
-            subject: `${meta.name} cannot start card ${id}: dead holder left uncommitted work in ${dirty.path}`,
+            subject: `${meta.name} cannot start card ${id}: ${dirty.parkFailed ? '' : 'dead holder left '}uncommitted work in ${dirty.path}`,
             body: `${why}. ${dirty.path} holds ${dirty.count} uncommitted files.${fileList}\nResolve it with patch_card id=${id} dirtyWorktreeResolution="keep" (leave the files) or "discard" (remove that worktree), so ${meta.name} can start.`
           });
         } else {
@@ -662,39 +711,83 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
       throw new CardContextError(`Cannot start ${meta.name} on card ${id}: ${why}.`);
     };
     const project = typeof card.project === 'string' ? card.project.trim() : '';
-    if (!project) return refuse('it has no project, so projects.json has no entry for it');
+    if (!project) return await refuse('it has no project, so projects.json has no entry for it');
     const r = cardRepoEntry(root, project, card.fence);
-    if (!r.ok) return refuse(r.error);
+    if (!r.ok) return await refuse(r.error);
     if (r.entry.repo) {
       const ready = (card.testsReady && typeof card.testsReady === 'object' ? card.testsReady : {}) as { branch?: unknown };
-      const text = ['brief', 'notes', 'result'].map((k) => (typeof card[k] === 'string' ? card[k] as string : '')).join('\n');
+      const text = cardText(card);
+      const scratchRoots = cardScratchRoots();
+      const testsBranch = typeof ready.branch === 'string' ? ready.branch : undefined;
+      const holders: HolderRequest = realRequest({
+        testsBranch, repo: r.entry.repo, base: r.entry.base, cardId: id, own, dir: join(own, cloneFolder(r.entry.repo, id)), branch: '', scratchRoots,
+        liveHolder: (agentId: string) => this.liveHolder(agentId),
+        queuedUnityRuns: queuedRunsFor(this.root()!),
+        kept: (card.dirtyWorktreeKept as HiveTask['dirtyWorktreeKept']) ?? []
+      });
+      // The answer goes first, so parking never commits files the Boss said to keep out or to discard.
+      const answer = card.dirtyWorktreeResolution;
+      if (answer === 'keep' || answer === 'discard') {
+        const got = await applyAnswer(holders, card.dirtyWorktreeWait as HiveTask['dirtyWorktreeWait'], answer);
+        if ('error' in got) {
+          if (got.dirty) this.spawnRefusalSeen.delete(`${meta.id}|${id}`);
+          return await refuse(got.error, got.dirty, false, got.busyHolder);
+        }
+        if (got.kept) holders.kept = [...holders.kept!.filter((k) => k.path !== got.kept!.path), got.kept];
+        this.patchTask(id, { dirtyWorktreeWait: undefined, dirtyWorktreeResolution: undefined, ...(got.kept ? { dirtyWorktreeKept: holders.kept } : {}) });
+      }
+      // Before the pick, which reads the branch tips these commits move.
+      const pool = card.assignment === 'pool';
+      const { parked, failed } = pool ? await parkHolders(holders) : { parked: [], failed: new Map<string, string>() };
+      for (const p of parked) {
+        this.appendLog({ kind: 'card-clone-parked', agentId: meta.id, card: id, holder: p.holder, branch: p.branch, sha: p.sha, files: p.count });
+        this.appendCardNote(id, `${p.holder}'s ${p.count} uncommitted files were committed on ${p.branch} as ${p.sha.slice(0, 7)}.`);
+      }
+      const noteSaved = (paths: readonly string[]): void => {
+        for (const path of paths) {
+          if (!String(asTask(this.cardRecord(id))?.notes ?? '').includes(path)) this.appendCardNote(id, `Uncommitted files left untouched in ${path}; this start did not wait for them.`);
+        }
+      };
+      const wanted: BranchRequest = {
+        repo: r.entry.repo, agentName: meta.name, cardId: id, base: r.entry.base,
+        testsBranch, text, own, scratchRoots
+      };
       let branch: string;
       try {
-        branch = await cardBranch({
-          repo: r.entry.repo, agentName: meta.name, cardId: id, base: r.entry.base,
-          testsBranch: typeof ready.branch === 'string' ? ready.branch : undefined, text
-        });
+        branch = await cardBranch(wanted);
       } catch (e) {
-        if (e instanceof CardContextError) return refuse(e.message);
+        if (e instanceof CardContextError) return await refuse(e.message);
         throw e;
       }
-      const dirtyResolution = card.dirtyWorktreeResolution === 'keep' || card.dirtyWorktreeResolution === 'discard' ? card.dirtyWorktreeResolution : undefined;
+      // After the pick: which holders may be passed over depends on the branch the card starts on.
+      const gate = await gateHolders({ ...holders, branch }, pool, failed);
+      noteSaved(gate.saved);
+      if (gate.refusal) return await refuse(gate.refusal.error, gate.refusal.dirty, false, gate.refusal.busyHolder);
       const clone = await ensureCardClone(cardCloneRequest({
-        hiveRoot: this.root()!, repo: r.entry.repo, base: r.entry.base, own, dir: join(own, cloneFolder(r.entry.repo, id)), branch, cardId: id,
-        scratchRoots: [...new Set([hiveScratchRoot(), join(homedir(), HIVE_SCRATCH_NAME)])],
-        liveHolder: (agentId) => this.liveHolder(agentId),
-        dirtyResolution
+        hiveRoot: this.root()!, repo: r.entry.repo, base: r.entry.base, own, dir: holders.dir, branch, cardId: id,
+        scratchRoots,
+        liveHolder: holders.liveHolder,
+        kept: holders.kept,
+        testsBranch
       }));
-      if (!('cwd' in clone)) return refuse(clone.error, clone.dirty, clone.hold, clone.busyHolder);
+      if (!('cwd' in clone)) return await refuse(clone.error, clone.dirty, clone.hold, clone.busyHolder);
+      noteSaved(clone.saved ?? []);
       cwd = clone.cwd;
       preparedBranch = branch;
-      prior = clone.prior;
+      prior = clone.prior && !await branchContains(r.entry.repo, branch, clone.prior.branch) ? { ...clone.prior, apart: true } : clone.prior;
+      if (parked.length) prior = { ...(prior ?? { holder: parked[0].holder, branch: parked[0].branch }), parked: parked.map(({ branch: on, sha }) => ({ branch: on, sha })) };
+      // Read after the clone, which can pin a prior holder's detached commits on a new branch of the card.
+      otherBranches = await otherCardBranches(wanted, branch);
+      if (otherBranches.length) this.appendLog({ kind: 'card-clone-other-branches', agentId: meta.id, card: id, branch, others: otherBranches });
       const moved = movedTestsReady(card.testsReady as NonNullable<HiveTask['testsReady']> | undefined, branch, cwd);
       if (moved) this.patchTask(id, { testsReady: moved });
+      // A former holder's branch need not carry the card id, so the dropped ones join the same start line.
+      otherBranches = [...new Set([...otherBranches, ...await settlePriorBranches(this, id, r.entry.repo, [branch, ...(r.entry.base ? [r.entry.base] : [])])])];
       this.spawnRefusalSeen.delete(`${meta.id}|${id}`);
       this.cloneHolds.delete(meta.id);
       this.lastCloneRefusal.delete(meta.id);
-      if (card.dirtyWorktreeWait || card.dirtyWorktreeResolution || card.branchHeldWait) this.patchTask(id, { dirtyWorktreeWait: undefined, dirtyWorktreeResolution: undefined, branchHeldWait: undefined });
+      const now = asTask(this.cardRecord(id));
+      if (now?.dirtyWorktreeWait || now?.dirtyWorktreeResolution || now?.branchHeldWait) this.patchTask(id, { dirtyWorktreeWait: undefined, dirtyWorktreeResolution: undefined, branchHeldWait: undefined });
       if (this.submoduleWarned(`${meta.id}|${id}|${cwd}`, clone.warnings ?? [])) this.appendLog({ kind: 'card-clone-submodule-warning', agentId: meta.id, card: id, warnings: clone.warnings ?? [] });
       if (clone.parked) {
         // A parked clone is clean, so a retry cannot park again: one log line and one mail.
@@ -728,21 +821,51 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
     this.appendLog({ kind: 'context-manifest-missing', agentId: meta.id, error: String(e) });
     this.emit?.('hive:degraded', { agentId: meta.id, name: meta.name, reason: 'context-manifest', message });
   }
-  return { cwd, ...(preparedBranch ? { branch: preparedBranch } : {}), ...(prior ? { prior } : {}), layer, skills: skillNames(join(claudeConfigDir(), 'skills')), agents: agentNames(join(claudeConfigDir(), 'agents')) };
+  return { cwd, ...(preparedBranch ? { branch: preparedBranch } : {}), ...(prior ? { prior } : {}), ...(otherBranches.length ? { otherBranches } : {}), layer, skills: skillNames(join(claudeConfigDir(), 'skills')), agents: agentNames(join(claudeConfigDir(), 'agents')) };
 }
 
 
 
-/** Ends every dirty-worktree wait whose worktree is clean or whose branch head moved (card 2443); the pool pass calls it before it plans a claim. */
+/** A ledger record read back as the card it is. */
+const asTask = (r: Record<string, unknown> | null): (HiveTask & { notes?: string }) | undefined => (r ?? undefined) as (HiveTask & { notes?: string }) | undefined;
+
+/** Every scratch root a card's worktrees may sit under. */
+const cardScratchRoots = (): string[] => [...new Set([hiveScratchRoot(), join(homedir(), HIVE_SCRATCH_NAME)])];
+
+/** Ends every unanswered dirty-worktree wait the next start would not write again; the pool pass calls it before
+ *  it plans a claim. An answered wait is left for the start, which alone applies the answer. */
 export async function liftDirtyWaits(this: HiveManager): Promise<void> {
   for (const card of (this.tasks() as { tasks?: HiveTask[] }).tasks ?? []) {
     const w = card.dirtyWorktreeWait;
-    if (!w || card.status === 'done') continue;
+    if (!w || card.status === 'done' || card.dirtyWorktreeResolution === 'keep' || card.dirtyWorktreeResolution === 'discard') continue;
+    const lift = (): boolean => this.patchTask(card.id, { dirtyWorktreeWait: undefined });
+    // A pool start parks a holder's files, so only a park or discard that failed still asks anything.
+    if (card.assignment === 'pool' && !w.parkFailed) { lift(); continue; }
     const [status, head] = await Promise.all([gitRun(w.path, ['status', '--porcelain', '--untracked-files=all']), gitRun(w.path, ['rev-parse', 'HEAD'])] as const);
-    const clean = status.out !== null && withoutMountLinks(w.path, status.out.split('\n').filter((l) => l.trim())).length === 0;
+    const clean = status.out !== null && cardRows(w.path, status.out.split('\n').filter((l) => l.trim())).length === 0;
     const moved = head.out !== null && !!w.head && head.out.trim() !== w.head;
     const gone = status.out === null && !existsSync(w.path);
-    if (clean || moved || gone) this.patchTask(card.id, { dirtyWorktreeWait: undefined });
+    if (clean || moved || gone || await dirtyWaitExempt.call(this, card, w)) lift();
+  }
+}
+
+/** Whether a start would now pass over the worktree a wait names (cardClone.holderExemption). */
+async function dirtyWaitExempt(this: HiveManager, card: HiveTask, w: NonNullable<HiveTask['dirtyWorktreeWait']>): Promise<boolean> {
+  const project = typeof card.project === 'string' ? card.project.trim() : '';
+  const root = project ? this.root() : null;
+  const r = root ? cardRepoEntry(root, project, (card as { fence?: unknown }).fence) : undefined;
+  if (!r?.ok || !r.entry.repo) return false;
+  const claimant = card.assignee ? this.registry().agents[card.assignee] : undefined;
+  // With nobody assigned there is no claimant's worktree: a folder that names no agent.
+  const own = realLoose(join(hiveScratchRoot(), claimant?.id ?? '-unassigned-'));
+  const scratchRoots = cardScratchRoots().map(realLoose);
+  const ready = (card.testsReady ?? {}) as { branch?: string };
+  try {
+    const branch = await cardBranch({ repo: r.entry.repo, agentName: claimant?.name ?? w.holder, cardId: card.id, base: r.entry.base, testsBranch: ready.branch, text: cardText(card), own, scratchRoots });
+    return !!await holderExemption({ repo: r.entry.repo, branch, base: r.entry.base, own, scratchRoots, kept: card.dirtyWorktreeKept }, { path: w.path, branch: w.branch });
+  } catch (e) {
+    if (e instanceof CardContextError) return false;
+    throw e;
   }
 }
 
@@ -763,15 +886,16 @@ export async function liftBranchHeldWaits(this: HiveManager): Promise<void> {
 
 /** A live agent as a branch holder: the card it is on now and whether it is between turns. */
 export function liveHolder(this: HiveManager, agentId: string): LiveHolder | null {
-  if (!this.isLive(agentId)) return null;
+  const starting = sessionStarting(agentId); // no PTY yet, and its folder is already being made
+  if (!starting && !this.isLive(agentId)) return null;
   const card = openCards(agentId, this.ledgerTasks() as NudgeCard[])[0] as (NudgeCard & { testsReady?: unknown }) | undefined;
   const ready = card?.testsReady && typeof card.testsReady === 'object' ? (card.testsReady as { branch?: unknown }) : {};
   let atRest = false;
-  try { atRest = this.agentAtRestSource?.(agentId) === true; } catch (e) { console.error('[hive] at-rest check failed:', e); }
+  try { atRest = !starting && this.agentAtRestSource?.(agentId) === true; } catch (e) { console.error('[hive] at-rest check failed:', e); }
   return {
     card: String(card?.id ?? '') || null,
     atRest,
-    atRestKnown: !!this.agentAtRestSource,
+    atRestKnown: !starting && !!this.agentAtRestSource,
     ...(typeof ready.branch === 'string' && ready.branch ? { testsBranch: ready.branch } : {})
   };
 }
@@ -1079,15 +1203,16 @@ export function installGrokHooks(this: HiveManager): void {
     const shim = join(root, 'bin', 'grok-hook.cjs');
     mkdirSync(join(root, 'bin'), { recursive: true });
     writeFileSync(shim, GROK_HOOK_SHIM, 'utf8');
-    const tool = (matcher?: string) => ({
+    const tool = (matcher?: string, limit = {}) => ({
       ...(matcher ? { matcher } : {}),
-      // Let Grok apply its event-aware defaults (5s normally, 600s for Stop).
+      // Let Grok apply its event-aware defaults (5s normally, 600s for Stop), except on
+      // PreToolUse: Grok runs the call when a hook times out, so the shim must refuse first.
       // Grok is a HOOK bridge (not a proxy sidecar), so it is hit by the same
       // `node: command not found` 127 — bundled node here too.
-      hooks: [{ type: 'command', command: this.nodeRun(shim) }]
+      hooks: [{ type: 'command', command: this.nodeRun(shim), ...limit }]
     });
     const hooks = {
-      PreToolUse: [tool('.*')],
+      PreToolUse: [tool('.*', { timeout: PRE_TOOL_ENGINE_TIMEOUT_SEC })],
       PostToolUse: [tool('.*')],
       Stop: [tool()],
       SubagentStop: [tool('.*')],

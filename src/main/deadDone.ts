@@ -5,6 +5,7 @@ import { evidenceSupplied } from './limeFailedAsk';
 import { cardsRequeuedFrom, doneBranchClaims, doneTypedCardId, mentionsCardId, resolveDoneCardCached } from './doneCard';
 import { isBossMailTarget } from './bossMail';
 import { REVIEW_ACCEPTED_FILE, type HiveMessage, type HiveTask } from './hiveTypes';
+import { claudeMovedSinceSendBack } from './sentBackWork';
 import type { HiveManager } from './hive';
 
 export type DeadDoneReason = 'review-replay-moot' | 'review-replay-superseded' | 'done-refused-requeued' | 'done-refused-sent-back';
@@ -28,7 +29,7 @@ export function requeuedCardOfDone(tasks: HiveTask[], sender: string, msg: HiveM
     && (typed !== undefined ? t.id === typed : mentionsCardId(subject, t.id)));
 }
 
-/** A done to the Boss that cites no commit past the head its card was sent back at. Reads git. */
+/** A done to the Boss that cites no commit past the head its card was sent back at, and no new ~/.claude files. Reads git. */
 export function sentBackDone(hive: HiveManager, msg: HiveMessage, writtenAtMs: number): { card: HiveTask; sent: NonNullable<HiveTask['sentBackHead']>; head: string } | undefined {
   const sender = msg.from;
   const reg = hive.registry();
@@ -38,7 +39,7 @@ export function sentBackDone(hive: HiveManager, msg: HiveMessage, writtenAtMs: n
   const r = resolveDoneCardCached(sender, msg as Parameters<typeof resolveDoneCardCached>[1], hive.ledgerBatch?.tasks ?? [], hive.wakeCardsForDone(sender, msg, writtenAtMs));
   const card = r.card as unknown as HiveTask | undefined;
   const sent = card?.sentBackHead;
-  if (!card || !sent || card.merge === false || card.status === 'done') return undefined;
+  if (!card || !sent || card.merge === false || card.status === 'done' || claudeMovedSinceSendBack(card)) return undefined;
   // A card with no testsReady/approveAction worktree still has its branch: find its worktree (or the repo) from that.
   const recorded = card.testsReady?.worktree ?? (card.approveAction as { worktree?: unknown } | undefined)?.worktree;
   const info = typeof recorded === 'string' ? {} : hive.reviewMergeInfo(card, msg);

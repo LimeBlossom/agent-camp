@@ -13,6 +13,7 @@ import { acquireSuiteLock, SUITE_LOCK_OFF } from './suiteLock';
 import { DEFAULT_DONE_PRECHECK_STATIC_TESTS, errorEntries, unmatchedEntries } from './donePrecheckStatic';
 import { leakLabel, leaksBeyond, leaksDetail, openSuiteTmp, realLeakNote, suiteLeaks, type SuiteLeak, type SuiteTmp } from './suiteTmp';
 import { linkWorktreeDeps } from './worktreeDeps';
+import { removeWorktreeGuarded } from './worktreeGuard';
 import type { GateResolution } from './gateResolution';
 import type { TargetHeld } from './targetUpstream';
 
@@ -22,6 +23,8 @@ export interface CampSuitePlan {
   base: string;
   /** Set when `candidate` is a scratch rebase of this worker tip that left the worker's checked-out ref alone: the merge lands `candidate` only while the fetched tip is still this one. */
   rebasedFrom?: string;
+  /** Set when `candidate` is a gate rebase of this worker tip and the branch now names `candidate`: the card records the move. */
+  movedFrom?: string;
   /** Set when `candidate` resolved a real conflict at the gate (gateConflict.ts): the record the card keeps. */
   resolution?: GateResolution;
 }
@@ -54,6 +57,7 @@ export type CampSuiteEvidence = CampSuitePlan & ({ result: CampSuiteResult } | {
 import { execGateJob } from './gateJob';
 import { currentGateCpuWeight } from './gtGateLane';
 import type { FileTime } from './suiteRowFields';
+import type { MachineLoad } from './flakeCard';
 const exec = promisify(execFile);
 /** node caps each whole test file at this, and each test in it. 120 s is about 4x the slowest test of a green full run (28.6 s under 16-way load, card 852), so a file of many tests can pass it on a loaded machine (card 693). */
 export const SUITE_TEST_TIMEOUT_MS = 120_000;
@@ -62,23 +66,27 @@ const TEST_CONCURRENCY = 16;
 const SUITE_GLOB = 'test/*.test.cjs';
 // Use Node's test events so a log line printed by a test cannot be mistaken for a verdict.
 export const REPORTER = `data:text/javascript,${encodeURIComponent(`
+import * as os from 'node:os';
 export default async function* (events) {
   for await (const { type, data } of events) {
     if (type === 'test:summary' && !data.file) {
       yield JSON.stringify({ type, counts: data.counts }) + '\\n';
     } else if (type === 'test:complete' && data.nesting === 0 && data.file?.endsWith(data.name)) {
-      yield JSON.stringify({ type: 'file-time', file: data.file, ms: data.details?.duration_ms }) + '\\n';
+      // Read here, as the file ends: by the time the gate reports a flake the overload may be over.
+      const load = data.details?.error?.failureType === 'testTimeoutFailure' ? { load1: os.loadavg()[0], cpus: os.cpus().length } : undefined;
+      yield JSON.stringify({ type: 'file-time', file: data.file, ms: data.details?.duration_ms, load }) + '\\n';
     } else if (type === 'test:start' || type === 'test:fail') {
       const { name, nesting, file, todo } = data;
       const { failureType, exitCode, signal, message: errorMessage, cause } = data.details?.error ?? {};
       const message = String(cause?.message ?? errorMessage ?? '').slice(0, ${SUITE_RED_COMPARE_MAX});
-      yield JSON.stringify({ type, name, nesting, file, failureType, exitCode, signal, todo, message }) + '\\n';
+      // Set by test-support/mcp-session.cjs: the machine's load when a session used up its file's time.
+      yield JSON.stringify({ type, name, nesting, file, failureType, exitCode, signal, todo, message, deadlineLoad: cause?.fileDeadline }) + '\\n';
     }
   }
 }
 `)}`;
 
-export interface SuiteFailure { key: string; label: string; comparable: boolean; mustPass: boolean; message?: string; /** The failure is the whole test file (it exited, or its file-level test timed out), not one assertion. */ fileLevel?: boolean; /** The whole file ran past the time limit: it says nothing about its tests. */ timeout?: boolean }
+export interface SuiteFailure { key: string; label: string; comparable: boolean; mustPass: boolean; message?: string; /** The failure is the whole test file (it exited, or its file-level test timed out), not one assertion. */ fileLevel?: boolean; /** The file ran out of its time limit, as a whole or in a session that waits up to it: it is no assertion verdict. */ timeout?: boolean; /** The machine's load when the time ran out. */ load?: MachineLoad }
 
 export interface SuiteRun {
   tests: number;
@@ -102,6 +110,7 @@ export function parseRun(cwd: string, stdout: string, status: number): SuiteRun 
   const failures: SuiteFailure[] = [];
   const ancestry: string[] = [];
   const fileTimes: FileTime[] = [];
+  const loads = new Map<string, MachineLoad>();
   let summary: { tests: number; failed: number } | undefined;
   for (const line of stdout.trim().split('\n')) {
     const event = JSON.parse(line);
@@ -109,6 +118,7 @@ export function parseRun(cwd: string, stdout: string, status: number): SuiteRun 
       summary = event.counts;
     } else if (event.type === 'file-time') {
       fileTimes.push([relative(cwd, resolve(cwd, event.file)), event.ms]);
+      if (event.load) loads.set(relative(cwd, resolve(cwd, event.file)), event.load);
     } else if (event.type === 'test:start') {
       ancestry.length = event.nesting;
       ancestry.push(event.name);
@@ -120,7 +130,12 @@ export function parseRun(cwd: string, stdout: string, status: number): SuiteRun 
       const label = fileExited ? `${file} (test file exited)` : `${file}: ${names.join(' > ')}`;
       const comparable = event.failureType === 'testCodeFailure' && !fileExited;
       const fileLevel = fileExited || (names.length === 1 && !!event.file && resolve(cwd, event.name) === resolve(cwd, event.file));
-      failures.push({ key: JSON.stringify([file, names]), label, comparable, fileLevel, ...(fileLevel && event.failureType === 'testTimeoutFailure' ? { timeout: true } : {}), mustPass: MUST_PASS_TEST_FILES.has(file), ...(event.message ? { message: event.message } : {}) });
+      const mustPass = MUST_PASS_TEST_FILES.has(file);
+      // A must-pass file whose MCP server never replies is declined, not held: that hang is what the file is there to catch.
+      const deadline: MachineLoad | undefined = mustPass ? undefined : event.deadlineLoad;
+      const timeout = !!deadline || (fileLevel && event.failureType === 'testTimeoutFailure');
+      const load: MachineLoad | undefined = deadline ?? loads.get(file);
+      failures.push({ key: JSON.stringify([file, names]), label, comparable, fileLevel, ...(timeout ? { timeout: true, ...(load ? { load } : {}) } : {}), mustPass, ...(event.message ? { message: event.message } : {}) });
     }
   }
   const totals = summary && { tests: summary.tests, failed: summary.failed };
@@ -276,7 +291,7 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
     try {
       // A suite or deps step that threw skipped the restore above; restore against the original value before the remove step reads it as "before".
       if (added) await withRepoGitLock(repo, () => restoreCoreBareIfFlipped(repo, head, bareBefore, options));
-      if (added) await guardedGitStep(repo, head, options, () => exec('git', ['-C', repo, 'worktree', 'remove', '--force', tree], { env: cleanGitEnv() }));
+      if (added) await guardedGitStep(repo, head, options, async () => { await removeWorktreeGuarded(tree, { reason: 'merge suite scratch tree', force: 1 }, (a) => exec('git', ['-C', repo, ...a], { env: cleanGitEnv() })).out; });
     } finally {
       try { await removeScratch(scratch); } finally {
         // A suite that flipped core.bare is caught here on every path, a throw from the run or the setup included.
@@ -352,7 +367,7 @@ export interface CampSuiteOptions {
   /** Reruns only the named test files on one snapshot. Absent while runSnapshot is faked, so such tests see no rerun. */
   rerunFiles?: (repo: string, head: string, files: string[]) => Promise<SuiteRun>;
   /** Called once per excused failure; each carries its gate run's shape so the receiver can tell a load event from one flaky test. */
-  onSuiteFlake?: (flake: { file: string; test: string; message?: string; gateFlakes?: number; gateFileLevelOnly?: boolean; gateIndex?: number; gateFiles?: string[] }) => void;
+  onSuiteFlake?: (flake: { file: string; test: string; message?: string; /** The whole file ran past the time limit. */ timeout?: boolean; /** Load when it timed out. */ load?: MachineLoad; gateFlakes?: number; gateFileLevelOnly?: boolean; gateIndex?: number; gateFiles?: string[] }) => void;
 }
 
 function failureFileAndTest(failure: SuiteFailure): { file: string; test: string } {
@@ -472,7 +487,7 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
     }
     let failures = candidate.failures;
     const reportFlakes = (excused: readonly SuiteFailure[]): void => {
-      const found = excused.map((failure) => ({ ...failureFileAndTest(failure), ...(failure.message ? { message: failure.message.replace(/\s+/g, ' ').trim() } : {}) }));
+      const found = excused.map((failure) => ({ ...failureFileAndTest(failure), ...(failure.message ? { message: failure.message.replace(/\s+/g, ' ').trim() } : {}), ...(failure.timeout ? { timeout: true, ...(failure.load ? { load: failure.load } : {}) } : {}) }));
       // The load signals count distinct files: one file with many failing tests is one flake, not a load event.
       const gateFiles = [...new Set(found.map((g) => g.file))];
       const gateFileLevelOnly = excused.every((failure) => failure.fileLevel);
@@ -497,9 +512,11 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
         // A timed-out file that finishes red on the rerun is judged by its assertions alone; one that times out again keeps both.
         const finished = reds.filter((red) => red.timeout && red.rerun === 'red').map((red) => red.file);
         const reached = reds.filter((red) => red.timeout && ['red', 'timeout'].includes(red.rerun)).map((red) => red.file);
-        const known = new Set(failures.map((failure) => failure.key));
+        const kept = failures.filter((failure) => !excused.includes(failure) && !(failure.timeout && finished.includes(fileOf(failure))));
+        // A dropped or kept timeout never hides the same test's assertion red: a session timeout shares its key.
+        const known = new Set(kept.filter((failure) => !failure.timeout).map((failure) => failure.key));
         failures = [
-          ...failures.filter((failure) => !excused.includes(failure) && !(failure.timeout && finished.includes(fileOf(failure)))),
+          ...kept,
           ...rerun.failures.filter((failure) => !failure.timeout && reached.includes(fileOf(failure)) && !known.has(failure.key))
         ];
         excusedCount = excused.length;

@@ -17,6 +17,7 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { until } = require('../test-support/wait.cjs');
 
 const { ensureCardClone, gitRun } = loadTs('src/main/cardClone.ts');
 const { ensureSubmodules } = loadTs('src/main/worktreeSubmodules.ts');
@@ -91,6 +92,35 @@ async function waitForFile(target, ms, setTimer = setTimeout) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${target}`);
     await new Promise((resolve) => setTimer(resolve, 10));
   }
+}
+
+/** ensureCardClone whose add timeout is held until the hook creates `ready`, then fired: the kill
+ *  lands after what the test needs, however slow git is. No other git run uses a 120_000 ms timer. */
+async function killAddWhenReady(f, ready, extra = {}) {
+  const originalSetTimeout = global.setTimeout;
+  let killAdd;
+  global.setTimeout = (callback, delay, ...args) => {
+    if (delay !== 120_000) return originalSetTimeout(callback, delay, ...args);
+    killAdd = () => callback(...args);
+    return undefined;
+  };
+  try {
+    let settled = false;
+    const result = ensureCardClone(f.req({ ...extra, addTimeoutMs: 120_000 })).finally(() => { settled = true; });
+    await until(() => settled || fs.existsSync(ready));
+    assert.ok(fs.existsSync(ready), 'the hook is ready before the add ends');
+    killAdd();
+    return await result;
+  } finally {
+    global.setTimeout = originalSetTimeout;
+  }
+}
+
+/** A post-checkout hook that runs `body`, marks itself ready, then stays until killed. */
+function stallingHook(f, body = '') {
+  const ready = path.join(f.tmp, 'hook-ready');
+  fs.writeFileSync(path.join(f.repo, '.git', 'hooks', 'post-checkout'), `#!/bin/sh\n${body}: > "${ready}"\nexec sleep 30\n`, { mode: 0o755 });
+  return ready;
 }
 
 // (1) no silent network clone
@@ -251,9 +281,7 @@ test('a worktree add that git reports as done but leaves no usable tree is held'
 
 test('a worktree add killed on its timeout is not held, so the next wake retries', async (t) => {
   const f = fixture(t, { submodule: false });
-  const hook = path.join(f.repo, '.git', 'hooks', 'post-checkout');
-  fs.writeFileSync(hook, '#!/bin/sh\nexec sleep 3\n', { mode: 0o755 });
-  const got = await ensureCardClone(f.req({ addTimeoutMs: 300 }));
+  const got = await killAddWhenReady(f, stallingHook(f));
   assert.ok(!('cwd' in got), JSON.stringify(got));
   assert.match(got.error, /worktree add/);
   assert.equal(got.hold, undefined, 'a timeout may pass, so the next wake retries');
@@ -261,14 +289,12 @@ test('a worktree add killed on its timeout is not held, so the next wake retries
 
 test('a killed worktree add is rolled back, so the retry gets a complete tree on a branch it creates', async (t) => {
   const f = fixture(t, { submodule: false });
-  const hook = path.join(f.repo, '.git', 'hooks', 'post-checkout');
-  fs.writeFileSync(hook, '#!/bin/sh\nexec sleep 3\n', { mode: 0o755 });
-  const got = await ensureCardClone(f.req({ addTimeoutMs: 300 }));
+  const got = await killAddWhenReady(f, stallingHook(f));
   assert.ok(!('cwd' in got), JSON.stringify(got));
   assert.equal(got.hold, undefined);
   assert.equal(fs.existsSync(f.req().dir), false, 'the half-made tree is removed');
   assert.equal(gitRaw(f.repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/fx/card-x').status, 1, 'the branch this call created is deleted');
-  fs.rmSync(hook);
+  fs.rmSync(path.join(f.repo, '.git', 'hooks', 'post-checkout'));
   const retry = await ensureCardClone(f.req());
   assert.ok('cwd' in retry, JSON.stringify(retry));
   assert.equal(git(retry.cwd, 'rev-parse', 'HEAD'), git(f.repo, 'rev-parse', BASE), 'the retry creates the branch afresh off the base');
@@ -280,27 +306,25 @@ test('a killed worktree add is rolled back, so the retry gets a complete tree on
 test('a killed worktree add keeps a branch that existed before it', async (t) => {
   const f = fixture(t, { submodule: false });
   git(f.repo, 'branch', 'fx/card-x', BASE);
-  const hook = path.join(f.repo, '.git', 'hooks', 'post-checkout');
-  fs.writeFileSync(hook, '#!/bin/sh\nexec sleep 3\n', { mode: 0o755 });
-  const got = await ensureCardClone(f.req({ addTimeoutMs: 300 }));
+  const got = await killAddWhenReady(f, stallingHook(f));
   assert.ok(!('cwd' in got), JSON.stringify(got));
   assert.equal(fs.existsSync(f.req().dir), false);
   assert.equal(gitRaw(f.repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/fx/card-x').status, 0, 'a branch the call did not create stays');
 });
 
-const lateHook = (f) => {
-  const hook = path.join(f.repo, '.git', 'hooks', 'post-checkout');
-  // A hook child that outlives the kill and rebuilds the tree 0.3 s later.
-  fs.writeFileSync(hook, '#!/bin/sh\nD="$PWD"\n(sleep 0.3; mkdir -p "$D"; echo late > "$D/late.txt") &\nsleep 5\n', { mode: 0o755 });
-  return hook;
-};
-
 test('a hook that outlives a killed worktree add leaves no tree, because the add\'s process group is killed', async (t) => {
   const f = fixture(t, { submodule: false });
-  lateHook(f);
-  const got = await ensureCardClone(f.req({ addTimeoutMs: 300 }));
+  const go = path.join(f.tmp, 'late-go');
+  const pidFile = path.join(f.tmp, 'late.pid');
+  // A hook child that outlives the kill would rebuild the tree once `go` appears. It gives up on
+  // its own after 60 s, so it cannot leak.
+  const ready = stallingHook(f, `D="$PWD"\nsh -c 'end=$(($(date +%s)+60)); while [ ! -f "$2" ]; do [ "$(date +%s)" -ge "$end" ] && exit 0; sleep 0.01; done; mkdir -p "$1"; echo late > "$1/late.txt"' -- "$D" "${go}" &\necho $! > "${pidFile}"\n`);
+  const latePid = () => Number(fs.readFileSync(pidFile, 'utf8'));
+  t.after(() => { try { process.kill(latePid(), 'SIGKILL'); } catch {} });
+  const got = await killAddWhenReady(f, ready);
   assert.ok(!('cwd' in got), JSON.stringify(got));
-  await new Promise((r) => setTimeout(r, 1000));
+  fs.writeFileSync(go, '');
+  await until(() => { try { process.kill(latePid(), 0); return false; } catch { return true; } });
   assert.equal(fs.existsSync(f.req().dir), false, 'the hook died with git, so nothing rewrites the dir');
 });
 
@@ -563,11 +587,11 @@ test('a registered worktree reached through a symlinked parent still holds the b
   fs.symlinkSync(real, link);
   const dir = path.join(link, 'wt');
   const ghost = path.join(real, 'wt');
-  const hook = path.join(f.repo, '.git', 'hooks', 'post-checkout');
   // A locked registration for the same place under its real path, which prune leaves alone.
   const admin = path.join(f.repo, '.git', 'worktrees', 'ghost');
-  fs.writeFileSync(hook, `#!/bin/sh\nmkdir -p "${admin}"\necho "${ghost}/.git" > "${admin}/gitdir"\necho "ref: refs/heads/${BASE}" > "${admin}/HEAD"\necho "../.." > "${admin}/commondir"\necho x > "${admin}/locked"\nsleep 3\n`, { mode: 0o755 });
-  const got = await ensureCardClone(f.req({ dir, addTimeoutMs: 600 }));
+  // The slow start stands for a loaded machine: an add timeout on a real timer fires before the ghost is written.
+  const ready = stallingHook(f, `sleep 1\nmkdir -p "${admin}"\necho "${ghost}/.git" > "${admin}/gitdir"\necho "ref: refs/heads/${BASE}" > "${admin}/HEAD"\necho "../.." > "${admin}/commondir"\necho x > "${admin}/locked"\n`);
+  const got = await killAddWhenReady(f, ready, { dir });
   assert.ok(!('cwd' in got), JSON.stringify(got));
   assert.equal(got.hold, true, JSON.stringify(got));
   assert.equal(gitRaw(f.repo, 'rev-parse', '--verify', '--quiet', 'refs/heads/fx/card-x').status, 0, 'the branch is kept on hold');

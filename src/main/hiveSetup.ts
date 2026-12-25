@@ -10,8 +10,9 @@ import { CLAUDE_HOOK_ADAPTER } from './claudeHookAdapter';
 import { CODEX_SUBAGENT_CATALOG, codexNoSubagentArgs, disableCodexSubagents } from '../shared/codexSubagents';
 import { logRows } from './jsonlFollow';
 import { CORE_CAP, EMPTY_LAYER, WORKER_PACK_CAP, type ContextManifest, type KindLayer, agentNames, agentServersFirst, buildCore, buildPack, buildPackParts, guardDenialRates, manifestLint, manifestLintToMail, MANIFEST_LINT_MAILED_FILE, CONTEXT_MANIFEST_FILE, memoryFileNames, skillNames, workerAgentMcp, workerDisallowedTools, workerSkillOverrides } from './contextPack';
-import { agyConfigHasCamp } from './campRole';
-import { CardContextError, priorAssigneeLine } from './cardClone';
+import { agyCampProblem } from './campRole';
+import { agyMcpConfigPath } from './hiveCampMcp';
+import { CardContextError, otherBranchesLine, priorAssigneeLine } from './cardClone';
 import { type ChildProcess, spawn } from 'node:child_process';
 import { type CodexSandboxLevel, isCodexSandboxLevel, mergeHookTrust, normalizeCodexSandbox, setSandboxWorkspaceWrite, setTomlTableKey, setTopLevelTomlKey } from '../shared/codexSandbox';
 import { CreditsOnlyRouteError, creditsKeyHelper } from './creditsOnly';
@@ -38,9 +39,9 @@ import { hiveScratchRoot } from './workspacePaths';
 import { homedir } from 'node:os';
 import { preferredAgentRole } from '../shared/agentRole';
 import { BOSS_WEB_TOOLS, CORE_RATES_TTL_MS, MCP_STARTUP_TIMEOUT_MS, PROTOCOL_STAMP_FILES, PROXY_BIND_ATTEMPTS, PROXY_BIND_BACKOFF_MS, ensureMineIgnore, writeIfChangedIn, type AgentMeta, type HiveMessage, type HiveTask, type McpDefaultsMap, type Registry, type SpawnInjection, type WorkerContext } from './hiveTypes';
+import { PRE_TOOL_ENGINE_TIMEOUT_SEC, studioHookLimits } from './studioHookLimits';
 import { COMMANDS_MD, GEMINI_HOOK_SHIM, HIVE_BLENDER_SH, HOOK_SHIM, PROTOCOL_MD, PROXY_BRIDGE_SHIM, protocolBossMarkdown } from './hiveDocs';
 import type { HiveManager } from './hive';
-
 // The HiveManager delegates call these through hiveSetup: test/hive-split-surface.test.cjs holds a delegate's text to the merge base.
 export { claudeHooksForCodex, codexHookTrustSources, helperMcpEntry, trustOwnCodexHooks, withCampWorkerServer, withClaudeHelperServer, writeSubagentCatalog } from './hiveCodexSetup';
 
@@ -441,20 +442,30 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   this.refreshTaskViews(true);
   // Read before the spawn: a fresh session's first turn gets exactly this work.
   const fresh = this.startPrompt(meta, dir, root);
+  // A resume continues the old conversation, which still has not read a send-back.
+  if (!opts.resumePrompt && !opts.plainResume) this.markReworksRead(meta.id);
   this.appendLog({ kind: 'spawn', agentId: meta.id, name: meta.name, isGod: !!meta.isGod, cardId: meta.isGod ? undefined : fresh.cardId ?? reg.agents[meta.id].spawnedFor?.[0] });
   let start: { text: string; typeIt: boolean; input: StartWork; cardId?: string } = opts.resumePrompt ? { text: opts.resumePrompt, typeIt: true, input: fresh.input } : fresh;
   // A Claude session sees the start text only when it is typed; other engines always get it. A resume prompt names no mail.
   this.nudges.startSession(meta.id, !opts.resumePrompt && (start.typeIt || !isClaudeProvider(meta.provider ?? 'claude')) ? fresh.namedIds : []);
   // The Boss (and its prep assistant) keep the context they always had.
   const packEngine = isClaudeProvider(meta.provider ?? 'claude') || meta.provider === 'codex';
-  const work = meta.isGod || meta.isAssistant || meta.isDispatcher ? null : await this.workerContext(meta, root, packEngine);
+  let work: Awaited<ReturnType<HiveManager['workerContext']>> | null = null;
+  for (;;) {
+    work = meta.isGod || meta.isAssistant || meta.isDispatcher ? null : await this.workerContext(meta, root, packEngine, start.cardId);
+    if (work) this.store.writeText(identity, this.identityText({ ...meta, cwd: work.cwd }));
+    // A card clone the harness placed is the folder the worker now runs in. A registry cwd that no longer
+    // exists is refreshed to it, so the roster and the Unity broker follow the spawn.
+    if (work && work.cwd !== join(hiveScratchRoot(), meta.id)) this.refreshInvalidCwd(root, meta.id, work.cwd);
+    if (work && start.cardId) start = await this.withExploration(meta, start, work.cwd);
+    if (work && start.cardId) start = await this.withStartPacket(meta, start, work.cwd);
+    // Both take minutes at worst, and the card can be moved meanwhile: a session is never opened for a card that left.
+    const launched = start.cardId;
+    if (!work || !launched || !this.cardLeft(meta.id, launched)) break;
+    start = this.repickStart(meta, start);
+    this.appendLog({ kind: 'launch-card-moved', agentId: meta.id, from: launched, to: start.cardId ?? null });
+  }
   const spawnCwd = work?.cwd ?? (meta.cwd ? expandTilde(meta.cwd) : undefined);
-  if (work) this.store.writeText(identity, this.identityText({ ...meta, cwd: work.cwd }));
-  // A card clone the harness placed is the folder the worker now runs in. A registry cwd that no longer
-  // exists is refreshed to it, so the roster and the Unity broker follow the spawn.
-  if (work && work.cwd !== join(hiveScratchRoot(), meta.id)) this.refreshInvalidCwd(root, meta.id, work.cwd);
-  if (work && start.cardId) start = await this.withExploration(meta, start, work.cwd);
-  if (work && start.cardId) start = await this.withStartPacket(meta, start, work.cwd);
 
   const env: Record<string, string> = {
     AGENT_ID: meta.id,
@@ -530,6 +541,8 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     const sock = this.sockPath();
     if (desc && sock) {
       env.HIVE_SOCK = sock;
+      // Tells the shim this session's guards run in Camp, so a PreToolUse with no answer is refused.
+      env.HIVE_HOOK_GUARD_WAIT_MS = String(studioHookLimits(this.readStudioHookLimits()).limits.shimMs);
       try {
         if (desc.kind === 'hooks') {
           if (desc.shim === 'agy') this.installAgyHooks();
@@ -661,13 +674,14 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
     }
     // These CLIs run a turn on the initial prompt, so it carries the work too. Built after
     // the bridge install because the tools line reads the CODEX_HOME config it wrote.
-    if (meta.isGod && meta.provider === 'antigravity') this.installAgyCampMcp(meta.id, root, opts);
+    if (meta.provider === 'antigravity') this.installAgyCampMcp(meta.id, root, opts);
     // agy has no per-session MCP flag: a worker's card tools come from the shared mcp_config.json (card 651).
     if (work && meta.provider === 'antigravity' && this.userConfigHome) {
-      const cfg = join(this.userConfigHome, '.gemini', 'config', 'mcp_config.json');
-      if (!agyConfigHasCamp(this.store.exists(cfg) ? this.store.readText(cfg) : null)) {
-        this.appendLog({ kind: 'card-tools-missing', agentId: meta.id, provider: 'antigravity', path: cfg });
-        throw new CardContextError(`Cannot start ${meta.name} on agy: the camp server is not registered in ${cfg}, so it would have no card tools.`);
+      const cfg = agyMcpConfigPath(this.userConfigHome);
+      const problem = agyCampProblem(this.store.exists(cfg) ? this.store.readText(cfg) : null, this.campMcpEntry(root, opts), (p) => this.store.exists(p));
+      if (problem) {
+        this.appendLog({ kind: 'card-tools-missing', agentId: meta.id, provider: 'antigravity', path: cfg, reason: problem });
+        throw new CardContextError(`Cannot start ${meta.name} on agy: ${problem} (${cfg}), so it would have no card tools.`);
       }
     }
     const tools = await this.toolsLineFor(meta, env.CODEX_HOME);
@@ -1389,7 +1403,7 @@ export function installGeminiHooks(this: HiveManager, dir: string): string {
         command: process.platform === 'win32'
           ? this.nodeRunUnquoted(shim)
           : this.nodeRun(shim),
-        timeout: 30000
+        timeout: name === 'before-tool' ? PRE_TOOL_ENGINE_TIMEOUT_SEC * 1000 : 30000
       }]
     });
     const settings = {
@@ -1449,7 +1463,7 @@ export function coreRates(this: HiveManager, root: string): Partial<Record<strin
 /** A worker's starting context in two parts. `pack` is core (protocol, firing guards, visual tiers), then the
  *  volatile lines last so the cached prefix holds; with `seatTyped` it holds nothing per agent or per card, so
  *  it must stay BYTE-IDENTICAL for every worker of a provider on one build and hive. `seat` is what is left:
- *  identity, workspace, Unity and tools lines, the kind layer's memory pointers and the prior assignee.
+ *  identity, workspace, Unity and tools lines, the kind layer's memory pointers, the prior assignee and the card's other branches.
  *  Without `seatTyped` (no first message will carry the seat) `pack` is the full per-agent pack and `seat` is empty. */
 export function workerPack(this: HiveManager, meta: AgentMeta, dir: string, root: string,
   opts: { semanticMemory?: boolean; knowledgeGraph?: boolean; kgCliPath?: string },
@@ -1465,7 +1479,7 @@ export function workerPack(this: HiveManager, meta: AgentMeta, dir: string, root
   const memoryDir = join(claudeConfigDir(), 'memory');
   let memoryIndex = '';
   try { memoryIndex = readFileSync(join(memoryDir, 'MEMORY.md'), 'utf8'); } catch { /* no global memory */ }
-  const prior = priorAssigneeLine(work.prior);
+  const prior = [priorAssigneeLine(work.prior), otherBranchesLine(work.otherBranches)].filter(Boolean).join('\n');
   const packOpts = {
     core, layer: work.layer ?? EMPTY_LAYER, memoryIndex, memoryDir,
     volatile: seatTyped ? parts.shared.volatile : [parts.volatile, prior].filter(Boolean).join('\n'),
@@ -1602,7 +1616,7 @@ export function installCodexHooks(this: HiveManager, dir: string, agentId: strin
         : this.nodeRun(shim);
       config += '\n# --- munder-hive lifecycle hooks (auto-generated; do not edit) ---\n';
       for (const ev of events) {
-        config += `\n[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\ntimeout = 30\n`;
+        config += `\n[[hooks.${ev}]]\n[[hooks.${ev}.hooks]]\ntype = "command"\ncommand = ${JSON.stringify(command)}\ntimeout = ${ev === 'PreToolUse' ? PRE_TOOL_ENGINE_TIMEOUT_SEC : 30}\n`;
       }
     }
     // The user's Claude setup, read from ~/.claude at spawn and never written: the

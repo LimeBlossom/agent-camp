@@ -12,6 +12,7 @@ import { existsSync } from 'node:fs';
 import * as path from 'node:path';
 import { ignoredNonCache } from './worktreeCloseout';
 import { describeChanges, realChangesSync } from './unityNoise';
+import { removeWorktreeGuarded } from './worktreeGuard';
 
 /** Room for the status of a worktree with thousands of changed files (Node's 1 MiB default overflows). */
 export const GIT_SYNC_MAX_BUFFER = 64 * 1024 * 1024;
@@ -59,10 +60,16 @@ export function submoduleDropBlockers(wt: string, paths: string[], run: GitRun =
   return why;
 }
 
+/** One `git worktree remove` through the guard; a refusal reads as a failed git run. */
+function removeVia(repo: string, wt: string, run: GitRun, reason: string, force?: 1): { status: number; stdout: string; stderr: string } {
+  const guarded = removeWorktreeGuarded(wt, { reason, force }, (a) => run(repo, a));
+  return guarded.refused === undefined ? guarded.out : { status: 1, stdout: '', stderr: guarded.refused };
+}
+
 /** Removes the linked worktree `wt` of `repo` whatever it holds. The caller has archived its work as a ref in
  *  `repo` and checked its submodules, so --force loses nothing. */
 export function removeArchivedWorktree(repo: string, wt: string, run: GitRun = spawnGit): { ok: true } | { ok: false; error: string } {
-  const forced = run(repo, ['worktree', 'remove', '--force', wt]);
+  const forced = removeVia(repo, wt, run, 'archived worktree', 1);
   return forced.status === 0 ? { ok: true } : { ok: false, error: (forced.stderr || forced.stdout).trim() };
 }
 
@@ -71,7 +78,7 @@ export function removeArchivedWorktree(repo: string, wt: string, run: GitRun = s
  *  submodules, the submodules are checked and then the removal is forced. A tree whose only changes
  *  are regenerable noise (see unityNoise.ts) is forced the same way. The branch is kept. */
 export function removeCleanWorktree(repo: string, wt: string, run: GitRun = spawnGit): { ok: true } | { ok: false; error: string } {
-  const plain = run(repo, ['worktree', 'remove', wt]);
+  const plain = removeVia(repo, wt, run, 'clean worktree cleanup');
   if (plain.status === 0) return { ok: true };
   const plainError = (plain.stderr || plain.stdout).trim();
   const stage = run(wt, ['ls-files', '-s']);
@@ -84,6 +91,6 @@ export function removeCleanWorktree(repo: string, wt: string, run: GitRun = spaw
   if (real.length) return { ok: false, error: links.length ? `it has uncommitted or untracked files: ${describeChanges(real)}` : plainError };
   const blockers = submoduleDropBlockers(wt, links, run);
   if (blockers.length) return { ok: false, error: `its submodules would be lost with it: ${blockers.join('; ')}` };
-  const forced = run(repo, ['worktree', 'remove', '--force', wt]);
+  const forced = removeVia(repo, wt, run, 'clean worktree with submodules or regenerable changes', 1);
   return forced.status === 0 ? { ok: true } : { ok: false, error: (forced.stderr || forced.stdout).trim() };
 }

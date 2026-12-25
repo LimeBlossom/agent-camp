@@ -2,6 +2,7 @@ import { accessSync, constants, readFileSync, readdirSync, realpathSync, renameS
 import { basename, dirname, join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
+import type { RestartPhase } from '../shared/restartPendingStatus';
 
 export const RESTART_CAMP_ACT = 'restart-camp';
 const PACKAGE = /^PokeCamp-([a-f0-9]{40})\.AppImage$/;
@@ -19,7 +20,8 @@ export function weeklyModelCheckPaths(home = homedir()): { launcher: string; pen
   };
 }
 
-type Result = { ok: true } | { ok: false; error: string; busy?: true };
+/** `phase` and `joined` answer a restart request: a second one joins the restart already pending. */
+type Result = { ok: true; phase?: RestartPhase; joined?: true } | { ok: false; error: string; busy?: true };
 /** cancel clears a pending shutdown switch (restartPending.ts). */
 export type CampRestartRequest = { force?: boolean; when?: 'now'; cancel?: boolean };
 export type RestartResult = Result;
@@ -114,6 +116,8 @@ interface RestartOptions {
   /** Marks Camp quitting, so a gate killed by the quit leaves no saved verdict; cleared again if the quit throws. */
   setQuitting?: (quitting: boolean) => void;
   beginShutdown?: (complete: () => Promise<Result>, cancel: () => void) => Result;
+  /** True once the caller called the restart off: the watchdog is dropped and nothing quits. */
+  isCancelled?: () => boolean;
 }
 
 function managedImage(path: string, builds: string): { path: string; sha: string; modifiedAt: number } {
@@ -216,7 +220,7 @@ export class CampRestartController {
           ...(opts.weeklyModelCheck ? { weeklyModelCheck: true } : {}),
           rollbackSha: rollback.sha, rollbackToken
         });
-        if (cancelled) {
+        if (cancelled || opts.isCancelled?.()) {
           watchdog.cancel();
           opts.releaseGate?.();
           return { ok: false, error: 'Camp restart cancelled.' };

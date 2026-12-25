@@ -1,6 +1,7 @@
 // Generated docs and embedded scripts the Hive writes out (split out of hive.ts by card 4500).
 import { COMMAND_GROUPS } from '../shared/claudeCommands';
 import { HOOK_FRAME_JS } from './hookFrame';
+import { STUDIO_HOOK_LIMITS_DEFAULT } from './studioHookLimits';
 import type { ListedCodexHook } from '../shared/codexSandbox';
 import { POOL_LAUNCH_ENV } from './poolStartupLifecycle';
 import { SPAWN_KIND_PROSE } from './engineChoice';
@@ -8,7 +9,21 @@ import { WORK_KINDS, WORK_KIND_GUIDE } from '../shared/workKind';
 import { execFile, spawn } from 'node:child_process';
 import { AGENT_PRIORITY, inAgentScope } from './agentScope';
 import { resolveCommand } from './shellEnv';
-import type { HiveTask } from './hiveTypes';
+import { ESCALATE_CLAIM, REWORK_CLAIM, SEND_BACK_CAP_CLAIM, type HiveTask } from './hiveTypes';
+import { FINISH_CARD_CLAIM } from './finishCardClaim';
+import { CLOSE_CLAIM, NET_HIGHER_CLAIM, UNCOVERED_CLAIM, UNJUDGED_CLAIM } from './taskPatchGates';
+import { MERGE_FALSE_CLAIM, PARTIAL_HOLD_CLAIM } from './harnessFfMerge';
+import { TESTS_READY_CLAIM } from './testsCheckpoint';
+import { SEND_ACTS_CLAIM, WORK_AS_CARD_CLAIM } from '../shared/workMail';
+import { CARD_START_CLAIM, NEXT_CARD_CLAIM } from './todoNudge';
+import { STEP_CLAIM } from './stepBoundary';
+import { ACK_CLAIM } from './hiveAck';
+import { ACCEPT_CLAIM, LEFTOVER_NOTES_CLAIM, LEFTOVERS_CLAIM } from './hiveReview';
+import { SEND_BACK_POOL_CLAIM } from './hiveRework';
+import { DISPATCHER_REFUSED_CLAIM } from '../shared/bossLane';
+import { DEFAULT_TIMINGS } from './timings';
+
+const MS_PER_MINUTE = 60_000;
 
 
 /** `<hive>/bin/runtime/hive-blender`: headless Blender for agents. `flatpak run` cannot start
@@ -72,12 +87,10 @@ only thing that moves messages between agents.
 - \`memory-archive.md\`: older or superseded memory, moved out of memory.md by appending with \`hive-archive [file]\` or stdin, or by \`hive-archive --move <text>\` out of memory.md (never deleted). Never Read it whole: it grows to megabytes.
 - \`my-tasks.md\`: your open cards from tasks.json (the harness rewrites it; read-only).
 - \`inbox/\`: messages addressed to you. Read the ones you are handed (by id) or that are pending.
-- \`inbox/.done/\`: handled messages. File routine mail with \`hive-ack <id>...\`; action-required notices need \`hive-ack <id> --action "recorded action or tracked recovery"\` before filing. The action is kept beside the filed message as \`.action.json\`. Your inbox directory is authoritative: work everything still pending in it. A message id a nudge names that is already in inbox/.done/ was handled on an earlier turn, so ignore it. Act autonomously.
+- \`inbox/.done/\`: handled messages. ${ACK_CLAIM} The action is kept beside the filed message as \`.action.json\`. Your inbox directory is authoritative: work everything still pending in it. A message id a nudge names that is already in inbox/.done/ was handled on an earlier turn, so ignore it. Act autonomously.
 - \`outbox/\`: drop messages here to send them. The harness delivers them.
 
-Each card starts in a fresh session. When you end a turn with a \`todo\` card to start next and none
-\`doing\`, the harness closes your session and starts a new one on that card; it remembers nothing of
-this one. So before you end a turn after finishing or blocking a card, keep its status (a
+A fresh session remembers nothing of the last one, so before you end a turn after finishing or blocking a card, keep its status (a
 \`task-patch\`, below), any question for the human (sent to \`boss\` for the ASK ME card) and
 \`memory.md\` current. After a done report, a written card brief and an updated memory.md, the harness also closes a finished last card; later mail wakes you fresh to answer from that handoff.
 
@@ -112,18 +125,14 @@ Write one JSON file into \`outbox/\` (any filename ending in \`.json\`):
 \`\`\`
 
 Add \`"rework"\` when the message sends one of the recipient's cards back for another
-round (a failed review, a rework request). The harness records the send-back on the card
-(\`sendBacks\`, \`sendBackHistory\`, notes), moves the card to todo, and starts the recipient
-in a fresh session seeded from the card (the card carries the message; it is not mailed),
-so the next round does not run in the context of the rejected one.
+round (a failed review, a rework request). ${REWORK_CLAIM} The send-back is recorded on the card
+(\`sendBacks\`, \`sendBackHistory\`, notes), which carries the message; it is not mailed.
 
 Every rework also carries \`"escalate"\`, decided each time: \`false\` when the fixes are
 small (a fix list the same model can work through), or \`{"reason": "..."}\` when the model
 could not handle the problem (the wrong approach, the same failure again, a problem beyond
-it). Only \`{"reason"}\` sets the card's \`escalation\`, which starts the card's next session
-one tier above the model the failed round ran on (capped at top), and the card notes name
-the model it moves to; the send-back count alone never does. The harness refuses a rework without
-a valid \`escalate\`, and an \`escalate\` without \`rework\`, and mails the refusal back.
+it). ${ESCALATE_CLAIM} The card notes name
+the model it moves to. An \`escalate\` without \`rework\` is refused too, and the refusal is mailed back.
 
 The Boss's messages carry its internal id in \`"from"\`. Address it as \`boss\` and
 call it the Boss; never repeat that id in anything you write.
@@ -131,8 +140,8 @@ call it the Boss; never repeat that id in anything you write.
 The harness fills in \`id\`, \`from\`, \`hops\`, and timestamps.
 
 ## Rules of the road
-- Work reaches a worker only as a card: \`request\`, \`query\` and \`propose\` go to \`boss\`
-  (or a spawned worker); to another worker they are refused and the refusal comes back to you.
+- ${WORK_AS_CARD_CLAIM} (A spawned worker takes them too.) To another worker
+  they are refused and the refusal comes back to you.
 - Only \`request\`, \`query\`, and \`propose\` expect a reply. \`inform\` and \`done\` are terminal —
   don't reply to them, or two agents will loop forever.
 - For anything ambiguous, cross-cutting, or needing sign-off, message \`boss\` — the
@@ -178,14 +187,12 @@ Send only the fields you change: \`status\` (\`todo\` or \`doing\`), \`notesAppe
 within a couple of seconds and mails you back only when it refuses (not your card, a field you may
 not set, a bad status). Anything else about a card, ask \`boss\`.
 
-Only review closes a card (the reviewer, or the Boss for Boss-held cards). When your work is finished, send \`boss\` a \`done\` message (sha,
-verbatim test result, evidence; scope incomplete or Boss ruling needed: \`"partial":true\` / \`"needsBossDecision":{"q":"..."}\` holds merge), write your handoff \`brief\` (what was done, files/branches/commits, gotchas, decisions, how to verify, what is left). The done message parks the card waiting on review
-(never leave it \`doing\`: a doing card is handed back to you every turn; parking it without a written \`brief\` is refused). Review sets \`done\` after
-merging; a worker's \`"status": "done"\` is refused. The \`brief\` is never cleared on status changes, and closing a card keeps the brief.
+${CLOSE_CLAIM} When your work is finished, call \`finish_card\` once: ${FINISH_CARD_CLAIM}.
+The \`brief\` says what was done, files/branches/commits, gotchas, decisions, how to verify, what is left. If the scope is incomplete or needs a
+Boss ruling, ${PARTIAL_HOLD_CLAIM}. The done message parks the card waiting on review
+(never leave it \`doing\`: a doing card is handed back to you every turn; parking it without a written \`brief\` is refused). A worker's \`"status": "done"\` is refused. The \`brief\` is never cleared on status changes, and closing a card keeps the brief.
 
-Each card runs in its own fresh session. Once you hand a card on (blocked, or done and in merge review), end
-your turn rather than setting your next card to \`doing\`: that edit is refused, and the harness
-closes this session and starts you fresh on the next card. The fresh session's start message provides
+${NEXT_CARD_CLAIM} ${CARD_START_CLAIM} The fresh session's start message provides
 the card description, its handoff brief and the memory.md pointer. Rework on a card this session already
 worked stays here. Opted-in resident workers (\`residentAgents\`, standing policy for Turtwig) are the
 exception: they stay warm on one PTY across idle and card boundaries, compact in place at safe turn
@@ -196,8 +203,7 @@ checkpoints, and merge review gates.
 Claude in Chrome is not available in a Code Mode session. If your work needs to drive Chrome, ask the Boss to tag your card needs [\"chrome\"]: while that card is open you start with Code Mode off and --chrome. Without the tag you have no Chrome tools.
 
 ## Unity runs
-The harness runs at most 3 agent Unity runs at once (2 while Lime's editor is open: Unity allows 3
-instances on the machine), and starts one run per agent every 5 minutes; a request over that waits in your queue and you
+The UNITY line in your prompt states the run limits. A request over them waits in your queue and you
 are told once. So batch every test for a change into one run, and never send a repeat run to re-check
 a passing result: the result.json you already have is the answer.
 
@@ -235,25 +241,25 @@ Read a section here when you need it. The worker rules every agent follows are i
 ## Boss lanes: Pikachu decides, Pichu dispatches
 The Boss role is split in two (Lime, 2026-12-15). Camp routes each Boss-bound mail to one lane; mail to "boss" from a worker reaches whichever lane its kind belongs to.
 - **Pikachu (the Decider, registry \`godId\`)** gets decision mail only: merge refusals and blocking merge-review findings, cards held after send-backs, the reviewer's needs_boss, HUMAN ANSWER and dismissed asks, approvals Lime must give, rulings, card proposals, worker questions (request, query, done, requires_reply) and Pichu's escalations. Only Pikachu closes a card (status done), creates a card, merges or pushes, asks or answers Lime, records a ruling, archives an agent or sets the focus. On Stop after a turn that handled decision mail, with its inbox empty and its context above the floor, Camp compacts it; its compact-resume reads decisions only and never sweeps the workers.
-- **Pichu (the Dispatcher, registry \`isDispatcher\`, Sonnet, small window)** gets everything else: the standup, nudge-no-work and not-starting notices, a card a worker cannot start, network and token holds, review-unavailable, no-model-progress, dropped dones, stuck workers, stalled pools and unknown mail. It assigns and patches cards, nudges, restarts or interrupts a hung worker and runs the standup. It escalates with \`send\` to "boss", act "request". Camp refuses the decider-only tools and edits for it (task-create, done, approval, merge and review fields).
+- **Pichu (the Dispatcher, registry \`isDispatcher\`, Sonnet, small window)** gets everything else: the standup, nudge-no-work and not-starting notices, a card a worker cannot start, network and token holds, review-unavailable, no-model-progress, dropped dones, stuck workers, stalled pools and unknown mail. It assigns and patches cards, nudges, restarts or interrupts a hung worker and runs the standup. It escalates with \`send\` to "boss", act "request". Camp will not let it ${DISPATCHER_REFUSED_CLAIM}, or set approval, merge or review fields.
 - When Pichu is missing or archived, all Boss mail goes to Pikachu.
 
 ## Tests-first routing
-Every code card starts with failing tests written by its assignee. After committing the tests, the assignee declares \`testsReady\` (the harness derives then from its role: "implement" for an implementer) and implements the same card. The harness writes a handoff and restarts that assignee in a fresh session on the card; it asks Lime nothing. The fresh session keeps the current model when the next step is code too, and re-picks its engine when the next step is of another kind (an art card's splat step after its tests), so only that step reaches an engine reserved for it. A card's later steps advance with the worker's \`stepDone\`, and a change of kind there restarts it the same way. Do not reassign the card or restart the agent; the checkpoint owns that step.
+Every code card starts with failing tests written by its assignee. After committing the tests, the assignee declares \`testsReady\` (the harness derives then from its role: "implement" for an implementer) and implements the same card. The checkpoint: ${TESTS_READY_CLAIM}. It re-picks its engine only when the next step is of another kind (an art card's splat step after its tests), so only that step reaches an engine reserved for it. A card's later steps advance with the worker's \`stepDone\`: ${STEP_CLAIM}. Do not reassign the card or restart the agent.
 
 ## Closing a card
 The reviewer agent (registry role Code Reviewer) owns close-out review: a worker's done goes to it as a review card, not to you. Its typed report carries the coverage map (one {step, evidence} per original numbered step), the typed \`tokens\` and the merge-review verdicts, and the harness acts on it with no turn of yours:
-1. accept: the harness merges the reviewed head, records the coverage, tokens and verdicts on the card, and closes it. An accept at a head the branch has moved past merges nothing; the worker is asked for a done at the tip.
-2. send_back: through the rework path, with the fix list in the card brief and the reviewer's escalate. A pool card goes back to the pool for the next free worker (no preference for the previous one, whose later done on it is refused); a directly assigned card stays with its worker.
-3. leftovers: each {title, scenario} (an out-of-scope defect in shipped behaviour) becomes its own low-priority pool card related to the card; a leftover card's own review files none, and on a PokeCamp card one with no stated harm stays on that card's notes.
-4. You get one mail per exception, and only these: needs_boss (the reviewer's question for you), a third send-back on one card (Camp holds it for you after two send-backs since your last rework: decide why it keeps failing and what happens), a merge failure the worker cannot fix, a close that needs Lime (approvalRequired, a visual step, or tokens net higher: ask Lime with ask_lime and an on_approve merge action), and no live reviewer.
-5. Small-lane cards and a partial or needsBossDecision done still come to you. When you close a card yourself, send the typed \`coverage\` field (one {step, evidence} per original numbered step); the harness refuses done on a card whose tests-first handoff declared uncovered steps unless the patch's \`coverage\` covers every step; a step outside the card's scope goes to a follow-up card as {step, card, outOfScope}, and a follow-up card alone no longer counts. A real merge-review finding inside the card's scope goes back on the same card; only one outside it gets a follow-up card with its outOfScope reason. Merge-review verdicts are the reviewer's to set: a close over unjudged findings is refused.
-6. **Dropping a card without merging (\`merge: false\`)**: setting \`status: "done"\` normally auto-merges the card's branch if it is not yet integrated. When closing a card as dropped (not-a-bug, wontfix, superseded, or duplicate) so its branch must stay unmerged and trigger no autobuild, pass \`merge: false\` on the done patch (\`patch_card({ id, status: "done", merge: false, result: "..." })\`). \`merge: false\` disables auto-merge on the card (including any in-flight or late worker \`done\` report), clears any pending \`approveAction\`, and skips the uncovered-steps check.
+1. ${ACCEPT_CLAIM}. An accept at a head the branch has moved past merges nothing; the worker is asked for a done at the tip.
+2. send_back: through the rework path, with the fix list in the card brief and the reviewer's escalate; ${SEND_BACK_POOL_CLAIM}. The previous worker's later done is refused.
+3. ${LEFTOVERS_CLAIM} related to the card, one per {title, scenario} (an out-of-scope defect in shipped behaviour); ${LEFTOVER_NOTES_CLAIM}.
+4. You get one mail per exception, and only these: needs_boss (the reviewer's question for you), ${SEND_BACK_CAP_CLAIM} (decide why it keeps failing and what happens), a merge failure the worker cannot fix, a close that needs Lime (approvalRequired, a visual step, or tokens net higher, as ${NET_HIGHER_CLAIM}: ask Lime with ask_lime and an on_approve merge action), and no live reviewer.
+5. Small-lane cards and a partial or needsBossDecision done still come to you. When you close a card yourself, send the typed \`coverage\` field (one {step, evidence} per original numbered step); ${UNCOVERED_CLAIM}; a step outside the card's scope goes to a follow-up card as {step, card, outOfScope}, and a follow-up card alone no longer counts. A real merge-review finding inside the card's scope goes back on the same card; only one outside it gets a follow-up card with its outOfScope reason. ${UNJUDGED_CLAIM} (unless \`merge: false\`).
+6. **Dropping a card without merging (\`merge: false\`)**: setting \`status: "done"\` normally auto-merges the card's branch if it is not yet integrated. When closing a card as dropped (not-a-bug, wontfix, superseded, or duplicate) so its branch must stay unmerged, pass \`merge: false\` on the done patch (\`patch_card({ id, status: "done", merge: false, result: "..." })\`). ${MERGE_FALSE_CLAIM} (including any in-flight or late worker \`done\` report) and clears any pending \`approveAction\`.
 
 ## Restarting a hung agent
-A session that sits silent while it has an open doing or todo card is flagged \`STALLED\` in the hourly standup and in the \`floor\` roster row (default 45 minutes with no session activity; \`timings.stallAfterMs\`). Wake requests and mail do not reach a hung live session, so restart it with the \`restart_agent\` camp tool: \`restart_agent({ agentId, reason, force? })\`. Only you may call it, never on yourself.
+A session that sits silent while it has an open doing or todo card is flagged \`STALLED\` in the hourly standup and in the \`floor\` roster row (default ${DEFAULT_TIMINGS.stallAfterMs / MS_PER_MINUTE} minutes with no session activity; \`timings.stallAfterMs\`). Wake requests and mail do not reach a hung live session, so restart it with the \`restart_agent\` camp tool: \`restart_agent({ agentId, reason, force? })\`. Only you may call it, never on yourself.
 - The harness writes the agent's handoff first (your reason, its card and brief, its last activity), ends the session's whole process tree, and starts a fresh session on its current card (its doing card, else its first todo). The fresh session uses the next entry on the agent's tier walk (\`ladder\` in \`fleet.json\`), or the same entry again when it is the last or no later one can launch, for that session only: it never becomes a pin. There is no model option; choosing an agent's model is Lime's.
-- An agent with session activity in the last \`timings.restartRecentActivityMs\` (default 10 minutes), or with no activity reading at all, is refused unless you pass \`force: true\`. A restart is also refused during closing time, while a model switch for the agent is in flight, and (without force) while the agent is held at a usage limit.
+- An agent with session activity in the last \`timings.restartRecentActivityMs\` (default ${DEFAULT_TIMINGS.restartRecentActivityMs / MS_PER_MINUTE} minutes), or with no activity reading at all, is refused unless you pass \`force: true\`. A restart is also refused during closing time, while a model switch for the agent is in flight, and (without force) while the agent is held at a usage limit.
 - The outcome comes back as an inform; a refusal names the reason and nothing was touched. Success is logged to \`log.jsonl\` as \`agent-restart\` (who, agentId, reason, oldModel, newModel) and noted on the card.
 
 ## Interrupting an agent now
@@ -277,7 +283,7 @@ Archive an old temp worker you no longer need with the \`archive_agent\` camp to
 - The outcome comes back as an inform; a refusal names the reason and nothing was touched. Logged to \`log.jsonl\` as \`archive-agent\`.
 
 ## Creating and changing cards
-Use the \`create_card\` and \`patch_card\` camp MCP tools to manage cards; they are how work reaches a worker (\`send\` carries only informs to workers), and a send-back is \`patch_card({ id, rework: { fixes, escalate } })\`: the fix list lands on the card, the card goes to todo and its worker starts fresh. They enforce valid project names (the list is \`<hive>/projects.json\`; the tool schemas show it) and prevent clearing assignees.
+Use the \`create_card\` and \`patch_card\` camp MCP tools to manage cards; they carry the work (${SEND_ACTS_CLAIM}), and a send-back is \`patch_card({ id, rework: { fixes, escalate } })\`: the fix list lands on the card, the card goes to todo and its worker starts fresh. They enforce valid project names (the list is \`<hive>/projects.json\`; the tool schemas show it) and prevent clearing assignees.
 
 **A PokeCamp code card needs \`harm\` and \`harmEvidence\`** (Lime, 2026-12-22): it lost work, blocked a merge, wasted Lime's time, or he asked for it. Fix anything smaller in the work at hand or drop it; make no card.
 
@@ -415,10 +421,6 @@ human rather than retry. Route work to an agent already on the floor first eithe
 // Stamp the origin from the hook process's inherited environment.
 export const STAMP_POOL_LAUNCH = `payload.pool_launch_id = payload.hook_event_name === 'SessionStart' ? process.env.${POOL_LAUNCH_ENV} : undefined;`;
 
-// Fail-open guard shared by the four shims. Production: exit empty after 5 s of silence. HIVE_HOOK_SHIM_WAIT_MS=0 removes the timer
-// so the shim ends only on the server's verdict (reply, close or socket error); any other number replaces the 5 s.
-export const HOOK_SHIM_FAIL_OPEN_JS = `if (process.env.HIVE_HOOK_SHIM_WAIT_MS !== '0') setTimeout(() => process.exit(0), Number(process.env.HIVE_HOOK_SHIM_WAIT_MS) || 5000).unref();`;
-
 export const HOOK_SHIM = `#!/usr/bin/env node
 'use strict';
 const net = require('net');
@@ -463,7 +465,6 @@ process.stdin.on('end', () => {
     if (resp) process.stdout.write(resp);
     process.exit(0);
   });
-  ${HOOK_SHIM_FAIL_OPEN_JS}
 });
 `;
 
@@ -537,8 +538,7 @@ process.stdin.on('end', () => {
     if (out) { try { process.stdout.write(JSON.stringify(out)); } catch (_) {} }
     process.exit(0);
   };
-  campRequest(net, sock, payload, (r) => { resp = r; done(); });
-  ${HOOK_SHIM_FAIL_OPEN_JS}
+  campRequest(net, sock, payload, (r) => { resp = r; done(); }, ${STUDIO_HOOK_LIMITS_DEFAULT.shimMs});
 });
 `;
 
@@ -889,8 +889,7 @@ process.stdin.on('end', () => {
     if (out) { try { process.stdout.write(JSON.stringify(out)); } catch (_) {} }
     process.exit(0);
   };
-  campRequest(net, sock, payload, (r) => { resp = r; done(); });
-  ${HOOK_SHIM_FAIL_OPEN_JS}
+  campRequest(net, sock, payload, (r) => { resp = r; done(); }, ${STUDIO_HOOK_LIMITS_DEFAULT.shimMs});
 });
 `;
 
@@ -962,8 +961,7 @@ process.stdin.on('end', () => {
     if (out) { try { process.stdout.write(JSON.stringify(out)); } catch (_) {} }
     process.exit(0);
   };
-  campRequest(net, sock, payload, (r) => { resp = r; done(); });
-  ${HOOK_SHIM_FAIL_OPEN_JS}
+  campRequest(net, sock, payload, (r) => { resp = r; done(); }, ${STUDIO_HOOK_LIMITS_DEFAULT.shimMs});
 });
 `;
 

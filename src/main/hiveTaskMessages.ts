@@ -2,6 +2,7 @@
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
 import { AGENT_CONFIG_ACT, type AgentBalancerState, type AgentModelEntry, type AgentPlacement, entryLabel, planAgentConfigMessage } from '../shared/modelBalance';
 import { cardAuthor, cardOwner } from '../shared/settleHandoff';
+import { gateOwedClose } from './owedAsk';
 import { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT, openCardsFor, validateArchiveRequest, validateUnarchiveRequest } from '../shared/agentArchive';
 import { type AgentProvider, inferAgentProvider } from '../shared/agentProvider';
 import { BACKLOG_PROPOSAL_REFUSAL, type TaskAct, type TaskPlan, bossAdditionMail, joinNote, type PoolEditSources, checkPoolEdit, planTaskMessage, taskRefusalBody, unparkPlan } from './taskPatch';
@@ -26,7 +27,7 @@ import { RosterStore } from './roster';
 import { lastRosterRow, unarchivedRosterRow } from './rosterRestore';
 import { type StepsCard, onLastStep, stepAdvanceAgent, stepChange } from '../shared/cardSteps';
 import { agentStamp } from './agentTime';
-import { branchInWorkerNamespace, senderWorkerName } from './doneCard';
+import { branchesFollowHolder } from './branchTakeover';
 import { cardRelationError, editCardRelations } from '../shared/cardRelations';
 import { artifactNeedFor } from './artifactCard';
 import { cleanupMergedWorktree } from './approvedMerge';
@@ -35,14 +36,13 @@ import { dispatcherEditRefusal } from '../shared/bossLane';
 import { hiveScratchRoot } from './workspacePaths';
 import { VAULT_PASS_ACT, nextVaultPass, pendingPassFor, vaultPassBrief, vaultPassForWake, vaultPassRequest, vaultPassWakeReason } from './vaultPass';
 import { mkdirSync, statSync, writeFileSync } from 'node:fs';
-import { approvalSourceOf } from './bossHoldRouting';
-import { projectEntry } from './projects';
+import { visualSourceForCard } from './visualSource';
 import {
   VISUAL_VERDICT_ACT,
-  type VisualMergeSource,
   type VisualVerdict,
   type VisualVerdictVoidCause,
   cardNeedsVisualVerdict,
+  carriedPassNote,
   commitTimestampMs,
   hasValidVisualPass,
   isVisualReviewerRole,
@@ -50,8 +50,20 @@ import {
   resolveBranchTipSha,
   sha256File,
   visualVerdictOf,
-  visualVerdictRequest
+  visualVerdictRequest,
+  depictsObject,
+  type VisualImage,
+  type VisualBlindHeard,
+  blindAnswersPass,
+  blindHeardOf,
+  blindVotes,
+  verdictPatch,
+  quotedAnswers,
+  type VisualVerdictRequest
 } from './visualVerdict';
+import { isSameImage } from './sameImage';
+import { runBlindNamings } from './visualBlind';
+import { runHelperCommand } from './cardExploration';
 import { keeperOf } from './vaultKeeper';
 import { vaultPassOf } from '../shared/vaultPass';
 import { isBacklogged } from '../shared/backlog';
@@ -64,15 +76,17 @@ import { proposalCreateFields } from './proposalWhen';
 import { reviewerSeatIdsOf } from '../shared/reviewReport';
 import { REVIEW_CARD_TERMINAL, clearReviewerStampFor } from '../shared/reviewWait';
 import { reworkEscalateError } from '../shared/reworkEscalate';
-import { sessionCardOf } from '../shared/openCards';
+import { getValidProjects } from './campToolRegistry';
+import { validateProjectFocus } from './projectFocus';
+import { openCards } from '../shared/openCards';
 import { tasksOf } from '../shared/dormantWake';
 import { unityWaitingCardIds } from './unityBroker';
 import { MAX_CAMP_SUITE_RETRIES, UNPARSEABLE, isAwaitedReceiptId, sentNotesAppend, stamp, type HiveMessage, type HiveTask, type TaskEditOutcome } from './hiveTypes';
 import type { HiveManager } from './hive';
 import { verdictsLanded } from './verdictsReady';
+import { sentBackUnanswered } from './sentBackWork';
 import { settleOwedVerdicts } from './owedVerdicts';
 import { pruneDoneCardBranches } from './mergedBranchPrune';
-
 
 
 /** Resolves once every base check started so far has settled (a test seam). */
@@ -80,7 +94,6 @@ export async function redOnBaseSettled(this: HiveManager): Promise<void> {
   await Promise.all([...this.redOnBaseRuns]);
   await this.childrenSettled();
 }
-
 
 
 /** Until no merge evaluation or router git read is in flight; each one's answer routes again as it settles. */
@@ -93,6 +106,14 @@ export async function childrenSettled(this: HiveManager): Promise<void> {
 }
 
 
+
+/** Closes a card's open review cards, so a late accept merges nothing. */
+export function closeOpenReviews(this: HiveManager, id: string, result: string, reason: string): void {
+  for (const rc of this.openReviewCardsOf(id)) {
+    this.patchTask(rc.id, { status: 'done', merge: false, result });
+    this.appendLog({ kind: 'review-stale', id, reviewCard: rc.id, reason });
+  }
+}
 
 /** A card closed without a merge: its worktree goes once it is clean and its local branch holds the tip. The branch is kept. */
 export function closeDroppedWorktree(this: HiveManager, card: HiveTask): void {
@@ -207,8 +228,10 @@ export function planTaskEdit(this: HiveManager, sender: string, act: TaskAct, ra
   const shelved = this.withProposalShelving(act, rawBody);
   const body = shelved.body;
   const dispatcherRefusal = dispatcher ? dispatcherEditRefusal(act, body) : null;
-  let plan: TaskPlan = dispatcherRefusal ? { ok: false, reason: dispatcherRefusal } : shelved.error ? { ok: false, reason: shelved.error } : ledger
-    ? planTaskMessage({ act, body, sender, senderRole: reg.agents[sender]?.role, isBoss, doneAutoBlock, tasks: ledger, now: new Date().toISOString(), closingTime, ...this.poolEditSources(), poolWorkers: this.poolWorkerCountSource?.(), spawnedWorkers: this.spawnedWorkersList(), escalationTarget: (card) => this.escalationTargetFor(card.assignee), dirtyFiles: (card) => this.dirtyCardFiles(sender, card), reviewFindingIds: (card) => findingIdsForCard(this.root() ?? undefined, card), reviewerId: reviewerSeatIdsOf(reg.agents as never), branchHead: (d) => this.suiteDeclineBranchHead(d.repo, d.branch), unityInFlight: (agentId, cardId) => unityWaitingCardIds(this.root(), agentId).has(cardId), dirtyHolderLive: (cardId) => { const holder = (ledger as HiveTask[] | null)?.find((t) => t?.id === cardId)?.dirtyWorktreeWait?.holder; return holder && this.isLive(holder) ? holder : null; } })
+  const mark = validateProjectFocus((body as { blocksMergesOf?: unknown } | null | undefined)?.blocksMergesOf, getValidProjects(this.root() ?? undefined));
+  const refusal = dispatcherRefusal ?? shelved.error ?? (mark.ok ? undefined : mark.error);
+  let plan: TaskPlan = refusal ? { ok: false, reason: refusal } : ledger
+    ? planTaskMessage({ act, body, sender, senderRole: reg.agents[sender]?.role, isBoss, doneAutoBlock, tasks: ledger, now: new Date().toISOString(), closingTime, ...this.poolEditSources(), poolWorkers: this.poolWorkerCountSource?.(), spawnedWorkers: this.spawnedWorkersList(), escalationTarget: (card) => this.escalationTargetFor(card.assignee), dirtyFiles: (card) => this.dirtyCardFiles(sender, card), reviewFindingIds: (card) => findingIdsForCard(this.root() ?? undefined, card), reviewerId: reviewerSeatIdsOf(reg.agents as never), branchHead: (d) => this.suiteDeclineBranchHead(d.repo, d.branch), unityInFlight: (agentId, cardId) => unityWaitingCardIds(this.root(), agentId).has(cardId), heldDoneOn: (cardId) => { this.loadPieceHeldDones(); return this.pieceHeldDones.get(cardId); }, dirtyHolderLive: (cardId) => { const holder = (ledger as HiveTask[] | null)?.find((t) => t?.id === cardId)?.dirtyWorktreeWait?.holder; return holder && this.isLive(holder) ? holder : null; } })
     : { ok: false, reason: 'tasks.json is unreadable right now; send the same message again in a minute' };
   if (plan.ok && plan.kind === 'patch' && !isBoss && plan.patch.stepsDone) {
     const hold = this.baseCheckHold(sender, plan.id);
@@ -230,14 +253,16 @@ export function planTaskEdit(this: HiveManager, sender: string, act: TaskAct, ra
   if (plan.ok && plan.kind === 'patch' && before && before.status !== 'done' && plan.patch.status === 'done'
     && (plan.patch.merge ?? before.merge) !== false) {
     const card = { ...before, ...plan.patch };
-    const integrated = cardBranchIntegrated(card, this.ffRepoDeps());
+    // Card 795: the harness ran a held card's close up to the status, so its work is merged or had nothing to merge.
+    const integrated = !!before.askHold || cardBranchIntegrated(card, this.ffRepoDeps());
     if (needsLimeApproval(card) && !integrated) plan = { ok: false, id: plan.id, reason: approvalPendingReason(card as unknown as Record<string, unknown>) };
     if (plan.ok && !integrated) {
       const rawCard = card as unknown as Record<string, unknown>;
-      const src = approvalSourceOf(rawCard) ?? visualSourceForCard(this.root(), card, undefined, assigneeBranchNames(this, card));
+      const src = visualSourceForCard(this, card);
       if (cardNeedsVisualVerdict(rawCard, src)) {
-        const tip = this.syncVisualVerdictHead(card, src);
-        const pass = hasValidVisualPass(rawCard, tip);
+        const { tip, pass } = this.visualPassAtHead(card, src);
+        // The plan's notes were joined before the carry was noted on the card, so they gain the same line.
+        if (pass.ok && pass.carried && plan.patch.notes !== undefined) plan.patch.notes = joinNote(plan.patch.notes, carriedPassNote(pass.carried)) ?? plan.patch.notes;
         if (!pass.ok) plan = { ok: false, id: plan.id, reason: noVisualVerdictInstruction(card.id, tip, pass.reason) };
       }
     }
@@ -286,13 +311,27 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
   let closeOutcome: TaskEditOutcome | null = null;
   let closeNote = '';
   const askHeld = plan.ok && plan.kind === 'patch' && this.holdMergeAskForReview(plan.patch as Record<string, unknown>, before);
+  const heldQ = askHeld ? (plan.patch as { heldAsk?: { entry?: { q?: string } } }).heldAsk?.entry?.q : undefined;
   if (plan.ok) {
     applied = plan.kind === 'create'
       ? this.addTask(plan.card as unknown as HiveTask, refused)
       : this.patchTask(plan.id, plan.patch as Partial<Omit<HiveTask, 'id'>>, { ...(isBoss ? { actor: sender, note: sentNotesAppend(body) } : {}), refused });
   }
+  // A Boss or Dispatcher assignment that ended a review wait ends that review too.
+  if (plan.ok && plan.kind === 'patch' && applied && isBoss && before?.review && 'review' in plan.patch && plan.patch.review === undefined
+    && plan.patch.assignee && plan.patch.assignee !== before.assignee) {
+    closeOpenReviews.call(this, plan.id, `${plan.id} was assigned to ${plan.patch.assignee} during the review`, 'reviewed card reassigned');
+  }
+  // ask_lime judged the PASS outside the hive, where it cannot write the card: a PASS it carried is recorded with the ask.
+  const askPatch = plan.ok && plan.kind === 'patch' && applied ? (plan.patch as Partial<HiveTask>) : undefined;
+  const askAction = askHeld ? askPatch?.heldAsk?.action : askPatch?.approveAction;
+  if (plan.ok && askAction && before?.visualVerdict) {
+    const pass = hasValidVisualPass(before as unknown as Record<string, unknown>, askAction.head, askAction);
+    if (pass.ok && pass.carried) this.recordCarriedVisualPass(String(plan.id), pass.carried);
+  }
   if (plan.ok && plan.kind === 'patch' && applied) this.cardPatchedObserver?.(sender, String(plan.id));
   if (plan.ok && applied && plan.difficultyRaised) this.appendLog({ kind: 'claude-config-difficulty-raised', from: sender, cardId: String(plan.id), sent: plan.difficultyRaised.from, to: 'hard' });
+  const heldKept = askHeld && applied && heldQ !== undefined ? askKeptOn(this.cardRecord(String(plan.id)), heldQ) : true;
   if (askHeld && applied && plan.ok && plan.kind === 'patch') void this.driveHeldAsk(String(plan.id));
   if (plan.ok && plan.kind === 'patch' && applied && plan.thenIgnored) this.appendLog({ kind: 'testsready-then-ignored', from: sender, cardId: String(plan.id), sent: plan.thenIgnored.sent, kept: plan.thenIgnored.kept });
   const verdictsToWrite = plan.ok && plan.kind === 'patch' ? (plan.patch.reviewVerdicts ?? (before as { reviewVerdicts?: unknown } | undefined)?.reviewVerdicts) : undefined;
@@ -321,15 +360,10 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
     if (addition) this.send({ to: addition.to, act: 'inform', subject: addition.subject, body: addition.body }, 'harness');
   }
   let reason = plan.ok ? (applied ? undefined : refusal ?? 'the ledger changed under the edit; send it again') : plan.reason;
-  // An ask the ledger did not keep is refused, never ok: read the live card back for the planned ask (card 663).
-  if (!reason && plan.ok && plan.kind === 'patch' && applied && Array.isArray(plan.patch.humanQA)) {
-    const asked = [...plan.patch.humanQA].reverse().find((e) => e && (e as { askedBy?: string }).askedBy === sender) as { q?: string } | undefined;
-    const bodyAsk = (sentBody && typeof sentBody === 'object' ? (sentBody as { humanQAAppend?: unknown }).humanQAAppend : undefined);
-    if (asked && bodyAsk !== undefined) {
-      const live = this.cardRecord(String(plan.id)) as unknown as { humanQA?: { q?: string; dismissedAt?: string }[] } | null;
-      const kept = Array.isArray(live?.humanQA) && live.humanQA.some((e) => e?.q === asked.q && !e.dismissedAt);
-      if (!kept) reason = `card ${String(plan.id)} did not keep the new ask; it was dropped or superseded, send it again`;
-    }
+    // An ask the ledger did not keep is refused, never ok (card 663). A held ask is judged by heldKept, read before driveHeldAsk.
+  if (!reason && plan.ok && plan.kind === 'patch' && applied) {
+    const sentQ = askHeld ? heldQ : ([...(Array.isArray(plan.patch.humanQA) ? plan.patch.humanQA : [])].reverse().find((e) => e && (e as { askedBy?: string }).askedBy === sender) as { q?: string } | undefined)?.q;
+    if (sentQ !== undefined && sentBody && typeof sentBody === 'object' && (sentBody as { humanQAAppend?: unknown }).humanQAAppend !== undefined && !(askHeld ? heldKept : askKeptOn(this.cardRecord(String(plan.id)), sentQ))) reason = `card ${String(plan.id)} did not keep the new ask; it was dropped or superseded, send it again`;
   }
   if (plan.ok && plan.kind === 'patch' && applied && before?.status === 'doing' && before.assignee
     && ((plan.patch.status && plan.patch.status !== 'doing') || plan.patch.review || plan.patch.humanQA || plan.patch.backloggedAt || plan.patch.parkedAt || plan.patch.unityBroker)) {
@@ -340,6 +374,8 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
     const returningToTodo = before.status === 'blocked' || before.status === 'doing';
     const reassigningTodo = before.status === 'todo' && before.assignee !== assignee;
     if (assignee && sender !== assignee && (returningToTodo || reassigningTodo)) {
+      const unread = returningToTodo && assignee === before.assignee ? this.unreadRework(before, assignee, sender, false) : {};
+      if (unread.reworkUnread) this.patchTask(String(plan.id), unread);
       if (this.ledgerBatch) {
         (this.ledgerBatch.todoStarts ??= new Map()).set(plan.id, assignee);
       } else {
@@ -367,7 +403,8 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
     this.appendLog({ kind: 'self-escalation-restart', agentId: sender, card: plan.id });
     this.startFresh(sender, String(plan.id), true);
   }
-  if (isBoss && plan.ok && plan.kind === 'patch' && applied && before?.status !== 'done' && plan.patch.status === 'done' && plan.patch.merge !== false && before?.merge !== false && cardAuthor(before)) {
+  // Card 795: a held card (askHold) has no merge left to run, as above.
+  if (isBoss && plan.ok && plan.kind === 'patch' && applied && before?.status !== 'done' && plan.patch.status === 'done' && plan.patch.merge !== false && before?.merge !== false && !before?.askHold && cardAuthor(before)) {
     const openStatus = before?.status === 'doing' ? 'doing' as const : 'todo' as const;
     // The merge links this close patch adds (mergesAppend) attest where the work landed; earlier links do not.
     const priorShas = new Set(mergesOf(before as unknown as Record<string, unknown>).map((m) => m.sha));
@@ -493,9 +530,10 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
       return { ...outcome, note: `stays todo: waits on ${handedOffWaitLabel(now, tasks)}` };
     }
   }
-  // A Unity park keeps the card doing (taskPatch.ts): the reply says so, so the worker does not park again.
+  // A Unity park keeps the card's status (taskPatch.ts): the reply names the status it has now, so the worker does not park again.
   const parkedOnUnity = !reason && plan.ok && plan.kind === 'patch' && (plan.patch as { unityBroker?: unknown }).unityBroker !== undefined;
-  if (!reason) return closeNote ? { ...outcome, note: closeNote } : parkedOnUnity ? { ...outcome, note: 'parked on your Unity run: the card stays doing and no re-park is needed' } : outcome;
+  const parkedStatus = parkedOnUnity ? ((this.cardRecord(String(plan.id)) as unknown as { status?: string } | null)?.status ?? 'doing') : '';
+  if (!reason) return closeNote ? { ...outcome, note: closeNote } : parkedOnUnity ? { ...outcome, note: `parked on your Unity run: the card stays ${parkedStatus} and no re-park is needed` } : outcome;
   const refusalMail = { subject: `${act} refused${plan.id ? ` for ${plan.id}` : ''}: ${reason}`, body: taskRefusalBody(act, body, reason) };
   if (!awaited) this.deliverTaskRefusalMail(sender, refusalMail);
   return awaited ? { ...outcome, refusalMail } : outcome;
@@ -518,7 +556,7 @@ export function writeEditReceipt(this: HiveManager, sender: string, receiptId: u
     this.store.mkdirp(dir);
     const receipt = outcome.ok
       ? { receiptId, outcome: 'applied', act, id: outcome.id ?? null, ...(outcome.card ? { card: outcome.card } : {}), ...(outcome.applied ? { applied: outcome.applied } : {}), ...(outcome.note ? { note: outcome.note } : {}) }
-      : { receiptId, outcome: 'refused', act, id: outcome.id ?? null, reason: outcome.reason, payload: body };
+      : { receiptId, outcome: outcome.held ? 'held' : 'refused', act, id: outcome.id ?? null, reason: outcome.reason, payload: body };
     this.store.writeText(join(dir, `${receiptId}.json`), JSON.stringify(receipt));
     return true;
   } catch { /* the waiting tool reports a timeout */ return false; }
@@ -756,32 +794,6 @@ export function applyVaultPassMessage(this: HiveManager, sender: string, body: u
   if (!error) this.vaultKeeperParker?.(sender);
 }
 
-/** The branch prefixes the merge path tries for the card's assignee: its roster name and its worker id name. */
-function assigneeBranchNames(mgr: HiveManager, card: HiveTask): string[] {
-  const id = typeof card.assignee === 'string' ? card.assignee : '';
-  if (!id) return [];
-  let name: string | undefined;
-  try { name = mgr.registry?.().agents?.[id]?.name; } catch { name = undefined; }
-  return [...new Set([name, senderWorkerName(id)].filter((n): n is string => !!n).map((n) => n.toLowerCase()))];
-}
-
-/** Resolve a card's merge source from its approvalSourceOf, typed branch or the assignee's <worker>/<card id> branch, and projects.json. */
-function visualSourceForCard(hiveRoot: string | null, card: HiveTask, hint?: VisualMergeSource, assigneeNames: readonly string[] = []): VisualMergeSource | undefined {
-  const raw = card as unknown as Record<string, unknown>;
-  const existing = approvalSourceOf(raw, (hint ?? {}) as Record<string, unknown>);
-  if (existing) return existing;
-  const project = typeof card.project === 'string' && card.project.trim() ? card.project.trim() : undefined;
-  const proj = hiveRoot && project ? projectEntry(hiveRoot, project) : undefined;
-  const repo = hint?.repo ?? hint?.worktree ?? (proj?.ok ? proj.entry.repo ?? undefined : undefined);
-  const target = hint?.target ?? (proj?.ok ? proj.entry.base ?? undefined : undefined);
-  const typed = hint?.branch ?? (typeof card.branch === 'string' && card.branch.trim() ? card.branch.trim() : undefined)
-    ?? (typeof raw.resolvedBranch === 'string' && raw.resolvedBranch.trim() ? raw.resolvedBranch.trim() : undefined);
-  // The merge path also merges the assignee's <worker>/<card id> branch, so recording and the gates resolve it too.
-  const branch = typed ?? (repo && card.id ? assigneeNames.map((n) => `${n}/${card.id}`).find((b) => !!resolveBranchTipSha(repo, b)) : undefined);
-  if (!repo && !branch) return undefined;
-  return { repo, worktree: repo, branch, target, head: hint?.head };
-}
-
 /** Clear card.visualVerdict and log a visual-verdict-voided row with cause. No-op when no verdict exists. */
 export function voidVisualVerdict(this: HiveManager, cardId: string, cause: VisualVerdictVoidCause, detail?: Record<string, unknown>): boolean {
   const ledger = (this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[];
@@ -793,88 +805,127 @@ export function voidVisualVerdict(this: HiveManager, cardId: string, cause: Visu
   return true;
 }
 
-/** Resolve the live branch tip for `card` and void visualVerdict with cause head-moved only when git resolves a
- *  tip that differs from visualVerdict.head. When git fails, preserves visualVerdict and returns null (fail-closed). */
-export function syncVisualVerdictHead(this: HiveManager, card: HiveTask, source?: VisualMergeSource): string | null {
-  const src = visualSourceForCard(this.root(), card, source, assigneeBranchNames(this, card));
+/** The card and branch tip a visual verdict may be recorded on, or why not. */
+function visualVerdictTarget(hive: HiveManager, check: VisualVerdictRequest): { error: string } | { card: HiveTask; tip: string; commitMs: number } {
+  const ledger = (hive.readLedger() ?? []) as HiveTask[];
+  const card = ledger.find((c) => c?.id === check.id);
+  if (!card) return { error: `no live card ${check.id}` };
+  if (card.status === 'done') return { error: `card ${check.id} is already done` };
+  const src = visualSourceForCard(hive, card);
   const repo = src?.repo ?? src?.worktree ?? '';
   const branch = src?.branch ?? '';
-  if (!repo || !branch) return null;
-  const tip = resolveBranchTipSha(repo, branch);
-  if (!tip) return null;
-  const prior = visualVerdictOf(card);
-  if (prior && prior.head !== tip) {
-    this.voidVisualVerdict(card.id, 'head-moved', { oldHead: prior.head, newHead: tip });
+  const tip = repo && branch ? resolveBranchTipSha(repo, branch) : null;
+  if (!tip) return { error: `could not resolve branch head for ${check.id} (${branch || 'no branch'} in ${repo || 'no repo'})` };
+  if (!tip.startsWith(check.head)) return { error: `head ${check.head.slice(0, 8)} does not match current branch tip ${tip.slice(0, 8)}` };
+  const commitMs = commitTimestampMs(repo, tip);
+  if (commitMs === null) return { error: `could not read commit timestamp for ${tip.slice(0, 8)} in ${repo}` };
+  return { card, tip, commitMs };
+}
+
+/** Hash an image the reviewer named. `notBefore` (the head commit) refuses a capture older than the code it shows. */
+function visualImage(imagePath: string, tip: string, notBefore?: number): { error: string } | VisualImage {
+  let mtimeMs: number;
+  try {
+    const st = statSync(imagePath);
+    if (!st.isFile()) return { error: `imagePath ${imagePath} is not a file` };
+    mtimeMs = st.mtimeMs;
+  } catch {
+    return { error: `imagePath ${imagePath} cannot be read` };
   }
-  return tip;
+  if (notBefore !== undefined && mtimeMs < notBefore) {
+    return { error: `image predates head commit ${tip.slice(0, 8)} (image mtime ${new Date(mtimeMs).toISOString()} < commit ${new Date(notBefore).toISOString()})` };
+  }
+  const imageSha256 = sha256File(imagePath);
+  return imageSha256 ? { imagePath, imageSha256 } : { error: `failed to hash image ${imagePath}` };
 }
 
 /** Harness-owned visual verdict recording (card 650): validates visual-reviewer role, open card, exact current
- *  branch tip, image mtime >= commit timestamp (fail-closed on git/stat error), and stores SHA-256 on the card. */
-export function applyVisualVerdictMessage(this: HiveManager, sender: string, body: unknown, receiptId?: unknown): void {
+ *  branch tip, image mtime >= commit timestamp (fail-closed on git/stat error), and stores SHA-256 on the card.
+ *  A PASS on art that depicts a thing also runs the blind naming (card 582), so it settles later: the returned promise. */
+export function applyVisualVerdictMessage(this: HiveManager, sender: string, body: unknown, receiptId?: unknown): Promise<void> | void {
   const check = visualVerdictRequest(body);
-  let error: string | undefined = check.ok ? undefined : check.error;
-  const reg = this.registry();
-  if (!error && !isVisualReviewerRole(reg.agents[sender]?.role)) {
-    error = 'only a visual reviewer (e.g. Snivy) may record visual verdicts';
-  }
-  let stored: VisualVerdict | undefined;
-  if (check.ok && !error) {
-    const ledger = (this.readLedger() ?? []) as HiveTask[];
-    const card = ledger.find((c) => c?.id === check.id);
-    if (!card) error = `no live card ${check.id}`;
-    else if (card.status === 'done') error = `card ${check.id} is already done`;
-    else {
-      const src = visualSourceForCard(this.root(), card, undefined, assigneeBranchNames(this, card));
-      const repo = src?.repo ?? src?.worktree ?? '';
-      const branch = src?.branch ?? '';
-      const tip = repo && branch ? resolveBranchTipSha(repo, branch) : null;
-      if (!tip) error = `could not resolve branch head for ${check.id} (${branch || 'no branch'} in ${repo || 'no repo'})`;
-      else if (!tip.startsWith(check.head)) error = `head ${check.head.slice(0, 8)} does not match current branch tip ${tip.slice(0, 8)}`;
-      else {
-        const commitMs = commitTimestampMs(repo, tip);
-        if (commitMs === null) error = `could not read commit timestamp for ${tip.slice(0, 8)} in ${repo}`;
-        else {
-          let mtimeMs: number | null = null;
-          try {
-            const st = statSync(check.imagePath);
-            if (!st.isFile()) error = `imagePath ${check.imagePath} is not a file`;
-            else mtimeMs = st.mtimeMs;
-          } catch {
-            error = `imagePath ${check.imagePath} cannot be read`;
-          }
-          if (!error && mtimeMs !== null && mtimeMs < commitMs) {
-            error = `image predates head commit ${tip.slice(0, 8)} (image mtime ${new Date(mtimeMs).toISOString()} < commit ${new Date(commitMs).toISOString()})`;
-          }
-          if (!error) {
-            const sha = sha256File(check.imagePath);
-            if (!sha) error = `failed to hash image ${check.imagePath}`;
-            else {
-              stored = {
-                verdict: check.verdict,
-                by: sender,
-                head: tip,
-                imagePath: check.imagePath,
-                imageSha256: sha,
-                at: new Date().toISOString(),
-                question: check.question
-              };
-              if (!this.patchTask(check.id, { visualVerdict: stored })) {
-                error = `card ${check.id} could not be saved`;
-                stored = undefined;
-              }
-            }
-          }
-        }
-      }
-    }
-  }
   const id = check.ok ? check.id : undefined;
-  const awaited = this.writeEditReceipt(sender, receiptId, VISUAL_VERDICT_ACT, body, error ? { ok: false, reason: error, id } : { ok: true, id, note: `visual verdict ${stored?.verdict} recorded` });
-  this.appendLog({ kind: VISUAL_VERDICT_ACT, from: sender, ok: !error, ...(id ? { id } : {}), ...(error ? { reason: error } : { verdict: stored?.verdict, head: stored?.head, imageSha256: stored?.imageSha256 }) });
-  if (error && !awaited) {
-    try { this.deliver(this.normalize({ to: sender, act: 'inform', subject: `${VISUAL_VERDICT_ACT} refused: ${error}`, body: error, requires_reply: false }, 'harness'), sender); } catch { /* sender folder gone */ }
+  const settle = (error: string | undefined, stored?: VisualVerdict): void => {
+    const awaited = this.writeEditReceipt(sender, receiptId, VISUAL_VERDICT_ACT, body, error ? { ok: false, reason: error, id } : { ok: true, id, note: `visual verdict ${stored?.verdict} recorded` });
+    this.appendLog({ kind: VISUAL_VERDICT_ACT, from: sender, ok: !error, ...(id ? { id } : {}), ...(error ? { reason: error } : { verdict: stored?.verdict, head: stored?.head, imageSha256: stored?.imageSha256 }) });
+    if (error && !awaited) {
+      try { this.deliver(this.normalize({ to: sender, act: 'inform', subject: `${VISUAL_VERDICT_ACT} refused: ${error}`, body: error, requires_reply: false }, 'harness'), sender); } catch { /* sender folder gone */ }
+    }
+  };
+  if (!check.ok) return settle(check.error);
+  if (!isVisualReviewerRole(this.registry().agents[sender]?.role)) return settle('only a visual reviewer (e.g. Snivy) may record visual verdicts');
+  const target = visualVerdictTarget(this, check);
+  if ('error' in target) return settle(target.error);
+  const { card, tip, commitMs } = target;
+  const still = visualImage(check.imagePath, tip, commitMs);
+  if ('error' in still) return settle(still.error);
+  const object = depictsObject(check.depicts);
+  const prior = visualVerdictOf(card);
+  const stored: VisualVerdict = {
+    verdict: check.verdict, by: sender, head: tip, ...still, at: new Date().toISOString(), question: check.question,
+    depicts: check.depicts, ...(check.comparison ? { comparison: check.comparison } : {}),
+    ...earlierDepictsOf(card, check.depicts)
+  };
+  const save = (v: VisualVerdict): string | undefined => (this.patchTask(check.id, verdictPatch(this.readLedger() ?? [], check.id, v)) ? undefined : `card ${check.id} could not be saved`);
+  if (object) {
+    const reference = visualImage(check.referenceImagePath, tip);
+    if ('error' in reference) return settle(reference.error);
+    if (reference.imageSha256 === still.imageSha256) return settle('the reference must be a different image from the judged one: a real photo or the approved concept');
+    stored.reference = reference;
   }
+  if (!object || check.verdict === 'FAIL') return settle(save(stored), stored);
+
+  const small = visualImage(check.blindImagePath, tip, commitMs);
+  if ('error' in small) return settle(small.error);
+  if (small.imageSha256 === still.imageSha256) return settle('the blind image must be a different image from the judged one: the judged still can carry the title and labels');
+  if (small.imageSha256 === stored.reference?.imageSha256) return settle('the reference must be a different image from the blind one');
+  const copy = isSameImage(still.imagePath, small.imagePath);
+  if (copy === null) return settle('imagePath and blindImagePath must both be 8-bit PNG files, so the blind image can be checked against the judged one');
+  if (copy) return settle('the blind image must be a different image from the judged one, not a resized, stretched or re-saved copy of it: capture the thing alone');
+  return hearBlind.call(this, check.id, card, small).then((heard) => {
+    const now = visualVerdictTarget(this, check);
+    if ('error' in now) return settle(now.error);
+    if (now.tip !== tip) return settle(`head moved to ${now.tip.slice(0, 8)} during the blind naming`);
+    const depicts = heard.depicts.includes(check.depicts) ? heard.depicts : [...heard.depicts, check.depicts];
+    if (depicts !== heard.depicts && !saveHeard.call(this, check.id, { ...heard, depicts })) return settle(`card ${check.id} could not be saved`);
+    const match = blindAnswersPass(check.depicts, heard.answers, heard.need);
+    const judged: VisualVerdict = {
+      ...stored, ...earlierDepictsOf(now.card, check.depicts), verdict: match ? 'PASS' : 'FAIL',
+      blind: { ...small, answers: heard.answers, need: heard.need, head: tip, at: heard.at, model: heard.model }
+    };
+    const unsaved = save(judged);
+    if (unsaved || match) return settle(unsaved, judged);
+    settle(`blind naming ${quotedAnswers(heard.answers)} does not match ${check.depicts} (${heard.need} of ${heard.answers.length} must): recorded FAIL; change the art to be asked again`);
+  }).catch((e: unknown) => settle(`blind naming could not run: ${e instanceof Error ? e.message : String(e)}`));
+}
+
+function earlierDepictsOf(card: unknown, depicts: string): { earlierDepicts?: string[] } {
+  const earlier = [...new Set(blindHeardOf(card).flatMap((h) => h.depicts))].filter((d) => d !== depicts);
+  return earlier.length ? { earlierDepicts: earlier } : {};
+}
+
+function saveHeard(this: HiveManager, cardId: string, heard: VisualBlindHeard): boolean {
+  const card = ((this.readLedger() ?? []) as HiveTask[]).find((t) => t.id === cardId);
+  const others = blindHeardOf(card).filter((h) => h.imageSha256 !== heard.imageSha256);
+  return !!this.patchTask(cardId, { blindHeard: [...others, heard] });
+}
+
+/** The stored answers for this image, else one set of fresh sessions, shared with any request already waiting on them. */
+function hearBlind(this: HiveManager, cardId: string, card: HiveTask, image: VisualImage): Promise<VisualBlindHeard> {
+  const known = blindHeardOf(card).find((h) => h.imageSha256 === image.imageSha256);
+  if (known) return Promise.resolve(known);
+  const key = `${cardId}:${image.imageSha256}`;
+  const running = this.blindInFlight.get(key);
+  if (running) return running;
+  const { count, need } = blindVotes(this.blindVotesConfig());
+  const hearing = runBlindNamings(image.imagePath, this.blindRun ?? runHelperCommand, count).then(({ answers, model, usages }) => {
+    answers.forEach((answer, i) => this.appendLog({ kind: 'visual-blind', id: cardId, answer, imageSha256: image.imageSha256, ...(usages[i] ? { usage: usages[i] } : {}) }));
+    const heard: VisualBlindHeard = { ...image, answers, need, at: new Date().toISOString(), model, depicts: [] };
+    if (!saveHeard.call(this, cardId, heard)) throw new Error(`card ${cardId} could not be saved`);
+    return heard;
+  }).finally(() => this.blindInFlight.delete(key));
+  this.blindInFlight.set(key, hearing);
+  return hearing;
 }
 
 export function applyReviewVerdictsMessage(this: HiveManager, sender: string, body: unknown, receiptId?: unknown): void {
@@ -1077,6 +1128,8 @@ export function applyRunCreditsCardMessage(this: HiveManager, sender: string, bo
 
 export function applyBossPushMessage(this: HiveManager, sender: string, body: unknown, receiptId?: unknown): void {
   const check = validateBossPush(sender, this.registry().godId, body);
+  // The merge tool lands in its own process: its push request is how the listener hears, whatever the push does.
+  if (check.ok && check.request.merged) this.notifyMerged({ repo: check.request.repo, branch: check.request.branch, target: check.request.branch, head: check.request.merged });
   let result: BossPushResult;
   if (!check.ok) result = check;
   else {
@@ -1098,7 +1151,7 @@ export function applyRestartCampMessage(this: HiveManager, sender: string, body:
   const check = validateCampRestart(sender, this.registry().godId, body);
   const report = (result: RestartResult): void => {
     this.appendLog({ kind: RESTART_CAMP_ACT, from: sender, ...result });
-    this.writeEditReceipt(sender, receiptId, RESTART_CAMP_ACT, body, result.ok ? { ok: true, note: 'camp restart accepted' } : { ok: false, reason: result.error });
+    this.writeEditReceipt(sender, receiptId, RESTART_CAMP_ACT, body, result.ok ? { ok: true, note: result.joined ? 'joined the camp restart already pending' : 'camp restart accepted' } : { ok: false, reason: result.error });
     if (!result.ok) this.send({ to: sender, act: 'inform', subject: 'Camp restart refused', body: result.error, digest: true }, 'harness');
   };
   if (!check.ok) { report(check); return; }
@@ -1385,11 +1438,12 @@ function isOwnRestartPark(card: HiveTask, agentId: string): boolean {
   return !card.assignee && (card as { releasedBy?: unknown }).releasedBy === agentId && (card as { workerWait?: { kind?: string } }).workerWait?.kind === 'restart';
 }
 
-/** Card 564: ends the worker's own restart park like a release: the park goes, the worker holds the card again. */
+/** Card 564: ends the worker's own restart park like a release: the park goes, and the write gives the card back
+ *  (returnAnsweredParks). */
 export function releaseOwnRestartPark(this: HiveManager, cardId: string, agentId: string, note: string): boolean {
   const card = this.cardRecord(cardId) as (HiveTask & { notes?: unknown }) | null;
   if (!card || !isOwnRestartPark(card, agentId)) return false;
-  return this.patchTask(cardId, { workerWait: undefined, releasedBy: undefined, assignee: agentId, notes: joinNote(card.notes, `${agentStamp(new Date())} ${note}`) ?? card.notes } as Partial<Omit<HiveTask, 'id'>>);
+  return this.patchTask(cardId, { workerWait: undefined, notes: joinNote(card.notes, `${agentStamp(new Date())} ${note}`) ?? card.notes } as Partial<Omit<HiveTask, 'id'>>);
 }
 
 /** Card 2493: a long job's result lands on its card. With move, the wait ends and the card moves to todo (a fresh
@@ -1403,15 +1457,13 @@ export function recordJobResult(this: HiveManager, o: { agentId: string; cardId:
   if (card.assignee !== o.agentId && !parked) return 'not-applied';
   const jobResults = appendJobResult(card.jobResults, o.entry);
   if (!jobResults) return 'not-applied';
+  if (o.move) this.keepPieceHoldInTodo(card, o.agentId);
   if (parked) {
-    const restore = { jobResults, workerWait: undefined, releasedBy: undefined, assignee: o.agentId } as Partial<HiveTask>;
+    const restore = { jobResults, workerWait: undefined } as Partial<HiveTask>;
     if (!o.move) return this.patchTask(o.cardId, { jobResults } as Partial<Omit<HiveTask, 'id'>>) ? 'recorded' : 'not-applied';
     const held = (card as { backloggedAt?: unknown; supersededBy?: unknown; parkedFrom?: unknown }).backloggedAt || card.supersededBy || (card as { parkedFrom?: unknown }).parkedFrom !== undefined;
     const line = `${o.entry.kind} ${o.entry.id} ${o.entry.ok ? 'passed' : 'failed'}: the result is on the card (jobResults)`;
-    if (!held && card.status !== 'blocked' && this.patchTask(o.cardId, { ...restore, status: 'todo', unityBroker: undefined, notes: joinNote(card.notes, `${agentStamp(new Date())} ${line}`) ?? card.notes } as Partial<Omit<HiveTask, 'id'>>)) {
-      this.startOrRequeueTodoCard(o.cardId, o.agentId);
-      return 'moved';
-    }
+    if (!held && card.status !== 'blocked' && this.patchTask(o.cardId, { ...restore, status: 'todo', unityBroker: undefined, notes: joinNote(card.notes, `${agentStamp(new Date())} ${line}`) ?? card.notes } as Partial<Omit<HiveTask, 'id'>>)) return 'moved';
     this.releaseOwnRestartPark(o.cardId, o.agentId, 'park released: its Unity run ended and the card could not take the result.');
     return 'not-applied';
   }
@@ -1434,7 +1486,7 @@ export function recordUnityWait(this: HiveManager, id: string): boolean {
  *  to doing, so the Doing column counts the agents that run a card. Blocked, done and dependency-held cards
  *  are never moved, and a named card that is not startable moves nothing. Returns the id moved, or null. */
 export function startedSessionOn(this: HiveManager, agentId: string, cardId?: string): string | null {
-  const next = sessionCardOf(agentId, this.ledgerTasks() as NudgeCard[], cardId);
+  const next = this.offerCards(agentId, openCards(agentId, this.ledgerTasks() as NudgeCard[])).cards.find((c) => cardId === undefined || c.id === cardId);
   if (!next || next.status !== 'todo' || typeof next.id !== 'string') return null;
   return this.patchTask(next.id, { status: 'doing' }) ? next.id : null;
 }
@@ -1463,7 +1515,8 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
   const ledger = this.tasks() as { tasks?: HiveTask[] };
   let tasks = Array.isArray(ledger?.tasks) ? ledger.tasks : [];
   let index = tasks.findIndex((task) => task?.id === id);
-  if (index < 0) {
+  const fromArchive = index < 0;
+  if (fromArchive) {
     // A patch on an archived card restores it (restoredAt stamped, doneAt untouched), then patches it, in one write.
     const restored = this.restoredFromArchive(id, new Date().toISOString());
     if (!restored) return false;
@@ -1479,36 +1532,24 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
     const poolError = checkPoolEdit({ ...before }, patch, this.poolEditSources(), this.isBossLaneActor(opts.actor));
     if (poolError) return refuse(poolError);
   }
+  const owed = gateOwedClose.call(this, before, patch, tasks, opts);
+  if (owed) return owed === true || refuse(owed);
+  // Reopening or closing ends the hold.
+  if (before.askHold && patch.status && patch.status !== before.status) patch = { ...patch, askHold: undefined };
   const next = tasks.slice();
-  const card: HiveTask = { ...before, ...patch, id };
+  let card: HiveTask = { ...before, ...patch, id };
+  // Every harness close lands here; only Lime or the Boss closes a card whose send-back nothing newer has answered.
+  if (card.status === 'done' && before.status !== 'done' && card.merge !== false && opts.actor !== 'lime' && !this.isBossLaneActor(opts.actor) && sentBackUnanswered(this, before, card)) {
+    this.appendLog({ kind: 'close-refused-sent-back', id, sentBackHead: before.sentBackHead!.head, sentBackAt: before.sentBackHead!.at });
+    return refuse(`card ${id} was sent back at ${before.sentBackHead!.head.slice(0, 8)} and nothing newer has been merged or accepted`);
+  }
   // Card 798: a decline streak ends with the card: closed or done, a reopened card starts uncapped.
   if (((card.status as string) === 'closed' || card.status === 'done') && card.queueDecline) card.queueDecline = undefined;
   // Card 5585: the replay marker belongs to one accept; the suite count belongs to one run of the card.
   if (patch.replayedHead === undefined && (!card.reviewPassed || card.reviewPassed.head !== before.reviewPassed?.head)) card.replayedHead = undefined;
   if (patch.suiteRuns === undefined && (card.status === 'done' && before.status !== 'done' || card.status === 'todo' && before.status !== 'todo' || card.assignee !== before.assignee)) card.suiteRuns = undefined;
-  // A takeover moves the card's branch with it: a branch typed in the previous worker's namespace would otherwise
-  // outrank the new worker's own branch at the merge.
-  // Card 3523: a handed-off card has no assignee; its author (handedOff.by) is the previous worker.
-  const priorOwner = cardOwner(before);
-  if (typeof patch.assignee === 'string' && patch.assignee && priorOwner && patch.assignee !== priorOwner) {
-    const prior = this.registry().agents[priorOwner];
-    const stale = (b: unknown): boolean => typeof b === 'string' && branchInWorkerNamespace(b, priorOwner, prior?.name);
-    const mine = (b: unknown): boolean => typeof b === 'string' && branchInWorkerNamespace(b, patch.assignee as string, this.registry().agents[patch.assignee as string]?.name);
-    const raw = card as unknown as Record<string, unknown>;
-    for (const key of ['branch', 'resolvedBranch']) {
-      if (patch[key as keyof typeof patch] === undefined && stale(raw[key]) && !mine(raw[key])) {
-        this.appendLog({ kind: 'card-branch-follows-takeover', id, field: key, branch: raw[key], from: priorOwner, to: patch.assignee });
-        raw[key] = undefined;
-      }
-    }
-    for (const key of ['approveAction', 'testsReady']) {
-      const nested = raw[key] as Record<string, unknown> | undefined;
-      if (patch[key as keyof typeof patch] === undefined && nested && typeof nested === 'object' && stale(nested.branch) && !mine(nested.branch)) {
-        this.appendLog({ kind: 'card-branch-follows-takeover', id, field: key + '.branch', branch: nested.branch, from: priorOwner, to: patch.assignee });
-        raw[key] = { ...nested, branch: undefined };
-      }
-    }
-  }
+  // writeTasks drops a former worker's branches by comparing with the stored card; an archived card is not stored there.
+  if (fromArchive) card = branchesFollowHolder(this, before, card);
   // Every patch that sets the approval hold stamps when it was set, so a recorded limeApproval lifts only older holds (card 2190).
   if (patch.approvalRequired === true) card.approvalHeldAt = new Date().toISOString();
   if (card.status === 'doing' && isBacklogged(card)) {
@@ -1556,10 +1597,7 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
     pruneDoneCardBranches(saved[index] as unknown as Record<string, unknown>, { bases: this.ffRepoDeps().bases, log: (e) => this.appendLog(e) });
     // Card 2441: a card closed or dropped mid-review closes its open review card, so a late accept merges nothing.
     if (!before.reviewOf) {
-      for (const rc of this.openReviewCardsOf(id)) {
-        this.patchTask(rc.id, { status: 'done', merge: false, result: `${id} closed during the review` });
-        this.appendLog({ kind: 'review-stale', id, reviewCard: rc.id, reason: 'reviewed card closed' });
-      }
+      closeOpenReviews.call(this, id, `${id} closed during the review`, 'reviewed card closed');
     }
   }
   if (ok && patch.humanQA && before.status !== 'done' && !patch.supersededBy) this.mailDismissedAsks(before, card);
@@ -1632,6 +1670,7 @@ export function unparkClosingTimeCards(this: HiveManager): string[] {
   const plan = unparkPlan(ledger);
   if (!plan.length) return [];
   const byId = new Map(plan.map((p) => [p.id, p.patch]));
+  for (const t of ledger as HiveTask[]) if (byId.get(t?.id)?.status === 'todo') this.keepPieceHoldInTodo(t);
   const next = (ledger as HiveTask[]).map((t) => (byId.has(t?.id) ? { ...t, ...byId.get(t.id) } as HiveTask : t));
   if (!this.writeTasks(next)) return [];
   const restored = plan.filter((p) => p.restored).map((p) => p.id);
@@ -1709,4 +1748,9 @@ export function autoUnblockDependents(this: HiveManager): string[] {
     });
   }
   return plan.map((p) => p.id);
+}
+
+function askKeptOn(card: unknown, q: string): boolean {
+  const c = card as { humanQA?: { q?: string; dismissedAt?: string }[]; heldAsk?: { entry?: { q?: string } } } | null;
+  return c?.heldAsk?.entry?.q === q || !!c?.humanQA?.some((e) => e?.q === q && !e.dismissedAt);
 }

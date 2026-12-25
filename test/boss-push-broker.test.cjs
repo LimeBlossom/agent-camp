@@ -112,7 +112,8 @@ test('push_branch queues a push-branch message for Camp main with a receipt; it 
   assert.deepEqual(msg.body, { repo: '/r', branch: 'main' });
 });
 
-test('the merge tool inside the jail queues the push for Camp main instead of pushing (never forced, never from the jail)', (t) => {
+// Both spellings the merge tool accepts: Camp main and the merge listener compare the bare branch name.
+for (const target of ['main', 'refs/heads/main']) test(`the merge tool inside the jail queues the push for Camp main instead of pushing (never forced, never from the jail), target ${target}`, (t) => {
   const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'boss-merge-broker-')));
   t.after(() => rmTree(base));
   const commit = (dir, file) => {
@@ -133,14 +134,14 @@ test('the merge tool inside the jail queues the push for Camp main instead of pu
   commit(wt, 'b.txt');
   const outboxDir = path.join(base, 'outbox');
   const before = git('-C', remote, 'rev-parse', 'main').stdout.trim();
-  const r = mergeBranch({ repo, worktree: wt, branch: 'feature', target: 'main', outboxDir, brokerPush: true });
+  const r = mergeBranch({ repo, worktree: wt, branch: 'feature', target, outboxDir, brokerPush: true });
   assert.equal(r.ok, true, r.error);
   assert.equal(r.push, 'queued');
   assert.equal(git('-C', remote, 'rev-parse', 'main').stdout.trim(), before, 'the jail did not push');
   const msgs = fs.readdirSync(outboxDir).map((f) => JSON.parse(fs.readFileSync(path.join(outboxDir, f), 'utf8')));
   const q = msgs.find((m) => m.act === 'push-branch');
   assert.ok(q, JSON.stringify(msgs));
-  assert.deepEqual(q.body, { repo, branch: 'main' });
+  assert.deepEqual(q.body, { repo, branch: 'main', merged: r.newHead }, 'the landed head reaches Camp main for the merge listener');
 });
 
 

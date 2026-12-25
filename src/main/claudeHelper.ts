@@ -1,4 +1,5 @@
 /** Headless Camp helper. Keep this module Electron-free for the stdio MCP entry point. */
+import { sessionFolderGone } from './sessionFolder';
 import type { AgentModelEntry } from '../shared/modelEntry';
 import { LOCAL_MODEL } from '../shared/localModel';
 import { redactSecrets } from '../shared/sdkAgentView';
@@ -318,6 +319,8 @@ export async function handleHelperMcpCall(name: string, args: Record<string, unk
   /** The agent's hive folder, where request_job files its request (card 2493). */
   agentDir?: string;
   cwd: string;
+  /** The folder the session was launched in; the server passes it so a call from a vanished one says so. */
+  sessionFolder?: string;
   resolvePlan: (mode: HelperMode) => Promise<HelperPlan>;
   inspectWithCodex?: (task: string, model: string, command: string | undefined, effort?: EffortLevel) => Promise<string | undefined>;
   onUsage?: (usage: HelperUsage) => Promise<void>;
@@ -332,6 +335,8 @@ export async function handleHelperMcpCall(name: string, args: Record<string, unk
   if (name !== CLAUDE_HELPER_TOOL) return fail(`unknown tool ${name}`);
   const task = typeof args.task === 'string' ? args.task.trim() : '';
   if (!task) return fail('claude_helper needs a "task"');
+  const gone = deps.sessionFolder === undefined ? undefined : sessionFolderGone(deps.sessionFolder);
+  if (gone) return fail(gone);
   const mode: HelperMode = args.mode === 'run' ? 'run' : 'read';
   let plan: HelperPlan;
   try { plan = await deps.resolvePlan(mode); }

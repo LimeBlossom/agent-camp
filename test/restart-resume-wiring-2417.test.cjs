@@ -76,66 +76,70 @@ test('campWorkerBlockers: a mid-step agent that will resume after the restart do
   assert.deepEqual(campWorkerBlockers('god'), ['w1 is mid-step.', 'w2 is mid-step.'], 'a shutdown (no resume) still waits on every mid-step worker');
 });
 
+/** main's own deps of the request object, on spies. */
 function restartHarness() {
-  const seen = { blockers: [], closing: [], drain: [], write: [] };
+  const seen = { blockers: [], closing: [], drain: [], write: [], cancels: 0 };
+  let deps;
   let options;
-  class FakeController {
-    constructor(o) { options = o; }
-    request() {
-      const ok = options.beginShutdown(async () => ({ ok: true }), () => {});
-      return ok;
-    }
-  }
   const resumable = new Set(['god', 'w1']);
-  const fns = load(['restartCampNow'], {
-    hive: { root: () => '/hive', registry: () => ({ godId: 'god', agents: {} }) },
+  const main = run(['campSettling', 'runningBuild', 'campRestarts'].map((n) => constNode(n).getText(ast)).join('\n'), ['campRestarts', 'shutdown: () => campShutdown'], {
+    createCampRestarts: (d) => { deps = d; return { complete: async () => ({ ok: true }) }; },
+    hive: { root: () => '/hive', gateDrainHolds: new Set() },
     allowQuit: false,
-    closingTime: { isActive: () => false, start: (reason, opts) => { seen.closing.push([reason, opts]); return { ok: true }; } },
-    campMaintenanceBlockers: () => [],
-    spawns: { active: () => [] },
+    closingTime: { isActive: () => false, start: (reason, opts) => { seen.closing.push([reason, opts]); return { ok: true }; }, cancel: () => { seen.cancels++; } },
+    campMaintenanceBlockers: (_root, more) => more.spawning.map((id) => id + ' is starting.'),
+    spawns: { active: () => ['w3'] },
     weeklyModelCheckPaths: () => ({ pending: '/nope', launcher: '/nope' }),
-    CampRestartController: FakeController,
+    CampRestartController: class { constructor(o) { options = o; } async request() { return { ok: true }; } },
     app: { isPackaged: true, getAppPath: () => '/app' },
     campInstallDir: '/install',
     campArgv: [],
-    campPid: 1,
     readCampBuildSha: () => 'a'.repeat(40),
     existsSync: () => false,
     campWorkerBlockers: (sender, skip) => { seen.blockers.push([sender, skip]); return []; },
     startCampRestartWatchdog: () => ({ arm() {}, cancel() {} }),
     teardownAndQuit: () => {},
-    beginCampActivity: () => () => {},
+    mailCampBoss: () => {},
     todoNudger: { cancelAll: () => {} },
-    campShutdown: null,
+    campShutdown: undefined,
     restartResumer: {
       resumable: () => resumable,
-      drain: (at, isCancelled) => { seen.drain.push([at, isCancelled]); return Promise.resolve({ ready: true }); },
+      drainTools: (...args) => { seen.drain.push(args); return Promise.resolve({ ready: true }); },
       write: (meta) => { seen.write.push(meta); return { ok: true, path: '/hive/restart-resume.json' }; }
     }
   });
-  return { ...fns, seen, options: () => options, resumable };
+  return { seen, deps, shutdown: main.shutdown, options: () => options };
 }
 
-test('restartCampNow: resumable agents skip the wrap-up and the mid-step refusal; the controller drains and writes the record', async () => {
+test('campRestarts: resumable agents skip the wrap-up and the mid-step refusal; the restart drains and writes the record', async () => {
   const h = restartHarness();
-  const result = await h.restartCampNow('god', {});
-  assert.equal(result.ok, true);
+  assert.deepEqual(h.deps.startWrapUp(h.deps.resumable()), { ok: true });
   assert.equal(h.seen.closing.length, 1);
   const [reason, opts] = h.seen.closing[0];
   assert.equal(reason, 'restart');
   assert.deepEqual([...opts.resumable].sort(), ['god', 'w1'], 'closing time leaves out every agent with a resume record');
-  h.options().getBlockers();
+  assert.equal(h.shutdown().label, 'restart');
+  assert.deepEqual(h.deps.blockers('god'), ['w3 is starting.'], 'a spawn in flight refuses the request');
   assert.equal(h.seen.blockers.length, 1);
   assert.equal(h.seen.blockers[0][0], 'god');
   assert.deepEqual([...h.seen.blockers[0][1]].sort(), ['god', 'w1'], 'the mid-step refusal skips resumable agents');
-  assert.equal(typeof h.options().drain, 'function');
   const isCancelled = () => false;
-  await h.options().drain(1234, isCancelled);
-  assert.deepEqual(h.seen.drain, [[1234, isCancelled]]);
-  assert.equal(typeof h.options().writeResumeRecord, 'function');
+  const waited = { gateWaitMs: 7, settleMs: 8 };
+  await h.deps.drainTools(1234, isCancelled, waited);
+  assert.deepEqual(h.seen.drain, [[1234, isCancelled, waited]]);
+  assert.deepEqual(await h.deps.fire(isCancelled), { ok: true });
+  assert.equal(h.options().isCancelled, isCancelled);
   const meta = { restartToken: 'tok', fromSha: 'a'.repeat(40), toSha: 'b'.repeat(40) };
   h.options().writeResumeRecord(meta);
   assert.deepEqual(h.seen.write, [meta]);
+});
+
+test('campRestarts: ending a restart clears its wrap-up and gives the floor its turns back', () => {
+  const h = restartHarness();
+  h.deps.startWrapUp(h.deps.resumable());
+  h.deps.endWrapUp();
+  assert.equal(h.shutdown(), undefined);
+  assert.equal(h.seen.cancels, 1);
 });
 
 test('restartResumer is built from the live floor: live agents, open tool calls, Unity runs, the Boss and the hive log', () => {

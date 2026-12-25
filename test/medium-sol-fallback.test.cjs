@@ -40,6 +40,9 @@ function pick({
     isLocalOnlyAgent: loadTs('src/main/localEngine.ts').isLocalOnlyAgent,
     artWalkSettings, parseModelTiers, resolveAgentWalk, parseReservations,
     forCardOf: () => card,
+    sessionCard: () => card ?? undefined,
+    currentStep: loadTs('src/shared/cardSteps.ts').currentStep,
+    noSonnetFor: () => undefined,
     exclusionFor: () => (e) => excluded.includes(e.model) ? 'cannot run on this worker' : null,
     localHealth: { usable: () => false }
   };
@@ -48,7 +51,7 @@ function pick({
   const picker = createAgentPicker({
     now: () => now,
     nextCard: () => card,
-    walk: (id, step) => agentWalk({ id, isGod, tier: 'medium' }, now, true, step),
+    walk: (id, _step, picked) => agentWalk({ id, isGod, tier: 'medium' }, now, true, picked),
     pin: () => pin,
     usable: (_id, e) => !blocked.includes(e.model),
     readings: () => readings,

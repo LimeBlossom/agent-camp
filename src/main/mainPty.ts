@@ -21,6 +21,7 @@ import * as integrations from './integrations';
 import { getMessageRoute } from './messageRoutes';
 import { inferAgentProvider } from '../shared/agentProvider';
 import { breaker, clearPoolStartupTimer, hive, hookServer, logPoolStartup, pendingInstallRelaunch, poolStartupLifecycle, ptyManager, ptyToAgent, lastPtyOfAgent, spawnStallWatch, telemetry, todoNudger, toolCalls, workerWake } from './mainBoot';
+import { settleInstall } from './installWait';
 import { armHeartbeat, contextRule, emitContextTrigger, liveWebContents, reviveCrashedWorker, sendOpsStandup, slackReplyScriptPath } from './mainBeats';
 import { spawnAgentCore, stopAgentJailProxy } from './mainSpawn';
 import { agentJobManager, fileEngineLedgerAsk, ptyRunSessions, recordWorkerEnd } from './mainIpc';
@@ -101,7 +102,8 @@ export function installPty(): void {
         // grid, then re-run the normal spawn — which now finds the installed binary.
         const wc = (pending.owner && !pending.owner.isDestroyed()) ? pending.owner : liveWebContents();
         try { wc?.send(`pty:relaunch:${id}`); } catch { /* window gone */ }
-        void spawnAgentCore({ ...pending.opts, noAutoInstall: true }, pending.owner);
+        void spawnAgentCore({ ...pending.opts, noAutoInstall: true }, pending.owner)
+          .then((res) => settleInstall(id, res), (e) => settleInstall(id, { ok: false, error: String(e) }));
         return; // an install PTY has no agent/worktree to tear down
       }
       // Non-zero exit = install failed; leave its honest manual-fix message on screen.
@@ -222,6 +224,9 @@ export const preservedWorktrees = new Map<string, PreservedWorktree>();
 export function teardownPty(id: string, opts: { dormant?: boolean; exited?: boolean; caller?: string; reason?: string } = {}): void {
   if (externalRestartQuitting) opts = { dormant: true, caller: 'teardown-dormant:external-restart', reason: 'Camp is quitting for an external restart' };
   failedLimitSwitchPtys.delete(id);
+  // A closed install terminal starts no agent: release whoever waits to type to it.
+  pendingInstallRelaunch.delete(id);
+  settleInstall(id, { ok: false, error: 'the install terminal closed before the agent started' });
   // Ephemeral-worker flag, read BEFORE the cleanup below deletes the entry. All
   // worker deaths (done-release, idle/token reap, manual stop, crash) funnel
   // through here, so this is the one place their floor card gets archived

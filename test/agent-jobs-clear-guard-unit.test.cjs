@@ -649,3 +649,108 @@ test('desktop main, preload, useHive, AgentStrip and AgentCard wire Clear jobs (
   assert.doesNotMatch(stripSrc, /hiveClearAgentJobs\(a\.id\)\.then/);
   assert.match(cardSrc, /agentJobsAlertLine\(jobKillNotice, jobClearError\)/);
 });
+
+// ---------------------------------------------------------------------------
+// A description captured mid-execve is read again from the job's own processes
+// ---------------------------------------------------------------------------
+
+/** A manager over a mutable process table: CLI 200 (pgid 200) with one background job under it. */
+function describedJobs(...jobProcs) {
+  const uptimeSec = 10_000;
+  let nowMs = 1_700_000_000_000;
+  const ticksAgo = makeTicks(uptimeSec);
+  const liveRoots = new Map([['agent-a', 200]]);
+  const procs = new Map();
+  const put = (pid, ppid, argv) => procs.set(pid, { pid, ppid, pgid: pid === 100 || pid === 200 ? pid : 210, state: 'S', starttimeTicks: ticksAgo(pid === 100 || pid === 200 ? 1000 : 1), argv });
+  put(100, 1, ['electron']);
+  put(200, 100, ['bwrap']);
+  for (const [pid, ppid, argv] of jobProcs) put(pid, ppid, argv);
+  const logs = [];
+  const mgr = agentJobs.createAgentJobManager({
+    liveRoots: () => liveRoots,
+    snapshot: () => ({ entries: [...procs.values()], uptimeSec, nowMs }),
+    now: () => nowMs,
+    sleep: async () => {},
+    graceMs: 1,
+    defaultCeilingMs: 60_000,
+    selfPid: 100,
+    agentOf: () => null,
+    signal: (target) => {
+      for (const p of [...procs.values()]) {
+        if (target < 0 ? p.pgid === -target : p.pid === target) procs.delete(p.pid);
+      }
+    },
+    appendLog: (ev) => logs.push(ev)
+  });
+  return {
+    mgr,
+    logs,
+    exec: (pid, argv) => { procs.get(pid).argv = argv; },
+    addProc: put,
+    exit: (pid) => { procs.delete(pid); },
+    endSession: () => {
+      mgr.markSessionEnded('agent-a', nowMs);
+      liveRoots.delete('agent-a');
+      procs.delete(200);
+    },
+    sweepAfter: (ms) => { nowMs += ms; return mgr.sweepRunaways(nowMs); }
+  };
+}
+
+/** The guard's kill names `command` in its result, log row and tile notice. */
+async function assertKilledAs(jobs, afterMs, command) {
+  const [killed] = await jobs.sweepAfter(afterMs);
+  assert.equal(killed?.command, command);
+  assert.equal(jobs.logs[0].command, command);
+  assert.equal(jobs.mgr.getNotice('agent-a').command, command);
+}
+
+test("an orphaned job first seen with an empty argv takes its description from the exec'd process", async () => {
+  const jobs = describedJobs([210, 200, []]);
+  jobs.mgr.sync();
+  jobs.endSession();
+  jobs.exec(210, ['timeout', '600', 'sleep', '99']);
+  assert.equal(jobs.mgr.sync()['agent-a'][0].label, 'sleep 99');
+  assert.equal((await jobs.sweepAfter(70_000)).length, 0, "its own 600s deadline, not the 60s ceiling");
+  await assertKilledAs(jobs, 600_000, 'timeout 600 sleep 99');
+});
+
+test("an orphaned job first seen with the shell's argv drops that command and its deadline", async () => {
+  // A fork before execve still reads the parent shell's argv, deadline and all.
+  const jobs = describedJobs([210, 200, ['timeout', '5', 'bash', '-c', 'sleep 99 &']]);
+  jobs.mgr.sync();
+  jobs.endSession();
+  jobs.exec(210, ['sleep', '99']);
+  assert.equal(jobs.mgr.sync()['agent-a'][0].label, 'sleep 99');
+  assert.equal((await jobs.sweepAfter(30_000)).length, 0, 'past the stale 5s deadline, under the ceiling');
+  await assertKilledAs(jobs, 40_000, 'sleep 99');
+});
+
+test('an orphaned job keeps its captured command and deadline after its root exits', async () => {
+  const jobs = describedJobs([210, 200, ['timeout', '600', 'sh', '-c', 'server']], [211, 210, ['server']]);
+  jobs.mgr.sync();
+  jobs.endSession();
+  jobs.exit(210);
+  assert.equal((await jobs.sweepAfter(70_000)).length, 0, 'still judged by the 600s deadline');
+  await assertKilledAs(jobs, 600_000, 'timeout 600 sh -c server');
+});
+
+test("an empty command line read never blanks an orphaned job's captured description", async () => {
+  const jobs = describedJobs([210, 200, ['timeout', '600', 'sleep', '99']]);
+  jobs.mgr.sync();
+  jobs.endSession();
+  jobs.exec(210, []);
+  assert.equal(jobs.mgr.sync()['agent-a'][0].label, 'sleep 99');
+  assert.equal((await jobs.sweepAfter(70_000)).length, 0);
+  await assertKilledAs(jobs, 600_000, 'timeout 600 sleep 99');
+});
+
+test("a snapshot-shell job first seen before its command started keeps the command's description once orphaned", async () => {
+  const jobs = describedJobs([210, 200, ['bash', '-c', 'source /tmp/shell-snapshots/snapshot-bash-1.sh && eval job']]);
+  jobs.mgr.sync();
+  jobs.addProc(211, 210, ['sleep', '99']);
+  jobs.mgr.sync();
+  jobs.endSession();
+  assert.equal(jobs.mgr.sync()['agent-a'][0].label, 'sleep 99');
+  await assertKilledAs(jobs, 70_000, 'sleep 99');
+});

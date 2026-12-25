@@ -8,8 +8,45 @@ import { codeStateOf } from './unityCodeState';
 import { readMachineLoad, type MachineLoad } from './unityLoad';
 import type { CaptureSettings } from './unityCaptureLimit';
 
+/** Lime 12-22: three agent runs. UNITY_MACHINE_INSTANCE_LIMIT still counts his editor, so two start while it is open. */
+export const UNITY_MAX_CONCURRENT_DEFAULT = 3;
+export const UNITY_AGENT_COOLDOWN_DEFAULT_SEC = 300;
+export const UNITY_MACHINE_INSTANCE_LIMIT = 3;
+const SEC_PER_MIN = 60;
+
+/** Where the run cap and start spacing are read from; the broker and the agent prompt share one source. */
+export interface UnityLimitSource {
+  maxConcurrent?(): number | undefined;
+  agentCooldownSec?(): number | undefined;
+}
+
+function nonNegativeInt(v: unknown, fallback: number): number {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0 ? Math.floor(v) : fallback;
+}
+
+/** The cap and spacing in force: an unset or invalid setting falls back to its default. */
+export function unityLimits(source: UnityLimitSource): { maxConcurrent: number; cooldownSec: number } {
+  return {
+    maxConcurrent: nonNegativeInt(source.maxConcurrent?.(), UNITY_MAX_CONCURRENT_DEFAULT),
+    cooldownSec: nonNegativeInt(source.agentCooldownSec?.(), UNITY_AGENT_COOLDOWN_DEFAULT_SEC)
+  };
+}
+
+/** When a queued run may start (slotBusyReason in unityBroker.ts), as the agent prompt states it. */
+export function unityLimitsText(source: UnityLimitSource): string {
+  const { maxConcurrent, cooldownSec } = unityLimits(source);
+  const cap = Math.min(maxConcurrent, UNITY_MACHINE_INSTANCE_LIMIT);
+  const capWithEditor = Math.min(maxConcurrent, UNITY_MACHINE_INSTANCE_LIMIT - 1);
+  const editor = capWithEditor < cap ? ` (${capWithEditor} if Lime's editor is open)` : '';
+  const every = cooldownSec % SEC_PER_MIN === 0 ? `${cooldownSec / SEC_PER_MIN} min` : `${cooldownSec} s`;
+  return `max ${cap} at once${editor}${cooldownSec > 0 ? `, 1/agent/${every} if others wait` : ''}`;
+}
+
+/** Process claim (test/process-claims.test.cjs): the limits text when neither setting is set. */
+export const UNITY_LIMITS_CLAIM = unityLimitsText({});
+
 /** The config keys the broker reads; typed from HarnessConfig so a renamed key fails the typecheck. */
-export type UnityBrokerTuning = Pick<HarnessConfig, 'unityEditorRoot' | 'unitySharedLibraryRoot' | 'unitySharedLibraryRefreshDays' | 'unityMaxConcurrent' | 'unityMinMemAvailableGb' | 'unityMaxMemPressureAvg10' | 'unityStallMinutes' | 'unityAgentCooldownSec' | 'unityGateHoldSec' | 'unityHeavyMethods' | 'unityHistoryLimitMultiplier' | 'unityHistoryLimitFloorSec' | 'unityHistoryMinRuns' | 'unityHistoryWindow' | 'unitySliceMemoryHighGb' | 'unitySliceMemoryMaxGb' | 'unitySliceSwapMaxGb' | 'unitySliceWeight' | 'unityExpectedGbDefault' | 'unityExpectedGbHeavy' | 'unityMemoryHistoryRuns' | 'unityMemoryMaxPasses' | 'unityRepeatFailureLimit' | 'unityOverloadLoadPerCore' | 'unityOverloadIoPressure' | 'unityCaptureLimit' | 'unityUiCaptureLimit' | 'unityCaptureMethods' | 'unityUiCaptureMethods' | 'unityCaptureLimitProjects' | 'unityCaptureGitTimeoutSec'>;
+export type UnityBrokerTuning = Pick<HarnessConfig, 'unityEditorRoot' | 'unitySharedLibraryRoot' | 'unitySharedLibraryRefreshDays' | 'unityMaxConcurrent' | 'unityMinMemAvailableGb' | 'unityMaxMemPressureAvg10' | 'unityStallMinutes' | 'unityStartupStallMinutes' | 'unityImportStallMinutes' | 'unityRunLimitMinutes' | 'unityAgentCooldownSec' | 'unityGateHoldSec' | 'unityHeavyMethods' | 'unityHistoryLimitMultiplier' | 'unityHistoryLimitFloorSec' | 'unityHistoryMinRuns' | 'unityHistoryWindow' | 'unitySliceMemoryHighGb' | 'unitySliceMemoryMaxGb' | 'unitySliceSwapMaxGb' | 'unitySliceWeight' | 'unityExpectedGbDefault' | 'unityExpectedGbHeavy' | 'unityMemoryHistoryRuns' | 'unityMemoryMaxPasses' | 'unityRepeatFailureLimit' | 'unityOverloadLoadPerCore' | 'unityOverloadIoPressure' | 'unityCaptureLimit' | 'unityUiCaptureLimit' | 'unityCaptureMethods' | 'unityUiCaptureMethods' | 'unityCaptureLimitProjects' | 'unityCaptureGitTimeoutSec'>;
 
 export function unityBrokerConfigDeps(read: () => UnityBrokerTuning): {
   editorRoot: () => string | undefined;
@@ -19,6 +56,9 @@ export function unityBrokerConfigDeps(read: () => UnityBrokerTuning): {
   minMemAvailableGb: () => number | undefined;
   maxMemPressureAvg10: () => number | undefined;
   stallMinutes: () => number | undefined;
+  startupStallMinutes: () => number | undefined;
+  importStallMinutes: () => number | undefined;
+  runLimitMinutes: () => number | undefined;
   agentCooldownSec: () => number | undefined;
   gateHoldSec: () => number | undefined;
   heavyMethods: () => string[] | undefined;
@@ -40,6 +80,9 @@ export function unityBrokerConfigDeps(read: () => UnityBrokerTuning): {
     minMemAvailableGb: () => read().unityMinMemAvailableGb,
     maxMemPressureAvg10: () => read().unityMaxMemPressureAvg10,
     stallMinutes: () => read().unityStallMinutes,
+    startupStallMinutes: () => read().unityStartupStallMinutes,
+    importStallMinutes: () => read().unityImportStallMinutes,
+    runLimitMinutes: () => read().unityRunLimitMinutes,
     agentCooldownSec: () => read().unityAgentCooldownSec,
     gateHoldSec: () => read().unityGateHoldSec,
     heavyMethods: () => read().unityHeavyMethods,

@@ -6,9 +6,12 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { mkdtempSync, mkdirSync, writeFileSync, existsSync, rmSync, realpathSync, readFileSync } = require('node:fs');
 const { join, dirname } = require('node:path');
-const { spawnSync } = require('node:child_process');
+const os = require('node:os');
+const { spawn, spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const { JAILED, liveJailSkip, jailFixtureRoot } = require('../test-support/jail-test-env.cjs');
+const { until } = require('../test-support/wait.cjs');
+const { msToFileDeadline } = require('../test-support/mcp-session.cjs');
 
 const { jailPlan, jailArgv, JAIL_BWRAP, JAIL_PIN_SENTINEL } = loadTs('src/main/agentJail.ts');
 
@@ -112,6 +115,80 @@ test('the Boss and the reviewer get no base pin, and a repo with no such branch 
 
 const bwrapWorks = existsSync(JAIL_BWRAP) && spawnSync(JAIL_BWRAP, ['--ro-bind', '/', '/', 'true']).status === 0;
 
+const JAIL_UP = 'jail-up';
+
+/** Starts a jail that says it is up on its stderr (so every mount exists), then waits for a line on its stdin before
+ *  running `script`. Both signals use the child's own pipes, not files this process must see in the scratch folder.
+ *  A jail that exits before it is up fails here with bwrap's own message. A live jail that says nothing cannot be told
+ *  from a slow one, so `hung` (the runner's file deadline, as for MCP sessions) kills it and fails either wait. */
+async function longLivedJail(f, plan, script, { bwrap = JAIL_BWRAP, hung = AbortSignal.timeout(Math.floor(msToFileDeadline())) } = {}) {
+  const held = `echo ${JAIL_UP} >&2; read go || exit; ${script}`;
+  const child = spawn(bwrap, jailArgv(plan, ['/bin/sh', '-c', held]),
+    { cwd: f.worktree, stdio: ['pipe', 'ignore', 'pipe'], signal: hung, killSignal: 'SIGKILL' });
+  let stderr = '';
+  let closed = false;
+  child.stderr.setEncoding('utf8').on('data', (d) => { stderr += d; });
+  child.on('error', (e) => { stderr += e.message; }); // a failed spawn or an abort; 'close' still follows
+  child.stdin.on('error', () => {}); // the jail died before its release: the caller's asserts report it
+  const done = new Promise((res) => child.on('close', () => { closed = true; res(); }));
+  // A whole line: bwrap's own messages ("setting up uid map") must not count.
+  const up = () => stderr.split('\n').includes(JAIL_UP);
+  // fileDeadline tells the merge gate the file ran out of time, with the load as it did.
+  const inTime = () => {
+    if (!hung.aborted) return;
+    const fileDeadline = { load1: os.loadavg()[0], cpus: os.cpus().length };
+    throw Object.assign(new Error(`the jail hung until the test file deadline: ${stderr}`), { fileDeadline });
+  };
+  try {
+    await until(() => closed || up());
+    inTime();
+    assert.ok(up(), `the jail exited before its script ran: ${stderr}`);
+  } catch (e) {
+    child.kill('SIGKILL');
+    throw e;
+  }
+  return { child, release: async () => { child.stdin.end('go\n'); await done; inTime(); return stderr; } };
+}
+
+/** A stand-in bwrap, so the handshake is checked where the live tests skip. */
+function fakeBwrap(f, body) {
+  const p = join(f.root, 'fake-bwrap');
+  writeFileSync(p, `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+  return p;
+}
+
+test('a jail that closes before it is up fails the wait with its own message', async () => {
+  const f = fixture();
+  try {
+    const bwrap = fakeBwrap(f, 'echo "bwrap: setting up uid map: refused" >&2; exit 1');
+    await assert.rejects(longLivedJail(f, planFor(f).plan, 'true', { bwrap }), /before its script ran: bwrap: setting up uid map/);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a jail that never says it is up is killed at the deadline, and the wait fails', async () => {
+  const f = fixture();
+  try {
+    const hung = new AbortController();
+    const started = longLivedJail(f, planFor(f).plan, 'true', { bwrap: fakeBwrap(f, 'exec cat >/dev/null'), hung: hung.signal });
+    hung.abort();
+    await assert.rejects(started, /hung until the test file deadline/);
+  } finally { rmSync(f.root, { recursive: true, force: true }); }
+});
+
+test('a held jail runs its script only when released', async () => {
+  const f = fixture();
+  let jail;
+  try {
+    // Runs the command after "--" with no isolation.
+    const bwrap = fakeBwrap(f, 'while [ "$1" != -- ]; do shift; done; shift; exec "$@"');
+    const out = join(f.root, 'out');
+    jail = await longLivedJail(f, planFor(f).plan, `echo ran > ${out}`, { bwrap });
+    assert.equal(existsSync(out), false, 'held until the release');
+    await jail.release();
+    assert.equal(readFileSync(out, 'utf8'), 'ran\n');
+  } finally { jail?.child.kill(); rmSync(f.root, { recursive: true, force: true }); }
+});
+
 test('live: a jailed worker cannot move the base; its own branch commits, rebases and deletes; the merge outside still fast-forwards', { skip: liveJailSkip(JAILED, bwrapWorks) }, () => {
   for (const base of ['master', 'lime/local']) {
     const f = fixture(base, { packed: base === 'master' });
@@ -149,29 +226,24 @@ test('live: a jailed worker cannot move the base; its own branch commits, rebase
 });
 
 test('live: one long-lived jail still cannot move the base after the merge tool outside advances it', { skip: liveJailSkip(JAILED, bwrapWorks) }, async () => {
-  const { spawn } = require('node:child_process');
   for (const base of ['master', 'lime/local']) {
     const f = fixture(base);
+    let jail;
     try {
       const r = planFor(f);
       assert.equal(r.ok, true, r.error);
-      const flag = join(f.scratchRoot, ID, 'go');
       const out = join(f.scratchRoot, ID, 'out');
       const G = 'git -c user.name=t -c user.email=t@t';
-      const script = `while [ ! -e ${flag} ]; do sleep 0.1; done; ${G} update-ref refs/heads/${base} HEAD; echo $? > ${out}`;
-      const child = spawn(JAIL_BWRAP, jailArgv(r.plan, ['/bin/sh', '-c', script]), { cwd: f.worktree, stdio: 'ignore' });
-      const done = new Promise((res) => child.on('exit', res));
-      await new Promise((res) => setTimeout(res, 500));
+      jail = await longLivedJail(f, r.plan, `${G} update-ref refs/heads/${base} HEAD; echo $? > ${out}`);
       // The merge tool outside advances the base (git replaces the ref file by rename) while the jail runs.
       git(f.worktree, 'commit', '-q', '--allow-empty', '-m', 'work');
       git(f.main, 'checkout', '-q', base);
       assert.equal(git(f.main, 'merge', '-q', '--ff-only', 'grookey/fix').status, 0);
       const merged = git(f.main, 'rev-parse', `refs/heads/${base}`).stdout.trim();
-      writeFileSync(flag, '');
-      await done;
-      assert.notEqual(readFileSync(out, 'utf8').trim(), '0', 'update-ref inside the running jail must fail');
+      const stderr = await jail.release();
+      assert.notEqual(readFileSync(out, 'utf8').trim(), '0', `update-ref inside the running jail must fail\n${stderr}`);
       assert.equal(git(f.main, 'rev-parse', `refs/heads/${base}`).stdout.trim(), merged, 'the base stayed where the merge put it');
-    } finally { rmSync(f.root, { recursive: true, force: true }); }
+    } finally { jail?.child.kill(); rmSync(f.root, { recursive: true, force: true }); }
   }
 });
 
@@ -195,28 +267,47 @@ test('the pinned folder keeps a sentinel, so git pack-refs and branch -D outside
   }
 });
 
-test('live: a long-lived jail still cannot move the base after git pack-refs --all outside prunes the loose ref', { skip: liveJailSkip(JAILED, bwrapWorks) }, async () => {
-  const { spawn } = require('node:child_process');
+test('every ref folder the jail binds survives git pack-refs and branch -D outside, the branch grants included', () => {
   for (const base of ['master', 'lime/local']) {
     const f = fixture(base);
+    try {
+      // A card keeps its branch when it changes hands, so the worker also holds a prefix that is not its own (card 1465).
+      const inherited = join(f.scratchRoot, ID, 'inherited');
+      git(f.main, 'worktree', 'add', '-q', '-b', 'tepig/card', inherited, base);
+      const r = planFor(f);
+      assert.equal(r.ok, true, r.error);
+      const own = r.plan.baseRefOwn ?? [];
+      assert.equal(own.length, base === 'master' ? 2 : 0, 'fixture: a base in refs/heads grants the own and the inherited prefix');
+      const bound = [...r.plan.baseRefPins, ...r.plan.baseRefsReadOnly, ...own];
+      const gone = () => bound.filter((d) => !existsSync(d));
+      assert.equal(git(f.main, 'pack-refs', '--all').status, 0);
+      assert.deepEqual(gone(), [], 'removing a folder detaches the mounts on it');
+      for (const wt of [f.worktree, inherited]) assert.equal(git(f.main, 'worktree', 'remove', wt).status, 0);
+      assert.equal(git(f.main, 'branch', '-D', 'grookey/fix', 'tepig/card').status, 0);
+      assert.deepEqual(gone(), []);
+    } finally { rmSync(f.root, { recursive: true, force: true }); }
+  }
+});
+
+test('live: a long-lived jail still cannot move the base after git pack-refs --all outside prunes the loose ref', { skip: liveJailSkip(JAILED, bwrapWorks) }, async () => {
+  for (const base of ['master', 'lime/local']) {
+    const f = fixture(base);
+    let jail;
     try {
       const r = planFor(f);
       assert.equal(r.ok, true, r.error);
       const before = git(f.main, 'rev-parse', 'refs/heads/' + base).stdout.trim();
-      const flag = join(f.scratchRoot, ID, 'go');
       const out = join(f.scratchRoot, ID, 'out');
       const G = 'git -c user.name=t -c user.email=t@t';
-      const script = `while [ ! -e ${flag} ]; do sleep 0.1; done; ${G} commit -q --allow-empty -m w; ${G} update-ref refs/heads/${base} HEAD; echo $? > ${out}`;
-      const child = spawn(JAIL_BWRAP, jailArgv(r.plan, ['/bin/sh', '-c', script]), { cwd: f.worktree, stdio: 'ignore' });
-      const done = new Promise((res) => child.on('exit', res));
-      await new Promise((res) => setTimeout(res, 500));
+      jail = await longLivedJail(f, r.plan, `${G} commit -q --allow-empty -m w; own=$?; ${G} update-ref refs/heads/${base} HEAD; echo $own $? > ${out}`);
       assert.equal(git(f.main, 'pack-refs', '--all').status, 0);
       assert.equal(existsSync(refFile(f)), false, 'the loose base is gone outside');
-      writeFileSync(flag, '');
-      await done;
-      assert.notEqual(readFileSync(out, 'utf8').trim(), '0', 'update-ref inside the running jail must fail');
+      const stderr = await jail.release();
+      const [commit, updateRef] = readFileSync(out, 'utf8').trim().split(' ');
+      assert.equal(commit, '0', `the running jail can still commit to its own branch\n${stderr}`);
+      assert.notEqual(updateRef, '0', 'update-ref inside the running jail must fail');
       assert.equal(git(f.main, 'rev-parse', 'refs/heads/' + base).stdout.trim(), before, 'the base did not move');
-    } finally { rmSync(f.root, { recursive: true, force: true }); }
+    } finally { jail?.child.kill(); rmSync(f.root, { recursive: true, force: true }); }
   }
 });
 

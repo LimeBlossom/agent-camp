@@ -104,7 +104,7 @@ async function askedFloor(t, r, answer) {
   return floor(t, { name: 'HoverboardHostile', repo: r.repo, base: 'main' }, {
     branch: WORK,
     humanQA: [{ q: '![shot](' + image + ') Which take ships?', answers: ['Take A', 'Take B'], approves: ['Take A'], a: answer, answeredAt: '2026-12-12T00:00:00Z' }],
-    visualVerdict: { verdict: 'PASS', by: 'snivy', head: r.head, imagePath: image, imageSha256, at: '2026-12-12T00:00:00Z', question: 'ok?' }
+    visualVerdict: { verdict: 'PASS', by: 'snivy', head: r.head, imagePath: image, imageSha256, at: '2026-12-12T00:00:00Z', question: 'ok?', depicts: 'none: layout still' }
   });
 }
 

@@ -6,6 +6,7 @@ import { type EscalationTarget } from '../shared/modelTiers';
 import { type DifficultyRaised } from './claudeConfigFence';
 import { headOnBranch } from './approvedMerge';
 import { type WorkerNeedsLookup } from '../shared/poolCard';
+import { type HeldPieceRecord } from '../shared/heldPiece';
 
 /** One policy for appending a line to a card's notes: text joins with a newline, a list keeps its entries and gains the line,
  *  empty becomes the line. Any other shape returns undefined: the caller leaves the notes alone rather than overwrite them. */
@@ -14,6 +15,23 @@ export function joinNote(prior: unknown, line: string): string | string[] | unde
   if (typeof prior === 'string') return `${prior}\n${line}`;
   if (Array.isArray(prior) && prior.every((e) => typeof e === 'string')) return [...(prior as string[]), line];
   return undefined;
+}
+
+/** A done report or worker note that declares a review still pending ("Snivy gate requested", "awaiting Lime"). */
+export const PENDING_GATE_RE =
+  /(?:snivy|taste)\s+(?:gate|review)\s+(?:is\s+)?(?:requested|pending|open|awaiting)|(?:gate|review)\s+(?:is\s+)?(?:requested|pending)\b|awaiting\s+(?:lime|snivy)\b|lime\s+(?:review\s+)?ask\s+(?:after|pending|next)|pending\s+(?:lime|snivy)\b/i;
+
+/** A worker's own declaration of a pending gate, typed when its note is written so merge time never reads note prose:
+ *  notes also hold harness, reviewer and Boss lines that quote these phrases. It lasts until the next send-back. */
+export interface PendingGate { at: string; by: string; note: string; round: string }
+
+export function gateRound(card: Record<string, unknown>): string {
+  const design = card.designReview as { round?: number } | undefined;
+  return `${typeof card.sendBacks === 'number' ? card.sendBacks : 0}:${design?.round ?? 0}`;
+}
+
+export function hasPendingGate(card: Record<string, unknown>): boolean {
+  return (card.pendingGate as PendingGate | undefined)?.round === gateRound(card);
 }
 
 export const TASK_ACTS = ['task-patch', 'task-create'] as const;
@@ -33,17 +51,18 @@ export type Raw = Record<string, unknown>;
 
 /** Fields a worker may send for a card assigned to it. */
 const WORKER_FIELD_NAMES = ['id', 'status', 'notesAppend', 'result', 'nickname', 'brief', 'briefAppend', 'testsReady', 'stepDone', 'escalate', 'tokens', 'coverage', 'waitingOn', 'symptomCheck', 'cannotReproduce'] as const;
-export const WORKER_PATCH = new Set<string>(WORKER_FIELD_NAMES);
+// keepPriorResult is finish_card's, not patch_my_card's: the harness moves the replaced result to the notes (withAppends).
+export const WORKER_PATCH = new Set<string>([...WORKER_FIELD_NAMES, 'keepPriorResult']);
 /** The video gate and review verdicts are the Boss's alone: a worker that could store them would pass its own close gate or judge findings on its own card. */
 const VIDEO_FIELDS = ['videoEvidence', 'noVideoReason'] as const;
 /** The Boss may also re-plan a card. */
-const REPLAN_FIELDS = ['title', 'description', 'bugFix', 'assignee', 'assignment', 'preferredAssignee', 'priority', 'project', 'dependsOn', 'notes', 'humanQAAppend', 'resultsAppend', 'difficulty', 'deadline', 'difficultyReason', 'effort', 'effortReason', 'engine', 'engineQuote', 'backlogQuote', 'kind', 'kindReason', 'needs', 'backloggedAt', 'fence', 'netAllow', 'approveAction', 'reviewPassed', 'approvalRequired', 'merge', 'steps', 'tests', 'lane', 'related', 'supersededBy', 'reviewVerdicts', 'mergesAppend', 'dirtyWorktreeResolution', 'designRows', 'writingLoadAccept', 'captureGrant'] as const;
+const REPLAN_FIELDS = ['title', 'description', 'bugFix', 'assignee', 'assignment', 'preferredAssignee', 'priority', 'project', 'dependsOn', 'notes', 'humanQAAppend', 'resultsAppend', 'difficulty', 'deadline', 'difficultyReason', 'effort', 'effortReason', 'engine', 'engineQuote', 'backlogQuote', 'kind', 'kindReason', 'needs', 'backloggedAt', 'fence', 'netAllow', 'approveAction', 'reviewPassed', 'approvalRequired', 'merge', 'steps', 'tests', 'lane', 'related', 'supersededBy', 'reviewVerdicts', 'mergesAppend', 'dirtyWorktreeResolution', 'designRows', 'writingLoadAccept', 'captureGrant', 'triageResolved', 'owedQuestionSettled', 'owedQuestionSettled', 'waitUntil', 'blocksMergesOf', 'withdrawAsk'] as const;
 /** Typed so the patch_card schema fails to compile while it lacks one of these. */
 export type BossPatchField = typeof WORKER_FIELD_NAMES[number] | typeof VIDEO_FIELDS[number] | typeof REPLAN_FIELDS[number];
 export const BOSS_PATCH = new Set<string>([...WORKER_FIELD_NAMES, ...VIDEO_FIELDS, ...REPLAN_FIELDS]);
 /** Every field a task-patch may carry (the Boss's set); the patch_card tool checks arguments against this. */
 export const BOSS_PATCH_FIELDS: readonly string[] = [...BOSS_PATCH];
-export const BOSS_CREATE = new Set([...BOSS_PATCH].filter((f) => f !== 'notesAppend' && f !== 'briefAppend' && f !== 'resultsAppend' && f !== 'mergesAppend' && f !== 'approveAction' && f !== 'reviewPassed' && f !== 'testsReady' && f !== 'stepDone' && f !== 'merge' && f !== 'waitingOn').concat('origin', 'harm', 'harmEvidence'));
+export const BOSS_CREATE = new Set([...BOSS_PATCH].filter((f) => f !== 'notesAppend' && f !== 'briefAppend' && f !== 'resultsAppend' && f !== 'mergesAppend' && f !== 'approveAction' && f !== 'reviewPassed' && f !== 'testsReady' && f !== 'stepDone' && f !== 'merge' && f !== 'waitingOn' && f !== 'owedQuestionSettled' && f !== 'withdrawAsk').concat('origin', 'harm', 'harmEvidence'));
 
 export type TaskPlan =
   | { ok: true; kind: 'patch'; id: string; patch: Raw; fields: string[]; difficultyRaised?: DifficultyRaised; thenIgnored?: { sent: string; kept: TestsThen }; parkReleased?: { until: string } }
@@ -94,6 +113,8 @@ export interface TaskMessageInput {
   /** The current state of a recorded suite decline's branch. A done at the declined head is refused; an unreadable
    *  head refuses it too (fails closed); a branch that is gone (merged and deleted) no longer holds the decline. */
   branchHead?: (decline: { repo: string; branch: string; head: string }) => BranchHeadRead;
+  /** The done held on this card (held-dones.json): its worker may send the missing piece on an unassigned card. */
+  heldDoneOn?: (cardId: string) => HeldPieceRecord | undefined;
   /** True when the sender has a Unity request queued or running for this card. */
   unityInFlight?: (agentId: string, cardId: string) => boolean;
   /** The live holder of the card's dirty prior worktree, when one is recorded: a discard is refused while it runs. */

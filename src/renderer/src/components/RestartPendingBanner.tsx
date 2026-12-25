@@ -2,7 +2,7 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { PixelButton } from './PixelButton';
 import type { CampWrapUp, RestartPendingState } from '../../../preload';
 import { wrapUpBanner } from '../../../shared/campWrapUp';
-import { restartPendingStatus } from '../../../shared/restartPendingStatus';
+import { restartHoldText, restartPendingStatus } from '../../../shared/restartPendingStatus';
 
 function useRestartPending(): RestartPendingState | null {
   const [state, setState] = useState<RestartPendingState | null>(null);
@@ -66,7 +66,7 @@ export function RestartPendingBanner() {
   const shutdown = state.kind === 'shutdown';
   const status = restartPendingStatus(state);
   const pendingFrame = (
-    <BannerFrame title={shutdown ? 'Shutdown pending' : 'Restart pending'} text={`New work is held. ${status}${error ? ` ${error}` : ''}`}>
+    <BannerFrame title={shutdown ? 'Shutdown pending' : 'Restart pending'} text={`${restartHoldText(state.phase)} ${status}${error ? ` ${error}` : ''}`}>
       {!state.firedAt && (
         <PixelButton variant="secondary" size="sm" onClick={() => {
           void window.cth.setRestartPending(false).then((r) => setError(r.ok ? null : r.error ?? 'Cancel failed.'));
@@ -154,5 +154,5 @@ export function ShutdownWhenIdleButton() {
   );
 }
 
-const SHUTDOWN_CONFIRM = 'Shut Camp down once no agent is working? New work is held until then, and Camp quits instead of restarting.';
+const SHUTDOWN_CONFIRM = 'Shut Camp down once no agent is working? A running merge test ends first, then new work is held. Camp quits instead of restarting.';
 const SHUTDOWN_NOW_CONFIRM = 'Shut Camp down now? Agents wrap up their step, then Camp quits. Nothing restarts.';

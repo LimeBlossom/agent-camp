@@ -3,6 +3,7 @@
 // boot, work and teardown so heavily that a per-session wall clock failed sessions whose replies had arrived.
 // Exit is asserted only where the caller asks for it (awaitExit).
 const { spawn } = require('node:child_process');
+const os = require('node:os');
 const path = require('node:path');
 
 // What the runner leaves before node kills the whole test file, so a hang is still reported.
@@ -38,13 +39,17 @@ function runMcpSession(bin, args, env, requests, { cwd = path.dirname(args[0]), 
       clearTimeout(timer);
       finish(value);
     };
-    const fail = (why) => {
+    const fail = (why, mark) => {
       child.kill('SIGKILL');
       const ids = missing();
       const what = ids.length ? `no reply to id ${ids.join(', ')}` : 'did not exit';
-      settle(reject, new Error(`MCP server ${why}: ${what}\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+      settle(reject, Object.assign(new Error(`MCP server ${why}: ${what}\nstdout:\n${stdout}\nstderr:\n${stderr}`), mark));
     };
-    const timer = setTimeout(() => fail('hung until the test file deadline'), msToFileDeadline());
+    // fileDeadline tells the merge gate (campMergeSuite.ts REPORTER) the file ran out of time, with the load as it did.
+    const timer = setTimeout(
+      () => fail('hung until the test file deadline', { fileDeadline: { load1: os.loadavg()[0], cpus: os.cpus().length } }),
+      msToFileDeadline()
+    );
     // A server that left early breaks the pipe; 'close' reports it with the unanswered ids.
     child.stdin.on('error', () => {});
     child.stdout.setEncoding('utf8');
@@ -77,4 +82,4 @@ function runMcpSession(bin, args, env, requests, { cwd = path.dirname(args[0]), 
   });
 }
 
-module.exports = { runMcpSession };
+module.exports = { runMcpSession, msToFileDeadline };

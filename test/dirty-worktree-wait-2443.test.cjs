@@ -14,6 +14,9 @@
  *     is clean or whose branch head moved, and leaves a still-dirty one. A refusal repeated for the same worktree
  *     mails once.
  *   - A start that succeeds clears dirtyWorktreeResolution and dirtyWorktreeWait. keep/discard behave as before.
+ *   - The wait never holds the holder itself: assigned to it, the card is not blocked, wakes it, and it starts in its
+ *     own worktree with the uncommitted files in place, whoever's name the branch carries. Commits on the card's
+ *     other branches that this leaves behind are logged and named in the worker's start text.
  */
 
 require('../test-support/fixture-identity.cjs');
@@ -33,8 +36,9 @@ process.env.MD_HIVE_SCRATCH_ROOT = scratchRoot;
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { planTaskMessage, BOSS_PATCH_FIELDS } = loadTs('src/main/taskPatch.ts');
 const { computeWaitingOn, isCardBlocked, waitLabel } = loadTs('src/shared/waitingOn.ts');
-const { ownedStartCards } = loadTs('src/shared/dormantWake.ts');
+const { dormantWakeReason, ownedStartCards } = loadTs('src/shared/dormantWake.ts');
 const { CAMP_MCP_TOOLS } = loadTs('src/main/campTools.ts');
+const { priorAssigneeLine } = loadTs('src/main/cardClone.ts');
 
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 const plan = (body, o = {}) => planTaskMessage({ act: 'task-patch', body, sender: 'god', isBoss: true, tasks: [{ id: 'c', title: 'C', status: 'doing', assignee: 'w', dependsOn: [] }], now: '2026-12-08T21:00:00Z', ...o });
@@ -187,6 +191,177 @@ test('discard removes the worktree, then the start clears the field', async (t) 
   assert.ok(ctx.cwd);
   assert.equal(fs.existsSync(f.wt), false, 'discard removes the worktree');
   assert.equal(cardOf(f.hive, f.id).dirtyWorktreeResolution, undefined);
+});
+
+const dirtyCard = (over, wait) => ({ id: 'card-s', title: 'T', status: 'todo', project: 'TestProj', dependsOn: [], ...over, dirtyWorktreeWait: { holder: 'a1', path: '/wt/s', branch: 'bulbasaur/card-s', count: 1, deadHolder: false, since: '2026-12-22T11:18:48Z', ...wait } });
+
+for (const deadHolder of [false, true]) {
+  test(`a dirty worktree does not block the card assigned to its holder, and wakes it (deadHolder ${deadHolder})`, () => {
+    const card = dirtyCard({ assignee: 'a1' }, { deadHolder });
+    assert.equal(waitOf(card), undefined);
+    assert.equal(isCardBlocked(card, [card]), false);
+    assert.deepEqual(dormantWakeReason('a1', [card], []), { taskIds: ['card-s'], messageIds: [] });
+  });
+}
+
+test('a dirty worktree still blocks a card assigned to another worker, and an unassigned pool card', () => {
+  const other = dirtyCard({ assignee: 'a2' });
+  assert.equal(isCardBlocked(other, [other]), true);
+  assert.equal(dormantWakeReason('a2', [other], []), null);
+  const pool = dirtyCard({ assignment: 'pool' });
+  assert.equal(isCardBlocked(pool, [pool]), true);
+  const nameless = dirtyCard({ assignee: '' }, { holder: '' });
+  assert.equal(isCardBlocked(nameless, [nameless]), true, 'an empty holder is nobody, not the empty assignee');
+});
+
+/** Card `id` assigned to `agentId` (named Alpha), carrying a recorded wait on that agent's own worktree, named as the card's folder. */
+async function holderFixture(t, agentId, id) {
+  const fx = fixture(t);
+  const hive = new HiveManager(() => fx.home);
+  await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: fx.home });
+  await hive.ensureAgent({ id: agentId, name: 'Alpha', provider: 'claude', cwd: path.join(fx.home, agentId) });
+  const wt = path.join(scratchRoot, agentId, `repo-${id}`);
+  const branch = `bulbasaur/${id}`;
+  git(fx.repo, 'worktree', 'add', '-b', branch, wt, 'main');
+  const writeCard = () => fs.writeFileSync(path.join(fx.hiveRoot, 'tasks.json'), JSON.stringify({ tasks: [
+    dirtyCard({ id, assignee: agentId }, { holder: agentId, path: wt, branch, head: git(wt, 'rev-parse', 'HEAD'), deadHolder: true })
+  ] }));
+  return { ...fx, hive, wt, branch, writeCard, start: () => hive.workerContext(hive.registry().agents[agentId], fx.hiveRoot, false) };
+}
+const assertStartedOnItsFiles = (f, id, ctx) => {
+  assert.equal(ctx.cwd, fs.realpathSync(f.wt));
+  assert.equal(fs.readFileSync(path.join(f.wt, 'wip.txt'), 'utf8'), 'uncommitted\n');
+  assert.match(git(f.wt, 'status', '--porcelain'), /\?\? wip\.txt/, 'still uncommitted, not parked in a commit');
+  assert.equal(cardOf(f.hive, id).dirtyWorktreeWait, undefined, 'the start clears the wait');
+};
+
+test('the holder starts on a commitless branch carrying another worker\'s name with its uncommitted files in place', async (t) => {
+  const f = await holderFixture(t, 'h1', 'card-n');
+  fs.writeFileSync(path.join(f.wt, 'wip.txt'), 'uncommitted\n');
+  f.writeCard();
+  assertStartedOnItsFiles(f, 'card-n', await f.start());
+  assert.equal(git(f.wt, 'rev-parse', '--abbrev-ref', 'HEAD'), f.branch);
+});
+
+test('the holder stays on the branch with its uncommitted files when another branch of the card has commits', async (t) => {
+  const f = await holderFixture(t, 'h2', 'card-m');
+  const tmp = path.join(f.home, 'tmp-wt');
+  git(f.repo, 'worktree', 'add', '-b', 'beta/card-m', tmp, 'main');
+  fs.writeFileSync(path.join(tmp, 'beta.txt'), 'beta\n');
+  git(tmp, 'add', 'beta.txt');
+  git(tmp, 'commit', '-m', 'beta work');
+  git(f.repo, 'worktree', 'remove', tmp);
+  fs.writeFileSync(path.join(f.wt, 'wip.txt'), 'uncommitted\n');
+  f.writeCard();
+  const logged = [];
+  const appendLog = f.hive.appendLog.bind(f.hive);
+  f.hive.appendLog = (event) => { logged.push(event); appendLog(event); };
+  const ctx = await f.start();
+  assertStartedOnItsFiles(f, 'card-m', ctx);
+  assert.equal(git(f.wt, 'rev-parse', '--abbrev-ref', 'HEAD'), f.branch);
+  assert.deepEqual(ctx.otherBranches, ['beta/card-m'], 'the commits its branch lacks are reported');
+  const row = logged.find((e) => e.kind === 'card-clone-other-branches');
+  assert.deepEqual([row?.card, row?.branch, row?.others], ['card-m', f.branch, ['beta/card-m']]);
+  const { seat } = f.hive.workerPack(f.hive.registry().agents.h2, f.hive.agentDir('h2'), f.hiveRoot, {}, 'TOOLS', ctx, true);
+  assert.match(seat, /OTHER BRANCHES OF THIS CARD: beta\/card-m /);
+  const prep = await f.hive.prepareResidentCard('h2');
+  assert.match(prep.branchNote ?? '', /beta\/card-m/, 'a resident worker is told too');
+});
+
+test('a prior assignee whose commits are not on the holder\'s branch is not said to be on it', async (t) => {
+  const f = await holderFixture(t, 'h5', 'card-p');
+  const theirs = path.join(scratchRoot, 'beta-p', 'repo');
+  git(f.repo, 'worktree', 'add', '-b', 'beta/card-p', theirs, 'main');
+  fs.writeFileSync(path.join(theirs, 'beta.txt'), 'beta\n');
+  git(theirs, 'add', 'beta.txt');
+  git(theirs, 'commit', '-m', 'beta work');
+  fs.writeFileSync(path.join(f.wt, 'wip.txt'), 'uncommitted\n');
+  f.writeCard();
+  const apart = await f.start();
+  assertStartedOnItsFiles(f, 'card-p', apart);
+  assert.deepEqual(apart.prior, { holder: 'beta-p', branch: 'beta/card-p', apart: true });
+  assert.match(priorAssigneeLine(apart.prior), /not merged into yours/);
+  assert.doesNotMatch(priorAssigneeLine(apart.prior), /are on your branch/);
+
+  git(f.wt, 'merge', '--ff-only', 'beta/card-p');
+  const merged = await f.start();
+  assert.deepEqual(merged.prior, { holder: 'beta-p', branch: 'beta/card-p' });
+  assert.match(priorAssigneeLine(merged.prior), /are on your branch/);
+  assert.equal(merged.otherBranches, undefined, 'nothing is missing once the branch has the commits');
+});
+
+test('the holder on a detached HEAD at the card branch\'s tip is attached with its uncommitted files in place', async (t) => {
+  const f = await holderFixture(t, 'h3', 'card-t');
+  fs.writeFileSync(path.join(f.wt, 'done.txt'), 'done\n');
+  git(f.wt, 'add', 'done.txt');
+  git(f.wt, 'commit', '-m', 'work');
+  git(f.wt, 'switch', '--detach');
+  fs.writeFileSync(path.join(f.wt, 'wip.txt'), 'uncommitted\n');
+  f.writeCard();
+  assertStartedOnItsFiles(f, 'card-t', await f.start());
+  assert.equal(git(f.wt, 'rev-parse', '--abbrev-ref', 'HEAD'), f.branch);
+});
+
+test('a holder refused over another worker\'s dirty worktree gets a wait on that worker, so it is not woken in a loop', async (t) => {
+  // The claimant's own folder holds no work (clean, on a commitless branch), so it does not excuse the other holder.
+  const f = await holderFixture(t, 'h4', 'card-r');
+  const theirs = path.join(scratchRoot, 'dead-r', 'repo');
+  git(f.repo, 'worktree', 'add', '-b', 'dead-r/card-r', theirs, 'main');
+  fs.writeFileSync(path.join(theirs, 'junk.txt'), 'leftover\n');
+  f.writeCard();
+  await assert.rejects(f.start, /uncommitted files/);
+  const card = cardOf(f.hive, 'card-r');
+  assert.equal(waitOf(card)?.holder, 'dead-r');
+  assert.equal(dormantWakeReason('h4', [card], []), null);
+  assert.ok(fs.existsSync(path.join(theirs, 'junk.txt')));
+});
+
+test('the holder stays on a commitless later round of the card (-c2) that its worktree holds with uncommitted files', async (t) => {
+  const f = await holderFixture(t, 'h6', 'card-q');
+  git(f.wt, 'switch', '-q', '-c', 'alpha/card-q-c2');
+  fs.writeFileSync(path.join(f.wt, 'wip.txt'), 'uncommitted\n');
+  f.writeCard();
+  const file = path.join(f.hiveRoot, 'tasks.json');
+  const ledger = JSON.parse(fs.readFileSync(file, 'utf8'));
+  ledger.tasks[0].brief = 'Continue on alpha/card-q-c2.';
+  fs.writeFileSync(file, JSON.stringify(ledger));
+  assertStartedOnItsFiles(f, 'card-q', await f.start());
+  assert.equal(git(f.wt, 'rev-parse', '--abbrev-ref', 'HEAD'), 'alpha/card-q-c2');
+});
+
+for (const [agent, card, brief] of [['h7', 'card-r', 'Continue on bulbasaur/card-r-c2.'], ['h8', 'card-u', '']]) {
+  test(`the holder stays on a later round of the card under another worker's name (${brief ? 'named in the brief' : 'not named'})`, async (t) => {
+    const f = await holderFixture(t, agent, card);
+    git(f.wt, 'switch', '-q', '-c', `bulbasaur/${card}-c2`);
+    fs.writeFileSync(path.join(f.wt, 'wip.txt'), 'uncommitted\n');
+    f.writeCard();
+    const file = path.join(f.hiveRoot, 'tasks.json');
+    const ledger = JSON.parse(fs.readFileSync(file, 'utf8'));
+    ledger.tasks[0].brief = brief;
+    fs.writeFileSync(file, JSON.stringify(ledger));
+    assertStartedOnItsFiles(f, card, await f.start());
+    assert.equal(git(f.wt, 'rev-parse', '--abbrev-ref', 'HEAD'), `bulbasaur/${card}-c2`);
+  });
+}
+
+test('the branch the holder has dirty beats a testsReady branch that is ahead of it', async (t) => {
+  const f = await holderFixture(t, 'h9', 'card-y');
+  const tmp = path.join(f.home, 'tmp-wt');
+  git(f.repo, 'worktree', 'add', '-b', 'beta/card-y', tmp, 'main');
+  fs.writeFileSync(path.join(tmp, 'beta.txt'), 'beta\n');
+  git(tmp, 'add', 'beta.txt');
+  git(tmp, 'commit', '-m', 'beta tests');
+  git(f.repo, 'worktree', 'remove', tmp);
+  fs.writeFileSync(path.join(f.wt, 'wip.txt'), 'uncommitted\n');
+  f.writeCard();
+  const file = path.join(f.hiveRoot, 'tasks.json');
+  const ledger = JSON.parse(fs.readFileSync(file, 'utf8'));
+  ledger.tasks[0].testsReady = { branch: 'beta/card-y' };
+  fs.writeFileSync(file, JSON.stringify(ledger));
+  const ctx = await f.start();
+  assertStartedOnItsFiles(f, 'card-y', ctx);
+  assert.equal(git(f.wt, 'rev-parse', '--abbrev-ref', 'HEAD'), f.branch);
+  assert.deepEqual(ctx.otherBranches, ['beta/card-y'], 'the tests commits are reported');
 });
 
 test('runPoolPass lifts dirty-worktree waits before it plans a claim', () => {

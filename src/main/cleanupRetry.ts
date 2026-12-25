@@ -14,7 +14,7 @@ export const CLEANUP_RETRY_GIVE_UP_MS = 7 * 24 * 3_600_000;
 
 export interface PendingCleanup {
   id: string | null; repo: string; worktree: string; branch: string; target: string; head: string; workerId: string;
-  picked?: boolean; firstAt: number;
+  picked?: boolean; source?: string; firstAt: number;
 }
 
 export interface CleanupRetryOutcome { entry: PendingCleanup; result: CleanupResult | null; gaveUp: boolean }

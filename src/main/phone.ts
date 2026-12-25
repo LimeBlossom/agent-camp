@@ -26,7 +26,7 @@ import { openForRead, readFileBinary, safeResolve } from './fs';
 import { extensionOf, isImagePath } from '../shared/imageTypes';
 import { humanAnswerBody } from '../shared/dormantWake';
 import { PHONE_PAGE, brandPhonePage } from './phonePage';
-import { restartPendingStatus } from '../shared/restartPendingStatus';
+import { restartHoldText, restartPendingStatus } from '../shared/restartPendingStatus';
 import type { MergeProgressSnapshot } from '../shared/mergeProgress';
 import type { RestartPendingKind, RestartPendingState } from './restartPending';
 import { brandTitle } from './themePacks';
@@ -34,6 +34,7 @@ import { DEFAULT_TASKS_VIEW, POOL_ASSIGNEE, loadTasksView, viewTasks, waitingOn,
 import { priorityError, priorityLevel, readPriority, type TaskPriority } from '../shared/taskPriority';
 import { shownDifficulty } from '../shared/difficulty';
 import { hasMergeAction } from '../shared/mergeAsk';
+import { askReplyRow, type AskReplyRow } from '../shared/askDrafts';
 import { backlogMailBody, backlogPatch, buildBacklogCard, dependentsTree, isBacklogged, unbacklogMailBody, unbacklogPatch } from '../shared/backlog';
 import type { PhoneEngineLimit } from '../shared/engineLimits';
 import { readableTranscript, type PhoneSessionTranscript } from './phoneTranscript';
@@ -129,6 +130,8 @@ export interface PhoneDeps {
   godId?: () => string;
   /** Routes an answer already saved on the card (HiveManager.routeHumanAnswer). Unset: the Boss is mailed. */
   routeAnswer?: (taskId: string, q: string, a: string) => void;
+  /** Writes the log.jsonl row of a reply's attempt and outcome: card id and length, never the text. */
+  logAskReply?: (row: AskReplyRow) => void;
   enqueue: (agentId: string, text: string) => boolean | Promise<boolean>;
   /** Writes a backend API key into the encrypted store (backendKeys.setBackendKey). Unset: secret asks cannot be saved. */
   saveBackendKey?: (backend: string, key: string) => { ok: boolean; error?: string };
@@ -178,7 +181,7 @@ function restartPendingView(state: RestartPendingState | null) {
   if (!state) return null;
   return {
     kind: state.kind ?? 'restart', by: state.by, since: state.since, firedAt: state.firedAt ?? null,
-    status: restartPendingStatus(state)
+    hold: restartHoldText(state.phase), status: restartPendingStatus(state)
   };
 }
 
@@ -579,16 +582,42 @@ async function answer(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean; er
   const open = task && openQuestion(task);
   // Re-located by text, as the card does, so an answer never lands on a question
   // the orchestrator swapped in since the phone last polled.
-  if (!task || !open || open.q !== b.q) return { ok: false, error: 'question changed; refresh' };
+  const asked = (task?.humanQA ?? []).filter((e) => e?.q === b.q);
+  // A key posted as a reply gets no log row, its length included.
+  const secret = asked.some((e) => e.secret !== undefined);
+  const cardId = b.taskId;
+  const log = (stage: AskReplyRow['stage'], reason?: AskReplyRow['reason']): void => {
+    if (secret) return;
+    try { deps.logAskReply?.(askReplyRow(stage, cardId, text, 'phone', reason)); } catch { /* a log row never fails a reply */ }
+  };
+  log('sent');
+  if (!task || !open || open.q !== b.q) {
+    // A retry of a reply that did land, whose confirmation the phone never got. Only the latest asking in these
+    // words can be the one on the phone's screen: an older one's answer says nothing about this reply.
+    if (!secret && asked[asked.length - 1]?.a === text) { log('recorded'); return { ok: true }; }
+    log('failed', 'ask-closed');
+    return { ok: false, error: 'question changed; refresh' };
+  }
   // Only a page older than the secret field posts a secret ask here; tell it to reload.
   if (open.secret !== undefined) return { ok: false, error: 'Camp updated: reload this page to answer', reload: true };
   // A question is not an answer (card 656): the ask stays open and the router mails it to the Boss.
-  if (!isQuestionAnswer(open, text)) {
-    const qa = answerOpenAsks(task.humanQA ?? [], open, { a: text, answeredAt: new Date().toISOString() }, true);
-    if (!deps.patchTask(task.id, { humanQA: qa })) return { ok: false, error: 'task changed; refresh' };
+  let saved = false;
+  try {
+    if (!isQuestionAnswer(open, text)) {
+      const qa = answerOpenAsks(task.humanQA ?? [], open, { a: text, answeredAt: new Date().toISOString() }, true);
+      if (!deps.patchTask(task.id, { humanQA: qa })) { log('failed', 'not-saved'); return { ok: false, error: 'task changed; refresh' }; }
+      saved = true;
+    }
+    if (deps.routeAnswer) deps.routeAnswer(task.id, open.q, text);
+    else deps.sendToGod(`HUMAN ANSWER on task "${task.title ?? task.id}"`, humanAnswerBody(task, open.q, text));
+  } catch (e) {
+    if (!saved) { log('failed', 'error'); throw e; }
+    // Recorded is recorded: asking for a resend would only be refused as already answered.
+    console.error(`[ask-reply] ${cardId}: recorded, not routed`, e);
+    log('failed', 'not-routed');
+    return { ok: true };
   }
-  if (deps.routeAnswer) deps.routeAnswer(task.id, open.q, text);
-  else deps.sendToGod(`HUMAN ANSWER on task "${task.title ?? task.id}"`, humanAnswerBody(task, open.q, text));
+  log('recorded');
   return { ok: true };
 }
 

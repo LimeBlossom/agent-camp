@@ -9,6 +9,7 @@
 import { cleanModelList, entryLabel, parseModelEntry, sameEntry, type AgentModelEntry } from './modelEntry';
 import { modelStrength } from './modelStrength';
 import type { Difficulty } from './difficulty';
+import { agyOn, isSonnetOrBelow, sonnetRefusal, WRITING_ENTRY, type NoSonnetWork } from './noSonnet';
 import { currentStep, type CurrentStep, type StepsCard } from './cardSteps';
 import { applyReservations, isReservationActive, reservationCovers, type Reservation } from './reservations';
 import { isArtWorkKind, type WorkKind } from './workKind';
@@ -31,6 +32,9 @@ export function emptyTiers(): ModelTiers {
 
 const rank = (t: Tier): number => TIERS.indexOf(t);
 const asAgentTier = (t: Tier): AgentTier => (t === 'top' ? 'strong' : t);
+
+/** Process claim (test/process-claims.test.cjs): where an escalated card's next session starts (escalationTarget). */
+export const ONE_TIER_UP_CLAIM = 'one tier above the model that failed (capped at top)';
 
 /** Why a card's next fresh session starts higher, and on which tier. */
 export interface Escalation {
@@ -190,6 +194,8 @@ export interface WalkEntry {
   preferred?: boolean;
   /** The art fallback: its own group, tried only when every entry before it is full. */
   fallback?: boolean;
+  /** The writing model: its own group, so the balancer cannot trade it for a tier entry with more room. */
+  writingModel?: boolean;
 }
 
 export interface AgentWalk {
@@ -212,6 +218,10 @@ export interface AgentWalk {
   reservedAway: Reservation[];
   /** Set when reservations left nothing to run. */
   blocked?: string;
+  /** The model this writing walk starts on; absent while agy is off. */
+  writingEntry?: AgentModelEntry;
+  /** Set on game design and writing: no Sonnet entry, and nothing at or below Sonnet's tier. */
+  noSonnet?: NoSonnetWork;
   /** The kind has runnable reserved engines: the walk holds only those, and a full one waits (no Claude or other fallback). */
   reservedOnly?: boolean;
   /** Set when nothing on the walk could run the Boss and further tiers were added; a worker's walk already covers every tier. */
@@ -230,6 +240,8 @@ export interface WalkInput {
   nowMs: number;
   reservations?: readonly Reservation[];
   kind?: WorkKind;
+  /** noSonnetWork of the step, its project and the agent's role. Required, so no caller can leave it out. */
+  noSonnet: NoSonnetWork | undefined;
   /** Why this agent cannot run an entry, or null when it can. */
   exclusion?: (e: AgentModelEntry) => string | null;
   /** Art kinds run on this provider, and it runs art kinds only (config artProvider, Lime 2026-12-11). */
@@ -251,8 +263,28 @@ export function kindMayUseClaude(kind: WorkKind | undefined): boolean {
 }
 
 /** Whether a Claude fallback may be added after this walk: not for image-making, and not when the kind's reserved engines are all it may use. */
-export function walkMayFallToClaude(walk: Pick<AgentWalk, 'kind' | 'reservedOnly'> | null | undefined): boolean {
-  return kindMayUseClaude(walk?.kind) && !walk?.reservedOnly;
+export function walkMayFallToClaude(walk: Pick<AgentWalk, 'kind' | 'reservedOnly' | 'noSonnet'> | null | undefined): boolean {
+  // A no-Sonnet walk already holds every Claude entry it may use.
+  return kindMayUseClaude(walk?.kind) && !walk?.reservedOnly && !walk?.noSonnet;
+}
+
+/** The lowest tier no-Sonnet work may run on: the one above Sonnet's, and never below strong. */
+export function noSonnetFloor(tiers: ModelTiers): Tier {
+  const sonnet = TIERS.findIndex((t) => (tiers[t] ?? []).some((e) => isSonnetOrBelow(e)));
+  const at = sonnet < 0 ? rank('medium') : Math.min(sonnet, rank('medium'));
+  return TIERS[Math.max(0, at - 1)];
+}
+
+/** What a launch that resolved to Sonnet runs instead: the same engine on the next tier up
+ *  (antigravity: the writing model, while agy is on). Null when no tier above holds one. */
+export function liftOffSonnet(tiers: ModelTiers, entry: AgentModelEntry): AgentModelEntry | null {
+  if (!isSonnetOrBelow(entry)) return entry;
+  if (entry.provider === 'antigravity' && agyOn(tiers)) return WRITING_ENTRY;
+  for (let i = rank(noSonnetFloor(tiers)); i >= 0; i--) {
+    const up = (tiers[TIERS[i]] ?? []).find((e) => e.provider === entry.provider && !isSonnetOrBelow(e));
+    if (up) return up;
+  }
+  return null;
 }
 
 /** The agent's ordered entries for a fresh start: the tier walk, minus what its placement
@@ -260,13 +292,16 @@ export function walkMayFallToClaude(walk: Pick<AgentWalk, 'kind' | 'reservedOnly
  *  applied over the walk (entries reserved for the card's kind first, from any tier). */
 export function resolveAgentWalk(given: WalkInput): AgentWalk {
   // The Boss holds cards it does not work, so a card's kind never shapes its walk.
-  const input: WalkInput = given.isGod ? { ...given, kind: undefined } : given;
+  const input: WalkInput = given.isGod ? { ...given, kind: undefined, noSonnet: undefined } : given;
+  const noSonnet = input.noSonnet;
+  const lowest = noSonnet ? rank(noSonnetFloor(input.tiers)) : TIERS.length - 1;
   const art = isArtWorkKind(input.kind);
   const pin = input.artProvider;
   const kindRule = (e: AgentModelEntry): string | null =>
     !pin || art === (e.provider === pin) ? null : art ? `${input.kind} work runs on ${pin} only` : `${pin} runs art work only`;
-  const exclusionOf = (e: AgentModelEntry): string | null => kindRule(e) ?? input.exclusion?.(e) ?? null;
-  const order = tierWalk(input.agentTier, input.difficulty, input.escalation, input.kind, !!input.isGod);
+  const sonnetRule = (e: AgentModelEntry): string | null => (noSonnet && isSonnetOrBelow(e) ? sonnetRefusal(noSonnet) : null);
+  const exclusionOf = (e: AgentModelEntry): string | null => sonnetRule(e) ?? kindRule(e) ?? input.exclusion?.(e) ?? null;
+  const order = tierWalk(input.agentTier, input.difficulty, input.escalation, input.kind, !!input.isGod).filter((t) => rank(t) <= lowest);
   const hard = input.difficulty === 'hard';
   const escalated = input.escalation;
   const excluded: AgentWalk['excluded'] = [];
@@ -280,7 +315,7 @@ export function resolveAgentWalk(given: WalkInput): AgentWalk {
   let widened: string | undefined;
   let mediumFallback: AgentModelEntry | undefined;
   let solAt: number | undefined;
-  const rest = hard || !input.isGod ? [] : [...AGENT_TIERS].reverse().filter((t) => !order.includes(t));
+  const rest: Tier[] = noSonnet ? (order.includes('top') ? [] : ['top']) : hard || !input.isGod ? [] : [...AGENT_TIERS].reverse().filter((t) => !order.includes(t));
   if (!kept.length && rest.length) {
     kept = rest.flatMap((tier) => runnable(tier));
     walked = [...order, ...rest];
@@ -314,7 +349,7 @@ export function resolveAgentWalk(given: WalkInput): AgentWalk {
   const active = reservations.filter((r) => isReservationActive(r, nowMs));
   const coveredForKind = (e: AgentModelEntry) => input.kind !== undefined && active.some((r) => reservationCovers(r, e));
   const everywhere = applyReservations(
-    TIERS.filter((tier) => (!hard || aboveHardFloor(tier)) && atOrAbove(tier, escalated?.floor))
+    TIERS.filter((tier) => (!hard || aboveHardFloor(tier)) && atOrAbove(tier, escalated?.floor) && rank(tier) <= lowest)
       .flatMap((tier) => (input.tiers[tier] ?? []).filter((entry) => !exclusionOf(entry)).map((entry) => ({ entry, tier }))),
     reservations, input.kind, nowMs, (w) => w.entry
   );
@@ -328,11 +363,22 @@ export function resolveAgentWalk(given: WalkInput): AgentWalk {
   const walk: WalkEntry[] = reservedOnly ? preferred : claudeBarred ? ordered.filter((w) => w.entry.provider !== 'claude') : [...ordered];
   const fallback = pin && art && !reservedOnly ? input.artFallback : undefined;
   if (fallback && (fallback.provider !== 'claude' || kindMayUseClaude(input.kind)) && !walk.some((w) => sameEntry(w.entry, fallback))) {
-    const why = input.exclusion?.(fallback) ?? null;
+    const why = sonnetRule(fallback) ?? input.exclusion?.(fallback) ?? null;
     const tier = tierOfEntry(input.tiers, fallback) ?? 'top';
     for (let i = excluded.length - 1; i >= 0; i--) if (sameEntry(excluded[i].entry, fallback)) excluded.splice(i, 1);
     if (why) excluded.push({ entry: fallback, tier, reason: why });
     else walk.push({ entry: fallback, tier, fallback: true });
+  }
+  // While agy is on, writing starts on the writing model; the tiers above Sonnet's are where it goes when that
+  // has no room. With agy off they are simply where it starts.
+  const writingEntry = noSonnet === 'writing' && agyOn(input.tiers) ? WRITING_ENTRY : undefined;
+  if (writingEntry && !reservedOnly) {
+    const first: WalkEntry = { entry: WRITING_ENTRY, tier: TIERS[lowest], writingModel: true };
+    const why = exclusionOf(WRITING_ENTRY);
+    const at = walk.findIndex((w) => sameEntry(w.entry, WRITING_ENTRY));
+    if (at >= 0) walk.splice(at, 1);
+    if (why) excluded.push({ entry: WRITING_ENTRY, tier: first.tier, reason: why });
+    else walk.unshift(...applyReservations([first], reservations, input.kind, nowMs, (w) => w.entry).list);
   }
   const kindBlocked = !walk.length && excluded.some((x) => kindRule(x.entry) !== null)
     ? `nothing this agent can run is allowed for ${art ? input.kind : 'non-art'} work: art runs on ${pin} only and ${pin} runs art only`
@@ -352,7 +398,9 @@ export function resolveAgentWalk(given: WalkInput): AgentWalk {
     reservedAway: active.filter((r) => input.kind === undefined || !r.kinds.includes(input.kind)),
     ...(kindBlocked ? { blocked: kindBlocked } : !walk.length && onWalk.blocked ? { blocked: onWalk.blocked } : {}),
     ...(widened ? { widened } : {}),
-    ...(escalated ? { escalated } : {})
+    ...(escalated ? { escalated } : {}),
+    ...(noSonnet ? { noSonnet } : {}),
+    ...(writingEntry ? { writingEntry } : {})
   };
 }
 

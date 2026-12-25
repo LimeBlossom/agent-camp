@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { openForRead, safeResolve } from './fs';
+import { removeWorktreeGuarded } from './worktreeGuard';
 
 /** Run git in `cwd` with `args`. Returns stdout text or an error. */
 function runGit(cwd: string, args: string[], timeoutMs = 8000): Promise<{
@@ -266,7 +267,9 @@ export async function addWorktree(
 export async function removeWorktree(
   cwd: string, wtPath: string
 ): Promise<{ ok: boolean; error?: string }> {
-  const res = await runGit(cwd, ['worktree', 'remove', '--force', wtPath]);
+  const guarded = removeWorktreeGuarded(wtPath, { reason: 'agent worktree teardown', force: 1 }, (a) => runGit(cwd, a));
+  if (guarded.refused !== undefined) return { ok: false, error: guarded.refused };
+  const res = await guarded.out;
   if (res.ok) return { ok: true };
   return { ok: false, error: res.error };
 }

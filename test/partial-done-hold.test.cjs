@@ -161,3 +161,33 @@ test('handleHarnessFfMerge skips Camp suite and merge on partial: true, but allo
   const onClose = handleHarnessFfMerge('w1', { act: 'done', to: 'boss', cardId: 'camp-1', partial: true, subject: 'camp-1 partial', body: 'ok' }, cards, deps, undefined, true);
   assert.equal('pendingSuite' in (onClose ?? {}), true, 'Boss close still proceeds past partialHold');
 });
+
+test('PARTIAL_HOLD_CLAIM and MERGE_FALSE_CLAIM name the fields that keep a branch unmerged', async (t) => {
+  const { PARTIAL_HOLD_CLAIM, MERGE_FALSE_CLAIM } = loadTs('src/main/harnessFfMerge.ts');
+  const partialField = JSON.parse('{' + PARTIAL_HOLD_CLAIM.match(/"partial":true/)[0] + '}');
+  const askField = JSON.parse('{' + PARTIAL_HOLD_CLAIM.match(/"needsBossDecision":\{[^}]*\}/)[0] + '}');
+  for (const field of [partialField, askField]) {
+    const f = await setupHive(t);
+    await f.send('worker-1', { to: 'god-1', act: 'done', cardId: 'c1', subject: 'c1', body: GREEN_BODY, ...field });
+    assert.equal(f.repo.tip(), f.repo.base, JSON.stringify(field));
+  }
+  assert.match(MERGE_FALSE_CLAIM, /merge: false.* on the done patch skips auto-merge/);
+  const f = await setupHive(t);
+  await f.send('god-1', { to: 'harness', act: 'task-patch', body: { id: 'c1', status: 'done', merge: false, result: 'dropped' } });
+  assert.equal(f.hive.tasks().tasks.find((c) => c.id === 'c1').status, 'done');
+  assert.equal(f.repo.tip(), f.repo.base);
+});
+
+// The Boss texts say a merge failure reaches the Boss only when "the worker cannot fix" it.
+test('a merge that fails its suite goes back to the worker, not to the Boss', async (t) => {
+  const f = await setupHive(t);
+  f.hive.gtSuiteRunner = async () => ({ ok: false, reason: 'RelicTests.Stacks failed', failing: ['RelicTests.Stacks'] });
+  await f.send('worker-1', { to: 'god-1', act: 'done', cardId: 'c1', subject: 'c1', body: GREEN_BODY });
+  await f.hive.campSuiteQueue;
+  await f.hive.routeSettled();
+  const card = f.hive.tasks().tasks.find((c) => c.id === 'c1');
+  assert.equal(f.repo.tip(), f.repo.base, 'nothing merged');
+  assert.match(JSON.stringify([card, f.hive.inbox('worker-1')]), /RelicTests\.Stacks failed/, 'the worker side holds the reason');
+  assert.equal(card.status, 'todo');
+  assert.deepEqual(f.hive.inbox('god-1').filter((m) => m.from === 'harness').map((m) => m.subject), []);
+});

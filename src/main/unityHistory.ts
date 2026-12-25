@@ -15,11 +15,8 @@ interface HistoryDisk {
   readFileSync(path: string, encoding: 'utf8'): string;
   writeFileSync(path: string, data: string, encoding: 'utf8'): void;
 }
-/** Unity prints this when its first asset refresh, which imports whatever the Library is missing, is over. */
-export const FIRST_REFRESH_END_MARKER = 'Application.AssetDatabase Initial Refresh End';
-
-/** A run's history limit. Its clock starts when the first asset refresh ends, so a slow import never
- *  counts; a run that never shows that line keeps only its asked timeout. */
+/** A run's history limit. Its clock starts when the first asset refresh ends (unityImport's RunClock sees that), so a
+ *  slow import never counts; a run whose log never shows that end keeps only its asked timeout. */
 export class LimitClock {
   private since: number | null = null;
   fired = false;

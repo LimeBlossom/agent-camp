@@ -3,7 +3,7 @@
 import type { HiveManager } from './hive';
 import { statSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
-import { type AgentMeta } from './hiveTypes';
+import { writeIfChangedIn, type AgentMeta } from './hiveTypes';
 
 /** Resolve the camp MCP server script path. Falls back to bundled when missing or unset. */
 export function campMcpServerScript(this: HiveManager, customPath?: string): string {
@@ -34,29 +34,36 @@ export function bossMcpServers(this: HiveManager, bossId: string, opts: { campMc
   return { camp: { ...camp, env: { ...camp.env, CAMP_BOSS_ID: bossId } } };
 }
 
+/** The one file agy reads its MCP servers from. */
+export function agyMcpConfigPath(home: string): string {
+  return join(home, '.gemini', 'config', 'mcp_config.json');
+}
+
 /** agy has no per-session MCP flag and reads servers only from the per-user
- *  mcp_config.json, so the Boss's camp server goes there. Every agy session then starts
- *  it; CAMP_BOSS_ID makes it serve only the session whose inherited AGENT_ID matches.
- *  Rewritten on each Boss spawn, since a packaged Camp's execPath moves per launch. */
-export function installAgyCampMcp(this: HiveManager, bossId: string, root: string, opts: { campMcpServerPath?: string; campConfigPath?: string }): void {
+ *  mcp_config.json, so the camp server goes there. Every agy session then starts it;
+ *  the inherited AGENT_ID against CAMP_BOSS_ID picks its tools (campRole.ts).
+ *  Runs before every agy spawn, resumes included, whichever engine the Boss is on: a packaged
+ *  Camp's execPath moves per launch. A quitting Camp kills its agy sessions, so none keeps an old path. */
+export function installAgyCampMcp(this: HiveManager, agentId: string, root: string, opts: { campMcpServerPath?: string; campConfigPath?: string }): void {
   const home = this.userConfigHome;
   if (!home) return;
-  const p = join(home, '.gemini', 'config', 'mcp_config.json');
+  const p = agyMcpConfigPath(home);
   try {
     let existing: { mcpServers?: Record<string, unknown> } & Record<string, unknown> = {};
     if (this.store.exists(p)) {
       try { existing = JSON.parse(this.store.readText(p)); } catch {
         // agy tolerates comments here; never overwrite a file we cannot parse.
-        this.appendLog({ kind: 'camp-mcp-install-skipped', agentId: bossId, reason: 'unparseable mcp_config.json', path: p });
+        this.appendLog({ kind: 'camp-mcp-install-skipped', agentId, reason: 'unparseable mcp_config.json', path: p });
         return;
       }
     }
     const camp = this.campMcpEntry(root, opts);
-    existing.mcpServers = { ...(existing.mcpServers ?? {}), camp: { ...camp, env: { ...camp.env, CAMP_BOSS_ID: bossId } } };
+    // Always set, empty without a Boss: campRoleFor gives a session with no CAMP_BOSS_ID the Boss's tools.
+    existing.mcpServers = { ...(existing.mcpServers ?? {}), camp: { ...camp, env: { ...camp.env, CAMP_BOSS_ID: this.registry().godId ?? '' } } };
     this.store.mkdirp(dirname(p));
-    this.store.writeText(p, JSON.stringify(existing, null, 2));
+    writeIfChangedIn(this.store, p, JSON.stringify(existing, null, 2));
   } catch (e) {
-    this.appendLog({ kind: 'camp-mcp-install-failed', agentId: bossId, error: String(e) });
+    this.appendLog({ kind: 'camp-mcp-install-failed', agentId, error: String(e) });
   }
 }
 

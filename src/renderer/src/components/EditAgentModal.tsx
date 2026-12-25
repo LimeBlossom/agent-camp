@@ -5,6 +5,7 @@ import { cleanExtraDirs } from '@shared/workspace';
 import { agentMcpSupported } from '@shared/agentMcp';
 import { entryExclusion, entryLabel, type AgentModelEntry } from '@shared/modelBalance';
 import { AGENT_TIERS, TIER_LABEL, agentTierOf, parseModelTiers, resolveAgentWalk, walkStepLabel, type Tier } from '@shared/modelTiers';
+import { noSonnetWork } from '@shared/noSonnet';
 import { tierEntryText } from './ModelTiersEditor';
 import { WithQueuedPin } from './QueuedPin';
 import { PixelPanel } from './PixelPanel';
@@ -119,7 +120,7 @@ export function EditAgentModal({ agent, onClose }: EditAgentModalProps) {
   };
   const campTiers = parseModelTiers(config?.modelTiers);
   const shownTier = agentTierOf(tier, campTiers, { provider, model });
-  const walk = resolveAgentWalk({ tiers: campTiers, agentTier: shownTier, isGod: agent.isGod, nowMs: 0, exclusion: (e) => entryExclusion(e, placement) });
+  const walk = resolveAgentWalk({ tiers: campTiers, agentTier: shownTier, isGod: agent.isGod, nowMs: 0, noSonnet: agent.isGod ? undefined : noSonnetWork({ role: agent.description }), exclusion: (e) => entryExclusion(e, placement) });
   const walkText = Array.from({ length: walk.tiers.length }, (_, i) => walkStepLabel(walk, i)).join(' → ');
   const pin: AgentModelEntry | undefined = agent.isGod ? config?.godPin : agent.pin;
   // Pinnable entries: what this agent's walk would use, deduped, the balancer's exclusions removed.

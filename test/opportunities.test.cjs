@@ -114,3 +114,25 @@ test('alerts: each lead once, a late step daily, nothing once submitted', () => 
   const text = alertMessage(planOpportunityAlerts(opportunityViews(s, CARDS, '2027-01-19'), '2027-01-19'));
   assert.match(text, /^Show: closes Mon, Mar 1, in 41 days\n- Yours, due tomorrow: Shots$/);
 });
+
+const DRAFT = [{ id: 'draft', status: 'done', assignee: 'w1' }, { id: 'send', status: 'blocked', assignee: 'w1' }];
+const ticked = () => {
+  const s = must(emptyOpportunityState(), { title: 'Fest', closes: '2027-02-01', steps: [step('Submit the form', '2027-01-20', { owner: 'camp', cardId: 'draft' })] }, { cards: DRAFT });
+  return settleSteps(s, DRAFT, NOW);
+};
+
+test('unticking a step its closed card ticked unlinks that card, so it stays unticked', () => {
+  const s = ticked();
+  const next = must(s, { id: s.opportunities[0].id, steps: [{ id: s.steps[0].id, done: false }] }, { cards: DRAFT });
+  assert.equal(next.steps[0].cardId, undefined);
+  assert.equal(settleSteps(next, DRAFT, NOW), null);
+  assert.equal(opportunityViews(next, DRAFT, TODAY)[0].steps[0].done, false);
+  assert.match(next.opportunities[0].history.at(-1).what, /unlinked draft/);
+});
+
+test('moving a ticked step to another card drops the tick the old card gave it', () => {
+  const s = ticked();
+  const next = must(s, { id: s.opportunities[0].id, steps: [{ id: s.steps[0].id, cardId: 'send' }] }, { cards: DRAFT });
+  assert.equal(next.steps[0].doneAt, undefined);
+  assert.equal(opportunityViews(next, DRAFT, TODAY)[0].steps[0].done, false);
+});

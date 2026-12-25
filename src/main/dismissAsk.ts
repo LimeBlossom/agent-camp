@@ -9,6 +9,7 @@ import { existsSync } from 'node:fs';
 import { isAbsolute, join, resolve } from 'node:path';
 import { targetBranch, type HarnessFfMergeDeps } from './harnessFfMerge';
 import { mergeProjects } from './workspacePaths';
+import { dismissedByLime } from '../shared/owedQuestion';
 
 type Ask = { q?: unknown; a?: unknown; askedAt?: unknown; dismissedAt?: unknown; supersededBy?: unknown; movedToResultsAt?: unknown };
 /** The card fields this module reads. No index signature: HiveTask is an interface and would not satisfy one. */
@@ -27,7 +28,7 @@ const keyOf = (e: Ask): string => `${String(e.askedAt ?? '')}\u0000${String(e.q 
 export function newlyDismissedAsks(before: unknown, after: unknown): Ask[] {
   const was = new Map(asks(before).map((e) => [keyOf(e), e]));
   return asks(after).filter((e) => {
-    if (typeof e.q !== 'string' || e.a || !e.dismissedAt || e.supersededBy || e.movedToResultsAt) return false;
+    if (typeof e.q !== 'string' || e.a || !dismissedByLime(e)) return false;
     const prior = was.get(keyOf(e));
     return !!prior && !prior.dismissedAt;
   });

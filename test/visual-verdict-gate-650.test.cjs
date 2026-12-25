@@ -152,7 +152,7 @@ function validVerdict(head, imagePath, sha256, extra = {}) {
     imagePath,
     imageSha256: sha256,
     at: '2026-12-20T13:00:00Z',
-    question: 'Does the brazier flame read cleanly behind units?',
+    question: 'Does the brazier flame read cleanly behind units?', depicts: 'none: flame effect',
     ...extra
   };
 }
@@ -173,7 +173,7 @@ test('records harness-owned PASS verdict with sha256 when image postdates head',
       verdict: 'PASS',
       head: repo.headA,
       imagePath: img,
-      question: 'Does the full still show the brazier flame cleanly?'
+      question: 'Does the full still show the brazier flame cleanly?', depicts: 'none: flame effect'
     }
   });
 
@@ -207,7 +207,7 @@ test('refuses PASS verdict whose image predates the head commit', (t) => {
       verdict: 'PASS',
       head: repo.headA,
       imagePath: img,
-      question: 'Brazier check'
+      question: 'Brazier check', depicts: 'none: flame effect'
     }
   });
 
@@ -228,7 +228,7 @@ test('refuses visual-verdict when git log or image stat fails (fail-closed)', (t
     to: 'harness',
     act: 'visual-verdict',
     receiptId: 'rcpt-vv-missing',
-    body: { id: 'c650', verdict: 'PASS', head: repo.headA, imagePath: missingImg, question: 'Missing image' }
+    body: { id: 'c650', verdict: 'PASS', head: repo.headA, imagePath: missingImg, question: 'Missing image', depicts: 'none: flame effect' }
   });
   assert.ok(rStat, 'stat failure must write a receipt');
   assert.equal(rStat.outcome, 'refused');
@@ -245,7 +245,7 @@ test('refuses visual-verdict when git log or image stat fails (fail-closed)', (t
     to: 'harness',
     act: 'visual-verdict',
     receiptId: 'rcpt-vv-gitfail',
-    body: { id: 'c650', verdict: 'PASS', head: repo.headA, imagePath: img, question: 'Git fail check' }
+    body: { id: 'c650', verdict: 'PASS', head: repo.headA, imagePath: img, question: 'Git fail check', depicts: 'none: flame effect' }
   });
   assert.ok(rGit, 'git failure must write a receipt');
   assert.equal(rGit.outcome, 'refused');
@@ -267,7 +267,7 @@ test('refuses visual-verdict from non-visual-reviewer or on closed or stale card
     to: 'harness',
     act: 'visual-verdict',
     receiptId: 'rcpt-vv-worker',
-    body: { id: 'c650', verdict: 'PASS', head: repo.headA, imagePath: img, question: 'Self-approve' }
+    body: { id: 'c650', verdict: 'PASS', head: repo.headA, imagePath: img, question: 'Self-approve', depicts: 'none: flame effect' }
   });
   assert.ok(rWorker && rWorker.outcome === 'refused', `worker must be refused: ${JSON.stringify(rWorker)}`);
   assert.equal(f.card('c650').visualVerdict, undefined);
@@ -277,7 +277,7 @@ test('refuses visual-verdict from non-visual-reviewer or on closed or stale card
     to: 'harness',
     act: 'visual-verdict',
     receiptId: 'rcpt-vv-closed',
-    body: { id: 'c-done', verdict: 'PASS', head: repo.headA, imagePath: img, question: 'Closed card' }
+    body: { id: 'c-done', verdict: 'PASS', head: repo.headA, imagePath: img, question: 'Closed card', depicts: 'none: flame effect' }
   });
   assert.ok(rClosed && rClosed.outcome === 'refused', `closed card must be refused: ${JSON.stringify(rClosed)}`);
   assert.equal(f.card('c-done').visualVerdict, undefined);
@@ -289,7 +289,7 @@ test('refuses visual-verdict from non-visual-reviewer or on closed or stale card
     to: 'harness',
     act: 'visual-verdict',
     receiptId: 'rcpt-vv-stale-head',
-    body: { id: 'c650', verdict: 'PASS', head: repo.headA, imagePath: img, question: 'Stale head' }
+    body: { id: 'c650', verdict: 'PASS', head: repo.headA, imagePath: img, question: 'Stale head', depicts: 'none: flame effect' }
   });
   assert.ok(rStale && rStale.outcome === 'refused', `stale head must be refused: ${JSON.stringify(rStale)}`);
   assert.equal(f.card('c650').visualVerdict, undefined);
@@ -918,7 +918,7 @@ test('convention-only branch: Snivy records a verdict and a Boss close without P
     to: 'harness',
     act: 'visual-verdict',
     receiptId: 'rcpt-vv-conv',
-    body: { id: 'c650', verdict: 'PASS', head: repo.headA, imagePath: img, question: 'Does the torch read?' }
+    body: { id: 'c650', verdict: 'PASS', head: repo.headA, imagePath: img, question: 'Does the torch read?', depicts: 'none: flame effect' }
   });
   assert.equal(receipt?.outcome, 'applied', JSON.stringify(receipt));
   assert.equal(fRec.card().visualVerdict?.head, repo.headA);

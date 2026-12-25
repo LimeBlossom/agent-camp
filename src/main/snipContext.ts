@@ -143,7 +143,7 @@ export function unityProjectPath(args: readonly string[]): string | null {
 /** Unity Hub editors run as `unityhub-unity-editor-<version>`, so their WM_CLASS is never plain `Unity`. */
 const UNITY_HUB_EDITOR_CLASS_PREFIX = 'unityhub-unity-editor';
 
-const CAMP_CLASSES = new Set(['munder-difflin', 'poke-camp', 'poke camp', 'pokecamp']);
+const CAMP_CLASSES = new Set(['camp', 'munder-difflin', 'poke-camp', 'poke camp', 'pokecamp']);
 
 export function classifyApp(app: { pid?: number; wmClass?: string[]; processName?: string }, campPid: number): SnipAppKind {
   const classes = (app.wmClass ?? []).map((c) => c.toLowerCase());

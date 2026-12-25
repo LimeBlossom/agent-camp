@@ -107,7 +107,7 @@ function mainHarness() {
     turnsHeld: () => !!control.restart,
     liveWebContents: () => rendererUp ? sender : null,
     ipcMain: { handle: (channel, handle) => handlers.set(channel, handle) },
-    ptyManager: { write: (id, bytes) => {
+    ptyManager: { writeKeys(id, bytes) { return this.write(id, bytes); }, write: (id, bytes) => {
       if (failedWrite) return { ok: false };
       writes.push([id, bytes]);
       return { ok: true };

@@ -39,6 +39,7 @@ import { createAgentPicker, claudeFallback, restartResumeEntry, resumeEntryOnTie
 import { parseModelEntry } from '../shared/modelEntry';
 import { createStepBoundary } from './stepBoundary';
 import { type CurrentStep, type StepsCard, reservedPinError, currentStep } from '../shared/cardSteps';
+import { isSonnetOrBelow, noSonnetWork, sonnetRefusal, type NoSonnetWork } from '../shared/noSonnet';
 import modelCatalogData from '../shared/modelCatalog.json';
 import { liveModelFromLog } from '../shared/liveModel';
 import { applyExhaustion, isExhausted, hitUntil, type ExhaustionMap, type Exhaustion, LimitLockNotices, type LimitHit, codexLimitHit, claudeLimitHit } from './providerLimits';
@@ -140,11 +141,25 @@ export function allowedModelEntries(agentId: string, isGod: boolean, models: Age
   return { allowed, excluded };
 }
 
+/** Why a session of this agent may not run on Sonnet, from its role and the step it works (shared/noSonnet.ts). */
+export function noSonnetFor(agentId: string, card: (StepsCard & { project?: unknown }) | undefined = sessionCard(agentId)): NoSonnetWork | undefined {
+  const reg = hive.registry();
+  if (reg.agents[agentId]?.isGod || agentId === reg.godId) return undefined;
+  return noSonnetWork({ kind: card ? currentStep(card).kind : undefined, project: card?.project, role: reg.agents[agentId]?.role });
+}
+
+/** A manual pick on Sonnet for design or writing work: refused when offered or asked, not only dropped at the next pick. */
+function sonnetPickRefusal(agentId: string, e: AgentModelEntry): string | null {
+  const work = noSonnetFor(agentId);
+  return work && isSonnetOrBelow(e) ? sonnetRefusal(work) : null;
+}
+
 /** An agent's tier walk for a fresh start (shared/modelTiers.ts): its card's difficulty
  *  (the Boss ignores it) and kind, the camp reservations, and what it cannot run. Without
  *  `forCard` it is the normal-card walk fleet.json and the Edit Agent modal show. */
-export function agentWalk(a: { id: string; isGod: boolean; tier: Tier }, nowMs: number, forCard = true, step: CurrentStep | null = forCard ? cardStep(a.id) : null): AgentWalk {
+export function agentWalk(a: { id: string; isGod: boolean; tier: Tier }, nowMs: number, forCard = true, card: (StepsCard & { project?: unknown }) | undefined = forCard ? sessionCard(a.id) : undefined): AgentWalk {
   const cfg = readConfig();
+  const step = card ? currentStep(card) : null;
   // The card's difficulty and escalation both shape a worker's walk; the Boss ignores both.
   // An escalation applies at any difficulty (shared/modelTiers.ts cardEscalation).
   const onCard = forCard && !a.isGod;
@@ -161,6 +176,7 @@ export function agentWalk(a: { id: string; isGod: boolean; tier: Tier }, nowMs: 
     ...(escalation ? { escalation } : {}),
     nowMs,
     exclusion: exclusionFor(a.id, a.isGod),
+    noSonnet: noSonnetFor(a.id, card),
     ...artWalkSettings(cfg),
     ...(forCard ? { reservations: parseReservations(cfg.reservations), kind: step?.kind } : {})
   });
@@ -305,13 +321,14 @@ export function installEngine(): void {
     exclusion: (id, e) => exclusionFor(id, isGodAgent(id))(e),
     now: () => Date.now(),
     nextCard: (id) => sessionCard(id),
-    walk: (id, step, _card, req) => {
+    noteCard: (cardId, note) => hive.appendCardNote(cardId, note),
+    walk: (id, _step, card, req) => {
       const view = [...limitRosterAgents().live, ...limitRosterAgents().dormant].find((v) => v.id === id);
       const cfg = readConfig();
       const tier: Tier = req.isGod
         ? (isTier(cfg.godTier) ? cfg.godTier : 'strong')
         : (view?.tier ?? workerTierForCurrent(req.current));
-      return agentWalk({ id, isGod: req.isGod, tier }, Date.now(), true, step);
+      return agentWalk({ id, isGod: req.isGod, tier }, Date.now(), true, card);
     },
     // A pin sticks while its entry has room and is not refused; it applies again after a reset.
     pin: (id) => modelSwitcher.pinned(id, (e) => pinUsable(id, isGodAgent(id), e)),
@@ -358,7 +375,7 @@ export function installEngine(): void {
     const isGod = view?.isGod ?? r.isGod === true;
     // A session waiting to resume after a Camp restart keeps the engine that recorded it (card 2418).
     const recorded = bootResume.pending(agentId);
-    const recordedEntry = restartResumeEntry(recorded, current, isGod, exclusionFor(agentId, true));
+    const recordedEntry = restartResumeEntry(recorded, current, isGod, exclusionFor(agentId, true), noSonnetFor(agentId));
     if (recordedEntry) {
       const entry = resumeEntryOnTier(recordedEntry, isGod, () => agentPicker.choose({ agentId, isGod, current, live: !!ptyForAgent(agentId) }).entry);
       if (!ptyForAgent(agentId)) hive.notePickedCard(agentId, sessionCard(agentId)?.id);
@@ -435,7 +452,7 @@ export function installEngine(): void {
     return modelSwitcher.restorePin(agentId, e ? { provider: e.provider, ...(typeof e.model === 'string' && e.model ? { model: e.model } : {}) } : null);
   });
   modelSwitcher = createModelSwitcher({
-    exclusion: (id, e) => exclusionFor(id, isGodAgent(id))(e),
+    exclusion: (id, e) => exclusionFor(id, isGodAgent(id))(e) || sonnetPickRefusal(id, e),
     now: () => Date.now(),
     agent: switchAgentView,
     quiet: (id) => { const ptyId = ptyForAgent(id); return !!ptyId && Date.now() - (ptyManager.lastOutputAt(ptyId) ?? 0) >= WORKER_WAKE_IDLE_MS; },
@@ -629,12 +646,14 @@ export function installEngine(): void {
   // A rework message and a send-back task-patch can land in one tick: the first restart wins.
   // Claimed before the handoff write so the TodoNudger (limitHeld) cannot close it meanwhile.
   hive.setFreshStartHook((agentId, _cardId, repick = true) => {
-    if (checkpointRestarts.has(agentId)) return;
+    // An escalation landing on a restart still queued must not be lost with the second ask.
+    if (checkpointRestarts.has(agentId)) { if (repick) modelSwitcher.repickQueued(agentId); return; }
     const token = holdCheckpointRestart(agentId);
     void (async () => {
       try {
         const v = switchAgentView(agentId);
-        if (v) await writeHandoff(v, entryLabel(v.current), entryLabel(v.current), undefined, 'checkpoint');
+        // A live worker's note is written by the restart itself, from its last state.
+        if (v && !v.live) await writeHandoff(v, entryLabel(v.current), entryLabel(v.current), undefined, 'checkpoint');
         if (checkpointRestarts.get(agentId) === token) await holdForRestart(agentId, modelSwitcher.freshRestart(agentId, 'checkpoint', { repick }));
       } catch (e) {
         if (checkpointRestarts.get(agentId) === token) clearCheckpointRestart(agentId);
@@ -860,7 +879,7 @@ export function sdkCardEngineWait(agentId: string, card?: SetEngineCard, nowMs =
   const { live, dormant } = limitRosterAgents();
   const view = [...live, ...dormant].find((v) => v.id === agentId);
   const work: SetEngineCard | undefined = card ?? sessionCard(agentId);
-  const walk = agentWalk({ id: agentId, isGod: false, tier: view?.tier ?? workerTierForCurrent(view?.current) }, nowMs, true, work ? currentStep(work) : null);
+  const walk = agentWalk({ id: agentId, isGod: false, tier: view?.tier ?? workerTierForCurrent(view?.current) }, nowMs, true, work);
   const state = dormantCardEngine(agentId, walk, exhaustion, nowMs, card);
   if (state === 'wait') return `card engine ${entryLabel(engine)} is out or refused`;
   if (state === 'ready' && engine.provider !== 'claude') return `card engine ${entryLabel(engine)} cannot run headless: the agent-sdk engine runs Claude only`;
@@ -914,7 +933,7 @@ export function switchChoices(agentId: string): AgentModelEntry[] {
   const tiers = parseModelTiers(readConfig().modelTiers);
   return buildSwitchChoices({
     isBoss: a.isGod, tiers: TIERS.flatMap((t) => tiers[t]), current: a.current, catalog: known,
-    allowed: (entries) => allowedModelEntries(agentId, a.isGod, entries).allowed
+    allowed: (entries) => allowedModelEntries(agentId, a.isGod, entries).allowed.filter((e) => !sonnetPickRefusal(agentId, e))
   });
 }
 
@@ -1246,7 +1265,7 @@ export function limitRosterAgents(): { live: LimitAgentView[]; dormant: LimitAge
     const current: AgentModelEntry = fixed ?? { provider, ...(model ? { model } : {}) };
     const tier = agentTierOf(isGod ? cfg.godTier : a.tier, tiers, current);
     const pin = cleanModelList([isGod ? cfg.godPin : a.pin])[0];
-    const walk = resolveAgentWalk({ tiers, agentTier: tier, isGod, nowMs: 0, ...artWalkSettings(cfg) }).walk.map((w) => w.entry);
+    const walk = resolveAgentWalk({ tiers, agentTier: tier, isGod, nowMs: 0, noSonnet: undefined, ...artWalkSettings(cfg) }).walk.map((w) => w.entry);
     return {
       id: a.id,
       name: typeof a.name === 'string' ? a.name : a.id,

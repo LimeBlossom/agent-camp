@@ -15,7 +15,7 @@ import { entryLabel, cleanModelList } from '../shared/modelBalance';
 import { liveModelAllowed, sessionModel } from '../shared/liveModel';
 import { readConfig } from './config';
 import type { WorkerWakeFacts } from './workerWake';
-import { type NudgeCard, openCards, type TodoNudgeFacts, todoNudgeEligible, deliverResidentTodoNudge, todoNudgeText, ignoredTodoNudgeBody } from './todoNudge';
+import { type NudgeCard, openCards, type TodoNudgeFacts, todoNudgeEligible, deliverResidentTodoNudge, todoNudgeText, ignoredTodoNudgeBody, withHeld } from './todoNudge';
 import { liveWakeIds, bossCompactResumeText } from '../shared/hiveNudge';
 import { tasksOf, mailWakesAgent } from '../shared/dormantWake';
 import { type CodexContextReading, codexContextState } from './codexUsage';
@@ -105,7 +105,7 @@ export function keepRunningIds(): Set<string> {
  *  hold set by the Stop's own limit beat lands before then. */
 /** The nudge fact for a worker whose guard-denied command lost an outbox send. */
 export function lostSendFact(agentId: string, ledger: NudgeCard[]): { lostSend?: string } {
-  const lostSend = hookServer.lostSends.lostFor(agentId, openCards(agentId, ledger));
+  const lostSend = hookServer.lostSends.lostFor(agentId, hive.offerCards(agentId, openCards(agentId, ledger)).cards);
   return lostSend ? { lostSend } : {};
 }
 
@@ -171,12 +171,13 @@ export function todoNudgeFacts(agentId: string): TodoNudgeFacts {
   return {
     eligible,
     hasMail: hive.inbox(agentId).some(mailWakesAgent),
-    cards: openCards(agentId, ledger).filter((c) => !mergeOnlyHolds(mergeOnlyOn(), c)),
+    ...hive.offerCards(agentId, openCards(agentId, ledger).filter((c) => !mergeOnlyHolds(mergeOnlyOn(), c))),
     ...lostSendFact(agentId, ledger),
     finishedCards: ledger.filter((c) => cardOwner(c) === agentId && (c.status === 'blocked' || c.status === 'done')),
     memoryUpdated,
     resident,
     canClose: !!ptyId && !liveWorkers.has(ptyId) && !keepRunningIds().has(agentId) && !resident,
+    ...(session && hive.sessionStranded(agentId, session.cwd) ? { stranded: true } : {}),
     ...(hasWork ? { hasWork } : {}),
     ...(lastWorkAt !== undefined ? { lastWorkAt } : {})
   };
@@ -282,7 +283,7 @@ export function installNudges(): void {
     const f = todoNudgeFacts(agentId);
     const ptyId = ptyForAgent(agentId);
     if (!f.eligible || !f.canClose || !ptyId) return { closed: false, live };
-    if (f.cards.some((c) => c.status === 'doing')) return { closed: false, live };
+    if (withHeld(f).some((c) => c.status === 'doing')) return { closed: false, live };
     lastModelClose.set(agentId, now);
     ptyManager.kill(ptyId, { caller: 'nudges', reason: 'a nudge flow ended the session' });
     teardownPty(ptyId, { dormant: true, caller: 'teardown-dormant:model-close-park', reason: 'session closed after its model finished its cards' });
@@ -483,7 +484,8 @@ export function sendTodoNudge(agentId: string, cards: NudgeCard[], opts: { manua
         const token = holdCheckpointRestart(agentId);
         try {
           const v = switchAgentView(agentId);
-          if (v) await writeHandoff(v, entryLabel(v.current), entryLabel(v.current), undefined, 'checkpoint');
+          // A live worker's note is written by the restart itself, from its last state.
+          if (v && !v.live) await writeHandoff(v, entryLabel(v.current), entryLabel(v.current), undefined, 'checkpoint');
           if (checkpointRestarts.get(agentId) === token) await holdForRestart(agentId, modelSwitcher.freshRestart(agentId, 'jail-remount', { repick: false }));
         } catch (e) {
           if (checkpointRestarts.get(agentId) === token) clearCheckpointRestart(agentId);

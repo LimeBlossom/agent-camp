@@ -6,9 +6,9 @@ import { headOnBranch, git as approvedGit } from './approvedMerge';
 import { TEST_FIX_KIND, type RedOnBaseResult } from './redOnBase';
 import { askCostKey } from './askCost';
 import { isMergeAskText } from './limeFailedAsk';
-import { cardOwner, handedOffWait } from '../shared/settleHandoff';
+import { cardOwner, handedOffWait, settleHandoff, sharedClaimIds } from '../shared/settleHandoff';
 import { needsChosenWorker, poolRefusalFix, poolWorkError, type PoolCard, type WorkerNeedsLookup } from '../shared/poolCard';
-import { computeWaitingOn, planWorkerWait, workerWaitOf } from '../shared/waitingOn';
+import { computeWaitingOn, planWorkerWait, releaseWorkerWaitsPlan, workerWaitOf } from '../shared/waitingOn';
 import { joinNote, Raw, TaskMessageInput, isRaw, text } from './taskPatchShared';
 
 
@@ -267,6 +267,8 @@ export function planPark(card: Raw, b: Raw, m: TaskMessageInput, id: string, pat
   }
   if (isRaw(b.waitingOn)) {
     if (card.status === 'done') return `waitingOn cannot park ${id}: it is done`;
+    // Card 2286: nor a card this same patch closes (status done, or supersededBy, which closes it).
+    if (b.status === 'done' || patch.status === 'done') return `a park cannot be set on ${id} in the patch that closes it: a done card waits on nothing`;
     const wait = planWorkerWait(b.waitingOn, id, m.tasks, m.now);
     if (typeof wait === 'string') return wait;
     return { workerWait: wait, ...(b.status === 'doing' || (b.status === undefined && card.status === 'doing') ? { status: 'todo' } : {}) };
@@ -278,10 +280,35 @@ export function planPark(card: Raw, b: Raw, m: TaskMessageInput, id: string, pat
     const joined = joinNote(prior, note);
     return joined === undefined ? { workerWait: undefined } : { workerWait: undefined, notes: joined as typeof patch.notes };
   }
+  // A Boss assignment onto a wait the release beat already counts as over lifts it here; an open wait is left to the refusal below.
+  const over = m.isBoss && text(b.assignee) && b.waitingOn === undefined ? releaseWorkerWaitsPlan(m.tasks, { now: m.now }).find((r) => r.id === id) : undefined;
+  if (over) {
+    const joined = joinNote(patch.notes !== undefined ? patch.notes : card.notes, over.note);
+    return joined === undefined ? { workerWait: undefined } : { workerWait: undefined, notes: joined as typeof patch.notes };
+  }
   if (!m.isBoss && b.status === 'doing' && holds) {
     return `${id} is parked (waitingOn ${held.kind}); lift the park with waitingOn null and a notesAppend saying what changed, then start it`;
   }
   return {};
+}
+
+/** Card 2286: a card that waits (a park, or a done with the Boss) gives up its assignee in the same write (settleHandoff
+ *  rule e, card 3523), so a Boss patch naming an assignee for it would report the field applied and store ''. The patch
+ *  is settled here the way the write settles it, and refused when the assignee it sent would not be the one stored. */
+export function assigneeDropRefusal(card: Raw | undefined, patch: Raw, b: Raw, m: TaskMessageInput, id: string): string | null {
+  const sent = typeof b.assignee === 'string' ? b.assignee : '';
+  if (!sent) return null;
+  const planned = Object.fromEntries(Object.entries({ ...card, ...patch }).filter(([, v]) => v !== undefined));
+  const claim = planned.claimId;
+  const others = m.tasks.filter((t) => !(isRaw(t) && t.id === id));
+  const sharedClaim = typeof claim === 'string' && sharedClaimIds([...others, planned]).has(claim);
+  const settled = settleHandoff(card, planned, m.now, { sharedClaim }).card;
+  if (settled.assignee === sent) return null;
+  const wait = workerWaitOf(planned);
+  const why = wait ? `it is parked (waitingOn ${wait.kind}${wait.kind === 'date' ? ' until ' + wait.until : ''})` : 'its done waits on the Boss';
+  const fix = !card ? 'create it without the assignee (preferredAssignee names a worker as a hint), or without waitUntil'
+    : wait ? 'lift the park in the same patch (waitingOn null and a notesAppend saying what changed), or move its date with waitUntil and leave the assignee out' : 'close it or send it back first';
+  return `assignee "${sent}" would not be kept on ${id}: ${why}, and a waiting card is released to the pool in the same write; ${fix}`;
 }
 
 export function filesBetweenCommits(worktree: string, from: string, to: string): string[] {

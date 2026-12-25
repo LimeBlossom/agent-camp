@@ -100,7 +100,9 @@ for (const [name, priority, io] of [['a hive job', BACKGROUND_PRIORITY, /^idle/]
 
 test('every agent CLI Camp starts gets the normal disk class: the idle class starved the start on a busy disk', () => {
   const read = (f) => fs.readFileSync(path.join(__dirname, '..', 'src/main', f), 'utf8');
-  for (const f of ['pty.ts', 'hiddenClaude.ts', 'hiveDocs.ts']) assert.match(read(f), /inAgentScope\(.*, AGENT_PRIORITY\)/, f);
+  for (const f of ['agentSession.ts', 'hiveDocs.ts']) assert.match(read(f), /inAgentScope\(.*, AGENT_PRIORITY\)/, f);
+  assert.match(read('agentSession.ts'), /wrapForBackgroundPriority\(.*, AGENT_PRIORITY\)/);
+  for (const f of ['pty.ts', 'hiddenClaude.ts', 'creditsJob.ts']) assert.match(read(f), /\.prepare\(/, f + ' starts its sessions through agentSession.ts');
   assert.match(read('memory.ts'), /inAgentScope\(.*, BACKGROUND_PRIORITY\)/);
 });
 

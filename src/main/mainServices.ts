@@ -21,6 +21,7 @@ import { CLAUDE_CLI_ENGINE, runEngineReview, DIFF_REVIEW_PROMPT, ENGINE_REVIEW_T
 import { runHelperCommand } from './cardExploration';
 import { JobRunner } from './jobRunner';
 import { BACKGROUND_PRIORITY, inAgentScope, inJobScope, killJobScope } from './agentScope';
+import { AgentSessions, agentSessionsHive, configureAgentSessions } from './agentSession';
 import { jailArgv } from './agentJail';
 import { bossJailOn } from './bossJail';
 import { UNITY_RESULTS_PRUNE_EVERY_MS, pruneUnityResults, unityResultsDirs } from './unityResultsPrune';
@@ -34,6 +35,7 @@ import { modelCatalogWarnings } from '../shared/modelCatalogCheck';
 import { engineFor, getEngineThresholds } from './engineChoice';
 import { createDesignReview, type DesignReviewJob } from './designReview';
 import { readConfig } from './config';
+import { claudeConfigDir } from './claudeConfigFence';
 import { expandTilde } from './fs';
 import { FOCUS_BACKFILL_DELAY_MS } from './hiveTypes';
 import { providerKeyRef } from './backendKeys';
@@ -44,7 +46,7 @@ import { inboxNudgeText } from '../shared/hiveNudge';
 import { getMessageRoute } from './messageRoutes';
 import { VAULT_PASS_PARK_GRACE_MS, VAULT_PASS_PUMP_MS } from './vaultPass';
 import { providerPreset } from '../shared/agentProvider';
-import { armAlwaysOnBeats, control, hive, hookServer, liveTimers, promptSubmits, ptyManager, restartPending, spawns, telemetry, watchRosterHome, turnsHeld } from './mainBoot';
+import { armAlwaysOnBeats, control, hive, hookServer, liveTimers, promptSubmits, ptyManager, restartPending, spawns, telemetry, watchRosterHome } from './mainBoot';
 import { integrationBroker, isKnownAgent, liveWorkers, memory, preservedWorktrees, reflector, syncMissions, teardownPty, externalRestartRecovered } from './mainPty';
 import { ensureDefaultMissions, ptyForAgent, syncContextTriggers, syncDormancyWithRoster } from './mainBeats';
 import { startWebhookDoneObserver, gotInstanceLock } from './mainSlack';
@@ -55,6 +57,7 @@ import { bootResume, reconcileMergeOnly } from './mainPool';
 import { agentWalk, engineTurns, pinUsable, stepBoundary } from './mainEngine';
 import { startEphemeralWorkerWatcher, workerTokensUsed } from './mainSpawnRequests';
 import { agentSdkScheduler, agentSdkWorker, ASK_RELAY_POLL_MS, askRelayTick, creditsJobBroker, creditsLedger, gamingModeMonitor, startDropFolderWatcher, unityBroker } from './mainBrokers';
+import { defaultUserData } from './appIdentity';
 import { startCrashGuard } from './campCrashGuard';
 import { externalRestartToken, EXTERNAL_RESTART_FILE, recoverExternalRestart } from './campExternalRestart';
 
@@ -164,7 +167,8 @@ export function installServices(): void {
     addCard: (card) => hive.addTask(card as never),
     mailBoss: (subject, body) => mailCampBoss(subject, body)
   });
-  hive.setMergeListener((m) => { void mergeReviewer.onMerged(m); void wwrReferenceRegen.onMerged(m); });
+  hive.setMergeListener((m) => { void wwrReferenceRegen.onMerged(m); });
+  hive.setMergeReviewListener((m) => { void mergeReviewer.onMerged(m); });
   designReview = createDesignReview({
     now: () => Date.now(),
     newScopeLastRound: () => readConfig().designNewScopeLastRound,
@@ -216,6 +220,8 @@ export function installServices(): void {
     notifyBoss: (subject, body) => { hive.send({ to: 'god', act: 'inform', subject, body, requires_reply: false }, 'design-review'); },
     ledger: (row) => { try { hive.appendLog(row as Parameters<typeof hive.appendLog>[0]); } catch { /* log unavailable */ } }
   });
+  hive.claudeWritableSetting = () => readConfig().claudeWritableDirs;
+  hive.claudeConfigDir = claudeConfigDir();
   hive.setDesignReviewObserver((cardId) => { void designReview.run(cardId).catch((e) => console.error('[design-review]', e)); });
   hive.setMergeReviewer(mergeReviewer);
   jobRunner = new JobRunner({
@@ -339,6 +345,7 @@ export function startCreditsJobBroker(): void {
   armLive(liveTimers, 'creditsJobTimer', () => { void creditsJobBroker.tick(); void mergeReviewer.tickReport(); hive.retryUnrunnableReviews(); void hive.retryInfraHolds().catch((e) => console.error('[merge infra hold retry]', e)); void designReview.retryNoEngine(((hive.tasks() as { tasks?: unknown[] }).tasks ?? []), designEngineUp).catch((e) => console.error('[design-review retry]', e)); });
   // Card 2441: a done waiting on its merge review or a replayed accept when the app stopped picks up again.
   void hive.resumeReviewWaits();
+  hive.resumeClaudeChanges();
   void designReview.resumePending(((hive.tasks() as { tasks?: unknown[] }).tasks ?? [])).catch((e) => console.error('[design-review resume]', e));
 }
 // Card 2493: long jobs (request_job) run here, in the agent's jail, never inside a worker's session.
@@ -459,7 +466,11 @@ export function logCampStartup(restart?: typeof campStartupRestart, windowId?: n
     log: (event) => hive.appendLog(event),
     mailBoss: mailCampBoss
   });
-  void checkOrphanLaunchers((event) => hive.appendLog(event));
+  void checkOrphanLaunchers((event) => hive.appendLog(event), {
+    packaged: app.isPackaged,
+    appImage: process.env.APPIMAGE,
+    defaultProfile: app.getPath('userData') === defaultUserData(app.getPath('appData')),
+  });
   const modelWarnings = modelCatalogWarnings(readConfig());
   if (modelWarnings.length) hive.appendLog({ kind: 'model-catalog-warning', warnings: modelWarnings });
   if (restart || externalStartupToken) hive.flushWritesSync();
@@ -470,10 +481,23 @@ export function logCampStartup(restart?: typeof campStartupRestart, windowId?: n
   }, FOCUS_BACKFILL_DELAY_MS);
 }
 
+/** Ends the sessions an earlier Camp or hive host left, before anything here can start one (agentSession.ts). */
+function endLeftoverSessions(): void {
+  const hiveRoot = hive.root();
+  if (!hiveRoot || !gotInstanceLock || agentSessionsHive() === hiveRoot) return;
+  const sessions = new AgentSessions({
+    hiveRoot, ledgerFile: join(hiveRoot, 'agent-sessions.json'), campPid, log: (row) => hive.appendLog(row as never)
+  });
+  configureAgentSessions(sessions);
+  // A sweep that threw is tried again by the first spawn, which then reports it.
+  try { sessions.sweep(); } catch (e) { console.error('[agent-session] sweep:', e); }
+}
+
 export function bootstrapHiveServices(): void {
   if (!hive.enabled()) return;
   hive.standingDispatcher = true;
   hive.ensureHive();
+  endLeftoverSessions();
   if (process.platform === 'linux' && gotInstanceLock) {
     const recovered = recoverExternalRestart(externalRestartPath, process.pid, hive.registry().agents,
       parkExternalRestartAgents, externalStartupToken);
@@ -496,7 +520,7 @@ export function bootstrapHiveServices(): void {
   if (campStartupRestart) hive.sweepAllInboxesStaleWrapup();
   else if (!externalStartupToken) logCampStartup();
   const hiveRoot = hive.root();
-  if (hiveRoot && !turnsHeld() && clearRestartPendingAtStart(hiveRoot)) {
+  if (hiveRoot && !restartPending.state() && clearRestartPendingAtStart(hiveRoot)) {
     hive.appendLog({ kind: 'restart-pending-cleared', by: 'harness', reason: 'app-start' });
   }
   setStallSink((r) => hive.appendLog({ ...r }));
@@ -542,6 +566,10 @@ export function bootstrapHiveServices(): void {
     const migrated = hive.migrateBackloggedDoingCards();
     if (migrated.length) console.log(`[backlogged-doing-migration] moved ${migrated.length} backlogged doing card(s) to todo: ${migrated.join(', ')}`);
   } catch (e) { console.error('[backlogged-doing-migration] failed:', e); }
+  try {
+    const gated = hive.migratePendingGates();
+    if (gated.length) console.log(`[pending-gate-migration] stamped ${gated.length} card(s): ${gated.join(', ')}`);
+  } catch (e) { console.error('[pending-gate-migration] failed:', e); }
   try {
     const stamped = hive.migrateDailyReviewOrigins();
     if (stamped.length) console.log(`[daily-review-origin] stamped ${stamped.length} card(s): ${stamped.join(', ')}`);

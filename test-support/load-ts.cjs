@@ -5,6 +5,8 @@ const os = require('node:os');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const ts = require('typescript');
+// Before any test can build a hive: folder removal ends the hive git still writing there.
+require('./hive-git-drain.cjs');
 
 const cache = new Map();
 

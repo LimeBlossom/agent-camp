@@ -18,6 +18,7 @@ import { claudeHelperArgv, helperConclusion, type HelperRun } from './claudeHelp
 import { settingEffort } from './effortSetting';
 import { GATE_REBASE, GATE_REBASE_ARGS, type GateResolution } from './gateResolution';
 import { cleanGitEnv } from './suiteNode';
+import { removeWorktreeGuarded } from './worktreeGuard';
 
 /** Conflicts in a large file need judgment: both roles run on the strongest model. */
 export const GATE_RESOLVER_MODEL = 'claude-opus-5-6';
@@ -262,7 +263,7 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
     };
     return { ok: true, plan: { repo, base, candidate: resolvedTip, rebasedFrom: original, resolution: record }, rounds, durationMs: now() - startedAt, notes };
   } finally {
-    await git(repo, ['worktree', 'remove', '--force', tree]);
+    await removeWorktreeGuarded(tree, { reason: 'gate conflict scratch tree', force: 1 }, (a) => git(repo, a)).out;
     rmSync(scratch, { recursive: true, force: true });
     await git(repo, ['worktree', 'prune']);
   }
@@ -281,7 +282,7 @@ export async function carryGateResolution(repo: string, base: string, held: Gate
     if (!tip || tip === base || (await git(repo, ['merge-base', '--is-ancestor', base, tip])).status !== 0) return null;
     return { ...held, resolved: tip, base, resolvedAt: new Date(now()).toISOString() };
   } finally {
-    await git(repo, ['worktree', 'remove', '--force', tree]);
+    await removeWorktreeGuarded(tree, { reason: 'gate conflict scratch tree', force: 1 }, (a) => git(repo, a)).out;
     rmSync(scratch, { recursive: true, force: true });
     await git(repo, ['worktree', 'prune']);
   }

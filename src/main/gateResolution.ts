@@ -44,6 +44,31 @@ export function withGateResolution(card: { gateResolutions?: unknown } | null | 
   return [...gateResolutionsOf(card).filter((r) => r.resolved !== next.resolved), next].slice(-GATE_RESOLUTIONS_KEPT);
 }
 
+/** The merge gate rebased the worker head `from` and moved the worker's branch to the result, `to`. */
+export interface GateRebase { from: string; to: string }
+
+/** Rebases kept per card: enough for every target move while one card waits; the oldest fall off. */
+const GATE_REBASES_KEPT = 50;
+
+function gateRebasesOf(card: { gateRebases?: unknown } | null | undefined): GateRebase[] {
+  const list = card?.gateRebases;
+  return Array.isArray(list) ? list.filter((r): r is GateRebase => FULL_SHA.test(String(r?.from)) && FULL_SHA.test(String(r?.to))) : [];
+}
+
+/** The card's gate rebases with `next` added, capped at GATE_REBASES_KEPT. */
+export function withGateRebase(card: { gateRebases?: unknown } | null | undefined, next: GateRebase): GateRebase[] {
+  return [...gateRebasesOf(card).filter((r) => r.to !== next.to), next].slice(-GATE_REBASES_KEPT);
+}
+
+/** `head` and every head the merge gate made it from, by the resolutions and rebases on the card, nearest first. */
+export function gateOriginsOf(card: { gateResolutions?: unknown; gateRebases?: unknown }, head: string): string[] {
+  const from = new Map([...gateResolutionsOf(card).map((r) => [r.resolved, r.original]), ...gateRebasesOf(card).map((r) => [r.to, r.from])]
+    .map(([to, was]) => [to.toLowerCase(), was.toLowerCase()] as const));
+  const chain = [head.toLowerCase()];
+  for (let at = from.get(chain[0]); at && !chain.includes(at); at = from.get(at)) chain.push(at);
+  return chain;
+}
+
 /** The heads `tip` was resolved from, nearest first: the original of the resolution that produced `tip`, then of the one that
  *  produced that original, and so on. Empty when `tip` is no recorded resolution. */
 export function resolvedFromChain(resolutions: readonly GateResolution[], tip: string): string[] {

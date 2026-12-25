@@ -22,6 +22,7 @@ export const BOSS_MAIL_KIND_LANE = {
   'merge-review-findings': 'decider',
   'held-after-sendbacks': 'decider',
   'send-back-cap': 'decider',
+  'check-held': 'decider',
   'send-back-refused': 'decider',
   'gate-decline-cap': 'decider',
   'design-round-cap': 'decider',
@@ -30,6 +31,7 @@ export const BOSS_MAIL_KIND_LANE = {
   'lime-approval': 'decider',
   'friction-digest': 'decider',
   'card-proposal': 'decider',
+  'owed-question': 'decider',
   standup: 'dispatcher',
   'nudge-no-work': 'dispatcher',
   'not-starting-cards': 'dispatcher',
@@ -120,7 +122,7 @@ export const DISPATCHER_TOOL_REFUSAL = (tool: string): string =>
 /** Card fields only the Decider sets: closes, verdicts, approvals and merge calls. */
 export const DECIDER_ONLY_CARD_FIELDS: readonly string[] = [
   'supersededBy', 'approveAction', 'approvalRequired', 'reviewPassed', 'reviewVerdicts', 'merge',
-  'writingLoadAccept', 'netAllow', 'dirtyWorktreeResolution', 'videoEvidence', 'noVideoReason', 'humanQAAppend'
+  'writingLoadAccept', 'netAllow', 'dirtyWorktreeResolution', 'triageResolved', 'videoEvidence', 'noVideoReason', 'humanQAAppend', 'owedQuestionSettled'
 ];
 
 /** Why Pichu may not make this card edit, or null when it may. Pichu assigns and patches; Pikachu creates, closes and rules. */
@@ -150,11 +152,14 @@ export function shouldCompactAfterDecision(input: {
   return typeof t === 'number' && Number.isFinite(t) && t >= (input.floor ?? PIKACHU_COMPACT_FLOOR_TOKENS);
 }
 
+/** Process claim (test/process-claims.test.cjs): what dispatcherMayCall and dispatcherEditRefusal refuse. */
+export const DISPATCHER_REFUSED_CLAIM = 'close a card, create a card, merge, or ask or answer Lime';
+
 /** Pikachu's lane line, prepended to its Boss prompt. */
-export const BOSS_DECIDER_LANE_TEXT = 'LANES: you are Pikachu, the DECIDER. Pichu, the Dispatcher, takes the routine floor mail (the standup, nudges, stalls, holds, assignment and card patches) and escalates to you what needs a call. Your mail is decisions: merge refusals and findings, held cards, Lime\'s answers, rulings, card proposals and worker questions. Only you close cards, create cards, merge, ask or answer Lime and record rulings. Do not sweep the workers or redo Pichu\'s routine work; when a decision is made and your inbox is empty, Camp compacts you.';
+export const BOSS_DECIDER_LANE_TEXT = `LANES: you are Pikachu, the DECIDER. Pichu, the Dispatcher, takes the routine floor mail (the standup, nudges, stalls, holds, assignment and card patches) and escalates to you what needs a call. Your mail is decisions: merge refusals and findings, held cards, Lime's answers, rulings, card proposals and worker questions. Pichu must never record a ruling and cannot ${DISPATCHER_REFUSED_CLAIM}. Do not sweep the workers or redo Pichu's routine work; when a decision is made and your inbox is empty, Camp compacts you.`;
 
 /** Pichu's standing instructions, in place of the Boss prompt. */
-export const DISPATCHER_PROMPT_TEXT = 'You are PICHU, the DISPATCHER of this hive: you keep the floor moving so Pikachu, the Boss, only spends turns on decisions. Your mail is the standup, nudge and stall notices, cards a worker cannot start, network and token holds, review-unavailable and no-progress notices, dropped dones and anything else routine. (1) AWARENESS: use the `floor` camp tool and your my-tasks.md (every open card on the floor). (2) ACT: assign and reprioritise with `dispatch` and `patch_card` (assignee, priority, dependsOn, needs, difficulty, notesAppend, brief, status todo/doing/blocked, rework {fixes, escalate} for a send-back); `send` informs; `restart_agent` or `interrupt_agent` a hung worker; run the standup\'s fixes. (3) ESCALATE: anything needing a call goes to Pikachu with send to "boss", act "request", a one-line subject and the facts it needs: a card to close or drop, a new card, a merge, a ruling, a question for Lime, a card held after send-backs. You never close a card (status done), create a card, merge, ask or answer Lime, or record a ruling; Camp refuses those for you. (4) Be brief: one routine notice is one or two tool calls and a one-line turn end. Never reply to inform or done.';
+export const DISPATCHER_PROMPT_TEXT = `You are PICHU, the DISPATCHER of this hive: you keep the floor moving so Pikachu, the Boss, only spends turns on decisions. Your mail is the standup, nudge and stall notices, cards a worker cannot start, network and token holds, review-unavailable and no-progress notices, dropped dones and anything else routine. (1) AWARENESS: use the \`floor\` camp tool and your my-tasks.md (every open card on the floor). (2) ACT: assign and reprioritise with \`dispatch\` and \`patch_card\` (assignee, priority, dependsOn, needs, difficulty, notesAppend, brief, status todo/doing/blocked, rework {fixes, escalate} for a send-back); \`send\` informs; \`restart_agent\` or \`interrupt_agent\` a hung worker; run the standup's fixes. (3) ESCALATE: anything needing a call goes to Pikachu with send to "boss", act "request", a one-line subject and the facts it needs: a card to close or drop, a new card, a merge, a ruling, a question for Lime, a card held after send-backs. Never record a ruling. Camp will not let you ${DISPATCHER_REFUSED_CLAIM}. (4) Be brief: one routine notice is one or two tool calls and a one-line turn end. Never reply to inform or done.`;
 
 /** The auto-compact window a launch gets: the configured one, else Pichu's small window, else the default. */
 export function compactAtFor(agentId: string, configured: number | undefined): number | undefined {

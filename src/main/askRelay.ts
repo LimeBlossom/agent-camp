@@ -10,6 +10,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { answerOpenAsks } from '../shared/taskLedger';
 import { approveAsked } from '../shared/approveAsked';
+import { heldVisualAnswer } from '../shared/visualAsk';
 import { classifyApproveAnswer, classifyAskAnswer } from './approvedMerge';
 import { isQuestionAnswer } from '../shared/askAnswerClass';
 import { readArchive } from '../shared/doneArchiveRead';
@@ -57,7 +58,7 @@ function archivedCard(hiveRoot: string, id: string): Raw | undefined {
   return readArchive(hiveRoot).get(id);
 }
 
-/** The card's latest answered, undismissed entry: where a boss-recorded approval lands. */
+/** The card's latest answered, undismissed entry. */
 function lastAnswered(card: Raw): QA | undefined {
   const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
   for (let i = qa.length - 1; i >= 0; i--) {
@@ -65,6 +66,14 @@ function lastAnswered(card: Raw): QA | undefined {
     if (isRaw(e) && typeof e.q === 'string' && e.a && !e.dismissedAt) return e as QA;
   }
   return undefined;
+}
+
+/** A recorded approval lands on the latest answered entry. When that one asked for no approval (a follow-up question), it lands
+ *  on the visual ask still held. */
+function recordTarget(card: Raw): QA | undefined {
+  const last = lastAnswered(card);
+  if (!last || approveAsked(card, last.q)) return last;
+  return (heldVisualAnswer(card) as QA | undefined) ?? last;
 }
 
 const isOpenEntry = (e: unknown): e is QA => isRaw(e) && typeof e.q === 'string' && !e.a && !e.dismissedAt;
@@ -119,7 +128,7 @@ export function writeAskAnswer(
     if (!target) return { ok: false, error: `card ${cardId} has no open ASK ME asked at ${askedAt} (list_open_asks shows the askedAt of each open ask)` };
   }
   const recorded = via === BOSS_RECORDED_VIA;
-  const open = recorded ? lastAnswered(card) : askedAt ? openAt(card, askedAt) : openQuestion(card);
+  const open = recorded ? recordTarget(card) : askedAt ? openAt(card, askedAt) : openQuestion(card);
   if (!open) return { ok: false, error: recorded ? `card ${cardId} has no answered ASK ME to record against` : `card ${cardId} has no open ASK ME` };
   if (recorded && classifyAskAnswer(open, answer) !== 'approve') return { ok: false, error: 'those words do not approve the merge: record one whole approve word from Lime (good, yes, ok, fine, it\'s fine, looks good, lgtm, ship it, ...) and put the rest of Lime\'s reply in your own note' };
   if (via === BOSS_CHAT_VIA && !approveAsked(card, open.q) && classifyApproveAnswer(answer) === 'approve') {
@@ -157,7 +166,7 @@ export function applyAskAnswers(hiveRoot: string, deps: ApplyDeps): number {
     }
     const card = cardsOf(deps.tasks()).find((t) => t.id === relay.cardId) ?? archivedCard(hiveRoot, relay.cardId);
     if (relay.via === BOSS_RECORDED_VIA) {
-      const answered = card && lastAnswered(card);
+      const answered = card && recordTarget(card);
       if (!card || !answered || answered.q !== relay.q || classifyAskAnswer(answered, relay.answer) !== 'approve') {
         deps.reject(relay, 'the ask it was recorded against is gone or its words do not approve');
         moveTo(dir, '.failed', f);

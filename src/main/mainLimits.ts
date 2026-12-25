@@ -31,7 +31,7 @@ import { isCreditsOnly } from './creditsOnly';
 import { WORKER_WAKE_IDLE_MS } from './workerWake';
 import { StallSkipLog } from './stallWork';
 import { type NudgeCard } from './todoNudge';
-import { tasksOf, dormantWakeReason } from '../shared/dormantWake';
+import { tasksOf } from '../shared/dormantWake';
 import type { AgentProvider } from '../shared/agentProvider';
 import { engineOutages, firstTurnWatch, hive, ptyManager, ptyToAgent, readCodexLimits, spawnStallWatch, stuckEscalator, telemetry, todoNudger, turnsHeld } from './mainBoot';
 import { liveWorkers, teardownPty } from './mainPty';
@@ -211,7 +211,7 @@ export async function limitBeat(): Promise<void> {
   }
 
   let beatTasks: ReturnType<typeof tasksOf> | null = null;
-  const hasWork = (id: string): boolean => dormantWakeReason(id, beatTasks ??= tasksOf(hive.tasks()), hive.inbox(id)) !== null;
+  const hasWork = (id: string): boolean => hive.ownWorkReason(id, beatTasks ??= tasksOf(hive.tasks()), hive.inbox(id)) !== null;
 
   const ALL_ENGINES: EngineId[] = ['codex', 'claude', 'agy', 'agy-claude'];
   const windows = engineWindows();

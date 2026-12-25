@@ -13,7 +13,9 @@ import { noteDoneQueued } from './outboxSkip';
 import { readStalls, stallShare } from './slicePressure';
 import { readMachineLoad } from './unityLoad';
 import type { ClearedCampSuite } from './hiveQueueReview';
-import { type HarnessFfMergeDeps, type HarnessFfMergeOutcome, type QueuedCampSuite, defaultGit, ffMergeRunsGit, handleHarnessFfMerge, patchKeyOf, prepareQueuedCampSuite, visualApprovalCovers } from './harnessFfMerge';
+import { type HarnessFfMergeDeps, type HarnessFfMergeOutcome, type QueuedCampSuite, defaultGit, ffMergeRunsGit, handleHarnessFfMerge, patchKeyOf, prepareQueuedCampSuite, recordedTipLanding, visualApprovalCovers } from './harnessFfMerge';
+import { resolveCommit } from './harnessFfMergeRepo';
+import { mergesOf } from './reviewVerdicts';
 import { type LandDeps, type LandOutcome, type LandScope, landAndPush } from './mergeLandPush';
 import { logRows } from './jsonlFollow';
 import { TARGET_UPSTREAM_KIND, type TargetHeld, type TargetUpstreamRow, type UpstreamGateDeps, gateTargetUpstream, reportTargetHeld } from './targetUpstream';
@@ -30,16 +32,15 @@ import { bisectGtBatchNarrowed, chainGtCandidate, gtTreeOf } from './gtMergeSuit
 import { gtSuiteGreenRow } from './gtSuiteKey';
 import { movedTargetGtGreen } from './gtGreenCarry';
 import { type GreenRun, hasSavedGreenHeadRows } from './hiveSuiteLanding';
-import { gateResolutionsOf, withGateResolution } from './gateResolution';
+import { gateResolutionsOf, withGateRebase, withGateResolution } from './gateResolution';
 import { hasOpenAsk } from '../shared/openAsk';
 import { infraCauseOf } from './hiveInfraHold';
 import { isBossMailTarget } from './bossMail';
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { oneLine } from './hiveDocs';
 import { mergeProjects } from './workspacePaths';
 import { planTaskMessage } from './taskPatch';
-import { raceDeadline } from './jobDeadline';
 import { laneSuiteRun } from './suiteLaneRuns';
 import { SuiteRowNote } from './suiteRowFields';
 import { reviewCardBrief } from './mergeReview';
@@ -203,7 +204,10 @@ export type GateDrainOwner = 'restart' | 'close' | 'external' | 'shutdown';
 
 /** Holds both suite lanes for a quit (card 857): the next link waits until every owner has released. */
 export function holdGateDrain(this: HiveManager, owner: GateDrainOwner): void {
-  if (!this.gateDrainWait) this.gateDrainWait = new Promise<void>((resolve) => { this.gateDrainRelease = resolve; });
+  if (!this.gateDrainWait) {
+    this.gateDrainWait = new Promise<void>((resolve) => { this.gateDrainRelease = resolve; });
+    this.gateHeldSince = Date.now();
+  }
   this.gateDrainHolds.add(owner);
 }
 
@@ -213,6 +217,8 @@ export function releaseGateDrain(this: HiveManager, owner: GateDrainOwner): void
   const release = this.gateDrainRelease;
   this.gateDrainWait = null;
   this.gateDrainRelease = null;
+  this.gateHeldEndedMs = this.gateHeldMs();
+  this.gateHeldSince = null;
   release?.();
 }
 
@@ -288,6 +294,20 @@ export function cardForSuiteBranch(this: HiveManager, branch: string): string | 
 
 
 type SuiteJob = HiveManager['campSuiteJobs'][number];
+
+/** The landed commit of a queued job's branch tip, when the card's merge record names it. A git failure answers null, so the job runs as queued. */
+function landedWhileQueued(hive: HiveManager, plan: QueuedCampSuite, cardId: string | undefined): string | null {
+  const card = cardId ? hive.cardRecord(cardId) as Record<string, unknown> | null : null;
+  if (!card || !mergesOf(card).some((m) => m.source)) return null;
+  const git = hive.ffMergeDeps?.git ?? defaultGit;
+  try {
+    // Read the branch where the merge step fetches it from: a separate clone's branch can be ahead of the repo's.
+    const tip = resolveCommit(resolve(plan.repo, plan.worktree), `refs/heads/${plan.branch}`, git);
+    return tip ? recordedTipLanding(card, plan.repo, plan.worktree, plan.target, tip, git) : null;
+  } catch {
+    return null;
+  }
+}
 /** Card 798: a branch the gate declined does not jump the queue again on its card's priority. At the declined tip it
  *  ranks as low (it would only fail again); at a new tip after two or more declines it ranks no higher than medium. */
 function declineCapOf(hm: HiveManager, declines: ReadonlyMap<string, QueueDecline>, nowMs: number): { capOf: (job: SuiteJob) => 'same-tip' | 'repeat-declined' | undefined; caps: Map<SuiteJob, 'same-tip' | 'repeat-declined' | undefined> } {
@@ -428,17 +448,14 @@ export function returnDeclinedToPool(this: HiveManager, d: { branch: string; rea
 
 
 
-/** One WWR gate run under its bound; the run is aborted when the bound passes. */
+/** One WWR gate run under its lane's bound (laneSuiteRun). */
 export async function runGtGate(this: HiveManager, plan: CampSuitePlan, target: string, branch = '', note = new SuiteRowNote()): Promise<CampSuiteResult> {
   return laneSuiteRun(this, 'gt', plan, async (abort) => {
     // Card 575: a run far past its usual time says where it is while it is still there.
     const slow = setTimeout(() => this.appendLog({ kind: 'gt-suite-slow', branch, phase: note.openPhases() }), GT_SUITE_SLOW_MS);
     slow.unref?.();
     try {
-      return await raceDeadline(this.gtSuiteRunner(plan, { signal: abort.signal, onPhase: note.phase, onRedBaseline: (red) => this.redBaselineSeen(red, target), onUnverified: (failed) => this.appendLog({ kind: 'gt-lane-output', target, ...failed }), onLane: (row) => this.appendLog({ kind: 'gt-gate-lane', target, ...row }) }), this.gtSuiteJobBoundMs, 'WWR gate');
-    } catch (error) {
-      abort.abort(error);
-      throw error;
+      return await this.gtSuiteRunner(plan, { signal: abort.signal, onPhase: note.phase, onRedBaseline: (red) => this.redBaselineSeen(red, target), onUnverified: (failed) => this.appendLog({ kind: 'gt-lane-output', target, ...failed }), onLane: (row) => this.appendLog({ kind: 'gt-gate-lane', target, ...row }) });
     } finally {
       clearTimeout(slow);
     }
@@ -448,8 +465,8 @@ export async function runGtGate(this: HiveManager, plan: CampSuitePlan, target: 
 
 
 /** The gate verdict for the WWR job at the head of the queue (see batchedGateResult). */
-export async function gtQueuedResult(this: HiveManager, plan: QueuedCampSuite, fresh: CampSuitePlan, cardId?: string, headBefore?: string, tested?: SuiteRowNote): Promise<CampSuiteResult> {
-  return batchedGateResult.call(this, plan, fresh, { runGate: (candidate) => { tested?.ran(candidate.candidate, false); return this.runGtGate(candidate, plan.target, plan.branch, tested); }, gtLane: true, logKind: 'gt-batch-gate', usedKind: 'gt-batch-verdict-used', cardId, headBefore });
+export async function gtQueuedResult(this: HiveManager, plan: QueuedCampSuite, fresh: CampSuitePlan, cardId?: string, headBefore?: string, tested?: SuiteRowNote, gate?: BatchGateRun): Promise<CampSuiteResult> {
+  return batchedGateResult.call(this, plan, fresh, { runGate: (candidate) => { tested?.ran(candidate.candidate, false); return this.runGtGate(candidate, plan.target, plan.branch, tested); }, gtLane: true, logKind: 'gt-batch-gate', usedKind: 'gt-batch-verdict-used', cardId, headBefore, gate });
 }
 
 
@@ -459,14 +476,19 @@ let batchSeq = 0;
 /** The gate verdict for the job at the head of a lane's queue. With other dones for the same repo and target waiting
  *  behind it in the same lane, one gate runs on all of them combined and only a red one bisects (bisectGtBatchNarrowed); each
  *  covered done then takes its verdict by candidate tree when its own job runs, and runs its own gate if its tree differs. */
-export async function batchedGateResult(this: HiveManager, plan: QueuedCampSuite, fresh: CampSuitePlan, lane: { runGate: (candidate: CampSuitePlan, files?: readonly string[]) => Promise<CampSuiteResult>; gtLane: boolean; logKind: string; usedKind: string; cardId?: string; headBefore?: string }): Promise<CampSuiteResult> {
+export async function batchedGateResult(this: HiveManager, plan: QueuedCampSuite, fresh: CampSuitePlan, lane: { runGate: (candidate: CampSuitePlan, files?: readonly string[]) => Promise<CampSuiteResult>; gtLane: boolean; logKind: string; usedKind: string; cardId?: string; headBefore?: string; gate?: BatchGateRun }): Promise<CampSuiteResult> {
   const git = this.ffMergeDeps?.git ?? defaultGit;
   const verdictKey = (tree: string): string => `${plan.repo}\0${tree}`;
   // A declined tip stays out of later batches whatever the base (card 877): its own job judges it, and rework is a new tip.
   const declinedKey = (tip: string): string => `${plan.repo}\0${tip}`;
   const laneKey = lane.gtLane ? 'gt' : 'camp';
   const runningSuite = [...this.runningSuites].find((r) => r.branch === plan.branch && r.lane === laneKey);
-  const runGate = (candidate: CampSuitePlan, files?: readonly string[]): Promise<CampSuiteResult> => {
+  const runGate = async (candidate: CampSuitePlan, files?: readonly string[]): Promise<CampSuiteResult> => {
+    // Card 914: a batch can be up to CAMP_BATCH_RUNS_MAX runs, so a drain waits for the run in flight and this one waits for the drain.
+    if (this.gateDrainWait) {
+      if (lane.gate) lane.gate.paused = true;
+      try { while (this.gateDrainWait) await this.gateDrainWait; } finally { if (lane.gate) lane.gate.paused = false; }
+    }
     if (runningSuite) { runningSuite.runs = (runningSuite.runs ?? 0) + 1; runningSuite.runStartedAtMs = Date.now(); }
     return lane.runGate(candidate, files);
   };
@@ -694,12 +716,15 @@ export function mergeProgress(this: HiveManager): MergeProgressSnapshot {
   });
 }
 
+/** A gate job on a suite lane; paused while it waits between suite runs for a drain to end. */
+export interface BatchGateRun { since: number; branch: string; paused?: boolean }
+
 /** Marks a lane's gate in flight for the quit drains (card 857); cleared however it ends. */
-export async function withBatchGateRun<T>(this: HiveManager, branch: string, run: () => Promise<T>): Promise<T> {
+export async function withBatchGateRun<T>(this: HiveManager, branch: string, run: (gate: BatchGateRun) => Promise<T>): Promise<T> {
   // Two Camp slots can each run a gate (card 3459): one ending must not clear the other's mark.
-  const entry = { since: Date.now(), branch };
+  const entry: BatchGateRun = { since: Date.now(), branch };
   this.batchGateRuns.add(entry);
-  try { return await run(); } finally { this.batchGateRuns.delete(entry); }
+  try { return await run(entry); } finally { this.batchGateRuns.delete(entry); }
 }
 
 
@@ -717,6 +742,7 @@ export function logSuiteLock(this: HiveManager, card: string | null, lock: { hel
  *  tips is reused (a restart between resolution and merge). Anything else returns the original failure with the reason added,
  *  so the existing send-back runs unchanged. */
 export async function resolveConflictAtGate(this: HiveManager, plan: QueuedCampSuite, prepared: ReturnType<typeof prepareQueuedCampSuite>, cardId: string | undefined, agentId?: string, stack?: GateConflictStack): Promise<ReturnType<typeof prepareQueuedCampSuite>> {
+  if (cardId && prepared.movedFrom) this.patchTask(cardId, { gateRebases: withGateRebase(this.cardRecord(cardId), { from: prepared.movedFrom, to: prepared.candidate }) } as Partial<Omit<HiveTask, 'id'>>);
   if (!('rebaseFailure' in prepared) || !prepared.conflict) return prepared;
   const { repo, target, branch } = plan;
   const startedAt = Date.now();
@@ -859,6 +885,14 @@ export function queueCampSuite(this: HiveManager, plan: ClearedCampSuite, isCurr
     const settleOwnInFlight = () => { if (inFlight) settleInFlight(Promise.resolve(jobLanding).catch(() => undefined)); };
     try {
       if (!isCurrent()) return;
+      // The head landed while this job waited, so there is nothing to test: the merge step reads the same record and skips it. The result is a failure, so it can never merge anything.
+      const landed = landedWhileQueued(this, plan, cardId);
+      if (landed) {
+        this.appendLog({ kind: 'suite-queue-state-dropped', branch: plan.branch, card: cardId, reason: 'merged', landed });
+        const landing = onResult({ repo: plan.repo, base: plan.base, candidate: plan.candidate, result: { ok: false, reason: `not run: ${plan.branch} is already on ${plan.target} as ${landed}`, failing: [] } });
+        if (landing && typeof (landing as Promise<unknown>).then === 'function') this.holdSuiteLaneFor(gtLane, landing as Promise<unknown>);
+        return;
+      }
       if (opts?.conflictOnly) {
         // Card 853: a batch pass found this tip conflicting with its target. It is judged now, out of turn, and goes back to its worker without waiting for the head of the queue; a conflict the gate resolved queues again with that resolution held.
         const startedAt = Date.now();
@@ -926,15 +960,10 @@ export function queueCampSuite(this: HiveManager, plan: ClearedCampSuite, isCurr
           : savedLine !== undefined
           ? { ...fresh, result: { ok: true, line: savedLine } }
           : { ...fresh, result: this.gateJudgment(plan.kind === 'GT'
-            ? await this.withBatchGateRun(plan.branch, () => this.gtQueuedResult(plan, fresh, cardId, headBefore, tested))
-            : await this.withBatchGateRun(plan.branch, () => this.batchedGateResult(plan, fresh, { gtLane: false, logKind: 'camp-batch-gate', usedKind: 'camp-batch-verdict-used', cardId, headBefore, runGate: (candidate, files) => laneSuiteRun(this, 'camp', candidate, async (abort) => {
+            ? await this.withBatchGateRun(plan.branch, (gate) => this.gtQueuedResult(plan, fresh, cardId, headBefore, tested, gate))
+            : await this.withBatchGateRun(plan.branch, (gate) => this.batchedGateResult(plan, fresh, { gate, gtLane: false, logKind: 'camp-batch-gate', usedKind: 'camp-batch-verdict-used', cardId, headBefore, runGate: (candidate, files) => laneSuiteRun(this, 'camp', candidate, (abort) => {
               tested.ran(candidate.candidate, !!files);
-              try {
-                return await raceDeadline(this.campSuiteRunner(candidate, { ...(files ? { files } : {}), signal: abort.signal, onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onRun: (run) => tested.timed(run.candidate, run.fileTimes), onSnapshotSetup: ({ setupMs }) => { snapshotSetupMs = Math.max(snapshotSetupMs ?? 0, setupMs); }, onSuiteFlake: (flake) => this.suiteFlakeSeen(meta?.cardId ?? null, flake, plan), onSuiteLock: (lock) => this.logSuiteLock(meta?.cardId ?? null, lock) }), this.campSuiteJobBoundMs, 'Camp suite');
-              } catch (error) {
-                abort.abort();
-                throw error;
-              }
+              return this.campSuiteRunner(candidate, { ...(files ? { files } : {}), signal: abort.signal, onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onRun: (run) => tested.timed(run.candidate, run.fileTimes), onSnapshotSetup: ({ setupMs }) => { snapshotSetupMs = Math.max(snapshotSetupMs ?? 0, setupMs); }, onSuiteFlake: (flake) => this.suiteFlakeSeen(meta?.cardId ?? null, flake, plan), onSuiteLock: (lock) => this.logSuiteLock(meta?.cardId ?? null, lock) });
             }) })), Boolean(onGateFailure)) };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1413,6 +1442,7 @@ export function settleApprovedMerge(this: HiveManager, task: HiveTask, action: A
     return { assignee: owner, boss: true };
   }
 
+  this.notifyMerged({ repo: action.repo, branch: action.branch, target: action.target, head: attempt.head, before: attempt.kind === 'merged' ? attempt.before : undefined });
   const sha = attempt.head.slice(0, 8);
   const picked = attempt.kind === 'merged' && attempt.mode === 'cherry-pick';
   const verb = picked ? `cherry-picked ${action.branch} onto ${action.target} (now ${sha}), scoped tests green`
@@ -1427,7 +1457,11 @@ export function settleApprovedMerge(this: HiveManager, task: HiveTask, action: A
   const p = plan({ status: 'done', result: review ? `${result}\n${review}` : result, notesAppend: result });
   const closed = !!p && this.patchTask(task.id, { ...p, approveAction: undefined });
   this.flushDeferredAsks();
+  const landedSha = attempt.kind === 'merged' ? attempt.head : attempt.tip;
+  // A cherry-pick copies the branch head of the attempt, which a rebase moves past the head Lime was asked about.
+  const source = (attempt.kind === 'merged' && attempt.tip) || action.head;
   if (!closed) {
+    this.recordCardMerge(task.id, { sha: landedSha, repo: action.repo, target: action.target, source });
     this.appendLog({ kind: 'approved-merge-exception', id: task.id, branch: action.branch, target: action.target, reason: 'merged, but the ledger refused to close the card' });
     this.mailBossAnswer(task, q, answer, `The harness ${verb} on Lime's approve, but the ledger refused to close the card; close it yourself.`, false, true);
     return { assignee: null, boss: true };
@@ -1435,7 +1469,7 @@ export function settleApprovedMerge(this: HiveManager, task: HiveTask, action: A
   this.appendLog({ kind: 'approved-merge', id: task.id, branch: action.branch, target: action.target, head: attempt.head, mode: attempt.kind === 'merged' && picked ? 'cherry-pick' : attempt.kind });
   const cleanup = this.postMergeCloseout({
     repo: action.repo, worktree: action.worktree, branch: action.branch, target: action.target,
-    head: attempt.kind === 'merged' ? attempt.head : attempt.tip,
+    head: landedSha, source,
     ...(attempt.kind === 'merged' ? { before: attempt.before } : {}), workerId: assignee, picked
   }, 'approved-merge-cleanup', task.id);
   if (mergedWorkerMailNeeded(cleanup, attempt.worktreeProblem)) this.send({ to: assignee, act: 'inform', subject: `MERGED ${task.id}: ${action.branch} into ${action.target} (${sha})`, body: mergedWorkerBody(task, action, answer, attempt.head, cleanup, attempt.worktreeProblem, picked ? 'cherry-pick' : 'fast-forward', pushed) }, 'harness');

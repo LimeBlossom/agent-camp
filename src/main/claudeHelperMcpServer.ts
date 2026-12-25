@@ -5,6 +5,7 @@
  * Each launch asks the live Camp HookServer for eligible providers. Newline-delimited JSON-RPC.
  */
 
+import { launchFolder } from './sessionFolder';
 import { spawn } from 'node:child_process';
 import { createConnection } from 'node:net';
 import { isAbsolute } from 'node:path';
@@ -88,6 +89,8 @@ async function resolvePlan(mode: HelperMode): Promise<HelperPlan> {
   };
 }
 
+const sessionFolder = launchFolder();
+
 async function handle(req: Rpc): Promise<void> {
   const { id, method, params } = req;
   if (id === undefined || id === null) return;
@@ -105,9 +108,9 @@ async function handle(req: Rpc): Promise<void> {
       const name = typeof params?.name === 'string' ? params.name : '';
       const args = (params?.arguments && typeof params.arguments === 'object' ? params.arguments : {}) as Record<string, unknown>;
       send({ id, result: await handleHelperMcpCall(name, args, {
-        run, cwd: process.cwd(), resolvePlan, agentDir: process.env.AGENT_DIR || undefined,
+        run, cwd: sessionFolder, sessionFolder, resolvePlan, agentDir: process.env.AGENT_DIR || undefined,
         inspectWithCodex: async (task, model, codexCommand, effort) => codexCommand
-          ? runCodexInspection(codexCommand, task, model, process.cwd(), process.env.CODEX_HOME, effort)
+          ? runCodexInspection(codexCommand, task, model, sessionFolder, process.env.CODEX_HOME, effort)
           : undefined,
         onUsage: async (usage) => { await campRequest('HelperUsage', { model: usage.model, input: usage.input, output: usage.output, cache_read: usage.cacheRead, cache_creation: usage.cacheCreation });  },
         onRefusal: async ({ provider, model, local }, message, resetAtMs) => {

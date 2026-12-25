@@ -3,7 +3,7 @@ import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'nod
 import { join } from 'node:path';
 import { isBacklogged } from '../shared/backlog';
 import { hasOpenAsk } from '../shared/openAsk';
-import { restartPendingStatus } from '../shared/restartPendingStatus';
+import { type RestartPhase, restartPendingStatus, restartPhaseText } from '../shared/restartPendingStatus';
 
 /** Published in the hive root for the Boss's floor tool; main owns the switch itself. */
 export const RESTART_PENDING_FILE = 'restart-pending.json';
@@ -89,6 +89,8 @@ export interface RestartPendingState {
   working: RestartPendingWorker[];
   /** Open tool calls and maintenance, each naming who holds it, for the banner. */
   waiting?: string[];
+  /** 'gate' while a merge test runs: only the suite lanes are held. Absent on an older switch: it holds turns. */
+  phase?: Exclude<RestartPhase, 'settle'>;
   firedAt?: string;
 }
 
@@ -99,6 +101,8 @@ export interface FloorWork {
   inToolCall: string[];
   /** Merge, autobuild or wrap-up in progress. */
   maintenance: string[];
+  /** Branches of the merge tests in flight. */
+  gates?: string[];
 }
 
 interface Card { id?: unknown; status?: unknown; assignee?: unknown; humanQA?: unknown; backloggedAt?: unknown; verifying?: unknown }
@@ -257,15 +261,26 @@ export const RESTART_PENDING_REFUSAL = 'A Camp shutdown is pending: new cards wa
 
 /** A live worker's own start (status to doing) of a card in any status but doing (todo, blocked, rework, review, done: a reopen is a start too), while the switch is on. */
 export function restartPendingRefusal(state: RestartPendingState | null, cardId: string, patch: { status?: unknown }, ledger: readonly Card[]): string | null {
-  if (state?.kind !== 'shutdown' || patch.status !== 'doing') return null;
+  if (!newTurnHeld(state) || patch.status !== 'doing') return null;
   const card = ledger.find((t) => t?.id === cardId);
   if (!card || card.status === 'doing') return null;
   return RESTART_PENDING_REFUSAL;
 }
 
-/** The one check every wake path asks: while a shutdown is pending no new turn starts. A running turn finishes. */
+/** The one check every wake path asks: once a pending shutdown has no merge test left to wait for, no new turn starts. A
+ *  running turn finishes. */
 export function newTurnHeld(state: RestartPendingState | null): boolean {
-  return state?.kind === 'shutdown';
+  return state?.kind === 'shutdown' && state.phase !== 'gate';
+}
+
+/** The lanes are held from the request, so once the last gate has ended no other starts and 'tools' is final. */
+function phaseWith(phase: RestartPendingState['phase'], work: FloorWork): NonNullable<RestartPendingState['phase']> {
+  return phase !== 'tools' && work.gates?.length ? 'gate' : 'tools';
+}
+
+/** The parked sessions to end now: none while a merge test runs, since work goes on until it ends. */
+export function parkedToEnd(state: RestartPendingState | null, work: FloorWork): string[] {
+  return !state || phaseWith(state.phase, work) === 'gate' ? [] : work.parked ?? [];
 }
 
 /** Every dormant wake is held while a shutdown is pending: mail and doing cards queue until the next start. */
@@ -282,10 +297,11 @@ export function spawnHeldByRestart(state: RestartPendingState | null, f: { hasMa
 
 export function restartPendingLines(state: RestartPendingState | null): string[] {
   if (!state) return [];
+  const phase = `${restartPhaseText(state.phase ?? 'tools')} Then`;
   return [
     state.kind === 'shutdown'
-      ? `SHUTDOWN PENDING (set by ${state.by} at ${agentClock(state.since)}): no new turns start; Camp quits at the first turn boundary and doing cards resume after the next start.`
-      : `RESTART PENDING (set by ${state.by} at ${agentClock(state.since)}): no new turns start; Camp restarts at the first turn boundary and doing cards resume in fresh sessions after it.`,
+      ? `SHUTDOWN PENDING (set by ${state.by} at ${agentClock(state.since)}): ${phase} Camp quits at the first turn boundary, and doing cards resume after the next start.`
+      : `RESTART PENDING (set by ${state.by} at ${agentClock(state.since)}): ${phase} Camp restarts at the first turn boundary, and doing cards resume in fresh sessions after it.`,
     restartPendingStatus(state)
   ];
 }
@@ -341,9 +357,9 @@ export class RestartPending {
       return { ok: false, error: 'A Camp restart is already pending: cancel it before shutting Camp down.' };
     }
     const inFlight = ledger.flatMap((t) => (t && typeof t.id === 'string' && !isBacklogged(t) && (t.status === 'doing' || t.status === 'blocked' || (t.status === 'todo' && !!t.verifying)) ? [t.id] : []));
-    this.current = { since: this.now().toISOString(), by, kind, inFlight, working: work.working };
+    this.current = { since: this.now().toISOString(), by, kind, inFlight, working: work.working, phase: phaseWith(undefined, work) };
     this.publish();
-    this.deps.log({ kind: 'restart-pending', by, pendingKind: kind, working: work.working.map((w) => w.agentId) });
+    this.deps.log({ kind: 'restart-pending', by, pendingKind: kind, phase: this.current.phase, working: work.working.map((w) => w.agentId) });
     this.check(work);
     return { ok: true, already: false };
   }
@@ -362,12 +378,14 @@ export class RestartPending {
     const state = this.current;
     if (!state || state.firedAt) return false;
     const waiting = [...work.inToolCall.map((id) => `${id} is in a tool call.`), ...work.maintenance];
-    if (JSON.stringify(state.working) !== JSON.stringify(work.working) || JSON.stringify(state.waiting ?? []) !== JSON.stringify(waiting)) {
+    const phase = phaseWith(state.phase, work);
+    if (state.phase !== phase || JSON.stringify(state.working) !== JSON.stringify(work.working) || JSON.stringify(state.waiting ?? []) !== JSON.stringify(waiting)) {
       state.working = work.working;
       state.waiting = waiting;
+      state.phase = phase;
       this.publish();
     }
-    if (!floorIdle(work)) return false;
+    if (phase === 'gate' || !floorIdle(work)) return false;
     state.firedAt = this.now().toISOString();
     this.publish();
     const kind: RestartPendingKind = 'shutdown';

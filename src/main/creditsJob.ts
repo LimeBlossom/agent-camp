@@ -17,6 +17,7 @@ import { StringDecoder } from 'node:string_decoder';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { join, relative, isAbsolute, basename } from 'node:path';
 import { JAIL_BWRAP, withJail, type JailPlan } from './agentJail';
+import { agentSessions } from './agentSession';
 /** Cards 1480/1454: a reply whose REVIEW block is a billing error and whose usage row says is_error (review prose quoting the text has is_error false). merge-review.mjs then throws the same error, so the exit code may be 1. */
 export function isCreditRefusalReply(out: string): boolean {
   const block = /REVIEW_BEGIN\n([\s\S]*?)\nREVIEW_END/.exec(out);
@@ -170,7 +171,7 @@ export class CreditsJobBroker {
     if (!key) return { ok: false, stdout: 'no Console key is stored as apikey:anthropic' };
     const why = this.deps.ledger?.().refusal() ?? this.reserveRefusal(opts.kind ?? 'camp-job', opts.agentId ?? 'camp', jobId);
     if (why) return { ok: false, stdout: `refused: ${why}` };
-    const { code, out, timedOut, aborted } = await this.exec(script, args, Math.min(CREDITS_JOB_MAX_TIMEOUT_SEC, timeoutSec), key, opts.onData, opts.signal, opts.jail);
+    const { code, out, timedOut, aborted } = await this.exec(script, args, Math.min(CREDITS_JOB_MAX_TIMEOUT_SEC, timeoutSec), key, opts.agentId ?? null, opts.onData, opts.signal, opts.jail);
     const metered = { costUsd: 0 };
     this.logUsage(out, opts.agentId ?? 'camp', jobId, opts.cumulativeSessions, metered, opts.kind === 'merge-review' ? { cardId: opts.cardId } : undefined);
     if (code !== 0 && isBillingError(out)) this.deps.ledger?.().exhaust(`camp job ${jobId} output reported a billing error`);
@@ -224,20 +225,25 @@ export class CreditsJobBroker {
     return calls;
   }
 
-  /** Spawns the script with the minimal env plus the key; the returned output has the key redacted. */
-  private async exec(script: string, args: string[], timeoutSec: number, key: string, onData?: (chunk: string) => void, signal?: AbortSignal, jail?: JailPlan): Promise<{ code: number | null; out: string; timedOut: boolean; aborted: boolean }> {
+  /** Spawns the script as a session of agentId (null: Camp's own) with the minimal env plus the key; the returned output has the key redacted. */
+  private async exec(script: string, args: string[], timeoutSec: number, key: string, agentId: string | null, onData?: (chunk: string) => void, signal?: AbortSignal, jail?: JailPlan): Promise<{ code: number | null; out: string; timedOut: boolean; aborted: boolean }> {
     const parent = (this.deps.parentEnv ?? ((): Record<string, string | undefined> => process.env))();
     const node = this.deps.nodeBin?.() ?? { bin: process.execPath, env: { ELECTRON_RUN_AS_NODE: '1' } };
     const env: Record<string, string> = { ...node.env };
     for (const k of KEPT_ENV) if (parent[k]) env[k] = parent[k] as string;
     env[CREDITS_JOB_KEY_ENV] = key;
+    const run = withJail(node.bin, [script, ...args], jail, this.deps.jailBin?.() ?? JAIL_BWRAP);
+    const sessions = agentSessions();
+    const session = sessions.prepare({ agentId, ...run, env });
+    if (!session.ok) return { code: null, out: session.error, timedOut: false, aborted: false };
     const r = await new Promise<{ code: number | null; out: string; timedOut: boolean; aborted: boolean }>((resolve) => {
       let aborted = false;
       const out = new TailCappedOutput();
       let spawnError = '';
       let timedOut = false;
-      const run = withJail(node.bin, [script, ...args], jail, this.deps.jailBin?.() ?? JAIL_BWRAP);
-      const child = spawn(run.file, run.args, { cwd: join(script, '..'), env, stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(session.file, session.args, { cwd: join(script, '..'), env: session.env, stdio: ['ignore', 'pipe', 'pipe'] });
+      const pid = child.pid;
+      if (agentId && pid !== undefined) sessions.started({ agentId, pid, unit: session.unit });
       const emit = (clean: string): void => {
         if (!clean) return;
         out.append(clean);
@@ -252,6 +258,7 @@ export class CreditsJobBroker {
       child.on('error', (e) => { spawnError += `spawn error: ${e.message}\n`; });
       child.on('close', (c) => {
         clearTimeout(timer);
+        if (agentId && pid !== undefined) sessions.ended(pid);
         signal?.removeEventListener('abort', onAbort);
         for (const r of redactors) emit(r.flush());
         if (spawnError) out.append(spawnError);
@@ -296,7 +303,7 @@ export class CreditsJobBroker {
     );
     const args = Array.isArray(req.args) ? req.args.filter((a): a is string => typeof a === 'string') : [];
     const started = Date.now();
-    const { code, out, timedOut } = await this.exec(script, args, timeoutSec, key);
+    const { code, out, timedOut } = await this.exec(script, args, timeoutSec, key, agentId);
     const clean = out;
     writeFileSync(join(outDir, 'stdout.txt'), clean);
 

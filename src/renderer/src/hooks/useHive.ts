@@ -27,7 +27,6 @@ import type { AgentProvider } from '../../../shared/agentProvider';
 import { isDurableRole, preferredAgentRole, roleForHiveSpawn } from '../../../shared/agentRole';
 import { inboxNudgeText, isInboxNudge, liveWakeIds, isProgressOnly, isWorkStartPrompt, nudgeForWakeMode } from '../../../shared/hiveNudge';
 import { dormantWakeReason, tasksOf, wakeRequestPlan } from '../../../shared/dormantWake';
-import { openCards } from '../../../shared/openCards';
 import { deliveryHeldByLimit, type LimitWaits } from '../../../shared/limitHold';
 import { queueHoldChanges, type QueueHold } from '../../../shared/queueHold';
 import { createDrainTurnGate } from '../../../shared/queueTurnGate';
@@ -132,6 +131,9 @@ function submitToPty(
 ): Promise<void> {
   const prev = writeChains.get(ptyId) ?? Promise.resolve();
   const next = prev.catch(() => { /* a failed prior write must not stall the chain */ }).then(async () => {
+    // An installer may own this terminal; type only once the agent has replaced it.
+    const installed = await window.cth.installSettled(ptyId);
+    if (installed && !installed.ok) throw new Error(installed.error ?? `no agent in pty: ${ptyId}`);
     await waitForTerminalReady(ptyId, provider);
     const payload = ptyPayload(text, provider);
     // writePty NEVER rejects for a dead pty — it resolves { ok:false, error:
@@ -139,11 +141,11 @@ function submitToPty(
     // successful (the queue-drain then destroyed the message it had already
     // popped, #36). Surface the failure as a rejection; the chain itself is
     // immune (the prev.catch above absorbs it for the next writer).
-    const wrote = await window.cth.writePty(ptyId, payload);
+    const wrote = await window.cth.submitPty(ptyId, payload);
     if (!wrote?.ok) throw new Error(wrote?.error ?? `pty write failed: ${ptyId}`);
     await new Promise((r) => setTimeout(r, 140));
     const pressEnter = async (): Promise<void> => {
-      const submitted = await window.cth.writePty(ptyId, '\r');
+      const submitted = await window.cth.submitPty(ptyId, '\r');
       if (!submitted?.ok) throw new Error(submitted?.error ?? `pty write failed: ${ptyId}`);
     };
     // Engines whose hooks report UserPromptSubmit (Gemini and Antigravity translate
@@ -495,10 +497,15 @@ export function useHive(config: HarnessConfig | null): void {
       // through the per-pty submit chain, so they're strictly sequential and can't
       // jam together; the boot-grace window keeps the inbox-wake/drain loops off
       // Michael until he's settled. The live-PTY branch above skips this entirely.
-      const resumedGod = res.resumed === true;
-      bootGraceUntil.current[GOD_ID] = Date.now() + BOOT_GRACE_MS;
+      // Held until the start prompts are in, however long an install takes.
+      bootGraceUntil.current[GOD_ID] = Infinity;
       void (async () => {
         try {
+          // Without the CLI this spawn was its installer; the start values come from the relaunch.
+          const started = (await window.cth.installSettled(GOD_PTY)) ?? res;
+          if (!started.ok) { useStore.getState().setGodStatus('failed'); return; }
+          const resumedGod = started.resumed === true;
+          bootGraceUntil.current[GOD_ID] = Date.now() + BOOT_GRACE_MS;
           const remoteCommand = remoteControlCommandForProvider(godProvider, godName);
           if (remoteCommand) {
             // settleMs pauses the chain ~1.5s after /remote-control before the
@@ -509,7 +516,7 @@ export function useHive(config: HarnessConfig | null): void {
           // main process hands it back as seedPrompt, typed FIRST (identity), then the
           // orientation kick; a boot-resumed Boss gets only its resume line (card 2418).
           // Serialized via writeChains so they can't jam. (ondev-b)
-          const prompts = bossBootPrompts({ resumed: resumedGod, kickoff: res.kickoff, seedPrompt: res.seedPrompt, startDelivered: res.startDelivered, initialPrompt: INITIAL_GOD_PROMPT });
+          const prompts = bossBootPrompts({ resumed: resumedGod, kickoff: started.kickoff, seedPrompt: started.seedPrompt, startDelivered: started.startDelivered, initialPrompt: INITIAL_GOD_PROMPT });
           for (const prompt of prompts) {
             if (cancelled) break;
             await submitToPty(GOD_PTY, prompt, godProvider);
@@ -951,11 +958,10 @@ export function useHive(config: HarnessConfig | null): void {
           if (why) due.push({ a, why });
         }
         // Main is authoritative: this window may have missed the closing-time event. One batched read for the due agents (card 1896).
-        const modes: Record<string, string> = due.length ? await window.cth.hiveWakeModes(due.map((d) => d.a.id)).catch(() => ({})) : {};
+        const modes: Record<string, string> = due.length ? await window.cth.hiveDormantWakeModes(due.map((d) => d.a.id)).catch(() => ({})) : {};
         for (const { a, why } of due) {
           if ((modes[a.id] ?? 'normal') !== 'normal') continue;
-          const next = openCards(a.id, tasks)[0];
-          const claim = next?.assignment === 'pool' && !why.messageIds.length ? next.claimId : undefined;
+          const claim = why.messageIds.length ? undefined : await window.cth.hivePoolClaim(a.id);
           if (wakeDormantAgent(a.id, config, false, claim)) {
             console.log('[dormant] waking', a.id, why);
           }

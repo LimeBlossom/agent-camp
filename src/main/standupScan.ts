@@ -50,8 +50,8 @@ export async function scanForStandup(input: StandupScanInput, log: (row: LogRow)
       try { cited = vaultCitedScratchPaths(obsidianVaults(registered), scratch, agentIds); } catch (e) {
         skipped = `Scratch clean-up skipped: the vault could not be read for cited paths (${String((e as Error).message ?? e)}).`;
       }
-      const reclaim = cited && await runReclaim(list, { scratchRoot: scratch, agents, tasks, cited, dryRun: false, nowMs, waits, log });
-      const holding = cited && await runScratchHolding({ scratchRoot: scratch, agentIds, agents, tasks, cited, dryRun: false, nowMs, log });
+      const reclaim = cited && await runReclaim(list, { scratchRoot: scratch, hiveRoot, agents, tasks, cited, dryRun: false, nowMs, waits, log });
+      const holding = cited && await runScratchHolding({ scratchRoot: scratch, hiveRoot, agentIds, agents, tasks, cited, dryRun: false, nowMs, log });
       const removed = new Set([...(reclaim?.removed ?? []), ...(reclaim?.archived ?? [])].map((r) => r.path));
       const rest = list.filter((l) => !removed.has(l.path));
       safeLeftovers = triageLeftovers(rest, nowMs, waits.finishedMs).safe.length;

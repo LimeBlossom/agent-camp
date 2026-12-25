@@ -66,6 +66,21 @@ function rig(t, extraDeps = {}) {
   return { root, agentDir, resultsDir, running, mail, logs, broker, fakeUnity, priorOwner, result, tickUntilResult };
 }
 
+test('an adopted run hung at editor startup is recorded with its process state and ended, with no rerun', async (t) => {
+  const r = rig(t, { startupStallMinutes: () => 0.01, stallNow: () => Date.now() + 60_000 });
+  r.priorOwner();
+  const pid = r.fakeUnity();
+  fs.writeFileSync(path.join(r.resultsDir, 'unity.log'), '[MODES] Loading mode Default (0)\nUnloading 22 Unused Serialized files\n');
+  const result = await r.tickUntilResult();
+  assert.ok(result, 'the adopted run got a result');
+  assert.match(result.reason, /hung while starting the editor/);
+  assert.equal(await waitDead(pid), true);
+  const rows = r.logs.filter((e) => e.kind === 'unity-startup-hang');
+  assert.deepEqual(rows.map((e) => e.runId), ['w1/req-1']);
+  assert.match(fs.readFileSync(rows[0].state, 'utf8'), new RegExp(`== process ${pid}: sh -c sleep 300`));
+  assert.equal(r.logs.some((e) => e.kind === 'unity-startup-rerun'), false);
+});
+
 test('owner.json records the run as well as its Camp: start time, timeout and project', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'unity-owner-'));
   t.after(() => rmTree(dir));
@@ -146,6 +161,29 @@ test('an adopted run past its timeout is killed as a group and gets the timeout 
   assert.equal(await waitDead(pid), true, 'the run was killed');
   assert.equal(result.ok, false);
   assert.match(result.reason, /timed out/);
+});
+
+test('an adopted run still in its first asset import is not timed out by the timeout it asked for', async (t) => {
+  const r = rig(t);
+  r.priorOwner({ startedMs: Date.now() - 700_000, timeoutSec: 600 });
+  fs.writeFileSync(path.join(r.resultsDir, 'unity.log'), 'Start importing Assets/a.png using Guid(0)\n');
+  const pid = r.fakeUnity();
+  await r.broker.tick();
+  await r.broker.tick();
+  assert.equal(r.broker.activeRuns().length, 1, 'still running');
+  assert.equal(alive(pid), true);
+  assert.equal(r.result(), null);
+});
+
+test('an adopted run is timed from the import end its last Camp recorded, and its result names the part', async (t) => {
+  const r = rig(t);
+  r.priorOwner({ startedMs: Date.now() - 1_000_000, timeoutSec: 600, importEndedMs: Date.now() - 700_000 });
+  fs.writeFileSync(path.join(r.resultsDir, 'unity.log'), 'Start importing Assets/a.png using Guid(0)\nApplication.AssetDatabase Initial Refresh End\n');
+  const pid = r.fakeUnity();
+  const result = await r.tickUntilResult();
+  assert.equal(await waitDead(pid), true, 'the run was killed');
+  assert.match(result.reason, /^timed out after 600s; .*ran out in: test, after an import of 1 asset in 300 s/);
+  assert.equal(result.ranOut, 'test');
 });
 
 test('a run that ended while no Camp was running gets its real result from unity.log at boot', async (t) => {

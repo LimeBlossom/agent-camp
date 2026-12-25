@@ -7,7 +7,7 @@ export const SAVE_OPPORTUNITY = 'save_opportunity';
 
 export const SAVE_OPPORTUNITY_TOOL: McpToolDefinition = {
   name: SAVE_OPPORTUNITY,
-  description: "Track something that is lost for good after a closing date (an application, event sign-up, filing, renewal) with the dated steps to make it, or change one. Without id it adds one (title and closes required); with id it changes only the fields given. The work itself stays in cards: give a step its cardId and it is done when that card closes. A step with the cardId or id of another opportunity's step is shared, and finishing it finishes it for both. Current ones are in <hive>/opportunities.json. Returns the opportunity and step ids.",
+  description: "Track something that is lost for good after a closing date (an application, event sign-up, filing, renewal) with the dated steps to make it, or change one. Without id it adds one (title and closes required); with id it changes only the fields given. The work itself stays in cards: link the cardId doing all of a step; its close ticks it. A step with the cardId or id of another opportunity's step is shared, and finishing it finishes it for both. Current ones are in <hive>/opportunities.json. Returns the opportunity and step ids.",
   inputSchema: {
     type: 'object',
     properties: {

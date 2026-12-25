@@ -174,7 +174,7 @@ const scanDeps = (now) => ({
 async function reclaimPlan(f) {
   const now = Date.now() + (LEFTOVER_IDLE_DAYS + 2) * DAY;
   const list = await scanLeftovers([f.repo], [], {}, scanDeps(now));
-  return runReclaim(list, { scratchRoot: f.scratch, agents: [], tasks: [], cited: [], dryRun: true, nowMs: now, log: () => { throw new Error('a dry run logged'); } }, realReclaimDeps);
+  return runReclaim(list, { scratchRoot: f.scratch, hiveRoot: path.join(f.scratch, 'no-hive'), agents: [], tasks: [], cited: [], dryRun: true, nowMs: now, log: () => { throw new Error('a dry run logged'); } }, realReclaimDeps);
 }
 
 test('the scratch cleanup would remove an idle worktree holding only noise, and keeps one with a real file', async (t) => {

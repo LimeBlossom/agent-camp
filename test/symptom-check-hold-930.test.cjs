@@ -196,6 +196,139 @@ test('pending head read keeps the hold without a verdict', async (t) => {
   assert.equal(held.readPending, true, 'the suite lane sweep must know this done is coming back');
 });
 
+// A done sent the way finish_card sends it: with a receiptId the tool waits on. Seeded from task-20261222091108-636.
+const sendWithReceipt = (f, id) => fs.writeFileSync(path.join(f.home, 'hive', 'agents', 'w1', 'outbox', `${id}.json`),
+  JSON.stringify({ act: 'done', to: 'boss', cardId: 'fix-1', receiptId: id, subject: 'fix-1 done', body: 'Implemented fix-1' }));
+const receiptOf = (f, id) => {
+  const p = path.join(f.home, 'hive', 'agents', 'w1', 'outbox', '.receipts', `${id}.json`);
+  return fs.existsSync(p) ? JSON.parse(fs.readFileSync(p, 'utf8')) : undefined;
+};
+const orphanSha = (r) => {
+  r.git('checkout', '-q', '--orphan', 'other'); fs.writeFileSync(path.join(r.dir, 'o.txt'), 'o'); r.git('add', '.'); r.git('commit', '-qm', 'orphan');
+  const sha = r.git('rev-parse', 'HEAD'); r.git('checkout', '-q', 'w1/fix-1');
+  return sha;
+};
+
+test('the receipt of a done held on a stale parentSha names it, and so does the receipt of a resend', async (t) => {
+  const r = repo(t); const unrelated = orphanSha(r);
+  const f = await floor(t, r, { symptomCheck: sc(r, { parentSha: unrelated }) });
+  for (const id of ['edit-first', 'edit-resend']) {
+    sendWithReceipt(f, id); await f.pass();
+    const got = receiptOf(f, id);
+    assert.equal(got?.outcome, 'refused', id);
+    assert.match(got.reason, new RegExp(`parentSha ${unrelated} is not an ancestor`), id);
+    assert.doesNotMatch(got.reason, /pending/, id);
+  }
+  assert.equal(f.workerMail().length, 1, 'mailed once for the one reason');
+});
+
+test('while the head read is in flight the receipt says held, and a resend of the same check repeats the known reason', async (t) => {
+  const r = repo(t); const unrelated = orphanSha(r);
+  const f = await floor(t, r, { symptomCheck: sc(r, { parentSha: unrelated }) });
+  const real = f.hive.gitPends;
+  f.hive.gitPends = () => true;
+  sendWithReceipt(f, 'edit-first'); await f.pass();
+  const first = receiptOf(f, 'edit-first');
+  assert.equal(first.outcome, 'held');
+  assert.match(first.reason, /held.*replays itself.*send no done again/);
+  f.hive.gitPends = real;
+  await f.pass();
+  assert.match(receiptOf(f, 'edit-first').reason, /not an ancestor/, 'the verdict replaces the held receipt');
+  f.hive.gitPends = () => true;
+  sendWithReceipt(f, 'edit-resend'); await f.pass();
+  const again = receiptOf(f, 'edit-resend');
+  assert.equal(again.outcome, 'held');
+  assert.match(again.reason, new RegExp(`parentSha ${unrelated} is not an ancestor`));
+  f.hive.gitPends = real;
+  f.patch({ symptomCheck: sc(r, { parentSha: unrelated.slice(0, 12) }) }); await f.pass();
+  f.hive.gitPends = () => true;
+  sendWithReceipt(f, 'edit-other'); await f.pass();
+  assert.match(receiptOf(f, 'edit-other').reason, new RegExp(`parentSha ${unrelated.slice(0, 12)} is not`), 'the reason is the one for the check now on the card');
+});
+
+// Review of 240ef241a: the known reason was keyed on the two SHAs alone, so it outlived a corrected check and a moved head.
+const pendingResend = async (f, id) => {
+  const real = f.hive.gitPends;
+  f.hive.gitPends = () => true;
+  sendWithReceipt(f, id); await f.pass();
+  f.hive.gitPends = real;
+  return receiptOf(f, id);
+};
+
+test('a check corrected outside its SHAs does not get the old refusal back while the head is read', async (t) => {
+  const r = repo(t); const f = await floor(t, r, { symptomCheck: sc(r, { branchExit: 1 }) });
+  sendWithReceipt(f, 'edit-first'); await f.pass();
+  assert.match(receiptOf(f, 'edit-first').reason, /branchExit/);
+  const real = f.hive.gitPends;
+  f.hive.gitPends = () => true;
+  f.patch({ symptomCheck: sc(r) }); await f.pass();
+  f.hive.gitPends = real;
+  const got = await pendingResend(f, 'edit-fixed');
+  assert.equal(got.outcome, 'held');
+  assert.doesNotMatch(got.reason, /branchExit/);
+});
+
+for (const [refs, prepare] of [['loose', () => {}], ['packed', (r) => r.git('pack-refs', '--all')]]) {
+  test(`the known reason is repeated only while the branch head is the one it was found at (${refs} refs)`, async (t) => {
+    const r = repo(t); const unrelated = orphanSha(r); prepare(r);
+    const f = await floor(t, r, { symptomCheck: sc(r, { parentSha: unrelated }) });
+    sendWithReceipt(f, 'edit-first'); await f.pass();
+    assert.match((await pendingResend(f, 'edit-same')).reason, /not an ancestor/, 'same check, same head');
+    r.git('commit', '-qm', 'more', '--allow-empty'); prepare(r);
+    assert.doesNotMatch((await pendingResend(f, 'edit-moved')).reason, /not an ancestor/, 'the head moved');
+  });
+}
+
+test('in a linked worktree the known reason follows that worktree\'s branch head', async (t) => {
+  const r = repo(t); const unrelated = orphanSha(r);
+  const tree = path.join(path.dirname(r.dir), 'tree');
+  r.git('checkout', '-q', 'main'); r.git('worktree', 'add', '-q', tree, 'w1/fix-1');
+  for (const testsReady of [{ branch: 'w1/fix-1', worktree: tree }, { worktree: tree }]) {
+    const f = await floor(t, r, { symptomCheck: sc(r, { parentSha: unrelated, branchSha: git(tree, 'rev-parse', 'HEAD') }), testsReady: { ...testsReady, then: 'implement', uncovered: [] } });
+    sendWithReceipt(f, 'edit-first'); await f.pass();
+    assert.match((await pendingResend(f, 'edit-same')).reason, /not an ancestor/, 'same check, same head');
+    git(tree, 'commit', '-qm', 'more', '--allow-empty');
+    assert.doesNotMatch((await pendingResend(f, 'edit-moved')).reason, /not an ancestor/, 'the head moved');
+  }
+});
+
+test('a valid check replays the done and leaves no refusal for finish_card to report', async (t) => {
+  const r = repo(t); const f = await floor(t, r, { symptomCheck: sc(r) });
+  sendWithReceipt(f, 'edit-valid'); await f.pass(); await f.pass();
+  assert.equal(f.bossDones().length, 1);
+  assert.equal(receiptOf(f, 'edit-valid'), undefined);
+  assert.equal(f.workerMail().length, 0, 'no worker turn');
+});
+
+// task-20261221220909-642: passes kept arriving while the head read ran, so every answer was older than the next pass allowed.
+test('a valid check replaces a stale one and the held done replays although every head read is overtaken by a pass', async (t) => {
+  const r = repo(t); const f = await floor(t, r, { symptomCheck: sc(r, { parentSha: orphanSha(r) }) });
+  sendWithReceipt(f, 'edit-stale'); await f.pass();
+  assert.equal(f.bossDones().length, 0, 'held on the stale check');
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 1000 });
+  const reads = f.hive.gitReads; const run = reads.run; const parked = [];
+  reads.run = (...a) => new Promise((resolve) => parked.push(() => run(...a).then(resolve)));
+  reads.now = () => Date.now(); // read ages on the same mocked clock as the passes
+  reads.settled = () => {}; // the pass a settled read would start is one more pass that arrives too late
+  const pass = () => { t.mock.timers.tick(10); f.hive.routeOnce(); };
+  const release = async () => { const open = reads.inFlight(); for (const go of parked.splice(0)) go(); await Promise.all(open); };
+  f.patch({ symptomCheck: sc(r) });
+  for (let i = 0; i < 4; i++) { pass(); pass(); await release(); }
+  assert.match(logText(f.hive), /held-done-piece-replayed/);
+});
+
+// task-20261221212535-lo6dtf: the card was back in the pool, so the only fix the hold asked for was refused.
+test('a held worker records its symptom check on a card with no assignee, and the done replays', async (t) => {
+  const r = repo(t); const f = await floor(t, r);
+  f.done(); await f.pass();
+  f.hive.writeTasks([{ ...f.hive.cardRecord('fix-1'), assignee: '', status: 'blocked' }]);
+  f.patch({ notesAppend: 'mine?' }, 'b-note.json'); await f.pass();
+  assert.doesNotMatch(String(f.hive.cardRecord('fix-1').notes), /mine\?/, 'only the piece the hold waits for');
+  f.patch({ symptomCheck: sc(r) }); await f.pass(); await f.pass();
+  assert.equal(f.hive.cardRecord('fix-1').symptomCheck?.branchSha, r.head);
+  assert.match(logText(f.hive), /held-done-piece-replayed/);
+});
+
 function age(f) {
   const saved = JSON.parse(fs.readFileSync(f.heldFile(), 'utf8'));
   for (const h of Object.values(saved)) h.heldAt = '2026-12-14T00:00:00.000Z';

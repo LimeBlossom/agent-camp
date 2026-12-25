@@ -5,7 +5,9 @@
 const test = require('node:test');
 const { assert, fs, path, git, floor } = require('../test-support/size-skip-routing-1485-fixture.cjs');
 
-const VJ = { kind: 'visual-judgment', steps: [{ title: 'judge', kind: 'visual-judgment' }] };
+// The checker's own recorded PASS (visual_verdict): without one a check goes to review.
+const PASS = { verdict: 'PASS', by: 'w1', head: 'a'.repeat(40), imagePath: 'still.png', imageSha256: 'b'.repeat(64), at: '2026-12-12T10:00:00Z', question: 'ok?' };
+const VJ = { kind: 'visual-judgment', steps: [{ title: 'judge', kind: 'visual-judgment' }], visualVerdict: PASS };
 
 
 async function closedWithoutMerge(f, tipBefore) {

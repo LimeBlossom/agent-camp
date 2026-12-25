@@ -22,6 +22,7 @@
     "test/approve-asked.test.cjs",
     "test/ask-me-open-answer-live-draft.test.cjs",
     "test/ask-me-stale-project.test.cjs",
+    "test/ask-reply-survives.test.cjs",
     "test/backlog-no-progress-nudge.test.cjs",
     "test/backlog-quote-5371.test.cjs",
     "test/backlog-surfaces.test.cjs",

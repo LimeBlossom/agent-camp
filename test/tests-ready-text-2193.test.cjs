@@ -10,7 +10,7 @@ const { planPoolClaim } = loadTs('src/main/poolAssignment.ts');
 
 test('taskPatchHowTo does not say the checkpoint asks Lime and has no stray comma', () => {
   const text = taskPatchHowTo();
-  assert.doesNotMatch(text, /asks Lime/);
+  assert.doesNotMatch(text, /(?<!nothing )asks Lime/);
   assert.doesNotMatch(text, /,\s*}/);
 });
 

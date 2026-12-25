@@ -1,0 +1,29 @@
+/** The piece a held done waits for (held-dones.json), and who may still supply it. */
+export type HeldPiece = 'tokens' | 'testsReady' | 'typecheck' | 'symptomCheck';
+export type HeldPieceRecord = { from?: unknown; piece?: unknown; reason?: unknown };
+
+/** The card fields that supply a piece. A typecheck hold waits for a commit, so no field supplies it. */
+const PIECE_FIELDS: Record<string, readonly string[]> = {
+  tokens: ['tokens'],
+  testsReady: ['testsReady'],
+  symptomCheck: ['symptomCheck', 'cannotReproduce']
+};
+
+/** What a worker is told when it reaches for an unassigned card its own done is held on, or undefined when that is not the case. */
+export function heldPieceHint(held: HeldPieceRecord | undefined, agentId: string, assignee: unknown): string | undefined {
+  if (assignee || !held || held.from !== agentId) return undefined;
+  const fields = PIECE_FIELDS[String(held.piece)] ?? [];
+  const why = typeof held.reason === 'string' && held.reason ? ` (${held.reason})` : '';
+  // patch_my_card has no testsReady field: finish_card records it.
+  const how = held.piece === 'testsReady' ? 'call finish_card with uncovered' : `send only ${fields.join(' or ')} with patch_my_card`;
+  const need = fields.length ? `; if it still needs the piece, ${how}` : '';
+  return `your done on it is held${why} and replays itself, so send no done again${need}`;
+}
+
+/** Whether `agentId` may send these fields for a card it does not hold: the card has no assignee, the agent's own done
+ *  is held on it, and every field supplies the piece that done waits for. `fields` leaves out the id. */
+export function mayPatchHeldPiece(held: HeldPieceRecord | undefined, agentId: string, assignee: unknown, fields: readonly string[]): boolean {
+  if (assignee || !held || held.from !== agentId || !fields.length) return false;
+  const allowed = PIECE_FIELDS[String(held.piece)] ?? [];
+  return fields.every((f) => allowed.includes(f));
+}

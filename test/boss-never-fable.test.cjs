@@ -132,5 +132,5 @@ test('a Boss recorded on Fable before the ruling does not resume on it after a r
 test('main resumes through restartResumeEntry before agentPicker.choose', () => {
   const src = require('../test-support/main-source.cjs').indexSource();
   const h = src.slice(src.indexOf("ipcMain.handle('engine:chooseForAgent'"));
-  assert.match(h.slice(0, h.indexOf('agentPicker.choose(')), /restartResumeEntry\(recorded, current, isGod, exclusionFor\(agentId, true\)\)/);
+  assert.match(h.slice(0, h.indexOf('agentPicker.choose(')), /restartResumeEntry\(recorded, current, isGod, exclusionFor\(agentId, true\), noSonnetFor\(agentId\)\)/);
 });

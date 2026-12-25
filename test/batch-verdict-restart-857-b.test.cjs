@@ -6,7 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { closeModule, quitModule, watchdogModule, tick, settle, until, floor, used, declineThenMoveMain, DRAIN_CAP_MS, DRAIN_GATE_CAP_MS, DRAIN_POLL_MS, drainVerdict, RestartResumer, heldFloor, controllerFixture, createCloseDrain, closeFixture, externalQuit } = require('../test-support/batch-verdict-restart-857-fixture.cjs');
+const { closeModule, quitModule, watchdogModule, settle, until, floor, used, declineThenMoveMain, DRAIN_GATE_CAP_MS, DRAIN_POLL_MS, RestartResumer, heldFloor, controllerFixture, createCloseDrain, closeFixture, externalQuit } = require('../test-support/batch-verdict-restart-857-fixture.cjs');
 
 test('a consumed batch verdict is not reloaded after a restart', async (t) => {
   const f = floor(t, { holdAfter: 'w/a' });
@@ -28,13 +28,9 @@ test('a consumed batch verdict is not reloaded after a restart', async (t) => {
   assert.equal(three.gtBatchVerdicts.size, 1, 'only the unconsumed verdict (w/c) is reloaded');
 });
 
-// Every gate after the restart takes longer than the old 2500ms settle() tick, so the parent test fails on this fixture and this one waits on events.
-const SLOW_GATE_MS = 3000;
-
 test('a declined tip is dropped when its own job takes a cached verdict (card 877)', async (t) => {
   const f = floor(t, { holdAfter: 'w/a', unmerged: ['w/a'], red: ['w-b.txt'] });
   const one = f.newHive();
-  let slowOn = false; { const r0 = one.campSuiteRunner; one.campSuiteRunner = async (pl) => { if (slowOn) await new Promise((r) => setTimeout(r, SLOW_GATE_MS)); return r0(pl); }; const rg = one.releaseGateDrain.bind(one); one.releaseGateDrain = (x) => { slowOn = true; return rg(x); }; }
   for (const b of ['w/a', 'w/c', 'w/b']) one.queue(b);
   assert.ok(await until(() => one.settled['w/a']), 'w/a settled');
   assert.ok(f.saved().declined.includes(f.repo + '\0' + f.tip('w/b')), 'w/b declined by repo+tip');
@@ -70,33 +66,22 @@ function resumer(over = {}) {
 }
 
 test('restart drain waits for the in-flight batch gate', async () => {
-  const gate = { since: NOW, branch: 'w/a' };
-  const held = drainVerdict({ inToolCall: [], unityAgents: [], requestedAtMs: NOW, nowMs: NOW + DRAIN_CAP_MS, gate });
-  assert.equal(held.ready, false, 'the 5 minute tool cap does not release a restart waiting on a gate');
-  assert.equal(drainVerdict({ inToolCall: [], unityAgents: [], requestedAtMs: NOW, nowMs: NOW + 1000, gate: null }).ready, true);
   let polls = 0;
-  const h = resumer({ batchGate: () => (++polls <= 3 ? gate : null) });
-  const v = await h.r.drain(NOW);
-  assert.equal(v.ready, true);
-  const row = h.logs.find((e) => e.kind === 'restart-drain');
-  assert.equal(row.gateWaitMs, 3 * DRAIN_POLL_MS);
-  assert.equal(row.gateCapped, false);
+  const h = resumer({ batchGate: () => (++polls <= 3 ? { since: NOW, branch: 'w/a' } : null) });
+  const waited = await h.r.waitGate(() => false);
+  assert.equal(waited.cancelled, false);
+  assert.equal(waited.gateWaitMs, 3 * DRAIN_POLL_MS);
 });
 
-test('restart drain stops waiting for the batch gate at its cap', async () => {
-  assert.equal(DRAIN_GATE_CAP_MS, 25 * 60_000);
-  const gate = { since: NOW, branch: 'w/a' };
-  assert.equal(drainVerdict({ inToolCall: [], unityAgents: [], requestedAtMs: NOW, nowMs: NOW + DRAIN_GATE_CAP_MS - 1, gate }).ready, false);
-  const h = resumer({ batchGate: () => gate });
-  const v = await h.r.drain(NOW);
-  assert.equal(v.ready, true);
-  assert.equal(h.nowOf(), NOW + DRAIN_GATE_CAP_MS);
-  const row = h.logs.find((e) => e.kind === 'restart-drain');
-  assert.equal(row.gateCapped, true);
+test('restart drain waits for the batch gate past the 25 minute close cap (card 914)', async () => {
+  const LONG_GATE_MS = 2 * DRAIN_GATE_CAP_MS;
+  const h = resumer({ batchGate: () => (h.nowOf() < NOW + LONG_GATE_MS ? { since: NOW, branch: 'w/a' } : null) });
+  assert.equal((await h.r.waitGate(() => false)).gateWaitMs, LONG_GATE_MS);
 });
 
 test('the gate drain hold stays set from drain ready until quit so no new gate starts', async (t) => {
-  const { hive, finishG1, laneHeld } = heldFloor(t);
+  const { hive, finishG1, started, laneHeld } = heldFloor(t);
+  await started();
   let ready;
   // After drain ready, the quit waits until the lane has parked on the hold, so a broken hold starts w/b first.
   const drain = async () => { await new Promise((resolve) => { ready = resolve; }); await until(laneHeld); return { ready: true, capped: false, holding: [], cut: [] }; };
@@ -114,7 +99,8 @@ test('the gate drain hold stays set from drain ready until quit so no new gate s
 });
 
 test('the gate drain hold clears and the lane resumes when the restart is cancelled', async (t) => {
-  const { hive, finishG1, laneHeld } = heldFloor(t);
+  const { hive, finishG1, started, laneHeld } = heldFloor(t);
+  await started();
   let cancelRestart;
   let cancelled = null;
   const drain = async (_ms, isCancelled) => { cancelled = isCancelled; await until(isCancelled, 5000); return { ready: false, capped: false, holding: [], cut: [], cancelled: true }; };
@@ -136,7 +122,8 @@ test('the gate drain hold clears and the lane resumes when the restart is cancel
 });
 
 test('the gate drain hold clears and the lane resumes when the quit fails', async (t) => {
-  const { hive, finishG1 } = heldFloor(t);
+  const { hive, finishG1, started } = heldFloor(t);
+  await started();
   let ready;
   const drain = async () => { await new Promise((resolve) => { ready = resolve; }); return { ready: true, capped: false, holding: [], cut: [] }; };
   const { controller, quittingCalls } = controllerFixture(t, hive, { drain, teardownAndQuit: () => { throw new Error('quit failed'); } });
@@ -156,9 +143,10 @@ test('a second close quits now even during a restart drain', async (t) => {
   // A second confirm while the close drain waits.
   const first = heldFloor(t);
   await first.started();
-  const a = closeFixture(t, first.hive, { drain: async (_ms, isCancelled) => { await until(isCancelled, 5000); return { ready: false, capped: false, holding: [], cut: [], cancelled: true }; } });
+  let draining = false;
+  const a = closeFixture(t, first.hive, { drain: async (_ms, isCancelled) => { draining = true; await until(isCancelled, 5000); return { ready: false, capped: false, holding: [], cut: [], cancelled: true }; } });
   const waiting = a.close.confirm();
-  await tick();
+  await until(() => draining);
   assert.equal(a.quits.length, 0);
   await a.close.confirm();
   assert.deepEqual(a.quits.map((q) => q.via), ['close-now']);
@@ -209,8 +197,8 @@ test('a failed campQuit in the real external restart quit releases the lane and 
   const done = quitFor({ token: 'tok' });
   assert.equal(await until(() => hive.gateDrainHolds.has('external')), true, 'the external drain holds the lane');
   assert.deepEqual([...hive.gateDrainHolds], ['external']);
-  assert.equal(flags.allowQuit, true);
-  assert.equal(flags.externalRestartQuitting, true);
+  // The quit flags stop spawns and the pool, so they stay off while the gate runs (card 914).
+  assert.deepEqual(flags, { allowQuit: false, externalRestartQuitting: false });
   await finishG1();
   await done; // resolves: the parkAndQuit failure is caught
   assert.deepEqual(errors, ['Error: teardown failed']);

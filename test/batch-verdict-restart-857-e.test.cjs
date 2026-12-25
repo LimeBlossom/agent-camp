@@ -5,13 +5,13 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const { tick, SLOW_GATE_MS, settle, until, untilTrue, floor, used, skipped, heldFloor, controllerFixture, closeFixture, externalDrain, externalQuit } = require('../test-support/batch-verdict-restart-857-fixture.cjs');
+const { settle, until, floor, used, skipped, heldFloor, controllerFixture, closeFixture, externalDrain, externalQuit } = require('../test-support/batch-verdict-restart-857-fixture.cjs');
 
 
 // ── the in-flight gate marker and the drain ──────────────────────────────────────────────────────────────────────
 
 test('the in-flight batch gate marker clears when the gate throws', async (t) => {
-  const f = floor(t, { throwOn: 'w-a.txt', slowGateMs: SLOW_GATE_MS });
+  const f = floor(t, { throwOn: 'w-a.txt' });
   const hive = f.newHive();
   assert.equal(hive.batchGateRun, null);
   hive.queue('w/a');
@@ -22,12 +22,13 @@ test('the in-flight batch gate marker clears when the gate throws', async (t) =>
 });
 
 test('the gate drain hold clears and the lane resumes when the drain throws', async (t) => {
-  const { hive, finishG1 } = heldFloor(t);
+  const { hive, finishG1, started } = heldFloor(t);
+  await started();
   let breakDrain;
   const drainGate = new Promise((resolve) => { breakDrain = resolve; });
   const { controller, calls } = controllerFixture(t, hive, { drain: async () => { await drainGate; throw new Error('drain broke'); } });
   const done = controller.request({});
-  await untilTrue(() => hive.gateDrainHolds.has('restart'));
+  await until(() => hive.gateDrainHolds.has('restart'));
   await finishG1();
   breakDrain();
   const result = await done;
@@ -43,9 +44,9 @@ test('dismissing the close drain releases the lane', async (t) => {
   await started();
   const { close, quits } = closeFixture(t, hive, { drain: async (_ms, isCancelled) => { await until(isCancelled); return { ready: false, capped: false, holding: [], cut: [], cancelled: true }; } });
   const confirmed = close.confirm();
-  await untilTrue(() => hive.gateDrainHolds.has('close'));
+  await until(() => hive.gateDrainHolds.has('close'));
   await finishG1();
-  await untilTrue(laneHeld);
+  await until(laneHeld);
   assert.deepEqual([...hive.gateDrainHolds], ['close'], 'the close drain holds the lane');
   assert.deepEqual(hive.started, ['w/a'], 'held while the close drain waits');
   close.dismiss();
@@ -61,7 +62,7 @@ test("releasing the close hold keeps a restart's hold on the lane", async (t) =>
   await started();
   const { close } = closeFixture(t, hive, { drain: async (_ms, isCancelled) => { await until(isCancelled); return { ready: false, capped: false, holding: [], cut: [], cancelled: true }; } });
   const confirmed = close.confirm();
-  await untilTrue(() => hive.gateDrainHolds.has('close'));
+  await until(() => hive.gateDrainHolds.has('close'));
   hive.holdGateDrain('restart');
   await finishG1();
   close.dismiss();

@@ -152,7 +152,7 @@ autobuild() {
 
 running() {
   [ -n "${MD_RUNNING:-}" ] && return $((1 - MD_RUNNING))
-  pgrep -f '[.]mount_[^/]*/(munder-difflin|poke-camp)' >/dev/null
+  pgrep -f '[.]mount_[^/]*/(camp|munder-difflin|poke-camp)' >/dev/null
 }
 
 if [ "${1:-}" = autobuild ]; then

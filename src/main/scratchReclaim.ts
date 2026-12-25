@@ -14,6 +14,7 @@ import { agentsWithCwdUnder, openCardsReferencing, processCwdsUnder, realpathOrN
 import { describeChanges, realChanges } from './unityNoise';
 import { scratchWaits, type ScratchWaits } from '../shared/scratchWaits';
 import { campTempDir } from './campTempDir';
+import { waitingUnityProjects } from './unityWaiting';
 import { gitlinkPaths, removeArchivedWorktree, removeCleanWorktree, submoduleDropBlockers } from './worktreeRemove';
 
 /** A live run starts no further cache after this long and leaves the rest to the next one: STANDUP_SCAN_TIMEOUT_MS
@@ -51,6 +52,8 @@ const DAY_NAME = /^\d{4}-\d{2}-\d{2}$/;
 
 export interface ReclaimOptions {
   scratchRoot: string;
+  /** Where the Unity request queues are: a checkout with a run waiting in one is in use. */
+  hiveRoot: string;
   agents: Array<{ id: string; cwd?: string }>;
   tasks: readonly unknown[];
   /** Paths the vault cites (vaultCitedScratchPaths). */
@@ -81,6 +84,8 @@ export interface ReclaimReport {
 
 export interface HoldingOptions {
   scratchRoot: string;
+  /** Where the Unity request queues are: a checkout with a run waiting in one is in use. */
+  hiveRoot: string;
   /** Registered agent ids: only `<scratchRoot>/<id>/` is ever held from. */
   agentIds: string[];
   agents: Array<{ id: string; cwd?: string }>;
@@ -161,10 +166,20 @@ function ownerOf(p: string, scratchRoot: string): string | null {
   return rel.split(sep)[0] || null;
 }
 
-/** Why `dir` is in use: a registered agent's cwd, a process cwd, or a process naming it on its command line
- *  (under any spelling of `scratchRoot` when given). */
-function inUse(dir: string, agents: Array<{ id: string; cwd?: string }>, scratchRoot?: string): string[] {
-  const why: string[] = [];
+/** Why a Unity run that has not started yet still needs `dir`. On 2026-12-23 the 09:21 pass deleted the Library of
+ *  projects whose runs had been queued for hours, and each of those runs then imported everything again. */
+function unityWaitBlockers(dir: string, o: { hiveRoot: string; agents: Array<{ id: string; cwd?: string }> }): string[] {
+  const projects = waitingUnityProjects(o.hiveRoot, o.agents);
+  if (projects === null) return ['the Unity request queue could not be read'];
+  const real = realish(dir);
+  return projects.some((p) => { const r = realish(p); return r === real || r.startsWith(real + sep); }) ? ['a Unity request for it is waiting'] : [];
+}
+
+/** Why `dir` is in use: a waiting Unity request, a registered agent's cwd, a process cwd, or a process naming it on
+ *  its command line (under any spelling of `scratchRoot` when given). */
+function inUse(dir: string, o: { hiveRoot: string; agents: Array<{ id: string; cwd?: string }> }, scratchRoot?: string): string[] {
+  const agents = o.agents;
+  const why = unityWaitBlockers(dir, o);
   const ids = agentsWithCwdUnder(dir, agents);
   if (ids.length) why.push(`agent ${ids.join(', ')} has its cwd in it`);
   const procs = processCwdsUnder(dir);
@@ -243,6 +258,7 @@ async function removalBlockers(l: Leftover, o: ReclaimOptions, d: LeftoverDeps, 
   }
   const audit = await auditWorktree(d, l.path, { agents: o.agents, tasks: o.tasks });
   why.push(...audit.issues);
+  why.push(...unityWaitBlockers(l.path, o));
   why.push(...processesNaming(l.path).slice(0, 1).map(() => 'a process names it on its command line'));
   return why;
 }
@@ -433,7 +449,7 @@ export async function runReclaim(list: Leftover[], o: ReclaimOptions, d: Reclaim
 async function reclaimCaches(path: string, owner: string, idleMs: number, o: ReclaimOptions, d: ReclaimDeps, r: ReclaimReport): Promise<void> {
   const busy = async (): Promise<boolean> => {
     const touched = Math.max(await lastTouched(d.leftover, path), ...UNITY_RUN_MARKS.map((n) => mtimeOr0(join(path, n))));
-    return o.nowMs - touched < idleMs || inUse(path, o.agents, o.scratchRoot).length > 0;
+    return o.nowMs - touched < idleMs || inUse(path, o, o.scratchRoot).length > 0;
   };
   if (await busy()) return;
   const dirs = await cacheDirs(path, d.leftover);
@@ -504,7 +520,7 @@ export async function runScratchHolding(o: HoldingOptions, d: ReclaimDeps = real
       try { if (lstatSync(p).isSymbolicLink()) continue; } catch { continue; }
       if (isProtected(p, o.cited)) { r.protected.push(p); continue; }
       if ((await d.findHit(p, cutoff)) !== 'none') continue;
-      if (inUse(p, o.agents).length || openCardsReferencing(o.tasks ?? [], p).length) continue;
+      if (inUse(p, o).length || openCardsReferencing(o.tasks ?? [], p).length) continue;
       const to = freeName(join(holding, today, owner, name));
       const sizeBytes = await d.leftover.sizeOf(p);
       if (!o.dryRun) {

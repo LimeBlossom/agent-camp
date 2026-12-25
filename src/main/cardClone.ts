@@ -1,11 +1,14 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
+import { createHash, type Hash } from 'node:crypto';
+import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
 import { ensureSubmodules, submoduleVerdict, type SubmoduleReport } from './worktreeSubmodules';
 import { resolveProjectInWorkspace } from './unityBroker';
-import { withoutMountLinks } from './mountLinks';
+import { unquotePath, withoutMountLinks } from './mountLinks';
 import { seedVendorDirs, vendorDirsForRepo } from './vendorDirs';
-import { PARK_COMMIT_SUBJECT } from '../shared/parkCommit';
+import { PARK_COMMIT_SUBJECT, isParkCommitSubject } from '../shared/parkCommit';
+import { agentRescueBranch, branchesButBackups, cardRescueBranch } from './backupBranches';
+import { moveWorktreeGuarded, removeWorktreeGuarded } from './worktreeGuard';
 
 
 /** Output cap per stream; past it the run is killed and fails, as execFile's maxBuffer did. */
@@ -99,7 +102,7 @@ const withGit = (message: string, err: string): string => err ? `${message}: ${e
 const real = (p: string): string => { try { return realpathSync(p); } catch { return p; } };
 /** `real` for a path that may not exist yet: its nearest existing parent is resolved, so a symlinked
  *  parent does not hide that two spellings name one place. */
-const realLoose = (p: string): string => { try { return realpathSync(p); } catch { const up = dirname(p); return up === p ? p : `${realLoose(up).replace(/[\\/]$/, '')}${sep}${basename(p)}`; } };
+export const realLoose = (p: string): string => { try { return realpathSync(p); } catch { const up = dirname(p); return up === p ? p : `${realLoose(up).replace(/[\\/]$/, '')}${sep}${basename(p)}`; } };
 const inside = (p: string, root: string): boolean => { const r = real(root); const q = real(p); return q === r || q.startsWith(r + sep); };
 
 async function commonDir(dir: string): Promise<string | null> {
@@ -116,20 +119,68 @@ async function healthy(dir: string): Promise<boolean> {
     && await git(dir, ['status', '--porcelain']) !== null;
 }
 
+/** A porcelain row's path (a rename's new name). gitRun trims the output, so the first row may have lost the
+ *  space of an empty index column. */
+const rowPath = (row: string): string => unquotePath(/^\s*\S+\s+(.*)$/.exec(row)?.[1]?.split(' -> ').pop() ?? '');
+/** The Unity editor rewrites its per-user state (UserSettings/) on every run, tracked or not: never card work. */
+const EDITOR_DIR = 'UserSettings';
+const isUnityTree = (dir: string): boolean => existsSync(join(dir, 'ProjectSettings', 'ProjectVersion.txt'));
+const isEditorFile = (dir: string, p: string): boolean => p.startsWith(`${EDITOR_DIR}/`) && isUnityTree(dir);
+/** The porcelain rows that are somebody's uncommitted work: no mount links, no editor state. */
+export const cardRows = (dir: string, rows: string[]): string[] => withoutMountLinks(dir, rows).filter((r) => !isEditorFile(dir, rowPath(r)));
+const literal = (p: string): string => `:(literal)${p}`;
+
+async function statusRows(dir: string): Promise<string[]> {
+  const s = await git(dir, ['status', '--porcelain', '--untracked-files=all']);
+  return (s ?? '').split('\n').map((l) => l.trimEnd()).filter(Boolean);
+}
+
 /** Untracked files count: a new file is a card's uncommitted work as much as an edit is. */
 export async function dirtyCount(dir: string): Promise<number> {
-  const s = await git(dir, ['status', '--porcelain', '--untracked-files=all']);
-  return s ? withoutMountLinks(dir, s.split('\n').filter(Boolean)).length : 0;
+  return cardRows(dir, await statusRows(dir)).length;
 }
 
 /** The checked-out commit of a worktree; a dirty-worktree wait lifts when it moves. */
-async function headOf(dir: string): Promise<string | undefined> {
+export async function headOf(dir: string): Promise<string | undefined> {
   return (await git(dir, ['rev-parse', 'HEAD']))?.trim() || undefined;
 }
 
 export async function dirtyFiles(dir: string): Promise<string[]> {
-  const s = await git(dir, ['status', '--porcelain', '--untracked-files=all']);
-  return withoutMountLinks(dir, (s ?? '').split('\n').map((l) => l.trimEnd()).filter(Boolean)).slice(0, 20);
+  return cardRows(dir, await statusRows(dir)).slice(0, 20);
+}
+
+async function hashPath(h: Hash, full: string): Promise<void> {
+  try {
+    const st = lstatSync(full);
+    if (st.isSymbolicLink()) h.update(readlinkSync(full));
+    else if (st.isDirectory()) h.update(`${await headOf(full)}${await dirtyHash(full)}`); // a submodule
+    else for await (const part of createReadStream(full)) h.update(part as Buffer);
+  } catch { h.update('gone'); }
+}
+
+/** A digest of everything uncommitted in a worktree, contents included: a keep or a discard covers exactly the
+ *  files it was answered about. */
+export async function dirtyHash(dir: string): Promise<string> {
+  const h = createHash('sha256');
+  h.update(cardRows(dir, await statusRows(dir)).join('\n'));
+  h.update(await git(dir, ['diff', '--cached', '--no-prefix', '--raw', '--no-abbrev', '-z']) ?? '');
+  const lists = await Promise.all([git(dir, ['diff', 'HEAD', '--name-only', '--no-renames', '-z']), git(dir, ['ls-files', '--others', '--exclude-standard', '-z'])]);
+  const paths = [...new Set(lists.flatMap((s) => (s ?? '').split('\0').filter(Boolean)))]
+    .filter((p) => !isEditorFile(dir, p) && withoutMountLinks(dir, [`?? ${p}`]).length > 0).sort();
+  for (const p of paths) {
+    h.update(`\0${p}\0`);
+    await hashPath(h, join(dir, p));
+  }
+  return h.digest('hex');
+}
+
+/** A worktree the Boss answered `keep` for, as it was then. */
+export interface KeptWorktree { path: string; head: string; hash: string }
+
+/** Whether a worktree still is what a keep was answered about: a new commit or any edit ends the keep. */
+export async function isKept(kept: readonly KeptWorktree[] | undefined, path: string): Promise<boolean> {
+  const k = kept?.find((x) => realLoose(x.path) === realLoose(path));
+  return !!k && existsSync(path) && await headOf(path) === k.head && await dirtyHash(path) === k.hash;
 }
 
 const branchPrefix = (agentName: string): string => agentName.toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
@@ -138,6 +189,18 @@ export const cloneBranch = (agentName: string, cardId: string): string =>
   `${branchPrefix(agentName)}/${cardId.replace(/[^A-Za-z0-9._-]+/g, '-')}`;
 /** Whether a branch is a card's: the card id is one of its path segments. */
 export const branchCarries = (branch: string, cardId: string): boolean => branch.split('/').includes(cardId);
+/** Whether a branch is the card's own when bounding its commits: a segment is the card id, or the id plus a suffix
+ *  (a spare, a later round) in which no dash-bounded prefix is a longer card's id. */
+export function cardOwnsBranch(cardId: string, isCard: (id: string) => boolean): (branch: string) => boolean {
+  const suffixed = (segment: string): boolean => {
+    if (!segment.startsWith(`${cardId}-`)) return false;
+    for (let end = segment.length; end > cardId.length; end = segment.lastIndexOf('-', end - 1)) {
+      if (isCard(segment.slice(0, end))) return false;
+    }
+    return true;
+  };
+  return (branch) => branch.split('/').some((s) => s === cardId || suffixed(s));
+}
 /** `<card>-c2` / `<card>-r2`: a later round of the card. Any other suffix may be a longer card id. */
 const isContinuation = (segment: string, cardId: string): boolean =>
   segment.startsWith(`${cardId}-`) && /^[cr]\d+$/.test(segment.slice(cardId.length + 1));
@@ -153,6 +216,26 @@ export const cloneFolder = (repo: string, cardId: string): string =>
 /** `task-<14-digit stamp>-<n>`: the stamp is dropped from the folder name. */
 const CARD_STAMP = /^task-\d{14}-([A-Za-z0-9]+)$/;
 
+/** What a card says in words, where it may name its branch. */
+export const cardText = (card: { brief?: unknown; notes?: unknown; result?: unknown }): string =>
+  [card.brief, card.notes, card.result].map((v) => (typeof v === 'string' ? v : '')).join('\n');
+
+/** Which of `branches` name the card: the id as a path segment, or a `-c2`/`-r2` round of it that
+ *  `text` names (`<card>-<word>` is another card's id, never a continuation), on `agentName`'s own
+ *  prefix when one is given. A card start and finish_card both read branch names through this. */
+export function namedCardBranches(branches: Iterable<string>, cardId: string, text: string, agentName?: string): Set<string> {
+  const own = agentName ? `${branchPrefix(agentName)}/` : '';
+  const inText = new Set([...text.matchAll(/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g)].map((m) => m[0].replace(/[.,;:]+$/, '')));
+  return new Set([...branches].filter((b) => branchCarries(b, cardId)
+    || (inText.has(b) && b.startsWith(own) && isContinuation(b.split('/').pop()!, cardId))));
+}
+
+/** Whether a checked-out branch is one a start of this card can pick (cardBranch): the card id as a path
+ *  segment, a `-c2`/`-r2` round of it, or testsReady.branch by any name. Never the base. A holder on any of
+ *  these has to be parked, or the start that picks it is refused on every claim. */
+const isCardCheckout = (branch: string, o: { cardId: string; base?: string; testsBranch?: string }): boolean =>
+  branch !== o.base && (branch === o.testsBranch?.trim() || branchCarries(branch, o.cardId) || isContinuation(branch.split('/').pop()!, o.cardId));
+
 export interface BranchRequest {
   repo: string;
   agentName: string;
@@ -163,46 +246,108 @@ export interface BranchRequest {
   /** The card's brief, notes and result: a branch named there counts when the card id is one of
    *  its path segments. */
   text?: string;
+  /** The agent's scratch folder. */
+  own: string;
+  /** Every agents' scratch root. */
+  scratchRoots: string[];
 }
 
-/** The branch a card's work is on: of testsReady.branch, and every local branch not yet merged
- *  into the base that has the card id as a path segment (named in the card's text or not), the
- *  one built on the others (else the newest commit). The `<name>/<card>` convention when none
- *  exists yet. Throws CardContextError when testsReady names a branch the repo does not have. */
-export async function cardBranch(o: BranchRequest): Promise<string> {
-  const refs = await git(o.repo, ['for-each-ref', 'refs/heads', '--format=%(committerdate:unix) %(refname)']) ?? '';
-  const when = new Map<string, number>();
-  for (const line of refs.split('\n')) {
-    const m = /^(\d+) (.+)$/.exec(line.trim());
-    if (m) when.set(m[2].replace(/^refs\/heads\//, ''), Number(m[1]));
+/** Whether a checkout is this agent's: in its scratch folder, or in its folder under another scratch root. */
+const isOwnCheckout = (path: string, own: string, scratchRoots: readonly string[]): boolean =>
+  inside(path, own) || scratchRoots.some((r) => inside(path, r) && holderOf(r, path) === basename(own));
+
+/** Branches of the card (testsReady.branch too) checked out in the agent's own worktrees with
+ *  uncommitted files. The dirty checkout is the proof of whose work it is, so a branch under another
+ *  worker's name counts, as does a later round the card text does not name. */
+async function ownDirtyBranches(o: BranchRequest): Promise<string[]> {
+  const list = await git(o.repo, ['worktree', 'list', '--porcelain']) ?? '';
+  const out: string[] = [];
+  for (const block of list.split('\n\n')) {
+    const path = /^worktree (.+)$/m.exec(block)?.[1];
+    const branch = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1];
+    if (!path || !branch || !existsSync(path) || !isCardCheckout(branch, o)) continue;
+    if (isOwnCheckout(path, o.own, o.scratchRoots) && await dirtyCount(path) > 0) out.push(branch);
   }
-  const id = o.cardId;
+  return out;
+}
+
+const isAncestor = async (repo: string, a: string, b: string): Promise<boolean> =>
+  await git(repo, ['merge-base', '--is-ancestor', a, b]) !== null;
+
+/** A branch's newest commit that is not a park commit, with the author date of the newest park above it (0 for
+ *  none): parking a holder's files must not move which branch the card's work is on. */
+async function realTip(repo: string, branch: string): Promise<{ sha: string; when: number; parkAt: number } | null> {
+  const out = await git(repo, ['log', '-n', '50', '--format=%H%x09%ct%x09%at%x09%s', headRef(branch), '--']);
+  let parkAt = 0;
+  for (const line of (out ?? '').split('\n').filter(Boolean)) {
+    const [sha, ct, at, ...subject] = line.split('\t');
+    if (!isParkCommitSubject(subject.join('\t'))) return { sha, when: Number(ct), parkAt };
+    parkAt ||= Number(at);
+  }
+  return null;
+}
+
+/** Whether every commit of local branch `a` is on local branch `b`. */
+export const branchContains = async (repo: string, b: string, a: string): Promise<boolean> =>
+  await git(repo, ['merge-base', '--is-ancestor', headRef(a), headRef(b)]) !== null;
+
+/** The card's other local branches with commits that are on neither `branch` (the one the card
+ *  starts on) nor the base: work the worker cannot see from its own branch. */
+export async function otherCardBranches(o: BranchRequest, branch: string): Promise<string[]> {
+  const refs = await git(o.repo, ['for-each-ref', 'refs/heads', '--format=%(refname)']) ?? '';
+  const locals = new Set(refs.split('\n').map((l) => l.trim().replace(/^refs\/heads\//, '')).filter(Boolean));
+  const named = namedCardBranches(locals, o.cardId, o.text ?? '');
+  const tests = o.testsBranch?.trim();
+  if (tests) named.add(tests);
+  const out: string[] = [];
+  for (const b of named) {
+    if (b === branch || b === o.base || !locals.has(b)) continue;
+    if (await branchContains(o.repo, branch, b) || (o.base && await branchContains(o.repo, o.base, b))) continue;
+    out.push(b);
+  }
+  return out;
+}
+
+/** The start line naming the card's branches whose commits the worker's branch lacks; '' when there are none. */
+export const otherBranchesLine = (branches: readonly string[] | undefined): string =>
+  branches?.length ? `OTHER BRANCHES OF THIS CARD: ${branches.join(', ')} (commits your branch does not have). Read them before you redo or hand off work, and merge what the card needs after committing your own files.` : '';
+
+/** The branch a card's work is on: of testsReady.branch, and every local branch not yet merged
+ *  into the base that has the card id as a path segment (named in the card's text or not). Each is
+ *  compared by its real tip (park commits aside): one with work outside the base beats one with only
+ *  parked files; among those, the one built on the others, else the newest commit, else the newest park. A card branch the agent's own worktree holds
+ *  with uncommitted files, merged or without commits too, comes before every other branch, testsReady's
+ *  included: starting on another would take the files out of its folder; otherCardBranches reports the
+ *  commits that leaves behind. The `<name>/<card>` convention when none exists yet. Throws CardContextError
+ *  when testsReady names a branch the repo does not have. */
+export async function cardBranch(o: BranchRequest): Promise<string> {
+  const refs = await git(o.repo, ['for-each-ref', 'refs/heads', '--format=%(refname)']) ?? '';
+  const when = new Set(refs.split('\n').map((l) => l.trim().replace(/^refs\/heads\//, '')).filter(Boolean));
   const tests = o.testsBranch?.trim();
   if (tests && !when.has(tests)) throw new CardContextError(`testsReady.branch ${tests} is not a local branch of ${o.repo}`);
-  const named = new Set<string>();
-  for (const b of when.keys()) if (branchCarries(b, id)) named.add(b);
-  // A continuation (`<name>/<card>-c2`) counts only when the card's text names it and it is on
-  // the assignee's own prefix; `<card>-<word>` is another card's id, never a continuation.
-  const own = `${branchPrefix(o.agentName)}/`;
-  for (const m of (o.text ?? '').matchAll(/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/g)) {
-    const b = m[0].replace(/[.,;:]+$/, '');
-    if (branchCarries(b, id) || (b.startsWith(own) && isContinuation(b.split('/').pop()!, id))) named.add(b);
-  }
-  const wanted = new Set<string>(tests ? [tests] : []);
-  for (const b of named) {
-    if (b === o.base || !when.has(b)) continue;
-    if (o.base && await git(o.repo, ['merge-base', '--is-ancestor', headRef(b), headRef(o.base)]) !== null) continue;
+  const held = (await ownDirtyBranches(o)).filter((b) => when.has(b));
+  const wanted = new Set<string>(held.length ? held : tests ? [tests] : []);
+  for (const b of held.length ? [] : namedCardBranches(when, o.cardId, o.text ?? '', o.agentName)) {
+    if (b === o.base) continue;
+    if (o.base && await branchContains(o.repo, o.base, b)) continue;
     wanted.add(b);
   }
-  const ancestor = async (a: string, b: string): Promise<boolean> => await git(o.repo, ['merge-base', '--is-ancestor', headRef(a), headRef(b)]) !== null;
-  let best: string | null = null;
+  const tips: { b: string; sha: string; when: number; parkAt: number; work: boolean }[] = [];
   for (const b of wanted) {
-    if (best === null) { best = b; continue; }
-    // A branch built on another is the newer work whatever the clock says.
-    if (await ancestor(best, b) && !await ancestor(b, best)) best = b;
-    else if (!await ancestor(b, best) && when.get(b)! > when.get(best)!) best = b;
+    const tip = await realTip(o.repo, b);
+    if (tip) tips.push({ b, ...tip, work: !o.base || !await isAncestor(o.repo, tip.sha, headRef(o.base)) });
   }
-  return best ?? cloneBranch(o.agentName, id);
+  const worked = tips.filter((t) => t.work);
+  const top: typeof tips = [];
+  // A branch built on another is the newer work whatever the clock says.
+  for (const t of worked) {
+    let under = false;
+    for (const u of worked) under ||= u.sha !== t.sha && await isAncestor(o.repo, t.sha, u.sha);
+    if (!under) top.push(t);
+  }
+  // Stable: a full tie keeps the order above (testsReady first, then by name).
+  const ranked = worked.length ? top.sort((a, b) => b.when - a.when || b.parkAt - a.parkAt) : tips.sort((a, b) => b.parkAt - a.parkAt);
+  return ranked[0]?.b ?? cloneBranch(o.agentName, o.cardId);
 }
 
 /** A live agent or sub-worker as a branch holder. */
@@ -238,8 +383,10 @@ export interface CloneRequest {
   /** Unity broker runs (queued or running) for an agent, by agent id. A checkout whose agent has
    *  any is never switched to another card's branch: its requests run in that worktree. */
   queuedUnityRuns?: (agentId: string, worktree: string) => number;
-  /** Boss resolution for a dead/archived holder's dirty worktree on this card. */
-  dirtyResolution?: 'keep' | 'discard';
+  /** Worktrees the Boss answered `keep` for on this card (cardPark.applyAnswer). */
+  kept?: KeptWorktree[];
+  /** testsReady.branch: a holder on it holds the card's work whatever it is called. */
+  testsBranch?: string;
   /** Gitignored vendor folders of the repo (projects.json) seeded into the worktree from the main checkout. */
   vendorDirs?: string[];
   /** Test seam: awaited after a killed add's rollback, just before the check for a dir that a
@@ -257,7 +404,7 @@ export interface CloneRequest {
 export function cardCloneRequest(p: {
   hiveRoot: string; repo: string; base?: string; own: string; dir: string; branch: string; cardId: string;
   scratchRoots: string[]; liveHolder?: (agentId: string) => LiveHolder | null;
-  dirtyResolution?: 'keep' | 'discard';
+  kept?: KeptWorktree[]; testsBranch?: string;
 }): CloneRequest {
   const { hiveRoot, ...rest } = p;
   const vendorDirs = vendorDirsForRepo(hiveRoot, p.repo);
@@ -303,12 +450,18 @@ export function unityQueuedRuns(agentDir: string, worktree: string): number {
 /** Sub-workers' worktrees sit at `<scratch>/worktrees/<workerId>` (worktreeRoot.ts), agents' at
  *  `<scratch>/<agentId>/...`. */
 const WORKER_TREES = 'worktrees';
-/** Whether a branch-held wait is over: the worktree is gone or off the branch, or no Unity run is queued or running there and the holder is not live or is between turns on another card. */
+/** Whether a holder's worktree on `branch` is in use, so nothing touches it: a Unity run is queued or running
+ *  there, or the holder is mid-turn, or live on this card or on one that holds the branch. */
+export function holderBusy(s: { live: LiveHolder | null; queuedUnity: number }, branch: string, cardId: string): boolean {
+  if (s.queuedUnity > 0) return true;
+  if (!s.live) return false;
+  const { card } = s.live;
+  return !s.live.atRest || card === cardId || (!!card && holdersBranch(branch, { ...s.live, card }));
+}
+
+/** Whether a branch-held wait is over: the worktree is gone or off the branch, or its holder is no longer busy. */
 export function branchHeldWaitEnds(s: { checkedOut: string | null; live: LiveHolder | null; queuedUnity: number }, branch: string, cardId: string): boolean {
-  if (s.checkedOut !== branch) return true;
-  if (s.queuedUnity > 0) return false;
-  if (!s.live) return true;
-  return s.live.atRest && s.live.card !== cardId;
+  return s.checkedOut !== branch || !holderBusy(s, branch, cardId);
 }
 
 export function holderOf(root: string, path: string): string {
@@ -335,7 +488,7 @@ async function fetchedBase(repo: string, base?: string): Promise<string> {
 export interface CloneRefusal {
   error: string;
   /** Set when uncommitted work is what blocks the card, so someone is told to clean it up. */
-  dirty?: { path: string; count: number; deadHolder?: boolean; files?: string[]; holder?: string; branch?: string; head?: string; keep?: boolean };
+  dirty?: { path: string; count: number; deadHolder?: boolean; files?: string[]; holder?: string; branch?: string; head?: string; keep?: boolean; parkFailed?: boolean };
   /** Set when retrying cannot help (a park git refused, a broken tree, a failed worktree add),
    *  so automatic wakes wait for the Boss instead of re-spawning on the same failure. */
   hold?: boolean;
@@ -354,9 +507,6 @@ export async function indexIsTarget(dir: string, target: string): Promise<boolea
 }
 
 /** Leftover work parked as one commit on the earlier card's branch before the next card started. */
-/** Hex digits of the commit in a rescue branch's name. */
-const RESCUE_SHA_LEN = 7;
-
 export interface ParkedWork { branch: string; sha: string; count: number }
 
 /** Commits a card start found on a detached HEAD that no branch held, now kept on `branch`. */
@@ -367,19 +517,81 @@ export function rescuedCardId(message: string, ids: readonly string[]): string |
   return [...ids].sort((a, b) => b.length - a.length).find((id) => id && message.includes(id)) ?? null;
 }
 
-/** Commits every staged, unstaged and untracked (not ignored) file in `dir` to its current branch,
- *  hooks on. On failure the index goes back to exactly what it was; the files are never touched. */
-async function parkLeftovers(dir: string, branch: string, count: number, next: string): Promise<string | null> {
+/** The unfinished git operation a worktree is stopped in, if any: committing there would record it half done. */
+export async function midOperation(dir: string): Promise<string | undefined> {
+  if (await git(dir, ['ls-files', '-u'])) return 'a merge with unmerged files';
+  const names = ['MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'rebase-merge', 'rebase-apply'];
+  const paths = (await git(dir, ['rev-parse', '--path-format=absolute', ...names.flatMap((n) => ['--git-path', n])]))?.split('\n') ?? [];
+  const i = paths.findIndex((p) => existsSync(p));
+  return i < 0 ? undefined : `an unfinished operation (${names[i]})`;
+}
+
+/** Commits every uncommitted file in `dir` (not ignored, no mount links or editor state) to the branch it is on,
+ *  hooks on, dated by the newest of those files. On a refused commit the index goes back to exactly what it was;
+ *  the files are never touched. */
+export async function parkFiles(dir: string, label: string, body: (count: number) => string): Promise<{ sha: string; count: number } | { failed: string }> {
+  const op = await midOperation(dir);
+  if (op) return { failed: `it is stopped in ${op}` };
+  const all = await statusRows(dir);
+  const mine = cardRows(dir, all);
+  const left = all.filter((r) => !mine.includes(r)).map((r) => literal(rowPath(r)));
   const tree = await git(dir, ['write-tree']);
-  if (!tree) return null;
+  if (!tree) return { failed: 'its index cannot be written' };
+  const newest = Math.max(0, ...mine.map((r) => { try { return lstatSync(join(dir, rowPath(r))).mtimeMs; } catch { return 0; } })) || Date.now();
   const day = new Date().toISOString().slice(0, 10);
-  const card = branch.split('/').pop() ?? branch;
-  const done = await git(dir, ['add', '--all']) !== null && await git(dir, ['commit', '-q',
-    '-m', `${PARK_COMMIT_SUBJECT}${card} (${day})`,
-    '-m', `${count} uncommitted files in ${dir} when ${next} started; parked by the harness.`]) !== null;
-  if (done) return git(dir, ['rev-parse', 'HEAD']);
-  await git(dir, ['read-tree', tree]);
-  return null;
+  let done = await gitRun(dir, ['add', '--all']);
+  if (done.out !== null && left.length) done = await gitRun(dir, ['reset', '-q', '--', ...left]);
+  if (done.out !== null) done = await gitRun(dir, ['commit', '-q', `--date=@${Math.floor(newest / 1000)} +0000`, '-m', `${PARK_COMMIT_SUBJECT}${label} (${day})`, '-m', body(mine.length)]);
+  if (done.out === null) {
+    await git(dir, ['read-tree', tree]);
+    return { failed: done.err || 'git commit failed' };
+  }
+  if (await dirtyCount(dir)) return { failed: 'files are still uncommitted after the commit (a submodule, or a hook that writes files)' };
+  return { sha: (await headOf(dir))!, count: mine.length };
+}
+
+/** Another agent's worktree on a branch of the card; `checkedOut` is HEAD for a detached one. */
+export interface HolderTree { path: string; holder: string; branch: string; checkedOut: string }
+
+/** Other agents' worktrees under a scratch root on a branch of the card. A detached one whose card commits are on
+ *  no branch is pinned on a rescue branch first (card 851), which changes nothing in the worktree. */
+export async function holderTrees(o: CloneRequest): Promise<HolderTree[]> {
+  const list = await git(o.repo, ['worktree', 'list', '--porcelain']) ?? '';
+  const ownId = basename(o.own);
+  const out: HolderTree[] = [];
+  for (const block of list.split('\n\n')) {
+    const path = /^worktree (.+)$/m.exec(block)?.[1];
+    const on = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1];
+    if (!path || !existsSync(path) || (!on && !/^detached$/m.test(block))) continue;
+    if (real(path) === real(o.dir) || inside(path, o.own)) continue;
+    const root = o.scratchRoots.find((r) => inside(path, r));
+    if (!root) continue;
+    const holder = holderOf(root, path);
+    if (holder === ownId) continue;
+    const branch = on ?? await pinDetachedHead(o, path, holder);
+    if (branch && isCardCheckout(branch, o)) out.push({ path, holder, branch, checkedOut: on ?? 'HEAD' });
+  }
+  return out;
+}
+
+/** Why another holder's uncommitted files do not stand in this start's way, if they do not: the Boss answered keep
+ *  for them as they are; the claimant's own worktree is already on the card's branch and holds work there (commits
+ *  outside the base, or uncommitted files; a fresh folder an earlier start made is not work); or the holder's
+ *  branch is superseded (its work is all inside the card's branch, and it has work outside the base). */
+export async function holderExemption(o: Pick<CloneRequest, 'repo' | 'branch' | 'base' | 'own' | 'scratchRoots' | 'kept'>, h: { path: string; branch: string }): Promise<'kept' | 'own' | 'superseded' | null> {
+  if (await isKept(o.kept, h.path)) return 'kept';
+  if (h.branch === o.branch) return null;
+  const card = await realTip(o.repo, o.branch);
+  if (!card) return null;
+  const inBase = async (sha: string): Promise<boolean> => !!o.base && isAncestor(o.repo, sha, headRef(o.base));
+  for (const block of (await git(o.repo, ['worktree', 'list', '--porcelain']) ?? '').split('\n\n')) {
+    const path = /^worktree (.+)$/m.exec(block)?.[1];
+    if (path && existsSync(path) && /^branch refs\/heads\/(.+)$/m.exec(block)?.[1] === o.branch && isOwnCheckout(path, o.own, o.scratchRoots)
+      && (!await inBase(card.sha) || await dirtyCount(path) > 0)) return 'own';
+  }
+  const theirs = await realTip(o.repo, h.branch);
+  if (!theirs || theirs.sha === card.sha || !await isAncestor(o.repo, theirs.sha, card.sha)) return null;
+  return await inBase(theirs.sha) ? null : 'superseded';
 }
 
 /** The card's git worktree, always on `branch`: the agent's own checkout already holding it, else
@@ -387,107 +599,99 @@ async function parkLeftovers(dir: string, branch: string, count: number, next: s
  *  fetched base when new) after releasing it from any clean, idle holder in a scratch root.
  *  A refusal when none of that can be had safely, so the spawn fails rather than starting off the
  *  card's branch or taking a branch from under live or uncommitted work. */
-export async function ensureCardClone(given: CloneRequest): Promise<{ cwd: string; parked?: ParkedWork; rescued?: RescuedWork; warnings?: string[]; prior?: PriorAssignee } | CloneRefusal> {
-  // Git records real paths (worktree gitdirs, module stores), so the folders this clone works in are
-  // spelled by their real path too: a scratch root reached through a symlink must not leave links that
-  // open from nowhere. The worktree's own folder is created later, so its parent is resolved.
-  const o: CloneRequest = {
-    ...given,
-    own: realLoose(given.own),
-    scratchRoots: given.scratchRoots.map(realLoose),
-    dir: join(realLoose(dirname(given.dir)), basename(given.dir))
-  };
+export async function ensureCardClone(given: CloneRequest): Promise<{ cwd: string; parked?: ParkedWork; rescued?: RescuedWork; warnings?: string[]; prior?: PriorAssignee; saved?: string[] } | CloneRefusal> {
+  const o = realRequest(given);
   const prior = await priorWork(o);
   if ('error' in prior) return prior;
   const got = await placeCardClone(o);
   if ('cwd' in got) seedVendorDirs(o.repo, got.cwd, o.vendorDirs);
   if ('cwd' in got && !got.created) await upToBase(o, got.cwd);
-  return 'cwd' in got ? { cwd: got.cwd, ...(got.parked ? { parked: got.parked } : {}), ...(got.rescued ? { rescued: got.rescued } : {}), ...(got.warnings ? { warnings: got.warnings } : {}), ...(prior.prior ? { prior: prior.prior } : {}) } : got;
+  return 'cwd' in got ? { cwd: got.cwd, ...(got.parked ? { parked: got.parked } : {}), ...(got.rescued ? { rescued: got.rescued } : {}), ...(got.warnings ? { warnings: got.warnings } : {}), ...(prior.prior ? { prior: prior.prior } : {}), ...(prior.saved.length ? { saved: prior.saved } : {}) } : got;
 }
 
+/** Git records real paths (worktree gitdirs, module stores), so the folders a clone works in are spelled by their
+ *  real path too: a scratch root reached through a symlink must not leave links that open from nowhere. The
+ *  worktree's own folder is created later, so its parent is resolved. */
+export const realRequest = <T extends CloneRequest>(given: T): T => ({
+  ...given,
+  own: realLoose(given.own),
+  scratchRoots: given.scratchRoots.map(realLoose),
+  dir: join(realLoose(dirname(given.dir)), basename(given.dir))
+});
+
 /** Another agent's worktree on a branch of this card (its id as a path segment), if any. */
-export interface PriorAssignee { holder: string; branch: string }
+export interface PriorAssignee {
+  holder: string;
+  branch: string;
+  /** Set when that branch is not contained in the one the card starts on. */
+  apart?: true;
+  /** Branches this start committed holders' uncommitted files on, with the commit. */
+  parked?: { branch: string; sha: string }[];
+}
 
 /** The start line naming who held the card's work before; '' when nobody did. */
 export const priorAssigneeLine = (p: PriorAssignee | undefined): string =>
-  p ? `PRIOR ASSIGNEE: ${p.holder} worked this card on branch ${p.branch}; its commits (if any) are on your branch, and its worktree may still hold notes.` : '';
+  p ? `PRIOR ASSIGNEE: ${p.holder} worked this card on branch ${p.branch}; ${p.apart ? 'that branch is not merged into yours' : 'its commits (if any) are on your branch'}, and its worktree may still hold notes.${p.parked?.length ? ` Uncommitted files were committed as ${p.parked.map((x) => `${x.sha.slice(0, 7)} on ${x.branch}`).join(', ')}; read them before you redo that work.` : ''}` : '';
 
 /** testsReady with its worktree moved to the card's new clone, or null when the branch is not the
- *  one the tests sit on or the worktree already is the clone. */
-export function movedTestsReady<T extends { branch: string; worktree: string }>(ready: T | undefined, branch: string, cwd: string): T | null {
-  if (!ready || ready.branch !== branch || ready.worktree === cwd) return null;
+ *  one the tests sit on or the worktree already is the clone. A takeover drops the branch and moves
+ *  the prior holder's folder, so with no branch recorded the clone is where the card's work is. */
+export function movedTestsReady<T extends { branch?: string; worktree: string }>(ready: T | undefined, branch: string, cwd: string): T | null {
+  if (!ready || (ready.branch && ready.branch !== branch) || ready.worktree === cwd) return null;
   return { ...ready, worktree: cwd };
 }
 
-/** Saves a detached HEAD that is on no branch and whose unmerged commits name the card, as
- *  `rescue/<card>/<holder>-<sha7>` (a branch of the card, so the new claimer's start names it). Undefined when
- *  HEAD is already on a branch or no commit of it names the card's number. */
+/** Whether commit messages name a card: by its number when the id has one, else by the whole id. The last word of
+ *  a word-named id (`...-lightning-look`) is not a number, and matches other cards' commits (card 945). */
+function namesCard(messages: string, cardId: string): boolean {
+  const num = /^(?:task-\d{14}-([A-Za-z0-9]+)|(?:card|task)-(\d+))$/.exec(cardId);
+  const [name, edge] = num ? [num[1] ?? num[2], '[^0-9]'] : [cardId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), '[^A-Za-z0-9-]'];
+  return new RegExp(`(^|${edge})${name}(${edge}|$)`).test(messages);
+}
+
+/** Saves a detached HEAD that is on no branch and holds unmerged commits of the card, as
+ *  `rescue/<card>/<holder>-<sha7>` (a branch of the card, so the new claimer's start names it). They are the card's
+ *  when it sits in the card's own folder, else when one of their messages names the card. Undefined otherwise, or
+ *  when HEAD is already on a branch. */
 async function pinDetachedHead(o: CloneRequest, path: string, holder: string): Promise<string | undefined> {
   const sha = await headOf(path);
   if (!sha) return undefined;
   // Repeatable: a retried start finds the branch an earlier start pinned at this very head.
-  const again = `rescue/${o.cardId}/${holder}-${sha.slice(0, 7)}`;
-  if ((await git(o.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${again}`]))?.trim() === sha) return again;
+  const name = cardRescueBranch(o.cardId, holder, sha);
+  if ((await git(o.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${name}`]))?.trim() === sha) return name;
   if ((await git(o.repo, ['branch', '--contains', sha, '--format=%(refname)']))?.trim()) return undefined;
-  const num = o.cardId.split('-').pop() ?? o.cardId;
-  const msgs = await git(o.repo, ['log', '-30', '--format=%B', sha, '--not', '--remotes', '--branches']);
-  if (!msgs || !new RegExp(`(^|[^0-9])${num}([^0-9]|$)`).test(msgs)) return undefined;
-  const name = `rescue/${o.cardId}/${holder}-${sha.slice(0, 7)}`;
+  const msgs = await git(o.repo, ['log', '-30', '--format=%B', sha, '--not', '--remotes', ...branchesButBackups()]);
+  if (!msgs || !(basename(path) === cloneFolder(o.repo, o.cardId) || namesCard(msgs, o.cardId))) return undefined;
   return await git(o.repo, ['branch', name, sha]) === null ? undefined : name;
 }
 
 /** Other agents' worktrees on a branch of the card. One that is dirty refuses the start even when
  *  its branch has no commits (cardBranch skips such a branch, so the new assignee would start
- *  fresh and the edits would be orphaned); the clean one is reported as the prior assignee. */
-async function priorWork(o: CloneRequest): Promise<{ prior?: PriorAssignee } | CloneRefusal> {
-  const list = await git(o.repo, ['worktree', 'list', '--porcelain']);
-  if (list === null) return {};
+ *  fresh and the edits would be orphaned), unless holderExemption passes it; the clean one is reported
+ *  as the prior assignee. */
+async function priorWork(o: CloneRequest): Promise<{ prior?: PriorAssignee; saved: string[] } | CloneRefusal> {
   const ownId = basename(o.own);
   let prior: PriorAssignee | undefined;
-  for (const block of list.split('\n\n')) {
-    const path = /^worktree (.+)$/m.exec(block)?.[1];
-    let branch = /^branch refs\/heads\/(.+)$/m.exec(block)?.[1];
-    if (!path || !existsSync(path)) continue;
-    if (!branch) {
-      // Card 851: another holder's detached HEAD that carries this card's commits sits on no branch; pin it.
-      if (!/^detached$/m.test(block) || real(path) === real(o.dir) || inside(path, o.own)) continue;
-      const pinRoot = o.scratchRoots.find((r) => inside(path, r));
-      if (!pinRoot || holderOf(pinRoot, path) === ownId) continue;
-      branch = await pinDetachedHead(o, path, holderOf(pinRoot, path));
-    }
-    if (!branch || !branchCarries(branch, o.cardId)) continue;
-    if (real(path) === real(o.dir) || inside(path, o.own)) continue;
-    const root = o.scratchRoots.find((r) => inside(path, r));
-    if (!root) continue;
-    const holder = holderOf(root, path);
-    if (holder === ownId) continue;
+  const saved: string[] = [];
+  for (const { path, holder, branch } of await holderTrees(o)) {
     if (branch !== o.branch) {
       const n = await dirtyCount(path);
-      if (n > 0) {
-        // keep leaves every file and the worktree where they are, so it is honoured for a live holder too.
-        if (o.dirtyResolution === 'keep') {
-          prior ??= { holder, branch };
-          continue;
-        }
-        const live = o.liveHolder?.(holder) ?? null;
-        if (!live) {
-          if (o.dirtyResolution === 'discard') {
-            await git(o.repo, ['worktree', 'remove', '--force', path]);
-            continue;
-          }
+      const why = n > 0 ? await holderExemption(o, { path, branch }) : null;
+      if (why && why !== 'kept') saved.push(path);
+      if (n > 0 && !why) {
+        const found = { path, count: n, holder, branch, head: await headOf(path) };
+        if (!o.liveHolder?.(holder)) {
           return {
             error: `${holder} (no longer live) left ${n} uncommitted files in ${path} on branch ${branch} of this card; record keep or discard on the card before ${ownId} can start`,
-            dirty: { path, count: n, deadHolder: true, files: await dirtyFiles(path), holder, branch, head: await headOf(path) }
+            dirty: { ...found, deadHolder: true, files: await dirtyFiles(path) }
           };
         }
-        // discard never touches a live holder's worktree, whole or per file: refuse, and say why and what to record instead.
-        if (o.dirtyResolution === 'discard') return { error: `discard was not applied: ${holder} is live, and its worktree is never removed while it runs; ${ownId} would start without ${n} uncommitted files in ${path} on branch ${branch}. Record keep to start without them, or ask ${holder} to commit them`, dirty: { path, count: n, holder, branch, head: await headOf(path), keep: true } };
-        return { error: `${holder} left ${n} uncommitted files in ${path} on branch ${branch} of this card; ${o.branch} would start without them, so ask ${holder} to commit them (or move them) before ${ownId} takes the card`, dirty: { path, count: n, holder, branch, head: await headOf(path), keep: true } };
+        return { error: `${holder} left ${n} uncommitted files in ${path} on branch ${branch} of this card; ${o.branch} would start without them, so ask ${holder} to commit them (or move them) before ${ownId} takes the card`, dirty: { ...found, keep: true } };
       }
     }
     prior ??= { holder, branch };
   }
-  return prior ? { prior } : {};
+  return { ...(prior ? { prior } : {}), saved };
 }
 
 /** A branch already merged into the base (a reopened card) is fast-forwarded to the fetched
@@ -520,10 +724,11 @@ function caseFreeDir(o: CloneRequest, list: string, ignoreCase: boolean): string
 const TRANSIENT_ADD_FAILURE = /Unable to create .*\.lock|cannot lock ref|\.lock': File exists|No space left on device|Resource temporarily unavailable|Device or resource busy|Another git process seems to be running|Cannot allocate memory|Too many open files/;
 
 /** `git worktree move` of `path` to the card's folder when that is free; false when git refuses. */
-async function moveWorktree(o: CloneRequest, path: string): Promise<boolean> {
+async function moveWorktree(o: CloneRequest, path: string, reason: string): Promise<boolean> {
   if (existsSync(o.dir)) return false;
   mkdirSync(dirname(o.dir), { recursive: true });
-  return await git(o.repo, ['worktree', 'move', path, o.dir]) !== null;
+  const moved = moveWorktreeGuarded(path, o.dir, { reason, by: basename(o.own) }, (a) => git(o.repo, a));
+  return !moved.refused && await moved.out !== null;
 }
 
 /** Moves a free folder of this repo to the card's absent folder, so the card starts in a warm checkout
@@ -556,7 +761,7 @@ export async function recycleFolder(o: CloneRequest, list: string, repoTop: stri
     if (!head || await git(o.repo, ['merge-base', '--is-ancestor', head, headRef(o.base)]) === null) continue;
     const status = await git(c.path, ['status', '--porcelain', '--untracked-files=all']);
     if (status === null || withoutMountLinks(c.path, status.split('\n').filter(Boolean)).length > 0) continue;
-    if (await moveWorktree(o, c.path)) return;
+    if (await moveWorktree(o, c.path, `reuse for card ${o.cardId}`)) return;
   }
 }
 
@@ -586,7 +791,8 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
     if (!path || /^branch (.+)$/m.exec(block)?.[1] !== `refs/heads/${o.branch}`) continue;
     if (!existsSync(path)) continue;
     // Only the card's own worktree is repaired and checked; a foreign holder is released, not taken.
-    const mine = inside(path, o.own);
+    // The agent's own folder under another scratch root is its own too while it holds uncommitted files.
+    const mine = inside(path, o.own) || (isOwnCheckout(path, o.own, o.scratchRoots) && await dirtyCount(path) > 0);
     const subs = mine ? await ensureSubmodules(path) : { worktree: path, fixed: [], errors: [], skipped: [] };
     if (!await healthy(path)) return broken(path, subs);
     if (mine) {
@@ -595,7 +801,7 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
       warnings.push(...g.warnings);
       // A legacy `<Repo>-<agent>` folder (or any other) holding this card is renamed to the card's
       // folder, unless Unity runs queued from it would be stranded; then it is used where it is.
-      const moved = real(path) !== real(o.dir) && (o.queuedUnityRuns?.(basename(o.own), path) ?? 0) === 0 && await moveWorktree(o, path);
+      const moved = real(path) !== real(o.dir) && (o.queuedUnityRuns?.(basename(o.own), path) ?? 0) === 0 && await moveWorktree(o, path, `rename to card ${o.cardId}'s folder`);
       return { cwd: real(moved ? o.dir : path), ...(warnings.length ? { warnings } : {}) };
     }
     const root = o.scratchRoots.find((r) => inside(path, r));
@@ -619,34 +825,26 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
     if (queued > 0) return { error: `branch ${o.branch} is checked out at ${path} by ${holder}, which has ${queued} Unity runs queued or running there; they must finish before ${ownId} can take that worktree, and the start is retried on a later wake`, busyHolder };
     const n = await dirtyCount(path);
     if (n > 0) {
+      const at = { path, count: n, holder, branch: o.branch, head: await headOf(path) };
+      // A kept worktree falls through to the detach below: it moves only HEAD off the branch, at the same commit, so files and index stay.
+      const keep = await isKept(o.kept, path);
       if (!live) {
-        if (o.dirtyResolution === 'discard') {
-          await git(o.repo, ['worktree', 'remove', '--force', path]);
-          break;
-        }
-        if (o.dirtyResolution === 'keep') {
+        const gone = { ...at, deadHolder: true, files: await dirtyFiles(path) };
+        if (keep) {
           // A switch that fails leaves the branch held, so the worktree add below can never succeed: refuse now and say why.
           if ((await git(path, ['switch', '--detach'])) === null) {
-            return { error: `branch ${o.branch} is checked out at ${path} by ${holder} (no longer live) with ${n} uncommitted files; the recorded keep could not detach that worktree, so ${ownId} cannot take the branch until it is detached or discarded`, dirty: { path, count: n, deadHolder: true, files: await dirtyFiles(path), holder, branch: o.branch, head: await headOf(path) } };
+            return { error: `branch ${o.branch} is checked out at ${path} by ${holder} (no longer live) with ${n} uncommitted files; the recorded keep could not detach that worktree, so ${ownId} cannot take the branch until it is detached or discarded`, dirty: gone };
           }
           break;
         }
-        return {
-          error: `branch ${o.branch} is checked out at ${path} by ${holder} (no longer live) with ${n} uncommitted files; record keep or discard on the card before ${ownId} can take it`,
-          dirty: { path, count: n, deadHolder: true, files: await dirtyFiles(path), holder, branch: o.branch, head: await headOf(path) }
-        };
+        return { error: `branch ${o.branch} is checked out at ${path} by ${holder} (no longer live) with ${n} uncommitted files; record keep or discard on the card before ${ownId} can take it`, dirty: gone };
       }
-      // keep falls through to the detach below: it moves only HEAD off the branch, at the same commit, so files and index stay.
-      if (o.dirtyResolution !== 'keep') {
-        const at = { path, count: n, holder, branch: o.branch, head: await headOf(path), keep: true };
-        if (o.dirtyResolution === 'discard') return { error: `discard was not applied: ${holder} is live, and its worktree is never removed while it runs; ${path} holds ${n} uncommitted files on ${o.branch}. Record keep to start ${ownId} without them, or ask ${holder} to commit them`, dirty: at };
-        return { error: `branch ${o.branch} is checked out at ${path} with ${n} uncommitted files; its owner must commit them before ${ownId} can take the card`, dirty: at };
-      }
+      if (!keep) return { error: `branch ${o.branch} is checked out at ${path} with ${n} uncommitted files; its owner must commit them before ${ownId} can take the card`, dirty: { ...at, keep: true } };
     }
     // The card's folder moves to its new holder, Library and all; a move git refuses (another
     // filesystem, submodules) falls back to releasing the branch, and the card gets a new worktree.
     // A live holder's session still runs in that folder, so it only gives up the branch.
-    if (!live && await moveWorktree(o, path)) break;
+    if (!live && await moveWorktree(o, path, `${holder} is gone; its folder moves to card ${o.cardId}`)) break;
     if (await git(path, ['switch', '--detach']) === null) return { error: `could not release branch ${o.branch} from ${path}` };
     break;
   }
@@ -671,31 +869,44 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
     if (queued > 0) return { error: `${where} is checked out at ${o.dir}, and ${basename(o.own)} has ${queued} Unity runs queued or running there; ${o.branch} cannot take that worktree until they finish, and the start is retried on a later wake` };
     const has = await git(o.repo, ['rev-parse', '--verify', '--quiet', headRef(o.branch)]);
     const start = has ? headRef(o.branch) : await fetchedBase(o.repo, o.base);
-    // A switch cut off after the index moved but before HEAD did leaves the target's own files
-    // staged under the old branch. Parking them would commit the target's tree onto the old card.
-    const finishing = n > 0 && await indexIsTarget(o.dir, start);
-    let parked: ParkedWork | undefined;
-    if (n > 0 && !finishing) {
-      // Only a card branch is parked on: work left on the base or a detached HEAD has no card to own it.
-      if (on === 'HEAD' || on === o.base) return dirty(o.dir, n, `${o.dir} is on ${on}, not a card branch it can be parked on, with ${n} uncommitted files; commit them before ${o.branch} can start there`);
-      const sha = await parkLeftovers(o.dir, on, n, o.branch);
-      if (!sha) return { ...dirty(o.dir, n, `could not park the ${n} uncommitted files in ${o.dir} on ${on} (git commit refused, a hook or identity), so ${o.branch} cannot start there; commit them on ${on} by hand`), hold: true };
-      parked = { branch: on, sha, count: n };
-    }
     let rescued: RescuedWork | undefined;
     if (on === 'HEAD' && !await git(o.dir, ['for-each-ref', '--count=1', '--contains', 'HEAD', 'refs/heads', 'refs/remotes'])) {
       // Commits on no branch would be lost by the switch: keep them on a branch of their own first.
       const sha = await git(o.dir, ['rev-parse', 'HEAD']);
-      const rescue = sha ? `${basename(o.own)}/rescue-${sha.slice(0, RESCUE_SHA_LEN)}` : '';
+      const rescue = sha ? agentRescueBranch(basename(o.own), sha) : '';
       if (!sha || await git(o.dir, ['branch', '--force', rescue, sha]) === null) {
         return { error: `${o.dir} has a detached HEAD with commits on no branch and they could not be saved on a rescue branch; put them on a branch before ${o.branch} can start there`, hold: true };
       }
       rescued = { branch: rescue, sha, message: (await git(o.dir, ['log', '-1', '--format=%B', sha])) ?? '' };
     }
+    // A switch cut off after the index moved but before HEAD did leaves the target's own files
+    // staged under the old branch. Parking them would commit the target's tree onto the old card.
+    const finishing = n > 0 && await indexIsTarget(o.dir, start);
+    // A detached HEAD already at the card branch's tip: the switch only attaches it, so uncommitted files stay as they are.
+    const attaching = on === 'HEAD' && !!has && has === await headOf(o.dir);
+    let parked: ParkedWork | undefined;
+    if (n > 0 && !finishing && !attaching) {
+      // Only a branch is parked on: work left on the base or a detached HEAD has no card to own it,
+      // unless its commits were just rescued. HEAD then moves onto that branch; no file or index changes.
+      let to = on;
+      if (rescued) {
+        if (await git(o.dir, ['symbolic-ref', 'HEAD', headRef(rescued.branch)]) === null) return { ...dirty(o.dir, n, `could not put ${o.dir} on ${rescued.branch} to park its ${n} uncommitted files, so ${o.branch} cannot start there`), hold: true };
+        to = rescued.branch;
+      }
+      if (to === 'HEAD' || to === o.base) return dirty(o.dir, n, `${o.dir} is on ${to}, not a card branch it can be parked on, with ${n} uncommitted files; commit them before ${o.branch} can start there`);
+      const done = await parkFiles(o.dir, to.split('/').pop() ?? to, (count) => `${count} uncommitted files in ${o.dir} when ${o.branch} started; parked by the harness.`);
+      if ('failed' in done) return { ...dirty(o.dir, n, `could not park the ${n} uncommitted files in ${o.dir} on ${to} (${done.failed}), so ${o.branch} cannot start there; commit them on ${to} by hand`), hold: true };
+      parked = { branch: to, sha: done.sha, count: done.count };
+    }
+    // Editor state is no one's work, and an edit the target branch also changed would stop the switch.
+    if (isUnityTree(o.dir)) {
+      const edited = (await git(o.dir, ['diff', '--name-only', '--diff-filter=MD', '-z', 'HEAD', '--', EDITOR_DIR]))?.split('\0').filter(Boolean) ?? [];
+      if (edited.length) await git(o.dir, ['checkout', '-q', 'HEAD', '--', ...edited.map(literal)]);
+    }
     // --no-track: off origin/<base> git would set it as upstream, and a push hook would then
     // send card commits straight to the base unreviewed. --discard-changes only when the index
     // and tree are the target's own, so nothing is lost.
-    const force = finishing ? ['--discard-changes'] : [];
+    const force = finishing && !attaching ? ['--discard-changes'] : [];
     const sw = await gitRun(o.dir, has ? ['switch', ...force, o.branch] : ['switch', ...force, '--no-track', '-c', o.branch, start]);
     if (sw.out === null && !vanished && !existsSync(o.dir)) {
       // The worktree vanished mid-call (scratch cleanup, a racing delete): drop its stale registration and place it afresh once.
@@ -720,8 +931,11 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
   if (added.out === null && added.killed) {
     // A killed add leaves a registered, half-checked-out tree (still locked as initializing, hence
     // -f -f) and its new branch; the retry would reuse both, so undo what this call made.
-    await git(o.repo, ['worktree', 'remove', '-f', '-f', o.dir]);
-    if (existsSync(o.dir)) rmSync(o.dir, { recursive: true, force: true });
+    const undone = removeWorktreeGuarded(o.dir, { reason: 'undo a killed worktree add', force: 2, by: basename(o.own) }, (a) => git(o.repo, a));
+    if (undone.refused === undefined) {
+      await undone.out;
+      if (existsSync(o.dir)) rmSync(o.dir, { recursive: true, force: true });
+    }
     await git(o.repo, ['worktree', 'prune']);
     await o.afterKilledRollback?.();
     // A hook that outlived the kill can rebuild the dir after the rollback; nothing may be reused then.

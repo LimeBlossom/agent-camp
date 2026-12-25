@@ -93,7 +93,7 @@ async function floor(t, { withReviewer, review = 'VERDICT: {"ok": true, "why": "
       loadState: () => ({}), saveState: () => {}
     });
     hive.setMergeReviewer(reviewer);
-    hive.setMergeListener((m) => { void reviewer.onMerged(m); });
+    hive.setMergeReviewListener((m) => { void reviewer.onMerged(m); });
   }
   hive.writeTasks([{
     id: 'c', title: 'Card', assignee: 'w1', status: 'doing', project: 'PokeCamp', branch: BRANCH, steps: [{ title: 'work', kind: 'code' }],
@@ -108,7 +108,7 @@ async function floor(t, { withReviewer, review = 'VERDICT: {"ok": true, "why": "
   const logText = () => { try { return hiveLogText(hive); } catch { return ''; } };
   const card = () => hive.cardRecord('c');
   const targetHead = () => git('-C', repo, 'rev-parse', TARGET);
-  return { hive, repo, wt, original, targetBefore, agents, suites, reviews, workerDone, logText, card, targetHead };
+  return { hive, repo, wt, scratch, original, targetBefore, agents, suites, reviews, workerDone, logText, card, targetHead };
 }
 
 for (const withReviewer of [false, true]) {
@@ -135,6 +135,14 @@ for (const withReviewer of [false, true]) {
     assert.ok(cardBranchIntegrated(f.card(), { repos: { Camp: f.repo } }), 'the card counts as integrated');
     assert.doesNotMatch(f.logText(), /Auto-merge declined|merge-review-held|holdForBoss/);
     if (withReviewer) assert.ok(f.reviews.length >= 1);
+  });
+
+  test('a resolved landing removes the worker tree like any other merge ' + how, async (t) => {
+    const f = await floor(t, { withReviewer });
+    f.hive.approvedMergeDeps = { cleanup: () => true, scratchRoot: f.scratch };
+    f.workerDone();
+    await waitFor(() => /"kind":"auto-merge-closeout"/.test(f.logText()));
+    assert.ok(!fs.existsSync(f.wt), f.logText().split('\n').filter((l) => l.includes('closeout')).join('\n'));
   });
 
   test('a reviewer that rejects the resolution leaves the target alone and declines the done ' + how, async (t) => {

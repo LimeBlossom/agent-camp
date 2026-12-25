@@ -37,12 +37,12 @@ export async function recoverThemePack(id: ThemeId, { api, host, recovered, gave
   gaveUp(id);
 }
 
-/** Calls `recover` once for each missing pack the app comes to name. */
+/** Calls `recover` once for each missing pack the app comes to name. Returns the unsubscribe. */
 export function watchForMissingPack(d: {
   wanted(): ThemeId;
-  subscribe(cb: () => void): unknown;
+  subscribe(cb: () => void): () => void;
   recover(id: ThemeId): void;
-}): void {
+}): () => void {
   const tried = new Set<ThemeId>();
   const check = (): void => {
     const id = d.wanted();
@@ -50,6 +50,32 @@ export function watchForMissingPack(d: {
     tried.add(id);
     d.recover(id);
   };
-  d.subscribe(check);
+  const unsubscribe = d.subscribe(check);
   check();
+  return unsubscribe;
+}
+
+/** The store fields the watcher reads and writes: the wanted theme, the revision bump, the problem flag. */
+export interface PackRecoveryStore {
+  getState(): {
+    officeTheme: ThemeId;
+    themePacksChanged(): void;
+    setThemePackProblem(id: ThemeId | null): void;
+  };
+  subscribe(cb: () => void): () => void;
+}
+
+/** Start-up wiring (card 692): a named pack that is missing gets loaded again. A pack that loads
+ *  bumps the store's theme revision (the floor rebuilds); one that never loads becomes the problem. */
+export function watchOfficeThemePacks(api: ThemePackApi, host: HiveHostView, store: PackRecoveryStore): () => void {
+  return watchForMissingPack({
+    wanted: () => store.getState().officeTheme,
+    subscribe: (cb) => store.subscribe(cb),
+    recover: (id) => void recoverThemePack(id, {
+      api,
+      host,
+      recovered: () => store.getState().themePacksChanged(),
+      gaveUp: (pack) => store.getState().setThemePackProblem(pack),
+    }),
+  });
 }

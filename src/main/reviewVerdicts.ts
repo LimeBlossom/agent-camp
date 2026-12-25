@@ -7,7 +7,8 @@ import { reviewVerdictOf } from '../shared/closeFields';
 export type VerdictStore = Pick<HiveStore, 'readText' | 'writeText' | 'rename'>;
 const fsStore: VerdictStore = { readText: (p) => fs.readFileSync(p, 'utf8'), writeText: (p, t) => fs.writeFileSync(p, t), rename: (a, b) => fs.renameSync(a, b) };
 
-export interface MergeLink { sha: string; repo: string; target: string }
+/** `source`: the reviewed worker head the merge was made from; `sha` is another commit after a rebase or cherry-pick. */
+export interface MergeLink { sha: string; repo: string; target: string; source?: string }
 
 /** The harness act a worker's scorer sends to record verdicts; the harness writes the verdicts file. */
 export const REVIEW_VERDICTS_ACT = 'review-verdicts';
@@ -24,12 +25,23 @@ export function mergesOf(card: Record<string, unknown>): MergeLink[] {
 
 /** The task-patch body that records one merge on its card; every merge path sends this. */
 export function mergeLinkPatch(cardId: string, link: MergeLink): Record<string, unknown> {
-  return { id: cardId, mergesAppend: { sha: link.sha, repo: link.repo, target: link.target } };
+  return { id: cardId, mergesAppend: { sha: link.sha, repo: link.repo, target: link.target, ...(link.source ? { source: link.source } : {}) } };
 }
 
-/** Whether the card already records this merge, by the same match mergesAppend dedupes on. */
+/** The card's merges with `link` recorded once: a merge first linked without its source head gains it from a later link. */
+export function withMergeLink(prior: MergeLink[], link: MergeLink): MergeLink[] {
+  const next = { sha: link.sha.toLowerCase(), repo: link.repo, target: link.target, ...(link.source ? { source: link.source.toLowerCase() } : {}) };
+  const at = prior.findIndex((m) => m.sha === next.sha && m.repo === next.repo);
+  if (at < 0) return [...prior, next];
+  // A source that is the landed commit itself says nothing the sha does not, so a repeated closeout writes no ledger.
+  if (prior[at].source || !next.source || next.source === next.sha) return prior;
+  return prior.map((m, i) => (i === at ? { ...m, source: next.source } : m));
+}
+
+/** Whether recording this merge would change nothing on the card. */
 export function holdsMergeLink(card: Record<string, unknown>, link: MergeLink): boolean {
-  return mergesOf(card).some((m) => m.sha === link.sha.toLowerCase() && m.repo === link.repo);
+  const prior = mergesOf(card);
+  return withMergeLink(prior, link) === prior;
 }
 
 /** Whether two commit ids name the same commit: one must be a prefix of the other, at least MIN_SHA_PREFIX long. */
@@ -39,6 +51,11 @@ function sameCommit(a: string, b: string): boolean {
   const short = x.length <= y.length ? x : y;
   const long = short === x ? y : x;
   return short.length >= MIN_SHA_PREFIX && long.startsWith(short);
+}
+
+/** Whether the recorded merge was made from `head`. A conflict the gate resolved lands commits with other patches, so only this ties them to `head`. */
+export function madeFrom(link: MergeLink, head: string): boolean {
+  return !!link.source && sameCommit(link.source, head);
 }
 
 /** Ids of the merge-review findings on the commits the card's typed merges recorded: the published ones, and the ones

@@ -9,7 +9,8 @@
 //     gateDrainHolds Set of 'restart'|'close' (the lane starts no job while it is non-empty), holdGateDrain(owner),
 //     releaseGateDrain(owner) (kicks the lane), quitting boolean.
 //   <hive>/batch-verdicts.json: {version:1, verdicts:[[repo\0tree, CampSuiteResult]], declined:[repo\0tip]} (base dropped, card 877).
-//   restartResume.ts: DRAIN_GATE_CAP_MS (25 min), drainVerdict({..., gate}) and RestartResumerDeps.batchGate.
+//   restartResume.ts: waitForGate and RestartResumerDeps.batchGate; a restart's gate wait has no cap (card 914).
+//   closeDrain.ts: CLOSE_GATE_CAP_MS (25 min), the window close's cap.
 //   CampRestartController options: holdGate, releaseGate, setQuitting; teardownAndQuit('restart').
 //   src/main/closeDrain.ts createCloseDrain({hive, drain, quit, setQuitting}) -> {confirm, dismiss}.
 //   src/main/campQuit.ts QUIT_VIAS and createCampQuit({log, teardown}) -> (via) => void.
@@ -18,7 +19,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
-const { git, tick, settle, until, floor, skipped, declineThenMoveMain, heldFloor, controllerFixture, closeFixture, externalDrain, externalQuit } = require('../test-support/batch-verdict-restart-857-fixture.cjs');
+const { git, settle, until, floor, skipped, declineThenMoveMain, heldFloor, controllerFixture, closeFixture, externalDrain, externalQuit } = require('../test-support/batch-verdict-restart-857-fixture.cjs');
 
 const tipsOf = (f, ...names) => names.map((n) => f.tip(n));
 
@@ -131,7 +132,8 @@ test('batch expectations are not persisted, so a restart leaves no stale expecta
 });
 
 test('the merge lane starts no new gate while a restart drains', async (t) => {
-  const { hive, finishG1, laneHeld } = heldFloor(t);
+  const { hive, finishG1, started, laneHeld } = heldFloor(t);
+  await started();
   const { controller } = controllerFixture(t, hive, { drain: () => new Promise(() => {}) });
   controller.request({});
   assert.ok(await until(() => hive.gateDrainHolds.has('restart')), 'the restart hold is set');

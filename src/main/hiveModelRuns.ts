@@ -9,13 +9,24 @@ import { join } from 'node:path';
 import { planTaskMessage } from './taskPatch';
 import { FOCUS_BACKFILL_TAIL_BYTES, type HiveMessage, type HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
+import type { MergeNotice } from './hiveTypes';
 import { dropSentBackWork } from './sentBackWork';
 import { cardOwner, handedOffInRun } from '../shared/settleHandoff';
 
 
-/** Called once per merge that reaches the post-merge closeout (every merge path). `before` is the target tip
- *  just before the merge, when the merge path recorded it. */
-export function setMergeListener(this: HiveManager, fn?: (m: { repo: string; branch: string; target: string; head: string; before?: string }) => void): void { this.mergeListener = fn; }
+/** Registers who hears of a landed merge (notifyMerged) and who is asked to review one (postMergeCloseout).
+ *  `before` is the target tip just before the merge, when the merge path recorded it. */
+export function setMergeListener(this: HiveManager, fn?: (m: MergeNotice) => void): void { this.mergeListener = fn; }
+export function setMergeReviewListener(this: HiveManager, fn?: (m: MergeNotice) => void): void { this.mergeReviewListener = fn; }
+
+/** Hands a merge Camp landed on a base branch to the merge listener, once per head. Called where the merge happens,
+ *  so no close or cleanup path can skip it. The post-merge review is a separate hook, asked for by postMergeCloseout. */
+export function notifyMerged(this: HiveManager, m: MergeNotice): void {
+  const key = `${m.repo}\0${m.target}\0${m.head}`;
+  if (!this.mergeListener || this.notifiedMerges.has(key)) return;
+  this.notifiedMerges.add(key);
+  try { this.mergeListener({ repo: m.repo, branch: m.branch, target: m.target, head: m.head, ...(m.before ? { before: m.before } : {}) }); } catch { /* a listener never blocks a merge */ }
+}
 
 
 

@@ -10,6 +10,7 @@ import {
   precheckVerdict, type PrecheckLane, type PrecheckVerdict, type RebaseResult, type TestRunResult
 } from './donePrecheckVerdict';
 import { newStaticFailures, staticTestList, type StaticRunResult } from './donePrecheckStatic';
+import { removeWorktreeGuarded } from './worktreeGuard';
 
 export interface PrecheckJob {
   repo: string;
@@ -159,7 +160,7 @@ async function runStatic(job: PrecheckJob, wt: string, baseWt: string, files: st
       else result.redOnTarget.push(file);
     }
   } finally {
-    if (checkout && (await checkout)) await gitRepo(job.repo, ['worktree', 'remove', '--force', baseWt]);
+    if (checkout && (await checkout)) await removeWorktreeGuarded(baseWt, { reason: 'done precheck base tree', force: 1 }, (a) => gitRepo(job.repo, a)).out;
   }
   return result;
 }
@@ -206,7 +207,7 @@ export async function runDonePrecheck(job: PrecheckJob, opts: PrecheckOptions = 
   } finally {
     if (added) {
       if (input.rebase && !input.rebase.ok) await gitIn(wt, ['rebase', '--abort']);
-      await gitRepo(job.repo, ['worktree', 'remove', '--force', wt]);
+      await removeWorktreeGuarded(wt, { reason: 'done precheck tree', force: 1 }, (a) => gitRepo(job.repo, a)).out;
     }
     if (dir) try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* temp dir cleanup is best effort */ }
     if (added) await gitRepo(job.repo, ['worktree', 'prune']);

@@ -31,6 +31,7 @@ test('T6i Boss sets done directly on a held card: done, triage cleared, no furth
   const f = await floor(t, { pin: true });
   await f.drive();
   assert.ok(f.card().bossTriage, 'the hold sets bossTriage');
+  assert.deepEqual([f.card().status, f.card().handedOff?.by], ['todo', 'w1'], 'the held card parks and frees its worker');
   f.bossPatch({ status: 'done', result: 'Boss closed it by hand' });
   await f.until(() => f.isDone(), 'the Boss close');
   assert.ok(!f.card().bossTriage);

@@ -1,7 +1,8 @@
 // HiveManager: human answers, rework and send-back patches.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
+import { askRecorded } from '../shared/owedQuestion';
 import { holdsWorker } from '../shared/settleHandoff';
-import { isQuestionAnswer } from '../shared/askAnswerClass';
+import { hedgesApprovingPick, isQuestionAnswer, picksOtherLabel } from '../shared/askAnswerClass';
 import { AMBIGUOUS_NOTE, QUESTION_NOTE, TOKENS_MOVED_NOTE, bossExceptionNote, classifyAskAnswer } from './approvedMerge';
 import { APPROVAL_ANSWER, endMergeAsk, endHarnessHeadAsks, joinNote, planTaskMessage } from './taskPatch';
 import { type CardResult, isCardResult, quoteResult } from '../shared/resultsFeed';
@@ -21,17 +22,20 @@ import { isCardBlocked } from './autoUnblockDependents';
 import { landedTestsStep } from './reworkResume';
 import { singleCardChangeRequestRelease } from '../shared/spawnedWorkers';
 import { tokensMovedSinceAsk } from '../shared/closeFields';
+import { lastMergedHead } from './sentBackWork';
+import { noteHeldAskSentBack, sendBackDropsHeldAsk } from './heldAsk';
 import { REVIEW_SEND_BACK_CAP, REWORK_NOTE_MAX, reviewEscalation, type HiveMessage, type HiveTask, type TaskEditOutcome } from './hiveTypes';
 import { bossAskedOptions, oneLine, pickedOfferedOption } from './hiveDocs';
 import type { HiveManager } from './hive';
 import { mergeOnlyHolds } from '../shared/mergeOnly';
+import { workerWaitOf } from '../shared/waitingOn';
 import { workerFitsCard } from './poolAssignment';
 import type { PoolCard } from '../shared/poolCard';
 import { isVisualOrMergeAsk, visualVerdictOf } from './visualVerdict';
 import { closeLeftoverAsk, failMergeAsk, unspentLimeEscalation } from './limeFailedAsk';
 import { higherTier } from '../shared/modelTiers';
 
-
+const HEDGED_PICK_NOTE = 'Lime picked an approving option and said more, so nothing merged and any visual PASS stands: record the approval with answer_ask recorded:true, or send the card back.';
 
 /** Route a human answer already recorded on card `taskId`: a blocked worker card goes
  *  to todo and its assignee gets the answer. The Boss is mailed only when the answer
@@ -45,17 +49,19 @@ export function routeHumanAnswer(this: HiveManager, taskId: string, q: string, a
   let task = findTask();
   const reg = this.registry();
   const godId = reg.godId ?? 'god';
+  const qaEntry = task?.humanQA?.find((e) => e.q === q && !e.a) ?? task?.humanQA?.find((e) => e.q === q);
+  // Lime picked an approving option and said more: the Boss reads it, and Snivy judged the pictures, so the PASS stands.
+  const hedged = task?.status !== 'done' && hedgesApprovingPick(qaEntry, a);
   // routed: the harness already acted on the answer (held, re-queued, released), so the Boss reads it as a digest line.
   const toBoss = (extra?: string, workerMailed = !!extra, routed = false): { assignee: string | null; boss: boolean } => {
-    this.mailBossAnswer(task ?? { id: taskId }, q, a, extra, routed);
+    this.mailBossAnswer(task ?? { id: taskId }, q, a, hedged ? [HEDGED_PICK_NOTE, extra].filter(Boolean).join(' ') : extra, routed);
     return { assignee: workerMailed ? (task?.assignee ?? null) : null, boss: true };
   };
   // Card 596: a question or "junk" on an ask whose card is already back with its worker closes the ask; the Boss reads the reply.
   if (task && closeLeftoverAsk(this, task, q, a)) return toBoss(undefined, false);
   // Card 650: any non-approval Lime answer (rejection, change request, ambiguous, or question) on a visual or
   // merge-approval ask voids the card's visual PASS. Approvals and unrelated non-visual asks preserve it.
-  if (task && task.status !== 'done' && visualVerdictOf(task) && isVisualOrMergeAsk(task as unknown as Record<string, unknown>, q)) {
-    const qaEntry = task.humanQA?.find((e) => e.q === q && !e.a) ?? task.humanQA?.find((e) => e.q === q);
+  if (task && task.status !== 'done' && !hedged && visualVerdictOf(task) && isVisualOrMergeAsk(task as unknown as Record<string, unknown>, q)) {
     if (isQuestionAnswer(qaEntry, a) || classifyAskAnswer(qaEntry, a) !== 'approve') {
       this.voidVisualVerdict(task.id, 'lime-non-approval', { answer: a.slice(0, 120) });
     }
@@ -86,6 +92,8 @@ export function routeHumanAnswer(this: HiveManager, taskId: string, q: string, a
   // Card 827: keep or cut on a PLAYER_TEXT ask is the harness's to act on; the Boss reads it as a digest line.
   const textNote = task ? this.answerPlayerTextHold(task, q, a) : undefined;
   if (textNote) return toBoss(textNote, false, true);
+  // Card 795: a card held for its owed question is finished work: the Boss reads the answer and closes it.
+  if (task?.askHold && task.status !== 'done' && !task.approveAction) return toBoss(askRecorded({ ...task }, ledger) ? `${taskId} is finished and was held for this question: close it.` : undefined, false);
   // Card 3523: a handed-off card has no assignee; its author (handedOff.by) is the worker the answer is about.
   const assignee = task ? cardOwner(task) : '';
   const agent = assignee ? reg.agents[assignee] : undefined;
@@ -99,6 +107,9 @@ export function routeHumanAnswer(this: HiveManager, taskId: string, q: string, a
     if (failed || classifyAskAnswer(askedEntry, a) === 'change') return toBoss(undefined, false);
   }
   const action = task.approveAction && task.approveAction.q === q && !task.approveAction.pendingRebase ? task.approveAction : undefined;
+  // A hedged approval ("B, but fix the title first") on an ask that names its approving options is the Boss's to read. A pick of
+  // another label ("Don't publish") is a plain answer, however negative it reads, and takes the normal route.
+  if (!action && Array.isArray(askedEntry?.approves) && !picksOtherLabel(askedEntry, a) && classifyAskAnswer(askedEntry, a) === 'ambiguous') return toBoss(undefined, false);
   if (action) {
     const kind = classifyAskAnswer(askedEntry, a);
     if (kind === 'ambiguous') {
@@ -218,7 +229,8 @@ export function cardMove(this: HiveManager, cardId: string, instructions: string
   // Card 3523: a handed-off card has no assignee; its author (handedOff.by) is the one it is sent back to.
   const author = card ? cardOwner(card) : '';
   if (!card || card.status === 'done' || !author) return false;
-  const plan = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now: new Date().toISOString(), body: { id: cardId, status: 'todo', notesAppend: oneLine(instructions, REWORK_NOTE_MAX) } });
+  // The plan names the caller's assignee too: a card with an accept is refused as ownerless pool work (card 627).
+  const plan = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now: new Date().toISOString(), body: { id: cardId, status: 'todo', notesAppend: oneLine(instructions, REWORK_NOTE_MAX), ...(typeof extra.assignee === 'string' ? { assignee: extra.assignee } : {}) } });
   if (!plan.ok || plan.kind !== 'patch') return false;
   const patch: Partial<HiveTask> = { ...(plan.patch as Partial<HiveTask>), ...extra };
   if (card.review !== undefined) patch.review = undefined;
@@ -235,6 +247,47 @@ export function cardMove(this: HiveManager, cardId: string, instructions: string
   const owner = typeof extra.assignee === 'string' && extra.assignee ? extra.assignee : author;
   this.appendLog({ kind: 'card-move', id: cardId, assignee: owner, ...(owner !== author ? { from: author } : {}), note: oneLine(instructions, 160) });
   if (card.assignee || extra.assignee || rebaseAsk) this.startOrRequeueTodoCard(cardId, owner);
+  return true;
+}
+
+
+
+/** Every ask for a rebuild or a fresh done goes through here (test/review-accept-no-owner.test.cjs fails on a new
+ *  cardMove). A done releases the card (card 3523), so the write that records the ask gives it back to the worker who
+ *  sent the done, or that worker cannot report again. That is a card move while the card or its hand-off stamp names
+ *  them, and a mail once nothing does. A card another worker holds stays theirs and they are mailed. False, with
+ *  nothing written, when there is no open card or nobody to hand the work to: the caller mails. */
+export function askForFreshDone(this: HiveManager, cardId: string, worker: string, ask: { subject: string; body: string; note?: string }): boolean {
+  const card = ((this.readLedger() ?? []) as HiveTask[]).find((t) => !!t && t.id === cardId);
+  if (!card || card.status === 'done') return false;
+  const holder = card.assignee || '';
+  const note = ask.note ?? `${ask.subject}: ${ask.body}`;
+  const mail = (to: string) => this.send({ to, act: 'inform', subject: ask.subject, body: ask.body }, 'harness');
+  if (holder && holder !== worker) {
+    this.appendCardNote(cardId, oneLine(note, REWORK_NOTE_MAX));
+    mail(holder);
+  } else {
+    const agent = this.registry().agents[worker];
+    const canHold = !!agent && !agent.isGod && !agent.archived;
+    // While the card or its hand-off stamp still names the worker, this is the usual card move (note and fresh session,
+    // never mail into a live session), naming them. An archived worker's card moves unnamed, to the pool.
+    // 'manual': the pool takes a todo card off a busy worker, and a batch card still pooled here would be lost that way.
+    const back: Partial<HiveTask> = canHold ? { assignee: worker, assignment: 'manual', releasedBy: undefined, preferredUntil: undefined } : {};
+    const moved = (!canHold || cardOwner(card) === worker) && this.cardMove(cardId, note, { ...back, bossTriage: undefined });
+    if (!moved) {
+      if (!canHold) return false;
+      const patch: Record<string, unknown> = {
+        ...back, status: 'todo',
+        review: undefined, verifying: undefined, bossTriage: undefined,
+        notes: joinNote((card as { notes?: unknown }).notes, oneLine(note, REWORK_NOTE_MAX))
+      };
+      endMergeAsk(card as unknown as Record<string, unknown>, patch, new Date().toISOString());
+      if (!this.patchTask(cardId, patch as Partial<Omit<HiveTask, 'id'>>)) return false;
+      this.appendLog({ kind: 'fresh-done-asked', id: cardId, assignee: worker });
+      mail(worker);
+    }
+  }
+  this.freshDoneAsked = cardId;
   return true;
 }
 
@@ -279,6 +332,41 @@ export function startFreshIfFree(this: HiveManager, agentId: string, cardId: str
     return;
   }
   this.startFresh(agentId, cardId, repick);
+}
+
+
+
+/** The mark a send-back leaves for a session that is running now, or one a restart in flight may have started before it.
+ *  A send-back appends to the card; only a session spawned afterwards is sure to have it (card 795: the queued restart
+ *  timed out mid-turn and the old session sent done). A dormant worker's wake is fresh, so it owes nothing. */
+export function unreadRework(this: HiveManager, card: HiveTask, assignee: string, by: string, repick: boolean): Pick<HiveTask, 'reworkUnread'> {
+  if (!this.isLive(assignee) && !this.isPoolOwnerRestarting(assignee)) return {};
+  return { reworkUnread: { for: assignee, by, ...(repick || card.reworkUnread?.repick ? { repick: true } : {}) } };
+}
+
+
+
+/** A fresh session of `agentId` is starting: whatever was sent back to it, it reads from the card. */
+export function markReworksRead(this: HiveManager, agentId: string): void {
+  for (const card of (this.readLedger() ?? []) as HiveTask[]) {
+    if (card?.reworkUnread?.for === agentId) this.patchTask(card.id, { reworkUnread: undefined });
+  }
+}
+
+
+
+/** Ask again for the fresh start an unread send-back still owes. The first ask is dropped when the session stays busy
+ *  past the switch hold, so each pass asks once it is between turns. */
+export function restartForUnreadReworks(this: HiveManager): void {
+  if (!this.freshStartHook || this.closingTimeSource?.()) return;
+  const tasks = (this.readLedger() ?? []) as HiveTask[];
+  for (const card of tasks) {
+    const unread = card?.reworkUnread;
+    if (!unread || unread.for !== card.assignee || (card.status !== 'todo' && card.status !== 'doing') || workerWaitOf(card)) continue;
+    if (!this.isLive(unread.for) || this.agentAtRestSource?.(unread.for) !== true) continue;
+    if (this.busyCardOf(unread.for, card.id, tasks) || isBlockedByDeps(card, tasks)) continue;
+    this.startFresh(unread.for, card.id, unread.repick === true);
+  }
 }
 
 
@@ -364,13 +452,16 @@ export function buildReworkPatch(this: HiveManager, sender: string, msg: HiveMes
     sendBackHistory: [...(Array.isArray(card.sendBackHistory) ? card.sendBackHistory : []), { answer, when: now }]
   };
   // A branchless card names no work head of its own; unrecorded, work queued for the rejected head goes on.
-  const rejected = this.cardWorkHead(card) ?? msg.reworkHead ?? this.openReviewCardsOf(cardId).map((t) => t.reviewOf?.head).find(Boolean) ?? (card.review as { head?: string } | undefined)?.head;
+  const rejected = this.cardWorkHead(card) ?? msg.reworkHead ?? this.openReviewCardsOf(cardId).map((t) => t.reviewOf?.head).find(Boolean) ?? (card.review as { head?: string } | undefined)?.head ?? lastMergedHead(card);
   if (rejected) patch.sentBackHead = { head: rejected, at: now, by: sender };
   const landed = landedTestsStep(card as unknown as StepsCard & Record<string, unknown>, sender, now);
   if (landed) patch.stepsDone = [...(Array.isArray(card.stepsDone) ? card.stepsDone : []), landed] as HiveTask['stepsDone'];
   // The rework ends the done's Boss review and Camp gate waits, as a Boss todo/doing patch does (taskPatch).
-  // The Boss's rework also lifts a send-back-cap hold: a card left in boss-triage would never wake (card 790).
-  if (this.isBossActor(sender) && card.bossTriage !== undefined) patch.bossTriage = undefined;
+  // The Boss's rework also lifts a send-back-cap hold: a card left in boss-triage would never wake (card 790). Any
+  // send-back lifts a hold that keeps the done, which would leave the card handed off (doneAwaitsBoss).
+  if (card.bossTriage !== undefined && (this.isBossActor(sender) || card.bossTriage.done)) patch.bossTriage = undefined;
+  // A send-back makes a card held for its owed question work again.
+  if (card.askHold !== undefined) patch.askHold = undefined;
   if (this.isBossActor(sender) && card.queueDecline) patch.declineCapBase = card.queueDecline.count;
   if (card.review !== undefined) patch.review = undefined;
   if (card.verifying !== undefined) patch.verifying = undefined;
@@ -388,6 +479,7 @@ export function buildReworkPatch(this: HiveManager, sender: string, msg: HiveMes
     if (lime?.tier) patch.escalation = { ...patch.escalation, tier: target ? higherTier(target.tier, lime.tier) : 'top', floor: lime.floor };
     patch.escalationHistory = [...(Array.isArray(card.escalationHistory) ? card.escalationHistory : []), { who: sender, when: now, reason }];
   }
+  if (sendBackDropsHeldAsk(card, sender, msg.id)) patch.heldAsk = undefined;
   return { ok: true, id: cardId, card, assignee, reopen, poolRequeue, escalated: !!escalate, target, patch };
 }
 
@@ -429,6 +521,9 @@ export function refuseRework(this: HiveManager, sender: string, partial: Partial
  *  card to todo, and restart the live worker fresh. The send is validated by the same
  *  buildReworkPatch before delivery, so a refused rework delivers nothing; a re-queue or
  *  write refused after that check answers here with its own reason. */
+/** Process claim (test/process-claims-review.test.cjs): where a reviewer's send_back leaves the card. */
+export const SEND_BACK_POOL_CLAIM = 'a send_back returns the card to the pool, last worker preferred; a directly assigned card the pool cannot claim stays with its worker';
+
 export function applyRework(this: HiveManager, sender: string, msg: HiveMessage): TaskEditOutcome {
   // A send-back on an archived card restores it first (card 5368).
   const reworkId = (msg as { rework?: unknown }).rework;
@@ -454,9 +549,10 @@ export function applyRework(this: HiveManager, sender: string, msg: HiveMessage)
   const refusal = { to: (w: string) => { refused = w; } };
   if (poolRequeue) {
     // The approve action and passed review were for the old head: left on, the pool would refuse the card (2400).
-    if (this.requeuePoolCard(cardId, '', { ...patch, ...(assignee ? { requeuedFrom: assignee, ...(built.card.preferredAssignee ? {} : { preferredAssignee: assignee }) } : {}), approveAction: undefined, reviewPassed: undefined }, refusal.to)) {
+    if (this.requeuePoolCard(cardId, '', { ...patch, ...(assignee ? { requeuedFrom: assignee, ...(built.card.preferredAssignee ? {} : { preferredAssignee: assignee }), ...this.unreadRework(built.card, assignee, sender, escalated) } : {}), approveAction: undefined, reviewPassed: undefined }, refusal.to)) {
       this.voidVisualVerdict(cardId, voidCause, { from: sender, requeued: true });
       this.appendLog({ kind: 'rework', from: sender, id: cardId, assignee, reopened: true, requeued: true, ...escalateLog });
+      if (sendBackDropsHeldAsk(built.card, sender, msg.id)) noteHeldAskSentBack(this, built.card);
       return { ok: true, id: cardId, applied: patch, requeued: true };
     }
     // Card 3523: a released card the pool would never claim (poolWorkError) goes back to its author, as requeuePoolCard's
@@ -464,9 +560,11 @@ export function applyRework(this: HiveManager, sender: string, msg: HiveMessage)
     if (built.card.assignee || !assignee) return { ok: false, id: cardId, reason: refused ?? 'the ledger changed under the rework; send it again' };
     patch.assignee = assignee;
   }
+  Object.assign(patch, this.unreadRework(built.card, assignee, sender, escalated));
   if (!this.patchTask(cardId, { ...patch, reviewPassed: undefined } as Partial<Omit<HiveTask, 'id'>>, { refused: refusal.to })) return { ok: false, id: cardId, reason: refused ?? 'the ledger changed under the rework; send it again' };
   this.voidVisualVerdict(cardId, voidCause, { from: sender });
   this.appendLog({ kind: 'rework', from: sender, id: cardId, assignee, reopened: reopen, ...escalateLog });
+  if (sendBackDropsHeldAsk(built.card, sender, msg.id)) noteHeldAskSentBack(this, built.card);
   this.startFreshIfFree(assignee, cardId, escalated);
   return { ok: true, id: cardId, applied: patch };
 }

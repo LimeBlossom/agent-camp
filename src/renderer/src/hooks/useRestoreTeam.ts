@@ -16,7 +16,8 @@ import { freshEngine } from './freshEngine';
  *  DORMANT roster: useHive wakes one agent through `wakeDormantAgent` when it has
  *  work (shared/dormantWake.ts) or the Boss files a wake request. */
 
-let restoring = false;
+/** Workers whose start is still running. Each start stands alone: a slow one never holds another worker's wake. */
+const starting = new Set<string>();
 let note: string | null = null;
 const listeners = new Set<() => void>();
 
@@ -24,7 +25,7 @@ const listeners = new Set<() => void>();
  *  for an agent persisted before the `command` field existed, or moved to another
  *  entry of its model list. */
 let lastConfig: HarnessConfig | null = null;
-/** Wakes asked for while a restore was running; drained when it finishes. */
+/** Wakes asked for while the same worker was starting; asked again when that start ends without it. */
 const pendingWakes = new Map<string, string | undefined>();
 /** Last wake attempt per agent. A failed spawn leaves the agent restorable and
  *  the has-work poll keeps seeing its work, so without this it respawns every tick. */
@@ -42,7 +43,7 @@ function subscribe(listener: () => void): () => void {
 
 // useSyncExternalStore requires a stable snapshot identity — returning a fresh
 // object each call would loop forever, so the two fields are read separately.
-const getRestoring = (): boolean => restoring;
+const getRestoring = (): boolean => starting.size > 0;
 const getNote = (): string | null => note;
 
 export interface RestoreTeamState {
@@ -57,18 +58,18 @@ export interface RestoreTeamState {
  *  ORIGINAL agent id, cwd, model and command — the hive workspace (memory.md,
  *  inbox, registry entry) reattaches by itself, no memory transplant needed. */
 async function restoreAgents(onlyIds?: string[], poolClaims?: ReadonlyMap<string, string | undefined>): Promise<void> {
-  if (restoring) {
-    for (const id of onlyIds ?? []) {
-      const claim = poolClaims?.get(id);
-      if (!claim || !pendingWakes.has(id)) pendingWakes.set(id, claim);
-    }
-    return;
+  for (const id of onlyIds ?? []) {
+    if (!starting.has(id)) continue;
+    const claim = poolClaims?.get(id);
+    if (!claim || !pendingWakes.has(id)) pendingWakes.set(id, claim);
   }
-  restoring = true;
+  const asked = useStore.getState().restorableAgents.filter((a) => !onlyIds || onlyIds.includes(a.id));
+  const restorableAgents = asked.filter((a) => !starting.has(a.id));
+  if (asked.length && !restorableAgents.length) return;
+  for (const a of restorableAgents) starting.add(a.id);
   note = null;
   emit();
-  const prevSel = useStore.getState().selectedId;
-  const restorableAgents = useStore.getState().restorableAgents.filter((a) => !onlyIds || onlyIds.includes(a.id));
+  let prevSel: string | null = null;
   // Tally every agent's outcome so the run ALWAYS leaves a visible trace — the
   // original bug was that every failure path was console-only, so a click that
   // couldn't spawn anything looked like a dead button.
@@ -202,6 +203,8 @@ async function restoreAgents(onlyIds?: string[], poolClaims?: ReadonlyMap<string
       }
       return null;
     }));
+    // Read here, not at the start: the user may pick another agent while a slow start runs.
+    prevSel = useStore.getState().selectedId;
     // Add in the ORIGINAL roster order, not completion order.
     for (const restoredAgent of restoredInOrder) {
       if (!restoredAgent) continue;
@@ -217,7 +220,7 @@ async function restoreAgents(onlyIds?: string[], poolClaims?: ReadonlyMap<string
     // addAgent auto-selects each spawn; put the user back where they were.
     const sel = useStore.getState();
     if (prevSel && sel.agents.some((x) => x.id === prevSel)) sel.select(prevSel);
-    restoring = false;
+    for (const a of restorableAgents) starting.delete(a.id);
     // ALWAYS surface a result so the button can never look inert.
     const parts: string[] = [];
     if (restored) parts.push(`restored ${restored}`);
@@ -226,11 +229,13 @@ async function restoreAgents(onlyIds?: string[], poolClaims?: ReadonlyMap<string
     if (failures.length) parts.push(`${failures.length} failed — ${failures.join('; ')}`);
     note = parts.length ? parts.join(' · ') : 'nothing to restore';
     emit();
-    if (pendingWakes.size) {
-      const next = new Map(pendingWakes);
-      pendingWakes.clear();
-      void restoreAgents([...next.keys()], next);
+    const next = new Map<string, string | undefined>();
+    for (const { id } of restorableAgents) {
+      if (!pendingWakes.has(id)) continue;
+      if (sel.restorableAgents.some((r) => r.id === id)) next.set(id, pendingWakes.get(id));
+      pendingWakes.delete(id);
     }
+    if (next.size) void restoreAgents([...next.keys()], next);
   }
 }
 

@@ -6,6 +6,8 @@
 import { type AgentProvider, autoModeFlagForProvider, hasAutoModeStance, inferAgentProvider, normalizeAgentProvider, providerPreset } from '../shared/agentProvider';
 import { tokenizeCommand } from '../shared/commandLine';
 import { hasExactBossBudget } from '../shared/contextPressure';
+import { liftOffSonnet, type ModelTiers } from '../shared/modelTiers';
+import { isSonnetOrBelow, sonnetRefusal, type NoSonnetWork } from '../shared/noSonnet';
 import type { ContextRule } from '../shared/triggers';
 import { CLAUDE_AUTOCOMPACT_BUFFER_TOKENS, CLAUDE_MIN_AUTO_COMPACT_WINDOW, MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT } from '../shared/autoCompact';
 
@@ -74,6 +76,30 @@ export function contextLaunch(
     ? compactAtLaunch(provider, compactAt)
     : opts.hive?.isGod ? bossCompactLaunch(provider, compactRule) : { env: {}, args: [] };
   return { env: { ...env, ...launch.env }, args: [...launch.args, ...args] };
+}
+
+/** The boundary for work that never runs on Sonnet (shared/noSonnet.ts): every launch passes it,
+ *  so a resume, a default model or a kept session cannot bring Sonnet back. The model flag may sit
+ *  in the argv or in a hired agent's command line. */
+export function launchOffSonnet(
+  launch: { command: string; args: string[] },
+  provider: AgentProvider,
+  tiers: ModelTiers,
+  work: NoSonnetWork | undefined
+): { command: string; args: string[]; lifted?: { from: string; to: string } } | { error: string } {
+  if (!work) return launch;
+  const inLine = /(--model[ =])("[^"]*"|'[^']*'|\S+)/.exec(launch.command);
+  const at = launch.args.findIndex((a) => a === '--model' || a.startsWith('--model='));
+  const inArgs = at < 0 ? undefined : launch.args[at] === '--model' ? launch.args[at + 1] : launch.args[at].slice('--model='.length);
+  const model = inArgs ?? inLine?.[2].replace(/^["']|["']$/g, '');
+  if (!isSonnetOrBelow({ provider, model })) return launch;
+  const up = liftOffSonnet(tiers, { provider, ...(model ? { model } : {}) });
+  if (!up?.model) return { error: `${sonnetRefusal(work)}, and no ${provider} model sits on a tier above it: add one in Models` };
+  const args = [...launch.args];
+  if (at >= 0) args.splice(at, args[at] === '--model' ? 2 : 1, '--model', up.model);
+  else if (!inLine) args.push('--model', up.model);
+  const command = inLine ? launch.command.replace(inLine[0], () => `${inLine[1]}${up.model}`) : launch.command;
+  return { command, args, lifted: { from: model ?? 'the default model', to: up.model } };
 }
 
 export function buildWorkerLaunch(opts: {

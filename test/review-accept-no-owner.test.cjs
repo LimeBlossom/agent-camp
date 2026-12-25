@@ -215,7 +215,7 @@ async function floor(t, opts = {}) {
 
 
 // The state the stuck cards were in: released to the pool, no author anywhere but the done under review.
-const orphan = (f, extra = {}) => {
+const orphan = (f, extra = () => ({})) => {
   f.hive.writeTasks(f.ledger().map((c) => (c.id === ID ? { ...c, assignee: '', assignment: 'pool', handedOff: { at: new Date().toISOString(), by: null }, releasedBy: undefined, ...extra(c) } : c)));
 };
 
@@ -287,3 +287,147 @@ for (const [name, approvedBranch, held] of [['another branch', 'w1/other-branch'
     assert.equal(routed, held, held ? 'the mismatched approval did not cover the accept' : 'the matching approval covered the accept');
   });
 }
+
+// A pool card is released when its done goes to review. An ask to rebuild or resend gives it back to the sender, or the
+// sender cannot report again (lo9ji7 and 691, Dec 24).
+async function pooled(t, { batch = false, ...opts } = {}) {
+  const f = await floor(t, { typed: true, ...opts });
+  await f.hive.ensureAgent({ id: 'w2', name: 'Other', provider: 'claude', cwd: f.home });
+  f.hive.writeTasks(f.ledger().map((c) => (c.id === ID ? { ...c, assignment: 'pool', ...(batch ? { claimId: 'batch-1' } : {}) } : c)));
+  // A small batch is one claim on two cards; the pool releases neither until both are handed off.
+  if (batch) f.hive.writeTasks([...f.ledger(), { id: 'next-card', title: 'Next', status: 'doing', assignee: 'w1', assignment: 'pool', claimId: 'batch-1', project: f.project }]);
+  await f.driveToReview();
+  assert.equal(f.card().assignee, batch ? 'w1' : '', batch ? 'the batch kept its worker' : 'the done released the card');
+  return f;
+}
+const heldByW1 = (f) => {
+  const c = f.card();
+  assert.deepEqual({ assignee: c.assignee, status: c.status, review: c.review }, { assignee: 'w1', status: 'todo', review: undefined });
+};
+const mailText = (f, agent) => f.inbox(agent).map((m) => m.subject + '\n' + m.body).join('\n---\n');
+const quiet = async (f) => { for (let i = 0; i < 3; i++) await f.hive.routeSettled(); await f.hive.flushWrites(); };
+
+test('a merge declined because the target moved gives the card back, and the rebased done is accepted', async (t) => {
+  const f = await pooled(t);
+  commit(f.repo, 'other.txt', 'another card landed\n');
+  f.report(f.accept());
+  await f.until(() => /Rebuild on top of main/.test(mailText(f, 'w1') + (f.card().notes || '')), 'the rebuild ask');
+  await quiet(f);
+  heldByW1(f);
+  git('-C', f.wts[A], 'rebase', '-q', 'main');
+  const head = f.head();
+  f.done();
+  await f.until(() => f.isDone() || !!f.openReview(), 'the rebased done to be taken');
+  if (!f.isDone()) { f.report(f.accept()); await f.until(() => f.isDone(), 'the card to close'); }
+  assert.ok(f.onBase(head), 'the rebased head merged');
+});
+
+test('a branch that moved after review gives the card back to the sender of the done', async (t) => {
+  const f = await pooled(t);
+  f.holdReplay();
+  f.report(f.accept());
+  await f.until(() => !!f.card().reviewPassed, 'the accept to land');
+  await quiet(f);
+  commit(f.wts[A], 'late.txt', 'a commit after the review\n');
+  // The replayed done meets the moved branch at the merge itself, as it did on 691 once its suite had finished.
+  f.hive.autoFfMergeOnDone('w1', { to: 'boss', act: 'done', cardId: ID, subject: ID + ' done', body: f.doneBody(), replay: true });
+  await quiet(f);
+  assert.match(mailText(f, 'w1') + (f.card().notes || ''), /moved since review/);
+  heldByW1(f);
+});
+
+test('a branch that moved after review on a card that names nobody goes back to the sender of the done', async (t) => {
+  const f = await pooled(t);
+  f.holdReplay();
+  f.report(f.accept());
+  await f.until(() => !!f.card().reviewPassed, 'the accept to land');
+  await quiet(f);
+  orphan(f, () => ({ releasedBy: 'w1' })); // what the replay writes on a card that names nobody; it is not an owner
+  commit(f.wts[A], 'late.txt', 'a commit after the review\n');
+  // The branch moved while the replayed done's suite ran, so the merge itself meets it.
+  f.hive.autoFfMergeOnDone('w1', { to: 'boss', act: 'done', cardId: ID, subject: ID + ' done', body: f.doneBody(), replay: true });
+  await quiet(f);
+  assert.match(mailText(f, 'w1') + (f.card().notes || ''), /moved since review/);
+  heldByW1(f);
+});
+
+// The sender has moved on to another card by the time the ask lands. The pool takes a todo card off a busy worker, but
+// not one that was given back for that worker's done: neither the ask nor a later sweep may re-queue it. A batch card
+// still names its worker when the ask lands, the one case where it was still a pool card.
+for (const [name, opts, extra] of [
+  ['whose hand-off names the sender', {}, null],
+  ['that names nobody', {}, () => ({})],
+  ['of a small batch', { batch: true }, null]
+]) {
+  test(`a busy sender keeps a card ${name} when asked for a fresh done`, async (t) => {
+    const f = await pooled(t, opts);
+    if (!opts.batch) f.hive.writeTasks([...f.ledger(), { id: 'next-card', title: 'Next', status: 'doing', assignee: 'w1', project: f.project }]);
+    f.hive.setLiveAgentSource(() => ['w1']);
+    if (extra) orphan(f, extra);
+    commit(f.repo, 'other.txt', 'another card landed\n');
+    f.report(f.accept());
+    await f.until(() => /Rebuild on top of main/.test(mailText(f, 'w1') + (f.card().notes || '')), 'the rebuild ask');
+    await quiet(f);
+    heldByW1(f);
+    f.hive.reclaimUnavailablePoolCards();
+    heldByW1(f);
+  });
+}
+
+test('a head that moved before the accept gives the card back to the sender of the done', async (t) => {
+  const f = await pooled(t);
+  const review = f.accept();
+  commit(f.wts[A], 'late.txt', 'a commit during the review\n');
+  f.report(review);
+  await f.until(() => /has moved to/.test(String(f.card().notes)), 'the moved ask');
+  await quiet(f);
+  heldByW1(f);
+  // The stamp still named the worker: the ask is a card move, never mail into a live session (card 2478).
+  assert.doesNotMatch(mailText(f, 'w1'), /has moved to/);
+});
+
+const declined = { cause: 'merge', repo: 'r', branch: A, target: 'main', reason: 'main tree is dirty', cardId: ID };
+
+test('a rebuild ask on a card another worker holds keeps the claim and mails the holder', async (t) => {
+  const f = await floor(t, { typed: true });
+  await f.hive.ensureAgent({ id: 'w2', name: 'Other', provider: 'claude', cwd: f.home });
+  f.hive.writeTasks(f.ledger().map((c) => (c.id === ID ? { ...c, assignee: 'w2' } : c)));
+  f.hive.declineToCard(declined, 'w1', '');
+  await quiet(f);
+  assert.equal(f.card().assignee, 'w2');
+  assert.match(mailText(f, 'w2'), /Merge of/);
+  assert.doesNotMatch(mailText(f, 'w1'), /Merge of/);
+});
+
+test('a rebuild ask never gives the card to an archived worker', async (t) => {
+  const f = await pooled(t);
+  const reg = f.hive.registry(); reg.agents.w1.archived = true; fs.writeFileSync(path.join(f.hive.root(), 'registry.json'), JSON.stringify(reg));
+  f.hive.declineToCard(declined, 'w1', '');
+  await quiet(f);
+  assert.notEqual(f.card().assignee, 'w1');
+  assert.doesNotMatch(mailText(f, 'w1'), /Merge of/);
+});
+
+test('a Boss assignment on a card still stamped for review sticks', async (t) => {
+  const f = await pooled(t);
+  f.bossPatch({ assignee: 'w1' });
+  await quiet(f);
+  heldByW1(f);
+  assert.equal(f.hive.openReviewCardsOf(ID).length, 0, 'the review the assignment ended can merge nothing');
+});
+
+// A send that skips the step leaves a released card with nobody: every card move for harness work is named here.
+test('no rebuild or resend ask moves a card outside the shared step', () => {
+  const dir = path.join(__dirname, '../src/main');
+  const movers = {};
+  for (const name of fs.readdirSync(dir).filter((n) => n.endsWith('.ts'))) {
+    const calls = fs.readFileSync(path.join(dir, name), 'utf8').match(/\b(this|hive)\.cardMove\(/g);
+    if (calls) movers[name] = calls.length;
+  }
+  assert.deepEqual(movers, {
+    'hiveAutoMerge.ts': 1, // the no-visual-PASS hold names the sender's own card; the review that follows the done hands it back
+    'hiveRework.ts': 1, // askForFreshDone itself
+    'hiveMerge.ts': 1, // the approved-merge rebase names its own owner and keeps it
+    'hiveTaskMessages.ts': 1 // a Unity job's result, which asks for no done
+  }, 'ask for a rebuild or a fresh done with askForFreshDone');
+});

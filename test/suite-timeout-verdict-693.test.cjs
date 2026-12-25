@@ -20,6 +20,8 @@ const A = 'test/approved-merge-a.test.cjs';
 const B = 'test/unity-shared-library.test.cjs';
 const timeout = (file) => ({ key: JSON.stringify([file, [file]]), label: `${file}: ${file}`, comparable: false, fileLevel: true, timeout: true, mustPass: false, message: TIMED_OUT });
 const assertion = (file, name) => ({ key: JSON.stringify([file, [name]]), label: `${file}: ${name}`, comparable: true, mustPass: false, message: 'expected 1' });
+/** A runMcpSession that ran out of file time: a timeout under the same key as that test's assertion red. */
+const sessionTimeout = (file, name) => ({ ...assertion(file, name), timeout: true, message: 'MCP server hung until the test file deadline: no reply to id 1' });
 const run = (failures, extra = {}) => ({ tests: 5, failed: failures.length, failures, ...extra });
 
 /** `cand` and `base` list the runs of each head in order; `reruns` the rerun of the red files. An Error is thrown. */
@@ -66,6 +68,41 @@ test('whole-file timeouts that are green on the rerun pass, and the result says 
   assert.deepEqual(calls, [['cand'], ['rerun', A, B]]);
   assert.deepEqual(flakes, [A, B]);
   for (const f of [A, B]) assert.deepEqual(redRow(result, f), { file: f, timeout: true, rerun: 'green' });
+});
+
+test('the flake report of a whole-file timeout says it was one, and an assertion flake does not', async () => {
+  const seen = [];
+  const lists = { cand: [run([timeout(A), assertion(B, 'adds up')])], reruns: [run([])] };
+  await runCampMergeSuite({ repo: '/r', candidate: 'cand', base: 'base' }, {
+    runSnapshot: async () => lists.cand.shift(),
+    rerunFiles: async () => lists.reruns.shift(),
+    onSuiteFlake: (f) => seen.push([f.file, f.timeout === true])
+  });
+  assert.deepEqual(seen, [[A, true], [B, false]]);
+});
+
+test('a timeout flake carries the load of the run that timed out, not the rerun', async () => {
+  const seen = [];
+  const load = { load1: 175, cpus: 32 };
+  await runCampMergeSuite({ repo: '/r', candidate: 'cand', base: 'base' }, {
+    runSnapshot: async () => run([{ ...timeout(A), load }]),
+    rerunFiles: async () => run([]),
+    onSuiteFlake: (f) => seen.push(f.load)
+  });
+  assert.deepEqual(seen, [load]);
+});
+
+test('the gate reporter reads the load when a file times out', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'suite-timeout-load-'));
+  t.after(() => rmTree(dir));
+  fs.writeFileSync(path.join(dir, 'hang.test.cjs'), "require('node:test')('hangs', () => new Promise(() => { setInterval(() => {}, 1000); }));\n");
+  const env = { ...process.env };
+  delete env.NODE_TEST_CONTEXT;
+  const child = spawnSync(process.execPath, suiteTestArgs(['hang.test.cjs'], 500), { cwd: dir, env, encoding: 'utf8' });
+  const [failure] = parseRun(dir, child.stdout, child.status).failures.filter((f) => f.timeout);
+  assert.ok(failure, child.stdout + child.stderr);
+  assert.equal(failure.load.cpus, os.cpus().length);
+  assert.equal(typeof failure.load.load1, 'number');
 });
 
 test('timeouts on both runs with the target timing out too: could not verify, nothing is named against the branch', async () => {
@@ -202,3 +239,13 @@ test('a temp leak declines before the timeouts are judged, and its row still nam
   assert.deepEqual(calls, [['cand']]);
   assert.deepEqual(result.reds, [{ file: A, timeout: true, rerun: 'not-run' }]);
 });
+
+for (const [rerunIs, others] of [['finishes red', []], ['times out again', [timeout(A)]]]) {
+  test(`a session timeout does not hide the same test's assertion red on a rerun that ${rerunIs}`, async () => {
+    const real = assertion(A, 'adds up');
+    const { result } = await gate({ cand: [run([sessionTimeout(A, 'adds up')])], reruns: [run([real, ...others])], base: [run([])] });
+    assert.equal(result.ok, false, result.line);
+    assert.ok(result.failing.includes(real.label), JSON.stringify(result.failing));
+    assert.ok(!result.unverified);
+  });
+}

@@ -14,12 +14,21 @@ export function campRoleFor(env: Record<string, string | undefined>): CampRole {
   return agentId !== '' ? 'worker' : 'none';
 }
 
-/** Spawn-time check for an agy worker: the per-user mcp_config.json text must register the camp server.
- *  A miss refuses the spawn (card-tools-missing); the spawn is refused and logged (logSpawnRefusal). */
-export function agyConfigHasCamp(text: string | null): boolean {
-  if (!text) return false;
+/** Spawn-time check for an agy worker: the per-user mcp_config.json text must register the running build's camp
+ *  server, and its command and script must exist. Returns why it does not, or null.
+ *  A reason refuses the spawn (card-tools-missing); the spawn is refused and logged (logSpawnRefusal). */
+export function agyCampProblem(text: string | null, running: { command: string; args: string[] }, exists: (path: string) => boolean): string | null {
+  if (!text) return 'the file is missing or empty';
+  let camp: { command?: unknown; args?: unknown } | undefined;
   try {
-    const camp = (JSON.parse(text) as { mcpServers?: Record<string, { command?: unknown; args?: unknown }> }).mcpServers?.camp;
-    return !!camp && typeof camp.command === 'string' && Array.isArray(camp.args) && camp.args.length > 0;
-  } catch { return false; }
+    camp = (JSON.parse(text) as { mcpServers?: Record<string, { command?: unknown; args?: unknown }> } | null)?.mcpServers?.camp;
+  } catch { return 'the file is not valid JSON, so Camp did not update it'; }
+  if (!camp) return 'the camp server is not registered';
+  const script: unknown = Array.isArray(camp.args) ? camp.args[0] : undefined;
+  for (const [what, path, want] of [['command', camp.command, running.command], ['script', script, running.args[0]]] as const) {
+    if (typeof path !== 'string' || !path) return `the camp server has no ${what}`;
+    if (!exists(path)) return `the camp server's ${what} ${path} does not exist`;
+    if (path !== want) return `the camp server's ${what} is ${path}, not the running Camp's ${want}`;
+  }
+  return null;
 }

@@ -37,15 +37,15 @@ function tmpHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'md-roster-inj-'));
 }
 
-async function floor(t, { steer, readContext } = {}) {
+async function floor(t, { steer, readContext, shouldHalt } = {}) {
   const home = tmpHome();
   t.after(() => rmTree(home));
   const hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'god-1', name: 'Michael', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'jim-1', name: 'Jim', provider: 'claude', cwd: home });
 
-  const control = steer
-    ? { takeSteer: (id) => (id === 'god-1' ? steer : null), shouldHalt: () => false, toolDecision: () => ({ deny: false }) }
+  const control = steer || shouldHalt
+    ? { takeSteer: (id) => (id === 'god-1' ? steer ?? null : null), shouldHalt: shouldHalt ?? (() => false), toolDecision: () => ({ deny: false }) }
     : undefined;
   const server = new HookServer(hive, () => null, () => CONFIG, control, undefined, undefined, readContext);
   const fire = (agent_id, hook_event_name, extra = {}) => server.handle({ agent_id, hook_event_name, session_id: 's1', ...extra });
@@ -255,4 +255,31 @@ test('the roster lists live agents and only counts the dormant ones (card 881)',
   assert.match(line, /3 dormant/);
   assert.match(line, /jim-1 "Jim"/);
   assert.match(line, /sq-1[^;]*OFF/, 'a switched-off agent keeps its row');
+});
+
+test('an agy Boss gets the roster with ctx on the first PreInvocation of each turn', async (t) => {
+  let reading = { tokens: 850_000, limit: 1_000_000, ts: Date.now() };
+  const { hive, fire } = await floor(t, { readContext: (id) => id === 'jim-1' ? reading : undefined });
+  snapshot(hive);
+  const agy = (id, ev) => fire(id, ev, { provider: 'antigravity' });
+  const first = context(await agy('god-1', 'PreInvocation'));
+  assert.ok(first.includes('LIVE ROSTER'), 'roster injected without SessionStart/UserPromptSubmit');
+  assert.match(first, /jim-1[^;]*ctx 85%/);
+  assert.equal(context(await agy('god-1', 'PreInvocation')), '', 'quiet for the rest of the turn');
+  assert.equal(context(await agy('jim-1', 'PreInvocation')), '', 'workers never get a roster');
+  await agy('god-1', 'Stop');
+  reading = { ...reading, tokens: 30_000 };
+  assert.match(context(await agy('god-1', 'PreInvocation')), /jim-1[^;]*ctx 3%/, 'next turn gets a fresh roster');
+});
+
+test('a halted Stop still ends the turn, so the agy Boss gets the roster after resume', async (t) => {
+  let halted = false;
+  const { hive, fire } = await floor(t, { shouldHalt: () => halted });
+  snapshot(hive);
+  const agy = (ev) => fire('god-1', ev, { provider: 'antigravity' });
+  assert.ok(context(await agy('PreInvocation')).includes('LIVE ROSTER'));
+  halted = true;
+  assert.equal((await agy('Stop')).continue, false);
+  halted = false;
+  assert.ok(context(await agy('PreInvocation')).includes('LIVE ROSTER'));
 });

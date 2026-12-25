@@ -34,7 +34,8 @@ class Node {
 }
 function text(t) { const n = new Node('#text'); n.data = String(t); return n; }
 
-function page(states) {
+/** `storage` stands in for the browser's localStorage; `answer` is what every POST gets back. */
+function page(states, { storage, answer } = {}) {
   const body = new Node('BODY');
   const byId = {};
   for (const id of ['stamp', 'main', 'askBadge']) { byId[id] = body.appendChild(new Node(id === 'main' ? 'MAIN' : 'SPAN')); }
@@ -53,9 +54,9 @@ function page(states) {
     document,
     location: { hash: '#tok', pathname: '/' },
     history: { replaceState() {} },
-    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+    localStorage: { getItem: (k) => storage?.getItem(k) ?? null, setItem(k, v) { storage?.setItem(k, v); }, removeItem() {} },
     window: { scrollY: 0, scrollTo() {} },
-    fetch: (u) => Promise.resolve({ status: 200, json: () => Promise.resolve(u.startsWith('/api/transcript') ? TAIL : states[Math.min(polls++, states.length - 1)]) }),
+    fetch: (u, o) => Promise.resolve({ status: 200, json: () => Promise.resolve(answer && o?.method === 'POST' ? answer : u.startsWith('/api/transcript') ? TAIL : states[Math.min(polls++, states.length - 1)]) }),
     setInterval(fn) { timer = fn; },
     Date, JSON, Object, Array, String,
   };

@@ -123,7 +123,7 @@ test('a killed fixture suite leaves no folder in the test file temp root', () =>
 test('external command exercises isolated process groups, start proof and failure diagnostics', () => {
   const result = runSuite([SUITE_FILE]);
   assert.equal(result.status, 0, result.error?.message ?? result.stderr);
-  assert.match(result.stderr, /Ran 22 tests/);
+  assert.match(result.stderr, /Ran 30 tests/);
 });
 
 // Under load a fixture reap with a 2 s wait(timeout=) raised TimeoutExpired (about 1 run in 3 on a
@@ -143,7 +143,7 @@ const NO_TIMED_REAP = [
 test('the external-restart suite reaps its fixtures without a wall-clock deadline', () => {
   const result = runSuite(['-c', NO_TIMED_REAP]);
   assert.equal(result.status, 0, result.error?.message ?? result.stderr);
-  assert.match(result.stderr, /Ran 22 tests/);
+  assert.match(result.stderr, /Ran 30 tests/);
 });
 
 // Popen returns while the exec is still finishing, and /proc/<pid>/environ reads empty until it is done
@@ -166,7 +166,7 @@ const ENVIRON_NOT_YET_EXECED = [
 test('the external-restart suite waits for the fixture exec before it reads environ', () => {
   const result = runSuite(['-c', ENVIRON_NOT_YET_EXECED]);
   assert.equal(result.status, 0, result.error?.message ?? result.stderr);
-  assert.match(result.stderr, /Ran 22 tests/);
+  assert.match(result.stderr, /Ran 30 tests/);
 });
 
 test('Camp starts its crash guard outside its own scope and hears when the guard fails', async t => {

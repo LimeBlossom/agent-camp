@@ -60,22 +60,29 @@ async function setup(t, { agentId, provider }) {
   const hive = new HiveManager(() => home);
   hive.setUserConfigHome(home);
   fs.mkdirSync(path.join(home, '.gemini', 'config'), { recursive: true });
-  fs.writeFileSync(path.join(home, '.gemini', 'config', 'mcp_config.json'), JSON.stringify({ mcpServers: { camp: { command: 'node', args: ['s.js'] } } }));
+  // The agy spawn check needs a camp script that exists; the bundled one is only in a build.
+  const campScript = path.join(home, 'camp-server.js');
+  fs.writeFileSync(campScript, '');
+  hive.setCampMcpServerPath(campScript);
   await hive.ensureAgent({ id: agentId, name: 'Grookey', isGod: false, provider, cwd: home });
   fs.writeFileSync(path.join(hive.root(), 'tasks.json'), JSON.stringify({ tasks: [] }), 'utf8');
   const server = new HookServer(hive, () => null, () => CONFIG, undefined);
+  // Real hooks have time limits (studioHookLimits.ts). This wiring test waits for the hook to end (0 is execFile's "no timeout"),
+  // and records any skipped hook so a failure names it.
+  const warnings = [];
+  server.studioHookOptions = { perHookTimeoutMs: 0, totalBudgetMs: Infinity, guardBudgetMs: Infinity, onWarn: (w) => warnings.push(w) };
 
   function readTrace() {
     if (!fs.existsSync(tracePath)) return [];
     return fs.readFileSync(tracePath, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l));
   }
-  return { home, server, readTrace };
+  return { home, server, warnings, readTrace };
 }
 
 for (const provider of ['codex', 'antigravity']) {
   test(`HookServer hands the ${provider} provider to the test-scope hook as engine`, async (t) => {
     const agentId = `grookey-${provider}`;
-    const { home, server, readTrace } = await setup(t, { agentId, provider });
+    const { home, server, warnings, readTrace } = await setup(t, { agentId, provider });
 
     await server.handle({
       hook_event_name: 'PreToolUse',
@@ -85,6 +92,7 @@ for (const provider of ['codex', 'antigravity']) {
       tool_input: provider === 'codex' ? { cmd: 'npm test' } : { CommandLine: 'npm test' },
     });
 
+    assert.deepEqual(warnings, [], 'no studio hook may be skipped');
     const trace = readTrace();
     assert.equal(trace.length, 1, 'the test-scope hook must run once for a Bash call');
     assert.equal(trace[0].tool_name, 'Bash');

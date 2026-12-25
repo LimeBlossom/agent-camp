@@ -40,6 +40,7 @@ import { DoneTypechecks } from './mergePreflight';
 import { DonePrechecks } from './donePrecheck';
 import { type EscalationTarget, type ModelTiers, escalationTarget } from '../shared/modelTiers';
 import type { ExplorationCard, ExplorationResult } from './cardExploration';
+import type { HelperRun } from './claudeHelper';
 import type { FreezeOrder, InterruptResult } from './agentInterrupt';
 import { type GateAgent, type GateGit, carryGateResolution, claudeGateAgent, resolveGateConflict } from './gateConflict';
 import { GateHoldTable } from './gateHolds';
@@ -66,7 +67,8 @@ import { observeMemory } from './memoryGuard';
 import { retireSupersededAsks } from '../shared/taskLedger';
 import { runGtMergeSuite } from './gtMergeSuite';
 import { warnOnce } from './cardClone';
-import { BATCH_REVIEW_HOLD_MS, CAMP_BATCH_LAND_AT, HELD_ASK_SWEEP_MS, CAMP_MCP_CHECK_DELAY_MS, CAMP_SUITE_JOB_BOUND_MS, GT_SUITE_JOB_BOUND_MS, MEMORY_OBSERVE_MS, RED_ON_BASE_DEADLINE_MS, writeIfChanged, writeIfChangedIn, type AgentMeta, type FfEvalRun, type GateConflictStack, type HeldDone, type HiveMessage, type HiveTask, type PieceHeldDone, type Registry, type ReviewHeldDone } from './hiveTypes';
+import { BATCH_REVIEW_HOLD_MS, CAMP_BATCH_LAND_AT, HELD_ASK_SWEEP_MS, CAMP_MCP_CHECK_DELAY_MS, CAMP_SUITE_JOB_BOUND_MS, GT_SUITE_JOB_BOUND_MS, MEMORY_OBSERVE_MS, RED_ON_BASE_DEADLINE_MS, writeIfChanged, writeIfChangedIn, type AgentMeta, type FfEvalRun, type GateConflictStack, type HeldDone, type HiveMessage, type HiveTask, type MergeNotice, type PieceHeldDone, type Registry, type ReviewHeldDone } from './hiveTypes';
+import type { VisualBlindHeard } from './visualVerdict';
 import * as hiveSetup from './hiveSetup';
 import * as hivePrompts from './hivePrompts';
 import * as hiveRouting from './hiveRouting';
@@ -82,6 +84,7 @@ import * as redBaselineCard from './redBaselineCard';
 import * as hiveModelRuns from './hiveModelRuns';
 import * as hiveDoneGates from './hiveDoneGates';
 import * as hiveReview from './hiveReview';
+import * as hiveClaudeChange from './hiveClaudeChange';
 import * as friction from './friction';
 import * as reviewWaitRoute from './reviewWaitRoute';
 import * as hiveAutoMerge from './hiveAutoMerge';
@@ -91,7 +94,9 @@ import * as playerTextGate from './playerTextGate';
 import * as hiveSizeSkip from './hiveSizeSkip';
 import * as hiveVerdictOnly from './hiveVerdictOnly';
 import * as hiveTaskMessages from './hiveTaskMessages';
+import * as hiveVisualPass from './hiveVisualPass';
 import * as hiveContext from './hiveContext';
+import * as pendingGateBackfill from './pendingGateBackfill';
 import * as hiveBossHold from './hiveBossHold';
 import * as hiveIo from './hiveIo';
 import * as hiveCampMcp from './hiveCampMcp';
@@ -100,6 +105,7 @@ import * as hivePaths from './hivePaths';
 import * as hiveEmit from './hiveEmit';
 import * as hiveRoutePass from './hiveRoutePass';
 import { MergeOnlySkipLog } from '../shared/mergeOnly';
+import type { UnityLimitSource } from './unityBrokerConfig';
 
 export { BOSS_DIGEST_FILE, FOCUS_BACKFILL_DELAY_MS, HIVE_COMMIT_MAX_DELAY_MS, HIVE_COMMIT_PATHSPECS, HIVE_COMMIT_QUIET_MS, RESULTS_MIGRATION_FILE, REVIEW_ESCALATE_AT, REVIEW_LOOP_LIMIT, REVIEW_LOOP_WINDOW_MS, REVIEW_SEND_BACK_BOSS_AT, REVIEW_SEND_BACK_CAP, STALE_WRAPUP_MAX_AGE_MS, combinedCommitMessage, livePathspecs, readTailLines, redactSecrets, reviewEscalation, suiteDeclineDetail, takeHandoff } from './hiveTypes';
 export type { AgentMeta, HiveMessage, HiveTask, HumanQA, MessageAct, Registry, RegistryAgent, SpawnInjection } from './hiveTypes';
@@ -124,6 +130,9 @@ export class HiveManager {
    *  running app may claim it. */
   userConfigHome: string | null = null;
   setUserConfigHome(home: string | null): void { this.userConfigHome = home; }
+
+  /** The studioHookLimits setting, read at each spawn (studioHookLimits.ts checks it). */
+  readStudioHookLimits: () => unknown = () => undefined;
 
   mcpProbes = new McpProbeCache(() => { const r = this.root(); return r ? join(r, 'mcp-probe.json') : null; });
 
@@ -175,6 +184,12 @@ export class HiveManager {
   }
   orchestratorMaySpawn(): boolean {
     return this._maySpawn;
+  }
+
+  /** The run cap and start spacing the Unity broker reads, so the prompt states the limits it applies. */
+  _unityLimits: UnityLimitSource = {};
+  setUnityLimits(source: UnityLimitSource): void {
+    this._unityLimits = source;
   }
 
   /** Outside script path for camp MCP server; unset falls back to bundled script. */
@@ -378,7 +393,13 @@ export class HiveManager {
   noteWakeReason(...a: Parameters<typeof hivePrompts.noteWakeReason>) { return hivePrompts.noteWakeReason.call(this, ...a); }
   ledgerTasks(...a: Parameters<typeof hivePrompts.ledgerTasks>) { return hivePrompts.ledgerTasks.call(this, ...a); }
   startPrompt(...a: Parameters<typeof hivePrompts.startPrompt>) { return hivePrompts.startPrompt.call(this, ...a); }
+  pickStartCards(...a: Parameters<typeof hivePrompts.pickStartCards>) { return hivePrompts.pickStartCards.call(this, ...a); }
+  repickStart<S extends { text: string; input: StartWork; cardId?: string }>(meta: AgentMeta, start: S): S { return hivePrompts.repickStart.call(this, meta, start) as S; }
 
+  /** Runs the visual gate's blind naming session (card 582); unset uses the headless claude CLI. */
+  blindRun: HelperRun | null = null;
+  blindInFlight = new Map<string, Promise<VisualBlindHeard>>();
+  blindVotesConfig: () => { count?: number; need?: number } | undefined = () => undefined;
   explorer: ((card: ExplorationCard, cwd: string) => Promise<ExplorationResult | null>) | null = null;
   setExplorer(...a: Parameters<typeof hivePrompts.setExplorer>) { return hivePrompts.setExplorer.call(this, ...a); }
   withStartPacket<S extends { text: string; input: StartWork }>(meta: AgentMeta, start: S, cwd: string): Promise<S> { return hivePrompts.withStartPacket.call(this, meta, start, cwd) as Promise<S>; }
@@ -464,6 +485,8 @@ export class HiveManager {
   /** Card 2182: the done held at "awaits Boss review", by card id; the Boss's reviewPassed at its head replays it. */
   reviewHeldDones = new Map<string, ReviewHeldDone>();
   lastAwaitsReview: string | null = null;
+  /** The card this done was just asked to be redone on: routing opens no review of the head that was refused. */
+  freshDoneAsked: string | null = null;
   /** Card 453: the card whose reviewer verdict is being applied; its review card closing then is the verdict, not a dead record. */
   verdictInFlight: string | null = null;
   /** Set while a done's merge attempt skipped on an approval hold, so the done still opens its code review. */
@@ -488,6 +511,10 @@ export class HiveManager {
   stepObserver: ((sender: string, cardId: string, from: CurrentStep, to: CurrentStep) => void) | null = null;
   /** Card 2228: runs Camp's design review once a design stepDone records it pending. */
   designReviewObserver: ((cardId: string) => void) | null = null;
+  /** config.json claudeWritableDirs, read at each use (unset: the default list). */
+  claudeWritableSetting: () => unknown = () => undefined;
+  /** The live claude-config repo; unset, no done changes it. */
+  claudeConfigDir: string | null = null;
   restartAgentHook: Parameters<HiveManager['setRestartAgentHook']>[0] = null;
   interruptAgentHook: ((sender: string, body: Record<string, unknown>) => Promise<InterruptResult>) | null = null;
   freezeInterruptHook: ((order: FreezeOrder) => void) | null = null;
@@ -622,6 +649,9 @@ export class HiveManager {
   isPoolCardOffItsWorker(...a: Parameters<typeof hivePool.isPoolCardOffItsWorker>) { return hivePool.isPoolCardOffItsWorker.call(this, ...a); }
   hasStartedOnSendBack(...a: Parameters<typeof hivePool.hasStartedOnSendBack>) { return hivePool.hasStartedOnSendBack.call(this, ...a); }
   isPoolAssigneeNotFree(...a: Parameters<typeof hivePool.isPoolAssigneeNotFree>) { return hivePool.isPoolAssigneeNotFree.call(this, ...a); }
+  doneHeld(...a: Parameters<typeof hivePool.doneHeld>) { return hivePool.doneHeld.call(this, ...a); }
+  offerCards<T extends { id?: unknown }>(agentId: string, open: readonly T[]): { cards: T[]; heldCards?: T[] } { return hivePool.offerCards.call(this, agentId, open) as { cards: T[]; heldCards?: T[] }; }
+  ownWorkReason(...a: Parameters<typeof hivePool.ownWorkReason>) { return hivePool.ownWorkReason.call(this, ...a); }
   requeuePoolCard(...a: Parameters<typeof hivePool.requeuePoolCard>) { return hivePool.requeuePoolCard.call(this, ...a); }
   fallbackWorkerFor(...a: Parameters<typeof hivePool.fallbackWorkerFor>) { return hivePool.fallbackWorkerFor.call(this, ...a); }
   reclaimUnavailablePoolCards(...a: Parameters<typeof hivePool.reclaimUnavailablePoolCards>) { return hivePool.reclaimUnavailablePoolCards.call(this, ...a); }
@@ -919,22 +949,24 @@ export class HiveManager {
   /** Suite process runs in flight on either lane; a capped drain ends them. */
   readonly suiteLaneRuns = new Set<SuiteLaneRun>();
   /** Card 857: both lanes' gates in flight, one per running gate (3459: two Camp suites can run at once). */
-  readonly batchGateRuns = new Set<{ since: number; branch: string }>();
+  readonly batchGateRuns = new Set<hiveMerge.BatchGateRun>();
+  /** The gates with a suite run in flight, oldest first. A batch paused between runs for a drain is not one. */
+  runningGates(): hiveMerge.BatchGateRun[] { return [...this.batchGateRuns].filter((r) => !r.paused).sort((a, b) => a.since - b.since); }
   /** The oldest gate in flight, or null once none runs; a restart or close drain waits for it. */
-  get batchGateRun(): { since: number; branch: string } | null {
-    let oldest: { since: number; branch: string } | null = null;
-    for (const r of this.batchGateRuns) if (!oldest || r.since < oldest.since) oldest = r;
-    return oldest;
-  }
+  get batchGateRun(): hiveMerge.BatchGateRun | null { return this.runningGates()[0] ?? null; }
   /** Owners holding both suite lanes before a quit: no suite job starts while this is non-empty. */
   readonly gateDrainHolds = new Set<hiveMerge.GateDrainOwner>();
   /** Settles when the last hold is released; null while nothing holds the lanes. */
   gateDrainWait: Promise<void> | null = null;
   gateDrainRelease: (() => void) | null = null;
+  gateHeldSince: number | null = null;
+  gateHeldEndedMs = 0;
+  /** How long the lanes have been held in all, the hold now on them included. */
+  gateHeldMs(): number { return this.gateHeldEndedMs + (this.gateHeldSince === null ? 0 : Date.now() - this.gateHeldSince); }
   /** Set once Camp is quitting: a gate the quit kills records no verdict, and batch-verdicts.json is not written. */
   quitting = false;
   batchVerdictsLoaded = false;
-  withBatchGateRun<T>(branch: string, run: () => Promise<T>): Promise<T> { return hiveMerge.withBatchGateRun.call(this, branch, run) as Promise<T>; }
+  withBatchGateRun<T>(branch: string, run: (gate: hiveMerge.BatchGateRun) => Promise<T>): Promise<T> { return hiveMerge.withBatchGateRun.call(this, branch, run) as Promise<T>; }
   holdGateDrain(...a: Parameters<typeof hiveMerge.holdGateDrain>) { return hiveMerge.holdGateDrain.call(this, ...a); }
   releaseGateDrain(...a: Parameters<typeof hiveMerge.releaseGateDrain>) { return hiveMerge.releaseGateDrain.call(this, ...a); }
   loadBatchVerdicts(...a: Parameters<typeof hiveMerge.loadBatchVerdicts>) { return hiveMerge.loadBatchVerdicts.call(this, ...a); }
@@ -1049,10 +1081,14 @@ export class HiveManager {
   fileKnownRedFixCard(...a: Parameters<typeof flakeCard.fileKnownRedFixCard>) { return flakeCard.fileKnownRedFixCard.call(this, ...a); }
   isLive(...a: Parameters<typeof hiveRework.isLive>) { return hiveRework.isLive.call(this, ...a); }
   cardMove(...a: Parameters<typeof hiveRework.cardMove>) { return hiveRework.cardMove.call(this, ...a); }
+  askForFreshDone(...a: Parameters<typeof hiveRework.askForFreshDone>) { return hiveRework.askForFreshDone.call(this, ...a); }
   workerFitsPoolCard(...a: Parameters<typeof hiveRework.workerFitsPoolCard>) { return hiveRework.workerFitsPoolCard.call(this, ...a); }
   freeWorkerFor(...a: Parameters<typeof hiveRework.freeWorkerFor>) { return hiveRework.freeWorkerFor.call(this, ...a); }
   startFresh(...a: Parameters<typeof hiveRework.startFresh>) { return hiveRework.startFresh.call(this, ...a); }
   startFreshIfFree(...a: Parameters<typeof hiveRework.startFreshIfFree>) { return hiveRework.startFreshIfFree.call(this, ...a); }
+  unreadRework(...a: Parameters<typeof hiveRework.unreadRework>) { return hiveRework.unreadRework.call(this, ...a); }
+  markReworksRead(...a: Parameters<typeof hiveRework.markReworksRead>) { return hiveRework.markReworksRead.call(this, ...a); }
+  restartForUnreadReworks(...a: Parameters<typeof hiveRework.restartForUnreadReworks>) { return hiveRework.restartForUnreadReworks.call(this, ...a); }
   startOrRequeueTodoCard(...a: Parameters<typeof hiveRework.startOrRequeueTodoCard>) { return hiveRework.startOrRequeueTodoCard.call(this, ...a); }
   buildReworkPatch(...a: Parameters<typeof hiveRework.buildReworkPatch>) { return hiveRework.buildReworkPatch.call(this, ...a); }
   reviewEscalatedNote(...a: Parameters<typeof hiveRework.reviewEscalatedNote>) { return hiveRework.reviewEscalatedNote.call(this, ...a); }
@@ -1167,8 +1203,13 @@ export class HiveManager {
 
   /** The shared post-merge closeout with this floor's flag, ledger and agents; the outcome
    *  (removed, refused or switched off) is always logged under `kind`. */
-  mergeListener?: (m: { repo: string; branch: string; target: string; head: string; before?: string }) => void;
+  /** Told of every merge Camp lands, once; the review hook is only asked where a post-merge review is due. */
+  mergeListener?: (m: MergeNotice) => void;
+  mergeReviewListener?: (m: MergeNotice) => void;
+  readonly notifiedMerges = new Set<string>();
   setMergeListener(...a: Parameters<typeof hiveModelRuns.setMergeListener>) { return hiveModelRuns.setMergeListener.call(this, ...a); }
+  setMergeReviewListener(...a: Parameters<typeof hiveModelRuns.setMergeReviewListener>) { return hiveModelRuns.setMergeReviewListener.call(this, ...a); }
+  notifyMerged(...a: Parameters<typeof hiveModelRuns.notifyMerged>) { return hiveModelRuns.notifyMerged.call(this, ...a); }
   recordCardModelRun(...a: Parameters<typeof hiveModelRuns.recordCardModelRun>) { return hiveModelRuns.recordCardModelRun.call(this, ...a); }
   openPtyModelRun(...a: Parameters<typeof hiveModelRuns.openPtyModelRun>) { return hiveModelRuns.openPtyModelRun.call(this, ...a); }
 
@@ -1241,8 +1282,10 @@ export class HiveManager {
   refuseDoneAtTestsStep(...a: Parameters<typeof hiveDoneGates.refuseDoneAtTestsStep>) { return hiveDoneGates.refuseDoneAtTestsStep.call(this, ...a); }
   worktreeHead(...a: Parameters<typeof hiveDoneGates.worktreeHead>) { return hiveDoneGates.worktreeHead.call(this, ...a); }
   pieceLanded(...a: Parameters<typeof hiveDoneGates.pieceLanded>) { return hiveDoneGates.pieceLanded.call(this, ...a); }
+  keepPieceHoldInTodo(...a: Parameters<typeof hiveDoneGates.keepPieceHoldInTodo>) { return hiveDoneGates.keepPieceHoldInTodo.call(this, ...a); }
   replayPieceHeldDones(...a: Parameters<typeof hiveDoneGates.replayPieceHeldDones>) { return hiveDoneGates.replayPieceHeldDones.call(this, ...a); }
   refuseDoneOnRequeuedCard(...a: Parameters<typeof hiveDoneGates.refuseDoneOnRequeuedCard>) { return hiveDoneGates.refuseDoneOnRequeuedCard.call(this, ...a); }
+  refuseDoneWithReworkUnread(...a: Parameters<typeof hiveDoneGates.refuseDoneWithReworkUnread>) { return hiveDoneGates.refuseDoneWithReworkUnread.call(this, ...a); }
   refuseDoneWithoutCard(...a: Parameters<typeof hiveDoneGates.refuseDoneWithoutCard>) { return hiveDoneGates.refuseDoneWithoutCard.call(this, ...a); }
   markLandedDone(...a: Parameters<typeof hiveDoneGates.markLandedDone>) { return hiveDoneGates.markLandedDone.call(this, ...a); }
   refuseDoneDuringBaseCheck(...a: Parameters<typeof hiveDoneGates.refuseDoneDuringBaseCheck>) { return hiveDoneGates.refuseDoneDuringBaseCheck.call(this, ...a); }
@@ -1294,6 +1337,9 @@ export class HiveManager {
   unmergedDoneClaims(...a: Parameters<typeof hiveReview.unmergedDoneClaims>) { return hiveReview.unmergedDoneClaims.call(this, ...a); }
   isHarnessReplayText(...a: Parameters<typeof hiveReview.isHarnessReplayText>) { return hiveReview.isHarnessReplayText.call(this, ...a); }
   replayReviewedDone(...a: Parameters<typeof hiveReview.replayReviewedDone>) { return hiveReview.replayReviewedDone.call(this, ...a); }
+  claudeChangeStep(...a: Parameters<typeof hiveClaudeChange.claudeChangeStep>) { return hiveClaudeChange.claudeChangeStep.call(this, ...a); }
+  claudeOnClose(...a: Parameters<typeof hiveClaudeChange.claudeOnClose>) { return hiveClaudeChange.claudeOnClose.call(this, ...a); }
+  resumeClaudeChanges() { return hiveClaudeChange.resumeClaudeChanges.call(this); }
   resumeReviewWaits(...a: Parameters<typeof hiveReview.resumeReviewWaits>) { return hiveReview.resumeReviewWaits.call(this, ...a); }
   reviewWaitingOnMerge(...a: Parameters<typeof hiveReview.reviewWaitingOnMerge>) { return hiveReview.reviewWaitingOnMerge.call(this, ...a); }
   reviewInfoOf(...a: Parameters<typeof hiveReview.reviewInfoOf>) { return hiveReview.reviewInfoOf.call(this, ...a); }
@@ -1341,6 +1387,7 @@ export class HiveManager {
   revokeSizeSkip(...a: Parameters<typeof hiveSizeSkip.revokeSizeSkip>) { return hiveSizeSkip.revokeSizeSkip.call(this, ...a); }
   sizeSkipCtx(...a: Parameters<typeof hiveSizeSkip.sizeSkipCtx>) { return hiveSizeSkip.sizeSkipCtx.call(this, ...a); }
   verdictOnlyStep(...a: Parameters<typeof hiveVerdictOnly.verdictOnlyStep>) { return hiveVerdictOnly.verdictOnlyStep.call(this, ...a); }
+  holdCheck(...a: Parameters<typeof hiveVerdictOnly.holdCheck>) { return hiveVerdictOnly.holdCheck.call(this, ...a); }
   sizeSkipStep(...a: Parameters<typeof hiveSizeSkip.sizeSkipStep>) { return hiveSizeSkip.sizeSkipStep.call(this, ...a); }
   revokeOrphanSizeSkip(...a: Parameters<typeof hiveSizeSkip.revokeOrphanSizeSkip>) { return hiveSizeSkip.revokeOrphanSizeSkip.call(this, ...a); }
   liveSizeSkip(...a: Parameters<typeof hiveSizeSkip.liveSizeSkip>) { return hiveSizeSkip.liveSizeSkip.call(this, ...a); }
@@ -1419,7 +1466,8 @@ export class HiveManager {
   applyVaultPassMessage(...a: Parameters<typeof hiveTaskMessages.applyVaultPassMessage>) { return hiveTaskMessages.applyVaultPassMessage.call(this, ...a); }
   applyVisualVerdictMessage(...a: Parameters<typeof hiveTaskMessages.applyVisualVerdictMessage>) { return hiveTaskMessages.applyVisualVerdictMessage.call(this, ...a); }
   voidVisualVerdict(...a: Parameters<typeof hiveTaskMessages.voidVisualVerdict>) { return hiveTaskMessages.voidVisualVerdict.call(this, ...a); }
-  syncVisualVerdictHead(...a: Parameters<typeof hiveTaskMessages.syncVisualVerdictHead>) { return hiveTaskMessages.syncVisualVerdictHead.call(this, ...a); }
+  recordCarriedVisualPass(...a: Parameters<typeof hiveVisualPass.recordCarriedVisualPass>) { return hiveVisualPass.recordCarriedVisualPass.call(this, ...a); }
+  visualPassAtHead(...a: Parameters<typeof hiveVisualPass.visualPassAtHead>) { return hiveVisualPass.visualPassAtHead.call(this, ...a); }
   vaultPassStartText(...a: Parameters<typeof hiveTaskMessages.vaultPassStartText>) { return hiveTaskMessages.vaultPassStartText.call(this, ...a); }
   pumpVaultPasses(...a: Parameters<typeof hiveTaskMessages.pumpVaultPasses>) { return hiveTaskMessages.pumpVaultPasses.call(this, ...a); }
   vaultKeeperId(...a: Parameters<typeof hiveTaskMessages.vaultKeeperId>) { return hiveTaskMessages.vaultKeeperId.call(this, ...a); }
@@ -1451,6 +1499,7 @@ export class HiveManager {
   activeCardsOf(...a: Parameters<typeof hiveTaskMessages.activeCardsOf>) { return hiveTaskMessages.activeCardsOf.call(this, ...a); }
   markJobWaiting(...a: Parameters<typeof hiveTaskMessages.markJobWaiting>) { return hiveTaskMessages.markJobWaiting.call(this, ...a); }
   recordJobResult(...a: Parameters<typeof hiveTaskMessages.recordJobResult>) { return hiveTaskMessages.recordJobResult.call(this, ...a); }
+  returnAnsweredParks(...a: Parameters<typeof hivePool.returnAnsweredParks>) { return hivePool.returnAnsweredParks.call(this, ...a); }
   releaseOwnRestartPark(...a: Parameters<typeof hiveTaskMessages.releaseOwnRestartPark>) { return hiveTaskMessages.releaseOwnRestartPark.call(this, ...a); }
   recordUnityWait(...a: Parameters<typeof hiveTaskMessages.recordUnityWait>) { return hiveTaskMessages.recordUnityWait.call(this, ...a); }
   startedSessionOn(...a: Parameters<typeof hiveTaskMessages.startedSessionOn>) { return hiveTaskMessages.startedSessionOn.call(this, ...a); }
@@ -1488,6 +1537,7 @@ export class HiveManager {
   pendingDoneFiles(...a: Parameters<typeof hiveContext.pendingDoneFiles>) { return hiveContext.pendingDoneFiles.call(this, ...a); }
   sweepOrphanedVerifying(...a: Parameters<typeof hiveContext.sweepOrphanedVerifying>) { return hiveContext.sweepOrphanedVerifying.call(this, ...a); }
   migrateBackloggedDoingCards(...a: Parameters<typeof hiveContext.migrateBackloggedDoingCards>) { return hiveContext.migrateBackloggedDoingCards.call(this, ...a); }
+  migratePendingGates(...a: Parameters<typeof pendingGateBackfill.migratePendingGates>) { return pendingGateBackfill.migratePendingGates.call(this, ...a); }
   migrateDailyReviewOrigins(...a: Parameters<typeof hiveContext.migrateDailyReviewOrigins>) { return hiveContext.migrateDailyReviewOrigins.call(this, ...a); }
   settleDeadReview(...a: Parameters<typeof hiveContext.settleDeadReview>) { return hiveContext.settleDeadReview.call(this, ...a); }
   clearDeadReviewStamps(...a: Parameters<typeof hiveContext.clearDeadReviewStamps>) { return hiveContext.clearDeadReviewStamps.call(this, ...a); }
@@ -1510,6 +1560,8 @@ export class HiveManager {
   installGeminiHooks(...a: Parameters<typeof hiveSetup.installGeminiHooks>) { return hiveSetup.installGeminiHooks.call(this, ...a); }
   prepareResidentCard(...a: Parameters<typeof hiveContext.prepareResidentCard>) { return hiveContext.prepareResidentCard.call(this, ...a); }
   workerContext(...a: Parameters<typeof hiveContext.workerContext>) { return hiveContext.workerContext.call(this, ...a); }
+  cardLeft(...a: Parameters<typeof hiveContext.cardLeft>) { return hiveContext.cardLeft.call(this, ...a); }
+  sessionStranded(...a: Parameters<typeof hiveContext.sessionStranded>) { return hiveContext.sessionStranded.call(this, ...a); }
   workerContextFallback(...a: Parameters<typeof hiveContext.workerContextFallback>) { return hiveContext.workerContextFallback.call(this, ...a); }
   workerContextFor(...a: Parameters<typeof hiveContext.workerContextFor>) { return hiveContext.workerContextFor.call(this, ...a); }
   liftDirtyWaits(...a: Parameters<typeof hiveContext.liftDirtyWaits>) { return hiveContext.liftDirtyWaits.call(this, ...a); }

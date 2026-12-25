@@ -4,9 +4,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
-const { existsSync, mkdtempSync, rmSync } = require('node:fs');
+const { existsSync, mkdtempSync } = require('node:fs');
 const { tmpdir } = require('node:os');
 const { dirname, join } = require('node:path');
+const fs = require('node:fs');
 const loadTs = require('../test-support/load-ts.cjs');
 
 let PoolStartupLifecycle;
@@ -85,7 +86,7 @@ async function openSessionStartFixture(t, provider = 'claude') {
       server.stop();
       await closed;
     }
-    rmSync(home, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
   });
   const hive = new HiveManager(() => home);
   hive.setUserConfigHome(home);

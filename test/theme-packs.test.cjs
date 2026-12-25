@@ -115,10 +115,10 @@ test('main: pack assets are served only from inside the pack', () => {
 
 test('main: the app title is neutral without a branded pack and the pack title with one', () => {
   const { scanThemePacks, appTitle } = main();
-  assert.equal(appTitle([]), 'Munder Difflin');
+  assert.equal(appTitle([]), 'Camp');
   const dir = tmpThemes();
   writeFixturePack(dir, { id: 'plain', branding: false });
-  assert.equal(appTitle(scanThemePacks(dir)), 'Munder Difflin');
+  assert.equal(appTitle(scanThemePacks(dir)), 'Camp');
   writeFixturePack(dir, { id: 'meadow' });
   assert.equal(appTitle(scanThemePacks(dir)), 'Meadow Camp');
 });
@@ -143,7 +143,7 @@ test('renderer: with no packs installed the floor is the office and branding is 
   assert.deepEqual(result.registered, []);
   assert.equal(getTheme('pokemon'), OFFICE_THEME, 'an uninstalled pack id falls back to the office');
   const b = branding().branding();
-  assert.equal(b.title, 'Munder Difflin');
+  assert.equal(b.title, 'Camp');
   assert.equal(b.logo, branding().DEFAULT_BRANDING.logo);
   assert.doesNotMatch(b.logo, /poke/i);
 });
@@ -155,7 +155,7 @@ test('renderer: the preload API failing leaves the office and neutral branding',
     themePackAsset: async () => null,
   });
   assert.deepEqual(result.registered, []);
-  assert.equal(branding().branding().title, 'Munder Difflin');
+  assert.equal(branding().branding().title, 'Camp');
 });
 
 test('renderer: a valid pack registers as a theme with its map, art, layout and palette', async () => {
@@ -257,7 +257,7 @@ test('renderer: an unbranded pack keeps the neutral branding', async () => {
   await withFakeDom(async () => {
     const { loadInstalledThemePacks } = renderer();
     await loadInstalledThemePacks(apiFor(dir));
-    assert.equal(branding().branding().title, 'Munder Difflin');
+    assert.equal(branding().branding().title, 'Camp');
   });
 });
 

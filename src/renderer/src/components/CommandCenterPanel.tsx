@@ -1073,7 +1073,7 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
               const placement = { unity: false, extraDirs: 0, isGod: true };
               const bossPin = godPin;
               const bossTiers = parseModelTiers(bossCfg?.modelTiers);
-              const bossWalk = resolveAgentWalk({ isGod: true, tiers: bossTiers, agentTier: bossCfg?.godTier ?? 'medium', nowMs: 0, exclusion: (e) => entryExclusion(e, placement) });
+              const bossWalk = resolveAgentWalk({ isGod: true, tiers: bossTiers, agentTier: bossCfg?.godTier ?? 'medium', nowMs: 0, noSonnet: undefined, exclusion: (e) => entryExclusion(e, placement) });
               const pinChoices: AgentModelEntry[] = [];
               for (const tr of bossWalk.tiers) {
                 const entries = tr === 'strong' && bossWalk.mediumFallback ? [bossWalk.mediumFallback] : bossTiers[tr];

@@ -178,6 +178,26 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
   var modelUi = Object.create(null);
   var detailId = '', detail = null, detailError = '', detailReturnY = 0;
   var nodes = {}, next = {}, out = [];
+  // Replies to asks are kept across a reload or a closed tab. secretField never calls setDraft, so no key is stored.
+  var DRAFTS_KEY = 'md-phone-askDrafts';
+  var draftMoves = 0;
+  function savedDrafts() {
+    var saved = {};
+    try {
+      var raw = JSON.parse(localStorage.getItem(DRAFTS_KEY) || '{}') || {};
+      Object.keys(raw).forEach(function (k) { if (k.indexOf('ans:') === 0 && raw[k] && typeof raw[k] === 'string') saved[k] = raw[k]; });
+    } catch (e) {}
+    return saved;
+  }
+  function setDraft(key, text) {
+    drafts[key] = text;
+    if (key.indexOf('ans:') !== 0) return;
+    // The saved copy is re-read each time: a second open tab writes the same key.
+    var saved = savedDrafts();
+    if (text) saved[key] = text; else delete saved[key];
+    try { localStorage.setItem(DRAFTS_KEY, JSON.stringify(saved)); } catch (e) {}
+  }
+  drafts = savedDrafts();
   var main = document.getElementById('main');
   var PROJECT_KEY = 'md-phone-askProject';
   var project = (function () { try { return localStorage.getItem(PROJECT_KEY) || ''; } catch (e) { return ''; } })();
@@ -499,14 +519,18 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     ta.placeholder = placeholder;
     ta.dataset.key = key;
     ta.value = drafts[key] || '';
-    ta.oninput = function () { drafts[key] = ta.value; };
+    ta.oninput = function () { setDraft(key, ta.value); };
     var b = el('button', 'send', sendLabel || 'Send');
     b.onclick = function () {
       var text = ta.value.trim();
       if (!text && !allowEmpty) return;
       b.disabled = true;
       onSend(text).then(function (r) {
-        if (r && r.ok) { drafts[key] = ''; errors[key] = ''; ta.value = ''; b.disabled = false; refresh(); }
+        if (r && r.ok) {
+          // Text typed while the send was in flight was not sent, so it stays.
+          if ((drafts[key] || '').trim() === text) { setDraft(key, ''); ta.value = ''; }
+          errors[key] = ''; b.disabled = false; refresh();
+        }
         else { errors[key] = (r && r.error) || 'Not sent'; render(); }
       }).catch(function () { errors[key] = 'Not sent'; render(); });
     };
@@ -600,7 +624,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     if (state) {
       var shut = state.kind === 'shutdown';
       box.appendChild(el('div', 'name', shut ? 'Shutdown pending' : 'Restart pending'));
-      box.appendChild(el('div', 'muted', 'New work is held. ' + state.status));
+      box.appendChild(el('div', 'muted', state.hold + ' ' + state.status));
       if (!state.firedAt) {
         var stop = el('button', 'tailbtn', shut ? 'Cancel shutdown' : 'Cancel restart');
         stop.onclick = function () { setRestart(false, null); };
@@ -615,7 +639,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
       box.appendChild(again);
       var go = el('button', 'tailbtn', 'Shut down when idle');
       go.onclick = function () {
-        if (!confirm('Shut Camp down once no agent is working? New work is held until then, and Camp quits instead of restarting.')) return;
+        if (!confirm('Shut Camp down once no agent is working? A running merge test ends first, then new work is held. Camp quits instead of restarting.')) return;
         setRestart(true, 'shutdown');
       };
       box.appendChild(go);
@@ -833,7 +857,53 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     b.onclick = function () { (set || setProject)(p); render(); };
     return b;
   }
+  function askDraftKey(q) { return 'ans:' + q.id + ':' + q.q; }
+  // Saved replies whose question has no box on this page any more: it was replaced, dismissed or closed.
+  function unsentReplies() {
+    var asks = (data && data.asks) || [];
+    var live = {};
+    asks.forEach(function (q) { if (!q.secret) live[askDraftKey(q)] = true; });
+    return Object.keys(drafts).filter(function (k) {
+      return k.indexOf('ans:') === 0 && (drafts[k] || '').trim() && !live[k];
+    }).map(function (k) {
+      // A card's asks arrive oldest first and the phone answers only the last, so no older one is a place to move a reply.
+      var newest = asks.filter(function (q) { return k.indexOf('ans:' + q.id + ':') === 0; }).pop();
+      var at = k.indexOf(':', 4);
+      return { key: k, q: newest ? k.slice(('ans:' + newest.id + ':').length) : k.slice(at + 1), title: newest ? newest.title : k.slice(4, at), text: drafts[k], current: newest && !newest.secret ? newest : null };
+    });
+  }
+  function unsentCard(u) {
+    var c = el('div', 'card unsent');
+    c.appendChild(el('div', 'name', 'Unsent reply'));
+    c.appendChild(el('div', 'muted', u.title));
+    c.appendChild(questionNode(u.q));
+    c.appendChild(el('div', 'notes', u.text));
+    var row = el('div', 'btnrow');
+    if (u.current) {
+      var move = el('button', 'pchip', 'Move to the current question');
+      move.onclick = function () {
+        var to = askDraftKey(u.current), nl = String.fromCharCode(10);
+        setDraft(to, (drafts[to] || '').trim() ? drafts[to] + nl + nl + u.text : u.text);
+        setDraft(u.key, '');
+        draftMoves++;
+        render();
+      };
+      row.appendChild(move);
+    }
+    var discard = el('button', 'pchip', 'Discard');
+    discard.onclick = function () {
+      if (!window.confirm('Discard this unsent reply? It cannot be recovered.')) return;
+      setDraft(u.key, '');
+      render();
+    };
+    row.appendChild(discard);
+    c.appendChild(row);
+    return c;
+  }
   function renderAsk() {
+    unsentReplies().forEach(function (u) {
+      put('a:unsent:' + JSON.stringify(u), function () { return unsentCard(u); });
+    });
     if (!data.asks.length) { put('a:none', function () { return el('p', 'muted', 'Nothing is waiting on you.'); }); return; }
     var projects = projectCounts(data.asks);
     // A saved chip whose project has no asks is stale: show everything rather than hide every ask.
@@ -860,7 +930,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
       .slice()
       .sort(function (a, b) { return compareByDate(a.askedAt, b.askedAt, askSort); });
     shown.forEach(function (q) {
-      put('a:' + JSON.stringify([q, fmtWhen(q.askedAt), errors['ans:' + q.id + ':' + q.q] || '', errors['bl:' + q.id] || '']), function () { return askCard(q); });
+      put('a:' + JSON.stringify([q, fmtWhen(q.askedAt), errors['ans:' + q.id + ':' + q.q] || '', errors['bl:' + q.id] || '', draftMoves]), function () { return askCard(q); });
     });
   }
   // Which result row has an action box open: 'reply' | 'followup' | 'reopen', by cardId|at.
@@ -1577,9 +1647,11 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
   // A page loaded before a Camp restart renders new features with old code: reload once
   // per server build. The attempt is recorded first, so a page that still differs after
   // the reload (a cached copy) says so instead of looping.
-  // A reload drops in-memory drafts, so it waits until no answer is half typed.
+  // A reload drops in-memory drafts, so it waits until no answer is half typed. An unsent reply with no box is saved, and must not hold the reload forever.
   function draftInProgress() {
-    if (Object.keys(drafts).some(function (k) { return drafts[k]; })) return true;
+    var idle = {};
+    unsentReplies().forEach(function (u) { idle[u.key] = true; });
+    if (Object.keys(drafts).some(function (k) { return drafts[k] && !idle[k]; })) return true;
     var a = document.activeElement;
     if (a && a.tagName === 'TEXTAREA') return true;
     return Array.prototype.some.call(document.querySelectorAll('textarea'), function (t) { return t.value; });

@@ -4,12 +4,13 @@ import { currentStep } from '../shared/cardSteps';
 import { isCardNeed } from '../shared/cardNeeds';
 import { openCards, sortOpenCards } from '../shared/openCards';
 import type { IdleReason, IdleReasonCode } from '../shared/poolIdle';
-import { doneAwaitsBoss, poolKinds, poolNeeds, poolWorkError, poolStepKind, queuedPoolCard, type PoolCard, type PoolKind } from '../shared/poolCard';
+import { doneAwaitsBoss, poolKinds, poolNeeds, poolWorkError, poolStepKind, queuedPoolCard, reservedFor, type PoolCard, type PoolKind } from '../shared/poolCard';
 import { isBlockedByDeps } from '../shared/taskDeps';
 import { hasOpenAsk } from '../shared/taskLedger';
 import { isTestsOnlyRole } from '../shared/agentRole';
 import { focusFirst } from './projectFocus';
 import { mergeOnlyHolds } from '../shared/mergeOnly';
+export { reservedFor };
 
 export interface PoolWorker {
   id: string;
@@ -34,7 +35,11 @@ export interface PoolWorker {
   holdWhy?: IdleReasonCode;
 }
 
+/** Whether a worker's done for a card waits in its outbox for the checks: finished work, which occupies nobody. */
+export type DoneHeld = (workerId: string, cardId: string) => boolean;
+
 export interface PoolState {
+  doneHeld: DoneHeld;
   closingTime?: boolean;
   restartPending?: boolean;
   /** Merge-only mode: a todo card with no branch or review behind it is not claimed. */
@@ -71,16 +76,22 @@ export function workerFitsCard(w: Pick<PoolWorker, 'projects' | 'kinds' | 'needs
 }
 
 /** The one test of whether a pool worker is taken; the claim and the reclaim both use it, so neither undoes the other.
- *  A done awaiting the Boss holds no worker; card 3390 stores it todo, so that exemption no longer reads status. */
-export const workerHasBusyCards = (workerId: string, cards: readonly PoolCard[], exceptId?: string): boolean =>
-  openCards(workerId, cards).some((c) => c.id !== exceptId && !doneAwaitsBoss(c) && !(c.status === 'doing' && isWaitingOnLime(c)))
-  || cards.some((c) => c.id !== exceptId && c.assignee === workerId && !isBacklogged(c) && !isCardBlocked(c, cards) && !doneAwaitsBoss(c) &&
-    ((c.status === 'doing' && !isWaitingOnLime(c)) || (c.status === 'todo' && c.assignment === 'pool' && !isWaitingOnLime(c))));
+ *  A done awaiting the Boss holds no worker; card 3390 stores it todo, so that exemption no longer reads status.
+ *  A held done frees its card's worker too, except a `live` session's doing card: that session cannot start another
+ *  card until the done resolves (TodoNudger.startingNew). */
+export const workerHasBusyCards = (workerId: string, cards: readonly PoolCard[], doneHeld: DoneHeld | undefined, live: boolean | undefined, exceptId?: string): boolean => {
+  // Asked last: it reads the worker's outbox.
+  const finished = (c: PoolCard): boolean => !(live && c.status === 'doing') && !!c.id && doneHeld?.(workerId, c.id) === true;
+  return openCards(workerId, cards).some((c) => c.id !== exceptId && !doneAwaitsBoss(c) && !(c.status === 'doing' && isWaitingOnLime(c)) && !finished(c))
+    || cards.some((c) => c.id !== exceptId && c.assignee === workerId && !isBacklogged(c) && !isCardBlocked(c, cards) && !doneAwaitsBoss(c) &&
+      ((c.status === 'doing' && !isWaitingOnLime(c)) || (c.status === 'todo' && c.assignment === 'pool' && !isWaitingOnLime(c))) && !finished(c));
+};
 
-/** True when the worker holds a doing card whose only wait is an open ask for Lime and nothing else keeps it busy. */
-export function workerOnlyWaitsOnLime(workerId: string, cards: readonly PoolCard[]): boolean {
+/** True when the worker holds a doing card whose only wait is an open ask for Lime and nothing else keeps it busy.
+ *  Asked only about a live session's idle state. */
+export function workerOnlyWaitsOnLime(workerId: string, cards: readonly PoolCard[], doneHeld: DoneHeld | undefined): boolean {
   return cards.some((c) => c.assignee === workerId && c.status === 'doing' && !isBacklogged(c) && isWaitingOnLime(c)) &&
-    !workerHasBusyCards(workerId, cards);
+    !workerHasBusyCards(workerId, cards, doneHeld, true);
 }
 
 /** A start (wake, spawn, tool call, dispatch) in flight longer than this is treated as dead (card 2173). */
@@ -105,18 +116,11 @@ export class StartInFlightWatch {
   }
 }
 
-/** The worker a card is held for while its preferredUntil has not passed, else null. */
-export function reservedFor(card: PoolCard, now: number): string | null {
-  if (typeof card.preferredAssignee !== 'string' || !card.preferredAssignee || typeof card.preferredUntil !== 'string') return null;
-  const until = Date.parse(card.preferredUntil);
-  return Number.isFinite(until) && until > now ? card.preferredAssignee : null;
-}
-
 export function planPoolClaim<T extends PoolCard>(cards: readonly T[], state: PoolState) {
   if (state.closingTime || state.restartPending) return null;
   const workers = state.workers.filter((w) => w.restorable && ((w.dormant && !w.live) || (w.live && w.idle)) && !w.startInFlight &&
     !w.onHold && !w.quotaHeld && !w.wakingMail && !isTestsOnlyRole(w.role) &&
-    !workerHasBusyCards(w.id, cards))
+    !workerHasBusyCards(w.id, cards, state.doneHeld, w.live))
     .sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   if (!workers.length) return null;
 
@@ -187,7 +191,7 @@ export function diagnosePoolNoProposal<T extends PoolCard>(cards: readonly T[], 
     const onHold = !!w.onHold;
     const quotaHeld = !!w.quotaHeld;
     const wakingMail = !!w.wakingMail;
-    const busyCards = workerHasBusyCards(w.id, cards);
+    const busyCards = workerHasBusyCards(w.id, cards, state.doneHeld, w.live);
     const projectsMatch = queued.some((c) => w.projects.includes(c.project as string));
     const kindsMatch = queued.some((c) => {
       const kinds = poolKinds(c);
@@ -356,7 +360,7 @@ export interface PoolPassOutcomeDeps<T extends PoolCard> {
 export function settlePoolPass<T extends PoolCard>(d: PoolPassOutcomeDeps<T>): boolean {
   const claimed = !!(d.proposal && d.claim(d.proposal.card, d.proposal.assignee, d.state));
   if (claimed && d.proposal) {
-    d.promoteIdle(d.proposal.assignee, workerOnlyWaitsOnLime(d.proposal.assignee, d.cards));
+    d.promoteIdle(d.proposal.assignee, workerOnlyWaitsOnLime(d.proposal.assignee, d.cards, d.state.doneHeld));
     d.log({ kind: 'pool-claimed', card: d.proposal.cardId, agentId: d.proposal.assignee });
     d.noteTasksChanged();
   }

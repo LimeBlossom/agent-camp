@@ -251,3 +251,100 @@ test('the banner is gone once another theme is picked without pressing dismiss',
   assert.equal(bannerText({ ...state, officeTheme: 'brooklyn' }), '');
   assert.equal(bannerText({ ...state, officeTheme: 'office' }), '');
 });
+
+// Card 692 wiring: the start-up watcher in main.tsx, run against the real store.
+const store = () => loadTs('src/renderer/src/store/store.ts').useStore;
+/** Resolves when the store next holds cond(). It waits on store changes, not a timer, so a recovery that never
+ *  lands leaves nothing running and the test fails as unfinished. */
+function untilStore(useStore, cond) {
+  return new Promise((resolve) => {
+    if (cond()) return resolve();
+    const off = useStore.subscribe(() => { if (cond()) { off(); resolve(); } });
+  });
+}
+const readRepo = (rel) => fs.readFileSync(path.join(__dirname, '..', rel), 'utf8');
+
+/** Forgets the packs a earlier test loaded, and the store's recovery state. */
+async function resetStore(useStore) {
+  unregister();
+  await loader().loadInstalledThemePacks(undefined);
+  useStore.setState({ officeTheme: 'office', themeRevision: 0, themePackProblem: null });
+}
+
+test('the start-up wiring: a named pack missing at first loads later, bumps the revision and the floor theme changes', () => withFakeDom(async () => {
+  const useStore = store();
+  await resetStore(useStore);
+  const dir = tmp();
+  writeFixturePack(dir);
+  assert.equal(loader().packMissing('meadow'), true, 'after the reset meadow is named by nothing and missing');
+  // The watcher starts while the floor is on the office theme, then Lime picks meadow.
+  const stop = recovery().watchOfficeThemePacks(apiFor(dir), fakeHost(), useStore);
+  try {
+    assert.equal(useStore.getState().themeRevision, 0, 'a built-in theme starts nothing');
+    useStore.getState().setOfficeTheme('meadow');
+    // The floor's selector: getTheme(officeTheme), before the pack is registered.
+    const before = registry().getTheme(useStore.getState().officeTheme);
+    assert.equal(before.id, 'office');
+    await untilStore(useStore, () => useStore.getState().themeRevision === 1);
+    assert.equal(useStore.getState().themePackProblem, null);
+    const after = registry().getTheme(useStore.getState().officeTheme);
+    assert.equal(after.id, 'meadow');
+    assert.notEqual(after, before, 'a new theme object is what makes the floor effects rerun');
+  } finally {
+    stop();
+    await resetStore(useStore);
+  }
+}));
+
+test('the start-up wiring: a named pack that never loads becomes the theme pack problem', () => withFakeDom(async () => {
+  const useStore = store();
+  await resetStore(useStore);
+  const dir = tmp();
+  writeFixturePack(dir);
+  fs.rmSync(path.join(dir, 'meadow', 'manifest.json'));
+  const stop = recovery().watchOfficeThemePacks(apiFor(dir), fakeHost(), useStore);
+  try {
+    useStore.getState().setOfficeTheme('meadow');
+    await untilStore(useStore, () => useStore.getState().themePackProblem === 'meadow');
+    assert.equal(useStore.getState().themeRevision, 0, 'nothing registered, so nothing to rebuild');
+    assert.equal(registry().getTheme(useStore.getState().officeTheme).id, 'office');
+  } finally {
+    stop();
+    await resetStore(useStore);
+  }
+}));
+
+test('main.tsx calls the start-up wiring and no longer carries the watcher itself', () => {
+  const src = readRepo('src/renderer/src/main.tsx');
+  assert.match(src, /^import \{ watchOfficeThemePacks \} from '\.\/scene\/office\/themePackRecovery';/m);
+  assert.match(src, /^\s*watchOfficeThemePacks\(window\.cth, hiveHost, useStore\);/m);
+  assert.doesNotMatch(src, /watchForMissingPack|recoverThemePack/);
+});
+
+test('the floor and the desktop walkers list their theme object as an effect dependency', () => {
+  const floor = readRepo('src/renderer/src/scene/office/OfficeFloor.tsx');
+  assert.match(floor, /^\s*const themeConfig = useStore\(\(s\) => getTheme\(s\.officeTheme\)\);/m);
+  assert.match(floor, /^\s*\}, \[officeTheme, themeConfig, glGeneration, i18n\.language\]\);/m);
+  const walkers = readRepo('src/renderer/src/desktop/DesktopWalkers.tsx');
+  assert.match(walkers, /^\s*const themeConfig = useStore\(\(s\) => getTheme\(s\.officeTheme\)\);/m);
+  assert.match(walkers, /^\s*\}, \[officeTheme, themeConfig, scale\]\);/m);
+});
+
+test('the start-up wiring: a pack already named and missing when the watcher starts loads at once', () => withFakeDom(async () => {
+  const useStore = store();
+  await resetStore(useStore);
+  const dir = tmp();
+  writeFixturePack(dir);
+  useStore.getState().setOfficeTheme('meadow');
+  assert.equal(loader().packMissing('meadow'), true, 'meadow is named and not registered before the watcher starts');
+  // No store change after this point: only the watcher's first check can start the recovery.
+  const stop = recovery().watchOfficeThemePacks(apiFor(dir), fakeHost(), useStore);
+  try {
+    await untilStore(useStore, () => useStore.getState().themeRevision === 1);
+    assert.equal(useStore.getState().themePackProblem, null);
+    assert.equal(registry().getTheme(useStore.getState().officeTheme).id, 'meadow');
+  } finally {
+    stop();
+    await resetStore(useStore);
+  }
+}));

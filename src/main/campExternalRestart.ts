@@ -34,6 +34,14 @@ export function watchExternalRestart(path: string, pid: number, quit: (request: 
   return watcher;
 }
 
+/** Added to the longest lane bound for the candidate's checkout before a run and the verdict's save after it. */
+export const EXTERNAL_DRAIN_SLACK_MS = 5 * 60_000;
+
+/** How long tools/camp-restart waits before it kills Camp: longer than any lane lets a gate run. */
+export function externalRestartCapMs(bounds: { campSuiteJobBoundMs: number; gtSuiteJobBoundMs: number }): number {
+  return Math.max(bounds.campSuiteJobBoundMs, bounds.gtSuiteJobBoundMs) + EXTERNAL_DRAIN_SLACK_MS;
+}
+
 /** tools/camp-restart reads the drain row for its token and waits up to capMs before it kills Camp. */
 export async function drainForExternalRestart(deps: {
   token: string;
@@ -66,9 +74,12 @@ export async function drainForExternalRestart(deps: {
 /** Card 857: tools/camp-restart's quit. Holds the lane as 'external', drains the batch gate, then parks and quits.
  * When the quit throws, release frees the lane and clears allowQuit, externalRestartQuitting and hive.quitting
  * (teardownAndQuit sets it before campQuit), so a live Camp runs the lane and takes later restart requests. It also
- * disarms the quit watchdog this quit armed; one an earlier quit (a close, a signal) armed stays armed. */
+ * disarms the quit watchdog this quit armed; one an earlier quit (a close, a signal) armed stays armed.
+ * The quit flags stop spawns and the pool, so they go on only after the drain. A second request while it waits gets its own
+ * drain row, or tools/camp-restart would find none and kill Camp mid-gate. */
 export function createQuitForExternalRestart(deps: {
-  capMs: number;
+  readonly capMs: number;
+  now?: () => number;
   /** allowQuit or externalRestartQuitting: a quit is already under way. */
   quitting: () => boolean;
   setExternalRestartQuitting: (value: boolean) => void;
@@ -84,16 +95,25 @@ export function createQuitForExternalRestart(deps: {
   parkAndQuit: () => void;
   onError: (error: unknown) => void;
 }): (request: { token: string }) => Promise<void> {
+  const now = deps.now ?? Date.now;
+  let waitsUntilMs: number | null = null;
   return async (request) => {
+    if (waitsUntilMs !== null) {
+      deps.log({ kind: 'external-restart-drain', token: request.token, capMs: Math.max(0, waitsUntilMs - now()), joined: true });
+      return;
+    }
     if (deps.quitting()) return;
-    deps.setExternalRestartQuitting(true);
-    deps.setAllowQuit(true);
-    try { deps.cancelShutdown(); } catch (error) { deps.onError(error); }
+    const capMs = deps.capMs;
+    waitsUntilMs = now() + capMs;
     let armedByEarlierQuit = false;
     await drainForExternalRestart({
       token: request.token,
-      capMs: deps.capMs,
-      hold: deps.holdLane,
+      capMs,
+      // This hold is on before the restart or shutdown it replaces lets go of its own, so no gate starts between them.
+      hold: () => {
+        deps.holdLane();
+        try { deps.cancelShutdown(); } catch (error) { deps.onError(error); }
+      },
       release: () => {
         deps.releaseLane();
         deps.setExternalRestartQuitting(false);
@@ -104,6 +124,9 @@ export function createQuitForExternalRestart(deps: {
       drain: deps.drain,
       log: deps.log,
       quit: () => {
+        waitsUntilMs = null;
+        deps.setExternalRestartQuitting(true);
+        deps.setAllowQuit(true);
         armedByEarlierQuit = deps.watchdog.armed();
         deps.parkAndQuit();
       }

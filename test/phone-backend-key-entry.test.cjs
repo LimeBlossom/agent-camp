@@ -37,6 +37,7 @@ function phone(tasks, opts = {}) {
   const hive = fs.mkdtempSync(path.join(os.tmpdir(), 'md-phone-key-'));
   const stored = {};
   const routed = [];
+  const replies = [];
   const responses = [];
   const append = (name, obj) => fs.appendFileSync(path.join(hive, name), JSON.stringify(obj) + '\n');
   const writeTasks = () => fs.writeFileSync(path.join(hive, 'tasks.json'), JSON.stringify({ tasks }, null, 2));
@@ -54,6 +55,7 @@ function phone(tasks, opts = {}) {
     },
     sendToGod: (subject, body) => append('mail.jsonl', { to: 'boss', subject, body }),
     routeAnswer: (taskId, q, a) => { routed.push({ taskId, q, a }); append('log.jsonl', { event: 'human-answer', taskId, q, a }); },
+    logAskReply: (row) => { replies.push(row); append('log.jsonl', row); },
     enqueue: (agentId, text) => { append('notifications.jsonl', { agentId, text }); return true; },
     roots: () => [],
     ...(opts.noStore ? {} : {
@@ -73,7 +75,7 @@ function phone(tasks, opts = {}) {
     os.networkInterfaces = originalInterfaces;
   }
   return {
-    hive, stored, routed, responses,
+    hive, stored, routed, replies, responses,
     request(p, body, token = 'tok') {
       return new Promise((resolve, reject) => {
         const req = new EventEmitter();
@@ -205,12 +207,29 @@ test('a plain answer on a secret ask is refused on the phone and on the desktop,
   const r = await p.request('/api/answer', { taskId: 'pilot', q: Q, text: VALUE });
   assert.equal(r.body.ok, false);
   assert.equal(tasks[0].humanQA[0].a, undefined);
+  assert.deepEqual(p.replies, [], 'a key posted as a reply gets no log row, not even its length');
   for (const f of everyFile(p.hive)) assert.ok(!fs.readFileSync(f, 'utf8').includes(VALUE));
   const card = keyCard();
   const saved = await answerAsk(
     { patchTask: async () => { throw new Error('must not patch'); }, humanAnswer: async () => { throw new Error('must not mail'); } },
     card, card.humanQA[0], VALUE);
   assert.equal(saved, null);
+});
+
+test('a plain phone reply logs its attempt and outcome with the card id and length, never the text', async () => {
+  const plain = { ...keyCard(), humanQA: [{ q: 'Which color?', askedAt: '2026-12-01T00:00:00Z' }] };
+  const p = phone([plain]);
+  const text = 'The blue one, for the reasons I gave.';
+  const send = (q) => p.request('/api/answer', { taskId: 'pilot', q, text });
+  assert.equal((await send('An older question')).body.ok, false);
+  assert.equal((await send('Which color?')).body.ok, true);
+  assert.equal((await send('Which color?')).body.ok, true, 'a retry of a recorded reply is not refused');
+  assert.equal(p.routed.length, 1, 'and is not mailed twice');
+  assert.deepEqual(p.replies.map((r) => [r.stage, r.reason]), [
+    ['sent', undefined], ['failed', 'ask-closed'], ['sent', undefined], ['recorded', undefined], ['sent', undefined], ['recorded', undefined]
+  ]);
+  for (const r of p.replies) assert.deepEqual([r.kind, r.cardId, r.surface, r.length], ['ask-reply', 'pilot', 'phone', text.length]);
+  assert.ok(!JSON.stringify(p.replies).includes('blue'));
 });
 
 test('backend key store helper: shared by Settings and the phone, known slots only, empty refused', () => {

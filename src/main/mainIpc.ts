@@ -28,6 +28,8 @@ import { existsSync, cpSync, statSync, writeFileSync, readFileSync, readdirSync,
 import { realpath, stat as statAsync } from 'node:fs/promises';
 import { fileOpenRoute } from '../shared/fileOpenRoute';
 import { patchTaskFromUi } from './hivePatchTaskIpc';
+import { answerAskFromUi } from './answerAskIpc';
+import { askReplyFailureRow } from '../shared/askDrafts';
 import { randomBytes } from 'node:crypto';
 import { resolve, sep, join, isAbsolute, dirname } from 'node:path';
 import { homedir } from 'node:os';
@@ -75,7 +77,7 @@ import { clearContextTimers, crashTracker, liveWebContents, ptyForAgent, syncDor
 import { dispatchWebhookWork, heldTokenHashFor, heldTokens, lastWebhookUrl, notifyTriggerHistoryUpdated, persistHeldTokens, pruneHeldTokens, reconcileWebhookServer, startSlackServer, startWebhookServer, stopSlackServer, stopWebhookDoneObserver, stopWebhookServer, webhookEndpointUrls, webhookServer } from './mainSlack';
 import { jailRefusals } from './mainSpawn';
 import { closingTime, runtimeModelCatalog } from './mainStall';
-import { mergeOnlyOn, setMergeOnlyByLime, setRestartPending } from './mainPool';
+import { campRestarts, mergeOnlyOn, setMergeOnlyByLime, setRestartPending } from './mainPool';
 import { agentSessionLog, clearAgentPin, engineReadings, exclusionFor, limitHits, limitRosterAgents, limitWaits, liveSessions, modelSwitcher, previouslyExhausted, switchChoices } from './mainEngine';
 import { workerTokensUsed } from './mainSpawnRequests';
 import { agentSdkScheduler, gamingModeMonitor, opportunityDeps } from './mainBrokers';
@@ -643,12 +645,16 @@ export function installIpc(): void {
     if (sender === 'human') analytics.trackMessageSent('hive');
     return { ok: true, message: msg };
   });
-  ipcMain.handle('hive:humanAnswer', (_evt, taskId: unknown, q: unknown, a: unknown) => {
-    if (typeof taskId !== 'string' || typeof q !== 'string' || typeof a !== 'string' || !a.trim()) return { ok: false, error: 'invalid answer' };
-    if (!hive.enabled()) return { ok: false, error: 'hive disabled (no harnessHome)' };
-    const routed = hive.routeHumanAnswer(taskId, q, a.trim());
-    analytics.trackMessageSent('hive');
-    return { ok: true, ...routed };
+  ipcMain.handle('hive:answerAsk', async (_evt, taskId: unknown, q: unknown, text: unknown, askedAt: unknown) => {
+    const result = await answerAskFromUi(hive, taskId, q, text, askedAt);
+    if (result.ok) analytics.trackMessageSent('hive');
+    return result;
+  });
+  ipcMain.handle('hive:askReplyFailed', (_evt, report: unknown) => {
+    const row = askReplyFailureRow(report);
+    if (!row || !hive.enabled()) return { ok: false };
+    hive.appendLog({ ...row });
+    return { ok: true };
   });
   ipcMain.handle('hive:resultReply', (_evt, cardId: unknown, resultAt: unknown, reply: unknown) => {
     if (typeof cardId !== 'string' || typeof resultAt !== 'string' || typeof reply !== 'string' || !reply.trim()) return { ok: false, error: 'invalid reply' };
@@ -892,6 +898,7 @@ export function ensurePhoneServer(): void {
     resultReopen: (c, a, r) => (hive.enabled() ? hive.reopenResultCard(c, a, r) : { ok: false, error: 'hive disabled' }),
     sendToGod: (subject, body) => { if (hive.enabled()) hive.send({ to: 'god', act: 'inform', subject, body }, 'human'); },
     routeAnswer: (taskId, q, a) => { if (hive.enabled()) hive.routeHumanAnswer(taskId, q, a); },
+    logAskReply: (row) => { if (hive.enabled()) hive.appendLog({ ...row }); },
     enqueue: enqueueToPrimary,
     roots: () => {
       const c = readConfig();
@@ -926,7 +933,7 @@ export function ensurePhoneServer(): void {
     restartPending: () => restartPending.state(),
     setRestartPending: (on, kind) => on
       ? setRestartPending('lime', kind)
-      : (restartPending.cancel('lime') ? { ok: true } : { ok: false, error: 'No Camp restart or shutdown is pending.' }),
+      : (campRestarts.cancel('lime', 'the operator cancelled it') || restartPending.cancel('lime') ? { ok: true } : { ok: false, error: 'No Camp restart or shutdown is pending.' }),
     agentJobs: () => agentJobManager.sync(),
     jobKillNotice: (id) => agentJobManager.getNotice(id),
     clearAgentJobs: (id) => agentJobManager.clearJobs(id, { source: 'phone' }),
@@ -956,9 +963,14 @@ export function forCardOf(agentId: string): { id: string; sendBacks?: number; es
 export function cardDifficulty(agentId: string): Difficulty | undefined {
   return cardWalkFields(sessionCard(agentId)).difficulty;
 }
-/** The card the fresh start prompt will name first. */
+/** The card the fresh start prompt will name first: never one whose done waits in the outbox. */
 export function nextOpenCard(agentId: string): NudgeCard | undefined {
-  return openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[])[0];
+  return hive.offerCards(agentId, openCards(agentId, tasksOf(hive.tasks()) as NudgeCard[])).cards[0];
+}
+/** The claim the window sends with a dormant wake, read from the card poolWakeError will check. */
+export function poolClaimOf(agentId: string): string | undefined {
+  const next = nextOpenCard(agentId) as HiveTask | undefined;
+  return next?.assignment === 'pool' ? next.claimId : undefined;
 }
 /** The card this session is woken to work: the first one its start prompt names, so the model
  *  pick and the prompt read one card (card 2271). Undefined when only mail woke it. */

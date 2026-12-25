@@ -114,7 +114,8 @@ test('f2: main counts every spawn at its one door and both restart paths read th
   assert.match(door, /finally/);
   assert.equal(src.match(/await spawnAgentProcess\(/g)?.length, 1, 'spawnAgentProcess has one caller: the door');
   assert.match(body(src, 'function currentFloorWork('), /spawning: spawns\.active\(\)/);
-  assert.match(body(src, 'function restartCampNow(', '\n  });\n'), /spawns\.active\(\)/);
+  assert.match(body(src, 'const campSettling = '), /spawning: spawns\.active\(\)/);
+  assert.match(body(src, 'const campRestarts = ', '\n});\n'), /settling: campSettling/);
 });
 
 // ---- f4: precheck the whole restart -----------------------------------------
@@ -277,8 +278,9 @@ test('f7: restart_camp, the switch and the clone release share one at-rest check
   const src = indexSource();
   // The worker at-rest check lives in campWorkerBlockers, which restart_camp and the shutdown both call.
   assert.match(body(src, 'function campWorkerBlockers('), /agentAtRest\(/);
-  assert.match(body(src, 'function restartCampNow(', '\n  });\n'), /campWorkerBlockers\(/);
-  assert.doesNotMatch(body(src, 'function restartCampNow(', '\n  });\n'), /todoNudger\.isIdle\(/);
+  const restarts = body(src, 'const campRestarts = ', '\n});\n');
+  assert.match(restarts, /campWorkerBlockers\(/);
+  assert.doesNotMatch(restarts, /todoNudger\.isIdle\(/);
   assert.match(body(src, 'function currentFloorWork('), /agentAtRest\(/);
   assert.match(src, /hive\.setAgentAtRestSource\(\(id\) => agentAtRest\(id\)\)/);
 });

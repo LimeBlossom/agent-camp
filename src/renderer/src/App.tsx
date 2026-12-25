@@ -1,9 +1,10 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
 import { useStore, selectedAgent } from '@/store/store';
+import { settleSendsAtStart } from '@/store/answerDrafts';
 import { startMockLoop, stopMockLoop } from '@/store/mockEvents';
 import type { HarnessConfig } from '@/store/config';
 import { DEFAULT_ORG_TRIGGER } from '@shared/triggers';
-import { whenHiveAnswers } from '@shared/whenHiveAnswers';
+import { hiveAnswering, whenHiveAnswers } from '@shared/whenHiveAnswers';
 import { OfficeFloor } from '@/scene/office/OfficeFloor';
 import { useHive } from '@/hooks/useHive';
 import { useResolvedGodName } from '@/hooks/useResolvedGodName';
@@ -143,6 +144,13 @@ export function App() {
     return () => { cancelled = true; };
   }, []);
 
+  // Replies the last run sent and never saw confirmed: finish the recorded ones, hand the rest back as drafts.
+  useEffect(() => {
+    let cancelled = false;
+    void settleSendsAtStart(useStore.getState, window.cth, hiveHost, () => cancelled);
+    return () => { cancelled = true; };
+  }, []);
+
   // Free Flow entry point B — hold-Option (⌥) to talk. In-renderer push-to-talk
   // for whichever agent the user is viewing; gated on the flag, terminal-safe
   // (solo-hold threshold, aborts on any other key). See freeflow/holdOption.ts.
@@ -240,11 +248,26 @@ export function App() {
   useEffect(() => {
     if (!config?.onboardingComplete) return;
     let cancelled = false;
-    window.cth.listPtys().then((list) => {
-      if (cancelled) return;
-      useStore.getState().reconcileWithLivePtys(list.map((p) => p.id));
-    }).catch(() => { /* ignore — keep restored agents as-is */ });
-    return () => { cancelled = true; };
+    const reconcile = (hostReturned: boolean): void => {
+      const seen = new Set(useStore.getState().agents.map((a) => a.id));
+      window.cth.listPtys().then((list) => {
+        if (cancelled) return;
+        // The list says nothing about a worker added after it was asked for. When the host returns, the Boss and the
+        // assistant keep their cards too: their own respawn replaces them, and nothing else would list them.
+        const kept = useStore.getState().agents.filter((a) => !seen.has(a.id) || (hostReturned && (a.isGod || a.isAssistant)));
+        useStore.getState().reconcileWithLivePtys([...list.map((p) => p.id), ...kept.flatMap((a) => a.ptyId ?? [])]);
+      }).catch(() => { /* ignore: keep restored agents as-is */ });
+    };
+    reconcile(false);
+    // A hive host that died took every terminal with it. The wake loop only reaches workers on the restorable list,
+    // so compare again each time the host comes back.
+    let up = false;
+    const off = hiveHost.onStatus((s) => {
+      const answering = hiveAnswering(s.state);
+      if (answering && !up) reconcile(true);
+      up = answering;
+    });
+    return () => { cancelled = true; off(); };
   }, [config?.onboardingComplete]);
 
   // Re-apply the persisted focus-mode preference as the roster fills in.

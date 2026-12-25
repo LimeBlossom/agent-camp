@@ -4,6 +4,7 @@
  * so the harness can act on a verdict with no Boss turn.
  */
 
+import { OWED_QUESTION_SHAPE, type OwedQuestion, parseOwedQuestion } from './owedQuestion';
 import { CARD_HARMS, harmFieldsOf, harmShapeError, type CardHarmFields } from './campCardBar';
 import { coverageStepsOf, tokensError } from './closeFields';
 
@@ -40,6 +41,7 @@ export interface ReviewReport {
   tokens?: unknown;
   leftovers: ReviewLeftover[];
   needs_boss?: { reason: string };
+  owedQuestion?: OwedQuestion;
   reviewVerdicts?: Record<string, unknown>;
 }
 
@@ -97,7 +99,7 @@ export function reviewReportShape(reviewCardId: string, cardId: string, steps: r
     + `"coverage": [{"step": <number>, "evidence"}] (an accept needs one entry for each of ${cardId}'s steps: ${numbered}), `
     + '"tokens": {"net": "lower" | "same" | "higher", "adds", "removes", "payer", "reason"} (all five non-empty; write "none" where nothing applies), '
     + '"leftovers": [{"title", "scenario", "harm"?, "harmEvidence"?}] (only an out-of-scope defect in behaviour that ships, with the input or state and the wrong result it gives today; a missing test for working behaviour, a comment, docblock, import or naming point, a tidy, a "could/consider" idea or a race with no reproducing scenario is neither a leftover nor a send-back reason; on a PokeCamp card a leftover gets its own card only with "harm": ' + CARD_HARMS.map((h) => `"${h}"`).join(' | ') + ' and "harmEvidence", where it was seen, else it stays a note; [] if none), "reviewVerdicts": {"<sha>#<n>": ' + REPORT_VERDICT_FORMS.join(' | ') + '} (every merge-review finding listed; a bare "real" is refused), '
-    + 'optional "needs_boss": {"reason"} for a question only the Boss can answer}.';
+    + 'optional "needs_boss": {"reason"} for a question only the Boss can answer, optional "owedQuestion": {"question", "options"} when the work ends in a question for Lime (the card then stays open until Lime is asked)}.';
 }
 
 /** The reviewer's id, live first, else an archived one: whose merge-review verdicts a close counts. */
@@ -136,6 +138,7 @@ export function reviewReportError(r: unknown, opts: ReviewStepsOpts): string | u
       if (NO_LEFTOVER.test(l.title.trim())) return `review.leftovers lists "${l.title.trim()}" as a leftover; use [] for none`;
     }
   }
+  if (r.owedQuestion !== undefined && !parseOwedQuestion(r.owedQuestion)) return `review.${OWED_QUESTION_SHAPE}`;
   if (r.needs_boss !== undefined && !(isObj(r.needs_boss) && text(r.needs_boss.reason))) return 'review.needs_boss must be {"reason": "..."} with a reason';
   const tokens = tokensError(r.tokens);
   if (tokens) return `review.${tokens}`;

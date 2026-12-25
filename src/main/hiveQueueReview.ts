@@ -1,7 +1,7 @@
 // Review comes before the merge queue: a done is queued for the merge suite only once its commits are reviewed.
 // queueCampSuite takes a ClearedCampSuite, and only clearForQueue and clearForBossClose make one, so queueing
 // unreviewed work does not compile.
-import { raceDeadline } from './jobDeadline';
+import { raceRunDeadline } from './suiteLaneRuns';
 import { patchKeyOf, type QueuedCampSuite } from './harnessFfMerge';
 import type { HiveManager } from './hive';
 import type { HiveMessage } from './hiveTypes';
@@ -102,7 +102,7 @@ export function reviewBeforeQueue(this: HiveManager, plan: QueuedCampSuite, done
     this.send({ to: godId, act: 'inform', subject: `${name}: closed during merge review, findings not sent back`, body: `You closed ${name} while its merge review ran. The review found ${rev.blocking.length} blocking finding(s) on ${plan.branch} @ ${plan.candidate.slice(0, 8)}: ${rev.blocking.map((f) => f.text).join('; ')}. Your close stands and its merge goes ahead.` }, 'harness');
   };
   const run = this.runPreMergeReviewAndFinish(msg.from, godId, msg, initial, this.readLedger() ?? [], roster, false, undefined, review.abandoned, {}, { onEnding: () => endWaiter(review), onClean, onAbandoned });
-  void raceDeadline(run, this.campSuiteJobBoundMs, 'Merge review')
+  void raceRunDeadline(this, run, this.campSuiteJobBoundMs, 'Merge review')
     .catch((error) => {
       if (review.abandoned.value || this.root() !== root) return;
       review.abandoned.value = true;

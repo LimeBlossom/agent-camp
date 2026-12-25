@@ -8,7 +8,7 @@ import { hasOpenAsk } from '../shared/openAsk';
 import { declaresNetHigher } from './harnessFfMerge';
 import { cardAuthor, cardOwner } from '../shared/settleHandoff';
 import { planTaskMessage } from './taskPatch';
-import { cardNeedsVisualVerdict, hasValidVisualPass, noVisualVerdictInstruction } from './visualVerdict';
+import { cardNeedsVisualVerdict, noVisualVerdictInstruction } from './visualVerdict';
 import { isLeftoverMergeAsk, isMergeAskText, retireAsk } from './limeFailedAsk';
 import { isBacklogged } from '../shared/backlog';
 import { isCardBlocked } from './autoUnblockDependents';
@@ -24,9 +24,7 @@ function mergeAskMedia(hive: HiveManager, card: HiveTask, raw: Record<string, un
   let judgedImage: string | undefined;
   // Card 650: visual cards require a valid Snivy PASS at the current resolved branch head before asking Lime.
   if (cardNeedsVisualVerdict(raw, action)) {
-    const tip = hive.syncVisualVerdictHead(card, action);
-    const fresh = ((hive.ledgerBatch?.tasks ?? hive.readLedger() ?? []) as HiveTask[]).find((t) => !!t && t.id === card.id) ?? card;
-    const pass = hasValidVisualPass(fresh as unknown as Record<string, unknown>, tip);
+    const { tip, pass } = hive.visualPassAtHead(card, action);
     if (!pass.ok) return { refusal: { why: 'no-visual-verdict', note: noVisualVerdictInstruction(card.id, tip, pass.reason), reason: pass.reason } };
     judgedImage = pass.verdict.imagePath;
   }
@@ -42,7 +40,9 @@ function returnRefused(hive: HiveManager, cardId: string, note: string): boolean
   const ledger = (hive.ledgerBatch?.tasks ?? hive.readLedger() ?? []) as HiveTask[];
   const card = ledger.find((t) => !!t && t.id === cardId);
   if (!card) return false;
-  if (cardOwner(card)) return hive.cardMove(cardId, note, { bossTriage: undefined });
+  const author = cardAuthor(card as never);
+  if (author && hive.askForFreshDone(cardId, author, { subject: `Send your done again for ${cardId}`, body: note, note })) return true;
+  if (cardOwner(card)) return false;
   // Re-refused with the instruction already on the card: do not stack the same note again.
   const noted = JSON.stringify((card as { notes?: unknown }).notes ?? '').includes(JSON.stringify(note).slice(1, -1));
   if (noted) return hive.patchTask(cardId, { review: undefined, bossTriage: undefined });
@@ -128,7 +128,8 @@ export function routeBossHold(this: HiveManager, cardId: string, cause: BossHold
     const agents = this.registry().agents;
     const worker = approvalWorkerLine(card, cardOwner(card), (id) => agents[id]?.name ?? id);
     const body = approvalAskBody(card, { reason: o.reason, netHigher, action, images, videos, worker });
-    const plan = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now, body });
+    // Read again: a visual PASS carried above wrote its own note on the card.
+    const plan = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: (this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[], now, body });
     if (!plan.ok || plan.kind !== 'patch') return false;
     if (!this.patchTask(cardId, { ...(plan.patch as Partial<Omit<HiveTask, 'id'>>), review: undefined, bossTriage: undefined, ...(netHigher ? { approvalRequired: true } : {}) })) return false;
     this.appendLog({ kind: 'boss-hold-routed', id: cardId, cause, ...(action ? { head: action.head } : { yesNo: true }) });
@@ -144,11 +145,11 @@ export function routeBossHold(this: HiveManager, cardId: string, cause: BossHold
   }
   const branch = typeof (o.source?.branch ?? (card as unknown as { reviewPassed?: { branch?: string } }).reviewPassed?.branch) === 'string' ? String(o.source?.branch ?? (card as unknown as { reviewPassed?: { branch?: string } }).reviewPassed?.branch) : undefined;
   const instruction = rebaseInstruction(cardId, o.reason, branch);
-  if (cardOwner(card)) {
-    if (!this.cardMove(cardId, instruction, { bossTriage: undefined })) return false;
-  } else {
+  const author = cardAuthor(card as never);
+  const asked = !!author && this.askForFreshDone(cardId, author, { subject: `Rebase and send your done again for ${cardId}`, body: instruction, note: instruction });
+  if (!asked && cardOwner(card)) return false;
+  if (!asked) {
     // A pool card with no owner goes back to the pool with the instruction in its notes.
-    const author = cardAuthor(card as never);
     // Card 887: planTaskMessage refuses todo with reviewPassed, so an ownerless pool card requeues whole.
     if (card.assignment === 'pool' && this.requeuePoolCard(cardId, instruction, { bossTriage: undefined, verifying: undefined, ...(author && !card.preferredAssignee ? { preferredAssignee: author } : {}) })) { this.appendLog({ kind: 'boss-hold-routed', id: cardId, cause }); return true; }
     const plan = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now, body: { id: cardId, status: 'todo', notesAppend: instruction } });

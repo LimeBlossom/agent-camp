@@ -26,4 +26,9 @@ if (q.get('dark')) document.documentElement.dataset.cthTheme = 'dark';
 if (q.get('lang')) { void i18n.changeLanguage(q.get('lang')!); document.documentElement.dir = q.get('lang') === 'ar' ? 'rtl' : 'ltr'; }
 createRoot(document.getElementById('root')!).render(<div style={{ width: '100vw', height: '100vh', display: 'flex', flexDirection: 'column', background: 'var(--cth-cream-50)' }}><OpportunitiesTab /></div>);
 const open = q.get('open');
-if (open) setTimeout(() => [...document.querySelectorAll('button')].find((b) => b.textContent?.includes(open))?.click(), 1000);
+const press = (match: (b: HTMLButtonElement) => boolean) => () => [...document.querySelectorAll('button')].find(match)?.click();
+if (open) setTimeout(press((b) => !!b.textContent?.includes(open)), 1000);
+// &edit=<step or entry>: the step's pencil, or the entry's Edit link. &submit=1: the proof box.
+const editStep = q.get('edit');
+if (editStep) setTimeout(press((b) => (editStep === 'entry' ? b.textContent === 'Edit' : !!b.getAttribute('aria-label')?.includes(editStep))), 1500);
+if (q.get('submit')) setTimeout(press((b) => b.textContent === 'Mark submitted'), 1500);

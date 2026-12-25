@@ -97,10 +97,15 @@ export interface TodoNudgeFacts {
   eligible: boolean;
   /** Any unread inbox file. A close goes ahead regardless: the fresh start lists it. */
   hasMail: boolean;
-  /** openCards(agentId, ledger). */
+  /** openCards(agentId, ledger), less `heldCards`. */
   cards: NudgeCard[];
+  /** Open cards whose done still waits in the outbox (hive.offerCards): never nudged, started or closed for,
+   *  and one in doing still keeps its session. */
+  heldCards?: NudgeCard[];
   /** May be closed and woken fresh: not keep-running, not a spawn-request worker. */
   canClose?: boolean;
+  /** The session's card left the agent and the next one starts in another folder (hive.sessionStranded). */
+  stranded?: boolean;
   /** Opted-in resident worker: stays on one PTY across idle and card boundaries. */
   resident?: boolean;
   /** Assigned blocked/done cards, including their durable handoff. */
@@ -174,6 +179,10 @@ export const WAITING_CARD_LINE = 'If a card cannot move until something outside 
 /** Card 2401: a refusal the worker cannot get past goes to the Boss instead of waiting for the next nudge. */
 export const HARNESS_REFUSED_LINE = 'If the harness refuses something your instructions told you to do, or you cannot move a card and nothing you do will change that, message boss with what you tried and the refusal instead of waiting for the next nudge.';
 
+/** Process claim (test/process-claims.test.cjs): one card per session. Prompts and docs interpolate it. */
+export const NEXT_CARD_CLAIM = 'Once you finish or park a card, end your turn: each card starts in its own fresh session, and the harness restarts you on the next one.';
+export const CARD_START_CLAIM = 'Setting that next card to "doing" yourself is refused.';
+
 /** The refusal of a card start that needs a fresh session. A doing card the worker keeps would stop that restart for good, so it is named. */
 export function cardStartRefusal(cardId: string, doing: readonly string[]): string {
   const hold = doing.length
@@ -192,7 +201,7 @@ const clip = (s: string | undefined, n: number): string => {
 export function todoNudgeText(
   cards: readonly NudgeCard[],
   outboxDir: string,
-  opts?: { resident?: boolean; workdir?: string; branch?: string; lostSend?: string }
+  opts?: { resident?: boolean; workdir?: string; branch?: string; branchNote?: string; lostSend?: string }
 ): string {
   const list = cards.slice(0, MAX_LISTED).map((c) => `- \`${c.id}\` (${c.status}): ${clip(c.title, 120)}`);
   if (cards.length > MAX_LISTED) list.push(`- and ${cards.length - MAX_LISTED} more in your my-tasks.md.`);
@@ -201,16 +210,17 @@ export function todoNudgeText(
     : [];
   const sessionLine = opts?.resident
     ? 'This resident session stays warm across cards and compacts in place when needed.'
-    : 'Once you finish or park a card, end your turn: each card starts in its own fresh session, and the harness restarts you on the next one.';
+    : NEXT_CARD_CLAIM;
   return [
     ...(opts?.lostSend ? [opts.lostSend] : []),
     'NEXT CARD: your turn ended, and these cards are still assigned to you (in order):',
     ...list,
     ...workspaceLine,
+    ...(opts?.branchNote ? [opts.branchNote] : []),
     'Start the first one now (continue it if it is "doing"); set a card to "doing" when you start it.',
     WAITING_CARD_LINE,
     HARNESS_REFUSED_LINE,
-    'If a card is finished, call finish_card (do not set status "blocked"; the harness runs merge review, then merges it); only the Boss sets "done".',
+    'If a card is finished, call finish_card (do not set status "blocked"; the harness runs merge review, then merges it).',
     sessionLine,
     taskPatchHowTo(),
   ].join('\n');
@@ -220,7 +230,7 @@ export async function deliverResidentTodoNudge(deps: {
   agentId: string;
   cards: readonly NudgeCard[];
   outboxDir: string;
-  prepareCard: () => Promise<{ ok: boolean; cwd?: string; branch?: string; error?: string }>;
+  prepareCard: () => Promise<{ ok: boolean; cwd?: string; branch?: string; branchNote?: string; error?: string }>;
   isAliveAndIdle: () => boolean;
   jailAllowsCwd?: (cwd: string) => boolean;
   remountRestart?: (cwd: string) => Promise<void> | void;
@@ -237,6 +247,7 @@ export async function deliverResidentTodoNudge(deps: {
     resident: true,
     workdir: prep.cwd,
     branch: prep.branch,
+    ...(prep.branchNote ? { branchNote: prep.branchNote } : {}),
     ...(deps.lostSend ? { lostSend: deps.lostSend } : {})
   });
   return deps.sendNudge(text);
@@ -253,6 +264,9 @@ export const TODO_NUDGE_DELAY_MS = 4000;
 export const QUIET_START_IDLE_MS = 30_000;
 /** A worker whose only open cards wait on Lime counts as idle for the pool after this long without activity, even when its last hook was a needs-human Notification and no Stop followed (card 2173). */
 export const LIME_WAIT_IDLE_MS = 2 * 60_000;
+
+/** Every open card, for the guards that keep a session: a held one in doing is still under way. */
+export const withHeld = (f: TodoNudgeFacts): NudgeCard[] => [...f.cards, ...(f.heldCards ?? [])];
 
 const realScheduler: NudgeScheduler = {
   set: (fn, ms) => setTimeout(fn, ms),
@@ -540,7 +554,7 @@ export class TodoNudger {
 
   /** Re-read the handoff at proposal and acceptance; active work always wins. */
   finished(agentId: string, f = this.deps.facts(agentId)): boolean {
-    if (!f.eligible || f.cards.some((c) => c.status === 'doing')
+    if (!f.eligible || withHeld(f).some((c) => c.status === 'doing')
       || !this.doneReported.has(agentId) || !f.memoryUpdated) return false;
     const worked = this.worked.get(agentId);
     return !!f.finishedCards?.some((c) => c.status === 'done'
@@ -600,15 +614,18 @@ export class TodoNudger {
 
   /** The agent's next card needs a fresh session (card 2478: one card per session). Once the
    *  session's card left doing, or never was its to start (gone from the open set), any open
-   *  card is new, the session's own returning card included. Never while its card is doing. */
+   *  card is new, the session's own returning card included. Never while its card is doing.
+   *  A stranded session's next card is new even when it was already doing. */
   startingNew(agentId: string, given = this.deps.facts(agentId)): boolean {
     const f = this.visible(given);
     if (!f.eligible) return false;
+    // Even a card already in doing cannot be finished from another card's folder.
+    if (f.stranded && f.canClose) return true;
     const worked = this.worked.get(agentId);
     // A session never begun treats every doing card as its own.
-    if (!worked) return f.cards.some((c) => c.status === 'todo') && !f.cards.some((c) => c.status === 'doing');
+    if (!worked) return f.cards.some((c) => c.status === 'todo') && !withHeld(f).some((c) => c.status === 'doing');
     // Its own card, or one already doing when it began, may be under work here: never close mid-card.
-    if (f.cards.some((c) => this.ownDoing(agentId, c) || (c.status === 'doing' && !!this.begunDoing.get(agentId)?.has(String(c.id))))) return false;
+    if (withHeld(f).some((c) => this.ownDoing(agentId, c) || (c.status === 'doing' && !!this.begunDoing.get(agentId)?.has(String(c.id))))) return false;
     return f.cards.length > 0 && !this.ownPending(agentId, f.cards);
   }
 
@@ -689,12 +706,14 @@ export class TodoNudger {
       this.nudgedSeq.delete(agentId);
       this.nudgedAt.delete(agentId);
       this.nudgedWorkAt.delete(agentId);
+      // A refused done sends no turn event of its own here, so look again.
+      if (f.heldCards?.length) this.scheduleNudgeRetry(agentId);
       return;
     }
     if (this.nudging.has(agentId)) return;
     // Card 2478: no NEXT CARD into a session working its own card, and a nudge names only the card the gate allows.
     const cards = closeAllowed ? this.nudgeCards(agentId, f.cards) : f.cards;
-    if (closeAllowed && (!cards.length || f.cards.some((c) => this.ownDoing(agentId, c)))) return;
+    if (closeAllowed && (!cards.length || withHeld(f).some((c) => this.ownDoing(agentId, c)))) return;
     const key = f.lostSend ? `${cardSetKey(cards)}|lost-send` : cardSetKey(cards);
     if (this.nudgedKey.get(agentId) !== key) {
       const res = this.deps.nudge(agentId, cards);

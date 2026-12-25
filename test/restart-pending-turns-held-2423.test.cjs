@@ -87,8 +87,8 @@ test('main reads the pending state for a wake only through turnsHeld()', () => {
   const src = indexSource();
   assert.match(body(src, 'function turnsHeld('), /newTurnHeld\(restartPending\.state\(\)\)/);
   assert.deepEqual(src.match(/restartPending\.isOn\(\)/g) ?? [], [], 'no wake path asks the switch past the shared check');
-  // The parking pass (restart-pending-parked) runs on the same check the wake paths ask.
-  assert.match(body(src, 'function checkRestartPending('), /if \(!turnsHeld\(\) \|\| restartPendingTimer\) return;/);
+  // Card 914: it runs whenever a switch is set, so a shutdown still in its gate phase notices the gate end.
+  assert.match(body(src, 'function checkRestartPending('), /if \(!restartPending\.state\(\) \|\| restartPendingTimer\) return;/);
 });
 
 

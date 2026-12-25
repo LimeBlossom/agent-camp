@@ -140,7 +140,7 @@ test('Camp wires the shutdown for the desktop and phone switch: the idle fire qu
   assert.match(shutdown, /teardownAndQuit\('close'\)/, 'shutdown quits at the end of wrap-up');
   assert.match(shutdown, /appendLog\(\{ kind: 'camp-shutdown'/, 'shutdown is logged');
   assert.match(src, /hive:setRestartPending', \(_evt, on: unknown, kind: unknown\)/, 'the desktop IPC takes a kind');
-  assert.match(src, /turnsHeld\(\) && !restartPending\.state\(\)\?\.firedAt/);
+  assert.match(src, /state && !state\.firedAt\) restartPendingTimer = setTimeout/, 'the idle check repeats until the shutdown fires');
 });
 
 test('the desktop button and phone control reach the same switch', () => {

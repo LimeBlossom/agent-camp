@@ -9,6 +9,9 @@ import { symptomCloseError, type FixCloseError } from './symptomCheck';
 import { spawnSync } from 'node:child_process';
 import { Raw, TaskMessageInput, BranchHeadRead, isRaw, text } from './taskPatchShared';
 
+/** Process claim (test/process-claims-review.test.cjs): what reviewVerdictsCloseError refuses. */
+export const UNJUDGED_CLAIM = 'Merge-review verdicts are the reviewer\'s to set; a close over unjudged findings is refused';
+
 /** Why a close leaves merge-review findings unjudged or a real one neither fixed nor out of scope on a follow-up card, or undefined. */
 export function reviewVerdictsCloseError(card: Raw, b: Raw, cards: readonly Raw[], findingIds: readonly string[], reviewerId?: string | readonly string[]): string | undefined {
   if (b.merge === false || card.merge === false) return undefined;
@@ -26,6 +29,10 @@ export function reviewVerdictsCloseError(card: Raw, b: Raw, cards: readonly Raw[
  *  assigned or (re)opened now would only start work the floor is shutting down on. */
 export const CLOSING_REFUSAL = 'wrap-up is in progress, so cards cannot be assigned or moved to todo/doing until it ends; park with notes, result or done instead';
 
+/** Process claims (test/process-claims.test.cjs). Prompts and docs interpolate them. */
+export const CLOSE_CLAIM = 'Only review closes a card (the reviewer\'s accept, Lime\'s approval or the Boss).';
+export const UNCOVERED_CLAIM = 'the harness refuses done on a card whose uncovered steps lack typed `coverage` (unless `merge: false`)';
+export const NET_HIGHER_CLAIM = 'a higher net needs Lime\'s approval on the card';
 /** Lime's rule: a worker never sets done itself; Camp closes a card once the reviewer has passed and merged it with complete paperwork. */
 export const DONE_REFUSAL = 'a worker cannot set a card to done; send a done message (sha, tests, evidence, tokens, coverage) and write your brief, and Camp closes the card after review and merge';
 
@@ -203,6 +210,8 @@ export interface AutoCloseCtx {
   reviewerId?: string | readonly string[];
   exists: (path: string) => boolean;
   branchFiles: (worktree: string, branch: string, head: string, mergedShas?: string[]) => string[];
+  /** A check with nothing to merge: the visual-judgment kind alone does not hold its close. */
+  verdictOnly?: boolean;
 }
 /** Whether Camp may close a merged card from the worker's own paperwork, and if not, whose move it is: the worker
  *  (a field is missing or wrong) or Lime (an approval or an open ask is pending). */
@@ -211,7 +220,7 @@ export type AutoCloseVerdict = { close: true } | { close: false; who: 'worker' |
 export function autoCloseVerdict(card: Raw, cards: Raw[], ctx: AutoCloseCtx): AutoCloseVerdict {
   const id = String(card.id);
   const lime = (reason: string): AutoCloseVerdict => ({ close: false, who: 'lime', reason });
-  if (card.approvalRequired === true || card.kind === 'visual-judgment' || hasOpenAsk(card as never)) return lime('the card needs Lime\'s approval or has an open ask');
+  if (card.approvalRequired === true || (card.kind === 'visual-judgment' && !ctx.verdictOnly) || hasOpenAsk(card as never)) return lime('the card needs Lime\'s approval or has an open ask');
   if (tokensNetHigher(card.tokens) && !tokensHasApproval(card.tokens) && !netHigherApproved(card)) return lime('tokens.net is higher, so it needs Lime\'s approval');
   const worker = (reason: string): AutoCloseVerdict => ({ close: false, who: 'worker', reason });
   const boss = (reason: string): AutoCloseVerdict => ({ close: false, who: 'boss', reason });

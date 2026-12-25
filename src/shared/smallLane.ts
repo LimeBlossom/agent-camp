@@ -2,7 +2,7 @@
  * The small lane (card 2195): a card with lane "small" holds one objective with no design
  * choice. It has no tests step and runs in one session. Card 2478: it is claimed alone, like
  * every card, and gets its own fresh session; nothing holds it back for a batch. Card 2237: it
- * closes at its merge when git shows its commit red on base and the harness prices the diff lower or same.
+ * closes at its merge when the harness prices the diff lower or same and, with a tests step, git shows a commit red on base.
  */
 
 export const SMALL_LANE = 'small';

@@ -10,6 +10,7 @@
 
 import { readdirSync, readFileSync } from 'node:fs';
 import { basename } from 'node:path';
+import { readProcBytes, settle } from './procEnviron';
 import type { AgentJob, AgentJobClearResult, AgentJobKillNotice } from '../shared/agentJobsView';
 
 export interface ProcStatFull {
@@ -247,6 +248,45 @@ const isDetachedDaemon = (c: ProcEntry, parent: ProcEntry): boolean =>
 
 type ChildIndex = ReadonlyMap<number, readonly ProcEntry[]>;
 
+/**
+ * What a job is called and how long it may run, from its root's argv and its command's.
+ * A process mid-execve reads an empty command line, or still its parent shell's, so a
+ * tracked job is described again on later polls (see `redescribeJob`).
+ */
+function describeJob(rootArgv: readonly string[], repArgv: readonly string[]): {
+  label: string;
+  command: string;
+  timeoutMs: number | null;
+} {
+  const label = formatJobLabel(repArgv);
+  return {
+    label,
+    command: repArgv.length > 0 ? repArgv.join(' ') : label,
+    timeoutMs: parseJobTimeoutMs(rootArgv) ?? parseJobTimeoutMs(repArgv)
+  };
+}
+
+/**
+ * Refresh a tracked job's description from its own processes (same pid and start time),
+ * never from another member. An empty command line reads nothing, and a process that is
+ * gone leaves what was captured from it. An orphaned job gets no other refresh.
+ */
+function redescribeJob(job: TrackedAgentJob, byPid: ReadonlyMap<number, ProcEntry>): void {
+  const ownArgv = (pid: number, ticks: number): readonly string[] => {
+    const p = byPid.get(pid);
+    return p && p.starttimeTicks === ticks ? p.argv : [];
+  };
+  const rootArgv = ownArgv(job.rootPid, job.rootStarttimeTicks);
+  const repArgv = ownArgv(job.repPid, job.repStarttimeTicks);
+  const now = describeJob(rootArgv, repArgv);
+  if (repArgv.length > 0) {
+    job.label = now.label || job.label;
+    job.command = now.command || job.command;
+  }
+  // Only a live root can say there is no deadline; its command's argv may still name one.
+  if (rootArgv.length > 0 && (now.timeoutMs !== null || repArgv.length > 0)) job.timeoutMs = now.timeoutMs;
+}
+
 /** Follow a Claude Code snapshot-bash wrapper down to the real command it spawned. */
 function unwrapSnapshotShell(p: ProcEntry, children: ChildIndex): ProcEntry {
   let cur = p;
@@ -336,9 +376,6 @@ export function findAgentJobTrees(
       if (isDetachedDaemon(c, p)) continue;
       if (c.pgid !== root.pgid || isSnapshotShell(c)) {
         const rep = unwrapSnapshotShell(c, children);
-        const label = formatJobLabel(rep.argv);
-        const command = rep.argv.length > 0 ? rep.argv.join(' ') : label;
-        const timeoutMs = parseJobTimeoutMs(c.argv) ?? (rep !== c ? parseJobTimeoutMs(rep.argv) : null);
         trees.push({
           rootPid: c.pid,
           rootStarttimeTicks: c.starttimeTicks,
@@ -346,10 +383,8 @@ export function findAgentJobTrees(
           sessionPgid: root.pgid,
           repPid: rep.pid,
           repStarttimeTicks: rep.starttimeTicks,
-          label,
-          command,
+          ...describeJob(c.argv, rep.argv),
           startedAt: procStartedAt(rep, nowMs, uptimeSec, clkTck),
-          timeoutMs,
           stopped: isStoppedState(rep.state),
           members: collectSubtree(c, children)
         });
@@ -434,14 +469,13 @@ export function parseEnvironValue(raw: Buffer | string, key: string): string | n
   return null;
 }
 
-/** The agent id a process inherited from its agent's PTY (Linux only; null when absent or unreadable). */
-export function readProcAgentMarker(pid: number): string | null {
+/** The agent id a process inherited from its agent's PTY (Linux only; null when absent or unreadable, undefined while
+ *  it cannot be told: see procEnviron). */
+export function readProcAgentMarker(pid: number): string | null | undefined {
   if (process.platform !== 'linux') return null;
-  try {
-    return parseEnvironValue(readFileSync(`/proc/${pid}/environ`), AGENT_ENV_MARKER);
-  } catch {
-    return null;
-  }
+  const environ = readProcBytes(pid);
+  if (environ === 'unsettled') return undefined;
+  return environ === 'gone' ? null : parseEnvironValue(environ, AGENT_ENV_MARKER);
 }
 
 /** List live background jobs under `rootPid`, optionally reusing a shared `/proc` snapshot. */
@@ -508,8 +542,8 @@ export interface AgentJobManagerDeps {
   noteCard?: (cardId: string, note: string) => void;
   /** Notifies desktop/phone listeners when the runaway guard kills a job. */
   onKillNotice?: (notice: AgentJobKillNotice) => void;
-  /** The agent id a process carries in its environment (defaults to reading `/proc/<pid>/environ`). */
-  agentOf?: (pid: number) => string | null;
+  /** The agent id a process carries in its environment (defaults to reading `/proc/<pid>/environ`); undefined: ask again. */
+  agentOf?: (pid: number) => string | null | undefined;
 }
 
 interface TrackedAgentJob {
@@ -675,6 +709,7 @@ export function createAgentJobManager(deps: AgentJobManagerDeps): AgentJobManage
       }
     }
 
+    redescribeJob(job, byPid);
     return [...verified.values()];
   }
 
@@ -708,6 +743,9 @@ export function createAgentJobManager(deps: AgentJobManagerDeps): AgentJobManage
           if (t.timeoutMs !== null) existing.timeoutMs = t.timeoutMs;
           if (!existing.cardId) existing.cardId = deps.cardForAgent?.(agentId) ?? null;
           existing.pgid = t.pgid;
+          // A snapshot shell's command appears after the shell itself was first seen.
+          existing.repPid = t.repPid;
+          existing.repStarttimeTicks = t.repStarttimeTicks;
           existing.sessionPgid = t.sessionPgid;
           existing.state = 'running';
           existing.sessionEndedAt = null;
@@ -800,15 +838,17 @@ export function createAgentJobManager(deps: AgentJobManagerDeps): AgentJobManage
     }
 
     const candidates = new Map<number, string>();
-    for (const p of byPid.values()) {
-      if (campTree.has(p.pid) || owned.get(p.pid) === p.starttimeTicks) continue;
-      if (forbidden.pids.has(p.pid) || forbidden.pgids.has(p.pgid)) continue;
+    const unowned = [...byPid.values()].filter((p) => !campTree.has(p.pid) && owned.get(p.pid) !== p.starttimeTicks
+      && !forbidden.pids.has(p.pid) && !forbidden.pgids.has(p.pgid));
+    // One still unread at the pass limit is left out of this scan only; the next one asks again.
+    settle(unowned, (p) => {
       const agentId = readAgentMarker(p.pid);
-      if (!agentId || (onlyAgent !== null && agentId !== onlyAgent)) continue;
+      if (agentId === undefined) return false;
+      if (!agentId || (onlyAgent !== null && agentId !== onlyAgent)) return true;
       const session = sessionRoots.get(agentId);
-      if (session && (p.pid === session.rootPid || p.pgid === session.pgid)) continue;
-      candidates.set(p.pid, agentId);
-    }
+      if (!session || (p.pid !== session.rootPid && p.pgid !== session.pgid)) candidates.set(p.pid, agentId);
+      return true;
+    });
 
     for (const [pid, agentId] of candidates) {
       const p = byPid.get(pid)!;
@@ -835,10 +875,8 @@ export function createAgentJobManager(deps: AgentJobManagerDeps): AgentJobManage
         sessionPgid: sessionRoots.get(agentId)?.pgid ?? 0,
         repPid: rep.pid,
         repStarttimeTicks: rep.starttimeTicks,
-        label: formatJobLabel(rep.argv),
-        command: rep.argv.length > 0 ? rep.argv.join(' ') : formatJobLabel(rep.argv),
+        ...describeJob(p.argv, rep.argv),
         startedAt: procStartedAt(rep, nowMs, snap.uptimeSec ?? undefined, DEFAULT_CLK_TCK),
-        timeoutMs: parseJobTimeoutMs(p.argv) ?? (rep !== p ? parseJobTimeoutMs(rep.argv) : null),
         cardId: deps.cardForAgent?.(agentId) ?? null,
         knownMembers: members,
         state: live ? 'running' : 'orphaned',

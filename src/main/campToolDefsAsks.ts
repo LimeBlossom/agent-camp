@@ -17,7 +17,7 @@ export const ASK_LIME_TOOL: McpToolDefinition = {
       images: { type: 'array', items: { type: 'string' }, description: 'Image file paths to copy and embed' },
       videos: { type: 'array', items: { type: 'string' }, description: 'Video file paths to copy and embed as backticked paths' },
       on_approve: ON_APPROVE_SCHEMA,
-      approve_answers: { type: 'array', items: { type: 'string' }, description: 'With on_approve or tokens and answers (option labels): the labels that approve, so picking one approves the merge or the net-higher cost like a bare "good"' },
+      approve_answers: { type: 'array', items: { type: 'string' }, description: 'Option labels that approve, as a bare "good" would (on_approve, tokens or image asks). Required ([] if none) on an image/video ask with a merge' },
       tokens: { type: 'object', description: 'Decision on a PokeCamp card: the typed Token cost the merge or the answer is judged on (' + TOKENS_SHAPE + ')' },
       secret: { type: 'string', description: 'Decision only, instead of answers: "apikey:<backend>" shows Lime a masked key field that saves to Backend keys' }
     },

@@ -7,6 +7,7 @@ import { defaultTierFor, higherTier, stepUp, tierOfEntry, TIERS, type ModelTiers
 import type { AgentModelEntry } from '../shared/modelEntry';
 import { visualVerdictOf } from './visualVerdict';
 import type { HiveTask } from './hiveTypes';
+import { lastMergedHead } from './sentBackWork';
 import type { HiveManager } from './hive';
 
 type Ask = NonNullable<HiveTask['humanQA']>[number];
@@ -97,7 +98,7 @@ export function failMergeAsk(hive: HiveManager, task: HiveTask, q: string, a: st
   const kind = classifyAskAnswer(e, a);
   if (kind !== 'change' && !(kind === 'ambiguous' && isPlainRejection(a)) && !(kind !== 'approve' && JUNK.test(a))) return undefined;
   const now = new Date().toISOString();
-  const head = action?.head ?? hive.cardWorkHead(task);
+  const head = action?.head ?? hive.cardWorkHead(task) ?? lastMergedHead(task);
   const escalation = limeEscalation(hive, task, a, now);
   const patch: Partial<HiveTask> = {
     ...(head ? { sentBackHead: { head, at: now, by: 'lime', ...(isEvidenceOnly(a) ? { evidenceOnly: true as const } : {}) } } : {}),

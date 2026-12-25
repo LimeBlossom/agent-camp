@@ -2,7 +2,6 @@
 
 require('../test-support/fixture-identity.cjs');
 
-const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -12,6 +11,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { hungTestSource } = require('../test-support/parked-fixtures.cjs');
 const {
+  test,
   rejectPush,
   stageCampSuite,
   classifyApproveAnswer,

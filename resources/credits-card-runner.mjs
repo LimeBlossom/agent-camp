@@ -81,10 +81,10 @@ const env = {
 const tools = mode === 'edit' ? EDIT_TOOLS : READONLY_TOOLS;
 const disallowedTools = mode === 'edit' ? EDIT_DISALLOWED : READONLY_DISALLOWED;
 const systemPrompt = mode === 'edit'
-  ? `You are executing Poke Camp card "${cardId}" in edit mode on promotional API credits. ` +
+  ? `You are executing Camp card "${cardId}" in edit mode on promotional API credits. ` +
     'Work only inside the given working directory. Never run git push, never auto-close the card to done, ' +
     'and never print API keys or secrets. End with a concise handoff summary of changes, verification, and any open questions for Boss review.'
-  : `You are analyzing Poke Camp card "${cardId}" in readonly mode on promotional API credits. ` +
+  : `You are analyzing Camp card "${cardId}" in readonly mode on promotional API credits. ` +
     'You can only read files (Read, Grep, Glob). Never modify files, never run git push, never auto-close the card to done, ' +
     'and never print API keys or secrets. End with a concise structured summary of findings and recommendations for Boss review.';
 

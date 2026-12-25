@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { campTempDir } from './campTempDir';
 import { cleanGitEnv, suiteNode } from './suiteNode';
+import { removeWorktreeGuarded } from './worktreeGuard';
 
 /** What the base run of a branch's new or changed tests showed. */
 export interface RedOnBaseResult {
@@ -148,7 +149,7 @@ async function runDetached(worktree: string, at: string, files: string[], kind: 
     if (unrunnable(run)) return null;
     return { red: run.error !== null, output: `${run.stdout}${run.stderr}`.slice(-OUTPUT_TAIL_CHARS), ...(oldRed === undefined ? {} : { oldRed }) };
   } finally {
-    await git(worktree, ['worktree', 'remove', '--force', wt]);
+    await removeWorktreeGuarded(wt, { reason: 'red-on-base scratch tree', force: 1 }, (a) => git(worktree, a)).out;
     try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* temp dir cleanup is best effort */ }
   }
 }
