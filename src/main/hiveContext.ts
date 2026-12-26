@@ -1,6 +1,6 @@
 // HiveManager: worker context, roster, fleet snapshot and migrations.
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
-import { CardContextError, type CloneRefusal, type LiveHolder, type BranchRequest, type PriorAssignee, branchContains, branchHeldWaitEnds, cardBranch, cardCloneRequest, cardText, cardRows, cloneFolder, dirtyHash, ensureCardClone, gitRun, holderExemption, realRequest, movedTestsReady, otherBranchesLine, otherCardBranches, queuedRunsFor, realLoose, rescuedCardId } from './cardClone';
+import { CardContextError, type CloneRefusal, type DiscardedFiles, type LiveHolder, type BranchRequest, type PriorAssignee, branchContains, branchHeldWaitEnds, cardBranch, cardCloneRequest, cardText, cardRows, cloneFolder, dirtyHash, ensureCardClone, gitRun, holderExemption, realRequest, movedTestsReady, otherBranchesLine, otherCardBranches, queuedRunsFor, realLoose, rescuedCardId } from './cardClone';
 import { unmergedBranches } from './branchTakeover';
 import { type CardResult, RESULT_LABELS, type ResultLabel, isCardResult, isResultLabel } from '../shared/resultsFeed';
 import { HIVE_SCRATCH_NAME } from './strayFiles';
@@ -686,7 +686,7 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
       // A failed park or discard asks its own question; writing a question drops any answer to an earlier one.
       const asked = asTask(this.cardRecord(id))?.dirtyWorktreeWait;
       if (dirty?.holder && (!asked || dirty.parkFailed || (asked.holder === meta.id && dirty.holder !== meta.id))) {
-        this.patchTask(id, { dirtyWorktreeResolution: undefined, dirtyWorktreeWait: { holder: dirty.holder, path: dirty.path, branch: dirty.branch ?? '', ...(dirty.head ? { head: dirty.head } : {}), hash: await dirtyHash(dirty.path), count: dirty.count, deadHolder: dirty.deadHolder === true, ...(dirty.parkFailed ? { parkFailed: true } : {}), since: new Date().toISOString() } });
+        this.patchTask(id, { dirtyWorktreeResolution: undefined, dirtyWorktreeWait: { holder: dirty.holder, path: dirty.path, branch: dirty.branch ?? '', ...(dirty.head ? { head: dirty.head } : {}), hash: await dirtyHash(dirty.path), count: dirty.count, deadHolder: dirty.deadHolder === true, ...(dirty.parkFailed ? { parkFailed: true } : {}), ...(dirty.own ? { own: true } : {}), since: new Date().toISOString() } });
       }
       if (busy && card.assignment === 'pool' && asTask(this.cardRecord(id))?.branchHeldWait?.path !== busy.path) this.patchTask(id, { branchHeldWait: { ...busy, since: new Date().toISOString() } });
       this.lastCloneRefusal.set(meta.id, { card: id, error: why, kind: dirty ? 'dirty' : busy ? 'live' : 'held', at: new Date().toISOString() });
@@ -700,11 +700,13 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
           this.send({
             to: 'god', act: 'inform', card: id, bossKind: 'cannot-start-card',
             subject: `${meta.name} cannot start card ${id}: ${dirty.parkFailed ? '' : 'dead holder left '}uncommitted work in ${dirty.path}`,
-            body: `${why}. ${dirty.path} holds ${dirty.count} uncommitted files.${fileList}\nResolve it with patch_card id=${id} dirtyWorktreeResolution="keep" (leave the files) or "discard" (remove that worktree), so ${meta.name} can start.`
+            body: `${why}. ${dirty.path} holds ${dirty.count} uncommitted files.${fileList}\n${dirty.noKeep
+              ? `Resolve it with patch_card id=${id} dirtyWorktreeResolution="discard" (a copy is saved, then the files are cleared), or move them out of ${dirty.path}, so ${meta.name} can start.`
+              : `Resolve it with patch_card id=${id} dirtyWorktreeResolution="keep" (leave the files) or "discard" (a copy is saved, then only the uncommitted files are cleared), so ${meta.name} can start.`}`
           });
         } else {
           this.send(dirty
-          ? { to: 'god', act: 'inform', bossKind: 'cannot-start-card', subject: `${meta.name} cannot start card ${id}: uncommitted work in ${dirty.path}`, body: `${why}. ${dirty.path} holds ${dirty.count} uncommitted files; ${dirty.keep ? `commit or clear them, or record patch_card id=${id} dirtyWorktreeResolution="keep" to start ${meta.name} without them.` : 'commit or clear them, then the spawn can go ahead.'}` }
+          ? { to: 'god', act: 'inform', bossKind: 'cannot-start-card', subject: `${meta.name} cannot start card ${id}: uncommitted work in ${dirty.path}`, body: `${why}. ${dirty.path} holds ${dirty.count} uncommitted files; ${dirty.keep ? `commit or clear them, or record patch_card id=${id} dirtyWorktreeResolution="keep" to start ${meta.name} without them ("discard" saves a copy and clears them).` : 'commit or clear them, then the spawn can go ahead.'}` }
           : { to: 'god', act: 'inform', bossKind: 'cannot-start-card', subject: `${meta.name} cannot start card ${id}`, body: `${why}.${hold ? ` A retry cannot fix this, so automatic wakes wait; once it is fixed, wake ${meta.name}.` : ''}` });
         }
       }
@@ -726,15 +728,21 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
         kept: (card.dirtyWorktreeKept as HiveTask['dirtyWorktreeKept']) ?? []
       });
       // The answer goes first, so parking never commits files the Boss said to keep out or to discard.
-      const answer = card.dirtyWorktreeResolution;
-      if (answer === 'keep' || answer === 'discard') {
-        const got = await applyAnswer(holders, card.dirtyWorktreeWait as HiveTask['dirtyWorktreeWait'], answer);
+      const answer = card.dirtyWorktreeResolution === 'keep' || card.dirtyWorktreeResolution === 'discard' ? card.dirtyWorktreeResolution : undefined;
+      const asked = card.dirtyWorktreeWait as HiveTask['dirtyWorktreeWait'];
+      const noteDiscard = ({ holder, path, ref, count }: DiscardedFiles): void => {
+        this.appendLog({ kind: 'card-clone-discarded', agentId: meta.id, card: id, holder, path, ref, files: count });
+        this.appendCardNote(id, `Recorded discard: ${count} uncommitted files in ${path} were cleared. A copy is saved: git stash apply ${ref}`);
+      };
+      if (answer && asked) {
+        const got = await applyAnswer(holders, asked, answer);
         if ('error' in got) {
           if (got.dirty) this.spawnRefusalSeen.delete(`${meta.id}|${id}`);
           return await refuse(got.error, got.dirty, false, got.busyHolder);
         }
         if (got.kept) holders.kept = [...holders.kept!.filter((k) => k.path !== got.kept!.path), got.kept];
         this.patchTask(id, { dirtyWorktreeWait: undefined, dirtyWorktreeResolution: undefined, ...(got.kept ? { dirtyWorktreeKept: holders.kept } : {}) });
+        if (got.discarded) noteDiscard(got.discarded);
       }
       // Before the pick, which reads the branch tips these commits move.
       const pool = card.assignment === 'pool';
@@ -768,9 +776,12 @@ export async function workerContextFor(this: HiveManager, meta: AgentMeta, root:
         scratchRoots,
         liveHolder: holders.liveHolder,
         kept: holders.kept,
+        // With no question recorded there is no other folder it could mean than the worker's own.
+        answer: asked ? undefined : answer,
         testsBranch
       }));
       if (!('cwd' in clone)) return await refuse(clone.error, clone.dirty, clone.hold, clone.busyHolder);
+      if (clone.discarded) noteDiscard(clone.discarded);
       noteSaved(clone.saved ?? []);
       cwd = clone.cwd;
       preparedBranch = branch;
@@ -839,6 +850,9 @@ export async function liftDirtyWaits(this: HiveManager): Promise<void> {
     const w = card.dirtyWorktreeWait;
     if (!w || card.status === 'done' || card.dirtyWorktreeResolution === 'keep' || card.dirtyWorktreeResolution === 'discard') continue;
     const lift = (): boolean => this.patchTask(card.id, { dirtyWorktreeWait: undefined });
+    // A question about a worker's own folder concerns nobody once another agent holds the card. A card nobody
+    // holds (a refused start releases its pool claim) keeps it: the answer must still reach the folder it named.
+    if (w.own && card.assignee && card.assignee !== w.holder) { lift(); continue; }
     // A pool start parks a holder's files, so only a park or discard that failed still asks anything.
     if (card.assignment === 'pool' && !w.parkFailed) { lift(); continue; }
     const [status, head] = await Promise.all([gitRun(w.path, ['status', '--porcelain', '--untracked-files=all']), gitRun(w.path, ['rev-parse', 'HEAD'])] as const);

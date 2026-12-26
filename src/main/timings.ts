@@ -63,6 +63,12 @@ export interface TimingsConfig {
   claudeResetGrantAlertLeadMs?: number;
   /** Lead time for the second, last-chance reminder before a Claude limit reset expires. */
   claudeResetGrantFinalAlertLeadMs?: number;
+  /** `npm run typecheck` (a done's check and merge_preflight) is killed after this long, which is no verdict on the types. */
+  typecheckTimeoutMs?: number;
+  /** Typecheck runs with no verdict on one head before the Boss is mailed; the re-runs go on after it. */
+  typecheckNoVerdictTries?: number;
+  /** Wait between a typecheck run with no verdict and the next run on the same head. */
+  typecheckRetryWaitMs?: number;
 }
 
 type TimingKey = keyof TimingsConfig;
@@ -98,7 +104,10 @@ export const DEFAULT_TIMINGS: Readonly<ResolvedTimings> = Object.freeze({
   breakerNoProgressBeats: 2,
   codexResetCreditAlertLeadMs: 24 * 60 * 60 * 1000,
   claudeResetGrantAlertLeadMs: 7 * 24 * 60 * 60 * 1000,
-  claudeResetGrantFinalAlertLeadMs: 24 * 60 * 60 * 1000
+  claudeResetGrantFinalAlertLeadMs: 24 * 60 * 60 * 1000,
+  typecheckTimeoutMs: 300_000,
+  typecheckNoVerdictTries: 3,
+  typecheckRetryWaitMs: 2 * 60_000
 });
 
 /** Smallest accepted value per key. Anything below it, or not a finite number, reads as unset. */
@@ -127,10 +136,23 @@ const MINIMUM: Readonly<Record<TimingKey, number>> = {
   breakerNoProgressBeats: 1,
   codexResetCreditAlertLeadMs: MIN_WINDOW_MS,
   claudeResetGrantAlertLeadMs: MIN_WINDOW_MS,
-  claudeResetGrantFinalAlertLeadMs: MIN_WINDOW_MS
+  claudeResetGrantFinalAlertLeadMs: MIN_WINDOW_MS,
+  typecheckTimeoutMs: MIN_WINDOW_MS,
+  typecheckNoVerdictTries: 1,
+  typecheckRetryWaitMs: MIN_WINDOW_MS
 };
 
-const MAXIMUM: Partial<Record<TimingKey, number>> = { standupRefreshPercent: 100, engineHoldMs: ENGINE_FAILURE_HOLD_MAX_MS };
+/** Longest typecheck run or re-run wait, so a typo cannot hold a done for days (or overflow setTimeout, which then fires at once). */
+const MAX_TYPECHECK_MS = 60 * 60_000;
+const MAX_TYPECHECK_TRIES = 100;
+
+const MAXIMUM: Partial<Record<TimingKey, number>> = {
+  standupRefreshPercent: 100,
+  engineHoldMs: ENGINE_FAILURE_HOLD_MAX_MS,
+  typecheckTimeoutMs: MAX_TYPECHECK_MS,
+  typecheckNoVerdictTries: MAX_TYPECHECK_TRIES,
+  typecheckRetryWaitMs: MAX_TYPECHECK_MS
+};
 
 function accept(key: TimingKey, v: unknown): number | undefined {
   if (typeof v !== 'number' || !Number.isFinite(v)) return undefined;

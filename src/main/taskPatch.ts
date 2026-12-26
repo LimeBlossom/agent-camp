@@ -127,8 +127,6 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   if (m.act === 'task-patch' && !m.isBoss && b.status === 'blocked' && !allowBlocked) return { ok: false, id, reason: BLOCKED_STATUS_REFUSAL };
   const bad = badField(b, allowBlocked);
   if (bad) return { ok: false, id, reason: bad };
-  const liveHolder = b.dirtyWorktreeResolution === 'discard' && id ? m.dirtyHolderLive?.(id) : null;
-  if (liveHolder) return { ok: false, id, reason: `dirtyWorktreeResolution "discard" is refused: ${liveHolder} is live, and its worktree is never removed while it runs. Record "keep" instead: it starts the card without those files and touches nothing` };
   if (b.effort !== undefined && m.sender !== 'harness' && m.sender !== 'human' && !text(b.effortReason)) {
     return { ok: false, id, reason: 'setting effort requires effortReason: say why in a few words' };
   }
@@ -198,6 +196,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
 
   if (!id) return { ok: false, reason: 'body needs the card "id"' };
   if (('visualVerdict' in b || 'visualVerdicts' in b || 'blindHeard' in b) && m.sender !== 'harness') return { ok: false, id, reason: 'visualVerdict, visualVerdicts and blindHeard are harness-owned; Snivy records them via the visual_verdict tool' };
+  if ('gateLookOwed' in b && m.sender !== 'harness') return { ok: false, id, reason: 'gateLookOwed is harness-owned: it frees a look capture' };
   if (!fields.length) return { ok: false, id, reason: 'nothing to change' };
   const stored = cards.find((c) => c.id === id);
   if (!stored) return { ok: false, id, reason: `no card ${id}` };

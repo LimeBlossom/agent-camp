@@ -1,7 +1,7 @@
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import * as realFs from 'node:fs';
 import type { Dirent } from 'node:fs';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 
 /** The fs subset and git runner this module uses; tests swap them with setAssetMountsOs. */
 export interface AssetMountsOs {
@@ -21,14 +21,21 @@ type Checked<T> = { ok: true; value: T } | { ok: false; reason: string };
 
 /** Gitignored folders a project needs that a fresh checkout lacks (Assets/_Derived, paid packs). */
 export interface GitignoredAssets { source: string; folders: string[] }
-/** `file` marks a single loose file (Trees.meta); the rest are folders. */
-export interface AssetMount { src: string; dst: string; file?: true }
+/** What a run sees at `dst` (a path in its checkout) of `src` (the same path in the main checkout). The run writes to a
+ *  layer of its own (unityPrivateAssets), never to either side.
+ *  file: a single loose file (Trees.meta); the rest are folders.
+ *  over: the checkout has something of its own there, which wins over the main checkout's.
+ *  at:   the checkout has a link to the main checkout's art there; the sandbox mounts on the link's real target. */
+export interface AssetMount { src: string; dst: string; file?: true; over?: true; at?: string }
+/** What a launch copies into the checkout, and the marker of each folder it fills piece by piece. */
+export interface AssetCopies { copies: AssetMount[]; filling: string[] }
 
 /** Makes each mount point and returns the folders this call created (the topmost new folder of each),
  *  so cleanup removes only those. A failure partway removes what was already made, then rethrows. */
 export function makeMountPoints(mounts: AssetMount[]): string[] {
   const created: string[] = [];
   for (const m of mounts) {
+    if (m.at || m.over) continue; // already there
     // One segment at a time, so a failure partway (ENOSPC, EACCES) knows which parents it made.
     const dirPath = m.file ? dirname(m.dst) : m.dst;
     const missing: string[] = [];
@@ -83,12 +90,13 @@ export function realAssetSource(source: string): string {
   try { return os_.fs.realpathSync(source); } catch { return resolve(source); }
 }
 
-/** The writable mounts that give `project` each listed folder its main checkout has. A folder the
- *  checkout already has (non-empty) is left alone. A listed folder the main checkout lacks refuses the
- *  run and names it, as does a folder path that leaves the project. */
+/** The mounts that give `project` each listed folder its main checkout has, at most one per folder. A folder the
+ *  checkout holds whole is left alone, and a run on the main checkout itself gets none, so it writes its own art. A
+ *  listed folder the main checkout lacks refuses the run and names it, as does a folder path that leaves the project. */
 export function gitignoredAssetMounts(project: string, assets: GitignoredAssets | null | undefined): Checked<AssetMount[]> {
   if (!assets) return { ok: true, value: [] };
   const out: AssetMount[] = [];
+  const onSource = realAssetSource(project) === realAssetSource(assets.source);
   for (const folder of assets.folders) {
     const rel = folder.replace(/\\/g, '/');
     if (!rel || isAbsolute(rel) || rel.split('/').includes('..')) {
@@ -100,9 +108,10 @@ export function gitignoredAssetMounts(project: string, assets: GitignoredAssets 
       if (isNonEmptyDir(dst)) continue;
       return { ok: false, reason: `gitignored asset folder "${folder}" is missing from its main checkout (${src}); copy it there, then rerun` };
     }
-    out.push(...missingFolderMounts(src, dst));
+    const mount = onSource ? null : linkedMount(project, assets.source, rel) ?? missingMount(src, dst);
+    if (mount) out.push(mount);
   }
-  return { ok: true, value: out };
+  return { ok: true, value: uncovered(out) };
 }
 
 /** bwrap's own cap on its arguments, measured on 0.9.0: "Exceeded maximum number of arguments 9000". */
@@ -123,7 +132,10 @@ const ART_FILL_SCRIPT = 'scripts/unity-art.sh';
 /** Starts every mount-limit reason, so a gate can tell it from a compile failure. */
 export const MOUNT_LIMIT_PREFIX = 'half-filled checkout: ';
 
-/** The files under `src` that the checkout lacks at `dst`. A folder bind stands for every one of them. */
+/** A mount that only keeps the run off a link the checkout holds to a loose file of the main checkout. */
+const looseLink = (m: AssetMount): boolean => Boolean(m.file && (m.over || m.at));
+
+/** The files under `src` that the checkout lacks at `dst`. A folder mount stands for every one of them. */
 function missingFiles({ src, dst, file }: AssetMount): string[] {
   if (file) return [dst];
   let entries: Dirent[];
@@ -140,17 +152,21 @@ export const shellQuote = (s: string): string => `'${s.replace(/'/g, `'\\''`)}'`
 
 /** Why `mounts` would not fit on the bwrap command line, with the way to fill the checkout, or null. */
 export function mountLimitReason(project: string, source: string, mounts: AssetMount[], env: Record<string, string | undefined>): string | null {
+  const nameSome = (files: string[]): string => files.slice(0, MISSING_FILES_NAMED).map((f) => relative(project, f)).join(', ');
   const stringBytes = (s: string): number => Buffer.byteLength(s) + 1 + POINTER_BYTES;
   let bytes = NON_MOUNT_BYTES;
   for (const [k, v] of Object.entries(env)) if (v !== undefined) bytes += stringBytes(`${k}=${v}`);
   for (const m of mounts) bytes += stringBytes('--bind') + stringBytes(m.src) + stringBytes(m.dst);
   if (NON_MOUNT_ARGS + mounts.length * ARGS_PER_MOUNT <= BWRAP_MAX_ARGS && bytes <= ARG_MAX_BYTES) return null;
-  const files = mounts.flatMap(missingFiles);
-  const named = files.slice(0, MISSING_FILES_NAMED).map((f) => relative(project, f)).join(', ');
+  const links = mounts.filter(looseLink).map((m) => m.dst);
+  if (links.length > mounts.length / 2) {
+    return `${MOUNT_LIMIT_PREFIX}${project} holds ${links.length} links to loose art files of the main checkout ${source} (${nameSome(links)}, ...), too many to mount one by one. Replace each link with a copy of its file, then submit again.`;
+  }
+  const files = mounts.filter((m) => !looseLink(m)).flatMap(missingFiles);
   const fix = os_.fs.existsSync(join(project, ART_FILL_SCRIPT))
     ? `Run \`bash ${shellQuote(join(project, ART_FILL_SCRIPT))} ${shellQuote(project)}\``
     : `Copy the missing files from the main checkout ${source} into ${project}`;
-  return `${MOUNT_LIMIT_PREFIX}${project} lacks ${files.length} gitignored art files (${named}, ...), too many to mount one by one. ${fix}, then submit again.`;
+  return `${MOUNT_LIMIT_PREFIX}${project} lacks ${files.length} gitignored art files (${nameSome(files)}, ...), too many to mount one by one. ${fix}, then submit again.`;
 }
 
 /** Unity owns the .meta files under these roots; a tracked .meta elsewhere (Tools/) is never imported. */
@@ -226,6 +242,124 @@ export function withIgnoredOrphanFolders(project: string, assets: GitignoredAsse
   return extra.length ? { ...assets, folders: [...assets.folders, ...extra] } : assets;
 }
 
+/** The folder Unity imports, listed in the main checkout for what git ignores. */
+const ASSETS_ROOT = 'Assets';
+/** Names Unity never imports: hidden (.idea), backup (Old~), cvs and .tmp. */
+const UNITY_SKIPS = /^\.|~$|^cvs$|\.tmp$/i;
+const NOT_A_REPO = /not a git repository/i;
+
+/** The paths under Assets/ that git ignores in the main checkout `source`: a wholly ignored folder is one entry. None
+ *  when `source` is not a git checkout; any other git failure is a refusal, since the run could be missing a folder
+ *  nobody can name. */
+function ignoredAssetPaths(source: string): Checked<string[]> {
+  if (!os_.fs.existsSync(source)) return { ok: true, value: [] };
+  try {
+    const listed = os_.git(['-C', source, 'ls-files', '-z', '--others', '--ignored', '--exclude-standard', '--directory', '--', ASSETS_ROOT],
+      { encoding: 'utf8', maxBuffer: LS_FILES_MAX_BUFFER, stdio: 'pipe' });
+    // git ends a folder with a slash, but not a link to one.
+    return { ok: true, value: listed.split('\0').map((entry) => entry.replace(/\/$/, '')).filter(Boolean) };
+  } catch (e) {
+    const why = e instanceof Error ? e.message : String(e);
+    if (NOT_A_REPO.test(why)) return { ok: true, value: [] };
+    return { ok: false, reason: `could not list the gitignored asset folders of the main checkout ${source}, so the run could be missing some (${why.trim()})` };
+  }
+}
+
+/** The main checkout of a git worktree, for a project no config entry names; null for any other project. */
+function worktreeSource(project: string): string | null {
+  let out: string;
+  try {
+    out = os_.git(['-C', project, 'rev-parse', '--path-format=absolute', '--git-common-dir', '--show-prefix'], { encoding: 'utf8', stdio: 'pipe' });
+  } catch { return null; }
+  const [commonDir, prefix = ''] = out.split('\n');
+  return basename(commonDir) === '.git' ? join(dirname(commonDir), prefix) : null;
+}
+
+/** What to copy into `project` so it has each folder git ignores under Assets/ in the main checkout that no mount of
+ *  `assets` gives it, with the folder's .meta (without it Unity gives the folder a new GUID). Where the project holds
+ *  part of such a folder, its missing subfolders are added and its loose files are left alone, unless a marker says
+ *  that part is what an unfinished copy left. */
+function ignoredAssetCopies(project: string, source: string, assets: GitignoredAssets | null, ignored: string[]): AssetCopies {
+  const filling: string[] = [];
+  const mounted = (assets?.folders ?? []).map((f) => f.replace(/\\/g, '/').replace(/\/+$/, ''));
+  const nonMeta = new Map<string, boolean>();
+  const out: AssetMount[] = [];
+  const copyFile = (rel: string): void => {
+    const dst = join(project, rel);
+    if (!mounted.includes(rel) && os_.fs.existsSync(join(source, rel)) && !os_.fs.existsSync(dst)) out.push({ src: join(source, rel), dst, file: true });
+  };
+  const visit = (folder: string): void => {
+    if (mounted.some((m) => folder.startsWith(m + '/')) || !isNonEmptyDir(join(source, folder))) return;
+    copyFile(folder + META_SUFFIX);
+    if (mounted.includes(folder)) return;
+    const marker = join(project, folder, COPY_UNFINISHED);
+    const unfinished = os_.fs.existsSync(marker);
+    const own = !unfinished && hasNonMetaFile(join(project, folder), nonMeta);
+    // A mount inside the folder keeps its place: the rest is copied around it.
+    if (!own && !mounted.some((m) => m.startsWith(folder + '/'))) {
+      out.push({ src: join(source, folder), dst: join(project, folder) });
+      // The whole copy lays the folder's old marker over itself.
+      if (unfinished) filling.push(marker);
+      return;
+    }
+    const before = out.length;
+    for (const e of os_.fs.readdirSync(join(source, folder), { withFileTypes: true })) {
+      if (UNITY_SKIPS.test(e.name)) continue;
+      if (e.isDirectory()) visit(`${folder}/${e.name}`);
+      else if (!own && !e.name.endsWith(META_SUFFIX)) { copyFile(`${folder}/${e.name}`); copyFile(`${folder}/${e.name}${META_SUFFIX}`); }
+    }
+    // This folder is filled one piece at a time, so a failure leaves some of it behind.
+    if (unfinished || (!own && out.length > before)) filling.push(marker);
+  };
+  // Folders Unity would import, and that hold something.
+  ignored.filter((rel) => !rel.split('/').some((name) => UNITY_SKIPS.test(name)) && isNonEmptyDir(join(source, rel))).forEach(visit);
+  return { copies: out, filling };
+}
+
+/** Hidden from Unity, and one fixed name per target so the next run removes what a killed copy left. */
+const COPY_TEMP = '.camp-copy-';
+/** Characters of a failed copy's stderr the refusal carries. */
+const COPY_ERROR_TAIL = 400;
+/** Copies $1 to the temp name $2, lays what $3 already holds over it, then moves it to $3; a failure removes the temp. */
+const COPY_ONE = 'mkdir -p -- "${3%/*}" && rm -rf -- "$2" && cp -a --reflink=auto -- "$1" "$2"'
+  + ' && { [ ! -d "$3" ] || { cp -a -- "$3/." "$2/" && rm -rf -- "$3"; }; } && mv -T -- "$2" "$3" || { rm -rf -- "$2"; exit 1; }';
+
+/** Hidden from Unity. In a folder from before its first piece is copied until the whole plan has landed, so the next
+ *  run does not take what a failed or killed copy left for the checkout's own files. */
+const COPY_UNFINISHED = '.camp-copy-unfinished';
+/** Creates each marker given as an argument. */
+const MARK = 'for m; do mkdir -p -- "${m%/*}" && : > "$m" || exit 1; done';
+const UNMARK = 'rm -f -- "$@"';
+
+/** Makes the plan's copies, one child process at a time so a large folder never blocks the event loop. Returns why the
+ *  run must be refused, or null. `confine` wraps each argv, as for seedPackageCacheAsync. */
+export async function copyIgnoredAssets({ copies, filling }: AssetCopies, confine: (argv: string[]) => string[] = (a) => a): Promise<string | null> {
+  const sh = (script: string, args: string[]): Promise<string | null> => {
+    const [cmd, ...argv] = confine(['sh', '-c', script, 'sh', ...args]);
+    return new Promise((done) => {
+      let err = '';
+      const child = spawn(cmd, argv, { stdio: ['ignore', 'ignore', 'pipe'] });
+      child.stderr?.on('data', (d) => { err = (err + d).slice(-COPY_ERROR_TAIL); });
+      child.on('error', (e) => done(e.message));
+      child.on('close', (code) => done(code === 0 ? null : err.trim() || `exit ${code}`));
+    });
+  };
+  if (filling.length) {
+    const failed = await sh(MARK, filling);
+    if (failed) return `refused: could not start copying the gitignored assets, so the run would be missing them (${failed})`;
+  }
+  for (const { src, dst, file } of copies) {
+    // "/." follows a source that is itself a link to a folder.
+    const failed = await sh(COPY_ONE, [file ? src : `${src}/.`, join(dirname(dst), COPY_TEMP + basename(dst)), dst]);
+    if (failed) return `refused: could not copy the gitignored asset ${src} to ${dst}, so the run would be missing it (${failed})`;
+  }
+  if (filling.length) {
+    const failed = await sh(UNMARK, filling);
+    if (failed) return `refused: could not finish copying the gitignored assets (${failed})`;
+  }
+  return null;
+}
+
 /** Creates in `project` each folder an orphan .meta names that the main checkout has empty: git cannot carry an
  *  empty folder, so a fresh tree lacks it and Unity would delete its tracked meta. Returns the folders made. */
 export function mirrorEmptyFolders(project: string, assets: GitignoredAssets | null): string[] {
@@ -262,29 +396,87 @@ function hasNonMetaFile(dir: string, memo = new Map<string, boolean>()): boolean
   return found;
 }
 
-/** Mounts for `src` into `dst`: the whole folder when the checkout has none (or an empty one), else only the
- *  subfolders and loose files the checkout lacks, descending into those both have. A partly tracked folder keeps its tracked
- *  files and gains the gitignored subfolders (Assets/_Derived/Trees). */
-function missingFolderMounts(src: string, dst: string, top = true): AssetMount[] {
-  if (os_.fs.statSync(src).isFile()) return os_.fs.existsSync(dst) ? [] : [{ src, dst, file: true }];
-  if (!os_.fs.existsSync(dst)) return [{ src, dst }];
+/** The one mount that gives the checkout what it lacks of `src` at `dst`, or null when it holds all of it as its own.
+ *  The main checkout's side alone when the checkout has nothing there; both, the checkout's files winning, when it has
+ *  part, or has hardlinks to the main checkout's files, which a write in place would change. */
+function missingMount(src: string, dst: string): AssetMount | null {
+  if (os_.fs.statSync(src).isFile()) return os_.fs.existsSync(dst) ? null : { src, dst, file: true };
+  if (!os_.fs.existsSync(dst)) return { src, dst };
   // A tracked file where main has a folder cannot be mounted over or read as a folder: leave it.
-  if (!os_.fs.statSync(dst).isDirectory()) return [];
-  if (os_.fs.readdirSync(dst).length === 0) return [{ src, dst }];
-  // A listed pack tracked as .meta only (GT's paid packs): one bind of main's whole folder, since one bind per
-  // asset runs to ~13k and overflows the bwrap argument list. Main's metas then show for that pack.
-  if (top && !hasNonMetaFile(dst) && hasNonMetaFile(src)) return [{ src, dst }];
-  const out: AssetMount[] = [];
+  if (!os_.fs.statSync(dst).isDirectory()) return null;
+  // A listed pack tracked as .meta only (GT's paid packs) shows main's metas too.
+  if (os_.fs.readdirSync(dst).length === 0 || (!hasNonMetaFile(dst) && hasNonMetaFile(src))) return { src, dst };
+  return lacksSome(src, dst) || (sameDrive(src, dst) && holdsHardlink(src, dst)) ? { src, dst, over: true } : null;
+}
+
+/** True when some file or folder under `src` is missing at the same place under `dst`; stops at the first. */
+function lacksSome(src: string, dst: string): boolean {
   let entries: Dirent[];
-  try { entries = os_.fs.readdirSync(src, { withFileTypes: true }); } catch { return out; }
-  for (const e of entries) {
-    if (!e.isDirectory()) {
-      if (e.isFile() && !os_.fs.existsSync(join(dst, e.name))) out.push({ src: join(src, e.name), dst: join(dst, e.name), file: true });
-      continue;
-    }
-    out.push(...missingFolderMounts(join(src, e.name), join(dst, e.name), false));
+  try { entries = os_.fs.readdirSync(src, { withFileTypes: true }); } catch { return false; }
+  return entries.some((e) => {
+    const to = join(dst, e.name);
+    if (!os_.fs.existsSync(to)) return e.isFile() || e.isDirectory();
+    return e.isDirectory() && os_.fs.statSync(to).isDirectory() && lacksSome(join(src, e.name), to);
+  });
+}
+
+const realOrNull = (p: string): string | null => { try { return os_.fs.realpathSync(p); } catch { return null; } };
+
+/** The mount for a `rel` that is, or lies in, a symlink from the checkout to the same place in the main checkout: the
+ *  highest such path. Null when it is no such link. */
+function linkedMount(project: string, source: string, rel: string): AssetMount | null {
+  let hit: AssetMount | null = null;
+  for (let p = rel.replace(/\/+$/, ''); p !== '.'; p = dirname(p)) {
+    const src = join(source, p);
+    const dst = join(project, p);
+    const at = realOrNull(dst);
+    if (at === null || at !== realOrNull(src)) break;
+    hit = { src, dst, at, ...(os_.fs.statSync(src).isFile() ? { file: true } : {}) };
   }
-  return out;
+  return hit;
+}
+
+/** True when some file at `dst` is a hardlink of the main checkout's file at the same place; stops at the first. */
+function holdsHardlink(src: string, dst: string): boolean {
+  try {
+    const to = os_.fs.statSync(dst);
+    if (to.isFile()) {
+      if (to.nlink < 2) return false; // most files: no look at the main checkout
+      const from = os_.fs.statSync(src);
+      return to.ino === from.ino && to.dev === from.dev;
+    }
+    return to.isDirectory() && os_.fs.readdirSync(dst, { withFileTypes: true })
+      .some((e) => (e.isFile() || e.isDirectory()) && holdsHardlink(join(src, e.name), join(dst, e.name)));
+  } catch { return false; } // not in the main checkout: the checkout's own
+}
+
+/** A hardlink never crosses drives, so a checkout on another one needs no walk. */
+const sameDrive = (a: string, b: string): boolean => os_.fs.statSync(a).dev === os_.fs.statSync(b).dev;
+
+/** The mounts that keep a run off the main checkout's files where the checkout holds links to them: a write in place
+ *  through a hardlink changes both. Covers every ignored path, listed in the asset setting or not. */
+function linkedMounts(project: string, source: string, ignored: string[]): AssetMount[] {
+  return ignored.flatMap((rel): AssetMount[] => {
+    const src = join(source, rel);
+    const dst = join(project, rel);
+    if (!os_.fs.existsSync(dst) || !os_.fs.existsSync(src)) return [];
+    const linked = linkedMount(project, source, rel);
+    if (linked) return [linked];
+    return sameDrive(src, dst) && holdsHardlink(src, dst) ? [{ src, dst, over: true, ...(os_.fs.statSync(dst).isFile() ? { file: true } : {}) }] : [];
+  });
+}
+
+/** `mounts` without the ones another folder mount already gives the run. */
+function uncovered(mounts: AssetMount[]): AssetMount[] {
+  const place = (m: AssetMount): string => m.at ?? m.dst;
+  const folders = new Set(mounts.filter((m) => !m.file).map(place));
+  const seen = new Set<string>();
+  return mounts.filter((m) => {
+    if (seen.has(place(m))) return false;
+    seen.add(place(m));
+    for (let dir = dirname(place(m)); dir !== dirname(dir); dir = dirname(dir)) if (folders.has(dir)) return false;
+    return true;
+  });
 }
 
 /** The folders this checkout gets from its main checkout: the config entry whose origin is the checkout's
@@ -308,7 +500,10 @@ function requestStamp(filePath: string): string | null {
   } catch { return null; }
 }
 
-/** Plans a request's asset mounts and refuses those that would not fit on the bwrap command line. */
+/** What a launch takes from the main checkout: paths to mount, paths to copy, and the checkout the mounts read. */
+export interface AssetPlan extends AssetCopies { mounts: AssetMount[]; source: string | null }
+
+/** Plans a request's gitignored assets and refuses mounts that would not fit on the bwrap command line. */
 export class AssetMountPlanner {
   /** Request file -> the stamp of the content whose mounts were measured, so a queued request is walked once, not every
    *  tick. A request refiled or rewritten under the same name has a new stamp, however the old one ended. */
@@ -316,8 +511,30 @@ export class AssetMountPlanner {
 
   constructor(private readonly assetsOf: (project: string) => GitignoredAssets | null) {}
 
-  /** The run's asset mounts, or why they do not fit. */
-  fitting(filePath: string, project: string, assets: GitignoredAssets | null, env: Record<string, string>): ReturnType<typeof gitignoredAssetMounts> {
+  /** What the launch mounts and copies, or why it is refused. Every broker run goes through here. */
+  plan(filePath: string, project: string, env: Record<string, string>): Checked<AssetPlan> {
+    const assets = withIgnoredOrphanFolders(project, this.assetsOf(project));
+    mirrorEmptyFolders(project, assets);
+    const listed = this.fitting(filePath, project, assets, env);
+    if (!listed.ok) return listed;
+    let mounts = listed.value;
+    let copies: AssetCopies = { copies: [], filling: [] };
+    const source = assets?.source ?? worktreeSource(project);
+    if (source && realAssetSource(project) !== realAssetSource(source)) {
+      const ignored = ignoredAssetPaths(source);
+      if (!ignored.ok) return ignored;
+      mounts = uncovered([...mounts, ...linkedMounts(project, source, ignored.value)]);
+      const tooMany = mountLimitReason(project, source, mounts, { ...process.env, ...env });
+      if (tooMany) return { ok: false, reason: tooMany };
+      copies = ignoredAssetCopies(project, source, assets, ignored.value);
+    }
+    const orphans = orphanMetaReason(project, [...mounts, ...copies.copies]);
+    if (orphans) return { ok: false, reason: orphans };
+    return { ok: true, value: { mounts, ...copies, source: mounts.length > 0 && source ? realAssetSource(source) : null } };
+  }
+
+  /** The mounts of the listed folders, or why they do not fit. */
+  private fitting(filePath: string, project: string, assets: GitignoredAssets | null, env: Record<string, string>): ReturnType<typeof gitignoredAssetMounts> {
     const planned = gitignoredAssetMounts(project, assets);
     if (!planned.ok || !assets) return planned;
     this.remember(filePath);

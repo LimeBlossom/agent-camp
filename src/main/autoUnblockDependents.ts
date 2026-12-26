@@ -1,6 +1,7 @@
 import { isBacklogged } from '../shared/backlog';
 import { ROUTE_PENDING } from '../shared/reviewWait';
 import { hasOpenAsk } from '../shared/openAsk';
+import { MIGRATED_ASK_NOTE, liveMergeApproval } from '../shared/liveApproval';
 import { getUnmetDependencies, type TaskLike } from '../shared/taskDeps';
 import { computeWaitingOn, isCardBlocked, cardColumn, type WaitingOnEntry } from '../shared/waitingOn';
 import { AWAITING_MERGE, inReview, latestNoteAwaitingMerge } from './mergeNote';
@@ -33,9 +34,10 @@ export function hasOpenHumanQA(card: Raw): boolean {
 
 /** True when the card was blocked for reasons other than pending dependencies:
  *  a non-dependsOn blockedReason, an open humanQA question, a typed merge
- *  review, a testsReady handoff, a recorded merge, notes indicating an ask or
- *  wait on Lime, or being shelved in the Backlog. */
+ *  review, a testsReady handoff, a recorded merge, a merge Lime approved that has
+ *  not landed, notes indicating an ask or wait on Lime, or being shelved in the Backlog. */
 export function isHeldByOtherReason(card: Raw): boolean {
+  if (liveMergeApproval(card) !== undefined) return true;
   if (card.blockedReason !== undefined && card.blockedReason !== 'dependsOn') return true;
   if (isBacklogged(card)) return true;
   if (hasOpenHumanQA(card)) return true;
@@ -55,9 +57,10 @@ export function isHeldByOtherReason(card: Raw): boolean {
 /** One-time migration: convert stored status 'blocked' to 'todo' (or parkedFrom), map
  *  legacy review/merge signals to typed `review`, and add `bossTriage` only when no
  *  typed wait explains the block. Idempotent on already-migrated cards. */
-/** A stored 'blocked' the migration converts. An open Lime ask is the live hold sweepOpenAskCards (card 2192) writes. */
+/** A stored 'blocked' the migration converts. An open Lime ask is the live hold sweepOpenAskCards (card 2192) writes,
+ *  and a merge Lime approved is the harness's to land (resumeApprovedMerges), so neither is a worker's or the Boss's. */
 export function isLegacyBlocked(entry: unknown): entry is Record<string, unknown> {
-  return isRaw(entry) && entry.status === 'blocked' && !hasOpenAsk(entry);
+  return isRaw(entry) && entry.status === 'blocked' && !hasOpenAsk(entry) && liveMergeApproval(entry) === undefined;
 }
 
 export function migrateBlockedCards(tasks: readonly unknown[], nowIso = new Date().toISOString()): unknown[] {
@@ -91,7 +94,7 @@ export function migrateBlockedCards(tasks: readonly unknown[], nowIso = new Date
       const reason = typeof entry.blockedReason === 'string' && entry.blockedReason.trim().length > 0
         ? entry.blockedReason
         : LIME_ASK_RE.test(notesStr)
-          ? 'lime-ask-note'
+          ? MIGRATED_ASK_NOTE
           : undefined;
       return {
         ...next,

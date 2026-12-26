@@ -12,7 +12,7 @@ import { CLEAR_PIN_ACT, type ClearPinResult, validateClearPinRequest } from '../
 import type { CampSuiteEvidence } from './campMergeSuite';
 import type { CaptureResult } from './pageCapture';
 import { DEPENDS_ON_HOLD, applyDependsOnHolds, isCardBlocked, openAskSweepPlan, planAutoUnblock } from './autoUnblockDependents';
-import { type EngineTurns, releaseWorkerWaitsPlan } from '../shared/waitingOn';
+import { type EngineTurns, computeWaitingOn, releaseWorkerWaitsPlan } from '../shared/waitingOn';
 import { handedOffWaitLabel } from '../shared/awaitingClose';
 import { handedOffWait } from '../shared/settleHandoff';
 import { INTERRUPT_AGENT_ACT, type InterruptResult, freezeOrder, validateInterruptRequest } from './agentInterrupt';
@@ -231,7 +231,7 @@ export function planTaskEdit(this: HiveManager, sender: string, act: TaskAct, ra
   const mark = validateProjectFocus((body as { blocksMergesOf?: unknown } | null | undefined)?.blocksMergesOf, getValidProjects(this.root() ?? undefined));
   const refusal = dispatcherRefusal ?? shelved.error ?? (mark.ok ? undefined : mark.error);
   let plan: TaskPlan = refusal ? { ok: false, reason: refusal } : ledger
-    ? planTaskMessage({ act, body, sender, senderRole: reg.agents[sender]?.role, isBoss, doneAutoBlock, tasks: ledger, now: new Date().toISOString(), closingTime, ...this.poolEditSources(), poolWorkers: this.poolWorkerCountSource?.(), spawnedWorkers: this.spawnedWorkersList(), escalationTarget: (card) => this.escalationTargetFor(card.assignee), dirtyFiles: (card) => this.dirtyCardFiles(sender, card), reviewFindingIds: (card) => findingIdsForCard(this.root() ?? undefined, card), reviewerId: reviewerSeatIdsOf(reg.agents as never), branchHead: (d) => this.suiteDeclineBranchHead(d.repo, d.branch), unityInFlight: (agentId, cardId) => unityWaitingCardIds(this.root(), agentId).has(cardId), heldDoneOn: (cardId) => { this.loadPieceHeldDones(); return this.pieceHeldDones.get(cardId); }, dirtyHolderLive: (cardId) => { const holder = (ledger as HiveTask[] | null)?.find((t) => t?.id === cardId)?.dirtyWorktreeWait?.holder; return holder && this.isLive(holder) ? holder : null; } })
+    ? planTaskMessage({ act, body, sender, senderRole: reg.agents[sender]?.role, isBoss, doneAutoBlock, tasks: ledger, now: new Date().toISOString(), closingTime, ...this.poolEditSources(), poolWorkers: this.poolWorkerCountSource?.(), spawnedWorkers: this.spawnedWorkersList(), escalationTarget: (card) => this.escalationTargetFor(card.assignee), dirtyFiles: (card) => this.dirtyCardFiles(sender, card), reviewFindingIds: (card) => findingIdsForCard(this.root() ?? undefined, card), reviewerId: reviewerSeatIdsOf(reg.agents as never), branchHead: (d) => this.suiteDeclineBranchHead(d.repo, d.branch), unityInFlight: (agentId, cardId) => unityWaitingCardIds(this.root(), agentId).has(cardId), heldDoneOn: (cardId) => { this.loadPieceHeldDones(); return this.pieceHeldDones.get(cardId); } })
     : { ok: false, reason: 'tasks.json is unreadable right now; send the same message again in a minute' };
   if (plan.ok && plan.kind === 'patch' && !isBoss && plan.patch.stepsDone) {
     const hold = this.baseCheckHold(sender, plan.id);
@@ -428,7 +428,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
     this.closeRouteOpen = true;
     let suite: ReturnType<HiveManager['autoFfMergeOnDone']>;
     try { suite = this.autoFfMergeOnDone(assignee, msg, [mergedCard], true); } finally { this.closeRouteOpen = false; }
-    const declined = this.lastCloseDecline as { id?: string; reason: string; cause: string } | null;
+    const declined = this.lastCloseDecline as HiveManager['lastCloseDecline'];
     this.lastCloseDecline = null;
     const refusal = this.lastCloseRefusal as { reason: string; landed?: boolean } | null;
     this.lastCloseRefusal = null;
@@ -447,7 +447,9 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
       this.patchTask(plan.id, { status: openStatus });
       try { this.appendCardNote(plan.id, `close refused, card left open: ${declined.reason}`); } catch { /* the close answer carries the reason */ }
       // Card 858: the declined merge goes back to its worker with the reason, never to a Boss-only wait.
-      this.routeReviewWait(plan.id, { cause: 'close-declined', reason: declined.reason });
+      // Card 734: an accepted head behind uncommitted edits in the main tree needs no worker; Camp merges it once they are gone.
+      if (this.waitForCleanTree(declined.outcome, before?.review)) closeOutcome = { ok: false, id: plan.id, reason: `the card stays open: its merge waits for the main tree (${declined.reason}) and Camp merges it once those files are clean` };
+      else this.routeReviewWait(plan.id, { cause: 'close-declined', reason: declined.reason });
     }
     if (suite && typeof suite !== 'string') {
       const root = this.root();
@@ -470,7 +472,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
           this.lastCloseMerged = null;
           // The close answered before its queued merge ran: a refused or declined merge reopens the card to open, not done.
           const late = this.lastCloseRefusal as { reason: string } | null;
-          let lateDecline = this.lastCloseDecline as { reason: string; cause: string } | null;
+          let lateDecline = this.lastCloseDecline as HiveManager['lastCloseDecline'];
           this.lastCloseRefusal = null;
           this.lastCloseDecline = null;
           if (next && typeof next !== 'string' && !landed && !late && !lateDecline) {
@@ -491,7 +493,7 @@ export function applyTaskMessage(this: HiveManager, sender: string, act: TaskAct
           if (leftOpen) {
             this.patchTask(cardId, { status: openStatus });
             try { this.appendCardNote(cardId, `queued close merge refused, card left open: ${lateDecline?.reason ?? late?.reason ?? ''}`); } catch { /* the Boss mail says it */ }
-            this.routeReviewWait(cardId, { cause: lateDecline ? 'close-declined-late' : 'close-refused', reason: lateDecline?.reason ?? late?.reason ?? 'the queued close did not merge' });
+            if (!this.waitForCleanTree(lateDecline?.outcome, before?.review)) this.routeReviewWait(cardId, { cause: lateDecline ? 'close-declined-late' : 'close-refused', reason: lateDecline?.reason ?? late?.reason ?? 'the queued close did not merge' });
           }
           this.flushDeferredAsks();
         }, () => !this.busyCardOf(assignee, cardId, (this.readLedger() ?? []) as HiveTask[]), { agentId: assignee, cardId });
@@ -1446,9 +1448,19 @@ export function releaseOwnRestartPark(this: HiveManager, cardId: string, agentId
   return this.patchTask(cardId, { workerWait: undefined, notes: joinNote(card.notes, `${agentStamp(new Date())} ${note}`) ?? card.notes } as Partial<Omit<HiveTask, 'id'>>);
 }
 
-/** Card 2493: a long job's result lands on its card. With move, the wait ends and the card moves to todo (a fresh
- *  session starts from it, 2478); without, the entry is only recorded (another job still holds the card). A card
- *  that is done, someone else's, or already holds this result is not touched. */
+/** Whether something besides the ended run still holds a restart-parked card. `after` is the card with its park and
+ *  Unity wait gone; a stored 'blocked' with no Unity wait of its own to explain it counts as another reason. */
+function heldBesidesItsRun(card: HiveTask, after: HiveTask, ledger: readonly unknown[]): boolean {
+  if (card.supersededBy || card.parkedFrom !== undefined || computeWaitingOn(after, ledger).length > 0) return true;
+  if (card.status !== 'blocked') return false;
+  const { unityBroker, openBrokerRequest, blockedReason } = card as { unityBroker?: unknown; openBrokerRequest?: unknown; blockedReason?: unknown };
+  return !(unityBroker || openBrokerRequest === true) || (blockedReason !== undefined && blockedReason !== DEPENDS_ON_HOLD);
+}
+
+/** Card 2493: a long job's result lands on its card. With move, the job's wait ends and the card moves to todo (a
+ *  fresh session starts from it, 2478), unless a restart-parked card has another reason to wait or closing time parked
+ *  the card: then the result is recorded and that hold stays. Without move the entry is only recorded (another job still
+ *  holds the card). A card that is done, someone else's, or already holds this result is not touched. */
 export function recordJobResult(this: HiveManager, o: { agentId: string; cardId: string; entry: JobResult; move: boolean }): 'moved' | 'recorded' | 'not-applied' {
   const card = this.cardRecord(o.cardId) as (HiveTask & { notes?: unknown }) | null;
   if (!card || card.status === 'done') return 'not-applied';
@@ -1458,17 +1470,23 @@ export function recordJobResult(this: HiveManager, o: { agentId: string; cardId:
   const jobResults = appendJobResult(card.jobResults, o.entry);
   if (!jobResults) return 'not-applied';
   if (o.move) this.keepPieceHoldInTodo(card, o.agentId);
+  if (!o.move) return this.patchTask(o.cardId, { jobResults } as Partial<Omit<HiveTask, 'id'>>) ? 'recorded' : 'not-applied';
+  const line = `${o.entry.kind} ${o.entry.id} ${o.entry.ok ? 'passed' : 'failed'}: the result is on the card (jobResults)`;
+  const waitEnded = { jobResults, unityBroker: undefined, openBrokerRequest: undefined };
+  // A note after closing time's park line reads as an edit, and unpark would then not restore the card.
+  const noted = (text: string): { notes?: unknown } => card.parkedFrom !== undefined ? {} : { notes: joinNote(card.notes, `${agentStamp(new Date())} ${text}`) ?? card.notes };
   if (parked) {
-    const restore = { jobResults, workerWait: undefined } as Partial<HiveTask>;
-    if (!o.move) return this.patchTask(o.cardId, { jobResults } as Partial<Omit<HiveTask, 'id'>>) ? 'recorded' : 'not-applied';
-    const held = (card as { backloggedAt?: unknown; supersededBy?: unknown; parkedFrom?: unknown }).backloggedAt || card.supersededBy || (card as { parkedFrom?: unknown }).parkedFrom !== undefined;
-    const line = `${o.entry.kind} ${o.entry.id} ${o.entry.ok ? 'passed' : 'failed'}: the result is on the card (jobResults)`;
-    if (!held && card.status !== 'blocked' && this.patchTask(o.cardId, { ...restore, status: 'todo', unityBroker: undefined, notes: joinNote(card.notes, `${agentStamp(new Date())} ${line}`) ?? card.notes } as Partial<Omit<HiveTask, 'id'>>)) return 'moved';
+    // The write that ends the park gives the card back to the parker and starts it (returnAnsweredParks).
+    const parkEnded = { ...waitEnded, workerWait: undefined };
+    const stays = heldBesidesItsRun(card, { ...card, ...parkEnded }, this.readLedger() ?? []);
+    const patch = stays
+      ? { ...parkEnded, ...noted(`park released: ${line}. The card still waits on something else.`) }
+      : { ...parkEnded, status: 'todo', ...noted(line) };
+    if (this.patchTask(o.cardId, patch as Partial<Omit<HiveTask, 'id'>>)) return stays ? 'recorded' : 'moved';
     this.releaseOwnRestartPark(o.cardId, o.agentId, 'park released: its Unity run ended and the card could not take the result.');
     return 'not-applied';
   }
-  if (!o.move) return this.patchTask(o.cardId, { jobResults } as Partial<Omit<HiveTask, 'id'>>) ? 'recorded' : 'not-applied';
-  const line = `${o.entry.kind} ${o.entry.id} ${o.entry.ok ? 'passed' : 'failed'}: the result is on the card (jobResults)`;
+  if (card.parkedFrom !== undefined) return this.patchTask(o.cardId, waitEnded as Partial<Omit<HiveTask, 'id'>>) ? 'recorded' : 'not-applied';
   return this.cardMove(o.cardId, line, { jobResults, unityBroker: undefined }) ? 'moved' : 'not-applied';
 }
 
@@ -1536,6 +1554,8 @@ export function patchTask(this: HiveManager, id: string, patch: Partial<Omit<Hiv
   if (owed) return owed === true || refuse(owed);
   // Reopening or closing ends the hold.
   if (before.askHold && patch.status && patch.status !== before.status) patch = { ...patch, askHold: undefined };
+  // Card 658: closing cancels a yes that has not landed, so a reopen (Lime's kanban writes straight here) ends it.
+  if (before.status === 'done' && before.limeApproval && before.approveAction && patch.status && patch.status !== 'done') patch = { ...patch, approveAction: undefined };
   const next = tasks.slice();
   let card: HiveTask = { ...before, ...patch, id };
   // Every harness close lands here; only Lime or the Boss closes a card whose send-back nothing newer has answered.
@@ -1680,13 +1700,22 @@ export function unparkClosingTimeCards(this: HiveManager): string[] {
 
 
 
+/** Card 564: the restart parks whose worker still has a Unity run or job in flight for that card. */
+function runHeldParks(root: string | null, ledger: readonly HiveTask[]): Set<string> {
+  return new Set(ledger
+    .filter((c) => !!c?.id && typeof c.releasedBy === 'string' && !!c.releasedBy && c.workerWait?.kind === 'restart' && unityWaitingCardIds(root, c.releasedBy).has(c.id))
+    .map((c) => c.id));
+}
+
 /** Lifts the worker waits that ended (card 2400): restart waits at a Camp start (appStart), a date wait once
  *  `now` reaches it, a card wait once that card is done, an engine wait once that engine's turn is read after the park.
+ *  A restart park with a run in flight stays until the run's result (card 564). That check reads the same ledger the
+ *  release does, so a park is never released unchecked: one in a ledger that cannot be read stays parked.
  *  Each card gets a note saying what changed; returns the ids. */
 export function releaseWorkerWaits(this: HiveManager, opts: { now: string; appStart?: boolean; engineTurns?: EngineTurns; runHeld?: ReadonlySet<string> }): string[] {
   const ledger = (this.ledgerBatch?.tasks ?? this.readLedger()) as HiveTask[] | null;
   if (!ledger) return [];
-  const plan = releaseWorkerWaitsPlan(ledger, opts);
+  const plan = releaseWorkerWaitsPlan(ledger, { ...opts, runHeld: opts.runHeld ?? (opts.appStart ? runHeldParks(this.root(), ledger) : undefined) });
   if (!plan.length) return [];
   const notes = new Map(plan.map((p) => [p.id, p.note]));
   const stamp = agentStamp(opts.now);

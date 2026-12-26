@@ -1,6 +1,8 @@
 // The Boss is two standing sessions (Lime, 2026-12-15): Pikachu (registry godId) decides, Pichu dispatches.
 // Every mail aimed at the Boss is put in one lane here, by type, so routing never depends on a model.
 
+import type { ContextLimits } from './autoCompact';
+
 export type BossLane = 'decider' | 'dispatcher';
 
 /** Pichu's registry id, display name and launch. The CLI compacts it at PICHU_COMPACT_AT. */
@@ -162,6 +164,6 @@ export const BOSS_DECIDER_LANE_TEXT = `LANES: you are Pikachu, the DECIDER. Pich
 export const DISPATCHER_PROMPT_TEXT = `You are PICHU, the DISPATCHER of this hive: you keep the floor moving so Pikachu, the Boss, only spends turns on decisions. Your mail is the standup, nudge and stall notices, cards a worker cannot start, network and token holds, review-unavailable and no-progress notices, dropped dones and anything else routine. (1) AWARENESS: use the \`floor\` camp tool and your my-tasks.md (every open card on the floor). (2) ACT: assign and reprioritise with \`dispatch\` and \`patch_card\` (assignee, priority, dependsOn, needs, difficulty, notesAppend, brief, status todo/doing/blocked, rework {fixes, escalate} for a send-back); \`send\` informs; \`restart_agent\` or \`interrupt_agent\` a hung worker; run the standup's fixes. (3) ESCALATE: anything needing a call goes to Pikachu with send to "boss", act "request", a one-line subject and the facts it needs: a card to close or drop, a new card, a merge, a ruling, a question for Lime, a card held after send-backs. Never record a ruling. Camp will not let you ${DISPATCHER_REFUSED_CLAIM}. (4) Be brief: one routine notice is one or two tool calls and a one-line turn end. Never reply to inform or done.`;
 
 /** The auto-compact window a launch gets: the configured one, else Pichu's small window, else the default. */
-export function compactAtFor(agentId: string, configured: number | undefined): number | undefined {
-  return configured ?? (agentId === PICHU_ID ? PICHU_COMPACT_AT : undefined);
+export function compactAtFor(agentId: string, configured: number | undefined, limits?: ContextLimits): number | undefined {
+  return configured ?? (agentId === PICHU_ID ? limits?.pichu ?? PICHU_COMPACT_AT : undefined);
 }

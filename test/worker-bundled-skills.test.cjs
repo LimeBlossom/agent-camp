@@ -66,7 +66,11 @@ test('the Boss carries --strict-mcp-config and --chrome and disallows AskUserQue
   assert.ok(inj.args.includes('--chrome'), 'boss must carry --chrome');
   const disIdx = inj.args.indexOf('--disallowed-tools');
   assert.ok(disIdx >= 0, 'boss must carry --disallowed-tools');
-  assert.equal(inj.args[disIdx + 1], 'AskUserQuestion,WebFetch,WebSearch', 'boss must disallow AskUserQuestion: questions go to ask_lime, Lime cannot answer the tool from his phone');
+  const denied = inj.args[disIdx + 1].split(',');
+  const chrome = 'mcp__claude-in-chrome__';
+  assert.deepEqual(denied.filter((t) => !t.startsWith(chrome)), ['AskUserQuestion', 'WebFetch', 'WebSearch'], 'boss must disallow AskUserQuestion: questions go to ask_lime, Lime cannot answer the tool from his phone');
+  for (const t of ['navigate', 'read_page', 'get_page_text', 'computer', 'javascript_tool']) assert.ok(denied.includes(chrome + t), `${t} is not listed for the Boss`);
+  for (const t of ['tabs_context_mcp', 'tabs_close_mcp']) assert.ok(!denied.includes(chrome + t), `${t} stays listed for the Boss`);
 });
 
 test('a worker with disableBundledSkills does not populate .claude/skills', async () => {

@@ -9,7 +9,7 @@ import { hasExactBossBudget } from '../shared/contextPressure';
 import { liftOffSonnet, type ModelTiers } from '../shared/modelTiers';
 import { isSonnetOrBelow, sonnetRefusal, type NoSonnetWork } from '../shared/noSonnet';
 import type { ContextRule } from '../shared/triggers';
-import { CLAUDE_AUTOCOMPACT_BUFFER_TOKENS, CLAUDE_MIN_AUTO_COMPACT_WINDOW, MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT } from '../shared/autoCompact';
+import { CLAUDE_AUTOCOMPACT_BUFFER_TOKENS, CLAUDE_MIN_AUTO_COMPACT_WINDOW, MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT, DEFAULT_WORKER_COMPACT_AT } from '../shared/autoCompact';
 
 /** Run on the finished launch env, after the local engine and credits layers, so the settings file carries what the launch really uses. */
 export { withSettingsEnv } from './launchSettingsEnv';
@@ -29,9 +29,11 @@ export interface WorkerLaunch {
  *  workers); the env var outranks the Agent tool's own model choice. */
 export const WORKER_SUBAGENT_MODEL = 'sonnet';
 
-export function workerContextEnv(provider: AgentProvider, isGod = false, agentId?: string): Record<string, string> {
+export function workerContextEnv(provider: AgentProvider, isGod = false, agentId?: string,
+  /** The configured worker default (config.contextLimits.workers). */
+  compactAt = DEFAULT_WORKER_COMPACT_AT): Record<string, string> {
   if (provider !== 'claude' || isGod || agentId === 'god') return {};
-  return { CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000', CLAUDE_CODE_SUBAGENT_MODEL: WORKER_SUBAGENT_MODEL };
+  return { ...compactAtLaunch('claude', compactAt).env, CLAUDE_CODE_SUBAGENT_MODEL: WORKER_SUBAGENT_MODEL };
 }
 
 export { CLAUDE_AUTOCOMPACT_BUFFER_TOKENS, CLAUDE_MIN_AUTO_COMPACT_WINDOW, MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT };
@@ -68,9 +70,11 @@ export function contextLaunch(
   provider: AgentProvider,
   compactRule: ContextRule | undefined,
   /** This agent's own auto-compact point; wins over the worker cap and the Boss budget. */
-  compactAt?: number
+  compactAt?: number,
+  /** The configured worker default; unset keeps DEFAULT_WORKER_COMPACT_AT. */
+  workerCompactAt?: number
 ): { env: Record<string, string>; args: string[] } {
-  const env = { ...(opts.env ?? {}), ...workerContextEnv(provider, opts.hive?.isGod, opts.hive?.id ?? opts.id) };
+  const env = { ...(opts.env ?? {}), ...workerContextEnv(provider, opts.hive?.isGod, opts.hive?.id ?? opts.id, workerCompactAt) };
   const args = opts.args ?? [];
   const launch = compactAt !== undefined
     ? compactAtLaunch(provider, compactAt)

@@ -191,7 +191,7 @@ test('tests: each case false; both-empty case false; rp.head already in target f
   gone.reviewPassed.head = 'b'.repeat(40);
   assert.equal(cardReviewPassedAtTip(gone, f.deps), false);
   const { defaultGit } = loadTs('src/main/harnessFfMerge.ts');
-  const failing = (repo, args, input) => (args[0] === 'patch-id' ? { status: 1, stdout: '', stderr: 'boom' } : defaultGit(repo, args, input));
+  const failing = (repo, args, input) => (['patch-id', 'merge-tree'].includes(args[0]) ? { status: 2, stdout: '', stderr: 'boom' } : defaultGit(repo, args, input));
   assert.equal(cardReviewPassedAtTip(f.card(), { ...f.deps, git: failing }), false);
   // The accepted head is already on the target: both ranges are empty and [] == [] must not grant credit to a different tip.
   const g = repoFloor(t);

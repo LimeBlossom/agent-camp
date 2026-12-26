@@ -111,6 +111,20 @@ function table(t, procs, { undying = [] } = {}) {
 }
 const id = (agentId) => ({ AGENT_ID: agentId, HIVE_ROOT: HIVE });
 
+// /proc start times are in 10 ms ticks, so a leftover can share the owner's (start 9000 in this table).
+test("a leftover that started in the owner's own tick is swept", (t) => {
+  const f = table(t, [{ pid: 40, start: 9000, env: id('tepig') }]);
+  assert.equal(f.spawnOne(f.make(), 'tepig').ok, true);
+  assert.deepEqual([...f.live.keys()].sort(), [899, 900], 'the leftover is gone, the owner is not');
+  assert.deepEqual(f.ended().map((r) => [r.pid, r.how]), [[40, 'swept']]);
+});
+
+test("an unread process that started in the owner's own tick refuses the spawn", (t) => {
+  const f = table(t, [{ pid: 41, start: 9000, unread: true }]);
+  assert.equal(f.spawnOne(f.make(), 'tepig').ok, false);
+  assert.deepEqual(f.ended().map((r) => [r.pid, r.how]), [[41, 'unread']]);
+});
+
 test('child started with env -i and setsid is gone; a scope that is not agents.slice, is a camp-job or holds the owner is never expanded', (t) => {
   const scope = APP + 'agents.slice/run-u7.scope';
   const f = table(t, [

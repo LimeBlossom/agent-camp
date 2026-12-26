@@ -12,9 +12,11 @@ const path = require('node:path');
 const { spawn } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
+const { nestedSandboxSkip } = require('../test-support/jail-test-env.cjs');
 
 const checker = path.resolve(__dirname, '../tools/camp-start-check.cjs');
-const skip = process.platform !== 'linux' || !fs.existsSync('/usr/bin/bwrap');
+// The checker is Linux only. Asked once for the whole file.
+const skip = process.platform !== 'linux' ? 'camp-start-check is Linux only' : nestedSandboxSkip();
 // Only a hang may run out of time, so every other case gets a bound no loaded box reaches.
 const boundMs = 600_000;
 const hangBoundMs = 1500;

@@ -28,24 +28,9 @@ test('doc states protocol files reconcile at boot and on a spawn only when a sen
   assert.doesNotMatch(doc, /on each agent spawn, `ensureHive/);
 });
 
-test('doc states kept events log once per file content per run', () => {
-  assert.match(doc, /first skip of each file content in a run appends a `protocol-file-kept` event/);
-});
-
-test('an edited protocol file logs one protocol-file-kept across repeated reconciles', async (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-doc-kept-'));
-  t.after(() => rmTree(dir));
-  const hive = new HiveManager(() => dir);
-  const events = [];
-  const realAppend = hive.appendLog.bind(hive);
-  hive.appendLog = (e) => { events.push(e); realAppend(e); };
-  hive.ensureHive();
-  const protocolPath = path.join(dir, 'hive', 'PROTOCOL.md');
-  fs.appendFileSync(protocolPath, '\nlocal edit\n');
-  hive.ensureHive();
-  hive.ensureHive();
-  const kept = events.filter((e) => e.kind === 'protocol-file-kept' && e.file === 'PROTOCOL.md');
-  assert.equal(kept.length, 1);
+test('doc states an edited protocol file is backed up and replaced', () => {
+  assert.match(doc, /saved under `<hive>\/protocol-backups\/`/);
+  assert.doesNotMatch(doc, /protocol-file-kept/);
 });
 
 test('a protocol file removed mid-session returns on the next spawn, as documented', async (t) => {

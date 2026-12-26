@@ -21,6 +21,10 @@ const { HiveManager } = loadTs('src/main/hive.ts');
 const { planPoolClaim } = loadTs('src/main/poolAssignment.ts');
 const { computeWaitingOn } = loadTs('src/shared/waitingOn.ts');
 const { judgedFindingIds, owedVerdictFindings } = loadTs('src/main/reviewVerdicts.ts');
+const { MergeEvalHost } = loadTs('src/main/mergeEvalHost.ts');
+// One merge evaluation child for the whole test file, as one Camp has. A child per floor loads the TypeScript sources
+// again before that floor's first merge, the biggest cost of a merging case.
+const mergeEval = new MergeEvalHost();
 Object.assign(process.env, { GIT_AUTHOR_NAME: 'T', GIT_AUTHOR_EMAIL: 't@example.com', GIT_COMMITTER_NAME: 'T', GIT_COMMITTER_EMAIL: 't@example.com' });
 
 const TARGET = 'lime/local';
@@ -97,6 +101,7 @@ async function floor(t, { card = {}, reviewer = true, rev = CLEAN, failing = fal
   const state = { rev };
   const open = async () => {
     const hive = new HiveManager(() => home);
+    hive.mergeEval = mergeEval;
     await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
     // A real floor lists every card project; the reviewer's review card is a PokeCamp card.
     fs.writeFileSync(path.join(hive.root(), 'projects.json'), JSON.stringify([{ name: 'PokeCamp', repo: null }]));

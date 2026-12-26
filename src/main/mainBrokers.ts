@@ -30,6 +30,7 @@ import { type SdkWakeRecord, sdkWakeEntry } from './fleetEngine';
 import { isLocalOnlyAgent } from './localEngine';
 import type { AgentModelEntry } from '../shared/modelBalance';
 import { readConfig, configPath } from './config';
+import { compactAtFor } from '../shared/bossLane';
 import { type ProcRow, parseProcStat, createAgentInterrupter, FREEZE_ACTOR } from './agentInterrupt';
 import { isAlive } from './procKill';
 import type { HiveTask } from './hive';
@@ -85,6 +86,7 @@ export function installBrokers(): void {
     },
     log: (event) => hive.appendLog(event),
     card: (id) => hive.cardRecord(id),
+    ledger: () => hive.readLedger(),
     jobStarted: (agentId, cardId, reqId) => hive.markJobWaiting(cardId, agentId, `Unity request ${reqId} queued; the result lands on this card`),
     jobResult: (agentId, cardId, entry, move) => hive.recordJobResult({ agentId, cardId, entry, move }),
     recordUnityWait: (id) => hive.recordUnityWait(id),
@@ -280,7 +282,8 @@ export function installBrokers(): void {
       systemPrompt: (id) => hive.bossSystemPrompt(id),
       mcpServers: (id) => hive.bossMcpServers(id, { campMcpServerPath: readConfig().campMcpServerPath, campConfigPath: configPath() }),
       compactRule: () => contextRule('compact'),
-      compactAt: (id) => readConfig().agentAutoCompactAt?.[id]
+      compactAt: (id) => compactAtFor(id, readConfig().agentAutoCompactAt?.[id], readConfig().contextLimits),
+      workerCompactAt: () => readConfig().contextLimits?.workers
     })),
     bossSdk: () => bossSdkGate(),
     giveUp: ({ agentId, cardId, attempts, lastError }) => {

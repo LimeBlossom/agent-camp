@@ -111,6 +111,8 @@ test('a queued merge gate request from an ended Camp is withdrawn, and an awaite
   assert.equal(fs.existsSync(path.join(queue, 'gt-gate-1798013957265-sp1ozt.json')), false);
   const failed = JSON.parse(fs.readFileSync(path.join(r.hive, 'unity-preflight', 'results', 'gt-gate-1798013957265-sp1ozt', 'result.json'), 'utf8'));
   assert.match(failed.reason, /merge gate that asked for this run ended/);
+  assert.equal(fs.existsSync(path.join(queue, '.failed', 'gt-gate-1798013957265-sp1ozt.json')), true);
+  assert.equal(r.logs.some((e) => e.kind === 'unity-preflight-run' && e.reqId === 'gt-gate-1798013957265-sp1ozt' && !e.ok), true);
   const mine = newGateRequestId(1);
   assert.equal(gateRequestAbandoned(mine), false);
   gateRequestSettled(mine);

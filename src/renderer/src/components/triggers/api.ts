@@ -33,8 +33,6 @@ function fillRule(partial: Partial<ContextRule> | undefined, fallback: ContextRu
     minContextPctLargeWindow: typeof partial?.minContextPctLargeWindow === 'number'
       ? partial.minContextPctLargeWindow
       : fallback.minContextPctLargeWindow,
-    ...(partial?.bossMinContextTokens !== undefined
-      ? { bossMinContextTokens: partial.bossMinContextTokens } : {}),
     message: typeof partial?.message === 'string' ? partial.message : fallback.message
   };
 }

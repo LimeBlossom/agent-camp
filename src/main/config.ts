@@ -20,7 +20,7 @@ import {
 } from '../shared/agentProvider';
 import { defaultMcpDefaults, retierMcpConsent } from '../shared/mcpCatalog';
 import { MAX_AGENT_TOKEN_CAP } from '../shared/tokenCaps';
-import { MIN_AUTO_COMPACT_AT, MAX_AUTO_COMPACT_AT } from '../shared/autoCompact';
+import { CONTEXT_LIMIT_KEYS, isValidCompactAt, type ContextLimitKey, type ContextLimits } from '../shared/autoCompact';
 import { expandTilde, normalizeHiveHome } from './fs';
 import type { IntegrationRecord } from '../shared/integrations';
 import type { AgentModelEntry } from '../shared/modelBalance';
@@ -341,6 +341,9 @@ export interface HarnessConfig {
   /** Seconds a Unity slot freed by a merge-gate run is kept from agents for the gate's next request; 0 disables.
    *  Unset or not a whole number of 0 or more = 30. */
   unityGateHoldSec?: number;
+  /** Minutes a queued Unity request may be passed by requests whose card blocks merges; after that it goes ahead of
+   *  them. 0 = none is ever passed. Unset or negative = 360. */
+  unityLongestWaitMinutes?: number;
   /** CPU weight of the merge gate's WWR Core lane scope in agents.slice; worker scopes have 100. Unset or not a whole
    *  number from 1 to 10000 = 500. */
   gateCpuWeight?: number;
@@ -353,6 +356,10 @@ export interface HarnessConfig {
   /** Time limits in ms of the safety hooks Camp runs for non-Claude workers: guardMs, adviceMs, adviceTotalMs, shimMs.
    *  Unset keys = STUDIO_HOOK_LIMITS_DEFAULT; a bad value or key = all defaults. shimMs applies from a worker's next start. */
   studioHookLimits?: Partial<StudioHookLimits>;
+  /** Build outputs a repo commits, by merge kind (GT is WWR, or Camp): the merge gate builds `files` again with `command`
+   *  whenever a branch changes them or `sources`. An entry replaces that repo's default; a bad one is refused and logged.
+   *  Unset = GATE_BUILT_FILES_DEFAULT (WWR's two Core DLLs, from scripts/build-core.sh). */
+  gateBuiltFiles?: Record<string, { files: string[]; sources: string[]; command: string[] }>;
   /** Regexes naming the player builds and lightmap bakes of which one runs at a time, each tried against executeMethod and
    *  the joined args. Unset, empty or an invalid regex = UNITY_HEAVY_PATTERNS_DEFAULT. */
   unityHeavyMethods?: string[];
@@ -486,6 +493,8 @@ export interface HarnessConfig {
   /** Per-agent auto-compact point in tokens (agentId -> tokens at which the CLI compacts). Read at spawn
    *  (workerLaunch.contextLaunch), so it applies from the next fresh session or restart. Unset: the default. */
   agentAutoCompactAt?: Record<string, number>;
+  /** Pichu's and the workers' default compaction points. Unset: PICHU_COMPACT_AT, DEFAULT_WORKER_COMPACT_AT. */
+  contextLimits?: ContextLimits;
   /** Agent ids whose automatic inbox/queue delivery is paused. Pending messages
    *  stay durable until the operator explicitly resumes delivery. */
   autoDeliveryPausedAgents?: string[];
@@ -1248,7 +1257,7 @@ export function setAgentTokenCap(agentId: unknown, tokenCap: unknown): HarnessCo
 /** Set or clear one agent's auto-compact point atomically, like setAgentTokenCap. */
 export function setAgentAutoCompactAt(agentId: unknown, tokens: unknown): HarnessConfig {
   if (typeof agentId !== 'string' || agentId.trim().length === 0) throw new Error('invalid auto-compact agent');
-  if (tokens !== undefined && (typeof tokens !== 'number' || !Number.isInteger(tokens) || tokens < MIN_AUTO_COMPACT_AT || tokens > MAX_AUTO_COMPACT_AT)) {
+  if (tokens !== undefined && !isValidCompactAt(tokens)) {
     throw new Error('invalid auto-compact point');
   }
   const current = readConfig();
@@ -1256,6 +1265,23 @@ export function setAgentAutoCompactAt(agentId: unknown, tokens: unknown): Harnes
   if (tokens === undefined) delete agentAutoCompactAt[agentId];
   else agentAutoCompactAt[agentId] = tokens;
   return persistConfig({ ...current, agentAutoCompactAt });
+}
+
+/** Set or clear one class default. Pikachu's lives on the compact rule, so that write keeps the rest of it. */
+export function setContextLimit(key: unknown, tokens: unknown): HarnessConfig {
+  if (!CONTEXT_LIMIT_KEYS.includes(key as ContextLimitKey)) throw new Error('invalid context limit');
+  if (tokens !== undefined && !isValidCompactAt(tokens)) throw new Error('invalid auto-compact point');
+  const current = readConfig();
+  if (key === 'pikachu') {
+    const trigger = current.contextTrigger ?? DEFAULT_CONTEXT_TRIGGER;
+    const { bossMinContextTokens: _old, ...rule } = trigger.compact;
+    const compact = tokens === undefined ? rule : { ...rule, bossMinContextTokens: tokens };
+    return persistConfig({ ...current, contextTrigger: { ...trigger, compact } });
+  }
+  const contextLimits = { ...(current.contextLimits ?? {}) };
+  if (tokens === undefined) delete contextLimits[key as 'pichu' | 'workers'];
+  else contextLimits[key as 'pichu' | 'workers'] = tokens;
+  return persistConfig({ ...current, contextLimits });
 }
 
 /** Wipe the persisted config back to first-run defaults so the app boots into

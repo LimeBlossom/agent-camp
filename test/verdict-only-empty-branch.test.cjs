@@ -179,9 +179,9 @@ for (const [name, voids] of [
     git('-C', wt, 'commit', '-m', 'more work');
     f.hive.visualPassAtHead(f.ledger().find((c) => c.id === JUDGED));
   }],
-  ['a reviewer sends the judged card back', (f) => {
-    const msg = f.hive.normalize({ to: 'w2', act: 'inform', subject: 'Review send-back', body: 'Fix the panel', rework: JUDGED, escalate: false }, 'rowlet');
-    assert.equal(f.hive.applyRework('rowlet', msg).ok, true);
+  ['the Boss sends the judged card back', (f) => {
+    const msg = f.hive.normalize({ to: 'w2', act: 'inform', subject: 'Rework', body: 'Fix the panel', rework: JUDGED, escalate: false }, 'god-1');
+    assert.equal(f.hive.applyRework('god-1', msg).ok, true);
   }]
 ]) {
   test(`a check whose PASS was cancelled because ${name} is held for the Boss`, async (t) => {

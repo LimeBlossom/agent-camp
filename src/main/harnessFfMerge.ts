@@ -18,7 +18,7 @@ import { peekRenderedPromptChars, prewarmRenderedPrompt } from './promptRender';
 import { addsNothingPastApproval, deriveDiffTokens, diffChangesWakeCode, harnessDerivedTokens, promptTextDelta, renderBrokenByBranch } from './promptPricing';
 import { limeApprovalCovers } from './approvedMerge';
 import { latestVisualAnswer, visualAnswerApproves } from '../shared/visualAsk';
-import { compareRebase, orderedPatchIds } from './cleanRebase';
+import { compareRebase, holdsUnseenCommit, orderedPatchIds } from './cleanRebase';
 import { GATE_REBASE, GATE_REBASE_ARGS, gateResolutionsOf } from './gateResolution';
 import { doneBranchClaims, doneMessageText, resolveDoneCard } from './doneCard';
 import type { CampSuiteEvidence, CampSuitePlan } from './campMergeSuite';
@@ -28,10 +28,12 @@ import { withRepoMergeLock } from './repoMergeLock';
 import { isParkCommitSubject } from '../shared/parkCommit';
 import { PROJECTS_FILE } from './projects';
 import { knownRedGuidance, DeclineCause, QueuedCampSuite, campRunsSuite } from './harnessFfMergeMail';
+import { dirtyOverlap, treeStatus } from './dirtyOverlap';
 import { INTEGRATION_BRANCH, RosterEntry, defaultGit, isRaw, resolveRepoKind, cleanBranch, isValidBranch, headNamedIn, workerBranchPrefixes, typedMergeBranch, skippedCardBranches, isAnotherWorkersBranch, typedCardBranches, resolveCommit, branchExists, branchIntegratedIn, recordedMergeOnTarget, recordedLandingOf, branchTip, acceptedElsewhere, cardMergeBranch, landableBranch, patchIdOf, canonicalPath, MIN_RECORDED_SHA_LENGTH, findWorktree, RepoKind } from './harnessFfMergeRepo';
 import { removeWorktreeGuarded } from './worktreeGuard';
 export { knownRedGuidance, campRunsSuite, declineMail } from './harnessFfMergeMail';
 export type { DeclineCause, QueuedCampSuite } from './harnessFfMergeMail';
+export { parseDirtyPaths } from './dirtyOverlap';
 export { INTEGRATION_BRANCH, defaultGit, resolveRepoKind, typedMergeBranch, typedCardBranches, findWorktree } from './harnessFfMergeRepo';
 export type { RosterEntry, SupportedRepoKind, RepoKind } from './harnessFfMergeRepo';
 
@@ -40,7 +42,7 @@ export * from './promptPricing';
 
 export interface HarnessFfMergeDeps {
   localOnlyAgents?: string[] | (() => string[]);
-  gtSuiteInertPaths?: () => unknown; gtGreenCarryMaxFiles?: () => unknown; // the settings, read at each WWR gate job (gtSuiteKey.ts, gtGreenCarry.ts)
+  gtSuiteInertPaths?: () => unknown; gtGreenCarryMaxFiles?: () => unknown; gateBuiltFiles?: () => unknown; // the settings, read at each gate job (gtSuiteKey.ts, gtGreenCarry.ts, gateBuiltFiles.ts)
   /** The complete repo map (the hive fills it from projects.json, see mergeRepos): a kind left out has no repo. */
   repos?: {
     GT?: string;
@@ -109,8 +111,10 @@ export type HarnessFfMergeOutcome =
       gate: 1 | 2 | 3;
       cause: DeclineCause;
       cardId?: string;
-      /** The worker commit a camp-suite decline judged, or the tip a failed gate rebase could not land. */
+      /** The worker commit a camp-suite or dirty decline judged, or the tip a failed gate rebase could not land. */
       head?: string;
+      /** A dirty decline: the merge's files that have uncommitted edits in the main tree. */
+      dirtyFiles?: readonly string[];
       /** The failing test names a camp-suite decline reported, typed (empty when the suite could not verify). */
       failing?: readonly string[];
       /** Card 601: the failing tests the target is red on too, so a fix card is filed for them and no others. */
@@ -171,31 +175,8 @@ export type HarnessFfMergeOutcome =
       cardId?: string;
     };
 
-/** Parses dirty paths from `git status --porcelain`. */
-export function parseDirtyPaths(porcelainOutput: string): Set<string> {
-  const paths = new Set<string>();
-  const lines = porcelainOutput.split('\n').filter(Boolean);
-  for (const line of lines) {
-    if (line.length < 3) continue;
-    let p = line.slice(3).trim();
-    if (p.includes(' -> ')) {
-      const parts = p.split(' -> ');
-      for (const part of parts) {
-        let clean = part.trim();
-        if (clean.startsWith('"') && clean.endsWith('"')) {
-          clean = clean.slice(1, -1);
-        }
-        if (clean) paths.add(clean);
-      }
-      continue;
-    }
-    if (p.startsWith('"') && p.endsWith('"')) {
-      p = p.slice(1, -1);
-    }
-    if (p) paths.add(p);
-  }
-  return paths;
-}
+/** How many of the dirty files a decline names. */
+const DIRTY_FILES_NAMED = 10;
 
 /** Result summaries that mean the run failed. */
 const FAILURE_PATTERNS = [
@@ -610,7 +591,7 @@ export function evaluateAndExecuteFfMerge(opts: {
   }
 
   // Gate 2: Check dirty paths in target tree
-  const statusRes = gitCmd(repo, ['status', '--porcelain']);
+  const statusRes = treeStatus(repo, gitCmd);
   if (statusRes.status !== 0) {
     return {
       kind: 'declined',
@@ -625,38 +606,21 @@ export function evaluateAndExecuteFfMerge(opts: {
     };
   }
 
-  const dirtyPaths = parseDirtyPaths(statusRes.stdout);
-  if (dirtyPaths.size > 0) {
-    const logRes = gitCmd(repo, ['log', `${base ?? target}..${candidate ?? tip}`, '--name-only', '--format=']);
-    if (logRes.status === 0) {
-      const touched = logRes.stdout.split('\n').map((l) => l.trim()).filter(Boolean);
-      const conflicts: string[] = [];
-      for (const file of touched) {
-        if (dirtyPaths.has(file)) {
-          conflicts.push(file);
-        } else {
-          for (const d of dirtyPaths) {
-            if (d.endsWith('/') && file.startsWith(d)) {
-              conflicts.push(file);
-              break;
-            }
-          }
-        }
-      }
-      if (conflicts.length > 0) {
-        return {
-          kind: 'declined',
-          ok: false,
-          repo,
-          branch,
-          target,
-          gate: 2,
-          cause: 'dirty',
-          reason: `incoming commits touch dirty files in main tree: ${conflicts.slice(0, 10).join(', ')}`,
-          cardId: opts.cardId
-        };
-      }
-    }
+  const dirtyFiles = dirtyOverlap(repo, base ?? target, candidate ?? tip, gitCmd, statusRes)?.slice(0, DIRTY_FILES_NAMED) ?? [];
+  if (dirtyFiles.length > 0) {
+    return {
+      kind: 'declined',
+      ok: false,
+      repo,
+      branch,
+      target,
+      gate: 2,
+      cause: 'dirty',
+      reason: `incoming commits touch dirty files in main tree: ${dirtyFiles.join(', ')}`,
+      cardId: opts.cardId,
+      head: candidate ?? tip,
+      dirtyFiles
+    };
   }
 
   let testLine = testCheck?.line || '';
@@ -917,7 +881,7 @@ export function patchKeyOf(repo: string, tip: string, target: string, gitCmd: ty
 }
 
 /** True when the card's reviewPassed names this branch tip: the Boss reviewed exactly this head, or (card 5585) the
- *  tip carries the same ordered patches past the target as the accepted head did (a rebase), unless that head was declined. */
+ *  tip is the accepted head replayed on the target (compareRebase), unless that head was declined. */
 function reviewPassedAt(card: Record<string, unknown> | null, tip: string, branch: string, gitCmd: typeof defaultGit, repo: string): boolean {
   const rp = card?.reviewPassed;
   if (!isRaw(rp) || typeof rp.head !== 'string') return false;
@@ -928,7 +892,7 @@ function reviewPassedAt(card: Record<string, unknown> | null, tip: string, branc
   const decline = card?.replayDecline;
   if (isRaw(decline) && decline.head === rp.head) return false;
   const match = compareRebase(repo, head, tip, rp.target, gitCmd).kind;
-  return match === 'same-patches' || match === 'clean-rebase';
+  return match === 'same-patches' || (match === 'clean-rebase' && !holdsUnseenCommit(repo, head, tip, rp.target, gitCmd));
 }
 
 /** reviewPassedAt for a merge named by its branch ref: a review accepted at this head is the one an art card waits for. */

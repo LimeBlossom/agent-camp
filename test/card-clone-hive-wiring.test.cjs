@@ -139,5 +139,7 @@ test('dead holder dirty worktree: mails Boss once with card link and dirty files
   hive.patchTask('card-3', { dirtyWorktreeResolution: 'discard' });
   const ctxDiscard = await hive.workerContext(hive.registry().agents.b2, hiveRoot, false);
   assert.ok(ctxDiscard.cwd);
-  assert.equal(fs.existsSync(deadWt2), false, 'discard removes the dead holder dirty worktree');
+  // The dead holder's folder then moves to the claimant, clean.
+  assert.equal(fs.existsSync(path.join(deadWt2, 'junk.txt')), false, 'discard clears the dead holder files');
+  assert.equal(fs.existsSync(path.join(ctxDiscard.cwd, 'junk.txt')), false);
 });

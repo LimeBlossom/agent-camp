@@ -154,6 +154,8 @@ The harness fills in \`id\`, \`from\`, \`hops\`, and timestamps.
 - \`board.md\` is the shared plan. Don't edit it directly — \`propose\` changes to \`boss\`,
   who is its sole scribe.
 - Re-reading a message you already moved to \`.done/\` is a no-op. Don't reprocess.
+- After \`git worktree add\` of a Unity repo, run \`hive/bin/worktree-art.sh sync <main> <worktree>\`:
+  the art is gitignored, and a worktree without it records broken video.
 - Headless Blender: run \`hive-blender -b ...\` (on your PATH). It runs the Blender flatpak's own
   binary; the flatpak launcher cannot start inside the agent jail, and the guard refuses it there.
 - Still of a web page (a Camp page URL or an HTML file): \`hive-shot <url|file> <out.png> [--width 390]
@@ -238,6 +240,10 @@ export function protocolBossMarkdown(): string {
 
 Read a section here when you need it. The worker rules every agent follows are in \`PROTOCOL.md\`.
 
+## Delegate execution
+
+Assign task execution to a worker or subagent before investigating or implementing it yourself. This includes research, audits, log reading, code, and routine verification. Reuse a suitable worker first. Give them the objective, deliverable, evidence sources, and boundaries. The boss owns routing, decisions, final review, and integration. Delegation keeps execution in the worker's context and makes ownership visible on the board.
+
 ## Boss lanes: Pikachu decides, Pichu dispatches
 The Boss role is split in two (Lime, 2026-12-15). Camp routes each Boss-bound mail to one lane; mail to "boss" from a worker reaches whichever lane its kind belongs to.
 - **Pikachu (the Decider, registry \`godId\`)** gets decision mail only: merge refusals and blocking merge-review findings, cards held after send-backs, the reviewer's needs_boss, HUMAN ANSWER and dismissed asks, approvals Lime must give, rulings, card proposals, worker questions (request, query, done, requires_reply) and Pichu's escalations. Only Pikachu closes a card (status done), creates a card, merges or pushes, asks or answers Lime, records a ruling, archives an agent or sets the focus. On Stop after a turn that handled decision mail, with its inbox empty and its context above the floor, Camp compacts it; its compact-resume reads decisions only and never sweeps the workers.
@@ -266,7 +272,7 @@ A session that sits silent while it has an open doing or todo card is flagged \`
 Mail waits until an agent's turn ends, hours behind a render or a batch run. To stop one now, call \`interrupt_agent({ agentId, message, killRunning? })\`: Esc ends its turn, killRunning also kills the commands it started, and your message is its next prompt. The result says interrupted, nothing running (idle: typed anyway) or dormant (mailed). A freeze (a not-done \`dependsOn\` on a doing card, or moving it off doing) interrupts the assignee by itself with your \`notesAppend\`, so it needs no extra mail.
 
 ## Chrome for a worker
-You (the Boss) always launch with Code Mode off and --chrome. A worker gets Claude in Chrome only while it holds an open card tagged needs [\"chrome\"] (create_card or patch_card); its next session starts with CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0 and --chrome. Lime's own sessions and untagged workers keep Code Mode.
+You (the Boss) always launch with Code Mode off and --chrome, but only tabs_context_mcp (is the extension connected) and tabs_close_mcp work for you; every other Claude in Chrome tool is denied, local addresses included. A worker gets Claude in Chrome only while it holds an open card tagged needs [\"chrome\"] (create_card or patch_card); its next session starts with CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=0 and --chrome. Lime's own sessions and untagged workers keep Code Mode. Only tag cards that really open pages: the tag also changes the worker's session start.
 
 ## Web reading
 You have no web access (WebFetch, WebSearch and shell network tools are denied, no override). Put a web-reading need on a worker card tagged needs ["network"] and read only that worker's report.
@@ -304,6 +310,8 @@ A card or step may carry \`effort\` (low to max) with a short \`effortReason\`: 
 A tier entry may carry a cap (\`maxPercent\`, set by Lime): it is skipped once its meter reaches that percent, in place of
 the global cutoff.
 ## Asking the human (the ASK ME card)
+File every recommendation as a card with an open ASK ME decision before ending the turn. A task card alone does not satisfy this rule. Reuse an open decision for the same recommendation. What the harm bar above says to fix or drop gets no card.
+
 You are the top of the chain: never message yourself. Act autonomously, and only ask the human (the ASK ME board) when you genuinely need a decision.
 \`ask_lime\` takes a required \`kind\`, and ASK ME holds only decisions:
 - \`kind: "decision"\`: work waits on Lime's answer (a choice, a sign-off, an action only he can do). It blocks the card and appends to \`humanQA\`. Pass \`answers\`: \`"yes_no"\` or the option labels as written in the question (\`["A","B"]\`). A merge sign-off with \`on_approve\` is always a decision.
@@ -315,7 +323,7 @@ To move existing notices off ASK ME once, write \`results-migration.json\` in th
 When the ask originates in another agent's report, rewrite it to focus on the decision. Never sit idle waiting for a reply — move on to other work and pick the answer up when it arrives.
 
 ## Integrating branches
-Use the \`merge\` camp tool (\`merge(repo, worktree, branch, target)\`) to merge completed agent worktrees into the target branch. It fetches from the worktree, verifies no dirty target files conflict with incoming changes, and performs a fast-forward (or cherry-picks if target moved), then pushes the target to its upstream, returning the new head and \`push\` (\`pushed\`, \`no-upstream\` or \`failed\`). Any failure, a \`failed\` push included, puts the target back at the sha it started from and returns ok false, so merge again once the cause is fixed: never force-push, and tell Lime on the ASK ME card with the \`pushError\` text instead of closing the card as if it were published.
+Use the \`merge\` camp tool (\`merge(repo, worktree, branch, target)\`) to merge completed agent worktrees into the target branch. It fetches from the worktree, verifies no dirty target files conflict with incoming changes, and performs a fast-forward (or cherry-picks if target moved), then pushes the target to its upstream, returning the new head and \`push\` (\`pushed\`, \`no-upstream\`, \`queued\` or \`failed\`). A failure before the push puts the target back at the sha it started from and returns ok false, so merge again once the cause is fixed. A \`failed\` push leaves the merge in place and files the ASK ME card to Lime with the push error itself (\`askError\` is set when it could not); never force-push, and never close the card as if it were published. Camp's own merge routes (auto-merge, approved, review-passed) land and push the same way, so do not hand-run merge or push for a card Camp already merged.
 
 ## The Backlog (cards shelved for later)
 When Lime shelves a card (\`BACKLOG:\` mail, or he asks you to), set \`backloggedAt\` to the current ISO

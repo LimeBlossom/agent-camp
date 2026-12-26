@@ -1,7 +1,7 @@
 // HiveManager: done gates (review passed, refuseDone*, piece-held and held dones).
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
 import { cardAuthor, cardOwner } from '../shared/settleHandoff';
-import { type CleanupResult, cleanupMergedWorktree, handoffWorktreeOf } from './approvedMerge';
+import { type ApproveAction, type CleanupResult, cleanupMergedWorktree, handoffWorktreeOf } from './approvedMerge';
 import { CLEANUP_RETRY_EVERY_MS, addPendingCleanup, retryPendingCleanups } from './cleanupRetry';
 import { GitReadPending, type GitReadResult } from './asyncGitReads';
 import { type ReviewPassed, type ReviewPassedAttempt, attemptReviewPassedMerge } from './reviewPassedMerge';
@@ -17,7 +17,8 @@ import { fileHandledInbox } from './inboxFiling';
 import { gateResolutionsOf } from './gateResolution';
 import { hiveScratchRoot } from './workspacePaths';
 import { isBossMailTarget } from './bossMail';
-import { answerHeldReceipt, clearHeldReceipt, symptomHoldSweep, symptomPieceLanded, heldReadSince, inTodo, sendBackCount } from './symptomHold';
+import { answerHeldReceipt, clearHeldReceipt, symptomHoldSweep, heldTodoSweep, symptomPieceLanded, heldReadSince, inTodo, sendBackCount } from './symptomHold';
+import { holdDoneForTypecheckRun, typecheckPieceLanded } from './typecheckHold';
 import { isTestsOnlyRole } from '../shared/agentRole';
 import { join } from 'node:path';
 import { landNote } from './mergeLandPush';
@@ -98,7 +99,11 @@ export function retryApprovedMergeOnDone(this: HiveManager, sender: string, msg:
   const card = resolveHeldDoneCard(msg, ledger, held);
   const action = card?.approveAction;
   if (!card || !action?.pendingRebase) return;
-  this.mergeApprovedCard(card, action, action.pendingRebase.answer);
+  // Stamped before the merge runs: a restart during its tests or review must find an approved merge, not an owed rebase.
+  const rebased: ApproveAction = { ...action, pendingRebase: { ...action.pendingRebase, doneAt: new Date().toISOString() } };
+  this.clearRebaseTimeout(card.id);
+  this.patchTask(card.id, { approveAction: rebased });
+  this.mergeApprovedCard({ ...card, approveAction: rebased }, rebased, action.pendingRebase.answer);
 }
 
 
@@ -340,7 +345,8 @@ export function holdDoneForPiece(this: HiveManager, cardId: string, piece: Piece
   if (prior) this.appendLog({ kind: 'held-done-superseded', id: cardId, from: prior.from, file: prior.archived });
   if (prior) this.noteSupersededHeldDone(cardId, prior.from, `waiting on ${prior.piece}`);
   const card = this.cardRecord(cardId) as HiveTask | null;
-  this.pieceHeldDones.set(cardId, { ...done, piece, head, ...(card ? { sendBacks: sendBackCount(card) } : {}) });
+  // A done sent on a todo card is newer than whatever put the card there: only a later send-back drops it.
+  this.pieceHeldDones.set(cardId, { ...done, piece, head, ...(card ? { sendBacks: sendBackCount(card), ...(inTodo(card) ? { todoSendBacks: sendBackCount(card) } : {}) } : {}) });
   // A held done is an accepted one (the worker is told not to resend it): the Stop gate counts it as this agent's exit.
   this.recordExit(done.from, cardId, 'done');
   this.savePieceHeldDones();
@@ -506,7 +512,7 @@ export function worktreeHead(this: HiveManager, worktree: string, branch?: strin
 
 
 
-/** Whether the piece a held done waits for is on the card now. A typecheck hold re-runs the check only on a new worktree head. */
+/** Whether the piece a held done waits for is on the card now. */
 export function pieceLanded(this: HiveManager, held: PieceHeldDone, card: HiveTask, ledger: readonly unknown[]): boolean {
   const godId = this.registry().godId ?? 'god';
   const probe = { act: 'done', to: godId, subject: '', cardId: card.id };
@@ -516,12 +522,7 @@ export function pieceLanded(this: HiveManager, held: PieceHeldDone, card: HiveTa
   if (held.piece === 'symptomCheck') return symptomPieceLanded.call(this, held, card);
   const worktree = card.testsReady?.worktree;
   if (typeof worktree !== 'string') return true;
-  const head = this.worktreeHead(worktree);
-  if (!head || head === held.head) return false;
-  const verdict = this.doneTypechecks.take(worktree, head);
-  if (verdict.pending) return false;
-  held.head = head;
-  return !verdict.refusal;
+  return typecheckPieceLanded.call(this, card.id, held, worktree, this.worktreeHead(worktree));
 }
 
 
@@ -558,6 +559,14 @@ function tellHeldDoneGone(hive: HiveManager, card: HiveTask, held: PieceHeldDone
 
 
 
+/** A run hold replays with no action from its worker, so a send-back or a new owner since the done drops it. */
+function runHoldSweep(held: PieceHeldDone, card: HiveTask): 'drop' | 'reassigned' | boolean {
+  const owner = cardOwner(card);
+  if (owner && owner !== held.from) return 'reassigned';
+  if (held.sendBacks !== undefined && held.sendBacks !== sendBackCount(card)) return 'drop';
+  return heldTodoSweep(held, card);
+}
+
 /** Card 2186: put back every held done whose piece has landed, as if the worker had just sent it. Returns how many. */
 export function replayPieceHeldDones(this: HiveManager): number {
   this.loadPieceHeldDones();
@@ -568,13 +577,16 @@ export function replayPieceHeldDones(this: HiveManager): number {
   const before = this.pieceHeldDones.size;
   for (const [cardId, held] of [...this.pieceHeldDones]) {
     let card = cardWithId(ledger, cardId) as HiveTask | undefined;
-    const swept = card && held.piece === 'symptomCheck' ? symptomHoldSweep.call(this, cardId, held, card) : false;
+    const swept = !card ? false
+      : held.piece === 'symptomCheck' ? symptomHoldSweep.call(this, cardId, held, card)
+        : held.piece === 'typecheckRun' ? runHoldSweep(held, card) : false;
     if (swept === true) this.savePieceHeldDones();
-    if (!card || card.status === 'done' || card.merge === false || swept === 'drop') {
+    if (!card || card.status === 'done' || card.merge === false || swept === 'drop' || swept === 'reassigned') {
       answerHeldReceipt(this, held, `your done on card ${cardId} is no longer held, because the card moved on. It will not replay.`);
       this.pieceHeldDones.delete(cardId);
       this.appendLog({ kind: 'held-done-piece-dropped', id: cardId, from: held.from, file: held.archived });
-      if (card && card.status !== 'done') tellHeldDoneGone(this, card, held, swept === 'drop' ? 'the card was sent back to todo' : 'the card is now set to close without a merge');
+      const why = swept === 'drop' ? 'the card was sent back' : swept === 'reassigned' ? 'the card changed hands' : 'the card is now set to close without a merge';
+      if (card && card.status !== 'done') tellHeldDoneGone(this, card, held, why);
       continue;
     }
     // A done binds to its sender's cards (doneCard ledgerIndex): on a card released with no author on it, the piece would
@@ -748,7 +760,8 @@ export function refuseDoneWithoutTestsReady(this: HiveManager, msg: HiveMessage,
 
 
 /** A worker's done on a card whose declared worktree does not typecheck is refused back to the worker at once, with the
- *  tsc output: the done is not routed to the Boss, the card is not parked, nothing merges. True when it refused the done. */
+ *  tsc output: the done is not routed to the Boss, the card is not parked, nothing merges. A check that was killed or never
+ *  started holds the done for a re-run instead (typecheckHold.ts). True when it refused or held the done. */
 export function refuseDoneOnTypeError(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean | 'pending' {
   const sender = msg.from;
   const reg = this.registry();
@@ -762,13 +775,22 @@ export function refuseDoneOnTypeError(this: HiveManager, msg: HiveMessage, parti
   const worktree = (r.card.testsReady as { worktree?: unknown } | undefined)?.worktree;
   if (typeof worktree !== 'string') return false;
   const head = this.worktreeHead(worktree);
-  const verdict = this.doneTypechecks.take(worktree, head ?? '');
-  if (verdict.pending) { this.typecheckWaits.set(full, { worktree, head: head ?? '' }); return 'pending'; }
-  this.typecheckWaits.delete(full);
-  const detail = verdict.refusal;
-  if (!detail) return false;
   const id = String(r.card.id);
-  const reason = `card ${id}: this done is refused because the worktree ${worktree} does not typecheck, so nothing was merged or parked and the Boss was not told. Fix the type errors and commit.\n${detail}\n${PIECE_HOLD_NOTE}`;
+  this.loadPieceHeldDones();
+  // take() answers a missing folder as a pass, so a done resent over a run hold with an unreadable head never reaches it.
+  const unreadableResend = !head && this.pieceHeldDones.get(id)?.piece === 'typecheckRun';
+  const verdict = unreadableResend ? undefined : this.doneTypechecks.take(worktree, head ?? '');
+  if (verdict?.pending) { this.typecheckWaits.set(full, { worktree, head: head ?? '' }); return 'pending'; }
+  this.typecheckWaits.delete(full);
+  if (verdict?.outcome === 'passed') return false;
+  if (!verdict || verdict.outcome === 'no-verdict') {
+    const note = `card ${id}: your done is held, not lost: its typecheck was killed or never started, which says nothing about your code. The harness runs it again on this head and then delivers the done itself, so send nothing more for it.`;
+    this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: true, id, note });
+    holdDoneForTypecheckRun.call(this, id, { from: sender, full, archived }, head, verdict);
+    this.store.rename(full, archived);
+    return true;
+  }
+  const reason = `card ${id}: this done is refused because the worktree ${worktree} does not typecheck, so nothing was merged or parked and the Boss was not told. Fix the type errors and commit.\n${verdict.detail}\n${PIECE_HOLD_NOTE}`;
   this.appendLog({ kind: 'done-refused-typecheck', from: sender, id, reason });
   this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason });
   this.send({ to: sender, act: 'inform', subject: `Done held on ${id}: typecheck fails`, body: reason }, 'harness');

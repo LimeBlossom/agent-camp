@@ -22,6 +22,7 @@ import type { ModelTiers, Tier } from '@shared/modelTiers';
 import modelCatalog from '@shared/modelCatalog.json';
 import type { CatalogModel, ModelCatalog } from '@shared/modelCatalogPayload';
 import { specialityText } from '@shared/modelCatalogCheck';
+import type { ContextLimits } from '@shared/autoCompact';
 
 export {
   AGENT_PROVIDER_PRESETS,
@@ -173,6 +174,8 @@ export interface HarnessConfig {
    *  both halves on read, so the renderer can treat the sub-keys as present
    *  (mirrors src/main/config.ts). */
   contextTrigger?: ContextTriggerConfig;
+  /** Pichu's and the workers' default compaction points (main's config.ts). */
+  contextLimits?: ContextLimits;
   bossInboxNudge?: Partial<BossInboxNudgeConfig>;
   /** Inbound HTTP endpoints, one per caller — replaces the legacy trio above. */
   webhookTriggers?: WebhookTrigger[];

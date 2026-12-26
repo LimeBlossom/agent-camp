@@ -4,6 +4,7 @@
 import { dirname, basename, join, resolve, sep } from 'node:path';
 import { codeStateOf, gitRunner, UNITY_CAPTURE_GIT_TIMEOUT_SEC_DEFAULT, type GitRun } from './unityCodeState';
 import { agentStamp } from './agentTime';
+import { gateLookOwedAt } from './gateResolution';
 
 export const UNITY_CAPTURE_LIMIT_DEFAULT = 1;
 export const UNITY_UI_CAPTURE_LIMIT_DEFAULT = 2;
@@ -93,16 +94,27 @@ export function limeFeedbackAt(card: Record<string, unknown> | null): number {
 
 export interface Round { key: string; kind: CaptureKind; state: string; at: number; dirs: string[] }
 /** `at` is when the run started; `roots` are the project paths it may have written its images to. */
-export interface Pending { key: string; kind: CaptureKind; state: string; run: string; free: boolean; at: number; since: number; roots: string[] }
-export interface CaptureLedger { rounds: Round[]; pending: Record<string, Pending> }
+export interface Pending { key: string; kind: CaptureKind; state: string; run: string; free: boolean; at: number; since: number; roots: string[]; owed?: string }
+/** An owed gate look (see gateLookOwedAt) once a run has taken it: at which code state, and whether it left an image. */
+export interface Look { owed: string; state: string; used?: boolean }
+export interface CaptureLedger { rounds: Round[]; pending: Record<string, Pending>; looks: Record<string, Look> }
 export interface CaptureFacts {
   key: string; kind: CaptureKind; state: string; free: boolean;
   limit: number; grant: number; since: number; cardId: string | null; agentId: string; roots: string[];
+  /** The gate look owed at this code state. */
+  owed?: string;
 }
 export type CaptureVerdict = { action: 'allow' } | { action: 'wait'; reason: string } | { action: 'refuse'; reason: string };
 
+/** An owed look is one look: it covers the code state it was first taken at, and no other. */
+function takesOwedLook(ledger: CaptureLedger, f: CaptureFacts): boolean {
+  if (!f.owed || f.free || f.limit === 0) return false;
+  const taken = ledger.looks[f.key];
+  return !taken || taken.owed !== f.owed || taken.state === f.state;
+}
+
 export function judgeCapture(ledger: CaptureLedger, f: CaptureFacts, live: (run: string) => boolean): CaptureVerdict {
-  if (f.free || f.limit === 0) return { action: 'allow' };
+  if (f.free || f.limit === 0 || takesOwedLook(ledger, f)) return { action: 'allow' };
   const mine = (r: { key: string; kind: CaptureKind }): boolean => r.key === f.key && r.kind === f.kind;
   const counted = ledger.rounds.filter((r) => mine(r) && r.at > f.since);
   const running = Object.values(ledger.pending).filter((p) => mine(p) && !p.free && p.at > f.since && live(p.run));
@@ -206,7 +218,9 @@ export class CaptureLimit {
     for (const queued of this.reads.keys()) if (!this.deps.fs().existsSync(queued)) this.reads.delete(queued);
     const ledger = this.load();
     for (const [dir, p] of Object.entries(ledger.pending)) if (!this.live(p.run)) delete ledger.pending[dir];
-    ledger.pending[resultsDir] = { key: f.key, kind: f.kind, state: f.state, run, free: f.free, at: this.deps.now(), since: f.since, roots: f.roots };
+    const owed = takesOwedLook(ledger, f) ? f.owed : undefined;
+    if (owed && ledger.looks[f.key]?.owed !== owed) ledger.looks[f.key] = { owed, state: f.state };
+    ledger.pending[resultsDir] = { key: f.key, kind: f.kind, state: f.state, run, free: f.free || !!owed, at: this.deps.now(), since: f.since, roots: f.roots, owed };
     this.save();
   }
 
@@ -215,7 +229,8 @@ export class CaptureLimit {
     this.ended++;
     const p = this.load().pending[resultsDir];
     if (!p) return;
-    if (!ok || p.free) return this.settle(resultsDir, p, null);
+    // An owed look is free, but used only by a run that left something to look at.
+    if (!ok || (p.free && !p.owed)) return this.settle(resultsDir, p, null);
     if (outputs.some((o) => MEDIA.test(o))) return this.settle(resultsDir, p, resultsDir);
     this.counting.add(p.run);
     void this.findMedia(p.roots, p.at - MTIME_SLACK_MS)
@@ -232,11 +247,16 @@ export class CaptureLimit {
     return this.counting.has(run) || this.deps.live(run);
   }
 
-  /** Drops the pending run, and counts it when `where` names the folder its images are in. */
+  /** Drops the pending run. `where` names the folder its images are in: the run is then counted, or has used its owed look.
+   *  An owed look that no run used or still holds is owed again. */
   private settle(resultsDir: string, p: Pending, where: string | null): void {
     const ledger = this.load();
     delete ledger.pending[resultsDir];
-    if (where) {
+    const look = p.owed ? ledger.looks[p.key] : undefined;
+    if (look && look.owed === p.owed) {
+      if (where) look.used = true;
+      else if (!look.used && !Object.values(ledger.pending).some((q) => q.key === p.key && q.owed === p.owed && this.live(q.run))) delete ledger.looks[p.key];
+    } else if (where && !p.owed) {
       const round = ledger.rounds.find((r) => r.key === p.key && r.kind === p.kind && r.state === p.state && r.at > p.since);
       if (round) {
         round.at = Math.min(round.at, p.at);
@@ -296,7 +316,7 @@ export class CaptureLimit {
     const cardId = card ? req.cardId : null;
     return {
       key: cardId ?? `agent:${req.agentId}:${git.repo}:${git.branch ?? req.project}`,
-      kind, state: git.state, free: git.free, limit: captureLimitFor(kind, s), grant: count(card?.captureGrant, 0),
+      kind, state: git.state, free: git.free, owed: gateLookOwedAt(card, git.state), limit: captureLimitFor(kind, s), grant: count(card?.captureGrant, 0),
       since: limeFeedbackAt(card), cardId, agentId: req.agentId, roots: outputRoots(req.project, req.env)
     };
   }
@@ -313,7 +333,7 @@ export class CaptureLimit {
     try { if (file && this.deps.fs().existsSync(file)) read = JSON.parse(this.deps.fs().readFileSync(file, 'utf8')) as Partial<CaptureLedger>; } catch (e) {
       this.deps.log({ kind: 'unity-capture-limit-skipped', reason: `could not read ${file}: ${String(e)}` });
     }
-    return (this.ledger = { rounds: Array.isArray(read.rounds) ? read.rounds : [], pending: read.pending ?? {} });
+    return (this.ledger = { rounds: Array.isArray(read.rounds) ? read.rounds : [], pending: read.pending ?? {}, looks: read.looks ?? {} });
   }
 
   private save(): void {

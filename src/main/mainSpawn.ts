@@ -1306,7 +1306,8 @@ export async function spawnAgentProcess(opts: AgentSpawnOptions, owner: Electron
     opts.env = { ...(opts.env ?? {}), ...extra };
   }
   // After model selection and hive injection, so every launch path gets its cap; withSettingsEnv below makes it win over the user's settings.
-  Object.assign(opts, contextLaunch(opts, provider, contextRule('compact'), compactAtFor(agentId, readConfig().agentAutoCompactAt?.[agentId])));
+  const { agentAutoCompactAt, contextLimits } = readConfig();
+  Object.assign(opts, contextLaunch(opts, provider, contextRule('compact'), compactAtFor(agentId, agentAutoCompactAt?.[agentId], contextLimits), contextLimits?.workers));
   // Its subagents follow the session's own model rather than the Sonnet worker default.
   if (sonnetBan && opts.env) delete opts.env.CLAUDE_CODE_SUBAGENT_MODEL;
   if (localOnly !== isLocalOnlyAgent(readConfig(), agentId)) {

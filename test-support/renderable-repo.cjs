@@ -135,7 +135,7 @@ const WORKER_LAUNCH = 'src/main/workerLaunch.ts';
 /** Grows a bundled message template, the setup prompt seed, or a worker's launch config (rendered, so net higher). */
 const messageTemplateGrows = { [MESSAGE_TEMPLATES]: (s) => replaceOnce(s, "    'You have {{count}}", "    'Read each one in full. You have {{count}}", MESSAGE_TEMPLATES) };
 const setupPromptGrows = { [TOOL_CATALOG]: (s) => replaceOnce(s, "'Set up my missing local tooling.", "'Set up my missing local tooling now, one tool at a time.", TOOL_CATALOG) };
-const workerLaunchGrows = { [WORKER_LAUNCH]: (s) => replaceOnce(s, "CLAUDE_CODE_AUTO_COMPACT_WINDOW: '250000'", "CLAUDE_CODE_AUTO_COMPACT_WINDOW: '2500000'", WORKER_LAUNCH) };
+const workerLaunchGrows = { [WORKER_LAUNCH]: (s) => replaceOnce(s, "WORKER_SUBAGENT_MODEL = 'sonnet'", "WORKER_SUBAGENT_MODEL = 'sonnet-5-6'", WORKER_LAUNCH) };
 /** A thought-bubble phrase: the UI shows it, no model reads it. */
 const toolDetailGrows = { [TOOL_DETAIL]: (s) => replaceOnce(s, "'updating the to-do list'", "'updating the to-do list for the card'", TOOL_DETAIL) };
 /** Adds a startFresh call to hive.ts: wake code the harness cannot price. */

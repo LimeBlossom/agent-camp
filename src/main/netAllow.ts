@@ -103,8 +103,18 @@ const WEB_TOOL_NAME = /^(?:WebFetch|WebSearch|web_search|web_fetch|web_search_ca
 export const BOSS_WEB_DENY = 'Denied by Camp: the Boss has no web access, whatever the guard override (Lime ruling 2026-12-08: a prompt-injected Boss does far more damage than a worker). '
   + 'Put the need on a worker card: a worker reads the page under that card\'s network allowlist and reports back, and you read only the report.';
 
-/** Deny reason when the Boss's tool call reads the web, else undefined. Loopback only is allowed. No override lifts it. */
+/** Every Claude in Chrome tool, matched by server so one added later is refused by default. */
+const CHROME_TOOL_PREFIX = 'mcp__claude-in-chrome__';
+/** The only ones the Boss may call: is the extension connected, and close a left-over tab. */
+const BOSS_CHROME_ALLOWED: ReadonlySet<string> = new Set(['tabs_context_mcp', 'tabs_close_mcp'].map((t) => CHROME_TOOL_PREFIX + t));
+
+export const BOSS_CHROME_DENY = 'Denied by Camp: the Boss has no web access, and that covers every page in Claude in Chrome, local addresses included (Lime ruling 2026-12-08: a prompt-injected Boss does far more damage than a worker). '
+  + 'Put the need on a worker card tagged needs ["chrome"] and read only that worker\'s report.';
+
+/** Deny reason when the Boss's tool call reads the web, else undefined. A shell call to loopback only is allowed; a
+ *  Chrome page tool is refused at any address. No override lifts it. */
 export function bossWebDecision(toolName: string | undefined, input: unknown): string | undefined {
+  if (toolName?.startsWith(CHROME_TOOL_PREFIX)) return BOSS_CHROME_ALLOWED.has(toolName) ? undefined : BOSS_CHROME_DENY;
   if (toolName && WEB_TOOL_NAME.test(toolName)) return BOSS_WEB_DENY;
   const command = shellCommandOf(toolName, input);
   if (command === null || !(BOSS_NET_TOOL_RE.test(withoutQuotedText(command)) || NET_CALL_RE.test(command))) return undefined;

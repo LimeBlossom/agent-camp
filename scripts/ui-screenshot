@@ -21,6 +21,7 @@ const SETTINGS_SECTIONS = [
   'Prerequisites',
   'Agents & Models',
   'Autonomy & Budgets',
+  'Context limits',
   'Connections',
   'Voice',
   'Memory & Knowledge',

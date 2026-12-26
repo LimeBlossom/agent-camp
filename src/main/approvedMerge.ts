@@ -37,6 +37,8 @@ export interface PendingRebase {
   /** `git patch-id --stable` of the approved commits; the rebased branch must match. */
   patchIds: string[];
   attempts: number;
+  /** When the worker's done for it arrived: from then the merge is the harness's again. */
+  doneAt?: string;
 }
 
 /** Lime's answered approval of a merge ask, kept on the card for good (card 2157): it covers the pinned head and any
@@ -86,6 +88,8 @@ export const APPROVED_REBASE_TIMEOUT_MS = 30 * 60 * 1000;
 
 /** Preflight checks whose failure is infrastructure, with their cause (card 5370). */
 const INFRA_CHECKS: Partial<Record<PreflightCheck['name'], InfraCause>> = { 'clean-tree': 'target-repo', 'worktree-tip': 'worktree', 'test-env': 'worktree' };
+/** A check with no verdict was killed or never started, so the approval is held and retried, whatever the check. */
+const checkInfra = (c: PreflightCheck): InfraCause | undefined => c.status === 'no-verdict' ? 'host-limit' : INFRA_CHECKS[c.name];
 
 const ASK_KEYS = ['type', 'repo', 'worktree', 'branch', 'target', 'head'] as const;
 const STORED_KEYS = new Set<string>([...ASK_KEYS, 'q', 'askedAt', 'tokensAtAsk', 'pendingRebase', 'infraHold']);
@@ -220,14 +224,52 @@ const short = (sha: string): string => sha.slice(0, 8);
 /** Generated build outputs: a rebase that rebuilds them changes the diff, not what Lime approved (card 928). */
 export const GENERATED_PATHSPEC = ['--', '.', ':(exclude,glob)**/*.dll', ':(exclude,glob)**/*.pdb', ':(exclude,glob)**/*.exe'];
 
-/** Patch ids of the commits in range. Generated binaries are excluded unless withGenerated (the legacy ids older approvals recorded). */
+/** The merge commits in range that carry content of their own: what was committed is not git's own merge of the parents (a
+ *  file added in the merge, a conflict resolved by hand), or there are more than two parents, which git cannot redo to
+ *  compare. A merge that only brings the target in is none. Null when git cannot say. */
+export function ownContentMerges(repo: string, range: string, withGenerated = false): string[] | null {
+  const merges = git(repo, ['rev-list', '--merges', '--parents', range]);
+  if (merges.status !== 0) return null;
+  const own: string[] = [];
+  for (const line of merges.stdout.split('\n').filter(Boolean)) {
+    const [sha, ...parents] = line.split(' ');
+    if (parents.length > 2) { own.push(sha); continue; }
+    const edits = git(repo, ['show', '--remerge-diff', '-p', '--no-color', '--no-ext-diff', '--no-textconv', '--format=', sha, ...(withGenerated ? [] : GENERATED_PATHSPEC)]);
+    if (edits.status !== 0) return null;
+    if (edits.stdout.trim()) own.push(sha);
+  }
+  return own;
+}
+
+/** What the commits in range change: the patch id of each commit, and the sha of each merge commit with content of its own,
+ *  which has no patch id. So two ranges that compare equal hold the same work, and such a merge equals only itself.
+ *  Generated binaries are excluded unless withGenerated (the legacy ids older approvals recorded). */
 export function patchIds(repo: string, range: string, withGenerated = false, inOrder = false): string[] | null {
   const log = git(repo, ['log', '-p', '--no-color', '--no-merges', '--no-ext-diff', '--format=medium', range, ...(withGenerated ? [] : GENERATED_PATHSPEC)]);
   if (log.status !== 0) return null;
   const ids = git(repo, ['patch-id', '--stable'], log.stdout);
   if (ids.status !== 0) return null;
-  const found = ids.stdout.split('\n').map((l) => l.split(' ')[0]).filter(Boolean);
+  const own = ownContentMerges(repo, range, withGenerated);
+  if (!own) return null;
+  const found = [...ids.stdout.split('\n').map((l) => l.split(' ')[0]).filter(Boolean), ...own];
   return inOrder ? found : found.sort();
+}
+
+/** Whether the commits past `target` on `to` are the ones on `from`, so a review of `from` stands for `to`. */
+export function samePatches(repo: string, target: string, from: string, to: string): boolean {
+  const was = patchIds(repo, `${target}..${from}`);
+  const now = patchIds(repo, `${target}..${to}`);
+  return !!was?.length && !!now && was.join() === now.join();
+}
+
+/** Whether `tip`, or a head the gate resolved it from, holds the approved commits: the recorded `ids`, or those of the approved
+ *  `head` itself (a record can predate a change in what patch ids list). */
+export function holdsApproved(repo: string, target: string, approved: { head: string; ids: readonly string[] }, tip: string, resolutions: readonly GateResolution[] = []): boolean {
+  const recorded = [...approved.ids].sort().join();
+  return [tip, ...resolvedFromChain(resolutions, tip)].some((sha) => {
+    const now = patchIds(repo, `${target}..${sha}`);
+    return !!now?.length && (now.join() === recorded || samePatches(repo, target, approved.head, sha));
+  });
 }
 
 const shortBranch = (b: string): string => b.replace(/^refs\/heads\//, '');
@@ -311,11 +353,14 @@ export function limeApprovalNewCommits(card: { limeApproval?: unknown } | null |
   if (!a || typeof a !== 'object') return null;
   const approved = (a as Partial<LimeApproval>).patchIds;
   if (!Array.isArray(approved) || !approved.length) return null;
-  const log = git(repo, ['log', '--no-merges', '--format=%H %s', `${target}..${rev}`]);
-  if (log.status !== 0) return null;
+  const range = `${target}..${rev}`;
+  const log = git(repo, ['log', '--no-merges', '--format=%H %s', range]);
+  const merges = ownContentMerges(repo, range);
+  const mergeLog = merges?.length ? git(repo, ['log', '--no-walk', '--format=%H %s', ...merges]) : { status: 0, stdout: '' };
+  if (log.status !== 0 || !merges || mergeLog.status !== 0) return null;
   const left = approved.map(String);
   const fresh: string[] = [];
-  for (const line of log.stdout.split('\n').filter(Boolean)) {
+  for (const line of [log, mergeLog].flatMap((l) => l.stdout.split('\n')).filter(Boolean)) {
     const sha = line.split(' ')[0];
     const at = [patchIds(repo, `${sha}^!`)?.[0], patchIds(repo, `${sha}^!`, true)?.[0]].reduce((n, id) => n >= 0 || !id ? n : left.indexOf(id), -1);
     const id = at >= 0 ? left[at] : undefined;
@@ -339,7 +384,9 @@ export type SettledAttempt =
   /** `why` is why the harness could not land the commits itself (a conflict, a red test, a moved target); the worker gets it. */
   | { kind: 'needs-rebase'; approvedHead: string; patchIds: string[]; why: string }
   /** `infra`: the failure is the infrastructure's (card 5370), so Lime's approval is kept and the merge retried. */
-  | { kind: 'exception'; reason: string; checks?: PreflightCheck[]; infra?: InfraCause };
+  | { kind: 'exception'; reason: string; checks?: PreflightCheck[]; infra?: InfraCause }
+  /** The Boss held the card while the tests ran: the tested commits stay off the target. */
+  | { kind: 'boss-held'; reason: string };
 
 /** The cherry-picked commits are on the target and their scoped tests are running off the main thread. `done`
  *  settles once the run ends: a green run is merged, a red one is put back and comes back as needs-rebase. The
@@ -351,7 +398,10 @@ export type MergeAttempt = SettledAttempt | ReviewHold | { kind: 'tests-pending'
 export type ReviewStatus =
   | { state: 'clean' | 'pending' | 'none' | 'failed' | 'unavailable' }
   | { state: 'infra'; reason: string }
-  | { state: 'blocking'; blocking: string[] };
+  | { state: 'blocking'; blocking: string[] }
+  | ({ state: 'writing-hold' } & WritingQuestion);
+/** Card 827: what the game-writing gate asks about a head: wording for Lime to keep or cut, or skill loads the Boss checks. */
+export interface WritingQuestion { textAsk?: string[]; unknownLoads?: string[] }
 export type ReviewLookup = (head: string) => ReviewStatus;
 
 /** The approved head may not land yet: its merge review is not in (`wait`) or has unresolved blocking findings (`blocked`). */
@@ -359,7 +409,10 @@ export type ReviewHold =
   | { kind: 'review-wait'; head: string; running: boolean }
   /** No engine could run the review (credit exhausted, refused): no verdict, so the merge is held and the review asked again. */
   | { kind: 'review-unrunnable'; head: string; reason: string }
-  | { kind: 'review-blocked'; head: string; blocking: string[] };
+  | { kind: 'review-blocked'; head: string; blocking: string[] }
+  | ({ kind: 'writing-hold'; head: string } & WritingQuestion);
+
+const writingHold = (head: string, w: WritingQuestion): ReviewHold => ({ kind: 'writing-hold', head, textAsk: w.textAsk, unknownLoads: w.unknownLoads });
 
 /** Whether the merge review lets `tip` land. A rebased tip with the pinned head's patch ids stands on the pinned head's
  *  review when that exists: clean lets it land, blocking findings block it. Null when it may land. */
@@ -367,6 +420,7 @@ function reviewHold(action: ApproveAction, tip: string, review: ReviewLookup, re
   const own = review(tip);
   if (own.state === 'clean' || own.state === 'unavailable') return null;
   if (own.state === 'blocking') return { kind: 'review-blocked', head: tip, blocking: own.blocking };
+  if (own.state === 'writing-hold') return writingHold(tip, own);
   if (own.state === 'infra') return { kind: 'review-unrunnable', head: tip, reason: own.reason };
   if (own.state === 'failed') return { kind: 'exception', reason: `the merge review of ${short(tip)} failed, so the harness did not land it`, infra: 'review-service' };
   // A head the gate resolved a conflict on stands on the review of the head it was resolved from.
@@ -374,14 +428,14 @@ function reviewHold(action: ApproveAction, tip: string, review: ReviewLookup, re
     const earlier = review(from);
     if (earlier.state === 'clean') return null;
     if (earlier.state === 'blocking') return { kind: 'review-blocked', head: tip, blocking: earlier.blocking };
+    if (earlier.state === 'writing-hold') return writingHold(tip, earlier);
   }
   if (!tip.toLowerCase().startsWith(action.head.toLowerCase())) {
     const pinned = review(action.head);
-    if (pinned.state === 'clean' || pinned.state === 'blocking') {
-      const was = patchIds(repo, `${target}..${action.head}`);
-      const now = patchIds(repo, `${target}..${tip}`);
-      if (was && now && was.length && was.join() === now.join()) {
-        return pinned.state === 'blocking' ? { kind: 'review-blocked', head: tip, blocking: pinned.blocking } : null;
+    if (pinned.state === 'clean' || pinned.state === 'blocking' || pinned.state === 'writing-hold') {
+      if (samePatches(repo, target, action.head, tip)) {
+        if (pinned.state === 'writing-hold') return writingHold(tip, pinned);
+        return pinned.state === 'blocking' ?{ kind: 'review-blocked', head: tip, blocking: pinned.blocking } : null;
       }
     }
   }
@@ -398,7 +452,7 @@ const BRANCH_GONE = /couldn't find remote ref/i;
  *  reviewed the tests before asking), then `git merge --ff-only` of the fetched tip in
  *  the target repo. `expectPatchIds` is set on the retry after a rebase: the rebased
  *  commits must carry the same changes Lime approved. Does not push (the caller does). */
-export function attemptApprovedMerge(action: ApproveAction, expectPatchIds?: string[], review?: ReviewLookup, resolutions: readonly GateResolution[] = []): MergeAttempt {
+export function attemptApprovedMerge(action: ApproveAction, expectPatchIds?: string[], review?: ReviewLookup, resolutions: readonly GateResolution[] = [], held?: () => boolean): MergeAttempt {
   const invalid = validateApproveAction(action, 'stored');
   if (invalid) return { kind: 'exception', reason: invalid };
   const { repo, worktree, branch, target } = action;
@@ -414,9 +468,8 @@ export function attemptApprovedMerge(action: ApproveAction, expectPatchIds?: str
   const tip = git(repo, ['rev-parse', '--verify', '-q', 'FETCH_HEAD^{commit}']).stdout.trim();
   if (!tip) return { kind: 'exception', reason: `could not read the fetched tip of ${branch}`, checks: pf.checks, infra: 'fetch' };
   const resolvedFrom = resolvedFromChain(resolutions, tip);
-  const sameIds = (a: string[] | null, b: readonly string[]): boolean => !!a && a.join() === [...b].sort().join();
   if (!expectPatchIds && !tip.toLowerCase().startsWith(action.head.toLowerCase()) && !resolvedFrom.some((from) => from.startsWith(action.head.toLowerCase()))) {
-    return { kind: 'exception', reason: `${branch} head is ${short(tip)}, which moved since the ask (asked about ${short(action.head)})` };
+    return { kind: 'exception', reason: `${branch} head is ${short(tip)}, which moved since the ask, so the approval of ${short(action.head)} does not cover it` };
   }
   const wtCheck = pf.checks.find((c) => c.name === 'worktree');
   const worktreeProblem: WorktreeProblem | undefined = wtCheck?.status === 'fail' ? { detail: wtCheck.detail, broken: wtCheck.broken === true } : undefined;
@@ -437,26 +490,21 @@ export function attemptApprovedMerge(action: ApproveAction, expectPatchIds?: str
 
   // The fast-forward moves the target checkout only, so the worker's tree being edited, untracked
   // or broken does not stop it; a problem there is reported with the result instead.
-  const failing = pf.checks.filter((c) => c.status === 'fail' && c.name !== 'worktree');
+  const failing = pf.checks.filter((c) => (c.status === 'fail' || c.status === 'no-verdict') && c.name !== 'worktree');
   const others = failing.filter((c) => c.name !== 'fast-forward');
   if (others.length) {
     const reason = others.map((c) => `${c.name}: ${c.detail}`).join('; ');
     // A dirty target repo or a worktree the checks could not use is infrastructure; trailers or stray files are the worker's.
-    const infra = others.every((c) => INFRA_CHECKS[c.name]) ? classifyInfra(INFRA_CHECKS[others[0].name], reason) : undefined;
+    const infra = others.every(checkInfra) ? classifyInfra(checkInfra(others[0]), reason) : undefined;
     return { kind: 'exception', reason: worktreeProblem ? `${reason}. Separately, ${worktreeProblem.detail}` : reason, checks: pf.checks, ...(infra ? { infra } : {}) };
   }
   // A head resolved from one that carries the approved patch ids stands for them: its own ids are what the checks below expect.
-  const expected = expectPatchIds && resolvedFrom.some((from) => sameIds(patchIds(repo, `${target}..${from}`), expectPatchIds))
-    ? patchIds(repo, `${target}..${tip}`) ?? expectPatchIds : expectPatchIds;
+  const same = !expectPatchIds || holdsApproved(repo, target, { head: action.head, ids: expectPatchIds }, tip, resolutions);
+  const expected = same && expectPatchIds ? patchIds(repo, `${target}..${tip}`) ?? expectPatchIds : expectPatchIds;
   // The target moved past the branch base: the harness cherry-picks the approved commits itself, as the merge tool does.
-  if (ff.status === 'fail') return landByCherryPick(repo, target, tip, branch, expected, worktreeProblem);
+  if (ff.status === 'fail') return landByCherryPick(repo, target, tip, branch, expected, worktreeProblem, held);
 
-  if (expected) {
-    const now = patchIds(repo, `${target}..${tip}`);
-    if (!now || now.join() !== [...expected].sort().join()) {
-      return { kind: 'exception', reason: `the rebased ${branch} (${short(tip)}) differs from the commits Lime approved, so it needs a fresh review` };
-    }
-  }
+  if (!same) return { kind: 'exception', reason: `the rebased ${branch} (${short(tip)}) differs from the commits Lime approved, so it needs a fresh review` };
   const before = git(repo, ['rev-parse', 'HEAD']).stdout.trim();
   // Card 784: the merge tool moves the same checkout; one writer at a time.
   const lockedMerge = withRepoMergeLock(repo, `gate: ${branch} -> ${target}`, () => git(repo, ['merge', '--ff-only', tip]));
@@ -552,7 +600,7 @@ export function killTestRun(child: ChildProcess, platform: NodeJS.Platform = pro
  *  scratch worktree and their scoped tests run there. Only a green run fast-forwards the target to them, so the live target never
  *  holds an untested commit: a crash, a merge landing meanwhile or a red run leaves it as it was. A conflict or a red test returns
  *  needs-rebase with the reason, so the worker gets the rebase request. Does not push (the caller does). */
-function landByCherryPick(repo: string, target: string, tip: string, branch: string, expectPatchIds: string[] | undefined, worktreeProblem: WorktreeProblem | undefined): MergeAttempt {
+function landByCherryPick(repo: string, target: string, tip: string, branch: string, expectPatchIds: string[] | undefined, worktreeProblem: WorktreeProblem | undefined, held?: () => boolean): MergeAttempt {
   const mb = git(repo, ['merge-base', target, tip]);
   const base = mb.stdout.trim();
   if (mb.status !== 0 || !base) return { kind: 'exception', reason: `could not find where ${branch} forks from ${target}` };
@@ -607,6 +655,7 @@ function landByCherryPick(repo: string, target: string, tip: string, branch: str
       if (!suite.ok && suite.infra) return { kind: 'exception', reason: `the scoped tests could not run on ${target}: ${suite.detail}`, infra: suite.infra };
       if (!suite.ok) return { kind: 'needs-rebase', approvedHead: tip, patchIds: ids, why: `the scoped tests are red on ${target} with the commits applied: ${suite.detail}` };
       const picked = git(scratch, ['rev-parse', 'HEAD']).stdout.trim();
+      if (held?.()) return { kind: 'boss-held', reason: 'the Boss held the card while the scoped tests ran' };
       const lockedFf = withRepoMergeLock(repo, `gate: ${branch} -> ${target}`, () => git(repo, ['merge', '--ff-only', picked]));
       if (!lockedFf.ok) return { kind: 'exception', reason: lockedFf.error, infra: 'git-race' };
       const ff = lockedFf.value;

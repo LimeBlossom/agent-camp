@@ -23,7 +23,8 @@ import type { AgentBalancerPatch, AgentBalancerState, AgentModelEntry } from '..
 import { AppendQueue, LatestWriter } from './asyncFileWriter';
 import { nodeAsyncGit, nodeHiveStore, type HiveStore } from './hiveSeams';
 import { type ApproveAction, git as approvedGit, patchIds } from './approvedMerge';
-import { isCleanRebaseOf } from './cleanRebase';
+import { type GateResolution, resolvedFromChain } from './gateResolution';
+import { holdsUnseenCommit, isCleanRebaseOf } from './cleanRebase';
 import { AsyncGitReads } from './asyncGitReads';
 import type { BossPushRequest, BossPushResult } from './bossPush';
 import type { CampRestartRequest, RestartResult } from './campRestart';
@@ -98,6 +99,7 @@ import * as hiveVisualPass from './hiveVisualPass';
 import * as hiveContext from './hiveContext';
 import * as pendingGateBackfill from './pendingGateBackfill';
 import * as hiveBossHold from './hiveBossHold';
+import * as mergeWait from './mergeWait';
 import * as hiveIo from './hiveIo';
 import * as hiveCampMcp from './hiveCampMcp';
 import * as hivePromptFiles from './hivePromptFiles';
@@ -292,7 +294,6 @@ export class HiveManager {
   ensureDispatcher(...a: Parameters<typeof hiveSetup.ensureDispatcher>) { return hiveSetup.ensureDispatcher.call(this, ...a); }
 
   ensuredHiveRoot: string | null = null;
-  loggedKeptProtocol = new Set<string>();
   refreshInvalidCwd(...a: Parameters<typeof hiveSetup.refreshInvalidCwd>) { return hiveSetup.refreshInvalidCwd.call(this, ...a); }
   cwdValidity(...a: Parameters<typeof hiveSetup.cwdValidity>) { return hiveSetup.cwdValidity.call(this, ...a); }
   ensureAgent(...a: Parameters<typeof hiveSetup.ensureAgent>) { return hiveSetup.ensureAgent.call(this, ...a); }
@@ -503,8 +504,9 @@ export class HiveManager {
   readonly campSuiteCards = new Map<string, string>();
   /** Card 2182: cards whose held done was replayed on the Boss's reviewPassed; their merge closes the card. */
   replayedReviewDones = new Set<string>();
-  /** SHA-256 of each review-accepted-<card>.json the harness wrote, by path: a file of that name with other content was hand-written. */
+  /** SHA-256 of each review-accepted-<card>.json the harness wrote, by path, persisted in replay-hashes.json: a file of that name with other content was hand-written. */
   readonly replayFileHashes = new Map<string, string>();
+  replayHashesLoaded = false;
   redOnBaseRuns = new Set<Promise<void>>();
   redOnBaseDeps: { run: (worktree: string, head: string, cardId?: string, kind?: string) => Promise<RedOnBaseResult | null>; deadlineMs: number } = { run: (w, h, c, k) => redOnBaseFor({ worktree: w, head: h, kind: k }, c, redOnBase), deadlineMs: RED_ON_BASE_DEADLINE_MS };
   testsReadyObserver: ((sender: string, cardId: string, ready: NonNullable<HiveTask['testsReady']>) => void | Promise<{ fired: boolean }>) | null = null;
@@ -923,7 +925,7 @@ export class HiveManager {
   /** How long one WWR gate job (Core fast, compile, EditMode) may run before it is abandoned. */
   gtSuiteJobBoundMs = GT_SUITE_JOB_BOUND_MS;
   /** The last decline of a Boss close, set while that close's merge runs so the close answers with it. */
-  lastCloseDecline: { id?: string; reason: string; cause: string } | null = null;
+  lastCloseDecline: { id?: string; reason: string; cause: string; outcome?: HarnessFfMergeOutcome } | null = null;
   /** A close whose merge was refused or skipped (not already integrated): the card stays open. */
   lastCloseRefusal: { reason: string; landed?: boolean } | null = null;
   /** The merge a close actually landed (or found already integrated): the queued outcome is 'merged' only with this. */
@@ -975,6 +977,8 @@ export class HiveManager {
   readonly batchLandingOrder = new Map<boolean, string[]>();
   /** Per lane and repo: how many dones the next batch gate may combine (CAMP_BATCH_SIZE_MAX). */
   readonly batchWindow = new Map<string, number>();
+  /** Per lane and repo: why the last batch gate judged none of its dones (a crash, a timeout); the next window is then built by rank. A batch that judges one clears it. */
+  readonly batchVoided = new Map<string, string>();
   runGtGate(...a: Parameters<typeof hiveMerge.runGtGate>) { return hiveMerge.runGtGate.call(this, ...a); }
   batchedGateResult(...a: Parameters<typeof hiveMerge.batchedGateResult>) { return hiveMerge.batchedGateResult.call(this, ...a); }
   gtQueuedResult(...a: Parameters<typeof hiveMerge.gtQueuedResult>) { return hiveMerge.gtQueuedResult.call(this, ...a); }
@@ -1129,10 +1133,7 @@ export class HiveManager {
     const [task, action, answer] = a;
     // 2127: a busy repo is checked before Lime's yes is recorded, so an approve bounced off it records nothing.
     const busy = this.approvedRuns.get(action.repo);
-    if (busy) {
-      this.mailBossAnswer(task, action.q ?? '', answer, `${action.target} is busy: the scoped tests for ${busy.cardId} are still running after a cherry-pick. ${task.id} stays as it is; approve again once that run settles.`);
-      return { assignee: null, boss: true };
-    }
+    if (busy) return hiveMerge.bounceOffBusyRepo(this, task, action, answer, busy.cardId);
     return hiveMerge.mergeApprovedCard.call(this, ...a);
   }
   mergeReviewLookup(...a: Parameters<typeof hiveMerge.mergeReviewLookup>) { return hiveMerge.mergeReviewLookup.call(this, ...a); }
@@ -1149,7 +1150,11 @@ export class HiveManager {
   retryUnrunnableReviews(...a: Parameters<typeof hiveMerge.retryUnrunnableReviews>) { return hiveMerge.retryUnrunnableReviews.call(this, ...a); }
   /** Card 5370: approved merges held by an infrastructure failure (approveAction.infraHold) and their retry scan. */
   retryInfraHolds(...a: Parameters<typeof hiveInfraHold.retryInfraHolds>) { return hiveInfraHold.retryInfraHolds.call(this, ...a); }
-  holdInfraMerge(...a: Parameters<typeof hiveInfraHold.holdInfraMerge>) { return hiveInfraHold.holdInfraMerge.call(this, ...a); }
+  /** Card 658: approved merges this process has attempted, as id@head. resumeApprovedMerges tries only the others, so a
+   *  merge that landed but could not close its card is not attempted, and the Boss not mailed, on every scan. */
+  approvedMergeTries = new Set<string>();
+  resumeApprovedMerges(...a: Parameters<typeof hiveInfraHold.resumeApprovedMerges>) { return hiveInfraHold.resumeApprovedMerges.call(this, ...a); }
+  holdInfraMerge(...a:Parameters<typeof hiveInfraHold.holdInfraMerge>) { return hiveInfraHold.holdInfraMerge.call(this, ...a); }
   capInfraHold(...a: Parameters<typeof hiveInfraHold.capInfraHold>) { return hiveInfraHold.capInfraHold.call(this, ...a); }
   infraRetryGate(...a: Parameters<typeof hiveInfraHold.infraRetryGate>) { return hiveInfraHold.infraRetryGate.call(this, ...a); }
   pullInfraHoldOnDone(...a: Parameters<typeof hiveInfraHold.pullInfraHoldOnDone>) { return hiveInfraHold.pullInfraHoldOnDone.call(this, ...a); }
@@ -1322,7 +1327,8 @@ export class HiveManager {
   readonly keptCloseoutAt = new Map<string, number>();
   harnessCardId(...a: Parameters<typeof hiveReview.harnessCardId>) { return hiveReview.harnessCardId.call(this, ...a); }
   openReviewCard(...a: Parameters<typeof hiveReview.openReviewCard>) { return hiveReview.openReviewCard.call(this, ...a); }
-  reviewerPassedAtTip(...a: Parameters<typeof hiveReview.reviewerPassedAtTip>) { return hiveReview.reviewerPassedAtTip.call(this, ...a); }
+  reviewerAcceptStands(...a: Parameters<typeof hiveReview.reviewerAcceptStands>) { return hiveReview.reviewerAcceptStands.call(this, ...a); }
+  reviewerPassedAtTip(...a:Parameters<typeof hiveReview.reviewerPassedAtTip>) { return hiveReview.reviewerPassedAtTip.call(this, ...a); }
   refuseReviewerInform(...a: Parameters<typeof hiveReview.refuseReviewerInform>) { return hiveReview.refuseReviewerInform.call(this, ...a); }
   handleReviewerDone(...a: Parameters<typeof hiveReview.handleReviewerDone>) { return hiveReview.handleReviewerDone.call(this, ...a); }
   reportVerdicts(...a: Parameters<typeof hiveReview.reportVerdicts>) { return hiveReview.reportVerdicts.call(this, ...a); }
@@ -1335,6 +1341,9 @@ export class HiveManager {
   archiveStaleReplays(...a: Parameters<typeof hiveReview.archiveStaleReplays>) { return hiveReview.archiveStaleReplays.call(this, ...a); }
   doneNamesUnmergedBranch(...a: Parameters<typeof hiveReview.doneNamesUnmergedBranch>) { return hiveReview.doneNamesUnmergedBranch.call(this, ...a); }
   unmergedDoneClaims(...a: Parameters<typeof hiveReview.unmergedDoneClaims>) { return hiveReview.unmergedDoneClaims.call(this, ...a); }
+  loadReplayHashes(...a: Parameters<typeof hiveReview.loadReplayHashes>) { return hiveReview.loadReplayHashes.call(this, ...a); }
+  recordReplayHash(...a: Parameters<typeof hiveReview.recordReplayHash>) { return hiveReview.recordReplayHash.call(this, ...a); }
+  isOwnReplayFile(...a: Parameters<typeof hiveReview.isOwnReplayFile>) { return hiveReview.isOwnReplayFile.call(this, ...a); }
   isHarnessReplayText(...a: Parameters<typeof hiveReview.isHarnessReplayText>) { return hiveReview.isHarnessReplayText.call(this, ...a); }
   replayReviewedDone(...a: Parameters<typeof hiveReview.replayReviewedDone>) { return hiveReview.replayReviewedDone.call(this, ...a); }
   claudeChangeStep(...a: Parameters<typeof hiveClaudeChange.claudeChangeStep>) { return hiveClaudeChange.claudeChangeStep.call(this, ...a); }
@@ -1345,22 +1354,20 @@ export class HiveManager {
   reviewInfoOf(...a: Parameters<typeof hiveReview.reviewInfoOf>) { return hiveReview.reviewInfoOf.call(this, ...a); }
   gitAncestor(...a: Parameters<typeof hiveReview.gitAncestor>) { return hiveReview.gitAncestor.call(this, ...a); }
   reviewMergeInfo(...a: Parameters<typeof hiveReview.reviewMergeInfo>) { return hiveReview.reviewMergeInfo.call(this, ...a); }
-  /** True when every commit of the branch tip (over its merge-base with the target) has a patch id in the passed review's commits; a base-only rebase stays covered. */
-  reviewPassedCoversTip(rp: ReviewPassed, info: { repo?: string; head?: string; target?: string; worktree?: string }): boolean {
+  /** True when every commit of the branch tip (over its merge-base with the target) has a patch id in the passed review's commits; a base-only rebase and a conflict the gate resolved stay covered. */
+  reviewPassedCoversTip(rp: ReviewPassed, info: { repo?: string; head?: string; target?: string; worktree?: string }, resolutions: readonly GateResolution[] = []): boolean {
     const cwd = info.worktree ?? info.repo;
     if (!cwd || !info.head || !info.target || !rp.head) return true; // nothing to compare: leave the old routing
     if (info.head === rp.head) return true;
     // The reviewed head lives in the shared object store, so read it from the same repo: a removed rp.worktree must not hide it.
     const rpCwd = cwd;
     const baseOf = (dir: string, head: string) => this.gitRead(dir, ['merge-base', info.target as string, head]).stdout.trim();
-    const tipBase = baseOf(cwd, info.head);
-    const rpBase = baseOf(rpCwd, rp.head);
-    if (!tipBase || !rpBase) return false; // unreadable: treat the pass as stale so a review card opens
-    const tip = patchIds(cwd, `${tipBase}..${info.head}`);
-    const reviewed = patchIds(rpCwd, `${rpBase}..${rp.head}`);
-    if (!tip || !reviewed) return false;
+    const idsOf = (dir: string, head: string) => { const base = baseOf(dir, head); return base ? patchIds(dir, `${base}..${head}`) : null; };
+    const reviewed = idsOf(rpCwd, rp.head);
+    if (!reviewed) return false; // unreadable: treat the pass as stale so a review card opens
     const seen = new Set(reviewed);
-    return tip.every((id) => seen.has(id)) || isCleanRebaseOf(cwd, rp.head, info.head, info.target, approvedGit);
+    return [info.head, ...resolvedFromChain(resolutions, info.head)].some((head) => idsOf(cwd, head)?.every((id) => seen.has(id)))
+      || (isCleanRebaseOf(cwd, rp.head, info.head, info.target, approvedGit) && !holdsUnseenCommit(cwd, rp.head, info.head, info.target, approvedGit));
   }
   cancelMergeForSendBack(...a: Parameters<typeof hiveReview.cancelMergeForSendBack>) { return hiveReview.cancelMergeForSendBack.call(this, ...a); }
   refuseDoneAtSentBackHead(...a: Parameters<typeof hiveReview.refuseDoneAtSentBackHead>) { return hiveReview.refuseDoneAtSentBackHead.call(this, ...a); }
@@ -1542,6 +1549,8 @@ export class HiveManager {
   settleDeadReview(...a: Parameters<typeof hiveContext.settleDeadReview>) { return hiveContext.settleDeadReview.call(this, ...a); }
   clearDeadReviewStamps(...a: Parameters<typeof hiveContext.clearDeadReviewStamps>) { return hiveContext.clearDeadReviewStamps.call(this, ...a); }
   clearStaleReviewHolds(...a: Parameters<typeof hiveContext.clearStaleReviewHolds>) { return hiveContext.clearStaleReviewHolds.call(this, ...a); }
+  waitForCleanTree(...a: Parameters<typeof mergeWait.waitForCleanTree>) { return mergeWait.waitForCleanTree.call(this, ...a); }
+  retryMergeWaits() { return mergeWait.retryMergeWaits.call(this); }
   routeBossHold(...a: Parameters<typeof hiveBossHold.routeBossHold>) { return hiveBossHold.routeBossHold.call(this, ...a); }
   recheckOpenMergeAsks(...a: Parameters<typeof hiveBossHold.recheckOpenMergeAsks>) { return hiveBossHold.recheckOpenMergeAsks.call(this, ...a); }
   sweepBossHolds(...a: Parameters<typeof hiveBossHold.sweepBossHolds>) { return hiveBossHold.sweepBossHolds.call(this, ...a); }

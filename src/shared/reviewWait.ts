@@ -42,6 +42,16 @@ export type SuiteOrderCtx = { batchOrder?: readonly string[]; priority: Readonly
 /** What the picker knows beyond the ledger: its batch landing order per lane, the starvation bound and the decline caps (card 798). */
 export type SuiteOrderInputs = { batchOrder?: (gtLane: boolean) => readonly string[] | undefined; passedOverMax?: number; capOf?: (job: any) => SuiteCap | undefined; skip?: (job: any) => boolean };
 
+/** The ids an open card depends on: what the merge queue and the Unity queue both run first. */
+export function dependedOnIds(ledger: readonly unknown[]): Set<string> {
+  const out = new Set<string>();
+  for (const t of ledger as readonly Card[]) {
+    if (t?.status === 'done' || !Array.isArray(t?.dependsOn)) continue;
+    for (const id of t.dependsOn as string[]) out.add(id);
+  }
+  return out;
+}
+
 /** The pick rank nextCampSuiteJob uses: depended-on cards first, then card priority (lower runs first). A declined job (cap) ranks as low (same tip) or no higher than medium. */
 export function suiteRank(job: { cardId?: string }, ctx: Pick<SuiteOrderCtx, 'priority' | 'depended'>, cap?: SuiteCap): number {
   const own = priorityRank(job.cardId ? ctx.priority.get(job.cardId) : undefined);
@@ -89,12 +99,8 @@ export function reviewWait(card: Card, ledger: readonly Card[], queue: readonly 
   if (!card || !inReview(card)) return null;
   const stranded = (why: string): WaitReason => ({ kind: 'stranded', why, see: STRANDED_SEE });
   if (card.id && queue.some((j) => j.cardId === card.id)) {
-    const priority = new Map<string, unknown>(); const depended = new Set<string>();
-    for (const t of ledger) {
-      if (t?.id) priority.set(t.id, t.priority);
-      if (t?.status === 'done' || !Array.isArray(t?.dependsOn)) continue;
-      for (const d of t.dependsOn as string[]) depended.add(d);
-    }
+    const priority = new Map<string, unknown>(); const depended = dependedOnIds(ledger);
+    for (const t of ledger) if (t?.id) priority.set(t.id, t.priority);
     const mine = queue.find((j) => j.cardId === card.id) as Job;
     const lane = !!mine.gtRepo;
     const order = suiteLaneOrder(queue, { priority, depended, batchOrder: inputs.batchOrder?.(lane), passedOverMax: inputs.passedOverMax, capOf: inputs.capOf, skip: inputs.skip }, lane);

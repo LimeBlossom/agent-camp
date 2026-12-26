@@ -7,7 +7,6 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { logText } = require('../test-support/hive-log.cjs');
 
 // Mock Electron app.getPath('userData') for config.ts tests
 const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-camp-reload-userdata-'));
@@ -231,7 +230,7 @@ test('Item 3: ensureHive writes bundled PROTOCOL.md, PROTOCOL-BOSS.md, and COMMA
   assert.ok(fs.existsSync(path.join(hiveRoot, 'COMMANDS.md')), 'COMMANDS.md must exist on fresh hive');
 });
 
-test('Item 3: ensureHive keeps and logs edited protocols with recorded bundle hashes', async (t) => {
+test('Item 3: ensureHive replaces edited protocols and backs their text up', async (t) => {
   const { dir, hiveRoot, hive } = tmpHive();
   t.after(() => rmTree(dir));
 
@@ -253,25 +252,12 @@ test('Item 3: ensureHive keeps and logs edited protocols with recorded bundle ha
   // Re-run ensureHive (e.g. at app start or before agent spawn)
   hive.ensureHive();
 
-  assert.equal(
-    fs.readFileSync(protocolPath, 'utf8'),
-    customProtocol,
-    'ensureHive must not overwrite an edited PROTOCOL.md'
-  );
-  assert.equal(
-    fs.readFileSync(protocolBossPath, 'utf8'),
-    customBoss,
-    'ensureHive must not overwrite an edited PROTOCOL-BOSS.md'
-  );
-  assert.equal(
-    fs.readFileSync(commandsPath, 'utf8'),
-    customCommands,
-    'ensureHive must not overwrite an edited COMMANDS.md'
-  );
-  await hive.flushWrites();
-  const kept = logText(hive).trim().split('\n')
-    .filter(Boolean).map(JSON.parse).filter((event) => event.kind === 'protocol-file-kept');
-  assert.deepEqual(kept.map((event) => event.file).sort(), ['COMMANDS.md', 'PROTOCOL-BOSS.md', 'PROTOCOL.md']);
+  assert.notEqual(fs.readFileSync(protocolPath, 'utf8'), customProtocol, 'the bundle replaces an edited PROTOCOL.md');
+  assert.notEqual(fs.readFileSync(protocolBossPath, 'utf8'), customBoss, 'the bundle replaces an edited PROTOCOL-BOSS.md');
+  assert.notEqual(fs.readFileSync(commandsPath, 'utf8'), customCommands, 'the bundle replaces an edited COMMANDS.md');
+  const backupDir = path.join(hiveRoot, 'protocol-backups');
+  const backups = fs.readdirSync(backupDir).map((f) => fs.readFileSync(path.join(backupDir, f), 'utf8'));
+  assert.deepEqual(backups.sort(), [customProtocol, customBoss, customCommands].sort());
 });
 
 // ─── Item 4: fs.watch on config.json (debounce + bad JSON survival) ───────────

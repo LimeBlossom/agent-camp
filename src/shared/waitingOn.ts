@@ -17,6 +17,8 @@ export type WaitingOnEntry =
   | { kind: 'lime'; askedAt: string }
   | { kind: 'review'; reviewer: string; head?: string; reviewCard?: string; requestedAt: string }
   | { kind: 'verifying'; branch: string; since: string }
+  /** Card 734: an accepted merge waits for these files' uncommitted edits in the main tree to go; Camp lands it then. */
+  | { kind: 'merge'; files: string[]; since: string }
   | { kind: 'resource'; name: string }
   | { kind: 'backlog'; at: string }
   | { kind: 'closing-time'; at: string }
@@ -173,6 +175,14 @@ function waitsIn(card: unknown, board: BoardIndex): WaitingOnEntry[] {
     });
   }
 
+  if (isRaw(card.mergeWait)) {
+    waits.push({
+      kind: 'merge',
+      files: Array.isArray(card.mergeWait.files) ? card.mergeWait.files.filter((f): f is string => typeof f === 'string') : [],
+      since: typeof card.mergeWait.since === 'string' ? card.mergeWait.since : '',
+    });
+  }
+
   if (isRaw(card.unityBroker) || card.openBrokerRequest === true) {
     waits.push({ kind: 'resource', name: 'unity-broker' });
   }
@@ -202,7 +212,8 @@ function waitsIn(card: unknown, board: BoardIndex): WaitingOnEntry[] {
   if (isRaw(dirty) && !dirtyResolved(card) && !holderIsAssignee(card, dirty)) {
     waits.push({
       kind: 'dirty-worktree',
-      mustAct: dirty.deadHolder === true ? 'boss' : 'holder',
+      // Files in a worker's own folder are on no branch of theirs to commit: only an answer moves them.
+      mustAct: dirty.deadHolder === true || dirty.own === true ? 'boss' : 'holder',
       holder: typeof dirty.holder === 'string' ? dirty.holder : '',
       path: typeof dirty.path === 'string' ? dirty.path : '',
       since: typeof dirty.since === 'string' ? dirty.since : '',
@@ -233,6 +244,7 @@ export function waitLabel(w: WaitingOnEntry): string {
   if (w.kind === 'date') return `date ${w.until}`;
   if (w.kind === 'engine') return `${w.engine} turn`;
   if (w.kind === 'harness-check') return `harness check ${w.check}`;
+  if (w.kind === 'merge') return `merge (uncommitted edits in the main tree: ${w.files.join(', ')})`;
   if (w.kind === 'branch-held') return `branch held by ${w.holder}`;
   if (w.kind === 'dirty-worktree') return w.mustAct === 'boss' ? 'dirty-worktree (Boss must record keep or discard)' : `dirty-worktree (${w.holder} must commit)`;
   return w.kind;

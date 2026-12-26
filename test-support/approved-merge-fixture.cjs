@@ -71,11 +71,11 @@ const commit = (dir, rel, text) => {
 };
 
 /** Lime's main tree on lime/local with a pushed upstream, and a worker worktree inside
- *  the worker's own scratch folder carrying one commit. */
-function makeRepos(t, { worker = 'w1', campSuite = false } = {}) {
+ *  the worker's own scratch folder carrying one commit. `name` is the repo folder, which the player-text rules match on. */
+function makeRepos(t, { worker = 'w1', campSuite = false, name = 'main-repo' } = {}) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'md-approved-merge-'));
   t.after(() => rmTree(tmp));
-  const repo = path.join(tmp, 'main-repo');
+  const repo = path.join(tmp, name);
   const remote = path.join(tmp, 'remote.git');
   const scratch = path.join(tmp, 'scratch');
   const wt = path.join(scratch, worker, 'MD-worker');

@@ -107,6 +107,28 @@ test('row 4: ownerless pool card with reviewPassed -> todo, no review, no review
   assertNotStranded(f.card('p1'), 'wally');
 });
 
+// Card task-20261225005724-lot3ey: the rebase of an approved merge on a released, review-passed card was refused as
+// ownerless pool work, so the approval was dropped and Lime asked again instead of the author being asked to rebase.
+for (const assignment of ['pool', 'manual']) {
+  test(`an approved merge that needs a rebase goes back to the author of a released, passed ${assignment} card`, async (t) => {
+    const action = { q: 'merge p1?', repo: '/r', worktree: '/w', branch: 'wally/p1', target: 'main', head: HEAD };
+    const f = floor(t, [stranded({
+      assignment, handedOff: { at: '2026-12-24T00:00:00.000Z', by: 'wally' }, approveAction: action,
+      humanQA: [{ q: action.q, askedAt: '2026-12-24T00:00:00.000Z' }]
+    })]);
+    f.hive.settleApprovedMerge(f.card('p1'), action, 'good', { kind: 'needs-rebase', approvedHead: HEAD, patchIds: [], why: 'does not fast-forward' });
+    const c = f.card('p1');
+    const rows = await f.rows();
+    assert.deepEqual(rows.filter((r) => r.kind === 'approved-merge-exception'), []);
+    assert.equal(c.assignee, 'wally', 'the author is asked');
+    assert.equal(c.assignment, 'manual', 'a held approval keeps the card out of the pool');
+    assert.equal(c.status, 'todo');
+    assert.equal(c.approveAction?.pendingRebase?.answer, 'good', 'the approval is held for the retry');
+    assert.ok(c.humanQA.every((e) => !e.dismissedAt), 'the merge question is not dismissed');
+    assert.ok(rows.some((r) => r.kind === 'approved-merge-rebase' && r.id === 'p1'));
+  });
+}
+
 // Row 5: the live failed-merge-review path (reviewHold state 'failed' -> exception, infra review-service) on an ownerless passed card.
 const approveAction = (extra = {}) => ({ q: 'merge p1?', repo: '/r', worktree: '/w', branch: 'wally/p1', target: 'main', head: HEAD, ...extra });
 const stuck = (c) => !c.review && !c.approveAction && !c.assignee && c.status === 'todo' && !!c.reviewPassed;

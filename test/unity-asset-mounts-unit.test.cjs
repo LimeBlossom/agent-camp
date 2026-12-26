@@ -77,18 +77,16 @@ test('a folder main has empty is mirrored into the project so its tracked meta i
   assert.equal(m.orphanMetaReason(P, []), null);
 });
 
-test('gitignoredAssetMounts: absent folder mounts whole; present one mounts only the missing subfolders; missing in main refuses; escaping paths refuse', (t) => {
+test('gitignoredAssetMounts: absent folder mounts whole; one held in part mounts once, over the checkout side; missing in main refuses; escaping paths refuse', (t) => {
   setup(t, { seed: {
     [MAIN + '/Assets/A/x.bin']: 'x', [MAIN + '/Assets/B/new/y.bin']: 'y', [MAIN + '/Assets/B/old/z.bin']: 'z', [MAIN + '/Assets/B/loose.txt']: 'l',
     [P + '/Assets/B/old/z.cs']: 'tracked'
   } });
   const r = m.gitignoredAssetMounts(P, { source: MAIN, folders: ['Assets/A', 'Assets/B'] });
   assert.equal(r.ok, true);
-  assert.deepEqual(r.value.map((x) => [x.src, x.dst, !!x.file]), [
-    [MAIN + '/Assets/A', P + '/Assets/A', false],
-    [MAIN + '/Assets/B/loose.txt', P + '/Assets/B/loose.txt', true],
-    [MAIN + '/Assets/B/new', P + '/Assets/B/new', false],
-    [MAIN + '/Assets/B/old/z.bin', P + '/Assets/B/old/z.bin', true]
+  assert.deepEqual(r.value, [
+    { src: MAIN + '/Assets/A', dst: P + '/Assets/A' },
+    { src: MAIN + '/Assets/B', dst: P + '/Assets/B', over: true }
   ]);
   const miss = m.gitignoredAssetMounts(P, { source: MAIN, folders: ['Assets/Nope'] });
   assert.equal(miss.ok, false);

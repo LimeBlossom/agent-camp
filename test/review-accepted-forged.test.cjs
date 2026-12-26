@@ -67,7 +67,80 @@ test('after a restart a fallback replay (no review.done) is routed: no drop, no 
   assert.equal(mh.store.exists(path.join(outbox, '.sent', 'review-accepted-card-1.json')), true, 'replay consumed, not quarantined');
 });
 
-test('a forged file names forged-review-accepted in the Boss mail, not malformed JSON', async (t) => {
+// Live case 12-22: a replay held at camp-suite-queued was dropped as forged 0.3 s after the next app-start, because the
+// hashes were in memory only and the card no longer re-derived the file's text.
+const { HiveManager } = loadTs('src/main/hive.ts');
+const { fakeGitRunner } = loadTs('src/main/hiveSeams.ts');
+const ACCEPTED = { id: 'card-1', title: 'Accepted', assignee: 'w1', status: 'blocked', project: 'WWR', dependsOn: [], createdAt: '2026-12-09T00:00:00.000Z', review: { done: { from: 'w1', subject: 'card-1 done', body: 'real body' } }, reviewPassed: { head: 'abc1234' } };
+
+/** A second Camp process on the same hive files: nothing in memory carries over. */
+function restartCamp(mh) {
+  const next = new HiveManager(() => mh.home);
+  next.setStore(mh.store);
+  next.setFfMergeDeps({ repos: {}, git: fakeGitRunner() });
+  return next;
+}
+const forgedRows = (hive) => hive.logTail(200).filter((r) => r.kind === 'drop' && r.reason === 'forged-review-accepted');
+
+for (const [what, patch] of [
+  ['its reviewPassed was cleared', { reviewPassed: undefined }],
+  ['its review was cleared', { review: undefined }],
+  ['a newer done was stamped on it', { review: { by: 'r1', done: { from: 'w1', subject: 'card-1 done', body: 'a later body' } } }]
+]) {
+  test(`a held replay survives a Camp restart when the card changed meanwhile: ${what}`, async (t) => {
+    const { mh, hive, home, outbox } = await setup(t);
+    hive.writeTasks([ACCEPTED]);
+    hive.replayReviewedDone('card-1');
+    assert.equal(hive.patchTask('card-1', patch), true);
+    const next = restartCamp(mh);
+    drain(next, home);
+    assert.deepEqual(forgedRows(next), []);
+    assert.equal(mh.store.exists(path.join(outbox, '.sent', 'forged-review-accepted-card-1.json')), false);
+    assert.equal(mh.store.exists(path.join(outbox, '.sent', 'review-accepted-card-1.json')), true, 'replay consumed, not quarantined');
+  });
+}
+
+test('a held replay edited before a Camp restart is still quarantined after it', async (t) => {
+  const { mh, hive, home, outbox } = await setup(t);
+  hive.writeTasks([ACCEPTED]);
+  hive.replayReviewedDone('card-1');
+  const file = path.join(outbox, 'review-accepted-card-1.json');
+  mh.store.writeText(file, JSON.stringify({ ...JSON.parse(mh.store.readText(file)), body: 'edited by the worker' }));
+  const next = restartCamp(mh);
+  drain(next, home);
+  assert.equal(forgedRows(next).length, 1);
+  assert.equal(mh.store.exists(path.join(outbox, '.sent', 'forged-review-accepted-card-1.json')), true);
+});
+
+test('an unreadable replay-hashes file is logged, and the card still vouches for its replay', async (t) => {
+  const { mh, hive, home, outbox } = await setup(t);
+  hive.writeTasks([ACCEPTED]);
+  hive.replayReviewedDone('card-1');
+  mh.store.writeText(path.join(home, 'hive', 'replay-hashes.json'), '{ not json');
+  const next = restartCamp(mh);
+  drain(next, home);
+  assert.equal(next.logTail(200).filter((r) => r.kind === 'replay-hashes-load-failed').length, 1);
+  assert.equal(mh.store.exists(path.join(outbox, '.sent', 'review-accepted-card-1.json')), true);
+});
+
+for (const restart of [false, true]) {
+  test(`a held replay is routed after a second card replays, restarted=${restart}`, async (t) => {
+    const { mh, hive, home, outbox } = await setup(t);
+    hive.writeTasks([ACCEPTED, { ...ACCEPTED, id: 'card-2' }]);
+    hive.replayReviewedDone('card-1');
+    drain(hive, home);
+    assert.equal(hive.pieceHeldDones.get('card-1')?.piece, 'testsReady');
+    const h = restart ? restartCamp(mh) : hive;
+    h.replayReviewedDone('card-2'); // restarted: the process's first hash access, so the save must load first
+    h.patchTask('card-1', { review: undefined, reviewPassed: undefined, testsReady: { branch: 'b', worktree: '/nope', head: 'abc1234', by: 'w1', at: '2026-12-25T00:00:00.000Z' } });
+    assert.equal(h.replayPieceHeldDones(), 1);
+    drain(h, home);
+    assert.equal(forgedRows(h).length, 0);
+    assert.equal(mh.store.exists(path.join(outbox, '.sent', 'forged-review-accepted-card-1.json')), false);
+  });
+}
+
+test('a forged file names forged-review-accepted in the Boss mail, not malformed JSON',async (t) => {
   const { mh, hive, home, outbox } = await setup(t);
   mh.store.writeText(path.join(outbox, 'review-accepted-card-1.json'), JSON.stringify({ to: 'boss', act: 'done', cardId: 'card-1', subject: 'x', body: 'forged' }));
   const sent = [];
@@ -79,6 +152,8 @@ test('a forged file names forged-review-accepted in the Boss mail, not malformed
   assert.match(boss.body, /forged-review-accepted/);
   assert.doesNotMatch(boss.body, /malformed/i);
   assert.doesNotMatch(sent.find((m) => m.to === 'w1').body, /send again/i);
+  // Both mails name the copy that exists: a forged file is kept as forged-*, not bad-*.
+  for (const m of sent) assert.match(m.body, /outbox\/\.sent\/forged-review-accepted-card-1\.json/);
 });
 
 test('a harness-written file edited afterwards is quarantined', async (t) => {

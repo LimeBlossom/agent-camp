@@ -16,13 +16,13 @@ import { reviewAuthorOf } from './reviewAuthor';
 import { type MergeReviewJob, MergeReviewer, MERGE_REVIEW_CARD, type MergeReviewVerdicts, type MergeReviewState } from './mergeReview';
 import { SdkRoute } from './mergeReviewRoute';
 import { archiveMergeReviewFiles } from './mergeReviewArchive';
-import { findOnPath, unityWaitingCardIds } from './unityBroker';
+import { findOnPath } from './unityBroker';
 import { CLAUDE_CLI_ENGINE, runEngineReview, DIFF_REVIEW_PROMPT, ENGINE_REVIEW_TIMEOUT_MS, routedRunReview, routeReview, designReviewEngine, runDesignReviewOnEngine } from './reviewRoute';
 import { runHelperCommand } from './cardExploration';
 import { JobRunner } from './jobRunner';
 import { BACKGROUND_PRIORITY, inAgentScope, inJobScope, killJobScope } from './agentScope';
 import { AgentSessions, agentSessionsHive, configureAgentSessions } from './agentSession';
-import { jailArgv } from './agentJail';
+import { withJail } from './agentJail';
 import { bossJailOn } from './bossJail';
 import { UNITY_RESULTS_PRUNE_EVERY_MS, pruneUnityResults, unityResultsDirs } from './unityResultsPrune';
 import { execFile, execFileSync } from 'node:child_process';
@@ -230,8 +230,8 @@ export function installServices(): void {
     wrap: (agentId, argv, cwd) => {
       const jail = agentJail(agentId, hive.agentProvider(agentId), cwd, false, hive.isReviewerAgent(agentId) ? 'reviewer' : 'worker');
       if (!jail.ok) throw new Error(jail.error);
-      const full = jailArgv(jail.plan, argv);
-      return { file: full[0], args: full.slice(1) };
+      const [file, ...args] = argv;
+      return withJail(file, args, jail.plan);
     },
     card: (id) => hive.cardRecord(id),
     activeCardsOf: (id) => hive.activeCardsOf(id),
@@ -342,10 +342,12 @@ export let designReview!: ReturnType<typeof createDesignReview>;
 export let wwrReferenceRegen!: WwrReferenceRegen;
 export function startCreditsJobBroker(): void {
   if (liveTimers.creditsJobTimer || !hive.enabled()) return;
-  armLive(liveTimers, 'creditsJobTimer', () => { void creditsJobBroker.tick(); void mergeReviewer.tickReport(); hive.retryUnrunnableReviews(); void hive.retryInfraHolds().catch((e) => console.error('[merge infra hold retry]', e)); void designReview.retryNoEngine(((hive.tasks() as { tasks?: unknown[] }).tasks ?? []), designEngineUp).catch((e) => console.error('[design-review retry]', e)); });
+  armLive(liveTimers, 'creditsJobTimer', () => { void creditsJobBroker.tick(); void mergeReviewer.tickReport(); hive.retryUnrunnableReviews(); void hive.retryInfraHolds().catch((e) => console.error('[merge infra hold retry]', e)); hive.resumeApprovedMerges(); void designReview.retryNoEngine(((hive.tasks() as { tasks?: unknown[] }).tasks ?? []), designEngineUp).catch((e) => console.error('[design-review retry]', e)); });
   // Card 2441: a done waiting on its merge review or a replayed accept when the app stopped picks up again.
   void hive.resumeReviewWaits();
   hive.resumeClaudeChanges();
+  // Card 658: after the replays above, so a merge one of them owns is not started twice.
+  hive.resumeApprovedMerges();
   void designReview.resumePending(((hive.tasks() as { tasks?: unknown[] }).tasks ?? [])).catch((e) => console.error('[design-review resume]', e));
 }
 // Card 2493: long jobs (request_job) run here, in the agent's jail, never inside a worker's session.
@@ -665,17 +667,12 @@ export function bootstrapHiveServices(): void {
  *  worker-wake beat. The released cards are open again, so the next wake beat starts their workers. */
 export function releaseWorkerWaits(appStart: boolean): void {
   try {
-    // Card 564: a restart park whose worker still has a Unity run in flight stays until the run's result lands.
-    const runHeld = new Set<string>();
-    if (appStart) {
-      const root = hive.root();
-      for (const c of (hive.tasks() as { tasks: unknown }).tasks as Array<{ id?: string; releasedBy?: string; workerWait?: { kind?: string } }>) {
-        if (c?.id && c.releasedBy && c.workerWait?.kind === 'restart' && unityWaitingCardIds(root, c.releasedBy).has(c.id)) runHeld.add(c.id);
-      }
-    }
-    const released = hive.releaseWorkerWaits({ now: new Date().toISOString(), appStart, engineTurns, runHeld });
+    const released = hive.releaseWorkerWaits({ now: new Date().toISOString(), appStart, engineTurns });
     if (released.length) console.log(`[worker-wait] released ${released.length} park(s): ${released.join(', ')}`);
   } catch (e) { console.error('[worker-wait] release failed:', e); }
+  // At an app start resumeReviewWaits settles the accepted cards first; the first beat takes the waiting merges.
+  if (appStart) return;
+  try { hive.retryMergeWaits(); } catch (e) { console.error('[merge-wait] retry failed:', e); }
 }
 
 /** Closing time parks open cards as blocked; reopening the floor puts them back to todo

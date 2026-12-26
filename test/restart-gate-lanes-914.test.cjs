@@ -141,6 +141,51 @@ test('a pre-merge WWR run that never settles ends at its bound', (t) => endsAtBo
   return hive.runGtGate({ repo: '/r', candidate: 'c' }, 'master', 'w/stuck');
 }));
 
+/** A gate run cut by a window close, then the quit fails. `during` runs while the lanes are still held. */
+async function cutThenFailedQuit(t, start, during) {
+  const hive = memoryHive();
+  t.after(() => hive.releaseGateDrain('close'));
+  const seen = { starts: 0, error: null };
+  const run = (signal) => {
+    if (++seen.starts > 1) return Promise.resolve({ ok: true });
+    return new Promise((_, reject) => signal.addEventListener('abort', () => reject(new Error('ended by the close'))));
+  };
+  const settled = start(hive, run).catch((e) => { seen.error = e; });
+  await until(() => seen.starts === 1);
+  hive.holdGateDrain('close');
+  lanes.cutSuiteLanes(hive, 'close');
+  await during(hive);
+  hive.releaseGateDrain('close');
+  await settled;
+  return seen;
+}
+
+const CUT_PLAN = { repo: '/r', candidate: 'c' };
+const CUT_RUNS = {
+  Camp: (hive, run) => lanes.laneSuiteRun(hive, 'camp', CUT_PLAN, (abort) => run(abort.signal)),
+  WWR: (hive, run) => { hive.gtSuiteRunner = (_plan, { signal }) => run(signal); return hive.runGtGate(CUT_PLAN, 'master', 'w/cut'); },
+};
+for (const [lane, start] of Object.entries(CUT_RUNS)) {
+  test(`a ${lane} run cut by a close starts again when the quit fails`, async (t) => {
+    const seen = await cutThenFailedQuit(t, start, turns);
+    assert.deepEqual([seen.starts, seen.error], [2, null]);
+  });
+
+  test(`a ${lane} run whose job ended while the close held the lanes does not start again`, async (t) => {
+    const seen = await cutThenFailedQuit(t, start, async (hive) => {
+      await until(() => hive.suiteLaneRuns.size === 0);
+      lanes.abortSuiteRun(hive, CUT_PLAN);
+    });
+    assert.equal(seen.starts, 1);
+    assert.ok(seen.error, 'the caller is told the run was dropped');
+  });
+
+  test(`a ${lane} run whose job ended as the close cut it does not start again`, async (t) => {
+    const seen = await cutThenFailedQuit(t, start, (hive) => lanes.abortSuiteRun(hive, CUT_PLAN));
+    assert.equal(seen.starts, 1);
+  });
+}
+
 test('a review held for a restart does not time out while it waits', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
   const hive = memoryHive();
@@ -161,5 +206,5 @@ test('a review held for a restart does not time out while it waits', async (t) =
 
 test('wiring: the merge review runs on the clock that skips held time', () => {
   const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/hiveAutoMerge.ts'), 'utf8');
-  assert.match(src, /raceRunDeadline\(this, this\.runPreMergeReviewAndFinish\(/);
+  assert.match(src, /raceRunDeadline\(this, Promise\.race\(\[this\.runPreMergeReviewAndFinish\(/);
 });

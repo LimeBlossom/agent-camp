@@ -7,7 +7,6 @@ const os = require('node:os');
 const path = require('node:path');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
-const { logText } = require('../test-support/hive-log.cjs');
 
 const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-ensure-nowrite-ud-'));
 const electron = require.resolve('electron');
@@ -24,7 +23,7 @@ function walk(dir, out = []) {
   return out;
 }
 
-test('a repeat ensureHive rewrites no shim or protocol file and logs a kept protocol once', async (t) => {
+test('a repeat ensureHive rewrites no shim or protocol file after replacing an edited protocol', (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-ensure-nowrite-'));
   t.after(() => rmTree(dir));
   const hive = new HiveManager(() => dir);
@@ -40,9 +39,6 @@ test('a repeat ensureHive rewrites no shim or protocol file and logs a kept prot
   for (let i = 0; i < 3; i++) hive.ensureHive();
   const touched = files.filter((f) => fs.statSync(f).mtimeMs > old.getTime() + 1000);
   assert.deepEqual(touched, []);
-  await hive.flushWrites();
-  const log = logText(hive);
-  assert.equal(log.split('\n').filter((l) => l.includes('protocol-file-kept')).length, 1);
 });
 
 test('the hive repo ignores the unity history files', (t) => {

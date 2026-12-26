@@ -26,8 +26,9 @@ export function playerTextAskQ(cardId: string, strings: readonly string[]): stri
   return `${PLAYER_TEXT_ASK} ${cardId} adds wording the card did not ask for: ${strings.map((s) => `«${s}»`).join(', ')}. Reply keep to merge it, or cut to send it back for removal.`;
 }
 
-/** After a review with no blocking finding: true when the done is held (Boss load hold, or Lime's text ask), so the caller returns. */
-export function holdPlayerText(this: HiveManager, sender: string, godId: string, msg: HiveMessage | undefined, initial: Initial | { branch: string; cardId?: string }, head: string, rev: Review): boolean {
+/** After a review with no blocking finding: true when the done is held (Boss load hold, or Lime's text ask), so the caller returns.
+ *  `tellBoss` replaces holdForBoss for a load hold on a merge Lime already approved: holdForBoss would put a new merge ask to him. */
+export function holdPlayerText(this: HiveManager, sender: string, godId: string, msg: HiveMessage | undefined, initial: Initial | { branch: string; cardId?: string }, head: string, rev: Pick<Review, 'blocking' | 'textAsk' | 'unknownLoads'>, tellBoss?: (why: string) => void): boolean {
   if (!initial.cardId || rev.blocking.length > 0) return false;
   const card = ((this.readLedger() ?? []) as Array<HiveTask | null>).find((t) => t?.id === initial.cardId) ?? undefined;
   if (!card) return false;
@@ -39,7 +40,9 @@ export function holdPlayerText(this: HiveManager, sender: string, godId: string,
     if (plan.action === 'hold') {
       this.patchTask(initial.cardId, { writingLoadHold: { keys: plan.keys, head, owner: cardOwner(card), ...(done ? { done } : {}) } } as Partial<Omit<HiveTask, 'id'>>);
       this.appendLog({ kind: 'player-text-load-hold', id: initial.cardId, head, keys: plan.keys });
-      this.holdForBoss(sender, godId, initial, WRITING_LOAD_HOLD_SUBJECT, `${WRITING_LOAD_HOLD_SUBJECT}: ${plan.keys.join(', ')} (no readable Claude transcript for the commit's session). Check it, then task-patch writingLoadAccept: true to accept, or send it back`);
+      const why = `${WRITING_LOAD_HOLD_SUBJECT}: ${plan.keys.join(', ')} (no readable Claude transcript for the commit's session). Check it, then task-patch writingLoadAccept: true to accept, or send it back`;
+      if (tellBoss) tellBoss(why);
+      else this.holdForBoss(sender, godId, initial, WRITING_LOAD_HOLD_SUBJECT, why);
       return true;
     }
   }
@@ -71,7 +74,7 @@ export function answerPlayerTextHold(this: HiveManager, task: HiveTask, q: strin
     return `Lime kept ${hold.strings.length} string(s) on ${task.id}; the harness re-runs its merge review and merge.`;
   }
   this.patchTask(task.id, { playerTextCut: union(task.playerTextCut), playerTextHold: undefined } as Partial<Omit<HiveTask, 'id'>>);
-  const worker = hold.done?.sender ?? task.assignee ?? '';
+  const worker = hold.done?.sender ?? cardOwner(task);
   const body = `Lime cut ${hold.strings.map((s) => `«${s}»`).join(', ')}; remove it from ${hold.done?.initial.branch ?? 'the branch'}, then send your done again.`;
   const out = this.applyRework('harness', { id: 'player-text-cut', from: 'harness', to: worker, act: 'request', subject: `Rework ${task.id}: Lime cut wording`, body, rework: task.id, escalate: false, timestamp: new Date().toISOString() } as unknown as HiveMessage);
   this.appendLog({ kind: 'player-text-cut', id: task.id, strings: hold.strings, ok: !!out?.ok });

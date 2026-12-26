@@ -158,12 +158,12 @@ export class AgentSessions {
     this.swept = unread.length === 0;
   }
 
-  /** Processes older than the owner that could not be read and are not already a leftover's. */
+  /** Processes from before the owner that could not be read and are not already a leftover's. */
   private unreadSessions(all: ProcRow[], found: Leftover[]): ProcRow[] {
     const owner = this.owner();
     const own = this.ownTree(all, owner);
     const taken = new Set(found.flatMap((s) => s.members.map(key)));
-    return all.filter((p) => p.unread && p.start < owner.start && !own.has(p.pid) && !notASession(p) && !taken.has(key(p)));
+    return all.filter((p) => p.unread && startedBy(p, owner) && !own.has(p.pid) && !notASession(p) && !taken.has(key(p)));
   }
 
   /** Sweeps until it could read everything, then tries this agent's survivors again. Returns the processes that still will not end. */
@@ -196,7 +196,7 @@ export class AgentSessions {
       return recorded.get(key(p))?.agent;
     };
     const matched = new Map<number, ProcRow>();
-    for (const p of all) if (p.start < owner.start && !spared(p) && agentOf(p) !== undefined) matched.set(p.pid, p);
+    for (const p of all) if (startedBy(p, owner) && !spared(p) && agentOf(p) !== undefined) matched.set(p.pid, p);
 
     const children = childrenOf(all);
     const ownScopes = new Set(all.filter((p) => own.has(p.pid)).map((p) => p.cgroup));
@@ -354,6 +354,11 @@ export class AgentSessions {
     const tmp = `${this.deps.ledgerFile}.${process.pid}.tmp`;
     try { writeFileSync(tmp, JSON.stringify(rows)); renameSync(tmp, this.deps.ledgerFile); } catch (e) { console.error('[agent-session] ledger:', e); }
   }
+}
+
+/** Whether p was running when the owner started. The same /proc tick counts: an owner cannot start a child in its own first tick. */
+function startedBy(p: ProcId, owner: ProcId): boolean {
+  return p.start <= owner.start;
 }
 
 function childrenOf(all: ProcRow[]): Map<number, ProcRow[]> {

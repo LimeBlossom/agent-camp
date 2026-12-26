@@ -19,6 +19,7 @@ import { INTERRUPT_AGENT_ACT } from './agentInterrupt';
 import { RESTART_AGENT_ACT } from './agentRestart';
 import { RESTART_CAMP_ACT } from './campRestart';
 import { FRICTION_ACT, FRICTION_HANDLED_ACT, TOOL_GATE_ACT } from './friction';
+import { gateResolutionsOf } from './gateResolution';
 import { REVIEW_VERDICTS_ACT, judgedFindingIds, mergesOf } from './reviewVerdicts';
 import { RUN_CREDITS_CARD_ACT } from '../shared/creditsCardRun';
 import { VAULT_PASS_ACT } from './vaultPass';
@@ -51,7 +52,7 @@ import { reworkEscalateError } from '../shared/reworkEscalate';
 import { selectBroadcastTargets } from '../shared/broadcast';
 import { taskRepoRoots } from './gitDirs';
 import { withClaudeConfigDifficulty } from './claudeConfigFence';
-import { BOSS_DIGEST_BODY_CHARS, BOSS_DIGEST_FILE, DROP_NOTICE_HEAD_CHARS, HOP_CAP, MAX_CAMP_SUITE_RETRIES, OUTBOX_SETTLE_MS, REVIEW_ACCEPTED_FILE, isAwaitedReceiptId, repairLiteralLineBreaksInJsonStrings, sha256Hex, shortRand, stamp, withPriorityLevel, type AgentMeta, type HiveMessage, type HiveTask, type MessageAct, type Registry } from './hiveTypes';
+import { BOSS_DIGEST_BODY_CHARS, BOSS_DIGEST_FILE, DROP_NOTICE_HEAD_CHARS, HOP_CAP, MAX_CAMP_SUITE_RETRIES, OUTBOX_SETTLE_MS, REVIEW_ACCEPTED_FILE, isAwaitedReceiptId, repairLiteralLineBreaksInJsonStrings, shortRand, stamp, withPriorityLevel, type AgentMeta, type HiveMessage, type HiveTask, type MessageAct, type Registry } from './hiveTypes';
 import { oneLine } from './hiveDocs';
 import type { HiveManager } from './hive';
 import { isReviewReplayFile, waitingDoneDead } from './deadDone';
@@ -60,6 +61,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { computeWaitingOn } from '../shared/waitingOn';
 import { settleHandoff, sharedClaimIds } from '../shared/settleHandoff';
 import { branchesFollowHolder } from './branchTakeover';
+import { endStaleMergeWait } from './mergeWait';
 import type { ReviewPassed } from './reviewPassedMerge';
 import { refuseDoneWithoutSymptomCheck } from './symptomHold';
 import { noRepoCard } from './noRepoCard';
@@ -569,11 +571,12 @@ export function tellSenderOfDrop(this: HiveManager, sender: string, file: string
     try { JSON.parse(raw); } catch (e) { parseError = e instanceof Error ? e.message : String(e); }
     const head = raw.slice(0, DROP_NOTICE_HEAD_CHARS);
     const malformed = reason === 'malformed-json';
+    const kept = `outbox/.sent/${malformed ? 'bad' : 'forged'}-${file}`;
     this.deliver(this.normalize({
       to: sender,
       act: 'inform',
       subject: `outbox file dropped (${file}): ${reason}`,
-      body: `Dropped outbox/${file} (${reason}); kept as outbox/.sent/bad-${file}. Nobody received it.\n`
+      body: `Dropped outbox/${file} (${reason}); kept as ${kept}. Nobody received it.\n`
         + (malformed ? `Parse error: ${parseError}\n` : '')
         + `First ${DROP_NOTICE_HEAD_CHARS} chars:\n${head}\n\n`
         + (malformed ? 'Rewrite it as valid JSON and send again.' : 'A review-accepted file is written only by Camp; do not create one.'),
@@ -593,7 +596,7 @@ export function tellSenderOfDrop(this: HiveManager, sender: string, file: string
       bossKind: 'dropped-done',
       subject: `${sender}'s done was dropped (${file}): not delivered`,
       body: `${sender} sent outbox/${file}, which was dropped (${reason}); ${sender} was told ${malformed ? 'to resend' : 'not to forge it'}. `
-        + `Cards of theirs not yet done: ${named.join(', ') || 'none'}. Raw copy: agents/${sender}/outbox/.sent/bad-${file}.`,
+        + `Cards of theirs not yet done: ${named.join(', ') || 'none'}. Raw copy: agents/${sender}/${kept}.`,
       requires_reply: false
     }, 'harness'));
   } catch { /* best-effort notice */ }
@@ -675,7 +678,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
       if (precheckWait && this.donePrechecks.isPending(precheckWait)) { noteOutboxSkip(this, full, id, 'precheck-pending'); continue; }
       try {
         const raw = this.store.readText(full);
-        if (REVIEW_ACCEPTED_FILE.test(f) && this.replayFileHashes.get(full) !== sha256Hex(raw) && !this.isHarnessReplayText(f, raw)) {
+        if (REVIEW_ACCEPTED_FILE.test(f) && !this.isOwnReplayFile(full, f, raw)) {
           this.appendLog({ kind: 'drop', reason: 'forged-review-accepted', from: id, file: f });
           try { this.store.rename(full, join(outbox, '.sent', `forged-${f}`)); } catch { /* noop */ }
           this.tellSenderOfDrop(id, f, 'forged-review-accepted', raw);
@@ -974,7 +977,7 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
     if (routedCard && this.gitPends(writtenAtMs, () => {
       const info = this.reviewMergeInfo(routedCard as HiveTask, msg);
       if (!evidence) reviewSentBack = this.refuseDoneAtSentBackHead(routedCard as HiveTask);
-      if (!evidence && (routedCard as HiveTask).reviewPassed) staleReviewPassed = !this.reviewPassedCoversTip((routedCard as HiveTask).reviewPassed as ReviewPassed, info);
+      if (!evidence && (routedCard as HiveTask).reviewPassed) staleReviewPassed = !this.reviewPassedCoversTip((routedCard as HiveTask).reviewPassed as ReviewPassed, info, gateResolutionsOf(routedCard));
     })) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
     // A passed review that does not cover this head's commits is stale: drop it so the merge paths skip it and the head is reviewed.
     if (routedCard && staleReviewPassed && !reviewSentBack && !noReviewer) {
@@ -1539,7 +1542,7 @@ function settleHandoffs(this: HiveManager, current: unknown[], merged: HiveTask[
     const held = before ? branchesFollowHolder(this, before, card) : card;
     const { card: settled, flipped, released } = settleHandoff(before, held, now, { sharedClaim });
     if (flipped || released) this.appendLog({ kind: 'handed-off-leaves-doing', taskId: card.id, ...(flipped ? { waits: computeWaitingOn(settled, merged).map((w) => w.kind) } : {}), ...(released ? { claimReleased: true } : {}) });
-    return settled;
+    return endStaleMergeWait(settled);
   });
 }
 

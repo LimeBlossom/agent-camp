@@ -4,8 +4,8 @@ const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
 /**
  * Card 564: a Camp restart must not release a card whose Unity run is still in flight. The restart park is kept
  * while a .running request names the card (runHeld), and the run's result, on any finish path, lands on the card:
- * jobResults entry, park cleared, assignee restored from releasedBy, in one move. A park a run cannot settle
- * (the card cannot take the result) is cleared by finish() only when the park belongs to that run's agent.
+ * jobResults entry, park cleared, assignee restored from releasedBy, in one move. A card with another reason to wait
+ * keeps that wait and still gets the result. A run ends only a park that belongs to its own agent.
  */
 
 const test = require('node:test');
@@ -13,6 +13,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const Module = require('node:module');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 
@@ -167,15 +168,120 @@ test('C: a failed run lands a failed jobResult and clears the park', LINUX, asyn
   assert.equal(c.assignee, 'a1');
 });
 
-test('refused record, owned: workerwait cleared, assignee restored to the worker, releasedby cleared, mail sent', LINUX, async (t) => {
+test('backlogged card, owned: the park ends like a release, the card stays blocked and carries the result, so no mail', LINUX, async (t) => {
   const f = await floor(t, { onRun: (hive) => hive.writeTasks([parked('c1', 'a1', { status: 'blocked', backloggedAt: '2026-12-20T00:00:00Z' })]) });
   await f.broker.handle('a1', f.request('r1.json', { cardId: 'c1' }));
   const c = f.card('c1');
   assert.equal(c.workerWait, undefined, 'a park never outlives its run');
   assert.equal(c.assignee, 'a1', 'assignee restored like a release');
   assert.equal(c.releasedBy, undefined, 'releasedBy cleared like a release');
-  assert.match(String(c.notes), /park released: its Unity run ended and the card could not take the result/);
-  assert.ok(f.workerMail().some((m) => /\[unity\]/.test(m.subject ?? '')), 'the worker still gets the mail');
+  assert.equal(c.status, 'blocked');
+  assert.ok(c.backloggedAt, 'the shelf stands');
+  assert.equal(c.jobResults?.length, 1, 'the result is on the card');
+  assert.match(String(c.notes), /park released: unity \S+ passed: the result is on the card/);
+  assert.equal(f.workerMail().filter((m) => /\[unity\]/.test(m.subject ?? '')).length, 0, 'the card carries the result');
+});
+
+// --- a result on a blocked restart-parked card is never dropped ---
+
+const UNITY_WAIT = { at: '2026-12-20T21:00:00.000Z' };
+
+test('a parked card blocked only by its own Unity wait takes the result, loses both waits and moves to todo', async (t) => {
+  const f = await floor(t, { cards: [parked('c1', 'a1', { status: 'blocked', unityBroker: UNITY_WAIT })] });
+  assert.equal(f.hive.recordJobResult({ agentId: 'a1', cardId: 'c1', entry: ENTRY('r1'), move: true }), 'moved');
+  const c = f.card('c1');
+  assert.equal(c.status, 'todo');
+  assert.equal(c.jobResults?.length, 1);
+  assert.equal(c.unityBroker, undefined, 'the wait ends with its run');
+  assert.equal(c.workerWait, undefined);
+  assert.equal(c.assignee, 'a1');
+  assert.deepEqual(f.fresh, [['a1', 'c1']], 'a fresh session starts from the result');
+});
+
+for (const [why, extra] of [
+  ['an open question', { humanQA: [{ q: 'Which build?', askedAt: NOW }] }],
+  ['an unfinished dependency', { dependsOn: ['dep'] }],
+  ['the Backlog', { backloggedAt: NOW }],
+  ['a card that supersedes it', { supersededBy: 'dep' }],
+  ['a stored reason of its own', { blockedReason: 'waiting on the art pass' }]
+]) {
+  test(`a parked card also blocked by ${why} stays blocked, with the result recorded and its Unity wait gone`, async (t) => {
+    const dep = { id: 'dep', title: 'Dep', status: 'todo', assignee: '', ...BASE };
+    const f = await floor(t, { cards: [dep, parked('c1', 'a1', { status: 'blocked', unityBroker: UNITY_WAIT, ...extra })] });
+    assert.equal(f.hive.recordJobResult({ agentId: 'a1', cardId: 'c1', entry: ENTRY('r1'), move: true }), 'recorded');
+    const c = f.card('c1');
+    assert.equal(c.status, 'blocked');
+    assert.equal(c.jobResults?.length, 1, 'the result is on the card');
+    assert.equal(c.unityBroker, undefined);
+    assert.equal(c.workerWait, undefined, 'a park never outlives its run');
+    assert.equal(c.assignee, 'a1');
+    for (const [k, v] of Object.entries(extra)) assert.deepEqual(c[k], v, k + ' is kept');
+    assert.deepEqual(f.fresh, [], 'no session starts on a card that still waits');
+  });
+}
+
+test('a parked card stored blocked with no Unity wait to explain it stays blocked, with the result recorded', async (t) => {
+  const f = await floor(t, { cards: [parked('c1', 'a1', { status: 'blocked' })] });
+  assert.equal(f.hive.recordJobResult({ agentId: 'a1', cardId: 'c1', entry: ENTRY('r1'), move: true }), 'recorded');
+  assert.equal(f.card('c1').status, 'blocked');
+  assert.equal(f.card('c1').jobResults?.length, 1);
+});
+
+test('a run that ends while closing time holds its card lands the result and clears the wait, and unpark restores the card', LINUX, async (t) => {
+  const f = await floor(t, { onRun: (hive) => { hive.parkAgentCards('a1', 'wrap-up parked: planned restart'); } });
+  await f.broker.handle('a1', f.request('r1.json', { cardId: 'c1' }));
+  let c = f.card('c1');
+  assert.equal(c.jobResults?.length, 1, 'the result is on the card');
+  assert.equal(c.unityBroker, undefined, 'no Unity wait is left to hold the card after the restart');
+  assert.equal(c.parkedFrom, 'doing', 'the closing-time park stands');
+  assert.deepEqual(f.fresh, [], 'nothing starts during the wrap-up');
+  assert.deepEqual(f.hive.unparkClosingTimeCards(), ['c1'], 'the result does not read as an edit made since the park');
+  c = f.card('c1');
+  assert.equal(c.status, 'todo');
+  assert.equal(c.parkedFrom, undefined);
+});
+
+// --- app start: the release checks for runs in flight itself, on the ledger it releases from ---
+
+test('at app start the hive keeps a park whose run is in flight and releases the others, with nothing passed in', async (t) => {
+  const f = await floor(t, { cards: [parked('c1', 'a1'), parked('c2', 'a1')] });
+  fs.mkdirSync(path.join(f.queue, '.running'), { recursive: true });
+  fs.writeFileSync(path.join(f.queue, '.running', 'r1.json'), JSON.stringify({ cardId: 'c1' }));
+  assert.deepEqual(f.hive.releaseWorkerWaits({ now: NOW, appStart: true }), ['c2']);
+  assert.deepEqual(f.card('c1').workerWait, { kind: 'restart', why: 'webgl build' });
+});
+
+test('a missing or malformed task list at app start neither throws nor is overwritten', async (t) => {
+  const f = await floor(t, { cards: [parked('c1', 'a1')] });
+  const file = path.join(f.root, 'tasks.json');
+  for (const text of ['{"tasks":null}', '{"tasks":{"c1":{}}}', '{}', 'null', '{"tasks":[']) {
+    fs.writeFileSync(file, text);
+    assert.deepEqual(f.hive.releaseWorkerWaits({ now: NOW, appStart: true }), [], text);
+    assert.equal(fs.readFileSync(file, 'utf8'), text, 'a park that could not be read is left as it was');
+  }
+  fs.rmSync(file);
+  assert.deepEqual(f.hive.releaseWorkerWaits({ now: NOW, appStart: true }), []);
+});
+
+test('the app-start caller still calls the release when the task list is malformed', (t) => {
+  const dir = tmp('md-release-caller-');
+  t.after(() => rmTree(dir));
+  const load = Module._load;
+  const noop = new Proxy(function () {}, { get: () => noop, apply: () => undefined });
+  Module._load = function (req, ...rest) {
+    if (req !== 'electron') return load.call(this, req, ...rest);
+    return new Proxy({}, { get: (_t, k) => (k === 'app' ? { getPath: () => dir, isPackaged: false } : noop) });
+  };
+  t.after(() => { Module._load = load; });
+  const boot = loadTs('src/main/mainBoot.ts');
+  const services = loadTs('src/main/mainServices.ts');
+  const saved = boot.hive;
+  t.after(() => { boot.hive = saved; });
+  const calls = [];
+  boot.hive = { root: () => dir, tasks: () => ({ tasks: null }), releaseWorkerWaits: (opts) => { calls.push(opts); return []; } };
+  services.releaseWorkerWaits(true);
+  assert.equal(calls.length, 1, 'the release call runs');
+  assert.equal(calls[0].appStart, true);
 });
 
 test("other-owner park survives: b's workerwait, releasedby = b and assignee '' kept; b's run still held", LINUX, async (t) => {

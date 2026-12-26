@@ -29,6 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { HELD_ASK_SWEEP_MS, MAX_PRE_MERGE_REVIEWS, queueDeclineRecord, suiteDeclineDetail, type HiveMessage, type HiveTask, type HumanQA } from './hiveTypes';
 import { visualVerdictOf } from './visualVerdict';
 import { dropSentBackWork, sendBackMark, sentBackUnanswered } from './sentBackWork';
+import { type ReviewStop, reviewWait, startReviewJob, stopReviewGate } from './reviewJobs';
 import { dropDeclinedHeldAsk, settleHeldAsk } from './heldAsk';
 import type { HiveManager } from './hive';
 import { closeIfLanded } from './landedClose';
@@ -207,7 +208,7 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
   roster: readonly { id: string; name?: string }[],
   closing: boolean,
   initialEvidence?: CampSuiteEvidence,
-  abandoned: { value: boolean } = { value: false },
+  abandoned: ReviewStop = { value: false },
   landed: { head?: string; suite?: SuiteRowNote } = {},
   beforeQueue?: { onEnding: () => void; onClean: (head: string) => void; onAbandoned: (rev: Awaited<ReturnType<MergeReviewer['reviewBranch']>>) => void }): Promise<void> {
   const reviewer = this.mergeReviewer;
@@ -224,6 +225,8 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
     if (round > MAX_PRE_MERGE_REVIEWS) {
       return this.holdForBoss(sender, godId, initial, 'merge review kept chasing a moving branch', `${initial.branch} moved during each of ${MAX_PRE_MERGE_REVIEWS} merge reviews`);
     }
+    abandoned.head = head;
+    abandoned.headFrom = headFrom;
     // Card 2441: a head the reviewer accepted was merge-reviewed before its review card opened.
     const accepted = this.reviewerPassedAtTip(initial.cardId);
     const reviewed = !accepted && this.mergeReviewedAt(initial, head);
@@ -233,8 +236,8 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
       // Card 827: the model review is skipped, but the game-writing gate still runs on the accepted head.
       ? (reviewer.writingCheck?.({ repo: initial.repo, branch: initial.branch, head, base: initial.target, card: reviewCardBrief(reviewedCard, visualApprovalCovers(reviewedCard as Record<string, unknown> | undefined, initial.repo, initial.target, head)), writing: writingReviewInput(reviewedCard) })
         ?? { ok: true, skipped: true, skipReason: 'the reviewer accepted this head', blocking: [], nonBlocking: [], findings: [] } as unknown as Awaited<ReturnType<MergeReviewer['reviewBranch']>>)
-      : await reviewer.reviewBranch({ repo: initial.repo, branch: initial.branch, head, base: initial.target, card: reviewCardBrief(reviewedCard, visualApprovalCovers(reviewedCard as Record<string, unknown> | undefined, initial.repo, initial.target, head)), ...(initial.cardId ? { cardId: initial.cardId } : {}), writing: writingReviewInput(reviewedCard) });
-    // Past its time bound the card is already held for the Boss: a late review must not merge or send rework.
+      : await reviewWait(abandoned, reviewer.reviewBranch({ repo: initial.repo, branch: initial.branch, head, base: initial.target, card: reviewCardBrief(reviewedCard, visualApprovalCovers(reviewedCard as Record<string, unknown> | undefined, initial.repo, initial.target, head)), ...(initial.cardId ? { cardId: initial.cardId } : {}), writing: writingReviewInput(reviewedCard) }));
+    // Past its time bound the card is already held for the Boss, or it moved on: a late review must not merge or send rework.
     if (abandoned.value) return beforeQueue?.onAbandoned(rev);
     if (!rev.ok || rev.blocking.length > 0) beforeQueue?.onEnding();
     // Card lo9a1s: a send-back that landed while the review ran cancels this merge; the sent-back head must not land.
@@ -262,25 +265,51 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
     }
     if (rev.skipped) this.appendLog({ kind: 'auto-merge-review-skipped', repo: initial.repo, branch: initial.branch, head, reason: rev.skipReason ?? 'review not running', id: initial.cardId ?? null });
     // A fresh dry run with no evidence names the commits the merge would take now.
-    const probe = await this.ffMergeOffMain(sender, msg, tasks, closing, undefined, true);
+    const probe = await reviewWait(abandoned, this.ffMergeOffMain(sender, msg, tasks, closing, undefined, true));
+    if (abandoned.value) return beforeQueue?.onAbandoned(rev);
     const plan = probe && 'pendingSuite' in probe ? probe.pendingSuite : undefined;
     const current = plan?.candidate ?? (probe && probe.ok ? probe.head : undefined);
     if (!current) {
+      if (this.waitForCleanTree(probe)) return;
       const why = probe && 'reason' in probe ? probe.reason : 'the merge was declined';
       return this.holdForBoss(sender, godId, initial, 'not merged after review', `${initial.branch} could not be merged after the review: ${why}`);
     }
-    if ((current !== head && current !== headFrom) || (plan && evidence && plan.base !== evidence.base)) {
+    const branchMoved = current !== head && current !== headFrom;
+    const targetMoved = !!plan && !!evidence && plan.base !== evidence.base;
+    // Blocking findings on these commits stand whatever the target did: a gate run before the send-back would only hold the lane.
+    const goesBack = rev.blocking.length > 0 && !this.preMergeCloseRequested.has(key);
+    if (branchMoved || (targetMoved && !goesBack)) {
       // The branch or the target moved: the suite evidence and the review belong to the old commits. This runs
       // inside the suite queue's hold, so the suite is run here instead of being queued behind it.
       if (plan && evidence) {
+        // A send-back names the branch tip of its moment, so the job follows each commit the rebase makes. The tip it
+        // moved the branch from still counts: the send-back can land just before the move.
+        const nowOn = (at: { candidate: string; rebasedFrom?: string; movedFrom?: string }): void => {
+          abandoned.head = at.candidate;
+          abandoned.headFrom = at.rebasedFrom ?? at.movedFrom;
+        };
         try {
-          const fresh = await this.resolveConflictAtGate(plan, await this.prepareSuiteOffMain(plan), initial.cardId, sender);
-          evidence = 'rebaseFailure' in fresh || 'result' in fresh ? fresh : { ...fresh, result: await gateRunOutsideQueue(this, initial.branch, () => plan.kind === 'GT' ? this.runGtGate(fresh, plan.target, initial.branch, landed.suite) : laneSuiteRun(this, 'camp', fresh, (abort) => runCampMergeSuite(fresh, { signal: abort.signal, onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onSuiteFlake: (flake) => this.suiteFlakeSeen(initial.cardId ?? null, flake, plan), onSuiteLock: (lock) => this.logSuiteLock(initial.cardId ?? null, lock) }))) };
-          if (initial.cardId && plan.kind !== 'GT' && !('rebaseFailure' in fresh || 'result' in fresh)) this.suiteRan(initial.cardId, initial.branch, patchKeyOf(initial.repo, fresh.candidate, initial.target));
+          nowOn(plan);
+          const prepared = await reviewWait(abandoned, this.prepareSuiteOffMain(plan));
           if (abandoned.value) return;
+          nowOn(prepared);
+          const fresh = await reviewWait(abandoned, this.resolveConflictAtGate(plan, prepared, initial.cardId, sender));
+          if (abandoned.value) return;
+          nowOn(fresh);
+          // A drain can hold the gate back past the job's end, so the run looks again as it starts.
+          const startGate = (candidate: { repo: string; candidate: string }): void => {
+            if (abandoned.value) throw new Error('the review job ended before its gate run started');
+            abandoned.gate = { repo: candidate.repo, candidate: candidate.candidate };
+          };
+          evidence = 'rebaseFailure' in fresh || 'result' in fresh ? fresh : { ...fresh, result: await reviewWait(abandoned, gateRunOutsideQueue(this, initial.branch, async () => { startGate(fresh); return plan.kind === 'GT' ? this.runGtGate(fresh, plan.target, initial.branch, landed.suite) : laneSuiteRun(this, 'camp', fresh, (abort) => runCampMergeSuite(fresh, { signal: abort.signal, onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onSuiteFlake: (flake) => this.suiteFlakeSeen(initial.cardId ?? null, flake, plan), onSuiteLock: (lock) => this.logSuiteLock(initial.cardId ?? null, lock) })); })) };
+          abandoned.gate = undefined;
+          if (abandoned.value) return;
+          if (initial.cardId && plan.kind !== 'GT' && !('rebaseFailure' in fresh || 'result' in fresh)) this.suiteRan(initial.cardId, initial.branch, patchKeyOf(initial.repo, fresh.candidate, initial.target));
           head = 'candidate' in fresh ? fresh.candidate : current;
           headFrom = 'candidate' in fresh ? fresh.rebasedFrom : undefined;
         } catch (error) {
+          abandoned.gate = undefined;
+          if (abandoned.value) return;
           evidence = { ...plan, rebaseFailure: `Camp suite preparation failed: ${error instanceof Error ? error.message : String(error)}` };
           head = current;
           headFrom = undefined;
@@ -343,6 +372,7 @@ export async function runPreMergeReviewAndFinish(this: HiveManager, sender: stri
       landed.head = finalRes.head;
       return this.recordAutoMergeSuccess(sender, godId, finalRes, closing || this.preMergeCloseRequested.has(key));
     }
+    if (this.waitForCleanTree(finalRes)) return;
     const why = !finalRes ? 'the merge was declined' : 'reason' in finalRes ? finalRes.reason : 'the target moved during the review';
     return this.holdForBoss(sender, godId, initial, 'reviewed but not merged', `${initial.branch} @ ${head.slice(0, 8)} passed the merge review but the merge was refused: ${why}`);
   }
@@ -487,10 +517,19 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
       const reviewStarted = Date.now();
       this.appendLog({ kind: 'suite-started', branch: result.branch, target: result.target, job: 'merge-review', agentId: sender });
       let reviewOutcome = 'finished';
-      const abandoned = { value: false };
+      const abandoned: ReviewStop = { value: false };
       const landed: { head?: string; suite?: SuiteRowNote } = { suite: new SuiteRowNote() };
-      const run = raceRunDeadline(this, this.runPreMergeReviewAndFinish(sender, godId, msg, result, tasks, roster, closing, evidence, abandoned, landed), this.campSuiteJobBoundMs, 'Merge review')
+      const job = startReviewJob(this, { sender, repo: result.repo, head: result.head, headFrom: evidence?.rebasedFrom, cardId: result.cardId, stop: abandoned, closeRequested: () => this.preMergeCloseRequested.has(key) });
+      const run = raceRunDeadline(this, Promise.race([this.runPreMergeReviewAndFinish(sender, godId, msg, result, tasks, roster, closing, evidence, abandoned, landed), job.ended]), this.campSuiteJobBoundMs, 'Merge review')
         .catch((error) => {
+          // Work that was sent back, reassigned or closed has no merge left to ask anyone for.
+          const dead = job.dead();
+          if (dead) {
+            console.error('[pre-merge review]', error);
+            job.end(dead);
+            return;
+          }
+          stopReviewGate(this, abandoned);
           if (/timed out after/.test(error instanceof Error ? error.message : '')) {
             abandoned.value = true;
             reviewOutcome = 'timeout';
@@ -504,8 +543,9 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
           catch (holdError) { console.error('[pre-merge review] hold failed', holdError); }
         })
         .finally(() => {
+          job.finish();
           this.preMergeInFlight.delete(key); this.preMergeCloseRequested.delete(key);
-          this.appendLog({ kind: 'suite-finished', branch: result.branch, target: result.target, job: 'merge-review', durationMs: Date.now() - reviewStarted, outcome: reviewOutcome, ...landed.suite?.phaseFields(), agentId: sender });
+          this.appendLog({ kind: 'suite-finished', branch: result.branch, target: result.target, job: 'merge-review', durationMs: Date.now() - reviewStarted, outcome: job.reason ? 'abandoned' : reviewOutcome, ...(job.reason ? { reason: job.reason } : {}), ...landed.suite?.phaseFields(), agentId: sender });
           try { this.settleReviewedLanding(result, landed.head); } catch (e) { console.error('[pre-merge review] landing settle failed', e); }
         });
       // A Camp merge stays inside the suite queue: no later suite starts, or rebases onto the target, until it lands.
@@ -678,6 +718,8 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
       reason: result.reason,
       id: result.cardId ?? null
     });
+    // Card 734: only uncommitted edits in the main tree are in the way of an accepted head, so the card keeps its done.
+    if (!closing && this.waitForCleanTree(result)) break;
     // Card 1485: a declined merge ends a skipped small done's skip; a later landing of its head is reviewed.
     if (!closing) this.revokeSizeSkip(result.cardId, /conflict/i.test(result.reason) ? 'merge-conflict' : result.cause === 'camp-suite' || result.cause === 'tests' ? 'gate-red' : 'merge-failed');
     // An accepted done declined on its test line would only be declined again: resumeReviewWaits does not replay it at this head.
@@ -703,12 +745,12 @@ export function autoFfMergeOnDone(this: HiveManager, sender: string, msg: HiveMe
     const recorded = (result.cause === 'camp-suite' || result.cause === 'diverged') && this.recordSuiteDecline(result, sender);
     if (closing) {
       // A Boss close never reopens the card or mails its worker: the decline holds the card for the Boss with the reason (card 1962).
-      this.lastCloseDecline = { id: result.cardId, reason: result.reason, cause: result.cause };
+      this.lastCloseDecline = { id: result.cardId, reason: result.reason, cause: result.cause, outcome: result };
       this.send({
         to: godId,
         act: 'inform',
         subject: `AUTO-MERGE AT CLOSE declined ${result.branch}${result.cardId ? ` for ${result.cardId}` : ''}: ${result.target} not advanced`,
-        body: `Closing ${result.cardId ?? 'the card'} re-ran the merge gates on ${result.branch}, which could not be fast-forward merged into ${result.target}: ${result.reason}. ${result.cause === 'diverged' ? `Only ${sender} can resolve this: patch the card back to todo for ${sender} to rebase the branch onto ${result.target} (they were not mailed)` : `Merge it by hand; ${sender} was not mailed`}.`
+        body: `Closing ${result.cardId ?? 'the card'} re-ran the merge gates on ${result.branch}, which could not be fast-forward merged into ${result.target}: ${result.reason}. ${result.cause === 'diverged' ? `Only ${sender} can resolve this: patch the card back to todo for ${sender} to rebase the branch onto ${result.target} (they were not mailed)` : result.cause === 'dirty' && resolveRepoKind((tasks.find((t) => (t as HiveTask | null)?.id === result.cardId) ?? null) as Record<string, unknown> | null, msg.body) === 'Camp' ? `The card stays open. If a reviewer accepted this head, Camp merges it once those files are clean; ${sender} was not mailed` : `Merge it by hand; ${sender} was not mailed`}.`
       }, 'harness');
       return;
     }

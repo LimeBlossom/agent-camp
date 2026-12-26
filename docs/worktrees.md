@@ -14,8 +14,29 @@ A fresh clone or worktree of a Unity project lacks its gitignored folders (gener
 
 - `origin` is matched against the checkout's `remote.origin.url`; add one entry per origin form (GitHub URL and local path).
 - `source` is the main checkout that holds the folders.
-- For each listed folder the checkout lacks (or has empty), the Unity broker bind-mounts the main checkout's copy writable for that run. Unity rewrites `.meta` files on import; those rewrites land in the main checkout's gitignored folders.
-- To prevent concurrent writes from corrupting shared asset files, the broker serializes the Unity runs it starts per `source` repo (two clones sharing a `source`, or a clone and its `source` checkout itself, queue behind each other; runs on different sources still run concurrently).
+- For each listed folder the checkout lacks, or holds only part of, the Unity broker mounts one private overlay for that run: the main checkout's copy is the read-only lower side, the checkout's own files win, and everything Unity writes there (`.meta` rewrites, bakes, deletions) goes to a layer of that run. A run on an agent's checkout never changes the main checkout. See "What a run changed" below.
+- A run on the `source` checkout itself gets no overlay and writes its own art, so a rebake for everyone runs there.
+- The broker serializes the Unity runs it starts per `source` repo (two clones sharing a `source`, or a clone and its `source` checkout itself, queue behind each other; runs on different sources still run concurrently).
 - A clone run that mounts from a `source` also waits while a Unity the broker did not start has that `source` open (an editor whose project path is the `source`, or `Temp/UnityLockfile` there while any Unity runs); the agent gets one queued notice. The check runs when the run starts: an editor opened on the `source` after that is not stopped, so close the editor before queueing runs that mount from it.
 - The broker creates the mount point and removes only the mount points it created, so a folder the checkout already had is never removed.
 - A listed folder the main checkout lacks refuses the run and names the folder.
+- An overlay that cannot be mounted refuses the run ("refused: art overlay: ..."). It never falls back to the main checkout's copy.
+
+## What a run changed
+
+- An agent's run hands over the gitignored files it changed as `private-assets/` in its results folder, laid out as in the project. The run's mail names the folder and `result.json` has it as `privateAssets`. Copy back the files you want to keep; the checkout itself is not changed.
+- Files the run deleted are listed in `private-assets/deleted-files.txt`, one project path per line. If they could not be listed, the result says `deletionsUnknown`.
+- This covers every file inside a mounted folder, so where the checkout holds part of a listed folder, changes to its own files there come back the same way.
+- A merge gate's run keeps nothing.
+- If the handover fails, the files stay in the layer for 7 days and the result names it as `privateAssetsKept`. Layers of a Camp that was killed are handed over at the next start.
+- A checkout that holds links to the main checkout's art (older Camps made them for the merge gate) gets the same overlays over them, listed or not.
+
+## Folders nobody listed
+
+Before Unity starts, the broker also **copies** each folder git ignores under `Assets/` in the main checkout that the run's checkout lacks and no mount gives it, with the folder's `.meta`. The main checkout is the entry's `source`, or the one a worktree was added from.
+
+- A copy, not a mount, so a run that rebuilds or rewrites the folder never changes the main checkout. It costs disk once per checkout (`cp --reflink=auto`).
+- A copy is not refreshed. Where the checkout holds part of a folder, only the missing subfolders are added.
+- A copy that failed or was killed partway is finished by the next run. Until then a `.camp-copy-unfinished` file marks the folders that were being filled file by file.
+- Hidden, backup (`~`), `cvs` and `.tmp` names are skipped, as Unity never imports them.
+- A failed listing or copy refuses the run and names what is missing.

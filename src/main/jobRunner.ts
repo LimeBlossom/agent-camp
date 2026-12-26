@@ -10,7 +10,7 @@ import { spawn } from 'node:child_process';
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { basename, join } from 'node:path';
 import { isJobKind, type JobKind, type JobResult } from '../shared/jobResults';
-import { cardResumeRefusal, unityWaitingCardIds } from './unityBroker';
+import { cardResultRefusal, unityWaitingCardIds } from './unityBroker';
 import { jobScopeUnit } from './agentScope';
 import { isCardBlocked } from '../shared/waitingOn';
 import { JOB_FAILURE_TAIL_CHARS, JOB_MAX_CONCURRENT_DEFAULT, JOB_REQUESTS_DIR, JOB_RESULTS_DIR, JOB_TIMEOUT_SEC_DEFAULT, JOB_TIMEOUT_SEC_MAX, type JobRequest } from './jobRequest';
@@ -238,7 +238,7 @@ export class JobRunner {
     } catch { /* already archived, or the disk is the problem: the scan below still sees it */ }
     try {
       const card = req.cardId ? this.deps.card(req.cardId) : null;
-      if (req.cardId && card?.unityBroker && cardResumeRefusal(card, agentId) === null) {
+      if (req.cardId && card?.unityBroker && cardResultRefusal(card, agentId) === null) {
         const entry: JobResult = { id: jobId, kind, ok: false, summary, logPath: null, resultPath: '', durationSec: r.durationSec, at: new Date(this.now()).toISOString() };
         if (this.deps.jobResult(agentId, req.cardId, entry, !unityWaitingCardIds(root, agentId).has(req.cardId)) !== 'not-applied') return;
       }
@@ -260,7 +260,7 @@ export class JobRunner {
     const kind: JobKind = req.kind && isJobKind(req.kind) ? req.kind : 'command';
     const summary = `${kind} job ${jobId} ${r.ok ? 'passed' : 'failed'}${r.reason ? `: ${r.reason}` : ''}`;
     const card = req.cardId ? this.deps.card(req.cardId) : null;
-    const refusal = !req.cardId ? 'no card' : !card?.unityBroker ? 'the job does not hold the card' : cardResumeRefusal(card, agentId);
+    const refusal = !req.cardId ? 'no card' : !card?.unityBroker ? 'the job does not hold the card' : cardResultRefusal(card, agentId);
     if (req.cardId && refusal !== null) this.deps.log({ kind: 'job-card-not-moved', agentId, cardId: req.cardId, jobId, reason: refusal });
     if (req.cardId && refusal === null) {
       const move = !unityWaitingCardIds(root, agentId).has(req.cardId);

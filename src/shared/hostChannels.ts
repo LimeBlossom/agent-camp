@@ -27,6 +27,7 @@ export const HOST_CHANNELS: readonly string[] = [
   'agent-sdk:stop',
   'agent-sdk:create',
   'config:setAgentAutoCompactAt',
+  'config:setContextLimit',
   'config:setAgentTokenCap',
   'config:ensureHome',
   'config:changeHome',

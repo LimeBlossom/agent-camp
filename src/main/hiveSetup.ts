@@ -38,7 +38,7 @@ import { expandTilde } from './fs';
 import { hiveScratchRoot } from './workspacePaths';
 import { homedir } from 'node:os';
 import { preferredAgentRole } from '../shared/agentRole';
-import { BOSS_WEB_TOOLS, CORE_RATES_TTL_MS, MCP_STARTUP_TIMEOUT_MS, PROTOCOL_STAMP_FILES, PROXY_BIND_ATTEMPTS, PROXY_BIND_BACKOFF_MS, ensureMineIgnore, writeIfChangedIn, type AgentMeta, type HiveMessage, type HiveTask, type McpDefaultsMap, type Registry, type SpawnInjection, type WorkerContext } from './hiveTypes';
+import { BOSS_HIDDEN_CHROME_TOOLS, BOSS_WEB_TOOLS, CORE_RATES_TTL_MS, MCP_STARTUP_TIMEOUT_MS, PROTOCOL_STAMP_FILES, PROXY_BIND_ATTEMPTS, PROXY_BIND_BACKOFF_MS, ensureMineIgnore, writeIfChangedIn, type AgentMeta, type HiveMessage, type HiveTask, type McpDefaultsMap, type Registry, type SpawnInjection, type WorkerContext } from './hiveTypes';
 import { PRE_TOOL_ENGINE_TIMEOUT_SEC, studioHookLimits } from './studioHookLimits';
 import { COMMANDS_MD, GEMINI_HOOK_SHIM, HIVE_BLENDER_SH, HOOK_SHIM, PROTOCOL_MD, PROXY_BRIDGE_SHIM, protocolBossMarkdown } from './hiveDocs';
 import type { HiveManager } from './hive';
@@ -236,10 +236,12 @@ export function protocolFilesStamp(this: HiveManager, root: string): string {
 }
 
 
-/** Writes PROTOCOL.md, PROTOCOL-BOSS.md and COMMANDS.md from the bundle unless the hive copy was edited since the
- *  last bundle (that copy is kept and logged), and records the bundle's hashes. */
+/** Writes PROTOCOL.md, PROTOCOL-BOSS.md and COMMANDS.md from the bundle and records its hashes. A copy that is
+ *  neither this bundle nor the last one was edited by hand: it is saved under protocol-backups/ first, and kept
+ *  when the saved file does not read back the same. */
 export function ensureProtocolFiles(this: HiveManager, root: string): void {
   const hashPath = join(root, '.bundled-protocol-hashes.json');
+  const hash = (text: string): string => createHash('sha256').update(text).digest('hex');
   let previous: Record<string, string> = {};
 
   try { previous = JSON.parse(this.store.readText(hashPath)); } catch { /* first upgrade */ }
@@ -248,19 +250,22 @@ export function ensureProtocolFiles(this: HiveManager, root: string): void {
     'PROTOCOL.md': PROTOCOL_MD, 'PROTOCOL-BOSS.md': protocolBossMarkdown(), 'COMMANDS.md': COMMANDS_MD
   })) {
     const path = join(root, name);
-    const hash = (text: string): string => createHash('sha256').update(text).digest('hex');
     hashes[name] = hash(bundled);
-    // Before hash tracking, every bootstrap replaced these with the bundle.
-    if (!this.store.exists(path) || !previous?.[name] || hash(this.store.readText(path)) === previous[name]) {
-      writeIfChangedIn(this.store, path, bundled);
-    } else {
-      // Once per file content: spawns call ensureHive often and the file stays edited.
-      const keptKey = name + ':' + hash(this.store.readText(path));
-      if (!this.loggedKeptProtocol.has(keptKey)) {
-        this.loggedKeptProtocol.add(keptKey);
-        this.appendLog({ kind: 'protocol-file-kept', file: name });
+    const copy = this.store.exists(path) ? this.store.readText(path) : bundled;
+    if (copy !== bundled && hash(copy) !== previous?.[name]) {
+      // Named by content, so a retry rewrites the same file.
+      const backup = join('protocol-backups', `${name}.${hash(copy).slice(0, 12)}.md`);
+      try {
+        this.store.mkdirp(join(root, 'protocol-backups'));
+        writeIfChangedIn(this.store, join(root, backup), copy);
+        if (this.store.readText(join(root, backup)) !== copy) throw new Error('the backup does not match the copy');
+      } catch (e) {
+        this.appendLog({ kind: 'protocol-backup-failed', file: name, error: String(e) });
+        continue;
       }
+      this.appendLog({ kind: 'protocol-file-replaced', file: name, backup });
     }
+    writeIfChangedIn(this.store, path, bundled);
   }
   writeIfChangedIn(this.store, hashPath, JSON.stringify(hashes, null, 2));
 }
@@ -723,7 +728,7 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   const args: string[] = [];
   if (!claudeProvider) return { args, env, ...placed };
   // Claude in Chrome does not exist in a Code Mode session, and ~/.claude/settings.json turns Code Mode on for every
-  // session that loads it. The Boss (standing rule: it opens pages in Chrome) and an agent holding an open card
+  // session that loads it. The Boss (tab check and close only; page tools are denied) and an agent holding an open card
   // tagged needs:["chrome"] launch with Code Mode off and --chrome; everyone else, and Lime's own sessions, keep it.
   const chrome = chromeLaunch(meta.isGod === true, this.capabilitiesOf(meta.id).chrome);
   Object.assign(env, chrome.env);
@@ -761,11 +766,11 @@ export async function ensureAgent(this: HiveManager, meta: AgentMeta,
   // The Boss reloads its whole context every turn, and the user's own MCP servers
   // and claude.ai connectors (~4k tokens) are tools it never calls. Strict mode
   // keeps only the file above, and drops Chrome too unless `--chrome` is passed;
-  // the Boss does drive Chrome.
+  // the Boss keeps it only to see whether the extension is connected and to close tabs.
   if (meta.isGod) {
     // AskUserQuestion is blocked: Lime cannot answer it from his phone. Every question
     // to him goes through ask_lime (the ASK ME board).
-    args.push('--strict-mcp-config', '--chrome', '--disallowed-tools', ['AskUserQuestion', ...BOSS_WEB_TOOLS].join(','));
+    args.push('--strict-mcp-config', '--chrome', '--disallowed-tools', ['AskUserQuestion', ...BOSS_WEB_TOOLS, ...BOSS_HIDDEN_CHROME_TOOLS].join(','));
   } else if (meta.isDispatcher) {
     // Lime is the Decider's to ask: Pichu escalates to Pikachu instead.
     args.push('--strict-mcp-config', '--disallowed-tools', ['Artifact', 'SendFeedback', 'AskUserQuestion', 'ScheduleWakeup', ...BOSS_WEB_TOOLS].join(','));

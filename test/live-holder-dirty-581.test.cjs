@@ -3,9 +3,10 @@
 /**
  * Card 581: a dirty prior-holder worktree whose holder is LIVE.
  *   1. keep is honoured for a live holder: the start proceeds, prior is recorded, and nothing in the holder's worktree changes.
- *   2. discard never touches a live holder's worktree (whole folder or single files): the start is refused and the
- *      refusal says the discard was not applied and names keep.
- *   3. patch_card refuses discard while the card's dirty holder is live and says to record keep.
+ *   2. discard never touches the worktree of a live holder that is mid-turn: the start is refused, and the refusal
+ *      says the discard was not applied and names keep.
+ *   3. a live holder at rest on no card that needs the branch has its uncommitted files saved, then cleared; its
+ *      folder stays (card task-20261222074044-628, so patch_card records discard for a live holder).
  *   4. the live-holder refusal mail offers keep to the Boss as well as "commit or clear them".
  */
 
@@ -82,7 +83,7 @@ test('keep is honoured for a live holder: the start proceeds and the holder work
   assert.equal(cardOf(f.hive, f.id).dirtyWorktreeResolution, undefined, 'a successful start clears the resolution');
 });
 
-test('discard never touches a live holder: the start is refused, the files stay, and the reason names keep', async (t) => {
+test('discard waits for a live holder that is mid-turn: the start is refused, the files stay, and the reason names keep', async (t) => {
   const f = await liveHolderFixture(t);
   await assert.rejects(() => f.hive.workerContext(f.meta(), f.hiveRoot, false), /uncommitted files/);
   assert.match(mailTo(f.hiveRoot, 'god').map((m) => m.body ?? '').join('\n'), /dirtyWorktreeResolution="keep"/, 'the live-holder refusal mail offers keep');
@@ -93,29 +94,6 @@ test('discard never touches a live holder: the start is refused, the files stay,
   const mail = mailTo(f.hiveRoot, 'god').map((m) => m.body ?? '').join('\n');
   assert.match(mail, /discard was not applied/);
   assert.match(mail, /keep/);
-});
-
-test('patch_card refuses discard while the card dirty holder is live, and accepts keep', () => {
-  const tasks = [{ id: 'c', title: 'C', status: 'doing', assignee: 'w', dependsOn: [], dirtyWorktreeWait: { holder: 'l1', path: '/p', branch: 'l1/c', count: 1, deadHolder: false, since: '2026-12-08T21:00:00Z' } }];
-  const base = { act: 'task-patch', sender: 'god', isBoss: true, tasks, now: '2026-12-08T21:00:00Z' };
-  const discard = planTaskMessage({ ...base, body: { id: 'c', dirtyWorktreeResolution: 'discard' }, dirtyHolderLive: () => 'l1' });
-  assert.equal(discard.ok, false);
-  assert.match(discard.reason, /keep/);
-  const keep = planTaskMessage({ ...base, body: { id: 'c', dirtyWorktreeResolution: 'keep' }, dirtyHolderLive: () => 'l1' });
-  assert.equal(keep.ok, true);
-  const deadOk = planTaskMessage({ ...base, body: { id: 'c', dirtyWorktreeResolution: 'discard' }, dirtyHolderLive: () => null });
-  assert.equal(deadOk.ok, true, 'a discard for a holder that is not live is allowed');
-});
-
-test('patch_card through the hive refuses discard for the ledger holder that is live, and allows it once it is not', async (t) => {
-  const f = await liveHolderFixture(t);
-  await assert.rejects(() => f.hive.workerContext(f.meta(), f.hiveRoot, false), /uncommitted files/);
-  const patch = (v) => f.hive.applyTaskMessage('god', 'task-patch', { id: f.id, dirtyWorktreeResolution: v });
-  patch('discard');
-  assert.equal(cardOf(f.hive, f.id).dirtyWorktreeResolution, undefined, 'discard is not recorded while the holder is live');
-  f.hive.isLive = () => false;
-  patch('discard');
-  assert.equal(cardOf(f.hive, f.id).dirtyWorktreeResolution, 'discard');
 });
 
 test('keep is honoured when the live holder has the card branch itself checked out: files, index and head commit stay', async (t) => {
@@ -133,11 +111,20 @@ test('keep is honoured when the live holder has the card branch itself checked o
   assert.equal(fs.readFileSync(path.join(f.wt, 'wip.txt'), 'utf8'), 'uncommitted\n');
 });
 
-test('discard on a live holder of the card branch is refused out loud and names keep', async (t) => {
+test('patch_card records discard for a live holder', () => {
+  const tasks = [{ id: 'c', title: 'C', status: 'doing', assignee: 'w', dependsOn: [], dirtyWorktreeWait: { holder: 'l1', path: '/p', branch: 'l1/c', count: 1, deadHolder: false, since: '2026-12-08T21:00:00Z' } }];
+  const plan = planTaskMessage({ act: 'task-patch', sender: 'god', isBoss: true, tasks, now: '2026-12-08T21:00:00Z', body: { id: 'c', dirtyWorktreeResolution: 'discard' } });
+  assert.equal(plan.ok, true, plan.reason);
+});
+
+test('discard on a live holder at rest clears its files after saving them, and leaves its folder', async (t) => {
   const f = await liveHolderFixture(t, true);
   await assert.rejects(() => f.hive.workerContext(f.meta(), f.hiveRoot, false), /uncommitted files/);
   f.hive.patchTask(f.id, { dirtyWorktreeResolution: 'discard' });
-  await assert.rejects(() => f.hive.workerContext(f.meta(), f.hiveRoot, false), /discard was not applied.*keep/);
-  assert.equal(git(f.wt, 'symbolic-ref', '--short', 'HEAD'), f.branch, 'the holder keeps its branch');
-  assert.equal(fs.readFileSync(path.join(f.wt, 'wip.txt'), 'utf8'), 'uncommitted\n');
+  assert.ok((await f.hive.workerContext(f.meta(), f.hiveRoot, false)).cwd);
+  assert.equal(fs.existsSync(path.join(f.wt, 'wip.txt')), false);
+  assert.equal(fs.existsSync(path.join(f.wt, 'README.md')), true, 'the folder its session runs in stays');
+  assert.equal(git(f.wt, 'rev-parse', '--abbrev-ref', 'HEAD'), 'HEAD', 'it only gives up the branch');
+  const ref = git(f.wt, 'for-each-ref', '--format=%(refname)', 'refs/camp-discard');
+  assert.equal(git(f.wt, 'show', `${ref}:wip.txt`), 'uncommitted');
 });

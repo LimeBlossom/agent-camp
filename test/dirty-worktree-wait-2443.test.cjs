@@ -183,13 +183,16 @@ test('a recorded resolution ends the wait; keep keeps the files, then the start 
   assert.equal(after.dirtyWorktreeWait, undefined);
 });
 
-test('discard removes the worktree, then the start clears the field', async (t) => {
+test('discard clears the uncommitted files, then the start clears the field', async (t) => {
   const f = await deadHolderFixture(t, 'd1');
   await assert.rejects(() => f.hive.workerContext(f.meta(), f.hiveRoot, false), /uncommitted files/);
   f.hive.patchTask(f.id, { dirtyWorktreeResolution: 'discard' });
   const ctx = await f.hive.workerContext(f.meta(), f.hiveRoot, false);
   assert.ok(ctx.cwd);
-  assert.equal(fs.existsSync(f.wt), false, 'discard removes the worktree');
+  // The dead holder's folder then moves to the claimant, clean.
+  assert.equal(fs.existsSync(path.join(f.wt, 'junk.txt')), false, 'discard clears the uncommitted file');
+  assert.equal(fs.existsSync(path.join(ctx.cwd, 'junk.txt')), false);
+  assert.match(git(f.repo, 'for-each-ref', '--format=%(refname)', 'refs/camp-discard'), /refs/, 'a copy is saved');
   assert.equal(cardOf(f.hive, f.id).dirtyWorktreeResolution, undefined);
 });
 

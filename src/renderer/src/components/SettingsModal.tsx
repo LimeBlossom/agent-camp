@@ -23,6 +23,7 @@ import { IntegrationsRegistry } from './IntegrationsRegistry';
 import { AiEnginesSettings } from './AiEnginesSettings';
 import { ModelTiersEditor } from './ModelTiersEditor';
 import { EffortSetting } from './EffortSetting';
+import { ContextLimitsSection } from './ContextLimitsSection';
 import {
   isArabicTerminalEnabled,
   isArabicTerminalFollowingLanguage,
@@ -181,8 +182,8 @@ const sectionHeadFlush = { ...sectionHead, marginBottom: 0 } as const;
 /** The 2px rule between Settings sections. */
 const sectionRule = { height: 2, background: 'var(--cth-ink-300)' } as const;
 
-export type Section = 'General' | 'Prerequisites' | 'Agents & Models' | 'Autonomy & Budgets' | 'Connections' | 'Voice' | 'Memory & Knowledge';
-const NAV_SECTIONS: Section[] = ['General', 'Prerequisites', 'Agents & Models', 'Autonomy & Budgets', 'Connections', 'Voice', 'Memory & Knowledge'];
+export type Section = 'General' | 'Prerequisites' | 'Agents & Models' | 'Autonomy & Budgets' | 'Context limits' | 'Connections' | 'Voice' | 'Memory & Knowledge';
+const NAV_SECTIONS: Section[] = ['General', 'Prerequisites', 'Agents & Models', 'Autonomy & Budgets', 'Context limits', 'Connections', 'Voice', 'Memory & Knowledge'];
 /** i18n key for each nav section's label — the Section values themselves stay
  *  as stable identifiers (tab state, deep links). */
 const NAV_SECTION_KEYS: Record<Section, string> = {
@@ -190,6 +191,7 @@ const NAV_SECTION_KEYS: Record<Section, string> = {
   'Prerequisites': 'settings.nav.prerequisites',
   'Agents & Models': 'settings.nav.agentsModels',
   'Autonomy & Budgets': 'settings.nav.autonomyBudgets',
+  'Context limits': 'settings.nav.contextLimits',
   'Connections': 'settings.nav.connections',
   'Voice': 'settings.nav.voice',
   'Memory & Knowledge': 'settings.nav.memoryKnowledge'
@@ -539,9 +541,9 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
   const [showGroqKey, setShowGroqKey] = useState(false);
   const [freeflowBusy, setFreeflowBusy] = useState(false);
   const [freeflowNote, setFreeflowNote] = useState('');
-  // Re-seed every editable field from the on-disk config when the modal opens.
-  // App's `config` prop is loaded once and never refreshed after a save, so
-  // without this the saved budget / velocity / slack values show blank on reopen.
+  // Re-seed every editable field from the on-disk config when the modal opens. These
+  // are copies in local state, so they do not follow the `config` prop, which App
+  // refreshes on every save (onConfigChanged).
   useEffect(() => {
     let alive = true;
     window.cth.getConfig().then((c) => {
@@ -1437,6 +1439,8 @@ export function SettingsModal({ config, onClose, initialSection }: SettingsModal
                   )}
 
                   {/* MEMORY & KNOWLEDGE */}
+                  {activeSection === 'Context limits' && <ContextLimitsSection config={config} />}
+
                   {activeSection === 'Memory & Knowledge' && (
                     <>
                       <div>

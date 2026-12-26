@@ -619,7 +619,16 @@ export function chromeRelocation(dir = CHROME_DIR, moved = CHROME_JAIL_DIR): str
   return ['--tmpfs', parent, '--ro-bind', dir, moved, '--symlink', basename(moved), dir];
 }
 
-export function jailArgv(plan: JailPlan, command: string[]): string[] {
+declare const BWRAP_ARGS: unique symbol;
+/** bwrap's arguments without the bwrap program. Opaque, so app code cannot spawn it as a full command: use withJail. */
+export interface BwrapArgs { readonly [BWRAP_ARGS]: true }
+
+/** Exported for tests, which pass it to JAIL_BWRAP themselves; app code calls withJail. */
+export function jailArgv(plan: JailPlan, command: string[]): BwrapArgs {
+  return bwrapArgs(plan, command) as unknown as BwrapArgs;
+}
+
+function bwrapArgs(plan: JailPlan, command: string[]): string[] {
   const net = plan.net;
   const cmd = net
     ? [net.node, join(net.dir, JAIL_NET_SCRIPT), join(net.dir, JAIL_NET_SOCK), String(net.proxyPort),
@@ -659,7 +668,7 @@ export function jailArgv(plan: JailPlan, command: string[]): string[] {
 /** Rewrite (file, args) to run inside the jail; unchanged without a plan. */
 export function withJail(file: string, args: string[], plan: JailPlan | undefined, bwrap = JAIL_BWRAP): { file: string; args: string[] } {
   if (!plan) return { file, args };
-  return { file: bwrap, args: jailArgv(plan, [file, ...args]) };
+  return { file: bwrap, args: bwrapArgs(plan, [file, ...args]) };
 }
 
 /** False when bwrap is missing, so the caller can refuse the spawn. */

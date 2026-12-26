@@ -5,6 +5,7 @@ import { raceRunDeadline } from './suiteLaneRuns';
 import { patchKeyOf, type QueuedCampSuite } from './harnessFfMerge';
 import type { HiveManager } from './hive';
 import type { HiveMessage } from './hiveTypes';
+import { type ReviewJob, type ReviewStop, startReviewJob } from './reviewJobs';
 
 /** Why a plan may queue: the reviewer accepted it at its tip, a done with no reviewer card passed the merge review,
  *  the Boss closed the card, or this Camp runs no merge review. */
@@ -13,7 +14,7 @@ declare const CLEARED: unique symbol;
 export type ClearedCampSuite = QueuedCampSuite & { readonly cleared: QueueClearance; readonly [CLEARED]: true };
 
 export interface QueueReviewWaiter { full: string; finish: () => void }
-export interface QueueReview { abandoned: { value: boolean }; closedByBoss?: boolean; waiter?: QueueReviewWaiter }
+export interface QueueReview { abandoned: ReviewStop; job?: ReviewJob; closedByBoss?: boolean; waiter?: QueueReviewWaiter }
 
 const MERGE_REVIEWED_KEPT = 500;
 
@@ -36,6 +37,7 @@ export function clearForBossClose(this: HiveManager, plan: QueuedCampSuite): Cle
     review.abandoned.value = true;
     review.closedByBoss = true;
     this.queueReviews.delete(branchKey(plan));
+    review.job?.end('closed');
     endWaiter(review);
   }
   return cleared(plan, 'boss-close');
@@ -101,10 +103,18 @@ export function reviewBeforeQueue(this: HiveManager, plan: QueuedCampSuite, done
     const name = cardId ?? plan.branch;
     this.send({ to: godId, act: 'inform', subject: `${name}: closed during merge review, findings not sent back`, body: `You closed ${name} while its merge review ran. The review found ${rev.blocking.length} blocking finding(s) on ${plan.branch} @ ${plan.candidate.slice(0, 8)}: ${rev.blocking.map((f) => f.text).join('; ')}. Your close stands and its merge goes ahead.` }, 'harness');
   };
+  const job = startReviewJob(this, { sender: msg.from, repo: plan.repo, head: plan.candidate, headFrom: plan.rebasedFrom, cardId, worktree: plan.worktree, stop: review.abandoned });
+  review.job = job;
   const run = this.runPreMergeReviewAndFinish(msg.from, godId, msg, initial, this.readLedger() ?? [], roster, false, undefined, review.abandoned, {}, { onEnding: () => endWaiter(review), onClean, onAbandoned });
-  void raceRunDeadline(this, run, this.campSuiteJobBoundMs, 'Merge review')
+  void raceRunDeadline(this, Promise.race([run, job.ended]), this.campSuiteJobBoundMs, 'Merge review')
     .catch((error) => {
       if (review.abandoned.value || this.root() !== root) return;
+      // Work that was sent back, reassigned or closed has no review or merge left to ask anyone for.
+      const dead = job.dead();
+      if (dead) {
+        console.error('[review before queue]', error);
+        return job.end(dead);
+      }
       review.abandoned.value = true;
       const why = error instanceof Error ? error.message : String(error);
       outcome = /timed out after/.test(why) ? 'timeout' : 'crashed';
@@ -116,9 +126,20 @@ export function reviewBeforeQueue(this: HiveManager, plan: QueuedCampSuite, done
     })
     .catch((error) => console.error('[review before queue] hold failed', error))
     .finally(() => {
+      job.finish();
       if (this.queueReviews.get(key) === review) this.queueReviews.delete(key);
-      this.appendLog({ kind: 'queue-review-finished', branch: plan.branch, target: plan.target, card: cardId ?? null, durationMs: Date.now() - startedAt, outcome: review.abandoned.value && outcome === 'ended' ? 'abandoned' : outcome });
-      if (this.root() === root) endWaiter(review);
-    });
+      this.appendLog({ kind: 'queue-review-finished', branch: plan.branch, target: plan.target, card: cardId ?? null, durationMs: Date.now() - startedAt, outcome: review.abandoned.value && outcome === 'ended' ? 'abandoned' : outcome, ...(job.reason ? { reason: job.reason } : {}) });
+      if (this.root() !== root) return;
+      const waiter = job.reason === 'sent-back' ? review.waiter : undefined;
+      if (!waiter) return endWaiter(review);
+      // finish() would hand the sent-back done to the Boss: the router reads it again and refuses it instead.
+      review.waiter = undefined;
+      this.campSuiteOutbox.delete(waiter.full);
+      this.campSuiteRetries.delete(waiter.full);
+      this.ffEvals.delete(waiter.full);
+      this.clearVerifying(waiter.full);
+      this.routeOnce();
+    })
+    .catch((error) => console.error('[review before queue] end failed', error));
   return reviewBound ? 'ended' : 'waiting';
 }

@@ -98,7 +98,7 @@ function harness(t, { card = {}, settings, disk } = {}) {
   const bwrap = path.join(home, 'bwrap');
   fs.writeFileSync(bwrap, '', { mode: 0o755 });
   put(path.join(home, 'Editor', '6000.3.11f1', 'Editor', 'Unity'), '');
-  const repo = { diff: '-one', pushed: false, broken: false, branch: 'work', hang: null, reads: 0 };
+  const repo = { head: 'abc', diff: '-one', pushed: false, broken: false, branch: 'work', hang: null, reads: 0 };
   const fio = fakeBrokerIo();
   const logs = [];
   const clock = { now: START_MS };
@@ -127,7 +127,7 @@ function harness(t, { card = {}, settings, disk } = {}) {
     captureGit: async (cwd, args) => {
       if (repo.broken) return { code: null, stdout: '' };
       if (repo.hang) await repo.hang;
-      if (args[0] === 'rev-parse') { repo.reads++; return { code: 0, stdout: 'abc\n' }; }
+      if (args[0] === 'rev-parse') { repo.reads++; return { code: 0, stdout: `${repo.head}\n` }; }
       if (args[0] === 'symbolic-ref') return repo.branch ? { code: 0, stdout: `refs/heads/${repo.branch}\n` } : { code: 1, stdout: '' };
       if (args[0] === 'diff') return { code: 0, stdout: repo.diff };
       if (args[0] === 'merge-base') return { code: repo.pushed ? 0 : 1, stdout: '' };
@@ -378,4 +378,66 @@ test('an older capture queued behind a full slot takes it ahead of a newer reque
   await h.broker.tick();
   await until(() => h.fio.children.length > before);
   assert.equal(h.logs.filter((e) => e.kind === 'unity-run-start').at(-1).executeMethod, 'FireCapture.Run');
+});
+
+const [JUDGED, GATE, AGAIN, WORKER] = ['a', 'b', 'c', 'd'].map((c) => c.repeat(40));
+
+test('one look at a head the gate replayed, whose PASS did not carry, is free; a worker commit counts', linuxOnly, async (t) => {
+  const h = harness(t, { card: { gateLookOwed: { judged: JUDGED, head: GATE }, gateRebases: [{ from: JUDGED, to: GATE }] } });
+  h.repo.diff = '';
+  await h.run();
+  h.repo.head = GATE;
+  await h.run();
+  assert.equal(h.logs.filter((e) => e.kind === 'unity-capture-counted').length, 1, 'the free look is not counted');
+  h.repo.head = WORKER;
+  assert.match(await h.refusal(), /used 1 of 1/);
+});
+
+const owedCard = () => ({ gateLookOwed: { judged: JUDGED, head: GATE }, gateRebases: [{ from: JUDGED, to: GATE }, { from: GATE, to: AGAIN }] });
+
+test('the owed look is one look: repeats at its head stay free, and a later gate head counts', linuxOnly, async (t) => {
+  const h = harness(t, { card: owedCard() });
+  h.repo.diff = '';
+  await h.run();
+  h.repo.head = GATE;
+  await h.run();
+  await h.run();
+  h.repo.head = AGAIN;
+  assert.match(await h.refusal(), /used 1 of 1/);
+});
+
+test('an owed look that is still running is already taken', linuxOnly, async (t) => {
+  const h = harness(t, { card: owedCard() });
+  h.repo.diff = '';
+  await h.run();
+  h.repo.head = GATE;
+  const running = await h.start();
+  h.repo.head = AGAIN;
+  assert.match(await h.refusal({ project: h.worktree }), /used 1 of 1/);
+  await h.end(running);
+});
+
+for (const [name, outcome] of [['failed', { exit: 1 }], ['wrote no image', { image: false }]]) {
+  test(`an owed look whose run ${name} is still owed`, linuxOnly, async (t) => {
+    const h = harness(t, { card: owedCard() });
+    h.repo.diff = '';
+    await h.run();
+    h.repo.head = GATE;
+    await h.run({}, outcome);
+    if (!outcome.exit) await until(() => h.logs.some((e) => e.kind === 'unity-capture-uncounted'));
+    h.repo.head = AGAIN;
+    await h.run();
+  });
+}
+
+test('the free look follows a later gate replay, and a head the gate did not make from the judged one counts', linuxOnly, async (t) => {
+  const owed = { judged: JUDGED, head: GATE };
+  const h = harness(t, { card: { gateLookOwed: owed, gateRebases: [{ from: JUDGED, to: GATE }, { from: GATE, to: AGAIN }] } });
+  h.repo.diff = '';
+  await h.run();
+  h.repo.head = AGAIN;
+  await h.run();
+  h.theCard.gateRebases = [];
+  h.repo.head = GATE;
+  assert.match(await h.refusal(), /used 1 of 1/);
 });

@@ -67,6 +67,9 @@ const FETCH_TIMEOUT_MS = 60_000;
 /** A spawn the harness refuses because the card has no usable project or checkout. */
 export class CardContextError extends Error {}
 
+/** git's refusals to switch because of the files in the worktree (run with LC_ALL=C). */
+const FILES_BLOCK_SWITCH = /would be (overwritten|removed) by checkout|would lose untracked files/;
+
 /** A git run: `out` on success, git's own stderr (verbatim, trimmed) on failure. Only the exit
  *  code decides: a warning on stderr (an ambiguous ref name) is not a failure. */
 export async function gitRun(cwd: string, args: string[], timeout = CLONE_TIMEOUT_MS, maxBytes = MAX_OUTPUT_BYTES): Promise<{ out: string; err: string; truncated?: boolean } | { out: null; err: string; killed?: boolean }> {
@@ -385,6 +388,8 @@ export interface CloneRequest {
   queuedUnityRuns?: (agentId: string, worktree: string) => number;
   /** Worktrees the Boss answered `keep` for on this card (cardPark.applyAnswer). */
   kept?: KeptWorktree[];
+  /** A keep or discard recorded before any question was asked: it is about the worker's own folder. */
+  answer?: 'keep' | 'discard';
   /** testsReady.branch: a holder on it holds the card's work whatever it is called. */
   testsBranch?: string;
   /** Gitignored vendor folders of the repo (projects.json) seeded into the worktree from the main checkout. */
@@ -404,7 +409,7 @@ export interface CloneRequest {
 export function cardCloneRequest(p: {
   hiveRoot: string; repo: string; base?: string; own: string; dir: string; branch: string; cardId: string;
   scratchRoots: string[]; liveHolder?: (agentId: string) => LiveHolder | null;
-  kept?: KeptWorktree[]; testsBranch?: string;
+  kept?: KeptWorktree[]; answer?: CloneRequest['answer']; testsBranch?: string;
 }): CloneRequest {
   const { hiveRoot, ...rest } = p;
   const vendorDirs = vendorDirsForRepo(hiveRoot, p.repo);
@@ -488,7 +493,11 @@ async function fetchedBase(repo: string, base?: string): Promise<string> {
 export interface CloneRefusal {
   error: string;
   /** Set when uncommitted work is what blocks the card, so someone is told to clean it up. */
-  dirty?: { path: string; count: number; deadHolder?: boolean; files?: string[]; holder?: string; branch?: string; head?: string; keep?: boolean; parkFailed?: boolean };
+  dirty?: { path: string; count: number; deadHolder?: boolean; files?: string[]; holder?: string; branch?: string; head?: string; keep?: boolean; parkFailed?: boolean;
+    /** The files are in the claimant's own card folder, so only its own assignee can be left waiting on them. */
+    own?: boolean;
+    /** git will not carry these files to the card's branch, so a keep cannot start the card. */
+    noKeep?: boolean };
   /** Set when retrying cannot help (a park git refused, a broken tree, a failed worktree add),
    *  so automatic wakes wait for the Boss instead of re-spawning on the same failure. */
   hold?: boolean;
@@ -511,6 +520,8 @@ export interface ParkedWork { branch: string; sha: string; count: number }
 
 /** Commits a card start found on a detached HEAD that no branch held, now kept on `branch`. */
 export interface RescuedWork { branch: string; sha: string; message: string }
+/** Uncommitted files a discard cleared; `git stash apply <ref>` brings them back. */
+export interface DiscardedFiles { holder: string; path: string; ref: string; count: number }
 
 /** The known card id a rescued commit's message names (the longest, so a short id inside a longer one loses), else null. */
 export function rescuedCardId(message: string, ids: readonly string[]): string | null {
@@ -526,6 +537,45 @@ export async function midOperation(dir: string): Promise<string | undefined> {
   return i < 0 ? undefined : `an unfinished operation (${names[i]})`;
 }
 
+/** Stages every uncommitted file of `mine`, and none of the other rows (mount links, editor state). */
+async function stageFiles(dir: string, all: string[], mine: string[]): ReturnType<typeof gitRun> {
+  const left = all.filter((r) => !mine.includes(r)).map((r) => literal(rowPath(r)));
+  const added = await gitRun(dir, ['add', '--all']);
+  return added.out !== null && left.length ? gitRun(dir, ['reset', '-q', '--', ...left]) : added;
+}
+
+/** Outside refs/heads, so a saved copy is never taken for a branch of the card. */
+const DISCARD_REFS = 'refs/camp-discard';
+/** A raw diff row with a submodule or nested repo on either side: a saved tree would not hold its files. */
+const GITLINK_ROW = /^:(?:160000 \d{6}|\d{6} 160000) /m;
+
+/** Clears the staged, unstaged and untracked files in `dir` after saving them as a stash-shaped commit on a ref
+ *  (`git stash apply <ref>` brings them back). Ignored files, mount links and the folder stay. When a full copy
+ *  cannot be saved, nothing is changed. */
+export async function discardFiles(dir: string, label: string): Promise<{ ref: string; count: number } | { failed: string }> {
+  const op = await midOperation(dir);
+  if (op) return { failed: `it is stopped in ${op}` };
+  const all = await statusRows(dir);
+  const mine = cardRows(dir, all);
+  const head = await headOf(dir);
+  const index = await git(dir, ['write-tree']);
+  if (!head || !index) return { failed: 'its index cannot be read' };
+  const undo = async (failed: string): Promise<{ failed: string }> => { await git(dir, ['read-tree', index]); return { failed }; };
+  if ((await stageFiles(dir, all, mine)).out === null) return undo('git could not read every file to save a copy');
+  const staged = await git(dir, ['diff', '--cached', '--raw', '--no-prefix', 'HEAD']);
+  const unstaged = await git(dir, ['diff', '--raw', '--no-prefix']);
+  if (staged === null || unstaged === null) return undo('git could not compare the files');
+  if (GITLINK_ROW.test(staged) || GITLINK_ROW.test(unstaged)) return undo('the changes include a submodule or a nested git repo, whose files a saved copy would not hold');
+  const tree = await git(dir, ['write-tree']);
+  const before = tree && await git(dir, ['commit-tree', index, '-p', head, '-m', `index before discard for ${label}`]);
+  const saved = before && await git(dir, ['commit-tree', tree, '-p', head, '-p', before, '-m', `discarded for ${label}: ${mine.length} uncommitted files from ${dir}`]);
+  const ref = `${DISCARD_REFS}/${label}/${saved}`;
+  if (!saved || await git(dir, ['update-ref', ref, saved]) === null) return undo('a copy could not be saved');
+  const reset = await gitRun(dir, ['reset', '-q', '--hard', 'HEAD']);
+  if (reset.out === null || await dirtyCount(dir)) return { failed: `not every file could be cleared (${reset.err.replace(/\s+/g, ' ') || 'some are still there'}); the copy is on ${ref}` };
+  return { ref, count: mine.length };
+}
+
 /** Commits every uncommitted file in `dir` (not ignored, no mount links or editor state) to the branch it is on,
  *  hooks on, dated by the newest of those files. On a refused commit the index goes back to exactly what it was;
  *  the files are never touched. */
@@ -534,13 +584,11 @@ export async function parkFiles(dir: string, label: string, body: (count: number
   if (op) return { failed: `it is stopped in ${op}` };
   const all = await statusRows(dir);
   const mine = cardRows(dir, all);
-  const left = all.filter((r) => !mine.includes(r)).map((r) => literal(rowPath(r)));
   const tree = await git(dir, ['write-tree']);
   if (!tree) return { failed: 'its index cannot be written' };
   const newest = Math.max(0, ...mine.map((r) => { try { return lstatSync(join(dir, rowPath(r))).mtimeMs; } catch { return 0; } })) || Date.now();
   const day = new Date().toISOString().slice(0, 10);
-  let done = await gitRun(dir, ['add', '--all']);
-  if (done.out !== null && left.length) done = await gitRun(dir, ['reset', '-q', '--', ...left]);
+  let done = await stageFiles(dir, all, mine);
   if (done.out !== null) done = await gitRun(dir, ['commit', '-q', `--date=@${Math.floor(newest / 1000)} +0000`, '-m', `${PARK_COMMIT_SUBJECT}${label} (${day})`, '-m', body(mine.length)]);
   if (done.out === null) {
     await git(dir, ['read-tree', tree]);
@@ -599,14 +647,14 @@ export async function holderExemption(o: Pick<CloneRequest, 'repo' | 'branch' | 
  *  fetched base when new) after releasing it from any clean, idle holder in a scratch root.
  *  A refusal when none of that can be had safely, so the spawn fails rather than starting off the
  *  card's branch or taking a branch from under live or uncommitted work. */
-export async function ensureCardClone(given: CloneRequest): Promise<{ cwd: string; parked?: ParkedWork; rescued?: RescuedWork; warnings?: string[]; prior?: PriorAssignee; saved?: string[] } | CloneRefusal> {
+export async function ensureCardClone(given: CloneRequest): Promise<{ cwd: string; parked?: ParkedWork; rescued?: RescuedWork; warnings?: string[]; prior?: PriorAssignee; saved?: string[]; discarded?: DiscardedFiles } | CloneRefusal> {
   const o = realRequest(given);
   const prior = await priorWork(o);
   if ('error' in prior) return prior;
   const got = await placeCardClone(o);
   if ('cwd' in got) seedVendorDirs(o.repo, got.cwd, o.vendorDirs);
   if ('cwd' in got && !got.created) await upToBase(o, got.cwd);
-  return 'cwd' in got ? { cwd: got.cwd, ...(got.parked ? { parked: got.parked } : {}), ...(got.rescued ? { rescued: got.rescued } : {}), ...(got.warnings ? { warnings: got.warnings } : {}), ...(prior.prior ? { prior: prior.prior } : {}), ...(prior.saved.length ? { saved: prior.saved } : {}) } : got;
+  return 'cwd' in got ? { cwd: got.cwd, ...(got.parked ? { parked: got.parked } : {}), ...(got.rescued ? { rescued: got.rescued } : {}), ...(got.discarded ? { discarded: got.discarded } : {}), ...(got.warnings ? { warnings: got.warnings } : {}), ...(prior.prior ? { prior: prior.prior } : {}), ...(prior.saved.length ? { saved: prior.saved } : {}) } : got;
 }
 
 /** Git records real paths (worktree gitdirs, module stores), so the folders a clone works in are spelled by their
@@ -765,7 +813,7 @@ export async function recycleFolder(o: CloneRequest, list: string, repoTop: stri
   }
 }
 
-async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd: string; created?: boolean; parked?: ParkedWork; rescued?: RescuedWork; warnings?: string[] } | CloneRefusal> {
+async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd: string; created?: boolean; parked?: ParkedWork; rescued?: RescuedWork; warnings?: string[]; discarded?: DiscardedFiles } | CloneRefusal> {
   const repoCommon = await git(o.repo, ['rev-parse', '--path-format=absolute', '--git-common-dir']);
   if (!repoCommon) return { error: `${o.repo} is not a git repo` };
   const same = async (d: string): Promise<boolean> => (await commonDir(d)) === real(repoCommon);
@@ -885,18 +933,47 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
     // A detached HEAD already at the card branch's tip: the switch only attaches it, so uncommitted files stay as they are.
     const attaching = on === 'HEAD' && !!has && has === await headOf(o.dir);
     let parked: ParkedWork | undefined;
-    if (n > 0 && !finishing && !attaching) {
-      // Only a branch is parked on: work left on the base or a detached HEAD has no card to own it,
-      // unless its commits were just rescued. HEAD then moves onto that branch; no file or index changes.
-      let to = on;
-      if (rescued) {
-        if (await git(o.dir, ['symbolic-ref', 'HEAD', headRef(rescued.branch)]) === null) return { ...dirty(o.dir, n, `could not put ${o.dir} on ${rescued.branch} to park its ${n} uncommitted files, so ${o.branch} cannot start there`), hold: true };
-        to = rescued.branch;
+    let discarded: DiscardedFiles | undefined;
+    /** A refusal the Boss answers with keep or discard: the files are on no branch of their own. */
+    const ownQuestion = async (error: string, noKeep?: boolean): Promise<CloneRefusal> => ({
+      error,
+      dirty: { path: o.dir, count: n, files: await dirtyFiles(o.dir), holder: basename(o.own), branch: on, head: await headOf(o.dir), parkFailed: true, own: true, ...(noKeep ? { noKeep } : {}) }
+    });
+    /** The switch below takes these uncommitted files to the card's branch as they are. */
+    let carried = false;
+    const kept = n > 0 && (o.answer === 'keep' || await isKept(o.kept, o.dir));
+    // A switch that only attaches HEAD leaves the files where they are, but a recorded discard still clears them.
+    if (n > 0 && !finishing && (!attaching || o.answer === 'discard')) {
+      // Files left on the base or a detached HEAD have no card to own them, so nothing commits them unasked.
+      const unowned = on === 'HEAD' || on === o.base;
+      const op = await midOperation(o.dir);
+      if (op) return { ...dirty(o.dir, n, `${o.dir} is stopped in ${op} with ${n} uncommitted files; finish or abort it there before ${o.branch} can start (keep and discard do not apply until then)`), hold: true };
+      if (o.answer === 'discard') {
+        const cleared = await discardFiles(o.dir, o.cardId);
+        if ('failed' in cleared) return ownQuestion(`discard was not applied: ${cleared.failed}`);
+        discarded = { holder: basename(o.own), path: o.dir, ...cleared };
+      } else if (kept || (!rescued && on === 'HEAD' && cardRows(o.dir, await statusRows(o.dir)).every((r) => r.startsWith('?? ')))) {
+        // New files alone go along too (a card may forbid committing them); git refuses to overwrite any.
+        carried = true;
+      } else if (!rescued && unowned) {
+        const where = on === 'HEAD' ? 'a detached HEAD' : on;
+        return ownQuestion(`${o.dir} is on ${where}, not a card branch its ${n} uncommitted files can be committed on; record dirtyWorktreeResolution keep on the card (they go along to ${o.branch}) or discard (a copy is saved, then they are cleared)`);
+      } else {
+        // Only a branch is parked on. Rescued commits have one: HEAD moves onto it, and no file or index changes.
+        const branch = rescued ? rescued.branch : on;
+        const moved = branch !== on;
+        const at = await headOf(o.dir);
+        const done = moved && await git(o.dir, ['symbolic-ref', 'HEAD', headRef(branch)]) === null
+          ? { failed: 'HEAD could not be moved onto it' }
+          : await parkFiles(o.dir, branch.split('/').pop() ?? branch, (count) => `${count} uncommitted files in ${o.dir} when ${o.branch} started; parked by the harness.`);
+        if ('failed' in done) {
+          const why = `could not park the ${n} uncommitted files in ${o.dir} on ${branch} (${done.failed}), so ${o.branch} cannot start there`;
+          if (!unowned) return { ...dirty(o.dir, n, `${why}; commit them on ${branch} by hand`), hold: true };
+          if (moved && at) await git(o.dir, ['update-ref', '--no-deref', 'HEAD', at]);
+          return { ...await ownQuestion(`${why}; record dirtyWorktreeResolution keep or discard on the card`), hold: true };
+        }
+        parked = { branch, sha: done.sha, count: done.count };
       }
-      if (to === 'HEAD' || to === o.base) return dirty(o.dir, n, `${o.dir} is on ${to}, not a card branch it can be parked on, with ${n} uncommitted files; commit them before ${o.branch} can start there`);
-      const done = await parkFiles(o.dir, to.split('/').pop() ?? to, (count) => `${count} uncommitted files in ${o.dir} when ${o.branch} started; parked by the harness.`);
-      if ('failed' in done) return { ...dirty(o.dir, n, `could not park the ${n} uncommitted files in ${o.dir} on ${to} (${done.failed}), so ${o.branch} cannot start there; commit them on ${to} by hand`), hold: true };
-      parked = { branch: to, sha: done.sha, count: done.count };
     }
     // Editor state is no one's work, and an edit the target branch also changed would stop the switch.
     if (isUnityTree(o.dir)) {
@@ -914,10 +991,13 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
       return placeCardClone(o, true);
     }
     if (sw.out === null) {
-      const state = n > 0 && !finishing ? ` (${n} uncommitted files parked: no)` : '';
+      // Any other failure (a stale index.lock, say) is not the files' fault, and must not offer to clear them.
+      if (carried && FILES_BLOCK_SWITCH.test(sw.err)) return ownQuestion(`${kept ? 'the recorded keep was not applied: ' : ''}git will not carry the ${n} uncommitted files in ${o.dir} to ${o.branch} (${sw.err.replace(/\s+/g, ' ')}); record dirtyWorktreeResolution discard on the card (a copy is saved, then they are cleared), or move them out of the way`, true);
+      // A refusal here loses the discard's card note, so the error says where the copy is.
+      const state = discarded ? ` (${discarded.count} discarded files are saved: git stash apply ${discarded.ref})` : n > 0 && !finishing ? ` (${n} uncommitted files parked: no)` : '';
       return { error: withGit(`could not switch ${o.dir} to ${o.branch} off ${has ? o.branch : start}${state}`, sw.err) };
     }
-    return { cwd: real(o.dir), created: !has, ...(parked ? { parked } : {}), ...(rescued ? { rescued } : {}), ...(warnings.length ? { warnings } : {}) };
+    return { cwd: real(o.dir), created: !has, ...(parked ? { parked } : {}), ...(rescued ? { rescued } : {}), ...(discarded ? { discarded } : {}), ...(warnings.length ? { warnings } : {}) };
   }
   mkdirSync(dirname(o.dir), { recursive: true }); // o.dir itself is absent here, so a killed add below may remove it
   const has = await git(o.repo, ['rev-parse', '--verify', '--quiet', headRef(o.branch)]);

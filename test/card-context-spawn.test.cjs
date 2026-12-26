@@ -38,6 +38,8 @@ require.cache[electron] = {
 };
 
 const { HiveManager } = loadTs('src/main/hive.ts');
+const { poolClaimReleasePatch } = loadTs('src/main/poolWakeRetry.ts');
+const { computeWaitingOn, isCardBlocked } = loadTs('src/shared/waitingOn.ts');
 const { buildCore, CORE_CAP } = loadTs('src/main/contextPack.ts');
 const { AGENT_GUARDS } = loadTs('src/main/agentGuard.ts');
 const { VISUAL_CHECK_TIERS } = loadTs('src/shared/workKind.ts');
@@ -902,4 +904,335 @@ test('f5c: a card with no project, or no usable projects.json entry, mails the B
   const boss = sent.filter((m) => m.to === 'god');
   assert.ok(boss.some((m) => /no project/.test(m.body)), `no Boss mail for the missing project in ${JSON.stringify(sent)}`);
   assert.ok(boss.some((m) => /ChillSeekers/.test(m.body)), `no Boss mail for the missing entry in ${JSON.stringify(sent)}`);
+});
+
+// ---- a card's own worktree on a detached HEAD or the base, and keep/discard on uncommitted files ----
+
+const startCard = (f) => f.hive.ensureAgent({ ...agent('claude'), cwd: f.vaultHome });
+const record = (f, dirtyWorktreeResolution) => f.hive.patchTask('wwr-x', { dirtyWorktreeResolution });
+const headName = (cwd) => sh(cwd, 'rev-parse', '--abbrev-ref', 'HEAD');
+const read = (...p) => fs.readFileSync(path.join(...p), 'utf8');
+const discardRefs = (f) => sh(f.repo, 'for-each-ref', '--format=%(refname)', 'refs/camp-discard').split('\n').filter(Boolean);
+const ledgerCard = (f, id = 'wwr-x') => f.hive.tasks().tasks.find((c) => c.id === id);
+const bossMail = (sent) => sent.filter((m) => m.to === 'god');
+
+/** The card's own worktree with a red commit on the card branch, and a warm Library. */
+async function ownWithRedCommit(f) {
+  commitOn(f.repo, '.gitignore', 'Library/\n');
+  f.setCards([codeCard()]);
+  const { cwd } = await startCard(f);
+  commitOn(cwd, 'Red.cs', 'red tests');
+  fs.mkdirSync(path.join(cwd, 'Library'));
+  fs.writeFileSync(path.join(cwd, 'Library', 'cache.bin'), 'warm');
+  return cwd;
+}
+/** Detached at the parent of the red commit, as the symptom check leaves it. */
+async function detachedAtParent(f) {
+  const cwd = await ownWithRedCommit(f);
+  sh(cwd, 'switch', '-q', '--detach', 'bulb/wwr-x~1');
+  return cwd;
+}
+async function ownOnBase(f) {
+  const cwd = await ownWithRedCommit(f);
+  sh(cwd, 'switch', '-q', '--ignore-other-worktrees', 'master');
+  return cwd;
+}
+
+test('own detached worktree: untracked files alone go along to the card branch', async (t) => {
+  const f = floor(t);
+  const cwd = await detachedAtParent(f);
+  const tip = sh(f.repo, 'rev-parse', 'bulb/wwr-x');
+  fs.writeFileSync(path.join(cwd, 'evidence.txt'), 'parent run');
+  fs.mkdirSync(path.join(cwd, 'shots'));
+  fs.writeFileSync(path.join(cwd, 'shots', 'a b é.txt'), 'shot');
+  const inj = await startCard(f);
+  assert.equal(inj.cwd, cwd);
+  assert.equal(headName(cwd), 'bulb/wwr-x');
+  assert.equal(sh(f.repo, 'rev-parse', 'bulb/wwr-x'), tip, 'nothing is committed');
+  assert.equal(read(cwd, 'evidence.txt'), 'parent run');
+  assert.equal(read(cwd, 'shots', 'a b é.txt'), 'shot');
+  assert.equal(read(cwd, 'Red.cs'), 'red tests');
+  assert.match(sh(cwd, 'status', '--porcelain'), /\?\? evidence\.txt/, 'still untracked');
+});
+
+test('own detached worktree: an untracked file the card branch also has is refused; a keep that cannot carry it says so; discard saves it', async (t) => {
+  const f = floor(t);
+  const cwd = await detachedAtParent(f);
+  fs.writeFileSync(path.join(cwd, 'Red.cs'), 'mine');
+  const sent = spyMail(f);
+  await assert.rejects(startCard(f), /will not carry[\s\S]*dirtyWorktreeResolution discard/);
+  assert.equal(read(cwd, 'Red.cs'), 'mine');
+  assert.equal(headName(cwd), 'HEAD');
+  assert.equal(bossMail(sent).length, 1);
+  assert.match(bossMail(sent)[0].body, /patch_card id=wwr-x dirtyWorktreeResolution="discard"/, 'the mail names the route that works');
+  assert.doesNotMatch(bossMail(sent)[0].body, /dirtyWorktreeResolution="keep"/, 'and not the one that cannot');
+  assert.match(bossMail(sent)[0].body, /Red\.cs/);
+
+  record(f, 'keep');
+  await assert.rejects(startCard(f), /recorded keep was not applied[\s\S]*dirtyWorktreeResolution discard/);
+  assert.equal(read(cwd, 'Red.cs'), 'mine');
+  assert.equal(headName(cwd), 'HEAD');
+  assert.equal(bossMail(sent).length, 2, 'the Boss hears that the keep failed');
+
+  record(f, 'discard');
+  await startCard(f);
+  assert.equal(headName(cwd), 'bulb/wwr-x');
+  assert.equal(read(cwd, 'Red.cs'), 'red tests');
+  const refs = discardRefs(f);
+  assert.equal(refs.length, 1);
+  assert.equal(sh(f.repo, 'show', `${refs[0]}:Red.cs`), 'mine');
+});
+
+/** Every ref outside camp's own saved copies, so a test can tell that nothing was committed anywhere. */
+const branchTips = (f) => sh(f.repo, 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads');
+
+for (const answer of ['keep', 'discard']) {
+  test(`own detached worktree: tracked changes are refused and never committed; a recorded ${answer} is applied`, async (t) => {
+    const f = floor(t);
+    const cwd = await detachedAtParent(f);
+    fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'staged\n');
+    sh(cwd, 'add', 'CLAUDE.md');
+    fs.writeFileSync(path.join(cwd, 'note.txt'), 'untracked');
+    const tips = branchTips(f);
+    const sent = spyMail(f);
+    await assert.rejects(startCard(f), /dirtyWorktreeResolution keep/);
+    assert.equal(headName(cwd), 'HEAD');
+    assert.equal(branchTips(f), tips, 'nothing is committed');
+    assert.equal(ledgerCard(f).dirtyWorktreeWait?.path, cwd, 'the question is recorded');
+    assert.equal(bossMail(sent).length, 1);
+    record(f, answer);
+    await startCard(f);
+    assert.equal(headName(cwd), 'bulb/wwr-x');
+    assert.equal(branchTips(f), tips, 'still nothing committed');
+    assert.equal(read(cwd, 'CLAUDE.md'), answer === 'keep' ? 'staged\n' : 'GT-SENTINEL\n');
+    assert.equal(fs.existsSync(path.join(cwd, 'note.txt')), answer === 'keep');
+    assert.equal(discardRefs(f).length, answer === 'keep' ? 0 : 1);
+  });
+
+  test(`own detached worktree: a ${answer} recorded before any question is applied, not cleared unused`, async (t) => {
+    const f = floor(t);
+    const cwd = await detachedAtParent(f);
+    fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'edited\n');
+    const tips = branchTips(f);
+    record(f, answer);
+    await startCard(f);
+    assert.equal(headName(cwd), 'bulb/wwr-x');
+    assert.equal(branchTips(f), tips, 'nothing is committed');
+    assert.equal(read(cwd, 'CLAUDE.md'), answer === 'keep' ? 'edited\n' : 'GT-SENTINEL\n');
+    assert.equal(discardRefs(f).length, answer === 'keep' ? 0 : 1);
+    assert.equal(ledgerCard(f).dirtyWorktreeResolution, undefined);
+    if (answer === 'discard') assert.ok(String(ledgerCard(f).notes).includes(`git stash apply ${discardRefs(f)[0]}`));
+  });
+}
+
+test('own detached worktree: a switch that fails on a stale index.lock offers no discard and records no wait', async (t) => {
+  const f = floor(t);
+  const cwd = await detachedAtParent(f);
+  fs.writeFileSync(path.join(cwd, 'evidence.txt'), 'parent run');
+  const lock = sh(cwd, 'rev-parse', '--path-format=absolute', '--git-path', 'index.lock');
+  fs.writeFileSync(lock, '');
+  const sent = spyMail(f);
+  await assert.rejects(startCard(f), (e) => /could not switch[\s\S]*index\.lock/.test(e.message) && !/discard/.test(e.message));
+  assert.equal(ledgerCard(f).dirtyWorktreeWait, undefined);
+  assert.equal(bossMail(sent).length, 1);
+  assert.doesNotMatch(bossMail(sent)[0].body, /discard/);
+  fs.rmSync(lock);
+  await startCard(f);
+  assert.equal(headName(cwd), 'bulb/wwr-x');
+  assert.equal(read(cwd, 'evidence.txt'), 'parent run');
+});
+
+test('own detached worktree with commits on no branch: a refused park asks, leaves HEAD as it was, and discard starts the card', async (t) => {
+  const f = floor(t);
+  const cwd = await detachedAtParent(f);
+  commitOn(cwd, 'Loose.cs', 'on no branch');
+  const loose = sh(cwd, 'rev-parse', 'HEAD');
+  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'edited\n');
+  const hook = path.join(f.repo, '.git', 'hooks', 'pre-commit');
+  fs.writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  await assert.rejects(startCard(f), /could not park[\s\S]*dirtyWorktreeResolution/);
+  assert.equal(headName(cwd), 'HEAD', 'the checkout is as it was');
+  assert.equal(sh(cwd, 'rev-parse', 'HEAD'), loose);
+  assert.equal(ledgerCard(f).dirtyWorktreeWait?.path, cwd);
+  record(f, 'discard');
+  await startCard(f);
+  assert.equal(headName(cwd), 'bulb/wwr-x');
+  assert.equal(read(cwd, 'CLAUDE.md'), 'GT-SENTINEL\n');
+  assert.equal(discardRefs(f).length, 1);
+  assert.equal(sh(f.repo, 'rev-parse', `bulb-1/rescue-${loose.slice(0, 7)}`), loose, 'the loose commit stays on its rescue branch');
+});
+
+test('own worktree stopped in a merge: the refusal says keep and discard do not apply yet, and the answer waits', async (t) => {
+  const f = floor(t);
+  const cwd = await ownOnBase(f);
+  sh(cwd, 'switch', '-q', '--detach', 'bulb/wwr-x~1');
+  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'edited\n');
+  fs.writeFileSync(path.join(sh(cwd, 'rev-parse', '--absolute-git-dir'), 'MERGE_HEAD'), `${sh(cwd, 'rev-parse', 'HEAD')}\n`);
+  record(f, 'discard');
+  await assert.rejects(startCard(f), /finish or abort[\s\S]*do not apply until then/);
+  assert.equal(read(cwd, 'CLAUDE.md'), 'edited\n');
+  assert.equal(ledgerCard(f).dirtyWorktreeResolution, 'discard', 'it is applied once the merge is done');
+  assert.deepEqual(discardRefs(f), []);
+});
+
+test('own worktree on the base: a modified tracked file is refused without a resolution, and keep takes it along', async (t) => {
+  const f = floor(t);
+  const cwd = await ownOnBase(f);
+  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'edited\n');
+  await assert.rejects(startCard(f), /dirtyWorktreeResolution keep/);
+  assert.equal(read(cwd, 'CLAUDE.md'), 'edited\n');
+  assert.equal(headName(cwd), 'master');
+  record(f, 'keep');
+  await startCard(f);
+  assert.equal(headName(cwd), 'bulb/wwr-x');
+  assert.equal(read(cwd, 'CLAUDE.md'), 'edited\n');
+  assert.deepEqual(discardRefs(f), []);
+  assert.equal(ledgerCard(f).dirtyWorktreeResolution, undefined, 'the start clears the resolution');
+});
+
+test('own worktree on the base: discard clears only the uncommitted files, and the saved copy brings them back', async (t) => {
+  const f = floor(t);
+  const cwd = await ownOnBase(f);
+  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'edited\n');
+  fs.writeFileSync(path.join(cwd, 'New.cs'), 'new');
+  fs.symlinkSync(f.vaultHome, path.join(cwd, 'Pack'), 'dir');
+  await assert.rejects(startCard(f), /discard/);
+  record(f, 'discard');
+  await startCard(f);
+  assert.equal(headName(cwd), 'bulb/wwr-x');
+  assert.equal(read(cwd, 'CLAUDE.md'), 'GT-SENTINEL\n');
+  assert.equal(fs.existsSync(path.join(cwd, 'New.cs')), false);
+  assert.equal(read(cwd, 'Library', 'cache.bin'), 'warm', 'ignored files stay');
+  assert.ok(fs.lstatSync(path.join(cwd, 'Pack')).isSymbolicLink(), 'a pack mount stays');
+  const [ref] = discardRefs(f);
+  assert.ok(ref, 'a copy was saved');
+  assert.ok(String(ledgerCard(f).notes).includes(`git stash apply ${ref}`), 'the card says how to recover them');
+  sh(cwd, 'stash', 'apply', ref);
+  assert.equal(read(cwd, 'CLAUDE.md'), 'edited\n');
+  assert.equal(read(cwd, 'New.cs'), 'new');
+});
+
+test('own worktree on the base: a discard that would lose a nested repo\'s files changes nothing and says so', async (t) => {
+  const f = floor(t);
+  const cwd = await ownOnBase(f);
+  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'edited\n');
+  const nested = path.join(cwd, 'nested');
+  fs.mkdirSync(nested);
+  sh(nested, 'init', '-q');
+  commitOn(nested, 'Inner.cs', 'inner');
+  await assert.rejects(startCard(f), /dirtyWorktreeResolution/);
+  record(f, 'discard');
+  await assert.rejects(startCard(f), /discard was not applied[\s\S]*nested git repo/);
+  assert.equal(read(cwd, 'CLAUDE.md'), 'edited\n');
+  assert.equal(read(nested, 'Inner.cs'), 'inner');
+  assert.equal(sh(cwd, 'diff', '--cached', '--name-only'), '', 'the index is as it was');
+  assert.deepEqual(discardRefs(f), []);
+});
+
+test('a question about the worker\'s own files stays for the answer, and ends when the card moves to another worker', async (t) => {
+  const f = floor(t);
+  const cwd = await ownOnBase(f);
+  f.setCards([codeCard({ assignment: 'pool' })]);
+  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'edited\n');
+  await assert.rejects(startCard(f), /dirtyWorktreeResolution/);
+  await f.hive.liftDirtyWaits();
+  assert.equal(ledgerCard(f).dirtyWorktreeWait?.path, cwd, 'a pool pass leaves it for the Boss to answer');
+  f.hive.patchTask('wwr-x', { assignee: 'fuec-1' });
+  await f.hive.liftDirtyWaits();
+  assert.equal(ledgerCard(f).dirtyWorktreeWait, undefined, 'another worker does not wait on files it never uses');
+});
+
+test('a question about the worker\'s own files outlives the refused start\'s claim, and the answer reaches only that folder', async (t) => {
+  const f = floor(t);
+  const cwd = await ownOnBase(f);
+  f.setCards([codeCard({ status: 'todo', assignment: 'pool', claimId: 'claim-a' })]);
+  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'edited\n');
+  await assert.rejects(startCard(f), /dirtyWorktreeResolution/);
+  f.hive.patchTask('wwr-x', poolClaimReleasePatch());
+  await f.hive.liftDirtyWaits();
+  const card = ledgerCard(f);
+  assert.equal(card.dirtyWorktreeWait?.path, cwd, 'nobody else holds the card, so the question stays');
+  assert.equal(isCardBlocked(card, [card]), true, 'the pool does not claim it');
+  assert.equal(computeWaitingOn(card, [card]).find((w) => w.kind === 'dirty-worktree')?.mustAct, 'boss');
+
+  // B's own folder for the card, detached with a change of its own.
+  const other = path.join(path.dirname(path.dirname(cwd)), 'fuec-1', path.basename(cwd));
+  sh(f.repo, 'worktree', 'add', '-q', '--detach', other, 'bulb/wwr-x~1');
+  fs.writeFileSync(path.join(other, 'CLAUDE.md'), 'B edit\n');
+  record(f, 'discard');
+  f.hive.patchTask('wwr-x', { assignee: 'fuec-1', claimId: 'claim-b' });
+  await assert.rejects(f.hive.ensureAgent({ id: 'fuec-1', name: 'Fuec', provider: 'claude', cwd: f.vaultHome }), /dirtyWorktreeResolution/);
+  assert.equal(read(cwd, 'CLAUDE.md'), 'GT-SENTINEL\n', 'the folder the mail named is cleared');
+  assert.equal(read(other, 'CLAUDE.md'), 'B edit\n', 'the answer does not reach B\'s folder');
+  assert.equal(discardRefs(f).length, 1);
+  assert.equal(ledgerCard(f).dirtyWorktreeWait?.path, other, 'B\'s files get their own question');
+  assert.equal(ledgerCard(f).dirtyWorktreeResolution, undefined);
+});
+
+test('a discard that fails under another worker\'s start stays a question about the first worker\'s own files', async (t) => {
+  const f = floor(t);
+  const cwd = await ownOnBase(f);
+  f.setCards([codeCard({ status: 'todo', assignment: 'pool', claimId: 'claim-a' })]);
+  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'edited\n');
+  await assert.rejects(startCard(f), /dirtyWorktreeResolution/);
+  f.hive.patchTask('wwr-x', poolClaimReleasePatch());
+  // A is still running, between turns: a question without the own-folder mark would ask A to commit.
+  f.hive.liveHolder = (id) => id === 'bulb-1' ? { card: null, atRest: true, atRestKnown: true } : null;
+  record(f, 'discard');
+  fs.writeFileSync(path.join(cwd, 'CLAUDE.md'), 'edited again\n');
+  f.hive.patchTask('wwr-x', { assignee: 'fuec-1', claimId: 'claim-b' });
+  await assert.rejects(f.hive.ensureAgent({ id: 'fuec-1', name: 'Fuec', provider: 'claude', cwd: f.vaultHome }), /changed after the question/);
+  f.hive.patchTask('wwr-x', poolClaimReleasePatch());
+  await f.hive.liftDirtyWaits();
+  const card = ledgerCard(f);
+  assert.equal(card.dirtyWorktreeWait?.path, cwd);
+  assert.equal(computeWaitingOn(card, [card]).find((w) => w.kind === 'dirty-worktree')?.mustAct, 'boss', 'nobody can commit these for the Boss');
+  assert.equal(read(cwd, 'CLAUDE.md'), 'edited again\n', 'nothing was cleared');
+});
+
+/** fuec-1's worktree on a branch of the card, with one uncommitted file and a warm Library. */
+function heldByOther(f) {
+  commitOn(f.repo, '.gitignore', 'Library/\n');
+  const theirs = path.join(f.scratch, 'fuec-1', 'GT-x');
+  sh(f.repo, 'worktree', 'add', '-q', '-b', 'fuec/wwr-x', theirs, 'master');
+  fs.writeFileSync(path.join(theirs, 'wip.cs'), 'not committed');
+  fs.mkdirSync(path.join(theirs, 'Library'));
+  fs.writeFileSync(path.join(theirs, 'Library', 'cache.bin'), 'warm');
+  f.setCards([codeCard(), codeCard({ id: 'other-card', assignee: 'fuec-1' })]);
+  return theirs;
+}
+
+for (const resolution of ['discard', 'keep']) {
+  test(`a holder that woke on another card after the question: ${resolution} is applied once it is at rest`, async (t) => {
+    const f = floor(t);
+    const theirs = heldByOther(f);
+    await assert.rejects(startCard(f), /keep or discard/);
+    record(f, resolution);
+    let atRest = false;
+    f.hive.setLiveAgentSource(() => ['fuec-1']);
+    f.hive.setAgentAtRestSource(() => atRest);
+    if (resolution === 'discard') {
+      await assert.rejects(startCard(f), /discard was not applied: fuec-1 is busy/);
+      assert.equal(read(theirs, 'wip.cs'), 'not committed', 'nothing changes under an open turn');
+      atRest = true;
+    } else atRest = true;
+    await startCard(f);
+    assert.equal(read(theirs, 'Library', 'cache.bin'), 'warm', 'the folder its session runs in stays, Library and all');
+    assert.equal(fs.existsSync(path.join(theirs, 'wip.cs')), resolution === 'keep');
+    const refs = discardRefs(f);
+    assert.equal(refs.length, resolution === 'keep' ? 0 : 1);
+    if (refs.length) assert.equal(sh(f.repo, 'show', `${refs[0]}:wip.cs`), 'not committed');
+  });
+}
+
+test('discard on a dead holder\'s worktree keeps its Library', async (t) => {
+  const f = floor(t);
+  const theirs = heldByOther(f);
+  await assert.rejects(startCard(f), /keep or discard/);
+  record(f, 'discard');
+  const inj = await startCard(f);
+  const where = fs.existsSync(theirs) ? theirs : inj.cwd;
+  assert.equal(read(where, 'Library', 'cache.bin'), 'warm');
+  assert.equal(fs.existsSync(path.join(where, 'wip.cs')), false);
+  assert.equal(discardRefs(f).length, 1);
 });

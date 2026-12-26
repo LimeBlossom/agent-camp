@@ -10,6 +10,21 @@ const {
   git, commit, makeRepos, floor, fakeReviewer, MIN, HOUR, mih, hold, failRows, workerMail, tipOf, breakTarget, seedHold, scan
 } = require('../test-support/merge-infra-hold-fixture.cjs');
 
+// ── A killed typecheck ──
+
+test('NEW in test/merge-infra-hold.test.cjs: a stub that signal-kills its own process; red on 6f605158c (there it is status fail, not infra)', async (t) => {
+  const repos = makeRepos(t);
+  commit(repos.wt, 'package.json', JSON.stringify({ name: 'x', scripts: { typecheck: 'node -e "process.kill(process.pid,\'SIGKILL\')"' } }));
+  const f = await floor(t, repos);
+  const before = f.head();
+  f.answer('good');
+  await f.idle();
+  assert.equal(f.head(), before, 'nothing landed');
+  assert.equal(hold(f)?.cause, 'host-limit');
+  assert.equal(workerMail(f).length, 0, 'the worker is not told to fix types');
+  assert.equal(f.bossMail().length, 0);
+});
+
 // ── Causes ──────────────────────────────────────────────────────────────────
 
 test("infra failure keeps the approval: fails if approveAction undefined, review set, worker or Boss mailed", async (t) => {

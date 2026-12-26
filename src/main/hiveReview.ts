@@ -7,7 +7,8 @@ import { cardOwner, replayAuthor } from '../shared/settleHandoff';
 import { staleReplayOf } from './deadDone';
 import { claudeAnswer, claudeAnsweredSendBack, claudeMovedSinceSendBack, coversSentBack, dropSentBackWork, sendBackMark } from './sentBackWork';
 import { evidenceSupplied } from './limeFailedAsk';
-import { resendOwner } from './reviewWaitRoute';
+import { acceptMergesByAsk, resendOwner } from './reviewWaitRoute';
+import { bossHeldSinceApproval, liveMergeApproval } from '../shared/liveApproval';
 import { PIN_LANE, isPinLeftover, isSmallCard } from '../shared/smallLane';
 import { REVIEW_VERDICTS_ACT, judgedFindingIds, owedFindingsOf, owedVerdictFindings, ownedFindingLines, reviewVerdictsRequest, scorecardFindingIds, writeReviewVerdicts } from './reviewVerdicts';
 import { askedHere, parseOwedQuestion } from '../shared/owedQuestion';
@@ -332,10 +333,8 @@ export function openReviewCard(this: HiveManager, cardId: string, info: { repo?:
 
 
 
-/** True when the reviewer accepted the card at its branch's current tip: the merge path merges without asking again. */
-export function reviewerPassedAtTip(this: HiveManager, cardId: string | undefined): boolean {
-  if (!cardId) return false;
-  const card = this.reviewLedger().find((t) => t.id === cardId);
+/** True when the card's reviewPassed is still the reviewer's latest word. Which head it covers is the caller's check. */
+export function reviewerAcceptStands(this: HiveManager, card: HiveTask | undefined): boolean {
   if (!card?.reviewPassed) return false;
   // Card 506: the send-back cap hold has no live accept; other holds (no base, stale branch) clear on a fresh one.
   if (heldAfterSendBacks(card)) return false;
@@ -348,8 +347,16 @@ export function reviewerPassedAtTip(this: HiveManager, cardId: string | undefine
     if (same || (typeof worktree === 'string' && this.headAtOrBefore(worktree, acc, sent.head))) return false;
   }
   // A review round still open (unjudged) means the accept is not the latest word.
-  if (this.openReviewCardsOf(cardId).length > 0) return false;
-  return !!card && !!card.reviewPassed && cardReviewPassedAtTip(card as unknown as Record<string, unknown>, this.ffRepoDeps());
+  return this.openReviewCardsOf(card.id).length === 0;
+}
+
+
+
+/** True when the reviewer accepted the card at its branch's current tip: the merge path merges without asking again. */
+export function reviewerPassedAtTip(this: HiveManager, cardId: string | undefined): boolean {
+  if (!cardId) return false;
+  const card = this.reviewLedger().find((t) => t.id === cardId);
+  return !!card && reviewerAcceptStands.call(this, card) && cardReviewPassedAtTip(card as unknown as Record<string, unknown>, this.ffRepoDeps());
 }
 
 
@@ -459,9 +466,11 @@ export function handleReviewerDone(this: HiveManager, msg: HiveMessage, partial:
   if (r.needs_boss) {
     if (dropSentBackWork(this, 'review-boss-ask', { cardId: src.id, head, dir: rc.reviewOf.worktree ?? rc.reviewOf.repo, mark: rc.reviewOf.sentBackMark })) return true;
     const held = classifyBossHold({ bossTriage: { reason: r.needs_boss.reason } });
-    if (held !== 'boss' && held !== 'approval' && this.routeBossHold(src.id, held, { reason: r.needs_boss.reason })) return true;
-    this.patchTask(src.id, { review: undefined, bossTriage: { at: now, reason: r.needs_boss.reason } });
-    this.bossException(src.id, 'needs_boss', `needs_boss:${rc.id}`, `${src.id}: the reviewer needs your decision`, `The reviewer (${msg.from}) held ${src.id} at ${head ? head.slice(0, 7) : 'commit not recorded'} for you: ${r.needs_boss.reason}\nIts verdict was ${r.verdict}; nothing merged. Decide, then close, rework or re-open the card.`);
+    // Routing ends the hold, and an approved merge would then land the head the reviewer held: that one stays the Boss's.
+    const approved = liveMergeApproval(src) !== undefined;
+    if (!approved && held !== 'boss' && held !== 'approval' && this.routeBossHold(src.id, held, { reason: r.needs_boss.reason })) return true;
+    this.patchTask(src.id, { review: undefined, bossTriage: { at: new Date().toISOString(), reason: r.needs_boss.reason } });
+    this.bossException(src.id, 'needs_boss', `needs_boss:${rc.id}`, `${src.id}: the reviewer needs your decision`, `The reviewer (${msg.from}) held ${src.id} at ${head ? head.slice(0, 7) : 'commit not recorded'} for you: ${r.needs_boss.reason}\nIts verdict was ${r.verdict}; nothing merged. Decide, then close, rework or re-open the card.${approved ? ' Lime approved this merge: it lands once you lift the hold (a note or triageResolved), so rework the card to stop it.' : ''}`);
     return true;
   }
   if (r.verdict === 'send_back') { this.reviewSendBack(src, r, msg.from, head, rc.reviewOf.sentBackMark); return true; }
@@ -616,6 +625,18 @@ function holdUnmerged(hive: HiveManager, cardId: string, reviewId: string, by: s
 /** Process claim (test/process-claims.test.cjs): what an accept does. */
 export const ACCEPT_CLAIM = 'on its accept the harness merges the reviewed head and closes the card with the reviewer\'s coverage, tokens and merge-review verdicts';
 
+/** Card 658: Lime said yes to "send it to a reviewer? ... an accept merges", which carries no approve action, so nothing was
+ *  recorded then. The accept records it for the accepted head. An ask that owes an image keeps its own merge ask. */
+function recordAskedAccept(hive: HiveManager, cardId: string): void {
+  const card = hive.reviewLedger().find((t) => t.id === cardId);
+  if (!card?.reviewPassed || card.limeApproval) return;
+  const raw = card as unknown as Record<string, unknown>;
+  const said = acceptMergesByAsk(card);
+  const action = said && approvalSourceOf(raw);
+  if (!said || !action || askNeedsMedia(raw) || cardNeedsVisualVerdict(raw, action)) return;
+  hive.recordApprovalFromAnswer(card, said.a, { ...action, q: said.q, tokensAtAsk: card.tokens ?? null });
+}
+
 /** An accept: Lime's gates hold it with one Boss mail; otherwise the worker's done is replayed through the merge path,
  *  which merges the accepted head and closes the card (closeReplayedReviewDone). A head the branch has moved past merges nothing. */
 export function reviewAccept(this: HiveManager, src: HiveTask, rc: HiveTask, r: ReviewReport, by: string): void {
@@ -676,6 +697,7 @@ export function reviewAccept(this: HiveManager, src: HiveTask, rc: HiveTask, r: 
   const before = this.reviewLedger().find((t) => t.id === src.id);
   if (!before || before.status === 'done') return;
   this.patchTask(src.id, patch);
+  recordAskedAccept(this, src.id);
   const card = this.reviewLedger().find((t) => t.id === src.id);
   if (!card) return;
   const raw = card as unknown as Record<string, unknown>;
@@ -969,7 +991,46 @@ export function replayDoneOf(card: { id: string; assignee?: string; review?: { d
   return card.review?.done ?? { subject: `${card.id} done`, body: '' };
 }
 
-/** True when raw is what replayReviewedDone would write for this file's card now (no in-memory hash needed). */
+export const REPLAY_HASHES_FILE = 'replay-hashes.json';
+
+/** Reads the saved hashes once per Camp start: a replay held in the outbox outlives the process that wrote it. */
+export function loadReplayHashes(this: HiveManager): void {
+  if (this.replayHashesLoaded) return;
+  this.replayHashesLoaded = true;
+  const root = this.root();
+  const file = root ? join(root, REPLAY_HASHES_FILE) : null;
+  if (!file || !this.store.exists(file)) return;
+  try {
+    for (const [path, hash] of Object.entries(JSON.parse(this.store.readText(file)) as Record<string, unknown>)) {
+      if (typeof hash === 'string' && !this.replayFileHashes.has(path)) this.replayFileHashes.set(path, hash);
+    }
+  } catch (e) {
+    this.appendLog({ kind: 'replay-hashes-load-failed', file, reason: String(e) });
+  }
+}
+
+/** Records text as Camp's own content for a replay file. Rows are never dropped: a held replay sits in .sent/ and
+ *  is renamed back later, and there is only one path per card and worker. */
+export function recordReplayHash(this: HiveManager, full: string, text: string): void {
+  this.loadReplayHashes();
+  this.replayFileHashes.set(full, sha256Hex(text));
+  const root = this.root();
+  if (!root) return;
+  const file = join(root, REPLAY_HASHES_FILE);
+  // A failed save costs only the restart check, so it never stops the replay.
+  try { this.atomicWriteJson(file, Object.fromEntries(this.replayFileHashes)); } catch (e) {
+    this.appendLog({ kind: 'replay-hashes-save-failed', file, reason: String(e) });
+  }
+}
+
+/** True when Camp wrote this replay file's content, in this process or an earlier one. The card is only the fallback:
+ *  its review and reviewPassed can change while the file is held. */
+export function isOwnReplayFile(this: HiveManager, full: string, file: string, raw: string): boolean {
+  this.loadReplayHashes();
+  return this.replayFileHashes.get(full) === sha256Hex(raw) || this.isHarnessReplayText(file, raw);
+}
+
+/** True when raw is what replayReviewedDone would write for this file's card now (no saved hash needed). */
 export function isHarnessReplayText(this: HiveManager, file: string, raw: string): boolean {
   const m = /^review-accepted-(.+)\.json$/.exec(file);
   const card = m && this.reviewLedger().find((t) => t.id === m[1]);
@@ -1007,7 +1068,7 @@ export function replayReviewedDone(this: HiveManager, cardId: string): void {
     // One file per card: a replay at every Camp start replaces the queued one instead of piling up beside it.
     const file = join(outbox, `review-accepted-${cardId}.json`);
     const text = replayDoneText(cardId, done);
-    this.replayFileHashes.set(file, sha256Hex(text));
+    this.recordReplayHash(file, text);
     this.store.writeText(file, text);
     this.forgetCachedParse(file); // a raw write skips writeJson's invalidation; a same-tick, same-size replay would serve the old parse
   } catch (e) {
@@ -1026,8 +1087,11 @@ export function replayReviewedDone(this: HiveManager, cardId: string): void {
 export async function resumeReviewWaits(this: HiveManager): Promise<void> {
   for (const card of this.reviewLedger()) {
     if (card.status === 'done' || card.reviewOf) continue;
+    if (card.mergeWait) continue; // retryMergeWaits replays it once the main tree is clean
     // Card 887: a pool card that passed review but lost its review wait, with no owner and no queued done, is unclaimable.
+    // A merge Lime approved is not stranded: resumeApprovedMerges lands it, and a requeue would hand it to a worker.
     if (card.reviewPassed && !card.review?.by && card.assignment === 'pool' && !card.assignee) {
+      if (liveMergeApproval(card) !== undefined) continue;
       const author = resendOwner(this, card);
       const root = this.root();
       // An ownerless card with no author is left to the replay-owner exception (the Boss assigns it).
@@ -1177,7 +1241,10 @@ export function cancelMergeForSendBack(this: HiveManager, initial: { branch: str
   if (closing || !initial.cardId) return false;
   const card = this.cardRecord(initial.cardId) as HiveTask | null;
   // Card 798: a card held for the Boss (the send-back cap, a refused rework after blocking merge findings) is never landed by the harness; only the Boss's own close merges it.
-  if (card && heldAfterSendBacks(card)) {
+  // Card 658: so is a card the Boss held after Lime approved it, until the hold is lifted.
+  if (card && (heldAfterSendBacks(card) || bossHeldSinceApproval(card))) {
+    // Its replayed done ended here, so after the hold is lifted resumeApprovedMerges is what lands the merge.
+    if (bossHeldSinceApproval(card)) this.replayedReviewDones.delete(card.id);
     this.appendLog({ kind: 'auto-merge-cancelled-boss-triage', id: card.id, branch: initial.branch, head, reason: card.bossTriage?.reason ?? null });
     return true;
   }

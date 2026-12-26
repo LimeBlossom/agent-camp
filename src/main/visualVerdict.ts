@@ -216,9 +216,9 @@ export function visualVerdictsOf(card: unknown): VisualVerdict[] {
 
 /** The card fields a new verdict writes. The ledger is the one read now: the blind naming settles later, and another
  *  picture's verdict may have landed since the request. */
-export function verdictPatch(ledger: unknown[], cardId: string, v: VisualVerdict): { visualVerdict: VisualVerdict; visualVerdicts: VisualVerdict[] } {
+export function verdictPatch(ledger: unknown[], cardId: string, v: VisualVerdict): { visualVerdict: VisualVerdict; visualVerdicts: VisualVerdict[]; gateLookOwed: undefined } {
   const card = ledger.find((c) => isRaw(c) && c.id === cardId);
-  return { visualVerdict: v, visualVerdicts: newestPerPicture([...visualVerdictsOf(card), v]) };
+  return { visualVerdict: v, visualVerdicts: newestPerPicture([...visualVerdictsOf(card), v]), gateLookOwed: undefined };
 }
 
 /** Resolve the full 40-char commit SHA of `branch` in `repo`, or null on any git error. */
@@ -301,7 +301,9 @@ export function cardNeedsVisualVerdict(card: Raw, source?: VisualMergeSource, gi
 
 /** A PASS judged at `from` that counts at `to`, a rebase of it. */
 export interface VisualCarry { from: string; to: string }
-export type VisualPass = { ok: true; verdict: VisualVerdict; carried?: VisualCarry } | { ok: false; reason: string };
+export type VisualPass = { ok: true; verdict: VisualVerdict; carried?: VisualCarry } | ({ ok: false } & VisualRefusal);
+/** `sharedBase`: the branch's own drawn files are as judged, and only what the new base changed in them voids the PASS. */
+export interface VisualRefusal { reason: string; sharedBase?: true }
 
 /** Files the game never draws (docs, agent rules, tests) and built outputs: a change to them alone leaves the picture as judged. */
 const UNDRAWN_PATHSPEC = [
@@ -312,37 +314,44 @@ const UNDRAWN_PATHSPEC = [
 
 /** The card note for a carried PASS. */
 export function carriedPassNote(carry: VisualCarry): string {
-  return `Snivy's visual PASS was carried from ${carry.from.slice(0, 7)} to ${carry.to.slice(0, 7)}: the drawn files have the same ordered patches, and the new base changed none of them.`;
+  return `Snivy's visual PASS was carried from ${carry.from.slice(0, 7)} to ${carry.to.slice(0, 7)}: the drawn files are the ones judged, and the new base changed none of them.`;
 }
 
-/** Null when a PASS judged at `judged` still holds at `tip`, else why not: the same ordered patches over the drawn files, and no
- *  asset the branch changes (its .meta counted with it) was also changed by a new base. */
-function carryRefusal(judged: string, tip: string, source: VisualMergeSource | undefined): string | null {
+const namedFiles = (files: readonly string[]): string =>
+  `${files.slice(0, NAMED_FILES_MAX).join(', ')}${files.length > NAMED_FILES_MAX ? ` and ${files.length - NAMED_FILES_MAX} more` : ''}`;
+
+/** Null when a PASS judged at `judged` still holds at `tip`, else why not: over the drawn files the tip is git's replay of the
+ *  judged head (or has the same ordered patches), and no asset the branch changes (its .meta counted with it) was also changed
+ *  by a new base. */
+function carryRefusal(judged: string, tip: string, source: VisualMergeSource | undefined): VisualRefusal | null {
   const repo = str(source?.repo) || str(source?.worktree);
   const target = str(source?.target);
-  if (!repo || !target) return 'no repo and target are known to compare the patches in';
+  if (!repo || !target) return { reason: 'no repo and target are known to compare the patches in' };
   const match = compareRebase(repo, judged, tip, target, approvedGit, { pathspec: UNDRAWN_PATHSPEC, emptyIsReadable: true });
-  if (match.kind === 'unreadable') return match.reason;
-  if (match.kind !== 'same-patches') return `the patches past ${target} are not the ones Snivy judged`;
+  if (match.kind === 'unreadable') return { reason: match.reason };
+  if (match.kind === 'different') {
+    return { reason: `the patches past ${target} are not the ones Snivy judged${match.files ? `: ${namedFiles(match.files)}` : ''}` };
+  }
   const read = (args: string[]): string | null => {
     const r = approvedGit(repo, args);
     return r.status === 0 ? r.stdout : null;
   };
   const oldBase = read(['merge-base', target, judged])?.trim();
   const newBase = read(['merge-base', target, tip])?.trim();
-  if (!oldBase || !newBase) return `the base of the branch on ${target} cannot be read`;
+  if (!oldBase || !newBase) return { reason: `the base of the branch on ${target} cannot be read` };
   const changed = (from: string, to: string): string[] | null =>
     read(['diff', '--name-only', '-z', '--no-renames', from, to, ...UNDRAWN_PATHSPEC])?.split('\0').filter(Boolean) ?? null;
   const baseFiles = changed(oldBase, newBase);
-  const branchFiles = changed(newBase, tip);
-  if (!baseFiles || !branchFiles) return 'the files the new base changed cannot be read';
+  // The judged head's files too: a judged commit the target took before the rebase is no longer in newBase..tip.
+  const judgedFiles = changed(oldBase, judged);
+  const tipFiles = changed(newBase, tip);
+  if (!baseFiles || !judgedFiles || !tipFiles) return { reason: 'the files the new base changed cannot be read' };
   // Unity keeps an asset's import settings in its .meta: a change to either one changes what that asset draws.
   const asset = (f: string): string => f.replace(/\.meta$/, '');
-  const own = new Set(branchFiles.map(asset));
+  const own = new Set([...judgedFiles, ...tipFiles].map(asset));
   const shared = [...new Set(baseFiles.map(asset))].filter((f) => own.has(f));
   if (!shared.length) return null;
-  const more = shared.length > NAMED_FILES_MAX ? ` and ${shared.length - NAMED_FILES_MAX} more` : '';
-  return `the patches match, but the new base changed files this branch changes: ${shared.slice(0, NAMED_FILES_MAX).join(', ')}${more}`;
+  return { reason: `the patches match, but the new base changed files this branch changes: ${namedFiles(shared)}`, sharedBase: true };
 }
 
 /** Check whether `card` holds a valid Snivy PASS for `resolvedHead` whose judged image still matches its recorded SHA-256.
@@ -362,7 +371,9 @@ export function hasValidVisualPass(
   if (v.verdict !== 'PASS') return { ok: false, reason: `visual verdict at ${tip.slice(0, 7)} is ${v.verdict}, not PASS` };
   const moved = v.head !== tip;
   const refusal = moved ? carryRefusal(v.head, tip, source) : null;
-  if (refusal) return { ok: false, reason: `visual PASS is for ${v.head.slice(0, 7)}, not current head ${tip.slice(0, 7)}: ${refusal}` };
+  if (refusal) {
+    return { ok: false, ...refusal, reason: `visual PASS is for ${v.head.slice(0, 7)}, not current head ${tip.slice(0, 7)}: ${refusal.reason}` };
+  }
   const digest = sha256File(v.imagePath, deps?.readFile);
   if (!digest || digest !== v.imageSha256) {
     return { ok: false, reason: `judged image ${v.imagePath} is missing or changed since Snivy judged it (SHA-256 mismatch)` };

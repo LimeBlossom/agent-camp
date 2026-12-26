@@ -1,9 +1,8 @@
 'use strict';
 
 // Card 3997: ensureHive re-read and hashed the protocol files, rewrote .bundled-protocol-hashes.json and logged a
-// protocol-file-kept row on every call; with a caller running it several times a second the main thread lost ~45 s a
-// minute. The protocol pass now runs only when a protocol file or the hash record changed on disk, and a kept file is
-// logged once per content.
+// log row on every call; with a caller running it several times a second the main thread lost ~45 s a minute. The
+// protocol pass now runs only when a protocol file or the hash record changed on disk.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -33,28 +32,17 @@ test('a repeat ensureHive with nothing changed reads no protocol file', (t) => {
   assert.deepEqual(reads, []);
 });
 
-test('an edit made while Camp runs is seen on the next call and kept', (t) => {
+const backupTexts = (root) => fs.readdirSync(path.join(root, 'protocol-backups'))
+  .map((f) => fs.readFileSync(path.join(root, 'protocol-backups', f), 'utf8'));
+
+test('an edit made while Camp runs is seen on the next call, replaced and backed up', (t) => {
   const { hive, root } = setup(t);
   const proto = path.join(root, 'PROTOCOL.md');
+  const bundled = fs.readFileSync(proto, 'utf8');
   fs.writeFileSync(proto, 'edited by hand\n');
   for (let i = 0; i < 3; i++) hive.ensureHive();
-  assert.equal(fs.readFileSync(proto, 'utf8'), 'edited by hand\n');
-  assert.equal(hive.logTail(200).filter((e) => e.kind === 'protocol-file-kept').length, 1);
-});
-
-test('a hand-edited protocol file is logged as kept once per boot, not once per call', (t) => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'md-protocol-kept-'));
-  t.after(() => rmTree(tmp));
-  const first = new HiveManager(() => tmp);
-  first.ensureHive();
-  const root = first.root();
-  fs.writeFileSync(path.join(root, 'PROTOCOL.md'), 'edited by hand\n');
-  // A new boot: the edit is seen and kept, and said once however often the bootstrap runs.
-  const boot = new HiveManager(() => tmp);
-  for (let i = 0; i < 5; i++) boot.ensureHive();
-  const kept = boot.logTail(200).filter((e) => e.kind === 'protocol-file-kept');
-  assert.equal(kept.length, 1, JSON.stringify(kept));
-  assert.equal(fs.readFileSync(path.join(root, 'PROTOCOL.md'), 'utf8'), 'edited by hand\n', 'the edit is kept');
+  assert.equal(fs.readFileSync(proto, 'utf8'), bundled);
+  assert.deepEqual(backupTexts(root), ['edited by hand\n']);
 });
 
 test('a spawn still finds the protocol files in place', async (t) => {

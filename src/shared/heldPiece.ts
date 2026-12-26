@@ -1,8 +1,8 @@
 /** The piece a held done waits for (held-dones.json), and who may still supply it. */
-export type HeldPiece = 'tokens' | 'testsReady' | 'typecheck' | 'symptomCheck';
+export type HeldPiece = 'tokens' | 'testsReady' | 'typecheck' | 'typecheckRun' | 'symptomCheck';
 export type HeldPieceRecord = { from?: unknown; piece?: unknown; reason?: unknown };
 
-/** The card fields that supply a piece. A typecheck hold waits for a commit, so no field supplies it. */
+/** The card fields that supply a piece. A typecheck hold waits for a commit and a typecheckRun hold for a finished run, so no field supplies either. */
 const PIECE_FIELDS: Record<string, readonly string[]> = {
   tokens: ['tokens'],
   testsReady: ['testsReady'],

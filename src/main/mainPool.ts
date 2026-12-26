@@ -710,7 +710,8 @@ export function installPool(): void {
     const current = readConfig().contextTrigger ?? DEFAULT_CONTEXT_TRIGGER;
     const p = (arg ?? {}) as Partial<ContextTriggerConfig>;
     const next: ContextTriggerConfig = {
-      compact: sanitizeContextRule(p.compact, current.compact),
+      // Pikachu's budget has one writer, setContextLimit: a Triggers edit holding an old copy cannot undo it.
+      compact: sanitizeContextRule({ ...p.compact, bossMinContextTokens: undefined }, current.compact),
       clear: sanitizeContextRule(p.clear, current.clear)
     };
     writeConfig({ contextTrigger: next });

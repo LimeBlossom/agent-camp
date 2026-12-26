@@ -49,7 +49,7 @@ import { type CurrentStep, currentStep } from '../shared/cardSteps';
 import { formatAgentUsage7d } from '../shared/usageFormat';
 import { type ExhaustionMap, noteExhaustion, spentUntil } from './providerLimits';
 import { ledgerSummaryMarkdown, summarizeLedger } from './engineLedger';
-import { type HarnessConfig, readConfig, writeConfig, configPath, setAgentTokenCap, setAgentAutoCompactAt, ensureHarnessHome } from './config';
+import { type HarnessConfig, readConfig, writeConfig, configPath, setAgentTokenCap, setAgentAutoCompactAt, setContextLimit, ensureHarnessHome } from './config';
 import { expandTilde, listDir, readFileText, readFileBinary, writeFileText, statAbs } from './fs';
 import { isRepo, mainRepoRoot, getBranch, getStatus, getLog, getBranches, getAheadBehind, getDiff, getLogGraph, getCommitFiles, getFileAtRev, compareRefs, listWorktrees, checkoutRef } from './git';
 import { createAgentJobManager } from './agentJobs';
@@ -203,6 +203,9 @@ export function installIpc(): void {
   });
   ipcMain.handle('config:setAgentAutoCompactAt', (_evt, agentId: unknown, tokens: unknown) =>
     setAgentAutoCompactAt(agentId, tokens)
+  );
+  ipcMain.handle('config:setContextLimit', (_evt, key: unknown, tokens: unknown) =>
+    setContextLimit(key, tokens)
   );
   ipcMain.handle('config:setAgentTokenCap', (_evt, agentId: unknown, tokenCap: unknown) =>
     setAgentTokenCap(agentId, tokenCap)

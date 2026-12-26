@@ -1,12 +1,14 @@
 'use strict';
 // Stays real-process and real-disk integration: its 119 cases drive shell-script stand-in Unity runs, real process-group kills, real cp seeding and the real private-display helper, so the spawn, signal and file results they assert cannot be scripted.
 const { withFixedMemory } = require('../test-support/unity-broker-mem.cjs');
+const { useOverlayTools } = require('../test-support/unity-overlay-tools.cjs');
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const { releaseCompileFailDetail } = loadTs('src/main/mergePreflight.ts');
 const { until } = require('../test-support/wait.cjs');
@@ -378,6 +380,7 @@ function harness(t, { unity = true, unityScript, displayError, resultsRoot, jour
   const reapAts = [];
   const home = tmp('md-unity-e2e-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  if (assets) useOverlayTools(t, home);
   const hive = path.join(home, 'hive');
   const ws = path.join(home, 'ws');
   const proj = unityProject(path.join(ws, 'Game'));
@@ -420,7 +423,7 @@ function harness(t, { unity = true, unityScript, displayError, resultsRoot, jour
   return { home, hive, ws, proj, queue, broker, notes, logs, request, displays, watched, reapAts };
 }
 
-/** A main checkout with `total` art files; `project` holds all but the first `missing`. */
+/** A main checkout with `total` art files, each listed by itself; `project` holds all but the first `missing`. */
 function halfFilledArt(t, project, total, missing) {
   const main = tmp('md-unity-half-');
   t.after(() => fs.rmSync(main, { recursive: true, force: true }));
@@ -429,7 +432,7 @@ function halfFilledArt(t, project, total, missing) {
     fs.writeFileSync(path.join(main, 'Assets/Art', `a${i}.png`), '');
     if (i >= missing) fs.writeFileSync(path.join(project, 'Assets/Art', `a${i}.png`), '');
   }
-  return { source: main, folders: ['Assets/Art'] };
+  return { source: main, folders: Array.from({ length: total }, (_, i) => `Assets/Art/a${i}.png`) };
 }
 
 const resultOf = (h, id) => JSON.parse(fs.readFileSync(path.join(h.hive, 'agents', 'a1', 'unity-results', id, 'result.json'), 'utf8'));
@@ -480,6 +483,77 @@ test('a refiled request of the same name is measured again while queued', { skip
   const out = await h.broker.handle('a1', h.request('again.json', { project: h.proj, args: ['-quit'] }));
   assert.equal(out.status, 'done', JSON.stringify(out));
   assert.match(resultOf(h, 'again').reason, /lacks 3000 gitignored art files/);
+});
+
+/** A git main checkout whose art folder and its .meta are both ignored, so no tracked file shows it is missing. */
+function ignoredArtMain(t) {
+  const main = tmp('md-unity-ignored-main-');
+  t.after(() => fs.rmSync(main, { recursive: true, force: true }));
+  execFileSync('git', ['-C', main, 'init', '-q']);
+  fs.writeFileSync(path.join(main, '.gitignore'), 'Assets/Art/\nAssets/Art.meta\n');
+  fs.mkdirSync(path.join(main, 'Assets/Art'), { recursive: true });
+  fs.writeFileSync(path.join(main, 'Assets/Art/a.png'), 'a');
+  fs.writeFileSync(path.join(main, 'Assets/Art.meta'), 'guid: art');
+  return main;
+}
+/** A fake Unity that fails unless the folder is there when it starts. */
+const needsArt = (project) => `#!/bin/sh\ntest -f '${project}/Assets/Art/a.png' && test -f '${project}/Assets/Art.meta' || exit 7\necho ok > "$6"\nexit 0\n`;
+
+test('a run has the ignored folder of its main checkout before Unity starts', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = ignoredArtMain(t);
+  const assets = { source: main, folders: [] };
+  const h = harness(t, { assets });
+  const bin = path.join(h.home, 'Editor', '6000.3.11f1', 'Editor', 'Unity');
+  fs.writeFileSync(bin, needsArt(h.proj), { mode: 0o755 });
+  const out = await h.broker.handle('a1', h.request('art.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done', JSON.stringify(out));
+  assert.equal(resultOf(h, 'art').ok, true, resultOf(h, 'art').reason);
+  assert.equal(fs.readFileSync(path.join(main, 'Assets/Art/a.png'), 'utf8'), 'a');
+});
+
+test('a preflight run has the ignored folder of its main checkout before Unity starts', { skip: process.platform !== 'linux' }, async (t) => {
+  const main = ignoredArtMain(t);
+  const h = multiCloneHarness(t, { gitignoredAssets: () => ({ source: main, folders: [] }) });
+  const clone = unityProject(path.join(h.ws, 'Clone1'));
+  fs.writeFileSync(path.join(h.home, 'Editor', '6000.3.11f1', 'Editor', 'Unity'), needsArt(clone), { mode: 0o755 });
+  const out = await h.broker.handlePreflight(h.preflightRequest('pf1.json', { project: clone, args: ['-quit'] }));
+  assert.equal(out.status, 'done');
+  assert.equal(out.result.ok, true, out.result.reason);
+});
+
+/** A fake Unity that records that it started. */
+const marksStart = (marker) => `#!/bin/sh\necho x >> '${marker}'\nexit 0\n`;
+const COPY_REFUSED = /^refused: could not copy the gitignored asset .*so the run would be missing it .*a\.png/s;
+const unreadableArtMain = (t) => {
+  const main = ignoredArtMain(t);
+  fs.chmodSync(path.join(main, 'Assets/Art/a.png'), 0o000);
+  return main;
+};
+const copyFailureSkip = { skip: process.platform !== 'linux' || process.getuid?.() === 0 };
+
+test('a run whose ignored folder cannot be copied is refused before Unity starts', copyFailureSkip, async (t) => {
+  const assets = { source: unreadableArtMain(t), folders: [] };
+  const h = harness(t, { assets });
+  const started = path.join(h.home, 'unity-started');
+  fs.writeFileSync(path.join(h.home, 'Editor', '6000.3.11f1', 'Editor', 'Unity'), marksStart(started), { mode: 0o755 });
+  const out = await h.broker.handle('a1', h.request('art.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.status, 'done', JSON.stringify(out));
+  assert.equal(resultOf(h, 'art').ok, false);
+  assert.match(resultOf(h, 'art').reason, COPY_REFUSED);
+  assert.equal(fs.existsSync(started), false);
+});
+
+test('a preflight run whose ignored folder cannot be copied is refused before Unity starts', copyFailureSkip, async (t) => {
+  const main = unreadableArtMain(t);
+  const h = multiCloneHarness(t, { gitignoredAssets: () => ({ source: main, folders: [] }) });
+  const clone = unityProject(path.join(h.ws, 'Clone1'));
+  const started = path.join(h.home, 'unity-started');
+  fs.writeFileSync(path.join(h.home, 'Editor', '6000.3.11f1', 'Editor', 'Unity'), marksStart(started), { mode: 0o755 });
+  const out = await h.broker.handlePreflight(h.preflightRequest('pf1.json', { project: clone, args: ['-quit'] }));
+  assert.equal(out.result.ok, false);
+  assert.match(out.result.reason, COPY_REFUSED);
+  assert.equal(out.result.environment, true);
+  assert.equal(fs.existsSync(started), false);
 });
 
 test('a preflight run on a half-filled checkout is refused with the same reason', { skip: process.platform !== 'linux' }, async (t) => {
@@ -1264,7 +1338,7 @@ test('a mount point made before a later one fails to be made is removed again', 
   assert.equal(fs.existsSync(path.join(h.proj, 'Assets', 'A')), false, 'the first mount point does not leak');
 });
 
-test('a listed gitignored folder is bound writable (--bind, not --ro-bind) so Unity can rewrite .meta files', { skip: process.platform !== 'linux' }, async (t) => {
+test('a listed gitignored folder is bound writable from a layer of the run, so Unity can rewrite .meta files and the main checkout is out of reach', { skip: process.platform !== 'linux' }, async (t) => {
   const main = path.join(tmp('gia-main-rw-'), 'Main');
   fs.mkdirSync(path.join(main, 'Assets', 'Protofactor'), { recursive: true });
   fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.fbx.meta'), 'guid: 1\n');
@@ -1276,16 +1350,16 @@ test('a listed gitignored folder is bound writable (--bind, not --ro-bind) so Un
   const r = await runTests(h, 'ga-rw', ['-quit']);
   assert.equal(r.ok, true, JSON.stringify(r));
   const argv = fs.readFileSync(argvLog, 'utf8').trim().split('\n');
-  const src = path.join(main, 'Assets', 'Protofactor');
-  const dst = path.join(h.proj, 'Assets', 'Protofactor');
-  const i = argv.indexOf(src);
-  assert.ok(i > 0, `expected ${src} in bwrap argv: ${argv.join(' ')}`);
-  assert.deepEqual(argv.slice(i - 1, i + 2), ['--bind', src, dst], 'gitignored asset folder must be bound writable (--bind)');
+  const i = argv.lastIndexOf(path.join(h.proj, 'Assets', 'Protofactor'));
+  assert.equal(argv[i - 2], '--bind', argv.join(' '));
+  assert.match(argv[i - 1], /\/unity-private-assets\/\w+\/0\/mnt$/);
+  assert.deepEqual(argv.filter((a) => a.startsWith(main)), [], 'nothing of the main checkout is bound');
 });
 
 function multiCloneHarness(t, { unityScript, gitignoredAssets, unityProcesses, maxConcurrent }) {
   const home = tmp('md-unity-multi-');
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  if (gitignoredAssets) useOverlayTools(t, home);
   const hive = path.join(home, 'hive');
   const ws = path.join(home, 'ws');
   fs.mkdirSync(ws, { recursive: true });
@@ -1414,6 +1488,95 @@ test('handlePreflight serializes on the same gitignored asset source and preserv
   assert.equal(outPf.status, 'done');
   assert.equal(outPf.result.ok, true, JSON.stringify(outPf.result));
   assert.equal(fs.existsSync(path.join(clone2, 'Assets', 'Protofactor')), true, 'preflight must leave checkout-owned empty folder in place');
+});
+
+test('a queued gate request from an ended Camp leaves the project free for the current one', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = multiCloneHarness(t, {});
+  const project = unityProject(path.join(h.ws, 'Tree'));
+  const { newGateRequestId } = loadTs('src/main/gateRequests.ts');
+  const staleId = 'gt-gate-1797958152441-x1qetp';
+  const currentId = newGateRequestId(1797960643074);
+  h.preflightRequest(`${staleId}.json`, { project, args: ['-quit'] });
+  const currentReq = h.preflightRequest(`${currentId}.json`, { project, args: ['-quit'] });
+  const resultOf = (id) => path.join(h.hive, 'unity-preflight', 'results', id, 'result.json');
+
+  await h.broker.tick();
+  assert.equal(fs.existsSync(currentReq), false, 'the current request is claimed by the first tick');
+  await until(() => fs.existsSync(resultOf(currentId)));
+
+  assert.equal(JSON.parse(fs.readFileSync(resultOf(currentId), 'utf8')).ok, true);
+  const stale = JSON.parse(fs.readFileSync(resultOf(staleId), 'utf8'));
+  assert.match(stale.reason, /merge gate that asked for this run ended/);
+  assert.equal(h.logs.some((e) => e.kind === 'unity-preflight-start' && e.reqId === staleId), false, 'the stale request never starts');
+});
+
+// The gate runner itself files the request and clears its id, so both tests drive brokerEditModeRunner over the file
+// queue into the broker and never call gateRequests.
+const XML_UNITY = '#!/bin/sh\nfor a in "$@"; do [ "$p" = -testResults ] && echo "<test-run/>" > "$a"; p="$a"; done\nexit 0\n';
+
+test("the gate runner's own queued request is kept and run by the tick", { skip: process.platform !== 'linux' }, async (t) => {
+  const h = multiCloneHarness(t, { unityScript: XML_UNITY });
+  const project = unityProject(path.join(h.ws, 'Tree'));
+  const { brokerEditModeRunner, fileBrokerQueue } = loadTs('src/main/gtMergeSuite.ts');
+  const queue = fileBrokerQueue(h.hive);
+  let id;
+  const clock = { now: () => 0, sleep: async () => { await h.broker.tick(); await until(() => queue.reported(id)); } };
+  const run = brokerEditModeRunner(() => ({ ...queue, submit: (reqId, body) => { id = reqId; return queue.submit(reqId, body); } }), { clock });
+
+  await run(project, path.join(h.home, 'out.xml'));
+
+  assert.equal(h.logs.some((e) => e.kind === 'unity-preflight-start' && e.reqId === id), true);
+});
+
+test('every gate wait that ends without a result leaves its request for the tick to withdraw', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = multiCloneHarness(t, {});
+  const project = unityProject(path.join(h.ws, 'Tree'));
+  const { brokerEditModeRunner, fileBrokerQueue } = loadTs('src/main/gtMergeSuite.ts');
+  const disk = fileBrokerQueue(h.hive);
+  const CLAIM_WAIT_MS = 10;
+  const RESULT_WAIT_MS = 10;
+  const PAST_EITHER_WAIT_MS = 20;
+  const boom = () => { throw new Error('boom'); };
+  const unreported = { reported: () => false };
+  const claimed = { ...unreported, waiting: () => false };
+  const failedRun = { reason: 'stalled', log: '', xml: false };
+  const exits = [
+    { name: 'cancelled before the claim', queue: unreported, aborted: true, error: /the gate was cancelled/ },
+    { name: 'claim wait elapsed', queue: unreported, step: PAST_EITHER_WAIT_MS, error: /did not start it/ },
+    { name: 'submit throws after filing', queue: { submit: async (id, body) => { await disk.submit(id, body); boom(); } }, error: /boom/ },
+    { name: 'queue read throws', queue: { reported: boom }, error: /boom/ },
+    { name: 'sleep throws', queue: unreported, sleep: boom, error: /boom/ },
+    { name: 'result wait elapsed', queue: claimed, step: PAST_EITHER_WAIT_MS, error: /reported no result/ },
+    { name: 'cancelled after the claim', queue: claimed, step: PAST_EITHER_WAIT_MS, aborted: true, error: /the gate was cancelled/ },
+    { name: 'failed run with no results', queue: { reported: () => true, collect: async () => failedRun }, error: /failed: stalled/ },
+    { name: 'collect throws', queue: { reported: () => true, collect: boom }, error: /boom/ }
+  ];
+  for (const exit of exits) {
+    let id;
+    let now = 0;
+    const queue = {
+      ...disk,
+      // The file stays queued, so only the broker's tick can take it out.
+      withdraw: async () => true,
+      ...exit.queue
+    };
+    const submit = queue.submit;
+    queue.submit = (reqId, body) => { id = reqId; return submit(reqId, body); };
+    const sleep = async () => { now += exit.step ?? 0; exit.sleep?.(); };
+    const run = brokerEditModeRunner(() => queue, {
+      claimWaitMs: CLAIM_WAIT_MS, resultWaitMs: RESULT_WAIT_MS, cancelSettleMs: 0, clock: { now: () => now, sleep }
+    });
+    const signal = exit.aborted ? AbortSignal.abort() : undefined;
+
+    await assert.rejects(run(project, path.join(h.home, 'out.xml'), signal), exit.error, exit.name);
+    assert.equal(disk.waiting(id), true, `${exit.name}: still queued before the tick`);
+    await h.broker.tick();
+
+    const resultFile = path.join(h.hive, 'unity-preflight', 'results', id, 'result.json');
+    await until(() => fs.existsSync(resultFile));
+    assert.match(JSON.parse(fs.readFileSync(resultFile, 'utf8')).reason ?? '', /merge gate that asked for this run ended/, exit.name);
+    assert.equal(h.logs.some((e) => e.kind === 'unity-preflight-start' && e.reqId === id), false, exit.name);
+  }
 });
 
 test('a tick starts the queued merge-gate preflight before an agent run that wants the same asset source', { skip: process.platform !== 'linux' }, async (t) => {

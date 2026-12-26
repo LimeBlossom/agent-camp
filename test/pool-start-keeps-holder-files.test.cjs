@@ -16,6 +16,12 @@ const {
 } = require('../test-support/pool-start-floor.cjs');
 
 
+/** A discard leaves no uncommitted file, and a saved copy; the folder stays or moves to the claimant. */
+const assertDiscarded = (f, wt) => {
+  if (fs.existsSync(wt)) assert.equal(git(wt, 'status', '--porcelain'), '', 'the discarded files are gone');
+  assert.ok(git(f.repo, 'for-each-ref', 'refs/camp-discard'), 'a copy is saved');
+};
+
 test('a rejected park leaves the files and asks the Boss', async (t) => {
   const { f, wt } = await failedPark(t);
   assertUntouched(wt, f.branch);
@@ -182,7 +188,7 @@ test('a recorded discard drops only the worktree it was asked about', async (t) 
   allow();
   f.record('discard');
   await f.start();
-  assert.ok(!fs.existsSync(asked), 'the asked worktree is removed');
+  assertDiscarded(f, asked);
   const kept = asked === trees[0] ? `${f.holder}b/${f.id}` : f.branch;
   assert.ok(isParkCommitSubject(f.subject(kept)), "the other holder's files are parked");
 });
@@ -229,7 +235,7 @@ test('a discard held for a busy holder is applied once the holder is free', asyn
   assert.ok(!f.blocked());
   assertAnswerHeld(f, wt, 'discard');
   await f.start();
-  assert.ok(!fs.existsSync(wt));
+  assertDiscarded(f, wt);
   assertWaitsCleared(f);
 });
 
@@ -246,7 +252,7 @@ test("an assigned card's discard held for a busy holder survives to a later star
     done();
     await f.sweep();
     await f.start();
-    assert.ok(!fs.existsSync(wt));
+    assertDiscarded(f, wt);
     assertWaitsCleared(f);
   }
 });
@@ -338,7 +344,8 @@ test('a discard that fails asks again instead of looping', async (t) => {
     }
     const mails = f.bossMail();
     f.record('discard');
-    git(f.repo, 'worktree', 'lock', wt);
+    // A held index lock: no copy can be staged, so nothing may be cleared.
+    fs.writeFileSync(path.join(git(wt, 'rev-parse', '--absolute-git-dir'), 'index.lock'), '');
     await assert.rejects(f.start());
     assert.ok(fs.existsSync(wt));
     assert.equal(f.card().dirtyWorktreeResolution, undefined);
@@ -371,7 +378,7 @@ test('a second failed park asks its own question', async (t) => {
   const first = f.card().dirtyWorktreeWait?.path;
   f.record('discard');
   await assert.rejects(f.start());
-  assert.ok(!fs.existsSync(first), 'the answered one is discarded');
+  assertDiscarded(f, first);
   assert.equal(f.card().dirtyWorktreeWait?.path, trees.find((w) => w !== first));
   assert.equal(f.card().dirtyWorktreeResolution, undefined);
 });

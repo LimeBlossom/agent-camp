@@ -18,7 +18,7 @@ require.cache[electron] = {
   exports: { app: { getPath: () => userDataDir } }
 };
 
-const { DEFAULT_TIMINGS, getTimings, syncTimers, armLive, stopLive, LiveTimer } = loadTs('src/main/timings.ts');
+const { DEFAULT_TIMINGS, getTimings, liveTimings, syncTimers, armLive, stopLive, LiveTimer } = loadTs('src/main/timings.ts');
 const { writeConfig, readConfig, startConfigWatcher } = loadTs('src/main/config.ts');
 const { CrashTracker } = loadTs('src/main/crashRevive.ts');
 const { ClosingTimeController } = loadTs('src/main/closingTime.ts');
@@ -88,6 +88,25 @@ test('Item 3: getTimings merges custom timings overrides preserving defaults for
   assert.equal(resolved.closingTimeoutMs, 120_000, 'custom closingTimeoutMs must override default');
   assert.equal(resolved.standupRefreshPercent, 90, 'unset standupRefreshPercent must retain default');
   assert.equal(resolved.fleetSnapshotMs, 8_000, 'unset fleetSnapshotMs must retain default');
+});
+
+test('typecheck timeout, tries and wait: shipped defaults, config overrides, and a bad value reads as the default', () => {
+  const of = (timings) => { const r = getTimings({ timings }); return [r.typecheckTimeoutMs, r.typecheckNoVerdictTries, r.typecheckRetryWaitMs]; };
+  assert.deepEqual(of({}), [300_000, 3, 120_000]);
+  assert.deepEqual(of({ typecheckTimeoutMs: 600_000, typecheckNoVerdictTries: 5, typecheckRetryWaitMs: 30_000 }), [600_000, 5, 30_000]);
+  // 300 is seconds typed where milliseconds belong; the large one would overflow setTimeout and kill every run at once.
+  for (const bad of [300, 0, -1, NaN, '600000', null, 2 ** 31]) {
+    assert.deepEqual(of({ typecheckTimeoutMs: bad, typecheckRetryWaitMs: bad }), [300_000, 3, 120_000], String(bad));
+  }
+  for (const bad of [0, -1, NaN, '5', 1000]) assert.equal(of({ typecheckNoVerdictTries: bad })[1], 3, String(bad));
+});
+
+test('NEW in test/camp-live-timings.test.cjs: stub electron userData with a config.json holding typecheckTimeoutMs, unset CAMP_CONFIG_PATH, load config.ts, set no reader; liveTimings() of the same module instance returns the configured value. Red on 6f605158c (no such key) and red if the registration is removed', (t) => {
+  const saved = process.env.CAMP_CONFIG_PATH;
+  delete process.env.CAMP_CONFIG_PATH;
+  t.after(() => { if (saved !== undefined) process.env.CAMP_CONFIG_PATH = saved; });
+  resetConfig({ timings: { typecheckTimeoutMs: 600_000 } });
+  assert.equal(liveTimings().typecheckTimeoutMs, 600_000);
 });
 
 // ─── Requirement 2: Changed timing takes effect without restart ────────────────

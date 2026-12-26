@@ -11,6 +11,12 @@ export interface GateResolution {
   branch: string;
   /** The files whose conflicts the resolver edited. */
   files: string[];
+  /** Set when the gate built these files from `resolved`'s own source (gateBuiltFiles.ts); unset means they may be one side's copy. */
+  builtFiles?: string[];
+  /** The gateBuiltFiles entry that built them, hashed: another command or source list makes the build stale. */
+  builtWith?: string;
+  /** Every built file whose content in `resolved` came from no merge: the branch's copy was taken, or the gate built it. */
+  took?: string[];
   /** The inline reviewer passed it; a record is written only then. */
   verdict: { ok: true; why: string };
   resolvedAt: string;
@@ -38,6 +44,15 @@ export function gateResolutionsOf(card: { gateResolutions?: unknown } | null | u
   const list = card?.gateResolutions;
   return Array.isArray(list) ? list.filter(isResolution) : [];
 }
+
+/** The resolutions that still hold while `builtFiles` are the repo's built files. A file in `took` that is no longer one was
+ *  never merged, so its record can be neither reused nor replayed. */
+export function standingResolutions(list: readonly GateResolution[], builtFiles: readonly string[]): GateResolution[] {
+  return list.filter((r) => (r.took ?? []).every((f) => builtFiles.includes(f)));
+}
+
+/** `took` with more files added, each once. */
+export const tookAlso = (took: readonly string[] | undefined, more: Iterable<string>): string[] => [...new Set([...(took ?? []), ...more])];
 
 /** The card's resolutions with `next` added (same resolved sha replaced), capped at GATE_RESOLUTIONS_KEPT. */
 export function withGateResolution(card: { gateResolutions?: unknown } | null | undefined, next: GateResolution): GateResolution[] {
@@ -67,6 +82,18 @@ export function gateOriginsOf(card: { gateResolutions?: unknown; gateRebases?: u
   const chain = [head.toLowerCase()];
   for (let at = from.get(chain[0]); at && !chain.includes(at); at = from.get(at)) chain.push(at);
   return chain;
+}
+
+/** A PASS judged at `judged` was voided at `head` only because the new base changed files the branch also changes. */
+export interface GateLook { judged: string; head: string }
+
+/** Names the owed look when the merge gate made `state` from the judged head, through the head that lost the PASS: one look
+ *  capture there is owed, not counted. A worker's own commit, or uncommitted work, is in no gate move and counts. */
+export function gateLookOwedAt(card: { gateLookOwed?: unknown; gateResolutions?: unknown; gateRebases?: unknown } | null | undefined, state: string): string | undefined {
+  const owed = card?.gateLookOwed as GateLook | undefined;
+  if (!card || !owed?.judged || !owed.head) return undefined;
+  const chain = gateOriginsOf(card, state);
+  return chain.includes(owed.head.toLowerCase()) && chain.includes(owed.judged.toLowerCase()) ? `${owed.judged}:${owed.head}` : undefined;
 }
 
 /** The heads `tip` was resolved from, nearest first: the original of the resolution that produced `tip`, then of the one that

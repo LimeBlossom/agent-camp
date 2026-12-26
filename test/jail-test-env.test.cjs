@@ -28,6 +28,14 @@ test('liveJailSkip: a jail skips with a reason, missing bwrap skips, otherwise t
   assert.equal(liveJailSkip(false, true), false);
 });
 
+test('nestedSandboxSkip: only a jail that cannot nest a sandbox skips; outside a jail a broken bwrap is never a skip', () => {
+  const { nestedSandboxSkip } = envHelper();
+  const refused = () => 'bwrap: No permissions to create new namespace';
+  assert.equal(nestedSandboxSkip(true, refused), 'inside a hive jail, and a nested sandbox cannot start: ' + refused());
+  assert.equal(nestedSandboxSkip(true, () => ''), false);
+  assert.equal(nestedSandboxSkip(false, refused), false);
+});
+
 test('every jail sets HIVE_JAIL=1 for the process it runs', () => {
   const { jailArgv } = loadTs('src/main/agentJail.ts');
   const argv = jailArgv({ writable: [], readOnly: [], hidden: [], cwd: '/', env: {} }, ['/bin/true']);

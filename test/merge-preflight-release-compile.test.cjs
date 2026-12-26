@@ -215,22 +215,24 @@ printf "An error occurred while resolving packages: com.cysharp.unitask: Could n
   assert.ok(!fs.existsSync(path.join(wt, 'Library', 'PackageCache', 'com.unity.other@111111111111')), 'only packages the lock marks git are seeded');
 });
 
-test('release-compile worktree gets the gitignored Assets plugins the main checkout has', linuxOnly, async (t) => {
-  const { opts, wt } = rig(t, {
+test("a release compile check leaves no link to main's art in the checkout", linuxOnly, async (t) => {
+  const { opts, wt, repo } = rig(t, {
     ignoredPlugin: true,
     // Without DOTween the compile fails with CS0246 (DG); it passes only when the plugin dir is present.
     unityScript: `
-if [ -f "$PROJECT/Assets/Demigiant/DOTween/DOTween.dll" ]; then printf "RELEASE_COMPILE: PASS (WebGL)\\n" >> "$LOG"; exit 0; fi
+DLL="$PROJECT/Assets/Demigiant/DOTween/DOTween.dll"
+if [ -f "$DLL" ]; then printf rewritten > "$DLL"; printf "RELEASE_COMPILE: PASS (WebGL)\\n" >> "$LOG"; exit 0; fi
 printf "FallLandingTests.cs(8,7): error CS0246: The type or namespace name 'DG' could not be found\\n" >> "$LOG"; exit 1
 `
   });
   const r = await mergePreflightAsync(opts);
   assert.equal(rc(r).status, 'pass', rc(r).detail);
-  const dll = path.join(wt, 'Assets', 'Demigiant', 'DOTween', 'DOTween.dll');
-  assert.ok(fs.existsSync(dll));
-  const src = fs.statSync(path.join(opts.repo, 'Assets', 'Demigiant', 'DOTween', 'DOTween.dll'));
-  const linked = fs.lstatSync(path.join(wt, 'Assets', 'Demigiant')).isSymbolicLink() || fs.statSync(dll).ino === src.ino;
-  assert.ok(linked, 'plugin is linked (symlink or hardlink), not a byte copy');
+  const rel = 'Assets/Demigiant/DOTween/DOTween.dll';
+  const mainDll = () => fs.readFileSync(path.join(repo, rel), 'utf8');
+  assert.equal(mainDll(), 'dll', 'the compile run wrote to the main checkout');
+  // A later Unity run on the worktree writes in place: through a hardlink or symlink that would change main's file.
+  put(wt, rel, 'written in the worktree');
+  assert.equal(mainDll(), 'dll', 'a write in the worktree reached the main checkout');
 });
 
 test('release-compile opens a scripts-only copy, so a fresh Library imports no art or audio (card 2085)', linuxOnly, async (t) => {
@@ -416,13 +418,13 @@ exit 1
 });
 
 test('a changed gitignored plugin dll invalidates the cached pass (card louwgm)', linuxOnly, async (t) => {
-  const { opts, wt, ranLines } = rig(t, { ignoredPlugin: true });
+  const { opts, repo, ranLines } = rig(t, { ignoredPlugin: true });
   assert.equal(rc(await mergePreflightAsync(opts)).status, 'pass');
   assert.equal(ranLines().length, 1);
   assert.match(rc(await mergePreflightAsync(opts)).detail, /cached pass/);
   assert.equal(ranLines().length, 1);
-  // The seeded plugin is linked from the main checkout; rewrite it through the worktree path.
-  fs.writeFileSync(path.join(wt, 'Assets/Demigiant/DOTween/DOTween.dll'), 'dll v2');
+  // The plugin is read from the main checkout, the only tree that has it.
+  put(repo, 'Assets/Demigiant/DOTween/DOTween.dll', 'dll v2');
   assert.equal(rc(await mergePreflightAsync(opts)).status, 'pass');
   assert.equal(ranLines().length, 2, 'a plugin change must recompile');
 });

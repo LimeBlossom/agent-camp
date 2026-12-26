@@ -14,6 +14,8 @@ export interface JobResult {
   ok: boolean;
   /** One line: what finished and why it failed, if it did. */
   summary: string;
+  /** Where the run left files that are not in its checkout. Its own field, so the summary's cut cannot drop it. */
+  handover?: string;
   /** The tail of the job's output on a failure, verbatim. */
   failures?: string;
   logPath: string | null;
@@ -51,7 +53,7 @@ export function appendJobResult(prior: unknown, entry: JobResult): JobResult[] |
 export function jobResultLines(results: unknown): string[] {
   const list = Array.isArray(results) ? results.filter(isJobResult).slice(-START_JOB_RESULTS_SHOWN) : [];
   return list.flatMap((r) => {
-    const head = `- ${r.kind} ${r.id} ${r.ok ? 'passed' : 'FAILED'}: ${r.summary} (result ${r.resultPath}${r.logPath ? `, log ${r.logPath}` : ''})`;
+    const head = `- ${r.kind} ${r.id} ${r.ok ? 'passed' : 'FAILED'}: ${r.summary} (result ${r.resultPath}${r.logPath ? `, log ${r.logPath}` : ''})${r.handover ? ` ${r.handover}` : ''}`;
     return r.failures ? [head, '```', r.failures, '```'] : [head];
   });
 }

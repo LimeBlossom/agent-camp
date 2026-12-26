@@ -11,17 +11,17 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { execFileSync } = require('node:child_process');
+const { execFileSync, spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { logRows: liveRows } = require('../test-support/hive-log.cjs');
 
 const { HiveManager } = loadTs('src/main/hive.ts');
 const { askLime } = loadTs('src/main/campTools.ts');
-const { handleHarnessFfMerge } = loadTs('src/main/harnessFfMerge.ts');
+const { handleHarnessFfMerge, cardReviewPassedAtTip } = loadTs('src/main/harnessFfMerge.ts');
 const { compareRebase } = loadTs('src/main/cleanRebase.ts');
-const { git: approvedGit, GENERATED_PATHSPEC } = loadTs('src/main/approvedMerge.ts');
-const { hasValidVisualPass } = loadTs('src/main/visualVerdict.ts');
+const { git: approvedGit, setApprovedGit, GENERATED_PATHSPEC } = loadTs('src/main/approvedMerge.ts');
+const { hasValidVisualPass, verdictPatch } = loadTs('src/main/visualVerdict.ts');
 
 const TARGET = 'master';
 const BRANCH = 'wally/carry';
@@ -84,7 +84,8 @@ function setupFloor(t, repo, cardExtra = {}, verdictExtra = {}) {
   const agents = {
     boss: { id: 'boss', name: 'Boss', role: 'orchestrator (boss)', isGod: true },
     snivy: { id: 'snivy', name: 'Snivy', role: 'Visual Taste Expert, Image Verification' },
-    wally: { id: 'wally', name: 'Wally', role: 'Software Developer' }
+    wally: { id: 'wally', name: 'Wally', role: 'Software Developer' },
+    rowlet: { id: 'rowlet', name: 'Rowlet', role: 'Code Reviewer' }
   };
   for (const id of Object.keys(agents)) {
     fs.mkdirSync(path.join(hiveDir, 'agents', id, 'inbox'), { recursive: true });
@@ -153,14 +154,13 @@ test('a rebase with the same ordered patches carries the PASS to the new head an
   assertCarried(f, repo.headA, headB);
 });
 
-test('an added, dropped, changed or reordered patch leaves the PASS stale', (t) => {
+test('an added, dropped or changed patch leaves the PASS stale', (t) => {
   const [torch, sprite, code] = BRANCH_STEPS;
   const cases = {
     added: [...BRANCH_STEPS, ['Assets/Scripts/Extra.cs', 'class Extra {}\n']],
     dropped: [torch, sprite],
     'changed text': [[TORCH, 'prefab-v2\n'], sprite, code],
     'changed binary': [torch, [SPRITE, SPRITE_V2], code],
-    reordered: [sprite, torch, code]
   };
   for (const [name, steps] of Object.entries(cases)) {
     const repo = makeRepo(t);
@@ -204,7 +204,19 @@ test('a new base that changed art, scene, shader or UI files the branch does not
 test('a new base that changed a file the branch also changes leaves the PASS stale and names the file', (t) => {
   const repo = makeRepo(t);
   const headB = repo.rebaseOnto(SCRIPT, script({ 37: 'float flicker = 2;' }));
-  assert.equal(compareRebase(repo.dir, repo.headA, headB, TARGET, approvedGit).kind, 'same-patches', 'the edits are far enough apart to keep the patch');
+  assert.equal(compareRebase(repo.dir, repo.headA, headB, TARGET, approvedGit).kind, 'clean-rebase');
+  const f = setupFloor(t, repo);
+  routeHold(f, repo, headB);
+  assertStale(f, /the new base changed files this branch changes: Assets\/Scripts\/Flame\.cs$/);
+});
+
+// The target takes a judged commit before the branch is rebased: the rebase drops it, so base..tip no longer names its file.
+test('a judged commit cherry-picked to the target and edited there leaves the PASS stale and names the file', (t) => {
+  const repo = makeRepo(t);
+  git(repo.dir, 'checkout', TARGET);
+  git(repo.dir, 'cherry-pick', repo.headA);
+  const headB = repo.rebaseOnto(SCRIPT, script({ 2: 'float glow = 1;', 37: 'float flicker = 2;' }));
+  assert.equal(compareRebase(repo.dir, repo.headA, headB, TARGET, approvedGit).kind, 'clean-rebase');
   const f = setupFloor(t, repo);
   routeHold(f, repo, headB);
   assertStale(f, /the new base changed files this branch changes: Assets\/Scripts\/Flame\.cs$/);
@@ -344,12 +356,12 @@ test('compareRebase tells a reorder from a changed patch, and a scope leaves gen
   const repo = makeRepo(t);
   const [torch, sprite, code] = BRANCH_STEPS;
   const kind = (tip, scope) => compareRebase(repo.dir, repo.headA, tip, TARGET, approvedGit, scope).kind;
-  assert.equal(kind(repo.rebaseOnto(AI_SCRIPT, 'class Ai { int x; }\n')), 'same-patches');
+  assert.equal(kind(repo.rebaseOnto(AI_SCRIPT, 'class Ai { int x; }\n')), 'clean-rebase');
   assert.equal(kind(repo.rewrite([sprite, torch, code])), 'clean-rebase');
   assert.equal(kind(repo.rewrite([[TORCH, 'prefab-v2\n'], sprite, code])), 'different');
   const withDll = repo.rewrite([...BRANCH_STEPS, ['Plugins/Built.dll', SPRITE_V1]]);
   assert.equal(kind(withDll), 'different');
-  assert.equal(kind(withDll, { pathspec: GENERATED_PATHSPEC }), 'same-patches');
+  assert.equal(kind(withDll, { pathspec: GENERATED_PATHSPEC }), 'clean-rebase');
 });
 
 test('a PASS on a branch of only undrawn files survives a rebase and one more, and a drawn commit after it voids it', (t) => {
@@ -364,4 +376,168 @@ test('a PASS on a branch of only undrawn files survives a rebase and one more, a
   assert.equal(compareRebase(repo.dir, TARGET, TARGET, TARGET, approvedGit).kind, 'unreadable');
   const drawn = repo.commit(SCRIPT, script({ 2: 'float glow = 2;' }));
   assert.match(at(drawn).reason, /the patches past master are not the ones Snivy judged/);
+});
+
+test('a reorder that leaves every drawn file as judged carries the PASS', (t) => {
+  const [torch, sprite, code] = BRANCH_STEPS;
+  const repo = makeRepo(t);
+  repo.rebaseOnto(AI_SCRIPT, 'class Ai { int x; }\n');
+  const headB = repo.rewrite([sprite, torch, code]);
+  const f = setupFloor(t, repo);
+  routeHold(f, repo, headB);
+  assertCarried(f, repo.headA, headB);
+});
+
+// A branch holding a merge commit whose first-parent diff is over the git buffer: here 4 kB stands for the real 64 MB.
+const BUFFER = 4000;
+const BIG = 'Assets/Art/Atlas.asset';
+const bigText = 'x\n'.repeat(BUFFER);
+
+const smallGit = (cwd, args, input) => {
+  const r = spawnSync('git', ['-C', cwd, ...args], { encoding: 'utf8', input, maxBuffer: BUFFER });
+  return { status: r.status ?? 1, stdout: r.stdout ?? '', stderr: r.stderr || r.error?.message || '' };
+};
+
+function useSmallGit(t) {
+  t.after(setApprovedGit(smallGit));
+}
+
+/** The branch merges a target that gained a big file; `moveTarget` then moves the target and replays the branch as the gate does. */
+function bigMergeRepo(t) {
+  const repo = makeRepo(t);
+  git(repo.dir, 'checkout', TARGET);
+  repo.commit(BIG, bigText);
+  git(repo.dir, 'checkout', BRANCH);
+  git(repo.dir, 'merge', '--no-ff', '--no-edit', TARGET);
+  const judged = git(repo.dir, 'rev-parse', 'HEAD');
+  const moveTarget = (file, content) => {
+    git(repo.dir, 'checkout', TARGET);
+    repo.commit(file, content);
+    git(repo.dir, 'checkout', BRANCH);
+    git(repo.dir, 'rebase', '--rebase-merges', TARGET);
+    return git(repo.dir, 'rev-parse', 'HEAD');
+  };
+  return { ...repo, judged, moveTarget };
+}
+
+test('a clean replay of a branch with a merge commit over the buffer carries the PASS', (t) => {
+  const repo = bigMergeRepo(t);
+  const headB = repo.moveTarget(AI_SCRIPT, 'class Ai { int x; }\n');
+  const f = setupFloor(t, repo, {}, { head: repo.judged });
+  useSmallGit(t);
+  routeHold(f, repo, headB);
+  assertCarried(f, repo.judged, headB);
+});
+
+test('a clean replay over a base that changed a shared file is refused, names it, and owes one look at the gate head', (t) => {
+  const repo = bigMergeRepo(t);
+  const headB = repo.moveTarget(SCRIPT, script({ 30: 'float far = 3;' }));
+  const f = setupFloor(t, repo, {}, { head: repo.judged });
+  useSmallGit(t);
+  routeHold(f, repo, headB);
+  assertStale(f, new RegExp(`new base changed files this branch changes: ${SCRIPT}`));
+  assert.deepEqual(f.card().gateLookOwed, { judged: repo.judged, head: headB });
+});
+
+test('a hand edit after the replay is refused and names the drawn file, however big the merge commit', (t) => {
+  const repo = bigMergeRepo(t);
+  repo.moveTarget(AI_SCRIPT, 'class Ai { int x; }\n');
+  const headB = repo.commit(SCRIPT, script({ 2: 'float glow = 2;' }));
+  const f = setupFloor(t, repo, {}, { head: repo.judged });
+  useSmallGit(t);
+  routeHold(f, repo, headB);
+  assertStale(f, new RegExp(`not the ones Snivy judged: ${SCRIPT}`));
+  assert.equal(f.card().gateLookOwed, undefined, 'a worker edit earns no free look');
+});
+
+test('a conflict resolved during the replay does not carry, and the reason says the patch text is over the buffer', (t) => {
+  const repo = bigMergeRepo(t);
+  git(repo.dir, 'checkout', TARGET);
+  repo.commit(SCRIPT, script({ 2: 'float glow = 9;' }));
+  git(repo.dir, 'checkout', BRANCH);
+  assert.throws(() => git(repo.dir, 'rebase', '--rebase-merges', TARGET));
+  fs.writeFileSync(path.join(repo.dir, SCRIPT), script({ 2: 'float glow = 5;' }));
+  git(repo.dir, 'add', SCRIPT);
+  git(repo.dir, '-c', 'core.editor=true', 'rebase', '--continue');
+  const headB = git(repo.dir, 'rev-parse', 'HEAD');
+  const f = setupFloor(t, repo, {}, { head: repo.judged });
+  useSmallGit(t);
+  routeHold(f, repo, headB);
+  assertStale(f, /cannot be read: git show wrote more than the buffer holds/);
+});
+
+test('a reviewer accept holds across a clean replay with a merge commit over the buffer, and not across a hand edit', (t) => {
+  const repo = bigMergeRepo(t);
+  const headB = repo.moveTarget(AI_SCRIPT, 'class Ai { int x; }\n');
+  const card = { id: 'carry', project: 'GravityTactics', branch: BRANCH, reviewPassed: { repo: repo.dir, worktree: repo.dir, branch: BRANCH, target: TARGET, head: repo.judged, step: 1 } };
+  const passed = () => cardReviewPassedAtTip(card, { repos: { GT: repo.dir }, bases: { GT: TARGET }, git: smallGit });
+  assert.notEqual(headB, repo.judged);
+  assert.equal(passed(), true);
+  repo.commit(SCRIPT, script({ 2: 'float glow = 2;' }));
+  assert.equal(passed(), false);
+});
+
+const sendBack = (f, sender) => f.hive.applyRework(sender, f.hive.normalize({
+  to: 'wally', act: 'inform', subject: 'Send-back', body: 'One test cannot fail', rework: 'carry', escalate: false
+}, sender));
+
+const SENDERS = {
+  reviewer: (f) => sendBack(f, 'rowlet'),
+  'merge review': (f) => f.hive.applyRework('harness', { id: 'merge-review', from: 'harness', to: 'wally', act: 'request', subject: 'Rework carry: blocking merge review findings', body: 'One test cannot fail', rework: 'carry', escalate: false, timestamp: '2026-12-25T16:00:00Z' })
+};
+
+for (const [name, send] of Object.entries(SENDERS)) {
+  test(`a ${name} send-back keeps the PASS: a test-only fix carries it, a drawn fix is refused by name`, (t) => {
+    for (const drawn of [false, true]) {
+      const repo = makeRepo(t);
+      const f = setupFloor(t, repo);
+      const sent = send(f);
+      assert.equal(sent.ok, true, JSON.stringify(sent));
+      assert.equal(f.card().visualVerdict?.head, repo.headA, 'the PASS stays on the card');
+      const headB = repo.commit(drawn ? SCRIPT : 'test/flame.test.cjs', drawn ? script({ 2: 'float glow = 2;' }) : 'check\n');
+      routeHold(f, repo, headB);
+      if (drawn) assertStale(f, new RegExp(`not the ones Snivy judged: ${SCRIPT}`));
+      else assertCarried(f, repo.headA, headB);
+    }
+  });
+}
+
+test('a carried PASS and a newly recorded verdict both end an owed look', (t) => {
+  const repo = bigMergeRepo(t);
+  const headB = repo.moveTarget(AI_SCRIPT, 'class Ai { int x; }\n');
+  const owed = { judged: repo.judged, head: headB };
+  const f = setupFloor(t, repo, { gateLookOwed: owed }, { head: repo.judged });
+  useSmallGit(t);
+  routeHold(f, repo, headB);
+  assert.equal(f.card().visualVerdict.head, headB);
+  assert.equal(f.card().gateLookOwed, undefined, 'the carried PASS');
+  const patch = verdictPatch([{ ...f.card(), gateLookOwed: owed }], 'carry', { ...f.card().visualVerdict, verdict: 'FAIL' });
+  assert.ok('gateLookOwed' in patch && patch.gateLookOwed === undefined, 'a new verdict');
+});
+
+test('a send-back held at the cap keeps the PASS too', (t) => {
+  const repo = makeRepo(t);
+  const f = setupFloor(t, repo, { sendBacks: 50 });
+  sendBack(f, 'rowlet');
+  assert.ok(f.card().bossTriage, 'the card is held for the Boss');
+  assert.equal(f.card().visualVerdict?.head, repo.headA);
+});
+
+test('a Boss rework and a send-back from Snivy clear the PASS at once', (t) => {
+  for (const [sender, cause, sendBacks] of [['boss', 'boss-rework', 0], ['snivy', 'reviewer-send-back', 0], ['snivy', 'reviewer-send-back', 50]]) {
+    const repo = makeRepo(t);
+    const f = setupFloor(t, repo, { sendBacks });
+    sendBack(f, sender);
+    assert.equal(f.card().visualVerdict, undefined, `${sender} at ${sendBacks}`);
+    assert.equal(f.logRows('visual-verdict-voided')[0]?.cause, cause);
+  }
+});
+
+test('an unreadable comparison says whether git timed out or how it exited', (t) => {
+  const repo = makeRepo(t);
+  const headB = repo.rebaseOnto(AI_SCRIPT, 'class Ai { int x; }\n');
+  for (const [stderr, status, said] of [['spawnSync git ETIMEDOUT', 1, /git rev-list timed out/], ['fatal: bad object', 128, /git rev-list exited 128: fatal: bad object/]]) {
+    const failing = (cwd, args, input) => (['merge-tree', 'rev-list'].includes(args[0]) ? { status, stdout: '', stderr } : approvedGit(cwd, args, input));
+    assert.match(compareRebase(repo.dir, repo.headA, headB, TARGET, failing).reason, said);
+  }
 });

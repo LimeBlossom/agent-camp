@@ -1,13 +1,18 @@
 // HiveManager: card 5370, an approved merge that failed for an infrastructure cause keeps Lime's approval
 // (approveAction.infraHold) and the scan retries it without asking again, up to the cap in mergeInfraHold.ts.
-import { type ApproveAction, type SettledAttempt, bossExceptionNote, classifyAskAnswer, patchIds, resolveBranchTip } from './approvedMerge';
+import { type ApproveAction, type SettledAttempt, bossExceptionNote, classifyAskAnswer, holdsApproved, resolveBranchTip } from './approvedMerge';
 import { type InfraCause, type InfraHold, type InfraHoldKind, CAP_ATTEMPTS, REVIEW_RERUN_ATTEMPTS, backoffMs, capReached, classifyInfra, errnoCause, recordHold } from './mergeInfraHold';
 import { resolveHeldDoneCard } from './doneCard';
+import { isBacklogged } from '../shared/backlog';
+import { bossHeldSinceApproval, liveMergeApproval } from '../shared/liveApproval';
 import { cardOwner } from '../shared/settleHandoff';
+import { bossAskedOptions } from './hiveDocs';
+import { coversSentBack } from './sentBackWork';
 import { planTaskMessage } from './taskPatch';
 import type { HiveMessage, HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
 import { acceptCheckSettled } from './acceptLanded';
+import { gateResolutionsOf } from './gateResolution';
 import { mergesOf, owedFindingsOf } from './reviewVerdicts';
 import { verdictsLanded } from './verdictsReady';
 
@@ -18,8 +23,24 @@ const DECLINE = /^[\s`'"*_]*(?:no|nope|nah|not|wait|hold|reject(?:ed)?|don'?t|do
 /** A later ask about this merge: only a decline of one of these drops the hold; a "no" to an unrelated ask does not. */
 const MERGE_ASK = /\b(?:merg(?:e|es|ed|ing)|approv(?:e|es|ed|al|ing))\b/i;
 
+/** One approved merge at one head (hive.approvedMergeTries). */
+export const approvedMergeKey = (id: string, action: ApproveAction): string => `${id}@${action.head}`;
+
 function ledgerCard(hive: HiveManager, id: string): HiveTask | undefined {
   return ((hive.readLedger() ?? []) as unknown[]).find((t) => (t as HiveTask | null)?.id === id) as HiveTask | undefined;
+}
+
+/** Whether the Boss holds the card right now, read from the ledger: a hold can arrive while a merge is in hand. */
+export const bossHoldsNow = (hive: HiveManager, id: string): boolean => bossHeldSinceApproval(ledgerCard(hive, id));
+
+/** Nothing lands for a Boss-held card. The merge leaves its attempt and its infra hold (whose cap would otherwise drop
+ *  the approval while the Boss decides), so resumeApprovedMerges lands it once the hold is lifted. */
+export function leaveBossHeld(hive: HiveManager, id: string, action: ApproveAction): { assignee: null; boss: false } {
+  const current = ledgerCard(hive, id)?.approveAction;
+  if (current?.infraHold) hive.patchTask(id, { approveAction: { ...current, infraHold: undefined } } as Partial<Omit<HiveTask, 'id'>>);
+  hive.approvedMergeTries.delete(approvedMergeKey(id, action));
+  hive.appendLog({ kind: 'approved-merge-boss-held', id, branch: action.branch, head: action.head });
+  return { assignee: null, boss: false };
 }
 
 /** The infra cause of a settled exception: its tagged source (an errno overrides it), or a bare host errno. */
@@ -78,12 +99,13 @@ export function capInfraHold(this: HiveManager, card: HiveTask, action: ApproveA
 
 /** Ends a hold without merging: the card note says why; `keepAction` leaves the ask open for Lime's newer answer. */
 function dropHold(hive: HiveManager, card: HiveTask, action: ApproveAction, why: string, note: string, keepAction: boolean): void {
-  hive.appendLog({ kind: 'merge-infra-hold-dropped', id: card.id, why, cause: action.infraHold?.cause });
+  hive.appendLog(action.infraHold ? { kind: 'merge-infra-hold-dropped', id: card.id, why, cause: action.infraHold.cause } : { kind: 'approved-merge-dropped', id: card.id, why });
   hive.patchTask(card.id, { ...notePatch(hive, card.id, note), approveAction: keepAction ? { ...action, infraHold: undefined } : undefined } as Partial<Omit<HiveTask, 'id'>>);
 }
 
 /** Before a retry: Lime's approval must still stand for the head about to land. Returns what to merge with, or null
- *  when the hold was dropped (a newer ask, a decline, or new commits the approval does not cover). */
+ *  when the hold was dropped (a newer ask, a decline, or new commits the approval does not cover). A merge with no infra
+ *  hold whose branch has new commits is returned as it is: the attempt refuses the moved head as it does without a restart. */
 export function infraRetryGate(this: HiveManager, card: HiveTask, action: ApproveAction): { action: ApproveAction; answer: string } | null {
   const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
   const own = qa.filter((e) => e?.q === action.q).pop();
@@ -94,15 +116,16 @@ export function infraRetryGate(this: HiveManager, card: HiveTask, action: Approv
   const answeredAt = Date.parse(String(own.answeredAt ?? ''));
   const declined = qa.find((e) => e !== own && typeof e?.a === 'string' && MERGE_ASK.test(String(e.q ?? '')) && DECLINE.test(e.a) && Date.parse(String(e.answeredAt ?? e.askedAt ?? '')) > (Number.isFinite(answeredAt) ? answeredAt : 0));
   if (declined) {
-    dropHold(this, card, action, 'declined', `Infra-held merge dropped: Lime declined since approving ("${String(declined.a).slice(0, 80)}"), so the harness will not retry it.`, false);
+    dropHold(this, card, action, 'declined', `${action.infraHold ? 'Infra-held' : 'Approved'} merge dropped: Lime declined since approving ("${String(declined.a).slice(0, 80)}"), so the harness will not retry it.`, false);
     return null;
   }
+  // A Boss hold keeps the approval and the hold both; lifting it lets the next pass land the merge.
+  if (bossHeldSinceApproval(card)) return null;
   const tip = resolveBranchTip(action.worktree, action.branch);
   if (tip && !tip.toLowerCase().startsWith(action.head.toLowerCase())) {
     const approved = (card.limeApproval as { patchIds?: unknown } | undefined)?.patchIds;
-    const want = Array.isArray(approved) && approved.length ? approved.map(String).sort() : patchIds(action.repo, `${action.target}..${action.head}`);
-    const now = patchIds(action.repo, `${action.target}..${tip}`);
-    if (!want || !now || !want.length || now.join() !== [...want].sort().join()) {
+    if (!holdsApproved(action.repo, action.target, { head: action.head, ids: Array.isArray(approved) ? approved.map(String) : [] }, tip, gateResolutionsOf(card))) {
+      if (!action.infraHold) return { action, answer: own.a };
       const note = `Infra-held merge dropped: ${action.branch} head moved to ${tip.slice(0, 8)} with new commits since Lime approved ${action.head.slice(0, 8)}, so the approval does not cover it. Ask Lime again on the new head.`;
       dropHold(this, card, action, 'head-moved', note, false);
       this.mailBossAnswer(card, action.q ?? '', own.a, note, false, true);
@@ -128,6 +151,7 @@ export async function retryInfraHolds(this: HiveManager, now: number = Date.now(
     try {
       // A cherry-picked run of this card is still in flight: it can go green and merge, so the cap waits for it to settle.
       if (this.approvedRuns.get(action.repo)?.cardId === t.id) continue;
+      if (bossHeldSinceApproval(t)) { leaveBossHeld(this, t.id, action); continue; }
       if (capReached(h, now)) {
         const own = (t.humanQA ?? []).filter((e) => e?.q === action.q).pop();
         this.capInfraHold(t, action, typeof own?.a === 'string' ? own.a : '', h);
@@ -170,6 +194,42 @@ function retryAcceptClose(this: HiveManager, t: HiveTask): void {
     else this.closeAfterMerge('harness', card);
   } catch (e) {
     this.appendLog({ kind: 'accept-check-retry-failed', id: t.id, reason: e instanceof Error ? e.message : String(e) });
+  }
+}
+
+/** Card 658: lands every merge Lime approved that nothing in this process is landing. What the merge waited on lived in
+ *  memory (reviewWaits, unrunnableReviews, approvedRuns), so after a restart the card is the only record of it. Runs at
+ *  startup and on the credits job timer: a card behind a busy repo is taken by a later pass. */
+export function resumeApprovedMerges(this: HiveManager): void {
+  const godId = this.registry().godId ?? 'god';
+  for (const { id } of [...this.reviewLedger()]) {
+    // Read per card: the merge before this one wrote the ledger.
+    const t = ledgerCard(this, id);
+    const action = t?.approveAction;
+    if (!t || !action || action.infraHold) continue;
+    try {
+      const answer = liveMergeApproval(t);
+      if (answer === undefined || isBacklogged(t) || t.reviewOf || t.verifying) continue;
+      if (this.approvedMergeTries.has(approvedMergeKey(id, action)) || this.approvedRuns.has(action.repo)) continue;
+      if (this.reviewWaits.has(id) || this.unrunnableReviews.has(id)) continue;
+      // Waiting on Lime's keep or cut, or on the Boss's writingLoadAccept.
+      if (t.playerTextHold || t.writingLoadHold) continue;
+      // A replayed done, or a done waiting on its merge review, lands this card itself.
+      if (this.replayedReviewDones.has(id) || t.review?.stage === 'merge-review') continue;
+      // The accept of an open review lands it (limeApprovalCovers); an accept newer than the ask has its own replay.
+      if (this.reviewFlowOn() && !t.reviewPassed && this.openReviewCardsOf(id).length) continue;
+      const tip = resolveBranchTip(action.worktree, action.branch);
+      if (tip && !tip.startsWith(action.head.toLowerCase()) && t.reviewPassed?.head === tip && t.review?.by) continue;
+      // The Boss dispatches a pick between options, and a head sent back since is the worker's.
+      if (bossAskedOptions(t, action.q ?? '', godId) || coversSentBack(this, t, action.head, action.worktree)) continue;
+      const gated = this.infraRetryGate(t, action);
+      if (!gated) continue;
+      this.appendLog({ kind: 'approved-merge-resumed', id, branch: gated.action.branch, head: gated.action.head });
+      this.mergeApprovedCard(t, gated.action, gated.answer);
+    } catch (e) {
+      this.approvedMergeTries.add(approvedMergeKey(id, action));
+      this.appendLog({ kind: 'approved-merge-exception', id, branch: action.branch, target: action.target, reason: `resuming the approved merge threw: ${e instanceof Error ? e.message : String(e)}` });
+    }
   }
 }
 

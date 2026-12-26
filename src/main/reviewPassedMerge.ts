@@ -64,7 +64,7 @@ export function attemptReviewPassedMerge(rp: ReviewPassed, doneText: string, ste
   if (!reviewed || !reviewed.length) return fallback(`could not read the reviewed commits at ${rp.head.slice(0, 8)}`);
   const action: ApproveAction = { type: 'merge', repo: rp.repo, worktree: rp.worktree, branch: rp.branch, target: rp.target, head: rp.head };
   const attempt = attemptApprovedMerge(action, reviewed, undefined, resolutions);
-  if (attempt.kind === 'review-wait' || attempt.kind === 'review-blocked' || attempt.kind === 'review-unrunnable') return fallback('the merge review holds this head'); // no lookup is passed here, so unreachable
+  if (attempt.kind === 'review-wait' || attempt.kind === 'review-blocked' || attempt.kind === 'review-unrunnable' || attempt.kind === 'writing-hold') return fallback('the merge review holds this head'); // no lookup is passed here, so unreachable
   if (attempt.kind === 'tests-pending') return { kind: 'tests-pending', done: attempt.done.then((a) => settleReviewPassed(a, rp)) };
   return settleReviewPassed(attempt, rp);
 }

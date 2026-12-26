@@ -17,7 +17,7 @@ import type { CodexSandboxLevel } from '../shared/codexSandbox';
 import type { Difficulty } from '../shared/difficulty';
 import type { EffortLevel } from '../shared/effort';
 import type { FfMergeEval } from './mergeEvalHost';
-import type { GateRebase, GateResolution } from './gateResolution';
+import type { GateLook, GateRebase, GateResolution } from './gateResolution';
 import type { JobResult } from '../shared/jobResults';
 import type { KindLayer } from './contextPack';
 import type { PriorAssignee } from './cardClone';
@@ -26,6 +26,7 @@ import type { PassedReviewCloseout } from './stalePassedReview';
 import type { ReworkEscalate } from '../shared/reworkEscalate';
 import { type TaskPriority, priorityLevel } from '../shared/taskPriority';
 import { ONE_TIER_UP_CLAIM, type Tier } from '../shared/modelTiers';
+import type { TypecheckNoVerdict } from './typecheckOutcome';
 import type { VaultPass } from '../shared/vaultPass';
 import type { VisualBlindHeard, VisualVerdict } from './visualVerdict';
 import type { WorkKind } from '../shared/workKind';
@@ -274,6 +275,8 @@ export interface HiveTask {
   jobResults?: JobResult[];
   /** A worker's park on its own card (task-patch waitingOn restart, card or date; shared/waitingOn.ts). */
   workerWait?: WorkerWait;
+  /** Harness-owned: the accepted merge waits for uncommitted edits in the main tree to go (mergeWait.ts, card 734). */
+  mergeWait?: import('./mergeWait').MergeWait;
   /** Harness-owned: the keeper stage of a closed card that merged work (vaultPass.ts). */
   vaultPass?: VaultPass;
   /** Harness-owned: Snivy's visual PASS/FAIL tied to branch head and judged image SHA-256 (visualVerdict.ts). */
@@ -341,6 +344,9 @@ export interface HiveTask {
   gateResolutions?: GateResolution[];
   /** Worker heads the merge gate rebased by moving the worker's branch, oldest first. Harness-written, never an input. */
   gateRebases?: GateRebase[];
+  /** A PASS judged at `judged` was voided at `head` only for what the new base changed: one look capture there is free when the
+   *  merge gate made that head (unityCaptureLimit.ts). Harness-written, never an input. */
+  gateLookOwed?: GateLook;
   /** Card 3961: a merge ask held off ASK ME until its head has a merge review with no unresolved blocking finding. */
   heldAsk?: { entry: HumanQA; action: ApproveAction; since: string; blockedHead?: string; failedHead?: string; sentBackMark?: string };
   /** Card 827: the done held at the merge gate while Lime rules on wording the card did not ask for (keep or cut). */
@@ -398,7 +404,7 @@ export interface HiveTask {
   /** Boss resolution for a dead/archived holder's dirty worktree on this card. */
   dirtyWorktreeResolution?: 'keep' | 'discard' | null;
   /** Set when a prior holder's uncommitted work refused this card's start (hive.workerContextFor): a typed wait (shared/waitingOn.ts) until the holder's worktree is clean, its branch head moves or the Boss records a resolution. */
-  dirtyWorktreeWait?: { holder: string; path: string; branch: string; head?: string; count: number; deadHolder: boolean; since: string; hash?: string; parkFailed?: boolean };
+  dirtyWorktreeWait?: { holder: string; path: string; branch: string; head?: string; count: number; deadHolder: boolean; since: string; hash?: string; parkFailed?: boolean; own?: boolean };
   /** Holder worktrees the Boss answered keep for, as they were then (cardPark.applyAnswer). */
   dirtyWorktreeKept?: Array<{ path: string; head: string; hash: string }>;
   /** Set when a live agent's worktree holds this card's branch and refused its start: a typed wait until that agent is gone, at rest off this card, or off the branch (liftBranchHeldWaits). */
@@ -669,6 +675,13 @@ export const HIVE_COMMIT_SUMMARY_LINES = 30;
 // `gc.autoDetach=false`: see git() below.
 /** Claude tools the Boss never has (card 2448); `--disallowed-tools` reaches its subagents too. */
 export const BOSS_WEB_TOOLS = ['WebFetch', 'WebSearch'];
+/** Claude in Chrome tools left out of the Boss's tool list to save context. Not the guard: bossWebDecision (netAllow.ts)
+ *  refuses the whole server except tabs_context_mcp and tabs_close_mcp, so a tool missing here is still denied. */
+export const BOSS_HIDDEN_CHROME_TOOLS = [
+  'browser_batch', 'computer', 'file_upload', 'find', 'form_input', 'get_page_text', 'gif_creator', 'javascript_tool', 'navigate',
+  'read_console_messages', 'read_network_requests', 'read_page', 'resize_window', 'shortcuts_execute', 'shortcuts_list',
+  'switch_browser', 'tabs_create_mcp', 'update_plan', 'upload_image'
+].map((t) => `mcp__claude-in-chrome__${t}`);
 export const HIVE_GIT_CONFIG = ['-c', 'commit.gpgsign=false', '-c', 'gc.autoDetach=false', '-c', 'user.name=Hive', '-c', 'user.email=hive@local'];
 
 /** One commit message for a burst: the change itself when there was one, else a count
@@ -882,16 +895,19 @@ export function suiteDeclineDetail(head: string, failing: readonly string[]): st
 
 /** A done refused during a base check: where it waits (renamed to archived) and where it goes back (full). */
 export type HeldDone = { from: string; full: string; archived: string };
+/** One typecheck run that gave no verdict, as kept on the hold. */
+export type TypecheckRunNote = Omit<TypecheckNoVerdict, 'outcome' | 'detail'>;
 /** A done held for a missing piece: the piece the harness waits for, and for a typecheck hold the worktree head it last checked.
  *  todoSendBacks: the card is in todo for a reason other than a send-back (a job result, a park), and had this many sendBackHistory
- *  entries then; the hold stands in todo until that count grows. */
-export type PieceHeldDone = HeldDone & { piece: HeldPiece; head?: string; heldAt?: string; bossAskedAt?: string; unverifiedLogged?: boolean; reason?: string; mailKey?: string; readPending?: boolean; todoSendBacks?: number; sendBacks?: number; readSince?: number; readFor?: string; receiptId?: string; known?: { check: string; head: string; reason: string } };
+ *  entries then; the hold stands in todo until that count grows.
+ *  typecheckRun: the check was killed or never started; typecheckRuns are those runs on `head`, nextAt is when the next may start. */
+export type PieceHeldDone = HeldDone & { piece: HeldPiece; head?: string; heldAt?: string; bossAskedAt?: string; unverifiedLogged?: boolean; reason?: string; mailKey?: string; readPending?: boolean; todoSendBacks?: number; sendBacks?: number; readSince?: number; readFor?: string; receiptId?: string; known?: { check: string; head: string; reason: string }; typecheckRuns?: TypecheckRunNote[]; nextAt?: string };
 /** A merge landed on a base branch: what the merge listeners are told. */
 export interface MergeNotice { repo: string; branch: string; target: string; head: string; before?: string }
 
 /** How a held done's missing piece reads in the card note the Boss sees (Boss note 12-07: tell the Boss of a held done). */
 
-export const PIECE_LABEL: Record<PieceHeldDone['piece'], string> = { tokens: 'typed tokens', testsReady: 'testsReady', typecheck: 'a commit that typechecks', symptomCheck: 'a symptom check' };
+export const PIECE_LABEL: Record<PieceHeldDone['piece'], string> = { tokens: 'typed tokens', testsReady: 'testsReady', typecheck: 'a commit that typechecks', typecheckRun: 'a typecheck run that finishes (the harness re-runs it)', symptomCheck: 'a symptom check' };
 export const PIECE_HOLD_NOTE = 'Your done is held, not lost: the harness replays it itself when this lands, so send only this and no done again.';
 /** A done kept for the Boss's review of its head (card 2182): the card id it was held on. */
 export type ReviewHeldDone = HeldDone & { cardId: string };

@@ -11,7 +11,7 @@ import { SYMPTOM_CHECK_HOW, isFixCard, reviewedHead, staleShaError, symptomCheck
 import type { HiveManager } from './hive';
 import { GitReadPending } from './asyncGitReads';
 import { handedOffWait } from '../shared/settleHandoff';
-import { git, patchIds } from './approvedMerge';
+import { git, ownContentMerges, patchIds } from './approvedMerge';
 import { isCleanRebaseOf } from './cleanRebase';
 import { resolveRepoKind, targetBranch } from './harnessFfMerge';
 import { refOnDisk } from './gitDirs';
@@ -86,22 +86,13 @@ function samePatchCarry(hive: HiveManager, card: HiveTask, repo: string, check: 
   // Generated files count here, unlike Lime's approval: the check ran on the built binaries, so a new dll is unchecked code.
   const was = patchIds(repo, `refs/heads/${target}..${from}`, true, true);
   const now = patchIds(repo, `refs/heads/${target}..${head}`, true, true);
-  const edited = [from, head].map((h) => mergeAddsCode(repo, `refs/heads/${target}..${h}`));
-  if (!was || !now || edited.includes(undefined)) return unreadable('git log or git patch-id failed');
+  const edited = [from, head].map((h) => ownContentMerges(repo, `refs/heads/${target}..${h}`, true));
+  if (!was || !now || edited.includes(null)) return unreadable('git log or git patch-id failed');
   if (!was.length || was.length !== now.length) return undefined;
-  if (was.join() === now.join()) return edited.includes(true) ? undefined : { from };
+  if (was.join() === now.join()) return edited.some((own) => own?.length) ? undefined : { from };
   // The same patches in another order are a reorder, not a rebase, though the final tree matches.
   if ([...was].sort().join() === [...now].sort().join()) return undefined;
   return isCleanRebaseOf(repo, from, head, `refs/heads/${target}`, git) ? { from } : undefined;
-}
-
-/** Patch ids skip merge commits, so a merge in range that differs from git's own merge of its parents (hand edits, a
- *  resolved conflict; an octopus, which git cannot redo) holds code no patch id shows. Undefined when unreadable. */
-function mergeAddsCode(repo: string, range: string): boolean | undefined {
-  const edits = git(repo, ['log', '--merges', '--remerge-diff', '-p', '--no-color', '--no-ext-diff', '--format=', range]);
-  const octopus = git(repo, ['log', '--min-parents=3', '--format=%H', range]);
-  if (edits.status !== 0 || octopus.status !== 0) return undefined;
-  return !!(edits.stdout.trim() || octopus.stdout.trim());
 }
 
 /** The record for a check now proven at head. Every head it was carried to stays covered: review may be at any of them. A
@@ -305,16 +296,23 @@ export function symptomPieceLanded(this: HiveManager, held: PieceHeldDone, card:
   return false;
 }
 
-/** Once per hold, the Boss is asked about a symptom hold that has aged or whose worker cannot reproduce the defect.
- *  Returns true when the held record changed. A card sent back (todo) drops the hold; one a job result or its worker's park moved to todo keeps it. */
-export function symptomHoldSweep(this: HiveManager, cardId: string, held: PieceHeldDone, card: HiveTask, now = Date.now()): 'drop' | boolean {
+/** A card sent back to todo drops a held done; one a job result or its worker's park moved to todo keeps it.
+ *  `true` says the held record changed. */
+export function heldTodoSweep(held: PieceHeldDone, card: HiveTask): 'drop' | boolean {
   let changed = false;
   // A worker's own park stores the card as todo, which is not a send-back either.
   if (inTodo(card) && card.workerWait && held.todoSendBacks === undefined) { held.todoSendBacks = sendBackCount(card); changed = true; }
   if (inTodo(card) && held.todoSendBacks !== sendBackCount(card)) return 'drop';
   // The mark covers one stay in todo: once the card leaves it, the next move back to todo is judged afresh.
   if (card.status !== 'todo' && held.todoSendBacks !== undefined) { delete held.todoSendBacks; changed = true; }
-  if (held.bossAskedAt) return changed;
+  return changed;
+}
+
+/** Once per hold, the Boss is asked about a symptom hold that has aged or whose worker cannot reproduce the defect.
+ *  Returns true when the held record changed. A card sent back (todo) drops the hold; one a job result or its worker's park moved to todo keeps it. */
+export function symptomHoldSweep(this: HiveManager, cardId: string, held: PieceHeldDone, card: HiveTask, now = Date.now()): 'drop' | boolean {
+  const changed = heldTodoSweep(held, card);
+  if (changed === 'drop' || held.bossAskedAt) return changed;
   const cannot = card.cannotReproduce?.reason;
   const aged = held.heldAt ? now - Date.parse(held.heldAt) >= SYMPTOM_HOLD_ASK_MS : false;
   if (!cannot && !aged) return changed;

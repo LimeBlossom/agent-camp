@@ -4,6 +4,8 @@
  *  startup and after every router pass, so a wait that stops being valid (reviewer gone, review card closed, ask lost
  *  or answered, persisted legacy wait) is rerouted within one pass. */
 import { hasOpenAsk } from '../shared/openAsk';
+import { classifyAskAnswer } from '../shared/askAnswerClass';
+import { liveMergeApproval } from '../shared/liveApproval';
 import { ROUTE_PENDING } from '../shared/reviewWait';
 import { isBacklogged } from '../shared/backlog';
 import { isReviewerRole } from '../shared/reviewReport';
@@ -30,6 +32,8 @@ const POOL_CAUSES = new Set<string>(['tests-ready']);
 /** A lost Lime ask is asked again once; a second loss sends the card to its worker. */
 const LIME_ASK_LIMIT = 2;
 const ASK_REASON = 'Why it needs you:';
+/** What the router's ask promises Lime a yes does; acceptMergesByAsk reads it back, so the promise and the merge stay one rule. */
+const ACCEPT_MERGES = '(an accept merges through the gate)';
 /** Asks written before card 663 start with the card id and this tag; they are still withdrawn. */
 const LEGACY_ASK_TAG = 'review wait:';
 /** A parked done (done-auto-block) or a tests handoff marks the card while its done still routes (merge evaluation,
@@ -164,7 +168,7 @@ function toLime(hive: HiveManager, card: HiveTask, reason: string, head?: string
   }
   const title = typeof card.title === 'string' && card.title.trim() ? card.title.trim() : card.id;
   const cost = costLine(card.tokens);
-  const q = `**${title}: send it to a reviewer?**\n\n${ASK_REASON} ${reason}.${cost ? `\n\n${cost}` : ''}\n\nYes sends it to a reviewer (an accept merges through the gate). No: send it back to ${who || 'the Boss'}.\n\n${costMarker(card.tokens)}`;
+  const q = `**${title}: send it to a reviewer?**\n\n${ASK_REASON} ${reason}.${cost ? `\n\n${cost}` : ''}\n\nYes sends it to a reviewer ${ACCEPT_MERGES}. No: send it back to ${who || 'the Boss'}.\n\n${costMarker(card.tokens)}`;
   const p = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: hive.reviewLedger(), now, body: { id: card.id, humanQAAppend: { q, answers: ['Yes', 'No'] } } });
   if (!p.ok || p.kind !== 'patch') {
     // Never rebuild the whole humanQA from this snapshot: it could overwrite a Boss ask appended since. The card goes back to its worker.
@@ -267,6 +271,17 @@ function lastAnswerEntry(card: HiveTask, since?: string): { q?: string; a?: stri
   return undefined;
 }
 
+/** Card 658: Lime's yes on this router's ask, whose text says an accept merges. Undefined when his latest answer is to
+ *  another ask or is not a yes, an ask is open, the cost moved since, or a hold is undated or newer than the answer. */
+export function acceptMergesByAsk(card: HiveTask): { q: string; a: string } | undefined {
+  if (hasOpenAsk(card)) return undefined;
+  const e = lastAnswerEntry(card) as { q?: string; a?: string; answeredAt?: string; approves?: unknown } | undefined;
+  if (typeof e?.q !== 'string' || typeof e.a !== 'string' || !e.q.includes(ACCEPT_MERGES)) return undefined;
+  if (askCostKey(e.q) !== costKey(card.tokens) || classifyAskAnswer(e, e.a) !== 'approve') return undefined;
+  if ((card.approvalRequired === true || card.approvalHeldAt) && !(Date.parse(card.approvalHeldAt ?? '') <= Date.parse(e.answeredAt ?? ''))) return undefined;
+  return { q: e.q, a: e.a };
+}
+
 function lastAnswer(card: HiveTask, since?: string): string | undefined {
   return lastAnswerEntry(card, since)?.a;
 }
@@ -330,6 +345,8 @@ export function rerouteBareReviews(this: HiveManager): { count: number; routed: 
         const to = this.revalidateReviewWait(card.id, ev);
         route = to === 'kept' ? undefined : to;
       } else {
+        // Card 658: a merge Lime approved is the harness's to land (resumeApprovedMerges), never the worker's or a second ask.
+        if (liveMergeApproval(card) !== undefined) continue;
         route = this.routeReviewWait(card.id, sweepCause(this, card));
       }
     }

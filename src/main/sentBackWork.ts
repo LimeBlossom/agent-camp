@@ -119,7 +119,7 @@ export function sentBackUnanswered(hive: HiveManager, before: HiveTask, after: H
   return true;
 }
 
-export type SentBackWorkKind = 'review-open' | 'review-send-back' | 'review-accept' | 'review-boss-ask' | 'held-ask' | 'approved-run' | 'landed-findings';
+export type SentBackWorkKind = 'review-open' | 'review-send-back' | 'review-accept' | 'review-boss-ask' | 'held-ask' | 'approved-run' | 'landed-findings' | 'merge-review';
 
 export interface QueuedWork {
   cardId: string;

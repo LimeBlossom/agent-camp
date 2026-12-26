@@ -28,14 +28,15 @@ all other text stays literal. Task kickoff content is still delivered separately
 Removing a prompt file restores the bundled prompt for the next spawn.
 
 At boot, `ensureHive()` refreshes `PROTOCOL.md`, `PROTOCOL-BOSS.md`, and
-`COMMANDS.md` only when missing or when their content matches the previously recorded bundle hash
-in `<hive>/.bundled-protocol-hashes.json`. Edited files with a recorded bundle hash
-are preserved, and the first skip of each file content in a run appends a
-`protocol-file-kept` event with the file name to `log.jsonl` (repeat runs with the
-same content log nothing; editing the file again logs again). On the first upgrade, files without recorded hashes are refreshed
-from the bundle: the previous app overwrote them on every bootstrap. To restore a
-bundled protocol, keep a copy of the local file and remove it before the next
-bootstrap or spawn. A spawn reuses the boot bootstrap and re-runs `ensureHive()` only
+`COMMANDS.md` from the bundle, so an edit to a hive copy does not last: a rule
+that should stay belongs in `src/main/hiveDocs.ts`. A copy that differs from both
+the new bundle and the one recorded in `<hive>/.bundled-protocol-hashes.json` was
+edited by hand. It is first saved under `<hive>/protocol-backups/` (named by
+file and content), and `log.jsonl` gets a `protocol-file-replaced` event naming
+the file and the backup. If the backup cannot be written or does not read back
+the same, the copy stays and the event is `protocol-backup-failed`.
+
+A spawn reuses the boot bootstrap and re-runs `ensureHive()` only
 when the root changed or `tasks.json`, `PROTOCOL.md`, or `bin` is missing, so a removed
 `PROTOCOL.md` returns on the next spawn, while `PROTOCOL-BOSS.md` or `COMMANDS.md` return
 at the next boot (or with one of those three).

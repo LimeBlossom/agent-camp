@@ -12,11 +12,32 @@ export interface SuiteLaneRun {
   abort: AbortController;
 }
 
+/** A laneSuiteRun call from start to end, the waits between its runs included. */
+interface LaneCall {
+  repo: string;
+  candidate: string;
+  /** abortSuiteRun: its caller no longer wants the result, so no run starts again. */
+  dropped: boolean;
+}
+
+const laneCalls = new WeakMap<HiveManager, Set<LaneCall>>();
+
 /** Runs one lane suite under its lane's bound, where a close drain can end it. A restart waits for this run with no cap of
  *  its own, so every run on a lane goes through here (card 914). A run the close ended judges nothing: it waits out the
- *  hold, which a completed quit never releases, and runs again when a failed quit does. */
+ *  hold, which a completed quit never releases, and runs again when a failed quit does, unless abortSuiteRun dropped it. */
 export async function laneSuiteRun<T>(hive: HiveManager, lane: SuiteLaneRun['lane'], plan: { repo: string; candidate: string }, start: (abort: AbortController) => Promise<T>): Promise<T> {
   const [boundMs, label] = lane === 'gt' ? [hive.gtSuiteJobBoundMs, 'WWR gate'] : [hive.campSuiteJobBoundMs, 'Camp suite'];
+  const call: LaneCall = { repo: plan.repo, candidate: plan.candidate, dropped: false };
+  const calls = laneCalls.get(hive) ?? new Set<LaneCall>();
+  laneCalls.set(hive, calls.add(call));
+  try {
+    return await runUntilUncut(hive, lane, plan, start, boundMs, label, call);
+  } finally {
+    calls.delete(call);
+  }
+}
+
+async function runUntilUncut<T>(hive: HiveManager, lane: SuiteLaneRun['lane'], plan: { repo: string; candidate: string }, start: (abort: AbortController) => Promise<T>, boundMs: number, label: string, call: LaneCall): Promise<T> {
   for (;;) {
     const run: SuiteLaneRun = { lane, repo: plan.repo, candidate: plan.candidate, since: Date.now(), cut: false, abort: new AbortController() };
     hive.suiteLaneRuns.add(run);
@@ -32,6 +53,7 @@ export async function laneSuiteRun<T>(hive: HiveManager, lane: SuiteLaneRun['lan
       hive.suiteLaneRuns.delete(run);
     }
     while (hive.gateDrainWait) await hive.gateDrainWait;
+    if (call.dropped) throw new Error(`${label} run dropped: its job ended while a close held the lanes`);
   }
 }
 
@@ -60,6 +82,13 @@ export function raceRunDeadline<T>(hive: HiveManager, promise: Promise<T>, ms: n
     arm();
   });
   return Promise.race([promise, deadline]).finally(() => { settled = true; clearTimeout(timer); });
+}
+
+/** Ends the suite run of one candidate, also one a close cut that waits to start again. Its caller must no longer want
+ *  the result: the run settles as aborted. */
+export function abortSuiteRun(hive: HiveManager, plan: { repo: string; candidate: string }): void {
+  for (const call of laneCalls.get(hive) ?? []) if (call.repo === plan.repo && call.candidate === plan.candidate) call.dropped = true;
+  for (const run of [...hive.suiteLaneRuns]) if (run.repo === plan.repo && run.candidate === plan.candidate) run.abort.abort();
 }
 
 /** Ends every lane run's process tree for a window close that stopped waiting, and logs what it cut. */

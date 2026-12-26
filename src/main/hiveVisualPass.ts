@@ -24,7 +24,7 @@ export function recordCarriedVisualPass(this: HiveManager, cardId: string, carry
   const notes = (card as { notes?: unknown }).notes;
   // The blind naming is bound to the head it judged: it moves with the PASS or the moved PASS would not hold.
   const blind = prior.blind ? { blind: { ...prior.blind, head: carry.to } } : {};
-  const patch = { visualVerdict: { ...prior, ...blind, head: carry.to }, notes: joinNote(notes, carriedPassNote(carry)) ?? notes };
+  const patch = { visualVerdict: { ...prior, ...blind, head: carry.to }, notes: joinNote(notes, carriedPassNote(carry)) ?? notes, gateLookOwed: undefined };
   if (!this.patchTask(cardId, patch as Partial<Omit<HiveTask, 'id'>>)) return false;
   this.appendLog({ kind: 'visual-verdict-carried', id: cardId, from: carry.from, to: carry.to });
   return true;
@@ -43,6 +43,8 @@ export function visualPassAtHead(this: HiveManager, card: HiveTask, source?: Vis
   if (pass.ok && pass.carried) this.recordCarriedVisualPass(card.id, pass.carried);
   else if (!pass.ok && tip && prior && prior.head !== tip) {
     this.voidVisualVerdict(card.id, 'head-moved', { oldHead: prior.head, newHead: tip, reason: pass.reason });
+    // Only the base moved under the judged picture: the capture limit owes one look, if the merge gate made this head.
+    if (pass.sharedBase) this.patchTask(card.id, { gateLookOwed: { judged: prior.head, head: tip } } as Partial<Omit<HiveTask, 'id'>>);
   }
   return { tip, pass };
 }

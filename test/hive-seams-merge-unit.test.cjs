@@ -126,6 +126,20 @@ test('a conflicting branch forked under a day before the target tip is still res
   assert.equal(p.called(), true);
 });
 
+test('an old fork that conflicts only in built files is still rebased at the gate, with agents refused for any other file', async () => {
+  const dll = 'Assets/Plugins/GravityTactics.Core.dll';
+  const p = staleProbe(1000, 1000 + 25 * 3600);
+  let input;
+  p.h.gateConflictResolver = async (given) => { input = given; return { ok: false, reason: 'stub' }; };
+  await p.h.resolveConflictAtGate({ ...GATE_PLAN, kind: 'GT' }, { rebaseFailure: 'conflict', conflict: { files: [dll] } }, 'card-1');
+  assert.ok(input?.builtFiles.includes(dll));
+  assert.match(input.agentRefusal, /25 h before its tip/);
+  input = undefined;
+  const out = await p.h.resolveConflictAtGate({ ...GATE_PLAN, kind: 'GT' }, { rebaseFailure: 'conflict', conflict: { files: [dll, 'a.txt'] } }, 'card-1');
+  assert.equal(input, undefined, 'another conflicted file keeps the refusal');
+  assert.match(out.rebaseFailure, /too far behind/);
+});
+
 const ORIG = 'b'.repeat(40);
 const BASE = 'c'.repeat(40);
 const sha = (ch) => ch.repeat(40);

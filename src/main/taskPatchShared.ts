@@ -117,8 +117,6 @@ export interface TaskMessageInput {
   heldDoneOn?: (cardId: string) => HeldPieceRecord | undefined;
   /** True when the sender has a Unity request queued or running for this card. */
   unityInFlight?: (agentId: string, cardId: string) => boolean;
-  /** The live holder of the card's dirty prior worktree, when one is recorded: a discard is refused while it runs. */
-  dirtyHolderLive?: (cardId: string) => string | null;
   /** Uncommitted and untracked files (ignored ones excluded) in the card's worktree; a
    *  worker's handoff is refused while any remain. Without it nothing is checked. */
   dirtyFiles?: (card: Raw) => readonly string[];

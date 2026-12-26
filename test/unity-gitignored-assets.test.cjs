@@ -2,7 +2,7 @@
 // Stays real-disk and real-git: the partly-tracked, read-only bind and meta-only pack cases need real git; the mount and assetsForProject cases are also in unity-asset-mounts-unit and stay here as the integration half.
 
 // A worker checkout lacks the gitignored asset folders its project needs (HoverboardHostile's Assets/_Derived,
-// the paid packs). The broker binds each missing folder read-only from the project's main checkout, or refuses
+// the paid packs). The broker mounts each missing folder from the project's main checkout, private to the run, or refuses
 // the run and names the folder when that source is missing too.
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -38,18 +38,14 @@ test('a folder the checkout fully has is not mounted over', () => {
   assert.deepEqual(r, { ok: true, value: [] });
 });
 
-test('a partly tracked folder mounts only its missing subfolders, tracked files stay', () => {
+test('a partly tracked folder is one mount over the checkout side, however much is missing', () => {
   const main = withFiles(tmp('gia-main-'), {
     'Assets/_Derived/own.meta': 'x', 'Assets/_Derived/Trees/t.meta': 'g', 'Assets/_Derived/Mid/Deep/d.meta': 'g', 'Assets/_Derived/Mid/tracked.meta': 'x', 'Assets/_Derived/Trees.meta': 'g'
   });
   const checkout = withFiles(tmp('gia-clone-'), { 'Assets/_Derived/own.meta': 'y', 'Assets/_Derived/Mid/tracked.meta': 'x' });
   const r = gitignoredAssetMounts(checkout, { source: main, folders: ['Assets/_Derived'] });
   assert.equal(r.ok, true);
-  const j = (b, p) => path.join(b, p);
-  assert.deepEqual(r.value.map((m) => m.dst).sort(), [j(checkout, 'Assets/_Derived/Mid/Deep'), j(checkout, 'Assets/_Derived/Trees'), j(checkout, 'Assets/_Derived/Trees.meta')]);
-  assert.equal(r.value.find((m) => m.dst.endsWith('Trees.meta')).file, true);
-  assert.equal(r.value.find((m) => m.dst.endsWith('own.meta')), undefined);
-  assert.equal(r.value.find((m) => m.dst.endsWith('Trees')).src, j(main, 'Assets/_Derived/Trees'));
+  assert.deepEqual(r.value, [{ src: path.join(main, 'Assets/_Derived'), dst: path.join(checkout, 'Assets/_Derived'), over: true }]);
 });
 
 test('a tracked file where main has a folder is skipped, not thrown on', () => {
@@ -57,7 +53,7 @@ test('a tracked file where main has a folder is skipped, not thrown on', () => {
   const checkout = withFiles(tmp('gia-clone-'), { 'Assets/_Derived/own.meta': 'y', 'Assets/_Derived/Mid': 'a file' });
   const r = gitignoredAssetMounts(checkout, { source: main, folders: ['Assets/_Derived'] });
   assert.equal(r.ok, true, JSON.stringify(r));
-  assert.deepEqual(r.value.map((m) => m.dst), [path.join(checkout, 'Assets/_Derived/Trees')]);
+  assert.deepEqual(r.value, [{ src: path.join(main, 'Assets/_Derived'), dst: path.join(checkout, 'Assets/_Derived'), over: true }]);
 });
 
 test('a listed folder missing from the main checkout refuses the run and names the folder', () => {
@@ -106,7 +102,7 @@ test("assetsForProject matches a checkout by its origin and returns that entry's
 test('a loose-file mount gets an empty mount-point file, removed again with the folders it created', () => {
   const main = withFiles(tmp('gia-main-'), { 'Assets/_Derived/Trees.meta': 'g' });
   const checkout = withFiles(tmp('gia-clone-'), { 'Assets/_Derived/own.meta': 'y' });
-  const r = gitignoredAssetMounts(checkout, { source: main, folders: ['Assets/_Derived'] });
+  const r = gitignoredAssetMounts(checkout, { source: main, folders: ['Assets/_Derived/Trees.meta'] });
   const dst = path.join(checkout, 'Assets/_Derived/Trees.meta');
   const created = makeMountPoints(r.value);
   assert.equal(fs.readFileSync(dst, 'utf8'), '');
@@ -159,9 +155,9 @@ test('with its meta-only pack mounted, a checkout has no orphan metas left for t
   assert.deepEqual(orphanMetas(checkout, r.value), []);
 });
 
-test('a pack folder the checkout already has assets in still mounts only what is missing', () => {
+test('a pack folder the checkout already has assets in is mounted under them', () => {
   const main = withFiles(tmp('gia-main-'), { 'Assets/P/a.png': 'png', 'Assets/P/a.png.meta': 'g', 'Assets/P/Sub/b.png': 'png', 'Assets/P/Sub/b.png.meta': 'g' });
   const checkout = withFiles(tmp('gia-clone-'), { 'Assets/P/a.png': 'mine', 'Assets/P/a.png.meta': 'g', 'Assets/P/Sub/b.png.meta': 'g' });
   const r = gitignoredAssetMounts(checkout, { source: main, folders: ['Assets/P'] });
-  assert.deepEqual(r.value, [{ src: path.join(main, 'Assets/P/Sub/b.png'), dst: path.join(checkout, 'Assets/P/Sub/b.png'), file: true }]);
+  assert.deepEqual(r.value, [{ src: path.join(main, 'Assets/P'), dst: path.join(checkout, 'Assets/P'), over: true }]);
 });

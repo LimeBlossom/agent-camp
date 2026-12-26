@@ -55,18 +55,33 @@ interface LayerRecord { project: string; repo: string; base: string }
 
 const key = (path: string): string => createHash('sha1').update(path).digest('hex').slice(0, 12);
 
-const MOUNT_THEN_RUN = 'mount -t overlay overlay -o "lowerdir=$1,upperdir=$2,workdir=$3,userxattr" "$4" && shift 4 && ' +
+/** One overlay to mount: `options` and `mnt` may be relative to `dir`. */
+export interface Overlay { dir: string; options: string; mnt: string }
+
+/** The exit code of mount(8) for a failed mount. */
+const MOUNT_FAILED = 32;
+const MOUNT_THEN_RUN = 'while [ "$1" != -- ]; do (cd "$1" && exec mount -t overlay overlay -o "$2" "$3") || exit ' + MOUNT_FAILED + '; shift 3; done; shift; ' +
   // bwrap refuses to start holding capabilities it was not given by setuid.
   'exec setpriv --ambient-caps=-all --inh-caps=-all "$@"';
 
-/** The command that mounts the layer at its mnt/ in a namespace of its own, then becomes `file args`. */
-export function withSharedLayer(layer: SharedLayer, file: string, args: string[]): { file: string; args: string[] } {
+/** The command that mounts each overlay in a namespace of its own, then becomes `file args`. It exits without running
+ *  `file` when a mount fails. */
+export function withOverlays(overlays: Overlay[], file: string, args: string[]): { file: string; args: string[] } {
+  if (overlays.length === 0) return { file, args };
   return {
     file: 'unshare',
     args: ['--user', '--map-current-user', '--keep-caps', '--mount', 'sh', '-c', MOUNT_THEN_RUN, 'sh',
-      layer.base, layer.upper, layer.work, layer.mnt, file, ...args]
+      ...overlays.flatMap((o) => [o.dir, o.options, o.mnt]), '--', file, ...args]
   };
 }
+
+/** The overlay of a shared Library layer. */
+export const layerOverlay = (l: SharedLayer): Overlay =>
+  ({ dir: '/', options: `lowerdir=${l.base},upperdir=${l.upper},workdir=${l.work},userxattr`, mnt: l.mnt });
+
+/** The command that mounts the layer at its mnt/ in a namespace of its own, then becomes `file args`. */
+export const withSharedLayer = (layer: SharedLayer, file: string, args: string[]): { file: string; args: string[] } =>
+  withOverlays([layerOverlay(layer)], file, args);
 
 function execToCode(file: string, args: string[]): Promise<number | null> {
   return new Promise((resolve) => {

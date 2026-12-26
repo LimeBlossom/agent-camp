@@ -16,6 +16,18 @@ const linuxOnly = { skip: process.platform !== 'linux' };
 const START_MS = Date.parse('2026-12-23T18:00:00Z');
 const LEFT_PID = 4242;
 
+/** Stands in for the overlays, which need a real disk: each mount is bound from a folder of its own. */
+const artLayers = {
+  has: () => false,
+  open: async (run, mounts) => ({ ok: true, value: { overlays: [], binds: mounts.map((m, i) => ({ src: `/fake/layer/${i}`, dst: m.dst })) } }),
+  settle: async () => ({}),
+  recover: async () => {},
+  hasLeftovers: () => false,
+  recoveredFor: () => ({}),
+  takeUnclaimed: () => [],
+  sweepIfDue: async () => {}
+};
+
 function harness(t, deps = {}) {
   const disk = installFakeDisk(t, START_MS);
   const home = '/fake/md-unity-holds';
@@ -45,6 +57,7 @@ function harness(t, deps = {}) {
     notify: () => {},
     log: () => {},
     io: fio.io,
+    artLayers,
     packageCacheSource: () => null,
     gitignoredAssets: () => ({ source: main, folders: ['Assets/Pack'] }),
     wrapUnityScope: (unit, gaming, file, args) => ({ file, args, scoped: false }),

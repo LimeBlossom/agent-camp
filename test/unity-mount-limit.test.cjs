@@ -1,7 +1,7 @@
 'use strict';
 // Stays real-disk: the refusal is about what a checkout holds against its main checkout, file by file.
-// A half-filled art folder is mounted one bind per missing file. Thousands of them overflow bwrap (9000
-// arguments) or the kernel's argument list, which used to surface as "spawn E2BIG".
+// A listed folder is one mount however much of it is missing. Files listed or linked one by one are one mount each, and
+// thousands of them overflow bwrap (9000 arguments) or the kernel's argument list, which used to surface as "spawn E2BIG".
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -19,8 +19,9 @@ function tmp(t, prefix) {
   return dir;
 }
 
-/** A main checkout with `total` art files and a checkout holding all but `missing` of them. */
-function halfFilled(t, total, missing, clonePrefix = 'ml-clone-') {
+/** A main checkout with `total` art files and a checkout holding all but `missing` of them, planned with the missing files
+ *  listed one by one, or with their `folder` listed. */
+function halfFilled(t, total, missing, { clonePrefix = 'ml-clone-', folder = false } = {}) {
   const source = tmp(t, 'ml-main-');
   const project = tmp(t, clonePrefix);
   for (const root of [source, project]) fs.mkdirSync(path.join(root, 'Assets/Art'), { recursive: true });
@@ -28,10 +29,34 @@ function halfFilled(t, total, missing, clonePrefix = 'ml-clone-') {
     fs.writeFileSync(path.join(source, 'Assets/Art', `a${i}.png`), '');
     if (i >= missing) fs.writeFileSync(path.join(project, 'Assets/Art', `a${i}.png`), '');
   }
-  const planned = gitignoredAssetMounts(project, { source, folders: ['Assets/Art'] });
+  const folders = folder ? ['Assets/Art'] : Array.from({ length: missing }, (_, i) => `Assets/Art/a${i}.png`);
+  const planned = gitignoredAssetMounts(project, { source, folders });
   assert.equal(planned.ok, true);
   return { source, project, mounts: planned.value };
 }
+
+test('a listed folder lacking thousands of its files is one mount and fits', (t) => {
+  const { source, project, mounts } = halfFilled(t, 3001, 3000, { folder: true });
+  assert.deepEqual(mounts, [{ src: path.join(source, 'Assets/Art'), dst: path.join(project, 'Assets/Art'), over: true }]);
+  assert.equal(mountLimitReason(project, source, mounts, {}), null);
+});
+
+test('a listed folder holding hardlinks to the main checkout is one mount over the checkout side', (t) => {
+  const { source, project } = halfFilled(t, 2, 2);
+  for (const f of ['a0.png', 'a1.png']) fs.linkSync(path.join(source, 'Assets/Art', f), path.join(project, 'Assets/Art', f));
+  const planned = gitignoredAssetMounts(project, { source, folders: ['Assets/Art'] });
+  assert.deepEqual(planned.value, [{ src: path.join(source, 'Assets/Art'), dst: path.join(project, 'Assets/Art'), over: true }]);
+});
+
+test('thousands of loose links are refused as links, not as missing files', (t) => {
+  const source = tmp(t, 'ml-main-');
+  const project = tmp(t, 'ml-clone-');
+  const mounts = Array.from({ length: 3000 }, (_, i) => ({ src: `${source}/${i}.png`, dst: `${project}/${i}.png`, file: true, over: true }));
+  const reason = mountLimitReason(project, source, mounts, {});
+  assert.match(reason, /holds 3000 links to loose art files/);
+  assert.match(reason, /Replace each link with a copy/);
+  assert.match(releaseCompileFailDetail(reason, ''), /^release-compile setup error/);
+});
 
 test('thousands of missing files are refused with the count, some names and the copy step', (t) => {
   const { source, project, mounts } = halfFilled(t, 3001, 3000);
@@ -52,7 +77,7 @@ test('a project with scripts/unity-art.sh is told to run it', (t) => {
 
 for (const [name, clonePrefix] of [['a space', 'ml Game Jams-'], ['a single quote', "ml Sam's-"]]) {
   test(`the suggested command runs as pasted for a checkout path holding ${name}`, { skip: process.platform === 'win32' }, (t) => {
-    const { source, project, mounts } = halfFilled(t, 3001, 3000, clonePrefix);
+    const { source, project, mounts } = halfFilled(t, 3001, 3000, { clonePrefix });
     fs.mkdirSync(path.join(project, 'scripts'));
     fs.writeFileSync(path.join(project, 'scripts/unity-art.sh'), 'printf %s "$1"\n');
     const reason = mountLimitReason(project, source, mounts, {});
@@ -61,7 +86,7 @@ for (const [name, clonePrefix] of [['a space', 'ml Game Jams-'], ['a single quot
   });
 }
 
-/** A main checkout with `folders` art subfolders of one file each, all absent from the checkout, plus `loose` missing files. */
+/** A main checkout with `folders` art subfolders of one file each, all absent from the checkout, plus `loose` missing files, each listed by itself. */
 function missingSubfolders(t, folders, loose) {
   const source = tmp(t, 'ml-main-');
   const project = tmp(t, 'ml-clone-');
@@ -74,7 +99,8 @@ function missingSubfolders(t, folders, loose) {
     fs.writeFileSync(path.join(source, 'Assets/Art', `d${i}`, 'deep', 'x.png'), '');
   }
   for (let i = 0; i < loose; i++) fs.writeFileSync(path.join(source, 'Assets/Art', `l${i}.png`), '');
-  const planned = gitignoredAssetMounts(project, { source, folders: ['Assets/Art'] });
+  const listed = [...Array.from({ length: folders }, (_, i) => `Assets/Art/d${i}`), ...Array.from({ length: loose }, (_, i) => `Assets/Art/l${i}.png`)];
+  const planned = gitignoredAssetMounts(project, { source, folders: listed });
   assert.equal(planned.ok, true);
   return { source, project, mounts: planned.value };
 }

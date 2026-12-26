@@ -162,7 +162,7 @@ export function installBoot(): void {
     flushed: () => hive.appends.flush(), log: (row) => hive.appendLog(row)
   }).onLogRow;
   // No repo map here: this runs before the workspace root is known, and the hive reads each merge repo from projects.json.
-  hive.setFfMergeDeps({ localOnlyAgents: () => readConfig().localOnlyAgents ?? [], gtSuiteInertPaths: () => readConfig().gtSuiteInertPaths, gtGreenCarryMaxFiles: () => readConfig().gtGreenCarryMaxFiles });
+  hive.setFfMergeDeps({ localOnlyAgents: () => readConfig().localOnlyAgents ?? [], gtSuiteInertPaths: () => readConfig().gtSuiteInertPaths, gtGreenCarryMaxFiles: () => readConfig().gtGreenCarryMaxFiles, gateBuiltFiles: () => readConfig().gateBuiltFiles });
   // Card 3045: the router's merge evaluation and merge preflights run in this child entry, built beside index.js.
   setMergeEvalEntry(join(__dirname, 'mergeEvalChild.js'));
   hive.setUserConfigHome(homedir());

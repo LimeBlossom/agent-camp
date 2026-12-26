@@ -7,15 +7,14 @@
 import { existsSync } from 'node:fs';
 import { basename } from 'node:path';
 import {
-  dirtyCount, dirtyFiles, dirtyHash, gitRun, headOf, holderBusy, holderExemption, holderTrees, isKept, midOperation, parkFiles,
-  type CloneRefusal, type CloneRequest, type HolderTree, type KeptWorktree, type LiveHolder
+  dirtyCount, dirtyFiles, dirtyHash, discardFiles, gitRun, headOf, holderBusy, holderExemption, holderTrees, isKept, midOperation, parkFiles,
+  type CloneRefusal, type CloneRequest, type DiscardedFiles, type HolderTree, type KeptWorktree, type LiveHolder
 } from './cardClone';
-import { removeWorktreeGuarded } from './worktreeGuard';
 
 /** A clone request before the card's branch is picked. */
 export type HolderRequest = Omit<CloneRequest, 'branch'>;
 /** The card's recorded dirty-worktree wait, as far as an answer needs it. */
-export interface DirtyQuestion { holder: string; path: string; branch: string; head?: string; hash?: string }
+export interface DirtyQuestion { holder: string; path: string; branch: string; head?: string; hash?: string; own?: boolean }
 export type BusyHolder = NonNullable<CloneRefusal['busyHolder']>;
 type Dirty = NonNullable<CloneRefusal['dirty']>;
 
@@ -24,7 +23,7 @@ const stateOf = (o: HolderRequest, holder: string, path: string): { live: LiveHo
 
 /** `clear`: the answer is done with, so the wait and the answer go. Otherwise the start is refused: `busyHolder`
  *  leaves both for a later start, `dirty` asks the question again. */
-export type Answered = { clear: true; kept?: KeptWorktree } | { error: string; busyHolder?: BusyHolder; dirty?: Dirty };
+export type Answered = { clear: true; kept?: KeptWorktree; discarded?: DiscardedFiles } | { error: string; busyHolder?: BusyHolder; dirty?: Dirty };
 
 /** Applies a recorded keep or discard to the worktree the question named, and only that one. */
 export async function applyAnswer(o: HolderRequest, asked: DirtyQuestion | undefined, answer: 'keep' | 'discard'): Promise<Answered> {
@@ -35,22 +34,22 @@ export async function applyAnswer(o: HolderRequest, asked: DirtyQuestion | undef
   if (answer === 'keep') return { clear: true, kept: { path, head, hash: await dirtyHash(path) } };
   const state = stateOf(o, holder, path);
   const on = (await gitRun(path, ['rev-parse', '--abbrev-ref', 'HEAD'])).out ?? asked.branch;
-  if (holderBusy(state, on, o.cardId)) {
+  // The claimant's own folder: its session is the one being started, so only a queued Unity run holds it.
+  const own = holder === basename(o.own);
+  if (own ? state.queuedUnity > 0 : holderBusy(state, on, o.cardId)) {
     return {
-      error: `discard was not applied: ${holder} is busy in ${path} (mid-turn, on a card that holds the branch, or with Unity runs there), and its worktree is never removed under it. It is applied once ${holder} is free; record keep instead to start without those files`,
+      error: `discard was not applied: ${holder} is busy in ${path} (mid-turn, on a card that holds the branch, or with Unity runs there), and no file there is touched under it. It is applied once ${holder} is free; record keep instead to start without those files`,
       busyHolder: { holder, path, branch: on }
     };
   }
   const again = async (error: string): Promise<Answered> => ({
-    error, dirty: { path, count: await dirtyCount(path), holder, branch: asked.branch, head, files: await dirtyFiles(path), deadHolder: !state.live, parkFailed: true }
+    error, dirty: { path, count: await dirtyCount(path), holder, branch: asked.branch, head, files: await dirtyFiles(path), deadHolder: !own && !state.live, parkFailed: true, ...(own || asked.own ? { own: true } : {}) }
   });
-  if (state.live) return again(`discard was not applied: ${holder} is live, and its worktree ${path} is never removed while it runs. Record keep to start without those files, or ask ${holder} to commit them`);
   if (head !== asked.head || !asked.hash || await dirtyHash(path) !== asked.hash) return again(`discard was not applied: ${path} changed after the question (or the question did not record its files), so nothing was removed; record keep or discard again`);
-  const dropped = removeWorktreeGuarded(path, { reason: `recorded discard for card ${o.cardId}`, force: 1, by: basename(o.own) }, (a) => gitRun(o.repo, a));
-  if (dropped.refused !== undefined) return again(`discard failed: ${dropped.refused}`);
-  const removed = await dropped.out;
-  if (removed.out === null || existsSync(path)) return again(`discard failed: ${path} could not be removed (${removed.err.replace(/\s+/g, ' ') || 'the folder is still there'})`);
-  return { clear: true };
+  // Only the uncommitted files go, and a copy of them is saved first: the folder and its ignored files stay.
+  const cleared = await discardFiles(path, o.cardId);
+  if ('failed' in cleared) return again(`discard was not applied: ${cleared.failed}`);
+  return { clear: true, discarded: { holder, path, ...cleared } };
 }
 
 export interface Parked { holder: string; branch: string; sha: string; count: number }

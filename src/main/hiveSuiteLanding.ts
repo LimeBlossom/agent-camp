@@ -10,6 +10,7 @@ import { CAMP_SUITE_SEQ_KEPT, type HiveTask } from './hiveTypes';
 import { defaultGit, type QueuedCampSuite } from './harnessFfMerge';
 import { chainGtCandidate, gtTreeOf } from './gtMergeSuite';
 import { GitReadPending } from './asyncGitReads';
+import { sweepReviewJobs } from './reviewJobs';
 
 export type SuiteLandingOutcome = 'merged' | 'declined' | 'failed' | 'held-for-boss' | 'reviewer' | 'review-deferred' | 'review-pending' | 'requeued' | 'gate-held' | 'gate-dropped' | 'infra-unknown' | 'file-gone';
 export interface SuiteLandingCtx { gtLane: boolean; repo: string; target: string; branch: string; cardId?: string; head: string }
@@ -246,9 +247,12 @@ export function batchVerdictMissReason(this: HiveManager, repo: string, target: 
   return 'tree-mismatch';
 }
 
-/** End of routeOnce: settles waits whose done file vanished, drops the queue state of closed, reassigned or escalated
- *  cards and of closed review rounds with no accept replay, and releases review holds whose head moved. */
+/** End of routeOnce: ends review jobs whose card moved on, settles waits whose done file vanished, drops the queue state
+ *  of closed, reassigned or escalated cards and of closed review rounds with no accept replay, and releases review holds
+ *  whose head moved. */
 export function sweepSuiteQueueState(this: HiveManager): void {
+  // First: this pass returns early when no queue state is tracked, and a review job can outlive its queue state.
+  sweepReviewJobs(this);
   // A done set aside only for its symptom-check head read comes back on the replay pass: its landing still holds the lane.
   this.loadPieceHeldDones();
   const readHeld = new Set([...this.pieceHeldDones.values()].filter((h) => h.readPending).map((h) => h.full));

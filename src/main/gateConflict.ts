@@ -16,7 +16,7 @@ import type { CampSuitePlan } from './campMergeSuite';
 import { runHelperCommand } from './cardExploration';
 import { claudeHelperArgv, helperConclusion, type HelperRun } from './claudeHelper';
 import { settingEffort } from './effortSetting';
-import { GATE_REBASE, GATE_REBASE_ARGS, type GateResolution } from './gateResolution';
+import { GATE_REBASE, GATE_REBASE_ARGS, type GateResolution, tookAlso } from './gateResolution';
 import { cleanGitEnv } from './suiteNode';
 import { removeWorktreeGuarded } from './worktreeGuard';
 
@@ -62,6 +62,11 @@ export interface GateConflictInput {
   original: string;
   /** What earlier resolutions under `base` kept, one line each: `base` is then a stack of resolved branches, not the target tip. */
   earlier?: string[];
+  /** Committed build outputs: the branch's copy is taken to go on, no agent sees them, and the caller must build them from
+   *  the result before it lands (gateBuiltFiles.ts). */
+  builtFiles?: readonly string[];
+  /** Why no agent may work on this branch: a stop with any other file then fails with it. */
+  agentRefusal?: string;
 }
 
 export type GateConflictOutcome =
@@ -173,6 +178,19 @@ export function parseVerdict(text: string): { ok: boolean; why: string } | null 
   return { ok, why: why.trim().slice(0, VERDICT_WHY_MAX_CHARS) };
 }
 
+/** Stages the branch's copy of every built file in a rebase stop, adds each to `took`, and returns the conflicts left. Null when git refused. */
+async function takeBuiltFiles(git: GateGit, tree: string, stop: Array<{ path: string; code: string }>, builtFiles: readonly string[], took: Set<string>): Promise<Array<{ path: string; code: string }> | null> {
+  const built = stop.filter((s) => builtFiles.includes(s.path) && EDITABLE_CONFLICTS.has(s.code)).map((s) => s.path);
+  if (!built.length) return stop;
+  // In a rebase "theirs" is the commit being applied. The target's copy could leave that commit empty.
+  if ((await git(tree, ['checkout', '--theirs', '--', ...built])).status !== 0) return null;
+  if ((await git(tree, ['add', '--', ...built])).status !== 0) return null;
+  for (const file of built) took.add(file);
+  return stop.filter((s) => !built.includes(s.path));
+}
+
+const continueRebase = (git: GateGit, tree: string): Promise<GitResult> => git(tree, ['-c', 'core.editor=true', ...GATE_REBASE, '--continue']);
+
 /** Resolves the conflict of rebasing `original` onto `base` on a scratch worktree, with a reviewed resolution or a reason it failed. */
 export async function resolveGateConflict(input: GateConflictInput, deps: GateConflictDeps): Promise<GateConflictOutcome> {
   const { repo, target, branch, base, original } = input;
@@ -191,14 +209,23 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
 
     let step = await git(tree, [...GATE_REBASE_ARGS, base]);
     const touched = new Set<string>();
+    const took = new Set<string>();
     const notes: string[] = [];
     while (step.status !== 0) {
       if (now() - startedAt > GATE_CONFLICT_TOTAL_MS) return fail(`the resolution passed its ${GATE_CONFLICT_TOTAL_MS / 60_000} min bound`);
+      const unmerged = await unmergedPaths(git, tree);
+      if (!unmerged.length) return fail(`the rebase stopped without a conflict to resolve: ${oneLine(step.stderr || step.stdout)}`);
+      conflicted = unmerged.map((s) => s.path);
+      const stop = await takeBuiltFiles(git, tree, unmerged, input.builtFiles ?? [], took);
+      if (!stop) return fail('could not take the branch copy of the built files');
+      if (!stop.length) {
+        step = await continueRebase(git, tree);
+        continue;
+      }
+      conflicted = stop.map((s) => s.path);
+      if (input.agentRefusal) return fail(input.agentRefusal);
       if (rounds >= GATE_CONFLICT_MAX_ROUNDS) return fail(`the branch has more than ${GATE_CONFLICT_MAX_ROUNDS} conflicting commits`);
       rounds++;
-      const stop = await unmergedPaths(git, tree);
-      if (!stop.length) return fail(`the rebase stopped without a conflict to resolve: ${oneLine(step.stderr || step.stdout)}`);
-      conflicted = stop.map((s) => s.path);
       const hard = stop.find((s) => !EDITABLE_CONFLICTS.has(s.code));
       if (hard) return fail(`${hard.path} conflicts as ${hard.code} (a delete or rename), which an edit cannot resolve`);
 
@@ -235,7 +262,7 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
       const staged = await git(tree, ['add', '--', ...conflicted]);
       if (staged.status !== 0) return fail(`could not stage the resolved files: ${oneLine(staged.stderr || staged.stdout)}`);
       for (const file of conflicted) touched.add(file);
-      step = await git(tree, ['-c', 'core.editor=true', ...GATE_REBASE, '--continue']);
+      step = await continueRebase(git, tree);
     }
 
     const resolvedTip = (await git(tree, ['rev-parse', 'HEAD'])).stdout.trim();
@@ -258,7 +285,7 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
     if (!verdict) return fail('the resolution review ended with no readable verdict');
     if (!verdict.ok) return fail(`the resolution review rejected it: ${verdict.why}`);
     const record: GateResolution = {
-      resolved: resolvedTip, original, base, target, branch, files,
+      resolved: resolvedTip, original, base, target, branch, files, ...(took.size ? { took: [...took] } : {}),
       verdict: { ok: true, why: verdict.why }, resolvedAt: new Date(now()).toISOString()
     };
     return { ok: true, plan: { repo, base, candidate: resolvedTip, rebasedFrom: original, resolution: record }, rounds, durationMs: now() - startedAt, notes };
@@ -270,17 +297,27 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
 }
 
 /** A held resolution moved onto `base`: the commits it added on top of the base it was resolved on, replayed there on a scratch
- *  worktree. Null when they do not apply cleanly (the caller resolves again) or nothing is left to land. */
-export async function carryGateResolution(repo: string, base: string, held: GateResolution, deps: Pick<GateConflictDeps, 'git' | 'now'>): Promise<GateResolution | null> {
+ *  worktree. Null when they do not apply cleanly (the caller resolves again) or nothing is left to land. A conflict in
+ *  `builtFiles` alone counts as clean: the caller builds those from the result, so the carried record drops its own mark. */
+export async function carryGateResolution(repo: string, base: string, held: GateResolution, deps: Pick<GateConflictDeps, 'git' | 'now'>, builtFiles: readonly string[] = []): Promise<GateResolution | null> {
   const { git, now } = deps;
   const scratch = campTempDir('gate-carry');
   const tree = join(scratch, 'tree');
   try {
     if ((await git(repo, ['worktree', 'add', '--quiet', '--detach', tree, held.resolved])).status !== 0) return null;
-    if ((await git(tree, [...GATE_REBASE_ARGS, '--onto', base, held.base])).status !== 0) return null;
+    let step = await git(tree, [...GATE_REBASE_ARGS, '--onto', base, held.base]);
+    const took = new Set<string>();
+    while (step.status !== 0) {
+      const stop = await unmergedPaths(git, tree);
+      const left = stop.length ? await takeBuiltFiles(git, tree, stop, builtFiles, took) : null;
+      if (!left || left.length) return null;
+      step = await continueRebase(git, tree);
+    }
     const tip = (await git(tree, ['rev-parse', 'HEAD'])).stdout.trim();
     if (!tip || tip === base || (await git(repo, ['merge-base', '--is-ancestor', base, tip])).status !== 0) return null;
-    return { ...held, resolved: tip, base, resolvedAt: new Date(now()).toISOString() };
+    const { builtFiles: _spent, builtWith: _with, ...kept } = held;
+    const all = tookAlso(held.took, took);
+    return { ...kept, ...(all.length ? { took: all } : {}), resolved: tip, base, resolvedAt: new Date(now()).toISOString() };
   } finally {
     await removeWorktreeGuarded(tree, { reason: 'gate conflict scratch tree', force: 1 }, (a) => git(repo, a)).out;
     rmSync(scratch, { recursive: true, force: true });

@@ -5,6 +5,7 @@ import * as fs from 'node:fs';
 import { copyAndEmbedImages } from './campTools';
 import { mergeAskOwed, approvalAskBody, approvalReviewMedia, approvalWorkerLine, askNeedsMedia, noReviewImageInstruction, approvalSourceOf, rebaseInstruction } from './bossHoldRouting';
 import { hasOpenAsk } from '../shared/openAsk';
+import { liveMergeApproval } from '../shared/liveApproval';
 import { declaresNetHigher } from './harnessFfMerge';
 import { cardAuthor, cardOwner } from '../shared/settleHandoff';
 import { planTaskMessage } from './taskPatch';
@@ -166,6 +167,8 @@ export function sweepBossHolds(this: HiveManager): string[] {
   const routed: string[] = [];
   for (const card of ledger) {
     if (!card || card.status === 'done' || !card.bossTriage || typeof card.id !== 'string') continue;
+    // Lime already approved this merge: routing the hold would ask him again (resumeApprovedMerges lands it).
+    if (liveMergeApproval(card) !== undefined) continue;
     const cls = classifyBossHold(card);
     if (cls === 'boss') continue;
     const reason = typeof card.bossTriage.reason === 'string' ? card.bossTriage.reason : '';

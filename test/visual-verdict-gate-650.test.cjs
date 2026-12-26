@@ -376,7 +376,7 @@ test('non-approval answer to an unrelated non-visual ask preserves visual PASS',
 });
 
 // Row 9
-test('reviewer send-back and Boss rework void visual PASS and log cause', (t) => {
+test('a reviewer send-back keeps the visual PASS, and a Boss rework voids it and logs the cause', (t) => {
   const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
   const img = path.join(os.tmpdir(), 'md-650-still-r9.png');
   t.after(() => { try { fs.unlinkSync(img); } catch {} });
@@ -390,10 +390,8 @@ test('reviewer send-back and Boss rework void visual PASS and log cause', (t) =>
   }, 'rowlet');
   const revOut = fRev.hive.applyRework('rowlet', revMsg);
   assert.equal(revOut.ok, true, JSON.stringify(revOut));
-  assert.equal(fRev.card().visualVerdict, undefined);
-  const revLog = fRev.logRows().find((r) => r.kind === 'visual-verdict-voided' && r.id === 'c650');
-  assert.ok(revLog, 'reviewer send-back must log visual-verdict-voided');
-  assert.equal(revLog.cause, 'reviewer-send-back');
+  assert.equal(fRev.card().visualVerdict?.head, repo.headA, 'the check at the new head decides');
+  assert.equal(fRev.logRows().some((r) => r.kind === 'visual-verdict-voided'), false);
 
   // Boss rework
   const fBoss = setupFloor(t, [baseCard(repo, { visualVerdict: validVerdict(repo.headA, img, sha) })]);

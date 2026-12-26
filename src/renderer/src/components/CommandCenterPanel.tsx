@@ -46,7 +46,8 @@ import { useRestoreTeam } from '@/hooks/useRestoreTeam';
 import { useRetireAgent } from '@/hooks/useRetireAgent';
 import { canReceiveInbox } from '@shared/agentProvider';
 import { isComposingKey } from '@shared/imeGuard';
-import { MAX_AUTO_COMPACT_AT, MIN_AUTO_COMPACT_AT } from '@shared/autoCompact';
+import { MIN_AUTO_COMPACT_AT } from '@shared/autoCompact';
+import { CompactAtInput } from './CompactAtInput';
 import { agentModelLabel } from '@shared/modelLabel';
 import type { AgentModelEntry } from '@shared/modelEntry';
 import { useRtl } from '@/i18n/useDirection';
@@ -445,7 +446,6 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
   // Per-agent token limit (overrides the floor budget for that agent), keyed by id.
   const [agentTokenCaps, setAgentTokenCaps] = useState<Record<string, number>>({});
   // Per-agent auto-compact point (tokens), keyed by id; read by main at the next spawn.
-  const [agentCompactAt, setAgentCompactAt] = useState<Record<string, number>>({});
   const [restarting, setRestarting] = useState<string | null>(null);
   const [engineProvider, setEngineProvider] = useState<AgentProvider>('claude');
   const [engineModel, setEngineModel] = useState<string | undefined>(undefined);
@@ -476,7 +476,6 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
       setRepos(c.registeredRepos ?? []);
       setTokenCap(c.costCapTokens);
       setAgentTokenCaps(c.agentTokenCaps ?? {});
-      setAgentCompactAt(c.agentAutoCompactAt ?? {});
       const staleLocalChoice = c.godProvider === 'claude' && c.godModel === 'triage-local';
       setEngineProvider(c.godProvider ?? 'claude');
       setEngineModel(staleLocalChoice ? undefined : c.godModel);
@@ -781,15 +780,11 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
     });
   };
 
-  // Set/clear one agent's auto-compact point (entered in k tokens) atomically in main; an out-of-range
-  // entry is clamped to the allowed range. The new value applies from the next fresh session or restart.
-  const setCompactAt = (id: string, thousands: number | undefined) => {
-    const tokens = thousands === undefined
-      ? undefined
-      : Math.min(MAX_AUTO_COMPACT_AT, Math.max(MIN_AUTO_COMPACT_AT, Math.round(thousands * 1000)));
-    void window.cth.setAgentAutoCompactAt(id, tokens)
-      .then((updated) => setAgentCompactAt(updated.agentAutoCompactAt ?? {}))
-      .catch(() => { void window.cth.getConfig().then((c) => setAgentCompactAt(c.agentAutoCompactAt ?? {})).catch(() => { /* noop */ }); });
+  // Set/clear one agent's auto-compact point atomically in main. The map is read from the live config, so an
+  // edit made in Settings shows here too.
+  const agentCompactAt = bossCfg?.agentAutoCompactAt ?? {};
+  const setCompactAt = (id: string, tokens: number | undefined) => {
+    void window.cth.setAgentAutoCompactAt(id, tokens).then(setBossCfg).catch(() => { /* the field keeps the saved value */ });
   };
 
   // The token meter is scaled to the agent's own limit when set, else the floor
@@ -962,29 +957,12 @@ function FloorTab({ seed }: { seed: { text: string; seq: number } }) {
                 </span>
               )}
               <span style={{ fontFamily: 'var(--cth-font-mono)', fontSize: 10, color: 'var(--cth-ink-300)', flexShrink: 0 }}>{t('commandCenter.compactAt')}</span>
-              <input
-                key={`${a.id}:${agentCompactAt[a.id] ?? ''}`}
-                type="number"
-                min={MIN_AUTO_COMPACT_AT / 1000}
-                max={MAX_AUTO_COMPACT_AT / 1000}
-                step={10}
-                defaultValue={agentCompactAt[a.id] !== undefined ? agentCompactAt[a.id] / 1000 : ''}
+              <CompactAtInput
+                value={agentCompactAt[a.id]}
                 placeholder={t('commandCenter.compactAtDefault')}
                 title={t('commandCenter.compactAtTitle', { min: MIN_AUTO_COMPACT_AT / 1000 })}
-                aria-label={t('commandCenter.compactAt')}
-                onBlur={(e) => {
-                  const raw = e.currentTarget.value.trim();
-                  const next = raw === '' ? undefined : Number(raw);
-                  if (next !== undefined && !Number.isFinite(next)) return;
-                  const prev = agentCompactAt[a.id] !== undefined ? agentCompactAt[a.id] / 1000 : undefined;
-                  if (next !== undefined) {
-                    const clamped = Math.min(MAX_AUTO_COMPACT_AT, Math.max(MIN_AUTO_COMPACT_AT, Math.round(next * 1000))) / 1000;
-                    e.currentTarget.value = String(clamped);
-                  }
-                  if (next !== prev) setCompactAt(a.id, next);
-                }}
-                onKeyDown={(e) => { if (e.key === 'Enter') e.currentTarget.blur(); }}
-                style={{ width: 56, fontFamily: 'var(--cth-font-mono)', fontSize: 11, flexShrink: 0 }}
+                label={t('commandCenter.compactAt')}
+                onCommit={(tokens) => setCompactAt(a.id, tokens)}
               />
               <span style={{ fontFamily: 'var(--cth-font-mono)', fontSize: 10, color: 'var(--cth-ink-300)', flexShrink: 0 }}>k</span>
             </div>

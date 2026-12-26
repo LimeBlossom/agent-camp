@@ -45,6 +45,7 @@ export type { ModelCatalog, CatalogModel } from '../shared/modelCatalogPayload';
 import type { HookEvent } from '../shared/hookEvents';
 import type { AgentJob, AgentJobClearResult, AgentJobKillNotice } from '../shared/agentJobsView';
 export type { AgentJob, AgentJobClearResult, AgentJobKillNotice } from '../shared/agentJobsView';
+import type { ContextLimitKey, ContextLimits } from '../shared/autoCompact';
 import type { BossCodexCompactDue } from '../shared/contextPressure';
 import type { EffortLevel } from '../shared/effort';
 export type { HookEvent } from '../shared/hookEvents';
@@ -321,6 +322,8 @@ export interface HarnessConfig {
   costCapTokens?: number;
   agentTokenCaps?: Record<string, number>;
   agentAutoCompactAt?: Record<string, number>;
+  contextLimits?: ContextLimits;
+  contextTrigger?: ContextTriggerConfig;
   autoDeliveryPausedAgents?: string[];
   maxTurns?: number;
   circuitBreaker?: CircuitBreakerConfig;
@@ -699,6 +702,8 @@ const api = {
   updateConfig: (patch: Partial<HarnessConfig>): Promise<HarnessConfig> =>
     ipcRenderer.invoke('config:update', patch),
   /** Set or clear one per-agent token ceiling against main's latest config. */
+  setContextLimit: (key: ContextLimitKey, tokens?: number): Promise<HarnessConfig> =>
+    ipcRenderer.invoke('config:setContextLimit', key, tokens),
   setAgentAutoCompactAt: (agentId: string, tokens?: number): Promise<HarnessConfig> =>
     ipcRenderer.invoke('config:setAgentAutoCompactAt', agentId, tokens),
   setAgentTokenCap: (agentId: string, tokenCap?: number): Promise<HarnessConfig> =>
