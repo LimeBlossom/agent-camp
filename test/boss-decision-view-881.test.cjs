@@ -48,8 +48,7 @@ test('an empty decision view says so', () => {
   assert.match(renderBossDecisionView({ tasks: [card('a')], tasksPath: '/t' }), /_Nothing waits on you\._/);
 });
 
-test('the compact-resume prompt points the Decider at boss-tasks.md, not the whole-floor my-tasks.md', () => {
-  const text = bossCompactResumeText('/hive/agents/god', '');
-  assert.match(text, /\/hive\/agents\/god\/boss-tasks\.md/);
-  assert.doesNotMatch(text, /my-tasks\.md/);
+test('the compact line names only the cards held for the Decider, and nothing when none are', () => {
+  assert.equal(bossCompactResumeText([]), '');
+  assert.match(bossCompactResumeText(['b1']), /^CONTEXT COMPACTED: waiting on you: b1\.$/);
 });

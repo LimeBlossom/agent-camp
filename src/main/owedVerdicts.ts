@@ -18,7 +18,7 @@ export function owedVerdictsOf(this: HiveManager, card: HiveTask): Array<{ id: s
   const seats = reviewerSeatIdsOf(this.registry().agents as never);
   const cards = this.reviewLedger() as unknown as Raw[];
   return this.reviewFindingIdsOf(card).flatMap((id) => {
-    const why = reviewVerdictsCloseError(card as unknown as Raw, {}, cards, [id], seats);
+    const why = reviewVerdictsCloseError(card as unknown as Raw, {}, cards, [id], seats, (c) => !!this.archivedCard(c));
     return why ? [{ id, why }] : [];
   });
 }

@@ -304,6 +304,20 @@ test('each filter that drops a doing card is named: paused, run wait, camp hold,
   assert.equal(stallWorkFor({ ...base, tasks: [task({ baseCheck: { state: 'running' } })] }).skip, 'base-check');
 });
 
+test('a usage-limit hold gives the ladder no work until its reset time passes or the hold clears', () => {
+  const { stallWorkFor } = loadTs('src/main/stallWork.ts');
+  const at = (now, limitWait) => stallWorkFor({
+    agentId: 'keeper-1', paused: false, limitWait, now,
+    tasks: [{ id: 'K', status: 'doing', assignee: 'keeper-1', title: 'K' }],
+    inbox: [], waitingOnRun: new Set(), campHeld: new Set(), stuckHeld: false, nameable: ['K']
+  });
+  const wait = { provider: 'codex', resetAtMs: 5000 };
+  assert.deepEqual([at(4999, wait).pending, at(4999, wait).skip], [null, null]);
+  assert.deepEqual(at(5000, wait).pending.taskIds, ['K'], 'reset time passed');
+  assert.deepEqual(at(4999, undefined).pending.taskIds, ['K'], 'hold cleared early');
+  assert.equal(at(9_000_000, { provider: 'codex' }).pending, null, 'no known reset time: held until the hold clears');
+});
+
 test('the stall-watch-skip row is logged once per change, again after the last-why is cleared, and again for a new card', () => {
   const { StallSkipLog } = loadTs('src/main/stallWork.ts');
   const log = new StallSkipLog();

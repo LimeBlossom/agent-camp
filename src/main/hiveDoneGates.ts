@@ -2,7 +2,8 @@
 // Each function is a HiveManager method moved verbatim (card 4500); the class keeps a one-line delegate, so call it as this.name().
 import { cardAuthor, cardOwner } from '../shared/settleHandoff';
 import { type ApproveAction, type CleanupResult, cleanupMergedWorktree, handoffWorktreeOf } from './approvedMerge';
-import { CLEANUP_RETRY_EVERY_MS, addPendingCleanup, retryPendingCleanups } from './cleanupRetry';
+import { OPEN_STATUSES } from './worktreeCloseout';
+import { CLEANUP_RETRY_EVERY_MS, addPendingCleanup, canRetryCleanup, retryPendingCleanups } from './cleanupRetry';
 import { GitReadPending, type GitReadResult } from './asyncGitReads';
 import { type ReviewPassed, type ReviewPassedAttempt, attemptReviewPassedMerge } from './reviewPassedMerge';
 import { type StepsCard, cardSteps, isCoverageCard, isTestsStep } from '../shared/cardSteps';
@@ -34,7 +35,7 @@ import type { HiveManager } from './hive';
 
 
 
-export interface MergedWork { repo: string; worktree: string; branch: string; target: string; head: string; before?: string; review?: boolean; workerId: string; picked?: boolean; /** The reviewed head this merge was made from. */ source?: string }
+export interface MergedWork { repo: string; worktree: string; branch: string; target: string; head: string; before?: string; review?: boolean; workerId: string; picked?: boolean; /** The reviewed head this merge was made from. */ source?: string; /** The caller runs a kept closeout again itself, so it is not stored for retryInUseCleanups too. */ callerRetries?: boolean }
 
 /** Records a landed merge now and removes its worktree once the pass has answered every edit (afterPass): a big tree
  *  takes many seconds, longer than the tool that closed the card waits. */
@@ -62,11 +63,11 @@ function removeMergedTrees(this: HiveManager, o: MergedWork, kind: string, id: s
   const agents = Object.entries(this.registry().agents ?? {}).map(([aid, a]) => ({ id: aid, cwd: a.cwd }));
   const cleanup = cleanupMergedWorktree({
     ...o, enabled: this.approvedMergeDeps.cleanup?.() === true,
-    scratchRoot: this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot(), tasks: ledger, agents
+    scratchRoot: this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot(), tasks: ledger, agents, mainCopies: this.mainCopies
   });
-  this.appendLog({ kind, id, worktree: o.worktree, removed: cleanup.removed, reason: cleanup.reason, ...(cleanup.inUse ? { retry: true } : {}) });
+  this.appendLog({ kind, id, worktree: o.worktree, removed: cleanup.removed, reason: cleanup.reason, ...(canRetryCleanup(cleanup) ? { retry: true } : {}) });
   const root = this.root();
-  if (cleanup.inUse && root) {
+  if (canRetryCleanup(cleanup) && !o.callerRetries && root) {
     try { addPendingCleanup(root, { id, repo: o.repo, worktree: o.worktree, branch: o.branch, target: o.target, head: o.head, workerId: o.workerId, ...(o.picked ? { picked: true } : {}), ...(o.source ? { source: o.source } : {}) }, Date.now()); } catch { /* a failed store leaves the tree, as before */ }
   }
   // The card's tests-first handoff tree was copied onto this branch, never merged itself.
@@ -76,9 +77,12 @@ function removeMergedTrees(this: HiveManager, o: MergedWork, kind: string, id: s
   if (handoff) {
     const h = cleanupMergedWorktree({
       repo: o.repo, worktree: handoff.worktree, branch: handoff.branch, target: o.target, head: o.head, source: o.source, workerId: handoff.workerId,
-      enabled: true, handoff: true, scratchRoot, tasks: ledger, agents
+      enabled: true, handoff: true, scratchRoot, tasks: ledger, agents, mainCopies: this.mainCopies
     });
-    this.appendLog({ kind: 'handoff-closeout', id, worktree: handoff.worktree, removed: h.removed, reason: h.reason });
+    this.appendLog({ kind: 'handoff-closeout', id, worktree: handoff.worktree, removed: h.removed, reason: h.reason, ...(h.comparing ? { retry: true } : {}) });
+    if (h.comparing && root) {
+      try { addPendingCleanup(root, { id, repo: o.repo, worktree: handoff.worktree, branch: handoff.branch, target: o.target, head: o.head, workerId: handoff.workerId, handoff: true, ...(o.source ? { source: o.source } : {}) }, Date.now()); } catch { /* a failed store leaves the tree */ }
+    }
   }
   // A card closed before its tree was removed still holds the branch; with the tree gone the merged branch can go.
   if (id && cleanup.removed) pruneDoneCardBranches(this.cardRecord(id) as unknown as Record<string, unknown> | null, { bases: this.ffRepoDeps().bases, log: (e) => this.appendLog(e) });
@@ -87,7 +91,7 @@ function removeMergedTrees(this: HiveManager, o: MergedWork, kind: string, id: s
 
 
 
-/** Runs again the closeouts kept because their worktree was in use, at most once per CLEANUP_RETRY_EVERY_MS. */
+/** Runs again the closeouts kept because their worktree was in use or still being compared, at most once per CLEANUP_RETRY_EVERY_MS. */
 export function retryInUseCleanups(this: HiveManager, nowMs: number): void {
   if (nowMs - this.cleanupRetryAt < CLEANUP_RETRY_EVERY_MS) return;
   this.cleanupRetryAt = nowMs;
@@ -97,8 +101,12 @@ export function retryInUseCleanups(this: HiveManager, nowMs: number): void {
   const scratchRoot = this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot();
   const tasks = this.readLedger() ?? [];
   const agents = Object.entries(this.registry().agents ?? {}).map(([aid, a]) => ({ id: aid, cwd: a.cwd }));
-  for (const o of retryPendingCleanups(root, nowMs, (p) => cleanupMergedWorktree({ ...p, enabled, scratchRoot, tasks, agents }))) {
-    this.appendLog({ kind: 'merge-cleanup-retry', id: o.entry.id, worktree: o.entry.worktree, removed: o.result?.removed ?? false, reason: o.gaveUp ? 'gave up: still in use after the retry window' : o.result?.reason ?? '', ...(o.result?.inUse ? { retry: true } : {}) });
+  for (const o of retryPendingCleanups(root, nowMs, (p) => {
+    // A reopened card voids the closeout decided for it: nothing is removed until it closes again.
+    if (p.id && tasks.some((t) => { const c = t as Partial<HiveTask> | null; return c?.id === p.id && OPEN_STATUSES.has(String(c?.status)); })) return { removed: false, reason: `card ${p.id} is open`, inUse: true };
+    return cleanupMergedWorktree({ ...p, enabled, scratchRoot, tasks, agents, mainCopies: this.mainCopies });
+  })) {
+    this.appendLog({ kind: 'merge-cleanup-retry', id: o.entry.id, worktree: o.entry.worktree, removed: o.result?.removed ?? false, reason: o.gaveUp ? 'gave up: still in use or being compared after the retry window' : o.result?.reason ?? '', ...(o.result && canRetryCleanup(o.result) ? { retry: true } : {}) });
     if (o.entry.id && o.result?.removed) pruneDoneCardBranches(this.cardRecord(o.entry.id) as unknown as Record<string, unknown> | null, { bases: this.ffRepoDeps().bases, log: (e) => this.appendLog(e) });
   }
 }

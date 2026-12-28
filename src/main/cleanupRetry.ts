@@ -1,8 +1,8 @@
 /**
- * Post-merge closeouts kept only because the worktree was in use. Each is stored under the
- * hive root and run again on a later beat, so a tree a shell or agent sat in at merge time is
- * removed once it is free. An entry leaves the file when the closeout removes the tree, keeps
- * it for any other reason, or has waited CLEANUP_RETRY_GIVE_UP_MS.
+ * Closeouts kept only because the worktree was in use or its files were still being compared
+ * with the main checkout. Each is stored under the hive root and run again on a later beat, so
+ * the tree is removed once it is free and confirmed. An entry leaves the file when the closeout
+ * removes the tree, keeps it for any other reason, or has waited CLEANUP_RETRY_GIVE_UP_MS.
  */
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -14,8 +14,13 @@ export const CLEANUP_RETRY_GIVE_UP_MS = 7 * 24 * 3_600_000;
 
 export interface PendingCleanup {
   id: string | null; repo: string; worktree: string; branch: string; target: string; head: string; workerId: string;
-  picked?: boolean; source?: string; firstAt: number;
+  /** The kind of closeout, as in CloseoutOptions. */
+  picked?: boolean; handoff?: boolean; dropped?: boolean; source?: string;
+  firstAt: number;
 }
+
+/** The same closeout can succeed later with nobody changing the tree. */
+export const canRetryCleanup = (r: CleanupResult): boolean => r.inUse === true || r.comparing === true;
 
 export interface CleanupRetryOutcome { entry: PendingCleanup; result: CleanupResult | null; gaveUp: boolean }
 
@@ -47,7 +52,7 @@ export function addPendingCleanup(root: string, entry: Omit<PendingCleanup, 'fir
   writePendingCleanups(root, [...list.filter((p) => p !== prior), { ...entry, firstAt: prior?.firstAt ?? nowMs }]);
 }
 
-/** Runs every stored closeout once. Only one still in use, and younger than the give-up age, stays stored. */
+/** Runs every stored closeout once. Only one still in use or being compared, and younger than the give-up age, stays stored. */
 export function retryPendingCleanups(root: string, nowMs: number, run: (p: PendingCleanup) => CleanupResult): CleanupRetryOutcome[] {
   const list = readPendingCleanups(root);
   if (!list.length) return [];
@@ -58,7 +63,7 @@ export function retryPendingCleanups(root: string, nowMs: number, run: (p: Pendi
     let result: CleanupResult;
     try { result = run(entry); } catch (e) { result = { removed: false, reason: String((e as Error)?.message ?? e) }; }
     out.push({ entry, result, gaveUp: false });
-    if (result.inUse) keep.push(entry);
+    if (canRetryCleanup(result)) keep.push(entry);
   }
   writePendingCleanups(root, keep);
   return out;

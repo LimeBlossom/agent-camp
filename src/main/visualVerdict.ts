@@ -7,6 +7,7 @@
 
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { isArtCard } from '../shared/workKind';
 import { approveAsked } from '../shared/approveAsked';
@@ -247,6 +248,20 @@ export function sha256File(filePath: string, readFile: (p: string) => Buffer = (
   } catch {
     return null;
   }
+}
+
+/** An ask's embedded media: `![alt](path)` or a backticked path. */
+export const MEDIA_REFS = /!\[[^\]]*\]\(\s*(?:<([^>]+)>|([^)\s]+))(?:\s+"[^"]*")?\s*\)|`([^`\s]+)`/g;
+const IMAGE_FILE = /\.(?:png|jpe?g|webp|gif)$/i;
+
+/** True when ask `q` shows the image `verdict` judged. An ask embeds a copy, so the bytes decide; the path decides only
+ *  when the shown file cannot be read (a readable file at the judged path may hold a newer image). */
+export function askShowsJudgedImage(q: string, verdict: VisualVerdict, hiveRoot = ''): boolean {
+  return [...q.matchAll(MEDIA_REFS)].map((m) => m[1] ?? m[2] ?? m[3]).filter((p) => IMAGE_FILE.test(p)).some((p) => {
+    const file = path.resolve(hiveRoot, p);
+    const digest = sha256File(file);
+    return digest ? digest === verdict.imageSha256 : file === path.resolve(hiveRoot, verdict.imagePath);
+  });
 }
 
 /** True when any humanQA entry on the card embedded an image or video ask. */

@@ -121,6 +121,7 @@ function createHarness({ now, refusalsPath, agySample = null, roster } = {}) {
     previouslyExhausted,
     restoredAt,
     limitWaits,
+    agentSdkScheduler: { isRunning: () => false },
     pendingSwitches,
     ptyToAgent,
     liveSessions,

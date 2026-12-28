@@ -7,6 +7,7 @@ const loadTs = require('../test-support/load-ts.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
 const { holdReason, quotaBlocked, isQuotaHold, SwitchHoldClock, STALE_SWITCH_MS, HOLD_LABELS } = loadTs('src/main/quotaWatch.ts');
 const { fleetHoldReason, fleetQuotaBlocked } = loadTs('src/main/fleetEngine.ts');
+const { activeLimitHold } = loadTs('src/shared/limitHold.ts');
 
 const none = { has: () => false };
 const only = (id) => ({ has: (k) => k === id });
@@ -67,6 +68,7 @@ function switchRecoveryRig() {
   const pendingSwitches = new Map();
   const checkpointRestarts = new Map();
   const switchHoldClock = new SwitchHoldClock();
+  const limitWaits = new Map();
   let now = 1000;
   const bindings = {
     pendingSwitches, checkpointRestarts, switchHoldClock, HOLD_LABELS,
@@ -77,12 +79,13 @@ function switchRecoveryRig() {
     modelSwitcher: { failed: (id) => failed.push(id) },
     checkpointMail: { drop: (id) => dropped.push(id) },
     closingTime: { isActive: () => false },
-    limitWaits: new Map(),
+    limitWaits,
+    activeLimitHold,
     limitBeatRunning: true,
   };
   const rig = new Function(...Object.keys(bindings), compiled + '\nreturn { runLimitBeat, blocked, holdCheckpointRestart };')(...Object.values(bindings));
   return {
-    ...rig, pendingSwitches, checkpointRestarts, rows, failed, dropped,
+    ...rig, pendingSwitches, checkpointRestarts, limitWaits, rows, failed, dropped,
     elapse: (ms) => { now += ms; },
     propose: (id) => {
       pendingSwitches.set(id, { manual: true, from: 'old', to: 'new' });
@@ -111,6 +114,17 @@ test('the limit beat reports and clears expired proposals and checkpoint holds e
   assert.deepEqual(rig.failed, ['switch', 'checkpoint']);
   assert.deepEqual(rig.dropped, rig.failed);
   assert.equal(rig.blocked('switch', false), null);
+});
+
+test('restart_agent refuses a limit hold until its reset time, as the stall ladder reads it', () => {
+  const rig = switchRecoveryRig();
+  rig.limitWaits.set('a', { provider: 'codex', resetAtMs: 5000 });
+  rig.limitWaits.set('unknown', { provider: 'codex' });
+  assert.match(rig.blocked('a', false), /held at a usage limit, not hung/);
+  assert.equal(rig.blocked('a', true), null);
+  rig.elapse(4000);
+  assert.equal(rig.blocked('a', false), null, 'the reset time passed: the hold no longer explains the silence');
+  assert.match(rig.blocked('unknown', false), /held at a usage limit/);
 });
 
 test('restart_agent clears a stale switch before the next limit beat and respects a fresh hold', () => {

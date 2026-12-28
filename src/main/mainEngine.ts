@@ -44,7 +44,7 @@ import modelCatalogData from '../shared/modelCatalog.json';
 import { liveModelFromLog } from '../shared/liveModel';
 import { applyExhaustion, isExhausted, hitUntil, type ExhaustionMap, type Exhaustion, LimitLockNotices, type LimitHit, codexLimitHit, claudeLimitHit } from './providerLimits';
 import { LimitWaitTable } from './limitWaitTable';
-import type { LimitWait } from '../shared/limitHold';
+import { activeLimitHold, type LimitWait } from '../shared/limitHold';
 import { readConfig, writeConfig } from './config';
 import { createAgentRestarter } from './agentRestart';
 import { KILL_GRACE_MS, isAlive, hardKillTree } from './procKill';
@@ -71,7 +71,7 @@ import { agentAtRest, closingTime, lastAgyModelOutput, logStallRung, nudgeStalle
 import { bootResume } from './mainPool';
 import { waitForFreshStart } from './restartWait';
 import { liveModelOf, writeHandoff } from './mainLimits';
-import { isAgentSdkAgent, unityBroker } from './mainBrokers';
+import { agentSdkScheduler, isAgentSdkAgent, unityBroker } from './mainBrokers';
 
 /** Each engine's reading for engine choice: the tighter window, with a window that has
  *  reset or resets within RESET_SOON_MS reading 0%, and an exhausted engine reading full
@@ -407,7 +407,7 @@ export function installEngine(): void {
       const agent = reg.agents[agentId];
       const { live } = limitRosterAgents();
       const isLive = live.some((x) => x.id === agentId);
-      const { pending, pendingKey, waitKey } = stallWorkOf(agentId, tasksOf(hive.tasks()), Boolean(agent?.onHold));
+      const { pending, pendingKey, waitKey } = stallWorkOf(agentId, tasksOf(hive.tasks()), Boolean(agent?.onHold), now);
       const usage = telemetry.snapshot().usage.find((u) => u.agentId === agentId)
         ?? offTranscriptUsage(agentId, agent?.provider, agent?.sessionId);
       const workAt = lastWorkAt(agentId);
@@ -569,7 +569,7 @@ export function installEngine(): void {
       if (switchingHeld(id) && !expireSwitchHold(id, Date.now())) {
         return `a model switch for ${id} is already in flight`;
       }
-      if (limitWaits.has(id) && !force) return `${id} is held at a usage limit, not hung; pass force:true to restart anyway`;
+      if (activeLimitHold(limitWaits.get(id), Date.now()) && !force) return `${id} is held at a usage limit, not hung; pass force:true to restart anyway`;
       return null;
     },
     writeHandoff: async (id, data) => {
@@ -1017,11 +1017,13 @@ export function switchingHeld(id: string): boolean {
 }
 
 /** An agent's stall work and keys. The beat compares the key the nudge recorded, so both read it here. */
-export function stallWorkOf(agentId: string, tasks: ReturnType<typeof tasksOf>, onHold: boolean): StallWork & { open: NudgeCard[] } {
+export function stallWorkOf(agentId: string, tasks: ReturnType<typeof tasksOf>, onHold: boolean, now: number): StallWork & { open: NudgeCard[] } {
   const sdkEnrolled = (): boolean => (readConfig().agentSdkAgents ?? []).includes(agentId);
   const open = openCards(agentId, tasks as unknown as NudgeCard[]);
   const work = stallWorkFor({
-    agentId, paused: onHold || closingTime.isActive() || (switchingHeld(agentId) && !sdkEnrolled()), tasks, inbox: hive.inbox(agentId),
+    agentId, paused: onHold || closingTime.isActive() || (switchingHeld(agentId) && !sdkEnrolled()), tasks, inbox: hive.inbox(agentId), now,
+    // As on the fleet row, the roster's limit wait says nothing about a headless wake that is running now.
+    limitWait: agentSdkScheduler.isRunning(agentId) ? undefined : limitWaits.get(agentId),
     waitingOnRun: unityBroker.waitingCardIds(agentId), campHeld: campHeldCardIds(agentId, tasks, hive, checkpointRestarts.has(agentId)),
     // A card set the Boss was told is stuck gets no rungs until it changes or the Boss acts (card 2401).
     stuckHeld: open.length > 0 && stuckEscalator.holds(agentId, open),

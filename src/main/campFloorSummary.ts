@@ -5,7 +5,7 @@ import * as path from 'node:path';
 import { readRestartPending, restartPendingLines } from './restartPending';
 import { readMergeOnly } from './mergeOnly';
 import { mergeOnlyLines } from '../shared/mergeOnly';
-import { stalledAgents } from './standupGate';
+import { fleetLimitHold, stalledAgents } from './standupGate';
 import { cardColumnsOf, computeWaitingOn, waitLabel } from '../shared/waitingOn';
 import { liveTimings } from './timings';
 import { readProjectFocus } from './projectFocus';
@@ -77,7 +77,8 @@ export function floorSummary(opts: FloorOptions): FloorResult {
       const stallCard = stalled.get(id);
       const stall = stallCard ? `STALLED on ${stallCard} (restart_agent)` : '';
       const jail = a.jailRefused && typeof a.jailRefused === 'object' ? `DOWN: sandbox refused spawn: ${String((a.jailRefused as { error?: unknown }).error)}` : '';
-      const details = [state, model, breaker, inbox, stall, jail].filter(Boolean).join(' | ');
+      const held = fleetLimitHold(a, Date.now()) ?? '';
+      const details = [state, model, breaker, inbox, stall, held, jail].filter(Boolean).join(' | ');
       lines.push(`- ${name} [${id}] (${role}) | ${details}`);
     }
   } else {

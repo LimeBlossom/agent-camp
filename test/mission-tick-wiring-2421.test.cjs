@@ -9,6 +9,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const loadTs = require('../test-support/load-ts.cjs');
 const { indexSource } = require('../test-support/main-source.cjs');
 
 const ROOT = path.join(__dirname, '..');
@@ -119,6 +120,7 @@ function standupContext(scan) {
     findProjects: ranOnMain('findProjects'),
     scanStrayFiles: ranOnMain('scanStrayFiles'),
     vaultCitedScratchPaths: ranOnMain('vaultCitedScratchPaths'),
+    reclaimUnityCaches: ranOnMain('reclaimUnityCaches'),
     runReclaim: ranOnMain('runReclaim'),
     runScratchHolding: ranOnMain('runScratchHolding'),
     runStandupScanOffMain: (input, log, opts) => { calls.scans.push({ input, opts }); return scan(log); },
@@ -164,6 +166,62 @@ test('a failed off-main scan still sends the standup, without the section', asyn
   assert.equal(leftovers, null);
   assert.equal(cleanup, false);
   assert.equal(head, null);
+});
+
+test('a killed scan is handed to the standup as its own argument', async () => {
+  const { context, calls } = standupContext(() => Promise.resolve({ leftovers: null, cleanup: false, head: 'HEAD', killed: 'KILLED' }));
+  context.sendOpsStandup(standup);
+  await flush(); await flush();
+  assert.deepEqual(calls.withArgs.map((args) => args.slice(1)), [[null, false, 'HEAD', 'KILLED']]);
+});
+
+test('a killed scan reaches the Boss on an unchanged floor, and so does an identical kill an hour later', () => {
+  const { runOpsStandup, standupProblems, standupSweepDeps } = loadTs('src/main/standupGate.ts');
+  const { killedProblem } = loadTs('src/main/standupScan.ts');
+  const kv = new Map();
+  const sent = [];
+  const logged = [];
+  const context = vm.createContext({
+    runOpsStandup, standupProblems, standupSweepDeps,
+    lastDoneToBossTimes: () => new Map(),
+    STANDUP_DONE_LOG_ROWS: 10,
+    STANDUP_MARK_KV_KEY: 'mark',
+    SYSTEM_SENDERS: new Set(['scheduler']),
+    persist: { getKv: (k) => kv.get(k), setKv: (k, v) => { kv.set(k, v); } },
+    engineWindows: () => ({}),
+    exhaustedEngines: () => ({}),
+    liveTimings: () => ({ stallAfterMs: 1_800_000 }),
+    unityBroker: { activeRuns: () => [] },
+    hive: {
+      registry: () => ({ godId: 'god' }),
+      logTail: () => [],
+      tasks: () => ({ tasks: [] }),
+      fleet: () => ({ agents: [] }),
+      appendLog: (row) => { logged.push(row.kind); },
+      fileHandled() {},
+      send: (msg) => { sent.push(msg); }
+    }
+  });
+  vm.runInContext(fnJs('sendOpsStandupWith'), context);
+  const hour = (killed) => context.sendOpsStandupWith(standup, null, false, null, killed);
+
+  hour(null);
+  hour(null);
+  assert.deepEqual(logged, ['standup-acked', 'standup-skipped'], 'the floor is quiet and unchanged');
+  assert.equal(sent.length, 0);
+
+  const at = Date.parse('2026-12-23T16:58:00Z');
+  const kills = [at, at + 3_600_000].map((ms) => killedProblem('checking worktrees', 900_000, ms));
+  kills.forEach(hour);
+  assert.equal(sent.length, 2, 'each kill sends a standup');
+  sent.forEach((msg, i) => {
+    assert.equal(msg.bossKind, 'standup', 'a standup the Boss reads, not a digest line');
+    assert.ok(msg.body.includes(`Needs you:\n- ${kills[i]}`));
+  });
+  assert.match(sent[0].body, /cut short at 2026-12-23 10:58 CST: it was killed after 15 min while checking worktrees/);
+
+  hour(null);
+  assert.equal(sent.length, 2, 'an hour whose scan finishes sends nothing');
 });
 
 test('the scan child is a main build entry', () => {

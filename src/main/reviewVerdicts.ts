@@ -1,7 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import type { HiveStore } from './hiveSeams';
-import { reviewVerdictOf } from '../shared/closeFields';
+import { reviewVerdictOf, reviewVerdictsError } from '../shared/closeFields';
 
 /** The disk calls the verdict files need; HiveManager passes its store so a test can swap in memory. */
 export type VerdictStore = Pick<HiveStore, 'readText' | 'writeText' | 'rename'>;
@@ -132,6 +132,31 @@ export function writeReviewVerdicts(root: string, verdicts: Record<string, unkno
   const tmp = `${file}.tmp`;
   store.writeText(tmp, JSON.stringify(cur, null, 1));
   store.rename(tmp, file);
+}
+
+const verdictWord = (v: unknown): unknown => (isRecord(v) ? v.verdict : v);
+
+/** Ids of the findings the card's recorded verdicts (card.reviewVerdicts) call real, at whatever head they were found. */
+export function realFindingIds(card: object): string[] {
+  const v = (card as { reviewVerdicts?: unknown }).reviewVerdicts;
+  return isRecord(v) ? Object.entries(v).filter(([, x]) => verdictWord(x) === 'real').map(([id]) => id) : [];
+}
+
+/** Later verdicts laid over earlier ones. "unjudged" never clears a real one: that would drop the finding with no judgment. */
+export function withVerdicts(prior: unknown, next: unknown): Record<string, unknown> {
+  const out: Record<string, unknown> = isRecord(prior) ? { ...prior } : {};
+  for (const [id, v] of Object.entries(isRecord(next) ? next : {})) {
+    if (verdictWord(v) === 'unjudged' && verdictWord(out[id]) === 'real') continue;
+    out[id] = v;
+  }
+  return out;
+}
+
+/** The findings still real once `given` is laid over the card's verdicts, with no existing follow-up card and outOfScope
+ *  reason. missed:true is a score of the review, so it settles nothing here. */
+export function unsettledRealFindings(card: object, given: unknown, cardExists: (id: string) => boolean): string[] {
+  const reviewVerdicts = withVerdicts((card as { reviewVerdicts?: unknown }).reviewVerdicts, given);
+  return realFindingIds({ reviewVerdicts }).filter((id) => reviewVerdictsError(reviewVerdicts, [id], cardExists) !== undefined);
 }
 
 /** A merge-review finding on a card's merged commits, as the Boss is shown it (card.mergeReview.findings). */

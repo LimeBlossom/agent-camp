@@ -79,7 +79,7 @@ export const PATCH_CARD_TOOL: McpToolDefinition = {
       needs: { type: ['array', 'null'], items: { type: 'string', enum: [...CARD_NEEDS] }, description: CARD_NEEDS_DESCRIPTION },
       dirtyWorktreeResolution: { type: ['string', 'null'], enum: ['keep', 'discard', null] },
       designRows: { type: 'array', items: { type: 'string' }, description: 'Narrow a passed design: the test names of the rows to keep' },
-      withdrawAsk: { type: 'object', description: 'Boss: take back your own unanswered ask to Lime', properties: { reason: { type: 'string' } }, required: ['reason'] },
+      withdrawAsk: { type: 'object', description: 'Boss: take back your ask or Camp\'s push ask', properties: { reason: { type: 'string' } }, required: ['reason'] },
       triageResolved: { type: 'boolean', enum: [true], description: 'Boss: the ruling is made; drop this card from the waiting-on-you list without a note' },
       blocksMergesOf: BLOCKS_MERGES_SCHEMA,
       writingLoadAccept: { type: 'boolean', enum: [true], description: 'Accept the commits held as "game-writing load could not be verified"; the merge resumes' },

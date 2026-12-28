@@ -131,6 +131,13 @@ export interface HiveMessage {
  *  the decision trail stays with the work it unblocked. */
 /** Card 827: what re-drives a done held at the merge gate (the merge review and merge run again with these). */
 export interface PlayerTextDone { sender: string; msg: HiveMessage; initial: { repo: string; branch: string; head: string; target: string; testLine: string; cardId?: string; worktree?: string } }
+export type HeldBranch = { repo?: string; branch?: string; worktree?: string; target?: string };
+
+/** The wait's held branch, while the head is still the one it was held at. */
+export function heldWork(wait: Partial<ReviewWait> | undefined, head: string | undefined): HeldBranch | undefined {
+  return wait && wait.head === head ? wait.work : undefined;
+}
+
 /** A card's review wait (card 858): by names who acts next, 'lime' (an open ASK ME) or a reviewer agent holding an open
  *  review card of it. ROUTE_PENDING (reviewWaitRoute.ts) is a planner's hand-off the router settles in the same pass. */
 export interface ReviewWait {
@@ -141,6 +148,8 @@ export interface ReviewWait {
   stage?: 'merge-review' | 'reviewer' | 'no-reviewer';
   reviewCard?: string;
   done?: { from: string; subject: string; body: string };
+  /** The branch a hold passed in. A re-open passes the head alone and reads it from here. */
+  work?: HeldBranch;
   doneAt?: number;
   merged?: { head: string; target: string; source?: string; repo?: string };
   /** Lime asks opened for this wait (a lost ask is asked again once). */
@@ -409,8 +418,8 @@ export interface HiveTask {
   dirtyWorktreeWait?: { holder: string; path: string; branch: string; head?: string; count: number; deadHolder: boolean; since: string; hash?: string; parkFailed?: boolean; own?: boolean };
   /** Holder worktrees the Boss answered keep for, as they were then (cardPark.applyAnswer). */
   dirtyWorktreeKept?: Array<{ path: string; head: string; hash: string }>;
-  /** Set when a live agent's worktree holds this card's branch and refused its start: a typed wait until that agent is gone, at rest off this card, or off the branch (liftBranchHeldWaits). */
-  branchHeldWait?: { holder: string; path: string; branch: string; since: string };
+  /** Set when a live agent's worktree holds this card's branch and refused its start: a typed wait until that agent is gone, at rest off this card, or off the branch; with runsOnly (the claimant's own card folder), until no Unity run is queued or running there (liftBranchHeldWaits). */
+  branchHeldWait?: { holder: string; path: string; branch: string; since: string; runsOnly?: boolean };
   /** Steps a worker finished with stepDone (taskPatch.ts); a tests step finishes with testsReady instead. */
   stepsDone?: Array<{ step: number; title: string; kind?: WorkKind; summary: string; by: string; at: string }>;
   /** Harness-owned: the tests-to-implementation checkpoint on this card (testsCheckpoint.ts). */

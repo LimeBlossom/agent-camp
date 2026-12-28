@@ -21,7 +21,7 @@ const STEPS = [{ title: 'one', kind: 'code' }, { title: 'two', kind: 'code' }, {
 const ready = (uncovered) => ({ branch: 'w1/x', worktree: '/tmp/w', head: HEAD, then: 'implement', uncovered, declaredAt: '2026-12-12T10:00:00.000Z' });
 const passed = (extra = {}) => ({ repo: '/r', worktree: '/tmp/w', branch: 'w1/x', target: 'lime/local', head: REVIEWED, ...extra });
 const card = (extra = {}) => ({ id: 'c1', title: 'c1', status: 'doing', assignee: 'w1', dependsOn: [], project: 'PokeCamp', kind: 'code', steps: STEPS, tokens: TOKENS, merges: [{ sha: HEAD, repo: '/r', target: 'lime/local' }], ...extra });
-const ctx = { findingIds: [], exists: () => true, branchFiles: () => [] };
+const ctx = { archived: () => false, findingIds: [], exists: () => true, branchFiles: () => [] };
 const byStep = (list) => Object.fromEntries(list.map((e) => [e.step, e.evidence]));
 
 test('every step tested at the tests-first head: coverage is derived and the card closes without the worker', () => {

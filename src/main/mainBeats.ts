@@ -44,9 +44,9 @@ import { noteTasksChanged, pollCodexIdle } from './mainNudges';
 export const STANDUP_MARK_KV_KEY = 'missions.opsStandup.lastDelivered';
 
 /** The standup's scan (git plus `du` over every worktree, the ledger, the vault) runs in a
- *  child process so Camp's main thread stays free; the child also removes finished scratch
- *  worktrees, reclaims idle Unity caches and holds idle scratch. The standup goes out without
- *  the section when the scan fails. */
+ *  child process so Camp's main thread stays free; the child also reclaims idle Unity caches,
+ *  removes finished scratch worktrees and holds idle scratch. A killed scan is a standup
+ *  problem, so it reaches the Boss on an unchanged floor too; the standup goes out without the section when the scan fails any other way. */
 export function sendOpsStandup(m: ScheduledMission): void {
   const hiveRoot = hive.root();
   if (!hiveRoot) { sendOpsStandupWith(m, null, false, null); return; }
@@ -54,7 +54,7 @@ export function sendOpsStandup(m: ScheduledMission): void {
   const input = { hiveRoot, registeredRepos, scratchRoot: hiveScratchRoot(), home: homedir(), strayDirs: strayWatchDirs(), scratchCleanup };
   const log = (e: Record<string, unknown>): void => { try { hive.appendLog(e); } catch { /* best-effort */ } };
   void runStandupScanOffMain(input, log, { script: join(__dirname, 'standupScanChild.js') }).then(
-    (r) => sendOpsStandupWith(m, r.leftovers, r.cleanup, r.head),
+    (r) => sendOpsStandupWith(m, r.leftovers, r.cleanup, r.head, r.killed),
     (e) => { console.error('[standup] scan', e); sendOpsStandupWith(m, null, false, null); }
   );
 }
@@ -76,8 +76,9 @@ export function lastDoneToBossTimes(rows: unknown[], godId: string): Map<string,
 
 /** `cleanup` is set when the tail lists something the Boss can act on now: a leftover
  *  safe to remove or a stray file. Stale leftovers alone never wake the Boss. `head`
- *  (the scratch clean-up, led by work not on the remote) goes above the body. */
-export function sendOpsStandupWith(m: ScheduledMission, leftovers: string | null, cleanup = !!leftovers, head: string | null = null): void {
+ *  (the scratch clean-up, led by work not on the remote) goes above the body. `killed`
+ *  (a scan that was killed) is a problem line, not head text: a sweep digest line is never shown to the Boss. */
+export function sendOpsStandupWith(m: ScheduledMission, leftovers: string | null, cleanup = !!leftovers, head: string | null = null, killed: string | null = null): void {
   const tail = leftovers ? `\n\n${leftovers}` : '';
   const top = head ? `${head}\n\n` : '';
   const godId = hive.registry().godId ?? 'god';
@@ -94,7 +95,10 @@ export function sendOpsStandupWith(m: ScheduledMission, leftovers: string | null
     now: () => Date.now(),
     usage: () => engineWindows(),
     exhausted: () => Object.keys(exhaustedEngines()),
-    problems: () => standupProblems(hive.fleet(), hive.tasks(), liveTimings().stallAfterMs / 1000, Date.now(), unityBroker.activeRuns(), { lastDoneToBossAt: (id) => doneAt.get(id) }),
+    problems: () => [
+      ...(killed ? [killed] : []),
+      ...standupProblems(hive.fleet(), hive.tasks(), liveTimings().stallAfterMs / 1000, Date.now(), unityBroker.activeRuns(), { lastDoneToBossAt: (id) => doneAt.get(id) })
+    ],
     // Card 2396: the sweep is the harness's; on a quiet floor runOpsStandup sends a report the Boss has not had as one digest line.
     ...standupSweepDeps({ label: m.label, godId, head, leftovers, cleanup, send: (msg) => hive.send(msg, 'scheduler') }),
     ack: (note) => hive.fileHandled({ to: 'god', act: 'inform', subject: `${m.label} (quiet, filed)`, body: note }, godId, 'scheduler')

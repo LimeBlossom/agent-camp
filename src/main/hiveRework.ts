@@ -31,7 +31,8 @@ import { mergeOnlyHolds } from '../shared/mergeOnly';
 import { workerWaitOf } from '../shared/waitingOn';
 import { workerFitsCard } from './poolAssignment';
 import type { PoolCard } from '../shared/poolCard';
-import { isVisualOrMergeAsk, isVisualReviewerRole, visualVerdictOf } from './visualVerdict';
+import { isVisualOrMergeAsk, isVisualReviewerRole, visualVerdictOf, visualVerdictsOf } from './visualVerdict';
+import { withdrawSentBackImageAsks } from './sentBackAsk';
 import { closeLeftoverAsk, failMergeAsk, unspentLimeEscalation } from './limeFailedAsk';
 import { higherTier } from '../shared/modelTiers';
 
@@ -132,7 +133,7 @@ export function routeHumanAnswer(this: HiveManager, taskId: string, q: string, a
   }
   // A card in merge review (typed review) without on_approve stays with the Boss and notifies the Boss only.
   if (APPROVAL_ANSWER.test(a) || (!action && !failed && inReview(task))) {
-    if (!this.validReviewWait(task)) this.routeReviewWait(task.id, { cause: 'approval-no-action', reason: `Lime answered "${a.slice(0, 120)}" with no merge action on the card` });
+    if (!this.validReviewWait(task)) this.routeReviewWait(task.id, { cause: 'approval-no-action', reason: `Lime answered "${a.slice(0, 120)}" with no merge action on the card`, bossKnows: true });
     return toBoss();
   }
   const spent: Partial<HiveTask> = { ...(action ? { approveAction: undefined, spentApproveAction: action } : {}), ...failed };
@@ -635,7 +636,10 @@ export function sendBackCapHold(this: HiveManager, sender: string, msg: HiveMess
   const judged = visualVerdictOf(card);
   const priorVerdict = judged && sendBackVoidsPass.call(this, sender) ? judged : undefined;
   this.patchTask(card.id, { review: undefined, verifying: undefined, reviewPassed: undefined, ...(priorVerdict ? { visualVerdict: undefined } : {}), bossTriage: { at: new Date().toISOString(), reason } });
-  if (priorVerdict) this.appendLog({ kind: 'visual-verdict-voided', id: card.id, cause: 'reviewer-send-back', prior: priorVerdict, from: sender, capped: true });
+  if (priorVerdict) {
+    this.appendLog({ kind: 'visual-verdict-voided', id: card.id, cause: 'reviewer-send-back', prior: priorVerdict, from: sender, capped: true });
+  }
+  withdrawSentBackImageAsks.call(this, card.id, visualVerdictsOf(card), sender);
   this.appendLog({ kind: 'rework-capped', from: sender, id: card.id, sendBacks: card.sendBacks ?? 0, cap: REVIEW_SEND_BACK_CAP });
   const earlier = (Array.isArray(card.sendBackHistory) ? card.sendBackHistory : []).slice(-REVIEW_SEND_BACK_CAP)
     .map((h) => `- ${oneLine(String((h as { answer?: unknown }).answer ?? ''), 600)}`);

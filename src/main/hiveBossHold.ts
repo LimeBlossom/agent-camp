@@ -1,6 +1,7 @@
 // HiveManager: route a Boss hold to where it can be acted on (cards held for the Boss rot, so only a ruling stays there).
 // Each function is a HiveManager method; hive.ts keeps a one-line delegate, so call it as this.name().
-import { type BossHoldCause, classifyBossHold, openBossHolds, bossHoldsSection as holdsSectionText } from '../shared/bossHold';
+import { type BossHoldCause, classifyBossHold, cardsHeldForBoss } from '../shared/bossHold';
+import { bossCompactResumeText } from '../shared/hiveNudge';
 import * as fs from 'node:fs';
 import { type JudgedStill, copyAndEmbedImages } from './campTools';
 import { mergeAskOwed, approvalAskBody, approvalReviewMedia, approvalWorkerLine, askNeedsMedia, noReviewImageInstruction, approvalSourceOf, rebaseInstruction } from './bossHoldRouting';
@@ -180,8 +181,8 @@ export function sweepBossHolds(this: HiveManager): string[] {
   return routed;
 }
 
-/** The post-compact list of cards still held for the Boss, oldest first ('' when none). */
-export function bossHoldsSection(this: HiveManager): string {
+/** The post-compact line for the Boss, naming the cards held for it ('' when none: then nothing is sent). */
+export function bossCompactLine(this: HiveManager): string {
   const ledger = (this.readLedger() ?? []) as HiveTask[];
-  return holdsSectionText(openBossHolds(ledger), Date.now());
+  return bossCompactResumeText(cardsHeldForBoss(ledger));
 }

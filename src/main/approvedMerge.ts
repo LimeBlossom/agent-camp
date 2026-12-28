@@ -25,8 +25,9 @@ import { gateResolutionsOf, resolvedFromChain, type GateResolution } from './gat
 import { describeChanges, realChangesSync } from './unityNoise';
 import { GIT_SYNC_MAX_BUFFER, removeCleanWorktree } from './worktreeRemove';
 import { withRepoMergeLock } from './repoMergeLock';
-import { agentsWithCwdUnder, ignoredNonCache, openCardsReferencing, processCwdsUnder, quoteNames, realpathOrNull } from './worktreeCloseout';
+import { agentsWithCwdUnder, listNonCache, openCardsReferencing, processCwdsUnder, quoteNames, realpathOrNull } from './worktreeCloseout';
 import { removeWorktreeGuarded } from './worktreeGuard';
+import type { MainCopyMemory } from './mainCopies';
 
 export interface PendingRebase {
   approvedAt: string;
@@ -753,6 +754,8 @@ export interface CleanupResult {
   disabled?: boolean;
   /** Kept only because an agent or process works in it right now: the same closeout can succeed later. */
   inUse?: boolean;
+  /** Kept only because its files are still being compared with the main checkout's: ask again later. */
+  comparing?: boolean;
 }
 
 export const CLEANUP_DISABLED_REASON = 'post-merge cleanup is off (config harnessMergeCleanup)';
@@ -776,6 +779,9 @@ export interface CloseoutOptions {
   /** The head the merge was made from. The harness can land it as other commits (a resolved conflict, a cherry-pick),
    *  so a tree still at `source` has landed once `head` is on `target`. */
   source?: string;
+  /** Set by the hive host: copies of main's files are compared in the background and the result says `comparing`
+   *  until that ends. Unset reads them in place, blocking for up to minutes. */
+  mainCopies?: MainCopyMemory;
 }
 
 /** The one post-merge closeout. Removes the worker's worktree only when every check holds:
@@ -784,7 +790,8 @@ export interface CloseoutOptions {
  *  an ancestor of the target (or its tip is `source` and the merged head is on the target; with `picked`, patch-identical
  *  copies of its commits also do),
  *  no registered agent or running process works in it, no
- *  open card names it, and its ignored files are all regenerable caches. Regenerable Unity noise
+ *  open card names it, and its ignored files are all regenerable caches or byte-identical to the main
+ *  checkout's. That check stays last, so nothing runs between it and the removal. Regenerable Unity noise
  *  (.meta rewrites, embedded package copies, lock drift) does not count as a change. With `dropped`
  *  the merged-into-target checks give way to one: the local branch, which is kept, holds the tip. `git worktree
  *  remove` runs without --force, except for a tree holding submodules, which git refuses
@@ -844,12 +851,14 @@ export function cleanupMergedWorktree(o: CloseoutOptions): CleanupResult {
   if (procs.pids.length) return { ...keep(`process ${procs.pids.slice(0, 5).join(', ')} has its cwd in it (in use)`), inUse: true };
   const cards = openCardsReferencing(o.tasks ?? [], o.worktree);
   if (cards.length) return keep(`open card ${cards.join(', ')} still references it`);
-  const ignored = ignoredNonCache(wt, (args) => {
+  const ignored = listNonCache(wt, (args) => {
     const r = git(wt, args);
     return r.status === 0 ? r.stdout : null;
   });
   if ('error' in ignored) return keep(ignored.error);
-  if (ignored.files.length) return keep(`it holds ignored files that are not regenerable caches and need an audit: ${quoteNames(ignored.files)}`);
+  const files = o.mainCopies ? ignored.list.filesFrom(o.mainCopies) : ignored.list.files();
+  if (files === null) return { ...keep('its ignored files are still being compared with the main checkout; the harness checks again later'), comparing: true };
+  if (files.length) return keep(`it holds ignored files that are not regenerable caches and need an audit: ${quoteNames(files)}`);
 
   const rm = removeCleanWorktree(o.repo, wt, git);
   if (!rm.ok) return keep(`git worktree remove refused: ${rm.error}`);

@@ -10,6 +10,7 @@ const { spawnSync } = require('node:child_process');
 const loadTs = require('../test-support/load-ts.cjs');
 const rmTree = require('../test-support/rm-tree.cjs');
 const { landAndPush, LAND_ROUTES } = loadTs('src/main/mergeLandPush.ts');
+const { remoteAlreadyAt } = loadTs('src/main/pushTarget.ts');
 
 const TARGET = 'master';
 const ROOT = path.join(__dirname, '..');
@@ -85,6 +86,46 @@ test('a failed push keeps the local merge (never rewound, never forced) and file
   assert.ok(d.asks[0].includes(TARGET), 'the ASK ME names the target');
   assert.equal(d.logs[0].state, 'push-failed');
   assert.equal(d.logs[0].route, 'merge-tool');
+});
+
+/** Another push moves the remote ref to `ref` between this push's read of it and its write. */
+function raceRemoteTo(bare, ref) {
+  const hook = path.join(bare, 'hooks', 'update');
+  fs.mkdirSync(path.dirname(hook), { recursive: true });
+  fs.writeFileSync(hook, `#!/bin/sh\nexec git update-ref "$1" ${ref}\n`, { mode: 0o755 });
+}
+
+test('a push refused because the remote already holds the pushed commit counts as pushed and asks nothing', (t) => {
+  const { repo, bare } = fixture(t, { upstream: true });
+  const head = landFastForward(repo);
+  raceRemoteTo(bare, '"$3"');
+  const d = deps();
+  const out = landAndPush({ route: 'merge-tool', repo, target: TARGET, head, cardId: 'task-4' }, d);
+  assert.equal(git(bare, 'rev-parse', TARGET), head, 'the remote holds the commit');
+  assert.equal(out.state, 'pushed', out.pushError);
+  assert.deepEqual(d.asks, []);
+});
+
+test('a push refused because the remote holds a different commit still fails and asks', (t) => {
+  const { repo, bare } = fixture(t, { upstream: true });
+  git(repo, 'checkout', '-q', '-b', 'other');
+  git(repo, 'commit', '-q', '--allow-empty', '-m', 'other');
+  git(repo, 'push', '-q', 'origin', 'other');
+  git(repo, 'checkout', '-q', TARGET);
+  const head = landFastForward(repo);
+  raceRemoteTo(bare, 'refs/heads/other');
+  const d = deps();
+  const out = landAndPush({ route: 'merge-tool', repo, target: TARGET, head, cardId: 'task-5' }, d);
+  assert.equal(out.state, 'push-failed');
+  assert.equal(d.asks.length, 1);
+});
+
+test('remoteAlreadyAt reads the commit only from a lock refusal on the pushed ref', () => {
+  const at = '4d5fd39b7'.padEnd(40, '0');
+  const line = (ref) => ` ! [remote rejected] lime/local -> lime/local (cannot lock ref '${ref}': is at ${at} but expected ${'1'.repeat(40)})`;
+  assert.equal(remoteAlreadyAt(line('refs/heads/lime/local'), 'refs/heads/lime/local'), at);
+  assert.equal(remoteAlreadyAt(line('refs/heads/other'), 'refs/heads/lime/local'), undefined);
+  assert.equal(remoteAlreadyAt('fatal: could not read from remote repository', 'refs/heads/lime/local'), undefined);
 });
 
 test('a target with no upstream is local only: no push, no ASK ME, not a failure', (t) => {

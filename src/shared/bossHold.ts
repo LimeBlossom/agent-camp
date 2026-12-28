@@ -58,6 +58,11 @@ export function openBossHolds(tasks: readonly unknown[]): BossHoldLine[] {
   return out.sort((a, b) => (a.at || '~').localeCompare(b.at || '~') || a.id.localeCompare(b.id));
 }
 
+/** Ids of open cards held for the Boss itself, oldest first. A card waiting on Lime is not the Boss's to clear, so it is left out. */
+export function cardsHeldForBoss(tasks: readonly unknown[]): string[] {
+  return openBossHolds(tasks).filter((h) => h.waitingOn !== 'lime').map((h) => h.id);
+}
+
 function ageOf(at: string, nowMs: number): string {
   const ms = nowMs - Date.parse(at);
   if (!Number.isFinite(ms) || ms < 0) return 'age unknown';

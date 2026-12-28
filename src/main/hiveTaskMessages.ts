@@ -21,7 +21,7 @@ import type { NudgeCard } from './todoNudge';
 import { type QueuedCampSuite, approvalPendingReason, cardBranchIntegrated, closeMergeOutcome, needsLimeApproval, resolveRepoKind } from './harnessFfMerge';
 import { RESTART_AGENT_ACT, validateRestartRequest } from './agentRestart';
 import { RESTART_CAMP_ACT, type RestartResult, validateCampRestart } from './campRestart';
-import { REVIEW_VERDICTS_ACT, findingIdsForCard, judgeableFindingIds, mayScoreReviewVerdicts, mergesOf, reviewVerdictsRequest, writeReviewVerdicts } from './reviewVerdicts';
+import { REVIEW_VERDICTS_ACT, findingIdsForCard, judgeableFindingIds, mayScoreReviewVerdicts, mergesOf, reviewVerdictsRequest, withVerdicts, writeReviewVerdicts } from './reviewVerdicts';
 import { RUN_CREDITS_CARD_ACT, validateCreditsCardRunRequest } from '../shared/creditsCardRun';
 import { RosterStore } from './roster';
 import { lastRosterRow, unarchivedRosterRow } from './rosterRestore';
@@ -30,6 +30,7 @@ import { agentStamp } from './agentTime';
 import { branchesFollowHolder } from './branchTakeover';
 import { cardRelationError, editCardRelations } from '../shared/cardRelations';
 import { artifactNeedFor } from './artifactCard';
+import { addPendingCleanup } from './cleanupRetry';
 import { cleanupMergedWorktree } from './approvedMerge';
 import { carryToReviewedHead } from './symptomHold';
 import { dispatcherEditRefusal } from '../shared/bossLane';
@@ -43,6 +44,8 @@ import {
   hasValidVisualPass,
   noVisualVerdictInstruction
 } from './visualVerdict';
+import { withdrawNote } from './withdrawAsk';
+import type { TaskLike } from '../shared/taskDeps';
 import { keeperOf } from './vaultKeeper';
 import { vaultPassOf } from '../shared/vaultPass';
 import { isBacklogged } from '../shared/backlog';
@@ -110,9 +113,13 @@ export function closeDroppedWorktree(this: HiveManager, card: HiveTask): void {
     const agents = Object.entries(this.registry().agents ?? {}).map(([aid, a]) => ({ id: aid, cwd: a.cwd }));
     const cleanup = cleanupMergedWorktree({
       repo: main, worktree: ready.worktree, branch: ready.branch, target: '', head: '', dropped: true, workerId,
-      enabled: this.approvedMergeDeps.cleanup?.() === true, scratchRoot: this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot(), tasks: ledger, agents
+      enabled: this.approvedMergeDeps.cleanup?.() === true, scratchRoot: this.approvedMergeDeps.scratchRoot ?? hiveScratchRoot(), tasks: ledger, agents, mainCopies: this.mainCopies
     });
-    this.appendLog({ kind: 'dropped-cleanup', id: card.id, worktree: ready.worktree, removed: cleanup.removed, reason: cleanup.reason });
+    this.appendLog({ kind: 'dropped-cleanup', id: card.id, worktree: ready.worktree, removed: cleanup.removed, reason: cleanup.reason, ...(cleanup.comparing ? { retry: true } : {}) });
+    const root = this.root();
+    if (cleanup.comparing && root) {
+      try { addPendingCleanup(root, { id: card.id, repo: main, worktree: ready.worktree, branch: ready.branch, target: '', head: '', workerId, dropped: true }, Date.now()); } catch { /* a failed store leaves the tree */ }
+    }
   });
 }
 
@@ -217,7 +224,7 @@ export function planTaskEdit(this: HiveManager, sender: string, act: TaskAct, ra
   const mark = validateProjectFocus((body as { blocksMergesOf?: unknown } | null | undefined)?.blocksMergesOf, getValidProjects(this.root() ?? undefined));
   const refusal = dispatcherRefusal ?? shelved.error ?? (mark.ok ? undefined : mark.error);
   let plan: TaskPlan = refusal ? { ok: false, reason: refusal } : ledger
-    ? planTaskMessage({ act, body, sender, senderRole: reg.agents[sender]?.role, isBoss, doneAutoBlock, tasks: ledger, now: new Date().toISOString(), closingTime, ...this.poolEditSources(), poolWorkers: this.poolWorkerCountSource?.(), spawnedWorkers: this.spawnedWorkersList(), escalationTarget: (card) => this.escalationTargetFor(card.assignee), dirtyFiles: (card) => this.dirtyCardFiles(sender, card), reviewFindingIds: (card) => findingIdsForCard(this.root() ?? undefined, card), reviewerId: reviewerSeatIdsOf(reg.agents as never), branchHead: (d) => this.suiteDeclineBranchHead(d.repo, d.branch), unityInFlight: (agentId, cardId) => unityWaitingCardIds(this.root(), agentId).has(cardId), heldDoneOn: (cardId) => { this.loadPieceHeldDones(); return this.pieceHeldDones.get(cardId); } })
+    ? planTaskMessage({ act, body, sender, senderRole: reg.agents[sender]?.role, isBoss, doneAutoBlock, tasks: ledger, now: new Date().toISOString(), closingTime, ...this.poolEditSources(), poolWorkers: this.poolWorkerCountSource?.(), spawnedWorkers: this.spawnedWorkersList(), escalationTarget: (card) => this.escalationTargetFor(card.assignee), dirtyFiles: (card) => this.dirtyCardFiles(sender, card), reviewFindingIds: (card) => findingIdsForCard(this.root() ?? undefined, card), reviewerId: reviewerSeatIdsOf(reg.agents as never), archivedCard: (id) => !!this.archivedCard(id), branchHead: (d) => this.suiteDeclineBranchHead(d.repo, d.branch), unityInFlight: (agentId, cardId) => unityWaitingCardIds(this.root(), agentId).has(cardId), heldDoneOn: (cardId) => { this.loadPieceHeldDones(); return this.pieceHeldDones.get(cardId); } })
     : { ok: false, reason: 'tasks.json is unreadable right now; send the same message again in a minute' };
   if (plan.ok && plan.kind === 'patch' && !isBoss && plan.patch.stepsDone) {
     const hold = this.baseCheckHold(sender, plan.id);
@@ -554,6 +561,10 @@ function applyEditSteps(this: HiveManager, progress: EditProgress, sender: strin
   // A Unity park keeps the card's status (taskPatch.ts): the reply names the status it has now, so the worker does not park again.
   const parkedOnUnity = !reason && plan.ok && plan.kind === 'patch' && (plan.patch as { unityBroker?: unknown }).unityBroker !== undefined;
   const parkedStatus = parkedOnUnity ? ((this.cardRecord(String(plan.id)) as unknown as { status?: string } | null)?.status ?? 'doing') : '';
+  if (!reason && plan.ok && applied && (sentBody as { withdrawAsk?: unknown } | undefined)?.withdrawAsk !== undefined) {
+    const tasks = (this.tasks() as { tasks?: TaskLike[] }).tasks ?? [];
+    return { ...outcome, note: withdrawNote(this.cardRecord(String(plan.id)) as unknown as Record<string, unknown>, tasks) };
+  }
   if (!reason) return closeNote ? { ...outcome, note: closeNote } : parkedOnUnity ? { ...outcome, note: `parked on your Unity run: the card stays ${parkedStatus} and no re-park is needed` } : outcome;
   const refusalMail = { subject: `${act} refused${plan.id ? ` for ${plan.id}` : ''}: ${reason}`, body: taskRefusalBody(act, body, reason) };
   if (!awaited) this.deliverTaskRefusalMail(sender, refusalMail);
@@ -827,7 +838,7 @@ export function recordVerdictsOnOwningCards(this: HiveManager, root: string, by:
     const prior = (card as { reviewVerdicts?: unknown }).reviewVerdicts;
     const kept = reviewerSeatIdsOf(this.registry().agents as never).includes(String(card.reviewVerdictsBy)) && prior && typeof prior === 'object' && !Array.isArray(prior) ? prior as Record<string, unknown> : {};
     const mine = Object.fromEntries(owned.map((id) => [id, verdicts[id]]));
-    this.patchTask(card.id, { reviewVerdicts: { ...kept, ...mine }, reviewVerdictsBy: by } as Partial<HiveTask>);
+    this.patchTask(card.id, { reviewVerdicts: withVerdicts(kept, mine), reviewVerdictsBy: by } as Partial<HiveTask>);
   }
 }
 

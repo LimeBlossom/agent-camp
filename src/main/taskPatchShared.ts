@@ -125,6 +125,8 @@ export interface TaskMessageInput {
   escalationTarget?: (card: Raw) => EscalationTarget | undefined;
   /** Ids of the merge-review findings on the card's merged commits; a Boss close must judge each (reviewVerdicts). */
   reviewFindingIds?: (card: Raw) => readonly string[];
+  /** A follow-up card that has left the live ledger for the done archive still settles a real finding. */
+  archivedCard?: (id: string) => boolean;
   /** Card 2441: the floor's reviewer; a close then counts only the merge-review verdicts it set (reviewVerdictsBy). */
   reviewerId?: string | readonly string[];
 }

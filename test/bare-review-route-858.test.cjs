@@ -272,14 +272,15 @@ test('requeue sets by only to a live reviewer', async (t) => {
   assert.notEqual(c.review.by, from);
   assert.ok(hive.reviewerLive(c.review.by));
 });
-test('no live reviewer opens a Lime ask', async (t) => {
+test('no live reviewer leaves the card waiting for one, with no Lime ask', async (t) => {
   const { hive, card } = await floor(t, [bare()]);
   hive.routeReviewWait('c1', { cause: 'auto-merge-refused' });
   hive.agentOff = () => true;
   hive.revalidateReviewWait('c1', 'reassigned');
   const c = card('c1');
-  assert.equal(c.review.by, 'lime');
-  assert.ok((c.humanQA ?? []).some((q) => !q.answeredAt && /no reviewer/i.test(q.q)));
+  assert.equal(c.review.stage, 'no-reviewer');
+  assert.ok(hive.validReviewWait(c));
+  assert.equal((c.humanQA ?? []).length, 0);
 });
 test('lime answer clears by and routes', async (t) => {
   const { hive, card } = await floor(t, [bare()]);

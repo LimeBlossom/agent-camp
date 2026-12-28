@@ -75,12 +75,9 @@ test('the boss nudge never says to message god, the worker nudge never names god
   assert.equal(isInboxNudge(boss), true, 'still recognised by the one-pending rule');
 });
 
-test('the Boss compact resume is a work-start prompt: delivered normally, dropped at closing time', () => {
+test('the Boss compact line is a work-start prompt: delivered normally, dropped at closing time', () => {
   const { bossCompactResumeText, isWorkStartPrompt, nudgeForWakeMode } = loadTs('src/shared/hiveNudge.ts');
-  const text = bossCompactResumeText('/hive/agents/god', '');
-  assert.match(text, /\/hive\/agents\/god\/boss-tasks\.md/);
-  assert.doesNotMatch(text, /every worker/, 'the Decider no longer sweeps the floor after a compaction');
-  assert.match(text, /Pichu, the Dispatcher/);
+  const text = bossCompactResumeText(['b1']);
   assert.equal(isWorkStartPrompt(text), true);
   assert.equal(isInboxNudge(text), false);
   assert.equal(nudgeForWakeMode(text, 'normal', [], 'boss'), text);

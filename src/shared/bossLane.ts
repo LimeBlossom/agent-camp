@@ -124,7 +124,8 @@ export const DISPATCHER_TOOL_REFUSAL = (tool: string): string =>
 /** Card fields only the Decider sets: closes, verdicts, approvals and merge calls. */
 export const DECIDER_ONLY_CARD_FIELDS: readonly string[] = [
   'supersededBy', 'approveAction', 'approvalRequired', 'reviewPassed', 'reviewVerdicts', 'merge',
-  'writingLoadAccept', 'netAllow', 'dirtyWorktreeResolution', 'triageResolved', 'videoEvidence', 'noVideoReason', 'humanQAAppend', 'owedQuestionSettled'
+  'writingLoadAccept', 'netAllow', 'dirtyWorktreeResolution', 'triageResolved', 'videoEvidence', 'noVideoReason', 'humanQAAppend', 'owedQuestionSettled',
+  'withdrawAsk'
 ];
 
 /** Why Pichu may not make this card edit, or null when it may. Pichu assigns and patches; Pikachu creates, closes and rules. */

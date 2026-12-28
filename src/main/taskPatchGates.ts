@@ -13,7 +13,7 @@ import { Raw, TaskMessageInput, BranchHeadRead, isRaw, text } from './taskPatchS
 export const UNJUDGED_CLAIM = 'Merge-review verdicts are the reviewer\'s to set; a close over unjudged findings is refused';
 
 /** Why a close leaves merge-review findings unjudged or a real one neither fixed nor out of scope on a follow-up card, or undefined. */
-export function reviewVerdictsCloseError(card: Raw, b: Raw, cards: readonly Raw[], findingIds: readonly string[], reviewerId?: string | readonly string[]): string | undefined {
+export function reviewVerdictsCloseError(card: Raw, b: Raw, cards: readonly Raw[], findingIds: readonly string[], reviewerId: string | readonly string[] | undefined, archived: (id: string) => boolean): string | undefined {
   if (b.merge === false || card.merge === false) return undefined;
   const seats = typeof reviewerId === 'string' ? [reviewerId] : (reviewerId ?? []);
   const seat = seats.length ? seats.join(' or ') : undefined;
@@ -21,7 +21,7 @@ export function reviewVerdictsCloseError(card: Raw, b: Raw, cards: readonly Raw[
   const given = seat
     ? (typeof card.reviewVerdictsBy === 'string' && seats.includes(card.reviewVerdictsBy) ? card.reviewVerdicts : undefined)
     : (b.reviewVerdicts !== undefined ? b.reviewVerdicts : card.reviewVerdicts);
-  const e = reviewVerdictsError(given, findingIds, (id) => cards.some((c) => c.id === id));
+  const e = reviewVerdictsError(given, findingIds, (id) => cards.some((c) => c.id === id) || archived(id));
   return e ? `card ${String(card.id)} cannot be closed: ${e}${seat ? ` (merge-review verdicts come from the reviewer, ${seat}: it records them with its review_verdict tool, finding + verdict, and no review card is needed)` : ''}` : undefined;
 }
 
@@ -189,7 +189,7 @@ export function tokensCloseError(id: string, card: Raw, b: Raw): string | undefi
 
 /** Why a close patch fails the typed fields, judged on the card and the whole ledger: the one check the planner
  *  and the patch_card tool share. */
-export function closeFieldsReason(card: Raw, b: Raw, cards: Raw[], findingIds: readonly string[] = [], reviewerId?: string | readonly string[]): string | undefined {
+export function closeFieldsReason(card: Raw, b: Raw, cards: Raw[], archived: (id: string) => boolean, findingIds: readonly string[] = [], reviewerId?: string | readonly string[]): string | undefined {
   const id = String(card.id);
   if (b.tokens !== undefined) { const e = tokensError(b.tokens); if (e) return e; }
   if (b.coverage !== undefined) { const e = coverageError(b.coverage, ...stepsFor(cardSteps(withPatchSteps(card, b))), followUpError(cards, id)); if (e) return e; }
@@ -199,13 +199,15 @@ export function closeFieldsReason(card: Raw, b: Raw, cards: Raw[], findingIds: r
     const e = tokensCloseError(id, card, b);
     if (e) return e;
   }
-  const rv = reviewVerdictsCloseError(card, b, cards, findingIds, reviewerId);
+  const rv = reviewVerdictsCloseError(card, b, cards, findingIds, reviewerId, archived);
   if (rv) return rv;
   return uncoveredRefusal(card, b, cards);
 }
 
 export interface AutoCloseCtx {
   findingIds: readonly string[];
+  /** A follow-up card swept to the done archive still settles its finding. */
+  archived: (id: string) => boolean;
   /** Card 2441: the floor's reviewer seats, whose verdicts alone count. */
   reviewerId?: string | readonly string[];
   exists: (path: string) => boolean;
@@ -227,7 +229,7 @@ export function autoCloseVerdict(card: Raw, cards: Raw[], ctx: AutoCloseCtx): Au
   // A blocked card stays blocked until the Boss closes it, however complete its paperwork is.
   if (card.status === 'blocked') return boss('the card is blocked, so only the Boss closes it');
   // Judging findings and the video gate are Boss-only fields, so a card that owes either is the Boss's to close.
-  const owed = reviewVerdictsCloseError(card, {}, cards, ctx.findingIds, ctx.reviewerId);
+  const owed = reviewVerdictsCloseError(card, {}, cards, ctx.findingIds, ctx.reviewerId, ctx.archived);
   if (owed) return boss(owed);
   // Card 930: one fix-card gate. A missing or failing symptom check is the worker's; an unverified one or a missing video is the Boss's.
   const fix = fixCloseError(id, card, {}, ctx.exists);
@@ -235,7 +237,7 @@ export function autoCloseVerdict(card: Raw, cards: Raw[], ctx: AutoCloseCtx): Au
   const coverage = derivedCoverage(card);
   const cov = coverageError(coverage, ...stepsFor(cardSteps(card)), followUpError(cards, id));
   if (cov) return worker(cov);
-  const fields = closeFieldsReason(card, { status: 'done', coverage }, cards, ctx.findingIds, ctx.reviewerId);
+  const fields = closeFieldsReason(card, { status: 'done', coverage }, cards, ctx.archived, ctx.findingIds, ctx.reviewerId);
   if (fields) return worker(fields);
   const shot = screenshotCloseError(id, card, {}, ctx.branchFiles);
   if (shot) return worker(shot);

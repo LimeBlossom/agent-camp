@@ -33,7 +33,7 @@ test('a retry kept for a reason other than use is dropped, not retried forever',
 test('an entry past the give-up age is dropped without running the closeout', () => withRoot((root) => {
   addPendingCleanup(root, entry('/s/w/one'), NOW);
   let ran = 0;
-  const out = retryPendingCleanups(root, NOW + CLEANUP_RETRY_GIVE_UP_MS, () => { ran++; return { removed: false, reason: 'in use', inUse: true }; });
+  const out = retryPendingCleanups(root, NOW + CLEANUP_RETRY_GIVE_UP_MS, () => { ran++; return { removed: false, reason: 'still comparing', comparing: true }; });
   assert.equal(ran, 0);
   assert.equal(out[0].gaveUp, true);
   assert.deepEqual(readPendingCleanups(root), []);

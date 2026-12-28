@@ -1,8 +1,9 @@
 /** Card 858: no card waits on a bare Boss review. Every review wait names who acts next (review.by): a reviewer agent
  *  holding an open review card of the card, or 'lime' with an open ASK ME. A wait the harness could not settle goes to
- *  the next actor instead: the worker (with the reason), a reviewer, Lime, or the pool. rerouteBareReviews runs at
- *  startup and after every router pass, so a wait that stops being valid (reviewer gone, review card closed, ask lost
- *  or answered, persisted legacy wait) is rerouted within one pass. */
+ *  the next actor instead: the worker (with the reason), a reviewer, Lime, or the pool. With no live reviewer the card
+ *  waits for one (review.stage 'no-reviewer'); Lime is never asked to find one. rerouteBareReviews runs at startup and
+ *  after every router pass, so a wait that stops being valid (reviewer gone, review card closed, ask lost or answered,
+ *  persisted legacy wait) is rerouted within one pass. */
 import { hasOpenAsk } from '../shared/openAsk';
 import { classifyAskAnswer } from '../shared/askAnswerClass';
 import { liveMergeApproval } from '../shared/liveApproval';
@@ -14,20 +15,21 @@ import { branchInWorkerNamespace } from './doneCard';
 import { poolWorkError } from '../shared/poolCard';
 import { joinNote, planTaskMessage } from './taskPatch';
 import { askCostKey, costKey, costLine, costMarker, withCost } from './askCost';
-import type { HiveTask, ReviewWait } from './hiveTypes';
+import { heldWork, type HeldBranch, type HiveTask, type ReviewWait } from './hiveTypes';
 import type { HiveManager } from './hive';
 import { dropSentBackWork } from './sentBackWork';
 
 export type ReviewWaitCause = 'close-declined' | 'close-refused' | 'close-declined-late' | 'legacy-review' | 'approved-merge-failed' | 'infra-hold-cap'
   | 'net-higher-hold' | 'auto-merge-refused' | 'done-deferred' | 'ambiguous-approve' | 'approval-no-action' | 'done-auto-block' | 'tests-ready'
-  | 'review-passed-lost' | 'no-reviewer' | 'lime-answered' | 'lime-ask-lost' | 'unrouted';
-export type ReviewRoute = 'worker' | 'reviewer' | 'lime' | 'pool';
+  | 'review-passed-lost' | 'lime-answered' | 'lime-ask-lost' | 'unrouted';
+/** 'awaiting-reviewer': no reviewer is live, so the card waits for one. 'boss': no review, worker or pool could take it. */
+export type ReviewRoute = 'worker' | 'reviewer' | 'awaiting-reviewer' | 'lime' | 'pool' | 'boss';
 export type ReviewWaitEvent = 'reassigned' | 'review-card-closed' | 'lime-answered' | 'lime-ask-lost';
 
 export { ROUTE_PENDING };
 
 const WORKER_CAUSES = new Set<string>(['close-declined', 'close-refused', 'close-declined-late', 'review-passed-lost']);
-const LIME_CAUSES = new Set<string>(['approved-merge-failed', 'infra-hold-cap', 'net-higher-hold', 'ambiguous-approve', 'no-reviewer']);
+const LIME_CAUSES = new Set<string>(['approved-merge-failed', 'infra-hold-cap', 'net-higher-hold', 'ambiguous-approve']);
 const POOL_CAUSES = new Set<string>(['tests-ready']);
 /** A lost Lime ask is asked again once; a second loss sends the card to its worker. */
 const LIME_ASK_LIMIT = 2;
@@ -36,12 +38,16 @@ const ASK_REASON = 'Why it needs you:';
 const ACCEPT_MERGES = '(an accept merges through the gate)';
 /** Asks written before card 663 start with the card id and this tag; they are still withdrawn. */
 const LEGACY_ASK_TAG = 'review wait:';
+/** How older builds began the reason of an ask that only said no reviewer was live; the sweep retires those asks. */
+const NO_REVIEWER_REASON = 'no reviewer available';
+const NO_REVIEWER_NOTE = 'Retired: Camp waits for a reviewer itself, so there is nothing to answer.';
 /** A parked done (done-auto-block) or a tests handoff marks the card while its done still routes (merge evaluation,
  *  Camp suite, reviewer): that flow settles the wait. Only one still pending after this long is routed by the sweep. */
 export const PENDING_GRACE_MS = 2 * 60 * 60 * 1000;
 const IN_FLIGHT_CAUSES = new Set<string>(['done-auto-block', 'tests-ready']);
 
-type Opts = { cause: ReviewWaitCause | string; reason?: string; head?: string; testsReadyOnly?: boolean };
+/** `bossKnows`: the caller mails the Boss about this card itself, so a missing reviewer adds no second mail. */
+type Opts = { cause: ReviewWaitCause | string; reason?: string; head?: string; testsReadyOnly?: boolean; bossKnows?: boolean; work?: HeldBranch };
 
 const notesText = (n: unknown): string => (Array.isArray(n) ? n.join('\n') : typeof n === 'string' ? n : '');
 const closed = (c: HiveTask): boolean => c.status === 'done' || isBacklogged(c as never) || (c as { archived?: unknown }).archived === true;
@@ -89,26 +95,31 @@ export function resendOwner(hive: HiveManager, card: HiveTask): string {
   return Object.keys(agents).find((id) => !agents[id].archived && !agents[id].isGod && !isReviewerRole(agents[id].role) && branchInWorkerNamespace(branch, id, agents[id].name)) ?? '';
 }
 
+/** The worker a card goes back to, or '' when it goes to the pool. Card 3523: a handed-off card has no assignee. It goes
+ *  back to its author only when the pool could not claim it (a passed review or an approve action needs its branch holder). */
+function ownWorker(hive: HiveManager, card: HiveTask): string {
+  const held = typeof card.assignee === 'string' ? card.assignee : '';
+  const id = held || (poolWorkError(card as never) ? resendOwner(hive, card) : '');
+  const agent = id ? hive.registry().agents[id] : undefined;
+  return !agent || agent.isGod || agent.archived || id === hive.bossId() || isReviewerRole(agent.role) ? '' : id;
+}
+
 /** Hands a card whose review the harness could not settle to the next actor; returns the route taken. */
 export function routeReviewWait(this: HiveManager, cardId: string, opts: Opts): ReviewRoute | 'kept' | undefined {
   const card = cardOf(this, cardId);
   if (!card) return undefined;
   if (closed(card)) { this.clearReviewWait(cardId); return undefined; }
   let route = routeFor(opts.cause, opts);
-  // Card 3523: a handed-off card has no assignee. It goes back to its author only when the pool could not claim it
-  // (a passed review or an approve action needs its branch holder); otherwise the pool gives it out, author as hint.
-  const held = typeof card.assignee === 'string' ? card.assignee : '';
-  const assignee = held || (route === 'worker' && poolWorkError(card as never) ? resendOwner(this, card) : '');
-  const agent = assignee ? this.registry().agents[assignee] : undefined;
-  if (route === 'worker' && (!agent || agent.isGod || agent.archived || assignee === this.bossId() || isReviewerRole(agent.role))) route = 'pool';
+  const worker = route === 'worker' ? ownWorker(this, card) : '';
+  if (route === 'worker' && !worker) route = 'pool';
   const from = (card.review as { by?: unknown } | undefined)?.by;
   const reason = opts.reason?.trim() || defaultReason(opts.cause);
-  let taken: ReviewRoute | 'kept' = route;
-  if (route === 'worker') toWorker(this, card, assignee, opts.cause, reason);
+  let taken: ReviewRoute | 'kept' | undefined = route;
+  if (route === 'worker') toWorker(this, card, worker, opts.cause, reason);
   else if (route === 'pool') toPool(this, card, reason);
   else if (route === 'lime') taken = toLime(this, card, reason, opts.head, opts.cause);
-  else taken = toReviewer(this, card, reason, opts.head);
-  this.appendLog({ kind: 'review-wait-routed', id: cardId, cause: opts.cause, route: taken, from: typeof from === 'string' ? from : null });
+  else taken = toReviewer(this, card, reason, opts);
+  this.appendLog({ kind: 'review-wait-routed', id: cardId, cause: opts.cause, route: taken ?? null, from: typeof from === 'string' ? from : null });
   return taken;
 }
 
@@ -117,7 +128,6 @@ function defaultReason(cause: string): string {
     case 'review-passed-lost': return 'your review passed but Camp restarted before your done was replayed: send done again';
     case 'tests-ready': return 'tests are ready; the implement step goes back to the pool';
     case 'approved-merge-failed': return 'the approved merge did not land';
-    case 'no-reviewer': return 'no reviewer available to review this card';
     default: return `review wait (${cause}) routed`;
   }
 }
@@ -147,7 +157,9 @@ function toLime(hive: HiveManager, card: HiveTask, reason: string, head?: string
   const now = new Date().toISOString();
   const prev = card.review as Partial<ReviewWait> | undefined;
   const asks = (prev?.by === 'lime' && typeof prev.asks === 'number' ? prev.asks : 0) + 1;
-  const keep = { ...(head ?? prev?.head ? { head: head ?? prev?.head } : {}), ...(prev?.done ? { done: prev.done } : {}) };
+  const at = head ?? prev?.head;
+  const work = heldWork(prev, at);
+  const keep = { ...(at ? { head: at } : {}), ...(work ? { work } : {}), ...(prev?.done ? { done: prev.done } : {}) };
   if (hasOpenAsk(card)) {
     hive.patchTask(card.id, { review: { by: 'lime', requestedAt: now, asks, ...keep }, notes: joinNote((card as { notes?: unknown }).notes, `harness: waits on Lime's answer: ${reason}`) } as Partial<Omit<HiveTask, 'id'>>);
     // Card 663: the open ask states the cost it was written with; a changed cost rewrites it (a Boss ask is left alone).
@@ -183,18 +195,43 @@ function toLime(hive: HiveManager, card: HiveTask, reason: string, head?: string
   return 'lime';
 }
 
-function toReviewer(hive: HiveManager, card: HiveTask, reason: string, head?: string): ReviewRoute | 'kept' {
+function toReviewer(hive: HiveManager, card: HiveTask, reason: string, opts: Pick<Opts, 'head' | 'bossKnows' | 'work'>): ReviewRoute | 'kept' | undefined {
   const prev = card.review as Partial<ReviewWait> | undefined;
-  const passed = card.reviewPassed as { repo?: string; branch?: string; worktree?: string; target?: string } | undefined;
-  const h = head ?? prev?.head;
+  // The caller's held work wins: without it a reopened card is read from its old branch, which may already be merged.
+  const h = opts.head ?? prev?.head;
+  const passed = opts.work ?? heldWork(prev, h) ?? (card.reviewPassed as HeldBranch | undefined);
   // A sent-back head waits on its worker: neither a reviewer nor Lime is asked about it.
   if (dropSentBackWork(hive, 'review-open', { cardId: card.id, head: h, dir: passed?.worktree ?? passed?.repo })) return 'kept';
-  // No reviewer to open a card for: ask Lime directly instead of staging a no-reviewer wait and its Boss mail.
-  if (!hive.reviewerId(card.project)) return toLime(hive, card, `no reviewer available (${reason})`, h);
-  const id = hive.openReviewCard(card.id, { ...(h ? { head: h } : {}), ...(passed?.repo ? { repo: passed.repo, branch: passed.branch, worktree: passed.worktree, target: passed.target } : {}), note: `Routed to review: ${reason}` });
-  const after = cardOf(hive, card.id);
-  if (id && after && hive.validReviewWait(after)) return 'reviewer';
-  return toLime(hive, after ?? card, `no reviewer available (${reason})`, h);
+  const id = hive.openReviewCard(card.id, { ...(h ? { head: h } : {}), ...(passed?.repo ? { repo: passed.repo, branch: passed.branch, worktree: passed.worktree, target: passed.target } : {}), note: `Routed to review: ${reason}`, ...(opts.bossKnows ? { bossKnows: true } : {}) });
+  return settleOpenedReview(hive, card.id, id, reason, h);
+}
+
+/** Where a card stands after openReviewCard (`id` is what it returned): with a reviewer, waiting for one, or, when no
+ *  review may open on it (tests step, sent-back head, review loop), back with its worker, the pool or the Boss. */
+function settleOpenedReview(hive: HiveManager, cardId: string, id: string | undefined, reason: string, head?: string): ReviewRoute | undefined {
+  const card = cardOf(hive, cardId);
+  if (!card || closed(card)) return undefined;
+  const valid = hive.validReviewWait(card);
+  if (id && valid) return 'reviewer';
+  if (valid && card.review?.stage === 'no-reviewer') return 'awaiting-reviewer';
+  // Someone else's ask is open: the card waits on that answer, and toLime writes no ask of its own.
+  if (hasOpenAsk(card)) { toLime(hive, card, reason, head); return 'lime'; }
+  const at = head ?? hive.reviewMergeInfo(card, card.review?.done).head ?? '';
+  // openReviewCard already mailed the Boss about a loop, and another done would only run into it again.
+  if ((card.bossExceptions ?? []).some((e) => e.key === `review_loop:${cardId}:${at}`)) { toBoss(hive, cardId, `review loop stopped: ${reason}`); return 'boss'; }
+  const back = `no review could open on it (${reason}); finish the card's current step and send your done again`;
+  const worker = ownWorker(hive, card);
+  if (worker) { toWorker(hive, card, worker, 'review-not-opened', back); return 'worker'; }
+  toPool(hive, card, back);
+  const after = cardOf(hive, cardId);
+  if (!after?.review) return 'pool';
+  // The pool refused the card and it names no worker.
+  toBoss(hive, cardId, `no review could open on it, and it has no worker to go back to (${reason})`);
+  return 'boss';
+}
+
+function toBoss(hive: HiveManager, cardId: string, reason: string): void {
+  hive.patchTask(cardId, { review: undefined, bossTriage: { at: new Date().toISOString(), reason } });
 }
 
 /** Re-checks a card's review wait after something it depends on changed; reroutes it when it no longer holds. */
@@ -238,22 +275,16 @@ export function revalidateReviewWait(this: HiveManager, cardId: string, event: R
   } else if (open.length) {
     // A review card on a gone reviewer: a newer done re-points or supersedes it (openReviewCard, card 1452). Within the
     // grace window the wait is left for that; after it, the sweep runs the same re-point at the stored head and done.
-    const next = this.reviewerId(card.project);
+    // A card that waited for a reviewer ('no-reviewer') goes to the one that returned at once.
     const at = Date.parse(String(r.requestedAt ?? ''));
-    if (next && Number.isFinite(at) && Date.now() - at < PENDING_GRACE_MS) return 'kept';
-    if (next) {
-      this.openReviewCard(cardId, { ...(r.head ? { head: r.head } : {}), ...(r.done ? { done: r.done } : {}) } as Parameters<HiveManager['openReviewCard']>[1]);
-      const after = cardOf(this, cardId);
-      to = after && this.validReviewWait(after) ? 'reviewer' : (toLime(this, after ?? card, 'no reviewer available to review this card', r.head), 'lime');
-    } else {
-      toLime(this, card, 'no reviewer available to review this card', r.head);
-      to = 'lime';
-    }
+    if (r.stage !== 'no-reviewer' && this.reviewerId(card.project) && Number.isFinite(at) && Date.now() - at < PENDING_GRACE_MS) return 'kept';
+    const id = this.openReviewCard(cardId, { ...(r.head ? { head: r.head } : {}), ...(r.done ? { done: r.done } : {}) } as Parameters<HiveManager['openReviewCard']>[1]);
+    to = settleOpenedReview(this, cardId, id, 'its reviewer is gone', r.head);
   } else if (this.settleDeadReview(cardId, 'revalidate') !== 'none') {
     const after = cardOf(this, cardId);
     to = after && this.validReviewWait(after) ? 'reviewer' : undefined;
   } else {
-    to = this.routeReviewWait(cardId, { cause: 'auto-merge-refused', reason: `the review card closed without a verdict (${event})`, ...(r.head ? { head: r.head } : {}) });
+    to = this.routeReviewWait(cardId, { cause: 'auto-merge-refused', reason: r.stage === 'no-reviewer' ? 'a reviewer is available again' : `the review card closed without a verdict (${event})`, ...(r.head ? { head: r.head } : {}) });
   }
   this.appendLog({ kind: 'review-wait-revalidated', id: cardId, event, from, to: to ?? null });
   return to;
@@ -296,9 +327,33 @@ export function clearReviewWait(this: HiveManager, cardId: string): void {
   this.appendLog({ kind: 'review-wait-cleared', id: cardId });
 }
 
+/** An open ask this router wrote on the card whose reason starts with `reason` (any reason when it is ''). */
+function openRouterAsk(cardId: string, e: { q?: unknown; a?: unknown; dismissedAt?: unknown } | null | undefined, reason = ''): boolean {
+  if (!e || e.a || e.dismissedAt || typeof e.q !== 'string') return false;
+  const lead = reason ? ` ${reason}` : '';
+  return e.q.startsWith(`${cardId} ${LEGACY_ASK_TAG}${lead}`) || (askCostKey(e.q) !== undefined && e.q.includes(`${ASK_REASON}${lead}`));
+}
+
+/** Retires the open asks that only told Lime no reviewer was live. True when that ask was all the card waited on, so it
+ *  now needs a route: its wait is left ROUTE_PENDING, never by 'lime', which the sweep would ask again as a lost ask. */
+function retireNoReviewerAsks(hive: HiveManager, card: HiveTask): boolean {
+  const stale = (e: Parameters<typeof openRouterAsk>[1]): boolean => openRouterAsk(card.id, e, NO_REVIEWER_REASON);
+  const now = new Date().toISOString();
+  // supersededBy marks a harness retirement: without it patchTask mails the Boss that Lime dismissed the ask.
+  const humanQA = (card.humanQA ?? []).map((e) => (stale(e) ? { ...e, dismissedAt: now, supersededBy: now, note: NO_REVIEWER_NOTE } : e));
+  const r = card.review as Partial<ReviewWait> | undefined;
+  const route = !hasOpenAsk({ humanQA }) && (r ? r.by === 'lime' : card.status === 'blocked');
+  // approveAction is left out: its question was the ask retired here, so it must not send the card to Lime again.
+  const { cause, reason } = route ? sweepCause(hive, { ...card, approveAction: undefined }) : { cause: '', reason: undefined };
+  const review = { ...(r ?? {}), requestedAt: r?.requestedAt ?? now, by: ROUTE_PENDING, cause, ...(reason ? { reason } : {}), asks: undefined };
+  if (!hive.patchTask(card.id, { humanQA, ...(route ? { review } : {}) } as Partial<Omit<HiveTask, 'id'>>)) return false;
+  hive.appendLog({ kind: 'review-ask-retired', id: card.id, routed: route });
+  return route;
+}
+
 /** Dismisses the router's own open review-wait asks on a card; clears its review too when `all`, else only a Lime wait. */
 function withdrawAsks(hive: HiveManager, card: HiveTask, all: boolean): void {
-  const tagged = (e: { q?: unknown; a?: unknown; dismissedAt?: unknown } | null | undefined): boolean => !!e && !e.a && !e.dismissedAt && typeof e.q === 'string' && (e.q.startsWith(`${card.id} ${LEGACY_ASK_TAG}`) || (askCostKey(e.q) !== undefined && e.q.includes(ASK_REASON)));
+  const tagged = (e: Parameters<typeof openRouterAsk>[1]): boolean => openRouterAsk(card.id, e);
   const qa = Array.isArray(card.humanQA) ? card.humanQA : [];
   const now = new Date().toISOString();
   const patch: Partial<HiveTask> = {};
@@ -316,25 +371,29 @@ export function withdrawReviewWaitAsk(this: HiveManager, cardId: string): void {
 /** The cause a persisted wait with no route gets: its own pending cause, an approve action (Lime), a passed review
  *  whose held done was lost (worker), a tests-ready handoff at the review head (pool), else a reviewer. */
 function sweepCause(hive: HiveManager, card: HiveTask): Opts {
-  const r = card.review as Partial<ReviewWait> & { cause?: string };
+  const r = (card.review ?? {}) as Partial<ReviewWait> & { cause?: string };
   if (r.by === ROUTE_PENDING && typeof r.cause === 'string') return { cause: r.cause, ...(r.reason ? { reason: r.reason } : {}), ...(r.head ? { head: r.head } : {}), ...(r.testsReadyOnly ? { testsReadyOnly: true } : {}) };
   if (card.reviewPassed && !hive.reviewHeldDones.has(card.id)) return { cause: 'review-passed-lost', reason: 'send done again: your review passed but the held done was lost on a Camp restart' };
-  if (card.approveAction) return { cause: 'approved-merge-failed', reason: 'an approved merge is waiting on your yes' };
+  if (card.approveAction && r.stage !== 'no-reviewer') return { cause: 'approved-merge-failed', reason: 'an approved merge is waiting on your yes' };
   const tr = card.testsReady as { head?: string; then?: string } | undefined;
   if (tr && tr.then === 'handoff' && (!r.head || r.head === tr.head)) return { cause: 'tests-ready' };
   return { cause: 'unrouted', reason: 'a review wait with no reviewer was rerouted' };
 }
 
 /** Reroutes every card whose review wait does not hold (no by, 'boss', a dead or unknown agent, no open review card,
- *  a lost or answered Lime ask, a pending planner route). Idempotent: each route leaves a valid wait or none. */
+ *  a lost or answered Lime ask, a pending planner route), and retires the open asks that only said no reviewer was live.
+ *  Idempotent: each route leaves a valid wait or none. */
 export function rerouteBareReviews(this: HiveManager): { count: number; routed: Array<{ id: string; route: string }> } {
   const routed: Array<{ id: string; route: string }> = [];
   const ledger = this.reviewLedger();
   for (const c of ledger) {
-    if (!c || typeof c !== 'object' || !c.review || (c as { kind?: unknown }).kind === 'review' || c.verifying) continue;
-    if (this.validReviewWait(c)) continue;
-    const card = cardOf(this, c.id);
-    if (!card || !card.review) continue;
+    if (!c || typeof c !== 'object' || (c as { kind?: unknown }).kind === 'review' || c.verifying) continue;
+    const asked = c.status !== 'done' && Array.isArray(c.humanQA) && c.humanQA.some((e) => openRouterAsk(c.id, e, NO_REVIEWER_REASON));
+    if (!asked && (!c.review || this.validReviewWait(c))) continue;
+    const live = cardOf(this, c.id);
+    const retired = asked && !!live && retireNoReviewerAsks(this, live);
+    const card = asked ? cardOf(this, c.id) : live;
+    if (!card || !card.review || (asked && !retired && this.validReviewWait(card))) continue;
     let route: string | undefined;
     if (closed(card)) { this.clearReviewWait(card.id); route = 'cleared'; }
     else {
@@ -350,9 +409,15 @@ export function rerouteBareReviews(this: HiveManager): { count: number; routed: 
         route = this.routeReviewWait(card.id, sweepCause(this, card));
       }
     }
+    if (retired) {
+      // The open ask is what held the stored status at blocked (sweepOpenAskCards).
+      const after = cardOf(this, card.id);
+      if (after?.status === 'blocked' && !hasOpenAsk(after)) this.patchTask(card.id, { status: 'todo' });
+    }
     if (!route) continue;
     routed.push({ id: card.id, route });
-    this.appendLog({ kind: 'bare-review-rerouted', id: card.id, from: typeof (c.review as { by?: unknown }).by === 'string' ? (c.review as { by: string }).by : null, route, cause: (c.review as { cause?: unknown }).cause ?? null });
+    const was = c.review as { by?: unknown; cause?: unknown } | undefined;
+    this.appendLog({ kind: 'bare-review-rerouted', id: card.id, from: typeof was?.by === 'string' ? was.by : null, route, cause: was?.cause ?? null });
   }
   return { count: routed.length, routed };
 }

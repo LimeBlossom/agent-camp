@@ -86,18 +86,43 @@ test('a main mtime a hair under a second boundary does not split the quick check
   assert.equal(isRegenerable(f.wt, 'Assets/Paid/edge.asset'), true);
 });
 
-test('an ignored file the worktree changed is kept, even at the same size', t => {
+/** Move one copy's mtime an hour on, as a rewrite of the same bytes does. */
+function redate(dir, rel) {
+  const later = Math.floor(Date.now() / 1000) + 3600;
+  fs.utimesSync(path.join(dir, rel), later, later);
+}
+
+test("an ignored file identical to main's copy is re-syncable whatever either date says", t => {
   const f = fixture(t);
   synced(f, 'Assets/Paid/a.asset');
-  const later = new Date(Date.now() + 60_000);
-  fs.utimesSync(path.join(f.wt, 'Assets/Paid/a.asset'), later, later);
-  assert.equal(isRegenerable(f.wt, 'Assets/Paid/a.asset'), false, 'mtime differs');
+  redate(f.wt, 'Assets/Paid/a.asset');
+  synced(f, 'Assets/Paid/b.asset');
+  redate(f.main, 'Assets/Paid/b.asset');
+  assert.equal(isRegenerable(f.wt, 'Assets/Paid/a.asset'), true, 'the worktree copy is newer');
+  assert.equal(isRegenerable(f.wt, 'Assets/Paid/b.asset'), true, 'main\'s copy is newer');
+  assert.deepEqual(nonCache(f), []);
+});
+
+test('a same-size ignored file with another date and other bytes is kept, and same-date copies are not read after it', t => {
+  const f = fixture(t);
+  synced(f, 'Assets/Paid/edited.asset', 'abc\n');
+  put(f.wt, 'Assets/Paid/edited.asset', 'xyz\n');
+  redate(f.wt, 'Assets/Paid/edited.asset');
+  synced(f, 'Assets/Paid/same.asset');
+  // An unreadable main copy would be named if it were read.
+  fs.chmodSync(path.join(f.main, 'Assets/Paid/same.asset'), 0);
+  assert.equal(isRegenerable(f.wt, 'Assets/Paid/edited.asset'), false);
+  assert.deepEqual(nonCache(f), ['Assets/Paid/edited.asset']);
+});
+
+test('an ignored file the worktree changed to another size is kept, even at the same date', t => {
+  const f = fixture(t);
   synced(f, 'Assets/Paid/b.asset', 'abc\n');
   put(f.wt, 'Assets/Paid/b.asset', 'abcd\n');
   const { atime, mtime } = fs.statSync(path.join(f.main, 'Assets/Paid/b.asset'));
   fs.utimesSync(path.join(f.wt, 'Assets/Paid/b.asset'), atime, mtime);
   assert.equal(isRegenerable(f.wt, 'Assets/Paid/b.asset'), false, 'size differs');
-  assert.deepEqual(nonCache(f).sort(), ['Assets/Paid/a.asset', 'Assets/Paid/b.asset']);
+  assert.deepEqual(nonCache(f), ['Assets/Paid/b.asset']);
 });
 
 test('an ignored file with main\'s size and mtime but different bytes is kept', t => {

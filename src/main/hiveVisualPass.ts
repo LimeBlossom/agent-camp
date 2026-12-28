@@ -14,6 +14,7 @@ import {
   hasValidVisualPass,
   resolveBranchTipSha,
   visualVerdictOf,
+  visualVerdictsOf,
   VISUAL_VERDICT_ACT,
   type VisualVerdict,
   type VisualVerdictVoidCause,
@@ -35,6 +36,7 @@ import { visualSourceForCard } from './visualSource';
 import { runBlindNamings } from './visualBlind';
 import { runHelperCommand } from './cardExploration';
 import { isSameImage } from './sameImage';
+import { withdrawSentBackImageAsks } from './sentBackAsk';
 
 /** Move a carried PASS to the rebased head: the verdict names the new head, and the card notes and the log say it was carried.
  *  No-op unless the card still holds the PASS judged at `carry.from`. */
@@ -71,15 +73,20 @@ export function visualPassAtHead(this: HiveManager, card: HiveTask, source?: Vis
   return { tip, pass };
 }
 
-/** Clear card.visualVerdict and log a visual-verdict-voided row with cause. No-op when no verdict exists. */
+/** Clear card.visualVerdict and log a visual-verdict-voided row with cause; false when no verdict exists. A reviewer's
+ *  send-back also takes down the asks showing the card's passed pictures, which outlast that field. */
 export function voidVisualVerdict(this: HiveManager, cardId: string, cause: VisualVerdictVoidCause, detail?: Record<string, unknown>): boolean {
   const ledger = (this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[];
   const card = ledger.find((t) => !!t && t.id === cardId);
   const prior = visualVerdictOf(card);
-  if (!card || !prior) return false;
-  if (!this.patchTask(cardId, { visualVerdict: undefined })) return false;
-  this.appendLog({ kind: 'visual-verdict-voided', id: cardId, cause, prior, ...(detail ?? {}) });
-  return true;
+  if (!card) return false;
+  const verdicts = visualVerdictsOf(card);
+  if (prior) {
+    if (!this.patchTask(cardId, { visualVerdict: undefined })) return false;
+    this.appendLog({ kind: 'visual-verdict-voided', id: cardId, cause, prior, ...(detail ?? {}) });
+  }
+  if (cause === 'reviewer-send-back') withdrawSentBackImageAsks.call(this, cardId, verdicts, String(detail?.from));
+  return !!prior;
 }
 
 /** The card and branch tip a visual verdict may be recorded on, or why not. */

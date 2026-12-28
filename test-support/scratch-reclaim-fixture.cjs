@@ -15,7 +15,7 @@ const { indexSource } = require('./main-source.cjs');
 const { scanLeftovers, findProjects, defaultBranch, LEFTOVER_IDLE_DAYS, SAFE_QUIET_MS } = loadTs('src/main/leftovers.ts');
 const { worktreeIsGcSafe } = loadTs('src/main/git.ts');
 const {
-  runReclaim, runScratchHolding, formatReclaim, vaultCitedScratchPaths, isProtected, realReclaimDeps,
+  reclaimUnityCaches, runReclaim, runScratchHolding, formatReclaim, vaultCitedScratchPaths, isProtected, realReclaimDeps,
   HOLD_IDLE_DAYS, PURGE_HELD_DAYS, HOLDING_DIR, SCRATCH_SCAN_DEPTH
 } = loadTs('src/main/scratchReclaim.ts');
 
@@ -99,12 +99,15 @@ function fixture(t) {
 }
 
 
-/** Scan, then run the reclaim step `days` after now. */
+/** Run the cache step, scan, then run the reclaim step `days` after now, in the standup's order. `report` joins both steps. */
 async function reclaim(f, { days = 2, dryRun = false, agents = [], tasks = [], cited = [], waits, log, hiveRoot = path.join(f.scratch, 'no-hive') } = {}) {
   const now = Date.now() + days * DAY;
-  const list = await scanLeftovers([f.repo], [], { tasks, agents }, deps(now));
   const events = [];
-  const report = await runReclaim(list, { scratchRoot: f.scratch, hiveRoot, agents, tasks, cited, dryRun, nowMs: now, waits, log: log ?? ((e) => events.push(e)) });
+  const base = { scratchRoot: f.scratch, hiveRoot, agents, cited, dryRun, nowMs: now, waits, log: log ?? ((e) => events.push(e)) };
+  const cache = await reclaimUnityCaches(base);
+  const list = await scanLeftovers([f.repo], [], { tasks, agents }, deps(now));
+  const removal = await runReclaim(list, { ...base, tasks });
+  const report = { ...removal, caches: cache.caches, failed: [...cache.failed, ...removal.failed] };
   return { report, events, list };
 }
 

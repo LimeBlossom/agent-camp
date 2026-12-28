@@ -50,21 +50,36 @@ const REPORT_MAX_LINES = 20;
 const SCRATCH_MARK = '.hive-scratch/';
 const DAY_NAME = /^\d{4}-\d{2}-\d{2}$/;
 
-export interface ReclaimOptions {
+interface CleanupOptions {
   scratchRoot: string;
   /** Where the Unity request queues are: a checkout with a run waiting in one is in use. */
   hiveRoot: string;
   agents: Array<{ id: string; cwd?: string }>;
-  tasks: readonly unknown[];
   /** Paths the vault cites (vaultCitedScratchPaths). */
   cited: string[];
   dryRun: boolean;
   nowMs: number;
   /** Idle time each step needs; the defaults when absent. */
   waits?: ScratchWaits;
+  log: (event: Record<string, unknown>) => void;
+}
+
+/** Each pass calls `onChange` with its report after every entry, so a pass cut short has still said what it removed. */
+export interface ReclaimOptions extends CleanupOptions {
+  tasks: readonly unknown[];
+  onChange?: (r: ReclaimReport) => void;
+}
+
+export interface CacheOptions extends CleanupOptions {
   /** Tests only: CACHE_PASS_BUDGET_MS when absent. */
   cacheBudgetMs?: number;
-  log: (event: Record<string, unknown>) => void;
+  onChange?: (r: CacheReport) => void;
+}
+
+export interface CacheReport {
+  dryRun: boolean;
+  caches: Array<{ path: string; owner: string; dirs: string[]; freedBytes: number }>;
+  failed: Array<{ path: string; error: string }>;
 }
 
 export interface ReclaimReport {
@@ -73,7 +88,6 @@ export interface ReclaimReport {
   /** Checkouts holding work not on the remote, stored as `ref` in the local repo `of` and then deleted.
    *  `wip`: uncommitted or untracked files were captured in a commit on top of HEAD. In a dry run `ref` ends in "pending". */
   archived: Array<{ path: string; of: string; ref: string; commit: string; wip: boolean; sizeBytes: number | null }>;
-  caches: Array<{ path: string; owner: string; dirs: string[]; freedBytes: number }>;
   /** Trees with work that is not on the remote that could not be archived (over the cap, no local target): never removed, named to their owner. */
   kept: Array<{ path: string; owner: string; branch?: string; sizeBytes: number | null; why: string[] }>;
   /** Trees whose work is on the remote but that failed the removal audit (in use, an open card, ignored files). */
@@ -95,6 +109,7 @@ export interface HoldingOptions {
   dryRun: boolean;
   nowMs: number;
   log: (event: Record<string, unknown>) => void;
+  onChange?: (r: HoldingReport) => void;
 }
 
 export interface HoldingReport {
@@ -378,6 +393,7 @@ async function archiveCheckout(l: Leftover, owner: string, o: ReclaimOptions, d:
     const entry = { path: l.path, of: target.repo, ref, commit, wip, sizeBytes: l.sizeBytes };
     r.archived.push(entry);
     o.log({ kind: 'leftover-archived', ...entry });
+    o.onChange?.(r);
     return true;
   } finally {
     removeTreeSync(tmp);
@@ -397,7 +413,7 @@ async function cacheDirs(p: string, d: LeftoverDeps): Promise<string[]> {
   return dirs;
 }
 
-/** Remove finished worktrees under the scratch root, then reclaim the idle Unity caches of every checkout left there.
+/** Remove finished worktrees under the scratch root. Unity caches are reclaimUnityCaches's job.
  *  A worktree is removed only when its commits are on a kept branch or the remote, its tree is clean, it has
  *  been quiet `waits.finishedMs`, it is not cited by the vault, and the full closeout audit
  *  passes again right before `git worktree remove` (--force only for a tree holding submodules,
@@ -405,7 +421,7 @@ async function cacheDirs(p: string, d: LeftoverDeps): Promise<string[]> {
  *  A worktree or clone holding work not on the remote is archived as a ref in its local repo and then removed (archiveCheckout).
  *  A dry run reports the same plan and changes nothing. */
 export async function runReclaim(list: Leftover[], o: ReclaimOptions, d: ReclaimDeps = realReclaimDeps): Promise<ReclaimReport> {
-  const r: ReclaimReport = { dryRun: o.dryRun, removed: [], archived: [], caches: [], kept: [], skipped: [], protected: [], failed: [] };
+  const r: ReclaimReport = { dryRun: o.dryRun, removed: [], archived: [], kept: [], skipped: [], protected: [], failed: [] };
   const waits = o.waits ?? scratchWaits();
   for (const l of list) {
     if (l.kind === 'copy' || (l.kind === 'clone' && l.reason === 'orphan')) continue;
@@ -430,23 +446,33 @@ export async function runReclaim(list: Leftover[], o: ReclaimOptions, d: Reclaim
           const entry = { path: l.path, of: l.of, ...(l.branch ? { branch: l.branch } : {}), ...(l.head ? { head: l.head } : {}), sizeBytes: l.sizeBytes };
           r.removed.push(entry);
           if (!o.dryRun) o.log({ kind: 'leftover-removed', ...entry });
+          o.onChange?.(r);
         }
       }
     }
   }
-  const gone = new Set([...r.removed, ...r.archived].map((x) => realish(x.path)));
+  return r;
+}
+
+/** Delete the idle Unity caches of every checkout under the scratch root, oldest Library first. It finds the
+ *  checkouts itself, so it needs no leftover scan and can run alone; run it in a child, never on Camp's main thread.
+ *  In the standup it goes before the scan: started after a slow one, a delete could still be running when the
+ *  child is killed. */
+export async function reclaimUnityCaches(o: CacheOptions, d: ReclaimDeps = realReclaimDeps): Promise<CacheReport> {
+  const r: CacheReport = { dryRun: o.dryRun, caches: [], failed: [] };
+  const waits = o.waits ?? scratchWaits();
   const oldestFirst = (await unityCheckouts(o.scratchRoot, SCRATCH_SCAN_DEPTH))
     .map((p) => ({ p, at: mtimeOr0(join(p, 'Library')) })).sort((a, b) => a.at - b.at);
   const startedMs = Date.now();
   for (const { p } of oldestFirst) {
     if (!o.dryRun && Date.now() - startedMs >= (o.cacheBudgetMs ?? CACHE_PASS_BUDGET_MS)) break;
     const owner = ownerOf(p, o.scratchRoot);
-    if (owner && !gone.has(realish(p)) && !isProtected(p, o.cited)) await reclaimCaches(p, owner, waits.unityCacheMs, o, d, r);
+    if (owner && !isProtected(p, o.cited)) await reclaimCaches(p, owner, waits.unityCacheMs, o, d, r);
   }
   return r;
 }
 
-async function reclaimCaches(path: string, owner: string, idleMs: number, o: ReclaimOptions, d: ReclaimDeps, r: ReclaimReport): Promise<void> {
+async function reclaimCaches(path: string, owner: string, idleMs: number, o: CacheOptions, d: ReclaimDeps, r: CacheReport): Promise<void> {
   const busy = async (): Promise<boolean> => {
     const touched = Math.max(await lastTouched(d.leftover, path), ...UNITY_RUN_MARKS.map((n) => mtimeOr0(join(path, n))));
     return o.nowMs - touched < idleMs || inUse(path, o, o.scratchRoot).length > 0;
@@ -468,6 +494,7 @@ async function reclaimCaches(path: string, owner: string, idleMs: number, o: Rec
   }
   r.caches.push({ path, owner, dirs, freedBytes: freed });
   if (!o.dryRun) o.log({ kind: 'leftover-cache-reclaimed', path, dirs, freedBytes: freed });
+  o.onChange?.(r);
 }
 
 /** A path in the holding folder that is not taken yet. */
@@ -504,6 +531,7 @@ export async function runScratchHolding(o: HoldingOptions, d: ReclaimDeps = real
         if (err) { r.failed.push({ path: p, error: err }); continue; }
         r.purged.push({ path: p, owner, sizeBytes });
         if (!o.dryRun) o.log({ kind: 'scratch-purged', path: p, sizeBytes });
+        o.onChange?.(r);
       }
       if (!o.dryRun) removeIfEmpty(join(holding, day, owner));
     }
@@ -531,6 +559,7 @@ export async function runScratchHolding(o: HoldingOptions, d: ReclaimDeps = real
         o.log({ kind: 'scratch-held', from: p, to, sizeBytes });
       }
       r.held.push({ from: p, to, owner, sizeBytes });
+      o.onChange?.(r);
     }
   }
   return r;
@@ -644,7 +673,7 @@ function capped(lines: string[], logged = false): string[] {
 
 /** The standup section: kept trees first, by owner, then what was cited, skipped,
  *  removed, reclaimed, held and purged. Null when there is nothing to say. */
-export function formatReclaim(r: ReclaimReport | null, h: HoldingReport | null, home: string): string | null {
+export function formatReclaim(r: ReclaimReport | null, h: HoldingReport | null, home: string, c: CacheReport | null = null): string | null {
   const tilde = (p: string): string => (home && p.startsWith(home + sep) ? `~${p.slice(home.length)}` : p);
   const would = (live: string, dry: string, isDry: boolean): string => (isDry ? dry : live);
   const out: string[] = [];
@@ -665,9 +694,9 @@ export function formatReclaim(r: ReclaimReport | null, h: HoldingReport | null, 
     out.push(`${would('Removed', 'Would remove', r.dryRun)} ${plural(r.removed.length, 'finished worktree')} (${gb(sum(r.removed.map((x) => x.sizeBytes)))}; branches kept):`,
       ...capped(r.removed.map((x) => `- \`${tilde(x.path)}\`${x.branch ? ` [${x.branch}]` : ''} at ${(x.head ?? '?').slice(0, 12)}, ${gb(x.sizeBytes)}`), !r.dryRun));
   }
-  if (r?.caches.length) {
-    out.push(`${would('Reclaimed', 'Would reclaim', r.dryRun)} Unity caches in ${plural(r.caches.length, 'idle worktree')}, ${gb(sum(r.caches.map((c) => c.freedBytes)))} freed:`,
-      ...capped(r.caches.map((c) => `- ${c.owner}: \`${tilde(c.path)}\` ${c.dirs.join(', ')}: ${gb(c.freedBytes)}`), !r.dryRun));
+  if (c?.caches.length) {
+    out.push(`${would('Reclaimed', 'Would reclaim', c.dryRun)} Unity caches in ${plural(c.caches.length, 'idle worktree')}, ${gb(sum(c.caches.map((x) => x.freedBytes)))} freed:`,
+      ...capped(c.caches.map((x) => `- ${x.owner}: \`${tilde(x.path)}\` ${x.dirs.join(', ')}: ${gb(x.freedBytes)}`), !c.dryRun));
   }
   if (h?.held.length) {
     out.push(`${would('Moved', 'Would move', h.dryRun)} ${plural(h.held.length, 'idle scratch item')} to holding (${gb(sum(h.held.map((x) => x.sizeBytes)))}; deleted after ${PURGE_HELD_DAYS} days):`,
@@ -677,7 +706,7 @@ export function formatReclaim(r: ReclaimReport | null, h: HoldingReport | null, 
     out.push(`${would('Deleted', 'Would delete', h.dryRun)} ${plural(h.purged.length, 'held item')} past ${PURGE_HELD_DAYS} days (${gb(sum(h.purged.map((x) => x.sizeBytes)))}):`,
       ...capped(h.purged.map((x) => `- \`${tilde(x.path)}\``), !h.dryRun));
   }
-  const failed = [...(r?.failed ?? []), ...(h?.failed ?? [])];
+  const failed = [...(c?.failed ?? []), ...(r?.failed ?? []), ...(h?.failed ?? [])];
   if (failed.length) out.push(`Scratch clean-up failures (${failed.length}):`, ...capped(failed.map((f) => `- \`${tilde(f.path)}\`: ${f.error}`)));
   return out.length ? out.join('\n') : null;
 }

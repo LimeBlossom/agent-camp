@@ -384,7 +384,8 @@ function createLimitBeatHarness(overrides = {}) {
   const engineChoice = loadTs('src/main/engineChoice.ts');
   const agyQuotaParse = loadTs('src/main/agyQuotaParse.ts');
   const tierPick = loadTs('src/main/tierPick.ts');
-  const { noProgressPendingWork, campHeldCardIds } = loadTs('src/main/quotaWatch.ts');
+  const quotaWatch = loadTs('src/main/quotaWatch.ts');
+  const { noProgressPendingWork, campHeldCardIds } = quotaWatch;
   const source = indexSource();
   const ast = ts.createSourceFile('index.ts', source, ts.ScriptTarget.Latest, true);
   const fnNames = ['engineWindows', 'exhaustedEngines', 'engineReadings', 'refusedEntry', 'currentForNotice', 'candidateFor', 'pinUsable', 'engineSetOnCard', 'dormantCardEngine', 'holdDormantCardEngine', 'holdDormantHardStep', 'stallWorkOf', 'limitBeat'];
@@ -401,6 +402,7 @@ function createLimitBeatHarness(overrides = {}) {
   let closingActive = overrides.closingActive ?? false;
   const agentHits = new Map(Object.entries(overrides.agentHits ?? {}));
   const logged = [];
+  const mailed = [];
 
   const limitHits = new Map();
   const previouslyExhausted = new Map();
@@ -453,6 +455,7 @@ function createLimitBeatHarness(overrides = {}) {
     previouslyExhausted,
     restoredAt,
     limitWaits,
+    agentSdkScheduler: { isRunning: () => false },
     pendingSwitches,
     ptyToAgent,
     liveSessions,
@@ -475,7 +478,7 @@ function createLimitBeatHarness(overrides = {}) {
       inbox: () => [],
       appendLog: (evt) => logged.push(evt),
       root: () => null,
-      send: () => {},
+      send: (m) => mailed.push(m),
       ownWorkReason: () => 'doing-card'
     },
     tasksOf: (t) => t.tasks ?? [],
@@ -531,7 +534,18 @@ function createLimitBeatHarness(overrides = {}) {
     noticeKey: () => 'k',
     existsSync: () => false,
     join: (...parts) => parts.join('/'),
-    noProgressWatch: { check: () => false },
+    noProgressWatch: overrides.silent ? new quotaWatch.NoProgressWatch() : { check: () => false },
+    // What a fired stall reads and does: the reason, the quota flag, the rung row and the mail.
+    startupHasUsage: quotaWatch.startupHasUsage,
+    noProgressReasonFor: quotaWatch.noProgressReasonFor,
+    noProgressQuotaBlocked: quotaWatch.noProgressQuotaBlocked,
+    noProgressMail: quotaWatch.noProgressMail,
+    CODEX_TRUST_STALL_REASON: quotaWatch.CODEX_TRUST_STALL_REASON,
+    quotaBlockedFor: (id) => limitWaits.has(id),
+    agentSdkScheduler: { isRunning: () => false, lastWakeFailure: () => undefined, givenUp: () => undefined },
+    sdkWakeActivity: () => ({ running: false, lastStreamAt: null }),
+    SDK_WAKE_STALL_MS: quotaWatch.NO_PROGRESS_MS,
+    logStallRung: (agentId, rung, extra) => logged.push({ kind: 'stall-ladder', agentId, rung, ...extra }),
     runStallLadderBeat: loadTs('src/main/stallLadder.ts').runStallLadderBeat,
     createStallActs: loadTs('src/main/stallLadder.ts').createStallActs,
     stallNudgeHandler: { nudge: async () => 'skipped' },
@@ -568,8 +582,8 @@ function createLimitBeatHarness(overrides = {}) {
     unityBroker: { waitingCardIds: () => new Set() },
     telemetry: { snapshot: () => ({ usage: [] }) },
     agyUsageSample: () => undefined,
-    lastWorkAt: () => now,
-    modelActivityAt: () => now,
+    lastWorkAt: () => (overrides.silent ? 0 : now),
+    modelActivityAt: () => (overrides.silent ? 0 : now),
     claudeFallbackFor: () => overrides.fallback ?? [],
     sameEntry: loadTs('src/shared/modelEntry.ts').sameEntry,
     resolveLiveLimitStep: loadTs('src/main/limitWaitTable.ts').resolveLiveLimitStep,
@@ -601,6 +615,7 @@ function createLimitBeatHarness(overrides = {}) {
     checkpointRestarts,
     switcherCalls,
     logged,
+    mailed,
     ipcSent,
     setNow: (ms) => { now = ms; },
     setCodexSample: (s) => { codexSample = s; },
@@ -937,6 +952,40 @@ test('limitBeat wiring: hold and grace timers passing alone without fresh restor
   assert.equal(h.logged.some((e) => e.kind === 'capacity-restored'), false);
   assert.equal(h.logged.some((e) => e.kind === 'limit-resume'), false);
   assert.equal(h.ipcSent.some((m) => m.channel === 'hive:limitResume'), false);
+});
+
+test('limitBeat wiring: a silent agent held at its limit takes no stall rung and sends no mail until resetAt, then escalates', async () => {
+  const MIN = 60_000;
+  const refusalAtMs = 1_700_000_050_000;
+  const resetAtMs = refusalAtMs + 3 * 60 * MIN;
+  const h = createLimitBeatHarness({
+    now: refusalAtMs + 10_000,
+    silent: true,
+    codexSample: {
+      updatedAt: refusalAtMs - 40_000,
+      fiveHour: { percent: 25, windowMinutes: 300, resetsAt: Math.floor(resetAtMs / 1000) },
+      ordinaryUsageAllowed: true
+    },
+    agentHits: { fuecoco: { atMs: refusalAtMs, resetAtMs, message: "You've hit your usage limit." } }
+  });
+  const rungs = () => h.logged.filter((e) => e.kind === 'stall-ladder').map((e) => e.rung);
+
+  for (let at = refusalAtMs + 10_000; at < resetAtMs; at += 2 * MIN) {
+    h.setNow(at);
+    await h.limitBeat();
+  }
+  assert.equal(h.logged.filter((e) => e.kind === 'limit-hold').length, 1, 'the agent was held the whole time');
+  assert.equal(h.limitWaits.get('fuecoco')?.resetAtMs, resetAtMs);
+  assert.deepEqual(rungs(), []);
+  assert.deepEqual(h.mailed, []);
+
+  for (const after of [MIN, 12 * MIN]) {
+    h.setNow(resetAtMs + after);
+    await h.limitBeat();
+  }
+  assert.deepEqual(rungs(), ['escalate']);
+  assert.equal(h.mailed.length, 1);
+  assert.match(h.mailed[0].subject, /No model progress: Fuecoco/);
 });
 
 test('limitBeat wiring: closing-time retains limit hold when capacity restores until closing time ends', async () => {

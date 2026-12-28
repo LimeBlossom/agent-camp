@@ -503,7 +503,7 @@ export interface CloneRefusal {
    *  so automatic wakes wait for the Boss instead of re-spawning on the same failure. */
   hold?: boolean;
   /** Set when a live agent holds the branch, so the pool waits for it instead of reclaiming the card every pass. */
-  busyHolder?: { holder: string; path: string; branch: string };
+  busyHolder?: { holder: string; path: string; branch: string; runsOnly?: boolean };
 }
 
 /** The index holds exactly `target`'s tree and the working files match the index: nothing here
@@ -915,7 +915,7 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
     // Queued or running Unity runs were requested from this worktree: switching it would strand them.
     const queued = o.queuedUnityRuns?.(basename(o.own), o.dir) ?? 0;
     const where = on === 'HEAD' ? 'a detached checkout' : `branch ${on}`;
-    if (queued > 0) return { error: `${where} is checked out at ${o.dir}, and ${basename(o.own)} has ${queued} Unity runs queued or running there; ${o.branch} cannot take that worktree until they finish, and the start is retried on a later wake` };
+    if (queued > 0) return { error: `${where} is checked out at ${o.dir}, and ${basename(o.own)} has ${queued} Unity runs queued or running there; ${o.branch} cannot take that worktree until they finish, and the start is retried on a later wake`, busyHolder: { holder: basename(o.own), path: o.dir, branch: o.branch, runsOnly: true } };
     const has = await git(o.repo, ['rev-parse', '--verify', '--quiet', headRef(o.branch)]);
     const start = has ? headRef(o.branch) : await fetchedBase(o.repo, o.base);
     let rescued: RescuedWork | undefined;

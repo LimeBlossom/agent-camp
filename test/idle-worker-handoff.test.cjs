@@ -106,7 +106,7 @@ function liftNudgeAndBeat(scope) {
       throw new ReferenceError(`main code reads ${String(k)}: give the test scope a stub for it`);
     }
   });
-  return new Function('scope', `with (scope) {\n${js}\nreturn { readState, stallRows };\n}`)(names);
+  return new Function('scope', `with (scope) {\n${js}\nreturn { readState, stallRows, stallWorkOf };\n}`)(names);
 }
 
 test('a worker with two doing cards goes quiet after it answers the nudge: the nudge and the beat key the same work', async () => {
@@ -120,7 +120,8 @@ test('a worker with two doing cards goes quiet after it answers the nudge: the n
     quietHolds: new Map(), quietHoldsLoaded: true, quietHoldsPath: '', quietWaitTold: new Map(), stallSkipLog: new StallSkipLog(), writeQuietHolds: () => {},
     hive: { registry: () => reg, tasks: () => ({ tasks: [doing('A'), doing('B')] }), inbox: () => [], appendLog: () => {}, send: () => {}, patchTask: () => true },
     limitRosterAgents: () => ({ live, dormant: [] }), liveSessions: new Map(), readConfig: () => ({}),
-    closingTime: { isActive: () => false }, switchingHeld: () => false, checkpointRestarts: new Map(),
+    closingTime: { isActive: () => false }, switchingHeld: () => false, checkpointRestarts: new Map(), limitWaits: new Map(),
+    agentSdkScheduler: { isRunning: () => false },
     unityBroker: { waitingCardIds: () => new Set() }, stuckEscalator: { holds: () => false, sweepMoved: () => {} },
     // The session was started for A, so a nudge may name only A.
     todoNudger: { nudgeCards: (_id, cards) => cards.filter((c) => c.id === 'A'), quietMs: () => 1000 },
@@ -161,4 +162,20 @@ test('the beat gate: short window once per pending set, quiet agents drop out, a
   for (const o of [{ isBoss: true }, { live: false }]) { gate(o); assert.equal(restCalls, 0, 'boss or dormant agent never pays for atRest'); assert.equal(answeredCalls, 0); }
   gate({ pending: null }); assert.equal(restCalls, 0, 'nothing pending never pays for atRest');
   gate({ nudgedKey: 'a' }); assert.equal(answeredCalls, 1);
+});
+
+test('a roster limit wait does not silence the ladder while that agent has a headless wake running', () => {
+  let running = true;
+  const scope = {
+    stallWorkFor, openCards, campHeldCardIds, readConfig: () => ({ agentSdkAgents: ['w'] }),
+    closingTime: { isActive: () => false }, switchingHeld: () => false, checkpointRestarts: new Map(),
+    limitWaits: new Map([['w', { provider: 'claude' }]]), agentSdkScheduler: { isRunning: (id) => id === 'w' && running },
+    hive: { inbox: () => [] }, unityBroker: { waitingCardIds: () => new Set() }, stuckEscalator: { holds: () => false },
+    todoNudger: { nudgeCards: (_id, cards) => cards }, stallRows: undefined, live: [], stallNudgeHandler: {}
+  };
+  const { stallWorkOf } = liftNudgeAndBeat(scope);
+  const tasks = [{ id: 'A', title: 'A', assignee: 'w', status: 'doing' }];
+  assert.deepEqual(stallWorkOf('w', tasks, false, 0).pending?.taskIds, ['A']);
+  running = false;
+  assert.equal(stallWorkOf('w', tasks, false, 0).pending, null, 'no wake running: the limit wait holds the ladder');
 });

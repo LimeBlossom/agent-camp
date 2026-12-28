@@ -5,6 +5,8 @@ import { inReview, reviewMerged } from './mergeNote';
 import { isCardBlocked } from '../shared/waitingOn';
 import { queuedPoolCard } from '../shared/poolCard';
 import { tasksOf } from '../shared/dormantWake';
+import { activeLimitHold } from '../shared/limitHold';
+import { agentStamp } from './agentTime';
 
 /** One usage window as a delivered standup saw it. `window` is the engine's first
  *  (5-hour) or second (weekly) window. */
@@ -142,13 +144,27 @@ export interface StandupProblemOptions {
   lastDoneToBossAt?: (cardId: string) => number | undefined;
 }
 
-interface FleetRow { id?: unknown; name?: unknown; isGod?: unknown; dormant?: unknown; onHold?: unknown; quotaBlocked?: unknown; breaker?: unknown; lastActiveSecAgo?: unknown; inboxBacklog?: unknown; inboxOldestSecAgo?: unknown; jailRefused?: unknown; poolWakeTerminal?: unknown; poolWakeWaiting?: unknown }
+interface FleetRow { id?: unknown; name?: unknown; isGod?: unknown; dormant?: unknown; onHold?: unknown; quotaBlocked?: unknown; breaker?: unknown; lastActiveSecAgo?: unknown; inboxBacklog?: unknown; inboxOldestSecAgo?: unknown; jailRefused?: unknown; poolWakeTerminal?: unknown; poolWakeWaiting?: unknown; hold?: unknown; resetAt?: unknown; engine?: unknown; waitReason?: unknown }
 
 const POOL_INCIDENT = 'pool claim for ';
+
+/** "held at its codex usage limit until 2026-12-22 05:05 CST" for a fleet row under a limit hold, else null.
+ *  A row whose reset time has passed is no longer held, as for the stall ladder. */
+export function fleetLimitHold(row: unknown, now: number): string | null {
+  const a = (row ?? {}) as FleetRow;
+  if (a.hold !== 'limit-wait') return null;
+  // A wait for a model is not this engine's usage limit, and the row's resetAt is borrowed from that engine.
+  if (typeof a.waitReason === 'string') return `held: ${a.waitReason}`;
+  const resetAtMs = typeof a.resetAt === 'number' ? a.resetAt : undefined;
+  if (!activeLimitHold({ resetAtMs }, now)) return null;
+  const limit = typeof a.engine === 'string' ? `${a.engine} usage limit` : 'usage limit';
+  return `held at its ${limit}${resetAtMs === undefined ? ', reset time unknown' : ` until ${agentStamp(resetAtMs)}`}`;
+}
 
 /** What a standup would need the Boss for, one line each; empty means a quiet floor.
  *  Counts: a tripped breaker, a doing card whose assignee is missing, dormant or quiet
  *  past `stallSec`, an open card with no assignee, unread mail on a quiet agent.
+ *  An agent held at a usage limit is named with its hold and reset time, never as stalled.
  *  Blocked cards are waiting on someone by declaration and never count. */
 export function standupProblems(fleetRaw: unknown, tasksRaw: unknown, stallSec = STANDUP_STALL_SEC, now = Date.now(), unityRuns: ReadonlyArray<{ id: string; ageSec: number; timeoutSec: number }> = [], opts: StandupProblemOptions = {}): string[] {
   const fleet: FleetRow[] = fleetRaw && typeof fleetRaw === 'object' && Array.isArray((fleetRaw as { agents?: unknown }).agents)
@@ -157,6 +173,7 @@ export function standupProblems(fleetRaw: unknown, tasksRaw: unknown, stallSec =
     ? (tasksRaw as { tasks: Array<Record<string, unknown>> }).tasks.filter((t) => t && typeof t.id === 'string') : [];
   const byId = new Map(fleet.map((a) => [a.id as string, a]));
   const quiet = (a: FleetRow): boolean => typeof a.lastActiveSecAgo === 'number' && a.lastActiveSecAgo > stallSec;
+  const heldNote = (a: FleetRow): string => { const held = fleetLimitHold(a, now); return held ? `, ${held}` : ''; };
   const out: string[] = [];
   for (const r of unityRuns) {
     if (r.ageSec > r.timeoutSec + 60) out.push(`Unity run ${r.id} has held the slot ${Math.round(r.ageSec / 60)} min, past its ${r.timeoutSec}s timeout (the kill failed or the run is orphaned): kill its process group and tell the requester to resubmit`);
@@ -173,8 +190,8 @@ export function standupProblems(fleetRaw: unknown, tasksRaw: unknown, stallSec =
     }
     const refused = a.jailRefused as { error?: unknown } | null | undefined;
     if (refused && typeof refused.error === 'string') { out.push(`${a.id as string}: sandbox refused spawn: ${refused.error}`); continue; }
-    if (typeof a.breaker === 'string' && a.breaker !== 'healthy') out.push(`${a.id as string}: breaker ${a.breaker}`);
-    else if (typeof a.inboxBacklog === 'number' && a.inboxBacklog > 0 && quiet(a)) out.push(`${a.id as string}: ${a.inboxBacklog} unread, quiet ${Math.round((a.lastActiveSecAgo as number) / 60)} min`);
+    if (typeof a.breaker === 'string' && a.breaker !== 'healthy') out.push(`${a.id as string}: breaker ${a.breaker}${heldNote(a)}`);
+    else if (typeof a.inboxBacklog === 'number' && a.inboxBacklog > 0 && quiet(a)) out.push(`${a.id as string}: ${a.inboxBacklog} unread, quiet ${Math.round((a.lastActiveSecAgo as number) / 60)} min${heldNote(a)}`);
   }
   const stalledSeen = new Set<string>();
   for (const t of tasks) {
@@ -207,25 +224,26 @@ export function standupProblems(fleetRaw: unknown, tasksRaw: unknown, stallSec =
       continue;
     }
     if (a.isGod) continue;
-    if (t.status === 'doing' && a.dormant) out.push(`${t.id as string}: doing, assignee ${who} dormant`);
+    if (t.status === 'doing' && a.dormant) out.push(`${t.id as string}: doing, assignee ${who} dormant${heldNote(a)}`);
     else if (!a.dormant && !a.onHold && quiet(a) && !stalledSeen.has(who)) {
       stalledSeen.add(who);
-      out.push(`${t.id as string}: STALLED, ${t.status as string}, ${who} quiet ${Math.round((a.lastActiveSecAgo as number) / 60)} min (restart_agent)`);
+      const held = fleetLimitHold(a, now);
+      out.push(held ? `${t.id as string}: ${t.status as string}, ${who} ${held} (do not restart)` : `${t.id as string}: STALLED, ${t.status as string}, ${who} quiet ${Math.round((a.lastActiveSecAgo as number) / 60)} min (restart_agent)`);
     }
   }
   return out;
 }
 
 /** Agents with an open doing/todo card and no session activity for `stallSec`, mapped
- *  to that card's id (a doing card wins over a todo one). Dormant, held and Boss rows never count. */
-export function stalledAgents(fleetRaw: unknown, tasksRaw: unknown, stallSec = STANDUP_STALL_SEC): Map<string, string> {
+ *  to that card's id (a doing card wins over a todo one). Dormant, held (by hand or at a usage limit) and Boss rows never count. */
+export function stalledAgents(fleetRaw: unknown, tasksRaw: unknown, stallSec = STANDUP_STALL_SEC, now = Date.now()): Map<string, string> {
   const fleet = fleetRaw && typeof fleetRaw === 'object' && Array.isArray((fleetRaw as { agents?: unknown }).agents)
     ? (fleetRaw as { agents: FleetRow[] }).agents.filter((a) => a && typeof a.id === 'string') : [];
   const tasks = tasksRaw && typeof tasksRaw === 'object' && Array.isArray((tasksRaw as { tasks?: unknown }).tasks)
     ? (tasksRaw as { tasks: Array<Record<string, unknown>> }).tasks : [];
   const out = new Map<string, string>();
   for (const a of fleet) {
-    if (a.isGod || a.dormant || a.onHold || typeof a.lastActiveSecAgo !== 'number' || a.lastActiveSecAgo <= stallSec) continue;
+    if (a.isGod || a.dormant || a.onHold || typeof a.lastActiveSecAgo !== 'number' || a.lastActiveSecAgo <= stallSec || fleetLimitHold(a, now)) continue;
     const mine = tasks.filter((t) => t && typeof t.id === 'string' && t.assignee === a.id && !t.backloggedAt && !isCardBlocked(t, tasks) && (t.status === 'doing' || t.status === 'todo'));
     const card = mine.find((t) => t.status === 'doing') ?? mine[0];
     if (card) out.set(a.id as string, card.id as string);

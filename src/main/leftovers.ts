@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process';
-import { readdirSync, readFileSync, statSync, existsSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, existsSync, type Dirent } from 'node:fs';
 import { lstat, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
 import { integratedInto, worktreeIsGcSafe } from './git';
@@ -117,16 +117,19 @@ export async function findProjects(roots: ScanRoot[]): Promise<Found> {
     if (!m.has(key)) m.set(key, dir);
   };
   const walk = async (dir: string, depth: number, max: number): Promise<void> => {
-    if (await isDirAsync(join(dir, '.git'))) return add(repos, dir);
-    if (await existsAsync(join(dir, '.git'))) return;
-    if (await isDirAsync(join(dir, 'Assets')) && await isDirAsync(join(dir, 'ProjectSettings'))) return add(unity, dir);
+    let entries: Dirent[];
+    try { entries = await readdir(dir, { withFileTypes: true }); } catch { return; }
+    // The listing already carries each entry's type, so only a symlink is worth a stat: under load each one waits its turn.
+    const isFolder = async (e: Dirent | undefined): Promise<boolean> =>
+      !!e && (e.isDirectory() || (e.isSymbolicLink() && await isDirAsync(join(dir, e.name))));
+    const named = (name: string): Dirent | undefined => entries.find((e) => e.name === name);
+    const dotGit = named('.git');
+    if (dotGit) { if (await isFolder(dotGit)) await add(repos, dir); return; }
+    if (await isFolder(named('Assets')) && await isFolder(named('ProjectSettings'))) return add(unity, dir);
     if (depth >= max) return;
-    let names: string[];
-    try { names = await readdir(dir); } catch { return; }
-    for (const n of names) {
-      if (n.startsWith('.') || SKIP_DIRS.has(n)) continue;
-      const child = join(dir, n);
-      if (await isDirAsync(child)) await walk(child, depth + 1, max);
+    for (const e of entries) {
+      if (e.name.startsWith('.') || SKIP_DIRS.has(e.name)) continue;
+      if (await isFolder(e)) await walk(join(dir, e.name), depth + 1, max);
     }
   };
   for (const r of roots) {
@@ -262,7 +265,11 @@ export async function auditWorktree(d: LeftoverDeps, path: string, opts: ScanOpt
   return { ok: issues.length === 0, issues };
 }
 
+export type LeftoverPhase = 'finding projects' | 'checking worktrees' | 'checking clones' | 'checking Unity copies' | 'measuring sizes';
+
 export interface ScanOptions {
+  /** Called as each part of the scan starts, so a scan that is stopped or slow names the part it was in. */
+  onPhase?(phase: LeftoverPhase): void;
   copiesSinceMs?: number;
   /** The ledger: an open card naming a merged tree keeps it out of the safe list. */
   tasks?: readonly unknown[];
@@ -290,9 +297,11 @@ export async function scanLeftovers(
   d: LeftoverDeps = realLeftoverDeps
 ): Promise<Leftover[]> {
   const names = agentNames.map((n) => n.toLowerCase()).filter((n) => /^[a-z]{4,}$/.test(n));
+  opts.onPhase?.('finding projects');
   const { repos, unity } = await findProjects(roots);
   const out: Leftover[] = [];
 
+  opts.onPhase?.('checking worktrees');
   const mainOf = new Map<string, string>();
   const remoteOf = new Map<string, string>();
   for (const repo of repos) {
@@ -324,6 +333,7 @@ export async function scanLeftovers(
     }
   }
 
+  opts.onPhase?.('checking clones');
   const clones = new Set<string>();
   for (const repo of repos) {
     const remote = remoteOf.get(repo);
@@ -351,6 +361,7 @@ export async function scanLeftovers(
     if (reason) out.push({ kind: 'clone', path: repo, of: original, ...(branch ? { branch } : {}), ...(reason === 'merged' ? { into } : {}), reason, lastTouchedMs: touched, sizeBytes: null });
   }
 
+  opts.onPhase?.('checking Unity copies');
   const trackedProducts = new Map<string, string>();
   for (const repo of repos) {
     if (clones.has(repo)) continue;
@@ -371,6 +382,7 @@ export async function scanLeftovers(
     out.push({ kind: 'copy', path: proj, of: twin ?? p ?? basename(proj), reason: 'copy', lastTouchedMs: touched, sizeBytes: null });
   }
 
+  opts.onPhase?.('measuring sizes');
   for (const l of out) l.sizeBytes = await d.sizeOf(l.path);
   return out.sort((a, b) => (b.sizeBytes ?? 0) - (a.sizeBytes ?? 0));
 }

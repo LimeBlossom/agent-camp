@@ -2,6 +2,7 @@ import { noProgressPendingWork } from './quotaWatch';
 import { ladderPendingAfterHold } from './stuckEscalation';
 import { ladderWorkForSession } from './stallLadder';
 import { cardSetKey } from './todoNudge';
+import { activeLimitHold, type LimitWait } from '../shared/limitHold';
 
 /** Why a doing card gave the stall ladder no work. There is no pool reason: the ladder covers any agent holding a doing card. */
 export type StallSkip = 'paused' | 'unity-run' | 'camp-hold' | 'base-check' | 'stuck-hold';
@@ -9,6 +10,9 @@ export type StallSkip = 'paused' | 'unity-run' | 'camp-hold' | 'base-check' | 's
 export interface StallWorkInput {
   agentId: string;
   paused: boolean;
+  /** The agent's entry in main's limit hold table, if any. */
+  limitWait: LimitWait | undefined;
+  now: number;
   tasks: readonly any[];
   inbox: readonly any[];
   waitingOnRun: ReadonlySet<string>;
@@ -43,6 +47,8 @@ function filteredWork(i: StallWorkInput): Pick<StallWork, 'pending' | 'skip'> {
   const doing = i.tasks.filter((t) => t.assignee === i.agentId && t.status === 'doing').map((t) => String(t.id));
   const hasDoing = doing.length > 0;
   if (i.paused) return { pending: null, skip: hasDoing ? 'paused' : null };
+  // No skip reason: the limit-hold log row already records why the agent is silent.
+  if (activeLimitHold(i.limitWait, i.now)) return { pending: null, skip: null };
   const found = noProgressPendingWork(i.agentId, i.tasks, i.inbox, i.waitingOnRun, i.campHeld);
   if (!found) {
     if (!hasDoing) return { pending: null, skip: null };

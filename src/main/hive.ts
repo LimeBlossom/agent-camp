@@ -39,6 +39,7 @@ import { DeferredAskQueue } from './deferredAsks';
 import { DoneArchiveIndex } from './doneArchive';
 import { DoneTypechecks } from './mergePreflight';
 import { DonePrechecks } from './donePrecheck';
+import { MainCopyMemory } from './mainCopies';
 import { type EscalationTarget, type ModelTiers, escalationTarget } from '../shared/modelTiers';
 import type { ExplorationCard, ExplorationResult } from './cardExploration';
 import type { HelperRun } from './claudeHelper';
@@ -1334,6 +1335,8 @@ export class HiveManager {
 
   noReviewerMailed = false;
   cleanupRetryAt = 0;
+  /** What the closeouts know of each worktree's copies of main's files; read in the background, never on this thread. */
+  readonly mainCopies = new MainCopyMemory();
   /** Card id to when its passed-review closeout was last kept. */
   readonly keptCloseoutAt = new Map<string, number>();
   harnessCardId(...a: Parameters<typeof hiveReview.harnessCardId>) { return hiveReview.harnessCardId.call(this, ...a); }
@@ -1565,7 +1568,7 @@ export class HiveManager {
   routeBossHold(...a: Parameters<typeof hiveBossHold.routeBossHold>) { return hiveBossHold.routeBossHold.call(this, ...a); }
   recheckOpenMergeAsks(...a: Parameters<typeof hiveBossHold.recheckOpenMergeAsks>) { return hiveBossHold.recheckOpenMergeAsks.call(this, ...a); }
   sweepBossHolds(...a: Parameters<typeof hiveBossHold.sweepBossHolds>) { return hiveBossHold.sweepBossHolds.call(this, ...a); }
-  bossHoldsSection(...a: Parameters<typeof hiveBossHold.bossHoldsSection>) { return hiveBossHold.bossHoldsSection.call(this, ...a); }
+  bossCompactLine() { return hiveBossHold.bossCompactLine.call(this); }
   markResultsSeen(...a: Parameters<typeof hiveContext.markResultsSeen>) { return hiveContext.markResultsSeen.call(this, ...a); }
   moveNoticesToResults(...a: Parameters<typeof hiveContext.moveNoticesToResults>) { return hiveContext.moveNoticesToResults.call(this, ...a); }
   deleteTask(...a: Parameters<typeof hiveContext.deleteTask>) { return hiveContext.deleteTask.call(this, ...a); }

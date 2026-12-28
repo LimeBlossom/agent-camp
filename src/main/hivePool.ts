@@ -477,7 +477,7 @@ export function settlePassedReviewCloseouts(this: HiveManager, gitCmd: typeof de
     for (const card of marked) {
       if (now - (this.keptCloseoutAt.get(card.id) ?? 0) < CLEANUP_RETRY_EVERY_MS) continue;
       const m = card.passedReviewCloseout!;
-      const cleanup = this.closeoutNow({ ...m, source: m.head, review: false, picked: true, workerId: closeoutWorker(m.worktree) }, 'passed-review-closeout', card.id);
+      const cleanup = this.closeoutNow({ ...m, source: m.head, review: false, picked: true, callerRetries: true, workerId: closeoutWorker(m.worktree) }, 'passed-review-closeout', card.id);
       if (cleanup.removed) {
         // The closeout confirmed every commit of the branch is in the target by patch id.
         try { gitCmd(m.repo, ['branch', '-D', m.branch]); } catch { /* a leftover branch is harmless */ }

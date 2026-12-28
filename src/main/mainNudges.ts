@@ -16,7 +16,7 @@ import { liveModelAllowed, sessionModel } from '../shared/liveModel';
 import { readConfig } from './config';
 import type { WorkerWakeFacts } from './workerWake';
 import { type NudgeCard, openCards, type TodoNudgeFacts, todoNudgeEligible, deliverResidentTodoNudge, todoNudgeText, ignoredTodoNudgeBody, withHeld } from './todoNudge';
-import { liveWakeIds, bossCompactResumeText } from '../shared/hiveNudge';
+import { liveWakeIds } from '../shared/hiveNudge';
 import { tasksOf, mailWakesAgent } from '../shared/dormantWake';
 import { type CodexContextReading, codexContextState } from './codexUsage';
 import { type BossCodexCompactDue, hasExactBossBudget, passesContextPressure } from '../shared/contextPressure';
@@ -447,7 +447,9 @@ export function sendBossCompactResume(agentId: string): void {
   const wc = liveWebContents();
   const root = hive.root();
   if (!wc || !root) return;
-  try { wc.send('hive:compactResume', { agentId, text: bossCompactResumeText(join(root, 'agents', agentId), hive.bossHoldsSection()) }); } catch { return; }
+  const text = hive.bossCompactLine();
+  if (!text) return;
+  try { wc.send('hive:compactResume', { agentId, text }); } catch { return; }
   hive.appendLog({ kind: 'compact-resume', agentId });
 }
 

@@ -166,7 +166,7 @@ test('harness and merge false bypass close gate', () => {
   assert.equal(bossPatch(c, { status: 'done', result: 'x', merge: false }).ok, true);
 });
 
-const ctx = { exists: () => true, findingIds: [], branchFiles: () => [] };
+const ctx = { archived: () => false, exists: () => true, findingIds: [], branchFiles: () => [] };
 const raw = (c) => ({ ...c });
 
 test('auto-close routes missing symptom to worker', () => {

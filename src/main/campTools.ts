@@ -18,6 +18,7 @@ import { approvalPendingReason, declaresNetHigher, deriveDiffTokens, harnessDeri
 import { cardOwner } from '../shared/settleHandoff';
 import { fenceFromCard, isFence, pathsOutsideFence } from './mergeFence';
 import { findingIdsForCard, mergeLinkPatch } from './reviewVerdicts';
+import { readArchive } from '../shared/doneArchiveRead';
 import * as path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -29,11 +30,13 @@ import { ARCHIVE_AGENT_ACT, UNARCHIVE_AGENT_ACT, openCardsFor, validateArchiveRe
 import { CLEAR_PIN_ACT, validateClearPinRequest } from '../shared/agentClearPin';
 import { FRICTION_HANDLED_TOOL, frictionHandledRequest } from './friction';
 import { CREDITS_CARD_MODES, RUN_CREDITS_CARD_ACT, validateCreditsCardRunRequest } from '../shared/creditsCardRun';
+import { fleetLimitHold } from './standupGate';
 import { pushTarget } from './pushTarget';
 import { BOSS_PUSH_ACT, validateBossPush } from './bossPush';
 import { mergePreflight, mergePreflightAsync, resolveTargetRef } from './mergePreflight';
 import { approveReplyLine, cleanupMergedWorktree, headOnBranch, approvalNewCommitsNote, limeApprovalCovers, resolveBranchTip, validateApproveAction, type ApproveAction, type CleanupResult } from './approvedMerge';
-import { cardHasMergeSource, cardNeedsVisualVerdict, hasValidVisualPass, noVisualVerdictInstruction } from './visualVerdict';
+import { cardHasMergeSource, cardNeedsVisualVerdict, hasValidVisualPass, MEDIA_REFS, noVisualVerdictInstruction } from './visualVerdict';
+import { PUSH_ASK_ANSWERS } from './withdrawAsk';
 import { approveAnswersError, limeApprovalError, missingApproveAnswersError } from './askApproveAnswers';
 import { isVisualAskText } from '../shared/visualAsk';
 import { inReview } from './mergeNote';
@@ -217,7 +220,6 @@ export function copyAndEmbedImages(opts: CopyAndEmbedOptions): CopyAndEmbedResul
 }
 
 const MEDIA_PATH_EXT = /\.(?:png|jpe?g|gif|webp|svg|mp4|m4v|webm|mp3|m4a|aac|ogg|oga|opus|wav|flac)$/i;
-const MEDIA_REFS = /!\[[^\]]*\]\(\s*(?:<([^>]+)>|([^)\s]+))(?:\s+"[^"]*")?\s*\)|`([^`\s]+)`/g;
 
 /** The files an ask names with its images and its media refs, each resolved as relocateQuestionMedia resolves a ref, so spelling does not change which file it is. */
 function namedMediaPaths(hiveRoot: string, questionMd: string, images: string[]): Set<string> {
@@ -755,7 +757,7 @@ function closeFieldsError(opts: PatchCardOptions): string | undefined {
     status: opts.status, ...(opts.merge !== undefined ? { merge: opts.merge } : {}), ...(opts.project !== undefined ? { project: opts.project } : {}),
     ...(pass.tokens !== undefined ? { tokens: pass.tokens } : {}), ...(pass.coverage !== undefined ? { coverage: pass.coverage } : {}),
     ...(pass.reviewVerdicts !== undefined ? { reviewVerdicts: pass.reviewVerdicts } : {})
-  }, cards, opts.status === 'done' ? findingIdsForCard(opts.hiveRoot, card) : []);
+  }, cards, (id) => readArchive(opts.hiveRoot!).has(id), opts.status === 'done' ? findingIdsForCard(opts.hiveRoot, card) : []);
 }
 
 export function patchCard(typed: PatchCardOptions): PatchCardResult {
@@ -1113,7 +1115,7 @@ export function whoLookup(opts: { hiveRoot?: string; agent: string }): WhoResult
   const id = hits[0];
   const r = reg[id] ?? {};
   const f = fleet.get(id) ?? {};
-  const state = r.archived ? 'archived' : f.dormant || r.dormant ? 'dormant' : f.onHold || r.onHold ? 'on hold' : typeof f.holdLabel === 'string' ? f.holdLabel : f.quotaBlocked ? 'quota-blocked' : f.jailRefused ? 'down (sandbox refused spawn)' : f.hasProcess === false ? 'no process' : String(r.status ?? 'active');
+  const state = r.archived ? 'archived' : f.dormant || r.dormant ? 'dormant' : f.onHold || r.onHold ? 'on hold' : typeof f.holdLabel === 'string' ? fleetLimitHold(f, Date.now()) ?? f.holdLabel : f.quotaBlocked ? 'quota-blocked' : f.jailRefused ? 'down (sandbox refused spawn)' : f.hasProcess === false ? 'no process' : String(r.status ?? 'active');
   const parts = [`${nameOf(id)} [${id}]`, String(f.engine ?? r.provider ?? 'claude'), String(f.model ?? 'model unknown'), state];
   if (typeof f.breaker === 'string' && f.breaker !== 'healthy') parts.push(`breaker ${f.breaker}`);
   if (typeof f.lastActiveSecAgo === 'number') parts.push(`active ${Math.round(f.lastActiveSecAgo / 60)}m ago`);
@@ -1561,7 +1563,7 @@ export function mergeBranch(opts: MergeOptions): MergeResult {
   // Card 2232: a failed push keeps the merge (nothing is forced or rewound); Camp files the ASK ME and the result says so.
   let askError: string | undefined;
   if (pushed.push === 'failed' && linkCardId && opts.hiveRoot && opts.outboxDir) {
-    const asked = askLime({ hiveRoot: opts.hiveRoot, agentId: 'harness', cardId: linkCardId, kind: 'decision', answers: ['Pushed', 'Leave local'], outboxDir: opts.outboxDir, questionMd: `**Camp merged ${tip.slice(0, 8)} into ${opts.target} but the push failed; was it pushed?**\n\nThe merge came from the merge tool (card ${linkCardId}) and sits local only.\n\nPush error:\n\n${(pushed.pushError ?? '').slice(0, 300)}\n\nNothing was forced. Answer "Pushed" once pushed, or "Leave local".` });
+    const asked = askLime({ hiveRoot: opts.hiveRoot, agentId: 'harness', cardId: linkCardId, kind: 'decision', answers: [...PUSH_ASK_ANSWERS], outboxDir: opts.outboxDir, questionMd: `**Camp merged ${tip.slice(0, 8)} into ${opts.target} but the push failed; was it pushed?**\n\nThe merge came from the merge tool (card ${linkCardId}) and sits local only.\n\nPush error:\n\n${(pushed.pushError ?? '').slice(0, 300)}\n\nNothing was forced. Answer "Pushed" once pushed, or "Leave local".` });
     if (!asked.ok) askError = asked.error;
   } else if (pushed.push === 'failed') {
     // No card, hive root or outbox to file the ASK ME through: say so, never a silent unpushed success.

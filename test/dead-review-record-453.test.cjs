@@ -99,14 +99,14 @@ test('T2: the sweep clears a record whose review card was archived and reissues 
   assert.equal(f.hive.openReviewCardsOf('c1').length, 1, 'idempotent');
 });
 
-test('T2b: with no reviewer seat, a dead review record asks Lime instead of parking no-reviewer', async (t) => {
+test('T2b: with no reviewer seat, a dead review record waits for a reviewer and Lime is not asked', async (t) => {
   const f = await floor(t, { noReviewer: true });
   const to = f.hive.revalidateReviewWait('c1', 'review-card-closed');
-  assert.equal(to, 'lime');
+  assert.equal(to, 'awaiting-reviewer');
   const after = f.card('c1');
-  assert.equal(after.review.by, 'lime');
-  assert.notEqual(after.review.stage, 'no-reviewer');
-  assert.equal(after.humanQA.length, 1, 'Lime is asked');
+  assert.equal(after.review.stage, 'no-reviewer');
+  assert.ok(f.hive.validReviewWait(after));
+  assert.equal(after.humanQA?.length ?? 0, 0, 'Lime is not asked');
 });
 
 // ---- 453b: stranded-review edge cases (design: docs/design/453b-stranded-review-edges.md) ----
@@ -132,13 +132,14 @@ test('T3f parked done source settles held done', async (t) => {
   assert.equal(after.review.reviewCard, open[0].id);
 });
 
-test('T3g parked no-seat keeps held done and routes to Lime', async (t) => {
+test('T3g parked no-seat keeps held done and waits for a reviewer', async (t) => {
   const f = await floor(t, { status: 'blocked', noReviewer: true, rcStatus: 'doing' });
   f.hive.patchTask('rc1', { status: 'done', merge: false, result: 'closed' });
   assert.equal(f.card('c1').review?.stage, undefined, 'the dead stamp is cleared');
   assert.deepEqual(f.card('c1').review?.done, DONE, 'the held done survives the close');
   const to = f.hive.revalidateReviewWait('c1', 'review-card-closed');
-  assert.equal(to, 'lime', 'the held done is routed to Lime, not stranded');
+  assert.equal(to, 'awaiting-reviewer', 'the held done waits for a reviewer, not stranded');
+  assert.equal(f.card('c1').humanQA?.length ?? 0, 0, 'Lime is not asked');
   assert.deepEqual(f.card('c1').review?.done, DONE, 'the held done is still held after routing');
 });
 
@@ -184,12 +185,13 @@ test('T4b deleteTask parked held done routes to a reissued review', async (t) =>
   assert.equal(after.humanQA?.length ?? 0, 0, 'Lime is not asked while a reviewer is seated');
 });
 
-test('T4c deleteTask parked no-seat keeps held done and routes to Lime', async (t) => {
+test('T4c deleteTask parked no-seat keeps held done and waits for a reviewer', async (t) => {
   const f = await floor(t, { status: 'blocked', noReviewer: true, rcStatus: 'doing' });
   assert.equal(f.hive.deleteTask('rc1'), true);
   assert.equal(f.card('c1').review?.stage, undefined, 'the dead stamp is cleared');
   assert.deepEqual(f.card('c1').review?.done, DONE, 'the held done survives the delete');
-  assert.equal(f.hive.revalidateReviewWait('c1', 'review-card-closed'), 'lime', 'the held done is routed to Lime');
+  assert.equal(f.hive.revalidateReviewWait('c1', 'review-card-closed'), 'awaiting-reviewer', 'the held done waits for a reviewer');
+  assert.equal(f.card('c1').humanQA?.length ?? 0, 0, 'Lime is not asked');
   assert.deepEqual(f.card('c1').review?.done, DONE, 'the held done is still held after routing');
 });
 

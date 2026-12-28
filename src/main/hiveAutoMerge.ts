@@ -49,7 +49,7 @@ export function reviewFindingIdsOf(this: HiveManager, card: HiveTask): string[] 
  *  A missing or wrong field is mailed to the worker once; a pending approval or net-higher stays with Lime and the Boss. */
 export function closeVerdictOf(this: HiveManager, card: HiveTask): ReturnType<typeof autoCloseVerdict> {
   const ledger = (this.readLedger() ?? []) as Record<string, unknown>[];
-  return autoCloseVerdict(card as unknown as Record<string, unknown>, ledger, { findingIds: this.reviewFindingIdsOf(card), reviewerId: reviewerSeatIdsOf(this.registry().agents as never), exists: (p) => existsSync(p), branchFiles: (w, b, h2, m) => branchChangedFiles(w, b, h2, m) });
+  return autoCloseVerdict(card as unknown as Record<string, unknown>, ledger, { archived: (id) => !!this.archivedCard(id), findingIds: this.reviewFindingIdsOf(card), reviewerId: reviewerSeatIdsOf(this.registry().agents as never), exists: (p) => existsSync(p), branchFiles: (w, b, h2, m) => branchChangedFiles(w, b, h2, m) });
 }
 
 
@@ -183,7 +183,7 @@ export function holdSmallClose(this: HiveManager, sender: string, godId: string,
 
 /** The Boss gets exactly one line naming who acts next: the reviewer, the worker it was sent back to, or the Boss by a
  *  hand merge. Nothing is merged or dropped silently. `bossActs`: the reason itself asks the Boss for something. */
-export function holdForBoss(this: HiveManager, sender: string, godId: string, initial: { branch: string; head?: string; cardId?: string; target?: string }, subject: string, reason: string, bossActs = false): void {
+export function holdForBoss(this: HiveManager, sender: string, godId: string, initial: { repo?: string; branch: string; head?: string; cardId?: string; target?: string; worktree?: string }, subject: string, reason: string, bossActs = false): void {
   // Card 417: a branch already on the target closes as merged, not held for a hand merge.
   if (initial.cardId && closeIfLanded.call(this, initial.cardId, initial) === 'closed') return;
   this.revokeSizeSkip(initial.cardId, /conflict/i.test(`${subject} ${reason}`) ? 'merge-conflict' : 'merge-failed');
@@ -194,9 +194,11 @@ export function holdForBoss(this: HiveManager, sender: string, godId: string, in
     this.patchTask(initial.cardId, { status: nextStatus });
     // Card 858: a held auto-merge goes to a reviewer (review.by set), not to a Boss-only wait.
     // A card already held in boss-triage (the send-back cap) stays there: a reviewer route would let the reviewer path merge the unjudged head.
-    const route = existing?.bossTriage ? undefined : this.routeReviewWait(initial.cardId, { cause: 'auto-merge-refused', reason });
+    const route = existing?.bossTriage ? undefined : this.routeReviewWait(initial.cardId, { cause: 'auto-merge-refused', reason, bossKnows: true, head: initial.head, work: { repo: initial.repo, branch: initial.branch, target: initial.target, worktree: initial.worktree } });
     if (!bossActs && route === 'reviewer') next = { note: REVIEWER_HOLD_NOTE, line: 'The reviewer has it now; nothing is needed from you.' };
+    if (!bossActs && route === 'awaiting-reviewer') next = { note: HAND_MERGE_NOTE, line: 'No reviewer is live, so it waits in review and goes to one that returns. Restore the reviewer, or merge it by hand.' };
     if (!bossActs && route === 'kept') next = { note: SENT_BACK_HOLD_NOTE, line: 'It was already sent back and waits on its worker; nothing is needed from you.' };
+    if (!bossActs && (route === 'worker' || route === 'pool')) next = { note: SENT_BACK_HOLD_NOTE, line: `No review could open on it, so it went back to ${route === 'worker' ? 'its worker' : 'the pool'}; nothing is needed from you.` };
     try { this.appendCardNote(initial.cardId, `${next.note} (${reason})`); } catch { /* the Boss mail still says it */ }
   }
   this.appendLog({ kind: 'auto-merge-held', from: sender, branch: initial.branch, id: initial.cardId ?? null, reason });

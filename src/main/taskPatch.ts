@@ -257,7 +257,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
       if (tokensErr) return { ok: false, id, reason: tokensErr };
     }
     if (m.sender !== 'harness') {
-      const rv = reviewVerdictsCloseError(card, b, cards, m.reviewFindingIds?.(card) ?? [], m.reviewerId);
+      const rv = reviewVerdictsCloseError(card, b, cards, m.reviewFindingIds?.(card) ?? [], m.reviewerId, m.archivedCard ?? (() => false));
       if (rv) return { ok: false, id, reason: rv };
     }
     if (m.sender !== 'harness' && b.merge !== false && card.merge !== false) {
@@ -337,7 +337,7 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   const patch = withAppends(card, b, m.now, m.sender, fullHead, m.escalationTarget, derivedThen, m.doneAutoBlock === true, bossWrote);
   if (typeof patch === 'string') return { ok: false, id, reason: patch };
   if (b.withdrawAsk !== undefined) {
-    const refused = planWithdrawAsk(card, b, m.sender, m.isBoss, m.now, patch);
+    const refused = planWithdrawAsk(card, b, m.sender, m.isBoss, m.now, patch, cards as TaskLike[]);
     if (refused) return { ok: false, id, reason: refused };
   }
   // Card 930: a new symptom check is unproven until the harness reads it against the branch head again.

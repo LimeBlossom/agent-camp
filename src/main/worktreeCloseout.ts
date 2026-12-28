@@ -4,14 +4,13 @@
  * Each check fails closed: anything it cannot read keeps the tree.
  */
 
-import { closeSync, lstatSync, openSync, readFileSync, readSync, readdirSync, readlinkSync, realpathSync } from 'node:fs';
+import { lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from 'node:fs';
 import * as path from 'node:path';
+import { differingNow, type MainCopyMemory } from './mainCopies';
 
 /** Ignored folders a tree may hold and still be removed: tools rebuild them. */
 export const REGENERABLE_DIRS = new Set(['Library', 'Temp', 'obj', 'bin', 'node_modules', '__pycache__']);
-const OPEN_STATUSES = new Set(['todo', 'doing', 'blocked']);
-/** Bytes read per side per step when confirming a worktree file is main's copy. */
-const COMPARE_CHUNK_BYTES = 64 * 1024;
+export const OPEN_STATUSES = new Set(['todo', 'doing', 'blocked']);
 /** Names quoted in a refusal before the rest collapse into a count. */
 const REPORT_MAX_NAMES = 10;
 
@@ -23,33 +22,38 @@ const within = (p: string, root: string): boolean => p === root || p.startsWith(
 
 /** True when some folder on the entry's path (relative to `root`) is a regenerable cache,
  *  or the entry is a symlink named like one (a shared node_modules): removing a link
- *  never touches what it points at. */
+ *  never touches what it points at. Also true for a byte-identical copy of the main checkout's file. */
 export function isRegenerable(root: string, entry: string): boolean {
-  const c = classify(root, entry);
-  return c === 'cache' || (c === 'quick-copy' && bytesMatchMain(root, entry));
+  const main = mainCheckoutOf(root);
+  const c = classify(root, main, entry);
+  return c === 'cache' || (c !== 'keep' && main !== null && differingNow(root, main, [entry]).length === 0);
 }
 
-/** `quick-copy`: rsync's quick check calls it main's copy, which only the bytes can confirm. */
-function classify(root: string, entry: string): 'cache' | 'quick-copy' | 'keep' {
+/** `dated-copy` and `redated-copy`: a file the size of main's, with the same or another mtime. Only the bytes can
+ *  confirm either. */
+function classify(root: string, main: string | null, entry: string): 'cache' | 'dated-copy' | 'redated-copy' | 'keep' {
   const parts = entry.split('/');
   if (parts.slice(0, -1).some((d) => REGENERABLE_DIRS.has(d))) return 'cache';
   if (ROOT_CACHES.some((c) => c.match(entry) && c.applies(root))) return 'cache';
-  if (!REGENERABLE_DIRS.has(parts[parts.length - 1])) return passesQuickCheck(root, entry) ? 'quick-copy' : 'keep';
+  if (!REGENERABLE_DIRS.has(parts[parts.length - 1])) return copyCandidate(root, main, entry) ?? 'keep';
   try { return lstatSync(path.join(root, entry)).isSymbolicLink() ? 'cache' : 'keep'; } catch { return 'keep'; }
 }
 
-/** A tree's ignored files that are not caches. Quick-check copies are byte-compared in
- *  `files()` only when nothing else holds the tree: a held tree drops nothing, and its
- *  copies can run to tens of GB. */
+/** A tree's ignored files that are not caches. Copies of main's files are byte-compared
+ *  only when nothing else holds the tree: a held tree drops nothing, and its copies can run
+ *  to tens of GB. Those with another mtime are read first, being the likeliest to differ. */
 export class NonCacheFiles {
   private readonly held: string[] = [];
-  private readonly quickCopies: string[] = [];
-  constructor(private readonly root: string) {}
+  private readonly redated: string[] = [];
+  private readonly dated: string[] = [];
+  private readonly main: string | null;
+  constructor(private readonly root: string) { this.main = mainCheckoutOf(root); }
 
   /** False when the entry is a folder still to be listed with `addFolder`. */
   add(entry: string): boolean {
-    const c = classify(this.root, entry);
-    if (c === 'quick-copy') this.quickCopies.push(entry);
+    const c = classify(this.root, this.main, entry);
+    if (c === 'redated-copy') this.redated.push(entry);
+    else if (c === 'dated-copy') this.dated.push(entry);
     else if (c === 'keep') { if (entry.endsWith('/')) return false; this.held.push(entry); }
     return true;
   }
@@ -63,9 +67,17 @@ export class NonCacheFiles {
     if (!(inner !== null && onlyEmptyFolders(path.join(this.root, folder)))) this.held.push(folder);
   }
 
+  /** Reads the copies in place, which can take minutes: never on the hive host's thread. */
   files(): string[] {
-    if (this.held.length) return [...this.held];
-    return this.quickCopies.filter((e) => !bytesMatchMain(this.root, e));
+    if (this.held.length || this.main === null) return [...this.held];
+    const differ = differingNow(this.root, this.main, this.redated);
+    return differ.length ? differ : differingNow(this.root, this.main, this.dated);
+  }
+
+  /** `files()` answered from `memory`, which reads in the background; null while it is still reading. */
+  filesFrom(memory: MainCopyMemory): string[] | null {
+    if (this.held.length || this.main === null) return [...this.held];
+    return memory.differing(this.root, this.main, [this.redated, this.dated]);
   }
 }
 
@@ -116,41 +128,15 @@ export function mainCheckoutOf(root: string): string | null {
   } catch { return null; }
 }
 
-/** A regular file the same size and mtime second as the main checkout's (rsync's quick
- *  check): a candidate for worktree-art.sh's copy back, not yet proof of one. */
-function passesQuickCheck(root: string, entry: string): boolean {
-  if (entry.endsWith('/')) return false;
-  const main = mainCheckoutOf(root);
-  if (!main) return false;
+/** A regular file the same size as the main checkout's: a candidate copy, not yet proof of one.
+ *  Null for anything else. */
+function copyCandidate(root: string, main: string | null, entry: string): 'dated-copy' | 'redated-copy' | null {
+  if (main === null || entry.endsWith('/')) return null;
   try {
     const a = lstatSync(path.join(root, entry)); const b = lstatSync(path.join(main, entry));
-    return a.isFile() && b.isFile() && a.size === b.size && Math.trunc(a.mtimeMs / 1000) === Math.trunc(b.mtimeMs / 1000);
-  } catch { return false; }
-}
-
-/** Byte-identical to the main checkout's copy; false on any read error. */
-function bytesMatchMain(root: string, entry: string): boolean {
-  const main = mainCheckoutOf(root);
-  if (!main) return false;
-  try { return sameBytes(path.join(root, entry), path.join(main, entry)); } catch { return false; }
-}
-
-/** Streamed compare that stops at the first differing chunk. Throws when either side is unreadable. */
-function sameBytes(x: string, y: string): boolean {
-  const fx = openSync(x, 'r');
-  try {
-    const fy = openSync(y, 'r');
-    try {
-      const bx = Buffer.alloc(COMPARE_CHUNK_BYTES); const by = Buffer.alloc(COMPARE_CHUNK_BYTES);
-      for (;;) {
-        const nx = readSync(fx, bx, 0, COMPARE_CHUNK_BYTES, null);
-        const ny = readSync(fy, by, 0, COMPARE_CHUNK_BYTES, null);
-        if (nx !== ny) return false;
-        if (nx === 0) return true;
-        if (!bx.subarray(0, nx).equals(by.subarray(0, ny))) return false;
-      }
-    } finally { closeSync(fy); }
-  } finally { closeSync(fx); }
+    if (!a.isFile() || !b.isFile() || a.size !== b.size) return null;
+    return Math.trunc(a.mtimeMs / 1000) === Math.trunc(b.mtimeMs / 1000) ? 'dated-copy' : 'redated-copy';
+  } catch { return null; }
 }
 
 /** NUL-separated `git ls-files -z` output as entries. */
@@ -178,9 +164,15 @@ function onlyEmptyFolders(dir: string): boolean {
   } catch { return false; }
 }
 
-/** Ignored files that are not regenerable caches, or an error when git could not list them.
- *  `git` returns stdout or null on failure. Cache folders are never enumerated. */
+/** Ignored files that are not regenerable caches, or an error when git could not list them. */
 export function ignoredNonCache(root: string, git: (args: string[]) => string | null): { files: string[] } | { error: string } {
+  const found = listNonCache(root, git);
+  return 'error' in found ? found : { files: found.list.files() };
+}
+
+/** The listing behind `ignoredNonCache`, before any copy is compared with main's.
+ *  `git` returns stdout or null on failure. Cache folders are never enumerated. */
+export function listNonCache(root: string, git: (args: string[]) => string | null): { list: NonCacheFiles } | { error: string } {
   const top = git(IGNORED_DIRS_ARGS);
   if (top === null) return { error: 'git could not list its ignored files' };
   const acc = new NonCacheFiles(root);
@@ -190,7 +182,7 @@ export function ignoredNonCache(root: string, git: (args: string[]) => string | 
     if (inner === null) return { error: `git could not list the ignored folder ${JSON.stringify(entry)}` };
     acc.addFolder(entry, inner);
   }
-  return { files: acc.files() };
+  return { list: acc };
 }
 
 /** Pids whose working directory is `dir` or below it, or an error when /proc is unreadable. */

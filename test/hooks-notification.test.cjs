@@ -135,22 +135,38 @@ test('notifications setting off suppresses the OS toast but the hook still resol
   assert.deepEqual(res, {}, 'the hook itself still resolves normally');
 });
 
-test('Boss PostCompact reaches the observer used for reorientation', async (t) => {
+test('Boss PostCompact sends no compact line when nothing waits on the Boss', async (t) => {
   const { hive, home } = await floor(t);
   await hive.ensureAgent({ id: 'god', name: 'Boss', isGod: true, provider: 'claude', cwd: home });
-  const { bossCompactResumeText, isWorkStartPrompt } = loadTs('src/shared/hiveNudge.ts');
   const resumes = [];
   const server = new HookServer(hive, () => null, () => CONFIG, undefined, undefined,
     (agentId, event) => {
       if (event === 'PostCompact' && agentId && hive.isGod(agentId)) {
-        resumes.push(bossCompactResumeText('/hive/agents/' + agentId, ''));
+        const line = hive.bossCompactLine();
+        if (line) resumes.push(line);
       }
     });
   await server.handle({ agent_id: 'god', hook_event_name: 'PostCompact' });
   await server.handle({ agent_id: 'jim-1', hook_event_name: 'PostCompact' });
-  assert.equal(resumes.length, 1);
-  assert.match(resumes[0], /boss-tasks\.md/);
-  assert.equal(isWorkStartPrompt(resumes[0]), true);
+  assert.equal(resumes.length, 0, 'nothing is held for the Boss, so nothing is sent');
+});
+
+test('Boss PostCompact with a card held for the Boss sends one line naming it', async (t) => {
+  const { hive, home } = await floor(t);
+  await hive.ensureAgent({ id: 'god', name: 'Boss', isGod: true, provider: 'claude', cwd: home });
+  const held = { id: 'b1', status: 'todo', title: 'Title b1', bossTriage: { at: '2026-12-22T00:00:00Z', reason: 'needs a ruling' } };
+  hive.readLedger = () => [held];
+  const resumes = [];
+  const server = new HookServer(hive, () => null, () => CONFIG, undefined, undefined,
+    (agentId, event) => {
+      if (event === 'PostCompact' && agentId && hive.isGod(agentId)) {
+        const line = hive.bossCompactLine();
+        if (line) resumes.push(line);
+      }
+    });
+  await server.handle({ agent_id: 'god', hook_event_name: 'PostCompact' });
+  assert.equal(resumes.length, 1, 'one line for the held card');
+  assert.match(resumes[0], /^CONTEXT COMPACTED: waiting on you: b1\.$/);
 });
 
 test('Codex Boss reorientation waits through an idle resume and joins one natural prompt on the same thread', async (t) => {
@@ -164,13 +180,13 @@ test('Codex Boss reorientation waits through an idle resume and joins one natura
   const prompt = { prompt: 'Continue the current card.' };
   const normal = await fire('UserPromptSubmit', prompt);
   const context = (response) => response?.hookSpecificOutput?.additionalContext ?? '';
-  const reorientation = /boss-tasks\.md/;
+  const reorientation = /CONTEXT COMPACTED: waiting on you/;
   assert.doesNotMatch(context(normal), reorientation);
   assert.doesNotMatch(context(await fire('PostCompact')), reorientation);
   assert.doesNotMatch(context(await fire('SessionStart', { source: 'resume' })), reorientation);
   assert.doesNotMatch(context(await fire('UserPromptSubmit', { prompt: '/compact' })), reorientation);
   assert.doesNotMatch(context(await fire('UserPromptSubmit', { ...prompt, session_id: 'thread-b' })), reorientation);
-  assert.match(context(await fire('UserPromptSubmit', prompt)), reorientation);
+  assert.doesNotMatch(context(await fire('UserPromptSubmit', prompt)), reorientation, 'nothing waits on the Boss, so the natural prompt carries no line');
   assert.deepEqual(await fire('UserPromptSubmit', prompt), normal);
   assert.ok(!events.includes('hive:compactResume'), 'no standalone resume delivery');
 });

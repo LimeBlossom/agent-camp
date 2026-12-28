@@ -33,7 +33,6 @@ import { hiveScratchRoot } from './workspacePaths';
 import { isJailed } from './agentJail';
 import { AGY_JUDGE_NET_HOSTS, bossWebDecision, netDecision } from './netAllow';
 import { isArtWorkKind } from '../shared/workKind';
-import { bossCompactResumeText } from '../shared/hiveNudge';
 import { isCompactionCommand } from '../shared/providerAutomation';
 import { agyGuardDeny } from './agyGuard';
 import { blenderGuardDeny } from './blenderGuard';
@@ -869,10 +868,10 @@ export class HookServer {
         this.codexBossResume = { agentId, sessionId: p.session_id };
       } else if (event === 'UserPromptSubmit' && p.prompt?.trim() && !isCompactionCommand(p.prompt)
           && this.codexBossResume?.agentId === agentId && this.codexBossResume.sessionId === p.session_id) {
-        const root = this.hive.root();
-        if (root) {
-          compactResume = bossCompactResumeText(join(root, 'agents', agentId), this.hive.bossHoldsSection());
-          this.codexBossResume = null;
+        const line = this.hive.bossCompactLine();
+        this.codexBossResume = null;
+        if (line) {
+          compactResume = line;
           this.hive.appendLog({ kind: 'compact-resume', agentId, delivery: 'next-prompt' });
         }
       }

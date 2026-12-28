@@ -15,7 +15,7 @@ const { git, put, commit, age, ageWorktree, deps, fixture, reclaim, libRemote, a
 const { scanLeftovers, findProjects, defaultBranch, LEFTOVER_IDLE_DAYS, SAFE_QUIET_MS } = loadTs('src/main/leftovers.ts');
 const { worktreeIsGcSafe } = loadTs('src/main/git.ts');
 const {
-  runReclaim, runScratchHolding, formatReclaim, vaultCitedScratchPaths, isProtected, realReclaimDeps,
+  reclaimUnityCaches, runReclaim, runScratchHolding, formatReclaim, vaultCitedScratchPaths, isProtected, realReclaimDeps,
   HOLD_IDLE_DAYS, PURGE_HELD_DAYS, HOLDING_DIR, SCRATCH_SCAN_DEPTH
 } = loadTs('src/main/scratchReclaim.ts');
 const { scratchWaits, DEFAULT_FINISHED_HOURS, DEFAULT_UNITY_CACHE_HOURS } = loadTs('src/shared/scratchWaits.ts');
@@ -39,7 +39,7 @@ function unityTree(f, name) {
   return p;
 }
 
-test('runReclaim deletes Library, Temp and obj in a Unity worktree idle over CACHE_IDLE_DAYS, even with local-only commits', async (t) => {
+test('the clean-up deletes Library, Temp and obj in a Unity worktree idle over CACHE_IDLE_DAYS, even with local-only commits', async (t) => {
   const f = fixture(t);
   const u = unityTree(f, 'unity-old');
   age(u, CACHE_IDLE_DAYS + 2);
@@ -52,10 +52,10 @@ test('runReclaim deletes Library, Temp and obj in a Unity worktree idle over CAC
   const c = report.caches.find((x) => x.path === u);
   assert.ok(c && c.freedBytes > 0, 'freed bytes reported');
   assert.ok(events.some((e) => e.kind === 'leftover-cache-reclaimed' && e.path === u && e.freedBytes > 0));
-  assert.match(formatReclaim(report, null, '/nowhere'), /GB/);
+  assert.match(formatReclaim(null, null, '/nowhere', report), /Reclaimed Unity caches in 1 idle worktree, .* GB freed/);
 });
 
-test('runReclaim leaves Unity caches alone when the tree is recent, live, or cited, and in a dry run', async (t) => {
+test('reclaimUnityCaches leaves Unity caches alone when the tree is recent, live, or cited, and in a dry run', async (t) => {
   const f = fixture(t);
   const fresh = unityTree(f, 'unity-fresh');
   const live = unityTree(f, 'unity-live');
@@ -67,12 +67,11 @@ test('runReclaim leaves Unity caches alone when the tree is recent, live, or cit
   fs.utimesSync(path.join(fresh, 'Library'), new Date(now - HOUR), new Date(now - HOUR));
   ageWorktree(fresh, CACHE_IDLE_DAYS + 2);
   const agents = [{ id: 'w1', cwd: live }];
-  const list = await scanLeftovers([f.repo], [], { agents }, deps(now));
-  const base = { scratchRoot: f.scratch, hiveRoot: path.join(f.scratch, 'no-hive'), agents, tasks: [], cited: [cited], nowMs: now, log: () => {} };
-  const dryReport = await runReclaim(list, { ...base, dryRun: true });
+  const base = { scratchRoot: f.scratch, hiveRoot: path.join(f.scratch, 'no-hive'), agents, cited: [cited], nowMs: now, log: () => {} };
+  const dryReport = await reclaimUnityCaches({ ...base, dryRun: true });
   assert.ok(fs.existsSync(path.join(dry, 'Library')), 'a dry run deletes nothing');
   assert.ok(dryReport.caches.some((c) => c.path === dry), 'but lists it');
-  const report = await runReclaim(list, { ...base, dryRun: false });
+  const report = await reclaimUnityCaches({ ...base, dryRun: false });
   for (const p of [fresh, live, cited]) {
     assert.ok(fs.existsSync(path.join(p, 'Library')), `${path.basename(p)} keeps Library`);
     assert.ok(!report.caches.some((c) => c.path === p));
@@ -176,9 +175,9 @@ test('a Unity run dated only by Library/ArtifactDB keeps the cache', async (t) =
 test('a live run out of time starts no cache delete; a dry run still lists every one', async (t) => {
   const f = fixture(t);
   const u = unmergedUnity(f, 'unity-late');
-  const base = { scratchRoot: f.scratch, hiveRoot: path.join(f.scratch, 'no-hive'), agents: [], tasks: [], cited: [], nowMs: Date.now() + DAY, cacheBudgetMs: 0, log: () => {} };
-  assert.deepEqual((await runReclaim([], { ...base, dryRun: true })).caches.map((c) => c.path), [u]);
-  assert.equal((await runReclaim([], { ...base, dryRun: false })).caches.length, 0);
+  const base = { scratchRoot: f.scratch, hiveRoot: path.join(f.scratch, 'no-hive'), agents: [], cited: [], nowMs: Date.now() + DAY, cacheBudgetMs: 0, log: () => {} };
+  assert.deepEqual((await reclaimUnityCaches({ ...base, dryRun: true })).caches.map((c) => c.path), [u]);
+  assert.equal((await reclaimUnityCaches({ ...base, dryRun: false })).caches.length, 0);
   assert.ok(fs.existsSync(path.join(u, 'Library')));
 });
 
@@ -340,7 +339,7 @@ test('the ops standup runs the reclaim and holding steps live, with vault citati
 test('formatReclaim points at log.jsonl only for live actions it logged, never in a dry run or for skips', () => {
   const many = (n, f) => Array.from({ length: n }, (_, i) => f(i));
   const report = (dryRun) => ({
-    dryRun, kept: [], protected: [], failed: [], caches: [], archived: [],
+    dryRun, kept: [], protected: [], failed: [], archived: [],
     removed: many(25, (i) => ({ path: `/s/a/wt${i}`, of: '/r', head: 'abc', sizeBytes: 1 })),
     skipped: many(25, (i) => ({ path: `/s/a/sk${i}`, owner: 'a', why: ['in use'] }))
   });
@@ -364,6 +363,25 @@ test('runReclaim removes a merged, clean worktree that holds a submodule whose c
   assert.equal(git(f.repo, 'rev-parse', 'refs/heads/done'), head, 'the branch ref is kept');
   assert.deepEqual(report.removed.map((r) => r.path), [done]);
   assert.deepEqual(report.failed, []);
+});
+
+test('runReclaim keeps a worktree whose submodule holds an ignored file, even one identical to main\'s, and names it', async (t) => {
+  const f = fixture(t);
+  const remote = libRemote(f);
+  const done = f.wt('done');
+  addSub(done, remote);
+  const sub = path.join(done, 'libs', 'sub');
+  fs.appendFileSync(path.resolve(sub, git(sub, 'rev-parse', '--git-path', 'info/exclude')), 'notes.dat\n');
+  f.land('done');
+  // A submodule gitdir has no commondir, so there is no main copy to compare with: identical bytes hold too.
+  put(f.repo, 'libs/sub/notes.dat', 'same\n');
+  put(sub, 'notes.dat', 'same\n');
+  fs.utimesSync(path.join(sub, 'notes.dat'), new Date(0), new Date(0));
+  const { report } = await reclaim(f);
+  assert.ok(fs.existsSync(path.join(sub, 'notes.dat')), 'the worktree and the file stay');
+  assert.deepEqual(report.removed, []);
+  const named = [...report.skipped, ...report.failed].map((e) => JSON.stringify(e));
+  assert.ok(named.some((s) => s.includes('notes.dat')), named.join('\n'));
 });
 
 test('runReclaim keeps a worktree whose submodule holds a commit no remote has', async (t) => {

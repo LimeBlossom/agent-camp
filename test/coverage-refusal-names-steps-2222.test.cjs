@@ -64,7 +64,7 @@ test('planTaskMessage: with a patch-supplied steps list, the missing step is nam
 
 test('autoCloseVerdict: stored coverage that omits step 2 holds the card for the worker, naming the step title', () => {
   const c = { ...noReady, status: 'doing', coverage: [{ step: 1, evidence: 'abc1234 and its test' }] };
-  const v = autoCloseVerdict(c, [c], { findingIds: [], exists: () => true, branchFiles: () => [] });
+  const v = autoCloseVerdict(c, [c], { archived: () => false, findingIds: [], exists: () => true, branchFiles: () => [] });
   assert.equal(v.close, false);
   assert.equal(v.who, 'worker');
   assert.match(v.reason, /coverage is missing step 2 \(Wire the refusal\)/);

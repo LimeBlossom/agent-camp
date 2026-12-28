@@ -13,7 +13,7 @@ type Raw = Record<string, unknown>;
 /** The close gate's refusal while merge-review verdicts are owed, or undefined. */
 function owedError(this: HiveManager, card: HiveTask): string | undefined {
   const cards = (this.tasks() as { tasks?: HiveTask[] }).tasks ?? [];
-  return reviewVerdictsCloseError(card as unknown as Raw, {}, cards as unknown as Raw[], this.reviewFindingIdsOf(card), reviewerSeatIdsOf(this.registry().agents as never));
+  return reviewVerdictsCloseError(card as unknown as Raw, {}, cards as unknown as Raw[], this.reviewFindingIdsOf(card), reviewerSeatIdsOf(this.registry().agents as never), (id) => !!this.archivedCard(id));
 }
 
 const mergedWithFindings = (card: HiveTask | null | undefined): card is HiveTask =>

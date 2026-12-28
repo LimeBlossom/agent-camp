@@ -105,6 +105,6 @@ test('post-compact resume lists each hold with id, age, title and reason; none a
   const section = bossHoldsSection(holds, Date.parse('2026-12-14T00:00:00Z'));
   assert.match(section, /- a \(.*5d.*\) Alpha card: needs a ruling/);
   assert.equal(bossHoldsSection([], 0), '');
-  const withHolds = bossCompactResumeText('/x/agents/god', section);
-  assert.ok(withHolds.includes('Alpha card: needs a ruling'));
+  assert.equal(bossCompactResumeText([]), '');
+  assert.match(bossCompactResumeText(['alpha']), /waiting on you: alpha\./);
 });

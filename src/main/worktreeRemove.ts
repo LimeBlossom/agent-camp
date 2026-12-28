@@ -10,7 +10,7 @@
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import * as path from 'node:path';
-import { ignoredNonCache } from './worktreeCloseout';
+import { ignoredNonCache, quoteNames } from './worktreeCloseout';
 import { describeChanges, realChangesSync } from './unityNoise';
 import { removeWorktreeGuarded } from './worktreeGuard';
 
@@ -55,7 +55,7 @@ export function submoduleDropBlockers(wt: string, paths: string[], run: GitRun =
       return r.status === 0 ? r.stdout : null;
     });
     if ('error' in ignored) { why.push(`${p}: ${ignored.error}`); continue; }
-    if (ignored.files.length) why.push(`${p}: ignored files that are not regenerable caches`);
+    if (ignored.files.length) why.push(`${p}: ignored files that are not regenerable caches: ${quoteNames(ignored.files)}`);
   }
   return why;
 }

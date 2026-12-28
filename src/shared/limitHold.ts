@@ -17,6 +17,13 @@ export interface LimitWait {
 
 export type LimitWaits = Record<string, LimitWait>;
 
+/** The usage-limit hold that explains an agent's silence at `nowMs`, or undefined. A wait whose reset time has passed no
+ *  longer explains it, even while the table keeps it until capacity is confirmed. The stall ladder, restart_agent and the
+ *  standup and floor text all ask here, so none of them can call an agent stalled while another calls it held. */
+export function activeLimitHold<W extends { resetAtMs?: number }>(wait: W | undefined, nowMs: number): W | undefined {
+  return wait && (wait.resetAtMs === undefined || nowMs < wait.resetAtMs) ? wait : undefined;
+}
+
 /** Whether a queued message may be typed into `agentId` now. Only a message the
  *  human released with "send now" goes through a hold. */
 export function deliveryHeldByLimit(waits: LimitWaits, agentId: string, manual: boolean | undefined): boolean {

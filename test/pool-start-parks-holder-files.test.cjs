@@ -13,7 +13,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-  git, read, put, OLD, MID, NEW, commitFile, headName, touch, floor, dirty, assertUntouched, assertParked, assertNotParked, assertWaitsCleared, assignedRefusal, priorAssigneeLine, isParkCommitSubject, HiveManager
+  git, read, put, OLD, MID, NEW, commitFile, headName, touch, floor, dirty, assertUntouched, assertParked, assertNotParked, assertWaitsCleared, isCardBlocked, assignedRefusal, priorAssigneeLine, isParkCommitSubject, HiveManager
 } = require('../test-support/pool-start-floor.cjs');
 
 test('a clean holder is released with no park commit', async (t) => {
@@ -419,4 +419,39 @@ test('a holder on any branch the start can pick is parked, whatever the branch i
     assert.equal(headName(ctx.cwd), branch, label);
     assert.equal(f.card().dirtyWorktreeWait, undefined, label);
   }
+});
+
+test('a restarted Camp keeps the Unity wait while the run is queued and lifts it once the run is dropped', async (t) => {
+  const f = await floor(t);
+  const wt = await f.worktree(f.holder);
+  dirty(wt);
+  const drop = f.unity(f.holder, wt);
+  await assert.rejects(f.start());
+  await f.hive.flushWrites();
+  const hive = new HiveManager(() => f.home);
+  const blocked = () => isCardBlocked(f.card(hive), hive.tasks().tasks);
+
+  await hive.liftBranchHeldWaits();
+  assert.equal(blocked(), true, 'still queued: the pool skips the card');
+  drop();
+  await hive.liftBranchHeldWaits();
+  assert.equal(blocked(), false);
+});
+
+test("the worker's own card folder on another branch with a queued Unity run waits until the run is gone, also after a restart", async (t) => {
+  const f = await floor(t);
+  const wt = await f.ownWorktree();
+  git(wt, 'checkout', '-q', '-b', 'other');
+  const drop = f.unity(f.worker, wt);
+  await assert.rejects(f.start(), /Unity runs queued or running there/);
+  await f.hive.flushWrites();
+  const hive = new HiveManager(() => f.home);
+  const blocked = () => isCardBlocked(f.card(hive), hive.tasks().tasks);
+  assert.equal(blocked(), true, 'the pool skips the card');
+
+  await hive.liftBranchHeldWaits();
+  assert.equal(blocked(), true, 'still queued');
+  drop();
+  await hive.liftBranchHeldWaits();
+  assert.equal(blocked(), false);
 });

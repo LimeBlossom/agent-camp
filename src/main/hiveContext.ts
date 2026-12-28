@@ -261,7 +261,7 @@ export function settleDeadReview(this: HiveManager, cardId: string, via: string,
     if (tipHead && tipHead !== (card.reviewReport as { head?: unknown } | undefined)?.head) verdict = { action: 'reissue' };
   }
   if (!ledger || !card || verdict.action === 'none') return 'none';
-  // No reviewer seat: a reissue would park no-reviewer with no ask. Leave it to routeReviewWait, which asks Lime.
+  // No live reviewer: nothing to reissue to. The review wait sweep (routeReviewWait) parks the card until one returns.
   if (verdict.action === 'reissue' && !this.reviewerId(card.project)) return 'none';
   this.appendLog({ kind: 'review-dead-settled', id: cardId, action: verdict.action, reviewCard: card.review?.reviewCard ?? null, via });
   if (verdict.action === 'accept') {
@@ -895,7 +895,9 @@ export async function liftBranchHeldWaits(this: HiveManager): Promise<void> {
     const live = this.liveHolder(w.holder);
     const root = this.root();
     const queuedUnity = root ? queuedRunsFor(root)(w.holder, w.path) : 0;
-    if (branchHeldWaitEnds({ checkedOut: head.out?.trim() ?? null, live, queuedUnity }, w.branch, String(card.id))) this.patchTask(card.id, { branchHeldWait: undefined });
+    // runsOnly: the claimant's own card folder, still off the card branch and its claimant live, so only its runs count.
+    const over = w.runsOnly ? queuedUnity === 0 : branchHeldWaitEnds({ checkedOut: head.out?.trim() ?? null, live, queuedUnity }, w.branch, String(card.id));
+    if (over) this.patchTask(card.id, { branchHeldWait: undefined });
   }
 }
 

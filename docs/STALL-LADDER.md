@@ -23,7 +23,8 @@ Any real work/model activity (`lastWorkAt`, `modelActivityAt`) newer than the st
 - **Agent busy on another card**: its activity advances, so the watch resets and the ladder never starts. A stall with a doing card never releases that card, only unstarted todo cards (rung 3).
 - **Dormant agent** (no live session): there is nothing to nudge, so rung 1 is skipped: the first action is the fresh wake (rung 2), then release.
 - **Undelivered nudge** (card 2289): when rung 1 types nothing (no pty, or the todo nudger withholds every card and there is no mail), the nudge rung is not spent: a `stall-nudge-undelivered` row is logged instead of the `nudge` rung and the restart runs at once.
-- **Paused agents** include agents on hold, agents in closing time, and terminal agents with a switch or checkpoint restart pending. The ladder resumes after the hold clears. Usage limits keep the single Boss mail.
+- **Paused agents** include agents on hold, agents in closing time, and terminal agents with a switch or checkpoint restart pending. The ladder resumes after the hold clears.
+- **Held at a usage limit**: no rung and no mail until the hold's reset time passes or the hold clears (`activeLimitHold` in src/shared/limitHold.ts, which `restart_agent` and the standup and floor text also read). A headless wake running now is judged without that wait, as on the fleet row. The quiet window then starts fresh. If the limit still stands after the reset time, the stall goes straight to the single Boss mail, since a restart cannot fix it.
 - **Boss agent**: never restarted or released; keeps its self-addressed wake mail. A Boss whose CLI has died is not the ladder's job: `checkBossAlive` (src/main/mainBeats.ts, `BossRespawnWatch` in src/main/bossRespawn.ts) asks the renderer to respawn it after a minute with no live PTY, spawn or headless wake.
 
 ## Side effects (injected, so tests need no Electron)

@@ -76,10 +76,12 @@ export function isInboxNudge(text: string): boolean {
  *  and the limit-resume note (limitResumeText). Closing time drops them undelivered. */
 const WORK_START = [/^NEXT CARD: /, /^Your .+ usage limit has reset\. Continue the work/, /^CONTEXT COMPACTED: /];
 
-/** Queued for the Boss when a compaction finishes. A compaction that /compact typed ends
- *  at an idle prompt, and nothing else re-engages the Boss until mail arrives. */
-export function bossCompactResumeText(agentDir: string, holdsSection: string): string {
-  return `CONTEXT COMPACTED: your context was just summarised. You are the Decider: re-orient on decisions only. Read ${agentDir}/boss-tasks.md (cards waiting on your decision and cards in progress), ${agentDir}/memory.md and your pending inbox, and finish any decision you were partway through. Do not sweep the workers: Pichu, the Dispatcher, watches assignments, stalls and nudges, and escalates to you what needs a call. If nothing waits on a decision, say so in one line and wait.${holdsSection}`;
+/** The one line queued for the Boss when a compaction finishes, naming the cards still held for it.
+ *  '' when nothing waits on the Boss: then nothing is sent. The compaction summary already carries the
+ *  open work, and pending mail has its own inbox nudge, so neither is repeated here. */
+export function bossCompactResumeText(cardIds: readonly string[]): string {
+  if (!cardIds.length) return '';
+  return `CONTEXT COMPACTED: waiting on you: ${cardIds.join(', ')}.`;
 }
 
 export function isWorkStartPrompt(text: string): boolean {

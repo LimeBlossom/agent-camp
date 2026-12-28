@@ -105,7 +105,7 @@ test('through the outbox: a diff that changes wake code is still refused until t
 test('a Boss close with no tokens arg succeeds on a card the harness derived tokens for', () => {
   const derived = { net: 'same', adds: 'nothing', removes: 'nothing', payer: 'worker', reason: 'derived from the merge diff' };
   const card = camp({ tokens: derived, status: 'doing', steps: [{ title: 'w', kind: 'code' }] });
-  const reason = closeFieldsReason(card, { id: 'camp-1', status: 'done' }, [card]);
+  const reason = closeFieldsReason(card, { id: 'camp-1', status: 'done' }, [card], () => false);
   assert.ok(!reason || !/tokens/i.test(reason), String(reason));
 });
 

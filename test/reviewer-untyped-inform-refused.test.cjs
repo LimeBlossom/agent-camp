@@ -70,3 +70,16 @@ test('a worker inform naming the review card is not refused', async (t) => {
   hive.routeOnce();
   assert.ok(mail('god-1').some((m) => m.subject === 'worker note'));
 });
+
+test('the refusal lists an unjudged finding and the earlier real ones the review card carries', async (t) => {
+  const { hive, home, send, mail } = await fixture(t);
+  const findings = [1, 2, 3].map((n) => ({ id: `abc1234#${n}`, text: `finding ${n}` }));
+  const judged = Object.fromEntries(findings.slice(0, 2).map((f) => [f.id, { verdict: 'real', missed: true }]));
+  hive.writeTasks((hive.tasks().tasks).map((c) => (c.id === 'c1' ? { ...c, mergeReview: { findings }, reviewVerdicts: judged }
+    : { ...c, reviewOf: { card: 'c1', round: 2, findings } })));
+  mh.store.writeText(path.join(home, 'hive', 'merge-review-verdicts.json'), JSON.stringify(judged));
+  send('a.json', { to: 'boss', act: 'inform', cardId: 'rv1', subject: 'typed done', body: 'accept' });
+  hive.routeOnce();
+  const [refusal] = mail('rev').filter((m) => /not acted on/.test(m.subject || ''));
+  for (const f of findings) assert.equal(refusal.body.split(f.id).length - 1, 1, `${f.id} is listed once`);
+});

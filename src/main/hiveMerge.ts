@@ -52,6 +52,7 @@ import { reviewCardBrief } from './mergeReview';
 import { writingReviewInput } from './playerTextGate';
 import { tokensError, tokensHasApproval, tokensMovedSinceAsk, tokensNetHigher, tokensReviewText } from '../shared/closeFields';
 import { BATCH_DECLINED_TIPS_KEPT, BATCH_RUN_CACHE_MAX, BATCH_RUN_REASON_CHARS, CAMP_BATCH_RUNS_MAX, DECLINE_RESERVE_MS, GATE_DECLINE_BOSS_AT, GATE_CONFLICT_STACKS_MAX, type GateConflictStack, CAMP_BATCH_SIZE_MAX, CAMP_BATCH_SIZE_MIN, SUITE_JOB_PASSED_OVER_MAX, ENGINE_LEDGER_CARD_PREFIX, FF_EVALS_IN_FLIGHT, GT_BATCH_VERDICT_MAX, type QueueDecline, queueDeclineRecord, SAVED_GREEN_SUITES_KEPT, UNRUNNABLE_REVIEW_RETRY_MS, type FfEvalRun, type HiveMessage, type HiveTask } from './hiveTypes';
+import { PUSH_ASK_ANSWERS } from './withdrawAsk';
 import { dropSentBackWork, sendBackMark } from './sentBackWork';
 import type { HiveManager } from './hive';
 // The HiveManager delegate calls this through hiveMerge: test/hive-split-surface.test.cjs holds a delegate's text to the merge base.
@@ -1669,7 +1670,7 @@ export function landDeps(this: HiveManager): LandDeps {
       if (Array.isArray(card.humanQA) && card.humanQA.some((ask) =>
         typeof ask?.q === 'string' && ask.q.split('\n', 1)[0] === firstLine && hasOpenAsk({ humanQA: [ask] }))) return;
       const q = `${question}\n\nAnswer "Pushed" once the upstream is fixed and pushed, or "Leave local" to keep it unpushed.`;
-      const p = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now: new Date().toISOString(), body: { id: cardId, humanQAAppend: { q, answers: ['Pushed', 'Leave local'] } } });
+      const p = planTaskMessage({ act: 'task-patch', sender: 'harness', isBoss: true, tasks: ledger, now: new Date().toISOString(), body: { id: cardId, humanQAAppend: { q, answers: [...PUSH_ASK_ANSWERS] } } });
       if (!p.ok || p.kind !== 'patch' || !this.patchTask(cardId, p.patch as Partial<Omit<HiveTask, 'id'>>)) mailBoss(question, cardId, land);
     }
   };

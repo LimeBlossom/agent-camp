@@ -112,7 +112,7 @@ export function closeOnVerdict(this: HiveManager, cardId: string, msg: HiveMessa
   const coverage = derived.some((c) => c.step === step) || !verdict ? derived : [...derived, { step, evidence: verdict.split('\n')[0] }];
   const findingIds = this.reviewFindingIdsOf(card);
   const gates = autoCloseVerdict({ ...card, coverage } as unknown as Record<string, unknown>, ledger, {
-    verdictOnly: true, findingIds, reviewerId: reviewerSeatIdsOf(this.registry().agents as never),
+    verdictOnly: true, archived: (id) => !!this.archivedCard(id), findingIds, reviewerId: reviewerSeatIdsOf(this.registry().agents as never),
     exists: (p) => existsSync(p), branchFiles: (w, b, h, m) => branchChangedFiles(w, b, h, m)
   });
   const p = gates.close ? planTaskMessage({

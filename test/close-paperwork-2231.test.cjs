@@ -16,7 +16,7 @@ const HEAD = 'f'.repeat(40);
 const TOKENS = { net: 'lower', adds: 'none', removes: 'a Boss close turn', payer: 'boss', reason: 'no close turn' };
 const COVERAGE = [{ step: 1, evidence: 'abc1234 test t1' }];
 const paperwork = (extra = {}) => ({ id: 'c1', title: 'c1', status: 'doing', assignee: 'w1', dependsOn: [], project: 'PokeCamp', kind: 'code', lane: 'small', steps: [{ title: 'work', kind: 'code' }], tokens: TOKENS, coverage: COVERAGE, ...extra });
-const ctx = (extra = {}) => ({ findingIds: [], exists: () => true, branchFiles: () => [], ...extra });
+const ctx = (extra = {}) => ({ archived: () => false, findingIds: [], exists: () => true, branchFiles: () => [], ...extra });
 
 test('complete paperwork closes; nothing else is needed', () => {
   assert.deepEqual(autoCloseVerdict(paperwork(), [paperwork()], ctx()), { close: true });

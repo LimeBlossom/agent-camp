@@ -485,7 +485,7 @@ export async function limitBeat(): Promise<void> {
       const workActivity = Math.max(lastWorkAt(a.id), modelActivityAt(a.id, usage ? usage.input + usage.output + usage.cacheRead + usage.cacheCreation : 0, now));
       // session.atMs gives a fresh normal session a startup window while ok, but must not reset an active stall episode after restart.
       const activity = stallLadder.state(a.id) === 'ok' ? Math.max(workActivity, session?.atMs ?? 0) : workActivity;
-      const { pending, skip, pendingKey, waitKey, open } = stallWorkOf(a.id, beatTasks ??= tasksOf(hive.tasks()), !!reg.agents[a.id]?.onHold);
+      const { pending, skip, pendingKey, waitKey, open } = stallWorkOf(a.id, beatTasks ??= tasksOf(hive.tasks()), !!reg.agents[a.id]?.onHold, now);
       const skipRow = stallSkipLog.note(a.id, open.length ? String(open[0].id) : '', skip);
       if (skipRow) hive.appendLog({ kind: 'stall-watch-skip', ...skipRow } as never);
       const lastActivityAt = (): number => { const q = todoNudger.quietMs(a.id, now); return q === null ? 0 : now - q; };
