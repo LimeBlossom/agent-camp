@@ -1,6 +1,6 @@
 'use strict';
 
-// Card 607: a research card with no project or branch finishes from a non-git scratch dir; a code card there is still refused.
+// Card 607: a research card with no branch finishes from a non-git scratch dir; a code card there is still refused.
 
 const test = require('node:test');
 const assert = require('node:assert/strict');

@@ -336,6 +336,9 @@ export interface HarnessConfig {
   /** Minutes after its start at which an agent's Unity run is ended, import included; a merge-gate run also ends at the
    *  timeout it asked for. Read when a run starts. Unset, not above 0 or above 1440 = 120. */
   unityRunLimitMinutes?: number;
+  /** Minutes a Unity run's log may only repeat the same lines, with no new output or Library file, before the run is
+   *  killed as hung; 0 disables. Unset or negative = 10. */
+  unityLogLoopMinutes?: number;
   /** Seconds between one agent's Unity run starts. Unset = 300. */
   unityAgentCooldownSec?: number;
   /** Seconds a Unity slot freed by a merge-gate run is kept from agents for the gate's next request; 0 disables.

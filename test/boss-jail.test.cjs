@@ -404,7 +404,7 @@ test('agentJail builds the Boss jail: boss profile, OTLP-only loopback, push-sco
     memory: { env: () => ({}) },
     expandTilde: (p) => p,
     installJailNet: () => {},
-    readConfig: () => ({ jailLoopbackPorts: [9999] }),
+    readConfig: () => ({ jailLoopbackPorts: [9999], unityEditorRoot: '/opt/editors' }),
     bossLoopbackPorts: (e) => boss().bossLoopbackPorts(e),
     jailLoopbackPorts: () => [7777],
     JAIL_PROXY_PORT: 1234,
@@ -427,6 +427,7 @@ test('agentJail builds the Boss jail: boss profile, OTLP-only loopback, push-sco
   assert.equal(b.runtimeDir, '/run/user/42');
   assert.equal(b.agentDir, join('/hive-root', 'agents', 'god'));
   assert.equal(b.net.proxyPort, 1234);
+  for (const p of planned) assert.equal(p.unityEditorRoot, '/opt/editors', 'editors at the configured root are covered too');
   assert.equal(w.profile, undefined, 'a worker keeps the default profile');
   assert.deepEqual(w.net.loopbackPorts, [7777]);
   assert.deepEqual(w.mainTrees, ['/merge/game']);

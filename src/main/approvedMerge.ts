@@ -11,6 +11,7 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
+import { removeTreeSync } from './removeTree';
 import { HOST_HANG_MS } from './hostSupervisor';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -625,7 +626,7 @@ function landByCherryPick(repo: string, target: string, tip: string, branch: str
   const scratch = path.join(scratchOwner, APPROVED_TREE);
   const opened = git(repo, ['worktree', 'add', '--detach', scratch, start]);
   if (opened.status !== 0) {
-    fs.rmSync(scratchOwner, { recursive: true, force: true });
+    removeTreeSync(scratchOwner);
     return { kind: 'exception', reason: `could not open a scratch worktree at ${short(start)} for ${branch}: ${(opened.stderr || opened.stdout).trim()}`, infra: classifyInfra('worktree', opened.stderr || opened.stdout) };
   }
   let files: string[];
@@ -703,7 +704,7 @@ function dropScratch(repo: string, scratch: string): void {
   const link = path.join(scratch, 'node_modules');
   try { if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link); } catch { /* no link */ }
   removeWorktreeGuarded(scratch, { reason: 'cherry-pick scratch tree', force: 1 }, (a) => git(repo, a));
-  fs.rmSync(path.dirname(scratch), { recursive: true, force: true });
+  removeTreeSync(path.dirname(scratch));
   git(repo, ['worktree', 'prune']);
 }
 
@@ -737,7 +738,7 @@ export function pruneApprovedScratch(root: string = os.tmpdir()): string[] {
     try { gitDir = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(path.join(tree, '.git'), 'utf8'))?.[1]?.trim() ?? null; } catch { /* not a worktree */ }
     const link = path.join(tree, 'node_modules');
     try { if (fs.lstatSync(link).isSymbolicLink()) fs.unlinkSync(link); } catch { /* no link */ }
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { continue; }
+    try { removeTreeSync(dir); } catch { continue; }
     removed.push(dir);
     // <repo>/.git/worktrees/<name>: with the folder gone, prune drops that record.
     if (gitDir && path.basename(path.dirname(gitDir)) === 'worktrees') git(root, ['--git-dir', path.dirname(path.dirname(gitDir)), 'worktree', 'prune']);

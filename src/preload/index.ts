@@ -8,7 +8,7 @@ import type { BacklogAddResult } from '../shared/backlog';
 import type { AnswerAskResult, AnswerChange, AskReplyFailureReport, SavedAnswers } from '../shared/askDrafts';
 import type { InstalledThemePack } from '../shared/themePack';
 import type { TaskPriority } from '../shared/taskPriority';
-import type { OpportunityChange, OpportunityView } from '../shared/opportunities';
+import type { OpportunityChange, OpportunityTaskRequest, OpportunityView } from '../shared/opportunities';
 import type { AgentModelEntry } from '../shared/modelBalance';
 import type { ModelTiers, Tier } from '../shared/modelTiers';
 import type { AgentMcp } from '../shared/agentMcp';
@@ -1332,6 +1332,9 @@ const api = {
     ipcRenderer.invoke('hive:opportunities'),
   hiveSaveOpportunity: (change: OpportunityChange): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:saveOpportunity', change),
+  /** File a card for a step or related work, linked to the opportunity and routed by the Boss. */
+  hiveStartOpportunityTask: (request: OpportunityTaskRequest): Promise<{ ok: boolean; cardId?: string; error?: string }> =>
+    ipcRenderer.invoke('hive:startOpportunityTask', request),
   /** Atomically remove one named card from the latest main-process ledger. */
   hiveDeleteTask: (id: string): Promise<{ ok: boolean; error?: string }> =>
     ipcRenderer.invoke('hive:deleteTask', id),
@@ -1757,7 +1760,7 @@ const api = {
   },
   engineLedger: (): Promise<{ week: EngineLedgerRow[]; all: EngineLedgerRow[] }> => ipcRenderer.invoke('engineLedger:summary'),
   /** The project focus (pool picks its cards first) and the project names it can take. */
-  projectFocus: (): Promise<{ focus: string | null; projects: string[] }> => ipcRenderer.invoke('projectFocus:get'),
+  projectFocus: (): Promise<{ focus: string | null; projects: string[] } | null> => ipcRenderer.invoke('projectFocus:get'),
   setProjectFocus: (project: string | null): Promise<{ ok: boolean; error?: string }> => ipcRenderer.invoke('projectFocus:set', project),
   /** Last agy /quota reading (a hidden throwaway agy, every 5 min), or null. */
   agyQuota: (): Promise<AgyQuota | null> => ipcRenderer.invoke('agyQuota:get'),

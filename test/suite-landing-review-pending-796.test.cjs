@@ -113,6 +113,7 @@ test('close during review with blocking findings: the merged head is recorded as
   let successes = 0;
   const self = {
     mergeReviewer: { reviewBranch: async () => ({ ok: true, blocking: [{ text: 'bad' }], nonBlocking: [], findings: [] }) },
+    campSuiteJobBoundMs: 60000, gateHeldMs: () => 0,
     readLedger: () => [],
     reviewerPassedAtTip: () => false,
     mergeReviewedAt: () => false,

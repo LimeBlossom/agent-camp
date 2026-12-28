@@ -8,9 +8,10 @@
  * are never touched; the result has the shape of a scratch rebase (candidate + rebasedFrom).
  */
 import { execFile } from 'node:child_process';
-import { realpathSync, rmSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { removeTreeSync } from './removeTree';
 import { campTempDir } from './campTempDir';
 import type { CampSuitePlan } from './campMergeSuite';
 import { runHelperCommand } from './cardExploration';
@@ -291,7 +292,7 @@ export async function resolveGateConflict(input: GateConflictInput, deps: GateCo
     return { ok: true, plan: { repo, base, candidate: resolvedTip, rebasedFrom: original, resolution: record }, rounds, durationMs: now() - startedAt, notes };
   } finally {
     await removeWorktreeGuarded(tree, { reason: 'gate conflict scratch tree', force: 1 }, (a) => git(repo, a)).out;
-    rmSync(scratch, { recursive: true, force: true });
+    removeTreeSync(scratch);
     await git(repo, ['worktree', 'prune']);
   }
 }
@@ -320,7 +321,7 @@ export async function carryGateResolution(repo: string, base: string, held: Gate
     return { ...kept, ...(all.length ? { took: all } : {}), resolved: tip, base, resolvedAt: new Date(now()).toISOString() };
   } finally {
     await removeWorktreeGuarded(tree, { reason: 'gate conflict scratch tree', force: 1 }, (a) => git(repo, a)).out;
-    rmSync(scratch, { recursive: true, force: true });
+    removeTreeSync(scratch);
     await git(repo, ['worktree', 'prune']);
   }
 }

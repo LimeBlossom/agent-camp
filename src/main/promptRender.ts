@@ -3,9 +3,10 @@
 // the setup prompt seed and the worker and Boss launch config), not by scanning source. toolDetail is left out: its phrases
 // reach only the UI.
 import { spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { removeTreeSync } from './removeTree';
 
 type GitCmd = (cwd: string, args: string[]) => { status: number; stdout: string; stderr: string };
 
@@ -178,7 +179,7 @@ async function renderAsync(repo: string, sha: string, gitCmd: GitCmd): Promise<v
   } catch {
     renderedCache.set(sha, UNRENDERABLE);
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
   }
 }
 
@@ -224,6 +225,6 @@ export function renderedPromptChars(repo: string, sha: string, gitCmd: GitCmd): 
     renderedCache.set(sha, UNRENDERABLE);
     return undefined;
   } finally {
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
   }
 }

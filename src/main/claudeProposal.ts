@@ -7,8 +7,9 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, posix, relative, sep } from 'node:path';
+import { removeTreeSync } from './removeTree';
 import { campTempDir } from './campTempDir';
 
 export const DEFAULT_CLAUDE_WRITABLE_DIRS: readonly string[] = ['bin/daily-review'];
@@ -141,7 +142,7 @@ async function buildTree(root: string, from: string, edit: (env: Record<string, 
     await must(root, ['read-tree', from], { env });
     await edit(env);
     return await must(root, ['write-tree'], { env });
-  } finally { rmSync(tmp, { recursive: true, force: true }); }
+  } finally { removeTreeSync(tmp); }
 }
 
 const setEntry = (root: string, env: Record<string, string>, path: string, entry: { mode: string; sha: string } | null): Promise<string> =>

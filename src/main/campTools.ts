@@ -38,6 +38,7 @@ import { approveAnswersError, limeApprovalError, missingApproveAnswersError } fr
 import { isVisualAskText } from '../shared/visualAsk';
 import { inReview } from './mergeNote';
 import { UNITY_HOLD_FILE } from './unityBroker';
+import { withdrawOutboxFile } from './outboxClaim';
 import { hiveScratchRoot } from './workspacePaths';
 import { projectEntry, projectNames } from './projects';
 import { validateProjectFocus, writeProjectFocus } from './projectFocus';
@@ -64,6 +65,7 @@ import { cardRelationError } from '../shared/cardRelations';
 import { ambiguousCardRefReason, resolveCardRef, resolveCardRefList } from '../shared/cardRef';
 import { SAVE_OPPORTUNITY, saveOpportunity } from './opportunityTool';
 import { BOSS_CHAT_VIA, BOSS_RECORDED_VIA, writeAskAnswer } from './askRelay';
+import { undefinedSubjectError } from '../shared/askSubject';
 import { laneError } from '../shared/smallLane';
 import { CAPTURE_PAGE_ACT, CAPTURE_ROUTES, CAPTURE_UI_KEYS, CAPTURE_VIEWS, validateCapturePageRequest } from '../shared/pageCapture';
 import { CAPTURE_WAIT_MS } from './pageCapture';
@@ -133,6 +135,22 @@ export function validateAskLimeQuestion(questionMd: string, hasMedia = false): V
   return missingNumberedItems(prose);
 }
 
+/** The judged still an ask carries (Snivy's PASS). Its question counts for the size test, as it did when the PASS was recorded. */
+export interface JudgedStill {
+  imagePath: string;
+  question: string;
+  /** Who put the image in the ask, when the caller did not: a refusal then names the judged image, not one the caller passed. */
+  addedBy?: 'ask_lime' | 'the harness';
+}
+
+/** Why an ask cannot carry the image at `file`, or null. The judged still is checked with its own question as well as the ask's. */
+function askImageError(file: string, questionMd: string, judged?: JudgedStill): string | null {
+  if (!judged || path.normalize(file) !== path.normalize(judged.imagePath)) return imageReadabilityError(file, questionMd);
+  const error = imageReadabilityError(file, `${questionMd}\n${judged.question}`);
+  if (!error || !judged.addedBy) return error;
+  return `${judged.addedBy} added ${judged.imagePath} to this ask because Snivy's visual PASS judged it, and that image is refused, not one you passed; only a new visual_verdict PASS on another image replaces it. ${error}`;
+}
+
 export interface CopyAndEmbedOptions {
   hiveRoot: string;
   agentId: string;
@@ -141,6 +159,8 @@ export interface CopyAndEmbedOptions {
   videos?: string[];
   /** ask_lime only: refuse an image Lime cannot read text in. Card results (resultsAppend) are not checked. */
   refuseUnreadable?: boolean;
+  /** The judged still an ask carries; checked with its own question (see askImageError). */
+  judged?: JudgedStill;
   copyFn?: (src: string, dest: string) => void;
   mkdirFn?: (dir: string) => void;
 }
@@ -178,7 +198,7 @@ export function copyAndEmbedImages(opts: CopyAndEmbedOptions): CopyAndEmbedResul
 
   for (const src of images) {
     if (!IMAGE_EXT.test(src)) throw new Error(`Not an image file: ${src}`);
-    const unreadable = opts.refuseUnreadable ? imageReadabilityError(src, opts.questionMd) : null;
+    const unreadable = opts.refuseUnreadable ? askImageError(src, opts.questionMd, opts.judged) : null;
     if (unreadable) throw new Error(unreadable);
     const dest = shotDest(shotsDir, src);
     copyFn(src, dest);
@@ -199,11 +219,25 @@ export function copyAndEmbedImages(opts: CopyAndEmbedOptions): CopyAndEmbedResul
 const MEDIA_PATH_EXT = /\.(?:png|jpe?g|gif|webp|svg|mp4|m4v|webm|mp3|m4a|aac|ogg|oga|opus|wav|flac)$/i;
 const MEDIA_REFS = /!\[[^\]]*\]\(\s*(?:<([^>]+)>|([^)\s]+))(?:\s+"[^"]*")?\s*\)|`([^`\s]+)`/g;
 
+/** The files an ask names with its images and its media refs, each resolved as relocateQuestionMedia resolves a ref, so spelling does not change which file it is. */
+function namedMediaPaths(hiveRoot: string, questionMd: string, images: string[]): Set<string> {
+  const hive = hiveRoot.replace(/\/+$/, '');
+  const named = new Set(images.map((p) => path.normalize(p)));
+  for (const m of questionMd.matchAll(MEDIA_REFS)) {
+    const ref = (m[1] ?? m[2] ?? m[3] ?? '').trim();
+    if (!ref || !MEDIA_PATH_EXT.test(ref) || /^[a-z][a-z0-9+.-]*:/i.test(ref)) continue;
+    named.add(ref.startsWith('/') ? path.normalize(ref) : path.join(hive, ref));
+  }
+  return named;
+}
+
 export interface RelocateMediaOptions {
   hiveRoot: string;
   agentId: string;
   cardId: string;
   questionMd: string;
+  /** The judged still, when the ask carries it: a picture the question names is checked as the ask checks it. */
+  judged?: JudgedStill;
   existsFn?: (p: string) => boolean;
   copyFn?: (src: string, dest: string) => void;
   mkdirFn?: (dir: string) => void;
@@ -225,7 +259,7 @@ export function relocateQuestionMedia(opts: RelocateMediaOptions): { questionMd:
     if (error || !ref || !MEDIA_PATH_EXT.test(ref) || /^[a-z][a-z0-9+.-]*:/i.test(ref)) return whole;
     const abs = ref.startsWith('/') ? path.normalize(ref) : path.join(hive, ref);
     if (IMAGE_EXT.test(abs)) {
-      const unreadable = imageReadabilityError(abs, opts.questionMd);
+      const unreadable = askImageError(abs, opts.questionMd, opts.judged);
       if (unreadable) { error = unreadable; return whole; }
     }
     if (served.some((r) => abs.startsWith(r))) return whole;
@@ -337,6 +371,8 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
   const check = validateAskLimeQuestion(opts.questionMd, !!(opts.images?.length || opts.videos?.length));
   if (!check.valid) return { ok: false, error: check.error };
   if (opts.kind !== 'decision' && opts.kind !== 'result') return { ok: false, error: `kind is required: "decision" (blocks the card until Lime answers) or "result" (Results tab, nothing to answer); got ${JSON.stringify(opts.kind ?? null)}.` };
+  const unnamed = opts.kind === 'decision' ? undefinedSubjectError(opts.questionMd) : null;
+  if (unnamed) return { ok: false, error: unnamed };
   const secret = opts.secret === undefined ? undefined : secretSlotBackend(opts.secret) ? opts.secret as string : null;
   if (secret === null) return { ok: false, error: 'secret must be "apikey:<backend>" for a backend in Settings > Backend keys.' };
   if (secret && (opts.kind !== 'decision' || opts.onApprove !== undefined)) return { ok: false, error: 'secret is a key field Lime fills in; send it with kind "decision" and no on_approve.' };
@@ -361,7 +397,7 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
   const aaErr = approveAnswersError(opts, visual, badAnswers(opts.answers, opts.questionMd));
   if (aaErr) return { ok: false, error: aaErr };
   let action: ApproveAction | undefined;
-  let judgedImage: string | undefined;
+  let judged: JudgedStill | undefined;
   if (opts.onApprove !== undefined) {
     const bad = validateApproveAction(opts.onApprove, 'input');
     if (bad) return { ok: false, error: bad };
@@ -379,20 +415,20 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
     if (card && cardNeedsVisualVerdict(card as Record<string, unknown>, action)) {
       const pass = hasValidVisualPass(card as Record<string, unknown>, action.head, action);
       if (!pass.ok) return { ok: false, error: noVisualVerdictInstruction(opts.cardId.trim(), action.head, pass.reason) };
-      judgedImage = pass.verdict.imagePath;
+      judged = { imagePath: pass.verdict.imagePath, question: pass.verdict.question ?? '' };
     }
   }
   // Card 650: Lime approves the still Snivy judged at this head, so the ask always carries it.
-  const images = judgedImage && !opts.questionMd.includes(judgedImage) && !(opts.images ?? []).includes(judgedImage)
-    ? [judgedImage, ...(opts.images ?? [])]
-    : opts.images;
-  if (opts.kind === 'decision' && !secret && (visual || judgedImage)) {
+  const judgedAdded = !!judged && !opts.questionMd.includes(judged.imagePath) && !namedMediaPaths(opts.hiveRoot, opts.questionMd, opts.images ?? []).has(path.normalize(judged.imagePath));
+  const images = judged && judgedAdded ? [judged.imagePath, ...(opts.images ?? [])] : opts.images;
+  const judgedStill = judged && (judgedAdded ? { ...judged, addedBy: 'ask_lime' as const } : judged);
+  if (opts.kind === 'decision' && !secret && (visual || judged)) {
     const missing = missingApproveAnswersError(opts.answers, opts.approveAnswers, opts.onApprove);
     if (missing && (action || cardHasMerge(opts.hiveRoot, opts.cardId.trim()))) return { ok: false, error: missing };
   }
   let embedded: CopyAndEmbedResult;
   try {
-    const relocated = relocateQuestionMedia({ hiveRoot: opts.hiveRoot, agentId: opts.agentId, cardId: opts.cardId, questionMd: opts.questionMd, existsFn: opts.existsFn, copyFn: opts.copyFn, mkdirFn: opts.mkdirFn });
+    const relocated = relocateQuestionMedia({ hiveRoot: opts.hiveRoot, agentId: opts.agentId, cardId: opts.cardId, questionMd: opts.questionMd, judged: judgedStill, existsFn: opts.existsFn, copyFn: opts.copyFn, mkdirFn: opts.mkdirFn });
     if (relocated.error) return { ok: false, error: relocated.error };
     embedded = copyAndEmbedImages({
       hiveRoot: opts.hiveRoot,
@@ -401,6 +437,7 @@ export function askLime(opts: AskLimeOptions): AskLimeResult {
       images,
       videos: opts.videos,
       refuseUnreadable: true,
+      judged: judgedStill,
       copyFn: opts.copyFn,
       mkdirFn: opts.mkdirFn
     });
@@ -463,6 +500,7 @@ export interface CreateCardOptions {
   lane?: unknown;
   approvalRequired?: unknown;
   bugFix?: unknown;
+  blind?: unknown;
   effort?: unknown;
   effortReason?: unknown;
   /** Project whose merges the card blocks; see focusFirst. */
@@ -493,7 +531,7 @@ function createAsk(opts: CreateCardOptions): { error?: string; ask?: { q: string
   if (!q) return opts.answers !== undefined ? { error: 'answers need the question_md they answer.' } : {};
   const check = validateAskLimeQuestion(q);
   if (!check.valid) return { error: check.error };
-  const bad = badAnswers(opts.answers, q) ?? unlabeledImagesError(q);
+  const bad = undefinedSubjectError(q) ?? badAnswers(opts.answers, q) ?? unlabeledImagesError(q);
   return bad ? { error: bad } : { ask: { q, answers: opts.answers } };
 }
 
@@ -576,6 +614,7 @@ export function createCard(typed: CreateCardOptions): CreateCardResult {
   if (laneErr) return { ok: false, error: laneErr };
   if (opts.approvalRequired !== undefined && typeof opts.approvalRequired !== 'boolean') return { ok: false, error: 'approvalRequired must be a boolean' };
   if (opts.bugFix !== undefined && typeof opts.bugFix !== 'boolean') return { ok: false, error: 'bugFix must be a boolean' };
+  if (opts.blind !== undefined && typeof opts.blind !== 'boolean') return { ok: false, error: 'blind must be a boolean' };
   const stepsErr = opts.steps !== undefined && opts.steps !== null ? stepsError(opts.steps) : undefined;
   if (stepsErr) return { ok: false, error: stepsErr };
   if (opts.dependsOn !== undefined) {
@@ -608,6 +647,7 @@ export function createCard(typed: CreateCardOptions): CreateCardResult {
   if (relationError) return { ok: false, error: relationError };
   if (typeof opts.approvalRequired === 'boolean') body.approvalRequired = opts.approvalRequired;
   if (typeof opts.bugFix === 'boolean') body.bugFix = opts.bugFix;
+  if (typeof opts.blind === 'boolean') body.blind = opts.blind;
   if (opts.waitUntil !== undefined) body.waitUntil = opts.waitUntil;
   if (ask) body.humanQAAppend = ask;
   const root = opts.hiveRoot || process.env.HIVE_ROOT || '';
@@ -737,6 +777,8 @@ export function patchCard(typed: PatchCardOptions): PatchCardResult {
       return { ok: false, error: `Invalid project "${opts.project}". Must be one of: ${projects.join(', ')}` };
     }
   }
+  const unnamed = undefinedSubjectError(opts.humanQAAppend?.q);
+  if (unnamed) return { ok: false, error: `humanQAAppend: ${unnamed}` };
   const media = embedResultMedia(opts);
   if (!media.ok) return { ok: false, error: media.error };
   if (media.resultsAppend) opts.passthrough = { ...opts.passthrough, resultsAppend: media.resultsAppend };
@@ -1616,6 +1658,7 @@ export function handleCampMcpCall(
           lane: args.lane,
           approvalRequired: args.approvalRequired,
           bugFix: args.bugFix,
+          blind: args.blind,
           effort: args.effort,
           effortReason: args.effortReason,
           harm: args.harm, harmEvidence: args.harmEvidence,
@@ -1853,9 +1896,10 @@ function readReceipt(receiptPath: string): Record<string, unknown> | undefined {
  * handleCampMcpCall, but the tools that write a harness edit (create_card, patch_card, send with
  * rework, restart_agent, interrupt_agent, archive_agent, clear_pin) return only after the harness has applied or
  * refused it. Applied: the real card id and applied fields. Refused: ok:false with the reason and
- * the full refused payload. No answer in time: ok:false "not applied"; a queued file still there is
- * withdrawn so a late apply cannot race a resend. If the harness already took the file, one grace
- * window re-reads the receipt before reporting "not applied (unconfirmed)".
+ * the full refused payload. No answer in time: the queued file is withdrawn (outboxClaim.ts), so a late
+ * apply cannot race a resend, and the answer is ok:false "not applied". If the harness claimed the file
+ * first, one grace window re-reads the receipt, then the answer is ok:false, unconfirmed:true. That one
+ * must never say "not applied": the edit usually lands moments later.
  */
 export async function handleCampMcpCallAwaited(
   toolName: string,
@@ -1923,11 +1967,10 @@ export async function awaitQueuedEdit(
     : EDIT_WAIT_MS;
   const first = await wait(opts.timeoutMs ?? waitBudgetMs);
   if (first) return finish(first);
-  let removed = false;
-  try { fs.unlinkSync(file); removed = true; } catch { /* already consumed */ }
-  const last = removed ? readReceipt(receiptPath) : await wait(opts.graceMs ?? GRACE_MS);
+  const withdrawn = withdrawOutboxFile(file);
+  const last = withdrawn ? readReceipt(receiptPath) : await wait(opts.graceMs ?? GRACE_MS);
   if (last) return finish(last);
-  return removed
+  return withdrawn
     ? refused('not applied: the harness did not answer in time and the queued edit was withdrawn; resend it')
-    : refused('not applied (unconfirmed): the harness took the edit but did not answer in time; read the card before resending');
+    : refused('unconfirmed: the harness has this edit and had not answered yet, so it was not withdrawn and may still land; read the card or agent before sending it again', { unconfirmed: true });
 }

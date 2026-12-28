@@ -36,6 +36,7 @@ import { movedTargetGtGreen } from './gtGreenCarry';
 import { type GreenRun, hasSavedGreenHeadRows } from './hiveSuiteLanding';
 import { builtFilesFor, needsGateBuild } from './gateBuiltFiles';
 import { gateResolutionsOf } from './gateResolution';
+import { type HoldAheadStage, holdAheadReason, releaseHeldAhead } from './suiteHoldAhead';
 import { hasOpenAsk } from '../shared/openAsk';
 import { liveMergeApproval, rebaseOwed } from '../shared/liveApproval';
 import { approvedMergeKey, bossHoldsNow, infraCauseOf, leaveBossHeld } from './hiveInfraHold';
@@ -43,7 +44,7 @@ import { isBossMailTarget } from './bossMail';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { oneLine } from './hiveDocs';
-import { mergeProjects } from './workspacePaths';
+import { mergeProjects, suiteForRepo } from './workspacePaths';
 import { planTaskMessage } from './taskPatch';
 import { laneSuiteRun } from './suiteLaneRuns';
 import { SuiteRowNote } from './suiteRowFields';
@@ -442,6 +443,16 @@ export async function batchedGateResult(this: HiveManager, plan: QueuedCampSuite
     const theirs = this.gtBatchExpect.get(`${laneKey}\0${plan.repo}\0${branch}`);
     return !!theirs && theirs.batch === expected.batch && theirs.accepted && theirs.tip === tip;
   };
+  // A done the router would hold after the pass joins no batch: held then, it would cost every done behind it its verdict.
+  const joining = this.campSuiteJobs.filter((j) => j.repo === plan.repo && !!j.gtRepo === lane.gtLane && j.target === plan.target && j.branch !== plan.branch);
+  const holds = await Promise.all(joining.map((job) => holdAheadReason(this, job)));
+  for (const [i, job] of joining.entries()) {
+    const held = holds[i];
+    const at = held ? this.campSuiteJobs.indexOf(job) : -1;
+    if (at < 0) continue;
+    this.campSuiteJobs.splice(at, 1);
+    void job.run({ held }).catch((error) => console.error('[camp auto-merge suite]', error));
+  }
   // A job whose done file left the outbox runs only to count itself out: its branch joins no batch.
   const liveJobs = this.campSuiteJobs.filter((j) => !j.full || this.store.exists(j.full));
   const queued = liveJobs.filter((j) => j.repo === plan.repo && !!j.gtRepo === lane.gtLane && j.target === plan.target && j.branch !== plan.branch)
@@ -769,6 +780,7 @@ export function queueCampSuite(this: HiveManager, plan: ClearedCampSuite, isCurr
         if (landing && typeof (landing as Promise<unknown>).then === 'function') this.holdSuiteLaneFor(gtLane, landing as Promise<unknown>);
         return;
       }
+      if (opts?.held) { releaseHeldAhead(this, job, 'batch', opts.held); return; }
       if (opts?.conflictOnly) {
         // Card 853: a batch pass found this tip conflicting with its target. It is judged now, out of turn, and goes back to its worker without waiting for the head of the queue; a conflict the gate resolved queues again with that resolution held.
         const startedAt = Date.now();
@@ -809,8 +821,18 @@ export function queueCampSuite(this: HiveManager, plan: ClearedCampSuite, isCurr
       try {
         // The head before the job's rebase moves the ref: the batch expectation recorded it (card 931).
         const headBefore = this.gtBatchExpect.size ? (this.ffMergeDeps?.git ?? defaultGit)(plan.repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${plan.branch}^{commit}`]).stdout.trim() : undefined;
+        // Asked with the job already in flight: a re-queue of this branch during the read waits behind it.
+        const heldAhead = async (stage: HoldAheadStage): Promise<boolean> => {
+          const held = await holdAheadReason(this, job);
+          if (!held) return false;
+          this.appendLog({ kind: 'suite-finished', branch: plan.branch, target: plan.target, durationMs: Date.now() - startedAt, outcome: 'held-ahead', ...(meta?.agentId ? { agentId: meta.agentId } : {}) });
+          releaseHeldAhead(this, job, stage, held);
+          return true;
+        };
+        if (await heldAhead('before-run')) return;
         const fresh = await this.resolveConflictAtGate(plan, await this.prepareSuiteOffMain(plan, workerIdle), cardId, meta?.agentId);
         const judged = 'rebaseFailure' in fresh || 'result' in fresh;
+        if (!judged && await heldAhead('after-rebase')) return;
         const exactLine = judged || skipSavedGreen ? undefined : this.savedGreenLine(fresh);
         const savedLine = exactLine ?? (judged || skipSavedGreen || !gtLane ? undefined : movedTargetGtGreen(this, plan, fresh as CampSuitePlan, cardId));
         reused = savedLine !== undefined || ('result' in fresh && !('rebaseFailure' in fresh));
@@ -839,7 +861,7 @@ export function queueCampSuite(this: HiveManager, plan: ClearedCampSuite, isCurr
             ? await this.withBatchGateRun(plan.branch, (gate) => this.gtQueuedResult(plan, fresh, cardId, headBefore, tested, gate))
             : await this.withBatchGateRun(plan.branch, (gate) => this.batchedGateResult(plan, fresh, { gate, gtLane: false, logKind: 'camp-batch-gate', usedKind: 'camp-batch-verdict-used', cardId, headBefore, runGate: (candidate, files) => laneSuiteRun(this, 'camp', candidate, (abort) => {
               tested.ran(candidate.candidate, !!files);
-              return this.campSuiteRunner(candidate, { ...(files ? { files } : {}), signal: abort.signal, onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onRun: (run) => tested.timed(run.candidate, run.fileTimes), onSnapshotSetup: ({ setupMs }) => { snapshotSetupMs = Math.max(snapshotSetupMs ?? 0, setupMs); }, onSuiteFlake: (flake) => this.suiteFlakeSeen(meta?.cardId ?? null, flake, plan), onSuiteLock: (lock) => this.logSuiteLock(meta?.cardId ?? null, lock) });
+              return this.campSuiteRunner(candidate, { suite: suiteForRepo(this.ffRepoDeps(), candidate.repo), ...(files ? { files } : {}), signal: abort.signal, onCoreBareRestored: (info) => this.appendLog({ kind: 'camp-suite-core-bare-restored', ...info }), onRun: (run) => tested.timed(run.candidate, run.fileTimes), onSnapshotSetup: ({ setupMs }) => { snapshotSetupMs = Math.max(snapshotSetupMs ?? 0, setupMs); }, onSuiteFlake: (flake) => this.suiteFlakeSeen(meta?.cardId ?? null, flake, plan), onSuiteLock: (lock) => this.logSuiteLock(meta?.cardId ?? null, lock) });
             }) })), Boolean(onGateFailure)) };
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1403,7 +1425,7 @@ export function settleApprovedMerge(this: HiveManager, task: HiveTask, action: A
     return { assignee: null, boss: true };
   }
   this.appendLog({ kind: 'approved-merge', id: task.id, branch: action.branch, target: action.target, head: attempt.head, mode: attempt.kind === 'merged' && picked ? 'cherry-pick' : attempt.kind });
-  const cleanup = this.postMergeCloseout({
+  const cleanup = this.closeoutNow({
     repo: action.repo, worktree: action.worktree, branch: action.branch, target: action.target,
     head: landedSha, source,
     ...(attempt.kind === 'merged' ? { before: attempt.before } : {}), workerId: assignee, picked
@@ -1439,7 +1461,7 @@ export function ffLandDeps(this: HiveManager): LandDeps {
 export function ffRepoDeps(this: HiveManager): HarnessFfMergeDeps {
   if (this.ffMergeDeps?.repos) return { ...this.ffMergeDeps };
   const live = mergeProjects(this.root());
-  return { ...this.ffMergeDeps, repos: live.repos, bases: { ...live.bases, ...this.ffMergeDeps?.bases } };
+  return { ...this.ffMergeDeps, repos: live.repos, bases: { ...live.bases, ...this.ffMergeDeps?.bases }, suites: live.suites };
 }
 
 
@@ -1463,6 +1485,7 @@ export function ffMergeInput(this: HiveManager, sender: string, msg: HiveMessage
   const local = deps.localOnlyAgents;
   return {
     sender, msg, tasks, repos: deps.repos ?? {}, ...(deps.bases ? { bases: deps.bases } : {}),
+    ...(deps.suites ? { suites: deps.suites } : {}),
     ...(local ? { localOnlyAgents: typeof local === 'function' ? local() : local } : {}),
     roster: Object.entries(this.registry().agents).map(([id, a]) => ({ id, name: a.name })),
     closing, ...(evidence ? { campSuite: evidence } : {}), dryRun, ...(expectedHead ? { expectedHead } : {}),

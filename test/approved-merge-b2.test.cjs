@@ -205,7 +205,7 @@ test('ask_lime warns when asking a decision on a card in merge review without on
     agentId: 'boss',
     cardId: 'c-await',
     kind: 'decision',
-    questionMd: '**Merge this?** Ready.',
+    questionMd: '**Merge the title screen?** Ready.',
     answers: 'yes_no'
   });
   assert.equal(res.ok, true);

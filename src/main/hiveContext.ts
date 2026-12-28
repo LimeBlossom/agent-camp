@@ -10,7 +10,8 @@ import { putPickedFirst } from '../shared/dormantWake';
 import { type StepsCard, currentStep } from '../shared/cardSteps';
 import { basename, dirname, isAbsolute, join, relative } from 'node:path';
 import { cardRepoEntry, claudeConfigDir } from './claudeConfigFence';
-import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { removeTreeSync } from './removeTree';
 import { createHash } from 'node:crypto';
 import { ROUTE_PENDING } from '../shared/reviewWait';
 import { hiveScratchRoot } from './workspacePaths';
@@ -970,7 +971,7 @@ export function moveCodexDataDir(this: HiveManager, from: string, to: string): v
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'EXDEV') throw e;
     cpSync(from, to, { recursive: true, force: false, errorOnExist: true });
-    rmSync(from, { recursive: true, force: true });
+    removeTreeSync(from);
   }
 }
 
@@ -1016,7 +1017,7 @@ export function exposeCodexDataDir(this: HiveManager, home: string,
   if (sourceStat) {
     if (existsSync(target)) {
       if (readdirSync(target).length > 0) throw new Error(`${source} and ${target} both contain data`);
-      rmSync(target, { recursive: true, force: true });
+      removeTreeSync(target);
     }
     this.moveCodexDataDir(source, target);
   } else if (!existsSync(target)) {
@@ -1056,7 +1057,7 @@ export function removeExposedCodexData(this: HiveManager): void {
         const scope = dirname(rel);
         if (!rel || rel.startsWith('..') || isAbsolute(rel)
           || dirname(scope) !== '.' || basename(rel) !== entry.name) continue;
-        rmSync(target, { recursive: true, force: true });
+        removeTreeSync(target);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== 'ENOENT') {
           console.error('[hive] removeExposedCodexData failed:', e);

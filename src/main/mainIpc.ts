@@ -77,11 +77,12 @@ import { clearContextTimers, crashTracker, liveWebContents, ptyForAgent, syncDor
 import { dispatchWebhookWork, heldTokenHashFor, heldTokens, lastWebhookUrl, notifyTriggerHistoryUpdated, persistHeldTokens, pruneHeldTokens, reconcileWebhookServer, startSlackServer, startWebhookServer, stopSlackServer, stopWebhookDoneObserver, stopWebhookServer, webhookEndpointUrls, webhookServer } from './mainSlack';
 import { jailRefusals } from './mainSpawn';
 import { closingTime, runtimeModelCatalog } from './mainStall';
-import { campRestarts, mergeOnlyOn, setMergeOnlyByLime, setRestartPending } from './mainPool';
+import { campRestarts, mergeOnlyOn, projectFocusNow, setMergeOnlyByLime, setProjectFocusByLime, setRestartPending } from './mainPool';
 import { agentSessionLog, clearAgentPin, engineReadings, exclusionFor, limitHits, limitRosterAgents, limitWaits, liveSessions, modelSwitcher, previouslyExhausted, switchChoices } from './mainEngine';
 import { workerTokensUsed } from './mainSpawnRequests';
 import { agentSdkScheduler, gamingModeMonitor, opportunityDeps } from './mainBrokers';
 import { cardList, changeOpportunityNow, readOpportunities } from './opportunityStore';
+import { startOpportunityTask } from './opportunityTask';
 import { localDay, opportunityViews, type OpportunityChange } from '../shared/opportunities';
 import { bootstrapHiveServices, runAgentSdkBeat, sdkEnrolledNow, stopEphemeralWorkerWatcher } from './mainServices';
 
@@ -695,6 +696,13 @@ export function installIpc(): void {
       return { ok: false, error: e instanceof Error ? e.message : String(e) };
     }
   });
+  ipcMain.handle('hive:startOpportunityTask', (_evt, request: unknown) => {
+    try {
+      return startOpportunityTask(hive, request);
+    } catch (e) {
+      return { ok: false, error: e instanceof Error ? e.message : String(e) };
+    }
+  });
   ipcMain.handle('hive:projects', () => [...getValidProjects(hive.root() ?? undefined)]);
   ipcMain.handle('hive:addBacklogItem', (_evt, input: unknown): BacklogAddResult => {
     if (!hive.enabled()) return { ok: false, code: 'addError' };
@@ -933,6 +941,8 @@ export function ensurePhoneServer(): void {
     modelSwitching: (id) => modelSwitcher.status(id),
     mergeOnly: () => mergeOnlyOn(),
     setMergeOnly: setMergeOnlyByLime,
+    projectFocus: projectFocusNow,
+    setProjectFocus: setProjectFocusByLime,
     restartPending: () => restartPending.state(),
     setRestartPending: (on, kind) => on
       ? setRestartPending('lime', kind)

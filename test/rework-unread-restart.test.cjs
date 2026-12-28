@@ -68,6 +68,50 @@ test('the done of a session that has not read the rework is refused', async (t) 
   assert.match(String(mail?.body), /end your turn/i);
 });
 
+// Card task-20261222021033-589: finish_card writes its brief before its done, over the send-back list the rework
+// appended there.
+test("an old session's new brief is refused until a fresh session has read the send-back", async (t) => {
+  const f = await floor(t);
+  const brief = (text) => f.send('w1', { to: 'harness', act: 'task-patch', body: { id: 'c', brief: text } });
+  await f.rework();
+  await brief('old handoff: nothing left to do');
+  assert.match(f.card().brief, /fix the guard/);
+  assert.doesNotMatch(f.card().brief, /old handoff/);
+  await f.spawn();
+  await brief('fresh handoff');
+  assert.equal(f.card().brief, 'fresh handoff');
+});
+
+// Card task-20261222021033-589: a done accepted here moved the card on, which cancelled the fresh start.
+test('a refused done leaves the card todo with no review, and the fresh session still starts on the rework', async (t) => {
+  const f = await floor(t);
+  await f.rework();
+  f.starts.length = 0; // the rework's own start attempt, made mid-turn
+  await f.done();
+  const card = f.card();
+  assert.equal(card.status, 'todo');
+  assert.equal(card.assignee, 'w1');
+  assert.equal(card.review, undefined);
+  assert.doesNotMatch(logText(f.hive), /"kind":"review-open"/);
+  assert.match(String(card.brief), /fix the guard/);
+  assert.match(String(card.notes), /fix the guard/, 'the fresh session reads the rework from the card');
+  f.starts.length = 0;
+  f.state.atRest = true;
+  await f.pass();
+  assert.deepEqual(f.starts, [['w1', 'c', false]], 'the refused done did not cancel the fresh start');
+  await f.spawn();
+  assert.equal(f.card().reworkUnread, undefined);
+});
+
+test('a done routed before the rework is accepted, and the rework still sends the card back', async (t) => {
+  const f = await floor(t);
+  await f.done();
+  assert.equal(f.accepted(), 1);
+  await f.rework();
+  assert.equal(f.refused(), 0);
+  assert.equal(f.card().status, 'todo');
+});
+
 test('a fresh session has read the rework, so its done is accepted', async (t) => {
   const f = await floor(t);
   await f.rework();

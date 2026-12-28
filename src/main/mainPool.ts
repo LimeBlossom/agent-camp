@@ -15,10 +15,11 @@ import type { CampWrapUp } from '../shared/campWrapUp';
 import { beginCampActivity } from './campActivity';
 import { sdkCreditQuotaBlocked } from './creditsLedger';
 import { projectEntry } from './projects';
-import { readProjectFocus, validateProjectFocus, writeProjectFocus } from './projectFocus';
+import { type ProjectFocusState, projectFocusState, readProjectFocus, validateProjectFocus, writeProjectFocus } from './projectFocus';
 import { type ResumeLiveAgent, RestartResumer, type RestartResumeRow } from './restartResume';
 import { type LedgerRow, BootResume, transcriptFound as bootTranscriptFound } from './bootResume';
-import { existsSync, readdirSync, statSync, rmSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, statSync, readFileSync } from 'node:fs';
+import { removeTreeSync } from './removeTree';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { pickAgentEntry } from './tierPick';
@@ -343,19 +344,8 @@ export function installPool(): void {
 
   hive.onPoolLedgerChange(schedulePoolPass);
 
-  ipcMain.handle('projectFocus:get', (): { focus: string | null; projects: string[] } => {
-    const root = hive.root();
-    return { focus: root ? readProjectFocus(root) : null, projects: [...getValidProjects(root ?? undefined)] };
-  });
-  ipcMain.handle('projectFocus:set', (_evt, project: unknown): { ok: boolean; error?: string } => {
-    const root = hive.root();
-    if (!root) return { ok: false, error: 'no hive root' };
-    const check = validateProjectFocus(project, getValidProjects(root));
-    if (!check.ok) return check;
-    writeProjectFocus(root, check.project, FOCUS_SET_BY_LIME);
-    syncProjectFocus();
-    return { ok: true };
-  });
+  ipcMain.handle('projectFocus:get', () => projectFocusNow());
+  ipcMain.handle('projectFocus:set', (_evt, project: unknown) => setProjectFocusByLime(project));
   setInterval(syncProjectFocus, PROJECT_FOCUS_POLL_MS).unref();
   // A worker's done is matched to the card its headless wake ran on (card 1899).
   hive.setWakeCardsOf((id, atMs) => agentSdkScheduler.wakeCardsAt(id, atMs));
@@ -439,7 +429,7 @@ export function installPool(): void {
     // subdirs are removed — never the user's whole harnessHome folder.
     for (const dir of [hive.root(), memory.palacePath()]) {
       if (!dir) continue;
-      try { rmSync(dir, { recursive: true, force: true }); }
+      try { removeTreeSync(dir); }
       catch (e) { console.error('[reset] rm', dir, e); }
     }
     // The roster is the renderer's half of the same state, so it retires with the
@@ -1115,7 +1105,23 @@ export const PROJECT_FOCUS_POLL_MS = 5_000;
 export const FOCUS_SET_BY_LIME = 'lime';
 export let lastProjectFocus: string | null | undefined;
 
-/** Logs a focus change (from the window or the Boss tool) and re-runs the pool so it applies at once. */
+/** The saved focus for the title bar and the phone page; null until it can be read. */
+export function projectFocusNow(): ProjectFocusState | null { return projectFocusState(hive.root(), getValidProjects); }
+
+/** Lime's own focus change, from the title bar or the phone page; null clears it. */
+export function setProjectFocusByLime(project: unknown): { ok: boolean; error?: string } {
+  const root = hive.root();
+  if (!root) return { ok: false, error: 'no hive root' };
+  const check = validateProjectFocus(project, getValidProjects(root));
+  if (!check.ok) return check;
+  syncProjectFocus(); // a change in the first seconds after a start still has a previous value to log
+  try { writeProjectFocus(root, check.project, FOCUS_SET_BY_LIME); }
+  catch (e) { return { ok: false, error: `Focus not saved: ${e instanceof Error ? e.message : String(e)}` }; }
+  syncProjectFocus();
+  return { ok: true };
+}
+
+/** Logs a focus change (from the window, the phone or the Boss tool) and re-runs the pool so it applies at once. */
 export function syncProjectFocus(): void {
   const root = hive.root();
   if (!root) return;

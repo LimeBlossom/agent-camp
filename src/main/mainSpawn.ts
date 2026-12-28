@@ -403,6 +403,7 @@ export function agentJail(id: string, provider: string, cwd: string, localOnly: 
     mainTrees: boss ? [...new Set([...merge, ...bossPushScope(root, cfg).repos.map(expandTilde)])] : merge,
     runtimeDir: userRuntimeDir(),
     role: hive.registry().agents[id]?.role,
+    unityEditorRoot: cfg.unityEditorRoot,
     // Card 3986: a worker cannot move a project's base branch; only the merge tool, outside the jail, does.
     ...(profile === 'worker' ? { baseRefs: projectBases(root) } : {}),
     ...(profile !== 'worker' ? { profile } : {})

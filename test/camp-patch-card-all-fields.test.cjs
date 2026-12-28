@@ -14,6 +14,7 @@ const rmTree = require('../test-support/rm-tree.cjs');
 
 const { handleCampMcpCall, CAMP_MCP_TOOLS } = loadTs('src/main/campTools.ts');
 const { BOSS_PATCH_FIELDS, planTaskMessage } = loadTs('src/main/taskPatch.ts');
+const { EXPLORATION_MARKER } = loadTs('src/shared/explorationBlock.ts');
 
 function call(args) {
   const outboxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'patch-all-'));
@@ -66,4 +67,36 @@ test('create_card and patch_card carry approvalRequired onto the ledger', (t) =>
   const patched = handleCampMcpCall('patch_card', { id: 'c', approvalRequired: false }, ctx);
   const patch = plan(JSON.parse(patched.content[0].text).patchPayload, [create.card]);
   assert.equal(patch.patch.approvalRequired, false);
+});
+
+test('create_card and patch_card carry blind onto the ledger, and blind needs findings-free brief', (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'blind-card-'));
+  t.after(() => rmTree(root));
+  const ctx = { hiveRoot: root, agentId: 'boss', outboxDir: root };
+  const plan = ({ act, body }, tasks) => planTaskMessage({
+    act, body, tasks, sender: 'boss', isBoss: true, now: 'now'
+  });
+  const created = handleCampMcpCall('create_card', {
+    id: 'c', title: 'First look', project: 'PokeCamp', ...HARM, assignee: 'worker', blind: true
+  }, ctx);
+  const create = plan(JSON.parse(created.content[0].text).createPayload, []);
+  assert.equal(create.card.blind, true);
+  const patched = handleCampMcpCall('patch_card', { id: 'c', blind: false }, ctx);
+  const patch = plan(JSON.parse(patched.content[0].text).patchPayload, [create.card]);
+  assert.equal(patch.patch.blind, false);
+  const bad = handleCampMcpCall('patch_card', { id: 'c', blind: 'yes' }, ctx);
+  const badPlan = plan(JSON.parse(bad.content[0].text).patchPayload, [create.card]);
+  assert.equal(badPlan.ok, false);
+  assert.match(badPlan.reason, /blind/);
+});
+
+test('blind true is refused while the brief still carries exploration findings', () => {
+  const card = { id: 'card-old', title: 'First look', status: 'todo', assignee: 'w8', brief: `open the file\n\n${EXPLORATION_MARKER}\nthe picture shows a red kite` };
+  const refused = planTaskMessage({ act: 'task-patch', body: { id: 'card-old', blind: true }, tasks: [card], sender: 'boss', isBoss: true, now: 'now' });
+  assert.equal(refused.ok, false);
+  assert.match(refused.reason, /findings/);
+  const sent = planTaskMessage({ act: 'task-patch', body: { id: 'card-old', blind: true, brief: 'open the file' }, tasks: [card], sender: 'boss', isBoss: true, now: 'now' });
+  assert.ok(sent.ok, sent.reason);
+  assert.equal(sent.patch.brief, 'open the file');
+  assert.equal(sent.patch.blind, true);
 });

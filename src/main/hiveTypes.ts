@@ -372,6 +372,8 @@ export interface HiveTask {
   passedReviewCloseout?: PassedReviewCloseout;
   /** Set by the Boss when the branch needs Lime's approval before integration. */
   approvalRequired?: boolean;
+  /** Boss-set: the worker must answer unprompted, so Camp starts it with no exploration findings. */
+  blind?: boolean;
   /** When a patch last set approvalRequired true; limeApproval lifts only holds set before its answeredAt (card 2190). */
   approvalHeldAt?: string;
   /** Harness-owned: set when a PokeCamp worker's "net: higher" verdict held the card. Still true after the

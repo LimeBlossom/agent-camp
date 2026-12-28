@@ -15,6 +15,7 @@ import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { join } from 'node:path';
+import { removeTree } from './removeTree';
 
 /** Days before a snapshot is replaced by a newer one, if the repo's Library has changed since. */
 export const SHARED_LIBRARY_REFRESH_DAYS_DEFAULT = 7;
@@ -258,7 +259,7 @@ export class SharedLibraries {
   private async erase(dir: string): Promise<void> {
     // The kernel leaves work/work with no permissions, and a recursive delete has to list it.
     try { fs.chmodSync(join(dir, 'work', 'work'), 0o700); } catch { /* not a layer, or never mounted */ }
-    await fs.promises.rm(dir, { recursive: true, force: true });
+    await removeTree(dir);
   }
 
   /** The hourly clean-up, called on every broker tick. */

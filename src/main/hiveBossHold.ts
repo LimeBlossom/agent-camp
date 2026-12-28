@@ -2,7 +2,7 @@
 // Each function is a HiveManager method; hive.ts keeps a one-line delegate, so call it as this.name().
 import { type BossHoldCause, classifyBossHold, openBossHolds, bossHoldsSection as holdsSectionText } from '../shared/bossHold';
 import * as fs from 'node:fs';
-import { copyAndEmbedImages } from './campTools';
+import { type JudgedStill, copyAndEmbedImages } from './campTools';
 import { mergeAskOwed, approvalAskBody, approvalReviewMedia, approvalWorkerLine, askNeedsMedia, noReviewImageInstruction, approvalSourceOf, rebaseInstruction } from './bossHoldRouting';
 import { hasOpenAsk } from '../shared/openAsk';
 import { liveMergeApproval } from '../shared/liveApproval';
@@ -21,19 +21,19 @@ export interface BossHoldRoute { reason: string; source?: Record<string, unknown
 interface AskRefusal { why: 'no-visual-verdict' | 'no-review-image'; note: string; reason?: string }
 
 /** The media a merge ask on `card` must show, or why today's rules refuse to post it. Posting and the Camp-start recheck share it. */
-function mergeAskMedia(hive: HiveManager, card: HiveTask, raw: Record<string, unknown>, action: ReturnType<typeof approvalSourceOf>): { images: string[]; videos: string[] } | { refusal: AskRefusal } {
-  let judgedImage: string | undefined;
+function mergeAskMedia(hive: HiveManager, card: HiveTask, raw: Record<string, unknown>, action: ReturnType<typeof approvalSourceOf>): { images: string[]; videos: string[]; judged?: JudgedStill } | { refusal: AskRefusal } {
+  let judged: JudgedStill | undefined;
   // Card 650: visual cards require a valid Snivy PASS at the current resolved branch head before asking Lime.
   if (cardNeedsVisualVerdict(raw, action)) {
     const { tip, pass } = hive.visualPassAtHead(card, action);
     if (!pass.ok) return { refusal: { why: 'no-visual-verdict', note: noVisualVerdictInstruction(card.id, tip, pass.reason), reason: pass.reason } };
-    judgedImage = pass.verdict.imagePath;
+    judged = { imagePath: pass.verdict.imagePath, question: pass.verdict.question ?? '', addedBy: 'the harness' };
   }
-  if (!askNeedsMedia(raw) && !judgedImage) return { images: [], videos: [] };
+  if (!askNeedsMedia(raw) && !judged) return { images: [], videos: [] };
   const media = approvalReviewMedia(raw as never, hive.root() ?? '', (p) => fs.existsSync(p));
-  const images = judgedImage ? [judgedImage, ...media.images.filter((p) => p !== judgedImage)] : media.images;
+  const images = judged ? [judged.imagePath, ...media.images.filter((p) => p !== judged.imagePath)] : media.images;
   // A visual or bug-fix ask with nothing to look at is refused: the worker adds review images, then sends done again.
-  return images.length || media.videos.length ? { images, videos: media.videos } : { refusal: { why: 'no-review-image', note: noReviewImageInstruction(card.id) } };
+  return images.length || media.videos.length ? { images, videos: media.videos, judged } : { refusal: { why: 'no-review-image', note: noReviewImageInstruction(card.id) } };
 }
 
 /** Puts the instruction on the card and hands it back to its worker; an unowned card only gets the note, once. */
@@ -113,7 +113,7 @@ export function routeBossHold(this: HiveManager, cardId: string, cause: BossHold
     if (!refused && 'images' in media && (media.images.length || media.videos.length)) {
       // Same checks ask_lime runs: size, no upscaled capture; the copies land where Lime's views serve media.
       try {
-        const copied = copyAndEmbedImages({ hiveRoot: this.root() ?? '', agentId: 'harness', questionMd: '', images: media.images, videos: media.videos, refuseUnreadable: true });
+        const copied = copyAndEmbedImages({ hiveRoot: this.root() ?? '', agentId: 'harness', questionMd: '', images: media.images, videos: media.videos, refuseUnreadable: true, judged: media.judged });
         images = copied.copiedPaths.slice(0, media.images.length);
         videos = copied.copiedPaths.slice(media.images.length);
       } catch (e) {

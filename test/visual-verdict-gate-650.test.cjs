@@ -947,3 +947,135 @@ test('ask_lime on_approve embeds the judged still in the ask', (t) => {
   assert.equal(res.ok, true, res.error);
   assert.match(res.formattedQuestion, /judged-ask\.png/, 'the judged still must be in the ask');
 });
+
+// A PASS on camp-readme-021d344.png (900x1521) was recorded, then every merge ask on task-20261208040601-2337 was refused for it.
+const { imageReadabilityError } = loadTs('src/main/askImageReadability.ts');
+
+/** A PNG header carrying the size and no pixels: the size rule reads it, the upscale check stays silent. */
+function pngHeader(w, h) {
+  const b = Buffer.alloc(33);
+  Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).copy(b, 0);
+  b.writeUInt32BE(13, 8);
+  b.write('IHDR', 12, 'ascii');
+  b.writeUInt32BE(w, 16);
+  b.writeUInt32BE(h, 20);
+  b[24] = 8;
+  b[25] = 2;
+  return b;
+}
+
+/** A card on a prefab branch, with a verdict sender and a merge ask on it. */
+function readabilityFloor(t) {
+  const repo = makeGitRepo(t, { fileA: 'Assets/Prefabs/Torch.prefab', contentA: 'prefab-v1\n' });
+  const f = setupFloor(t, [baseCard(repo)], { projects: { GravityTactics: { repo: repo.dir, base: 'master' } } });
+  const image = (name, w, h) => {
+    const file = path.join(f.hiveDir, 'research', 'c650', name);
+    const sha = writeImageWithMtime(file, pngHeader(w, h), '2026-12-20T12:30:00Z');
+    return { file, sha };
+  };
+  let n = 0;
+  const judge = (imagePath, extra = {}) => {
+    n += 1;
+    return f.sendOutbox('snivy', `vv-read-${n}.json`, {
+      to: 'harness',
+      act: 'visual-verdict',
+      receiptId: `rcpt-vv-read-${n}`,
+      body: { id: 'c650', verdict: 'PASS', head: repo.headA, imagePath, question: 'Does the page read?', depicts: 'none: page layout', ...extra }
+    });
+  };
+  const ask = (images, questionMd = '**Approve the page?**') => {
+    f.hive.flushWritesSync();
+    return askLime({
+      hiveRoot: f.hiveDir,
+      agentId: 'boss',
+      cardId: 'c650',
+      kind: 'decision',
+      answers: 'yes_no',
+      questionMd,
+      images,
+      onApprove: { type: 'merge', repo: repo.dir, worktree: repo.dir, branch: repo.branch, target: repo.target, head: repo.headA },
+      resolveHeadFn: () => repo.headA,
+      writeFileFn: () => {}
+    });
+  };
+  return { repo, f, image, judge, ask };
+}
+
+test('a PASS on an image an ask would refuse is refused with the same text', (t) => {
+  const { f, image, judge } = readabilityFloor(t);
+  const { file } = image('camp-readme-021d344.png', 900, 1521);
+  const receipt = judge(file);
+  assert.equal(receipt?.outcome, 'refused', JSON.stringify(receipt));
+  const text = imageReadabilityError(file);
+  assert.match(text, /900x1521/);
+  assert.ok(receipt.reason.includes(text), receipt.reason);
+  assert.equal(f.card().visualVerdict, undefined);
+});
+
+test('a PASS on a readable capture and a FAIL on a small one are recorded', (t) => {
+  const { f, image, judge } = readabilityFloor(t);
+  assert.equal(judge(image('small.png', 900, 1521).file, { verdict: 'FAIL' })?.outcome, 'applied');
+  assert.equal(f.card().visualVerdict?.verdict, 'FAIL');
+  assert.equal(judge(image('full.png', 1800, 3042).file)?.outcome, 'applied');
+  assert.equal(f.card().visualVerdict?.verdict, 'PASS');
+});
+
+test('a PASS exempted as a size test by its question or file name is accepted by the ask and by the harness merge ask', (t) => {
+  for (const [name, question] of [['icons.png', 'Size test: do the icons still read?'], ['icons-size-test.png', 'Do the icons still read?']]) {
+    const { repo, f, image, judge, ask } = readabilityFloor(t);
+    const { file } = image(name, 900, 1521);
+    assert.equal(judge(file, { question })?.outcome, 'applied', name);
+    for (const res of [ask(undefined), ask([file]), ask(undefined, `**Approve the page?** ![icons](${file})`)]) assert.equal(res.ok, true, `${name}: ${res.error}`);
+    f.hive.routeBossHold('c650', 'approval', {
+      reason: 'art needs approval',
+      source: { repo: repo.dir, worktree: repo.dir, branch: repo.branch, target: repo.target, head: repo.headA }
+    });
+    assert.equal(f.card().humanQA?.length, 1, `${name}: the harness merge ask must open`);
+  }
+});
+
+test('an ask refused for the judged image it added says so; one refused for the caller\'s own image does not', (t) => {
+  const { repo, f, image, ask } = readabilityFloor(t);
+  const judged = image('camp-readme-021d344.png', 900, 1521);
+  const passed = image('retake.png', 1800, 3080);
+  // A PASS recorded before the verdict was checked for size stays on the card.
+  f.hive.patchTask('c650', { visualVerdict: validVerdict(repo.headA, judged.file, judged.sha) });
+
+  const swapped = ask([passed.file]);
+  assert.equal(swapped.ok, false);
+  assert.match(swapped.error, /ask_lime added \S*camp-readme-021d344\.png/);
+  assert.ok(swapped.error.includes(imageReadabilityError(judged.file)), swapped.error);
+  assert.equal(f.card().visualVerdict?.verdict, 'PASS', 'the recorded verdict stays');
+
+  const own = ask([judged.file]);
+  assert.equal(own.ok, false);
+  assert.equal(own.error, imageReadabilityError(judged.file));
+});
+
+test('a judged still the caller names by a hive-relative or /./ path is not reported as added, and is embedded once', (t) => {
+  const { repo, f, image, ask } = readabilityFloor(t);
+  const small = image('camp-readme-021d344.png', 900, 1521);
+  f.hive.patchTask('c650', { visualVerdict: validVerdict(repo.headA, small.file, small.sha) });
+  const dotted = (file) => `${path.dirname(file)}/./${path.basename(file)}`;
+  const relative = 'research/c650/camp-readme-021d344.png';
+
+  // A caller's own spelling of the 900x1521 still is refused as the ask checks it, never as added by ask_lime.
+  const relRefused = ask([], `**Approve the page?**\n\n![p](${relative})`);
+  assert.equal(relRefused.ok, false);
+  assert.doesNotMatch(relRefused.error, /ask_lime added/);
+  assert.equal(relRefused.error, imageReadabilityError(small.file));
+  const dotRefused = ask([dotted(small.file)]);
+  assert.equal(dotRefused.ok, false);
+  assert.doesNotMatch(dotRefused.error, /ask_lime added/);
+  assert.equal(dotRefused.error, imageReadabilityError(small.file));
+
+  // A readable judged still named either way is embedded once: no second copy, no label repeated.
+  const big = image('camp-readme-021d344.png', 1800, 3080);
+  f.hive.patchTask('c650', { visualVerdict: validVerdict(repo.headA, big.file, big.sha) });
+  for (const images of [[], [dotted(big.file)]]) {
+    const questionMd = images.length ? '**Approve the page?**' : `**Approve the page?**\n\n![p](${relative})`;
+    const done = ask(images, questionMd);
+    assert.equal(done.ok, true, JSON.stringify(done));
+    assert.equal((done.formattedQuestion.match(/!\[/g) ?? []).length, 1, done.formattedQuestion);
+  }
+});

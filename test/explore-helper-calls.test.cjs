@@ -19,8 +19,8 @@ require.cache[electron] = {
   exports: { Notification: class { show() {} static isSupported() { return false; } } }
 };
 
-const { helperStreamOf, HELPER_MODEL_FAST } = loadTs('src/main/claudeHelper.ts');
-const { exploreCard, explorationTask, explorationGitHistory, EXPLORATION_HISTORY_MAX_CHARS } = loadTs('src/main/cardExploration.ts');
+const { claudeHelperArgv, helperStreamOf, HELPER_MODEL_FAST } = loadTs('src/main/claudeHelper.ts');
+const { absoluteHivePaths, exploreCard, explorationTask, explorationGitHistory, EXPLORATION_HISTORY_MAX_CHARS } = loadTs('src/main/cardExploration.ts');
 const { HiveManager } = loadTs('src/main/hive.ts');
 
 const card = {
@@ -102,6 +102,51 @@ test('exploreCard puts the computed history in the helper prompt', async () => {
   let argv;
   await exploreCard({ card, cwd: os.tmpdir(), runGit: async () => 'abc1234 prior attempt (2494)', run: async (a) => { argv = a; return { code: 0, stdout: result('src/main/hive.ts:2919 ledgers') }; } });
   assert.ok(argv.args.some((a) => a.includes('abc1234 prior attempt (2494)')), 'the git history reaches the task argument');
+});
+
+test('a game-repo card that names hive/research gets the absolute path in the prompt, and the helper may read the hive', async () => {
+  await withHome(async (home) => {
+    const hive = new HiveManager(() => home);
+    const repo = path.join(home, 'game-repo');
+    fs.mkdirSync(repo);
+    await hive.ensureAgent({ id: 'w10', name: 'W10', provider: 'claude', cwd: repo });
+    const root = path.join(home, 'hive');
+    const brief = path.join(root, 'research', 'wwr-trailer-storyboard', 'brief.md');
+    fs.mkdirSync(path.dirname(brief), { recursive: true });
+    fs.writeFileSync(brief, 'storyboard');
+    fs.writeFileSync(path.join(root, 'tasks.json'), JSON.stringify({ tasks: [{ id: 'card-h', title: 'Storyboard', description: 'Follow `hive/research/wwr-trailer-storyboard/brief.md`.', status: 'todo', assignee: 'w10', kind: 'research' }] }));
+    let argv;
+    hive.setExplorer((c, cwd, hiveRoot) => exploreCard({ card: c, cwd, hiveRoot, runGit: async () => '', run: async (a) => { argv = a; return { code: 0, stdout: result('brief.md:1 storyboard') }; } }));
+    const start = { text: 'old', input: { isGod: false, memoryPath: 'm', archivePath: 'a', memoryChars: 0, myTasksPath: 't', tasksPath: 'x', inboxDir: 'i', tasks: [{ id: 'card-h', title: 'Storyboard' }], messages: [] } };
+    await hive.withExploration({ id: 'w10', name: 'W10' }, start, repo);
+    await hive.flushWrites();
+    const task = argv.args.at(-1);
+    const named = task.match(/`([^`]*brief\.md)`/)[1];
+    assert.equal(named, brief);
+    assert.equal(fs.readFileSync(named, 'utf8'), 'storyboard');
+    assert.ok(task.includes(`HIVE_ROOT, Camp's hive folder, is ${root};`), task);
+    assert.equal(argv.args[argv.args.indexOf('--add-dir') + 1], root);
+    assert.ok(argv.args.indexOf('--add-dir') < argv.args.indexOf('--'), 'a flag, not part of the task');
+  });
+});
+
+test('absoluteHivePaths resolves only paths that start at hive/', () => {
+  const none = () => false;
+  const at = (text, exists = none) => absoluteHivePaths(text, '/h/hive', '/repo', exists);
+  assert.equal(at('see hive/docs/a.md:12, ./hive/b.md and ![x](hive/research/c.png).'), 'see /h/hive/docs/a.md:12, /h/hive/b.md and ![x](/h/hive/research/c.png).');
+  for (const same of ['/home/x/HarnessAgents/hive/docs/a.md', '~/hive/a.md', 'src/hive/a.ts', 'wwr-hive/a.md', '../hive/a.md', 'the hive root', '<repo>/hive/docs/a.md', '${root}/hive/a.md', '*/hive/a.md', 'read /hive/x', '.hive/config']) assert.equal(at(same), same);
+});
+
+test('a hive/ path that exists only in the working folder stays relative', () => {
+  const only = (...files) => (p) => files.includes(p);
+  const text = 'read hive/docs/a.md:12.';
+  assert.equal(absoluteHivePaths(text, '/h/hive', '/repo', only('/repo/hive/docs/a.md')), text);
+  assert.equal(absoluteHivePaths(text, '/h/hive', '/repo', only('/repo/hive/docs/a.md', '/h/hive/docs/a.md')), 'read /h/hive/docs/a.md:12.');
+});
+
+test('extra read folders are refused outside read mode', () => {
+  for (const mode of ['run', 'edit']) assert.throws(() => claudeHelperArgv({ task: 't', mode, editRoot: '/tree', readDirs: ['/h/hive'] }), /readDirs/);
+  assert.ok(!claudeHelperArgv({ task: 't', mode: 'read' }).args.includes('--add-dir'));
 });
 
 test('the helper ledger row carries the helper calls for its card', async () => {

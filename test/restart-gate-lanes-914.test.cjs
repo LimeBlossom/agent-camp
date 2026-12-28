@@ -205,6 +205,7 @@ test('a review held for a restart does not time out while it waits', async (t) =
 });
 
 test('wiring: the merge review runs on the clock that skips held time', () => {
-  const src = fs.readFileSync(path.join(__dirname, '..', 'src/main/hiveAutoMerge.ts'), 'utf8');
-  assert.match(src, /raceRunDeadline\(this, Promise\.race\(\[this\.runPreMergeReviewAndFinish\(/);
+  const read = (file) => fs.readFileSync(path.join(__dirname, '..', 'src/main', file), 'utf8');
+  assert.match(read('hiveAutoMerge.ts'), /reviewWait\(abandoned, reviewer\.reviewBranch\(.*limit\('Merge review'\)/);
+  assert.match(read('reviewJobs.ts'), /raceRunDeadline\(limit\.hive, step, limit\.ms, limit\.label\)/);
 });

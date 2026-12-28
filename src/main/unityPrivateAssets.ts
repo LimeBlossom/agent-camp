@@ -16,6 +16,7 @@ import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { join, relative } from 'node:path';
+import { removeTree } from './removeTree';
 import { withOverlays, type Overlay } from './sharedLibrary';
 import type { AssetMount } from './unityAssetMounts';
 
@@ -394,7 +395,7 @@ export class PrivateAssets {
       for (const n of names(dir)) {
         if (n === 'run.json') continue;
         unlockWork(join(dir, n));
-        await fs.promises.rm(join(dir, n), { recursive: true, force: true });
+        await removeTree(join(dir, n));
       }
       fs.rmSync(join(dir, 'run.json'), { force: true });
       fs.rmdirSync(dir);

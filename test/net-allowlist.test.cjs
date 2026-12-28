@@ -45,6 +45,56 @@ test('file writes are not fetches: a cited URL in a note is not checked', async 
   assert.deepEqual(urlHostsOf('replace_file_content', { ReplacementContent: 'https://evil.example' }), []);
 });
 
+// net-deny 2026-12-21 19:52:33 CST: finish_card was refused for dl.google.com, a source its brief only cited.
+const { CAMP_TEXT_TOOLS } = loadTs('src/main/netAllow.ts');
+const { CAMP_MCP_TOOLS } = loadTs('src/main/campTools.ts');
+const { WORKER_MCP_TOOLS, REVIEWER_MCP_TOOLS, KEEPER_MCP_TOOLS, VISUAL_REVIEWER_MCP_TOOLS } = loadTs('src/main/workerTools.ts');
+const SERVED_CAMP_TOOLS = [...CAMP_MCP_TOOLS, ...WORKER_MCP_TOOLS, ...REVIEWER_MCP_TOOLS, ...KEEPER_MCP_TOOLS, ...VISUAL_REVIEWER_MCP_TOOLS].map((t) => t.name);
+/** Camp tools that load a page, run a command or an agent, use a git remote, or carry no free text. */
+const CHECKED_CAMP_TOOLS = ['capture_page', 'floor', 'merge', 'merge_preflight', 'push_branch', 'restart_camp', 'run_credits_card', 'swap_screenshots', 'unarchive_agent', 'who'];
+
+test('a camp card or mail tool is not a fetch: a URL cited in its text is not checked', () => {
+  const calls = [
+    ['finish_card', { cardId: 'c-1', summary: 'done', brief: 'Source: https://dl.google.com/linux/chrome/deb/ stable main' }],
+    ['finish_card', { cardId: 'c-1', summary: 'done', brief: 'the script runs curl https://$HOST/x' }],
+    ['patch_my_card', { id: 'c-1', notesAppend: 'see https://evil.example/a' }],
+    ['inform', { to: 'boss', subject: 's', body: 'see https://evil.example/a' }],
+    ['report_friction', { card: 'c-1', what: 'https://evil.example/a was refused', expected: 'allowed' }],
+    ['set_focus', { effort: 'high', effortQuote: 'max it, per https://evil.example/a' }]
+  ];
+  for (const [name, input] of calls) {
+    assert.deepEqual(netDecision({ toolName: `mcp__camp__${name}`, input, allow: [], taskId: 't' }), { blocked: [] }, name);
+    // agy wraps the same call, and its shim passes the wrapper through to the hook.
+    const wrapped = { ServerName: 'camp', ToolName: name, Arguments: input };
+    assert.deepEqual(netDecision({ toolName: 'call_mcp_tool', input: wrapped, allow: [], taskId: 't' }), { blocked: [] }, `agy ${name}`);
+  }
+});
+
+test('page-loading tools, and a text tool name on another server, are still checked', () => {
+  const calls = [
+    ['mcp__camp__capture_page', { uiState: { url: 'https://evil.example/a' } }],
+    ['mcp__camp__merge_preflight', { testCommand: 'curl https://evil.example/a' }],
+    ['WebFetch', { url: 'https://evil.example/a', prompt: 'p' }],
+    ['mcp__other__finish_card', { brief: 'https://evil.example/a' }],
+    ['mcp__camp__not_a_known_tool', { text: 'https://evil.example/a' }],
+    // Names the write-tool pattern matches: an unlisted camp tool is checked whatever it is called.
+    ['mcp__camp__run_credits_card', { text: 'https://evil.example/a' }],
+    ['mcp__camp__patch_from_page', { text: 'https://evil.example/a' }],
+    ['call_mcp_tool', { ServerName: 'camp', ToolName: 'capture_page', Arguments: { uiState: { url: 'https://evil.example/a' } } }],
+    ['call_mcp_tool', { ServerName: 'other', ToolName: 'finish_card', Arguments: { brief: 'https://evil.example/a' } }]
+  ];
+  for (const [toolName, input] of calls) {
+    const d = netDecision({ toolName, input, allow: ['unity3d.com'], taskId: 't' });
+    assert.deepEqual(d.blocked, ['evil.example'], toolName);
+    assert.ok(d.deny, toolName);
+  }
+});
+
+test('every served camp tool is either listed as text-only or checked, so a new one must be classified', () => {
+  assert.deepEqual([...new Set(SERVED_CAMP_TOOLS)].sort(), [...CAMP_TEXT_TOOLS, ...CHECKED_CAMP_TOOLS].sort());
+  for (const name of CHECKED_CAMP_TOOLS) assert.deepEqual(urlHostsOf(`mcp__camp__${name}`, { x: 'https://evil.example' }), ['evil.example'], name);
+});
+
 const requestInstruction = /if this card truly needs .*send (?:the )?boss a request .*card, .*host,? and why/i;
 
 test('a disallowed host is refused with a request instruction naming host and task', async () => {
@@ -111,6 +161,16 @@ test('PreToolUse logs a denied host without mailing the Boss', async (t) => {
   assert.deepEqual(logged[0].hosts, ['evil.example']);
   assert.equal(logged[0].taskId, 'res-1');
   assert.deepEqual(bossMail(), []);
+});
+
+test('PreToolUse lets a jailed worker finish a card whose brief cites an unlisted URL, and still denies WebFetch there', async (t) => {
+  const { hive, fire, decision } = await floor(t);
+  const url = 'https://dl.google.com/linux/chrome/deb/';
+  assert.notEqual(decision(await fire('quaxly-1', 'mcp__camp__finish_card', { cardId: 'res-1', summary: 'done', brief: `Source: ${url}` })), 'deny');
+  assert.equal(decision(await fire('quaxly-1', 'WebFetch', { url, prompt: 'p' })), 'deny');
+  await hive.flushWrites();
+  const logged = logText(hive).trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.kind === 'net-deny');
+  assert.deepEqual(logged.map((e) => e.tool), ['WebFetch']);
 });
 
 test('PreToolUse tells the worker how to ask the Boss for a necessary grant', async (t) => {
@@ -271,4 +331,19 @@ test('the TRX parse is not denied and boss gets no Net allow mail', async (t) =>
   const cmd = `python3 -c "import xml.etree.ElementTree as E; E.parse('r.trx').getroot().tag == '{http://schemas.microsoft.com/VisualStudio/TeamTest/2010}TestRun'"`;
   assert.notEqual(decision(await fire('quaxly-1', 'run_command', { CommandLine: cmd })), 'deny');
   assert.equal(bossMail().filter((m) => /net allow/i.test(m.subject)).length, 0);
+});
+
+// Code Mode: PreToolUse also fires on the script itself. Live check 2026-12-26 (claude 2.1.358): the script has no
+// fetch, require or import, and each tool it calls arrives as its own PreToolUse, which a deny stops.
+test('a script is not a fetch; the calls it makes are', async (t) => {
+  const code = "await tools.mcp__camp__finish_card({ cardId: 'res-1', brief: 'source https://dl.google.com/linux/chrome/deb/' })";
+  assert.deepEqual(urlHostsOf('REPL', { code }), []);
+  const { hive } = await floor(t, { sandboxedAgents: ['bulb-1'] });
+  const server = new HookServer(hive, () => null, () => ({ notifications: false, sandboxedAgents: ['bulb-1'] }));
+  const fire = async (tool_name, tool_input, tool_use_id) => (await server.handle({ hook_event_name: 'PreToolUse',
+    agent_id: 'bulb-1', session_id: 's1', tool_name, tool_input, tool_use_id }))?.hookSpecificOutput?.permissionDecision;
+  assert.notEqual(await fire('REPL', { code }, 'toolu_1'), 'deny');
+  assert.notEqual(await fire('mcp__camp__finish_card', { cardId: 'res-1', brief: 'https://dl.google.com/' }, 'repl_1'), 'deny');
+  assert.equal(await fire('WebFetch', { url: 'https://evil.example/x', prompt: 'x' }, 'repl_2'), 'deny');
+  assert.equal(await fire('Bash', { command: 'curl -s https://evil.example/x' }, 'repl_3'), 'deny');
 });

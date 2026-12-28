@@ -26,7 +26,8 @@ import { withJail } from './agentJail';
 import { bossJailOn } from './bossJail';
 import { UNITY_RESULTS_PRUNE_EVERY_MS, pruneUnityResults, unityResultsDirs } from './unityResultsPrune';
 import { execFile, execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
+import { removeTreeSync } from './removeTree';
 import { logRows } from './jsonlFollow';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -159,7 +160,7 @@ export function installServices(): void {
     dotnet: () => findOnPath('dotnet'),
     run: execRunner((file, args) => inAgentScope(file, args, BACKGROUND_PRIORITY)),
     makeScratch: () => { mkdirSync(hiveScratchRoot(), { recursive: true }); return mkdtempSync(join(hiveScratchRoot(), 'wwr-reference-')); },
-    removeScratch: (dir) => { rmSync(dir, { recursive: true, force: true }); },
+    removeScratch: (dir) => removeTreeSync(dir),
     loadState: () => { try { return JSON.parse(readFileSync(wwrReferenceStatePath(), 'utf8')); } catch { return {}; } },
     saveState: (s) => { writeFileSync(wwrReferenceStatePath(), JSON.stringify(s)); },
     log: (e) => hive.appendLog(e),
@@ -195,7 +196,7 @@ export function installServices(): void {
               p.stdin?.end(o.input ?? '');
             })
           });
-        } finally { rmSync(tree, { recursive: true, force: true }); }
+        } finally { removeTreeSync(tree); }
       },
       runCredit: async (job) => {
       const tree = mkdtempSync(join(hiveScratchRoot(), 'design-review-'));
@@ -208,7 +209,7 @@ export function installServices(): void {
         const out = await creditsJobBroker.runCamp(script, [tree, readConfig().mergeReviewSdkDir || MERGE_REVIEW_DEFAULT_SDK_DIR, String(MERGE_REVIEW_MAX_BUDGET_USD)], MERGE_REVIEW_TIMEOUT_SEC, `design-review-${job.cardId}`, hive.mergeReviewRunOptions(job.cardId));
         sdkRoute.record(out);
         return out;
-      } finally { rmSync(tree, { recursive: true, force: true }); }
+      } finally { removeTreeSync(tree); }
       }
     }),
     patchCard: (id, fields) => { hive.patchTask(id, fields as never, { actor: 'harness' }); },
@@ -327,7 +328,7 @@ export async function withMergeReviewTree<T>(job: MergeReviewJob, run: (tree: st
     writeFileSync(join(metadataDir, 'CHANGED_FILES.txt'), job.changedFiles.join('\n'));
     if (job.card) writeFileSync(join(metadataDir, 'CARD.md'), job.card);
     return await run(tree);
-  } finally { rmSync(tree, { recursive: true, force: true }); }
+  } finally { removeTreeSync(tree); }
 }
 /** Card 5365: the subscription engine that reviews while the API credit is refused: the Claude CLI on the plan, when installed. */
 export function reviewEngine(): string | null { return findOnPath('claude') ? CLAUDE_CLI_ENGINE : null; }
@@ -461,7 +462,7 @@ export function logCampStartup(restart?: typeof campStartupRestart, windowId?: n
     appStart: {
       kind: 'app-start', version: app.getVersion(), packaged: app.isPackaged,
       appPath, exePath: process.execPath, electron: process.versions.electron, platform: process.platform,
-      ...(externalStartupToken ? { externalRestartToken: externalStartupToken, pid: process.pid, windowId } : {})
+      ...(externalStartupToken ? { externalRestartToken: externalStartupToken, pid: campPid, windowId } : {})
     },
     sha,
     restart: restart?.expectedSha === sha ? restart : undefined,

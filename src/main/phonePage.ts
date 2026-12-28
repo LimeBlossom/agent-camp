@@ -90,6 +90,8 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
 .pchip { padding: 6px 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--chip); color: var(--ink); font-size: 14px; }
 .wchip { padding: 6px 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--chip); color: var(--ink); font-size: 14px; }
 .wchip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.focusbox { margin-bottom: 10px; }
+.focusbox label { display: block; margin-bottom: 4px; font-weight: 600; }
 .mochips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 6px; }
 .mochip { padding: 6px 12px; border: 1px solid var(--line); border-radius: 16px; background: var(--chip); color: var(--ink); font-size: 14px; }
 .mochip.on { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -650,6 +652,56 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
   function setMergeOnly(on) {
     api('/api/merge-only', { on: on }).then(function () { refresh(); }).catch(function () { refresh(); });
   }
+  // The focus select keeps its node while Lime is choosing: a rebuilt select closes its open picker.
+  var focusKey = '', focusSel = null, focusRev = 0;
+  function putProjectFocus() {
+    var state = data.projectFocus || null;
+    var key = 't:focus:' + JSON.stringify([state, errors.projectFocus || '', focusRev]);
+    if (focusSel && document.activeElement === focusSel && nodes[focusKey]) {
+      if (key !== focusKey) lastJson = '';  // drawn by the next poll after the select is left
+      key = focusKey;
+    }
+    focusKey = key;
+    put(key, function () { return projectFocusNode(state, errors.projectFocus || ''); });
+  }
+  function projectFocusNode(state, err) {
+    var box = el('div', 'focusbox');
+    var label = el('label', null, 'Project focus');
+    var sel = el('select');
+    sel.dataset.key = 'project-focus';
+    sel.setAttribute('aria-label', 'Project focus');
+    function option(value, text) {
+      var o = el('option', null, text);
+      o.value = value;
+      sel.appendChild(o);
+    }
+    if (!state) { option('', 'Loading...'); sel.disabled = true; }
+    else {
+      option('', 'No focus');
+      state.projects.forEach(function (p) { option(p, p); });
+      sel.value = state.focus || '';
+    }
+    sel.onchange = function () { setProjectFocus(sel, sel.value || null); };
+    focusSel = sel;
+    box.appendChild(label);
+    box.appendChild(sel);
+    box.appendChild(el('div', 'muted', "The pool starts this project's cards first."));
+    if (err) box.appendChild(el('div', 'err', err));
+    return box;
+  }
+  function setProjectFocus(sel, project) {
+    sel.blur();
+    // A new node each time, so a refused choice goes back to the saved value even when the error repeats.
+    function done(err) {
+      errors.projectFocus = err;
+      if (!err && data.projectFocus) data.projectFocus.focus = project;
+      focusRev++; lastJson = '';
+      render(); refresh();
+    }
+    api('/api/project-focus', { project: project }).then(function (r) {
+      done(r && r.ok ? '' : ((r && r.error) || 'Focus not changed'));
+    }).catch(function () { done('Focus not changed'); });
+  }
   function setRestart(on, kind) {
     api('/api/restart-pending', on ? { on: true, kind: kind } : { on: false }).then(function (r) {
       errors['restart'] = r && r.ok ? '' : ((r && r.error) || 'Not changed');
@@ -1191,6 +1243,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     var mergeLanes = data.mergeProgress || [];
     var mergeOnlyOn = data.mergeOnly === true;
     var drained = mergeLanes.every(function (l) { return !l.running && !l.queue.length; });
+    putProjectFocus();
     put('t:mergeonly:' + mergeOnlyOn + drained, function () {
       var box = el('div', 'mobox');
       var mrow = el('div', 'mochips');
@@ -1653,7 +1706,7 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: v
     unsentReplies().forEach(function (u) { idle[u.key] = true; });
     if (Object.keys(drafts).some(function (k) { return drafts[k] && !idle[k]; })) return true;
     var a = document.activeElement;
-    if (a && a.tagName === 'TEXTAREA') return true;
+    if (a && (a.tagName === 'TEXTAREA' || a === focusSel)) return true;
     return Array.prototype.some.call(document.querySelectorAll('textarea'), function (t) { return t.value; });
   }
   function reloadForNewBuild(d) {

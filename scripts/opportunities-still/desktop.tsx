@@ -31,4 +31,5 @@ if (open) setTimeout(press((b) => !!b.textContent?.includes(open)), 1000);
 // &edit=<step or entry>: the step's pencil, or the entry's Edit link. &submit=1: the proof box.
 const editStep = q.get('edit');
 if (editStep) setTimeout(press((b) => (editStep === 'entry' ? b.textContent === 'Edit' : !!b.getAttribute('aria-label')?.includes(editStep))), 1500);
+if (q.get('related')) setTimeout(press((b) => b.textContent === i18n.t('opportunities.startRelated')), 1500);
 if (q.get('submit')) setTimeout(press((b) => b.textContent === 'Mark submitted'), 1500);

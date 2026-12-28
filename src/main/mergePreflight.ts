@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { inBuildPriority } from './agentScope';
 import { campTempDir } from './campTempDir';
+import { removeTreeSync } from './removeTree';
 import { openSuiteTmp, leakDetail, realLeakNote } from './suiteTmp';
 import { cleanGitEnv, gitTextEnv, STRIPPED_GIT_ENV_VARS, suiteNode } from './suiteNode';
 import { acquireWorktreeDepsSync, type DepUnlink } from './worktreeDeps';
@@ -236,7 +237,7 @@ function makeRunDir(): string {
   fs.mkdirSync(root, { recursive: true, mode: 0o700 });
   const cutoff = Date.now() - PREFLIGHT_RUN_KEEP_MS;
   for (const name of fs.readdirSync(root)) {
-    try { if (fs.statSync(path.join(root, name)).mtimeMs < cutoff) fs.rmSync(path.join(root, name), { recursive: true, force: true }); } catch { /* another run owns it */ }
+    try { if (fs.statSync(path.join(root, name)).mtimeMs < cutoff) removeTreeSync(path.join(root, name)); } catch { /* another run owns it */ }
   }
   return fs.mkdtempSync(path.join(root, 'run-'));
 }
@@ -632,7 +633,7 @@ export function makeSnapshotWorktree(repo: string, branch: string): { dir: strin
   const dir = path.join(parent, 'snapshot');
   const add = git(repo, ['worktree', 'add', '--quiet', '--detach', dir, tip.stdout.trim()]);
   if (add.status !== 0) {
-    fs.rmSync(parent, { recursive: true, force: true });
+    removeTreeSync(parent);
     return { error: `git worktree add for ${branch} failed: ${(add.stderr || add.stdout).trim()}` };
   }
   return {
@@ -640,7 +641,7 @@ export function makeSnapshotWorktree(repo: string, branch: string): { dir: strin
     remove: () => {
       removeWorktreeGuarded(dir, { reason: 'merge preflight tree', force: 1 }, (a) => git(repo, a));
       git(repo, ['worktree', 'prune']);
-      fs.rmSync(parent, { recursive: true, force: true });
+      removeTreeSync(parent);
     }
   };
 }
@@ -777,7 +778,7 @@ function copyCompileAssets(src: string, dest: string): boolean {
       if (copyCompileAssets(from, path.join(dest, name))) {
         kept = true;
         if (fs.existsSync(from + '.meta')) fs.copyFileSync(from + '.meta', path.join(dest, name + '.meta'));
-      } else fs.rmSync(path.join(dest, name), { recursive: true, force: true });
+      } else removeTreeSync(path.join(dest, name));
     } else if (COMPILE_ASSET_EXT.has(path.extname(name).toLowerCase())) {
       fs.copyFileSync(from, path.join(dest, name));
       if (fs.existsSync(from + '.meta')) fs.copyFileSync(from + '.meta', path.join(dest, name + '.meta'));
@@ -806,7 +807,7 @@ function copyIgnoredCompileAssets(repo: string, worktree: string, dest: string):
     try {
       if (fs.statSync(from).isDirectory()) {
         fs.mkdirSync(to, { recursive: true });
-        if (!copyCompileAssets(from, to)) { fs.rmSync(to, { recursive: true, force: true }); continue; }
+        if (!copyCompileAssets(from, to)) { removeTreeSync(to); continue; }
       } else if (rel.endsWith('.meta') ? fs.existsSync(to.slice(0, -'.meta'.length)) : COMPILE_ASSET_EXT.has(path.extname(rel).toLowerCase())) {
         fs.mkdirSync(path.dirname(to), { recursive: true });
         fs.copyFileSync(from, to);
@@ -837,7 +838,7 @@ function buildCompileProject(repo: string, worktree: string, parentDir: string):
     copyIgnoredCompileAssets(repo, worktree, dir);
     return dir;
   } catch {
-    if (dir) fs.rmSync(dir, { recursive: true, force: true });
+    if (dir) removeTreeSync(dir);
     return null;
   }
 }
@@ -902,7 +903,7 @@ async function runReleaseCompileCheck(o: PreflightOptions): Promise<PreflightChe
       } catch { /* an unwritable cache only costs the next compile */ }
     }
     return res;
-  } finally { fs.rmSync(project, { recursive: true, force: true }); }
+  } finally { removeTreeSync(project); }
 }
 
 async function runReleaseCompileOn(o: PreflightOptions, project: string | undefined): Promise<PreflightCheck> {

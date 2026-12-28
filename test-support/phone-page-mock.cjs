@@ -93,7 +93,11 @@ function createPhonePage(states, initialStorage = {}, search = '', gate = null) 
   const document = {
     hidden: false,
     activeElement: null,
-    createElement: (tag) => new MockNode(tag.toUpperCase()),
+    createElement: (tag) => {
+      const n = new MockNode(tag.toUpperCase());
+      n.blur = () => { if (document.activeElement === n) document.activeElement = null; };
+      return n;
+    },
     createTextNode: text,
     getElementById: (id) => byId[id],
     querySelectorAll: (sel) => {
@@ -131,6 +135,8 @@ function createPhonePage(states, initialStorage = {}, search = '', gate = null) 
 
   return {
     main: byId.main,
+    document,
+    async settle() { for (let n = 0; n < 4; n++) await tick(); },
     storage,
     urls,
     posts,
@@ -140,7 +146,7 @@ function createPhonePage(states, initialStorage = {}, search = '', gate = null) 
       nav.onclick({ target: btn });
     },
     statusChips: () => byId.main.all((n) => n.tagName === 'BUTTON' && n.className.includes('pchip')),
-    selects: () => byId.main.all((n) => n.tagName === 'SELECT'),
+    selects: () => byId.main.all((n) => n.tagName === 'SELECT' && n.className === 'tselect'), // the task filters
     taskRows: () => byId.main.all((n) => n.tagName === 'DIV' && n.className === 'task'),
     pagingBars: () => byId.main.all((n) => n.tagName === 'DIV' && n.className === 'tpaging'),
     pageButtons: () => byId.main.all((n) => n.tagName === 'BUTTON' && n.className.includes('tpage-btn')),

@@ -101,10 +101,13 @@ const CLAUDE_RUN_SETTINGS = {
   }
 };
 
-/** stream: print stream-json lines (needs --verbose) so a killed run still shows the usage of each turn it finished. */
-export function claudeHelperArgv(o: { task: string; model?: string; mode?: HelperArgvMode; local?: boolean; stream?: boolean; editRoot?: string; effort?: EffortLevel }): HelperArgv {
+/** stream: print stream-json lines (needs --verbose) so a killed run still shows the usage of each turn it finished.
+ *  readDirs: absolute folders outside the cwd the helper may also read (read mode only: --add-dir widens the workspace the other modes act on). */
+export function claudeHelperArgv(o: { task: string; model?: string; mode?: HelperArgvMode; local?: boolean; stream?: boolean; editRoot?: string; effort?: EffortLevel; readDirs?: string[] }): HelperArgv {
   const run = o.mode === 'run';
   const edit = o.mode === 'edit';
+  const readDirs = o.readDirs ?? [];
+  if (readDirs.length && (run || edit)) throw new Error('readDirs is for read mode only');
   if (edit && !(o.editRoot && o.editRoot.startsWith('/') && !/[,()*]/.test(o.editRoot))) throw new Error('edit mode needs editRoot: the absolute real path of the one tree it may edit');
   // Plain `Edit` reaches any path; the rule form (two slashes, then the absolute path) confines it to the tree.
   const editRule = `Edit(/${o.editRoot}/**)`;
@@ -122,6 +125,7 @@ export function claudeHelperArgv(o: { task: string; model?: string; mode?: Helpe
       '--no-session-persistence', '--permission-mode', 'dontAsk',
       '--settings', JSON.stringify({ ...(run ? CLAUDE_RUN_SETTINGS : CLAUDE_READ_SETTINGS), effortLevel: o.effort ?? DEFAULT_EFFORT }),
       ...(o.effort === 'max' ? ['--effort', 'max'] : []),
+      ...readDirs.flatMap((dir) => ['--add-dir', dir]),
       '--tools', tools.join(','),
       '--allowedTools', allowed.join(','),
       '--disallowedTools', denied.join(','),

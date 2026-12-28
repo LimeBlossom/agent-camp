@@ -47,12 +47,12 @@ test('humanQAAppend retires every earlier open ask on the card, keeping them in 
 test('ask_lime on a card with an open ask leaves one open ask, the new one', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'md-supersede-ask-'));
   try {
-    const res = askLime({ hiveRoot: path.join(dir, 'hive'), agentId: 'god', cardId: 'c', kind: 'decision', answers: 'yes_no', questionMd: '**Ship it?**', outboxDir: dir });
+    const res = askLime({ hiveRoot: path.join(dir, 'hive'), agentId: 'god', cardId: 'c', kind: 'decision', answers: 'yes_no', questionMd: '**Ship the title screen?**', outboxDir: dir });
     assert.equal(res.ok, true, res.error);
     const plan = patchAsk([card('c', history())], res.patchPayload.body);
     assert.equal(plan.ok, true, plan.reason);
     assert.equal(openAsks({ humanQA: plan.patch.humanQA }).length, 1);
-    assert.match(openAsks({ humanQA: plan.patch.humanQA })[0].q, /Ship it/);
+    assert.match(openAsks({ humanQA: plan.patch.humanQA })[0].q, /Ship the title screen/);
   } finally { rmTree(dir); }
 });
 

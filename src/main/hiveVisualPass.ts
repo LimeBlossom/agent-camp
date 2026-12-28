@@ -1,5 +1,8 @@
-// HiveManager: a card's visual PASS (its merge source, carrying it over a rebase, judging it at the branch tip).
+// HiveManager: a card's visual PASS (recording or voiding it, carrying it over a rebase, judging it at the branch tip).
 // Split from hiveTaskMessages.ts (card 4500 line ceiling); the class keeps a one-line delegate, so call each as this.name().
+// hiveTaskMessages.ts re-exports applyVisualVerdictMessage and voidVisualVerdict, so the class keeps its delegates there.
+import { statSync } from 'node:fs';
+import { imageReadabilityError } from './askImageReadability';
 import type { HiveManager } from './hive';
 import type { HiveTask } from './hiveTypes';
 import { joinNote } from './taskPatch';
@@ -10,9 +13,28 @@ import {
   carriedPassNote,
   hasValidVisualPass,
   resolveBranchTipSha,
-  visualVerdictOf
+  visualVerdictOf,
+  VISUAL_VERDICT_ACT,
+  type VisualVerdict,
+  type VisualVerdictVoidCause,
+  commitTimestampMs,
+  isVisualReviewerRole,
+  sha256File,
+  visualVerdictRequest,
+  depictsObject,
+  type VisualImage,
+  type VisualBlindHeard,
+  blindAnswersPass,
+  blindHeardOf,
+  blindVotes,
+  verdictPatch,
+  quotedAnswers,
+  type VisualVerdictRequest
 } from './visualVerdict';
 import { visualSourceForCard } from './visualSource';
+import { runBlindNamings } from './visualBlind';
+import { runHelperCommand } from './cardExploration';
+import { isSameImage } from './sameImage';
 
 /** Move a carried PASS to the rebased head: the verdict names the new head, and the card notes and the log say it was carried.
  *  No-op unless the card still holds the PASS judged at `carry.from`. */
@@ -47,4 +69,140 @@ export function visualPassAtHead(this: HiveManager, card: HiveTask, source?: Vis
     if (pass.sharedBase) this.patchTask(card.id, { gateLookOwed: { judged: prior.head, head: tip } } as Partial<Omit<HiveTask, 'id'>>);
   }
   return { tip, pass };
+}
+
+/** Clear card.visualVerdict and log a visual-verdict-voided row with cause. No-op when no verdict exists. */
+export function voidVisualVerdict(this: HiveManager, cardId: string, cause: VisualVerdictVoidCause, detail?: Record<string, unknown>): boolean {
+  const ledger = (this.ledgerBatch?.tasks ?? this.readLedger() ?? []) as HiveTask[];
+  const card = ledger.find((t) => !!t && t.id === cardId);
+  const prior = visualVerdictOf(card);
+  if (!card || !prior) return false;
+  if (!this.patchTask(cardId, { visualVerdict: undefined })) return false;
+  this.appendLog({ kind: 'visual-verdict-voided', id: cardId, cause, prior, ...(detail ?? {}) });
+  return true;
+}
+
+/** The card and branch tip a visual verdict may be recorded on, or why not. */
+function visualVerdictTarget(hive: HiveManager, check: VisualVerdictRequest): { error: string } | { card: HiveTask; tip: string; commitMs: number } {
+  const ledger = (hive.readLedger() ?? []) as HiveTask[];
+  const card = ledger.find((c) => c?.id === check.id);
+  if (!card) return { error: `no live card ${check.id}` };
+  if (card.status === 'done') return { error: `card ${check.id} is already done` };
+  const src = visualSourceForCard(hive, card);
+  const repo = src?.repo ?? src?.worktree ?? '';
+  const branch = src?.branch ?? '';
+  const tip = repo && branch ? resolveBranchTipSha(repo, branch) : null;
+  if (!tip) return { error: `could not resolve branch head for ${check.id} (${branch || 'no branch'} in ${repo || 'no repo'})` };
+  if (!tip.startsWith(check.head)) return { error: `head ${check.head.slice(0, 8)} does not match current branch tip ${tip.slice(0, 8)}` };
+  const commitMs = commitTimestampMs(repo, tip);
+  if (commitMs === null) return { error: `could not read commit timestamp for ${tip.slice(0, 8)} in ${repo}` };
+  return { card, tip, commitMs };
+}
+
+/** Hash an image the reviewer named. `notBefore` (the head commit) refuses a capture older than the code it shows. */
+function visualImage(imagePath: string, tip: string, notBefore?: number): { error: string } | VisualImage {
+  let mtimeMs: number;
+  try {
+    const st = statSync(imagePath);
+    if (!st.isFile()) return { error: `imagePath ${imagePath} is not a file` };
+    mtimeMs = st.mtimeMs;
+  } catch {
+    return { error: `imagePath ${imagePath} cannot be read` };
+  }
+  if (notBefore !== undefined && mtimeMs < notBefore) {
+    return { error: `image predates head commit ${tip.slice(0, 8)} (image mtime ${new Date(mtimeMs).toISOString()} < commit ${new Date(notBefore).toISOString()})` };
+  }
+  const imageSha256 = sha256File(imagePath);
+  return imageSha256 ? { imagePath, imageSha256 } : { error: `failed to hash image ${imagePath}` };
+}
+
+/** Harness-owned visual verdict recording (card 650): validates visual-reviewer role, open card, exact current
+ *  branch tip, image mtime >= commit timestamp (fail-closed on git/stat error), and stores SHA-256 on the card.
+ *  A PASS on art that depicts a thing also runs the blind naming (card 582), so it settles later: the returned promise. */
+export function applyVisualVerdictMessage(this: HiveManager, sender: string, body: unknown, receiptId?: unknown): Promise<void> | void {
+  const check = visualVerdictRequest(body);
+  const id = check.ok ? check.id : undefined;
+  const settle = (error: string | undefined, stored?: VisualVerdict): void => {
+    const awaited = this.writeEditReceipt(sender, receiptId, VISUAL_VERDICT_ACT, body, error ? { ok: false, reason: error, id } : { ok: true, id, note: `visual verdict ${stored?.verdict} recorded` });
+    this.appendLog({ kind: VISUAL_VERDICT_ACT, from: sender, ok: !error, ...(id ? { id } : {}), ...(error ? { reason: error } : { verdict: stored?.verdict, head: stored?.head, imageSha256: stored?.imageSha256 }) });
+    if (error && !awaited) {
+      try { this.deliver(this.normalize({ to: sender, act: 'inform', subject: `${VISUAL_VERDICT_ACT} refused: ${error}`, body: error, requires_reply: false }, 'harness'), sender); } catch { /* sender folder gone */ }
+    }
+  };
+  if (!check.ok) return settle(check.error);
+  if (!isVisualReviewerRole(this.registry().agents[sender]?.role)) return settle('only a visual reviewer (e.g. Snivy) may record visual verdicts');
+  const target = visualVerdictTarget(this, check);
+  if ('error' in target) return settle(target.error);
+  const { card, tip, commitMs } = target;
+  const still = visualImage(check.imagePath, tip, commitMs);
+  if ('error' in still) return settle(still.error);
+  // A PASS must rest on an image Lime's ask will read: the same check ask_lime runs, with its size-test exemption. A FAIL never reaches Lime.
+  if (check.verdict === 'PASS') { const unreadable = imageReadabilityError(check.imagePath, check.question); if (unreadable) return settle(unreadable); }
+  const object = depictsObject(check.depicts);
+  const prior = visualVerdictOf(card);
+  const stored: VisualVerdict = {
+    verdict: check.verdict, by: sender, head: tip, ...still, at: new Date().toISOString(), question: check.question,
+    depicts: check.depicts, ...(check.comparison ? { comparison: check.comparison } : {}),
+    ...earlierDepictsOf(card, check.depicts)
+  };
+  const save = (v: VisualVerdict): string | undefined => (this.patchTask(check.id, verdictPatch(this.readLedger() ?? [], check.id, v)) ? undefined : `card ${check.id} could not be saved`);
+  if (object) {
+    const reference = visualImage(check.referenceImagePath, tip);
+    if ('error' in reference) return settle(reference.error);
+    if (reference.imageSha256 === still.imageSha256) return settle('the reference must be a different image from the judged one: a real photo or the approved concept');
+    stored.reference = reference;
+  }
+  if (!object || check.verdict === 'FAIL') return settle(save(stored), stored);
+
+  const small = visualImage(check.blindImagePath, tip, commitMs);
+  if ('error' in small) return settle(small.error);
+  if (small.imageSha256 === still.imageSha256) return settle('the blind image must be a different image from the judged one: the judged still can carry the title and labels');
+  if (small.imageSha256 === stored.reference?.imageSha256) return settle('the reference must be a different image from the blind one');
+  const copy = isSameImage(still.imagePath, small.imagePath);
+  if (copy === null) return settle('imagePath and blindImagePath must both be 8-bit PNG files, so the blind image can be checked against the judged one');
+  if (copy) return settle('the blind image must be a different image from the judged one, not a resized, stretched or re-saved copy of it: capture the thing alone');
+  return hearBlind.call(this, check.id, card, small).then((heard) => {
+    const now = visualVerdictTarget(this, check);
+    if ('error' in now) return settle(now.error);
+    if (now.tip !== tip) return settle(`head moved to ${now.tip.slice(0, 8)} during the blind naming`);
+    const depicts = heard.depicts.includes(check.depicts) ? heard.depicts : [...heard.depicts, check.depicts];
+    if (depicts !== heard.depicts && !saveHeard.call(this, check.id, { ...heard, depicts })) return settle(`card ${check.id} could not be saved`);
+    const match = blindAnswersPass(check.depicts, heard.answers, heard.need);
+    const judged: VisualVerdict = {
+      ...stored, ...earlierDepictsOf(now.card, check.depicts), verdict: match ? 'PASS' : 'FAIL',
+      blind: { ...small, answers: heard.answers, need: heard.need, head: tip, at: heard.at, model: heard.model }
+    };
+    const unsaved = save(judged);
+    if (unsaved || match) return settle(unsaved, judged);
+    settle(`blind naming ${quotedAnswers(heard.answers)} does not match ${check.depicts} (${heard.need} of ${heard.answers.length} must): recorded FAIL; change the art to be asked again`);
+  }).catch((e: unknown) => settle(`blind naming could not run: ${e instanceof Error ? e.message : String(e)}`));
+}
+
+function earlierDepictsOf(card: unknown, depicts: string): { earlierDepicts?: string[] } {
+  const earlier = [...new Set(blindHeardOf(card).flatMap((h) => h.depicts))].filter((d) => d !== depicts);
+  return earlier.length ? { earlierDepicts: earlier } : {};
+}
+
+function saveHeard(this: HiveManager, cardId: string, heard: VisualBlindHeard): boolean {
+  const card = ((this.readLedger() ?? []) as HiveTask[]).find((t) => t.id === cardId);
+  const others = blindHeardOf(card).filter((h) => h.imageSha256 !== heard.imageSha256);
+  return !!this.patchTask(cardId, { blindHeard: [...others, heard] });
+}
+
+/** The stored answers for this image, else one set of fresh sessions, shared with any request already waiting on them. */
+function hearBlind(this: HiveManager, cardId: string, card: HiveTask, image: VisualImage): Promise<VisualBlindHeard> {
+  const known = blindHeardOf(card).find((h) => h.imageSha256 === image.imageSha256);
+  if (known) return Promise.resolve(known);
+  const key = `${cardId}:${image.imageSha256}`;
+  const running = this.blindInFlight.get(key);
+  if (running) return running;
+  const { count, need } = blindVotes(this.blindVotesConfig());
+  const hearing = runBlindNamings(image.imagePath, this.blindRun ?? runHelperCommand, count).then(({ answers, model, usages }) => {
+    answers.forEach((answer, i) => this.appendLog({ kind: 'visual-blind', id: cardId, answer, imageSha256: image.imageSha256, ...(usages[i] ? { usage: usages[i] } : {}) }));
+    const heard: VisualBlindHeard = { ...image, answers, need, at: new Date().toISOString(), model, depicts: [] };
+    if (!saveHeard.call(this, cardId, heard)) throw new Error(`card ${cardId} could not be saved`);
+    return heard;
+  }).finally(() => this.blindInFlight.delete(key));
+  this.blindInFlight.set(key, hearing);
+  return hearing;
 }

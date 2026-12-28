@@ -93,7 +93,7 @@ export interface OpportunityDeps {
 }
 
 /** A change made in the app itself: applied at once. */
-export function changeOpportunityNow(hiveRoot: string, args: OpportunityChange, by: string, deps: OpportunityDeps, now = new Date()): { ok: boolean; error?: string } {
+export function changeOpportunityNow(hiveRoot: string, args: OpportunityChange, by: string, deps: Pick<OpportunityDeps, 'tasks' | 'log'>, now = new Date()): { ok: boolean; error?: string } {
   const state = readOpportunities(hiveRoot);
   const create = !args.id;
   const r = applyOpportunityChange(state, withIds(args, state, newId), create, { now, by, cards: cardList(deps.tasks()), newId });
@@ -103,7 +103,7 @@ export function changeOpportunityNow(hiveRoot: string, args: OpportunityChange, 
   return { ok: true };
 }
 
-function logChange(deps: OpportunityDeps, opp: { id: string; title: string; history: Array<{ what: string }> }, by: string): void {
+function logChange(deps: Pick<OpportunityDeps, 'log'>, opp: { id: string; title: string; history: Array<{ what: string }> }, by: string): void {
   deps.log({ kind: 'opportunity', id: opp.id, title: opp.title, by, what: opp.history[opp.history.length - 1].what });
 }
 

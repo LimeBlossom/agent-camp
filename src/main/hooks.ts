@@ -37,10 +37,12 @@ import { bossCompactResumeText } from '../shared/hiveNudge';
 import { isCompactionCommand } from '../shared/providerAutomation';
 import { agyGuardDeny } from './agyGuard';
 import { blenderGuardDeny } from './blenderGuard';
+import { UNITY_GUARD_ID, unityGuardDeny } from './unityGuard';
 import { protectedKeeperFiledCopies, verifiedKeeperOriginals } from './vaultKeeper';
 import { memoryWriteConflict } from './hiveSendReceipt';
 import { matchingLines } from './jsonlFollow';
 import { MEMORY_GUARD_ID, memoryInPlaceEditDeny, memoryWriteEnded, memoryWriteStarted } from './memoryGuard';
+import { MempalaceUse } from './mempalaceUse';
 import { checkBossStopGuard } from './bossStopGuard';
 import { LostSendWatch, denyReasonFor } from './lostSend';
 import { checkFailedDeny, runStudioHooks, type StudioHookEvent, type StudioHookInput, type StudioHookOptions, type StudioHookResult } from './studioHooks';
@@ -189,6 +191,8 @@ export class HookServer {
   }
   /** Agents whose outbox-writing command a guard denied (lostSend.ts). */
   readonly lostSends = new LostSendWatch();
+  /** Marks which returned `mempalace search` notes an agent went on to open. */
+  private memoryUse = new MempalaceUse();
   /** Replaces the studioHookLimits setting for every studio hook run; a test on a starved machine widens the limits here. */
   studioHookOptions: StudioHookOptions = {};
   private refusedHookLimits: string | undefined;
@@ -362,6 +366,12 @@ export class HookServer {
     if (memoryDeny) {
       this.hive.appendLog({ kind: 'guard-deny', agentId, command, reason: memoryDeny, guard: MEMORY_GUARD_ID });
       return this.denied(agentId, command, memoryDeny);
+    }
+    // Ahead of guardShellCommand, so HIVE_GUARD_OVERRIDE never lifts it.
+    const unityDeny = shell !== null ? unityGuardDeny(shell, ctx) : null;
+    if (unityDeny) {
+      this.hive.appendLog({ kind: 'guard-deny', agentId, command, reason: unityDeny, guard: UNITY_GUARD_ID });
+      return this.denied(agentId, command, unityDeny);
     }
     const possibleMemoryEdit = command.includes('memory.md') && /(?:>>?|\btee\b|\bsed\s+-i\b|apply_patch|\*\*\* (?:Update|Add) File:)/.test(command);
     const conflict = possibleMemoryEdit ? memoryWriteConflict(command, ctx.env.AGENT_DIR, () => {
@@ -578,6 +588,10 @@ export class HookServer {
       return {};
     }
     this.logHookEvent(agentId, event);
+    const memoryRoot = agentId && p.session_id ? this.hive.root?.() : null;
+    if (agentId && p.session_id && memoryRoot) {
+      this.memoryUse.observe({ hiveRoot: memoryRoot, agentId, sessionId: p.session_id, event, tool: p.tool_name, input: p.tool_input, cwd: p.cwd });
+    }
     if (Array.isArray(p.truncated) && p.truncated.length) {
       this.hive.appendLog({ kind: 'hook-frame-truncated', agentId: agentId ?? null, event, tool: p.tool_name ?? null, fields: p.truncated });
     }

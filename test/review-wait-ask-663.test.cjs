@@ -124,7 +124,7 @@ test('a Boss append on a superseded card is refused with a reason (plan and ask 
   fs.writeFileSync(path.join(root, 'tasks.json'), JSON.stringify({ tasks: [{ id: ID, title: TITLE, status: 'done', supersededBy: 'task-other', assignee: 'bulbasaur', project: 'PokeCamp', dependsOn: [], createdAt: NOW }] }));
   const out = path.join(root, 'out');
   fs.mkdirSync(out);
-  const r = askLime({ hiveRoot: root, agentId: 'god', cardId: ID, kind: 'decision', questionMd: '**Ship it anyway?**', answers: 'yes_no', outboxDir: out });
+  const r = askLime({ hiveRoot: root, agentId: 'god', cardId: ID, kind: 'decision', questionMd: '**Ship the title screen anyway?**', answers: 'yes_no', outboxDir: out });
   assert.equal(r.ok, false, 'the ask tool says the append cannot land');
   assert.match(r.error, /superseded/);
 });
@@ -132,10 +132,10 @@ test('a Boss append on a superseded card is refused with a reason (plan and ask 
 test('a Boss append over an open harness ask lands through the task-patch path and dismisses it', async (t) => {
   const { hive, card, open, route } = await floor(t);
   route();
-  const r = hive.applyTaskMessage('god', 'task-patch', { id: ID, humanQAAppend: { q: '**Ship it anyway?**', answers: ['Yes', 'No'] } });
+  const r = hive.applyTaskMessage('god', 'task-patch', { id: ID, humanQAAppend: { q: '**Ship the title screen anyway?**', answers: ['Yes', 'No'] } });
   assert.equal(r.ok, true, r.reason);
   assert.equal(open().length, 1);
-  assert.equal(open()[0].q, '**Ship it anyway?**');
+  assert.equal(open()[0].q, '**Ship the title screen anyway?**');
   assert.ok(card().humanQA.find((e) => /costKey/.test(e.q)).dismissedAt);
 });
 

@@ -1,6 +1,11 @@
 /** The pure argv, environment and text builders behind a broker Unity run: no disk, no processes. */
 import { join } from 'node:path';
 
+/** Where Unity Hub installs editors by default, one folder per version. */
+export function unityEditorRootUnder(home: string): string {
+  return join(home, 'Unity', 'Hub', 'Editor');
+}
+
 const EARLYOOM_KILL = /earlyoom.*sending SIG(?:TERM|KILL) to process \d+ uid \d+ "Unity/;
 
 /** The earlyoom journal line that killed a Unity run, or null. The victim is matched by the

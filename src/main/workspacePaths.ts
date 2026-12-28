@@ -9,7 +9,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { expandTilde } from './fs';
-import { projectEntries, projectEntry, PROJECTS_FILE } from './projects';
+import { projectEntries, projectEntry, PROJECTS_FILE, type ProjectEntry, type ProjectSuite } from './projects';
 
 type Env = Record<string, string | undefined>;
 
@@ -79,18 +79,21 @@ export interface MergeProjects {
   bases: Record<string, string>;
   /** Entries refused as merge targets, each naming the entry and why. */
   problems: string[];
+  /** The kinds whose entry names a `suite`: the merge gate runs it. */
+  suites: Record<string, ProjectSuite>;
 }
 
 /** Every projects.json project with a repo as a merge target (card 1240), so a project cannot be half-registered. A
  *  non-legacy entry is refused (into problems) when its name normalises to a legacy kind or alias, to another entry's
  *  name, or when its repo is another entry's repo: a refused project merges nowhere rather than into another's repo. */
 export function mergeProjects(hiveRoot: string | null | undefined): MergeProjects {
-  const out: MergeProjects = { repos: {}, bases: {}, problems: [] };
+  const out: MergeProjects = { repos: {}, bases: {}, problems: [], suites: {} };
   if (!hiveRoot) return out;
   const legacyNames = new Set<string>(Object.values(MERGE_KIND_PROJECT));
   for (const kind of Object.keys(MERGE_KIND_PROJECT) as MergeKind[]) {
     const read = projectEntry(hiveRoot, MERGE_KIND_PROJECT[kind]);
     if (!read.ok || !read.entry.repo) continue;
+    if (!addSuite(out, kind, read.entry)) continue;
     out.repos[kind] = read.entry.repo;
     if (read.entry.base) out.bases[kind] = read.entry.base;
   }
@@ -113,10 +116,33 @@ export function mergeProjects(hiveRoot: string | null | undefined): MergeProject
       out.problems.push(`${PROJECTS_FILE} entry "${e.name}" shares its repo ${e.repo} with another entry; give each project its own repo (it merges nowhere until then)`);
       continue;
     }
+    if (!addSuite(out, e.name, e)) continue;
     out.repos[e.name] = e.repo as string;
     if (e.base) out.bases[e.name] = e.base;
   }
   return out;
+}
+
+const OWN_SUITE_KINDS: ReadonlySet<string> = new Set(['Camp', 'GT']);
+
+/** False for a bad `suite`: merging the project untested is worse than not merging it. */
+function addSuite(out: MergeProjects, kind: string, entry: ProjectEntry): boolean {
+  if (OWN_SUITE_KINDS.has(kind)) {
+    if (entry.suite || entry.suiteError) out.problems.push(`${PROJECTS_FILE} entry "${entry.name}": "suite" is ignored, the gate runs its own for this project`);
+    return true;
+  }
+  if (entry.suiteError) {
+    out.problems.push(`${PROJECTS_FILE} entry "${entry.name}": ${entry.suiteError} (it merges nowhere until then)`);
+    return false;
+  }
+  if (entry.suite) out.suites[kind] = entry.suite;
+  return true;
+}
+
+/** The `suite` of the project whose repo this is; undefined for Camp and GT, whose suites are Camp's own. */
+export function suiteForRepo(deps: { repos?: Record<string, string | undefined>; suites?: Record<string, ProjectSuite> }, repo: string): ProjectSuite | undefined {
+  const kind = Object.keys(deps.suites ?? {}).find((k) => deps.repos?.[k] && resolve(deps.repos[k] as string) === resolve(repo));
+  return kind ? deps.suites?.[kind] : undefined;
 }
 
 /** The projects.json entry name a merge kind lands in: the legacy entry for GT/HoHo/Camp, else the kind itself. */

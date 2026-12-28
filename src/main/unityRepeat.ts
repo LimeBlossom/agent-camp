@@ -45,7 +45,7 @@ export function outcomeOf(r: FinishedRun): 'pass' | FailureKind | null {
   const reason = r.reason ?? '';
   // A hang at editor startup happens before any of the request's code, so it says nothing about the request.
   if (isStartupHang(reason)) return null;
-  if (/^(timed out|stalled|hung after work)/.test(reason)) return 'hang';
+  if (/^(timed out|stalled|hung after work|hung on a repeated log line)/.test(reason)) return 'hang';
   // The kernel can kill a child process and leave Unity to exit with a plain code 1.
   if (reason.startsWith(UNITY_OOM_REASON) || /earlyoom/i.test(reason)) return null;
   return r.exitCode !== null && r.exitCode > 0 && !STOPPED_EXITS.has(r.exitCode) ? 'exit' : null;

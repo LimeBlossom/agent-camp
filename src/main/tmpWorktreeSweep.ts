@@ -6,7 +6,8 @@
  * Symlinks are never followed.
  */
 
-import { existsSync, lstatSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync } from 'node:fs';
+import { removeTreeSync } from './removeTree';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { CAMP_TEMP_PREFIX, isOrphan, parseCampTempName, processCwds } from './campTempDir';
@@ -70,7 +71,7 @@ export function sweepTmpWorktrees(o: TmpSweepOptions): TmpSweepReport {
       // A test file's temp root whose run was killed before it could clean up. It names its owner, and holds no worktree of a real repo.
       const root = join(tmp, name);
       if (existsSync(`/proc/${testPid}`) || !existsSync('/proc/self') || o.skip?.has(root) || !isRealDir(root)) continue;
-      try { if (!o.dryRun) rmSync(root, { recursive: true, force: true }); report.removed.push({ path: root, of: null }); }
+      try { if (!o.dryRun) removeTreeSync(root); report.removed.push({ path: root, of: null }); }
       catch (e) { report.failed.push({ path: root, error: String((e as Error).message ?? e) }); }
       continue;
     }
@@ -114,7 +115,7 @@ export function sweepTmpWorktrees(o: TmpSweepOptions): TmpSweepReport {
         report.removed.push({ path: entry, of: null });
         o.log({ kind: 'tmp-worktree-removed', path: entry, of: null });
       }
-      if (!report.failed.some((f) => f.path === entry || trees.includes(f.path))) rmSync(entry, { recursive: true, force: true });
+      if (!report.failed.some((f) => f.path === entry || trees.includes(f.path))) removeTreeSync(entry);
     } catch (e) {
       report.failed.push({ path: entry, error: String((e as Error).message ?? e) });
     }

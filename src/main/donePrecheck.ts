@@ -3,6 +3,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { spawn } from 'node:child_process';
 import { CAMP_TEMP_PREFIX, campTempDir, isOrphan, processCwds } from './campTempDir';
+import { removeTreeSync } from './removeTree';
 import { changedTests, exec, runEnv } from './redOnBase';
 import { cleanGitEnv, gitTextEnv, suiteNode } from './suiteNode';
 import {
@@ -55,7 +56,7 @@ export function pruneStalePrecheckDirs(tmpRoot: string): void {
     try {
       cwds ??= processCwds();
       if (!isOrphan(dir, legacy, cwds)) continue;
-      fs.rmSync(dir, { recursive: true, force: true });
+      removeTreeSync(dir);
     } catch { /* best effort: the next prune retries */ }
   }
 }
@@ -209,7 +210,7 @@ export async function runDonePrecheck(job: PrecheckJob, opts: PrecheckOptions = 
       if (input.rebase && !input.rebase.ok) await gitIn(wt, ['rebase', '--abort']);
       await removeWorktreeGuarded(wt, { reason: 'done precheck tree', force: 1 }, (a) => gitRepo(job.repo, a)).out;
     }
-    if (dir) try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* temp dir cleanup is best effort */ }
+    if (dir) try { removeTreeSync(dir); } catch { /* temp dir cleanup is best effort */ }
     if (added) await gitRepo(job.repo, ['worktree', 'prune']);
   }
 }

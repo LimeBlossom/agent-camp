@@ -44,6 +44,7 @@ import { stampSendBacks } from './sentBackWork';
 import { join } from 'node:path';
 import { mergeReviewStamp } from './mergeReviewStamp';
 import { branchOnlyRecorded } from './harnessFfMergeRepo';
+import { archiveClaim, claimOutboxFile, recoverClaimedFiles } from './outboxClaim';
 import { noteOutboxSkip, pruneOutboxSkips, supersededDones } from './outboxSkip';
 import { mergeTaskLedger, retireSupersededAsks } from '../shared/taskLedger';
 import { renderBossDecisionView, renderTaskView } from './taskViews';
@@ -76,12 +77,12 @@ export async function withExploration<S extends { text: string; input: StartWork
   const cardId = start.input.tasks[0]?.id;
   const explorer = this.explorer;
   if (!explorer || meta.isGod || meta.isAssistant || !cardId) return start;
-  const card = this.ledgerTasks().find((t) => t.id === cardId) as (HiveTask & { notes?: unknown; kind?: string }) | undefined;
+  const card = this.ledgerTasks().find((t) => t.id === cardId) as (HiveTask & { notes?: unknown; kind?: string; blind?: boolean }) | undefined;
   const notes = card && typeof card.notes === 'string' ? card.notes : card && Array.isArray(card.notes) ? (card.notes as string[]).join('\n') : '';
   const oddFails = oddNotesFailures.get(this)?.get(cardId) ?? 0;
   if (oddFails >= EXPLORATION_MAX_ATTEMPTS) return start;
-  if (!card || !needsExploration({ id: cardId, brief: typeof card.brief === 'string' ? card.brief : undefined, notes })) return start;
-  const found = await explorer({ id: cardId, title: card.title, description: card.description, brief: typeof card.brief === 'string' ? card.brief : undefined, notes, kind: card.kind }, cwd);
+  if (!card || !needsExploration({ id: cardId, brief: typeof card.brief === 'string' ? card.brief : undefined, notes, blind: card.blind === true })) return start;
+  const found = await explorer({ id: cardId, title: card.title, description: card.description, brief: typeof card.brief === 'string' ? card.brief : undefined, notes, kind: card.kind }, cwd, this.root());
   if (found?.usage) this.appendHelperLedger(meta.id, found.usage, cardId);
   if (!found?.text) {
     // Re-read the notes: the helper ran for up to 180 s and patchTask replaces the whole field.
@@ -100,6 +101,8 @@ export async function withExploration<S extends { text: string; input: StartWork
   }
   // Re-read the brief: the helper ran for up to 180 s and patchTask replaces the whole field.
   const freshCard = this.ledgerTasks().find((t) => t.id === cardId) ?? card;
+  // A patch that set blind true during the run wins: the card starts with no findings.
+  if (freshCard.blind === true) return start;
   const brief = briefWithFindings(typeof freshCard.brief === 'string' ? freshCard.brief : undefined, found.text);
   if (!this.patchTask(cardId, { brief } as Partial<Omit<HiveTask, 'id'>>)) return start;
   this.appendLog({ kind: 'card-exploration', agentId: meta.id, card: cardId, model: found.model, chars: found.text.length });
@@ -641,6 +644,11 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
   // A held done whose file is gone ends here, so its row does not outlive it (gateHoldWaits only sees listed files).
   this.loadGateHolds();
   for (const p of this.gateHolds.paths()) if (!this.store.exists(p)) this.gateHoldWaits(p);
+  // Once per start only: later, a file in .claimed is an edit this run applied and has not written yet.
+  if (!this.claimsRecovered.has(agentsDir)) {
+    this.claimsRecovered.add(agentsDir);
+    for (const row of recoverClaimedFiles(this.store, agentsDir)) this.appendLog({ kind: 'outbox-claim-recovered', ...row });
+  }
   for (const id of this.store.readdir(agentsDir)) {
     const outbox = join(agentsDir, id, 'outbox');
     if (!this.store.exists(outbox)) continue;
@@ -676,6 +684,51 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
       if (wait && this.doneTypechecks.isPending(wait.worktree, wait.head)) { noteOutboxSkip(this, full, id, 'typecheck-pending'); continue; }
       const precheckWait = this.precheckWaits.get(full);
       if (precheckWait && this.donePrechecks.isPending(precheckWait)) { noteOutboxSkip(this, full, id, 'precheck-pending'); continue; }
+      const sent = join(outbox, '.sent', f);
+      // Everything but a done is claimed before it is applied. A done waits in the outbox for its gates; no tool withdraws one.
+      let claimed = null as string | null;
+      // Set once the edit landed: a later error is only logged, since a refusal mail would tell the sender to send it again.
+      let applied = false as boolean;
+      // Set with `applied` for a card edit, whose claim waits for the ledger write.
+      let inBatch = false as boolean;
+      let finished = false as boolean;
+      const noteGone = (): void => { this.appendLog({ kind: 'outbox-gone', from: id, file: f, reason: 'withdrawn before Camp took it' }); };
+      const claim = (): boolean => {
+        claimed = claimOutboxFile(this.store, full);
+        if (!claimed) noteGone();
+        return !!claimed;
+      };
+      /** `ledgerEdit`: the card change is only in the open batch, so the file stays claimed until routePass writes it. */
+      const settle = (ledgerEdit = false): void => {
+        applied = true;
+        if (finished) return;
+        finished = true;
+        routed++;
+        const done = { claimed: claimed as string, archived: sent, from: id };
+        if (ledgerEdit && this.ledgerBatch) this.appliedClaims.push(done);
+        else archiveClaim(this, done);
+      };
+      /** For a handler that may save later: its claim waits for that, so a Camp that dies meanwhile replays the file. */
+      const settleWhen = (saving: Promise<void> | void): void => {
+        if (!saving) return settle(true);
+        applied = true;
+        finished = true;
+        routed++;
+        const done = { claimed: claimed as string, archived: sent, from: id };
+        void saving.then(
+          () => archiveClaim(this, done),
+          (e: unknown) => this.appendLog({ kind: 'outbox-after-apply-failed', reason: e instanceof Error ? e.message : String(e), from: id, file: f })
+        );
+      };
+      /** For an act that must not run twice, even after a crash: archived first, then run. */
+      const settleFirst = (run: () => void): void => {
+        this.store.rename(claimed as string, sent);
+        claimed = sent;
+        run();
+        applied = true;
+        finished = true;
+        routed++;
+      };
       try {
         const raw = this.store.readText(full);
         if (REVIEW_ACCEPTED_FILE.test(f) && !this.isOwnReplayFile(full, f, raw)) {
@@ -725,114 +778,111 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
           }
         }
         if (isTaskAct(partial.act)) {
+          if (!claim()) continue;
           this.openLedgerBatch();
           const receiptId = (partial as { receiptId?: unknown }).receiptId;
           const outcome = this.applyTaskMessage(id, partial.act, partial.body, isAwaitedReceiptId(receiptId));
+          applied = outcome.ok;
+          // A refusal has nothing to wait for: archived at once, or a failed write would queue it again.
+          inBatch = outcome.ok || !!outcome.held;
           const receiptWritten = this.writeEditReceipt(id, receiptId, partial.act, partial.body, outcome);
           // The waiting tool answers the refusal from its receipt; mail it only when no receipt got written.
           if (!receiptWritten && outcome.refusalMail) this.deliverTaskRefusalMail(id, outcome.refusalMail);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          settle(inBatch);
           continue;
         }
         if ((partial.act as string | undefined) === SET_EFFORT_ACT) {
-          const applied = this.isGod(id)
+          if (!claim()) continue;
+          const effort = this.isGod(id)
             ? applySetEffort(partial.body, { current: settingEffort, save: saveEffort, log: (row) => this.appendLog({ kind: 'effort-set', agentId: id, ...row }) })
             : { ok: false, error: 'the effort setting is the Boss\'s to change' };
-          if (!applied.ok) this.appendLog({ kind: 'effort-set-refused', agentId: id, reason: applied.error });
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          if (!effort.ok) this.appendLog({ kind: 'effort-set-refused', agentId: id, reason: effort.error });
+          settle();
           continue;
         }
         if ((partial.act as string | undefined) === ARCHIVE_AGENT_ACT) {
+          if (!claim()) continue;
           this.applyArchiveAgentMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          settle();
           continue;
         }
         if ((partial.act as string | undefined) === UNARCHIVE_AGENT_ACT) {
+          if (!claim()) continue;
           this.applyUnarchiveAgentMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          settle();
           continue;
         }
         if ((partial.act as string | undefined) === FRICTION_ACT || (partial.act as string | undefined) === FRICTION_HANDLED_ACT) {
+          if (!claim()) continue;
           if ((partial.act as string | undefined) === FRICTION_ACT) this.applyFrictionMessage(id, partial.body);
           else this.applyFrictionHandledMessage(id, partial.body);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          settle();
           continue;
         }
         if ((partial.act as string | undefined) === TOOL_GATE_ACT) {
+          if (!claim()) continue;
           this.applyToolGateRefusal(id, partial.body);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          settle();
           continue;
         }
         if ((partial.act as string | undefined) === REVIEW_VERDICTS_ACT) {
+          if (!claim()) continue;
           this.applyReviewVerdictsMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          settle(true);
           continue;
         }
         if ((partial.act as string | undefined) === VAULT_PASS_ACT) {
+          if (!claim()) continue;
           this.applyVaultPassMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          settle(true);
           continue;
         }
         if ((partial.act as string | undefined) === VISUAL_VERDICT_ACT) {
-          this.applyVisualVerdictMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          if (!claim()) continue;
+          settleWhen(this.applyVisualVerdictMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId));
           continue;
         }
         if ((partial.act as string | undefined) === CLEAR_PIN_ACT) {
+          if (!claim()) continue;
           this.applyClearPinMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          settle();
           continue;
         }
         if ((partial.act as string | undefined) === CAPTURE_PAGE_ACT) {
-          this.store.rename(full, join(outbox, '.sent', f));
-          this.applyCapturePageMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          routed++;
+          if (!claim()) continue;
+          settleFirst(() => this.applyCapturePageMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId));
           continue;
         }
         if ((partial.act as string | undefined) === RUN_CREDITS_CARD_ACT) {
+          if (!claim()) continue;
           this.applyRunCreditsCardMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          settle();
           continue;
         }
         if ((partial.act as string | undefined) === RESTART_AGENT_ACT) {
-          this.applyRestartAgentMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          if (!claim()) continue;
+          settleFirst(() => this.applyRestartAgentMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId));
           continue;
         }
         if ((partial.act as string | undefined) === INTERRUPT_AGENT_ACT) {
-          this.applyInterruptAgentMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          if (!claim()) continue;
+          settleFirst(() => this.applyInterruptAgentMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId));
           continue;
         }
         if ((partial.act as string | undefined) === BOSS_PUSH_ACT) {
-          this.store.rename(full, join(outbox, '.sent', f));
-          this.applyBossPushMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          routed++;
+          if (!claim()) continue;
+          settleFirst(() => this.applyBossPushMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId));
           continue;
         }
         if ((partial.act as string | undefined) === RESTART_CAMP_ACT) {
-          this.store.rename(full, join(outbox, '.sent', f));
-          this.applyRestartCampMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId);
-          routed++;
+          if (!claim()) continue;
+          settleFirst(() => this.applyRestartCampMessage(id, partial.body, (partial as { receiptId?: unknown }).receiptId));
           continue;
         }
         if (isAgentConfigAct(partial.act)) {
+          if (!claim()) continue;
           this.applyAgentConfigMessage(id, partial.body);
-          this.store.rename(full, join(outbox, '.sent', f));
-          routed++;
+          settle();
           continue;
         }
         const escalateError = reworkEscalateError(partial.rework, partial.escalate);
@@ -850,33 +900,43 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
             continue;
           }
           this.doneWrittenAtMs.set(msg, writtenAtMs);
-          doneMsgs.push({ msg, partial, writtenAtMs, full, archived: join(outbox, '.sent', f) });
+          doneMsgs.push({ msg, partial, writtenAtMs, full, archived: sent });
           continue;
         }
+        if (!claim()) continue;
         if (msg.rework) {
           // A send-back is a card move: the fix list goes on the card and a fresh session starts from it; nothing is mailed.
           const reworked = this.withGitReads(writtenAtMs, () => { this.refuseRework(id, partial, msg); return this.applyRework(id, msg); });
+          applied = reworked.ok;
+          inBatch = reworked.ok || !!reworked.held;
           this.writeEditReceipt(id, (partial as { receiptId?: unknown }).receiptId, 'rework', { rework: msg.rework, to: msg.to, subject: msg.subject }, reworked);
-        } else if (this.refuseReviewerInform(msg, full, join(outbox, '.sent', f))) {
+        } else if (this.refuseReviewerInform(msg, claimed as string, sent)) {
           routed++;
           continue;
         } else if (this.isWorkMailToCardWorker(msg)) {
           throw new Error(workMailRefusal(msg.to));
         } else {
           this.routeMessage(msg);
+          applied = true;
           if (msg.act === 'request' || msg.act === 'query' || msg.act === 'propose') this.recordExit(id, msg.cardId ?? null, msg.act);
         }
-        this.store.rename(full, join(outbox, '.sent', f)); // archive, don't reprocess
-        routed++;
+        settle(inBatch);
         this.fileRepliedInbox(id, partial, msg.to, writtenAtMs);
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
+        if (applied) {
+          this.appendLog({ kind: 'outbox-after-apply-failed', reason, from: id, file: f });
+          if (claimed) settle(inBatch);
+          continue;
+        }
+        if (!claimed && (err as NodeJS.ErrnoException | null)?.code === 'ENOENT' && !this.store.exists(full)) { noteGone(); continue; }
+        const at = claimed ?? full;
         this.appendLog({ kind: 'drop', reason, from: id, file: f });
         try {
-          const rid = (JSON.parse(this.store.readText(full)) as { receiptId?: unknown }).receiptId;
+          const rid = (JSON.parse(this.store.readText(at)) as { receiptId?: unknown }).receiptId;
           if (!this.store.exists(join(outbox, '.receipts', `${String(rid)}.json`))) this.writeEditReceipt(id, rid, 'send', null, { ok: false, reason });
         } catch { /* unreadable: nothing names a receipt */ }
-        try { this.store.rename(full, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
+        try { this.store.rename(at, join(outbox, '.sent', `bad-${f}`)); } catch { /* noop */ }
         try {
           this.deliver(this.normalize({
             to: id,
@@ -959,10 +1019,15 @@ export function drainOutboxes(this: HiveManager, agentsDir: string): number {
         verdictCard = reviewCandidate.id;
       }
     }
-    // A no-repo done (finish_card marks it, from a non-git scratch dir) on a card with no project or branch closes with merge:false; an untyped code card's done still goes to review.
+    // A no-repo done (finish_card marks it, from a non-git scratch dir) on a card with no repo work closes with merge:false; a code card's done still goes to review.
     if (reviewCandidate && routedCard && !mustReview && (partial as { noRepo?: unknown }).noRepo === true && noRepoCard(reviewCandidate)) {
-      this.patchTask(reviewCandidate.id, { merge: false } as Partial<Omit<HiveTask, 'id'>>);
-      routedCard = undefined;
+      // The mark is the sender's word: the worker's own branch with commits in the project repo sends the done to review instead.
+      let unmerged = false as boolean;
+      if (this.gitPends(writtenAtMs, () => { unmerged = !!this.reviewMergeInfo(reviewCandidate, msg).branch; })) { noteOutboxSkip(this, full, msg.from, 'git-read-pending'); continue; }
+      if (!unmerged) {
+        this.patchTask(reviewCandidate.id, { merge: false } as Partial<Omit<HiveTask, 'id'>>);
+        routedCard = undefined;
+      }
     }
     if (reviewCandidate && routedCard && !mustReview) {
       const size = this.sizeSkipStep(reviewCandidate, msg, full, writtenAtMs, !!evidence);

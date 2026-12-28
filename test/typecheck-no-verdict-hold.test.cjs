@@ -8,7 +8,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-  NO_VERDICT, SHORT_TIMEOUT_MS, DEFAULT_TRIES, git, floor, heldOn, endWait, routeUntil, assertHeldWithNoBlame, HiveManager, setTimingsConfigReader, rmTree
+  NO_VERDICT, SHORT_TIMEOUT_MS, DEFAULT_TRIES, git, floor, heldOn, endWait, routeUntil, assertHeldWithNoBlame, setTimingsConfigReader, rmTree
 } = require('../test-support/typecheck-no-verdict-fixture.cjs');
 
 test('a typecheck killed by a signal holds the done with no refusal; killed by a signal ... wait keeps it from running', async (t) => {
@@ -70,9 +70,9 @@ test('a Camp restart while the done is held still re-runs the check on the same 
   assertHeldWithNoBlame(f);
   f.setMode('pass');
   endWait(f.hive);
-  const restarted = new HiveManager(() => f.home);
-  assert.equal(heldOn(restarted)?.piece, 'typecheckRun', 'the hold is on disk');
-  await routeUntil(restarted, () => !heldOn(restarted) && f.outboxEmpty());
+  await f.restart();
+  assert.equal(heldOn(f.hive)?.piece, 'typecheckRun', 'the hold is on disk');
+  await routeUntil(f.hive, () => !heldOn(f.hive) && f.outboxEmpty());
   assert.equal(f.runs(), 2);
   assert.deepEqual(f.rows('done-refused-typecheck'), []);
 });

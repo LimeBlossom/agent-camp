@@ -192,7 +192,7 @@ function hiveRootWith(t, cards) {
 }
 
 test('ask_lime: the in-review warning keys on typed review, and does not say "awaiting boss merge"', (t) => {
-  const ask = (root) => askLime({ hiveRoot: root, agentId: 'boss', cardId: 'c', kind: 'decision', questionMd: '**Ship it?** The card is done.', answers: 'yes_no', writeFileFn: () => {} });
+  const ask = (root) => askLime({ hiveRoot: root, agentId: 'boss', cardId: 'c', kind: 'decision', questionMd: '**Ship the title screen?** The card is done.', answers: 'yes_no', writeFileFn: () => {} });
   const typed = ask(hiveRootWith(t, [{ id: 'c', status: 'todo', assignee: 'w1', review: REVIEW, notes: 'done' }]));
   assert.equal(typed.ok, true, typed.error);
   assert.ok(typed.warning, 'a card in review warns that the answer will not merge');

@@ -16,7 +16,7 @@ export const VALID_PROJECTS = [
   'HoverboardHostile',
   'WWR',
   'ChillSeekers',
-  'ChillSeekersDemake',
+  'ChillSeekersDemake', 'LitRPGEngine',
   'PokeCamp',
   'Studio',
   'CCT',
@@ -82,11 +82,12 @@ export const STEPS_SCHEMA = {
     required: ['title', 'kind'],
     additionalProperties: false
   },
-  description: 'Ordered steps when one card holds work of more than one kind (e.g. [{"title":"measure and capture","kind":"visual-judgment"},{"title":"implement","kind":"code"}]); the assignee\'s engine follows the current step. A step may carry its own difficulty (easy|normal|hard) for its session\'s model, e.g. an easy tests step on a hard card; without it the card\'s difficulty applies, and an escalation raises only the step it is sent on. A step titled "tests" (kind code) finishes with testsReady, any other with the worker\'s stepDone. Without steps a card runs its own kind, with tests (code) first when tests is on. null clears'
+  description: 'Ordered steps when one card holds work of more than one kind; the assignee\'s engine follows the current step. A step may carry its own difficulty (easy|normal|hard) for its session\'s model, e.g. an easy tests step on a hard card; without it the card\'s difficulty applies, and an escalation raises only the step it is sent on. A step titled "tests" (kind code) finishes with testsReady, any other with the worker\'s stepDone. Without steps a card runs its own kind, with tests (code) first when tests is on. null clears'
 };
 
 export const LANE_SCHEMA = { type: ['string', 'null'], enum: ['small', null], description: 'small: one objective, no design choice, a few lines. No tests step unless tests is true; closes at its merge with no Boss turn; null clears' };
 export const TESTS_SCHEMA = { type: 'boolean', description: 'Card has a tests step (default: code only)' };
+export const BLIND_SCHEMA = { type: 'boolean', description: 'Worker answers unprompted: no exploration helper' };
 
 export const APPROVAL_REQUIRED_SCHEMA = {
   type: 'boolean',

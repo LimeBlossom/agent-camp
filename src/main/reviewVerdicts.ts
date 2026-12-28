@@ -45,7 +45,7 @@ export function holdsMergeLink(card: Record<string, unknown>, link: MergeLink): 
 }
 
 /** Whether two commit ids name the same commit: one must be a prefix of the other, at least MIN_SHA_PREFIX long. */
-function sameCommit(a: string, b: string): boolean {
+export function sameCommit(a: string, b: string): boolean {
   const x = a.toLowerCase();
   const y = b.toLowerCase();
   const short = x.length <= y.length ? x : y;

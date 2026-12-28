@@ -327,7 +327,9 @@ function getDoc(kgRoot, docId) {
 function removeDoc(kgRoot, docId) {
   const docDir = path.join(kgRoot, 'docs', String(docId || ''));
   if (!docId || !fs.existsSync(docDir)) return false;
-  fs.rmSync(docDir, { recursive: true, force: true });
+  // The folder is flat (ingest). Unlinked by name because Electron's recursive rm cannot delete an original.asar.
+  for (const name of fs.readdirSync(docDir)) fs.unlinkSync(path.join(docDir, name));
+  fs.rmdirSync(docDir);
   const idxPath = path.join(kgRoot, 'index.jsonl');
   if (fs.existsSync(idxPath)) {
     const kept = fs.readFileSync(idxPath, 'utf8').split('\n').filter((line) => {

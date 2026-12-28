@@ -84,8 +84,8 @@ test('FINISH_CARD_CLAIM: commits the named paths or refuses with the dirty files
   assert.ok(!fs.existsSync(path.join(r.inbox, 'n1.json')), 'the notice is filed');
 });
 
-test('PARTIAL_HOLD_CLAIM: finish_card sends neither hold field, even when it is given them', async (t) => {
-  assert.match(C.PARTIAL_HOLD_CLAIM, /finish_card sends neither/);
+test('PARTIAL_HOLD_CLAIM: finish_card takes neither hold field, even when it is given them', async (t) => {
+  assert.match(C.PARTIAL_HOLD_CLAIM, /finish_card takes neither/);
   const { finishCard } = loadTs('src/main/workerTools.ts');
   const r = workerRig(t);
   fs.writeFileSync(path.join(r.repo, 'b.txt'), 'b\n');

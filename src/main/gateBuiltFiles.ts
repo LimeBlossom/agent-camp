@@ -6,6 +6,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, rmSync } from 'node:fs';
 import { basename, join } from 'node:path';
+import { removeTreeSync } from './removeTree';
 import { inGateScope } from './agentScope';
 import type { CampSuiteEvidence, CampSuitePlan } from './campMergeSuite';
 import { campTempDir } from './campTempDir';
@@ -160,7 +161,7 @@ async function rebuiltHead(git: GateGit, repo: string, candidate: string, build:
     return { head: (await must(git, tree, ['rev-parse', '--verify', 'HEAD'], 'read the rebuilt commit')).trim() };
   } finally {
     await removeWorktreeGuarded(tree, { reason: 'gate build scratch tree', force: 1 }, (a) => git(repo, a)).out;
-    rmSync(scratch, { recursive: true, force: true });
+    removeTreeSync(scratch);
     await git(repo, ['worktree', 'prune']);
   }
 }

@@ -222,7 +222,9 @@ manual handoff for work with progress.
   `mempalace search` / `wake-up`. Detect-and-degrade: a no-op when `mempalace`
   isn't installed (markdown memory still works). Default model `minilm` (light,
   for low-RAM Macs); `embeddinggemma` is the multilingual opt-in. A `MemoryPanel`
-  lets the human search the same palace.
+  lets the human search the same palace. Each agent search, its hits and whether
+  the agent opened one are logged in `agents/<id>/memory-search-log.jsonl`;
+  `hive/bin/mempalace-report [--days N]` totals them.
   - *Still open*: reflection/summarization to bound `memory.md`; needs a live
     `mempalace` install to validate retrieval end-to-end.
 

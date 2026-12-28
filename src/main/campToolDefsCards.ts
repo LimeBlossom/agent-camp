@@ -5,13 +5,13 @@ import { WORK_KIND_GUIDE } from '../shared/workKind';
 import { CARD_NEEDS, CARD_NEEDS_DESCRIPTION } from '../shared/cardNeeds';
 import type { BossPatchField } from './taskPatchShared';
 import { HARM_EVIDENCE_SCHEMA, HARM_SCHEMA } from '../shared/campCardBar';
-import { ANSWERS_SCHEMA, STEPS_SCHEMA, LANE_SCHEMA, TESTS_SCHEMA, APPROVAL_REQUIRED_SCHEMA, CARD_RELATION_FIELDS, VALID_PROJECTS, CREATE_STATUSES, type McpToolDefinition } from './campToolSchemas';
+import { ANSWERS_SCHEMA, STEPS_SCHEMA, LANE_SCHEMA, TESTS_SCHEMA, BLIND_SCHEMA, APPROVAL_REQUIRED_SCHEMA, CARD_RELATION_FIELDS, VALID_PROJECTS, CREATE_STATUSES, type McpToolDefinition } from './campToolSchemas';
 
 const BLOCKS_MERGES_SCHEMA = { type: ['string', 'null'], description: "Project whose merges this card blocks: under that project's focus the pool claims it first. null clears." };
 
 export const CREATE_CARD_TOOL: McpToolDefinition = {
   name: 'create_card',
-  description: 'Create a new task card on the Camp kanban board. Returns only after the harness applied or refused the edit: ok:true with the real id and applied fields, or ok:false with the reason and the refused payload (fix and resend in the same turn); no answer in time returns ok:false "not applied". Blocked is derived from waits (dependsOn, humanQAAppend, backloggedAt), never a status: pass question_md + answers or dependsOn in the same create so the card is born waiting and its assignee is not woken for it.',
+  description: 'Create a task card on the Camp board. Returns once the harness applied or refused the edit: ok:true with the real id and applied fields, or ok:false with the reason and refused payload (fix and resend this turn); no answer in time: ok:false \"not applied\", or \"unconfirmed\" (read the card before resending). Blocked is derived from waits (dependsOn, humanQAAppend, backloggedAt), never a status: pass question_md + answers or dependsOn in the create so the card is born waiting, its assignee unwoken.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -33,6 +33,7 @@ export const CREATE_CARD_TOOL: McpToolDefinition = {
       tests: TESTS_SCHEMA,
       lane: LANE_SCHEMA,
       bugFix: { type: 'boolean', description: 'Bug fix: its close needs video' },
+      blind: BLIND_SCHEMA,
       harm: HARM_SCHEMA,
       harmEvidence: HARM_EVIDENCE_SCHEMA,
       blocksMergesOf: BLOCKS_MERGES_SCHEMA,
@@ -56,7 +57,7 @@ export const CREATE_CARD_TOOL: McpToolDefinition = {
 
 export const PATCH_CARD_TOOL: McpToolDefinition = {
   name: 'patch_card',
-  description: 'Patch fields on an existing task card. Returns only after the harness applied or refused the edit: ok:true with the real id and applied fields, or ok:false with the reason and the refused payload (fix and resend in the same turn); no answer in time returns ok:false "not applied".',
+  description: 'Patch a card. Returns once the harness applied or refused the edit: ok:true with id and applied fields, or ok:false with the reason and refused payload (fix and resend this turn); no answer in time: ok:false \"not applied\", or \"unconfirmed\" (read the card before resending).',
   inputSchema: {
     type: 'object',
     properties: {
@@ -95,6 +96,7 @@ export const PATCH_CARD_TOOL: McpToolDefinition = {
       cannotReproduce: { type: 'object', description: 'Fix card: {reason}' },
       tokens: { type: 'object', description: 'Token cost, required to close a PokeCamp card (net higher waits for Lime to approve the ask; the harness records it): ' + TOKENS_SHAPE, properties: { net: { type: 'string', enum: ['lower', 'same', 'higher'] }, adds: { type: 'string' }, removes: { type: 'string' }, payer: { type: 'string' }, reason: { type: 'string' } }, required: ['net', 'adds', 'removes', 'payer', 'reason'] },
       bugFix: { type: 'boolean', description: 'Bug fix: its close needs video' },
+      blind: BLIND_SCHEMA,
       owedQuestionSettled: { type: 'object', properties: { reason: { type: 'string' } }, required: ['reason'] },
       captureGrant: { type: 'number', description: 'Total extra Unity look captures for this card' },
       videoEvidence: { type: 'string', description: 'Absolute game video path' },

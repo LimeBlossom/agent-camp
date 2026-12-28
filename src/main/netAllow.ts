@@ -1,17 +1,47 @@
 /**
  * Network allowlist for jailed research agents (hive-sandbox-3).
  *
- * Checked at PreToolUse: every http(s) URL in a tool call's input must be on the
+ * Checked at PreToolUse: every http(s) URL in the input of a tool call that can fetch must be on the
  * allowlist of the agent's doing card (plus config.netAllowDefault). Anything else is
  * denied with instructions for the agent to request a grant from the Boss if truly needed.
  * This mediates tool calls only; a jailed process opening its own sockets is not stopped.
  */
 
 import { shellCommandOf } from './agentGuard';
+import { unwrapJsonString } from './bossStopGuard';
 
 /** Tools that write files: a URL in their input is a citation, not a fetch. */
 const WRITE_TOOLS = new Set(['Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'apply_patch']);
 const WRITE_TOOL_NAME = /write|edit|replace|create_file|patch/i;
+
+const CAMP_TOOL_PREFIX = 'mcp__camp__';
+/** Camp tools that only record or send text: a URL in their input is a citation. A tool that loads a page, runs a
+ *  command or an agent, or uses a git remote never belongs here; one that is not listed is checked. */
+export const CAMP_TEXT_TOOLS: ReadonlySet<string> = new Set([
+  // Workers, reviewers and the vault keeper (workerTools.ts)
+  'finish_card', 'patch_my_card', 'inform', 'report_friction', 'review_verdict', 'vault_pass', 'visual_verdict',
+  // The Boss and dispatcher (campToolRegistry.ts)
+  'ask_lime', 'ask_human', 'answer_ask', 'create_card', 'patch_card', 'dispatch', 'send', 'restart_agent', 'interrupt_agent',
+  'archive_agent', 'clear_pin', 'set_focus', 'friction_handled', 'unity_hold', 'save_opportunity'
+]);
+
+/** The Camp tool a call reaches, or null. agy wraps MCP calls: call_mcp_tool { ServerName, ToolName, Arguments }. */
+function campToolOf(toolName: string, input: unknown): string | null {
+  if (toolName.startsWith(CAMP_TOOL_PREFIX)) return toolName.slice(CAMP_TOOL_PREFIX.length);
+  if (toolName !== 'call_mcp_tool') return null;
+  const call = (input ?? {}) as Record<string, unknown>;
+  return unwrapJsonString(call.ServerName) === 'camp' ? String(unwrapJsonString(call.ToolName)) : null;
+}
+
+/** Whether the tool itself fetches nothing from its input, so a URL in it is not checked here. The list alone
+ *  decides for a Camp tool: WRITE_TOOL_NAME also matches inside words (run_credits_card contains "edit"). */
+function fetchesNothing(toolName: string, input: unknown): boolean {
+  const campTool = campToolOf(toolName, input);
+  if (campTool !== null) return CAMP_TEXT_TOOLS.has(campTool);
+  // Claude's Code Mode script: its sealed context has no network, and every tool it calls gets its own PreToolUse.
+  if (toolName === 'REPL') return true;
+  return WRITE_TOOLS.has(toolName) || WRITE_TOOL_NAME.test(toolName);
+}
 
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '::1', '[::1]']);
 
@@ -67,7 +97,7 @@ const BACKTICK_HOST_RE = /\bhttps?:\/\/`/gi;
 function scanUrls(toolName: string | undefined, input: unknown): { hosts: string[]; dynamic: number } {
   const hosts: string[] = [];
   let dynamic = 0;
-  if (toolName && (WRITE_TOOLS.has(toolName) || WRITE_TOOL_NAME.test(toolName))) return { hosts, dynamic };
+  if (toolName && fetchesNothing(toolName, input)) return { hosts, dynamic };
   const texts: string[] = [];
   const command = shellCommandOf(toolName, input);
   if (command !== null) { if (shellFetches(command)) texts.push(command); }

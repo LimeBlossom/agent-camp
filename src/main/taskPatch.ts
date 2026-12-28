@@ -10,6 +10,7 @@
 import { stepsFor } from './taskPatchGates';
 import { TESTS_READY_CLAIM, onlyTestFiles } from './testsCheckpoint';
 import { FINISH_CARD_CLAIM } from './finishCardClaim';
+import { EXPLORATION_MARKER } from '../shared/explorationBlock';
 import { STEP_CLAIM } from './stepBoundary';
 import { ONE_TIER_UP_CLAIM } from '../shared/modelTiers';
 import { testsReadyThen } from '../shared/agentRole';
@@ -27,6 +28,7 @@ import { headOnBranch, branchChangedFiles } from './approvedMerge';
 import { validateReviewPassed } from './reviewPassedMerge';
 import { applyLoadAccept } from './writingSkillUse';
 import { cardRelationError } from '../shared/cardRelations';
+import { undefinedSubjectError } from '../shared/askSubject';
 import { ambiguousCardRefReason, resolveCardRef, resolveCardRefList } from '../shared/cardRef';
 import { doneAwaitsBoss } from '../shared/poolCard';
 import { ownParkedCard } from '../shared/settleHandoff';
@@ -127,9 +129,17 @@ export function planTaskMessage(m: TaskMessageInput): TaskPlan {
   if (m.act === 'task-patch' && !m.isBoss && b.status === 'blocked' && !allowBlocked) return { ok: false, id, reason: BLOCKED_STATUS_REFUSAL };
   const bad = badField(b, allowBlocked);
   if (bad) return { ok: false, id, reason: bad };
+  // A blind card starts with no findings: a patch that sets blind true must leave no findings block on the brief.
+  if (b.blind === true) {
+    const briefNow = typeof b.brief === 'string' ? b.brief : m.tasks.filter(isRaw).find((c) => c.id === id)?.brief;
+    if (typeof briefNow === 'string' && briefNow.includes(EXPLORATION_MARKER)) return { ok: false, id, reason: `card ${id}: blind true needs a brief with no exploration findings; send the brief without them (brief replaces the whole field)` };
+  }
   if (b.effort !== undefined && m.sender !== 'harness' && m.sender !== 'human' && !text(b.effortReason)) {
     return { ok: false, id, reason: 'setting effort requires effortReason: say why in a few words' };
   }
+  // The harness and Lime get no refusal they could act on, so only an agent's question is checked.
+  const unnamed = m.sender === 'harness' || m.sender === 'human' || !isRaw(b.humanQAAppend) ? null : undefinedSubjectError(b.humanQAAppend.q);
+  if (unnamed) return { ok: false, id, reason: `humanQAAppend: ${unnamed}` };
   if (b.engine !== undefined && b.engine !== null && m.sender !== 'harness' && m.sender !== 'human' && !text(b.engineQuote)) {
     return { ok: false, id, reason: 'setting engine requires engineQuote: quote Lime\'s own words requesting that model' };
   }

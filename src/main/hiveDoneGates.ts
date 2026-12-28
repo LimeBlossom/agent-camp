@@ -13,6 +13,7 @@ import { coverageText, tokensReviewText } from '../shared/closeFields';
 import { checkpointSettledFor, coversNoStep, settledOnRedDeclaredRun } from './testsCheckpoint';
 import { doneTestsReadyRefusal, landedClaim } from './doneTestsReady';
 import { doneTokensRefusal } from './doneTokens';
+import { noRepoCard } from './noRepoCard';
 import { fileHandledInbox } from './inboxFiling';
 import { gateResolutionsOf } from './gateResolution';
 import { hiveScratchRoot } from './workspacePaths';
@@ -33,13 +34,30 @@ import type { HiveManager } from './hive';
 
 
 
-export function postMergeCloseout(this: HiveManager, o: { repo: string; worktree: string; branch: string; target: string; head: string; before?: string; review?: boolean; workerId: string; picked?: boolean; /** The reviewed head this merge was made from. */ source?: string }, kind: string, id: string | null): CleanupResult {
-  // The merge itself was told to the merge listener where it happened (notifyMerged). This asks only for its review:
-  // `review: false` marks a closing re-run or sweep of an earlier merge.
+export interface MergedWork { repo: string; worktree: string; branch: string; target: string; head: string; before?: string; review?: boolean; workerId: string; picked?: boolean; /** The reviewed head this merge was made from. */ source?: string }
+
+/** Records a landed merge now and removes its worktree once the pass has answered every edit (afterPass): a big tree
+ *  takes many seconds, longer than the tool that closed the card waits. */
+export function postMergeCloseout(this: HiveManager, o: MergedWork, kind: string, id: string | null): void {
+  recordMerged.call(this, o, id);
+  this.afterPass(() => { removeMergedTrees.call(this, o, kind, id); });
+}
+
+/** postMergeCloseout for a caller that acts on the cleanup's result. It blocks for the whole removal, so never call it while applying a card edit. */
+export function closeoutNow(this: HiveManager, o: MergedWork, kind: string, id: string | null): CleanupResult {
+  recordMerged.call(this, o, id);
+  return removeMergedTrees.call(this, o, kind, id);
+}
+
+function recordMerged(this: HiveManager, o: MergedWork, id: string | null): void {
+  // `review: false`: the merge was already handed to the listener when it happened (a closing re-run of an earlier merge).
   if (o.review !== false) {
     try { this.mergeReviewListener?.({ repo: o.repo, branch: o.branch, target: o.target, head: o.head, ...(o.before ? { before: o.before } : {}) }); } catch { /* a listener never blocks a merge */ }
   }
   if (id) this.recordCardMerge(id, { sha: o.head, repo: o.repo, target: o.target, source: o.source });
+}
+
+function removeMergedTrees(this: HiveManager, o: MergedWork, kind: string, id: string | null): CleanupResult {
   const ledger = this.ledgerBatch?.tasks ?? (this.tasks() as { tasks?: unknown[] })?.tasks ?? [];
   const agents = Object.entries(this.registry().agents ?? {}).map(([aid, a]) => ({ id: aid, cwd: a.cwd }));
   const cleanup = cleanupMergedWorktree({
@@ -317,6 +335,13 @@ export function refuseDoneWithoutTokens(this: HiveManager, msg: HiveMessage, par
     this.appendLog({ kind: 'done-tokens-derived', from: sender, id: refusal.id, net: derived.net });
     return false;
   }
+  // A no-repo done, or one handing the Boss commits from another repo, has no project diff to price. A branch with commits in the project repo still needs tokens.
+  const card = cardWithId(tasks, refusal.id) as unknown as HiveTask | undefined;
+  if (card && noRepoCard(card) && ((partial as { noRepo?: unknown }).noRepo === true || msg.needsBossDecision)) {
+    let unmerged = false as boolean;
+    if (this.gitPends(writtenAtMs, () => { unmerged = !!this.reviewMergeInfo(card, msg).branch; })) return 'pending';
+    if (!unmerged) return false;
+  }
   this.appendLog({ kind: 'done-refused-tokens', from: sender, id: refusal.id, reason: refusal.reason });
   this.writeEditReceipt(sender, (partial as { receiptId?: unknown }).receiptId, 'send', null, { ok: false, reason: refusal.reason });
   this.send({ to: sender, act: 'inform', subject: `Done held on ${refusal.id}: send the typed tokens`, body: `${refusal.reason}\n${PIECE_HOLD_NOTE}` }, 'harness');
@@ -347,6 +372,7 @@ export function holdDoneForPiece(this: HiveManager, cardId: string, piece: Piece
   const card = this.cardRecord(cardId) as HiveTask | null;
   // A done sent on a todo card is newer than whatever put the card there: only a later send-back drops it.
   this.pieceHeldDones.set(cardId, { ...done, piece, head, ...(card ? { sendBacks: sendBackCount(card), ...(inTodo(card) ? { todoSendBacks: sendBackCount(card) } : {}) } : {}) });
+  this.suiteHeldReleases.delete(done.full);
   // A held done is an accepted one (the worker is told not to resend it): the Stop gate counts it as this agent's exit.
   this.recordExit(done.from, cardId, 'done');
   this.savePieceHeldDones();

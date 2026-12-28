@@ -30,6 +30,7 @@ import { restartHoldText, restartPendingStatus } from '../shared/restartPendingS
 import type { MergeProgressSnapshot } from '../shared/mergeProgress';
 import type { RestartPendingKind, RestartPendingState } from './restartPending';
 import { brandTitle } from './themePacks';
+import type { ProjectFocusState } from './projectFocus';
 import { DEFAULT_TASKS_VIEW, POOL_ASSIGNEE, loadTasksView, viewTasks, waitingOn, type TasksView, type WaitingOn } from '../shared/tasksFilter';
 import { priorityError, priorityLevel, readPriority, type TaskPriority } from '../shared/taskPriority';
 import { shownDifficulty } from '../shared/difficulty';
@@ -160,6 +161,10 @@ export interface PhoneDeps {
   mergeOnly?: () => boolean;
   /** Switches merge-only mode, the way the desktop banner does (setMergeOnly(on, 'lime')). */
   setMergeOnly?: (on: boolean) => void;
+  /** The saved project focus and the names it can be set to; null until it can be read. */
+  projectFocus?: () => ProjectFocusState | null;
+  /** Changes the focus the way the desktop title bar does (null clears it). */
+  setProjectFocus?: (project: unknown) => { ok: boolean; error?: string };
   /** Live and surviving orphaned background jobs per agent (card 2282 + card 2339). */
   agentJobs?: () => Record<string, AgentJob[]>;
   /** Latest runaway-guard kill notice for an agent, if any (card 2339). */
@@ -431,7 +436,8 @@ export function phoneSnapshot(deps: PhoneDeps, build: string, view: TasksView = 
   const restartPending = restartPendingView(deps.restartPending?.() ?? null);
   const mergeProgress = deps.mergeProgress?.().lanes ?? [];
   const mergeOnly = deps.mergeOnly?.() === true;
-  return { mergeOnly, mergeProgress, agents, dormant, asks, results, board: panel.board, boardTotal: panel.boardTotal, taskOptions: { ...panel.taskOptions, awaitingClose: awaitingCloseCounts(live, Date.now()) }, reviewWaitCounts: reviewWaits.counts, backlog, projects, live: !!st, limits, feedback, build, restartPending };
+  const projectFocus = deps.projectFocus?.() ?? null;
+  return { projectFocus, mergeOnly, mergeProgress, agents, dormant, asks, results, board: panel.board, boardTotal: panel.boardTotal, taskOptions: { ...panel.taskOptions, awaitingClose: awaitingCloseCounts(live, Date.now()) }, reviewWaitCounts: reviewWaits.counts, backlog, projects, live: !!st, limits, feedback, build, restartPending };
 }
 
 async function backlogCard(deps: PhoneDeps, body: unknown): Promise<{ ok: boolean; error?: string }> {
@@ -810,6 +816,15 @@ export function startPhoneServer(deps: PhoneDeps): { server: Server; url: string
           if (typeof b.on !== 'boolean') { json(res, 400, { ok: false, error: 'on must be true or false.' }); return; }
           deps.setMergeOnly(b.on);
           json(res, 200, { ok: true, on: deps.mergeOnly ? deps.mergeOnly() : b.on });
+          return;
+        }
+        if (req.method === 'POST' && url.pathname === '/api/project-focus') {
+          if (!deps.setProjectFocus) { json(res, 501, { ok: false, error: 'not implemented' }); return; }
+          const b = await readBody(req) as { project?: unknown };
+          // A body without the field must not read as "clear": only an explicit null (or "") does.
+          if (b.project === undefined) { json(res, 400, { ok: false, error: 'missing project (null clears the focus)' }); return; }
+          const set = deps.setProjectFocus(b.project);
+          json(res, set.ok ? 200 : 400, set);
           return;
         }
         if (req.method === 'POST' && url.pathname === '/api/clear-pin') {

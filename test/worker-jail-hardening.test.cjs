@@ -56,6 +56,34 @@ test('a worker jail hides /run (both buses, systemd user manager, resolved), kee
   assert.equal(effective(argv, join(f.runtimeDir, 'cc-usage', 'usage.json')), 'write');
 });
 
+// The jail mounts no display socket, so a display variable in it names a server nothing can reach.
+const DISPLAY_VARS = ['DISPLAY', 'WAYLAND_DISPLAY'];
+
+test('a worker jail mounts no display socket and drops both display variables', (t) => {
+  const f = fixture();
+  cleanup(t, f);
+  const r = workerPlan(f);
+  assert.equal(r.ok, true, r.error);
+  const argv = jailArgv(r.plan, ['true']);
+  for (const p of ['/tmp/.X11-unix/X0', '/run/user/' + UID + '/wayland-0']) assert.equal(effective(argv, p), 'hidden', p);
+  const options = argv.slice(0, argv.indexOf('--'));
+  for (const name of DISPLAY_VARS) {
+    assert.ok(options.some((x, i) => x === '--unsetenv' && options[i + 1] === name), name + ' dropped');
+    assert.ok(!options.some((x, i) => x === '--setenv' && options[i + 1] === name), name + ' not set again');
+  }
+});
+
+test('live worker jail: a display set outside is not in the environment inside', { skip: liveJailSkip(undefined, haveBwrap) }, (t) => {
+  const f = fixture();
+  cleanup(t, f);
+  const r = workerPlan(f);
+  assert.equal(r.ok, true, r.error);
+  const out = spawnSync(JAIL_BWRAP, jailArgv(r.plan, ['sh', '-c', 'echo "${DISPLAY-unset} ${WAYLAND_DISPLAY-unset}"']),
+    { encoding: 'utf8', env: { ...process.env, DISPLAY: ':0', WAYLAND_DISPLAY: 'wayland-0' } });
+  assert.equal(out.status, 0, out.stderr);
+  assert.equal(out.stdout.trim(), 'unset unset');
+});
+
 test('a worker gets a private shell-snapshots dir, never the host one', (t) => {
   const f = fixture();
   cleanup(t, f);

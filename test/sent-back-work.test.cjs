@@ -8,6 +8,9 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { memoryHive } = require('../test-support/memory-hive.cjs');
 
 const HEAD = '58abf66' + 'a'.repeat(33);
@@ -21,11 +24,11 @@ const fakeGit = (cwd, args) => {
 const flush = () => new Promise((r) => setImmediate(r));
 async function pass(hive, pred) { for (let i = 0; i < 100 && !pred(); i++) { hive.routeOnce(); await flush(); } }
 
-async function floor(t, card = {}) {
+async function floor(t, card = {}, repo = undefined) {
   const m = memoryHive({ git: fakeGit });
   const hive = m.hive;
   hive.gitRead = fakeGit;
-  hive.setFfMergeDeps({ repos: { Camp: m.home, GT: m.home }, git: fakeGit });
+  hive.setFfMergeDeps({ repos: { Camp: repo ?? m.home, GT: m.home }, git: fakeGit });
   await hive.ensureAgent({ id: 'god', name: 'Boss', provider: 'claude', cwd: m.home, isGod: true });
   await hive.ensureAgent({ id: 'reviewer', name: 'Reviewer', provider: 'claude', cwd: m.home, role: 'Code Reviewer' });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: m.home });
@@ -33,13 +36,19 @@ async function floor(t, card = {}) {
   const base = { id: 'c', title: 'Card c', assignee: 'w1', status: 'doing', project: 'PokeCamp', dependsOn: [], createdAt: '2026-12-21T22:00:00.000Z', testsReady: ready };
   hive.writeTasks([{ ...base, ...card }]);
   const card_ = () => hive.readLedger().find((c) => c.id === 'c');
-  const rows = (kind) => hive.logTail(500).filter((r) => r.kind === kind);
+  // Kept as they are appended: a memory hive's logTail loses a row once it leaves the unwritten queue.
+  const appended = [];
+  const append = hive.appendLog;
+  hive.appendLog = function (row) { appended.push(row); return append.apply(this, arguments); };
+  const rows = (kind) => appended.filter((r) => r.kind === kind);
   const sendBack = (by = 'reviewer') => hive.applyRework(by, hive.normalize({ to: 'w1', act: 'request', subject: 'Rework c', body: 'fix it', rework: 'c', escalate: false }, by));
   /** A suite queue whose first job stays running until release(), with the card's job waiting behind it. */
   const runs = [];
   let release;
+  let begin;
+  const started = new Promise((r) => { begin = r; });
   const held = new Promise((r) => { release = r; });
-  hive.campSuiteRunner = async () => { if (runs.push('run') === 1) await held; return { ok: true, line: 'green' }; };
+  hive.campSuiteRunner = async () => { begin(); if (runs.push('run') === 1) await held; return { ok: true, line: 'green' }; };
   const plan = (branch) => ({ repo: '/camp', target: 'lime/local', branch, worktree: '.', base: BASE, candidate: HEAD });
   t.after(() => release());
   const queueWaiting = (file, msg) => {
@@ -51,7 +60,7 @@ async function floor(t, card = {}) {
     return full;
   };
   const finish = async () => { release(); await hive.campSuiteQueue; };
-  return { m, hive, card: card_, rows, sendBack, queueWaiting, finish, runs, ready };
+  return { m, hive, card: card_, rows, sendBack, queueWaiting, finish, runs, started, ready };
 }
 
 const DONE = { to: 'god', act: 'done', subject: 'c done', body: 'ready for merge.', cardId: 'c' };
@@ -90,12 +99,26 @@ test('656: a waiting done at a sent-back head is refused before its suite run', 
   await assertDroppedBeforeItsRun(f, full, 'done-refused-sent-back');
 });
 
+/** A card the router would merge: its repo is on disk, its tokens are typed and its head is accepted past the tests. */
+const MERGEABLE = {
+  branch: 'w1/c',
+  testsReady: { branch: 'w1/c', worktree: '.', head: NEWER, then: 'handoff', uncovered: 'none', declaredAt: '2026-12-21T23:00:00.000Z' },
+  tokens: { net: 'same', adds: 'none', removes: 'none', payer: 'worker', reason: 'no change' },
+  reviewPassed: { head: HEAD, by: 'reviewer', at: '2026-12-21T23:30:00.000Z' }
+};
+
 test('a waiting done stays queued while nothing makes it dead', async (t) => {
-  const f = await floor(t);
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'md-sent-back-'));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const f = await floor(t, MERGEABLE, repo);
   const full = f.queueWaiting('done.json', DONE);
+  // The first run starts only once every done waiting behind it has been checked for a hold.
+  await f.started;
   await pass(f.hive, () => false);
   assert.equal(f.m.exists(full), true);
   assert.equal(f.rows('suite-job-dropped').length, 0);
+  assert.deepEqual(f.rows('suite-held-ahead'), []);
+  assert.deepEqual(f.rows('suite-hold-check-failed'), [], 'the ahead check ran and let it stay');
 });
 
 const REVIEW = { id: 'rv', title: 'Review c', assignee: 'reviewer', status: 'doing', project: 'WWR', dependsOn: [], createdAt: '2026-12-21T23:35:00.000Z', reviewOf: { card: 'c', head: HEAD, branch: 'w1/c', round: 1, findings: [] } };

@@ -1,6 +1,7 @@
+import { removeTreeSync } from './removeTree';
 import { gateTargetUpstream, type UpstreamGateDeps } from './targetUpstream';
 import { createHash } from 'node:crypto';
-import { existsSync, rmSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { campTempDir } from './campTempDir';
 import { mergeRepoProblem, projectForKind } from './workspacePaths';
@@ -26,7 +27,7 @@ import { listAiTrailerCommits } from './mergePreflight';
 import { runThroughWorktreeRace } from './gitWorktreeRace';
 import { withRepoMergeLock } from './repoMergeLock';
 import { isParkCommitSubject } from '../shared/parkCommit';
-import { PROJECTS_FILE } from './projects';
+import { PROJECTS_FILE, type ProjectSuite } from './projects';
 import { knownRedGuidance, DeclineCause, QueuedCampSuite, campRunsSuite } from './harnessFfMergeMail';
 import { dirtyOverlap, treeStatus } from './dirtyOverlap';
 import { INTEGRATION_BRANCH, RosterEntry, defaultGit, isRaw, resolveRepoKind, cleanBranch, isValidBranch, headNamedIn, workerBranchPrefixes, typedMergeBranch, skippedCardBranches, isAnotherWorkersBranch, typedCardBranches, resolveCommit, branchExists, branchIntegratedIn, recordedMergeOnTarget, recordedLandingOf, branchTip, acceptedElsewhere, cardMergeBranch, landableBranch, patchIdOf, canonicalPath, MIN_RECORDED_SHA_LENGTH, findWorktree, RepoKind } from './harnessFfMergeRepo';
@@ -52,6 +53,8 @@ export interface HarnessFfMergeDeps {
   };
   /** Each kind's base branch from projects.json (mergeProjects); a legacy kind with none uses INTEGRATION_BRANCH. */
   bases?: Record<string, string>;
+  /** Each kind's test and type check setting (mergeProjects): the gate runs it instead of reading the worker's line. */
+  suites?: Record<string, ProjectSuite>;
   git?: (cwd: string, args: string[]) => { status: number; stdout: string; stderr: string };
   /** Card 2232: where a landed target is pushed and a failed push is asked about. Unset in unit tests that merge into a bare fixture. */
   land?: LandDeps;
@@ -136,6 +139,8 @@ export type HarnessFfMergeOutcome =
       project?: string;
       /** A replayed done whose branch moved after review: the reviewed head, the new head and the commit subjects added. */
       movedSinceReview?: { reviewed: string; head: string; added: readonly string[] };
+      /** The cause is outside the card, the head and projects.json and can end by itself, so a gate run ahead of it is not wasted. */
+      mayClear?: true;
     }
   | {
       /** Not merged and not a failure: nothing for the worker to redo, so no retry mail. */
@@ -326,7 +331,7 @@ function rebaseInScratch(plan: QueuedCampSuite, base: string, candidate: string,
     return { repo, base, candidate: rebased };
   } finally {
     removeWorktreeGuarded(tree, { reason: 'rebase scratch tree', force: 1 }, (a) => gitCmd(repo, a));
-    rmSync(scratch, { recursive: true, force: true });
+    removeTreeSync(scratch);
   }
 }
 
@@ -406,7 +411,7 @@ export function recordedTipLanding(card: Record<string, unknown> | null, repo: s
 }
 
 /** Process claims (test/process-claims.test.cjs). Prompts and docs interpolate them. */
-export const PARTIAL_HOLD_CLAIM = 'a done message you write yourself holds the merge with `"partial":true` or `"needsBossDecision":{"q":"..."}` (finish_card sends neither)';
+export const PARTIAL_HOLD_CLAIM = 'a done message you write yourself holds the merge with `"partial":true` or `"needsBossDecision":{"q":"..."}` (finish_card takes neither)';
 export const MERGE_FALSE_CLAIM = '`merge: false` on the done patch skips auto-merge';
 
 /** Checks the 3 gates for auto-merging:
@@ -429,6 +434,8 @@ export function evaluateAndExecuteFfMerge(opts: {
   /** The card's record: its merges tell that a tip landed as another commit. */
   card?: Record<string, unknown> | null;
   campSuite?: CampSuiteEvidence;
+  /** The project's own suite (HarnessFfMergeDeps.suites): gated like Camp's. */
+  suite?: ProjectSuite;
   dryRun?: boolean;
   /** The head the merge review approved: a merge of any other head is refused. */
   expectedHead?: string;
@@ -454,7 +461,7 @@ export function evaluateAndExecuteFfMerge(opts: {
   }
   const checkout = checkoutOf(repo, target, gitCmd);
   if (checkout && !checkout.main) {
-    return refuse(`${target} is checked out in worktree ${checkout.path}, so moving its ref would leave that tree stale: merge by hand`);
+    return { ...refuse(`${target} is checked out in worktree ${checkout.path}, so moving its ref would leave that tree stale: merge by hand`), mayClear: true } as HarnessFfMergeOutcome;
   }
   const worktree = opts.worktree || findWorktree(repo, branch, opts.text, gitCmd);
 
@@ -520,7 +527,7 @@ export function evaluateAndExecuteFfMerge(opts: {
   const listed = listAiTrailerCommits(repo, `${target}..${tip}`, gitCmd);
   if ('error' in listed) {
     const diverged = gitCmd(repo, ['merge-base', '--is-ancestor', target, tip]).status === 0 ? '' : `; ${branch} also does not fast-forward onto ${target}`;
-    return refuse(`could not list ${branch} commits to check for AI co-author trailers (${listed.error})${diverged}: re-send after fixing git log in ${repo}`);
+    return { ...refuse(`could not list ${branch} commits to check for AI co-author trailers (${listed.error})${diverged}: re-send after fixing git log in ${repo}`), mayClear: true } as HarnessFfMergeOutcome;
   }
   const aiHits = listed.hits;
   if (aiHits.length) {
@@ -528,8 +535,8 @@ export function evaluateAndExecuteFfMerge(opts: {
     return refuse(`${branch} has commit(s) with an AI co-author trailer, which Lime's rule forbids: ${named}. Amend the message to drop it and re-send`);
   }
 
-  // Camp runs the suite itself for Camp and GT (card 3987); HoHo still uses the worker's test result line.
-  const suiteGated = campRunsSuite(opts.kind);
+  // Camp runs the suite itself for Camp, GT (card 3987) and a project with a `suite`; the rest send their test result line.
+  const suiteGated = campRunsSuite(opts.kind) || !!opts.suite;
   const testCheck = suiteGated ? undefined : extractVerbatimTestLine(opts.text);
   if (testCheck && !testCheck.ok) {
     return {
@@ -1361,6 +1368,7 @@ function handleHarnessFfMergeOn(
   const out = evaluateAndExecuteFfMerge({
     repo,
     kind,
+    suite: deps?.suites?.[kind],
     branch,
     text,
     cardId,

@@ -64,7 +64,7 @@ test('a broker refusal with no log and no results rejects with its reason', asyn
 });
 
 test('a killed run with a partial log and no results rejects with the broker cause', async () => {
-  for (const reason of ['stalled (no log output for 10 min while loading the project)', 'timed out after 600s', 'cancelled by its requester']) {
+  for (const reason of ['stalled (no log output for 10 min while loading the project)', 'timed out after 600s', 'hung on a repeated log line: unity.log repeated "x" and nothing new for 10 minutes', 'cancelled by its requester']) {
     const f = floor({}, (now, broker) => {
       if (broker.requests.size) broker.report(broker.claim().id, { reason, log: 'Unloading 22 Unused Serialized files', xml: false });
     });

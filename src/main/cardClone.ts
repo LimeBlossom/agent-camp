@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { createHash, type Hash } from 'node:crypto';
-import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { removeTreeSync } from './removeTree';
 import { ensureSubmodules, submoduleVerdict, type SubmoduleReport } from './worktreeSubmodules';
 import { resolveProjectInWorkspace } from './unityBroker';
 import { unquotePath, withoutMountLinks } from './mountLinks';
@@ -205,7 +206,7 @@ export function cardOwnsBranch(cardId: string, isCard: (id: string) => boolean):
   return (branch) => branch.split('/').some((s) => s === cardId || suffixed(s));
 }
 /** `<card>-c2` / `<card>-r2`: a later round of the card. Any other suffix may be a longer card id. */
-const isContinuation = (segment: string, cardId: string): boolean =>
+export const isContinuation = (segment: string, cardId: string): boolean =>
   segment.startsWith(`${cardId}-`) && /^[cr]\d+$/.test(segment.slice(cardId.length + 1));
 /** Whether a live holder's branch may be its own card's: the card id as a segment, any
  *  `<card>-...` last segment, or the card's tests branch. Errs toward keeping the holder. */
@@ -1014,7 +1015,7 @@ async function placeCardClone(o: CloneRequest, vanished = false): Promise<{ cwd:
     const undone = removeWorktreeGuarded(o.dir, { reason: 'undo a killed worktree add', force: 2, by: basename(o.own) }, (a) => git(o.repo, a));
     if (undone.refused === undefined) {
       await undone.out;
-      if (existsSync(o.dir)) rmSync(o.dir, { recursive: true, force: true });
+      if (existsSync(o.dir)) removeTreeSync(o.dir);
     }
     await git(o.repo, ['worktree', 'prune']);
     await o.afterKilledRollback?.();

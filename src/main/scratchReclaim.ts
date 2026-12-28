@@ -7,8 +7,8 @@
 
 import { execFile } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmdirSync, rmSync, statSync } from 'node:fs';
-import { rm } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { removeTree, removeTreeSync } from './removeTree';
 import { auditWorktree, lastTouched, realLeftoverDeps, unityCheckouts, type Leftover, type LeftoverDeps } from './leftovers';
 import { agentsWithCwdUnder, openCardsReferencing, processCwdsUnder, realpathOrNull } from './worktreeCloseout';
 import { describeChanges, realChanges } from './unityNoise';
@@ -131,7 +131,7 @@ export const realReclaimDeps: ReclaimDeps = {
       res(err ? null : String(stdout).trim() ? 'hit' : 'none'));
   }),
   remove: async (path) => {
-    try { await rm(path, { recursive: true }); return null; } catch (e) { return String((e as Error).message ?? e); }
+    try { await removeTree(path); return null; } catch (e) { return String((e as Error).message ?? e); }
   },
   removeWorktree: (repo, path, archived) => {
     const r = archived ? removeArchivedWorktree(repo, path) : removeCleanWorktree(repo, path);
@@ -380,7 +380,7 @@ async function archiveCheckout(l: Leftover, owner: string, o: ReclaimOptions, d:
     o.log({ kind: 'leftover-archived', ...entry });
     return true;
   } finally {
-    rmSync(tmp, { recursive: true, force: true });
+    removeTreeSync(tmp);
   }
 }
 

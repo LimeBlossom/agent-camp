@@ -2,7 +2,7 @@
 import { BrowserWindow, powerSaveBlocker } from './electronBridge';
 import type { Difficulty } from '../shared/difficulty';
 import type { ArchiveCause } from './archive-cause';
-import { rmSync } from 'node:fs';
+import { removeTreeSync } from './removeTree';
 import { join, resolve, basename } from 'node:path';
 import { homedir } from 'node:os';
 import type { HoldClock } from '../shared/limitHold';
@@ -414,7 +414,7 @@ export function removeWorkerScratch(workerId: string): void {
   const agentsRoot = join(root, 'agents');
   // Path-safety: the resolved dir must sit directly under agents/ with basename == id.
   if (resolve(dir) !== join(resolve(agentsRoot), basename(dir)) || basename(dir) !== workerId) return;
-  try { rmSync(dir, { recursive: true, force: true }); }
+  try { removeTreeSync(dir); }
   catch (e) { console.error('[worker] removeWorkerScratch failed:', e); }
 }
 

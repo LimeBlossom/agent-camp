@@ -126,7 +126,7 @@ test('removes only the linked dependencies before checking worktree status', asy
   const worktreeNodeModules = path.join(wtPath, 'node_modules');
 
   assert.deepEqual(await linkWorktreeDeps(repo, wtPath), { ok: true, skipped: false });
-  assert.notEqual(git(wtPath, 'status', '--porcelain'), '', 'the unignored link makes the worktree dirty');
+  assert.equal(git(wtPath, 'status', '--porcelain'), '', 'the link is excluded, so it does not make the worktree dirty');
 
   assert.deepEqual(await unlinkWorktreeDeps(repo, wtPath), { ok: true, removed: true });
   assert.throws(() => fs.lstatSync(worktreeNodeModules), /ENOENT/);

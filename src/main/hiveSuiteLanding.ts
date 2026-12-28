@@ -47,7 +47,7 @@ export function hasSavedGreenHeadRows(hive: HiveManager, plan: QueuedCampSuite, 
 }
 
 function gitOf(hive: HiveManager): typeof defaultGit { return hive.ffMergeDeps?.git ?? defaultGit; }
-function tipOf(hive: HiveManager, repo: string, ref: string): string {
+export function tipOf(hive: HiveManager, repo: string, ref: string): string {
   const r = gitOf(hive)(repo, ['rev-parse', '--verify', '--quiet', `refs/heads/${ref}^{commit}`]);
   return r.status === 0 ? r.stdout.trim() : '';
 }
@@ -257,6 +257,7 @@ export function sweepSuiteQueueState(this: HiveManager): void {
   this.loadPieceHeldDones();
   const readHeld = new Set([...this.pieceHeldDones.values()].filter((h) => h.readPending).map((h) => h.full));
   for (const full of [...this.suiteLandingWaits.keys()]) if (!existsSync(full) && !readHeld.has(full)) this.settleSuiteLanding(full, 'file-gone');
+  for (const full of [...this.suiteHeldReleases.keys()]) if (!existsSync(full) && !readHeld.has(full)) this.suiteHeldReleases.delete(full);
   const rows = this.root() ? this.loadSavedGreenSuites() : {};
   const headRows = Object.values(rows as Record<string, unknown>).filter(isHeadRow).filter((v) => v.cardId);
   if (!this.queuedBranchCards.size && !this.batchReviewHolds.size && !headRows.length) return;

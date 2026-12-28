@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { PROJECTS_FILE, cleanVendorDirs } from './projects';
+import { removeTreeSync } from './removeTree';
 
 export interface VendorSeed { seeded: string[]; skipped: Array<{ dir: string; why: string }> }
 
@@ -49,7 +50,7 @@ export function seedVendorDirs(repo: string, worktree: string, dirs: readonly st
       const dst = path.join(worktree, dir);
       const have = listing(dst);
       if (have && have.length === want.length && have.every((l, i) => l === want[i])) continue;
-      fs.rmSync(dst, { recursive: true, force: true });
+      removeTreeSync(dst);
       fs.mkdirSync(path.dirname(dst), { recursive: true });
       execFileSync('cp', ['-a', '--reflink=auto', src, dst], { stdio: 'pipe', timeout: COPY_TIMEOUT_MS });
       res.seeded.push(dir);

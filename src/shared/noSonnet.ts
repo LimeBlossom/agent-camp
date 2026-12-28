@@ -9,7 +9,7 @@ import type { AgentModelEntry } from './modelEntry';
 export type NoSonnetWork = 'game design' | 'writing';
 
 /** The hive projects that are games. */
-export const GAME_PROJECTS = ['WWR', 'HoverboardHostile', 'ChillSeekers', 'DoggosInDungeon', 'ChillSeekersDemake'] as const;
+export const GAME_PROJECTS = ['WWR', 'HoverboardHostile', 'ChillSeekers', 'DoggosInDungeon', 'ChillSeekersDemake', 'LitRPGEngine'] as const;
 /** Step kinds that propose or weigh mechanics when the project is a game. */
 const WEIGHS_A_GAME: readonly string[] = ['research', 'design'];
 const GAME_DESIGNER_ROLE = /\bgame\s+designer\b/i;

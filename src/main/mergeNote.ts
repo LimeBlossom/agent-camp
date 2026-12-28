@@ -5,11 +5,17 @@ export const MERGE_WAIT_NOTE = 'done reported: merge review, then harness merge 
 /** The note prefix when the harness hands a done to the Boss for a hand merge (held, or the merge failed). */
 export const HAND_MERGE_NOTE = 'held for a Boss hand merge';
 
+/** The note prefix when an unmerged done went to the reviewer: the Boss has nothing to do for it. */
+export const REVIEWER_HOLD_NOTE = 'not merged, with the reviewer';
+
+/** The note prefix when an unmerged done was already sent back: its worker acts next. */
+export const SENT_BACK_HOLD_NOTE = 'not merged, sent back to its worker';
+
 const escapeRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** A waiting line markCardMerged rewrites to "merged <sha> into <target>": the current note, or the
  *  phrase older cards still carry. Anchored, so 'awaiting review, will merge later' is untouched (card 1847). */
-export const MERGE_WAIT_LINE = new RegExp(`${escapeRe(MERGE_WAIT_NOTE)}|${escapeRe(HAND_MERGE_NOTE)}\\b|\\bawaiting (?:boss )?merge\\b(?:\\s*\\(auto: done message\\))?`, 'i');
+export const MERGE_WAIT_LINE = new RegExp(`${escapeRe(MERGE_WAIT_NOTE)}|(?:${[HAND_MERGE_NOTE, REVIEWER_HOLD_NOTE, SENT_BACK_HOLD_NOTE].map(escapeRe).join('|')})\\b|\\bawaiting (?:boss )?merge\\b(?:\\s*\\(auto: done message\\))?`, 'i');
 
 /** The send-back-cap hold's wording ("held after N send-backs"): a card carrying it waits for the Boss, merged or not. */
 export const HELD_AFTER_SEND_BACKS = /held after \d+ send-backs?/i;

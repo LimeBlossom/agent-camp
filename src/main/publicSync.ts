@@ -1,9 +1,10 @@
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { cp, readdir, rm, symlink, unlink } from 'node:fs/promises';
+import { cp, readdir, symlink, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { campTempDir } from './campTempDir';
+import { removeTree } from './removeTree';
 
 /** Public sync (card 2230): publishes lime/local to the public agent-camp repo as ONE fast-forward commit a day. */
 export const PUBLIC_SYNC_MESSAGE_PREFIX = 'Sync with Camp';
@@ -133,7 +134,7 @@ export function createPublicSyncDeps(opts: {
         cloneDir = join(campTempDir('public-sync-main'), 'main');
         const who = await publicIdentity();
         await run('git', ['clone', '--quiet', '--branch', 'main', who.url, cloneDir], { timeout: GIT_TIMEOUT_MS });
-        for (const name of await readdir(cloneDir)) if (name !== '.git') await rm(join(cloneDir, name), { recursive: true, force: true });
+        for (const name of await readdir(cloneDir)) if (name !== '.git') await removeTree(join(cloneDir, name));
         for (const name of await readdir(dir)) if (name !== '.git') await cp(join(dir, name), join(cloneDir, name), { recursive: true });
         await git(cloneDir, ['add', '-A']);
         if (!(await git(cloneDir, ['status', '--porcelain']))) return { ok: true, changed: false };

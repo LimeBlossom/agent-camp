@@ -10,14 +10,15 @@ import { evidenceSupplied } from './limeFailedAsk';
 import { acceptMergesByAsk, resendOwner } from './reviewWaitRoute';
 import { bossHeldSinceApproval, liveMergeApproval } from '../shared/liveApproval';
 import { PIN_LANE, isPinLeftover, isSmallCard } from '../shared/smallLane';
-import { REVIEW_VERDICTS_ACT, judgedFindingIds, owedFindingsOf, owedVerdictFindings, ownedFindingLines, reviewVerdictsRequest, scorecardFindingIds, writeReviewVerdicts } from './reviewVerdicts';
+import { REVIEW_VERDICTS_ACT, judgedFindingIds, owedFindingsOf, owedVerdictFindings, ownedFindingLines, reviewVerdictsRequest, sameCommit, scorecardFindingIds, writeReviewVerdicts } from './reviewVerdicts';
 import { askedHere, parseOwedQuestion } from '../shared/owedQuestion';
 import { recordOwedQuestion } from './owedAsk';
 import { type ReviewLeftover, type ReviewReport, hasReviewerSeat, isReviewerRole, parseReviewReport, pickReviewer, reviewFromBody, reviewReportShape, reviewerSeatIdOf, reviewerSeatIdsOf } from '../shared/reviewReport';
 import { mergeAskOwed, askNeedsMedia, approvalSourceOf } from './bossHoldRouting';
 import { type VisualCarry, cardNeedsVisualVerdict, noVisualVerdictInstruction } from './visualVerdict';
-import { INTEGRATION_BRANCH, approvalHoldInstruction, cardReviewPassedAtTip, declaresNetHigher, findWorktree, needsLimeApproval, resolveRepoKind, targetBranch } from './harnessFfMerge';
+import { INTEGRATION_BRANCH, approvalHoldInstruction, cardReviewPassedAtTip, declaresNetHigher, defaultGit, findWorktree, needsLimeApproval, patchKeyOf, resolveRepoKind, targetBranch } from './harnessFfMerge';
 import { cardMergeBranch, landableBranch } from './harnessFfMergeRepo';
+import { isCleanRebaseOf } from './cleanRebase';
 import { cardSteps, currentStep, isTestsStep } from '../shared/cardSteps';
 import { doneAutoBlockPatch } from './doneAutoBlock';
 import { PROJECTS_FILE, projectEntries, projectEntry } from './projects';
@@ -203,6 +204,32 @@ export function harnessCardId(this: HiveManager, suffix: string): string {
 
 
 
+/** The card's unjudged merge-review findings on the work at `info.head` that the caller did not pass: recorded at that
+ *  head, or at a rebase of it (the gate reviews its own rebased candidate, the review card names the worker's tip). */
+function carriedFindings(hive: HiveManager, src: HiveTask, info: { repo?: string; head?: string; target?: string; findings?: ReadonlyArray<{ id?: string }> }, done?: { from: string; subject: string; body: string }): Array<{ id: string; text: string }> {
+  const { head } = info;
+  if (!head || !owedFindingsOf(src).length) return [];
+  try {
+    const given = new Set((info.findings ?? []).map((f) => f.id));
+    const owed = owedVerdictFindings(src, judgedFindingIds(hive.root() ?? undefined, hive.store)).filter((f) => !given.has(f.id));
+    if (!owed.length) return [];
+    const git = hive.ffMergeDeps?.git ?? defaultGit;
+    const { repo, target } = info.repo && info.target ? info : hive.reviewMergeInfo(src, done);
+    const key = repo && target ? patchKeyOf(repo, head, target, git) : undefined;
+    const sameWork = (at: string): boolean => sameCommit(at, head) || (!!repo && !!target
+      && ((!!key && key === patchKeyOf(repo, at, target, git)) || isCleanRebaseOf(repo, head, at, target, git) || isCleanRebaseOf(repo, at, head, target, git)));
+    const seen = new Map<string, boolean>();
+    return owed.filter((f) => {
+      const at = f.id.split('#')[0];
+      if (!seen.has(at)) seen.set(at, sameWork(at));
+      return seen.get(at);
+    });
+  } catch (e) {
+    hive.appendLog({ kind: 'review-findings-carry-failed', id: src.id, head, error: String((e as Error)?.message ?? e) });
+    return [];
+  }
+}
+
 /** Opens a review card for the reviewer on a worker's done (an open one for the same card on a live reviewer is kept and moved to the newer done), or, with
  *  the reviewer archived, leaves the card in a typed review wait and mails the Boss once per Camp run. */
 export function openReviewCard(this: HiveManager, cardId: string, info: { repo?: string; branch?: string; head?: string; worktree?: string; target?: string; findings?: ReadonlyArray<{ id?: string; text: string }>; note?: string; done?: { from: string; subject: string; body: string } }): string | undefined {
@@ -283,7 +310,7 @@ export function openReviewCard(this: HiveManager, cardId: string, info: { repo?:
   const round = (Array.isArray(src.reviewHistory) ? src.reviewHistory.length : 0) + 1;
   const id = kept?.id ?? reuse?.id ?? this.harnessCardId('rv');
   const sha = info.head ? info.head.slice(0, 7) : 'commit not recorded';
-  const findings = (info.findings ?? []).map((f) => ({ ...(f.id ? { id: f.id } : {}), text: f.text }));
+  const findings = [...(info.findings ?? []), ...carriedFindings(this, src, info, done)].map((f) => ({ ...(f.id ? { id: f.id } : {}), text: f.text }));
   const description = [
     `Review ${cardId} (${src.title ?? ''}) at ${sha}, round ${round}. Read-only: report with a typed done on this card (cardId ${id}).`,
     reviewReportShape(id, cardId, cardSteps(src as never)),

@@ -34,7 +34,7 @@ function ask(t, opts) {
 // 1. ask_lime takes a required kind.
 
 test('ask_lime refuses a call with no kind, and the MCP schema requires it', (t) => {
-  const res = ask(t, { questionMd: '**Ship it?**', answers: 'yes_no' });
+  const res = ask(t, { questionMd: '**Ship the title screen?**', answers: 'yes_no' });
   assert.equal(res.ok, false);
   assert.match(res.error, /kind/);
   for (const name of ['ask_lime', 'ask_human']) {
@@ -42,7 +42,7 @@ test('ask_lime refuses a call with no kind, and the MCP schema requires it', (t)
     assert.ok(tool.inputSchema.required.includes('kind'), `${name} requires kind`);
     assert.deepEqual([...tool.inputSchema.properties.kind.enum].sort(), ['decision', 'result']);
   }
-  const bad = ask(t, { kind: 'notice', questionMd: '**Ship it?**', answers: 'yes_no' });
+  const bad = ask(t, { kind: 'notice', questionMd: '**Ship the title screen?**', answers: 'yes_no' });
   assert.equal(bad.ok, false);
   assert.match(bad.error, /decision.*result|result.*decision/);
 });
@@ -65,7 +65,7 @@ test('a decision must be answerable: options named in the question, or yes/no', 
   assert.ok(ab.patchPayload.body.humanQAAppend);
   assert.equal(ab.patchPayload.body.resultsAppend, undefined);
 
-  const yn = ask(t, { kind: 'decision', questionMd: '**Ship it?**', answers: 'yes_no' });
+  const yn = ask(t, { kind: 'decision', questionMd: '**Ship the title screen?**', answers: 'yes_no' });
   assert.equal(yn.ok, true, yn.error);
   assert.equal(yn.patchPayload.body.status, undefined);
 });

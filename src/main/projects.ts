@@ -11,6 +11,48 @@ export interface ProjectEntry {
   base?: string;
   /** Gitignored folders (repo-relative) the main checkout holds and a worker worktree must get a copy of. */
   vendorDirs?: string[];
+  /** The tests and type check the merge gate runs itself. */
+  suite?: ProjectSuite;
+  /** Set instead of `suite` when the entry's value is bad: the project then merges nowhere. */
+  suiteError?: string;
+}
+
+/** Paths only, never commands: the jailed Boss can write projects.json, and the gate runs unjailed. */
+export interface ProjectSuite {
+  /** Repo-relative `node --test` files or globs. */
+  tests: string[];
+  /** Repo-relative tsconfig: the gate runs the repo's own `tsc --noEmit -p` on it. */
+  typecheck?: string;
+  /** `--test-concurrency`; unset uses the Camp suite's. */
+  concurrency?: number;
+  /** `--test-timeout`, which node applies to each whole test file too; unset uses the Camp suite's (120 s). */
+  timeoutSec?: number;
+}
+
+const SUITE_KEYS = ['tests', 'typecheck', 'concurrency', 'timeoutSec'];
+/** The largest value of each number setting; timeoutSec stays under the gate's cap on a whole run. */
+const SUITE_NUMBER_MAX = { concurrency: 64, timeoutSec: 900 } as const;
+/** A name a project reads as "already jailed"; the suffix keeps projects.json from setting LD_PRELOAD and the like. */
+const JAILED_ENV = /^[A-Z][A-Z0-9_]*_JAILED$/;
+
+const repoPath = (v: unknown): v is string => typeof v === 'string' && !!v && !v.startsWith('-') && !path.isAbsolute(v) && !v.split(/[\\/]/).includes('..');
+
+function parseSuite(v: unknown): { suite: ProjectSuite } | { suiteError: string } {
+  const bad = (why: string) => ({ suiteError: `"suite" ${why}` });
+  if (!v || typeof v !== 'object' || Array.isArray(v)) return bad('must be an object');
+  const s = v as Record<string, unknown>;
+  const unknown = Object.keys(s).filter((k) => !SUITE_KEYS.includes(k));
+  if (unknown.length) return bad(`has unknown key(s) ${unknown.join(', ')}; it takes ${SUITE_KEYS.join(', ')}`);
+  if (!Array.isArray(s.tests) || !s.tests.length || !s.tests.every(repoPath)) return bad('"tests" must be a non-empty list of repo-relative paths or globs');
+  if (s.typecheck !== undefined && !repoPath(s.typecheck)) return bad('"typecheck" must be a repo-relative tsconfig path');
+  const numbers: Partial<Record<keyof typeof SUITE_NUMBER_MAX, number>> = {};
+  for (const [key, max] of Object.entries(SUITE_NUMBER_MAX) as Array<[keyof typeof SUITE_NUMBER_MAX, number]>) {
+    const n = s[key];
+    if (n === undefined) continue;
+    if (!(Number.isInteger(n) && (n as number) >= 1 && (n as number) <= max)) return bad(`"${key}" must be a whole number from 1 to ${max}`);
+    numbers[key] = n as number;
+  }
+  return { suite: { tests: s.tests as string[], ...(s.typecheck !== undefined ? { typecheck: s.typecheck as string } : {}), ...numbers } };
 }
 
 /** The relative, in-repo strings of a vendorDirs value; anything else is dropped. */
@@ -55,6 +97,7 @@ export function projectEntry(hiveRoot: string, name: string): ProjectEntryResult
     if (typeof e.base === 'string' && e.base.trim()) entry.base = e.base.trim();
     const vendorDirs = cleanVendorDirs(e.vendorDirs);
     if (vendorDirs.length) entry.vendorDirs = vendorDirs;
+    if ('suite' in e) Object.assign(entry, parseSuite(e.suite));
     return { ok: true, entry };
   }
   return { ok: false, error: `Project "${want}" has no entry in ${PROJECTS_FILE}; add {"name": "${want}", "repo": <path or null>}.` };
@@ -73,6 +116,7 @@ export function projectEntries(hiveRoot: string): ProjectEntry[] {
     if (e.repo !== null && (typeof e.repo !== 'string' || !path.isAbsolute(e.repo))) continue;
     const entry: ProjectEntry = { name: e.name.trim(), repo: e.repo as string | null };
     if (typeof e.base === 'string' && e.base.trim()) entry.base = e.base.trim();
+    if ('suite' in e) Object.assign(entry, parseSuite(e.suite));
     out.push(entry);
   }
   return out;
@@ -102,6 +146,15 @@ export function projectRepos(hiveRoot: string): string[] {
     if (typeof repo === 'string' && path.isAbsolute(repo)) repos.push(repo);
   }
   return repos;
+}
+
+/** Every entry's `jailedEnv`: the variables an agent jail sets to 1, so a project's tests skip what needs a sandbox of
+ *  their own (bwrap cannot nest). A name that is not *_JAILED is dropped. */
+export function projectJailedEnv(hiveRoot: string): string[] {
+  const read = readProjects(hiveRoot);
+  if (!read.ok) return [];
+  const names = read.list.map((p) => (p && typeof p === 'object' ? (p as Record<string, unknown>).jailedEnv : undefined));
+  return [...new Set(names.filter((n): n is string => typeof n === 'string' && JAILED_ENV.test(n)))];
 }
 
 /** Every project's absolute `repo` with its `base` branch from `<hive>/projects.json` (card 3986: the worker jail pins

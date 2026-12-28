@@ -42,7 +42,7 @@ export function holdPlayerText(this: HiveManager, sender: string, godId: string,
       this.appendLog({ kind: 'player-text-load-hold', id: initial.cardId, head, keys: plan.keys });
       const why = `${WRITING_LOAD_HOLD_SUBJECT}: ${plan.keys.join(', ')} (no readable Claude transcript for the commit's session). Check it, then task-patch writingLoadAccept: true to accept, or send it back`;
       if (tellBoss) tellBoss(why);
-      else this.holdForBoss(sender, godId, initial, WRITING_LOAD_HOLD_SUBJECT, why);
+      else this.holdForBoss(sender, godId, initial, WRITING_LOAD_HOLD_SUBJECT, why, true);
       return true;
     }
   }

@@ -102,6 +102,46 @@ test('a card start explores first: findings land on the card and in the worker f
   });
 });
 
+test('a blind card gets no helper run and no findings in its start packet', async () => {
+  await withHome(async (home) => {
+    const hive = new HiveManager(() => home);
+    await hive.ensureAgent({ id: 'w3', name: 'W3', provider: 'claude', cwd: home });
+    const tasksPath = path.join(home, 'hive', 'tasks.json');
+    fs.writeFileSync(tasksPath, JSON.stringify({ tasks: [{ id: 'card-blind', title: 'First look', status: 'todo', assignee: 'w3', kind: 'code', blind: true }] }));
+    const seen = [];
+    hive.setExplorer((card, cwd) => exploreCard({
+      card, cwd,
+      run: async (argv, runCwd) => { seen.push({ argv, runCwd }); return { code: 0, stdout: resultJson('the picture shows a red kite') }; }
+    }));
+    const start = { text: 'old', input: { isGod: false, memoryPath: 'm', archivePath: 'a', memoryChars: 0, myTasksPath: 't', tasksPath: 'x', inboxDir: 'i', tasks: [{ id: 'card-blind', title: 'First look' }], messages: [] } };
+    const out = await hive.withExploration({ id: 'w3', name: 'W3' }, start, home);
+    assert.equal(seen.length, 0, 'a blind card runs no helper');
+    assert.equal(out.text, 'old');
+    assert.ok(!out.text.includes('red kite') && !out.text.includes(EXPLORATION_MARKER), out.text);
+    const card = JSON.parse(fs.readFileSync(tasksPath, 'utf8')).tasks[0];
+    assert.equal(card.brief, undefined, 'a blind card gets no findings on its brief');
+  });
+});
+
+test('a card patched to blind while the helper runs gets no findings', async () => {
+  await withHome(async (home) => {
+    const hive = new HiveManager(() => home);
+    await hive.ensureAgent({ id: 'w8', name: 'W8', provider: 'claude', cwd: home });
+    const tasksPath = path.join(home, 'hive', 'tasks.json');
+    const seed = (blind) => JSON.stringify({ tasks: [{ id: 'card-race', title: 'First look', status: 'todo', assignee: 'w8', kind: 'code', ...(blind ? { blind: true } : {}) }] });
+    fs.writeFileSync(tasksPath, seed(false));
+    hive.setExplorer((card, cwd) => exploreCard({
+      card, cwd,
+      run: async () => { fs.writeFileSync(tasksPath, seed(true)); return { code: 0, stdout: resultJson('the picture shows a red kite') }; }
+    }));
+    const start = { text: 'old', input: { isGod: false, memoryPath: 'm', archivePath: 'a', memoryChars: 0, myTasksPath: 't', tasksPath: 'x', inboxDir: 'i', tasks: [{ id: 'card-race', title: 'First look' }], messages: [] } };
+    const out = await hive.withExploration({ id: 'w8', name: 'W8' }, start, home);
+    assert.ok(!out.text.includes('red kite') && !out.text.includes(EXPLORATION_MARKER), out.text);
+    const card = JSON.parse(fs.readFileSync(tasksPath, 'utf8')).tasks[0];
+    assert.equal(card.brief, undefined, 'a card blind by the time the helper returns gets no findings on its brief');
+  });
+});
+
 test('a failing helper runs at most twice across fresh card starts, then the card starts without it', async () => {
   await withHome(async (home) => {
     const hive = new HiveManager(() => home);

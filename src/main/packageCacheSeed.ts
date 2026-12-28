@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { removeTreeSync } from './removeTree';
 
 /** The main checkout a git worktree was added from (parent of the shared .git dir), or null for a plain checkout. */
 export function mainCheckoutOf(worktree: string): string | null {
@@ -69,7 +70,7 @@ interface SeedJob { entry: string; src: string; dest: string }
 
 const TEMP_MARK = '.seeding-';
 function tempName(dest: string): string { return path.join(path.dirname(dest), TEMP_MARK + process.pid + '-' + path.basename(dest)); }
-function removeQuietly(p: string): void { try { fs.rmSync(p, { recursive: true, force: true }); } catch { /* best effort */ } }
+function removeQuietly(p: string): void { try { removeTreeSync(p); } catch { /* best effort */ } }
 function isSymlink(p: string): boolean { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } }
 
 /** The entries still missing from the worktree's cache. Empty when the worktree's Library or PackageCache is a symlink:

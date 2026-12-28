@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
-import { accessSync, closeSync, constants, mkdtempSync, openSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { accessSync, closeSync, constants, mkdtempSync, openSync, readFileSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { removeTreeSync } from './removeTree';
 
 /** What the watchdog learns about a launched build: still running, or how it ended. */
 export interface LaunchReport {
@@ -67,7 +68,7 @@ function launch(script: string, launchArgs: string[], path: string): Promise<Lau
     try { accessSync(path, constants.X_OK); } catch (error) { reject(error); return; }
     const dir = mkdtempSync(join(tmpdir(), 'camp-launch-'));
     const errFile = join(dir, 'stderr.log');
-    const dispose = () => rmSync(dir, { recursive: true, force: true });
+    const dispose = () => removeTreeSync(dir);
     let errFd: number | undefined;
     let child: ReturnType<typeof spawn>;
     try {

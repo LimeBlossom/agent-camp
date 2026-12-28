@@ -1,11 +1,10 @@
 // Review comes before the merge queue: a done is queued for the merge suite only once its commits are reviewed.
 // queueCampSuite takes a ClearedCampSuite, and only clearForQueue and clearForBossClose make one, so queueing
 // unreviewed work does not compile.
-import { raceRunDeadline } from './suiteLaneRuns';
 import { patchKeyOf, type QueuedCampSuite } from './harnessFfMerge';
 import type { HiveManager } from './hive';
 import type { HiveMessage } from './hiveTypes';
-import { type ReviewJob, type ReviewStop, startReviewJob } from './reviewJobs';
+import { type ReviewJob, type ReviewStop, reviewRunFailure, startReviewJob } from './reviewJobs';
 
 /** Why a plan may queue: the reviewer accepted it at its tip, a done with no reviewer card passed the merge review,
  *  the Boss closed the card, or this Camp runs no merge review. */
@@ -106,7 +105,7 @@ export function reviewBeforeQueue(this: HiveManager, plan: QueuedCampSuite, done
   const job = startReviewJob(this, { sender: msg.from, repo: plan.repo, head: plan.candidate, headFrom: plan.rebasedFrom, cardId, worktree: plan.worktree, stop: review.abandoned });
   review.job = job;
   const run = this.runPreMergeReviewAndFinish(msg.from, godId, msg, initial, this.readLedger() ?? [], roster, false, undefined, review.abandoned, {}, { onEnding: () => endWaiter(review), onClean, onAbandoned });
-  void raceRunDeadline(this, Promise.race([run, job.ended]), this.campSuiteJobBoundMs, 'Merge review')
+  void Promise.race([run, job.ended])
     .catch((error) => {
       if (review.abandoned.value || this.root() !== root) return;
       // Work that was sent back, reassigned or closed has no review or merge left to ask anyone for.
@@ -116,13 +115,13 @@ export function reviewBeforeQueue(this: HiveManager, plan: QueuedCampSuite, done
         return job.end(dead);
       }
       review.abandoned.value = true;
-      const why = error instanceof Error ? error.message : String(error);
-      outcome = /timed out after/.test(why) ? 'timeout' : 'crashed';
+      const failure = reviewRunFailure(review.abandoned, error);
+      outcome = failure.outcome;
       if (outcome === 'crashed') console.error('[review before queue]', error);
       endWaiter(review);
       const sizeSkipped = this.revokeSizeSkip(cardId, 'review-unavailable');
-      if (cardId && (reviewBound || sizeSkipped)) openCard('The merge review failed or timed out; review without its findings.');
-      else this.holdForBoss(msg.from, godId, initial, `merge review ${outcome === 'timeout' ? 'timed out' : 'crashed'}; not merged`, `${why} for ${plan.branch}`);
+      if (cardId && (reviewBound || sizeSkipped)) openCard(review.abandoned.reviewed ? `The merge review finished; a later merge step did not: ${failure.why}.` : 'The merge review failed or timed out; review without its findings.');
+      else this.holdForBoss(msg.from, godId, initial, `${failure.what}; not merged`, `${failure.why} for ${plan.branch}`);
     })
     .catch((error) => console.error('[review before queue] hold failed', error))
     .finally(() => {

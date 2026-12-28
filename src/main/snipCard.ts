@@ -4,7 +4,8 @@
  * inform so the boss categorizes and routes it. The inform lands in the inbox
  * whether or not the boss is awake.
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { removeTreeSync } from './removeTree';
 import { basename, dirname, join } from 'node:path';
 import type { HiveManager, HiveTask } from './hive';
 import { DEFAULT_PRIORITY } from '../shared/taskPriority';
@@ -49,10 +50,16 @@ function repoRoot(dir: string): string | null {
   }
 }
 
+/** The board project a free-text name means, through the aliases; Studio when it names none. */
+export function boardProject(name: string, validProjects: readonly string[]): string {
+  const valid = (n: string): string | undefined => validProjects.find((p) => norm(p) === norm(n));
+  return valid(PROJECT_ALIASES[norm(name)] ?? name) ?? valid(FALLBACK_PROJECT) ?? validProjects[0] ?? FALLBACK_PROJECT;
+}
+
 /** The board project a snip most likely belongs to; always one of `validProjects` when Studio is. */
 export function guessSnipProject(ctx: SnipContext, validProjects: readonly string[], artifactProjects?: Readonly<Record<string, string>>): string {
   const valid = (name: string): string | null => validProjects.find((p) => norm(p) === norm(name)) ?? null;
-  const fallback = valid(FALLBACK_PROJECT) ?? validProjects[0] ?? FALLBACK_PROJECT;
+  const fallback = boardProject(FALLBACK_PROJECT, validProjects);
   const artifactId = ctx.artifactUrl?.match(/\/artifact\/([^/?#]+)/)?.[1];
   if (artifactId && artifactProjects) {
     const mapped = Object.prototype.hasOwnProperty.call(artifactProjects, artifactId) ? valid(artifactProjects[artifactId]) : null;
@@ -60,8 +67,7 @@ export function guessSnipProject(ctx: SnipContext, validProjects: readonly strin
   }
   if (ctx.kind === 'camp') return valid('PokeCamp') ?? fallback;
   if (ctx.kind === 'unity' && ctx.unityProject) {
-    const name = basename(repoRoot(ctx.unityProject) ?? ctx.unityProject);
-    return valid(PROJECT_ALIASES[norm(name)] ?? name) ?? fallback;
+    return boardProject(basename(repoRoot(ctx.unityProject) ?? ctx.unityProject), validProjects);
   }
   return fallback;
 }
@@ -144,7 +150,7 @@ export function fileSnipCard(hive: HiveManager, input: SnipInput, opts: FileSnip
       attachments.push({ kind: 'logs', path: logs });
     }
   } catch (e) {
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
     return { ok: false, error: `could not save the snip: ${(e as Error).message}` };
   }
 
@@ -174,7 +180,7 @@ export function fileSnipCard(hive: HiveManager, input: SnipInput, opts: FileSnip
     attachments
   } as HiveTask;
   if (!hive.addTask(card)) {
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
     return { ok: false, error: `could not add card ${id} to tasks.json` };
   }
 

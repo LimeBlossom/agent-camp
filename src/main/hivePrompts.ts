@@ -492,7 +492,7 @@ export function startPrompt(this: HiveManager, meta: AgentMeta, dir: string, roo
 
 
 /** How a card start runs its exploration helper (index.ts supplies the spawn). */
-export function setExplorer(this: HiveManager, cb: ((card: ExplorationCard, cwd: string) => Promise<ExplorationResult | null>) | null): void { this.explorer = cb; }
+export function setExplorer(this: HiveManager, cb: ((card: ExplorationCard, cwd: string, hiveRoot: string | null) => Promise<ExplorationResult | null>) | null): void { this.explorer = cb; }
 
 
 

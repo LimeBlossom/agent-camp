@@ -1,7 +1,8 @@
 // Seams for the HiveManager merge path: a disk store and a git runner, each with a real adapter and an in-memory fake.
 // Default wiring is the real adapter, so behaviour is unchanged; unit tests swap in the fakes (hive.setStore, hive.setFfMergeDeps).
-import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
+import { removeTreeSync } from './removeTree';
 import { defaultGit } from './harnessFfMerge';
 import { asyncGit, type GateGit } from './gateConflict';
 
@@ -37,7 +38,7 @@ export const nodeHiveStore: HiveStore = {
   stat: (p) => { try { const s = statSync(p); return { mtimeMs: s.mtimeMs, size: s.size, ino: s.ino }; } catch { return null; } },
   readdir: (p) => { try { return readdirSync(p); } catch { return []; } },
   mkdirp: (p) => { mkdirSync(p, { recursive: true }); },
-  remove: (p) => { rmSync(p, { recursive: true, force: true }); },
+  remove: (p) => removeTreeSync(p),
   copy: (a, b) => copyFileSync(a, b),
   chmod: (p, mode) => chmodSync(p, mode)
 };

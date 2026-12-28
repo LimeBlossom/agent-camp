@@ -3,14 +3,15 @@ import { useTranslation } from 'react-i18next';
 import { useStore } from '@/store/store';
 import { useRtl } from '@/i18n/useDirection';
 import { isComposingKey } from '@shared/imeGuard';
-import { STEP_OWNERS, type OpportunityChange, type OpportunityRisk, type OpportunityView, type StepChange, type StepOwner, type StepView } from '@shared/opportunities';
+import { STEP_OWNERS, type OpportunityChange, type OpportunityRisk, type OpportunityTaskRequest, type OpportunityView, type StepChange, type StepOwner, type StepView } from '@shared/opportunities';
 import { AnswerBox } from './AnswerBox';
 import { PixelButton } from './PixelButton';
 
 const POLL_MS = 5000;
 
-type Box = 'submitted' | 'skipped';
+type Box = 'submitted' | 'skipped' | 'related';
 type Save = (change: OpportunityChange) => Promise<boolean>;
+type Start = (request: OpportunityTaskRequest) => Promise<boolean>;
 
 const RISK_COLOR: Record<OpportunityRisk, string> = { onTrack: 'var(--cth-mint)', atRisk: 'var(--cth-lemon)', late: 'var(--cth-coral)' };
 const chip = (background: string): CSSProperties => ({ padding: '0 6px', fontSize: 11, lineHeight: '16px', whiteSpace: 'nowrap', flexShrink: 0, background, color: 'var(--cth-on-accent)' });
@@ -69,17 +70,17 @@ export function OpportunitiesTab() {
   );
 }
 
-/** Sends one change; keeps the refusal to show beside the control that caused it. */
+/** Sends one change or task start at a time; keeps the refusal to show beside the control that caused it. */
 function useSave(onSaved: () => Promise<void>) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const save: Save = async (change) => {
+  const send = async (call: () => Promise<{ ok: boolean; error?: string }>) => {
     if (busy) return false;
     setBusy(true);
     setError('');
     let ok = false;
     try {
-      const res = await window.cth.hiveSaveOpportunity(change);
+      const res = await call();
       ok = res.ok;
       if (!res.ok) setError(res.error ?? '');
       else await onSaved();
@@ -87,8 +88,10 @@ function useSave(onSaved: () => Promise<void>) {
     setBusy(false);
     return ok;
   };
+  const save: Save = (change) => send(() => window.cth.hiveSaveOpportunity(change));
+  const start: Start = (request) => send(() => window.cth.hiveStartOpportunityTask(request));
   const alert = error ? <div role="alert" style={{ fontSize: 12, color: 'var(--cth-danger, #b42318)' }}>{error}</div> : null;
-  return { save, busy, alert };
+  return { save, start, busy, alert };
 }
 
 function OpportunityRow({ view: v, open, onToggle, onSaved }: { view: OpportunityView; open: boolean; onToggle: () => void; onSaved: () => Promise<void> }) {
@@ -122,7 +125,7 @@ function OpportunityRow({ view: v, open, onToggle, onSaved }: { view: Opportunit
 
 function Details({ view: v, onSaved }: { view: OpportunityView; onSaved: () => Promise<void> }) {
   const { t } = useTranslation();
-  const { save, busy, alert } = useSave(onSaved);
+  const { save, start, busy, alert } = useSave(onSaved);
   const [box, setBox] = useState<Box | null>(null);
   const drafts = useStore((s) => s.answerDrafts);
   const [editing, setEditing] = useState(false);
@@ -134,7 +137,7 @@ function Details({ view: v, onSaved }: { view: OpportunityView; onSaved: () => P
   const send = async () => {
     const text = (drafts[draftKey] ?? '').trim();
     if (!box || !text) return;
-    if (await save({ id: v.id, [box]: text })) { setDraft(draftKey, ''); setBox(null); }
+    if (await (box === 'related' ? start({ opportunityId: v.id, note: text }) : save({ id: v.id, [box]: text }))) { setDraft(draftKey, ''); setBox(null); }
   };
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 8, padding: '8px 9px', boxShadow: 'inset 0 1px 0 var(--cth-ink-100)' }}>
@@ -148,7 +151,7 @@ function Details({ view: v, onSaved }: { view: OpportunityView; onSaved: () => P
         {v.notes && <div dir="auto" style={{ fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{v.notes}</div>}
       </>}
       {v.outcome && <div dir="auto" style={{ fontSize: 13, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{v.outcome.kind === 'submitted' ? v.outcome.proof : v.outcome.reason}</div>}
-      {v.steps.map((s) => <StepRow key={s.id} step={s} opportunityId={v.id} live={live} editable={editable} busy={busy} save={save} />)}
+      {v.steps.map((s) => <StepRow key={s.id} step={s} opportunityId={v.id} live={live} editable={editable} busy={busy} save={save} start={start} />)}
       {live && <AddStep opportunityId={v.id} closes={v.closes} busy={busy} save={save} />}
       {alert}
       {box === 'submitted' && unfinished.length > 0 && <div role="status" style={{ fontSize: 12, color: 'var(--cth-ink-900)' }}><span style={chip(RISK_COLOR.atRisk)}>{t('opportunities.stillOpen')}</span> {unfinished.map((s) => s.title).join(', ')}</div>}
@@ -168,8 +171,9 @@ function Details({ view: v, onSaved }: { view: OpportunityView; onSaved: () => P
           <button style={linkButton} onClick={() => setBox(null)}>{t('opportunities.cancel')}</button>
         </AnswerBox>
       ) : (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
           {editable && <PixelButton variant="primary" size="sm" onClick={() => setBox('submitted')}>{t('opportunities.markSubmitted')}</PixelButton>}
+          {live && <PixelButton variant="secondary" size="sm" onClick={() => setBox('related')}>{t('opportunities.startRelated')}</PixelButton>}
           {live && <button style={linkButton} onClick={() => setBox('skipped')}>{t('opportunities.skip')}</button>}
           {editable && !editing && <button style={linkButton} onClick={() => setEditing(true)}>{t('opportunities.edit')}</button>}
           {!editable && <button style={linkButton} disabled={busy} onClick={() => void save({ id: v.id, reopen: true })}>{t('opportunities.reopen')}</button>}
@@ -179,7 +183,7 @@ function Details({ view: v, onSaved }: { view: OpportunityView; onSaved: () => P
   );
 }
 
-function StepRow({ step: s, opportunityId, live, editable, busy, save }: { step: StepView; opportunityId: string; live: boolean; editable: boolean; busy: boolean; save: Save }) {
+function StepRow({ step: s, opportunityId, live, editable, busy, save, start }: { step: StepView; opportunityId: string; live: boolean; editable: boolean; busy: boolean; save: Save; start: Start }) {
   const { t } = useTranslation();
   const words = useWords();
   const openTaskDetail = useStore((st) => st.openTaskDetail);
@@ -208,6 +212,7 @@ function StepRow({ step: s, opportunityId, live, editable, busy, save }: { step:
           {!s.done && <span>{words.left(s.daysLeft)}</span>}
           {live && s.problem && <span style={chip(s.problem === 'late' ? RISK_COLOR.late : RISK_COLOR.atRisk)}>{t(`opportunities.problem.${s.problem}`)}</span>}
           {s.sharedWith.length > 0 && <span>{t('opportunities.sharedWith', { titles: s.sharedWith.join(', ') })}</span>}
+          {live && s.startable && <button style={linkButton} disabled={busy} aria-label={t('opportunities.startStep', { step: s.title })} title={t('opportunities.startStep', { step: s.title })} onClick={() => void start({ opportunityId, stepId: s.id })}>{t('opportunities.startTask')}</button>}
         </div>
       </div>
       {live && !s.done

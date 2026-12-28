@@ -61,7 +61,7 @@ const CLOSERS = new Set(['}', 'fi', 'done', 'esac']);
 /** Reserved words that may stand before a simple command. */
 const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', '}', 'time', 'fi', 'done', 'esac']);
 
-const commandWords = (words: Word[]): Word[] => {
+export const commandWords = (words: Word[]): Word[] => {
   let i = 0;
   while (i < words.length && !words[i].dynamic && KEYWORDS.has(words[i].text)) i++;
   return words.slice(i);
@@ -106,7 +106,7 @@ function closingParen(s: string, from: number): number {
  * the line cannot be read. The commands inside $(...), backticks and <(...) are commands of the
  * line too, and the word that held one reads as computed.
  */
-function lex(s: string): Lexed {
+export function lex(s: string): Lexed {
   const commands: SimpleCommand[] = [];
   const end = lexInto(s, 0, commands, false, false);
   return typeof end === 'number' ? { commands } : end;

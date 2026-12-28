@@ -3,7 +3,7 @@
 import { cardAuthor } from '../shared/settleHandoff';
 import { heldAfterSendBacks } from './mergeNote';
 import { dropSentBackWork, sendBackMark } from './sentBackWork';
-import { abortSuiteRun } from './suiteLaneRuns';
+import { abortSuiteRun, raceRunDeadline } from './suiteLaneRuns';
 import type { HiveTask } from './hiveTypes';
 import type { HiveManager } from './hive';
 
@@ -19,7 +19,12 @@ export interface ReviewStop {
   headFrom?: string;
   /** The suite the run started for a moved target. */
   gate?: { repo: string; candidate: string };
+  /** The review of `head` returned its result: a step that fails after it is never reported as a failed review. */
+  reviewed?: boolean;
 }
+
+/** How long one step of a review run may take, and the name its timeout is reported under. */
+export interface StepLimit { hive: HiveManager; ms: number; label: string }
 
 export interface ReviewJob {
   /** Resolves when the job was ended early. */
@@ -37,10 +42,19 @@ interface TrackedJob extends ReviewJob { stop: ReviewStop }
 
 const jobs = new WeakMap<HiveManager, Set<TrackedJob>>();
 
-/** Awaits a step of a review run, marking the run as suspended meanwhile. */
-export async function reviewWait<T>(stop: ReviewStop, step: Promise<T>): Promise<T> {
+/** Awaits a step of a review run, marking the run as suspended meanwhile. Nothing bounds the run as a whole, so every
+ *  step names its limit, or says that it bounds itself. */
+export async function reviewWait<T>(stop: ReviewStop, step: Promise<T>, limit: StepLimit | 'bounds-itself'): Promise<T> {
   stop.waiting = true;
-  try { return await step; } finally { stop.waiting = false; }
+  try { return await (typeof limit === 'object' ? raceRunDeadline(limit.hive, step, limit.ms, limit.label) : step); } finally { stop.waiting = false; }
+}
+
+/** What stopped a run that threw, as the Boss and the log are told it. */
+export function reviewRunFailure(stop: ReviewStop, error: unknown): { outcome: string; what: string; why: string } {
+  const why = error instanceof Error ? error.message : String(error);
+  const timedOut = /timed out after/.test(why);
+  if (stop.reviewed) return { outcome: timedOut ? 'merge-step-timeout' : 'crashed', what: `merge after its finished review ${timedOut ? 'timed out' : 'crashed'}`, why };
+  return { outcome: timedOut ? 'timeout' : 'crashed', what: `merge review ${timedOut ? 'timed out' : 'crashed'}`, why };
 }
 
 /** Ends the suite a stopped review run left going, so it does not compete with the lane's next job. */

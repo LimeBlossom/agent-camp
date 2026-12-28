@@ -68,7 +68,7 @@ export const OVERRIDE_VAR = 'HIVE_GUARD_OVERRIDE';
 /** Tool names whose input is a shell command: Claude's, Codex's and Antigravity's run_command. */
 export const SHELL_TOOL_NAMES = ['Bash', 'shell', 'local_shell', 'exec_command', 'container.exec', 'unified_exec', 'run_command'];
 
-interface Word {
+export interface Word {
   text: string;
   /** Holds an expansion the guard cannot evaluate ($VAR, $(...), backticks). */
   unresolved: boolean;
@@ -84,7 +84,7 @@ interface Word {
   uncertainArgv?: boolean;
 }
 
-interface Parsed {
+export interface Parsed {
   segments: Word[][];
   /** Bodies of $(...), `...`, <(...) and >(...): scripts that run too. */
   subs: string[];
@@ -101,9 +101,9 @@ const WRITES_FILES = /[<>]/;
  *  matched by prefix because git accepts unambiguous abbreviations. */
 const GIT_ACTIVE_OPTION = /^--(ou|up|rec|ex)/;
 const SEPARATORS = new Set([';', '&', '|', '(', ')']);
-const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
-const WRAPPERS = new Set(['sudo', 'command', 'nice', 'nohup', 'time', 'exec', 'builtin', 'ionice', 'chrt', 'stdbuf']);
-const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done']);
+export const SHELLS: ReadonlySet<string> = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh']);
+export const WRAPPERS: ReadonlySet<string> = new Set(['sudo', 'command', 'nice', 'nohup', 'time', 'exec', 'builtin', 'ionice', 'chrt', 'stdbuf']);
+export const KEYWORDS: ReadonlySet<string> = new Set(['if', 'then', 'else', 'elif', 'do', 'while', 'until', '!', '{', '}', 'fi', 'done']);
 const DELETERS = new Set(['rm', 'unlink', 'rmdir', 'shred']);
 const MV_SHORT_NO_ARG = new Set(['b', 'f', 'i', 'n', 'T', 'u', 'v', 'Z']);
 const MV_LONG_NO_ARG = new Set([
@@ -352,7 +352,12 @@ function parse(script: string, vars: VarScope): Parsed {
   return { segments, subs };
 }
 
-function isAssignment(x: Word): boolean {
+/** A script's simple commands and substitutions, `$NAME` expanded from the agent's spawn env. */
+export function parseShell(script: string, home: string, env: Record<string, string>): Parsed {
+  return parse(script, varScope(script, home, env));
+}
+
+export function isAssignment(x: Word): boolean {
   const m = /^[A-Za-z_][A-Za-z0-9_]*=/.exec(x.text);
   return !!m && m[0].length - 1 < x.special;
 }

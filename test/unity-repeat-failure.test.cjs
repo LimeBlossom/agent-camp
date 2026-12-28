@@ -305,6 +305,8 @@ test('reasons the broker really wrote are sorted as hang, exit or neither', () =
   const of = (reason, exitCode = null) => outcomeOf({ ok: false, exitCode, reason });
   assert.equal(of('stalled: no progress (unity.log, console.log or Library) for 15 minutes; the process group was killed (run adopted after a Camp restart)'), 'hang');
   assert.equal(of('hung after work; output kept: Unity logged its shutdown then wrote nothing for 2 minutes; the process group was killed'), 'hang');
+  const { logLoopReason } = loadTs('src/main/unityLogLoop.ts');
+  assert.equal(of(logLoopReason('Failed to create GICache directory', 10)), 'hang');
   assert.equal(of('Unity exited with code 1; see unity.log', 1), 'exit');
   assert.equal(of('orphaned by a Camp restart: its Unity process kept running with no broker, so its process group was killed; resubmit the request'), null);
   assert.equal(of('Camp restarted while this run was in flight; resubmit'), null);

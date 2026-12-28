@@ -31,7 +31,8 @@ import { projectEntry } from './projects';
 import { swapScreenshots } from './screenshotSwap';
 import { isMountLink } from './mountLinks';
 import { shellQuote } from './unityAssetMounts';
-import { noRepoCard } from './noRepoCard';
+import { declaresRepoWork, noRepoCard } from './noRepoCard';
+import { cardRepoWork, gitDirOf, TRUNK_REFS, type CardRepoWork } from './cardRepoWork';
 import { claudeChangeShapeError } from './claudeProposal';
 import { awaitQueuedEdit, sendMsg, type McpToolDefinition, type McpToolResponse } from './campTools';
 
@@ -240,7 +241,7 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v.trim
 const asResponse = (ok: boolean, text: string): McpToolResponse => ({ ...(ok ? {} : { isError: true }), content: [{ type: 'text', text }] });
 const refuse = (reason: string): McpToolResponse => asResponse(false, reason);
 
-interface CardRow { brief?: unknown; notes?: unknown; result?: unknown; reviewOf?: { card?: string; head?: string }; owedVerdictsFor?: string[]; id?: string; assignee?: string; status?: string; branch?: string; resolvedBranch?: string; project?: string; testsReady?: { branch?: string; worktree?: string } }
+interface CardRow { brief?: unknown; notes?: unknown; result?: unknown; reviewOf?: { card?: string; head?: string }; owedVerdictsFor?: string[]; id?: string; assignee?: string; status?: string; branch?: string; resolvedBranch?: string; project?: string; kind?: string; steps?: unknown; tests?: unknown; testsReady?: { branch?: string; worktree?: string } }
 
 function readCard(hiveRoot: string, id: string): { card?: CardRow; error?: string } {
   try {
@@ -330,6 +331,57 @@ function mergeableBranch(ctx: WorkerToolContext, card: CardRow | undefined, repo
   return candidates.find(holdsWork) ?? candidates.find(checkedOut) ?? landableBranch(repo, card ?? null, null, pick, target) ?? pick;
 }
 
+/** The repo and base projects.json names for a card's project, or in `gap` why the repo cannot be used. */
+function projectRepoOf(hiveRoot: string, project: string | undefined): { repoPath?: string; base?: string; gap?: string } {
+  if (!project) return {};
+  const found = projectEntry(hiveRoot, project);
+  if (!found.ok) return { gap: `project ${project}'s repo was not looked up (${found.error})` };
+  const repoPath = found.entry.repo ?? undefined;
+  const base = found.entry.base;
+  if (!repoPath) return { base };
+  if (!fs.existsSync(repoPath)) return { repoPath, base, gap: `project ${project}'s repo ${repoPath} does not exist` };
+  if (!git(repoPath, ['rev-parse', '--git-dir']).ok) return { repoPath, base, gap: `project ${project}'s repo ${repoPath} is not a git repository` };
+  return { repoPath, base };
+}
+
+/** The folders the registry gives this agent: its cwd and extra dirs. The vault is reached this way, not through projects.json. */
+function agentDirs(ctx: WorkerToolContext): string[] {
+  const registry = path.join(ctx.hiveRoot, 'registry.json');
+  // An unreadable registry throws, like an unreadable repo: it must never read as "no work".
+  if (!fs.existsSync(registry)) return [];
+  const agent: { cwd?: unknown; extraDirs?: unknown } = JSON.parse(fs.readFileSync(registry, 'utf8')).agents?.[ctx.agentId] ?? {};
+  return [agent.cwd, ...(Array.isArray(agent.extraDirs) ? agent.extraDirs : [])].filter((d): d is string => typeof d === 'string' && !!d);
+}
+
+/** What finish_card does from a folder that is no git repo, for a card that names no branch. `none`: no repo work, close
+ *  with no merge. `outside`: commits in a repo Camp does not merge this card into (~/.claude, the vault), so the Boss
+ *  merges them. `worktree`: the ordinary path, which finds the card's worktree of its project repo or refuses. */
+type ScratchFinish = { how: 'none' } | { how: 'outside'; work: CardRepoWork[] } | { how: 'worktree' } | { how: 'refuse'; reason: string };
+
+function scratchFinish(ctx: WorkerToolContext, cardId: string): ScratchFinish {
+  const card = readCard(ctx.hiveRoot, cardId).card;
+  if (!card || declaresRepoWork(card) || git(ctx.cwd, ['rev-parse', '--git-dir']).ok) return { how: 'worktree' };
+  const { repoPath, gap } = projectRepoOf(ctx.hiveRoot, str(card.project));
+  const repoless = noRepoCard(card);
+  // A code card of a project with a repo is a worker in the wrong directory; an unreadable project repo may hold work.
+  if (gap || (!repoless && repoPath)) return { how: 'worktree' };
+  const work = cardRepoWork(ctx.hiveRoot, cardId, agentDirs(ctx), git, dirtyPaths);
+  if (!work.length) return repoless ? { how: 'none' } : { how: 'worktree' };
+  const at = (w: CardRepoWork): string => `${w.branch} in ${w.worktree ?? w.repo}`;
+  const where = work.map(at).join(', ');
+  const projectGitDir = repoPath ? gitDirOf(repoPath, git) : undefined;
+  if (projectGitDir && work.some((w) => w.gitDir === projectGitDir)) {
+    if (work.length > 1) return { how: 'refuse', reason: `${cardId} has unmerged work on more than one branch (${where}); bring it onto one, or tell the Boss` };
+    return { how: 'worktree' };
+  }
+  // Code in a repo projects.json names goes through that project's review, so it never becomes a hand merge.
+  const listed = repoless ? undefined : work.find((w) => w.project);
+  if (listed) return { how: 'refuse', reason: `${cardId} is not a no-repo card and has work on ${at(listed)}, the repo of project ${listed.project}, which cannot be reached from ${ctx.cwd}. Ask the Boss to set the card's project to ${listed.project}, then run finish_card again` };
+  const dirty = work.filter((w) => w.dirty.length);
+  if (dirty.length) return { how: 'refuse', reason: `uncommitted files on ${dirty.map((w) => `${w.branch} in ${w.worktree}: ${w.dirty.join(', ')}`).join('; ')}. Commit or clean them there, then run finish_card again` };
+  return { how: 'outside', work };
+}
+
 /** The worktree finish_card works in: where the card's own branch (testsReady, else card.branch) is checked out, found from the
  *  card's recorded worktree and project repo (projects.json), else the session cwd's repo. A named branch checked out nowhere,
  *  or a named project with no usable projects.json entry, is refused, never answered with the cwd's head.
@@ -339,12 +391,8 @@ function cardWorktree(ctx: WorkerToolContext, cardId: string): { cwd: string; br
   const card = readCard(ctx.hiveRoot, cardId).card;
   const cardNamed = str(card?.testsReady?.branch) ?? str(card?.branch);
   const project = str(card?.project);
-  const projectRepo = project ? projectEntry(ctx.hiveRoot, project) : undefined;
-  const repoPath = projectRepo?.ok ? projectRepo.entry.repo ?? undefined : undefined;
   // A named project whose repo cannot be found is refused: the session cwd may hold another repo, even a same-named branch.
-  const lookupGap = projectRepo && !projectRepo.ok ? `project ${project}'s repo was not looked up (${projectRepo.error})`
-    : repoPath && !fs.existsSync(repoPath) ? `project ${project}'s repo ${repoPath} does not exist`
-    : repoPath && !git(repoPath, ['rev-parse', '--git-dir']).ok ? `project ${project}'s repo ${repoPath} is not a git repository` : undefined;
+  const { repoPath, base, gap: lookupGap } = projectRepoOf(ctx.hiveRoot, project);
   if (lookupGap) return { cwd: ctx.cwd, error: `card ${cardId}: ${lookupGap}; fix its projects.json entry, then run finish_card again` };
   // The card's own repos come first: a same-named branch in the session repo must not win.
   const recorded = str(card?.testsReady?.worktree);
@@ -352,7 +400,7 @@ function cardWorktree(ctx: WorkerToolContext, cardId: string): { cwd: string; br
   const named = [recorded, repoPath].filter((a): a is string => !!a);
   const anchors = (named.length ? named : [ctx.cwd]).filter(a => fs.existsSync(a));
   const checkedOut = (b: string): boolean => anchors.some(a => branchWorktrees(a).some(w => w.branch === b));
-  const target = (projectRepo?.ok ? projectRepo.entry.base : undefined) ?? '';
+  const target = base ?? '';
   const want = cardNamed && repoPath && fs.existsSync(repoPath) ? mergeableBranch(ctx, card, repoPath, cardNamed, target, checkedOut) : cardNamed;
   /** The caller's own worktrees on a branch of the card, as folder to branch. */
   const ownCardWorktrees = (): Map<string, string> => {
@@ -428,8 +476,6 @@ function commitWorktreeError(ctx: WorkerToolContext, cwd: string): string | unde
   return undefined;
 }
 
-/** Card 424: bases a branch forks from, the order redOnBase resolves them in. */
-const TESTS_BASE_REFS = ['refs/heads/lime/local', 'refs/heads/main', 'refs/heads/master'];
 const TESTS_DIR_PREFIX = 'test/';
 
 /**
@@ -438,7 +484,7 @@ const TESTS_DIR_PREFIX = 'test/';
  * commit under it. The worktree head when no such commit exists (the head itself is the tests commit, or none is tests-only).
  */
 function testsPrefixHead(cwd: string, sha: string): string {
-  const ref = TESTS_BASE_REFS.find((r) => git(cwd, ['rev-parse', '--verify', '--quiet', r]).ok);
+  const ref = TRUNK_REFS.find((r) => git(cwd, ['rev-parse', '--verify', '--quiet', r]).ok);
   const mb = ref ? git(cwd, ['merge-base', sha, ref]) : undefined;
   if (!mb?.ok || !mb.out) return sha;
   const commits = git(cwd, ['rev-list', '--reverse', `${mb.out}..${sha}`]);
@@ -623,9 +669,13 @@ async function queueDone(outboxDir: string, slug: string, payload: Record<string
 /** How finish_card's last line names where the done is. */
 const doneSentLine = (held: string | undefined): string => (held ? `done held, not yet with the Boss (${held.replace(/\s+/g, ' ')})` : 'done sent to the Boss');
 
-/** A harness refusal reaches the worker as {ok:false, reason} with the harness's reason verbatim, the shape patch_card returns. */
-function harnessRefusal(prefix: string, r: McpToolResponse): McpToolResponse {
-  return asResponse(false, JSON.stringify({ ok: false, reason: refusedReason(r), note: prefix, tool: 'finish_card' }));
+/** The brief patch did not come back applied: {ok:false, reason} with the harness's reason verbatim, the shape patch_card returns.
+ *  An unconfirmed patch (the harness holds it) may still land, so the note does not say the brief was not written. */
+function briefRefusal(committed: string, r: McpToolResponse): McpToolResponse {
+  let unconfirmed = false;
+  try { unconfirmed = (JSON.parse(r.content[0].text) as { unconfirmed?: unknown }).unconfirmed === true; } catch { /* a plain-text refusal */ }
+  const note = `${committed}${unconfirmed ? 'brief unconfirmed' : 'brief not written'}, done not sent`;
+  return asResponse(false, JSON.stringify({ ok: false, reason: refusedReason(r), note, ...(unconfirmed ? { unconfirmed } : {}), tool: 'finish_card' }));
 }
 
 function refusedReason(r: McpToolResponse): string {
@@ -686,18 +736,27 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   }
   const claude = args.claudeChange !== undefined ? { claudeChange: args.claudeChange } : {};
 
-  // A card with no project, branch or tests handoff, run from a non-git scratch dir, has no repo work: record the result and close with no merge.
-  if (noRepoCard(readCard(ctx.hiveRoot, cardId).card) && !git(ctx.cwd, ['rev-parse', '--git-dir']).ok) {
+  const scratch = scratchFinish(ctx, cardId);
+  if (scratch.how === 'refuse') return refuse(`${scratch.reason}. Nothing was committed or sent.`);
+  if (scratch.how === 'none' || scratch.how === 'outside') {
     if (Array.isArray(args.uncovered)) return refuse('uncovered sends tests-ready, which needs a git branch; this card has none. Nothing was committed or sent.');
+    if (Array.isArray(args.paths) && args.paths.length) return refuse(`paths names files to commit, but ${ctx.cwd} is not a git worktree. Commit them in their own repo on a branch named <agent>/${cardId}, or leave paths out when there is nothing to commit. Nothing was committed or sent.`);
+    // Commits Camp cannot merge go to the Boss as a decision: that holds the card open and skips the review whose accept would close it unmerged.
+    const commits = scratch.how === 'outside' ? scratch.work.map((w) => `${w.branch} @ ${w.head} in ${w.repo} (into ${w.base})`).join('; ') : '';
+    // That decision skips the review a claudeChange needs, so one done cannot carry both.
+    if (commits && args.claudeChange !== undefined) return refuse(`claudeChange cannot go with unmerged commits (${commits}): move them into claudeChange and delete the branch, or message the Boss about the branch first. Nothing was committed or sent.`);
+    const doneFields = commits ? { needsBossDecision: { q: `Merge by hand, then close ${cardId}: ${commits}` } } : { noRepo: true };
+    const doneLine = commits ? `Unmerged commits outside the card's project repo, for the Boss to merge by hand: ${commits}.` : 'No repo work; closes with merge:false.';
     const noRepoPatch = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body: { id: cardId, brief, result: summary, keepPriorResult: true, ...(args.tokens !== undefined ? { tokens: args.tokens } : {}) } };
     const noRepoFile = queue(outboxDir, `patch-${cardId}`, noRepoPatch);
     const noRepoPatched = await awaited('patch_card', noRepoPatch, noRepoFile, opts);
-    if (noRepoPatched.isError) return harnessRefusal('brief not written, done not sent', noRepoPatched);
+    if (noRepoPatched.isError) return briefRefusal('', noRepoPatched);
     const noRepoTests = str(args.testsRun);
-    const noRepoDone = await queueDone(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, ...owed, ...claude, noRepo: true, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: [summary, 'No repo work (no project or branch); closes with merge:false.', ...(noRepoTests ? [`Tests: ${noRepoTests}`] : []), 'Brief is on the card.'].join('\n') }, opts);
+    const noRepoDone = await queueDone(outboxDir, `done-${cardId}`, { to: BOSS_ADDRESS, act: 'done', cardId, ...owed, ...claude, ...doneFields, subject: `${cardId}: ${summary}`.slice(0, SUBJECT_MAX_CHARS), body: [summary, doneLine, ...(noRepoTests ? [`Tests: ${noRepoTests}`] : []), 'Brief is on the card.'].join('\n') }, opts);
     if (noRepoDone.refused) return noRepoDone.refused;
     const noRepoAck = ackInbox(inboxDir, cardId, Array.isArray(args.ack) ? (args.ack as unknown[]).filter((a): a is string => typeof a === 'string') : []);
-    return asResponse(true, `no repo work; brief written; ${doneSentLine(noRepoDone.held)} (closes with no merge); ${noRepoAck.filed} inbox notice(s) filed${noRepoAck.kept.length ? `; action-required kept (hive-ack <id> --action): ${noRepoAck.kept.join(', ')}` : ''}.`);
+    const sent = commits ? `brief written; ${doneSentLine(noRepoDone.held)}; the Boss merges by hand: ${commits}` : `no repo work; brief written; ${doneSentLine(noRepoDone.held)} (closes with no merge)`;
+    return asResponse(true, `${sent}; ${noRepoAck.filed} inbox notice(s) filed${noRepoAck.kept.length ? `; action-required kept (hive-ack <id> --action): ${noRepoAck.kept.join(', ')}` : ''}.`);
   }
   const bound = cardWorktree(ctx, cardId);
   if (bound.error) return refuse(`${bound.error}. Nothing was committed or sent.`);
@@ -758,7 +817,7 @@ export async function finishCard(args: Record<string, unknown>, ctx: WorkerToolC
   const patchPayload = { to: 'harness', act: 'task-patch', receiptId: receiptId(), body: heldTests ? { id: cardId, testsReady: patchBody.testsReady } : patchBody };
   const patchFile = queue(outboxDir, `patch-${cardId}`, patchPayload);
   const patched = await awaited('patch_card', patchPayload, patchFile, opts);
-  if (patched.isError) return harnessRefusal(`${committed ? `committed ${sha.slice(0, 9)}, ` : ''}brief not written, done not sent`, patched);
+  if (patched.isError) return briefRefusal(committed ? `committed ${sha.slice(0, 9)}, ` : '', patched);
   if (heldTests) return asResponse(true, `testsReady sent for ${cardId}${committed ? ` (committed ${sha.slice(0, 9)})` : ''}; your held done replays itself. The card is not yours, so no brief, result or new done was written.`);
 
   const tests = str(args.testsRun);

@@ -13,7 +13,8 @@
  *
  * Runs in the Electron main process.
  */
-import { existsSync, statSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, statSync, readdirSync, readFileSync } from 'node:fs';
+import { removeTreeSync } from './removeTree';
 import { join } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { BACKGROUND_PRIORITY, inAgentScope } from './agentScope';
@@ -366,7 +367,7 @@ export class MemoryManager {
     if (!doomed.length) return fresh;
     let removed = 0;
     for (const name of doomed) {
-      try { rmSync(join(palace, name), { recursive: true, force: true }); removed += 1; }
+      try { removeTreeSync(join(palace, name)); removed += 1; }
       catch { /* locked, gone, or not ours — leave it and try again next pass */ }
     }
     if (removed) console.log(`[memory] reaped ${removed} quarantined palace segment(s)`);

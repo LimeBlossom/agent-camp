@@ -32,6 +32,7 @@ function evaluate(req: MergeEvalRequest): unknown {
   const result = handleHarnessFfMerge(i.sender, i.msg, i.tasks, {
     repos: i.repos,
     bases: i.bases,
+    suites: i.suites,
     localOnlyAgents: i.localOnlyAgents,
     land: { ask: (question, cardId, scope) => { land.push({ kind: 'ask', question, cardId, scope }); }, log: (entry) => { land.push({ kind: 'log', entry }); } }
   }, i.roster, i.closing, i.campSuite, i.dryRun, i.expectedHead, i.wakeCardIds);

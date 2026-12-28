@@ -5,7 +5,8 @@ import { copyFile, mkdir, readFile, readdir, rename, rm, unlink, writeFile } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { suiteRegressions, type CampSuitePlan, type CampSuiteResult, type SuiteFailure, type SuiteRun } from './campMergeSuite';
+import { removeTree } from './removeTree';
+import { SUITE_RED_COMPARE_MAX, SUITE_RED_MESSAGE_MAX, suiteRegressions, type CampSuitePlan, type CampSuiteResult, type SuiteFailure, type SuiteRun } from './campMergeSuite';
 import { gateRequestSettled, newGateRequestId } from './gateRequests';
 import { BROKER_CLAIM_WAIT_MS, brokerQueueWait } from './brokerQueueWait';
 import { cleanGitEnv } from './suiteNode';
@@ -94,7 +95,6 @@ function attr(tag: string, name: string): string | undefined {
   const m = new RegExp(`\\s${name}="([^"]*)"`).exec(tag);
   return m ? xmlText(m[1]) : undefined;
 }
-const MESSAGE_MAX = 600;
 
 /** A Unity Test Framework results.xml (NUnit 3) as the EditMode lane. Throws when the file has no test-run totals. */
 export function parseNUnitResults(xml: string): SuiteRun {
@@ -109,7 +109,7 @@ export function parseNUnitResults(xml: string): SuiteRun {
     if (attr(m[1], 'result') !== 'Failed') continue;
     const name = attr(m[1], 'fullname') ?? attr(m[1], 'name') ?? '?';
     const message = m[3] ? /<message>([\s\S]*?)<\/message>/.exec(m[3])?.[1] : undefined;
-    failures.push(failure('EditMode', name, message ? xmlText(message).trim().slice(0, MESSAGE_MAX) : undefined));
+    failures.push(failure('EditMode', name, message ? xmlText(message).trim().slice(0, SUITE_RED_COMPARE_MAX) : undefined));
   }
   return { tests, failed: Number(failedCount), failures };
 }
@@ -128,7 +128,7 @@ export function parseTrxResults(xml: string): SuiteRun {
   for (const m of xml.matchAll(/<UnitTestResult\b([^>]*?)(\/>|>([\s\S]*?)<\/UnitTestResult>)/g)) {
     if (attr(m[1], 'outcome') !== 'Failed') continue;
     const message = m[3] ? /<Message>([\s\S]*?)<\/Message>/.exec(m[3])?.[1] : undefined;
-    failures.push(failure('Core', attr(m[1], 'testName') ?? '?', message ? xmlText(message).trim().slice(0, MESSAGE_MAX) : undefined));
+    failures.push(failure('Core', attr(m[1], 'testName') ?? '?', message ? xmlText(message).trim().slice(0, SUITE_RED_COMPARE_MAX) : undefined));
   }
   return { tests, failed: Number(failedCount), failures };
 }
@@ -238,7 +238,7 @@ export async function runGtMergeSuite(plan: CampSuitePlan, options?: GtSuiteOpti
       ok: false,
       reason: `WWR gate (${lanes === 'core' ? 'Core fast only, no Unity files changed' : 'Core fast, compile, EditMode'}) found regressions against ${plan.base.slice(0, 8)}:\n${regressions.map(({ label }) => `- ${label}`).join('\n')}`,
       failing: regressions.map(({ label }) => label),
-      messages: regressions.flatMap(({ label, message }) => (message ? [{ label, message }] : []))
+      messages: regressions.flatMap(({ label, message }) => (message ? [{ label, message: message.slice(0, SUITE_RED_MESSAGE_MAX) }] : []))
     };
   } catch (error) {
     const output = errorText(error);
@@ -491,8 +491,8 @@ export function brokerEditModeRunner(queue: () => BrokerQueue | null, options: B
       }
       if (abandoned) throw new Error(`EditMode run ${reqId} abandoned: ${abandoned.why}`);
       const { reason, log, xml } = await q.collect(reqId, resultsXml);
-      // A killed run (stall, timeout, cancel) leaves a partial log and no results: report the broker's cause, not a log with no test lines.
-      if (!xml && (!log || /^(stalled|timed out|cancelled)/.test(reason ?? ''))) throw new Error([`Unity broker EditMode run ${reqId} failed: ${reason ?? 'no log and no results'}`, ...outputTail('Unity log', log)].join('\n'));
+      // A killed run (stall, timeout, repeated log line, cancel) leaves a partial log and no results: report the broker's cause, not a log with no test lines.
+      if (!xml && (!log || /^(stalled|timed out|hung on a repeated log line|cancelled)/.test(reason ?? ''))) throw new Error([`Unity broker EditMode run ${reqId} failed: ${reason ?? 'no log and no results'}`, ...outputTail('Unity log', log)].join('\n'));
       return xml ? { log } : { log, reason };
     } finally {
       endPhase?.();
@@ -520,7 +520,7 @@ async function clearCoreBuildOutput(tree: string): Promise<void> {
     if (!project.isDirectory()) continue;
     const dir = join(tree, project.name);
     if (!(await readdir(dir)).some((name) => name.endsWith('.csproj'))) continue;
-    for (const output of ['bin', 'obj']) await rm(join(dir, output), { recursive: true, force: true });
+    for (const output of ['bin', 'obj']) await removeTree(join(dir, output));
   }
 }
 
@@ -568,7 +568,7 @@ async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, de
       await git(tree, ['clean', '-fd']);
       if (linked) await copyGateLibrary(repo, tree, deps, signal);
     } else {
-      await rm(tree, { recursive: true, force: true });
+      await removeTree(tree);
       await git(repo, ['worktree', 'prune']);
       await git(repo, ['worktree', 'add', '--detach', tree, head]);
       await copyGateLibrary(repo, tree, deps, signal);
@@ -638,6 +638,6 @@ async function gtSnapshotInTree(repo: string, head: string, gateRoot: string, de
     const { compileErrors, editMode } = editDone.value;
     return { compileErrors, core: coreDone.value, editMode };
   } finally {
-    await rm(scratch, { recursive: true, force: true });
+    await removeTree(scratch);
   }
 }

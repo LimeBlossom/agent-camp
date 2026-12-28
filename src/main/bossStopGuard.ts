@@ -224,7 +224,7 @@ function blocks(entry: TranscriptEntry, kind: string): TranscriptBlock[] {
   return content.filter((b) => b && typeof b === 'object' && b.type === kind);
 }
 
-function unwrapJsonString(value: unknown): unknown {
+export function unwrapJsonString(value: unknown): unknown {
   if (typeof value !== 'string') return value;
   const trimmed = value.trim();
   if (!trimmed || (trimmed[0] !== '"' && trimmed[0] !== '{' && trimmed[0] !== '[')) return value;

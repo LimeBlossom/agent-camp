@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { chmod, readdir, rm, rmdir } from 'node:fs/promises';
+import { existsSync, readFileSync } from 'node:fs';
+import { chmod, readdir, rmdir } from 'node:fs/promises';
 import { campTempDirAsync } from './campTempDir';
+import { removeTree } from './removeTree';
 import { tmpdir } from 'node:os';
 import { join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -16,6 +17,7 @@ import { linkWorktreeDeps } from './worktreeDeps';
 import { removeWorktreeGuarded } from './worktreeGuard';
 import type { GateResolution } from './gateResolution';
 import type { TargetHeld } from './targetUpstream';
+import type { ProjectSuite } from './projects';
 
 export interface CampSuitePlan {
   repo: string;
@@ -47,7 +49,7 @@ export type CampSuiteResult = { ok: true; line: string; reds?: SuiteRedFile[] } 
 /** A declined red test with the assertion message node reported, for the gate log (never mailed). */
 export interface SuiteRedMessage { label: string; message: string }
 export const SUITE_RED_MESSAGE_MAX = 600;
-/** What the reporter keeps for comparing a failure with the target's: a static test lists every offender after its
+/** What both gates keep for comparing a failure with the target's: a static test lists every offender after its
  *  first line, and a cut list reads as a smaller one. */
 export const SUITE_RED_COMPARE_MAX = 20_000;
 /** `conflict` marks a failed rebase that stopped with unmerged paths (a real conflict), as opposed to one that could not run at all. */
@@ -63,6 +65,7 @@ const exec = promisify(execFile);
 export const SUITE_TEST_TIMEOUT_MS = 120_000;
 const SUITE_COMMAND = `node --test --test-timeout=${SUITE_TEST_TIMEOUT_MS} test/*.test.cjs`;
 const TEST_CONCURRENCY = 16;
+const TYPE_ERRORS_NAMED = 20;
 const SUITE_GLOB = 'test/*.test.cjs';
 // Use Node's test events so a log line printed by a test cannot be mistaken for a verdict.
 export const REPORTER = `data:text/javascript,${encodeURIComponent(`
@@ -97,6 +100,8 @@ export interface SuiteRun {
   leaks?: SuiteLeak[];
   /** Requested test files this commit does not have. */
   absent?: string[];
+  /** The type check's error lines; set, the tests were not run. */
+  typeErrors?: string[];
 }
 
 /** Test files that must pass on every merge: a red base never excuses them, because the Boss's MCP server
@@ -145,11 +150,11 @@ export function parseRun(cwd: string, stdout: string, status: number): SuiteRun 
 }
 
 /** The `node --test` arguments of a gate run. A test or whole file over the timeout fails red (testTimeoutFailure) naming itself. */
-export function suiteTestArgs(files: readonly string[] = [SUITE_GLOB], timeoutMs = SUITE_TEST_TIMEOUT_MS): string[] {
-  return ['--test', `--test-concurrency=${TEST_CONCURRENCY}`, `--test-timeout=${timeoutMs}`, `--test-reporter=${REPORTER}`, ...files];
+export function suiteTestArgs(files: readonly string[] = [SUITE_GLOB], timeoutMs = SUITE_TEST_TIMEOUT_MS, concurrency = TEST_CONCURRENCY): string[] {
+  return ['--test', `--test-concurrency=${concurrency}`, `--test-timeout=${timeoutMs}`, `--test-reporter=${REPORTER}`, ...files];
 }
 
-async function runSuite(node: string, cwd: string, suiteTmp: SuiteTmp, signal?: AbortSignal, files: readonly string[] = [SUITE_GLOB]): Promise<SuiteRun> {
+function gateEnv(suiteTmp: SuiteTmp): NodeJS.ProcessEnv {
   const env = cleanGitEnv();
   delete env.NODE_TEST_CONTEXT;
   delete env.NODE_OPTIONS;
@@ -157,7 +162,37 @@ async function runSuite(node: string, cwd: string, suiteTmp: SuiteTmp, signal?: 
   Object.assign(env, suiteTmp.env);
   // This run is the lock's holder: a suite one of its tests starts must not wait on it.
   env.CAMP_SUITE_LOCK = SUITE_LOCK_OFF;
-  const args = [...suiteTmp.nodeArgs, ...suiteTestArgs(files)];
+  return env;
+}
+
+/** A project suite's dependencies come from its main checkout; without them the failure is the checkout's, not the branch's. */
+function requireDeps(repo: string, tree: string): void {
+  const file = join(tree, 'package.json');
+  if (!existsSync(file) || existsSync(join(repo, 'node_modules'))) return;
+  const pkg = JSON.parse(readFileSync(file, 'utf8')) as { dependencies?: object; devDependencies?: object };
+  if (Object.keys({ ...pkg.dependencies, ...pkg.devDependencies }).length) throw new Error(`${repo} has no node_modules: run npm ci there`);
+}
+
+/** The repo's own `tsc --noEmit -p <config>`: its error lines, empty when it is clean. */
+async function runTypecheck(node: string, cwd: string, suiteTmp: SuiteTmp, config: string, signal?: AbortSignal): Promise<string[]> {
+  const tsc = join('node_modules', 'typescript', 'bin', 'tsc');
+  if (!existsSync(join(cwd, tsc))) throw new Error(`${tsc} is missing: run npm ci in the project's checkout`);
+  const args = [tsc, '--noEmit', '--pretty', 'false', '-p', config];
+  try {
+    await execGateJob(inGateScope(node, args, currentGateCpuWeight()), { cwd, env: gateEnv(suiteTmp), timeoutMs: DEFAULT_TEST_TIMEOUT_SEC * 1000, signal });
+    return [];
+  } catch (error) {
+    const out = String((error as { stdout?: string }).stdout ?? '');
+    const errors = out.split('\n').filter((line) => line.includes('error TS'));
+    if (!errors.length || signal?.aborted) throw error;
+    return errors;
+  }
+}
+
+async function runSuite(node: string, cwd: string, suiteTmp: SuiteTmp, signal?: AbortSignal, files: readonly string[] = [SUITE_GLOB], suite?: ProjectSuite): Promise<SuiteRun> {
+  const env = gateEnv(suiteTmp);
+  const timeoutMs = suite?.timeoutSec ? suite.timeoutSec * 1000 : SUITE_TEST_TIMEOUT_MS;
+  const args = [...suiteTmp.nodeArgs, ...suiteTestArgs(files, timeoutMs, suite?.concurrency)];
   let stdout: string;
   let status = 0;
   let stderr: string;
@@ -252,10 +287,11 @@ async function removeScratch(scratch: string): Promise<void> {
     if ((error as NodeJS.ErrnoException).code !== 'ENOTEMPTY') throw error;
   }
   await makeWritable(scratch);
-  await rm(scratch, { recursive: true, force: true });
+  await removeTree(scratch);
 }
 
-export async function runSnapshot(node: string, repo: string, head: string, options?: CampSuiteOptions, signal?: AbortSignal, files?: readonly string[]): Promise<SuiteRun> {
+export async function runSnapshot(node: string, repo: string, head: string, options?: CampSuiteOptions, signal?: AbortSignal, files?: readonly string[], typecheck?: string): Promise<SuiteRun> {
+  const suite = options?.suite;
   const scratch = await campTempDirAsync('merge-suite');
   const tree = join(scratch, 'snapshot');
   activeSnapshots.set(repo, [...(activeSnapshots.get(repo) ?? []), head]);
@@ -272,12 +308,19 @@ export async function runSnapshot(node: string, repo: string, head: string, opti
     // A base snapshot can predate a test file the candidate added: node fails the whole run on a missing file.
     const present = files?.filter((file) => existsSync(join(tree, file)));
     const absent = files?.filter((file) => !present?.includes(file)) ?? [];
+    if (suite) requireDeps(repo, tree);
     if (present && present.length === 0) return { tests: 0, failed: 0, failures: [], absent };
     const lock = await acquireSuiteLock({ signal });
     options?.onSuiteLock?.({ held: lock.held, waitedMs: lock.waitedMs });
     const suiteTmp = openSuiteTmp(scratch, tree);
     let run: SuiteRun;
-    try { run = await runSuite(node, tree, suiteTmp, signal, present); } finally {
+    try {
+      const typeErrors = typecheck ? await runTypecheck(node, tree, suiteTmp, typecheck, signal) : [];
+      run = typeErrors.length ? { tests: 0, failed: 0, failures: [], typeErrors }
+        : await runSuite(node, tree, suiteTmp, signal, present ?? suite?.tests, suite);
+      // A glob that matches nothing must not read as green.
+      if (suite && !present && !typeErrors.length && run.tests === 0) throw new Error(`no tests ran for ${suite.tests.join(' ')}`);
+    } finally {
       lock.release();
       const finished = suiteTmp.finish();
       leaks = suiteLeaks(finished);
@@ -312,19 +355,57 @@ const STATIC_KEY_STARTS = DEFAULT_DONE_PRECHECK_STATIC_TESTS.map((file) => `[${J
 const listedEntries = (message: string): string[] =>
   errorEntries('', message.replace(/(?<![\w.@+-])(?:\/[\w.@+-]+){2,}/g, '<path>').split('\n'));
 
-/** A failure message with run-specific parts (paths, shas, numbers) masked, so the same break on two runs compares equal. */
+const maskRunSpecific = (text: string): string => text
+  .replace(/(?:\/[\w.@+-]+){2,}/g, '<path>')
+  .replace(/\b[0-9a-f]{7,40}\b/gi, '<sha>')
+  .replace(/\d+(?:\.\d+)?/g, '<n>')
+  .trim();
+
+/** The first line of a failure message with run-specific parts (paths, shas, numbers) masked, so the same break on two runs compares equal. */
 export function failureSignature(message: string | undefined): string | undefined {
-  if (message === undefined) return undefined;
-  return message.split('\n')[0]
-    .replace(/(?:\/[\w.@+-]+){2,}/g, '<path>')
-    .replace(/\b[0-9a-f]{7,40}\b/gi, '<sha>')
-    .replace(/\d+(?:\.\d+)?/g, '<n>')
-    .trim();
+  return message === undefined ? undefined : maskRunSpecific(message.split('\n')[0]);
+}
+
+/** A repo-relative file path: at least one folder and an extension. Absolute and ../ paths differ per run, so they are never items. */
+const OFFENDING_ITEM = /(?<![\w.@+/\\~:-])(?!\.\.\/)(?:[\w.@+-]+\/)+[\w.@+-]*\.[A-Za-z]\w*(?![\w@+/-])/g;
+/** What may stand between two items of one list. Anything else (words, arrows, line numbers) is not a plain list. */
+const ITEM_SEPARATOR = /^[\s,;|'"`*•+-]+$/;
+/** Signs that the message names only some of its items. */
+const SHORTENED_LIST = /\.{3}|…|···|\b(?:more|others?)\b/i;
+
+export interface OffendingItems { items: string[]; /** Null for one item, which has none. */ separator: string | null; /** The message around the list, unmasked. */ rest: string }
+
+/** The one list of repo files a failure message names, or null when it cannot be read with certainty: no list, two
+ *  lists, a repeated item, or a message cut short (an item past the cut would go unseen). */
+export function offendingItems(message: string): OffendingItems | null {
+  if (message.length >= SUITE_RED_COMPARE_MAX || SHORTENED_LIST.test(message.replace(OFFENDING_ITEM, ''))) return null;
+  const found = [...message.matchAll(OFFENDING_ITEM)];
+  if (found.length === 0) return null;
+  const items = found.map((m) => m[0]);
+  if (new Set(items).size !== items.length) return null;
+  const endOf = (i: number): number => found[i].index + items[i].length;
+  const separators = found.slice(1).map((m, i) => message.slice(endOf(i), m.index));
+  if (separators.some((s) => s !== separators[0] || !ITEM_SEPARATOR.test(s))) return null;
+  const rest = JSON.stringify([message.slice(0, found[0].index), message.slice(endOf(found.length - 1))]);
+  return { items, separator: separators[0] ?? null, rest };
+}
+
+/** True when the candidate's failure of a test is one the base already has. When both lists can be read, an item the
+ *  base does not name is a new break, and a shorter list is excused only if the text around it is exactly the base's:
+ *  an offender the reader does not recognise, or a count, sits in that text. Otherwise the signature decides. */
+function baseHasFailure(candidate: string, base: string): boolean {
+  const mine = offendingItems(candidate);
+  const theirs = offendingItems(base);
+  if (mine && theirs) {
+    if (mine.items.some((item) => !theirs.items.includes(item))) return false;
+    if (mine.items.length < theirs.items.length) return mine.rest === theirs.rest && (mine.separator === null || mine.separator === theirs.separator);
+  }
+  return failureSignature(candidate) === failureSignature(base);
 }
 
 /** Candidate failures that the target does not already have. A must-pass failure is always a regression. A test red
- *  on both sides is excused only when both runs failed it with the same signature: a new break in a test that was
- *  already red is still a regression. A side with no message cannot be compared, so the test name alone decides.
+ *  on both sides is excused only when baseHasFailure says so: a new break in a test that was already red is still a
+ *  regression. A side with no message cannot be compared, so the test name alone decides.
  *  A static test keeps its first line while its list grows, so its whole message is compared, as in the done precheck. */
 export function suiteRegressions(candidate: readonly SuiteFailure[], baseline: readonly SuiteFailure[]): SuiteFailure[] {
   const existing = new Map<string, (string | undefined)[]>();
@@ -337,7 +418,7 @@ export function suiteRegressions(candidate: readonly SuiteFailure[], baseline: r
     const mine = failure.message;
     const listed = STATIC_KEY_STARTS.some((start) => failure.key.startsWith(start));
     const at = seen.findIndex((theirs) => theirs === undefined || mine === undefined
-      || (listed ? unmatchedEntries(listedEntries(mine), listedEntries(theirs)).length === 0 : failureSignature(theirs) === failureSignature(mine)));
+      || (listed ? unmatchedEntries(listedEntries(mine), listedEntries(theirs)).length === 0 : baseHasFailure(mine, theirs)));
     if (at < 0) return true;
     seen.splice(at, 1);
     return false;
@@ -362,6 +443,8 @@ export interface CampSuiteOptions {
   onRun?: (info: { candidate: string; fileTimes: readonly FileTime[] }) => void;
   /** Aborts the run in flight (the gate job timed out). */
   signal?: AbortSignal;
+  /** A project's own tests and type check, in place of Camp's (projects.json `suite`). */
+  suite?: ProjectSuite;
   /** Runs only these test files instead of the whole suite (a narrowed batch bisect). */
   files?: readonly string[];
   /** Reruns only the named test files on one snapshot. Absent while runSnapshot is faked, so such tests see no rerun. */
@@ -449,7 +532,9 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
   try {
     const node = await suiteNodeAsync();
     const snapshot = options?.runSnapshot ?? ((repo: string, head: string, signal?: AbortSignal, files?: readonly string[]) => runSnapshot(node, repo, head, options, signal, files));
-    const command = options?.files ? `node --test ${options.files.join(' ')}` : SUITE_COMMAND;
+    const suite = options?.suite;
+    const command = options?.files ? `node --test ${options.files.join(' ')}`
+      : suite ? `${suite.typecheck ? `tsc --noEmit -p ${suite.typecheck} clean; ` : ''}node --test ${suite.tests.join(' ')}` : SUITE_COMMAND;
     const rerunFiles = options?.rerunFiles ?? (options?.runSnapshot ? undefined : (repo: string, head: string, files: string[]) => runSnapshot(node, repo, head, options, options?.signal, files));
     const onBase = async (redFiles: readonly string[]): Promise<SuiteRun> => {
       if (options?.signal?.aborted) throw new Error('the suite run was aborted');
@@ -467,7 +552,14 @@ export async function runCampMergeSuite(plan: CampSuitePlan, options?: CampSuite
       }
     };
     // One suite at a time: candidate, then the rerun of its red files, then the base, each only if the one before left failures.
-    const candidate = await snapshot(plan.repo, revision, options?.signal, options?.files);
+    // Only the candidate is type checked: a red target must not stop the branch that fixes it.
+    const candidate = suite?.typecheck && !options?.runSnapshot
+      ? await runSnapshot(node, plan.repo, revision, options, options?.signal, options?.files, suite.typecheck)
+      : await snapshot(plan.repo, revision, options?.signal, options?.files);
+    if (candidate.typeErrors?.length) {
+      const failing = [`typecheck: ${candidate.typeErrors[0]}`];
+      return { ok: false, reason: `Type check (${suite?.typecheck}) failed on ${revision.slice(0, 8)}:\n${candidate.typeErrors.slice(0, TYPE_ERRORS_NAMED).join('\n')}`, failing };
+    }
     options?.onRun?.({ candidate: plan.candidate, fileTimes: candidate.fileTimes ?? [] });
     const fileOf = (failure: SuiteFailure): string => failureFileAndTest(failure).file;
     reds = [...new Set(candidate.failures.map(fileOf))].map((file) => ({ file, timeout: candidate.failures.some((failure) => failure.timeout && fileOf(failure) === file), rerun: 'not-run' as const }));

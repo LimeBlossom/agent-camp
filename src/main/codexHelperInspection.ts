@@ -2,9 +2,10 @@
 import { spawn, spawnSync } from 'node:child_process';
 import {
   closeSync, constants, fstatSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  opendirSync, readSync, realpathSync, rmSync, statSync, writeFileSync
+  opendirSync, readSync, realpathSync, statSync, writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { removeTreeSync } from './removeTree';
 import { inBackgroundPriority } from './agentScope';
 import { DEFAULT_EFFORT, type EffortLevel } from '../shared/effort';
 import { isAbsolute, join } from 'node:path';
@@ -149,7 +150,7 @@ export async function runCodexInspection(
       return await runInspectionTurn({ command, args, cwd, env, model, task, root });
     } finally { closeSync(root); }
   } finally {
-    rmSync(cwd, { recursive: true, force: true });
+    removeTreeSync(cwd);
   }
 }
 

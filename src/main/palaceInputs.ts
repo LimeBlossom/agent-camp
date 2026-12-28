@@ -9,6 +9,7 @@
  */
 import { copyFileSync, mkdirSync, readdirSync, rmSync, rmdirSync, statSync, utimesSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import { removeTreeSync } from './removeTree';
 
 /** Top-level folders whose notes are mined at any depth. */
 const NOTE_DIRS = ['research', 'reviews'];
@@ -81,7 +82,7 @@ export function stageNoteFiles(agentDir: string, stageDir: string): void {
       const st = statSync(src);
       const old = statOrNull(dest);
       if (old && old.isFile() && old.size === st.size && Math.abs(old.mtimeMs - st.mtimeMs) < 1) continue;
-      if (old && !old.isFile()) rmSync(dest, { recursive: true, force: true });
+      if (old && !old.isFile()) removeTreeSync(dest);
       mkdirSync(dirname(dest), { recursive: true });
       copyFileSync(src, dest);
       // Seconds as a float: a Date would drop the sub-millisecond part.

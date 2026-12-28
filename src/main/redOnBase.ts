@@ -1,6 +1,7 @@
 import { execFile, type ExecFileException } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { removeTreeSync } from './removeTree';
 import { campTempDir } from './campTempDir';
 import { cleanGitEnv, suiteNode } from './suiteNode';
 import { removeWorktreeGuarded } from './worktreeGuard';
@@ -150,7 +151,7 @@ async function runDetached(worktree: string, at: string, files: string[], kind: 
     return { red: run.error !== null, output: `${run.stdout}${run.stderr}`.slice(-OUTPUT_TAIL_CHARS), ...(oldRed === undefined ? {} : { oldRed }) };
   } finally {
     await removeWorktreeGuarded(wt, { reason: 'red-on-base scratch tree', force: 1 }, (a) => git(worktree, a)).out;
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch { /* temp dir cleanup is best effort */ }
+    try { removeTreeSync(dir); } catch { /* temp dir cleanup is best effort */ }
   }
 }
 

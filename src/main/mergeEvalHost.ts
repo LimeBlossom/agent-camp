@@ -5,6 +5,7 @@ import type { HarnessFfMergeOutcome, HiveMessageLike, QueuedCampSuite, RosterEnt
 import type { CampSuiteEvidence, CampSuitePlan } from './campMergeSuite';
 import type { LandDeps, LandScope } from './mergeLandPush';
 import type { PreflightOptions, PreflightResult } from './mergePreflight';
+import type { ProjectSuite } from './projects';
 
 // Card 3045: the router's merge evaluation (handleHarnessFfMerge and the queued Camp suite's rebase) runs dozens of git
 // children. Spawned from Camp's 1 GB main process each one cost 0.1-1 s of main thread, so it all runs in one small
@@ -19,6 +20,7 @@ export interface FfMergeInput {
   tasks: readonly unknown[];
   repos: { GT?: string; HoHo?: string; Camp?: string; [kind: string]: string | undefined };
   bases?: Record<string, string>;
+  suites?: Record<string, ProjectSuite>;
   localOnlyAgents?: string[];
   roster: readonly RosterEntry[];
   closing: boolean;

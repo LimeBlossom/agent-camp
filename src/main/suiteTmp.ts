@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { removeTreeSync } from './removeTree';
 import { killProcessesOf, type SuiteOrphan } from './suiteOrphans';
 
 /** Preloaded into every test process (node --require) by the suite runners; it removes what a test made with mkdtemp. */
@@ -64,7 +65,7 @@ export function openSuiteTmp(parent: string, worktree: string, realTmp: string =
       const owned = readOwners(ledger + OWNERS_SUFFIX, dir, worktree);
       for (const f of [ledger, ledger + OWNERS_SUFFIX]) fs.rmSync(f, { force: true });
       const leaks = listing(dir).filter((n) => !TOOL_NOISE.test(n)).sort();
-      fs.rmSync(dir, { recursive: true, force: true });
+      removeTreeSync(dir);
       const left = orphans.length ? { orphans } : {};
       if (!held) return { leaks: [], realLeaks: [], ...left };
       const own = path.basename(parent);
@@ -117,7 +118,7 @@ function reapRecorded(ledger: string, dir: string): void {
   let text = '';
   try { text = fs.readFileSync(ledger, 'utf8'); } catch { return; }
   for (const line of text.split('\n')) {
-    if (line && (path.dirname(line) === dir || isShortFileRoot(line))) fs.rmSync(line, { recursive: true, force: true });
+    if (line && (path.dirname(line) === dir || isShortFileRoot(line))) removeTreeSync(line);
   }
 }
 

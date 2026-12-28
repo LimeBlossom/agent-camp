@@ -3,7 +3,7 @@
 // the added wording verbatim (Lime dictated it). Deterministic; no model turn.
 
 /** Per game repo (matched on the repo folder name): the files whose string literals reach the player. */
-export const PLAYER_TEXT_PATHS: Array<{ repo: RegExp; code: RegExp[]; data: RegExp[] }> = [
+export const PLAYER_TEXT_PATHS: Array<{ repo: RegExp; code: RegExp[]; data: RegExp[]; prose?: true }> = [
   {
     repo: /gravitytactics|wwr/i,
     code: [
@@ -12,6 +12,8 @@ export const PLAYER_TEXT_PATHS: Array<{ repo: RegExp; code: RegExp[]; data: RegE
     ],
     data: [/Localization\//i, /Resources\/.*\.(json|csv|txt)$/i, /Store\//i, /Trailer\//i]
   },
+  // LitRPGEngine (TypeScript and JSON): `prose` counts only quoted strings of two or more words, so ids and keys do not.
+  { repo: /litrpgengine/i, code: [/^src\/.*\.ts$/, /^ui\/.*\.js$/, /^content\/.*\.ts$/], data: [/^content\/.*\.json$/], prose: true },
   // ChillSeekersDemake (Rust): only literals in a text-drawing call count (RS_TEXT_CALL), so keys and paths do not.
   { repo: /chillseekers/i, code: [/Dialogue.*\.cs$/, /Tooltip.*\.cs$/, /\.rs$/], data: [/Localization\//i, /Resources\/(Dialogue|Text|Localization)[^/]*\/.*\.(json|csv|txt)$/i] }
 ];
@@ -23,6 +25,15 @@ const RS_TEXT_CALL = /\b(draw_text(?:_ex)?|draw_centered_text|centered_text|text
 const RS_COMMENT = /^\s*(\/\/|\/\*|\*)/;
 const STRING_LITERAL = /"((?:[^"\\]|\\.){3,})"/g;
 const WORDY = /[A-Za-z]{3}/;
+const PROSE_LITERAL = /'((?:[^'\\]|\\.){3,})'|"((?:[^"\\]|\\.){3,})"|`((?:[^`\\]|\\.){3,})`/g;
+const TWO_WORDS = /[A-Za-z]{2}[,.;:!?]?\s+[A-Za-z]/;
+/** A comment, or an error for a programmer. */
+const NOT_SHOWN = /^\s*(\/\/|\/\*|\*)|\bnew Error\(/;
+
+function proseIn(line: string): string[] {
+  if (NOT_SHOWN.test(line)) return [];
+  return [...line.matchAll(PROSE_LITERAL)].map((m) => m[1] ?? m[2] ?? m[3]).filter((s) => TWO_WORDS.test(s));
+}
 /** A real line: starts the line (bullet or quote marks allowed), and neither the work nor the detail is an
  *  unfilled <placeholder>, so a card quoting the template "Inspired by: <work>, <detail>" does not satisfy it. */
 const INSPIRED_BY = /^[\s>*_`-]*Inspired by:\s*(?!<)[^\n,<]*\S[^\n,<]*,\s*(?!<)[^\s<]/im;
@@ -53,6 +64,7 @@ export function addedPlayerText(repo: string, diff: string): string[] {
     if (!isData && !isCode) continue;
     const logicOnly = isCode && /Logic\.cs$/.test(file);
     for (const line of lines) {
+      if (entry.prose) { found.push(...proseIn(line)); continue; }
       if (isData) { if (WORDY.test(line)) found.push(line.trim()); continue; }
       if (logicOnly && !LOGIC_TEXT_LINE.test(line)) continue;
       if (/\.rs$/.test(file) && (RS_COMMENT.test(line) || !RS_TEXT_CALL.test(line))) continue;

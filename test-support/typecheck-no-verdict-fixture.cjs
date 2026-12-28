@@ -63,7 +63,7 @@ async function floor(t, mode, card = {}) {
   git(wt, 'commit', '-qm', 'work');
   const head = git(wt, 'rev-parse', 'HEAD');
 
-  const hive = new HiveManager(() => home);
+  let hive = new HiveManager(() => home);
   await hive.ensureAgent({ id: 'god-1', name: 'Boss', provider: 'claude', cwd: home, isGod: true });
   await hive.ensureAgent({ id: 'w1', name: 'Worker', provider: 'claude', cwd: home });
   hive.writeTasks([{
@@ -87,7 +87,13 @@ async function floor(t, mode, card = {}) {
     return git(wt, 'rev-parse', 'HEAD');
   };
   const workerMail = () => hive.inbox('w1').map((m) => m.subject);
-  return { hive, home, wt, head, setMode, send, rows, runs, outboxEmpty, bossMail, patchCard, commitMore, workerMail };
+  const f = { hive, home, wt, head, setMode, send, rows, runs, outboxEmpty, bossMail, patchCard, commitMore, workerMail };
+  // The only way to restart: a manager's queued log rows are invisible to any other until they reach disk.
+  f.restart = async () => {
+    await hive.flushWrites();
+    f.hive = hive = new HiveManager(() => home);
+  };
+  return f;
 }
 
 const heldOn = (hive) => { hive.loadPieceHeldDones(); return hive.pieceHeldDones.get(CARD); };
@@ -107,5 +113,5 @@ function assertHeldWithNoBlame(f) {
 
 module.exports = {
   CARD, NO_VERDICT, SHORT_TIMEOUT_MS, DEFAULT_TRIES, git, put, floor, heldOn, endWait, routeUntil, assertHeldWithNoBlame,
-  HiveManager, setTimingsConfigReader, loadTs, rmTree
+  setTimingsConfigReader, loadTs, rmTree
 };

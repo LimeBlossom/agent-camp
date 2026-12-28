@@ -1,8 +1,10 @@
+import { spawnSync } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmdirSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { lstat, readlink, realpath, symlink, unlink } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { cleanGitEnv } from './suiteNode';
 
 export type DepLink =
   | { ok: true; skipped: boolean }
@@ -11,6 +13,17 @@ export type DepLink =
 export type DepUnlink =
   | { ok: true; removed: boolean }
   | { ok: false; error: string };
+
+/** A `node_modules/` ignore rule matches folders only, so git would report the link as an untracked file and every
+ *  clean-tree check would fail: exclude it in the repo's own info/exclude. */
+function hideDepsLink(worktreeDir: string): void {
+  const git = (...args: string[]) => spawnSync('git', ['-C', worktreeDir, ...args], { encoding: 'utf8', env: cleanGitEnv() });
+  if (git('check-ignore', '-q', 'node_modules').status !== 1) return; // already ignored, or not a repo
+  const exclude = git('rev-parse', '--path-format=absolute', '--git-path', 'info/exclude').stdout.trim();
+  if (!exclude) return;
+  mkdirSync(dirname(exclude), { recursive: true });
+  appendFileSync(exclude, '\n/node_modules\n');
+}
 
 /** Link the base checkout's dependencies into an isolated worktree. */
 export async function linkWorktreeDeps(baseDir: string, worktreeDir: string): Promise<DepLink> {
@@ -27,6 +40,7 @@ export async function linkWorktreeDeps(baseDir: string, worktreeDir: string): Pr
 
   try {
     await symlink(baseNodeModules, worktreeNodeModules, process.platform === 'win32' ? 'junction' : null);
+    hideDepsLink(worktreeDir);
     return { ok: true, skipped: false };
   } catch (error) {
     return { ok: false, error: String(error) };
@@ -69,6 +83,7 @@ export function linkWorktreeDepsSync(baseDir: string, worktreeDir: string): { ok
   if (!existsSync(baseNodeModules) || existsLink(worktreeNodeModules)) return { ok: true, linked: false };
   try {
     symlinkSync(baseNodeModules, worktreeNodeModules, process.platform === 'win32' ? 'junction' : null);
+    hideDepsLink(worktreeDir);
     return { ok: true, linked: true };
   } catch (error) {
     return { ok: false, error: String(error) };

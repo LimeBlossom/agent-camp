@@ -52,10 +52,13 @@ function pngOf(width, height, luma, { level = 9 } = {}) {
   return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk('IHDR', header), chunk('IDAT', zlib.deflateSync(rows, { level })), chunk('IEND', Buffer.alloc(0))]);
 }
 
+/** A one-level grain on every pixel: a real picture is never an exact block upscale, which Lime's readability check refuses. */
+const grain = (v, x, y) => Math.min(255, v + ((x * 7 + y * 13) % 3));
+
 /** A real PNG of 8 x 8 flat blocks picked by `seed`; `size` resizes the same picture, `level` re-encodes it. */
 function png(seed, { size = 128, level = 9 } = {}) {
   const hash = require('node:crypto').createHash('sha512').update(seed).digest();
-  return pngOf(size, size, (x, y) => hash[Math.floor(y * 8 / size) * 8 + Math.floor(x * 8 / size)], { level });
+  return pngOf(size, size, (x, y) => grain(hash[Math.floor(y * 8 / size) * 8 + Math.floor(x * 8 / size)], x, y), { level });
 }
 
 /** A review sheet: a dark title bar over the top eighth, the picture as 8 x 8 flat blocks over the whole frame. Each
@@ -66,12 +69,12 @@ function sheetLuma(seed) {
 }
 const sheet = (seed, width = 512, height = 512) => {
   const luma = sheetLuma(seed);
-  return pngOf(width, height, (x, y) => luma(x / width, y / height));
+  return pngOf(width, height, (x, y) => grain(luma(x / width, y / height), x, y));
 };
 /** The centre half of the same sheet at its own size: an object-only crop, which changes the framing. */
 const sheetCrop = (seed) => {
   const luma = sheetLuma(seed);
-  return pngOf(256, 256, (x, y) => luma(0.25 + x / 512, 0.25 + y / 512));
+  return pngOf(256, 256, (x, y) => grain(luma(0.25 + x / 512, 0.25 + y / 512), x, y));
 };
 
 function floor(t, answers) {
@@ -129,10 +132,54 @@ function floor(t, answers) {
     return JSON.parse(fs.readFileSync(path.join(hiveDir, 'agents', 'snivy', 'outbox', '.receipts', receiptId + '.json'), 'utf8'));
   };
   const object = (extra = {}) => ({ depicts: 'crowbar|pry bar', blindImagePath: small, referenceImagePath: photo, comparison: 'One bent bar with a flat claw, like the photo.', ...extra });
-  return { hive, repo, head, commit, card, calls, send, object, image, still, small, photo };
+  return { hive, ledger, repo, head, commit, card, calls, send, object, image, still, small, photo };
 }
 
 const hold = (f, head = f.head) => hasValidVisualPass(f.card(), head);
+
+/** A verdict queued in Snivy's outbox as the tool leaves it, and where the router moves it. */
+function queueVerdict(f) {
+  const outbox = path.join(path.dirname(f.ledger), 'agents', 'snivy', 'outbox');
+  const file = '1-visual-verdict.json';
+  fs.writeFileSync(path.join(outbox, file), JSON.stringify({ to: 'boss', act: 'visual-verdict', subject: 'visual-verdict', receiptId: 'q1',
+    body: { id: 'c582', verdict: 'PASS', head: f.head, imagePath: f.still, question: 'icon at 1080p', ...f.object() } }));
+  return { claimed: path.join(outbox, '.claimed', file), sent: path.join(outbox, '.sent', file) };
+}
+
+/** Each naming the router starts, so a test can wait for its verdict to be recorded. */
+function namings(hive) {
+  const started = [];
+  const apply = hive.applyVisualVerdictMessage;
+  hive.applyVisualVerdictMessage = function (...args) {
+    const running = apply.apply(this, args);
+    started.push(running);
+    return running;
+  };
+  return started;
+}
+
+test('a queued verdict stays claimed while the naming runs, and a Camp that dies then records it at the next start', async (t) => {
+  const f = floor(t, []);
+  f.hive.blindRun = () => new Promise(() => {});
+  const q = queueVerdict(f);
+  f.hive.routeOnce();
+  f.hive.routeOnce();
+  assert.equal(fs.existsSync(q.claimed), true, 'archived before the verdict was saved');
+  assert.equal(fs.existsSync(q.sent), false);
+  assert.equal(f.card().visualVerdict, undefined);
+
+  const next = new HiveManager(() => path.dirname(path.dirname(f.ledger)));
+  next.blindRun = async () => ({ code: 0, stdout: JSON.stringify({ type: 'result', subtype: 'success', result: 'a crowbar' }) });
+  const started = namings(next);
+  next.routeOnce();
+  assert.equal(started.length, 1);
+  await started[0];
+  await next.flushWrites();
+
+  assert.equal(f.card().visualVerdict.verdict, 'PASS');
+  assert.equal(fs.existsSync(q.claimed), false);
+  assert.equal(fs.existsSync(q.sent), true);
+});
 
 test('a PASS that does not say what the art depicts is refused', async (t) => {
   const f = floor(t, []);

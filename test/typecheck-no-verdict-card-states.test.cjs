@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const {
-  CARD, NO_VERDICT, floor, heldOn, endWait, routeUntil, assertHeldWithNoBlame, HiveManager, loadTs
+  CARD, NO_VERDICT, floor, heldOn, endWait, routeUntil, assertHeldWithNoBlame, loadTs
 } = require('../test-support/typecheck-no-verdict-fixture.cjs');
 
 /** Both recorded waits, run out or not: the two halves of every "no further run" assertion. */
@@ -83,9 +83,17 @@ test('NEW: a tokens hold turns into a typecheckRun hold, with its own tries, whe
   f.setMode('kill');
   f.patchCard({ tokens: TOKENS });
   // A restart drops the pass the first run cached, so the replayed done runs the check again.
-  const restarted = new HiveManager(() => f.home);
-  await routeUntil(restarted, () => heldOn(restarted)?.piece === 'typecheckRun');
-  assert.equal(heldOn(restarted).typecheckRuns.length, 1);
+  await f.restart();
+  await routeUntil(f.hive, () => heldOn(f.hive)?.piece === 'typecheckRun');
+  assert.equal(heldOn(f.hive).typecheckRuns.length, 1);
+  assert.equal(f.rows(NO_VERDICT).length, 1);
+});
+
+test('a row the restarted manager has queued is read by f.rows', async (t) => {
+  const f = await floor(t, 'pass');
+  await f.restart();
+  f.hive.appendLog({ kind: NO_VERDICT, id: CARD });
+  // Read before any disk write can land: only the manager that queued the row holds it.
   assert.equal(f.rows(NO_VERDICT).length, 1);
 });
 

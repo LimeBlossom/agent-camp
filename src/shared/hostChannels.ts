@@ -92,6 +92,7 @@ export const HOST_CHANNELS: readonly string[] = [
   'hive:resultReopen',
   'hive:opportunities',
   'hive:saveOpportunity',
+  'hive:startOpportunityTask',
   'hive:projects',
   'hive:addBacklogItem',
   'hive:addTask',

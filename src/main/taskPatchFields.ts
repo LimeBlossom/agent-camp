@@ -165,6 +165,7 @@ export function badField(b: Raw, allowBlocked = false): string | null {
   if (b.kindReason !== undefined && typeof b.kindReason !== 'string') return 'kindReason must be text';
   if (b.merge !== undefined && typeof b.merge !== 'boolean') return 'merge must be a boolean';
   if (b.approvalRequired !== undefined && typeof b.approvalRequired !== 'boolean') return 'approvalRequired must be a boolean';
+  if (b.blind !== undefined && typeof b.blind !== 'boolean') return 'blind must be true or false';
   if (b.tests !== undefined && typeof b.tests !== 'boolean') return 'tests must be true or false';
   if (b.lane !== undefined && laneError(b.lane)) return laneError(b.lane) as string;
   if (b.testsReady !== undefined) {

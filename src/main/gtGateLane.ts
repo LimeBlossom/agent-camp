@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
-import { readdir, rm, stat } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { removeTree } from './removeTree';
 import type { SuiteRun } from './campMergeSuite';
 import { ownerAlive, parseCampTempName } from './campTempDir';
 import { errorText } from './gtLaneOutput';
@@ -96,7 +97,7 @@ export async function sweepRunFolders(gateRoot: string): Promise<void> {
       const named = parseCampTempName(name);
       const orphan = named ? named.kind === RUN_FOLDER_KIND && !ownerAlive(named.owner)
         : name.startsWith('run-') && Date.now() - (await stat(dir)).mtimeMs > UNOWNED_RUN_MAX_AGE_MS;
-      if (orphan) await rm(dir, { recursive: true, force: true });
+      if (orphan) await removeTree(dir);
     } catch { /* the next gate tries again */ }
   }
 }

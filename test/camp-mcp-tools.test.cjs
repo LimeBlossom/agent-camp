@@ -952,7 +952,7 @@ test('an ask embedding a video from research/ is copied into card-attachments/<c
     const png = path.join(hiveRoot, 'research', 'c1', 'still.png');
     fs.writeFileSync(mp4, 'mp4-bytes');
     fs.writeFileSync(png, 'png-bytes');
-    const res = run({ questionMd: `**Keep it?**\n\n![still](${png})\n\n\`${mp4}\`` });
+    const res = run({ questionMd: `**Keep the teal lamp?**\n\n![still](${png})\n\n\`${mp4}\`` });
     assert.equal(res.ok, true, res.error);
     const dest = path.join(hiveRoot, 'card-attachments', 'c1');
     assert.equal(fs.readFileSync(path.join(dest, 'clip.mp4'), 'utf8'), 'mp4-bytes');
@@ -969,7 +969,7 @@ test('media already under card-attachments/ or the agent shots folder is left al
     const att = path.join(hiveRoot, 'card-attachments', 'c1');
     fs.mkdirSync(att, { recursive: true });
     fs.writeFileSync(path.join(att, 'a.png'), 'x');
-    const res = run({ questionMd: `**Keep it?**\n\n![a](${path.join(att, 'a.png')})` });
+    const res = run({ questionMd: `**Keep the teal lamp?**\n\n![a](${path.join(att, 'a.png')})` });
     assert.equal(res.ok, true, res.error);
     assert.ok(res.formattedQuestion.includes(path.join(att, 'a.png')));
     assert.deepEqual(fs.readdirSync(att), ['a.png']);
@@ -979,7 +979,7 @@ test('media already under card-attachments/ or the agent shots folder is left al
 test('an ask whose embedded media file does not exist is refused, naming card-attachments/', () => {
   const { dir, hiveRoot, run } = mediaAsk();
   try {
-    const res = run({ questionMd: `**Keep it?**\n\n\`${path.join(hiveRoot, 'research', 'c1', 'gone.mp4')}\`` });
+    const res = run({ questionMd: `**Keep the teal lamp?**\n\n\`${path.join(hiveRoot, 'research', 'c1', 'gone.mp4')}\`` });
     assert.equal(res.ok, false);
     assert.match(res.error, /card-attachments/);
     assert.match(res.error, /gone\.mp4/);
@@ -990,7 +990,7 @@ test('a relative media path resolves under the hive root and is copied', () => {
   const { dir, hiveRoot, run } = mediaAsk();
   try {
     fs.writeFileSync(path.join(hiveRoot, 'research', 'c1', 'rel.mp4'), 'r');
-    const res = run({ questionMd: '**Keep it?**\n\n`research/c1/rel.mp4`' });
+    const res = run({ questionMd: '**Keep the teal lamp?**\n\n`research/c1/rel.mp4`' });
     assert.equal(res.ok, true, res.error);
     assert.ok(fs.existsSync(path.join(hiveRoot, 'card-attachments', 'c1', 'rel.mp4')));
     assert.ok(res.formattedQuestion.includes(path.join(hiveRoot, 'card-attachments', 'c1', 'rel.mp4')));

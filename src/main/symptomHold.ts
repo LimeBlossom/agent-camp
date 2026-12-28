@@ -215,6 +215,16 @@ export function heldReadSince(hive: HiveManager, held: PieceHeldDone, card: Hive
   return held.readSince;
 }
 
+/** Why a done on this card would be held for its symptom check right now, or undefined. Call it outside a router step's
+ *  git scope: the head is then read in place, so the answer is never pending. */
+export function symptomHoldReason(hive: HiveManager, card: HiveTask): string | undefined {
+  if (!isFixCard(card as unknown as Raw)) return undefined;
+  const bad = symptomCheckError(card.symptomCheck);
+  if (bad) return bad;
+  const v = verifyAtHead(hive, card);
+  return v.ok ? undefined : v.reason;
+}
+
 /** Checkpoint A: a worker's done on a fix card with no symptom check valid at the branch head is held. True when held. */
 export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessage, partial: Partial<HiveMessage>, writtenAtMs: number, full: string, archived: string): boolean {
   const sender = msg.from;
@@ -230,6 +240,8 @@ export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessag
   const done = { from: sender, full, archived };
   if (sweptVerified.get(this)?.delete(full)) return false;
   const replayed = this.pieceReplayedFiles.delete(full);
+  // The gate gave this done back after its own rebase moved the branch: a head read from before that is the old head.
+  const readSince = Math.max(writtenAtMs, this.suiteHeldReleases.get(full) ?? 0);
   const receiptId = (partial as { receiptId?: unknown }).receiptId;
   const refuse = (reason: string, { mailKey, pending, head }: { mailKey?: string; pending?: string; head?: string } = {}): PieceHeldDone => {
     this.appendLog({ kind: 'done-held-symptom-check', from: sender, id, reason });
@@ -237,7 +249,7 @@ export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessag
     this.writeEditReceipt(sender, receiptId, 'send', null, pending ? { ok: false, held: true, reason: pending } : { ok: false, reason: heldAnswer(reason) });
     const held = hold(this, card, done, {
       reason, readFor: checkKey(card),
-      ...(pending ? { readPending: true, readSince: writtenAtMs, ...(isAwaitedReceiptId(receiptId) ? { receiptId } : {}) } : head ? { known: knownFor(card, head, reason) } : {})
+      ...(pending ? { readPending: true, readSince, ...(isAwaitedReceiptId(receiptId) ? { receiptId } : {}) } : head ? { known: knownFor(card, head, reason) } : {})
     });
     if (mailKey && !replayed) tellWorker(this, id, held, mailKey, reason);
     this.store.rename(full, archived);
@@ -248,7 +260,7 @@ export function refuseDoneWithoutSymptomCheck(this: HiveManager, msg: HiveMessag
   if (bad) { refuse(workerReason(id, bad, card.symptomCheck === undefined), { mailKey: bad }); return true; }
   let verdict: Verdict | undefined;
   // A head read still in flight holds the done with no verdict and no mail; the replay sweep reads it.
-  if (this.gitPends(writtenAtMs, () => { verdict = verifyAtHead(this, card); })) {
+  if (this.gitPends(readSince, () => { verdict = verifyAtHead(this, card); })) {
     this.loadPieceHeldDones();
     const known = stillKnown(this, card, this.pieceHeldDones.get(id)?.known);
     refuse(known ?? `card ${id}: the branch head read is pending`, { pending: pendingAnswer(id, known) });

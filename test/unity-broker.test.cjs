@@ -175,7 +175,70 @@ test('timeout defaults to 600 and is clamped to 1..3600', () => {
   assert.equal(clampTimeoutSec(99999), 3600);
 });
 
-test('a running Unity on the project, or a lock file while Unity runs, makes the project busy', (t) => {
+/** A /proc whose process `pid` has open files that cannot be read (its fd entry is not a listable folder). */
+function procWithUnreadableFds(t, pid) {
+  const proc = tmp('md-unity-proc-nofd-');
+  t.after(() => fs.rmSync(proc, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(proc, String(pid)));
+  fs.writeFileSync(path.join(proc, String(pid), 'fd'), '');
+  return proc;
+}
+
+function projectWithLock(t) {
+  const proj = tmp('md-unity-lock-');
+  t.after(() => fs.rmSync(proj, { recursive: true, force: true }));
+  const lock = path.join(proj, 'Temp', 'UnityLockfile');
+  fs.mkdirSync(path.dirname(lock));
+  fs.writeFileSync(lock, '');
+  return { proj, lock };
+}
+
+test('a leftover lock beside a Unity that cannot be identified and does not hold it is not busy, and is cleared', { skip: process.platform !== 'linux' }, (t) => {
+  const { proj, lock } = projectWithLock(t);
+  const unidentified = [{ pid: process.pid }]; // alive, its open files readable, the lock not among them
+  assert.equal(projectBusyReason(proj, unidentified), null);
+  assert.equal(clearStaleUnityLock(proj, unidentified), true);
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('a lock a live process has open stays and refuses, whatever project the process names', { skip: process.platform !== 'linux' }, (t) => {
+  const { proj, lock } = projectWithLock(t);
+  const fd = fs.openSync(lock, 'r+');
+  try {
+    for (const procs of [[{ pid: process.pid }], [{ pid: process.pid, projectPath: '/other' }]]) {
+      assert.match(projectBusyReason(proj, procs) ?? '', new RegExp(`pid ${process.pid}\\) holds .*UnityLockfile`));
+      assert.equal(clearStaleUnityLock(proj, procs), false);
+      assert.equal(fs.existsSync(lock), true);
+    }
+  } finally { fs.closeSync(fd); }
+  assert.equal(projectBusyReason(proj, [{ pid: process.pid }]), null, 'released: only a leftover file now');
+});
+
+test('an editor with no absolute -projectPath is identified by its working directory', (t) => {
+  const proc = tmp('md-unity-proc-cwd-');
+  const home = tmp('md-unity-cwd-');
+  t.after(() => { for (const d of [proc, home]) fs.rmSync(d, { recursive: true, force: true }); });
+  const game = unityProject(path.join(home, 'Game'));
+  const fake = (pid, cwd, argv) => {
+    fs.mkdirSync(path.join(proc, String(pid)));
+    fs.writeFileSync(path.join(proc, String(pid), 'comm'), 'Unity\n');
+    fs.writeFileSync(path.join(proc, String(pid), 'cmdline'), argv.join('\0') + '\0');
+    if (cwd) fs.symlinkSync(cwd, path.join(proc, String(pid), 'cwd'));
+  };
+  fake(50, game, ['/opt/Unity']);
+  fake(51, game, ['/opt/Unity', '-projectPath', './Game']);
+  fake(52, home, ['/opt/Unity', '-projectPath', './Game']);
+  fake(53, home, ['/opt/Unity']);
+  fake(54, null, ['/opt/Unity']);
+  const seen = new Map(listUnityProcesses(proc).map((p) => [p.pid, p.projectPath]));
+  assert.equal(seen.get(50), game, 'no -projectPath: the project it runs in');
+  assert.equal(seen.get(51), game, 'a relative path, after Unity moved into the project');
+  assert.equal(seen.get(52), game, 'a relative path, before it moved');
+  assert.equal(seen.has(53) && seen.get(53) === undefined, true, 'a folder that is not a project names none');
+  assert.equal(seen.has(54) && seen.get(54) === undefined, true, 'an unreadable working directory names none');
+});
+
+test('a running Unity on the project makes it busy; a lock file does only while its holder is live or cannot be ruled out', (t) => {
   const proc = tmp('md-unity-proc-');
   const proj = tmp('md-unity-proj-');
   t.after(() => { fs.rmSync(proc, { recursive: true, force: true }); fs.rmSync(proj, { recursive: true, force: true }); });
@@ -195,7 +258,7 @@ test('a running Unity on the project, or a lock file while Unity runs, makes the
   fs.writeFileSync(path.join(proj, 'Temp', 'UnityLockfile'), '');
   const other = [{ pid: 12, projectPath: '/other' }];
   assert.equal(projectBusyReason(proj, other), null, 'a stale lock beside an unrelated, identified Unity is not busy');
-  assert.match(projectBusyReason(proj, [{ pid: 14 }]), /UnityLockfile exists/, 'an unidentified Unity might hold it');
+  assert.match(projectBusyReason(proj, [{ pid: 14 }], procWithUnreadableFds(t, 14)), /UnityLockfile exists.*pid 14/, 'an unidentified Unity whose open files cannot be read might hold it');
   assert.equal(projectBusyReason(proj, []), null, 'a stale lock with no Unity alive is not busy');
   assert.match(projectBusyReason(proj, procs), /pid 10.*UnityLockfile|UnityLockfile.*pid 10/, 'the refusal names the holder pid and the lock');
   assert.equal(fs.existsSync(path.join(proj, 'Temp', 'UnityLockfile')), true, 'projectBusyReason never deletes the lock file');
@@ -212,8 +275,8 @@ test('clearStaleUnityLock removes a lock no Unity on that project holds, and lea
   fs.writeFileSync(lock, '');
   assert.equal(clearStaleUnityLock(proj, [{ pid: 10, projectPath: proj }]), false);
   assert.equal(fs.existsSync(lock), true, 'a live Unity on the project keeps its lock');
-  assert.equal(clearStaleUnityLock(proj, [{ pid: 11 }]), false);
-  assert.equal(fs.existsSync(lock), true, 'a live Unity whose project is unknown may hold the lock, so it stays');
+  assert.equal(clearStaleUnityLock(proj, [{ pid: 11 }], procWithUnreadableFds(t, 11)), false);
+  assert.equal(fs.existsSync(lock), true, 'a live Unity whose project and open files are unknown may hold the lock, so it stays');
   assert.equal(clearStaleUnityLock(path.join(proj, 'nope'), []), false, 'no lock, nothing cleared');
 });
 
@@ -231,6 +294,16 @@ test('bwrap argv binds only the project, results and Unity user dirs writable', 
   assert.ok(!argv.includes('/tmp/.X11-unix'), 'never the whole socket directory');
   assert.deepEqual(argv.slice(argv.indexOf('--') + 1), ['/U', '-batchmode']);
   assert.equal(unityUserDirs('/home/u', false)[2], '/home/u/.cache');
+});
+
+test('a Unity run keeps its private display: its jail never drops DISPLAY, and its env names that display', () => {
+  const argv = bwrapArgv({
+    project: '/p', resultsDir: '/r', userDirs: unityUserDirs('/home/u', true),
+    gpuNodes: [], x11Socket: '/tmp/.X11-unix/X42', unshareNet: true, command: ['/U']
+  });
+  const options = argv.slice(0, argv.indexOf('--'));
+  assert.ok(!options.some((x, i) => x === '--unsetenv' && options[i + 1] === 'DISPLAY'), 'the broker jail does not drop DISPLAY');
+  assert.equal(unityEnv({ DISPLAY: ':0' }, {}, 42, '/out').DISPLAY, ':42', 'an inherited display is replaced by the run\'s own');
 });
 
 test('the package cache ~/.cache/Unity is writable in the sandbox, not the whole ~/.cache', () => {
@@ -743,7 +816,52 @@ test('a stall kill removes the Temp/UnityLockfile too', { skip: process.platform
   assert.equal(fs.existsSync(lock), false, 'the lock file is gone after the stall kill');
 });
 
-const HUNG_LOAD_UNITY = '#!/bin/sh\nprintf "Unloading 22 Unused Serialized files (Serialized files now loaded: 0)\\n" > "$6"\nsleep 30 &\nsleep 30\n';
+// Leaves its lock and dies, as a run that failed to compile did on 2026-12-21; `ended` marks that it ran.
+const CRASHING_UNITY = '#!/bin/sh\nmkdir -p "$4/Temp"\n: > "$4/Temp/UnityLockfile"\n: > "$4/ended"\nexit 1\n';
+
+test('a run that fails on its own has its leftover lock cleared, and the rerun beside an unidentified Unity is not refused', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: CRASHING_UNITY });
+  h.broker.deps.unityProcesses = () => [{ pid: process.pid }];
+  const lock = path.join(h.proj, 'Temp', 'UnityLockfile');
+  for (const id of ['test1b', 'test2']) {
+    const out = await h.broker.handle('a1', h.request(`${id}.json`, { project: h.proj, args: ['-quit'] }));
+    assert.equal(out.result.exitCode, 1, `${id} ran: ${JSON.stringify(out.result)}`);
+    assert.equal(fs.existsSync(lock), false, `${id} left no lock`);
+  }
+});
+
+test('a request beside a leftover lock and an unidentified Unity that does not hold it runs', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t);
+  h.broker.deps.unityProcesses = () => [{ pid: process.pid }];
+  fs.mkdirSync(path.join(h.proj, 'Temp'), { recursive: true });
+  fs.writeFileSync(path.join(h.proj, 'Temp', 'UnityLockfile'), '');
+  const out = await h.broker.handle('a1', h.request('leftover.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.result.ok, true, JSON.stringify(out.result));
+});
+
+test('the lock of an ended run is cleared only once its Unity is gone', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: CRASHING_UNITY });
+  const lock = path.join(h.proj, 'Temp', 'UnityLockfile');
+  const lockWhileDying = [];
+  h.broker.deps.unityProcesses = () => {
+    if (!fs.existsSync(path.join(h.proj, 'ended')) || lockWhileDying.length === 3) return [];
+    lockWhileDying.push(fs.existsSync(lock));
+    return [{ pid: process.pid, projectPath: h.proj }];
+  };
+  await h.broker.handle('a1', h.request('dying.json', { project: h.proj, args: ['-quit'] }));
+  assert.deepEqual(lockWhileDying, [true, true, true], 'the lock stays while that Unity is listed');
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test('an editor that has the project open when a run ends keeps its lock, and the run still reports', { skip: process.platform !== 'linux' }, async (t) => {
+  const h = harness(t, { unityScript: CRASHING_UNITY });
+  h.broker.deps.unityProcesses = () => (fs.existsSync(path.join(h.proj, 'ended')) ? [{ pid: process.pid, projectPath: h.proj }] : []);
+  const out = await h.broker.handle('a1', h.request('opened.json', { project: h.proj, args: ['-quit'] }));
+  assert.equal(out.result.exitCode, 1);
+  assert.equal(fs.existsSync(path.join(h.proj, 'Temp', 'UnityLockfile')), true);
+});
+
+const HUNG_LOAD_UNITY ='#!/bin/sh\nprintf "Unloading 22 Unused Serialized files (Serialized files now loaded: 0)\\n" > "$6"\nsleep 30 &\nsleep 30\n';
 const LOADED_UNITY = '#!/bin/sh\nprintf "[Project] Loading completed in 33.961 seconds\\n" > "$6"\nsleep 30 &\nsleep 30\n';
 
 test('a -runTests run silent before the project finished loading is killed on the short load window, with where the log stopped', { skip: process.platform !== 'linux' }, async (t) => {
@@ -1626,7 +1744,9 @@ test('a clone run mounting from a source checkout that a Unity editor has open w
   fs.writeFileSync(path.join(main, 'Assets', 'Protofactor', 'a.meta'), '1\n');
   fs.mkdirSync(path.join(main, 'Temp'), { recursive: true });
   fs.writeFileSync(path.join(main, 'Temp', 'UnityLockfile'), '');
-  let procs = [{ pid: 4242 }];
+  // This process stands in for the editor: it really has the source's lock open.
+  const held = fs.openSync(path.join(main, 'Temp', 'UnityLockfile'), 'r+');
+  let procs = [{ pid: process.pid }];
   const h = multiCloneHarness(t, {
     gitignoredAssets: () => ({ source: main, folders: ['Assets/Protofactor'] }),
     unityProcesses: () => procs
@@ -1634,7 +1754,7 @@ test('a clone run mounting from a source checkout that a Unity editor has open w
   const clone = unityProject(path.join(h.ws, 'Clone1'));
   const req = h.request('a1', 'r1.json', { project: clone, args: ['-quit'] });
 
-  // A lock file in the source while some Unity runs: the source may be open in an editor.
+  // A live Unity holds the source's lock: the source is open in an editor.
   const lockWait = await h.broker.handle('a1', req);
   assert.equal(lockWait.status, 'deferred', JSON.stringify(lockWait));
   assert.match(lockWait.reason, /UnityLockfile/);
@@ -1644,6 +1764,7 @@ test('a clone run mounting from a source checkout that a Unity editor has open w
   assert.match(h.notes[0].body, /UnityLockfile/);
 
   // An editor with the source open, lock file or not.
+  fs.closeSync(held);
   fs.rmSync(path.join(main, 'Temp', 'UnityLockfile'));
   procs = [{ pid: 4243, projectPath: fs.realpathSync(main) }];
   const editorWait = await h.broker.handle('a1', req);

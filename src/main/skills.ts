@@ -20,7 +20,8 @@
  * third-party skill means running someone else's instructions inside an agent
  * that has the user's tools, and that decision stays with the user.
  */
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync, rmSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
+import { removeTreeSync } from './removeTree';
 import { join, basename, dirname, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { getText } from './fetchText';
@@ -482,7 +483,7 @@ export async function installSkill(
       written.push(target);
     }
   } catch (e) {
-    try { rmSync(dest, { recursive: true, force: true }); } catch { /* best effort */ }
+    try { removeTreeSync(dest); } catch { /* best effort */ }
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
   return { ok: true, path: dest };
@@ -529,7 +530,7 @@ export function uninstallSkill(
   } catch { return { ok: false, error: 'could not inspect that path' }; }
 
   try {
-    rmSync(target, { recursive: true, force: true });
+    removeTreeSync(target);
     return { ok: true };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };

@@ -73,7 +73,7 @@ function resolvedLanding(t, { handoff = false } = {}) {
     ...(handoff ? { testsReady: { worktree: testsWt, branch: 'w2/tests' } } : {})
   };
   m.write(store + '/tasks.json', { tasks: [card] });
-  const closeout = (over = {}) => m.hive.postMergeCloseout(
+  const closeout = (over = {}) => m.hive.closeoutNow(
     { repo, worktree: wt, branch: 'w1/feature', target: TARGET, head: landed, source, review: false, workerId: 'w1', ...over },
     'auto-merge-closeout', 'c1');
   return { repo, wt, testsWt, source, landed, store, m, rows, closeout };

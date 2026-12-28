@@ -8,7 +8,8 @@
  * the private /tmp, since the hook launcher execs it and exits 0 (allow) when it is gone.
  * With a net plan the jail has its own network namespace: jail-net.cjs forwards a
  * loopback proxy port (and listed loopback ports) to main's jailProxy.ts over a unix
- * socket. The Unity broker runs in main and reads requests from the agent folder.
+ * socket. The Unity broker runs in main and reads requests from the agent folder; the
+ * editors themselves are covered inside the jail (jailUnity.ts).
  *
  * Agents named in config.sandboxedAgents are jailed, and the Boss always is, with profile
  * 'boss' and its own allowlist (bossJail.ts). A provider with no entry in PROVIDER_STATE is
@@ -18,6 +19,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameS
 import { spawnSync } from 'node:child_process';
 import { basename, dirname, join, relative, isAbsolute, sep } from 'node:path';
 import { gitDirsOf } from './gitDirs';
+import { projectJailedEnv } from './projects';
+import { installUnityRefusal, unityMasks, type JailMask } from './jailUnity';
 import { LOCAL_LOOPBACK_PORT } from './localEngine';
 import { VAULT_KEEPER_ROLE } from '../shared/vaultKeeperRole';
 
@@ -219,6 +222,8 @@ export interface JailPlan {
   hidden: string[];
   /** Bound writable again after the hidden tmpfs mounts (RUNTIME_KEEP under a hidden /run). */
   reveal?: string[];
+  /** Files laid over the installed Unity editors, after every other bind. */
+  unityMasks?: JailMask[];
   cwd: string;
   env: Record<string, string>;
   net?: JailNet;
@@ -458,6 +463,8 @@ export function jailPlan(o: {
   baseRefs?: Array<{ repo: string; base: string }>;
   /** The agent's registry role: the Vault Keeper alone may write the per-project auto-memory folders under ~/.claude/projects. */
   role?: string;
+  /** config.unityEditorRoot; editors there are covered as well as the ones in Unity Hub's default folder. */
+  unityEditorRoot?: string;
 }): { ok: true; plan: JailPlan } | { ok: false; error: string } {
   const state = PROVIDER_STATE[o.provider];
   if (!state) return { ok: false, error: `the agent sandbox does not support provider "${o.provider}" yet` };
@@ -550,15 +557,17 @@ export function jailPlan(o: {
   }
   const pins = !boss && !reviewer ? baseRefPinsOf((o.baseRefs ?? []).filter((b) => { const r = b.repo ? real(b.repo) : null; return !!r && treesReal.some((t) => inside(t, r)); }), o.agentId.replace(/-[a-z0-9]{6,10}$/, ''), scratch) : { pins: [], refs: [], own: [] } as ReturnType<typeof baseRefPinsOf>;
   if (pins.error) return { ok: false, error: pins.error };
+  const masks = unityMasks(o.home, o.unityEditorRoot, net?.dir);
   // Parents first: a later bind of a parent would cover a bind made inside it.
   const ordered = [...new Set(writable)].sort((a, b) => a.length - b.length);
   return {
     ok: true,
     plan: {
-      writable: ordered, readOnly, gitOver, hidden, cwd: o.cwd, env: { ...(state.env ?? {}), ...(gitMetaReadOnly.length ? NO_AUTO_TRACK_ENV : {}) },
+      writable: ordered, readOnly, gitOver, hidden, cwd: o.cwd, env: { ...(state.env ?? {}), ...(gitMetaReadOnly.length ? NO_AUTO_TRACK_ENV : {}), ...Object.fromEntries(projectJailedEnv(o.hiveRoot).map((k) => [k, '1'])) },
       ...(gitMetaReadOnly.length ? { gitMetaReadOnly } : {}),
       ...(pins.refs.length ? { baseRefPins: pins.pins, baseRefsReadOnly: pins.refs, ...(pins.own.length ? { baseRefOwn: pins.own } : {}) } : {}),
       ...(reveal.length ? { reveal } : {}),
+      ...(masks.length ? { unityMasks: masks } : {}),
       ...(net ? { net } : {})
     }
   };
@@ -653,8 +662,11 @@ function bwrapArgs(plan: JailPlan, command: string[]): string[] {
     ...(plan.reveal ?? []).flatMap((d) => ['--bind', d, d]),
     ...(net?.privateRelay ? ['--tmpfs', dirname(net.dir)] : []),
     ...(net ? ['--ro-bind', net.dir, net.dir, '--unshare-net'] : []),
+    ...(plan.unityMasks ?? []).flatMap((m) => ['--ro-bind', m.src, m.dst]),
     // card lozkn6: the jailed Boss has no GH_TOKEN (pushes go through Camp main's push broker); buildPtyEnv inherits process.env, so strip it here
     '--unsetenv', 'GH_TOKEN', '--unsetenv', 'GITHUB_TOKEN',
+    // /tmp and /run hide the X and Wayland sockets, and headless Chrome has no WebGL when DISPLAY names a server it cannot reach.
+    '--unsetenv', 'DISPLAY', '--unsetenv', 'WAYLAND_DISPLAY',
     '--setenv', 'HIVE_JAIL', '1',
     ...Object.entries(plan.env ?? {}).flatMap(([k, v]) => ['--setenv', k, v]),
     '--unshare-pid',
@@ -676,8 +688,9 @@ export function jailAvailable(bwrap = JAIL_BWRAP): boolean {
   return process.platform === 'linux' && existsSync(bwrap);
 }
 
-/** Write the in-jail forwarder into a net dir. */
+/** Write the in-jail forwarder and the Unity refusal into a net dir. */
 export function installJailNet(dir: string): string {
+  installUnityRefusal(dir);
   const p = join(dir, JAIL_NET_SCRIPT);
   writeFileSync(p, JAIL_NET_FORWARDER, { mode: 0o644 });
   return p;

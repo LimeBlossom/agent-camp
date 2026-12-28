@@ -278,7 +278,7 @@ export function installBoot(): void {
     { plan: campHelperPlanAtEffort, refusal: noteCampHelperRefusal, usage: (agentId, usage) => hive.appendHelperLedger(agentId, usage) }
   );
   hookServer.toolGate = (agentId, sessionId, path) => campToolsWatch.note(agentId, 'PreToolUse', sessionId, path);
-  hive.setExplorer((card, cwd) => exploreCard({ card, cwd, run: runHelperCommand }));
+  hive.setExplorer((card, cwd, hiveRoot) => exploreCard({ card, cwd, hiveRoot, run: runHelperCommand }));
 }
 export let isDev!: boolean;
 /** Host mode: main's shell runs no installBoot but its windows still need the dev renderer URL. */

@@ -4,7 +4,8 @@ import type { HiveManager } from './hive';
 import type { HiveTask } from './hiveTypes';
 import { type BugOrigin, cardInfoFrom, lookupOrigin, mergeLinksOf } from './bugOrigin';
 import { matchingLines } from './jsonlFollow';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+import { projectEntries } from './projects';
 
 import { DEFLAKE_TITLE_PREFIX } from '../shared/cardSteps';
 export { DEFLAKE_TITLE_PREFIX };
@@ -92,7 +93,7 @@ export function suiteFlakeSeen(this: HiveManager, mergeCardId: string | null, ra
   }
   const slug = flake.file.replace(/^.*\//, '').replace(/\.test\.c?[jt]s$/, '').replace(/[^a-zA-Z0-9-]+/g, '-');
   const id = `deflake-${slug}-${Date.now().toString(36)}`;
-  const card = { id, title, description: `${deflakeBrief(flake.file)}\n${evidenceLine(flake.test, mergeCardId, flake.message)}`, brief: rootCauseBrief(deflakeBrief(flake.file), [flake.test]), steps: [...ROOT_CAUSE_STEPS].map((x) => ({ ...x })), bugOrigin: originFor(this, ledger, flake.file, where, mergeCardId), assignment: 'pool', project: 'PokeCamp', status: 'todo', dependsOn: [], priority: DEFLAKE_PRIORITY, tests: false, createdAt: new Date().toISOString() } as HiveTask;
+  const card = { id, title, description: `${deflakeBrief(flake.file)}\n${evidenceLine(flake.test, mergeCardId, flake.message)}`, brief: rootCauseBrief(deflakeBrief(flake.file), [flake.test]), steps: [...ROOT_CAUSE_STEPS].map((x) => ({ ...x })), bugOrigin: originFor(this, ledger, flake.file, where, mergeCardId), assignment: 'pool', project: fixProject(this, where), status: 'todo', dependsOn: [], priority: DEFLAKE_PRIORITY, tests: false, createdAt: new Date().toISOString() } as HiveTask;
   if (this.addTask(card)) this.appendLog({ kind: 'deflake-card-filed', id, file: flake.file, test: flake.test });
 }
 
@@ -113,7 +114,7 @@ export function fileKnownRedFixCard(this: HiveManager, declinedId: string, faili
     fixId = base;
     for (let n = 2; ledger.some((t) => !!t && t.id === fixId); n++) fixId = `${base}-${n}`;
     const intro = `The Camp merge gate declined ${declinedId} on tests that are red: no merge passes with known red tests. Find why they fail before fixing them.`;
-    const card = { id: fixId, title: `Fix red tests: ${failing[0].slice(0, 80)}${failing.length > 1 ? ` (+${failing.length - 1})` : ''}`, description: intro, brief: rootCauseBrief(intro, failing), steps: [...ROOT_CAUSE_STEPS].map((x) => ({ ...x })), bugOrigin: { ...originFor(this, ledger, failing[0].split(': ')[0], where, declinedId), declinedCard: declinedId }, knownRedTests: failing, assignment: 'pool', project: 'PokeCamp', status: 'todo', dependsOn: [], priority: DEFLAKE_PRIORITY, tests: false, createdAt: new Date().toISOString() } as unknown as HiveTask;
+    const card = { id: fixId, title: `Fix red tests: ${failing[0].slice(0, 80)}${failing.length > 1 ? ` (+${failing.length - 1})` : ''}`, description: intro, brief: rootCauseBrief(intro, failing), steps: [...ROOT_CAUSE_STEPS].map((x) => ({ ...x })), bugOrigin: { ...originFor(this, ledger, failing[0].split(': ')[0], where, declinedId), declinedCard: declinedId }, knownRedTests: failing, assignment: 'pool', project: fixProject(this, where), status: 'todo', dependsOn: [], priority: DEFLAKE_PRIORITY, tests: false, createdAt: new Date().toISOString() } as unknown as HiveTask;
     if (!this.addTask(card)) return null;
     this.appendLog({ kind: 'known-red-card-filed', id: fixId, declined: declinedId, failing });
   }
@@ -123,6 +124,14 @@ export function fileKnownRedFixCard(this: HiveManager, declinedId: string, faili
   const deps = Array.isArray(declined.dependsOn) ? declined.dependsOn : [];
   if (!deps.includes(fixId)) this.patchTask(declinedId, { dependsOn: [...deps, fixId] } as Partial<Omit<HiveTask, 'id'>>);
   return fixId;
+}
+
+/** The project whose suite went red: a red test is fixed in its own repo. Camp's gate has no `suite` entry. */
+function fixProject(h: HiveManager, where?: { repo?: string }): string {
+  const root = h.root();
+  const repo = where?.repo ? resolve(where.repo) : undefined;
+  const own = root && repo ? projectEntries(root).find((e) => !!e.suite && !!e.repo && resolve(e.repo) === repo) : undefined;
+  return own?.name ?? 'PokeCamp';
 }
 
 /** The model-pick rows cardInfoFrom looks through, the queued ones last. A row landing mid-read can appear twice, which its last-match search ignores. */

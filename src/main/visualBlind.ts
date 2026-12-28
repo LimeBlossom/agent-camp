@@ -6,6 +6,7 @@
 
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { removeTreeSync } from './removeTree';
 import { campTempDir } from './campTempDir';
 import { claudeHelperArgv, helperConclusion, helperUsageOf, HELPER_MODEL_CAPABLE, type HelperRun, type HelperUsage } from './claudeHelper';
 
@@ -35,6 +36,6 @@ export async function runBlindNaming(imagePath: string, run: HelperRun): Promise
     if (res.code !== 0 || !out.ok || !answer) throw new Error(answer || `claude exited ${res.code} with no answer`);
     return { answer, model: HELPER_MODEL_CAPABLE, usage: helperUsageOf(res.stdout, HELPER_MODEL_CAPABLE) };
   } finally {
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
   }
 }

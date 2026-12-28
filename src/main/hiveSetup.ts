@@ -22,6 +22,7 @@ import { HIVE_ARCHIVE_CJS } from './hiveArchive';
 import { HIVE_CARD_CJS } from './hiveCard';
 import { HIVE_SEND_CJS, hiveSendSh } from './hiveSendReceipt';
 import { HIVE_SHOT_CJS } from './hiveShot';
+import { MEMPALACE_REPORT_CJS } from './mempalaceReport';
 import { MEMPALACE_SEARCH_LOG_CJS } from './mempalaceSearchLog';
 import { type McpStdioSpec, catalogMcpServers } from '../shared/mcpCatalog';
 import { type SpawnedWorkerRecord, retiredOnClose } from '../shared/spawnedWorkers';
@@ -111,6 +112,11 @@ export function writeRuntimeShims(this: HiveManager): void {
       const logShim = join(logDir, 'mempalace');
       writeIfChangedIn(this.store, logShim, hiveAckSh(process.execPath, logCjs));
       this.store.chmod(logShim, 0o755);
+      const reportCjs = join(dir, '..', 'mempalace-report.cjs');
+      writeIfChangedIn(this.store, reportCjs, MEMPALACE_REPORT_CJS);
+      const report = join(dir, '..', 'mempalace-report');
+      writeIfChangedIn(this.store, report, hiveAckSh(process.execPath, reportCjs));
+      this.store.chmod(report, 0o755);
     }
   } catch (e) {
     console.error('[hive] writeRuntimeShims failed:', e);

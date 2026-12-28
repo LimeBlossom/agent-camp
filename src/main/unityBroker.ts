@@ -33,13 +33,13 @@ import { isWebBuild, webLibraryStore, webLibraryHolder, heldWebLibrary, settleWe
 import { realAssetSource, makeMountPoints, removeMountPoints, AssetMountPlanner, copyIgnoredAssets, type GitignoredAssets } from './unityAssetMounts';
 import { artHandoverLine, PrivateAssets, type ArtHandover, type ArtLayer, type ArtLayers } from './unityPrivateAssets';
 export * from './unityAssetMounts';
-import { bwrapArgv, earlyoomJournalArgs, earlyoomKillLine, earlyoomReason, playerPrefsDir, unityCommand, unityEnv, unityLogProblem, unityOutputsLine, unityUserDirs, UNITY_TESTS_FAILED_EXIT } from './unityLaunch';
+import { bwrapArgv, earlyoomJournalArgs, earlyoomKillLine, earlyoomReason, playerPrefsDir, unityCommand, unityEditorRootUnder, unityEnv, unityLogProblem, unityOutputsLine, unityUserDirs, UNITY_TESTS_FAILED_EXIT } from './unityLaunch';
 export * from './unityLaunch';
 import { disk, groupAlive, os_ } from './unityBrokerOs';
 export { setBrokerOs, type BrokerDisk, type BrokerOs } from './unityBrokerOs';
 import { UNITY_MACHINE_INSTANCE_LIMIT, type UnityLimitSource, unityLimits, unityLimitsText } from './unityBrokerConfig';
 export { UNITY_AGENT_COOLDOWN_DEFAULT_SEC, UNITY_MACHINE_INSTANCE_LIMIT, UNITY_MAX_CONCURRENT_DEFAULT } from './unityBrokerConfig';
-import { listUnityProcesses } from './unityProcesses';
+import { clearEndedRunLock, clearStaleUnityLock, listUnityProcesses, projectBusyReason } from './unityProcesses';
 export * from './unityProcesses';
 import { audioMounts, pickDisplayServer, realBrokerIo, startPrivateDisplay, UNITY_KILL_GRACE_DEFAULT_SEC, type BrokerIo, type PrivateDisplay } from './unityDisplay';
 export * from './unityDisplay';
@@ -58,6 +58,7 @@ import type { UnitySliceLimits } from './unitySlice';
 import { orderUnityQueue, queuedRequests } from './unityQueueOrder';
 import { UnityRepeat, REPEAT_REFUSAL_PREFIX } from './unityRepeat';
 import { newestOutputMtimeMs } from './unityOutputProgress';
+import { LogLoopWatch } from './unityLogLoop';
 import { lastLibraryWalk, runLibraryDir, walkLibrary } from './unityLibraryWalk';
 export * from './unityLibraryWalk';
 import { adoptableOwner, extraOwner, ownedByOtherLiveCamp, updateRunOwner, writeRunOwner, type RunOwnerExtra, type RunOwnerInfo } from './unityRunOwner';
@@ -72,7 +73,7 @@ export const UNITY_TIMEOUT_MAX_SEC = 3600;
  *  came back to do it). An adopting Camp stops it at that end and SIGKILLs after its kill grace,
  *  so it records "timed out" well before the helper steps in. */
 export const UNITY_HELPER_REAP_SLACK_SEC = 30;
-export const DEFAULT_UNITY_EDITOR_ROOT = join(homedir(), 'Unity', 'Hub', 'Editor');
+export const DEFAULT_UNITY_EDITOR_ROOT = unityEditorRootUnder(homedir());
 const BWRAP = '/usr/bin/bwrap';
 const GPU_NODES = ['/dev/dri', '/dev/nvidia0', '/dev/nvidiactl', '/dev/nvidia-modeset', '/dev/nvidia-uvm', '/dev/nvidia-uvm-tools'];
 /** Files the harness writes into a results folder; everything else there is an output. */
@@ -491,7 +492,11 @@ export function unityShutdownStarted(logText: string): boolean {
 
 /** A run's last sign of life: unity.log, the console log, a file it wrote into its results folder, or anything new in the project's Library (a long import writes there while the log is quiet). Walks both folders. */
 export function lastRunProgressMs(resultsDir: string, project: string, sinceMs: number, nowMs: number = Date.now()): number {
-  return Math.max(logProgressMs(resultsDir, sinceMs), newestOutputMtimeMs(disk, resultsDir, HARNESS_FILES), walkLibrary(runLibraryDir(resultsDir, project), nowMs));
+  return Math.max(logProgressMs(resultsDir, sinceMs), workOutsideLogMs(resultsDir, project, nowMs));
+}
+/** The newest file a run wrote into its results folder (logs aside) or the project's Library. Walks both folders. */
+function workOutsideLogMs(resultsDir: string, project: string, nowMs: number): number {
+  return Math.max(newestOutputMtimeMs(disk, resultsDir, HARNESS_FILES), walkLibrary(runLibraryDir(resultsDir, project), nowMs));
 }
 function logProgressMs(resultsDir: string, sinceMs: number): number {
   let last = sinceMs;
@@ -563,7 +568,8 @@ interface AdoptedRun extends OrphanRun, RunOwnerInfo, RunOwnerExtra {
   requestPath: string;
   args?: string[];
   /** Why the broker is stopping it, once it is. */
-  stopping: { why: 'timeout' } | { why: 'stall'; minutes: number; note?: string } | { why: 'hung'; minutes: number } | { why: 'abandoned' } | null;
+  stopping: { why: 'timeout' } | { why: 'stall'; minutes: number; note?: string } | { why: 'hung'; minutes: number } | { why: 'loop'; reason: string } | { why: 'abandoned' } | null;
+  loop: LogLoopWatch;
   hardKillAtMs: number | null;
   clock: RunClock;
   /** The part the run was in when the broker timed it out or found it stalled. */
@@ -611,25 +617,6 @@ function pgidOf(stat: string): number | null {
   const rest = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
   const n = Number(rest[2]);
   return Number.isInteger(n) && n > 0 ? n : null;
-}
-
-/** Why Unity cannot open this project right now, or null. Never touches the lock file. */
-export function projectBusyReason(projectReal: string, procs = listUnityProcesses()): string | null {
-  const holder = procs.find((p) => p.projectPath === projectReal);
-  if (holder) return `Unity (pid ${holder.pid}) already has ${projectReal} open (holds ${join(projectReal, 'Temp', 'UnityLockfile')})`;
-  // A Unity whose project is known and differs cannot hold this lock; only an unidentified one might.
-  if (procs.some((p) => p.projectPath === undefined) && disk.existsSync(join(projectReal, 'Temp', 'UnityLockfile'))) {
-    return `${join(projectReal, 'Temp', 'UnityLockfile')} exists while a Unity process is running`;
-  }
-  return null;
-}
-
-/** Removes Temp/UnityLockfile when no live Unity has this project open (a killed or crashed
- *  editor leaves it behind); true when it was removed. A lock held by a live editor stays. */
-export function clearStaleUnityLock(projectReal: string, procs = listUnityProcesses()): boolean {
-  // An unidentified Unity (no readable -projectPath) might be the holder, so its lock stays.
-  if (procs.some((p) => p.projectPath === projectReal || p.projectPath === undefined)) return false;
-  try { disk.unlinkSync(join(projectReal, 'Temp', 'UnityLockfile')); return true; } catch { return false; }
 }
 
 /** Why this project's Library must not be opened, or null. A symlinked Library is another tree's
@@ -783,6 +770,8 @@ export interface BrokerDeps extends SharedLibraryBrokerDeps {
   stallMinutes?(): number | undefined;
   /** Minutes without progress after Unity logged its shutdown before the run is killed as hung after work. 0 disables; unset = UNITY_HUNG_AFTER_WORK_MINUTES_DEFAULT. */
   hungAfterWorkMinutes?(): number | undefined;
+  /** Minutes unity.log may only repeat itself before the run is ended as hung; 0 disables. Unset = UNITY_LOG_LOOP_MINUTES_DEFAULT. */
+  logLoopMinutes?(): number | undefined;
   /** Minutes of silence allowed while a -runTests Unity is still loading its project (default 10). */
   loadStallMinutes?(): number | undefined;
   /** Minutes without progress before a run hung at editor startup is ended and run once more; 0 disables. Unset = UNITY_STARTUP_STALL_MINUTES_DEFAULT. */
@@ -1263,7 +1252,7 @@ export class UnityBroker {
       .then(async (r) => {
         let problem = r.ok ? testRunProblem(args.value, resultsDir) : null;
         const ranTests = !!args.value?.includes('-runTests');
-        const notOurKill = /^(timed out|stalled|hung after work|could not start|bwrap failed|ran out of its memory|refused: )/.test(r.reason ?? '');
+        const notOurKill = /^(timed out|stalled|hung after work|hung on a repeated log line|could not start|bwrap failed|ran out of its memory|refused: )/.test(r.reason ?? '');
         if (ranTests && (!r.ok || problem) && !notOurKill && this.deps.earlyoomJournal) {
           try {
             const line = earlyoomKillLine(await this.deps.earlyoomJournal(runStartMs));
@@ -1434,7 +1423,7 @@ export class UnityBroker {
         if (this.art.has(resultsDir)) await this.art.settle(resultsDir);
         let problem: string | null = null;
         let environment = false;
-        const notOurKill = /^(timed out|stalled|hung after work|cancelled|could not start|bwrap failed|ran out of its memory)/.test(r.reason ?? '');
+        const notOurKill = /^(timed out|stalled|hung after work|hung on a repeated log line|cancelled|could not start|bwrap failed|ran out of its memory)/.test(r.reason ?? '');
         if (!r.ok && !notOurKill) {
           const tail = readLogTail(logPath);
           const cause = unityLogProblem(tail, r.exitCode);
@@ -1794,11 +1783,13 @@ export class UnityBroker {
       let stalledNote = '';
       let stopNote: StopNote | null = null;
       let cancelled = false;
+      let loopReason: string | null = null;
       const unityLog = join(resultsDir, 'unity.log');
+      const loop = new LogLoopWatch(unityLog);
       const clock = new RunClock({ startedMs: started, timeoutSec, overallSec, read: (offset) => readLogFrom(unityLog, offset) });
       const info = this.runInfo.get(project);
       if (info) info.clock = clock;
-      const stopping = (): boolean => timedOut || stalledMin !== null || hungMin !== null || cancelled;
+      const stopping = (): boolean => timedOut || stalledMin !== null || hungMin !== null || loopReason !== null || cancelled;
       const endRun = (): void => {
         if (timedOut || stalledMin !== null) stopNote = clock.stopNote(this.now(), timedOut && !limit?.fired);
         killGroup('SIGTERM');
@@ -1835,13 +1826,14 @@ export class UnityBroker {
         else {
           const { minutes: min, loading, startup } = this.stallWindow(clock, command.includes('-runTests'), unityLog, scanKey);
           const hung = hungMinutesFor(this.deps.hungAfterWorkMinutes?.());
-          const quiet = runQuietVerdict(resultsDir, project, started, this.deps.stallNow?.() ?? this.now(), hung, min);
+          const nowMs = this.deps.stallNow?.() ?? this.now();
+          const quiet = runQuietVerdict(resultsDir, project, started, nowMs, hung, min);
           if (quiet === 'hung') hungMin = hung;
           else if (quiet === 'stall') {
             stalledMin = min;
             if (startup) this.noteStartupHang(this.running.get(project) ?? '', project, resultsDir, child.pid ? [child.pid] : [], min);
             stalledNote = startup ? STARTUP_HANG_NOTE : loading ? loadStallNote(unityLog) : '';
-          } else return;
+          } else if ((loopReason = loop.reason(nowMs, this.deps.logLoopMinutes?.(), () => workOutsideLogMs(resultsDir, project, nowMs))) === null) return;
         }
         endRun();
       }, this.deps.stallCheckMs?.() ?? 30_000);
@@ -1853,15 +1845,13 @@ export class UnityBroker {
         if (hardKill) io.clearTimeout(hardKill);
         // Anything left in the group (a stray helper) goes with the run.
         killGroup('SIGKILL');
-        // A killed Unity cannot release its own lock; this run's group is dead and the project is serialized, so the file is stale.
-        if (timedOut || stalledMin !== null || hungMin !== null || cancelled) clearStaleUnityLock(project, []);
         try { disk.closeSync(consoleFd); } catch { /* closed */ }
         const durationSec = Math.round((this.now() - started) / 100) / 10;
         // Card 563: a hang-kill after a clean batchmode exit is a success; the kill is only a note.
-        const hungClean = hungMin !== null && !err && !timedOut && stalledMin === null && !cancelled
+        const hungClean = hungMin !== null && !err && !timedOut && stalledMin === null && loopReason === null && !cancelled
           && unityCleanBatchmodeExit(readLogTail(join(resultsDir, 'unity.log')));
-        const ok = hungClean || (!err && !timedOut && stalledMin === null && hungMin === null && !cancelled && code === 0);
-        const memory: RunMemory = this.memory.end(this.running.get(project) ?? '', { ok, code, signal, ourKill: timedOut || stalledMin !== null || hungMin !== null || cancelled });
+        const ok = hungClean || (!err && !stopping() && code === 0);
+        const memory: RunMemory = this.memory.end(this.running.get(project) ?? '', { ok, code, signal, ourKill: stopping() });
         const { oomReason, ...peaks } = memory;
         // The limit as it stood when the run was ended: reading the rest of the log below can move it.
         const endedAtSec = limit?.fired ? limit.sec : clock.limitSec();
@@ -1871,12 +1861,15 @@ export class UnityBroker {
           : err ? `bwrap failed to start (${err.message})`
           : hungClean ? hungCleanNote(hungMin as number)
           : hungMin !== null ? hungAfterWorkReason(hungMin)
+          : loopReason !== null ? loopReason
           : stalledMin !== null ? `stalled: no progress (unity.log, console.log, results folder or Library) for ${stalledMin} minutes${stalledNote}; the process group was killed${ranOutIn}`
           : timedOut ? `timed out after ${endedAtSec}s; the process group was killed${ranOutIn}`
           : cancelled ? 'cancelled by its requester; the process group was killed'
           : code !== 0 ? (signal ? `Unity was killed by ${signal}` : `Unity exited with code ${code}; see unity.log`)
           : undefined;
-        done({ ok, exitCode: code, ...peaks, ...clock.facts(this.now()), ...(stopNote ? { ranOut: stopNote.ranOut } : {}), ...(reason ? { reason } : {}), ...(hungMin !== null && !err && !hungClean ? { outputKept: true } : {}), durationSec });
+        const facts = clock.facts(this.now());
+        clearEndedRunLock(project, child.pid, () => this.unityProcesses(), (fn, ms) => { io.setTimeout(fn, ms); }, () =>
+          done({ ok, exitCode: code, ...peaks, ...facts, ...(stopNote ? { ranOut: stopNote.ranOut } : {}), ...(reason ? { reason } : {}), ...(hungMin !== null && !err && !hungClean ? { outputKept: true } : {}), durationSec }));
       };
       child.once('error', (e) => settle(null, null, e));
       child.once('exit', (code, signal) => settle(code, signal));
@@ -2200,7 +2193,7 @@ export class UnityBroker {
       read: (offset) => readLogFrom(join(o.resultsDir, 'unity.log'), offset),
       importEndedMs: typeof owner?.importEndedMs === 'number' ? owner.importEndedMs : null
     });
-    this.adopted.set(id, { ...o, ...run, ...extra, agentDir, requestPath, ...(args ? { args } : {}), stopping: null, hardKillAtMs: null, clock, stopNote: null });
+    this.adopted.set(id, { ...o, ...run, ...extra, agentDir, requestPath, ...(args ? { args } : {}), stopping: null, loop: new LogLoopWatch(join(o.resultsDir, 'unity.log')), hardKillAtMs: null, clock, stopNote: null });
     this.running.set(run.project, id);
     // A mount binds <source>/x onto <project>/x, so any one of them gives the source the run holds.
     const mount = extra.mounts?.[0];
@@ -2242,6 +2235,9 @@ export class UnityBroker {
             // An adopted run has no launch to repeat: it is recorded and ended, without a rerun.
             if (startup) this.noteStartupHang(`${run.agentId}/${run.reqId}`, run.project, run.resultsDir, live, stallMin);
             run.stopping = { why: 'stall', minutes: stallMin, ...(startup ? { note: STARTUP_HANG_NOTE } : loading ? { note: loadStallNote(stallLog) } : {}) };
+          } else {
+            const reason = run.loop.reason(now, this.deps.logLoopMinutes?.(), () => workOutsideLogMs(run.resultsDir, run.project, now));
+            if (reason !== null) run.stopping = { why: 'loop', reason };
           }
         }
         if (run.stopping) {
@@ -2262,6 +2258,7 @@ export class UnityBroker {
         // Remove only the mount points the run's own Camp created; a folder the checkout had stays.
         try { removeMountPoints(run.createdMounts ?? [], run.mounts ?? []); } catch { /* best-effort */ }
         clearSandboxPidFiles(run.project);
+        clearStaleUnityLock(run.project, this.unityProcesses());
         this.returnHeldWebLibrary(run.project);
         this.running.delete(run.project);
         for (const [source, holder] of this.runningAssetSources) if (holder === id) this.runningAssetSources.delete(source);
@@ -2281,6 +2278,7 @@ export class UnityBroker {
         ? `timed out after ${run.clock.limitSec()}s; the process group was killed${run.stopNote?.text ?? ''}`
         : run.stopping.why === 'abandoned' ? ABANDONED_GATE_REASON
         : run.stopping.why === 'hung' ? hungAfterWorkReason(run.stopping.minutes)
+        : run.stopping.why === 'loop' ? run.stopping.reason
         : `stalled: no progress (unity.log, console.log, results folder or Library) for ${run.stopping.minutes} minutes${run.stopping.note ?? ''}; the process group was killed${run.stopNote?.text ?? ''}`;
       const hungMinutes = run.stopping.why === 'hung' ? run.stopping.minutes : null;
       const cleanProblem = hungMinutes !== null && unityCleanBatchmodeExit(tail) ? testRunProblem(run.args, run.resultsDir) : null;

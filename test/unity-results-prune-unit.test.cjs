@@ -1,5 +1,5 @@
 'use strict';
-// Results pruning on the in-memory fs (mtimes, symlinks, rmSync via the PruneFs seam). The real-disk twin stays in unity-results-prune.test.cjs.
+// Results pruning on the in-memory fs (mtimes, symlinks, removeTreeSync via the PruneFs seam). The real-disk twin stays in unity-results-prune.test.cjs.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const path = require('node:path');
@@ -15,7 +15,7 @@ function world() {
   const d = fakeBrokerFs();
   const touch = (p, ageMs, content = 'x') => { d.fs.mkdirSync(path.dirname(p)); d.fs.writeFileSync(p, content); age(p, ageMs); };
   const age = (p, ageMs) => { const t = (NOW - ageMs) / 1000; d.fs.utimesSync(p, t, t); };
-  return { ...d, touch, age };
+  return { ...d, fs: { ...d.fs, removeTreeSync: d.fs.rmSync }, touch, age };
 }
 
 test('deletes runs whose newest file is past the cutoff, keeps the rest', () => {

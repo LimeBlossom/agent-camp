@@ -65,6 +65,9 @@ export interface OpportunityChange {
   reopen?: boolean;
 }
 
+/** A card to start from the Opportunities page: for one listed step, or for related work the note describes. */
+export type OpportunityTaskRequest = { opportunityId: string } & ({ stepId: string } | { note: string });
+
 type Raw = Record<string, unknown>;
 const isRaw = (v: unknown): v is Raw => !!v && typeof v === 'object' && !Array.isArray(v);
 const str = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
@@ -281,6 +284,8 @@ export interface StepView {
   /** Who can move it now: a Camp card with an open question to the human is the human's. */
   holder: StepOwner;
   cardId?: string;
+  /** Unfinished, with no card on the board doing it: a card can be started for it. */
+  startable: boolean;
   problem?: ProblemKind;
   /** Titles of the other open opportunities this step also serves. */
   sharedWith: string[];
@@ -326,7 +331,7 @@ function stepView(step: OpportunityStep, opp: Opportunity, state: OpportunitySta
     : daysLeft <= STEP_SOON_DAYS ? 'dueSoon'
     : undefined;
   const sharedWith = state.opportunities.filter((o) => o.id !== opp.id && !o.outcome && o.closes >= today && o.steps.includes(step.id)).map((o) => o.title);
-  return { id: step.id, title: step.title, due, daysLeft, done, owner: step.owner, holder, ...(step.cardId ? { cardId: str(card?.id) || step.cardId } : {}), ...(problem ? { problem } : {}), sharedWith };
+  return { id: step.id, title: step.title, due, daysLeft, done, owner: step.owner, holder, startable: !done && !card, ...(step.cardId ? { cardId: str(card?.id) || step.cardId } : {}), ...(problem ? { problem } : {}), sharedWith };
 }
 
 function opportunityView(opp: Opportunity, state: OpportunityState, cards: readonly unknown[], today: string): OpportunityView {

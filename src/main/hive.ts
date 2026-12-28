@@ -49,6 +49,7 @@ import type { HarnessFfMergeDeps, HarnessFfMergeOutcome } from './harnessFfMerge
 import { HiveCommitMonitor } from './hiveCommitGuard';
 import { type McpProbe, McpProbeCache } from './mcpProbe';
 import { MergeEvalHost } from './mergeEvalHost';
+import type { AppliedClaim } from './outboxClaim';
 import type { MergeReviewer } from './mergeReview';
 import { NudgeLedger } from './nudgeLedger';
 import { type RedOnBaseResult, redOnBase, redOnBaseFor } from './redOnBase';
@@ -401,7 +402,7 @@ export class HiveManager {
   blindRun: HelperRun | null = null;
   blindInFlight = new Map<string, Promise<VisualBlindHeard>>();
   blindVotesConfig: () => { count?: number; need?: number } | undefined = () => undefined;
-  explorer: ((card: ExplorationCard, cwd: string) => Promise<ExplorationResult | null>) | null = null;
+  explorer: ((card: ExplorationCard, cwd: string, hiveRoot: string | null) => Promise<ExplorationResult | null>) | null = null;
   setExplorer(...a: Parameters<typeof hivePrompts.setExplorer>) { return hivePrompts.setExplorer.call(this, ...a); }
   withStartPacket<S extends { text: string; input: StartWork }>(meta: AgentMeta, start: S, cwd: string): Promise<S> { return hivePrompts.withStartPacket.call(this, meta, start, cwd) as Promise<S>; }
   withExploration<S extends { text: string; input: StartWork }>(meta: AgentMeta, start: S, cwd: string): Promise<S> { return hiveRouting.withExploration.call(this, meta, start, cwd) as Promise<S>; }
@@ -843,6 +844,13 @@ export class HiveManager {
     todoStarts?: Map<string, string>;
     flushDeferredAsks?: true;
   } | null = null;
+  /** Claimed outbox files whose card change is in ledgerBatch: archived once the ledger is written, so a crash before that replays them. */
+  readonly appliedClaims: AppliedClaim[] = [];
+  /** The agents folders whose leftover claims this process has already put back (outboxClaim.ts). */
+  readonly claimsRecovered = new Set<string>();
+  /** Slow work (a worktree removal) held until the pass has answered every edit; routeOnce runs it. */
+  readonly afterPassWork: Array<() => void> = [];
+  afterPass(...a: Parameters<typeof hiveRoutePass.afterPass>) { return hiveRoutePass.afterPass.call(this, ...a); }
   /** The copy a pass made of the ledger and then changed no card of, with the ledger array it came from: the next pass
    *  over the same array takes it instead of copying the ledger (past 25 MB) again. A write always starts a new copy. */
   cleanBatchCopy: { of: unknown[]; tasks: unknown[] } | null = null;
@@ -916,7 +924,7 @@ export class HiveManager {
   readonly conflictResolveWaiters: (() => void)[] = [];
   conflictStackFor(...a: Parameters<typeof hiveMerge.conflictStackFor>) { return hiveMerge.conflictStackFor.call(this, ...a); }
   withConflictSlot<T>(run: () => Promise<T>): Promise<T> { return hiveMerge.withConflictSlot.call(this, run) as Promise<T>; }
-  readonly campSuiteJobs: { cardId?: string; /** The outbox done it judges; a Boss close has none. */ full?: string; run: (opts?: { conflictOnly?: boolean; stack?: GateConflictStack }) => Promise<void>; /** Card 853: a batch pass already judged this job's conflict. */ conflictHandled?: boolean; position: number; branch: string; target: string; agentId?: string; repo?: string; /** Set on a WWR gate job: its repo. */ gtRepo?: string; /** How many later jobs ran ahead of it (SUITE_JOB_PASSED_OVER_MAX). */ passedOver?: number }[] = [];
+  readonly campSuiteJobs: { cardId?: string; /** The outbox done it judges; a Boss close has none. */ full?: string; run: (opts?: { conflictOnly?: boolean; stack?: GateConflictStack; /** Why a forming batch left this job out (suiteHoldAhead.ts): the run only hands the done back to the router. */ held?: string }) => Promise<void>; /** Card 853: a batch pass already judged this job's conflict. */ conflictHandled?: boolean; position: number; branch: string; target: string; agentId?: string; repo?: string; /** Set on a WWR gate job: its repo. */ gtRepo?: string; /** How many later jobs ran ahead of it (SUITE_JOB_PASSED_OVER_MAX). */ passedOver?: number }[] = [];
   cardForSuiteBranch(...a: Parameters<typeof hiveMerge.cardForSuiteBranch>) { return hiveMerge.cardForSuiteBranch.call(this, ...a); }
   nextCampSuiteJob(...a: Parameters<typeof hiveMerge.nextCampSuiteJob>) { return hiveMerge.nextCampSuiteJob.call(this, ...a); }
   suiteOrderInputs(...a: Parameters<typeof hiveMerge.suiteOrderInputs>) { return hiveMerge.suiteOrderInputs.call(this, ...a); }
@@ -996,6 +1004,8 @@ export class HiveManager {
   /** The landing context of each queued done file, so a settle with no open wait still drops or keeps its queue state. */
   readonly suiteLandingCtx = new Map<string, hiveSuiteLanding.SuiteLandingCtx>();
   suiteLandingToken = 0;
+  /** Queued dones the gate gave back to the router to hold (suiteHoldAhead.ts), by outbox file, with when; the hold ends the entry. */
+  readonly suiteHeldReleases = new Map<string, number>();
   /** A batch head in review while the dones its batch covered wait behind it, by card and branch. */
   readonly batchReviewHolds = new Map<string, hiveSuiteLanding.BatchReviewHold>();
   batchReviewHoldMs = BATCH_REVIEW_HOLD_MS;
@@ -1238,6 +1248,7 @@ export class HiveManager {
   owedMailBlock(...a: Parameters<typeof hiveModelRuns.owedMailBlock>) { return hiveModelRuns.owedMailBlock.call(this, ...a); }
   recordCardMerge(...a: Parameters<typeof hiveModelRuns.recordCardMerge>) { return hiveModelRuns.recordCardMerge.call(this, ...a); }
   postMergeCloseout(...a: Parameters<typeof hiveDoneGates.postMergeCloseout>) { return hiveDoneGates.postMergeCloseout.call(this, ...a); }
+  closeoutNow(...a: Parameters<typeof hiveDoneGates.closeoutNow>) { return hiveDoneGates.closeoutNow.call(this, ...a); }
   retryInUseCleanups(...a: Parameters<typeof hiveDoneGates.retryInUseCleanups>) { return hiveDoneGates.retryInUseCleanups.call(this, ...a); }
   retryApprovedMergeOnDone(...a: Parameters<typeof hiveDoneGates.retryApprovedMergeOnDone>) { return hiveDoneGates.retryApprovedMergeOnDone.call(this, ...a); }
   mergeReviewPassedOnDone(...a: Parameters<typeof hiveDoneGates.mergeReviewPassedOnDone>) { return hiveDoneGates.mergeReviewPassedOnDone.call(this, ...a); }

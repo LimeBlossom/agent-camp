@@ -53,13 +53,14 @@ test('a receipt that lands just after the deadline, with the file already taken,
   assert.equal(JSON.parse(res.content[0].text).cardId, 'card-x');
 });
 
-test('a taken edit that is never answered reports not applied (unconfirmed)', async (t) => {
+test('a taken edit that is never answered reports unconfirmed, never not applied', async (t) => {
   const r = rig(t);
   t.after(() => clearInterval(iv));
   const iv = lateHarness(r, 0, null);
   const res = await handleCampMcpCallAwaited('create_card', ARGS, r.ctx, { timeoutMs: 60, graceMs: 80, pollMs: 10 });
   assert.equal(res.isError, true);
   assert.match(JSON.parse(res.content[0].text).reason, /unconfirmed/);
+  assert.doesNotMatch(JSON.parse(res.content[0].text).reason, /not applied/);
 });
 
 test('an applied patch returns the applied fields', async (t) => {

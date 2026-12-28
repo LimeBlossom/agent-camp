@@ -11,6 +11,18 @@ export function readProjectFocus(hiveRoot: string): string | null {
   } catch { return null; }
 }
 
+export type ProjectFocusState = { focus: string | null; projects: string[] };
+
+/** What the title bar and the phone page show. Null until the hive root is known: not read yet is not "no focus".
+ *  A saved focus the project list lacks is listed too, so a select never falls back to "No focus" for it. */
+export function projectFocusState(root: string | null, valid: (root: string) => readonly string[]): ProjectFocusState | null {
+  if (!root) return null;
+  const focus = readProjectFocus(root);
+  const projects = [...valid(root)];
+  if (focus && !projects.includes(focus)) projects.push(focus);
+  return { focus, projects };
+}
+
 export type FocusCheck = { ok: true; project: string | null } | { ok: false; error: string };
 
 /** A focus must be null (clear) or one of the valid project names. */

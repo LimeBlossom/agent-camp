@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { closeSync, constants, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { closeSync, constants, openSync, readFileSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { removeTreeSync } from './removeTree';
 import { AGENT_PRIORITY, AGENT_SLICE, agentScopeAvailable, agentScopePrefix, backgroundPriorityTools, inAgentScope, wrapForBackgroundPriority } from './agentScope';
 import { campTempDir } from './campTempDir';
 import { readProcBytes, settle } from './procEnviron';
@@ -449,7 +450,7 @@ function startLifeline(unit: string): Lifeline | null {
     return null;
   } finally {
     for (const fd of fds) try { closeSync(fd); } catch { /* closed */ }
-    rmSync(dir, { recursive: true, force: true });
+    removeTreeSync(dir);
   }
 }
 
